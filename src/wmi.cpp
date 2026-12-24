@@ -432,18 +432,6 @@ static std::string make_relpath(const object &o)
     return keys.empty() ? o.cls + "=@" : o.cls + "." + keys;
 }
 
-static std::string read_line(const char *path)
-{
-    char buf[512] = "";
-    FILE *f = fopen(path, "re");
-    if (!f) return "";
-    if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
-    fclose(f);
-    std::string s(buf);
-    while (!s.empty() && (s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
-    size_t i = 0; while (i < s.size() && s[i] == ' ') i++;
-    return s.substr(i);
-}
 /* identity values: src/fingerprint.cpp (docs/arch/identity.md) */
 using tt_fp::dmi; using tt_fp::machine_hash; using tt_fp::serial_or;
 static std::string hexs(uint64_t v, int digits) { return tt_fp::hex(v, digits); }
@@ -461,22 +449,7 @@ static std::string cpu_brand()
     std::string s = tt_fp::cpu_brand();
     return s.empty() ? cpu_vendor() : s;
 }
-static unsigned cores(void)
-{
-    /* distinct (package, core) pairs */
-    std::vector<std::string> seen;
-    for (int i = 0; i < 4096; i++) {
-        char p[128];
-        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/topology/core_id", i);
-        std::string c = read_line(p);
-        if (c.empty()) { if (i > get_nprocs_conf()) break; continue; }
-        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", i);
-        std::string k = read_line(p) + ":" + c;
-        bool dup = false; for (auto &x : seen) if (x == k) dup = true;
-        if (!dup) seen.push_back(k);
-    }
-    return seen.empty() ? (unsigned)tt_ncpus() : (unsigned)seen.size();
-}
+extern unsigned tt_topo_cores(void), tt_topo_cache_kb(int level);   /* kernel32_sysinfo.cpp: GetLogicalProcessorInformation's */
 static std::string wmi_date(const std::string &mmddyyyy)   /* BIOS date "MM/DD/YYYY" -> CIM datetime */
 {
     int m = 1, d = 1, y = 2020;
@@ -708,29 +681,6 @@ static void collect(const std::string &cls, std::vector<object> &out)
         } else {
             virt_fw = (c & (1u << 5)) != 0;   /* Intel VMX */
         }
-        unsigned l2_kb = 0, l3_kb = 0;
-        {
-            unsigned nc = cores();
-            std::string cdir = tt_fp::host_path("/sys/devices/system/cpu/cpu0/cache");
-            if (DIR *cd = opendir(cdir.c_str())) {
-                while (dirent *ce = readdir(cd)) {
-                    if (strncmp(ce->d_name, "index", 5) != 0) continue;
-                    std::string p = "/sys/devices/system/cpu/cpu0/cache/" + std::string(ce->d_name);
-                    int lvl = atoi(tt_fp::read_line(p + "/level").c_str());
-                    if (lvl != 2 && lvl != 3) continue;
-                    std::string sz = tt_fp::read_line(p + "/size");
-                    if (sz.empty()) continue;
-                    char *endp = nullptr;
-                    unsigned long val = strtoul(sz.c_str(), &endp, 10);
-                    if (!val) continue;
-                    if (endp && (*endp == 'M' || *endp == 'm')) val *= 1024ul;
-                    else if (endp && (*endp == 'G' || *endp == 'g')) val *= 1024ul * 1024ul;
-                    if (lvl == 2) l2_kb += (unsigned)(val * (nc ? nc : 1u));
-                    else if (lvl == 3) l3_kb += (unsigned)val;
-                }
-                closedir(cd);
-            }
-        }
         object o; o.cls = "Win32_Processor";
         add_s(o, "DeviceID", "CPU0");
         add_s(o, "ProcessorId", hexs(d, 8) + hexs(a, 8));
@@ -739,8 +689,8 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "Caption", tt_fp::cpu_identifier());   /* = the registry's CentralProcessor Identifier */
         add_s(o, "Description", cpu_brand());
         add_s(o, "SocketDesignation", "CPU0");
-        add_i(o, "NumberOfCores", cores());
-        add_i(o, "NumberOfEnabledCore", cores());
+        add_i(o, "NumberOfCores", tt_topo_cores());
+        add_i(o, "NumberOfEnabledCore", tt_topo_cores());
         add_i(o, "NumberOfLogicalProcessors", (unsigned)tt_ncpus());
         add_i(o, "ThreadCount", (unsigned)tt_ncpus());
         add_i(o, "MaxClockSpeed", tt_fp::cpu_mhz());   /* the nominal clock, = the registry's ~MHz (src/fingerprint.cpp) */
@@ -753,7 +703,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_i(o, "Revision", cpu_rev, CIM_UINT16);
         add_s(o, "Version", "");
         add_i(o, "ProcessorType", 3, CIM_UINT16);
-        add_i(o, "L2CacheSize", l2_kb); add_i(o, "L3CacheSize", l3_kb);
+        add_i(o, "L2CacheSize", tt_topo_cache_kb(2)); add_i(o, "L3CacheSize", tt_topo_cache_kb(3));
         add_s(o, "Status", "OK");
         add_s(o, "SerialNumber", "");
         add_null(o, "PNPDeviceID", CIM_STRING);
@@ -6153,7 +6103,7 @@ std::vector<unsigned char> smbios_table()
         f[0x18] = 0x41;   /* socket populated, enabled */
         f[0x19] = 2;      /* upgrade: unknown */
         put16(f, 0x1A, 0xFFFF); put16(f, 0x1C, 0xFFFF); put16(f, 0x1E, 0xFFFF);
-        unsigned nc = cores(), nt = (unsigned)tt_ncpus();
+        unsigned nc = tt_topo_cores(), nt = (unsigned)tt_ncpus();
         f[0x23] = (unsigned char)(nc > 255 ? 255 : nc); f[0x24] = f[0x23]; f[0x25] = (unsigned char)(nt > 255 ? 255 : nt);
         unsigned ch = 0x4 | (nc > 1 ? 0x8 : 0) | (nt > nc ? 0x10 : 0);
         put16(f, 0x26, ch);

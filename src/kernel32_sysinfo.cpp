@@ -2,7 +2,9 @@
 #include "kernel32_internal.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
+#include "util/cpu_topo.h"
 #include "util/endian.h"
+#include "util/proc_numbers.h"
 #include "util/secureboot.h"
 #include "util/told_version.h"
 #include "nt_hook_call.h"
@@ -438,38 +440,8 @@ static WINAPI BOOL tt_GetUserNameW(LPWSTR b, DWORD *n)
  * and schedulers (ConcRT, the Windows thread pool users, engines' job systems) build their worker
  * layout from these records, so the relation filter and the record layouts matter. */
 namespace {
-struct topo_cache { int level, type; DWORD size, line, ways; uint64_t mask; };
-struct topo { int n = 0; std::vector<int> ids; std::vector<uint64_t> cores, modules, packages, nodes; std::vector<bool> smt; std::vector<BYTE> eff;
-              std::vector<topo_cache> caches; topo *full = nullptr; };   /* ids: Linux CPU of each index; eff: EfficiencyClass per core;
-                                                                       modules: cores sharing an L2 cluster (RelationProcessorModule);
-                                                                       full: the same CPUs with cores, caches, packages and nodes */
-}
-static int read_int_file(const char *path, int def)
-{
-    FILE *f = fopen(path, "re"); if (!f) return def;
-    int v = def; if (fscanf(f, "%d", &v) != 1) v = def;
-    fclose(f); return v;
-}
-static bool read_str_file(const char *path, char *out, size_t n)
-{
-    FILE *f = fopen(path, "re"); if (!f) return false;
-    bool ok = fgets(out, (int)n, f) != NULL;
-    fclose(f);
-    if (ok) { size_t l = strlen(out); while (l && (out[l - 1] == '\n' || out[l - 1] == ' ')) out[--l] = 0; }
-    return ok;
-}
-/* "0-3,8,10-11" -> ids */
-static std::vector<int> parse_cpulist(const char *s)
-{
-    std::vector<int> r;
-    while (*s) {
-        char *e; long a = strtol(s, &e, 10); if (e == s) break;
-        long z = a; s = e;
-        if (*s == '-') { z = strtol(s + 1, &e, 10); s = e; }
-        for (long i = a; i <= z && i - a < 4096; i++) r.push_back((int)i);
-        if (*s == ',') s++; else if (*s) s++;
-    }
-    return r;
+struct topo { int n = 0; std::vector<int> ids; tt_cpu_topo *full = nullptr; std::vector<uint64_t> *nodes = nullptr; };   /* ids: Linux CPU of each
+                                 index; full: the same CPUs with cores, caches, packages and nodes; nodes: these alone */
 }
 /* the process' affinity when it started (after PROTON_CPU_TOPOLOGY): what a thread without a Windows
  * affinity runs on, all of it (also CPUs past the 64 (32-bit: 32) a Windows processor group shows) */
@@ -477,7 +449,6 @@ static cpu_set_t startup_aff;
 static int startup_aff_ok;
 static topo *topo_cur;
 static topo *topo_build(void);
-static topo *topo_detail(const std::vector<int> &ids);
 void tt_affinity_snapshot(void)   /* main(), single-threaded, once the process affinity is final */
 {
     if (sched_getaffinity(0, sizeof startup_aff, &startup_aff) || !CPU_COUNT(&startup_aff)) return;
@@ -493,23 +464,64 @@ static const topo &get_topo(void)
     return *nt;
 }
 static int topo_count(void) { return get_topo().n; }
-static const topo &get_topo_full(void)
+/* The cores, caches, packages and NUMA nodes of the topology's CPUs, from sysfs (some 1000 files on a 16-thread CPU): built
+ * on the first call that reports them (GetLogicalProcessorInformation(Ex)), not at process start. Bug: every process
+ * read them twice in main(), about 3000 system calls on its original thread before the program ran (each one a stop
+ * when that thread is traced, as the 32-bit EOS Easy Anti-Cheat bootstrapper traces BattleBit Remastered's game) */
+static const tt_cpu_topo &get_topo_full(void)
 {
     topo &t = const_cast<topo &>(get_topo());
-    if (topo *f = __atomic_load_n(&t.full, __ATOMIC_ACQUIRE)) return *f;
-    topo *nf = topo_detail(t.ids), *expected = NULL;
+    if (tt_cpu_topo *f = __atomic_load_n(&t.full, __ATOMIC_ACQUIRE)) return *f;
+    tt_cpu_topo *nf = tt_cpu_topo_read(tt_fp::host_path(""), t.ids), *expected = NULL;
     if (!__atomic_compare_exchange_n(&t.full, &expected, nf, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete nf; return *expected; }
     return *nf;
 }
+static const std::vector<uint64_t> &get_nodes(void)
+{
+    topo &t = const_cast<topo &>(get_topo());
+    if (auto *v = __atomic_load_n(&t.nodes, __ATOMIC_ACQUIRE)) return *v;
+    std::vector<uint64_t> *nv = new std::vector<uint64_t>(tt_topo_nodes(tt_fp::host_path(""), t.ids)), *expected = NULL;
+    if (!__atomic_compare_exchange_n(&t.nodes, &expected, nv, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete nv; return *expected; }
+    return *nv;
+}
 /* a NUMA node the *Numa allocation and mapping calls take: one GetLogicalProcessorInformation(Ex) reports (sysfs), or
- * NUMA_NO_PREFERRED_NODE. shortcut: the GetNuma* queries still model one node; give them sysfs' nodes when a game needs it */
-bool tt_numa_node_ok(DWORD node) { return node == 0xFFFFFFFF || node < get_topo_full().nodes.size(); }
+ * NUMA_NO_PREFERRED_NODE */
+bool tt_numa_node_ok(DWORD node) { return node == 0xFFFFFFFF || node < get_nodes().size(); }
+/* the same nodes for the GetNuma* queries and SystemNumaProcessorMap (bug: they knew one node, the records several) */
+ULONG tt_numa_highest(void) { return (ULONG)get_nodes().size() - 1; }
+ULONGLONG tt_numa_mask(ULONG node) { return get_nodes()[node]; }   /* node <= tt_numa_highest() */
+/* a node's free memory; of the only one what GlobalMemoryStatusEx calls available */
+ULONGLONG tt_numa_avail(ULONG node)
+{
+    tt_mem mem; tt_mem_snapshot(&mem);
+    if (!tt_numa_highest()) return mem.avail;
+    const std::string n = std::to_string(node), pre = "Node " + n + " ";
+    const std::string key[4] = { pre + "MemFree:", pre + "Active(file):", pre + "Inactive(file):", pre + "SReclaimable:" };
+    const std::string_view names[4] = { key[0], key[1], key[2], key[3] };
+    long long kb[4], sum = 0;
+    int fd = open(tt_fp::host_path(("/sys/devices/system/node/node" + n + "/meminfo").c_str()).c_str(), O_RDONLY | O_CLOEXEC);
+    tt_proc_numbers(fd, names, 4, kb);
+    if (fd >= 0) close(fd);
+    for (long long v : kb) if (v > 0) sum += v;
+    return std::min((ULONGLONG)sum * 1024, (ULONGLONG)mem.avail);
+}
+/* what Win32_Processor reports: the cores, and the size of all caches of a level together */
+unsigned tt_topo_cores(void) { return (unsigned)get_topo_full().cores.size(); }
+unsigned tt_topo_cache_kb(int level)
+{
+    unsigned kb = 0;
+    for (auto &c : get_topo_full().caches) if (c.level == level) kb += c.size / 1024;
+    return kb;
+}
+/* Linux CPU -> the program's number for it, below the number of processors it is told also for a CPU it is not told of
+ * (more than 64, a thread a library placed itself). Read by GetCurrentProcessorNumber (process_thread.cpp) */
+extern "C" { BYTE tt_cpu_index[4096]; }
 static topo *topo_build(void)
 {
     topo *nt = new topo();
     char buf[1024];
     std::vector<int> ids;
-    if (read_str_file("/sys/devices/system/cpu/online", buf, sizeof buf)) ids = parse_cpulist(buf);
+    if (tt_topo_str(tt_fp::host_path("/sys/devices/system/cpu/online"), buf, sizeof buf)) ids = tt_parse_cpulist(buf);
     if (ids.empty()) for (int i = 0; i < get_nprocs(); i++) ids.push_back(i);
     {
         cpu_set_t aff; const cpu_set_t *a = tt_startup_affinity();
@@ -519,125 +531,17 @@ static topo *topo_build(void)
     if (ids.size() > 8 * sizeof(ULONG_PTR)) ids.resize(8 * sizeof(ULONG_PTR));
     nt->n = (int)ids.size();
     nt->ids = ids;
-    return nt;
-}
-/* The cores, caches, packages and NUMA nodes of a topology's CPUs, from sysfs (some 1000 files on a 16-thread CPU): built
- * on the first call that reports them (GetLogicalProcessorInformation(Ex)), not at process start. Bug: every process
- * read them twice in main(), about 3000 system calls on its original thread before the program ran (each one a stop
- * when that thread is traced, as the 32-bit EOS Easy Anti-Cheat bootstrapper traces BattleBit Remastered's game) */
-static topo *topo_detail(const std::vector<int> &ids)
-{
-    topo *nt = new topo();
-    char buf[1024];
-    nt->n = (int)ids.size();
-    nt->ids = ids;
-    std::vector<long> cap;   /* cpu_capacity (hybrid CPUs: bigger is faster), -1 if unknown */
-    auto bit = [](int i) { return (uint64_t)1 << i; };
-    auto index_of = [&](int cpu) { for (size_t i = 0; i < ids.size(); i++) if (ids[i] == cpu) return (int)i; return -1; };
-    auto mask_of_list = [&](const char *list) { uint64_t m = 0; for (int c : parse_cpulist(list)) { int i = index_of(c); if (i >= 0) m |= bit(i); } return m; };
-    std::vector<std::pair<long, uint64_t>> core_keys, pkg_keys;   /* key -> mask */
-    for (int i = 0; i < nt->n; i++) {
-        char p[160];
-        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", ids[i]);
-        long pkg = read_int_file(p, 0);
-        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpu_capacity", ids[i]);
-        cap.push_back(read_int_file(p, -1));
-        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/topology/core_id", ids[i]);
-        long core = read_int_file(p, i) + pkg * 65536;
-        bool found = false;
-        for (auto &k : core_keys) if (k.first == core) { k.second |= bit(i); found = true; }
-        if (!found) core_keys.push_back({ core, bit(i) });
-        found = false;
-        for (auto &k : pkg_keys) if (k.first == pkg) { k.second |= bit(i); found = true; }
-        if (!found) pkg_keys.push_back({ pkg, bit(i) });
-        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/topology/cluster_cpus_list", ids[i]);
-        if (read_str_file(p, buf, sizeof buf)) {   /* Linux 5.16+; else each core is its own module (below) */
-            uint64_t m = mask_of_list(buf) | bit(i);
-            bool dup = false;
-            for (uint64_t x : nt->modules) dup |= x == m;
-            if (!dup) nt->modules.push_back(m);
-        }
-        for (int c = 0; c < 8; c++) {
-            char base[160], v[64];
-            snprintf(base, sizeof base, "/sys/devices/system/cpu/cpu%d/cache/index%d/", ids[i], c);
-            std::string b(base);
-            if (!read_str_file((b + "level").c_str(), v, sizeof v)) break;
-            topo_cache tc = {};
-            tc.level = atoi(v);
-            tc.type = read_str_file((b + "type").c_str(), v, sizeof v) ? (!strcmp(v, "Data") ? 2 : !strcmp(v, "Instruction") ? 1 : 0) : 0;
-            if (read_str_file((b + "size").c_str(), v, sizeof v)) { tc.size = (DWORD)atoi(v); if (strchr(v, 'K')) tc.size *= 1024; else if (strchr(v, 'M')) tc.size *= 1024 * 1024; }
-            tc.line = (DWORD)read_int_file((b + "coherency_line_size").c_str(), 64);
-            tc.ways = (DWORD)read_int_file((b + "ways_of_associativity").c_str(), 8);
-            char list[1024];
-            tc.mask = read_str_file((b + "shared_cpu_list").c_str(), list, sizeof list) ? mask_of_list(list) : bit(i);
-            bool dup = false;
-            for (auto &x : nt->caches) if (x.level == tc.level && x.type == tc.type && x.mask == tc.mask) dup = true;
-            if (!dup) nt->caches.push_back(tc);
-        }
-    }
-    /* EfficiencyClass: the rank of the core's capacity among the distinct capacities (0: slowest).
-     * ARM/RISC-V exposes cpu_capacity; x86 Intel hybrid exposes /sys/devices/cpu_core/cpus (P-cores)
-     * and /sys/devices/cpu_atom/cpus (E-cores); fallback to cpufreq/cpuinfo_max_freq when a >=20%
-     * hybrid spread exists (avoiding false splits on homogeneous favored-core boost bins). */
-    bool has_cap = false;
-    for (long c : cap) if (c >= 0) { has_cap = true; break; }
-    if (!has_cap) {
-        char core_buf[1024], atom_buf[1024];
-        bool has_core = read_str_file("/sys/devices/cpu_core/cpus", core_buf, sizeof core_buf);
-        bool has_atom = read_str_file("/sys/devices/cpu_atom/cpus", atom_buf, sizeof atom_buf);
-        if (has_core && has_atom) {
-            uint64_t cm = mask_of_list(core_buf), am = mask_of_list(atom_buf);
-            for (int i = 0; i < nt->n; i++) {
-                if (cm & bit(i)) cap[i] = 2;
-                else if (am & bit(i)) cap[i] = 1;
-            }
-            has_cap = true;
-        }
-    }
-    if (!has_cap) {
-        std::vector<long> freq(nt->n, -1);
-        long fmin = LONG_MAX, fmax = 0;
-        for (int i = 0; i < nt->n; i++) {
-            char p[160];
-            snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", ids[i]);
-            long f = read_int_file(p, -1);
-            freq[i] = f;
-            if (f > 0) {
-                if (f < fmin) fmin = f;
-                if (f > fmax) fmax = f;
-            }
-        }
-        if (fmax > 0 && fmin < LONG_MAX && (int64_t)fmax * 5 >= (int64_t)fmin * 6) {
-            long mid = fmin + (fmax - fmin) / 2;
-            for (int i = 0; i < nt->n; i++)
-                if (freq[i] > 0) cap[i] = (freq[i] >= mid) ? 2 : 1;
-        }
-    }
-    std::vector<long> caps;
-    for (long c : cap) if (c >= 0) { bool dup = false; for (long x : caps) dup |= x == c; if (!dup) caps.push_back(c); }
-    for (auto &k : core_keys) {
-        nt->cores.push_back(k.second); nt->smt.push_back(__builtin_popcountll(k.second) > 1);
-        long c = cap[__builtin_ctzll(k.second)]; BYTE rank = 0;
-        if (c >= 0) for (long x : caps) rank += x < c;
-        nt->eff.push_back(rank);
-    }
-    for (auto &k : pkg_keys) nt->packages.push_back(k.second);
-    if (nt->modules.empty()) nt->modules = nt->cores;
-    for (int nn = 0; nn < 64; nn++) {
-        char p[96]; snprintf(p, sizeof p, "/sys/devices/system/node/node%d/cpulist", nn);
-        if (!read_str_file(p, buf, sizeof buf)) continue;
-        while ((int)nt->nodes.size() < nn) nt->nodes.push_back(0);
-        nt->nodes.push_back(mask_of_list(buf));
-    }
-    uint64_t all = nt->n >= 64 ? ~0ull : bit(nt->n) - 1;
-    if (nt->nodes.empty()) nt->nodes.push_back(all);
+    BYTE index[sizeof tt_cpu_index];
+    for (size_t c = 0; c < sizeof index; c++) index[c] = (BYTE)(c % ids.size());
+    for (size_t i = 0; i < ids.size(); i++) if (ids[i] < (int)sizeof index) index[ids[i]] = (BYTE)i;
+    memcpy(tt_cpu_index, index, sizeof index);
     return nt;
 }
 /* SYSTEM_LOGICAL_PROCESSOR_INFORMATION: { ULONG_PTR mask; DWORD relationship; union (16 bytes, 8-aligned) } */
 static WINAPI BOOL tt_GetLogicalProcessorInformation(void *buf, DWORD *len)
 {
     if (!len || !tt_mem_writable(len, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    const topo &t = get_topo_full();
+    const tt_cpu_topo &t = get_topo_full();
     const DWORD esz = TT_64 ? 32 : 24, uoff = 8 + (TT_64 ? 8 : 0);
     size_t count = t.cores.size() + t.packages.size() + t.nodes.size() + t.caches.size();
     DWORD need = (DWORD)(count * esz);
@@ -673,7 +577,7 @@ static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD
         tt_set_last_error(31 /* ERROR_GEN_FAILURE */);
         return FALSE;
     }
-    const topo &t = get_topo_full();
+    const tt_cpu_topo &t = get_topo_full();
     const DWORD ga = TT_64 ? 16 : 12;                          /* sizeof(GROUP_AFFINITY) */
     const DWORD proc_sz = 32 + ga, cache_sz = 40 + ga, group_sz = 32 + (TT_64 ? 48 : 44);
     bool all = rel == 0xFFFF;

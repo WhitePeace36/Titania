@@ -8,7 +8,7 @@
  *           faults (/proc/vmstat), context switches (/proc/stat)
  *   11/77   SystemModuleInformation / SystemModuleInformationEx: RTL_PROCESS_MODULES(_EX)
  *   28      SystemTimeAdjustmentInformation
- *   55/60   SystemNumaProcessorMap / SystemNumaAvailableMemory: one node (as GetNumaHighestNodeNumber)
+ *   55/60   SystemNumaProcessorMap / SystemNumaAvailableMemory: the nodes GetNumaHighestNodeNumber counts
  *   62      SystemEmulationBasicInformation (= SystemBasicInformation)
  *   73      SystemLogicalProcessorInformation (= GetLogicalProcessorInformation)
  *   76      SystemFirmwareTableInformation (the providers of GetSystemFirmwareTable)
@@ -507,7 +507,7 @@ std::vector<cpu_rec> cpu_records(void)
     std::vector<cpu_rec> r((size_t)n, cpu_rec{ 0, 0, 0, 0 });
     for (int i = 0; i < n; i++) r[i].core = r[i].llc = (BYTE)i;
     if (!len || !glpiex(0xFFFF, buf.data(), &len)) return r;
-    int best_level = 0;
+    std::vector<int> best_level((size_t)n, 0);   /* of each processor (bug: the best of all: low power E cores without an L3 shared none, though they have one L2) */
     for (DWORD o = 0; o + 8 <= len;) {
         DWORD rel = *(DWORD *)&buf[o], size = *(DWORD *)&buf[o + 4];
         if (!size) break;
@@ -523,10 +523,9 @@ std::vector<cpu_rec> cpu_records(void)
         } else if (rel == 2) {
             int level = buf[o + 8]; DWORD type = *(DWORD *)&buf[o + 16];
             uint64_t m = *(ULONG_PTR *)&buf[o + 40];
-            if (type != 1 /* not an instruction cache */ && level >= best_level && m) {
-                if (level > best_level) { best_level = level; for (int i = 0; i < n; i++) r[i].llc = (BYTE)i; }
+            if (type != 1 /* not an instruction cache */ && m) {
                 BYTE low = (BYTE)__builtin_ctzll(m);
-                for (int i = 0; i < n && i < 64; i++) if (m >> i & 1) r[i].llc = low;
+                for (int i = 0; i < n && i < 64; i++) if ((m >> i & 1) && level >= best_level[i]) { best_level[i] = level; r[i].llc = low; }
             }
         }
         o += size;
@@ -546,6 +545,7 @@ NTSTATUS cpu_set_info(HANDLE process, void *buf, ULONG len, ULONG *ret)
         tt_wr32_le(b, 32u); tt_wr32_le(b + 4, 0u);             /* Size, CpuSetInformation */
         tt_wr32_le(b + 8, 0x100u + (DWORD)i);                  /* Id */
         b[14] = (BYTE)i; b[15] = r[i].core; b[16] = r[i].llc; b[17] = r[i].node; b[18] = r[i].eff;
+        /* SchedulingClass (b + 20) stays 0: how Windows ranks favoured cores there is not recorded */
     }
     return ST_SUCCESS;
 }
@@ -621,8 +621,10 @@ void tt_commit_kb(unsigned long long *charge, unsigned long long *limit)
     if (limit) *limit = m.limit_kb;
 }
 
-/* SYSTEM_NUMA_INFORMATION { ULONG HighestNodeNumber, Reserved; GROUP_AFFINITY or ULONGLONG per node }: one node with
- * every processor (55) and the memory GlobalMemoryStatusEx calls available (60). As many nodes as fit are written
+extern ULONG tt_numa_highest(void);   /* kernel32_sysinfo.cpp */
+extern ULONGLONG tt_numa_mask(ULONG node), tt_numa_avail(ULONG node);
+/* SYSTEM_NUMA_INFORMATION { ULONG HighestNodeNumber, Reserved; GROUP_AFFINITY or ULONGLONG per node }: the processors (55)
+ * and the free memory (60) of the nodes GetNumaHighestNodeNumber and GetLogicalProcessorInformationEx know. As many nodes as fit are written
  * (only the highest node number below their size), the length returned says how far. */
 static NTSTATUS numa_info(bool memory, void *buf, ULONG len, ULONG *ret)
 {
@@ -634,18 +636,17 @@ static NTSTATUS numa_info(bool memory, void *buf, ULONG len, ULONG *ret)
         return ST_INFO_LENGTH_MISMATCH;
     }
     if (ret) memcpy(ret, &zero, sizeof zero);
-    struct ga_t { ULONG_PTR mask; WORD group, reserved[3]; } ga = {};
+    struct ga_t { ULONG_PTR mask; WORD group, reserved[3]; };
     static_assert(sizeof(ga_t) == (TT_64 ? 16 : 12), "GROUP_AFFINITY ABI size");
-    unsigned long long avail = 0;
-    const ULONG entry = memory ? (ULONG)sizeof avail : (ULONG)sizeof ga;
-    const ULONG min_len = (!TT_64 && !memory) ? 24u /* 8 + sizeof(GROUP_AFFINITY64) */ : 8u + entry;
-    ULONG n = len >= min_len ? 8u + entry : (ULONG)sizeof(ULONG);
+    const ULONG entry = memory ? 8u : (ULONG)sizeof(ga_t), highest = tt_numa_highest();
+    const ULONG fit = len < 8 ? 0 : std::min((len - 8) / (memory ? 8u : 16u /* sizeof(GROUP_AFFINITY64), on x86 too */), highest + 1);
+    ULONG n = fit ? 8u + fit * entry : (ULONG)sizeof(ULONG);
     if (!tt_probe_write_range(buf, n, &pst)) return pst;
-    memcpy(buf, &zero, sizeof zero);   /* HighestNodeNumber */
-    if (n > sizeof(ULONG)) {
-        if (memory) { tt_mem m; tt_mem_snapshot(&m); avail = m.avail; }
-        else { int c = tt_ncpus(); ga.mask = c >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << c) - 1; }
-        memcpy((char *)buf + 8, memory ? (const void *)&avail : (const void *)&ga, entry);
+    memcpy(buf, &highest, sizeof highest);
+    for (ULONG i = 0; i < fit; i++) {
+        const ga_t ga = { memory ? 0 : (ULONG_PTR)tt_numa_mask(i), 0, {} };
+        const ULONGLONG avail = memory ? tt_numa_avail(i) : 0;
+        memcpy((char *)buf + 8 + i * entry, memory ? (const void *)&avail : (const void *)&ga, entry);
     }
     if (ret) memcpy(ret, &n, sizeof n);
     return ST_SUCCESS;
