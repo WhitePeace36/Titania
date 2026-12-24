@@ -5400,7 +5400,9 @@ static bool userenv_token_ok(HANDLE token)
         tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */);
     return false;
 }
-/* the current environment as a block (CREATE_UNICODE_ENVIRONMENT), freed by DestroyEnvironmentBlock */
+/* the current environment as a block (CREATE_UNICODE_ENVIRONMENT), freed by DestroyEnvironmentBlock; the system's own variables
+ * are there too when the caller was started without them (Windows makes the block from the registry) */
+std::vector<std::pair<const char *, std::string>> tt_system_environment(void);   /* process_env.cpp */
 static WINAPI BOOL tt_CreateEnvironmentBlock(void **env, HANDLE token, BOOL inherit)
 {
     if (!env || !tt_mem_writable(env, sizeof(*env))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
@@ -5446,6 +5448,10 @@ static WINAPI BOOL tt_CreateEnvironmentBlock(void **env, HANDLE token, BOOL inhe
             vars[uk] = { k, std::u16string((const char16_t *)(eq + 1), len - (size_t)(eq - p) - 1) };
         }
         fes(s);
+    }
+    for (const auto &v : tt_system_environment()) {
+        std::u16string k(v.first, v.first + strlen(v.first)), uk = upper_u16(k);
+        if (inherit || uk != u"PROCESSOR_ARCHITEW6432") vars.try_emplace(uk, k, std::u16string(v.second.begin(), v.second.end()));
     }
     /* Windows CreateEnvironmentBlock always derives ProgramData from ALLUSERSPROFILE rather than
      * inheriting a caller-overridden ProgramData value (userenv.c:172,203). */

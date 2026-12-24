@@ -2543,11 +2543,13 @@ static void service_marker(void)
     tt_env_set("TITANIA_SERVICE", nullptr);
     unsetenv("TITANIA_SERVICE");
 }
-/* PROCESSOR_IDENTIFIER, PROCESSOR_LEVEL, PROCESSOR_REVISION: Windows' system environment, the CPU as the registry's
- * CentralProcessor Identifier and GetSystemInfo's wProcessorLevel/wProcessorRevision give it ("AMD64 Family 25 Model
- * 97 Stepping 2, AuthenticAMD", "25", "6102"; bug: absent, so programs reading them saw no CPU) */
-static void cpu_environment(void)
+/* The variables the system itself sets, for a program of this bitness: for the first process (below) and CreateEnvironmentBlock,
+ * whose caller may have been started without them. PROCESSOR_IDENTIFIER, PROCESSOR_LEVEL, PROCESSOR_REVISION: Windows' system
+ * environment, the CPU as the registry's CentralProcessor Identifier and GetSystemInfo's wProcessorLevel/wProcessorRevision give it
+ * ("AMD64 Family 25 Model 97 Stepping 2, AuthenticAMD", "25", "6102"; bug: absent, so programs reading them saw no CPU) */
+std::vector<std::pair<const char *, std::string>> tt_system_environment(void)
 {
+    const bool w32 = sizeof(void *) == 4;
     unsigned a = 0, b = 0, c = 0, d = 0;
     __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
     char vendor[13]; memcpy(vendor, &b, 4); memcpy(vendor + 4, &d, 4); memcpy(vendor + 8, &c, 4); vendor[12] = 0;
@@ -2555,25 +2557,29 @@ static void cpu_environment(void)
     unsigned family = (a >> 8) & 0xF, model = (a >> 4) & 0xF;
     if (family == 0xF) family += (a >> 20) & 0xFF;
     if (family >= 6) model |= ((a >> 16) & 0xF) << 4;
-    std::string id = tt_fp::cpu_identifier() + ", " + vendor;
-    char buf[16];
-    tt_env_set("PROCESSOR_IDENTIFIER", id.c_str());
-    snprintf(buf, sizeof buf, "%u", family); tt_env_set("PROCESSOR_LEVEL", buf);
-    snprintf(buf, sizeof buf, "%04x", (model << 8 | (a & 0xF)) & 0xFFFF); tt_env_set("PROCESSOR_REVISION", buf);
+    char revision[16];
+    snprintf(revision, sizeof revision, "%04x", (model << 8 | (a & 0xF)) & 0xFFFF);
+    std::vector<std::pair<const char *, std::string>> v = {
+        { "NUMBER_OF_PROCESSORS", std::to_string(tt_ncpus()) },
+        { "ProgramFiles", w32 ? "C:\\Program Files (x86)" : "C:\\Program Files" },
+        { "CommonProgramFiles", w32 ? "C:\\Program Files (x86)\\Common Files" : "C:\\Program Files\\Common Files" },
+        { "ProgramFiles(x86)", "C:\\Program Files (x86)" },
+        { "CommonProgramFiles(x86)", "C:\\Program Files (x86)\\Common Files" },
+        { "ProgramW6432", "C:\\Program Files" },
+        { "CommonProgramW6432", "C:\\Program Files\\Common Files" },
+        { "PROCESSOR_ARCHITECTURE", w32 ? "x86" : "AMD64" },
+        { "PROCESSOR_IDENTIFIER", tt_fp::cpu_identifier() + ", " + vendor },
+        { "PROCESSOR_LEVEL", std::to_string(family) },
+        { "PROCESSOR_REVISION", revision },
+    };
+    if (w32) v.insert(v.begin() + 8, { "PROCESSOR_ARCHITEW6432", "AMD64" });
+    return v;
 }
-static void wow64_environment(void)
+static void system_environment(void)
 {
     service_marker();
-    const bool w32 = sizeof(void *) == 4;
-    tt_env_set("ProgramFiles", w32 ? "C:\\Program Files (x86)" : "C:\\Program Files");
-    tt_env_set("CommonProgramFiles", w32 ? "C:\\Program Files (x86)\\Common Files" : "C:\\Program Files\\Common Files");
-    tt_env_set("ProgramFiles(x86)", "C:\\Program Files (x86)");
-    tt_env_set("CommonProgramFiles(x86)", "C:\\Program Files (x86)\\Common Files");
-    tt_env_set("ProgramW6432", "C:\\Program Files");
-    tt_env_set("CommonProgramW6432", "C:\\Program Files\\Common Files");
-    tt_env_set("PROCESSOR_ARCHITECTURE", w32 ? "x86" : "AMD64");
-    tt_env_set("PROCESSOR_ARCHITEW6432", w32 ? "AMD64" : nullptr);
-    cpu_environment();
+    tt_env_set("PROCESSOR_ARCHITEW6432", nullptr);
+    for (const auto &v : tt_system_environment()) tt_env_set(v.first, v.second.c_str());
 }
 /* A child has its parent's block as it is (Win11 26100, win-26100-q1440 sweep380: a block of one variable stays one; bug: 11 were
  * added), but for the names that mean something else to a program of the other bitness. They come from the block too, not from the
@@ -2629,7 +2635,7 @@ static void spawn_environment(void)
     memcpy(tt_cmdline_w, c, (tt_spawn_info->cmdline_chars + 1) * 2);
     tt_cmdline_a = start_need(tt_w2u(tt_cmdline_w, -1));
     split_command_line(tt_cmdline_a);
-    if (spawn_service) wow64_environment(); else { service_marker(); wow64_child_environment(); }
+    if (spawn_service) system_environment(); else { service_marker(); wow64_child_environment(); }
 }
 
 /* Host variables that stay in the Linux environment only (the runtime and in-process host code read them with
@@ -2712,8 +2718,7 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
     tt_env_set("PATHEXT", ".COM;.EXE;.BAT;.CMD");
     tt_env_set("ComSpec", "C:\\windows\\system32\\cmd.exe");
     tt_env_set("OS", "Windows_NT");
-    snprintf(buf, sizeof buf, "%d", tt_ncpus()); tt_env_set("NUMBER_OF_PROCESSORS", buf);
-    wow64_environment();
+    system_environment();
     tt_env_set("ProgramData", "C:\\ProgramData"); tt_env_set("ALLUSERSPROFILE", "C:\\ProgramData");
     tt_env_set("PUBLIC", "C:\\users\\Public");
     tt_env_set("USERNAME", u);   /* COMPUTERNAME and USERDOMAIN: win_main_thread, once the registry can be read */

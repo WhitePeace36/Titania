@@ -405,6 +405,8 @@ char **tt_crt::crt_environ, **tt_crt::crt_initenv;
 WCHAR **tt_crt::crt_wenviron, **tt_crt::crt_winitenv;
 static char **&env_table(CrtEnv<char> &) { return tt_crt::crt_environ; }
 static WCHAR **&env_table(CrtEnv<WCHAR> &) { return tt_crt::crt_wenviron; }
+static bool env_other(CrtEnv<char> &) { return tt_crt::crt_wenviron; }   /* the table of the other kind is there */
+static bool env_other(CrtEnv<WCHAR> &) { return tt_crt::crt_environ; }
 static char **&env_first(CrtEnv<char> &) { return tt_crt::crt_initenv; }
 static WCHAR **&env_first(CrtEnv<WCHAR> &) { return tt_crt::crt_winitenv; }
 
@@ -505,14 +507,16 @@ template <class C> static void env_fill(CrtEnv<C> &t, char **u8, size_t n)
         if (all) { len = env_len(e) + 1; v[i] = (C *)memcpy(all, e, len * sizeof(C)); all += len; }
         free(e);
     }
-    t.made = true; env_first(t) = v;
+    if (!t.made) env_first(t) = v;
+    t.made = true;
     __atomic_store_n(&env_table(t), v, __ATOMIC_RELEASE);
 }
-/* caller holds crt_env_lock: make the table if it does not exist, from the process environment as it is now
+/* caller holds crt_env_lock: make the table if it does not exist (also again, after the program set it to NULL, unless
+   the other one is NULL too: then it stays so, Win11 26100, sweep380), from the process environment as it is now
    (as UCRT's common_initialize_environment: a wide table made late still has what the ANSI code page cannot hold) */
 template <class C> static bool env_ensure(CrtEnv<C> &t)
 {
-    if (t.made || env_table(t)) return true;
+    if (env_table(t) || (t.made && !env_other(t))) return true;
     /* the live PEB block (GetEnvironmentStringsW: what a program wrote into it too), tt_env if it cannot be read */
     typedef WCHAR *(WINAPI *ges_t)(void); typedef BOOL (WINAPI *fes_t)(WCHAR *);
     static const ges_t ges = (ges_t)tt_builtin_lookup("kernel32", "GetEnvironmentStringsW");
@@ -562,7 +566,9 @@ template <class C> static bool env_store(CrtEnv<C> &t, C *e, size_t l, bool ucrt
         if (!c) { tt_heap_free(e); return false; }
         for (size_t i = 0; i < n; i++) {
             void *p;
-            C *d = tt_peek_ptr(v + i, &p) ? env_dup((C *)p) : ENV_BAD<C>;
+            const bool ok = tt_peek_ptr(v + i, &p);
+            if (ok && !p) { n = i; break; }   /* another thread shortened it */
+            C *d = ok ? env_dup((C *)p) : ENV_BAD<C>;
             if (d == ENV_BAD<C>) { bad = true; d = nullptr; }
             if (!(c[i] = env_keep(d))) { while (i) tt_heap_free(c[--i]); tt_heap_free(c); tt_heap_free(e); return false; }
         }
@@ -600,6 +606,8 @@ static int env_put_u8(const char *s, bool wide, bool ucrt, bool raw_narrow = fal
         {
             tt::ScopedWrLock l(crt_env_lock);
             ok = wide ? env_ensure(env_w) : env_ensure(env_a);
+            if (env_a.made) env_ensure(env_a);
+            if (env_w.made) env_ensure(env_w);
             const bool has_a = env_a.made || crt_environ, has_w = env_w.made || crt_wenviron;
             char *a = has_a ? (raw_narrow ? strdup(s) : tt_u2a(s, -1, tt_acp)) : nullptr;
             WCHAR *w = has_w ? (raw_narrow ? tt_a2w(s, -1, tt_acp) : tt_u2w(s, -1)) : nullptr;

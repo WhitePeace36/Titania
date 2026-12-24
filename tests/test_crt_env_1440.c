@@ -2,7 +2,7 @@
  * The environment of the C runtimes, ucrtbase.dll and msvcrt.dll, as recorded on Windows 11 26100 (win-26100-q1440, run 24, sweep380
  * env.*, and run 25, sweep384 spawn.*; x64 and x86; what no row says is marked):
  *   tables  W19-181, CRTR-8: _environ and _wenviron belong to the program: getenv reads the table they name, also an emptied one or
- *           none; bad memory in it is the program's own access violation (it ended the process under the runtime's lock)
+ *           none (a child per DLL: Windows was asked without a wide table; with both tables: what 185df4258 answered); bad memory in it is the program's own access violation (it ended the process under the runtime's lock)
  *   spawn   W19-182: the child of _spawnve and _execve gets its list and SystemRoot, errno stays; a block for CreateProcess arrives as
  *           it is but for the names that differ between 64 and 32 bits
  *   cost    instructions of a getenv (under step_count.py)
@@ -68,6 +68,32 @@ static LONG CALLBACK opens_page(EXCEPTION_POINTERS *e)   /* the program's handle
 static void lock_page(void) { DWORD old; g_hits = 0; g_at = 0; VirtualProtect(g_page, 4096, PAGE_NOACCESS, &old); }
 #define FAULTED (g_hits == 1 && g_at - (ULONG_PTR)g_page < 4096)
 
+/* one of the two tables is set to NULL while the other one is there. Not recorded: Titania makes it again from the process environment */
+static void test_one_of_two(int d, int w)
+{
+    void ***pe = table(d, w); const char *g;
+    get(d, !w, "PATH");
+    *pe = NULL;
+    CHECK((g = get(d, w, "PATH")) && strlen(g) > 9, "%s %d: NULL with the other table there: PATH=%s", dll_name[d], w, txt(g));
+    *pe = NULL;
+    CHECK(!put(d, w, "Q", "6") && is(get(d, w, "Q"), "6") && get(d, w, "PATH"), "%s %d: _putenv_s then: Q=%s PATH=%s", dll_name[d], w, txt(get(d, w, "Q")), txt(get(d, w, "PATH")));
+    *pe = NULL;
+    CHECK(!put(d, !w, "Q", "7") && is(get(d, w, "Q"), "7") && get(d, w, "PATH"), "%s %d: _putenv_s of the other kind: Q=%s PATH=%s", dll_name[d], w, txt(get(d, w, "Q")), txt(get(d, w, "PATH")));
+    put(d, w, "Q", "");
+}
+/* environ_is_NULL, as recorded: the process has a narrow table only */
+static void test_none(int d)
+{
+    char ***pe = d ? SYM(d, "_environ") : ((char ***(__cdecl *)(void))SYM(d, "__p__environ"))();
+    const char *const dn = dll_name[d], *g = get(d, 0, "PATH");
+    CHECK(g && strlen(g) > 9, "%s: PATH=%s", dn, txt(g));
+    *pe = NULL;
+    CHECK(!get(d, 0, "PATH") && !get(d, 0, "Q"), "%s: environ = NULL: PATH=%s", dn, txt(get(d, 0, "PATH")));
+    int n = put(d, 0, "Q", "6");
+    if (d) CHECK(!n && is(get(d, 0, "Q"), "6") && !get(d, 0, "PATH") && *pe && is((*pe)[0], "Q=6"), "%s: _putenv_s without a table: %d, Q=%s", dn, n, txt(get(d, 0, "Q")));
+    else CHECK(!n && !get(d, 0, "Q") && !get(d, 0, "PATH") && !*pe, "%s: _putenv_s without a table: %d, Q=%s", dn, n, txt(get(d, 0, "Q")));
+    CHECK(GetEnvironmentVariableA("PATH", NULL, 0) > 5, "%s: the process environment changed", dn);
+}
 static void test_table(int d, int w)
 {
     const char *const dn = dll_name[d];
@@ -124,13 +150,6 @@ static void test_table(int d, int w)
     CHECK(GetEnvironmentVariableA("PATH", NULL, 0) > 5, "%s %d: the process environment changed", dn, w);
     put(d, w, "Q", "");
 
-    /* environ = NULL */
-    *pe = NULL;
-    CHECK(!get(d, w, "PATH") && !get(d, w, "Q"), "%s %d: environ = NULL: PATH=%s", dn, w, txt(get(d, w, "PATH")));
-    n = put(d, w, "Q", "6");
-    if (d) CHECK(!n && is(get(d, w, "Q"), "6") && !get(d, w, "PATH") && *pe && is(narrow(w, (*pe)[0]), "Q=6"), "%s %d: _putenv_s without a table: %lu, Q=%s", dn, w, n, txt(get(d, w, "Q")));
-    else CHECK(!n && !get(d, w, "Q") && !get(d, w, "PATH") && !*pe, "%s %d: _putenv_s without a table: %lu, Q=%s", dn, w, n, txt(get(d, w, "Q")));
-    put(d, w, "Q", "");
     *pe = start;
     CHECK((g = get(d, w, "PATH")) && strlen(g) > 9, "%s %d: the first table again: PATH=%s", dn, w, txt(g));
 }
@@ -141,6 +160,25 @@ static DWORD WINAPI reads(void *arg)
     int d = (int)(intptr_t)arg;
     while (!g_stop) { const char *g = get(d, 0, "WHO"); if (!is(g, "a") && !is(g, "bb")) InterlockedIncrement(&g_wrong); }
     return 0;
+}
+static void *g_short[101];
+static DWORD WINAPI shortens(void *arg)
+{
+    (void)arg;
+    while (!g_stop) { *(void *volatile *)&g_short[1] = NULL; *(void *volatile *)&g_short[1] = "X=1"; }
+    return 0;
+}
+static void test_shortened(int d)   /* _putenv_s copies the program's table while another thread ends it earlier and later */
+{
+    void ***pe = table(d, 0), **start = *pe; int wrong = 0;
+    for (int i = 0; i < 100; i++) g_short[i] = "X=1";
+    g_stop = 0;
+    HANDLE t = CreateThread(NULL, 0, shortens, NULL, 0, NULL);
+    for (int i = 0; i < 1000; i++) { *pe = g_short; wrong += put(d, 0, "NEW", "1") || !is(get(d, 0, "X"), "1"); }
+    g_stop = 1;
+    WaitForSingleObject(t, INFINITE);
+    CHECK(!wrong, "%s: %d wrong answers while the table was shortened", dll_name[d], wrong);
+    *pe = start; put(d, 0, "NEW", "");
 }
 static void test_threads(int d)   /* one thread changes the pointer and the variables while others read */
 {
@@ -177,7 +215,14 @@ static int child(int argc, char **argv)
         for (int i = 0; i < 4; i++) { char v[80] = "-"; GetEnvironmentVariableA(names[i], v, 80); out(v); out("|"); }
         return 44;
     }
+    if (!strcmp(argv[2], "block")) {
+        WCHAR *e = NULL; char b[300];
+        BOOL (WINAPI *make)(void **, HANDLE, BOOL) = (void *)GetProcAddress(LoadLibraryA("userenv"), "CreateEnvironmentBlock");
+        if (make((void **)&e, NULL, argc > 3)) for (; *e; e += wcslen(e) + 1) { snprintf(b, sizeof b, "%ls|", e); out(b); }
+        return 44;
+    }
     int d = atoi(argv[3]);
+    if (!strcmp(argv[2], "null")) { test_none(d); return fails; }
     const char *av[] = { "x", "child", "env", NULL }, *ev[] = { "A=1", NULL };
     FlsSetValue(FlsAlloc(fls_), (void *)1);
     ((intptr_t (__cdecl *)(const char *, const char *const *, const char *const *))SYM(d, "_execve"))(g_me, av, ev);
@@ -234,6 +279,20 @@ static void test_spawn(void)
         h = created(mode, NULL);
         CHECK(!strcmp(h, "FLS-callback A=1 SystemRoot "), "%s: _execve: [%s]", dn, h);
     }
+    /* CreateEnvironmentBlock names the system's variables, whatever its caller was started with (documented) */
+    static const char *const names[] = { "A", "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432",
+        "PROCESSOR_IDENTIFIER", "PROCESSOR_LEVEL", "PROCESSOR_REVISION", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "SystemRoot" };
+    SetEnvironmentVariableA("A", "1");
+    for (int inherit = 0; inherit < 2; inherit++) {
+        char want[4096] = "", v[300];
+        for (int i = 0; i < 15; i++) {
+            if (!inherit && (i == 0 || i == 6)) continue;
+            if (GetEnvironmentVariableA(names[i], v, 300)) sprintf(want + strlen(want), "%s=%s|", names[i], v);
+        }
+        h = created(inherit ? L"block inherit" : L"block", L"A=1\0SystemRoot=C:\\windows\0");
+        CHECK(!strcmp(h, want), "CreateEnvironmentBlock(%d) in a child with a small block:\n %s\n wanted\n %s", inherit, h, want);
+    }
+    SetEnvironmentVariableA("A", NULL);
     h = created(L"env", L"B=2\0");
     CHECK(!strcmp(h, "B=2 "), "CreateProcess with a block: the child has=[%s]", h);
     /* the block of a parent of the other kind, and what it means here (documented for WOW64; tests/shelldefaults.c has the recorded one) */
@@ -278,9 +337,15 @@ int main(int argc, char **argv)
     if (init) init();
     if (argc > 2 && !strcmp(part, "child")) return child(argc, argv);
     if (!strcmp(part, "tables")) {
+        for (int d = 0; d < 2; d++) {
+            WCHAR mode[] = { L'n', L'u', L'l', L'l', L' ', (WCHAR)(L'0' + d), 0 };
+            const char *h = created(mode, NULL);
+            CHECK(!*h, "a program of its own:\n%s", h);
+        }
+        for (int d = 0; d < 2; d++) for (int w = 0; w < 2; w++) test_one_of_two(d, w);
         AddVectoredExceptionHandler(1, opens_page);
         for (int d = 0; d < 2; d++) for (int w = 0; w < 2; w++) test_table(d, w);
-        for (int d = 0; d < 2; d++) test_threads(d);
+        for (int d = 0; d < 2; d++) { test_threads(d); test_shortened(d); }
     } else if (!strcmp(part, "spawn")) test_spawn();
     else if (!strcmp(part, "cost")) test_cost();
     else { printf("tables, spawn or cost\n"); return 2; }
