@@ -455,7 +455,8 @@ static __attribute__((noinline)) void user_thread_exit(tt_thread *t)
 }
 /* (bug: tt_xm_thread_exit's loop over an array of the thread had its end from the wrong pointer and wrote over what follows) */
 void tt_user_thread_exit(tt_thread *t) { tt_tls_pointer_check(); user_thread_exit(t); }
-/* TerminateThread stopped t for good, wherever it was: its windows and its queue stay, but nobody waits for an answer of it any more */
+/* TerminateThread stopped t for good, wherever it was, or t left its own end by another ExitThread: its windows and its queue stay, but
+ * nobody waits for an answer of it any more. Runs no program code; may come twice */
 void tt_user_thread_terminated(tt_thread *t)
 {
     struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);

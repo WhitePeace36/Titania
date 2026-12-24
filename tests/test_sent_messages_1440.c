@@ -1,8 +1,8 @@
 /* Messages sent to another thread (wave 1440: T-B, MSGQ-7). Sleeps are counted (voluntary_ctxt_switches), not milliseconds.
  *   (nothing)  inside one process: a sender sleeps once until it is answered (bug: it woke every 5 ms), and everything that ends
  *              its wait reaches it: the answer, ReplyMessage, a message sent to it, its timeout, a jump out of the window procedure,
- *              the window's end (also refused by a CBT hook), the thread's end (ExitThread, also again in its FLS callback, TerminateThread,
- *              on a fiber), a suspended receiver
+ *              the window's end (also refused by a CBT hook), the thread's end (ExitThread, also again in its FLS callback or a
+ *              window procedure, TerminateThread, on a fiber), a suspended receiver
  *   xproc      the same to another process: its connection's thread woke every 20 ms; also a sender that gives up, and a killed process
  *   late       under TITANIA_TEST_HOOKS=1: PostMessage to another process's window whose thread is just ending: error 1400, not 1816 */
 #include <windows.h>
@@ -64,7 +64,7 @@ static int answering(DWORD pid, unsigned long long *sleeps)
 }
 
 /* ==== the receiver ==== */
-enum { M_SLEEP = WM_USER + 1, M_DESTROY, M_EXIT, M_PARK, M_OTHER_GOES, M_EXIT_LATER, M_REPLY, M_BACK, M_JUMP, M_FIBER, M_BACK_HERE, M_VALUE, M_COUNT, M_LATE, M_GO, M_FLS, M_FLS_FIBER, M_REFUSED };
+enum { M_SLEEP = WM_USER + 1, M_DESTROY, M_EXIT, M_PARK, M_OTHER_GOES, M_EXIT_LATER, M_REPLY, M_BACK, M_JUMP, M_FIBER, M_BACK_HERE, M_VALUE, M_COUNT, M_LATE, M_GO, M_FLS, M_FLS_FIBER, M_REFUSED, M_TWO_EXIT, M_TWO_RAISE };
 typedef struct {
     HWND h, h2;
     DWORD tid, in_time;
@@ -88,6 +88,35 @@ static void CALLBACK end_with_fls(void *p)
     WaitForSingleObject(r->go, 4000);
     end_thread();
 }
+/* raises an exception and goes on after it, by a handler in a frame of its own */
+#define GOES_ON 0xE0001440u
+EXCEPTION_DISPOSITION __cdecl __attribute__((used)) goes_on(EXCEPTION_RECORD *e, void *frame, CONTEXT *c, void *d)
+{ (void)frame; (void)c; (void)d; return e->ExceptionCode == GOES_ON ? ExceptionContinueExecution : ExceptionContinueSearch; }
+void __attribute__((used)) raise_it(void) { RaiseException(GOES_ON, 0, 0, NULL); }
+#ifdef _WIN64
+void raise_handled(void);
+__asm__(".text\n\t.seh_proc raise_handled\n\t.globl raise_handled\nraise_handled:\n\tsubq $40, %rsp\n\t.seh_stackalloc 40\n\t.seh_endprologue\n"
+        "\t.seh_handler goes_on, @except\n\tcall raise_it\n\tnop\n\taddq $40, %rsp\n\tret\n\t.seh_endproc\n");
+#else
+static __attribute__((noinline)) void raise_handled(void)
+{
+    volatile DWORD frame[2] = { __readfsdword(0), (DWORD)(uintptr_t)goes_on };
+    __writefsdword(0, (DWORD)(uintptr_t)frame);
+    raise_it();
+    __writefsdword(0, frame[0]);
+}
+#endif
+/* Two visible windows, the first active: at the thread's end its procedure may run once more, for the second (h2), which gets active */
+static volatile LONG in_end;   /* what it does then: 1 ExitThread, 2 an exception it handles */
+static void two_windows(receiver *r, LONG what)
+{
+    HWND w[2];
+    for (int i = 0; i < 2; i++) w[i] = CreateWindowExW(0, L"sent1440", L"two", WS_POPUP | WS_VISIBLE, 10, 10, 50, 50, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    SetForegroundWindow(w[0]);
+    CHECK(w[1] && GetActiveWindow() == w[0], "%p %p, active %p", w[0], w[1], GetActiveWindow());
+    r->i->h2 = w[1];
+    in_end = what;
+}
 static HWND window(void);
 static volatile HWND refused;
 static LRESULT CALLBACK refuses(int code, WPARAM w, LPARAM l)   /* a message to the new window waits; nothing is handled until its sender is back */
@@ -102,6 +131,10 @@ static LRESULT CALLBACK refuses(int code, WPARAM w, LPARAM l)   /* a message to 
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     receiver *r = me_r;
+    if (in_end && r && h == r->i->h2) {
+        if (InterlockedExchange(&in_end, 0) == 1) ExitThread(6);
+        raise_handled();
+    }
     switch (m) {
     case M_SLEEP: SetEvent(r->in); Sleep((DWORD)w); return 77;
     case M_GO: SetEvent(r->in); WaitForSingleObject(r->go, 4000); return 77;
@@ -127,6 +160,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
     case M_FIBER: ConvertThreadToFiber(NULL); SwitchToFiber(CreateFiber(0, fiber_parks, r)); return 0;
     case M_FLS: end_with_fls(r); return 0;
     case M_FLS_FIBER: ConvertThreadToFiber(NULL); SwitchToFiber(CreateFiber(0, end_with_fls, r)); return 0;
+    case M_TWO_EXIT: two_windows(r, 1); SetEvent(r->in); WaitForSingleObject(r->go, 4000); end_thread(); return 0;
+    case M_TWO_RAISE: two_windows(r, 2); end_with_fls(r); return 0;
     case M_REFUSED: {
         HHOOK hook = SetWindowsHookExW(WH_CBT, refuses, NULL, GetCurrentThreadId());
         HWND made = window();
@@ -312,7 +347,7 @@ static void test_here(void)
     PostThreadMessageW(r.i->tid, WM_QUIT, 0, 0);
     CHECK(!WaitForSingleObject(r.t, 2000), "no end");
 }
-/* the thread ends; how: M_EXIT in the procedure, M_EXIT_LATER, M_FLS and M_FLS_FIBER with another message waiting, M_PARK and M_FIBER by TerminateThread */
+/* the thread ends; how: M_EXIT in the procedure, M_EXIT_LATER, M_FLS, M_FLS_FIBER and M_TWO_* with another message waiting, M_PARK and M_FIBER by TerminateThread */
 static void test_end(UINT how, BOOL queued, UINT flags)
 {
     receiver r;
@@ -324,7 +359,7 @@ static void test_end(UINT how, BOOL queued, UINT flags)
     ta = begin(&a, r.i->h, how, 0, flags, flags ? 3500 : INFINITE, NULL);
     if (how != M_EXIT) CHECK(!WaitForSingleObject(r.in, 3000), "%s", what);
     if (queued) { tb = begin(&b, r.i->h2, M_VALUE, 1, SMTO_NORMAL, 3500, NULL); Sleep(40); }
-    if (how == M_EXIT_LATER || how == M_FLS || how == M_FLS_FIBER) SetEvent(r.go);
+    if (how != M_EXIT && how != M_PARK && how != M_FIBER) SetEvent(r.go);
     if (how == M_PARK || how == M_FIBER) CHECK(TerminateThread(r.t, 6), "error %lu", GetLastError());
     joined(ta, what); GONE(a.s, what); QUIET(a.s, what);
     if (tb) { joined(tb, what); GONE(b.s, what); }
@@ -372,7 +407,7 @@ static void test_other(void)
     CHECK(!s.r && s.e == ERROR_TIMEOUT, "%ld error %lu", (long)s.r, s.e); QUIET(s, "a timeout, another process's window");
     DWORD t0 = GetTickCount();
     while (answering(pid, &n) > 0 && GetTickCount() - t0 < 2000) Sleep(5);
-    CHECK(GetTickCount() - t0 < 2000, "the connection went after %lu ms", GetTickCount() - t0);
+    CHECK(GetTickCount() - t0 < 900 /* (the look once a second comes after 1000) */, "the connection went after %lu ms", GetTickCount() - t0);
     SetEvent(r.go);
     CHECK(sends(h, M_VALUE, 6, 0, 0, INFINITE).v == 7, "a message after a timeout");
     /* the window goes before its message is handled */
@@ -454,6 +489,8 @@ int main(int argc, char **argv)
         test_end(M_PARK, TRUE, 0);
         test_end(M_PARK, TRUE, SMTO_BLOCK);
         test_end(M_FIBER, FALSE, 0);
+        test_end(M_TWO_EXIT, TRUE, 0);
+        test_end(M_TWO_RAISE, TRUE, 0);
     }
     if (fails) { printf("%ld failures\n", fails); return 1; }
     printf("TEST_SENT_MESSAGES_1440 %sOK\n", *mode ? strcat(strcpy((char[16]){ 0 }, mode), " ") : "");

@@ -10046,4 +10046,5 @@ src/user32_window.cpp            ^test_sent_messages_1440\b
 src/process_thread.cpp           ^test_sent_messages_1440 \(
 src/process.cpp                  ^test_sent_messages_1440( xproc)? \(
 src/process_suspend.cpp          ^test_sent_messages_1440 xproc\b
+src/sync.cpp                     ^test_sent_messages_1440 \(
 tests/test_sent_messages_1440.c  ^test_sent_messages_1440\b
