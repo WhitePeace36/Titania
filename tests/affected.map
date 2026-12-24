@@ -11419,4 +11419,5 @@ src/ntdll_obj.cpp              ^test_one_object_1440 rights\b
 src/proton_ntdll.cpp           ^test_one_object_1440 rights\b
 src/kernel32_sysinfo.cpp       ^test_one_object_1440 rights\b
 src/kernel32_vm.cpp            ^test_one_object_1440 rights\b
+src/kernel32_more.cpp          ^test_one_object_1440 rights\b
 tests/test_one_object_1440.c   ^test_one_object_1440\b

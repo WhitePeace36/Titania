@@ -168,6 +168,8 @@ static int c_ntview(HANDLE h)
 }
 static int c_extend(HANDLE h) { LARGE_INTEGER n; n.QuadPart = 1; return by_status(extend(h, &n)); }
 static int c_section(HANDLE h) { HANDLE s = CreateFileMappingA(h, NULL, PAGE_READWRITE, 0, 0, NULL); int r = by_error(s != NULL); if (s) CloseHandle(s); return r; }
+/* past the check of the rights it is the privilege that is missing */
+static int c_valid(HANDLE h) { BOOL ok = SetFileValidData(h, 4096); return !ok && GetLastError() == ERROR_PRIVILEGE_NOT_HELD ? 0 : by_error(ok); }
 static int c_token(HANDLE h) { ULONG v, n; return by_status(qtoken(h, 12 /* TokenSessionId */, &v, 4, &n)); }
 static int c_job(HANDLE h) { JOBOBJECT_BASIC_LIMIT_INFORMATION l; memset(&l, 0, sizeof l); return by_error(SetInformationJobObject(h, JobObjectBasicLimitInformation, &l, sizeof l)); }
 static int c_event(HANDLE h) { LONG v[2]; return by_status(qevent(h, 0, v, 8, NULL)); }
@@ -212,6 +214,7 @@ static void rights(void)
     SetFilePointer(f, 4096, NULL, FILE_BEGIN); SetEndOfFile(f);
     s = CreateFileMappingA(f, NULL, PAGE_READWRITE, 0, 0, NULL);
     race("NtExtendSection", s, SECTION_MAP_READ, c_extend, 0);
+    DuplicateHandle(me, f, me, &p, 0, FALSE, DUPLICATE_SAME_ACCESS); race("SetFileValidData", p, GENERIC_READ, c_valid, 0);
     race("CreateFileMapping", f, GENERIC_READ, c_section, 0);
     race("MapViewOfFile", CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL), SECTION_MAP_READ, c_view, 0);
     race("NtMapViewOfSection", CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL), SECTION_MAP_READ, c_ntview, 0);
