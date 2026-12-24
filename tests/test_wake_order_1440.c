@@ -507,7 +507,8 @@ static void test_signals(void)
         for (int way = 0; way < WAYS && on; way++) for (int what = 0; what < 4 && on; what++) if (what != 2 || k < PULSE) on = signals_row(k, way, what);
     }
 }
-static DWORD WINAPI limited_waiter(void *ms) { return WaitForSingleObject(obj, (DWORD)(INT_PTR)ms); }
+static volatile LONG returned;
+static DWORD WINAPI limited_waiter(void *ms) { DWORD r = WaitForSingleObject(obj, (DWORD)(INT_PTR)ms); returned = 1; while (stay) Sleep(0); return r; }
 static DWORD WINAPI signal_rounds(void *arg)
 {
     for (LONG i = 1; i <= (LONG)(INT_PTR)arg; i++) {
@@ -558,16 +559,20 @@ static void test_moments(void)
         CHECK(takes(t), "%s: suspended while it began to wait: it does not get the signal", signal_name[k]);
         CloseHandle(t); CloseHandle(b); CloseHandle(obj);
     }
-    /* its time is over while it is suspended: the signal is for it or stays there, and without one it is a timeout */
-    for (int with = 0; with < 2; with++) {
-        obj = make(AUTO); t = start(limited_waiter, 20); CHECK(wait_queued(t), "the thread does not wait");
+    /* its time is over while it is suspended: the signal is for it or stays there, and without one it is a timeout. (Suspended only after
+     * its wait had returned, on a busy computer: the same holds, and once more with more time) */
+    for (int with = 0, in_time; with < 2; with++) for (int ms = 20;; ms *= 2) {
+        obj = make(AUTO); returned = 0; stay = 1; t = start(limited_waiter, ms);
+        while (queued(t) < 1 && !returned) SwitchToThread();
         stop(t);
-        Sleep(30);
+        in_time = !returned;
+        Sleep(ms + 10);
         if (with) give(AUTO);
-        ResumeThread(t);
+        stay = 0; ResumeThread(t);
         CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &r), "a suspended wait with a time limit does not end");
         CHECK(poll(AUTO) == (with && r == WAIT_TIMEOUT ? WAIT_OBJECT_0 : WAIT_TIMEOUT) && (with || r == WAIT_TIMEOUT), "signal %d, the wait ended with %lu: lost or given twice", with, r);
         CloseHandle(t); CloseHandle(obj);
+        if (in_time) break;
     }
     /* the signal comes from SignalObjectAndWait */
     obj = make(AUTO); t = start_way(SINGLE); b = start_way(SINGLE);
