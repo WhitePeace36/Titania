@@ -1090,9 +1090,16 @@ class ShellFolderViewImpl final : public IShellView3, public IDropTarget_u32,
         PropKey_u32 key{};
         PropBox *box = nullptr;
     };
+    struct SortCol_u32 {
+        GUID fmtid;
+        DWORD pid;
+        int direction;
+    };
+    static_assert(sizeof(SortCol_u32) == 24, "SORTCOLUMN ABI size");
     pthread_mutex_t view_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     PropKey_u32 group_key_{};
     BOOL group_asc_ = TRUE;
+    std::vector<SortCol_u32> sort_cols_;
     std::vector<ViewItem> items_;
     std::vector<ViewPropEntry> view_props_;
 
@@ -1810,11 +1817,39 @@ public:
     HRESULT WINAPI GetSortColumnCount(int *columns) override
     {
         if (!columns || !tt_mem_writable(columns, sizeof(*columns))) return E_POINTER;
-        *columns = 0;
+        tt::ScopedLock l(view_mtx_);
+        *columns = (int)sort_cols_.size();
         return S_OK;
     }
-    HRESULT WINAPI SetSortColumns(const void *, int) override { return S_OK; }
-    HRESULT WINAPI GetSortColumns(void *, int) override { return S_OK; }
+    HRESULT WINAPI SetSortColumns(const void *rgSortColumns, int cColumns) override
+    {
+        if (cColumns < 0 || cColumns > 64) return E_INVALIDARG;
+        std::vector<SortCol_u32> cols;
+        if (cColumns > 0) {
+            if (!rgSortColumns) return E_INVALIDARG;
+            if (!tt_probe_read_array(rgSortColumns, (size_t)cColumns, sizeof(SortCol_u32))) return E_POINTER;
+            cols.resize((size_t)cColumns);
+            memcpy(cols.data(), rgSortColumns, (size_t)cColumns * sizeof(SortCol_u32));
+        }
+        tt::ScopedLock l(view_mtx_);
+        sort_cols_ = std::move(cols);
+        return S_OK;
+    }
+    HRESULT WINAPI GetSortColumns(void *rgSortColumns, int cColumns) override
+    {
+        if (cColumns <= 0 || !rgSortColumns) return E_INVALIDARG;
+        if (!tt_probe_write_array(rgSortColumns, (size_t)cColumns, sizeof(SortCol_u32))) return E_POINTER;
+        memset(rgSortColumns, 0, (size_t)cColumns * sizeof(SortCol_u32));
+        std::vector<SortCol_u32> snap;
+        {
+            tt::ScopedLock l(view_mtx_);
+            snap = sort_cols_;
+        }
+        if (snap.empty()) return E_FAIL;
+        if ((size_t)cColumns < snap.size()) return E_INVALIDARG;
+        memcpy(rgSortColumns, snap.data(), snap.size() * sizeof(SortCol_u32));
+        return S_OK;
+    }
     HRESULT WINAPI GetItem(int, const GUID &, void **ppv) override
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;

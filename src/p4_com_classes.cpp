@@ -3377,6 +3377,9 @@ struct _Stream_ : IDispatch {
 
 } // namespace tt_p4_com
 template <> inline constexpr const GUID *tt::disp_iid<tt_p4_com::_Stream_> = &tt_p4_com::IID__Stream_;
+template <> inline constexpr const GUID *tt::disp_iid<tt_p4_com::_Connection_> = &tt_p4_com::IID__Connection_;
+template <> inline constexpr const GUID *tt::disp_iid<tt_p4_com::_Recordset_> = &tt_p4_com::IID__Recordset_;
+template <> inline constexpr const GUID *tt::disp_iid<tt_p4_com::_Parameter_> = &tt_p4_com::IID__Parameter_;
 namespace tt_p4_com {
 static constexpr tt::DispMember kStream[] = {
     TT_DISP_GET(_Stream_, Size, 1), TT_DISP_GET(_Stream_, EOS, 2), TT_DISP_PROP(_Stream_, Position, 3),
@@ -3391,6 +3394,153 @@ static constexpr tt::DispMember kStream[] = {
     TT_DISP_METHOD(_Stream_, Cancel, "", 21),
 };
 static constexpr tt::DispTable kStreamTable = { kStream, std::size(kStream) };
+
+static constexpr tt::DispMember kADOConnection[] = {
+    TT_DISP_GET(_Connection_, Properties, 500),
+    TT_DISP_PROP(_Connection_, ConnectionString, 0),
+    TT_DISP_PROP(_Connection_, CommandTimeout, 2),
+    TT_DISP_PROP(_Connection_, ConnectionTimeout, 3),
+    TT_DISP_GET(_Connection_, Version, 4),
+    TT_DISP_METHOD(_Connection_, Close, "", 5),
+    TT_DISP_METHOD(_Connection_, Execute, " CommandText RecordsAffected? Options=-1", 6),
+    TT_DISP_METHOD(_Connection_, BeginTrans, "", 7),
+    TT_DISP_METHOD(_Connection_, CommitTrans, "", 8),
+    TT_DISP_METHOD(_Connection_, RollbackTrans, "", 9),
+    TT_DISP_METHOD(_Connection_, Open, " ConnectionString= UserID= Password= Options=-1", 10),
+    TT_DISP_GET(_Connection_, Errors, 11),
+    TT_DISP_PROP(_Connection_, DefaultDatabase, 12),
+    TT_DISP_PROP(_Connection_, IsolationLevel, 13),
+    TT_DISP_PROP(_Connection_, Attributes, 14),
+    TT_DISP_PROP(_Connection_, CursorLocation, 15),
+    TT_DISP_PROP(_Connection_, Mode, 16),
+    TT_DISP_PROP(_Connection_, Provider, 17),
+    TT_DISP_GET(_Connection_, State, 18),
+    TT_DISP_METHOD(_Connection_, OpenSchema, " Schema Restrictions? SchemaID?", 19),
+    TT_DISP_METHOD(_Connection_, Cancel, "", 21),
+};
+static constexpr tt::DispTable kADOConnectionTable = { kADOConnection, std::size(kADOConnection) };
+
+static constexpr tt::DispMember kADOParameter[] = {
+    TT_DISP_GET(_Parameter_, Properties, 500),
+    TT_DISP_PROP(_Parameter_, Name, 1),
+    TT_DISP_PROP(_Parameter_, Value, 0),
+    TT_DISP_PROP(_Parameter_, Type, 2),
+    TT_DISP_PROP(_Parameter_, Direction, 3),
+    TT_DISP_PROP(_Parameter_, Precision, 4),
+    TT_DISP_PROP(_Parameter_, NumericScale, 5),
+    TT_DISP_PROP(_Parameter_, Size, 6),
+    TT_DISP_METHOD(_Parameter_, AppendChunk, " Val", 7),
+    TT_DISP_PROP(_Parameter_, Attributes, 8),
+};
+static constexpr tt::DispTable kADOParameterTable = { kADOParameter, std::size(kADOParameter) };
+
+static constexpr tt::DispMember kADOCommand[] = {
+    TT_DISP_GET(_Command_, Properties, 500),
+    TT_DISP_GET(_Command_, ActiveConnection, 1),
+    tt::disp_put<&_Command_::put_ActiveConnection>("ActiveConnection", 1),
+    tt::disp_putref<&_Command_::putref_ActiveConnection>("ActiveConnection", 1),
+    TT_DISP_PROP(_Command_, CommandText, 2),
+    TT_DISP_PROP(_Command_, CommandTimeout, 3),
+    TT_DISP_PROP(_Command_, Prepared, 4),
+    TT_DISP_METHOD(_Command_, Execute, " RecordsAffected? Parameters? Options=-1", 5),
+    TT_DISP_METHOD(_Command_, CreateParameter, " Name= Type=0 Direction=1 Size=0 Value?", 6),
+    TT_DISP_GET(_Command_, Parameters, 0),
+    TT_DISP_PROP(_Command_, CommandType, 7),
+    TT_DISP_PROP(_Command_, Name, 8),
+    TT_DISP_GET(_Command_, State, 9),
+    TT_DISP_METHOD(_Command_, Cancel, "", 10),
+    TT_DISP_GET(_Command_, CommandStream, 11),
+    tt::disp_putref<&_Command_::putref_CommandStream>("CommandStream", 11),
+    TT_DISP_PROP(_Command_, Dialect, 12),
+    TT_DISP_PROP(_Command_, NamedParameters, 13),
+};
+static constexpr tt::DispTable kADOCommandTable = { kADOCommand, std::size(kADOCommand) };
+
+static constexpr tt::DispMember kADORecord[] = {
+    TT_DISP_GET(_Record_, Properties, 500),
+    TT_DISP_GET(_Record_, ActiveConnection, 1),
+    tt::disp_put<&_Record_::put_ActiveConnection>("ActiveConnection", 1),
+    tt::disp_putref<&_Record_::putref_ActiveConnection>("ActiveConnection", 1),
+    TT_DISP_GET(_Record_, State, 2),
+    TT_DISP_GET(_Record_, Source, 3),
+    tt::disp_put<&_Record_::put_Source>("Source", 3),
+    tt::disp_putref<&_Record_::putref_Source>("Source", 3),
+    TT_DISP_PROP(_Record_, Mode, 4),
+    TT_DISP_GET(_Record_, ParentURL, 5),
+    TT_DISP_METHOD(_Record_, MoveRecord, " Source= Destination= UserName= Password= Options=-1 Async=0", 6),
+    TT_DISP_METHOD(_Record_, CopyRecord, " Source= Destination= UserName= Password= Options=-1 Async=0", 7),
+    TT_DISP_METHOD(_Record_, DeleteRecord, " Source= Async=0", 8),
+    TT_DISP_METHOD(_Record_, Open, " Source? ActiveConnection? Mode=0 CreateOptions=-1 Options=-1 UserName= Password=", 9),
+    TT_DISP_METHOD(_Record_, Close, "", 10),
+    TT_DISP_GET(_Record_, Fields, 0),
+    TT_DISP_GET(_Record_, RecordType, 11),
+    TT_DISP_METHOD(_Record_, GetChildren, "", 12),
+    TT_DISP_METHOD(_Record_, Cancel, "", 13),
+};
+static constexpr tt::DispTable kADORecordTable = { kADORecord, std::size(kADORecord) };
+
+static constexpr tt::DispMember kADORecordset[] = {
+    TT_DISP_GET(_Recordset_, Properties, 500),
+    TT_DISP_PROP(_Recordset_, AbsolutePosition, 1000),
+    TT_DISP_GET(_Recordset_, ActiveConnection, 1001),
+    tt::disp_put<&_Recordset_::put_ActiveConnection>("ActiveConnection", 1001),
+    tt::disp_putref<&_Recordset_::putref_ActiveConnection>("ActiveConnection", 1001),
+    TT_DISP_GET(_Recordset_, BOF, 0x3EA),
+    TT_DISP_PROP(_Recordset_, Bookmark, 1003),
+    TT_DISP_PROP(_Recordset_, CacheSize, 1004),
+    TT_DISP_PROP(_Recordset_, CursorType, 1005),
+    TT_DISP_GET(_Recordset_, EOF, 0x3EE),
+    TT_DISP_GET(_Recordset_, Fields, 0),
+    TT_DISP_PROP(_Recordset_, LockType, 1008),
+    TT_DISP_PROP(_Recordset_, MaxRecords, 1009),
+    TT_DISP_GET(_Recordset_, RecordCount, 0x3F2),
+    TT_DISP_GET(_Recordset_, Source, 1011),
+    tt::disp_put<&_Recordset_::put_Source>("Source", 1011),
+    tt::disp_putref<&_Recordset_::putref_Source>("Source", 1011),
+    TT_DISP_METHOD(_Recordset_, AddNew, " FieldList? Values?", 1012),
+    TT_DISP_METHOD(_Recordset_, CancelUpdate, "", 1013),
+    TT_DISP_METHOD(_Recordset_, Close, "", 0x3F6),
+    TT_DISP_METHOD(_Recordset_, Delete, " AffectRecords=1", 1015),
+    TT_DISP_METHOD(_Recordset_, GetRows, " Rows=-1 Start? Fields?", 1016),
+    TT_DISP_METHOD(_Recordset_, Move, " NumRecords Start?", 1017),
+    TT_DISP_METHOD(_Recordset_, MoveNext, "", 1018),
+    TT_DISP_METHOD(_Recordset_, MovePrevious, "", 1019),
+    TT_DISP_METHOD(_Recordset_, MoveFirst, "", 1020),
+    TT_DISP_METHOD(_Recordset_, MoveLast, "", 1021),
+    TT_DISP_METHOD(_Recordset_, Open, " Source? ActiveConnection? CursorType=-1 LockType=-1 Options=-1", 1022),
+    TT_DISP_METHOD(_Recordset_, Requery, " Options=-1", 1023),
+    TT_DISP_METHOD(_Recordset_, Update, " Fields? Values?", 1025),
+    TT_DISP_PROP(_Recordset_, AbsolutePage, 1047),
+    TT_DISP_GET(_Recordset_, EditMode, 1026),
+    TT_DISP_PROP(_Recordset_, Filter, 1030),
+    TT_DISP_GET(_Recordset_, PageCount, 1050),
+    TT_DISP_PROP(_Recordset_, PageSize, 1048),
+    TT_DISP_PROP(_Recordset_, Sort, 1031),
+    TT_DISP_GET(_Recordset_, Status, 1029),
+    TT_DISP_GET(_Recordset_, State, 0x41E),
+    TT_DISP_METHOD(_Recordset_, UpdateBatch, " AffectRecords=3", 1035),
+    TT_DISP_METHOD(_Recordset_, CancelBatch, " AffectRecords=3", 1049),
+    TT_DISP_PROP(_Recordset_, CursorLocation, 1051),
+    TT_DISP_METHOD(_Recordset_, NextRecordset, " RecordsAffected?", 1052),
+    TT_DISP_METHOD(_Recordset_, Supports, " CursorOptions", 1036),
+    TT_DISP_PROP_OF(_Recordset_, Collect, " Index", -8),
+    TT_DISP_PROP(_Recordset_, MarshalOptions, 1053),
+    TT_DISP_METHOD(_Recordset_, Find, " Criteria SkipRecords=0 SearchDirection=1 Start?", 1058),
+    TT_DISP_METHOD(_Recordset_, Cancel, "", 1055),
+    TT_DISP_GET(_Recordset_, DataSource, 1056),
+    tt::disp_putref<&_Recordset_::putref_DataSource>("DataSource", 1056),
+    TT_DISP_GET(_Recordset_, ActiveCommand, 1061),
+    TT_DISP_PROP(_Recordset_, StayInSync, 1063),
+    TT_DISP_METHOD(_Recordset_, GetString, " StringFormat=2 NumRows=-1 ColumnDelimeter= RowDelimeter= NullExpr=", 1062),
+    TT_DISP_PROP(_Recordset_, DataMember, 1064),
+    TT_DISP_METHOD(_Recordset_, CompareBookmarks, " Bookmark1 Bookmark2", 1065),
+    TT_DISP_METHOD(_Recordset_, Clone, " LockType=-1", 1034),
+    TT_DISP_METHOD(_Recordset_, Resync, " AffectRecords=3 ResyncValues=2", 1024),
+    TT_DISP_METHOD(_Recordset_, Seek, " KeyValues SeekOption=1", 1066),
+    TT_DISP_PROP(_Recordset_, Index, 1067),
+    TT_DISP_METHOD(_Recordset_, Save, " Destination? PersistFormat=0", 1057),
+};
+static constexpr tt::DispTable kADORecordsetTable = { kADORecordset, std::size(kADORecordset) };
 
 /* ---- Shared COM Error / ConnectionPoint / OLE DB Rowset / ADO Collection helpers ---- */
 
@@ -4088,6 +4238,58 @@ struct Parameters_ : _DynaCollection_ {
     virtual HRESULT WINAPI get_Item(VARIANT index, _Parameter_ **object) = 0;
 };
 
+static constexpr tt::DispMember kADOProperties[] = {
+    TT_DISP_GET(Properties_, Count, 1),
+    tt::disp_method<&Properties_::_NewEnum>("_NewEnum", tt::DISPID_NEWENUM_),
+    TT_DISP_METHOD(Properties_, Refresh, "", 2),
+    tt::disp_get<&Properties_::get_Item>("Item Index", 0),
+};
+static constexpr tt::DispTable kADOPropertiesTable = { kADOProperties, std::size(kADOProperties) };
+
+static constexpr tt::DispMember kADOField[] = {
+    TT_DISP_GET(Field_, Properties, 500),
+    TT_DISP_GET(Field_, ActualSize, 1109),
+    TT_DISP_PROP(Field_, Attributes, 1114),
+    TT_DISP_PROP(Field_, DefinedSize, 1103),
+    TT_DISP_GET(Field_, Name, 1100),
+    TT_DISP_PROP(Field_, Type, 1102),
+    TT_DISP_PROP(Field_, Value, 0),
+    TT_DISP_PROP(Field_, Precision, 1112),
+    TT_DISP_PROP(Field_, NumericScale, 1113),
+    TT_DISP_METHOD(Field_, AppendChunk, " Data", 1107),
+    TT_DISP_METHOD(Field_, GetChunk, " Length", 1108),
+    TT_DISP_GET(Field_, OriginalValue, 1104),
+    TT_DISP_GET(Field_, UnderlyingValue, 1105),
+    TT_DISP_GET(Field_, DataFormat, 1115),
+    tt::disp_putref<&Field_::putref_DataFormat>("DataFormat", 1115),
+    TT_DISP_GET(Field_, Status, 1116),
+};
+static constexpr tt::DispTable kADOFieldTable = { kADOField, std::size(kADOField) };
+
+static constexpr tt::DispMember kADOFields[] = {
+    TT_DISP_GET(Fields_, Count, 1),
+    tt::disp_method<&Fields_::_NewEnum>("_NewEnum", tt::DISPID_NEWENUM_),
+    TT_DISP_METHOD(Fields_, Refresh, "", 2),
+    tt::disp_get<&Fields_::get_Item>("Item Index", 0),
+    TT_DISP_METHOD(Fields_, _Append, " Name Type DefinedSize=0 Attrib=-1", 3),
+    TT_DISP_METHOD(Fields_, Delete, " Index", 4),
+    TT_DISP_METHOD(Fields_, Append, " Name Type DefinedSize=0 Attrib=-1 FieldValue?", 5),
+    TT_DISP_METHOD(Fields_, Update, "", 6),
+    TT_DISP_METHOD(Fields_, Resync, " ResyncValues=2", 7),
+    TT_DISP_METHOD(Fields_, CancelUpdate, "", 8),
+};
+static constexpr tt::DispTable kADOFieldsTable = { kADOFields, std::size(kADOFields) };
+
+static constexpr tt::DispMember kADOParameters[] = {
+    TT_DISP_GET(Parameters_, Count, 1),
+    tt::disp_method<&Parameters_::_NewEnum>("_NewEnum", tt::DISPID_NEWENUM_),
+    TT_DISP_METHOD(Parameters_, Refresh, "", 2),
+    TT_DISP_METHOD(Parameters_, Append, " Object", 3),
+    TT_DISP_METHOD(Parameters_, Delete, " Index", 4),
+    tt::disp_get<&Parameters_::get_Item>("Item Index", 0),
+};
+static constexpr tt::DispTable kADOParametersTable = { kADOParameters, std::size(kADOParameters) };
+
 class ADOPropertiesObj final : public tt::Com<ADOPropertiesObj, Properties_> {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -4102,8 +4304,7 @@ public:
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(Properties_, kADOPropertiesTable)
     HRESULT WINAPI get_Count(LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER; *c = 0; return S_OK; }
     HRESULT WINAPI _NewEnum(IUnknown **o) override
     {
@@ -4124,6 +4325,15 @@ struct ADOErrors_ : IDispatch {
     virtual HRESULT WINAPI Clear() = 0;
 };
 
+static constexpr tt::DispMember kADOErrors[] = {
+    TT_DISP_GET(ADOErrors_, Count, 1),
+    tt::disp_method<&ADOErrors_::_NewEnum>("_NewEnum", tt::DISPID_NEWENUM_),
+    TT_DISP_METHOD(ADOErrors_, Refresh, "", 2),
+    tt::disp_get<&ADOErrors_::get_Item>("Item Index", 0),
+    TT_DISP_METHOD(ADOErrors_, Clear, "", 3),
+};
+static constexpr tt::DispTable kADOErrorsTable = { kADOErrors, std::size(kADOErrors) };
+
 class ADOErrorsObj final : public tt::Com<ADOErrorsObj, ADOErrors_> {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -4138,8 +4348,7 @@ public:
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(ADOErrors_, kADOErrorsTable)
     HRESULT WINAPI get_Count(LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER; *c = 0; return S_OK; }
     HRESULT WINAPI _NewEnum(IUnknown **o) override
     {
@@ -4234,8 +4443,7 @@ public:
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(Field_, kADOFieldTable)
     HRESULT WINAPI get_Properties(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
@@ -4395,8 +4603,7 @@ public:
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(Fields_, kADOFieldsTable)
     void lazy_load_columns();
     HRESULT WINAPI get_Count(LONG *c) override
     {
@@ -4526,8 +4733,7 @@ public:
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(Parameters_, kADOParametersTable)
     HRESULT WINAPI get_Count(LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *c = (LONG)items_.size(); pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI _NewEnum(IUnknown **o) override
     {
@@ -5730,23 +5936,7 @@ public:
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override
-    {
-        static const DispEntry kTbl[] = { { "State", 0x41E }, { "BOF", 0x3EA }, { "EOF", 0x3EE }, { "RecordCount", 0x3F2 }, { "Close", 0x3F6 } };
-        return dispatch_get_ids(kTbl, 5, g, nm, n, ids);
-    }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
-    {
-        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        if (id == 0x3F6 && (flags & DISPATCH_METHOD_)) return Close();
-        if (flags & DISPATCH_PROPERTYGET_) {
-            if (id == 0x41E) { LONG s = 0; get_State(&s); if (res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = s; } return S_OK; }
-            if (id == 0x3EA) { VARIANT_BOOL b = VARIANT_TRUE; get_BOF(&b); if (res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = b; } return S_OK; }
-            if (id == 0x3EE) { VARIANT_BOOL b = VARIANT_TRUE; get_EOF(&b); if (res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = b; } return S_OK; }
-            if (id == 0x3F2) { ADO_LONGPTR_ c = 0; get_RecordCount(&c); if (res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = (LONG)c; } return S_OK; }
-        }
-        return DISP_E_MEMBERNOTFOUND;
-    }
+    TT_DISPATCH_BY_NAME(_Recordset_, kADORecordsetTable)
     HRESULT WINAPI get_Properties(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
@@ -7088,8 +7278,7 @@ public:
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(_Parameter_, kADOParameterTable)
 
     HRESULT WINAPI get_Properties(IUnknown **o) override
     {
@@ -7334,25 +7523,7 @@ public:
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override
-    {
-        static const DispEntry kTbl[] = {
-            { "ConnectionString", 0 }, { "Version", 4 }, { "Close", 5 }, { "Provider", 17 }, { "State", 18 }
-        };
-        return dispatch_get_ids(kTbl, 5, g, nm, n, ids);
-    }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
-    {
-        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        if (id == 5 && (flags & DISPATCH_METHOD_)) return Close();
-        if (flags & DISPATCH_PROPERTYGET_) {
-            if (id == 0) { BSTR b = nullptr; HRESULT hr = get_ConnectionString(&b); if (hr < 0) return hr; if (res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); return S_OK; }
-            if (id == 4) { BSTR b = nullptr; HRESULT hr = get_Version(&b); if (hr < 0) return hr; if (res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); return S_OK; }
-            if (id == 17) { BSTR b = nullptr; HRESULT hr = get_Provider(&b); if (hr < 0) return hr; if (res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); return S_OK; }
-            if (id == 18) { LONG s = 0; get_State(&s); if (res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = s; } return S_OK; }
-        }
-        return DISP_E_MEMBERNOTFOUND;
-    }
+    TT_DISPATCH_BY_NAME(_Connection_, kADOConnectionTable)
 
     HRESULT WINAPI get_Properties(IUnknown **o) override
     {
@@ -7569,8 +7740,7 @@ public:
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(_Command_, kADOCommandTable)
 
     HRESULT WINAPI get_Properties(IUnknown **o) override
     {
@@ -7773,8 +7943,7 @@ public:
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(_Record_, kADORecordTable)
 
     HRESULT WINAPI get_Properties(IUnknown **o) override
     {

@@ -361,10 +361,68 @@ void cache_write(const std::string &url, const std::vector<BYTE> &data)
     write_file_atomic(p, data.data(), data.size(), 0600);
 }
 
+/* ---- Bounded negative cache for unreachable CRL/OCSP URLs (CLR-55b) ---- */
+constexpr uint64_t NEG_CACHE_TTL_MS = 300000; /* 5 minutes */
+constexpr size_t NEG_CACHE_MAX = 256;
+struct NegEntry {
+    uint64_t until_ms = 0;
+    DWORD err = ERROR_INTERNET_TIMEOUT_;
+};
+pthread_mutex_t g_neg_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<std::string, NegEntry> g_neg_cache;
+
+uint64_t mono_ms_early()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+bool neg_cache_hit(const std::string &key, DWORD *err_out)
+{
+    const uint64_t now = mono_ms_early();
+    tt::ScopedLock lk(g_neg_cache_mu);
+    auto it = g_neg_cache.find(key);
+    if (it == g_neg_cache.end()) return false;
+    if (now >= it->second.until_ms) {
+        g_neg_cache.erase(it);
+        return false;
+    }
+    if (err_out) *err_out = it->second.err;
+    return true;
+}
+
+void neg_cache_put(const std::string &key, DWORD err)
+{
+    const uint64_t now = mono_ms_early();
+    tt::ScopedLock lk(g_neg_cache_mu);
+    if (g_neg_cache.size() >= NEG_CACHE_MAX && g_neg_cache.find(key) == g_neg_cache.end()) {
+        for (auto it = g_neg_cache.begin(); it != g_neg_cache.end();) {
+            if (now >= it->second.until_ms) it = g_neg_cache.erase(it);
+            else ++it;
+        }
+        if (g_neg_cache.size() >= NEG_CACHE_MAX) {
+            auto oldest = g_neg_cache.begin();
+            for (auto it = g_neg_cache.begin(); it != g_neg_cache.end(); ++it)
+                if (it->second.until_ms < oldest->second.until_ms) oldest = it;
+            g_neg_cache.erase(oldest);
+        }
+    }
+    g_neg_cache[key] = { now + NEG_CACHE_TTL_MS, err ? err : ERROR_INTERNET_TIMEOUT_ };
+}
+
+void neg_cache_erase(const std::string &key)
+{
+    tt::ScopedLock lk(g_neg_cache_mu);
+    g_neg_cache.erase(key);
+}
+
 void cache_delete(const std::string &url)
 {
     std::string p = cache_path_for_url(url);
     if (!p.empty()) unlink(p.c_str());
+    neg_cache_erase(url);
+    neg_cache_erase("ocsp:" + url);
 }
 
 bool fetch_file_url(const std::string &url, size_t max_bytes, std::vector<BYTE> &out, DWORD &err_out)
@@ -713,13 +771,19 @@ int check_cert_against_crl(const CERT_CONTEXT *cert, const CRL_CONTEXT *crl, con
     return 0;
 }
 
-bool cert_has_rev_urls(const CERT_CONTEXT *cert)
+bool cert_has_cdp_urls(const CERT_CONTEXT *cert)
 {
     UrlCollection col;
     collect_cert_cdp(cert, NID_crl_distribution_points, col);
     if (!col.urls.empty()) return true;
     collect_cert_cdp(cert, NID_freshest_crl, col);
-    if (!col.urls.empty()) return true;
+    return !col.urls.empty();
+}
+
+bool cert_has_rev_urls(const CERT_CONTEXT *cert)
+{
+    if (cert_has_cdp_urls(cert)) return true;
+    UrlCollection col;
     collect_cert_aia(cert, NID_ad_OCSP, col);
     return !col.urls.empty();
 }
@@ -950,12 +1014,15 @@ int check_cert_via_ocsp(const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer,
             if (r == -2) saw_stale = true;
         }
         if (cache_only || is_cancelled()) continue;
+        std::string nkey = "ocsp:" + url;
+        if (neg_cache_hit(nkey, nullptr)) continue;
         uint64_t now = mono_ms();
         if (now >= deadline) break;
         uint64_t rem = deadline - now;
         DWORD rem_ms = rem > (uint64_t)INT_MAX ? (DWORD)INT_MAX : (DWORD)rem;
         resp_der.clear();
         if (post_http_ocsp(url, req_der, rem_ms, resp_der)) {
+            neg_cache_erase(nkey);
             bool cacheable = false;
             int r = verify_ocsp_resp(resp_der, cid, xi, when, crl_now, reason_out, &cacheable);
             if (r >= 0) {
@@ -964,6 +1031,8 @@ int check_cert_via_ocsp(const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer,
                 break;
             }
             if (r == -2) saw_stale = true;
+        } else if (!is_cancelled()) {
+            neg_cache_put(nkey, ERROR_INTERNET_TIMEOUT_);
         }
     }
     OCSP_CERTID_free(cid);
@@ -1020,7 +1089,14 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
         }
         if (!from_cache) {
             if (dwRetrievalFlags & CRYPT_CACHE_ONLY_RETRIEVAL_) return fail(ERROR_FILE_NOT_FOUND_);
-            if (!fetch_http_url(url, dwTimeout, max_bytes, raw, http_status_ptr, err)) return fail(err);
+            if (!(dwRetrievalFlags & CRYPT_WIRE_ONLY_RETRIEVAL_) && !resync && neg_cache_hit(url, &err))
+                return fail(err);
+            if (!fetch_http_url(url, dwTimeout, max_bytes, raw, http_status_ptr, err)) {
+                if (err != ERROR_CANCELLED_ && !(dwRetrievalFlags & CRYPT_DONT_CACHE_RESULT_))
+                    neg_cache_put(url, err);
+                return fail(err);
+            }
+            neg_cache_erase(url);
             if (!(dwRetrievalFlags & CRYPT_DONT_CACHE_RESULT_)) cache_write(url, raw);
         }
         if (from_cache_out) *from_cache_out = from_cache;
@@ -1309,14 +1385,19 @@ static WINAPI BOOL tt_CryptFlushTimeValidObject(const char *pszFlushTimeValidOid
     default: return fail(E_NOT_FOUND);
     }
     DWORD cb = 0;
-    if (!tt_CryptGetObjectUrl(url_oid, pvPara, CRYPT_GET_URL_FROM_EXTENSION_, nullptr, &cb, nullptr, nullptr, nullptr) || !cb)
-        return TRUE;
-    std::vector<BYTE> buf(cb);
-    CRYPT_URL_ARRAY_ *arr = (CRYPT_URL_ARRAY_ *)buf.data();
-    if (tt_CryptGetObjectUrl(url_oid, pvPara, CRYPT_GET_URL_FROM_EXTENSION_, arr, &cb, nullptr, nullptr, nullptr)) {
-        for (DWORD i = 0; i < arr->cUrl; i++) {
-            if (arr->rgwszUrl[i]) cache_delete(w2u(arr->rgwszUrl[i]));
+    if (tt_CryptGetObjectUrl(url_oid, pvPara, CRYPT_GET_URL_FROM_EXTENSION_, nullptr, &cb, nullptr, nullptr, nullptr) && cb) {
+        std::vector<BYTE> buf(cb);
+        CRYPT_URL_ARRAY_ *arr = (CRYPT_URL_ARRAY_ *)buf.data();
+        if (tt_CryptGetObjectUrl(url_oid, pvPara, CRYPT_GET_URL_FROM_EXTENSION_, arr, &cb, nullptr, nullptr, nullptr)) {
+            for (DWORD i = 0; i < arr->cUrl; i++) {
+                if (arr->rgwszUrl[i]) cache_delete(w2u(arr->rgwszUrl[i]));
+            }
         }
+    }
+    if ((uintptr_t)pszFlushTimeValidOid == 3 /* TIME_VALID_OID_GET_CRL_FROM_CERT */) {
+        UrlCollection aia_ocsp;
+        collect_cert_aia((const CERT_CONTEXT *)pvPara, NID_ad_OCSP, aia_ocsp);
+        for (const auto &wu : aia_ocsp.urls) neg_cache_erase("ocsp:" + w2u(wu.data()));
     }
     return TRUE;
 }
@@ -1423,12 +1504,18 @@ static WINAPI BOOL tt_CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevT
             check_store(crl_store);
             for (DWORD s = 0; s < cCertStore && verdict < 0; s++) check_store(rgCertStore[s]);
         }
-        /* 2 & 3. Share one retrieval deadline across OCSP and CDP CRL fallback */
-        uint64_t rev_deadline = mono_ms() + (uint64_t)(timeout ? timeout : DEFAULT_TIMEOUT_MS);
+        /* 2 & 3. Share one retrieval deadline across OCSP and CDP CRL fallback;
+         * cap OCSP to half the budget when CDP URLs exist so a hanging OCSP server never starves CRL fallback (CLR-55b). */
+        uint64_t total_ms = (uint64_t)(timeout ? timeout : DEFAULT_TIMEOUT_MS);
+        uint64_t start_ms = mono_ms();
+        uint64_t rev_deadline = start_ms + total_ms;
         /* 2. Check OCSP via AIA OCSP URLs if not yet determined */
         if (verdict < 0 && issuer) {
             bool cache_only = (dwFlags & CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION_) != 0;
-            int r = check_cert_via_ocsp(cert, issuer, when, crl_now, cache_only, rev_deadline, &reason);
+            uint64_t ocsp_deadline = cert_has_cdp_urls(cert)
+                                     ? (start_ms + std::max<uint64_t>(1, total_ms / 2))
+                                     : rev_deadline;
+            int r = check_cert_via_ocsp(cert, issuer, when, crl_now, cache_only, ocsp_deadline, &reason);
             if (r == -2) saw_stale_crl = true;
             else if (r >= 0) verdict = r;
         }

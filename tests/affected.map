@@ -11947,3 +11947,15 @@ src/user32_misc.cpp                  ^test_window_perf_clip_1440\b
 src/user32_xproc.cpp                 ^test_window_perf_clip_1440\b
 src/user32_internal.h                ^test_window_perf_clip_1440\b
 tests/test_window_perf_clip_1440.c   ^test_window_perf_clip_1440\b
+
+# test_com_dataloss_1440: TDA-1, STL-6, KTM-4, CLR-55b, H7S-10, SCRO-4, OWN-5b
+src/urlmon.cpp                       ^test_com_dataloss_1440\b
+src/cfb.cpp                          ^test_com_dataloss_1440\b
+src/ole32_storage.cpp                ^test_com_dataloss_1440\b
+src/ntdll_ktm_syscalls.cpp           ^test_com_dataloss_1440 ktm4\b
+src/cryptnet.cpp                     ^test_com_dataloss_1440 clr55b\b
+src/crypt_chain.cpp                  ^test_com_dataloss_1440 clr55b\b
+src/shell32_ui.cpp                   ^test_com_dataloss_1440 core\b
+src/p4_com_classes.cpp               ^test_com_dataloss_1440 core\b
+src/oleaut32.cpp                     ^test_com_dataloss_1440 core\b
+tests/test_com_dataloss_1440.c       ^test_com_dataloss_1440\b

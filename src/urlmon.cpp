@@ -26,7 +26,10 @@
 #include "com_moniker.h"
 #include "util/ascii.h"
 #include "util/close_error.h"
+#include "util/fd_io.h"
+#include "util/file_save.h"
 #include "util/guid.h"
+#include "util/save_beside.h"
 #include "util/str_conv.h"
 #include "util/url_pct.h"
 #include "util/as_process.h"
@@ -12499,7 +12502,56 @@ static WINAPI HRESULT tt_URLDownloadToFileW(tt::IUnknown *pCaller, const WCHAR *
     auto wf = api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
     auto ch = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     auto df = api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
+    auto gfa = api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
     if (!cf || !wf || !ch) { stm->Release(); return E_FAIL_; }
+
+    /* TDA-1: preserve an existing regular file by downloading to a sibling temp file first,
+     * atomically renaming over target only on full success. Read-only/hidden/system/dir/locked
+     * targets fall through to CreateFileW so Win32 refusal semantics are preserved. */
+    std::string local_unix, beside;
+    int lfd = -1;
+    DWORD existing_attrs = gfa ? gfa((const WCHAR *)file_s.c_str()) : 0xFFFFFFFFu;
+    bool may_beside = (existing_attrs != 0xFFFFFFFFu) &&
+                      !(existing_attrs & (0x1u /* READONLY */ | 0x2u /* HIDDEN */ | 0x4u /* SYSTEM */ | 0x10u /* DIRECTORY */));
+    if (may_beside) {
+        std::string u8 = tt_u16_to_utf8(file_s);
+        char *up = tt_win_to_unix(u8.c_str());
+        if (up) {
+            local_unix = up;
+            free(up);
+            if (tt_save_share_check(local_unix.c_str())) {
+                stm->Release();
+                return INET_E_CANNOT_CONNECT_;
+            }
+            lfd = tt_save_beside(local_unix, beside);
+        }
+    }
+
+    if (lfd >= 0) {
+        stm->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+        BYTE buf[16384];
+        ULONG rd = 0;
+        HRESULT write_hr = S_OK;
+        for (;;) {
+            rd = 0;
+            HRESULT rhr = stm->Read(buf, sizeof buf, &rd);
+            if (FAILED(rhr)) { write_hr = rhr; break; }
+            if (rd == 0) break;
+            if (!tt_write_all_fd(lfd, buf, rd)) { write_hr = E_FAIL_; break; }
+        }
+        if (SUCCEEDED(write_hr) && tt_fd_close_error(lfd)) write_hr = E_FAIL_;
+        if (close(lfd) && SUCCEEDED(write_hr)) write_hr = E_FAIL_;
+        stm->Release();
+        if (SUCCEEDED(write_hr)) {
+            if (tt_save_share_check(local_unix.c_str()) || rename(beside.c_str(), local_unix.c_str()) != 0)
+                write_hr = E_FAIL_;
+        }
+        if (FAILED(write_hr)) {
+            unlink(beside.c_str());
+            return write_hr;
+        }
+        return S_OK;
+    }
 
     HANDLE hFile = cf((const WCHAR *)file_s.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr,
                       2 /* CREATE_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
@@ -12507,6 +12559,7 @@ static WINAPI HRESULT tt_URLDownloadToFileW(tt::IUnknown *pCaller, const WCHAR *
         stm->Release();
         return INET_E_CANNOT_CONNECT_;
     }
+    bool existed = (tt_get_last_error() == 183u /* ERROR_ALREADY_EXISTS */);
 
     /* Reset stream to start in case a callback read from it */
     stm->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
@@ -12528,7 +12581,7 @@ static WINAPI HRESULT tt_URLDownloadToFileW(tt::IUnknown *pCaller, const WCHAR *
     ch(hFile);
     stm->Release();
     if (FAILED(write_hr)) {
-        if (df) df((const WCHAR *)file_s.c_str());
+        if (!existed && df) df((const WCHAR *)file_s.c_str());
         return write_hr;
     }
     return S_OK;
