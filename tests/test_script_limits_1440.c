@@ -3,7 +3,9 @@
  * and what the review of that found (RSLM-1 to RSLM-5):
  *   test_script_limits_1440 levels | memory | recursion | timeout js|vbs
  *   test_script_limits_1440 levels SHAPE N     (one of the shapes, N levels; the measurement for the table in levels)
- *   test_script_limits_1440 cost put|get N     (for tests/count_instructions.py) */
+ *   test_script_limits_1440 cost put|get N     (for tests/count_instructions.py)
+ * and calls and arguments (RSLM-10 to RSLM-14, SCRO-1):
+ *   test_script_limits_1440  lists */
 #define COBJMACROS
 #include <windows.h>
 #include <ole2.h>
@@ -388,6 +390,29 @@ static void memory(void)   /* RSLM-3: no room for a text is error 7. The runner 
     stop();
 }
 
+/* SCRO-1 and its siblings: a property without arguments that gives a list, called with an index, asks the list */
+static void lists(void)
+{
+    static const struct { const char *file, *code, *out; } t[] = {
+        { "l1.vbs", "Dim f, d, s, i\nSet f = CreateObject(\"Scripting.FileSystemObject\")\nf.CreateFolder \"dir\"\nf.CreateFolder \"dir\\sub\"\nf.CreateTextFile(\"dir\\x.txt\").Close\nSet d = f.GetFolder(\"dir\")\nSet s = CreateObject(\"WScript.Shell\")\n"
+          "WScript.Echo WScript.Arguments(0) & \",\" & WScript.Arguments(1) & \",\" & WScript.Arguments.Item(1) & \",\" & WScript.Arguments.Count & \",\" & TypeName(WScript.Arguments(0))\n"
+          "WScript.Echo f.Drives(\"C:\").DriveLetter & d.Files(\"x.txt\").Name & d.SubFolders(\"sub\").Name & d.Files.Count & (s.SpecialFolders(\"Desktop\") = s.SpecialFolders.Item(\"Desktop\")) & TypeName(s.SpecialFolders(\"Desktop\"))\n"
+          "On Error Resume Next\ni = WScript.Arguments(2)\nWScript.Echo \"\" & (Err.Number <> 0)\nErr.Clear\nSet i = d.Files(\"none\")\nWScript.Echo Err.Number\n", "one,two 2,two 2,2,String\r\nCx.txtsub1TrueString\r\nTrue\r\n53\r\n" },
+        { "l2.js", "var f = new ActiveXObject('Scripting.FileSystemObject'), d = f.GetFolder('dir'), s = new ActiveXObject('WScript.Shell'), e;\n"
+          "WScript.Echo([WScript.Arguments(0), WScript.Arguments(1), WScript.Arguments.length, typeof WScript.Arguments].join());\n"
+          "WScript.Echo(f.Drives('C:').DriveLetter + d.Files('x.txt').Name + d.SubFolders('sub').Name + (s.SpecialFolders('Desktop') == s.SpecialFolders.Item('Desktop')) + typeof s.SpecialFolders('Desktop'));\n"
+          "try { WScript.Arguments(2); e = 'none'; } catch (x) { e = 'error'; } WScript.Echo(e);\n", "one,two 2,2,object\r\nCx.txtsubtruestring\r\nerror\r\n" } };
+    char dir[MAX_PATH], cmd[2 * MAX_PATH], out[1024];
+    GetTempPathA(sizeof dir, dir); SetCurrentDirectoryA(dir);
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+        FILE *f = fopen(t[i].file, "wb"); fputs(t[i].code, f); fclose(f);
+        snprintf(cmd, sizeof cmd, "cscript.exe //nologo %s one \"two 2\" 2>&1", t[i].file);
+        f = _popen(cmd, "rb"); CHECK(f != NULL, "%s does not start", cmd); if (!f) return;
+        size_t n = fread(out, 1, sizeof out - 1, f); out[n] = 0; int rc = _pclose(f);
+        CHECK(rc == 0 && !strcmp(out, t[i].out), "%s: exit code %d, \"%s\", not \"%s\"", t[i].file, rc, out, t[i].out);
+    }
+}
+
 /* RSLM-5: cscript //T:n and WScript.Timeout end a script that runs longer */
 static void timeout(const char *kind)   /* js or vbs */
 {
@@ -442,6 +467,7 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "place")) place();
     else if (!strcmp(mode, "recursion")) recursion();
     else if (!strcmp(mode, "memory")) memory();
+    else if (!strcmp(mode, "lists")) lists();
     else if (!strcmp(mode, "timeout") && argc > 2) timeout(argv[2]);
     else if (!strcmp(mode, "levels")) {
         if (argc > 3) { only = argv[2]; only_n = atoi(argv[3]); }
@@ -449,7 +475,7 @@ int main(int argc, char **argv)
         WaitForSingleObject(t, INFINITE); CloseHandle(t);
     }
     else if (!strcmp(mode, "cost") && argc > 3) cost(argv[2], atoi(argv[3]));
-    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | recursion | timeout js|vbs | cost put|get N");
+    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | recursion | timeout js|vbs | lists | cost put|get N");
     CoUninitialize();
     if (!fails) printf("SCRIPT LIMITS %s OK\n", mode);
     return fails != 0;

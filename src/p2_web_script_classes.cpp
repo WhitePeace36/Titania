@@ -1106,6 +1106,15 @@ static HRESULT disp_set_disp(VARIANT *res, IDispatch *d, HRESULT hr)
     return hr;
 }
 
+/* the value of a property that gives a list: list(3) asks the list for its default member with these arguments, as ITypeInfo::Invoke does */
+static HRESULT disp_set_list(VARIANT *res, IDispatch *d, HRESULT hr, WORD flags, DISPPARAMS *p)
+{
+    if (hr < 0 || !d || !p || !tt_mem_readable(p, sizeof *p) || !p->cArgs) return disp_set_disp(res, d, hr);
+    hr = d->Invoke(0 /* DISPID_VALUE */, GUID{}, 0, flags, p, res, nullptr, nullptr);
+    d->Release();
+    return hr;
+}
+
 static HRESULT disp_set_unk(VARIANT *res, IUnknown *u, HRESULT hr)
 {
     if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_UNKNOWN; res->punkVal = u; }
@@ -3660,8 +3669,8 @@ public:
         case 0x3f2: return ret_bstr(&FolderObj::get_Type);
         case 0x4b1: return Delete(VARIANT_FALSE);
         case 0x2710: { VARIANT_BOOL v = 0; HRESULT hr = get_IsRootFolder(&v); if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = v; } return hr; }
-        case 0x2711: { IFolderCollection_ *f = nullptr; HRESULT hr = get_SubFolders(&f); if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = f; } else if (f) f->Release(); return hr; }
-        case 0x2712: { IFileCollection_ *f = nullptr; HRESULT hr = get_Files(&f); if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = f; } else if (f) f->Release(); return hr; }
+        case 0x2711: { IFolderCollection_ *f = nullptr; HRESULT hr = get_SubFolders(&f); return disp_set_list(res, f, hr, flags, p); }
+        case 0x2712: { IFileCollection_ *f = nullptr; HRESULT hr = get_Files(&f); return disp_set_list(res, f, hr, flags, p); }
         default: return DISP_E_MEMBERNOTFOUND;
         }
     }
@@ -3854,7 +3863,7 @@ public:
         };
         return lookup_dispids(kNames, sizeof(kNames) / sizeof(kNames[0]), names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
         DISPPARAMS one;
         disp_snapshot(p, one);
@@ -3954,14 +3963,9 @@ public:
         case 0x2717: return ret_bstr_fn(&FileSystemObjectObj::GetBaseName);
         case 0x2718: return ret_bstr_fn(&FileSystemObjectObj::GetExtensionName);
         case 0x271a: /* Drives */ {
-            if (p->cArgs != 0) return DISP_E_BADPARAMCOUNT_;
             IDriveCollection_ *d = nullptr;
             HRESULT hr = get_Drives(&d);
-            if (hr >= 0) {
-                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = d; }
-                else if (d) d->Release();
-            }
-            return hr;
+            return disp_set_list(res, d, hr, flags, p);
         }
         case 0x271b: /* GetDrive */ {
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
@@ -5466,9 +5470,7 @@ public:
         case 0x64: { /* SpecialFolders */
             IWshCollection_ *col = nullptr;
             HRESULT hr = get_SpecialFolders(&col);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = col; }
-            else if (col) col->Release();
-            return hr;
+            return disp_set_list(res, col, hr, flags, p);
         }
         case 0xc8: { /* Environment */
             VARIANT *arg = (p->cArgs >= 1) ? &p->rgvarg[0] : nullptr;
@@ -29107,14 +29109,14 @@ public:
         };
         return lookup_dispids(kNames, 7, names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
         DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 0:     { BSTR b = nullptr; hr = get_Name(&b); return disp_set_bstr(res, b, hr); }
         case 0x3e8: { IDispatch *d = nullptr; hr = get_CodeObject(&d); return disp_set_disp(res, d, hr); }
-        case 0x3e9: { IScriptProcedureCollection_ *pc = nullptr; hr = get_Procedures(&pc); return disp_set_disp(res, pc, hr); }
+        case 0x3e9: { IScriptProcedureCollection_ *pc = nullptr; hr = get_Procedures(&pc); return disp_set_list(res, pc, hr, flags, p); }
         case 0x7d0: {
             BSTR b = nullptr; hr = disp_arg_bstr(p, 0, &b); if (hr < 0) return hr;
             hr = AddCode(b); tt_SysFreeString(b); return hr;
@@ -31079,10 +31081,10 @@ public:
             if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = v; }
             return hr;
         }
-        case 0x5e2: { IScriptModuleCollection_ *m = nullptr; HRESULT hr = get_Modules(&m); if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = m; } else if (m) m->Release(); return hr; }
+        case 0x5e2: { IScriptModuleCollection_ *m = nullptr; HRESULT hr = get_Modules(&m); return disp_set_list(res, m, hr, flags, p); }
         case 0x5e3: { IScriptError_ *e = nullptr; HRESULT hr = get_Error(&e); if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = e; } else if (e) e->Release(); return hr; }
         case 0x3e8: { IDispatch *d = nullptr; HRESULT hr = get_CodeObject(&d); if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = d; } else if (d) d->Release(); return hr; }
-        case 0x3e9: { IScriptProcedureCollection_ *pc = nullptr; HRESULT hr = get_Procedures(&pc); if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = pc; } else if (pc) pc->Release(); return hr; }
+        case 0x3e9: { IScriptProcedureCollection_ *pc = nullptr; HRESULT hr = get_Procedures(&pc); return disp_set_list(res, pc, hr, flags, p); }
         case 0x9c5: return Reset();
         case 0x7d0: { std::u16string s; HRESULT hr = get_arg0_u16(s); if (hr < 0) return hr; BSTR b = alloc_bstr(s); if (!b) return E_OUTOFMEMORY; hr = AddCode(b); tt_SysFreeString(b); return hr; }
         case 0x7d1: { std::u16string s; HRESULT hr = get_arg0_u16(s); if (hr < 0) return hr; BSTR b = alloc_bstr(s); if (!b) return E_OUTOFMEMORY; VARIANT tmp; tt_VariantInit(&tmp); hr = Eval(b, res ? res : &tmp); tt_SysFreeString(b); if (!res) tt_VariantClear(&tmp); return hr; }
