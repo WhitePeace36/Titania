@@ -2099,13 +2099,14 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
 
 /* ------------------------------------------------------------------ psapi (K32*) */
 
-static bool psapi_check_proc(HANDLE p, DWORD need = 0x0410u, bool any_of = false)
+/* The rights Windows 11 26100 asks for (run17 sweep212 q1440.limited.*): one of `query`, and `read`. bug: PROCESS_QUERY_LIMITED_INFORMATION was never enough */
+static bool psapi_check_proc(HANDLE p, DWORD query = 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */, DWORD read = 0x10 /* PROCESS_VM_READ */)
 {
     if (p == (HANDLE)(LONG_PTR)-1) return true;
     tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
     if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */); return false; }
     DWORD granted = tt_handle_access(p);
-    if (granted && (any_of ? !(granted & need) : (granted & need) != need)) {
+    if (granted && (!(granted & query) || (granted & read) != read)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return false;
     }
@@ -2478,7 +2479,7 @@ static DWORD psapi_module_filename_w(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 {
     if (!len) { tt_set_last_nt_error((NTSTATUS)0xC0000023u /* STATUS_BUFFER_TOO_SMALL */); return 0; }
-    if (!psapi_check_proc(p)) return 0;
+    if (!psapi_check_proc(p, h ? 0x400 : 0x1400, h ? 0x10 : 0)) return 0;
     DWORD saved = tt_get_last_error();
     WCHAR w[2048];
     DWORD n = psapi_module_filename_w(p, h, w, 2048);
@@ -2494,7 +2495,7 @@ static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, 
 static WINAPI DWORD tt_K32GetModuleFileNameExA(HANDLE p, HMODULE h, char *buf, DWORD len)
 {
     if (!len) { tt_set_last_nt_error((NTSTATUS)0xC0000023u /* STATUS_BUFFER_TOO_SMALL */); return 0; }
-    if (!psapi_check_proc(p)) return 0;
+    if (!psapi_check_proc(p, h ? 0x400 : 0x1400, h ? 0x10 : 0)) return 0;
     DWORD saved = tt_get_last_error();
     WCHAR w[2048];
     DWORD n = psapi_module_filename_w(p, h, w, 2048);
@@ -2548,7 +2549,7 @@ static WINAPI DWORD tt_K32GetProcessImageFileNameW(HANDLE p, WCHAR *buf, DWORD l
     static void *s_qip;
     if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess"))
         return get_proc_image_filename_via_nt(fn, p, buf, len);
-    if (!psapi_check_proc(p, 0x1400u /* PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */, true)) return 0;
+    if (!psapi_check_proc(p, 0x1400, 0)) return 0;
     DWORD saved = tt_get_last_error();
     WCHAR w[1024];
     DWORD n = psapi_module_filename_w(p, NULL, w, 1024);
@@ -2636,7 +2637,7 @@ struct MODULEINFO_ { void *lpBaseOfDll; DWORD SizeOfImage; void *EntryPoint; };
 static WINAPI BOOL tt_K32GetModuleInformation(HANDLE p, HMODULE h, MODULEINFO_ *mi, DWORD cb)
 {
     if (cb < sizeof *mi) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
-    if (!psapi_check_proc(p)) return FALSE;
+    if (!psapi_check_proc(p, 0x400 /* (whether the limited right is enough is not recorded) */)) return FALSE;
     MODULEINFO_ info = {};
     DWORD rpid = 0;
     bool found = false;
@@ -4900,7 +4901,7 @@ static WINAPI BOOL tt_GetProcessMitigationPolicy(HANDLE p, int policy, void *buf
     }         /* ProcessMitigationOptionsMask: system-wide, ignores handle */
     if (p != (HANDLE)(LONG_PTR)-1) {
         if (!tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
-        if (!tt_process_access_ok(p, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+        if (!tt_process_access_ok(p, policy == 0 ? 0x400 : 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION; DEP: sweep212 q1440.limited.* */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     }
     if (policy == 17) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);   /* ProcessUserPointerAuthPolicy: ARM64 only */
     if (!tt_mem_writable(buf, len)) return set_error_ret(ERROR_NOACCESS, FALSE);
