@@ -621,6 +621,7 @@ void tt_loader::modlist_synchronize(void)
 
 /* takes a module out of the lists (also a module whose imports could not be resolved: never found
  * again, never attached, its mapping stays). Its next pointer stays, so a reader on it walks on. */
+extern void tt_dbg_dll_gone(const tt_module *m);   /* debugapi.cpp */
 void tt_loader::module_unlink(tt_module *m)
 {
     for (tt_module **pp = &tt_modules; *pp; pp = &(*pp)->next) if (*pp == m) { __atomic_store_n(pp, m->next, __ATOMIC_RELEASE); modtab_update(m, false); break; }
@@ -630,6 +631,7 @@ void tt_loader::module_unlink(tt_module *m)
                               &m->ldr->HashLinks, &m->ldr->NodeModuleLink };
         for (LIST_ENTRY *e : ls) list_unlink(e);
     }
+    if (tt_dbg_on) tt_dbg_dll_gone(m);
 }
 
 /* A builtin whose last reference went (on: false), or that is loaded again. Its image and its entry stay for the next
@@ -648,6 +650,7 @@ void tt_loader::builtin_listed(tt_module *m, bool on)
         if (!on) list_unlink(l.link);
         else if (!list_linked(l.link)) list_append(l.head, l.link);
     }
+    if (!on && tt_dbg_on) tt_dbg_dll_gone(m);
 }
 
 /* v (modules unloaded together) in reverse InInitializationOrderModuleList order, dependents first; those not on
@@ -6669,6 +6672,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
              * callbacks either. No static TLS slot left: the load fails, its TLS would alias the program's block */
             if (!failed && !skip_imports && !tls_register(m)) { ierr = 8 /* ERROR_NOT_ENOUGH_MEMORY */; failed = true; }
             if (failed) {
+                if (tt_dbg_on) tt_dbg_dll(m, false);   /* (a debugger that attached meanwhile was told of it) */
                 module_unlink(m);
                 modlist_synchronize();
                 drop_refs_to(m);   /* a cycle member it loaded (B in A->B->A) recorded m in its import_deps */

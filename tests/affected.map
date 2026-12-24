@@ -11351,3 +11351,13 @@ src/file_map.cpp                ^test_vm_edges_1440 codes\b
 src/loader_builtin.cpp          ^test_vm_edges_1440 codes\b
 tests/test_vm_edges_1440.c      ^test_vm_edges_1440 (kuser|open|valid|codes)\b
 tests/vm_edges_1440.inc         ^test_vm_edges_1440 codes\b
+src/hbroker.cpp            ^test_remote_wait_1440\b
+src/debugapi.cpp           ^test_remote_wait_1440\b
+src/process.cpp            ^test_remote_wait_1440\b
+src/process_thread.cpp     ^test_remote_wait_1440\b
+src/proclist.cpp           ^test_remote_wait_1440\b
+src/spawn.cpp              ^test_remote_wait_1440\b
+src/sync.cpp               ^test_remote_wait_1440\b
+src/loader_api.cpp         ^test_remote_wait_1440\b
+tests/no_thread_pidfd.py   ^test_remote_wait_1440\b
+tests/test_remote_wait_1440.c ^test_remote_wait_1440\b

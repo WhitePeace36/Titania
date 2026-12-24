@@ -117,9 +117,15 @@ static int child_attach(void)
 }
 static volatile LONG reattach_up;
 static DWORD WINAPI reattach_thread(void *p) { (void)p; InterlockedIncrement(&reattach_up); Sleep(INFINITE); return 0; }
-static int child_reattach(int threads)
+static HANDLE reattach_event(const char *what, const char *id, BOOL make)
 {
-    HANDLE ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, "dbgtest_reattach"), go = OpenEventA(SYNCHRONIZE, FALSE, "dbgtest_reattach_go");
+    char name[80];
+    snprintf(name, sizeof name, "dbgtest_reattach_%s_%s", what, id);
+    return make ? CreateEventA(NULL, TRUE, FALSE, name) : OpenEventA(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, name);
+}
+static int child_reattach(int threads, const char *id)
+{
+    HANDLE ready = reattach_event("ready", id, FALSE), go = reattach_event("go", id, FALSE);
     if (!ready || !go || dbgtest(9, 0, NULL) != 1) return 100;
     for (int i = 0; i < threads; i++) CloseHandle(CreateThread(NULL, 0, reattach_thread, NULL, 0, NULL));
     while (reattach_up < threads) Sleep(1);
@@ -1084,10 +1090,14 @@ static void test_low_attach(void)
 /* Attach, detach before the first answer, attach again: the second attach goes on (row DCX-4: the port thread of the first one read the second one's
  * port and swallowed its answer; no event any more, the program frozen). Two threads that read a port take turns and only the last answer counts,
  * one for each thread of the program comes before it: with an even and an odd number of threads */
-static void test_reattach_with(const char *child)
+static void test_reattach_with(int threads)
 {
     PROCESS_INFORMATION pi;
-    HANDLE ready = CreateEventA(NULL, TRUE, FALSE, "dbgtest_reattach"), go = CreateEventA(NULL, TRUE, FALSE, "dbgtest_reattach_go");
+    /* names of its own for each child (TKB-1: one of another run was set already, the child ended before the second attach: error 5) */
+    char id[32], child[64];
+    snprintf(id, sizeof id, "%lu_%d", GetCurrentProcessId(), threads);
+    snprintf(child, sizeof child, "child reattach %d %s", threads, id);
+    HANDLE ready = reattach_event("ready", id, TRUE), go = reattach_event("go", id, TRUE);
     CHECK(start_child(child, 0, &pi) != NULL);
     if (!pi.hProcess) return;
     CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
@@ -1104,10 +1114,10 @@ static void test_reattach_with(const char *child)
     }
     CHECK(code == 7);
     TerminateProcess(pi.hProcess, 1);   /* (when it hangs) */
-    CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);   /* (the next child uses the same names) */
+    CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(ready); CloseHandle(go);
 }
-static void test_reattach(void) { test_reattach_with("child reattach 1"); test_reattach_with("child reattach 2"); }
+static void test_reattach(void) { test_reattach_with(1); test_reattach_with(2); }
 
 /* L5: DebugBreakProcess whose break-in thread cannot start (the debuggee's broker starts it, a thread without a TEB):
  * an error, the debuggee goes on (bug: the failure's last error went through the missing TEB: it crashed) */
@@ -1925,7 +1935,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[2], "attach")) return child_attach();
         if (!strcmp(argv[2], "sleep")) return child_sleep();
         if (!strcmp(argv[2], "raisestep")) return child_raisestep(argc >= 4 ? atoi(argv[3]) : 0);
-        if (!strcmp(argv[2], "reattach") && argc >= 4) return child_reattach(atoi(argv[3]));
+        if (!strcmp(argv[2], "reattach") && argc >= 5) return child_reattach(atoi(argv[3]), argv[4]);
         if (!strcmp(argv[2], "wideout")) return child_wideout();
         if (!strcmp(argv[2], "holdlock")) return child_holdlock();
         if (!strcmp(argv[2], "hostile") && argc >= 5) return child_hostile((DWORD)atoi(argv[3]), argv[4]);
