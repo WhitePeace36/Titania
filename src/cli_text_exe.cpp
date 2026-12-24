@@ -274,7 +274,7 @@ static int xcopy_walk(const ws &src_dir, const ws &pat, const ws &dst_dir, const
         out(u"Insufficient memory or path too deep\n");
         return 4;
     }
-    if (list_denied(src_dir)) {   /* Win11 26100: q1440.prog.xcopy_*: /S leaves it out, /E ends there, /E /C goes on */
+    if (!opt.list_only && list_denied(src_dir)) {   /* Win11 26100: q1440.prog.xcopy_*: /S leaves it out, /E ends there, /E /C goes on */
         if (!opt.empty) return 0;
         out(u"Access denied\nUnable to create directory - " + dst_dir.substr(0, dst_dir.size() - 1) + u"\n");
         if (opt.cont_err) return 0;
@@ -294,7 +294,7 @@ static int xcopy_walk(const ws &src_dir, const ws &pat, const ws &dst_dir, const
             if (rc) { FindClose_()(h); return rc; }
         } while (FindNextFileW_()(h, &fd));
     }
-    if (list_broke_off(src_dir) && !opt.cont_err) { if (h != BAD_H) FindClose_()(h); return 5; }
+    if (!(opt.list_only && GetLastError_()() == 5 /* /L goes on */) && list_broke_off(src_dir) && !opt.cont_err) { if (h != BAD_H) FindClose_()(h); return 5; }
     if (h != BAD_H) FindClose_()(h);
     if (!opt.sub && !opt.empty) return 0;
     h = FindFirstFileW_()(W(src_dir + u"*"), &fd);
@@ -452,7 +452,7 @@ static int xcopy_main()
         }
         int rc = xcopy_walk(sdir, u"*", ddir, opt, copied, any_found);
         if (rc) return rc;
-        if (list_denied(sdir)) out(u"File not found - *.*\n");
+        if (!opt.list_only && list_denied(sdir)) out(u"File not found - *.*\n");
         copied_line(copied);
         return 0;
     }
@@ -499,8 +499,8 @@ static int xcopy_main()
         out(u"Cannot perform a cyclic copy\n");
         return 4;
     }
-    if (list_denied(sdir)) {
-        if (opt.empty && !opt.list_only) ensure_dir_recursive(ddir);
+    if (!opt.list_only && list_denied(sdir)) {
+        if (opt.empty) ensure_dir_recursive(ddir);
         out(u"Access is denied.\r\r\n");   /* (the system's text, through a text-mode stream) */
         return 5;
     }
