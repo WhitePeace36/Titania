@@ -1,0 +1,28 @@
+#pragma once
+/* The exit code of a process where everybody finds it: in the page its process list entry shares (proclist.cpp). Whoever ends
+ * the process writes it, the first one counts: the process itself (tt_own_exit_claim; also in a signal handler) or the one that
+ * terminates it. Whoever opens the process maps the page then and keeps it: its file goes with the process. */
+#include "titania.h"
+#include <memory>
+struct tt_exit_code { uint32_t code, state; };   /* as tt_spawn_shared's exit_code and exited: 0 runs, 2 being written, 1 written */
+static_assert(offsetof(tt_spawn_shared, exited) == offsetof(tt_spawn_shared, exit_code) + 4 && sizeof(tt_exit_code) == 8, "one layout");
+typedef std::shared_ptr<tt_exit_code> tt_exit_ref;
+
+/* false: another end came first */
+static inline bool tt_exit_claim(tt_exit_code *e, uint32_t code)
+{
+    return tt_spawn_claim_exit((tt_spawn_shared *)((char *)e - offsetof(tt_spawn_shared, exit_code)), code);
+}
+/* bounded: one that died or was stopped between claim and publish would hold up the caller for ever */
+static inline bool tt_exit_read(const tt_exit_code *e, uint32_t *code)
+{
+    uint32_t s;
+    for (int spins = 0; (s = __atomic_load_n(&e->state, __ATOMIC_ACQUIRE)) == 2 && spins < 1000; spins++) sched_yield();
+    if (s != 1) return false;
+    *code = e->code;
+    return true;
+}
+/* this process ends with code: for its creator and for everybody who opened it. False: another end came first, its code stays */
+bool tt_own_exit_claim(uint32_t code);
+/* the exit code of the process pid that started at `start` (tt_proc_start's), also when it has ended and is not reaped yet */
+tt_exit_ref tt_proclist_exit_code(DWORD pid, uint64_t start);

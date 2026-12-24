@@ -991,7 +991,7 @@ void tt_exit_process(int code)
     }
     __atomic_store_n(&exit_code_claimed, code, __ATOMIC_RELEASE);
     __atomic_store_n(&tt_process_exiting, 1, __ATOMIC_RELEASE);
-    if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)code);   /* claim early so racing threads cannot overwrite with 0xc0000005 */
+    tt_own_exit_claim((uint32_t)code);   /* claim early so racing threads cannot overwrite with 0xc0000005 */
     exit_on_own_stack(code);
 }
 static void exit_teardown(int code)
@@ -1032,7 +1032,7 @@ volatile int tt_process::shutdown_in_progress;   /* RtlDllShutdownInProgress */
 static bool shutdown_in_detach;
 static void shutdown_watchdog(int, siginfo_t *, void *)
 {
-    if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, shutdown_code);
+    tt_own_exit_claim(shutdown_code);
     /* the message must not block the exit: TITANIA_LOG (a file) or stderr when it is a file, else a
      * non-blocking reopen of stderr (a pipe nobody reads, a stopped terminal: the line is dropped) */
     static const char msg_detach[] = "titania: ExitProcess: DLL_PROCESS_DETACH did not finish within 5 s, ending the process\n";
@@ -1507,7 +1507,7 @@ static DWORD terminate_for_peer(tt_thread *t, DWORD code)
     terminate_thread(t, code);
     if (__atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL) && __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL) == 0) {
         tt_console_exit();   /* the terminal's mode */
-        if (!tt_spawn_info || tt_spawn_claim_exit(tt_spawn_info, code)) kill(getpid(), SIGKILL);
+        if (tt_own_exit_claim(code)) kill(getpid(), SIGKILL);
         for (;;) pause();
     }
     return 0;

@@ -26,6 +26,7 @@ extern void tt_complete_io_apc(tt_thread *th, void (WINAPI *apc)(DWORD, DWORD, v
 extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
 #include "nls.h"
 #include "util/ascii.h"
+#include "util/exit_code.h"
 #include "util/completing.h"
 #include "util/guest_probe.h"
 #include "util/host_move.h"
@@ -3958,7 +3959,7 @@ static WINAPI BOOL tt_CommConfigDialogA(const char *name, HWND hwnd, void *cc)
 static WINAPI void tt_FatalExit(int exit_code)
 {
     fprintf(stderr, "FatalExit(%d)\n", exit_code);
-    if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)exit_code);
+    tt_own_exit_claim((uint32_t)exit_code);
     tt_console_exit();   /* the terminal's mode */
     _exit(exit_code);
 }
