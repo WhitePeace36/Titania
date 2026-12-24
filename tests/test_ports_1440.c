@@ -448,8 +448,8 @@ static void one_port(const char *t, const char *exe, BOOL inherit)
         DWORD got = 0, bad = 0;
         for (DWORD i = 0; i < 40000; i++) if (!PostQueuedCompletionStatus(port, i, 7, NULL)) { CHECK(0, "%s: post %lu of 40000: %lu", t, i, GetLastError()); break; }
         ULONGLONG sum = 0;
-        while (take(port, got < 40000 ? 1000 : 0, &n, &key, &ov)) { got++; bad += key != 7; sum += n; }
-        CHECK(got == 40000 && !bad && sum == 40000ull * 39999 / 2, "%s: %lu of 40000 came", t, got);
+        while (take(port, got < 40000 ? 1000 : 0, &n, &key, &ov)) { got++; bad += key != 7 || n != got - 1; sum += n; }
+        CHECK(got == 40000 && !bad && sum == 40000ull * 39999 / 2, "%s: %lu of 40000 came, %lu not in their order", t, got, bad);
     }
     /* the last handle here is closed: the thread that waits is told */
     th = CreateThread(NULL, 0, waits_before, &w, 0, NULL);

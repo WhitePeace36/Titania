@@ -366,9 +366,10 @@ TT_AI tt_thread *hand_over(port *p, waiter *w, const packet &pk)
  * every such process holds open. The kernel keeps them in order and whole, whoever ends. Posts get here by `sink`, looks by
  * `closed`: a port that is not shared pays for neither. One thread per process gives the packets to the threads that wait; while
  * some wait, the process has byte 0 of the pipe locked, so that no other one takes what is theirs.
- * shortcut: a full pipe (32768 packets) leaves the rest in the poster's process until there is room; they end with it */
+ * shortcut: a full pipe (32768 packets) leaves the rest in the poster's process (shared_port::more) until there is room; they end with it */
 struct shared_port {
     int pipe, kick; tt_object *obj;
+    port more;   /* its ring: what did not fit into the pipe, newer than what is there. p's own stays empty, so that a look asks here */
     bool parked, end, waiting, theirs;   /* parked: packets, but no waiter: the thread looks at `kick` only; theirs: they are for waiting threads of another process */
     int rounds;                          /* ... which have not taken them for so long (it may be stopped) */
 };
@@ -393,13 +394,21 @@ void port_kick(port *p) { const uint64_t one = 1; p->sh->parked = false; (void)!
 bool pipe_some(const port *p) { return tt_poll_fd_eintr(p->sh->pipe, POLLIN, 0) > 0; }
 bool others_wait(const port *p) { return tt_byte_held(p->sh->pipe, 0); }
 void shared_waiting(port *p, bool on) { if (p->sh->waiting != on) { tt_byte_lock(p->sh->pipe, 0, on ? F_RDLCK : F_UNLCK); p->sh->waiting = on; } }
+/* lock held: what is in p's own ring (from before it was shared, or of a post that began then) */
+void ring_to_more(port *p)
+{
+    for (packet k; p->count && ring_push(&p->sh->more, p->ring[p->head]);) {
+        ring_take(p, &k, 1);
+        if (k.deferred_iosb) ms_write_deferred_iosb(k.deferred_iosb, k.status, k.bytes);   /* (nobody else can) */
+    }
+}
 /* lock held: are there packets? The object is signaled then. *wake: with a reference, when threads wait for it */
 bool shared_publish(port *p, tt_object **wake = nullptr)
 {
     const bool in = pipe_some(p);
     if (!in) p->sh->rounds = 0;
     p->sh->theirs = in && p->sh->rounds < 200 && others_wait(p);
-    const bool some = p->count || (in && !p->sh->theirs);
+    const bool some = p->count || p->sh->more.count || (in && !p->sh->theirs);
     tt_object *o = p->sh->obj;
     (void)__atomic_exchange_n(&o->u.iocp.queued, (some ? 1u : 0u) | (uint32_t)p->closed << 31, __ATOMIC_SEQ_CST);
     if (some && wake && __atomic_load_n(&o->wait_head, __ATOMIC_SEQ_CST) && tt_object_try_ref(o)) *wake = o;
@@ -414,13 +423,15 @@ void *port_pump(void *a)
         tt_object *o = nullptr;
         port_lock(p);
         if (p->sh->end) break;
-        while (p->count && pipe_put(p, p->ring[p->head])) ring_take(p, &pk, 1);
+        port &m = p->sh->more;
+        ring_to_more(p);
+        while (m.count && pipe_put(p, m.ring[m.head])) ring_take(&m, &pk, 1);
         if (p->waiters && pipe_take(p, &pk, 1)) t = hand_over(p, p->waiters, pk);
         shared_waiting(p, p->waiters != nullptr);
         const bool some = shared_publish(p, &o), theirs = p->sh->theirs && !p->waiters, more = p->waiters && (some || p->sh->theirs);
         p->sh->parked = some && !p->waiters;
         p->sh->rounds += theirs;
-        pollfd x[2] = { { p->sh->kick, POLLIN, 0 }, { p->sh->pipe, (short)((p->sh->parked || theirs ? 0 : POLLIN) | (p->count ? POLLOUT : 0)), 0 } };
+        pollfd x[2] = { { p->sh->kick, POLLIN, 0 }, { p->sh->pipe, (short)((p->sh->parked || theirs ? 0 : POLLIN) | (m.count ? POLLOUT : 0)), 0 } };
         port_release(p);
         if (t) { wake_thread(t); iocp_thread_unref(t); }
         port_region_leave();
@@ -445,7 +456,8 @@ WINAPI __attribute__((noinline, cold)) size_t ms_shared_take(port *p, packet *ou
         usleep(50);
         port_lock(p);
     }
-    const size_t n = pipe_take(p, out, max);
+    size_t n = pipe_take(p, out, max);
+    n += ring_take(&p->sh->more, out + n, max - n);
     if (!n && wait) shared_waiting(p, true);
     if ((!shared_publish(p) || (!n && wait)) && p->sh->parked) port_kick(p);
     return n;
@@ -458,8 +470,8 @@ WINAPI __attribute__((noinline, cold)) int ms_call_sink(port *p, ULONG_PTR key, 
     const packet pk = { key, ov, status, bytes, 0, nullptr };
     tt_object *wake = nullptr;
     port_lock(p);
-    bool ok = !p->count && pipe_put(p, pk);
-    if (!ok && (ok = ring_push(p, pk))) port_kick(p);
+    bool ok = !p->sh->more.count && pipe_put(p, pk);
+    if (!ok && (ok = ring_push(&p->sh->more, pk))) port_kick(p);
     shared_publish(p, &wake);
     if (announced) __atomic_sub_fetch(&p->announced, 1u, __ATOMIC_RELEASE);
     port_unlock(p);
@@ -478,7 +490,7 @@ bool port_share(port *p, int from)
     close(e[0]); if (e[1] >= 0) close(e[1]);
     if (pipe < 0) return false;
     const int kick = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    shared_port *sh = kick >= 0 ? new (std::nothrow) shared_port{ pipe, kick, p->obj, false, false, false, false, 0 } : nullptr;
+    shared_port *sh = kick >= 0 ? new (std::nothrow) shared_port{ pipe, kick, p->obj, {}, false, false, false, false, 0 } : nullptr;
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 128 << 10);
     port_lock(p);
@@ -487,8 +499,7 @@ bool port_share(port *p, int from)
         p->sh = sh; p->obj = nullptr;
         shared_waiting(p, p->waiters != nullptr);
         __atomic_or_fetch(&p->closed, PORT_SHARED, __ATOMIC_RELEASE);
-        for (uint32_t i = 0; i < p->count; i++)
-            if (packet &k = p->ring[(p->head + i) & (p->cap - 1)]; k.deferred_iosb) { ms_write_deferred_iosb(k.deferred_iosb, k.status, k.bytes); k.deferred_iosb = nullptr; }
+        ring_to_more(p);
         __atomic_store_n(&p->sink, &shared_sink, __ATOMIC_SEQ_CST);
     }
     port_unlock(p);
@@ -2876,7 +2887,7 @@ static WINAPI LONG tt_NtQueryIoCompletion(HANDLE h, ULONG info_class, void *buf,
     if (LONG err = iocp_ref(h, 0x1 /* IO_COMPLETION_QUERY_STATE */, o)) return err;
     port *p = port_of(o.get());
     ULONG depth = p ? (ULONG)__atomic_load_n(&p->count, __ATOMIC_ACQUIRE) : 0;
-    if (int n = 0; p && p->sh && !ioctl(p->sh->pipe, FIONREAD, &n)) depth += (ULONG)n / (ULONG)sizeof(wire);
+    if (int n = 0; p && p->sh && !ioctl(p->sh->pipe, FIONREAD, &n)) depth += p->sh->more.count + (ULONG)n / (ULONG)sizeof(wire);
     memcpy(buf, &depth, sizeof depth);
     if (ret_len) memcpy(ret_len, &need, sizeof need);
     return 0;
