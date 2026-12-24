@@ -172,6 +172,15 @@ void tt_user32::update_pointer_mode(void)
 
 /* for DirectInput: the active top-level window (read from the input thread too) and exclusive mouse mode */
 HWND tt_user_active_window(void) { return __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED); }
+/* another thread took the foreground from h and h's thread has not looked at its messages since (queue_async_fg): h can get
+ * it back without any message */
+bool tt_user_deactivation_waits(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w || !w->thread || !__atomic_load_n(&w->thread->msgq, __ATOMIC_ACQUIRE)) return false;
+    queue_ref qr(w->thread);
+    return qr.q != &dead_queue && __atomic_load_n(&qr.q->active_hwnd, __ATOMIC_ACQUIRE) == h;
+}
 void tt_user_dinput_exclusive_mouse(bool on)
 {
     pthread_mutex_lock(&input_state_lock);
@@ -179,6 +188,18 @@ void tt_user_dinput_exclusive_mouse(bool on)
     pointer_mode_cache_invalidate_locked();
     pthread_mutex_unlock(&input_state_lock);
     update_pointer_mode();
+}
+/* its window h is not the active one any more (any thread): the thread of the one that is looks at the pointer, or h's */
+void tt_user_dinput_exclusive_mouse_lost(HWND h)
+{
+    pthread_mutex_lock(&input_state_lock);
+    dinput_exclusive_mouse = false;
+    pointer_mode_cache_invalidate_locked();
+    pthread_mutex_unlock(&input_state_lock);
+    tt_window *a = tt_window_get(__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE));
+    if (!a) a = tt_window_get(h);
+    if (a && a->thread && !tt_post_thread_call(a->thread, [](void *) { update_pointer_mode(); }, NULL))
+        TT_TRACE("user32: pointer-mode update dropped (queue full)\n");
 }
 
 /* a virtual key outside 0..255: 0 with ERROR_INVALID_PARAMETER (Windows). Bit 0: pressed since the last call, taken

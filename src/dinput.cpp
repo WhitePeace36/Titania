@@ -39,7 +39,9 @@
 
 /* hooks into user32.cpp */
 HWND tt_user_active_window(void);
+bool tt_user_deactivation_waits(HWND h);
 void tt_user_dinput_exclusive_mouse(bool on);
+void tt_user_dinput_exclusive_mouse_lost(HWND h);
 extern "C" void tt_user_dinput_raw_input(USHORT usage, DWORD flags, HWND target);
 
 namespace {
@@ -562,6 +564,9 @@ struct Device {
     void overlay_closed_locked();
     void signal_locked();
     bool foreground_ok() const { return !(coop & DISCL_FOREGROUND) || tt_user_active_window() == hwnd; }
+    /* a key or button at ofs changes: in the background only the release of what the device has pressed counts, as long as it
+     * is acquired (tt_dinput_foreground_lost). Lock held */
+    bool takes(int ofs, bool down) const { return foreground_ok() || (!down && ofs >= 0 && (size_t)ofs < state.size() && state[(size_t)ofs]); }
     static WINAPI __attribute__((noinline)) HWND active_window_ms() { return tt_user_active_window(); }
     __attribute__((always_inline)) inline bool foreground_ok_atomic() const
     {
@@ -847,7 +852,7 @@ HRESULT Device::handle_input_lost()
     HRESULT hr = DI_OK;
     pthread_mutex_lock(&di_lock);
     pthread_mutex_lock(&lock);
-    if (lost) {                                           /* unplugged, or tt_dinput_ff_focus_lost: reported once, then not acquired */
+    if (lost) {                                           /* unplugged, or tt_dinput_foreground_lost: reported once, then not acquired */
         __atomic_store_n(&lost, false, __ATOMIC_RELEASE);
         stops = unacquire_locked();
         hr = DIERR_INPUTLOST;
@@ -890,23 +895,22 @@ void on_joy_event(void *, uint32_t id, int type, int code, int value)
             continue;
         }
         dv->joy_events++;
-        if (dv->foreground_ok()) {
-            for (size_t i = 0; i < dv->objs.size(); i++) {
-                dobj &o = dv->objs[i];
-                if (type == EV_ABS && (o.type & DIDFT_AXIS) && o.src == code) dv->put((int)i, (DWORD)dv->scale_axis(o, value), false);
-                else if (type == EV_ABS && (o.type & DIDFT_POV) && o.src < 4 && (code == ABS_HAT0X + 2 * o.src || code == ABS_HAT0Y + 2 * o.src)) {
-                    int v = value < 0 ? -1 : value > 0;
-                    if (code == ABS_HAT0X + 2 * o.src) dv->hat[o.src][0] = v; else dv->hat[o.src][1] = v;
-                    dv->put((int)i, dv->pov_value(o.src), false);
-                } else if (type == EV_KEY && (o.type & DIDFT_POV) && o.src == DPAD_POV && code >= BTN_DPAD_UP && code <= BTN_DPAD_RIGHT) {
-                    constexpr int pi = 4;
-                    if (code == BTN_DPAD_UP) dv->hat[pi][1] = value ? -1 : (dv->hat[pi][1] == -1 ? 0 : dv->hat[pi][1]);
-                    if (code == BTN_DPAD_DOWN) dv->hat[pi][1] = value ? 1 : (dv->hat[pi][1] == 1 ? 0 : dv->hat[pi][1]);
-                    if (code == BTN_DPAD_LEFT) dv->hat[pi][0] = value ? -1 : (dv->hat[pi][0] == -1 ? 0 : dv->hat[pi][0]);
-                    if (code == BTN_DPAD_RIGHT) dv->hat[pi][0] = value ? 1 : (dv->hat[pi][0] == 1 ? 0 : dv->hat[pi][0]);
-                    dv->put((int)i, dv->pov_value(pi), false);
-                } else if (type == EV_KEY && (o.type & DIDFT_BUTTON) && o.src == code) dv->put((int)i, value ? 0x80 : 0, false);
-            }
+        /* one of a window in the background too, as long as it is acquired (tt_dinput_foreground_lost): the state stays true */
+        for (size_t i = 0; i < dv->objs.size(); i++) {
+            dobj &o = dv->objs[i];
+            if (type == EV_ABS && (o.type & DIDFT_AXIS) && o.src == code) dv->put((int)i, (DWORD)dv->scale_axis(o, value), false);
+            else if (type == EV_ABS && (o.type & DIDFT_POV) && o.src < 4 && (code == ABS_HAT0X + 2 * o.src || code == ABS_HAT0Y + 2 * o.src)) {
+                int v = value < 0 ? -1 : value > 0;
+                if (code == ABS_HAT0X + 2 * o.src) dv->hat[o.src][0] = v; else dv->hat[o.src][1] = v;
+                dv->put((int)i, dv->pov_value(o.src), false);
+            } else if (type == EV_KEY && (o.type & DIDFT_POV) && o.src == DPAD_POV && code >= BTN_DPAD_UP && code <= BTN_DPAD_RIGHT) {
+                constexpr int pi = 4;
+                if (code == BTN_DPAD_UP) dv->hat[pi][1] = value ? -1 : (dv->hat[pi][1] == -1 ? 0 : dv->hat[pi][1]);
+                if (code == BTN_DPAD_DOWN) dv->hat[pi][1] = value ? 1 : (dv->hat[pi][1] == 1 ? 0 : dv->hat[pi][1]);
+                if (code == BTN_DPAD_LEFT) dv->hat[pi][0] = value ? -1 : (dv->hat[pi][0] == -1 ? 0 : dv->hat[pi][0]);
+                if (code == BTN_DPAD_RIGHT) dv->hat[pi][0] = value ? 1 : (dv->hat[pi][0] == 1 ? 0 : dv->hat[pi][0]);
+                dv->put((int)i, dv->pov_value(pi), false);
+            } else if (type == EV_KEY && (o.type & DIDFT_BUTTON) && o.src == code) dv->put((int)i, value ? 0x80 : 0, false);
         }
         pthread_mutex_unlock(&dv->lock);
     }
@@ -930,7 +934,8 @@ void tt_dinput_keyboard_ex(unsigned raw_dik, unsigned vk_dik, bool down)
         for (Device *dv : acquired) {
             if (dv->d.kind != KBD || dv->kbd_index[raw_dik] < 0) continue;
             pthread_mutex_lock(&dv->lock);
-            if (dv->foreground_ok()) dv->put(dv->kbd_index[raw_dik], down ? 0x80 : 0, false);
+            int obj = dv->kbd_index[raw_dik];
+            if (dv->takes(dv->objs[(size_t)obj].ofs, down)) dv->put(obj, down ? 0x80 : 0, false);
             pthread_mutex_unlock(&dv->lock);
         }
     } else {
@@ -940,17 +945,15 @@ void tt_dinput_keyboard_ex(unsigned raw_dik, unsigned vk_dik, bool down)
         for (Device *dv : acquired) {
             if (dv->d.kind != KBD) continue;
             pthread_mutex_lock(&dv->lock);
-            if (dv->foreground_ok()) {
-                if (dv->version < 0x800) {
-                    if (vk_dik > 0 && vk_dik < 256 && dv->kbd_index[vk_dik] >= 0)
-                        dv->put(dv->kbd_index[vk_dik], down ? 0x80 : 0, false);
-                } else {
-                    if (dv->kbd0_ofs >= 0 && (size_t)dv->kbd0_ofs < dv->state.size()) {
-                        dv->state[(size_t)dv->kbd0_ofs] = down ? 0x80 : 0;
-                        if (!dv->relative) dv->publish_snap_locked();
-                    }
-                    dv->signal_locked();
+            if (dv->version < 0x800) {
+                int obj = vk_dik > 0 && vk_dik < 256 ? dv->kbd_index[vk_dik] : -1;
+                if (obj >= 0 && dv->takes(dv->objs[(size_t)obj].ofs, down)) dv->put(obj, down ? 0x80 : 0, false);
+            } else if (dv->takes(dv->kbd0_ofs, down)) {
+                if (dv->kbd0_ofs >= 0 && (size_t)dv->kbd0_ofs < dv->state.size()) {
+                    dv->state[(size_t)dv->kbd0_ofs] = down ? 0x80 : 0;
+                    if (!dv->relative) dv->publish_snap_locked();
                 }
+                dv->signal_locked();
             }
             pthread_mutex_unlock(&dv->lock);
         }
@@ -1001,25 +1004,29 @@ static void release_held(bool keys)
     pthread_mutex_unlock(&di_lock);
 }
 /* "If foreground access is granted, the device is automatically unacquired when the associated window moves to the background"
- * (learn.microsoft.com, IDirectInputDevice8::SetCooperativeLevel). A device that can play effects at once, not at the
- * program's next call, which may not come before it is in the foreground again: the wheel pulled until then.
- * Called without locks once the keyboard focus has left a window or the active one is destroyed; the device's own window can
- * still be active then (the focus left another window of the program) */
-void tt_dinput_ff_focus_lost(void)
+ * (learn.microsoft.com, IDirectInputDevice8::SetCooperativeLevel). At once, not at the program's next call, which may not
+ * come before it is in the foreground again: the wheel pulled until then, and what was released meanwhile stayed pressed.
+ * Called without locks after every change of the active window, before the program is told of it (one that acquires in
+ * WM_ACTIVATE finds the device lost); the device's own window can be the active one (the focus left another window).
+ * A window whose thread does not know yet keeps its devices until it does: if it gets the foreground back before (a splash
+ * screen of another thread is gone), it gets no WM_ACTIVATE to acquire them in */
+void tt_dinput_foreground_lost(void)
 {
     std::vector<ff_stops> stops;
+    HWND excl_mouse = nullptr;
     pthread_mutex_lock(&di_lock);
     for (size_t i = acquired.size(); i-- > 0; ) {
         Device *dv = acquired[i];
-        if (!dv->d.ff) continue;
         pthread_mutex_lock(&dv->lock);
-        if ((dv->coop & (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) == (DISCL_EXCLUSIVE | DISCL_FOREGROUND) && !dv->foreground_ok()) {
+        if (!dv->foreground_ok() && !tt_user_deactivation_waits(dv->hwnd)) {
+            if (dv->d.kind == MOUSE && (dv->coop & DISCL_EXCLUSIVE)) excl_mouse = dv->hwnd;
             stops.push_back(dv->unacquire_locked());
             __atomic_store_n(&dv->lost, true, __ATOMIC_RELEASE);
         }
         pthread_mutex_unlock(&dv->lock);
     }
     pthread_mutex_unlock(&di_lock);
+    if (excl_mouse) tt_user_dinput_exclusive_mouse_lost(excl_mouse);
     for (const ff_stops &s : stops) s.run();
 }
 void tt_dinput_focus_lost(void) { release_held(true); release_held(false); }
@@ -1051,7 +1058,7 @@ void tt_dinput_mouse_button(int b, bool down)
     for (Device *dv : acquired) {
         if (dv->d.kind != MOUSE) continue;
         pthread_mutex_lock(&dv->lock);
-        if (dv->foreground_ok()) dv->put(3 + b, down ? 0x80 : 0, false);
+        if (dv->takes(dv->objs[(size_t)(3 + b)].ofs, down)) dv->put(3 + b, down ? 0x80 : 0, false);
         pthread_mutex_unlock(&dv->lock);
     }
     pthread_mutex_unlock(&di_lock);
@@ -1472,8 +1479,28 @@ public:
     HRESULT WINAPI Acquire() override
     {
         Device *dv = v_;
+        if (__atomic_load_n(&dv->is_acquired, __ATOMIC_ACQUIRE)) return DI_NOEFFECT;
         tt_joy_info ji;                                        /* before di_lock: the lock order (see di_lock) */
-        bool present = dv->d.kind != JOY || dv->find_joy(&ji), returned = false;
+        int abs[ABS_CNT]; uint8_t keys[KEY_CNT / 8 + 1];
+        bool present = dv->d.kind != JOY || (dv->find_joy(&ji) && tt_joy_state(ji.id, abs, keys)), returned = false;
+        auto positions = [&] {                                 /* of the controller, as read (lock held) */
+            DWORD bs = dv->buffer_size; __atomic_store_n(&dv->buffer_size, 0u, __ATOMIC_RELEASE);     /* the initial state is not a buffered event */
+            tt_object *n = dv->notify; dv->notify = nullptr;
+            for (size_t i = 0; i < dv->objs.size(); i++) {
+                dobj &o = dv->objs[i];
+                if (o.type & DIDFT_AXIS) dv->put((int)i, (DWORD)dv->scale_axis(o, abs[o.src]), false);
+                else if ((o.type & DIDFT_POV) && o.src < 4) {
+                    int x = abs[ABS_HAT0X + 2 * o.src], y = abs[ABS_HAT0Y + 2 * o.src];
+                    dv->hat[o.src][0] = x < 0 ? -1 : x > 0; dv->hat[o.src][1] = y < 0 ? -1 : y > 0;
+                    dv->put((int)i, dv->pov_value(o.src), false);
+                } else if (o.type & DIDFT_POV) {
+                    dv->hat[4][0] = tt_joy_bit(keys, BTN_DPAD_LEFT) ? -1 : tt_joy_bit(keys, BTN_DPAD_RIGHT) ? 1 : 0;
+                    dv->hat[4][1] = tt_joy_bit(keys, BTN_DPAD_UP) ? -1 : tt_joy_bit(keys, BTN_DPAD_DOWN) ? 1 : 0;
+                    dv->put((int)i, dv->pov_value(4), false);
+                } else if (o.type & DIDFT_BUTTON) dv->put((int)i, tt_joy_bit(keys, o.src) ? 0x80 : 0, false);
+            }
+            __atomic_store_n(&dv->buffer_size, bs, __ATOMIC_RELEASE); dv->notify = n;
+        };
         uint32_t joy_id = 0;
         int gain = 0; bool autocenter = true, reset = false;
         if (dv->d.kind == JOY) test_acquire_gap(0);
@@ -1497,6 +1524,7 @@ public:
                 /* Windows resets the device and sends the object's gain (recorded: dinput:force_feedback, expect_acquire) */
                 if ((reset = dv->d.ff && (dv->coop & DISCL_EXCLUSIVE))) { dv->paused = false; dv->actuators = true; }
                 dv->sync_state_locked();
+                if (dv->d.kind == JOY) positions();            /* (another thread may read the device from here on) */
                 __atomic_store_n(&dv->lost, false, __ATOMIC_RELEASE);
                 __atomic_store_n(&dv->is_acquired, true, __ATOMIC_RELEASE);
                 dv->publish_snap_locked();
@@ -1511,8 +1539,7 @@ public:
         /* the device properties belong to the object */
         if (reset || (returned && dv->d.ff && gain != 0xFFFF)) tt_joy_ff_set(joy_id, FF_GAIN, gain);
         if (returned && dv->d.ff && !autocenter) tt_joy_ff_set(joy_id, FF_AUTOCENTER, 0);
-        if (joy) {                                            /* current positions and buttons */
-            int abs[ABS_CNT]; uint8_t keys[KEY_CNT / 8 + 1];
+        if (joy) {                                            /* again: a change before the device got its events */
             pthread_mutex_lock(&dv->lock);
             uint32_t seen;
             bool there;
@@ -1524,22 +1551,7 @@ public:
                 pthread_mutex_lock(&dv->lock);
             } while (there && seen != dv->joy_events);
             if (there) {
-                DWORD bs = dv->buffer_size; __atomic_store_n(&dv->buffer_size, 0u, __ATOMIC_RELEASE);     /* the initial state is not a buffered event */
-                tt_object *n = dv->notify; dv->notify = nullptr;
-                for (size_t i = 0; i < dv->objs.size(); i++) {
-                    dobj &o = dv->objs[i];
-                    if (o.type & DIDFT_AXIS) dv->put((int)i, (DWORD)dv->scale_axis(o, abs[o.src]), false);
-                    else if ((o.type & DIDFT_POV) && o.src < 4) {
-                        int x = abs[ABS_HAT0X + 2 * o.src], y = abs[ABS_HAT0Y + 2 * o.src];
-                        dv->hat[o.src][0] = x < 0 ? -1 : x > 0; dv->hat[o.src][1] = y < 0 ? -1 : y > 0;
-                        dv->put((int)i, dv->pov_value(o.src), false);
-                    } else if (o.type & DIDFT_POV) {
-                        dv->hat[4][0] = tt_joy_bit(keys, BTN_DPAD_LEFT) ? -1 : tt_joy_bit(keys, BTN_DPAD_RIGHT) ? 1 : 0;
-                        dv->hat[4][1] = tt_joy_bit(keys, BTN_DPAD_UP) ? -1 : tt_joy_bit(keys, BTN_DPAD_DOWN) ? 1 : 0;
-                        dv->put((int)i, dv->pov_value(4), false);
-                    } else if (o.type & DIDFT_BUTTON) dv->put((int)i, tt_joy_bit(keys, o.src) ? 0x80 : 0, false);
-                }
-                __atomic_store_n(&dv->buffer_size, bs, __ATOMIC_RELEASE); dv->notify = n;
+                positions();
                 pthread_mutex_unlock(&dv->lock);
             } else {
                 /* unplugged after the read above, before the device was in `acquired`: its removal notice found it
@@ -1553,7 +1565,10 @@ public:
                 pthread_mutex_unlock(&dv->lock);
             }
         }
-        if (excl_mouse) tt_user_dinput_exclusive_mouse(true);
+        if (excl_mouse) {
+            tt_user_dinput_exclusive_mouse(true);
+            if (!__atomic_load_n(&dv->is_acquired, __ATOMIC_ACQUIRE)) tt_user_dinput_exclusive_mouse(false);   /* lost meanwhile */
+        }
         if (!hr && dv->version >= 0x800) update_raw_input_for(dv->d.kind);
         return hr;
     }
@@ -1562,9 +1577,9 @@ public:
         Device *dv = v_;
         pthread_mutex_lock(&di_lock);
         pthread_mutex_lock(&dv->lock);
-        bool was = dv->is_acquired;
+        bool was = dv->is_acquired, was_lost = dv->lost;
         ff_stops stops = dv->unacquire_locked();
-        if (!was) __atomic_store_n(&dv->lost, false, __ATOMIC_RELEASE);   /* (ff_focus_lost: known now) */
+        if (!was) __atomic_store_n(&dv->lost, false, __ATOMIC_RELEASE);   /* (foreground_lost: known now) */
         bool excl_mouse = was && dv->d.kind == MOUSE && (dv->coop & DISCL_EXCLUSIVE);
         dev_kind kind = dv->d.kind;
         DWORD ver = dv->version;
@@ -1572,7 +1587,7 @@ public:
         pthread_mutex_unlock(&di_lock);
         if (excl_mouse) tt_user_dinput_exclusive_mouse(false);
         stops.run();
-        if (was && ver >= 0x800) update_raw_input_for(kind);
+        if ((was || was_lost) && ver >= 0x800) update_raw_input_for(kind);
         return was ? DI_OK : DI_NOEFFECT;
     }
     static inline __attribute__((always_inline)) void copy_small_0xmm(void *dst, const void *src, DWORD n)
@@ -2072,10 +2087,10 @@ public:
 void Device::release()
 {
     if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) return;
-    bool was, excl_mouse;
+    bool was, was_lost, excl_mouse;
     pthread_mutex_lock(&di_lock);
     pthread_mutex_lock(&lock);
-    was = is_acquired;
+    was = is_acquired; was_lost = lost;
     excl_mouse = was && d.kind == MOUSE && (coop & DISCL_EXCLUSIVE);
     (void)unacquire_locked();                 /* (each effect holds a reference: there are none) */
     /* the controller keeps its gain: full again for the next program, unless another device object works with it */
@@ -2085,7 +2100,7 @@ void Device::release()
     pthread_mutex_unlock(&di_lock);
     if (full_gain) tt_joy_ff_set(d.joy_id, FF_GAIN, 0xFFFF);
     if (excl_mouse) tt_user_dinput_exclusive_mouse(false);
-    if (was && version >= 0x800) update_raw_input_for(d.kind);
+    if ((was || was_lost) && version >= 0x800) update_raw_input_for(d.kind);
     if (notify) tt_object_release(notify);
     delete w; delete a;
     delete this;

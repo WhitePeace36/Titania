@@ -7,6 +7,7 @@
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
 bool tt_menu_valid(HMENU h);
+void tt_dinput_foreground_lost(void);   /* dinput.cpp */
 extern const void *const tt_comctl32_subclass_proc;
 namespace tt_user32 {
 void collect_owned_windows(tt_window *owner, std::vector<HWND> &out);
@@ -1141,7 +1142,9 @@ static void async_fg_run(void *arg)
     if (!act) {
         __atomic_store_n(&mq->fg_deact_pending, 0u, __ATOMIC_RELEASE);
         HWND cur_a = __atomic_load_n(&mq->active_hwnd, __ATOMIC_ACQUIRE);
-        if (cur_a == h) set_thread_active(w, NULL);
+        /* (not if the compositor has given it the foreground back: the next thread that took it found no active window here) */
+        if (cur_a == h && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != h) set_thread_active(w, NULL);
+        tt_dinput_foreground_lost();
         HWND old_f = bg_focus_swap_queue((DWORD)me->tid, NULL);
         if (w && !w->destroyed) {
             send_notify(h, WM_NCACTIVATE, FALSE, 0);
@@ -1217,15 +1220,8 @@ void tt_user32::activate_change(tt_window *nw, bool click_active)
 {
     activate_change_impl(nw, click_active, false);
 }
-void tt_dinput_ff_focus_lost(void);   /* dinput.cpp */
-static void activate_change_run(tt_window *nw, bool click_active, bool from_async, DWORD to_tid);
 /* to_tid: no window is active for now, one of this other thread of the program is next */
 static void activate_change_impl(tt_window *nw, bool click_active, bool from_async, DWORD to_tid)
-{
-    activate_change_run(nw, click_active, from_async, to_tid);
-    tt_dinput_ff_focus_lost();   /* a device of the window that was active before */
-}
-static void activate_change_run(tt_window *nw, bool click_active, bool from_async, DWORD to_tid)
 {
     HWND nh = nw ? nw->hwnd : NULL;
     tt_thread *me = tt_ensure_thread();
@@ -1331,6 +1327,7 @@ retry:
     HWND nw_prev_bg_foc = (nw && nw->thread == me) ? bg_focus_swap_queue((DWORD)me->tid, NULL) : NULL;
     if (nw) {
         set_thread_active(nw, nh);
+        tt_dinput_foreground_lost();   /* again: a window that waited for its deactivation (tt_user_deactivation_waits) does not any more */
         if (nw->thread && nw->thread != me) bg_focus_swap_queue((DWORD)nw->thread->tid, NULL);
     }
     if (!same_thread && nw) clip_cursor_reset();
@@ -2037,7 +2034,7 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
                             bg_focus_swap_queue((DWORD)caw->thread->tid, fh);
                     }
                 }
-                if (can_fg) { set_active(top); tt_dinput_ff_focus_lost(); }
+                if (can_fg) set_active(top);
                 set_thread_active(top, top_h);
                 if (steal_local_fg) {
                     if (tt_window *caw = tt_window_get(cur_act); caw && !caw->destroyed && caw->thread)
