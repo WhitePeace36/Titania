@@ -126,6 +126,7 @@ NTSTATUS_ win32_to_status(DWORD e)
     case 0: return ST_SUCCESS;
     case 2: return ST_OBJECT_NAME_NOT_FOUND;      /* ERROR_FILE_NOT_FOUND */
     case 3: return ST_OBJECT_PATH_NOT_FOUND;      /* ERROR_PATH_NOT_FOUND */
+    case 4: return (NTSTATUS_)0xC000011F;        /* ERROR_TOO_MANY_OPEN_FILES -> STATUS_TOO_MANY_OPENED_FILES */
     case 5: return ST_ACCESS_DENIED;
     case 6: return ST_INVALID_HANDLE;
     case 8: case 14: return ST_NO_MEMORY;
@@ -138,6 +139,7 @@ NTSTATUS_ win32_to_status(DWORD e)
     case 123: return ST_OBJECT_NAME_INVALID;
     case 145: return ST_DIRECTORY_NOT_EMPTY;
     case 267: return ST_NOT_A_DIRECTORY;
+    case 1117: return (NTSTATUS_)0xC0000185;     /* ERROR_IO_DEVICE -> STATUS_IO_DEVICE_ERROR */
     case 1920: return (NTSTATUS_)0xC0000279;   /* ERROR_CANT_ACCESS_FILE -> STATUS_IO_REPARSE_TAG_NOT_HANDLED */
     default: return (NTSTATUS_)tt_sa_status(e, (NTSTATUS)ST_UNSUCCESSFUL);
     }
@@ -370,6 +372,7 @@ struct dir_cursor {
     size_t pos = 0;
     std::u16string mask;
     bool started = false;
+    NTSTATUS_ err = 0;   /* the error that broke off the reading: told behind the names (bug: told as the end) */
     ~dir_cursor() { pthread_mutex_destroy(&mu); }
 };
 pthread_mutex_t dir_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2565,6 +2568,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
             cp->names.clear();
             cp->pipe_inst.clear();
             cp->pos = 0;
+            cp->err = 0;
             cp->started = true;
             cp->mask = std::move(next_mask);
             if (is_pipe_dir) {
@@ -2601,9 +2605,9 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
             } else {
                 DIR *d = opendir(dirp);
                 if (!d && errno == ENOTDIR) { res_st = ST_INVALID_PARAMETER; return; }   /* Win11 26100 (ntdll:directory:867): updates IOSB */
-                if (!d) { res_st = ST_NOT_A_DIRECTORY; return; }
+                if (!d) { res_st = errno == ENOENT ? ST_NOT_A_DIRECTORY : win32_to_status(tt_errno_to_win(errno)); cp->started = false; return; }   /* the next call tries again */
                 extern bool tt_dir_hides(const char *dir, const struct dirent *e);   /* file_path.cpp: streams, windows/syswow64 */
-                for (struct dirent *e; (e = readdir(d));) {
+                for (struct dirent *e; (e = (errno = 0, readdir(d)));) {
                     if (strchr(e->d_name, '\\') || tt_dir_hides(dirp, e)) continue;
                     bool matched = wild_match(cp->mask, e->d_name);
                     if (!matched && !cp->mask.empty()) {
@@ -2612,6 +2616,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                     }
                     if (matched) cp->names.push_back(e->d_name);
                 }
+                cp->err = win32_to_status(tt_errno_to_win(errno));
                 closedir(d);
             }
             if (!is_pipe_dir) tt_dir_sort(cp->names);
@@ -2619,6 +2624,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
         {
             dir_cursor &c = *cp;
             if (c.pos >= c.names.size()) {
+                if (c.err) { res_st = c.err; return; }
                 if (first && c.names.empty()) { res_st = ST_NO_SUCH_FILE; write_iosb = false; return; }
                 res_st = ST_NO_MORE_FILES;
                 return;
