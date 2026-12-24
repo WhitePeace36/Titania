@@ -11522,3 +11522,8 @@ src/util/memory_fault.h       ^test_faults_1440 com\b
 src/com_runtime.cpp           ^test_faults_1440 com\b
 src/marshal.cpp               ^test_faults_1440 com\b
 src/orpc.cpp                  ^test_faults_1440 com\b
+
+src/xaudio2.cpp               ^test_audio_fx_1440\b
+src/xaudio2_fx.cpp            ^test_audio_fx_1440\b
+src/audio.cpp                 ^test_audio_fx_1440\b
+tests/test_audio_fx_1440.c    ^test_audio_fx_1440\b
