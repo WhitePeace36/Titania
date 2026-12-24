@@ -213,6 +213,18 @@ static DWORD WINAPI end_drag(void *h)
     SendInput(1, &in, sizeof in);
     return 0;
 }
+static DWORD WINAPI post_end(void *h) { Sleep(200); PostMessageW((HWND)h, WM_APP, 0, 0); return 0; }
+static int wait_turns(HWND h)   /* PeekMessage of the keys and WaitMessage, until a message comes 200 ms later */
+{
+    MSG m;
+    int n = 0;
+    CloseHandle(CreateThread(NULL, 0, post_end, h, 0, NULL));
+    while (!PeekMessageW(&m, h, WM_APP, WM_APP, PM_REMOVE)) {
+        while (PeekMessageW(&m, NULL, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE)) {}
+        if (n++ < 1000) WaitMessage(); else Sleep(10);
+    }
+    return n;
+}
 static void test_own(void)
 {
     HWND srv = window(dde_server, WS_POPUP, NULL), top = window(notify_proc, WS_OVERLAPPEDWINDOW | WS_VISIBLE, NULL), tv, tb;
@@ -295,6 +307,16 @@ static void test_own(void)
     CHECK(!DragDetect(top, at), "DragDetect");
     c0 = cpu_ms() - c0; t0 = GetTickCount64() - t0;
     CHECK(t0 >= 150 && c0 < 60, "DragDetect ran for %llu of %llu ms", c0, t0);
+
+    /* a program's loop: the timer that is due, then the paint */
+    ValidateRect(top, NULL);
+    r = (DWORD)wait_turns(srv);
+    CHECK(r < 50, "WaitMessage beside a timer that is due: %lu turns", r);
+    KillTimer(srv, 1);
+    InvalidateRect(top, NULL, TRUE);
+    r = (DWORD)wait_turns(srv);
+    CHECK(r < 50, "WaitMessage beside a paint: %lu turns", r);
+    SetTimer(srv, 1, 10, NULL);
 
     /* COM's wait, too */
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);

@@ -1639,8 +1639,14 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DW
     return r;
 }
 static WINAPI DWORD tt_MsgWaitForMultipleObjects(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, DWORD mask) { return tt_MsgWaitForMultipleObjectsEx(n, hs, ms, mask, all ? 1 : 0); }
-/* until something new arrives (as MsgWaitForMultipleObjectsEx(0, NULL, INFINITE, QS_ALLINPUT, 0)) */
-static WINAPI BOOL tt_WaitMessage(void) { tt_MsgWaitForMultipleObjectsEx(0, NULL, INFINITE, 0x1CFF /* QS_ALLINPUT */, 0); return TRUE; }
+/* until something new arrives (as MsgWaitForMultipleObjectsEx(0, NULL, INFINITE, QS_ALLINPUT, 0)); a timer or a paint ends it once, not
+ * for ever beside a PeekMessage whose range leaves it out */
+static WINAPI BOOL tt_WaitMessage(void)
+{
+    tt_MsgWaitForMultipleObjectsEx(0, NULL, INFINITE, 0x1CFF /* QS_ALLINPUT */, 0);
+    __atomic_and_fetch(&my_queue()->changed, ~(uint32_t)(QS_TIMER_ | QS_PAINT_), __ATOMIC_ACQ_REL);
+    return TRUE;
+}
 /* MAKELONG(new since the last look, in the queue now) for the classes asked; the new ones are reported once */
 static WINAPI __attribute__((noinline, cold)) DWORD get_queue_status_slow(UINT f)
 {
