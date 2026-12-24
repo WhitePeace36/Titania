@@ -689,12 +689,13 @@ static int near_av_child(void)
     WaitForSingleObject(th, INFINITE);
     return 17;
 }
-/* ---- fiber bottom guard data read raises AV and leaves fiber guard armed for real overflow ---- */
+/* ---- a data read in the reserved part of a fiber's stack raises AV and leaves the guard pages armed for the real overflow ---- */
+static volatile LONG fiber_reserved_read;   /* the read below the guard pages has begun */
 static void fiber_after_overflow(void) { ExitProcess(overflows == 1 ? 45 : 18); }
 static void fiber_after_read(void)
 {
-    if (probe_av_code != STATUS_ACCESS_VIOLATION || overflows != 0) {
-        printf("FAIL: fiber guard read got code=%#lx overflows=%ld\n", probe_av_code, overflows);
+    if (probe_av_code != STATUS_ACCESS_VIOLATION || overflows != 0 || !fiber_reserved_read) {
+        printf("FAIL: fiber %s read got code=%#lx overflows=%ld\n", fiber_reserved_read ? "reserved" : "guard page", probe_av_code, overflows);
         ExitProcess(19);
     }
     recurse(0);
@@ -733,9 +734,17 @@ static void CALLBACK fiber_guard_proc(void *arg)
     recover_ctx.Esp = (recover_ctx.Esp - 0x1000) & ~(ULONG_PTR)15; recover_ctx.Esp -= 4;
 #endif
     ULONG_PTR limit = ((ULONG_PTR *)NtCurrentTeb())[2];
+    /* a guard page of the stack: it grows to there and nobody is asked (recorded: sweep441 x64 and x86 q1440.fiber.*.read_StackLimit-2000) */
     volatile BYTE *probe = (volatile BYTE *)(limit - 0x2000);
     (void)*probe;
-    printf("FAIL: reading fiber guard at %p did not fault\n", (const void *)probe);
+    if (probe_av_code || overflows || ((ULONG_PTR *)NtCurrentTeb())[2] != limit - 0x2000) {
+        printf("FAIL: a guard page of a fiber: code=%#lx overflows=%ld StackLimit=%p, not %p\n", probe_av_code, overflows, (void *)((ULONG_PTR *)NtCurrentTeb())[2], (const void *)probe);
+        ExitProcess(25);
+    }
+    fiber_reserved_read = 1;
+    probe = (volatile BYTE *)(limit - 0x8000);   /* below the guard pages: only reserved */
+    (void)*probe;
+    printf("FAIL: reading the reserved part of a fiber's stack at %p did not fault\n", (const void *)probe);
     ExitProcess(21);
 }
 static int fiber_guard_child(void)

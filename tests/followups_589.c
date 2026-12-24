@@ -139,7 +139,8 @@ static int peer_bad, peer_rounds;
 static __attribute__((noinline)) int recurse_switch(volatile int n)
 {
     volatile char pad[64]; pad[0] = (char)n;
-    if ((char *)&pad < (char *)((NT_TIB *)NtCurrentTeb())->StackLimit + 0x1000) SwitchToFiber(peer_fiber);
+    /* the last page above the room for the overflow (StackLimit was fixed there; now it goes down with the stack, as recorded: sweep441 q1440.fiber.*) */
+    if ((char *)&pad < DEALLOC(NtCurrentTeb()) + 0x8000 + 0x1000) SwitchToFiber(peer_fiber);
     return recurse_switch(n + 1) + pad[0];
 }
 static void CALLBACK peer_proc(void *arg)

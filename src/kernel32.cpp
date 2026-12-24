@@ -1996,17 +1996,31 @@ static WINAPI BOOL tt_IsNativeVhdBoot(BOOL *native)
 }
 /* DEP is always on (data pages are never executable: Titania has no switch that would make them so), and it is
  * permanent, as under the AlwaysOn system policy: a 64-bit process cannot change it (ERROR_NOT_SUPPORTED), a
- * 32-bit one is refused (ERROR_ACCESS_DENIED) */
+ * 32-bit one is refused (ERROR_ACCESS_DENIED), but one linked without /NXCOMPAT may turn it on, once: from then on its handler
+ * records count as those of a program with DEP (recorded: sweep441 q1440.no_dep.*) */
+extern bool tt_program_nx;   /* process.cpp */
+static DWORD dep_flags;   /* atomic; what the program turned on */
 static WINAPI BOOL tt_SetProcessDEPPolicy(DWORD f)
 {
     if (TT_64) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     if (f & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD none = 0;
+    if ((f & 1) && !__atomic_load_n(&tt_program_nx, __ATOMIC_ACQUIRE) &&
+        __atomic_compare_exchange_n(&dep_flags, &none, f, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&tt_program_nx, true, __ATOMIC_RELEASE);
+        return TRUE;
+    }
     tt_set_last_error(ERROR_ACCESS_DENIED);
     return FALSE;
 }
 static WINAPI BOOL tt_GetProcessDEPPolicy(HANDLE h, DWORD *flags, BOOL *permanent)
 {
-    if (h != (HANDLE)(LONG_PTR)-1 && !tt::handle(h, TT_OBJ_PROCESS)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    bool own = h == (HANDLE)(LONG_PTR)-1;
+    if (!own) {
+        const auto o = tt::handle(h, TT_OBJ_PROCESS);
+        if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        own = tt_process_is_self(o.get());
+    }
     /* Windows writes both outputs directly without a NULL guard, faulting with STATUS_ACCESS_VIOLATION (Win11 26100) */
     if (!flags || !tt_mem_writable(flags, sizeof *flags)) {
         ULONG_PTR info[2] = { 1, (ULONG_PTR)flags };
@@ -2016,7 +2030,10 @@ static WINAPI BOOL tt_GetProcessDEPPolicy(HANDLE h, DWORD *flags, BOOL *permanen
         ULONG_PTR info[2] = { 1, (ULONG_PTR)permanent };
         tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
     }
-    *flags = 1;                                                    /* PROCESS_DEP_ENABLE */
+    /* PROCESS_DEP_ENABLE, with DISABLE_ATL_THUNK_EMULATION for a 32-bit program linked with /NXCOMPAT (recorded: q1440.table.*, "dep=3,1"). 1
+     * for a 64-bit program and for another process: not recorded */
+    const DWORD set = __atomic_load_n(&dep_flags, __ATOMIC_ACQUIRE);
+    *flags = TT_64 || !own ? 1 : set ? set : tt_program_nx ? 3 : 1;
     *permanent = TRUE;
     return TRUE;
 }

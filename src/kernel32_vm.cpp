@@ -965,7 +965,7 @@ static bool range_in_allocation(region_node *n, uint8_t *a, size_t len, bool com
     }
     return cur >= end;
 }
-/* PAGE_GUARD on memory that has no region: blocks of the heap (glibc's), thread and fiber stacks, whatever the
+/* PAGE_GUARD on memory that has no region: stacks of host threads (a console handler runs on one), whatever else the
  * host mapped. VirtualProtect notes the range and the protection behind the guard here (mem_lock), so that the
  * first touch lifts it like any other guard page. Bug: such pages were made inaccessible and stayed so (no
  * region to take the guard from): every later access was an access violation, also malloc's own in the page. */
@@ -1275,7 +1275,9 @@ static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
         const bool committed = n && n->r.state == MEM_COMMIT;
         if (committed && (n->r.prot & 0x101)) continue;   /* (a guard page already, or PAGE_NOACCESS) */
         const DWORD prot = committed ? (n->r.prot & 0xFF) | 0x100 : 0x104 /* PAGE_READWRITE | PAGE_GUARD */;
-        if (!n || (!committed && n->r.state != MEM_RESERVE) || mprotect((void *)p, 4096, win_to_prot(prot)) != 0) {
+        const int access = win_to_prot(prot);
+        const bool closed = n && !committed && n->r.type == 0x20000;   /* (MEM_PRIVATE: a reserved page has no access already) */
+        if (!n || (!committed && n->r.state != MEM_RESERVE) || (!closed && mprotect((void *)p, 4096, access) != 0)) {
             if (p == next) return 0;
             break;
         }
@@ -1359,7 +1361,6 @@ static void stack_wall_close(uintptr_t lo, bool whole)
     if (region_node *n = region_find(page); n && n->r.state == MEM_COMMIT && mprotect(page, 0x1000, PROT_NONE) == 0) region_set(page, 0x1000, 0, MEM_RESERVE);
     mem_lock_leave();
 }
-extern "C" bool tt_fiber_owns_stack(tt_thread *t, uintptr_t lo);   /* fiber.cpp */
 /* (mem_lock, or in vm_read) Where the committed part of a stack starts, from a reserved or guard page of it on. StackLimit may lie
  * higher, above a guard page of the program's (maybe_shrink_stack_limit; bugs: that guard page was opened with the rest; with it
  * used up by another thread, a large frame of the runtime's code ended the process) */
@@ -1460,7 +1461,6 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
         /* Host stack growth while this thread holds mem_lock: open pages with async-signal-safe mprotect
          * and defer regions[] + PAGE_GUARD + TEB.StackLimit reconciliation to mem_lock_leave(). */
         if (t->stack_guard && (uintptr_t)t->stack_guard >= lo && (uintptr_t)t->stack_guard < hi) return 0;
-        if (tt_fiber_owns_stack(t, lo)) return 0;
         if (!below) {
             if (sp < lo || sp > hi) return 0;
             uintptr_t sp_page = sp & ~(uintptr_t)0xFFF;
@@ -1627,13 +1627,6 @@ void tt_stack_guard_disarm(tt_thread *t)
         mem_lock_leave();
     }
 }
-/* The stack of a fiber CreateFiber made (fiber.cpp): TT_FIBER_GUARD bytes without access at its low end. */
-static bool on_fiber_stack(tt_thread *t, uintptr_t *lo)
-{
-    if (!t || !t->teb) return false;
-    *lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack);
-    return *(uintptr_t *)(t->teb + TEB_StackLimit) == *lo + TT_FIBER_GUARD && tt_fiber_owns_stack(t, *lo);
-}
 /* True when addr lies in the thread's armed stack overflow guard zone and sp is on that same active stack
  * (checked against the TEB bounds so fibers on another stack do not match the thread's guard). */
 extern "C" bool tt_stack_guard_on_stack(tt_thread *t, void *addr, uintptr_t sp)
@@ -1645,15 +1638,6 @@ extern "C" bool tt_stack_guard_on_stack(tt_thread *t, void *addr, uintptr_t sp)
     uintptr_t hi = *(uintptr_t *)(t->teb + TEB_StackBase);
     return g >= lo && g < hi && sp >= lo && sp <= hi;
 }
-/* For the fault handlers: a stack touch opens all but the lowest page, the room for the overflow's handlers. */
-extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr, int write, uintptr_t sp)
-{
-    uintptr_t lo, a = (uintptr_t)addr;
-    if (!on_fiber_stack(t, &lo) || a < lo + 0x1000 || a >= lo + TT_FIBER_GUARD) return false;
-    uintptr_t hi = *(uintptr_t *)(t->teb + TEB_StackBase);
-    if (sp < lo || sp > hi || (!write && sp >= lo + TT_FIBER_GUARD + 0x10000u)) return false;
-    return mprotect((void *)(lo + 0x1000), TT_FIBER_GUARD - 0x1000, PROT_READ | PROT_WRITE) == 0;
-}
 extern "C" int tt_vm_program_prot(const void *addr);
 static void so_clear(tt_thread *t, uintptr_t sp)
 {
@@ -1664,12 +1648,7 @@ static void so_clear(tt_thread *t, uintptr_t sp)
 /* _resetstkoflw on a thread's stack, one the program reserved itself or a fiber's: the guard back above the room for the overflow */
 static int program_stack_guard_reset(tt_thread *t, uintptr_t lo, uintptr_t hi, uintptr_t sp, bool asked)
 {
-    uintptr_t room = stack_room(t, lo, hi, lo), guard = lo + room, flo;
-    if (on_fiber_stack(t, &flo)) {
-        if (sp < lo + TT_FIBER_GUARD + 0x1000) return 0;
-        so_clear(t, sp);
-        return mprotect((void *)lo, TT_FIBER_GUARD, PROT_NONE) == 0;
-    }
+    uintptr_t room = stack_room(t, lo, hi, lo), guard = lo + room;
     uintptr_t *limit = (uintptr_t *)(t->teb + TEB_StackLimit);
     if (*limit <= lo + 0x1000 && lo != tt_vm_stack_floor(lo)) {
         const tt_win_stack *ws = tt_win_stack_of(t);
@@ -2061,12 +2040,12 @@ extern "C" int tt_vm_program_prot(const void *addr)
     if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
     return prot;
 }
-/* The address lies in memory of the program's own (MEM_PRIVATE): no module, view, thunk or code of the runtime */
-bool tt_vm_program_private(const void *addr)
+/* The address lies in memory of the program's own or in its view of a section (MEM_PRIVATE, MEM_MAPPED): no image, thunk or code of the runtime */
+bool tt_vm_program_no_image(const void *addr)
 {
     if (__atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return false;
     bool mine = false;
-    auto look = [&] { region_node *n = region_find(addr); mine = n && rget(n->r.type) == 0x20000 /* MEM_PRIVATE */; return true; };
+    auto look = [&] { region_node *n = region_find(addr); mine = n && (rget(n->r.type) & 0x60000); return true; };
     if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
     return mine;
 }

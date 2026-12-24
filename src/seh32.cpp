@@ -838,6 +838,14 @@ static bool frame_ok(EXCEPTION_REGISTRATION_RECORD *f)
     return !(a & 3) && (!lo || !hi || (a >= lo && a + sizeof *f <= hi));
 }
 
+/* its address alone is wrong: it lies on the stack and can be read */
+static bool frame_misaligned(EXCEPTION_REGISTRATION_RECORD *f)
+{
+    void *handler;
+    return ((uintptr_t)f & 3) && frame_ok((EXCEPTION_REGISTRATION_RECORD *)((uintptr_t)f & ~(uintptr_t)3)) && tt_peek_ptr(&f->Handler, &handler);
+}
+extern bool tt_program_nx;   /* process.cpp */
+
 /* ------------------------------------------------------------------ dispatch */
 
 /* region: the no-suspend state at the raise, back when the filter continues the code (bug: it stayed 0, the code's
@@ -1027,9 +1035,11 @@ extern "C" void tt_undo_unlink(const tt_undo_list::entry *e, bool below)
 }
 /* A record of the chain was cleared with the stack it lies on, both its words. Windows looks at the whole chain before it calls the first
  * handler: of such a one it calls none, nor the top-level filter, which belongs to the thread's first record (process.cpp,
- * first_frames). (Other faults of a chain: the walk of dispatch_exception.) A call that a jump left with its fs:0 has no record any more,
+ * first_frames). The same for a misaligned record anywhere, in a program with DEP (recorded: q1440.table.record_misaligned.*.second_record,
+ * no_table, no_dep; bug: the ones before it were asked, then the filter). (Other faults of a chain: the walk of dispatch_exception.) A call that a jump left with its fs:0 has no record any more,
  * whatever lies there: its entry says where the chain goes on. live: all below it is gone. */
-static bool chain_cleared(uintptr_t live)
+enum class Chain { Good, Cleared, Misaligned };
+static Chain chain_look(uintptr_t live)
 {
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
     for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {
@@ -1037,12 +1047,13 @@ static bool chain_cleared(uintptr_t live)
         const tt_undo_list::entry *u = __builtin_expect(tt_undos.top != tt_undos.e, 0) ? undo_entry(f, live) : nullptr;
         live = std::max(live, (uintptr_t)f + 1);
         if (u) { f = (EXCEPTION_REGISTRATION_RECORD *)u->next; continue; }
-        if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next) || !tt_peek_ptr(&f->Handler, &handler)) return false;
-        if (!handler && !next) return true;
-        if ((uintptr_t)next <= (uintptr_t)f && !undo_entry(next, live)) return false;
+        if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next) || !tt_peek_ptr(&f->Handler, &handler))
+            return tt_program_nx && frame_misaligned(f) ? Chain::Misaligned : Chain::Good;
+        if (!handler && !next) return Chain::Cleared;
+        if ((uintptr_t)next <= (uintptr_t)f && !undo_entry(next, live)) break;
         f = (EXCEPTION_REGISTRATION_RECORD *)next;
     }
-    return false;
+    return Chain::Good;
 }
 static __thread int dispatch_held;   /* tt_nosuspend at the raise of the dispatch calling a handler (guard_handler) */
 struct nest_record { EXCEPTION_REGISTRATION_RECORD r; EXCEPTION_REGISTRATION_RECORD *frame; bool listed; };
@@ -1094,9 +1105,9 @@ extern "C" void tt_seh_fiber_free(void *raw) { ((seh32_fiber_state *)raw)->undos
 /* SafeSEH validation (Win11 RtlIsValidHandler): for handlers inside a loaded native PE32 image,
  * reject IMAGE_DLLCHARACTERISTICS_NO_SEH (0x0400) and verify membership in SEHandlerTable when present.
  * listed: a table names it (or it is a builtin's). in_image: it lies in a module. */
-static bool safeseh_valid(const void *handler, bool *listed, bool *in_image)
+static bool safeseh_valid(const void *handler, bool *listed, bool *in_image, bool *no_seh)
 {
-    return tt::with_module_by_addr(handler, [handler, listed, in_image](tt_module *m) -> bool {
+    return tt::with_module_by_addr(handler, [handler, listed, in_image, no_seh](tt_module *m) -> bool {
         *in_image = m != nullptr;
         *listed = m && m->builtin;
         if (!m || m->builtin || !m->base || m->size < 0x100) return true;
@@ -1106,7 +1117,7 @@ static bool safeseh_valid(const void *handler, bool *listed, bool *in_image)
         if (!tt_peek_u16(m->base + lfanew + 24u, &magic) || magic != 0x10Bu) return true;
         uint16_t dll_chars = 0;
         if (!tt_peek_u16(m->base + lfanew + 24u + 70u, &dll_chars)) return true;
-        if (dll_chars & 0x0400u /* IMAGE_DLLCHARACTERISTICS_NO_SEH */) return false;
+        if (dll_chars & 0x0400u /* IMAGE_DLLCHARACTERISTICS_NO_SEH */) { *no_seh = true; return false; }
         uint32_t ndirs = 0;
         if (!tt_peek_u32(m->base + lfanew + 24u + 92u, &ndirs) || ndirs <= 10u) return true;
         if (m->size - lfanew < 24u + 96u + 11u * 8u) return true;
@@ -1168,8 +1179,7 @@ static __thread const EXCEPTION_RECORD *kued_dbg_done_rec;
 /* What the call of a record's handler "returns" when no code can run there: fault_handler answers for it. In a program with DEP
  * (recorded, q1440bks27: chain.*) nobody is asked about the fetch, also in an image without a table of handlers; in one without
  * (chain_without_DEP.*) it is an access violation like any other, and so is the fetch of a handler in a table. */
-extern bool tt_program_nx;   /* process.cpp */
-bool tt_vm_program_private(const void *addr);   /* kernel32_vm.cpp */
+bool tt_vm_program_no_image(const void *addr);   /* kernel32_vm.cpp */
 static constexpr DWORD HANDLER_IS_NO_CODE = 0x80E70BADu;
 static bool __attribute__((noinline, cold)) handler_no_code(uintptr_t pc, greg_t *g)   /* (in the fault handler) true: the call returns that */
 {
@@ -1231,26 +1241,28 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
              rec->ExceptionCode == 0x80000004u || (rec->ExceptionCode == 0xC0000005u && veh_r == -1)), 0))
         trace_veh_disp32(rec->ExceptionCode, orig_eip, ctx, veh_hit, veh_r);
     if (veh_r == -1) { call_veh(&vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; bt_guard.pop(); restore_context(ctx, &orig_fp); }
-    if (chain_cleared(live)) unhandled(rec, ctx, region.count, region.blocked, &orig_fp, 0, TopFilter::Skip);
+    if (const Chain c = chain_look(live); c != Chain::Good)
+        unhandled(rec, ctx, region.count, region.blocked, &orig_fp, c == Chain::Misaligned && int3 ? 0x4000001Fu : 0, TopFilter::Skip);
     EXCEPTION_REGISTRATION_RECORD *nested = nullptr;   /* frame of the handler a nested exception came from */
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
     DWORD exit_code = 0;
     /* Windows looks at a record before it calls the handler. With a first one that is no good it calls neither that, nor the next one, nor the
      * filter: the process ends with the code of the exception, the processor's int3 as 4000001F (recorded: q1440.chain.*, .chain2.*; bug:
-     * address 0 was called, C0000005 whatever had been raised). The same for a later record whose handler is no code of an image,
-     * once the ones before it have been called (q1440bks27 chain.*.second_record); a misaligned one or one that is not in the table is not recorded there */
+     * address 0 was called, C0000005 whatever had been raised). The same for a later record whose handler is no code of an image or
+     * not in its image's table, once the ones before it have been called (q1440bks27 chain.*.second_record, q1440.table.of_the_image_not_in_the_table.*).
+     * Without DEP, or in an image with NO_SEH, the later one is not recorded: the filter is asked */
     for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {   /* (a NULL link: frame_ok fails it, EXCEPTION_STACK_INVALID) */
         void *next_raw = nullptr, *handler_raw = nullptr;
         const tt_undo_list::entry *u = __builtin_expect(tt_undos.top != tt_undos.e, 0) ? undo_entry(f, live) : nullptr;
         if (u && undo_kernel(*u, live)) { exit_code = 0xC000041Du /* STATUS_FATAL_USER_CALLBACK_EXCEPTION */; break; }
         live = std::max(live, (uintptr_t)f + 1);
         if (u) { f = (EXCEPTION_REGISTRATION_RECORD *)u->next; continue; }
-        bool listed = false, in_image = true, own = false;
+        bool listed = false, in_image = true, no_seh = false;
         if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next_raw) || !tt_peek_ptr(&f->Handler, &handler_raw) ||
-            !safeseh_valid(handler_raw, &listed, &in_image) || (!in_image && tt_program_nx && (own = tt_vm_program_private(handler_raw)))) {
+            !safeseh_valid(handler_raw, &listed, &in_image, &no_seh) || (!in_image && tt_program_nx && tt_vm_program_no_image(handler_raw))) {
             rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
-            /* (on the stack and readable: it is misaligned, or its handler is not in the table or in memory of the program: heap, stack, VirtualAlloc) */
-            if ((own || f == chain_head()) && frame_ok((EXCEPTION_REGISTRATION_RECORD *)((uintptr_t)f & ~(uintptr_t)3)) && tt_peek_ptr(&f->Handler, &handler_raw)) unhandled(rec, ctx, region.count, region.blocked, &orig_fp, int3 ? 0x4000001Fu : 0, TopFilter::Skip);
+            /* (on the stack and readable: it is misaligned, or its handler is not in the table or in memory of the program: heap, stack, VirtualAlloc, a view) */
+            if (((tt_program_nx && !no_seh) || f == chain_head()) && frame_ok((EXCEPTION_REGISTRATION_RECORD *)((uintptr_t)f & ~(uintptr_t)3)) && tt_peek_ptr(&f->Handler, &handler_raw)) unhandled(rec, ctx, region.count, region.blocked, &orig_fp, int3 ? 0x4000001Fu : 0, TopFilter::Skip);
             break;
         }
         /* Match Win11 RtlDispatchException & tt_rtl_unwind_impl32: invoke valid frame f first;
@@ -1648,7 +1660,6 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int access, uintptr_t sp); 
 extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp);   /* kernel32_vm.cpp */
 extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot);
 extern "C" bool tt_stack_guard_on_stack(tt_thread *t, void *addr, uintptr_t sp);
-extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr, int write, uintptr_t sp);
 extern "C" uintptr_t tt_stack_overflow_magic(void);
 extern "C" bool tt_stack_end_quiet(tt_thread *t, uintptr_t sp);
 extern "C" char tt_pe_ret_tramp[];
@@ -1716,8 +1727,7 @@ static bool unwind_chkstk32(ucontext_t *uc, uintptr_t pc)
 
 /* Verify [addr, addr + len) is writable before populating fault_frame on the guest stack
  * (async-signal-safe). Probes one byte per 4 KiB page via tt_touch_write_byte (tt_peek_table);
- * if a page is PAGE_GUARD (vm == 1), the armed thread stack guard zone (vm == 2), or a fiber
- * guard page, lifts/opens it and retries once so Windows stack growth / PAGE_GUARD parity holds. */
+ * if a page is PAGE_GUARD (vm == 1) or the armed thread stack guard zone (vm == 2), lifts/opens it and retries once so Windows stack growth / PAGE_GUARD parity holds. */
 static bool fault_frame_writable32(uintptr_t addr, size_t len, tt_thread *t, uintptr_t fault_sp)
 {
     if (!addr || !len) return false;
@@ -1735,7 +1745,6 @@ static bool fault_frame_writable32(uintptr_t addr, size_t len, tt_thread *t, uin
             if (fvm == 1) retry = true;   /* PAGE_GUARD lifted by tt_vm_fault */
             else if (fvm == 2 && t && tt_stack_zone_open(t)) retry = true;
             else if (fvm == 0 && t && tt_stack_guard_on_stack(t, (void *)probe, fault_sp) && tt_stack_zone_open(t)) retry = true;
-            else if (fvm == 0 && t && tt_vm_fiber_guard_open(t, (void *)probe, 1, fault_sp)) retry = true;
             else if (fvm == 0 && t && tt_vm_stack_host(t, (void *)probe, fault_sp) != 0) retry = true;
             if (!retry || !tt_touch_write_byte((void *)probe)) return false;
         }
@@ -2116,7 +2125,6 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_stack_guard_on_stack(t, fault_addr, chk_sp))
             vm = 2;
         if (vm == 2) tt_stack_zone_open(t);
-        else if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_fiber_guard_open(t, fault_addr, 1, chk_sp)) vm = 2;
         if (unwind_chkstk32(uc, pc)) {
             pc = (uintptr_t)g[REG_EIP];
             if (pc == (uintptr_t)tt_pe_ret_tramp && tt_pe_ret_apply(ucv)) pc = (uintptr_t)g[REG_EIP];
@@ -2151,7 +2159,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
             /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
             tt_thread *t = tt_current();
             int host = !vm ? tt_vm_stack_host(t, si->si_addr, (uintptr_t)g[REG_ESP]) : 0;
-            if (stack_end || host == 2 || (!vm && !host && tt_vm_fiber_guard_open(t, si->si_addr, (g[REG_ERR] & 2) != 0, (uintptr_t)g[REG_ESP]))) {
+            if (stack_end || host == 2) {
                 tt_stack_end_host(t, si->si_addr, program_return_slot(t, (uintptr_t)g[REG_ESP]));
                 return;
             }
@@ -2235,9 +2243,6 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         g[REG_EIP] += (greg_t)len;
         g[REG_ESP] += (greg_t)popped;
         return;
-    }
-    if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_fiber_guard_open(tt_current(), fault_addr, (g[REG_ERR] & 2) != 0, (uintptr_t)g[REG_ESP])) {
-        vm = 2; overflow_return = true;
     }
     if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
     /* debugging: a call through a NULL (or small) pointer goes to the program here even when the runtime made it
