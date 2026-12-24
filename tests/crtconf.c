@@ -857,8 +857,8 @@ static void test_strftime_ranges(void)
         struct tm t = { 5, 4, 3, 2, 0, 103, 4, 1, 0 };
         ((int *)&t)[bad[i].field] = bad[i].bad;
         ip_calls = 0; errno = 0; b[0] = 'x';
-        /* 2 calls for the letters of sweep368 handler.ucrtbase.strftime(%m,tm_mon=12) and so on: errno=22 handler=2 */
-        int want = strchr("mbBdHIpMSawjUYyc", bad[i].f[1]) ? 2 : 1;
+        /* 2 calls for the letters of sweep396 time.handler.ucrtbase.strftime.%a.wday=-1 and so on (each value above has its row): errno=22 handler=2 */
+        int want = strchr("aAbBdHIjmMSwUyYp", bad[i].f[1]) ? 2 : 1;
         if (!(u(b, sizeof b, bad[i].f, &t) == 0 && ip_calls == want && errno == EINVAL && !b[0])) { printf("FAIL strftime range %s field %d: \"%s\" calls %d\n", bad[i].f, bad[i].field, b, ip_calls); fails++; }
     }
     struct tm t = { 5, 4, 14, 2, 0, 103, 4, 1, 0 };   /* Thu 2003-01-02 14:04:05 */
@@ -889,9 +889,9 @@ static void test_strftime_ranges(void)
     {   /* hostile fields */
         struct tm w = { 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff };
         static const char *const all[] = { "%Y", "%y", "%C", "%V", "%G", "%g", "%U", "%W", "%c", "%x", "%X", "%D", "%F", "%T", "%R", "%r", "%h", "%e", "%m", "%j" };
-        for (unsigned i = 0; i < sizeof all / sizeof all[0]; i++) { ip_calls = 0; CHECK(u(b, sizeof b, all[i], &w) == 0 && ip_calls == (strchr("YyUcmj", all[i][1]) ? 2 : 1)); }   /* 2: sweep368 handler.ucrtbase.strftime(%Y,tm_year=8100), %y, %U, %c, %m, %j: errno=22 handler=2 */
+        for (unsigned i = 0; i < sizeof all / sizeof all[0]; i++) { ip_calls = 0; CHECK(u(b, sizeof b, all[i], &w) == 0 && ip_calls == (strchr("YyUWmj", all[i][1]) ? 2 : 1)); }   /* 2: sweep396 time.handler.ucrtbase.strftime.%Y.year=2147483647 and -2147483648, %y, %U, %W, %m, %j: errno=22 handler=2 */
         for (int *p = (int *)&w; p < (int *)&w + 9; p++) *p = (int)0x80000000;
-        for (unsigned i = 0; i < sizeof all / sizeof all[0]; i++) { ip_calls = 0; CHECK(u(b, sizeof b, all[i], &w) == 0 && ip_calls == (strchr("YyUcmj", all[i][1]) ? 2 : 1)); }   /* 2: sweep368 handler.ucrtbase.strftime(%Y,tm_year=8100), %y, %U, %c, %m, %j: errno=22 handler=2 */
+        for (unsigned i = 0; i < sizeof all / sizeof all[0]; i++) { ip_calls = 0; CHECK(u(b, sizeof b, all[i], &w) == 0 && ip_calls == (strchr("YyUWmj", all[i][1]) ? 2 : 1)); }   /* 2: sweep396 time.handler.ucrtbase.strftime.%Y.year=2147483647 and -2147483648, %y, %U, %W, %m, %j: errno=22 handler=2 */
     }
     {   /* a result over 4 KB */
         static char fmt[6001], big[6001];

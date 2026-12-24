@@ -10612,3 +10612,17 @@ src/file_path.cpp              ^test_lists_1440\b
 tests/test_lists_1440.c        ^test_lists_1440\b
 tests/lists.sh                 ^test_lists_1440\b
 tests/list_faults.c            ^test_lists_1440\b
+src/msvcrt.cpp                ^test_crt_unasked_1440\b
+src/msvcrt_str.cpp            ^test_crt_unasked_1440\b
+src/msvcrt_extra.cpp          ^test_crt_unasked_1440\b
+src/msvcrt_mbcs.cpp           ^test_crt_unasked_1440\b
+src/msvcrt_time.cpp           ^test_crt_unasked_1440\b
+src/msvcrt_ext.cpp            ^test_crt_unasked_1440\b
+src/crt_locale.cpp            ^test_crt_unasked_1440\b
+src/crt_c99.cpp               ^test_crt_unasked_1440\b
+include/crt_refuse.h          ^test_crt_unasked_1440\b
+tests/test_crt_unasked_1440.c ^test_crt_unasked_1440\b
+src/msvcrt_io.cpp             ^test_crt_unasked_1440\b
+src/msvcrt_file.cpp           ^test_crt_unasked_1440\b
+include/crt_locale.h          ^test_crt_unasked_1440\b
+src/msvcrt_fenv.cpp          ^test_crt_unasked_1440\b

@@ -574,8 +574,9 @@ template <crt_dll D> static int mbsncpy_s_impl(unsigned char *d, size_t maxsize,
 {
     if (!d && !maxsize && !n) return 0;
     if (!d || !maxsize) { fail_null<D>(EINVAL_); return EINVAL_; }
-    if (!n) { *d = 0; return 0; }                            /* s may be NULL (sweep324 p3._mbsncpy_s sNULLn0) */
+    if (!n && D != CRT_SHARED) { *d = 0; return 0; }                            /* s may be NULL (sweep324 p3._mbsncpy_s sNULLn0) */
     if (!s) { *d = 0; fail_null<D>(EINVAL_); return EINVAL_; }
+    if (!n) { *d = 0; return 0; }
     bool trunc = (n == (size_t)-1);
     unsigned cp = loc ? crt_ctype_cp(loc) : (unsigned)mb_cp;
     auto is_lead_b = [&](unsigned char ch) { return loc ? tt_crt_cp_lead(cp, ch) : lead(ch); };
@@ -606,7 +607,7 @@ template <crt_dll D> static int mbsncpy_s_impl(unsigned char *d, size_t maxsize,
                 d[pos] = 0;
                 return 80 /* STRUNCATE */;
             }
-            if (!lb) d[pos] = s[pos];                        /* what fits is written before d is emptied */
+            if (!lb && D != CRT_SHARED) d[pos] = s[pos];                        /* what fits is written before d is emptied */
             *d = 0; fail_null<D>(ERANGE_); return ERANGE_;
         }
         d[pos] = s[pos];
@@ -687,12 +688,12 @@ template <crt_dll D> static CDECL int tt__mbsnbcat_s(unsigned char *d, size_t si
 {
     if (!d && !size && !s && !n) return 0;
     if (!d || !size) { fail_null<D>(EINVAL_); return EINVAL_; }
-    if (!s && n) { *d = 0; fail_null<D>(EINVAL_); return EINVAL_; }
+    if (!s && (n || D == CRT_SHARED)) { *d = 0; fail_null<D>(EINVAL_); return EINVAL_; }
     size_t a = strnlen((const char *)d, size);
     if (a == size) { *d = 0; fail_null<D>(EINVAL_); return EINVAL_; }
     if (!n) return 0;
     size_t l = strnlen((const char *)s, n), room = size - a - 1;
-    if (l > room && n == (size_t)-1) { mbsnbcat_at(d, d + a, s, room, room); return 80 /* STRUNCATE */; }
+    if (l > room && n == (size_t)-1 && D != CRT_SHARED) { mbsnbcat_at(d, d + a, s, room, room); return 80 /* STRUNCATE */; }
     if (l > room) {
         /* MSVC copies bytes up to buffer full before clearing d[0] on ERANGE */
         memcpy(d + a, s, size - a);
@@ -916,6 +917,8 @@ TT_EXPORTS("msvcrt", crt_mbcs,
 
 /* ends a program without a handler where Windows was recorded doing so */
 TT_EXPORTS("ucrtbase", ucrt_mbcs_end, TT_UCRT(_mbscmp), TT_UCRT(_mbsicmp), TT_UCRT(_mbscoll),
-    TT_UCRT(_mbscpy_s), TT_UCRT(_mbscat_s), TT_UCRT(_mbsncpy_s), TT_UCRT(_mbsnbcpy_s), TT_UCRT(_mbsnbcat_s), TT_UCRT(_mbslwr_s), TT_UCRT(_mbsupr_s))
+    TT_UCRT(_mbscpy_s), TT_UCRT(_mbscat_s), TT_UCRT(_mbsncpy_s), TT_UCRT(_mbsnbcpy_s), TT_UCRT(_mbsnbcat_s), TT_UCRT(_mbslwr_s), TT_UCRT(_mbsupr_s),
+    TT_O(_mbscmp), TT_O(_mbsicmp), TT_O(_mbscoll), TT_O(_mbscpy_s), TT_O(_mbscat_s), TT_O(_mbsncpy_s), TT_O(_mbsnbcpy_s), TT_O(_mbsnbcat_s),
+    TT_O(_mbslwr_s), TT_O(_mbsupr_s))
 TT_EXPORTS("ucrtbase", ucrt_mbcs_o,
     { "_o_mbsnbcmp_l", (void *)tt__mbsnbcmp_l })

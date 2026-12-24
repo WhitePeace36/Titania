@@ -291,8 +291,8 @@ static CDECL int tt__wsearchenv_s(const WCHAR *file, const WCHAR *var, WCHAR *bu
 static CDECL void tt__wsearchenv(const WCHAR *file, const WCHAR *var, WCHAR *buf) { search_env(file, var, buf, 260); }
 template <crt_dll D> static CDECL int tt__searchenv_s(const char *file, const char *var, char *buf, size_t n)
 {
-    if (!file || !buf || !n) { if (buf && n) buf[0] = 0; return crt_refuse<D>(EINVAL_); }
-    if (!*file) { buf[0] = 0; return fail(2 /* ENOENT */); }   /* (sweep368 *._searchenv_s(empty,...)) */
+    if (!file || !buf || !n) { if (D != CRT_SHARED && buf && n) buf[0] = 0; return crt_refuse<D>(EINVAL_); }
+    if (!*file && D != CRT_SHARED) { buf[0] = 0; return fail(2 /* ENOENT */); }   /* (sweep368 *._searchenv_s(empty,...)) */
     WCHAR *wf = crt_ctype_cp(nullptr) == 65001 ? tt_u2w(file, -1) : tt_acp2w(file, -1), *wv = var ? (crt_ctype_cp(nullptr) == 65001 ? tt_u2w(var, -1) : tt_acp2w(var, -1)) : nullptr, wb[260];
     int r = search_env(wf, wv, wb, 260, false);
     free(wf); free(wv);
@@ -530,7 +530,7 @@ template <crt_dll D> static CDECL char *tt__mktemp(char *t) { return mktemp_msvc
 static CDECL WCHAR *tt__wmktemp(WCHAR *t) { if (!t) { crt_refuse<CRT_MSVCRT>(EINVAL_); return nullptr; } return mktemp_msvcrt<CRT_SHARED>(t); }
 template <crt_dll D> static CDECL int tt__mktemp_s(char *t, size_t n) { return mktemp_s_impl<D>(t, n); }
 template <crt_dll D> static CDECL int tt__wmktemp_s(WCHAR *t, size_t n) { return mktemp_s_impl<D>(t, n); }
-template <crt_dll D, class C> static C *ucrt_mktemp(C *t)
+template <crt_dll D, class C> static CDECL C *ucrt_mktemp(C *t)
 {
     if (!t) { crt_refuse<D>(EINVAL_); return nullptr; }
     size_t n = 0; while (t[n]) n++;
@@ -708,7 +708,7 @@ static CDECL int tt_wcrtomb_s(size_t *ret, char *dst, size_t n, WCHAR wc, uint32
 /* multibyte (the locale's encoding; bug: always UTF-8) -> wide, with _TRUNCATE support */
 template <crt_dll D> static int mbstowcs_s_l(size_t *ret, WCHAR *dst, size_t n, const char *src, size_t count, void *loc)
 {
-    if (ret && (dst || !n)) *ret = 0;                        /* (sweep324 p3.mbstowcs_s NULL,3) */
+    if (ret && (dst || !n || D == CRT_SHARED)) *ret = 0;                        /* (sweep324 p3.mbstowcs_s NULL,3) */
     if ((!dst && n) || (dst && !n) || !src) { if (dst && n) dst[0] = 0; return crt_refuse<D>(EINVAL_); }
     std::u16string w;
     unsigned cp = crt_ctype_cp(loc);
@@ -1026,9 +1026,9 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     TT_X(tmpnam), TT_X(tmpnam_s), TT_X(_wtmpnam), TT_X(_wtmpnam_s), TT_MSVCRT(_mktemp), TT_X(_wmktemp), TT_MSVCRT(_mktemp_s),
     TT_MSVCRT(_wmktemp_s), { "_ftime64", (void *)ftime_v<CRT_MSVCRT, timeb64_, true> }, { "_ftime64_s", (void *)ftime_s<CRT_MSVCRT, timeb64_, true> },
     { "_ftime32", (void *)ftime_v<CRT_SHARED, timeb32_, true> }, { "_ftime32_s", (void *)ftime_s<CRT_SHARED, timeb32_, true> },
-    { "_ftime", TT_64 ? (void *)ftime_v<CRT_MSVCRT, timeb64_, true> : (void *)ftime_v<CRT_SHARED, timeb32_, true> }, TT_X(_difftime64), TT_X(_difftime32),
+    { "_ftime", TT_64 ? (void *)ftime_v<CRT_SHARED, timeb64_, true> : (void *)ftime_v<CRT_SHARED, timeb32_, true> }, TT_X(_difftime64), TT_X(_difftime32),
     { "difftime", TT_64 ? (void *)tt__difftime64 : (void *)tt__difftime32 }, TT_MSVCRT(_localtime64_s), TT_X(_localtime32_s),
-    { "localtime_s", TT_64 ? (void *)tt__localtime64_s<CRT_MSVCRT> : (void *)tt__localtime32_s }, TT_X(_strdate), TT_X(_strtime),
+    { "localtime_s", TT_64 ? (void *)tt__localtime64_s<CRT_SHARED> : (void *)tt__localtime32_s }, TT_X(_strdate), TT_X(_strtime),
     TT_MSVCRT(_strdate_s), TT_MSVCRT(_strtime_s), TT_X(_wstrdate), TT_X(_wstrtime), TT_MSVCRT(_wstrdate_s), TT_MSVCRT(_wstrtime_s), TT_X(_itow), TT_MSVCRT(_itow_s), TT_X(_ltow), TT_MSVCRT(_ltow_s), TT_X(_ui64tow), TT_MSVCRT(_ui64tow_s),
     TT_X(_ultow), TT_MSVCRT(_ultow_s), TT_X(_i64tow), TT_MSVCRT(_i64tow_s), TT_X(_itoa), TT_MSVCRT(_itoa_s), TT_X(_ltoa), TT_MSVCRT(_ltoa_s), TT_X(_ultoa), TT_MSVCRT(_ultoa_s),
     TT_X(_i64toa), TT_MSVCRT(_i64toa_s), TT_X(_ui64toa), TT_MSVCRT(_ui64toa_s),
@@ -1044,16 +1044,17 @@ TT_EXPORTS("ucrtbase", ucrt_extra_end,
     TT_UCRT(_makepath_s), TT_UCRT(_wmakepath_s), TT_UCRT(_searchenv_s), TT_UCRT(_mktemp_s),
     TT_UCRT(_wmktemp_s), TT_UCRT(_strdate_s), TT_UCRT(_strtime_s), TT_UCRT(_wstrdate_s), TT_UCRT(_wstrtime_s), TT_UCRT(_itow_s), TT_UCRT(_ltow_s),
     TT_UCRT(_ui64tow_s), TT_UCRT(_ultow_s), TT_UCRT(_i64tow_s), TT_UCRT(_itoa_s), TT_UCRT(_ltoa_s), TT_UCRT(_ultoa_s), TT_UCRT(_i64toa_s),
-    TT_UCRT(_ui64toa_s), TT_UCRT(mbstowcs_s), TT_UCRT(_strerror_s), TT_UCRT(_strset_s))
-/* the "_o_" forms refuse without the program's handler and errno, and never end it (Win11 26100, sweep368 *.ucrtbase._o_*) */
-#define O_FORWARD(name, type) static const auto f = (type)tt_builtin_lookup("ucrtbase", name)
-static CDECL int o_strcat_s(char *d, size_t n, const char *s) { if (!d) return EINVAL_; O_FORWARD("strcat_s", int (CDECL *)(char *, size_t, const char *)); return f(d, n, s); }
-static CDECL int o__stat64(const char *p, ms_stat64 *o) { return o ? ucrt__stat64(p, o) : -1; }
-static CDECL void o_qsort(void *b, size_t n, size_t sz, int (CDECL *c)(const void *, const void *)) { if (!sz) return; O_FORWARD("qsort", void (CDECL *)(void *, size_t, size_t, int (CDECL *)(const void *, const void *))); f(b, n, sz, c); }
-static CDECL char *o_asctime(const ms_tm *t) { if (!t) return nullptr; O_FORWARD("asctime", char *(CDECL *)(const ms_tm *)); return f(t); }
-/* the UCRT's stat functions: a trailing slash on a directory is fine there */
+    TT_UCRT(_ui64toa_s), TT_UCRT(mbstowcs_s), TT_UCRT(_strerror_s), TT_UCRT(_strset_s),
+    TT_O(_wsplitpath_s), TT_O(_splitpath_s), TT_O(_splitpath), TT_O(_localtime64_s), TT_O(_makepath_s), { "_o__lfind", (void *)lfind_<CRT_SHARED> }, TT_O(_wmakepath_s), TT_O(_searchenv_s),
+    TT_O(_mktemp_s), TT_O(_wmktemp_s), TT_O(_strdate_s), TT_O(_strtime_s), TT_O(_wstrdate_s), TT_O(_wstrtime_s), TT_O(_itow_s), TT_O(_ltow_s),
+    TT_O(_ui64tow_s), TT_O(_ultow_s), TT_O(_i64tow_s), TT_O(_itoa_s), TT_O(_ltoa_s), TT_O(_ultoa_s), TT_O(_i64toa_s), TT_O(_ui64toa_s),
+    TT_O(mbstowcs_s))
+/* the "_o_" one refuses without the program's handler and errno (sweep368 *.ucrtbase._o__stat64(x,NULL)); no path: no recording */
+static CDECL int o__stat64(const char *p, ms_stat64 *o) { return p && !o ? -1 : stat_to<CRT_SHARED, ms_stat64, true, true>(p, nullptr, -1, o, true); }
+static CDECL int o__wstat64(const WCHAR *p, ms_stat64 *o) { return stat_to<CRT_SHARED, ms_stat64, true, true>(nullptr, p, -1, o, true); }
 TT_EXPORTS("ucrtbase", ucrt_ftime, { "_ftime64", (void *)ftime_v<CRT_UCRT, timeb64_, false> }, { "_ftime64_s", (void *)ftime_s<CRT_UCRT, timeb64_, false> },
-    { "_ftime32", (void *)ftime_v<CRT_SHARED, timeb32_, false> }, { "_ftime32_s", (void *)ftime_s<CRT_SHARED, timeb32_, false> })
+    { "_ftime32", (void *)ftime_v<CRT_SHARED, timeb32_, false> }, { "_ftime32_s", (void *)ftime_s<CRT_SHARED, timeb32_, false> },
+    { "_o__ftime64", (void *)ftime_v<CRT_SHARED, timeb64_, false> }, { "_o__ftime64_s", (void *)ftime_s<CRT_SHARED, timeb64_, false> })
 TT_EXPORTS("ucrtbase", ucrt_stat,
     { "_stat32", (void *)ucrt__stat32 }, { "_wstat32", (void *)ucrt__wstat32 }, { "_stat32i64", (void *)ucrt__stat32i64 },
     { "_wstat32i64", (void *)ucrt__wstat32i64 }, { "_stat64i32", (void *)ucrt__stat64i32 }, { "_wstat64i32", (void *)ucrt__wstat64i32 },
@@ -1067,4 +1068,4 @@ TT_EXPORTS("ucrtbase", ucrt_stat,
     TT_X(__dcrt_get_wide_environment_from_os),
     { "__dcrt_initial_narrow_environment", (void *)&ucrt_init_narrow_env },
     { "_o__lsearch_s", (void *)tt__lsearch_s }, { "_o__strerror_s", (void *)tt__strerror_s<CRT_SHARED> }, { "_o__strset_s", (void *)tt__strset_s<CRT_SHARED> },
-    { "_o_strcat_s", (void *)o_strcat_s }, { "_o__stat64", (void *)o__stat64 }, { "_o_qsort", (void *)o_qsort }, { "_o_asctime", (void *)o_asctime })
+    { "_o__stat64", (void *)o__stat64 }, { "_o__wstat64", (void *)o__wstat64 }, { "_o__mktemp", (void *)ucrt__mktemp<CRT_SHARED> }, { "_o__wmktemp", (void *)ucrt_mktemp<CRT_SHARED, WCHAR> })

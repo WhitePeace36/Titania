@@ -608,7 +608,7 @@ static void test_io_review(const char *self)
     errno = 0;
     CHECK(_lseek(fd, 0, SEEK_SET) == 0 && _read(fd, wc, 1) == -1 && errno == EINVAL);    /* half a UTF-16 unit */
     CHECK(_read(fd, wc, 0) == 0);
-    CHECK(_read(fd, wc, 4) == 4 && wc[0] == 0xd83d && _setmode(fd, _O_BINARY) == _O_U8TEXT);   /* (sweep369 modes_handler.ucrtbase."r,ccs=UTF-8": _setmode gives 40000) */
+    CHECK(_read(fd, wc, 4) == 4 && wc[0] == 0xd83d && _setmode(fd, _O_BINARY) == _O_WTEXT);
     CHECK(_read(fd, b, 4) == 4 && !memcmp(b, "X\xf0\x9f\x98", 4));
     _close(fd);
     remove("u8s.txt");

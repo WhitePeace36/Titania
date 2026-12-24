@@ -21,3 +21,6 @@ template <crt_dll D> static inline int crt_refuse(int e = EINVAL) { errno = e; c
 static inline void crt_invalid(crt_dll d) { if (d == CRT_UCRT) tt_crt_invalid_or_end(); else if (d == CRT_SHARED) tt_crt_invalid_parameter(); }
 #define TT_MSVCRT(name) { #name, (void *)tt_##name<CRT_MSVCRT> }
 #define TT_UCRT(name) { #name, (void *)tt_##name<CRT_UCRT> }
+/* the "_o_" names of ucrtbase.dll have a handler and an errno of their own (sweep394 against sweep368 none.ucrtbase._o_strcat_s(NULL,10,a),
+ * which goes on); until they are built: the handler of the plain names, never the end */
+#define TT_O(name) { "_o_" #name, (void *)tt_##name<CRT_SHARED> }

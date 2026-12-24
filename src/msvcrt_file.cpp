@@ -78,17 +78,25 @@ static int u8_access(const char *p, int m, bool ucrt)
     errno = saved;   /* getxattr ENODATA must not leak into CRT errno on success */
     return 0;
 }
-#define ACCESS_BAD (__builtin_expect(!p || (ucrt ? m & ~6 : m == -1), 0))
-template <bool ucrt> static CDECL int tt__waccess(const WCHAR *p, int m) { if (ACCESS_BAD) return crt_null<ucrt ? CRT_UCRT : CRT_MSVCRT>(); char *a = tt_w2u(p, -1); int r = u8_access(a, m, ucrt); free(a); return r; }
-template <bool ucrt> static CDECL int tt__access(const char *p, int m) { if (ACCESS_BAD) return crt_null<ucrt ? CRT_UCRT : CRT_MSVCRT>(); return crt_ctype_cp(nullptr) == 65001 ? u8_access(p, m, ucrt) : u8_access(tt::AU(p), m, ucrt); }
-template <bool ucrt> static CDECL int tt__access_s(const char *p, int m)
+/* the modes Windows was asked about: ucrtbase.dll refuses 8, 9 and -1 (_waccess, _access_s, _waccess_s: 9), msvcrt.dll takes 8 and 9
+ * and refuses -1 (sweep324 p3._access m9, sweep368 *._access(folder,8)) */
+/* the bits Windows was asked about: ucrtbase.dll refuses them, msvcrt.dll takes them (sweep396 misc.*, sweep324 p3._access m9) */
+static constexpr bool access_bits(int m, bool narrow) { return m == 1 || m == 8 || m == 9 || (narrow && (m == 3 || m == 5 || m == 7)); }
+template <bool ucrt> constexpr crt_dll ENDS = ucrt ? CRT_UCRT : CRT_MSVCRT;
+template <bool ucrt, crt_dll D = ENDS<ucrt>> static CDECL int tt__waccess(const WCHAR *p, int m) { if (!p || (D == CRT_UCRT && access_bits(m, false))) return crt_null<D>(); char *a = tt_w2u(p, -1); int r = u8_access(a, m, ucrt); free(a); return r; }
+template <bool ucrt, crt_dll D = ENDS<ucrt>> static CDECL int tt__access(const char *p, int m)
 {
-    return tt__access<ucrt>(p, m) == 0 ? 0 : errno;
+    if (!p || (D == CRT_UCRT && access_bits(m, true)) || (D != CRT_SHARED && m == -1)) return crt_null<D>();
+    return crt_ctype_cp(nullptr) == 65001 ? u8_access(p, m, ucrt) : u8_access(tt::AU(p), m, ucrt);
 }
-template <bool ucrt> static CDECL int tt__waccess_s(const WCHAR *p, int m)
+template <crt_dll D> static bool access_s_bad(const void *p, int m)   /* a mode without a recording: the handler, never the end */
 {
-    return tt__waccess<ucrt>(p, m) == 0 ? 0 : errno;
+    if (p && (!(m & ~6) || (D == CRT_MSVCRT && access_bits(m, false)))) return false;
+    if (!p || (D == CRT_UCRT && access_bits(m, false))) crt_refuse<D>(); else crt_null();
+    return true;
 }
+template <bool ucrt, crt_dll D = ENDS<ucrt>> static CDECL int tt__access_s(const char *p, int m) { return access_s_bad<D>(p, m) || tt__access<ucrt, D>(p, m) ? errno : 0; }
+template <bool ucrt, crt_dll D = ENDS<ucrt>> static CDECL int tt__waccess_s(const WCHAR *p, int m) { return access_s_bad<D>(p, m) || tt__waccess<ucrt, D>(p, m) ? errno : 0; }
 template <crt_dll D> static CDECL int tt__chdrive(int drive)
 {
     if (drive < 1 || drive > 26) { crt_refuse<D>(EACCES); return -1; }
@@ -100,8 +108,9 @@ template <crt_dll D> static CDECL int tt__chdrive(int drive)
 }
 template <crt_dll D> static CDECL char *tt__getdcwd(int drive, char *buf, int size)
 {
-    if (drive < 0 || drive > 26) { crt_invalid<D>(); crt_refuse<D>(EACCES); return NULL; }   /* the handler is called twice (sweep324 p3._getdcwd 99) */
-    if ((buf && size <= 0) || (!buf && size < 0)) { crt_refuse<D>(D == CRT_MSVCRT && buf ? ERANGE : EINVAL); return NULL; }
+    if (drive < 0 || drive > 26) { if (D != CRT_SHARED) crt_invalid<D>(); crt_refuse<D>(EACCES); return NULL; }   /* the handler is called twice (sweep324 p3._getdcwd 99) */
+    if (!buf && size < 0) { crt_refuse<D == CRT_UCRT ? CRT_UCRT : CRT_SHARED>(); return NULL; }   /* (sweep396 misc.*; shortcut: msvcrt.dll gives the folder there) */
+    if (buf && size <= 0) { crt_refuse<D>(D == CRT_MSVCRT ? ERANGE : EINVAL); return NULL; }
     typedef WCHAR *(CDECL *wgetdcwd_t)(int, WCHAR *, int);
     static wgetdcwd_t wg = (wgetdcwd_t)tt_builtin_lookup("msvcrt", "_wgetdcwd");
     WCHAR *w = wg ? wg(drive, NULL, 0) : NULL;
@@ -177,12 +186,17 @@ CDECL char *tt_crt::u8_getcwd(char *b, int n) { char *w = tt_cwd_get(); if (!w) 
 /* the narrow functions: paths in the ANSI code page (the u8_ forms take UTF-8, for the wide ones) */
 template <crt_dll D> static CDECL int tt_rename(const char *a, const char *b)
 {
+    if (D == CRT_SHARED && (!a || !b)) return crt_null();
     if (!a || (!b && D == CRT_UCRT)) return crt_no_name();   /* (sweep368 none.ucrtbase.rename(ab,NULL)) */
     if (!b) return crt_null();   /* msvcrt.dll reads through it (EXC C0000005): that Titania does not copy */
     WCHAR *x = crt_path_to_w(a), *y = crt_path_to_w(b); int r = tt__wrename(x, y); free(x); free(y); return r;
 }
 static CDECL int tt__mkdir(const char *p) { return crt_acp1(p, [](const WCHAR *w) { return tt__wmkdir(w); }); }
-template <crt_dll D> static CDECL int tt__chdir(const char *p) { if (!p) return crt_null<D>(); return crt_ctype_cp(nullptr) == 65001 ? u8_chdir(p) : u8_chdir(tt::AU(p)); }
+/* the "_o_" names: no recording of NULL, so the handler as before */
+#define PATH_O(name, C) static CDECL int o_##name(const C *p) { return p ? tt_##name(p) : crt_null(); }
+PATH_O(_mkdir, char) PATH_O(_wmkdir, WCHAR) PATH_O(_rmdir, char) PATH_O(_wrmdir, WCHAR) PATH_O(remove, char) PATH_O(_unlink, char) PATH_O(_wunlink, WCHAR)
+static CDECL int o__wrename(const WCHAR *a, const WCHAR *b) { return a && b ? tt__wrename(a, b) : crt_null(); }
+template <crt_dll D> static CDECL int tt__chdir(const char *p) { if (!p && D != CRT_SHARED) return crt_null<D>(); return crt_ctype_cp(nullptr) == 65001 ? u8_chdir(p) : u8_chdir(tt::AU(p)); }
 template <crt_dll D> static CDECL char *tt__getcwd(char *b, int n)
 {
     if (b ? n <= 0 : D != CRT_MSVCRT && n < 0) { crt_refuse<D>(D == CRT_MSVCRT ? ERANGE : EINVAL); return NULL; }
@@ -217,8 +231,8 @@ static CDECL int u8_chmod(const char *path, int mode)
     free(u);
     return r;
 }
-template <crt_dll D> static CDECL int tt__chmod(const char *path, int mode) { if (!path) return crt_null<D>(); return crt_ctype_cp(nullptr) == 65001 ? u8_chmod(path, mode) : u8_chmod(tt::AU(path), mode); }
-template <crt_dll D> static CDECL int tt__wchmod(const WCHAR *path, int mode) { if (!path) return crt_null<D>(); char *a = tt_w2u(path, -1); int r = u8_chmod(a, mode); free(a); return r; }
+template <crt_dll D> static CDECL int tt__chmod(const char *path, int mode) { if (!path && D != CRT_SHARED) return crt_null<D>(); return crt_ctype_cp(nullptr) == 65001 ? u8_chmod(path, mode) : u8_chmod(tt::AU(path), mode); }
+template <crt_dll D> static CDECL int tt__wchmod(const WCHAR *path, int mode) { if (!path && D != CRT_SHARED) return crt_null<D>(); char *a = tt_w2u(path, -1); int r = u8_chmod(a, mode); free(a); return r; }
 /* abort() behaviour flags (_WRITE_ABORT_MSG 1, _CALL_REPORTFAULT 2: the UCRT's abort fast-fails, msvcrt.cpp) */
 unsigned crt_abort_flags = 3;
 static CDECL unsigned tt__set_abort_behavior(unsigned flags, unsigned mask)
@@ -656,4 +670,9 @@ TT_EXPORTS("msvcrt", crt_file, TT_X(_fstat32i64), { "_fstati64", TT_64 ? (void *
 TT_EXPORTS("ucrtbase", ucrt_access, { "_access", (void *)tt__access<true> }, { "_waccess", (void *)tt__waccess<true> },
     { "_access_s", (void *)tt__access_s<true> }, { "_waccess_s", (void *)tt__waccess_s<true> },
     TT_UCRT(_chdir), TT_UCRT(_getcwd), TT_UCRT(_getdcwd), TT_UCRT(_chmod), TT_UCRT(_wchmod),
-    TT_UCRT(rename), TT_UCRT(_chdrive), { "_fstat64", (void *)fstat64_<CRT_UCRT> })
+    TT_UCRT(rename), TT_UCRT(_chdrive), { "_fstat64", (void *)fstat64_<CRT_UCRT> },
+    { "_o__access", (void *)tt__access<true, CRT_SHARED> }, { "_o__waccess", (void *)tt__waccess<true, CRT_SHARED> },
+    { "_o__access_s", (void *)tt__access_s<true, CRT_SHARED> }, { "_o__waccess_s", (void *)tt__waccess_s<true, CRT_SHARED> },
+    TT_O(_chdir), TT_O(_getcwd), TT_O(_getdcwd), TT_O(_chmod), TT_O(_wchmod), TT_O(rename), TT_O(_chdrive), { "_o__fstat64", (void *)tt__fstat64 },
+    { "_o__mkdir", (void *)o__mkdir }, { "_o__wmkdir", (void *)o__wmkdir }, { "_o__rmdir", (void *)o__rmdir }, { "_o__wrmdir", (void *)o__wrmdir }, { "_o_remove", (void *)o_remove },
+    { "_o__unlink", (void *)o__unlink }, { "_o__wunlink", (void *)o__wunlink }, { "_o__wrename", (void *)o__wrename })

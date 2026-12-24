@@ -728,7 +728,7 @@ static CDECL short tt__fdunscale(short *pex, float *px)
 }
 
 /* <fenv.h> is the UCRT's: msvcrt.dll exports none of it (Win11 26100; Wine's msvcrt.spec) */
-TT_EXPORTS("ucrtbase", ucrt_fenv, TT_UCRT(_controlfp_s),
+TT_EXPORTS("ucrtbase", ucrt_fenv, TT_UCRT(_controlfp_s), TT_O(_controlfp_s),
     TT_X(_except1),
     TT_X(fegetround), TT_X(fesetround), TT_X(fetestexcept), TT_X(feclearexcept), TT_X(feraiseexcept),
     { "fegetenv", (void *)ucrt_fegetenv }, { "fesetenv", (void *)ucrt_fesetenv }, { "fegetexceptflag", (void *)ucrt_fegetexceptflag },

@@ -62,13 +62,13 @@ std::string cvt_digits(double mag, int count, bool places, int *e10, int *before
 template <crt_dll D = CRT_SHARED> int ecvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, int *sign)
 {
     if (!buf || !decpt || !sign || bufsz == 0) {
-        if (buf && bufsz) buf[0] = 0;                        /* (sweep368 *._ecvt_s(b,10,dec_NULL)) */
+        if (D != CRT_SHARED && buf && bufsz) buf[0] = 0;                        /* (sweep368 *._ecvt_s(b,10,dec_NULL)) */
         return crt_refuse<D>();
     }
     /* Windows _ecvt_s requires ndigits < (int)bufsz (leaves room for NUL; bufsz == 1 is valid when ndigits <= 0) */
     int want = ndigits < 0 ? 0 : ndigits;
     if ((size_t)want >= bufsz) {
-        buf[0] = 0; if (bufsz > 1) buf[1] = 0;               /* (sweep324 p3._ecvt_s short) */
+        buf[0] = 0; if (D != CRT_SHARED && bufsz > 1) buf[1] = 0;               /* (sweep324 p3._ecvt_s short) */
         return crt_refuse<D>(ERANGE);
     }
     *sign = signbit(number) ? 1 : 0;
@@ -89,7 +89,7 @@ template <crt_dll D = CRT_SHARED> int ecvt_impl(char *buf, size_t bufsz, double 
         if (!ep) ep = strchr(ebuf, 'E');
         int exp_val = ep ? atoi(ep + 1) : 0;
         *decpt = exp_val + 1 + (ebuf[0] >= '5' ? 1 : 0);
-        buf[0] = 0; if (bufsz > 1) buf[1] = 0;               /* (sweep324 p3._ecvt_s neg) */
+        buf[0] = 0; if (D != CRT_SHARED && bufsz > 1) buf[1] = 0;               /* (sweep324 p3._ecvt_s neg) */
         return 0;
     }
     /* limit internal snprintf precision to avoid absurd allocations while preserving exact requested digits */
@@ -107,7 +107,7 @@ template <crt_dll D = CRT_SHARED> int ecvt_impl(char *buf, size_t bufsz, double 
 template <crt_dll D = CRT_SHARED> int fcvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, int *sign, bool secure)
 {
     if (!buf || !decpt || !sign || bufsz == 0) {
-        if (buf && bufsz) buf[0] = 0;
+        if (D != CRT_SHARED && buf && bufsz) buf[0] = 0;
         return crt_refuse<D>(EINVAL);
     }
     if (!secure || !isfinite(number)) *sign = signbit(number) ? 1 : 0;
@@ -249,6 +249,8 @@ static int gcvt_s(char *buf, size_t size, double number, int digits, void (*no_r
 }
 static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits) { return gcvt_s(buf, size, number, digits, crt_invalid<CRT_MSVCRT>); }
 static CDECL int ucrt__gcvt_s(char *buf, size_t size, double number, int digits) { return gcvt_s(buf, size, number, digits, tt_crt_invalid_or_end); }
+/* the "_o_" one: no recording of a missing buffer */
+static CDECL int o__gcvt_s(char *buf, size_t size, double number, int digits) { return gcvt_s(buf, size, number, digits, buf && size ? tt_crt_invalid_or_end : tt_crt_invalid_parameter); }
 static CDECL char *tt__gcvt(double number, int digits, char *buf)
 {
     if (!buf) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
@@ -712,7 +714,7 @@ static CDECL WCHAR *tt_cgetws_fwd(WCHAR *s)
 }
 
 TT_EXPORTS("ucrtbase", ucrt_conio_ext,
-    { "_gcvt_s", (void *)ucrt__gcvt_s }, TT_UCRT(_ecvt_s), TT_UCRT(_fcvt_s),
+    { "_gcvt_s", (void *)ucrt__gcvt_s }, TT_UCRT(_ecvt_s), TT_UCRT(_fcvt_s), TT_O(_ecvt_s), TT_O(_fcvt_s), { "_o__gcvt_s", (void *)o__gcvt_s },
     { "_o__cgets_s", (void *)tt__cgets_s },
     { "_o__cgetws", (void *)tt_cgetws_fwd },
     { "_o__cgetws_s", (void *)tt__cgetws_s })
