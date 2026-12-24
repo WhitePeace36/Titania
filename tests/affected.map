@@ -10450,6 +10450,7 @@ src/qmgr.cpp                   ^test_bits_1440\b
 tests/test_bits_1440.c         ^test_bits_1440\b
 src/p2_web_script_classes.cpp                ^test_script_speed_1440\b
 src/p2_web_script_classes.cpp                ^test_script_limits_1440\b
+src/p2_web_script_classes.cpp                ^test_vbscript_loops_1440\b
 src/util/stack_room.h                        ^test_script_limits_1440 (json|expr)\b
 tests/test_script_limits_1440.c              ^test_script_limits_1440\b
 src/cli_wscript_exe.cpp                      ^test_script_limits_1440 (timeout|lists)\b
