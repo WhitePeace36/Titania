@@ -1678,6 +1678,9 @@ bool tt_user32::sync_backend(tt_window *w)
         w->fs_pending = true;
         w->fs_req = tt_wl_set_fullscreen(w->wl, fs, mon);
     }
+    /* minimized, its empty client area looks like a frame of the program's own: title bar and size stay as they are
+     * (bug: minimize, restore, minimize took KWin's title bar away, back and away again, which ended KWin 6.8.4) */
+    if (w->minimized) return client_changed;
     tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
     RECT sr = surface_of(w);
     tt_wl_set_app_size(w->wl, sr.right - sr.left, sr.bottom - sr.top, (w->style & WS_THICKFRAME) || fs);

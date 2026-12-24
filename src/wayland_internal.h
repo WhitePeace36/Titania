@@ -119,6 +119,12 @@ struct tt_wl_window {
     double scale;
     uint32_t scale120;      /* exact 120ths preferred_scale from wp_fractional_scale_v1 (0: unset) */
     bool configured, shown, want_show, fullscreen, maximized, cfg_fullscreen, cfg_maximized, cfg_tiled, activated, resizable, decorated;
+    /* the title bar (deco_send): `decorated` is the mode wanted, deco_sent the one asked for last */
+    bool deco_sent, deco_wait;   /* deco_wait: that one is not answered yet */
+    bool deco_answer;            /* the decoration's configure came, the xdg_surface's is next */
+    bool pending_resizing, cfg_resizing;   /* the user resizes the window (state of the coming configure, of the last one) */
+    uint32_t deco_sync;          /* the wl_display.sync sent because a wish waits, 0 none */
+    int64_t deco_due_ns;         /* the compositor said nothing to it: the wish goes out then (CLOCK_MONOTONIC), 0 none */
     int fixed_w, fixed_h;   /* xdg_toplevel min = max size last sent (0: cleared) */
     bool vk_stale;          /* vk_surface may still show the last frame of a Vulkan surface that is gone (gdi_commit takes it down) */
     bool remote_content;    /* another process has presented a frame on vk_surface */
@@ -249,6 +255,7 @@ struct tt_wl_state {
     struct zwp_tablet_seat_v2 *tablet_seat;
     struct xdg_wm_base *wm_base;
     struct zxdg_decoration_manager_v1 *deco_mgr;
+    bool test_no_deco_answer;   /* test hook: a compositor that never answers a decoration mode */
     struct wp_viewporter *viewporter;
     struct wp_fractional_scale_manager_v1 *fscale_mgr;
     struct zwp_relative_pointer_manager_v1 *relptr_mgr;
@@ -464,6 +471,9 @@ void update_inhibit(struct tt_wl_window *ww);
 void update_constraint(struct tt_wl_window *no_commit = NULL);   /* the pointer lock or confinement wanted now (focus, surfaces) */
 void update_vk_viewport(struct tt_wl_window *ww);
 double dpi_scale_locked(struct tt_wl_window *ww);
+bool deco_send(struct tt_wl_window *ww);
+void deco_run_due(void);
+int64_t deco_next_due(void);
 bool size_limits(struct tt_wl_window *ww);   /* the toplevel's min/max size: fixed (no WS_THICKFRAME, floating) or none */
 struct wl_surface *top_content(struct tt_wl_window *ww);
 void attach_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x);
