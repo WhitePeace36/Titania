@@ -25,6 +25,7 @@
 #include <sys/uio.h>
 #include <linux/membarrier.h>
 #include "util/page_writes.h"
+#include "util/guest_copy.h"
 
 #ifndef PR_SET_VMA
 #define PR_SET_VMA 0x53564d41
@@ -40,6 +41,10 @@ static constexpr uint16_t REG_F_WRITE_WATCH = 0x100u;
 static constexpr uint16_t REG_F_SECURED = 0x200u;   /* a DIB section's bits */
 static constexpr uint16_t REG_F_STACK_ROOM = 0x400u;   /* below a thread's stack (tt_vm_stack_alloc) */
 static constexpr uint16_t REG_F_COW_OPEN = 0x800u;   /* copy-on-write pages that are writable already: the kernel knows which were written (cow_ahead_locked) */
+static constexpr uint16_t REG_F_HUGE_HINT = 0x1000u; /* VMA had MADV_NOHUGEPAGE/MADV_HUGEPAGE applied: release via mmap(MAP_FIXED) to reset flags */
+static constexpr size_t HUGE_SIZE = 2u << 20, HUGE_MIN = 1u << 20;
+static int pagemap_open(void);
+static int hguard_find(uintptr_t a);
 /* Windows refuses to take read or write access from the bits of a live DIB section, or to free them (sweep137_win26100,
  * q1440.protect.dib.*, q1440.unmap.dib.*) */
 static bool secured_refuses(uint16_t flags, DWORD prot) { return (flags & REG_F_SECURED) && ((prot & 0x100) || !(prot & 0xCC)); }
@@ -1088,15 +1093,81 @@ static bool ws_evict_add_locked(uintptr_t a, uintptr_t e)
     vm_changed();   /* (another process that cached "nothing to read there" asks again: only we can fill it) */
     return true;
 }
+/* QueryWorkingSetEx on Linux THP & page-cache views (FW-4): when mincore() reports 1, a page is NOT in this process's
+ * working set if it has no PTE at all (!PAGE_IS_PRESENT: unaligned shmem/file page-cache huge folio) or is an untouched
+ * all-zero 4 KB subpage of a 2 MB huge page (PAGE_IS_HUGE). Sequential scans cache the PAGEMAP_SCAN run up to 2 MB. */
+static bool ws_page_all_zero(uintptr_t p)
+{
+    alignas(8) uint64_t buf[32];
+    for (size_t off = 0; off < 4096; off += sizeof buf) {
+        if (!tt_peek_copy(buf, (const void *)(p + off), sizeof buf)) return false;
+        uint64_t acc = 0;
+        for (uint64_t w : buf) acc |= w;
+        if (acc) return false;
+    }
+    return true;
+}
+static bool ws_page_not_resident(uintptr_t p)
+{
+    int fd = pagemap_open();
+    if (fd < 0) return false;
+    enum : uint8_t { WS_SMALL = 0, WS_HUGE = 1, WS_ABSENT = 2 };
+    static __thread uintptr_t last_p = 1, run_lo = 0, run_hi = 0;
+    static __thread uint64_t last_gen = 0;
+    static __thread uint8_t last_kind = WS_SMALL;
+    const uint64_t gen = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
+    uint8_t kind;
+    if (p == last_p + 4096 && gen == last_gen && p >= run_lo && p < run_hi) {
+        last_p = p;
+        kind = last_kind;
+    } else {
+        uintptr_t end = (p & ~(uintptr_t)(HUGE_SIZE - 1)) + HUGE_SIZE;
+        if (end <= p) {
+            if (p > ~(uintptr_t)0xFFF) return false;
+            end = p + 4096;
+        }
+        struct page_region reg = {};
+        struct pm_scan_arg arg = {};
+        arg.size = sizeof arg;
+        arg.start = p; arg.end = end;
+        arg.vec = (uint64_t)(uintptr_t)&reg; arg.vec_len = 1;
+        arg.category_mask = PAGE_IS_PRESENT;
+        arg.return_mask = PAGE_IS_PRESENT | PAGE_IS_HUGE;
+        int r;
+        do { r = ioctl(fd, PAGEMAP_SCAN, &arg); } while (r < 0 && errno == EINTR);
+        if (r < 0) return false;
+        if (r > 0 && reg.start == p) {
+            kind = (reg.categories & PAGE_IS_HUGE) ? WS_HUGE : WS_SMALL;
+            last_p = p;
+            last_gen = gen;
+            last_kind = kind;
+            run_lo = p;
+            run_hi = (uintptr_t)reg.end;
+        } else {
+            /* Never cache WS_ABSENT across calls: a plain guest touch can populate the next page without bumping vm_region_gen. */
+            kind = WS_ABSENT;
+            run_hi = 0;
+        }
+    }
+    if (kind == WS_ABSENT) return true;
+    return kind == WS_HUGE && ws_page_all_zero(p);
+}
 bool tt_vm_page_ws_evicted(const void *va)
 {
     __atomic_store_n(&vm_ws_asked, true, __ATOMIC_RELAXED);
-    if (!__atomic_load_n(&vm_ws_evicted, __ATOMIC_ACQUIRE)) return false;
     uintptr_t p = (uintptr_t)va & ~(uintptr_t)0xFFF;
-    bool ev = false;
-    auto look = [&] { ev = ws_evict_find(p) >= 0; return true; };
+    bool ev = false, guarded = false;
+    auto look = [&] {
+        ev = __atomic_load_n(&vm_ws_evicted, __ATOMIC_ACQUIRE) && ws_evict_find(p) >= 0;
+        if (ev) return true;
+        if (region_node *n = region_find((void *)p)) guarded = (rget(n->r.prot) & 0x101) != 0;
+        else if (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) guarded = hguard_find(p) >= 0;
+        return true;
+    };
     if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
-    return ev;
+    if (ev) return true;
+    if (guarded) return false;
+    return ws_page_not_resident(p);
 }
 /* (mem_lock) gives all of [lo, hi) that is out of the working set the access the table has for it */
 static bool ws_open_locked(uintptr_t lo, uintptr_t hi)
@@ -3974,13 +4045,97 @@ uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool
         if (a || round == 8 || !tt_vm_away_wait(seen)) return a;
     }
 }
+/* Adaptive huge-page placement for dense 1 MB and >= 2 MB private blocks (VM-HP-1): watch one block per size bucket
+ * with MADV_NOHUGEPAGE (so sparse use takes zero extra memory and 4+ MB blocks measure exact 4 KB usage). Once filled
+ * (>= 15/16 present), subsequent blocks align to 2 MB (or 1 MB for 1 MB blocks so adjacent pairs merge into 2 MB THP). */
+static constexpr unsigned HUGE_EVERY = 8;
+struct huge_size { size_t size; uint8_t *watched; unsigned age; bool filled; };
+static huge_size huge_sizes[32];   /* (mem_lock) by size; colliding sizes replace the slot */
+static huge_size *huge_slot(size_t size) { return &huge_sizes[(size >> 16) % std::size(huge_sizes)]; }
+static bool thp_madvise_mode(void)
+{
+    static const bool m = [] {
+        char b[64] = {};
+        int fd = open("/sys/kernel/mm/transparent_hugepage/enabled", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        ssize_t r;
+        do { r = read(fd, b, sizeof b - 1); } while (r < 0 && errno == EINTR);
+        close(fd);
+        return r > 0 && strstr(b, "[madvise]") != nullptr;
+    }();
+    return m;
+}
+static bool huge_filled(const uint8_t *block, size_t size)
+{
+    int fd = pagemap_open();
+    if (fd < 0) return false;
+    const size_t span = size < HUGE_SIZE ? size : HUGE_SIZE;
+    uintptr_t lo = (uintptr_t)block + size - span, hi = (uintptr_t)block + size;
+    size_t used = 0;
+    struct page_region out[64];
+    while (lo < hi) {
+        struct pm_scan_arg arg = {};
+        arg.size = sizeof arg;
+        arg.start = lo; arg.end = hi;
+        arg.vec = (uint64_t)(uintptr_t)out; arg.vec_len = std::size(out);
+        arg.category_mask = PAGE_IS_PRESENT | PAGE_IS_HUGE | PAGE_IS_PFNZERO;
+        arg.category_inverted = PAGE_IS_HUGE | PAGE_IS_PFNZERO;
+        arg.return_mask = PAGE_IS_PRESENT;
+        long n;
+        do { n = ioctl(fd, PAGEMAP_SCAN, &arg); } while (n < 0 && errno == EINTR);
+        if (n < 0) return false;
+        for (long i = 0; i < n; i++) used += (size_t)(out[i].end - out[i].start);
+        if (arg.walk_end <= lo) break;
+        lo = (uintptr_t)arg.walk_end;
+    }
+    return used >= span - span / 16;
+}
+static __attribute__((noinline)) size_t huge_align_locked(size_t size, huge_size **watch)
+{
+    huge_size *h = huge_slot(size);
+    if (h->size != size) *h = { size, NULL, 0, false };
+    h->age++;
+    if (h->watched && (h->age >= HUGE_EVERY || !(h->age & (h->age - 1)))) {
+        const bool filled = huge_filled(h->watched, size);
+        if (filled || h->age >= HUGE_EVERY) { h->filled = filled; h->watched = NULL; h->age = 0; }
+    }
+    if (!h->watched && (!h->filled || h->age >= HUGE_EVERY)) *watch = h;
+    return *watch || !h->filled ? 0x10000 : (size >= HUGE_SIZE ? HUGE_SIZE : HUGE_MIN);
+}
+static inline void huge_freed_locked(const uint8_t *block, size_t size, bool check_fill = true)
+{
+    if (__builtin_expect(size < HUGE_MIN, 1)) return;
+    huge_size *h = huge_slot(size);
+    if (h->watched != block || h->size != size) return;
+    if (check_fill) h->filled = huge_filled(block, size);
+    h->watched = NULL; h->age = 0;
+}
 /* a new allocation (mem_lock held): at hint, or placed in [lo, hi] */
 static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align)
 {
     int p = (type & MEM_COMMIT) ? win_to_prot(prot) : PROT_NONE;
+    huge_size *watch = NULL;
+    bool huge_cand = (size >= HUGE_SIZE || size == HUGE_MIN) && !hint && !lo && !hi && align == 0x10000 &&
+                     !(type & ~(DWORD)(MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN));
+    size_t huge_req = huge_cand ? huge_align_locked(size, &watch) : 0x10000;
+    if (vm_npool && huge_req > 0x10000) align = huge_req;
     void *res = vm_map_locked(hint, size, p, type & MEM_TOP_DOWN, lo, hi, align);
+    if (!res && vm_npool && align != 0x10000 && huge_cand) {
+        align = huge_req = 0x10000;
+        res = vm_map_locked(hint, size, p, type & MEM_TOP_DOWN, lo, hi, 0x10000);
+    }
     if (res) {
-        if (type & MEM_LARGE_PAGES) madvise(res, size, MADV_HUGEPAGE);
+        uint16_t huge_flag = 0;
+        if (type & MEM_LARGE_PAGES) { madvise(res, size, MADV_HUGEPAGE); huge_flag = REG_F_HUGE_HINT; }
+        else if (huge_cand) {
+            if (huge_req == 0x10000) {
+                /* Watched or sparse-mode block: prevent accidental THP (also on i386 where adjacent blocks merge) so sparse blocks waste zero RAM. */
+                if (madvise(res, size, MADV_NOHUGEPAGE) == 0) huge_flag = REG_F_HUGE_HINT;
+                if (watch) { watch->watched = (uint8_t *)res; watch->age = 0; }
+            } else if (thp_madvise_mode()) {
+                if (madvise(res, size, MADV_HUGEPAGE) == 0) huge_flag = REG_F_HUGE_HINT;
+            }
+        }
         /* MEM_WRITE_WATCH (src/writewatch.cpp): without kernel support the allocation fails, as Windows does where
          * the memory manager cannot watch (callers such as the .NET GC then work without) */
         extern bool tt_write_watch_add(void *base, size_t size);
@@ -3990,7 +4145,7 @@ static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, u
             return NULL;
         }
         uint16_t rflags = (uint16_t)(((type & 0x400000) ? 2u : (type & 0x40000 /* MEM_RESERVE_PLACEHOLDER */) ? 4u : 0u) |
-                                     ((type & 0x200000) ? REG_F_WRITE_WATCH : 0u));   /* 2: AWE, 4: placeholder, 0x100: write-watch */
+                                     ((type & 0x200000) ? REG_F_WRITE_WATCH : 0u) | huge_flag);   /* 2: AWE, 4: placeholder, 0x100: write-watch */
         uint64_t agen = (rflags & 2) ? __atomic_fetch_add(&g_awe_region_gen, 1, __ATOMIC_RELAXED) : 0;
         region_insert((region){ ((uint8_t*)res), ((uint8_t*)res), size, (type & MEM_COMMIT) ? prot : 0, MEM_PRIVATE, prot, (DWORD)((type & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE), rflags, agen });
     }
@@ -4593,6 +4748,7 @@ template <bool TR> static NTSTATUS virtual_free_as(void *addr, SIZE_T size, DWOR
                 if ((size_t)(e - ab) > total) total = (size_t)(e - ab);
             }
             if (a_pg != ab || sz != total) { mem_lock_leave(); return (NTSTATUS)0xC0000018; }
+            huge_freed_locked(ab, total);
             if (!map_afresh_locked(ab, total, away)) { mem_lock_leave(); return (NTSTATUS)0xC0000017; }
             if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; awe_released_gen = rget(n->r.awe_gen); }
             if (n->r.flags & REG_F_WRITE_WATCH) {
@@ -4631,6 +4787,7 @@ template <bool TR> static NTSTATUS virtual_free_as(void *addr, SIZE_T size, DWOR
         auto release_whole_locked = [&]() {
             bool had_commit = false;
             uint16_t rflags = 0;
+            huge_freed_locked(ab, total);
             away.take(ab, total);
             for (region_node *k = first; k && k->r.alloc_base == ab; ) {
                 region_node *nxt = region_next(k);
@@ -4696,6 +4853,7 @@ template <bool TR> static NTSTATUS virtual_free_as(void *addr, SIZE_T size, DWOR
                 if (n->r.flags & 2) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }
                 bool is_ww = (n->r.flags & REG_F_WRITE_WATCH) != 0;
                 uint8_t *end = a_pg + sz;
+                huge_freed_locked(ab, total, false);
                 away.take(a_pg, sz);
                 for (region_node *k = first; k && k->r.alloc_base == ab; ) {
                     region_node *nxt = region_next(k);
@@ -4919,7 +5077,8 @@ static_assert(sizeof(pm_scan_arg_) == 96 && sizeof(page_region_) == 24, "PAGEMAP
 #define TT_PROCMAP_QUERY _IOWR('f', 17, procmap_query_)
 #define TT_PAGEMAP_SCAN  _IOWR('f', 16, pm_scan_arg_)
 static int maps_fd = -1;      /* atomic: -1 not open yet, -2 no PROCMAP_QUERY (older kernel, or a sandbox that denies it): the callers parse the file */
-static int pagemap_fd = -1;   /* atomic: -1 not open yet, -2 no PAGEMAP_SCAN / PAGE_IS_GUARD (Linux < 6.13) */
+static int pagemap_fd = -1;   /* atomic: -1 not open yet, -2 no PAGEMAP_SCAN (Linux < 6.7) */
+static int pagemap_guard_ok;  /* atomic: 0 unknown, 1 PAGE_IS_GUARD supported (Linux >= 6.13), -1 unsupported */
 static void maps_fd_child(void)
 {
     int fd = __atomic_exchange_n(&maps_fd, -1, __ATOMIC_RELAXED); if (fd >= 0) close(fd);
@@ -4927,6 +5086,30 @@ static void maps_fd_child(void)
 }   /* a fork's child: the descriptors are the parent's */
 static pthread_once_t maps_atfork_once = PTHREAD_ONCE_INIT;
 static void maps_atfork(void) { pthread_atfork(NULL, NULL, maps_fd_child); }
+static int pagemap_open(void)
+{
+    int fd = __atomic_load_n(&pagemap_fd, __ATOMIC_ACQUIRE);
+    if (fd >= 0 || fd == -2) return fd;
+    pthread_once(&maps_atfork_once, maps_atfork);
+    int nfd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC), expected = -1;
+    if (nfd < 0) { __atomic_store_n(&pagemap_fd, -2, __ATOMIC_RELEASE); return -2; }
+    pm_scan_arg_ parg = {};
+    parg.size = sizeof parg;
+    int pr;
+    do { pr = ioctl(nfd, TT_PAGEMAP_SCAN, &parg); } while (pr < 0 && errno == EINTR);
+    if (pr < 0) {
+        int pe = errno;
+        close(nfd);
+        if (pe == ENOTTY || pe == EINVAL || pe == EOPNOTSUPP || pe == EPERM || pe == EACCES || pe == ENOSYS)
+            __atomic_store_n(&pagemap_fd, -2, __ATOMIC_RELEASE);
+        return -1;
+    }
+    int hi = fcntl(nfd, F_DUPFD_CLOEXEC, 256);
+    if (hi >= 0) { close(nfd); nfd = hi; }
+    if (__atomic_compare_exchange_n(&pagemap_fd, &expected, nfd, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return nfd;
+    close(nfd);
+    return expected;
+}
 /* Which file systems hold files, by device: 1 << 63 | is-a-file << 62 | dev. A private mapping of a file (with an
  * inode) is a file as /proc/self/maps names it, unless it is a memfd ("/memfd:...", the internal shmem mount) or lies
  * under /dev/ (devtmpfs, the tmpfs on /dev/shm), and not an anonymous inode ("anon_inode:..."). That is the same for
@@ -6460,13 +6643,10 @@ static void query_from_page(const void *addr, MEMORY_BASIC_INFORMATION *mbi)
  * report the guard run as MEM_RESERVE (Protect 0); if a guard run starts higher up, stop the readable run there. */
 static void host_guard_scan(MEMORY_BASIC_INFORMATION *mbi)
 {
-    int fd = __atomic_load_n(&pagemap_fd, __ATOMIC_ACQUIRE);
-    if (fd == -2) return;
-    if (fd < 0) {
-        pthread_once(&maps_atfork_once, maps_atfork);
-        int nfd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC), expected = -1;
-        if (nfd < 0) { __atomic_store_n(&pagemap_fd, -2, __ATOMIC_RELEASE); return; }
-        /* Probe PAGEMAP_SCAN + PAGE_IS_GUARD once on a valid page so Linux < 6.13 closes nfd cleanly. */
+    if (__atomic_load_n(&pagemap_guard_ok, __ATOMIC_ACQUIRE) < 0) return;
+    int fd = pagemap_open();
+    if (fd < 0) return;
+    if (!__atomic_load_n(&pagemap_guard_ok, __ATOMIC_ACQUIRE)) {
         uintptr_t probe = (uintptr_t)&pagemap_fd & ~(uintptr_t)0xFFF;
         page_region_ preg = {};
         pm_scan_arg_ parg = {};
@@ -6474,18 +6654,14 @@ static void host_guard_scan(MEMORY_BASIC_INFORMATION *mbi)
         parg.vec = (uint64_t)(uintptr_t)&preg; parg.vec_len = 1;
         parg.category_mask = 1ull << 8; parg.return_mask = 1ull << 8;
         int pr;
-        do { pr = ioctl(nfd, TT_PAGEMAP_SCAN, &parg); } while (pr < 0 && errno == EINTR);
+        do { pr = ioctl(fd, TT_PAGEMAP_SCAN, &parg); } while (pr < 0 && errno == EINTR);
         if (pr < 0) {
             int pe = errno;
-            close(nfd);
             if (pe == ENOTTY || pe == EINVAL || pe == EOPNOTSUPP || pe == EPERM || pe == EACCES || pe == ENOSYS)
-                __atomic_store_n(&pagemap_fd, -2, __ATOMIC_RELEASE);
+                __atomic_store_n(&pagemap_guard_ok, -1, __ATOMIC_RELEASE);
             return;
         }
-        int hi = fcntl(nfd, F_DUPFD_CLOEXEC, 256);
-        if (hi >= 0) { close(nfd); nfd = hi; }
-        if (__atomic_compare_exchange_n(&pagemap_fd, &expected, nfd, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) fd = nfd;
-        else { close(nfd); fd = expected; if (fd < 0) return; }
+        __atomic_store_n(&pagemap_guard_ok, 1, __ATOMIC_RELEASE);
     }
     uintptr_t b = (uintptr_t)mbi->BaseAddress, e = b + mbi->RegionSize;
     if (e <= b) return;
