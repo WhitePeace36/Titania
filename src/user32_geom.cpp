@@ -1326,6 +1326,7 @@ retry:
     HWND nw_prev_bg_foc = (nw && nw->thread == me) ? bg_focus_swap_queue((DWORD)me->tid, NULL) : NULL;
     if (nw) {
         set_thread_active(nw, nh);
+        tt_dinput_foreground_lost();   /* again: a window that waited for its deactivation (tt_user_deactivation_waits) does not any more */
         if (nw->thread && nw->thread != me) bg_focus_swap_queue((DWORD)nw->thread->tid, NULL);
     }
     if (!same_thread && nw) clip_cursor_reset();

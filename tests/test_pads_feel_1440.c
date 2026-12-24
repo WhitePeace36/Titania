@@ -7,6 +7,7 @@
  *  - CTL-113: Acquire overwrote an event that came while it read the pad
  *  - CTL-117: a keyboard's notes after the first came without their status byte; a 14 bit controller or an NRPN did not come
  *  - HPM-1: a FOREGROUND device that nobody asked while another window was active kept what was held when the player left
+ *  - PDV-1: the same for a key or a mouse button released over a splash screen of another thread; PDV-2: a dialog opened then
  *  - HPM-9: a thread that read the pad while another one acquired it saw all axes 0
  *
  * usage: test_pads_feel_1440.exe force|dpad|acquire|lost DIR   (tests/fake_dinput.py DIR, TITANIA_INPUT_DIR=DIR/input;
@@ -414,6 +415,7 @@ static IDirectInputDevice8A *on_activate;          /* the program that calls Acq
 static LRESULT CALLBACK game_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (m == WM_ACTIVATE && LOWORD(wp) != WA_INACTIVE && on_activate) IDirectInputDevice8_Acquire(on_activate);
+    if (m >= WM_NCMOUSEMOVE && m <= WM_NCMBUTTONDBLCLK) return 0;     /* a click on the title bar moves no window (a loop until the button is up) */
     return DefWindowProcA(h, m, wp, lp);
 }
 static void pump(void) { MSG m; while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); }
@@ -428,6 +430,7 @@ static DWORD WINAPI idle_thread(void *ready)       /* has a window and does not 
 }
 static DWORD WINAPI steal(void *h) { return SetForegroundWindow(h); }
 static HANDLE splash_up, splash_end, splash;
+static HWND dialog;
 static DWORD WINAPI splash_thread(void *unused)    /* a splash screen with a thread of its own, while the game's thread loads */
 {
     (void)unused;
@@ -446,8 +449,9 @@ static void away(int way)
     case 1: input(game, 5, 0, 0); break;                                          /* another program */
     case 2: ShowWindow(game, SW_MINIMIZE); break;
     case 3: t = CreateThread(NULL, 0, steal, apart, 0, NULL); WaitForSingleObject(t, 5000); CloseHandle(t); break;   /* a third thread; its window never gets active */
-    case 4: case 5: case 6: splash = CreateThread(NULL, 0, splash_thread, NULL, 0, NULL); WaitForSingleObject(splash_up, 5000); if (way == 6) pump(); break;
+    case 4: case 5: case 6: case 7: splash = CreateThread(NULL, 0, splash_thread, NULL, 0, NULL); WaitForSingleObject(splash_up, 5000); if (way == 6) pump(); break;
     }
+    if (way == 7) dialog = CreateWindowA("lost1440", "error", WS_POPUP | WS_VISIBLE, 0, 0, 90, 90, game, NULL, NULL, NULL);   /* the game's own, before it looks at its messages */
     CHECK(GetForegroundWindow() != game, "way %d", way);
     if (way >= 3 && way < 6) CHECK(GetActiveWindow() == game, "way %d: this thread was not told yet: %p", way, (void *)GetActiveWindow());
 }
@@ -455,6 +459,7 @@ static void back(int way)
 {
     if (way == 0 || way == 5) SetForegroundWindow(game); else if (way == 2) ShowWindow(game, SW_RESTORE);
     if (way >= 4) { SetEvent(splash_end); WaitForSingleObject(splash, 5000); CloseHandle(splash); }
+    if (way == 7) DestroyWindow(dialog);
     if (way == 1 || way == 3 || way == 4 || way == 6) input(game, 5, 1, 0);
     pump();
     CHECK(GetForegroundWindow() == game && GetActiveWindow() == game, "way %d: %p, %p, not %p", way, (void *)GetForegroundWindow(), (void *)GetActiveWindow(), (void *)game);
@@ -505,25 +510,59 @@ static void test_lost(void)
     CHECK_HR(IDirectInputDevice8_Acquire(watch), DI_OK);
     CHECK_HR(IDirectInputDevice8_Acquire(j), DI_OK);
     CHECK_HR(IDirectInputDevice8_Acquire(on_activate), DI_OK);
+    IDirectInputDevice8A *keyb = NULL, *mou = NULL;
+    CHECK_HR(IDirectInput8_CreateDevice(di, &GUID_SysKeyboard, &keyb, NULL), DI_OK);
+    CHECK_HR(IDirectInput8_CreateDevice(di, &GUID_SysMouse, &mou, NULL), DI_OK);
+    CHECK_HR(IDirectInputDevice8_SetDataFormat(keyb, &c_dfDIKeyboard), DI_OK);
+    CHECK_HR(IDirectInputDevice8_SetDataFormat(mou, &c_dfDIMouse), DI_OK);
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(keyb, game, DISCL_NONEXCLUSIVE | DISCL_FOREGROUND), DI_OK);
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(mou, game, DISCL_NONEXCLUSIVE | DISCL_FOREGROUND), DI_OK);
     DIJOYSTATE2 s;
+    DIMOUSESTATE r;
+    BYTE k[256];
     char what[64];
-    for (int i = 0; i < 14; i++) {                  /* each way: released outside, then held all the time */
+    for (int i = 0; i < 16; i++) {                  /* each way: released outside, then held all the time */
         int way = i / 2, held = i & 1;
         snprintf(what, sizeof what, "way %d, %s", way, held ? "held" : "released outside");
         stick_to(watch, 50000, 1);
         CHECK(state(j).rgbButtons[0] == 0x80 && state(on_activate).lX == 50000, "%s: before", what);
+        BOOL kept = way >= 3 && way < 6;           /* PDV-1: the devices of a window whose thread was not told */
+        if (kept) {
+            CHECK_HR(IDirectInputDevice8_Acquire(keyb), DI_OK);
+            CHECK_HR(IDirectInputDevice8_Acquire(mou), DI_OK);
+            input(game, 0, 30, 1);                 /* KEY_A */
+            input(game, 3, 0x110, 1);
+            keybd_event('C', 0, 0, 0);             /* scan code 0 */
+            CHECK_HR(IDirectInputDevice8_GetDeviceState(keyb, sizeof k, k), DI_OK);
+            CHECK_HR(IDirectInputDevice8_GetDeviceState(mou, sizeof r, &r), DI_OK);
+            CHECK(k[DIK_A] == 0x80 && k[0] == 0x80 && r.rgbButtons[0] == 0x80, "%s: pressed: %#x, %#x, %#x", what, k[DIK_A], k[0], r.rgbButtons[0]);
+        }
         away(way);
         if (!held) stick_to(watch, 32000, 0);
+        if (kept && !held) { input(other, 0, 30, 0); input(other, 3, 0x110, 0); keybd_event('C', 0, KEYEVENTF_KEYUP, 0); }
+        if (kept) { input(other, 0, 48, 1); input(other, 3, 0x111, 1); input(other, 2, 5, 5); }   /* pressed and moved over the other window: not the game's */
         back(way);
         BYTE b = held ? 0x80 : 0;
         LONG x = held ? 50000 : 32000;
         CHECK_HR(IDirectInputDevice8_GetDeviceState(on_activate, sizeof s, &s), DI_OK);
         CHECK(s.rgbButtons[0] == b && s.lX == x, "%s, Acquire in WM_ACTIVATE: %#x, X = %ld", what, s.rgbButtons[0], s.lX);
-        if (way < 3 || way == 6) LOST(j, s, what);
+        if (kept) {
+            CHECK_HR(IDirectInputDevice8_GetDeviceState(keyb, sizeof k, k), DI_OK);
+            CHECK_HR(IDirectInputDevice8_GetDeviceState(mou, sizeof r, &r), DI_OK);
+            CHECK(k[DIK_A] == b && k[0] == b && r.rgbButtons[0] == b, "%s: %#x, %#x, %#x", what, k[DIK_A], k[0], r.rgbButtons[0]);
+            CHECK(!k[DIK_B] && !r.rgbButtons[1] && !r.lX, "%s: input of the other window: %#x, %#x, %ld", what, k[DIK_B], r.rgbButtons[1], r.lX);
+            input(game, 0, 48, 0); input(game, 3, 0x111, 0);
+            if (held) { input(game, 0, 30, 0); input(game, 3, 0x110, 0); keybd_event('C', 0, KEYEVENTF_KEYUP, 0); }
+            IDirectInputDevice8_Unacquire(keyb);
+            IDirectInputDevice8_Unacquire(mou);
+        }
+        if (!kept) LOST(j, s, what);
         else CHECK_HR(IDirectInputDevice8_GetDeviceState(j, sizeof s, &s), DI_OK);   /* its thread was not told: not lost, but true */
         CHECK(s.rgbButtons[0] == b && s.lX == x, "%s: %#x, X = %ld", what, s.rgbButtons[0], s.lX);
         CHECK(state(watch).rgbButtons[0] == b, "%s, background", what);
     }
+    IDirectInputDevice8_Release(keyb);
+    IDirectInputDevice8_Release(mou);
     /* what is no loss: the focus in a child window, the focus that leaves another window of the program */
     HWND child = CreateWindowA("lost1440", "page", WS_CHILD | WS_VISIBLE, 0, 0, 50, 50, game, NULL, NULL, NULL);
     SetFocus(child);

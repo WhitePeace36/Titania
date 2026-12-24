@@ -564,6 +564,9 @@ struct Device {
     void overlay_closed_locked();
     void signal_locked();
     bool foreground_ok() const { return !(coop & DISCL_FOREGROUND) || tt_user_active_window() == hwnd; }
+    /* a key or button at ofs changes: in the background only the release of what the device has pressed counts, as long as it
+     * is acquired (tt_dinput_foreground_lost). Lock held */
+    bool takes(int ofs, bool down) const { return foreground_ok() || (!down && ofs >= 0 && (size_t)ofs < state.size() && state[(size_t)ofs]); }
     static WINAPI __attribute__((noinline)) HWND active_window_ms() { return tt_user_active_window(); }
     __attribute__((always_inline)) inline bool foreground_ok_atomic() const
     {
@@ -931,7 +934,8 @@ void tt_dinput_keyboard_ex(unsigned raw_dik, unsigned vk_dik, bool down)
         for (Device *dv : acquired) {
             if (dv->d.kind != KBD || dv->kbd_index[raw_dik] < 0) continue;
             pthread_mutex_lock(&dv->lock);
-            if (dv->foreground_ok()) dv->put(dv->kbd_index[raw_dik], down ? 0x80 : 0, false);
+            int obj = dv->kbd_index[raw_dik];
+            if (dv->takes(dv->objs[(size_t)obj].ofs, down)) dv->put(obj, down ? 0x80 : 0, false);
             pthread_mutex_unlock(&dv->lock);
         }
     } else {
@@ -941,17 +945,15 @@ void tt_dinput_keyboard_ex(unsigned raw_dik, unsigned vk_dik, bool down)
         for (Device *dv : acquired) {
             if (dv->d.kind != KBD) continue;
             pthread_mutex_lock(&dv->lock);
-            if (dv->foreground_ok()) {
-                if (dv->version < 0x800) {
-                    if (vk_dik > 0 && vk_dik < 256 && dv->kbd_index[vk_dik] >= 0)
-                        dv->put(dv->kbd_index[vk_dik], down ? 0x80 : 0, false);
-                } else {
-                    if (dv->kbd0_ofs >= 0 && (size_t)dv->kbd0_ofs < dv->state.size()) {
-                        dv->state[(size_t)dv->kbd0_ofs] = down ? 0x80 : 0;
-                        if (!dv->relative) dv->publish_snap_locked();
-                    }
-                    dv->signal_locked();
+            if (dv->version < 0x800) {
+                int obj = vk_dik > 0 && vk_dik < 256 ? dv->kbd_index[vk_dik] : -1;
+                if (obj >= 0 && dv->takes(dv->objs[(size_t)obj].ofs, down)) dv->put(obj, down ? 0x80 : 0, false);
+            } else if (dv->takes(dv->kbd0_ofs, down)) {
+                if (dv->kbd0_ofs >= 0 && (size_t)dv->kbd0_ofs < dv->state.size()) {
+                    dv->state[(size_t)dv->kbd0_ofs] = down ? 0x80 : 0;
+                    if (!dv->relative) dv->publish_snap_locked();
                 }
+                dv->signal_locked();
             }
             pthread_mutex_unlock(&dv->lock);
         }
@@ -1056,7 +1058,7 @@ void tt_dinput_mouse_button(int b, bool down)
     for (Device *dv : acquired) {
         if (dv->d.kind != MOUSE) continue;
         pthread_mutex_lock(&dv->lock);
-        if (dv->foreground_ok()) dv->put(3 + b, down ? 0x80 : 0, false);
+        if (dv->takes(dv->objs[(size_t)(3 + b)].ofs, down)) dv->put(3 + b, down ? 0x80 : 0, false);
         pthread_mutex_unlock(&dv->lock);
     }
     pthread_mutex_unlock(&di_lock);
