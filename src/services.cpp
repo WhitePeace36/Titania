@@ -2173,37 +2173,15 @@ static void send_scm_control(const std::string &name, DWORD pid, uint64_t start,
     std::string r;
     (void)ctl_request(name, pid, start, CTL_TAG, code, 500, &r);
 }
-/* failure commands and the services' own processes (failure_watch) that may still run, whatever their state files say by now (a
- * service that reported SERVICE_STOPPED, was started again or deleted since); they end with the session. Programs that a
+/* failure commands (failure_watch) that may still run; they end with the session, as the services do. Programs that a
  * service, a command or a task started run on (an updater's setup, a game started elevated by a task) */
-static pthread_mutex_t g_started_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<status> g_started;
-static void started(DWORD pid, uint64_t start)
-{
-    status c; c.pid = pid; c.start = start; c.has_start = true;
-    tt::ScopedLock lk(g_started_lock);
-    std::erase_if(g_started, [](const status &x) { return !alive(x); });
-    if (std::none_of(g_started.begin(), g_started.end(), [&](const status &x) { return x.pid == pid && x.start == start; })) g_started.push_back(c);
-}
+static pthread_mutex_t g_fail_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<status> g_fail_commands;
 /* Session-end teardown of user-installed services: after all user-session processes have exited, deliver
  * SERVICE_CONTROL_SHUTDOWN (or STOP / PRESHUTDOWN if accepted) to every running installed service verified to belong
  * to this prefix's SCM (pidfd + recorded start time + session-0 proclist entry), wait up to 2 s for clean exit, and
  * terminate stragglers via pidfd so lingering updater/anti-cheat services do not outlive the session and pin Steam's
  * reaper. Returns false if a new user-session process appeared before termination. */
-/* every process that StartService made, "<id> <start time>" a line, until the session's end: its state file can name the next one,
- * or be gone, before services.exe looks (bug: such a process, still there after SERVICE_STOPPED, outlived the session) */
-static std::string started_path(void) { return dir() + "/started"; }
-static bool started_left(void)
-{
-    bool left = false;
-    if (FILE *f = fopen(started_path().c_str(), "re")) {
-        status c; unsigned long long start;
-        c.has_start = true;
-        while (fscanf(f, "%u %llu", &c.pid, &start) == 2) if (c.start = start; c.pid > 1 && alive(c)) { left = true; started(c.pid, c.start); }
-        fclose(f);
-    }
-    return left;
-}
 static bool shutdown_installed_services(bool (*session_alive)(void))
 {
     struct target { std::string name; DWORD pid; uint64_t start; DWORD code; int pidfd; };
@@ -2233,14 +2211,11 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
         live.push_back({ std::move(stem), st.pid, st.start, code, pfd });
     }
     closedir(dp);
-    (void)started_left();
     {
-        tt::ScopedLock lk(g_started_lock);
-        for (const status &c : g_started) {
-            if (std::any_of(live.begin(), live.end(), [&](const target &t) { return t.pid == c.pid; })) continue;
-            if (tt_procinfo pi; tt_procinfo_of(c.pid, pi) && pi.session) continue;   /* (one that is not listed any more, but still there, is ended) */
+        tt::ScopedLock lk(g_fail_lock);
+        for (const status &c : g_fail_commands) {
             int pfd = pidfd_of(c);
-            if (pfd >= 0) live.push_back({ "a stopped service or a failure command", c.pid, c.start, 0, pfd });
+            if (pfd >= 0) live.push_back({ "a failure command", c.pid, c.start, 0, pfd });
         }
     }
     if (live.empty()) return true;
@@ -2285,15 +2260,14 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
     }
     if (any_signaled) {
         uint64_t kill_dl = now_ms() + 500;
-        for (bool killed = false;;) {   /* (after SIGKILL too: services.exe's end says that they are gone) */
+        for (;;) {
             std::vector<pollfd> pfds;
             for (target &t : live) if (still_alive(t)) pfds.push_back({ t.pidfd, POLLIN, 0 });
             if (pfds.empty()) break;
             uint64_t now = now_ms();
             if (now >= kill_dl) {
-                if (killed) break;
                 for (target &t : live) if (still_alive(t)) syscall(SYS_pidfd_send_signal, t.pidfd, SIGKILL, NULL, 0);
-                killed = true; kill_dl = now + 2000;
+                break;
             }
             tt_poll_eintr(pfds.data(), pfds.size(), (int)std::min<uint64_t>(kill_dl - now, 50));
         }
@@ -2359,7 +2333,12 @@ struct failure_watch {
             tt_spawn_elevate = false;
             tt_spawn_no_job = false;
             if (!ok) tt_log("service %s: its failure command cannot run (error %u): %s\n", j->name.c_str(), tt_get_last_error(), j->command.c_str());
-            else { const pid_t id = tt_linux_id(pi.pid); started((DWORD)id, tt_proc_start(id)); }
+            else {
+                status c; c.pid = tt_linux_id(pi.pid); c.start = tt_proc_start((pid_t)c.pid); c.has_start = true;
+                tt::ScopedLock lk(g_fail_lock);
+                std::erase_if(g_fail_commands, [](const status &x) { return !alive(x); });
+                g_fail_commands.push_back(c);
+            }
             for (HANDLE h : { pi.p, pi.t }) if (h) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h);
         } else {   /* a restart; not when somebody started it meanwhile, disabled or deleted it */
             tt_scm_system = true;
@@ -2420,7 +2399,6 @@ struct failure_watch {
                 const bool old = before(f.st_mtim, since) || before(now, f.st_mtim);
                 if (s.pidfd >= 0) close(s.pidfd);
                 s.name = name; s.pid = st.pid; s.start = st.start; s.over = old && (ended || st.state == SVC_STOPPED); s.pidfd = -1;
-                if (alive(st)) started(st.pid, st.start);
             }
             if (s.over) continue;
             if (st.state != SVC_STOPPED && !ended) {
@@ -2535,7 +2513,6 @@ int tt_services_main(void)
         /* (the services before the hosts: one that asks for a status starts an ended host again; and after them: a host that
          * was held up can still have started the boot's) */
     } while (!shutdown_installed_services(tt_services_session_alive) || !hosts_ended(look) || !shutdown_installed_services(tt_services_session_alive));
-    if (db_lock lk; lk.ok && !started_left()) unlink(started_path().c_str());   /* (one of the next session's can be in it by now) */
     for (const std::string &n : installed()) finish_marked(n);   /* the deleted ones that ran until now */
     return 0;
 }
@@ -2694,12 +2671,6 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
     typedef DWORD (WINAPI *gpid_t)(HANDLE);
     DWORD pid = tt_linux_id(k32<gpid_t>("GetProcessId")(pi.p));
     st.pid = pid; (void)write_status(v.name, st);
-    {
-        db_lock lk;
-        const int fd = open(started_path().c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
-        const std::string l = std::to_string(pid) + " " + std::to_string(tt_proc_start((pid_t)pid)) + "\n";
-        if (fd >= 0) { (void)tt_write_all_fd(fd, l.data(), l.size()); close(fd); }
-    }
     k32<DWORD (WINAPI *)(HANDLE)>("ResumeThread")(pi.t);
     k32<ch_t>("CloseHandle")(pi.t);
     k32<ch_t>("CloseHandle")(pi.p);

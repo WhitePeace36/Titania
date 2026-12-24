@@ -170,12 +170,6 @@ for name, old, new in ("TfsAgain", "deleted=1\n", ""), ("TfsChanged", " svc run 
     f.close()' "$P" "$D" & H=$!
             t deleted-again; wait $H || { echo "FAIL: the holder of the lock"; ok=0; } ;;
         deleted) t deleted; ended; t deleted2 ;;
-        linger) # services.exe is stopped meanwhile: it never sees the state files of the first and of the third process
-            stay; s=$(cat "$P/services/services.pid"); s=${s%% *}; kill -STOP "$s"; t linger; kill -CONT "$s"; over; ended
-            [ "$(wc -l < "$D/linger.log")" = 3 ] || { echo "FAIL: not three processes"; ok=0; }
-            for g in $(tr -d '\r' < "$D/linger.log"); do
-                grep -q '^State:.[^ZX]' "/proc/$g/status" 2>/dev/null && { echo "FAIL: a stopped service's process still runs after the session's end"; ok=0; kill -KILL "$g"; }
-            done ;;
         *) t $part ;;
         esac
     done

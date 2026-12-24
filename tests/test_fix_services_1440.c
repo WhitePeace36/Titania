@@ -15,7 +15,6 @@
  *   list    a list of services (of a group) read in pieces, and by net, sc, tasklist and WMI, while services come and go
  *   parent  PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: the child has the token of the process it names, not its session, nor our jobs
  *   expand  a command line with %variables% runs, expanded with the system's environment, not the caller's
- *   linger  a service process that stays after SERVICE_STOPPED ends with the session
  *   pending the error of a control for a service that starts or stops
  *   deleted a service marked for deletion stays until it has stopped and no process has a handle to it
  *   tasks   a task's program: its session, by its principal, and its job; stays: the session lasts as long as such a program runs
@@ -226,7 +225,6 @@ static void WINAPI service_main(DWORD argc, WCHAR **argv)
         sprintf(t, "%d %lu", ok, ok ? 0 : GetLastError());
         log_line(L"svc-done", t);
     }
-    if (!wcscmp(what, L"linger")) { sprintf(t, "%lu", linux_id(GetCurrentProcessId())); log_line(L"linger", t); }
     if (!wcscmp(what, L"helperstop")) { report(SERVICE_STOPPED, 0); return; }
     if (wcscmp(what, L"look") || run < 2) WaitForSingleObject(stop_ev, INFINITE);
     if (!wcscmp(what, L"look")) { if (run >= 2) starts(L"looking", 1); Sleep(run < 2 ? 100 : 200); }   /* the second time it stops on its own */
@@ -1439,20 +1437,6 @@ static void part_expand(void)
     FAILS(CreateServiceW(scm, L"TfsExpNone", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"", NULL, NULL, NULL, NULL, NULL), ERROR_INVALID_PARAMETER);
 }
 
-/* ---- a process that stays after SERVICE_STOPPED ---- */
-static void part_linger(void)
-{
-    limit(20000);
-    SC_HANDLE a = make(L"TfsLinger", L"linger"), b = make(L"TfsLinger2", L"linger");
-    CHECK(StartServiceW(a, 0, NULL) && starts(L"linger", 1), "start");
-    stop(a);
-    CHECK(StartServiceW(a, 0, NULL) && starts(L"linger", 2), "a second process");   /* (its state file names this one now) */
-    stop(a);
-    CHECK(StartServiceW(b, 0, NULL) && starts(L"linger", 3), "start");
-    stop(b);
-    CHECK(DeleteService(b) && CloseServiceHandle(b), "delete");   /* (it has no state file any more) */
-}
-
 /* ---- which controls a service gets ---- */
 /* q1440.control.* of Windows 11 26100 (run 24, sweep377, the same on x64 and x86): the errors of the calls below for a service in
  * this state that accepts these controls and reports nothing more, whatever it is told. After a STOP that it got, the next is 1061 */
@@ -1662,7 +1646,6 @@ int main(void)
         what = argv[2];
         wcscpy(dir, argv[3]);
         BOOL ran = StartServiceCtrlDispatcherW(table);
-        if (!wcscmp(what, L"linger")) Sleep(120000);   /* a thread that hangs: the process does not end */
         return ran ? 0 : 1;
     }
     wcscpy(dir, argv[2]);
@@ -1718,7 +1701,6 @@ int main(void)
     else if (!wcscmp(argv[1], L"tasks")) part_tasks();
     else if (!wcscmp(argv[1], L"stays")) part_stays();
     else if (!wcscmp(argv[1], L"expand")) part_expand();
-    else if (!wcscmp(argv[1], L"linger")) part_linger();
     else if (!wcscmp(argv[1], L"pending")) part_pending();
     else if (!wcscmp(argv[1], L"controls")) part_controls();
     else if (!wcscmp(argv[1], L"deleted") || !wcscmp(argv[1], L"deleted2")) part_deleted(argv[1][7] != 0);

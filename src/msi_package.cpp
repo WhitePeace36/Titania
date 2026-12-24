@@ -2310,7 +2310,7 @@ struct SvcConfig {
     std::vector<uint64_t> sd;                                            /* DACL_SECURITY_INFORMATION, self-relative */
 };
 static ustr wstr(const WCHAR *s) { return s ? ustr((const char16_t *)s) : ustr(); }
-static bool svc_config(HANDLE svc, SvcConfig &c)
+static bool svc_config(HANDLE svc, const ustr &name, SvcConfig &c)
 {
     struct Q { DWORD type, start, errctl; WCHAR *cmd, *group; DWORD tag; WCHAR *deps, *user, *display; };
     typedef BOOL (WINAPI *q_t)(HANDLE, void *, DWORD, DWORD *);
@@ -2322,6 +2322,16 @@ static bool svc_config(HANDLE svc, SvcConfig &c)
     const Q *q = (const Q *)b.data();
     c.type = q->type; c.start = q->start; c.errctl = q->errctl;
     c.cmd = wstr(q->cmd); c.group = wstr(q->group); c.user = wstr(q->user); c.display = wstr(q->display);
+    /* the command line as it is stored: QueryServiceConfig gives the expanded one, and the undo would write that (SVQ-3) */
+    const ustr key = u"SYSTEM\\CurrentControlSet\\Services\\" + name;
+    std::vector<WCHAR> raw;
+    DWORD cb = 0;
+    auto stored = [&](void *to, DWORD &n) {
+        tt_reg_system installer_;
+        return (DWORD)api<LONG (WINAPI *)(HKEY_, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW")(
+            reg_root(2), wc(key), wc(u"ImagePath"), 0x10000006 /* RRF_NOEXPAND, REG_SZ, REG_EXPAND_SZ */, nullptr, to, &n);
+    };
+    if (!stored(nullptr, cb) && !tt_sized_read(cb, ERROR_MORE_DATA, [&](DWORD &n) { raw.assign(n / 2 + 1, 0); return stored(raw.data(), n); })) c.cmd = wstr(raw.data());
     c.deps.clear();
     for (const WCHAR *d = q->deps; d && *d; d += wstr(d).size() + 1) { c.deps += wstr(d); c.deps += u'\0'; }   /* REG_MULTI_SZ */
     c.deps += u'\0';
@@ -2443,7 +2453,7 @@ UINT install_service(Package *p, const ustr &name, const ustr &display, DWORD ty
     if (!svc && err == ERROR_SERVICE_EXISTS_) {
         svc = svc_open(scm, name);
         SvcConfig old;
-        if (svc && svc_config(svc, old)) rb_service_config(name, old);
+        if (svc && svc_config(svc, name, old)) rb_service_config(name, old);
         if (svc && !adv<change_t>("ChangeServiceConfigW")(svc, type, start, errctl, wc(cmd), g, nullptr, d, u, pw, dn)) err = last_error();
         else err = svc ? 0 : last_error();
     }
@@ -2524,7 +2534,7 @@ UINT control_service(Package *p, const ustr &name, int what, const ustr &args, b
             return r;
         }
         SvcConfig old;
-        if (svc_config(svc, old)) rb_service_config(name, old);
+        if (svc_config(svc, name, old)) rb_service_config(name, old);
         adv<BOOL (WINAPI *)(HANDLE)>("DeleteService")(svc);
         if (p) p->log("DeleteServices: %s", u8(name).c_str());
         else rb_log("DeleteServices: %s", u8(name).c_str());
