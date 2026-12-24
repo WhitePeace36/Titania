@@ -684,7 +684,7 @@ static CDECL int tt__eof(int fd)
     ioinfo *i = l.i;
     if (fd_closed(i)) return fail_fd(fd);
     int64_t cur, end;
-    if (!KCALL(SetFilePointerEx, i->handle, (int64_t)0, &cur, (DWORD)1)) return fail(EBADF_);
+    if (!KCALL(SetFilePointerEx, i->handle, (int64_t)0, &cur, (DWORD)1)) return i->wxflag & WX_ATEOF ? 1 : fail(EBADF_);
     if (!KCALL(SetFilePointerEx, i->handle, (int64_t)0, &end, (DWORD)2)) return fail(EBADF_);
     i->wxflag &= ~WX_ATEOF;   /* as every seek: only the position counts, also after a Ctrl-Z (Win11 26100, sweep344 grow.*._read) */
     if (cur == end) return 1;
@@ -708,10 +708,10 @@ static CDECL int tt__setmode(int fd, int mode)
 
 /* ------------------------------------------------------------------ _read */
 namespace {
-int read_fail(void)
+int read_fail(ioinfo *i)
 {
     DWORD e = GetLastError_p()();
-    if (e == 109 /* ERROR_BROKEN_PIPE */) return 0;
+    if (e == 109 /* ERROR_BROKEN_PIPE */) { i->wxflag |= WX_ATEOF; return 0; }   /* nothing can follow; _eof cannot ask for a position */
     set_errno_dos(e);
     if (e == 5 /* ERROR_ACCESS_DENIED: not opened for reading */) errno = EBADF_;
     return -1;
@@ -778,7 +778,7 @@ int read_utf8(ioinfo *i, WCHAR *buf, unsigned count)
     int64_t moved = 0;   /* how far this read moves the file pointer */
     for (int k = 0; k < 3 && i->lookahead[k] != '\n'; k++) { b[pos++] = i->lookahead[k]; i->lookahead[k] = '\n'; }
     if (!rf(h, b + pos, size - pos, &got)) {
-        if (!pos) return read_fail();
+        if (!pos) return read_fail(i);
         got = 0;
     } else if (!pos && !got) return 0;
     pos += got;
@@ -836,9 +836,9 @@ int read_i(ioinfo *i, void *vbuf, unsigned count)
         DWORD more;
         if (count > (unsigned)(1 + u16) && rf(i->handle, buf + 1 + u16, count - 1 - u16, &more)) n = more + 1 + u16;
         else n = 1 + u16;
-    } else if (!rf(i->handle, buf, count, &n)) return read_fail();
+    } else if (!rf(i->handle, buf, count, &n)) return read_fail(i);
     if (u16 && (n & 1)) n--;   /* msvcrt drops an odd trailing byte */
-    if (!n) return 0;   /* WX_ATEOF is for Ctrl-Z only: the file may grow (bug: a program that follows a log read nothing more) */
+    if (!n) return 0;   /* not WX_ATEOF: the file may grow (bug: a program that follows a log read nothing more) */
     if (!(i->wxflag & WX_TEXT)) return (int)n;
     auto is = [&](DWORD p, char c) { return buf[p] == c && (!u16 || buf[p + 1] == 0); };
     if (is(0, '\n')) i->wxflag |= WX_READNL; else i->wxflag &= ~WX_READNL;
@@ -2038,16 +2038,16 @@ bool seek_in_buffer(const FView &f, int64_t off, int whence)
 {
     if (!f.u || whence == 2 || f.cnt() <= 0 || (f.flag() & (UIOWRT | UIORW)) || !(f.flag() & (UIOMYBUF | UIOUSERBUF))) return false;
     unsigned c = (unsigned)f.charbuf();
-    if ((c & BUF_OTHER) || is_text(f)) return false;
+    if (c & BUF_OTHER) return false;
     int64_t first = f.base() - f.ptr(), last = f.cnt();   /* the buffer, from here */
     if (whence == 0) {
         int behind = (int)(((unsigned)off - c) << 2) >> 2;   /* the end of the buffer, 30 bits of it: surely elsewhere? */
-        if (off < 0 || ((c & BUF_KNOWN) && (behind > 0 || behind < first - last))) return false;
+        if (off < 0 || ((c & BUF_KNOWN) && (behind > 0 || behind < first - last)) || is_text(f)) return false;
         int64_t pos = tt__telli64(f.file());
         if (pos < 0) return false;
         off -= pos - last;
     }
-    if (off < first || off > last) return false;
+    if (off < first || off > last || is_text(f)) return false;
     f.ptr() += off; f.cnt() -= (int)off;
     f.flag() &= ~UIOEOF;
     return true;
