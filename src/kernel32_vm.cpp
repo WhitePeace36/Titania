@@ -6,6 +6,7 @@
 #include "util/endian.h"
 #include "util/random.h"
 #include "util/rwlock.h"
+#include "util/share_map.h"
 #include "util/fd_io.h"
 #include "util/x64_thunk.h"
 #include "util/vm_known.h"
@@ -2174,7 +2175,7 @@ static void register_flags_locked(void *base, size_t size, DWORD prot, DWORD typ
  * when no unresolved file-backed views exist; strict lock order: mem_lock -> mapped_files_lock).
  * Backed by vm_table_grow() mmap arrays and open-addressing mmap hash tables so adding/removing views
  * under mem_lock is O(1) and never calls malloc/new. */
-struct vm_mapped_view { uint8_t *base; size_t size; dev_t dev; ino_t ino; uint64_t gen; bool resolved; bool approx_dev; };
+struct vm_mapped_view { uint8_t *base; size_t size; dev_t dev; ino_t ino; uint64_t gen; bool resolved; bool approx_dev; tt_share *mark; };   /* mark: util/share_map.h */
 struct vm_view_ht_slot { uint8_t *key; size_t idx; };   /* key==0: empty, key==(uint8_t*)1: tombstone */
 struct vm_ref_ht_slot { dev_t dev; ino_t ino; uint32_t refs; uint8_t state; };   /* 0=empty, 1=live, 2=tomb */
 struct vm_ref_ht {
@@ -2344,7 +2345,7 @@ static bool vm_mapped_has_ref_locked(dev_t dev, ino_t ino)
     if (vm_ref_ht_has_locked(vm_exact_refs, dev, ino)) return true;
     return major(dev) == 0 && vm_ref_ht_has_locked(vm_approx_refs, 0, ino);
 }
-static void vm_mapped_view_add_resolved(void *alloc_base, size_t size, dev_t dev, ino_t ino)
+static void vm_mapped_view_add_resolved(void *alloc_base, size_t size, dev_t dev, ino_t ino, tt_map_hold &mark)
 {
     if (!alloc_base || !ino) return;
     uint8_t *base = (uint8_t *)alloc_base;
@@ -2362,11 +2363,12 @@ static void vm_mapped_view_add_resolved(void *alloc_base, size_t size, dev_t dev
         vm_mapped_views_cap = ncap;
     }
     size_t nidx = vm_mapped_views_n++;
-    vm_mapped_views[nidx] = { base, size, dev, ino, ++vm_mapped_next_gen, true, false };
+    vm_mapped_views[nidx] = { base, size, dev, ino, ++vm_mapped_next_gen, true, false, mark.s };
+    mark.s = nullptr;
     vm_view_ht_put_locked(base, nidx);
     vm_mapped_ref_inc_locked(dev, ino, false);
 }
-static void vm_mapped_view_add_lazy(void *alloc_base, size_t size)
+static void vm_mapped_view_add_lazy(void *alloc_base, size_t size, tt_map_hold *mark = nullptr)
 {
     if (!alloc_base || !size) return;
     uint8_t *base = (uint8_t *)alloc_base;
@@ -2384,17 +2386,19 @@ static void vm_mapped_view_add_lazy(void *alloc_base, size_t size)
         vm_mapped_views_cap = ncap;
     }
     size_t nidx = vm_mapped_views_n++;
-    vm_mapped_views[nidx] = { base, size, 0, 0, ++vm_mapped_next_gen, false, false };
+    vm_mapped_views[nidx] = { base, size, 0, 0, ++vm_mapped_next_gen, false, false, mark ? mark->s : nullptr };
+    if (mark) mark->s = nullptr;
     vm_view_ht_put_locked(base, nidx);
     vm_mapped_unresolved++;
 }
-static void vm_mapped_view_remove(void *alloc_base)
+static void vm_mapped_view_remove(void *alloc_base, tt_map_hold &mark)   /* mark: given back when mem_lock is free */
 {
     if (!alloc_base) return;
     uint8_t *base = (uint8_t *)alloc_base;
     tt::ScopedWrLock l(mapped_files_lock);
     size_t idx = vm_view_ht_find_locked(base);
     if (idx == SIZE_MAX) return;
+    mark.s = vm_mapped_views[idx].mark;
     if (vm_mapped_views[idx].resolved) vm_mapped_ref_dec_locked(vm_mapped_views[idx].dev, vm_mapped_views[idx].ino, vm_mapped_views[idx].approx_dev);
     else if (vm_mapped_unresolved) vm_mapped_unresolved--;
     vm_view_ht_erase_locked(base);
@@ -2412,6 +2416,16 @@ void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, v
     register_flags_locked(base, size, prot, type, alloc_base, flags);
     if ((type == 0x40000 /* MEM_MAPPED */ && (flags & 32)) || (type == MEM_IMAGE && !(flags & (4 | 8))))
         vm_mapped_view_add_lazy(alloc_base, size);
+    mem_lock_leave();
+}
+/* a view of a file's data section; mark: tt_share_map's for this view, or NULL */
+void tt_memory_register_file_view(void *base, size_t size, DWORD prot, tt_share *mark)
+{
+    vm_change changed_;   /* (when it returns) */
+    tt_map_hold hold(mark);
+    mem_lock_enter();
+    register_flags_locked(base, size, prot, 0x40000 /* MEM_MAPPED */, base, 32);
+    vm_mapped_view_add_lazy(base, size, &hold);
     mem_lock_leave();
 }
 void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base)
@@ -2696,9 +2710,10 @@ void tt_memory_register_reserved(void *base, size_t size, DWORD prot, void *sec,
     vm_change changed_;   /* (when it returns) */
     struct stat st;
     bool have_file = sec && ((rsec *)sec)->fd >= 0 && !fstat(((rsec *)sec)->fd, &st) && S_ISREG(st.st_mode);
+    tt_map_hold mark(have_file ? tt_share_map(st.st_dev, st.st_ino) : nullptr);
     mem_lock_enter();
     register_reserved_locked(base, size, prot, sec, off, 0);
-    if (have_file) vm_mapped_view_add_resolved(base, size, st.st_dev, st.st_ino);
+    if (have_file) vm_mapped_view_add_resolved(base, size, st.st_dev, st.st_ino, mark);
     mem_lock_leave();
 }
 /* a SEC_RESERVE section handed to another process (spawn.cpp): all of it committed from now on */
@@ -2774,9 +2789,10 @@ static bool rview_materialize(uintptr_t lo, uintptr_t hi)
 void tt_memory_unregister(void *base)
 {
     vm_change changed_;   /* (when it returns) */
+    tt_map_hold mark;
     mem_lock_enter();
     uint8_t *ab = ((uint8_t*)base);
-    vm_mapped_view_remove(ab);
+    vm_mapped_view_remove(ab, mark);
     rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) {
         region_node *nxt = region_next(n);
@@ -3649,10 +3665,11 @@ void tt_memory_unregister_unmap(void *base, size_t size)
 {
     vm_change changed_;   /* (when it returns) */
     vm_away away;
+    tt_map_hold mark;
     mem_lock_enter();
     uint8_t *ab = (uint8_t *)base;
     away.take(ab, (size + 0xFFF) & ~(size_t)0xFFF);
-    vm_mapped_view_remove(ab);
+    vm_mapped_view_remove(ab, mark);
     rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) {
         region_node *nxt = region_next(n);
@@ -3673,6 +3690,7 @@ bool tt_memory_claim_view(const void *p, bool exact_base, void **base_out, size_
 {
     if (!p) return false;
     vm_away away;
+    tt_map_hold mark;
     mem_lock_enter();
     region_node *hit = region_find(p);
     if (!hit || (hit->r.type != 0x40000 /* MEM_MAPPED */ && hit->r.type != MEM_IMAGE) || (hit->r.flags & (4 | 8)) ||
@@ -3702,7 +3720,7 @@ bool tt_memory_claim_view(const void *p, bool exact_base, void **base_out, size_
         return false;
     }
     if (!is_image) away.take(ab, total);
-    vm_mapped_view_remove(ab);
+    vm_mapped_view_remove(ab, mark);
     rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) {
         region_node *nxt = region_next(n);
@@ -3743,6 +3761,7 @@ NTSTATUS tt_vm_map_placeholder_view(void *base, size_t size, int fd, uint64_t of
     size = (size + 0xFFF) & ~(size_t)0xFFF;
     struct stat st;
     bool have_file = file_backed && fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode);
+    tt_map_hold mark(have_file ? tt_share_map(st.st_dev, st.st_ino) : nullptr);
     mem_lock_enter();
     region_node *n = region_find(a);
     if (!n || n->r.type != MEM_PRIVATE || !(n->r.flags & 4) || n->r.base != a || n->r.size != size) {
@@ -3760,7 +3779,7 @@ NTSTATUS tt_vm_map_placeholder_view(void *base, size_t size, int fd, uint64_t of
     region_erase(n);
     if (rsec) register_reserved_locked(a, size, wp, rsec, off, 128);
     else register_flags_locked(a, size, wp, 0x40000 /* MEM_MAPPED */, a, (uint8_t)((file_backed ? 32 : 0) | 128));
-    if (have_file) vm_mapped_view_add_resolved(a, size, st.st_dev, st.st_ino);
+    if (have_file) vm_mapped_view_add_resolved(a, size, st.st_dev, st.st_ino, mark);
     mem_lock_leave();
     return 0;
 }
@@ -3771,6 +3790,7 @@ NTSTATUS tt_vm_unmap_view_preserve(const void *p)
 {
     vm_change changed_;   /* (when it returns) */
     vm_away away;
+    tt_map_hold mark;
     mem_lock_enter();
     region_node *hit = p ? region_find(p) : NULL;
     if (!hit || (hit->r.type != 0x40000 /* MEM_MAPPED */ && hit->r.type != MEM_IMAGE)) { mem_lock_leave(); return (NTSTATUS)0xC0000019; }
@@ -3784,7 +3804,7 @@ NTSTATUS tt_vm_unmap_view_preserve(const void *p)
         mem_lock_leave();
         return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY: the view stays */
     }
-    vm_mapped_view_remove(ab);
+    vm_mapped_view_remove(ab, mark);
     rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) { region_node *nxt = region_next(n); region_erase(n); n = nxt; }
     region_insert((region){ ab, ab, total, 0, MEM_PRIVATE, 1, MEM_RESERVE, 4 });
