@@ -650,10 +650,18 @@ static void test_wow64_host_vm_queries(void)
     if (ctx.wow64_base)
         check_wow64_vm_queries(pi.hProcess, hlim, ctx.wow64_base, ctx.wow64_size, L"\\windows\\system32\\wow64.dll", TRUE);
 
-    /* Unmapped high address outside WoW64 host modules must still fail cleanly */
+    /* An address above the WoW64 host modules is free memory, and the address space ends at 7FFFFFFF0000 (Win11 26100, x64 row
+     * q1440.other.VirtualQueryEx.walk of sweep346: last region state=10000 protect=1 type=0 base=7FFC4C429000 size=3B3BC7000,
+     * then 0 with error 87; this line expected the query of the free address to fail) */
     MEMORY_BASIC_INFORMATION mbi;
-    CHECK(VirtualQueryEx(pi.hProcess, (const void *)(ULONG_PTR)0x7FFF12340000ULL, &mbi, sizeof mbi) == 0,
-          "VirtualQueryEx(unmapped high addr) unexpectedly succeeded");
+    memset(&mbi, 0xCC, sizeof mbi);
+    CHECK(VirtualQueryEx(pi.hProcess, (const void *)(ULONG_PTR)0x7FFF12340000ULL, &mbi, sizeof mbi) == sizeof mbi &&
+          mbi.State == MEM_FREE && mbi.Protect == PAGE_NOACCESS && mbi.Type == 0 && mbi.AllocationBase == NULL &&
+          mbi.BaseAddress == (void *)(ULONG_PTR)0x7FFF12340000ULL && mbi.RegionSize == 0x7FFFFFFF0000ULL - 0x7FFF12340000ULL,
+          "VirtualQueryEx(free high addr): state=%lx base=%p size=%Ix", mbi.State, mbi.BaseAddress, mbi.RegionSize);
+    SetLastError(0);
+    CHECK(VirtualQueryEx(pi.hProcess, (const void *)(ULONG_PTR)0x7FFFFFFF0000ULL, &mbi, sizeof mbi) == 0 && GetLastError() == ERROR_INVALID_PARAMETER,
+          "VirtualQueryEx(end of the address space): %lu", GetLastError());
 
     if (hlim) CloseHandle(hlim);
     TerminateProcess(pi.hProcess, 0);

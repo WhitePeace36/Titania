@@ -2314,6 +2314,29 @@ static void psapi_normalize_wow64_dll_path(WCHAR *path)
     memcpy(path, rep, 20 * sizeof(WCHAR));
 }
 #endif
+/* VirtualQueryEx's question to another process: 0 or the Win32 error. A 32-bit one goes on above its own end for a 64-bit
+ * program (Win11 26100, RUN22 sweep346 other.*: reserved from there on, free behind the last module, the end at
+ * 7FFFFFFF0000): up to its 64-bit modules one reserved region (that it ends at the first one is inferred), then free
+ * regions between them. Bug: the walk ended at 7FFF0000, before the modules EnumProcessModulesEx lists */
+DWORD tt_vm_query_other(pid_t pid, uintptr_t a, tt_vm_mbi *v)
+{
+    uint64_t beyond = 0;
+    if (DWORD e = tt_hbroker_vm(pid, TT_VM_QUERY, a, 0, TT_64, 0, 0, &beyond, v)) return e;
+#ifdef __x86_64__
+    if (beyond != 2) return 0;
+    std::vector<remote_mod> mods;
+    psapi_wow64_host_mods((DWORD)pid, mods);
+    uint64_t next = v->base + v->size;
+    bool behind = false;
+    for (const remote_mod &m : mods) {
+        const uint64_t b = (uintptr_t)m.me.modBaseAddr;
+        if (b <= v->base) behind = true; else if (b < next) next = b;
+    }
+    v->size = next - v->base;
+    if (behind) { v->alloc_base = 0; v->alloc_prot = 0; v->state = 0x10000 /* MEM_FREE */; v->protect = 0x01; v->type = 0; }
+#endif
+    return 0;
+}
 static WINAPI DWORD tt_K32GetModuleBaseNameW(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 {
     if (!psapi_check_proc(p)) return 0;

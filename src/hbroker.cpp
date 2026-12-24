@@ -809,6 +809,13 @@ int serve(int c, bool need_pidfd)
         if (m.access == 0x14Cu && (!hi || hi > 0xFFFFFFFFull)) hi = 0xFFFFFFFFull;   /* a 32-bit caller: what it can address */
         void *addr = (void *)(uintptr_t)q.addr;
         if (m.handle == TT_VM_CREATE_THREAD && m.access != (TT_64 ? 0x8664u : 0x14Cu)) { err = ERROR_NOT_SUPPORTED; a.ntst = 0xC00000BBu; }
+        else if (!TT_64 && m.handle == TT_VM_QUERY && q.type && q.addr > tt_max_app_address() && q.addr < 0x7FFFFFFF0000ull) {
+            /* a 64-bit program walks our address space, which goes on for it (tt_vm_query_other): reserved, as we see it below
+             * 4 GB. addr 2: it knows the 64-bit modules up there */
+            a.mbi.base = q.addr & ~0xFFFull; a.mbi.alloc_base = (uint64_t)tt_max_app_address() + 1; a.mbi.size = 0x7FFFFFFF0000ull - a.mbi.base;
+            a.mbi.alloc_prot = 0x02; a.mbi.state = 0x2000 /* MEM_RESERVE */; a.mbi.type = 0x20000 /* MEM_PRIVATE */;
+            a.addr = 2;
+        }
         else if (q.addr != (uint64_t)(uintptr_t)q.addr || q.size != (uint64_t)(SIZE_T)q.size) { err = ERROR_INVALID_PARAMETER; a.ntst = 0xC000000Du; }
         else switch (m.handle) {
         case TT_VM_ALLOC: {
