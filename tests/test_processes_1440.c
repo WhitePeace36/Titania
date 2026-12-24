@@ -1,15 +1,21 @@
 /* Start and end of processes and threads:
  *   listed         RD5-1: the handles a new process inherited are in every list when CreateProcess returns
+ *   starting CLASS PCR-2: a list of all processes does not wait for one that starts, NtQuerySystemInformation CLASS not for long
+ *                  (TITANIA_TEST_HANDLES_DELAY: a child is slow to start)
  *   image [OTHER]  CXR-5: what CreateProcess says of a program file that cannot start, as recorded on Windows 11 10.0.26100 (sweep113,
  *                  q1440.load.CreateProcess.*); OTHER: a program of the other architecture, which starts
  *   descriptors    OOM-15, BRK-11: without a free descriptor (run_tests.sh sets the limit) it says so or works
  *   length         BRK-2: a command line arrives whole or is refused
+ *   peb LONG       PCR-7: started from a Linux shell with more than 32766 characters: the PEB has the first 32766 of them
  *   code           PIDA-1: the exit code of a thread whose process ends right behind it (run_tests.sh obeys the STOPME line)
  *   job            BRK-3: a program runs only once it is in its jobs (TITANIA_TEST_LOOK_DELAY: its creator is late)
  *   parent         BRK-4: PROC_THREAD_ATTRIBUTE_HANDLE_LIST names handles of the process of PROC_THREAD_ATTRIBUTE_PARENT_PROCESS */
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
+#include <psapi.h>
+#include <tlhelp32.h>
+#include <winternl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,6 +71,7 @@ static int listed_in(ULONG cls, DWORD pid, HANDLE process, HANDLE h)
         if (qsi(5, b, sizeof b, &r)) return -1;
         for (BYTE *p = (BYTE *)b;; p += *(ULONG *)p) {
             DWORD real = 0;
+            if (*(ULONG_PTR *)(p + (sizeof(void *) == 8 ? 0x50 : 0x44)) == pid && !process) return *(ULONG *)(p + (sizeof(void *) == 8 ? 0x60 : 0x4C)) != 0;
             if (*(ULONG_PTR *)(p + (sizeof(void *) == 8 ? 0x50 : 0x44)) == pid) return GetProcessHandleCount(process, &real) && real && *(ULONG *)(p + (sizeof(void *) == 8 ? 0x60 : 0x4C)) == real;
             if (!*(ULONG *)p) return -2;
         }
@@ -79,10 +86,41 @@ static void listed(void)
     for (int i = 0; i < 5; i++) {
         PROCESS_INFORMATION pi;
         if (!start("nothing", CREATE_SUSPENDED, NULL, &pi)) { CHECK(0, "class %lu", cls[i]); continue; }
+        if (cls[i] == 5) {   /* it goes on opening handles of its own until its set-up is over: GetThreadContext waits for that */
+            CONTEXT c = { .ContextFlags = CONTEXT_CONTROL };
+            CHECK(listed_in(5, pi.dwProcessId, NULL, ev) == 1, "class 5 at once: no handles");
+            CHECK(GetThreadContext(pi.hThread, &c), "GetThreadContext");
+        }
         const int n = listed_in(cls[i], pi.dwProcessId, pi.hProcess, ev);
         CHECK(n == 1, "class %lu: %d", cls[i], n);
         TerminateProcess(pi.hProcess, 0); end_of(&pi);
     }
+}
+
+/* ---- starting */
+static void starting(ULONG cls)
+{
+    static ULONG_PTR b[1 << 19]; ULONG r; PROCESS_INFORMATION pi[2]; PERFORMANCE_INFORMATION info; PROCESSENTRY32 e = { sizeof e }; int found = 0;
+    for (int i = 0; i < 2; i++) if (!start("nothing", CREATE_SUSPENDED, NULL, &pi[i])) { CHECK(0, "start"); return; }
+    ULONGLONG t = GetTickCount64();
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPALL, 0);
+    for (BOOL ok = Process32First(s, &e); ok; ok = Process32Next(s, &e)) found += e.th32ProcessID == pi[0].dwProcessId || e.th32ProcessID == pi[1].dwProcessId;
+    CHECK(found == 2 && GetTickCount64() - t < 1000, "Toolhelp: %d of 2 after %lu ms", found, (ULONG)(GetTickCount64() - t));
+    t = GetTickCount64();
+    CHECK(K32GetPerformanceInfo(&info, sizeof info) && GetTickCount64() - t < 1000, "GetPerformanceInfo after %lu ms", (ULONG)(GetTickCount64() - t));
+    t = GetTickCount64();
+    query_t qsi = (query_t)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation");
+    CHECK(!qsi(cls, b, sizeof b, &r) && GetTickCount64() - t < 3500, "class %lu after %lu ms", cls, (ULONG)(GetTickCount64() - t));
+    for (int i = 0; i < 2; i++) { TerminateProcess(pi[i].hProcess, 0); end_of(&pi[i]); }
+}
+
+/* ---- peb */
+static void peb(void)
+{
+    const BYTE *p = (const BYTE *)NtCurrentTeb()->ProcessEnvironmentBlock; const int ptr = sizeof(void *) == 8;
+    const UNICODE_STRING *c = (const void *)(*(const BYTE *const *)(p + (ptr ? 0x20 : 0x10)) + (ptr ? 0x70 : 0x40));
+    CHECK(wcslen(GetCommandLineW()) == 32766, "GetCommandLineW: %u characters", (unsigned)wcslen(GetCommandLineW()));
+    CHECK(c->Length == 65532 && c->MaximumLength == 65534 && !c->Buffer[32766] && c->Buffer[32765] == L'0', "Length %u, MaximumLength %u", c->Length, c->MaximumLength);
 }
 
 /* ---- image */
@@ -139,9 +177,19 @@ static void image(const char *other)
     InitializeSecurityDescriptor(&sd, 1); InitializeAcl(&acl, sizeof acl, ACL_REVISION); SetSecurityDescriptorDacl(&sd, TRUE, &acl, FALSE);
     put(in_dir(L"unreadable.dll"), "MZ", 2, &nobody); STARTS(in_dir(L"unreadable.dll"), ERROR_ACCESS_DENIED);
     put(in_dir(L"unreadable.exe"), f, size, &nobody); STARTS(in_dir(L"unreadable.exe"), ERROR_ACCESS_DENIED);
+    /* one of the two rights is enough: only a file without both is recorded as refused */
+    SID everyone = { SID_REVISION, 1, SECURITY_WORLD_SID_AUTHORITY, { SECURITY_WORLD_RID } }; BYTE aces[128];
+    static const DWORD right[] = { FILE_READ_DATA, FILE_EXECUTE };
+    for (int i = 0; i < 2; i++) {
+        CHECK(InitializeAcl((ACL *)aces, sizeof aces, ACL_REVISION) && AddAccessAllowedAce((ACL *)aces, ACL_REVISION, right[i] | READ_CONTROL | SYNCHRONIZE | FILE_READ_ATTRIBUTES | DELETE, &everyone), "ACL");
+        SetSecurityDescriptorDacl(&sd, TRUE, (ACL *)aces, FALSE);
+        put(in_dir(i ? L"execute.exe" : L"read.exe"), f, size, &nobody); STARTS(in_dir(i ? L"execute.exe" : L"read.exe"), 0);
+    }
     CHECK(CreateDirectoryW(in_dir(L"folder"), NULL), "folder"); STARTS(in_dir(L"folder"), ERROR_ACCESS_DENIED);
 
-    /* what was right before */
+    /* what was right before (a program for DOS: the bytes at 0x3C are its own, not recorded) */
+    BYTE dos[0x60] = "MZ"; memset(dos + 0x3C, 0x7F, 4);
+    put(in_dir(L"dos.exe"), dos, sizeof dos, NULL); STARTS(in_dir(L"dos.exe"), 0);
     put(in_dir(L"text.dll"), text, 80, NULL); STARTS(in_dir(L"text.dll"), ERROR_BAD_EXE_FORMAT);
     put(in_dir(L"empty.dll"), text, 0, NULL); STARTS(in_dir(L"empty.dll"), ERROR_BAD_EXE_FORMAT);
     STARTS(in_dir(L"missing.exe"), ERROR_FILE_NOT_FOUND);
@@ -345,6 +393,8 @@ int main(int argc, char **argv)
     swprintf(dir, MAX_PATH, L"%lstproc_%lu", tmp, GetCurrentProcessId());
     CreateDirectoryW(dir, NULL);
     if (!strcmp(mode, "listed")) listed();
+    else if (!strcmp(mode, "starting")) starting(arg);
+    else if (!strcmp(mode, "peb")) peb();
     else if (!strcmp(mode, "image")) image(argc > 2 ? argv[2] : NULL);
     else if (!strcmp(mode, "descriptors")) descriptors();
     else if (!strcmp(mode, "length")) length();

@@ -117,11 +117,13 @@ bool tt_proclist_ended_thread(const tt_exit_ref &exit, DWORD tid, DWORD *code)
     }
     return false;
 }
+extern bool tt_test_hooks;   /* loader_builtin.cpp: TITANIA_TEST_HOOKS=1 */
 /* the handles of this process, for others; once it has those it inherited (bug: for them it had none in its first moments) */
 void tt_proclist_handles_ready(void)
 {
     tt_proc_page *p = __atomic_load_n(&own_page, __ATOMIC_ACQUIRE);
     if (p == &first_page || p->table.ptr) return;
+    if (__builtin_expect(tt_test_hooks, 0) && tt_spawn_info) if (const char *ms = getenv("TITANIA_TEST_HANDLES_DELAY")) usleep(atoi(ms) * 1000u);   /* a child that is slow to start */
     tt_handle_table t;
     tt_handles_publish(&t, p->open);
     const uint16_t ptr = t.ptr;
@@ -696,7 +698,7 @@ std::vector<DWORD> tt_visible_pids(void)
     for (const tt_procinfo &p : tt_visible_processes()) r.push_back(p.pid);
     return r;
 }
-std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles)
+std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles, uint64_t until)
 {
     std::vector<DWORD> r;
     *handles = p.host;
@@ -713,19 +715,20 @@ std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles)
     };
     if (p.pid == (DWORD)getpid()) { take(__atomic_load_n(&own_page, __ATOMIC_ACQUIRE)); *handles = (DWORD)tt_handle_enum(NULL, 0, false); }
     else if (!p.host) with_page(p.pid, take);
-    if (uint64_t start; !ready) tt_process_handle_table(p.pid, &start, nullptr, handles);
+    if (uint64_t start; !ready && until) tt_process_handle_table(p.pid, &start, nullptr, handles, until);
     if (r.empty()) r.push_back(p.main_tid ? p.main_tid : p.pid);
     return r;
 }
-bool tt_process_handle_table(DWORD pid, uint64_t *start, tt_handle_table *t, DWORD *open)
+bool tt_process_handle_table(DWORD pid, uint64_t *start, tt_handle_table *t, DWORD *open, uint64_t until)
 {
     bool ready = false;
     auto look = [&](const tt_proc_page *pg, uint64_t st) { ready = __atomic_load_n(&pg->table.ptr, __ATOMIC_ACQUIRE); *start = st; *open = pg->handles(); if (t) *t = pg->table; };
-    if (with_page(pid, look) && ready) return true;
-    /* Starting: its broker answers once it has the handles. Steam's client, a host process, never has a table (bug: waited 5 s) */
-    uint64_t n;
-    return tt_process_scope(pid) == TT_SCOPE_PREFIX && !tt_proc_stopped((pid_t)pid) &&
-           !tt_hbroker_vm((pid_t)pid, TT_VM_HCOUNT, 0, 0, 0, 0, 0, &n, nullptr) && with_page(pid, look) && ready;
+    while (!with_page(pid, look) || !ready) {
+        /* (Steam's client, a host process, never has a table; bug: waited 5 s) */
+        if (tt_monotonic_100ns() >= until || tt_process_scope(pid) != TT_SCOPE_PREFIX || tt_proc_stopped((pid_t)pid)) return false;
+        usleep(1000);
+    }
+    return true;
 }
 void tt_visible_totals(DWORD *processes, DWORD *threads, DWORD *handles)
 {

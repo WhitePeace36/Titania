@@ -808,7 +808,7 @@ static void process_params_fill(void)
         if (!has_ifeo) pp->Flags |= 0x4000u;   /* RTL_USER_PROC_PARAMS_IMAGE_KEY_MISSING */
     }
     pp->CommandLine.Buffer = tt_cmdline_w;
-    pp->CommandLine.Length = (USHORT)(tt_wcslen(tt_cmdline_w) * 2);
+    pp->CommandLine.Length = (USHORT)(std::min<size_t>(tt_wcslen(tt_cmdline_w), 32766) * 2);   /* (from a Linux shell it can be longer; bug: the 16 bits wrapped) */
     pp->CommandLine.MaximumLength = pp->CommandLine.Length + 2;
     WCHAR *ip = tt_u2w(tt_argv[0], -1);
     pp->ImagePathName.Buffer = ip;

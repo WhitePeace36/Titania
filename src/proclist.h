@@ -38,11 +38,13 @@ std::vector<tt_procinfo> tt_visible_processes(void);        /* Idle, System, the
 std::vector<DWORD> tt_visible_pids(void);                   /* the same ids in the same order */
 bool tt_system_process(DWORD pid);                          /* Windows' System (TT_SYSTEM_ID): no host process behind it */
 std::vector<tt_procinfo> tt_proclist(void);                 /* the registered Titania processes of the prefix only */
-/* the Windows thread ids of a listed process (never empty) and its handle count */
-std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles);
+/* the Windows thread ids of a listed process (never empty) and its handle count: of one that is starting what it has now, or
+ * with until (tt_monotonic_100ns) the first complete count by then */
+std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles, uint64_t until = 0);
 /* another process of the prefix (its start time in *start): how many handles it has open now, where its table lies (t may be
- * NULL). One that is starting is waited for until it has those it inherited. false: it has ended, or is stopped before that */
-bool tt_process_handle_table(DWORD pid, uint64_t *start, tt_handle_table *t, DWORD *open);
+ * NULL). One that is starting is waited for, no longer than until (tt_monotonic_100ns), until it has those it inherited.
+ * false: it has ended, or has none yet */
+bool tt_process_handle_table(DWORD pid, uint64_t *start, tt_handle_table *t, DWORD *open, uint64_t until = 0);
 void tt_visible_totals(DWORD *processes, DWORD *threads, DWORD *handles);
 
 bool tt_procinfo_of(DWORD pid, tt_procinfo &out, tt_exit_ref *exit = nullptr);   /* a Titania process of the prefix; exit: its exit code, to keep */

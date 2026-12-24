@@ -3379,6 +3379,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 if (pi.pid == self_pid && pi.create_time) self_p.create_time = pi.create_time;   /* as others see it */
             if (self_p.threads.empty()) self_p.threads.push_back({ self_pid, fallback_start, fallback_start, nullptr, nullptr, nullptr, self_p.create_time });
         }
+        const uint64_t until = tt_monotonic_100ns() + 20000000;   /* 2 s for those that are starting, together */
         for (const tt_procinfo &pi : visible) {   /* in their order: Idle, System, this process, the others */
             if (pi.pid == self_pid) { procs.push_back(std::move(self_p)); continue; }
             uint64_t ct = pi.create_time || pi.kernel ? pi.create_time : now_ft;   /* (Idle's is 0, as on Windows) */
@@ -3396,7 +3397,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 }
             }
             void *start = pi.kernel ? nullptr : fallback_start;   /* (kernel addresses: not shown to user mode, 24H2) */
-            for (DWORD tid : tt_process_threads(pi, &pr.handles)) pr.threads.push_back({ tid, start, start, nullptr, nullptr, nullptr, ct });
+            for (DWORD tid : tt_process_threads(pi, &pr.handles, until)) pr.threads.push_back({ tid, start, start, nullptr, nullptr, nullptr, ct });
             procs.push_back(std::move(pr));
         }
 
@@ -6317,7 +6318,7 @@ static bool process_handles(DWORD pid, std::vector<hrec> &out)
 {
     uint64_t start; tt_handle_table t; DWORD open;
     if (pid == (DWORD)tt_self_pid()) { live_handles(false, out); return true; }
-    return tt_process_handle_table(pid, &start, &t, &open) && remote_handles(pid, start, t, false, out);
+    return tt_process_handle_table(pid, &start, &t, &open, tt_monotonic_100ns() + 300000000 /* 30 s, as a request to its broker */) && remote_handles(pid, start, t, false, out);
 }
 static std::vector<ULONG> process_handle_values(DWORD pid)
 {
@@ -6401,9 +6402,10 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
     struct source { DWORD pid; uint64_t start; tt_handle_table t; };
     std::vector<source> others;
     size_t count = (size_t)tt_handle_enum(NULL, 0, false);
+    const uint64_t until = tt_monotonic_100ns() + 20000000;   /* 2 s for those that are starting, together */
     for (DWORD pid : tt_visible_pids()) {
         source s = { pid, 0, {} }; DWORD open;
-        if (pid == (DWORD)tt_self_pid() || !tt_process_handle_table(pid, &s.start, &s.t, &open)) continue;
+        if (pid == (DWORD)tt_self_pid() || !tt_process_handle_table(pid, &s.start, &s.t, &open, until)) continue;
         others.push_back(s); count += open;
     }
     ULONG total;

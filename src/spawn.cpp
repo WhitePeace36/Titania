@@ -1775,7 +1775,9 @@ DWORD program_error(const std::string &unix_path, int *subsys)
     struct stat st;
     if (fd < 0 || fstat(fd, &st)) { const DWORD e = tt_errno_to_win(errno); if (fd >= 0) close(fd); return e; }
     struct closer { int fd; uint8_t *more; ~closer() { close(fd); free(more); } } c{ fd, nullptr };
-    if (DWORD e = tt_file_xattr_access_check(unix_path.c_str(), false, 0x20 /* FILE_EXECUTE */, nullptr)) return e;
+    /* one of the two rights is enough: only a file without both is recorded (5) */
+    if (tt_file_xattr_access_check(unix_path.c_str(), false, 0x20 /* FILE_EXECUTE */, nullptr))
+        if (DWORD e = tt_file_xattr_access_check(unix_path.c_str(), false, 1 /* FILE_READ_DATA */, nullptr)) return e;
     if (tt_share_check(st.st_dev, st.st_ino, 0x20 /* FILE_EXECUTE */, 7) == 32) return 32 /* ERROR_SHARING_VIOLATION */;
     uint8_t head[4096];
     const uint8_t *f = head;
@@ -1797,6 +1799,7 @@ DWORD program_error(const std::string &unix_path, int *subsys)
     if (DWORD e = have(0x40)) return e;
     uint32_t pe; uint16_t machine, sections, opt_size, ss;
     memcpy(&pe, f + 0x3C, 4);
+    if ((uint64_t)pe + 4 > size) return 0;   /* a program for DOS has bytes of its own there */
     if (DWORD e = have((uint64_t)pe + 24 + 72)) return e;
     if (memcmp(f + pe, "PE\0\0", 4)) return 0;
     memcpy(&machine, f + pe + 4, 2); memcpy(&sections, f + pe + 6, 2); memcpy(&opt_size, f + pe + 20, 2); memcpy(&ss, f + pe + 24 + 68, 2);
