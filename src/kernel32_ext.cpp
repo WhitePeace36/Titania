@@ -5030,7 +5030,8 @@ NTSTATUS tt_local_mapped_filename(const void *addr, std::u16string *out)
             }
             if (f) fclose(f);
         }
-        if (!strncmp(unix_path.c_str(), "/memfd:", 7) || !strncmp(unix_path.c_str(), "/dev/", 5)) unix_path.clear();   /* a mapping backed by the paging file (bug: named "\\memfd:titania-mapping (deleted)") */
+        extern bool tt_shobj_host_path(const char *path);   /* shobj.cpp */
+        if (!strncmp(unix_path.c_str(), "/memfd:", 7) || !strncmp(unix_path.c_str(), "/dev/", 5) || tt_shobj_host_path(unix_path.c_str())) unix_path.clear();   /* a mapping backed by the paging file (bug: named "\\memfd:titania-mapping (deleted)") */
     }
     std::u16string nt;
     if (!win_path.empty()) {

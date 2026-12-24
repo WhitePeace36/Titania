@@ -251,6 +251,16 @@ std::string ns_dir(void)
     char t[PATH_MAX];
     return tt_shared_run_dir(b, t, sizeof t) ? t : "/nonexistent/" + std::string(b);
 }
+}
+/* path (from /proc) is a file of the folder of named objects, a section's for one: nothing the program knows as a file */
+bool tt_shobj_host_path(const char *path)
+{
+    const std::string dir = ns_dir();
+    const tt::Malloc<char> real(realpath(dir.c_str(), nullptr));
+    const char *d = real ? real.get() : dir.c_str();
+    return !strncmp(path, d, strlen(d)) && path[strlen(d)] == '/';
+}
+namespace {
 /* the leaf of a name: what follows "Global\", "Local\" or "Session\<n>\" (its own subdirectories are checked on it) */
 const char *strip_namespace(const char *n)
 {
