@@ -1094,7 +1094,8 @@ public:
         timespec until = deadline(2);   /* in all: other streams' state changes wake this wait too */
         while (wait && r >= 0 && !s->is_invalidated() && !s->ready())
             if (pw_loop_timed_wait(&until) != 0) break;
-        if (r < 0 || s->is_invalidated() || (wait && !s->ready())) {
+        if (r < 0) s->invalidate();   /* without wait: a refusal, not "still connecting" */
+        if (wait && (s->is_invalidated() || !s->ready())) {
             pw_loop_unlock();
             delete s;
             pw_loop_lock();

@@ -436,6 +436,7 @@ struct Backend {
     Device *def[2];
     Device *told[2];                                     /* the default the program knows of (OnDefaultDeviceChanged) */
     bool guess[2];                                       /* def is not told yet: the server may name another one */
+    uint32_t def_gen;                                    /* atomic: raised whenever the defaults are picked again */
     alignas(8) uint64_t no_def_since[2];                 /* atomic: when the last device went (100 ns), 0: there is a default */
     /* Raw AudioComBox* entries so process exit never runs COM Release() from a global destructor. */
     std::vector<std::pair<Device *, AudioComBox<IAudioEndpointVolumeCallback> *>> vol_cbs;
@@ -541,6 +542,7 @@ void pick_defaults_locked()
         if (def) __atomic_store_n(&be.no_def_since[f], 0, __ATOMIC_RELEASE);
         else if (!be.no_def_since[f]) __atomic_store_n(&be.no_def_since[f], now_100ns(), __ATOMIC_RELEASE);
     }
+    __atomic_add_fetch(&be.def_gen, 1, __ATOMIC_RELEASE);
 }
 /* be.lock held, after pick_defaults_locked: is the default to be told now? When the default goes, its successor here is only the
  * first of the rest until the server's session manager names one some ms later: a program that opens the endpoint by its id opened
@@ -746,7 +748,8 @@ struct MockAudioStats {
     uint32_t last_low_latency = 0;
     bool no_mic = false;      /* the microphone is gone: nothing more is recorded */
     bool refuse = false;      /* the server refuses every stream that is opened without waiting */
-    uint32_t late_opens = 0;  /* streams asked for without waiting */
+    uint32_t late_opens = 0;  /* streams asked for without waiting, */
+    uint64_t late_time[8] = {};   /* and when (100 ns) */
 } mock_audio;
 
 class MockAudioStream final : public tt_audio_be::Stream {
@@ -1064,7 +1067,11 @@ public:
     tt_audio_be::Stream *open(const std::string &, int flow, bool, bool loopback, const tt_audio_be::StreamFormat &f,
                               uint32_t period_frames, const char *, bool low_latency, bool wait) override
     {
-        if (!wait && __atomic_add_fetch(&mock_audio.late_opens, 1, __ATOMIC_ACQ_REL) == 1) return nullptr;   /* the sink is told, the connection is not complete */
+        if (!wait) {
+            uint32_t n = __atomic_load_n(&mock_audio.late_opens, __ATOMIC_ACQUIRE);
+            if (n < 8) __atomic_store_n(&mock_audio.late_time[n], now_100ns(), __ATOMIC_RELEASE);
+            if (__atomic_add_fetch(&mock_audio.late_opens, 1, __ATOMIC_ACQ_REL) == 1) return nullptr;   /* the sink is told, the connection is not complete */
+        }
         __atomic_store_n(&mock_audio.last_low_latency, low_latency ? 1u : 0u, __ATOMIC_RELEASE);
         uint32_t q = __atomic_load_n(&mock_audio.quantum, __ATOMIC_ACQUIRE);
         auto *s = new MockAudioStream(loopback || flow == 1, f, period_frames, q);
@@ -1128,7 +1135,7 @@ void backend_init()
  * 4 injects a fatal PipeWire core_error(-EPIPE) to exercise daemon-restart fault recovery,
  * 5 a headset comes and is the default, 6 another sink is the default again, 7 the headset goes, 8 its rate changes,
  * 9 two sinks more, 22 the server names the second of them the default, 20 that one goes, 19 the mock's microphone goes, 25 it is back,
- * 23 how many streams the mock was asked for without waiting (the first gets none), 24 it refuses them from now on,
+ * 23 how many streams the mock was asked for without waiting (the first gets none), 0x50000+n when (100 ns, n: 0 to 7), 24 it refuses them from now on,
  * 21 the next thread of a stream or of the callbacks cannot be started,
  * 10..15 / 0x10000+q / 0x20000+ms: query/configure mock quantum backend stats;
  * 0x30000+on: the mock's streams opened from now on have the virtual clock; 17 its time in ns; 0x40000+us: the stream's
@@ -1207,6 +1214,7 @@ WINAPI int64_t tt_TitaniaAudioTest(int what)
         return 0;
     }
     if (what == 23) return __atomic_load_n(&mock_audio.late_opens, __ATOMIC_ACQUIRE);
+    if (what >= 0x50000 && what < 0x50008) return (int64_t)__atomic_load_n(&mock_audio.late_time[what - 0x50000], __ATOMIC_ACQUIRE);
     if (what == 24) { __atomic_store_n(&mock_audio.refuse, true, __ATOMIC_RELEASE); return 0; }
     if (what == 25) {
         __atomic_store_n(&mock_audio.no_mic, false, __ATOMIC_RELEASE);
@@ -1994,17 +2002,19 @@ private:
     void open_late()
     {
         if (!late_) {
+            /* another device, or a server that is back: what was refused may go now */
+            if (uint32_t g = __atomic_load_n(&be.def_gen, __ATOMIC_ACQUIRE); g != late_gen_) { late_gen_ = g; late_next_ = 0; late_pause_ = 10000000; }
             UINT64 now;
             Device *d = device();
             if (!be.impl || d->name.empty() || __atomic_load_n(&d->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE ||
                 (now = now_100ns()) < late_next_) return;
             if (!(late_ = open_server(false))) { late_next_ = now + 200000; return; }   /* the sink is told, the connection is complete in some ms */
         }
-        if (late_->is_invalidated()) {   /* refused: again after 1 s, 2 s, 4 s ..., 60 s at most */
+        if (late_->is_invalidated()) {   /* refused: again after 1 s, 2 s, then every 4 s */
             delete late_;
             late_ = nullptr;
             late_next_ = now_100ns() + late_pause_;
-            late_pause_ = std::min<UINT64>(late_pause_ * 2, 600000000);
+            late_pause_ = std::min<UINT64>(late_pause_ * 2, 40000000);
             return;
         }
         if (!late_->ready()) return;
@@ -2729,6 +2739,7 @@ private:
     tt_audio_be::Stream *stream_ = nullptr;
     tt_audio_be::Stream *late_ = nullptr;   /* stream thread: opened, the server has not answered yet (open_late) */
     UINT64 late_next_ = 0, late_pause_ = 10000000;
+    uint32_t late_gen_ = 0;   /* be.def_gen at the last look */
     std::vector<BYTE> staging2_;   /* period-thread scratch: never the buffer handed to the application */
     Session *session_ = nullptr;
 

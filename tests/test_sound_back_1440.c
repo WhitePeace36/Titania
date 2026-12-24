@@ -3,7 +3,7 @@
  * sound device, so the expected values are Microsoft's documentation: "Recovering from an Invalid-Device Error", "Stream Routing",
  * IMMNotificationClient::OnDefaultDeviceChanged, IAudioClient::Initialize.
  *   late     a stream opened before there is a sink plays on the sink that comes, also one that chose the stand-in endpoint
- *   refused  a server that refuses the stream is asked again after 1 s, 2 s, 4 s ..., the program's stream goes on
+ *   refused  a server that refuses the stream is asked again after 1 s, 2 s, 4 s, or when the sinks change; the program's stream goes on
  *   mic      the only microphone goes: back within 3 s the stream goes on, then AUDCLNT_E_DEVICE_INVALIDATED and the event
  *   sink     the only sink goes: the same
  *   default  the default sink goes: one OnDefaultDeviceChanged, with the endpoint the server names
@@ -152,6 +152,7 @@ static void test_late(void)
     CHECK(active_sinks() == 1, "%u active sinks", active_sinks());
     CHECK(wait_ge(&n_gone, 1, 1000), "no event for the stand-in endpoint");
     /* a program that took the stand-in from a list: nothing else was there */
+    close_stream(&s);   /* (hook 13 counts the quanta of all streams) */
     LONGLONG quanta = hook(13);
     UINT64 at = position(&named);
     CHECK(play(&named, 150, NULL, 0) == S_OK, "stream on the stand-in endpoint by its ID");
@@ -160,21 +161,32 @@ static void test_late(void)
     /* and what it opens later with that ID, after a loss for example */
     CHECK(init_stream(&named, eRender, id) == S_OK, "a new stream by the ID of the stand-in endpoint");
     close_stream(&named);
-    close_stream(&s);
     CoTaskMemFree(id);
 }
 
+static void play_until_asked(Stream *s, LONGLONG n)
+{
+    HRESULT hr = S_OK;
+    for (DWORD t0 = GetTickCount(); !hr && hook(23) < n && GetTickCount() - t0 < 10000;) hr = play(s, 50, NULL, 0);
+    CHECK(hr == S_OK, "on the stand-in endpoint: %#lx", hr);
+    CHECK(hook(23) >= n, "asked %ld times", (long)hook(23));
+}
+static long asked_gap_ms(int n) { return (long)((hook(0x50000 + n) - hook(0x50000 + n - 1)) / 10000); }
 static void test_refused(void)
 {
     Stream s;
     if (!open_stream(&s, eRender, NULL)) return;
     CHECK(hook(24) == 0 && hook(5) == 0, "the sink comes, the server refuses the stream");
-    /* at once: not connected yet; then refused after 0.02, 1.02 and 3.02 s */
-    static const struct { DWORD ms; LONGLONG asked; } at[] = { { 500, 2 }, { 1000, 3 }, { 1100, 3 }, { 800, 4 } };
-    for (int i = 0; i < 4; i++) {
-        CHECK(play(&s, at[i].ms, NULL, 0) == S_OK, "on the stand-in endpoint");
-        CHECK(hook(23) == at[i].asked, "%d: asked %ld times", i, (long)hook(23));
-    }
+    /* at once: not connected yet; then refused after 0.02, 1.02 and 3.02 s. The gaps are the mock's: a slow PC does not shorten them */
+    play_until_asked(&s, 4);
+    long g1 = asked_gap_ms(1), g2 = asked_gap_ms(2), g3 = asked_gap_ms(3);
+    CHECK(g1 < 1000, "not connected yet, asked again after %ld ms", g1);
+    CHECK(g2 >= 1000 && g2 < 2000, "refused, asked again after %ld ms", g2);
+    CHECK(g3 >= 2000 && g3 < 4000, "refused twice, asked again after %ld ms", g3);
+    /* the next one would be due after 4 s: other sinks end the pause */
+    CHECK(hook(9) == 0, "two sinks more");
+    play_until_asked(&s, 5);
+    CHECK(asked_gap_ms(4) < 4000, "with other sinks, asked again after %ld ms", asked_gap_ms(4));
     close_stream(&s);
 }
 
