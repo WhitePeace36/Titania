@@ -2223,13 +2223,14 @@ static WINAPI __attribute__((noinline)) void run_apc_list(tt_thread *t, struct t
         }
         apc_unlock(t);
         free(a);
-#ifdef __x86_64__
         /* through ntdll!KiUserApcDispatcher, as Windows delivers it: its hooks and the instrumentation callback see it
          * (instrcb.cpp) */
+#ifdef __x86_64__
         extern void tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);
         tt_instr_apc(fn, arg);
 #else
-        fn(arg);
+        extern bool tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);
+        if (!tt_instr_apc(fn, arg)) return;   /* NtContinue without its alertable flag: the next one waits */
 #endif
     }
 }

@@ -762,7 +762,9 @@ void capture(CONTEXT *c)
     ::tt_capture_fp_context32(c);
 #endif
 }
-static void *ntdll_export(const char *name)
+}
+/* the export as the program finds it, with its patches (instrcb.cpp too) */
+void *tt_ntdll_export(const char *name)
 {
     /* Builtin ntdll is never unloaded; resolve outside ModListRead since tt_get_proc_address may take locks. */
     tt_module *nt = tt::with_module_by_name("ntdll", [](tt_module *m) { return m && m->builtin ? m : nullptr; });
@@ -771,6 +773,7 @@ static void *ntdll_export(const char *name)
     }
     return tt_builtin_lookup("ntdll", name);
 }
+namespace {
 /* a single step of the calling thread, here: as the trap would come (the debugger, then the program's handlers), then it returns */
 __attribute__((noinline, cold)) void event_step(void)
 {
@@ -812,7 +815,7 @@ void report_breakpoint(bool initial = false)
     alignas(16) CONTEXT c;
     capture(&c);
     if (initial) __atomic_store_n(&loader_bp, &c, __ATOMIC_RELEASE);
-    uintptr_t bp = (uintptr_t)ntdll_export(initial ? "DbgUserBreakPoint" : "DbgBreakPoint");
+    uintptr_t bp = (uintptr_t)tt_ntdll_export(initial ? "DbgUserBreakPoint" : "DbgBreakPoint");
     EXCEPTION_RECORD rec = {};
     rec.ExceptionCode = 0x80000003; rec.ExceptionAddress = (void *)bp; rec.NumberParameters = 1;
     set_pc(&c, bp + 1);
@@ -826,7 +829,7 @@ void report_breakpoint(bool initial = false)
 DWORD breakin(void)
 {
     if (!tt_dbg_on) return 0;
-    void *start = ntdll_export("DbgUiRemoteBreakin");   /* (a program that patched it gets its patch) */
+    void *start = tt_ntdll_export("DbgUiRemoteBreakin");   /* (a program that patched it gets its patch) */
     DWORD err = ERROR_PROC_NOT_FOUND;
     HANDLE h = start ? tt_thread_create_native(start, NULL, &err) : NULL;
     if (!h) return err;
@@ -1870,7 +1873,7 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
                     q.m.exc_code = 0x4000001Fu;   /* STATUS_WX86_BREAKPOINT */
                     q.fd = -1;
                     t->attach_q.push_back(q);
-                    m.exc_addr = (uint64_t)(uintptr_t)ntdll_export("DbgBreakPoint");   /* the first one is the 64-bit ntdll's (at the base its LOAD_DLL told) */
+                    m.exc_addr = (uint64_t)(uintptr_t)tt_ntdll_export("DbgBreakPoint");   /* the first one is the 64-bit ntdll's (at the base its LOAD_DLL told) */
                 }
             }
 #endif
