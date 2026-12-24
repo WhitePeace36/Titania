@@ -4856,6 +4856,7 @@ run "test_told_version_1440 (a program without a manifest is told Windows 6.2.92
 run "test_told_version_1440 manifest (the same program with a manifest for Windows 10: 10.0.26100)" "TOLD VERSION OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_told_version10_1440.exe 10
 run "test_told_version_1440 cases (copies with other manifests and OS versions in the PE header, as recorded on Windows: 6.2.9200, 6.3.9600 or 10.0.26100; copies of system files and an active context change nothing)" "TOLD VERSION OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_told_version_1440.exe cases
 run "test_told_version_1440 forms (35 forms of a manifest that names Windows 10, inside and beside the program: namespaces, comments, encodings, blank lines, other resources, as recorded on Windows; a manifest that is not well-formed: 10.0.26100)" "TOLD VERSION OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_told_version_1440.exe forms
+run "test_conf_b_1440 stack (a stack with one page left below its committed part has a guard page there)" "CONF B 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_b_1440.exe stack
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

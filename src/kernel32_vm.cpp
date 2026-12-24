@@ -1239,7 +1239,7 @@ static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
 /* (mem_lock) the guard pages of the stack at lo below its committed part, over reserved pages (they have no access) */
 static void stack_guard_locked(uint8_t *lo, uint8_t *lim)
 {
-    const size_t gap = (size_t)(lim - lo), guard = gap > STACK_GUARD ? STACK_GUARD : gap ? gap - 0x1000 : 0;   /* (the lowest page stays reserved) */
+    const size_t gap = (size_t)(lim - lo), guard = gap > STACK_GUARD ? STACK_GUARD : gap > 0x1000 ? gap - 0x1000 : gap;   /* (the lowest page stays reserved, unless it is the only one) */
     if (guard) region_set(lim - guard, guard, 0x104 /* PAGE_READWRITE | PAGE_GUARD */, MEM_COMMIT);
     __atomic_store_n(&vm_guards, 1, __ATOMIC_RELAXED);
 }

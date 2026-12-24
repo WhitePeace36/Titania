@@ -10578,3 +10578,5 @@ tests/test_debug_answers_1440.c ^test_debug_answers_1440\b
 src/sync.cpp                   ^test_wake_order_1440\b
 src/process_suspend.cpp        ^test_wake_order_1440\b
 tests/test_wake_order_1440.c   ^test_wake_order_1440\b
+src/kernel32_vm.cpp            ^test_conf_b_1440 stack\b
+tests/test_conf_b_1440.c       ^test_conf_b_1440\b
