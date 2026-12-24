@@ -121,16 +121,19 @@ static void test_lazydir(void)
         "dwmapi", "imm32", "msimg32", "winspool.drv", "userenv", "wtsapi32", "netapi32", "secur32", "hid", "cfgmgr32", "powrprof", "wintrust",
         "mpr", "opengl32", };
     int loaded = 0;
-    for (int i = 0; i < 6; i++) LoadLibraryA(more[i]);
-    /* memory of the program between two of Titania's DLLs, as a 32-bit program's is */
+    /* memory of the program between two of Titania's DLLs, as a 32-bit program's is: below the first one, before the next ones come below
+     * that. (32-bit DLLs lie side by side: looked for afterwards, there was room only where something else had left it) */
+    LoadLibraryA(more[0]);
+    BYTE *first = (BYTE *)GetModuleHandleA(more[0]);
+    for (BYTE *at = first - 0x10000; at > first - 0x10000000 && !page; at -= 0x10000) page = VirtualAlloc(at, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    for (int i = 1; i < 6; i++) LoadLibraryA(more[i]);
     BYTE *lo = (BYTE *)GetModuleHandleA("ntdll"), *hi = lo;
     for (int i = 0; i < 6; i++) {
         BYTE *b = (BYTE *)GetModuleHandleA(more[i]);
         if (b && b < lo) lo = b;
         if (b > hi) hi = b;
     }
-    for (BYTE *at = hi - 0x10000; at > lo && !page; at -= 0x10000) page = VirtualAlloc(at, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    CHECK(page, "no room between %p and %p", lo, hi);
+    CHECK(page > lo && page < hi, "%p is not between %p and %p", page, lo, hi);
     if (!page) return;
     /* 64 MB of the program between them: where there is no room, right below, and then the next DLL comes below that */
     for (BYTE *at = hi - BIG; at > lo - 0x10000000 && !big; at -= 0x10000) big = VirtualAlloc(at, BIG, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
