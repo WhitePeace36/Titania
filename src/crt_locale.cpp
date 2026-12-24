@@ -755,14 +755,13 @@ const unsigned char *crt_case_of(void *locale, bool upper) { crt_locinfo *li = c
 namespace {
 constexpr int NLSCMPERROR = INT_MAX;
 constexpr DWORD STRINGSORT = 0x1000, IGNORECASE = 1;
-/* narrow text is UTF-8 whatever code page the locale names (Titania's multibyte text is UTF-8) */
+/* narrow text in the code page of LC_COLLATE (Win11 26100, both DLLs: sweep280 text.*.strcoll.*); no more units than bytes */
 struct widened {
     WCHAR sbuf[256]; std::vector<WCHAR> heap; WCHAR *p = sbuf; int n = 0;
-    widened(const char *s, size_t len) {
-        int need = tt_utf8_to_utf16(s, (int)len, nullptr, 0);
-        if (need < 0) need = 0;
-        if (need > 256) { heap.resize((size_t)need); p = heap.data(); }
-        n = len ? tt_utf8_to_utf16(s, (int)len, p, need) : 0;
+    widened(unsigned cp, const char *s, size_t len) {
+        if (!len) return;
+        if (len > 256) { heap.resize(len); p = heap.data(); }
+        n = tt_mb_to_utf16(cp, s, (int)len, p, (int)len);
         if (n < 0) n = 0;
     }
 };
@@ -793,7 +792,7 @@ int coll_a(const char *a, const char *b, size_t n, bool ci, void *loc)
     crt_locinfo *li = crt_locinfo_of(loc);
     const tt_nls_locale *l = li->cat[CRT_LC_COLLATE];
     if (!l) return ci ? ascii_icmp(a, b, n) : strncmp(a, b, n);
-    widened wa(a, strnlen(a, n)), wb(b, strnlen(b, n));
+    widened wa(li->lc_collate_cp, a, strnlen(a, n)), wb(li->lc_collate_cp, b, strnlen(b, n));
     int r = tt_nls_compare(l, STRINGSORT | (ci ? IGNORECASE : 0), wa.p, wa.n, wb.p, wb.n);
     if (!r) { errno = EINVAL; return NLSCMPERROR; }
     return r - 2;
@@ -857,7 +856,7 @@ static CDECL size_t tt__strxfrm_l(char *d, const char *s, size_t n, void *loc)
         if (len < n) tt_copy_measured(d, s, len); else if (n) memcpy(d, s, n);
         return len;
     }
-    widened w(s, len);
+    widened w(li->lc_collate_cp, s, len);
     return xfrm(d, n, w.p, w.n, l, false);
 }
 static CDECL size_t tt_strxfrm(char *d, const char *s, size_t n) { return tt__strxfrm_l(d, s, n, nullptr); }
