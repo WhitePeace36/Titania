@@ -95,18 +95,19 @@ struct FileBacking final : cfb::Backing {
         static constexpr DWORD L_SLOTS       = 20u;
         K32(LockFileEx, BOOL (WINAPI *)(HANDLE, DWORD, DWORD, DWORD, DWORD, OVERLAPPED_ *));
         K32(UnlockFileEx, BOOL (WINAPI *)(HANDLE, DWORD, DWORD, DWORD, OVERLAPPED_ *));
-        auto try_lock = [&](DWORD off, DWORD len) -> bool {
+        auto try_lock = [&](DWORD off, DWORD len, DWORD flags = 3 /* EXCLUSIVE | FAIL_IMMEDIATELY */) -> bool {
             OVERLAPPED_ ov = {};
             ov.Offset = off;
-            return LockFileEx_(h, 3 /* EXCLUSIVE | FAIL_IMMEDIATELY */, 0, len, 0, &ov) != 0;
+            return LockFileEx_(h, flags, 0, len, 0, &ov) != 0;
         };
         auto unlock_one = [&](DWORD off, DWORD len) {
             OVERLAPPED_ ov = {};
             ov.Offset = off;
             UnlockFileEx_(h, 0, len, 0, &ov);
         };
+        /* (a shared lock: it finds the exclusive ones just the same, but others go on reading and looking meanwhile) */
         auto region_free = [&](DWORD off, DWORD len) -> bool {
-            if (!try_lock(off, len)) return false;
+            if (!try_lock(off, len, 1 /* FAIL_IMMEDIATELY */)) return false;
             unlock_one(off, len);
             return true;
         };
