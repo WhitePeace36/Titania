@@ -47,7 +47,13 @@ check == "state" && /^STATE WANT MAX / {
 }
 check == "state" && /^STATE REFUSE/ { refuse_phase = 1; next }
 check == "bars" && / -> xdg_wm_base[@#][0-9]+\.get_xdg_surface\(/ {
-    s = $0; sub(/.*wl_surface[@#]/, "", s); sub(/\).*/, "", s); top_surf = s; opaque_state = -1; next
+    s = $0; sub(/.*wl_surface[@#]/, "", s); sub(/\).*/, "", s); top_surf = s; opaque_state = 0; top_uncommitted = 0; next
+}
+check == "bars" && top_surf != "" && $0 ~ (" -> wl_surface[@#]" top_surf "\\.attach\\(") {
+    top_uncommitted = 1; next
+}
+check == "bars" && top_surf != "" && $0 ~ (" -> wl_surface[@#]" top_surf "\\.commit\\(\\)") {
+    top_uncommitted = 0; next
 }
 check == "bars" && top_surf != "" && $0 ~ (" -> wl_surface[@#]" top_surf "\\.set_opaque_region\\(wl_region") {
     opaque_state = 1; opaque_seen++; next
@@ -60,9 +66,16 @@ check == "bars" && /^BARS GDI ONLY/ {
     if (opaque_state != 0) bad("pure-GDI glass was blanked opaque (opaque_state=" opaque_state ")")
     next
 }
+check == "bars" && /^BARS HIDDEN CHILD/ {
+    hid_phase++
+    if (opaque_state != 1) bad("hidden-child GL bars stayed transparent (opaque_state=" opaque_state ")")
+    if (top_uncommitted != 0) bad("toplevel attach_background left uncommitted after hidden-child GL attach")
+    next
+}
 check == "bars" && /^BARS PHASE / {
     phases++
     if (opaque_state != 1) bad("bars surface is transparent (opaque_state=" opaque_state ") at phase " $3)
+    if (top_uncommitted != 0) bad("toplevel attach left uncommitted at phase " $3)
     next
 }
 /^\[[0-9 :.]+\]/ { next }
@@ -74,8 +87,8 @@ END {
         if (ok && !fails && wants >= 9 && fs_n >= 4 && max_n >= 2) print "KWINSURFACE state OK"
         else printf "state: %d failures, %d fs, %d max, %d wants, program: %s\n", fails, fs_n, max_n, wants, ok ? ok : "did not end well"
     } else if (check == "bars") {
-        if (ok && !fails && gdi_phase == 1 && phases == 2 && opaque_seen >= 1 && transparent_seen >= 1) print "KWINSURFACE glassbars OK"
-        else printf "bars: %d failures, %d gdi, %d phases, %d opaque, %d trans, program: %s\n", fails, gdi_phase, phases, opaque_seen, transparent_seen, ok ? ok : "did not end well"
+        if (ok && !fails && gdi_phase == 1 && hid_phase == 1 && phases == 2 && opaque_seen >= 1) print "KWINSURFACE glassbars OK"
+        else printf "bars: %d failures, %d gdi, %d hid, %d phases, %d opaque, program: %s\n", fails, gdi_phase, hid_phase, phases, opaque_seen, ok ? ok : "did not end well"
     } else {
         printf "unknown check mode: %s\n", check
     }

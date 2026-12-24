@@ -310,6 +310,22 @@ static void test_glass_bars(void)
     /* Pure-GDI fullscreen glass (no content subsurface) must NOT be blanked to opaque black */
     say("BARS GDI ONLY");
 
+    /* Hidden WS_CHILD GL attach under fullscreen bars must commit ww->surface after attach_background (no leaked bg) */
+    HWND ch = CreateWindowExW(0, L"kwin1440", L"", WS_CHILD, 0, 0, 100, 100, h, NULL, GetModuleHandleW(NULL), NULL);
+    CHECK(ch != NULL);
+    HDC cdc = GetDC(ch);
+    PIXELFORMATDESCRIPTOR cpfd = { sizeof cpfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
+    int cpf = ChoosePixelFormat(cdc, &cpfd);
+    CHECK(cpf > 0 && SetPixelFormat(cdc, cpf, &cpfd));
+    HGLRC crc = wglCreateContext(cdc);
+    CHECK(crc != NULL && wglMakeCurrent(cdc, crc));
+    pump_for(80);
+    say("BARS HIDDEN CHILD");
+    wglMakeCurrent(NULL, NULL);
+    wglDeleteContext(crc);
+    ReleaseDC(ch, cdc);
+    DestroyWindow(ch);
+
     /* Attach an OpenGL content subsurface: toplevel aspect-fit bars beside it must switch to opaque black */
     HDC dc = GetDC(h);
     PIXELFORMATDESCRIPTOR pfd = { sizeof pfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };

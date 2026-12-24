@@ -2231,10 +2231,10 @@ static struct tt_wl_child *child_create(struct tt_wl_window *ww, HWND hwnd, void
     c->next = ww->gl_children;
     ww->gl_children = c;
     if (wsi) __atomic_add_fetch(&tt_wl_wsi_extras, 1, __ATOMIC_RELAXED);
-    if (ww->configured && ww->shown && ww->surface && ww->cfg_fullscreen &&
-        (ww->surf_w - ww->vk_w > 1 || ww->surf_h - ww->vk_h > 1))
-        attach_background(ww);
-    sync_gl_child_locked(ww, c, true);
+    bool bars = ww->configured && ww->shown && ww->surface && ww->cfg_fullscreen &&
+        (ww->surf_w - ww->vk_w > 1 || ww->surf_h - ww->vk_h > 1);
+    if (bars) attach_background(ww);
+    if (!sync_gl_child_locked(ww, c, true) && bars) wl_surface_commit(ww->surface);
     if (display) *display = wl.display;
     tt_wl_unlock();
     flush();
