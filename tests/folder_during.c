@@ -5,6 +5,8 @@
  *   file X.next:  its text is a number N. Fresh_N is made when X is opened: X has a new time stamp, ahead of the last tick of the clock. When X has been
  *                 read to its end, X.next goes, Name_N goes and Name_N+1 is made, as another program can do it in that moment. tmpfs gives X the time
  *                 of the deleted file then: the stamp that X had when it was read, if that is of the same tick
+ * When a folder X_twin is read, LATE.txt is made in X, where the test has made Late.txt.
+ * A folder with "tt_badsync" in its path cannot be synced (EIO), a file with "tt_full" in its path gets no attributes (ENOSPC).
  * When a folder X_flood is read, File_00000.txt in X is renamed there and back more often than the kernel keeps for a watcher; then After_all.txt is made.
  * Syncs, moves and deletions of files go to the file $TT_SYNC_LOG, one line each. */
 #define _GNU_SOURCE
@@ -16,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 static void add(const char *env, const char *text)
@@ -75,6 +78,7 @@ DIR *opendir(const char *name)
     if (!d || !strstr(name, "tt_big")) return d;
     snprintf(folder, sizeof folder, "%s", name);
     if (n > 6 && !strcmp(name + n - 6, "_flood")) { folder[n - 6] = 0; flood(); return d; }
+    if (n > 5 && !strcmp(name + n - 5, "_twin")) { folder[n - 5] = 0; make(in("LATE.txt")); return d; }
     add("TT_DIR_READS", "r");
     at = d; names = 0;
     step(1);
@@ -109,7 +113,17 @@ static int sync_fd(int fd, const char *name)
     int (*next)(int) = dlsym(RTLD_NEXT, name);
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
     if (readlink(link, path, sizeof path - 1) > 0) { snprintf(line, sizeof line, "sync %s\n", path); add("TT_SYNC_LOG", line); }
+    const char *end = strrchr(path, '/');
+    if (end && !strcmp(end, "/tt_badsync")) { errno = EIO; return -1; }
     return next(fd);
+}
+int fsetxattr(int fd, const char *name, const void *v, size_t n, int flags)
+{
+    char link[64], path[4096] = "";
+    int (*next)(int, const char *, const void *, size_t, int) = dlsym(RTLD_NEXT, "fsetxattr");
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    if (readlink(link, path, sizeof path - 1) > 0 && strstr(path, "/tt_full/")) { errno = ENOSPC; return -1; }
+    return next(fd, name, v, n, flags);
 }
 int fsync(int fd) { return sync_fd(fd, "fsync"); }
 int fdatasync(int fd) { return sync_fd(fd, "fdatasync"); }

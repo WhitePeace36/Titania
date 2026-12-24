@@ -105,6 +105,7 @@ struct CiDirEntry {
     std::shared_ptr<const CiShortNames> shorts;           /* made when first asked for */
     int wd = -1;                                          /* watched: ci_events adds the names that come */
     bool more = false;                                    /* watched, changed since it was read: names that are gone may be in it */
+    bool twin = false;                                    /* two names differ only in case and names has one of them: not to be watched */
 };
 struct CiDirCache {
     static constexpr size_t MAX_DIRS = 512;
@@ -441,7 +442,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
             if (e.wd >= 0 && !watched && !try_short) { l.unlock(); return again(); }
             if (e.settled && ci_current(e, dst)) r = look(e, true);
             if (r == READ || r == CHECK) {
-                watch = e.names.size() >= CiDirCache::MIN_WATCH;
+                watch = e.names.size() >= CiDirCache::MIN_WATCH && !e.twin;
                 ci_drop(c, it->second);
                 r = READ;
             }
@@ -476,7 +477,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     const bool settled = have_fstat && ci_settled(fdst);
     bool cacheable = have_fstat;
 
-    bool matched = false, whole = true;
+    bool matched = false, whole = true, twin = false;
     CiNames names;
     std::shared_ptr<const CiShortNames> shorts;
     while (errno = 0, true) {
@@ -488,7 +489,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
         std::string name(dn), folded = ci_fold(dn, name.size());
         if (!matched && !shorts_out && std::string_view(folded) == low) { found(name); matched = true; }
         if (names.size() >= CiDirCache::MAX_DIR_ENTRIES) cacheable = false;
-        if (cacheable || (try_short && !matched)) names.emplace(std::move(folded), std::move(name));
+        if (cacheable || (try_short && !matched)) twin |= !names.emplace(std::move(folded), std::move(name)).second;
         else if (matched) break;
     }
     closedir(d);
@@ -497,7 +498,8 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
         matched = find_short(shorts);
     }
 
-    if (wd >= 0 && !cacheable) inotify_rm_watch(c.ino, wd);
+    /* (bug: the list has one of two such names; when that one went, the other was "not there" for good) */
+    if (wd >= 0 && (!cacheable || twin)) { inotify_rm_watch(c.ino, wd); wd = -1; }
     if (cacheable) {
         size_t add = names.size();
         if (!held) held.emplace(c.mu);
@@ -511,7 +513,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
             }
             ci_drop(c, std::prev(c.lru.end()));
         }
-        c.lru.push_front({ fkey, fdst.st_mtim, fdst.st_ctim, fdst.st_nlink, fdst.st_size, std::move(names), 0, settled, std::move(shorts), wd });
+        c.lru.push_front({ fkey, fdst.st_mtim, fdst.st_ctim, fdst.st_nlink, fdst.st_size, std::move(names), 0, settled, std::move(shorts), wd, false, twin });
         c.map[fkey] = c.lru.begin();
         if (wd >= 0) c.watched[wd] = c.lru.begin();
         c.total_entries += add;

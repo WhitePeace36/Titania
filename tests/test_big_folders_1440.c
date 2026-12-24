@@ -5,6 +5,7 @@
  *   others     another process makes, links, renames, exchanges and deletes files all the time: what is there is found, what is not is not
  *   stamps     a new file is found although the folder has the time stamp it had when it was read (SNR-20)
  *   flood      the same after more changes than the kernel keeps for a watcher
+ *   twins      host names that differ only in case: one goes, the other is found (SNR2-1)
  *   broken     a reading that ended with an error is not the whole folder (SNR-16)
  *   stage, verify   renames at the next start to another file system, and their way to the disk (SNM-1, SNR-5, SNR-6)
  */
@@ -197,6 +198,7 @@ static void others(void)
     folder(L"tt_big_others", 300);
     PROCESS_INFORMATION pi = start_partner(L"partner");
     for (int i = 0; i < 2; i++) t[i] = CreateThread(NULL, 0, always, (void *)(INT_PTR)i, 0, NULL);
+    while (sh->rounds <= 20 && WaitForSingleObject(pi.hProcess, 1) == WAIT_TIMEOUT) {}   /* the other process is at it */
     for (int i = 0; i < STEPS && partner_did(); i++) look(i);
     CHECK(sh->rounds > 20, "%ld", (long)sh->rounds);
     end_partner(pi);
@@ -214,6 +216,23 @@ static void stamps(void)
         CHECK(there(name(L"NAME_%d", i + 1)), "%d", i); CHECK(!there(name(L"NAME_%d", i)), "%d", i);
         CHECK(DeleteFileW(name(L"Own_%d", i)) && DeleteFileW(name(L"Fresh_%d", i)));   /* (the folder stays small: a large one is watched, not read) */
     }
+}
+
+static void twins(void)
+{
+    _snwprintf(d, MAX_PATH, L"%ls\\tt_big_twins", dir);   /* (big_folders.sh made it) */
+    for (int i = 0; i < 4; i++) CHECK(put(name(L"New_%d.txt", i), "x") && !there(name(L"nothing")));   /* the folder is large and changes */
+    for (int i = 1; i <= 10; i++) {
+        CHECK(DeleteFileW(i & 1 ? name(L"Save_%d.dat", i) : name(L"SAVE_%d.dat", i)));
+        CHECK(taken(name(L"sAvE_%d.dat", i)), "%d", i);
+        CHECK(DeleteFileW(i & 1 ? name(L"SAVE_%d.dat", i) : name(L"Save_%d.dat", i)) && !there(name(L"sAvE_%d.dat", i)), "%d", i);
+    }
+    /* one that comes later */
+    CHECK(put(name(L"Late.txt"), "x") && taken(name(L"lATE.txt")));
+    CHECK(CreateDirectoryW(name(L"..\\tt_big_twins_twin"), NULL) && !there(name(L"..\\tt_big_twins_twin\\nothing")));   /* folder_during.so makes LATE.txt */
+    for (int i = 4; i < 8; i++) CHECK(put(name(L"New_%d.txt", i), "x") && !there(name(L"nothing")));
+    CHECK(DeleteFileW(name(L"Late.txt")) && taken(name(L"lATE.txt")));
+    CHECK(DeleteFileW(name(L"LATE.txt")) && !there(name(L"lATE.txt")));
 }
 
 static void broken(void)
@@ -242,11 +261,23 @@ static void stage(void)
     _snwprintf(to, MAX_PATH, L"%ls\\Moved.txt", dir);
     CHECK(put(to, "before") && MoveFileExW(name(L"src.txt"), to, MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_REPLACE_EXISTING));
     CHECK(MoveFileExW(name(L"one.old"), name(L"one.new"), MOVEFILE_DELAY_UNTIL_REBOOT) && MoveFileExW(name(L"two.old"), name(L"two.new"), MOVEFILE_DELAY_UNTIL_REBOOT));
+    /* the disk refuses the attributes (full) or the new name (broken): the source stays */
+    static const WCHAR *const sub[] = { L"tt_full", L"tt_badsync" };
+    for (int i = 0; i < 2; i++) {
+        _snwprintf(to, MAX_PATH, L"%ls\\%ls\\new", dir, sub[i]);
+        CHECK(put(name(L"keep_%d", i), "kept") && put(name(L"keep_%d:s", i), "stream") && SetFileAttributesW(name(L"keep_%d", i), FILE_ATTRIBUTE_HIDDEN));
+        CHECK(MoveFileExW(name(L"keep_%d", i), to, MOVEFILE_DELAY_UNTIL_REBOOT));
+    }
+    wcscpy(d, L"C:\\bfdel");
+    CHECK(CreateDirectoryW(d, NULL));
+    for (int i = 1; i <= 40; i++) CHECK(put(name(L"f_%02d", i), "x") && MoveFileExW(name(L"f_%02d", i), NULL, MOVEFILE_DELAY_UNTIL_REBOOT));
 }
 static void verify(void)
 {
     BYTE sd[1024]; DWORD n; WCHAR *s = NULL; WIN32_FILE_ATTRIBUTE_DATA a = { 0 };
     wcscpy(d, L"C:\\bf");
+    for (int i = 0; i < 2; i++) CHECK(!strcmp(text_of(name(L"keep_%d", i)), "kept") && !strcmp(text_of(name(L"keep_%d:s", i)), "stream"), "%d", i);
+    CHECK(there(L"C:\\bfdel")); for (int i = 1; i <= 40; i++) CHECK(!there(name(L"..\\bfdel\\f_%02d", i)), "%d", i);
     CHECK(!there(name(L"src.txt")) && !strcmp(text_of(name(L"one.new")), "1") && !strcmp(text_of(name(L"two.new")), "2"));
     wcscpy(d, dir);
     CHECK(!strcmp(text_of(name(L"Moved.txt")), "data"), "%s", text_of(name(L"Moved.txt")));
@@ -262,7 +293,7 @@ int main(int argc, char **argv)
     if (argc != 3) return 2;
     setvbuf(stdout, NULL, _IONBF, 0);
     MultiByteToWideChar(CP_UTF8, 0, argv[2], -1, dir, MAX_PATH); GetModuleFileNameW(NULL, self, MAX_PATH);
-    static const struct { const char *n; void (*f)(void); } t[] = { { "count", count }, { "during", during }, { "others", others }, { "stamps", stamps }, { "flood", flood }, { "broken", broken }, { "stage", stage }, { "verify", verify } };
+    static const struct { const char *n; void (*f)(void); } t[] = { { "count", count }, { "during", during }, { "others", others }, { "stamps", stamps }, { "flood", flood }, { "twins", twins }, { "broken", broken }, { "stage", stage }, { "verify", verify } };
     int ran = 0;
     if (!strcmp(argv[1], "partner")) { partner(); return fails != 0; }
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(argv[1], t[i].n)) { t[i].f(); ran = 1; }

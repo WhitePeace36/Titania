@@ -10,13 +10,18 @@ win() { printf 'Z:%s' "$(echo "$1" | tr / '\\')"; }
 fail=0
 bad() { echo "FAIL: $*"; fail=1; }
 for part; do case $part in
-count|during|others|stamps|flood|broken)
+count|during|others|stamps|flood|broken|twins)
     for f in "$D" "$O"; do   # (the preloaded file is for the runtime's word size)
         : >"$f/count"
+        if [ $part = twins ]; then   # names that differ only in case, as Linux programs make them
+            mkdir "$f/tt_big_twins"
+            (cd "$f/tt_big_twins" && touch $(seq -f 'File_%03.0f.txt' 1 200) $(seq -f 'Save_%.0f.dat' 1 10) $(seq -f 'SAVE_%.0f.dat' 1 10)) || bad "the twins"
+        fi
         TT_DIR_READS=$f/count LD_PRELOAD=$B/folder_during.so "$T" "$X" $part "$(win "$f")" || bad "$part in $f"
     done;;
 restart)
     export TITANIA_VCREDIST=0 TITANIA_PREFIX="$D/pfx"
+    mkdir "$O/tt_badsync" "$O/tt_full"
     "$T" "$X" stage "$(win "$O")" || fail=1
     : >"$D/log"
     TT_SYNC_LOG=$D/log LD_PRELOAD=$B/folder_during.so "$T" "$X" verify "$(win "$O")" || fail=1
@@ -26,7 +31,10 @@ restart)
     copied=$(line "^sync $O/\.tt-pfr") named=$(line "^sync $O\$") gone=$(line "^unlink .*/src\.txt\$")
     [ $copied -gt 0 ] && [ $copied -lt $named ] && [ $named -lt $gone ] || bad "copied $copied, named $named, source gone $gone"
     # each rename is on the disk before it is counted, and the count before the next rename
-    grep -A 3 '^move .*/one\.new$' "$D/log" | sed 's/ .*\// /' | tr '\n' ' ' | grep -q '^move one\.new sync bf sync [^ ]*\(log\|reg\)[^ ]* move two\.new' || { bad "order of the renames"; tail -n 30 "$D/log"; };;
+    grep -A 3 '^move .*/one\.new$' "$D/log" | sed 's/ .*\// /' | tr '\n' ' ' | grep -q '^move one\.new sync bf sync [^ ]*\(log\|reg\)[^ ]* move two\.new' || { bad "order of the renames"; tail -n 30 "$D/log"; }
+    # 40 deletions in a row: their folder, and the count behind them, go to the disk once
+    folder=$(grep -c '^sync .*/bfdel$' "$D/log") counts=$(sed -n '\|^unlink .*/bfdel/f_01$|,$p' "$D/log" | grep -c '^sync .*/system\.reg\.log$')
+    [ $folder = 1 ] && [ $counts -le 3 ] || bad "40 deletions: the folder was synced $folder times, the registry $counts times";;
 *) bad "no part $part";;
 esac; done
 [ $fail = 0 ] && echo "TEST_BIG_FOLDERS_1440 OK"
