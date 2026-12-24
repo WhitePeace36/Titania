@@ -257,6 +257,9 @@ static void test_raw_apc(void)
     HANDLE t = CreateThread(NULL, 0, raw_on_fiber, NULL, 0, NULL);
     until_waiting(t);
     CHECK(apc2(apc_fiber, t, 0, 1 /* QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC */), "QueueUserAPC2: %lu", GetLastError());
+    /* recorded on Windows 11 26100 x64: not while a wait runs that is not alertable, but when it is over (q1440.special.special.NtWaitForSingleObject) */
+    CHECK(WaitForSingleObject(t, 60) == WAIT_TIMEOUT && !spinning && again == -1, "the routine runs in the middle of the wait");
+    SetEvent(signal_it);
     DWORD end = GetTickCount() + SOON;
     while (!spinning && (int)(end - GetTickCount()) > 0) Sleep(1);
     CHECK(spinning, "the fiber does not run");
@@ -268,9 +271,8 @@ static void test_raw_apc(void)
     ResumeThread(t);
     while (!spin_moved && (int)(end - GetTickCount()) > 0) Sleep(1);
     CHECK(spin_moved, "the fiber is not at its new place");
+    CHECK(WaitForSingleObject(t, 100) == WAIT_TIMEOUT && again == -1, "the wait outside the fiber is over: %lx", (unsigned long)again);
     spin_end = 1;
-    CHECK(WaitForSingleObject(t, 100) == WAIT_TIMEOUT, "the wait outside the fiber is over: %lx", (unsigned long)again);
-    SetEvent(signal_it);
     CHECK(WaitForSingleObject(t, SOON) == WAIT_OBJECT_0 && again == 0, "the wait outside the fiber: %lx", (unsigned long)again);
     CloseHandle(t); CloseHandle(signal_it);
 }

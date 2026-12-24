@@ -729,7 +729,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         (!strncasecmp(wpath + 4, "pipe\\", 5) || !strcasecmp(wpath + 4, "pipe"))) {
         bool no_slash = !wpath[8];
         const char *pname = wpath[8] ? wpath + 9 : "";
-        HANDLE h = tt_pipe_open_client(pname, acc, flags);
+        HANDLE h = tt_pipe_open_client(pname, attrs ? acc | 0x00100080u /* CreateFile asks for SYNCHRONIZE and FILE_READ_ATTRIBUTES too */ : acc, flags);
         if (h != INVALID_HANDLE_VALUE && no_slash) {
             extern void tt_pipe_mark_dir_dev(tt_object *o);
             if (tt::Ref po = tt::handle(h, TT_OBJ_FILE)) {

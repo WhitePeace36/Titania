@@ -3686,9 +3686,10 @@ int main(int argc, char **argv)
             return 0;
         }
         else if (!strcmp(argv[ai], "--vk-devices")) {
-            /* the host's Vulkan physical devices (amd_gpu.cpp tt_vk_has_device asks this in a child process) */
-            printf("%d\n", tt_vk_device_count());
-            return 0;
+            /* the host's Vulkan physical devices (amd_gpu.cpp tt_vk_has_device asks this in a child process); nothing when an error that may pass hides them */
+            int n = tt_vk_device_count();
+            if (n >= 0) printf("%d\n", n);
+            return n < 0;
         }
         else if (!strcmp(argv[ai], "--resolve")) {
             /* stdin: "dll!name" lines; stdout: the ones no builtin table resolves (gen/wine_gap.py) */

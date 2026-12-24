@@ -101,7 +101,8 @@ constexpr uint32_t SQOS_EFFECTIVE_ONLY = 0x200;   /* c_sqos: strip disabled priv
 constexpr uint32_t FLUSH_OF = 0x10000,     /* a FlushFileBuffers of that end waits for the other's reads */
                    SHARED_END = 0x40000,   /* another process got that end */
                    HOLDS_REST = 0x100000,  /* a read of that end left a part of a message, which is no longer in the socket */
-                   TOOK_BACK = 0x400000;   /* that end took back a long message: its empty packet may still be there (long_msg) */
+                   TOOK_BACK = 0x400000,   /* that end took back a long message: its empty packet may still be there (long_msg) */
+                   MANY = 0x2000000;       /* the limit of that end's socket is raised for many small pieces (quota_send) */
 /* The packets of long messages (long_msg) are younger than the page: an end that knows them says so where a program of an older Titania,
  * which may have the other end, writes anew: the client in c_sqos, the server in sock_id (in the name of its socket, too; no process id
  * has this bit). */
@@ -830,6 +831,44 @@ NTSTATUS end_fd_pin(tt_object *o, tt_pipe *p, PipeFdPin &pin)
 /* end of data from the other end: closed (broken), or this client was disconnected */
 NTSTATUS eof_status(tt_pipe *p) { return client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_BROKEN; }
 
+/* n more bytes fit in the buffer the pipe was made with (a quota of 0: never, the socket's own limit counts) */
+bool quota_fits(tt_pipe *p, size_t n)
+{
+    ns_slot *sl = slot_of(p);
+    if (!sl || (!p->server && __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != p->gen)) return false;
+    const uint64_t wr = __atomic_load_n(p->server ? &sl->s_wr : &sl->c_wr, __ATOMIC_ACQUIRE), rd = __atomic_load_n(p->server ? &sl->c_rd : &sl->s_rd, __ATOMIC_ACQUIRE);
+    const uint32_t q = p->server ? sl->out_size : sl->in_size;
+    return q && (wr > rd ? wr - rd : 0) + n <= q;
+}
+/* `put` sends n bytes and does not wait. Linux charges 768 bytes and more for the smallest piece, Windows counts what is in it (26100, run 25
+ * HO 2: 256 writes of 16 bytes go into 4096; bug: 43, and a program that writes first and reads later hung). A piece that the socket
+ * refuses and the quota has room for raises the socket's limit; from then on the quota is the limit, until a piece does not fit in it: the
+ * old limit is back before anybody waits for room (POLLOUT) or a large write finds megabytes free. MANY says so in the page, as the socket
+ * can belong to several processes (bug: kept in each; a large write of the second one did not wait). A process killed at any step leaves the
+ * mark, which the next piece that does not fit takes away; both sides do their first step again, in case the other one came in between.
+ * shortcut: 64 MB, 65536 pieces and more, or twice net.core.wmem_max where that is less: beyond that a write waits early, as before */
+template <class F> [[gnu::always_inline]] inline ssize_t quota_send(tt_pipe *p, int fd, size_t n, F put)
+{
+    ssize_t r;
+    ns_slot *sl = slot_of(p);
+    const uint32_t many = end_bit(MANY, p->server);
+    if (sl && __builtin_expect(__atomic_load_n(&sl->c_sqos, __ATOMIC_ACQUIRE) & many, 0) &&
+        (p->server || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == p->gen) && !quota_fits(p, n)) {
+        const uint32_t q = p->server ? sl->out_size : sl->in_size;
+        pipe_apply_bufsize(fd, p->message, q);
+        __atomic_and_fetch(&sl->c_sqos, ~many, __ATOMIC_SEQ_CST);
+        pipe_apply_bufsize(fd, p->message, q);
+    }
+    do r = put(); while (r < 0 && errno == EINTR);
+    if (r >= 0 || errno != EAGAIN || !quota_fits(p, n)) return r;
+    const int most = 32 << 20;   /* (the kernel doubles it) */
+    __atomic_or_fetch(&sl->c_sqos, many, __ATOMIC_SEQ_CST);
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &most, sizeof most);
+    __atomic_or_fetch(&sl->c_sqos, many, __ATOMIC_SEQ_CST);
+    do r = put(); while (r < 0 && errno == EINTR);
+    return r;
+}
+
 /* A message is one packet of a SOCK_SEQPACKET socket: 4 bytes with its length, then its bytes. A long one is its length alone and
  * the bytes are in a memory file that goes along: whole or not at all, whoever writes at the same time in whatever process, and
  * whichever side is killed (bugs: several packets, with a short message of another writer in between; the rest of a write that was
@@ -915,7 +954,7 @@ int msg_put(tt_pipe *p, int fd, const void *buf, uint32_t n, long_msg &m)
     mh.msg_iovlen = n ? 2 : 1;
     ssize_t r;
     if (n > PIPE_MSG_CHUNK) r = m.send(p, fd, buf, n);
-    else do r = sendmsg(fd, &mh, MSG_NOSIGNAL | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+    else r = quota_send(p, fd, n, [&] { return sendmsg(fd, &mh, MSG_NOSIGNAL | MSG_DONTWAIT); });
     if (r < 0) return errno ? errno : EIO;
     count_sent(p, n);
     return 0;
@@ -1642,8 +1681,7 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
     }
     for (;;) {
         if (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd) return ST_PIPE_DISCONNECTED;
-        ssize_t r;
-        do r = send(fd, b + *done, n - *done, MSG_NOSIGNAL | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+        ssize_t r = quota_send(p, fd, n - *done, [&] { return send(fd, b + *done, n - *done, MSG_NOSIGNAL | MSG_DONTWAIT); });
         if (r < 0 && errno == EAGAIN && block) {
             struct pollfd pf = { fd, POLLOUT, 0 };
             hold_on();
@@ -2257,8 +2295,7 @@ static int conn_sock_push(tt_pipe *wp, int wfd, const char *buf, size_t n, bool 
     }
     size_t sent = 0;
     while (sent < n) {
-        ssize_t r;
-        do r = send(wfd, buf + sent, n - sent, MSG_NOSIGNAL | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+        ssize_t r = quota_send(wp, wfd, n - sent, [&] { return send(wfd, buf + sent, n - sent, MSG_NOSIGNAL | MSG_DONTWAIT); });
         if (r < 0) { *sent_out = sent; return errno ? errno : EIO; }
         if (r == 0) { *sent_out = sent; return EPIPE; }
         sent += (size_t)r;
@@ -4030,7 +4067,7 @@ static void pipes_sweep(void)
 static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD pipe_mode, DWORD max_inst, DWORD out_size, DWORD in_size, DWORD timeout, void *sa, bool must_exist, DWORD nt_access = 0)
 {
     DWORD access = open_mode & 3;
-    if (!access || (open_mode & ~0xC10C0003u) || max_inst - 1 > 254u || (pipe_mode & ~0xFu) || ((pipe_mode & 2 /* READMODE_MESSAGE */) && !(pipe_mode & 4 /* TYPE_MESSAGE */))) {
+    if (!access || (open_mode & ~0xC10C0003u) || !max_inst || (pipe_mode & ~0xFu) || ((pipe_mode & 2 /* READMODE_MESSAGE */) && !(pipe_mode & 4 /* TYPE_MESSAGE */))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE;
     }
     if (!wname || !*wname) {
@@ -4073,7 +4110,7 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
         else {
             uint64_t g = pg->magic == NS_MAGIC ? pg->next_gen : 0;
             memset(pg, 0, sizeof *pg);
-            pg->magic = NS_MAGIC; pg->next_gen = g; pg->max_inst = max_inst; pg->pipe_mode = pipe_mode & 4;
+            pg->magic = NS_MAGIC; pg->next_gen = g; pg->max_inst = max_inst; pg->pipe_mode = pipe_mode & 12 /* TYPE_MESSAGE, REJECT_REMOTE_CLIENTS */;
             pg->timeout = timeout ? timeout : 50;
             snprintf(pg->name, sizeof pg->name, "%s", name);
             if (sa) tt_sa_build_sd_for_type(TT_OBJ_FILE, 0, sa, &init_sd);
@@ -4188,7 +4225,8 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
 }
 static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DWORD pipe_mode, DWORD max_inst, DWORD out_size, DWORD in_size, DWORD timeout, void *sa)
 {
-    return create_named_pipe_impl(wname, open_mode, pipe_mode, max_inst, out_size, in_size, timeout, sa, false);
+    if (max_inst > 255) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    return create_named_pipe_impl(wname, open_mode, pipe_mode, max_inst == 255 /* PIPE_UNLIMITED_INSTANCES */ ? 0xFFFFFFFFu : max_inst, out_size, in_size, timeout, sa, false);
 }
 static WINAPI HANDLE tt_CreateNamedPipeA(const char *name, DWORD om, DWORD pm, DWORD mi, DWORD os, DWORD is, DWORD to, void *sa)
 {
@@ -4518,7 +4556,14 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
             std::vector<BYTE> cur_sd;
             if (tt_sd_tail_get(n->fd, PIPE_SD_OFF_, &cur_sd) || (access & 0x01000000u)) {
                 DWORD granted_sd = 0;
-                DWORD check_acc = access ? access : 0x00000080u;
+                /* the right 4 of a client is not asked, and a client that wants nothing else gets nothing (26100, run 20 DM 3; bug: GENERIC_WRITE
+                 * has it, and a descriptor with 12019Bh, as Microsoft tells servers to use, kept everybody out) */
+                const DWORD check_acc = (tt_file_access(access & ~0x02000000u) & ~4u /* FILE_CREATE_PIPE_INSTANCE */) | (access & ~0xF01F01FFu);
+                if (!check_acc) {
+                    err = ERROR_ACCESS_DENIED;
+                    unguard(n);
+                    break;
+                }
                 if (DWORD se = tt_sd_buf_access_check(cur_sd, TT_OBJ_FILE, 0, check_acc, &granted_sd)) {
                     err = se;
                     unguard(n);
@@ -5064,10 +5109,10 @@ static WINAPI BOOL tt_GetNamedPipeInfo(HANDLE h, DWORD *flags, DWORD *out_size, 
     }
     ns_slot *s = p ? slot_of(p) : NULL;
     DWORD def_sz = p ? 4096u : anon_pipe_size(ref.get());
-    if (flags) *flags = ((p && p->server) || anon_read ? 1 /* PIPE_SERVER_END */ : 0) | (p && p->message ? 4 /* PIPE_TYPE_MESSAGE */ : 0);
+    if (flags) *flags = ((p && p->server) || anon_read ? 1 /* PIPE_SERVER_END */ : 0) | (p && p->message ? 4 /* PIPE_TYPE_MESSAGE */ : 0) | (p && p->n ? p->n->pg->pipe_mode & 8 /* PIPE_REJECT_REMOTE_CLIENTS */ : 0);
     if (out_size) *out_size = s ? s->out_size : def_sz;
     if (in_size) *in_size = s ? s->in_size : def_sz;
-    if (max_inst) *max_inst = p && p->n ? p->n->pg->max_inst : 1;
+    if (max_inst) *max_inst = p && p->n ? std::min<DWORD>(p->n->pg->max_inst, 255) : 1;
     return TRUE;
 }
 static BOOL handle_state(HANDLE h, DWORD *state, DWORD *cur, DWORD *max_coll, DWORD *timeout, bool want_user, std::string *user)
@@ -6009,7 +6054,8 @@ NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *n
     if (!(opts & 0x30 /* FILE_SYNCHRONOUS_IO_* */)) open_mode |= 0x40000000;   /* FILE_FLAG_OVERLAPPED */
     if (disp == 2 /* FILE_CREATE */) open_mode |= 0x00080000;
     else if (disp != 1 /* FILE_OPEN */ && disp != 3 /* FILE_OPEN_IF */) return ST_INVALID_PARAMETER;
-    if (type > 1 || rmode > 1 || cmode > 1) return ST_INVALID_PARAMETER;
+    if (type > 3 || rmode > 1 || cmode > 1) return ST_INVALID_PARAMETER;
+    /* bit 1 of the type keeps remote clients out, any number of instances is taken (26100, run 25 HO 1; bug: C000000D for both) */
     DWORD mode = type << 2 | rmode << 1 | cmode;
     DWORD ms = 0;
     if (timeout && *timeout < 0) {
@@ -6020,7 +6066,7 @@ NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *n
     tt::U16 w(full.c_str());
     SECURITY_ATTRIBUTES_ sa = { sizeof sa, sd, inherit };
     DWORD saved_err = tt_get_last_error();
-    HANDLE h = create_named_pipe_impl(w, open_mode, mode, max_inst == 0xFFFFFFFF ? 255 : max_inst, out_quota, in_quota, ms, &sa, disp == 1 /* FILE_OPEN */, access);
+    HANDLE h = create_named_pipe_impl(w, open_mode, mode, max_inst, out_quota, in_quota, ms, &sa, disp == 1 /* FILE_OPEN */, access);
     DWORD ce = tt_get_last_error();
     tt_set_last_error(saved_err);
     if (h == INVALID_HANDLE_VALUE) {
@@ -6208,7 +6254,7 @@ NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_P
         if (len < 40) return (NTSTATUS)0xC0000004;
         ns_slot *s = slot_of(p);
         memset(b, 0, 40);
-        b[0] = p->message ? 1 : 0;                                   /* NamedPipeType */
+        b[0] = (p->message ? 1 : 0) | (p->n && p->n->pg->pipe_mode & 8 ? 2 : 0);   /* NamedPipeType */
         b[1] = s ? (s->open_mode == 3 ? 2 : s->open_mode == 1 ? 0 : 1) : 2;   /* NamedPipeConfiguration: inbound 0, outbound 1, full duplex 2 */
         b[2] = p->n ? p->n->pg->max_inst : 1;                         /* MaximumInstances */
         ULONG cur_inst = 1;
