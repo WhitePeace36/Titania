@@ -68,11 +68,11 @@ static void grp_third(int arg)
 {
     static const char *const hn[] = { "TerminateThread", "ExitThread" }; int how, poll, r; (void)arg; ov_ev = CreateEventW(NULL, TRUE, FALSE, NULL); up = CreateEventW(NULL, FALSE, FALSE, NULL);
     for (how = 0; how < 2; how++) for (poll = 0; poll < 2; poll++) if (CASE("%s.the_third_thread_%s", hn[how], poll ? "asks_again_and_again" : "waits")) {
-        int stack = 0, io = 0, ev = 0, ms = 0, mi = 0, me_ = 0; DWORD mx[3] = { 0, 0, 0 }; char q[100]; DWORD internals[4] = { 0 }; int ni = 0, j; o_[0] = 0;
+        int alive = 0, stack = 0, io = 0, ev = 0, ms = 0, mi = 0, me_ = 0; DWORD mx[3] = { 0, 0, 0 }; char q[100]; DWORD internals[4] = { 0 }; int ni = 0, j; o_[0] = 0;
         for (r = 0; r < 30; r++) { HANDLE l; Snap s; snprintf(q, 100, "\\\\.\\pipe\\q28t%lu_%d_%d_%d", GetCurrentProcessId(), how, poll, r); pipe_r = CreateNamedPipeA(q, PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED, 0, 1, 0, 0, 0, NULL); pipe_w = CreateFileA(q, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL); ResetEvent(ov_ev); go_ = 0; vic = CreateThread(NULL, 0, t_vic, how ? (void *)1 : NULL, 0, NULL); WaitForSingleObject(up, 3000); l = CreateThread(NULL, 0, t_look, poll ? (void *)1 : NULL, 0, NULL); WaitForSingleObject(up, 3000); Sleep(3);
-            if (how) { go_ = 1; WaitForSingleObject(vic, 3000); } else TerminateThread(vic, 7); s = look(); if (s.st != MEM_FREE) ms++; if (s.internal == 0x103) mi++; if (s.ev) me_++; WaitForSingleObject(l, 3000);
+            if (how) { go_ = 1; WaitForSingleObject(vic, 3000); } else TerminateThread(vic, 7); if (WaitForSingleObject(vic, 0)) alive++; s = look(); if (s.st != MEM_FREE) ms++; if (s.internal == 0x103) mi++; if (s.ev) me_++; WaitForSingleObject(l, 3000);
             if (seen_.st != MEM_FREE) stack++; if (seen_.internal == 0x103) io++; if (seen_.ev) ev++; for (j = 0; j < 3; j++) if (later_us[j] > mx[j]) mx[j] = later_us[j]; for (j = 0; j < ni && internals[j] != (DWORD)ov_.Internal; j++) ; if (j == ni && ni < 4) internals[ni++] = (DWORD)ov_.Internal; CloseHandle(l); CloseHandle(vic); CloseHandle(pipe_r); CloseHandle(pipe_w); }
-        SAY(" of 30: the third thread first sees: stack_there=%d read_pending=%d event_not_set=%d; until all is done at most: stack=%s read=%s event=%s; the caller, right after the call: stack_there=%d read_pending=%d event_not_set=%d; Internal at the end:", stack, io, ev, mx[0] == 0xFFFFFFFF ? "never" : mx[0] < 1000 ? "1_ms" : mx[0] < 10000 ? "10_ms" : "more", mx[1] == 0xFFFFFFFF ? "never" : mx[1] < 1000 ? "1_ms" : mx[1] < 10000 ? "10_ms" : "more", mx[2] == 0xFFFFFFFF ? "never" : mx[2] < 1000 ? "1_ms" : mx[2] < 10000 ? "10_ms" : "more", ms, mi, me_); for (j = 0; j < ni; j++) SAY(" %lX", internals[j]); put_row(); }
+        SAY(" of 30: the third thread first sees: stack_there=%d read_pending=%d event_not_set=%d; until all is done at most: stack=%s read=%s event=%s; the caller, right after the call: handle_not_signaled=%d stack_there=%d read_pending=%d event_not_set=%d; Internal at the end:", stack, io, ev, mx[0] == 0xFFFFFFFF ? "never" : mx[0] < 1000 ? "1_ms" : mx[0] < 10000 ? "10_ms" : "more", mx[1] == 0xFFFFFFFF ? "never" : mx[1] < 1000 ? "1_ms" : mx[1] < 10000 ? "10_ms" : "more", mx[2] == 0xFFFFFFFF ? "never" : mx[2] < 1000 ? "1_ms" : mx[2] < 10000 ? "10_ms" : "more", alive, ms, mi, me_); for (j = 0; j < ni; j++) SAY(" %lX", internals[j]); put_row(); }
 }
 /* ---- named ---- */
 enum { N_PORT, N_WPORT, N_ALPC, N_TM, N_TX, N_RM, N_PART, N_FACT, NN }; static HANDLE tm_;
@@ -96,10 +96,17 @@ static void grp_folder(int arg)
     WCHAR t[MAX_PATH], p[MAX_PATH]; SECURITY_ATTRIBUTES sa; int i; (void)arg; if (!CASE("SHCreateDirectoryExW_with_a_descriptor")) return; o_[0] = 0; GetTempPathW(MAX_PATH, t); sa.nLength = sizeof sa; sa.bInheritHandle = FALSE; sa.lpSecurityDescriptor = sd_of_text("D:P(A;;FA;;;WD)"); _snwprintf(p, MAX_PATH, L"%lsq28f%lu\\two\\three", t, GetCurrentProcessId()); SAY(" result=%d", SHCreateDirectoryExW(NULL, p, &sa));
     for (i = 3; i > 0; i--) { static union { SECURITY_DESCRIPTOR d; BYTE b[4096]; } u; DWORD n; char *s = NULL; WCHAR *q; if (GetFileSecurityW(p, DACL_SECURITY_INFORMATION, &u.d, sizeof u, &n) && ConvertSecurityDescriptorToStringSecurityDescriptorA(&u.d, 1, DACL_SECURITY_INFORMATION, &s, NULL)) SAY(" folder_%d=%s", i, !strcmp(s, "D:P(A;;FA;;;WD)") ? "the_given_one" : "another"); else SAY(" folder_%d=no/%lu", i, GetLastError()); RemoveDirectoryW(p); q = wcsrchr(p, L'\\'); if (q) *q = 0; } put_row();
 }
-static const Group groups[] = { { "err", grp_err, 0, 0, 25000 }, { "third", grp_third, 0, 0, 25000 }, { "named", grp_named, 0, 0, 25000 }, { "folder", grp_folder, 0, 0, 9000 }, { "cont", grp_cont, 0, 0, 15000 } };
+/* ---- stub: the bytes of a system call's stub: "ret n" on x86 tells the number of its arguments ---- */
+static void grp_stub(int arg)
+{
+    static const char *const n[] = { "NtCreatePartition", "NtOpenPartition", "NtManagePartition", "NtCreateTransactionManager", "NtCreateWorkerFactory", "NtCreateEvent" }; int i, k; (void)arg; for (i = 0; i < 6; i++) if (CASE("%s", n[i])) { const BYTE *p = (const BYTE *)GetProcAddress(g_nt, n[i]); o_[0] = 0; for (k = 0; p && k < 24; k++) SAY(" %02X", p[k]); put_row(); }
+    for (i = 0; i < 8; i++) if (CASE("NtCreatePartition.%s.preferred_node_%d.%s", i & 1 ? "NULL_attributes" : "empty_attributes", i & 2 ? -1 : 0, i & 4 ? "privilege_on" : "privilege_off")) { HANDLE h = NULL; o_[0] = 0; privilege("SeLockMemoryPrivilege", !(i & 4)); { OAttr o; UStr u; oattr(&o, &u, NULL, NULL, 0, NULL); ASK("status", NT(LONG, "NtCreatePartition", HANDLE, HANDLE *, DWORD, OAttr *, ULONG)(NULL, &h, 0x1F0003, i & 1 ? NULL : &o, i & 2 ? 0xFFFFFFFF : 0)); } if (h) CloseHandle(h); put_row(); }
+}
+static void *const unused_[] = { (void *)grp_err, (void *)grp_named, (void *)grp_folder, (void *)grp_cont };
+static const Group groups[] = { { "third", grp_third, 0, 0, 25000 }, { "stub", grp_stub, 0, 0, 15000 } };
 int main(int argc, char **argv)
 {
     (void)grp_env; (void)sv_run; (void)drop; (void)run_lines; (void)restart_rows; (void)one; (void)grp_server; (void)grp_view; (void)grp_unload; (void)grp_raise; (void)grp_error; (void)grp_stream; (void)grp_gone; (void)serve; (void)raise_; (void)gone;
     if (argc >= 3 && !strcmp(argv[1], "errsrv")) return errsrv(argv[2]);
-    return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440rest28");
+    (void)unused_; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440rest28");
 }
