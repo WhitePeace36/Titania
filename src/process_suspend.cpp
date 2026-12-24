@@ -12,6 +12,7 @@
 #include "util/parked_stop.h"
 #include "util/apc_due.h"
 #include "util/rwlock.h"
+#include "util/guest_copy.h"
 #include "util/win_id.h"
 #include <spawn.h>
 #include <sys/random.h>
@@ -444,6 +445,9 @@ static bool pc_no_stop(void *uc)
     /* in the vDSO's system-call stub, before or after the call itself (its pushes and pops): whoever called it
      * is not known from here. (Found by the suspend test: stopped on the way into malloc's munmap.) */
     if (pc - vsyscall_stub < 32) return true;
+    /* the way back into a CONTEXT, a few instructions with some of its registers loaded (x64: tt_seh_leaving) */
+    extern const char back0[] __asm__("tt_restore_context32_iret"), back1[] __asm__("tt_restore_context32_end");
+    if (pc - (uintptr_t)back0 < (uintptr_t)(back1 - back0)) return true;
 #endif
     return in_ranges(ns->r, ns->n, pc);
 }
@@ -1257,8 +1261,15 @@ struct host_unwrap_walk {
     uintptr_t pc, sp;
     bool on_alt, started, found;
     int frames;
-    uintptr_t guest_pc, guest_sp;
+    uintptr_t guest_pc, guest_sp, kued;   /* kued: the stack pointer KiUserExceptionDispatcher was entered with */
+    bool back;                            /* the dispatch is over, its CONTEXT is on the way back */
 };
+extern "C" const char stop_kued[] __asm__("tt_KiUserExceptionDispatcher");
+#ifdef __x86_64__
+extern "C" const char stop_rtl_dispatch[] __asm__("tt_RtlDispatchException"), stop_back[] __asm__("tt_NtContinue");   /* (seh.cpp continue_execution) */
+#else
+extern "C" const char stop_back[] __asm__("tt_restore_context_cpp32");
+#endif
 static _Unwind_Reason_Code host_unwrap_frame(struct _Unwind_Context *uc, void *arg)
 {
     host_unwrap_walk *w = (host_unwrap_walk *)arg;
@@ -1269,6 +1280,17 @@ static _Unwind_Reason_Code host_unwrap_frame(struct _Unwind_Context *uc, void *a
     if (first) {
         if (ip != w->pc) return _URC_NO_REASON;
         w->started = true;
+    }
+    if (const char *fn = w->on_alt ? nullptr : (const char *)_Unwind_GetRegionStart(uc)) {   /* (the CFA here: the stack pointer in this frame) */
+        [[maybe_unused]] const uintptr_t in = ip - (uintptr_t)fn;
+        if (fn == stop_back) w->back = true;
+#ifdef __x86_64__
+        if (fn == stop_kued) w->kued = (uintptr_t)_Unwind_GetCFA(uc);
+        if (fn == stop_rtl_dispatch) w->kued = (uintptr_t)_Unwind_GetCFA(uc) + (in < 5 ? 8 : 16);   /* (its return address; behind cld and subq: 8 more) */
+#else
+        if (fn == stop_kued) w->kued = in < 3 ? (uintptr_t)_Unwind_GetCFA(uc) : (uintptr_t)_Unwind_GetGR(uc, 5);   /* (behind cld and movl: ebp) */
+#endif
+        if (w->kued) return _URC_END_OF_STACK;
     }
     if (first) return _URC_NO_REASON;
     /* Interrupted on the signal altstack (e.g. SUD SIGSYS / SEH signal handler):
@@ -1281,15 +1303,35 @@ static _Unwind_Reason_Code host_unwrap_frame(struct _Unwind_Context *uc, void *a
     }
     return _URC_NO_REASON;
 }
+/* Stopped in the runtime's part of KiUserExceptionDispatcher (w->kued): the registers are those of the CONTEXT there. On the way back the
+ * thread is shown where that CONTEXT goes on, before it at the dispatcher's first instruction. (Bug, INT3-1: the thread's start address,
+ * with the registers of the runtime.) */
+enum stop_view { VIEW_LIVE, VIEW_MASKED, VIEW_KUED, VIEW_BACK };
+static stop_view show_dispatch(tt_thread *t, const host_unwrap_walk *w, CONTEXT *c)
+{
+    extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
+    extern void *tt_instr_kued;
+    uintptr_t at = w->kued;
+    CONTEXT x;
+    if ((!TT_64 && !tt_peek_copy(&at, (const void *)(w->kued + 4), sizeof at)) || !tt_peek_copy(&x, (const void *)at, sizeof x)) return VIEW_LIVE;
+    tt_context_copy(c, &x, CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | (TT_64 ? 0 : 0x20u /* CONTEXT_EXTENDED_REGISTERS */));
+    NTSTATUS st;
+    if (tt_xstate_ymm_in((const CONTEXT *)at, t->susp_ymmh, &st)) t->susp_ymm = 1;
+    if (w->back && !is_host_elf_pc(CTX_PC(c))) return VIEW_BACK;
+    CTX_PC(c) = (uintptr_t)__atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
+    CTX_SP(c) = w->kued;
+    c->EFlags &= ~0x40500u;   /* TF, DF, AC: as at that entry */
+    return VIEW_KUED;
+}
 /* When pe_find found no returnable PE frame and the thread stopped in raw Linux host-ELF code
  * (internal host-ELF service/threadpool thread, or SUD signal altstack), hide the
- * host-ELF PC and host stack pointer from GetThreadContext without arming pe_arm. Returns true
- * when c was masked (caller keeps susp_shown + susp_rgn so SetThreadContext round-trips merge
+ * host-ELF PC and host stack pointer from GetThreadContext without arming pe_arm. Returns what
+ * it shows, VIEW_LIVE when c was not masked (caller keeps susp_shown + susp_rgn so SetThreadContext round-trips merge
  * cleanly and never overwrite the live host ucontext with the masked RIP/RSP). */
-static bool mask_host_context(tt_thread *t, void *ucv, CONTEXT *c)
+static stop_view mask_host_context(tt_thread *t, void *ucv, CONTEXT *c)
 {
     uintptr_t pc = CTX_PC(c);
-    if (!is_host_elf_pc(pc)) return false;
+    if (!is_host_elf_pc(pc)) return VIEW_LIVE;
     uintptr_t sp = UC_SP(ucv);
     const stack_t *ss = &((ucontext_t *)ucv)->uc_stack;
     bool on_alt = ss->ss_size && sp - (uintptr_t)ss->ss_sp < ss->ss_size;
@@ -1299,12 +1341,15 @@ static bool mask_host_context(tt_thread *t, void *ucv, CONTEXT *c)
         int e = errno;
         extern __thread sigjmp_buf *tt_unwind_guard;
         sigjmp_buf jb, *outer = tt_unwind_guard;
+        volatile stop_view v = VIEW_LIVE;
         if (sigsetjmp(jb, 1) == 0) {
             tt_unwind_guard = &jb;
             _Unwind_Backtrace(host_unwrap_frame, &w);
+            if (w.kued) v = show_dispatch(t, &w, c);
         }
         tt_unwind_guard = outer;
         errno = e;
+        if (v != VIEW_LIVE) return v;
         if (w.found) {
             CTX_PC(c) = w.guest_pc;
             if (w.guest_sp) CTX_SP(c) = w.guest_sp;
@@ -1318,7 +1363,7 @@ static bool mask_host_context(tt_thread *t, void *ucv, CONTEXT *c)
     uintptr_t lo = (uintptr_t)t->stack_limit, hi = (uintptr_t)t->stack_base;
     if (lo && hi > lo && (CTX_SP(c) < lo || CTX_SP(c) >= hi))
         CTX_SP(c) = (hi - lo >= 128) ? ((hi - 64) & ~(uintptr_t)15) : lo;
-    return true;
+    return VIEW_MASKED;
 }
 /* susp_ctx (just taken from the stop) becomes the program's last frame w found; for self-suspend
  * (SuspendThread(GetCurrentThread())), show an ntdll leaf frame at [w->slot] so StackWalk64 sees the caller as frame 1 */
@@ -1902,8 +1947,9 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     bool fresh = sctx && !t->susp_dirty && !t->susp_seen;
     if (fresh) { tt_ucontext_to_context(ucv, sctx); susp_ymm_take(t, ucv); t->susp_rgn = t->susp_pe = false; }
     bool at_overflow_return = fresh && so_show_return(t, ucv);
+    stop_view view = VIEW_LIVE;
     if (fresh && pe && sshown) { pe_show(t, &pw, sctx, self_susp); memcpy(sshown, sctx, sizeof *sshown); }
-    else if (fresh && !at_overflow_return && sshown && mask_host_context(t, ucv, sctx)) {
+    else if (fresh && !at_overflow_return && sshown && (view = mask_host_context(t, ucv, sctx)) != VIEW_LIVE) {
         memcpy(sshown, sctx, sizeof *sshown);
         t->susp_rgn = true;
     }
@@ -1941,7 +1987,15 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     else if (dirty && t->susp_rgn && sctx && sshown) {   /* set while it was inside a region: the changes, onto where it stopped */
         CONTEXT now;
         tt_ucontext_to_context(ucv, &now);
-        context_merge(&now, sctx, sshown);
+        /* (shown an exception's CONTEXT: the runtime's own registers there take no part. It goes on with all that was shown and set; or,
+         * at the dispatcher's entry, whose other registers nobody reads, with what it was doing) */
+        if (view >= VIEW_KUED) {
+            if (CTX_PC(sctx) != CTX_PC(sshown) || CTX_SP(sctx) != CTX_SP(sshown) || (view == VIEW_BACK && (pe_changed(sctx, sshown) || (t->susp_ymm & 2)))) {
+                const DWORD all = now.ContextFlags;
+                now = *sctx; now.ContextFlags = all;
+                t->susp_ymm |= t->susp_ymm << 1;
+            }
+        } else context_merge(&now, sctx, sshown);
         tt_context_to_ucontext(&now, ucv);
     } else if (dirty && sctx) tt_context_to_ucontext(sctx, ucv);
     if (dirty && !at_pe && (t->susp_ymm & 2))   /* a Set's YMM upper halves: the frame it goes on with */

@@ -1474,6 +1474,8 @@ tt_restore_context32:
     popl %edx
     popfl
     ret
+    .globl tt_restore_context32_end
+tt_restore_context32_end:
 
 /* a CONTEXT on the stack for the stdcall entries below, with room behind it for its CONTEXT_EX and XSTATE (a raise's,
  * tt_xstate_raise: up to 0x460) and the saved ebp at CTX-4 (tt_raise_exception_impl32) */

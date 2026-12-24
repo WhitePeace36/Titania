@@ -805,7 +805,9 @@ static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc_p, const
     if (sc.EFlags & 0x10100u) tt_restore_context32_iret(&sc);   /* TF/RF: iretl (seh.cpp) */
     tt_restore_context32(&sc);
 }
-static void __attribute__((noreturn)) restore_context(CONTEXT *c, const FLOATING_SAVE_AREA *orig_fp = nullptr, const CONTEXT *xs = nullptr, const uint8_t *ymmh_pre = nullptr)
+/* (its own function under this name: the stop handler looks for its frame, process_suspend.cpp) */
+extern void __attribute__((noreturn, noinline, noclone, visibility("hidden"))) restore_context(CONTEXT *c, const FLOATING_SAVE_AREA *orig_fp = nullptr, const CONTEXT *xs = nullptr, const uint8_t *ymmh_pre = nullptr) __asm__("tt_restore_context_cpp32");
+void restore_context(CONTEXT *c, const FLOATING_SAVE_AREA *orig_fp, const CONTEXT *xs, const uint8_t *ymmh_pre)
 {
     alignas(16) CONTEXT sc = *c;
     restore_context_local(&sc, c, orig_fp, xs, ymmh_pre);

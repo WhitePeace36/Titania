@@ -125,6 +125,9 @@ process and its children always see each other.
   a fault meanwhile reaches no handler. It ends earlier where it would call the program (`tt::CallOut`: `tt::AppCall`, and bit 1 of `frame`) or wait for another such lock.
   A storage document left that way fails its next user with `STG_E_REVERTED`, a text layout is analysed again. A thread
   that still waits for its lock ends at once. The caller waits at most 250 ms for all of it. A CRT stream stays locked for good, as on Windows (recorded).
+  - One stopped in the runtime's part of `KiUserExceptionDispatcher` (no frame of the program calls it) shows the registers of the
+    `CONTEXT` on its stack, at the dispatcher's first instruction, or on the way back (`NtContinue`) where that `CONTEXT` goes on. A
+    `SetThreadContext` that moves it goes on with all that was shown and set (`show_dispatch`).
 
 - **Calls into another process** (`src/hbroker.cpp`, `src/spawn.cpp`): memory, thread and context calls are done by the
   target's handle broker, a native thread that no suspension stops. `NtSuspendProcess`/`NtResumeProcess` therefore
