@@ -31,6 +31,7 @@
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
 #include "util/file_save.h"
+#include "util/copy_over.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -10985,7 +10986,7 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
             *op = new (std::nothrow) CompletedAsyncAction(hr);
             return *op ? S_OK : E_OUTOFMEMORY;
         }
-        auto cp = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW");
+        auto cp = tt_copy_file_over;
         if (cp && cp((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), option == 1 ? FALSE : TRUE)) {
             size_t sep = dst_path.find_last_of(u"\\/");
             std::u16string nn = (sep == std::u16string::npos) ? dst_path : dst_path.substr(sep + 1);
@@ -11076,7 +11077,7 @@ public:
         if (hr < 0 || !dp || !read_hstring_u16(dp, dst_path) || dst_path.empty()) { if (dp) tt_hstring_delete(dp); return E_INVALIDARG; }
         tt_hstring_delete(dp);
         { tt::ScopedLock l(mu_); src_path = path_; }
-        auto cp = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW");
+        auto cp = tt_copy_file_over;
         hr = (cp && cp((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), FALSE)) ? S_OK : pm_hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 2);
         *op = new (std::nothrow) CompletedAsyncAction(hr);
         return *op ? S_OK : E_OUTOFMEMORY;

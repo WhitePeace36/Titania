@@ -17,6 +17,7 @@
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
 #include "util/reg_list.h"
+#include "util/copy_over.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
@@ -331,7 +332,7 @@ ustr cache_package(const ustr &src)
         seed = seed * 1103515245u + 12345u + (uint32_t)tries;
         snprintf(n, sizeof n, "%08x.msi", seed);
         ustr local = u"C:\\windows\\Installer\\" + S(n);
-        if (api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW")(wc(src), wc(local), TRUE)) {
+        if (tt_copy_file_over(wc(src), wc(local), TRUE)) {
             std::string u = unix_path(local);
             rb_push([u]() { unlink(u.c_str()); });   /* a failed installation takes it away again */
             return local;
@@ -698,7 +699,7 @@ void register_product(Package *p)
     if (!p->package_path.empty() && (local.empty() || !ieq(local, p->package_path))) {
         /* (its old copy goes away first: a program or this run may hold it open) */
         if (!local.empty() && package_of_product(local, pc, registered_package_code(pc), false) && (rb_file(local) || !unlink(unix_path(local).c_str())))
-            api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW")(wc(p->package_path), wc(local), FALSE);
+            tt_copy_file_over(wc(p->package_path), wc(local), FALSE);
         else local = cache_package(p->package_path);
     }
     ustr srcdir = p->prop(u"SourceDir");
@@ -909,7 +910,7 @@ void publish_product(Package *p)
                 if (api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW")(wc(cache.substr(0, cache.size() - 1)), nullptr))
                     rb_dir_created(cache.substr(0, cache.size() - 1));
                 rb_file(x, true);
-                if (!api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW")(wc(t), wc(x), FALSE)) x = t;
+                if (!tt_copy_file_over(wc(t), wc(x), FALSE)) x = t;
             }
             if (!list.empty()) list += u';';
             list += x;
@@ -1009,7 +1010,7 @@ void register_patches(Package *p, bool m)
                 seed = seed * 1103515245u + 12345u + (uint32_t)tries;
                 snprintf(n, sizeof n, "%08x.msp", seed);
                 local = u"C:\\windows\\Installer\\" + S(n);
-                ok = api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW")(wc(pi.source), wc(local), TRUE);
+                ok = tt_copy_file_over(wc(pi.source), wc(local), TRUE);
                 if (ok) { std::string u = unix_path(local); rb_push([u]() { unlink(u.c_str()); }); }
                 if (!ok && tt_get_last_error() != ERROR_FILE_EXISTS && tt_get_last_error() != ERROR_ALREADY_EXISTS) break;
             }

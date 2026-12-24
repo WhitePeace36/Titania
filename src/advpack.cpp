@@ -19,6 +19,7 @@
 #include "titania.h"
 #include "msi.h"
 #include "com_server.h"
+#include "util/copy_over.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -1030,7 +1031,7 @@ WINAPI LONG tt_AdvInstallFileW(HANDLE hwnd, const WCHAR *src_dir, const WCHAR *s
                         WCHAR tmp_stage[MAX_PATH_] = {};
                         if (k32<UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *)>("GetTempFileNameW")(
                                 wc(ddir), (const WCHAR *)u"adv", 0, tmp_stage)) {
-                            if (k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src_full), tmp_stage, FALSE) &&
+                            if (tt_copy_file_over(wc(src_full), tmp_stage, FALSE) &&
                                 k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW")(tmp_stage, wc(dst_full), 5)) {
                                 g_reboot_gen.fetch_add(1, std::memory_order_acq_rel);
                                 err = 0;
@@ -1242,7 +1243,7 @@ LONG file_save_restore_impl(const std::vector<ustr> *files, const ustr *dir, con
     auto set_attr = k32<BOOL (WINAPI *)(const WCHAR *, DWORD)>("SetFileAttributesW");
     auto write_ini = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *)>("WritePrivateProfileStringW");
     auto get_ini = k32<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("GetPrivateProfileStringW");
-    auto copy_file = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW");
+    auto copy_file = tt_copy_file_over;
     auto del_file = k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW");
     static const char16_t sec[] = u"backup";
     static const char16_t marker_new[] = u"-1,0,0,0,0,0,-1";

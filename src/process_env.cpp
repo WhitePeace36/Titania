@@ -22,6 +22,7 @@
 #include <optional>
 #include <sys/file.h>
 #include <sys/inotify.h>
+#include <sys/sysmacros.h>
 #include <sys/vfs.h>
 #include <linux/magic.h>
 int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, tt_btime *birth);   /* file.cpp */
@@ -279,7 +280,7 @@ static bool ci_settled(const struct stat &st)
  * Everything else (lost events, the folder moved or gone, a name that comes in other letters than the listed one) drops the list. */
 
 /* The watch of the folder that was opened as fd begins, -1: none. c.mu held for writing. Only where every change is one of this kernel (not on a
- * network, not below FUSE or an overlay). */
+ * network, not below an overlay or a FUSE program without a disk of its own). */
 static int ci_watch(CiDirCache &c, int fd)
 {
     if (c.ino < 0) {
@@ -298,8 +299,12 @@ static int ci_watch(CiDirCache &c, int fd)
 static bool ci_all_events(int fd)
 {
     struct statfs fs;
+    struct stat st;
     if (fstatfs(fd, &fs)) return false;
     switch ((uint32_t)fs.f_type) {
+    /* a disk of this computer: nobody else can change it, whatever stamps its folders have (bug: each new file read the whole folder) */
+    case 0x7366746E /* ntfs3 */: case 0x5346544E /* ntfs */: case EXFAT_SUPER_MAGIC: case MSDOS_SUPER_MAGIC: return true;
+    case FUSE_SUPER_MAGIC: return !fstat(fd, &st) && major(st.st_dev);   /* fuseblk (ntfs-3g) lies on a device; sshfs, rclone and others: 0 */
     case BTRFS_SUPER_MAGIC: case EXT4_SUPER_MAGIC: case XFS_SUPER_MAGIC: case F2FS_SUPER_MAGIC: case TMPFS_MAGIC: case 0xCA451A4E /* bcachefs */: return true;
     default: return false;
     }
@@ -335,6 +340,7 @@ static bool ci_events(CiDirCache &c, int wd = -1, std::string_view low = {})
             auto e = w->second;
             if (!(ev->mask & (IN_CREATE | IN_MOVED_TO))) { ci_drop(c, e); continue; }   /* IN_IGNORED, IN_UNMOUNT, moved or deleted */
             std::string name(ev->name), folded = ci_fold(ev->name, name.size());
+            if (name.ends_with('.') || name.ends_with(' ')) { ci_drop(c, e); came = true; continue; }   /* FAT and exFAT keep it without these */
             if (ev->wd == wd && folded == low) came = true;
             auto [at, added] = e->names.try_emplace(std::move(folded), name);
             c.total_entries += added;
@@ -344,9 +350,10 @@ static bool ci_events(CiDirCache &c, int wd = -1, std::string_view low = {})
         if ((size_t)n < sizeof c.events - sizeof(struct inotify_event) - NAME_MAX - 1) return came;   /* there were no more */
     }
 }
-/* shorts_out: all short names of the folder instead of the name comp */
+/* shorts_out: all short names of the folder instead of the name comp. twins_out: the spelling counts, which lstat does not tell on every file
+ * system; true: other names of the folder may differ only in case */
 bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_comp[NAME_MAX + 1],
-                   const struct stat *pre_st, bool *settled_miss_out = nullptr, std::shared_ptr<const CiShortNames> *shorts_out = nullptr)
+                   const struct stat *pre_st, bool *settled_miss_out = nullptr, std::shared_ptr<const CiShortNames> *shorts_out = nullptr, bool *twins_out = nullptr)
 {
     if (settled_miss_out) *settled_miss_out = false;
     struct stat dst;
@@ -381,7 +388,11 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     auto look = [&](CiDirEntry &e, bool excl) {
         if (!__atomic_load_n(&e.referenced, __ATOMIC_RELAXED)) __atomic_store_n(&e.referenced, 1, __ATOMIC_RELAXED);
         auto ni = shorts_out ? e.names.end() : e.names.find(low);
-        if (ni != e.names.end()) { found(ni->second); return e.settled && !e.more ? HIT : CHECK; }
+        if (ni != e.names.end()) {
+            found(ni->second);
+            if (twins_out) *twins_out = e.twin;
+            return e.settled && !e.more ? HIT : twins_out ? READ : CHECK;
+        }
         if (!e.settled) return READ;
         if (!try_short) return MISS;
         if (e.more) return READ;   /* the numbers go by the names that are there */
@@ -436,7 +447,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
             }
         }
     }
-    auto again = [&] { return ci_lookup_dir(dir_path, comp, cl, out_comp, nullptr, settled_miss_out, shorts_out); };   /* another thread has the folder watched now */
+    auto again = [&] { return ci_lookup_dir(dir_path, comp, cl, out_comp, nullptr, settled_miss_out, shorts_out, twins_out); };   /* another thread has the folder watched now */
     if (known && r == READ) {
         tt::ScopedWrLock l(c.mu);
         auto it = c.map.find(key);
@@ -496,6 +507,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
         else if (matched) break;
     }
     closedir(d);
+    if (twins_out) *twins_out = twin || !cacheable;
     if (!matched && try_short) {
         shorts = ci_short_names(names);
         matched = find_short(shorts);
@@ -580,6 +592,17 @@ bool tt_resolve_comp_in_dir(const char *dir_path, const char *comp, size_t cl, c
 {
     if (!comp || !cl || cl > NAME_MAX) return false;
     return ci_lookup_dir(dir_path && *dir_path ? dir_path : ".", comp, cl, out, nullptr);
+}
+/* The one name of the folder dir_path (open as fd) that differs from comp at most in case, as it is on the disk: 1; there is none: 0; -1: only
+ * reading the folder tells. The kept list answers, where ci_all_events says why it misses nothing. */
+int tt_dir_spelling(const char *dir_path, int fd, const std::string &comp, char out[NAME_MAX + 1])
+{
+    struct stat st;
+    if (comp.empty() || comp.size() > NAME_MAX || strpbrk(comp.c_str(), ":~") || strchr(". ", comp.back()) || !ci_all_events(fd) || fstat(fd, &st) ||
+        !st.st_ctim.tv_sec /* the root of a FAT disk has no time stamps */) return -1;
+    bool none = false, twins = false;
+    const bool found = ci_lookup_dir(dir_path, comp.c_str(), comp.size(), out, &st, &none, nullptr, &twins);
+    return found ? (twins ? -1 : 1) : none ? 0 : -1;
 }
 
 static char *copy_path_sbo(const char *src, size_t len, char *sbo_buf, size_t sbo_cap)

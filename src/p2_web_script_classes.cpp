@@ -39,6 +39,7 @@
 #include "p2_web_ifaces.h"
 #include "fingerprint.h"
 #include "cab.h"
+#include "util/copy_over.h"
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include <unicode/uchar.h>
@@ -3146,7 +3147,7 @@ public:
         std::u16string dst;
         if (!safe_read_wstr(Destination, &dst, false) || dst.empty()) return E_INVALIDARG;
         std::u16string cur = snap_path();
-        auto cp = lookup_fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW");
+        auto cp = tt_copy_file_over;
         if (!cp || cur.empty()) return E_FAIL;
         return cp(reinterpret_cast<const WCHAR *>(cur.c_str()), reinterpret_cast<const WCHAR *>(dst.c_str()),
                   OverWriteFiles == VARIANT_FALSE ? TRUE : FALSE) ? S_OK : E_FAIL;
@@ -3481,7 +3482,7 @@ static HRESULT fso_copy_folder_tree(const std::u16string &src, const std::u16str
     if (depth == 0 && fso_is_same_or_subpath(src, dst)) return CTL_E_PERMISSIONDENIED_;
     auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
     auto cd  = lookup_fn<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
-    auto cp  = lookup_fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW");
+    auto cp  = tt_copy_file_over;
     if (!gfa || !cd || !cp) return E_FAIL;
     DWORD sa = gfa(reinterpret_cast<const WCHAR *>(src.c_str()));
     if (sa == ~0u || !(sa & 0x10u)) return CTL_E_PATHNOTFOUND_;
@@ -4342,7 +4343,7 @@ public:
             DWORD a = gfa(reinterpret_cast<const WCHAR *>(s.c_str()));
             if (a == ~0u || (a & 0x10u)) return CTL_E_FILENOTFOUND_;
         }
-        auto cp = lookup_fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW");
+        auto cp = tt_copy_file_over;
         if (!cp) return E_FAIL;
         if (!cp(reinterpret_cast<const WCHAR *>(s.c_str()), reinterpret_cast<const WCHAR *>(d.c_str()),
                 OverWriteFiles == VARIANT_FALSE ? TRUE : FALSE))

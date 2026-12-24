@@ -21,6 +21,7 @@
 #include "util/random.h"
 #include "util/str_conv.h"
 #include "util/wipe.h"
+#include "util/copy_over.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -1609,7 +1610,7 @@ static TransferError transfer_file(Transfer &t, FileData &f)
     HANDLE file = open_temp(t.job, f, local, &resume);
     if (file == INVALID_HANDLE_VALUE) return local_error();
     api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(file);
-    if (!api<BOOL (WINAPI *)(LPCWSTR, LPCWSTR, BOOL)>("kernel32", "CopyFileW")((LPCWSTR)src.c_str(), (LPCWSTR)f.tmp.c_str(), FALSE))
+    if (!tt_copy_file_over((LPCWSTR)src.c_str(), (LPCWSTR)f.tmp.c_str(), FALSE))
         return remote_error(last_error_hr());
     if (char *up = tt_win_to_unix(tt_u16_to_utf8(f.tmp).c_str())) {
         struct stat st;

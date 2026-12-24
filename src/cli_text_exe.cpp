@@ -3,6 +3,7 @@
  * Wired via src/builtin_programs.cpp; run through Windows APIs only (src/cli_internal.h).
  */
 #include "cli_internal.h"
+#include "util/copy_over.h"
 #include "util/find_end.h"
 #include "util/win_path.h"
 #include <algorithm>
@@ -236,7 +237,7 @@ static int xcopy_one_file(const ws &src, const ws &dst, const FindData &fd, cons
         }
         SetFileAttributesW_()(W(dst), dattr & ~0x01u);
     }
-    if (!CopyFileW_()(W(src), W(dst), FALSE)) {
+    if (!tt_copy_file_over(W(src), W(dst), FALSE)) {   /* (whether Windows' xcopy goes over a hidden file is not recorded: FAR-6) */
         out(u"Sharing violation or write error - " + dst + u"\n");
         return opt.cont_err ? 0 : 5;
     }

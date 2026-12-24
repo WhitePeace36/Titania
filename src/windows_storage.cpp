@@ -19,6 +19,7 @@
 #include "winrt.h"
 #include "shlwapi_int.h"
 #include "util/com_alloc.h"
+#include "util/copy_over.h"
 #include <atomic>
 #include <algorithm>
 #include <map>
@@ -1996,7 +1997,7 @@ struct StorageItemObj final : IStorageItem_ws {
                 *op = new (std::nothrow) CompletedWsAsyncAction(hr);
                 return *op ? S_OK : E_OUTOFMEMORY;
             }
-            auto cp = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL))tt_builtin_lookup("kernel32", "CopyFileW");
+            auto cp = tt_copy_file_over;
             if (cp && cp((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), option == 1 ? FALSE : TRUE)) {
                 struct { DWORD attrs; DWORD ctLo, ctHi; DWORD atLo, atHi; DWORD wtLo, wtHi; DWORD szHi, szLo; } fad = {};
                 auto gx = (BOOL (WINAPI *)(const WCHAR *, int, void *))tt_builtin_lookup("kernel32", "GetFileAttributesExW");
@@ -2026,7 +2027,7 @@ struct StorageItemObj final : IStorageItem_ws {
             std::u16string dst_path, src_path;
             if (!ws_extract_storage_item_path(dst, dst_path)) return E_INVALIDARG;
             { tt::ScopedLock lk(p->mu); src_path = p->path; }
-            auto cp = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL))tt_builtin_lookup("kernel32", "CopyFileW");
+            auto cp = tt_copy_file_over;
             HRESULT hr = (cp && cp((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), FALSE))
                 ? S_OK : hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 2);
             *op = new (std::nothrow) CompletedWsAsyncAction(hr);

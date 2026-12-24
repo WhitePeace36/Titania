@@ -34,6 +34,7 @@
 #include "util/win_path.h"
 #include "util/sized_read.h"
 #include "util/find_end.h"
+#include "util/copy_over.h"
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 extern uint64_t tt_version_disk_fixed(LPCWSTR file);   /* version.cpp */
@@ -1519,7 +1520,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         if (target_in_use(f.target)) {
             ustr tmp = staged_name(f.target);
             rb_file(tmp);
-            if (!k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(tmp), FALSE) ||
+            if (!tt_copy_file_over(wc(src), wc(tmp), FALSE) ||
                 !schedule_pending_rename(p, tmp, f.target))
                 return fail(p, u"Could not write the file " + tmp);
             p->log("File: %s in use, scheduled pending rename from %s", u8(f.target).c_str(), u8(tmp).c_str());
@@ -1527,7 +1528,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         }
         drop_staged(f.target);
         rb_file(f.target);
-        if (!k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(f.target), FALSE))
+        if (!tt_copy_file_over(wc(src), wc(f.target), FALSE))
             return fail(p, u"Could not write the file " + f.target);
         p->log("File: %s installed from %s", u8(f.target).c_str(), u8(src).c_str());
     }
@@ -1910,7 +1911,7 @@ static UINT act_duplicate_files(Package *p, bool remove)
         else schedule(p, [p, src, to, dest]() {
             make_dirs(dest);
             rb_file(to);
-            k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(to), FALSE);
+            tt_copy_file_over(wc(src), wc(to), FALSE);
             return (UINT)ERROR_SUCCESS;
         });
     }
@@ -2230,7 +2231,7 @@ static UINT act_assemblies(Package *p, bool remove)
                 p->log("Assembly %s: WinSxS target is outside C:\\", u8(key).c_str());
                 return (UINT)E_FUNCTION_FAILED;
             }
-            auto copy = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW");
+            auto copy = tt_copy_file_over;
             auto move = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW");
             if (!make_dirs(sxs + u"Manifests\\")) { p->log("Assembly %s: cannot create Manifests dir", u8(key).c_str()); return (UINT)E_FUNCTION_FAILED; }
             if (!file_exists(msrc)) return (UINT)ERROR_SUCCESS;   /* InstallFiles kept what is there (same version): published before */
@@ -4339,7 +4340,7 @@ static UINT act_move_files(Package *p)
         ddir = with_bs(ddir);
         bool do_move = (opts & 1) != 0;
         schedule(p, [p, sname, dname, sdir, ddir, do_move]() {
-            auto copy = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW");
+            auto copy = tt_copy_file_over;
             auto move = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW");
             auto transfer = [&](const ustr &from, const ustr &to) {
                 if (!under_drive_c(from) || !under_drive_c(to) || !file_exists(from) || dir_exists(from)) return;

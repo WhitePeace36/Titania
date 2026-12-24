@@ -24,7 +24,9 @@
 #include "util/com_identity.h"
 #include "util/random.h"
 #include "util/sa_copy.h"
+#include "util/dos_attrib.h"
 #include "util/sd_tail.h"
+#include "util/volume.h"
 #include "util/service_profile.h"
 #include "util/win_id.h"
 #include <initializer_list>
@@ -2183,14 +2185,10 @@ static bool in_prefix_drive(int fd)
 /* FILE_ATTRIBUTE_SPARSE_FILE (FSCTL_SET_SPARSE) lives in user.DOSATTRIB with the other stored attributes */
 DWORD tt_fd_dosattrib(int fd)
 {
-    char v[32];
-    ssize_t n = fgetxattr(fd, "user.DOSATTRIB", v, sizeof v - 1);
-    if (n <= 0) {   /* none stored: a file is ARCHIVE (attrs_from_stat; bug: FSCTL_SET_SPARSE dropped it) */
-        struct stat st;
-        return !fstat(fd, &st) && S_ISDIR(st.st_mode) ? 0 : 0x20;
-    }
-    v[n] = 0;
-    return (DWORD)strtoul(v, nullptr, 0);
+    tt_dos_attrib d;
+    if (tt_dos_attrib_get(fd, &d)) return d.attrs;
+    struct stat st;   /* none stored: a file is ARCHIVE (attrs_from_stat; bug: FSCTL_SET_SPARSE dropped it) */
+    return !fstat(fd, &st) && S_ISDIR(st.st_mode) ? 0 : 0x20;
 }
 /* FSCTL_QUERY_ALLOCATED_RANGES: a file that is not sparse is allocated throughout; a sparse one where it has data,
  * in NTFS' 64 KB allocation units. Clipped to the query and the file size. A private descriptor seeks for
@@ -2286,6 +2284,11 @@ bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULON
 {
     auto ret = [&](NTSTATUS st, ULONG n = 0) { *st_out = st; *info_out = n; return true; };
     DWORD eff_acc = handle_access ? handle_access : (f->type == TT_OBJ_FILE ? f->u.file.access : 0);
+    switch (c) {   /* what exFAT and FAT32 do not know (Win11 26100, run24 p51_sweep375 q1440.ops.*) */
+    case 0x900C4: case 0x940CF: case 0x980C8: case 0x9C040: case 0x9003C:   /* FSCTL_SET_SPARSE, _QUERY_ALLOCATED_RANGES, _SET_ZERO_DATA, _SET_, _GET_COMPRESSION */
+    case 0x90064: case 0x900EB: case 0x900C0:                               /* FSCTL_GET_NTFS_VOLUME_DATA, _READ_FILE_USN_DATA, _CREATE_OR_GET_OBJECT_ID */
+        if (f->type == TT_OBJ_FILE && f->u.file.fd >= 0 && tt_fat_name(f->u.file.fd)) return ret((NTSTATUS)0xC0000010 /* STATUS_INVALID_DEVICE_REQUEST */);
+    }
     if (f->type == TT_OBJ_FILE && !f->u.file.pipe && f->u.file.fd >= 0 && (c == 0x9C040 || c == 0x9003C)) {
         int fl = 0;
         bool have = ioctl(f->u.file.fd, FS_IOC_GETFLAGS, &fl) == 0;
@@ -2311,10 +2314,11 @@ bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULON
             return ret((NTSTATUS)0xC0000022);
         if (i && in && !tt_mem_readable(i, 1)) return ret((NTSTATUS)0xC0000005);
         bool set = !i || !in || *(const BYTE *)i;
-        DWORD a = tt_fd_dosattrib(f->u.file.fd), na = set ? a | 0x200 : a & ~0x200u;
-        char v[16];
-        int vn = snprintf(v, sizeof v, "0x%x", (unsigned)na);
-        if (na != a && fsetxattr(f->u.file.fd, "user.DOSATTRIB", v, (size_t)vn, 0) && errno != ENOTSUP)
+        tt_dos_attrib d{ tt_fd_dosattrib(f->u.file.fd) };
+        const DWORD a = d.attrs, na = set ? a | 0x200 : a & ~0x200u;
+        tt_dos_attrib_get(f->u.file.fd, &d);   /* (the creation time stays) */
+        d.attrs = na;
+        if (na != a && tt_dos_attrib_set(f->u.file.fd, d) && errno != ENOTSUP)
             return ret((NTSTATUS)(0xC0070000u | tt_errno_to_win(errno)));
         return ret(0, 0);
     }
