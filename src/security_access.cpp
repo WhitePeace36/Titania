@@ -612,20 +612,13 @@ static WINAPI BOOL tt_CreateRestrictedToken(HANDLE h, DWORD flags, DWORD ndis, v
     if ((ndis && !dis) || (ndel && !del) || (nres && !res)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     token *n = token_copy(src.t, src->kind);
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { n };
-    if (flags || ndis || ndel || nres) n->filtered = true;   /* (sweep168, refused.token.restricted.no_SID: nothing done, no restrictions) */
-    if (flags & 8 /* WRITE_RESTRICTED */) n->write_restricted |= !n->nrestrict;   /* a token that is restricted for everything stays so: a sandbox must not give itself more to read */
-    else if (nres) n->write_restricted = false;   /* these SIDs count for reading too */
-    for (const sid_buf &b : res_sids) {   /* bug: more than 8 failed with ERROR_INVALID_PARAMETER */
-        if (!sid_valid(b.b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        n->restrict_sids.push_back(b); n->nrestrict++;
-    }
+    if ((flags & ~2u /* SANDBOX_INERT: sweep434 */) || ndis || ndel || nres) n->filtered = true;   /* (sweep168, refused.token.restricted.no_SID: nothing done, no restrictions) */
+    for (const sid_buf &b : res_sids) if (!sid_valid(b.b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!token_restrict(n, flags, res_sids)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* SidsToDisable: those of the user and its groups become deny-only (unknown SIDs are ignored) */
-    group_def g[MAX_GROUPS]; int ng = token_base_groups(n, g);
-    sid_buf usr = token_user_sid(n);
     for (const sid_buf &b : dis_sids) {
         if (!sid_valid(b.b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (sid_eq(b.b, usr.b)) n->deny_only |= 0x80000000u;
-        for (int k = 0; k < ng; k++) if (sid_eq(b.b, g[k].sid.b) && !(g[k].attrs & 0x60 /* integrity label */)) n->deny_only |= 1u << k;
+        token_deny_sid(n, b.b);
     }
     /* PrivilegesToDelete, or all but SeChangeNotifyPrivilege (DISABLE_MAX_PRIVILEGE) */
     auto drop = [&](DWORD luid) { int k = priv_index(n, luid); if (k >= 0) { memmove(&n->p[k], &n->p[k + 1], sizeof n->p[0] * (n->nprivs - k - 1)); n->nprivs--; } };
@@ -786,7 +779,7 @@ BOOL logon_user_u16(const std::u16string &user_in, bool has_dom, const std::u16s
         }
     } else {
         t = token_copy(process_token(), kind);
-        if (t) t->src_advapi = true;
+        if (t) { t->src_advapi = true; token_of_user(t); }
     }
     if (!t) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -962,8 +955,15 @@ bool token_unblob(token *t, const uint8_t *buf, uint32_t size)
     delete t->dacl; t->dacl = (b.flags & TB_DACL) ? new std::vector<BYTE>(p, p + b.dacl_len) : nullptr;
     return true;
 }
-/* a token that differs from the default one a child would get: restricted or relabelled */
-bool token_restricted(token *t) { tt::ScopedLock l(t->lock); return t->filtered || t->il >= 0; }
+/* a token that differs from the default one a child would get: restricted, relabelled, missing removed privileges,
+ * or a session-0 service that disabled SeDebugPrivilege (TKS-3) */
+bool token_restricted(token *t)
+{
+    tt::ScopedLock l(t->lock);
+    int k = tt_session0 ? priv_index(t, 20 /* SeDebugPrivilege */) : -1;
+    bool s0_dbg_off = tt_session0 && (k < 0 || !(t->p[k].attrs & 2u /* SE_PRIVILEGE_ENABLED */));
+    return t->filtered || t->il >= 0 || (t->elevated && t->nprivs < ADMIN_PRIVS) || s0_dbg_off;
+}
 } // namespace
 
 int tt_token_export_fd(void *tok_ptr, uint32_t *size_out, tt_object *obj = nullptr);
@@ -978,7 +978,8 @@ uint32_t tt_spawn_token_blob(uint8_t *buf, uint32_t cap)
     if (spawn_token) return token_blob(spawn_token, buf, cap);
     if (tt_spawn_elevate || tt_spawn_deelevate) return 0;   /* runas, Explorer: the default token of that elevation */
     token *t = spawn_parent ? spawn_parent : process_token();
-    return token_restricted(t) ? token_blob(t, buf, cap) : 0;
+    /* a user's program as the parent of a service's child: its token, not LocalSystem's */
+    return token_restricted(t) || (spawn_parent && tt_session0) ? token_blob(t, buf, cap) : 0;
 }
 /* the elevation of a child that gets no blob */
 bool tt_spawn_elevated(void) { return tt_spawn_elevate || (!tt_spawn_deelevate && (spawn_parent ? spawn_parent->elevated : tt_elevated)); }
@@ -2069,6 +2070,7 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
         return (NTSTATUS_S)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     token *n = token_copy(process_token(), token_type == 1 ? KIND_PRIMARY : imp_kind(level));
     if (!n) return (NTSTATUS_S)0xC000009A;
+    token_of_user(n);   /* TKS-2: NtCreateToken gives SeDebugPrivilege no more than golden */
     n->group = pg_sid;
     if (default_dacl) {
         if (!tt_probe_read_range(default_dacl, sizeof(void *), &pst)) { token_unref(n); return (NTSTATUS_S)pst; }

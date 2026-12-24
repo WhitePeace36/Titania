@@ -258,7 +258,9 @@ static void kept(void)
     HANDLE all = restricted(5, own), more;
     RegCreateKeyExW(HKEY_CURRENT_USER, KEY L"2", 0, NULL, 0, KEY_READ, with(L"D:P(A;;KA;;;BA)"), &k, NULL);
     RegCloseKey(k);
-    CHECK(CreateRestrictedToken(all, WRITE_RESTRICTED, 0, NULL, 0, NULL, 0, NULL, &more), "CreateRestrictedToken of a restricted token %lu", GetLastError());
+    /* (sweep306 q1440.tokens.CreateRestrictedToken.restricted_Everyone_then_write_restricted_without_SIDs: no token, 87; with its SID there is one) */
+    CHECK(!CreateRestrictedToken(all, WRITE_RESTRICTED, 0, NULL, 0, NULL, 0, NULL, &more) && GetLastError() == ERROR_INVALID_PARAMETER, "WRITE_RESTRICTED without SIDs of a restricted token: %lu", GetLastError());
+    CHECK(CreateRestrictedToken(all, WRITE_RESTRICTED, 0, NULL, 0, NULL, 1, &(SID_AND_ATTRIBUTES){ everyone, 0 }, &more), "CreateRestrictedToken of a restricted token %lu", GetLastError());
     impersonate(more); LONG e = RegOpenKeyExW(HKEY_CURRENT_USER, KEY L"2", 0, KEY_READ, &k); RevertToSelf();
     CHECK(e == 5, "a restricted token with WRITE_RESTRICTED reads: %ld", e);
     CloseHandle(more); CloseHandle(all); CloseHandle(own);

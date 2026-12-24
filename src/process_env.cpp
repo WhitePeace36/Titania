@@ -2553,6 +2553,8 @@ static void prefix_live_session0(void);
 void tt_session0_enter(void)
 {
     tt_session0 = true;
+    extern void tt_token_refresh_elevation(void);
+    if (!tt_spawn_info || !(tt_spawn_info->flags & TT_SPAWN_HAS_TOKEN) || !tt_spawn_info->token_size) tt_token_refresh_elevation();   /* (a token from the creator stays) */
     prefix_live_session0();
     if (tt_peb) { ULONG id = 0; memcpy(tt_peb + PEB_SessionId, &id, sizeof id); }
 #if !TT_64

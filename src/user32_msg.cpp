@@ -1,5 +1,6 @@
 /* user32_msg.cpp: SendMessage, PostMessage, timers, PeekMessage/GetMessage, MsgWaitForMultipleObjects, DispatchMessage (split from user32.cpp) */
 #include "user32_internal.h"
+#include "proclist.h"
 #include "util/rwlock.h"
 #include "util/k32_alloc.h"
 #include "util/take_msg.h"
@@ -249,10 +250,16 @@ static WINAPI BOOL tt_EndTask(HWND h, BOOL shutdown, BOOL force)
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    auto open = (HANDLE (WINAPI *)(DWORD, BOOL, DWORD))tt_builtin_lookup("kernel32", "OpenProcess");
     auto terminate = (BOOL (WINAPI *)(HANDLE, UINT))tt_builtin_lookup("kernel32", "TerminateProcess");
     auto close = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
-    HANDLE p = open(1 /* PROCESS_TERMINATE */, FALSE, tt_win_id(pid));
+    /* TKS-4: keep main's answer (integrity check + tt_spawn_open without cross-process DACL refusal until recorded) */
+    extern bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max, DWORD explicit_rights);
+    extern HANDLE tt_spawn_open(DWORD pid);
+    if (tt_process_scope((DWORD)pid) == TT_SCOPE_PREFIX) {
+        DWORD rights = 0x0001u /* PROCESS_TERMINATE */ | TT_PROCESS_ACCESS_TRACKED;
+        if (!tt_open_process_mic(pid, &rights, false, 0)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    }
+    HANDLE p = tt_spawn_open((DWORD)pid);
     if (!p) return FALSE;
     /* asked again with the process open: the id may have been reused since the window's owner was read */
     BOOL ok = tt_xwin_owner(h, NULL) != pid || terminate(p, 1);

@@ -323,11 +323,14 @@ bool sd_copy(sd_snap &out, const SD_ *sd, NTSTATUS *st = nullptr, bool *bad_acl 
 stored_t stored_sd(int fd, const char *upath);
 token *thread_token(tt_thread *t)   /* + a reference, or NULL */;
 token *token_copy(token *src, DWORD kind);
+void token_of_user(token *t);
 std::vector<BYTE> token_default_dacl(token *t);
 int token_groups(const token *t, group_def *out);
 int token_groups(group_def *out);
 HANDLE token_handle(token *t, DWORD access);
 bool token_has_sid(const token *t, const void *sid, bool deny);
+void token_deny_sid(token *t, const void *sid);
+bool token_restrict(token *t, ULONG flags, const std::vector<sid_buf> &sids);
 DWORD token_il(const token *t);
 sid_buf token_integrity(const token *t);
 token *token_new(DWORD kind);

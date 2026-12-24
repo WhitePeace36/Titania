@@ -58,6 +58,11 @@ asking process reads the rows out of the other's memory (`/proc/<pid>/mem`, `rem
 locked, so a stopped or hung process is listed too. Not listed: the handles of System and of host processes, which Titania
 does not have, and those of a process Linux does not let us read (Yama `ptrace_scope` 2 and 3).
 
+**The security descriptors of processes and threads** lie behind the same page (`tt_proclist_sd_get`, `tt_proclist_sd_put`), so
+`OpenProcess`, `OpenThread`, `NtGetNextProcess` and `NtGetNextThread` of every process respect them and nobody is asked. A flag in the
+page says whether there is one; without it, or with an older runtime, nothing is read. Whoever may set one writes it there. An enabled `SeDebugPrivilege` opens
+whatever the descriptor says (with `OWNER_RIGHTS` stripping `WRITE_DAC`/`WRITE_OWNER` per Win11 26100); services (LocalSystem) have it on from the start, the user/client tokens they make (`token_of_user`) do not. The runtime's own handles (`tt_spawn_open`) are not checked.
+
 Limit: processes of one prefix see each other only with the same `XDG_RUNTIME_DIR` and in the same pid namespace. Two
 programs of a prefix in two containers with a private runtime directory each, or one started without the variable
 (ssh, cron), are strangers: no process to one another (`ERROR_INVALID_PARAMETER`), no COM objects or pipes in common. A

@@ -3067,6 +3067,7 @@ static void *win_main_thread(void *p)
     t->resume_futex = 1;
     t->counted = true;   /* the 1 live_threads starts with */
     main_thread = t;
+    { extern void tt_spawn_main_thread_sd(void); tt_spawn_main_thread_sd(); }   /* before others can open it */
     __atomic_store_n(&main_registered, 1, __ATOMIC_RELEASE);
     tt_futex_wake(&main_registered, INT32_MAX);
     process_params_fill();   /* before the parent learns our PEB (tt_load_exe publishes it): ProcessParameters complete then */

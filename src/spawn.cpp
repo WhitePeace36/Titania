@@ -354,6 +354,25 @@ tt_exit_ref exit_code_at(const tt_object *o)
     }
     return e;
 }
+/* the process and the thread (0: the process itself) that o, one of another process, stands for, with its page; false: it has none */
+struct sd_place { tt_exit_ref page; DWORD pid, tid; uint64_t start; };
+bool sd_place_of(tt_object *o, sd_place *w)
+{
+    const bool thread = o->type == TT_OBJ_THREAD;
+    const tt_object *p = thread ? o->u.thread.proc : o->type == TT_OBJ_PROCESS ? o : nullptr;
+    if (!p || p->u.process.host) return false;
+    {
+        tt::ScopedLock lk(proc_times_lock);
+        auto it = proc_times_map.find(p);
+        if (it == proc_times_map.end() || !it->second.start) return false;
+        w->start = it->second.start;
+        w->page = it->second.exit;
+    }
+    if (!w->page && !(w->page = exit_code_at(p))) return false;
+    w->pid = (DWORD)p->u.process.pid;
+    w->tid = thread ? tt_rthread_tid(o) : 0;
+    return w->tid || !thread;
+}
 void exit_code_keep(const tt_object *o, tt_exit_ref e)
 {
     tt::ScopedLock lk(proc_times_lock);
@@ -1225,12 +1244,6 @@ void tt_spawn_child_init(void)
     if ((tt_spawn_info->flags & TT_SPAWN_HAS_TOKEN) && tt_spawn_info->token_size &&
         (uint64_t)tt_spawn_info->token_off + tt_spawn_info->token_size <= tt_spawn_info->size)
         tt_token_adopt((const uint8_t *)m + tt_spawn_info->token_off, tt_spawn_info->token_size, false);
-    if ((tt_spawn_info->flags & TT_SPAWN_HAS_SDS) && spawn_info_mapped >= sizeof(tt_spawn_shared) &&
-        tt_spawn_info->proc_sd_size >= 20 &&
-        (uint64_t)tt_spawn_info->proc_sd_off + tt_spawn_info->proc_sd_size <= std::min<uint64_t>(tt_spawn_info->size, spawn_info_mapped)) {
-        extern void tt_self_proc_sd_adopt(const BYTE *data, size_t len);
-        tt_self_proc_sd_adopt((const BYTE *)m + tt_spawn_info->proc_sd_off, tt_spawn_info->proc_sd_size);
-    }
     if (tt_spawn_info->flags & TT_SPAWN_CTRL_C_OFF) tt_ctrl_c_set_ignored(true);
     if (tt_spawn_info->flags & TT_SPAWN_SESSION0) tt_session0_enter();
     need_crt_fds = tt_spawn_info->size >= sizeof(tt_spawn_shared) && tt_spawn_info->reserved2_size;
@@ -1316,20 +1329,35 @@ void tt_spawn_publish_tid_early(DWORD tid)
     tt_spawn_shared *sh = (tt_spawn_shared *)mmap(NULL, sizeof *sh, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (sh == MAP_FAILED) return;
     if (sh->magic == SPAWN_MAGIC && (sh->flags & TT_SPAWN_MAIN_THREAD)) {
+        if ((sh->flags & TT_SPAWN_HAS_SDS) && sh->proc_sd_size >= 20 && sh->proc_sd_size <= TT_SD_MAX) {   /* its descriptor counts before anybody can open it */
+            extern void tt_self_proc_sd_adopt(const BYTE *data, size_t len);
+            std::vector<BYTE> sd(sh->proc_sd_size);
+            if (tt_pread_all(fd, sd.data(), sd.size(), sh->proc_sd_off)) tt_self_proc_sd_adopt(sd.data(), sd.size());
+        }
+        if ((sh->flags & TT_SPAWN_HAS_SDS) && sh->thr_sd_size >= 20 && sh->thr_sd_size <= TT_SD_MAX) {   /* publish main thread SD before waking CREATE_SUSPENDED parent */
+            std::vector<BYTE> sd(sh->thr_sd_size);
+            if (tt_pread_all(fd, sd.data(), sd.size(), sh->thr_sd_off)) {
+                tt_proclist_thread_add(tid);
+                tt_proclist_sd_put(nullptr, 0, 0, tid, sd);
+            }
+        }
         __atomic_store_n(&sh->main_tid, (uint32_t)tid, __ATOMIC_RELEASE);
         futex(&sh->main_tid, FUTEX_WAKE, INT32_MAX);
     }
     munmap(sh, sizeof *sh);
 }
-void tt_spawn_main_started(DWORD tid, void *teb)
+void tt_spawn_main_thread_sd(void)
 {
     if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_HAS_SDS) && spawn_info_mapped >= sizeof(tt_spawn_shared) &&
         tt_spawn_info->thr_sd_size >= 20 &&
         (uint64_t)tt_spawn_info->thr_sd_off + tt_spawn_info->thr_sd_size <= std::min<uint64_t>(tt_spawn_info->size, spawn_info_mapped) &&
         tt_thread_has_teb() && tt_current()) {
-        extern void tt_self_thr_sd_adopt(uint64_t serial, const BYTE *data, size_t len);
-        tt_self_thr_sd_adopt(tt_current()->serial, (const BYTE *)tt_spawn_info + tt_spawn_info->thr_sd_off, tt_spawn_info->thr_sd_size);
+        extern void tt_self_thr_sd_adopt(const BYTE *data, size_t len);
+        tt_self_thr_sd_adopt((const BYTE *)tt_spawn_info + tt_spawn_info->thr_sd_off, tt_spawn_info->thr_sd_size);
     }
+}
+void tt_spawn_main_started(DWORD tid, void *teb)
+{
     if (!main_shared()) return;
     if (tt_spawn_times *ts = spawn_times(tt_spawn_info)) __atomic_store_n(&ts->main_created, tt_current()->create_time, __ATOMIC_RELEASE);
     tt_spawn_info->main_teb = (uint64_t)(uintptr_t)teb;
@@ -3868,6 +3896,9 @@ static WINAPI BOOL tt_GetExitCodeProcess(HANDLE h, DWORD *code)
     memcpy(code, &st, sizeof st);
     return TRUE;
 }
+/* the descriptor of another process or its thread (proclist.h tt_proclist_sd_get, _put) */
+bool tt_process_sd_get(tt_object *o, std::vector<BYTE> *out) { sd_place w; return sd_place_of(o, &w) && tt_proclist_sd_get(w.page, w.pid, w.start, w.tid, out); }
+bool tt_process_sd_put(tt_object *o, const std::vector<BYTE> &sd) { sd_place w; return !sd_place_of(o, &w) || !tt_proclist_sd_put(w.page, w.pid, w.start, w.tid, sd); }
 /* the process object stands for this process (not for an ended one whose pid we have now) */
 bool tt_process_is_self(const tt_object *o) { return o->u.process.pid == (pid_t)tt_self_pid() && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE); }
 /* the exit code is published before the kill, so the monitor reports it; false: not a process handle, or the process has
@@ -3978,22 +4009,22 @@ uint64_t tt_spawn_peb(HANDLE h, DWORD pid)
 /* OpenProcess: a handle to the process pid when a program can see it (proclist.h). The pidfd comes first: as long as it
  * says its process runs, the pid is that process's, and what is looked up by the pid is true of it (bug: a pid that was
  * reused in between gave a handle to a host process). */
-static HANDLE open_handle(tt_object *o, DWORD access, bool max)
+static HANDLE open_handle(tt_object *o, DWORD access, bool max, bool check)
 {
     if (o->u.process.host) {
         if (max) access = TT_HOST_PROCESS_RIGHTS | TT_PROCESS_ACCESS_TRACKED;
         else if (!access || (access & ~(TT_HOST_PROCESS_RIGHTS | TT_PROCESS_ACCESS_TRACKED))) { tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000022); return NULL; }
-    } else {
-        extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+    } else if (check) {
+        extern DWORD tt_object_open_check(tt_object *o, DWORD desired, DWORD *granted_out);
         DWORD raw_req = max ? 0x02000000u : (access & TT_PROCESS_ACCESS_TRACKED) ? (access & 0x011FFFFFu) : (access ? (access & 0x011FFFFFu) : 0x001FFFFFu);
         if (access & 0x01000000u) raw_req |= 0x01000000u;
         DWORD granted_sd = 0;
-        if (DWORD se = tt_object_access_check(o, raw_req, false, &granted_sd)) {
+        if (DWORD se = tt_object_open_check(o, raw_req, &granted_sd)) {
             tt_object_release(o);
             tt_set_last_nt_error(se == 1314 ? (NTSTATUS)0xC0000061 : (NTSTATUS)0xC0000022);
             return NULL;
         }
-        if (max && granted_sd) {
+        if (max) {
             DWORD cap = (access & TT_PROCESS_ACCESS_TRACKED) ? (access & 0x001FFFFFu) : 0x001FFFFFu;
             DWORD eff_g = granted_sd & cap;
             if (!eff_g && !(raw_req & 0x01000000u)) {
@@ -4003,6 +4034,9 @@ static HANDLE open_handle(tt_object *o, DWORD access, bool max)
             }
             access = (eff_g == 0x001FFFFFu && !(raw_req & 0x01000000u))
                    ? 0u : (eff_g | (raw_req & 0x01000000u) | TT_PROCESS_ACCESS_TRACKED);
+        } else if ((granted_sd & 0x001FFFFFu) != (raw_req & 0x001FFFFFu)) {
+            /* SeDebugPrivilege + OWNER_RIGHTS: handle opens with WRITE_DAC/WRITE_OWNER stripped (RUN30 sweep474) */
+            access = (granted_sd & 0x001FFFFFu) | (raw_req & 0x01000000u) | TT_PROCESS_ACCESS_TRACKED;
         }
     }
     HANDLE h = tt_handle_alloc_access(o, access);
@@ -4022,17 +4056,17 @@ HANDLE tt_spawn_open_self_dup(DWORD access)
     if (!h) { tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000017); }
     return h;
 }
-HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max)
+static HANDLE open_pid(DWORD pid, DWORD access, bool max, bool check)
 {
     if (pid == tt_self_pid()) {   /* a real handle to ourselves (never signalled while we run; inheritable) */
         tt_object *o = tt_object_new(TT_OBJ_PROCESS);
         if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* STATUS_NO_MEMORY */
         o->u.process.pid = getpid(); o->u.process.ppid = (pid_t)tt_parent_pid(); o->u.process.pidfd = pidfd_open(getpid()); o->u.process.status = STILL_ACTIVE_;
         o->u.process.wow64 = TT_64 ? 1 : 2;
-        return open_handle(o, access, max);
+        return open_handle(o, access, max, check);
     }
     if (!pid || (int32_t)pid < 0) { tt_set_last_nt_error((NTSTATUS)0xC000000B /* STATUS_INVALID_CID */); return NULL; }
-    if (tt_object *o = find_process(pid, false)) return open_handle(o, access, max);
+    if (tt_object *o = find_process(pid, false)) return open_handle(o, access, max, check);
     int fd = pidfd_open((pid_t)pid), err = fd < 0 ? errno : 0;
     if (err == ENOMEM || err == EMFILE || err == ENFILE) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }
     tt_scope scope = TT_SCOPE_NONE;
@@ -4047,7 +4081,7 @@ HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max)
     }
     if (!scope) {
         if (fd >= 0) close(fd);
-        if (tt_object *o = find_process(pid, true)) return open_handle(o, access, max);   /* it has ended, its object is still there */
+        if (tt_object *o = find_process(pid, true)) return open_handle(o, access, max, check);   /* it has ended, its object is still there */
         /* System, a kernel process: non-privileged opens fail with STATUS_ACCESS_DENIED */
         tt_set_last_nt_error((pid_t)pid == TT_SYSTEM_ID ? (NTSTATUS)0xC0000022 : (NTSTATUS)0xC000000B /* STATUS_INVALID_CID */);
         return NULL;
@@ -4061,9 +4095,11 @@ HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max)
     if (!pi.image.empty()) o->u.process.image = strdup(pi.image.c_str());
     process_object_list(o);
     monitor_add(o);
-    return open_handle(o, access, max);
+    return open_handle(o, access, max, check);
 }
-HANDLE tt_spawn_open(DWORD pid) { return tt_spawn_open_access(pid, 0); }
+HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max) { return open_pid(pid, access, max, true); }
+/* for the runtime's own use (a thread's process, a debugger's handles, as Windows' kernel opens them): its descriptor is not asked */
+HANDLE tt_spawn_open(DWORD pid) { return open_pid(pid, 0, false, false); }
 
 /* ================================================================== job objects */
 

@@ -12,6 +12,7 @@
  * (tt_proc_page), so a snapshot of all processes reads neither /proc nor asks anybody; and its exit code (util/exit_code.h).
  */
 #include "proclist.h"
+#include "util/sd_tail.h"
 #include "handle_table.h"
 #include "util/clock_sync.h"
 #include "util/exit_code.h"
@@ -78,7 +79,7 @@ struct tt_proc_page {
     /* who has a handle to a thread sleeps on it: it changes when a thread has ended. Bit 0: somebody sleeps; bit 1: this process tells
      * of its threads. An older Titania's does not, its page reads as 0 here (bug: a wait for its thread did not return) */
     uint32_t watch;
-    uint32_t sds;     /* free: the branch w1440-fix-tokens-2 takes it; 0, as in an older page: none */
+    uint32_t sds;     /* SDS_*: a descriptor lies behind the page (0: an older runtime's, or none) */
     const uint32_t *end() const { uint32_t n = __atomic_load_n(&top, __ATOMIC_ACQUIRE); return tids + (n < 4092 ? n : 4092); }   /* (another process writes it) */
     uint32_t handles() const { uint32_t n = 0; for (const tt_open_handles &o : open) n += __atomic_load_n(&o.n, __ATOMIC_RELAXED); return n; }
 };
@@ -89,6 +90,12 @@ static_assert(offsetof(tt_proc_page, nended) == 21112 && offsetof(tt_proc_page, 
 static const uint32_t PAGE_MAGIC = 0x32545054;   /* "TPT2" */
 static tt_proc_page first_page;                  /* until the process has registered */
 static tt_proc_page *own_page = &first_page;     /* (atomic) */
+
+/* Behind the page: the descriptor of the process, then one place for each of tids[], each as util/sd_tail.h has it. The file
+ * has holes: only what is written takes memory. Most processes have none: one look at `sds` says so */
+constexpr uint32_t SDS_PROCESS = 1, SDS_THREADS = 2;
+constexpr off_t SDS_OFF = 24576, SDS_STEP = 0x41000;
+static_assert((size_t)SDS_OFF >= sizeof(tt_proc_page) && (size_t)SDS_STEP >= sizeof(tt_sd_tail_at) + 2 * TT_SD_MAX);
 
 static void page_add(tt_proc_page *p, uint32_t tid)
 {
@@ -113,10 +120,31 @@ static void page_told(tt_proc_page *p)
     if (!(w & 1u)) return;
     syscall(SYS_futex, &p->watch, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
 }
-static tt_proc_page *page_of(const tt_exit_ref &exit) { return (tt_proc_page *)((char *)exit.get() - offsetof(tt_proc_page, exit)); }
+static tt_proc_page *page_of(const tt_exit_ref &exit) { return exit ? (tt_proc_page *)((char *)exit.get() - offsetof(tt_proc_page, exit)) : __atomic_load_n(&own_page, __ATOMIC_ACQUIRE); }
+static off_t sd_at(const tt_proc_page *p, uint32_t tid)
+{
+    if (!tid) return SDS_OFF;
+    for (const uint32_t *t = p->tids, *end = p->end(); t < end; t++) if (__atomic_load_n(t, __ATOMIC_ACQUIRE) == tid) return SDS_OFF + (t - p->tids + 1) * SDS_STEP;
+    return 0;
+}
+static int page_file(DWORD pid, uint64_t start)
+{
+    if (!start) { static const uint64_t own = tt_proc_start(getpid()); pid = (DWORD)getpid(); start = own; }
+    std::string d = proc_dir();
+    if (d.empty() || !start) { errno = ENOENT; return -1; }
+    return open((d + "/" + entry_name(pid, tt_pidns_id(), start) + ".t").c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+}
+static __attribute__((noinline, cold)) void sd_clear(DWORD tid) { tt_proclist_sd_put(nullptr, 0, 0, tid, {}); }
 /* a Windows thread of ours starts; is on its way out (no list shows it any more); has ended: its handles are signalled, here and in
  * other processes. No lock, no allocation: an ending thread may be a stopped one */
-void tt_proclist_thread_add(DWORD tid) { if (tid) page_add(__atomic_load_n(&own_page, __ATOMIC_ACQUIRE), tid); }
+void tt_proclist_thread_add(DWORD tid)
+{
+    if (!tid) return;
+    tt_proc_page *p = __atomic_load_n(&own_page, __ATOMIC_ACQUIRE);
+    if (page_has(p, tid)) return;   /* already added early (e.g. main thread SD before parent wakes) */
+    page_add(p, tid);
+    if (__builtin_expect(__atomic_load_n(&p->sds, __ATOMIC_RELAXED) & SDS_THREADS, 0)) sd_clear(tid);   /* clear stale SD of prior thread in this slot */
+}
 void tt_proclist_thread_remove(DWORD tid)
 {
     if (!tid) return;
@@ -148,6 +176,35 @@ bool tt_proclist_ended_thread(const tt_exit_ref &exit, DWORD tid, DWORD *code)
         if ((uint32_t)e == tid) { *code = (DWORD)(e >> 32); return true; }
     }
     return false;
+}
+bool tt_proclist_sd_get(const tt_exit_ref &page, DWORD pid, uint64_t start, DWORD tid, std::vector<uint8_t> *out)
+{
+    const tt_proc_page *p = page_of(page);
+    if (!(__atomic_load_n(&p->sds, __ATOMIC_ACQUIRE) & (tid ? SDS_THREADS : SDS_PROCESS))) return false;
+    const off_t at = sd_at(p, tid);
+    if (!at) return false;
+    const int fd = page_file(pid, page ? start : 0);
+    if (fd < 0) {
+        if (errno == ENOENT) return false;   /* it has ended */
+        out->assign(TT_SD_NOBODY.sd, TT_SD_NOBODY.sd + TT_SD_NOBODY.n);   /* (as tt_sd_tail_get: there is one that cannot be read) */
+        return true;
+    }
+    const bool r = tt_sd_tail_get(fd, at, out);
+    close(fd);
+    return r;
+}
+int tt_proclist_sd_put(const tt_exit_ref &page, DWORD pid, uint64_t start, DWORD tid, const std::vector<uint8_t> &sd)
+{
+    tt_proc_page *p = page_of(page);
+    if (p == &first_page) return 0;
+    const off_t at = sd_at(p, tid);
+    if (!at) return 0;
+    const int fd = page_file(pid, page ? start : 0);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    const bool ok = tt_sd_tail_put(fd, at, sd);
+    close(fd);
+    if (ok && !sd.empty()) __atomic_fetch_or(&p->sds, tid ? SDS_THREADS : SDS_PROCESS, __ATOMIC_RELEASE);
+    return ok ? 0 : -1;
 }
 extern bool tt_test_hooks;   /* loader_builtin.cpp: TITANIA_TEST_HOOKS=1 */
 /* the handles of this process, for others; once it has those it inherited (bug: for them it had none in its first moments) */
@@ -442,9 +499,10 @@ pthread_mutex_t members_lock = PTHREAD_MUTEX_INITIALIZER;
 
 page_ref map_page(DWORD pid, uint64_t start)
 {
-    int fd = open((proc_dir() + "/" + entry_name(pid, tt_pidns_id(), start) + ".t").c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    int fd = page_file(pid, start);
     struct stat st;
-    void *m = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= (off_t)offsetof(tt_proc_page, ended) && tt_fd_fill(fd, (size_t)st.st_size)
+    void *m = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= (off_t)offsetof(tt_proc_page, ended) &&
+              tt_fd_fill(fd, (size_t)std::min<off_t>(st.st_size, (off_t)sizeof(tt_proc_page)))
               ? mmap(NULL, sizeof(tt_proc_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;   /* (written: the exit code) */
     if (fd >= 0) close(fd);
     if (m == MAP_FAILED) return nullptr;

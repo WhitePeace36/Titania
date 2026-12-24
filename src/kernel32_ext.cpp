@@ -2040,6 +2040,7 @@ DWORD tt_thread_rights(DWORD a)
     if (a & 0x20000000) r |= 0x121800;   /* GENERIC_EXECUTE: SYNCHRONIZE, QUERY_LIMITED_INFORMATION, RESUME */
     if (r & 0x40) r |= 0x800;
     if (r & 0x20) r |= 0x400;
+    if (r & 0x2) r |= 0x1000;   /* THREAD_SUSPEND_RESUME implies THREAD_RESUME (RUN30 sweep474: 2 -> ok(1002)) */
     return r | TT_PROCESS_ACCESS_TRACKED;
 }
 /* OpenThread: a new handle to an existing thread (of this process, or of another Titania process: with the rights asked
@@ -2047,7 +2048,8 @@ DWORD tt_thread_rights(DWORD a)
 static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
 {
     extern tt_object *tt_thread_object_by_id(DWORD tid);   /* process.cpp: running threads, and ended ones whose object still exists */
-    extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+    extern DWORD tt_object_open_check(tt_object *o, DWORD desired, DWORD *granted_out);
+    extern DWORD tt_rthread_open_check(HANDLE h, DWORD desired, DWORD *rights);
     extern bool tt_open_thread_mic(pid_t pid, DWORD *rights, bool max);
     extern bool tt_privilege_enabled(DWORD luid);
     tid = tt_linux_id(tid);
@@ -2076,6 +2078,11 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
                                                                                  : (NTSTATUS)0xC000000B /* STATUS_INVALID_CID */);
             return NULL;
         }
+        if (DWORD e = tt_rthread_open_check(h, access, &rights)) {   /* bug: its descriptor was not asked */
+            tt_handle_close(h);
+            tt_set_last_nt_error(e == 1314 ? (NTSTATUS)0xC0000061 : (NTSTATUS)0xC0000022);
+            return NULL;
+        }
         if (inherit) tt_handle_set_flags(h, 1, 1);
         if (access & 0x01000000u) rights = (rights ? rights : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
         tt_handle_set_access(h, rights);
@@ -2083,7 +2090,7 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
     }
     if (!access) { tt_object_release(obj); tt_set_last_nt_error((NTSTATUS)0xC0000022); return NULL; }
     DWORD granted_sd = 0;
-    if (DWORD se = tt_object_access_check(obj, access, false, &granted_sd)) {
+    if (DWORD se = tt_object_open_check(obj, access, &granted_sd)) {
         tt_object_release(obj);
         tt_set_last_nt_error(se == 1314 ? (NTSTATUS)0xC0000061 : (NTSTATUS)0xC0000022);
         return NULL;
@@ -2091,6 +2098,11 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
     DWORD rights = (access & 0x02000000u) && granted_sd
         ? (granted_sd == 0x001FFFFFu ? 0 : (granted_sd | TT_PROCESS_ACCESS_TRACKED))
         : tt_thread_rights(access);
+    if (!(access & 0x02000000u)) {
+        DWORD cur = rights ? (rights & 0x001FFFFFu) : 0x001FFFFFu;
+        DWORD stripped = cur & 0x000C0000u & ~granted_sd;
+        if (stripped) rights = (cur & ~stripped) | TT_PROCESS_ACCESS_TRACKED;
+    }
     if (access & 0x01000000u) rights = (rights ? rights : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
     HANDLE h = tt_handle_alloc_access(obj, rights);
     if (!h) { tt_object_release(obj); tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* the handle table is full (bug: the reference leaked) */

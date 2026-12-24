@@ -2796,8 +2796,10 @@ static WINAPI BOOL tt_CreateProcessInternalW(HANDLE user_token, const WCHAR *app
                                              DWORD flags, void *env, const WCHAR *cur_dir,
                                              void *si, void *pi, HANDLE *new_token)
 {
-    (void)user_token;
     if (new_token && tt_probe_write(new_token, sizeof(*new_token))) *new_token = nullptr;
+    if (user_token)   /* bug: ignored, and the child had all rights of its creator */
+        return TT_BUILTIN_FN("advapi32", CreateProcessAsUserW, BOOL, HANDLE, const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *)
+            (user_token, app, cmdline, proc_attr, thread_attr, inherit, flags, env, cur_dir, si, pi);
     static void *s_cpw;
     auto pCPW = k32_fn<BOOL (WINAPI *)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *)>(&s_cpw, "CreateProcessW");
     return pCPW ? pCPW(app, cmdline, proc_attr, thread_attr, inherit, flags, env, cur_dir, si, pi) : FALSE;
@@ -2808,8 +2810,10 @@ static WINAPI BOOL tt_CreateProcessInternalA(HANDLE user_token, const char *app,
                                              DWORD flags, void *env, const char *cur_dir,
                                              void *si, void *pi, HANDLE *new_token)
 {
-    (void)user_token;
     if (new_token && tt_probe_write(new_token, sizeof(*new_token))) *new_token = nullptr;
+    if (user_token)
+        return TT_BUILTIN_FN("advapi32", CreateProcessAsUserA, BOOL, HANDLE, const char *, char *, void *, void *, BOOL, DWORD, void *, const char *, void *, void *)
+            (user_token, app, cmdline, proc_attr, thread_attr, inherit, flags, env, cur_dir, si, pi);
     static void *s_cpa;
     auto pCPA = k32_fn<BOOL (WINAPI *)(const char *, char *, void *, void *, BOOL, DWORD, void *, const char *, void *, void *)>(&s_cpa, "CreateProcessA");
     return pCPA ? pCPA(app, cmdline, proc_attr, thread_attr, inherit, flags, env, cur_dir, si, pi) : FALSE;
