@@ -25,6 +25,7 @@
 #include <vector>
 
 void tt_mutex_give_back(tt_object *o, bool abandoned);   /* sync.cpp: the owner releases it once; abandoned: WAIT_ABANDONED for the next */
+void tt_event_set_own(tt_object *o);   /* sync.cpp: its waiter comes, also when it is suspended */
 void *tt_ntdll_tpp_worker_thread(void);   /* loader.cpp: ntdll!TppWorkerThread in-image thunk */
 void *tt_ntdll_tpp_waiter_thread(void);   /* loader.cpp: ntdll!TppWaiterpThread in-image thunk */
 void tt_token_thread_exit(tt_thread *t);   /* security.cpp: takes its impersonation token off */
@@ -1066,7 +1067,6 @@ typedef DWORD (WINAPI *WaitOne_fn)(HANDLE, DWORD);
 /* off its waiter's list (wq_lock held). -> the waiter, when its wait may still take a signal of the object: for waiter_fence_locked */
 waiter *waiter_remove_locked(wait_state *w)
 {
-    static Handle_fn se = k32<Handle_fn>("SetEvent");
     waiter *t = w->wt;
     if (!t) return nullptr;
     bool takes = w->handle && w->kind != GB_NONE && t->waiting && w->id <= t->snap && tp_in_waiter != t &&
@@ -1076,8 +1076,9 @@ waiter *waiter_remove_locked(wait_state *w)
     w->handle = nullptr; w->wt = nullptr;
     /* asleep, all its objects queued: the wake event ends the wait at once, on this thread (then it is reset again) */
     bool asleep = takes && __atomic_load_n(&t->thread->wake_sleeping, __ATOMIC_SEQ_CST);
-    se(t->wake);
-    if (asleep) if (tt::Ref o = tt::handle(t->wake, TT_OBJ_EVENT)) if (!__atomic_load_n(&tt_evs(o.get())->signaled, __ATOMIC_ACQUIRE)) t->waiting = takes = false;   /* (for the next cancel, too; bug: it hung while the thread was suspended) */
+    tt::Ref o = tt::handle(t->wake, TT_OBJ_EVENT);
+    if (o) tt_event_set_own(o.get());   /* (SetEvent would pass over a suspended waiter) */
+    if (asleep && o) if (!__atomic_load_n(&tt_evs(o.get())->signaled, __ATOMIC_ACQUIRE)) t->waiting = takes = false;   /* (for the next cancel, too; bug: it hung while the thread was suspended) */
     return takes ? t : nullptr;
 }
 /* Until t has left the wait it was in and given back what that took (bug: a wait on its way to sleep took the signal of an

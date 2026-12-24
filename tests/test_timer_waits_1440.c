@@ -185,13 +185,30 @@ static void test_orders(void)
         } else { CHECK(WaitForSingleObject(t, LONG_MS) == WAIT_OBJECT_0, "%s", what); Sleep(12); CHECK(WaitForSingleObject(t, 0) == WAIT_OBJECT_0, "%s: stays", what); }
         CancelWaitableTimer(t); WaitForSingleObject(t, 0);
 
-        /* the waiter is suspended while the timer comes, which is then set again: its wait ended at that time */
+        /* the waiter is suspended while the timer comes, which is then set again: a suspended thread does not take a synchronization timer
+         * (q1440.susp.synchronization_timer.alone.the_main_thread_polls: suspended=waits, resumed=waits, signal again: resumed=0) and waits for
+         * the new time. (Bug: its wait had ended.) A manual-reset one ended its wait at that time (not recorded) */
         set(t, 30, 0); a = W(); th = start(&a); SuspendThread(th); { CONTEXT c = { .ContextFlags = CONTEXT_CONTROL }; GetThreadContext(th, &c); }
-        Sleep(40); set(t, 3600000, 0); ResumeThread(th); ended(th, &a, 0, what);
-        /* suspended for several ticks: the first ends its wait, the next one is for whoever asks */
+        Sleep(40); set(t, 3600000, 0); ResumeThread(th);
+        if (!manual) { CHECK(WaitForSingleObject(th, 20) == WAIT_TIMEOUT, "%s: suspended, it took the timer", what); set(t, 1, 0); }
+        ended(th, &a, 0, what);
+        /* suspended for several ticks: they are one signal, for whoever asks first (the same row: poll=0, resumed=waits) */
         set(t, 20, 20); a = W(); th = start(&a); SuspendThread(th); { CONTEXT c = { .ContextFlags = CONTEXT_CONTROL }; GetThreadContext(th, &c); }
         Sleep(70); CHECK(WaitForSingleObject(t, 0) == WAIT_OBJECT_0, "%s: a second tick", what);
-        CancelWaitableTimer(t); ResumeThread(th); ended(th, &a, 0, what); WaitForSingleObject(t, 0);
+        CancelWaitableTimer(t); if (!manual) WaitForSingleObject(t, 0);   /* (a tick after the poll) */
+        ResumeThread(th);
+        if (!manual) { CHECK(WaitForSingleObject(th, 20) == WAIT_TIMEOUT, "%s: suspended, it took a tick", what); set(t, 1, 0); }
+        ended(th, &a, 0, what); WaitForSingleObject(t, 0);
+        /* nobody else asks: the one signal is for the resumed thread, the next one comes at the next tick */
+        if (!manual) for (double ms = 30, first;; ms *= 2) {
+            first = now_ms(); set(t, ms, (LONG)ms); a = W(); th = start(&a); SuspendThread(th); { CONTEXT c = { .ContextFlags = CONTEXT_CONTROL }; GetThreadContext(th, &c); }
+            Sleep((DWORD)(2 * ms + 2)); ResumeThread(th); ended(th, &a, 0, what);
+            DWORD twice = WaitForSingleObject(t, 0);
+            bool in_time = now_ms() - first < 3 * ms;
+            if (in_time) CHECK(twice == WAIT_TIMEOUT, "%s: ticks of a suspended wait were two signals", what);
+            CancelWaitableTimer(t); WaitForSingleObject(t, 0);
+            if (in_time) break;   /* (a busy computer: the third tick was there) */
+        }
         /* suspended: others go on */
         set(t, 30, 0); a = W(); th = start(&a); SuspendThread(th); { CONTEXT c = { .ContextFlags = CONTEXT_CONTROL }; GetThreadContext(th, &c); }
         b = W(); th2 = start(&b); if (!manual) { Sleep(35); set(t, 1, 0); } ended(th2, &b, 0, what); ResumeThread(th); ended(th, &a, 0, what);
