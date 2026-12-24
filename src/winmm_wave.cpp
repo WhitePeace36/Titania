@@ -562,7 +562,7 @@ void renew(wave_out *w)
         tt::ScopedLock l(w->lock);
         w->lost = false;
         std::swap(c, w->client);
-        std::swap(v, w->simple);
+        if (!lost) std::swap(v, w->simple);   /* lost: the old one still sets the volume, its session outlives the stream */
         void *old = w->render;
         w->render = (IAudioRenderClient_ *)r;
         r = old;

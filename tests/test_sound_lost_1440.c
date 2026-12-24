@@ -17,6 +17,7 @@
 #include <mfidl.h>
 #include <mferror.h>
 #include <mmdeviceapi.h>
+#include <audiopolicy.h>
 #include <stdio.h>
 
 static int g_fail;
@@ -156,6 +157,24 @@ static void out_runs(HWAVEOUT h, int ms, const char *what, const char *when)
     in_real_time((p - p0) / 48.0, t - t0, what, when);
     in_real_time((g_done - d0) * 50.0, t - t0, "headers,", when);
 }
+/* of the program's session on the default device, in percent */
+static int session_volume(void)
+{
+    IMMDeviceEnumerator *en = NULL;
+    IMMDevice *dev = NULL;
+    IAudioSessionManager *sm = NULL;
+    ISimpleAudioVolume *v = NULL;
+    float f = -1;
+    CHECK(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en) == S_OK &&
+          IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eMultimedia, &dev) == S_OK &&
+          IMMDevice_Activate(dev, &IID_IAudioSessionManager, CLSCTX_ALL, NULL, (void **)&sm) == S_OK &&
+          IAudioSessionManager_GetSimpleAudioVolume(sm, NULL, FALSE, &v) == S_OK && ISimpleAudioVolume_GetMasterVolume(v, &f) == S_OK, "session volume");
+    if (v) ISimpleAudioVolume_Release(v);
+    if (sm) IAudioSessionManager_Release(sm);
+    if (dev) IMMDevice_Release(dev);
+    if (en) IMMDeviceEnumerator_Release(en);
+    return (int)(f * 100 + 0.5f);
+}
 static void part_waveout(void)
 {
     static WAVEHDR hdr[HDRS];
@@ -172,6 +191,7 @@ static void part_waveout(void)
             CHECK(!waveOutPrepareHeader(h, &hdr[i], sizeof *hdr) && !waveOutWrite(h, &hdr[i], sizeof *hdr), "%s: write", what);
         }
         out_runs(h, 250, what, "on the device");
+        if (chosen) CHECK(!waveOutSetVolume(h, 0x80008000) && session_volume() == 50, "half the volume: %d %%", session_volume());
         event(chosen ? UNPLUG : LOSE_ALL);
         if (chosen) {
             out_runs(h, 300, what, "after the unplug");
@@ -179,11 +199,12 @@ static void part_waveout(void)
             DWORD p = out_pos(h);
             Sleep(60);
             CHECK(out_pos(h) == p, "%s: the position goes on in a pause (%lu, %lu)", what, p, out_pos(h));
-            CHECK(!waveOutRestart(h), "restart");
+            CHECK(!waveOutRestart(h) && !waveOutSetVolume(h, 0xFFFFFFFF), "restart, full volume");
             event(PLUG);
         }
         out_runs(h, 300, what, "while the device comes back");
         sound_is_back(1, what);
+        if (chosen) CHECK(session_volume() == 100, "%s: full volume set without the device: %d %%", what, session_volume());
         CHECK(g_done < HDRS, "%s: every header is back already", what);
         CHECK(!waveOutReset(h) && g_done == HDRS && out_pos(h) < 4800, "%s: reset, %ld of %d headers, position %lu", what, g_done, HDRS, out_pos(h));
         for (int i = 0; i < HDRS; i++) CHECK(!waveOutUnprepareHeader(h, &hdr[i], sizeof *hdr), "%s: unprepare %d", what, i);
