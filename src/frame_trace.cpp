@@ -92,6 +92,11 @@ struct chain {
 };
 struct alignas(64) call_count { uint32_t n; };   /* (a cache line each) */
 call_count call_counts[TT_CALLS];
+/* Per-thread cache-line-isolated exception counters (avoid 75k/s lock xadd contention while staying exact on read). */
+struct alignas(64) exc_bucket { uint32_t owner; uint32_t n; };
+exc_bucket exc_buckets[64];
+__thread uint32_t *exc_counter;
+__thread bool raiser_reg;
 pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 chain chains[CHAINS];
 __thread uint32_t my_tid;
@@ -148,6 +153,13 @@ uint64_t median(const uint32_t (&v)[USUAL], unsigned frames)
     std::nth_element(sorted, sorted + n / 2, sorted + n);
     return sorted[n / 2];
 }
+uint32_t read_call_count(int i)
+{
+    uint32_t k = __atomic_load_n(&call_counts[i].n, __ATOMIC_RELAXED);
+    if (i == TT_CALL_EXCEPTION)
+        for (const exc_bucket &b : exc_buckets) k += __atomic_load_n(&b.n, __ATOMIC_RELAXED);
+    return k;
+}
 /* "; calls: 3 VirtualFree, ...": what the program called since `before`, which is brought up to date */
 void put_calls(char *out, size_t size, uint32_t (&before)[TT_CALLS])
 {
@@ -156,7 +168,7 @@ void put_calls(char *out, size_t size, uint32_t (&before)[TT_CALLS])
     size_t n = 0;
     out[0] = 0;
     for (int i = 0; i < TT_CALLS && n + 40 < size; i++) {
-        uint32_t k = __atomic_load_n(&call_counts[i].n, __ATOMIC_RELAXED);
+        uint32_t k = read_call_count(i);
         if (k != before[i]) { n += (size_t)snprintf(out + n, size - n, "%s%u %s", sep, k - before[i], calls[i]); sep = ", "; }
         before[i] = k;
     }
@@ -226,7 +238,7 @@ chain &claim(uint64_t key, const char *api, bool d3d, HWND hwnd, uint64_t t)
     }
     memset(best, 0, sizeof *best);
     best->key = key; best->api = api; best->d3d = d3d; best->hwnd = hwnd; best->start = best->last = best->usual_at = t;
-    for (int i = 0; i < TT_CALLS; i++) best->calls[i] = best->frame_calls[i] = __atomic_load_n(&call_counts[i].n, __ATOMIC_RELAXED);
+    for (int i = 0; i < TT_CALLS; i++) best->calls[i] = best->frame_calls[i] = read_call_count(i);
     return *best;
 }
 chain *find(uint64_t key) { for (chain &c : chains) if (c.key == key && c.last) return &c; return nullptr; }
@@ -1063,7 +1075,7 @@ bool presented(uint64_t key, uint64_t from, uint64_t t, const void *vk)
         c.tenths[step < STEPS ? step : STEPS - 1]++;
         if (len > c.longest) c.longest = len;
         memset(c.frame, 0, sizeof c.frame);
-        for (int i = 0; i < TT_CALLS; i++) c.frame_calls[i] = __atomic_load_n(&call_counts[i].n, __ATOMIC_RELAXED);
+        for (int i = 0; i < TT_CALLS; i++) c.frame_calls[i] = read_call_count(i);
         c.last = t;
         if (t - c.start >= PERIOD) put_summary(c.summary, sizeof c.summary, c, t);
     }
@@ -1292,16 +1304,55 @@ template <size_t N> void *swapped(const swap (&swaps)[N], const char *name, void
     for (const swap &s : swaps) if (!strcmp(s.name, name)) { __atomic_store_n(s.plain, fn, __ATOMIC_RELEASE); return s.timed; }
     return fn;
 }
+__attribute__((noinline, cold)) void frame_count_exception_slow(void)
+{
+    const uint32_t id = tid();
+    if (!raiser_reg) {
+        raiser &x = raisers[id % SLOTS];
+        __atomic_store_n(&x.depth, &tt_exc_bt.n, __ATOMIC_RELAXED);
+        __atomic_store_n(&x.tid, id, __ATOMIC_RELEASE);
+        raiser_reg = true;
+        for (exc_bucket &b : exc_buckets) {
+            uint32_t z = 0;
+            if (__atomic_compare_exchange_n(&b.owner, &z, id, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                exc_counter = &b.n;
+                __atomic_store_n(&b.n, 1u, __ATOMIC_RELAXED);
+                return;
+            }
+        }
+    }
+    __atomic_fetch_add(&call_counts[TT_CALL_EXCEPTION].n, 1, __ATOMIC_RELAXED);
+}
 }
 
-__attribute__((noinline, cold)) void tt_frame_count(tt_frame_call what)
+__attribute__((noinline)) void tt_frame_count(tt_frame_call what)
 {
+    if (what == TT_CALL_EXCEPTION) {
+        if (__builtin_expect(exc_counter != nullptr, 1)) {
+            __atomic_store_n(exc_counter, *exc_counter + 1u, __ATOMIC_RELAXED);
+            return;
+        }
+        frame_count_exception_slow();
+        return;
+    }
     __atomic_fetch_add(&call_counts[what].n, 1, __ATOMIC_RELAXED);
-    if (what != TT_CALL_EXCEPTION) return;
-    raiser &x = raisers[tid() % SLOTS];
-    if (__atomic_load_n(&x.tid, __ATOMIC_RELAXED) == tid()) return;
-    __atomic_store_n(&x.depth, &tt_exc_bt.n, __ATOMIC_RELAXED);
-    __atomic_store_n(&x.tid, tid(), __ATOMIC_RELEASE);
+}
+void tt_frame_thread_exit(void)
+{
+    uint32_t *p = exc_counter;
+    exc_counter = nullptr;
+    raiser_reg = false;
+    if (!p) return;
+    exc_bucket *b = (exc_bucket *)((char *)p - offsetof(exc_bucket, n));
+    {
+        tt::ScopedLock l(mu);
+        uint32_t v = b->n;
+        if (v) {
+            __atomic_fetch_add(&call_counts[TT_CALL_EXCEPTION].n, v, __ATOMIC_RELAXED);
+            __atomic_store_n(&b->n, 0u, __ATOMIC_RELAXED);
+        }
+    }
+    __atomic_store_n(&b->owner, 0u, __ATOMIC_RELEASE);
 }
 __attribute__((noinline, cold)) void tt_frame_zero_sleep(void)
 {

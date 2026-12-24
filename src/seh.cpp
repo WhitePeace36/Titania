@@ -1540,7 +1540,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3, 
 /* ymmh: the YMM upper halves to load (tt_xstate_ymm_in), NULL: they stay as they are */
 /* Restore from an already-validated, 16-byte-aligned private local CONTEXT (`sc`), avoiding a second
  * 1,232-byte memcpy on NtContinue while keeping `orig_ctx` for longjmp writeback and LdrInitializeThunk checks. */
-static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc, CONTEXT *orig_ctx, EXCEPTION_RECORD *rec, bool step_at_rip, const uint8_t *ymmh, const CONTEXT *live = nullptr, bool live_gp = false, const uint8_t *xs512 = nullptr, uint64_t xs512_rfbm = 0)
+static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc, CONTEXT *orig_ctx, EXCEPTION_RECORD *rec, bool step_at_rip, const uint8_t *ymmh, const CONTEXT *live = nullptr, bool live_gp = false, const uint8_t *xs512 = nullptr, uint64_t xs512_rfbm = 0, uint64_t xs512_bv = 0)
 {
     CONTEXT &safe_ctx = *sc;
     CONTEXT *ctx = orig_ctx;
@@ -1570,29 +1570,31 @@ static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc, CONTEXT
         }
     }
     tt_seh_frames_left((uintptr_t)safe_ctx.Rsp);   /* before a consolidated unwind's catch block runs */
-    {
+    if (__builtin_expect(ddepth > 0 || tt_exc_bt.n > 0 || tt_ldr_init_host != nullptr, 0)) {
         /* The dispatcher contexts of the frames this leaves are gone. A handler may resume from inside an unwind
          * (the .NET Framework's personality routine runs the catch and restores the context itself, RtlUnwindEx
          * never returns): bug, their entries stayed, the stack filled up after 64 managed exceptions and later
          * walks went on into dead contexts ("target frame not found"). */
         uint8_t *teb = tt_teb();
         uintptr_t lo = tt_low_in_room(tt_stack_low(teb)), hi = *(uintptr_t *)(teb + TEB_StackBase), sp = (uintptr_t)safe_ctx.Rsp;
-        uintptr_t slo = 0, shi = 0, nlo = 0, nhi = 0;
-        bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
-        bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
-        if (has_sys && sp >= slo && sp <= shi) {
-            while (ddepth > 0 && (uintptr_t)dstack_ctx(ddepth - 1) >= slo && (uintptr_t)dstack_ctx(ddepth - 1) < sp) ddepth--;
-        } else if (has_ntb && sp >= nlo && sp <= nhi) {
-            while (ddepth > 0 && (uintptr_t)dstack_ctx(ddepth - 1) >= nlo && (uintptr_t)dstack_ctx(ddepth - 1) < sp) ddepth--;
-        } else if (lo && hi && sp > lo && sp <= hi) {
-            while (ddepth > 0) {
-                uintptr_t dc = (uintptr_t)dstack_ctx(ddepth - 1);
-                if ((dc >= lo && dc < sp) || (has_sys && dc >= slo && dc <= shi) ||
-                    (has_ntb && dc >= nlo && dc < tt_ntb_stack_cur)) ddepth--;
-                else break;
+        if (__builtin_expect(ddepth > 0, 0)) {
+            uintptr_t slo = 0, shi = 0, nlo = 0, nhi = 0;
+            bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
+            bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
+            if (has_sys && sp >= slo && sp <= shi) {
+                while (ddepth > 0 && (uintptr_t)dstack_ctx(ddepth - 1) >= slo && (uintptr_t)dstack_ctx(ddepth - 1) < sp) ddepth--;
+            } else if (has_ntb && sp >= nlo && sp <= nhi) {
+                while (ddepth > 0 && (uintptr_t)dstack_ctx(ddepth - 1) >= nlo && (uintptr_t)dstack_ctx(ddepth - 1) < sp) ddepth--;
+            } else if (lo && hi && sp > lo && sp <= hi) {
+                while (ddepth > 0) {
+                    uintptr_t dc = (uintptr_t)dstack_ctx(ddepth - 1);
+                    if ((dc >= lo && dc < sp) || (has_sys && dc >= slo && dc <= shi) ||
+                        (has_ntb && dc >= nlo && dc < tt_ntb_stack_cur)) ddepth--;
+                    else break;
+                }
             }
         }
-        tt_exc_bt_trim(sp, lo, hi);
+        if (__builtin_expect(tt_exc_bt.n > 0, 0)) tt_exc_bt_trim(sp, lo, hi);
         if (__builtin_expect(tt_ldr_init_host != nullptr, 0))
             tt_instr_ldr_restore_check(ctx, sp, (uintptr_t)__builtin_frame_address(0), lo, hi);
     }
@@ -1622,24 +1624,25 @@ static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc, CONTEXT
     sanitize_fp_state(&safe_ctx, live);
     /* the trap or resume flag (a debugger's single step, a hardware breakpoint's way on): iretq, which loads them with
      * the flags so that the trap comes after the first instruction there (a popf would trap one instruction early) */
-    if ((safe_ctx.ContextFlags & (CONTEXT_AMD64 | 0x10u)) == (CONTEXT_AMD64 | 0x10u)) tt_dr_restore(&safe_ctx);   /* debug registers the handler (or a debugger) changed in the context */
+    if ((safe_ctx.ContextFlags & (CONTEXT_AMD64 | 0x10u)) == (CONTEXT_AMD64 | 0x10u) && tt_dr_need_restore(&safe_ctx)) tt_dr_restore(&safe_ctx);   /* debug registers the handler (or a debugger) changed in the context */
     if (__builtin_expect(tt_fs_stored, 0) && (safe_ctx.EFlags & 0x10000) && tt_fs_resume(nullptr, (uintptr_t)safe_ctx.Rip)) safe_ctx.EFlags &= ~0x10000u;
     tt_syscall_pc_set((uintptr_t)safe_ctx.Rip);
     for (;;) {
     pe_look();
     /* last before the asm, no host code after it: its fxrstor sets the lower halves and keeps these */
-    if (__builtin_expect(xs512 && xs512_rfbm, 0)) tt_xstate_load_avx512(xs512, xs512_rfbm);
+    if (__builtin_expect(xs512_rfbm != 0, 0)) tt_xstate_load_avx512(xs512, xs512_rfbm, xs512_bv);
+    else if (ymmh == TT_YMMH_ZERO) tt_ymmh_zero();
     else if (ymmh) tt_ymmh_load(ymmh);
     /* M-1: always restore via iretq on the current stack so 0 bytes below safe_ctx.Rsp are ever written
      * (and TF/RF single-step/HW-breakpoint semantics work uniformly for every NtContinue/RtlRestoreContext). */
     tt_restore_context_iret(&safe_ctx, step_at_rip && (safe_ctx.EFlags & 0x100));
     }
 }
-static void __attribute__((noreturn)) restore_context(CONTEXT *ctx, EXCEPTION_RECORD *rec, bool step_at_rip, const uint8_t *ymmh, const CONTEXT *live = nullptr, bool live_gp = false, const uint8_t *xs512 = nullptr, uint64_t xs512_rfbm = 0)
+static void __attribute__((noreturn)) restore_context(CONTEXT *ctx, EXCEPTION_RECORD *rec, bool step_at_rip, const uint8_t *ymmh, const CONTEXT *live = nullptr, bool live_gp = false, const uint8_t *xs512 = nullptr, uint64_t xs512_rfbm = 0, uint64_t xs512_bv = 0)
 {
     alignas(16) CONTEXT safe_ctx;
     memcpy(&safe_ctx, ctx, sizeof safe_ctx);
-    restore_context_local(&safe_ctx, ctx, rec, step_at_rip, ymmh, live, live_gp, xs512, xs512_rfbm);
+    restore_context_local(&safe_ctx, ctx, rec, step_at_rip, ymmh, live, live_gp, xs512, xs512_rfbm, xs512_bv);
 }
 extern "C" uintptr_t tt_pe_take(CONTEXT *c, uint8_t *ymmh, bool *ymm);   /* process_suspend.cpp */
 static bool on_this_stack(uintptr_t a);
@@ -1658,13 +1661,13 @@ extern "C" WINAPI __attribute__((noinline, cold)) void tt_pe_look(void)
     set.ContextFlags = CONTEXT_FULL;   /* (the debug registers are the thread's already) */
     restore_context(&set, NULL, false, ymm ? ymmh : NULL);
 }
-static __attribute__((noinline, cold, noreturn)) void rtl_restore_avx512(CONTEXT *ctx, EXCEPTION_RECORD *rec, const CONTEXT *live)
+static __attribute__((noinline, noreturn)) void rtl_restore_avx512(CONTEXT *ctx, EXCEPTION_RECORD *rec, const CONTEXT *live)
 {
     alignas(64) uint8_t xs512[2688];
-    uint64_t live_rfbm = tt_xstate_save_live_avx512(xs512);
+    uint64_t bv = 0;
     NTSTATUS st = 0;
-    uint64_t rfbm = tt_xstate_read_avx512(ctx, xs512, live_rfbm, &st);
-    restore_context(ctx, rec, false, nullptr, live, false, xs512, rfbm);
+    uint64_t rfbm = tt_xstate_prepare_avx512(ctx, xs512, &bv, &st);
+    restore_context(ctx, rec, false, nullptr, live, false, xs512, rfbm, bv);
 }
 /* a CONTEXT_XSTATE context's YMM/ZMM/opmask state (the XSTATE behind its CONTEXT_EX) goes back with it;
  * when XSTATE does not cover AVX/AVX-512 (or is invalid), restore the caller's live vector state captured before any glibc vzeroupper. */
@@ -1815,6 +1818,9 @@ static void unwind_locks_drop(uintptr_t sp)
 extern "C" void tt_unix_call_unwind(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t));   /* unixlib.cpp */
 extern "C" void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp);                     /* unixlib.cpp */
 extern "C" void tt_unix_call_unpause(uintptr_t slot[3]);                                 /* unixlib.cpp */
+extern "C" __attribute__((visibility("hidden"))) __thread int tt_unix_call_depth;        /* unixlib.cpp */
+extern "C" __attribute__((visibility("hidden"))) __thread size_t tt_unix_call_n;         /* unixlib.cpp */
+extern void tt_frame_thread_exit(void);                                                  /* frame_trace.cpp */
 /* Pop tt_ntb_bridge host frames left by unwinding to sp FIRST so tt_ntb_stack_cur reflects the exact
  * floor of still-live host frames for frame_left() in unwind_calls_left (before __finally) and tt_seh_frames_left. */
 extern "C" void tt_fiber_reclaim_parked(tt_thread *t);
@@ -1839,9 +1845,9 @@ static void tt_ntb_frames_left(uintptr_t sp)
 }
 static void unwind_calls_left(uintptr_t sp)
 {
-    tt_ntb_frames_left(sp);
-    unwind_locks_drop(sp);
-    tt_unix_call_unwind(sp, frame_left);
+    if (__builtin_expect(tt_ntb_host_rec != nullptr, 0)) tt_ntb_frames_left(sp);
+    if (__builtin_expect(tt_unwind_locks.n != 0 || tt_undos.top != tt_undos.e, 0)) unwind_locks_drop(sp);
+    if (__builtin_expect(tt_unix_call_n != 0, 0)) tt_unix_call_unwind(sp, frame_left);
     tt_thread *t = tt_current();
     if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, sp);   /* Winsock calls */
     if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
@@ -1899,20 +1905,21 @@ static void asan_unpoison_left_stack(uintptr_t sp)
 }
 extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
-    asan_unpoison_left_stack(sp);
-    tt_ntb_frames_left(sp);
-    unwind_locks_drop(sp);
-    tt_unix_call_unwind(sp, frame_left);
-    tt_crt_o_unwind(sp, frame_left);
-    if (tt_heap_noser && frame_left(tt_heap_noser, sp)) tt_heap_noser = 0;
+    if (__builtin_expect(__asan_unpoison_memory_region != nullptr, 0)) asan_unpoison_left_stack(sp);
+    if (__builtin_expect(tt_ntb_host_rec != nullptr, 0)) tt_ntb_frames_left(sp);
+    if (__builtin_expect(tt_unwind_locks.n != 0 || tt_undos.top != tt_undos.e, 0)) unwind_locks_drop(sp);
+    if (__builtin_expect(tt_unix_call_n != 0, 0)) tt_unix_call_unwind(sp, frame_left);
+    if (__builtin_expect(tt_crt_o.frame != 0, 0)) tt_crt_o_unwind(sp, frame_left);
+    if (__builtin_expect(tt_heap_noser != 0, 0) && frame_left(tt_heap_noser, sp)) tt_heap_noser = 0;
     uintptr_t f = top_filter_frame;
-    if (f && frame_left(f, sp)) { top_filter_frame = 0; top_filter_fn = nullptr; top_filter_depth = 0; top_filter_unhandled = false; }
+    if (__builtin_expect(f != 0, 0) && frame_left(f, sp)) { top_filter_frame = 0; top_filter_fn = nullptr; top_filter_depth = 0; top_filter_unhandled = false; }
     /* guards whose frames the jump leaves (the program unwound or longjmp'ed out of a guarded call) */
-    while (guards.n && frame_left(guards.e[guards.n - 1].sp, sp)) guards.n--;
-    veh_calls.unwind(sp);
-    if (nt_continue_apc_ctx && frame_left((uintptr_t)nt_continue_apc_ctx, sp)) nt_continue_apc_ctx = NULL;
-    if (tt_special_run && frame_left(tt_special_run, sp)) tt_special_run = 0;
-    tt_syscall_stack_unwind(sp);
+    if (__builtin_expect(guards.n != 0, 0))
+        while (guards.n && frame_left(guards.e[guards.n - 1].sp, sp)) guards.n--;
+    if (__builtin_expect(veh_calls.n != 0, 0)) veh_calls.unwind(sp);
+    if (__builtin_expect(nt_continue_apc_ctx != NULL, 0) && frame_left((uintptr_t)nt_continue_apc_ctx, sp)) nt_continue_apc_ctx = NULL;
+    if (__builtin_expect(tt_special_run != 0, 0) && frame_left(tt_special_run, sp)) tt_special_run = 0;
+    if (__builtin_expect(tt_sys_stack_lo != 0 && tt_sys_stack_cur != tt_sys_stack_top, 0)) tt_syscall_stack_unwind(sp);
     tt_thread *t = tt_current();
     if (__builtin_expect(t->special_apcs != NULL, 0)) __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);   /* (it would have run at the end of the wait that is left) */
     if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
@@ -1922,6 +1929,7 @@ void tt_seh_thread_exit(void)
     veh_thread_exit_common();
     dstack_s.drop_heap();
     ddepth = 0;
+    if (__builtin_expect(tt_frame_trace, 0)) tt_frame_thread_exit();
 }
 static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **handled_fn_out = nullptr)
 {
@@ -1939,11 +1947,12 @@ static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec,
     veh_tramp_t tramp = (veh_tramp_t)tt_ntdll_veh_call_thunk();
     return call_veh_common(head, rec, ctx, handled_fn_out, [&](veh_fn fn, EXCEPTION_POINTERS *ep) -> LONG {
         uintptr_t ucall_slot[3];
-        tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot);
+        bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0, 0);
+        if (__builtin_expect(ucall_paused, 0)) tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot);
         LONG rr = (tramp && kued_ret_slot)
             ? tt_veh_enter((const void *)fn, ep, kued_ret_slot, (const void *)tramp)
             : tt_veh_enter(ep, NULL, 0, (const void *)fn);
-        tt_unix_call_unpause(ucall_slot);
+        if (__builtin_expect(ucall_paused, 0)) tt_unix_call_unpause(ucall_slot);
         return rr;
     });
 }
@@ -1983,7 +1992,7 @@ static void __attribute__((noreturn)) continue_execution(CONTEXT *ctx, EXCEPTION
 static inline bool retriable_continue(CONTEXT *c, bool retriable, DWORD64 orig_rip, DWORD64 orig_rsp)
 {
     if (!retriable || c->Rip != orig_rip || c->Rsp != orig_rsp) return false;
-    if ((c->ContextFlags & (CONTEXT_AMD64 | 0x10u)) == (CONTEXT_AMD64 | 0x10u)) tt_dr_restore(c);
+    if ((c->ContextFlags & (CONTEXT_AMD64 | 0x10u)) == (CONTEXT_AMD64 | 0x10u) && tt_dr_need_restore(c)) tt_dr_restore(c);
     return true;
 }
 /* a host address for the logs: its object's name and the offset in it, NULL: not host code (no dladdr: lock-free) */
@@ -2798,7 +2807,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
 static void capture_debug_context(CONTEXT *ctx)
 {
     ctx->DebugControl = 0;
-    if (tt_thread_has_teb()) tt_dr_get(tt_current(), ctx);
+    if (__builtin_expect(__atomic_load_n(&tt_dr_ever_set, __ATOMIC_ACQUIRE) != 0, 0) && tt_thread_has_teb()) tt_dr_get(tt_current(), ctx);
     else {
         ctx->Dr0 = ctx->Dr1 = ctx->Dr2 = ctx->Dr3 = ctx->Dr6 = ctx->Dr7 = 0;
         ctx->LastBranchToRip = ctx->LastBranchFromRip =
@@ -3375,7 +3384,7 @@ static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c)
     const greg_t *g = uc->uc_mcontext.gregs;
     memset(c, 0, sizeof *c);
     c->ContextFlags = CONTEXT_FULL | 0x04u /* CONTEXT_SEGMENTS */ | 0x10u /* CONTEXT_DEBUG_REGISTERS */;
-    if (tt_thread_has_teb()) tt_dr_get(tt_current(), c);
+    if (__builtin_expect(__atomic_load_n(&tt_dr_ever_set, __ATOMIC_ACQUIRE) != 0, 0) && tt_thread_has_teb()) tt_dr_get(tt_current(), c);
     c->Rax = g[REG_RAX]; c->Rcx = g[REG_RCX]; c->Rdx = g[REG_RDX]; c->Rbx = g[REG_RBX];
     c->Rsp = g[REG_RSP]; c->Rbp = g[REG_RBP]; c->Rsi = g[REG_RSI]; c->Rdi = g[REG_RDI];
     c->R8 = g[REG_R8]; c->R9 = g[REG_R9]; c->R10 = g[REG_R10]; c->R11 = g[REG_R11];
@@ -5514,12 +5523,12 @@ static __attribute__((noinline, cold)) void trace_veh_ntcontinue(const CONTEXT *
            (unsigned long long)ctx->Rax, (unsigned long long)ctx->Rcx,
            (unsigned long long)ctx->Rdx, (unsigned long long)ctx->Rbx, got, hex);
 }
-static __attribute__((noinline, cold)) NTSTATUS nt_continue_avx512(CONTEXT *ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller, uintptr_t cur_sp)
+static __attribute__((noinline)) NTSTATUS nt_continue_avx512(CONTEXT *ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller, uintptr_t cur_sp)
 {
     alignas(64) uint8_t xs512[2688];
-    uint64_t live_rfbm = tt_xstate_save_live_avx512(xs512);
+    uint64_t bv = 0;
     NTSTATUS pst = 0;
-    uint64_t rfbm = tt_xstate_read_avx512(ctx, xs512, live_rfbm, &pst);
+    uint64_t rfbm = tt_xstate_prepare_avx512(ctx, xs512, &bv, &pst);
     if (pst) return pst;
     alignas(16) CONTEXT local_ctx;
     memcpy(&local_ctx, ctx, sizeof local_ctx);
@@ -5533,8 +5542,8 @@ static __attribute__((noinline, cold)) NTSTATUS nt_continue_avx512(CONTEXT *ctx,
     nt_continue_apc_ctx = prev_apc_ctx;
     if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && __atomic_load_n(&veh_ntcont_n, __ATOMIC_RELAXED) < 16u, 0))
         trace_veh_ntcontinue(&local_ctx);
-    if ((local_ctx.ContextFlags & ~0x00110000u) == 0x10u) { tt_dr_restore(&local_ctx); return 0; }
-    restore_context_local(&local_ctx, &local_ctx, NULL, false, nullptr, caller, caller != nullptr, xs512, rfbm);
+    if ((local_ctx.ContextFlags & ~0x00110000u) == 0x10u) { if (tt_dr_need_restore(&local_ctx)) tt_dr_restore(&local_ctx); return 0; }
+    restore_context_local(&local_ctx, &local_ctx, NULL, false, nullptr, caller, caller != nullptr, xs512, rfbm, bv);
 }
 static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller, uintptr_t cur_sp)
 {
@@ -5558,7 +5567,7 @@ static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc
     if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && __atomic_load_n(&veh_ntcont_n, __ATOMIC_RELAXED) < 16u, 0))
         trace_veh_ntcontinue(&local_ctx);
     /* The debug registers alone, with either architecture's bit or none: they are applied and the call returns (recorded, q1440.handler.NtContinue) */
-    if ((local_ctx.ContextFlags & ~0x00110000u) == 0x10u) { tt_dr_restore(&local_ctx); return 0; }
+    if ((local_ctx.ContextFlags & ~0x00110000u) == 0x10u) { if (tt_dr_need_restore(&local_ctx)) tt_dr_restore(&local_ctx); return 0; }
     restore_context_local(&local_ctx, &local_ctx, NULL, false, ymmh, caller, caller != nullptr);
 }
 extern "C" WINAPI NTSTATUS tt_NtContinueEx(CONTEXT *ctx, void *arg);

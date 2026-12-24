@@ -5750,7 +5750,8 @@ TT_COLD_FN static TT_NOSP uintptr_t cs_enter_slow(uintptr_t csp, uintptr_t)
 {
     CRITICAL_SECTION *cs = (CRITICAL_SECTION *)csp;
     uint32_t *f = CS_FUTEX(cs), c = 0;
-    if (__builtin_expect(__atomic_load_n(f, __ATOMIC_RELAXED) > 2, 0)) {
+    uint32_t cur = __atomic_load_n(f, __ATOMIC_RELAXED);
+    if (__builtin_expect(cur > 2, 0)) {
         __atomic_sub_fetch(&cs->LockCount, 4, __ATOMIC_RELAXED);   /* Windows has counted the waiter by then: the program sees it */
         tt_RaiseException(0xC0000008 /* STATUS_INVALID_HANDLE */, 1 /* EXCEPTION_NONCONTINUABLE */, 0, nullptr);
     }
@@ -5758,9 +5759,9 @@ TT_COLD_FN static TT_NOSP uintptr_t cs_enter_slow(uintptr_t csp, uintptr_t)
         ms_cs_shutdown_orphaned(cs))
         return 0;
     /* Bounded time-calibrated spin before sleeping: respect SpinCount == 0 (zero spins),
-     * and cap non-zero SpinCount (e.g. Win10 default 4000) to the calibrated wait_spin budget (~20 us)
-     * instead of burning 60-160 us in raw uncalibrated pause loops on modern Skylake+/Zen4+ cores. */
-    ULONG_PTR spin = cs->SpinCount & 0xFFFFFF;
+     * skip spinning when sleepers are already queued (*f == 2) to avoid convoy CPU burn,
+     * and cap non-zero SpinCount (e.g. Win10 default 4000) to the calibrated wait_spin budget (~20 us). */
+    ULONG_PTR spin = (cur == 2) ? 0 : (cs->SpinCount & 0xFFFFFF);
     if (spin > 0) {
         int budget = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
         if (budget < 0) budget = ms_wait_spin_init();
@@ -5768,9 +5769,13 @@ TT_COLD_FN static TT_NOSP uintptr_t cs_enter_slow(uintptr_t csp, uintptr_t)
         else if (spin > (ULONG_PTR)budget) spin = (ULONG_PTR)budget;
     }
     for (ULONG_PTR i = 0; i < spin; i++) {
-        c = 0;
-        if (__atomic_load_n(f, __ATOMIC_RELAXED) == 0 &&
-            __atomic_compare_exchange_n(f, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+        uint32_t v = __atomic_load_n(f, __ATOMIC_RELAXED);
+        if (v == 0) {
+            c = 0;
+            if (__atomic_compare_exchange_n(f, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+        } else if (v == 2) {
+            break;
+        }
         __builtin_ia32_pause();
     }
     /* Drepper mutex: 2 = locked with waiters */

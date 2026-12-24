@@ -216,7 +216,6 @@ const unixlib_entry_t *lib_for_module(const void *base)
 struct ucall_frame { uintptr_t sp; int depth; };
 constexpr size_t UCALL_MAX = 32;
 __thread ucall_frame ucall_items[UCALL_MAX];
-__thread size_t ucall_n;
 
 /* ---- KeUserModeCallback / NtCallbackReturn ---- */
 struct cb_frame { sigjmp_buf jb; NTSTATUS status; void *ret; ULONG ret_len; cb_frame *prev; };
@@ -229,7 +228,10 @@ __thread size_t cb_buf_size;
 /* Depth of active __wine_unix_call calls on this thread: while > 0, guest-allocated SysV trampolines
  * (such as Proton-aware game/anti-cheat Linux attestation thunks) execute Linux syscalls rather than
  * Windows NT syscalls under SUD (syscall.cpp). */
-extern "C" { __attribute__((visibility("hidden"))) __thread int tt_unix_call_depth; }
+extern "C" {
+__attribute__((visibility("hidden"))) __thread int tt_unix_call_depth;
+__attribute__((visibility("hidden"))) __thread size_t tt_unix_call_n;
+}
 
 static bool ucall_left_same_stack(uintptr_t fsp, uintptr_t sp)
 {
@@ -241,14 +243,14 @@ static bool ucall_left_same_stack(uintptr_t fsp, uintptr_t sp)
 }
 static inline void ucall_push(uintptr_t sp, int depth)
 {
-    while (ucall_n && ucall_left_same_stack(ucall_items[ucall_n - 1].sp, sp)) ucall_n--;
-    if (ucall_n < UCALL_MAX) ucall_items[ucall_n++] = { sp, depth };
+    while (tt_unix_call_n && ucall_left_same_stack(ucall_items[tt_unix_call_n - 1].sp, sp)) tt_unix_call_n--;
+    if (tt_unix_call_n < UCALL_MAX) ucall_items[tt_unix_call_n++] = { sp, depth };
     tt_unix_call_depth = depth;
 }
 static inline void ucall_pop(uintptr_t sp)
 {
-    while (ucall_n && ucall_left_same_stack(ucall_items[ucall_n - 1].sp, sp)) ucall_n--;
-    tt_unix_call_depth = ucall_n ? ucall_items[ucall_n - 1].depth : 0;
+    while (tt_unix_call_n && ucall_left_same_stack(ucall_items[tt_unix_call_n - 1].sp, sp)) tt_unix_call_n--;
+    tt_unix_call_depth = tt_unix_call_n ? ucall_items[tt_unix_call_n - 1].depth : 0;
 }
 
 static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, void *args)
@@ -281,8 +283,9 @@ extern "C" void tt_unix_call_unpause(uintptr_t slot[3])
 }
 extern "C" void tt_unix_call_unwind(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t))
 {
-    while (ucall_n && left(ucall_items[ucall_n - 1].sp, sp)) ucall_n--;
-    tt_unix_call_depth = ucall_n ? ucall_items[ucall_n - 1].depth : 0;
+    if (__builtin_expect(!tt_unix_call_n, 1)) return;
+    while (tt_unix_call_n && left(ucall_items[tt_unix_call_n - 1].sp, sp)) tt_unix_call_n--;
+    tt_unix_call_depth = tt_unix_call_n ? ucall_items[tt_unix_call_n - 1].depth : 0;
 }
 
 /* ntdll.cpp: NtQueryVirtualMemory's Wine classes (1000-1004) */
@@ -628,12 +631,13 @@ HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **r
     cb_top = &f;
     void *seh = *(void **)tt_teb();   /* TEB.NtTib.ExceptionList (fs:[0] on i386) */
     uintptr_t ucall_slot[3];
-    tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot);
+    bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0, 0);
+    if (__builtin_expect(ucall_paused, 0)) tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot);
     {
         tt::AppCall app_call;
         kcb_invoke(&f, fn, args, len, seh);
     }
-    tt_unix_call_unpause(ucall_slot);
+    if (__builtin_expect(ucall_paused, 0)) tt_unix_call_unpause(ucall_slot);
     cb_top = f.prev;
     if (ret) *ret = f.ret;
     if (ret_len) *ret_len = f.ret_len;

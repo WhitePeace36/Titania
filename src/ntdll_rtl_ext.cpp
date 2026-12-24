@@ -368,7 +368,7 @@ struct XSAVE_AREA_HEADER_ {
 };
 static_assert(sizeof(XSAVE_AREA_HEADER_) == 64, "XSAVE_AREA_HEADER ABI");
 
-enum { TT_XS_AVX512 = 4 };
+enum { TT_XS_AVX512 = 4, TT_XS_XGETBV1 = 8 };
 struct host_xstate_info {
     uint32_t off[8];    /* standard XSAVE offsets from CPUID 0xD.n EBX (n = 2, 5, 6, 7) */
     uint32_t sz[8];     /* component sizes from CPUID 0xD.n EAX (n = 2, 5, 6, 7) */
@@ -1484,7 +1484,10 @@ uint8_t tt_xstate_flags(void)
         hi.mask = 4ull;
         hi.std_xs = 64u + 256u;
         hi.cmp_xs = 64u + 256u;
-        if (__get_cpuid_count(0xd, 1, &a, &b, &c, &d) && (a & 2)) f |= TT_XS_COMPACT;
+        if (__get_cpuid_count(0xd, 1, &a, &b, &c, &d)) {
+            if (a & 2u) f |= TT_XS_COMPACT;
+            if (a & 4u) f |= TT_XS_XGETBV1;
+        }
         /* Detect AVX-512 OS-enabled XState components (5=opmask, 6=ZMM_Hi256, 7=Hi16_ZMM on x64). */
         if (__get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & (1u << 16))) {
             uint32_t xlo = 0, xhi = 0;
@@ -1532,6 +1535,22 @@ static ULONG xs_max_len(void)
  * when its XState is out of range, NULL with success when no CONTEXT_EX follows the CONTEXT (its XSTATE part is left
  * out). shortcut: Windows' kernel likely fails that plain CONTEXT too (STATUS_INVALID_PARAMETER); programs that set the
  * flag on one keep working (wave_810), upgrade if one depends on the error. */
+static XSAVE_AREA_HEADER_ *ctx_xstate_hdr(const CONTEXT *c, XSAVE_AREA_HEADER_ *h, ULONG *len, NTSTATUS *st)
+{
+    const CONTEXT_EX_ *exp = (const CONTEXT_EX_ *)(c + 1);
+    CONTEXT_EX_ ex;
+    if (!tt_probe_read_val(exp, &ex, st)) return nullptr;
+    if (ex.Legacy.Offset != -(LONG)sizeof(CONTEXT) || ex.All.Offset != -(LONG)sizeof(CONTEXT)) return nullptr;
+    if (ex.XState.Offset < (LONG)sizeof(CONTEXT_EX_) || ex.XState.Length < kXsMin || ex.XState.Length > xs_max_len()) {
+        *st = ST_INVALID_PARAMETER;
+        return nullptr;
+    }
+    XSAVE_AREA_HEADER_ *xs = (XSAVE_AREA_HEADER_ *)((BYTE *)exp + ex.XState.Offset);
+    if ((uintptr_t)xs < (uintptr_t)exp) { *st = ST_INVALID_PARAMETER; return nullptr; }
+    if (!tt_probe_read_val(xs, h, st)) return nullptr;
+    *len = ex.XState.Length;
+    return xs;
+}
 static XSAVE_AREA_HEADER_ *ctx_xstate(const CONTEXT *c, ULONG *len, NTSTATUS *st)
 {
     const CONTEXT_EX_ *exp = (const CONTEXT_EX_ *)(c + 1);
@@ -1576,20 +1595,26 @@ NTSTATUS tt_xstate_get(CONTEXT *c, const uint8_t *ymmh)
 /* Set{Thread}Context / NtContinue's XSTATE part: the YMM upper halves to load into out, or NULL (*st an error, or
  * nothing to load). Only a Mask with AVX loads them (and, compacted, a CompactionMask that holds AVX): a context
  * without the AVX bit leaves the thread's YMM state as it is. */
-const uint8_t *tt_xstate_ymm_in(const CONTEXT *c, uint8_t *out, NTSTATUS *st)
+/* Single-probe XState YMM reader: 0=None, 1=InitState (covered, Mask&4==0; skips 256B payload probe), 2=Active. */
+extern "C" int tt_xstate_ymm_read(const CONTEXT *c, uint8_t *out, NTSTATUS *st)
 {
     *st = ST_SUCCESS;
     DWORD f;
-    if (!tt_probe_read_val(&c->ContextFlags, &f, st) || (f & kXState) != kXState || !(tt_xstate_flags() & TT_XS_AVX)) return nullptr;
+    if (!tt_probe_read_val(&c->ContextFlags, &f, st) || (f & kXState) != kXState || !(tt_xstate_flags() & TT_XS_AVX)) return 0;
     ULONG len = 0;
-    const XSAVE_AREA_HEADER_ *xs = ctx_xstate(c, &len, st);
-    if (!xs) return nullptr;
     XSAVE_AREA_HEADER_ h;
-    memcpy(&h, xs, sizeof h);
-    if (!(h.Mask & 4) || ((h.CompactionMask & kCompacted) && !(h.CompactionMask & 4))) return nullptr;
-    if (len < kXsFull) { *st = ST_BUFFER_OVERFLOW; return nullptr; }
+    const XSAVE_AREA_HEADER_ *xs = ctx_xstate_hdr(c, &h, &len, st);
+    if (!xs) return 0;
+    if ((h.CompactionMask & kCompacted) && !(h.CompactionMask & 4)) return 0;
+    if (!(h.Mask & 4)) return 1;
+    if (len < kXsFull) { *st = ST_BUFFER_OVERFLOW; return 0; }
+    if (!tt_probe_read_range((const BYTE *)xs + kXsAvx, 256, st)) return 0;
     memcpy(out, (const BYTE *)xs + kXsAvx, 256);
-    return out;
+    return 2;
+}
+const uint8_t *tt_xstate_ymm_in(const CONTEXT *c, uint8_t *out, NTSTATUS *st)
+{
+    return tt_xstate_ymm_read(c, out, st) == 2 ? out : nullptr;
 }
 /* debugger SetThreadContext on a fault CONTEXT_XSTATE: update its YMM upper halves in place */
 void tt_xstate_ymm_set(CONTEXT *c, const uint8_t *ymmh)
@@ -1739,6 +1764,17 @@ extern "C" void tt_xstate_fault_from_live(CONTEXT *c, uint8_t *xs, const uint8_t
     ex->All = { -(LONG)sizeof(CONTEXT), (ULONG)sizeof(CONTEXT) + (ULONG)ex->XState.Offset + xs_len };
     c->ContextFlags |= kXState;
 }
+static inline uint64_t xstate_xinuse(void)
+{
+    uint32_t lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(1));
+    return ((uint64_t)hi << 32) | lo;
+}
+static inline void xstate_zero_hdr(uint8_t *xsave_buf)
+{
+    uint64_t *p = (uint64_t *)(xsave_buf + 512);
+    for (int k = 0; k < 8; k++) p[k] = 0;
+}
 extern "C" uint64_t tt_xstate_read_avx512(const CONTEXT *c, uint8_t *xsave_buf, uint64_t live_rfbm, NTSTATUS *st)
 {
     *st = ST_SUCCESS;
@@ -1746,16 +1782,15 @@ extern "C" uint64_t tt_xstate_read_avx512(const CONTEXT *c, uint8_t *xsave_buf, 
     DWORD f = 0;
     if (!tt_probe_read_val(&c->ContextFlags, &f, st) || (f & kXState) != kXState) return live_rfbm;
     ULONG len = 0;
-    const XSAVE_AREA_HEADER_ *xs = ctx_xstate(c, &len, st);
-    if (!xs) return *st ? 0 : live_rfbm;
     XSAVE_AREA_HEADER_ h;
-    memcpy(&h, xs, sizeof h);
+    const XSAVE_AREA_HEADER_ *xs = ctx_xstate_hdr(c, &h, &len, st);
+    if (!xs) return *st ? 0 : live_rfbm;
     uint64_t covered = (h.CompactionMask & kCompacted) ? (h.CompactionMask & g_xs_host.mask) : g_xs_host.mask;
     if (!covered) return live_rfbm;
     const XSTATE_CONFIGURATION_ *cfg = default_xstate_config();
     uint64_t live_bv = 0;
     if (live_rfbm) memcpy(&live_bv, xsave_buf + 512, 8);
-    else memset(xsave_buf + 512, 0, 64);
+    else xstate_zero_hdr(xsave_buf);
     uint64_t overlay = h.Mask & covered;
     for (unsigned i : { 2u, 5u, 6u, 7u }) {
         uint64_t bit = 1ull << i;
@@ -1765,23 +1800,94 @@ extern "C" uint64_t tt_xstate_read_avx512(const CONTEXT *c, uint8_t *xsave_buf, 
             *st = ST_BUFFER_OVERFLOW;
             return 0;
         }
+        if (!tt_probe_read_range((const uint8_t *)xs + off, g_xs_host.sz[i], st)) return 0;
         memcpy(xsave_buf + g_xs_host.off[i], (const uint8_t *)xs + off, g_xs_host.sz[i]);
     }
     uint64_t bv = (live_bv & ~covered) | overlay;
     memcpy(xsave_buf + 512, &bv, 8);
     return live_rfbm | covered;
 }
+/* Single-pass AVX-512 prepare for NtContinue / RtlRestoreContext: inspects ctx's XSTATE header BEFORE any live
+ * xsave so full-coverage contexts skip xsave completely, and filters uncovered live state via xgetbv(1) (XINUSE)
+ * instead of xsaveopt (xsaveopt's modified-tracking is unsafe on a stack buffer reused after xrstor). */
+extern "C" uint64_t tt_xstate_prepare_avx512(const CONTEXT *c, uint8_t *xsave_buf, uint64_t *out_bv, NTSTATUS *st)
+{
+    *st = ST_SUCCESS;
+    *out_bv = 0;
+    uint8_t fl = tt_xstate_flags();
+    if (!(fl & TT_XS_AVX512)) return 0;
+    DWORD f = 0;
+    if (!tt_probe_read_val(&c->ContextFlags, &f, st)) return 0;
+    ULONG len = 0;
+    XSAVE_AREA_HEADER_ h = {};
+    const XSAVE_AREA_HEADER_ *xs = nullptr;
+    uint64_t covered = 0, overlay = 0;
+    if ((f & kXState) == kXState) {
+        xs = ctx_xstate_hdr(c, &h, &len, st);
+        if (!xs && *st) return 0;
+        if (xs) {
+            covered = (h.CompactionMask & kCompacted) ? (h.CompactionMask & g_xs_host.mask) : g_xs_host.mask;
+            overlay = h.Mask & covered;
+        }
+    }
+    uint64_t missing = g_xs_host.mask & ~covered;
+    uint64_t live_bv = 0;
+    bool hdr_zeroed = false;
+    if (missing) {
+        uint64_t inuse = (fl & TT_XS_XGETBV1) ? (xstate_xinuse() & missing) : missing;
+        if (inuse) {
+            xstate_zero_hdr(xsave_buf);
+            hdr_zeroed = true;
+            uint32_t lo = (uint32_t)inuse, hi = (uint32_t)(inuse >> 32);
+            __asm__ volatile("xsave (%0)" : : "r"(xsave_buf), "a"(lo), "d"(hi) : "memory");
+            memcpy(&live_bv, xsave_buf + 512, 8);
+            live_bv &= inuse;
+        }
+    }
+    if (overlay) {
+        const XSTATE_CONFIGURATION_ *cfg = default_xstate_config();
+        if (!hdr_zeroed) { xstate_zero_hdr(xsave_buf); hdr_zeroed = true; }
+        for (unsigned i : { 2u, 5u, 6u, 7u }) {
+            uint64_t bit = 1ull << i;
+            if (!(overlay & bit)) continue;
+            ULONG off = xstate_feature_offset(cfg, h.CompactionMask, i);
+            if (off == 0xFFFFFFFFu || off > len || g_xs_host.sz[i] > len - off) {
+                *st = ST_BUFFER_OVERFLOW;
+                return 0;
+            }
+            if (!tt_probe_read_range((const uint8_t *)xs + off, g_xs_host.sz[i], st)) return 0;
+            memcpy(xsave_buf + g_xs_host.off[i], (const uint8_t *)xs + off, g_xs_host.sz[i]);
+        }
+    }
+    uint64_t bv = live_bv | overlay;
+    if (bv) memcpy(xsave_buf + 512, &bv, 8);
+    *out_bv = bv;
+    return g_xs_host.mask;
+}
 extern "C" __attribute__((noinline)) uint64_t tt_xstate_save_live_avx512(uint8_t *xsave_buf)
 {
-    if (!(tt_xstate_flags() & TT_XS_AVX512)) return 0;
+    uint8_t fl = tt_xstate_flags();
+    if (!(fl & TT_XS_AVX512)) return 0;
     uint64_t rfbm = g_xs_host.mask;
-    memset(xsave_buf + 512, 0, 64);
-    uint32_t lo = (uint32_t)rfbm, hi = (uint32_t)(rfbm >> 32);
-    __asm__ volatile("xsave (%0)" : : "r"(xsave_buf), "a"(lo), "d"(hi) : "memory");
+    xstate_zero_hdr(xsave_buf);
+    uint64_t inuse = (fl & TT_XS_XGETBV1) ? (xstate_xinuse() & rfbm) : rfbm;
+    if (inuse) {
+        uint32_t lo = (uint32_t)inuse, hi = (uint32_t)(inuse >> 32);
+        __asm__ volatile("xsave (%0)" : : "r"(xsave_buf), "a"(lo), "d"(hi) : "memory");
+    }
     return rfbm;
 }
-extern "C" __attribute__((noinline)) void tt_xstate_load_avx512(const uint8_t *xsave_buf, uint64_t rfbm)
+extern "C" __attribute__((noinline)) void tt_xstate_load_avx512(const uint8_t *xsave_buf, uint64_t rfbm, uint64_t bv)
 {
+    if (!bv) {
+        if (tt_xstate_flags() & TT_XS_XGETBV1) {
+            uint64_t cur = xstate_xinuse() & rfbm;
+            if (!cur) return;
+            if (!(cur & ~0x44ull)) { __asm__ volatile("vzeroupper" ::: "memory"); return; }
+        }
+        alignas(64) static const uint8_t kZeroXs[TT_64 ? 2688 : 1664] = {};
+        xsave_buf = kZeroXs;
+    }
     uint32_t lo = (uint32_t)rfbm, hi = (uint32_t)(rfbm >> 32);
     __asm__ volatile("xrstor (%0)" : : "r"(xsave_buf), "a"(lo), "d"(hi) : "memory");
 }

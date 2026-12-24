@@ -12152,3 +12152,15 @@ src/iphlpapi_shared.h                ^test_unify_cleanup_1440\b
 src/iphlpapi.cpp                     ^test_unify_cleanup_1440\b
 src/nsi.cpp                          ^test_unify_cleanup_1440\b
 tests/test_unify_cleanup_1440.c      ^test_unify_cleanup_1440\b
+
+
+# test_aion2_ft_perf_1440: AION2-FT-1..4
+src/seh.cpp                          ^test_aion2_ft_perf_1440\b
+src/seh32.cpp                        ^test_aion2_ft_perf_1440\b
+src/ntdll_rtl_ext.cpp                ^test_aion2_ft_perf_1440\b
+src/util/veh_common.h                ^test_aion2_ft_perf_1440\b
+src/unixlib.cpp                      ^test_aion2_ft_perf_1440\b
+src/debugapi.cpp                     ^test_aion2_ft_perf_1440\b
+src/sync.cpp                         ^test_aion2_ft_perf_1440\b
+src/frame_trace.cpp                  ^test_aion2_ft_perf_1440\b
+tests/test_aion2_ft_perf_1440.c      ^test_aion2_ft_perf_1440\b

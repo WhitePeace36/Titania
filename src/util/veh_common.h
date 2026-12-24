@@ -27,46 +27,43 @@ uint32_t tt_xstate_fault_size(void);
 void tt_xstate_fault_fx(CONTEXT *c, uint8_t *xs, const uint8_t *fx);
 void tt_xstate_fault_from_live(CONTEXT *c, uint8_t *xs, const uint8_t *xsave_buf, uint64_t rfbm);
 uint64_t tt_xstate_read_avx512(const CONTEXT *c, uint8_t *xsave_buf, uint64_t live_rfbm, NTSTATUS *st);
+uint64_t tt_xstate_prepare_avx512(const CONTEXT *c, uint8_t *xsave_buf, uint64_t *out_bv, NTSTATUS *st);
 uint64_t tt_xstate_save_live_avx512(uint8_t *xsave_buf);
-void tt_xstate_load_avx512(const uint8_t *xsave_buf, uint64_t rfbm);
+void tt_xstate_load_avx512(const uint8_t *xsave_buf, uint64_t rfbm, uint64_t bv);
+int tt_xstate_ymm_read(const CONTEXT *c, uint8_t *out, NTSTATUS *st);
+extern __attribute__((visibility("hidden"))) uint8_t tt_dr_ever_set;
 }
 
-/* ---- XState AVX/AVX-512 context reader (shared by seh.cpp and seh32.cpp) ---- */
-enum class XstateYmmKind { None, InitState, Active };
+/* ---- XState AVX/AVX-512 context reader & DR fast-path guard (shared by seh.cpp and seh32.cpp) ---- */
+enum class XstateYmmKind { None = 0, InitState = 1, Active = 2 };
+static const uint8_t *const TT_YMMH_ZERO = (const uint8_t *)(uintptr_t)1;
 
 static inline XstateYmmKind xstate_ymm_read(const CONTEXT *c, uint8_t *out, NTSTATUS *st)
 {
-    const uint8_t *ymmh = tt_xstate_ymm_in(c, out, st);
-    if (*st) return XstateYmmKind::None;
-    if (ymmh) return XstateYmmKind::Active;
-    if (!(tt_xstate_flags() & TT_XS_AVX)) return XstateYmmKind::None;
-    NTSTATUS pst = 0;
-    DWORD f = 0;
-    if (!tt_probe_read_val(&c->ContextFlags, &f, &pst) || (f & (CONTEXT_ARCH | 0x40u)) != (CONTEXT_ARCH | 0x40u))
-        return XstateYmmKind::None;
-    struct { LONG off; ULONG len; } ex[3];
-    const uint8_t *ex_ptr = (const uint8_t *)(c + 1);
-    constexpr ULONG kExSize = TT_64 ? 32u : 24u;
-    if (!tt_probe_read_range(ex_ptr, kExSize, &pst)) return XstateYmmKind::None;
-    memcpy(ex, ex_ptr, sizeof ex);
-    if (ex[0].off != -(LONG)sizeof(CONTEXT) || ex[1].off != -(LONG)sizeof(CONTEXT)) return XstateYmmKind::None;
-    if (ex[2].off < (LONG)kExSize || ex[2].len < 64u) return XstateYmmKind::None;
-    uintptr_t xs_addr = (uintptr_t)ex_ptr + (uintptr_t)(uint32_t)ex[2].off;
-    if (xs_addr < (uintptr_t)ex_ptr || (xs_addr & 63u)) return XstateYmmKind::None;
-    uint64_t hdr[2];
-    if (!tt_probe_read_range((const void *)xs_addr, sizeof hdr, &pst)) return XstateYmmKind::None;
-    memcpy(hdr, (const void *)xs_addr, sizeof hdr);
-    if (!(hdr[0] & 4u) && (!(hdr[1] & (1ull << 63)) || (hdr[1] & 4u)))
-        return XstateYmmKind::InitState;
-    return XstateYmmKind::None;
+    return (XstateYmmKind)tt_xstate_ymm_read(c, out, st);
 }
 
 static inline const uint8_t *xstate_ymm_restore(const CONTEXT *c, uint8_t *out, NTSTATUS *st)
 {
     XstateYmmKind k = xstate_ymm_read(c, out, st);
     if (k == XstateYmmKind::Active) return out;
-    if (k == XstateYmmKind::InitState) { memset(out, 0, 256); return out; }
+    if (k == XstateYmmKind::InitState) return TT_YMMH_ZERO;
     return nullptr;
+}
+
+static inline void tt_ymmh_zero(void)
+{
+    __asm__ volatile("vzeroupper" ::: "memory");
+}
+
+static inline bool tt_dr_need_restore(const CONTEXT *c)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_dr_ever_set, __ATOMIC_ACQUIRE) != 0, 0)) return true;
+#ifdef __x86_64__
+    return __builtin_expect((c->Dr7 & ~0x400ull) != 0, 0);
+#else
+    return __builtin_expect(((c->Dr7 & ~0x400u) | c->Dr0 | c->Dr1 | c->Dr2 | c->Dr3) != 0, 0);
+#endif
 }
 
 /* ---- Forward declarations of TU-specific helpers ---- */

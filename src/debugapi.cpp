@@ -3097,6 +3097,7 @@ void tt_dr_show_ran([[maybe_unused]] const tt_thread *t, [[maybe_unused]] CONTEX
     else c->Dr6 = 0;
 #endif
 }
+extern "C" { __attribute__((visibility("hidden"))) uint8_t tt_dr_ever_set = 0; }
 /* the debug registers of a context for thread t (set: Dr0-3/Dr7 become its breakpoints) */
 void tt_dr_set(tt_thread *t, const CONTEXT *c)
 {
@@ -3108,6 +3109,9 @@ void tt_dr_set(tt_thread *t, const CONTEXT *c)
     if (!dr7 && (dr[0] | dr[1] | dr[2] | dr[3] | dr6)) dr7 = DR7_RAN;
     const uint64_t max_user = (uint64_t)(uintptr_t)tt_max_app_address();
 #endif
+    /* Publish before writing t->dr* so no thread can observe non-zero DRs while tt_dr_ever_set is still 0. */
+    if (dr7 || dr6 || dr[0] || dr[1] || dr[2] || dr[3])
+        __atomic_store_n(&tt_dr_ever_set, 1u, __ATOMIC_RELEASE);
     tt::ScopedLock l(dr_lock);
     for (int i = 0; i < 4; i++) {
         bool on = (dr7 >> (2 * i)) & 1;
@@ -3294,6 +3298,7 @@ static WINAPI LONG_PTR tt_TitaniaDebugTest(int op, ULONG_PTR a, const char *s)
     }
     case 6:
 #ifdef __x86_64__
+        __atomic_store_n(&tt_dr_ever_set, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&tt_current()->dr7, DR7_RAN, __ATOMIC_RELEASE);
 #else
         tt_dr_ran(tt_current());
