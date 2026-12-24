@@ -2081,6 +2081,9 @@ bool tt_console_sess_attach_fd(int fd)
         active = nullptr;
     }
     primary(-1);
+    /* (bug: the terminal showed nothing more.) Only when the console's memory knows where the cursor is: a process that comes to a
+     * console never asks the terminal, it would read what was typed for another one */
+    if (s->shm->has_window && isatty(1) && __atomic_load_n(&s->shm->tty.asked, __ATOMIC_RELAXED) && primary_buf) primary_buf->fd = 1;
     return true;
 }
 static bool sess_has_live_pids(tt_console_shm *shm)

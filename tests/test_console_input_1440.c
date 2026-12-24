@@ -654,6 +654,25 @@ static int jobs(const char *what, const char *arg)
         ask("ready");
         ReadFile(in, b, 60, &n, NULL);         /* (the terminal is closed: this end of the input ends no handler) */
         return 7;
+    } else if (!strcmp(what, "attach")) {      /* leaves the console and comes back: the terminal shows what it writes */
+        say("go\n", "");
+        HANDLE child = start("jobs idle cw"), out = GetStdHandle(STD_OUTPUT_HANDLE);
+        sign("go");                            /* (the child wrote its lines) */
+        CHECK(FreeConsole() && AttachConsole(GetProcessId(child)));
+        CHECK(WriteFile(out, "[old]\n", 6, &n, NULL));
+        out = CreateFileA("CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(out != INVALID_HANDLE_VALUE && WriteConsoleW(out, L"[new]\n", 6, &n, NULL));
+        CHECK(TerminateProcess(child, 0) && WaitForSingleObject(child, 5000) == WAIT_OBJECT_0);
+    } else if (!strcmp(what, "children")) {    /* one after the other. silent: this process writes nothing before, and reads a line after them */
+        if (*arg == 'g') say("go\n", "");
+        for (int i = 0; i < 4; i++) { HANDLE c = start("jobs cursor"); CHECK(WaitForSingleObject(c, 5000) == WAIT_OBJECT_0); CloseHandle(c); }
+        if (*arg == 's') read_line(NULL);
+    } else if (!strcmp(what, "cursor")) {
+        CONSOLE_SCREEN_BUFFER_INFO i = { { 0 } };
+        say("go\n", "");
+        CHECK(GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &i));
+        sprintf(b, "%d,%d", i.dwCursorPosition.X, i.dwCursorPosition.Y);
+        say("<%s>\n", b);
     } else if (!strcmp(what, "stop")) {        /* Ctrl+Z while it reads nothing, without echo */
         SetConsoleMode(in, LINE);
         ask("ready");
