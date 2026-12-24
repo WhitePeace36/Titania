@@ -5129,7 +5129,7 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         }
         tt::ScopedLock l(job_lock);
         /* PRESERVE_JOB_TIME itself is not kept, the job-time limit it preserves is (Win11 26100: 0x50 reads back 0x10) */
-        const bool preserve_jt = (f & 0x40u) && (!(f & 0x4u) || (j->limit_flags & 0x4u));   /* (with JOB_TIME and none to preserve: it is set) */
+        const bool preserve_jt = (f & 0x40u) && !(f & 0x4u);   /* (with JOB_TIME the new time counts, also over an old one: run30 sweep460 q1440.jobtime) */
         if (preserve_jt) f = (f & ~0x4u) | (j->limit_flags & 0x4u);
         f &= ~0x40u;
         const bool was = j->limit_flags & 0x2000u;
