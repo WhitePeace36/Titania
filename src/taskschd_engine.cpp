@@ -28,13 +28,18 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <time.h>
+#include <sys/eventfd.h>
 #include <sys/file.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <algorithm>
+#include <climits>
 #include <map>
 
 bool tt_service_demand_start(const char *name, const std::vector<std::string> &args, bool (*running)(void), bool wait);   /* services.cpp */
@@ -199,7 +204,7 @@ struct Inst {
     std::vector<std::string> args;
     Node *task = nullptr;      /* the definition it started with */
     size_t action = 0;
-    HANDLE proc = nullptr; DWORD pid = 0;
+    HANDLE proc = nullptr; DWORD pid = 0; int pidfd = -1;
     int64_t start = 0, limit = 0;   /* start: the wall time shown; the limit runs on mono_start */
     int64_t mono_start = 0;
     HRESULT result = 0;
@@ -373,6 +378,8 @@ bool start_action(Inst *in)
         fn<DWORD (WINAPI *)(HANDLE)>("kernel32", "ResumeThread")(pi.thread);
         close_handle(pi.thread);
         in->proc = pi.process; in->pid = tt_linux_id(pi.pid);
+        if (in->pidfd >= 0) close(in->pidfd);
+        in->pidfd = in->pid ? (int)syscall(SYS_pidfd_open, (pid_t)in->pid, 0) : -1;
         TT_TRACE("task %s: action %zu is pid %u: %s\n", in->path.c_str(), in->action + 1, pi.pid, line.c_str());
         record(in);
         return true;
@@ -383,6 +390,7 @@ void finish(Inst *in)
 {
     { StateLock lk; TaskState s = load_state(in->path); s.result = in->result; save_state(in->path, s); }
     unlink((state_dir("run") + "/" + in->guid).c_str());
+    if (in->pidfd >= 0) { close(in->pidfd); in->pidfd = -1; }
     close_handle(in->proc);
     node_unref(in->task);
     TT_TRACE("task %s: finished, result %#x\n", in->path.c_str(), (unsigned)in->result);
@@ -560,6 +568,7 @@ void reap(void)
             DWORD code = 0;
             fn<BOOL (WINAPI *)(HANDLE, DWORD *)>("kernel32", "GetExitCodeProcess")(in->proc, &code);
             close_handle(in->proc); in->proc = nullptr;
+            if (in->pidfd >= 0) { close(in->pidfd); in->pidfd = -1; }
             if (!in->stopping) {
                 in->result = (HRESULT)code;
                 in->action++;
@@ -691,9 +700,15 @@ void set_status(DWORD state, DWORD exit_code)
     DWORD st[7] = { 0x10, state, state == 4 ? 0x12C5u : 0u, exit_code, 0, 0, 0 };
     fn<BOOL (WINAPI *)(void *, const DWORD *)>("advapi32", "SetServiceStatus")(status_handle, st);
 }
+int stop_ev_fd = -1;   /* eventfd: wakes service_main() immediately on STOP control */
 WINAPI DWORD control(DWORD code, DWORD, void *, void *)
 {
-    if (code == 1 /* STOP */) { stop_requested = true; return 0; }
+    if (code == 1 /* STOP */) {
+        stop_requested = true;
+        int fd = __atomic_load_n(&stop_ev_fd, __ATOMIC_ACQUIRE);
+        if (fd >= 0) { uint64_t one = 1; (void)tt_write_all_fd(fd, &one, sizeof one); }
+        return 0;
+    }
     return code == 4 ? 0 : 120;   /* INTERROGATE; ERROR_CALL_NOT_IMPLEMENTED */
 }
 
@@ -1840,22 +1855,44 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
         if (first_since("booted", boot_id())) add_event_triggers(TT_BOOT, "");
         if (first_logon()) add_event_triggers(TT_LOGON, "");
     }
+    int sfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    __atomic_store_n(&stop_ev_fd, sfd, __ATOMIC_RELEASE);
     int idle = 0;
     int64_t last_check = 0;
     const int look = tt_session_look_ms();
     while (!stop_requested) {
-        int64_t now = time(nullptr), mono = mono_s();
-        /* sleep until the next trigger, a request, or (with runs going on) the next look at them */
-        int64_t wake = now + 2;
-        for (Watch &w : watched) for (int64_t x : w.next) wake = std::min(wake, x);
-        for (Pending &p : pending) if (now + (p.due - mono) < wake) wake = now + (p.due - mono);
-        int ms = running.empty() ? (int)std::max<int64_t>(0, wake - now) * 1000 : 100;
-        int pr = tt_poll_fd_eintr(listen_fd, POLLIN, std::min(ms, idle ? look : 2 * look));   /* (its looks are one apart once no program is left) */
+        int64_t now = time(nullptr), mono = mono_s(), now_m = mono_ms();
+        /* sleep on descriptors (listen_fd, stop_ev_fd, running task pidfds) until next trigger, limit, or session look */
+        int64_t wait_ms = idle ? look : 2 * look;
+        for (Watch &w : watched) for (int64_t x : w.next) if (x < TS_NEVER) {
+            int64_t d = x > now ? x - now : 0;
+            if (d <= wait_ms / 1000) wait_ms = std::min(wait_ms, d * 1000);
+        }
+        for (Pending &p : pending) {
+            int64_t d = p.due > mono ? p.due - mono : 0;
+            if (d <= wait_ms / 1000) wait_ms = std::min(wait_ms, d * 1000);
+        }
+        std::vector<pollfd> pfds;
+        pfds.reserve(2 + running.size());
+        pfds.push_back({ listen_fd, POLLIN, 0 });
+        if (sfd >= 0) pfds.push_back({ sfd, POLLIN, 0 });
+        for (Inst *in : running) {
+            if (!in->stopping && in->limit > 0) {
+                int64_t rem = in->mono_start + in->limit * 1000 - now_m;
+                wait_ms = std::min(wait_ms, std::max<int64_t>(0, rem));
+            }
+            if (in->pidfd >= 0) pfds.push_back({ in->pidfd, POLLIN, 0 });
+            else if (in->proc) wait_ms = std::min<int64_t>(wait_ms, 100);   /* fallback only if pidfd_open failed */
+        }
+        int pr = tt_poll_eintr(pfds.data(), (nfds_t)pfds.size(), (int)std::min<int64_t>(wait_ms, INT_MAX));
         if (pr > 0) {
-            int c;
-            do { c = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
-            if (c >= 0) { serve(c); close(c); }
-            else if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(100000);   /* out of fds: the socket stays readable, no spin */
+            if (sfd >= 0 && (pfds[1].revents & POLLIN)) { uint64_t v; (void)tt_read_some_fd(sfd, &v, sizeof v); }
+            if (pfds[0].revents & POLLIN) {
+                int c;
+                do { c = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
+                if (c >= 0) { serve(c); close(c); }
+                else if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(100000);   /* out of fds: the socket stays readable, no spin */
+            }
         }
         now = time(nullptr);
         reap();
@@ -1867,6 +1904,8 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
             if (idle >= 3) break;   /* the session is over */
         }
     }
+    __atomic_store_n(&stop_ev_fd, -1, __ATOMIC_RELEASE);
+    if (sfd >= 0) close(sfd);
     for (Inst *i : running) terminate(i, SCHED_S_TASK_TERMINATED);
     while (!running.empty()) finish(running.back());
     close(listen_fd);
@@ -1932,6 +1971,7 @@ int tt_svchost_main(void)
     }
     /* only as started by tt_service_demand_start: the service name, -s Schedule and its start lock */
     if (strcasecmp(svc.c_str(), "Schedule") || !tt_service_name || start_lock < 0) return 1;
+    extern void tt_kuser_stop(void); tt_kuser_stop();   /* kuser.cpp: Schedule runs no guest PE code, no 1 kHz clock needed */
     tt_token_elevate_process();   /* M2: the service's own token, whoever started it */
     /* one scheduler per prefix: the engine lock, then the socket (a crashed scheduler's file is replaced) */
     int lk = open(engine_lock_path().c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
@@ -1961,6 +2001,79 @@ int tt_svchost_main(void)
     BOOL ok = fn<BOOL (WINAPI *)(void *)>("advapi32", "StartServiceCtrlDispatcherW")(table);
     if (start_lock_fd >= 0) { close(start_lock_fd); start_lock_fd = -1; }
     return ok ? 0 : 1;
+}
+
+/* Lightweight single-threaded svchost.exe group host launcher (PERF-4): invoked from main() before
+ * PE/registry/PEB/thread init, forks all passive svchost groups from one process (fd 3 = ready pipe,
+ * fd 4 = svchost.lock shared, fds 5..5+k-1 = per-group svchost-<g>.lock exclusive). */
+int tt_svchost_light_main(void)
+{
+    const char *raw = getenv("TITANIA_SVCHOST_LIGHT");
+    std::string spec = raw ? raw : "";
+    unsetenv("TITANIA_SVCHOST_LIGHT");
+    const char *pfx = getenv("TITANIA_PREFIX");
+    if (spec.empty() || !pfx || !*pfx) return 1;
+    struct stat st3 = {}, st4 = {};
+    if (fstat(3, &st3) || !S_ISFIFO(st3.st_mode) || fstat(4, &st4) || !S_ISREG(st4.st_mode)) return 1;
+    std::vector<int32_t> groups;
+    for (const char *p = spec.c_str(); *p;) {
+        char *e = nullptr;
+        long g = strtol(p, &e, 10);
+        if (e == p || g < 0 || g > 64 || groups.size() >= 16) return 1;
+        groups.push_back((int32_t)g);
+        p = (*e == ',') ? e + 1 : e;
+    }
+    if (groups.empty()) return 1;
+    char *rp = realpath(pfx, nullptr);
+    if (!rp) return 1;
+    tt_prefix = rp;
+    tt_session0 = true;
+    extern const char *tt_prefix_run_dir(void);
+    (void)tt_prefix_run_dir();   /* warm cached runtime dir once before fork */
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN);
+    int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (nul >= 0 && !getenv("TITANIA_SCHED_STDERR")) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
+    if (nul > 2) close(nul);
+    fcntl(3, F_SETFD, FD_CLOEXEC);
+    fcntl(4, F_SETFD, FD_CLOEXEC);
+    for (size_t i = 0; i < groups.size(); i++) fcntl(5 + (int)i, F_SETFD, FD_CLOEXEC);
+
+    auto run_idle_loop = []() {
+        prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+        extern void tt_proclist_publish(void);
+        extern void tt_proclist_handles_ready(void);
+        tt_proclist_publish();
+        tt_proclist_handles_ready();
+        const unsigned look = tt_session_look_ms();
+        for (int idle = 0;;) {
+            bool alive = tt_services_session_alive();
+            idle = alive ? 0 : idle + 1;
+            if (idle >= 3) break;
+            usleep(look * 1000);
+        }
+    };
+
+    struct light_rec { int32_t group; int32_t pid; };
+    std::vector<light_rec> recs;
+    recs.reserve(groups.size());
+    recs.push_back({ groups[0], (int32_t)getpid() });
+    for (size_t i = 1; i < groups.size(); i++) {
+        pid_t c = fork();
+        if (c == 0) {
+            setsid();
+            close(3);
+            for (size_t j = 0; j < groups.size(); j++) if (j != i) close(5 + (int)j);
+            run_idle_loop();
+            _exit(0);
+        }
+        if (c > 0) recs.push_back({ groups[i], (int32_t)c });
+    }
+    for (size_t j = 1; j < groups.size(); j++) close(5 + (int)j);
+    (void)tt_write_all_fd(3, recs.data(), recs.size() * sizeof(light_rec));
+    close(3);
+    run_idle_loop();
+    return 0;
 }
 
 /* Process start (src/process.cpp, on the main thread before the entry point): a session begins when the scheduler has

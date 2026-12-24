@@ -11759,3 +11759,9 @@ src/writewatch.cpp            ^test_h7_vm_perf_1440 (lpf1|lpf2)\b
 src/ntdll.cpp                 ^test_h7_vm_perf_1440 hpp78\b
 src/rtl_env.cpp               ^test_h7_vm_perf_1440 h7s1\b
 tests/test_h7_vm_perf_1440.c  ^test_h7_vm_perf_1440\b
+
+# test_services_startup_1440: PERF-4, SCM-3, SCM-6, SCM-7, SCM-8, SV-3, SV-2
+src/services.cpp               ^test_services_startup_1440\b
+src/eat_grouped_sat.cpp        ^test_services_startup_1440 core\b
+src/taskschd_engine.cpp        ^test_services_startup_1440 core\b
+tests/test_services_startup_1440.c ^test_services_startup_1440\b

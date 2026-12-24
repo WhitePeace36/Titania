@@ -58,6 +58,7 @@ extern LONG tt_lsa_query_secret_impl(HANDLE secret_h, void **curr_val, int64_t *
 extern LONG tt_lsa_delete_impl(HANDLE obj_h);
 extern bool tt_dpapi_seal(const BYTE *in, size_t n, std::vector<BYTE> &out, const BYTE *aad, size_t naad);
 extern bool tt_dpapi_open(const BYTE *in, size_t n, std::vector<BYTE> &out, const BYTE *aad, size_t naad);
+extern DWORD tt_notify_service_status_change(HANDLE svc, DWORD mask, void *notify_buf, bool wide);
 
 namespace {
 
@@ -2825,8 +2826,7 @@ static WINAPI DWORD tt_NotifyServiceStatusChangeA(HANDLE svc, DWORD mask, void *
 {
     if (!svc) return ERR_INVALID_HANDLE_;
     if (!notify_buf || !tt_mem_readable(notify_buf, sizeof(DWORD))) return ERR_INVALID_PARAM_;
-    auto fn = SAT_API("advapi32", NotifyServiceStatusChangeW, DWORD, HANDLE, DWORD, void *);
-    return fn ? fn(svc, mask, notify_buf) : ERR_OK_;
+    return tt_notify_service_status_change(svc, mask, notify_buf, false);
 }
 
 static WINAPI DWORD tt_NotifyServiceStatusChange(HANDLE svc, DWORD mask, void *notify_buf)

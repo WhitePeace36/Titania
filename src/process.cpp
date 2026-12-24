@@ -3789,6 +3789,10 @@ int main(int argc, char **argv)
         ai++;
     }
     if (getenv("TITANIA_DEBUG")) tt_debug = atoi(getenv("TITANIA_DEBUG"));
+    if (getenv("TITANIA_SVCHOST_LIGHT")) {
+        extern int tt_svchost_light_main(void);
+        _exit(tt_svchost_light_main());
+    }
     (void)tt_process::tt_log_fd();   /* pre-open TITANIA_LOG at startup so signal handlers never call getenv()/open() */
     if (!steam_launcher && !uri_cli_mode && ai >= argc) {
         fprintf(stderr, "usage: titania [--debug] program.exe [args...]\n"
