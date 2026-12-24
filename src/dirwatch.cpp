@@ -221,10 +221,12 @@ static void drop_gone(tt_dirwatch *w, const std::string &dir)   /* by value of g
         k = w->gone.erase(k);
     }
 }
+/* IN_MODIFY only for a filter that handle_events reports it to (bug: a watch for names was woken for each write in the folder).
+ * shortcut: IN_ATTRIB always, attributes change seldom; leave it out as well when a program shows up that a watch costs time */
 static uint32_t watch_mask(DWORD filter)
 {
-    return IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MODIFY | IN_ATTRIB | IN_DELETE_SELF | IN_ONLYDIR |
-           IN_EXCL_UNLINK | IN_DONT_FOLLOW | (filter & NF_LAST_ACCESS ? IN_ACCESS : 0u);
+    return IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB | IN_DELETE_SELF | IN_ONLYDIR |
+           IN_EXCL_UNLINK | IN_DONT_FOLLOW | (filter & (NF_SIZE | NF_LAST_WRITE) ? IN_MODIFY : 0u) | (filter & NF_LAST_ACCESS ? IN_ACCESS : 0u);
 }
 /* An IN_MOVED_TO into the tree: one of the directories that left? Its watches never stopped, so what happened in it since
  * its return is among the events that follow. */
