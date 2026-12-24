@@ -2017,7 +2017,6 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
                 t->susp_ymm |= t->susp_ymm << 1;
             } else if (view == VIEW_KUED) {
                 CONTEXT s = *sshown;
-                s.EFlags ^= (s.EFlags ^ sctx->EFlags) & 0x100;
 #ifdef __x86_64__
                 s.MxCsr = sctx->MxCsr; s.FltSave.MxCsr = sctx->FltSave.MxCsr; s.FltSave.ControlWord = sctx->FltSave.ControlWord;
 #else
@@ -2025,6 +2024,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
                 memcpy(s.ExtendedRegisters, sctx->ExtendedRegisters, 2); memcpy(s.ExtendedRegisters + 24, sctx->ExtendedRegisters + 24, 4);
 #endif
                 context_merge(&now, &s, sshown);
+                now.EFlags ^= (sctx->EFlags ^ sshown->EFlags) & 0x100;   /* (the other flags are the runtime's: its next branch reads them) */
             }
         } else context_merge(&now, sctx, sshown);
         tt_context_to_ucontext(&now, ucv);

@@ -128,9 +128,10 @@ process and its children always see each other.
   - One stopped in the runtime's part of `KiUserExceptionDispatcher` (no frame of the program calls it) shows the registers of the
     `CONTEXT` on its stack, at the dispatcher's first instruction, or on the way back (`NtContinue`) where that `CONTEXT` goes on. A
     `SetThreadContext` that moves it goes on with all that was shown and set (`show_dispatch`).
-    i386: the same for `RaiseException`, `RtlUnwind` and `NtContinue`, which show the program's last frame but never return to it
+    i386: the same for `RaiseException` and `RtlUnwind`, which show the program's last frame but never return to it
     (`pe_walk::gone`); x64 applies a Set there at the next look (`tt_pe_new`). Without a new Rip or Rsp only the trap flag, MXCSR and the
-    x87 control word are taken. `call_veh` holds a no-suspend region while a handler's reference has no entry in `veh_calls` yet.
+    x87 control word are taken. Not `NtContinue` on i386: the walk ends at ntdll's stub, most stops
+    in it show the thread's start address (SDU-2). `call_veh` holds a no-suspend region while a handler's reference has no entry in `veh_calls` yet.
 
 - **Calls into another process** (`src/hbroker.cpp`, `src/spawn.cpp`): memory, thread and context calls are done by the
   target's handle broker, a native thread that no suspension stops. `NtSuspendProcess`/`NtResumeProcess` therefore
