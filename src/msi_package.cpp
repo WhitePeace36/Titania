@@ -33,6 +33,7 @@
 #include "util/fnv1a.h"
 #include "util/win_path.h"
 #include "util/sized_read.h"
+#include "util/find_end.h"
 
 extern uint64_t tt_version_disk_fixed(LPCWSTR file);   /* version.cpp */
 extern bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8);   /* process_env.cpp */
@@ -4362,7 +4363,7 @@ static UINT act_move_files(Package *p)
                         if (!dname.empty()) used_dname = true;
                         if (safe_component(out)) transfer(with_bs(sdir) + fn, ddir + out);
                     }
-                }
+                } else if (const DWORD e = tt_get_last_error(); tt_find_broke_off(e) && e != 5 /* ERROR_ACCESS_DENIED: as before, not recorded */) return E_INSTALL_FAILURE;   /* at the first name */
                 return (UINT)ERROR_SUCCESS;
             }
             ustr from = with_bs(sdir) + sname;
