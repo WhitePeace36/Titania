@@ -524,6 +524,20 @@ bool probe_synthetic(Pad &p)
     return true;
 }
 
+std::string sysfs(const std::string &p);
+/* a capability bit (key, abs) of an input device as sysfs lists it: hexadecimal words of this process' long, the highest first;
+ * true if there is nothing to read */
+bool may_have(const std::string &node, const char *what, unsigned bit, unsigned or_bit)
+{
+    FILE *f = fopen(sysfs("/sys/class/input/" + node + "/device/capabilities/" + what).c_str(), "re");
+    if (!f) return true;
+    unsigned long w[KEY_CNT / LONG_BIT] = {};
+    unsigned n = 0;
+    while (n < KEY_CNT / LONG_BIT && fscanf(f, "%lx", &w[n]) == 1) n++;
+    fclose(f);
+    auto has = [&](unsigned b) { return b / LONG_BIT < n && (w[n - 1 - b / LONG_BIT] >> (b % LONG_BIT) & 1); };
+    return !n || has(bit) || has(or_bit);
+}
 void open_device(const std::string &path)
 {
     for (Pad *q : xi.pads) if (q->path == path) return;
@@ -532,6 +546,12 @@ void open_device(const std::string &path)
     Pad *p = new Pad();
     p->path = path;
     p->synthetic = S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode);
+    /* keyboards and mice are not opened: the close of an evdev node waits for the kernel (RCU, 8 ms and more), here on the
+     * thread of the game's first call */
+    if (!p->synthetic || getenv("TITANIA_SYSFS")) {
+        std::string node = path.substr(path.rfind('/') + 1);
+        if (access(path.c_str(), R_OK) || !may_have(node, "key", BTN_SOUTH, BTN_JOYSTICK) || !may_have(node, "abs", ABS_X, ABS_X)) { delete p; return; }
+    }
     if (S_ISSOCK(st.st_mode)) {   /* a socket: like the FIFO, but every process that connects gets the device */
         p->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         struct sockaddr_un a = {}; a.sun_family = AF_UNIX;
