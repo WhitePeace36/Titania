@@ -16,6 +16,7 @@
 #include "util/fd_io.h"
 #include "util/fnv1a.h"
 #include "util/pe_view.h"
+#include "util/pe_image.h"
 #include "nt_hook_call.h"
 #include "util/random.h"
 #include "util/str_is.h"
@@ -515,8 +516,11 @@ static void module_link(tt_module *m, bool redirected = false, bool dependency =
     const bool is_kernelbase = m->builtin && !strcasecmp(m->name, "kernelbase.dll");   /* kernel32 brings it */
     ULONG flags = LDRP_IN_LEGACY_LISTS | LDRP_IN_INDEXES;
     ULONG stamp = 0;
+    bool moved = m->builtin;
     if (m->base) {
         IMAGE_NT_HEADERS_N *nt = nt_headers(m->base);
+        moved = moved || tt_pe_kernel_relocates(nt->FileHeader.Characteristics, nt->OptionalHeader.DllCharacteristics, nt->OptionalHeader.SectionAlignment,
+                                                pe_dir(m->base, 14 /* COM descriptor */)->Size != 0);
         if (nt->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */) flags |= LDRP_IMAGE_DLL;
         stamp = nt->FileHeader.TimeDateStamp;
         if (TT_64 && (m->npdata > 0 || pe_dir(m->base, DIR_EXCEPTION)->Size > 0)) flags |= LDRP_IN_EXCEPTION_TABLE;
@@ -533,8 +537,9 @@ static void module_link(tt_module *m, bool redirected = false, bool dependency =
     if (redirected) flags |= LDRP_REDIRECTED;
     e->Flags = flags;
     e->TimeDateStamp = stamp;
-    /* the ImageBase of the header as Windows' memory manager maps it: a system DLL's is where it lies (sweep274) */
-    e->OriginalBase = m->original_base && !m->builtin ? (ULONG_PTR)m->original_base : (ULONG_PTR)m->base;
+    /* the ImageBase of the header as Windows' memory manager maps it: where a system DLL (sweep274) or any DYNAMIC_BASE
+     * image lies (probe_images, *.ldr.flags) */
+    e->OriginalBase = m->original_base && !moved ? (ULONG_PTR)m->original_base : (ULONG_PTR)m->base;
     e->LoadTime = ldr_now_filetime();
     e->BaseNameHashValue = ldr_hash_base_name(e->BaseDllName);
     e->LoadReason = (is_ntdll || is_kernelbase || dependency || (!m->builtin && m != tt_main_module && loading_exe_imports))

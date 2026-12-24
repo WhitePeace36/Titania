@@ -4524,6 +4524,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         if (self_process(h)) {
             if (tt_main_module && tt_main_module->unix_path)
                 ok = tt_spawn_process_image_info(tt_main_module->unix_path, sii, sii_sz);
+            if (ok && tt_main_module->entry) memcpy(sii, &tt_main_module->entry, sizeof(void *));   /* where it lies */
         } else {
             extern WCHAR *tt_image_of_handle(HANDLE process, bool native, DWORD *err);
             DWORD err = 0;
@@ -8569,27 +8570,142 @@ static WINAPI NTSTATUS_ tt_RtlAppendUnicodeStringToString(UNICODE_STRING *dst, c
 }
 /* ================================================================== kernel32 bits found together with these */
 
+struct SII {
+    void *TransferAddress;
+    ULONG ZeroBits;
+    SIZE_T MaximumStackSize, CommittedStackSize;
+    ULONG SubSystemType;
+    USHORT MinorSubsystemVersion, MajorSubsystemVersion;
+    USHORT MajorOperatingSystemVersion, MinorOperatingSystemVersion;
+    USHORT ImageCharacteristics, DllCharacteristics, Machine;
+    BYTE ImageContainsCode, ImageFlags;
+    ULONG LoaderFlags, ImageFileSize, CheckSum;
+};
+static_assert(sizeof(SII) == (TT_64 ? 64 : 48), "SECTION_IMAGE_INFORMATION size");
+static_assert(offsetof(SII, MaximumStackSize) == (TT_64 ? 0x10 : 0x08), "SII.MaximumStackSize");
+static_assert(offsetof(SII, SubSystemType) == (TT_64 ? 0x20 : 0x10), "SII.SubSystemType");
+static_assert(offsetof(SII, Machine) == (TT_64 ? 0x30 : 0x20), "SII.Machine");
+static_assert(offsetof(SII, LoaderFlags) == (TT_64 ? 0x34 : 0x24), "SII.LoaderFlags");
+/* the image information of a PE file, for NtQuerySection and a process's image (spawn.cpp); *file_base: its header's ImageBase */
+NTSTATUS tt_section_image_info(int fd, void *out, uint64_t *file_base)
+{
+    uint8_t dos[0x40];
+    if (!tt_pread_all(fd, dos, sizeof dos, 0) || dos[0] != 'M' || dos[1] != 'Z')
+        return (NTSTATUS_)0xC000007B;
+    uint32_t pe = 0; memcpy(&pe, dos + 0x3C, 4);
+    uint8_t coff[24];
+    if (pe > 0x10000000u || !tt_pread_all(fd, coff, sizeof coff, pe) || memcmp(coff, "PE\0\0", 4))
+        return (NTSTATUS_)0xC000007B;
+    uint16_t machine = 0, nsec = 0, ohsz = 0, chars = 0, magic = 0;
+    memcpy(&machine, coff + 4, 2);
+    memcpy(&nsec, coff + 6, 2);
+    memcpy(&ohsz, coff + 20, 2);
+    memcpy(&chars, coff + 22, 2);
+    uint8_t opt[240] = {};
+    size_t want_opt = ohsz < sizeof opt ? ohsz : sizeof opt;
+    if (want_opt < 96 || !tt_pread_all(fd, opt, want_opt, (uint64_t)pe + 24))
+        return (NTSTATUS_)0xC000007B;
+    memcpy(&magic, opt, 2);
+    if ((magic != 0x10Bu && magic != 0x20Bu) || ohsz < (magic == 0x20Bu ? 112 : 96)) return (NTSTATUS_)0xC000007B;
+    uint32_t size_of_code = 0, entry_rva = 0, sec_align = 0, checksum = 0, num_rva = 0;
+    uint16_t os_maj = 0, os_min = 0, sub_maj = 0, sub_min = 0, subsys = 0, dll_chars = 0;
+    uint64_t image_base = 0, stk_res = 0, stk_com = 0;
+    memcpy(&size_of_code, opt + 4, 4);
+    memcpy(&entry_rva, opt + 16, 4);
+    memcpy(&sec_align, opt + 32, 4);
+    memcpy(&os_maj, opt + 40, 2); memcpy(&os_min, opt + 42, 2);
+    memcpy(&sub_maj, opt + 48, 2); memcpy(&sub_min, opt + 50, 2);
+    memcpy(&checksum, opt + 64, 4);
+    memcpy(&subsys, opt + 68, 2); memcpy(&dll_chars, opt + 70, 2);
+    size_t dd_off = 0;
+    if (magic == 0x10Bu) {
+        uint32_t b32 = 0, r32 = 0, c32 = 0;
+        memcpy(&b32, opt + 28, 4); memcpy(&r32, opt + 72, 4); memcpy(&c32, opt + 76, 4);
+        memcpy(&num_rva, opt + 92, 4);
+        dd_off = 96;
+        image_base = b32; stk_res = r32; stk_com = c32;
+    } else {
+        memcpy(&image_base, opt + 24, 8); memcpy(&stk_res, opt + 72, 8); memcpy(&stk_com, opt + 80, 8);
+        memcpy(&num_rva, opt + 108, 4);
+        dd_off = 112;
+    }
+    *file_base = image_base;
+    bool sec_has_exec = false;
+    uint32_t com_rva = 0, com_sz = 0;
+    if (num_rva > 14 && want_opt >= dd_off + 15 * 8) {
+        memcpy(&com_rva, opt + dd_off + 14 * 8, 4);
+        memcpy(&com_sz, opt + dd_off + 14 * 8 + 4, 4);
+    }
+    bool cor_present = (com_rva != 0 && com_sz != 0);
+    uint32_t cor_file_off = 0;
+    bool cor_in_sec = false;
+    for (uint16_t si = 0; si < nsec && si < 256; si++) {
+        uint8_t sh[40];
+        if (!tt_pread_all(fd, sh, sizeof sh, (uint64_t)pe + 24 + ohsz + si * 40u)) break;
+        uint32_t vs = 0, va = 0, raw = 0, ptr = 0, sch = 0;
+        memcpy(&vs, sh + 8, 4); memcpy(&va, sh + 12, 4); memcpy(&raw, sh + 16, 4);
+        memcpy(&ptr, sh + 20, 4); memcpy(&sch, sh + 36, 4);
+        if (sch & 0x20000000u /* IMAGE_SCN_MEM_EXECUTE */) sec_has_exec = true;
+        uint32_t span = vs ? vs : raw;
+        if (cor_present && !cor_in_sec && com_rva >= va && com_rva - va < span && (com_rva - va) < raw) {
+            cor_file_off = ptr + (com_rva - va);
+            cor_in_sec = true;
+        }
+    }
+    uint16_t cor_maj = 0, cor_min = 0;
+    uint32_t cor_flags = 0;
+    bool cor_hdr_ok = false;
+    if (cor_present && cor_in_sec) {
+        uint8_t cor[20] = {};
+        if (tt_pread_all(fd, cor, sizeof cor, cor_file_off)) {
+            memcpy(&cor_maj, cor + 4, 2);
+            memcpy(&cor_min, cor + 6, 2);
+            memcpy(&cor_flags, cor + 16, 4);
+            cor_hdr_ok = true;
+        }
+    }
+    SII sii = {};
+    if (!TT_64 && magic == 0x20Bu) {
+        /* WoW64 NtQuerySection(SectionImageInformation) reports fixed 32-bit thunk sentinels for PE32+ images. */
+        sii.TransferAddress = (void *)(uintptr_t)0x81231234u;
+        sii.MaximumStackSize = 0x100000u;
+        sii.CommittedStackSize = 0x10000u;
+    } else {
+        sii.TransferAddress = (void *)(uintptr_t)(image_base + entry_rva);
+        sii.MaximumStackSize = (SIZE_T)stk_res;
+        sii.CommittedStackSize = (SIZE_T)stk_com;
+    }
+    sii.SubSystemType = subsys;
+    sii.MinorSubsystemVersion = sub_min; sii.MajorSubsystemVersion = sub_maj;
+    sii.MajorOperatingSystemVersion = os_maj; sii.MinorOperatingSystemVersion = os_min;
+    sii.ImageCharacteristics = chars; sii.DllCharacteristics = dll_chars; sii.Machine = machine;
+    bool flat = sec_align && (sec_align % 4096u) != 0;
+    sii.ImageContainsCode = (size_of_code || entry_rva || flat || sec_has_exec) ? 1 : 0;
+    bool il_only = cor_hdr_ok && (cor_flags & 1u /* COMIMAGE_FLAGS_ILONLY */) &&
+                   (cor_maj > 2 || (cor_maj == 2 && cor_min >= 5));
+    bool native_ready = il_only && magic == 0x10Bu && !(cor_flags & 2u /* COMIMAGE_FLAGS_32BITREQUIRED */);
+    bool prefer_32 = il_only && magic == 0x10Bu && (cor_flags & 0x20000u /* COMIMAGE_FLAGS_32BITPREFERRED */);
+    bool dyn_reloc = (dll_chars & 0x0040u /* IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE */) &&
+                     !flat && !cor_present;
+    sii.ImageFlags = (native_ready ? 0x01u : 0u) |
+                     (il_only ? 0x02u : 0u) |
+                     (dyn_reloc ? 0x04u : 0u) |
+                     (flat ? 0x08u : 0u) |
+                     (prefer_32 ? 0x20u : 0u);
+    sii.LoaderFlags = cor_present ? 1u : 0u;
+    struct stat st;
+    if (!fstat(fd, &st))
+        sii.ImageFileSize = st.st_size > 0xFFFFFFFFll ? 0xFFFFFFFFu : (ULONG)st.st_size;
+    sii.CheckSum = checksum;
+    memcpy(out, &sii, sizeof sii);
+    return ST_SUCCESS;
+}
+
 /* SectionBasicInformation (0) and SectionImageInformation (1, for SEC_IMAGE sections) */
 static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T len, SIZE_T *ret)
 {
     struct SBI { void *BaseAddress; ULONG AllocationAttributes; alignas(8) LONGLONG MaximumSize; };
-    struct SII {
-        void *TransferAddress;
-        ULONG ZeroBits;
-        SIZE_T MaximumStackSize, CommittedStackSize;
-        ULONG SubSystemType;
-        USHORT MinorSubsystemVersion, MajorSubsystemVersion;
-        USHORT MajorOperatingSystemVersion, MinorOperatingSystemVersion;
-        USHORT ImageCharacteristics, DllCharacteristics, Machine;
-        BYTE ImageContainsCode, ImageFlags;
-        ULONG LoaderFlags, ImageFileSize, CheckSum;
-    };
     static_assert(sizeof(SBI) == (TT_64 ? 24 : 16), "SECTION_BASIC_INFORMATION size");
-    static_assert(sizeof(SII) == (TT_64 ? 64 : 48), "SECTION_IMAGE_INFORMATION size");
-    static_assert(offsetof(SII, MaximumStackSize) == (TT_64 ? 0x10 : 0x08), "SII.MaximumStackSize");
-    static_assert(offsetof(SII, SubSystemType) == (TT_64 ? 0x20 : 0x10), "SII.SubSystemType");
-    static_assert(offsetof(SII, Machine) == (TT_64 ? 0x30 : 0x20), "SII.Machine");
-    static_assert(offsetof(SII, LoaderFlags) == (TT_64 ? 0x34 : 0x24), "SII.LoaderFlags");
     NTSTATUS pst = 0;
     if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return (NTSTATUS_)pst;
     SIZE_T need = 0;
@@ -8627,119 +8743,17 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
             if (ret) memcpy(ret, &need, sizeof need);
             return ST_SUCCESS;
         }
-        uint8_t dos[0x40];
-        if (!tt_pread_all(o->u.mapping.fd, dos, sizeof dos, 0) || dos[0] != 'M' || dos[1] != 'Z')
-            return (NTSTATUS_)0xC000007B;
-        uint32_t pe = 0; memcpy(&pe, dos + 0x3C, 4);
-        uint8_t coff[24];
-        if (pe > 0x10000000u || !tt_pread_all(o->u.mapping.fd, coff, sizeof coff, pe) || memcmp(coff, "PE\0\0", 4))
-            return (NTSTATUS_)0xC000007B;
-        uint16_t machine = 0, nsec = 0, ohsz = 0, chars = 0, magic = 0;
-        memcpy(&machine, coff + 4, 2);
-        memcpy(&nsec, coff + 6, 2);
-        memcpy(&ohsz, coff + 20, 2);
-        memcpy(&chars, coff + 22, 2);
-        uint8_t opt[240] = {};
-        size_t want_opt = ohsz < sizeof opt ? ohsz : sizeof opt;
-        if (want_opt < 96 || !tt_pread_all(o->u.mapping.fd, opt, want_opt, (uint64_t)pe + 24))
-            return (NTSTATUS_)0xC000007B;
-        memcpy(&magic, opt, 2);
-        if ((magic != 0x10Bu && magic != 0x20Bu) || ohsz < (magic == 0x20Bu ? 112 : 96)) return (NTSTATUS_)0xC000007B;
-        uint32_t size_of_code = 0, entry_rva = 0, sec_align = 0, checksum = 0, num_rva = 0;
-        uint16_t os_maj = 0, os_min = 0, sub_maj = 0, sub_min = 0, subsys = 0, dll_chars = 0;
-        uint64_t image_base = 0, stk_res = 0, stk_com = 0;
-        memcpy(&size_of_code, opt + 4, 4);
-        memcpy(&entry_rva, opt + 16, 4);
-        memcpy(&sec_align, opt + 32, 4);
-        memcpy(&os_maj, opt + 40, 2); memcpy(&os_min, opt + 42, 2);
-        memcpy(&sub_maj, opt + 48, 2); memcpy(&sub_min, opt + 50, 2);
-        memcpy(&checksum, opt + 64, 4);
-        memcpy(&subsys, opt + 68, 2); memcpy(&dll_chars, opt + 70, 2);
-        size_t dd_off = 0;
-        if (magic == 0x10Bu) {
-            uint32_t b32 = 0, r32 = 0, c32 = 0;
-            memcpy(&b32, opt + 28, 4); memcpy(&r32, opt + 72, 4); memcpy(&c32, opt + 76, 4);
-            memcpy(&num_rva, opt + 92, 4);
-            dd_off = 96;
-            image_base = b32; stk_res = r32; stk_com = c32;
-        } else {
-            memcpy(&image_base, opt + 24, 8); memcpy(&stk_res, opt + 72, 8); memcpy(&stk_com, opt + 80, 8);
-            memcpy(&num_rva, opt + 108, 4);
-            dd_off = 112;
-        }
+        SII sii; uint64_t file_base = 0;
+        if (NTSTATUS_ st = tt_section_image_info(o->u.mapping.fd, &sii, &file_base)) return st;
         if (cls == 3) {   /* SectionOriginalBaseInformation (x64) */
-            ULONG_PTR orig = (ULONG_PTR)image_base;
+            ULONG_PTR orig = (ULONG_PTR)file_base;
             memcpy(buf, &orig, sizeof orig);
             if (ret) memcpy(ret, &need, sizeof need);
             return ST_SUCCESS;
         }
-        bool sec_has_exec = false;
-        uint32_t com_rva = 0, com_sz = 0;
-        if (num_rva > 14 && want_opt >= dd_off + 15 * 8) {
-            memcpy(&com_rva, opt + dd_off + 14 * 8, 4);
-            memcpy(&com_sz, opt + dd_off + 14 * 8 + 4, 4);
-        }
-        bool cor_present = (com_rva != 0 && com_sz != 0);
-        uint32_t cor_file_off = 0;
-        bool cor_in_sec = false;
-        for (uint16_t si = 0; si < nsec && si < 256; si++) {
-            uint8_t sh[40];
-            if (!tt_pread_all(o->u.mapping.fd, sh, sizeof sh, (uint64_t)pe + 24 + ohsz + si * 40u)) break;
-            uint32_t vs = 0, va = 0, raw = 0, ptr = 0, sch = 0;
-            memcpy(&vs, sh + 8, 4); memcpy(&va, sh + 12, 4); memcpy(&raw, sh + 16, 4);
-            memcpy(&ptr, sh + 20, 4); memcpy(&sch, sh + 36, 4);
-            if (sch & 0x20000000u /* IMAGE_SCN_MEM_EXECUTE */) sec_has_exec = true;
-            uint32_t span = vs ? vs : raw;
-            if (cor_present && !cor_in_sec && com_rva >= va && com_rva - va < span && (com_rva - va) < raw) {
-                cor_file_off = ptr + (com_rva - va);
-                cor_in_sec = true;
-            }
-        }
-        uint16_t cor_maj = 0, cor_min = 0;
-        uint32_t cor_flags = 0;
-        bool cor_hdr_ok = false;
-        if (cor_present && cor_in_sec) {
-            uint8_t cor[20] = {};
-            if (tt_pread_all(o->u.mapping.fd, cor, sizeof cor, cor_file_off)) {
-                memcpy(&cor_maj, cor + 4, 2);
-                memcpy(&cor_min, cor + 6, 2);
-                memcpy(&cor_flags, cor + 16, 4);
-                cor_hdr_ok = true;
-            }
-        }
-        SII sii = {};
-        if (!TT_64 && magic == 0x20Bu) {
-            /* WoW64 NtQuerySection(SectionImageInformation) reports fixed 32-bit thunk sentinels for PE32+ images. */
-            sii.TransferAddress = (void *)(uintptr_t)0x81231234u;
-            sii.MaximumStackSize = 0x100000u;
-            sii.CommittedStackSize = 0x10000u;
-        } else {
-            sii.TransferAddress = (void *)(uintptr_t)(image_base + entry_rva);
-            sii.MaximumStackSize = (SIZE_T)stk_res;
-            sii.CommittedStackSize = (SIZE_T)stk_com;
-        }
-        sii.SubSystemType = subsys;
-        sii.MinorSubsystemVersion = sub_min; sii.MajorSubsystemVersion = sub_maj;
-        sii.MajorOperatingSystemVersion = os_maj; sii.MinorOperatingSystemVersion = os_min;
-        sii.ImageCharacteristics = chars; sii.DllCharacteristics = dll_chars; sii.Machine = machine;
-        bool flat = sec_align && (sec_align % 4096u) != 0;
-        sii.ImageContainsCode = (size_of_code || entry_rva || flat || sec_has_exec) ? 1 : 0;
-        bool il_only = cor_hdr_ok && (cor_flags & 1u /* COMIMAGE_FLAGS_ILONLY */) &&
-                       (cor_maj > 2 || (cor_maj == 2 && cor_min >= 5));
-        bool native_ready = il_only && magic == 0x10Bu && !(cor_flags & 2u /* COMIMAGE_FLAGS_32BITREQUIRED */);
-        bool prefer_32 = il_only && magic == 0x10Bu && (cor_flags & 0x20000u /* COMIMAGE_FLAGS_32BITPREFERRED */);
-        bool dyn_reloc = (dll_chars & 0x0040u /* IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE */) &&
-                         !flat && !cor_present;
-        sii.ImageFlags = (native_ready ? 0x01u : 0u) |
-                         (il_only ? 0x02u : 0u) |
-                         (dyn_reloc ? 0x04u : 0u) |
-                         (flat ? 0x08u : 0u) |
-                         (prefer_32 ? 0x20u : 0u);
-        sii.LoaderFlags = cor_present ? 1u : 0u;
-        struct stat st;
-        if (!fstat(o->u.mapping.fd, &st))
-            sii.ImageFileSize = st.st_size > 0xFFFFFFFFll ? 0xFFFFFFFFu : (ULONG)st.st_size;
-        sii.CheckSum = checksum;
+        extern uint64_t tt_section_module_base(int fd);
+        if (uint64_t at = tt_section_module_base(o->u.mapping.fd))   /* the image Windows relocated for the module (probe_images, *.section.image.information) */
+            sii.TransferAddress = (void *)((uintptr_t)sii.TransferAddress + (uintptr_t)(at - file_base));
         memcpy(buf, &sii, sizeof sii);
         if (ret) memcpy(ret, &need, sizeof need);
         return ST_SUCCESS;

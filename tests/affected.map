@@ -10412,4 +10412,9 @@ src/loader_image.cpp           ^test_image_bytes_1440\b
 src/loader_api.cpp             ^test_image_bytes_1440 bytes\b
 src/file_map.cpp               ^test_image_bytes_1440\b
 src/util/pe_image.h            ^test_image_bytes_1440\b
+src/loader.cpp                 ^test_image_bytes_1440 moved\b
+src/ntdll.cpp                  ^test_image_bytes_1440 moved\b
+src/spawn.cpp                  ^test_image_bytes_1440 moved\b
+src/share.cpp                  ^test_image_bytes_1440 moved\b
+src/kernel32_vm.cpp            ^test_image_bytes_1440 moved\b
 tests/test_image_bytes_1440.c  ^test_image_bytes_1440\b
