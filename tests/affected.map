@@ -10584,3 +10584,11 @@ src/file_path.cpp              ^test_lists_1440\b
 tests/test_lists_1440.c        ^test_lists_1440\b
 tests/lists.sh                 ^test_lists_1440\b
 tests/list_faults.c            ^test_lists_1440\b
+# test_thread_end_1440: what a thread leaves behind when it ends (FLS callbacks, registry notifications, I/O of DLL_THREAD_ATTACH)
+src/process.cpp                ^(test_thread_end_1440|unixcall)\b
+src/process_thread.cpp         ^test_thread_end_1440\b
+src/process_suspend.cpp        ^test_thread_end_1440\b
+src/sync.cpp                   ^test_thread_end_1440\b
+src/registry.cpp               ^test_thread_end_1440 notify\b
+src/iocp.cpp                   ^test_thread_end_1440 attach\b
+tests/test_thread_end_1440.c   ^test_thread_end_1440\b
