@@ -111,6 +111,9 @@ static void labels(void)
     CHECK(label(q40000) == 3 && volume(q40000) == 3, "a name of 40000 characters, W");
     CHECK(label_a(a40000) == 87, "a name of 40000 characters, SetVolumeLabelA");
     DeleteFileW(L"C:\\tt.ini");
+    CHECK(GetCurrentDirectoryW(400, w) && SetCurrentDirectoryW(L"C:\\"), "C:\\: %lu", GetLastError());
+    CHECK(volume(L"\\") == 3 && volume(L".\\") == 3, "a relative name for the root: %lu, %lu", volume(L"\\"), volume(L".\\"));   /* (as always; not recorded on Windows) */
+    CHECK(SetCurrentDirectoryW(w), "%ls: %lu", w, GetLastError());
     /* roots that are none in other ways: refused with one error */
     static const WCHAR *const other[] = { L"Q:\\", L"C:\\windows\\", L"\\\\?\\" NO_VOLUME L"\\" };
     for (int i = 0; i < 3; i++) { const DWORD e = volume(other[i]), l = label(other[i]); CHECK(e && l == e, "SetVolumeLabel(%ls): %lu, GetVolumeInformation %lu", other[i], l, e); }

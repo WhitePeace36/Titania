@@ -2157,7 +2157,7 @@ __attribute__((noinline)) bool tt_volume_root(LPCWSTR r, int *drive)   /* false:
     const auto letter = [](const WCHAR *s) { return (s[0] | 0x20) >= 'a' && (s[0] | 0x20) <= 'z' && s[1] == ':'; };
     if (!letter(p) && p == r && !(sep(p[0]) && sep(p[1]))) {   /* a relative name: checked as the path it stands for (recorded: run21 sweep333 q1440.p2) */
         const DWORD n = tt_GetFullPathNameW(p, MAX_PATH * 4, cur, NULL);
-        if (!n || n >= MAX_PATH * 4) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
+        if (!n || n >= MAX_PATH * 4 || (letter(cur) && !cur[3])) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }   /* ("\\" or ".\\" for the root itself: not recorded, 3 as always) */
         p = cur;
     }
     if (!letter(p)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
