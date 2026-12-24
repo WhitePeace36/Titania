@@ -3141,6 +3141,7 @@ static void *win_main_thread(void *p)
             else free(su);
         }
     }
+    { extern void tt_share_settle(bool own); tt_share_settle(false); }   /* PC-1: files left by killed DELETE_ON_CLOSE processes */
     tt_proclist_register();
     { extern void tt_anticheat_process_start(void); tt_anticheat_process_start(); }   /* EOS Easy Anti-Cheat's pid record, after the process list entry it leads to (anticheat.cpp) */
     { extern void tt_anticheat_image_ready(bool mapped); tt_anticheat_image_ready(true); }   /* and the process's name: the original thread gives it (anticheat.cpp) */

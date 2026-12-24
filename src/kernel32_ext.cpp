@@ -359,6 +359,7 @@ extern void tt_link_mark_set(const char *path, ULONG tag, bool dir);   /* file_p
 extern void tt_link_rtarget_set(const char *path, uint32_t flags, const std::string &sub, const std::string &print);   /* file_path.cpp */
 extern void tt_ci_cache_invalidate_dir(const char *unix_path);   /* process_env.cpp */
 static bool w_has_trailing_sep(const WCHAR *w) { size_t n = tt_wcslen(w); return n > 0 && (w[n - 1] == '\\' || w[n - 1] == '/'); }
+extern void tt_share_two_names(const struct stat &st, const char *existing_path);   /* share.cpp */
 static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, void *sa)
 {
     (void)sa;
@@ -385,7 +386,7 @@ static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, vo
     if (t_dir) { free(l); free(t); return set_error_ret(ERROR_ACCESS_DENIED, FALSE); }
     if (w_has_trailing_sep(target)) { free(l); free(t); return set_error_ret(267 /* ERROR_DIRECTORY */, FALSE); }
     DWORD e = !::link(t, l) ? 0 : errno == EEXIST ? ERROR_ALREADY_EXISTS : errno == EPERM && tt_fat_name(t) ? ERROR_INVALID_FUNCTION : tt_path_error(l, errno);
-    if (!e) tt_ci_cache_invalidate_dir(l);
+    if (!e) { tt_ci_cache_invalidate_dir(l); tt_share_two_names(tst, t); }
     free(l); free(t);
     return e ? set_error_ret(e, FALSE) : TRUE;
 }

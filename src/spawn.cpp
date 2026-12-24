@@ -228,6 +228,7 @@ static uint8_t probe_pe_wow64(const std::string &path)
 /* The process objects of this process (not those of itself): a process has one object, however often it is opened, as on
  * Windows. (Bug: each OpenProcess of another process made its own, which stayed, with its descriptor, until that process
  * ended: a program that polls another one ran out of descriptors.) No reference: an object leaves the list when it goes */
+extern void tt_share_before_kill(pid_t pid, uint64_t start);   /* share.cpp */
 namespace {
 std::vector<tt_object *> process_objects;   /* process_objects_lock */
 pthread_mutex_t process_objects_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -358,6 +359,13 @@ void exit_code_keep(const tt_object *o, tt_exit_ref e)
     tt::ScopedLock lk(proc_times_lock);
     if (auto it = proc_times_map.find(o); it != proc_times_map.end()) it->second.exit = std::move(e);
 }
+/* its start as tt_proc_start has it, 0: not known */
+uint64_t process_start(const tt_object *o)
+{
+    tt::ScopedLock lk(proc_times_lock);
+    auto it = proc_times_map.find(o);
+    return it == proc_times_map.end() ? 0 : it->second.start;
+}
 /* ends the process with code; when another end came first its code stays. by_job: as a member of a job that ends */
 void end_process(tt_object *o, uint32_t code, bool by_job = false)
 {
@@ -367,6 +375,7 @@ void end_process(tt_object *o, uint32_t code, bool by_job = false)
     if (by_job && e) tt_exit_by_job(e);   /* (first: a program it is just creating looks when it is gone) */
     const bool first = !e || tt_exit_claim(e.get(), code);
     if (sh && (!first || !tt_spawn_claim_exit(sh, code))) return;   /* (it is on its way out: it saves its registry) */
+    tt_share_before_kill(o->u.process.pid, process_start(o));
     pidfd_kill(o->u.process.pidfd, SIGKILL);
 }
 /* once everything about it is set: from here on find_process gives it to other threads (bug: they got a host process's before `host` was set) */
@@ -567,8 +576,12 @@ static bool object_export_obj(HANDLE h, DWORD rights, tt_object *o, tt_inherit_e
                 e->flags |= (1u << 24);
         }
         extern bool tt_share_info(tt_object *o, uint8_t *acc, uint8_t *deny);
+        extern uint64_t tt_share_export(tt_object *o);
         uint8_t acc, deny;   /* the receiver registers the open's share state too (share.cpp) */
-        if (tt_share_info(o, &acc, &deny)) e->flags |= 0x8000u | (uint32_t)acc << 8 | (uint32_t)deny << 11;
+        if (tt_share_info(o, &acc, &deny)) {
+            e->flags |= 0x8000u | (uint32_t)acc << 8 | (uint32_t)deny << 11;
+            if (!o->u.file.link) e->b = tt_share_export(o);   /* DELR-3/SHR-R5: shared FILE_OBJECT id (0x8000u is never a pipe) */
+        }
         break;
     }
     case TT_OBJ_MAPPING: {
@@ -832,7 +845,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         o->u.file.overlapped = e->flags & 1; o->u.file.append = (e->flags & 2) != 0;
         { uint8_t pf = (uint8_t)((e->flags >> 22) & 3u); __atomic_or_fetch(&o->port_flags, (uint8_t)(pf | TT_PORT_ELSEWHERE), __ATOMIC_RELEASE); }
         o->u.file.link = (uint8_t)((e->flags >> 16) & 3);
-        if (e->b) { extern void tt_pipe_anon_import(tt_object *o, uint64_t state); tt_pipe_anon_import(o, e->b); }
+        if (e->b && !(e->flags & 0x8000u)) { extern void tt_pipe_anon_import(tt_object *o, uint64_t state); tt_pipe_anon_import(o, e->b); }
         o->u.file.is_dir = (e->flags & (1u << 18)) != 0;
         o->u.file.unbuffered = (e->flags & (1u << 19)) != 0;
         o->u.file.delete_on_close = (e->flags & (1u << 20)) != 0;
@@ -840,7 +853,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         tt_file_set_mode_extra(o, (e->flags >> 26) & 0x1Eu);
         if ((e->flags & (1u << 24)) && path && *path) tt_object_sd_import(o, path);
         else if (path) o->u.file.path = strdup(path);
-        if (e->flags & 0x8000u) { extern void tt_share_adopt(tt_object *o, uint8_t acc, uint8_t deny); tt_share_adopt(o, (e->flags >> 8) & 7, (e->flags >> 11) & 7); }
+        if (e->flags & 0x8000u) { extern void tt_share_adopt_ex(tt_object *o, uint8_t acc, uint8_t deny, uint64_t obj_id); tt_share_adopt_ex(o, (e->flags >> 8) & 7, (e->flags >> 11) & 7, e->b); }
         break;
     case TT_OBJ_MAPPING:
         if (fd < 0) break;
@@ -1106,6 +1119,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
  * follow-up): the handle broker serves a request from one of our children with the lower of the level it claims
  * and this one, so a sandboxed child (Chromium's renderer) cannot claim more than it was started with. Keyed by pid
  * and start time (a reused pid is not the child). Not a boundary beyond our own children (see hbroker.cpp). */
+extern void tt_share_before_kill(pid_t pid, uint64_t start);   /* share.cpp */
 namespace {
 struct child_il_entry { uint64_t start; DWORD il; };
 std::unordered_map<pid_t, child_il_entry> child_ils;
@@ -1698,7 +1712,8 @@ static void process_finish(tt_object *o, bool from_monitor)
     tt_object *mt = o->u.process.main_thread;
     o->u.process.main_thread = NULL;
     tt_obj_unlock(o);
-    /* before a waiter runs: a program may end at once after its wait, and the line with it */
+    /* before a waiter runs: its files are closed, those with DELETE_ON_CLOSE gone; a program may end at once after its wait, and the line with it */
+    { extern void tt_share_settle(bool own); tt_share_settle(false); }
     if (have && si.si_code != CLD_EXITED)   /* waitid: si_status is WTERMSIG, CLD_DUMPED is WCOREDUMP */
         TT_TRACE("child %d ended: exit code %#x (signal %d, core dumped %d)\n", (int)o->u.process.pid, code, si.si_status, (int)(si.si_code == CLD_DUMPED));
     else TT_TRACE("child %d ended: exit code %#x\n", (int)o->u.process.pid, code);
@@ -2581,9 +2596,12 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     std::vector<tt_share_hold> holds;
     struct stat hst;
     for (const struct stat &s : sections) tt_share_hand_over(holds, s, 0, 0, false, true);
+    extern void tt_share_hand_over_obj(std::vector<tt_share_hold> &v, int fd, const struct stat &st, uint64_t obj_id);
     for (const tt_inherit_entry &e : inh)
-        if ((e.type & 0xFFFFu) == TT_OBJ_FILE && (e.flags & 0x8010u) == 0x8000u && !fstat(inh_fds[e.fd_slot], &hst))
+        if ((e.type & 0xFFFFu) == TT_OBJ_FILE && (e.flags & 0x8010u) == 0x8000u && !fstat(inh_fds[e.fd_slot], &hst)) {
             tt_share_hand_over(holds, hst, (e.flags >> 8) & 7, (e.flags >> 11) & 7, false);
+            if (e.b && !(e.flags & (3u << 16))) tt_share_hand_over_obj(holds, inh_fds[e.fd_slot], hst, e.b);
+        }
     if (!stat(opt.exe.c_str(), &hst)) tt_share_hand_over(holds, hst, 0, 0, true);
     for (const tt_share_hold &h : holds) {
         tt_inherit_entry e = {};
