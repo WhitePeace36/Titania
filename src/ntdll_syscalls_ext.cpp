@@ -1962,7 +1962,7 @@ static WINAPI NTSTATUS tt_NtSetVolumeInformationFile(HANDLE h, IOSB_ *iosb, cons
 namespace {
 DWORD g_user_lcid = 0;
 DWORD g_sys_lcid  = 0;
-WORD  g_user_ui   = 0;
+WORD  g_user_ui   = 0, g_install_ui = 0;   /* the display language, not the locale of the formats */
 
 void init_nls_defaults()
 {
@@ -1975,7 +1975,10 @@ void init_nls_defaults()
         DWORD sl = gs ? gs() : 0x0409;
         __atomic_store_n(&g_user_lcid, ul ? ul : 0x0409, __ATOMIC_RELEASE);
         __atomic_store_n(&g_sys_lcid,  sl ? sl : 0x0409, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_user_ui,   (WORD)(ul ? ul : 0x0409), __ATOMIC_RELEASE);
+        auto gui = (WORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetUserDefaultUILanguage");
+        WORD ui = gui ? gui() : 0x0409;
+        __atomic_store_n(&g_user_ui, ui, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_install_ui, ui, __ATOMIC_RELEASE);
     });
 }
 
@@ -2021,7 +2024,7 @@ static WINAPI NTSTATUS tt_NtQueryInstallUILanguage(WORD *lang)
     NTSTATUS st = 0;
     if (!probe_wr(lang, sizeof *lang, &st)) return st;
     init_nls_defaults();
-    WORD v = (WORD)__atomic_load_n(&g_sys_lcid, __ATOMIC_ACQUIRE);
+    WORD v = __atomic_load_n(&g_install_ui, __ATOMIC_ACQUIRE);
     memcpy(lang, &v, sizeof v);
     return ST_OK;
 }
