@@ -4,6 +4,8 @@
  *             (bugs: such a stop showed the thread's start address and registers of the runtime; one of the handlers was gone afterwards)
  *   flags     SetThreadContext sets only the trap flag at the dispatcher's entry, the int3 had CF, ZF, SF and OF set and many SEH frames are asked
  *             behind the vectored handlers (bug: the dispatcher went on with the program's flags and the exception was unhandled)
+ *   late      a trap flag set behind the last frame's answer raises a single step, too. RED, 32-bit nearly always, 64-bit about 1 in 100 such stops, and
+ *             so not in run_tests.sh yet: row SDV-1, older than the parts above (the exception's CONTEXT is loaded and the trap flag is gone)
  *   raise     stops as in dispatch with RaiseException (bug, 32-bit: nearly every stop showed the start address)
  *   calls     a thread that calls GetProcessHeap all the time (bug, 32-bit: some stops showed the start address) */
 #include <windows.h>
@@ -251,31 +253,33 @@ static void test_stops(int more)
     }
     CHECK(ended == 30, "TerminateThread ended %d of 30", ended);
 }
-/* flags_int3: an int3 with CF, PF, AF, ZF, SF and OF set, returns the flags behind it. framed_int3: the same below FRAMES frames with on_frame */
-enum { FRAMES = sizeof(void *) == 4 ? 200 : 12, FLAGS = 0x8d5 };   /* so many that a stop comes while they are still asked */
+/* flags_int3: an int3 (int3_done behind it) with CF, PF, AF, ZF, SF and OF set, returns the flags behind it. framed_int3: the same below depth frames with on_frame */
+enum { FRAMES = 200, FLAGS = 0x8d5 };
+static int depth;   /* up to FRAMES, so many that a stop comes while they are still asked */
+extern char int3_done[];
 ULONG_PTR flags_int3(void);
 int on_frame(EXCEPTION_RECORD *r, void *frame, CONTEXT *c, void *d)
 {
     (void)frame; (void)d;
-    if (r->ExceptionCode != STATUS_BREAKPOINT || ++asked < FRAMES) return 1;   /* ExceptionContinueSearch */
+    if (r->ExceptionCode != STATUS_BREAKPOINT || ++asked < depth) return 1;   /* ExceptionContinueSearch */
     c->IP = (ULONG_PTR)r->ExceptionAddress + 1;
     InterlockedIncrement(&hits);
     return 0;
 }
 #ifdef _WIN64
-__asm__(".text\n.globl flags_int3\nflags_int3:\n    pushq $0xad7\n    popfq\n    int3\n    pushfq\n    pop %rax\n    ret\n"
+__asm__(".text\n.globl flags_int3\nflags_int3:\n    pushq $0xad7\n    popfq\n    int3\n.globl int3_done\nint3_done:\n    pushfq\n    pop %rax\n    ret\n"
         ".globl frames\n.seh_proc frames\nframes:\n    sub $0x28, %rsp\n    .seh_stackalloc 0x28\n    .seh_handler on_frame, @except\n    .seh_endprologue\n"
         "    dec %ecx\n    jz 1f\n    call frames\n    jmp 2f\n1:  call flags_int3\n2:  nop\n    add $0x28, %rsp\n    ret\n    .seh_endproc\n");
 ULONG_PTR frames(int n);
-static ULONG_PTR framed_int3(void) { return frames(FRAMES); }
+static ULONG_PTR framed_int3(void) { return frames(depth); }
 #else
-__asm__(".text\n.globl _flags_int3\n_flags_int3:\n    pushl $0xad7\n    popfl\n    int3\n    pushfl\n    pop %eax\n    ret\n");
+__asm__(".text\n.globl _flags_int3\n_flags_int3:\n    pushl $0xad7\n    popfl\n    int3\n.globl _int3_done\n_int3_done:\n    pushfl\n    pop %eax\n    ret\n");
 static ULONG_PTR framed_int3(void)
 {
     struct { void *next, *handler; } volatile f[FRAMES];
     NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
     void *old = tib->ExceptionList;
-    for (int i = 0; i < FRAMES; i++) { f[i].next = i + 1 < FRAMES ? (void *)&f[i + 1] : old; f[i].handler = on_frame; }
+    for (int i = 0; i < depth; i++) { f[i].next = i + 1 < depth ? (void *)&f[i + 1] : old; f[i].handler = on_frame; }
     *(void *volatile *)&tib->ExceptionList = (void *)&f[0];
     const ULONG_PTR flags = flags_int3();
     *(void *volatile *)&tib->ExceptionList = old;
@@ -285,7 +289,7 @@ static ULONG_PTR framed_int3(void)
 static DWORD WINAPI framed_storm(void *p)
 {
     (void)p;
-    while (!stop) { asked = 0; lost += (framed_int3() & FLAGS) != FLAGS || asked != FRAMES; }
+    while (!stop) { asked = 0; lost += (framed_int3() & FLAGS) != FLAGS || asked != depth; }
     return 0;
 }
 static void test_flags(void)
@@ -293,8 +297,9 @@ static void test_flags(void)
     const ULONG_PTR kued = (ULONG_PTR)GetProcAddress(GetModuleHandleA("ntdll.dll"), "KiUserExceptionDispatcher");
     for (int i = 0; i < 30; i++) AddVectoredExceptionHandler(1, mark);
     framed = 1;
+    depth = sizeof(void *) == 4 ? FRAMES : 12;
     HANDLE t = start_storm(framed_storm);
-    LONG stops = 0, failed = 0, kicks = 0, kicks_lost = 0, late = 0, late_lost = 0;
+    LONG stops = 0, failed = 0, kicks = 0, kicks_lost = 0;
     for (LONGLONG from = now_us(); now_us() - from < 500000; stops++) {
         CONTEXT __attribute__((aligned(16))) c;
         memset(&c, 0, sizeof c);
@@ -304,17 +309,42 @@ static void test_flags(void)
         for (int i = stops % 31; i > 0; i--) YieldProcessor();
         failed += SuspendThread(t) != 0 || !GetThreadContext(t, &c);
         const LONG seen = hits, stepped = steps;
-        /* late: the last frame has answered, so the int3's CONTEXT is loaded next and may take the trap flag along (tt_step_host, BKR-4) */
-        const BOOL kick = c.IP == kued, is_late = kick && asked == FRAMES;
-        if (kick) { c.EFlags |= 0x100; kicks++; late += is_late; }
+        const BOOL kick = c.IP == kued && asked < depth;   /* (behind the last frame: part late) */
+        if (kick) { c.EFlags |= 0x100; kicks++; }
         failed += !SetThreadContext(t, &c) || ResumeThread(t) != 1;
         while (hits == seen && now_us() - from < 1000000) YieldProcessor();
-        if (kick && steps == stepped) { if (is_late) late_lost++; else kicks_lost++; }
+        kicks_lost += kick && steps == stepped;
         for (int i = stops % 97; i > 0; i--) YieldProcessor();
     }
-    printf("     %ld of %ld behind the last frame without a single step\n", late_lost, late);
-    CHECK(stops > 100 && kicks > late && !failed && !kicks_lost, "%ld stops, trap flag set in the dispatcher %ld times, %ld times no single step, %ld calls failed", stops, kicks, kicks_lost, failed);
+    CHECK(stops > 100 && kicks && !failed && !kicks_lost, "%ld stops, trap flag set in the dispatcher %ld times, %ld times no single step, %ld calls failed", stops, kicks, kicks_lost, failed);
     end_storm(t, "trap flag in the dispatcher");
+}
+static void test_late(void)
+{
+    const ULONG_PTR kued = (ULONG_PTR)GetProcAddress(GetModuleHandleA("ntdll.dll"), "KiUserExceptionDispatcher");
+    framed = 1;
+    depth = FRAMES;
+    HANDLE t = start_storm(framed_storm);
+    LONG stops = 0, failed = 0, late = 0, late_lost = 0;
+    for (LONGLONG from = now_us(); now_us() - from < 1000000; stops++) {
+        CONTEXT __attribute__((aligned(16))) c;
+        memset(&c, 0, sizeof c);
+        c.ContextFlags = CONTEXT_FULL;
+        /* the stop takes a while to come: from a frame that wanders to the last one */
+        for (const LONG at = FRAMES - stops % FRAMES; asked < at && now_us() - from < 1500000; ) YieldProcessor();
+        for (int i = stops / FRAMES % 31; i > 0; i--) YieldProcessor();
+        failed += SuspendThread(t) != 0 || !GetThreadContext(t, &c);
+        const LONG seen = hits, stepped = steps;
+        /* not in on_frame itself: a step over its "hits" is counted behind it. framed_storm: what a stop in the runtime's code has shown */
+        const BOOL kick = asked == depth && (c.IP == kued || c.IP == (ULONG_PTR)int3_done || c.IP == (ULONG_PTR)framed_storm);
+        if (kick) { c.EFlags |= 0x100; late++; }
+        failed += !SetThreadContext(t, &c) || ResumeThread(t) != 1;
+        while (hits == seen && now_us() - from < 1500000) YieldProcessor();
+        late_lost += kick && steps == stepped;
+        for (int i = stops % 97; i > 0; i--) YieldProcessor();
+    }
+    CHECK(stops > 100 && late && !failed && !late_lost, "%ld stops, trap flag set behind the last frame %ld times, %ld times no single step, %ld calls failed", stops, late, late_lost, failed);
+    end_storm(t, "trap flag behind the last frame");
 }
 /* raise_once: RaiseException with a value in each nonvolatile register; 1: one of them is another behind it, at raise_back */
 int raise_once(void);
@@ -370,6 +400,7 @@ int main(int argc, char **argv)
     if (!strcmp(part, "stops")) test_stops(0);
     else if (!strcmp(part, "dispatch")) test_stops(30);
     else if (!strcmp(part, "flags")) test_flags();
+    else if (!strcmp(part, "late")) test_late();
     else if (!strcmp(part, "raise")) test_shown(raises, "RaiseException");
     else if (!strcmp(part, "calls")) test_shown(calls, "GetProcessHeap");
     else { printf("which part?\n"); return 2; }
