@@ -622,7 +622,7 @@ static UINT raw_device_info(HANDLE dev, UINT cmd, void *data, UINT *size, bool w
     tt_joy_info j = {};
     bool joy = v >= RAW_JOY_BASE && tt_joy_info_of((uint32_t)(v - RAW_JOY_BASE), &j);
     raw_pad_ref pad;
-    if (joy && cmd != 0x20000007) { pad = raw_pad_of(j.id); joy = pad != nullptr; }   /* unplugged this moment */
+    if (joy && cmd != 0x20000007) { pad = raw_pad_of(j, cmd == 0x20000005); joy = pad != nullptr; }   /* unplugged this moment */
     if (v != 1 && v != 2 && !joy) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
     if (cmd == 0x20000007 /* RIDI_DEVICENAME */) {                  /* size in characters */
         char name[256];

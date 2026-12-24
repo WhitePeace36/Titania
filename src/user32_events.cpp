@@ -1242,16 +1242,19 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_inje
     if constexpr (Pad)
         /* pads report up to 1000 times a second whether or not anything moves: of a program that does not read they get half of the
          * places at most, the rest is left to the mouse and the keyboard, and the newest state replaces the one before it */
-        if (msgq_n(q, QS_RAWINPUT_) >= QINPUT_MAX / 2) {
-            int e = q->tail;                 /* its newest one, if the program has not taken it out yet */
-            do e = e == q->head ? -1 : (e - 1) & q->mask; while (e >= 0 && (q->e[e].msg.message != WM_INPUT || q->e[e].msg.lParam != (LPARAM)p->last));
+        if (p->last && msgq_n(q, QS_RAWINPUT_) >= QINPUT_MAX / 2) {
+            auto mine = [&](int i) { return q->e[i].msg.message == WM_INPUT && q->e[i].msg.lParam == (LPARAM)p->last; };
+            int e = p->last_at & q->mask;    /* its newest one, if the program has not taken it out yet; messages taken out before it move it */
+            if (((e - q->head) & q->mask) >= msgq_used(q) || !mine(e)) { e = q->tail; do e = e == q->head ? -1 : (e - 1) & q->mask; while (e >= 0 && !mine(e)); }
             if (e >= 0) {
+                p->last_at = e;
                 pthread_mutex_lock(&raw_lock);
                 int i = raw_index_locked((uintptr_t)p->last);
                 if (i >= 0) std::swap(raw_hid[i], *hid);
                 pthread_mutex_unlock(&raw_lock);
                 if (i >= 0) { msgq_unlock(q); return true; }
             }
+            p->last = nullptr;               /* not searched for again */
         }
     if (!msgq_room(q, qs)) {
         msgq_unlock(q);
@@ -1260,7 +1263,7 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_inje
     }
     pthread_mutex_lock(&raw_lock);
     HANDLE hr = raw_push_locked(ri);
-    if constexpr (Pad) { p->last = hr; std::swap(raw_hid[raw_index_locked((uintptr_t)hr)], *hid); }
+    if constexpr (Pad) { p->last = hr; p->last_at = q->tail; std::swap(raw_hid[raw_index_locked((uintptr_t)hr)], *hid); }
     pthread_mutex_unlock(&raw_lock);
     q->e[q->tail].msg = (MSG){ h, WM_INPUT, ri->wParam, (LPARAM)hr, msg_time(), cursor_pos_get() };
     q->e[q->tail].hw = false;

@@ -3,7 +3,7 @@
  * What Windows does here is documented (learn.microsoft.com: RAWHID, RAWINPUTDEVICE, GetRawInputData, GetRawInputDeviceInfo,
  * WM_INPUT_DEVICE_CHANGE); no recording has a controller. "kept": Titania's answer, neither documented nor recorded.
  *
- * usage: test_pads_raw_1440.exe hid|evdev|flood DIR   (tests/fake_dinput.py DIR, TITANIA_INPUT_DIR=DIR/input, TITANIA_HID_ROOT=DIR/hid) */
+ * usage: test_pads_raw_1440.exe hid|evdev|late|flood DIR   (tests/fake_dinput.py DIR, TITANIA_INPUT_DIR=DIR/input, TITANIA_HID_ROOT=DIR/hid) */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <initguid.h>
@@ -61,6 +61,18 @@ static int reader_threads(void)
     int n = thread_wakes_now(t, 256), k = 0;
     for (int i = 0; i < n; i++) k += !strcmp(t[i].name, "tt-rawpads");
     return k;
+}
+/* the reader has taken every report that was sent: it sleeps, and has not been awake for 10 ms */
+static BOOL reader_idle(void)
+{
+    static struct thread_wakes a[256], b[256];
+    for (int t = 0; t < 400; t++) {
+        int na = thread_wakes_now(a, 256), still = 0; Sleep(10);
+        int nb = thread_wakes_now(b, 256);
+        for (int i = 0; i < na; i++) for (int j = 0; j < nb; j++) if (!strcmp(a[i].name, "tt-rawpads") && a[i].tid == b[j].tid) still = a[i].n == b[j].n && b[j].state == 'S';
+        if (still) return TRUE;
+    }
+    return FALSE;
 }
 
 /* ---- the window: every WM_INPUT and WM_INPUT_DEVICE_CHANGE it gets */
@@ -242,8 +254,7 @@ static void test_hid(void)
     /* GetRawInputBuffer: blocks of the 64-bit layout in both architectures, each at a multiple of 8 */
     static _Alignas(8) BYTE buf[4096];
     cmd("report 1 " REST); cmd("report 1 01808080800000280000");
-    for (int t = 0; t < 400 && !GetQueueStatus(QS_RAWINPUT); t++) Sleep(5);
-    Sleep(20);
+    CHECK(reader_idle() && GetQueueStatus(QS_RAWINPUT), "no raw input waits");
     z = 0; CHECK(GetRawInputBuffer(NULL, &z, hs) == 0 && z == 24 + 8 + 10, "%u", z);
     z = sizeof buf; UINT k = GetRawInputBuffer((RAWINPUT *)buf, &z, hs);
     CHECK(k == 2 && *(DWORD *)buf == RIM_TYPEHID && *(DWORD *)(buf + 4) == 42 && *(uint64_t *)(buf + 8) == (uintptr_t)sony && *(DWORD *)(buf + 24) == 10 &&
@@ -359,6 +370,58 @@ static void test_evdev(void)
     CHECK(n_nodata == 0, "%d without data", n_nodata);
 }
 
+/* ---- pads come whose hidraw node the user may not read (yet): what they are is open for half a second, and nobody waits for it */
+static double ms(void) { LARGE_INTEGER t, f; QueryPerformanceCounter(&t); QueryPerformanceFrequency(&f); return (double)t.QuadPart * 1000 / (double)f.QuadPart; }
+static HANDLE unreadable_pad(int n)
+{
+    cmd("hidpad %d sony 0", n); cmd("plug event%d sony @%d", n, n);
+    return new_pad();
+}
+static DWORD WINAPI asks(void *dev) { UINT n = 0; return GetRawInputDeviceInfoW(dev, RIDI_PREPARSEDDATA, NULL, &n) ? 0 : n; }
+static void test_late(void)
+{
+    UINT n;
+    cmd("hidpad 1 sony"); cmd("plug event1 sony @1");
+    HANDLE sony = new_pad(), late[4];
+    HWND w = window(), w2 = window();
+    ShowWindow(w, SW_SHOW); SetActiveWindow(w);
+    CHECK(reg(5, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, w) && conns_become(1, 1), "register"); reset();
+
+    late[0] = unreadable_pad(2);
+    HANDLE th = CreateThread(NULL, 0, asks, late[0], 0, NULL);   /* only who asks for the description waits */
+    double t = ms();
+    cmd("report 1 01808080800000280000");
+    CHECK(inputs(1) && block_is(&got[0], sony, cross, 10), "%d", n_got);
+    t = ms() - t;
+    CHECK(t < 50, "the other pad's report took %.1f ms", t);
+    DWORD size = 0;
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &size) && size > 0, "RIDI_PREPARSEDDATA: %lu", size);
+    CloseHandle(th);
+
+    late[1] = unreadable_pad(3);
+    t = ms();
+    RID_DEVICE_INFO i = info(late[1]);
+    t = ms() - t;
+    CHECK(t < 50, "RIDI_DEVICEINFO took %.1f ms", t);
+    CHECK(i.hid.dwVendorId == 0x54c && i.hid.dwProductId == 0xce6 && i.hid.usUsagePage == 1 && i.hid.usUsage == 5, "%lx %lx %u", i.hid.dwVendorId, i.hid.dwProductId, i.hid.usUsage);
+
+    late[2] = unreadable_pad(4);
+    t = ms();
+    CHECK(reg(4, RIDEV_INPUTSINK, w2), "register");
+    t = ms() - t;
+    CHECK(t < 50, "RegisterRawInputDevices took %.1f ms", t);
+
+    late[3] = unreadable_pad(5);            /* without permission after all: the description made of what evdev knows */
+    CHECK(caps_of(preparsed(late[3], &n)).InputReportByteLength == 16, "size %u", n);
+    CHECK(changes(4), "%d", n_chg); quiet(20);
+    CHECK(n_chg == 4, "%d", n_chg);
+    for (int k = 0; k < 4; k++) CHECK(chg[k].wp == GIDC_ARRIVAL && chg[k].dev == late[k], "%d", k);
+    RID_DEVICE_INFO now = info(late[1]);
+    CHECK(!memcmp(&i, &now, sizeof i), "version %lx, then %lx", i.hid.dwVersionNumber, now.hid.dwVersionNumber);
+    cmd("event event3 1 304 1");
+    CHECK(inputs(2) && got[1].ri.header.hDevice == late[1], "%d", n_got);
+}
+
 /* ---- 12000 reports to a program that does not read: bounded, the newest state arrives, mouse and keyboard keep their places */
 static void test_flood(void)
 {
@@ -371,14 +434,7 @@ static void test_flood(void)
     cmd("report 1 " REST " 12000");
     cmd("report 1 01808080800000280000");
     for (int t = 0; t < 1000 && conns(1) != 1; t++) Sleep(1);
-    /* the reader has taken all of them: it sleeps */
-    for (int t = 0; t < 400; t++) {
-        static struct thread_wakes a[256], b[256];
-        int na = thread_wakes_now(a, 256), still = 0; Sleep(10);
-        int nb = thread_wakes_now(b, 256);
-        for (int i = 0; i < na; i++) for (int j = 0; j < nb; j++) if (!strcmp(a[i].name, "tt-rawpads") && a[i].tid == b[j].tid) still = a[i].n == b[j].n && b[j].state == 'S';
-        if (still) break;
-    }
+    CHECK(reader_idle(), "the reader still works");
     INPUT in[2] = { { .type = INPUT_MOUSE, .mi = { .dx = 3, .dwFlags = MOUSEEVENTF_MOVE } }, { .type = INPUT_KEYBOARD, .ki = { .wVk = 'A' } } };
     CHECK(SendInput(2, in, sizeof *in) == 2, "SendInput");
     int pads = 0, mice = 0, keys = 0, bad = 0;
@@ -401,7 +457,8 @@ static void test_flood(void)
     static INPUT moves[5100];
     for (int i = 0; i < 5100; i++) { moves[i].type = INPUT_MOUSE; moves[i].mi.dx = i % 2 ? 1 : -1; moves[i].mi.dwFlags = MOUSEEVENTF_MOVE; }
     CHECK(SendInput(5100, moves, sizeof *moves) == 5100, "SendInput");
-    cmd("report 1 01808080800000280000"); Sleep(30);
+    cmd("report 1 01808080800000280000");
+    CHECK(reader_idle(), "the reader still works");
     BOOL pressed = FALSE;
     while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) {
         struct got g; g.n = sizeof g.b;
@@ -417,6 +474,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!strcmp(what, "hid")) test_hid();
     else if (!strcmp(what, "evdev")) test_evdev();
+    else if (!strcmp(what, "late")) test_late();
     else if (!strcmp(what, "flood")) test_flood();
     else return 2;
     cmd("quit");

@@ -16,7 +16,8 @@ struct raw_pad {
     DWORD vid = 0, pid = 0, ver = 0;
     const tt_hid_coll *coll = nullptr;       /* its reports: of the HID device `dev`, or `made` from what evdev knows */
     int dev = -1;
-    HANDLE last = nullptr;                   /* its newest entry in the ring (raw_lock) */
+    HANDLE last = nullptr;                   /* its newest entry in the ring (the queue's lock and raw_lock) */
+    int last_at = 0;                         /* where in the queue that was put */
     /* the reader's (under the pads' lock) */
     int fd = -1;
     bool dead = false;                       /* the hidraw node is gone or refused */
@@ -44,7 +45,9 @@ extern uint64_t raw_pad_rt[3];               /* their routes, words like raw_mou
 void raw_pads_look(void);                    /* before a registration counts: the controllers there are known, and followed from now on */
 void raw_pads_changed(void);                 /* the routes changed: the reader starts, stops or looks again */
 std::vector<raw_pad_ref> raw_pads_known(void);
-raw_pad_ref raw_pad_of(uint32_t id);         /* null: no such controller */
+/* null: no such controller. Without `described` at once, maybe only with usage, vid, pid and ver; with it also what its reports are,
+ * which is open for up to half a second after the pad came (the caller sleeps, without a lock) */
+raw_pad_ref raw_pad_of(const tt_joy_info &j, bool described);
 /* user32_events.cpp */
 extern uint8_t *raw_hid[RAW_RING];           /* the bytes of the HID entries of raw_ring (raw_lock); an entry's stay until the next one */
 void post_raw_hid(const raw_route &rt, raw_pad &p, const uint8_t *report);

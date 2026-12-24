@@ -9,7 +9,7 @@
  * controllers is registered. evdev pads are followed on the input thread, by its listener.
  *
  * Locks: look_lock, then the joystick lock, then pads_lock, then the message queues. look_lock is never taken by the listener,
- * pads_lock never held around tt_joy_* functions. */
+ * pads_lock never held around tt_joy_* functions; nobody sleeps with one of them. */
 #include "user32_rawpads.h"
 #include "util/poll_eintr.h"
 
@@ -128,41 +128,52 @@ static void follow(raw_pad &p)
 }
 
 /* ---- the list */
-/* udev gives the user the hidraw node of a pad that was just plugged in at about the same time as the evdev node, maybe after it: a new
- * node gets half a second, for the description cannot change once a program has it. (On the reader, unless a program is faster) */
-static bool node_readable(const char *node)
+/* udev gives the user the hidraw node of a pad that was just plugged in at about the same time as the evdev node, maybe after it: until
+ * half a second after the last change of the node's permissions it is open (-1) whether it can be read, for the description cannot
+ * change once a program has it */
+static int node_readable(const char *node)
 {
-    for (int i = 0; access(node, R_OK); i++) {
-        struct stat st;
-        struct timespec now;
-        clock_gettime(CLOCK_REALTIME, &now);
-        if (i == 50 || stat(node, &st) || now.tv_sec - st.st_ctim.tv_sec > 1) return false;
-        usleep(10000);
-    }
-    return true;
+    struct stat st;
+    struct timespec now;
+    if (!access(node, R_OK)) return 1;
+    if (stat(node, &st)) return 0;
+    clock_gettime(CLOCK_REALTIME, &now);
+    int64_t age = ((int64_t)now.tv_sec - st.st_ctim.tv_sec) * 1000 + (now.tv_nsec - st.st_ctim.tv_nsec) / 1000000;
+    return age < 0 || age >= 500 ? 0 : -1;
 }
-static raw_pad_ref make_pad(const tt_joy_info &j)
+/* what RIDI_DEVICEINFO says, the same before and after it is known how the pad is read; its HID device, or null */
+static const tt_hid_dev *identify(raw_pad &p, const tt_joy_info &j, int *dev, int *coll)
+{
+    p.id = j.id;
+    if (tt_joy_hid_coll(&j, dev, coll)) {
+        const tt_hid_dev *d = tt_hid_get(*dev);   /* (never freed) */
+        p.usage = d->coll[*coll].usage;
+        p.vid = d->vid; p.pid = d->pid; p.ver = d->ver;
+        return d;
+    }
+    p.usage = tt_joy_bit(j.keys, BTN_GAMEPAD) ? 5 : 4;
+    p.vid = j.vendor; p.pid = j.product; p.ver = j.version;
+    return nullptr;
+}
+static raw_pad_ref make_pad(const tt_joy_info &j)   /* null: it is open how the pad is read */
 {
     raw_pad_ref p = std::make_shared<raw_pad>();
-    p->id = j.id;
     int dev, coll;
     char node[512];
-    if (tt_joy_hid_coll(&j, &dev, &coll) && tt_hid_copy_node(dev, node, sizeof node) && node_readable(node)) {
-        const tt_hid_dev *d = tt_hid_get(dev);   /* (never freed) */
+    const tt_hid_dev *d = identify(*p, j, &dev, &coll);
+    if (int r = d && tt_hid_copy_node(dev, node, sizeof node) ? node_readable(node) : 0) {
+        if (r < 0) return nullptr;
         p->dev = dev; p->coll = &d->coll[coll];
-        p->usage = p->coll->usage;
-        p->vid = d->vid; p->pid = d->pid; p->ver = d->ver;
         return p;
     }
     p->info = j;
-    p->usage = tt_joy_bit(j.keys, BTN_GAMEPAD) ? 5 : 4;
-    p->vid = j.vendor; p->pid = j.product; p->ver = j.version;
     tt_joy_layout_of(&j, &p->layout);
     describe(*p);
     return p;
 }
-static void look_locked(void)                /* look_lock held */
+static bool look_locked(void)                /* look_lock held; true: a pad is left out until it is known how it is read */
 {
+    bool coming = false;
     tt_joy_info js[16];
     int n = std::min(tt_joy_list(js, 16), 16);
     bool there[16];
@@ -178,19 +189,29 @@ static void look_locked(void)                /* look_lock held */
     for (int i = 0; i < n; i++) {
         if (there[i]) continue;
         raw_pad_ref p = make_pad(js[i]);
+        if (!p) { coming = true; continue; }
         tt::ScopedLock l(pads_lock);
         pads.push_back(p);
         announce(*p, 1);
     }
+    return coming;
 }
 std::vector<raw_pad_ref> tt_user32::raw_pads_known(void) { tt::ScopedLock l(pads_lock); return pads; }
-raw_pad_ref tt_user32::raw_pad_of(uint32_t id)
+raw_pad_ref tt_user32::raw_pad_of(const tt_joy_info &j, bool described)
 {
-    for (int again = 0; ; again++) {
-        for (const raw_pad_ref &p : raw_pads_known()) if (p->id == id) return p;
-        if (again) return nullptr;
+    bool coming = true;
+    for (int i = 0; ; i++) {
+        for (const raw_pad_ref &p : raw_pads_known()) if (p->id == j.id) return p;
+        if (!described) {
+            raw_pad_ref p = std::make_shared<raw_pad>();
+            int dev, coll;
+            identify(*p, j, &dev, &coll);
+            return p;
+        }
+        if (!coming || i == 200) return nullptr;
+        if (i) usleep(10000);
         tt::ScopedLock s(look_lock);
-        look_locked();
+        coming = look_locked();
     }
 }
 void tt_user32::raw_pads_look(void)
@@ -219,7 +240,9 @@ static void *reader(void *arg)
                 return NULL;
             }
         }
-        { tt::ScopedLock s(look_lock); look_locked(); }
+        bool coming;
+        { tt::ScopedLock s(look_lock); coming = look_locked(); }
+        const uint64_t again = coming ? tt_monotonic_100ns() + 100000 : UINT64_MAX;   /* 10 ms */
         who.clear();
         pf.assign(1, { wake, POLLIN, 0 });
         for (raw_pad_ref &p : raw_pads_known()) {
@@ -233,7 +256,7 @@ static void *reader(void *arg)
             if (on && p->fd < 0 && !p->dead) { p->fd = tt_hid_open_node(p->dev); p->dead = p->fd < 0; }
             if (p->fd >= 0) { who.push_back(p); pf.push_back({ p->fd, POLLIN, 0 }); }
         }
-        for (bool same = true; same && tt_poll_eintr(pf.data(), pf.size(), -1) > 0; ) {
+        for (bool same = true; same && tt_poll_eintr(pf.data(), pf.size(), coming ? 10 : -1) > 0; ) {
             if (pf[0].revents) { uint64_t v; (void)!read(wake, &v, sizeof v); same = false; }
             for (size_t i = 0; i < who.size(); i++) {
                 raw_pad &p = *who[i];
@@ -242,6 +265,7 @@ static void *reader(void *arg)
                 if (r > 0) post_raw_hid(route_of(p.usage), p, buf.data());
                 else if (r < 0) { close(p.fd); p.fd = -1; p.dead = true; same = false; }
             }
+            if (coming && tt_monotonic_100ns() >= again) same = false;
         }
     }
 }
@@ -254,7 +278,11 @@ void tt_user32::raw_pads_changed(void)
     if (fd < 0) return;
     __atomic_store_n(&wake_fd, fd, __ATOMIC_RELAXED);
     pthread_t th;
-    if (!pthread_create(&th, NULL, reader, (void *)(intptr_t)fd)) { pthread_detach(th); return; }
+    pthread_attr_t a; pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);   /* look_locked: 16 tt_joy_info, 32 KB */
+    int err = pthread_create(&th, &a, reader, (void *)(intptr_t)fd);
+    pthread_attr_destroy(&a);
+    if (!err) return;
     __atomic_store_n(&wake_fd, -1, __ATOMIC_RELAXED);
     close(fd);
 }

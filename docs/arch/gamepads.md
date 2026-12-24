@@ -100,6 +100,8 @@ generic desktop page.
 - Every other pad (xpad, Steam's virtual pads, a node without permission) has a descriptor made of its evdev controls in the numbering of
   `tt_joy_layout_of` and sends a block when its state changes. Sony and Nintendo pads without permission on the node have it too, so
   programs that know their own reports get nothing they understand: the udev rules of Steam give the permission.
+- A new pad whose node cannot be read yet is left out until half a second after the last change of the node's permissions (udev may still
+  be at it); the reader looks every 10 ms meanwhile. Only `RIDI_PREPARSEDDATA` waits for it, without a lock.
 - The thread `tt-rawpads` and the open nodes exist only while such a usage is registered. evdev pads are followed by a listener on the
   input thread. The list is the joystick layer's, so what Steam hides is hidden here too; pads that XInput serves have `&IG_00` in the name.
 - Pads take half of a queue's places for input at most (5000 `WM_INPUT`): then the newest state of a pad replaces the one before it, so a
