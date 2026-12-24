@@ -433,6 +433,8 @@ __asm__(
     "    testl %ebx, %ebx\n"
     "    jz 2f\n"
     "    fxrstor (%ebx)\n"
+    "    testl %ecx, %ecx\n"           /* neither fiber has FIBER_FLAG_FLOAT_SWITCH: the two words are the thread's */
+    "    jz 3f\n"                      /* (recorded: q1440.back.SwitchToFiber.*, x86; bug: each fiber had its own, as on x64) */
     "    jmp 3f\n"
     "2:\n"
     "    ldmxcsr (%esp)\n"
