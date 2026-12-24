@@ -10978,6 +10978,9 @@ src/sync.cpp                   ^test_special_apc_1440\b
 src/seh.cpp                    ^test_special_apc_1440\b
 src/instrcb.cpp                ^test_special_apc_1440\b
 src/kuser.cpp                  ^test_special_apc_1440\b
+src/iocp.cpp                   ^test_special_apc_1440\b
+src/ntdll_obj.cpp              ^test_special_apc_1440\b
+src/util/apc_due.h             ^test_special_apc_1440\b
 src/ntdll_thread.cpp           ^test_special_apc_1440\b
 tests/test_special_apc_1440.c  ^test_special_apc_1440\b
 src/sync.cpp                   ^wave_850\b

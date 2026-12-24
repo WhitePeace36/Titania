@@ -18,6 +18,7 @@
 #include "util/kernel_callback.h"
 #include "util/unwind_undo.h"
 #include "util/after_call.h"
+#include "util/apc_due.h"
 #include "module_lookup.h"
 #include "util/walk_module.h"
 #define TT_SEH_ENABLE_RESOURCE_WRITE 1
@@ -1424,6 +1425,7 @@ static bool take_collided(DISPATCHER_CONTEXT *dc, DISPATCHER_CONTEXT *collided)
     return true;
 }
 static __thread CONTEXT *nt_continue_apc_ctx;
+extern __thread uintptr_t tt_special_run;   /* sync.cpp */
 /* A fault in host code the program called (fault_handler): the context of the program frame above it, where the walk
  * goes on when it meets the host frames, as Windows' goes on through the system DLL's. It lies in the fault's frame
  * on the stack, for the dispatch of the context named here only. */
@@ -2144,6 +2146,7 @@ extern "C" void tt_seh_frames_left(uintptr_t sp)
     while (guards.n && frame_left(guards.e[guards.n - 1].sp, sp)) guards.n--;
     veh_calls.unwind(sp);
     if (nt_continue_apc_ctx && frame_left((uintptr_t)nt_continue_apc_ctx, sp)) nt_continue_apc_ctx = NULL;
+    if (tt_special_run && frame_left(tt_special_run, sp)) tt_special_run = 0;
     tt_syscall_stack_unwind(sp);
     tt_thread *t = tt_current();
     if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
@@ -2785,6 +2788,7 @@ struct seh_fiber_slot {
     uintptr_t dstack_low[MAX_NEST];
     int ddepth;
     CONTEXT *nt_continue_apc_ctx;
+    uintptr_t special_run;
     CONTEXT *host_fault_ctx, *host_fault_resume;
     veh_call_stack veh_calls;
     uintptr_t top_filter_frame;
@@ -2804,6 +2808,7 @@ static __attribute__((noinline)) seh_fiber_slot *fiber_swap_used(seh_fiber_slot 
         for (int i = std::max(ddepth, s->ddepth); i-- > 0;) { std::swap(s->dstack[i], dstack[i]); std::swap(s->dstack_low[i], dstack_low[i]); }
         std::swap(s->ddepth, ddepth);
         std::swap(s->nt_continue_apc_ctx, nt_continue_apc_ctx);
+        std::swap(s->special_run, tt_special_run);
         std::swap(s->host_fault_ctx, host_fault_ctx);
         std::swap(s->host_fault_resume, host_fault_resume);
         for (size_t i = std::max(veh_calls.n, s->veh_calls.n); i--;) std::swap(s->veh_calls.items[i], veh_calls.items[i]);
@@ -2824,7 +2829,7 @@ static __attribute__((noinline)) seh_fiber_slot *fiber_swap_used(seh_fiber_slot 
 extern "C" void *tt_seh_fiber_swap(void *to)
 {
     auto *slot = (seh_fiber_slot *)to;
-    const bool used = ddepth > 0 || guards.n || veh_calls.n || nt_continue_apc_ctx || host_fault_ctx || top_filter_frame || tt_undos.top != tt_undos.e;
+    const bool used = ddepth > 0 || guards.n || veh_calls.n || nt_continue_apc_ctx || tt_special_run || host_fault_ctx || top_filter_frame || tt_undos.top != tt_undos.e;
     if (__builtin_expect(used || (slot && slot->used), 0)) slot = fiber_swap_used(slot, used);
     if (__builtin_expect(!tt_undos.e, 0)) tt_undo_ready();   /* calls in progress may have lost their entries: no memory */
     return slot;
@@ -3326,6 +3331,15 @@ extern "C" __attribute__((visibility("hidden"))) bool tt_seh_apc_enter(tt_apc_ds
         return true;
     }
     return tt_nosuspend != 0;   /* false -> caller captures live host CONTEXT for lazy tag-3 unwind */
+}
+/* util/apc_due.h. A jump nobody reports (__builtin_longjmp) leaves the mark behind: it is over when sp is above it or its place was used again.
+ * (Also from the stop handler) */
+extern "C" WINAPI bool tt_special_apc_busy(uintptr_t sp)
+{
+    size_t held = 0;
+    if (!sp) sp = (uintptr_t)__builtin_frame_address(0);
+    if (tt_special_run && (frame_left(tt_special_run, sp) || !tt_peek_word((const size_t *)tt_special_run, &held) || held != tt_special_run)) tt_special_run = 0;
+    return tt_special_run != 0;
 }
 /* the calling thread's special APCs, which interrupted the program at c: walks and exceptions that leave a routine go on there */
 void tt_special_apcs_at(CONTEXT *c)

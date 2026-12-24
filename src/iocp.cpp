@@ -35,6 +35,7 @@
 #include "hid.h"
 #include "util/sig_entry.h"
 #include "util/known_wait.h"
+#include "util/apc_due.h"
 #include "util/sleep_flag.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -382,7 +383,7 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&w.state, __ATOMIC_ACQUIRE) != W_WAITING) break;
         bool cancelled = cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE);
-        bool alerted = !cancelled && alertable && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE);
+        bool alerted = !cancelled && alertable && tt_apc_due(me);
         if (!cancelled && !alerted && !spun) {
             spun = true;
             int n = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
@@ -478,7 +479,7 @@ WINAPI TT_NOSP int port_remove(port *p, packet *out, size_t max, size_t *got, DW
 again:
     port_lock(p);
     if (__builtin_expect(cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE), 0)) { port_unlock(p); return PR_TIMEOUT; }
-    if (__builtin_expect(alertable && tls_iocp_id != p->id && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE), 0)) { port_unlock(p); return PR_ALERTED; }
+    if (__builtin_expect(alertable && tls_iocp_id != p->id && tt_apc_due(me), 0)) { port_unlock(p); return PR_ALERTED; }
     if (__builtin_expect(p->count != 0, 1)) {
         tls_iocp_id = p->id;
         *got = ring_take(p, out, max);
@@ -490,7 +491,7 @@ again:
         return PR_OK;
     }
     if (__builtin_expect(p->closed, 0)) { port_unlock(p); return PR_ABANDONED; }
-    if (__builtin_expect(alertable && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE), 0)) { port_unlock(p); return PR_ALERTED; }
+    if (__builtin_expect(alertable && tt_apc_due(me), 0)) { port_unlock(p); return PR_ALERTED; }
     tls_iocp_id = p->id;
     if (ms == 0) {
         bool coming = !p->waiters && __atomic_load_n(&p->announced, __ATOMIC_ACQUIRE);   /* (a waiting thread gets it, not this one) */

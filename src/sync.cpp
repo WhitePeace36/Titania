@@ -16,6 +16,7 @@
 #include "util/count_lock.h"
 #include "util/leaf.h"
 #include "util/parked_stop.h"
+#include "util/apc_due.h"
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
 #include "util/unwind_undo.h"
@@ -2503,10 +2504,24 @@ static WINAPI __attribute__((noinline)) void run_apc_list(tt_thread *t, struct t
 }
 static WINAPI __attribute__((noinline)) void run_apcs(tt_thread *t) { run_apc_list(t, &t->apcs); }
 extern bool tt_apc_late;   /* process_suspend.cpp */
+__thread uintptr_t tt_special_run;   /* &run of the innermost run_special_now on this stack: a jump out of it (seh.cpp) and a fiber switch take it along */
+/* one routine after the other: none starts inside another one's (SAV-5) */
+static WINAPI __attribute__((noinline)) void run_special_now(tt_thread *t)
+{
+    volatile uintptr_t run = (uintptr_t)&run;
+    while (__atomic_load_n(&t->special_apcs, __ATOMIC_ACQUIRE)) {   /* (again: one came between the last look at the list and the end of the mark) */
+        if (tt_special_apc_busy((uintptr_t)&run)) { __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE); return; }
+        tt_special_run = (uintptr_t)&run;
+        run_apc_list(t, &t->special_apcs);
+        tt_special_run = 0;
+        t = tt_current();
+    }
+    run = 0;
+}
 static WINAPI __attribute__((noinline)) void run_special_apcs(tt_thread *t)
 {
     if (tt_nosuspend) __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);   /* a wait of the runtime's own under one of its locks: later */
-    else run_apc_list(t, &t->special_apcs);
+    else run_special_now(t);
 }
 void tt_run_special_apcs(void) { run_special_apcs(tt_current()); }
 static TT_AI bool apc_pending(tt_thread *t) { return __atomic_load_n(&t->apcs, __ATOMIC_ACQUIRE) != NULL; }
@@ -2570,7 +2585,7 @@ bool tt_queue_special_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR 
     if (!t) { if (drop) drop(arg); return false; }
     if (!queue_apc_to(t, &t->special_apcs, fn, arg, drop)) return false;
     extern void tt_special_apc_lead(tt_thread *t);   /* process_suspend.cpp */
-    if (t == tt_current()) run_apc_list(t, &t->special_apcs);
+    if (t == tt_current()) run_special_now(t);
     else tt_special_apc_lead(t);
     return true;
 }
@@ -2953,7 +2968,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
             if (uint32_t now = __atomic_load_n(&tt_stops, __ATOMIC_ACQUIRE); __builtin_expect(now != stops, 0)) {   /* it was suspended: signals passed over it (wake_locked) */
                 if (poll & POLL_TIMER) timer_due = timers_look(objs, count, stops);
                 stops = now;
-                if (alertable && (apc_pending(me) || special_apc_pending(me))) { q_claim(&q, Q_ALERTED); continue; }   /* first, as for a new wait: the signal stays (q1440.ways.*) */
+                if (alertable && tt_apc_due(me)) { q_claim(&q, Q_ALERTED); continue; }   /* first, as for a new wait: the signal stays (q1440.ways.*) */
                 if (!all) for (DWORD i = 0; i < count && __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING; i++) any_try(&q, i);
                 if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
             }
@@ -2964,7 +2979,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
             if (alertable) {
                 if (alert_pending(me) && q_claim(&q, Q_USER_ALERTED)) { alert_take(me); continue; }
                 /* (a special one ends an alertable wait, and runs after another one: q1440.special.special.*) */
-                if (apc_pending(me) || special_apc_pending(me)) { q_claim(&q, Q_ALERTED); continue; }
+                if (tt_apc_due(me)) { q_claim(&q, Q_ALERTED); continue; }
             }
             if (extra && (!all || !count) && ms_call_extra(extra)) { q_claim(&q, Q_EXTRA); continue; }
             if (immediate || timed_out) { q_claim(&q, Q_TIMEOUT); continue; }

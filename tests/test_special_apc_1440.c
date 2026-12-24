@@ -2,36 +2,43 @@
  * that computes or sits in WaitOnAddress, a lock or ReadFile, and in the middle of Sleep and WaitForSingleObject).
  *   waits    recorded on Windows 11 26100 x64, q1440.special.special.* (sweep383): not while the thread is in a wait that is not alertable, which keeps
  *            its length and result, but when it is over; an alertable one ends at once with C0h; TIM2-10 (sweep: RUN21 EM 3): the timer stays signaled
+ *            (GetQueuedCompletionStatusEx and NtWaitForKeyedEvent, alertable: inferred from SleepEx)
  *   computes a thread that computes: at once; none is lost, the thread's registers stay
+ *   stops    SuspendThread and GetThreadContext meanwhile (SAV-1) show the program, not the runtime's way into the routine
+ *   nested   (SAV-5, Windows not recorded) one routine after the other; one that never returns does not hold up the next
  * x86 (recorded): FALSE, ERROR_NOT_SUPPORTED. */
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <setjmp.h>
 
 static int fails;
 #define CHECK(c, ...) do { int ok_ = !!(c); printf("%s ", ok_ ? "    " : "FAIL"); printf(__VA_ARGS__); printf("\n"); if (!ok_) fails++; } while (0)
 static BOOL (WINAPI *apc2)(PAPCFUNC, HANDLE, ULONG_PTR, ULONG);
 static volatile LONG ran, wrong_thread;
 static volatile DWORD target;
-static void CALLBACK routine(ULONG_PTR p) { if (p != 7 || GetCurrentThreadId() != target) wrong_thread = 1; InterlockedIncrement(&ran); }
+static LONGLONG now_us(void) { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return c.QuadPart * 1000000 / f.QuadPart; }
+static volatile LONGLONG ran_at;
+static void CALLBACK routine(ULONG_PTR p) { ran_at = now_us(); if (p != 7 || GetCurrentThreadId() != target) wrong_thread = 1; InterlockedIncrement(&ran); }
 
 #ifdef _WIN64
-enum { SLEEP, SLEEPEX0, SLEEPEX1, WAIT1, WAITNT, DELAY, ADDRESS, SRW, CS, READ, TIMER1, STATES };
+enum { SLEEP, SLEEPEX0, SLEEPEX1, WAIT1, WAITNT, DELAY, ADDRESS, SRW, CS, READ, TIMER1, PORT1, KEYED1, STATES };
 static const struct { const char *name; DWORD result; int at_once; } states[] = {
     { "Sleep", 0, 0 }, { "SleepEx, not alertable", 0, 0 }, { "SleepEx, alertable", 0xC0, 1 }, { "WaitForSingleObject", 0x102, 0 }, { "NtWaitForSingleObject", 0x102, 0 },
     { "NtDelayExecution", 0, 0 }, { "WaitOnAddress", 0, 0 }, { "AcquireSRWLockExclusive", 0, 0 }, { "EnterCriticalSection", 0, 0 }, { "ReadFile of a pipe", 1, 0 },
-    { "WaitForSingleObjectEx of a timer, alertable", 0xC0, 1 },
+    { "WaitForSingleObjectEx of a timer, alertable", 0xC0, 1 }, { "GetQueuedCompletionStatusEx, alertable", 0xC0, 1 }, { "NtWaitForKeyedEvent, alertable", 0xC0, 1 },
 };
 static SRWLOCK srw = SRWLOCK_INIT;
 static CRITICAL_SECTION cs;
-static HANDLE rd, wr, never, timer;
+static HANDLE rd, wr, never, timer, port;
 static volatile LONG word, about, over;
 static volatile DWORD result;
 static volatile LONG ran_after;
-static volatile LONGLONG lasted;
+static volatile LONGLONG lasted, wait_from;
 static LONG (NTAPI *nt_delay)(BOOLEAN, LARGE_INTEGER *), (NTAPI *nt_wait)(HANDLE, BOOLEAN, LARGE_INTEGER *);
+static LONG (NTAPI *nt_keyed)(HANDLE, void *, BOOLEAN, LARGE_INTEGER *);
 static BOOL (WINAPI *on_address)(volatile void *, void *, SIZE_T, DWORD);
-static LONGLONG now_ms(void) { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return c.QuadPart * 1000 / f.QuadPart; }
+static LONGLONG now_ms(void) { return now_us() / 1000; }
 enum { LONG_MS = 150 };
 
 static DWORD WINAPI in_state(void *p)
@@ -40,7 +47,8 @@ static DWORD WINAPI in_state(void *p)
     LONG zero = 0;
     char b; DWORD n = 0, r = 0;
     target = GetCurrentThreadId();
-    LONGLONG from = now_ms();
+    LONGLONG from = now_us();
+    wait_from = from;
     about = 1;
     switch ((int)(INT_PTR)p) {
     case SLEEP: Sleep(LONG_MS); break;
@@ -54,8 +62,10 @@ static DWORD WINAPI in_state(void *p)
     case CS: EnterCriticalSection(&cs); LeaveCriticalSection(&cs); break;
     case READ: r = (DWORD)ReadFile(rd, &b, 1, &n, NULL) && n == 1 && b == 'x'; break;
     case TIMER1: r = WaitForSingleObjectEx(timer, 2000, TRUE); break;
+    case PORT1: { OVERLAPPED_ENTRY e; r = GetQueuedCompletionStatusEx(port, &e, 1, &n, LONG_MS, TRUE) ? 1 : GetLastError(); break; }
+    case KEYED1: r = (DWORD)nt_keyed(NULL, &cs, TRUE, &t); break;
     }
-    lasted = now_ms() - from;
+    lasted = (now_us() - from) / 1000;
     ran_after = ran; result = r;
     over = 1;
     return 0;
@@ -64,6 +74,7 @@ static void test_waits(void)
 {
     never = CreateEventA(NULL, TRUE, FALSE, NULL);
     timer = CreateWaitableTimerA(NULL, TRUE, NULL);
+    port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
     InitializeCriticalSection(&cs);
     CreatePipe(&rd, &wr, NULL, 0);
     for (int k = 0; k < STATES; k++) {
@@ -74,13 +85,16 @@ static void test_waits(void)
         while (!about) Sleep(1);
         Sleep(30);
         BOOL ok = apc2(routine, t, 7, 1);
+        if (k < SRW && !states[k].at_once && now_us() - wait_from >= LONG_MS * 1000) { WaitForSingleObject(t, 3000); CloseHandle(t); LeaveCriticalSection(&cs); ReleaseSRWLockExclusive(&srw); k--; continue; }   /* (a busy computer: queued after the wait) */
         for (int i = 0; i < 40 && !(states[k].at_once ? ran && over : 0); i++) Sleep(1);
-        LONG while_waiting = ran, was_over = over;
+        LONG was_over = over;
+        LONGLONG let_go = now_us();   /* the end of a wait, at the earliest: a routine that ran before it interrupted it */
         if (k == TIMER1) { LARGE_INTEGER due = { .QuadPart = -1 }; SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE); }
         LeaveCriticalSection(&cs); ReleaseSRWLockExclusive(&srw);
         if (k == READ) WriteFile(wr, "x", 1, &n, NULL);
         DWORD w = WaitForSingleObject(t, 3000);
-        CHECK(ok && !w && while_waiting == states[k].at_once && was_over == states[k].at_once && ran_after == 1 && ran == 1 && !wrong_thread && result == states[k].result &&
+        LONG while_waiting = ran && ran_at < (k < SRW ? wait_from + LONG_MS * 1000 : let_go);
+        CHECK(ok && !w && while_waiting == states[k].at_once && (states[k].at_once ? was_over : k < SRW || !was_over) && ran_after == 1 && ran == 1 && !wrong_thread && result == states[k].result &&
               (states[k].at_once ? lasted < LONG_MS : k >= SRW || lasted >= LONG_MS - 2),
               "%s: QueueUserAPC2 %d, ran while it waits %ld, after the wait %ld, in the end %ld, result %lx, %lld ms", states[k].name, ok, while_waiting, ran_after, ran, result, lasted);
         CloseHandle(t);
@@ -279,6 +293,103 @@ static void test_fiber(void)
     GetExitCodeThread(t, &ca); GetExitCodeThread(o, &cb);
     CHECK(!wo && !wt && ca == 5 && cb == 6 && second_on == a, "both end: %lx %lx, codes %lu %lu, the next routine ran on the first: %d", wo, wt, ca, cb, second_on == a);
 }
+/* stopped at every moment while routines are sent to it */
+static volatile LONG sending;
+static DWORD WINAPI sends(void *t)
+{
+    while (sending) { LONG seen = ran; if (!apc2(routine, t, 7, 1)) break; for (int i = 0; i < 2000 && ran == seen; i++) YieldProcessor(); }
+    return 0;
+}
+static void test_stops(void)
+{
+    ran = about = 0; stop = 0; sending = 1;
+    HANDLE t = CreateThread(NULL, 0, compute, NULL, 0, NULL);
+    while (!about) Sleep(1);
+    HANDLE s = CreateThread(NULL, 0, sends, t, 0, NULL);
+    LONG at_start = 0, stops = 0, failed = 0;
+    for (LONGLONG from = now_ms(); now_ms() - from < 500; stops++) {
+        CONTEXT __attribute__((aligned(16))) c = { .ContextFlags = CONTEXT_FULL };
+        failed += SuspendThread(t) != 0 || !GetThreadContext(t, &c);
+        at_start += c.Rip == (ULONG_PTR)compute;
+        failed += !SetThreadContext(t, &c) || ResumeThread(t) != 1;
+    }
+    sending = 0;
+    DWORD ws = WaitForSingleObject(s, 3000), bad = 99;
+    Sleep(20);
+    stop = 1;
+    DWORD w = WaitForSingleObject(t, 3000);
+    GetExitCodeThread(t, &bad);
+    CHECK(ran > 100 && stops > 100 && !at_start && !failed && !ws && !w && !bad, "%s, %ld of the stops show the start address, %ld calls failed, wait %lx %lx, registers lost %lu", ran > 100 && stops > 100 ? "stopped while routines run" : "too few", at_start, failed, ws, w, bad);
+    if (at_start) printf("     %ld stops, %ld routines\n", stops, ran);
+}
+/* one after the other */
+static volatile LONG inside, deepest;
+static volatile ULONG_PTR lowest;
+static void CALLBACK slow(ULONG_PTR p)
+{
+    LONG d = InterlockedIncrement(&inside);
+    if (d > deepest) deepest = d;
+    if ((ULONG_PTR)&d < lowest) lowest = (ULONG_PTR)&d;
+    for (LONGLONG from = now_us(); now_us() - from < 40;) YieldProcessor();
+    InterlockedDecrement(&inside);
+    routine(p);
+}
+static jmp_buf out;
+static void *raw_out[5];
+static volatile LONG left_by, deep_in;
+static void CALLBACK jumps(ULONG_PTR p) { ran++; if (p) longjmp(out, 1); __builtin_longjmp(raw_out, 1); }
+/* deeper than the routine was, and never back */
+static __attribute__((noinline)) void deeper(void)
+{
+    volatile char fill[16384];
+    for (size_t i = 0; i < sizeof fill; i++) fill[i] = 1;
+    deep_in = 1;
+    while (!stop) YieldProcessor();
+    fill[0] = fill[1];
+}
+static DWORD WINAPI jumped(void *p)
+{
+    target = GetCurrentThreadId();
+    if (p ? setjmp(out) : __builtin_setjmp(raw_out)) { deeper(); return 0; }
+    about = 1;
+    while (!stop) YieldProcessor();
+    return 1;
+}
+static void CALLBACK ends(ULONG_PTR p) { ran++; Sleep(30); ExitThread((DWORD)p); }
+static void test_nested(void)
+{
+    enum { MANY = 1500 };
+    ran = about = 0; stop = 0; lowest = ~(ULONG_PTR)0; wrong_thread = 0;
+    HANDLE t = CreateThread(NULL, 0, compute, NULL, 0, NULL);
+    while (!about) Sleep(1);
+    int queued = 0;
+    for (LONGLONG next = now_us(); queued < MANY; next += 15) { while (now_us() < next) YieldProcessor(); if (!apc2(slow, t, 7, 1)) break; queued++; }
+    for (LONGLONG from = now_ms(); ran < queued && now_ms() - from < 1500;) Sleep(1);
+    LONG all = ran;
+    stop = 1;
+    DWORD w = WaitForSingleObject(t, 3000), bad = 99;
+    GetExitCodeThread(t, &bad);
+    CHECK(queued == MANY && all == MANY && deepest == 1 && !w && !bad && !wrong_thread, "%d sent faster than they run: %ld ran, %ld inside each other, wait %lx, registers lost %lu", queued, all, deepest, w, bad);
+    CloseHandle(t);
+    for (int by = 0; by < 2; by++) {
+        ran = about = deep_in = 0; stop = 0;
+        t = CreateThread(NULL, 0, jumped, (void *)(INT_PTR)by, 0, NULL);
+        while (!about) Sleep(1);
+        apc2(jumps, t, by, 1);
+        LONGLONG from = now_ms();
+        while (!deep_in && now_ms() - from < 1000) Sleep(1);
+        apc2(routine, t, 7, 1);
+        while (ran < 2 && now_ms() - from < 1000) Sleep(1);
+        CHECK(deep_in && ran == 2, "a routine left by %s: the next one runs further in: %ld", by ? "longjmp" : "a jump the runtime does not see", ran - 1);
+        stop = 1; WaitForSingleObject(t, 3000); CloseHandle(t);
+    }
+    ran = about = 0; stop = 0;
+    t = CreateThread(NULL, 0, compute, NULL, 0, NULL);
+    while (!about) Sleep(1);
+    for (int i = 0; i < 3; i++) apc2(ends, t, 5, 1);
+    w = WaitForSingleObject(t, 3000); GetExitCodeThread(t, &bad);
+    CHECK(!w && bad == 5 && ran == 3, "a routine that calls ExitThread: wait %lx, code %lu, %ld of 3 ran", w, bad, ran);
+}
 #endif
 
 int main(int argc, char **argv)
@@ -291,7 +402,10 @@ int main(int argc, char **argv)
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     nt_delay = (void *)GetProcAddress(nt, "NtDelayExecution"); nt_wait = (void *)GetProcAddress(nt, "NtWaitForSingleObject");
     on_address = (void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "WaitOnAddress");
+    nt_keyed = (void *)GetProcAddress(nt, "NtWaitForKeyedEvent");
     if (!strcmp(part, "waits")) { test_waits(); test_many(); }
+    else if (!strcmp(part, "stops")) test_stops();
+    else if (!strcmp(part, "nested")) test_nested();
     else { test_computes(); test_pair(); test_raise(); test_fiber(); }
 #else
     HANDLE t = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void *)Sleep, (void *)50, 0, NULL);

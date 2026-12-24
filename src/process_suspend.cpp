@@ -10,6 +10,7 @@
 #include "util/sig_entry.h"
 #include "util/known_wait.h"
 #include "util/parked_stop.h"
+#include "util/apc_due.h"
 #include "util/rwlock.h"
 #include "util/win_id.h"
 #include <spawn.h>
@@ -971,6 +972,7 @@ struct pe_walk {
     int frames, rec;
 #ifdef __x86_64__
     uintptr_t sp0;      /* the stack pointer where the thread stopped */
+    bool way;           /* no such frame: between the program and the routine of a special APC (tt_apc_run) */
     uint16_t x_pend;    /* the last host frame's saves of xmm6-15 at its CFA + x_off[], read at the next frame (which has it) */
     int32_t x_off[10];
     uint16_t xmm_set;   /* the registers of xmm[] found saved */
@@ -1138,6 +1140,9 @@ void tt_process::pe_thread_gone(tt_thread *t)
  * program's stack, directly below the stack pointer that would be shown, where a hijacker writes (SPV-1: it crashed the wait). */
 extern "C" char tt_sud_nt_entry[];
 #endif
+#ifdef __x86_64__
+extern "C" __attribute__((visibility("hidden"))) char tt_apc_code[], tt_apc_again[], tt_apc_look[], tt_apc_end[], tt_instr_kiuser_resume[];   /* below; instrcb.cpp */
+#endif
 static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
 {
     pe_walk *w = (pe_walk *)arg;
@@ -1157,6 +1162,10 @@ static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
 #ifdef __x86_64__
     for (unsigned i = 0; w->x_pend && i < 10; i++)
         if (w->x_pend >> i & 1) { pe_xmm_take(w, i, (uintptr_t)_Unwind_GetCFA(uc) + (intptr_t)w->x_off[i]); w->x_pend &= (uint16_t)~(1u << i); }
+#endif
+#ifdef __x86_64__
+    if (ip == (uintptr_t)tt_apc_look) { w->way = true; return _URC_END_OF_STACK; }
+    if (ip == (uintptr_t)tt_instr_kiuser_resume) before = 0;   /* (KiUserApcDispatcher's CONTEXT: on to who delivers the APC) */
 #endif
     if (before) return _URC_END_OF_STACK;   /* a signal handler's code: not a call that returns to the program */
     uintptr_t *slot = (uintptr_t *)_Unwind_GetCFA(uc) - 1;   /* the callee's CFA: right above this return address */
@@ -1184,6 +1193,9 @@ static bool pe_find(tt_thread *t, void *uc, pe_walk *w)
     (void)t;
     uintptr_t pc = UC_PC(uc), sp = UC_SP(uc);
     w->host_fn = 0;
+#ifdef __x86_64__
+    w->way = false;
+#endif
     if (!pe_walk_ok || !__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE) || !pc) return false;
     if (tt_pe_code_addr(pc)) { w->host_fn = 1; return false; }
     const stack_t *ss = &((ucontext_t *)uc)->uc_stack;   /* interrupted on the signal stack: a handler's code */
@@ -1455,7 +1467,6 @@ bool tt_apc_late;   /* a thread could not be led there: tt_special_apc_tick */
 struct apc_frame { uint64_t rip, cs, flags, rsp, ss, ax, cx, dx, bx, bp, si, di, r[8], pad[4]; uint8_t x[2752]; };   /* the first five: iretq's */
 static_assert(offsetof(apc_frame, x) == 192 && sizeof(apc_frame) == 2944, "in tt_apc_code");
 static __thread struct { uint64_t rip, rsp, flags; } apc_from;   /* where the handler took the thread from, until tt_apc_run reads it */
-extern "C" char tt_apc_code[], tt_apc_again[], tt_apc_look[], tt_apc_end[];
 /* Entered with the program's registers but rip, rsp and the flags; the stack pointer is the same from tt_apc_again to the end, so that the
  * handler can send the thread back there when another one comes after the look at the list. (The vector registers up to AVX-512, 0xE7) */
 __asm__(".pushsection .text\n.type tt_apc_code,@function\n"
@@ -1496,15 +1507,12 @@ extern "C" __attribute__((visibility("hidden"), used)) void *tt_apc_run(apc_fram
     return &tt_current()->special_apcs;   /* (a routine that switches fibers may come back on another thread) */
 }
 extern "C" int tt_vm_program_prot(const void *addr);   /* kernel32_vm.cpp */
-/* From a signal handler that returns to uc: into the APC, when that is the program's code. true: it runs, or the thread looks at the list anyway */
+/* From a signal handler that returns to uc: into the APC, when that is the program's code. true: it runs */
 static bool apc_place(tt_thread *t, void *ucv)
 {
     greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
     const uintptr_t pc = (uintptr_t)g[REG_RIP], sp = (uintptr_t)g[REG_RSP];
-    if (pc >= (uintptr_t)tt_apc_code && pc < (uintptr_t)tt_apc_end) {
-        if (pc > (uintptr_t)tt_apc_look) g[REG_RIP] = (greg_t)(uintptr_t)tt_apc_again;
-        return true;
-    }
+    if (tt_special_apc_busy(sp)) return false;   /* one after the other */
     const stack_t *ss = &((ucontext_t *)ucv)->uc_stack;
     if (tt_nosuspend || (ss->ss_size && sp - (uintptr_t)ss->ss_sp < ss->ss_size) || is_host_elf_pc(pc)) return false;
     if (!tt_pe_code_addr(pc)) { const int prot = tt_vm_program_prot((const void *)pc); if (prot <= 0 || !(prot & 0xF0 /* PAGE_EXECUTE* */)) return false; }
@@ -1800,6 +1808,12 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     tt_thread *t = tt_current();
     bool self_susp = si && si->si_code == SI_QUEUE && si->si_value.sival_int == SUSP_SELF;
     bool force = self_susp || (si && si->si_code == SI_QUEUE && si->si_value.sival_int == SUSP_FORCE);
+#ifdef __x86_64__
+    if (UC_PC(ucv) == (uintptr_t)tt_apc_code) {   /* on its way into a special APC, nothing done yet: back in the program, and led there again below */
+        greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
+        g[REG_RIP] = (greg_t)apc_from.rip; g[REG_RSP] = (greg_t)apc_from.rsp; g[REG_EFL] = (greg_t)apc_from.flags;
+    }
+#endif
     if (tt_nosuspend > 0) {
         /* Waiting in the kernel for the one region lock it has asked for (a contended mutex, a namespace file's
          * flock, the atom lock): it holds nothing and stops right here. Anywhere else in a region it stops when
@@ -1852,6 +1866,15 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     } writer_stopped;
     pe_walk pw;
     bool pe = pe_find(t, ucv, &pw);
+#ifdef __x86_64__
+    /* between the program and the routine of a special APC no registers are the program's: busy for these microseconds, also for a last resort (SAV-1) */
+    if ((!pe && pw.way) || (UC_PC(ucv) > (uintptr_t)tt_apc_code && UC_PC(ucv) < (uintptr_t)tt_apc_end)) {
+        if (t->special_apcs && !pw.way && UC_PC(ucv) > (uintptr_t)tt_apc_look) ((ucontext_t *)ucv)->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)tt_apc_again;
+        __atomic_store_n(&t->susp_in, 3, __ATOMIC_RELEASE);
+        futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
+        return;
+    }
+#endif
     susp_ctx_lock(t);
     /* (dirty: SetThreadContext came while it was on its way here. Seen: a GetThreadContext showed the context taken
      * inside the region; it stays what the program sees, and a SetThreadContext is merged against it. Bug: the real
@@ -2253,7 +2276,7 @@ void tt_special_apc_lead(tt_thread *t)
     static const bool can = xsave_fits();
     if (!can) return;   /* (a processor without XSAVE: at the end of its next wait) */
     if (!__atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE) || !__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE)) { tt::ScopedLock l(suspend_lock); susp_alloc(t); }
-    if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) && !t->suspended && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) suspend_signal(t);   /* (not started: at its start) */
+    if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) && !t->suspended && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) && !suspend_signal(t)) __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);   /* (not started: at its start) */
 }
 /* kuser.cpp's updater: threads that were met where they could not be led into it (a few instructions, or a call of libc) are asked again */
 void tt_special_apc_tick(void)
@@ -2315,7 +2338,6 @@ bool tt_process::suspend_signal(tt_thread *t)
 extern bool tt_dbg_waits_for_event(const tt_thread *t);   /* debugapi.cpp */
 void tt_process::suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64_t seen, bool event)
 {
-    bool forced = false;
     for (uint32_t a; (int32_t)((a = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE)) - gen) < 0 && !t->finished; ) {
         uint32_t st = __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE);
         uint64_t now = tt_monotonic_100ns();
@@ -2328,8 +2350,7 @@ void tt_process::suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64
             if ((int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) >= 0) break;
             uint32_t busy = 3;
             __atomic_compare_exchange_n(&t->susp_in, &busy, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-            if (now - start > 50000000 && !forced) { forced = true; stop_signal(t->tid, true); }   /* 5 s inside libc: stuck there */
-            else if (!forced) syscall(SYS_tgkill, getpid(), t->tid, SIG_SUSPEND);
+            stop_signal(t->tid, now - start > 50000000);   /* 5 s inside libc: stuck there */
             continue;
         }
         if (st == 2 && event && tt_dbg_waits_for_event(t)) break;
@@ -3174,6 +3195,7 @@ static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
 }
 extern void tt_loader_unlock_for_thread_exit(void);
 extern void tt_run_special_apcs(void);   /* sync.cpp */
+extern __thread uintptr_t tt_special_run;
 extern "C" void tt_wait_cancel(tt_thread *t);   /* src/sync.cpp */
 extern "C" struct tt_fiber_park *tt_fiber_thread_exiting_off_stack(tt_thread *t, uintptr_t cur_sp);
 extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, struct tt_fiber_park *park, void *exit_jmp);
@@ -3191,6 +3213,7 @@ WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* from an APC or hook inside a Winsock call: no destructor runs */
     if (t->sio & 3) tt_sio_drop(t);   /* the same for a synchronous I/O wait's mark (tt::SyncIo) */
     if (__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED)) tt_wait_cancel(t);   /* from WndProc inside MsgWaitForMultipleObjects: unlink stack wait blocks before siglongjmp */
+    tt_special_run = 0;   /* (called by the routine of one: it is over) */
     if (__builtin_expect(t->special_apcs != NULL, 0)) tt_run_special_apcs();   /* (its call does not return, where they would run) */
     tt_seh_thread_exit();   /* drain VEH call refs & top-level filter guard if ExitThread ran inside a VEH/filter */
     if (void *ej = t->exit_jmp) {
