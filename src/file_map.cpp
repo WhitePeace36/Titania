@@ -960,6 +960,9 @@ void *tt_map_view_raw_from(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec
     if (!space) return fail(errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : errno == EINVAL ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY);
     bool reserve = rsec != nullptr;
     void *p = mmap(space, n, reserve ? PROT_NONE : prot, flags | MAP_FIXED, fd, (off_t)off);
+    /* FUSE with direct_io shares no pages: a view that only reads has its own. shortcut: a page once read does not show later writes; and an older
+     * kernel may have dropped the reservation, as before the unmap below */
+    if (p == MAP_FAILED && errno == ENODEV && !(prot & PROT_WRITE)) p = mmap(space, n, prot, MAP_PRIVATE | MAP_FIXED, fd, (off_t)off);
     if (p == MAP_FAILED) { int e = errno; tt_vm_unmap(space, n); return fail(tt_errno_to_win(e)); }
     if (reserve) tt_memory_register_reserved(p, (n + 0xFFF) & ~0xFFFul, wp, rsec, off);
     else tt_memory_register_flags(p, (n + 0xFFF) & ~0xFFFul, wp, 0x40000 /* MEM_MAPPED */, p, (sec_prot & 0x800000u) ? 32 : 0);
