@@ -122,7 +122,7 @@ template <typename T> struct DispRet {
                 if (val && id != DISPID_NEWENUM_ && val->QueryInterface(kDispIidDispatch, (void **)&d) >= 0 && d) { val->Release(); r->pdispVal = d; }
                 else { r->vt = VT_UNKNOWN; r->punkVal = val; }
             }
-        } else if constexpr (std::is_same_v<V, long long>) {   /* an ADO LONG_PTR: VBScript has no 64-bit integer */
+        } else if constexpr (sizeof(V) == 8 && std::is_integral_v<V> && std::is_signed_v<V>) {   /* an ADO LONG_PTR (long on LP64, long long on LLP64): VBScript has no 64-bit integer */
             if (val == (LONG)val) { r->vt = VT_I4; r->lVal = (LONG)val; } else { r->vt = VT_I8; r->llVal = val; }
         } else { r->vt = disp_vt<V>(); memcpy(&r->llVal, &val, sizeof val); }
     }

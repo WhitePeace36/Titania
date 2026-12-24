@@ -1034,6 +1034,23 @@ bool File::read_at(const std::vector<uint32_t> &secs, uint64_t off, void *buf, s
 
 /* ------------------------------------------------------------------ Overlay */
 
+/* STL-6: track which node snapshots apply() actually pushed to base so finish() never drops
+ * writes/metadata changes made by guest code inside ILockBytes::WriteAt during Commit. */
+static bool info_meta_eq(const Info &a, const Info &b)
+{
+    return a.name == b.name && a.state == b.state && a.ctime == b.ctime && a.mtime == b.mtime &&
+           memcmp(a.clsid, b.clsid, 16) == 0;
+}
+static bool ov_unshare_buf(std::shared_ptr<Buf> &p)
+{
+    if (!p || p.use_count() <= 1) return true;
+    auto nd = std::make_shared<Buf>();
+    if (!nd->resize(p->size())) return false;
+    if (nd->size()) memcpy(nd->data(), p->data(), nd->size());
+    p = std::move(nd);
+    return true;
+}
+
 Overlay::Overlay(Tree *b, uint32_t bn) : base(b), base_root(bn), base_gen(b->gen(bn))
 {
     revert();
@@ -1041,6 +1058,7 @@ Overlay::Overlay(Tree *b, uint32_t bn) : base(b), base_root(bn), base_gen(b->gen
 
 void Overlay::revert()
 {
+    applied.clear();
     uint32_t root_gen = nodes.empty() ? gen_next++ : nodes[0].gen;
     nodes.clear();
     Node r;
@@ -1164,15 +1182,18 @@ HRESULT Overlay::read(uint32_t n, uint64_t off, void *buf, size_t len, size_t *g
 
 HRESULT Overlay::cow(uint32_t n)
 {
-    Node &o = nodes[n];
-    if (o.own) return S_OK;
+    if (nodes[n].own) return S_OK;
+    const uint64_t sz = nodes[n].inf.size;
+    const uint32_t bn = nodes[n].b;
     auto d = std::make_shared<Buf>();
-    if (!d->resize(o.inf.size)) return STG_E_INSUFFICIENTMEMORY;
+    if (!d->resize(sz)) return STG_E_INSUFFICIENTMEMORY;
     size_t got = 0;
-    HRESULT hr = o.inf.size ? base->read(o.b, 0, d->data(), d->size(), &got) : S_OK;
+    HRESULT hr = sz ? base->read(bn, 0, d->data(), d->size(), &got) : S_OK;
     if (hr < 0) return hr;
     if (got != d->size()) return STG_E_READFAULT;
-    o.data = d; o.own = true;
+    if (n >= nodes.size() || nodes[n].dead) return STG_E_FILENOTFOUND;
+    nodes[n].data = std::move(d);
+    nodes[n].own = true;
     return S_OK;
 }
 
@@ -1182,6 +1203,8 @@ HRESULT Overlay::write(uint32_t n, uint64_t off, const void *buf, size_t len)
     if (!len) return S_OK;
     HRESULT hr = cow(n);
     if (hr < 0) return hr;
+    if (n >= nodes.size() || nodes[n].dead) return STG_E_FILENOTFOUND;
+    if (!ov_unshare_buf(nodes[n].data)) return STG_E_MEDIUMFULL;
     Node &o = nodes[n];
     if (off + len < off) return STG_E_MEDIUMFULL;
     if (off + len > o.data->size() && !o.data->resize(off + len)) return STG_E_MEDIUMFULL;
@@ -1193,20 +1216,23 @@ HRESULT Overlay::write(uint32_t n, uint64_t off, const void *buf, size_t len)
 HRESULT Overlay::set_size(uint32_t n, uint64_t size)
 {
     if (n >= nodes.size() || nodes[n].dead || nodes[n].inf.type != T_STREAM) return STG_E_FILENOTFOUND;
-    Node &o0 = nodes[n];
-    if (!o0.own && size == o0.inf.size) return S_OK;
-    if (!o0.own && size < o0.inf.size) {
+    if (!nodes[n].own && size == nodes[n].inf.size) return S_OK;
+    if (!nodes[n].own && size < nodes[n].inf.size) {
         /* shrinking: copy only what stays */
+        const uint32_t bn = nodes[n].b;
         auto d = std::make_shared<Buf>();
         if (!d->resize(size)) return STG_E_MEDIUMFULL;
         size_t got = 0;
-        HRESULT hr = size ? base->read(o0.b, 0, d->data(), d->size(), &got) : S_OK;
+        HRESULT hr = size ? base->read(bn, 0, d->data(), d->size(), &got) : S_OK;
         if (hr < 0) return hr;
-        o0.data = d; o0.own = true; o0.inf.size = size;
+        if (n >= nodes.size() || nodes[n].dead) return STG_E_FILENOTFOUND;
+        nodes[n].data = std::move(d); nodes[n].own = true; nodes[n].inf.size = size;
         return S_OK;
     }
     HRESULT hr = cow(n);
     if (hr < 0) return hr;
+    if (n >= nodes.size() || nodes[n].dead) return STG_E_FILENOTFOUND;
+    if (!ov_unshare_buf(nodes[n].data)) return STG_E_MEDIUMFULL;
     Node &o = nodes[n];
     if (!o.data->resize(size)) return STG_E_MEDIUMFULL;
     o.inf.size = size;
@@ -1223,15 +1249,25 @@ static InfoSet full_set(const Info &i)
 /* a new element into storage bparent of the base; a storage's contents go to `work` */
 HRESULT Overlay::commit_new(uint32_t on, uint32_t bparent, Work &work)
 {
-    Node &o = nodes[on];
+    if (on >= nodes.size() || nodes[on].dead) return S_OK;
+    const ustr nm = nodes[on].inf.name;
+    const uint8_t tp = nodes[on].inf.type;
+    const uint32_t og = nodes[on].gen;
     uint32_t bn;
-    HRESULT hr = base->create(bparent, o.inf.name, o.inf.type, &bn);
+    HRESULT hr = base->create(bparent, nm, tp, &bn);
     if (hr < 0) return hr;
+    if (on >= nodes.size() || nodes[on].dead || nodes[on].gen != og) return S_OK;
     nodes[on].b = bn;
-    if ((hr = base->set_info(bn, full_set(nodes[on].inf))) < 0) return hr;
-    if (nodes[on].inf.type == T_STREAM) {
-        Node &s = nodes[on];
-        if (s.own && s.data->size() && (hr = base->write(bn, 0, s.data->data(), s.data->size())) < 0) return hr;
+    Info inf_snap = nodes[on].inf;
+    if ((hr = base->set_info(bn, full_set(inf_snap))) < 0) return hr;
+    { Applied &a = applied[og]; a.inf = inf_snap; a.info_applied = true; }
+    if (on >= nodes.size() || nodes[on].dead || nodes[on].gen != og) return S_OK;
+    if (tp == T_STREAM) {
+        if (nodes[on].own && nodes[on].data) {
+            std::shared_ptr<Buf> dsnap = nodes[on].data;
+            { Applied &a = applied[og]; a.data = dsnap; a.data_applied = true; }
+            if (dsnap->size() && (hr = base->write(bn, 0, dsnap->data(), dsnap->size())) < 0) return hr;
+        }
     } else work.push_back({ on, bn });
     return S_OK;
 }
@@ -1240,38 +1276,60 @@ HRESULT Overlay::commit_new(uint32_t on, uint32_t bparent, Work &work)
 HRESULT Overlay::commit_dir(uint32_t on, uint32_t bn, Work &work)
 {
     HRESULT hr;
-    if (nodes[on].dirty && (hr = base->set_info(bn, full_set(nodes[on].inf))) < 0) return hr;
-    if (!nodes[on].loaded) return S_OK;
+    if (on >= nodes.size() || nodes[on].dead) return S_OK;
+    if (nodes[on].dirty) {
+        Info inf_snap = nodes[on].inf;
+        const uint32_t og = nodes[on].gen;
+        if ((hr = base->set_info(bn, full_set(inf_snap))) < 0) return hr;
+        Applied &a = applied[og]; a.inf = inf_snap; a.info_applied = true;
+    }
+    if (on >= nodes.size() || nodes[on].dead || !nodes[on].loaded) return S_OK;
     std::vector<uint32_t> bk, keep;
     if ((hr = base->kids(bn, bk)) < 0) return hr;
+    if (on >= nodes.size() || nodes[on].dead) return S_OK;
     std::vector<uint32_t> k = nodes[on].kids;
-    for (uint32_t c : k) if (nodes[c].b != NOSTREAM) keep.push_back(nodes[c].b);
+    for (uint32_t c : k) if (c < nodes.size() && nodes[c].b != NOSTREAM) keep.push_back(nodes[c].b);
     for (uint32_t b : bk) if (std::find(keep.begin(), keep.end(), b) == keep.end() && (hr = base->destroy(b)) < 0) return hr;
     /* renames through unique names first: A->B and B->A must not collide */
     std::vector<uint32_t> ren;
     for (uint32_t c : k) {
-        if (nodes[c].b == NOSTREAM) continue;
+        if (c >= nodes.size() || nodes[c].b == NOSTREAM) continue;
+        const uint32_t cb = nodes[c].b;
         Info bi;
-        if ((hr = base->info(nodes[c].b, bi)) < 0) return hr;
-        if (bi.name != nodes[c].inf.name) ren.push_back(c);
+        if ((hr = base->info(cb, bi)) < 0) return hr;
+        if (c < nodes.size() && !nodes[c].dead && bi.name != nodes[c].inf.name) ren.push_back(c);
     }
     for (size_t i = 0; i < ren.size(); i++) {
+        uint32_t c = ren[i];
+        if (c >= nodes.size() || nodes[c].dead) continue;
         char16_t tmp[16]; int l = 0;
         tmp[l++] = 0x7F; tmp[l++] = u't'; tmp[l++] = u't';
         for (size_t v = i;; v /= 16) { tmp[l++] = (char16_t)(u'a' + v % 16); if (v < 16) break; }
-        if ((hr = base->rename(nodes[ren[i]].b, ustr(tmp, (size_t)l))) < 0) return hr;
+        if ((hr = base->rename(nodes[c].b, ustr(tmp, (size_t)l))) < 0) return hr;
     }
-    for (uint32_t c : ren) if ((hr = base->rename(nodes[c].b, nodes[c].inf.name)) < 0) return hr;
+    for (uint32_t c : ren) {
+        if (c >= nodes.size() || nodes[c].dead) continue;
+        const uint32_t cb = nodes[c].b;
+        const ustr nm = nodes[c].inf.name;
+        if ((hr = base->rename(cb, nm)) < 0) return hr;
+    }
     for (uint32_t c : k) {
-        if (nodes[c].dead) continue;
+        if (c >= nodes.size() || nodes[c].dead) continue;
         if (nodes[c].b == NOSTREAM) { if ((hr = commit_new(c, bn, work)) < 0) return hr; continue; }
         if (nodes[c].inf.type == T_STREAM) {
-            Node &s = nodes[c];
-            if (s.own) {
-                if ((hr = base->set_size(s.b, s.data->size())) < 0) return hr;
-                if (s.data->size() && (hr = base->write(s.b, 0, s.data->data(), s.data->size())) < 0) return hr;
+            const uint32_t cb = nodes[c].b;
+            const uint32_t cg = nodes[c].gen;
+            if (nodes[c].own && nodes[c].data) {
+                std::shared_ptr<Buf> dsnap = nodes[c].data;
+                { Applied &a = applied[cg]; a.data = dsnap; a.data_applied = true; }
+                if ((hr = base->set_size(cb, dsnap->size())) < 0) return hr;
+                if (dsnap->size() && (hr = base->write(cb, 0, dsnap->data(), dsnap->size())) < 0) return hr;
             }
-            if (s.dirty && (hr = base->set_info(s.b, full_set(s.inf))) < 0) return hr;
+            if (c < nodes.size() && !nodes[c].dead && nodes[c].gen == cg && nodes[c].dirty) {
+                Info inf_snap = nodes[c].inf;
+                if ((hr = base->set_info(cb, full_set(inf_snap))) < 0) return hr;
+                Applied &a = applied[cg]; a.inf = inf_snap; a.info_applied = true;
+            }
         } else work.push_back({ c, nodes[c].b });
     }
     return S_OK;
@@ -1280,6 +1338,7 @@ HRESULT Overlay::commit_dir(uint32_t on, uint32_t bn, Work &work)
 HRESULT Overlay::apply()
 {
     if (!base_alive()) return STG_E_REVERTED;
+    applied.clear();
     /* no recursion: nesting has no limit when the storages are created, so the commit must not have one either */
     Work work = { { 0, base_root } };
     while (!work.empty()) {
@@ -1290,18 +1349,26 @@ HRESULT Overlay::apply()
     return S_OK;
 }
 
-/* committed: the base holds the data now */
+/* committed: the base holds what apply() wrote; keep anything rewritten after apply() took it */
 void Overlay::finish()
 {
+    auto app = std::move(applied);
+    applied.clear();
     for (Node &n : nodes) {
-        n.dirty = false;
-        if (n.own && !n.dead && n.b != NOSTREAM) { n.own = false; n.data.reset(); }
+        auto it = app.find(n.gen);
+        if (n.dirty && it != app.end() && it->second.info_applied && info_meta_eq(n.inf, it->second.inf))
+            n.dirty = false;
+        if (n.own && !n.dead && n.b != NOSTREAM && it != app.end() && it->second.data_applied && n.data == it->second.data) {
+            n.own = false;
+            n.data.reset();
+        }
     }
     base_gen = base->gen(base_root);
 }
 
 void Overlay::undo(const std::vector<uint32_t> &b)
 {
+    applied.clear();
     for (size_t i = 0; i < nodes.size() && i < b.size(); i++) nodes[i].b = b[i];
     base_gen = base->gen(base_root);
 }

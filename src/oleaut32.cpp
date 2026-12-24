@@ -1633,6 +1633,8 @@ static WINAPI HRESULT tt_SafeArrayPutElement(SAFEARRAY *psa, LONG *idx, void *va
     HRESULT hr = sa_offset(psa, idx, &off, &pv, &cb, &feat);
     if (hr < 0) return hr;
     uint8_t *cell = (uint8_t *)pv + off;
+    /* Win11 26100 (sweep183): cLocks >= 0xFFFF fails with E_UNEXPECTED for all element types without touching cell */
+    if (__builtin_expect(psa->cLocks >= 0xFFFF, 0)) return E_UNEXPECTED_;
     /* (Windows documents the lock for both functions) */
     if (feat & FADF_VARIANT) {
         if (!val || !tt_mem_readable(val, sizeof(VARIANT)) || !tt_mem_writable(cell, sizeof(VARIANT))) return E_INVALIDARG;
@@ -1675,18 +1677,20 @@ static WINAPI __attribute__((no_stack_protector)) HRESULT tt_SafeArrayGetElement
     HRESULT hr = sa_offset(psa, idx, &off, &pv, &cb, &feat);
     if (hr < 0) return hr;
     if (!out) return E_INVALIDARG;
+    /* Win11 26100 (sweep183): cLocks >= 0xFFFF fails with E_UNEXPECTED and decrements cLocks by 1 for all element types */
+    if (__builtin_expect(psa->cLocks >= 0xFFFF, 0)) return sa_get_full(psa);
     uint8_t *cell = (uint8_t *)pv + off;
     if (feat & FADF_VARIANT) {
         if (!tt_mem_writable(out, sizeof(VARIANT)) || !tt_mem_readable(cell, sizeof(VARIANT))) return E_INVALIDARG;
         const VARIANT c = *(VARIANT *)cell, *from = out == cell ? (VARIANT *)cell : &c;   /* read first: out can lie over the cell */
         if (out != cell) tt_VariantInit((VARIANT *)out);
         if (!vt_calls(c.vt)) return tt_VariantCopy((VARIANT *)out, from);
-        return psa->cLocks >= 0xFFFF ? sa_get_full(psa) : sa_variant_copy_held(psa, (VARIANT *)out, from);
+        return sa_variant_copy_held(psa, (VARIANT *)out, from);
     }
     if (feat & FADF_RECORD) {   /* out: the caller's record (initialised by the copy) */
         IRecordInfo *ri = sa_rec(psa);
         if (!ri || !tt_mem_readable(cell, cb) || !tt_probe_com_iface(ri, 6, true)) return E_INVALIDARG;
-        return psa->cLocks >= 0xFFFF ? sa_get_full(psa) : sa_record_copy_held(psa, ri, cell, out);   /* out is the record info's business alone, as on Windows (bug: it was zeroed first, a fault for a pointer only RecordCopy understands) */
+        return sa_record_copy_held(psa, ri, cell, out);   /* out is the record info's business alone, as on Windows (bug: it was zeroed first, a fault for a pointer only RecordCopy understands) */
     }
     if (feat & FADF_BSTR) {
         if (!tt_mem_writable(out, sizeof(BSTR)) || !tt_mem_readable(cell, sizeof(BSTR))) return E_INVALIDARG;
@@ -1790,10 +1794,12 @@ static WINAPI HRESULT tt_SafeArrayCopyData(SAFEARRAY *src, SAFEARRAY *dst)
     for (USHORT i = 0; i < dims; i++) if (src->rgsabound[i].cElements != dst->rgsabound[i].cElements) return E_INVALIDARG;
     /* a target that does not say what its cells are has what the source has (Win11 26100, sweep223: interfaces and VARIANTs) */
     if (!s.ri && !(d.feat & (FADF_CALLS_ | FADF_BSTR))) d.feat |= s.feat & (FADF_UNKNOWN | FADF_DISPATCH | FADF_VARIANT);
+    if (__builtin_expect(src->cLocks >= 0xFFFF || dst->cLocks >= 0xFFFF, 0)) return E_UNEXPECTED_;
     const bool calls = (s.feat | d.feat) & FADF_CALLS_;
     SaHold hold_src(src, calls);
     if (hold_src.full) return E_UNEXPECTED_;
     SaHold hold_dst(dst, calls);   /* (inferred: Release and RecordCopy could free its cells under us) */
+    if (hold_dst.full) return E_UNEXPECTED_;
     return sa_copy_cells(s, d, false);
 }
 static WINAPI HRESULT tt_SafeArrayCopy(SAFEARRAY *psa, SAFEARRAY **out)
@@ -1805,6 +1811,7 @@ static WINAPI HRESULT tt_SafeArrayCopy(SAFEARRAY *psa, SAFEARRAY **out)
     if (!sa_probe_desc(psa, false, &dims)) return E_INVALIDARG;
     SaCells c = sa_cells(psa, dims);
     if (!c.cb) return E_INVALIDARG;
+    if (__builtin_expect(psa->cLocks >= 0xFFFF, 0)) return E_UNEXPECTED_;
     SAFEARRAY *n;
     HRESULT hr = tt_SafeArrayAllocDescriptor(dims, &n);
     if (hr < 0) return hr;

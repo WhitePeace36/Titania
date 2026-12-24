@@ -29,8 +29,10 @@
 #include "util/handle_rights.h"
 #include "util/sd_tail.h"
 #include "nt_internal.h"
+#include "util/fd_io.h"
 #include "util/host_move.h"
 #include "util/random.h"
+#include "util/readdir.h"
 #include "util/named_object.h"
 #include "iocp_post.h"
 #include <algorithm>
@@ -41,6 +43,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <new>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -49,8 +52,10 @@
 struct SD_;
 namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
 void tt_share_keep(dev_t dev, ino_t ino);   /* share.cpp */
+DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share);   /* share.cpp */
 void tt_name_hold(const std::string &key, bool on);   /* share.cpp */
 int tt_sync_folder(const char *path);   /* process_env.cpp */
+extern bool tt_test_hooks;   /* loader_builtin.cpp: TITANIA_TEST_HOOKS=1 */
 extern NTSTATUS tt_obj_resolve_name(const void *oa_ptr, std::u16string &out, bool need_name, ULONG *attrs_out);
 
 namespace {
@@ -528,8 +533,10 @@ KtmGuid make_guid()
     return g;
 }
 
+static void tx_recover(void);
 uint64_t next_tx_seq()
 {
+    tx_recover();
     static std::atomic<uint64_t> seq{1};
     return seq.fetch_add(1, std::memory_order_relaxed);
 }
@@ -615,13 +622,74 @@ void tx_file_gone(tx_state *t, Staged it)
     f.deleted = true;
 }
 
-int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStagedFile> &staged)
+struct CommitTodo {
+    Staged it;
+    dev_t dev;
+    ino_t ino;
+};
+
+/* KTM-4: journal multi-file commits to <prefix>/.titania-ktm/<rand>.log (locked while committing)
+ * so a process killed mid-commit is recovered cleanly without half-applied transactions, while
+ * enforcing TRV-1..4 safety invariants (no unlink/delete when inodes/files/dirs changed or open). */
+static std::string journal_dir(void)
+{
+    return (tt_prefix && *tt_prefix) ? std::string(tt_prefix) + "/.titania-ktm/" : std::string();
+}
+
+static int journal_write(const std::vector<CommitTodo> &todo, std::string &path)
+{
+    path.clear();
+    const std::string dir = journal_dir();
+    uint64_t r = 0;
+    if (dir.empty() || todo.size() < 2 || !tt_getrandom_full(&r, sizeof r)) return -1;
+    std::string all;
+    for (const CommitTodo &item : todo) {
+        const TxStagedFile &sf = item.it->second;
+        if (!item.ino) continue;
+        const struct stat old = named(sf.target_unix);
+        /* TRV-4: if a file scheduled for deletion was already replaced during stage sync, do not journal deleting it */
+        if (sf.deleted && (old.st_ino != item.ino || old.st_dev != item.dev)) continue;
+        char n[192];
+        all.append(n, (size_t)snprintf(n, sizeof n, "%d %d %llu %llu %llu %llu %lld %ld",
+                                       sf.deleted ? 1 : 0, sf.noreplace ? 1 : 0,
+                                       (unsigned long long)item.dev, (unsigned long long)item.ino,
+                                       (unsigned long long)old.st_dev, (unsigned long long)old.st_ino,
+                                       (long long)old.st_ctim.tv_sec, (long)old.st_ctim.tv_nsec) + 1);
+        for (const std::string *s : { &sf.target_unix, &sf.stage_unix, &sf.name_unix })
+            all.append(s->c_str(), s->size() + 1);
+    }
+    if (all.empty()) return -1;
+    (void)mkdir(dir.c_str(), 0700);
+    char tag[48];
+    snprintf(tag, sizeof tag, "%016llx.log", (unsigned long long)r);
+    std::string fin = dir + tag;
+    std::string tmp = fin + ".new";
+    int fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    if (flock(fd, LOCK_EX | LOCK_NB) || !tt_write_all_fd(fd, all.data(), all.size())) {
+        close(fd);
+        unlink(tmp.c_str());
+        return -1;
+    }
+    int se = 0;
+    while (fsync(fd) && (se = errno) == EINTR) se = 0;
+    if ((se && se != EINVAL) || rename(tmp.c_str(), fin.c_str())) {
+        close(fd);
+        unlink(tmp.c_str());
+        return -1;
+    }
+    (void)tt_sync_folder(dir.c_str());
+    path = std::move(fin);
+    return fd;
+}
+
+static int tx_apply_staged_commit_ex(tx_state *t, std::unordered_map<std::string, TxStagedFile> &staged, bool use_journal)
 {
     /* what a file replaces and what is deleted waits under another name until everything has its place. What is deleted comes last, while it is still
      * the same file: in a host folder that ignores case its name can be that of a placed one (bug, DATA LOSS: "strasse" went with "stra\u00dfe") */
     enum How { PLACED, SWAPPED, REMOVED };
     struct Done { Staged it; How how; ino_t ino; std::string old; };
-    std::vector<std::pair<Staged, ino_t>> todo, last;
+    std::vector<CommitTodo> todo, last;
     std::vector<Done> done;
     int err = 0;
     /* all new content is on the disk before the first name changes: after a power cut a file is the old or the new one */
@@ -630,15 +698,26 @@ int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStaged
         if (sf.target_unix.empty()) continue;
         struct stat st = named(sf.deleted ? sf.target_unix : sf.stage_unix);
         if (!sf.deleted && !st.st_ino && sf.of_file && (sf.own_delete & 2)) { sf.deleted = true; st = named(sf.target_unix); }   /* (sweep309 q1440.stage.file_there_before.*) */
-        (sf.deleted ? last : todo).push_back({ it, st.st_ino });
+        (sf.deleted ? last : todo).push_back({ it, st.st_dev, st.st_ino });
         if (sf.deleted) continue;
         if (st.st_ino) tt_share_keep(st.st_dev, st.st_ino);   /* a handle that is still open to delete it does not any more (sweep309 q1440.stage.*) */
         err = sync_file(sf.stage_unix);
         if (err == ENOENT && sf.own_delete) err = 0;
     }
     todo.insert(todo.end(), last.begin(), last.end());
+    std::string jpath;
+    int jfd = (!err && use_journal) ? journal_write(todo, jpath) : -1;
+    auto end_journal = [&]() {
+        if (jfd >= 0) {
+            if (!jpath.empty()) (void)unlink(jpath.c_str());
+            close(jfd);
+            jfd = -1;
+            jpath.clear();
+        }
+    };
     for (size_t i = 0; i < todo.size() && !err; i++) {
-        const auto [it, ino] = todo[i];
+        const auto [it, dev, ino] = todo[i];
+        (void)dev;
         TxStagedFile &sf = it->second;
         const char *to = sf.target_unix.c_str();
         How how = PLACED;
@@ -676,7 +755,15 @@ int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStaged
             sf.held = false;
         }
         if (e) err = e;
-        else done.push_back({ it, how, ino, old });
+        else {
+            done.push_back({ it, how, ino, old });
+            if (__builtin_expect(tt_test_hooks, 0) && use_journal && i == 0) {
+                char hv[4] = {};
+                auto gev = (DWORD (WINAPI *)(const char *, char *, DWORD))tt_builtin_lookup("kernel32", "GetEnvironmentVariableA");
+                if (getenv("TITANIA_TEST_KTM_KILL_MID") || (gev && gev("TITANIA_TEST_KTM_KILL_MID", hv, sizeof hv) && hv[0] == '1'))
+                    _exit(99);
+            }
+        }
     }
     if (err) {
         for (; !done.empty(); done.pop_back()) {
@@ -689,6 +776,7 @@ int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStaged
             if (!back) { release_name(d.it); staged.erase(d.it); }
             else if (d.how == REMOVED) sf.stage_unix.clear();
         }
+        end_journal();
         tt::ScopedLock lk(ktm_reg().mu);
         t->staged_files = std::move(staged);
         t->state = 0;
@@ -705,9 +793,133 @@ int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStaged
     int bad = 0;
     for (const auto &f : folders) bad |= tt_sync_folder(f.first.c_str());
     for (const Done &d : done) if (d.how != PLACED && !bad) (void)unlink(d.how == SWAPPED ? d.old.c_str() : d.it->second.stage_unix.c_str());
+    end_journal();
     for (Staged it = staged.begin(); it != staged.end(); ++it) release_name(it);
     staged.clear();
     return 0;
+}
+
+int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStagedFile> &staged)
+{
+    return tx_apply_staged_commit_ex(t, staged, true);
+}
+
+/* Replay an orphaned commit journal from a killed process, upholding TRV-1..4:
+ *   TRV-1: a non-deleted record counts as placed ONLY when target has (dev,ino); otherwise stage MUST exist
+ *          with (dev,ino) and target MUST still match (old_dev,old_ino,old_ctim), else abort without touching anything.
+ *   TRV-2: never unlink a stage file unless target already holds (dev,ino) AND stage holds (old_dev,old_ino) != (dev,ino).
+ *   TRV-3: never replace or delete any target currently open in any Titania process (return false to retry later).
+ *   TRV-4: delete a target ONLY when old_ino == ino && old_dev == dev and current stat still matches exact (dev,ino,ctim). */
+static bool carry_on(const std::vector<uint8_t> &log)
+{
+    struct Rec {
+        int deleted, noreplace;
+        unsigned long long dev, ino, old_dev, old_ino;
+        long long sec;
+        long nsec;
+        std::string target, stage, name;
+    };
+    std::vector<Rec> recs;
+    for (size_t at = 0; at < log.size();) {
+        std::string f[4];
+        for (std::string &s : f) {
+            const void *nul = at < log.size() ? memchr(&log[at], 0, log.size() - at) : nullptr;
+            if (!nul) return true;
+            s.assign((const char *)&log[at]);
+            at += s.size() + 1;
+        }
+        Rec r{};
+        if (sscanf(f[0].c_str(), "%d %d %llu %llu %llu %llu %lld %ld",
+                   &r.deleted, &r.noreplace, &r.dev, &r.ino, &r.old_dev, &r.old_ino, &r.sec, &r.nsec) != 8 ||
+            f[1].empty())
+            return true;
+        if (!r.deleted) {
+            size_t sl = f[2].rfind('/');
+            if (sl == std::string::npos || f[2].compare(sl + 1, 8, ".tt_ktm_") != 0) return true;
+        }
+        r.target = std::move(f[1]);
+        r.stage = std::move(f[2]);
+        r.name = std::move(f[3]);
+        recs.push_back(std::move(r));
+    }
+    if (recs.empty()) return true;
+
+    std::unordered_map<std::string, TxStagedFile> rest;
+    for (const Rec &r : recs) {
+        const struct stat now = named(r.target);
+        const bool same_old = (unsigned long long)now.st_ino == r.old_ino &&
+                              (!r.old_ino || ((unsigned long long)now.st_dev == r.old_dev &&
+                                              now.st_ctim.tv_sec == r.sec && now.st_ctim.tv_nsec == r.nsec));
+        if (r.deleted) {
+            /* TRV-4: delete only if original inode matches recorded ino and is still unchanged */
+            if (r.old_ino && r.old_ino == r.ino && r.old_dev == r.dev && same_old) {
+                TxStagedFile sf{};
+                sf.target_unix = r.target;
+                sf.deleted = true;
+                rest[r.target] = std::move(sf);
+            }
+        } else {
+            /* TRV-1 & TRV-2: placed ONLY if target has exact (dev, ino) */
+            if (r.ino && (unsigned long long)now.st_ino == r.ino && (unsigned long long)now.st_dev == r.dev)
+                continue;
+            const struct stat st_stage = named(r.stage);
+            if (!r.ino || (unsigned long long)st_stage.st_ino != r.ino || (unsigned long long)st_stage.st_dev != r.dev || !same_old)
+                return true;   /* abort untouched: missing folder, changed inodes, or user modified target */
+            TxStagedFile sf{};
+            sf.target_unix = r.target;
+            sf.stage_unix = r.stage;
+            sf.noreplace = (r.noreplace != 0);
+            sf.name_unix = r.name;
+            rest[r.target] = std::move(sf);
+        }
+    }
+    /* TRV-3: refuse to replace or delete any target currently held open by any Titania process */
+    for (const auto &kv : rest) {
+        const struct stat now = named(kv.second.target_unix);
+        if (now.st_ino && tt_share_check(now.st_dev, now.st_ino, 0x00010002u /* DELETE | FILE_WRITE_DATA */, 0) != 0)
+            return false;   /* keep journal; retry later once closed */
+    }
+    tx_state tmp_tx;
+    if (!rest.empty() && tx_apply_staged_commit_ex(&tmp_tx, rest, false))
+        return false;
+    /* TRV-2: unlink swapped-out old stage files ONLY when target holds (dev,ino) and stage holds exact old (old_dev,old_ino) */
+    for (Rec &r : recs) {
+        if (r.deleted) continue;
+        const struct stat now = named(r.target);
+        if (!r.ino || (unsigned long long)now.st_ino != r.ino || (unsigned long long)now.st_dev != r.dev)
+            continue;
+        if (!r.stage.empty() && r.old_ino && (r.old_ino != r.ino || r.old_dev != r.dev)) {
+            const struct stat st_stage = named(r.stage);
+            if ((unsigned long long)st_stage.st_ino == r.old_ino && (unsigned long long)st_stage.st_dev == r.old_dev)
+                (void)unlink(r.stage.c_str());
+        }
+        if (!r.name.empty())
+            (void)tt_host_move(r.target.c_str(), r.target.c_str(), false, &r.name);
+    }
+    return true;
+}
+
+static void tx_recover(void)
+{
+    const std::string dir = journal_dir();
+    DIR *d = !dir.empty() ? opendir(dir.c_str()) : nullptr;
+    if (!d) return;
+    std::vector<std::string> logs;
+    while (struct dirent *e = tt_readdir(d)) {
+        const char *ext = strrchr(e->d_name, '.');
+        if (ext && strcmp(ext, ".log") == 0) logs.push_back(dir + e->d_name);
+    }
+    closedir(d);
+    for (const std::string &p : logs) {
+        const int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) continue;
+        struct stat st{};
+        std::vector<uint8_t> log;
+        if (!flock(fd, LOCK_EX | LOCK_NB) && !fstat(fd, &st) && st.st_nlink &&
+            tt_read_regular_file(p.c_str(), log, 64u << 20) && carry_on(log))
+            (void)unlink(p.c_str());
+        close(fd);
+    }
 }
 
 void tx_discard_staged(std::unordered_map<std::string, TxStagedFile> &staged)

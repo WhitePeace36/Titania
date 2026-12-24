@@ -276,9 +276,16 @@ private:
         std::shared_ptr<Buf> data;          /* own: the stream's new contents */
         uint32_t gen = 0;
     };
+    struct Applied {
+        std::shared_ptr<Buf> data;
+        Info inf;
+        bool data_applied = false;
+        bool info_applied = false;
+    };
     Tree *base;
     uint32_t base_root, base_gen, gen_next = 1;
     std::vector<Node> nodes;
+    std::unordered_map<uint32_t, Applied> applied;
     HRESULT load(uint32_t n);
     HRESULT cow(uint32_t n);
     using Work = std::vector<std::pair<uint32_t, uint32_t>>;   /* storages still to commit: node, base node */
