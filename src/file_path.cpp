@@ -965,18 +965,14 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
     bool dir = st == (NTSTATUS)0xC00000D4 && ua && !stat(ua, &sd) && S_ISDIR(sd.st_mode);
     DWORD src_err = st && lstat(ua, &sd) ? tt_path_error(ua, errno) : 0;   /* the source opens first: else the new name failed */
     tt::Malloc<char> free_a(ua), free_b(ub);
-    auto on_disk = [flags](const char *p) {   /* the entry p, before the call returns; what a copy wrote always is */
-        const int e = flags & 8 /* MOVEFILE_WRITE_THROUGH */ ? tt_sync_folder(p) : 0;
-        if (e) tt_set_last_error(tt_errno_to_win(e));
-        return !e;
-    };
+    /* the entry p, before the call returns; what a copy wrote always is. 0 or errno */
+    auto on_disk = [flags](const char *p) { return flags & 8 /* MOVEFILE_WRITE_THROUGH */ ? tt_sync_folder(p) : 0; };
     if (st == (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ && (flags & 2 /* MOVEFILE_COPY_ALLOWED */) && !dir) {
         if (!u8_CopyFile(a, b, !(flags & 1), true)) return FALSE;
-        if (!on_disk(ub)) {   /* as a copy that failed: the source stays */
-            const DWORD e = tt_get_last_error();
+        if (const int late = on_disk(ub)) {   /* as a copy that failed: the source stays */
             u8_SetFileAttributes(b, FILE_ATTRIBUTE_NORMAL);   /* (a read-only copy is not deleted) */
             u8_DeleteFile(b);
-            tt_set_last_error(e);
+            tt_set_last_error(tt_errno_to_win(late));
             return FALSE;
         }
         if (u8_DeleteFile(a)) { on_disk(ua); return TRUE; }   /* (the file is at its new name, and on the disk: no failure any more) */
@@ -995,7 +991,7 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
         tt_set_last_error(src_err ? name_error(a, src_err) : name_error(b, base_err));
         return FALSE;
     }
-    if (!on_disk(ub)) return FALSE;
+    on_disk(ub);   /* (the rename is done: no failure any more) */
     const char *leaf = strrchr(ub, '/');
     const size_t folder = leaf ? (size_t)(leaf + 1 - ub) : 0;   /* (none: a name in the current folder) */
     if (strncmp(ua, ub, folder) || strchr(ua + folder, '/')) on_disk(ua);   /* another one than ub's */

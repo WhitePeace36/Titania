@@ -211,6 +211,42 @@ static void drivers(void)
         if (good && !e) SetupUninstallOEMInfW(wcsrchr(to, '\\') + 1, SUOI_FORCEDELETE, NULL);
     }
 }
+/* a certificate store in a file that the program holds is written in place */
+static DWORD bytes(const char *path, BYTE *b, DWORD room)
+{
+    DWORD n = 0; HANDLE h = CreateFileA(path, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE && ReadFile(h, b, room, &n, NULL), "%s: %lu", path, GLE);
+    CloseHandle(h);
+    return n;
+}
+static void certs(const char *full, const char *good)
+{
+    static BYTE old[20000], now[20000], name[100]; CERT_NAME_BLOB subj = { sizeof name, name }; DWORD n, m;
+    CHECK(CertStrToNameW(X509_ASN_ENCODING, L"CN=ttfc", CERT_X500_NAME_STR, NULL, name, &subj.cbData, NULL), "%lu", GLE);
+    PCCERT_CONTEXT c[2];
+    for (int i = 0; i < 2; i++) CHECK(c[i] = CertCreateSelfSignCertificate(0, &subj, 0, NULL, NULL, NULL, NULL, NULL), "%lu", GLE);
+    HCERTSTORE s = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    CHECK(CertAddCertificateContextToStore(s, c[0], CERT_STORE_ADD_NEW, NULL), "%lu", GLE);
+    HANDLE h = CreateFileA(good, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(CertSaveStore(s, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, CERT_STORE_SAVE_AS_STORE, CERT_STORE_SAVE_TO_FILE, h, 0), "%lu", GLE);
+    CloseHandle(h); CertCloseStore(s, 0);
+    n = bytes(good, old, sizeof old); CHECK(n > 100 && n < sizeof old, "%lu", n);
+    put(full, old, n);
+    for (int ok = 0; ok < 2; ok++) {
+        const char *p = ok ? good : full;
+        h = CreateFileA(p, GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
+        s = CertOpenStore(CERT_STORE_PROV_FILE, 0, 0, CERT_FILE_STORE_COMMIT_ENABLE_FLAG, h);
+        CHECK(s && CertAddCertificateContextToStore(s, c[1], CERT_STORE_ADD_NEW, NULL), "%d: %lu", ok, GLE);
+        SetLastError(0);
+        const BOOL r = CertControlStore(s, 0, CERT_STORE_CTRL_COMMIT, NULL);
+        CHECK(ok ? r : !r && GLE == ERROR_DISK_FULL, "%d: CERT_STORE_CTRL_COMMIT %d, %lu", ok, r, GLE);
+        m = bytes(p, now, sizeof now);
+        CHECK(ok ? m > n : m == n && !memcmp(old, now, n), "%d: the file had %lu bytes, now %lu", ok, n, m);
+        CertCloseStore(s, 0); CloseHandle(h);
+    }
+    for (int i = 0; i < 2; i++) CertFreeCertificateContext(c[i]);
+    DeleteFileA(full); DeleteFileA(good);
+}
 static void writers(void)
 {
     char full[MAX_PATH], good[MAX_PATH], c[3 * MAX_PATH]; HRESULT hr;
@@ -255,6 +291,7 @@ static void writers(void)
     DestroyWindow(edit); IUnknown_Release(blob); CertCloseStore(store, 0);
     media(full, good);
     drivers();
+    certs(full, good);
 }
 
 static char said[2000];
@@ -460,20 +497,20 @@ static void through(void)
     l = moved(in(one, "f"), in(in(O, "tt_badsync"), "f"), MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED, &r);
     CHECK(!r && GLE == ERROR_IO_DEVICE && holds(in(one, "f"), "text") && GONE(in(in(O, "tt_badsync"), "f")), "%d, %lu:\n%s", r, GLE, l);
     l = moved(in(one, "f"), at("tt_badsync\\f"), MOVEFILE_WRITE_THROUGH, &r);
-    CHECK(!r && GLE == ERROR_IO_DEVICE, "%d, %lu:\n%s", r, GLE, l);
+    CHECK(r && GLE != ERROR_IO_DEVICE && holds(at("tt_badsync\\f"), "text") && GONE(in(one, "f")), "a rename is done, whatever the folder's sync says: %d, %lu:\n%s", r, GLE, l);
 
     /* only the folder of the old name: the file is at its new one, that is no failure */
     char bad[MAX_PATH]; strcpy(bad, in(O, "tt_badsync"));
     put(in(at("tt_badsync"), "g"), "text", 4);
     l = moved(in(at("tt_badsync"), "g"), in(far_dir, "g"), MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED, &r);
-    CHECK(r && holds(in(far_dir, "g"), "text") && GONE(in(at("tt_badsync"), "g")), "%d, %lu:\n%s", r, GLE, l);
+    CHECK(r && GLE != ERROR_IO_DEVICE && holds(in(far_dir, "g"), "text") && GONE(in(at("tt_badsync"), "g")), "%d, %lu:\n%s", r, GLE, l);
     put(in(at("tt_badsync"), "ro"), "text", 4); SetFileAttributesA(in(at("tt_badsync"), "ro"), FILE_ATTRIBUTE_READONLY);
     l = moved(in(at("tt_badsync"), "ro"), in(far_dir, "ro"), MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED, &r);
-    CHECK(r && holds(in(far_dir, "ro"), "text") && GONE(in(at("tt_badsync"), "ro")), "read-only: %d, %lu:\n%s", r, GLE, l);
+    CHECK(r && GLE != ERROR_IO_DEVICE && holds(in(far_dir, "ro"), "text") && GONE(in(at("tt_badsync"), "ro")), "read-only: %d, %lu:\n%s", r, GLE, l);
     SetFileAttributesA(in(far_dir, "ro"), FILE_ATTRIBUTE_NORMAL);
     put(in(at("tt_badsync"), "g"), "text", 4);
     l = moved(in(at("tt_badsync"), "g"), in(one, "g"), MOVEFILE_WRITE_THROUGH, &r);
-    CHECK(r && holds(in(one, "g"), "text") && strstr(l, log_of("sync", one)), "%d, %lu:\n%s", r, GLE, l);
+    CHECK(r && GLE != ERROR_IO_DEVICE && holds(in(one, "g"), "text") && strstr(l, log_of("sync", one)), "%d, %lu:\n%s", r, GLE, l);
     /* a read-only file to a folder the disk refuses: no copy stays */
     SetFileAttributesA(in(one, "g"), FILE_ATTRIBUTE_READONLY);
     l = moved(in(one, "g"), in(bad, "g"), MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED, &r);
