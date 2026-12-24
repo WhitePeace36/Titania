@@ -4,7 +4,9 @@
  *              the window's end (also refused by a CBT hook), the thread's end (ExitThread, also again in its FLS callback or a
  *              window procedure, TerminateThread, on a fiber), a suspended receiver
  *   xproc      the same to another process: its connection's thread woke every 20 ms; also a sender that gives up, and a killed process
- *   late       under TITANIA_TEST_HOOKS=1: PostMessage to another process's window whose thread is just ending: error 1400, not 1816 */
+ *   late       under TITANIA_TEST_HOOKS=1: PostMessage to another process's window whose thread is just ending: error 1400, not 1816
+ *   ended      under TITANIA_TEST_HOOKS=1 TITANIA_TEST_IO_PAUSE=0,0,0,600: a message sent after an ExitThread in the main thread's FLS
+ *              callback, and before the thread counts as ended, is given back then */
 #include <windows.h>
 #include <setjmp.h>
 #include <stdio.h>
@@ -457,6 +459,29 @@ static void test_late(void)
     TerminateProcess(r.t, 0);
 }
 
+static HWND ending;
+static HANDLE jumps;
+static void WINAPI fls_tells(void *p) { (void)p; SetEvent(jumps); ExitThread(6); }
+static DWORD WINAPI sends_late(void *p)
+{
+    job j;
+    (void)p;
+    CHECK(!WaitForSingleObject(jumps, 3000), "no FLS callback");
+    Sleep(100);   /* (the thread is in the pause of 600 ms by now, its own senders are given back; not: the test is green all the same) */
+    joined(begin(&j, ending, M_VALUE, 1, 0, INFINITE, NULL), "a message before the thread counts as ended");
+    GONE(j.s, "a message before the thread counts as ended");
+    if (!fails) printf("TEST_SENT_MESSAGES_1440 ended OK\n");
+    fflush(stdout);
+    ExitProcess(fails != 0);
+}
+static void test_ended(void)   /* (does not return) */
+{
+    ending = window();
+    jumps = CreateEventW(NULL, FALSE, FALSE, NULL);
+    FlsSetValue(FlsAlloc(fls_tells), &ending);
+    CloseHandle(CreateThread(NULL, 0, sends_late, NULL, 0, NULL));
+    end_thread();
+}
 static DWORD WINAPI sleeps(void *p) { (void)p; Sleep(8000); return 0; }
 int main(int argc, char **argv)
 {
@@ -476,8 +501,9 @@ int main(int argc, char **argv)
     }
     sender_window = window();
     if (!strcmp(mode, "xproc")) test_other();
-    else if (!strcmp(mode, "late")) {
+    else if (!strcmp(mode, "late") || !strcmp(mode, "ended")) {
         if (!test_hooks_on()) { printf("FAIL: needs TITANIA_TEST_HOOKS=1\n"); return 1; }
+        if (!strcmp(mode, "ended")) test_ended();
         test_late();
     } else {
         test_here();
