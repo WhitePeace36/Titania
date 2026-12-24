@@ -11,6 +11,7 @@
 #include "nls.h"
 #include "fingerprint.h"
 #include "util/fd_io.h"
+#include "util/traced.h"
 #include "util/pe_view.h"
 #include "util/str_conv.h"
 #include <fcntl.h>
@@ -535,7 +536,19 @@ static size_t version_raw_len(const std::vector<uint8_t> &b)
     if (b.size() >= 6) memcpy(&total, b.data(), 2);
     return (total >= 6 && total <= b.size()) ? (size_t)total : b.size();
 }
-static WINAPI DWORD tt_GetFileVersionInfoSizeW(LPCWSTR file, DWORD *handle)
+static __attribute__((noinline, cold)) void trace_version(const char *fn, LPCWSTR file, DWORD result)
+{
+    if (!tt_debug) return;
+    const DWORD err = tt_get_last_error();
+    size_t len = 0;
+    char *name = file && tt_safe_wcsnlen(file, 4096, &len) ? tt_w2u(file, (int)len) : nullptr;
+    TT_TRACE("%s(%s) -> %u, error %u\n", fn, name ? name : "(null)", (unsigned)result, result ? 0u : (unsigned)err);
+    free(name);
+    tt_set_last_error(err);
+}
+static __attribute__((noinline, cold)) void trace_version_size(DWORD r, const void *, LPCWSTR file, DWORD *) { trace_version("GetFileVersionInfoSize", file, r); }
+static __attribute__((noinline, cold)) void trace_version_info(BOOL r, const void *, LPCWSTR file, DWORD, void *) { trace_version("GetFileVersionInfo", file, (DWORD)r); }
+static DWORD version_info_size(LPCWSTR file, DWORD *handle)
 {
     if (handle) *handle = 0;
     std::vector<uint8_t> b;
@@ -544,10 +557,10 @@ static WINAPI DWORD tt_GetFileVersionInfoSizeW(LPCWSTR file, DWORD *handle)
     size_t raw = version_raw_len(b);
     return (DWORD)(raw * 2 + 4);
 }
+static WINAPI DWORD tt_GetFileVersionInfoSizeW(LPCWSTR file, DWORD *handle) { return TT_TRACED(version_info_size, trace_version_size, file, handle); }
 static WINAPI DWORD tt_GetFileVersionInfoSizeA(LPCSTR file, DWORD *handle) { tt::A16 w(file); return tt_GetFileVersionInfoSizeW(file ? w.c_str() : nullptr, handle); }
-static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD handle, DWORD n, void *data)
+static BOOL version_info(LPCWSTR file, DWORD n, void *data)
 {
-    (void)handle;
     if (n < 92 /* sizeof(VERHEAD) */ || !data) {
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
@@ -571,6 +584,7 @@ static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD handle, DWORD n, v
     memcpy((uint8_t *)data + raw, "FE2X", 4);
     return TRUE;
 }
+static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD, DWORD n, void *data) { return TT_TRACED(version_info, trace_version_info, file, n, data); }
 static WINAPI BOOL tt_GetFileVersionInfoA(LPCSTR file, DWORD handle, DWORD n, void *data) { tt::A16 w(file); return tt_GetFileVersionInfoW(file ? w.c_str() : nullptr, handle, n, data); }
 static WINAPI DWORD tt_GetFileVersionInfoSizeExW(DWORD fl, LPCWSTR f, DWORD *h) { (void)fl; return tt_GetFileVersionInfoSizeW(f, h); }
 static WINAPI BOOL tt_GetFileVersionInfoExW(DWORD fl, LPCWSTR f, DWORD h, DWORD n, void *d) { (void)fl; return tt_GetFileVersionInfoW(f, h, n, d); }

@@ -10342,9 +10342,11 @@ src/loader_api.cpp               ^test_loader_speed_1440\b
 src/loader_internal.h            ^test_loader_speed_1440\b
 src/ntdll_ldr.cpp                ^test_loader_speed_1440 last\b
 tests/test_loader_speed_1440.c   ^test_loader_speed_1440\b
-# test_loaded_modules_1440: the DLLs that come with a system DLL and with the first socket
+# test_loaded_modules_1440: the DLLs that come with a system DLL and with the first socket; trace lines of NtOpenProcess and the version queries
 src/loader.cpp                    ^test_loaded_modules_1440\b
 src/loader_api.cpp                ^test_loaded_modules_1440\b
 src/loader_builtin.cpp            ^test_loaded_modules_1440\b
 src/ws2_32_sock.cpp               ^test_loaded_modules_1440 \(
+src/proton_ntdll.cpp              ^test_loaded_modules_1440 trace\b
+src/version.cpp                   ^test_loaded_modules_1440 trace\b
 tests/test_loaded_modules_1440.c  ^test_loaded_modules_1440\b

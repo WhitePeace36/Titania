@@ -4618,6 +4618,16 @@ run "test_loader_speed_1440 log (a DLL that needs a missing one, five times: fiv
     done
     echo "LOADER LOG CHECKED"'
 run "test_loaded_modules_1440 (what LoadLibrary of a system DLL brings along, and the first socket: names, order and all module lists as recorded on Windows; the address index when win32u comes later)" "LOADED MODULES OK all" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loaded_modules_1440.exe
+run "test_loaded_modules_1440 trace (a line for NtOpenProcess and each version query of the program with TITANIA_DEBUG=1, none without)" "LOADED MODULES TRACE CHECKED" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    for d in 1 ""; do
+        out=$(env ${d:+TITANIA_DEBUG=1} ../titania test_loaded_modules_1440.exe trace 2>&1) && printf "%s\n" "$out" | grep -q "LOADED MODULES OK trace" || { printf "%s\n" "$out" | tail -20; exit 1; }
+        for l in "NtOpenProcess(pid=2147483632, .* -> 0xc000000b from test_loaded_modules_1440.exe" "GetFileVersionInfoSize(C:.windows.system32.kernel32.dll) -> [1-9][0-9]*, error 0" \
+                 "GetFileVersionInfo(C:.windows.system32.user32.dll) -> 1, error 0" "GetFileVersionInfoSize(C:.no.such.file.dll) -> 0, error [1-9]"; do
+            n=$(printf "%s\n" "$out" | grep -c "$l")
+            [ "$n" = "${d:-0}" ] || { echo "TITANIA_DEBUG=$d: $n lines of $l"; printf "%s\n" "$out" | grep "NtOpenProcess\|GetFileVersion" | head; exit 1; }
+        done
+    done
+    echo "LOADED MODULES TRACE CHECKED"'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
