@@ -278,8 +278,9 @@ uint32_t machine_part(int i);
 std::vector<BYTE> make_acl(const std::vector<BYTE> &aces, WORD n, BYTE rev = 2);
 sid_buf make_sid(uint64_t auth, std::initializer_list<DWORD> subs);
 DWORD map_generic(DWORD m, const GENERIC_MAPPING_ *g);
-DWORD object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted);   /* a blob of Titania's own */
-DWORD object_access_tok(const sd_view &v, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, int tok_mode, bool map_ace = true);
+/* wr_only: what a write-restricted token without a restricting SID is refused (recorded for files and keys; 0: not recorded) */
+DWORD object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, DWORD wr_only = 0);   /* a blob of Titania's own */
+DWORD object_access_tok(const sd_view &v, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, int tok_mode, bool map_ace = true, DWORD wr_only = 0);
 std::vector<BYTE> mapped_acl(const ACL_ *acl, const GENERIC_MAPPING_ *map, bool drop_inherited = false, bool clear_inherited = false);
 std::vector<BYTE> merge_labels(const ACL_ *stored, const ACL_ *given);
 uint32_t next_luid(void);

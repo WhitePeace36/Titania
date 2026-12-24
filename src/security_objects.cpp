@@ -830,7 +830,8 @@ DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, 
     std::vector<BYTE> sd = file_sd(-1, upath, 0x17 /* OWNER | GROUP | DACL | LABEL */, &err, is_dir ? 1 : 0);
     if (err || sd.size() < 20) return 0;
     DWORD g = 0;
-    DWORD e = object_access((const SD_ *)sd.data(), desired, &file_mapping, &g);
+    const DWORD wr_only = is_dir ? 0 : 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */;
+    DWORD e = object_access((const SD_ *)sd.data(), desired, &file_mapping, &g, wr_only);
     if (e == ERROR_ACCESS_DENIED && (map_generic(desired, &file_mapping) & 0x00010000 /* DELETE */) && !denies_delete(sd)) {
         /* NTFS: DELETE comes from the folder too, by its FILE_DELETE_CHILD; the file must still grant the rest and the
          * SYNCHRONIZE that CreateFile adds (sweep168, q1440.refused.token.*). The folder of the file itself, not of a link to
@@ -841,7 +842,7 @@ DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, 
         std::vector<BYTE> dir = up.empty() ? std::vector<BYTE>() : file_sd(-1, up.c_str(), 0x17, &err, 1);
         DWORD child = 0;
         if (!err && dir.size() >= 20 && !object_access((const SD_ *)dir.data(), 0x40 /* FILE_DELETE_CHILD */, &file_mapping, &child))
-            e = object_access((const SD_ *)sd.data(), (map_generic(desired, &file_mapping) & ~0x00010000u) | 0x00100000, &file_mapping, &g);
+            e = object_access((const SD_ *)sd.data(), (map_generic(desired, &file_mapping) & ~0x00010000u) | 0x00100000, &file_mapping, &g, wr_only);
         g |= 0x00010000;
     }
     if (!e && granted_out) *granted_out = g;
@@ -968,7 +969,7 @@ DWORD tt_key_access(const std::vector<std::vector<BYTE>> &chain, const std::vect
     DWORD e;
     std::vector<BYTE> sd = key_sd_of(chain, dyn, kind, 0x17, &e);
     if (e) return e;
-    return object_access((const SD_ *)sd.data(), desired, &key_mapping, granted);
+    return object_access((const SD_ *)sd.data(), desired, &key_mapping, granted, 0x00010006 /* DELETE | KEY_SET_VALUE | KEY_CREATE_SUB_KEY */);
 }
 /* merges the parts in `what` into what the key has stored; autoinh as store_sd */
 static DWORD key_store_handle(HANDLE k, DWORD what, const void *sdp, bool autoinh, bool sacl_by_priv)

@@ -161,6 +161,39 @@ static void links(void)
     CHECK((e = deletes(L"C:\\")) == 5, "DELETE of C:\\: %lu, not 5", e);
     CHECK(SetFileSecurityW(L"C:\\", DACL_SECURITY_INFORMATION, root), "the DACL of C:\\ %lu", GetLastError());
 }
+/* what is not recorded for a write-restricted token stays as it was (bugs.tsv TOKR-Q2): a pipe, a mailslot and a folder without
+ * a SID; an entry that denies the owner's rights counts for the owner */
+static void unrecorded(void)
+{
+    static const WCHAR pipe[] = L"\\\\.\\pipe\\tokens1440", slot[] = L"\\\\.\\mailslot\\tokens1440";
+    WCHAR dir[MAX_PATH];
+    HANDLE own = own_token(), r = restricted(1, own), wr = restricted(2, own), h;
+    HKEY k;
+    LONG e;
+    GetTempPathW(MAX_PATH, dir);
+    wcscat(dir, L"tokens_add");
+    HANDLE p = CreateNamedPipeW(pipe, PIPE_ACCESS_DUPLEX, 0, 1, 512, 512, 0, with(L"D:P(A;;GA;;;WD)"));
+    HANDLE m = CreateMailslotW(slot, 0, 0, with(L"D:P(A;;GA;;;WD)"));
+    CHECK(p != INVALID_HANDLE_VALUE && m != INVALID_HANDLE_VALUE && CreateDirectoryW(dir, with(L"D:P(A;;FA;;;WD)")), "a pipe, a mailslot and a folder: %lu", GetLastError());
+    impersonate(r);
+    h = CreateFileW(pipe, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE, "write_restricted.no_SID: a pipe %lu", GetLastError());
+    CloseHandle(h);
+    h = CreateFileW(slot, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE, "write_restricted.no_SID: a mailslot %lu", GetLastError());
+    CloseHandle(h);
+    h = CreateFileW(dir, FILE_ADD_FILE, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE, "write_restricted.no_SID: a folder %lu", GetLastError());
+    CloseHandle(h);
+    RevertToSelf();
+    CloseHandle(p); CloseHandle(m); RemoveDirectoryW(dir);
+    RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\tokens1440_ow", 0, NULL, 0, KEY_READ, with(L"D:P(D;;KR;;;OW)(A;;KA;;;WD)"), &k, NULL);
+    RegCloseKey(k);
+    impersonate(wr); e = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\tokens1440_ow", 0, KEY_QUERY_VALUE, &k); RevertToSelf();
+    CHECK(e == 5, "write_restricted.WR: the owner reads a key that denies OWNER RIGHTS: %ld, not 5", e);
+    CHECK(!(e = RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\tokens1440_ow")), "RegDeleteKeyW %ld", e);
+    CloseHandle(r); CloseHandle(wr); CloseHandle(own);
+}
 /* the flag stays with the token: in a child process, from NtFilterToken */
 #define KEY L"Software\\tokens1440_kept"
 static int opens(void)
@@ -392,7 +425,7 @@ int main(int argc, char **argv)
     const char *w = argc > 1 ? argv[1] : "";
     if (!strcmp(w, "child")) return opens();
     pages();
-    if (!strcmp(w, "write")) { answers(FALSE); kept(); }
+    if (!strcmp(w, "write")) { answers(FALSE); kept(); unrecorded(); }
     else if (!strcmp(w, "delete")) { answers(TRUE); links(); }
     else if (!strcmp(w, "create")) create();
     else if (!strcmp(w, "ace")) ace();

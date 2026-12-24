@@ -148,7 +148,7 @@ static DWORD dacl_pass(const ACL_ *acl, const token_snap &tk, bool is_owner, boo
 }
 /* sd: a view of Titania's own memory whose parts are checked (view_sd, sd_copy) */
 static void access_check(const sd_view &sd, const token *tk, DWORD desired, const GENERIC_MAPPING_ *map, const void *self,
-                         const GUID *const *types, int ntypes, ac_out &r, bool map_ace = false)
+                         const GUID *const *types, int ntypes, ac_out &r, bool map_ace = false, DWORD wr_only = 0)
 {
     r = { 0, 0, 0, { 0, 0 } };
     token_snap snap = snap_token(tk);
@@ -161,16 +161,11 @@ static void access_check(const sd_view &sd, const token *tk, DWORD desired, cons
     }
     if ((want & 0x00080000 /* WRITE_OWNER */) && snap.priv_take_own) { granted |= 0x00080000; r.used[r.nused++] = 9; }
     bool is_owner = owner && snap_has_sid(snap, owner, false);
-    /* WRITE_RESTRICTED: the restricting SIDs count for the rights to write only. What it newly refuses is what Windows was
-     * recorded refusing for keys and files (sweep168, q1440.refused.token.write_restricted.*); w: the rights of the second pass.
-     * Open: WRITE_OWNER and the other kinds of objects for a token without such a SID */
-    const bool is_key = map->GenericWrite == key_mapping.GenericWrite, is_file = map->GenericWrite == file_mapping.GenericWrite;
+    /* WRITE_RESTRICTED: the restricting SIDs count for the rights to write only (sweep168, q1440.refused.token.write_restricted.*);
+     * w: the rights of the second pass. Without such a SID it refuses only what the caller says was recorded */
     DWORD w = snap.restrict_sids.empty() ? 0 : ~0u;
-    if (snap.write_restricted) {
-        if (w) w = (map->GenericWrite & ~0x00120000u /* READ_CONTROL | SYNCHRONIZE */) | 0x000D0000 /* DELETE | WRITE_DAC | WRITE_OWNER */;
-        else if (is_key) w = 0x00010006;   /* DELETE, KEY_SET_VALUE, KEY_CREATE_SUB_KEY */
-        else if (is_file) w = 6;           /* FILE_WRITE_DATA, FILE_APPEND_DATA */
-    }
+    if (snap.write_restricted)
+        w = w ? (map->GenericWrite & ~0x00120000u /* READ_CONTROL | SYNCHRONIZE */) | 0x000D0000 /* DELETE | WRITE_DAC | WRITE_OWNER */ : wr_only;
     const ACL_ *acl = (const ACL_ *)sd.part[3];
     if (!acl) granted |= max ? map->GenericAll | want : want;   /* no DACL: no restriction */
     else {
@@ -193,8 +188,8 @@ static void access_check(const sd_view &sd, const token *tk, DWORD desired, cons
         DWORD implicit = has_ownr ? 0 : 0x00060000 /* READ_CONTROL | WRITE_DAC */;
         bool denied = false, r_owner = false;
         for (size_t i = 0; i < snap.restrict_sids.size() && owner; i++) if (sid_eq(owner, snap.restrict_sids[i].b)) r_owner = true;
-        if (snap.write_restricted && !snap.restrict_sids.empty() && (is_key || is_file)) is_owner = is_owner && r_owner;
-        DWORD g1 = dacl_pass(acl, snap, is_owner, false, self, want, max, map, types, ntypes, granted | (is_owner ? implicit : 0), &denied, map_ace);
+        const bool implied = is_owner && (r_owner || !wr_only || !snap.write_restricted || snap.restrict_sids.empty());
+        DWORD g1 = dacl_pass(acl, snap, is_owner, false, self, want, max, map, types, ntypes, granted | (implied ? implicit : 0), &denied, map_ace);
         if (denied) { r.status = ST_ACCESS_DENIED_; r.nused = 0; return; }
         if (w) {
             DWORD g2 = dacl_pass(acl, snap, r_owner, true, self, want & w, max, map, types, ntypes, granted | (r_owner ? implicit : 0), &denied, map_ace);
@@ -320,7 +315,7 @@ static NTSTATUS_S nt_access_check(const SD_ *sd, HANDLE token_h, DWORD desired, 
  * process primary), -5 (thread imp only: no-op if not impersonating), or -4 (process primary only: TEB-free,
  * safe on hbroker thread). Returns 0 with *granted, else ERROR_ACCESS_DENIED or ERROR_PRIVILEGE_NOT_HELD. */
 namespace tt_sec {
-DWORD object_access_tok(const sd_view &sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, int tok_mode, bool map_ace)
+DWORD object_access_tok(const sd_view &sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, int tok_mode, bool map_ace, DWORD wr_only)
 {
     *granted = 0;
     TokRef t((HANDLE)(LONG_PTR)tok_mode);
@@ -335,18 +330,18 @@ DWORD object_access_tok(const sd_view &sd, DWORD desired, const GENERIC_MAPPING_
     }
     DWORD want = map_generic(desired & ~0x02000000u, map) | (desired & 0x02000000u);
     ac_out r;
-    access_check(sd, t.t, want, map, NULL, NULL, 0, r, map_ace);   /* (as nt_access_check: token_priv_enabled locks) */
+    access_check(sd, t.t, want, map, NULL, NULL, 0, r, map_ace, wr_only);   /* (as nt_access_check: token_priv_enabled locks) */
     if (r.status == ST_PRIVILEGE_NOT_HELD_) return 1314;
     if (r.status) return ERROR_ACCESS_DENIED;
     *granted = r.granted;
     return 0;
 }
 }
-DWORD tt_sec::object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted)
+DWORD tt_sec::object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, DWORD wr_only)
 {
     *granted = 0;
     sd_view v;
-    return view_sd(sd, (size_t)-1, v) ? object_access_tok(v, desired, map, granted, -6) : ERROR_ACCESS_DENIED;
+    return view_sd(sd, (size_t)-1, v) ? object_access_tok(v, desired, map, granted, -6, true, wr_only) : ERROR_ACCESS_DENIED;
 }
 DWORD tt_access_check_host(const void *sd, DWORD desired, const DWORD *map, DWORD *granted)
 {
