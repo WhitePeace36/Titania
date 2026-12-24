@@ -9,6 +9,9 @@
  */
 #pragma once
 #include "titania.h"
+#include "util/host_clock.h"
+#include "util/muldiv64.h"
+#include <algorithm>
 #include <string>
 #include <time.h>
 
@@ -30,6 +33,88 @@ inline bool vol_equal(const Volume &a, const Volume &b, uint32_t tol = 0)
     return true;
 }
 
+/* What is heard of a stream, one model for PipeWire and the mock of the tests:
+ *  - The device plays everything the server got without a break: total_ counts the program's frames and the silence between them.
+ *  - A program's frame has the index it was written with. A Run is frames with indexes and places in total_ that follow each other;
+ *    a new one begins after silence and after a flush, which leaves indexes out: what is heard after a Reset is the index
+ *    minus the index at the Reset, however much was heard by then.
+ *  - gave(), server thread, every quantum: extends the last run or begins one; total_ - delay is what is heard now. It
+ *    publishes the time, the index heard then, how long its run goes on, the silence behind it and the next run.
+ *  - heard(), under the client's lock: the index at a time, by at most one quantum after the last gave(). Until the server took
+ *    something after start() nothing moves.
+ *  - Times are QueryPerformanceCounter's (100 ns); the server thread reads the kernel's clock for it, tt_host_boottime_100ns.
+ *  - One sequence counter makes the values one set. The writer never waits; a reader it interrupts eight times keeps its last set. */
+class StreamClock {
+public:
+    /* k frames of the program from `index` on, then silence up to n frames; the last of them is heard after `delay` frames */
+    void gave(uint64_t index, uint32_t k, uint32_t n, uint64_t delay, uint64_t now)
+    {
+        Run *u = &runs_[last_ % RUNS];
+        if (k) {
+            if (u->at + u->n != total_ || u->index + u->n != index) { u = &runs_[++last_ % RUNS]; *u = { total_, index, 0 }; }
+            u->n += k;
+        }
+        total_ += n;
+        const int64_t at = (int64_t)(total_ - delay);
+        const Run *next = nullptr;
+        for (uint32_t i = last_; i && i + RUNS > last_ + 1 && (int64_t)u->at > at; u = &runs_[--i % RUNS]) next = u;
+        Set v = { now, total_, u->index, 0, UINT64_MAX, 0, 0 };
+        if (at >= (int64_t)u->at) { uint64_t in = std::min((uint64_t)at - u->at, u->n); v.index += in; v.left = u->n - in; }
+        else if (u->n) next = u;   /* before the first frame */
+        if (next) { v.gap = (uint64_t)((int64_t)next->at - at) - v.left; v.next = next->index; v.next_end = next->index + next->n; }
+        publish(v);
+    }
+    /* recorded: `total` frames came in up to now */
+    void got(uint64_t total, uint64_t now) { publish({ now, total, 0, 0, 0, 0, 0 }); }
+    void start(uint64_t now) { __atomic_store_n(&start_, now, __ATOMIC_RELEASE); }
+    uint64_t heard(uint64_t now, uint32_t rate, uint32_t quantum)
+    {
+        const Set &v = read();
+        uint64_t go = 0;
+        uint32_t rem;
+        if (now > v.time && v.time >= __atomic_load_n(&start_, __ATOMIC_ACQUIRE))
+            go = std::min<uint64_t>(quantum, tt_div64_32(std::min<uint64_t>(now - v.time, 10000000) * rate, 10000000, &rem));
+        if (go <= v.left) return v.index + go;
+        go -= v.left;
+        return go <= v.gap ? v.index + v.left : std::min(v.next + (go - v.gap), v.next_end);
+    }
+    /* how many frames the server had taken or recorded, and when */
+    uint64_t total(uint64_t *time) { const Set &v = read(); *time = v.time; return v.total; }
+    /* the same, 0 while the last quantum was before start() */
+    uint64_t total_since_start(uint64_t *time) { uint64_t n = total(time); return *time >= __atomic_load_n(&start_, __ATOMIC_ACQUIRE) ? n : 0; }
+private:
+    static constexpr uint32_t RUNS = 32;   /* 200 ms of a Bluetooth device with a hole in each quantum of 7 ms */
+    struct Run { uint64_t at, index, n; } runs_[RUNS] = {};
+    uint32_t last_ = 0;
+    uint64_t total_ = 0;
+    struct Set { uint64_t time, total, index, left, gap, next, next_end; };
+    static constexpr size_t WORDS = sizeof(Set) / 8;
+    alignas(8) uint64_t set_[WORDS] = {}, start_ = 0;
+    uint32_t seq_ = 0;   /* odd while the server thread writes */
+    Set seen_ = {};      /* the reader's */
+    void publish(const Set &v)
+    {
+        uint64_t w[WORDS];
+        memcpy(w, &v, sizeof w);
+        __atomic_store_n(&seq_, seq_ + 1, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        for (size_t i = 0; i < WORDS; i++) __atomic_store_n(&set_[i], w[i], __ATOMIC_RELAXED);
+        __atomic_store_n(&seq_, seq_ + 1, __ATOMIC_RELEASE);
+    }
+    const Set &read()
+    {
+        for (int tries = 0; tries < 8; tries++) {
+            uint64_t w[WORDS];
+            uint32_t s = __atomic_load_n(&seq_, __ATOMIC_ACQUIRE);
+            for (size_t i = 0; i < WORDS; i++) w[i] = __atomic_load_n(&set_[i], __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (!(s & 1) && __atomic_load_n(&seq_, __ATOMIC_RELAXED) == s) { memcpy(&seen_, w, sizeof w); break; }
+            __builtin_ia32_pause();
+        }
+        return seen_;
+    }
+};
+
 /* a server stream: render streams take frames, capture streams give them */
 struct Stream {
     virtual ~Stream() {}
@@ -38,7 +123,7 @@ struct Stream {
     virtual uint32_t writable() = 0;                            /* render: frames the server takes now */
     virtual void write(const void *data, uint32_t frames) = 0;
     virtual uint32_t read(void *data, uint32_t max_frames) = 0; /* capture: frames copied (holes come as silence) */
-    virtual uint64_t played_frames() = 0;                       /* render: frames heard so far (audible clock) */
+    virtual uint64_t heard(uint64_t now) = 0;                   /* render: how many of the frames written are heard at this QPC time (StreamClock) */
     virtual uint64_t latency_frames() = 0;                      /* the device side's latency */
     virtual uint32_t quantum_frames() { return 0; }             /* the server's processing period, when it has one */
     virtual uint32_t buffered_frames(uint32_t period) { return 3 * period; }   /* render: what is kept queued ahead of the device */
@@ -53,7 +138,8 @@ struct Stream {
     { (void)last_rt_seq; (void)expected_wseq; (void)abs_mono; return 0; }
     virtual void wake() {}                                      /* unblock a waiter in wait_event() */
     virtual void now(struct timespec *t) const { clock_gettime(CLOCK_MONOTONIC, t); }   /* wait_event()'s clock (the test's mock has its own) */
-    virtual uint64_t rt_frames() const { return 0; }            /* cumulative frames processed by server RT callback */
+    virtual uint64_t total_frames(uint64_t *time) = 0;          /* frames the server took (silence too) or recorded so far, and when it did that last; 0: not since the start */
+    virtual uint64_t read_time() = 0;                           /* capture: when the last frame that read() gave was recorded (QPC) */
 };
 
 struct Backend {

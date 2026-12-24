@@ -360,6 +360,7 @@ struct Device {
     std::string guid;
     GUID container_guid = {};
     unsigned rate = 48000, channels = 2;
+    std::vector<unsigned> mix_rates;   /* what GetMixFormat has told (be.lock): Initialize takes these too when the sink's rate has changed since */
     DWORD mask = 0x3;
     uint32_t index = 0xFFFFFFFF;   /* the backend's object index */
     DWORD state = DEVICE_STATE_ACTIVE;
@@ -746,6 +747,9 @@ struct MockAudioStats {
     uint64_t steady_underrun = 0;
     uint64_t rt_quanta = 0;
     uint64_t total_written = 0;
+    uint64_t total_taken = 0;     /* the program's frames that went to the device */
+    uint32_t latency = 0;         /* of the streams opened from now on: frames until the device plays what it was given, */
+    uint32_t per_mille = 1000;    /* and the device's clock against the system's */
     uint32_t last_writable = 0;
     uint32_t last_low_latency = 0;
     bool no_mic = false;      /* the microphone is gone: nothing more is recorded */
@@ -761,7 +765,7 @@ public:
     uint32_t period_, quantum_;
     std::vector<BYTE> ring_;
     uint32_t cap_;
-    uint64_t w_ = 0, r_ = 0, drop_to_ = 0, consumed_ = 0, rt_frames_ = 0;
+    uint64_t w_ = 0, r_ = 0, drop_to_ = 0;
     uint32_t flush_seq_ = 0, flush_done_ = 0;
     uint32_t wake_seq_ = 0, rt_seq_ = 0, underrun_seq_ = 0, waiters_ = 0;
     BYTE silence_;
@@ -773,6 +777,9 @@ public:
     bool th_ok_ = false, quit_ = false, active_ = false;
     uint64_t start_gen_ = 0;
     const bool virt_ = mock_audio.virt;
+    const uint32_t lat_ = mock_audio.latency, pm_ = mock_audio.per_mille;
+    tt_audio_be::StreamClock clock_;
+    uint64_t time() const { return virt_ ? (uint64_t)virtual_ns() / 100 : tt_host_boottime_100ns(); }
     /* mu_, times in ns: the clock (starts an hour ahead: what the stopped stream waits for on the real clock never comes),
      * the first quantum since the start, what the sleeping stream thread waits for */
     int64_t vnow_ = 0, first_q_ = 0, wait_dl_ = 0;
@@ -791,6 +798,7 @@ public:
         __atomic_store_n(&mock_audio.steady_underrun, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&mock_audio.rt_quanta, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&mock_audio.total_written, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&mock_audio.total_taken, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&mock_audio.last_writable, buffered_frames(period_), __ATOMIC_RELEASE);
         pthread_mutex_init(&mu_, nullptr);
         pthread_cond_init(&cv_, nullptr);
@@ -852,7 +860,7 @@ public:
         pthread_mutex_lock(&mu_);
         bool ok = settled();
         if (ok && max_ns) {
-            int64_t t = std::min(vnow_ + max_ns, wait_dl_), q = first_q_ + (int64_t)(quanta_ * quantum_ * 1000000000ULL / rate_);
+            int64_t t = std::min(vnow_ + max_ns, wait_dl_), q = first_q_ + (int64_t)(quanta_ * quantum_ * 1000000000ULL / rate_ * 1000 / pm_);
             if (active_ && q < t) t = q;
             __atomic_store_n(&vnow_, t, __ATOMIC_RELAXED);
             if (active_ && q == t) process_quantum(quanta_++);
@@ -862,6 +870,13 @@ public:
         }
         pthread_mutex_unlock(&mu_);
         return ok;
+    }
+    /* a stopped stream gets one more quantum (the server pauses it a little later), then the clock goes on */
+    void late_quantum(int64_t ns)
+    {
+        tt::ScopedLock l(mu_);
+        process_quantum(quanta_++);
+        __atomic_store_n(&vnow_, vnow_ + ns, __ATOMIC_RELAXED);
     }
     int64_t virtual_ns() const { return __atomic_load_n(&vnow_, __ATOMIC_RELAXED); }
     void now(struct timespec *t) const override
@@ -921,7 +936,8 @@ public:
             uint32_t k = avail < n ? (uint32_t)avail : n;
             uint32_t und = n - k;
             st(&r_, r + k);
-            if (k) __atomic_add_fetch(&consumed_, k, __ATOMIC_RELEASE);
+            clock_.gave(r, k, n, lat_, time());
+            __atomic_add_fetch(&mock_audio.total_taken, k, __ATOMIC_RELEASE);
             if (und) {
                 __atomic_add_fetch(&underrun_seq_, 1, __ATOMIC_RELEASE);
                 __atomic_add_fetch(&mock_audio.total_underrun, und, __ATOMIC_RELEASE);
@@ -932,8 +948,8 @@ public:
             uint64_t w = w_, freef = cap_ - (w - ld(&r_));
             uint32_t k = n < freef ? n : (uint32_t)freef;
             st(&w_, w + k);
+            clock_.got(w + k, time());
         }
-        __atomic_add_fetch(&rt_frames_, n, __ATOMIC_RELEASE);
         __atomic_add_fetch(&mock_audio.rt_quanta, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&mock_audio.last_writable, writable(), __ATOMIC_RELEASE);
         notify_waiter(true);
@@ -941,6 +957,7 @@ public:
     void set_active(bool on) override
     {
         pthread_mutex_lock(&mu_);
+        if (on) clock_.start(time());
         if (on && !active_) {
             start_gen_++;
             uint32_t early = __atomic_load_n(&mock_audio.early_first_ms, __ATOMIC_ACQUIRE);
@@ -1004,12 +1021,17 @@ public:
         st(&r_, r + k);
         return k;
     }
-    uint64_t played_frames() override { return ld(&consumed_); }
-    uint64_t latency_frames() override { return quantum_; }
+    uint64_t heard(uint64_t now) override { return clock_.heard(virt_ ? time() : now, rate_, quantum_); }
+    uint64_t total_frames(uint64_t *time) override { return clock_.total_since_start(time); }
+    uint64_t read_time() override
+    {
+        uint64_t t, n = clock_.total(&t);
+        return t + (int64_t)(r_ - n) * 10000000 / (int)rate_;
+    }
+    uint64_t latency_frames() override { return lat_ ? lat_ : quantum_; }
     uint32_t quantum_frames() override { return __atomic_load_n(&quantum_, __ATOMIC_RELAXED); }
     uint32_t wake_seq() const override { return __atomic_load_n(&wake_seq_, __ATOMIC_ACQUIRE); }
     void wake() override { notify_waiter(false); }
-    uint64_t rt_frames() const override { return __atomic_load_n(&rt_frames_, __ATOMIC_ACQUIRE); }
     int wait_event(uint32_t &last_rt_seq, uint32_t expected_wseq, const struct timespec *abs_mono) override
     {
         if (virt_) {
@@ -1141,6 +1163,8 @@ void backend_init()
  * 21 the next thread of a stream or of the callbacks cannot be started,
  * 10..15 / 0x10000+q / 0x20000+ms: query/configure mock quantum backend stats;
  * 18 every open stream is lost, those on the default devices too, as by a restart of the server (the devices are still there);
+ * 0x60000+frames: the latency, 0x70000+per mille: the speed of the device of the mock's streams opened from now on; 26 the frames it was given;
+ * 0x80000+us: the stopped stream with the virtual clock gets one more quantum, then the clock goes on by us;
  * 0x30000+on: the mock's streams opened from now on have the virtual clock; 17 its time in ns; 0x40000+us: the stream's
  *   thread finishes what it has to do, then the clock goes on to the next thing due, by us at most (0: stands), and that is done too;
  * 0 done, -1 nothing to do, -3 without test hooks */
@@ -1165,6 +1189,10 @@ WINAPI int64_t tt_TitaniaAudioTest(int what)
         __atomic_store_n(&mock_audio.early_first_ms, (uint32_t)(what & 0xFFFF), __ATOMIC_RELEASE);
         return 0;
     }
+    if (what == 26) return (int64_t)__atomic_load_n(&mock_audio.total_taken, __ATOMIC_ACQUIRE);
+    if (what >= 0x60000 && what < 0x70000) { mock_audio.latency = what & 0xFFFF; return 0; }
+    if (what >= 0x70000 && what < 0x80000) { mock_audio.per_mille = what & 0xFFFF; return 0; }
+    if (what >= 0x80000 && what < 0x90000) { if (!mock_audio.virt_stream) return -1; mock_audio.virt_stream->late_quantum((what & 0xFFFF) * 1000LL); return 0; }
     if (what == 18) { lose_all_clients(); return 0; }
     if (what == 17) return mock_audio.virt_stream ? mock_audio.virt_stream->virtual_ns() : -1;
     if (what >= 0x30000 && what < 0x40000) { mock_audio.virt = what & 1; return 0; }
@@ -1533,6 +1561,12 @@ public:
         Device *d = device();
         return { d->rate, d->channels, d->mask };
     }
+    bool told_rate(unsigned rate)
+    {
+        tt::ScopedLock l(be.lock);
+        const std::vector<unsigned> &v = device()->mix_rates;
+        return std::find(v.begin(), v.end(), rate) != v.end();
+    }
     HRESULT WINAPI GetMixFormat(WAVEFORMATEX **out) override
     {
         if (!out) return E_POINTER;
@@ -1540,6 +1574,7 @@ public:
         MixFmt m = mix_format();
         WAVEFORMATEXTENSIBLE *wf = make_float_format(m.rate, m.channels, m.mask);
         if (!wf) return E_OUTOFMEMORY;
+        if (!told_rate(m.rate)) { tt::ScopedLock l(be.lock); device()->mix_rates.push_back(m.rate); }
         *out = &wf->Format;
         return S_OK;
     }
@@ -1565,6 +1600,7 @@ public:
             /* Pump pre-filled render frames into the server ring before uncorking so the first
              * PipeWire RT process() callback never underruns even if it fires immediately. */
             if (!capture_ && stream_ && held_ > 0 && stream_->writable() > 0) tick(false);
+            draining_ = false;
             cork(false);
             pthread_cond_signal(&cond_);
             if (stream_) stream_->wake();
@@ -1584,7 +1620,9 @@ public:
             started_ = false;
             if (!inv && stream_ && stream_->quantum_frames())
                 TT_TRACE("audio: server quantum %u frames for a period of %u frames\n", stream_->quantum_frames(), period_frames_);
-            if (!inv) cork(true);
+            /* all is written out: the server still plays the rest of its ring, then the stream thread pauses it */
+            if (!inv && !capture_ && stream_ && !held_ && stream_->queued_frames()) draining_ = true;
+            else if (!inv) cork(true);
             if (stream_) stream_->wake();
         }
         if (was_running) set_session_running(false);
@@ -1598,13 +1636,10 @@ public:
         if (started_) return AUDCLNT_E_NOT_STOPPED;
         if (getbuf_pending_) return AUDCLNT_E_BUFFER_OPERATION_PENDING;
         held_ = 0; consumed_ = 0; last_pos_ = 0; read_pos_ = 0; captured_ = 0; carry_n_ = 0; discont_ = false; pkt_valid_ = false; cap_full_ = false;
-        seg_in_ = 0; seg_out_ = 0; phase_ = 0;
+        rates_ = 0; phase_ = 0;
         if (stream_) {   /* drop what is queued; the next data starts at position 0 */
             stream_->flush();
-            if (!capture_) {
-                written_ = played_frames() + device_latency_frames();
-                pos_base_ = written_;
-            }
+            pos_base_ = written_;
         }
         return S_OK;
     }
@@ -1778,7 +1813,7 @@ public:
             pkt_valid_ = true;
             pkt_flags_ = discont_ ? AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY : 0;
             discont_ = false;
-            pkt_qpc_ = tt_qpc_fast_100ns() - (UINT64)held_ * 10000000 / fmt_.rate;   /* when its first frame was recorded, a QPC value */
+            pkt_qpc_ = cap_end_ - (UINT64)held_ * 10000000 / fmt_.rate;   /* when its first frame was recorded, a QPC value */
         }
         getbuf_pending_ = true; getbuf_frames_ = n;
         o = { getbuf_ptr_, n, pkt_flags_, read_pos_, pkt_qpc_ };
@@ -1832,16 +1867,9 @@ public:
             p = consumed_;
             /* audible position: what has left the speakers, sink latency included. A stopped stream
              * reports everything the engine took (Windows: written - padding after Stop; bug: the
-             * frames still queued in the server were missing) */
-            if (stream_ && started_) {
-                UINT64 pl = played_frames();
-                p = pl > pos_base_ ? pl - pos_base_ : 0;
-                if (ratio_ != 1.0 || seg_out_ || seg_in_) {   /* a server stream that came late, or SetSampleRate: output frames -> the application's frames */
-                    if (p >= seg_out_) p = seg_in_ + (UINT64)((double)(p - seg_out_) * ratio_);
-                    else p = (UINT64)((double)p * seg_in_ / seg_out_);
-                }
-                if (p > consumed_) p = consumed_;
-            }
+             * frames still queued in the server were missing). If the program asked for that, the position stays
+             * there after Start until the sound has caught up: nothing is told as heard before it is */
+            if (stream_ && started_) p = std::min(heard_frames(now), consumed_);
         }
         if (p < last_pos_) p = last_pos_;
         last_pos_ = p;
@@ -1903,7 +1931,7 @@ private:
          * AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM is requested. */
         if (shared_ && !amb_ && !(flags & 0x80000000u /* AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM */)) {
             MixFmt m = mix_format();
-            if (fmt_.channels != m.channels || (fmt_.rate != m.rate && !rate_adjust_))
+            if (fmt_.channels != m.channels || (fmt_.rate != m.rate && !rate_adjust_ && !told_rate(fmt_.rate)))
                 return fail(AUDCLNT_E_UNSUPPORTED_FORMAT, "mix mismatch");
         }
         if (amb_) for (unsigned i = 0; i < 16; i++) amb_map_[i] = i;
@@ -2025,8 +2053,9 @@ private:
         __atomic_store_n(&stream_, late_, __ATOMIC_RELEASE);
         late_ = nullptr;
         /* its clock starts at 0: position() goes on from here */
-        seg_in_ = consumed_;
-        seg_out_ = written_ = pos_base_ = 0;
+        rate_at_[0] = { 0, consumed_ };
+        rates_ = 1;
+        written_ = pos_base_ = 0;
         if (!started_) return;
         if (!capture_ && held_ > 0) tick(false);   /* as Start */
         cork(false);
@@ -2125,8 +2154,20 @@ private:
         }
     }
 
-    /* frames heard so far, from the server's clock */
-    UINT64 played_frames() { return stream_ ? stream_->played_frames() : 0; }
+    /* the application's frames heard since the Reset, by the server's clock: the server counts output frames, IAudioClockAdjustment's
+     * rate and a server stream that came late lie between them and the application's */
+    UINT64 heard_frames(UINT64 now)
+    {
+        if (!stream_) return 0;
+        UINT64 out = stream_->heard(now);
+        out = out > pos_base_ ? out - pos_base_ : 0;
+        if (!rates_) return ratio_ == 1.0 ? out : (UINT64)((double)out * ratio_);
+        unsigned i = rates_ - 1;
+        if (out >= rate_at_[i].out) return rate_at_[i].in + (UINT64)((double)(out - rate_at_[i].out) * ratio_);
+        while (out < rate_at_[--i].out) {}
+        const RateAt &a = rate_at_[i], &b = rate_at_[i + 1];
+        return a.in + (UINT64)((double)(out - a.out) * (double)(b.in - a.in) / (double)(b.out - a.out));
+    }
     UINT64 device_latency_frames() { return stream_ ? stream_->latency_frames() : 0; }
 
     /* recorded frames into the endpoint buffer; src NULL = silence (lock_ held) */
@@ -2170,16 +2211,17 @@ private:
                 }
                 staging2_.resize((size_t)period_frames_ * fmt_.block);
                 float pk[32] = {};
-                bool any = false;
+                bool any = false, got_any = false;
                 while (budget) {
                     UINT32 want = budget < period_frames_ ? budget : period_frames_;
                     UINT32 got = stream_->read(staging2_.data(), want);
-                    if (got) { put_frames(staging2_.data(), got); if (meter) { measure_peaks(staging2_.data(), got, pk); any = true; } }
+                    if (got) { got_any = true; put_frames(staging2_.data(), got); if (meter) { measure_peaks(staging2_.data(), got, pk); any = true; } }
                     budget -= got;
                     if (got < want) break;
                 }
+                if (got_any) cap_end_ = stream_->read_time();
                 if (any) store_peaks(pk);   /* servers deliver in quanta larger than the period: keep the last ones until they expire */
-            } else { put_frames(nullptr, period_frames_); if (meter) { float pk[32] = {}; store_peaks(pk); } }   /* the null endpoint records silence in real time */
+            } else { put_frames(nullptr, period_frames_); cap_end_ = tt_qpc_fast_100ns(); if (meter) { float pk[32] = {}; store_peaks(pk); } }   /* the null endpoint records silence in real time */
             UINT32 unread = getbuf_pending_ && held_ >= getbuf_frames_ ? held_ - getbuf_frames_ : held_;
             if (event_mode_ && event_ && unread >= period_frames_) signal_event();
             return;
@@ -2201,8 +2243,8 @@ private:
                 written_ += n;
             }
             if (n && meter) { float pk[32] = {}; measure_peaks(staging2_.data(), n, pk); store_peaks(pk); }   /* the server takes quanta, not every period */
-            if (__builtin_expect(tt_debug > 2, 0)) tt_log("audio tick n=%u held=%u written=%llu played=%llu latency=%llu\n", n, held_, (unsigned long long)written_,
-                                     (unsigned long long)played_frames(), (unsigned long long)device_latency_frames());
+            if (__builtin_expect(tt_debug > 2, 0)) tt_log("audio tick n=%u held=%u written=%llu heard=%llu latency=%llu\n", n, held_, (unsigned long long)written_,
+                                     (unsigned long long)heard_frames(tt_qpc_fast_100ns()), (unsigned long long)device_latency_frames());
         } else {
             if (n > held_) n = held_;
             if (null_stalled()) n = 0;   /* test knob: a server that takes nothing for a while */
@@ -2325,8 +2367,13 @@ public:
         if (!rate_adjust_) return E_INVALIDARG;   /* only streams initialized with AUDCLNT_STREAMFLAGS_RATEADJUST */
         double r = (double)rate / fmt_.rate;
         if (!(r >= 0.25 && r <= 4.0)) return E_INVALIDARG;
-        seg_in_ = consumed_;
-        seg_out_ = stream_ ? written_ - pos_base_ : consumed_;
+        if (UINT64 out = written_ - pos_base_; stream_) {
+            if (!rates_) rate_at_[rates_++] = { 0, 0 };
+            if (rate_at_[rates_ - 1].out != out) {
+                if (rates_ == RATES) for (rates_ = 1; rates_ < RATES / 2; rates_++) rate_at_[rates_] = rate_at_[2 * rates_];   /* full: every other one stays */
+                rate_at_[rates_++] = { out, consumed_ };
+            }
+        }
         ratio_ = r;
         TT_TRACE("audio: SetSampleRate %.1f Hz (stream %u Hz)\n", (double)rate, fmt_.rate);
         return S_OK;
@@ -2479,6 +2526,23 @@ private:
         bool render_in_flight = false;
         bool prime_grace = false;
         struct timespec prime_ready_at = {};
+        /* the server took a quantum: the periods follow its clock, not the system's (bug: gaps or refused periods as soon as the
+         * two were a cushion apart), by an eighth of the difference and 3 % of the quantum at most */
+        uint64_t pace_frames = 0, pace_time = 0;
+        int64_t pace_ahead = 0;   /* ns the device is ahead of the periods */
+        auto follow_device = [&]() {
+            uint64_t t, f = stream_->total_frames(&t);
+            if (!f) return;   /* the last quantum was before Start */
+            int64_t took = (int64_t)((f - pace_frames) * 1000000000 / rate_hz), diff = took - (int64_t)(t - pace_time) * 100;
+            bool known = pace_frames && diff < took + period_ns && -diff < took + period_ns;   /* else it stood still, or the PC slept */
+            pace_frames = f;
+            pace_time = t;
+            if (!known) return;
+            pace_ahead += diff;
+            int64_t step = std::clamp(pace_ahead / 8000 * 1000, -took / 32, took / 32);
+            pace_ahead -= step;
+            next = ts_add_ns(next, -step);
+        };
         auto calc_prime_goal = [&](bool full_quantum) -> uint32_t {
             if (!event_mode_ || !event_ || capture_ || !stream_) return 0;
             uint32_t cap_goal = stream_->buffered_frames(period_frames_);
@@ -2521,17 +2585,24 @@ private:
             if (!stream_) open_late();
             if (!started_) {
                 ev_pending = false;
+                if (draining_ && !stream_->queued_frames()) { draining_ = false; cork(true); }
                 /* an event-driven stream that ran once keeps signalling its event every period while
                  * stopped (also after Reset), like the Windows engine (bug: the event went quiet) */
-                if (!(was_started_ && event_mode_ && event_)) {
+                if (!(was_started_ && event_mode_ && event_) && !draining_) {
                     pthread_cond_wait(&cond_, &lock_);
                     clock_now(&next);
                     rem_acc = 0;
                     continue;
                 }
-                int rc = pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &next);
+                int rc;
+                if (draining_) {
+                    uint32_t wseq = stream_->wake_seq();
+                    pthread_mutex_unlock(&lock_);
+                    rc = stream_->wait_event(rt_seq, wseq, &next) == 0 ? ETIMEDOUT : 0;
+                    pthread_mutex_lock(&lock_);
+                } else rc = pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &next);
                 if (rc == ETIMEDOUT) {
-                    signal_event();
+                    if (event_mode_ && event_) signal_event();
                     advance_next(next);
                     struct timespec now;
                     clock_now(&now);
@@ -2576,6 +2647,8 @@ private:
                 prime_goal = 0;
                 render_in_flight = false;
                 prime_grace = false;
+                pace_frames = 0;
+                pace_ahead = 0;
                 last_underrun = stream_->underrun_seq();
                 drain_render();
                 prime_grace = false;   /* no grace delay needed before Start's initial periodic event */
@@ -2665,6 +2738,7 @@ private:
                     UINT64 c0 = consumed_;
                     tick(false);
                     if (consumed_ > c0) mark_drained();
+                    if (event_mode_) follow_device();
                     uint32_t u = stream_->underrun_seq();
                     uint32_t qd = stream_->queued_frames();
                     bool underrun = (u != last_underrun);
@@ -2724,9 +2798,12 @@ private:
     bool capture_ = false, loopback_ = false, discont_ = false, pkt_valid_ = false, was_started_ = false, rate_adjust_ = false;
     REFERENCE_TIME latency_ = 0;
     /* IAudioClockAdjustment: the application's frames per output frame, the interpolation phase, and
-     * where the ratio last changed (output frames since pos_base_, application frames) */
+     * where the ratio changed (output frames since pos_base_, application frames; the first entry is where the stream began;
+     * none: it never changed) */
     double ratio_ = 1.0, phase_ = 0.0;
-    UINT64 seg_out_ = 0, seg_in_ = 0;
+    static constexpr unsigned RATES = 32;
+    struct RateAt { UINT64 out, in; } rate_at_[RATES];
+    unsigned rates_ = 0;
     DWORD pkt_flags_ = 0;
     UINT64 pkt_qpc_ = 0;
     Format fmt_ = {};
@@ -2738,7 +2815,9 @@ private:
     BYTE *getbuf_ptr_ = nullptr;
     BYTE carry_[18 * 4];
     bool getbuf_pending_ = false;
-    UINT64 consumed_ = 0, last_pos_ = 0, written_ = 0, pos_base_ = 0, last_played_ = 0, read_pos_ = 0, captured_ = 0;
+    UINT64 consumed_ = 0, last_pos_ = 0, written_ = 0, pos_base_ = 0, read_pos_ = 0, captured_ = 0;
+    UINT64 cap_end_ = 0;   /* when the last recorded frame in ring_ came in (QPC) */
+    bool draining_ = false;   /* stopped, but the server still plays what is in its ring */
     tt_object *event_ = nullptr;
     tt_audio_be::Stream *stream_ = nullptr;
     tt_audio_be::Stream *late_ = nullptr;   /* stream thread: opened, the server has not answered yet (open_late) */

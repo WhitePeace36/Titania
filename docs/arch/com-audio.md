@@ -106,7 +106,10 @@ ALSA audio path ([UNSUPPORTED.md](../UNSUPPORTED.md)).
   device positions; overruns drop the oldest data and flag `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`.
   `AUDCLNT_STREAMFLAGS_LOOPBACK` on a render endpoint records the sink's monitor.
 - `IAudioClock`/`IAudioClock2` report the *audible* position from the server's interpolated
-  timing, like Windows.
+  timing, like Windows. `StreamClock` (`src/audio_be.h`) holds the model: the server thread counts
+  what it hands over, silence too, and publishes which frame is heard when; a stopped stream reports
+  what the engine took (written - padding). Stop at padding 0 lets the server play the rest of the ring first.
+- The events of a render stream follow the device's clock, not the system's (`follow_device` in `AudioClient::run`).
 - Sessions: streams with the same session GUID on an endpoint share `ISimpleAudioVolume` and
   `IChannelAudioVolume` (also reachable through `IAudioSessionManager2`); session and stream
   volume (`IAudioStreamVolume`) are applied in software on the way out, so per-application

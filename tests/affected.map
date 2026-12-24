@@ -10879,3 +10879,8 @@ tests/test_exit_twice_1440.c   ^test_exit_twice_1440\b
 src/opengl.cpp                 ^test_gl_current_1440\b
 tests/test_gl_current_1440.c   ^test_gl_current_1440\b
 tests/gl_watch.c               ^test_gl_current_1440\b
+# test_sound_clock_1440: position, events and packet times of WASAPI streams
+src/audio.cpp                  ^test_sound_clock_1440\b
+src/audio_be.h                 ^test_sound_clock_1440\b
+src/audio_pw.cpp               ^test_sound_clock_1440\b
+tests/test_sound_clock_1440.c  ^test_sound_clock_1440\b
