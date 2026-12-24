@@ -11383,11 +11383,14 @@ src/spawn.cpp                  ^test_view_cut_1440 during\b
 tests/test_view_cut_1440.c     ^test_view_cut_1440\b
 tests/view_cut_hooks.c         ^test_view_cut_1440 (during|between)\b
 
-# test_vk_submit_1440: keyed mutex releases, device groups
-src/vulkan.cpp                ^test_vk_submit_1440\b
+# test_no_gpu_1440: no usable Vulkan driver; test_vk_submit_1440: keyed mutex releases, device groups
+src/amd_gpu.cpp               ^test_no_gpu_1440\b
+src/loader.cpp                ^test_no_gpu_1440\b
+src/vulkan.cpp                ^test_(no_gpu|vk_submit)_1440\b
+tests/test_no_gpu_1440.c      ^test_no_gpu_1440\b
 src/d3dkmt.cpp                ^test_vk_submit_1440\b
 tests/test_vk_submit_1440.c   ^test_vk_submit_1440\b
-tests/env_gpu_icd.c           ^test_vk_submit_1440\b
+tests/env_gpu_icd.c           ^test_(no_gpu|vk_submit)_1440\b
 src/kernel32_ext.cpp            ^test_memory_limit_1440 (above|notify)\b
 src/kernel32_vm.cpp             ^test_memory_limit_1440 (above|full|protect)\b
 src/host_reserve.cpp            ^test_memory_limit_1440 full\b

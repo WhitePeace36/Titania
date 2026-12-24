@@ -4341,6 +4341,55 @@ run "test_perf_storm_assets_text_1440 (Wave 1440 Performance Storm Suite 7a: map
 run "test_perf_storm_ui_media_ole_1440 (Wave 1440 Performance Storm Suite 8b: window create/destroy, SetWindowPos & UpdateLayeredWindow, WIC PNG decode, GdiAlphaBlend & StretchBlt, BSTR/VARIANT/SAFEARRAY, STA/MTA marshalling, H.264 decoder MFT 1T/4T/8T)" "TEST_PERF_STORM_UI_MEDIA_OLE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_perf_storm_ui_media_ole_1440.exe
 # software Vulkan (lavapipe) when it is installed: comparable numbers and no load on the GPU; else the host's drivers, or SKIPPED
 lvp=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | paste -sd: -)
+# ENV-1: a computer without a usable Vulkan driver: errors, no crash; the driver is named once. env_gpu_icd.json is a driver of our own (tests/env_gpu_icd.c)
+case $B in build32*) lvp_abi='libvulkan_lvp.so (libc6)'; dxa=x32; vka=x86 ;; *) lvp_abi='libvulkan_lvp.so (libc6,x86-64)'; dxa=x64; vka=x64 ;; esac
+NO_LVP=; PATH=$PATH:/sbin:/usr/sbin ldconfig -p | grep -qF "$lvp_abi" || NO_LVP=1
+if [ -f deps/dxvk/$dxa/dxgi.dll ] && [ -f deps/vkd3d-proton/$vka/d3d12.dll ]; then
+run "test_no_gpu_1440 nodriver (no Vulkan driver of this architecture: Direct3D 8 to 12, DXGI and DirectDraw answer, twice; one line names the driver)" "NO GPU CHECKED" sh -c '
+    out=$(env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server VK_DRIVER_FILES=/nonexistent.json TITANIA_STRICT=1 ../titania test_no_gpu_1440.exe 2>&1); rc=$?; out=$(printf "%s\n" "$out" | tr -d "\r"); printf "%s\n" "$out"
+    [ $rc = 0 ] && [ "$(printf "%s\n" "$out" | grep -c "Direct3D is not available: the .*-bit Vulkan driver")" = 1 ] && printf "%s\n" "$out" | grep -qx "NO_GPU OK" && echo "NO GPU CHECKED"'
+run "test_no_gpu_1440 noloader (no Vulkan loader library)" "NO GPU CHECKED" sh -c '
+    d=$(mktemp -d); : >$d/libvulkan.so.1; : >$d/libvulkan.so
+    out=$(env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 LD_LIBRARY_PATH=$d ../titania test_no_gpu_1440.exe 2>&1); rc=$?; out=$(printf "%s\n" "$out" | tr -d "\r"); printf "%s\n" "$out"; rm -rf "$d"
+    [ $rc = 0 ] && printf "%s\n" "$out" | grep -qx "vkCreateInstance: -3" && printf "%s\n" "$out" | grep -qx "NO_GPU OK" && echo "NO GPU CHECKED"'
+run "test_no_gpu_1440 noenum (the driver finds no device)" "NO_GPU OK" ${NO_LVP:+skip="NO_GPU SKIP"} env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server VK_DRIVER_FILES="$PWD/$T/env_gpu_icd.json" EGP_ICD=noenum TITANIA_STRICT=1 sh -c '
+    d=$(mktemp -d); XDG_RUNTIME_DIR=$d ../titania test_no_gpu_1440.exe noenum; rc=$?; rm -rf "$d"; exit $rc'
+run "test_no_gpu_1440 nodevice (the driver fails in vkCreateDevice: adapters, but no device)" "NO_GPU OK" ${NO_LVP:+skip="NO_GPU SKIP"} env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server VK_DRIVER_FILES="$PWD/$T/env_gpu_icd.json" EGP_ICD=nodevice TITANIA_STRICT=1 ../titania test_no_gpu_1440.exe nodevice
+run "test_no_gpu_1440 passing (a driver without memory at the moment is no missing driver: Direct3D is not taken away)" "NO GPU CHECKED" ${NO_LVP:+skip="NO_GPU SKIP"} env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server VK_DRIVER_FILES="$PWD/$T/env_gpu_icd.json" EGP_ICD=nodevice TITANIA_STRICT=1 sh -c '
+    d=$(mktemp -d); export XDG_RUNTIME_DIR=$d; ok=1
+    [ "$(../titania --vk-devices)" = 1 ] || { echo "not one device"; ok=; }
+    for f in vkCreateInstance vkEnumeratePhysicalDevices; do
+        n=$(EGP_PASSING=$f ../titania --vk-devices); [ -z "$n" ] || { echo "FAIL $f without memory: $n devices"; ok=; }
+        EGP_PASSING=$f ../titania test_no_gpu_1440.exe one yes || ok=
+    done
+    rm -rf "$d"; [ -n "$ok" ] && echo "NO GPU CHECKED"'
+run "test_no_gpu_1440 remember (a driver that is there is asked once for all processes; one installed later or removed is noticed)" "NO GPU CHECKED" ${NO_LVP:+skip="NO_GPU SKIP"} env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server EGP_ICD=nodevice TITANIA_STRICT=1 sh -c '
+    d=$(mktemp -d); mkdir -m 700 $d/run; export XDG_RUNTIME_DIR=$d/run EGP_ASKED=$d/asked VK_DRIVER_FILES=$d/icd.json; : >$d/asked; ok=1
+    put() { sed "s#\./env_gpu#$PWD/env_gpu#" env_gpu_icd.json >$d/icd.json; }
+    one() { ../titania test_no_gpu_1440.exe one $1 || { echo "FAIL $2"; ok=; }; }
+    asked() { n=$(wc -c <$d/asked); [ $n = $1 ] || { echo "FAIL asked $n times, not $1"; ok=; }; }
+    one no "no driver"
+    put; one yes "a driver installed later"; asked 1
+    one yes "the second process"; asked 1
+    VK_DRIVER_FILES=/nonexistent.json one no "a program with another choice of drivers"
+    export EGP_ICD=noenum; ../titania test_no_gpu_1440.exe one no >/dev/null 2>&1   # the old yes still counts: it may end as it did before
+    one no "a card that is gone"; asked 2
+    export EGP_ICD=nodevice; one yes "the card is back"; asked 3
+    rm $d/icd.json; ../titania test_no_gpu_1440.exe one no >/dev/null 2>&1   # as above
+    one no "a driver removed"
+    put; rm -rf $d/run/titania-*; chmod 500 $d/run; export TITANIA_TEST_HOOKS=1 TITANIA_TEST_TMP=/nonexistent   # no runtime directory at all
+    one yes "nothing can be remembered"; asked 4; one yes "nothing was remembered"; asked 5
+    chmod 700 $d/run; rm -rf "$d"; [ -n "$ok" ] && echo "NO GPU CHECKED"'
+run "test_no_gpu_1440 sandbox (NDV-1: programs started with --sandbox share the remembered yes, and forget it when the card is gone)" "NO GPU CHECKED" ${NO_LVP:+skip="NO_GPU SKIP"} env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server VK_DRIVER_FILES="$PWD/$T/env_gpu_icd.json" EGP_ICD=nodevice TITANIA_STRICT=1 sh -c '
+    d=$(mktemp -d); q=$(mktemp -p /dev/shm); export XDG_RUNTIME_DIR=$d EGP_ASKED=$q; ok=1   # (/dev/shm: writable in the sandbox)
+    asked() { n=$(wc -c <$q); [ $n = $1 ] || { echo "FAIL asked $n times after $2, not $1"; ok=; }; }
+    ../titania --sandbox test_no_gpu_1440.exe one yes || ok=; asked 1 "the first start"
+    ../titania --sandbox test_no_gpu_1440.exe one yes || ok=; asked 1 "the second start"
+    ../titania test_no_gpu_1440.exe one yes || ok=; asked 1 "a start without --sandbox"
+    export EGP_ICD=noenum; ../titania --sandbox test_no_gpu_1440.exe one no >/dev/null 2>&1   # the old yes still counts: it may end as it did before
+    ../titania --sandbox test_no_gpu_1440.exe one no || { echo "FAIL the card is gone: exit code $?"; ok=; }
+    rm -rf "$d" "$q"; [ -n "$ok" ] && echo "NO GPU CHECKED"'
+else skip "test_no_gpu_1440" "needs Titania's own DXVK and VKD3D-Proton (make deps)"; fi
 run "test_vk_submit_1440 (the release of a keyed mutex comes when the card has finished, vkQueueSubmit does not wait for it; a lost device is said)" "VK_SUBMIT OK" ${NO_VK:+skip="VK_SUBMIT SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server VK_DRIVER_FILES="$PWD/$T/env_gpu_icd.json" TITANIA_STRICT=1 ../titania test_vk_submit_1440.exe
 run "test_vk_submit_1440 groups low (device groups in the order of the GPU preference, as the devices)" "VK_SUBMIT OK" ${NO_VK:+skip="VK_SUBMIT SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server VK_DRIVER_FILES="$PWD/$T/env_gpu_icd.json" TITANIA_GPU_PREFERENCE=minimum-power TITANIA_STRICT=1 ../titania test_vk_submit_1440.exe groups low
 run "test_vk_submit_1440 groups high" "VK_SUBMIT OK" ${NO_VK:+skip="VK_SUBMIT SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server VK_DRIVER_FILES="$PWD/$T/env_gpu_icd.json" TITANIA_GPU_PREFERENCE=high-performance TITANIA_STRICT=1 ../titania test_vk_submit_1440.exe groups high

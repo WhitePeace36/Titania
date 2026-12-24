@@ -1,5 +1,7 @@
 /* A Vulkan driver for tests/test_no_gpu_1440.c and tests/test_vk_submit_1440.c, loaded by the host's Vulkan loader through VK_DRIVER_FILES.
  * EGP_ICD=nodevice, noenum: the installed lavapipe, whose vkCreateDevice or vkEnumeratePhysicalDevices fails.
+ * EGP_PASSING=<a function>: it is out of memory in `titania --vk-devices` only (an error that passes). EGP_ASKED=<a file>: gets a byte for each
+ * such process.
  * else: two cards (an integrated one first) and a queue whose submissions wait for the values of one timeline semaphore; the
  * value 666 is a lost device: from then on the waits fail, while submissions still "work". */
 #define _GNU_SOURCE
@@ -190,9 +192,18 @@ static API VkResult VKAPI_CALL QueueSubmit2(VkQueue q, uint32_t n, const VkSubmi
 }
 
 static PFN_vkGetInstanceProcAddr lavapipe;   /* EGP_ICD=nodevice, noenum */
-static const char *broken = "";
+static const char *broken = "", *passing = "";
+static API VkResult VKAPI_CALL NoMemory(void) { return VK_ERROR_OUT_OF_HOST_MEMORY; }
 __attribute__((constructor)) static void init(void)
 {
+    char cmd[4096];
+    FILE *f = fopen("/proc/self/cmdline", "r");
+    size_t len = f ? fread(cmd, 1, sizeof cmd, f) : 0;
+    if (f) fclose(f);
+    if (memmem(cmd, len, "--vk-devices", 12)) {
+        if (getenv("EGP_PASSING")) passing = getenv("EGP_PASSING");
+        if (getenv("EGP_ASKED") && (f = fopen(getenv("EGP_ASKED"), "a"))) { fputc('x', f); fclose(f); }
+    }
     const char *m = getenv("EGP_ICD");
     broken = !m ? "" : !strcmp(m, "nodevice") ? "vkCreateDevice" : !strcmp(m, "noenum") ? "vkEnumeratePhysicalDevices" : "";
     void *l = *broken ? dlopen("libvulkan_lvp.so", RTLD_NOW) : NULL;
@@ -220,6 +231,7 @@ static PFN_vkVoidFunction find(const char *name)
 static API PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice d, const char *name) { (void)d; PFN_vkVoidFunction f = find(name); return f ? f : (PFN_vkVoidFunction)Nothing; }
 EXPORT API PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance i, const char *name)
 {
+    if (!strcmp(name, passing)) return (PFN_vkVoidFunction)NoMemory;
     if (*broken) return !lavapipe ? NULL : i && !strcmp(name, broken) ? (PFN_vkVoidFunction)Fail : lavapipe(i, name);
     if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)GetDeviceProcAddr;
     PFN_vkVoidFunction f = find(name);

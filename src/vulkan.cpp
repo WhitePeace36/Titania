@@ -9,6 +9,7 @@
  * - Linux-only extensions are hidden, VK_KHR_win32_surface is advertised instead, and
  *   currentExtent is reported as the client size like Windows drivers do.
  */
+#include "amd_gpu.h"
 #include "display.h"
 #include "user.h"
 #include "xwindow.h"
@@ -561,7 +562,8 @@ static VkResult tt_wrap_vkEnumeratePhysicalDevices(VkInstance instance, uint32_t
     if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
         tt_nostop_refresh();
         if (pds && count && *count) phys_dev_record(instance, pds, *count);
-    }
+        if (!pds && count && !*count) tt_vk_failed(VK_ERROR_INITIALIZATION_FAILED);
+    } else tt_vk_failed(r);
     return r;
 }
 /* the groups in the order of the GPU preference, as the devices above: a group counts as its best device. false: no preference, or not two groups */
@@ -1910,7 +1912,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
 {
     (void)a;
     if (!ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
-    if (!vk_load()) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!vk_load()) { tt_vk_failed(VK_ERROR_INITIALIZATION_FAILED); return VK_ERROR_INITIALIZATION_FAILED; }
     VkInstanceCreateInfo c = *ci;
     if (c.enabledLayerCount) {
         TT_TRACE("vkCreateInstance: explicit layers not supported (%u requested) -> VK_ERROR_LAYER_NOT_PRESENT\n", c.enabledLayerCount);
@@ -2017,6 +2019,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
         }
         tt_nostop_refresh();
     } else {
+        tt_vk_failed(r);
         for (cb_wrap *w : ci_wraps) free(w);
     }
     if (__builtin_expect(tt_debug, 0)) vk_log_exts("vkCreateInstance", r, wayland ? "wayland" : "headless", in_exts, in_ext_count);
