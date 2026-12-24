@@ -19,6 +19,7 @@
 #include "com_moniker.h"
 #include "util/file_url.h"
 #include "util/com_alloc.h"
+#include "util/guid.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/file_save.h"
@@ -2576,10 +2577,9 @@ public:
 static bool is_folder_shortcut_clsid(const GUID &g)
 {
     if (g == CLSID_FolderShortcut_) return true;
-    char kbuf[96];
-    snprintf(kbuf, sizeof(kbuf), "CLSID\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}\\Instance",
-             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-             g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+    char gbuf[40], kbuf[96];
+    tt_guid_format_a(g, gbuf, sizeof gbuf, true, true);
+    snprintf(kbuf, sizeof(kbuf), "CLSID\\%s\\Instance", gbuf);
     WCHAR wk[96];
     size_t i = 0;
     for (; kbuf[i] && i + 1 < 96; i++) wk[i] = (WCHAR)(unsigned char)kbuf[i];

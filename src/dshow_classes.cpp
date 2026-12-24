@@ -18,6 +18,7 @@
 #include "util/dib.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
+#include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/mpeg_audio.h"
 #include "util/reg_list.h"
@@ -353,15 +354,7 @@ static bool safe_read_wstr(const WCHAR *s, size_t max_chars, std::u16string *out
 
 static std::u16string guid_to_u16(const GUID &g)
 {
-    char buf[48];
-    snprintf(buf, sizeof(buf), "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-             (unsigned)g.d4[0], (unsigned)g.d4[1], (unsigned)g.d4[2], (unsigned)g.d4[3],
-             (unsigned)g.d4[4], (unsigned)g.d4[5], (unsigned)g.d4[6], (unsigned)g.d4[7]);
-    std::u16string res;
-    res.reserve(38);
-    for (const char *p = buf; *p; ++p) res.push_back((char16_t)(unsigned char)*p);
-    return res;
+    return tt_guid_format_w(g, true, true);
 }
 
 static bool parse_guid_u16(const std::u16string &s, size_t off, GUID *out)
@@ -2154,10 +2147,10 @@ public:
     HRESULT WINAPI Hash(DWORD *h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
-        DWORD v = 2166136261u;
+        DWORD v = TT_FNV1A_32_OFFSET;
         for (char16_t c : display_name_) {
             if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
-            v = (v ^ (DWORD)c) * 16777619u;
+            v = (v ^ (DWORD)c) * TT_FNV1A_32_PRIME;
         }
         *h = v;
         return S_OK;

@@ -23,6 +23,7 @@
 #include "util/ascii.h"
 #include "util/dir_rm.h"
 #include "util/fd_io.h"
+#include "util/fnv1a.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
@@ -6781,9 +6782,7 @@ WINAPI DWORD tt_InstallCatalog(const char *cat, const char *base, char *full_out
 
 uint32_t fnv1a_32(const std::string &s)
 {
-    uint32_t h = 2166136261u;
-    for (unsigned char c : s) { h ^= c; h *= 16777619u; }
-    return h;
+    return tt_fnv1a_32(s.data(), s.size());
 }
 
 ustr hex8_u16(uint32_t v)
@@ -7882,12 +7881,7 @@ WINAPI DWORD tt_pSetupStringFromGuid(const GUID_ *guid, WCHAR *buf, DWORD buf_si
         return ERR_INVALID_USER_BUFFER;
     GUID_ g{};
     memcpy(&g, guid, sizeof(g));
-    char tmp[40];
-    snprintf(tmp, sizeof(tmp), "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-             (unsigned)g.d4[0], (unsigned)g.d4[1], (unsigned)g.d4[2], (unsigned)g.d4[3],
-             (unsigned)g.d4[4], (unsigned)g.d4[5], (unsigned)g.d4[6], (unsigned)g.d4[7]);
-    for (int i = 0; i < 39; i++) buf[i] = (WCHAR)(unsigned char)tmp[i];
+    tt_guid_format_w(g, buf, 39, true, true);
     return 0;
 }
 

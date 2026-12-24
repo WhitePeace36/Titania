@@ -77,37 +77,6 @@ typedef struct { ULONG_PTR Internal, InternalHigh; union { struct { DWORD Offset
 constexpr DWORD ST_PENDING = 0x103, ST_CANCELLED = 0xC0000120, ST_PIPE_BROKEN = 0xC000014B, ST_END_OF_FILE = 0xC0000011,
                 ST_BUFFER_OVERFLOW = 0x80000005, ST_PIPE_CLOSING = 0xC00000B1;
 
-/* zero-syscall read-probe helper via tt_peek_table (symmetric to tt_probe_write_range in titania.h) */
-static inline __attribute__((always_inline)) bool iocp_touch_read_byte(const void *a)
-{
-    __asm__ goto("1: cmpb $0, (%0)\n"
-                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
-                 : : "r"(a) : "cc", "memory" : fault);
-    return true;
-fault:
-    return false;
-}
-static inline __attribute__((always_inline)) bool iocp_probe_read_range(const void *p, size_t n, NTSTATUS *status)
-{
-    if (!n) return true;
-    uintptr_t a = (uintptr_t)p;
-    uintptr_t max = tt_probe_user_max();
-    uintptr_t last = a + n - 1;
-    if (!a || a > max || last < a || last > max) {
-        *status = STATUS_ACCESS_VIOLATION;
-        return false;
-    }
-    uintptr_t cur = a;
-    for (;;) {
-        if (!iocp_touch_read_byte((const void *)cur)) {
-            *status = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
-            return false;
-        }
-        if ((cur | 4095u) >= last) return true;
-        cur = (cur | 4095u) + 1;
-    }
-}
-
 /* Sharded waiter count for OVERLAPPED::Internal futex sleeps (Dekker-paired with SEQ_CST store of Internal):
  * eliminates unconditional FUTEX_WAKE(INT_MAX) on every completed overlapped I/O when nobody is sleeping in
  * GetOverlappedResultEx / WSAGetOverlappedResult / NtReadFile / NtWriteFile. */
@@ -3359,15 +3328,15 @@ static LONG create_iocp(HANDLE *out, DWORD access, void *oa, ULONG threads)
     bool has_name = false;
     if (oa) {
         if (tt_oa_misaligned(oa)) return (LONG)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
-        if (!iocp_probe_read_range(oa, sizeof oa_copy, &pst)) return (LONG)pst;
+        if (!tt_probe_read_range(oa, sizeof oa_copy, &pst)) return (LONG)pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
         if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return (LONG)0xC000000D;                 /* STATUS_INVALID_PARAMETER */
         if (oa_copy.ObjectName) {
-            if (!iocp_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return (LONG)pst;
+            if (!tt_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return (LONG)pst;
             UNICODE_STRING us;
             memcpy(&us, oa_copy.ObjectName, sizeof us);
             if (us.Length && ((uintptr_t)us.Buffer & 1)) return (LONG)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
-            if (us.Length && !iocp_probe_read_range(us.Buffer, us.Length, &pst)) return (LONG)pst;
+            if (us.Length && !tt_probe_read_range(us.Buffer, us.Length, &pst)) return (LONG)pst;
             if ((us.Length & 1) || us.Length >= 0xFFFE) return (LONG)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
             if (us.Length) {
                 name_u16.resize(us.Length / 2);
@@ -3478,16 +3447,16 @@ static LONG open_iocp(HANDLE *out, DWORD access, const void *oa)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return (LONG)pst;
-    if (!oa || !iocp_probe_read_range(oa, sizeof(IOCP_OA_), &pst)) return oa ? (LONG)pst : (LONG)0xC000000D;
+    if (!oa || !tt_probe_read_range(oa, sizeof(IOCP_OA_), &pst)) return oa ? (LONG)pst : (LONG)0xC000000D;
     IOCP_OA_ oa_copy = {};
     memcpy(&oa_copy, oa, sizeof oa_copy);
     if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return (LONG)0xC000000D;
     if (!oa_copy.ObjectName) return oa_copy.RootDirectory ? (LONG)0xC0000033 : (LONG)0xC000003B;
-    if (!iocp_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return (LONG)pst;
+    if (!tt_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return (LONG)pst;
     UNICODE_STRING us;
     memcpy(&us, oa_copy.ObjectName, sizeof us);
     if (us.Length && ((uintptr_t)us.Buffer & 1)) return (LONG)0x80000002;
-    if (us.Length && !iocp_probe_read_range(us.Buffer, us.Length, &pst)) return (LONG)pst;
+    if (us.Length && !tt_probe_read_range(us.Buffer, us.Length, &pst)) return (LONG)pst;
     if ((us.Length & 1) || us.Length >= 0xFFFE || us.Length > us.MaximumLength) return (LONG)0xC0000033;
     std::u16string name_u16;
     if (us.Length) {
@@ -3558,7 +3527,7 @@ static WINAPI LONG tt_NtAllocateReserveObject(HANDLE *out, const void *oa, ULONG
     if (type > 1 /* MemoryReserveObjectTypeUserApc=0, IoCompletion=1 */) return (LONG)0xC000000D;
     IOCP_OA_ oa_copy = {};
     if (oa) {
-        if (!iocp_probe_read_range(oa, sizeof oa_copy, &pst)) return (LONG)pst;
+        if (!tt_probe_read_range(oa, sizeof oa_copy, &pst)) return (LONG)pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
         if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return (LONG)0xC000000D;
         if (oa_copy.ObjectName) return (LONG)0xC0000033; /* STATUS_OBJECT_NAME_INVALID (reserve objects cannot be named) */
@@ -3806,17 +3775,17 @@ static LONG create_wcp(HANDLE *out, DWORD access, const void *oa)
     bool has_name = false;
     if (oa) {
         if (tt_oa_misaligned(oa)) return (LONG)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
-        if (!iocp_probe_read_range(oa, sizeof oa_copy, &pst)) return (LONG)pst;
+        if (!tt_probe_read_range(oa, sizeof oa_copy, &pst)) return (LONG)pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
         if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return (LONG)0xC000000D;                 /* STATUS_INVALID_PARAMETER */
         if (oa_copy.ObjectName) {
-            if (!iocp_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return (LONG)pst;
+            if (!tt_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return (LONG)pst;
             UNICODE_STRING us;
             memcpy(&us, oa_copy.ObjectName, sizeof us);
             if (us.Length && ((uintptr_t)us.Buffer & 1)) return (LONG)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
             if (us.Length & 1) return (LONG)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
             if (us.Length) {
-                if (!iocp_probe_read_range(us.Buffer, us.Length, &pst)) return (LONG)pst;
+                if (!tt_probe_read_range(us.Buffer, us.Length, &pst)) return (LONG)pst;
                 name_u16.resize(us.Length / 2);
                 memcpy(name_u16.data(), us.Buffer, us.Length);
                 has_name = true;

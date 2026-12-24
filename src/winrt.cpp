@@ -7,6 +7,7 @@
 #include "util/unwind_undo.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/guid.h"
 #include "util/oleaut_decl.h"
 #include <atomic>
 #include <string>
@@ -610,10 +611,7 @@ struct RoBuilder {
 };
 std::string guid_sig(const GUID &g)
 {
-    char b[40];
-    snprintf(b, sizeof b, "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}", (unsigned)g.d1, g.d2, g.d3,
-             g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-    return b;
+    return tt_guid_format_a(g, false, true);
 }
 std::string u8(const WCHAR *w) { tt::U8 s(w ? w : (const WCHAR *)u""); return s.c_str(); }
 struct SigCtx { const RoLocator *loc; const WCHAR **el; UINT32 n, at; int depth; };

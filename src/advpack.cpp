@@ -20,6 +20,7 @@
 #include "msi.h"
 #include "com_server.h"
 #include "util/copy_over.h"
+#include "util/fnv1a.h"
 #include "util/reg_list.h"
 #include <algorithm>
 #include <atomic>
@@ -453,7 +454,7 @@ std::atomic<uint32_t> g_reboot_gen{1};
  * PendingFileRenameOperations combined with our internal reboot generation counter. */
 DWORD compute_reboot_token()
 {
-    uint32_t h = 2166136261u ^ g_reboot_gen.load(std::memory_order_acquire);
+    uint32_t h = TT_FNV1A_32_OFFSET ^ g_reboot_gen.load(std::memory_order_acquire);
     HKEY hk = nullptr;
     auto reg_open = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, DWORD, HKEY *)>("RegOpenKeyExW");
     auto reg_query = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("RegQueryValueExW");
@@ -467,7 +468,7 @@ DWORD compute_reboot_token()
                 std::vector<BYTE> buf(sz);
                 if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, buf.data(), &sz) == 0) {
                     h ^= (uint32_t)vi + 0x9e3779b9u;
-                    for (DWORD i = 0; i < sz; i++) { h ^= buf[i]; h *= 16777619u; }
+                    h = tt_fnv1a_32_update(h, buf.data(), sz);
                 }
             }
         }

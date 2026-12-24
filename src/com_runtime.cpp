@@ -21,6 +21,7 @@
 #include "util/rwlock.h"
 #include <unordered_map>
 #include "util/filetime.h"
+#include "util/guid.h"
 #include <new>
 #include "com.h"
 #include "orpc.h"
@@ -425,9 +426,9 @@ std::vector<server_dll> servers;
 
 void guid_key(const GUID &g, WCHAR *out, const char *prefix, const char *suffix)
 {
-    char b[160];
-    snprintf(b, sizeof b, "%s{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}%s", prefix, g.d1, g.d2, g.d3,
-             g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7], suffix);
+    char gbuf[40], b[160];
+    tt_guid_format_a(g, gbuf, sizeof gbuf, true, true);
+    snprintf(b, sizeof b, "%s%s%s", prefix, gbuf, suffix);
     for (int i = 0;; i++) { out[i] = (WCHAR)(unsigned char)b[i]; if (!b[i]) break; }
 }
 typedef LONG (WINAPI *reggetvalue_t)(HKEY, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
@@ -562,9 +563,11 @@ HRESULT inproc_from_registry(const GUID &clsid, DWORD ctx, const GUID &iid, void
         }
         if (tt_debug) {
             static unsigned com_unreg_n;
-            if (tt_trace_budget(&com_unreg_n, "COM unregistered class"))
-                TT_TRACE("COM: {%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} is not registered (context %#x)\n", clsid.d1, clsid.d2, clsid.d3,
-                         clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3], clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7], (unsigned)ctx);
+            if (tt_trace_budget(&com_unreg_n, "COM unregistered class")) {
+                char gbuf[40];
+                tt_guid_format_a(clsid, gbuf, sizeof gbuf, false, true);
+                TT_TRACE("COM: %s is not registered (context %#x)\n", gbuf, (unsigned)ctx);
+            }
         }
         return REGDB_E_CLASSNOTREG;
     }
@@ -698,8 +701,7 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
          * the registry has it */
         if (__builtin_expect(tt_redist_has_clsid(&clsid_in), 0)) {
             char lname[40];
-            snprintf(lname, sizeof lname, "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}", clsid_in.d1, clsid_in.d2, clsid_in.d3,
-                     clsid_in.d4[0], clsid_in.d4[1], clsid_in.d4[2], clsid_in.d4[3], clsid_in.d4[4], clsid_in.d4[5], clsid_in.d4[6], clsid_in.d4[7]);
+            tt_guid_format_a(clsid_in, lname, sizeof lname, false, true);
             HRESULT hr = inproc_from_registry(clsid_in, ctx, iid, out);
             if (hr >= 0) return hr;
             *out = nullptr;
@@ -776,9 +778,7 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
 static WINAPI __attribute__((noinline, cold)) void note_com_fail(const char *kind, const GUID &clsid, HRESULT hr, const void *caller)
 {
     char g[40];
-    snprintf(g, sizeof g, "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
-             clsid.d1, clsid.d2, clsid.d3, clsid.d4[0], clsid.d4[1], clsid.d4[2],
-             clsid.d4[3], clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7]);
+    tt_guid_format_a(clsid, g, sizeof g, false, true);
     tt_diag_note_fail_slow(kind, g, (uint32_t)hr, caller);
 }
 
@@ -1846,8 +1846,8 @@ TT_GUID(CLSID_ItemMoniker_r, 0x00000304, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00,
 std::vector<BYTE> active_comp(const GUID &clsid)
 {
     char b[48];
-    int len = snprintf(b, sizeof b, "!{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", clsid.d1, clsid.d2, clsid.d3,
-                       clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3], clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7]);
+    b[0] = '!';
+    int len = 1 + (int)tt_guid_format_a(clsid, b + 1, sizeof b - 1, true, true);
     if (len < 0) len = 0;
     size_t n = (size_t)len + 1;
     std::vector<BYTE> c(sizeof(GUID) + n * sizeof(WCHAR));

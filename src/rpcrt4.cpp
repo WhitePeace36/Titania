@@ -6,6 +6,7 @@
 #include "titania.h"
 #include "rpc_server_flag.h"
 #include "util/random.h"
+#include "util/guid.h"
 #include <vector>
 #include "com.h"
 #include "util/sized_read.h"
@@ -34,8 +35,7 @@ template <class C> LONG parse(const C *s, GUID *g)
 }
 void format(const GUID *g, char out[37])
 {
-    snprintf(out, 37, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x", (unsigned)g->d1, g->d2, g->d3,
-             g->d4[0], g->d4[1], g->d4[2], g->d4[3], g->d4[4], g->d4[5], g->d4[6], g->d4[7]);
+    tt_guid_format_a(*g, out, 37, false, false);
 }
 const GUID nil = {};
 } // namespace

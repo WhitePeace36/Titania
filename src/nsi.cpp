@@ -674,32 +674,10 @@ void fill_ip_cmpt(int fam, NSI_IP_CMPT_RW *rw, NSI_IP_CMPT_DYN *dyn)
 
 void fill_ip_icmpstats(int fam, NSI_IP_ICMPSTATS_DYN *dyn)
 {
-    memset(dyn, 0, sizeof *dyn);
-    snmp_vals s = tt_net::read_snmp();
-    bool v6 = fam == AF_INET6;
-    dyn->in_msgs    = (UINT)s[v6 ? "Icmp6InMsgs"    : "Icmp.InMsgs"];
-    dyn->in_errors  = (UINT)s[v6 ? "Icmp6InErrors"  : "Icmp.InErrors"];
-    dyn->out_msgs   = (UINT)s[v6 ? "Icmp6OutMsgs"   : "Icmp.OutMsgs"];
-    dyn->out_errors = (UINT)s[v6 ? "Icmp6OutErrors" : "Icmp.OutErrors"];
-    const char *in_pfx = v6 ? "Icmp6InType" : "IcmpMsg.InType";
-    const char *out_pfx = v6 ? "Icmp6OutType" : "IcmpMsg.OutType";
-    size_t in_len = strlen(in_pfx), out_len = strlen(out_pfx);
-    auto parse_type = [](const char *p) -> int {
-        if (!p || (unsigned char)*p < '0' || (unsigned char)*p > '9') return -1;
-        char *end = nullptr;
-        unsigned long v = strtoul(p, &end, 10);
-        return (end && *end == '\0' && v < 256) ? (int)v : -1;
-    };
-    for (const auto &kv : s.m) {
-        const std::string &k = kv.first;
-        if (k.size() > in_len && !k.compare(0, in_len, in_pfx)) {
-            int t = parse_type(k.c_str() + in_len);
-            if (t >= 0) dyn->in_type_counts[t] = (UINT)kv.second;
-        } else if (k.size() > out_len && !k.compare(0, out_len, out_pfx)) {
-            int t = parse_type(k.c_str() + out_len);
-            if (t >= 0) dyn->out_type_counts[t] = (UINT)kv.second;
-        }
-    }
+    static_assert(sizeof(NSI_IP_ICMPSTATS_DYN) == sizeof(tt_net::icmp_stats_ex), "icmp_stats_ex layout");
+    tt_net::icmp_stats_ex ex;
+    tt_net::fill_icmp_stats(fam == AF_INET6, &ex);
+    memcpy(dyn, &ex, sizeof ex);
 }
 
 void fill_ip_ipstats(int fam, NSI_IP_IPSTATS_DYN *dyn, NSI_IP_IPSTATS_STAT *stat)

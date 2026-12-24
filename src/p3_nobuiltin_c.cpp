@@ -4607,10 +4607,7 @@ static WINAPI DWORD tt_SetClassIDInBlob(HBLOB hBlob, const char *pOwnerName, con
     GUID g;
     memcpy(&g, pClsID, sizeof(g));
     char buf[48];
-    snprintf(buf, sizeof(buf), "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-             g.d4[0], g.d4[1], g.d4[2], g.d4[3],
-             g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+    tt_guid_format_a(g, buf, sizeof buf, true, true);
     NppToolsState &s = npp_state();
     tt::ScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;

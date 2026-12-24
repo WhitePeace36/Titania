@@ -10,6 +10,7 @@
  */
 #include "titania.h"
 #include "util/file_save.h"
+#include "util/fnv1a.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "com.h"
@@ -3775,9 +3776,7 @@ static void drm_bind_destroy(void *p) { delete static_cast<DrmBindSession *>(p);
 
 static uint32_t drm_fnv1a(const void *p, size_t n)
 {
-    uint32_t h = 2166136261u;
-    const BYTE *b = static_cast<const BYTE *>(p);
-    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 16777619u; }
+    uint32_t h = tt_fnv1a_32(p, n);
     return h ? h : 0xA5A55A5Au;
 }
 

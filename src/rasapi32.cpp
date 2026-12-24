@@ -38,6 +38,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include "util/fnv1a.h"
 #include "util/random.h"
 #include "rpc_server_flag.h"
 #include <sys/stat.h>
@@ -2120,8 +2121,7 @@ static WINAPI DWORD tt_DDMComputeLuid(void *a1, void *a2)
         return ERROR_INVALID_PARAMETER;
     BYTE guid[16];
     memcpy(guid, a1, 16);
-    uint32_t h = 2166136261u;
-    for (BYTE b : guid) h = (h ^ b) * 16777619u;
+    uint32_t h = tt_fnv1a_32(guid, sizeof guid);
     /* NET_LUID layout: IfType (23 = IF_TYPE_PPP) in bits 48..63, NetLuidIndex in bits 24..47 */
     uint64_t luid = ((uint64_t)23u << 48) | ((uint64_t)(h & 0x00FFFFFFu) << 24);
     memcpy(a2, &luid, sizeof(luid));
@@ -2790,14 +2790,14 @@ static WINAPI DWORD tt_ChangeEntryType(void *pbk, void *node, DWORD new_type)
 static WINAPI DWORD tt_ComputeHashFromEntryName(const WCHAR *name)
 {
     if (!name || !tt_mem_readable(name, sizeof(WCHAR))) return 0;
-    DWORD h = 2166136261u;
+    DWORD h = TT_FNV1A_32_OFFSET;
     for (size_t i = 0; i < 256; i++) {
         WCHAR c = 0;
         if (!tt_mem_readable(name + i, sizeof c)) break;
         memcpy(&c, name + i, sizeof c);
         if (!c) break;
         if (c >= u'A' && c <= u'Z') c += 32;
-        h = (h ^ (DWORD)c) * 16777619u;
+        h = (h ^ (DWORD)c) * TT_FNV1A_32_PRIME;
     }
     return h;
 }

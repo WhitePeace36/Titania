@@ -8,6 +8,7 @@
  */
 #include "titania.h"
 #include "util/crc32.h"
+#include "util/guid.h"
 #include "util/filetime.h"
 #include "util/pe_view.h"
 #include "util/time64.h"
@@ -971,12 +972,9 @@ static WINAPI NTSTATUS tt_RtlGUIDFromString(const UNICODE_STRING *s, GUID *g)
 static WINAPI NTSTATUS tt_RtlStringFromGUID(const GUID *g, UNICODE_STRING *s)
 {
     if (!g || !s) return ST_INVALID_PARAMETER;
-    char t[40];
-    snprintf(t, sizeof t, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", g->d1, g->d2, g->d3,
-             g->d4[0], g->d4[1], g->d4[2], g->d4[3], g->d4[4], g->d4[5], g->d4[6], g->d4[7]);
     WCHAR *b = (WCHAR *)tt_heap_alloc(39 * 2, false);
     if (!b) return ST_NO_MEMORY;
-    for (int i = 0; i < 39; i++) b[i] = (WCHAR)t[i];
+    tt_guid_format_w(*g, b, 39, true, true);
     s->Buffer = b; s->Length = 38 * 2; s->MaximumLength = 39 * 2;
     return ST_SUCCESS;
 }

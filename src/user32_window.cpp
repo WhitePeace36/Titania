@@ -3405,6 +3405,7 @@ static LRESULT WINAPI shell_tray_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     return tt_DefWindowProcW(h, m, wp, lp);
 }
+TT_IMAGE_PROCS("user32", wndproc_shell_tray, (void *)shell_tray_wndproc)
 static HWND ensure_shell_tray_wnd()
 {
     HWND existing = __atomic_load_n(&g_shell_tray_hwnd, __ATOMIC_ACQUIRE);

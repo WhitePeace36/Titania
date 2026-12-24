@@ -36,6 +36,7 @@
 #include "util/gpu_name.h"
 #include "iphlpapi_shared.h"
 #include "joystick.h"
+#include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
@@ -290,12 +291,12 @@ uint32_t si_filter_hash()
         "SteamVirtualGamepadInfo", "TITANIA_HIDRAW_ALLOW", "TITANIA_HIDRAW_BLOCK",
         "PROTON_ENABLE_HIDRAW", "PROTON_DISABLE_HIDRAW", "TITANIA_USB_ROOT",
     };
-    uint32_t h = 2166136261u;
+    uint32_t h = TT_FNV1A_32_OFFSET;
     std::string v;
     for (const char *k : keys) {
-        h = (h ^ 0xFFu) * 16777619u;
+        h = (h ^ 0xFFu) * TT_FNV1A_32_PRIME;
         if (tt_si_getenv(k, v))
-            for (char c : v) h = (h ^ (uint8_t)c) * 16777619u;
+            h = tt_fnv1a_32_update(h, v.data(), v.size());
     }
     return h ? h : 1u;
 }
@@ -385,7 +386,7 @@ int add_node_locked(const std::string &id, int parent, Kind k, int dev, int coll
     nodes.push_back({ id, parent, k, dev, coll, true, false, nullptr, nullptr, nullptr });
     return (int)nodes.size() - 1;
 }
-uint32_t fnv(const char *s) { uint32_t h = 2166136261u; for (; *s; s++) h = (h ^ (uint8_t)*s) * 16777619u; return h; }
+uint32_t fnv(const char *s) { return tt_fnv1a_32(s, strlen(s)); }
 /* Windows' inbox driver of a class (input.inf, monitor.inf, disk.inf, display.inf): 6-21-2006, the build's version */
 tt_display_driver inbox_driver(const char *inf)
 {

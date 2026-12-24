@@ -21,6 +21,7 @@
 #include "com_moniker.h"
 #include "util/guest_probe.h"
 #include "util/com_alloc.h"
+#include "util/fnv1a.h"
 #include "util/k32_alloc.h"
 #include <algorithm>
 #include <atomic>
@@ -662,13 +663,13 @@ struct PropertyBag final : IPropertyBag_ {
 /* Deterministic FNV-1a 64-bit x2 hash (128-bit digest) for template validation */
 wstr hash_template_bytes(const BYTE *data, size_t len)
 {
-    uint64_t h1 = 0xcbf29ce484222325ULL;
+    uint64_t h1 = TT_FNV1A_64_OFFSET;
     uint64_t h2 = 0x84222325cbf29ce4ULL;
     for (size_t i = 0; i < len; i++) {
         h1 ^= data[i];
-        h1 *= 0x100000001b3ULL;
+        h1 *= TT_FNV1A_64_PRIME;
         h2 ^= (uint64_t)data[i] + (i & 0xFFu);
-        h2 *= 0x100000001b3ULL;
+        h2 *= TT_FNV1A_64_PRIME;
     }
     static const WCHAR *const hex = W_("0123456789abcdef");
     wstr out(32, (WCHAR)'0');
@@ -683,7 +684,7 @@ wstr hash_template_bytes(const BYTE *data, size_t len)
 wstr hash_pidl_subkey(const void *pidl)
 {
     if (!pidl) return W_("Desktop");
-    uint64_t h = 0xcbf29ce484222325ULL;
+    uint64_t h = TT_FNV1A_64_OFFSET;
     const BYTE *p = (const BYTE *)pidl;
     size_t total = 0;
     while (total < 65536) {
@@ -692,7 +693,7 @@ wstr hash_pidl_subkey(const void *pidl)
         memcpy(&cb, p, 2);
         if (cb == 0) break;
         if (cb < 2 || total + cb > 65536 || !tt_mem_readable(p, cb)) break;
-        for (WORD i = 0; i < cb; i++) { h ^= p[i]; h *= 0x100000001b3ULL; }
+        h = tt_fnv1a_64_update(h, p, cb);
         p += cb;
         total += cb;
     }

@@ -21,6 +21,8 @@
 #include "com.h"
 #include "nt_io.h"
 #include "util/completing.h"
+#include "util/fnv1a.h"
+#include "util/guest_probe.h"
 #include "util/hid_pad_report.h"
 #include "util/io_closed.h"
 #include "util/steam_input_filter.h"
@@ -451,26 +453,9 @@ struct Filter {
     UCHAR report_id = 0;
 };
 
-bool safe_read_range(const void *p, size_t n)
-{
-    if (!p) return false;
-    if (!n) return true;
-    uintptr_t start = (uintptr_t)p;
-    if (n > ~(uintptr_t)0 - start) return false;
-    uintptr_t end = start + n - 1;
-    uint8_t b = 0;
-    for (uintptr_t cur = start; ; ) {
-        if (!tt_peek_u8((const void *)cur, &b)) return false;
-        uintptr_t next = (cur | 0xFFFu) + 1;
-        if (next <= cur || next > end) break;
-        cur = next;
-    }
-    return tt_peek_u8((const void *)end, &b);
-}
-
 bool pp_valid(const void *p)
 {
-    if (!safe_read_range(p, offsetof(Preparsed, caps))) return false;
+    if (!tt_probe_read(p, offsetof(Preparsed, caps))) return false;
     const Preparsed *pp = (const Preparsed *)p;
     if (memcmp(pp->magic, "HidP KDR", 8) != 0) return false;
     if (pp->caps_size % sizeof(ValueCaps) != 0) return false;
@@ -480,7 +465,7 @@ bool pp_valid(const void *p)
     }
     size_t total = offsetof(Preparsed, caps) + (size_t)pp->caps_size +
                    (size_t)pp->number_link_collection_nodes * sizeof(CollNode);
-    return safe_read_range(p, total);
+    return tt_probe_read(p, total);
 }
 
 inline const ValueCaps *caps_end(const void *pd, int type)
@@ -1334,7 +1319,7 @@ static long read_hex(const std::string &path, long def)
     return strtol(b, NULL, 16);
 }
 static bool exists(const std::string &p) { return access(p.c_str(), F_OK) == 0; }
-static uint32_t fnv(const char *s) { uint32_t h = 2166136261u; for (; *s; s++) h = (h ^ (uint8_t)*s) * 16777619u; return h; }
+static uint32_t fnv(const char *s) { return tt_fnv1a_32(s, strlen(s)); }
 
 static bool hid_is_game_controller(const tt_hid_dev *d)
 {

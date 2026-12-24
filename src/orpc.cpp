@@ -56,6 +56,7 @@
 #include <deque>
 #include <vector>
 #include "util/fnv1a.h"
+#include "util/guid.h"
 #include "util/known_wait.h"
 
 extern void tt_com_set_dispatcher_mta(bool on);
@@ -272,7 +273,7 @@ bool sock_addr(DWORD pid, sockaddr_un *sa)
 }
 void guid_str(const GUID &g, char *b)
 {
-    snprintf(b, 40, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+    tt_guid_format_a(g, b, 40, true, true);
 }
 std::string class_path(const GUID &clsid) { char g[40]; guid_str(clsid, g); return std::string(com_dir()) + "/class-" + g; }
 

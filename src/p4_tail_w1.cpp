@@ -16,6 +16,7 @@
 #include "com.h"
 #include "util/ascii.h"
 #include "util/guest_probe.h"
+#include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
 #include "util/str_conv.h"
@@ -445,11 +446,11 @@ static bool pidgen_fill_outputs(const std::string &key, const std::string &mpc,
     if (pfPSS && !tt_mem_writable(pfPSS, sizeof(BOOL))) return false;
 
     std::string m = mpc.size() >= 5 ? mpc.substr(0, 5) : std::string("55274");
-    uint32_t h = 2166136261u;
+    uint32_t h = TT_FNV1A_32_OFFSET;
     for (char c : key) {
         unsigned char uc = (unsigned char)c;
         if (uc >= 'a' && uc <= 'z') uc = (unsigned char)(uc - 'a' + 'A');
-        h = (h ^ uc) * 16777619u;
+        h = (h ^ uc) * TT_FNV1A_32_PRIME;
     }
     uint32_t mid = (h % 9000000u) + 1000000u;
     uint32_t tail = ((h >> 12) % 90000u) + 10000u;

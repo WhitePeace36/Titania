@@ -284,10 +284,7 @@ IP_GUID tt_net::guid_of(const std::string &name)   /* stable per interface name 
 }
 std::string tt_net::guid_str(const IP_GUID &g)
 {
-    char b[48];
-    snprintf(b, sizeof b, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", g.Data1, g.Data2, g.Data3,
-             g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3], g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7]);
-    return b;
+    return tt_guid_format_a(g, true, true);
 }
 bool tt_net::is_foreign_if(const std::string &n) { return !if_nametoindex(n.c_str()) && tt_fp::host_path("").empty(); }   /* (a fake host has only files) */
 bool tt_net::up(const ifc &i) { return (i.flags & IFF_UP) && ((i.flags & IFF_RUNNING) || i.iftype == 24); }
@@ -2616,18 +2613,14 @@ static WINAPI DWORD tt_GetIcmpStatistics(ICMPSTATS_ *st)   /* MIB_ICMP: in, then
         for (int k = 0; k < 13; k++) { std::string key = std::string("Icmp.") + (dir ? "Out" : "In") + f[k]; ((DWORD *)&st[dir])[k] = (DWORD)s[key.c_str()]; }
     return NO_ERROR_;
 }
-struct ICMPSTATS_EX_ { DWORD Msgs, Errors, TypeCount[256]; };
-static WINAPI DWORD tt_GetIcmpStatisticsEx(ICMPSTATS_EX_ *st, ULONG family)   /* MIB_ICMP_EX: in, then out */
+void tt_net::fill_icmp_stats(bool v6, icmp_stats_ex *out)
 {
-    if (!st) return ERR_INVALID_PARAMETER;
-    if (family != AF_INET && family != WS_AF_INET6) return ERR_INVALID_PARAMETER;
+    memset(out, 0, sizeof *out);
     snmp_vals s = read_snmp();
-    memset(st, 0, 2 * sizeof *st);
-    bool v6 = family != AF_INET;
-    st[0].Msgs   = (DWORD)s[v6 ? "Icmp6InMsgs"    : "Icmp.InMsgs"];
-    st[0].Errors = (DWORD)s[v6 ? "Icmp6InErrors"  : "Icmp.InErrors"];
-    st[1].Msgs   = (DWORD)s[v6 ? "Icmp6OutMsgs"   : "Icmp.OutMsgs"];
-    st[1].Errors = (DWORD)s[v6 ? "Icmp6OutErrors" : "Icmp.OutErrors"];
+    out->in_msgs    = (DWORD)s[v6 ? "Icmp6InMsgs"    : "Icmp.InMsgs"];
+    out->in_errors  = (DWORD)s[v6 ? "Icmp6InErrors"  : "Icmp.InErrors"];
+    out->out_msgs   = (DWORD)s[v6 ? "Icmp6OutMsgs"   : "Icmp.OutMsgs"];
+    out->out_errors = (DWORD)s[v6 ? "Icmp6OutErrors" : "Icmp.OutErrors"];
     const char *in_pfx = v6 ? "Icmp6InType" : "IcmpMsg.InType";
     const char *out_pfx = v6 ? "Icmp6OutType" : "IcmpMsg.OutType";
     size_t in_len = strlen(in_pfx), out_len = strlen(out_pfx);
@@ -2641,12 +2634,22 @@ static WINAPI DWORD tt_GetIcmpStatisticsEx(ICMPSTATS_EX_ *st, ULONG family)   /*
         const std::string &k = kv.first;
         if (k.size() > in_len && !k.compare(0, in_len, in_pfx)) {
             int t = parse_type(k.c_str() + in_len);
-            if (t >= 0) st[0].TypeCount[t] = (DWORD)kv.second;
+            if (t >= 0) out->in_type_counts[t] = (DWORD)kv.second;
         } else if (k.size() > out_len && !k.compare(0, out_len, out_pfx)) {
             int t = parse_type(k.c_str() + out_len);
-            if (t >= 0) st[1].TypeCount[t] = (DWORD)kv.second;
+            if (t >= 0) out->out_type_counts[t] = (DWORD)kv.second;
         }
     }
+}
+struct ICMPSTATS_EX_ { DWORD Msgs, Errors, TypeCount[256]; };
+static_assert(sizeof(tt_net::icmp_stats_ex) == 2 * sizeof(ICMPSTATS_EX_), "MIB_ICMP_EX layout");
+static WINAPI DWORD tt_GetIcmpStatisticsEx(ICMPSTATS_EX_ *st, ULONG family)   /* MIB_ICMP_EX: in, then out */
+{
+    if (!st) return ERR_INVALID_PARAMETER;
+    if (family != AF_INET && family != WS_AF_INET6) return ERR_INVALID_PARAMETER;
+    tt_net::icmp_stats_ex ex;
+    tt_net::fill_icmp_stats(family != AF_INET, &ex);
+    memcpy(st, &ex, sizeof ex);
     return NO_ERROR_;
 }
 

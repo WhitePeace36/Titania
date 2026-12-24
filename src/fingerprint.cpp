@@ -13,6 +13,7 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include "prefix_tools.h"
+#include "util/guid.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -483,11 +484,9 @@ void adapter_guid(const std::string &name, void *out)
 }
 std::string guid_string(const void *g16)
 {
-    const uint8_t *g = (const uint8_t *)g16;
-    uint32_t d1; uint16_t d2, d3; memcpy(&d1, g, 4); memcpy(&d2, g + 4, 2); memcpy(&d3, g + 6, 2);
-    char b[48];
-    snprintf(b, sizeof b, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
-    return b;
+    uint8_t raw[16];
+    memcpy(raw, g16, 16);
+    return tt_guid_format_a(raw, true, true);
 }
 
 /* (security.cpp's formula since its start: three FNV-1a rounds over the machine id) */

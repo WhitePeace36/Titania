@@ -27,6 +27,7 @@
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/guest_probe.h"
+#include "util/guid.h"
 #include "util/sized_read.h"
 #include <algorithm>
 #include <atomic>
@@ -292,11 +293,7 @@ std::u16string upper_u16(const std::u16string &s)
 
 std::string guid_to_str(const GUID_ &g)
 {
-    char b[48];
-    snprintf(b, sizeof b, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3],
-             g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-    return b;
+    return tt_guid_format_a(g, true, true);
 }
 
 /* Validate DEVINST against devenum.cpp via CM_Get_Device_ID_Size */
@@ -2136,13 +2133,7 @@ static bool devpropkey_eq(const DEVPROPKEY_ &a, const DEVPROPKEY_ &b)
 
 static std::u16string format_guid_u16(const GUID_ &g)
 {
-    char buf[64];
-    snprintf(buf, sizeof buf, "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
-             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-             g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-    std::u16string out;
-    for (const char *p = buf; *p; p++) out.push_back((char16_t)(unsigned char)*p);
-    return out;
+    return tt_guid_format_w(g, false, true);
 }
 
 static std::u16string devinst_to_id_u16(DEVINST dn)

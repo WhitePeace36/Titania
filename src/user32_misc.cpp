@@ -6,6 +6,7 @@
 #include "security_internal.h"
 #include "util/sa_copy.h"
 #include "util/fd_io.h"
+#include "util/fnv1a.h"
 #include "util/guest_probe.h"
 #include "util/host_clock.h"
 #include "util/poll_eintr.h"
@@ -586,11 +587,11 @@ static uint32_t desktop_obj_hash_locked(int obj)
     if (obj < 0 || obj >= 128 || !user_objects[obj].used || !user_objects[obj].desktop) obj = 1;
     int ws = user_objects[obj].winsta_id;
     if (ws < 0 || ws >= 128 || !user_objects[ws].used || user_objects[ws].desktop) ws = 0;
-    uint32_t h = 2166136261u;
+    uint32_t h = TT_FNV1A_32_OFFSET;
     auto mix = [&](unsigned char c) {
         if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
         h ^= c;
-        h *= 16777619u;
+        h *= TT_FNV1A_32_PRIME;
     };
     for (const char *p = user_objects[ws].name; *p; ++p) mix((unsigned char)*p);
     mix('\\');

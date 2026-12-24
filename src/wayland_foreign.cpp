@@ -1,5 +1,6 @@
 /* wayland_foreign.cpp: dmabufs from other processes, child windows of other processes (split from wayland.cpp) */
 #include "wayland_internal.h"
+#include "util/fnv1a.h"
 #include <sys/vfs.h>
 #include <linux/magic.h>
 
@@ -143,13 +144,13 @@ uint64_t tt_wl_dmabuf_window_formats(tt_window *w, std::vector<tt_dmabuf_fmt> *o
     else for (auto &p : dmabuf_mods) out->push_back({ p.first, 0, p.second });
     /* scan-out only means something while the window covers its output */
     bool fs = sf && ww && ww->fullscreen;
-    uint64_t key = 0xcbf29ce484222325ull;
+    uint64_t key = TT_FNV1A_64_OFFSET;
     if (wl.test_scanout & 4) std::reverse(out->begin(), out->end());
     for (tt_dmabuf_fmt &e : *out) {
         if (fs && (wl.test_scanout & 3) == 1) e.flags = XPF_SCANOUT;
         if (fs && (wl.test_scanout & 3) == 2) e.flags = e.modifier != wl.test_scanout_mod ? XPF_SCANOUT : 0;
         if (!fs) e.flags = 0;
-        key = (key ^ e.format) * 0x100000001b3ull; key = (key ^ e.flags) * 0x100000001b3ull; key = (key ^ e.modifier) * 0x100000001b3ull;
+        key = (key ^ e.format) * TT_FNV1A_64_PRIME; key = (key ^ e.flags) * TT_FNV1A_64_PRIME; key = (key ^ e.modifier) * TT_FNV1A_64_PRIME;
     }
     tt_wl_unlock();
     return key ? key : 1;

@@ -21,6 +21,7 @@
 #include "util/mpeg_audio.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
+#include "util/guid.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/reg_list.h"
@@ -4838,9 +4839,9 @@ void registry_mfts(const GUID &category, std::vector<Candidate> *out)
     query_t query = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
     close_t closek = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
     if (!open || !query || !closek) return;
-    char path[256];
-    snprintf(path, sizeof path, "Software\\Classes\\MediaFoundation\\Transforms\\Categories\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             category.d1, category.d2, category.d3, category.d4[0], category.d4[1], category.d4[2], category.d4[3], category.d4[4], category.d4[5], category.d4[6], category.d4[7]);
+    char path[256], cg[40];
+    tt_guid_format_a(category, cg, sizeof cg, true, true);
+    snprintf(path, sizeof path, "Software\\Classes\\MediaFoundation\\Transforms\\Categories\\%s", cg);
     WCHAR *wpath = tt_u2w(path, -1);
     HANDLE cat = nullptr;
     LONG r = open((HANDLE)(ULONG_PTR)0x80000002, wpath, 0, 0x20019 /* KEY_READ */, &cat);
@@ -4985,9 +4986,9 @@ static bool registry_mft_by_clsid(const GUID &clsid, Candidate *out)
     query_t query = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
     close_t closek = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
     if (!open || !query || !closek) return false;
-    char tpath[160];
-    snprintf(tpath, sizeof tpath, "Software\\Classes\\MediaFoundation\\Transforms\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             clsid.d1, clsid.d2, clsid.d3, clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3], clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7]);
+    char tpath[160], g[40];
+    tt_guid_format_a(clsid, g, sizeof g, true, true);
+    snprintf(tpath, sizeof tpath, "Software\\Classes\\MediaFoundation\\Transforms\\%s", g);
     WCHAR *wt = tt_u2w(tpath, -1);
     HANDLE k = nullptr;
     LONG r = wt ? open((HANDLE)(ULONG_PTR)0x80000002, wt, 0, 0x20019, &k) : 1;

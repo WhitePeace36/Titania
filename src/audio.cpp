@@ -42,6 +42,7 @@
 #include "com_server.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/random.h"
 #include "util/win_id.h"
@@ -445,10 +446,17 @@ struct Backend {
     std::vector<IMMNotificationClient *> dev_cbs;
 } be;
 
+static __attribute__((noinline, cold)) void trace_unsupported_iid(const char *what, const GUID &g)
+{
+    char s[40];
+    tt_guid_format_a(g, s, sizeof s, false, true);
+    tt_log("audio: %s(%s) not supported\n", what, s);
+}
+
 GUID hash_guid(const std::string &name)
 {
-    uint64_t h1 = 0xcbf29ce484222325ull, h2 = 0x84222325cbf29ce4ull;
-    for (unsigned char c : name) { h1 = (h1 ^ c) * 0x100000001b3ull; h2 = (h2 ^ c) * 0x100000001b3ull; h2 ^= h2 >> 29; }
+    uint64_t h1 = TT_FNV1A_64_OFFSET, h2 = 0x84222325cbf29ce4ull;
+    for (unsigned char c : name) { h1 = (h1 ^ c) * TT_FNV1A_64_PRIME; h2 = (h2 ^ c) * TT_FNV1A_64_PRIME; h2 ^= h2 >> 29; }
     GUID g;
     g.d1 = (DWORD)(h1 >> 32);
     g.d2 = (WORD)((h1 >> 16) & 0xFFFF);
@@ -458,12 +466,7 @@ GUID hash_guid(const std::string &name)
 }
 std::string endpoint_guid(const std::string &name)
 {
-    GUID g = hash_guid(name);
-    char b[64];
-    snprintf(b, sizeof b, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-             g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-    return b;
+    return tt_guid_format_a(hash_guid(name), true, true);
 }
 
 /* "Speakers (Realtek Audio)" -> device description "Speakers", interface name "Realtek Audio", the whole as friendly name */
@@ -3398,8 +3401,7 @@ private:
     {
         if (!out) return E_POINTER;
         char b[1600], g[40];
-        snprintf(g, sizeof g, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", s_->guid.d1, s_->guid.d2, s_->guid.d3, s_->guid.d4[0], s_->guid.d4[1],
-                 s_->guid.d4[2], s_->guid.d4[3], s_->guid.d4[4], s_->guid.d4[5], s_->guid.d4[6], s_->guid.d4[7]);
+        tt_guid_format_a(s_->guid, g, sizeof g, true, true);
         /* the program's NT image path (\Device\HarddiskVolumeN\...), and for the instance "|1%b<pid>" */
         typedef DWORD (WINAPI *gpifn_t)(HANDLE, WCHAR *, DWORD);
         auto gpifn = api<gpifn_t>("kernel32", "K32GetProcessImageFileNameW");
@@ -3516,7 +3518,7 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
         return S_OK;
     }
     else {
-        TT_TRACE("audio: GetService({%08x-%04x-...}) not supported\n", iid.d1, iid.d2);
+        if (__builtin_expect(tt_debug, 0)) trace_unsupported_iid("GetService", iid);
         return E_NOINTERFACE;
     }
     if (!s) return E_OUTOFMEMORY;
@@ -4027,10 +4029,9 @@ public:
             v->vt = VT_BLOB; v->blob.cbSize = sizeof(WAVEFORMATEXTENSIBLE);
             v->blob.pBlobData = (BYTE *)wf;
         } else if (__builtin_expect(tt_debug, 0)) {
-            TT_TRACE("audio: PropertyStore::GetValue unknown {%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X},%u\n",
-                     (unsigned)k.fmtid.d1, (unsigned)k.fmtid.d2, (unsigned)k.fmtid.d3,
-                     k.fmtid.d4[0], k.fmtid.d4[1], k.fmtid.d4[2], k.fmtid.d4[3],
-                     k.fmtid.d4[4], k.fmtid.d4[5], k.fmtid.d4[6], k.fmtid.d4[7], (unsigned)k.pid);
+            char g[40];
+            tt_guid_format_a(k.fmtid, g, sizeof g, true, true);
+            TT_TRACE("audio: PropertyStore::GetValue unknown %s,%u\n", g, (unsigned)k.pid);
         }
         return S_OK;   /* unknown keys: VT_EMPTY, like Windows */
     }
@@ -4963,7 +4964,7 @@ public:
             if (auto ll = api<void *(WINAPI *)(const char *)>("kernel32", "LoadLibraryA")) ll("quartz.dll");
             return tt_com_create(CLSID_DSoundRender_, riid, out);
         } else {
-            TT_TRACE("audio: IMMDevice::Activate({%08x-%04x-...}) not supported\n", riid.d1, riid.d2);
+            if (__builtin_expect(tt_debug, 0)) trace_unsupported_iid("IMMDevice::Activate", riid);
             return E_NOINTERFACE;
         }
         if (!o) return E_OUTOFMEMORY;

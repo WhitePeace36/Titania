@@ -7,6 +7,7 @@
 #include "nls.h"
 #include "com.h"
 #include "util/sized_read.h"
+#include "util/guid.h"
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -610,9 +611,9 @@ static WINAPI HANDLE tt_SHRegDuplicateHKey(HANDLE k)
 static WINAPI LONG tt_SHRegGetCLSIDKeyW(const GUID *g, const WCHAR *value, BOOL user, BOOL create, HANDLE *out)
 {
     if (!g || !out) return ERROR_INVALID_PARAMETER;
-    char s[96];
-    snprintf(s, sizeof s, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CLSID\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             (unsigned)g->d1, g->d2, g->d3, g->d4[0], g->d4[1], g->d4[2], g->d4[3], g->d4[4], g->d4[5], g->d4[6], g->d4[7]);
+    char gbuf[40], s[96];
+    tt_guid_format_a(*g, gbuf, sizeof gbuf, true, true);
+    snprintf(s, sizeof s, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CLSID\\%s", gbuf);
     std::u16string p = w(s);
     if (value) { p += u"\\"; p += (const char16_t *)value; }
     HANDLE root = user ? HKCU_ : HKLM_;

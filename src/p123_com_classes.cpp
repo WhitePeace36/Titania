@@ -20,6 +20,7 @@
 #include "util/ascii.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/guid.h"
 #include "util/str_conv.h"
 #include "util/k32_alloc.h"
 #include "fingerprint.h"
@@ -8094,11 +8095,7 @@ public:
         GUID g = CLSID_NULL_;
         { tt::ScopedLock lk(mu_); p = progid_; g = target_clsid_; }
         if (p.empty() && !(g == CLSID_NULL_)) {
-            char buf[48];
-            snprintf(buf, sizeof(buf), "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-                     (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-                     g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-            for (const char *q = buf; *q; ++q) p.push_back((char16_t)(unsigned char)*q);
+            p = tt_guid_format_w(g, true, true);
         }
         *ppszDisplayName = alloc_co_wstr(u"new:" + p);
         return *ppszDisplayName ? S_OK : E_OUTOFMEMORY;

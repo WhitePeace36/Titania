@@ -6073,6 +6073,7 @@ run "test_user32_idle_cbk_1440 wi (WI-1: layered child Win8+ manifest gate, hidd
 run "test_user32_idle_cbk_1440 cbk (CBK-1: sweep143 cb2 KernelCallback C000041D + GetWindowText swallow parity)" "TEST_USER32_IDLE_CBK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_user32_idle_cbk_1440.exe cbk
 run "test_user32_idle_cbk_1440 an932 (AN-1: CP932 Shift-JIS whole-character ANSI truncation in menu, comctl32, winspool)" "TEST_USER32_IDLE_CBK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_ACP=932 ../titania test_user32_idle_cbk_1440.exe an932
 run "test_user32_idle_cbk_1440 an936 (AN-1: CP936 GBK whole-character ANSI truncation in menu, comctl32, winspool)" "TEST_USER32_IDLE_CBK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_ACP=936 ../titania test_user32_idle_cbk_1440.exe an936
+run "test_unify_cleanup_1440 (UNIFY-CLEANUP-P3: #607 Shell_TrayWnd/SysLink/SHELLDLL_DefView TT_IMAGE_PROCS, UNF-8 hid/iocp probes, UNF-13 winspool driver packer, UNF-20 iphlpapi/nsi ICMP stats)" "TEST_UNIFY_CLEANUP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_unify_cleanup_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

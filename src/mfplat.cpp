@@ -12,6 +12,7 @@
 #include "rtworkq.h"
 #include "istream.h"
 #include "util/com_alloc.h"
+#include "util/guid.h"
 #include <pthread.h>
 #include <deque>
 #include <math.h>
@@ -1210,12 +1211,12 @@ const void *WINAPI MediaType::GetFormat()
 
 static void reg_path(const GUID &clsid, WCHAR *out, size_t n, const char *prefix, const GUID *cat)
 {
-    char b[256];
-    if (cat) snprintf(b, sizeof b, "%s\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", prefix,
-                      cat->d1, cat->d2, cat->d3, cat->d4[0], cat->d4[1], cat->d4[2], cat->d4[3], cat->d4[4], cat->d4[5], cat->d4[6], cat->d4[7],
-                      clsid.d1, clsid.d2, clsid.d3, clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3], clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7]);
-    else snprintf(b, sizeof b, "%s\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", prefix,
-                  clsid.d1, clsid.d2, clsid.d3, clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3], clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7]);
+    char b[256], cg[40], g[40];
+    tt_guid_format_a(clsid, g, sizeof g, true, true);
+    if (cat) {
+        tt_guid_format_a(*cat, cg, sizeof cg, true, true);
+        snprintf(b, sizeof b, "%s\\%s\\%s", prefix, cg, g);
+    } else snprintf(b, sizeof b, "%s\\%s", prefix, g);
     tt_utf8_to_utf16(b, -1, out, (int)n);
 }
 struct MFT_REGISTER_TYPE_INFO_ { GUID guidMajorType, guidSubtype; };

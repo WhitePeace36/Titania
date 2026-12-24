@@ -7,6 +7,7 @@
 #include "nls.h"
 #include "titania.h"
 #include "util/dir_rm.h"
+#include "util/guid.h"
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
 #include "util/readdir.h"
@@ -320,11 +321,9 @@ public:
     {
         if (!ppsz || !tt_mem_writable(ppsz, sizeof(*ppsz))) return E_POINTER;
         *ppsz = nullptr;
-        char buf[64];
-        snprintf(buf, sizeof(buf), "clsid:%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X:",
-                 (unsigned)clsid_.d1, (unsigned)clsid_.d2, (unsigned)clsid_.d3,
-                 clsid_.d4[0], clsid_.d4[1], clsid_.d4[2], clsid_.d4[3],
-                 clsid_.d4[4], clsid_.d4[5], clsid_.d4[6], clsid_.d4[7]);
+        char g[40], buf[64];
+        tt_guid_format_a(clsid_, g, sizeof g, true, false);
+        snprintf(buf, sizeof(buf), "clsid:%s:", g);
         wstr w;
         for (char *c = buf; *c; c++) w.push_back((WCHAR)(unsigned char)*c);
         *ppsz = co_dup_w(w);
