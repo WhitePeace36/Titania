@@ -21,6 +21,7 @@
  */
 #include "titania.h"
 #include "crt_locale.h"
+#include "crt_x87.h"
 #include "util/decimal_digits.h"
 #include <math.h>
 #include <string>
@@ -258,14 +259,27 @@ template <class C> void fmt_int(out_buf<C> &o, const spec &s, uint64_t raw, uint
 
 /* ---------------------------------------------------------------- floating point */
 __thread unsigned digits_worked;   /* msvcrt!TitaniaDecimalDigits: the cost of this thread's %e %f %g, in digits */
+/* The rounding: HALF_AWAY, whatever fesetround says, or with _CRT_INTERNAL_PRINTF_STANDARD_ROUNDING fesetround's mode (Win11 26100,
+ * sweep280 round.printf_%.0f.*). Two control words that disagree (32-bit programs): not recorded, nearest */
+enum { NEAREST, DOWN, UP, CHOP, HALF_AWAY };
+unsigned rounding_of(bool standard)
+{
+    if (!standard) return HALF_AWAY;
+    unsigned sse = (_mm_getcsr() & _MM_ROUND_MASK) >> 13;
+#ifdef __i386__
+    if (sse != X87ReadRounding::word()) return NEAREST;
+#endif
+    return sse;
+}
 /* round to 'keep' significant digits (keep >= 0; 0 keeps nothing and may round up to a new digit) */
-void round_digits(tt_decimal &x, int keep, bool standard)
+void round_digits(tt_decimal &x, int keep, unsigned how, bool neg)
 {
     if (keep < 0) { x.d[0] = '0'; x.n = 1; return; }
     if (keep >= x.n) return;
     char c = x.d[keep];
     bool up = c >= '5';
-    if (standard && c == '5' && keep + 1 == x.n) up = keep > 0 && ((x.d[keep - 1] - '0') & 1);   /* a tie: D ends in no zeros */
+    if (how == NEAREST) { if (c == '5' && keep + 1 == x.n) up = keep > 0 && ((x.d[keep - 1] - '0') & 1); }   /* a tie: D ends in no zeros */
+    else if (how != HALF_AWAY) up = how == (neg ? DOWN : UP);
     x.n = keep;
     if (up) {
         while (x.n > 0 && x.d[x.n - 1] == '9') x.n--;
@@ -362,14 +376,15 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
     /* msvcrt.dll keeps 17 significant digits */
     tt_decimal_digits(x, v, opt & O_MSVCRT_DLL ? 18 : lc == 'f' ? 0 : lc == 'e' ? prec + 2 : P + 1, lc == 'f' ? prec + 1 : 2000);
     digits_worked += (unsigned)x.worked;
-    if (opt & O_MSVCRT_DLL) round_digits(x, 17, false);
+    if (opt & O_MSVCRT_DLL) round_digits(x, 17, HALF_AWAY, neg);
+    unsigned how = rounding_of(standard);
     auto exp_str = [&](int e) {
         char b[16]; int a = e < 0 ? -e : e;
         snprintf(b, sizeof b, "%c%c%0*d", upper ? 'E' : 'e', e < 0 ? '-' : '+', three ? 3 : 2, a);
         return std::string(b);
     };
     auto fixed = [&](tt_decimal &y, int p, bool strip) {
-        round_digits(y, y.e10 + 1 + p, standard);
+        round_digits(y, y.e10 + 1 + p, how, neg);
         std::string r;
         int top = y.e10 > 0 && !is_zero(y) ? y.e10 : 0;
         for (int e = top; e >= 0; e--) r.push_back(digit_at(y, e));
@@ -380,7 +395,7 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
         return r;
     };
     auto expo = [&](tt_decimal &y, int p, bool strip) {
-        round_digits(y, p + 1, standard);
+        round_digits(y, p + 1, how, neg);
         int e = is_zero(y) ? 0 : y.e10;
         std::string r(1, y.d[0]), f;
         for (int i = 1; i <= p; i++) f.push_back(i < y.n ? y.d[i] : '0');
@@ -391,7 +406,7 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
     if (lc == 'f') body = fixed(x, prec, false);
     else if (lc == 'e') body = expo(x, prec, false);
     else {   /* %g: the exponent after rounding to P significant digits picks the style */
-        round_digits(x, P, standard);   /* the style's own rounding finds these P digits and changes nothing */
+        round_digits(x, P, how, neg);   /* the style's own rounding finds these P digits and changes nothing */
         int X = is_zero(x) ? 0 : x.e10;
         if (X < -4 || X >= P) body = expo(x, P - 1, !s.hash);
         else body = fixed(x, P - 1 - X, !s.hash);

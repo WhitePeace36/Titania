@@ -8,7 +8,8 @@
  *     each %s %c %[ pointer; a too-small buffer gets an empty string and ends the scan;
  *   - %n stores the characters read so far; %p reads a pointer in hex; %i detects 0x and 0;
  *   - the result counts assignments; EOF if the input ends before the first conversion;
- *   - the decimal point is that of the _l functions' locale, else the current one's; errno stays as it is (Win11 26100).
+ *   - the decimal point is that of the _l functions' locale, else the current one's; errno stays as it is, but for a character
+ *     that has no counterpart in the other width: EILSEQ (Win11 26100).
  * Arguments are read in pointer-sized slots, which matches the variadic ABI of both architectures.
  */
 #include "titania.h"
@@ -20,7 +21,7 @@
 
 namespace {
 
-constexpr int EOF_ = -1;
+constexpr int EOF_ = -1, EILSEQ_ = 42;
 constexpr uint64_t SCANF_SECURECRT = 1, SCANF_LEGACY_WIDE = 2;
 constexpr uint64_t SCANF_MSVCRT = 1ull << 40;   /* Titania's: msvcrt.dll's own exports (hh is int, %p takes no 0x) */
 constexpr uint64_t SCANF_NO_FLOAT = 1ull << 41; /* Titania's: ntdll.dll's sscanf rejects floating-point specifiers */
@@ -65,19 +66,23 @@ bool is_space(int c) { return c == ' ' || (c >= 9 && c <= 13); }
 int digit_val(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'z' ? c - 'a' + 10 : c >= 'A' && c <= 'Z' ? c - 'A' + 10 : 99; }
 
 /* text converted between widths for %s/%c/%[ stores (Win11 26100, sweep221 chars.*). To wide: msvcrt.dll by the _l
- * functions' locale, else the current one; ucrtbase.dll makes each signed char a unit (0x80 is U+FF80), whatever the locale:
- * shortcut: a valid sequence of a current multibyte locale is still decoded, until Windows' answer to one is recorded */
+ * functions' locale, else the current one; ucrtbase.dll makes each signed char a unit (0x80 is U+FF80), whatever the locale,
+ * and never decodes a sequence (sweep280 sscanf_%ls.*) */
 std::u16string to_wide(const std::string &s, void *loc, bool ms)
 {
     if (ms) return crt_to_wide(crt_ctype_cp(loc), s.data(), s.size());
-    unsigned cp = crt_ctype_cp(nullptr);
     std::u16string r;
-    for (size_t i = 0; i < s.size(); i++) {
-        WCHAR w; int n = (signed char)s[i] < 0 ? crt_mb_char(cp, s.data() + i, s.size() - i, &w) : 1;
-        if (n > 1) { r += crt_to_wide(cp, s.data() + i, (size_t)n); i += (size_t)n - 1; }
-        else r += (char16_t)(signed char)s[i];
-    }
+    for (char c : s) r += (char16_t)(signed char)c;
     return r;
+}
+/* ucrtbase.dll storing wide text takes the byte behind a lead byte of the current locale along, whatever it is, and drops it. In
+ * UTF-8 the two (or a byte that is no lead byte) are EILSEQ if they are no character; in 932 nothing is (sweeps 241 and 280) */
+template <class Src> [[gnu::noinline]] void take_trail(Src &in, int c)
+{
+    unsigned cp = crt_ctype_cp(nullptr);
+    char b[2] = { (char)c, 0 }; WCHAR w; size_t n = 1;
+    if (crt_mb_char(cp, b, 1, &w) == -2) { int t = in.get(); if (t == EOF_) in.unget(t); else { b[1] = (char)t; n = 2; } }
+    if (cp == 65001 && crt_mb_char(cp, b, n, &w) < 0) errno = EILSEQ_;
 }
 /* to narrow: by the current locale, even in the _l functions; what has no bytes there is nothing, and ok gets false */
 std::string to_narrow(const std::u16string &w, bool &ok)
@@ -85,7 +90,7 @@ std::string to_narrow(const std::u16string &w, bool &ok)
     unsigned cp = crt_ctype_cp(nullptr);
     if (cp == 65001) return crt_to_narrow(cp, (const WCHAR *)w.data(), w.size());
     std::string r;
-    for (char16_t c : w) { char b[4]; int n = crt_wc_char(cp, (WCHAR)c, b); if (n > 0) r.append(b, (size_t)n); else ok = false; }
+    for (char16_t c : w) { char b[4]; int n = crt_wc_char(cp, (WCHAR)c, b); if (n > 0) r.append(b, (size_t)n); else { ok = false; errno = EILSEQ_; } }
     return r;
 }
 
@@ -198,13 +203,17 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
             int c = 0;
             if (!is_c && type != '[') { while ((c = in.get()) != EOF_ && is_space(c)) {} in.unget(c); }
             std::u16string token;
-            while (token.size() < width) {
-                c = in.get();
-                if (c == EOF_) { if (!token.empty()) in.unget(c); break; }
-                bool ok = is_c ? true : type == '[' ? in_set(set, c) : !is_space(c);
-                if (!ok) { in.unget(c); break; }
-                token += (char16_t)c;
-            }
+            auto collect = [&](auto trails) __attribute__((always_inline)) {
+                while (token.size() < width) {
+                    c = in.get();
+                    if (c == EOF_) { if (!token.empty()) in.unget(c); break; }
+                    bool ok = is_c ? true : type == '[' ? in_set(set, c) : !is_space(c);
+                    if (!ok) { in.unget(c); break; }
+                    token += (char16_t)c;
+                    if (trails() && c >= 0x80) take_trail(in, c);
+                }
+            };
+            if (sizeof(C) == 1 && wide_store && !suppress && !(opt & SCANF_MSVCRT)) collect(std::true_type()); else collect(std::false_type());
             if (token.empty()) return c == EOF_ ? at_eof_failure() : assigned;
             if (is_c && token.size() < width && c == EOF_ && !token.size()) return at_eof_failure();
             conversions++;
@@ -225,7 +234,7 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
             }
             if (wide_store) { memcpy(dst, wtok.data(), len * 2); if (!is_c) ((WCHAR *)dst)[len] = 0; }
             else { memcpy(dst, ntok.data(), len); if (!is_c) ((char *)dst)[len] = 0; }
-            if (!ok && (opt & SCANF_MSVCRT)) return assigned;    /* a character without bytes ends msvcrt.dll's scan */
+            if (!ok && ntok.empty() && (opt & SCANF_MSVCRT)) return assigned;    /* characters without bytes alone end msvcrt.dll's scan */
             assigned++;
             continue;
         }
@@ -285,11 +294,12 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
             unsigned rounding = opt & SCANF_MSVCRT ? 0 : X87ReadRounding::ucrt();
             if (size == 3 || size == 6) {
                 double v;
+                if (__builtin_expect(len > 19, 0)) crt_cut_digits(num, opt & SCANF_MSVCRT ? 19 : 768);
                 { X87ReadRounding mode(rounding); v = strtod(num, nullptr); }
                 *(double *)dst = v;
-            } else {   /* rounded once (bug: through double), which msvcrt.dll does with the first 25 digits */
-                size_t seen = 0; float v;
-                if ((opt & SCANF_MSVCRT) && len > 25) for (char *d = num; *d && *d != 'e' && *d != 'E'; d++) if (*d >= '0' && *d <= '9' && (seen || *d != '0') && ++seen > 25) *d = '0';
+            } else {   /* rounded once (bug: through double) */
+                float v;
+                if (__builtin_expect(len > 20, 0)) crt_cut_digits(num, opt & SCANF_MSVCRT ? 20 : 768);
                 { X87ReadRounding mode(rounding); v = strtof(num, nullptr); }
                 *(float *)dst = v;
             }

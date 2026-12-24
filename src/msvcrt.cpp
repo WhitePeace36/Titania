@@ -600,11 +600,6 @@ static CDECL void *tt___pxcptinfoptrs(void) { return &crt_xcpt_info_ptr; }
 /* x64 code gets AbnormalTermination() as the __finally funclet's argument and never calls this; i386: src/msvcrt_eh32.cpp */
 static CDECL int tt___intrinsic_abnormal_termination(void) { return 0; }
 #endif
-static CDECL void *tt_signal(int sig, void *h)
-{
-    if (sig < 0 || sig >= 32 || h == (void *)-1) { errno = EINVAL; return (void *)-1; }
-    return __atomic_exchange_n(&sig_handlers[sig], h, __ATOMIC_ACQ_REL);
-}
 static void *claim_sig_handler(int sig)
 {
     void *h = __atomic_load_n(&sig_handlers[sig], __ATOMIC_ACQUIRE);
@@ -613,6 +608,25 @@ static void *claim_sig_handler(int sig)
         if (__atomic_compare_exchange_n(&sig_handlers[sig], &h, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
             return h;
     }
+}
+/* Ctrl+C is SIGINT, every other console event SIGBREAK. As the UCRT: the handler runs in the control thread with the setting back
+ * at SIG_DFL, SIG_IGN ends the event here, SIG_DFL leaves it to the handlers registered before this one */
+static BOOL WINAPI signal_console_event(DWORD event)
+{
+    int sig = event == 0 /* CTRL_C_EVENT */ ? 2 /* SIGINT */ : 21 /* SIGBREAK */;
+    void *h = claim_sig_handler(sig);
+    if (!h) return FALSE;
+    if (h != (void *)1 /* SIG_IGN */) ((void (CDECL *)(int))h)(sig);
+    return TRUE;
+}
+static CDECL void *tt_signal(int sig, void *h)
+{
+    if (sig < 0 || sig >= 32 || h == (void *)-1) { errno = EINVAL; return (void *)-1; }
+    if (sig == 2 || sig == 21) {
+        typedef BOOL (WINAPI *set_t)(BOOL (WINAPI *)(DWORD), BOOL);
+        [[maybe_unused]] static const BOOL registered = ((set_t)tt_builtin_lookup("kernel32", "SetConsoleCtrlHandler"))(signal_console_event, TRUE);
+    }
+    return __atomic_exchange_n(&sig_handlers[sig], h, __ATOMIC_ACQ_REL);
 }
 static CDECL int tt_raise(int sig)
 {
@@ -1292,11 +1306,11 @@ template <bool keep_sign, class T> static inline __attribute__((always_inline)) 
     *i = ip;
     return keep_sign ? sign_of(x - ip, x) : x - ip;
 }
-static CDECL TT_NOSP double ucrt_modf(double x, double *i) { TT_LEAF(); return crt_modf<true>(x, i); }
+static CDECL TT_NOSP double ucrt_modf(double x, double *i) { return crt_modf<true>(x, i); }
 /* x64 msvcrt.dll subtracts the integral part: a negative integral x has a +0 fraction (Win11 26100: modf(-1) +0; x86
  * and the UCRT keep the sign) */
-static CDECL TT_NOSP double tt_modf(double x, double *i) { TT_LEAF(); return crt_modf<!TT_64>(x, i); }
-static CDECL TT_NOSP float tt_modff(float x, float *i) { TT_LEAF(); return crt_modf<true>(x, i); }
+static CDECL TT_NOSP double tt_modf(double x, double *i) { return crt_modf<!TT_64>(x, i); }
+static CDECL TT_NOSP float tt_modff(float x, float *i) { return crt_modf<true>(x, i); }
 static CDECL float tt_ldexpf(float x, int e)
 {
     int saved = errno;

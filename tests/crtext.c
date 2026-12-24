@@ -122,7 +122,9 @@ static void test_locale(void)
     CHECK(setlocale(LC_ALL, "") && !strcmp(setlocale(LC_ALL, NULL), "English_United States.1252"));   /* TITANIA_LOCALE=en-US: the ANSI code page */   /* TITANIA_LOCALE=en-US */
     CHECK(setlocale(LC_ALL, ".1252") && !strcmp(setlocale(LC_ALL, NULL), "English_United States.1252"));
     CHECK(_wsetlocale(LC_ALL, L"Swedish_Sweden.1252") && !wcscmp(_wsetlocale(LC_ALL, NULL), L"Swedish_Sweden.1252"));
-    CHECK(strcoll("\xc3\xb6", "z") > 0);                                /* Swedish: o-umlaut after z */
+    /* Swedish: o-umlaut after z, in the code page of the locale (Win11 26100, sweep280 text.*.strcoll.Swedish_Sweden.1252; this line
+     * expected the two bytes C3 B6 to be it) */
+    CHECK(strcoll("\xf6", "z") == 1 && strcoll("\xc3\xb6", "z") == -1);
     errno = 0;
     CHECK(setlocale(LC_ALL, "Klingon_Qo'noS") == NULL && !strcmp(setlocale(LC_ALL, NULL), "Swedish_Sweden.1252"));
     CHECK(setlocale(LC_ALL, "German_Germany.abc") == NULL && setlocale(99, "C") == NULL);

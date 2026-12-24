@@ -10395,3 +10395,12 @@ tests/test_file_sharing_1440.c ^test_file_sharing_1440\b
 src/ntdll.cpp                  ^test_nt_files_1440\b
 src/sync.cpp                   ^test_nt_files_1440 rights\b
 tests/test_nt_files_1440.c     ^test_nt_files_1440\b
+src/msvcrt.cpp                 ^test_crt_answers_1440\b
+src/msvcrt_ext.cpp             ^test_crt_answers_1440\b
+src/msvcrt_io.cpp              ^test_crt_answers_1440\b
+src/msvcrt_printf.cpp          ^test_crt_answers_1440\b
+src/msvcrt_scanf.cpp           ^test_crt_answers_1440\b
+src/crt_locale.cpp             ^test_crt_answers_1440\b
+src/crt_x87.h                  ^test_crt_answers_1440\b
+src/util/decimal_digits.h      ^test_crt_answers_1440\b
+tests/test_crt_answers_1440.c  ^test_crt_answers_1440\b

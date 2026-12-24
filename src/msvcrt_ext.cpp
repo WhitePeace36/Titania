@@ -36,13 +36,16 @@ int cvt_special(char *buf, size_t bufsz, double number, int n, int *decpt)
 
 /* the digits of mag > 0 as these three round, whatever rounding mode is set: on the exact value, a tie away from zero (Win11
  * 26100, sweep250: 0.25 gives 0.3; printf rounds that to 0.2 or 0.3 by its own rules). count significant ones or, with places,
- * those down to count places behind the point (none at all if everything rounds away). e10: the first one's power of ten */
-std::string cvt_digits(double mag, int count, bool places, int *e10)
+ * those down to count places behind the point, before it if count is negative (none at all if everything rounds away). e10: the
+ * first one's power of ten; before: the same before the rounding */
+std::string cvt_digits(double mag, int count, bool places, int *e10, int *before = nullptr)
 {
     tt_decimal x;
-    tt_decimal_digits(x, mag, places ? 0 : count + 1, count + 1);
+    /* 2000 places: a small number has its digits far behind the point (bug: _gcvt(1e-10, 5) ended the program, _ecvt gave zeros) */
+    tt_decimal_digits(x, mag, places ? 0 : count + 1, places ? count + 1 : 2000);
     int keep = places ? x.e10 + 1 + count : count;
     *e10 = x.e10;
+    if (before) *before = x.e10;
     if (keep < 0 || x.d[0] == '0') return {};
     bool up = keep < x.n && x.d[keep] >= '5';
     std::string s(x.d, (size_t)(keep < x.n ? keep : x.n));
@@ -103,17 +106,6 @@ int ecvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
     return 0;
 }
 
-/* Check whether a positive value formatted as "%.Ne" has mantissa > 5.0 (strictly > 0.5 * 10^(e+1)) */
-bool sci_rounds_up_half(const char *ebuf, const char *ep)
-{
-    if (ebuf[0] > '5') return true;
-    if (ebuf[0] < '5') return false;
-    for (const char *p = ebuf + 1; p < ep; p++) {
-        if (*p >= '1' && *p <= '9') return true;
-    }
-    return false;
-}
-
 int fcvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, int *sign, bool secure)
 {
     if (!buf || !decpt || !sign || bufsz == 0) {
@@ -125,78 +117,9 @@ int fcvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
     *sign = signbit(number) ? 1 : 0;
     if (!isfinite(number)) return cvt_special(buf, bufsz, number, ndigits > 1000 ? 1000 : ndigits + 1, decpt);
     double mag = fabs(number);
-    if (ndigits < 0) {
-        /* Round directly at 10^(-ndigits) without intermediate integer rounding or signed overflow on -INT_MIN */
-        if (mag == 0.0) {
-            *decpt = 0;
-            buf[0] = 0;
-            return 0;
-        }
-        uint64_t cut = (uint64_t)(-(int64_t)ndigits);
-        char ebuf[64];
-        int elen = snprintf(ebuf, sizeof ebuf, "%.17e", mag);
-        if (elen <= 0) { buf[0] = 0; errno = EINVAL; return EINVAL; }
-        const char *ep = strchr(ebuf, 'e');
-        if (!ep) ep = strchr(ebuf, 'E');
-        int e = ep ? atoi(ep + 1) : 0;
-        int64_t int_digits = (int64_t)e + 1;
-        if (int_digits < (int64_t)cut) {
-            *decpt = (int)int_digits;
-            buf[0] = 0;
-            return 0;
-        }
-        if (int_digits == (int64_t)cut) {
-            if (!sci_rounds_up_half(ebuf, ep ? ep : ebuf + elen)) {
-                *decpt = (int)int_digits;
-                buf[0] = 0;
-                return 0;
-            }
-            if (bufsz < 2) {
-                buf[0] = 0;
-                if (secure) { tt_crt_invalid_parameter(); errno = ERANGE; return ERANGE; }
-                *decpt = (int)(cut + 1);
-                return 0;
-            }
-            buf[0] = '1';
-            buf[1] = 0;
-            *decpt = (int)(cut + 1);
-            return 0;
-        }
-        int keep = (int)(int_digits - (int64_t)cut);
-        std::string stmp((size_t)keep + 32, '\0');
-        int slen = snprintf(stmp.data(), stmp.size(), "%.*e", keep - 1, mag);
-        if (slen <= 0) { buf[0] = 0; errno = EINVAL; return EINVAL; }
-        stmp.resize((size_t)slen);
-        size_t sepos = stmp.find('e');
-        if (sepos == std::string::npos) sepos = stmp.find('E');
-        int new_e = (sepos != std::string::npos) ? atoi(stmp.c_str() + sepos + 1) : e;
-        std::string out;
-        out.reserve((size_t)keep + 2);
-        for (size_t i = 0; i < (sepos == std::string::npos ? stmp.size() : sepos); i++) {
-            if (stmp[i] >= '0' && stmp[i] <= '9') out.push_back(stmp[i]);
-        }
-        int want_digits = (new_e + 1) - (int)cut;
-        while ((int)out.size() < want_digits) out.push_back('0');
-        if (out.size() >= bufsz) {
-            if (secure) {
-                buf[0] = 0;
-                tt_crt_invalid_parameter();
-                errno = ERANGE;
-                return ERANGE;
-            }
-            memcpy(buf, out.data(), bufsz - 1);
-            buf[bufsz - 1] = 0;
-            *decpt = new_e + 1;
-            return 0;
-        }
-        memcpy(buf, out.data(), out.size() + 1);
-        *decpt = new_e + 1;
-        return 0;
-    }
-
-    int frac = ndigits > 350 ? 350 : ndigits;
+    int frac = ndigits > 350 ? 350 : ndigits < -350 ? -350 : ndigits;   /* below 0: tens, hundreds ... (Win11 26100: 25 at -1 is "3", 2) */
     int e10 = 0;
-    std::string out = mag != 0.0 ? cvt_digits(mag, frac, true, &e10) : std::string((size_t)frac, '0');
+    std::string out = mag != 0.0 ? cvt_digits(mag, frac, true, &e10) : std::string((size_t)(frac < 0 ? 0 : frac), '0');
     int dp = mag != 0.0 ? e10 + 1 : 0;
     if (mag != 0.0 && out.empty()) {   /* rounded away: no digits, the number's own exponent */
         char ebuf[64];
@@ -262,33 +185,40 @@ static CDECL char *tt__fcvt(double number, int ndigits, int *decpt, int *sign)
     if (fcvt_impl(t->f, sizeof t->f, number, ndigits, decpt, sign, false) != 0) return nullptr;
     return t->f;
 }
-/* "%#.*g" with the digits of cvt_digits */
-static std::string gcvt_text(double number, int digits)
+/* Fortran's G format, as the CRT writes it (Win11 26100, both DLLs: sweeps 241 and 280): F between 0.1 and 10^digits, by the
+ * value before it is rounded (99999.5 at 5 is 100000), else E with three digits of exponent. No digit behind the point: no point.
+ * need: the characters _gcvt_s asks for beside the end, one too few for "0.10000", which it takes at size 7 */
+static std::string gcvt_text(double number, int digits, size_t &need)
 {
-    if (!isfinite(number)) { char name[8]; snprintf(name, sizeof name, "%g", number); return name; }
-    if (!digits) digits = 1;
-    int e = 0;
-    std::string s = number != 0.0 ? cvt_digits(fabs(number), digits, false, &e) : std::string((size_t)digits, '0');
-    if (e < -4 || e >= digits) {
+    if (!isfinite(number)) { char name[8]; need = (size_t)snprintf(name, sizeof name, "%g", number); return name; }
+    int e = -1, first = -1;                                  /* zero: "0.0000" */
+    std::string s = number != 0.0 ? cvt_digits(fabs(number), digits, false, &e, &first) : std::string((size_t)digits, '0');
+    bool below = first == -1;
+    if (first < -1 || first >= digits) {
+        if (digits > 1) s.insert(1, ".");
         char tail[8];
-        snprintf(tail, sizeof tail, "e%+03d", e);
-        s.insert(1, ".");
+        snprintf(tail, sizeof tail, "e%+04d", digits ? e : first);
         s += tail;
-    } else if (e < 0) s.insert(0, "0." + std::string((size_t)(-e - 1), '0'));
-    else s.insert((size_t)e + 1, ".");
-    return signbit(number) ? "-" + s : s;
+    } else if (!digits) s = e > first ? "1" : "0";
+    else {
+        if (e > first) s += '0';                             /* 99999.5 at 5: one digit more */
+        if (e < 0) s.insert(0, "0.");
+        else if ((size_t)e + 1 < s.size()) s.insert((size_t)e + 1, ".");
+    }
+    if (signbit(number)) s.insert(0, 1, '-');
+    need = s.size() - below;
+    return s;
 }
 /* Windows writes every digit ("1.5000"), which is the room _gcvt_s asks for, and then closes up over the zeros at the end,
- * which stay behind the terminator (Win11 26100). buf: the len characters gcvt_text wrote */
+ * which stay behind the terminator, the point too (Win11 26100: 1e10 at 5 is "1.e+010"). buf: the len characters gcvt_text wrote */
 static void gcvt_close_up(char *buf, int len)
 {
     char *point = buf, *end = buf + len, *tail = end;
     while ((*point >= '0' && *point <= '9') || *point == '-') point++;
     if (*point != '.') return;                               /* inf, nan */
-    for (int i = 4; i <= 5; i++) if (len > i && end[-i] == 'e') tail = end - i;   /* e+10, e+300 */
+    if (len > 5 && end[-5] == 'e') tail = end - 5;            /* e+010 */
     char *p = tail;
     while (p[-1] == '0') p--;
-    if (p - 1 == point) p--;
     *point = *crt_decimal_point(nullptr);
     while (tail < end) *p++ = *tail++;
     *p = 0;
@@ -307,22 +237,24 @@ static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits)
         return ERANGE;
     }
     int fmt_digits = digits > 350 ? 350 : digits;
-    std::string text = gcvt_text(number, fmt_digits);
-    if (text.size() >= size) {
+    size_t need;
+    std::string text = gcvt_text(number, fmt_digits, need);
+    gcvt_close_up(text.data(), (int)text.size());
+    if (need >= size || strlen(text.c_str()) >= size) {
         buf[0] = 0;
         tt_crt_invalid_parameter();
         errno = ERANGE;
         return ERANGE;
     }
-    memcpy(buf, text.c_str(), text.size() + 1);
-    gcvt_close_up(buf, (int)text.size());
+    memcpy(buf, text.c_str(), text.size() < size ? text.size() + 1 : size);   /* (Windows writes one byte behind that size 7) */
     return 0;
 }
 static CDECL char *tt__gcvt(double number, int digits, char *buf)
 {
     if (!buf) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
     if (digits < 0 || digits >= 349) { tt_crt_invalid_parameter(); errno = ERANGE; return nullptr; }
-    std::string text = gcvt_text(number, digits);
+    size_t need;
+    std::string text = gcvt_text(number, digits, need);
     memcpy(buf, text.c_str(), text.size() + 1);
     gcvt_close_up(buf, (int)text.size());
     return buf;

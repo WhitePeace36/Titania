@@ -4663,6 +4663,7 @@ run "test_nt_files_1440 iosb (NtFlushBuffersFile and NtNotifyChangeKey write Sta
 if bwrap --dev-bind / / true 2>/dev/null; then
     run "test_nt_files_1440 full (FileAllocationInformation on a full disk: STATUS_DISK_FULL)" "NT FILES 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c 'd=$(mktemp -d) || exit 1; bwrap --dev-bind / / --size 1048576 --tmpfs "$d" ../titania test_nt_files_1440.exe full "Z:$d"; r=$?; rmdir "$d"; exit $r'
 else skip "test_nt_files_1440 full" "bwrap is missing or cannot make a namespace here"; fi
+run "test_crt_answers_1440 (both C runtimes as recorded on Windows 11: fflush(NULL) on a full disk, Ctrl+C as SIGINT, strcoll in the code page of the locale, _fcvt, _gcvt, printf with fesetround, _atodbl, the digits strtod and scanf read, scanf %ls)" "TEST_CRT_ANSWERS_1440 OK" env TITANIA_STRICT=1 ../titania test_crt_answers_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

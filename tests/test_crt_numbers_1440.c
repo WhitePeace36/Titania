@@ -723,21 +723,23 @@ static void check_read_modes(void)
         for (int k = 0; k < 6; k++) CHECK(bits(v[k]) == num[i].v[in], "%s, rounding mode %d (%d): reader %d of %s: %016llx, expected %016llx", dll_name[d], m, how, k, t, (unsigned long long)bits(v[k]), (unsigned long long)num[i].v[in]);
         for (int k = 0; k < 4; k++) { int w4 = k < 2 ? in_ucrt : in; CHECK(bitsf(f[k]) == num[i].f[w4], "%s, rounding mode %d (%d): float reader %d of %s: %08x, expected %08x", dll_name[d], m, how, k, t, bitsf(f[k]), num[i].f[w4]); }   /* (strtof is ucrtbase's) */
     }
-    /* _atodbl and its kin in both DLLs follow MXCSR in a 64-bit program if that is not set to nearest, else the x87 word; the last
-     * step of _atoflt, double to float, is SSE's: not recorded, as Titania always had it (question CSPD-9) */
+    /* msvcrt.dll's _atodbl, _atoldbl and __STRINGTOLD and ucrtbase.dll's _atoldbl do not follow the mode that _controlfp sets (never:
+     * MXCSR alone in a 64-bit program, both words alike in a 32-bit one), ucrtbase.dll's _atodbl and _atoflt do (sweep280
+     * round.<dll>._atodbl_and_others.*). Every other pair is not recorded, as Titania always had it: MXCSR in a 64-bit program if that
+     * is not set to nearest, else the x87 word; _atoflt MXCSR */
     static const uint64_t wide[3][4] = { { 0xCCCCCCCCCCCCCCCDull, 0xCCCCCCCCCCCCCCCCull, 0xCCCCCCCCCCCCCCCDull, 0xCCCCCCCCCCCCCCCCull },
         { 0x999999999999999Aull, 0x9999999999999999ull, 0x999999999999999Aull, 0x9999999999999999ull }, { 0xCCCCCCCCCCCCCCCDull, 0xCCCCCCCCCCCCCCCDull, 0xCCCCCCCCCCCCCCCCull, 0xCCCCCCCCCCCCCCCCull } };
     for (int d = 0; d < 2; d++) for (int i = 0; i < 3; i++) for (int x87 = 0; x87 < 4; x87++) for (int sse = 0; sse < 4; sse++) {
-        int m = sizeof(void *) == 8 && sse ? sse : x87;
+        int m = sizeof(void *) == 8 && sse ? sse : x87, never = (sizeof(void *) == 8 ? !x87 : x87 == sse) ? 0 : m;
         int (__cdecl *ato[4])(void *, const char *, void *) = { SYM(d, "_atodbl"), SYM(d, "_atodbl_l"), SYM(d, "_atoflt"), SYM(d, "_atoflt_l") };
         int (__cdecl *ld)(void *, const char *) = SYM(d, "_atoldbl"), (__cdecl *str)(void *, char **, const char *, int) = SYM(d, "__STRINGTOLD");
         uint64_t v[4] = { 0 }, x[2][2] = { { 0 } }; char *end;
-        for (int k = 0; k < 4; k++) if (ato[k]) { set_words(x87, sse); ato[k](&v[k], num[i].text, NULL); set_words(0, 0); uint64_t w = k < 2 ? num[i].v[m] : num[i].f[sse]; CHECK(v[k] == w, "%s, rounding modes %d and %d: %s of %s: %016llx, expected %016llx", dll_name[d], x87, sse, k < 2 ? "_atodbl" : "_atoflt", num[i].text, (unsigned long long)v[k], (unsigned long long)w); }
+        for (int k = 0; k < 4; k++) if (ato[k]) { set_words(x87, sse); ato[k](&v[k], num[i].text, NULL); set_words(0, 0); uint64_t w = k < 2 ? num[i].v[d ? never : m] : num[i].f[sse]; CHECK(v[k] == w, "%s, rounding modes %d and %d: %s of %s: %016llx, expected %016llx", dll_name[d], x87, sse, k < 2 ? "_atodbl" : "_atoflt", num[i].text, (unsigned long long)v[k], (unsigned long long)w); }
         set_words(x87, sse);
         if (ld) ld(x[0], num[i].text);
         if (str) str(x[1], &end, num[i].text, 0);
         set_words(0, 0);
-        CHECK((!ld || x[0][0] == wide[i][m]) && (!str || x[1][0] == wide[i][m]), "%s, rounding modes %d and %d: _atoldbl of %s: %016llx, __STRINGTOLD %016llx", dll_name[d], x87, sse, num[i].text, (unsigned long long)x[0][0], (unsigned long long)x[1][0]);
+        CHECK((!ld || x[0][0] == wide[i][never]) && (!str || x[1][0] == wide[i][never]), "%s, rounding modes %d and %d: _atoldbl of %s: %016llx, __STRINGTOLD %016llx", dll_name[d], x87, sse, num[i].text, (unsigned long long)x[0][0], (unsigned long long)x[1][0]);
     }
     /* _gcvt, _ecvt and _fcvt never follow it, and a tie goes away from zero (the same rows) */
     static const struct { double v; int digits; const char *gcvt, *ecvt, *fcvt; int point_e, point_f; } tie[] = {
@@ -1046,9 +1048,9 @@ static void check_gcvt_and_streams(void)
             CHECK(size < 9 ? r == 34 && !b[0] && b[1] == 0x55 : !r && !memcmp(b, want, 10), "%s!_gcvt_s with room for %d, %s: %d, %02x %02x", dll_name[d], size, name[d][i], r, (BYTE)b[0], (BYTE)b[1]);
         }
         set(0, "C");
-        /* what closing up must find: the exponent, no zeros, no digits behind the point, no point at all */
-        static const struct { double v; int digits; const char *text; } form[] = { { 1e10, 5, "1e+10" }, { -1.25e-7, 6, "-1.25e-07" }, { 1.5e300, 4, "1.5e+300" }, { 1e100, 1, "1e+100" }, { 12345, 5, "12345" },
-            { 100, 3, "100" }, { -0.001, 3, "-0.001" }, { 0, 4, "0" }, { 1.0 / 3, 6, "0.333333" } };
+        /* what closing up must find: the exponent, no zeros, no digits behind the point, no point at all (sweep280 text.*._gcvt) */
+        static const struct { double v; int digits; const char *text; } form[] = { { 1e10, 5, "1.e+010" }, { -1.25e-7, 6, "-1.25e-007" }, { 1.5e300, 4, "1.5e+300" }, { 1e100, 1, "1e+100" }, { 12345, 5, "12345" },
+            { 100, 3, "100" }, { -0.001, 3, "-1.e-003" }, { 0, 4, "0." }, { 1.0 / 3, 6, "0.333333" } };
         for (int k = 0; k < 9; k++) {
             char g[40], g_s[40];
             CHECK(gcvt_(form[k].v, form[k].digits, g) == g && !gcvt_s_(g_s, sizeof g_s, form[k].v, form[k].digits) && !strcmp(g, form[k].text) && !strcmp(g_s, g), "%s!_gcvt(%g, %d) is %s, _gcvt_s's %s", dll_name[d], form[k].v, form[k].digits, g, g_s);

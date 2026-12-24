@@ -2091,9 +2091,10 @@ static CDECL int tt__get_stream_buffer_pointers(void *fp, char ***base, char ***
 /* ---- flushing */
 static CDECL int tt__fflush_nolock(void *fp);
 namespace {
-int flush_all(int mask)
+/* fflush(NULL) asks whether one failed; _flushall counts the streams whose flush did not (as the UCRT's common_flush_all) */
+int flush_all(int mask, int *failed = nullptr)
 {
-    int n = 0, end, uend;
+    int n = 0, bad = 0, end, uend;
     { FilesLock fl; end = stream_idx < max_streams ? stream_idx : max_streams; uend = ustream_idx < max_streams ? ustream_idx : max_streams; }
     /* without the files lock (a stream's slot is never freed): a fault in a buffer the program gave setvbuf is the
      * program's access violation, and could not be raised with it held (bug: the process ended) */
@@ -2101,7 +2102,7 @@ int flush_all(int mask)
         FILEm *f = get_file(k);
         if (!f || !(f->_flag & mask)) continue;
         FLock l(f);
-        if (f->_flag & mask) { tt__fflush_nolock(f); n++; }
+        if (f->_flag & mask) { if (tt__fflush_nolock(f)) bad = EOF_; else n++; }
     }
     if (FILEu *us = __atomic_load_n(&ufstreams, __ATOMIC_ACQUIRE)) {
         int umask = ((mask & IOREAD) ? UIOREAD : 0) | ((mask & IOWRT) ? UIOWRT : 0);
@@ -2109,21 +2110,23 @@ int flush_all(int mask)
             FILEu *u = &us[k];
             if (!(u->_flag & umask)) continue;
             FLock l(u);
-            if (u->_flag & umask) { tt__fflush_nolock(u); n++; }
+            if (u->_flag & umask) { if (tt__fflush_nolock(u)) bad = EOF_; else n++; }
         }
     }
+    if (failed) *failed = bad;
     return n;
 }
 }
+static int flush_null(void) { int bad; flush_all(IOWRT, &bad); return bad; }
 static CDECL int tt__fflush_nolock(void *fp)
 {
-    if (!fp) { flush_all(IOWRT); return 0; }
+    if (!fp) return flush_null();
     FView f(fp);
     int r = flush_buffer(f);
     if (!r && (f.flag() & f.fl_commit())) r = tt__commit(f.file()) ? EOF_ : 0;
     return r;
 }
-static CDECL int tt_fflush(void *f) { if (!f) { flush_all(IOWRT); return 0; } FLock l(f); return tt__fflush_nolock(f); }
+static CDECL int tt_fflush(void *f) { if (!f) return flush_null(); FLock l(f); return tt__fflush_nolock(f); }
 static CDECL int tt__flushall(void) { return flush_all(IOWRT | IOREAD); }
 void tt_crt_flush_all(void) { if (__atomic_load_n(&io_ready, __ATOMIC_ACQUIRE)) flush_all(IOWRT); }
 /* The flush when the process ends (tt_exit_process). It must not wait for a lock that is never released: a
@@ -2351,7 +2354,7 @@ static int fclose_nolock(void *fp, bool keep_reserved)
     int flag = f.flag();
     char *tmpname = f.tmpfname();
     f.tmpfname() = nullptr;
-    if (f.flag() & f.fl_wrt()) tt__fflush_nolock(fp);
+    int flushed = f.flag() & f.fl_wrt() ? flush_buffer(f) : 0;   /* no commit, as the UCRT (bug: a full disk that showed up here only was a success) */
     if (f.flag() & f.fl_mybuf()) free(f.base());
     f.flag() &= ~(f.fl_nbf() | f.fl_mybuf() | f.fl_userbuf());   /* before _close, which may call the invalid-parameter handler: one that jumps out leaves a stream that can be used (no buffer) and closed again */
     f.ptr() = f.base() = nullptr;   /* _bufsiz stays: the next stream in this slot reports it before buffering */
@@ -2359,7 +2362,7 @@ static int fclose_nolock(void *fp, bool keep_reserved)
     int r = tt__close(f.file());
     f.flag() = keep_reserved ? f.fl_nbf() : 0;
     free(tmpname);   /* tmpfile: _O_TEMPORARY deleted it with the handle */
-    return r == -1 || (flag & f.fl_err()) ? EOF_ : 0;
+    return r == -1 || flushed || (flag & f.fl_err()) ? EOF_ : 0;
 }
 static CDECL int tt__fclose_nolock(void *fp) { return fclose_nolock(fp, false); }
 static CDECL int tt_fclose(void *f)
@@ -2471,7 +2474,13 @@ static void *tmpfile_(bool ucrt)
     { KeepErrno k; n = gtp(260, dir); }
     if (!n || n >= 240) { errno = ENOENT_; return nullptr; }
     static unsigned counter;
-    FilesLock fl;
+    void *f;
+    {   /* the stream first, as wfsopen: no lock of the table while a file is made on a slow disk */
+        FilesLock fl;
+        f = alloc_fp(ucrt);
+    }
+    if (!f) { errno = EMFILE_; return nullptr; }
+    NewStream l(Locked{f});
     for (int tries = 0; tries < 1000; tries++) {
         char name[48];
         snprintf(name, sizeof name, "t%x.%x", (unsigned)getpid(), __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED));
@@ -2484,9 +2493,6 @@ static void *tmpfile_(bool ucrt)
         int r = tt_crt_wsopen(path, O_CREAT_ | O_EXCL_ | O_BINARY_ | O_RDWR_ | O_TEMPORARY_, SH_DENYNO_, S_IREAD_ | S_IWRITE_, &fd, 0);
         if (r == EEXIST_) continue;
         if (r) return nullptr;
-        void *f = alloc_fp(ucrt);
-        if (!f) { tt__close(fd); errno = EMFILE_; return nullptr; }
-        NewStream l(Locked{f});
         if (init_fp(f, fd, IORW) < 0) { tt__close(fd); return nullptr; }
         FView(f).tmpfname() = tt_w2u(path, -1);
         return f;

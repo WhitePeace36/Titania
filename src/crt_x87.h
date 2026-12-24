@@ -53,14 +53,25 @@ struct __attribute__((unused)) X87ReadRounding {
 #endif
         return sse;
     }
-    /* what the host's strtod did before the readers were recorded, for those that still are not: in a 64-bit program MXCSR's
-     * mode if that is not "nearest", else the x87 word's */
+    /* ucrtbase.dll's _atodbl: as recorded (sweep280) where _controlfp has set the mode; for other pairs of words, which are not
+     * recorded, what the host's strtod does: in a 64-bit program MXCSR's mode if that is not "nearest", else the x87 word's */
     static unsigned host()
     {
 #ifdef __x86_64__
         if (unsigned sse = (_mm_getcsr() & _MM_ROUND_MASK) >> 13) return sse;
 #endif
         return word();
+    }
+    /* msvcrt.dll's _atodbl, _atoldbl, __STRINGTOLD and ucrtbase.dll's _atoldbl: nearest where recorded (sweep280, set by _controlfp:
+     * MXCSR alone in a 64-bit program, both words alike in a 32-bit one), host()'s for every other pair of words */
+    static unsigned unmoved()
+    {
+        unsigned x87 = word();
+#ifdef __x86_64__
+        return x87 ? host() : 0;
+#else
+        return x87 == (_mm_getcsr() & _MM_ROUND_MASK) >> 13 ? 0 : x87;
+#endif
     }
     X87ReadRounding(unsigned mode)
     {
@@ -72,3 +83,12 @@ struct __attribute__((unused)) X87ReadRounding {
     }
     ~X87ReadRounding() { if (__builtin_expect(changed, 0)) __asm__ volatile("fldcw %0" : : "m"(cw) : "memory"); }
 };
+
+/* msvcrt.dll reads the first digits of a number only, 20 for sscanf's %f and 19 for everything else, ucrtbase.dll 768; those behind
+ * them are zeros (Win11 26100, sweep280 last_digit_that_counts.*). num: a decimal number as the host's strtod takes it */
+[[gnu::noinline, gnu::cold, maybe_unused]] static void crt_cut_digits(char *num, int keep)
+{
+    int seen = 0;
+    for (; *num && (*num | 0x20) != 'e' && (*num | 0x20) != 'x'; num++)
+        if (*num >= '0' && *num <= '9' && (seen || *num != '0') && ++seen > keep) *num = '0';
+}
