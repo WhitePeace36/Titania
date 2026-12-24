@@ -251,7 +251,14 @@ The registry tools are builtin programs the same way: `regedit.exe` (`C:\windows
 copy, import, export with Windows' output and exit codes, `/reg:32|64`), both through the advapi32 registry API;
 `src/regedit.cpp` reads and writes the .reg format (REGEDIT4 in ANSI, Version 5.00 in UTF-16LE). `cmd.exe`
 (`src/cmd_exe.cpp`) is the command processor for batch files and `cmd /c`; CreateProcess of a `.bat`/`.cmd` runs
-`cmd.exe /c "<command line>"`, and `ComSpec` names it. `attrib.exe` (`src/attrib_exe.cpp`) shows and changes
+`cmd.exe /c "<command line>"`, and `ComSpec` names it. Ctrl+C and Ctrl+Break end the running
+command, never `cmd.exe`: the prompt comes again, the rest of the line and the next line of a pipe or file run, and a batch file asks
+"Terminate batch job (Y/N)?" (y: exit code 255), also after a program that took the event itself or ended with `C000013A` for another
+reason; `set /p` goes on reading. The question goes to the standard output and the answer is the next line of the standard input,
+whatever they are; its end (NUL, a closed pipe) is a no. As recorded on Windows (sweep301 to 303, 452 to 457). The signal handler
+counts the event, the main thread takes it between two commands (`interrupted`, `tt_ctrl_settle`); the control handler's thread only
+wakes it.
+`attrib.exe` (`src/attrib_exe.cpp`) shows and changes
 file attributes (`+R/-R`, `+H`, `+S`, `+A`, `+O`, `+I`, wildcards, `/S`, `/D`) as Windows' attrib.
 `MsiPublishAssemblies`/`MsiUnpublishAssemblies` publish global Win32 side-by-side assemblies
 (`MsiAssembly` with Attributes 1 and no `File_Application`, identity from `MsiAssemblyName`): the
