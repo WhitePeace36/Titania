@@ -6,6 +6,9 @@
  *           the ended thread's stack). The same after ExitThread and SwitchToFiber in an APC, and after SetThreadContext.
  *  raw      (x64) a thread that waits by a "syscall" of its own is moved by SetThreadContext, waits again and ends (PTR2-2; bug: the
  *           wait it was taken out of stayed listed, the new one lay in its place and the end of the thread never came).
+ *           Not recorded: that such a wait ends at once. Windows probably goes on waiting and takes the new context when the system
+ *           call returns (PTR3-3; the question is on the list).
+ *           A thread moved on a fiber that an APC in such a wait has switched to: the wait goes on (PTR3-1; bug: it ended with 102h).
  *  packet   a thread is ended while it associates a wait completion packet with an object that is signalled: the packet can be
  *           cancelled and associated again (IOJ-12; bug: both calls never came back). A thread ended while its post wakes who
  *           waits for the port object: that one wakes up (bug: it slept on). The same for the last CloseHandle (PTR2-1).
@@ -225,6 +228,49 @@ static void test_raw(void)
     }
     CloseHandle(never);
 }
+
+/* two loops until spin_end is set, one like the other; the second says that it runs */
+void spin_here(void);
+void spin_there(void);
+volatile LONG spin_end, spinning, spin_moved;
+__asm__(".text\nspin_there:\n movl $1, spin_moved(%rip)\nspin_here:\n 1: pause\n cmpl $0, spin_end(%rip)\n je 1b\n ret\n");
+static HANDLE signal_it;
+static void WINAPI spinner(void *p) { (void)p; spinning = 1; spin_here(); SwitchToFiber(fiber_main); }
+static DWORD WINAPI raw_on_fiber(void *p)
+{
+    (void)p;
+    fiber_main = ConvertThreadToFiber(NULL);
+    fiber_other = CreateFiber(0, spinner, NULL);
+    again = raw_wait(signal_it, FALSE, NULL);
+    DeleteFiber(fiber_other);
+    return 0;
+}
+static void test_raw_apc(void)
+{
+    BOOL (WINAPI *apc2)(PAPCFUNC, HANDLE, ULONG_PTR, ULONG) = (void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "QueueUserAPC2");
+    CONTEXT __attribute__((aligned(16))) c;
+    signal_it = CreateEventA(NULL, FALSE, FALSE, NULL);
+    again = -1;
+    HANDLE t = CreateThread(NULL, 0, raw_on_fiber, NULL, 0, NULL);
+    until_waiting(t);
+    CHECK(apc2(apc_fiber, t, 0, 1 /* QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC */), "QueueUserAPC2: %lu", GetLastError());
+    DWORD end = GetTickCount() + SOON;
+    while (!spinning && (int)(end - GetTickCount()) > 0) Sleep(1);
+    CHECK(spinning, "the fiber does not run");
+    CHECK(SuspendThread(t) == 0, "SuspendThread: %lu", GetLastError());
+    memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
+    CHECK(GetThreadContext(t, &c), "GetThreadContext: %lu", GetLastError());
+    c.Rip = (ULONG_PTR)spin_there;
+    CHECK(SetThreadContext(t, &c), "SetThreadContext: %lu", GetLastError());
+    ResumeThread(t);
+    while (!spin_moved && (int)(end - GetTickCount()) > 0) Sleep(1);
+    CHECK(spin_moved, "the fiber is not at its new place");
+    spin_end = 1;
+    CHECK(WaitForSingleObject(t, 100) == WAIT_TIMEOUT, "the wait outside the fiber is over: %lx", (unsigned long)again);
+    SetEvent(signal_it);
+    CHECK(WaitForSingleObject(t, SOON) == WAIT_OBJECT_0 && again == 0, "the wait outside the fiber: %lx", (unsigned long)again);
+    CloseHandle(t); CloseHandle(signal_it);
+}
 #endif
 
 /* ---- packet */
@@ -375,7 +421,7 @@ int main(int argc, char **argv)
     port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
     if (!strcmp(part, "wait")) { test_terminated(); test_apc(); test_context(); }
 #ifdef _WIN64
-    else if (!strcmp(part, "raw")) test_raw();
+    else if (!strcmp(part, "raw")) { test_raw(); test_raw_apc(); }
 #endif
     else if (!strcmp(part, "packet")) test_packet();
     else if (!strcmp(part, "alpc")) test_alpc();

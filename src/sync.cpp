@@ -3754,7 +3754,7 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
             ? (qa >= slo && qa <= shi && qa < sp)
             : on_ntb
             ? (qa >= nlo && qa <= nhi && qa < sp)
-            : ((has_sys && qa >= slo && qa <= shi) || (has_ntb && qa >= nlo && qa < tt_ntb_stack_cur) ||
+            : ((has_sys && qa >= slo && qa < tt_sys_stack_cur) || (has_ntb && qa >= nlo && qa < tt_ntb_stack_cur) ||
                ((!lo || !hi || (qa >= lo && qa < hi)) && qa < sp));
         if (!drop) break;
 #else
