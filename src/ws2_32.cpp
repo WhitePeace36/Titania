@@ -18,6 +18,7 @@
 #include "nt_io.h"
 #include "iocp_post.h"
 #include "util/known_wait.h"
+#include "util/apc_hold.h"
 #include <unordered_map>
 bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 extern "C" { int tt_vm_program_prot(const void *addr); } /* kernel32_vm.cpp */
@@ -2293,12 +2294,11 @@ void tt_ws2::finish(sock_op *op, DWORD status, bool sync)
             tt_log("WSARecv(fd %d, ov %p) completed: status %#x, %u bytes\n", op->owner ? op->owner->u.file.fd : -1, (void *)op->ov, (unsigned)status, (unsigned)bytes);
     }
     if (op->cb && op->thread) {
+        tt_thread *t = op->thread->u.thread.t;
+        struct tt_apc *a = tt_apc_hold(t, apc_tramp, apc_args{ op->cb, routine_err(status, op->cb_ex), bytes, op->ov, op->cb_ex });
         tt_ov_store(op->ov, status, bytes);
         tt_ov_wake_if_needed(op->ov);
-        if (!__atomic_load_n(&op->thread->u.thread.t->finished, __ATOMIC_ACQUIRE)) {
-            apc_args *a = (apc_args *)malloc(sizeof *a);
-            if (a) { *a = { op->cb, routine_err(status, op->cb_ex), bytes, op->ov, op->cb_ex }; tt_queue_apc(op->thread->u.thread.t, apc_tramp, (ULONG_PTR)a, tt_apc_drop_free); }
-        }
+        tt_apc_let_go(t, a);
     } else if (op->busy_owner && op->ov && !tt_is_nt_req(op->ov)) {
         void *hevp = nullptr;
         tt_peek_ptr(&op->ov->hEvent, &hevp);
