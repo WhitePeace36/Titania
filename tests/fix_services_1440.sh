@@ -24,13 +24,21 @@ f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); os.kill(os.getpid(), 
     kill -KILL $H; wait $H 2>/dev/null
 }
 # catch <host>: a process stops the host (services, explorer) of the session that starts next as soon as its pid is known,
-# and lets it go on once the test has logged "go"
+# and lets it go on once the test has logged "go". Never while it holds a lock of the prefix: the test program would wait for that
+# (SVQ-2: "registry: cannot lock" after 30 s). Then the host goes on for 20 ms more
+stopped() { ! grep -L '^State:.[TZX]' /proc/"$1"/task/*/status 2>/dev/null | grep -q .; }
+no_locks() { for l in "$P"/*.reg.lock "$P/services/scm.lock"; do [ ! -e "$l" ] || flock -n "$l" true || return 1; done; }
 catch() {
     was=$(cat "$P/services/$1.pid" 2>/dev/null)
     ( i=0; until n=$(cat "$P/services/$1.pid" 2>/dev/null) && [ -n "$n" ] && [ "$n" != "$was" ]; do [ $i -gt 4000 ] && exit; sleep 0.005; i=$((i+1)); done
-      kill -STOP "${n%% *}"; echo caught >> "$D/caught.log"
+      n=${n%% *}
+      while kill -STOP "$n"; do
+          until stopped "$n"; do sleep 0.001; done
+          if no_locks; then echo caught >> "$D/caught.log"; break; fi
+          kill -CONT "$n"; sleep 0.02
+      done
       i=0; until [ -e "$D/go.log" ] || [ $i -gt 400 ]; do sleep 0.05; i=$((i+1)); done
-      kill -CONT "${n%% *}" ) &
+      kill -CONT "$n" ) &
 }
 # no_dxvk <part>: in a session with PROTON_NO_D3D11=1. What a service or a task starts in it has the services' environment,
 # without that: it must not put DXVK back (a 64-bit program's directory, a 32-bit one's)
