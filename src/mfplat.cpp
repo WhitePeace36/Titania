@@ -603,12 +603,25 @@ public:
 ULONG WINAPI Sample::Release()
 {
     if (!tracked_) return Attributes::Release();
-    pthread_mutex_lock(&lock_);
-    if (!tracked_result_) { pthread_mutex_unlock(&lock_); return Attributes::Release(); }
-    ULONG n = Attributes::Release();   /* the result still holds a reference: the sample outlives this */
     IMFAsyncResult_ *r = nullptr;
-    if (n == tracked_refs_) { r = tracked_result_; tracked_result_ = nullptr; tracked_refs_ = 0; }
-    pthread_mutex_unlock(&lock_);
+    ULONG n;
+    {
+        tt::ScopedLock l(lock_);
+        if (tracked_result_) {
+            n = Attributes::Release();   /* the result still holds a reference: the sample outlives this */
+            if (n == tracked_refs_) { r = tracked_result_; tracked_result_ = nullptr; tracked_refs_ = 0; }
+        } else if (Attributes::AddRef() == 2) {
+            /* Sole remaining reference: restore to 1 and delete off-lock */
+            Attributes::Release();
+            n = 0;
+        } else {
+            /* refs_ >= 2 and every Release on a tracked sample takes lock_, so dropping
+             * the probe ref and this ref cannot reach 0 while lock_ is held. */
+            Attributes::Release();
+            n = Attributes::Release();
+        }
+    }
+    if (!n && !r) return Attributes::Release();
     if (r) tt_rtwq_invoke_callback_take(r);   /* the work item owns the result (and so the sample) */
     return n;
 }

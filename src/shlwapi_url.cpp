@@ -989,8 +989,9 @@ static WINAPI HRESULT tt_UrlCanonicalizeA(const char *url, char *out, DWORD *len
     if (*len > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (!*url) { *out = 0; *len = 0; return S_OK; }
     wstr r;
-    canonicalize(bytes_to_w(url).c_str(), flags, r);
-    return copy_out(w_to_bytes(r), out, len);
+    const bool dbcs = tt_acp_dbcs();
+    canonicalize((dbcs ? to_w(url) : bytes_to_w(url)).c_str(), flags, r);
+    return copy_out(dbcs ? to_a(r.c_str()) : w_to_bytes(r), out, len);
 }
 
 /* UrlCombine: out may be NULL to ask for the size (E_POINTER) */
@@ -1018,10 +1019,16 @@ static WINAPI HRESULT tt_UrlCombineA(const char *base, const char *rel, char *ou
     if (!base || !rel || !len) return E_INVALIDARG;
     if (out && *len > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     wstr pre, r;
-    combine(bytes_to_w(base).c_str(), bytes_to_w(rel).c_str(), flags, pre);
-    HRESULT hr = combine_out(pre, flags, r, len, out != nullptr);
-    if (hr == S_OK) { std::string a = w_to_bytes(r); put(out, a.c_str(), a.size(), a.size() + 1); }
-    return hr;
+    const bool dbcs = tt_acp_dbcs();
+    combine((dbcs ? to_w(base) : bytes_to_w(base)).c_str(),
+            (dbcs ? to_w(rel) : bytes_to_w(rel)).c_str(), flags, pre);
+    canonicalize(pre.c_str(), flags & ~F_FILE_USE_PATHURL, r);
+    std::string a = dbcs ? to_a(r.c_str()) : w_to_bytes(r);
+    DWORD cap = out ? *len : 0;
+    if (a.size() >= cap) { *len = (DWORD)a.size() + 1; return E_POINTER; }
+    *len = (DWORD)a.size();
+    put(out, a.c_str(), a.size(), a.size() + 1);
+    return S_OK;
 }
 
 /* HashData / UrlHash: the buffers are not checked beyond NULL */

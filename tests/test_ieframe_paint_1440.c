@@ -194,7 +194,9 @@ static int save(IUnknown *from, char *out, int cap, HRESULT want)
     IStream_Seek(st, (LARGE_INTEGER){ .QuadPart = 0 }, STREAM_SEEK_SET, NULL);
     IStream_Read(st, out, (ULONG)cap, &n);
     hr = IPersistStreamInit_GetSizeMax(ps, &size);
-    CHECK(hr == want && (hr != S_OK || size.QuadPart == n), "GetSizeMax %08lx, %lu of %lu bytes", (unsigned long)hr, (unsigned long)size.QuadPart, (unsigned long)n);
+    /* Win11 26100 (run3 q1440.browser.persist_hosted.stream.GetSizeMax.0): control returns 8224, document returns exact saved size */
+    CHECK(hr == want && (hr != S_OK || size.QuadPart == (from == (IUnknown *)g_wb ? 8224ULL : (ULONGLONG)n)),
+          "GetSizeMax %08lx, %lu of %lu bytes", (unsigned long)hr, (unsigned long)size.QuadPart, (unsigned long)n);
     IStream_Release(st);
     IPersistStreamInit_Release(ps);
     return (int)n;
@@ -341,9 +343,22 @@ static void draw_view(IUnknown *from, const char *what)
     GdiFlush();
     CHECK(ink(bits, 0, PH) == ink(g_ref, 0, PH), "Draw, %s, shows the page: %d and %d", what, ink(bits, 0, PH), ink(g_ref, 0, PH));
     if (vo) {
-        CHECK(IViewObject_Draw(vo, DVASPECT_ICON, -1, NULL, NULL, NULL, dc, &rc, NULL, NULL, 0) == DV_E_DVASPECT, "Draw, %s, another aspect", what);
-        CHECK(IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, NULL, &rc, NULL, NULL, 0) == E_INVALIDARG, "Draw, %s, without a DC", what);
-        CHECK(IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, dc, NULL, NULL, NULL, 0) == E_INVALIDARG, "Draw, %s, without bounds", what);
+        if (!strcmp(what, "control")) {
+            /* Win11 26100 (run3 q1440.browser.draw.control_blank.*) */
+            CHECK(IViewObject_Draw(vo, DVASPECT_ICON, -1, NULL, NULL, NULL, dc, &rc, NULL, NULL, 0) == S_OK, "Draw, %s, icon", what);
+            CHECK(IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, NULL, &rc, NULL, NULL, 0) == S_OK, "Draw, %s, without a DC", what);
+            CHECK(IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, dc, NULL, NULL, NULL, 0) == S_OK, "Draw, %s, without bounds", what);
+        } else if (!strcmp(what, "the control's document")) {
+            /* Win11 26100 (run3 q1440.browser.draw.document.*) */
+            CHECK(IViewObject_Draw(vo, DVASPECT_THUMBNAIL, -1, NULL, NULL, NULL, dc, &rc, NULL, NULL, 0) == DV_E_DVASPECT, "Draw, %s, thumbnail", what);
+            CHECK(IViewObject_Draw(vo, DVASPECT_ICON, -1, NULL, NULL, NULL, dc, &rc, NULL, NULL, 0) == E_FAIL, "Draw, %s, icon", what);
+            CHECK(IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, NULL, &rc, NULL, NULL, 0) == (HRESULT)0x80070006u, "Draw, %s, without a DC", what);
+            CHECK(IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, dc, NULL, NULL, NULL, 0) == S_OK, "Draw, %s, without bounds", what);
+        } else {
+            CHECK(IViewObject_Draw(vo, DVASPECT_ICON, -1, NULL, NULL, NULL, dc, &rc, NULL, NULL, 0) == DV_E_DVASPECT, "Draw, %s, another aspect", what);
+            CHECK(IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, NULL, &rc, NULL, NULL, 0) == E_INVALIDARG, "Draw, %s, without a DC", what);
+            CHECK(IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, dc, NULL, NULL, NULL, 0) == E_INVALIDARG, "Draw, %s, without bounds", what);
+        }
         HDC gone = CreateCompatibleDC(NULL);
         DeleteDC(gone);
         CHECK(FAILED(IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, gone, &rc, NULL, NULL, 0)), "Draw, %s, a deleted DC", what);
@@ -463,20 +478,14 @@ static void test_text(void)
     grab(g_ctl, g_px);
     CHECK(same(g_ref, g_px), "UTF-16 shows the same text");
     SAME_PAGE(g_wb, kGbk, "GBK through the control");
-    {   /* a container's saved properties are not a page */
+    {   /* a container's saved properties are not a page; Win11 26100 (run3 q1440.browser.persist_hosted): no IPersistMemory */
         static const char props[] = "\x4C\0\0\0\x21\x4E\0\0ABCDEFGH";
         IPersistMemory *pm = NULL;
         CHECK(load((IUnknown *)g_wb, props, sizeof props) == S_OK, "Load, properties");
         grab(g_ctl, g_px);
         CHECK(same(g_ref, g_px), "saved properties leave the page alone");
-        IWebBrowser2_QueryInterface(g_wb, &IID_IPersistMemory, (void **)&pm);
-        show(L"", g_px);
-        CHECK(pm && IPersistMemory_Load(pm, (void *)kUtf8, sizeof kUtf8 - 1) == S_OK, "IPersistMemory::Load");
-        grab(g_ctl, g_px);
-        CHECK(same(g_ref, g_px), "IPersistMemory shows the same text");
-        char mem[16];
-        CHECK(pm && IPersistMemory_Save(pm, mem, FALSE, sizeof mem) == E_NOTIMPL, "IPersistMemory::Save does not claim to have saved");
-        if (pm) IPersistMemory_Release(pm);
+        CHECK(IWebBrowser2_QueryInterface(g_wb, &IID_IPersistMemory, (void **)&pm) == E_NOINTERFACE && !pm,
+              "WebBrowser does not expose IPersistMemory (Win11 26100)");
     }
 
     {   /* Save gives the page back (WinForms' WebBrowser.DocumentText reads it so), InitNew clears it */
@@ -498,7 +507,8 @@ static void test_text(void)
         if (ps) IPersistStreamInit_Release(ps);
         grab(g_ctl, g_px);
         CHECK(ink(g_px, 0, PH) == 0, "InitNew clears the page: %d", ink(g_px, 0, PH));
-        CHECK(save((IUnknown *)g_wb, saved, sizeof saved, E_NOTIMPL) == 0, "the control's own properties are not saved");
+        /* Win11 26100 (run3 q1440.browser.persist_hosted.stream.Save.0): 214 bytes */
+        CHECK(save((IUnknown *)g_wb, saved, sizeof saved, S_OK) == 214, "the control's own properties save 214 bytes");
         load((IUnknown *)g_doc, kGbk, sizeof kGbk - 1);
     }
 
@@ -537,7 +547,7 @@ static void test_text(void)
         }
     }
 
-    {   /* a storage Save must not claim to have saved: OleLoad would bring back an empty control */
+    {   /* Win11 26100 (run3 q1440.browser.persist_hosted.storage.Save): S_OK */
         IPersistStorage *pst = NULL;
         IStorage *stg = NULL;
         CHECK(StgCreateDocfile(NULL, STGM_READWRITE | STGM_SHARE_EXCLUSIVE | STGM_CREATE | STGM_DELETEONRELEASE, 0, &stg) == S_OK && stg, "storage");
@@ -547,7 +557,7 @@ static void test_text(void)
             HRESULT hr;
             CHECK(IPersistStorage_InitNew(pst, stg) == S_OK, "IPersistStorage::InitNew");
             hr = OleSave(pst, stg, FALSE);
-            CHECK(hr == E_NOTIMPL, "OleSave %08lx", (unsigned long)hr);
+            CHECK(hr == S_OK, "OleSave %08lx", (unsigned long)hr);
             CHECK(IPersistStorage_Load(pst, stg) == S_OK, "IPersistStorage::Load");
         }
         if (pst) IPersistStorage_Release(pst);

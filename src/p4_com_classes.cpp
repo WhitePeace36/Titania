@@ -1449,6 +1449,159 @@ static std::u16string gameux_build_stats_path(const std::u16string &gdf_path)
     return p;
 }
 
+static std::string gameux_xml_escape(const std::u16string &s)
+{
+    std::string u8 = tt_u16_to_utf8(s);
+    std::string out;
+    out.reserve(u8.size() + 16);
+    for (char c : u8) {
+        switch (c) {
+        case '&':  out += "&amp;"; break;
+        case '<':  out += "&lt;"; break;
+        case '>':  out += "&gt;"; break;
+        case '"':  out += "&quot;"; break;
+        case '\'': out += "&apos;"; break;
+        default:   out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
+static std::u16string gameux_xml_unescape(const std::string &s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '&') {
+            size_t semi = s.find(';', i + 1);
+            if (semi != std::string::npos && semi - i <= 10) {
+                std::string ent = s.substr(i + 1, semi - i - 1);
+                if (ent == "amp")       { out.push_back('&');  i = semi; continue; }
+                if (ent == "lt")        { out.push_back('<');  i = semi; continue; }
+                if (ent == "gt")        { out.push_back('>');  i = semi; continue; }
+                if (ent == "quot")      { out.push_back('"');  i = semi; continue; }
+                if (ent == "apos")      { out.push_back('\''); i = semi; continue; }
+            }
+        }
+        out.push_back(s[i]);
+    }
+    return tt_utf8_to_u16(out);
+}
+
+static std::string gameux_serialize_stats(const GameStatsData &d)
+{
+    std::string xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n";
+    xml += "<GameStatistics lastPlayed=\"" + std::to_string(d.last_played) + "\">\r\n";
+    for (WORD c = 0; c < 10; c++) {
+        bool any = !d.categories[c].title.empty();
+        for (WORD s = 0; s < 10 && !any; s++)
+            if (!d.categories[c].stats[s].name.empty()) any = true;
+        if (!any) continue;
+        xml += "  <Category index=\"" + std::to_string(c) + "\" title=\"" + gameux_xml_escape(d.categories[c].title) + "\">\r\n";
+        for (WORD s = 0; s < 10; s++) {
+            if (d.categories[c].stats[s].name.empty()) continue;
+            xml += "    <Statistic index=\"" + std::to_string(s) + "\" name=\"" +
+                   gameux_xml_escape(d.categories[c].stats[s].name) + "\" value=\"" +
+                   gameux_xml_escape(d.categories[c].stats[s].value) + "\" />\r\n";
+        }
+        xml += "  </Category>\r\n";
+    }
+    xml += "</GameStatistics>\r\n";
+    return xml;
+}
+
+static bool gameux_xml_attr(const std::string &tag, const char *attr, std::string &val)
+{
+    std::string pat = std::string(" ") + attr + "=\"";
+    size_t p = tag.find(pat);
+    if (p == std::string::npos) return false;
+    p += pat.size();
+    size_t q = tag.find('"', p);
+    if (q == std::string::npos) return false;
+    val = tag.substr(p, q - p);
+    return true;
+}
+
+static bool gameux_load_stats_file(const std::u16string &sfile, GameStatsData &out)
+{
+    if (sfile.empty()) return false;
+    using fn_cf = HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    using fn_rf = BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *);
+    using fn_ch = BOOL (WINAPI *)(HANDLE);
+    auto pCf = lookup_fn<fn_cf>("kernel32", "CreateFileW");
+    auto pRf = lookup_fn<fn_rf>("kernel32", "ReadFile");
+    auto pCh = lookup_fn<fn_ch>("kernel32", "CloseHandle");
+    if (!pCf || !pRf || !pCh) return false;
+    HANDLE h = pCf((const WCHAR *)sfile.c_str(), 0x80000000u /* GENERIC_READ */,
+                   3 /* FILE_SHARE_READ|WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0x80, nullptr);
+    if (!h || h == (HANDLE)(LONG_PTR)-1) return false;
+    std::string raw;
+    char buf[4096];
+    DWORD got = 0;
+    while (raw.size() < (256u << 10) && pRf(h, buf, sizeof buf, &got, nullptr) && got > 0)
+        raw.append(buf, got);
+    pCh(h);
+    std::string text;
+    if (raw.size() >= 2 && ((uint8_t)raw[0] == 0xFF && (uint8_t)raw[1] == 0xFE)) {
+        std::u16string u16;
+        u16.reserve((raw.size() - 2) / 2);
+        for (size_t i = 2; i + 1 < raw.size(); i += 2)
+            u16.push_back((char16_t)((uint8_t)raw[i] | ((uint8_t)raw[i + 1] << 8)));
+        text = tt_u16_to_utf8(u16);
+    } else {
+        text = std::move(raw);
+    }
+    int cur_cat = -1;
+    for (size_t pos = 0; pos < text.size(); ) {
+        size_t lt = text.find('<', pos);
+        if (lt == std::string::npos) break;
+        size_t gt = text.find('>', lt + 1);
+        if (gt == std::string::npos) break;
+        std::string tag = text.substr(lt + 1, gt - lt - 1);
+        pos = gt + 1;
+        std::string v;
+        if (!tag.compare(0, 14, "GameStatistics")) {
+            if (gameux_xml_attr(tag, "lastPlayed", v)) {
+                unsigned long lp = strtoul(v.c_str(), nullptr, 10);
+                if (lp < 10) out.last_played = (UINT)lp;
+            }
+        } else if (!tag.compare(0, 8, "Category")) {
+            cur_cat = -1;
+            if (gameux_xml_attr(tag, "index", v)) {
+                unsigned long ci = strtoul(v.c_str(), nullptr, 10);
+                if (ci < 10) {
+                    cur_cat = (int)ci;
+                    if (gameux_xml_attr(tag, "title", v) || gameux_xml_attr(tag, "name", v)) {
+                        std::u16string t = gameux_xml_unescape(v);
+                        if (t.size() > 60) t.resize(60);
+                        out.categories[ci].title = std::move(t);
+                    }
+                }
+            }
+        } else if (!tag.compare(0, 9, "/Category")) {
+            cur_cat = -1;
+        } else if (!tag.compare(0, 9, "Statistic") && cur_cat >= 0 && cur_cat < 10) {
+            if (gameux_xml_attr(tag, "index", v)) {
+                unsigned long si = strtoul(v.c_str(), nullptr, 10);
+                if (si < 10) {
+                    std::string nm, vl;
+                    if (gameux_xml_attr(tag, "name", nm)) {
+                        std::u16string un = gameux_xml_unescape(nm);
+                        if (un.size() > 30) un.resize(30);
+                        out.categories[cur_cat].stats[si].name = std::move(un);
+                    }
+                    if (gameux_xml_attr(tag, "value", vl)) {
+                        std::u16string uv = gameux_xml_unescape(vl);
+                        if (uv.size() > 30) uv.resize(30);
+                        out.categories[cur_cat].stats[si].value = std::move(uv);
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 static void gameux_ensure_dirs(const std::u16string &file_path)
 {
     using fn_mkdir = BOOL (WINAPI *)(const WCHAR *, void *);
@@ -1727,23 +1880,22 @@ public:
     }
     HRESULT WINAPI Save(BOOL) override
     {
+        GameStatsData snap;
         std::u16string sfile;
         pthread_mutex_lock(&g_gameux_mu);
-        *saved_ = local_;
+        snap = local_;
         sfile = saved_->stats_file;
         pthread_mutex_unlock(&g_gameux_mu);
         if (!sfile.empty()) {
             gameux_ensure_dirs(sfile);
-            using fn_cf = HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-            using fn_ch = BOOL (WINAPI *)(HANDLE);
-            auto pCf = lookup_fn<fn_cf>("kernel32", "CreateFileW");
-            auto pCh = lookup_fn<fn_ch>("kernel32", "CloseHandle");
-            if (pCf && pCh) {
-                HANDLE h = pCf((const WCHAR *)sfile.c_str(), 0x40000000u /* GENERIC_WRITE */,
-                               3 /* FILE_SHARE_READ|WRITE */, nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
-                if (h && h != (HANDLE)(LONG_PTR)-1) pCh(h);
-            }
+            std::string xml = gameux_serialize_stats(snap);
+            DWORD err = tt_save_file((const WCHAR *)sfile.c_str(), xml.data(), xml.size(), 3, false);
+            if (err) return (HRESULT)(0x80070000u | (err & 0xFFFFu));
         }
+        pthread_mutex_lock(&g_gameux_mu);
+        snap.stats_file = saved_->stats_file;
+        *saved_ = std::move(snap);
+        pthread_mutex_unlock(&g_gameux_mu);
         return S_OK;
     }
     HRESULT WINAPI SetLastPlayedCategory(UINT categoryIndex) override
@@ -1789,31 +1941,27 @@ public:
 
         std::shared_ptr<GameStatsData> found;
         DWORD result = GAMESTATS_OPEN_OPENED_;
-        bool need_create = false;
         pthread_mutex_lock(&g_gameux_mu);
         for (const auto &s : g_game_stats_store) {
             if (ascii_ieq(s->gdf_path, gdf)) { found = s; break; }
         }
-        if (!found) {
-            if (openType == GAMESTATS_OPEN_OPENONLY_) {
-                pthread_mutex_unlock(&g_gameux_mu);
-                return (HRESULT)0x80070002; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
-            }
-            need_create = true;
-        }
         pthread_mutex_unlock(&g_gameux_mu);
-        if (need_create) {
+        if (!found) {
             std::u16string sfile = gameux_build_stats_path(gdf);
+            auto loaded = std::make_shared<GameStatsData>();
+            loaded->gdf_path = gdf;
+            loaded->stats_file = sfile;
+            bool on_disk = gameux_load_stats_file(sfile, *loaded);
+            if (!on_disk && openType == GAMESTATS_OPEN_OPENONLY_)
+                return (HRESULT)0x80070002; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
             pthread_mutex_lock(&g_gameux_mu);
             for (const auto &s : g_game_stats_store) {
                 if (ascii_ieq(s->gdf_path, gdf)) { found = s; break; }
             }
             if (!found) {
-                found = std::make_shared<GameStatsData>();
-                found->gdf_path = gdf;
-                found->stats_file = std::move(sfile);
+                found = std::move(loaded);
                 g_game_stats_store.push_back(found);
-                result = GAMESTATS_OPEN_CREATED_;
+                result = on_disk ? GAMESTATS_OPEN_OPENED_ : GAMESTATS_OPEN_CREATED_;
             }
             pthread_mutex_unlock(&g_gameux_mu);
         }
@@ -1835,6 +1983,7 @@ public:
             if (ascii_ieq((*it)->gdf_path, gdf)) { sfile = (*it)->stats_file; g_game_stats_store.erase(it); break; }
         }
         pthread_mutex_unlock(&g_gameux_mu);
+        if (sfile.empty()) sfile = gameux_build_stats_path(gdf);
         if (!sfile.empty()) {
             using fn_del = BOOL (WINAPI *)(const WCHAR *);
             if (auto pDel = lookup_fn<fn_del>("kernel32", "DeleteFileW"))

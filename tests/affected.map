@@ -11882,3 +11882,11 @@ src/winusb.cpp                    ^test_proton_crypto_1440 ovl4\b
 src/iocp.cpp                      ^test_proton_crypto_1440 ovl4\b
 tests/test_proton_crypto_1440.c   ^test_proton_crypto_1440\b
 tests/proton_crypto_hooks.c       ^test_proton_crypto_1440 (h7s8|ovl4)\b
+# test_launcher_web_mf_1440: MFPLAT-TRACK-1, W1/W11-19, SCX-1/SCY-2/LEAK-2, TDA-2/STL-5, PSTR-1
+src/mfplat.cpp                    ^test_launcher_web_mf_1440 mfplat\b
+src/ieframe_webbrowser.cpp        ^test_launcher_web_mf_1440 web\b
+src/mshtml_dom.cpp                ^test_launcher_web_mf_1440 mshtml\b
+src/mshtml_events.cpp             ^test_launcher_web_mf_1440 mshtml\b
+src/p4_com_classes.cpp            ^test_launcher_web_mf_1440 stats\b
+src/shlwapi_url.cpp               ^test_launcher_web_mf_1440 cp932\b
+tests/test_launcher_web_mf_1440.c ^test_launcher_web_mf_1440\b
