@@ -4862,6 +4862,7 @@ run "test_conf_b_1440 stack (a stack with one page left below its committed part
 run "test_page_race_1440 open (a page that VirtualProtect closed and opened again, touched by 2 and 4 threads at once: no exception for any of them, 100 times at the same address)" "TEST_PAGE_RACE_1440 open OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_page_race_1440.exe open
 run "test_page_race_1440 closed (a page that stays closed: exactly one access violation for each thread, with the right address and kind, also next to a busy VirtualAlloc)" "TEST_PAGE_RACE_1440 closed OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_page_race_1440.exe closed
 run "test_page_race_1440 guard (a guard page of memory and heap: one STATUS_GUARD_PAGE_VIOLATION for all threads together; copy-on-write pages and SEC_RESERVE views: none)" "TEST_PAGE_RACE_1440 guard OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_page_race_1440.exe guard
+run "test_page_race_1440 calls (ReadProcessMemory, WriteProcessMemory, NtWriteVirtualMemory and send of 2 and 4 threads with a page just opened again)" "TEST_PAGE_RACE_1440 calls OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_page_race_1440.exe calls
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

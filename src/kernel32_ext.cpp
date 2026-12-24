@@ -3117,7 +3117,7 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
         extern bool tt_vm_cow_materialize(void *addr, size_t len);        /* kernel32_vm.cpp */
         size_t off = got > 0 ? (size_t)got : 0;
         size_t rem = n - off;
-        bool retry = false;
+        bool retry = got >= 0 || saved_errno == EFAULT;   /* also when nothing is left to do here: another thread was faster */
         if (self) {
             if (tt_lazy_export_dir((const char *)addr + off, rem)) retry = true;
             if (tt_vm_ws_materialize((const char *)addr + off, rem)) retry = true;
@@ -3291,7 +3291,8 @@ static bool buf_readable(const void *buf, size_t w, size_t n)
     for (uintptr_t p = (uintptr_t)buf + w, end = (uintptr_t)buf + n; p < end && p >= (uintptr_t)buf; ) {
         char one; struct iovec l = { &one, 1 }, r = { (void *)p, 1 };
         if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 1) {
-            if (!tt_vm_ws_materialize((void *)p, 1) || process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 1) return false;
+            tt_vm_ws_materialize((void *)p, 1);   /* (or another thread did) */
+            if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 1) return false;
         }
         if (p > ~(uintptr_t)0 - 0xFFF) break;
         p = (p | 0xFFF) + 1;
@@ -3315,13 +3316,12 @@ static DWORD vm_write(void *addr, const void *buf, SIZE_T n, SIZE_T *done)
         } else {
             extern bool tt_vm_ws_materialize(const void *addr, size_t len);    /* kernel32_vm.cpp */
             extern bool tt_vm_cow_materialize(void *addr, size_t len);         /* kernel32_vm.cpp */
-            bool mat = tt_vm_ws_materialize((char *)addr + w, n - (size_t)w);
-            if (tt_vm_cow_materialize((char *)addr + w, n - (size_t)w)) mat = true;
-            if (mat) {
-                struct iovec l2 = { (char *)buf + w, n - (size_t)w }, r2 = { (char *)addr + w, n - (size_t)w };
-                ssize_t w2 = process_vm_writev(getpid(), &l2, 1, &r2, 1, 0);
-                if (w2 > 0) w += w2;
-            }
+            tt_vm_ws_materialize((char *)addr + w, n - (size_t)w);
+            tt_vm_cow_materialize((char *)addr + w, n - (size_t)w);
+            /* also when both found nothing to do: another thread was faster */
+            struct iovec l2 = { (char *)buf + w, n - (size_t)w }, r2 = { (char *)addr + w, n - (size_t)w };
+            ssize_t w2 = process_vm_writev(getpid(), &l2, 1, &r2, 1, 0);
+            if (w2 > 0) w += w2;
         }
     }
     if (done) *done = (SIZE_T)w;
