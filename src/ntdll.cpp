@@ -232,6 +232,7 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
                 n = n.substr(10);   /* keep the leading '\' so the loop resolves the NT-root target */
                 continue;
             }
+            if ((n[0] | 0x20) == u'g' && istarts(n, "Global\\")) { n = u"\\GLOBAL??" + n.substr(6); continue; }   /* a link to \GLOBAL?? */
             resolved = true;
             break;
         }
