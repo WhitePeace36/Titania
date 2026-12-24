@@ -2297,7 +2297,7 @@ bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase)
     if (!w) return false;
     if (erase && (__atomic_load_n(&w->erase_pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&w->needs_ncpaint, __ATOMIC_ACQUIRE))) {
         /* a frame that is still to be drawn is drawn here, also when the client area is valid (Win11 26100: own test wave_1416:531) */
-        if (__atomic_load_n(&w->needs_ncpaint, __ATOMIC_ACQUIRE) && shown_on_screen(w)) set_paint_flags(w, false, true, false);
+        if (__atomic_load_n(&w->needs_ncpaint, __ATOMIC_ACQUIRE) && !__atomic_load_n(&w->needs_paint, __ATOMIC_ACQUIRE) && shown_on_screen(w)) set_paint_flags(w, false, true, false);
         update_now(w, RDW_ERASENOW_ | RDW_NOCHILDREN_);
     }
     pthread_mutex_lock(&upd_lock);
