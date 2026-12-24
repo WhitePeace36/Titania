@@ -13,3 +13,12 @@ static inline bool tt_byte_lock(int fd, off_t at, short type)
     do r = fcntl(fd, F_OFD_SETLK, &f); while (r < 0 && errno == EINTR);
     return r == 0;
 }
+/* does another open file hold it, shared or not? */
+static inline bool tt_byte_held(int fd, off_t at)
+{
+    struct flock f = {};
+    f.l_type = F_WRLCK; f.l_whence = SEEK_SET; f.l_start = at; f.l_len = 1;
+    int r;
+    do r = fcntl(fd, F_OFD_GETLK, &f); while (r < 0 && errno == EINTR);
+    return r == 0 && f.l_type != F_UNLCK;
+}

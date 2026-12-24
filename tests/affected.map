@@ -8896,6 +8896,8 @@ tests/test_pipes_1440.c        ^(test_pipes_1440|pipes_wakes)
 src/pipe.cpp                   ^test_ports_1440_(closed|apc)\b
 src/util/apc_hold.h           ^test_ports_1440_(apc|spin)\b
 src/iocp.cpp                   ^test_ports_1440
+src/spawn.cpp                  ^test_ports_1440_shared\b
+src/util/byte_lock.h           ^test_ports_1440_shared\b
 src/sync.cpp                   ^test_ports_1440_(apc|spin)\b
 src/iocp_post.h                ^test_ports_1440_order\b
 src/nt_io.cpp                  ^test_ports_1440_(order|apc|spin)\b

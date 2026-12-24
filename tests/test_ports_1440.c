@@ -10,6 +10,8 @@
  *  spin     apc without the hook: 300 receives, the status is looked at all the time
  *  closed   an overlapped WriteFile that waits when its own handle is closed goes on: the other end reads the data (bug: it
  *           ended with C000014B, the data was lost). Win11 26100: q1440.broken.write.*.overlapped.own_handle_closed.
+ *  shared   a port that another process inherited or got by DuplicateHandle is one port: what is posted arrives, both ways (bug: a
+ *           separate, empty one there). Win11 26100: q1440.procs.port.inherited, q1440.procs.port.duplicated.
  */
 #include <winsock2.h>
 #include <windows.h>
@@ -389,14 +391,92 @@ static void test_closed(void)
     }
 }
 
+/* ---- shared ---- */
+struct both { DWORD port; volatile LONG go; };
+static char self[MAX_PATH], other[MAX_PATH];
+static BOOL take(HANDLE port, DWORD ms, DWORD *n, ULONG_PTR *key, OVERLAPPED **ov) { *n = 0; *key = 0; *ov = NULL; return GetQueuedCompletionStatus(port, n, key, ov, ms); }
+static int in_child(HANDLE map, HANDLE ready, HANDLE go)
+{
+    struct both *b = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof *b);
+    DWORD n; ULONG_PTR key; OVERLAPPED *ov;
+    SetEvent(ready);
+    if (WaitForSingleObject(go, SOON)) return 10;
+    HANDLE port = (HANDLE)(UINT_PTR)b->port;
+    if (!PostQueuedCompletionStatus(port, 77, 1440, (OVERLAPPED *)(UINT_PTR)0x12340)) return 11;
+    if (!take(port, SOON, &n, &key, &ov) || n != 78 || key != 99 || ov != (OVERLAPPED *)(UINT_PTR)0x56780) return 12;   /* (posted while this one waits) */
+    OVERLAPPED_ENTRY e[64]; ULONG k = 0;
+    if (!PostQueuedCompletionStatus(port, 0, 100, NULL)) return 13;
+    if (WaitForSingleObject(ready, SOON)) return 14;   /* 300 are there now: the first 64 for this process */
+    if (!GetQueuedCompletionStatusEx(port, e, 64, &k, 0, FALSE) || k != 64) return 15;
+    for (ULONG i = 0; i < k; i++) if (e[i].lpCompletionKey != 1000 + i || e[i].dwNumberOfBytesTransferred != i) return 16;
+    return 0x77;   /* (the port of the other process lives on) */
+}
+struct waits { HANDLE port; BOOL ok; DWORD n; ULONG_PTR key; OVERLAPPED *ov; };
+static DWORD WINAPI waits_before(void *p) { struct waits *w = p; w->ok = take(w->port, SOON, &w->n, &w->key, &w->ov); return 0; }
+static void one_port(const char *t, const char *exe, BOOL inherit)
+{
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE map = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, 4096, NULL), ready = CreateEventA(&sa, FALSE, FALSE, NULL), go = CreateEventA(&sa, TRUE, FALSE, NULL);
+    struct both *b = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof *b);
+    struct waits w = { CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0) };
+    HANDLE port = w.port, th = CreateThread(NULL, 0, waits_before, &w, 0, NULL), dup = NULL;   /* this thread waits while the port is still ours alone */
+    char cmd[MAX_PATH + 64]; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    DWORD n, code = 0; ULONG_PTR key; OVERLAPPED *ov;
+    Sleep(20);
+    if (inherit) { SetHandleInformation(port, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT); b->port = (DWORD)(UINT_PTR)port; }
+    snprintf(cmd, sizeof cmd, "\"%s\" in-child %lu %lu %lu", exe, (DWORD)(UINT_PTR)map, (DWORD)(UINT_PTR)ready, (DWORD)(UINT_PTR)go);
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi), "%s: %lu", t, GetLastError());
+    CHECK(WaitForSingleObject(ready, SOON) == WAIT_OBJECT_0, "%s: the child runs", t);
+    if (!inherit) { CHECK(DuplicateHandle(GetCurrentProcess(), port, pi.hProcess, &dup, 0, FALSE, DUPLICATE_SAME_ACCESS), "%s: %lu", t, GetLastError()); b->port = (DWORD)(UINT_PTR)dup; }
+    SetEvent(go);
+    CHECK(WaitForSingleObject(th, SOON + 1000) == WAIT_OBJECT_0 && w.ok && w.n == 77 && w.key == 1440 && w.ov == (OVERLAPPED *)(UINT_PTR)0x12340,
+          "%s: what the child posts, for the thread that waited: %d, %lu, %Iu, %p", t, w.ok, w.n, w.key, w.ov);
+    Sleep(20);   /* (the child waits now) */
+    CHECK(PostQueuedCompletionStatus(port, 78, 99, (OVERLAPPED *)(UINT_PTR)0x56780), "%s: %lu", t, GetLastError());
+    CHECK(WaitForSingleObject(port, SOON) == WAIT_OBJECT_0, "%s: a wait for the port itself: a packet is there", t);
+    CHECK(take(port, 0, &n, &key, &ov) && key == 100, "%s: the child's answer: %Iu, %lu", t, key, GetLastError());
+    CHECK(WaitForSingleObject(port, 0) == WAIT_TIMEOUT, "%s: the port is empty", t);
+    CHECK(!take(port, 0, &n, &key, &ov) && GetLastError() == WAIT_TIMEOUT && !take(port, 20, &n, &key, &ov) && GetLastError() == WAIT_TIMEOUT, "%s: nothing more: %lu", t, GetLastError());
+    for (DWORD i = 0; i < 300; i++) CHECK(PostQueuedCompletionStatus(port, i, 1000 + i, NULL), "%s: post %lu: %lu", t, i, GetLastError());
+    SetEvent(ready);
+    CHECK(WaitForSingleObject(pi.hProcess, SOON) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 0x77, "%s: the child stopped at %lu", t, code);
+    if (code != 0x77) { TerminateProcess(pi.hProcess, 0); WaitForSingleObject(pi.hProcess, SOON); }
+    for (DWORD i = 64; i < 300; i++) if (!take(port, 0, &n, &key, &ov) || key != 1000 + i || n != i) { CHECK(0, "%s: packet %lu after the child's 64: %Iu, %lu", t, i, key, GetLastError()); break; }
+    CHECK(!take(port, 0, &n, &key, &ov) && GetLastError() == WAIT_TIMEOUT, "%s: then none: %Iu", t, key);
+    /* more than any buffer of the system holds: none is lost */
+    if (inherit) {
+        DWORD got = 0, bad = 0;
+        for (DWORD i = 0; i < 40000; i++) if (!PostQueuedCompletionStatus(port, i, 7, NULL)) { CHECK(0, "%s: post %lu of 40000: %lu", t, i, GetLastError()); break; }
+        ULONGLONG sum = 0;
+        while (take(port, got < 40000 ? 1000 : 0, &n, &key, &ov)) { got++; bad += key != 7; sum += n; }
+        CHECK(got == 40000 && !bad && sum == 40000ull * 39999 / 2, "%s: %lu of 40000 came", t, got);
+    }
+    /* the last handle here is closed: the thread that waits is told */
+    th = CreateThread(NULL, 0, waits_before, &w, 0, NULL);
+    Sleep(20);
+    CloseHandle(port);
+    CHECK(WaitForSingleObject(th, 1000) == WAIT_OBJECT_0 && !w.ok, "%s: CloseHandle under a waiting thread", t);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(map); CloseHandle(ready); CloseHandle(go);
+}
+static void test_shared(void)
+{
+    one_port("inherited", self, TRUE);
+    one_port("duplicated", self, FALSE);
+    if (GetFileAttributesA(other) != INVALID_FILE_ATTRIBUTES) one_port("inherited, the other architecture", other, TRUE);
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
     setvbuf(stdout, NULL, _IONBF, 0);
+    GetModuleFileNameA(NULL, self, sizeof self);
+    if (!strcmp(what, "in-child")) return in_child((HANDLE)(UINT_PTR)strtoul(argv[2], NULL, 10), (HANDLE)(UINT_PTR)strtoul(argv[3], NULL, 10), (HANDLE)(UINT_PTR)strtoul(argv[4], NULL, 10));
+    GetFullPathNameA(sizeof(void *) == 8 ? "..\\..\\build32\\tests\\test_ports_1440.exe" : "..\\..\\build\\tests\\test_ports_1440.exe", sizeof other, other, NULL);
     if (!strcmp(what, "order")) test_order();
     else if (!strcmp(what, "closed")) test_closed();
     else if (!strcmp(what, "apc")) test_apc();
     else if (!strcmp(what, "spin")) test_spin();
+    else if (!strcmp(what, "shared")) test_shared();
     else fails = printf("which test?\n");
     printf(fails ? "PORTS 1440 FAIL (%d)\n" : "PORTS 1440 OK\n", fails);
     return fails != 0;

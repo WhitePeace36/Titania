@@ -30,6 +30,7 @@
 #include "nt_io.h"
 #include "iocp_post.h"
 #include "async_behind.h"
+#include "util/byte_lock.h"
 #include "util/count_lock.h"
 #include "console_session.h"
 #include "nt_hook_call.h"
@@ -39,12 +40,14 @@
 #include "util/apc_due.h"
 #include "util/sleep_flag.h"
 #include "util/apc_hold.h"
+#include "util/poll_eintr.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <sched.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/stat.h>
@@ -208,6 +211,7 @@ struct packet { ULONG_PTR key; void *ov; DWORD status; ULONG_PTR bytes; uint64_t
  * word) ends the wait as well. */
 enum { W_WAITING, W_PACKET, W_ABANDONED, W_GONE, W_CANCELLED };
 struct port;
+struct shared_port;
 /* outer, p: it is one of the thread's wait blocks (tt_thread::wait_q, low bits 2; sync.cpp): whoever ends the thread, or takes it
  * out of the wait, finds it there (tt_iocp_wait_cancel) */
 struct waiter { tt_thread *t; packet pk; uint32_t state; waiter *next; const uint32_t *cancel_flag; void *outer; port *p; };
@@ -221,12 +225,14 @@ struct alignas(64) port {
     uint32_t pub_sig = 0;                /* last value published to obj->u.iocp.queued (avoids redundant cross-core writes) */
     uint32_t announced = 0;              /* packets on their way whose result the program may have seen (iocp_post.h) */
     waiter *waiters = nullptr;           /* most recent first */
-    bool closed = false;                 /* its last handle was closed: waiters return ERROR_ABANDONED_WAIT_0 */
+    uint8_t closed = 0;                  /* PORT_ENDED: its last handle was closed, waiters return ERROR_ABANDONED_WAIT_0; PORT_SHARED: look at sh */
     tt_object *obj = nullptr;            /* the port object (u.iocp.queued mirrors signaled state) */
     tt_iocp_sink_fn sink = nullptr;      /* a thread pool's port: packets go to it, not to the queue */
-    tt_iocp_unbind_fn unbind = nullptr;  /* (sink ports) a bound file was destroyed */
+    tt_iocp_unbind_fn unbind = nullptr;  /* (a thread pool's port, always) a bound file was destroyed */
+    shared_port *sh = nullptr;           /* another process has a handle too; then obj is NULL */
     ~port() { free(ring); }
 };
+enum : uint8_t { PORT_ENDED = 1, PORT_SHARED = 2 };
 TT_AI port *port_of(tt_object *o) { return o && o->type == TT_OBJ_IOCP ? (port *)o->u.iocp.port : NULL; }
 WINAPI __attribute__((noinline, cold)) DWORD status_to_error(DWORD st)
 {
@@ -251,7 +257,6 @@ WINAPI __attribute__((noinline, cold)) void ms_iocp_rearm_qpc(struct timespec *d
     if (deadline->tv_nsec >= 1000000000L) { deadline->tv_sec++; deadline->tv_nsec -= 1000000000L; }
 }
 WINAPI __attribute__((noinline, cold)) int ms_wait_spin_budget(void) { return tt_wait_spin_budget(); }
-WINAPI __attribute__((noinline, cold)) void ms_call_sink(port *p, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes) { p->sink(key, ov, status, bytes); }
 WINAPI __attribute__((noinline, cold)) void ms_obj_wake_port(tt_object *o) { tt_obj_lock(o); tt_obj_wake_locked(o); tt_obj_unlock(o); }
 WINAPI __attribute__((noinline, cold)) void ms_thread_unref_zero(tt_thread *t) { __atomic_add_fetch(&t->refs, 1, __ATOMIC_RELAXED); tt_thread_unref(t); }
 WINAPI __attribute__((noinline, cold)) void ms_write_deferred_iosb(void *iosb, DWORD status, ULONG_PTR bytes)
@@ -319,7 +324,8 @@ TT_AI size_t ring_take(port *p, packet *out, size_t max)
 constexpr uint32_t PORT_CLOSED_BIT = TT_IOCP_CLOSED_BIT;
 TT_AI void publish_count(port *p)
 {
-    uint32_t sig = (p->count != 0 ? 1u : 0u) | (p->closed ? PORT_CLOSED_BIT : 0u);
+    uint32_t sig = (p->count != 0 ? 1u : 0u) | (uint32_t)p->closed << 31;   /* (PORT_SHARED falls out) */
+    static_assert(PORT_CLOSED_BIT == (uint32_t)PORT_ENDED << 31);
     if (__builtin_expect(sig != p->pub_sig, 0)) {
         p->pub_sig = sig;
         /* Dekker pair with sync.cpp entry_link/obj_signaled. An exchange: gcc -march=i686 makes a SEQ_CST store mov + mfence,
@@ -346,6 +352,150 @@ TT_AI bool unlink_waiter(port *p, waiter *w)
         if (*pp == w) { *pp = w->next; return true; }
     return false;
 }
+/* lock held: the packet for the most recent waiter; its thread, with a reference, to be woken once the lock is dropped */
+TT_AI tt_thread *hand_over(port *p, waiter *w, const packet &pk)
+{
+    p->waiters = w->next;
+    tt_thread *t = w->t;   /* w lives on the waiter's stack: gone once it sees the state */
+    iocp_thread_ref(t);    /* pin t across unlock + wake_thread so reap_threads cannot free t first */
+    w->pk = pk;
+    __atomic_store_n(&w->state, (uint32_t)W_PACKET, __ATOMIC_RELEASE);
+    return t;
+}
+/* A port that another process has a handle of (Windows 11 26100, q1440.procs.port.*: one port): its packets are in a pipe that
+ * every such process holds open. The kernel keeps them in order and whole, whoever ends. Posts get here by `sink`, looks by
+ * `closed`: a port that is not shared pays for neither. One thread per process gives the packets to the threads that wait; while
+ * some wait, the process has byte 0 of the pipe locked, so that no other one takes what is theirs.
+ * shortcut: a full pipe (32768 packets) leaves the rest in the poster's process until there is room; they end with it */
+struct shared_port {
+    int pipe, kick; tt_object *obj;
+    bool parked, end, waiting, theirs;   /* parked: packets, but no waiter: the thread looks at `kick` only; theirs: they are for waiting threads of another process */
+    int rounds;                          /* ... which have not taken them for so long (it may be stopped) */
+};
+struct wire { uint64_t key, ov, bytes; uint32_t status, pad; };
+static_assert(sizeof(wire) == 32 && PIPE_BUF % sizeof(wire) == 0, "one layout for 32- and 64-bit processes, written whole");
+bool pipe_put(const port *p, const packet &pk)
+{
+    const wire w = { pk.key, (uintptr_t)pk.ov, pk.bytes, pk.status, 0 };
+    return write(p->sh->pipe, &w, sizeof w) == (ssize_t)sizeof w;
+}
+size_t pipe_take(const port *p, packet *out, size_t max)
+{
+    wire w[64];
+    size_t n = 0;
+    for (ssize_t r; n < max && (r = read(p->sh->pipe, w, std::min(max - n, std::size(w)) * sizeof *w)) > 0;)
+        for (size_t i = 0; i < (size_t)r / sizeof *w; i++)
+            out[n++] = { (ULONG_PTR)w[i].key, (void *)(uintptr_t)w[i].ov, w[i].status, (ULONG_PTR)w[i].bytes, 0, nullptr };
+    return n;
+}
+void port_kick(port *p) { const uint64_t one = 1; p->sh->parked = false; (void)!write(p->sh->kick, &one, sizeof one); }
+/* lock held */
+bool pipe_some(const port *p) { return tt_poll_fd_eintr(p->sh->pipe, POLLIN, 0) > 0; }
+bool others_wait(const port *p) { return tt_byte_held(p->sh->pipe, 0); }
+void shared_waiting(port *p, bool on) { if (p->sh->waiting != on) { tt_byte_lock(p->sh->pipe, 0, on ? F_RDLCK : F_UNLCK); p->sh->waiting = on; } }
+/* lock held: are there packets? The object is signaled then. *wake: with a reference, when threads wait for it */
+bool shared_publish(port *p, tt_object **wake = nullptr)
+{
+    const bool in = pipe_some(p);
+    if (!in) p->sh->rounds = 0;
+    p->sh->theirs = in && p->sh->rounds < 200 && others_wait(p);
+    const bool some = p->count || (in && !p->sh->theirs);
+    tt_object *o = p->sh->obj;
+    (void)__atomic_exchange_n(&o->u.iocp.queued, (some ? 1u : 0u) | (uint32_t)p->closed << 31, __ATOMIC_SEQ_CST);
+    if (some && wake && __atomic_load_n(&o->wait_head, __ATOMIC_SEQ_CST) && tt_object_try_ref(o)) *wake = o;
+    return some;
+}
+void *port_pump(void *a)
+{
+    port *p = (port *)a;
+    for (int early = 200;;) {   /* early: a post that began before the port was shared may still put its packet into the ring */
+        packet pk;
+        tt_thread *t = nullptr;
+        tt_object *o = nullptr;
+        port_lock(p);
+        if (p->sh->end) break;
+        while (p->count && pipe_put(p, p->ring[p->head])) ring_take(p, &pk, 1);
+        if (p->waiters && pipe_take(p, &pk, 1)) t = hand_over(p, p->waiters, pk);
+        shared_waiting(p, p->waiters != nullptr);
+        const bool some = shared_publish(p, &o), theirs = p->sh->theirs && !p->waiters, more = p->waiters && (some || p->sh->theirs);
+        p->sh->parked = some && !p->waiters;
+        p->sh->rounds += theirs;
+        pollfd x[2] = { { p->sh->kick, POLLIN, 0 }, { p->sh->pipe, (short)((p->sh->parked || theirs ? 0 : POLLIN) | (p->count ? POLLOUT : 0)), 0 } };
+        port_release(p);
+        if (t) { wake_thread(t); iocp_thread_unref(t); }
+        port_region_leave();
+        if (o) { ms_obj_wake_port(o); tt_object_release(o); }
+        if (more) continue;
+        uint64_t n;
+        if (poll(x, x[1].events ? 2 : 1, theirs ? 1 : early > 0 ? 10 : -1) > 0 && x[0].revents) (void)!read(x[0].fd, &n, sizeof n);
+        early -= early > 0;
+    }
+    port_unlock(p);
+    close(p->sh->pipe); close(p->sh->kick);
+    delete p->sh; delete p;
+    return nullptr;
+}
+/* lock held: a look at a shared port, of a thread that waits if there is nothing (wait). 0 for a port that is not shared */
+WINAPI __attribute__((noinline, cold)) size_t ms_shared_take(port *p, packet *out, size_t max, bool wait)
+{
+    if (!p->sh) return 0;
+    /* Windows gives a packet to a waiting thread as it is posted, never to one that looks later (at most 0.1 s: it may be stopped) */
+    for (int round = 0; round < 1000 && (p->waiters || others_wait(p)) && pipe_some(p); round++) {
+        port_unlock(p);
+        usleep(50);
+        port_lock(p);
+    }
+    const size_t n = pipe_take(p, out, max);
+    if (!n && wait) shared_waiting(p, true);
+    if ((!shared_publish(p) || (!n && wait)) && p->sh->parked) port_kick(p);
+    return n;
+}
+/* a post to a port with a sink: a thread pool's, or a shared one */
+WINAPI __attribute__((noinline, cold)) int ms_call_sink(port *p, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, void *deferred_iosb, bool announced)
+{
+    if (!p->sh) { p->sink(key, ov, status, bytes); return 0; }
+    if (deferred_iosb) ms_write_deferred_iosb(deferred_iosb, status, bytes);   /* (nobody else can) */
+    const packet pk = { key, ov, status, bytes, 0, nullptr };
+    tt_object *wake = nullptr;
+    port_lock(p);
+    bool ok = !p->count && pipe_put(p, pk);
+    if (!ok && (ok = ring_push(p, pk))) port_kick(p);
+    shared_publish(p, &wake);
+    if (announced) __atomic_sub_fetch(&p->announced, 1u, __ATOMIC_RELEASE);
+    port_unlock(p);
+    if (wake) { ms_obj_wake_port(wake); tt_object_release(wake); }
+    return ok ? 1 : -1;
+}
+void shared_sink(ULONG_PTR, void *, DWORD, ULONG_PTR) { }   /* (marks the port, ms_call_sink) */
+/* makes the port a shared one, with the pipe of another process or a new one (-1); takes from. (Opened again: the lock is the open file's) */
+bool port_share(port *p, int from)
+{
+    int e[2] = { from, -1 }; char path[40];
+    if (from < 0 && pipe2(e, O_CLOEXEC)) return false;
+    if (from < 0) fcntl(e[1], F_SETPIPE_SZ, 1 << 20);   /* (refused: it stays smaller) */
+    snprintf(path, sizeof path, "/proc/self/fd/%d", e[0]);
+    const int pipe = open(path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    close(e[0]); if (e[1] >= 0) close(e[1]);
+    if (pipe < 0) return false;
+    const int kick = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    shared_port *sh = kick >= 0 ? new (std::nothrow) shared_port{ pipe, kick, p->obj, false, false, false, false, 0 } : nullptr;
+    pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 128 << 10);
+    port_lock(p);
+    const bool was = p->sh, made = !was && sh && !pthread_create(&t, &at, port_pump, p);   /* (it waits for the lock) */
+    if (made) {
+        p->sh = sh; p->obj = nullptr;
+        shared_waiting(p, p->waiters != nullptr);
+        __atomic_or_fetch(&p->closed, PORT_SHARED, __ATOMIC_RELEASE);
+        for (uint32_t i = 0; i < p->count; i++)
+            if (packet &k = p->ring[(p->head + i) & (p->cap - 1)]; k.deferred_iosb) { ms_write_deferred_iosb(k.deferred_iosb, k.status, k.bytes); k.deferred_iosb = nullptr; }
+        __atomic_store_n(&p->sink, &shared_sink, __ATOMIC_SEQ_CST);
+    }
+    port_unlock(p);
+    pthread_attr_destroy(&at);
+    if (!made) { close(pipe); if (kick >= 0) close(kick); delete sh; }
+    return made || was;
+}
 /* Spinning before sleeping, as wait_core does for kernel objects (sync.cpp): a packet that comes
  * within a few microseconds (ping-pong between threads, a busy server) costs no context switch.
  * Adaptive per thread, so idle IOCP workers do not burn CPU. */
@@ -359,7 +509,7 @@ WINAPI __attribute__((noinline, cold)) bool ms_announced_wait(port *p, const wai
 {
     for (unsigned round = 0; round < 64 + 20000; round++) {
         if (!__atomic_load_n(&p->announced, __ATOMIC_ACQUIRE) || __atomic_load_n(&p->count, __ATOMIC_ACQUIRE) ||
-            __atomic_load_n(&p->waiters, __ATOMIC_ACQUIRE) != self || __atomic_load_n(&p->closed, __ATOMIC_ACQUIRE)) return true;
+            __atomic_load_n(&p->waiters, __ATOMIC_ACQUIRE) != self || (__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) & PORT_ENDED)) return true;
         if (round < 32) for (int i = 0; i < 32; i++) __builtin_ia32_pause();
         else if (round < 64) sched_yield();
         else usleep(50);
@@ -492,7 +642,11 @@ again:
                 ms_write_deferred_iosb(out[i].deferred_iosb, out[i].status, out[i].bytes);
         return PR_OK;
     }
-    if (__builtin_expect(p->closed, 0)) { port_unlock(p); return PR_ABANDONED; }
+    if (__builtin_expect(p->closed, 0)) {
+        *got = ms_shared_take(p, out, max, ms != 0);
+        const bool ended = p->closed & PORT_ENDED;
+        if (*got || ended) { port_unlock(p); return *got ? PR_OK : PR_ABANDONED; }
+    }
     if (__builtin_expect(alertable && tt_apc_due(me), 0)) { port_unlock(p); return PR_ALERTED; }
     tls_iocp_id = p->id;
     if (ms == 0) {
@@ -511,7 +665,7 @@ WINAPI TT_NOSP int iocp_post_wcp_ms(tt_object *o, ULONG_PTR key, void *ov, DWORD
 {
     port *p = port_of(o);
     if (__builtin_expect(!p, 0)) return 0;
-    if (__builtin_expect(p->sink != NULL, 0)) { ms_call_sink(p, key, ov, status, bytes); return 0; }
+    if (__builtin_expect(p->sink != NULL, 0)) return ms_call_sink(p, key, ov, status, bytes, deferred_iosb, announced);
     packet pk = { key, ov, status, bytes, wcp_tag, deferred_iosb };
     port_lock(p);
     if constexpr (announced) __atomic_sub_fetch(&p->announced, 1u, __ATOMIC_RELEASE);
@@ -526,11 +680,7 @@ WINAPI TT_NOSP int iocp_post_wcp_ms(tt_object *o, ULONG_PTR key, void *ov, DWORD
         port_region_leave();
         return 1;
     }
-    p->waiters = w->next;
-    tt_thread *t = w->t;   /* w lives on the waiter's stack: gone once it sees the state */
-    iocp_thread_ref(t);    /* pin t across unlock + wake_thread so reap_threads cannot free t first */
-    w->pk = pk;
-    __atomic_store_n(&w->state, (uint32_t)W_PACKET, __ATOMIC_RELEASE);
+    tt_thread *t = hand_over(p, w, pk);
     port_release(p);
     wake_thread(t);        /* (still in the region: a poster stopped or ended before it left the taker asleep with its packet) */
     iocp_thread_unref(t);
@@ -552,7 +702,7 @@ void tt_iocp_wait_cancel(void *block, void **outer)
     if (st == W_WAITING) unlink_waiter(p, w);
     w->state = W_GONE;
     port_unlock(p);
-    if (st == W_PACKET) iocp_post_wcp_ms<false, true>(p->obj, w->pk.key, w->pk.ov, w->pk.status, w->pk.bytes, w->pk.wcp_tag, w->pk.deferred_iosb);
+    if (st == W_PACKET) iocp_post_wcp_ms<false, true>(p->sh ? p->sh->obj : p->obj, w->pk.key, w->pk.ov, w->pk.status, w->pk.bytes, w->pk.wcp_tag, w->pk.deferred_iosb);
     tt_nosuspend_leave();
 }
 
@@ -568,7 +718,7 @@ void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR
 void tt_iocp_announce(tt_object *o)
 {
     port *p = port_of(o);
-    if (!p || p->sink) return;
+    if (!p || p->unbind) return;
     tt_nosuspend_enter();
     __atomic_add_fetch(&p->announced, 1u, __ATOMIC_SEQ_CST);
 }
@@ -577,7 +727,7 @@ void tt_iocp_post_announced(tt_object *o, ULONG_PTR key, void *ov, DWORD status,
     if (__builtin_expect(test_pauses, 0)) tt_test_io_pause(11);
     port *p = port_of(o);
     if (!p) return;
-    if (p->sink) { iocp_post_wcp_ms(o, key, ov, status, bytes, 0); return; }
+    if (p->unbind) { iocp_post_wcp_ms(o, key, ov, status, bytes, 0); return; }
     iocp_post_wcp_ms<true>(o, key, ov, status, bytes, 0);
     tt_nosuspend_leave();
 }
@@ -651,7 +801,7 @@ bool tt_iocp_replace(tt_object *f, tt_object *port_obj, ULONG_PTR key)
 {
     tt::ScopedLock l(bind_lock);
     tt_object *old = __atomic_load_n(&f->port, __ATOMIC_ACQUIRE);
-    if (port *op = port_of(old); op && op->sink) return false;
+    if (port *op = port_of(old); op && op->unbind) return false;
     f->port_key = key;
     if (old == port_obj) return true;   /* the same port again: only the key changes (bug: one more entry and reference per call) */
     if (port_obj) __atomic_add_fetch(&port_obj->refs, 1, __ATOMIC_ACQ_REL);   /* the association's reference */
@@ -697,7 +847,16 @@ DWORD tt_iocp_bind(HANDLE file, tt_object *port_obj, ULONG_PTR key)
     return err;
 }
 static bool iocp_unregister_named_if_last(tt_object *o);
-void tt_iocp_destroy(tt_object *o) { delete port_of(o); o->u.iocp.port = NULL; }
+void tt_iocp_destroy(tt_object *o)
+{
+    port *p = port_of(o);
+    o->u.iocp.port = NULL;
+    if (!p || !p->sh) { delete p; return; }
+    port_lock(p);
+    p->sh->end = true;   /* (port_pump frees it) */
+    port_kick(p);
+    port_unlock(p);
+}
 /* sync.cpp: the last handle of the port was closed: threads waiting on it return */
 void tt_iocp_last_close(tt_object *o)
 {
@@ -708,7 +867,7 @@ void tt_iocp_last_close(tt_object *o)
     tt_nosuspend_enter();   /* (taken off the port and woken, or neither) */
     for (;;) {
         port_lock(p);
-        p->closed = true;
+        __atomic_or_fetch(&p->closed, PORT_ENDED, __ATOMIC_RELEASE);
         while (p->waiters && n < 64) {
             waiter *w = p->waiters;
             p->waiters = w->next;
@@ -786,13 +945,19 @@ void tt_overlapped_start(void *ovp)
 
 /* ================================================================== ports */
 
-tt_object *tt_iocp_import(void)
+/* the port for another process: a descriptor of ours that stays open, -1: no descriptors */
+int tt_iocp_export(tt_object *o)
+{
+    port *p = port_of(o);
+    return p && (p->sh || port_share(p, -1)) ? p->sh->pipe : -1;
+}
+tt_object *tt_iocp_import(int fd)   /* takes fd */
 {
     tt_object *o = tt_object_new(TT_OBJ_IOCP);
-    if (!o) return NULL;
-    o->u.iocp.port = new (std::nothrow) port();
-    if (!o->u.iocp.port) { tt_object_release(o); return NULL; }
+    if (o) o->u.iocp.port = new (std::nothrow) port();
+    if (!o || !o->u.iocp.port) { close(fd); if (o) tt_object_release(o); return NULL; }
     ((port *)o->u.iocp.port)->obj = o;
+    if (!port_share((port *)o->u.iocp.port, fd)) { tt_object_release(o); return NULL; }
     return o;
 }
 
@@ -2711,6 +2876,7 @@ static WINAPI LONG tt_NtQueryIoCompletion(HANDLE h, ULONG info_class, void *buf,
     if (LONG err = iocp_ref(h, 0x1 /* IO_COMPLETION_QUERY_STATE */, o)) return err;
     port *p = port_of(o.get());
     ULONG depth = p ? (ULONG)__atomic_load_n(&p->count, __ATOMIC_ACQUIRE) : 0;
+    if (int n = 0; p && p->sh && !ioctl(p->sh->pipe, FIONREAD, &n)) depth += (ULONG)n / (ULONG)sizeof(wire);
     memcpy(buf, &depth, sizeof depth);
     if (ret_len) memcpy(ret_len, &need, sizeof need);
     return 0;

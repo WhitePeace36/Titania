@@ -19,6 +19,7 @@
  */
 #include "titania.h"
 #include "prefix_tools.h"
+#include "util/byte_lock.h"
 #include "util/handle_rights.h"
 #include "util/wow64_mirror.h"
 #include "util/runtime_exe.h"
@@ -704,8 +705,10 @@ static bool object_export_obj(HANDLE h, DWORD rights, tt_object *o, tt_inherit_e
         return true;
     }
     case TT_OBJ_IOCP: {
-        /* shortcut: cross-process IOCP handle export/import creates an independent port;
-         * upgrade to a shared memfd/eventfd queue if cross-process PostQueuedCompletionStatus is needed */
+        extern int tt_iocp_export(tt_object *o);
+        const int pfd = tt_iocp_export(o);
+        *fd_out = pfd >= 0 ? export_dup(pfd) : -1;
+        if (*fd_out < 0) { *fd_out = -2; return false; }
         if (tt_object_sd_export(o, path)) e->flags |= 0x40u;
         return true;
     }
@@ -1060,9 +1063,10 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         break;
     }
     case TT_OBJ_IOCP: {
-        extern tt_object *tt_iocp_import(void);
-        if (fd >= 0) { close(fd); fd = -1; }
-        o = tt_iocp_import();
+        extern tt_object *tt_iocp_import(int fd);
+        if (fd < 0) break;
+        o = tt_iocp_import(fd);
+        fd = -1;
         if (o && (e->flags & 0x40u) && path && *path)
             tt_object_sd_import(o, path);
         break;
@@ -1249,7 +1253,7 @@ void tt_spawn_child_init(void)
         DWORD hflags = (e->type & TT_INH_HFLAGS_PRESENT) ? ((e->type >> 24) & 3u) : 1u;
         tt_inherit_entry ec = *e;
         ec.type &= ~(TT_INH_HFLAGS_PRESENT | (3u << 24));
-        int ifd = ec.type == TT_OBJ_KEY || ec.type == TT_OBJ_IOCP ||
+        int ifd = ec.type == TT_OBJ_KEY ||
                   (ec.type == TT_OBJ_CUSTOM && (ec.flags == (uint32_t)'J' || ec.flags == (uint32_t)TT_CONDRV_SRV_KIND)) ||
                   ((ec.type == TT_OBJ_PROCESS || ec.type == TT_OBJ_THREAD) && !(ec.flags & 16u))
                   ? -1 : 4 + (int)ec.fd_slot;
@@ -4105,7 +4109,6 @@ void job_post(job *j, DWORD msg, ULONG_PTR pid) { if (j->port) tt_iocp_post(j->p
 extern "C" {
 void tt_win32u_job_destroyed(const void *job_data);
 }
-bool job_ofd_held(int fd, off_t off);
 job *job_find_locked(uint32_t id);
 void job_destroy(void *p)
 {
@@ -4122,7 +4125,7 @@ void job_destroy(void *p)
     test_job_end_delay();
     if (j->port) tt_object_release(j->port);
     bool last_holder = true;
-    if (j->shm_fd >= 0) last_holder = !job_ofd_held(j->shm_fd, 0);
+    if (j->shm_fd >= 0) last_holder = !tt_byte_held(j->shm_fd, 0);
     if (j->hold_fd >= 0) {
         /* If another process still holds LOCK_SH on hold_fd, do not prematurely fire KILL_ON_JOB_CLOSE. */
         if (flock(j->hold_fd, LOCK_EX | LOCK_NB) != 0 && (errno == EWOULDBLOCK || errno == EAGAIN))
@@ -4213,7 +4216,7 @@ static void job_line_drop_locked(job *j, const tt_object *o)
     for (job::line &l : j->lines) if (l.o == o) { close(l.fd); l = j->lines.back(); j->lines.pop_back(); return; }
 }
 /* (job_lock) KILL_ON_JOB_CLOSE, which was set, is taken back: may a member have its lifeline from another holder? */
-static bool job_shared_locked(const job *j) { return j->opened || j->hold_fd >= 0 || (j->shm_fd >= 0 && job_ofd_held(j->shm_fd, 0)); }
+static bool job_shared_locked(const job *j) { return j->opened || j->hold_fd >= 0 || (j->shm_fd >= 0 && tt_byte_held(j->shm_fd, 0)); }
 /* Nobody here can switch off all lifelines: every process of the prefix, so each member too, keeps the pipe open for as long as
  * it lives. shortcut: these members are not ended when the flag is set again; until members are one shared list (MULTI-4) */
 static void job_keep_members(const job *j)
@@ -4563,14 +4566,6 @@ bool job_ofd_lk(int fd, int cmd, short type, off_t off)
     }
     return r == 0;
 }
-bool job_ofd_held(int fd, off_t off)
-{
-    struct flock fl = {};
-    fl.l_type = F_WRLCK; fl.l_whence = SEEK_SET; fl.l_start = off; fl.l_len = 1;
-    int r;
-    do { r = fcntl(fd, F_OFD_GETLK, &fl); } while (r < 0 && errno == EINTR);
-    return r == 0 && fl.l_type != F_UNLCK;
-}
 /* sd: what the new job's file keeps of its creator's descriptor (create only) */
 NTSTATUS job_shm_open(const char *name, bool create, bool openif, const std::vector<BYTE> &sd, int *fd_out, job_shm **shm_out, bool *existed_out, int *life)
 {
@@ -4597,7 +4592,7 @@ NTSTATUS job_shm_open(const char *name, bool create, bool openif, const std::vec
         }
         ~JobOfdUnlock() { unlock(); }
     } ofd_guard{ fd, true };
-    bool alive = job_ofd_held(fd, 0);
+    bool alive = tt_byte_held(fd, 0);
     if (!create && !alive) {
         ofd_guard.unlock();
         close(fd);
