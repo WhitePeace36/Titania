@@ -832,6 +832,7 @@ void queue_alert(sch_ctx *c)
         SSL_shutdown(c->ssl);
     }
     c->alert_pending = false;
+    c->hello_asked = false;   /* no new handshake after the end */
     c->closed = true;
 }
 /* Tracked context-buffer allocator so FreeContextBuffer safely ignores double-frees & foreign pointers */
@@ -1885,8 +1886,8 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
     } else if (c->done && !c->is_dtls && !SSL_in_init(c->ssl) && !BIO_ctrl_pending(c->wb) && (!tin || !tin->cbBuffer)) {
         /* the program asks for a new handshake (Win11 26100, q1440.sspi_reneg.*, feed.*.nothing), it does not fetch the answer to
          * a KeyUpdate (DecryptMessage said SEC_I_RENEGOTIATE) */
-        if (c->closed) return SEC_E_INCOMPLETE_MESSAGE;
-        if (SSL_version(c->ssl) == TLS1_3_VERSION) st = SEC_I_NO_RENEGOTIATION;
+        if (SSL_version(c->ssl) == TLS1_3_VERSION) st = c->closed ? SEC_E_OK : SEC_I_NO_RENEGOTIATION;   /* (closed: not recorded) */
+        else if (c->closed) return SEC_E_INCOMPLETE_MESSAGE;
         else {
             if (req & 0x2u /* ASC_REQ_MUTUAL_AUTH */) {
                 SSL_set_verify(c->ssl, SSL_VERIFY_PEER, [](int, X509_STORE_CTX *) { return 1; });
@@ -2453,7 +2454,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         const int r = SSL_do_handshake(c->ssl);
         if (r == 1 || SSL_get_error(c->ssl, r) != SSL_ERROR_WANT_READ) return SEC_E_INTERNAL_ERROR;
         st = SEC_I_CONTINUE_NEEDED;
-    } else if (!is_new && (!c->done || c->closed) && !c->alert_pending && !c->is_dtls && (!tin || !tin->cbBuffer)) {
+    } else if (!is_new && (!c->done || (c->closed && SSL_version(c->ssl) != TLS1_3_VERSION)) && !c->alert_pending && !c->is_dtls && (!tin || !tin->cbBuffer)) {
         return SEC_E_INCOMPLETE_MESSAGE;
     } else {
         if (c->is_dtls && !is_new && (!tin || !tin->cbBuffer) && !c->dtls_hello.empty() && !c->alert_pending) {

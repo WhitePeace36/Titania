@@ -238,18 +238,23 @@ static void data_for_accept(int tls13)
     CHECK(st == SEC_E_INCOMPLETE_MESSAGE && b[1].cbBuffer == t.header + 50 + t.trailer - 10, "TLS 1.%d: 10 bytes: %#lx, %lu:%lu", 2 + tls13, st, b[1].BufferType, b[1].cbBuffer);
     drop(&t);
 }
-/* q1440.late.*: the end, by either side */
-static void end(int tls13, int who)
+/* q1440.late.*: the end, by either side. asked: the server's request for a new handshake came just before */
+static void end(int tls13, int who, BOOL asked)
 {
     static BYTE a[0x8000]; DWORD n, type = SCHANNEL_SHUTDOWN; SecBuffer b[4], tk = { sizeof type, SECBUFFER_TOKEN, &type }; SecBufferDesc td = { SECBUFFER_VERSION, 1, &tk };
     Tls t; SECURITY_STATUS st;
     if (!connect_(&t, tls13, FALSE)) return;
+    if (asked) {
+        st = step(&t, 1, NULL, 0, a, &n, NULL);
+        CHECK(!st && n == 33 && dec(&t, 0, a, n, b) == SEC_I_RENEGOTIATE, "the request before the end %#lx, %lu bytes", st, n);
+    }
     CHECK(ApplyControlToken(&t.ctx[who], &td) == SEC_E_OK, "shutdown");
     st = step(&t, who, NULL, 0, a, &n, NULL);
     CHECK(st == SEC_E_OK && (tls13 ? n == 24 && a[0] == 0x17 : n == 31 && a[0] == 0x15), "TLS 1.%d: the %s's close_notify %#lx, %lu bytes, %02x", 2 + tls13, who ? "server" : "client", st, n, a[0]);
     if (n) { st = dec(&t, !who, a, n, b); CHECK(st == SEC_I_CONTEXT_EXPIRED, "TLS 1.%d: it at the other side %#lx", 2 + tls13, st); }
-    if (!tls13) {   /* feed.*.after_its_own_close_notify.nothing */
-        st = step(&t, who, NULL, 0, a, &n, NULL);
+    st = step(&t, who, NULL, 0, a, &n, NULL);
+    if (tls13) CHECK(st == SEC_E_OK && !n, "ours: TLS 1.3, nothing after the %s's close_notify: %#lx, %lu bytes", who ? "server" : "client", st, n);
+    else {   /* feed.*.after_its_own_close_notify.nothing */
         CHECK(st == SEC_E_INCOMPLETE_MESSAGE, "nothing comes after the %s's close_notify: %#lx, %lu bytes", who ? "server" : "client", st, n);
     }
     drop(&t);
@@ -264,7 +269,8 @@ int main(void)
     renegotiate(TRUE, TRUE);
     renegotiate(TRUE, FALSE);
     damaged_request();
-    for (int v = 0; v < 2; v++) { data_for_accept(v); end(v, 0); end(v, 1); }
+    for (int v = 0; v < 2; v++) { data_for_accept(v); end(v, 0, FALSE); end(v, 1, FALSE); }
+    end(0, 0, TRUE);
     if (fails) { printf("%d failed\n", fails); return 1; }
     printf("SCHANNEL RENEGOTIATE OK\n");
     return 0;
