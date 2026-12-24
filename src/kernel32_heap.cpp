@@ -3245,6 +3245,9 @@ static WINAPI __attribute__((noinline, cold)) void *ms_heap_realloc_slow(HANDLE 
         heap_kind k = heap_classify(p);
         if (k == HEAP_BAD || k == HEAP_NOACCESS) { tt_set_last_error(heap_kind_error(k)); return NULL; }
         size_t old = k == HEAP_OURS ? ((const size_t *)p)[-2] : (k == HEAP_PRIVATE ? xh_user_size(p) : 0);
+        /* a big block ends with its last page, however much lies behind it. Windows has 60h bytes (x86: 20h) before the block */
+        const size_t before = TT_64 ? 0x60 : 0x20;
+        if (k == HEAP_PRIVATE && n > old && (xh_chunk(p)->size & XH_VBLK) && (n + before - 1) / 0x1000 != (old + before - 1) / 0x1000) { heap_no_memory(h, flags); return NULL; }
         if (tt_heap_resize_in_place(p, n)) { if (zero) heap_zero_grown(p, old, n); return p; }
         heap_no_memory(h, flags); return NULL;
     }
