@@ -11522,3 +11522,16 @@ src/util/memory_fault.h       ^test_faults_1440 com\b
 src/com_runtime.cpp           ^test_faults_1440 com\b
 src/marshal.cpp               ^test_faults_1440 com\b
 src/orpc.cpp                  ^test_faults_1440 com\b
+
+src/kernel32.cpp              ^test_one_copy_1440\b
+src/crt_locale.cpp            ^test_one_copy_1440\b
+include/crt_locale.h          ^test_one_copy_1440\b
+src/msvcrt_internal.h         ^test_one_copy_1440\b
+src/msvcrt_printf.cpp         ^test_one_copy_1440\b
+src/msvcrt_scanf.cpp          ^test_one_copy_1440\b
+src/msvcrt.cpp                ^test_one_copy_1440\b
+src/msvcrt_ext.cpp            ^test_one_copy_1440\b
+src/msvcrt_extra.cpp          ^test_one_copy_1440\b
+src/msvcrt_str.cpp            ^test_one_copy_1440\b
+src/msvcrt_time.cpp           ^test_one_copy_1440\b
+tests/test_one_copy_1440.c    ^test_one_copy_1440\b

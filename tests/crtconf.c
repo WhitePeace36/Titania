@@ -969,6 +969,7 @@ static void test_ctype_ranges(void)
     int (__cdecl *lower_l)(int, _locale_t) = (void *)GetProcAddress(um, "_tolower_l"), (__cdecl *upper_l)(int, _locale_t) = (void *)GetProcAddress(um, "_toupper_l");
     const unsigned short **pctype = (void *)crt("_pctype");
     int *mbmax = crt("__mb_cur_max");
+    char *(__cdecl *msetlocale)(int, const char *) = (void *)crt("setlocale");
     CHECK(lower('A') == 'a' && upper('z') == 'Z' && lower(0xC4) == 0xC4 && upper(0xE4) == 0xE4 && lower(EOF) == EOF && upper(EOF) == EOF && upper(0x161) == 0x161 && lower(0x7fffffff) == 0x7fffffff);
     CHECK(!(*pctype)[0xE4] && !(*pctype)[-28] && !(*pctype)[-1] && *mbmax == 1);
     de = ucreate(LC_ALL, "German_Germany.1252");
@@ -978,12 +979,17 @@ static void test_ctype_ranges(void)
         char word[] = "\xC4-Tag";
         CHECK(!_stricmp("\xC4x", "\xE4X") && !_strnicmp("\xC4x", "\xE4y", 1) && !_memicmp("\xC4x", "\xE4X", 2) && !strcmp(_strlwr(word), "\xE4-tag") && !strcmp(_strupr(word), "\xC4-TAG"));
         CHECK(isct(0xA0, ~0) == (_SPACE | _BLANK) && uprint(0xA0));   /* GetStringType's bits */
+        /* Win11 26100 (RUN22 FF 2): ucrtbase!setlocale does not change msvcrt!_pctype; msvcrt!setlocale does */
+        CHECK(!(*pctype)[0xE4] && msetlocale && msetlocale(LC_ALL, "German_Germany.1252"));
         CHECK(((*pctype)[0xE4] & _ALPHA) && (*pctype)[-28] == (*pctype)[0xE4] && (*pctype)[-128] == (*pctype)[0x80] && !(*pctype)[-1] && (*pctype)['a'] & _LOWER);
+        msetlocale(LC_ALL, "C");
         usetlocale(LC_ALL, "C");
     }
     if (usetlocale(LC_ALL, "Japanese_Japan.932")) {
         char word[] = "\x83\x41" "A\x83";   /* a double-byte character keeps its trail byte */
+        CHECK(*mbmax == 1 && !((*pctype)[0x81] & _LEADBYTE) && msetlocale && msetlocale(LC_ALL, "Japanese_Japan.932"));
         CHECK(*mbmax == 2 && ((*pctype)[0x81] & _LEADBYTE) && !strcmp(_strlwr(word), "\x83\x41" "a\x83"));
+        msetlocale(LC_ALL, "C");
         char wide[] = "\x82\x60\x82\x61z";   /* full-width A and B have a lower case (bug: double-byte letters kept theirs) */
         CHECK(!strcmp(_strlwr(wide), "\x82\x81\x82\x82z") && !strcmp(_strupr(wide), "\x82\x60\x82\x61Z"));
         char none[] = "\x85" "AB";   /* a pair the page does not map: both bytes stay (bug: the A became an a) */

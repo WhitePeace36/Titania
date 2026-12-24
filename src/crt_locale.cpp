@@ -13,6 +13,7 @@
 #include "crt_refuse.h"
 #include "crt_x87.h"
 #include "util/decimal_digits.h"
+#include "util/keep_errno.h"
 #include "nls.h"
 #include "codepage.h"
 #include <string>
@@ -31,8 +32,8 @@ extern "C" bool tt_crt_cp_lead(unsigned cp, unsigned char c);   /* msvcrt_mbcs.c
 static unsigned int crt_lc_codepage;
 static int crt_lc_collate_cp;
 static DWORD crt_lc_handle[6];
-static unsigned int crt_setlc_active;
-static unsigned int crt_unguarded_readlc_active;
+static unsigned int crt_setlc_active[2];
+static unsigned int crt_unguarded_readlc_active[2];
 
 namespace tt_crt { int crt_einval(int e = EINVAL); extern int mb_cur_max_var; extern WORD *ctype_ptr; }   /* msvcrt.cpp, msvcrt_str.cpp */
 using tt_crt::crt_einval;
@@ -340,23 +341,32 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     return li;
 }
 
-std::atomic<crt_locinfo *> c_locinfo, global_locinfo;
-/* crt_pctype_fast follows the global locale until a thread gets its own (then NULL for good: every is*() asks
-   current()). Locale data is interned and never freed, so a reader may keep a table it loaded. */
-static std::atomic<bool> per_thread_used;
-static crt_locinfo *crt_locinfo_fast;
-static pthread_mutex_t pctype_fast_lock = PTHREAD_MUTEX_INITIALIZER;
-static void pctype_fast_refresh(void)
+std::atomic<crt_locinfo *> c_locinfo;
+/* Independent locale state per CRT (Win11 26100 RUN22 FF 2: msvcrt.dll and ucrtbase.dll share nothing).
+ * Index 0 = msvcrt.dll, 1 = ucrtbase.dll. crt_pctype_fast[u] follows that CRT's global locale until a
+ * thread enables per-thread locale in that CRT (then NULL for good: every is*() asks current(u)). */
+struct crt_locale_state {
+    std::atomic<crt_locinfo *> global_locinfo{nullptr};
+    std::atomic<bool> per_thread_used{false};
+    crt_locinfo *locinfo_fast{nullptr};
+    std::atomic<int> default_per_thread{0};
+    std::atomic<bool> locale_ever_changed{false};
+    pthread_mutex_t pctype_fast_lock = PTHREAD_MUTEX_INITIALIZER;
+};
+crt_locale_state loc_state[2];
+static void pctype_fast_refresh(bool ucrt)
 {
-    pthread_mutex_lock(&pctype_fast_lock);   /* the global locale is read under the lock: the last refresh wins */
-    crt_locinfo *g = global_locinfo.load(std::memory_order_acquire);
+    int u = ucrt ? 1 : 0;
+    crt_locale_state &st = loc_state[u];
+    pthread_mutex_lock(&st.pctype_fast_lock);   /* the global locale is read under the lock: the last refresh wins */
+    crt_locinfo *g = st.global_locinfo.load(std::memory_order_acquire);
     if (!g) g = c_locinfo.load(std::memory_order_acquire);
-    if (g && per_thread_used.load(std::memory_order_acquire)) g = nullptr;
-    __atomic_store_n(&crt_locinfo_fast, g, __ATOMIC_RELEASE);
-    __atomic_store_n(&crt_pctype_fast, g ? g->pctype : nullptr, __ATOMIC_RELEASE);
-    __atomic_store_n(&crt_lower_fast, g ? g->pclmap : nullptr, __ATOMIC_RELEASE);
-    __atomic_store_n(&crt_upper_fast, g ? g->pcumap : nullptr, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&pctype_fast_lock);
+    if (g && st.per_thread_used.load(std::memory_order_acquire)) g = nullptr;
+    __atomic_store_n(&st.locinfo_fast, g, __ATOMIC_RELEASE);
+    __atomic_store_n(&crt_pctype_fast[u], g ? g->pctype : nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&crt_lower_fast[u], g ? g->pclmap : nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&crt_upper_fast[u], g ? g->pcumap : nullptr, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&st.pctype_fast_lock);
 }
 void sync_legacy_globals(const crt_locinfo *li);
 crt_locinfo *c_locale()
@@ -366,21 +376,30 @@ crt_locinfo *c_locale()
         cat_spec spec[6];
         li = intern(spec);
         c_locinfo.store(li, std::memory_order_release);
-        if (!global_locinfo.load(std::memory_order_acquire)) sync_legacy_globals(li);
-        pctype_fast_refresh();
+        if (!loc_state[0].global_locinfo.load(std::memory_order_acquire)) sync_legacy_globals(li);
+        pctype_fast_refresh(false);
+        pctype_fast_refresh(true);
     }
     return li;
 }
-/* _configthreadlocale: per-thread locales; the global default applies to threads that never chose */
-std::atomic<int> default_per_thread;
-__thread int thread_mode;            /* 0 = the default, 1 = per thread, 2 = global */
-__thread crt_locinfo *thread_locinfo;
-bool per_thread() { return thread_mode ? thread_mode == 1 : default_per_thread.load(std::memory_order_relaxed); }
-crt_locinfo *global() { crt_locinfo *g = global_locinfo.load(std::memory_order_acquire); return g ? g : c_locale(); }
-crt_locinfo *current()
+/* _configthreadlocale: per-thread locales per CRT; the global default applies to threads that never chose */
+__thread int thread_mode[2];            /* 0 = the default, 1 = per thread, 2 = global */
+__thread crt_locinfo *thread_locinfo[2];
+bool per_thread(bool ucrt)
 {
-    if (per_thread()) { if (!thread_locinfo) thread_locinfo = global(); return thread_locinfo; }
-    return global();
+    int u = ucrt ? 1 : 0;
+    return thread_mode[u] ? thread_mode[u] == 1 : loc_state[u].default_per_thread.load(std::memory_order_relaxed) != 0;
+}
+crt_locinfo *global(bool ucrt)
+{
+    crt_locinfo *g = loc_state[ucrt ? 1 : 0].global_locinfo.load(std::memory_order_acquire);
+    return g ? g : c_locale();
+}
+crt_locinfo *current(bool ucrt)
+{
+    int u = ucrt ? 1 : 0;
+    if (per_thread(ucrt)) { if (!thread_locinfo[u]) thread_locinfo[u] = global(ucrt); return thread_locinfo[u]; }
+    return global(ucrt);
 }
 void sync_legacy_globals(const crt_locinfo *li)
 {
@@ -391,13 +410,14 @@ void sync_legacy_globals(const crt_locinfo *li)
     __atomic_store_n(&tt_crt::ctype_ptr, (WORD *)li->pctype, __ATOMIC_RELEASE);
     __atomic_store_n(&tt_crt::mb_cur_max_var, li->mb_cur_max, __ATOMIC_RELEASE);
 }
-void set_current(crt_locinfo *li)
+void set_current(bool ucrt, crt_locinfo *li)
 {
-    if (per_thread()) thread_locinfo = li;
+    int u = ucrt ? 1 : 0;
+    if (per_thread(ucrt)) thread_locinfo[u] = li;
     else {
-        global_locinfo.store(li, std::memory_order_release);
-        sync_legacy_globals(li);
-        pctype_fast_refresh();
+        loc_state[u].global_locinfo.store(li, std::memory_order_release);
+        if (!ucrt) sync_legacy_globals(li);
+        pctype_fast_refresh(ucrt);
     }
 }
 
@@ -549,45 +569,47 @@ void spec_from(const crt_locinfo *li, cat_spec *spec)
 }
 } // namespace
 
-static CDECL __attribute__((noinline, cold)) crt_locinfo *current_slow_ms(void) { return current(); }
-static inline crt_locinfo *current_fast_ms(void)
+static CDECL __attribute__((noinline, cold)) crt_locinfo *current_slow_ms(void) { return current(false); }
+static CDECL __attribute__((noinline, cold)) crt_locinfo *ucrt_current_slow_ms(void) { return current(true); }
+template <bool U = false> static inline crt_locinfo *current_fast_ms(void)
 {
-    crt_locinfo *li = __atomic_load_n(&crt_locinfo_fast, __ATOMIC_ACQUIRE);
-    return __builtin_expect(li != nullptr, 1) ? li : current_slow_ms();
+    crt_locinfo *li = __atomic_load_n(&loc_state[U ? 1 : 0].locinfo_fast, __ATOMIC_ACQUIRE);
+    return __builtin_expect(li != nullptr, 1) ? li : (U ? ucrt_current_slow_ms() : current_slow_ms());
 }
-crt_locinfo *crt_locinfo_of(void *locale)
+crt_locinfo *crt_locinfo_of(void *locale, bool ucrt)
 {
-    if (!locale) return current_fast_ms();
+    if (!locale) return ucrt ? current_fast_ms<true>() : current_fast_ms<false>();
     char *p = (char *)((crt_locale_struct *)locale)->locinfo;
     if (((uintptr_t)p & 63) == 32 && *(uint64_t *)(p - 32) == MS_LOCINFO_MAGIC) p -= offsetof(crt_locinfo, ms) + 32;
     return (crt_locinfo *)p;
 }
 const tt_nls_locale *crt_category(crt_locinfo *li, int cat) { return li->cat[cat]; }
-const char *crt_decimal_point(void *locale) { return crt_locinfo_of(locale)->lconv->decimal_point; }
-const WCHAR *crt_decimal_point_w(void *locale) { return crt_locinfo_of(locale)->lconv->W_decimal_point; }
-const crt_lc_time_data *crt_time_data(void *locale) { return crt_locinfo_of(locale)->lc_time_curr; }
+const char *crt_decimal_point(void *locale, bool ucrt) { return crt_locinfo_of(locale, ucrt)->lconv->decimal_point; }
+const WCHAR *crt_decimal_point_w(void *locale, bool ucrt) { return crt_locinfo_of(locale, ucrt)->lconv->W_decimal_point; }
+const crt_lc_time_data *crt_time_data(void *locale, bool ucrt) { return crt_locinfo_of(locale, ucrt)->lc_time_curr; }
 
 /* ================================================================== setlocale and friends */
 
-static std::atomic<bool> locale_ever_changed;
-namespace tt_crt { bool crt_locale_was_changed(void) { return locale_ever_changed.load(std::memory_order_acquire); } }
+namespace tt_crt { bool crt_locale_was_changed(bool ucrt) { return loc_state[ucrt ? 1 : 0].locale_ever_changed.load(std::memory_order_acquire); } }
 
 template <crt_dll D> static char *setlocale_(int cat, const char *s, bool ucrt)
 {
     if (cat < 0 || cat > 5) { crt_refuse<D>(); return nullptr; }
-    crt_locinfo *cur = current();
+    tt::KeepErrno ke;
+    crt_locinfo *cur = current(ucrt);
     if (!s) return cur->lc_category[cat].locale;
-    __atomic_add_fetch(&crt_setlc_active, 1, __ATOMIC_ACQ_REL);
+    int u = ucrt ? 1 : 0;
+    __atomic_add_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
     cat_spec spec[6];
     spec_from(cur, spec);
     if (!apply(cat, s, spec, ucrt)) {
-        __atomic_sub_fetch(&crt_setlc_active, 1, __ATOMIC_ACQ_REL);
+        __atomic_sub_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
         return nullptr;
     }
     crt_locinfo *li = intern(spec);
-    if (li != c_locale()) locale_ever_changed.store(true, std::memory_order_release);
-    set_current(li);
-    __atomic_sub_fetch(&crt_setlc_active, 1, __ATOMIC_ACQ_REL);
+    if (li != c_locale()) loc_state[u].locale_ever_changed.store(true, std::memory_order_release);
+    set_current(ucrt, li);
+    __atomic_sub_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
     return li->lc_category[cat].locale;
 }
 static CDECL char *tt_setlocale(int cat, const char *s) { return setlocale_<CRT_MSVCRT>(cat, s, false); }
@@ -612,20 +634,20 @@ void crt_lconv_init_unsigned(void)
 }
 void tt_crt_locale_startup(void)
 {
-    if (!global_locinfo.load(std::memory_order_acquire)) {
+    if (!loc_state[0].global_locinfo.load(std::memory_order_acquire)) {
         unsigned cp = c_locale_cp();
         __atomic_store_n(&crt_lc_codepage, cp, __ATOMIC_RELEASE);
         __atomic_store_n(&crt_lc_collate_cp, (int)cp, __ATOMIC_RELEASE);
     }
 }
 __attribute__((constructor)) static void crt_locale_init_globals(void) { tt_crt_locale_startup(); }
-static CDECL unsigned int tt____setlc_active_func(void) { return __atomic_load_n(&crt_setlc_active, __ATOMIC_ACQUIRE); }
-static CDECL unsigned int *tt____unguarded_readlc_active_add_func(void) { return &crt_unguarded_readlc_active; }
+template <bool U> static CDECL unsigned int setlc_active_func_(void) { return __atomic_load_n(&crt_setlc_active[U ? 1 : 0], __ATOMIC_ACQUIRE); }
+template <bool U> static CDECL unsigned int *unguarded_readlc_active_add_func_(void) { return &crt_unguarded_readlc_active[U ? 1 : 0]; }
 static WCHAR *wsetlocale_(int cat, const WCHAR *s, bool ucrt)
 {
     if (cat < 0 || cat > 5) { crt_einval(); return nullptr; }
     if (s) { std::string a = u8(s); if (!setlocale_<CRT_SHARED>(cat, a.c_str(), ucrt)) return nullptr; }
-    return current()->lc_category[cat].wlocale;
+    return current(ucrt)->lc_category[cat].wlocale;
 }
 static CDECL WCHAR *tt__wsetlocale(int cat, const WCHAR *s) { return wsetlocale_(cat, s, false); }
 static CDECL WCHAR *ucrt__wsetlocale(int cat, const WCHAR *s) { return wsetlocale_(cat, s, true); }
@@ -647,33 +669,34 @@ static crt_locale_struct *wmake_locale(int cat, const WCHAR *s, bool ucrt) { if 
 static CDECL void *ucrt__wcreate_locale(int cat, const WCHAR *s) { return wmake_locale(cat, s, true); }
 static CDECL void *tt__wcreate_locale(int cat, const WCHAR *s) { return ms_locale(wmake_locale(cat, s, false)); }
 static CDECL void tt__free_locale(void *l) { if (l) tt_heap_free(l); }
-static crt_locale_struct *current_locale(void)
+static crt_locale_struct *current_locale(bool ucrt)
 {
     crt_locale_struct *l = (crt_locale_struct *)tt_heap_alloc(sizeof *l, false);
-    if (l) { l->locinfo = current(); l->mbcinfo = &utf8_mbc; }
+    if (l) { l->locinfo = current(ucrt); l->mbcinfo = &utf8_mbc; }
     return l;
 }
-static CDECL void *ucrt__get_current_locale(void) { return current_locale(); }
-static CDECL void *tt__get_current_locale(void) { return ms_locale(current_locale()); }
+static CDECL void *ucrt__get_current_locale(void) { return current_locale(true); }
+static CDECL void *tt__get_current_locale(void) { return ms_locale(current_locale(false)); }
 /* _ENABLE_PER_THREAD_LOCALE 1, _DISABLE_PER_THREAD_LOCALE 2, *_GLOBAL 0x100 / 0x200, -1 resets to the default */
-static CDECL int tt__configthreadlocale(int mode)
+template <bool U> static CDECL int configthreadlocale_(int mode)
 {
-    int old = per_thread() ? 1 : 2;
-    if (mode == 1 || mode == 0x100) { per_thread_used.store(true, std::memory_order_release); pctype_fast_refresh(); }
+    int u = U ? 1 : 0;
+    int old = per_thread(U) ? 1 : 2;
+    if (mode == 1 || mode == 0x100) { loc_state[u].per_thread_used.store(true, std::memory_order_release); pctype_fast_refresh(U); }
     switch (mode) {
     case 0: break;
-    case 1: if (!per_thread()) thread_locinfo = global(); thread_mode = 1; break;
-    case 2: thread_mode = 2; break;
-    case 0x100: default_per_thread = 1; break;
-    case 0x200: default_per_thread = 0; break;
-    case -1: thread_mode = 0; default_per_thread = 0; break;
+    case 1: if (!per_thread(U)) thread_locinfo[u] = global(U); thread_mode[u] = 1; break;
+    case 2: thread_mode[u] = 2; break;
+    case 0x100: loc_state[u].default_per_thread = 1; break;
+    case 0x200: loc_state[u].default_per_thread = 0; break;
+    case -1: thread_mode[u] = 0; loc_state[u].default_per_thread = 0; break;
     default: crt_einval(); return -1;
     }
     return old;
 }
-static CDECL void *tt_localeconv(void) { return current()->lconv; }
-unsigned crt_ctype_cp(void *locale) { return crt_locinfo_of(locale)->lc_codepage; }
-unsigned crt_time_cp(void *locale) { return crt_locinfo_of(locale)->lc_time_cp; }
+template <bool U> static CDECL void *localeconv_(void) { return current(U)->lconv; }
+unsigned crt_ctype_cp(void *locale, bool ucrt) { return crt_locinfo_of(locale, ucrt)->lc_codepage; }
+unsigned crt_time_cp(void *locale, bool ucrt) { return crt_locinfo_of(locale, ucrt)->lc_time_cp; }
 int crt_mb_char(unsigned cp, const char *s, size_t n, WCHAR *w)
 {
     if (!n) return -2;
@@ -737,21 +760,109 @@ std::string crt_to_narrow(unsigned cp, const WCHAR *w, size_t n)
     for (size_t i = 0; i < n; i++) r.push_back(w[i] > 0xFF ? '?' : (char)w[i]);
     return r;
 }
-static CDECL unsigned tt____lc_codepage_func(void) { return current_fast_ms()->lc_codepage; }
-static CDECL unsigned tt___lc_codepage_func_dummy(void) { return current_fast_ms()->lc_codepage; }
-static CDECL int tt____mb_cur_max_func(void) { return current_fast_ms()->mb_cur_max; }
-static CDECL int tt____mb_cur_max_l_func(void *l) { return l ? crt_locinfo_of(l)->mb_cur_max : current_fast_ms()->mb_cur_max; }
-static CDECL unsigned tt____lc_collate_cp_func(void) { return current_fast_ms()->lc_collate_cp; }
-static CDECL WCHAR **tt____lc_locale_name_func(void) { return current_fast_ms()->locale_name; }
-static CDECL unsigned *tt____lc_handle_func(void) { return current_fast_ms()->lcid; }
-static CDECL const WORD *tt___pctype_func(void) { return current_fast_ms()->pctype; }
-const unsigned short *crt_pctype_of(void *locale) { return crt_locinfo_of(locale)->pctype; }
-const unsigned short *crt_pctype_fast;
-CDECL const unsigned short *crt_pctype_slow(void) { return current()->pctype; }
-const unsigned char *crt_lower_fast, *crt_upper_fast, *crt_lower_ascii, *crt_upper_ascii;
-CDECL const unsigned char *crt_lower_slow(void) { return current()->pclmap; }
-CDECL const unsigned char *crt_upper_slow(void) { return current()->pcumap; }
-const unsigned char *crt_case_of(void *locale, bool upper) { crt_locinfo *li = crt_locinfo_of(locale); return upper ? li->pcumap : li->pclmap; }
+template <bool U> static CDECL unsigned lc_codepage_func_(void) { return current_fast_ms<U>()->lc_codepage; }
+template <bool U> static CDECL int mb_cur_max_func_(void) { return current_fast_ms<U>()->mb_cur_max; }
+template <bool U> static CDECL int mb_cur_max_l_func_(void *l) { return l ? crt_locinfo_of(l, U)->mb_cur_max : current_fast_ms<U>()->mb_cur_max; }
+template <bool U> static CDECL unsigned lc_collate_cp_func_(void) { return current_fast_ms<U>()->lc_collate_cp; }
+template <bool U> static CDECL WCHAR **lc_locale_name_func_(void) { return current_fast_ms<U>()->locale_name; }
+template <bool U> static CDECL unsigned *lc_handle_func_(void) { return current_fast_ms<U>()->lcid; }
+template <bool U> static CDECL const WORD *pctype_func_(void) { return current_fast_ms<U>()->pctype; }
+const unsigned short *crt_pctype_of(void *locale, bool ucrt) { return crt_locinfo_of(locale, ucrt)->pctype; }
+const unsigned short *crt_pctype_fast[2];
+CDECL const unsigned short *crt_pctype_slow(void) { return current(false)->pctype; }
+CDECL const unsigned short *ucrt_pctype_slow(void) { return current(true)->pctype; }
+const unsigned char *crt_lower_fast[2], *crt_upper_fast[2], *crt_lower_ascii, *crt_upper_ascii;
+CDECL const unsigned char *crt_lower_slow(void) { return current(false)->pclmap; }
+CDECL const unsigned char *crt_upper_slow(void) { return current(false)->pcumap; }
+CDECL const unsigned char *ucrt_lower_slow(void) { return current(true)->pclmap; }
+CDECL const unsigned char *ucrt_upper_slow(void) { return current(true)->pcumap; }
+const unsigned char *crt_case_of(void *locale, bool upper, bool ucrt) { crt_locinfo *li = crt_locinfo_of(locale, ucrt); return upper ? li->pcumap : li->pclmap; }
+
+/* ucrtbase.dll narrow ctype & case entries using UCRT's own locale state (msvcrt's live in msvcrt_str.cpp/msvcrt.cpp) */
+static CDECL __attribute__((noinline, cold)) int ucrt_case_compat_slow_ms(void *loc, const unsigned char *map, int c, bool upper)
+{
+    if (c >= -128 && c < -1) {
+        unsigned cp = crt_ctype_cp(loc, true);
+        if (cp != 0 && cp != 65001) {
+            errno = 42 /* EILSEQ */;
+            if (crt_pctype_of(loc, true)[(unsigned char)c] & 0x8000 /* _LEADBYTE */) return c;
+            return map[(unsigned char)c];
+        }
+        if (cp == 0 && !loc && tt_crt::crt_locale_was_changed(true)) {
+            errno = 42 /* EILSEQ */;
+            if (const cp_table *t = tt_acp != 65001 ? tt_cp_find(tt_acp) : nullptr) {
+                char in = (char)c, out = 0;
+                WCHAR w = 0, w2 = 0;
+                if (tt_cp_mbstowcs(t, 8 /* MB_ERR_INVALID_CHARS */, &in, 1, &w, 1) == 1) {
+                    tt_nls_case(nullptr, upper, &w, 1, &w2, 1);
+                    if (tt_utf16_to_mb(tt_acp, &w2, 1, &out, 1) == 1) return (unsigned char)out;
+                }
+            }
+        }
+    }
+    return c;
+}
+static CDECL __attribute__((noinline, cold)) int ucrt_case_l_slow_ms(int c, void *loc, bool upper)
+{
+    const unsigned char *map = crt_case_of(loc, upper, true);
+    if ((unsigned)c < 256u) return map[c];
+    return ucrt_case_compat_slow_ms(loc, map, c, upper);
+}
+static CDECL __attribute__((no_stack_protector)) int ucrt_tolower(int c)
+{
+    const unsigned char *map = crt_lower_cur<true>();
+    if (__builtin_expect((unsigned)c < 256u, 1)) return map[c];
+    return ucrt_case_compat_slow_ms(nullptr, map, c, false);
+}
+static CDECL __attribute__((no_stack_protector)) int ucrt_toupper(int c)
+{
+    const unsigned char *map = crt_upper_cur<true>();
+    if (__builtin_expect((unsigned)c < 256u, 1)) return map[c];
+    return ucrt_case_compat_slow_ms(nullptr, map, c, true);
+}
+static CDECL __attribute__((no_stack_protector)) int ucrt__tolower_l(int c, void *loc)
+{
+    if (__builtin_expect(!loc && (unsigned)c < 256u, 1)) return crt_lower_cur<true>()[c];
+    return ucrt_case_l_slow_ms(c, loc, false);
+}
+static CDECL __attribute__((no_stack_protector)) int ucrt__toupper_l(int c, void *loc)
+{
+    if (__builtin_expect(!loc && (unsigned)c < 256u, 1)) return crt_upper_cur<true>()[c];
+    return ucrt_case_l_slow_ms(c, loc, true);
+}
+static inline int ucrt_ct(int c, int m) { return crt_ctype(crt_pctype_cur<true>(), c, m); }
+static CDECL __attribute__((noinline, cold)) const unsigned short *ucrt_pctype_loc_ms(void *l) { return crt_pctype_of(l, true); }
+static inline __attribute__((always_inline)) int ucrt_ct_l(int c, void *l, int m)
+{
+    const unsigned short *tab = __builtin_expect(!l, 1) ? crt_pctype_cur<true>() : ucrt_pctype_loc_ms(l);
+    return crt_ctype(tab, c, m);
+}
+static CDECL __attribute__((no_stack_protector)) int ucrt_isalpha(int c) { return ucrt_ct(c, 0x103); }
+static CDECL __attribute__((no_stack_protector)) int ucrt_isdigit(int c) { return ucrt_ct(c, 4); }
+static CDECL __attribute__((no_stack_protector)) int ucrt_isalnum(int c) { return ucrt_ct(c, 0x107); }
+static CDECL __attribute__((no_stack_protector)) int ucrt_isspace(int c) { return ucrt_ct(c, 8); }
+static CDECL __attribute__((no_stack_protector)) int ucrt_isupper(int c) { return ucrt_ct(c, 1); }
+static CDECL __attribute__((no_stack_protector)) int ucrt_islower(int c) { return ucrt_ct(c, 2); }
+static CDECL __attribute__((no_stack_protector)) int ucrt_isxdigit(int c) { return ucrt_ct(c, 0x80); }
+static CDECL __attribute__((no_stack_protector)) int ucrt_ispunct(int c) { return ucrt_ct(c, 0x10); }
+static CDECL __attribute__((no_stack_protector)) int ucrt_isprint(int c) { return ucrt_ct(c, 0x157); }
+static CDECL __attribute__((no_stack_protector)) int ucrt_isgraph(int c) { return ucrt_ct(c, 0x117); }
+static CDECL __attribute__((no_stack_protector)) int ucrt_iscntrl(int c) { return ucrt_ct(c, 0x20); }
+static CDECL __attribute__((no_stack_protector)) int ucrt_isblank(int c) { return c == '\t' ? 0x40 : ucrt_ct(c, 0x40); }
+static CDECL __attribute__((no_stack_protector)) int ucrt__isctype(int c, int m) { return ucrt_ct(c, m); }
+static CDECL __attribute__((no_stack_protector)) int ucrt__isctype_l(int c, int m, void *l) { return ucrt_ct_l(c, l, m); }
+static CDECL __attribute__((no_stack_protector)) int ucrt__ispunct_l(int c, void *l) { return ucrt_ct_l(c, l, 0x10); }
+static CDECL __attribute__((no_stack_protector)) int ucrt__isblank_l(int c, void *l) { return ucrt_ct_l(c, l, 0x40); }
+static CDECL __attribute__((no_stack_protector)) int ucrt__isalnum_l(int c, void *l) { return ucrt_ct_l(c, l, 0x107); }
+static CDECL __attribute__((no_stack_protector)) int ucrt__isalpha_l(int c, void *l) { return ucrt_ct_l(c, l, 0x103); }
+static CDECL __attribute__((no_stack_protector)) int ucrt__iscntrl_l(int c, void *l) { return ucrt_ct_l(c, l, 0x20); }
+static CDECL __attribute__((no_stack_protector)) int ucrt__isdigit_l(int c, void *l) { return ucrt_ct_l(c, l, 4); }
+static CDECL __attribute__((no_stack_protector)) int ucrt__isgraph_l(int c, void *l) { return ucrt_ct_l(c, l, 0x117); }
+static CDECL __attribute__((no_stack_protector)) int ucrt__islower_l(int c, void *l) { return ucrt_ct_l(c, l, 2); }
+static CDECL __attribute__((no_stack_protector)) int ucrt__isprint_l(int c, void *l) { return ucrt_ct_l(c, l, 0x157); }
+static CDECL __attribute__((no_stack_protector)) int ucrt__isspace_l(int c, void *l) { return ucrt_ct_l(c, l, 8); }
+static CDECL __attribute__((no_stack_protector)) int ucrt__isupper_l(int c, void *l) { return ucrt_ct_l(c, l, 1); }
+static CDECL __attribute__((no_stack_protector)) int ucrt__isxdigit_l(int c, void *l) { return ucrt_ct_l(c, l, 0x80); }
 
 /* ================================================================== collation */
 namespace {
@@ -792,10 +903,10 @@ int wascii_icmp(const WCHAR *a, const WCHAR *b, size_t n)
     return 0;
 }
 size_t wcsnlen_(const WCHAR *s, size_t n) { size_t i = 0; while (i < n && s[i]) i++; return i; }
-template <crt_dll D = CRT_SHARED> int coll_a(const char *a, const char *b, size_t n, bool ci, void *loc)
+template <crt_dll D = CRT_SHARED, bool U = (D == CRT_UCRT)> int coll_a(const char *a, const char *b, size_t n, bool ci, void *loc)
 {
     if (!a || !b) { crt_refuse<D>(); return NLSCMPERROR; }
-    crt_locinfo *li = crt_locinfo_of(loc);
+    crt_locinfo *li = crt_locinfo_of(loc, U);
     const tt_nls_locale *l = li->cat[CRT_LC_COLLATE];
     if (!l) {
         if (ci) return ascii_icmp(a, b, n);
@@ -810,10 +921,10 @@ template <crt_dll D = CRT_SHARED> int coll_a(const char *a, const char *b, size_
     errno = saved;
     return r - 2;
 }
-template <crt_dll D = CRT_SHARED> int coll_w(const WCHAR *a, const WCHAR *b, size_t n, bool ci, void *loc)
+template <crt_dll D = CRT_SHARED, bool U = (D == CRT_UCRT)> int coll_w(const WCHAR *a, const WCHAR *b, size_t n, bool ci, void *loc)
 {
     if (!a || !b) { crt_refuse<D>(); return NLSCMPERROR; }
-    const tt_nls_locale *l = crt_locinfo_of(loc)->cat[CRT_LC_COLLATE];
+    const tt_nls_locale *l = crt_locinfo_of(loc, U)->cat[CRT_LC_COLLATE];
     if (!l) {
         if (ci) return wascii_icmp(a, b, n);
         for (size_t i = 0; i < n; i++) { if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1; if (!a[i]) break; }
@@ -825,22 +936,22 @@ template <crt_dll D = CRT_SHARED> int coll_w(const WCHAR *a, const WCHAR *b, siz
     return r - 2;
 }
 }
-template <crt_dll D> static CDECL int tt_strcoll(const char *a, const char *b) { return coll_a<D>(a, b, PTRDIFF_MAX, false, nullptr); }
-static CDECL int tt__strcoll_l(const char *a, const char *b, void *l) { return coll_a(a, b, SIZE_MAX, false, l); }
-template <crt_dll D> static CDECL int tt__stricoll(const char *a, const char *b) { return coll_a<D>(a, b, PTRDIFF_MAX, true, nullptr); }
-static CDECL int tt__stricoll_l(const char *a, const char *b, void *l) { return coll_a(a, b, SIZE_MAX, true, l); }
-template <crt_dll D> static CDECL int tt__strncoll(const char *a, const char *b, size_t n) { if (D != CRT_SHARED && n > INT_MAX) { crt_refuse<D>(); return NLSCMPERROR; } return coll_a<D>(a, b, n, false, nullptr); }
-static CDECL int tt__strncoll_l(const char *a, const char *b, size_t n, void *l) { return coll_a(a, b, n, false, l); }
-template <crt_dll D> static CDECL int tt__strnicoll(const char *a, const char *b, size_t n) { if (D != CRT_SHARED && n > INT_MAX) { crt_refuse<D>(); return NLSCMPERROR; } return coll_a<D>(a, b, n, true, nullptr); }
-static CDECL int tt__strnicoll_l(const char *a, const char *b, size_t n, void *l) { return coll_a(a, b, n, true, l); }
-template <crt_dll D> static CDECL int tt_wcscoll(const WCHAR *a, const WCHAR *b) { return coll_w<D>(a, b, SIZE_MAX, false, nullptr); }
-static CDECL int tt__wcscoll_l(const WCHAR *a, const WCHAR *b, void *l) { return coll_w(a, b, SIZE_MAX, false, l); }
-template <crt_dll D> static CDECL int tt__wcsicoll(const WCHAR *a, const WCHAR *b) { return coll_w<D>(a, b, SIZE_MAX, true, nullptr); }
-static CDECL int tt__wcsicoll_l(const WCHAR *a, const WCHAR *b, void *l) { return coll_w(a, b, SIZE_MAX, true, l); }
-static CDECL int tt__wcsncoll(const WCHAR *a, const WCHAR *b, size_t n) { return coll_w(a, b, n, false, nullptr); }
-static CDECL int tt__wcsncoll_l(const WCHAR *a, const WCHAR *b, size_t n, void *l) { return coll_w(a, b, n, false, l); }
-static CDECL int tt__wcsnicoll(const WCHAR *a, const WCHAR *b, size_t n) { return coll_w(a, b, n, true, nullptr); }
-static CDECL int tt__wcsnicoll_l(const WCHAR *a, const WCHAR *b, size_t n, void *l) { return coll_w(a, b, n, true, l); }
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt_strcoll(const char *a, const char *b) { return coll_a<D, U>(a, b, PTRDIFF_MAX, false, nullptr); }
+template <bool U> static CDECL int strcoll_l_(const char *a, const char *b, void *l) { return coll_a<CRT_SHARED, U>(a, b, SIZE_MAX, false, l); }
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt__stricoll(const char *a, const char *b) { return coll_a<D, U>(a, b, PTRDIFF_MAX, true, nullptr); }
+template <bool U> static CDECL int stricoll_l_(const char *a, const char *b, void *l) { return coll_a<CRT_SHARED, U>(a, b, SIZE_MAX, true, l); }
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt__strncoll(const char *a, const char *b, size_t n) { if (D != CRT_SHARED && n > INT_MAX) { crt_refuse<D>(); return NLSCMPERROR; } return coll_a<D, U>(a, b, n, false, nullptr); }
+template <bool U> static CDECL int strncoll_l_(const char *a, const char *b, size_t n, void *l) { return coll_a<CRT_SHARED, U>(a, b, n, false, l); }
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt__strnicoll(const char *a, const char *b, size_t n) { if (D != CRT_SHARED && n > INT_MAX) { crt_refuse<D>(); return NLSCMPERROR; } return coll_a<D, U>(a, b, n, true, nullptr); }
+template <bool U> static CDECL int strnicoll_l_(const char *a, const char *b, size_t n, void *l) { return coll_a<CRT_SHARED, U>(a, b, n, true, l); }
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt_wcscoll(const WCHAR *a, const WCHAR *b) { return coll_w<D, U>(a, b, SIZE_MAX, false, nullptr); }
+template <bool U> static CDECL int wcscoll_l_(const WCHAR *a, const WCHAR *b, void *l) { return coll_w<CRT_SHARED, U>(a, b, SIZE_MAX, false, l); }
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt__wcsicoll(const WCHAR *a, const WCHAR *b) { return coll_w<D, U>(a, b, SIZE_MAX, true, nullptr); }
+template <bool U> static CDECL int wcsicoll_l_(const WCHAR *a, const WCHAR *b, void *l) { return coll_w<CRT_SHARED, U>(a, b, SIZE_MAX, true, l); }
+template <bool U> static CDECL int wcsncoll_(const WCHAR *a, const WCHAR *b, size_t n) { return coll_w<CRT_SHARED, U>(a, b, n, false, nullptr); }
+template <bool U> static CDECL int wcsncoll_l_(const WCHAR *a, const WCHAR *b, size_t n, void *l) { return coll_w<CRT_SHARED, U>(a, b, n, false, l); }
+template <bool U> static CDECL int wcsnicoll_(const WCHAR *a, const WCHAR *b, size_t n) { return coll_w<CRT_SHARED, U>(a, b, n, true, nullptr); }
+template <bool U> static CDECL int wcsnicoll_l_(const WCHAR *a, const WCHAR *b, size_t n, void *l) { return coll_w<CRT_SHARED, U>(a, b, n, true, l); }
 
 /* strxfrm: the LCMAP_SORTKEY bytes (wcsxfrm stores one byte per wide character); the result is the
  * length without the terminator, the buffer only written when it fits */
@@ -862,10 +973,10 @@ static size_t xfrm(void *d, size_t n, const WCHAR *w, int wn, const tt_nls_local
     return (size_t)need - 1;
 }
 /* no room is no error (sweep324 p3.strxfrm short, p3.wcsxfrm short); the _l ones: no recording, so ERANGE as before */
-template <bool asked> static CDECL size_t strxfrm_(char *d, const char *s, size_t n, void *loc)
+template <bool asked, bool U> static CDECL size_t strxfrm_(char *d, const char *s, size_t n, void *loc)
 {
     if (!s || (n && !d) || n > INT_MAX) { crt_einval(); return INT_MAX; }
-    crt_locinfo *li = crt_locinfo_of(loc);
+    crt_locinfo *li = crt_locinfo_of(loc, U);
     const tt_nls_locale *l = li->cat[CRT_LC_COLLATE];
     size_t len = strlen(s);
     if (!l) {
@@ -877,23 +988,23 @@ template <bool asked> static CDECL size_t strxfrm_(char *d, const char *s, size_
     if (__builtin_expect(w.bad, 0)) { if (n) d[0] = 0; errno = 42 /* EILSEQ */; return INT_MAX; }
     return xfrm(d, n, w.p, w.n, l, false, saved);
 }
-static CDECL size_t tt__strxfrm_l(char *d, const char *s, size_t n, void *l) { return strxfrm_<false>(d, s, n, l); }
-static CDECL size_t tt_strxfrm(char *d, const char *s, size_t n) { return strxfrm_<true>(d, s, n, nullptr); }
-template <bool asked> static CDECL size_t wcsxfrm_(WCHAR *d, const WCHAR *s, size_t n, void *loc)
+template <bool U> static CDECL size_t strxfrm_l_(char *d, const char *s, size_t n, void *l) { return strxfrm_<false, U>(d, s, n, l); }
+template <bool U> static CDECL size_t strxfrm_cur_(char *d, const char *s, size_t n) { return strxfrm_<true, U>(d, s, n, nullptr); }
+template <bool asked, bool U> static CDECL size_t wcsxfrm_(WCHAR *d, const WCHAR *s, size_t n, void *loc)
 {
     if (!s || (n && !d) || n > INT_MAX) { crt_einval(); return INT_MAX; }
-    const tt_nls_locale *l = crt_locinfo_of(loc)->cat[CRT_LC_COLLATE];
+    const tt_nls_locale *l = crt_locinfo_of(loc, U)->cat[CRT_LC_COLLATE];
     size_t len = tt_wcslen(s);
     if (!l) { if (len < n) tt_copy_measured(d, s, len); else if (asked) memcpy(d, s, n * sizeof *d); else if (n) errno = ERANGE; return len; }
     return xfrm(d, n, s, (int)len, l, true, errno);
 }
-static CDECL size_t tt__wcsxfrm_l(WCHAR *d, const WCHAR *s, size_t n, void *l) { return wcsxfrm_<false>(d, s, n, l); }
-static CDECL size_t tt_wcsxfrm(WCHAR *d, const WCHAR *s, size_t n) { return wcsxfrm_<true>(d, s, n, nullptr); }
+template <bool U> static CDECL size_t wcsxfrm_l_(WCHAR *d, const WCHAR *s, size_t n, void *l) { return wcsxfrm_<false, U>(d, s, n, l); }
+template <bool U> static CDECL size_t wcsxfrm_cur_(WCHAR *d, const WCHAR *s, size_t n) { return wcsxfrm_<true, U>(d, s, n, nullptr); }
 
 /* ================================================================== wide case mapping: ASCII in "C", Unicode otherwise */
-static WCHAR wcase(WCHAR c, bool upper, void *loc)
+static WCHAR wcase(WCHAR c, bool upper, void *loc, bool ucrt)
 {
-    if (c < 0x80 || !crt_locinfo_of(loc)->cat[CRT_LC_CTYPE]) {
+    if (c < 0x80 || !crt_locinfo_of(loc, ucrt)->cat[CRT_LC_CTYPE]) {
         if (upper) return c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c;
         return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c;
     }
@@ -901,26 +1012,26 @@ static WCHAR wcase(WCHAR c, bool upper, void *loc)
     tt_nls_case(nullptr, upper, &c, 1, &r, 1);
     return r;
 }
-static CDECL WCHAR tt_towupper(WCHAR c) { return wcase(c, true, nullptr); }
-static CDECL WCHAR tt_towlower(WCHAR c) { return wcase(c, false, nullptr); }
-static CDECL WCHAR tt__towupper_l(WCHAR c, void *l) { return wcase(c, true, l); }
-static CDECL WCHAR tt__towlower_l(WCHAR c, void *l) { return wcase(c, false, l); }
-template <crt_dll D> static int wcs_case(WCHAR *s, size_t n, bool upper, void *loc, bool secure)
+template <bool U> static CDECL WCHAR towupper_(WCHAR c) { return wcase(c, true, nullptr, U); }
+template <bool U> static CDECL WCHAR towlower_(WCHAR c) { return wcase(c, false, nullptr, U); }
+template <bool U> static CDECL WCHAR towupper_l_(WCHAR c, void *l) { return wcase(c, true, l, U); }
+template <bool U> static CDECL WCHAR towlower_l_(WCHAR c, void *l) { return wcase(c, false, l, U); }
+template <crt_dll D> static int wcs_case(WCHAR *s, size_t n, bool upper, void *loc, bool secure, bool ucrt)
 {
     if (!s) return crt_refuse<D>();
     size_t len = secure ? wcsnlen_(s, n) : tt_wcslen(s);
     if (secure && len >= n) { s[0] = 0; return crt_refuse<D>(); }
-    for (size_t i = 0; i < len; i++) s[i] = wcase(s[i], upper, loc);
+    for (size_t i = 0; i < len; i++) s[i] = wcase(s[i], upper, loc, ucrt);
     return 0;
 }
-static CDECL WCHAR *tt__wcsupr(WCHAR *s) { wcs_case<CRT_SHARED>(s, 0, true, nullptr, false); return s; }
-static CDECL WCHAR *tt__wcslwr(WCHAR *s) { wcs_case<CRT_SHARED>(s, 0, false, nullptr, false); return s; }
-static CDECL WCHAR *tt__wcsupr_l(WCHAR *s, void *l) { wcs_case<CRT_SHARED>(s, 0, true, l, false); return s; }
-static CDECL WCHAR *tt__wcslwr_l(WCHAR *s, void *l) { wcs_case<CRT_SHARED>(s, 0, false, l, false); return s; }
-template <crt_dll D> static CDECL int tt__wcsupr_s(WCHAR *s, size_t n) { return wcs_case<D>(s, n, true, nullptr, true); }
-template <crt_dll D> static CDECL int tt__wcslwr_s(WCHAR *s, size_t n) { return wcs_case<D>(s, n, false, nullptr, true); }
-static CDECL int tt__wcsupr_s_l(WCHAR *s, size_t n, void *l) { return wcs_case<CRT_SHARED>(s, n, true, l, true); }
-static CDECL int tt__wcslwr_s_l(WCHAR *s, size_t n, void *l) { return wcs_case<CRT_SHARED>(s, n, false, l, true); }
+template <bool U> static CDECL WCHAR *wcsupr_(WCHAR *s) { wcs_case<CRT_SHARED>(s, 0, true, nullptr, false, U); return s; }
+template <bool U> static CDECL WCHAR *wcslwr_(WCHAR *s) { wcs_case<CRT_SHARED>(s, 0, false, nullptr, false, U); return s; }
+template <bool U> static CDECL WCHAR *wcsupr_l_(WCHAR *s, void *l) { wcs_case<CRT_SHARED>(s, 0, true, l, false, U); return s; }
+template <bool U> static CDECL WCHAR *wcslwr_l_(WCHAR *s, void *l) { wcs_case<CRT_SHARED>(s, 0, false, l, false, U); return s; }
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt__wcsupr_s(WCHAR *s, size_t n) { return wcs_case<D>(s, n, true, nullptr, true, U); }
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt__wcslwr_s(WCHAR *s, size_t n) { return wcs_case<D>(s, n, false, nullptr, true, U); }
+template <bool U> static CDECL int wcsupr_s_l_(WCHAR *s, size_t n, void *l) { return wcs_case<CRT_SHARED>(s, n, true, l, true, U); }
+template <bool U> static CDECL int wcslwr_s_l_(WCHAR *s, size_t n, void *l) { return wcs_case<CRT_SHARED>(s, n, false, l, true, U); }
 
 /* ================================================================== numbers */
 
@@ -943,10 +1054,10 @@ template <class T> [[gnu::always_inline]] inline void range_errno(T &r, const ch
  * msvcr* DLLs): blanks, a sign, decimal digits around the locale's decimal point, an exponent after
  * e, E, d or D. No INF/NAN and no hex: those read as no number ("0x1p3" reads "0"). Writes the
  * number for the host parser to out, returns the characters read (0: no number). */
-template <class C> size_t ms_number(const C *s, void *loc, std::string &out)
+template <class C> size_t ms_number(const C *s, void *loc, std::string &out, bool ucrt = false)
 {
     const C *dp;
-    if constexpr (sizeof(C) == 1) dp = crt_decimal_point(loc); else dp = crt_decimal_point_w(loc);
+    if constexpr (sizeof(C) == 1) dp = crt_decimal_point(loc, ucrt); else dp = crt_decimal_point_w(loc, ucrt);
     auto point = [&](const C *p) { size_t i = 0; while (dp[i] && p[i] == dp[i]) i++; return dp[i] ? 0 : i; };
     auto digit = [](C c) { return c >= '0' && c <= '9'; };
     const C *p = s;
@@ -968,11 +1079,11 @@ template <class C> size_t ms_number(const C *s, void *loc, std::string &out)
     }
     return (size_t)(p - s);
 }
-template <class T, bool keep_errno = false, class C> T ms_strto(const C *s, std::type_identity_t<C> **end, void *loc, unsigned rounding = 0, int digits = 19)
+template <class T, bool keep_errno = false, class C> T ms_strto(const C *s, std::type_identity_t<C> **end, void *loc, unsigned rounding = 0, int digits = 19, bool ucrt = false)
 {
     if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; if (end) *end = nullptr; return 0; }
     std::string t;
-    size_t n = ms_number(s, loc, t);
+    size_t n = ms_number(s, loc, t, ucrt);
     if (end) *end = (C *)s + n;
     if (!n) return 0;
     if (sizeof(T) == 8 && t.size() > 19) crt_cut_digits(t.data(), digits);
@@ -1047,7 +1158,7 @@ template <class T, bool keep_errno = false, bool ends = keep_errno, class C> T c
         return 0;
     }
     const C *dp;
-    if constexpr (sizeof(C) == 1) dp = crt_decimal_point(loc); else dp = crt_decimal_point_w(loc);
+    if constexpr (sizeof(C) == 1) dp = crt_decimal_point(loc, true); else dp = crt_decimal_point_w(loc, true);
     char small[128], *t = small, *te;
     const char *text = small;
     std::string big;
@@ -1103,39 +1214,40 @@ static CDECL double tt__wtof(const WCHAR *s) { return ms_strto<double, true>(s, 
 static CDECL double tt__wtof_l(const WCHAR *s, void *l) { return ms_strto<double, true>(s, nullptr, l); }
 /* the bug: _atodbl_l said _OVERFLOW for every ERANGE and nothing for denormals. Below least: _UNDERFLOW; a denormal for msvcrt.dll,
  * for ucrtbase.dll only what is lost (Win11 26100, sweep315 read.*._atodbl.*). Rounding: X87ReadRounding */
-static int atodbl(double *v, char *s, void *l, unsigned rounding, int digits, double least)
+static int atodbl(double *v, char *s, void *l, unsigned rounding, int digits, double least, bool ucrt)
 {
     if (!v || !s) { tt_crt_invalid_parameter(); errno = EINVAL; if (v) *v = 0; return EINVAL; }
     int saved = errno; errno = 0;
-    *v = ms_strto<double>(s, nullptr, l, rounding, digits);
+    *v = ms_strto<double>(s, nullptr, l, rounding, digits, ucrt);
     int err = errno; errno = saved;
     return ato_status(*v, least, err);
 }
-static CDECL int tt__atodbl_l(double *v, char *s, void *l) { return atodbl(v, s, l, 0, 19, 2.2250738585072014e-308); }
+static CDECL int tt__atodbl_l(double *v, char *s, void *l) { return atodbl(v, s, l, 0, 19, 2.2250738585072014e-308, false); }
 static CDECL int tt__atodbl(double *v, char *s) { return tt__atodbl_l(v, s, nullptr); }
-static CDECL int ucrt__atodbl_l(double *v, char *s, void *l) { return atodbl(v, s, l, X87ReadRounding::ucrt(), 768, 4.9406564584124654e-324); }
+static CDECL int ucrt__atodbl_l(double *v, char *s, void *l) { return atodbl(v, s, l, X87ReadRounding::ucrt(), 768, 4.9406564584124654e-324, true); }
 static CDECL int ucrt__atodbl(double *v, char *s) { return ucrt__atodbl_l(v, s, nullptr); }
-template <crt_dll D = CRT_SHARED> static CDECL int tt__atoflt_l(float *v, char *s, void *l)
+template <crt_dll D = CRT_SHARED, bool U = (D == CRT_UCRT)> static CDECL int tt__atoflt_l(float *v, char *s, void *l)
 {
     if (!v || !s) { tt_crt_invalid_parameter(); errno = EINVAL; if (v) *v = 0; return EINVAL; }
     int saved = errno; errno = 0;
-    *v = ms_strto<float>(s, nullptr, l, X87ReadRounding::ucrt());      /* rounded once (bug: through double) */
+    *v = ms_strto<float>(s, nullptr, l, X87ReadRounding::ucrt(), 19, U);      /* rounded once (bug: through double) */
     int err = errno; errno = saved;
     return ato_status(*v, D == CRT_UCRT ? 1.4e-45f : 1.17549435e-38f, err);   /* (sweep341 none.*._atoflt(1e-40)) */
 }
-static CDECL int tt__atoflt(float *v, char *s) { return tt__atoflt_l(v, s, nullptr); }
-static CDECL int ucrt__atoflt(float *v, char *s) { return tt__atoflt_l<CRT_UCRT>(v, s, nullptr); }
+static CDECL int tt__atoflt(float *v, char *s) { return tt__atoflt_l<CRT_SHARED, false>(v, s, nullptr); }
+static CDECL int ucrt__atoflt(float *v, char *s) { return tt__atoflt_l<CRT_UCRT, true>(v, s, nullptr); }
+static CDECL int ucrt_o__atoflt(float *v, char *s) { return tt__atoflt_l<CRT_SHARED, true>(v, s, nullptr); }
 /* _atoldbl: the 80-bit x87 value msvcrt.dll's _LDOUBLE holds */
-static CDECL int tt__atoldbl_l(void *v, char *s, void *l)
+template <bool U> static CDECL int atoldbl_l_(void *v, char *s, void *l)
 {
     if (!v || !s) { tt_crt_invalid_parameter(); errno = EINVAL; if (v) memset(v, 0, 10); return EINVAL; }
     int saved = errno; errno = 0;
-    long double x = ms_strto<long double>(s, nullptr, l);
+    long double x = ms_strto<long double>(s, nullptr, l, 0, 19, U);
     int err = errno; errno = saved;
     memcpy(v, &x, 10);
     return ato_status(x, 3.36210314311209350626e-4932L, err);
 }
-static CDECL int tt__atoldbl(void *v, char *s) { return tt__atoldbl_l(v, s, nullptr); }
+template <bool U> static CDECL int atoldbl_(void *v, char *s) { return atoldbl_l_<U>(v, s, nullptr); }
 static CDECL int tt___STRINGTOLD(void *v, char **endptr, const char *s, int flags)
 {
     (void)flags;
@@ -1198,7 +1310,38 @@ static CDECL double ucrt__wtof(const WCHAR *s) { return c99_strto<double, true>(
 static CDECL double ucrt__wtof_l(const WCHAR *s, void *l) { return c99_strto<double, true>(s, nullptr, l); }
 TT_EXPORTS("ucrtbase", ucrt_locale,
     { "setlocale", (void *)ucrt_setlocale }, { "_wsetlocale", (void *)ucrt__wsetlocale },
-    { "_create_locale", (void *)ucrt__create_locale }, { "_wcreate_locale", (void *)ucrt__wcreate_locale }, { "_get_current_locale", (void *)ucrt__get_current_locale })
+    { "_create_locale", (void *)ucrt__create_locale }, { "_wcreate_locale", (void *)ucrt__wcreate_locale }, { "_get_current_locale", (void *)ucrt__get_current_locale },
+    { "_configthreadlocale", (void *)configthreadlocale_<true> }, { "localeconv", (void *)localeconv_<true> },
+    { "___lc_codepage_func", (void *)lc_codepage_func_<true> }, { "__lc_codepage_func", (void *)lc_codepage_func_<true> },
+    { "___mb_cur_max_func", (void *)mb_cur_max_func_<true> }, { "___mb_cur_max_l_func", (void *)mb_cur_max_l_func_<true> },
+    { "___lc_collate_cp_func", (void *)lc_collate_cp_func_<true> }, { "___lc_locale_name_func", (void *)lc_locale_name_func_<true> },
+    { "___lc_handle_func", (void *)lc_handle_func_<true> }, { "__pctype_func", (void *)pctype_func_<true> },
+    { "___setlc_active_func", (void *)setlc_active_func_<true> }, { "___unguarded_readlc_active_add_func", (void *)unguarded_readlc_active_add_func_<true> },
+    { "_strcoll_l", (void *)strcoll_l_<true> }, { "_stricoll_l", (void *)stricoll_l_<true> },
+    { "_strncoll_l", (void *)strncoll_l_<true> }, { "_strnicoll_l", (void *)strnicoll_l_<true> },
+    { "_wcscoll_l", (void *)wcscoll_l_<true> }, { "_wcsicoll_l", (void *)wcsicoll_l_<true> },
+    { "_wcsncoll", (void *)wcsncoll_<true> }, { "_wcsncoll_l", (void *)wcsncoll_l_<true> },
+    { "_wcsnicoll", (void *)wcsnicoll_<true> }, { "_wcsnicoll_l", (void *)wcsnicoll_l_<true> },
+    { "strxfrm", (void *)strxfrm_cur_<true> }, { "_strxfrm_l", (void *)strxfrm_l_<true> },
+    { "wcsxfrm", (void *)wcsxfrm_cur_<true> }, { "_wcsxfrm_l", (void *)wcsxfrm_l_<true> },
+    { "towupper", (void *)towupper_<true> }, { "towlower", (void *)towlower_<true> },
+    { "_towupper_l", (void *)towupper_l_<true> }, { "_towlower_l", (void *)towlower_l_<true> },
+    { "_wcsupr", (void *)wcsupr_<true> }, { "_wcslwr", (void *)wcslwr_<true> },
+    { "_wcsupr_l", (void *)wcsupr_l_<true> }, { "_wcslwr_l", (void *)wcslwr_l_<true> },
+    { "_wcsupr_s_l", (void *)wcsupr_s_l_<true> }, { "_wcslwr_s_l", (void *)wcslwr_s_l_<true> },
+    { "tolower", (void *)ucrt_tolower }, { "toupper", (void *)ucrt_toupper },
+    { "_tolower_l", (void *)ucrt__tolower_l }, { "_toupper_l", (void *)ucrt__toupper_l },
+    { "isalpha", (void *)ucrt_isalpha }, { "isdigit", (void *)ucrt_isdigit }, { "isalnum", (void *)ucrt_isalnum },
+    { "isspace", (void *)ucrt_isspace }, { "isupper", (void *)ucrt_isupper }, { "islower", (void *)ucrt_islower },
+    { "isxdigit", (void *)ucrt_isxdigit }, { "ispunct", (void *)ucrt_ispunct }, { "isprint", (void *)ucrt_isprint },
+    { "isgraph", (void *)ucrt_isgraph }, { "iscntrl", (void *)ucrt_iscntrl }, { "isblank", (void *)ucrt_isblank },
+    { "_isctype", (void *)ucrt__isctype }, { "_isctype_l", (void *)ucrt__isctype_l },
+    { "_ispunct_l", (void *)ucrt__ispunct_l }, { "_isblank_l", (void *)ucrt__isblank_l },
+    { "_isalnum_l", (void *)ucrt__isalnum_l }, { "_isalpha_l", (void *)ucrt__isalpha_l },
+    { "_iscntrl_l", (void *)ucrt__iscntrl_l }, { "_isdigit_l", (void *)ucrt__isdigit_l },
+    { "_isgraph_l", (void *)ucrt__isgraph_l }, { "_islower_l", (void *)ucrt__islower_l },
+    { "_isprint_l", (void *)ucrt__isprint_l }, { "_isspace_l", (void *)ucrt__isspace_l },
+    { "_isupper_l", (void *)ucrt__isupper_l }, { "_isxdigit_l", (void *)ucrt__isxdigit_l })
 /* the "_o_" names: no recording, so none of them ends a program that did not before */
 template <class T, class C> static CDECL T strto_o(const C *s, C **e) { return c99_strto<T>(s, e, nullptr); }
 template <class T, class C> static CDECL T strto_o_l(const C *s, C **e, void *l) { return c99_strto<T>(s, e, l); }
@@ -1207,31 +1350,32 @@ TT_EXPORTS("ucrtbase", ucrt_strtod,
     { "strtold", (void *)ucrt_strtold }, { "_strtold_l", (void *)ucrt__strtold_l }, { "atof", (void *)ucrt_atof }, { "_atof_l", (void *)ucrt__atof_l },
     { "wcstod", (void *)ucrt_wcstod }, { "_wcstod_l", (void *)ucrt__wcstod_l }, { "wcstof", (void *)ucrt_wcstof }, { "_wcstof_l", (void *)ucrt__wcstof_l },
     { "wcstold", (void *)ucrt_wcstold }, { "_wcstold_l", (void *)ucrt__wcstold_l }, { "_wtof", (void *)ucrt__wtof }, { "_wtof_l", (void *)ucrt__wtof_l },
-    { "_atodbl", (void *)ucrt__atodbl }, { "_atodbl_l", (void *)ucrt__atodbl_l }, { "_atoflt", (void *)ucrt__atoflt }, { "_o__atoflt", (void *)tt__atoflt },
+    { "_atodbl", (void *)ucrt__atodbl }, { "_atodbl_l", (void *)ucrt__atodbl_l }, { "_atoflt", (void *)ucrt__atoflt },
+    { "_atoflt_l", (void *)tt__atoflt_l<CRT_UCRT, true> }, { "_o__atoflt", (void *)ucrt_o__atoflt },
+    { "_atoldbl", (void *)atoldbl_<true> }, { "_atoldbl_l", (void *)atoldbl_l_<true> },
     { "_o_strtold", (void *)strto_o<double, char> }, { "_o_strtof", (void *)strto_o<float, char> }, { "_o_wcstof", (void *)strto_o<float, WCHAR> }, { "_o__strtod_l", (void *)strto_o_l<double, char> },
     { "_o__strtof_l", (void *)strto_o_l<float, char> }, { "_o__wcstod_l", (void *)strto_o_l<double, WCHAR> })
 
 /* ================================================================== LC_TIME */
 
-template <class C> static C *names_string(const crt_lc_time_data *td, bool days)
+template <class C> static C *names_string(const crt_lc_time_data *td, bool days, bool ucrt)
 {
     std::string s;
     int n = days ? 7 : 12;
     for (int i = 0; i < n; i++) { s += ':'; s += days ? td->wday_abbr[i] : td->month_abbr[i]; s += ':'; s += days ? td->wday[i] : td->month[i]; }
-    if (sizeof(C) == 1) { s = narrow_in(s, current()->lc_time_cp); C *r = (C *)tt_heap_alloc(s.size() + 1, false); if (r) memcpy(r, s.c_str(), s.size() + 1); return r; }
+    if (sizeof(C) == 1) { s = narrow_in(s, current(ucrt)->lc_time_cp); C *r = (C *)tt_heap_alloc(s.size() + 1, false); if (r) memcpy(r, s.c_str(), s.size() + 1); return r; }
     int wn = tt_utf8_to_utf16(s.c_str(), (int)s.size() + 1, nullptr, 0);
     C *r = (C *)tt_heap_alloc((size_t)wn * sizeof(C), false);
     if (r) tt_utf8_to_utf16(s.c_str(), (int)s.size() + 1, (WCHAR *)r, wn);
     return r;
 }
-static CDECL char *tt__Getdays(void) { return names_string<char>(crt_time_data(nullptr), true); }
-static CDECL char *tt__Getmonths(void) { return names_string<char>(crt_time_data(nullptr), false); }
-static CDECL WCHAR *tt__W_Getdays(void) { return names_string<WCHAR>(crt_time_data(nullptr), true); }
-static CDECL WCHAR *tt__W_Getmonths(void) { return names_string<WCHAR>(crt_time_data(nullptr), false); }
+template <bool U> static CDECL char *getdays_(void) { return names_string<char>(crt_time_data(nullptr, U), true, U); }
+template <bool U> static CDECL char *getmonths_(void) { return names_string<char>(crt_time_data(nullptr, U), false, U); }
+template <bool U> static CDECL WCHAR *w_getdays_(void) { return names_string<WCHAR>(crt_time_data(nullptr, U), true, U); }
+template <bool U> static CDECL WCHAR *w_getmonths_(void) { return names_string<WCHAR>(crt_time_data(nullptr, U), false, U); }
 /* _Gettnames: a copy in CRT-heap memory the caller frees */
 static void *heap_alloc(size_t n) { return tt_heap_alloc(n, false); }
-static CDECL void *tt__Gettnames(void) { return time_block(time_strings(current()->cat[CRT_LC_TIME]), heap_alloc, current()->lc_time_cp); }
-static CDECL void *tt__W_Gettnames(void) { return tt__Gettnames(); }
+template <bool U> static CDECL void *gettnames_(void) { return time_block(time_strings(current(U)->cat[CRT_LC_TIME]), heap_alloc, current(U)->lc_time_cp); }
 
 /* ---- strftime engine ----
    Every field of the struct tm comes from the program: one outside its range is an invalid parameter (handler,
@@ -1435,7 +1579,7 @@ static bool field_asked(char c, const struct tm *h, crt_dll dll)
 }
 bool crt_format_time(std::string &out, const char *fmt, const struct tm *h, const crt_lc_time_data *td, bool c99, bool own_block, crt_dll dll, bool narrow)
 {
-    if (!td) { td = crt_time_data(nullptr); own_block = true; }
+    if (!td) { td = crt_time_data(nullptr, c99); own_block = true; }
     TimeOut t{ out, own_block && is_c_time(td), dll };
     for (const char *p = fmt; *p; p++) {
         if (*p != '%') { t.o += *p; continue; }
@@ -1474,10 +1618,10 @@ static unsigned mbcs_cp_for(void *loc)
     return fn ? (unsigned)fn() : 0u;
 }
 
-static CDECL size_t tt__mbstrnlen_l(const char *s, size_t max_bytes, void *loc)
+template <bool U> static CDECL size_t mbstrnlen_l_(const char *s, size_t max_bytes, void *loc)
 {
     if (!s || max_bytes > 0x7FFFFFFFu) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; }
-    unsigned cp = crt_ctype_cp(loc);
+    unsigned cp = crt_ctype_cp(loc, U);
     size_t i = 0, chars = 0;
     while (i < max_bytes && s[i]) {
         unsigned char c = (unsigned char)s[i];
@@ -1497,7 +1641,7 @@ static CDECL size_t tt__mbstrnlen_l(const char *s, size_t max_bytes, void *loc)
     }
     return chars;
 }
-static CDECL size_t tt__mbstrnlen(const char *s, size_t max_bytes) { return tt__mbstrnlen_l(s, max_bytes, nullptr); }
+template <bool U> static CDECL size_t mbstrnlen_(const char *s, size_t max_bytes) { return mbstrnlen_l_<U>(s, max_bytes, nullptr); }
 
 template <crt_dll D> static CDECL int tt__mbsncat_s_l(unsigned char *dst, size_t sz, const unsigned char *src, size_t count, void *loc)
 {
@@ -1606,32 +1750,46 @@ TT_EXPORTS("ucrtbase", ucrt_locale_ext,
     { "_o__mbsncat_s", (void *)tt__mbsncat_s<CRT_SHARED> }, { "_o__mbsncat_s_l", (void *)tt__mbsncat_s_l<CRT_SHARED> },
     { "_o__mbsnset_s", (void *)tt__mbsnset_s<CRT_SHARED> }, { "_o__mbsnset_s_l", (void *)tt__mbsnset_s_l<CRT_SHARED> },
     { "_o__mbsset_s", (void *)tt__mbsset_s<CRT_SHARED> }, { "_o__mbsset_s_l", (void *)tt__mbsset_s_l<CRT_SHARED> },
-    { "_o__mbstrnlen", (void *)tt__mbstrnlen }, { "_o__mbstrnlen_l", (void *)tt__mbstrnlen_l })
+    { "_o__mbstrnlen", (void *)mbstrnlen_<true> }, { "_o__mbstrnlen_l", (void *)mbstrnlen_l_<true> },
+    { "_mbstrnlen", (void *)mbstrnlen_<true> }, { "_mbstrnlen_l", (void *)mbstrnlen_l_<true> },
+    { "_Getdays", (void *)getdays_<true> }, { "_Getmonths", (void *)getmonths_<true> },
+    { "_W_Getdays", (void *)w_getdays_<true> }, { "_W_Getmonths", (void *)w_getmonths_<true> },
+    { "_Gettnames", (void *)gettnames_<true> }, { "_W_Gettnames", (void *)gettnames_<true> })
 
 /* ends a program without a handler where Windows was recorded doing so */
 TT_EXPORTS("ucrtbase", ucrt_locale_end,
     TT_UCRT(strcoll), TT_UCRT(_stricoll), TT_UCRT(_strncoll), TT_UCRT(_strnicoll), TT_UCRT(wcscoll), TT_UCRT(_wcsicoll), TT_UCRT(_wcsupr_s), TT_UCRT(_wcslwr_s), TT_UCRT(_mbsnbset_s), TT_UCRT(_mbsncat_s), TT_UCRT(_mbsnset_s),
     TT_UCRT(_mbsset_s),
-    TT_O(strcoll), TT_O(_stricoll), TT_O(_strncoll), TT_O(_strnicoll), TT_O(wcscoll), TT_O(_wcsicoll), TT_O(_wcsupr_s), TT_O(_wcslwr_s))
+    { "_o_strcoll", (void *)tt_strcoll<CRT_SHARED, true> }, { "_o__stricoll", (void *)tt__stricoll<CRT_SHARED, true> },
+    { "_o__strncoll", (void *)tt__strncoll<CRT_SHARED, true> }, { "_o__strnicoll", (void *)tt__strnicoll<CRT_SHARED, true> },
+    { "_o_wcscoll", (void *)tt_wcscoll<CRT_SHARED, true> }, { "_o__wcsicoll", (void *)tt__wcsicoll<CRT_SHARED, true> },
+    { "_o__wcsupr_s", (void *)tt__wcsupr_s<CRT_SHARED, true> }, { "_o__wcslwr_s", (void *)tt__wcslwr_s<CRT_SHARED, true> })
 TT_EXPORTS("msvcrt", crt_locale,
     TT_X(setlocale), TT_X(_wsetlocale), TT_X(_create_locale), TT_X(_wcreate_locale), TT_X(_free_locale), TT_X(_get_current_locale),
-    TT_X(_configthreadlocale), TT_X(localeconv), TT_X(___lc_codepage_func), { "__lc_codepage_func", (void *)tt___lc_codepage_func_dummy },
-    TT_X(___mb_cur_max_func), TT_X(___mb_cur_max_l_func), TT_X(___lc_collate_cp_func), TT_X(___lc_locale_name_func), TT_X(___lc_handle_func),
-    TT_X(__pctype_func), TT_X(___setlc_active_func), TT_X(___unguarded_readlc_active_add_func),
+    { "_configthreadlocale", (void *)configthreadlocale_<false> }, { "localeconv", (void *)localeconv_<false> },
+    { "___lc_codepage_func", (void *)lc_codepage_func_<false> }, { "__lc_codepage_func", (void *)lc_codepage_func_<false> },
+    { "___mb_cur_max_func", (void *)mb_cur_max_func_<false> }, { "___mb_cur_max_l_func", (void *)mb_cur_max_l_func_<false> },
+    { "___lc_collate_cp_func", (void *)lc_collate_cp_func_<false> }, { "___lc_locale_name_func", (void *)lc_locale_name_func_<false> },
+    { "___lc_handle_func", (void *)lc_handle_func_<false> }, { "__pctype_func", (void *)pctype_func_<false> },
+    { "___setlc_active_func", (void *)setlc_active_func_<false> }, { "___unguarded_readlc_active_add_func", (void *)unguarded_readlc_active_add_func_<false> },
     { "__lc_codepage", (void *)&crt_lc_codepage }, { "__lc_collate_cp", (void *)&crt_lc_collate_cp },
-    { "__lc_handle", (void *)crt_lc_handle }, { "__setlc_active", (void *)&crt_setlc_active },
-    { "__unguarded_readlc_active", (void *)&crt_unguarded_readlc_active },
-    TT_MSVCRT(strcoll), TT_X(_strcoll_l), TT_MSVCRT(_stricoll), TT_X(_stricoll_l), TT_MSVCRT(_strncoll), TT_X(_strncoll_l), TT_MSVCRT(_strnicoll), TT_X(_strnicoll_l),
-    TT_MSVCRT(wcscoll), TT_X(_wcscoll_l), TT_MSVCRT(_wcsicoll), TT_X(_wcsicoll_l), TT_X(_wcsncoll), TT_X(_wcsncoll_l), TT_X(_wcsnicoll), TT_X(_wcsnicoll_l),
-    TT_X(strxfrm), TT_X(_strxfrm_l), TT_X(wcsxfrm), TT_X(_wcsxfrm_l),
-    TT_X(towupper), TT_X(towlower), TT_X(_towupper_l), TT_X(_towlower_l), TT_X(_wcsupr), TT_X(_wcslwr), TT_X(_wcsupr_l), TT_X(_wcslwr_l),
-    TT_MSVCRT(_wcsupr_s), TT_MSVCRT(_wcslwr_s), TT_X(_wcsupr_s_l), TT_X(_wcslwr_s_l),
+    { "__lc_handle", (void *)crt_lc_handle }, { "__setlc_active", (void *)&crt_setlc_active[0] },
+    { "__unguarded_readlc_active", (void *)&crt_unguarded_readlc_active[0] },
+    TT_MSVCRT(strcoll), { "_strcoll_l", (void *)strcoll_l_<false> }, TT_MSVCRT(_stricoll), { "_stricoll_l", (void *)stricoll_l_<false> },
+    TT_MSVCRT(_strncoll), { "_strncoll_l", (void *)strncoll_l_<false> }, TT_MSVCRT(_strnicoll), { "_strnicoll_l", (void *)strnicoll_l_<false> },
+    TT_MSVCRT(wcscoll), { "_wcscoll_l", (void *)wcscoll_l_<false> }, TT_MSVCRT(_wcsicoll), { "_wcsicoll_l", (void *)wcsicoll_l_<false> },
+    { "_wcsncoll", (void *)wcsncoll_<false> }, { "_wcsncoll_l", (void *)wcsncoll_l_<false> }, { "_wcsnicoll", (void *)wcsnicoll_<false> }, { "_wcsnicoll_l", (void *)wcsnicoll_l_<false> },
+    { "strxfrm", (void *)strxfrm_cur_<false> }, { "_strxfrm_l", (void *)strxfrm_l_<false> }, { "wcsxfrm", (void *)wcsxfrm_cur_<false> }, { "_wcsxfrm_l", (void *)wcsxfrm_l_<false> },
+    { "towupper", (void *)towupper_<false> }, { "towlower", (void *)towlower_<false> }, { "_towupper_l", (void *)towupper_l_<false> }, { "_towlower_l", (void *)towlower_l_<false> },
+    { "_wcsupr", (void *)wcsupr_<false> }, { "_wcslwr", (void *)wcslwr_<false> }, { "_wcsupr_l", (void *)wcsupr_l_<false> }, { "_wcslwr_l", (void *)wcslwr_l_<false> },
+    TT_MSVCRT(_wcsupr_s), TT_MSVCRT(_wcslwr_s), { "_wcsupr_s_l", (void *)wcsupr_s_l_<false> }, { "_wcslwr_s_l", (void *)wcslwr_s_l_<false> },
     TT_X(strtod), TT_X(_strtod_l), TT_X(strtof), TT_X(_strtof_l), TT_X(_strtold_l), TT_X(atof), TT_X(_atof_l), TT_X(wcstod), TT_X(_wcstod_l),
-    TT_X(wcstof), TT_X(_wcstof_l), TT_X(_wcstold_l), TT_X(_wtof), TT_X(_wtof_l), TT_X(_atodbl), TT_X(_atodbl_l), TT_X(_atoflt), { "_atoflt_l", (void *)tt__atoflt_l<CRT_SHARED> },
-    TT_X(_atoldbl), TT_X(_atoldbl_l), TT_X(__STRINGTOLD),
-    TT_X(_Getdays), TT_X(_Getmonths), TT_X(_W_Getdays), TT_X(_W_Getmonths), TT_X(_Gettnames), TT_X(_W_Gettnames),
+    TT_X(wcstof), TT_X(_wcstof_l), TT_X(_wcstold_l), TT_X(_wtof), TT_X(_wtof_l), TT_X(_atodbl), TT_X(_atodbl_l), TT_X(_atoflt), { "_atoflt_l", (void *)tt__atoflt_l<CRT_SHARED, false> },
+    { "_atoldbl", (void *)atoldbl_<false> }, { "_atoldbl_l", (void *)atoldbl_l_<false> }, TT_X(__STRINGTOLD),
+    { "_Getdays", (void *)getdays_<false> }, { "_Getmonths", (void *)getmonths_<false> }, { "_W_Getdays", (void *)w_getdays_<false> }, { "_W_Getmonths", (void *)w_getmonths_<false> },
+    { "_Gettnames", (void *)gettnames_<false> }, { "_W_Gettnames", (void *)gettnames_<false> },
     TT_X(_ismbbalnum_l), TT_X(_ismbbalpha_l), TT_X(_ismbbgraph_l), TT_X(_ismbbkalnum_l),
     TT_X(_ismbbkprint_l), TT_X(_ismbbkpunct_l), TT_X(_ismbbprint_l), TT_X(_ismbbpunct_l),
     TT_MSVCRT(_mbsnbset_s), { "_mbsnbset_s_l", (void *)tt__mbsnbset_s_l<CRT_SHARED> }, TT_MSVCRT(_mbsncat_s), { "_mbsncat_s_l", (void *)tt__mbsncat_s_l<CRT_SHARED> },
     TT_MSVCRT(_mbsnset_s), { "_mbsnset_s_l", (void *)tt__mbsnset_s_l<CRT_SHARED> }, TT_MSVCRT(_mbsset_s), { "_mbsset_s_l", (void *)tt__mbsset_s_l<CRT_SHARED> },
-    TT_X(_mbstrnlen), TT_X(_mbstrnlen_l))
+    { "_mbstrnlen", (void *)mbstrnlen_<false> }, { "_mbstrnlen_l", (void *)mbstrnlen_l_<false> })

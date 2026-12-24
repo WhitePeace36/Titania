@@ -24,44 +24,47 @@ static_assert(offsetof(crt_lc_time_data, W_wday_abbr) == 43 * sizeof(void *) + 8
 
 enum { CRT_LC_ALL, CRT_LC_COLLATE, CRT_LC_CTYPE, CRT_LC_MONETARY, CRT_LC_NUMERIC, CRT_LC_TIME };
 
-crt_locinfo *crt_locinfo_of(void *locale);                     /* a _locale_t, NULL = the current locale */
+crt_locinfo *crt_locinfo_of(void *locale, bool ucrt = false);   /* a _locale_t, NULL = the current locale of msvcrt (false) or ucrtbase (true) */
 const tt_nls_locale *crt_category(crt_locinfo *li, int cat);    /* NULL: the "C" locale */
-const char *crt_decimal_point(void *locale);                    /* LC_NUMERIC's decimal point, in that category's code page */
-const WCHAR *crt_decimal_point_w(void *locale);
+const char *crt_decimal_point(void *locale, bool ucrt = false); /* LC_NUMERIC's decimal point, in that category's code page */
+const WCHAR *crt_decimal_point_w(void *locale, bool ucrt = false);
 /* LC_CTYPE's multibyte encoding, which every narrow<->wide conversion of the C runtime uses: a Windows
  * code page table, 65001 (UTF-8), or 0 for the "C" locale, whose bytes are U+0000..U+00FF (as Windows'
  * CRT; when the ANSI code page is UTF-8 the "C" locale is UTF-8 too) */
-unsigned crt_ctype_cp(void *locale);
-const unsigned short *crt_pctype_of(void *locale);                /* LC_CTYPE's class table, -128..255 (inline macros index it with a char) */
+unsigned crt_ctype_cp(void *locale, bool ucrt = false);
+const unsigned short *crt_pctype_of(void *locale, bool ucrt = false); /* LC_CTYPE's class table, -128..255 (inline macros index it with a char) */
 /* the calling thread's table for is*(): one pointer load while no thread has a locale of its own
- * (crt_pctype_fast is NULL before the first locale exists and once _configthreadlocale made one per-thread) */
-extern const unsigned short *crt_pctype_fast;
+ * (crt_pctype_fast[u] is NULL before the first locale exists and once _configthreadlocale made one per-thread); 0 = msvcrt, 1 = ucrtbase */
+extern const unsigned short *crt_pctype_fast[2];
 CDECL __attribute__((noinline, cold)) const unsigned short *crt_pctype_slow(void);   /* ms_abi: a SysV call would spill xmm6-15 in every is*() */
-static inline const unsigned short *crt_pctype_cur(void)
+CDECL __attribute__((noinline, cold)) const unsigned short *ucrt_pctype_slow(void);
+template <bool U = false> static inline const unsigned short *crt_pctype_cur(void)
 {
-    const unsigned short *p = __atomic_load_n(&crt_pctype_fast, __ATOMIC_RELAXED);
-    return __builtin_expect(p != nullptr, 1) ? p : crt_pctype_slow();
+    const unsigned short *p = __atomic_load_n(&crt_pctype_fast[U ? 1 : 0], __ATOMIC_RELAXED);
+    return __builtin_expect(p != nullptr, 1) ? p : (U ? ucrt_pctype_slow() : crt_pctype_slow());
 }
 /* tolower/toupper's tables, the same way */
-extern const unsigned char *crt_lower_fast, *crt_upper_fast;
+extern const unsigned char *crt_lower_fast[2], *crt_upper_fast[2];
 CDECL __attribute__((noinline, cold)) const unsigned char *crt_lower_slow(void);
 CDECL __attribute__((noinline, cold)) const unsigned char *crt_upper_slow(void);
-const unsigned char *crt_case_of(void *locale, bool upper);
-static inline const unsigned char *crt_lower_cur(void)
+CDECL __attribute__((noinline, cold)) const unsigned char *ucrt_lower_slow(void);
+CDECL __attribute__((noinline, cold)) const unsigned char *ucrt_upper_slow(void);
+const unsigned char *crt_case_of(void *locale, bool upper, bool ucrt = false);
+template <bool U = false> static inline const unsigned char *crt_lower_cur(void)
 {
-    const unsigned char *m = __atomic_load_n(&crt_lower_fast, __ATOMIC_RELAXED);
-    return __builtin_expect(m != nullptr, 1) ? m : crt_lower_slow();
+    const unsigned char *m = __atomic_load_n(&crt_lower_fast[U ? 1 : 0], __ATOMIC_RELAXED);
+    return __builtin_expect(m != nullptr, 1) ? m : (U ? ucrt_lower_slow() : crt_lower_slow());
 }
-static inline const unsigned char *crt_upper_cur(void)
+template <bool U = false> static inline const unsigned char *crt_upper_cur(void)
 {
-    const unsigned char *m = __atomic_load_n(&crt_upper_fast, __ATOMIC_RELAXED);
-    return __builtin_expect(m != nullptr, 1) ? m : crt_upper_slow();
+    const unsigned char *m = __atomic_load_n(&crt_upper_fast[U ? 1 : 0], __ATOMIC_RELAXED);
+    return __builtin_expect(m != nullptr, 1) ? m : (U ? ucrt_upper_slow() : crt_upper_slow());
 }
 extern const unsigned char *crt_lower_ascii, *crt_upper_ascii;   /* the tables of the "C" and UTF-8 locales: A-Z only */
 static inline int crt_case(const unsigned char *map, int c) { return (unsigned)c < 256u ? map[c] : c; }
 /* c comes from the program: outside EOF..255 it is in no class (the UCRT's window; Wine's _isctype test) */
 static inline int crt_ctype(const unsigned short *tab, int c, int mask) { return (unsigned)c + 1u <= 256u ? tab[c] & mask : 0; }
-unsigned crt_time_cp(void *locale);                             /* LC_TIME's code page (narrow strftime) */
+unsigned crt_time_cp(void *locale, bool ucrt = false);          /* LC_TIME's code page (narrow strftime) */
 /* one character in that encoding: the bytes it took (0 for the NUL), -1 invalid, -2 cut off (n too small) */
 int crt_mb_char(unsigned cp, const char *s, size_t n, WCHAR *w);
 /* one UTF-16 unit as 1-4 bytes of that encoding (out: 4 bytes), -1 when it has no such character */
@@ -70,7 +73,7 @@ int crt_wc_char(unsigned cp, WCHAR c, char *out);
  * unrepresentable character the code page's default */
 std::u16string crt_to_wide(unsigned cp, const char *s, size_t n);
 std::string crt_to_narrow(unsigned cp, const WCHAR *w, size_t n);
-const crt_lc_time_data *crt_time_data(void *locale);            /* LC_TIME's names and pictures */
+const crt_lc_time_data *crt_time_data(void *locale, bool ucrt = false); /* LC_TIME's names and pictures */
 
 /* strtod in the locale (its decimal point instead of '.') */
 double crt_strtod(const char *s, char **end, void *locale);

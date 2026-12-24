@@ -210,7 +210,7 @@ static std::string gcvt_text(double number, int digits, size_t &need)
 }
 /* Windows writes every digit ("1.5000"), which is the room _gcvt_s asks for, and then closes up over the zeros at the end,
  * which stay behind the terminator, the point too (Win11 26100: 1e10 at 5 is "1.e+010"). buf: the len characters gcvt_text wrote */
-static void gcvt_close_up(char *buf, int len)
+static void gcvt_close_up(char *buf, int len, bool ucrt)
 {
     char *point = buf, *end = buf + len, *tail = end;
     while ((*point >= '0' && *point <= '9') || *point == '-') point++;
@@ -218,13 +218,13 @@ static void gcvt_close_up(char *buf, int len)
     if (len > 5 && end[-5] == 'e') tail = end - 5;            /* e+010 */
     char *p = tail;
     while (p[-1] == '0') p--;
-    *point = *crt_decimal_point(nullptr);
+    *point = *crt_decimal_point(nullptr, ucrt);
     while (tail < end) *p++ = *tail++;
     *p = 0;
 }
 /* no_room: what a text too long for buf does beside ERANGE; ucrtbase.dll ends a program without a handler (Win11 26100, sweep241 gcvt.*,
  * sweep280 _gcvt_in_locale) */
-static int gcvt_s(char *buf, size_t size, double number, int digits, void (*no_room)(void))
+static int gcvt_s(char *buf, size_t size, double number, int digits, void (*no_room)(void), bool ucrt)
 {
     if (!buf || size == 0) {
         no_room();
@@ -240,7 +240,7 @@ static int gcvt_s(char *buf, size_t size, double number, int digits, void (*no_r
     int fmt_digits = digits > 350 ? 350 : digits;
     size_t need;
     std::string text = gcvt_text(number, fmt_digits, need);
-    gcvt_close_up(text.data(), (int)text.size());
+    gcvt_close_up(text.data(), (int)text.size(), ucrt);
     if (need >= size || strlen(text.c_str()) >= size) {
         buf[0] = 0;
         no_room();
@@ -250,18 +250,18 @@ static int gcvt_s(char *buf, size_t size, double number, int digits, void (*no_r
     memcpy(buf, text.c_str(), text.size() < size ? text.size() + 1 : size);   /* (Windows writes one byte behind that size 7) */
     return 0;
 }
-static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits) { return gcvt_s(buf, size, number, digits, crt_invalid<CRT_MSVCRT>); }
-static CDECL int ucrt__gcvt_s(char *buf, size_t size, double number, int digits) { return gcvt_s(buf, size, number, digits, tt_crt_invalid_or_end); }
+static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits) { return gcvt_s(buf, size, number, digits, crt_invalid<CRT_MSVCRT>, false); }
+static CDECL int ucrt__gcvt_s(char *buf, size_t size, double number, int digits) { return gcvt_s(buf, size, number, digits, tt_crt_invalid_or_end, true); }
 /* the "_o_" one: no recording of a missing buffer */
-static CDECL int o__gcvt_s(char *buf, size_t size, double number, int digits) { return gcvt_s(buf, size, number, digits, buf && size ? tt_crt_invalid_or_end : tt_crt_invalid_parameter); }
-static CDECL char *tt__gcvt(double number, int digits, char *buf)
+static CDECL int o__gcvt_s(char *buf, size_t size, double number, int digits) { return gcvt_s(buf, size, number, digits, buf && size ? tt_crt_invalid_or_end : tt_crt_invalid_parameter, true); }
+template <bool U> static CDECL char *gcvt_(double number, int digits, char *buf)
 {
     if (!buf) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
     if (digits < 0 || digits >= 349) { tt_crt_invalid_parameter(); errno = ERANGE; return nullptr; }
     size_t need;
     std::string text = gcvt_text(number, digits, need);
     memcpy(buf, text.c_str(), text.size() + 1);
-    gcvt_close_up(buf, (int)text.size());
+    gcvt_close_up(buf, (int)text.size(), U);
     return buf;
 }
 
@@ -717,13 +717,13 @@ static CDECL WCHAR *tt_cgetws_fwd(WCHAR *s)
 }
 
 TT_EXPORTS("ucrtbase", ucrt_conio_ext,
-    { "_gcvt_s", (void *)ucrt__gcvt_s }, TT_UCRT(_ecvt_s), TT_UCRT(_fcvt_s), TT_O(_ecvt_s), { "_o__gcvt_s", (void *)o__gcvt_s },
+    { "_gcvt", (void *)gcvt_<true> }, { "_gcvt_s", (void *)ucrt__gcvt_s }, TT_UCRT(_ecvt_s), TT_UCRT(_fcvt_s), TT_O(_ecvt_s), { "_o__gcvt_s", (void *)o__gcvt_s },
     { "_o__cgets_s", (void *)tt__cgets_s },
     { "_o__cgetws", (void *)tt_cgetws_fwd },
     { "_o__cgetws_s", (void *)tt__cgetws_s })
 
 TT_EXPORTS("msvcrt", msvcrt_ext,
-    TT_X(_ecvt), TT_MSVCRT(_ecvt_s), TT_X(_fcvt), TT_MSVCRT(_fcvt_s), TT_X(_gcvt), TT_X(_gcvt_s),
+    TT_X(_ecvt), TT_MSVCRT(_ecvt_s), TT_X(_fcvt), TT_MSVCRT(_fcvt_s), { "_gcvt", (void *)gcvt_<false> }, TT_X(_gcvt_s),
     { "$I10_OUTPUT", (void *)tt_I10_OUTPUT },
     TT_X(_loaddll), TT_X(_unloaddll), TT_X(_getdllprocaddr),
     TT_X(_heapwalk), TT_X(_heapset), TT_X(_heapadd), TT_X(_get_sbh_threshold), TT_X(_set_sbh_threshold),

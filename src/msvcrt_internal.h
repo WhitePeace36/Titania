@@ -109,9 +109,9 @@ CDECL int ucrt__wtoi(const WCHAR *s);
 CDECL int64_t ucrt__wtoi64(const WCHAR *s);
 extern int32_t crt_timezone, crt_dstbias, crt_daylight;
 extern char *crt_tzname[2];
-inline WCHAR *crt_path_to_w(const char *s) { return crt_ctype_cp(nullptr) == 65001 ? tt_u2w(s, -1) : tt_acp2w(s, -1); }
-inline int crt_w_to_path(const WCHAR *w, char *buf, int cap) { return crt_ctype_cp(nullptr) == 65001 ? tt_utf16_to_utf8(w, -1, buf, cap) : tt_utf16_to_acp(w, -1, buf, cap); }
+inline WCHAR *crt_path_to_w(const char *s, bool ucrt = false) { return crt_ctype_cp(nullptr, ucrt) == 65001 ? tt_u2w(s, -1) : tt_acp2w(s, -1); }
+inline int crt_w_to_path(const WCHAR *w, char *buf, int cap, bool ucrt = false) { return crt_ctype_cp(nullptr, ucrt) == 65001 ? tt_utf16_to_utf8(w, -1, buf, cap) : tt_utf16_to_acp(w, -1, buf, cap); }
 int crt_case_compat(void *loc, const unsigned char *map, int c, bool upper = false);
-bool crt_locale_was_changed(void);
+bool crt_locale_was_changed(bool ucrt = false);
 } // namespace tt_crt
 using namespace tt_crt;

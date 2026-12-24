@@ -40,6 +40,7 @@ static void *crt(const char *n)
     if (!p) { printf("FAIL missing msvcrt!%s\n", n); fails++; }
     return p;
 }
+static void *ucrt(const char *n);
 static int cmp_int(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
 static volatile int segv_seen;
 static void on_segv(int s) { segv_seen = s; }
@@ -99,9 +100,12 @@ static void test_locale(void)
     wcscpy(w, L"stra\x00dfe \x00e9t\x00e9"); CHECK(_wcsupr(w) == w && !wcscmp(w, L"STRA\x00dfE \x00c9T\x00c9"));
     CHECK(_wcslwr_s(w, 3) == EINVAL && w[0] == 0);
     {
-        char *(CDECL *getdays)(void) = (char *(CDECL *)(void))crt("_Getdays");
-        char *d = getdays ? getdays() : NULL;
+        char *(CDECL *u_getdays)(void) = (char *(CDECL *)(void))ucrt("_Getdays");
+        char *(CDECL *m_getdays)(void) = (char *(CDECL *)(void))crt("_Getdays");
+        char *d = u_getdays ? u_getdays() : NULL;
         CHECK(d && strstr(d, ":Sonntag:") && strstr(d, ":Montag")); free(d);
+        char *md = m_getdays ? m_getdays() : NULL;
+        CHECK(md && strstr(md, ":Sunday:") && !strstr(md, ":Sonntag:")); free(md);   /* Win11 26100 RUN22 FF 2: msvcrt stays "C" */
     }
 
     /* single categories and the composite name */
@@ -152,7 +156,14 @@ static void test_locale(void)
     CHECK(_configthreadlocale(_ENABLE_PER_THREAD_LOCALE) == _DISABLE_PER_THREAD_LOCALE);
     CHECK(setlocale(LC_ALL, "German_Germany.1252") && _configthreadlocale(0) == _ENABLE_PER_THREAD_LOCALE);
     int (__cdecl *chv)(int, int) = (void *)GetProcAddress(GetModuleHandleA("msvcrt.dll"), "_chvalidator");   /* this thread's locale (bug: the global one) */
-    if (chv) CHECK((chv(0xE4, _ALPHA) & _LOWER) && !chv(0xE4, _DIGIT));
+    if (chv) {
+        int (__cdecl *mcfg)(int) = crt("_configthreadlocale");
+        char *(__cdecl *mset)(int, const char *) = crt("setlocale");
+        CHECK(!chv(0xE4, _ALPHA));   /* Win11 26100 RUN22 FF 2: ucrtbase!setlocale does not change msvcrt */
+        CHECK(mcfg && mset && mcfg(_ENABLE_PER_THREAD_LOCALE) == _DISABLE_PER_THREAD_LOCALE && mset(LC_ALL, "German_Germany.1252"));
+        CHECK((chv(0xE4, _ALPHA) & _LOWER) && !chv(0xE4, _DIGIT));
+        CHECK(mcfg(_DISABLE_PER_THREAD_LOCALE) == _ENABLE_PER_THREAD_LOCALE && !strcmp(mset(LC_ALL, NULL), "C"));
+    }
     HANDLE th = CreateThread(NULL, 0, locale_thread, NULL, 0, NULL);
     WaitForSingleObject(th, INFINITE); CloseHandle(th);
     CHECK(thread_saw_c);                                                /* the other thread kept the global "C" */
@@ -1504,9 +1515,14 @@ static void test_conv_case(void)
     MBF(int, _mbstowcs_s_l, (size_t *, wchar_t *, size_t, const char *, size_t, _locale_t));
     MBF(char *, _strlwr, (char *)); MBF(char *, _strupr, (char *)); MBF(int, _strlwr_s, (char *, size_t)); MBF(int, _strupr_s, (char *, size_t));
     MBF(int, _strupr_s_l, (char *, size_t, _locale_t)); MBF(char *, _strlwr_l, (char *, _locale_t)); MBF(int, _mbbtype, (unsigned char, int));
+    char *(__cdecl *msetlocale)(int, const char *) = crt("setlocale");
+    size_t (__cdecl *u_mbsrtowcs)(wchar_t *, const char **, size_t, mbstate_t *) = ucrt("mbsrtowcs");
+    size_t (__cdecl *u_wcsrtombs)(char *, const wchar_t **, size_t, mbstate_t *) = ucrt("wcsrtombs");
+    int (__cdecl *u_wcstombs_s)(size_t *, char *, size_t, const wchar_t *, size_t) = ucrt("wcstombs_s");
+    int (__cdecl *u__wcstombs_s_l)(size_t *, char *, size_t, const wchar_t *, size_t, _locale_t) = ucrt("_wcstombs_s_l");
     void *(__cdecl *_set_invalid_parameter_handler)(void *) = ucrt("_set_invalid_parameter_handler");
     if (!mbstowcs || !wcstombs || !mbsrtowcs || !wcsrtombs || !wcstombs_s || !_wcstombs_s_l || !_mbstowcs_s_l || !_strlwr || !_strupr || !_strlwr_s ||
-        !_strupr_s || !_strupr_s_l || !_strlwr_l || !_mbbtype || !_set_invalid_parameter_handler) return;
+        !_strupr_s || !_strupr_s_l || !_strlwr_l || !_mbbtype || !msetlocale || !u_mbsrtowcs || !u_wcsrtombs || !u_wcstombs_s || !u__wcstombs_s_l || !_set_invalid_parameter_handler) return;
     void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
     wchar_t w[8]; char a[16]; size_t r = 0;
     ip_calls = 0; errno = 0;
@@ -1514,19 +1530,20 @@ static void test_conv_case(void)
     errno = 0;
     CHECK(wcstombs(a, NULL, 4) == (size_t)-1 && errno == EINVAL && ip_calls == 0);
     CHECK(mbsrtowcs(w, NULL, 4, NULL) == (size_t)-1 && ip_calls == 0 && wcsrtombs(a, NULL, 4, NULL) == (size_t)-1 && ip_calls == 0);   /* (sweep368 none.msvcrt.mbsrtowcs(u,NULL,1,NULL), wcsrtombs(b,NULL,1,NULL): -1 errno=22 handler=0) */
-    setlocale(LC_ALL, ".utf8");   /* UCRT UTF-8 (msvcrt.dll rejects .utf8 on Win11) */
+    CHECK(setlocale(LC_ALL, ".utf8") != NULL && msetlocale(LC_ALL, ".utf8") == NULL);   /* UCRT UTF-8 (Win11 26100 RUN22 FF 2: msvcrt.dll is separate and rejects .utf8) */
     const char *src = "h\xC3\xA9llo", *p = src;
-    CHECK(mbsrtowcs(NULL, &p, 0, NULL) == 5 && p == src);
-    CHECK(mbsrtowcs(w, &p, 2, NULL) == 2 && w[0] == 'h' && w[1] == 0xE9 && p == src + 3);   /* stopped: *src past what was converted */
-    CHECK(mbsrtowcs(w, &p, 8, NULL) == 3 && p == NULL && !wcscmp(w, L"llo"));               /* finished: NULL */
+    CHECK(u_mbsrtowcs(NULL, &p, 0, NULL) == 5 && p == src);
+    CHECK(u_mbsrtowcs(w, &p, 2, NULL) == 2 && w[0] == 'h' && w[1] == 0xE9 && p == src + 3);   /* stopped: *src past what was converted */
+    CHECK(u_mbsrtowcs(w, &p, 8, NULL) == 3 && p == NULL && !wcscmp(w, L"llo"));               /* finished: NULL */
     const wchar_t *ws = L"\x20AC" L"ab", *wp = ws;
-    CHECK(wcsrtombs(a, &wp, 2, NULL) == 0 && wp == ws);                                    /* the euro's 3 bytes do not fit */
-    CHECK(wcsrtombs(a, &wp, 4, NULL) == 4 && wp == ws + 2 && !memcmp(a, "\xE2\x82\xAC" "a", 4));
-    CHECK(wcsrtombs(a, &wp, 16, NULL) == 1 && wp == NULL && !strcmp(a, "b"));
+    CHECK(u_wcsrtombs(a, &wp, 2, NULL) == 0 && wp == ws);                                    /* the euro's 3 bytes do not fit */
+    CHECK(u_wcsrtombs(a, &wp, 4, NULL) == 4 && wp == ws + 2 && !memcmp(a, "\xE2\x82\xAC" "a", 4));
+    CHECK(u_wcsrtombs(a, &wp, 16, NULL) == 1 && wp == NULL && !strcmp(a, "b"));
     wp = ws;
-    CHECK(wcsrtombs(NULL, &wp, 0, NULL) == 5 && wp == ws);
-    CHECK(wcstombs_s(&r, a, 3, L"\x20AC", _TRUNCATE) == STRUNCATE && r == 1 && a[0] == 0);  /* bug: half a character */
-    CHECK(wcstombs_s(&r, a, sizeof a, L"a\x20AC", 2) == 0 && r == 2 && !strcmp(a, "a"));    /* count cuts the euro: it goes */
+    CHECK(u_wcsrtombs(NULL, &wp, 0, NULL) == 5 && wp == ws);
+    CHECK(u_wcstombs_s(&r, a, 3, L"\x20AC", _TRUNCATE) == STRUNCATE && r == 1 && a[0] == 0);  /* bug: half a character */
+    CHECK(u_wcstombs_s(&r, a, sizeof a, L"a\x20AC", 2) == 0 && r == 2 && !strcmp(a, "a"));    /* count cuts the euro: it goes */
+    CHECK(u__wcstombs_s_l(&r, a, sizeof a, L"xy", _TRUNCATE, NULL) == 0 && r == 3 && !strcmp(a, "xy"));
     CHECK(_wcstombs_s_l(&r, a, sizeof a, L"xy", _TRUNCATE, NULL) == 0 && r == 3 && !strcmp(a, "xy"));
     CHECK(_mbstowcs_s_l(&r, w, 8, "xy", _TRUNCATE, NULL) == 0 && r == 3 && !wcscmp(w, L"xy") && _mbstowcs_s_l(&r, w, 8, NULL, 1, NULL) == EINVAL);
     /* unterminated sources ending right before a no-access page: only count (or what fits the buffer) is read
@@ -1541,6 +1558,9 @@ static void test_conv_case(void)
         memcpy(we, L"abcd", 4 * sizeof(wchar_t));
         memcpy(ae, "abcd", 4);
         for (int c = 0; c < 2; c++) {   /* UTF-8, then "C" */
+            CHECK(u_wcstombs_s(&r, a, sizeof a, we, 4) == 0 && r == 5 && !strcmp(a, "abcd"));
+            CHECK(u__wcstombs_s_l(&r, a, 3, we, _TRUNCATE, NULL) == STRUNCATE && r == 3 && !strcmp(a, "ab"));
+            CHECK(u_wcstombs_s(&r, a, 3, we, 8) == ERANGE && a[0] == 0);
             CHECK(wcstombs_s(&r, a, sizeof a, we, 4) == 0 && r == 5 && !strcmp(a, "abcd"));
             CHECK(_wcstombs_s_l(&r, a, 3, we, _TRUNCATE, NULL) == STRUNCATE && r == 3 && !strcmp(a, "ab"));
             CHECK(wcstombs_s(&r, a, 3, we, 8) == ERANGE && a[0] == 0);
@@ -1552,9 +1572,9 @@ static void test_conv_case(void)
         VirtualFree(pg, 0, MEM_RELEASE);
     }
     /* count is wide characters, not bytes (bug: a DBCS string was cut to count bytes) */
-    if (setlocale(LC_ALL, ".932"))
+    if (msetlocale(LC_ALL, ".932"))
         CHECK(_mbstowcs_s_l(&r, w, 8, "\x82\xa0\x82\xa2", 2, NULL) == 0 && r == 3 && w[0] == 0x3042 && w[1] == 0x3044);
-    setlocale(LC_ALL, "C");
+    msetlocale(LC_ALL, "C");
     /* case: only the bytes that change are written (a literal passes), ASCII only */
     CHECK(!strcmp(_strlwr((char *)"already lower"), "already lower") && !strcmp(_strupr((char *)"ALREADY UPPER 1"), "ALREADY UPPER 1"));
     strcpy(a, "MiXed\xC3\x89");
@@ -2289,35 +2309,40 @@ static void test_mbr_stricmp(void)
     MBF(size_t, mbrlen, (const char *, size_t, int *)); MBF(size_t, mbrtowc, (wchar_t *, const char *, size_t, int *));
     MBF(int, _stricmp, (const char *, const char *)); MBF(int, _strnicmp, (const char *, const char *, size_t));
     MBF(int, _stricmp_l, (const char *, const char *, void *)); MBF(int, _strnicmp_l, (const char *, const char *, size_t, void *));
-    MBF(int, tolower, (int)); MBF(int *, _errno, (void)); void *(__cdecl *_set_invalid_parameter_handler)(void *) = ucrt("_set_invalid_parameter_handler");
-    if (!mbrlen || !mbrtowc || !_stricmp || !_strnicmp || !_stricmp_l || !_strnicmp_l || !tolower || !_errno || !_set_invalid_parameter_handler) return;
+    MBF(int, tolower, (int)); MBF(int *, _errno, (void));
+    char *(__cdecl *msetlocale)(int, const char *) = crt("setlocale");
+    size_t (__cdecl *u_mbrlen)(const char *, size_t, int *) = ucrt("mbrlen");
+    size_t (__cdecl *u_mbrtowc)(wchar_t *, const char *, size_t, int *) = ucrt("mbrtowc");
+    void *(__cdecl *_set_invalid_parameter_handler)(void *) = ucrt("_set_invalid_parameter_handler");
+    if (!mbrlen || !mbrtowc || !u_mbrlen || !u_mbrtowc || !msetlocale || !_stricmp || !_strnicmp || !_stricmp_l || !_strnicmp_l || !tolower || !_errno || !_set_invalid_parameter_handler) return;
     void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
     int st = 0; wchar_t w = 0; int *perr = _errno();
-    /* UTF-8: a character split over calls (bug: the state was ignored) */
-    CHECK(setlocale(LC_ALL, ".utf8") != NULL);
-    CHECK(mbrlen("\xe3\x81\x82", 3, &st) == 3 && st == 0);
-    CHECK(mbrlen("\xe3", 1, &st) == (size_t)-2 && st != 0);
-    CHECK(mbrlen("\x81", 1, &st) == (size_t)-2 && st != 0);
-    CHECK(mbrlen("\x82z", 2, &st) == 1 && st == 0);                       /* the byte that completes it */
-    CHECK(mbrtowc(&w, "\xc3", 1, &st) == (size_t)-2 && mbrtowc(&w, "\xa4", 1, &st) == 1 && w == 0xe4 && st == 0);
-    CHECK(mbrtowc(&w, "\xf0\x9f", 2, &st) == (size_t)-2 && mbrtowc(&w, "\x98\x80", 2, &st) == 2 && w == 0xfffd);   /* beyond the BMP: U+FFFD, as the UCRT */
+    /* UTF-8 (UCRT; Win11 26100 RUN22 FF 2: msvcrt.dll has its own locale and rejects .utf8): a character split over calls */
+    CHECK(setlocale(LC_ALL, ".utf8") != NULL && msetlocale(LC_ALL, ".utf8") == NULL);
+    CHECK(u_mbrlen("\xe3\x81\x82", 3, &st) == 3 && st == 0);
+    CHECK(u_mbrlen("\xe3", 1, &st) == (size_t)-2 && st != 0);
+    CHECK(u_mbrlen("\x81", 1, &st) == (size_t)-2 && st != 0);
+    CHECK(u_mbrlen("\x82z", 2, &st) == 1 && st == 0);                     /* the byte that completes it */
+    CHECK(u_mbrtowc(&w, "\xc3", 1, &st) == (size_t)-2 && u_mbrtowc(&w, "\xa4", 1, &st) == 1 && w == 0xe4 && st == 0);
+    CHECK(u_mbrtowc(&w, "\xf0\x9f", 2, &st) == (size_t)-2 && u_mbrtowc(&w, "\x98\x80", 2, &st) == 2 && w == 0xfffd);   /* beyond the BMP: U+FFFD, as the UCRT */
     /* a state that is not one of ours: EILSEQ, cleared (bug: trusted, an uninitialised byte decoded) */
-    st = 0x03000041; *perr = 0; CHECK(mbrtowc(&w, "\x80", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);
-    st = 0x01000041; *perr = 0; CHECK(mbrlen("\x80", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);   /* 'A' leads nothing */
-    st = 0x050000e3; *perr = 0; CHECK(mbrlen("\x80", 1, &st) == (size_t)-1 && st == 0);
-    st = 0x80000082; *perr = 0; CHECK(mbrtowc(&w, "\xa0", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);   /* a DBCS state in UTF-8 */
-    CHECK(mbrtowc(&w, "a", 1, &st) == 1 && w == 'a' && mbrtowc(&w, "", 1, &st) == 0 && w == 0);
+    st = 0x03000041; *perr = 0; CHECK(u_mbrtowc(&w, "\x80", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);
+    st = 0x01000041; *perr = 0; CHECK(u_mbrlen("\x80", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);   /* 'A' leads nothing */
+    st = 0x050000e3; *perr = 0; CHECK(u_mbrlen("\x80", 1, &st) == (size_t)-1 && st == 0);
+    st = 0x80000082; *perr = 0; CHECK(u_mbrtowc(&w, "\xa0", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);   /* a DBCS state in UTF-8 */
+    CHECK(u_mbrtowc(&w, "a", 1, &st) == 1 && w == 'a' && u_mbrtowc(&w, "", 1, &st) == 0 && w == 0);
     /* misuse: invalid bytes, interrupted sequences, zero length, NULL string/state */
-    *perr = 0; CHECK(mbrlen("\xff", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);   /* bug: "incomplete" */
-    *perr = 0; CHECK(mbrlen("\xc0\x80", 2, &st) == (size_t)-1 && *perr == 42);         /* overlong lead */
-    *perr = 0; CHECK(mbrlen("\xed\xa0\x80", 3, &st) == (size_t)-1 && *perr == 42);     /* a surrogate */
-    CHECK(mbrlen("\xe3", 1, &st) == (size_t)-2);
-    *perr = 0; CHECK(mbrlen("a", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);     /* the sequence broken off */
-    CHECK(mbrlen("a", 0, &st) == (size_t)-2 && st == 0);
-    CHECK(mbrlen("\xe3", 1, &st) == (size_t)-2 && mbrlen(NULL, 5, &st) == 0 && st == 0);   /* NULL resets the state */
-    CHECK(mbrlen("\xe3\x81", 2, NULL) == (size_t)-2 && mbrlen("\x82", 1, NULL) == 1);     /* the internal state */
-    /* a double-byte locale: its lead bytes (bug: counted as UTF-8) */
-    if (setlocale(LC_ALL, "Japanese_Japan.932")) {
+    *perr = 0; CHECK(u_mbrlen("\xff", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);   /* bug: "incomplete" */
+    *perr = 0; CHECK(u_mbrlen("\xc0\x80", 2, &st) == (size_t)-1 && *perr == 42);          /* overlong lead */
+    *perr = 0; CHECK(u_mbrlen("\xed\xa0\x80", 3, &st) == (size_t)-1 && *perr == 42);      /* a surrogate */
+    CHECK(u_mbrlen("\xe3", 1, &st) == (size_t)-2);
+    *perr = 0; CHECK(u_mbrlen("a", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);      /* the sequence broken off */
+    CHECK(u_mbrlen("a", 0, &st) == 0 && mbrlen("a", 0, &st) == (size_t)-2 && st == 0);
+    CHECK(u_mbrlen("\xe3", 1, &st) == (size_t)-2 && u_mbrlen(NULL, 5, &st) == 0 && st == 0);   /* NULL resets the state */
+    CHECK(u_mbrlen("\xe3\x81", 2, NULL) == (size_t)-2 && u_mbrlen("\x82", 1, NULL) == 1);      /* the internal state */
+    setlocale(LC_ALL, "C");
+    /* a double-byte locale in msvcrt.dll: its lead bytes (bug: counted as UTF-8) */
+    if (msetlocale(LC_ALL, "Japanese_Japan.932")) {
         st = 0;
         CHECK(mbrlen("\x82\xa0", 2, &st) == 2 && st == 0);
         CHECK(mbrlen("\x82", 1, &st) == (size_t)-2 && st == 0x82);
@@ -2332,7 +2357,7 @@ static void test_mbr_stricmp(void)
         *perr = 0; CHECK(mbrlen("\x82", 2, &st) == (size_t)-1 && *perr == 42);       /* lead byte, then the end */
         CHECK(mbrlen("", 1, &st) == 0);
     } else { printf("FAIL setlocale Japanese_Japan.932\n"); fails++; }
-    setlocale(LC_ALL, "C");
+    msetlocale(LC_ALL, "C");
 
     /* _stricmp: in "C", ASCII folding on unsigned bytes (Wine's msvcrt string test) */
     CHECK(_stricmp("test", "TEST") == 0 && _stricmp("a", "Z") < 0 && _stricmp("z", "A") > 0 && _stricmp("_", "A") < 0);   /* folds to lower case */
@@ -2340,7 +2365,7 @@ static void test_mbr_stricmp(void)
     CHECK(_strnicmp("abcX", "ABCy", 3) == 0 && _strnicmp("abcX", "ABCy", 4) < 0 && _strnicmp(NULL + 0, "x", 0) != 0);
     CHECK(_stricmp_l("Wine", "wINE", NULL) == 0 && _strnicmp_l("wine", "win", 4, NULL) > 0);
     /* a set locale: the same per-byte folding as the CRT's own tolower in that locale */
-    if (setlocale(LC_ALL, "German_Germany.1252")) {
+    if (msetlocale(LC_ALL, "German_Germany.1252")) {
         int bad = 0;
         for (int a = 1; a < 256 && !bad; a++)
             for (int b = 1; b < 256; b++) {
@@ -2350,7 +2375,7 @@ static void test_mbr_stricmp(void)
             }
         CHECK(!bad && _stricmp("Stra\xc3\x9f" "E", "STRA\xc3\x9f" "e") == 0);
     } else { printf("FAIL setlocale German_Germany.1252\n"); fails++; }
-    setlocale(LC_ALL, "C");
+    msetlocale(LC_ALL, "C");
     /* misuse: NULL strings: the invalid-parameter handler, EINVAL, _NLSCMPERROR (bug: crashed) */
     ip_calls = 0;
     *perr = 0; CHECK(_stricmp(NULL, "a") == 2147483647 && *perr == EINVAL && ip_calls == 0);   /* (sweep324 p3._stricmp NULL, p3._strnicmp NULL) */
@@ -3475,29 +3500,36 @@ int main(int argc, char **argv)
         int (*mbstowcs_s_)(size_t *, wchar_t *, size_t, const char *, size_t) = crt("mbstowcs_s");
         int (*wcrtomb_s_)(size_t *, char *, size_t, wchar_t, mbstate_t *) = crt("wcrtomb_s");
         size_t (*mbstrlen)(const char *) = crt("_mbstrlen");
+        int (*u_mbstowcs_s_)(size_t *, wchar_t *, size_t, const char *, size_t) = ucrt("mbstowcs_s");
+        int (*u_wcrtomb_s_)(size_t *, char *, size_t, wchar_t, mbstate_t *) = ucrt("wcrtomb_s");
+        size_t (*u_mbstrlen)(const char *) = ucrt("_mbstrlen");
         void (*swab_)(char *, char *, int) = crt("_swab");
         void *(*lfind)(const void *, const void *, unsigned *, unsigned, int (*)(const void *, const void *)) = crt("_lfind");
         void *(*lsearch)(const void *, void *, unsigned *, unsigned, int (*)(const void *, const void *)) = crt("_lsearch");
         wchar_t w[40]; char a[8]; size_t r = 0;
-        if (itow_s && ui64tow && wcsrev && mbstowcs_s_ && wcrtomb_s_ && mbstrlen && swab_ && lfind && lsearch) {
+        if (itow_s && ui64tow && wcsrev && mbstowcs_s_ && wcrtomb_s_ && mbstrlen && u_mbstowcs_s_ && u_wcrtomb_s_ && u_mbstrlen && swab_ && lfind && lsearch) {
             CHECK(itow_s(10, w, 40, 1) == EINVAL);
             CHECK(itow_s(-255, w, 40, 10) == 0 && !wcscmp(w, L"-255"));
             CHECK(itow_s(255, w, 3, 16) == 0 && !wcscmp(w, L"ff") && itow_s(12345, w, 3, 10) == ERANGE);
             CHECK(!wcscmp(ui64tow(18446744073709551615ULL, w, 16), L"ffffffffffffffff"));
             wcscpy(w, L"abc"); CHECK(!wcscmp(wcsrev(w), L"cba"));
             CHECK(mbstowcs_s_(&r, w, 3, "hello", 5) == ERANGE && w[0] == 0);
-            setlocale(LC_ALL, ".utf8");   /* UTF-8; the "C" locale's bytes below */
-            CHECK(mbstowcs_s_(&r, w, 40, "h\xC3\xA9", 3) == 0 && r == 3 && w[1] == 0xE9);
-            CHECK(mbstowcs_s_(&r, w, 3, "hello", _TRUNCATE) == STRUNCATE && !wcscmp(w, L"he"));
-            CHECK(wcrtomb_s_(&r, a, 2, 0x20AC, NULL) == ERANGE);
-            CHECK(wcrtomb_s_(&r, a, sizeof a, 0x20AC, NULL) == 0 && r == 3 && !memcmp(a, "\xE2\x82\xAC", 3));
+            setlocale(LC_ALL, ".utf8");   /* UCRT UTF-8 (Win11 26100 RUN22 FF 2: msvcrt is separate); the "C" locale's bytes below */
+            CHECK(u_mbstowcs_s_(&r, w, 40, "h\xC3\xA9", 3) == 0 && r == 3 && w[1] == 0xE9);
+            CHECK(u_mbstowcs_s_(&r, w, 3, "hello", _TRUNCATE) == STRUNCATE && !wcscmp(w, L"he"));
+            CHECK(u_wcrtomb_s_(&r, a, 2, 0x20AC, NULL) == ERANGE);
+            CHECK(u_wcrtomb_s_(&r, a, sizeof a, 0x20AC, NULL) == 0 && r == 3 && !memcmp(a, "\xE2\x82\xAC", 3));
             errno = 0;
-            CHECK(mbstrlen("a\xFFz") == (size_t)-1 && errno == EILSEQ);
-            CHECK(mbstrlen("h\xC3\xA9llo") == 5);
+            CHECK(u_mbstrlen("a\xFFz") == (size_t)-1 && errno == EILSEQ);
+            CHECK(u_mbstrlen("h\xC3\xA9llo") == 5);
+            CHECK(mbstrlen("h\xC3\xA9llo") == 6);   /* msvcrt stayed "C" */
             setlocale(LC_ALL, "C");
             CHECK(mbstowcs_s_(&r, w, 40, "h\xC3\xA9", 3) == 0 && r == 4 && w[1] == 0xC3);   /* "C": one byte, one character */
+            CHECK(u_mbstowcs_s_(&r, w, 40, "h\xC3\xA9", 3) == 0 && r == 4 && w[1] == 0xC3);
             errno = 0;
             CHECK(wcrtomb_s_(&r, a, sizeof a, 0x20AC, NULL) == EILSEQ && wcrtomb_s_(&r, a, sizeof a, 0xE9, NULL) == 0 && r == 1 && (unsigned char)a[0] == 0xE9);
+            errno = 0;
+            CHECK(u_wcrtomb_s_(&r, a, sizeof a, 0x20AC, NULL) == EILSEQ && u_wcrtomb_s_(&r, a, sizeof a, 0xE9, NULL) == 0 && r == 1 && (unsigned char)a[0] == 0xE9);
             char s1[4] = "abcd", s2[4];
             swab_(s1, s2, 4); CHECK(!memcmp(s2, "badc", 4));
             int arr[8] = { 5, 3, 9 }; unsigned n = 3; int k = 9, k2 = 4;
