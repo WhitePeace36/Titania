@@ -2700,14 +2700,16 @@ static BOOL control(HANDLE h, DWORD code, DWORD *out, bool *filled = nullptr, bo
         return FALSE;
     }
     if (v.st.state == SVC_STOPPED) { emit(v.st); tt_set_last_error(ERROR_SERVICE_NOT_ACTIVE); return FALSE; }
+    if (code != 4 && (v.st.state == SVC_START_PENDING || v.st.state == SVC_STOP_PENDING)) {   /* ControlService page; whatever it accepts: a program waits and repeats on this one, and gives up on 1052 */
+        emit(v.st);
+        tt_set_last_error(ERROR_SERVICE_CANNOT_ACCEPT_CTRL);
+        return FALSE;
+    }
     bool ok_code = code == 4 || (code == 1 && (v.st.controls & 1 /* ACCEPT_STOP */)) || ((code == 2 || code == 3) && (v.st.controls & 2 /* ACCEPT_PAUSE_CONTINUE */)) ||
                    (code == 6 && (v.st.controls & 8 /* ACCEPT_PARAMCHANGE */)) || (code >= 7 && code <= 10 && (v.st.controls & 0x10 /* ACCEPT_NETBINDCHANGE */)) ||
                    (code >= 128 && code <= 255);
     if (!ok_code) { emit(v.st); tt_set_last_error(ERROR_INVALID_SERVICE_CONTROL); return FALSE; }
-    if (v.st.state == SVC_START_PENDING || v.st.state == SVC_STOP_PENDING) {
-        emit(v.st);
-        if (code != 4) { tt_set_last_error(ERROR_SERVICE_CANNOT_ACCEPT_CTRL); return FALSE; }
-    }
+    if (v.st.state == SVC_START_PENDING || v.st.state == SVC_STOP_PENDING) emit(v.st);
     char tag[8];
     std::string r;
     DWORD reply = ctl_request(v.name, v.st.pid, v.st.start, test_env("TITANIA_TEST_SCM_TAG", tag) ? tag : CTL_TAG, code, answer_ms(), &r);
