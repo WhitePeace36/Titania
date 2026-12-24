@@ -22,6 +22,7 @@ public:
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     IAudioClient_ *client = nullptr;
     IAudioCaptureClient_ *cap = nullptr;
+    tt::AudioKeep keep;   /* when the device goes away */
     HANDLE event = nullptr, quit = nullptr, thread = nullptr;
     BYTE *mem = nullptr;
     DWORD len = 0, block = 1, flags = 0, pos = 0;
@@ -88,8 +89,8 @@ public:
     {
         HANDLE hs[2] = { quit, event };
         for (;;) {
-            if (k32().WaitForMultipleObjects(2, hs, FALSE, 100) == 0) break;
-            bool need_stop = false;
+            if (k32().WaitForMultipleObjects(2, hs, FALSE, keep.active() ? 10 : 100) == 0) break;
+            bool need_stop = false, lost = false;
             HANDLE hs_out[64];
             unsigned n_out = 0;
             pthread_mutex_lock(&lock);
@@ -97,7 +98,9 @@ public:
                 BYTE *d = nullptr;
                 UINT32 n = 0;
                 DWORD f = 0;
-                if (cap->GetBuffer(&d, &n, &f, nullptr, nullptr) != S_OK || !n) break;
+                HRESULT hr = cap->GetBuffer(&d, &n, &f, nullptr, nullptr);
+                lost = hr == tt::AUDIO_DEVICE_LOST;
+                if (hr != S_OK || !n) break;
                 if (capturing) store(d, n * block, f & 0x2 /* AUDCLNT_BUFFERFLAGS_SILENT */);
                 cap->ReleaseBuffer(n);
                 /* Non-looping capture ended: stop WASAPI after ReleaseBuffer so Reset() sees no pending packet */
@@ -120,7 +123,25 @@ public:
                 }
             }
             for (unsigned i = 0; i < n_out; i++) k32().SetEvent(hs_out[i]);
+            if (lost || keep.active()) renew(lost);
         }
+    }
+    /* the device went away (bug: the recording stood still for good), or it may be back */
+    void renew(bool lost)
+    {
+        IAudioClient_ *c = nullptr;
+        void *s = nullptr;
+        {
+            tt::ScopedLock cl_guard(ctrl_lock);
+            if (!keep.renew(lost, running, 0, keep.spec.fmt.Format.nSamplesPerSec / 5 /* 200 ms */, &c, &s)) return;
+            tt::ScopedLock l(lock);
+            std::swap(c, client);
+            void *old = cap;
+            cap = (IAudioCaptureClient_ *)s;
+            s = old;
+        }
+        if (lost) tt_log("dsound: the recording device went away; opening it again\n");
+        keep.drop(c, s, 1);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -207,7 +228,7 @@ public:
             cl = client;
         }
         HRESULT hr = cl ? cl->Start() : E_FAIL;
-        if (hr != S_OK) return DSERR_NODRIVER;
+        if (hr != S_OK && hr != tt::AUDIO_DEVICE_LOST) return DSERR_NODRIVER;   /* lost: the thread is about to renew it */
         tt::ScopedLock l(lock);
         running = true;
         capturing = true;
@@ -272,6 +293,7 @@ class DSoundCapture final : public IDirectSoundCapture {
 public:
     IMMDevice_ *mm = nullptr;
     GUID guid = {};
+    int role = -1;   /* default_role() of the GUID */
     unsigned channels = 2;
     FullDuplex *owner = nullptr;   /* as DSound */
     explicit DSoundCapture(FullDuplex *fd = nullptr) : owner(fd) { if (fd) ref_ = ifaces_ = 0; }
@@ -302,6 +324,7 @@ public:
         if (mm) return DSERR_ALREADYINITIALIZED;
         HRESULT hr = find_endpoint(1 /* eCapture */, g, &mm, &guid);
         if (hr != DS_OK_) return hr;
+        role = default_role(1, g);
         IAudioClient_ *c = nullptr;
         WAVEFORMATEX *mf = nullptr;
         if (mm->Activate(IID_IAudioClient_, 1, nullptr, (void **)&c) == S_OK) {
@@ -344,14 +367,19 @@ public:
         b->wfx = copy_format(w);
         b->event = new_event();
         b->quit = new_event();
-        HRESULT hr = mm->Activate(IID_IAudioClient_, 1, nullptr, (void **)&b->client);
         /* WASAPI rejects a header whose nAvgBytesPerSec does not match the layout (E_INVALIDARG, like
          * Windows' engine); DirectSound capture accepts it and so do we: hand WASAPI a completed copy */
         std::vector<BYTE> wf = copy_format(w);
         ((WAVEFORMATEX *)wf.data())->nAvgBytesPerSec = (DWORD)w->nBlockAlign * w->nSamplesPerSec;
-        if (hr == S_OK) hr = b->client->Initialize(0, 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */, 200000, 0, (const WAVEFORMATEX *)wf.data(), nullptr);
+        tt::AudioSpec &spec = b->keep.spec;
+        spec.flow = 1;
+        spec.flags = 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */;
+        spec.dur = 200000;
+        memcpy(&spec.fmt, wf.data(), std::min(wf.size(), sizeof spec.fmt));
+        spec.event = b->event;
+        if (role < 0) { mm->AddRef(); spec.dev = mm; } else spec.role = role;
+        HRESULT hr = spec.open(&b->client, (void **)&b->cap);
         if (hr == S_OK) hr = b->client->SetEventHandle(b->event);
-        if (hr == S_OK) hr = b->client->GetService(IID_IAudioCaptureClient_, (void **)&b->cap);
         if (hr != S_OK) { delete b; return DSERR_BADFORMAT; }
         b->thread = start_thread([](void *p) WINAPI -> DWORD { tt_mmcss_scope mmcss("Capture"); ((CaptureBuffer *)p)->run(); return 0; }, b);
         if (!b->thread) { delete b; return DSERR_NODRIVER; }
