@@ -10584,3 +10584,8 @@ src/file_path.cpp              ^test_lists_1440\b
 tests/test_lists_1440.c        ^test_lists_1440\b
 tests/lists.sh                 ^test_lists_1440\b
 tests/list_faults.c            ^test_lists_1440\b
+src/xaudio2.cpp                ^test_xaudio_engine_1440\b
+src/xaudio2_codec.cpp          ^test_xaudio_engine_1440\b
+src/xaudio2_internal.h         ^test_xaudio_engine_1440\b
+src/xaudio2_voice.cpp          ^test_xaudio_engine_1440\b
+tests/test_xaudio_engine_1440.c ^test_xaudio_engine_1440\b
