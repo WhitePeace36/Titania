@@ -5874,8 +5874,15 @@ static WINAPI NTSTATUS tt_RtlpUnWaitCriticalSection(CRITICAL_SECTION *cs)
 #define SRW_BIT_SHARED  2u
 typedef struct { void *Ptr; } SRWLOCK;
 
+/* A lock an ended thread holds ends the process at once, as a critical section does (RUN26 IF 1; bug: a DLL's destructor stood until the
+ * watchdog). Called before a sleep only */
+static TT_AI void srw_shutdown_look(void)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_process::shutdown_in_progress, __ATOMIC_RELAXED), 0)) tt_process_orphaned_cs_exit();
+}
 TT_COLD_FN static uintptr_t cold_srw_wait_excl(uintptr_t a, uintptr_t v)
 {
+    srw_shutdown_look();
     tt_wait_syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_BITSET_PRIVATE, (uint32_t)v, NULL, NULL, SRW_BIT_EXCL);
     return 0;
 }
@@ -5890,6 +5897,7 @@ TT_COLD_FN static uintptr_t cold_srw_wait_excl_turn(uintptr_t a, uintptr_t v)
 }
 TT_COLD_FN static uintptr_t cold_srw_wait_shared(uintptr_t a, uintptr_t v)
 {
+    srw_shutdown_look();
     tt_wait_syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_BITSET_PRIVATE, (uint32_t)v, NULL, NULL, SRW_BIT_SHARED);
     return 0;
 }

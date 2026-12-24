@@ -1207,11 +1207,16 @@ bool tt_process_is_terminating(void)
     return __atomic_load_n(&shutdown_in_progress, __ATOMIC_ACQUIRE) != 0 ||
            __atomic_load_n(&process_terminating, __ATOMIC_ACQUIRE) != 0;
 }
-bool tt_process_orphaned_cs_exit(void)
+/* the caller is in ExitProcess, which has ended the others: nobody comes who could end a wait of it */
+bool tt_process_only_exiter(void)
 {
     if (!__atomic_load_n(&shutdown_threads_dead, __ATOMIC_ACQUIRE)) return false;
     pid_t stid = __atomic_load_n(&shutdown_tid, __ATOMIC_ACQUIRE);
-    if (!stid || stid != (pid_t)syscall(SYS_gettid)) return false;
+    return stid && stid == (pid_t)syscall(SYS_gettid);
+}
+bool tt_process_orphaned_cs_exit(void)
+{
+    if (!tt_process_only_exiter()) return false;
     tt_exit_process((int)__atomic_load_n(&shutdown_code, __ATOMIC_ACQUIRE));
 }
 void __attribute__((noreturn)) tt_process_shutdown(UINT code)

@@ -46,6 +46,7 @@ extern __thread int tt_thread_nlangs;   /* kernel32_ext.cpp: SetThreadPreferredU
 bool tt_tp_starved;   /* atomic: jobs or waits need a thread, and the injector's own cannot be made: kuser.cpp's updater calls tt_tp_tick */
 void tt_tp_tick(void);
 
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 namespace {
 
 template <class F> F k32(const char *name) { return (F)tt_builtin_lookup("kernel32", name); }
@@ -848,6 +849,16 @@ void owner_drop(item_owner *o)
     __atomic_fetch_or(&o->state, ST_DROP, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&o->lock);
 }
+/* o->lock held. false: ExitProcess has ended the threads of the callbacks, which are not waited for (RUN26 IF 2; bug: a DLL's destructor
+ * stood until the watchdog). o then stays as it is */
+static bool wait_idle_locked(item_owner *o)
+{
+    while (st_outstanding(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST))) {
+        if (tt_process_only_exiter()) return false;
+        pthread_cond_wait(&o->idle, &o->lock);
+    }
+    return true;
+}
 /* true: o was closed while the caller waited (by one of its callbacks) and is the caller's, the last waiter's, to free */
 bool wait_idle_keep(item_owner *o, bool cancel)
 {
@@ -859,11 +870,11 @@ bool wait_idle_keep(item_owner *o, bool cancel)
      * the late one hit the next object at that address, whose submit then did nothing) */
     if (!st_outstanding(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST))) { pthread_mutex_unlock(&o->lock); return false; }
     if (++o->idle_waiters == 1) __atomic_fetch_or(&o->state, ST_WAITERS, __ATOMIC_SEQ_CST);
-    while (st_outstanding(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST))) pthread_cond_wait(&o->idle, &o->lock);
+    const bool idle = wait_idle_locked(o);
     bool last = --o->idle_waiters == 0;
     bool closed = last && (__atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST) & ST_CLOSED);
     pthread_mutex_unlock(&o->lock);
-    return closed;
+    return closed && idle;
 }
 void wait_idle(item_owner *o, bool cancel) { if (wait_idle_keep(o, cancel)) o->destroy(o); }
 
@@ -1562,12 +1573,13 @@ static void close_wait(item_owner *o)
     pthread_mutex_lock(&o->lock);
     uint64_t prev = __atomic_fetch_or(&o->state, ST_CLOSED, __ATOMIC_SEQ_CST);
     if (prev & ST_CLOSED) { pthread_mutex_unlock(&o->lock); return; }
+    bool idle = true;
     if (st_outstanding(prev)) {
         if (++o->idle_waiters == 1) __atomic_fetch_or(&o->state, ST_WAITERS, __ATOMIC_SEQ_CST);
-        while (st_outstanding(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST))) pthread_cond_wait(&o->idle, &o->lock);
+        idle = wait_idle_locked(o);
         if (--o->idle_waiters == 0) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
     }
-    bool reap = !o->idle_waiters;
+    bool reap = idle && !o->idle_waiters;
     pthread_mutex_unlock(&o->lock);
     if (reap) o->destroy(o);
 }
@@ -2455,13 +2467,13 @@ static bool close_claimed(item_owner *o, int claim)
         return first && !ran;
     }
     pthread_mutex_lock(&o->lock);
-    while (st_outstanding(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST))) pthread_cond_wait(&o->idle, &o->lock);
+    const bool idle = wait_idle_locked(o);
     bool last = --o->idle_waiters == 0;
     uint64_t prev = __atomic_fetch_or(&o->state, ST_CLOSED, __ATOMIC_SEQ_CST);
     if (last) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
     bool ran = o->kind == 'P' && __atomic_load_n(&o->simple_ran, __ATOMIC_ACQUIRE);
     pthread_mutex_unlock(&o->lock);
-    if (last) o->destroy(o);
+    if (last && idle) o->destroy(o);
     return !(prev & ST_CLOSED) && !ran;
 }
 static WINAPI cleanup_group *tt_CreateThreadpoolCleanupGroup(void)

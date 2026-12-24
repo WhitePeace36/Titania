@@ -10967,6 +10967,11 @@ src/proclist.cpp               ^test_exit_twice_1440\b
 src/seh.cpp                    ^test_exit_twice_1440 (crash|order|others)\b
 src/seh32.cpp                  ^test_exit_twice_1440 (crash|order|others)\b
 tests/test_exit_twice_1440.c   ^test_exit_twice_1440\b
+# test_exit_waits_1440: waits in DLL_PROCESS_DETACH for a thread that ExitProcess has ended (CXR-1)
+src/process_thread.cpp         ^test_exit_waits_1440\b
+src/sync.cpp                   ^test_exit_waits_1440\b
+src/threadpool.cpp             ^test_exit_waits_1440\b
+tests/test_exit_waits_1440.c   ^test_exit_waits_1440\b
 # Wave 1440 GL-A (wglCreateContext and other threads, wglChoosePixelFormatARB)
 src/opengl.cpp                 ^test_gl_current_1440\b
 tests/test_gl_current_1440.c   ^test_gl_current_1440\b
