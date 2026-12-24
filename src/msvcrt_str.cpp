@@ -145,9 +145,10 @@ static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribut
 static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) size_t tt_strcspn(const char *s, const char *a) { byteset b(a, true); size_t i = 0; while (!b.has((unsigned char)s[i])) i++; return i; }
 static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) char *tt_strpbrk(const char *s, const char *a) { size_t i = tt_strcspn(s, a); return s[i] ? (char *)s + i : nullptr; }
 static CDECL char *tt_strtok(char *s, const char *d) { static __thread char *save; return strtok_r(s, d, &save); }
-/* strtok_s and wcstok_s: what Microsoft documents as invalid (bug: read through NULL) */
+/* strtok_s and wcstok_s: what Microsoft documents as invalid (bug: read through NULL); ucrtbase.dll calls the program's handler,
+ * msvcrt.dll has none (Win11 26100, sweep324 p3.strtok_s) */
 #define TOK_INVALID(s, d, ctx) __builtin_expect(!(ctx) || !(d) || (!(s) && !*(ctx)), 0)
-static CDECL char *tt_strtok_s(char *s, const char *d, char **ctx) { if (TOK_INVALID(s, d, ctx)) { crt_einval(); return NULL; } return strtok_r(s, d, ctx); }
+template <bool ucrt> static CDECL char *tt_strtok_s(char *s, const char *d, char **ctx) { if (TOK_INVALID(s, d, ctx)) { if (ucrt) crt_einval(); else errno = EINVAL; return NULL; } return strtok_r(s, d, ctx); }
 static CDECL char *tt__strdup(const char *s)
 {
     if (!s) return NULL;
@@ -961,7 +962,7 @@ static WCHAR *wcstok_impl(WCHAR *s, const WCHAR *d, WCHAR **ctx)
 /* msvcrt.dll's wcstok takes 2 arguments (thread-local state); ucrtbase's takes 3 (ctx may be NULL) */
 static CDECL WCHAR *tt_wcstok(WCHAR *s, const WCHAR *d) { return wcstok_impl(s, d, &wcstok_tls); }
 static CDECL WCHAR *ucrt_wcstok(WCHAR *s, const WCHAR *d, WCHAR **ctx) { return wcstok_impl(s, d, ctx ? ctx : &wcstok_tls); }
-static CDECL WCHAR *tt_wcstok_s(WCHAR *s, const WCHAR *d, WCHAR **ctx) { if (TOK_INVALID(s, d, ctx)) { crt_einval(); return NULL; } return wcstok_impl(s, d, ctx); }
+template <bool ucrt> static CDECL WCHAR *tt_wcstok_s(WCHAR *s, const WCHAR *d, WCHAR **ctx) { if (TOK_INVALID(s, d, ctx)) { if (ucrt) crt_einval(); else errno = EINVAL; return NULL; } return wcstok_impl(s, d, ctx); }
 static CDECL __attribute__((no_stack_protector, no_icf)) WCHAR *tt_wmemcpy(WCHAR *d, const WCHAR *s, size_t n) { crt_move(d, s, n * 2); return d; }
 static CDECL __attribute__((no_stack_protector, no_icf)) WCHAR *tt_wmemmove(WCHAR *d, const WCHAR *s, size_t n) { crt_move(d, s, n * 2); return d; }
 static CDECL WCHAR *tt_wmemset(WCHAR *d, WCHAR c, size_t n) { for (size_t i = 0; i < n; i++) wr16(d + i, c); return d; }
@@ -1598,7 +1599,7 @@ TT_EXPORTS("msvcrt", crt_str, TT_X(wcsncat_s), TT_X(__p__pctype), TT_X(__p__pwct
     TT_X(strcmp), TT_X(strncmp), TT_X(_stricmp), TT_X(_strnicmp), TT_X(_stricmp_l), TT_X(_strnicmp_l), { "_strcmpi", (void *)tt__stricmp },
     { "stricmp", (void *)tt__stricmp }, { "strcasecmp", (void *)tt__stricmp }, { "strncasecmp", (void *)tt__strnicmp }, TT_X(strcpy), TT_X(strncpy),
     TT_X(strcat), TT_X(strncat), TT_X(strcpy_s), TT_X(strcat_s), TT_X(strncpy_s), TT_X(strncat_s), TT_X(strchr), TT_X(strrchr), TT_X(strstr),
-    TT_X(strpbrk), TT_X(strspn), TT_X(strcspn), TT_X(strtok), TT_X(strtok_s), TT_X(_strdup), { "strdup", (void *)tt__strdup }, TT_X(_strlwr),
+    TT_X(strpbrk), TT_X(strspn), TT_X(strcspn), TT_X(strtok), { "strtok_s", (void *)tt_strtok_s<false> }, TT_X(_strdup), { "strdup", (void *)tt__strdup }, TT_X(_strlwr),
     TT_X(_strupr), TT_X(_strlwr_s), TT_X(_strupr_s), TT_X(_strlwr_s_l), TT_X(_strupr_s_l), TT_X(_strlwr_l), TT_X(_strupr_l), TT_X(_strrev),
     TT_X(strerror), TT_X(strerror_s), TT_X(_strerror), TT_X(tolower), TT_X(toupper), TT_X(_tolower), TT_X(_toupper), TT_X(isalpha), TT_X(isdigit), TT_X(isalnum),
     TT_X(isspace), TT_X(isupper), TT_X(islower), TT_X(isxdigit), TT_X(ispunct), TT_X(_ispunct_l), TT_X(isprint), TT_X(isgraph), TT_X(iscntrl), TT_X(isblank), TT_X(_isblank_l),
@@ -1607,7 +1608,7 @@ TT_EXPORTS("msvcrt", crt_str, TT_X(wcsncat_s), TT_X(__p__pctype), TT_X(__p__pwct
     TT_X(_isctype_l), TT_X(getenv), TT_X(getenv_s), TT_X(_dupenv_s), TT_X(_wgetenv_s), TT_X(_wdupenv_s), TT_X(_wputenv), TT_X(_wputenv_s), TT_X(_wgetenv), TT_X(_putenv), TT_X(_putenv_s), TT_X(qsort), TT_X(qsort_s), TT_X(bsearch),
     { "wcslen", (void *)tt_crt_wcslen }, TT_X(wcsnlen), TT_X(wcscmp), TT_X(wcsncmp), TT_X(_wcsicmp), TT_X(_wcsnicmp), TT_X(wcscpy), TT_X(wcsncpy),
     TT_X(wcscat), TT_X(wcsncat), TT_X(wcscpy_s), TT_X(wcscat_s), TT_X(wcsncpy_s), TT_X(wcschr), TT_X(wcsrchr), TT_X(wcsstr), TT_X(wcspbrk),
-    TT_X(wcsspn), TT_X(wcscspn), TT_X(_wcsdup), TT_X(wcstok), TT_X(wcstok_s), TT_X(wmemcpy), TT_X(wmemmove), TT_X(wmemset), TT_X(wmemcmp),
+    TT_X(wcsspn), TT_X(wcscspn), TT_X(_wcsdup), TT_X(wcstok), { "wcstok_s", (void *)tt_wcstok_s<false> }, TT_X(wmemcpy), TT_X(wmemmove), TT_X(wmemset), TT_X(wmemcmp),
     TT_X(wmemchr), TT_X(iswspace), TT_X(iswdigit), TT_X(iswalpha), TT_X(iswalnum), TT_X(iswupper), TT_X(iswlower), TT_X(iswxdigit), TT_X(iswpunct),
     TT_X(iswprint), TT_X(iswgraph), TT_X(iswcntrl), TT_X(iswblank), TT_X(_iswblank_l), TT_X(__iswcsym), TT_X(__iswcsymf), TT_X(wctrans), TT_X(towctrans), TT_X(iswascii), TT_X(__isascii), { "isascii", (void *)tt___isascii },
     TT_X(iswctype), TT_X(is_wctype), TT_X(wctype), TT_X(wcstol), TT_X(wcstoul), TT_X(_wcstoi64), TT_X(_wtoi), TT_X(_wtol), TT_X(wcstombs),
@@ -1616,7 +1617,7 @@ TT_EXPORTS("msvcrt", crt_str, TT_X(wcsncat_s), TT_X(__p__pctype), TT_X(__p__pwct
 
 TT_EXPORTS("msvcrt", crt_conv_more_str, TT_X(_wcstoui64), { "wcstoull", (void *)tt__wcstoui64 }, { "wcstoll", (void *)tt__wcstoi64 }, TT_X(_wtoi64),
     TT_X(_wtoi64_l), TT_X(_wtoi_l), TT_X(_wtol_l), TT_X(_wtoll), TT_X(_wtoll_l), TT_X(_atoi_l), { "_atol_l", (void *)tt__atoi_l })
-TT_EXPORTS("ucrtbase", ucrt_str, { "strtol", (void *)tt_strtol }, { "strerror", (void *)ucrt_strerror }, { "strerror_s", (void *)ucrt_strerror_s },
+TT_EXPORTS("ucrtbase", ucrt_str, { "strtok_s", (void *)tt_strtok_s<true> }, { "wcstok_s", (void *)tt_wcstok_s<true> }, { "strtol", (void *)tt_strtol }, { "strerror", (void *)ucrt_strerror }, { "strerror_s", (void *)ucrt_strerror_s },
     { "_strerror", (void *)ucrt__strerror }, { "wcstok", (void *)ucrt_wcstok },
     { "mbrtowc", (void *)ucrt_mbrtowc }, { "mbrlen", (void *)ucrt_mbrlen }, { "wcrtomb", (void *)ucrt_wcrtomb },
     { "mbsrtowcs", (void *)ucrt_mbsrtowcs }, { "mbsrtowcs_s", (void *)ucrt_mbsrtowcs_s }, { "wctob", (void *)ucrt_wctob },
