@@ -1,5 +1,8 @@
 /* JScript and VBScript: no loop, array, text or expression ends silently at a number (SSPD-1 to SSPD-8, RSSP-1, RSSP-2).
  *   test_script_limits_1440 turns | arrays | json | expr | vbs | cells | stop | place
+ * and what the review of that found (RSLM-1 to RSLM-3):
+ *   test_script_limits_1440 levels | memory
+ *   test_script_limits_1440 levels SHAPE N     (one of the shapes, N levels; the measurement for the table in levels)
  *   test_script_limits_1440 cost put|get N     (for tests/count_instructions.py) */
 #define COBJMACROS
 #include <windows.h>
@@ -150,6 +153,8 @@ static void arrays(void)   /* SSPD-6, SSPD-7, SSPD-8 */
     IS("r = s.match(/x/g).length + ' ' + s.replace(/x/g, '').length;", "r", "70000 70000");
     IS("var p = '', t = ''; for (i = 0; i < 34; i++) { p += '(.)'; t += String.fromCharCode(65 + i); } c = new RegExp(p).exec(t); r = c.length + c[34];", "r", "35b");
     IS("function count() { return arguments.length + arguments[arguments.length - 1]; } r = count.apply(null, b.slice(69700, 70000));", "r", "300y");
+    /* RSLM-2: the elements of arguments are not enumerable */
+    IS("function all() { var c = Array.prototype.slice.call(arguments), p = Array.prototype; return [arguments.length, c.length, c[0], c[69999], p.join.call(arguments, '').length, p.indexOf.call(arguments, 'y')].join(); } r = all.apply(null, b);", "r", "70002,70002,x,y,70001,69999");
     IS("s = 'x'; while (s.length < 3000000) s += s; r = s.length + ' ' + (s + 'y').charAt(s.length) + s.indexOf('y');", "r", "4194304 y-1");   /* a text of more than 1,048,576 was empty */
 #ifndef _WIN64   /* (much memory: the same code in a 64-bit program) */
     IS("s = 'x'; " JS_ERROR("while (true) s = s + s;"), "r", "7");
@@ -294,6 +299,56 @@ static void place(void)   /* SSPD-4: an error in a block is at its own line and 
     stop();
 }
 
+/* RSLM-1: at least as many levels as before the end of the stack was looked at, in a thread of 1 MB (the main thread of a program
+ * that MSVC has linked). */
+static const struct { const char *name; BOOL vbs; int n32, n64; const char *code, *run; } shape[] = {
+    { "cond", FALSE, 126, 126, "function d(k) { return k ? d(k - 1) + 1 : 0; }", "r = d(%d);" },
+    { "block", FALSE, 63, 63, "function d(k) { if (k) { var x = d(k - 1); return x + 1; } return 0; }", "r = d(%d);" },
+    { "method", FALSE, 126, 126, "var o = { f: function (k) { return k ? this.f(k - 1) + 1 : 0; } };", "r = o.f(%d);" },
+    { "try", FALSE, 49, 49, "function d(k) { for (;;) { try { if (!k) return 0; return 1 + d(k - 1); } finally { n = k; } } }", "r = d(%d);" },
+    { "sub", TRUE, 126, 126, "Sub d(k)\n If k > 0 Then\n  r = r + 1\n  d k - 1\n End If\nEnd Sub", "r = 0\nd %d" } };
+static const char *only; static int only_n;
+static DWORD WINAPI levels(void *unused)
+{
+    (void)unused; CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    for (size_t i = 0; i < sizeof shape / sizeof *shape; i++) {
+        const int n = only ? only_n : sizeof(void *) == 8 ? shape[i].n64 : shape[i].n32;
+        char code[512], want[16];
+        if (only && strcmp(only, shape[i].name)) continue;
+        start(shape[i].vbs);
+        IS(shape[i].vbs ? "Dim r" : "var r;", "0", "0");
+        IS(shape[i].code, "0", "0");
+        snprintf(code, sizeof code, shape[i].run, n); snprintf(want, sizeof want, "%d", n);
+        IS(code, "r", want);
+        if (!only) {   /* without an end: the error, and the engine still works */
+            snprintf(code, sizeof code, shape[i].run, 1000000);
+            errors = 0; HRESULT hr = run(code);
+            CHECK(FAILED(hr) && errors == 1 && err_code == (HRESULT)0x800A001C, "%s without an end: %08lx, errors %d, %08lx", shape[i].name, (unsigned long)hr, errors, (unsigned long)err_code);
+            snprintf(code, sizeof code, shape[i].run, 3); IS(code, "r", "3");
+        }
+        stop();
+    }
+    CoUninitialize(); return 0;
+}
+
+static void memory(void)   /* RSLM-3: no room for a text is error 7. The runner limits the address space (prlimit --as) and this takes it */
+{
+    static void *held[1 << 16]; size_t n = 0;
+    start(FALSE);
+    IS("var r, t, s = 'x', a; while (s.length < 16777216) s += s; a = [s, s, s, s]; r = s.length;", "r", "16777216");
+    for (size_t mb = 40; mb; mb /= 2)
+        while (n < sizeof held / sizeof *held && (held[n] = VirtualAlloc(NULL, mb << 20, MEM_RESERVE, PAGE_NOACCESS))) n++;
+    CHECK(n > 3 && n < sizeof held / sizeof *held, "%u pieces of memory", (unsigned)n);
+    for (size_t i = 0; i < 3; i++) VirtualFree(held[i], 0, MEM_RELEASE);   /* room for three copies of s, not for its double */
+    IS(JS_ERROR("t = s + s;"), "r", "7");
+    IS(JS_ERROR("t = s; t += s;"), "r", "7");
+    IS(JS_ERROR("t = a.join('');"), "r", "7");
+    IS("r = ('a' + 1) + [1, 2].join('-');", "r", "a11-2");
+    while (n > 3) VirtualFree(held[--n], 0, MEM_RELEASE);
+    IS("r = (s + s).length + a.join('').length;", "r", "100663296");
+    stop();
+}
+
 static void cost(const char *what, int n)   /* 200 elements of n written or read */
 {
     char code[256]; snprintf(code, sizeof code, "Dim a, s, i\nReDim a(%d)\na(7) = 7", n);
@@ -315,8 +370,14 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "cells")) cells();
     else if (!strcmp(mode, "stop")) stopping();
     else if (!strcmp(mode, "place")) place();
+    else if (!strcmp(mode, "memory")) memory();
+    else if (!strcmp(mode, "levels")) {
+        if (argc > 3) { only = argv[2]; only_n = atoi(argv[3]); }
+        HANDLE t = CreateThread(NULL, 1 << 20, levels, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    }
     else if (!strcmp(mode, "cost") && argc > 3) cost(argv[2], atoi(argv[3]));
-    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | cost put|get N");
+    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | cost put|get N");
     CoUninitialize();
     if (!fails) printf("SCRIPT LIMITS %s OK\n", mode);
     return fails != 0;
