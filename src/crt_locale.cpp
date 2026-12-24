@@ -755,14 +755,18 @@ const unsigned char *crt_case_of(void *locale, bool upper) { crt_locinfo *li = c
 namespace {
 constexpr int NLSCMPERROR = INT_MAX;
 constexpr DWORD STRINGSORT = 0x1000, IGNORECASE = 1;
-/* narrow text in the code page of LC_COLLATE (Win11 26100, both DLLs: sweep280 text.*.strcoll.*); no more units than bytes */
+/* narrow text in the code page of LC_COLLATE (Win11 26100, both DLLs: sweep280 text.*.strcoll.*); no more units than bytes.
+ * bad: some of it is no text in that code page, which Windows does not compare (sweep315 coll.*) */
 struct widened {
-    WCHAR sbuf[256]; std::vector<WCHAR> heap; WCHAR *p = sbuf; int n = 0;
+    WCHAR sbuf[256]; std::vector<WCHAR> heap; WCHAR *p = sbuf; int n = 0; bool bad = false;
     widened(unsigned cp, const char *s, size_t len) {
         if (!len) return;
         if (len > 256) { heap.resize(len); p = heap.data(); }
         n = tt_mb_to_utf16(cp, s, (int)len, p, (int)len);
         if (n < 0) n = 0;
+        char all = 0;
+        for (size_t i = 0; i < len; i++) all |= s[i];
+        if (all & 0x80) bad = !TT_BUILTIN_FN("kernel32", MultiByteToWideChar, int, UINT, DWORD, const char *, int, WCHAR *, int)(cp, 8 /* MB_ERR_INVALID_CHARS */, s, (int)len, nullptr, 0);
     }
 };
 int ascii_icmp(const char *a, const char *b, size_t n)
@@ -791,10 +795,17 @@ int coll_a(const char *a, const char *b, size_t n, bool ci, void *loc)
     if (!a || !b) { crt_einval(); return NLSCMPERROR; }
     crt_locinfo *li = crt_locinfo_of(loc);
     const tt_nls_locale *l = li->cat[CRT_LC_COLLATE];
-    if (!l) return ci ? ascii_icmp(a, b, n) : strncmp(a, b, n);
+    if (!l) {
+        if (ci) return ascii_icmp(a, b, n);
+        int r = strncmp(a, b, n);
+        return (r > 0) - (r < 0);                            /* (sweep315 coll.*.C.*; _strncoll of 32-bit msvcrt.dll: the difference, bugs.tsv CRT2-1) */
+    }
+    int saved = errno;                                       /* the first use of a code page or a locale reads files */
     widened wa(li->lc_collate_cp, a, strnlen(a, n)), wb(li->lc_collate_cp, b, strnlen(b, n));
+    if (__builtin_expect((wa.bad && wb.n) || (wb.bad && wa.n), 0)) { errno = EINVAL; return NLSCMPERROR; }   /* (beside an empty text: not recorded, compared as before) */
     int r = tt_nls_compare(l, STRINGSORT | (ci ? IGNORECASE : 0), wa.p, wa.n, wb.p, wb.n);
     if (!r) { errno = EINVAL; return NLSCMPERROR; }
+    errno = saved;
     return r - 2;
 }
 int coll_w(const WCHAR *a, const WCHAR *b, size_t n, bool ci, void *loc)
@@ -806,8 +817,9 @@ int coll_w(const WCHAR *a, const WCHAR *b, size_t n, bool ci, void *loc)
         for (size_t i = 0; i < n; i++) { if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1; if (!a[i]) break; }
         return 0;
     }
-    int r = tt_nls_compare(l, STRINGSORT | (ci ? IGNORECASE : 0), a, (int)wcsnlen_(a, n), b, (int)wcsnlen_(b, n));
+    int saved = errno, r = tt_nls_compare(l, STRINGSORT | (ci ? IGNORECASE : 0), a, (int)wcsnlen_(a, n), b, (int)wcsnlen_(b, n));
     if (!r) { errno = EINVAL; return NLSCMPERROR; }
+    errno = saved;
     return r - 2;
 }
 }
@@ -830,13 +842,14 @@ static CDECL int tt__wcsnicoll_l(const WCHAR *a, const WCHAR *b, size_t n, void 
 
 /* strxfrm: the LCMAP_SORTKEY bytes (wcsxfrm stores one byte per wide character); the result is the
  * length without the terminator, the buffer only written when it fits */
-static size_t xfrm(void *d, size_t n, const WCHAR *w, int wn, const tt_nls_locale *l, bool wide)
+static size_t xfrm(void *d, size_t n, const WCHAR *w, int wn, const tt_nls_locale *l, bool wide, int saved)
 {
     BYTE kbuf[512]; std::vector<BYTE> big; BYTE *k = kbuf;
     int need = tt_nls_sortkey(l, 0, w, wn, nullptr, 0);
     if (!need) { errno = EINVAL; return INT_MAX; }
     if (need > (int)sizeof kbuf) { big.resize((size_t)need); k = big.data(); }
     tt_nls_sortkey(l, 0, w, wn, k, need);
+    errno = saved;
     if ((size_t)need <= n && d) {
         if (wide) for (int i = 0; i < need; i++) ((WCHAR *)d)[i] = k[i];
         else memcpy(d, k, (size_t)need);
@@ -856,8 +869,10 @@ static CDECL size_t tt__strxfrm_l(char *d, const char *s, size_t n, void *loc)
         if (len < n) tt_copy_measured(d, s, len); else if (n) memcpy(d, s, n);
         return len;
     }
+    int saved = errno;
     widened w(li->lc_collate_cp, s, len);
-    return xfrm(d, n, w.p, w.n, l, false);
+    if (__builtin_expect(w.bad, 0)) { if (n) d[0] = 0; errno = 42 /* EILSEQ */; return INT_MAX; }
+    return xfrm(d, n, w.p, w.n, l, false, saved);
 }
 static CDECL size_t tt_strxfrm(char *d, const char *s, size_t n) { return tt__strxfrm_l(d, s, n, nullptr); }
 static CDECL size_t tt__wcsxfrm_l(WCHAR *d, const WCHAR *s, size_t n, void *loc)
@@ -866,7 +881,7 @@ static CDECL size_t tt__wcsxfrm_l(WCHAR *d, const WCHAR *s, size_t n, void *loc)
     const tt_nls_locale *l = crt_locinfo_of(loc)->cat[CRT_LC_COLLATE];
     size_t len = tt_wcslen(s);
     if (!l) { if (len < n) tt_copy_measured(d, s, len); else if (n) errno = ERANGE; return len; }
-    return xfrm(d, n, s, (int)len, l, true);
+    return xfrm(d, n, s, (int)len, l, true, errno);
 }
 static CDECL size_t tt_wcsxfrm(WCHAR *d, const WCHAR *s, size_t n) { return tt__wcsxfrm_l(d, s, n, nullptr); }
 
