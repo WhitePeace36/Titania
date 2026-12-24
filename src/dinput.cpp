@@ -1475,7 +1475,7 @@ public:
         tt_joy_info ji;                                        /* before di_lock: the lock order (see di_lock) */
         bool present = dv->d.kind != JOY || dv->find_joy(&ji), returned = false;
         uint32_t joy_id = 0;
-        int gain = 0; bool autocenter = true;
+        int gain = 0; bool autocenter = true, reset = false;
         if (dv->d.kind == JOY) test_acquire_gap(0);
         pthread_mutex_lock(&di_lock);
         pthread_mutex_lock(&dv->lock);
@@ -1494,6 +1494,8 @@ public:
                 for (Device *o : acquired)
                     if (o != dv && (__atomic_load_n(&o->coop, __ATOMIC_ACQUIRE) & DISCL_EXCLUSIVE) && o->d.kind == dv->d.kind && o->d.joy_id == dv->d.joy_id) { hr = DIERR_OTHERAPPHASPRIO; break; }
             if (!hr) {
+                /* Windows resets the device and sends the object's gain (recorded: dinput:force_feedback, expect_acquire) */
+                if ((reset = dv->d.ff && (dv->coop & DISCL_EXCLUSIVE))) { dv->paused = false; dv->actuators = true; }
                 dv->sync_state_locked();
                 __atomic_store_n(&dv->lost, false, __ATOMIC_RELEASE);
                 __atomic_store_n(&dv->is_acquired, true, __ATOMIC_RELEASE);
@@ -1506,10 +1508,9 @@ public:
         bool excl_mouse = !hr && dv->d.kind == MOUSE && (dv->coop & (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) == (DISCL_EXCLUSIVE | DISCL_FOREGROUND);
         pthread_mutex_unlock(&dv->lock);
         pthread_mutex_unlock(&di_lock);
-        if (returned && dv->d.ff) {                           /* the device properties belong to the object */
-            if (gain != 0xFFFF) tt_joy_ff_set(joy_id, FF_GAIN, gain);
-            if (!autocenter) tt_joy_ff_set(joy_id, FF_AUTOCENTER, 0);
-        }
+        /* the device properties belong to the object */
+        if (reset || (returned && dv->d.ff && gain != 0xFFFF)) tt_joy_ff_set(joy_id, FF_GAIN, gain);
+        if (returned && dv->d.ff && !autocenter) tt_joy_ff_set(joy_id, FF_AUTOCENTER, 0);
         if (joy) {                                            /* current positions and buttons */
             int abs[ABS_CNT]; uint8_t keys[KEY_CNT / 8 + 1];
             pthread_mutex_lock(&dv->lock);
@@ -2634,10 +2635,10 @@ template <class C> HRESULT WINAPI DeviceT<C>::SendForceFeedbackCommand(DWORD cmd
     }
     pthread_mutex_unlock(&v_->lock);
     if (excl) {
-        if (cmd == DISFFC_RESET) for (Effect *e : list) e->Unload();
-        else if (cmd == DISFFC_STOPALL) stops.run();
+        for (Effect *e : list) e->Unload();                    /* DISFFC_RESET */
+        if (cmd == DISFFC_STOPALL) stops.run();
         else if (cmd == DISFFC_PAUSE || cmd == DISFFC_SETACTUATORSOFF) tt_joy_ff_set(id, FF_GAIN, 0);
-        else if (cmd == DISFFC_CONTINUE || cmd == DISFFC_SETACTUATORSON) tt_joy_ff_set(id, FF_GAIN, (int)(gain * 0xFFFFull / 10000));
+        else if (cmd == DISFFC_CONTINUE || cmd == DISFFC_SETACTUATORSON || cmd == DISFFC_RESET) tt_joy_ff_set(id, FF_GAIN, (int)(gain * 0xFFFFull / 10000));
     }
     for (Effect *e : list) e->Release();
     return excl ? DI_OK : DIERR_NOTEXCLUSIVEACQUIRED;

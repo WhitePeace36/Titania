@@ -217,6 +217,31 @@ static void test_force(void)
     CHECK(!strcmp(last(FF, "gain "), "gain 0"), "%s", last(FF, "gain "));
     IDirectInputDevice8_Release(j);
     CHECK(!strcmp(last(FF, "gain "), "gain 65535"), "after the last release: %s", last(FF, "gain "));
+
+    /* PDR-1: an exclusive Acquire resets the device and sends the object's gain (Windows 26100, dinput:force_feedback expect_acquire),
+     * whatever another object left there */
+    j = device(); other = device();
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(j, w, DISCL_EXCLUSIVE | DISCL_BACKGROUND), DI_OK);
+    CHECK_HR(IDirectInputDevice8_SetProperty(j, DIPROP_FFGAIN, &p.diph), DI_OK);
+    CHECK_HR(IDirectInputDevice8_SetProperty(other, DIPROP_FFGAIN, &p.diph), DI_OK);
+    IDirectInputDevice8_Release(other);
+    CHECK_HR(IDirectInputDevice8_Acquire(j), DI_OK);
+    CHECK(!strcmp(last(FF, "gain "), "gain 16383"), "Acquire after another object's release: %s", last(FF, "gain "));
+    static const DWORD off[] = { DISFFC_PAUSE, DISFFC_SETACTUATORSOFF };
+    for (int i = 0; i < 2; i++) {
+        CHECK_HR(IDirectInputDevice8_SendForceFeedbackCommand(j, off[i]), DI_OK);
+        CHECK(!strcmp(last(FF, "gain "), "gain 0"), "command %lu: %s", off[i], last(FF, "gain "));
+        CHECK_HR(IDirectInputDevice8_Unacquire(j), DI_OK);
+        CHECK_HR(IDirectInputDevice8_Acquire(j), DI_OK);
+        CHECK(!strcmp(last(FF, "gain "), "gain 16383"), "Acquire after command %lu: %s", off[i], last(FF, "gain "));
+        CHECK_HR(IDirectInputDevice8_GetForceFeedbackState(j, &st), DI_OK);
+        CHECK((st & DIGFFS_ACTUATORSON) && !(st & (DIGFFS_PAUSED | DIGFFS_ACTUATORSOFF)), "state after Acquire: %#lx", st);
+        /* PDR-2: so does DISFFC_RESET (the same recording, expect_reset and the gain behind it) */
+        CHECK_HR(IDirectInputDevice8_SendForceFeedbackCommand(j, off[i]), DI_OK);
+        CHECK_HR(IDirectInputDevice8_SendForceFeedbackCommand(j, DISFFC_RESET), DI_OK);
+        CHECK(!strcmp(last(FF, "gain "), "gain 16383"), "DISFFC_RESET after command %lu: %s", off[i], last(FF, "gain "));
+    }
+    IDirectInputDevice8_Release(j);
 }
 
 enum { UP = 0x220, DOWN, LEFT, RIGHT };
