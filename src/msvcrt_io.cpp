@@ -890,6 +890,39 @@ bool out_bytes(ioinfo *i, const void *p, DWORD n, bool console)
     if (console) return WriteConsoleW_p()(i->handle, (const WCHAR *)p, n / 2, &w, nullptr) && w == n / 2;
     return WriteFile_p()(i->handle, p, n, &w, nullptr) && w == n;
 }
+/* apart, so that a binary write does not have the buffer on its stack */
+[[gnu::noinline]] int write_text(ioinfo *i, const char *s, unsigned count, textmode tm)
+{
+    bool console = tm != TM_ANSI && is_console(i);
+    char lf[5120];   /* the UCRT's size: a stream buffer of lines is one write (bug: pieces of 2048 bytes) */
+    for (unsigned p = 0; p < count;) {
+        DWORD j = 0;
+        if (tm == TM_ANSI) {
+            for (; p < count && j < sizeof lf - 1; p++, j++) {
+                if (s[p] == '\n') lf[j++] = '\r';
+                lf[j] = s[p];
+            }
+        } else if (tm == TM_UTF16 || console) {
+            for (; p < count && j < sizeof lf - 3; p += 2, j += 2) {
+                if (s[p] == '\n' && !s[p + 1]) { lf[j++] = '\r'; lf[j++] = 0; }
+                lf[j] = s[p]; lf[j + 1] = s[p + 1];
+            }
+        } else {   /* _O_U8TEXT: UTF-16 in, UTF-8 out */
+            WCHAR conv[sizeof lf / 6];
+            DWORD c = 0;
+            for (; p < count && c < sizeof conv / 2 - 2; p += 2) {
+                WCHAR ch; memcpy(&ch, s + p, 2);
+                if (ch == '\n') conv[c++] = '\r';
+                conv[c++] = ch;
+            }
+            /* keep a surrogate pair together */
+            if (c && conv[c - 1] >= 0xD800 && conv[c - 1] < 0xDC00 && p < count) { WCHAR ch; memcpy(&ch, s + p, 2); conv[c++] = ch; p += 2; }
+            j = (DWORD)tt_utf16_to_utf8(conv, (int)c, lf, (int)sizeof lf);
+        }
+        if (!out_bytes(i, lf, j, console)) return write_fail();
+    }
+    return (int)count;
+}
 int write_i(int fd, ioinfo *i, const void *vbuf, unsigned count)
 {
     const char *s = (const char *)vbuf;
@@ -906,35 +939,7 @@ int write_i(int fd, ioinfo *i, const void *vbuf, unsigned count)
         if (!w && count) { *tt_crt_doserrno() = 0; k.e = ENOSPC_; return -1; }
         return (int)w;
     }
-    bool console = tm != TM_ANSI && is_console(i);
-    char lf[2048];
-    for (unsigned p = 0; p < count;) {
-        DWORD j = 0;
-        if (tm == TM_ANSI) {
-            for (; p < count && j < sizeof lf - 1; p++, j++) {
-                if (s[p] == '\n') lf[j++] = '\r';
-                lf[j] = s[p];
-            }
-        } else if (tm == TM_UTF16 || console) {
-            for (; p < count && j < sizeof lf - 3; p += 2, j += 2) {
-                if (s[p] == '\n' && !s[p + 1]) { lf[j++] = '\r'; lf[j++] = 0; }
-                lf[j] = s[p]; lf[j + 1] = s[p + 1];
-            }
-        } else {   /* _O_U8TEXT: UTF-16 in, UTF-8 out */
-            WCHAR conv[sizeof lf / 4];
-            DWORD c = 0;
-            for (; p < count && c < sizeof conv / 2 - 2; p += 2) {
-                WCHAR ch; memcpy(&ch, s + p, 2);
-                if (ch == '\n') conv[c++] = '\r';
-                conv[c++] = ch;
-            }
-            /* keep a surrogate pair together */
-            if (c && conv[c - 1] >= 0xD800 && conv[c - 1] < 0xDC00 && p < count) { WCHAR ch; memcpy(&ch, s + p, 2); conv[c++] = ch; p += 2; }
-            j = (DWORD)tt_utf16_to_utf8(conv, (int)c, lf, (int)sizeof lf);
-        }
-        if (!out_bytes(i, lf, j, console)) return write_fail();
-    }
-    return (int)count;
+    return write_text(i, s, count, tm);
 }
 }
 static CDECL int tt__write(int fd, const void *buf, unsigned count)
