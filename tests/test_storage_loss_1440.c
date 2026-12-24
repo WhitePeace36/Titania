@@ -32,6 +32,7 @@ static int fails;
 /* ILockBytes of the program over memory. on_write is called before a WriteAt does its work */
 typedef struct { ILockBytes iface; LONG refs; BYTE *p; ULONG size; void (*on_write)(ULONGLONG at); } disk;
 static disk *dk(ILockBytes *i) { return (disk *)i; }
+static int g_full;   /* no WriteAt works any more */
 static HRESULT WINAPI dk_qi(ILockBytes *i, REFIID r, void **o)
 {
     if (!IsEqualIID(r, &IID_IUnknown) && !IsEqualIID(r, &IID_ILockBytes)) { *o = NULL; return E_NOINTERFACE; }
@@ -54,6 +55,7 @@ static HRESULT WINAPI dk_write(ILockBytes *i, ULARGE_INTEGER at, const void *b, 
 {
     ULARGE_INTEGER end; end.QuadPart = at.QuadPart + n; if (put) *put = 0;
     if (dk(i)->on_write) dk(i)->on_write(at.QuadPart);
+    if (g_full) return STG_E_MEDIUMFULL;
     if (end.QuadPart > dk(i)->size) dk_setsize(i, end);
     memcpy(dk(i)->p + at.LowPart, b, n); if (put) *put = n; return S_OK;
 }
@@ -98,6 +100,83 @@ static void make_one(ULONGLONG at)
     if (g_commits) HR(IStorage_Commit(g_in, STGC_DEFAULT), S_OK);
     g_deep = 0;
 }
+/* a Commit inside WriteAt g_skip + 1; the disk is full from the g_m-th WriteAt after it (0: the one it was in), or in it (-1: its first) */
+static IStorage *g_late; static int g_m, g_w; static HRESULT g_inner; static BYTE g_z[5000];
+static void commit_in(ULONGLONG at)
+{
+    (void)at;
+    if (!g_deep && !g_skip--) {
+        g_deep = 1; g_w = 0;
+        if (g_late) put(g_late, L"late", g_z, sizeof g_z);
+        g_inner = IStorage_Commit(g_in, STGC_DEFAULT);
+        g_deep = 2; g_w = 0;
+    }
+    if (g_deep && g_w++ == (g_deep == 1 ? -g_m - 1 : g_m)) g_full = 1;
+}
+static HRESULT commit_full(disk *d, IStorage *s, IStorage *in, IStorage *late, int n, int m)
+{
+    HRESULT h;
+    g_in = in; g_late = late; g_skip = n; g_m = m; g_deep = 0; g_inner = E_PENDING; d->on_write = commit_in;
+    h = IStorage_Commit(s, STGC_DEFAULT);
+    d->on_write = NULL; g_full = g_deep = g_skip = 0;
+    return h;
+}
+static void full_after(void)
+{
+    BYTE two[700]; int n, m, k, ok, total = 0; HRESULT h; IStorage *r, *w;
+    memset(two, 2, sizeof two); memset(g_z, 9, sizeof g_z);
+    /* direct mode, a stream and a Commit in WriteAt n, which then fails: what that Commit answered S_OK for is in the file (STL2-2) */
+    for (n = 0; ; n++) {
+        disk d = { { &dk_vtbl }, 1, NULL, 0, NULL }, c; IStorage *root = NULL;
+        HR(StgCreateDocfileOnILockBytes(&d.iface, STGM_CREATE | RW_EX, 0, &root), S_OK); put(root, L"first", two, sizeof two);
+        commit_full(&d, root, root, root, n, 0);
+        if (g_inner != E_PENDING) {
+            HR(g_inner, S_OK);
+            r = reopen(&d, &c);
+            CHECK(r && is(r, L"first", two, sizeof two) && is(r, L"late", g_z, sizeof g_z), "a Commit in WriteAt %d, which then fails: the file does not hold both", n + 1);
+            if (r) IStorage_Release(r);
+            w = NULL; HR(StgOpenStorageOnILockBytes(&c.iface, NULL, RW_EX, NULL, 0, &w), S_OK); if (w) IStorage_Release(w);
+            free(c.p);
+        }
+        IStorage_Release(root); free(d.p);
+        if (g_inner == E_PENDING) break;
+    }
+    CHECK(n > 3, "only %d WriteAt", n);
+    /* two transacted storages below a root in direct mode, B.Commit in WriteAt n of A.Commit, then the disk is full: every version is whole (STL2-1) */
+    for (n = 10; n < 18; n++) for (m = -30; m < 3; m++) {
+        disk d = { { &dk_vtbl }, 1, NULL, 0, NULL }, c; IStorage *root = NULL, *s[2] = { NULL, NULL }, *q;
+        HR(StgCreateDocfileOnILockBytes(&d.iface, STGM_CREATE | RW_EX, 0, &root), S_OK); put(root, L"beside", two, sizeof two);
+        for (k = 1; k >= 0; k--) {
+            IStorage *t = NULL; HR(IStorage_CreateStorage(root, k ? L"B" : L"A", RW_EX, 0, 0, &t), S_OK);
+            if (k) put(t, L"old", g_z, 5000);
+            put(t, L"s", two, 300); IStorage_Release(t);
+        }
+        put(root, L"r1", two, 10); put(root, L"r2", two, 10); put(root, L"r3", two, 10);
+        HR(IStorage_Commit(root, STGC_DEFAULT), S_OK);
+        for (k = 0; k < 2; k++) HR(IStorage_OpenStorage(root, k ? L"B" : L"A", NULL, RW_EX | STGM_TRANSACTED, NULL, 0, &s[k]), S_OK);
+        put(s[0], L"new", g_z, 5000); HR(IStorage_DestroyElement(s[1], L"old"), S_OK); put(s[1], L"new", g_z, 5000);
+        h = commit_full(&d, s[0], s[1], NULL, n, m);
+        if (g_inner != E_PENDING) {
+            total++; w = NULL;
+            r = reopen(&d, &c); if (r) IStorage_Release(r);
+            HR(StgOpenStorageOnILockBytes(&c.iface, NULL, RW_EX, NULL, 0, &w), S_OK);
+            ok = w && is(w, L"beside", two, sizeof two) && is(w, L"r1", two, 10) && is(w, L"r2", two, 10) && is(w, L"r3", two, 10);
+            for (k = 0; w && k < 2; k++) {
+                IStream *o = NULL; int whole; q = NULL;
+                if (IStorage_OpenStorage(w, k ? L"B" : L"A", NULL, RD_EX, NULL, 0, &q)) { ok = 0; continue; }
+                whole = is(q, L"new", g_z, 5000);
+                if (!IStorage_OpenStream(q, L"new", NULL, RD_EX, 0, &o)) { IStream_Release(o); ok &= whole; }
+                ok &= is(q, L"s", two, 300) && (!k || is(q, L"old", g_z, 5000) != whole);
+                IStorage_Release(q);
+            }
+            CHECK(ok, "B.Commit (%08lx) in WriteAt %d of A.Commit (%08lx), full after %d: the file is broken", (unsigned long)g_inner, n + 1, (unsigned long)h, m);
+            if (w) IStorage_Release(w);
+            free(c.p);
+        }
+        IStorage_Release(s[0]); IStorage_Release(s[1]); IStorage_Release(root); free(d.p);
+    }
+    CHECK(total > 60, "only %d cases", total);
+}
 static void flush(void)
 {
     static const int many[] = { 1, 20, 140 };   /* 140: the directory and the FAT grow meanwhile */
@@ -136,6 +215,7 @@ static void flush(void)
         IStorage_Release(root); free(c.p); free(d.p);
     }
     CHECK(m > 3, "only %u WriteAt", m - 1);
+    full_after();
 }
 /* ================================================================== endless */
 static void endless(void)

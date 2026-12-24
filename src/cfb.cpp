@@ -839,13 +839,15 @@ HRESULT File::flush()
 {
     if (!writable) return S_OK;
     flush_trees();
-    if (!modified && !hdr_dirty) { shadow = false; disk_used.clear(); return S_OK; }   /* nothing changed: the file stays as it is */
+    /* nothing changed: the file stays as it is (in a WriteAt of a commit the header is still to be written: until then the version on the disk is protected) */
+    if (!modified && !hdr_dirty && !(in_flush && shadow)) { shadow = false; disk_used.clear(); return S_OK; }
     /* A program's ILockBytes may change the document while it is written (a stream made in WriteAt): again until nothing is
      * left. One that never stops: what it changes in the last round stays dirty for the next flush. (4096 sectors after the first
      * round: a stream made in each WriteAt makes more sectors dirty than were written, each round is longer than the one before) */
     HRESULT hr = S_OK;
     const bool outer = std::exchange(in_flush, true);
-    for (size_t k = done; k < todo.size(); k++) dirty_again(todo[k]);   /* called in a WriteAt of flush_once: what that one has still to write */
+    /* called in a WriteAt of flush_once: what that one has still to write, and the sector of that WriteAt, which may fail */
+    for (size_t k = done ? done - 1 : 0; k < todo.size(); k++) dirty_again(todo[k]);
     size_t wrote = 0, first = 0;
     bool last = false;
     for (int round = 0; hr >= 0 && !last && (round == 0 || sectors_dirty()); round++) {
