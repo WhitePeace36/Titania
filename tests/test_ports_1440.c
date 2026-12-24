@@ -4,6 +4,10 @@
  *  order    TITANIA_TEST_IO_PAUSE place 11 (src/iocp.cpp): a completion pauses between the program's view of it (status,
  *           event) and its packet. Whoever has seen the result finds the packet in the port, also with a look that does not
  *           wait (bug: WAIT_TIMEOUT). Win11 26100: RUN16-ANSWERS.md R, q1440.port.*.waiting_*.
+ *  apc      the same for the user APC of a request (NT-1c): whoever has seen the status or the event runs the routine with
+ *           SleepEx(0, TRUE) (bug: it returned 0 and the routine ran later, with an OVERLAPPED that might be gone). The routine never
+ *           runs before the result is there, never twice, and not at all when its thread has ended.
+ *  spin     apc without the hook: 300 receives, the status is looked at all the time
  *  closed   an overlapped WriteFile that waits when its own handle is closed goes on: the other end reads the data (bug: it
  *           ended with C000014B, the data was lost). Win11 26100: q1440.broken.write.*.overlapped.own_handle_closed.
  */
@@ -147,6 +151,149 @@ static void test_order(void)
     closesocket(s); closesocket(c); CloseHandle(port); CloseHandle(ev);
 }
 
+/* ---- apc */
+static int apc_ran, mark_at;
+static BOOL apc_saw;
+static struct { volatile ULONG_PTR *status; HANDLE ev; } apc_of;
+static void ran(void)
+{
+    apc_ran++;
+    apc_saw = *apc_of.status != 0x103 && (!apc_of.ev || WaitForSingleObject(apc_of.ev, 0) == WAIT_OBJECT_0);
+}
+static void CALLBACK file_routine(DWORD e, DWORD n, OVERLAPPED *ov) { (void)e; (void)n; (void)ov; ran(); }
+static void CALLBACK sock_routine(DWORD e, DWORD n, WSAOVERLAPPED *ov, DWORD fl) { (void)e; (void)n; (void)ov; (void)fl; ran(); }
+static void NTAPI nt_routine(void *ctx, IO_STATUS_BLOCK *io, ULONG r) { (void)ctx; (void)io; (void)r; ran(); }
+static void CALLBACK mark(ULONG_PTR p) { (void)p; mark_at = apc_ran; }
+static void apc_begin(volatile ULONG_PTR *status, HANDLE ev) { apc_ran = 0; apc_saw = FALSE; apc_of.status = status; apc_of.ev = ev; }
+/* the status, or the event if there is one, was seen: the routine is there */
+static void apc_look(const char *what)
+{
+    if (apc_of.ev) CHECK(WaitForSingleObject(apc_of.ev, SOON) == WAIT_OBJECT_0, "%s: the event", what);
+    else CHECK(status_seen(apc_of.status), "%s: the status", what);
+    DWORD r = SleepEx(0, TRUE);
+    CHECK(r == WAIT_IO_COMPLETION && apc_ran == 1 && apc_saw, "%s: SleepEx(0, TRUE) = %lu, the routine ran %d times, it saw the result: %d", what, r, apc_ran, apc_saw);
+    if (!apc_ran) SleepEx(SOON, TRUE);   /* the next case starts without it */
+    CHECK(SleepEx(0, TRUE) == 0 && apc_ran == 1, "%s: the routine ran %d times", what, apc_ran);
+    if (apc_of.ev) ResetEvent(apc_of.ev);
+}
+static SOCKET apc_sock, apc_peer;
+static struct sockaddr_in apc_addr;
+static char apc_buf[4096];
+static void recv_begin(OVERLAPPED *ov)
+{
+    static DWORD fl;
+    WSABUF wb = { sizeof apc_buf, apc_buf };
+    memset(ov, 0, sizeof *ov); fl = 0;
+    apc_begin(&ov->Internal, NULL);
+    CHECK(WSARecv(apc_sock, &wb, 1, NULL, &fl, ov, sock_routine) && WSAGetLastError() == WSA_IO_PENDING, "WSARecv: %d", WSAGetLastError());
+}
+static void recv_data(void) { sendto(apc_peer, "x", 1, 0, (struct sockaddr *)&apc_addr, sizeof apc_addr); }
+static void recv_open(void)
+{
+    WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
+    int al = sizeof apc_addr;
+    apc_addr.sin_family = AF_INET; apc_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    apc_sock = socket(AF_INET, SOCK_DGRAM, 0); apc_peer = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(!bind(apc_sock, (struct sockaddr *)&apc_addr, sizeof apc_addr) && !getsockname(apc_sock, (struct sockaddr *)&apc_addr, &al), "bind: %d", WSAGetLastError());
+}
+static DWORD WINAPI queues_mark(void *t)
+{
+    CHECK(status_seen(apc_of.status), "the status");
+    return QueueUserAPC(mark, t, 0);
+}
+static OVERLAPPED gone_ov;
+static DWORD WINAPI sees_and_ends(void *p) { (void)p; recv_begin(&gone_ov); recv_data(); return status_seen(&gone_ov.Internal); }
+static void test_apc(void)
+{
+    OVERLAPPED ov; IO_STATUS_BLOCK io; DWORD code = 0;
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL), me, t;
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    read_file = (void *)GetProcAddress(nt, "NtReadFile"); lock_file = (void *)GetProcAddress(nt, "NtLockFile");
+    notify = (void *)GetProcAddress(nt, "NtNotifyChangeDirectoryFile");
+    recv_open();
+    recv_begin(&ov); recv_data(); apc_look("WSARecv");
+    /* a thread that sleeps alertably is woken by another APC while the first one is not ready: it runs both, in their order */
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &me, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    mark_at = -1;
+    recv_begin(&ov);
+    t = CreateThread(NULL, 0, queues_mark, me, 0, NULL);
+    recv_data();
+    while (mark_at < 0 && SleepEx(SOON, TRUE) == WAIT_IO_COMPLETION) {}
+    CHECK(mark_at == 1 && apc_ran == 1 && apc_saw, "two APCs: the first ran %d times, %d before the second, it saw the result: %d", apc_ran, mark_at, apc_saw);
+    CHECK(WaitForSingleObject(t, SOON) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code, "QueueUserAPC");
+    CloseHandle(t); CloseHandle(me);
+    if (!apc_ran) SleepEx(SOON, TRUE);   /* the next case starts without it */
+    /* the thread ends when it has seen the status */
+    t = CreateThread(NULL, 0, sees_and_ends, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(t, SOON) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code && !apc_ran, "the status, in a thread that ends: %lu, the routine ran %d times", code, apc_ran);
+    CloseHandle(t);
+    recv_begin(&ov); recv_data(); apc_look("WSARecv after a thread that has ended");   /* (the routine of that thread would count) */
+    closesocket(apc_sock); closesocket(apc_peer);
+
+    /* pipes: the writing thread completes the read; with an end that another process has too, the ring's thread */
+    for (int shared = 0; shared < 2; shared++) {
+        serial++;
+        HANDLE p = server(0), q = client(0), other = NULL;
+        STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi = { 0 }; char exe[MAX_PATH];
+        if (shared) {
+            GetModuleFileNameA(NULL, exe, sizeof exe);
+            CHECK(CreateProcessA(exe, NULL, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi), "CreateProcess: %lu", GetLastError());
+            CHECK(DuplicateHandle(GetCurrentProcess(), p, pi.hProcess, &other, 0, FALSE, DUPLICATE_SAME_ACCESS), "DuplicateHandle: %lu", GetLastError());
+        }
+        memset(&ov, 0, sizeof ov); apc_begin(&ov.Internal, NULL);
+        CHECK(ReadFileEx(p, apc_buf, 10, &ov, file_routine), "ReadFileEx: %lu", GetLastError());
+        other_writes(q); apc_look(shared ? "ReadFileEx on a shared pipe" : "ReadFileEx on a pipe");
+        io.Pointer = (void *)0x103; apc_begin((volatile ULONG_PTR *)&io.Pointer, ev);
+        CHECK(read_file(p, ev, nt_routine, NULL, &io, apc_buf, 10, NULL, NULL) == 0x103, "NtReadFile");
+        other_writes(q); apc_look(shared ? "NtReadFile on a shared pipe" : "NtReadFile on a pipe");
+        if (shared) { TerminateProcess(pi.hProcess, 0); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+        CloseHandle(p); CloseHandle(q);
+    }
+
+    /* a directory's changes, both calls */
+    char dir[MAX_PATH], path[MAX_PATH + 8];
+    GetTempPathA(MAX_PATH, dir); GetTempFileNameA(dir, "tta", 0, path); DeleteFileA(path);
+    CHECK(CreateDirectoryA(path, NULL), "CreateDirectory: %lu", GetLastError());
+    strcpy(dir, path);
+    for (int i = 0; i < 2; i++) {
+        HANDLE d = CreateFileA(dir, FILE_LIST_DIRECTORY, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+        memset(&ov, 0, sizeof ov); ov.Internal = 0x103; io.Pointer = (void *)0x103;
+        apc_begin(i ? (volatile ULONG_PTR *)&io.Pointer : &ov.Internal, i ? ev : NULL);
+        if (i) CHECK(notify(d, ev, nt_routine, NULL, &io, apc_buf, sizeof apc_buf, FILE_NOTIFY_CHANGE_FILE_NAME, FALSE) == 0x103, "NtNotifyChangeDirectoryFile");
+        else CHECK(ReadDirectoryChangesW(d, apc_buf, sizeof apc_buf, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME, NULL, &ov, file_routine), "ReadDirectoryChangesW: %lu", GetLastError());
+        sprintf(path, "%s\\f%d", dir, i);
+        CloseHandle(CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL));
+        apc_look(i ? "NtNotifyChangeDirectoryFile" : "ReadDirectoryChangesW");
+        CloseHandle(d);
+    }
+    /* a lock that is waited for */
+    HANDLE f[2]; LARGE_INTEGER off = { .QuadPart = 0 }, len = { .QuadPart = 10 };
+    for (int i = 0; i < 2; i++) f[i] = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    memset(&ov, 0, sizeof ov);
+    CHECK(LockFileEx(f[0], LOCKFILE_EXCLUSIVE_LOCK, 0, 10, 0, &ov), "LockFileEx: %lu", GetLastError());
+    io.Pointer = (void *)0x103; apc_begin((volatile ULONG_PTR *)&io.Pointer, ev);
+    CHECK(lock_file(f[1], ev, nt_routine, NULL, &io, &off, &len, 0, FALSE, TRUE) == 0x103, "NtLockFile");
+    CHECK(UnlockFile(f[0], 0, 0, 10, 0), "UnlockFile: %lu", GetLastError());
+    apc_look("NtLockFile");
+    CloseHandle(f[0]); CloseHandle(f[1]);
+    for (int i = 0; i < 2; i++) { sprintf(path, "%s\\f%d", dir, i); DeleteFileA(path); }
+    CHECK(RemoveDirectoryA(dir), "RemoveDirectory: %lu", GetLastError());
+    CloseHandle(ev);
+}
+static void test_spin(void)
+{
+    OVERLAPPED ov; int missed = 0;
+    recv_open();
+    for (int i = 0; i < 300; i++) {
+        recv_begin(&ov); recv_data();
+        CHECK(status_seen(&ov.Internal), "WSARecv: the status");
+        if (SleepEx(0, TRUE) != WAIT_IO_COMPLETION) { missed++; SleepEx(SOON, TRUE); }
+        if (apc_ran != 1) { CHECK(0, "round %d: the routine ran %d times", i, apc_ran); break; }
+    }
+    CHECK(!missed, "WSARecv: SleepEx(0, TRUE) missed the routine %d times of 300", missed);
+    closesocket(apc_sock); closesocket(apc_peer);
+}
+
 /* ---- closed */
 static BYTE data[QUOTA * 2 + 100], in[sizeof data];
 static struct { HANDLE h, closed, may_end; OVERLAPPED ov; } gone;
@@ -248,6 +395,8 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!strcmp(what, "order")) test_order();
     else if (!strcmp(what, "closed")) test_closed();
+    else if (!strcmp(what, "apc")) test_apc();
+    else if (!strcmp(what, "spin")) test_spin();
     else fails = printf("which test?\n");
     printf(fails ? "PORTS 1440 FAIL (%d)\n" : "PORTS 1440 OK\n", fails);
     return fails != 0;

@@ -33,6 +33,7 @@
 #include "util/run_dir.h"
 #include "util/rwlock.h"
 #include "util/sleep_flag.h"
+#include "util/apc_hold.h"
 #include "nt_io.h"
 #include "async_behind.h"
 #include "proclist.h"
@@ -600,14 +601,11 @@ DWORD status_error(NTSTATUS st)
 static void pipe_complete_apc(OVERLAPPED_ *ov, NTSTATUS st, DWORD bytes, pipe_apc_fn apc, tt_thread *th, bool write)
 {
     if (!ov) return;
+    DWORD err = st && st != ST_BUFFER_OVERFLOW /* part of a message: 0, as iocp.cpp */ ? (write && st == ST_PIPE_CLOSING ? ERROR_NO_DATA_ : status_error(st)) : 0u;
+    struct tt_apc *a = apc ? tt_apc_hold(th, pipe_ex_apc_thunk, pipe_ex_apc{ apc, err, bytes, ov }) : nullptr;
     tt_ov_store(ov, (DWORD)st, bytes);
     tt_ov_wake_if_needed(ov);
-    if (!apc || !th || __atomic_load_n(&th->finished, __ATOMIC_ACQUIRE)) return;
-    pipe_ex_apc *a = (pipe_ex_apc *)malloc(sizeof *a);
-    if (!a) return;
-    DWORD err = st && st != ST_BUFFER_OVERFLOW /* part of a message: 0, as iocp.cpp */ ? (write && st == ST_PIPE_CLOSING ? ERROR_NO_DATA_ : status_error(st)) : 0u;
-    *a = { apc, err, bytes, ov };
-    tt_queue_apc(th, pipe_ex_apc_thunk, (ULONG_PTR)a, tt_apc_drop_free);
+    tt_apc_let_go(th, a);
 }
 }
 

@@ -23,6 +23,7 @@
 #include "iocp_post.h"
 #include "nls.h"
 #include "util/completing.h"
+#include "util/apc_hold.h"
 #include "util/fnv1a.h"
 #include "frame_trace.h"
 #include <dirent.h>
@@ -674,6 +675,8 @@ static void complete_unlocked(dw_completion &c)
         struct NT_IOSB_ { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
         tt_object *port = !c.nt_apc && c.nt_apc_ctx && c.owner && !(c.sync_success && (c.owner->port_flags & 1)) ? c.owner->port : nullptr;
         ULONG_PTR port_key = port ? c.owner->port_key : 0;
+        tt_thread *t = c.nt_apc && c.thread ? c.thread->u.thread.t : nullptr;
+        struct tt_apc *a = tt_apc_hold(t, nt_io_apc_tramp, nt_io_apc_args{ (void (WINAPI *)(void *, void *, ULONG))c.nt_apc, c.nt_apc_ctx, c.nt_iosb });
         tt_iocp_announce(port);
         if (tt_mem_writable(c.nt_iosb, sizeof(NT_IOSB_))) {
             tt_ov_store(c.nt_iosb, (DWORD)c.status, c.bytes);
@@ -690,27 +693,16 @@ static void complete_unlocked(dw_completion &c)
             }
             tt_obj_unlock(c.owner);
         }
-        if (c.nt_apc && c.thread && !__atomic_load_n(&c.thread->u.thread.t->finished, __ATOMIC_ACQUIRE)) {
-            nt_io_apc_args *a = (nt_io_apc_args *)malloc(sizeof *a);
-            if (a) {
-                *a = { (void (WINAPI *)(void *, void *, ULONG))c.nt_apc, c.nt_apc_ctx, c.nt_iosb };
-                tt_queue_apc(c.thread->u.thread.t, nt_io_apc_tramp, (ULONG_PTR)a, tt_apc_drop_free);
-            }
-        } else if (port) {
-            tt_iocp_post_announced(port, port_key, c.nt_apc_ctx, (DWORD)c.status, c.bytes);
-        }
+        if (port) tt_iocp_post_announced(port, port_key, c.nt_apc_ctx, (DWORD)c.status, c.bytes);
+        tt_apc_let_go(t, a);
     } else if (c.cb && c.thread) {
+        tt_thread *t = c.thread->u.thread.t;
+        struct tt_apc *a = tt_apc_hold(t, apc_tramp, apc_args{ c.cb, (LONG)c.status < 0 ? tt_ntstatus_to_dos_error(c.status) : 0u, c.bytes, c.ov });
         if (c.ov && tt_mem_writable(c.ov, sizeof(OVERLAPPED_))) {
             tt_ov_store(c.ov, (DWORD)c.status, c.bytes);
             tt_ov_wake_if_needed(c.ov);
         }
-        if (!__atomic_load_n(&c.thread->u.thread.t->finished, __ATOMIC_ACQUIRE)) {
-            apc_args *a = (apc_args *)malloc(sizeof *a);
-            if (a) {
-                *a = { c.cb, (LONG)c.status < 0 ? tt_ntstatus_to_dos_error(c.status) : 0u, c.bytes, c.ov };
-                tt_queue_apc(c.thread->u.thread.t, apc_tramp, (ULONG_PTR)a, tt_apc_drop_free);
-            }
-        }
+        tt_apc_let_go(t, a);
     } else if (c.ov) {
         if (tt_mem_writable(c.ov, sizeof(OVERLAPPED_)))
             tt_overlapped_complete(c.owner, c.ov, (DWORD)c.status, c.bytes, false);

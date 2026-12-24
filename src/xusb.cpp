@@ -45,6 +45,7 @@
 #include "iocp_post.h"
 #include "joystick.h"
 #include "util/completing.h"
+#include "util/apc_hold.h"
 #include "util/io_closed.h"
 #include <pthread.h>
 #include <stdlib.h>
@@ -140,19 +141,16 @@ void complete(tt_object *o, const tt_xusbh::pend &p, DWORD status, ULONG_PTR n, 
      * OVERLAPPED whose next request binds the handle to a port) */
     tt_object *port = !(p.nt.apc && p.thread) && p.nt.apc_ctx && !(sync_success && (o->port_flags & 1)) ? o->port : nullptr;
     ULONG_PTR key = port ? o->port_key : 0;
+    tt_thread *t = p.nt.apc && p.thread ? p.thread->u.thread.t : nullptr;
+    struct tt_apc *a = tt_apc_hold(t, nt_apc_tramp, nt_apc{ p.nt.apc, p.nt.apc_ctx, p.ov });
     tt_iocp_announce(port);
     if (tt_poke(&io[1], n)) tt_poke<true>(&io[0], (ULONG_PTR)status);
     /* GetOverlappedResult(TRUE) on io as an OVERLAPPED (kernel32's DeviceIoControl on Windows) sleeps on it */
     tt_ov_wake_if_needed(p.ov);
     xusb_clear_busy(o, p.busy);
     if (p.nt.ev) { tt_event_set(p.nt.ev); tt_object_release(p.nt.ev); }
-    if (p.nt.apc && p.thread && !__atomic_load_n(&p.thread->u.thread.t->finished, __ATOMIC_ACQUIRE)) {
-        nt_apc *a = (nt_apc *)malloc(sizeof *a);
-        if (a) {
-            *a = { p.nt.apc, p.nt.apc_ctx, p.ov };
-            tt_queue_apc(p.thread->u.thread.t, nt_apc_tramp, (ULONG_PTR)a, tt_apc_drop_free);
-        }
-    } else if (port) tt_iocp_post_announced(port, key, p.nt.apc_ctx, status, n);
+    tt_apc_let_go(t, a);
+    if (port) tt_iocp_post_announced(port, key, p.nt.apc_ctx, status, n);
     if (p.thread) tt_object_release(p.thread);
 }
 void wake_all() { pthread_mutex_lock(&xs.wake); xs.gen++; pthread_cond_broadcast(&xs.cond); pthread_mutex_unlock(&xs.wake); }

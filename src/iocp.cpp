@@ -37,6 +37,7 @@
 #include "util/sig_entry.h"
 #include "util/known_wait.h"
 #include "util/sleep_flag.h"
+#include "util/apc_hold.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -1036,7 +1037,7 @@ uint32_t tt_iocp_lock_sleepers(tt_object *o) { port *p = port_of(o); return p ? 
  * that is queued, before it sleeps, 5: the thread that finishes it, before it wakes it, 6: ConnectNamedPipe that listens,
  * 7: a thread that has completed a connection's requests, before it counts itself out, 8: after that, before it looks for sleepers,
  * and who waits for it, between its look at the count and its sleep, 9: a blocking write that was taken back out of the queue;
- * 10: tt_test_until_closed; 11: a completion between the program's view of it (status, event) and its packet;
+ * 10: tt_test_until_closed; 11: a completion between the program's view of it (status, event) and its packet or APC;
  * 12: a thread that has handed a packet to one that sleeps in the port, or closed the port, before it wakes it;
  * 13: a read or write that found an older one waiting, before it is listed behind it */
 static int test_io_pause_ms(int when)
@@ -1192,18 +1193,12 @@ struct ex_apc { completion_t fn; DWORD err, bytes; void *ov; };
 WINAPI void ex_apc_thunk(ULONG_PTR a) { ex_apc *x = (ex_apc *)a; ex_apc c = *x; free(x); c.fn(c.err, c.bytes, c.ov); }
 void complete_io_apc_impl(tt_thread *th, completion_t apc, void *ov, DWORD nt_status, DWORD bytes)
 {
+    /* a warning is no error for the routine (10.0.26100: own-tests wave_1348:740, a message longer than the buffer) */
+    const DWORD err = nt_status && nt_status >> 30 != 2 ? (nt_status == ST_END_OF_FILE ? 38u /* ERROR_HANDLE_EOF */ : ::tt_ntstatus_to_dos_error((NTSTATUS)nt_status)) : 0u;
+    struct tt_apc *a = apc ? tt_apc_hold(th, ex_apc_thunk, ex_apc{ apc, err, bytes, ov }) : nullptr;
     tt_ov_store(ov, nt_status, bytes);
     ov_wake_if_needed((OVERLAPPED_ *)ov);
-    /* a thread that ended runs no APC (and a terminated one may have left its APC lock held) */
-    if (!apc || !th || __atomic_load_n(&th->finished, __ATOMIC_ACQUIRE)) return;
-    ex_apc *a = (ex_apc *)malloc(sizeof *a);
-    if (!a) return;
-    a->fn = apc;
-    /* a warning is no error for the routine (10.0.26100: own-tests wave_1348:740, a message longer than the buffer) */
-    a->err = nt_status && nt_status >> 30 != 2 ? (nt_status == ST_END_OF_FILE ? 38u /* ERROR_HANDLE_EOF */ : ::tt_ntstatus_to_dos_error((NTSTATUS)nt_status)) : 0u;
-    a->bytes = bytes;
-    a->ov = ov;
-    tt_queue_apc(th, ex_apc_thunk, (ULONG_PTR)a, tt_apc_drop_free);
+    tt_apc_let_go(th, a);
 }
 /* ReadFileEx/WriteFileEx: the OVERLAPPED and an APC to the issuing thread; otherwise the usual completion */
 void complete_pending(pending *p, DWORD status, DWORD bytes)

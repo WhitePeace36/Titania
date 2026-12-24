@@ -8893,14 +8893,16 @@ src/spawn.cpp                  ^test_pipes_1440_others\b
 src/util/sleep_flag.h          ^(test_pipes_1440|test_cancel_stop_1440|pipe\b)
 tests/test_pipes_1440.c        ^(test_pipes_1440|pipes_wakes)
 # test_ports_1440: completion packets and the results they belong to; writes that outlive their handle
-src/pipe.cpp                   ^test_ports_1440_closed\b
+src/pipe.cpp                   ^test_ports_1440_(closed|apc)\b
+src/util/apc_hold.h           ^test_ports_1440_(apc|spin)\b
 src/iocp.cpp                   ^test_ports_1440
+src/sync.cpp                   ^test_ports_1440_(apc|spin)\b
 src/iocp_post.h                ^test_ports_1440_order\b
-src/nt_io.cpp                  ^test_ports_1440_order\b
-src/ws2_32.cpp                 ^test_ports_1440_order\b
-src/dirwatch.cpp               ^test_ports_1440_order\b
-src/file_lock.cpp              ^test_ports_1440_order\b
-src/xusb.cpp                   ^test_ports_1440_order\b
+src/nt_io.cpp                  ^test_ports_1440_(order|apc|spin)\b
+src/ws2_32.cpp                 ^test_ports_1440_(order|apc|spin)\b
+src/dirwatch.cpp               ^test_ports_1440_(order|apc|spin)\b
+src/file_lock.cpp              ^test_ports_1440_(order|apc|spin)\b
+src/xusb.cpp                   ^test_ports_1440_(order|apc|spin)\b
 tests/test_ports_1440.c        ^test_ports_1440
 src/iocp.cpp                   ^test_port_end_1440
 src/sync.cpp                   ^test_port_end_1440_(wait|raw|packet)
@@ -11105,9 +11107,9 @@ src/crt_o.h                   ^test_crt_forbidden_1440\b
 src/msvcrt.cpp                ^test_crt_unasked_1440\b
 src/msvcrt_str.cpp            ^test_crt_unasked_1440\b
 src/msvcrt_extra.cpp          ^test_crt_unasked_1440\b
+src/pipe.cpp                   ^test_crt_unasked_1440 ucrtbase\b
 src/msvcrt_mbcs.cpp           ^test_crt_unasked_1440\b
 src/msvcrt_time.cpp           ^test_crt_unasked_1440\b
-src/pipe.cpp                   ^test_crt_unasked_1440 ucrtbase\b
 src/msvcrt_ext.cpp            ^test_crt_unasked_1440\b
 src/crt_locale.cpp            ^test_crt_unasked_1440\b
 src/crt_c99.cpp               ^test_crt_unasked_1440\b
