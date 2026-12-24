@@ -60,6 +60,7 @@
 #include "util/fd_sync.h"
 #include "util/flock_ns.h"
 #include "util/stale_temp.h"
+#include "util/vdf.h"
 #include <algorithm>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -144,24 +145,8 @@ static void scan(const std::string &dir, const char *prefix, std::string &best, 
  * Handles both current format ("<n>" { "path" "/lib" ... }) and legacy pre-2021 ("<n>" "/lib"). */
 static void parse_libraryfolders_vdf(const std::string &path, std::vector<std::string> &out)
 {
-    int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return;
-    struct stat st;
     std::string text;
-    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= (1 << 20);
-    if (ok) {
-        text.resize((size_t)st.st_size);
-        size_t got = 0;
-        while (got < text.size()) {
-            ssize_t r = read(fd, &text[got], text.size() - got);
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) break;
-            got += (size_t)r;
-        }
-        ok = got == text.size();
-    }
-    close(fd);
-    if (!ok) return;
+    if (!tt_read_regular_file(path.c_str(), text, 1u << 20) || text.empty()) return;
 
     auto add_unique = [&](std::string v) {
         if (out.size() >= 64) return;
@@ -171,37 +156,10 @@ static void parse_libraryfolders_vdf(const std::string &path, std::vector<std::s
         out.push_back(std::move(v));
     };
 
-    int depth = 0;
-    std::string pending;
-    bool have_key = false;
-    for (size_t i = 0; i < text.size();) {
-        char c = text[i];
-        if (c == '/' && i + 1 < text.size() && text[i + 1] == '/') {
-            while (i < text.size() && text[i] != '\n') i++;
-            continue;
-        }
-        if (c == '{') { depth++; have_key = false; i++; continue; }
-        if (c == '}') { if (depth) depth--; have_key = false; i++; continue; }
-        if (c != '"') { i++; continue; }
-        std::string tok;
-        for (i++; i < text.size() && text[i] != '"'; i++) {
-            if (text[i] == '\\' && i + 1 < text.size()) {
-                char n = text[++i];
-                tok += n == 'n' ? '\n' : n == 't' ? '\t' : n;
-            } else {
-                tok += text[i];
-            }
-        }
-        if (i < text.size()) i++;   /* closing quote */
-        if (!have_key) {
-            pending = std::move(tok);
-            have_key = true;
-        } else {
-            bool is_path = (depth == 2 && !strcasecmp(pending.c_str(), "path")) ||
-                           (depth == 1 && !pending.empty() && pending.find_first_not_of("0123456789") == std::string::npos);
-            if (is_path && !tok.empty() && tok[0] == '/') add_unique(std::move(tok));
-            have_key = false;
-        }
+    for (const tt_vdf_pair &p : tt_vdf_parse_kv(text)) {
+        bool is_path = (p.depth == 2 && !strcasecmp(p.key.c_str(), "path")) ||
+                       (p.depth == 1 && !p.key.empty() && p.key.find_first_not_of("0123456789") == std::string::npos);
+        if (is_path && !p.value.empty() && p.value[0] == '/') add_unique(p.value);
     }
 }
 /* Titania's own copy of <sub> (a file or directory, e.g. "lib/x86_64/libxslt.so.1"): <runtime dir>/../<sub> (installed:

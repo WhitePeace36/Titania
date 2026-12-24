@@ -16,6 +16,7 @@
  * Backup/restore snapshots use tt_write_file_atomic and checked binary parsing.
  */
 #include "titania.h"
+#include "util/fd_io.h"
 #include "util/guest_probe.h"
 #include "util/file_save.h"
 #include "fingerprint.h"
@@ -162,41 +163,18 @@ std::string win_to_unix_str(const ustr &wpath)
     return r;
 }
 
-/* Read file safely: O_NOFOLLOW, O_CLOEXEC, EINTR retry, size cap. */
+/* Read file safely: O_NOFOLLOW, O_CLOEXEC, EINTR retry, size cap (via util/fd_io.h). */
 bool read_file_safe(const std::string &unix_path, std::vector<uint8_t> &out, size_t max_bytes, DWORD &err)
 {
     out.clear();
     if (unix_path.empty()) { err = LP_ERR_PATH_NOT_FOUND; return false; }
-    int fd;
-    do { fd = open(unix_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
-    if (fd < 0) {
+    if (!tt_read_regular_file(unix_path.c_str(), out, max_bytes, true)) {
         if (errno == EACCES || errno == EPERM || errno == ELOOP) err = LP_ERR_ACCESS_DENIED;
         else if (errno == ENOTDIR) err = LP_ERR_PATH_NOT_FOUND;
+        else if (errno == EFBIG || errno == EIO) err = LP_ERR_INVALID_DATA;
         else err = LP_ERR_FILE_NOT_FOUND;
         return false;
     }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        close(fd);
-        err = LP_ERR_FILE_NOT_FOUND;
-        return false;
-    }
-    if (st.st_size < 0 || (uint64_t)st.st_size > max_bytes) {
-        close(fd);
-        err = LP_ERR_INVALID_DATA;
-        return false;
-    }
-    out.reserve((size_t)st.st_size);
-    uint8_t buf[16384];
-    for (;;) {
-        ssize_t n;
-        do { n = read(fd, buf, sizeof buf); } while (n < 0 && errno == EINTR);
-        if (n < 0) { close(fd); out.clear(); err = LP_ERR_INVALID_DATA; return false; }
-        if (n == 0) break;
-        if (out.size() > max_bytes - (size_t)n) { close(fd); out.clear(); err = LP_ERR_INVALID_DATA; return false; }
-        out.insert(out.end(), buf, buf + n);
-    }
-    close(fd);
     err = LP_ERR_SUCCESS;
     return true;
 }

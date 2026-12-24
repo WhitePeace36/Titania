@@ -5,6 +5,7 @@
 #include <limits>
 #include <stddef.h>
 #include <stdint.h>
+#include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -110,13 +111,14 @@ static inline bool tt_pwrite_all(int fd, const void *buf, size_t n, uint64_t off
     return true;
 }
 
-/* Open a regular file read-only without blocking on FIFOs/devices (O_NONBLOCK | O_CLOEXEC),
+/* Open a regular file read-only without blocking on FIFOs/devices (O_NONBLOCK | O_CLOEXEC, optional O_NOFOLLOW),
  * verify S_ISREG via fstat, and return the fd (or -1 with errno set: EISDIR/EINVAL for non-regular). */
-static inline int tt_open_regular_ro(const char *path, struct stat *st_out = nullptr)
+static inline int tt_open_regular_ro(const char *path, struct stat *st_out = nullptr, bool nofollow = false)
 {
     if (!path) { errno = EINVAL; return -1; }
+    int flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0);
     int fd;
-    do { fd = ::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    do { fd = ::open(path, flags); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return -1;
     struct stat st;
     if (::fstat(fd, &st) != 0) { int e = errno; ::close(fd); errno = e; return -1; }
@@ -125,12 +127,12 @@ static inline int tt_open_regular_ro(const char *path, struct stat *st_out = nul
     return fd;
 }
 
-/* Read an entire regular file up to max_bytes without blocking on FIFOs or OOMing on /dev/zero. */
-static inline bool tt_read_regular_file(const char *path, std::vector<uint8_t> &out, size_t max_bytes)
+template <class Buf>
+static inline bool tt_read_regular_file_buf(const char *path, Buf &out, size_t max_bytes, bool nofollow)
 {
     out.clear();
     struct stat st;
-    int fd = tt_open_regular_ro(path, &st);
+    int fd = tt_open_regular_ro(path, &st, nofollow);
     if (fd < 0) return false;
     if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)max_bytes) {
         ::close(fd);
@@ -140,6 +142,7 @@ static inline bool tt_read_regular_file(const char *path, std::vector<uint8_t> &
     if (st.st_size > 0) out.reserve((size_t)st.st_size);
     uint8_t buf[8192];
     size_t total = 0;
+    using Elem = typename Buf::value_type;
     for (;;) {
         size_t room = max_bytes - total;
         size_t want = room < sizeof(buf) ? room : sizeof(buf);
@@ -156,9 +159,20 @@ static inline bool tt_read_regular_file(const char *path, std::vector<uint8_t> &
         ssize_t r = tt_read_some_fd(fd, buf, want);
         if (r < 0) { int e = errno; ::close(fd); out.clear(); errno = e; return false; }
         if (r == 0) break;
-        out.insert(out.end(), buf, buf + (size_t)r);
+        out.insert(out.end(), (const Elem *)buf, (const Elem *)buf + (size_t)r);
         total += (size_t)r;
     }
     ::close(fd);
     return true;
+}
+
+/* Read an entire regular file up to max_bytes without blocking on FIFOs or OOMing on /dev/zero. */
+static inline bool tt_read_regular_file(const char *path, std::vector<uint8_t> &out, size_t max_bytes, bool nofollow = false)
+{
+    return tt_read_regular_file_buf(path, out, max_bytes, nofollow);
+}
+
+static inline bool tt_read_regular_file(const char *path, std::string &out, size_t max_bytes, bool nofollow = false)
+{
+    return tt_read_regular_file_buf(path, out, max_bytes, nofollow);
 }

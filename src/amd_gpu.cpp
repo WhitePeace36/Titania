@@ -210,9 +210,13 @@ static void enumerate(std::vector<tt_gpu> &out)
     if (!lib) lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     if (!lib) { vk_devices = 0; return; }
     auto gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+    auto enum_inst_ver = gipa ? (PFN_vkEnumerateInstanceVersion)gipa(NULL, "vkEnumerateInstanceVersion") : nullptr;
+    uint32_t inst_ver = VK_API_VERSION_1_0;
+    if (enum_inst_ver) enum_inst_ver(&inst_ver);
     auto create = gipa ? (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance") : nullptr;
     VkInstance inst = VK_NULL_HANDLE;
-    VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "titania-amd", 1, "titania", 1, VK_API_VERSION_1_1 };
+    uint32_t req_ver = inst_ver >= VK_API_VERSION_1_3 ? VK_API_VERSION_1_3 : VK_API_VERSION_1_1;
+    VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "titania-amd", 1, "titania", 1, req_ver };
     VkInstanceCreateInfo ci = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, 0, NULL };
     VkResult r = create ? create(&ci, NULL, &inst) : VK_ERROR_INITIALIZATION_FAILED;
     if (r != VK_SUCCESS) {
@@ -223,6 +227,7 @@ static void enumerate(std::vector<tt_gpu> &out)
 #define VKF(n) auto n = (PFN_##n)gipa(inst, #n)
     VKF(vkDestroyInstance); VKF(vkEnumeratePhysicalDevices); VKF(vkGetPhysicalDeviceProperties2);
     VKF(vkGetPhysicalDeviceMemoryProperties); VKF(vkEnumerateDeviceExtensionProperties);
+    VKF(vkGetPhysicalDeviceQueueFamilyProperties); VKF(vkGetPhysicalDeviceFeatures2);
 #undef VKF
     uint32_t n = 0;
     std::vector<VkPhysicalDevice> pds;
@@ -232,7 +237,7 @@ static void enumerate(std::vector<tt_gpu> &out)
         if ((r = vkEnumeratePhysicalDevices(inst, &n, pds.data())) < 0) n = 0;
         pds.resize(n);
     }
-    if (r >= 0 || vk_says_none(r)) vk_devices = (int)pds.size();
+    int usable = 0;
     for (VkPhysicalDevice pd : pds) {
         uint32_t ne = 0;
         vkEnumerateDeviceExtensionProperties(pd, NULL, &ne, NULL);
@@ -245,6 +250,32 @@ static void enumerate(std::vector<tt_gpu> &out)
         if (have_pci) p2.pNext = &pci;
         vkGetPhysicalDeviceProperties2(pd, &p2);
         const VkPhysicalDeviceProperties &p = p2.properties;
+        /* EGP-1: count only devices that meet DXVK's runtime Vulkan 1.3 + graphics + swapchain + core feature requirements */
+        if (inst_ver >= VK_API_VERSION_1_3 && p.apiVersion >= VK_API_VERSION_1_3 &&
+            has_ext(exts, VK_KHR_SWAPCHAIN_EXTENSION_NAME) &&
+            vkGetPhysicalDeviceQueueFamilyProperties && vkGetPhysicalDeviceFeatures2) {
+            uint32_t nq = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, NULL);
+            std::vector<VkQueueFamilyProperties> qf(nq);
+            if (nq) vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qf.data());
+            bool has_gfx = false;
+            for (const auto &q : qf) if (q.queueCount && (q.queueFlags & VK_QUEUE_GRAPHICS_BIT)) { has_gfx = true; break; }
+            if (has_gfx) {
+                VkPhysicalDeviceVulkan13Features f13 = {};
+                f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+                VkPhysicalDeviceVulkan12Features f12 = {};
+                f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+                f12.pNext = &f13;
+                VkPhysicalDeviceFeatures2 f2 = {};
+                f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                f2.pNext = &f12;
+                vkGetPhysicalDeviceFeatures2(pd, &f2);
+                if (f13.synchronization2 && f13.dynamicRendering && f13.maintenance4 &&
+                    f12.timelineSemaphore && f2.features.robustBufferAccess &&
+                    f2.features.independentBlend && f2.features.geometryShader && f2.features.samplerAnisotropy)
+                    usable++;
+            }
+        }
         /* DXGI's adapters: DXVK lists GPUs, not CPU rasterisers or virtual devices */
         if (p.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && p.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) continue;
         tt_gpu g;
@@ -268,6 +299,7 @@ static void enumerate(std::vector<tt_gpu> &out)
         if (g.vendor == 0x1002) amdgpu_info(g);
         out.push_back(g);
     }
+    if (r >= 0 || vk_says_none(r)) vk_devices = usable;
     vkDestroyInstance(inst, NULL);
     dlclose(lib);
     /* DXVK's adapter order: discrete GPUs before integrated ones unless an explicit GPU preference overrides it */
@@ -686,7 +718,8 @@ static CDECL HRESULT tt_AmdExtD3DCreateInterface(tt::IUnknown *outer, const GUID
         return outer->QueryInterface(g, out);   /* VKD3D-Proton's device */
     }
     if (g == IID_IAmdExtD3DFactory) { *out = static_cast<amd_ifaces::IAmdExtD3DFactory *>(&amd_factory); return S_OK; }
-    TT_FIXME("AmdExtD3DCreateInterface: unknown interface %08x-%04x-%04x\n", g.d1, g.d2, g.d3);
+    TT_FIXME("AmdExtD3DCreateInterface: unknown interface %08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
+             g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
     return E_NOINTERFACE;
 }
 /* the module the driver compiles shaders with; there is none: the program's own, as Proton answers */

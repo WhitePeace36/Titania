@@ -779,42 +779,11 @@ static WINAPI NTST tt_RtlPinAtomInAtomTable(local_table *t, ATOM_ a)
     return ST_SUCCESS;
 }
 
-/* zero-syscall read-probe helper via tt_peek_table (symmetric to tt_probe_write_range in titania.h) */
-static inline __attribute__((always_inline)) bool atom_touch_read_byte(const void *a)
-{
-    __asm__ goto("1: cmpb $0, (%0)\n"
-                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
-                 : : "r"(a) : "cc", "memory" : fault);
-    return true;
-fault:
-    return false;
-}
-static inline __attribute__((always_inline)) bool atom_probe_read_range(const void *p, size_t n, NTSTATUS *status)
-{
-    if (!n) return true;
-    uintptr_t a = (uintptr_t)p;
-    uintptr_t max = tt_probe_user_max();
-    uintptr_t last = a + n - 1;
-    if (!a || a > max || last < a || last > max) {
-        *status = STATUS_ACCESS_VIOLATION;
-        return false;
-    }
-    uintptr_t cur = a;
-    for (;;) {
-        if (!atom_touch_read_byte((const void *)cur)) {
-            *status = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
-            return false;
-        }
-        if ((cur | 4095u) >= last) return true;
-        cur = (cur | 4095u) + 1;
-    }
-}
-
 static WINAPI NTST tt_NtAddAtom(const WCHAR *name, ULONG bytes, ATOM_ *atom)
 {
     NTSTATUS pst = 0;
     if (atom && !tt_probe_write_range(atom, sizeof *atom, &pst)) return (NTST)pst;
-    if ((uintptr_t)name >= 0x10000 && bytes && !atom_probe_read_range(name, bytes, &pst)) return (NTST)pst;
+    if ((uintptr_t)name >= 0x10000 && bytes && !tt_probe_read_range(name, bytes, &pst)) return (NTST)pst;
     ATOM_ out = 0;
     NTST st = shared_add(0, name, (uintptr_t)name < 0x10000 ? 0 : bytes / 2, &out);
     if (st == ST_SUCCESS && atom) memcpy(atom, &out, sizeof out);
@@ -825,7 +794,7 @@ static WINAPI NTST tt_NtFindAtom(const WCHAR *name, ULONG bytes, ATOM_ *atom)
 {
     NTSTATUS pst = 0;
     if (atom && !tt_probe_write_range(atom, sizeof *atom, &pst)) return (NTST)pst;
-    if ((uintptr_t)name >= 0x10000 && bytes && !atom_probe_read_range(name, bytes, &pst)) return (NTST)pst;
+    if ((uintptr_t)name >= 0x10000 && bytes && !tt_probe_read_range(name, bytes, &pst)) return (NTST)pst;
     ATOM_ out = 0;
     NTST st = shared_find(0, name, (uintptr_t)name < 0x10000 ? 0 : bytes / 2, &out);
     if (st == ST_SUCCESS && atom) memcpy(atom, &out, sizeof out);

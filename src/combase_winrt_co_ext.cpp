@@ -105,41 +105,9 @@ template <class F> inline F cb_api(const char *dll, const char *n)
 }
 
 /* Fault-safe page-walking probes for COM interface methods callable by BOTH guest code
- * and internal host callers (e.g. host stack variables above tt_probe_user_max() on
- * non-LAA i386 or high x64 stacks). Catches NULL / PAGE_NOACCESS / read-only faults
- * cleanly via tt_peek_table without falsely rejecting valid host stack pointers. */
-inline bool safe_write_range(void *p, size_t n)
-{
-    if (!p) return false;
-    if (!n) return true;
-    uintptr_t start = (uintptr_t)p;
-    if (n > ~(uintptr_t)0 - start) return false;
-    uintptr_t end = start + n - 1;
-    for (uintptr_t cur = start; ; ) {
-        if (!tt_touch_write_byte((void *)cur)) return false;
-        uintptr_t next = (cur | 0xFFFu) + 1;
-        if (next <= cur || next > end) break;
-        cur = next;
-    }
-    return tt_touch_write_byte((void *)end);
-}
-
-inline bool safe_read_range(const void *p, size_t n)
-{
-    if (!p) return false;
-    if (!n) return true;
-    uintptr_t start = (uintptr_t)p;
-    if (n > ~(uintptr_t)0 - start) return false;
-    uintptr_t end = start + n - 1;
-    uint8_t b = 0;
-    for (uintptr_t cur = start; ; ) {
-        if (!tt_peek_u8((const void *)cur, &b)) return false;
-        uintptr_t next = (cur | 0xFFFu) + 1;
-        if (next <= cur || next > end) break;
-        cur = next;
-    }
-    return tt_peek_u8((const void *)end, &b);
-}
+ * and internal host callers (non-clamped via tt_mem_readable/tt_mem_writable, matching util/guest_probe.h). */
+inline bool safe_write_range(void *p, size_t n) { return p && tt_mem_writable(p, n); }
+inline bool safe_read_range(const void *p, size_t n) { return p && tt_mem_readable(p, n); }
 
 inline bool probe_com_obj(const void *p)
 {

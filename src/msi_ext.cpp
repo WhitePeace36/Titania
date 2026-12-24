@@ -11,6 +11,7 @@
  */
 #include "msi.h"
 #include "com.h"
+#include "util/fd_io.h"
 #include "util/file_save.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -46,28 +47,8 @@ template <class T> Ptr<T> get_obj(DWORD h, ObjType t)
 
 bool read_unix_file_safe(const std::string &path, std::vector<uint8_t> &out, size_t max_bytes)
 {
-    out.clear();
-    if (path.empty()) return false;
-    int fd;
-    do { fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return false;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > max_bytes) {
-        close(fd);
-        return false;
-    }
-    out.reserve((size_t)st.st_size);
-    uint8_t buf[16384];
-    for (;;) {
-        ssize_t n;
-        do { n = read(fd, buf, sizeof buf); } while (n < 0 && errno == EINTR);
-        if (n < 0) { close(fd); out.clear(); return false; }
-        if (n == 0) break;
-        if (out.size() > max_bytes - (size_t)n) { close(fd); out.clear(); return false; }
-        out.insert(out.end(), buf, buf + n);
-    }
-    close(fd);
-    return true;
+    if (path.empty()) { out.clear(); return false; }
+    return tt_read_regular_file(path.c_str(), out, max_bytes, true);
 }
 
 ustr join_win_path(const ustr &folder, const ustr &file)

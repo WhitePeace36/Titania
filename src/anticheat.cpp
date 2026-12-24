@@ -46,6 +46,7 @@
 #include "titania.h"
 #include "util/fd_io.h"
 #include "util/host_name.h"
+#include "util/vdf.h"
 #include "util/win_id.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -163,49 +164,10 @@ bool valid_runtime(const std::string &root, int kind)
     return !root.empty() && root[0] == '/' && is_dir(root) && bridge_in(root, kind, descs[kind].probe[TT_64 ? 1 : 0], p);
 }
 
-/* ---- Valve's text KeyValues (libraryfolders.vdf, appmanifest_*.acf): "key" "value" pairs and "key" { ... } */
-struct kv_pair { int depth; std::string key, value; };
+/* ---- Valve's text KeyValues (libraryfolders.vdf, appmanifest_*.acf) via util/fd_io.h + util/vdf.h */
 bool read_text(const std::string &path, std::string &out)
 {
-    int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);   /* a FIFO must not block (review 88 L5) */
-    if (fd < 0) return false;
-    struct stat st;
-    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= (1 << 20);   /* these files are a few KiB */
-    if (ok) {
-        out.resize((size_t)st.st_size);
-        size_t got = 0;
-        while (got < out.size()) {
-            ssize_t r = read(fd, &out[got], out.size() - got);
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) break;
-            got += (size_t)r;
-        }
-        ok = got == out.size();
-    }
-    close(fd);
-    return ok;
-}
-std::vector<kv_pair> parse_kv(const std::string &s)
-{
-    std::vector<kv_pair> r;
-    int depth = 0;
-    std::string pending; bool have_key = false;
-    for (size_t i = 0; i < s.size();) {
-        char c = s[i];
-        if (c == '/' && i + 1 < s.size() && s[i + 1] == '/') { while (i < s.size() && s[i] != '\n') i++; continue; }
-        if (c == '{') { depth++; have_key = false; i++; continue; }
-        if (c == '}') { if (depth) depth--; have_key = false; i++; continue; }
-        if (c != '"') { i++; continue; }
-        std::string tok;
-        for (i++; i < s.size() && s[i] != '"'; i++) {
-            if (s[i] == '\\' && i + 1 < s.size()) { char n = s[++i]; tok += n == 'n' ? '\n' : n == 't' ? '\t' : n; }
-            else tok += s[i];
-        }
-        if (i < s.size()) i++;                      /* the closing quote */
-        if (!have_key) { pending = tok; have_key = true; }
-        else { r.push_back({ depth, pending, tok }); have_key = false; }
-    }
-    return r;
+    return tt_read_regular_file(path.c_str(), out, 1u << 20) && !out.empty();
 }
 /* the install directory of a Steam app in the user's Steam libraries, "" if it is not (fully) installed */
 std::string steam_app_dir(const char *appid, int kind)
@@ -231,7 +193,7 @@ std::string steam_app_dir(const char *appid, int kind)
         for (const char *vdf : { "/steamapps/libraryfolders.vdf", "/config/libraryfolders.vdf" }) {
             std::string text;
             if (read_text(steam + vdf, text))
-                for (const kv_pair &p : parse_kv(text))
+                for (const tt_vdf_pair &p : tt_vdf_parse_kv(text))
                     /* current layout: "<n>" { "path" "/lib" ... }; before 2021: "<n>" "/lib" at depth 1 (review 88 L5) */
                     if ((p.depth == 2 && !strcasecmp(p.key.c_str(), "path")) || (p.depth == 1 && !p.key.empty() && p.key.find_first_not_of("0123456789") == std::string::npos))
                         if (!p.value.empty() && p.value[0] == '/') add_to(libs, p.value);
@@ -240,7 +202,7 @@ std::string steam_app_dir(const char *appid, int kind)
     for (const std::string &lib : libs) {
         std::string text, dir; bool installed = false;
         if (!read_text(lib + "/steamapps/appmanifest_" + appid + ".acf", text)) continue;
-        for (const kv_pair &p : parse_kv(text)) {
+        for (const tt_vdf_pair &p : tt_vdf_parse_kv(text)) {
             if (p.depth != 1) continue;
             if (!strcasecmp(p.key.c_str(), "installdir")) dir = p.value;
             else if (!strcasecmp(p.key.c_str(), "StateFlags")) installed = atoi(p.value.c_str()) & 4;   /* k_EAppStateFullyInstalled */

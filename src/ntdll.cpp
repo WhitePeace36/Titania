@@ -3459,6 +3459,12 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             if (pi.pid == self_pid) { procs.push_back(std::move(self_p)); continue; }
             uint64_t ct = pi.create_time || pi.kernel ? pi.create_time : now_ft;   /* (Idle's is 0, as on Windows) */
             LONG pbp = (pi.kernel && !pi.pid) ? 0 : (pi.kernel || pi.host) ? 8 : tt_process_base_priority_by_pid(pi.pid, nullptr);
+            if (!pi.kernel && pbp == 8) {
+                const char *bn = strrchr(pi.image.c_str(), '\\');
+                if (!bn) bn = strrchr(pi.image.c_str(), '/');
+                bn = bn ? bn + 1 : pi.image.c_str();
+                if (!strcasecmp(bn, "services.exe")) pbp = 9;   /* Win11 26100 (RUN20 DS 2): services.exe BasePriority == 9 */
+            }
             proc_rec pr = { pi.pid, pi.ppid, 0, pi.session, ct, shown(wide(pi.image.c_str())), {}, pi.kernel, pbp };
             if (pr.name.empty() && !pi.kernel) {
                 char cpath[64], cbuf[64] = {};
@@ -3476,6 +3482,13 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             for (DWORD tid : tt_process_threads(pi, &pr.handles, until)) pr.threads.push_back({ tid, start, start, nullptr, nullptr, nullptr, ct, pbp });
             procs.push_back(std::move(pr));
         }
+        /* Win11 26100 (RUN20 DS 1): Idle (0), System (4), then oldest first by creation time. */
+        std::stable_sort(procs.begin(), procs.end(), [](const proc_rec &a, const proc_rec &b) {
+            if (a.kernel != b.kernel) return a.kernel;
+            if (a.kernel) return a.pid < b.pid;
+            if (a.create_time != b.create_time) return a.create_time < b.create_time;
+            return a.pid < b.pid;
+        });
 
         ULONG th_sz = ext ? (ULONG)sizeof(SYS_EXT_THREAD_INFO_) : (ULONG)sizeof(SYS_THREAD_INFO_);
         ULONG total = 0;
@@ -10055,36 +10068,7 @@ static WINAPI NTSTATUS_ tt_RtlSetThreadErrorMode(DWORD mode, DWORD *old)
 /* RtlCreateQueryDebugBuffer / RtlDestroyQueryDebugBuffer / RtlQueryProcessDebugInformation /
  * RtlQueryProcessHeapInformation: Windows-exact RTL_DEBUG_INFORMATION layout on both x64 and i386. */
 namespace {
-struct RTL_DEBUG_INFO_ {
-    HANDLE    SectionHandleClient;
-    void     *ViewBaseClient;
-    void     *ViewBaseTarget;
-    ULONG_PTR ViewBaseDelta;
-    HANDLE    EventPairClient;
-    HANDLE    EventPairTarget;
-    HANDLE    TargetProcessId;
-    HANDLE    TargetThreadHandle;
-    ULONG     Flags;
-    SIZE_T    OffsetFree;
-    SIZE_T    CommitSize;
-    SIZE_T    ViewSize;
-    void     *Modules;
-    void     *BackTraces;
-    void     *Heaps;
-    void     *Locks;
-    void     *SpecificHeap;
-    HANDLE    TargetProcessHandle;
-    void     *VerifierOptions;
-    void     *ProcessHeap;
-    HANDLE    CriticalSectionHandle;
-    HANDLE    CriticalSectionOwnerThread;
-    void     *Reserved[4];
-};
-static_assert(offsetof(RTL_DEBUG_INFO_, Modules) == (TT_64 ? 0x60 : 0x30), "RTL_DEBUG_INFORMATION.Modules");
-static_assert(offsetof(RTL_DEBUG_INFO_, BackTraces) == (TT_64 ? 0x68 : 0x34), "RTL_DEBUG_INFORMATION.BackTraces");
-static_assert(offsetof(RTL_DEBUG_INFO_, Heaps) == (TT_64 ? 0x70 : 0x38), "RTL_DEBUG_INFORMATION.Heaps");
-static_assert(offsetof(RTL_DEBUG_INFO_, Locks) == (TT_64 ? 0x78 : 0x3C), "RTL_DEBUG_INFORMATION.Locks");
-static_assert(sizeof(RTL_DEBUG_INFO_) == (TT_64 ? 0xD0 : 0x68), "RTL_DEBUG_INFORMATION");
+using RTL_DEBUG_INFO_ = tt_rtl_debug_info;
 
 struct RTL_PROCESS_MODULE_INFO_ {
     void  *Section;
@@ -10140,23 +10124,9 @@ extern "C" ULONG tt_collect_process_heaps_info(tt_heap_debug_info_ *out, ULONG m
 namespace {
 void *dbg_buf_alloc(RTL_DEBUG_INFO_ *buf, SIZE_T bytes, NTSTATUS_ *err_out)
 {
-    if (buf->OffsetFree < sizeof(RTL_DEBUG_INFO_)) {
-        if (err_out) *err_out = ST_INVALID_PARAMETER;
-        return nullptr;
-    }
-    SIZE_T off = (buf->OffsetFree + 7u) & ~(SIZE_T)7u;
-    if (off < buf->OffsetFree || bytes > buf->ViewSize || off > buf->ViewSize - bytes) {
-        if (err_out) *err_out = ST_NO_MEMORY;
-        return nullptr;
-    }
-    void *p = (uint8_t *)buf + off;
-    NTSTATUS pst = 0;
-    if (bytes && !tt_probe_write_range(p, bytes, &pst)) {
-        if (err_out) *err_out = (NTSTATUS_)pst;
-        return nullptr;
-    }
-    memset(p, 0, bytes);
-    buf->OffsetFree = off + bytes;
+    NTSTATUS st = 0;
+    void *p = tt_dbg_buf_alloc(buf, bytes, &st);
+    if (!p && err_out) *err_out = (NTSTATUS_)st;
     return p;
 }
 } // namespace
