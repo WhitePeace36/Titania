@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <string.h>
 
 static int g_fail = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -38,8 +39,23 @@ static DWORD WINAPI reap_worker(void *arg)
     return 0;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc >= 4 && strcmp(argv[1], "--child") == 0) {
+        /* Touch 24 distinct small LFH size classes on g_process_heap so any shared bottom-up
+         * VirtualAlloc pool would expand child's writable LFH slabs past parent's VirtualAlloc(NULL). */
+        void *blks[24];
+        HANDLE ph = GetProcessHeap();
+        for (int i = 0; i < 24; i++)
+            blks[i] = HeapAlloc(ph, 0, (SIZE_T)(16 + i * 48));
+        HANDLE er = OpenEventA(EVENT_MODIFY_STATE, FALSE, argv[2]);
+        HANDLE es = OpenEventA(SYNCHRONIZE, FALSE, argv[3]);
+        if (er) { SetEvent(er); CloseHandle(er); }
+        if (es) { WaitForSingleObject(es, 5000); CloseHandle(es); }
+        for (int i = 0; i < 24; i++) if (blks[i]) HeapFree(ph, 0, blks[i]);
+        return 0;
+    }
+
     HANDLE heap = GetProcessHeap();
     CHECK((ULONG_PTR)heap >= 0x100000u,
           "GetProcessHeap()=%p must be >= 0x100000", (void *)heap);
@@ -117,6 +133,60 @@ int main(void)
         CHECK(VirtualQuery((void *)(uintptr_t)0x10000u, &mbi, sizeof mbi) == sizeof mbi &&
               mbi.State == MEM_FREE,
               "0x10000 not MEM_FREE after release (state=%#lx)", (unsigned long)mbi.State);
+    }
+
+    /* Parent VirtualAlloc(NULL) must not collide with child's process-heap LFH slabs
+     * (wave_849 i386/TITANIA_ASLR=0 regression: WriteProcessMemory on limited handle must
+     * return ERROR_NOACCESS instead of ERROR_ACCESS_DENIED on a colliding writable slab). */
+    {
+        WCHAR self_path[MAX_PATH];
+        DWORD pid = GetCurrentProcessId();
+        char er_name[64], es_name[64];
+        snprintf(er_name, sizeof er_name, "Local\\vmstart1440_r_%lu", (unsigned long)pid);
+        snprintf(es_name, sizeof es_name, "Local\\vmstart1440_s_%lu", (unsigned long)pid);
+        HANDLE hEr = CreateEventA(NULL, TRUE, FALSE, er_name);
+        HANDLE hEs = CreateEventA(NULL, TRUE, FALSE, es_name);
+        CHECK(hEr && hEs, "collision child events");
+        if (hEr && hEs && GetModuleFileNameW(NULL, self_path, MAX_PATH)) {
+            WCHAR cmd[MAX_PATH + 160];
+            swprintf(cmd, MAX_PATH + 160, L"\"%ls\" --child %hs %hs", self_path, er_name, es_name);
+            STARTUPINFOW si;
+            PROCESS_INFORMATION pi;
+            ZeroMemory(&si, sizeof si); si.cb = sizeof si;
+            ZeroMemory(&pi, sizeof pi);
+            BOOL spawned = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+            CHECK(spawned, "spawn collision child (%lu)", (unsigned long)GetLastError());
+            if (spawned) {
+                CHECK(WaitForSingleObject(hEr, 5000) == WAIT_OBJECT_0, "child ready timeout");
+                void *page = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                CHECK(page != NULL && (ULONG_PTR)page >= 0x100000u, "parent page=%p", page);
+                if (page) {
+                    ZeroMemory(&mbi, sizeof mbi);
+                    SIZE_T rq = VirtualQueryEx(pi.hProcess, page, &mbi, sizeof mbi);
+                    CHECK(rq == sizeof mbi && mbi.State == MEM_FREE,
+                          "child@page(%p) collided: rq=%lu state=%#lx prot=%#lx (want MEM_FREE)",
+                          page, (unsigned long)rq, (unsigned long)mbi.State, (unsigned long)mbi.Protect);
+                    HANDLE hLim = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pi.dwProcessId);
+                    CHECK(hLim != NULL, "OpenProcess(LIMITED) failed (%lu)", (unsigned long)GetLastError());
+                    if (hLim) {
+                        DWORD v = 42; SIZE_T nio = 0;
+                        SetLastError(0);
+                        BOOL wpm = WriteProcessMemory(hLim, page, &v, 4, &nio);
+                        CHECK(!wpm && GetLastError() == ERROR_NOACCESS,
+                              "WPM(hLim, %p) ok=%d gle=%lu (want 0/ERROR_NOACCESS=998)",
+                              page, (int)wpm, (unsigned long)GetLastError());
+                        CloseHandle(hLim);
+                    }
+                    VirtualFree(page, 0, MEM_RELEASE);
+                }
+                SetEvent(hEs);
+                WaitForSingleObject(pi.hProcess, 5000);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+        if (hEr) CloseHandle(hEr);
+        if (hEs) CloseHandle(hEs);
     }
 
     if (g_fail) {

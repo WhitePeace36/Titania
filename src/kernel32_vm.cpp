@@ -3590,11 +3590,13 @@ static unsigned vm_low_skip;
 static uintptr_t vm_exe_lo, vm_exe_hi;   /* the program's image at its preferred base (tt_address_space_init): Windows maps it
                                           * before anything else, so what the runtime allocates first must not take it */
 /* a place for span bytes, in free range *n; look: the kernel is asked, too. 0: none */
-static uintptr_t vm_low_place(size_t span, bool look, vm_free_node **n)
+static uintptr_t vm_low_place(size_t span, bool look, vm_free_node **n, uintptr_t prefer_start = 0)
 {
     const uintptr_t top = vm_low_top();
+    const uintptr_t start = prefer_start > vm_start ? prefer_start : vm_start;
     for (int budget = 4096; budget > 0; budget--) {
-        uintptr_t a = vm_place_lo(vm_free_root, span, vm_start, top - 1, 0x10000, n);
+        uintptr_t a = vm_place_lo(vm_free_root, span, start, top - 1, 0x10000, n);
+        if (!a && start > vm_start) a = vm_place_lo(vm_free_root, span, vm_start, top - 1, 0x10000, n);
         if (!a) a = vm_place_lo(vm_free_root, span, 0x10000, top - 1, 0x10000, n);
         if (!a) {
             if (vm_low_skip) { vm_low_skip--; return 0; }
@@ -3615,13 +3617,13 @@ static uintptr_t vm_low_place(size_t span, bool look, vm_free_node **n)
     return 0;
 }
 static inline void vm_low_freed(uintptr_t lo, uintptr_t hi);
-static void *map_low(size_t size, int prot)
+static void *map_low(size_t size, int prot, uintptr_t prefer_start = 0)
 {
     const uintptr_t span = up64k(size), top = vm_low_top();
     if (span < size || span > top - 0x10000) return NULL;
     for (int tries = 0; tries < 8; tries++) {   /* (a host thread may map there meanwhile) */
         vm_free_node *n;
-        const uintptr_t a = vm_low_place(span, tries || size != span, &n);   /* (the mapping itself tells whether all of its units are free) */
+        const uintptr_t a = vm_low_place(span, tries || size != span, &n, prefer_start);   /* (the mapping itself tells whether all of its units are free) */
         if (!a) return NULL;
         if (!vm_cut(n, a, a + span)) return NULL;
         tt_nosuspend_enter();
@@ -3657,7 +3659,7 @@ static inline void vm_low_freed(uintptr_t lo, uintptr_t hi)
  * unit, as on Windows. NULL: errno is EEXIST when the address is taken, else ENOMEM. */
 static bool region_overlaps_locked(uintptr_t lo, uintptr_t hi);
 static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uintptr_t lo = 0, uintptr_t hi = 0, size_t align = 0x10000,
-                           int huge_madv = -1, bool *huge_madv_ok = nullptr)
+                           int huge_madv = -1, bool *huge_madv_ok = nullptr, uintptr_t prefer_start = 0)
 {
     uintptr_t a = (uintptr_t)addr, span = up64k(size);
     bool bounded = lo || hi;
@@ -3715,7 +3717,11 @@ static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uin
             if (!hi) hi = tt_vm_place_top();
             else if (hi >= max) hi = lo ? max : tt_vm_place_top();
             if (lo > hi || (lo && align > 0x10000 && (lo & (align - 1)))) { errno = EINVAL; return NULL; }
-            if (!bounded && !top_down) a = vm_place(span, vm_start, hi, align, false, &fn);   /* below the start only when all above is taken */
+            if (!bounded && !top_down) {
+                const uintptr_t start = prefer_start > vm_start ? prefer_start : vm_start;
+                a = vm_place(span, start, hi, align, false, &fn);   /* below the start only when all above is taken */
+                if (!a && start > vm_start) a = vm_place(span, vm_start, hi, align, false, &fn);
+            }
             if (!a) a = vm_place(span, lo > 0x10000 ? lo : 0x10000, hi, align, top_down, &fn);
             if (!a) { errno = ENOMEM; return NULL; }
         }
@@ -3740,7 +3746,7 @@ static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uin
         }
     }
 #ifdef __i386__
-    if (!a && !top_down && !bounded) if (void *p = map_low(size, prot)) {
+    if (!a && !top_down && !bounded) if (void *p = map_low(size, prot, prefer_start)) {
         if (huge_madv >= 0 && madvise(p, size, huge_madv) == 0 && huge_madv_ok) *huge_madv_ok = true;
         return p;
     }
@@ -4472,7 +4478,7 @@ static inline void huge_freed_locked(const uint8_t *block, size_t size, bool che
     if (check_fill) huge_freed_finish_locked(size, huge_filled(block, size));
 }
 /* a new allocation (mem_lock held): at hint, or placed in [lo, hi] */
-static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align)
+static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align, uintptr_t prefer_start = 0)
 {
     int p = (type & MEM_COMMIT) ? win_to_prot(prot) : PROT_NONE;
     huge_size *watch = NULL;
@@ -4489,12 +4495,12 @@ static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, u
     };
     bool madv_ok = false;
     int huge_madv = madv_for(huge_req);
-    void *res = vm_map_locked(hint, size, p, type & MEM_TOP_DOWN, lo, hi, align, huge_madv, &madv_ok);
+    void *res = vm_map_locked(hint, size, p, type & MEM_TOP_DOWN, lo, hi, align, huge_madv, &madv_ok, prefer_start);
     if (!res && vm_npool && align != 0x10000 && huge_cand) {
         align = huge_req = 0x10000;
         madv_ok = false;
         huge_madv = madv_for(huge_req);
-        res = vm_map_locked(hint, size, p, type & MEM_TOP_DOWN, lo, hi, 0x10000, huge_madv, &madv_ok);
+        res = vm_map_locked(hint, size, p, type & MEM_TOP_DOWN, lo, hi, 0x10000, huge_madv, &madv_ok, prefer_start);
     }
     if (res) {
         uint16_t huge_flag = 0;
@@ -4774,7 +4780,7 @@ static inline void maybe_shrink_stack_limit(uintptr_t a, size_t len, DWORD prot)
     }
 }
 /* VirtualAlloc's work, the error in *err (no TEB needed: the handle broker serves VirtualAllocEx from other processes) */
-void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err)
+static inline void *virtual_alloc_impl(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err, uintptr_t prefer_start)
 {
     tt::KeepErrno keep_errno;   /* no Win32 call touches the C runtime's errno (Win11 26100, sweep450 keeps.*) */
     vm_change changed_;   /* (when it returns) */
@@ -4967,7 +4973,7 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         if (addr) size = (((uintptr_t)addr + bytes + 0xFFF) & ~0xFFFul) - base;
         for (int round = 1;; round++) {
             const uint32_t seen = tt_vm_away_seen();
-            res = alloc_new_locked((void *)base, size, type, prot, 0, 0, 0x10000);
+            res = alloc_new_locked((void *)base, size, type, prot, 0, 0, 0x10000, prefer_start);
             if (sizeof(void *) == 8 || res || round == 8) break;
             const int e = errno;
             mem_lock_leave();
@@ -4984,6 +4990,20 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     if (!res) *err = (addr && (type & MEM_RESERVE) && errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : errno == ENOTSUP ? 50 /* ERROR_NOT_SUPPORTED */ :
                       addr || size <= tt_vm_place_top() ? ERROR_NOT_ENOUGH_MEMORY : size == tt_vm_place_top() + 1 ? 487 : ERROR_INVALID_PARAMETER);   /* (more than fits below 2 GiB: the first lines' answers, recorded for x64 too) */
     return res;
+}
+void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err)
+{
+    return virtual_alloc_impl(addr, size, type, prot, err, 0);
+}
+/* Place process-heap LFH slabs above vm_start (128 MiB on x64, 64 MiB on i386; fallback to
+ * vm_start/0x10000) so startup LFH size-class count differences between parent and child
+ * (e.g. argv lengths in tests/wave_849.c) cannot cause parent's VirtualAlloc(NULL) to collide
+ * with a child's writable LFH slab, while leaving room below for early VirtualAlloc/MapViewOfFileEx. */
+void *tt_k32::tt_virtual_alloc_slab(SIZE_T size, DWORD type, DWORD prot, DWORD *err)
+{
+    constexpr uintptr_t SLAB_GAP = TT_64 ? 0x8000000u : 0x4000000u;
+    const uintptr_t slab_start = vm_start <= ~(uintptr_t)0 - SLAB_GAP ? vm_start + SLAB_GAP : vm_start;
+    return virtual_alloc_impl(NULL, size, type, prot, err, slab_start);
 }
 bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 static unsigned vfree_traces;   /* VirtualFree's decommit and release lines (TITANIA_DEBUG=2) */

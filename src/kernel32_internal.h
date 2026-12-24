@@ -56,6 +56,7 @@ namespace tt_k32 {
 /* defined in one file of the kernel32.cpp group and used by the others */
 WINAPI void *tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD prot);
 WINAPI BOOL tt_VirtualFree(void *addr, SIZE_T size, DWORD type);
+void *tt_virtual_alloc_slab(SIZE_T size, DWORD type, DWORD prot, DWORD *err);
 extern uint64_t vm_free_bytes;
 } // namespace tt_k32
 using namespace tt_k32;

@@ -568,7 +568,7 @@ static inline xh_held xh_enter(xheap *h)
 }
 static __attribute__((noinline, cold)) void lfh_free_slabs(lfh_slab *dead);
 static unsigned xh_map_pause;   /* ms, TitaniaHeapTest: a mapping, and giving back the end of a big block, takes that long */
-static void *xh_map(size_t size, DWORD type, DWORD prot);
+static void *xh_map(size_t size, DWORD type, DWORD prot, bool slab = false);
 static __attribute__((noinline, cold)) void xh_keep(xseg *dead);
 static xseg *xh_kept_take(const xheap *h, size_t size);
 static __attribute__((noinline, cold)) void xh_free_dead(xseg *s)
@@ -2113,15 +2113,16 @@ bool tt_heap_give_room(bool taken)
     return any;
 }
 /* memory for a heap; when there is no room what the heaps keep goes first, all of the reserve too */
-static void *xh_map(size_t size, DWORD type, DWORD prot)
+static void *xh_map(size_t size, DWORD type, DWORD prot, bool slab)
 {
     DWORD err = 0;
     if (__builtin_expect(xh_map_pause, 0)) usleep(xh_map_pause * 1000);
-    if (void *p = tt_virtual_alloc(NULL, size, type, prot, &err)) return p;
+    auto alloc = [&]() { return slab ? tt_virtual_alloc_slab(size, type, prot, &err) : tt_virtual_alloc(NULL, size, type, prot, &err); };
+    if (void *p = alloc()) return p;
     bool any = xh_merge_all();
     any |= lfh_reserve_drop(0);
     any |= xh_kept_drop(0);
-    return any ? tt_virtual_alloc(NULL, size, type, prot, &err) : NULL;
+    return any ? alloc() : NULL;
 }
 static inline void lfh_queue_dead_locked(xheap *h, lfh_slab *dead)
 {
@@ -2515,7 +2516,7 @@ retry:
     lfh_slab *ns = exec ? NULL : lfh_reserve_take(0);
     const bool dirty = ns && ns->gen == h->gen;
     if (ns && !dirty) heap_zero(ns, LFH_SLAB_SIZE);   /* another heap's: as from the system (bug: a new heap's first blocks were not zero) */
-    if (!ns) ns = (lfh_slab *)xh_map(LFH_SLAB_SIZE, MEM_RESERVE | MEM_COMMIT, prot);
+    if (!ns) ns = (lfh_slab *)xh_map(LFH_SLAB_SIZE, MEM_RESERVE | MEM_COMMIT, prot, h->is_process);
     if (!ns) {
         if (heap_locked) xh_leave(h, (xh_held)heap_locked);
         return NULL;

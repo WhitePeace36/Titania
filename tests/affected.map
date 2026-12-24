@@ -12174,5 +12174,6 @@ src/mf_ext.cpp                 ^test_gfx_mf_p2p3_1440\b
 src/mfformat.cpp               ^test_gfx_mf_p2p3_1440\b
 # test_vm_start_1440 & ANTICHEAT-INT80-32-1: KEXT-REAP-32-1, ANTICHEAT-INT80-32-1
 src/kernel32_vm.cpp                  ^test_vm_start_1440\b
+src/kernel32_heap.cpp                ^test_vm_start_1440\b
 tests/test_vm_start_1440.c           ^test_vm_start_1440\b
 src/syscall.cpp                      ^anticheat\b
