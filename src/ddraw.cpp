@@ -34,6 +34,7 @@
 #include "module_lookup.h"
 #include "com.h"
 #include "user.h"
+extern void tt_vblank_scanline(int mon, uint32_t vactive_override, uint32_t *line, bool *in_vb);   /* vblank.cpp */
 #include "display.h"
 extern void tt_user_monitor_native_size(int mon, int *w, int *h);
 #include <pthread.h>
@@ -5610,21 +5611,14 @@ template <class B> HRESULT DDImpl<B>::GetMonitorFrequency(DWORD *f)
     *f = refresh_hz();
     return DD_OK;
 }
-/* scan lines from the vblank grid: vtotal from the monitor's timing, else a reduced-blanking estimate */
+/* scan lines from the unified vblank grid helper (vblank.cpp, TIME-11) */
 void scan_position(DirectDraw *d, DWORD *line, bool *in_vb)
 {
     DWORD w, h, bpp;
     current_mode(d, &w, &h, &bpp);
-    DWORD vtotal = h + std::max<DWORD>(3, h / 22);
-    tt_vblank_info v;
-    int64_t now = now_ns();
-    tt_vblank_query(0, now, &v);
-    uint64_t pos = v.period_ns > 0 ? (uint64_t)(now - v.last_ns) * vtotal / (uint64_t)v.period_ns : 0;
-    if (pos >= vtotal) pos = vtotal - 1;
-    /* the grid's instant is the start of the blank: lines count from the first visible one after it */
-    DWORD blank = vtotal - h;
-    if (pos < blank) { *in_vb = true; *line = h + (DWORD)pos; }
-    else { *in_vb = false; *line = (DWORD)pos - blank; }
+    uint32_t l = 0;
+    tt_vblank_scanline(0, h, &l, in_vb);
+    *line = l;
 }
 template <class B> HRESULT DDImpl<B>::GetScanLine(DWORD *l)
 {

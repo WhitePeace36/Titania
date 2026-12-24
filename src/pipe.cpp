@@ -245,10 +245,10 @@ struct pipe_conn {
     pipe_dir_q dir[2];                           /* 0: server->client, 1: client->server */
     bool closed = false;                         /* mu: an end's last handle was closed; its socket is shut down a moment later */
     uint32_t shared = 0;                         /* atomic: exported cross-process */
-    uint32_t completing = 0;                     /* atomic futex: in-flight flush_pipe_done count */
-    uint32_t finishing_waiters = 0;              /* atomic waiter count gating FUTEX_WAKE (not a sleep_flag.h: completing goes up and down) */
+    uint32_t completing = 0;                     /* atomic futex: in-flight flush_pipe_done count; bit 31 = waiter mark (WT-2b) */
     int refs = 1;
 };
+static constexpr uint32_t CONN_WAIT = 0x80000000u;
 static void conn_ref(pipe_conn *c) { if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_RELAXED); }
 static void conn_unref(pipe_conn *c)
 {
@@ -300,23 +300,27 @@ static inline void pipe_conn_completing_done(pipe_conn *c)
     if (__builtin_expect(test_pauses, 0)) tt_test_io_pause(7);
     uint32_t left = __atomic_sub_fetch(&c->completing, 1u, __ATOMIC_SEQ_CST);
     if (__builtin_expect(test_pauses, 0)) tt_test_io_pause(8);
-    if (left == 0 && __atomic_load_n(&c->finishing_waiters, __ATOMIC_SEQ_CST) != 0)
+    if (left == CONN_WAIT) {
+        __atomic_and_fetch(&c->completing, ~CONN_WAIT, __ATOMIC_SEQ_CST);
         syscall(SYS_futex, &c->completing, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+    }
     tt_nosuspend_leave();
 }
 static void pipe_conn_finishing(pipe_conn *c)
 {
-    if (!c || __atomic_load_n(&c->completing, __ATOMIC_ACQUIRE) == 0) return;
-    __atomic_add_fetch(&c->finishing_waiters, 1u, __ATOMIC_SEQ_CST);
+    if (!c || (__atomic_load_n(&c->completing, __ATOMIC_ACQUIRE) & ~CONN_WAIT) == 0) return;
     for (;;) {
         uint32_t v = __atomic_load_n(&c->completing, __ATOMIC_SEQ_CST);
-        if (!v) break;
+        if (!(v & ~CONN_WAIT)) break;
+        if (!(v & CONN_WAIT)) {
+            if (!__atomic_compare_exchange_n(&c->completing, &v, v | CONN_WAIT, true, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
+            v |= CONN_WAIT;
+        }
         tt_test_io_pause(8);
         tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         syscall(SYS_futex, &c->completing, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
     }
-    __atomic_sub_fetch(&c->finishing_waiters, 1u, __ATOMIC_RELAXED);
 }
 struct ConnDone {
     pipe_conn *c;
@@ -713,8 +717,7 @@ struct tt_pipe {
     bool released = false;           /* server: the instance was given up (last CloseHandle) */
     uint32_t closed = 0;             /* last handle of this end closed (wakes tt_pipe_flush) */
     bool shared = false;             /* another process holds this end too (inheritance, DuplicateHandle; atomic) */
-    uint32_t accepts = 0;            /* server: overlapped ConnectNamedPipe operations not completed yet (futex) */
-    uint32_t accept_waiters = 0;     /* waiter count gating the SYS_futex wake on accepts (as finishing_waiters) */
+    uint32_t accepts = 0;            /* server: overlapped ConnectNamedPipe operations not completed yet; bit 31 = waiter mark (WT-2b) */
     uint32_t sync_connects = 0;      /* server: threads waiting in a synchronous ConnectNamedPipe (atomic) */
     uint32_t transfer_busy = 0;      /* an overlapped transfer pends since the last operation that completed (atomic) */
     uint32_t slot_accepts = 0;       /* atomic, server: what this end added to its slot's `accepting` */
@@ -764,14 +767,20 @@ bool client_dropped(tt_pipe *p)
 /* until the pending overlapped ConnectNamedPipe operations of a server end have completed, or (o)
  * one of them has completed with a client: the end has its socket (a second pending connect does
  * not complete until DisconnectNamedPipe) */
+static constexpr uint32_t ACCEPT_WAIT = 0x80000000u;
 void wait_accepts(tt_pipe *p, tt_object *o)
 {
-    __atomic_add_fetch(&p->accept_waiters, 1u, __ATOMIC_SEQ_CST);
-    for (uint32_t v; (v = __atomic_load_n(&p->accepts, __ATOMIC_SEQ_CST)) && !(o && __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST) >= 0);) {
+    for (;;) {
+        uint32_t v = __atomic_load_n(&p->accepts, __ATOMIC_SEQ_CST);
+        if (!(v & ~ACCEPT_WAIT) || (o && __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST) >= 0)) break;
+        if (!(v & ACCEPT_WAIT)) {
+            if (!__atomic_compare_exchange_n(&p->accepts, &v, v | ACCEPT_WAIT, true, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
+            v |= ACCEPT_WAIT;
+        }
+        if (o && __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST) >= 0) break;
         struct timespec ts = { 0, 100000000 };
         syscall(SYS_futex, &p->accepts, FUTEX_WAIT_PRIVATE, v, &ts, NULL, 0);
     }
-    __atomic_sub_fetch(&p->accept_waiters, 1u, __ATOMIC_RELEASE);
 }
 void pipe_fd_unref(tt_pipe *p)
 {
@@ -848,7 +857,7 @@ int server_fd(tt_object *o, tt_pipe *p)
      * the client itself, so the connect stayed pending until DisconnectNamedPipe or CloseHandle
      * cancelled it, and that late completion wrote into an OVERLAPPED the program had long since
      * dropped: a stack frame of a function that had returned, a crash) */
-    if (__atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE) & ~ACCEPT_WAIT) {
         wait_accepts(p, o);
         cur = __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST);
         if (cur >= 0) return cur;   /* else it was cancelled: accept here */
@@ -2112,7 +2121,7 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
 WINAPI bool tt_pipe_busy(tt_object *o)   /* WINAPI: called from the wait functions, which make no SysV calls */
 {
     tt_pipe *p = o->u.file.pipe;
-    return __atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE) || __atomic_load_n(&p->sync_connects, __ATOMIC_ACQUIRE) ||
+    return (__atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE) & ~ACCEPT_WAIT) || __atomic_load_n(&p->sync_connects, __ATOMIC_ACQUIRE) ||
            __atomic_load_n(&p->transfer_busy, __ATOMIC_ACQUIRE) || client_dropped(p);
 }
 /* Cross-process IOCP relay for duplicated/inherited pipe handles bound to an IOCP in the sender:
@@ -2335,10 +2344,14 @@ void tt_pipe_accept_done(tt_object *o, int fd)
     }
     if (!p) return;
     if (fd >= 0 && __atomic_load_n(&p->closed, __ATOMIC_SEQ_CST)) end_disconnect(o, p);   /* a connect that completed after the last CloseHandle */
-    pipe_idle_wake(o, &p->accepts);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&p->accept_waiters, __ATOMIC_SEQ_CST))
+    tt_obj_lock(o);
+    uint32_t rem = __atomic_sub_fetch(&p->accepts, 1u, __ATOMIC_SEQ_CST);
+    tt_obj_wake_locked(o);
+    tt_obj_unlock(o);
+    if (rem & ACCEPT_WAIT) {
+        __atomic_and_fetch(&p->accepts, ~ACCEPT_WAIT, __ATOMIC_SEQ_CST);
         syscall(SYS_futex, &p->accepts, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
+    }
     slot_accept_drop(p);   /* the client that waits in its open for this completion (wait_accepted) */
 }
 /* A client's open returns when the server's pending ConnectNamedPipe has completed, as on Windows, where the open
@@ -4217,6 +4230,41 @@ ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest)
     }
 }
 
+/* write() on the bare socket of a pipe end (stdout of a detached/piped process in _cputs/_putch, PCR3-5):
+ * on a message pipe (SOCK_SEQPACKET), frame each chunk with its 4-byte length prefix so the peer never
+ * misreads raw text as a length and drops the connection. */
+ssize_t tt_pipe_raw_write(int fd, const void *buf, size_t n)
+{
+    int type = 0; socklen_t len = sizeof type;
+    { tt::KeepErrno keep; if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len)) type = 0; }
+    if (type != SOCK_SEQPACKET) {
+        ssize_t r;
+        do r = write(fd, buf, n); while (r < 0 && errno == EINTR);
+        return r;
+    }
+    const char *p = (const char *)buf;
+    size_t off = 0;
+    do {
+        uint32_t chunk = (uint32_t)std::min<size_t>(n - off, PIPE_MSG_CHUNK);
+        struct iovec iov[2] = { { &chunk, sizeof chunk }, { (void *)(p + off), chunk } };
+        struct msghdr mh = {};
+        mh.msg_iov = iov;
+        mh.msg_iovlen = chunk ? 2 : 1;
+        for (;;) {
+            ssize_t r;
+            do r = sendmsg(fd, &mh, MSG_NOSIGNAL); while (r < 0 && errno == EINTR);
+            if (r >= 0) break;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (tt_poll_fd_eintr(fd, POLLOUT | POLLERR | POLLHUP, -1) < 0) return off ? (ssize_t)off : -1;
+                continue;
+            }
+            return off ? (ssize_t)off : -1;
+        }
+        off += chunk;
+    } while (off < n);
+    return (ssize_t)off;
+}
+
 /* a server end gives up its instance: the slot (unless an inheriting process still holds it) and
  * the socket name, so no client can open it any more */
 static void release_instance(tt_pipe *p, bool writes_wait = false)
@@ -4848,7 +4896,7 @@ static WINAPI BOOL tt_DisconnectNamedPipe(HANDLE h)
      * q1440.broken.*.DisconnectNamedPipe close_waits=1; ConnectNamedPipe is not recorded: it ends, as before) */
     if (!ref->u.file.overlapped && !__atomic_load_n(&p->sync_connects, __ATOMIC_ACQUIRE)) tt_sio_wait_out(ref.get());
     tt_async_cancel_all(h, ref.get(), (DWORD)ST_PIPE_DISCONNECTED);   /* Windows: ERROR_PIPE_NOT_CONNECTED, not 995 */
-    if (__atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE)) wait_accepts(p, NULL);
+    if (__atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE) & ~ACCEPT_WAIT) wait_accepts(p, NULL);
     guard(p->n);
     if (__atomic_load_n(&p->released, __ATOMIC_ACQUIRE) || s->state == S_DISCONNECTED) { unguard(p->n); tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }   /* another thread's DisconnectNamedPipe */
     int fd = __atomic_exchange_n(&ref->u.file.fd, -1, __ATOMIC_SEQ_CST);

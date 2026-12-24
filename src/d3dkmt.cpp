@@ -862,8 +862,8 @@ static constexpr uint32_t KMT_FS_MAGIC = 0x53464B54u; /* "TKFS" */
 static constexpr size_t   KMT_FS_SIZE  = 4096u;
 struct kmt_fence_shm {
     uint32_t magic;
-    uint32_t seq;        /* futex word (shared): bumped after every value change */
-    uint32_t sleepers;   /* watchers blocked on seq: a signal without sleepers skips FUTEX_WAKE */
+    uint32_t seq;        /* futex word (shared): +2 per value change; bit 0 = waiter mark (WS-27) */
+    uint32_t sleepers;   /* reserved/zero (formerly waiter count, replaced by bit 0 of seq) */
     uint32_t reserved;
     uint64_t fence_value;
 };
@@ -871,8 +871,7 @@ static_assert(offsetof(kmt_fence_shm, seq) == 4 && offsetof(kmt_fence_shm, fence
 struct kmt_fence_map {
     kmt_fence_shm *p = nullptr;
     int fd = -1;
-    uint32_t wake_seq = 0;         /* per-shared-fence futex word for single-object CPU waits */
-    uint32_t single_waiters = 0;   /* atomic count of waiters blocked on wake_seq */
+    uint32_t wake_seq = 0;         /* per-shared-fence futex word: +2 per wake, bit 0 = waiter mark (WT-2b) */
     ~kmt_fence_map() { if (p) munmap(p, KMT_FS_SIZE); if (fd >= 0) close(fd); }
 };
 static void kmt_fence_watch_kick(void);
@@ -883,8 +882,7 @@ static void kmt_gsync_unlink(const char *path, uint32_t pid, uint64_t start);
 struct kmt_sync_obj {
     alignas(8) UINT64 fence_value = 0; /* process-local fences: FenceValueCPUVirtualAddress */
     std::shared_ptr<kmt_fence_map> shm; /* NT-shared fences: the value is shm->p->fence_value */
-    uint32_t wake_seq = 0;             /* per-object futex word for single-object local waits */
-    uint32_t single_waiters = 0;       /* atomic count of waiters blocked on wake_seq */
+    uint32_t wake_seq = 0;             /* per-object futex word: +2 per wake, bit 0 = waiter mark (WT-2b) */
     UINT type = 0;
     bool shared = false;
     bool nt_shared = false;
@@ -898,7 +896,6 @@ struct kmt_sync_obj {
 
     UINT64 *fence() { return shm ? &shm->p->fence_value : &fence_value; }
     uint32_t *wake_seq_ptr() { return shm ? &shm->wake_seq : &wake_seq; }
-    uint32_t *single_waiters_ptr() { return shm ? &shm->single_waiters : &single_waiters; }
     ~kmt_sync_obj()
     {
         if (sem_fd >= 0) close(sem_fd);
@@ -1037,21 +1034,25 @@ static inline void kmt_futex_wait_priv(uint32_t *word, uint32_t val)
     tt_nosuspend_leave();
 }
 
-static inline void kmt_wake_priv_seq(uint32_t *seq, uint32_t *waiters)
+static inline void kmt_wake_priv_seq(uint32_t *seq)
 {
-    __atomic_add_fetch(seq, 1u, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(waiters, __ATOMIC_SEQ_CST) > 0)
+    uint32_t cur = __atomic_load_n(seq, __ATOMIC_SEQ_CST);
+    for (;;) {
+        uint32_t next = (cur + 2u) & ~1u;
+        if (__atomic_compare_exchange_n(seq, &cur, next, true, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) break;
+    }
+    if (cur & 1u)
         syscall(SYS_futex, seq, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
 }
 
 static inline void kmt_sync_wake_single(kmt_sync_obj *o)
 {
-    kmt_wake_priv_seq(o->wake_seq_ptr(), o->single_waiters_ptr());
+    kmt_wake_priv_seq(o->wake_seq_ptr());
 }
 
 static inline void kmt_fence_map_wake_single(kmt_fence_map *m)
 {
-    kmt_wake_priv_seq(&m->wake_seq, &m->single_waiters);
+    kmt_wake_priv_seq(&m->wake_seq);
 }
 
 static inline void kmt_shm_publish_owner(kmt_mutex_shm *shm, uint32_t tid, uint32_t pid, uint64_t start)
@@ -1244,7 +1245,8 @@ struct kmt_mutex_obj {
                     shm->owner_start = 0;
                     shm->abandoned = 1;
                     kmt_shm_bump_seq_locked(shm);
-                    wake = shm->waiters > 0;
+                    wake = shm->waiters != 0;
+                    shm->waiters = 0;
                 }
             }
             if (wake) kmt_shm_wake_all(shm);
@@ -1894,9 +1896,20 @@ static NTSTATUS kmt_insert_named_bundle(tt_object *o, kmt_nt_bundle *b, const st
     return status;
 }
 
-static tt_object *kmt_lookup_named_bundle_ci(const std::string &canon, bool allow_remote = true)
+static inline void kmt_named_drop(tt_object *o, bool counted)
 {
-    if (tt_object *o = tt_named_lookup(canon.c_str())) return o;
+    if (!o) return;
+    if (counted) tt_object_handle_unpin(o);
+    else tt_object_release(o);
+}
+
+static tt_object *kmt_lookup_named_bundle_ci(const std::string &canon, bool allow_remote = true, bool *out_counted = nullptr)
+{
+    if (out_counted) *out_counted = false;
+    if (tt_object *o = tt_named_open(canon.c_str())) {
+        if (out_counted) *out_counted = true;
+        return o;
+    }
     std::string lc = to_lower_ascii(canon);
     std::string exact;
     {
@@ -1906,7 +1919,10 @@ static tt_object *kmt_lookup_named_bundle_ci(const std::string &canon, bool allo
         if (it != st->named_ci_map.end()) exact = it->second.first;
     }
     if (!exact.empty()) {
-        if (tt_object *o = tt_named_lookup(exact.c_str())) return o;
+        if (tt_object *o = tt_named_open(exact.c_str())) {
+            if (out_counted) *out_counted = true;
+            return o;
+        }
     }
     if (allow_remote) {
         pid_t pid = 0;
@@ -2431,12 +2447,12 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
                     __atomic_store_n(sit->second.alive.get(), false, __ATOMIC_SEQ_CST);
                     dead_alives.push_back(std::move(sit->second.alive));
                 }
-                if (sit->second.obj && __atomic_load_n(sit->second.obj->single_waiters_ptr(), __ATOMIC_SEQ_CST) > 0)
+                if (sit->second.obj && (__atomic_load_n(sit->second.obj->wake_seq_ptr(), __ATOMIC_SEQ_CST) & 1u))
                     dead_objs.push_back(sit->second.obj);
                 drop_sync.push_back(std::move(sit->second.obj));
                 sit = st->syncs.erase(sit);
             } else {
-                if (sit->second.obj && __atomic_load_n(sit->second.obj->single_waiters_ptr(), __ATOMIC_SEQ_CST) > 0)
+                if (sit->second.obj && (__atomic_load_n(sit->second.obj->wake_seq_ptr(), __ATOMIC_SEQ_CST) & 1u))
                     dead_objs.push_back(sit->second.obj);
                 ++sit;
             }
@@ -2996,40 +3012,6 @@ static WINAPI NTSTATUS tt_D3DKMTQueryStatistics(void *p)
 
 /* ---- scanline & vertical blank waits ---- */
 
-/* the vertical timing of monitor mon's current mode, for the beam position: the EDID's preferred
- * detailed timing when the monitor runs that mode, else a CVT reduced-blanking estimate (vblank
- * >= 460 us, >= 13 lines; what most panels at non-native modes use). Cached per monitor: the
- * EDID comes from sysfs, too slow for a scanline spin loop. Packed in one word (no torn reads):
- * vactive 16 | vtotal 16 | mode refresh mHz 20 | name hash 12. */
-static uint64_t vtiming_cache[16];
-static void kmt_vtiming(int mon, UINT *vactive, UINT *vtotal)
-{
-    tt_monitor *m = tt_wl_monitor(mon);
-    int h = m->native_h > 0 ? m->native_h : 1080, mhz = m->refresh_mhz > 0 ? m->refresh_mhz : 60000;
-    uint32_t nh = 0;
-    for (const char *c = m->name; *c; c++) nh = nh * 31 + (uint8_t)*c;
-    uint64_t key = (uint64_t)(h & 0xffff) | (uint64_t)(mhz & 0xfffff) << 32 | (uint64_t)(nh & 0xfff) << 52;
-    const uint64_t key_mask = 0xffff | 0xfffffull << 32 | 0xfffull << 52;
-    uint64_t c = mon >= 0 && mon < 16 ? __atomic_load_n(&vtiming_cache[mon], __ATOMIC_RELAXED) : 0;
-    if (c && (c & key_mask) == key) { *vactive = (UINT)h; *vtotal = (UINT)(c >> 16 & 0xffff); return; }
-    tt_display_mon dm;
-    tt_display_monitor(mon, &dm);
-    uint64_t vt = 0;
-    if (dm.pref_w == m->native_w && dm.pref_h == h && dm.pref_pixel_rate && dm.pref_htotal > 0 && dm.pref_vtotal > h) {
-        /* only when the EDID timing gives the mode's refresh (within 0.5%) */
-        uint64_t r = dm.pref_pixel_rate * 1000 / ((uint64_t)dm.pref_htotal * dm.pref_vtotal);
-        if (r * 200 >= (uint64_t)mhz * 199 && r * 200 <= (uint64_t)mhz * 201) vt = (uint64_t)dm.pref_vtotal;
-    }
-    if (!vt) {
-        int64_t frame_ns = 1000000000000LL / mhz, active_ns = frame_ns - 460000;
-        vt = active_ns > frame_ns / 4 ? (uint64_t)((h * frame_ns + active_ns - 1) / active_ns) : (uint64_t)h * 4 / 3;
-        if (vt < (uint64_t)h + 13) vt = (uint64_t)h + 13;
-    }
-    if (vt > 0xffff) vt = 0xffff;
-    *vactive = (UINT)h; *vtotal = (UINT)vt;
-    if (mon >= 0 && mon < 16) __atomic_store_n(&vtiming_cache[mon], key | vt << 16, __ATOMIC_RELAXED);
-}
-
 static NTSTATUS vblank_args(UINT adapter, UINT source)
 {
     kmt_adapter_entry ent;
@@ -3045,15 +3027,11 @@ static WINAPI NTSTATUS tt_D3DKMTGetScanLine(void *p)
     KMT_GETSCANLINE d;
     memcpy(&d, p, sizeof d);
     if (NTSTATUS st = vblank_args(d.hAdapter, d.VidPnSourceId)) return st;
-    int mon = (int)d.VidPnSourceId;
-    UINT vactive, vtotal;
-    kmt_vtiming(mon, &vactive, &vtotal);
-    tt_vblank_info v;
-    int64_t now = tt_vblank_now();
-    tt_vblank_query(mon, now, &v);
-    UINT line = (UINT)((uint64_t)(now - v.last_ns) * vtotal / (uint64_t)v.period_ns);
-    if (line >= vtotal) line = vtotal - 1;
-    d.InVerticalBlank = line >= vactive;
+    extern void tt_vblank_scanline(int mon, uint32_t vactive_override, uint32_t *line, bool *in_vb);
+    uint32_t line = 0;
+    bool in_vb = false;
+    tt_vblank_scanline((int)d.VidPnSourceId, 0, &line, &in_vb);
+    d.InVerticalBlank = in_vb ? 1 : 0;
     d.ScanLine = line;
     memcpy(p, &d, sizeof d);
     return KMT_STATUS_SUCCESS;
@@ -3338,11 +3316,15 @@ static void kmt_fence_watch_kick(void)
     kmt_futex_wake(&st->fence_ctl, 1);
 }
 
-/* after a fence page's value changed: other processes' watchers re-check */
+/* after a fence page's value changed: other processes' watchers re-check (WS-27: bit 0 is a self-clearing waiter mark) */
 static void kmt_fence_shm_bump(kmt_fence_shm *p)
 {
-    __atomic_add_fetch(&p->seq, 1u, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&p->sleepers, __ATOMIC_SEQ_CST)) kmt_futex_wake(&p->seq, INT_MAX);
+    uint32_t cur = __atomic_load_n(&p->seq, __ATOMIC_SEQ_CST);
+    for (;;) {
+        uint32_t next = (cur + 2u) & ~1u;
+        if (__atomic_compare_exchange_n(&p->seq, &cur, next, true, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) break;
+    }
+    if (cur & 1u) kmt_futex_wake(&p->seq, INT_MAX);
 }
 
 static void *kmt_fence_watch_main(void *)
@@ -3378,7 +3360,7 @@ static void *kmt_fence_watch_main(void *)
         }
         for (size_t i = 0; i < maps.size(); i++) {
             uint32_t q = __atomic_load_n(&maps[i]->p->seq, __ATOMIC_SEQ_CST);
-            if (q != seen[i]) {
+            if ((q & ~1u) != (seen[i] & ~1u)) {
                 seen[i] = q;
                 kmt_fence_map_wake_single(maps[i].get());
                 notify = true;
@@ -3392,20 +3374,29 @@ static void *kmt_fence_watch_main(void *)
         {
             tt::ScopedLock l(st->sync_lock);
             __atomic_store_n(&st->fence_watch_idle, true, __ATOMIC_SEQ_CST);
-            idle = st->sync_waiters == 0 && st->async_waiters.empty() &&
+            idle = __atomic_load_n(&st->sync_waiters, __ATOMIC_SEQ_CST) == 0 && st->async_waiters.empty() &&
                    __atomic_load_n(&st->single_shm_waiters, __ATOMIC_SEQ_CST) == 0;
             if (!idle) __atomic_store_n(&st->fence_watch_idle, false, __ATOMIC_RELEASE);
         }
-        if (idle) {   /* nobody here waits: no wake per signal (sleepers stays 0) until a waiter kicks fence_ctl */
+        if (idle) {   /* nobody here waits: no wake per signal until a waiter kicks fence_ctl */
             kmt_futex_wait_rel(&st->fence_ctl, ctl_seen, nullptr);
             if (__atomic_load_n(&st->fence_ctl, __ATOMIC_SEQ_CST) != ctl_seen) rebuild = true;
             continue;
         }
-        for (auto &m : maps) __atomic_add_fetch(&m->p->sleepers, 1u, __ATOMIC_SEQ_CST);
         bool quiet = __atomic_load_n(&st->fence_ctl, __ATOMIC_SEQ_CST) == ctl_seen;
-        for (size_t i = 0; quiet && i < maps.size(); i++)
-            quiet = __atomic_load_n(&maps[i]->p->seq, __ATOMIC_SEQ_CST) == seen[i];
-        if (quiet) {
+        for (size_t i = 0; quiet && i < maps.size(); i++) {
+            uint32_t s = __atomic_load_n(&maps[i]->p->seq, __ATOMIC_SEQ_CST);
+            if ((s & ~1u) != (seen[i] & ~1u)) { quiet = false; break; }
+            if (!(s & 1u)) {
+                if (!__atomic_compare_exchange_n(&maps[i]->p->seq, &s, s | 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+                    if ((s & ~1u) != (seen[i] & ~1u)) { quiet = false; break; }
+                } else {
+                    s |= 1u;
+                }
+            }
+            seen[i] = s;
+        }
+        if (quiet && __atomic_load_n(&st->fence_ctl, __ATOMIC_SEQ_CST) == ctl_seen) {
             bool waited = false;
             if (have_waitv && maps.size() < KMT_FUTEX_WAITV_MAX) {
                 w.resize(maps.size() + 1);
@@ -3421,7 +3412,6 @@ static void *kmt_fence_watch_main(void *)
                 kmt_futex_wait_rel(&st->fence_ctl, ctl_seen, &ts);
             }
         }
-        for (auto &m : maps) __atomic_sub_fetch(&m->p->sleepers, 1u, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&st->fence_ctl, __ATOMIC_SEQ_CST) != ctl_seen) rebuild = true;
     }
     return nullptr;
@@ -3625,7 +3615,7 @@ static NTSTATUS kmt_destroy_sync_handle(UINT hSyncObject)
         dead_alive = std::move(it->second.alive);
         if (dead_alive) __atomic_store_n(dead_alive.get(), false, __ATOMIC_SEQ_CST);
         gh = dropped ? dropped->global_handle : 0;
-        if (dropped && __atomic_load_n(dropped->single_waiters_ptr(), __ATOMIC_SEQ_CST) > 0)
+        if (dropped && (__atomic_load_n(dropped->wake_seq_ptr(), __ATOMIC_SEQ_CST) & 1u))
             wake_obj = dropped;
         st->syncs.erase(it);
     }
@@ -3785,25 +3775,26 @@ static NTSTATUS kmt_open_nt_handle_from_name(void *p, bool want_sync)
     if (NTSTATUS err = kmt_parse_oa(d.pObjAttrib, true, &oa, &canon, &has_name)) return err;
     if (!has_name) return KMT_STATUS_OBJECT_NAME_INVALID;
 
-    tt_object *o = kmt_lookup_named_bundle_ci(canon);
+    bool counted = false;
+    tt_object *o = kmt_lookup_named_bundle_ci(canon, true, &counted);
     if (!o) return KMT_STATUS_OBJECT_NAME_NOT_FOUND;
     if (o->type != TT_OBJ_CUSTOM || o->u.custom.kind != KMT_NT_KIND || !o->u.custom.data) {
-        tt_object_release(o);
+        kmt_named_drop(o, counted);
         return KMT_STATUS_OBJECT_TYPE_MISMATCH;
     }
     kmt_nt_bundle *b = (kmt_nt_bundle *)o->u.custom.data;
     if (want_sync ? !b->sync : (!b->resource && !b->mutex)) {
-        tt_object_release(o);
+        kmt_named_drop(o, counted);
         return KMT_STATUS_OBJECT_TYPE_MISMATCH;
     }
     if (!d.dwDesiredAccess) {
-        tt_object_release(o);
+        kmt_named_drop(o, counted);
         return KMT_STATUS_ACCESS_DENIED;
     }
     DWORD mapped = map_kmt_nt_access(d.dwDesiredAccess);
     DWORD req = mapped & ~0x00800000u;
     if (!req && !(d.dwDesiredAccess & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) {
-        tt_object_release(o);
+        kmt_named_drop(o, counted);
         return KMT_STATUS_ACCESS_DENIED;
     }
     DWORD check_mask = (d.dwDesiredAccess & 0x02000000u)
@@ -3811,17 +3802,16 @@ static NTSTATUS kmt_open_nt_handle_from_name(void *p, bool want_sync)
         : (req | (d.dwDesiredAccess & 0x0DE00000u) | (d.dwDesiredAccess & ~0x001F0003u & 0x00FFFFFFu));
     DWORD granted_sd = 0;
     if (DWORD se = tt_object_access_check(o, check_mask, false, &granted_sd)) {
-        tt_object_release(o);
+        kmt_named_drop(o, counted);
         return se == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ ? (NTSTATUS)0xC0000061 : KMT_STATUS_ACCESS_DENIED;
     }
     if ((d.dwDesiredAccess & 0x02000000u) && granted_sd) mapped = granted_sd | 0x00800000u;
     else if (d.dwDesiredAccess & 0x01000000u) mapped |= 0x01000000u;
-    HANDLE h = tt_handle_alloc_access(o, mapped);
+    HANDLE h = tt_handle_alloc_counted(o, mapped, (oa.Attributes & 2 /* OBJ_INHERIT */) != 0, counted);
     if (!h) {
         tt_object_release(o);
         return KMT_STATUS_NO_MEMORY;
     }
-    if (oa.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
     d.hNtHandle = h;
     memcpy(p, &d, sizeof d);
     return KMT_STATUS_SUCCESS;
@@ -4035,32 +4025,44 @@ static WINAPI NTSTATUS tt_D3DKMTWaitForSynchronizationObjectFromCpu(void *p)
         uint64_t target = targets[0];
         bool *da = dev_alive.get();
         bool *sa = alives[0].get();
-        struct ShmWaiterGuard {
-            kmt_state *st;
-            bool active;
-            ~ShmWaiterGuard() { if (active) __atomic_sub_fetch(&st->single_shm_waiters, 1u, __ATOMIC_SEQ_CST); }
-        } shm_guard{ st, o->shm != nullptr };
-        if (shm_guard.active) {
-            __atomic_add_fetch(&st->single_shm_waiters, 1u, __ATOMIC_SEQ_CST);
-            if (__atomic_load_n(&st->fence_watch_idle, __ATOMIC_SEQ_CST)) {
-                tt::ScopedLock l(st->sync_lock);
-                kmt_fence_watch_need_locked(st, objs, 1);
+        struct ShmWaiterGuard : tt_unwind_entry {
+            uint32_t *cnt;
+            static void drop(void *p) { if (p) __atomic_sub_fetch((uint32_t *)p, 1u, __ATOMIC_SEQ_CST); }
+            explicit ShmWaiterGuard(uint32_t *c) : tt_unwind_entry(nullptr, drop), cnt(c) {
+                if (cnt) {
+                    tt_nosuspend_enter();
+                    __atomic_add_fetch(cnt, 1u, __ATOMIC_SEQ_CST);
+                    if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) tt_unwind_locks.e[at].obj = cnt;
+                    tt_nosuspend_leave();
+                }
             }
+            ~ShmWaiterGuard() {
+                if (cnt) {
+                    tt_nosuspend_enter();
+                    if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+                    __atomic_sub_fetch(cnt, 1u, __ATOMIC_SEQ_CST);
+                    tt_nosuspend_leave();
+                }
+            }
+        } shm_guard{ o->shm ? &st->single_shm_waiters : nullptr };
+        if (o->shm && __atomic_load_n(&st->fence_watch_idle, __ATOMIC_SEQ_CST)) {
+            tt::ScopedLock l(st->sync_lock);
+            kmt_fence_watch_need_locked(st, objs, 1);
         }
         uint32_t *wseq = o->wake_seq_ptr();
-        uint32_t *swait = o->single_waiters_ptr();
         for (;;) {
             if (__atomic_load_n(o->fence(), __ATOMIC_ACQUIRE) >= target) return KMT_STATUS_SUCCESS;
             if ((da && !__atomic_load_n(da, __ATOMIC_ACQUIRE)) || (sa && !__atomic_load_n(sa, __ATOMIC_ACQUIRE)))
                 return KMT_STATUS_INVALID_HANDLE;
-            __atomic_add_fetch(swait, 1u, __ATOMIC_SEQ_CST);
             uint32_t seq = __atomic_load_n(wseq, __ATOMIC_SEQ_CST);
-            bool met = (__atomic_load_n(o->fence(), __ATOMIC_ACQUIRE) >= target);
-            bool dead = (da && !__atomic_load_n(da, __ATOMIC_ACQUIRE)) || (sa && !__atomic_load_n(sa, __ATOMIC_ACQUIRE));
-            if (!met && !dead) kmt_futex_wait_priv(wseq, seq);
-            __atomic_sub_fetch(swait, 1u, __ATOMIC_SEQ_CST);
-            if (met) return KMT_STATUS_SUCCESS;
-            if (dead) return KMT_STATUS_INVALID_HANDLE;
+            if (!(seq & 1u)) {
+                if (!__atomic_compare_exchange_n(wseq, &seq, seq | 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
+                seq |= 1u;
+            }
+            if (__atomic_load_n(o->fence(), __ATOMIC_ACQUIRE) >= target) return KMT_STATUS_SUCCESS;
+            if ((da && !__atomic_load_n(da, __ATOMIC_ACQUIRE)) || (sa && !__atomic_load_n(sa, __ATOMIC_ACQUIRE)))
+                return KMT_STATUS_INVALID_HANDLE;
+            kmt_futex_wait_priv(wseq, seq);
         }
     }
 
@@ -4069,9 +4071,18 @@ static WINAPI NTSTATUS tt_D3DKMTWaitForSynchronizationObjectFromCpu(void *p)
         if (kmt_sync_condition_met(objs, targets, count, wait_any)) return KMT_STATUS_SUCCESS;
         if (is_dead()) return KMT_STATUS_INVALID_HANDLE;
         kmt_fence_watch_need_locked(st, objs, count);
-        st->sync_waiters++;
+        struct SyncWaitGuard : tt_unwind_entry {
+            uint32_t *cnt;
+            static void drop(void *p) { if (p) __atomic_sub_fetch((uint32_t *)p, 1u, __ATOMIC_SEQ_CST); }
+            explicit SyncWaitGuard(uint32_t *c) : tt_unwind_entry(c, drop), cnt(c) { __atomic_add_fetch(cnt, 1u, __ATOMIC_SEQ_CST); }
+            ~SyncWaitGuard() {
+                tt_nosuspend_enter();
+                if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+                __atomic_sub_fetch(cnt, 1u, __ATOMIC_SEQ_CST);
+                tt_nosuspend_leave();
+            }
+        } sw(&st->sync_waiters);
         pthread_cond_wait(&st->sync_cond, &st->sync_lock);
-        st->sync_waiters--;
     }
 }
 
@@ -4190,7 +4201,8 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyKeyedMutex(void *p)
                 obj->shm->abandoned = 1;
             }
             kmt_shm_bump_seq_locked(obj->shm);
-            wake = obj->shm->waiters > 0;
+            wake = obj->shm->waiters != 0;
+            obj->shm->waiters = 0;
         }
         if (wake) kmt_shm_wake_all(obj->shm);
     }
@@ -4386,7 +4398,8 @@ static NTSTATUS kmt_acquire_mutex_shm(const std::shared_ptr<kmt_mutex_obj> &obj,
                     shm->owner_local = 0;
                     shm->abandoned = 1;
                     kmt_shm_bump_seq_locked(shm);
-                    if (shm->waiters > 0) {
+                    if (shm->waiters) {
+                        shm->waiters = 0;
                         g.unlock();
                         kmt_shm_wake_all(shm);
                         g.relock();
@@ -4429,12 +4442,11 @@ static NTSTATUS kmt_acquire_mutex_shm(const std::shared_ptr<kmt_mutex_obj> &obj,
         }
 
         uint32_t seq = __atomic_load_n(&shm->wait_seq, __ATOMIC_RELAXED);
-        shm->waiters++;
+        shm->waiters = 1;
         g.unlock();
         if (use_abs) kmt_futex_wait_abs_mono(&shm->wait_seq, seq, &wait_until);
         else         kmt_futex_wait_rel(&shm->wait_seq, seq, nullptr);
         g.relock();
-        if (shm->waiters > 0) shm->waiters--;
     }
 }
 
@@ -4573,7 +4585,8 @@ static NTSTATUS kmt_release_mutex_impl(UINT hKeyedMutex, UINT64 key, UINT64 fenc
         obj->shm->owner_start = 0;
         obj->shm->owner_local = 0;
         kmt_shm_bump_seq_locked(obj->shm);
-        wake = obj->shm->waiters > 0;
+        wake = obj->shm->waiters != 0;
+        obj->shm->waiters = 0;
     }
     if (wake) kmt_shm_wake_all(obj->shm);
     return KMT_STATUS_SUCCESS;
@@ -5414,7 +5427,8 @@ static bool kmt_create_nt_bundle_handle(kmt_nt_bundle *bundle, const WCHAR *host
         NTSTATUS ins = kmt_insert_named_bundle(o, bundle, canon);
         if (ins == KMT_STATUS_OBJECT_NAME_COLLISION) {
             /* Re-exporting an already-named Vulkan object with the same name duplicates the existing named object. */
-            tt_object *ex = kmt_lookup_named_bundle_ci(canon, false);
+            bool ex_counted = false;
+            tt_object *ex = kmt_lookup_named_bundle_ci(canon, false, &ex_counted);
             if (ex && ex->type == TT_OBJ_CUSTOM && ex->u.custom.kind == KMT_NT_KIND && ex->u.custom.data) {
                 const kmt_nt_bundle *eb = (const kmt_nt_bundle *)ex->u.custom.data;
                 bool same = (bundle->resource && eb->resource && kmt_same_fd_inode(bundle->resource->opaque_fd, eb->resource->opaque_fd)) ||
@@ -5422,14 +5436,13 @@ static bool kmt_create_nt_bundle_handle(kmt_nt_bundle *bundle, const WCHAR *host
                             (bundle->fence && eb->fence && kmt_same_fd_inode(bundle->fence->fence_fd, eb->fence->fence_fd));
                 if (same) {
                     tt_object_release(o);
-                    HANDLE h = tt_handle_alloc_access(ex, map_kmt_nt_access(eff_access));
+                    HANDLE h = tt_handle_alloc_counted(ex, map_kmt_nt_access(eff_access), inherit, ex_counted);
                     if (!h) { tt_object_release(ex); return false; }
-                    if (inherit) tt_handle_set_flags(h, 1, 1);
                     *out_handle = h;
                     return true;
                 }
             }
-            if (ex) tt_object_release(ex);
+            kmt_named_drop(ex, ex_counted);
             tt_object_release(o);
             return false;
         }
@@ -5465,11 +5478,10 @@ int tt_kmt_vk_keyed_mutex_acquire(const std::shared_ptr<kmt_mutex_obj> &km, uint
         while (shm->held && shm->owner_pid == my_pid && shm->owner_start == my_start && shm->owner_local == 0) {
             if (!shm->releasing) return -2;   /* Win11: double-acquiring a Vulkan-owned keyed mutex fails with VK_ERROR_UNKNOWN */
             uint32_t seq = __atomic_load_n(&shm->wait_seq, __ATOMIC_RELAXED);
-            shm->waiters++;
+            shm->waiters = 1;
             g.unlock();
             kmt_futex_wait_rel(&shm->wait_seq, seq, nullptr);
             g.relock();
-            if (shm->waiters > 0) shm->waiters--;
         }
     }
     bool immediate = (timeout_ms == 0);
@@ -5506,7 +5518,8 @@ void tt_kmt_vk_keyed_mutex_release(const std::shared_ptr<kmt_mutex_obj> &km, uin
         km->shm->owner_local = 0;
         km->shm->releasing = 0;
         kmt_shm_bump_seq_locked(km->shm);
-        wake = km->shm->waiters > 0;
+        wake = km->shm->waiters != 0;
+        km->shm->waiters = 0;
     }
     if (wake) kmt_shm_wake_all(km->shm);
 }
@@ -5626,10 +5639,11 @@ int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
     }
     std::string canon;
     if (!kmt_canon_win32_name_guest(name, &canon)) return -1;
-    tt_object *o = kmt_lookup_named_bundle_ci(canon);
+    bool counted = false;
+    tt_object *o = kmt_lookup_named_bundle_ci(canon, true, &counted);
     if (!o) return -1;
     if (tt_object_access_check(o, 0x80000000u /* GENERIC_READ / DXGI_SHARED_RESOURCE_READ */, false, nullptr) != 0) {
-        tt_object_release(o);
+        kmt_named_drop(o, counted);
         return -1;
     }
     int fd = -1;
@@ -5639,11 +5653,14 @@ int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
             fd = kmt_dup_cloexec(b->resource->opaque_fd);
             if (fd >= 0) {
                 if (out_km) *out_km = kmt_resource_get_km(b->resource, b->mutex);
-                if (out_nt_obj && tt_object_handle_pin(o)) *out_nt_obj = o;
+                if (out_nt_obj) {
+                    if (counted) { *out_nt_obj = o; o = nullptr; }
+                    else if (tt_object_handle_pin(o)) *out_nt_obj = o;
+                }
             }
         }
     }
-    tt_object_release(o);
+    kmt_named_drop(o, counted);
     return fd;
 }
 
@@ -6232,10 +6249,11 @@ int tt_kmt_dup_vk_semaphore_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
     }
     std::string canon;
     if (!kmt_canon_win32_name_guest(name, &canon)) return -1;
-    tt_object *o = kmt_lookup_named_bundle_ci(canon);
+    bool counted = false;
+    tt_object *o = kmt_lookup_named_bundle_ci(canon, true, &counted);
     if (!o) return -1;
     if (tt_object_access_check(o, 0x80000000u /* GENERIC_READ / DXGI_SHARED_RESOURCE_READ */, false, nullptr) != 0) {
-        tt_object_release(o);
+        kmt_named_drop(o, counted);
         return -1;
     }
     int fd = -1;
@@ -6243,7 +6261,7 @@ int tt_kmt_dup_vk_semaphore_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
         kmt_nt_bundle *b = (kmt_nt_bundle *)o->u.custom.data;
         if (b->sync) fd = kmt_dup_sync_sem_fd(b->sync, out_sw_sem);
     }
-    tt_object_release(o);
+    kmt_named_drop(o, counted);
     return fd;
 }
 
@@ -6339,10 +6357,11 @@ int tt_kmt_dup_vk_fence_fd(HANDLE handle, const WCHAR *name, bool nt_handle)
     }
     std::string canon;
     if (!kmt_canon_win32_name_guest(name, &canon)) return -1;
-    tt_object *o = kmt_lookup_named_bundle_ci(canon);
+    bool counted = false;
+    tt_object *o = kmt_lookup_named_bundle_ci(canon, true, &counted);
     if (!o) return -1;
     if (tt_object_access_check(o, 0x80000000u /* GENERIC_READ / DXGI_SHARED_RESOURCE_READ */, false, nullptr) != 0) {
-        tt_object_release(o);
+        kmt_named_drop(o, counted);
         return -1;
     }
     int fd = -1;
@@ -6350,7 +6369,7 @@ int tt_kmt_dup_vk_fence_fd(HANDLE handle, const WCHAR *name, bool nt_handle)
         kmt_nt_bundle *b = (kmt_nt_bundle *)o->u.custom.data;
         if (b->fence) fd = kmt_dup_cloexec(b->fence->fence_fd);
     }
-    tt_object_release(o);
+    kmt_named_drop(o, counted);
     return fd;
 }
 
@@ -6385,7 +6404,8 @@ DWORD tt_kmt_serve_broker(uint32_t is_global, uint32_t handle, uint32_t want_kin
 
     if (!is_global) {
         if (!canon_name || !canon_name[0]) return 87 /* ERROR_INVALID_PARAMETER */;
-        tt_object *o = kmt_lookup_named_bundle_ci(canon_name, false);
+        bool counted = false;
+        tt_object *o = kmt_lookup_named_bundle_ci(canon_name, false, &counted);
         if (!o) return 2 /* ERROR_FILE_NOT_FOUND */;
         int bfd = -1;
         uint32_t bflags = 0;
@@ -6395,7 +6415,7 @@ DWORD tt_kmt_serve_broker(uint32_t is_global, uint32_t handle, uint32_t want_kin
             *out_fd = bfd;
             *out_bflags = bflags;
         }
-        tt_object_release(o);
+        kmt_named_drop(o, counted);
         return ok ? 0u : (bfd == -2 ? 4u /* ERROR_TOO_MANY_OPEN_FILES */ : 8u /* ERROR_NOT_ENOUGH_MEMORY */);
     }
 

@@ -2390,10 +2390,23 @@ bool tt_xusb_path_lookup(const char *path, uint32_t *joy)
 
 bool tt_hid_path_lookup(const char *path, int *dev, int *coll)
 {
-    int ni = find_iface(path, false);
+    /* CONF-14: GetRawInputDeviceInfo(RIDI_DEVICENAME) for mouse/keyboard uses GUID_DEVINTERFACE_MOUSE
+     * ({378de44c-...}) or GUID_DEVINTERFACE_KEYBOARD ({884b96c3-...}) while K_HID nodes are registered
+     * under GUID_DEVINTERFACE_HID ({4d1e55b2-...}). Map those two interface GUIDs onto HID for lookup. */
+    std::string mapped;
+    const char *lookup = path;
+    size_t plen = strlen(path);
+    if (plen > 39 &&
+        (!strcasecmp(path + plen - 39, "#{378de44c-56ef-11d1-bc8c-00a0c91405dd}") ||
+         !strcasecmp(path + plen - 39, "#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"))) {
+        mapped.assign(path, plen - 39);
+        mapped += "#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        lookup = mapped.c_str();
+    }
+    int ni = find_iface(lookup, false);
     if (ni < 0 || !node_copy(ni).present) {   /* maybe a name from raw input or DirectInput: they know the controllers already */
         want_xusb(&GUID_DEVINTERFACE_HID);
-        ni = find_iface(path, true);
+        ni = find_iface(lookup, true);
     }
     if (ni < 0 || node_copy(ni).kind != K_HID) return false;
     Node n = node_copy(ni);
