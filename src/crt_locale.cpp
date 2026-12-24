@@ -1026,11 +1026,11 @@ template <class C> size_t c99_span(const C *s, const C *dp, size_t dl, size_t &a
 }
 /* the UCRT's: C99 (INF, NAN, hex floats; no 'd' exponent), the host parser, which gets the number alone with '.' for the
  * locale's decimal point (bug: a copy of up to 4096 characters of whatever followed, and no digit beyond them) */
-template <class T, bool keep_errno = false, class C> T c99_strto(const C *s, std::type_identity_t<C> **end, void *loc)
+/* ends: NULL ends a program without a handler (Win11 26100, sweep241 errno.*: strtod, wcstod, atof, _wtof, _atof_l, _wtof_l) */
+template <class T, bool keep_errno = false, bool ends = keep_errno, class C> T c99_strto(const C *s, std::type_identity_t<C> **end, void *loc)
 {
     if (!s) {
-        /* a program without a handler ends here (Win11 26100, sweep241 errno.*); strtof, and _strtod_l with a locale: not recorded */
-        if (sizeof(T) == 8 && (keep_errno || !loc)) tt_crt_invalid_or_end(); else tt_crt_invalid_parameter();
+        if (ends) tt_crt_invalid_or_end(); else tt_crt_invalid_parameter();
         errno = EINVAL;
         if (end) *end = nullptr;
         return 0;
@@ -1164,16 +1164,18 @@ static CDECL int tt___STRINGTOLD(void *v, char **endptr, const char *s, int flag
 }
 
 /* the UCRT's */
-static CDECL double ucrt_strtod(const char *s, char **e) { return c99_strto<double>(s, e, nullptr); }
+static CDECL double ucrt_strtod(const char *s, char **e) { return c99_strto<double, false, true>(s, e, nullptr); }
 static CDECL double ucrt__strtod_l(const char *s, char **e, void *l) { return c99_strto<double>(s, e, l); }
 static CDECL float ucrt_strtof(const char *s, char **e) { return c99_strto<float>(s, e, nullptr); }
 static CDECL float ucrt__strtof_l(const char *s, char **e, void *l) { return c99_strto<float>(s, e, l); }
 static CDECL double ucrt_atof(const char *s) { return c99_strto<double, true>(s, nullptr, nullptr); }
 static CDECL double ucrt__atof_l(const char *s, void *l) { return c99_strto<double, true>(s, nullptr, l); }
-static CDECL double ucrt_wcstod(const WCHAR *s, WCHAR **e) { return c99_strto<double>(s, e, nullptr); }
+static CDECL double ucrt_wcstod(const WCHAR *s, WCHAR **e) { return c99_strto<double, false, true>(s, e, nullptr); }
 static CDECL double ucrt__wcstod_l(const WCHAR *s, WCHAR **e, void *l) { return c99_strto<double>(s, e, l); }
 static CDECL float ucrt_wcstof(const WCHAR *s, WCHAR **e) { return c99_strto<float>(s, e, nullptr); }
 static CDECL float ucrt__wcstof_l(const WCHAR *s, WCHAR **e, void *l) { return c99_strto<float>(s, e, l); }
+static CDECL double ucrt_strtold(const char *s, char **e) { return ucrt__strtod_l(s, e, nullptr); }
+static CDECL double ucrt_wcstold(const WCHAR *s, WCHAR **e) { return ucrt__wcstod_l(s, e, nullptr); }
 static CDECL double ucrt__wtof(const WCHAR *s) { return c99_strto<double, true>(s, nullptr, nullptr); }
 static CDECL double ucrt__wtof_l(const WCHAR *s, void *l) { return c99_strto<double, true>(s, nullptr, l); }
 TT_EXPORTS("ucrtbase", ucrt_locale,
@@ -1181,9 +1183,9 @@ TT_EXPORTS("ucrtbase", ucrt_locale,
     { "_create_locale", (void *)ucrt__create_locale }, { "_wcreate_locale", (void *)ucrt__wcreate_locale }, { "_get_current_locale", (void *)ucrt__get_current_locale })
 TT_EXPORTS("ucrtbase", ucrt_strtod,
     { "strtod", (void *)ucrt_strtod }, { "_strtod_l", (void *)ucrt__strtod_l }, { "strtof", (void *)ucrt_strtof }, { "_strtof_l", (void *)ucrt__strtof_l },
-    { "strtold", (void *)ucrt_strtod }, { "_strtold_l", (void *)ucrt__strtod_l }, { "atof", (void *)ucrt_atof }, { "_atof_l", (void *)ucrt__atof_l },
+    { "strtold", (void *)ucrt_strtold }, { "_strtold_l", (void *)ucrt__strtod_l }, { "atof", (void *)ucrt_atof }, { "_atof_l", (void *)ucrt__atof_l },
     { "wcstod", (void *)ucrt_wcstod }, { "_wcstod_l", (void *)ucrt__wcstod_l }, { "wcstof", (void *)ucrt_wcstof }, { "_wcstof_l", (void *)ucrt__wcstof_l },
-    { "wcstold", (void *)ucrt_wcstod }, { "_wcstold_l", (void *)ucrt__wcstod_l }, { "_wtof", (void *)ucrt__wtof }, { "_wtof_l", (void *)ucrt__wtof_l },
+    { "wcstold", (void *)ucrt_wcstold }, { "_wcstold_l", (void *)ucrt__wcstod_l }, { "_wtof", (void *)ucrt__wtof }, { "_wtof_l", (void *)ucrt__wtof_l },
     { "_atodbl", (void *)ucrt__atodbl }, { "_atodbl_l", (void *)ucrt__atodbl_l })
 
 /* ================================================================== LC_TIME */
