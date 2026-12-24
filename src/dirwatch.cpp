@@ -23,6 +23,7 @@
 #include "iocp_post.h"
 #include "nls.h"
 #include "util/completing.h"
+#include "util/io_closed.h"
 #include "util/apc_hold.h"
 #include "util/fnv1a.h"
 #include "frame_trace.h"
@@ -1445,7 +1446,11 @@ template <class F> static bool cancel_reqs_locked(tt_dirwatch *w, std::vector<dw
 static void cancel_if_closed_locked(tt_object *o, tt_dirwatch *w, std::vector<dw_completion> *comps)
 {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) cancel_reqs_locked(w, comps, [](const dw_req &) { return true; });
+    if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) {
+        const bool io_closed = tt_io_closed(o);
+        const bool sync_handle = !o->u.file.overlapped;
+        cancel_reqs_locked(w, comps, [&](const dw_req &r) { return !(r.sync_done && sync_handle) || io_closed; });
+    }
 }
 /* iocp.cpp: CancelIo/CancelIoEx (ov NULL: all) and the last CloseHandle. A synchronous request too (bug: never
  * reached, its thread slept until the tree changed). shortcut: Windows' CloseHandle would block until a
@@ -1528,6 +1533,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
         if (acc && !(acc & 1 /* FILE_LIST_DIRECTORY */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     }
     uint32_t done = 0; DWORD sbytes = 0; NTSTATUS sstatus = 0;
+    tt_sio_on sio_on(!ov && !o->u.file.overlapped ? o.get() : nullptr);
     std::vector<dw_completion> comps;
     tt_dirwatch *discard = nullptr;
     catch_up(o.get());
@@ -1619,6 +1625,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     if (apc && o->port) return (NTSTATUS)0xC000000D;
     bool async = o->u.file.overlapped;
     uint32_t done = 0; DWORD sbytes = 0; NTSTATUS sstatus = 0;
+    tt_sio_on sio_on(!async ? o.get() : nullptr);
     std::vector<dw_completion> comps;
     tt_dirwatch *discard = nullptr;
     catch_up(o.get());
