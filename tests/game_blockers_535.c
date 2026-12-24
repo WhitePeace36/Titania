@@ -251,7 +251,7 @@ static void test_no_host_elf_pointer_leaks(void)
     };
     for (size_t i = 0; i < sizeof kb_ok / sizeof kb_ok[0]; i++) {
         FARPROC p = GetProcAddress(kb, kb_ok[i]);
-        CHECK(p != NULL && ptr_in_module(kb, (const void *)p),
+        CHECK(p != NULL && ptr_in_module(strcmp(kb_ok[i], "FlsGetValue2") ? kb : GetModuleHandleA("ntdll.dll"), (const void *)p),   /* NTDLL.RtlFlsGetValue2, recorded */
               "kernelbase!%s=%p not in image", kb_ok[i], (void *)p);
     }
 
@@ -274,8 +274,8 @@ static void test_no_host_elf_pointer_leaks(void)
         };
         for (size_t i = 0; i < sizeof gdi_ok / sizeof gdi_ok[0]; i++) {
             FARPROC p = GetProcAddress(gdi, gdi_ok[i]);
-            CHECK(p != NULL && ptr_in_module(gdi, (const void *)p),
-                  "gdi32!%s=%p not in image", gdi_ok[i], (void *)p);
+            CHECK(p != NULL && ptr_in_module(GetModuleHandleA("gdi32full.dll"), (const void *)p),   /* forwarders, recorded on Windows 26100 */
+                  "gdi32!%s=%p not in gdi32full", gdi_ok[i], (void *)p);
         }
     }
 }
