@@ -405,6 +405,7 @@ for f in fh3 fh4 fh4sep; do
     run "cxxeh64 $f copythrow (EHR-9: a copy constructor that throws while the catch variable is made terminates)" "CXXEH64 TERMINATE 2" rc=3 env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe copythrow
     run "cxxeh64 $f left (FIS-3: a catch block left by a structured exception or a longjmp destroys its object then, not on dead stack)" "CXXEH64 LEFT OK" env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe left
     run "cxxeh64 $f jumps (FIR-1, FIR-6, FIS-1, FIS-2: destructors and copy constructors left without a return, or that switch the stack)" "CXXEH64 JUMPS OK" env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe jumps
+    run "cxxeh64 $f ends (EMR-2, EMR-3, EMR-8: any exception out of the copy constructor of a catch variable, and a jump inside a catch block with clang's tables, end the process)" "CXXEH64 ENDS OK" env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe ends
     run "cxxeh64 $f stacks (EHR-3, FSB-1: catch blocks on fibers and on stacks switched by hand keep their objects; each fiber its own translator and current exception)" "CXXEH64 STACKS OK" env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe stacks
 done
 # msvceh64 and msvcp (MSVC-ABI C++) run on Microsoft's vcruntime140/msvcp140: tests/vcredist_native.sh (Titania has no builtin)

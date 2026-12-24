@@ -1296,7 +1296,7 @@ static inline uintptr_t *dstack_push(CONTEXT *c)   /* for tt_eh_call */
 /* fn(a, b, c, d); *low: the stack pointer of the call */
 extern "C" WINAPI void *tt_eh_call(void *a, void *b, void *c, void *d, void *fn, uintptr_t *low);
 extern "C" const char tt_eh_call_ret[], tt_cxx_call_funclet_ret[];
-extern "C" void tt_cxx_left_call(ULONG64 sp);   /* cxx_eh64.cpp */
+extern "C" void tt_cxx_left_call(ULONG64 sp, DWORD code);   /* cxx_eh64.cpp */
 extern "C" WINAPI LONG tt_veh_enter(const void *a, const void *b, uintptr_t c, const void *fn);
 /* (the arguments wait in their home space) */
 #define TT_PE_LOOK "movq %rcx, 8(%rsp)\n    movq %rdx, 16(%rsp)\n    movq %r8, 24(%rsp)\n    movq %r9, 32(%rsp)\n" \
@@ -3066,7 +3066,7 @@ static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CON
         same = false;
         if (tt_debug > 1 && shown) tt_log("  p1 pc=%#llx ok=%d frame=%#llx handler=%p\n", (unsigned long long)ctx.Rip, ok_, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
         if (!ok_) {
-            if (ctx.Rip == (DWORD64)tt_cxx_call_funclet_ret && rec->ExceptionCode == 0xE06D7363u) tt_cxx_left_call(ctx.Rsp);
+            if (ctx.Rip == (DWORD64)tt_cxx_call_funclet_ret) tt_cxx_left_call(ctx.Rsp, rec->ExceptionCode);
             level = dstack_live(level, ctx.Rsp);
             if (!dstack_next(level, &ctx, false)) {
                 tt_host_walk_note note;

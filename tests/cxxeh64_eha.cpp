@@ -126,12 +126,12 @@ NOINLINE void told_scribble(int n = 30) { volatile char b[0x700]; for (int i = 0
 static void inner_catches()
 {
     const bool x64 = sizeof(void *) == 8, fh3 = x64 && strstr(GetCommandLineA(), "b-fh3");
-    /* order false: where Titania still destroys the object of a catch block later than Microsoft's runtime (EMR-4; x86: earlier) */
-    /* FH3: a longjmp out of a catch block passes over what the block made (d): Microsoft's vcruntime140, run on Titania, gives the same with
-     * these tables, its FH4 does not (not recorded on Windows yet) */
+    /* order false: where Titania still destroys the object of a catch block later than Microsoft's runtime (EMR-4) */
+    /* recorded: run27 raise_ and longjmp_out_of_an_inner_catch_block. x86: the objects before what the blocks made. FH3: a longjmp out of a
+     * catch block passes over what the block made (d), with FH4 it does not */
     const struct { void (*run)(void (*)()), (*f)(); const char *want; bool order; } cases[] = {
         { told_catch, in_new, "cd2b1a(3)3", false }, { told_catch, in_between, "cd2bk3o1", false }, { told_catch, in_again, "db1(2)2", false },
-        { told_catch, in_around, "d2b1ak3", false }, { told_except, in_raise, "cd2b1", x64 }, { told_setjmp, in_jump, fh3 ? "c2b1" : "cd2b1", x64 } };
+        { told_catch, in_around, "d2b1ak3", false }, { told_except, in_raise, x64 ? "cd2b1" : "c21db", true }, { told_setjmp, in_jump, !x64 ? "c21db" : fh3 ? "c2b1" : "cd2b1", true } };
     for (auto &c : cases) {
         told_n = told_live = told_dead = told_rounds = 0; told[0] = 0;
         c.run(c.f);
@@ -152,8 +152,9 @@ extern "C" int eha_left(void)
     return fails;
 }
 
-/* A structured exception that leaves the copy constructor of a catch variable or a destructor during unwinding, whoever takes it:
- * later C++ exceptions are caught as usual (FIR-1; tests/cxxeh64.cpp jumps) */
+/* A structured exception that leaves a destructor during unwinding, whoever takes it: later C++ exceptions are caught as usual (FIR-1;
+ * tests/cxxeh64.cpp jumps). One that leaves the copy constructor of a catch variable is taken by nobody: the process ends (recorded: run27
+ * copy_raises_E0001239 and copy_faults; EMR-2; tests/cxxeh64.cpp ends) */
 struct CopyRaises { CopyRaises() {} CopyRaises(const CopyRaises &) { RaiseException(0xE0001239, 0, 0, nullptr); } };
 NOINLINE void copy_thrower() { throw CopyRaises(); }
 NOINLINE void copy_same() { try { try { copy_thrower(); } catch (CopyRaises c) { col_caught++; } } catch (...) { col_mid++; throw 5; } }
@@ -164,14 +165,31 @@ NOINLINE void copy_between() { __try { copy_thrower(); } __except (GetExceptionC
 NOINLINE void copy_below() { try { copy_between(); } catch (CopyRaises c) { col_caught++; } }
 extern "C" int eha_jumps(void)
 {
-    for (int which = 0; which < 3; which++) {
-        int v = 0;
-        col_b = col_mid = col_caught = 0;
-        try { if (which == 0) copy_same(); else if (which == 1) dtor_same(); else copy_below(); } catch (int i) { v = i; }
-        CHECK(v == (which == 0 ? 5 : which == 1 ? 6 : 42) && col_mid == 1 && col_caught == 0 && col_b == (which == 1));
-        v = 0;
-        try { thrower(1); } catch (int i) { v = i; }
-        CHECK(v == 42);
-    }
+    int v = 0;
+    col_b = col_mid = col_caught = 0;
+    try { dtor_same(); } catch (int i) { v = i; }
+    CHECK(v == 6 && col_mid == 1 && col_caught == 0 && col_b == 1);
+    v = 0;
+    try { thrower(1); } catch (int i) { v = i; }
+    CHECK(v == 42);
     return fails;
+}
+struct CopyFaults { CopyFaults() {} CopyFaults(const CopyFaults &) { fault(); } };
+NOINLINE void throw_faults() { throw CopyFaults(); }
+NOINLINE void copy_alone() { try { copy_thrower(); } catch (CopyRaises c) { col_caught++; } }
+NOINLINE void copy_faults() { try { throw_faults(); } catch (CopyFaults c) { col_caught++; } }
+NOINLINE void except_around(void (*f)()) { __try { f(); } __except (1) { col_mid++; } }
+NOINLINE void catch_around(void (*f)()) { try { f(); } catch (...) { col_mid++; } }
+extern "C" void eha_ends(int which)
+{
+    switch (which) {
+    case 0: try { copy_same(); } catch (int) { col_mid++; } break;
+    case 1: copy_below(); break;
+    case 2: copy_alone(); break;
+    case 3: except_around(copy_alone); break;
+    case 4: catch_around(copy_alone); break;
+    case 5: except_around(copy_faults); break;
+    default: catch_around(copy_faults);
+    }
+    printf("FAIL eha ends: taken outside %d, block %d\n", col_mid, col_caught);
 }

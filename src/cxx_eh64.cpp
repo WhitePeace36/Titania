@@ -84,9 +84,11 @@ bool rva_ok(ULONG64 base, size_t mod_sz, uint64_t off, size_t len)
     return true;
 }
 
-/* fn(a, b, c). Funclets: b = establisher frame (as Windows calls them). guarded: a C++ exception that leaves the call terminates. That is noted
+/* fn(a, b, c). Funclets: b = establisher frame (as Windows calls them). guarded: an exception that leaves the call terminates (ENDS_CXX: a C++ one,
+ * ENDS_ANY: a structured one, too). That is noted
  * in the call's own stack frame, which the search for a handler passes (tt_cxx_left_call), so nothing is left behind however the call
  * ends (bugs, FIR-1, FIR-6, FIS-1, FIS-2: a list of the thread kept entries of calls left by a longjmp, an outer __except, another stack) */
+enum : ULONG64 { ENDS_NONE, ENDS_CXX, ENDS_ANY };
 extern "C" WINAPI void *tt_cxx_call_funclet(void *a, ULONG64 b, void *c, void *fn, uintptr_t *low, ULONG64 guarded);
 extern "C" WINAPI void tt_pe_look(void);   /* seh.cpp */
 /* seh.cpp dstack_low: where this handler's calls into the program start, and who called it */
@@ -119,15 +121,16 @@ void __attribute__((noreturn)) terminate_now()
     if (t) t();
     abort();
 }
-/* the search for a C++ exception's handler left a call of tt_cxx_call_funclet (seh.cpp; sp: its frame): a destructor that runs
+/* the search for a handler left a call of tt_cxx_call_funclet (seh.cpp; sp: its frame): a destructor that runs
  * while an exception unwinds, or the copy constructor of a catch variable (as vcruntime's __FrameUnwindFilter and its guard around
- * the copy; bugs: the next catch or __except further out got the exception) */
-extern "C" void tt_cxx_left_call(ULONG64 sp)
+ * the copy, which takes any exception: recorded, run27 copy_raises_E0001239 and copy_faults; bugs: the next catch or __except further
+ * out got the exception; EMR-2) */
+extern "C" void tt_cxx_left_call(ULONG64 sp, DWORD code)
 {
     ULONG64 *guarded = (ULONG64 *)(sp + 0x20);
-    if (!*guarded) return;
+    if (*guarded != ENDS_ANY && (!*guarded || code != CXX_EXCEPTION)) return;
     *guarded = 0;   /* once: what the terminate handler throws goes on */
-    tt_log("C++ exception thrown by a destructor during unwinding or by a catch variable's copy constructor: terminate\n");
+    tt_log("exception thrown by a destructor during unwinding or by a catch variable's copy constructor: terminate\n");
     terminate_now();
 }
 
@@ -267,13 +270,17 @@ void retire_dead(ULONG64 at, ULONG_PTR obj)
         } else if (mine) e.rethrown = false;
     }
 }
+__thread ULONG64 jumped_into;   /* the frame of the last longjmp into a catch block that took the block's exception away (catches_left) */
 /* the catch block of the try block in the frame at completed: it and the entries above it on this stack (inner catches left by
  * exceptions) are done. Not found by its place: a stack switched to by hand may have entered or ended catches since */
 void catch_done(ULONG64 at)
 {
     int mine = cdepth - 1;
     while (mine >= 0 && cstack[mine].at != at) mine--;
-    if (mine < 0) return;
+    if (mine < 0) {
+        if (at <= jumped_into && tt_same_stack(at, jumped_into)) terminate_now();   /* as Windows' CallCatchBlock, whose record is gone, too (EMR-8) */
+        return;
+    }
     for (int i = cdepth - 1; i > mine; i--) if (cstack[i].at == ~0ull || tt_same_stack(at, cstack[i].at)) drop_entry(i);
     drop_entry(mine);
 }
@@ -325,7 +332,7 @@ const cxx_type_info *find_caught_type(const cxx_exception_type *exc, ULONG64 exc
     }
     return nullptr;
 }
-/* guarded: for a catch variable (not for a filter that asks): a copy constructor that throws terminates (recorded: RUN24 GQ 5; bug, EHR-9) */
+/* guarded: for a catch variable (not for a filter that asks): any exception out of the copy constructor terminates (recorded: RUN24 GQ 5; bug, EHR-9) */
 void copy_exception(void *obj, void **dest, UINT catch_flags, const cxx_type_info *t, ULONG64 exc_base, bool guarded = true)
 {
     if (catch_flags & TYPE_FLAG_REFERENCE) { *dest = this_pointer(&t->offsets, obj); return; }
@@ -337,7 +344,7 @@ void copy_exception(void *obj, void **dest, UINT catch_flags, const cxx_type_inf
     void *src = this_pointer(&t->offsets, obj);
     if (!t->copy_ctor) { memmove(dest, src, t->size); return; }
     uintptr_t none;
-    tt_cxx_call_funclet(dest, (ULONG64)src, (void *)1 /* virtual bases, too */, (void *)(exc_base + t->copy_ctor), guarded ? tt_eh_low() : &none, guarded);
+    tt_cxx_call_funclet(dest, (ULONG64)src, (void *)1 /* virtual bases, too */, (void *)(exc_base + t->copy_ctor), guarded ? tt_eh_low() : &none, guarded ? ENDS_ANY : ENDS_NONE);
 }
 
 typedef void (WINAPI *unwind_ex_t)(void *, void *, EXCEPTION_RECORD *, void *, CONTEXT *, void *);
@@ -391,13 +398,15 @@ bool is_consolidate(const EXCEPTION_RECORD *rec, int kind)
 /* An unwind that is no catch of this runtime (__except, longjmp, another runtime's catch) leaves the catch blocks of frame and of deeper
  * ones: their objects are destroyed now, while their memory is there, as the
  * __finally of Windows' CallCatchBlock does and src/msvcrt_eh32.cpp (bug, FIS-3: at the next catch, on dead stack).
- * A longjmp inside a catch block names the frame of its function: that catch block goes on */
+ * A longjmp to a setjmp inside a catch block: which frame the setjmp named decides, as on Windows (recorded: run27
+ * longjmp_to_a_setjmp_in_the_catch_block). cl's names the catch block's own: the unwind ends below at. clang's names the function's, and
+ * the unwind passes the call of the block: the object dies, the block runs on and the process ends with it (bug, EMR-8: both went on) */
 void catches_left(const EXCEPTION_RECORD *rec, ULONG64 frame, const DISPATCHER_CONTEXT *dc)
 {
     if (is_consolidate(rec, CB_FH3) || is_consolidate(rec, CB_FH4)) return;
     RUNTIME_FUNCTION f;
     if (rec->ExceptionCode == STATUS_LONGJUMP && (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) && peek_val(dc->FunctionEntry, &f) &&
-        dc->TargetIp - dc->ImageBase - f.BeginAddress >= f.EndAddress - f.BeginAddress) frame--;
+        dc->TargetIp - dc->ImageBase - f.BeginAddress >= f.EndAddress - f.BeginAddress) jumped_into = frame;
     for (int i = cdepth - 1; i >= 0; i--) if (cstack[i].at <= frame && tt_same_stack(frame, cstack[i].at)) drop_entry(i);
 }
 /* a rethrow ("throw;") raised by other code: the current exception */
@@ -445,7 +454,7 @@ void local_unwind3(ULONG64 frame, DISPATCHER_CONTEXT *dc, const cxx_function_des
         if (ui.handler) {
             if (!rva_ok(dc->ImageBase, mod_sz, ui.handler, 1)) terminate_now();
             void *fn = rva<void>(dc->ImageBase, ui.handler);
-            tt_cxx_call_funclet(fn, frame, nullptr, fn, tt_eh_low(), true);
+            tt_cxx_call_funclet(fn, frame, nullptr, fn, tt_eh_low(), ENDS_CXX);
         }
         level = prev;
     }
@@ -747,7 +756,7 @@ void local_unwind4(ULONG64 frame, DISPATCHER_CONTEXT *dc, const descr4 *d, int l
             obj = deref;
         }
         if (__builtin_expect(tt_pe_new, 0)) tt_pe_look();
-        tt_cxx_call_funclet(obj, frame, nullptr, (void *)(dc->ImageBase + u.handler), tt_eh_low(), true);
+        tt_cxx_call_funclet(obj, frame, nullptr, (void *)(dc->ImageBase + u.handler), tt_eh_low(), ENDS_CXX);
     }
 }
 void find_catch4(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_CONTEXT *dc, const descr4 *d,
