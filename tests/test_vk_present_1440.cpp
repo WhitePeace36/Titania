@@ -275,6 +275,7 @@ static int test_v32_7(void)
     DFN(vkCreateCommandPool);
     DFN(vkDestroyCommandPool);
     DFN(vkAllocateCommandBuffers);
+    DFN(vkFreeCommandBuffers);
     DFN(vkBeginCommandBuffer);
     DFN(vkEndCommandBuffer);
     DFN(vkResetCommandBuffer);
@@ -300,7 +301,7 @@ static int test_v32_7(void)
     CHECK(vr == VK_SUCCESS);
     if (vr == VK_SUCCESS) CHECK(vkEndCommandBuffer(primary) == VK_SUCCESS);
 
-    /* V32-7 B: primary command buffer with readable pInheritanceInfo whose pNext is unmapped garbage */
+    /* V32-7 B: primary command buffer with readable-garbage pInheritanceInfo (including PAGE_GUARD to prove unread) */
     VkCommandBufferInheritanceInfo bad_inh = {};
     bad_inh.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
     bad_inh.pNext = (const void *)(uintptr_t)0xDEADCAFEu;
@@ -309,6 +310,23 @@ static int test_v32_7(void)
     printf("primary garbage pInheritanceInfo->pNext: %d\n", (int)vr);
     CHECK(vr == VK_SUCCESS);
     if (vr == VK_SUCCESS) CHECK(vkEndCommandBuffer(primary) == VK_SUCCESS);
+
+    void *guard_pg = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(guard_pg != NULL);
+    if (guard_pg) {
+        memset(guard_pg, 0xA5, 4096);
+        DWORD oldp = 0;
+        CHECK(VirtualProtect(guard_pg, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+        bi.pInheritanceInfo = (const VkCommandBufferInheritanceInfo *)guard_pg;
+        vr = vkBeginCommandBuffer(primary, &bi);
+        MEMORY_BASIC_INFORMATION mbi = {};
+        CHECK(VirtualQuery(guard_pg, &mbi, sizeof mbi) == sizeof mbi);
+        printf("primary PAGE_GUARD pInheritanceInfo: %d protect=%#lx\n", (int)vr, (unsigned long)mbi.Protect);
+        CHECK(vr == VK_SUCCESS);
+        CHECK((mbi.Protect & PAGE_GUARD) != 0);   /* proves primary pInheritanceInfo was not read */
+        if (vr == VK_SUCCESS) CHECK(vkEndCommandBuffer(primary) == VK_SUCCESS);
+        VirtualFree(guard_pg, 0, MEM_RELEASE);
+    }
 
     /* V32-7 C: secondary command buffer with valid pInheritanceInfo */
     VkCommandBufferInheritanceInfo good_inh = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, NULL, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, VK_FALSE, 0, 0 };
@@ -319,16 +337,87 @@ static int test_v32_7(void)
     if (vr == VK_SUCCESS) CHECK(vkEndCommandBuffer(secondary) == VK_SUCCESS);
 
 #ifndef _WIN64
-    /* V32-7 D (i386): unreadable pBeginInfo itself MUST still fail with VK_ERROR_OUT_OF_HOST_MEMORY */
+    /* V32-7 D (i386): secondary CB with bad pInheritanceInfo or bad pInheritanceInfo->pNext MUST fail OOM (never pass NULL) */
+    bi.pInheritanceInfo = (const VkCommandBufferInheritanceInfo *)(uintptr_t)0xDEADBEEFu;
+    vr = vkBeginCommandBuffer(secondary, &bi);
+    printf("i386 secondary bad pInheritanceInfo: %d\n", (int)vr);
+    CHECK(vr == VK_ERROR_OUT_OF_HOST_MEMORY);
+    bi.pInheritanceInfo = &bad_inh;
+    vr = vkBeginCommandBuffer(secondary, &bi);
+    printf("i386 secondary bad pInheritanceInfo->pNext: %d\n", (int)vr);
+    CHECK(vr == VK_ERROR_OUT_OF_HOST_MEMORY);
+
+    /* V32-7 E (i386): CB free + reuse ABA (freed secondary handle reused as primary must ignore bad pInheritanceInfo) */
+    vkFreeCommandBuffers(dev, pool, 1, &secondary);
+    secondary = VK_NULL_HANDLE;
+    VkCommandBuffer reused[8] = {};
+    cbai.commandPool = pool;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 8;
+    CHECK(vkAllocateCommandBuffers(dev, &cbai, reused) == VK_SUCCESS);
+    bi.pInheritanceInfo = (const VkCommandBufferInheritanceInfo *)(uintptr_t)0xDEADBEEFu;
+    for (int i = 0; i < 8; i++) {
+        CHECK(vkBeginCommandBuffer(reused[i], &bi) == VK_SUCCESS);
+        CHECK(vkEndCommandBuffer(reused[i]) == VK_SUCCESS);
+    }
+    vkFreeCommandBuffers(dev, pool, 8, reused);
+
+    /* Also test vkDestroyCommandPool forgetting secondary CBs before pool/handle reuse */
+    VkCommandPool sec_pool = VK_NULL_HANDLE;
+    CHECK(vkCreateCommandPool(dev, &cpci, NULL, &sec_pool) == VK_SUCCESS);
+    VkCommandBuffer sec2 = VK_NULL_HANDLE;
+    cbai.commandPool = sec_pool; cbai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY; cbai.commandBufferCount = 1;
+    CHECK(vkAllocateCommandBuffers(dev, &cbai, &sec2) == VK_SUCCESS);
+    CHECK(vkBeginCommandBuffer(sec2, &bi) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    vkDestroyCommandPool(dev, sec_pool, NULL);
+    VkCommandPool pri_pool = VK_NULL_HANDLE;
+    CHECK(vkCreateCommandPool(dev, &cpci, NULL, &pri_pool) == VK_SUCCESS);
+    VkCommandBuffer pri2[4] = {};
+    cbai.commandPool = pri_pool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 4;
+    CHECK(vkAllocateCommandBuffers(dev, &cbai, pri2) == VK_SUCCESS);
+    for (int i = 0; i < 4; i++) {
+        CHECK(vkBeginCommandBuffer(pri2[i], &bi) == VK_SUCCESS);
+        CHECK(vkEndCommandBuffer(pri2[i]) == VK_SUCCESS);
+    }
+    vkDestroyCommandPool(dev, pri_pool, NULL);
+
+    /* V32-7 F (i386): unreadable pBeginInfo itself MUST still fail with VK_ERROR_OUT_OF_HOST_MEMORY */
     vr = vkBeginCommandBuffer(primary, (const VkCommandBufferBeginInfo *)(uintptr_t)0xDEADBEEFu);
     printf("i386 bad pBeginInfo: %d\n", (int)vr);
     CHECK(vr == VK_ERROR_OUT_OF_HOST_MEMORY);
 
-    /* 6d (i386): unreadable pCreateInfo on vkCreateFence MUST still fail with VK_ERROR_OUT_OF_HOST_MEMORY */
+    /* 6d (i386): unreadable pCreateInfo and page-straddling unmapped VkFenceCreateInfo MUST fail OOM (never SIGSEGV) */
     VkFence bad_f = VK_NULL_HANDLE;
     vr = vkCreateFence(dev, (const VkFenceCreateInfo *)(uintptr_t)0xDEADBEEFu, NULL, &bad_f);
     printf("i386 bad fence pCreateInfo: %d\n", (int)vr);
     CHECK(vr == VK_ERROR_OUT_OF_HOST_MEMORY);
+
+    char *two = (char *)VirtualAlloc(NULL, 8192, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(two != NULL);
+    if (two) {
+        /* Straddle end: sType (+0) and pNext=NULL (+4) mapped in page 0, flags (+8) unmapped in page 1 */
+        CHECK(VirtualAlloc(two, 4096, MEM_COMMIT, PAGE_READWRITE) == two);
+        VkFenceCreateInfo *end_ci = (VkFenceCreateInfo *)(two + 4096 - 8);
+        end_ci->sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        end_ci->pNext = NULL;
+        vr = vkCreateFence(dev, end_ci, NULL, &bad_f);
+        printf("i386 fence straddle-end: %d\n", (int)vr);
+        CHECK(vr == VK_ERROR_OUT_OF_HOST_MEMORY);
+        VirtualFree(two, 0, MEM_RELEASE);
+    }
+    two = (char *)VirtualAlloc(NULL, 8192, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(two != NULL);
+    if (two) {
+        /* Straddle start: sType (+0) unmapped in page 0, pNext=NULL (+4) and flags (+8) mapped in page 1 */
+        CHECK(VirtualAlloc(two + 4096, 4096, MEM_COMMIT, PAGE_READWRITE) == two + 4096);
+        VkFenceCreateInfo *start_ci = (VkFenceCreateInfo *)(two + 4096 - 4);
+        *(void **)(two + 4096) = NULL;
+        *(VkFenceCreateFlags *)(two + 4096 + 4) = 0;
+        vr = vkCreateFence(dev, start_ci, NULL, &bad_f);
+        printf("i386 fence straddle-start: %d\n", (int)vr);
+        CHECK(vr == VK_ERROR_OUT_OF_HOST_MEMORY);
+        VirtualFree(two, 0, MEM_RELEASE);
+    }
 #endif
 
     /* 6d: vkCreateFence fast path (pNext == NULL) + slow path (pNext != NULL) */

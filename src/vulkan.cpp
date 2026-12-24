@@ -7060,6 +7060,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroyDevice(VkDevice dev, const VkAlloc
 #ifndef __x86_64__
     vk32_gpl_forget_device(dev);
     vk32_deferred_forget_device(dev);
+    vk32_cb_forget_device(dev);
 #endif
     if (PFN_vkDestroyDevice fn = __atomic_load_n(&tt_real_vkDestroyDevice, __ATOMIC_ACQUIRE)) fn(dev, NULL);
 #ifndef __x86_64__

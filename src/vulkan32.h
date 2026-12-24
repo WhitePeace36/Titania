@@ -33,6 +33,11 @@ static __thread VkDevice vk32_cur_dev;
 static void vk32_gpl_record(VkDevice dev, const VkGraphicsPipelineCreateInfo *infos, uint32_t count, const VkPipeline *pipes);
 static void vk32_gpl_forget(VkDevice dev, VkPipeline p);
 static void vk32_gpl_forget_device(VkDevice dev);
+static void vk32_cb_record(VkDevice dev, const VkCommandBufferAllocateInfo *ai, const VkCommandBuffer *cbs);
+static void vk32_cb_forget(uint32_t count, const VkCommandBuffer *cbs);
+static void vk32_cb_forget_pool(VkDevice dev, VkCommandPool pool);
+static void vk32_cb_forget_device(VkDevice dev);
+static bool vk32_cb_is_secondary(VkCommandBuffer cb);
 #endif
 
 #if defined(VK32_IMPLEMENTATION) && !defined(__x86_64__)
@@ -374,6 +379,88 @@ static void vk32_gpl_forget_device(VkDevice dev)
     }
     __atomic_store_n(&vk32_gpl_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&vk32_gpl_lock);
+}
+
+/* Track secondary VkCommandBuffers so vkBeginCommandBuffer only converts pInheritanceInfo for
+ * secondary buffers (Vulkan spec: pInheritanceInfo is ignored for primary buffers and may hold
+ * uninitialized stack data; V32-7). Zero-lock fast path when no secondary buffers exist. */
+static pthread_mutex_t vk32_sec_cb_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t vk32_sec_cb_count;
+struct vk32_sec_cb_val { VkDevice dev; VkCommandPool pool; };
+static std::unordered_map<VkCommandBuffer, vk32_sec_cb_val> *vk32_sec_cb_map(void)
+{
+    static auto *m = new std::unordered_map<VkCommandBuffer, vk32_sec_cb_val>();
+    return m;
+}
+static void vk32_cb_record(VkDevice dev, const VkCommandBufferAllocateInfo *ai, const VkCommandBuffer *cbs)
+{
+    if (!ai || !cbs || ai->level != VK_COMMAND_BUFFER_LEVEL_SECONDARY || !ai->commandBufferCount) return;
+    NTSTATUS pst = 0;
+    for (uint32_t off = 0; off < ai->commandBufferCount; off += 64u) {
+        VkCommandBuffer buf[64];
+        uint32_t lim = ai->commandBufferCount - off < 64u ? ai->commandBufferCount - off : 64u, got = 0;
+        bool bad = false;
+        for (uint32_t i = 0; i < lim; i++) {
+            VkCommandBuffer cb = VK_NULL_HANDLE;
+            if (!tt_probe_read_val(&cbs[off + i], &cb, &pst)) { bad = true; break; }
+            if (cb != VK_NULL_HANDLE) buf[got++] = cb;
+        }
+        if (got) {
+            pthread_mutex_lock(&vk32_sec_cb_lock);
+            auto *m = vk32_sec_cb_map();
+            for (uint32_t i = 0; i < got; i++) (*m)[buf[i]] = { dev, ai->commandPool };
+            __atomic_store_n(&vk32_sec_cb_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&vk32_sec_cb_lock);
+        }
+        if (bad) break;
+    }
+}
+static void vk32_cb_forget(uint32_t count, const VkCommandBuffer *cbs)
+{
+    if (!count || !cbs || !__atomic_load_n(&vk32_sec_cb_count, __ATOMIC_ACQUIRE)) return;
+    NTSTATUS pst = 0;
+    for (uint32_t off = 0; off < count; off += 64u) {
+        VkCommandBuffer buf[64];
+        uint32_t lim = count - off < 64u ? count - off : 64u, got = 0;
+        bool bad = false;
+        for (uint32_t i = 0; i < lim; i++) {
+            VkCommandBuffer cb = VK_NULL_HANDLE;
+            if (!tt_probe_read_val(&cbs[off + i], &cb, &pst)) { bad = true; break; }
+            if (cb != VK_NULL_HANDLE) buf[got++] = cb;
+        }
+        if (got) {
+            pthread_mutex_lock(&vk32_sec_cb_lock);
+            auto *m = vk32_sec_cb_map();
+            bool erased = false;
+            for (uint32_t i = 0; i < got; i++) erased |= m->erase(buf[i]) != 0;
+            if (erased) __atomic_store_n(&vk32_sec_cb_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&vk32_sec_cb_lock);
+        }
+        if (bad || !__atomic_load_n(&vk32_sec_cb_count, __ATOMIC_ACQUIRE)) break;
+    }
+}
+static void vk32_cb_forget_owner(VkDevice dev, VkCommandPool pool, bool match_pool)
+{
+    if (!dev || (match_pool && !pool) || !__atomic_load_n(&vk32_sec_cb_count, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&vk32_sec_cb_lock);
+    auto *m = vk32_sec_cb_map();
+    bool erased = false;
+    for (auto it = m->begin(); it != m->end(); ) {
+        if (it->second.dev == dev && (!match_pool || it->second.pool == pool)) { it = m->erase(it); erased = true; }
+        else ++it;
+    }
+    if (erased) __atomic_store_n(&vk32_sec_cb_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&vk32_sec_cb_lock);
+}
+static void vk32_cb_forget_pool(VkDevice dev, VkCommandPool pool) { vk32_cb_forget_owner(dev, pool, true); }
+static void vk32_cb_forget_device(VkDevice dev) { vk32_cb_forget_owner(dev, VK_NULL_HANDLE, false); }
+static bool vk32_cb_is_secondary(VkCommandBuffer cb)
+{
+    if (!cb || !__atomic_load_n(&vk32_sec_cb_count, __ATOMIC_ACQUIRE)) return false;
+    pthread_mutex_lock(&vk32_sec_cb_lock);
+    bool r = vk32_sec_cb_map()->find(cb) != vk32_sec_cb_map()->end();
+    pthread_mutex_unlock(&vk32_sec_cb_lock);
+    return r;
 }
 
 /* One entry of a member program. h is not cleared beforehand: every entry writes all its host bytes, the pointers and

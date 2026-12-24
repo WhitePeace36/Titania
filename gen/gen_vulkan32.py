@@ -585,13 +585,15 @@ def main():
             post.append(f"    if (h1 && h2) vk32_out({aidx}, pFaultInfo->pAddressInfos, {infos}, {n});")
         elif name == "vkBeginCommandBuffer":
             aidx = ok[resolve("VkCommandBufferInheritanceInfo")].sidx
-            pre.append(f"    if (h1 && !ar->oom) {{ VkCommandBufferBeginInfo *_bi = (VkCommandBufferBeginInfo *)h1; if (_bi->pInheritanceInfo) {{ _bi->pInheritanceInfo = (const VkCommandBufferInheritanceInfo *)vk32_in(ar, {aidx}, _bi->pInheritanceInfo, 1); if (ar->oom) {{ ar->oom = false; _bi->pInheritanceInfo = NULL; }} }} }}")
+            pre.append(f"    if (h1 && !ar->oom) {{ VkCommandBufferBeginInfo *_bi = (VkCommandBufferBeginInfo *)h1; _bi->pInheritanceInfo = (_bi->pInheritanceInfo && vk32_cb_is_secondary(commandBuffer)) ? (const VkCommandBufferInheritanceInfo *)vk32_in(ar, {aidx}, _bi->pInheritanceInfo, 1) : NULL; }}")
         guard = name not in BLOCKING and name not in SPECIAL_SELF_NS
         if not pre:
             rv = "" if ret == "void" else "return "
             # forget before the host destroy: once it returns the handle value may be reused by another thread
             hook = (" vk32_gpl_forget(device, pipeline);" if name == "vkDestroyPipeline" else
-                    " vk32_deferred_forget(device, operation);" if name == "vkDestroyDeferredOperationKHR" else "")
+                    " vk32_deferred_forget(device, operation);" if name == "vkDestroyDeferredOperationKHR" else
+                    " vk32_cb_forget(commandBufferCount, pCommandBuffers);" if name == "vkFreeCommandBuffers" else
+                    " vk32_cb_forget_pool(device, commandPool);" if name == "vkDestroyCommandPool" else "")
             if guard:
                 if ret == "void":
                     o.append(f"static VKT_WINAPI void tt_vk_{name}({decl}) {{{hook} tt_nosuspend_enter(); {target}({', '.join(call)}); tt_nosuspend_leave(); }}")
@@ -602,8 +604,9 @@ def main():
             continue
         deferred = next((a[1] for a in args if a[3] == "VkDeferredOperationKHR" and a[4] == 0), None)
         fast_pnext = (not deferred and not post and not counts and
-                      name not in ("vkCreateGraphicsPipelines", "vkGetDeviceFaultInfoEXT", "vkBeginCommandBuffer") and
-                      len(conv_args) == 1 and conv_args[0][3] == "1" and conv_args[0][4] and conv_args[0][2] in pnext_only)
+                      name not in ("vkCreateGraphicsPipelines", "vkGetDeviceFaultInfoEXT", "vkBeginCommandBuffer", "vkAllocateCommandBuffers") and
+                      len(conv_args) == 1 and conv_args[0][3] == "1" and conv_args[0][4] and
+                      conv_args[0][2] in pnext_only and ok[conv_args[0][2]].layout["win"][0] <= 4096)
         nconv += 1
         if fast_pnext:
             o.append(f"static __attribute__((noinline, cold)) {ret} tt_vk_slow_{name}({decl})")
@@ -638,6 +641,8 @@ def main():
         for an in counts: o.append(f"    if ({an}) *{an} = n_{an};")
         if name == "vkCreateGraphicsPipelines":
             o.append("    if ((r == VK_SUCCESS || r == VK_PIPELINE_COMPILE_REQUIRED) && pPipelines) vk32_gpl_record(device, (const VkGraphicsPipelineCreateInfo *)h3, createInfoCount, pPipelines);")
+        elif name == "vkAllocateCommandBuffers":
+            o.append("    if (r == VK_SUCCESS && h1 && pCommandBuffers) vk32_cb_record(device, (const VkCommandBufferAllocateInfo *)h1, pCommandBuffers);")
         if post:
             if ret == "VkResult":
                 o.append("    if (r == VK_SUCCESS || r == VK_INCOMPLETE) {")
@@ -649,14 +654,15 @@ def main():
         if ret != "void": o.append("    return r;")
         o.append("}")
         if fast_pnext:
-            fi, fan = conv_args[0][0], conv_args[0][1]
+            fi, fan, ft = conv_args[0][0], conv_args[0][1], conv_args[0][2]
+            wsize = ok[ft].layout["win"][0]
             fast_call = [fan if i == fi else c for i, c in enumerate(call)]
             raw_args = ", ".join(a[1] for a in args)
             rv = "" if ret == "void" else "return "
             o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl})")
             o.append("{")
             o.append("    void *_pn = NULL;")
-            o.append(f"    if (__builtin_expect(!{fan} || (tt_peek_ptr((const char *){fan} + 4, &_pn) && !_pn), 1)) {{")
+            o.append(f"    if (__builtin_expect(!{fan} || ((((uintptr_t){fan} & 4095u) <= {4096 - wsize}u) && tt_peek_ptr((const char *){fan} + 4, &_pn) && !_pn), 1)) {{")
             if guard:
                 if ret == "void":
                     o.append(f"        tt_nosuspend_enter(); {target}({', '.join(fast_call)}); tt_nosuspend_leave(); return;")
