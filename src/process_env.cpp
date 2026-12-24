@@ -15,7 +15,11 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <optional>
 #include <sys/file.h>
+#include <sys/inotify.h>
+#include <sys/vfs.h>
+#include <linux/magic.h>
 
 /* ------------------------------------------------------------------ paths */
 
@@ -97,6 +101,8 @@ struct CiDirEntry {
     uint8_t referenced = 0;                               /* atomic CLOCK bit set under ScopedRdLock */
     bool settled = false;                                 /* true once ctime predates coarse clock tick */
     std::shared_ptr<const CiShortNames> shorts;           /* made when first asked for */
+    int wd = -1;                                          /* watched: ci_events adds the names that come */
+    bool more = false;                                    /* watched, changed since it was read: names that are gone may be in it */
 };
 struct CiDirCache {
     static constexpr size_t MAX_DIRS = 512;
@@ -107,6 +113,11 @@ struct CiDirCache {
     std::unordered_map<CiDirKey, std::list<CiDirEntry>::iterator, CiDirKeyHash> map;
     size_t total_entries = 0;
     std::atomic<size_t> cached_dirs{ 0 };
+    static constexpr size_t MIN_WATCH = 128;              /* a smaller folder is read again faster than it is watched */
+    static constexpr size_t MAX_WATCHES = 64;
+    int ino = -1;                                         /* inotify, one for the process, from the first watched folder on */
+    std::unordered_map<int, std::list<CiDirEntry>::iterator> watched;
+    alignas(struct inotify_event) char events[32768];
 };
 CiDirCache &ci_cache()
 {
@@ -231,6 +242,7 @@ static std::string ci_fold(const char *n, size_t l)
 /* c.mu held for writing */
 static void ci_drop(CiDirCache &c, std::list<CiDirEntry>::iterator e)
 {
+    if (e->wd >= 0) { inotify_rm_watch(c.ino, e->wd); c.watched.erase(e->wd); }
     c.total_entries -= e->names.size();
     c.map.erase(e->key);
     c.lru.erase(e);
@@ -253,6 +265,78 @@ static bool ci_settled(const struct stat &st)
     clock_gettime(CLOCK_REALTIME_COARSE, &now);
     const int64_t age = (int64_t)(now.tv_sec - st.st_ctim.tv_sec) * 1000000000 + (now.tv_nsec - st.st_ctim.tv_nsec);
     return age >= (!st.st_ctim.tv_nsec ? 3000000000LL : st.st_ctim.tv_nsec % 1000000 ? 1 : 50000000);
+}
+/* A large folder that changes (B-1: 3,000 new files read it 3,000 times). To say "not there" a list has to have AT LEAST every name that is there:
+ * what it has too many is harmless, a name is looked at (lstat) before it is used. So events of the kernel only ever add names, whatever happened:
+ *  - the watch begins, then the whole folder is read: a name is either in what is read or came later and has an event;
+ *  - before a list answers, ci_wait waits until every change under way is done, and ci_events takes all events.
+ * Everything else (lost events, the folder moved or gone, a name that comes in other letters than the listed one) drops the list. */
+
+/* The watch of the folder that was opened as fd begins, -1: none. c.mu held for writing. Only where every change is one of this kernel (not on a
+ * network, not below FUSE or an overlay). */
+static int ci_watch(CiDirCache &c, int fd)
+{
+    if (c.ino < 0) {
+        while (!c.watched.empty()) ci_drop(c, c.watched.begin()->second);
+        c.ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (c.ino < 0) return -1;
+        static const int once = pthread_atfork(nullptr, nullptr, [] { ci_cache().ino = -1; });   /* the events are the parent's */
+        (void)once;
+    }
+    if (c.watched.size() >= CiDirCache::MAX_WATCHES)
+        for (auto e = c.lru.end(); e != c.lru.begin();) if ((--e)->wd >= 0) { ci_drop(c, e); break; }
+    char self[32];
+    snprintf(self, sizeof self, "/proc/self/fd/%d", fd);
+    return inotify_add_watch(c.ino, self, IN_CREATE | IN_MOVED_TO | IN_MOVE_SELF | IN_DELETE_SELF | IN_ONLYDIR);
+}
+static bool ci_all_events(int fd)
+{
+    struct statfs fs;
+    if (fstatfs(fd, &fs)) return false;
+    switch ((uint32_t)fs.f_type) {
+    case BTRFS_SUPER_MAGIC: case EXT4_SUPER_MAGIC: case XFS_SUPER_MAGIC: case F2FS_SUPER_MAGIC: case TMPFS_MAGIC: case 0xCA451A4E /* bcachefs */: return true;
+    default: return false;
+    }
+}
+/* Every change of the folder key that somebody can have seen has its event now. The kernel makes a name visible and queues its event while it holds
+ * the folder's lock (Linux 5.15 to 6.18, fs/namei.c: open_last_lookups for a new file, vfs_mknod, vfs_mkdir, vfs_symlink, vfs_link and vfs_rename, all
+ * called with the parent locked, before end_creating_path or unlock_rename), and reading a folder takes that lock (fs/readdir.c, iterate_dir), for
+ * every file system. False: the path leads to another folder now. */
+static bool ci_wait(const char *dir_path, const CiDirKey &key)
+{
+    const int fd = (int)TEMP_FAILURE_RETRY(open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (fd < 0) return false;
+    struct stat st;
+    alignas(8) char one[NAME_MAX + 32];
+    const bool ok = !fstat(fd, &st) && CiDirKey{ st.st_dev, st.st_ino } == key && TEMP_FAILURE_RETRY(syscall(SYS_getdents64, fd, one, sizeof one)) > 0;
+    close(fd);
+    return ok;
+}
+/* Takes all events there are. c.mu held for writing; lists can go. True: the name low came in the folder of the watch wd (or nobody knows) */
+static bool ci_events(CiDirCache &c, int wd = -1, std::string_view low = {})
+{
+    bool came = false;
+    auto all_gone = [&] { while (!c.watched.empty()) ci_drop(c, c.watched.begin()->second); came = true; };
+    for (;;) {
+        const ssize_t n = TEMP_FAILURE_RETRY(read(c.ino, c.events, sizeof c.events));
+        if (n < 0 && errno == EAGAIN) return came;
+        if (n <= 0) { all_gone(); return came; }
+        for (const char *p = c.events; p < c.events + n; p += sizeof(struct inotify_event) + ((const struct inotify_event *)p)->len) {
+            const struct inotify_event *ev = (const struct inotify_event *)p;
+            if (ev->mask & IN_Q_OVERFLOW) all_gone();
+            auto w = c.watched.find(ev->wd);
+            if (w == c.watched.end()) continue;   /* (the last ones of a watch that was ended) */
+            auto e = w->second;
+            if (!(ev->mask & (IN_CREATE | IN_MOVED_TO))) { ci_drop(c, e); continue; }   /* IN_IGNORED, IN_UNMOUNT, moved or deleted */
+            std::string name(ev->name), folded = ci_fold(ev->name, name.size());
+            if (ev->wd == wd && folded == low) came = true;
+            auto [at, added] = e->names.try_emplace(std::move(folded), name);
+            c.total_entries += added;
+            if (added ? e->names.size() > CiDirCache::MAX_DIR_ENTRIES : at->second != name) ci_drop(c, e);
+            while (c.total_entries > CiDirCache::MAX_TOTAL_ENTRIES) ci_drop(c, std::prev(c.lru.end()));
+        }
+        if ((size_t)n < sizeof c.events - sizeof(struct inotify_event) - NAME_MAX - 1) return came;   /* there were no more */
+    }
 }
 /* shorts_out: all short names of the folder instead of the name comp */
 bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_comp[NAME_MAX + 1],
@@ -291,37 +375,74 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     auto look = [&](CiDirEntry &e, bool excl) {
         if (!__atomic_load_n(&e.referenced, __ATOMIC_RELAXED)) __atomic_store_n(&e.referenced, 1, __ATOMIC_RELAXED);
         auto ni = shorts_out ? e.names.end() : e.names.find(low);
-        if (ni != e.names.end()) { found(ni->second); return e.settled ? HIT : CHECK; }
+        if (ni != e.names.end()) { found(ni->second); return e.settled && !e.more ? HIT : CHECK; }
         if (!e.settled) return READ;
         if (!try_short) return MISS;
+        if (e.more) return READ;   /* the numbers go by the names that are there */
         if (!e.shorts) {
             if (!excl) return READ;
             e.shorts = ci_short_names(e.names);
         }
         return find_short(e.shorts) ? HIT : MISS;
     };
-    bool known = false;
+    bool known = false, watched = false, watch = false;
     {
         tt::ScopedRdLock l(c.mu);
         auto it = c.map.find(key);
         known = it != c.map.end();
+        watch = watched = known && it->second->wd >= 0;
         if (known && ci_current(*it->second, dst)) r = look(*it->second, false);
     }
-    if (r == CHECK) {
+    auto there = [&] {
         std::string full(dir_path);
         if (!full.empty() && full.back() != '/') full.push_back('/');
         full += out_comp;
         struct stat cst;
-        if (lstat(full.c_str(), &cst) == 0) return true;
+        return lstat(full.c_str(), &cst) == 0;
+    };
+    if (r == CHECK) {
+        if (there()) return true;
         r = READ;
     }
+    if (watched && r == READ && !try_short) {
+        const bool settled = ci_settled(dst);   /* (before ci_wait: a change after this has another stamp) */
+        const bool waited = ci_wait(dir_path, key);
+        tt::ScopedWrLock l(c.mu);
+        const bool known_now = waited && c.ino >= 0;
+        if (known_now) ci_events(c);
+        auto it = c.map.find(key);
+        if (known_now && it != c.map.end() && it->second->wd >= 0) {
+            CiDirEntry &e = *it->second;
+            const int wd = e.wd;
+            e.mtim = dst.st_mtim; e.ctim = dst.st_ctim; e.nlink = dst.st_nlink; e.size = dst.st_size;
+            e.settled = settled;
+            e.more = true;
+            auto ni = e.names.find(low);
+            if (ni == e.names.end()) r = MISS;
+            else {
+                found(ni->second);
+                if (there()) return true;
+                /* It was the only name with these letters, and it is gone. If none came until now, there was none in that moment. */
+                if (ci_wait(dir_path, key) && !ci_events(c, wd, low) && (it = c.map.find(key)) != c.map.end() && it->second->wd == wd) {
+                    c.total_entries -= it->second->names.erase(std::string(low));
+                    r = MISS;
+                }
+            }
+        }
+    }
+    auto again = [&] { return ci_lookup_dir(dir_path, comp, cl, out_comp, nullptr, settled_miss_out, shorts_out); };   /* another thread has the folder watched now */
     if (known && r == READ) {
         tt::ScopedWrLock l(c.mu);
         auto it = c.map.find(key);
         if (it != c.map.end()) {
             CiDirEntry &e = *it->second;
+            if (e.wd >= 0 && !watched && !try_short) { l.unlock(); return again(); }
             if (e.settled && ci_current(e, dst)) r = look(e, true);
-            else ci_drop(c, it->second);
+            if (r == READ || r == CHECK) {
+                watch = e.names.size() >= CiDirCache::MIN_WATCH;
+                ci_drop(c, it->second);
+                r = READ;
+            }
         }
     }
     if (r != READ) {
@@ -333,6 +454,22 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     if (!d) return false;
     struct stat fdst;
     bool have_fstat = (fstat(dirfd(d), &fdst) == 0 && S_ISDIR(fdst.st_mode));
+    const CiDirKey fkey{ fdst.st_dev, fdst.st_ino };
+    /* A folder that gets a watch is read under the lock: no other thread takes the events meanwhile, and all that wait use this list */
+    std::optional<tt::ScopedWrLock> held;
+    int wd = -1;
+    if (watch && !try_short && have_fstat && ci_all_events(dirfd(d))) {
+        held.emplace(c.mu);
+        auto it = c.map.find(fkey);
+        if (it != c.map.end() && it->second->wd >= 0) {
+            held.reset();
+            closedir(d);
+            return again();
+        }
+        wd = ci_watch(c, dirfd(d));
+        if (wd < 0) held.reset();
+        else if (fstat(dirfd(d), &fdst)) have_fstat = false;
+    }
     rewinddir(d);   /* btrfs fixes the end of a folder at opendir: a file made between that and the stat was missing in a list that looked current */
     const bool settled = have_fstat && ci_settled(fdst);
     bool cacheable = have_fstat;
@@ -358,10 +495,10 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
         matched = find_short(shorts);
     }
 
+    if (wd >= 0 && !cacheable) inotify_rm_watch(c.ino, wd);
     if (cacheable) {
-        CiDirKey fkey{ fdst.st_dev, fdst.st_ino };
         size_t add = names.size();
-        tt::ScopedWrLock l(c.mu);
+        if (!held) held.emplace(c.mu);
         auto it = c.map.find(fkey);
         if (it != c.map.end()) ci_drop(c, it->second);
         while (!c.lru.empty() && (c.lru.size() >= CiDirCache::MAX_DIRS || c.total_entries + add > CiDirCache::MAX_TOTAL_ENTRIES)) {
@@ -372,8 +509,9 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
             }
             ci_drop(c, std::prev(c.lru.end()));
         }
-        c.lru.push_front({ fkey, fdst.st_mtim, fdst.st_ctim, fdst.st_nlink, fdst.st_size, std::move(names), 0, settled, std::move(shorts) });
+        c.lru.push_front({ fkey, fdst.st_mtim, fdst.st_ctim, fdst.st_nlink, fdst.st_size, std::move(names), 0, settled, std::move(shorts), wd });
         c.map[fkey] = c.lru.begin();
+        if (wd >= 0) c.watched[wd] = c.lru.begin();
         c.total_entries += add;
         c.cached_dirs.store(c.map.size(), std::memory_order_release);
     }
@@ -401,7 +539,9 @@ void tt_ci_cache_invalidate_dir(const char *unix_path)
     CiDirKey key{ st.st_dev, st.st_ino };
     tt::ScopedWrLock l(c.mu);
     auto it = c.map.find(key);
-    if (it != c.map.end()) ci_drop(c, it->second);
+    if (it == c.map.end()) return;
+    if (it->second->wd >= 0 || it->second->names.size() >= CiDirCache::MIN_WATCH) it->second->settled = false;   /* the change has its event; or a watch begins */
+    else ci_drop(c, it->second);
 }
 
 /* Pure-string 8.3 short-name (~1, zero syscalls) for FindFirstFile fast-path matching. */
