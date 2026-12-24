@@ -3093,6 +3093,22 @@ static bool beyond_limit(const void *addr, size_t size)
     return (uintptr_t)addr > max || size > max - (uintptr_t)addr + 1;
 }
 uintptr_t tt_vm_place_top(void);
+/* What Windows keeps for itself below 4 GiB, no change of its protection and no release: the page of KUSER_SHARED_DATA, and everything
+ * above the limit of a 32-bit program or of a 64-bit one that is not large-address-aware. False: a lies in neither */
+static bool kept_range(uintptr_t a, uintptr_t *lo, uintptr_t *last)
+{
+    const uintptr_t above = (TT_64 ? tt_vm_place_top() : tt_max_app_address()) + 1;
+    if (a >= 0x7FFE0000u && a < 0x7FFE1000u) { *lo = 0x7FFE0000u; *last = 0x7FFE0FFFu; return true; }
+    *lo = above; *last = 0xFFFFFFFFu;
+    return a >= above && a <= 0xFFFFFFFFu;
+}
+/* VirtualProtect at a, where no memory of the program's lies: STATUS_INVALID_PAGE_PROTECTION inside of such a range, a conflict else
+ * (Win11 26100, sweep111 q1440.vm.*.NtProtectVirtualMemory.*; bug: KUSER_SHARED_DATA became writable) */
+static __attribute__((noinline, cold)) NTSTATUS protect_kept(uintptr_t a, size_t size)
+{
+    uintptr_t lo, last;
+    return (NTSTATUS)(kept_range(a, &lo, &last) && a + size - 1 >= a && a + size - 1 <= last ? 0xC0000045 : 0xC0000018);
+}
 /* the error for memory there. Win11 26100: STATUS_INVALID_PARAMETER on x64, STATUS_CONFLICTING_ADDRESSES under WoW64,
  * large-address-aware or not */
 DWORD tt_beyond_limit_error(void) { return TT_64 ? ERROR_INVALID_PARAMETER : 487 /* ERROR_INVALID_ADDRESS */; }
@@ -5685,6 +5701,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
          * host ELFs/vDSO, uncommitted host PROT_NONE/MADV_GUARD_INSTALL guards, and ranges crossing
          * into regions[]. */
         uintptr_t lo_a = (uintptr_t)a, hi_a = lo_a + len;
+        if (uintptr_t kl, kh; old && kept_range(lo_a, &kl, &kh)) return refuse((uint32_t)protect_kept(lo_a, len));
         bool free_pool = vm_touches_pool(lo_a, hi_a);
         region_node *ub = region_upper_bound(lo_a);
         bool crosses_reg = ub && (uintptr_t)ub->r.base < hi_a;
