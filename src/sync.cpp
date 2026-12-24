@@ -3763,7 +3763,7 @@ void tt_thread_end_self(tt_thread *t)
 /* t: the calling thread */
 void tt_thread_finished(tt_thread *t)
 {
-    tt_proclist_thread_remove((DWORD)t->tid);
+    tt_proclist_thread_remove((DWORD)t->tid, t->exit_code);
     cancel_wait(t);
     abandon_mutexes(t);
     extern void tt_token_thread_exit(tt_thread *t);   /* security.cpp: its impersonation token (after finished: no token is set on it later) */
@@ -3818,7 +3818,7 @@ bool tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
         }
     }
     if (!own) { tt_thread_teardown(t); tt_apc_drain_free(t); }
-    tt_proclist_thread_remove((DWORD)t->tid);
+    tt_proclist_thread_remove((DWORD)t->tid, tt_thread_end_of(t)->cpu ? t->exit_code : code);
     extern void tt_reg_thread_exit(tt_thread *t);   /* registry.cpp */
     if (t->reg_watches) tt_reg_thread_exit(t);
     extern void tt_afd_thread_exit(uint64_t issuer_serial);   /* ws2_32_afd.cpp */

@@ -30,3 +30,5 @@ bool tt_own_exit_claim(uint32_t code);
 void tt_own_exit_by_job(void);
 /* the exit code of the process pid that started at `start` (tt_proc_start's), also when it has ended and is not reaped yet */
 tt_exit_ref tt_proclist_exit_code(DWORD pid, uint64_t start);
+/* the exit code of a thread of that process, one of the last that ended; false: it is not among them */
+bool tt_proclist_ended_thread(const tt_exit_ref &exit, DWORD tid, DWORD *code);

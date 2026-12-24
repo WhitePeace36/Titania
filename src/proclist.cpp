@@ -68,10 +68,14 @@ struct tt_proc_page {
     uint32_t tids[4092];
     tt_handle_table table;
     tt_open_handles open[TT_HANDLE_STRIPES];
+    /* the last threads that ended, id | exit code << 32: who has a handle to one finds its code here when we have ended too */
+    uint64_t ended[63];
+    uint32_t nended, pad;
     const uint32_t *end() const { uint32_t n = __atomic_load_n(&top, __ATOMIC_ACQUIRE); return tids + (n < 4092 ? n : 4092); }   /* (another process writes it) */
     uint32_t handles() const { uint32_t n = 0; for (const tt_open_handles &o : open) n += __atomic_load_n(&o.n, __ATOMIC_RELAXED); return n; }
 };
-static_assert(sizeof(tt_proc_page) == 20608 && offsetof(tt_proc_page, exit) == 8 && offsetof(tt_proc_page, table) == 16384 && offsetof(tt_proc_page, open) == 16512, "one layout for 32- and 64-bit processes");
+static_assert(sizeof(tt_proc_page) == 21120 && offsetof(tt_proc_page, exit) == 8 && offsetof(tt_proc_page, table) == 16384 && offsetof(tt_proc_page, open) == 16512 && offsetof(tt_proc_page, ended) == 20608,
+              "one layout for 32- and 64-bit processes; a page without `ended` (an older runtime's) reads as zeros up to the end of its last 4 KiB");
 static const uint32_t PAGE_MAGIC = 0x32545054;   /* "TPT2" */
 static tt_proc_page first_page;                  /* until the process has registered */
 static tt_proc_page *own_page = &first_page;     /* (atomic) */
@@ -92,15 +96,38 @@ static bool page_has(const tt_proc_page *p, uint32_t tid)
 }
 /* a Windows thread of ours starts; ends. No lock, no allocation: an ending thread may be a stopped one */
 void tt_proclist_thread_add(DWORD tid) { if (tid) page_add(__atomic_load_n(&own_page, __ATOMIC_ACQUIRE), tid); }
-void tt_proclist_thread_remove(DWORD tid)
+void tt_proclist_thread_remove(DWORD tid, DWORD code)
 {
     if (!tid) return;
     tt_proc_page *p = __atomic_load_n(&own_page, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&p->ended[__atomic_fetch_add(&p->nended, 1u, __ATOMIC_RELAXED) % 63], tid | (uint64_t)code << 32, __ATOMIC_RELEASE);
     const uint32_t *end = p->end();
     for (uint32_t *slot = p->tids; slot < end; slot++) {
         uint32_t t = tid;
         if (__atomic_load_n(slot, __ATOMIC_RELAXED) == tid) __atomic_compare_exchange_n(slot, &t, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     }
+}
+bool tt_proclist_ended_thread(const tt_exit_ref &exit, DWORD tid, DWORD *code)
+{
+    if (!exit || !tid) return false;
+    const tt_proc_page *p = (const tt_proc_page *)((const char *)exit.get() - offsetof(tt_proc_page, exit));
+    for (uint32_t i = 0, n = __atomic_load_n(&p->nended, __ATOMIC_ACQUIRE); i < 63; i++) {   /* the newest first: ids come again */
+        const uint64_t e = __atomic_load_n(&p->ended[(n - 1 - i) % 63], __ATOMIC_ACQUIRE);
+        if ((uint32_t)e == tid) { *code = (DWORD)(e >> 32); return true; }
+    }
+    return false;
+}
+/* the handles of this process, for others; once it has those it inherited (bug: for them it had none in its first moments) */
+void tt_proclist_handles_ready(void)
+{
+    tt_proc_page *p = __atomic_load_n(&own_page, __ATOMIC_ACQUIRE);
+    if (p == &first_page || p->table.ptr) return;
+    tt_handle_table t;
+    tt_handles_publish(&t, p->open);
+    const uint16_t ptr = t.ptr;
+    t.ptr = 0;
+    p->table = t;
+    __atomic_store_n(&p->table.ptr, ptr, __ATOMIC_RELEASE);   /* last: 0 is "not yet" */
 }
 static void publish_page(const std::string &f)
 {
@@ -116,7 +143,6 @@ static void publish_page(const std::string &f)
     if (m == MAP_FAILED) { if (fd >= 0) unlink(path.c_str()); return; }
     tt_proc_page *p = (tt_proc_page *)m;
     for (uint32_t t : first_page.tids) if (t) page_add(p, t);
-    tt_handles_publish(&p->table, p->open);
     p->exit.code = 1;
     __atomic_store_n(&p->magic, PAGE_MAGIC, __ATOMIC_RELEASE);
     __atomic_store_n(&own_page, p, __ATOMIC_SEQ_CST);
@@ -282,6 +308,7 @@ void tt_proclist_register(void)
     std::string f = entry_file((DWORD)getpid());
     if (f.empty()) return;
     tt_proclist_publish();
+    tt_proclist_handles_ready();
     tt_procinfo p = own_info();
     typedef WCHAR *(WINAPI *gcl_t)(void);
     gcl_t gcl = (gcl_t)tt_builtin_lookup("kernel32", "GetCommandLineW");
@@ -364,7 +391,7 @@ page_ref map_page(DWORD pid, uint64_t start)
 {
     int fd = open((proc_dir() + "/" + entry_name(pid, tt_pidns_id(), start) + ".t").c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
     struct stat st;
-    void *m = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= (off_t)sizeof(tt_proc_page)
+    void *m = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= (off_t)offsetof(tt_proc_page, ended)
               ? mmap(NULL, sizeof(tt_proc_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;   /* (written: the exit code) */
     if (fd >= 0) close(fd);
     if (m == MAP_FAILED) return nullptr;
@@ -672,24 +699,33 @@ std::vector<DWORD> tt_visible_pids(void)
 std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles)
 {
     std::vector<DWORD> r;
-    *handles = p.host;   /* (one that is still starting: none) */
+    *handles = p.host;
     if (p.kernel) {
         *handles = p.pid ? 512u : 0u;   /* Idle (PID 0): 0; System (PID 4): non-zero kernel handle count */
         for (int i = 0, n = std::max(tt_ncpus(), 1); i < n; i++) r.push_back(p.pid ? SYSTEM_TID_BASE + 4u * (DWORD)(i + 1) : 0);
         return r;
     }
+    bool ready = p.host;
     auto take = [&](const tt_proc_page *pg, uint64_t = 0) {
         for (const uint32_t *s = pg->tids, *end = pg->end(); s < end; s++) if (uint32_t t = __atomic_load_n(s, __ATOMIC_ACQUIRE)) r.push_back(t);
         *handles = pg->handles();
+        ready = __atomic_load_n(&pg->table.ptr, __ATOMIC_ACQUIRE);
     };
     if (p.pid == (DWORD)getpid()) { take(__atomic_load_n(&own_page, __ATOMIC_ACQUIRE)); *handles = (DWORD)tt_handle_enum(NULL, 0, false); }
     else if (!p.host) with_page(p.pid, take);
+    if (uint64_t start; !ready) tt_process_handle_table(p.pid, &start, nullptr, handles);
     if (r.empty()) r.push_back(p.main_tid ? p.main_tid : p.pid);
     return r;
 }
 bool tt_process_handle_table(DWORD pid, uint64_t *start, tt_handle_table *t, DWORD *open)
 {
-    return with_page(pid, [&](const tt_proc_page *pg, uint64_t st) { *start = st; *open = pg->handles(); if (t) *t = pg->table; });
+    bool ready = false;
+    auto look = [&](const tt_proc_page *pg, uint64_t st) { ready = __atomic_load_n(&pg->table.ptr, __ATOMIC_ACQUIRE); *start = st; *open = pg->handles(); if (t) *t = pg->table; };
+    if (with_page(pid, look) && ready) return true;
+    /* Starting: its broker answers once it has the handles. Steam's client, a host process, never has a table (bug: waited 5 s) */
+    uint64_t n;
+    return tt_process_scope(pid) == TT_SCOPE_PREFIX && !tt_proc_stopped((pid_t)pid) &&
+           !tt_hbroker_vm((pid_t)pid, TT_VM_HCOUNT, 0, 0, 0, 0, 0, &n, nullptr) && with_page(pid, look) && ready;
 }
 void tt_visible_totals(DWORD *processes, DWORD *threads, DWORD *handles)
 {
