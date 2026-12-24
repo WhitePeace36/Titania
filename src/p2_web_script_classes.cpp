@@ -13761,10 +13761,20 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
     }
 
     case JSB_OBJ_TOLOCALESTR: {
-        if (auto *sd = get_this_sd()) {
+        auto *sd = get_this_sd();
+        ComBox<ScriptDispatchObj> proto;
+        if (!sd && this_val && st) {
+            pthread_mutex_lock(&st->mu);
+            if (this_val->vt == VT_BSTR) proto = st->str_proto;
+            else if (this_val->vt == VT_BOOL) proto = st->bool_proto;
+            else if (script_is_numeric_vt(this_val->vt)) proto = st->num_proto;
+            pthread_mutex_unlock(&st->mu);
+        }
+        ScriptDispatchObj *target = sd ? sd : (proto ? proto->ptr : nullptr);
+        if (target) {
             VARIANT ts; tt_VariantInit(&ts);
-            bool got = sd->get_member(u"toString", &ts);
-            sd->Release();
+            bool got = target->get_member(u"toString", &ts);
+            if (sd) sd->Release();
             if (!got || ts.vt != VT_DISPATCH || !ts.pdispVal) {
                 tt_VariantClear(&ts);
                 return (HRESULT)0x800A01B6u; /* Object doesn't support this property or method */
@@ -17828,6 +17838,8 @@ static HRESULT script_set_prop_val(const VARIANT &base, const std::u16string &pr
     if (base.vt != VT_DISPATCH || !base.pdispVal || !probe_com_vtable(base.pdispVal, 7)) {
         if (vbs) return script_raise_error(st, (HRESULT)0x800A01A8u /* MAKE_VBSERROR(424) */,
                                            u"Microsoft VBScript runtime error", true, u"Object required", true);
+        if (base.vt == VT_EMPTY || base.vt == VT_NULL) return (HRESULT)0x800A138Fu;
+        if (base.vt == VT_DISPATCH && !base.pdispVal) return (HRESULT)0x800A01A8u;
         return S_OK;
     }
     void *raw = nullptr;
@@ -18513,8 +18525,9 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                     return assign_lval(lhs, *out);
                 }
                 VARIANT lv, rv; tt_VariantInit(&lv); tt_VariantInit(&rv);
-                script_eval_expr(scope, st, lhs, &lv, depth + 1);
-                HRESULT hr = script_eval_expr(scope, st, rhs, &rv, depth + 1);
+                HRESULT hr = script_eval_expr(scope, st, lhs, &lv, depth + 1);
+                if (FAILED(hr)) { tt_VariantClear(&lv); return hr; }
+                hr = script_eval_expr(scope, st, rhs, &rv, depth + 1);
                 if (FAILED(hr)) { tt_VariantClear(&lv); tt_VariantClear(&rv); return hr; }
                 if (aop == u"+=" && (lv.vt == VT_BSTR || rv.vt == VT_BSTR)) {
                     hr = script_join_text(st, lv, rv, out);
@@ -18661,8 +18674,10 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             }
             if (pos != std::u16string::npos) {
                 VARIANT lv, rv; tt_VariantInit(&lv); tt_VariantInit(&rv);
-                script_eval_expr(scope, st, t.substr(0, pos), &lv, depth + 1);
-                script_eval_expr(scope, st, t.substr(pos + 1), &rv, depth + 1);
+                HRESULT hr = script_eval_expr(scope, st, t.substr(0, pos), &lv, depth + 1);
+                if (FAILED(hr)) { tt_VariantClear(&lv); return hr; }
+                hr = script_eval_expr(scope, st, t.substr(pos + 1), &rv, depth + 1);
+                if (FAILED(hr)) { tt_VariantClear(&lv); tt_VariantClear(&rv); return hr; }
                 double dl = 0.0, dr = 0.0; script_to_number(lv, &dl, false); script_to_number(rv, &dr, false);
                 int32_t a = script_to_int32(dl), b = script_to_int32(dr);
                 out->vt = VT_I4;
@@ -18733,8 +18748,10 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             }
             if (pos != std::u16string::npos) {
                 VARIANT lv, rv; tt_VariantInit(&lv); tt_VariantInit(&rv);
-                script_eval_expr(scope, st, t.substr(0, pos), &lv, depth + 1);
-                script_eval_expr(scope, st, t.substr(pos + oplen), &rv, depth + 1);
+                HRESULT hr = script_eval_expr(scope, st, t.substr(0, pos), &lv, depth + 1);
+                if (FAILED(hr)) { tt_VariantClear(&lv); return hr; }
+                hr = script_eval_expr(scope, st, t.substr(pos + oplen), &rv, depth + 1);
+                if (FAILED(hr)) { tt_VariantClear(&lv); tt_VariantClear(&rv); return hr; }
                 bool res = false;
                 if (kind >= 1 && kind <= 4) {
                     int cmp = 0;
@@ -19223,7 +19240,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
     }
     if (!vbs && t[0] == '~') {
         VARIANT v; tt_VariantInit(&v);
-        script_eval_expr(scope, st, t.substr(1), &v, depth + 1);
+        HRESULT hr = script_eval_expr(scope, st, t.substr(1), &v, depth + 1);
+        if (FAILED(hr)) { tt_VariantClear(&v); return hr; }
         double d = 0.0; script_to_number(v, &d, false);
         tt_VariantClear(&v);
         out->vt = VT_I4; out->lVal = ~script_to_int32(d);
@@ -19232,7 +19250,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
     if (!vbs && t.size() > 2 && ((t[0] == '+' && t[1] == '+') || (t[0] == '-' && t[1] == '-'))) {
         std::u16string lval = script_trim(t.substr(2));
         VARIANT v; tt_VariantInit(&v);
-        script_eval_expr(scope, st, lval, &v, depth + 1);
+        HRESULT hr = script_eval_expr(scope, st, lval, &v, depth + 1);
+        if (FAILED(hr)) { tt_VariantClear(&v); return hr; }
         double d = 0.0; script_to_number(v, &d, false);
         tt_VariantClear(&v);
         script_set_number(out, d + (t[0] == '+' ? 1.0 : -1.0));
@@ -19274,7 +19293,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         return S_OK;
     }
     if (!vbs && t.size() > 4 && t.compare(0, 4, u"void") == 0 && !script_is_ident_char(t[4])) {
-        script_eval_expr(scope, st, t.substr(4), nullptr, depth + 1);
+        HRESULT hr = script_eval_expr(scope, st, t.substr(4), nullptr, depth + 1);
+        if (FAILED(hr)) return hr;
         out->vt = VT_EMPTY;
         return S_OK;
     }
@@ -19429,7 +19449,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
     if (!vbs && t.size() > 2 && ((t[t.size() - 2] == '+' && t.back() == '+') || (t[t.size() - 2] == '-' && t.back() == '-'))) {
         std::u16string lval = script_trim(t.substr(0, t.size() - 2));
         VARIANT oldv, newv; tt_VariantInit(&oldv); tt_VariantInit(&newv);
-        script_eval_expr(scope, st, lval, &oldv, depth + 1);
+        HRESULT hr = script_eval_expr(scope, st, lval, &oldv, depth + 1);
+        if (FAILED(hr)) { tt_VariantClear(&oldv); return hr; }
         double d = 0.0; script_to_number(oldv, &d, false);
         tt_VariantClear(&oldv);
         script_set_number(out, d);
@@ -19603,7 +19624,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 std::u16string k = script_trim(te.substr(0, col));
                 if (k.size() >= 2 && (k.front() == '"' || k.front() == '\'')) k = k.substr(1, k.size() - 2);
                 VARIANT val; tt_VariantInit(&val);
-                script_eval_expr(scope, st, te.substr(col + 1), &val, depth + 1);
+                HRESULT ehr = script_eval_expr(scope, st, te.substr(col + 1), &val, depth + 1);
+                if (FAILED(ehr)) { tt_VariantClear(&val); obj->Release(); return ehr; }
                 obj->set_member(k, val, false);
                 tt_VariantClear(&val);
             }
@@ -19695,7 +19717,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 script_split_top(as, ',', ra, vbs);
                 for (const auto &a : ra) {
                     VARIANT av; tt_VariantInit(&av);
-                    script_eval_expr(scope, st, script_trim(a), &av, depth + 1);
+                    HRESULT ahr = script_eval_expr(scope, st, script_trim(a), &av, depth + 1);
+                    if (FAILED(ahr)) { tt_VariantClear(&av); for (auto &x : nargs) tt_VariantClear(&x); return ahr; }
                     nargs.push_back(av);
                 }
             }
@@ -22234,7 +22257,8 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                         std::vector<LONG> idxs;
                         for (const auto &ip : idx_parts) {
                             VARIANT iv; tt_VariantInit(&iv);
-                            script_eval_expr(scope, st, script_trim(ip), &iv, depth + 1);
+                            HRESULT ihr = script_eval_expr(scope, st, script_trim(ip), &iv, depth + 1);
+                            if (FAILED(ihr)) { tt_VariantClear(&iv); tt_VariantClear(&av); return ihr; }
                             double d = 0.0; script_to_number(iv, &d, true);
                             tt_VariantClear(&iv);
                             idxs.push_back(script_double_to_long(d));
@@ -22363,7 +22387,8 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                 }
                 bool decl_err = false;
                 if (eq != std::u16string::npos) {
-                    script_eval_expr(scope, st, td.substr(eq + 1), &vv, depth + 1);
+                    HRESULT ehr = script_eval_expr(scope, st, td.substr(eq + 1), &vv, depth + 1);
+                    if (FAILED(ehr)) { tt_VariantClear(&vv); return ehr; }
                 } else if (lp != std::u16string::npos && lhs.back() == ')') {
                     std::u16string bstr = script_trim(lhs.substr(lp + 1, lhs.size() - lp - 2));
                     if (!bstr.empty()) {
@@ -23780,7 +23805,8 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                         std::u16string lhs = script_trim(hdr.substr(0, in_p));
                         if (lhs.size() > 4 && lhs.compare(0, 4, u"var ") == 0) lhs = script_trim(lhs.substr(4));
                         VARIANT obj; tt_VariantInit(&obj);
-                        script_eval_expr(scope, st, hdr.substr(in_p + 2), &obj, depth + 1);
+                        HRESULT ohr = script_eval_expr(scope, st, hdr.substr(in_p + 2), &obj, depth + 1);
+                        if (FAILED(ohr)) { tt_VariantClear(&obj); return ohr; }
                         std::vector<std::u16string> keys;
                         if (obj.vt == VT_DISPATCH && obj.pdispVal) {
                             void *raw = nullptr;
@@ -24090,7 +24116,8 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
         }
         if (stmt.size() > 6 && stmt.compare(0, 6, u"throw ") == 0) {
             VARIANT tv; tt_VariantInit(&tv);
-            script_eval_expr(scope, st, stmt.substr(6), &tv, depth + 1);
+            HRESULT thr = script_eval_expr(scope, st, stmt.substr(6), &tv, depth + 1);
+            if (FAILED(thr)) { tt_VariantClear(&tv); return thr; }
             /* uncaught: JS_E_EXCEPTION_THROWN (5022) */
             if (flow) { flow->kind = ScriptFlow::THROW; tt_VariantClear(&flow->val); flow->val = tv; flow->throw_hr = (HRESULT)0x800A139Eu; return S_OK; }
             tt_VariantClear(&tv);
