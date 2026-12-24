@@ -156,6 +156,7 @@ static void files(void)
         L".\\kernel32.dll", L"..\\System32\\kernel32.dll", L"C:\\Windows\\System32\\version.dll", L"C:\\Windows\\regedit.exe", L"C:\\Windows\\System32\\mscoree.dll",
         L"C:\\Windows\\System32\\ucrtbase.dll", L"C:\\Windows\\System32\\cmd.exe",
         L"C:\\Windows\\System32\\oleaut32.dll", L"C:\\Windows\\System32\\wbem\\wmiutils.dll",
+        L"C:\\Windows\\System32\\vbscript.dll", L"C:\\Windows\\System32\\scrrun.dll",   /* run22 p42_versions.tsv, usual files */
     };
     static const struct { const WCHAR *file; WORD build, revision; } made[] = {   /* put into System32, under names Windows does not have */
         { L"C:\\Windows\\System32\\told_copy.dll", 0, 0 }, { L"C:\\Windows\\System32\\told_40219.dll", 40219, 325 },
@@ -181,8 +182,8 @@ static void files(void)
     };
     /* the same version told to every program: DirectPlay's 10.0 (recorded); Titania's 10.0 for a file with another one on Windows, or not recorded */
     static const WCHAR *const same[] = {
-        L"C:\\Windows\\System32\\dpnet.dll", L"C:\\Windows\\System32\\dpnhupnp.dll", L"C:\\Windows\\System32\\atl.dll", L"C:\\Windows\\System32\\vbscript.dll",
-        L"C:\\Windows\\System32\\scrrun.dll", L"C:\\Windows\\System32\\vulkan-1.dll", L"C:\\Windows\\System32\\opencl.dll", L"C:\\Windows\\System32\\msiexec.exe",
+        L"C:\\Windows\\System32\\dpnet.dll", L"C:\\Windows\\System32\\dpnhupnp.dll", L"C:\\Windows\\System32\\atl.dll",
+        L"C:\\Windows\\System32\\vulkan-1.dll", L"C:\\Windows\\System32\\opencl.dll", L"C:\\Windows\\System32\\msiexec.exe",
     };
     for (unsigned i = 0; i < sizeof same / sizeof *same; i++) file_version(same[i], MAKELONG(0, 10));
     file_version(L"C:\\Windows\\System32\\jscript.dll", MAKELONG(2, 6));

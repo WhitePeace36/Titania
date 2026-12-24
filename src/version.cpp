@@ -590,13 +590,13 @@ static WINAPI DWORD tt_GetFileVersionInfoSizeA(LPCSTR file, DWORD *handle) { tt:
 static bool file_of_windows(LPCWSTR file)
 {
     /* these tell every program the same on Windows (run22 p42_versions.tsv): DirectPlay's 10.0, and files with a version of another kind (atl.dll
-     * 3.5.2284), for which Titania has 10.0. vbscript and scrrun: not recorded */
+     * 3.5.2284), for which Titania has 10.0 */
     static const char *const same[] = {
         "dplayx.dll", "dpnet.dll", "dpnaddr.dll", "dpnhpast.dll", "dpnhupnp.dll", "dpnlobby.dll", "dpwsockx.dll", "advpack.dll", "atl.dll", "atmlib.dll",
         "cabinet.dll", "chakra.dll", "comsvcs.dll", "crtdll.dll", "difxapi.dll", "dxtrans.dll", "iccvid.dll", "icu.dll", "icuin.dll", "icuuc.dll", "ieproxy.dll",
         "inetcpl.cpl", "inseng.dll", "jsproxy.dll", "l3codeca.acm", "lz32.dll", "mapi32.dll", "mapistub.dll", "msdelta.dll", "msiexec.exe", "msisip.dll",
         "msls31.dll", "mspatcha.dll", "msscript.ocx", "msvcirt.dll", "msvcrt20.dll", "mtxdm.dll", "newdev.dll", "oleacc.dll", "opencl.dll", "propsys.dll",
-        "qasf.dll", "qmgr.dll", "riched20.dll", "rometadata.dll", "scrrun.dll", "uiautomationcore.dll", "url.dll", "vbscript.dll", "vulkan-1.dll",
+        "qasf.dll", "qmgr.dll", "riched20.dll", "rometadata.dll", "uiautomationcore.dll", "url.dll", "vulkan-1.dll",
         "winsqlite3.dll", "wuapi.dll", "wuaueng.dll", "xolehlp.dll",
     };
     typedef DWORD (WINAPI *gfp_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
