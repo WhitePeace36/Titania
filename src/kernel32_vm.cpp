@@ -128,7 +128,9 @@ static uint64_t *vm_gen_page;   /* atomic */
 static int vm_gen_memfd = -1;
 static inline void vm_changed(void) { if (uint64_t *g = __atomic_load_n(&vm_gen_page, __ATOMIC_ACQUIRE)) __atomic_add_fetch(g, 1, __ATOMIC_RELEASE); }
 struct vm_change { vm_change() = default; vm_change(const vm_change &) = delete; ~vm_change() { vm_changed(); } };
-static constexpr int HIDDEN_MAX = 8192;
+/* a thread, a heap and a write watch take some each; what is not used costs no memory. (Bug: 8192, and VirtualQuery showed the
+ * runtime's memory behind that as the program's.) shortcut: what comes after these is not hidden; a table that grows if a program has so many threads */
+static constexpr int HIDDEN_MAX = TT_64 ? 131072 : 65536;
 /* Sorted, merged non-overlapping hidden spans published under hidden_seq (matching elf_spans) for
  * O(log N) binary-search readers; raw exact entries stay sorted under leaf mutex hidden_lock so
  * overlapping hide/unhide pairs never lose sibling spans. */
@@ -2427,6 +2429,7 @@ void tt_memory_mark_secured(void *alloc_base) { mark_allocation(alloc_base, REG_
  * commit was rebuilt from the data file after the last view was unmapped (committed pages never written came back
  * reserved). (mem_lock; the fault path's first look at nrviews is unlocked) */
 struct rsec { uint64_t pages; uint64_t *bits; uint64_t gen; int refs; bool shared; int fd; /* a file's view: tt_memory_file_view_section */
+              uint64_t covered;    /* fd: the pages below this are committed (rsec_cover_file) */
               uint64_t tail_gen;   /* a SEC_COMMIT file's view: its pages past the file read committed while gen is this */
               rsec *dead_next; };
 struct reserve_view { uint8_t *base; size_t size; uint64_t off; DWORD prot; rsec *sec; uint64_t seen_gen; };
@@ -2461,6 +2464,17 @@ static uint64_t rsec_next(const rsec *s, uint64_t pg, uint64_t end, bool set)
     }
     return end;
 }
+/* where the committed run that page pg lies in begins, not below lo */
+static uint64_t rsec_run_start(const rsec *s, uint64_t pg, uint64_t lo)
+{
+    if (s->shared) return lo;
+    while (pg > lo) {
+        if (!(pg & 63) && pg - lo >= 64 && s->bits[(pg >> 6) - 1] == ~0ull) pg -= 64;
+        else if (s->bits[(pg - 1) >> 6] >> ((pg - 1) & 63) & 1) pg--;
+        else break;
+    }
+    return pg;
+}
 /* a SEC_RESERVE section's commit state for a section of size bytes, one reference (NULL: no memory) */
 void *tt_memory_section_new(uint64_t size)
 {
@@ -2469,7 +2483,7 @@ void *tt_memory_section_new(uint64_t size)
     rsec *s = (rsec *)calloc(1, sizeof *s);
     uint64_t *bits = s ? (uint64_t *)calloc((size_t)words + 1, 8) : nullptr;
     if (!bits) { free(s); return nullptr; }
-    *s = (rsec){ pages, bits, 1, 1, false, -1, 0, nullptr };
+    *s = (rsec){ pages, bits, 1, 1, false, -1, 0, 0, nullptr };
     return s;
 }
 /* a MEM_RESERVE view of a file's data section (ntdll_vm.cpp map_view): commit state over the section's first size
@@ -2493,6 +2507,7 @@ void *tt_memory_file_view_section(int fd, uint64_t size, uint64_t file_size, boo
     uint64_t n = std::min(s->pages, (file_size + 0xFFF) >> 12);
     memset(s->bits, 0xFF, (size_t)(n >> 6) * 8);
     if (n & 63) s->bits[n >> 6] = (1ull << (n & 63)) - 1;
+    s->covered = n;
     return s;
 }
 bool tt_memory_section_extend(void *sec, uint64_t new_size)
@@ -2615,11 +2630,12 @@ static void rsec_cover_file(rsec *s)
     if (fstat(s->fd, &st)) return;
     uint64_t n = std::min(s->pages, ((uint64_t)st.st_size + 0xFFF) >> 12);
     bool changed = false;
-    for (uint64_t p = 0; p < n; p++) {
+    for (uint64_t p = s->covered; p < n; p++) {   /* (bug: from 0, 218 us for each VirtualQuery with a file of 64 GB) */
         uint64_t &w = s->bits[p >> 6], m = 1ull << (p & 63);
         if (!(p & 63) && n - p >= 64) { changed |= w != ~0ull; w = ~0ull; p += 63; continue; }
         changed |= !(w & m); w |= m;
     }
+    if (n > s->covered) s->covered = n;   /* (committed pages stay so, also when the file is shortened) */
     if (changed) s->gen++;
 }
 /* committing [.., end) of reserve view k of a file (rsec fd): the file offset the file must reach first */
@@ -2675,7 +2691,7 @@ void tt_memory_section_shared(void *sec)
 /* the touch of a page of a reserve view (fault handler): true when the access may be retried, the page now committed
  * (another view committed it since) with a protection that allows it. Not for any committed page: a write to a
  * read-only or no-access one is the program's access violation at once (as the guard path's check). The pick-up
- * splits at most one region into three: region_insert keeps that slack, so the handler never reallocates. */
+ * takes one run and splits at most one region into three: region_insert keeps that slack, so the handler never reallocates. */
 static bool rview_fault(void *addr, int access)
 {
     if (!__atomic_load_n(&nrviews, __ATOMIC_ACQUIRE) || __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return false;
@@ -2693,8 +2709,15 @@ static bool rview_fault(void *addr, int access)
     region_node *n = k >= 0 ? region_find(pg) : NULL;
     if (n && n->r.state == MEM_RESERVE) {
         region_in_fault = true;
-        if (rviews[k].sec->fd >= 0) rsec_cover_file(rviews[k].sec);
-        if (rview_pick_up(k, pg, 0x1000)) n = region_find(pg);
+        const reserve_view &v = rviews[k];
+        if (v.sec->fd >= 0) rsec_cover_file(v.sec);
+        /* all committed pages around it that this view still has reserved: one run, one mapping (bug: page by page, a signal for each) */
+        auto page_at = [&v](const uint8_t *a) { return (v.off + (uint64_t)(a - v.base)) >> 12; };
+        const uint64_t p = page_at(pg), lo = page_at(std::max(n->r.base, v.base)), hi = page_at(std::min(n->r.base + n->r.size, v.base + v.size)), end = rsec_next(v.sec, p, hi, false);
+        if (end > p) {
+            const uint64_t from = rsec_run_start(v.sec, p, lo);
+            if (rview_pick_up(k, pg - ((p - from) << 12), (size_t)((end - from) << 12))) n = region_find(pg);
+        }
         region_in_fault = false;
     }
     DWORD acc = n && n->r.state == MEM_COMMIT && !(n->r.prot & 0x100) ? n->r.prot & 0xFF : 0x01;
@@ -2828,7 +2851,12 @@ static inline void vm_free_update(vm_free_node *n)
 }
 static inline void vm_free_update_up(vm_free_node *n)
 {
-    while (n) { vm_free_update(n); n = n->parent; }
+    while (n) {
+        const uintptr_t most = n->max_len;
+        vm_free_update(n);
+        if (n->max_len == most) return;   /* (only bounds change here, no height: nothing for the ranges above it) */
+        n = n->parent;
+    }
 }
 static inline int vm_free_bf(const vm_free_node *n) { return vm_free_h(n->left) - vm_free_h(n->right); }
 static vm_free_node *vm_free_rot_left(vm_free_node *x)
@@ -2968,7 +2996,7 @@ static bool vm_cut(vm_free_node *n, uintptr_t a, uintptr_t e)
     } else {
         vm_free_erase(n);
     }
-    __atomic_fetch_sub(&vm_free_bytes, e - a, __ATOMIC_RELAXED);
+    if (TT_64) __atomic_fetch_sub(&vm_free_bytes, e - a, __ATOMIC_RELAXED);
     return true;
 }
 /* [a, e), inside one pool, is free again. A range that is (partly) free already is a caller's bug: left alone. */
@@ -2994,7 +3022,7 @@ static void vm_give(uintptr_t a, uintptr_t e)
     } else {
         if (!vm_free_insert(a, e)) return;   /* out of memory for the tree: the range stays reserved, unused */
     }
-    __atomic_fetch_add(&vm_free_bytes, e - a, __ATOMIC_RELAXED);
+    if (TT_64) __atomic_fetch_add(&vm_free_bytes, e - a, __ATOMIC_RELAXED);
 }
 static uintptr_t vm_place_lo(vm_free_node *n, size_t span, uintptr_t lo, uintptr_t hi, size_t align, vm_free_node **out)
 {
@@ -3088,67 +3116,69 @@ static int host_vma_range_fast(uintptr_t a, uintptr_t *lo, uintptr_t *hi);
  * below 2 GiB until that is full. Linux places top-down from 0xF7xxxxxx, so every VirtualAlloc and heap block was
  * above 2 GiB, which code that keeps a pointer in 31 bits does not survive (mio puts a named pipe's token, a tokio
  * pointer, into the completion key as token << 1 | 1: tokio's named-pipe tests crashed on the cut-off address).
- * The next free 64 KiB-aligned gap below 2 GiB (next fit, then once more from the bottom); NULL: none there (the
- * kernel places it). At most 4096 mappings looked at per call (out of budget: the next call goes on from there);
- * after a full scan found nothing, the next 64 requests as large go to the kernel at once (a program that has filled
- * the low 2 GiB does not pay a scan per allocation) until a VM free below 2 GiB (vm_low_freed). mem_lock held.
+ * The lowest gap below 2 GiB that fits, as on Windows. vm_free_root is here what is free below 2 GiB as far as this knows: it begins as
+ * all of it, what turns out to be taken (the program's image, memory at an address of the program's choice, the host's) is cut out
+ * when it is met, and what is freed comes back (vm_low_freed). Only a guess: the mapping itself never replaces anything. Bug: a
+ * walk through up to 4096 mappings, one PROCMAP_QUERY each, for every VirtualAlloc after a VirtualFree.
+ * NULL: none there (the kernel places it), or 4096 mappings met in this call (the next one goes on from there). What the
+ * host itself unmapped is found by beginning again, at every 65th request for which there is no room. mem_lock held.
  * shortcut: without PROCMAP_QUERY (kernels before 6.11) the kernel places it; parse /proc/self/maps if that matters. */
-static uintptr_t vm_low_next = 0x10000;
-static unsigned vm_low_skip; static uintptr_t vm_low_miss;
+static constexpr uintptr_t VM_LOW_TOP = 0x80000000u;
+static bool vm_low_known;
+static unsigned vm_low_skip;
 static uintptr_t vm_exe_lo, vm_exe_hi;   /* the program's image at its preferred base (tt_address_space_init): Windows maps it
                                           * before anything else, so what the runtime allocates first must not take it */
+/* a place for span bytes, in free range *n; look: the kernel is asked, too. 0: none */
+static uintptr_t vm_low_place(size_t span, bool look, vm_free_node **n)
+{
+    for (int budget = 4096; budget > 0; budget--) {
+        const uintptr_t a = vm_place_lo(vm_free_root, span, 0x10000, VM_LOW_TOP - 1, 0x10000, n);
+        if (!a) {
+            if (vm_low_skip) { vm_low_skip--; return 0; }
+            vm_low_skip = 64;
+            while (vm_free_root) vm_free_erase(vm_free_root);
+            if (!(vm_low_known = vm_free_insert(0x10000, VM_LOW_TOP))) return 0;
+            continue;
+        }
+        uintptr_t lo = vm_exe_lo, hi = vm_exe_hi;
+        if (a >= hi || a + span <= lo) {
+            if (!look) return a;
+            const int r = host_vma_range_fast(a, &lo, &hi);
+            if (r < 0) return 0;
+            if (!r || lo >= a + span) return a;
+        }
+        if (!vm_cut(*n, std::max((*n)->lo, lo & ~(uintptr_t)0xFFFF), hi < (*n)->hi ? up64k(hi) : (*n)->hi)) return 0;
+    }
+    return 0;
+}
 static void *map_low(size_t size, int prot)
 {
-    constexpr uintptr_t top = 0x80000000u;
-    uintptr_t span = up64k(size);
-    if (tt_max_app_address() < top || span < size || span > top - 0x10000) return NULL;   /* not large-address-aware: below 2 GiB already */
-    if (vm_low_skip && span >= vm_low_miss) { vm_low_skip--; return NULL; }
-    /* Direct MAP_FIXED_NOREPLACE fast path for 64 KiB-multiple allocations: skips PROCMAP_QUERY when vm_low_next is free. */
-    if (size == span && vm_low_next >= 0x10000 && span <= top - vm_low_next &&
-        !(vm_low_next < vm_exe_hi && vm_low_next + span > vm_exe_lo)) {
-        void *p = mmap((void *)vm_low_next, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0);
-        if (p == (void *)vm_low_next) { vm_low_next += span; return p; }
+    const uintptr_t span = up64k(size);
+    if (tt_max_app_address() < VM_LOW_TOP || span < size || span > VM_LOW_TOP - 0x10000) return NULL;   /* not large-address-aware: below 2 GiB already */
+    for (int tries = 0; tries < 8; tries++) {   /* (a host thread may map there meanwhile) */
+        vm_free_node *n;
+        const uintptr_t a = vm_low_place(span, tries || size != span, &n);   /* (the mapping itself tells whether all of its units are free) */
+        if (!a) return NULL;
+        void *p = mmap((void *)a, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0);
+        if (p == (void *)a) { vm_cut(n, a, a + span); return p; }
         if (p != MAP_FAILED) { munmap(p, size); return NULL; }   /* a kernel without MAP_FIXED_NOREPLACE */
         if (errno != EEXIST) return NULL;
     }
-    int budget = 4096;
-    for (int pass = 0; pass < 2; pass++) {
-        uintptr_t a = pass ? 0x10000 : vm_low_next, stop = pass ? vm_low_next : top;
-        while (a < stop && span <= top - a && budget-- > 0) {
-            if (a < vm_exe_hi && a + span > vm_exe_lo) { a = up64k(vm_exe_hi); continue; }
-            uintptr_t vlo = 0, vhi = 0;
-            int r = host_vma_range_fast(a, &vlo, &vhi);
-            if (r < 0) return NULL;
-            if (!r || vlo >= a + span) {   /* [a, a + span) is free */
-                void *p = mmap((void *)a, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0);
-                if (p == (void *)a) { vm_low_next = a + span; return p; }
-                if (p != MAP_FAILED) { munmap(p, size); return NULL; }   /* a kernel without MAP_FIXED_NOREPLACE */
-                if (errno != EEXIST) return NULL;
-                continue;   /* a host thread mapped there meanwhile: look again */
-            }
-            if (vhi >= top) break;
-            a = up64k(vhi);
-        }
-        if (budget < 0) {   /* not a full scan (bug: it tripped the skip, and with many low mappings no request was ever placed low again) */
-            vm_low_next = a < top ? a : 0x10000;
-            return NULL;
-        }
-    }
-    vm_low_skip = 64; vm_low_miss = span;
     return NULL;
 }
 #endif
-/* [lo, ...) was freed: map_low may find room below 2 GiB again. mem_lock held. */
-static inline void vm_low_freed(uintptr_t lo)
+/* [lo, hi) was freed: map_low may find room there again. mem_lock held. */
+static inline void vm_low_freed(uintptr_t lo, uintptr_t hi)
 {
 #ifdef __i386__
-    if (lo < 0x80000000u) {
-        vm_low_skip = 0;
-        if (lo >= 0x10000u && !(lo & 0xFFFFu) && lo < vm_low_next)
-            vm_low_next = lo;
-    }
+    if (!vm_low_known || lo >= VM_LOW_TOP) return;
+    lo &= ~(uintptr_t)0xFFFF;
+    hi = hi < VM_LOW_TOP ? up64k(hi) : VM_LOW_TOP;
+    /* (what was believed to be free although it was not: memory at an address of the program's choice) */
+    for (vm_free_node *n; (n = vm_free_at(lo)) && n->lo < hi; vm_free_erase(n)) { lo = std::min(lo, n->lo); hi = std::max(hi, n->hi); }
+    vm_give(lo, hi);
 #else
-    (void)lo;
+    (void)lo, (void)hi;
 #endif
 }
 /* Anonymous private memory for the program, mem_lock held: size bytes (pages) at addr (a 64 KiB boundary), or,
@@ -3388,7 +3418,7 @@ static bool map_afresh_locked(uint8_t *a, size_t size, vm_away &away)
 static void vm_release_subrange_locked(uint8_t *a, size_t sz, bool anon)
 {
     uintptr_t lo = (uintptr_t)a, hi = lo + sz;
-    vm_low_freed(lo);
+    vm_low_freed(lo, hi);
     uintptr_t u_lo = lo & ~(uintptr_t)0xFFFFu, u_hi = up64k(hi);
     /* O(1) fast paths: outside every pool, or inside one pool with no surviving region in its 64 KiB units */
     int pool = vm_npool ? vm_pool_of(u_lo, u_hi) : -1;
@@ -3429,7 +3459,7 @@ static void vm_release_subrange_locked(uint8_t *a, size_t sz, bool anon)
 static void vm_unmap_locked(void *addr, size_t size, bool anon = false)
 {
     uintptr_t a = (uintptr_t)addr, e = up64k(a + size);
-    vm_low_freed(a);
+    vm_low_freed(a, e);
     if (vm_npool && vm_pool_of(a, e) >= 0) {
         /* A free range of a pool must be a fresh reservation: vm_map_locked only changes its protection. Bug: a
          * failed re-reservation (ENOMEM: the kernel's limit on the number of mappings, when the range has to be cut
@@ -4112,7 +4142,8 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
             if (type & MEM_COMMIT) placeholder_again();
             mem_lock_leave(); *err = 50 /* ERROR_NOT_SUPPORTED */; return NULL;
         }
-        rput(n->r.flags, (uint16_t)(8u | ((type & 0x200000) ? REG_F_WRITE_WATCH : 0u)));   /* replaced placeholder: MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER may revert it */
+        if (type & 0x400000) rput(n->r.awe_gen, __atomic_fetch_add(&g_awe_region_gen, 1, __ATOMIC_RELAXED));
+        rput(n->r.flags, (uint16_t)(8u | ((type & 0x400000) ? 2u : 0u) | ((type & 0x200000) ? REG_F_WRITE_WATCH : 0u)));   /* replaced placeholder: MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER may revert it */
         rput(n->r.alloc_prot, prot);
         rput(n->r.state, (DWORD)((type & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE));
         rput(n->r.prot, (DWORD)((type & MEM_COMMIT) ? prot : 0));
@@ -4383,6 +4414,7 @@ template <bool TR> static NTSTATUS virtual_free_as(void *addr, SIZE_T size, DWOR
             }
             if (a_pg != ab || sz != total) { mem_lock_leave(); return (NTSTATUS)0xC0000018; }
             if (!map_afresh_locked(ab, total, away)) { mem_lock_leave(); return (NTSTATUS)0xC0000017; }
+            if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; awe_released_gen = rget(n->r.awe_gen); }
             if (n->r.flags & REG_F_WRITE_WATCH) {
                 extern void tt_write_watch_remove(void *base);
                 tt_write_watch_remove(ab);
@@ -4434,7 +4466,7 @@ template <bool TR> static NTSTATUS virtual_free_as(void *addr, SIZE_T size, DWOR
                 /* Pool VA [u_lo, u_hi): mprotect(PROT_NONE) first revokes access atomically (blocking concurrent stale
                  * writers and merging split VMAs), then MADV_DONTNEED drops pages cleanly; VirtualLock/mlock falls back
                  * to mmap(MAP_FIXED). Untouched MEM_RESERVE allocations need zero syscalls. */
-                vm_low_freed(lo);
+                vm_low_freed(lo, hi);
                 bool ok = true;
                 if (had_commit) {
                     ok = (mprotect(ab, total, PROT_NONE) == 0 && madvise(ab, total, MADV_DONTNEED) == 0) ||
@@ -4506,7 +4538,7 @@ template <bool TR> static NTSTATUS virtual_free_as(void *addr, SIZE_T size, DWOR
         }
     } else {
         if (n->r.flags & 2) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
-        if (n->r.flags & 4) { mem_lock_leave(); return (NTSTATUS)0xC0000018; }   /* STATUS_CONFLICTING_ADDRESSES: cannot decommit a placeholder */
+        if (n->r.flags & 4) { mem_lock_leave(); return (NTSTATUS)0xC00000A0; }   /* a placeholder: STATUS_MEMORY_NOT_ALLOCATED (Win11 26100) */
         SIZE_T req_size = size;
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
         if (!size) {   /* size 0: the whole allocation, and only from its base (Windows; bug: to the end of one region) */

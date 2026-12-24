@@ -373,7 +373,10 @@ uintptr_t find_gap(uintptr_t lo, uintptr_t hi, SIZE_T size, SIZE_T align, bool t
 {
     for (int round = 1;; round++) {   /* (freed pages take address space for a moment) */
         const uint32_t seen = tt_vm_away_seen();
-        uintptr_t at = find_gap_once(lo, hi, size, align, top_down);
+        uintptr_t at = 0;
+        /* the highest place: from the top down in growing windows (bug: always through all mappings from lo on) */
+        if (top_down) for (uint64_t w = 64u << 20; !at && w < hi - lo; w <<= 3) at = find_gap_once(hi - (uintptr_t)w + 1, hi, size, align, true);
+        if (!at) at = find_gap_once(lo, hi, size, align, top_down);
         if (at || round == 8 || !tt_vm_away_wait(seen)) return at;
     }
 }
@@ -1525,11 +1528,14 @@ static NTSTATUS nt_allocate_virtual_memory_ex_impl(HANDLE process, void **base, 
     if (NTSTATUS st = ext_params(params, count, &req)) return st;
     if (type & (0x40000 /* MEM_RESERVE_PLACEHOLDER */ | 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) {
         /* Placeholders: reserved with MEM_RESERVE | MEM_RESERVE_PLACEHOLDER [| MEM_TOP_DOWN] and PAGE_NOACCESS,
-         * replaced at their address with MEM_RESERVE [| MEM_COMMIT] [| MEM_WRITE_WATCH] [| MEM_LARGE_PAGES] | MEM_REPLACE_PLACEHOLDER. */
+         * replaced at their address with MEM_RESERVE [| MEM_COMMIT] [| MEM_WRITE_WATCH] [| MEM_LARGE_PAGES] | MEM_REPLACE_PLACEHOLDER,
+         * or with MEM_RESERVE | MEM_PHYSICAL | MEM_REPLACE_PLACEHOLDER and PAGE_READWRITE (Win11 26100; PAGE_READONLY: C000009A). */
         bool reserve = type & 0x40000, replace = type & 0x4000;
         if (reserve == replace || !(type & MEM_RESERVE_)) return ST_INVALID_PARAMETER;
         if (reserve && ((type & ~(MEM_RESERVE_ | 0x40000u | 0x100000u)) || prot != 1 /* PAGE_NOACCESS */)) return ST_INVALID_PARAMETER;
-        if (replace && ((type & ~(MEM_RESERVE_ | MEM_COMMIT_ | 0x4000u | 0x200000u | 0x20000000u)) || !local_base)) return ST_INVALID_PARAMETER;
+        const bool physical = replace && type == (MEM_RESERVE_ | 0x4000u | 0x400000u) && (prot == 2 || prot == 4);
+        if (replace && (((type & ~(MEM_RESERVE_ | MEM_COMMIT_ | 0x4000u | 0x200000u | 0x20000000u)) && !physical) || !local_base)) return ST_INVALID_PARAMETER;
+        if (physical && prot == 2) return (NTSTATUS)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
         if (pid) return ST_NOT_SUPPORTED;
     }
     if (pid) {   /* another process: an upper limit can be placed there; a lower one or an alignment not (yet) */

@@ -11056,3 +11056,6 @@ src/kuser.cpp                       ^test_suspend_debug_1440\b
 src/util/parked_stop.h              ^test_suspend_debug_1440\b
 src/util/known_wait.h               ^test_suspend_debug_1440\b
 tests/test_suspend_debug_1440.c     ^test_suspend_debug_1440\b
+tests/test_vm_places_1440.c    ^test_vm_places_1440\b
+src/kernel32_vm.cpp            ^test_vm_places_1440\b
+src/ntdll_vm.cpp               ^test_vm_places_1440\b

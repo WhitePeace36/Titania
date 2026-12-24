@@ -396,11 +396,13 @@ static void test_virtual_placeholders(void)
               "RESERVE_PLACEHOLDER|MEM_WRITE_WATCH must fail");
         CHECK(pAllocEx(self, &bad, &bsz, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER | MEM_LARGE_PAGES, PAGE_NOACCESS, NULL, 0) == (NTSTATUS)0xC000000D,
               "RESERVE_PLACEHOLDER|MEM_LARGE_PAGES must fail");
-        /* L4: MEM_DECOMMIT on an uncommitted placeholder -> STATUS_CONFLICTING_ADDRESSES */
-        CHECK(pFree(self, &p1, &sz, MEM_DECOMMIT) == (NTSTATUS)0xC0000018, "MEM_DECOMMIT on placeholder must fail");
-        /* M2: MEM_REPLACE_PLACEHOLDER | MEM_PHYSICAL must fail */
-        CHECK(pAllocEx(self, &p1, &sz, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_PHYSICAL, PAGE_READWRITE, NULL, 0) == (NTSTATUS)0xC000000D,
-              "REPLACE_PLACEHOLDER|MEM_PHYSICAL must fail");
+        /* L4: MEM_DECOMMIT on an uncommitted placeholder -> STATUS_MEMORY_NOT_ALLOCATED (Windows 11 26100: own-tests of this line, x64 and x86) */
+        CHECK(pFree(self, &p1, &sz, MEM_DECOMMIT) == (NTSTATUS)0xC00000A0, "MEM_DECOMMIT on placeholder must fail");
+        /* M2: MEM_REPLACE_PLACEHOLDER | MEM_PHYSICAL: PAGE_READONLY fails, PAGE_READWRITE works (Windows 11 26100: own-tests of this line, RUN20 DN 4) */
+        CHECK(pAllocEx(self, &p1, &sz, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_PHYSICAL, PAGE_READONLY, NULL, 0) == (NTSTATUS)0xC000009A,
+              "REPLACE_PLACEHOLDER|MEM_PHYSICAL|PAGE_READONLY must fail");
+        CHECK(pAllocEx(self, &p1, &sz, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_PHYSICAL, PAGE_READWRITE, NULL, 0) == 0 && p1 == addr && sz == 0x10000,
+              "REPLACE_PLACEHOLDER|MEM_PHYSICAL");
     }
 
     /* Win32 VirtualFree rejects plain MEM_RELEASE with size != 0 */
