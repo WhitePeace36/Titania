@@ -1312,7 +1312,7 @@ tt_manual_builtin_tramp:
 
 /* fill the CONTEXT at %eax with the current registers (Eip/Esp are fixed up by the caller);
  * clobbers %ecx */
-.macro SAVE32
+.macro SAVE32 cfi=0
     movl $0x10007, 0x00(%eax)          /* CONTEXT_FULL */
     movl %edi, 0x9c(%eax)
     movl %esi, 0xa0(%eax)
@@ -1320,7 +1320,13 @@ tt_manual_builtin_tramp:
     movl %edx, 0xa8(%eax)
     movl %ebp, 0xb4(%eax)
     pushfl
+.if \cfi
+    .cfi_adjust_cfa_offset 4
+.endif
     popl 0xc0(%eax)
+.if \cfi
+    .cfi_adjust_cfa_offset -4
+.endif
     movl $0, %ecx                      /* (not xorl: RtlCaptureContext leaves the caller's flags alone, as Windows') */
     movw %cs, %cx;  movl %ecx, 0xbc(%eax)
     movw %ss, %cx;  movl %ecx, 0xc8(%eax)
@@ -1562,13 +1568,15 @@ tt_SetThreadContext:
 tt_RaiseException:
     .cfi_startproc
     subl $CTX, %esp
+    .cfi_def_cfa_offset CTX + 4
     movl %eax, 0xb0(%esp)
     movl %ecx, 0xac(%esp)
     movl %esp, %eax
-    SAVE32
+    SAVE32 1
     movl CTX(%esp), %ecx;    movl %ecx, 0xb8(%esp)     /* Eip: our return address */
     leal CTX+20(%esp), %ecx; movl %ecx, 0xc4(%esp)     /* Esp after "ret 16" */
     movl %esp, %edx
+    .cfi_def_cfa %edx, CTX + 4
     andl $-16, %esp
     subl $12, %esp
     pushl %edx                                         /* ctx */
@@ -1588,13 +1596,15 @@ tt_RaiseException:
 tt_RtlRaiseException:
     .cfi_startproc
     subl $CTX, %esp
+    .cfi_def_cfa_offset CTX + 4
     movl %eax, 0xb0(%esp)
     movl %ecx, 0xac(%esp)
     movl %esp, %eax
-    SAVE32
+    SAVE32 1
     movl CTX(%esp), %ecx;    movl %ecx, 0xb8(%esp)
     leal CTX+8(%esp), %ecx;  movl %ecx, 0xc4(%esp)     /* Esp after "ret 4" */
     movl %esp, %edx
+    .cfi_def_cfa %edx, CTX + 4
     andl $-16, %esp
     subl $8, %esp
     pushl %edx
@@ -1613,13 +1623,15 @@ tt_RtlRaiseException:
 tt_RtlUnwind:
     .cfi_startproc
     subl $CTX, %esp
+    .cfi_def_cfa_offset CTX + 4
     movl %eax, 0xb0(%esp)
     movl %ecx, 0xac(%esp)
     movl %esp, %eax
-    SAVE32
+    SAVE32 1
     movl CTX(%esp), %ecx;    movl %ecx, 0xb8(%esp)
     leal CTX+20(%esp), %ecx; movl %ecx, 0xc4(%esp)     /* Esp after "ret 16" */
     movl %esp, %edx
+    .cfi_def_cfa %edx, CTX + 4
     andl $-16, %esp
     subl $12, %esp
     pushl %edx

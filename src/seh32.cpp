@@ -1680,12 +1680,17 @@ extern "C" void *tt_stack_zone_return(tt_thread *t, void **addr);
 /* the runtime's code touched the zone at the end of the stack: where its return address into the program's code
  * lies (see seh.cpp) */
 static bool program_code(uintptr_t ip) { return ip && !in_host_code(ip) && (tt::with_module_by_addr_signal((void *)ip, [](tt_module *m) { return m != nullptr; }) || tt_vm_program_prot((const void *)ip) >= 0); }
-struct ret_walk { void **slot; int frames; uintptr_t after; };   /* after: the runtime's own frames count too, behind the one at this address (1: passed) */
+extern "C" const char seh32_nonret_start[] __asm__("tt_NtContinue"), seh32_nonret_end[] __asm__("tt_raise32_end");   /* seh_asm.S: NtContinue..RtlUnwind */
+struct ret_walk { void **slot; int frames; uintptr_t after; bool sig; };   /* after: the runtime's own frames count too, behind the one at this address (1: passed) */
 static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
 {
     ret_walk *w = (ret_walk *)arg;
-    uintptr_t ip = (uintptr_t)_Unwind_GetIP(uc);
+    int before = 0;
+    uintptr_t ip = (uintptr_t)_Unwind_GetIPInfo(uc, &before);
     if (!ip || ++w->frames > 8192) return _URC_END_OF_STACK;   /* (128 were too few for a compiler in a graphics driver) */
+    if (before) { if (w->sig) return _URC_END_OF_STACK; w->sig = true; }   /* an outer signal frame (KiUserExceptionDispatcher): not a returning call */
+    /* non-returning stubs (NtContinue..RtlUnwind): never arm a pending overflow on a caller slot that is not returned to */
+    if (ip - (uintptr_t)seh32_nonret_start < (uintptr_t)(seh32_nonret_end - seh32_nonret_start)) return _URC_END_OF_STACK;
     const bool own = w->after == 1 && tt_code_is_titania((void *)ip);
     if (w->after == ip) w->after = 1;
     if (own || program_code(ip) || ip == (uintptr_t)tt_pe_ret_tramp) { if (w->frames > 1) w->slot = (void **)((uintptr_t)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
@@ -1701,7 +1706,7 @@ static void **program_return_slot(tt_thread *t, uintptr_t sp, uintptr_t after = 
      * jumps back here). */
     if (sigsetjmp(jb, 1) == 0) {
         tt_unwind_guard = &jb;
-        ret_walk w = { NULL, 0, after };
+        ret_walk w = { NULL, 0, after, false };
         _Unwind_Backtrace(ret_frame, &w);
         if (w.slot && (uintptr_t)w.slot >= sp && (uint8_t *)w.slot < *(uint8_t **)(t->teb + TEB_StackBase) && !((uintptr_t)w.slot & 3)
             && (program_code((uintptr_t)*w.slot) || (after && tt_code_is_titania(*w.slot)) || *w.slot == (void *)tt_pe_ret_tramp)) found = w.slot;
