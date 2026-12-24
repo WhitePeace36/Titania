@@ -137,10 +137,7 @@ static void publish_page(const std::string &f)
     std::string path = f + ".t";
     unlink(path.c_str());
     int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    int full = EINTR;   /* allocated now: a hole in a full file system would be a SIGBUS at the first thread, here and in every reader */
-    while (fd >= 0 && full == EINTR) full = posix_fallocate(fd, 0, sizeof(tt_proc_page));
-    if (fd >= 0 && full) errno = full;
-    void *m = fd >= 0 && !full ? mmap(NULL, sizeof(tt_proc_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    void *m = fd >= 0 && tt_fd_fill(fd, sizeof(tt_proc_page)) ? mmap(NULL, sizeof(tt_proc_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     if (m == MAP_FAILED) TT_TRACE("process list: %s: %s\n", path.c_str(), strerror(errno));
     if (fd >= 0) close(fd);
     if (m == MAP_FAILED) { if (fd >= 0) unlink(path.c_str()); return; }
@@ -244,8 +241,8 @@ static bool write_entry(const std::string &f, const char *suffix, const tt_proci
                        "\ntid=" + std::to_string(p.main_tid) + "\nwow64=" + std::to_string(p.wow64) + "\ncreated=" + std::to_string(p.create_time) + "\nimage=" + p.image + "\ncmd=" + p.cmd;
     std::string tmp = f + suffix;   /* only ever ours: the name is the process's identity, the suffix says who writes it */
     unlink(tmp.c_str());
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    bool ok = fd >= 0;
+    int fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    bool ok = fd >= 0 && tt_fd_fill(fd, data.size());   /* (a write alone may take a huge page) */
     if (ok) {
         size_t off = 0;
         while (off < data.size()) {
@@ -394,7 +391,7 @@ page_ref map_page(DWORD pid, uint64_t start)
 {
     int fd = open((proc_dir() + "/" + entry_name(pid, tt_pidns_id(), start) + ".t").c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
     struct stat st;
-    void *m = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= (off_t)offsetof(tt_proc_page, ended)
+    void *m = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= (off_t)offsetof(tt_proc_page, ended) && tt_fd_fill(fd, (size_t)st.st_size)
               ? mmap(NULL, sizeof(tt_proc_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;   /* (written: the exit code) */
     if (fd >= 0) close(fd);
     if (m == MAP_FAILED) return nullptr;

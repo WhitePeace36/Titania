@@ -510,13 +510,11 @@ ns *ns_open(const std::string &base, bool create)
             if (!create || (stat_ok && !trusted)) return NULL;
             continue;
         }
-        if ((size_t)a.st_size < sizeof(ns_page)) {
-            if (!create || !tt_fd_fill(fd, sizeof(ns_page))) {
-                lk(fd, F_OFD_SETLK, F_UNLCK, 0);
-                tt_nosuspend_leave();
-                close(fd);
-                return NULL;
-            }
+        if ((!create && (size_t)a.st_size < sizeof(ns_page)) || !tt_fd_fill(fd, sizeof(ns_page))) {   /* (the size alone: its maker found no room) */
+            lk(fd, F_OFD_SETLK, F_UNLCK, 0);
+            tt_nosuspend_leave();
+            close(fd);
+            return NULL;
         }
         void *m = mmap(NULL, sizeof(ns_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         lk(fd, F_OFD_SETLK, F_UNLCK, 0);
@@ -2888,6 +2886,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
     const char *src = (const char *)buf;
     char chunk[8192];
     size_t wtot = 0;
+    tt_fd_fill(fd, n);   /* (writes alone may take a huge page; no room: they say so) */
     while (wtot < n) {
         size_t take = n - wtot > sizeof chunk ? sizeof chunk : (size_t)(n - wtot);
         if (!tt_poke_copy(chunk, src + wtot, take)) {

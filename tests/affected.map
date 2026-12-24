@@ -11095,3 +11095,17 @@ src/util/run_dir.h             ^test_env_rundir_1440 (left|nodir)\b
 src/spawn.cpp                  ^test_env_rundir_1440 nopidfd\b
 tests/test_env_rundir_1440.c   ^test_env_rundir_1440\b
 tests/env_rundir_1440.sh       ^test_env_rundir_1440\b
+# test_huge_files_1440: what names and processes cost where tmpfs gives huge pages, a full runtime folder, the end of a folder watch
+src/file_lock.cpp              ^test_huge_files_1440 (names|full)\b
+src/shobj.cpp                  ^test_huge_files_1440 (names|full)\b
+src/pipe.cpp                   ^test_huge_files_1440 (names|full)\b
+src/spawn.cpp                  ^test_huge_files_1440 (names|full)\b
+src/proclist.cpp               ^test_huge_files_1440 names\b
+src/share.cpp                  ^test_huge_files_1440 names\b
+src/atom.cpp                   ^test_huge_files_1440 names\b
+src/clipboard.cpp              ^test_huge_files_1440 names\b
+src/util/secureboot.h          ^test_huge_files_1440 names\b
+src/kernel32_vm.cpp            ^test_huge_files_1440 own\b
+src/dirwatch.cpp               ^test_huge_files_1440 watch\b
+tests/test_huge_files_1440.c   ^test_huge_files_1440\b
+tests/huge_files_1440.sh       ^test_huge_files_1440\b
