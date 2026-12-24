@@ -1380,12 +1380,13 @@ const char *tt_user_name(void)
         u = NULL;
     }
     /* the host's name: anything a folder name can hold (a '/' or "..": C:\users\<name> would lie elsewhere) */
-    auto usable = [](const char *n) { return n && *n && !strpbrk(n, "/\\:") && strcmp(n, ".") && strcmp(n, "..") && strlen(n) < 128; };
+    auto usable = [](const char *n) { return n && n[strspn(n, ". ")] && !strpbrk(n, "/\\:") && strlen(n) < 128; };
     if (!usable(u)) u = getenv("USER");
     if (!usable(u)) { struct passwd *pw = getpwuid(getuid()); u = pw ? pw->pw_name : nullptr; }
     if (!usable(u)) u = "user";
     char *d = strdup(u);
     if (!d) return "user";   /* out of memory: not cached, the next call tries again */
+    for (size_t l = strlen(d); l > 1 && strchr(". ", d[l - 1]); ) d[--l] = 0;   /* Windows drops them from a path: C:\users\max. was not found */
     const char *expect = NULL;
     if (!cached.compare_exchange_strong(expect, d, std::memory_order_acq_rel)) { free(d); return expect; }
     return d;
