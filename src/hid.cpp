@@ -1521,8 +1521,17 @@ struct tt_hidh {
     uint8_t *ring;                   /* nbuf reports of len[0] bytes */
     uint32_t nbuf, head, count;
     using apc_t = void (WINAPI *)(DWORD, DWORD, void *);
-    struct pend { void *ov; uint8_t *buf; uint64_t issuer /* tt_issuer() */; bool busy; apc_t apc; tt_thread *apc_th; };
+    struct pend {
+        void *ov; uint8_t *buf; uint64_t issuer /* tt_issuer() */; bool busy; apc_t apc; tt_thread *apc_th;
+        uint64_t seq = 0; std::vector<uint8_t> data = {};   /* (writes) */
+    };
     std::deque<pend> pending;
+    std::deque<pend> writes;         /* overlapped output reports; the writer is sending the first */
+    uint64_t wseq;
+    bool usb, sock;                  /* write() waits for a USB transfer; a test root's socket */
+    pthread_cond_t wc;
+    pthread_t wth;
+    bool wth_started, wstop;
     struct sync { uint64_t issuer; bool cancelled; };   /* a synchronous ReadFile (on its caller's stack) */
     std::vector<sync *> syncs;
     bool dead, stop;
@@ -1616,6 +1625,54 @@ static void *reader(void *arg)
     return NULL;
 }
 
+static DWORD xfer_errno(int e) { return e == ENODEV || e == EPIPE || e == ESHUTDOWN || e == ENOTCONN ? 1167 /* ERROR_DEVICE_NOT_CONNECTED */ : e == ETIMEDOUT ? 121 /* ERROR_SEM_TIMEOUT */ : 31 /* ERROR_GEN_FAILURE */; }
+/* sends the overlapped output reports of a USB device in their order. write() comes back when the transfer is over: a
+ * polling interval of the device, up to 5 s when it hangs (bug: the program's thread waited for it) */
+static void *writer(void *arg)
+{
+    tt_hidh *h = (tt_hidh *)arg;
+    std::vector<uint8_t> data;
+    pthread_mutex_lock(&h->m);
+    for (;;) {
+        while (h->writes.empty() && !h->wstop) pthread_cond_wait(&h->wc, &h->m);
+        if (h->writes.empty()) break;
+        uint64_t seq = h->writes.front().seq;
+        data.swap(h->writes.front().data);
+        pthread_mutex_unlock(&h->m);
+        ssize_t r;
+        do r = write(h->fd, data.data(), data.size()); while (r < 0 && errno == EINTR);
+        DWORD e = r < 0 ? xfer_errno(errno) : 0;
+        DWORD st = !e ? 0 : e == 1167 ? ST_NOT_CONNECTED : e == 121 ? 0xC00000B5u /* STATUS_IO_TIMEOUT */ : 0xC0000001u /* STATUS_UNSUCCESSFUL */;
+        pthread_mutex_lock(&h->m);
+        if (!h->writes.empty() && h->writes.front().seq == seq) {   /* else cancelled meanwhile */
+            tt_hidh::pend p = std::move(h->writes.front());
+            h->writes.pop_front();
+            h->completing.begin();
+            pthread_mutex_unlock(&h->m);
+            hid_finish_pend(h->obj, p, st, e ? 0 : (DWORD)data.size());
+            pthread_mutex_lock(&h->m);
+            h->completing.end(&h->c);
+        }
+        if (e && h->wstop) break;   /* closing: what is left would wait for the same dead device */
+    }
+    pthread_mutex_unlock(&h->m);
+    return NULL;
+}
+/* the last CloseHandle: the reports written before still go out (they had, before the writer), then their OVERLAPPEDs are the program's again */
+static void hid_stop_writer(tt_hidh *h)
+{
+    pthread_mutex_lock(&h->m);
+    bool runs = h->wth_started;
+    h->wstop = true;
+    pthread_cond_signal(&h->wc);
+    pthread_mutex_unlock(&h->m);
+    if (!runs) return;
+    pthread_join(h->wth, NULL);
+    h->wth_started = false;
+    for (auto &p : h->writes) hid_finish_pend(h->obj, p, ST_CANCELLED, 0);
+    h->writes.clear();
+}
+
 static int open_node(const char *node, int mode)
 {
     int fd = open(node, mode | O_CLOEXEC);
@@ -1687,6 +1744,10 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
     memcpy(h->ids, c->ids, sizeof h->ids);
     pthread_mutex_init(&h->m, NULL);
     pthread_cond_init(&h->c, NULL);
+    pthread_cond_init(&h->wc, NULL);
+    struct stat st;
+    h->usb = d->iface >= 0;
+    h->sock = h->usb && fd >= 0 && !fstat(fd, &st) && S_ISSOCK(st.st_mode);
     h->nbuf = 32;
     h->ring = ring;
     h->stop_fd = -1;
@@ -1731,16 +1792,34 @@ void tt_hid_release(tt_object *o)
         do { w = write(h->stop_fd, &one, 8); } while (w < 0 && errno == EINTR);
         pthread_join(h->th, NULL);
     }
+    hid_stop_writer(h);
     for (auto &p : h->pending) hid_finish_pend(o, p, ST_CANCELLED, 0);
     if (h->stop_fd >= 0) close(h->stop_fd);
     free(h->ring);
     pthread_mutex_destroy(&h->m);
     pthread_cond_destroy(&h->c);
+    pthread_cond_destroy(&h->wc);
     delete h;
     o->u.file.hid = NULL;
 }
 int tt_hid_handle_dev(tt_object *o) { return o && o->type == TT_OBJ_FILE && o->u.file.hid ? o->u.file.hid->dev : -1; }
 
+/* queues an overlapped request on q (h->m held); false: its OVERLAPPED is gone */
+static bool hid_pend_locked(tt_object *o, std::deque<tt_hidh::pend> &q, OVL *ov, uint8_t *buf, tt_hidh::apc_t apc, tt_thread *apc_th)
+{
+    if (!tt_poke(&ov->InternalHigh, (ULONG_PTR)0) || !tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) return false;
+    if (apc) tt_thread_pin(apc_th);
+    void *hev = nullptr;
+    bool busy = !apc && !tt_is_nt_req(ov) &&
+                (!tt_peek_ptr(&ov->hEvent, &hev) || !((uintptr_t)hev & ~(uintptr_t)1)) &&
+                !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */);
+    if (busy) {
+        __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL);
+    }
+    q.push_back({ ov, buf, tt_issuer(), busy, apc, apc_th });
+    return true;
+}
 BOOL tt_hid_read_ex(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp,
                     void (WINAPI *apc)(DWORD, DWORD, void *), tt_thread *apc_th)
 {
@@ -1765,22 +1844,9 @@ BOOL tt_hid_read_ex(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp,
         return FALSE;
     }
     if (!h->count && !h->dead && ov && o->u.file.overlapped) {
-        if (!tt_poke(&ov->InternalHigh, (ULONG_PTR)0) || !tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
-            pthread_mutex_unlock(&h->m);
-            tt_set_last_error(998 /* ERROR_NOACCESS */);
-            return FALSE;
-        }
-        if (apc) tt_thread_pin(apc_th);
-        void *hev = nullptr;
-        bool busy = !apc && !tt_is_nt_req(ov) &&
-                    (!tt_peek_ptr(&ov->hEvent, &hev) || !((uintptr_t)hev & ~(uintptr_t)1)) &&
-                    !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */);
-        if (busy) {
-            __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
-            __atomic_add_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL);
-        }
-        h->pending.push_back({ ov, (uint8_t *)buf, tt_issuer(), busy, apc, apc_th });
+        bool queued = hid_pend_locked(o, h->pending, ov, (uint8_t *)buf, apc, apc_th);
         pthread_mutex_unlock(&h->m);
+        if (!queued) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         if (apc) return TRUE;
         tt_set_last_error(997 /* ERROR_IO_PENDING */);
         return FALSE;
@@ -1816,17 +1882,20 @@ BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp)
     return tt_hid_read_ex(o, buf, n, nread, ovp, nullptr, nullptr);
 }
 
-/* the pending reads that match (all, the one with ov, or those `only` issued) end with STATUS_CANCELLED; with syncs
- * also the synchronous reads that match (CancelIoEx(h, NULL), not the last CloseHandle) */
+/* the pending reads and writes that match (all, the one with ov, or those `only` issued) end with STATUS_CANCELLED; with syncs
+ * also the synchronous reads that match (CancelIoEx(h, NULL)). Without, it is the last CloseHandle: writes are sent first. A
+ * write that is being sent ends for the program; the transfer itself cannot be stopped, and only uses the writer's copy */
 bool tt_hid_cancel(tt_object *o, void *ov, tt_thread *only, bool syncs)
 {
     tt_hidh *h = o->u.file.hid;
     std::vector<tt_hidh::pend> hit;
     bool any = false;
+    if (!syncs) hid_stop_writer(h);
     pthread_mutex_lock(&h->m);
-    for (size_t i = 0; i < h->pending.size(); )
-        if ((!ov || h->pending[i].ov == ov) && (!only || h->pending[i].issuer == only->serial)) { hit.push_back(h->pending[i]); h->pending.erase(h->pending.begin() + i); }
-        else i++;
+    for (auto *q : { &h->pending, &h->writes })
+        for (size_t i = 0; i < q->size(); )
+            if ((!ov || (*q)[i].ov == ov) && (!only || (*q)[i].issuer == only->serial)) { hit.push_back((*q)[i]); q->erase(q->begin() + (long)i); }
+            else i++;
     if (!hit.empty()) h->completing.begin();
     if (syncs && !ov)
         for (tt_hidh::sync *s : h->syncs) if (!s->cancelled && (!only || s->issuer == only->serial)) { s->cancelled = true; any = true; }
@@ -1856,7 +1925,7 @@ bool tt_hid_cancel_sync(uint64_t thread)
     return any;
 }
 
-/* a thread ended (or was terminated): its pending reads end with STATUS_CANCELLED unless their handle is bound to a
+/* a thread ended (or was terminated): its pending reads and writes end with STATUS_CANCELLED unless their handle is bound to a
  * completion port (as xusb.cpp); a terminated thread's synchronous read is unlisted (it never comes back to it) */
 void tt_hid_thread_gone(uint64_t thread)
 {
@@ -1873,9 +1942,10 @@ void tt_hid_thread_gone(uint64_t thread)
             for (size_t i = 0; i < h->syncs.size(); )
                 if (h->syncs[i]->issuer == thread) h->syncs.erase(h->syncs.begin() + (long)i); else i++;
             if (!h->obj->port) {
-                for (size_t i = 0; i < h->pending.size(); )
-                    if (h->pending[i].issuer == thread && tt_object_try_ref(h->obj)) { hit.push_back({ h->obj, h->pending[i] }); h->pending.erase(h->pending.begin() + (long)i); h->completing.begin(); }
-                    else i++;
+                for (auto *q : { &h->pending, &h->writes })
+                    for (size_t i = 0; i < q->size(); )
+                        if ((*q)[i].issuer == thread && tt_object_try_ref(h->obj)) { hit.push_back({ h->obj, (*q)[i] }); q->erase(q->begin() + (long)i); h->completing.begin(); }
+                        else i++;
                 if (h->completing.under_way && tt_object_try_ref(h->obj)) to_drain.push_back(h->obj);
             }
             pthread_mutex_unlock(&h->m);
@@ -1893,8 +1963,33 @@ void tt_hid_thread_gone(uint64_t thread)
 }
 
 /* a report transfer through hidraw: write() for output reports, HIDIOC* for the rest */
-static DWORD xfer_errno(int e) { return e == ENODEV || e == EPIPE || e == ESHUTDOWN || e == ENOTCONN ? 1167 /* ERROR_DEVICE_NOT_CONNECTED */ : e == ETIMEDOUT ? 121 /* ERROR_SEM_TIMEOUT */ : 31 /* ERROR_GEN_FAILURE */; }
-
+/* an overlapped write to a USB device goes to the writer thread. "WriteFile may return before the write operation is complete. In this
+ * scenario, WriteFile returns FALSE and the GetLastError function returns ERROR_IO_PENDING" (learn.microsoft.com, WriteFile).
+ * WR_NOW: the caller sends it */
+enum hid_wr { WR_NOW, WR_SENT, WR_QUEUED, WR_FAILED };
+static hid_wr hid_write_queue(tt_object *o, OVL *ov, const uint8_t *b, uint32_t L, tt_hidh::apc_t apc, tt_thread *apc_th)
+{
+    tt_hidh *h = o->u.file.hid;
+    std::vector<uint8_t> data(b, b + L);       /* the program's memory: not under the lock */
+    tt::ScopedLock l(h->m);
+    if (tt_io_closed(o)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return WR_FAILED; }
+    if (h->dead) return WR_NOW;                /* unplugged: fails at once */
+    if (h->sock && h->writes.empty()) {
+        if (send(h->fd, data.data(), L, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0) return WR_SENT;
+        if (errno != EAGAIN) return WR_NOW;
+    }
+    if (!h->wth_started) {
+        pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64 << 10);
+        h->wth_started = pthread_create(&h->wth, &a, writer, h) == 0;
+        pthread_attr_destroy(&a);
+        if (!h->wth_started) return WR_NOW;    /* slower, but sent */
+    }
+    if (!hid_pend_locked(o, h->writes, ov, nullptr, apc, apc_th)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return WR_FAILED; }
+    h->writes.back().seq = ++h->wseq;
+    h->writes.back().data.swap(data);
+    pthread_cond_signal(&h->wc);
+    return WR_QUEUED;
+}
 BOOL tt_hid_write_ex(tt_object *o, const void *buf, DWORD n, DWORD *written, void *ov,
                      void (WINAPI *apc)(DWORD, DWORD, void *), tt_thread *apc_th)
 {
@@ -1910,8 +2005,15 @@ BOOL tt_hid_write_ex(tt_object *o, const void *buf, DWORD n, DWORD *written, voi
     uint32_t L = h->len[1];
     if (!has_id(h->ids[1], b[0]) || n < L || !L) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (ov && !apc) tt_overlapped_start(ov);
-    ssize_t r;
-    do r = write(h->fd, b, L); while (r < 0 && errno == EINTR);
+    ssize_t r = 0;
+    hid_wr how = ov && o->u.file.overlapped && h->usb ? hid_write_queue(o, (OVL *)ov, b, L, apc, apc_th) : WR_NOW;
+    if (how == WR_FAILED) return FALSE;
+    if (how == WR_QUEUED) {
+        if (apc) return TRUE;
+        tt_set_last_error(997 /* ERROR_IO_PENDING */);
+        return FALSE;
+    }
+    if (how == WR_NOW) do r = write(h->fd, b, L); while (r < 0 && errno == EINTR);
     if (r < 0) { DWORD e = xfer_errno(errno); TT_TRACE("hid: write: %s\n", strerror(errno)); tt_set_last_error(e); return FALSE; }
     if (written) *written = L;
     if (apc) tt_complete_io_apc(apc_th, apc, ov, 0, L);
