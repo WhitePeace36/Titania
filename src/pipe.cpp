@@ -2021,10 +2021,11 @@ static pipe_conn *conn_acquire(tt_object *o, tt_pipe *p, bool allow_shared = fal
     if (!allow_shared && __atomic_load_n(&p->shared, __ATOMIC_ACQUIRE)) return nullptr;
     ns_slot *sl = slot_of(p);
     uint64_t cur_gen = p->server ? (sl ? __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) : 0) : p->gen;
-    if (!cur_gen) return nullptr;
+    const bool closed = __atomic_load_n(&p->closed, __ATOMIC_ACQUIRE);   /* the slot may be another instance's, without a client too */
+    if (!cur_gen && !closed) return nullptr;
     {
         tt::ScopedLock l(p->fd_lock);
-        if (p->conn && (p->conn->gen == cur_gen || __atomic_load_n(&p->closed, __ATOMIC_ACQUIRE))) {   /* (closed: the slot may be another instance's) */
+        if (p->conn && (p->conn->gen == cur_gen || closed)) {
             if (!allow_shared && __atomic_load_n(&p->conn->shared, __ATOMIC_ACQUIRE)) return nullptr;
             conn_ref(p->conn);
             return p->conn;
@@ -4166,7 +4167,7 @@ static WINAPI BOOL tt_DisconnectNamedPipe(HANDLE h)
     pipe_conn *disc_conn = nullptr;
     {
         auto it = p->n->conns.find(p->slot);
-        if (it != p->n->conns.end()) { disc_conn = it->second; p->n->conns.erase(it); }
+        if (it != p->n->conns.end() && it->second->gen == s->gen) { disc_conn = it->second; p->n->conns.erase(it); }   /* (not that of a closed instance which had the slot: its write goes on) */
     }
     __atomic_and_fetch(&ref->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
     bump(p->n);

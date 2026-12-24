@@ -149,7 +149,7 @@ static void test_order(void)
 
 /* ---- closed */
 static BYTE data[QUOTA * 2 + 100], in[sizeof data];
-static struct { HANDLE h; OVERLAPPED ov; } gone;
+static struct { HANDLE h, closed, may_end; OVERLAPPED ov; } gone;
 static DWORD WINAPI writes_closes_ends(void *p)
 {
     (void)p;
@@ -157,6 +157,12 @@ static DWORD WINAPI writes_closes_ends(void *p)
     DWORD e = GetLastError();
     CloseHandle(gone.h);
     return !ok && e == ERROR_IO_PENDING && gone.ov.Internal == 0x103;
+}
+static DWORD WINAPI writes_closes_stays(void *p)
+{
+    DWORD r = writes_closes_ends(p);
+    SetEvent(gone.closed);
+    return r && WaitForSingleObject(gone.may_end, SOON) == WAIT_OBJECT_0;
 }
 static void test_closed(void)
 {
@@ -197,7 +203,7 @@ static void test_closed(void)
         }
         CloseHandle(port); CloseHandle(ov[0].hEvent); CloseHandle(ov[1].hEvent);
     }
-    /* the thread that started it ends: so does the write, also when the name has a new instance meanwhile */
+    /* the thread that started it ends: so does the write */
     serial++;
     gone.h = server(0); gone.ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
     HANDLE c = client(0), t = CreateThread(NULL, 0, writes_closes_ends, NULL, 0, NULL);
@@ -205,6 +211,35 @@ static void test_closed(void)
     CHECK(WaitForSingleObject(gone.ov.hEvent, SOON) == WAIT_OBJECT_0 && gone.ov.Internal == 0xC0000120, "it ends with its thread: %Ix", gone.ov.Internal);
     CHECK(!ReadFile(c, in, 1, &n, NULL) && GetLastError() == ERROR_BROKEN_PIPE, "nothing is left of it: %lu", GetLastError());
     CloseHandle(t); CloseHandle(c); CloseHandle(gone.ov.hEvent);
+    /* the same while a new instance has the place of the closed one (another one keeps the name): it has no client, or
+     * DisconnectNamedPipe is called on it. (bug: the write stayed when its thread ended and wrote into its memory later;
+     * DisconnectNamedPipe ended it, the data was lost) */
+    for (int disconnect = 0; disconnect < 2; disconnect++) {
+        HANDLE inst[3]; char name[64];
+        serial++; pipe_name(name);
+        memset(&gone.ov, 0, sizeof gone.ov);
+        gone.ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL); gone.closed = CreateEventA(NULL, TRUE, FALSE, NULL); gone.may_end = CreateEventA(NULL, TRUE, FALSE, NULL);
+        for (int i = 0; i < 3; i++) {
+            if (i == 2) {
+                t = CreateThread(NULL, 0, writes_closes_stays, NULL, 0, NULL);
+                CHECK(WaitForSingleObject(gone.closed, SOON) == WAIT_OBJECT_0, "the instance is closed");
+            }
+            inst[i] = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, 0, 3, QUOTA, QUOTA, 0, NULL);
+            CHECK(inst[i] != INVALID_HANDLE_VALUE, "instance %d: %lu", i, GetLastError());
+            if (!i) { gone.h = inst[0]; c = client(0); }
+        }
+        if (disconnect) {
+            DisconnectNamedPipe(inst[2]);
+            CHECK(gone.ov.Internal == 0x103, "DisconnectNamedPipe on the new instance: the write of the closed one: %Ix", gone.ov.Internal);
+            CHECK(ReadFile(c, in, QUOTA * 2, &n, NULL) && n == QUOTA * 2 && !memcmp(in, data, n), "the client reads it: %lu bytes, %lu", n, GetLastError());
+            CHECK(WaitForSingleObject(gone.ov.hEvent, SOON) == WAIT_OBJECT_0 && !gone.ov.Internal && gone.ov.InternalHigh == QUOTA * 2, "it has ended: %Ix, %Iu bytes", gone.ov.Internal, gone.ov.InternalHigh);
+        }
+        SetEvent(gone.may_end);
+        CHECK(WaitForSingleObject(t, SOON) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code, "the write waits after CloseHandle");
+        if (!disconnect) CHECK(WaitForSingleObject(gone.ov.hEvent, SOON) == WAIT_OBJECT_0 && gone.ov.Internal == 0xC0000120, "a new instance in its place: the write ends with its thread: %Ix", gone.ov.Internal);
+        CHECK(!ReadFile(c, in, 1, &n, NULL) && GetLastError() == ERROR_BROKEN_PIPE, "nothing is left of it: %lu", GetLastError());
+        CloseHandle(t); CloseHandle(c); CloseHandle(inst[1]); CloseHandle(inst[2]); CloseHandle(gone.ov.hEvent); CloseHandle(gone.closed); CloseHandle(gone.may_end);
+    }
 }
 
 int main(int argc, char **argv)
