@@ -7,6 +7,9 @@ resolves imports, applies section protections, and handles:
   loaded after threads already exist, and TLS callbacks (mingw relies on them).
 - **Exports** with binary search, ordinals and forwarders (`NTDLL.RtlAllocateHeap`); a forwarder
   target is loaded and initialised once as a dependency of the forwarding DLL and released with it.
+- **What a system DLL brings along.** `builtin_deps` (loader_builtin.cpp) lists the DLLs Windows 11 loads with one, in its
+  order and spelling; `builtin_load_deps` loads them and holds a reference to each until the DLL's own last one goes.
+  mswsock comes with the program's first socket.
 - **API sets** (`api-ms-win-core-*`, `api-ms-win-crt-*`) resolve to builtin groups.
 - **Builtin vs native.** System DLLs are always builtin. Others (`d3d11`, `dxgi`, `d3d12`,
   `d3dcompiler_47`, ...) are loaded as native PE files from the game directory, `TITANIA_DLL_PATH`

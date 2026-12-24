@@ -4617,6 +4617,7 @@ run "test_loader_speed_1440 log (a DLL that needs a missing one, five times: fiv
         [ "$n" = "$([ -n "$d" ] && echo 5 || echo 0)" ] || exit 1
     done
     echo "LOADER LOG CHECKED"'
+run "test_loaded_modules_1440 (what LoadLibrary of a system DLL brings along, and the first socket: names, order and all module lists as recorded on Windows; the address index when win32u comes later)" "LOADED MODULES OK all" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loaded_modules_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

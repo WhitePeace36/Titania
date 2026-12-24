@@ -5057,7 +5057,7 @@ extern "C" bool tt_manual_builtin_fault(void *ucv, uintptr_t pc)
 /* A builtin module gets a small fake image (valid MZ/PE headers; the base DLLs an export
  * directory) so that HMODULE-based APIs and code that peeks at headers behave. GetProcAddress and imports are
  * served from the registry. */
-static tt_module *builtin_module(const char *lname_noext, const char *stands_for = nullptr, bool dependency = true)
+static tt_module *builtin_module(const char *lname_noext, const char *stands_for = nullptr, bool dependency = true, const char *spelling = nullptr)
 {
     if (!strcmp(lname_noext, "win32u")) tt_win32u_init();
     const bool cc6 = is_comctl32_v6_lname(lname_noext);
@@ -5308,14 +5308,6 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             }
         }
 #endif
-        if (L.sh_imp_rva) {
-            /* Resolve shell32's user32.dll!WaitForInputIdle IAT target now (locks allowed; user32 loaded first)
-             * so sh_import_dir_fill snaps the .rdata IAT lock-free inside SIGSEGV to user32's in-image thunk. */
-            if (tt_module *u32 = tt::with_module_by_name("user32", [](tt_module *um) { return um && um->builtin ? um : nullptr; })) {
-                if (void *fn = tt_get_proc_address(u32, "WaitForInputIdle", 0))
-                    __atomic_store_n(&sh_wfii_resolved, fn, __ATOMIC_RELEASE);
-            }
-        }
         lazy_dir &d = lazy_dirs[lazy_dir_count];
         d.base = m->base;
         d.table = m->base + L.table_rva;
@@ -5391,10 +5383,11 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     char wp[MAX_PATH];
     /* Win11 26100 reports C:\windows\system32\... for system DLLs even in WoW64 processes (kernel32:module/loader/toolhelp). */
     extern bool tt_builtin_in_wbem(const char *lname);   /* builtin_programs.cpp: WMI's in system32\wbem, as on Windows */
-    /* kernel32's name is upper case on Windows (KERNEL32.DLL: GetModuleBaseName, the PEB's loader list) */
+    /* upper case on Windows (GetModuleBaseName, the PEB's loader list) */
+    if (!spelling) spelling = !strcmp(m->name, "kernel32.dll") ? "KERNEL32.DLL" : !strcmp(m->name, "kernelbase.dll") ? "KERNELBASE.dll" : m->name;
     if (cc6) comctl32_v6_win_path(wp, sizeof wp);
     else snprintf(wp, sizeof wp, "C:\\windows\\system32\\%s%s",
-                  tt_builtin_in_wbem(mod_stem) ? "wbem\\" : "", strcmp(m->name, "kernel32.dll") ? m->name : "KERNEL32.DLL");
+                  tt_builtin_in_wbem(mod_stem) ? "wbem\\" : "", spelling);
     char *sf = stands_for ? tt_unix_to_win(stands_for) : nullptr;   /* the game's file it replaces: GetModuleFileName names that */
     m->win_path = tt_ldr_dup_win_path(sf ? sf : wp);
     free(sf);
@@ -5411,6 +5404,65 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         TT_FOR_EACH_MODULE(k) if (k->builtin && k->ldr && !strcmp(k->name, "kernel32.dll")) { at = &k->ldr->InInitializationOrderLinks; break; }
     list_append(at, &m->ldr->InInitializationOrderLinks);   /* before 'at' */
     return m;
+}
+static void builtin_load_deps(tt_module *m, const char *lname);
+/* one reference more to a builtin; from 0 it is loaded anew */
+static void builtin_ref(tt_module *m, bool dependency)
+{
+    const bool again = m->refcount <= 0;   /* (from 0 only under the lock) */
+    if (again) __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    module_ref(m);
+    ldr_sync_refs(m);
+    if (!again) return;
+    /* released by its last user before: a new load, with its own reason (LoadTime: builtin_listed) */
+    if (m->ldr) m->ldr->LoadReason = (ULONG)(dependency ? LoadReasonStaticDependency : LoadReasonDynamicLoad);
+    builtin_listed(m, true);
+    notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+    char lname[64];
+    base_name_lower(m->name, lname, sizeof lname, true);
+    if (m != __atomic_load_n(&comctl32_v6_mod, __ATOMIC_ACQUIRE)) builtin_load_deps(m, lname);
+    __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+}
+/* The DLLs that Windows loads with the builtin m (builtin_deps), in that order; m holds one reference to each until its own
+ * last one goes (builtin_release_deps). A module the program has under such a name serves, as for an import. Loader lock
+ * held, in refs_unsettled. */
+static void builtin_load_deps(tt_module *m, const char *lname)
+{
+    const char *const *names = builtin_deps(lname);
+    if (!names || m->nimport_deps) return;
+    int n = 0;
+    while (names[n]) n++;
+    tt_module **deps = (tt_module **)calloc((size_t)n, sizeof *deps);
+    if (!deps) return;
+    std::vector<tt_module *> made;
+    for (int i = 0; i < n; i++) {
+        char dl[64];
+        base_name_lower(names[i], dl, sizeof dl, true);
+        tt_module *t = find_live_module_by_name_locked(names[i]);
+        if (!t || module_dying(t)) t = builtin_by_lname(dl);
+        if (t && t->builtin) builtin_ref(t, true);
+        else if (t) { module_ref(t); ldr_sync_refs(t); }
+        else {
+            t = builtin_module(dl, nullptr, true, names[i]);
+            notify_dll(t, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+            made.push_back(t);
+        }
+        deps[i] = t;
+    }
+    m->import_deps = deps;
+    m->nimport_deps = n;
+    for (tt_module *t : made) {
+        char dl[64];
+        base_name_lower(t->name, dl, sizeof dl, true);
+        builtin_load_deps(t, dl);
+    }
+    if (!strcmp(lname, "shell32")) {   /* its import of user32.dll!WaitForInputIdle: sh_import_dir_fill may run in a fault handler */
+        if (tt_module *u32 = builtin_by_lname("user32"))
+            if (void *fn = tt_get_proc_address(u32, "WaitForInputIdle", 0)) __atomic_store_n(&sh_wfii_resolved, fn, __ATOMIC_RELEASE);
+    }
+    if (made.empty()) return;
+    list_unlink(&m->ldr->InInitializationOrderLinks);   /* what a DLL needs is initialised before it */
+    list_append(&ldr_data->InInitializationOrderModuleList, &m->ldr->InInitializationOrderLinks);
 }
 
 /* ------------------------------------------------------------------ file search */
@@ -6194,16 +6246,9 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     bool allow_sys_builtin = !eff_lf || (eff_lf & 0x800) || known;
     bool proxy_builtin = builtin_only_dll && is_proxy_eligible_builtin(lname);
     auto add_ref = [&](tt_module *m) {
-        const bool again = m->builtin && m->refcount <= 0;   /* (from 0 only under the lock) */
-        if (again) __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+        if (m->builtin) return builtin_ref(m, dependency);
         module_ref(m);
         ldr_sync_refs(m);
-        if (!again) return;
-        /* released by its last user before: a new load, with its own reason (LoadTime: builtin_listed) */
-        if (m->ldr) m->ldr->LoadReason = (ULONG)(dependency ? LoadReasonStaticDependency : LoadReasonDynamicLoad);
-        builtin_listed(m, true);
-        notify_dll(m, 1);
-        __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
     };
     auto take = [&](tt_module *m) {
         add_ref(m);
@@ -6528,17 +6573,10 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         if ((m = builtin_by_lname(blname))) add_ref(m);   /* by path: loaded already */
         else {
             __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* until new_builtin's DLLs are complete, below */
-            if (!strcmp(blname, "shell32")) {
-                for (const char *dep : { "win32u", "user32" }) {
-                    if (!builtin_by_lname(dep)) {
-                        tt_module *tm = builtin_module(dep);
-                        if (tm) notify_dll(tm, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
-                    }
-                }
-            }
             m = builtin_module(blname, ags_file, dependency);
             new_builtin = true;
             if (m) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+            if (m) builtin_load_deps(m, blname);
         }
     } else {
         *err = ERROR_MOD_NOT_FOUND;
@@ -6554,17 +6592,16 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             if (!builtin_by_lname(target)) {
                 tt_module *tm = builtin_module(target);
                 if (tm) notify_dll(tm, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+                if (tm) builtin_load_deps(tm, target);
             }
         };
         if (!strcmp(lname, "shlwapi")) { ensure_fwd_target("shcore"); ensure_fwd_target("user32"); }
         else if (!strcmp(lname, "shell32")) { ensure_fwd_target("shcore"); ensure_fwd_target("windows.storage"); }
         else if (!strcmp(lname, "icmp")) { ensure_fwd_target("iphlpapi"); }
         else if (!strcmp(lname, "imagehlp")) { ensure_fwd_target("dbghelp"); }
-        else if (!strcmp(lname, "wintrust")) { ensure_fwd_target("crypt32"); }
-        /* user32 and gdi32 import win32u (their system calls) on Windows 10+: it is in every process that has them.
-         * shlwapi too: it brings user32 in through ensure_fwd_target above, which does not come back through here.
-         * Fills win32u's system-call table (tt_win32u_init): ~0.8 ms (x64), ~0.65 ms (x86) at start (rev-829) */
-        if (!strcmp(lname, "user32") || !strcmp(lname, "gdi32") || !strcmp(lname, "shlwapi")) ensure_fwd_target("win32u");
+        /* gdi32 imports win32u (its system calls) on Windows 10+. Fills win32u's system-call table (tt_win32u_init):
+         * ~0.8 ms (x64), ~0.65 ms (x86) at start (rev-829) */
+        else if (!strcmp(lname, "gdi32")) ensure_fwd_target("win32u");
     }
     if (new_builtin) __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
     if (!(keep_locked && m && !m->builtin)) pthread_mutex_unlock(&tt_loader_lock);

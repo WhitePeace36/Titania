@@ -148,6 +148,7 @@ const char *apiset_resolve_host(const char *lname);       /* lowercase host name
 const char *apiset_resolve_host_dll(const char *lname);   /* static lowercase "<host>.dll", or NULL */
 bool is_apiset_name(const char *lname);
 void base_name_lower(const char *in, char *out, size_t outsz, bool strip_ext);
+const char *const *builtin_deps(const char *lname);   /* what Windows loads with the builtin, null-terminated; null: nothing recorded */
 const char *builtin_group(const char *lname /* lowercase, no .dll */, bool present = true);
 BOOL call_dllmain(tt_module *m, DWORD reason, void *reserved);
 void call_tls_callbacks(tt_module *m, DWORD reason);
