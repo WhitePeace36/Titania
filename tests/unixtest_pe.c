@@ -115,6 +115,22 @@ static LONG CALLBACK av_skip(EXCEPTION_POINTERS *ep)
 }
 #endif
 #ifdef _WIN64
+static LONG CALLBACK int3_skip(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT) return EXCEPTION_CONTINUE_SEARCH;
+    ep->ContextRecord->Rip++;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+/* raises int3 all the time, for the library's signals (unixtest_unix.c sig_call, 12) */
+struct int3_run { dispatcher_t dispatch; UINT64 handle; volatile LONG ready, stop; };
+static DWORD WINAPI int3_thread(void *arg)
+{
+    struct int3_run *r = arg;
+    struct { int mode, ok, stray; } sp = { 13, 0, 0 };
+    r->ready = r->dispatch(r->handle, 6, &sp) == 0 && sp.ok == 1 ? 1 : -1;
+    while (!r->stop) __asm__ volatile("int3");
+    return 0;
+}
 /* one way out of the library's system call (unixtest_unix.c ctx_call), then the program's own system call */
 struct ctx_run { dispatcher_t dispatch; UINT64 handle; unsigned char *code; char *low; LONG (WINAPI *region)(int, DWORD); int m; };
 static DWORD WINAPI ctx_path(void *arg)
@@ -394,6 +410,16 @@ __declspec(dllexport) int run_unix_tests(void)
                 if (d != 0 || sp.ok != 1) printf("signal path %d: dispatch %#lx ok %d\n", m, (unsigned long)d, sp.ok);
                 CHECK(d == 0 && sp.ok == 1);
             }
+            struct int3_run ir = { dispatch, handle, 0, 0 };
+            veh = AddVectoredExceptionHandler(1, int3_skip);
+            HANDLE t = CreateThread(NULL, 0, int3_thread, &ir, 0, NULL);
+            while (t && !ir.ready) Sleep(1);
+            sp.mode = 12; sp.ok = 0;
+            CHECK(ir.ready == 1 && dispatch(handle, 6, &sp) == 0 && sp.ok == 1);
+            ir.stop = 1;
+            CHECK(t && WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+            if (t) CloseHandle(t);
+            RemoveVectoredExceptionHandler(veh);
             VirtualFree(code, 0, MEM_RELEASE);
         }
     }

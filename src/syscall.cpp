@@ -58,6 +58,7 @@
  */
 #include "titania.h"
 #include "console_session.h"
+#include "util/keep_errno.h"
 #include "util/sig_entry.h"
 #include "frame_trace.h"
 #include <dlfcn.h>
@@ -1309,9 +1310,17 @@ static bool forced_sig(int sig, const siginfo_t *si)
 {
     return si->si_code > 0 && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS);
 }
+static int host_sigaction(int sig, const struct sigaction *act, struct sigaction *old, bool one_shot = false);
 static void host_sig_in(int sig, siginfo_t *si, void *ucv)
 {
     void *h = __atomic_load_n((void **)&hact[sig].sa_sigaction, __ATOMIC_ACQUIRE);
+    if (is_fn(h) && (hact[sig].sa_flags & SA_RESETHAND)) {   /* the default from now on, before it runs */
+        tt::KeepErrno keep;
+        struct sigaction d = hact[sig], was = {};
+        d.sa_handler = SIG_DFL;
+        host_sigaction(sig, &d, &was, true);
+        h = act_fn(&was);   /* (the default: another thread's delivery took the shot) */
+    }
     if (is_fn(h)) { host_sig_call(sig, si, ucv, h); return; }
     /* The program's action is the default or ignore (a stale host_sig_entry: seh.cpp's prev_actions, prev_sigsys,
      * a raw rt_sigaction; SIG_DFL is set kernel first otherwise). Bug: it returned, and a host crash handler's
@@ -1371,7 +1380,8 @@ static void set_hact(int sig, const struct sigaction *a)
     hact[sig].sa_restorer = a->sa_restorer;
     __atomic_store_n((void **)&hact[sig].sa_sigaction, act_fn(a), __ATOMIC_RELEASE);
 }
-static int host_sigaction(int sig, const struct sigaction *act, struct sigaction *old)
+/* one_shot: act only in the place of an SA_RESETHAND handler */
+static int host_sigaction(int sig, const struct sigaction *act, struct sigaction *old, bool one_shot)
 {
     if (sig <= 0 || sig >= _NSIG || sig == SIGKILL || sig == SIGSTOP) return real_sigaction(sig, act, old);
     /* every signal but the synchronous ones (a handler that calls sigaction on this thread would spin) */
@@ -1382,6 +1392,7 @@ static int host_sigaction(int sig, const struct sigaction *act, struct sigaction
     while (__atomic_exchange_n(&hact_lock, 1, __ATOMIC_ACQUIRE)) sched_yield();
     struct sigaction k, prev = hact[sig];
     int r = real_sigaction(sig, NULL, &k);
+    if (one_shot && !(is_fn(act_fn(&prev)) && (prev.sa_flags & SA_RESETHAND))) act = nullptr;
     if (!r && owned_sig(sig, &k)) {   /* recorded only */
         if (act) set_hact(sig, act);
         static bool rt_told;
@@ -1396,6 +1407,7 @@ static int host_sigaction(int sig, const struct sigaction *act, struct sigaction
             struct sigaction a = *act;
             a.sa_sigaction = host_sig_entry;
             a.sa_flags |= SA_SIGINFO | SA_ONSTACK;
+            a.sa_flags &= ~SA_RESETHAND;   /* host_sig_in's: tt_sig_wait has a signal delivered twice (bug IWR-3: the second time met the default) */
             sigdelset(&a.sa_mask, SIGSYS);   /* (a host system call in it would kill the process: kernel's forced SIGSYS) */
             r = real_sigaction(sig, &a, NULL);
             if (r) set_hact(sig, &prev);
@@ -1408,7 +1420,7 @@ static int host_sigaction(int sig, const struct sigaction *act, struct sigaction
             if (act_fn(&k) == (void *)host_sig_entry) {
                 old->sa_sigaction = prev.sa_sigaction;
                 old->sa_mask = prev.sa_mask;
-                old->sa_flags = (k.sa_flags & ~(SA_SIGINFO | SA_ONSTACK)) | (prev.sa_flags & (SA_SIGINFO | SA_ONSTACK));
+                old->sa_flags = (k.sa_flags & ~(SA_SIGINFO | SA_ONSTACK)) | (prev.sa_flags & (SA_SIGINFO | SA_ONSTACK | (int)SA_RESETHAND));
             }
         }
     }
