@@ -75,13 +75,14 @@ struct tt_proc_page {
     /* the last threads that ended, id | exit code << 32: who has a handle to one finds its code here when we have ended too */
     uint64_t ended[63];
     uint32_t nended, by_job;   /* by_job: tt_exit_by_job */
-    /* who has a handle to a thread sleeps on it (bit 0: somebody does): it changes when a thread has ended */
+    /* who has a handle to a thread sleeps on it: it changes when a thread has ended. Bit 0: somebody sleeps; bit 1: this process tells
+     * of its threads. An older Titania's does not, its page reads as 0 here (bug: a wait for its thread did not return) */
     uint32_t watch;
     uint32_t sds;     /* free: the branch w1440-fix-tokens-2 takes it; 0, as in an older page: none */
     const uint32_t *end() const { uint32_t n = __atomic_load_n(&top, __ATOMIC_ACQUIRE); return tids + (n < 4092 ? n : 4092); }   /* (another process writes it) */
     uint32_t handles() const { uint32_t n = 0; for (const tt_open_handles &o : open) n += __atomic_load_n(&o.n, __ATOMIC_RELAXED); return n; }
 };
-static_assert(sizeof(tt_proc_page) == 21128 && offsetof(tt_proc_page, exit) == 8 && offsetof(tt_proc_page, table) == 16384 && offsetof(tt_proc_page, open) == 16512 && offsetof(tt_proc_page, ended) == 20608,
+static_assert(sizeof(tt_proc_page) == 21184 && offsetof(tt_proc_page, exit) == 8 && offsetof(tt_proc_page, table) == 16384 && offsetof(tt_proc_page, open) == 16512 && offsetof(tt_proc_page, ended) == 20608,
               "one layout for 32- and 64-bit processes; a page without `ended` or without `watch` (an older runtime's) reads as zeros up to the end of its last 4 KiB");
 static_assert(offsetof(tt_proc_page, nended) == 21112 && offsetof(tt_proc_page, by_job) == 21116 && offsetof(tt_proc_page, watch) == 21120 && offsetof(tt_proc_page, sds) == 21124,
               "one word for each: by_job is read with pread, also from pages of 21120 bytes");
@@ -107,8 +108,9 @@ static bool page_has(const tt_proc_page *p, uint32_t tid)
 static void page_told(tt_proc_page *p)
 {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* (what they look for is stored before `watch` is read; tt_proclist_watch: the other way round) */
-    if (!(__atomic_load_n(&p->watch, __ATOMIC_RELAXED) & 1u)) return;
-    __atomic_add_fetch(&p->watch, 1u, __ATOMIC_SEQ_CST);
+    uint32_t w = __atomic_load_n(&p->watch, __ATOMIC_RELAXED);
+    while ((w & 1u) && !__atomic_compare_exchange_n(&p->watch, &w, w + 3u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) { }   /* bit 0 off, bit 1 as it is, the rest counts */
+    if (!(w & 1u)) return;
     syscall(SYS_futex, &p->watch, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
 }
 static tt_proc_page *page_of(const tt_exit_ref &exit) { return (tt_proc_page *)((char *)exit.get() - offsetof(tt_proc_page, exit)); }
@@ -130,7 +132,7 @@ void tt_proclist_thread_ended(DWORD tid, DWORD code)
     if (!tid) return;
     tt_proc_page *p = __atomic_load_n(&own_page, __ATOMIC_ACQUIRE);
     __atomic_store_n(&p->ended[__atomic_fetch_add(&p->nended, 1u, __ATOMIC_RELAXED) % 63], tid | (uint64_t)code << 32, __ATOMIC_RELEASE);
-    page_told(p);
+    if (__atomic_load_n(&p->watch, __ATOMIC_RELAXED) & 2u) page_told(p);
 }
 uint32_t tt_proclist_watch(const tt_exit_ref &exit) { return __atomic_fetch_or(&page_of(exit)->watch, 1u, __ATOMIC_SEQ_CST) | 1u; }
 void tt_proclist_watch_wait(const tt_exit_ref &exit, uint32_t seen, const struct timespec *limit) { syscall(SYS_futex, &page_of(exit)->watch, FUTEX_WAIT, seen, limit, NULL, 0); }
@@ -173,6 +175,7 @@ static void publish_page(const std::string &f)
     tt_proc_page *p = (tt_proc_page *)m;
     for (uint32_t t : first_page.tids) if (t) page_add(p, t);
     p->exit.code = 1;
+    p->watch = __builtin_expect(tt_test_hooks, 0) && getenv("TITANIA_TEST_OLD_PAGE") ? 0 : 2;
     __atomic_store_n(&p->magic, PAGE_MAGIC, __ATOMIC_RELEASE);
     __atomic_store_n(&own_page, p, __ATOMIC_SEQ_CST);
     /* (a thread that came meanwhile; one that went meanwhile stays in the list: there is one thread this early) */

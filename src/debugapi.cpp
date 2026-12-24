@@ -1092,6 +1092,14 @@ void tt_dbg_dll(const tt_module *mod, bool load)
     alignas(16) CONTEXT c; capture(&c);
     send_event(&m, &c, img, nullptr, mod);
 }
+/* mod has left the list of modules, its memory may be the next one's (bug: that one counted as told and had no LOAD_DLL: a DLL that goes
+ * without an UNLOAD_DLL, or by a thread that is hidden from the debugger) */
+void tt_dbg_dll_gone(const tt_module *mod)
+{
+    ev_lock();
+    std::erase(attach_told, mod);
+    ev_unlock();
+}
 bool tt_dbg_sec_image(void *base, int fd, bool load)
 {
     if (!tt_dbg_on || !base || !tt_thread_has_teb()) return false;

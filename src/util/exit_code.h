@@ -41,5 +41,6 @@ bool tt_proclist_thread_runs(const tt_exit_ref &exit, DWORD tid);   /* false: al
 /* sleeping until a thread of that process ends: watch() first, then the look at the threads, then wait() with what watch() gave. It
  * returns at each end of a thread, at a wake(), at the limit (NULL: none); not when the process is killed: wake() then */
 uint32_t tt_proclist_watch(const tt_exit_ref &exit);
+static inline bool tt_proclist_watch_told(uint32_t seen) { return seen & 2u; }   /* false: an older Titania's process, which wakes nobody */
 void tt_proclist_watch_wait(const tt_exit_ref &exit, uint32_t seen, const struct timespec *limit);
 void tt_proclist_watch_wake(const tt_exit_ref &exit);

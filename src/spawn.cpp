@@ -1546,7 +1546,7 @@ static void *rthread_watcher(void *arg)
             for (tt_object *t : rthreads_live) if (t->u.thread.proc == p) mine.push_back(t);   /* (only we take them out) */
             if (mine.empty()) { std::erase(rthreads_procs, p); break; }
         }
-        bool again = !told || !e, left = false;
+        bool again = !told || !tt_proclist_watch_told(seen), left = false;
         for (tt_object *t : mine) {
             DWORD code = 0;
             if (!rthread_over(t, e, process_ended, &code, &again)) { left = true; continue; }
@@ -1555,7 +1555,7 @@ static void *rthread_watcher(void *arg)
             tt_object_release(t);
         }
         if (!left) continue;
-        /* shortcut: a look every 50 ms where nobody can tell us (no page of that process, no descriptor for its end), for as long as that lasts */
+        /* shortcut: a look every 50 ms where nobody can tell us (no page of that process, an older Titania's, no descriptor for its end), for as long as that lasts */
         const struct timespec look = { 0, 50 * 1000000 };
         if (e) tt_proclist_watch_wait(e, seen, again ? &look : NULL);
         else nanosleep(&look, NULL);

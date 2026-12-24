@@ -4,6 +4,7 @@
  *   last: the handle of a thread that TerminateThread ends is signalled last: its stack is free and its I/O cancelled by then
  *   held: DebugActiveProcess of a program whose loader lock is held, or was left by an ended thread: back at once with every event,
  *         the break-in too (its thread needs no loader lock), and no DLL twice when the lock comes free (RUN28 JW, sweep444)
+ *   reused: a DLL that was told with the attach goes, the next one has its LOAD_DLL (RBV-2)
  *   storm: a debugged program whose one thread loads DLLs while another starts threads does not stand still at an event (NCH-2)
  *   again: a debugger lets go and attaches again while DLLs load: neither hangs, no event of the old time comes (DCS-3). A test hook
  *         (TitaniaDebugTest 10) makes the time long in which a thread has the event lock and has not sent yet */
@@ -113,6 +114,18 @@ static DWORD WINAPI reloads(void *arg)
 static int target(const char *how)
 {
     HANDLE h[8], t;
+    if (!strcmp(how, "reused")) {
+        HMODULE m = LoadLibraryExA("unload_dep.dll", NULL, DONT_RESOLVE_DLL_REFERENCES);
+        sh->base[0] = m;
+        sh->ran = 1;
+        until(&sh->unlock, 10000);
+        FreeLibrary(m);
+        m = LoadLibraryA("unload_dll.dll");
+        sh->base[0] = GetModuleHandleA("unload_dep.dll");   /* (it needs that one) */
+        sh->base[1] = m;
+        until(&sh->quit, 10000);
+        return CODE;
+    }
     if (!strcmp(how, "storm")) {
         sh->ran = 1;
         until(&sh->go[0], 10000);
@@ -329,6 +342,28 @@ static void held(const char *how)
     if (fails) { printf("  %s: %d process, %d dlls, %d breaks, %d exits, code %lx\n", how, ev.process, ev.dlls, ev.breaks, ev.exits, code); TerminateProcess(p, 1); }
     CloseHandle(p);
 }
+/* a DLL without load notifications goes and the next ones come, perhaps with its memory: each has its LOAD_DLL */
+static void test_reused(void)
+{
+    DWORD pid;
+    HANDLE p = start("reused", &pid);
+    memset(&ev, 0, sizeof ev);
+    CHECK(DebugActiveProcess(pid));
+    for (int k = 0; k < 40 && !ev.breaks; k++) events(100, 0);
+    const int before = ev.dlls;
+    CHECK(sh->base[0] && seen(sh->base[0]) == 1);
+    sh->unlock = 1;
+    for (int i = 0; i < 100 && !sh->base[1]; i++) events(10, 0);
+    int n[2] = { 0, 0 };
+    for (int i = before; i < ev.dlls; i++) for (int k = 0; k < 2; k++) n[k] += ev.base[i] == sh->base[k];
+    printf("  %d DLLs at the attach, %d later: unload_dep.dll %d, unload_dll.dll %d\n", before, ev.dlls - before, n[0], n[1]);
+    CHECK(sh->base[0] && sh->base[1] && n[0] == 1 && n[1] == 1);
+    sh->quit = 1;
+    events(3000, 3000);
+    CHECK(ev.exits == 1 && ev.code == CODE && !ev.other);
+    CHECK(WaitForSingleObject(p, 2000) == WAIT_OBJECT_0);
+    CloseHandle(p);
+}
 static void test_storm(void)
 {
     DWORD pid;
@@ -393,6 +428,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "wait")) test_wait();
     else if (!strcmp(argv[1], "just")) test_just();
     else if (!strcmp(argv[1], "last")) test_last();
+    else if (!strcmp(argv[1], "reused")) test_reused();
     else if (!strcmp(argv[1], "storm")) test_storm();
     else if (!strcmp(argv[1], "again")) test_again();
     else if (!strcmp(argv[1], "held") && argc > 2) held(argv[2]);
