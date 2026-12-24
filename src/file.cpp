@@ -1010,8 +1010,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (link != TT_LINK_NONE) { free(up); set_file_err(4395 /* ERROR_REPARSE_POINT_ENCOUNTERED */, (NTSTATUS)0xC000050B); return INVALID_HANDLE_VALUE; }
         of |= O_NOFOLLOW;
     }
-    extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino);
-    if (existed && tt_share_path_delete_pending(st.st_dev, st.st_ino)) {
+    extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino, const char *path);
+    if (existed && tt_share_path_delete_pending(st.st_dev, st.st_ino, up)) {
         free(up);
         set_file_err(ERROR_ACCESS_DENIED, (NTSTATUS)0xC0000056 /* STATUS_DELETE_PENDING */);
         return INVALID_HANDLE_VALUE;
@@ -1030,7 +1030,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (sl != std::string::npos) {
             std::string par(trimmed, 0, sl == 0 ? 1 : sl);
             struct stat pst{};
-            if (!stat(par.c_str(), &pst) && tt_share_path_delete_pending(pst.st_dev, pst.st_ino)) {
+            if (!stat(par.c_str(), &pst) && tt_share_path_delete_pending(pst.st_dev, pst.st_ino, par.c_str())) {
                 free(up);
                 set_file_err(ERROR_ACCESS_DENIED, (NTSTATUS)0xC0000056 /* STATUS_DELETE_PENDING */);
                 return INVALID_HANDLE_VALUE;

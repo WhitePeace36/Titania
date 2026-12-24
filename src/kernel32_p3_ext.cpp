@@ -68,7 +68,7 @@ extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w
 DWORD tt_file_get_attrs_w(const WCHAR *p);   /* file_path.cpp */
 ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);   /* file_path.cpp */
 bool tt_fd_path(int fd, std::string *out);                     /* share.cpp */
-bool tt_share_path_delete_pending(dev_t dev, ino_t ino);
+bool tt_share_path_delete_pending(dev_t dev, ino_t ino, const char *path);
 bool tt_any_name_held(void), tt_name_held(const std::string &key);   /* share.cpp */
 
 extern int tt_console_kind(HANDLE h);
@@ -1444,7 +1444,7 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
             if (same && src_name == dst_name) return TRUE;
 
             struct stat stage_st{};
-            if (src_is_staged && !lstat(src_stage.c_str(), &stage_st) && tt_share_path_delete_pending(stage_st.st_dev, stage_st.st_ino)) {
+            if (src_is_staged && !lstat(src_stage.c_str(), &stage_st) && tt_share_path_delete_pending(stage_st.st_dev, stage_st.st_ino, src_stage.c_str())) {
                 tt_set_last_error(ERROR_ACCESS_DENIED);
                 return FALSE;
             }

@@ -677,7 +677,7 @@ static BOOL u8_CreateDirectory(LPCSTR p, const void *sa, struct stat *made = nul
     if (is_ads || explicit_default_stream) { free(u); tt_set_last_error(267 /* ERROR_DIRECTORY */); return FALSE; }
     if (!u || !*u) { free(u); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     {
-        extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino);
+        extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino, const char *path);
         size_t ulen = strlen(u);
         while (ulen > 1 && u[ulen - 1] == '/') ulen--;
         std::string trimmed(u, ulen);
@@ -686,7 +686,7 @@ static BOOL u8_CreateDirectory(LPCSTR p, const void *sa, struct stat *made = nul
             std::string par(trimmed, 0, sl == 0 ? 1 : sl);
             struct stat pst{};
             const bool parent = !stat(par.c_str(), &pst);
-            if (parent && tt_share_path_delete_pending(pst.st_dev, pst.st_ino)) {
+            if (parent && tt_share_path_delete_pending(pst.st_dev, pst.st_ino, par.c_str())) {
                 free(u);
                 tt_set_last_error(ERROR_ACCESS_DENIED);
                 return FALSE;
@@ -699,9 +699,9 @@ static BOOL u8_CreateDirectory(LPCSTR p, const void *sa, struct stat *made = nul
     BOOL r = mkdir(u, 0755) == 0;
     if (!r) {
         if (errno == EEXIST) {
-            extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino);
+            extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino, const char *path);
             struct stat est{};
-            if (!lstat(u, &est) && tt_share_path_delete_pending(est.st_dev, est.st_ino))
+            if (!lstat(u, &est) && tt_share_path_delete_pending(est.st_dev, est.st_ino, u))
                 tt_set_last_error(ERROR_ACCESS_DENIED);
             else
                 tt_set_last_error(ERROR_ALREADY_EXISTS);
@@ -746,7 +746,7 @@ static int device_attrs(const char *wpath)
     if (kind == TT_PATH_DEVICE_NODIR) tt_set_last_error(ERROR_PATH_NOT_FOUND);
     return kind;
 }
-extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino);   /* share.cpp */
+extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino, const char *path);   /* share.cpp */
 static DWORD u8_GetFileAttributes(LPCSTR p)
 {
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_FILE_ATTRIBUTES; }
@@ -784,7 +784,7 @@ static DWORD u8_GetFileAttributes(LPCSTR p)
         free_u();
         return INVALID_FILE_ATTRIBUTES;
     }
-    if (tt_share_path_delete_pending(st.st_dev, st.st_ino)) { free_u(); tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_FILE_ATTRIBUTES; }   /* STATUS_DELETE_PENDING */
+    if (tt_share_path_delete_pending(st.st_dev, st.st_ino, u)) { free_u(); tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_FILE_ATTRIBUTES; }   /* STATUS_DELETE_PENDING */
     DWORD a = attrs_from_stat(&st, u) | rp;
     free_u();
     return a;
@@ -925,7 +925,7 @@ static BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA 
     }
     struct stat st; DWORD rp; tt_btime birth;
     if (stat_win(u, &st, &rp, &birth) != 0) { TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(errno)); tt_set_last_error(tt_path_error(u, errno)); free_u(); return FALSE; }
-    if (tt_share_path_delete_pending(st.st_dev, st.st_ino)) { free_u(); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* STATUS_DELETE_PENDING */
+    if (tt_share_path_delete_pending(st.st_dev, st.st_ino, u)) { free_u(); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* STATUS_DELETE_PENDING */
     if (!d || !tt_mem_writable(d, sizeof(*d))) { free_u(); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     d->dwFileAttributes = attrs_from_stat(&st, u, nullptr, &birth) | rp; free_u();
     unix_to_ft(&birth, &d->ftCreationTime); unix_to_ft(&tt_atime(st, birth), &d->ftLastAccessTime); unix_to_ft(&tt_mtime(st, birth), &d->ftLastWriteTime);
