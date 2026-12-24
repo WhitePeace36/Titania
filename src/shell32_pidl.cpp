@@ -3064,10 +3064,11 @@ static WINAPI HRESULT tt_CIDLData_CreateFromIDArray(const void *pidlFolder, UINT
 {
     if (!ppdtobj || !tt_shell::can_write(ppdtobj, sizeof(*ppdtobj))) return E_POINTER;
     *ppdtobj = nullptr;
+    if (cidl > 0 && !apidl) return E_INVALIDARG;
     if (cidl > (1u << 20)) return E_OUTOFMEMORY;
     if (cidl > 0) {
         size_t bytes = 0;
-        if (!apidl || !tt::checked_mul((size_t)cidl, sizeof(void *), &bytes) || !tt_shell::can_read(apidl, bytes))
+        if (!tt::checked_mul((size_t)cidl, sizeof(void *), &bytes) || !tt_shell::can_read(apidl, bytes))
             return E_INVALIDARG;
     }
 

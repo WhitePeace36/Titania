@@ -637,6 +637,13 @@ static void test_h7p_13(void)
               "CIDLData_CreateFromIDArray(over_cap) hr=0x%08lx dto=%p (want E_OUTOFMEMORY/NULL)",
               (unsigned long)hr2, dto);
 
+        /* NULL apidl with over_cap must still fail with E_INVALIDARG (NULL check before cap) */
+        IDataObject *dto_null = (IDataObject *)(uintptr_t)0x1234;
+        HRESULT hr_null = fn_cidl((LPCITEMIDLIST)empty_pidl, over_cap, NULL, &dto_null);
+        CHECK(hr_null == E_INVALIDARG && dto_null == NULL,
+              "CIDLData_CreateFromIDArray(over_cap, NULL) hr=0x%08lx dto=%p (want E_INVALIDARG/NULL)",
+              (unsigned long)hr_null, dto_null);
+
         VirtualFree(big, 0, MEM_RELEASE);
     }
 
@@ -781,6 +788,30 @@ static void test_ansi1_2(void)
                 if (doms) fn_free(doms);
                 CHECK(found_jose == 1, "SamEnumerateUsersInDomain did not find UTF-16 L\"Jos\\u00E9\"");
                 fn_close(srv);
+            }
+        }
+
+        /* SamiOemChangePasswordUser2 must decode SAM_OEM_STRING using CP_OEMCP (not CP_ACP) */
+        typedef struct { USHORT Length; USHORT MaximumLength; PSTR Buffer; } OEM_STR;
+        typedef LONG (WINAPI *pRtlU2Oem)(OEM_STR *, const LSA_USTR *, BOOLEAN);
+        typedef void (WINAPI *pRtlFreeOem)(OEM_STR *);
+        typedef LONG (WINAPI *pSamiOemChgPw2)(OEM_STR *, OEM_STR *, void *, void *);
+        HMODULE hnt = GetModuleHandleA("ntdll.dll");
+        pRtlU2Oem fn_u2oem = hnt ? (pRtlU2Oem)GetProcAddress(hnt, "RtlUnicodeStringToOemString") : NULL;
+        pRtlFreeOem fn_freeoem = hnt ? (pRtlFreeOem)GetProcAddress(hnt, "RtlFreeOemString") : NULL;
+        pSamiOemChgPw2 fn_oemchg = (pSamiOemChgPw2)GetProcAddress(hsam, "SamiOemChangePasswordUser2");
+        CHECK(fn_u2oem && fn_freeoem && fn_oemchg, "OEM/SamiOemChangePasswordUser2 exports missing");
+        if (fn_u2oem && fn_freeoem && fn_oemchg) {
+            LSA_USTR u_jose = { 4 * sizeof(WCHAR), 5 * sizeof(WCHAR), (PWSTR)want_jose };
+            OEM_STR o_jose = { 0, 0, NULL };
+            LONG ost = fn_u2oem(&o_jose, &u_jose, TRUE);
+            CHECK(ost == 0 && o_jose.Buffer != NULL && o_jose.Length == 4,
+                  "RtlUnicodeStringToOemString failed ost=0x%08lx len=%u", (unsigned long)ost, o_jose.Length);
+            if (ost == 0 && o_jose.Buffer) {
+                BYTE b16[16] = { 0 };
+                LONG cst = fn_oemchg(NULL, &o_jose, b16, b16);
+                CHECK(cst == 0, "SamiOemChangePasswordUser2(OEM Jose) got 0x%08lx (want 0)", (unsigned long)cst);
+                fn_freeoem(&o_jose);
             }
         }
         FreeLibrary(hsam);
