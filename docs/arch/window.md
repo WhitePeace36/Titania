@@ -80,14 +80,18 @@
 
 ## Non-client area, mouse messages, painting, finished frames
 
-- **Glass** (`tt_window_glass`, `src/user32_ext.cpp`; recorded on Windows 11, `tests/test_dwm_glass_1440.c`): the alpha of
-  a window's GDI pixels means nothing, except after `DwmEnableBlurBehindWindow(TRUE)` (any region, any frame) and after
-  `DwmExtendFrameIntoClientArea` with a negative margin in a window without a frame: what is behind the window shows
-  (premultiplied, without the blur; GDI's own colours have alpha 0 and add). With the normal caption and sizing border the
-  negative margin puts the white frame below the pixels, the surface stays opaque; where `WM_NCCALCSIZE` took a part of the
-  frame away (borderless launchers), and in layered windows, the alpha means nothing, as nothing is recorded. Margins of 0 or more change nothing (the
-  shadow of borderless games and launchers), nor does a dark or coloured frame. Layered children stay opaque.
-  Swapchains are opaque in every window (only DirectComposition trees have alpha).
+- **Glass** (`tt_window_glass_info`, `src/user32_ext.cpp`; recorded on Windows 11 26100, run 30 sweep467, `tests/test_dwm_glass_1440.c`):
+  the alpha of a window's GDI pixels means nothing, except after `DwmEnableBlurBehindWindow(TRUE)` (any region, any frame,
+  even together with `DwmExtendFrameIntoClientArea`: always shows what is behind, premultiplied without the blur) and after
+  `DwmExtendFrameIntoClientArea` with non-zero margins (any negative margin covers the whole client area; positive/one-sided
+  margins apply only inside those edges while the interior stays opaque). Without a frame (`WS_POPUP`, `WS_BORDER`,
+  `WS_DLGFRAME`, `WS_EX_CLIENTEDGE`, or `DWMNCRP_DISABLED`), glass shows what is behind; with `WS_THICKFRAME`, `WS_CAPTION`,
+  or `DWMNCRP_ENABLED` (including frames stripped/cut by `WM_NCCALCSIZE`, normal or maximized), pixels blend premultiplied
+  over the frame colour (white by default, black in dark mode, `DWMWA_CAPTION_COLOR`, or backdrop 2/3/4 `F3F3F3`/`D3D3D3`/`E8E8E8`,
+  which also apply to frameless popups) and the surface stays opaque. Non-client areas (`WS_VSCROLL`) and layered children stay
+  opaque. Layered top-level windows with `LWA_ALPHA` apply glass and scale by constant alpha; `LWA_COLORKEY` ignores pixel alpha
+  and reveals the frame colour (with framed `ExtendFrame`) or what is behind at key pixels. Swapchains are opaque in every window
+  (only DirectComposition trees have alpha).
 - **Non-client area** (`src/nonclient.cpp`, `src/scrollbar.cpp`, `src/menu.cpp`). The compositor
   draws a toplevel's caption and borders; its Wayland surface shows the rest of the window, so the
   menu bar, the client edge and the scroll bars are drawn by Titania into the surface around the

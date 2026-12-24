@@ -152,12 +152,12 @@ struct tt_wl_window {
      * constant alpha (wp_alpha_modifier_v1 when the compositor has it, else multiplied into the pixels);
      * c_key: a colour key (0x00RRGGBB) whose pixels become transparent; c_clip: the window region (buffer
      * pixels); c_pixel_alpha: 1 the content carries premultiplied alpha (UpdateLayeredWindow ULW_ALPHA, c_glass),
-     * 2 the same over the white frame (opaque buffers); c_glass: tt_window_glass; c_solid: opaque all the same;
+     * 2 the same over c_frame (opaque buffers); c_glass: tt_window_glass_info; c_solid: opaque all the same;
      * composes: a frame is not shown as it is (alpha, or c_pixel_alpha 2) */
     int c_alpha;                       /* (the fields here are set in tt_wl_create_toplevel: the struct is calloc'd) */
     bool c_key_on, c_clip_on, c_solid_on, composes;
     uint8_t c_pixel_alpha, c_glass;
-    uint32_t c_key;
+    uint32_t c_key, c_frame;
     pixman_region32_t c_clip, c_solid;
     struct wp_alpha_modifier_surface_v1 *amod;
     struct wl_surface *amod_for;       /* the surface amod was made for (test hook: replace_surface must make a new one) */

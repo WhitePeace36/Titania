@@ -11699,3 +11699,4 @@ src/http.cpp                  ^test_net_sockets_1440 (http|resolve)\b
 src/winhttp.cpp               ^test_net_sockets_1440 (http|resolve)\b
 src/wininet.cpp               ^test_net_sockets_1440 http\b
 tests/test_net_sockets_1440.c ^test_net_sockets_1440\b
+src/wayland_internal.h         ^test_dwm_glass_1440\b
