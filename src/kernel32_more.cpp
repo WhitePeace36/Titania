@@ -1124,6 +1124,16 @@ void ctrl_be_late(int where)
     if (__builtin_expect(ctrl_late == where, 0)) nanosleep(&t, nullptr);
 }
 
+bool ctrl_fence_came(const siginfo_t *si)
+{
+    if (!si || si->si_code != SI_QUEUE || si->si_value.sival_int != CTRL_FENCE_SIGVAL) return false;
+    __atomic_store_n(&ctrl_fence, 1, __ATOMIC_RELEASE);
+    tt_futex_wake(&ctrl_fence, 1);
+    return true;
+}
+/* what both handlers block: the signal of tt_ctrl_settle waits until they are through (bug, CTV-8: cmd.exe ran the next line of a
+ * batch file while ctrl_close was about to end it) */
+void ctrl_block(sigset_t *s) { sigemptyset(s); for (int sig : { SIGINT, SIGQUIT, SIGHUP, SIGTERM }) sigaddset(s, sig); }
 void ctrl_default_end(int sig = SIGINT)    /* async-signal-safe. SIGINT for both events: the parent's STATUS_CONTROL_C_EXIT, no core dump */
 {
     tt_console_exit();         /* the terminal's mode */
@@ -1138,12 +1148,7 @@ void ctrl_signal(int sig, siginfo_t *si, void *)
     int e = errno;
     char ev = sig == SIGQUIT ? 1 : 0;
     bool generated = si && si->si_code == SI_QUEUE && si->si_value.sival_int == TT_CTRL_SIGVAL;
-    if (si && si->si_code == SI_QUEUE && si->si_value.sival_int == CTRL_FENCE_SIGVAL) {
-        __atomic_store_n(&ctrl_fence, 1, __ATOMIC_RELEASE);
-        tt_futex_wake(&ctrl_fence, 1);
-        errno = e;
-        return;
-    }
+    if (ctrl_fence_came(si)) { errno = e; return; }
     if (!ev && __atomic_load_n(&ctrl_ignore_c, __ATOMIC_ACQUIRE)) { errno = e; return; }   /* Ctrl+C disabled */
     /* without a console there are no console events (Windows): a host signal (Steam, a launcher or kill ending a GUI
      * program) is the default end, not the handlers (bug: a game's crash reporter took it for a crash) */
@@ -1169,6 +1174,7 @@ void ctrl_close(int sig, siginfo_t *si, void *)
     int none = 0;
     const char ev = 2;
     const struct itimerspec at = { { 1, 0 }, { ctrl_limit_ms / 1000, ctrl_limit_ms % 1000 * 1000000L } };
+    if (ctrl_fence_came(si)) { errno = e; return; }
     if (si && si->si_code == SI_TIMER) ctrl_default_end(__atomic_load_n(&ctrl_closing, __ATOMIC_ACQUIRE));
     /* cmd.exe (ctrl_counts) has nothing to save: at once, before its main thread runs the next line of a batch file */
     else if (!__atomic_load_n(&ctrl_any, __ATOMIC_ACQUIRE) || !__atomic_load_n(&tt_has_console, __ATOMIC_ACQUIRE) || __atomic_load_n(&ctrl_counts, __ATOMIC_ACQUIRE)) ctrl_default_end(sig);
@@ -1185,7 +1191,7 @@ __attribute__((constructor)) void ctrl_signals_init(void)
     struct sigaction sa = {};
     sa.sa_sigaction = tt_sig_entry<ctrl_signal>;
     sa.sa_flags = SA_RESTART | SA_SIGINFO | SA_ONSTACK;
-    sigemptyset(&sa.sa_mask); sigaddset(&sa.sa_mask, SIGINT); sigaddset(&sa.sa_mask, SIGQUIT);   /* (tt_ctrl_settle) */
+    ctrl_block(&sa.sa_mask);
     struct sigaction old;
     /* a signal the parent ignored (nohup, background jobs) stays ignored */
     if (!sigaction(SIGINT, nullptr, &old) && old.sa_handler != SIG_IGN) sigaction(SIGINT, &sa, nullptr);
@@ -1250,7 +1256,7 @@ bool ctrl_start_locked(void)
     struct sigaction sa = {}, old;
     sa.sa_sigaction = tt_sig_entry<ctrl_close>;
     sa.sa_flags = SA_RESTART | SA_SIGINFO | SA_ONSTACK;
-    sigemptyset(&sa.sa_mask);
+    ctrl_block(&sa.sa_mask);
     const char *hooks = getenv("TITANIA_TEST_HOOKS"), *less = getenv("TITANIA_TEST_CLOSE_LESS");
     if (hooks && *hooks == '1' && less) ctrl_limit_ms -= atoi(less);
     if (hooks && *hooks == '1') if (const char *late = getenv("TITANIA_TEST_CTRL_LATE")) ctrl_late = *late == 's' ? 1 : 2;
@@ -1273,20 +1279,25 @@ void tt_ctrl_count_in(int *counts) { __atomic_store_n(&ctrl_counts, counts, __AT
 /* cmd_exe.cpp, after its program has ended: every signal that was sent to this process before this call is counted when it returns.
  * A terminal gives Ctrl+C to all its processes before one of them can end, but the kernel hands ours to the process's first thread
  * (it only waits: process.cpp main), which may run after the caller. One that no thread has taken yet comes here when the mask changes.
- * One that the first thread is just handling is through when that takes a signal of ours: SIGINT is blocked in the handler. */
+ * One that the first thread is just handling is through when that takes a signal of ours, which the handlers block: SIGINT, or one of
+ * the closing ones when SIGINT is ignored (nohup, a job in the background) */
 void tt_ctrl_settle(void)
 {
     struct sigaction sa;
-    if (!__atomic_load_n(&ctrl_ready, __ATOMIC_ACQUIRE) || sigaction(SIGINT, nullptr, &sa) || sa.sa_sigaction != tt_sig_entry<ctrl_signal>) return;
+    int fence = 0;
+    if (__atomic_load_n(&ctrl_ready, __ATOMIC_ACQUIRE))
+        for (int sig : { SIGHUP, SIGTERM, SIGINT })
+            if (!sigaction(sig, nullptr, &sa) && (sa.sa_sigaction == tt_sig_entry<ctrl_signal> || sa.sa_sigaction == tt_sig_entry<ctrl_close>)) fence = sig;
+    if (!fence) return;
     sigset_t both, old;
     sigemptyset(&both); sigaddset(&both, SIGINT); sigaddset(&both, SIGQUIT);
     pthread_sigmask(SIG_BLOCK, &both, &old);
     pthread_sigmask(SIG_SETMASK, &old, nullptr);
     siginfo_t si = {};
-    si.si_signo = SIGINT; si.si_code = SI_QUEUE; si.si_pid = getpid(); si.si_uid = getuid();
+    si.si_signo = fence; si.si_code = SI_QUEUE; si.si_pid = getpid(); si.si_uid = getuid();
     si.si_value.sival_int = CTRL_FENCE_SIGVAL;
     __atomic_store_n(&ctrl_fence, 0, __ATOMIC_RELEASE);
-    if (syscall(SYS_rt_tgsigqueueinfo, getpid(), getpid(), SIGINT, &si)) return;
+    if (syscall(SYS_rt_tgsigqueueinfo, getpid(), getpid(), fence, &si)) return;
     const struct timespec t = { 0, 100000000 };
     for (int i = 0; i < 50 && !__atomic_load_n(&ctrl_fence, __ATOMIC_ACQUIRE); i++) tt_futex_wait(&ctrl_fence, 0, &t);   /* (the limit: a kernel out of signals) */
 }

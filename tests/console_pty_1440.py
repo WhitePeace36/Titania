@@ -3,7 +3,7 @@
 prompt of pause):
   console_pty_1440.py PROGRAM...                    test_console_input_1440.c tty. Exit code: the program's; 90 and up: what this script found
   console_pty_1440.py --jobs [CASE] TITANIA EXE     its "jobs": signals, stopped jobs, more than one process on the terminal"""
-import fcntl, os, pty, re, resource, select, signal, subprocess, sys, tempfile, termios, time
+import ctypes, fcntl, os, pty, re, resource, select, signal, subprocess, sys, tempfile, termios, time
 
 KEYS = "".join(chr(97 + i % 26) for i in range(300)).encode()
 INPUT = {
@@ -591,6 +591,39 @@ def jobs_case(name, arg):
             got = p.stdout.read(), p.wait(5)
             check(got == (b"", -sig) and not os.path.exists(ran), "%r, the next line ran: %s" % (got, os.path.exists(ran)))
             return bad
+        if arg[:6] == "order ":                # CTV-8: the signal of tt_ctrl_settle comes while cmd's first thread handles the closing one. ptrace makes that order
+            sig, ran = getattr(signal, "SIG" + arg.split()[1]), os.environ["SIGNS"] + "ran"
+            ptrace, CONT, SYSCALL, SEIZE = ctypes.CDLL(None, use_errno=True).ptrace, 7, 24, 0x4206
+            ptrace.argtypes = [ctypes.c_long] * 4
+            p = subprocess.Popen(cmd + ["/c", batch(child + "sleep\r\necho x>>" + z(ran))], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=True,
+                                 preexec_fn=lambda: [signal.signal(s, signal.SIG_DFL) for s in ([sig, signal.SIGINT] if arg[-3:] == "INT" else [sig])])   # (else SIGINT is ignored)
+            check(p.stdout.read(1) == b"R", "it did not start")
+            if not check(ptrace(SEIZE, p.pid, 0, 0) == 0, "ptrace: " + os.strerror(ctypes.get_errno())):
+                os.killpg(p.pid, signal.SIGKILL)
+                return bad
+            os.killpg(p.pid, sig)
+            calls, held = -1, False            # stops around the system calls of the settle signal's handler; -1: it has not come
+            while True:
+                st = os.waitpid(p.pid, 0)[1]
+                if not os.WIFSTOPPED(st):
+                    break
+                s, how = os.WSTOPSIG(st), CONT
+                if s == signal.SIGTRAP:
+                    s = 0
+                    if calls >= 0:
+                        calls += 1
+                        how = CONT if calls == 2 else SYSCALL
+                        if calls == 2:         # that handler has said its word, ctrl_close below it has not ended the process
+                            time.sleep(0.3)
+                elif s == sig and not held:    # the program ends meanwhile, and cmd's main thread waits in tt_ctrl_settle
+                    held = True
+                    time.sleep(0.3)
+                elif held and s in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+                    calls, how = 0, SYSCALL
+                ptrace(how, p.pid, 0, s)
+            p.returncode = os.waitstatus_to_exitcode(st)
+            check(held and p.returncode == -sig and not os.path.exists(ran), "it ended with %s, the next line ran: %s" % (p.returncode, os.path.exists(ran)))
+            return bad
         if arg == "codes":                     # nobody presses anything
             with open(os.environ["SIGNS"] + "w.bat", "w", newline="") as f:
                 f.write("@reg query HKCU\\nosuch 2>nul\r\n")
@@ -862,7 +895,8 @@ CASES += [("end", how) for how in ("fastfail", "FatalExit", "LdrFastFailInLoader
 GROUPS = {"events": [("close", how) for how in ("HUP 1", "HUP 0", "TERM 1", "terminal 1", "terminal 0", "HUP hang", "TERM none")] + [("attach", ""), ("children", "go"), ("children", "silent")],
           "cmd": [("cmd", how) for how in ("prompt", "child", "yes", "no", "alone", "set", "pause", "loop", "loop 0", "loop one", "loop wrap", "own", "walk")],
           "nobody": [("cmd", how) for how in ("nobody", "group break", "group c", "group stop", "group nul", "nul", "nul break", "codes")],
-          "late": [("cmd", how) for how in ("child late", "set late", "own late", "nul late", "twice", "type", "break prompt", "prompt n", "prompt y", "input nul", "input file", "commands", "end TERM", "end HUP")]}
+          "late": [("cmd", how) for how in ("child late", "set late", "own late", "nul late", "twice", "type", "break prompt", "prompt n", "prompt y", "input nul", "input file", "commands", "end TERM", "end HUP")],
+          "order": [("cmd", how) for how in ("order HUP", "order TERM", "order HUP INT", "order TERM INT")]}
 # cmd.exe without a terminal: its command line (bat: that line in a batch file), the event, its input (None: NUL, bytes: a pipe, a string: a file),
 # its output, its error output if that goes elsewhere, its exit code. As recorded: win-26100-q1440 run29, sweep452 to 454, 456, 457
 ENDED, INT, BREAK = "R^CQUESTION%s\r\n[after] [-1073741510]\r\n", signal.SIGINT, signal.SIGQUIT
@@ -915,7 +949,7 @@ def jobs():
     which = sys.argv[2] if len(sys.argv) > 4 else "1/1"   # a name, or K/N: one part of N
     part = re.fullmatch(r"(\d+)/(\d+)", which)
     todo = CASES[int(part[1]) - 1::int(part[2])] if part else GROUPS.get(which) or [c for c in CASES if c[0] == which]
-    if which in ("cmd", "nobody", "late", "recorded"):                       # (makes the prefix with cmd.exe in it, if it is new)
+    if which in ("cmd", "nobody", "late", "order", "recorded"):                       # (makes the prefix with cmd.exe in it, if it is new)
         subprocess.run([sys.argv[-2], sys.argv[-1], "jobs", "none"], stdin=subprocess.DEVNULL)
     failed, running, total = 0, 0, len(todo)
     while todo or running:
