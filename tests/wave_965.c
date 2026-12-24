@@ -278,6 +278,7 @@ static DWORD WINAPI fls_worker(LPVOID arg)
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     pFlsSetValue2 fnSet2 = k32 ? (pFlsSetValue2)k32_fn("FlsSetValue2") : NULL;
     pFlsGetValue2 fnGet2 = k32 ? (pFlsGetValue2)GetProcAddress(k32, "FlsGetValue2") : NULL;
+    if (!fnSet2 || !fnGet2) { c->ok = 0; printf("FlsSetValue2 %p, FlsGetValue2 %p\n", (void *)fnSet2, (void *)fnGet2); return 1; }
     c->ok = 1;
     /* Fresh thread: TEB::FlsSlots is NULL initially -> exercises ms_fls_block_new + ms_fls_chunk_new for chunks 0, 1, 2 */
     for (int i = 0; i < c->n; i++) {

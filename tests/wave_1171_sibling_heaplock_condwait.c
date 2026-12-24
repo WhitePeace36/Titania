@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include "k32_names.h"
 
 static volatile LONG g_pass = 0;
 static volatile LONG g_fail = 0;
@@ -572,7 +573,6 @@ int main(void)
 
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     HMODULE kbase = GetModuleHandleW(L"kernelbase.dll");
-    HMODULE k32   = GetModuleHandleW(L"kernel32.dll");
     HMODULE adv   = LoadLibraryW(L"advapi32.dll");
     HMODULE net   = LoadLibraryW(L"netapi32.dll");
     HMODULE wt    = LoadLibraryW(L"wintrust.dll");
@@ -586,8 +586,9 @@ int main(void)
     pGetCalendar = (GetCalendar_t)gp(kbase, "GetCalendar");
     pBaseDllMapResourceIdW = (BaseDllMapResourceIdW_t)gp(kbase, "BaseDllMapResourceIdW");
     pBaseDllFreeResourceId = (BaseDllFreeResourceId_t)gp(kbase, "BaseDllFreeResourceId");
-    pAllocLSCallback = (AllocLSCallback_t)gp(k32, "AllocLSCallback");
-    pFreeLSCallback = (FreeLSCallback_t)gp(k32, "FreeLSCallback");
+    pAllocLSCallback = (AllocLSCallback_t)k32_fn("AllocLSCallback");   /* (not among the names of kernel32, kernel_exports_26100.inc) */
+    pFreeLSCallback = (FreeLSCallback_t)k32_fn("FreeLSCallback");
+    CHECK(pAllocLSCallback && pFreeLSCallback, "AllocLSCallback, FreeLSCallback");
     pLsaOpenPolicy = (LsaOpenPolicy_t)gp(adv, "LsaOpenPolicy");
     pLsaQueryInformationPolicy = (LsaQueryInformationPolicy_t)gp(adv, "LsaQueryInformationPolicy");
     pLsaStorePrivateData = (LsaStorePrivateData_t)gp(adv, "LsaStorePrivateData");

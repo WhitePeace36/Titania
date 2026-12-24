@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "k32_names.h"
 
 static int fails = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -863,9 +864,9 @@ static void test_lock_held_and_probes(void)
     DeleteFileW(dst_f);
 
     /* 10c: CreateVirtualBuffer / FreeVirtualBuffer */
-    HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
-    pCreateVirtualBuffer fnCvb = (pCreateVirtualBuffer)GetProcAddress(hK32, "CreateVirtualBuffer");
-    pFreeVirtualBuffer fnFvb = (pFreeVirtualBuffer)GetProcAddress(hK32, "FreeVirtualBuffer");
+    pCreateVirtualBuffer fnCvb = (pCreateVirtualBuffer)k32_fn("CreateVirtualBuffer");   /* (not among the names of kernel32, kernel_exports_26100.inc) */
+    pFreeVirtualBuffer fnFvb = (pFreeVirtualBuffer)k32_fn("FreeVirtualBuffer");
+    CHECK(fnCvb && fnFvb, "CreateVirtualBuffer %p, FreeVirtualBuffer %p", (void *)fnCvb, (void *)fnFvb);
     if (fnCvb && fnFvb) {
         struct { PVOID Base, CommitLimit, ReserveLimit; } vb = { 0, 0, 0 };
         CHECK(fnCvb(&vb, 4096, 65536) && vb.Base != NULL, "CreateVirtualBuffer failed (%lu)", GetLastError());

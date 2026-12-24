@@ -880,12 +880,15 @@ static void topic345_tests(void)
     nt_continue_t pNtContinue = (nt_continue_t)GetProcAddress(nt, "NtContinue");
     nt_continue_t pZwContinue = (nt_continue_t)GetProcAddress(nt, "ZwContinue");
     rtl_restore_ctx_t pRtlRestore = (rtl_restore_ctx_t)GetProcAddress(nt, "RtlRestoreContext");
+    SetLastError(0);
     rtl_restore_ctx_t pK32Restore = (rtl_restore_ctx_t)GetProcAddress(k32, "RtlRestoreContext");
+    DWORD k32_error = GetLastError();
     BYTE *pKued = (BYTE *)GetProcAddress(nt, "KiUserExceptionDispatcher");
     BYTE *pDbgBp = (BYTE *)GetProcAddress(nt, "DbgBreakPoint");
     BYTE *pDbgUserBp = (BYTE *)GetProcAddress(nt, "DbgUserBreakPoint");
     CHECK(pNtContinue != NULL && pZwContinue == pNtContinue);
-    CHECK(pRtlRestore != NULL && pK32Restore != NULL);
+    /* 32-bit Windows 26100 has it in ntdll alone (recorded: win-26100-q1440/run13/q1440_exports_x86.tsv, "ntdll.dll 1474 RtlRestoreContext") */
+    CHECK(pRtlRestore != NULL && pK32Restore == NULL && k32_error == ERROR_PROC_NOT_FOUND);
     CHECK(pKued != NULL && pDbgBp != NULL && pDbgUserBp != NULL);
 
     /* All 4 SEH exports + Dbg*BreakPoint lie inside ntdll's MEM_IMAGE PAGE_EXECUTE_READ image */

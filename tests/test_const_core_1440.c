@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "abi32.h"
+#include "k32_names.h"
 #include "crypt32_fixtures.h"
 
 static int g_fail;
@@ -239,10 +240,12 @@ static void placeholders(void)
 }
 static void ums(void)
 {
-    if (!GetProcAddress(GetModuleHandleA("kernel32.dll"), "QueryUmsThreadInformation")) return;   /* x64 only on Windows */
-    FN(BOOL, CreateUmsThreadContext, "kernel32.dll", void **)
-    FN(BOOL, DeleteUmsThreadContext, "kernel32.dll", void *)
-    FN(BOOL, QueryUmsThreadInformation, "kernel32.dll", void *, int, void *, ULONG, ULONG *)
+    /* kernel32 has them on x64 only (kernel_exports_26100.inc: R(1, "QueryUmsThreadInformation", 0)): k32_fn wants that */
+    BOOL (WINAPI *CreateUmsThreadContext)(void **) = (void *)k32_fn("CreateUmsThreadContext");
+    BOOL (WINAPI *DeleteUmsThreadContext)(void *) = (void *)k32_fn("DeleteUmsThreadContext");
+    BOOL (WINAPI *QueryUmsThreadInformation)(void *, int, void *, ULONG, ULONG *) = (void *)k32_fn("QueryUmsThreadInformation");
+    IS("the three functions of UMS are there", CreateUmsThreadContext && DeleteUmsThreadContext && QueryUmsThreadInformation, TRUE);
+    if (!CreateUmsThreadContext || !DeleteUmsThreadContext || !QueryUmsThreadInformation) return;
     void *ctx = NULL;
     BYTE b[16] = { 0 };
     IS("CreateUmsThreadContext", CreateUmsThreadContext(&ctx), TRUE);

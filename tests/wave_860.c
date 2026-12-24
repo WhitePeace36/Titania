@@ -42,6 +42,7 @@ static const BYTE *get_peb_map(void)
 #endif
 }
 
+static char g_entry[96];   /* the whole name of the entry the last lookup found: Windows and this lookup leave out its last number */
 static int apiset_v6_lookup(const BYTE *base, const char *contract, char *host_out, size_t host_sz, ULONG *vc_out)
 {
     const APISET_NS_V6 *ns = (const APISET_NS_V6 *)base;
@@ -72,6 +73,10 @@ static int apiset_v6_lookup(const BYTE *base, const char *contract, char *host_o
                     if (en[i] != (WCHAR)c) { eq = 0; break; }
                 }
                 if (!eq) continue;
+                size_t nc = e->NameLength / 2;
+                if (nc >= sizeof g_entry) nc = sizeof g_entry - 1;
+                for (size_t i = 0; i < nc; i++) g_entry[i] = (char)en[i];
+                g_entry[nc] = 0;
                 if (vc_out) *vc_out = e->ValueCount;
                 if (e->ValueCount == 0) { host_out[0] = 0; return 1; }
                 const APISET_VAL_V6 *v = (const APISET_VAL_V6 *)(base + e->ValueOffset);
@@ -100,7 +105,8 @@ static void test_apiset_win26100(void)
     qex_t pQEx = (qex_t)(void *)GetProcAddress(ntdll, "ApiSetQueryApiSetPresenceEx");
     CHECK(pQEx != NULL, "ApiSetQueryApiSetPresenceEx missing");
 
-    /* 7 removed (ABSENT) contracts */
+    /* 7 removed (ABSENT) contracts: the recorded schema (win-26100-q1440, apisetschema_win26100_2026-12-10.json.gz) has none of
+     * them with any last number */
     static const char *const absent[] = {
         "api-ms-win-core-bem-l1-1-0",
         "api-ms-win-core-perfstm-l1-1-0",
@@ -108,7 +114,7 @@ static void test_apiset_win26100(void)
         "api-ms-win-ntuser-dc-access-l1-1-0",
         "ext-ms-win-advapi32-eventingcontroller-l1-1-0",
         "ext-ms-win-oleaut32-l1-1-0",
-        "ext-ms-win-wer-xbox-l1-1-4",
+        "ext-ms-win-wer-xbox-l1-3-0",
     };
     for (size_t i = 0; i < sizeof(absent) / sizeof(absent[0]); i++) {
         char host[64] = "x";
@@ -122,6 +128,19 @@ static void test_apiset_win26100(void)
             CHECK(pQEx(&us, &ins, &pres) == 0 && !ins && !pres,
                   "ApiSetQueryApiSetPresenceEx(%s) got ins=%u pres=%u", absent[i], ins, pres);
         }
+    }
+
+    /* ext-ms-win-wer-xbox-l1-1-4: the lookup leads to -l1-1-3, which has no host (the recorded schema: "ext-ms-win-wer-xbox-l1-1-3":[["",""]];
+     * Windows found an entry here, too: classified.tsv wave_860.c:116 WRONG); ApiSetQueryApiSetPresenceEx looks at the last number (absent on Windows) */
+    {
+        char host[64] = "x";
+        ULONG vc = 99;
+        CHECK(apiset_v6_lookup(map, "ext-ms-win-wer-xbox-l1-1-4", host, sizeof(host), &vc) && host[0] == 0 && !strcmp(g_entry, "ext-ms-win-wer-xbox-l1-1-3"),
+              "ext-ms-win-wer-xbox-l1-1-4 leads to %s, host %s", g_entry, host);
+        static WCHAR wb[] = L"ext-ms-win-wer-xbox-l1-1-4";
+        USTR_ us = { sizeof wb - 2, sizeof wb, wb };
+        BOOLEAN ins = 1, pres = 1;
+        CHECK(pQEx && pQEx(&us, &ins, &pres) == 0 && !ins && !pres, "ApiSetQueryApiSetPresenceEx(ext-ms-win-wer-xbox-l1-1-4) got ins=%u pres=%u", ins, pres);
     }
 
     /* 1 UNHOSTED (in_schema=1, present=0) */
