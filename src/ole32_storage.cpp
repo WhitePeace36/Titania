@@ -386,6 +386,7 @@ void doc_drop(void *p)
     Doc *d = (Doc *)p;
     if (!d) return;
     if (tt_unwind_ending && tt::entry_marked()) d->broken = true;
+    d->file.interrupted();
     tt::unlock_held(&d->lock);
 }
 struct Lock {

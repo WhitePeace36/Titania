@@ -10263,3 +10263,9 @@ src/winmm_wave.cpp             ^test_sound_callbacks_1440\b
 src/winmm_midi.cpp             ^test_sound_callbacks_1440\b
 src/util/io_threads.h          ^test_sound_callbacks_1440\b
 tests/test_sound_callbacks_1440.c ^test_sound_callbacks_1440\b
+src/cfb.cpp                    ^test_storage_loss_1440\b
+src/cfb.h                      ^test_storage_loss_1440\b
+src/ole32_storage.cpp          ^test_storage_loss_1440\b
+src/util/file_save.h           ^test_storage_loss_1440\b
+src/p4_com_classes.cpp         ^test_storage_loss_1440\b
+src/shelllink.cpp              ^test_storage_loss_1440\b
