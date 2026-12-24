@@ -13,6 +13,8 @@
  * Cost without a hook: callers test one bit of hook_mask (hooked(), user32_internal.h). No hook runs with a lock held. */
 #include "user32_internal.h"
 #include "util/rwlock.h"
+#include "util/futex_two.h"
+#include "util/unwind_undo.h"
 #include "proclist.h"
 #include <deque>
 #include <optional>
@@ -218,6 +220,31 @@ struct injection_pause {
     injection_pause() { in_send_input = false; injected_extra = 0; }
     ~injection_pause() { in_send_input = in; injected_extra = extra; }
 };
+/* A thread of the program (SendInput) sleeps until the hook's answer, handling the messages sent to it meanwhile as in SendMessage, or
+ * until the time limit (bug: it looked every 5 ms) */
+static int ll_wait_answering(tt_thread *me, tt_sent *s, uint64_t end)
+{
+    __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
+    tt::UnwindUndo on_unwind(&me->msg_waiting, [](void *n) { __atomic_sub_fetch((uint32_t *)n, 1, __ATOMIC_RELEASE); });
+    int d;
+    for (;;) {
+        uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
+        if ((d = __atomic_load_n(&s->done, __ATOMIC_ACQUIRE))) break;
+        uint64_t now = awake_ms();
+        if (now >= end) break;
+        struct tt_msgq *q = __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE);
+        if (q && q != &dead_queue && __atomic_load_n(&q->sent, __ATOMIC_ACQUIRE)) { process_sent(q); continue; }
+        __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
+        if (!tt_futex_wait_two((uint32_t *)&s->done, 0, &me->wake_seq, seq, tt_monotonic_100ns() + (end - now) * 10000)) {
+            struct timespec ts = { 0, (long)std::min<uint64_t>(end - now, 5) * 1000000L };
+            tt_futex_wait((uint32_t *)&s->done, 0, &ts);
+        }
+        __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
+    }
+    on_unwind.back();
+    __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
+    return d;
+}
 static LRESULT ll_invoke(tt_hook *h, int code, WPARAM wp, const void *data)   /* h held; lets it go */
 {
     injection_pause pause;
@@ -235,16 +262,11 @@ static LRESULT ll_invoke(tt_hook *h, int code, WPARAM wp, const void *data)   /*
     if (!queue_sent(h->owner, &s->s)) { __atomic_sub_fetch(&h->ll_pending, 1, __ATOMIC_RELAXED); free(s); hook_put(h); return 0; }
     int d;
     uint64_t end = awake_ms() + LL_TIMEOUT_MS;
-    while (!(d = __atomic_load_n(&s->s.done, __ATOMIC_ACQUIRE))) {
+    if (me) d = ll_wait_answering(me, &s->s, end);
+    else while (!(d = __atomic_load_n(&s->s.done, __ATOMIC_ACQUIRE))) {
         uint64_t now = awake_ms();
         if (now >= end) break;
-        uint64_t ms = end - now;
-        if (me) {   /* SendInput: messages sent to this thread are handled meanwhile, as in SendMessage */
-            struct tt_msgq *q = __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE);
-            if (q && q != &dead_queue && __atomic_load_n(&q->sent, __ATOMIC_ACQUIRE)) { process_sent(q); continue; }
-            if (ms > 5) ms = 5;
-        }
-        struct timespec ts = { 0, (long)ms * 1000000L };
+        struct timespec ts = { 0, (long)(end - now) * 1000000L };
         tt_futex_wait((uint32_t *)&s->s.done, 0, &ts);
     }
     if (!d && sent_abandon(&s->s)) {   /* the hook's thread runs it late and frees it */
