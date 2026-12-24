@@ -363,6 +363,8 @@ uint32_t tt_kuser_bias_seq;                     /* odd: the page's bias and Inte
 uint64_t tt_kuser_resume_unbiased;
 static uint64_t tz_updated;                     /* InterruptTime of the last TimeZoneBias refresh */
 static uint32_t tz_changes;                     /* tt_zone_changes then */
+static uint64_t tz_bias;                        /* last TimeZoneBias written to 0x020 */
+static uint32_t tz_id;                          /* last TimeZoneId written to 0x240 */
 extern uint32_t tt_zone_changes; bool tt_zone_news(void); void tt_zone_look(void); void tt_host_zone_look(void);   /* kernel32.cpp */
 /* by_program: a thread of the program whose wait ended: the updater, woken next, looks at the time zone (glibc asks
  * the file system for it) */
@@ -418,12 +420,23 @@ static void update_clocks_locked(bool by_program)
     ks_write(0x320, ms);                            /* TickCount / TickCountQuad */
     if (tz) {
         tt_zone_look(); tt_host_zone_look();
-        tz_changes = __atomic_load_n(&tt_zone_changes, __ATOMIC_ACQUIRE);
-        ks_write(0x020, (uint64_t)(-(int64_t)tt_local_offset(time(NULL)) * 10000000));   /* TimeZoneBias: UTC - local */
+        uint32_t new_changes = __atomic_load_n(&tt_zone_changes, __ATOMIC_ACQUIRE);
+        uint64_t new_bias = (uint64_t)(-(int64_t)tt_local_offset(time(NULL)) * 10000000);
         extern DWORD tt_tz_id_now(void);   /* kernel32.cpp */
-        __atomic_store_n((uint32_t *)(rw + 0x240), tt_tz_id_now(), __ATOMIC_RELEASE);   /* TimeZoneId */
+        uint32_t new_id = tt_tz_id_now();
+        ks_write(0x020, new_bias);   /* TimeZoneBias: UTC - local */
+        __atomic_store_n((uint32_t *)(rw + 0x240), new_id, __ATOMIC_RELEASE);   /* TimeZoneId */
         uint32_t stamp = __atomic_load_n((uint32_t *)(rw + 0x25C), __ATOMIC_RELAXED);
-        if (!stamp) __atomic_store_n((uint32_t *)(rw + 0x25C), 1u, __ATOMIC_RELEASE);   /* TimeZoneBiasStamp */
+        if (!tz_updated) {
+            if (!stamp) __atomic_store_n((uint32_t *)(rw + 0x25C), 1u, __ATOMIC_RELEASE);   /* TimeZoneBiasStamp */
+        } else if (new_bias != tz_bias || new_id != tz_id || new_changes != tz_changes) {
+            uint32_t next = stamp + 1u;
+            if (!next) next = 1u;
+            __atomic_store_n((uint32_t *)(rw + 0x25C), next, __ATOMIC_RELEASE);   /* TimeZoneBiasStamp */
+        }
+        tz_bias = new_bias;
+        tz_id = new_id;
+        tz_changes = new_changes;
         tz_updated = it;
     }
 }

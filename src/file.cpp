@@ -3443,25 +3443,57 @@ static bool read_dosattrib(const char *path, const struct stat *st, DWORD *out, 
     tt_dos_created(d, birth);
     return true;
 }
+/* Lock-free st_dev -> fs_kind cache: eliminates per-call statfs(dir) thrashing across directories on local/no-xattr
+ * filesystems and lets attrs_from_stat / attrs_from_stat_fd skip getxattr on mounts proven to lack user xattrs. */
+static constexpr uint8_t FS_KIND_UNKNOWN = 0, FS_KIND_LOCAL = 1, FS_KIND_NO_XATTR = 2, FS_KIND_NET = 3;
+static uint64_t g_dev_fs_cache[32];
+static inline unsigned dev_fs_slot(dev_t dev)
+{
+    uint64_t d = (uint64_t)dev;
+    return (unsigned)(((d ^ (d >> 12)) * 0x9e3779b97f4a7c15ULL) >> 59);
+}
+static inline uint8_t dev_fs_get(dev_t dev)
+{
+    uint64_t d = (uint64_t)dev;
+    if (d >= (1ULL << 62)) return FS_KIND_UNKNOWN;
+    uint64_t v = __atomic_load_n(&g_dev_fs_cache[dev_fs_slot(dev)], __ATOMIC_RELAXED);
+    return (v && (v >> 2) == d) ? (uint8_t)(v & 3u) : FS_KIND_UNKNOWN;
+}
+static inline void dev_fs_put(dev_t dev, uint8_t kind)
+{
+    uint64_t d = (uint64_t)dev;
+    if (d >= (1ULL << 62) || !kind) return;
+    __atomic_store_n(&g_dev_fs_cache[dev_fs_slot(dev)], (d << 2) | (kind & 3u), __ATOMIC_RELAXED);
+}
+static inline void dev_fs_note_no_xattr(const struct stat *st)
+{
+    if (st && (S_ISREG(st->st_mode) || S_ISDIR(st->st_mode))) dev_fs_put(st->st_dev, FS_KIND_NO_XATTR);
+}
 /* birth: takes the creation time a program set */
 static DWORD attrs_from_stat_fd(int fd, tt_object *o, const struct stat *st, const char *fp_hint, tt_btime *birth = nullptr)
 {
     bool dir = S_ISDIR(st->st_mode);
     DWORD a = dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE, stored = 0;
     bool has_dos = false;
+    bool skip = !S_ISLNK(st->st_mode) && dev_fs_get(st->st_dev) == FS_KIND_NO_XATTR;
+    int no_xattr = 0;
     if (fd >= 0 && (!o || o->u.file.link != TT_FILE_LINK) && !S_ISLNK(st->st_mode)) {
-        tt_dos_attrib d;
-        errno = 0;
-        if (tt_dos_attrib_get(fd, &d)) { has_dos = true; stored = d.attrs & DOSATTRIB_READ; tt_dos_created(d, birth); }
-        else if (errno == EBADF) {
-            /* O_PATH fd: fgetxattr returns EBADF, fall back to path lookup */
-            tt::Malloc<char> fp(fp_hint ? nullptr : tt_file_path_dup(o));
-            has_dos = read_dosattrib(fp_hint ? fp_hint : fp.get(), st, &stored, birth);
+        if (!skip) {
+            tt_dos_attrib d;
+            errno = 0;
+            if (tt_dos_attrib_get(fd, &d)) { has_dos = true; stored = d.attrs & DOSATTRIB_READ; tt_dos_created(d, birth); }
+            else if (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS) no_xattr = 1;
+            else if (errno == EBADF) {
+                /* O_PATH fd: fgetxattr returns EBADF, fall back to path lookup */
+                tt::Malloc<char> fp(fp_hint ? nullptr : tt_file_path_dup(o));
+                has_dos = read_dosattrib(fp_hint ? fp_hint : fp.get(), st, &stored, birth, skip, &no_xattr);
+            }
         }
     } else {
         tt::Malloc<char> fp(fp_hint ? nullptr : tt_file_path_dup(o));
-        has_dos = read_dosattrib(fp_hint ? fp_hint : fp.get(), st, &stored, birth);
+        has_dos = read_dosattrib(fp_hint ? fp_hint : fp.get(), st, &stored, birth, skip, &no_xattr);
     }
+    if (no_xattr) dev_fs_note_no_xattr(st);
     if (has_dos) a = (dir ? FILE_ATTRIBUTE_DIRECTORY : 0) | stored;
     if (!dir && !(st->st_mode & S_IWUSR)) a |= FILE_ATTRIBUTE_READONLY;
     if (S_ISSOCK(st->st_mode)) a |= 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */;
@@ -3479,7 +3511,11 @@ DWORD tt_file_attrs_from_stat_ex(const struct stat *st, const char *name, const 
 }
 __attribute__((no_stack_protector)) DWORD tt_file::attrs_from_stat(const struct stat *st, const char *name, const char *full, tt_btime *birth)   /* (no buffer here; every listed name comes through) */
 {
-    return tt_file_attrs_from_stat_ex(st, name, full, birth, false, nullptr);
+    bool skip = st && !S_ISLNK(st->st_mode) && dev_fs_get(st->st_dev) == FS_KIND_NO_XATTR;
+    int no_xattr = 0;
+    DWORD r = tt_file_attrs_from_stat_ex(st, name, full, birth, skip, &no_xattr);
+    if (no_xattr) dev_fs_note_no_xattr(st);
+    return r;
 }
 extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path, tt_btime *birth)
 {
@@ -3488,35 +3524,45 @@ extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path
     struct dir_dos_tls { uint64_t hash; size_t len; uint64_t gen; int64_t until; uint8_t skip; };
     static __thread dir_dos_tls tls;
     if (path && st && !S_ISLNK(st->st_mode)) {
-        const char *sl = strrchr(path, '/');
-        if (sl) {
-            const size_t dlen = sl == path ? 1u : (size_t)(sl - path);
-            if (dlen < PATH_MAX) {
-                const uint64_t dh = tt_fnv1a_64(path, dlen) ^ ((uint64_t)st->st_dev * 0x9e3779b97f4a7c15ULL);
-                const uint64_t gen = __atomic_load_n(&g_dosattrs_mark_gen, __ATOMIC_ACQUIRE);
-                const int64_t now = (int64_t)tt_host_monotonic_100ns();
-                if (tls.hash == dh && tls.len == dlen && tls.gen == gen && now <= tls.until) {
-                    skip = tls.skip != 0;
-                } else {
-                    char dir[PATH_MAX];
-                    memcpy(dir, path, dlen);
-                    dir[dlen] = 0;
-                    struct statfs fs;
-                    uint8_t s = 0;
-                    if (!statfs(dir, &fs)) {
-                        const unsigned long t = (unsigned long)fs.f_type;
-                        if (is_no_xattr_fs_type(t)) s = 1;
-                        else if (is_net_fs_type(t)) s = getxattr(dir, TT_DIR_DOSATTRS_XATTR, nullptr, 0) >= 0 ? 0 : 1;
+        uint8_t kind = dev_fs_get(st->st_dev);
+        if (kind == FS_KIND_UNKNOWN) {
+            struct statfs fs;
+            if (!statfs(path, &fs)) {
+                const unsigned long t = (unsigned long)fs.f_type;
+                kind = is_no_xattr_fs_type(t) ? FS_KIND_NO_XATTR : (is_net_fs_type(t) ? FS_KIND_NET : FS_KIND_LOCAL);
+                dev_fs_put(st->st_dev, kind);
+            }
+        }
+        if (kind == FS_KIND_NO_XATTR) {
+            skip = true;
+        } else if (kind == FS_KIND_NET) {
+            const char *sl = strrchr(path, '/');
+            if (sl) {
+                const size_t dlen = sl == path ? 1u : (size_t)(sl - path);
+                if (dlen < PATH_MAX) {
+                    const uint64_t dh = tt_fnv1a_64(path, dlen) ^ ((uint64_t)st->st_dev * 0x9e3779b97f4a7c15ULL);
+                    const uint64_t gen = __atomic_load_n(&g_dosattrs_mark_gen, __ATOMIC_ACQUIRE);
+                    const int64_t now = (int64_t)tt_host_monotonic_100ns();
+                    if (tls.hash == dh && tls.len == dlen && tls.gen == gen && now <= tls.until) {
+                        skip = tls.skip != 0;
+                    } else {
+                        char dir[PATH_MAX];
+                        memcpy(dir, path, dlen);
+                        dir[dlen] = 0;
+                        uint8_t s = getxattr(dir, TT_DIR_DOSATTRS_XATTR, nullptr, 0) >= 0 ? 0 : 1;
+                        tls = { dh, dlen, gen, now + 500000 /* 50 ms */, s };
+                        skip = s != 0;
                     }
-                    tls = { dh, dlen, gen, now + 500000 /* 50 ms */, s };
-                    skip = s != 0;
+                    tls_valid = true;
                 }
-                tls_valid = true;
             }
         }
     }
-    DWORD r = tt_file_attrs_from_stat_ex(st, path, path, birth, skip, tls_valid ? &no_xattr : nullptr);
-    if (tls_valid && no_xattr) tls.skip = 1;
+    DWORD r = tt_file_attrs_from_stat_ex(st, path, path, birth, skip, &no_xattr);
+    if (no_xattr) {
+        dev_fs_note_no_xattr(st);
+        if (tls_valid) tls.skip = 1;
+    }
     return r;
 }
 

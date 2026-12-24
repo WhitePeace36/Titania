@@ -11840,3 +11840,12 @@ src/kernelbase_win10_sec.cpp    ^test_h7_unify_drift_1440\b
 src/kernelbase_state_ext.cpp    ^test_h7_unify_drift_1440\b
 src/process_thread.cpp          ^test_h7_unify_drift_1440\b
 tests/test_h7_unify_drift_1440.c ^test_h7_unify_drift_1440\b
+# test_h7_core_p2_perf_1440: LPF-5, LPF-6, HPP-6, H7S-5, HPP-9, TMR-3
+src/loader_builtin.cpp          ^test_h7_core_p2_perf_1440 lpf5\b
+src/file_lock.cpp               ^test_h7_core_p2_perf_1440 core\b
+src/file.cpp                    ^test_h7_core_p2_perf_1440 core\b
+src/file_path.cpp               ^test_h7_core_p2_perf_1440 core\b
+src/seh.cpp                     ^test_h7_core_p2_perf_1440 core\b
+src/loader_api.cpp              ^test_h7_core_p2_perf_1440 core\b
+src/kuser.cpp                   ^test_h7_core_p2_perf_1440 core\b
+tests/test_h7_core_p2_perf_1440.c ^test_h7_core_p2_perf_1440\b

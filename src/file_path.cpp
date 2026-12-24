@@ -1873,7 +1873,18 @@ static bool is_8dot3_comp(const char *s, size_t n)
     size_t ext = (dot < n) ? (n - dot - 1) : 0;
     return base >= 1 && base <= 8 && ext <= 3;
 }
-static bool resolve_long_or_short_u8(const char *p, size_t wlen, bool want_short, std::string *resolved)
+static bool long_paths_enabled(void)
+{
+    uint8_t v = 0;
+    if (__builtin_expect(tt_thread_has_teb(), 1)) {
+        void *p = nullptr;
+        if (tt_peek_ptr(tt_teb() + TEB_Peb, &p) && p && tt_peek_u8((uint8_t *)p + PEB_BitField, &v))
+            return (v & 0x80u) != 0;
+    }
+    uint8_t *peb = tt_peb;
+    return peb && tt_peek_u8(peb + PEB_BitField, &v) && (v & 0x80u) != 0;
+}
+static bool resolve_long_or_short_u8(const char *p, size_t wlen, bool want_short, std::string *resolved, bool allow_long)
 {
     if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     if (!*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
@@ -1882,7 +1893,7 @@ static bool resolve_long_or_short_u8(const char *p, size_t wlen, bool want_short
                        (p[2] == '?' || p[2] == '.') && (p[3] == '\\' || p[3] == '/');
     bool is_unc = (!has_ext_pfx && (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/')) ||
                   (has_ext_pfx && (!strncasecmp(p + 4, "UNC\\", 4) || !strncasecmp(p + 4, "UNC/", 4)));
-    if (!has_ext_pfx && wlen >= MAX_PATH) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
+    if (!has_ext_pfx && wlen >= MAX_PATH && (!allow_long || !long_paths_enabled())) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
     const char *q = has_ext_pfx ? p + 4 : p;
     if (((q[0] >= 'A' && q[0] <= 'Z') || (q[0] >= 'a' && q[0] <= 'z')) && q[1] == ':') q += 2;
     for (const unsigned char *c = (const unsigned char *)q; *c; c++) {
@@ -2000,7 +2011,7 @@ static WINAPI DWORD tt_GetLongPathNameW(LPCWSTR s, LPWSTR d, DWORD n)
     if (!s || !tt_safe_cwcsnlen(s, 32768, &l)) { tt_set_last_error(!s ? ERROR_INVALID_PARAMETER : ERROR_NOACCESS); return 0; }
     char *u8 = tt_w2u(s, (int)l);
     std::string res;
-    bool ok = resolve_long_or_short_u8(u8, l, false, &res);
+    bool ok = resolve_long_or_short_u8(u8, l, false, &res, true);
     free(u8);
     if (!ok) return 0;
     WCHAR *w = tt_u2w(res.c_str(), -1);
@@ -2017,7 +2028,7 @@ static WINAPI DWORD tt_GetShortPathNameW(LPCWSTR s, LPWSTR d, DWORD n)
     if (!s || !tt_safe_cwcsnlen(s, 32768, &l)) { tt_set_last_error(!s ? ERROR_INVALID_PARAMETER : ERROR_NOACCESS); return 0; }
     char *u8 = tt_w2u(s, (int)l);
     std::string res;
-    bool ok = resolve_long_or_short_u8(u8, l, true, &res);
+    bool ok = resolve_long_or_short_u8(u8, l, true, &res, true);
     free(u8);
     if (!ok) return 0;
     WCHAR *w = tt_u2w(res.c_str(), -1);
@@ -2034,7 +2045,7 @@ static WINAPI DWORD tt_GetLongPathNameA(LPCSTR s, LPSTR d, DWORD n)
     if (!s || !tt_safe_cstrnlen(s, 32768, &l)) { tt_set_last_error(!s ? ERROR_INVALID_PARAMETER : ERROR_NOACCESS); return 0; }
     tt::AU u8(s, tt_file_cp());
     std::string res;
-    if (!resolve_long_or_short_u8(u8, l, false, &res)) return 0;
+    if (!resolve_long_or_short_u8(u8, l, false, &res, false)) return 0;
     tt::UA a(res.c_str(), tt_file_cp());
     size_t al = strlen(a);
     if (al >= n || !d) return (DWORD)(al + 1);

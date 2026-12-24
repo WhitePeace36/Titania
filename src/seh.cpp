@@ -623,7 +623,11 @@ struct UNWIND_HISTORY_TABLE_ {
 };
 static_assert(offsetof(UNWIND_HISTORY_TABLE_, Entry) == 24 && sizeof(UNWIND_HISTORY_TABLE_) == 216, "UNWIND_HISTORY_TABLE ABI");
 
-static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionEntry(DWORD64 pc, DWORD64 *base, void *hist)
+static WINAPI __attribute__((noinline)) RUNTIME_FUNCTION *lookup_entry_ms(DWORD64 pc, DWORD64 *base, bool *known_code, bool allow_cb = true)
+{
+    return lookup_entry(pc, base, known_code, allow_cb);
+}
+static WINAPI __attribute__((no_stack_protector)) RUNTIME_FUNCTION *tt_RtlLookupFunctionEntry(DWORD64 pc, DWORD64 *base, void *hist)
 {
     NTSTATUS pst = 0;
     UNWIND_HISTORY_TABLE_ *ht = (UNWIND_HISTORY_TABLE_ *)hist;
@@ -649,7 +653,7 @@ static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionEntry(DWORD64 pc, DWORD64 *b
     }
     bool k = false;
     DWORD64 b = 0;
-    RUNTIME_FUNCTION *fe = lookup_entry(pc, &b, &k);
+    RUNTIME_FUNCTION *fe = lookup_entry_ms(pc, &b, &k);
     if (base && (fe || b)) *base = b;
     if (fe && b && ht && tt_probe_write_range(ht, sizeof *ht, &pst)) {
         DWORD cnt = ht->Count;
@@ -798,10 +802,12 @@ extern "C" uintptr_t tt_stack_overflow_magic(void), tt_real_return(uintptr_t ret
 extern "C" __attribute__((visibility("hidden"))) uintptr_t tt_so_magic;
 extern "C" __attribute__((visibility("hidden"))) char tt_pe_ret_tramp[];
 extern "C" uintptr_t tt_pe_real_return(uintptr_t slot);   /* process_suspend.cpp: a SetThreadContext pending at slot */
+static WINAPI __attribute__((noinline, cold)) uintptr_t real_return_so_ms(uintptr_t ret, uintptr_t slot) { return tt_real_return(ret, slot); }
+static WINAPI __attribute__((noinline, cold)) uintptr_t real_return_pe_ms(uintptr_t slot) { return tt_pe_real_return(slot); }
 static inline __attribute__((always_inline)) uintptr_t real_return(uintptr_t ret, uintptr_t slot)   /* the same, for walks */
 {
-    if (__builtin_expect(ret == __atomic_load_n(&tt_so_magic, __ATOMIC_RELAXED), 0)) ret = tt_real_return(ret, slot);
-    return __builtin_expect(ret == (uintptr_t)tt_pe_ret_tramp, 0) ? tt_pe_real_return(slot) : ret;
+    if (__builtin_expect(ret == __atomic_load_n(&tt_so_magic, __ATOMIC_RELAXED), 0)) ret = real_return_so_ms(ret, slot);
+    return __builtin_expect(ret == (uintptr_t)tt_pe_ret_tramp, 0) ? real_return_pe_ms(slot) : ret;
 }
 static inline __attribute__((always_inline)) bool peek_ret(DWORD64 slot, DWORD64 *ret)   /* a return address */
 {
@@ -828,7 +834,7 @@ static bool restore_int(CONTEXT *c, ctx_ptrs *p, int r, DWORD64 *at)
     if (p) p->IntegerContext[r] = at;
     return true;
 }
-static bool restore_xmm(CONTEXT *c, ctx_ptrs *p, int r, void *at)
+static WINAPI __attribute__((no_stack_protector)) bool restore_xmm(CONTEXT *c, ctx_ptrs *p, int r, void *at)
 {
     DWORD64 tmp[2] = { 0, 0 };
     if (!peek_u64(at, &tmp[0]) || !peek_u64((const uint8_t *)at + 8, &tmp[1])) return false;
@@ -849,7 +855,7 @@ static int opcode_slots(UNWIND_CODE c)
 }
 
 /* from a part of a function that the compiler split to the function's own entry; a broken chain ends somewhere */
-static void primary_entry(DWORD64 base, RUNTIME_FUNCTION *f)
+static WINAPI __attribute__((no_stack_protector)) void primary_entry(DWORD64 base, RUNTIME_FUNCTION *f)
 {
     for (int hops = 0; hops < 64; hops++) {
         const uint8_t *next = (const uint8_t *)(base + (f->UnwindData & ~1u));
@@ -867,7 +873,7 @@ static void primary_entry(DWORD64 base, RUNTIME_FUNCTION *f)
 /* Epilogs (x64 ABI): "add rsp, imm" or "lea rsp, [reg+disp]" (REX.W), then pops, then ret or a
  * jmp (tail call). A pc inside one is unwound by executing the rest of it. recursive: a jmp to fe's start is a tail call too.
  * Every guest code read uses tt_peek_* so PAGE_NOACCESS / on-demand decrypted code pages never fault in host code. */
-static bool in_epilog(const uint8_t *pc, DWORD64 base, const RUNTIME_FUNCTION &fe, bool recursive)
+static WINAPI __attribute__((no_stack_protector)) bool in_epilog(const uint8_t *pc, DWORD64 base, const RUNTIME_FUNCTION &fe, bool recursive)
 {
     uint8_t b0 = 0, b1 = 0, b2 = 0;
     if (!tt_peek_u8(pc, &b0)) return false;
@@ -926,7 +932,7 @@ static bool in_epilog(const uint8_t *pc, DWORD64 base, const RUNTIME_FUNCTION &f
             if (rva >= fe.BeginAddress && rva < fe.EndAddress) return recursive && rva == fe.BeginAddress;
             DWORD64 tbase = 0; bool tk = false;
             RUNTIME_FUNCTION own = fe, to = {};
-            if (!peek_rf(lookup_entry((DWORD64)t, &tbase, &tk, false), &to) || tbase != base) return true;   /* a tail call ends the epilog */
+            if (!peek_rf(lookup_entry_ms((DWORD64)t, &tbase, &tk, false), &to) || tbase != base) return true;   /* a tail call ends the epilog */
             /* another part of this function is no tail call, also right behind a call (EXC2-1); its start is one */
             primary_entry(base, &own);
             primary_entry(base, &to);
@@ -942,7 +948,7 @@ static bool in_epilog(const uint8_t *pc, DWORD64 base, const RUNTIME_FUNCTION &f
     }
     return false;
 }
-static bool run_epilog(const uint8_t *pc, CONTEXT *ctx, ctx_ptrs *ptrs, DWORD64 *epilog_frame)
+static WINAPI __attribute__((no_stack_protector)) bool run_epilog(const uint8_t *pc, CONTEXT *ctx, ctx_ptrs *ptrs, DWORD64 *epilog_frame)
 {
     for (int guard = 0; guard < 64; guard++) {
         BYTE rex = 0;
@@ -1014,7 +1020,15 @@ static bool run_epilog(const uint8_t *pc, CONTEXT *ctx, ctx_ptrs *ptrs, DWORD64 
     return false;
 }
 
-static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *fe, CONTEXT *ctx, void **data, DWORD64 *frame_ret, ctx_ptrs *ptrs = NULL, bool *out_mach_frame = NULL, bool *out_ok = NULL)
+static WINAPI __attribute__((noinline, cold)) void log_bad_unwind_ver_ms(uint8_t version, DWORD64 pc)
+{
+    tt_log("unwind: bad UNWIND_INFO version %d at pc %#llx\n", version, (unsigned long long)pc);
+}
+static WINAPI __attribute__((noinline, cold)) void log_unknown_unwind_op_ms(int op)
+{
+    tt_log("unwind: unknown opcode %d\n", op);
+}
+static WINAPI __attribute__((no_stack_protector)) PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *fe, CONTEXT *ctx, void **data, DWORD64 *frame_ret, ctx_ptrs *ptrs = NULL, bool *out_mach_frame = NULL, bool *out_ok = NULL)
 {
     if (out_ok) *out_ok = false;
     if (out_mach_frame) *out_mach_frame = false;
@@ -1049,7 +1063,7 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
             if (frame_ret) *frame_ret = frame;
         }
         DWORD64 off = chained ? ~(DWORD64)0 : pc - base - cur_fe.BeginAddress;
-        if (version != 1 && version != 2) { tt_log("unwind: bad UNWIND_INFO version %d at pc %#llx\n", version, (unsigned long long)pc); return NULL; }
+        if (version != 1 && version != 2) { log_bad_unwind_ver_ms(version, pc); return NULL; }
         UNWIND_CODE codes[256];
         for (int i = 0; i < (int)ncodes; i++) {
             uint16_t slot = 0;
@@ -1126,7 +1140,7 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
                 break;
             }
             case 6: break;
-            default: tt_log("unwind: unknown opcode %d\n", c.UnwindOp); break;
+            default: log_unknown_unwind_op_ms(c.UnwindOp); break;
             }
         }
         if (!(flags & UNW_FLAG_CHAININFO)) break;
@@ -1157,7 +1171,7 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
     return (PEXCEPTION_ROUTINE)(base + h_rva);
 }
 
-static WINAPI PEXCEPTION_ROUTINE tt_RtlVirtualUnwind(DWORD type, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *fe, CONTEXT *ctx, void **data, DWORD64 *frame, void *ptrs)
+static WINAPI __attribute__((no_stack_protector)) PEXCEPTION_ROUTINE tt_RtlVirtualUnwind(DWORD type, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *fe, CONTEXT *ctx, void **data, DWORD64 *frame, void *ptrs)
 {
     if (!fe) {
         if (data) *data = NULL;

@@ -1374,7 +1374,7 @@ static inline bool gpa_streq_peek(const char *a, const char *b, bool *eq)
         if (!ca) { *eq = true; return true; }
     }
 }
-static NTSTATUS rtl_image_nt_header_ex_impl(ULONG flags, PVOID base, ULONGLONG size, IMAGE_NT_HEADERS_N **out, bool probe_out);
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS rtl_image_nt_header_ex_impl(ULONG flags, PVOID base, ULONGLONG size, IMAGE_NT_HEADERS_N **out, bool probe_out);
 
 /* Page-striding fault-safe read probe using tt_peek_u8 (zero syscalls, no external tt_peek_fault_vm).
  * Callers MUST bounds-check offsets against image size first so ASan fuzzers never peek out of bounds. */
@@ -2340,7 +2340,7 @@ static WINAPI __attribute__((no_stack_protector)) PVOID tt_RtlPcToFileHeader(PVO
     }
     return rtl_pc_to_file_header_slow_ms(pc, base, __builtin_return_address(0));
 }
-static NTSTATUS rtl_image_nt_header_ex_impl(ULONG flags, PVOID base, ULONGLONG size, IMAGE_NT_HEADERS_N **out, bool probe_out)
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS rtl_image_nt_header_ex_impl(ULONG flags, PVOID base, ULONGLONG size, IMAGE_NT_HEADERS_N **out, bool probe_out)
 {
     const NTSTATUS ST_OK = 0;
     const NTSTATUS ST_INVALID_PARAM = (NTSTATUS)0xC000000Du;
@@ -2407,11 +2407,11 @@ static NTSTATUS rtl_image_nt_header_ex_impl(ULONG flags, PVOID base, ULONGLONG s
     *out = (IMAGE_NT_HEADERS_N *)(void *)nt;
     return ST_OK;
 }
-static WINAPI NTSTATUS tt_RtlImageNtHeaderEx(ULONG flags, PVOID base, ULONGLONG size, IMAGE_NT_HEADERS_N **out)
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_RtlImageNtHeaderEx(ULONG flags, PVOID base, ULONGLONG size, IMAGE_NT_HEADERS_N **out)
 {
     return rtl_image_nt_header_ex_impl(flags, base, size, out, true);
 }
-static WINAPI PVOID tt_RtlImageNtHeader(HMODULE h)
+static WINAPI __attribute__((no_stack_protector)) PVOID tt_RtlImageNtHeader(HMODULE h)
 {
     IMAGE_NT_HEADERS_N *nt = NULL;
     return rtl_image_nt_header_ex_impl(1u /* RTL_IMAGE_NT_HEADER_EX_FLAG_NO_RANGE_CHECK */, h, 0, &nt, false) == 0 ? nt : NULL;

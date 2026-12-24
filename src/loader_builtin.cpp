@@ -4,6 +4,7 @@
 #include "util/wow64_mirror.h"
 #include "nls.h"
 #include "util/ascii.h"
+#include "util/fd_io.h"
 #include "util/fnv1a.h"
 #include "util/str_is.h"
 #include <algorithm>
@@ -1486,25 +1487,53 @@ static uint16_t stub_arg_bytes(const char *dll, const char *func)
     return stub_arg_find(stub_args_byname, func);
 }
 #endif
-/* S2: the stubs are never writable and executable at once. A pool is a memfd mapped read-execute; a stub is written
- * through a writable mapping of just its page, unmapped right after (stubs are added while others run, so the pool
- * cannot be flipped RW and back; and no writable alias of live code stays around, review 141 L4). Without memfd (a
- * seccomp filter, an old kernel) each stub gets a page of its own, written and then made read-execute. NULL when no
- * memory is left (the import then fails, review 141 L5). */
+/* S2: the stubs are never writable and executable at once. A pool is a memfd mapped read-execute; each stub is
+ * written via pwrite(pool_fd) directly into the memfd page cache (zero per-stub mmap/munmap TLB shootdowns and no
+ * writable mapping ever exists in /proc/self/maps, review 141 L4). Without memfd (a seccomp filter, an old kernel)
+ * each stub gets a page of its own, written and then made read-execute. NULL when no memory is left (review 141 L5). */
 #ifndef MFD_EXEC
 #define MFD_EXEC 0x0010U
 #endif
-/* a stub of dll!func that calls target(stub_info *): tt_unimplemented, or the delay-load failure function */
-static void *stub_build(const char *dll, const char *func, void *target)
+static pthread_mutex_t stub_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+/* a stub of dll!func that calls target(stub_info *): tt_unimplemented, or the delay-load failure function (stub_pool_lock held) */
+static void *stub_build_locked(const char *dll, const char *func, void *target)
 {
     static uint8_t *pool; static size_t used, cap;
     static int pool_fd = -1;
     static bool no_memfd;
-    tt::ScopedLock l(tt_loader_lock);
     static bool strict_read;
     if (!strict_read) { stub_strict = getenv("TITANIA_STRICT") != NULL; strict_read = true; }
-    uint8_t *p, *w;
-    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    stub_info *si = ((stub_info*)calloc(1, sizeof *si));
+    if (!si) return NULL;
+    snprintf(si->dll, sizeof si->dll, "%s", dll);
+    snprintf(si->func, sizeof si->func, "%s", func);
+    si->kind = stub_return_kind(dll, func);
+    uint8_t code[32] = {};
+    size_t code_len;
+#ifdef __x86_64__
+    /* movabs rcx, si ; movabs rax, target ; jmp rax */
+    code[0] = 0x48; code[1] = 0xB9; memcpy(code + 2, &si, 8);
+    code[10] = 0x48; code[11] = 0xB8; memcpy(code + 12, &target, 8);
+    code[20] = 0xFF; code[21] = 0xE0;
+    code_len = 22;
+#else
+    /* push ebp ; mov ebp, esp ; and esp, -16 ; sub esp, 12 ;
+     * push si ; mov eax, target (stdcall: pops si) ; call eax ; mov esp, ebp ; pop ebp ; ret [N]
+     * N: the stdcall argument bytes of the real function (src/stub_args.inc, from Wine's specs);
+     * unknown functions (cdecl, ordinals) return without popping. Fits in the 32-byte pool slot (<= 27 bytes). */
+    uint16_t pop = stub_arg_bytes(dll, func);
+    code[0] = 0x55;                                      /* push ebp */
+    code[1] = 0x89; code[2] = 0xE5;                      /* mov ebp, esp */
+    code[3] = 0x83; code[4] = 0xE4; code[5] = 0xF0;      /* and esp, -16 */
+    code[6] = 0x83; code[7] = 0xEC; code[8] = 0x0C;      /* sub esp, 12 */
+    code[9] = 0x68; memcpy(code + 10, &si, 4);           /* push si */
+    code[14] = 0xB8; memcpy(code + 15, &target, 4);      /* mov eax, target */
+    code[19] = 0xFF; code[20] = 0xD0;                    /* call eax (esp = 0 mod 16 before call) */
+    code[21] = 0x89; code[22] = 0xEC;                    /* mov esp, ebp */
+    code[23] = 0x5D;                                     /* pop ebp */
+    if (pop) { code[24] = 0xC2; memcpy(code + 25, &pop, 2); code_len = 27; }
+    else { code[24] = 0xC3; code_len = 25; }
+#endif
     if (!no_memfd && (!pool || used + 32 > cap)) {
         size_t n = 1 << 16;
         /* MFD_EXEC keeps the memfd executable under vm.memfd_noexec=1; kernels before 6.3 reject it with EINVAL */
@@ -1519,52 +1548,29 @@ static void *stub_build(const char *dll, const char *func, void *target)
             tt_vm_hide_range(pool, cap);
         }
     }
-    uint8_t *wpage = NULL;
     if (!no_memfd) {
-        size_t off = used & ~(page - 1);
-        void *m = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, pool_fd, (off_t)off);
-        if (m == MAP_FAILED) { tt_log("unimplemented import %s!%s: no memory for its stub\n", dll, func); return NULL; }
-        wpage = (uint8_t *)m;
-        p = pool + used; w = wpage + (used - off); used += 32;
-    } else {
-        void *m = tt_vm_mmap_user(page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (m == MAP_FAILED) { tt_log("unimplemented import %s!%s: no memory for its stub\n", dll, func); return NULL; }
-        p = w = (uint8_t *)m;
+        size_t slot_off = used;
+        used += 32;
+        if (!tt_pwrite_all(pool_fd, code, code_len, (off_t)slot_off)) {
+            tt_log("unimplemented import %s!%s: no memory for its stub\n", dll, func);
+            free(si);
+            return NULL;
+        }
+        return pool + slot_off;
     }
-    stub_info *si = ((stub_info*)calloc(1, sizeof *si));
-    if (!si) { munmap(no_memfd ? p : wpage, page); return NULL; }   /* (a pool slot is lost) */
-    snprintf(si->dll, sizeof si->dll, "%s", dll);
-    snprintf(si->func, sizeof si->func, "%s", func);
-    si->kind = stub_return_kind(dll, func);
-#ifdef __x86_64__
-    /* movabs rcx, si ; movabs rax, target ; jmp rax */
-    w[0] = 0x48; w[1] = 0xB9; memcpy(w + 2, &si, 8);
-    w[10] = 0x48; w[11] = 0xB8; memcpy(w + 12, &target, 8);
-    w[20] = 0xFF; w[21] = 0xE0;
-#else
-    /* push ebp ; mov ebp, esp ; and esp, -16 ; sub esp, 12 ;
-     * push si ; mov eax, target (stdcall: pops si) ; call eax ; mov esp, ebp ; pop ebp ; ret [N]
-     * N: the stdcall argument bytes of the real function (src/stub_args.inc, from Wine's specs);
-     * unknown functions (cdecl, ordinals) return without popping. Fits in the 32-byte pool slot (<= 27 bytes). */
-    uint16_t pop = stub_arg_bytes(dll, func);
-    w[0] = 0x55;                                   /* push ebp */
-    w[1] = 0x89; w[2] = 0xE5;                      /* mov ebp, esp */
-    w[3] = 0x83; w[4] = 0xE4; w[5] = 0xF0;         /* and esp, -16 */
-    w[6] = 0x83; w[7] = 0xEC; w[8] = 0x0C;         /* sub esp, 12 */
-    w[9] = 0x68; memcpy(w + 10, &si, 4);           /* push si */
-    w[14] = 0xB8; memcpy(w + 15, &target, 4);      /* mov eax, target */
-    w[19] = 0xFF; w[20] = 0xD0;                    /* call eax (esp = 0 mod 16 before call) */
-    w[21] = 0x89; w[22] = 0xEC;                    /* mov esp, ebp */
-    w[23] = 0x5D;                                  /* pop ebp */
-    if (pop) { w[24] = 0xC2; memcpy(w + 25, &pop, 2); }
-    else w[24] = 0xC3;
-#endif
-    if (!no_memfd) munmap(wpage, page);
-    else if (mprotect(p, page, PROT_READ | PROT_EXEC)) { munmap(p, page); free(si); return NULL; }
-    else tt_vm_hide_range(p, page);
-    return p;
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    void *m = tt_vm_mmap_user(page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) { tt_log("unimplemented import %s!%s: no memory for its stub\n", dll, func); free(si); return NULL; }
+    memcpy(m, code, code_len);
+    if (mprotect(m, page, PROT_READ | PROT_EXEC)) { munmap(m, page); free(si); return NULL; }
+    tt_vm_hide_range(m, page);
+    return m;
 }
-void *tt_loader::make_stub(const char *dll, const char *func) { return stub_build(dll, func, (void *)tt_unimplemented); }
+void *tt_loader::make_stub(const char *dll, const char *func)
+{
+    tt::ScopedLock l(stub_pool_lock);
+    return stub_build_locked(dll, func, (void *)tt_unimplemented);
+}
 #ifndef __x86_64__
 /* the delay-load failure function: ERROR_PROC_NOT_FOUND and 0 (edx too), not an unimplemented call (no log, no
  * TITANIA_STRICT abort) */
@@ -1575,10 +1581,10 @@ void *tt_loader::make_delay_fail_stub(const char *dll, const char *func)
 {
     static void *by_pop[65];   /* 0, 4, ..., 256 bytes; any other count gets a stub of its own */
     uint16_t pop = stub_arg_bytes(dll, func);
-    tt::ScopedLock l(tt_loader_lock);
+    tt::ScopedLock l(stub_pool_lock);
     void **slot = pop <= 256 && !(pop & 3) ? &by_pop[pop / 4] : nullptr;
     if (slot && *slot) return *slot;
-    void *s = stub_build(dll, func, (void *)delay_failed);
+    void *s = stub_build_locked(dll, func, (void *)delay_failed);
     if (slot) *slot = s;
     return s;
 }
