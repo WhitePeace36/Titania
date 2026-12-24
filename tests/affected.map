@@ -10685,7 +10685,7 @@ src/misc.cpp                   ^test_win_ids_1440 in\b
 src/pipe.cpp                   ^test_win_ids_1440 across\b
 src/debugapi.cpp               ^test_win_ids_1440 across\b
 src/user32_msg.cpp             ^test_win_ids_1440 in\b
-tests/linux_id.h               ^(test_win_ids_1440|threads|remote_state_1440|test_process_start_1440 syspid)\b
+tests/linux_id.h               ^(test_win_ids_1440|test_affinity_1440|threads|remote_state_1440|test_process_start_1440 syspid)\b
 tests/test_win_ids_1440.c      ^test_win_ids_1440\b
 src/proclist.cpp               ^test_jobs_1440 (codes|top|ends|killed)\b
 src/hbroker.cpp                ^test_jobs_1440 (ends|stays|back|late)\b

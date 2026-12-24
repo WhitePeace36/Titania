@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "linux_id.h"
 
 static int fails;
 #define CK(c) do { if (!(c)) { printf("FAIL line %d: %s (error %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
@@ -25,7 +26,7 @@ static void on_list(DWORD tid, char list[256])   /* the processors Linux lets a 
 {
     char path[64], line[512];
     list[0] = 0;
-    snprintf(path, sizeof path, "/proc/self/task/%lu/status", (unsigned long)tid);
+    snprintf(path, sizeof path, "/proc/self/task/%lu/status", linux_id(tid));
     FILE *f = fopen(path, "r");
     if (!f) return;
     while (fgets(line, sizeof line, f)) if (sscanf(line, "Cpus_allowed_list: %255s", list) == 1) break;
@@ -34,7 +35,7 @@ static void on_list(DWORD tid, char list[256])   /* the processors Linux lets a 
 static void name_of(DWORD tid, char name[32])
 {
     char path[64];
-    snprintf(path, sizeof path, "/proc/self/task/%lu/comm", (unsigned long)tid);
+    snprintf(path, sizeof path, "/proc/self/task/%lu/comm", linux_id(tid));
     FILE *f = fopen(path, "r");
     if (!f || !fgets(name, 32, f)) name[0] = 0;
     if (f) fclose(f);
@@ -47,7 +48,7 @@ static int tasks_on(const char *list, int *wrong)   /* the threads of this proce
     *wrong = 0;
     if (h == INVALID_HANDLE_VALUE) return 0;
     do {
-        DWORD tid = strtoul(fd.cFileName, NULL, 10);
+        DWORD tid = windows_id(strtoul(fd.cFileName, NULL, 10));
         if (!tid || tid == GetCurrentThreadId()) continue;
         on_list(tid, l);
         if (!l[0]) continue;
@@ -331,7 +332,7 @@ static DWORD WINAPI wait_once(void *ev) { WaitForSingleObject(ev, 1); return 0; 
 static int sleeps(DWORD tid)   /* in Linux: not between two counted instructions */
 {
     char path[64], line[256], state = 0;
-    snprintf(path, sizeof path, "/proc/self/task/%lu/status", (unsigned long)tid);
+    snprintf(path, sizeof path, "/proc/self/task/%lu/status", linux_id(tid));
     FILE *f = fopen(path, "r");
     if (!f) return 0;
     while (fgets(line, sizeof line, f)) if (sscanf(line, "State: %c", &state) == 1) break;
