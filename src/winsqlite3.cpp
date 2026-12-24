@@ -536,12 +536,6 @@ static inline HostSqlite *sq()
     return &g_sq;
 }
 
-/* Sync exported sqlite3_version eagerly at startup if host libsqlite3 is present */
-__attribute__((constructor)) static void winsqlite3_ctor(void)
-{
-    sq();
-}
-
 /* ---- Guest string/buffer probing helpers ---- */
 static inline bool probe_cstr_opt(const char *s, size_t max_len = 1u << 20) { return !s || tt_safe_cstrnlen(s, max_len, nullptr); }
 
@@ -3901,6 +3895,10 @@ static WINAPI void tt_sqlite3_win32_write_debug(const char *zBuf, int nBuf)
     if (__builtin_expect(tt_debug, 0) && zBuf && nBuf > 0 && probe_in_ptr(zBuf, static_cast<size_t>(nBuf)))
         TT_TRACE("winsqlite3: %.*s", nBuf, zBuf);
 }
+
+/* builtin_module, before a program can see winsqlite3.dll: its data export sqlite3_version says the host library's version.
+ * (Was a constructor: every program start opened libsqlite3 and looked up 300 names in it) */
+void tt_winsqlite3_init(void) { sq(); }
 
 /* ==========================================================================
  * Export table: all 294 REAL-Wine exports of winsqlite3.dll

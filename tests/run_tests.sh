@@ -5477,6 +5477,9 @@ run "test_huge_files_1440 names (CRS-1: where tmpfs gives huge pages, named even
 run "test_huge_files_1440 full (CRS-1: with XDG_RUNTIME_DIR full each kind of name fails with an error, and works once there is room)" "HUGE FILES full OK" skip="^SKIP: " env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/huge_files_1440.sh ../titania full
 run "test_huge_files_1440 own (the runtime's own variables are in small pages, not 16 MB of huge ones in each process)" "HUGE FILES own OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/huge_files_1440.sh ../titania own
 run "test_huge_files_1440 watch (CRS-5: closing a folder watch, however long the kernel takes for it, does not hold up the calls for another one)" "HUGE FILES watch OK" skip="^SKIP: " env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/huge_files_1440.sh ../titania watch
+run "test_start_cost_1440 opens (R2: a program that uses neither ICU nor SQLite does not open their libraries at its start)" "START COST 1440 OK" skip="^SKIP: " env PIPEWIRE_REMOTE=titania-no-such-server sh ../../tests/start_cost_1440.sh ../titania opens
+run "test_start_cost_1440 locales (R2: the user's locale of the start is the one ICU knows by that name, for each usual one)" "START COST 1440 OK" env PIPEWIRE_REMOTE=titania-no-such-server sh ../../tests/start_cost_1440.sh ../titania locales
+run "test_start_cost_1440 sqlite (R2: sqlite3_version of winsqlite3.dll says the version of the library before its first call)" "START COST 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_start_cost_1440.exe sqlite
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

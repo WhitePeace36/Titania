@@ -11387,3 +11387,11 @@ tests/test_stack_bytes_1440.c   ^test_stack_bytes_1440\b
 tests/stack_bytes_table.h       ^test_stack_bytes_1440\b
 tests/conformance/windows-26100-i386-pops.tsv ^test_stack_bytes_1440\b
 gen/gen_stack_bytes.py          ^test_stack_bytes_1440\b
+
+# test_start_cost_1440: what the start of a small program does not do any more (host libraries it has no use for, the names of the C library)
+src/nls.cpp                     ^test_start_cost_1440 (opens|locales)\b
+src/winsqlite3.cpp              ^test_start_cost_1440 (opens|sqlite)\b
+src/loader.cpp                  ^test_start_cost_1440 sqlite\b
+src/hostlibs.cpp                ^test_start_cost_1440 (opens|locales)\b
+tests/test_start_cost_1440.c    ^test_start_cost_1440\b
+tests/start_cost_1440.sh        ^test_start_cost_1440\b
