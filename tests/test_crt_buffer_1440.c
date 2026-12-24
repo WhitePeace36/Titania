@@ -195,6 +195,29 @@ static void more(void)
         CHECK(*c->errno_() == 0, "%s: errno %d after a good %s", c->name, *c->errno_(), k ? "fgetws" : "fgetc");
         c->close_(f);
     }
+    /* Ctrl-Z in the first buffer of a longer text: it ends the text, for _read too, until something asks for the place (sweep369
+     * text.*.ctrl_z.fgetc, .fread__read, .fread_fflush_fread; what ftell says at the very end is 1 less there: CFS-3) */
+    static char z[5000];
+    for (int k = 0; k < 5000; k++) z[k] = (char)('a' + k % 26);
+    z[34] = 0x1a;
+    HANDLE h = file(GENERIC_WRITE, CREATE_ALWAYS);
+    DWORD done;
+    WriteFile(h, z, sizeof z, &done, NULL);
+    CloseHandle(h);
+    for (int k = 0; k < 3; k++) {
+        int n = 0;
+        f = c->open_(name_, "rt");
+        fd = c->no(f);
+        if (k == 2) {
+            while (c->getc_(f) != EOF) n++;
+            CHECK(n == 34 && c->getc_(f) == EOF && c->lread(fd, b, 100) == 0 && c->tell_(fd) == 4096, "%s: fgetc up to a Ctrl-Z: %d", c->name, n);
+        } else CHECK((n = (int)c->read_(b, 1, 100, f)) == 34 && c->eof(f) && c->ftell_(f) == 4096, "%s: fread up to a Ctrl-Z: %d", c->name, n);
+        if (k == 1) CHECK(c->flush(f) == 0, "%s: fflush at a Ctrl-Z", c->name);
+        n = k ? (int)c->read_(b, 1, 100, f) : c->lread(fd, b, 100);
+        CHECK(n == 100 && !memcmp(b, z + 4096, 100) && c->eof(f) && c->tell_(fd) == (k ? 5000 : 4196), "%s %d: behind the Ctrl-Z: %d", c->name, k, n);
+        c->close_(f);
+    }
+    make_file();
     /* "r+b", the bytes that would have been lost: ucrtbase.dll says so, and they go in behind an fseek */
     f = c->open_(name_, "r+b");
     c->read_(b, 1, 8, f);
