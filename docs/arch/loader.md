@@ -71,7 +71,9 @@ resolves imports, applies section protections, and handles:
   process's executable there). Not when a section starts inside those pages, not from a `noexec`
   mount (such a mapping could never become executable for `VirtualProtect`), and not for .NET
   IL-only images (built in memory).
-- **Module list locking.** Loading, unloading and DllMain run under the (recursive) loader lock.
+- **Module list locking.** Loading, unloading and DllMain run under the (recursive) loader lock. Only the mapping of a file
+  (`map_pe_unlocked`: read, image cache, relocations) runs without it, so that threads can start and end meanwhile;
+  lock order: `map_lock`, then the loader lock.
   Lookups (`GetModuleHandle`, `GetModuleFileName`, `RtlPcToFileHeader`, the SEH unwinder) walk the
   list without it, in read sections that never block (two epoch-flipped reader counters,
   `include/titania.h`), as Windows' lookups take LdrpModuleDatatableLock rather than the loader

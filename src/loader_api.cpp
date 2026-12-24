@@ -70,8 +70,9 @@ static __attribute__((noinline, cold)) bool closed_page(void)
     return true;
 }
 static void builtin_release_deps(tt_module *m);
-static void unload_module(tt_module *m);
-/* FreeLibrary took the last reference of a module inside its own load (its DllMain, a notification): it goes when the load is over */
+static void unload_unit(std::vector<tt_module *> &unit, bool detach = true);
+/* FreeLibrary took the last reference of a module inside its own load (its DllMain, a notification): it goes when the load is
+ * over, without DLL_PROCESS_DETACH (Windows 26100, RUN24 u.dll.free_in_*, RUN26 IK 4) */
 static bool freed_in_load;   /* loader lock */
 static void unload_freed_in_load(void)
 {
@@ -79,7 +80,8 @@ static void unload_freed_in_load(void)
     for (tt_module *x = tt_modules; x; ) {
         if (x->builtin || x->refcount > 0 || x->unloading) { x = x->next; continue; }
         if (!x->initialized && !x->init_failed) { freed_in_load = true; x = x->next; continue; }   /* (the load around this one) */
-        unload_module(x);
+        std::vector<tt_module *> unit{ x };
+        unload_unit(unit, false);
         x = tt_modules;
     }
 }
@@ -159,7 +161,8 @@ again:
     if (m->init_failed) {   /* DllMain returned FALSE or ended with an exception: unloaded again */
         /* also for an exception in DllMain: STATUS_DLL_INIT_FAILED, not the exception's code (Windows 26100 oracle
          * p10.ldr.img.dllmain_av: ERROR_DLL_INIT_FAILED, not ERROR_NOACCESS) */
-        tt_free_library((HMODULE)m->base);
+        if (m->refcount > 0) tt_free_library((HMODULE)m->base);
+        else unload_freed_in_load();   /* (it had freed itself) */
         pthread_mutex_unlock(&tt_loader_lock);
         load_init_status = 0xC0000142 /* STATUS_DLL_INIT_FAILED */;
         tt_diag_note_fail("dll", name, 0xC0000142u, caller ? caller : __builtin_return_address(0));
@@ -696,14 +699,14 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
 /* the last references are gone: one module, or a cycle of DLLs that import each other (Windows condenses it into one
  * DDAG node). As for a node: every member's DLL_PROCESS_DETACH, dependents first, before any of them is unmapped;
  * each then sends LDR_DLL_NOTIFICATION_REASON_UNLOADED (after its DETACH, before the unmap). Loader lock held. */
-static void unload_unit(std::vector<tt_module *> &unit)
+static void unload_unit(std::vector<tt_module *> &unit, bool detach)
 {
     for (tt_module *m : unit) {
         __atomic_store_n(&m->unloading, true, __ATOMIC_RELEASE);
         if (m->ldr && m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesUnloading, __ATOMIC_RELEASE);
     }
     if (unit.size() > 1) reverse_init_order(unit);
-    for (tt_module *m : unit) detach_module(m);
+    if (detach) for (tt_module *m : unit) detach_module(m);
     for (tt_module *m : unit) finish_unload(m, unit);
 }
 static void unload_module(tt_module *m)
@@ -798,7 +801,9 @@ bool tt_loader::release_module(tt_module *m)
 {
     if (m->unloading) return false;
     module_releases++;
-    if (m == tt_main_module || m->pinned) { module_ref_above_0(m, -1); ldr_sync_refs(m); return true; }
+    /* user32, gdi32 and win32u stay once they are loaded (Windows 26100, RUN1 Q11, RUN18: no entry in the unload ring either) */
+    auto stays = [&] { return m->builtin && (!strcmp(m->name, "user32.dll") || !strcmp(m->name, "gdi32.dll") || !strcmp(m->name, "win32u.dll")); };
+    if (m == tt_main_module || m->pinned || stays()) { module_ref_above_0(m, -1); ldr_sync_refs(m); return true; }
     if (m->builtin) {
         if (m->refcount > 0 && module_unref(m) == 0) {
             ldr_sync_refs(m);
@@ -967,6 +972,7 @@ static void *module_base_by_path(const char *name, bool current_only = false)
         }
         if (b) return b;
     }
+    if (wow64_system_dll(name)) return NULL;
     char *up = dll_unix_path(name, current_only);
     if (!up) return NULL;
     bool sys = in_system_dir(up);

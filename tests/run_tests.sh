@@ -5225,6 +5225,14 @@ run "test_pool_dll_1440 context (BRK-1: a callback runs with the activation cont
 run "test_pool_dll_1440 library (LOAD-4: queued work and a callback that runs hold the DLL of SetThreadpoolCallbackLibrary, no kind of callback is called once it is gone, as recorded)" "POOL DLL library OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_pool_dll_1440.exe library
 run "test_pool_dll_1440 detach (LD3-1, 3, 4, 9: DLL_PROCESS_DETACH that waits for the callbacks, after the callback that held the last reference, before the finalization callback, as recorded)" "POOL DLL detach OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_TP_REAP=1 ../titania test_pool_dll_1440.exe detach
 run "test_pool_dll_1440 ends (POOL-1: ExitThread, FreeLibraryAndExitThread and RtlExitUserThread in a thread of the pool end the process with C000071C, as recorded)" "POOL DLL ends OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_pool_dll_1440.exe ends
+run "test_loader_lock_1440 load (LONG-9: threads start and end while another thread's LoadLibrary maps its file; one file loaded twice at once is one module with one attach; nothing stays of a load that fails)" "LOADER LOCK load OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    d=$(mktemp -d) || exit 1; trap "rm -rf $d" EXIT
+    LLK_DIR=$d LD_PRELOAD=$0/load_pause.so ../titania test_loader_lock_1440.exe load "$d"' "$PWD/$T"
+run "test_loader_lock_1440 scan (LSR-1, LSR-2: a file of the other architecture named as a system DLL is not looked into, a 32-bit .NET file is for a 64-bit program too)" "LOADER LOCK scan OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_VCREDIST=1 sh -c '
+    d=$(mktemp -d) || exit 1; trap "rm -rf $d" EXIT
+    LLK_DIR=$d LD_PRELOAD=$0/load_pause.so ../titania test_loader_lock_1440.exe scan "$d"' "$PWD/$T"
+run "test_loader_lock_1440 stay (W11-2, LDR3-4, W17-15: user32, gdi32 and win32u stay after FreeLibrary; no DETACH for a DLL that frees itself in its attach; a 64-bit program cannot load the DLLs of SysWOW64; as recorded)" "LOADER LOCK stay OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_lock_1440.exe stay
+run "test_loader_lock_1440 first (PRACE-1: four threads read the export directory and the table of a system DLL for the first time at once, 60 DLLs: no exception)" "LOADER LOCK first OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_lock_1440.exe first
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

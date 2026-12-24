@@ -1439,8 +1439,10 @@ char *tt_unix_to_win(const char *up)
                         cacheable = (now_ts.tv_sec >= dst.st_ctim.tv_sec) &&
                                     (dsec > 1 || (dsec == 1 && dnsec >= -950000000L) || (dsec == 0 && dnsec >= 50000000L));
                     }
+                    extern uint32_t tt_drive_links(void);   /* file_path.cpp */
+                    const uint32_t links = tt_drive_links();
                     for (char d = 'a'; d <= 'y'; d++) {
-                        if (d == 'c') continue;
+                        if (d == 'c' || !(links >> (d - 'a') & 1)) continue;
                         char link[PATH_MAX];
                         if ((size_t)snprintf(link, sizeof link, "%s/%c:", dd_dir, d) >= sizeof link) continue;
                         struct stat lst;

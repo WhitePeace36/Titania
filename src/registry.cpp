@@ -2165,6 +2165,7 @@ unsigned mac_cp(unsigned acp)
     return 10000;
 }
 } // namespace
+uint32_t tt_drive_links(void);   /* file_path.cpp */
 bool tt_tz_host_registry(uint8_t tzi[44], uint8_t years[][44], WCHAR key[128], WCHAR std_name[32], WCHAR dlt_name[32]);   /* kernel32.cpp */
 namespace {
 /* What Titania's locale, code page and zone functions report, mirrored where Windows keeps it. These follow the host, so
@@ -2747,8 +2748,10 @@ std::vector<uint8_t> digital_product_id4(const std::string &pid, uint32_t instal
 static void seed_mounted_devices(Key *m)
 {
     Key *md = walk(m, u"SYSTEM\\MountedDevices", true);
+    const uint32_t links = tt_drive_links();
     for (char l = 'a'; l <= 'z'; l++) {
         if (l != 'c' && l != 'z') {
+            if (!(links >> (l - 'a') & 1)) continue;
             char p[16]; snprintf(p, sizeof p, "/dosdevices/%c:", l);
             struct stat st;
             if (stat((std::string(tt_prefix) + p).c_str(), &st) || !S_ISDIR(st.st_mode)) continue;

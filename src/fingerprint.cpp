@@ -42,6 +42,7 @@
 extern bool tt_sha256(const void *data, size_t n, uint8_t out[32]);
 
 extern uint32_t tt_drive_lists;   /* file_path.cpp */
+uint32_t tt_drive_links(void);
 extern LONG tt_reg_open_top(DWORD sam, HANDLE *out);   /* registry.cpp */
 namespace tt_file { bool drive_present(int i); }   /* file_path.cpp */
 namespace tt_fp {
@@ -687,7 +688,9 @@ static uint32_t c_serial()
 /* the drive letter whose root is on `dev` (the first; '?' for none) */
 static char drive_of(dev_t dev)
 {
+    const uint32_t links = tt_prefix ? tt_drive_links() : 0;
     for (char l = 'a'; l <= 'z'; l++) {
+        if (!(links >> (l - 'a') & 1)) continue;
         if (l == 'z' && tt_no_z_drive()) continue;
         char p[16]; snprintf(p, sizeof p, "/dosdevices/%c:", l);
         struct stat st;
