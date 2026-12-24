@@ -771,7 +771,18 @@ void tt_self_thr_sd_adopt(const BYTE *data, size_t len)   /* of the calling thre
     if (!data || len < 20 || len > TT_SD_MAX) return;
     sd_view v;
     if (!view_sd((const SD_ *)data, len, v)) return;
-    own_thr_put(tt_current(), std::vector<BYTE>(data, data + len), true);
+    tt_thread *t = tt_current();
+    extern DWORD tt_thread_id(tt_thread *t);
+    const DWORD tid = tt_thread_id(t);
+    std::vector<BYTE> b(data, data + len);
+    tt::ScopedLock own(own_sd_lock);
+    std::vector<BYTE> cur;
+    /* Keep any SD already published or updated by a CREATE_SUSPENDED parent before win_main_thread ran */
+    if (tt_proclist_sd_get(nullptr, 0, 0, tid, &cur)) b = std::move(cur);
+    else tt_proclist_sd_put(nullptr, 0, 0, tid, b);
+    tt::ScopedLock l(objsd_lock);
+    for (auto &e : self_thr_sds) if (e.serial == t->serial) { e.sd = std::move(b); return; }
+    self_thr_sds.push_back({ t->serial, std::move(b) });
 }
 /* access check against a raw self-relative SD buffer; tok_mode: -6 effective, -5 thread imp only, -4 process primary */
 static DWORD sd_buf_access_check_tok(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, int tok_mode, DWORD *granted_out)
@@ -827,28 +838,6 @@ DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWOR
 {
     (void)thread_only;   /* SIB-SD-1: never skip o->sd on cross-process DuplicateHandle when not impersonating */
     return tt_object_access_check_tok(o, desired, -6, granted_out);
-}
-static bool dacl_has_owner_rights(const ACL_ *acl)
-{
-    if (!acl) return false;
-    sid_buf ownr = make_sid(3, { 4 });
-    const BYTE *p = (const BYTE *)(acl + 1);
-    for (WORD i = 0; i < acl->AceCount; i++) {
-        WORD sz; memcpy(&sz, p + 2, 2);
-        if (!(p[1] & 0x08 /* INHERIT_ONLY_ACE */)) {
-            BYTE t = p[0];
-            if (t == 0 || t == 1 || t == 5 || t == 6 || t == 0xA || t == 0xC) {
-                const BYTE *sid = p + 8;
-                if (t == 5 || t == 6 || t == 0xB || t == 0xC) {
-                    DWORD of; memcpy(&of, p + 8, 4);
-                    sid = p + 12 + ((of & 1) ? 16 : 0) + ((of & 2) ? 16 : 0);
-                }
-                if (sid_eq(sid, ownr.b)) return true;
-            }
-        }
-        p += sz;
-    }
-    return false;
 }
 /* OpenProcess, OpenThread and their kin: SeDebugPrivilege grants access regardless of the DACL, except that an
  * OWNER_RIGHTS (S-1-3-4) ACE strips WRITE_DAC/WRITE_OWNER not granted by the DACL (RUN30 sweep474). */

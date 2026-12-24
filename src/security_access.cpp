@@ -151,6 +151,25 @@ static DWORD dacl_pass(const ACL_ *acl, const token_snap &tk, bool is_owner, boo
     *denied_out = !max && remaining;
     return granted;
 }
+/* true if acl has a non-inherit-only applicable OWNER_RIGHTS (S-1-3-4) ACE */
+bool tt_sec::dacl_has_owner_rights(const ACL_ *acl, const GUID *const *types, int ntypes)
+{
+    if (!acl) return false;
+    sid_buf ownr = make_sid(3, { 4 });
+    const BYTE *p = (const BYTE *)(acl + 1);
+    for (WORD i = 0; i < acl->AceCount; i++) {
+        WORD sz; memcpy(&sz, p + 2, 2);
+        if (!(p[1] & 0x08)) {
+            BYTE t = p[0];
+            if (t == 0 || t == 1 || t == 5 || t == 6 || t == 0xA || t == 0xC) {
+                const BYTE *sid;
+                if (ace_type_applies(p, types, ntypes, &sid) && sid_eq(sid, ownr.b)) return true;
+            }
+        }
+        p += sz;
+    }
+    return false;
+}
 /* sd: a view of Titania's own memory whose parts are checked (view_sd, sd_copy) */
 static void access_check(const sd_view &sd, const token *tk, DWORD desired, const GENERIC_MAPPING_ *map, const void *self,
                          const GUID *const *types, int ntypes, ac_out &r, bool map_ace = false, DWORD wr_only = 0)
@@ -176,21 +195,7 @@ static void access_check(const sd_view &sd, const token *tk, DWORD desired, cons
     else {
         /* implicit owner rights, unless an OWNER RIGHTS ACE (S-1-3-4) applies; for the restricted pass (a write-restricted
          * token: for both, recorded for keys and files) the owner must be one of the restricting SIDs */
-        sid_buf ownr = make_sid(3, { 4 });
-        bool has_ownr = false;
-        const BYTE *p = (const BYTE *)(acl + 1);
-        for (WORD i = 0; i < acl->AceCount; i++) {
-            WORD sz; memcpy(&sz, p + 2, 2);
-            if (!(p[1] & 0x08)) {
-                BYTE t = p[0];
-                if (t == 0 || t == 1 || t == 5 || t == 6 || t == 0xA || t == 0xC) {
-                    const BYTE *sid;
-                    if (ace_type_applies(p, types, ntypes, &sid) && sid_eq(sid, ownr.b)) has_ownr = true;
-                }
-            }
-            p += sz;
-        }
-        DWORD implicit = has_ownr ? 0 : 0x00060000 /* READ_CONTROL | WRITE_DAC */;
+        DWORD implicit = dacl_has_owner_rights(acl, types, ntypes) ? 0 : 0x00060000 /* READ_CONTROL | WRITE_DAC */;
         bool denied = false, r_owner = false;
         for (size_t i = 0; i < snap.restrict_sids.size() && owner; i++) if (sid_eq(owner, snap.restrict_sids[i].b)) r_owner = true;
         const bool implied = is_owner && (r_owner || !wr_only || !snap.write_restricted || snap.restrict_sids.empty());
@@ -962,7 +967,7 @@ bool token_restricted(token *t)
     tt::ScopedLock l(t->lock);
     int k = tt_session0 ? priv_index(t, 20 /* SeDebugPrivilege */) : -1;
     bool s0_dbg_off = tt_session0 && (k < 0 || !(t->p[k].attrs & 2u /* SE_PRIVILEGE_ENABLED */));
-    return t->filtered || t->il >= 0 || (t->elevated && t->nprivs < ADMIN_PRIVS) || s0_dbg_off;
+    return t->filtered || t->il >= 0 || t->nprivs < (t->elevated ? ADMIN_PRIVS : STANDARD_PRIVS) || s0_dbg_off;
 }
 } // namespace
 

@@ -11607,6 +11607,7 @@ src/proclist.h                ^test_sec8_tokens_1440 (objects|service)\b
 src/proclist.cpp              ^test_sec8_tokens_1440 (objects|service)\b
 src/process.cpp               ^test_sec8_tokens_1440 (objects|service)\b
 src/ntdll_thread.cpp          ^test_sec8_tokens_1440 objects\b
+src/ntdll_sec_ext.cpp         ^test_sec8_tokens_1440 service\b
 src/spawn.cpp                 ^test_sec8_tokens_1440 (objects|service)\b
 src/debugapi.cpp              ^test_sec8_tokens_1440 objects\b
 src/kernel32_ext.cpp          ^test_sec8_tokens_1440 (objects|service)\b

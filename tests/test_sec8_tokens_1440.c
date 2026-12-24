@@ -151,6 +151,19 @@ static int victim(const char *how, DWORD id)
         CloseHandle(CreateThread(NULL, 0, waits, g_sh, 0, &g_sh->reused));
         CHECK(!rtl_thread(GetCurrentProcess(), with_sd(ONLY_T)->lpSecurityDescriptor, waits, g_sh, &t), "RtlCreateUserThread");
         g_sh->by_rtl = GetThreadId(t); CloseHandle(t);
+    } else if (!strcmp(how, "reuse_race")) {
+        /* Review #202 #2: repeatedly create/exit D:P thread then spawn plain threads reusing slot while parent opens */
+        t = CreateThread(with_sd(L"D:P"), 0, waits, NULL, 0, NULL);
+        WaitForSingleObject(t, 10000); CloseHandle(t);
+        SetEvent(g_ready);
+        for (int i = 0; i < 16; i++) {
+            DWORD tid = 0;
+            t = CreateThread(NULL, 0, waits, NULL, 0, &tid);
+            g_sh->reused = tid;
+            WaitForSingleObject(t, 10000); CloseHandle(t);
+        }
+        WaitForSingleObject(g_go, 20000);
+        return g_fails;
     } else if (!strcmp(how, "label")) {
         CHECK(SetKernelObjectSecurity(GetCurrentProcess(), LABEL_SECURITY_INFORMATION, with_sd(L"S:(ML;;NWNR;;;HI)")->lpSecurityDescriptor), "own label %lu", GetLastError());
     } else if (!strcmp(how, "self_empty")) {
@@ -342,6 +355,30 @@ static void objects(void)
         CHECK(SetKernelObjectSecurity(pi.hProcess, DACL_SECURITY_INFORMATION, empty_sa.lpSecurityDescriptor), "restore empty: %lu", GetLastError());
         CHECK(wts_term && wts_term(NULL, pi.dwProcessId, 77), "WTSTerminateProcess empty DACL (TKS-4): %lu", GetLastError());
         CHECK(ended(TRUE, &pi, "wts terminated") == 77, "WTSTerminateProcess exit code");
+        /* Review #202 #1: SetKernelObjectSecurity(pi.hThread, SD2) right after CREATE_SUSPENDED CreateProcess must NOT be overwritten by win_main_thread */
+        swprintf(a, 64, L"victim given %lu", GetCurrentProcessId());
+        CHECK(start_ex(a, NULL, &empty_sa, CREATE_SUSPENDED, &pi), "suspended sd2 %lu", GetLastError());
+        CHECK(SetKernelObjectSecurity(pi.hThread, DACL_SECURITY_INFORMATION, with_sd(L"D:P(A;;GA;;;WD)")->lpSecurityDescriptor), "set sd2 suspended: %lu", GetLastError());
+        ResumeThread(pi.hThread);
+        CHECK(!WaitForSingleObject(g_ready, 10000), "sd2 ready");
+        CHECK(!(e = opened(TRUE, pi.dwThreadId, THREAD_ALL_ACCESS, NULL)), "review #1: sd2 kept after ResumeThread: %lu", e);
+        SetEvent(g_go);
+        CHECK(!ended(TRUE, &pi, "sd2 victim"), "sd2 victim fails");
+        ResetEvent(g_go);
+        /* Review #202 #2: slot reuse after D:P thread exits never exposes stale D:P to concurrent OpenThread */
+        swprintf(a, 64, L"victim reuse_race %lu", GetCurrentProcessId());
+        CHECK(start(a, NULL, NULL, &pi), "reuse_race %lu", GetLastError());
+        CHECK(!WaitForSingleObject(g_ready, 10000), "reuse_race ready");
+        for (int k = 0; k < 200; k++) {
+            DWORD rt = g_sh->reused;
+            if (rt && rt != pi.dwThreadId) {
+                e = opened(TRUE, rt, THREAD_ALL_ACCESS, NULL);
+                CHECK(e == 0 || e == ERROR_INVALID_PARAMETER, "review #2: reused slot saw stale SD: %lu", e);
+            }
+        }
+        SetEvent(g_go);
+        CHECK(!ended(TRUE, &pi, "reuse_race victim"), "reuse_race fails");
+        ResetEvent(g_go);
         LocalFree(empty_sa.lpSecurityDescriptor);
         LocalFree(ow_sa.lpSecurityDescriptor);
     }
@@ -457,12 +494,29 @@ static int as_service(DWORD pid, DWORD tid, DWORD user)
     CHECK(!ended(TRUE, &pi, "pipe client"), "pipe client exit");
     refused_with(pp, pid, "TKS-2 pipe client token");
 
-    /* TKS-2b: ImpersonateSelf in service -> SeDebugPrivilege off */
+    /* TKS-2b: ImpersonateSelf, RtlImpersonateSelf, RtlImpersonateSelfEx in service -> SeDebugPrivilege off (review #202 #3) */
     CHECK(ImpersonateSelf(SecurityImpersonation), "ImpersonateSelf %lu", GetLastError());
     CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &h), "OpenThreadToken self %lu", GetLastError());
     CHECK(!(debug_state(h) & SE_PRIVILEGE_ENABLED), "TKS-2 ImpersonateSelf SeDebugPrivilege: %lx", debug_state(h));
     RevertToSelf();
     CloseHandle(h);
+    {
+        LONG st = FN("ntdll", "RtlImpersonateSelf", LONG, DWORD)(SecurityImpersonation);
+        CHECK(!st, "RtlImpersonateSelf %lx", st);
+        h = NULL;
+        CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &h), "OpenThreadToken RtlSelf %lu", GetLastError());
+        CHECK(!(debug_state(h) & SE_PRIVILEGE_ENABLED), "review #3 RtlImpersonateSelf SeDebugPrivilege: %lx", debug_state(h));
+        RevertToSelf();
+        if (h) CloseHandle(h);
+        h = NULL;
+        st = FN("ntdll", "RtlImpersonateSelfEx", LONG, ULONG, DWORD, HANDLE *)(SecurityImpersonation, TOKEN_QUERY, &h);
+        CHECK(!st && h, "RtlImpersonateSelfEx %lx", st);
+        if (h) {
+            CHECK(!(debug_state(h) & SE_PRIVILEGE_ENABLED), "review #3 RtlImpersonateSelfEx SeDebugPrivilege: %lx", debug_state(h));
+            CloseHandle(h);
+        }
+        RevertToSelf();
+    }
 
     /* TKS-2c: SSPI QuerySecurityContextToken & ImpersonateSecurityContext -> SeDebugPrivilege off + child refused */
     {
@@ -513,6 +567,17 @@ static int as_service(DWORD pid, DWORD tid, DWORD user)
             CHECK(!(debug_state(nt) & SE_PRIVILEGE_ENABLED), "TKS-2 NtCreateToken SeDebugPrivilege: %lx", debug_state(nt));
             CloseHandle(nt);
         }
+    }
+
+    /* Review #202 #5: non-elevated standard-user process (elevated=false, filtered=false, il=-1) removes privileges -> child keeps them removed */
+    {
+        HANDLE ut = NULL, linked = NULL; DWORD ln = 0;
+        CHECK(FN("wtsapi32", "WTSQueryUserToken", BOOL, ULONG, HANDLE *)(1, &ut) && ut, "WTSQueryUserToken std %lu", GetLastError());
+        CHECK(GetTokenInformation(ut, TokenLinkedToken, &linked, sizeof linked, &ln) && linked, "TokenLinkedToken std %lu", GetLastError());
+        DWORD rc = ended(CreateProcessAsUserW(linked, NULL, command(L"removes_std"), NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), &pi, "removes_std");
+        CHECK(rc == 1, "review #5 non-elevated removed privs child had %lu", rc);
+        if (linked) CloseHandle(linked);
+        if (ut) CloseHandle(ut);
     }
 
     /* TKS-3: service disables SeDebugPrivilege -> refused AND child has it off and is refused too */
@@ -567,18 +632,20 @@ static DWORD child_as(HANDLE t, const char *what)
     PROCESS_INFORMATION pi;
     return ended(CreateProcessAsUserW(t, NULL, command(L"rights"), NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), &pi, what);
 }
-static int removes(void)
+static int removes(BOOL std_user)
 {
     DWORD b[512], n;
     HANDLE t = own_token();
     TOKEN_PRIVILEGES *p = (void *)b;
     STARTUPINFOW si = { sizeof si };
     PROCESS_INFORMATION pi;
+    if (std_user && dw(t, TokenElevation)) return 89;
     GetTokenInformation(t, TokenPrivileges, b, sizeof b, &n);
     for (DWORD i = 0; i < p->PrivilegeCount; i++)
         if (p->Privileges[i].Luid.LowPart != 23) p->Privileges[i].Attributes = SE_PRIVILEGE_REMOVED;
     if (!AdjustTokenPrivileges(t, FALSE, p, 0, NULL, NULL) || privileges(t) != 1) return 90;
     n = ended(CreateProcessW(NULL, command(L"rights"), NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), &pi, "removes child");
+    if (std_user) return !(n & ELEVATED) ? (int)(n >> 16) : 92;
     return (n & 0xFFFF) == (ELEVATED | MEMBER | MACHINE | 3) ? (int)(n >> 16) : 91;
 }
 static BYTE world[12] = { 1, 1, 0, 0, 0, 0, 0, 1 }, authenticated[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 11 },
@@ -694,7 +761,8 @@ int main(int argc, char **argv)
 {
     const char *w = argc > 1 ? argv[1] : "";
     if (!strcmp(w, "rights")) return rights();
-    if (!strcmp(w, "removes")) return removes();
+    if (!strcmp(w, "removes")) return removes(FALSE);
+    if (!strcmp(w, "removes_std")) return removes(TRUE);
     if (!strcmp(w, "pipe_client")) { WCHAR p[80]; swprintf(p, 80, L"%hs", argv[2]); return pipe_client(p); }
     if (!strcmp(w, "as_service")) return as_service(strtoul(argv[2], NULL, 10), strtoul(argv[3], NULL, 10), strtoul(argv[4], NULL, 10));
     if (!strcmp(w, "victim")) return victim(argv[2], strtoul(argv[3], NULL, 10));

@@ -97,11 +97,34 @@ constexpr uint32_t SDS_PROCESS = 1, SDS_THREADS = 2;
 constexpr off_t SDS_OFF = 24576, SDS_STEP = 0x41000;
 static_assert((size_t)SDS_OFF >= sizeof(tt_proc_page) && (size_t)SDS_STEP >= sizeof(tt_sd_tail_at) + 2 * TT_SD_MAX);
 
+static bool page_has(const tt_proc_page *p, uint32_t tid);
+static int page_file(DWORD pid, uint64_t start);
+/* Cold path once any thread in this process has a custom SD: serialize slot selection and clear any stale behind-page SD
+ * BEFORE CAS-publishing tid, so concurrent OpenThread/NtGetNextThread never sees a dead thread's SD in a reused slot */
+static pthread_mutex_t tid_sd_lock = PTHREAD_MUTEX_INITIALIZER;
+static __attribute__((noinline, cold)) void page_add_clear_sd(tt_proc_page *p, uint32_t tid)
+{
+    tt::ScopedLock lk(tid_sd_lock);
+    if (page_has(p, tid)) return;
+    const int fd = p == &first_page ? -1 : page_file(0, 0);
+    for (uint32_t i = 0; i < 4092; i++) {
+        if (__atomic_load_n(&p->tids[i], __ATOMIC_ACQUIRE)) continue;
+        if (fd >= 0) tt_sd_tail_put(fd, SDS_OFF + (off_t)(i + 1) * SDS_STEP, {});
+        uint32_t none = 0;
+        if (!__atomic_compare_exchange_n(&p->tids[i], &none, tid, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+        uint32_t top = __atomic_load_n(&p->top, __ATOMIC_RELAXED);
+        while (top <= i && !__atomic_compare_exchange_n(&p->top, &top, i + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) { }
+        break;
+    }
+    if (fd >= 0) close(fd);
+}
 static void page_add(tt_proc_page *p, uint32_t tid)
 {
     for (uint32_t i = 0; i < 4092; i++) {
+        if (__atomic_load_n(&p->tids[i], __ATOMIC_ACQUIRE)) continue;
+        if (__builtin_expect(__atomic_load_n(&p->sds, __ATOMIC_ACQUIRE) & SDS_THREADS, 0)) { page_add_clear_sd(p, tid); return; }
         uint32_t none = 0, top = __atomic_load_n(&p->top, __ATOMIC_RELAXED);
-        if (__atomic_load_n(&p->tids[i], __ATOMIC_RELAXED) || !__atomic_compare_exchange_n(&p->tids[i], &none, tid, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+        if (!__atomic_compare_exchange_n(&p->tids[i], &none, tid, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
         while (top <= i && !__atomic_compare_exchange_n(&p->top, &top, i + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) { }
         return;
     }
@@ -134,7 +157,6 @@ static int page_file(DWORD pid, uint64_t start)
     if (d.empty() || !start) { errno = ENOENT; return -1; }
     return open((d + "/" + entry_name(pid, tt_pidns_id(), start) + ".t").c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
 }
-static __attribute__((noinline, cold)) void sd_clear(DWORD tid) { tt_proclist_sd_put(nullptr, 0, 0, tid, {}); }
 /* a Windows thread of ours starts; is on its way out (no list shows it any more); has ended: its handles are signalled, here and in
  * other processes. No lock, no allocation: an ending thread may be a stopped one */
 void tt_proclist_thread_add(DWORD tid)
@@ -142,8 +164,8 @@ void tt_proclist_thread_add(DWORD tid)
     if (!tid) return;
     tt_proc_page *p = __atomic_load_n(&own_page, __ATOMIC_ACQUIRE);
     if (page_has(p, tid)) return;   /* already added early (e.g. main thread SD before parent wakes) */
+    if (__builtin_expect(__atomic_load_n(&p->sds, __ATOMIC_ACQUIRE) & SDS_THREADS, 0)) { page_add_clear_sd(p, tid); return; }
     page_add(p, tid);
-    if (__builtin_expect(__atomic_load_n(&p->sds, __ATOMIC_RELAXED) & SDS_THREADS, 0)) sd_clear(tid);   /* clear stale SD of prior thread in this slot */
 }
 void tt_proclist_thread_remove(DWORD tid)
 {
