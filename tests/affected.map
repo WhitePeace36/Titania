@@ -11927,3 +11927,10 @@ src/kernel32_more.cpp           ^test_cmd_conpty_mailslot_1440\b
 src/kernel32_p3_ext.cpp         ^test_cmd_conpty_mailslot_1440\b
 src/spawn.cpp                   ^test_cmd_conpty_mailslot_1440\b
 tests/test_cmd_conpty_mailslot_1440.c ^test_cmd_conpty_mailslot_1440\b
+# test_rpc_impersonate_1440: RPCS-1, RPCS-2, RCM-12, RCM-22, SCM-13
+src/rpc_rt.cpp                    ^test_rpc_impersonate_1440\b
+src/rpcrt4_ext.cpp                ^test_rpc_impersonate_1440\b
+src/ndr_ext.cpp                   ^test_rpc_impersonate_1440\b
+src/ndr_call.cpp                  ^test_rpc_impersonate_1440\b
+src/security.cpp                  ^test_rpc_impersonate_1440\b
+tests/test_rpc_impersonate_1440.c ^test_rpc_impersonate_1440\b

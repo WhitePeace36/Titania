@@ -1208,13 +1208,17 @@ static WINAPI void tt_NDRSContextMarshall(NDR_SCONTEXT_ *sctx, void *buff, void 
 {
     tt_NDRSContextMarshall2(nullptr, sctx, buff, rundown, nullptr, 0);
 }
+extern NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal_ex(const uint8_t *wire20, bool in, DWORD *status, uint32_t flags);
+extern DWORD tt_rpc_async_dispatch(void *as, const MIDL_STUB_DESC_ *desc, const uint8_t *types, const uint8_t *f, uint8_t *frame, bool varargs);
+
 static WINAPI NDR_SCONTEXT_ *tt_NDRSContextUnmarshall2(void *binding, void *buff, ULONG data_rep, void *guard, ULONG flags)
 {
-    (void)binding; (void)data_rep; (void)guard; (void)flags;
+    (void)binding; (void)data_rep; (void)guard;
     if (buff && !tt_mem_readable(buff, 20)) { raise_rpc(RPC_S_INVALID_ARG); return nullptr; }
     uint8_t zero[20] = {};
     DWORD st = 0;
-    NDR_SCONTEXT_ *s = tt_rpc_sctx_unmarshal(buff ? (const uint8_t *)buff : zero, buff != nullptr, &st);
+    uint32_t ctx_flags = ((flags & 0x20000000u) ? 0x04u : 0u) | ((flags & 0x10000000u) ? 0x02u : 0u);
+    NDR_SCONTEXT_ *s = tt_rpc_sctx_unmarshal_ex(buff ? (const uint8_t *)buff : zero, buff != nullptr, &st, ctx_flags);
     if (!s && st) raise_rpc(st);
     return s;
 }
@@ -1270,8 +1274,18 @@ static WINAPI NDR_SCONTEXT_ *tt_NdrServerContextUnmarshall(MIDL_STUB_MESSAGE_ *m
 }
 static WINAPI NDR_SCONTEXT_ *tt_NdrServerContextNewUnmarshall(MIDL_STUB_MESSAGE_ *m, const uint8_t *f)
 {
-    (void)f;
-    return tt_NdrServerContextUnmarshall(m);
+    if (!m) { raise_rpc(RPC_S_INVALID_ARG); return nullptr; }
+    uint8_t *al = nullptr;
+    if (!ctx_buf_advance_check(m, &al)) { raise_rpc(RPC_X_BAD_STUB_DATA); return nullptr; }
+    ULONG uflags = 0;
+    if (f && tt_mem_readable(f, 2)) {
+        uint8_t cf = f[1];
+        if (cf & 0x04u) uflags |= 0x20000000u;   /* NDR_CONTEXT_HANDLE_NOSERIALIZE */
+        if (cf & 0x02u) uflags |= 0x10000000u;   /* NDR_CONTEXT_HANDLE_SERIALIZE */
+    }
+    NDR_SCONTEXT_ *s = tt_NDRSContextUnmarshall2(nullptr, al, m->RpcMsg ? m->RpcMsg->DataRepresentation : 0x10, nullptr, uflags);
+    m->Buffer = al + 20;
+    return s;
 }
 
 /* ================================================================== NDR Pickling / Serialization (Mes*) */
@@ -2250,23 +2264,18 @@ static WINAPI uint64_t tt_NdrAsyncClientCall(const MIDL_STUB_DESC_ *desc, const 
         return 0;
     }
     /* MIDL /Oicf async proc format strings index pAsync at offset 0 of the call frame */
-    uint64_t r = tt_ndr_client_entry(desc, desc ? desc->pFormatTypes : nullptr, f, frame, true);
+    DWORD st = tt_rpc_async_dispatch(as, desc, desc ? desc->pFormatTypes : nullptr, f, frame, true);
     __builtin_ms_va_end(ap);
-    as->Lock = 0;
-    as->Reserved[0] = (LONG_PTR)r;
-    as->Reserved[1] = RPC_S_OK;
-    as->Reserved[2] = (LONG_PTR)sizeof(DWORD);
-    as->RuntimeInfo = as;
-    tt_rpc_async_notify(as);
-    return r;
+    if (st) raise_rpc(st);
+    return 0;
 }
 static WINAPI uint64_t tt_Ndr64AsyncClientCall(const MIDL_STUBLESS_PROXY_INFO_ *info, ULONG n, void *ret, ...)
 {
+    (void)ret;
     __builtin_ms_va_list ap;
     __builtin_ms_va_start(ap, ret);
     uint8_t *frame = (uint8_t *)ap;
     const uint8_t *f = nullptr, *types = nullptr;
-    uint64_t r = 0;
     if (!tt_ndr_proxy_format(info, n, &f, &types)) {
         __builtin_ms_va_end(ap);
         raise_rpc(RPC_S_CANNOT_SUPPORT);
@@ -2278,16 +2287,10 @@ static WINAPI uint64_t tt_Ndr64AsyncClientCall(const MIDL_STUBLESS_PROXY_INFO_ *
         raise_rpc(RPC_S_INVALID_ASYNC_HANDLE);
         return 0;
     }
-    r = tt_ndr_client_entry(info->pStubDesc, types, f, frame, true);
+    DWORD st = tt_rpc_async_dispatch(as, info->pStubDesc, types, f, frame, true);
     __builtin_ms_va_end(ap);
-    if (ret) memcpy(ret, &r, 8);
-    as->Lock = 0;
-    as->Reserved[0] = (LONG_PTR)r;
-    as->Reserved[1] = RPC_S_OK;
-    as->Reserved[2] = (LONG_PTR)sizeof(DWORD);
-    as->RuntimeInfo = as;
-    tt_rpc_async_notify(as);
-    return r;
+    if (st) raise_rpc(st);
+    return 0;
 }
 #else
 static __attribute__((cdecl)) uint32_t tt_NdrAsyncClientCall(const MIDL_STUB_DESC_ *desc, const uint8_t *f, ...)
@@ -2296,19 +2299,14 @@ static __attribute__((cdecl)) uint32_t tt_NdrAsyncClientCall(const MIDL_STUB_DES
     __builtin_va_start(ap, f);
     uint8_t *frame = __builtin_va_arg(ap, uint8_t *);
     __builtin_va_end(ap);
-    RPC_ASYNC_STATE_ *as = frame ? *(RPC_ASYNC_STATE_ **)frame : nullptr;
+    RPC_ASYNC_STATE_ *as = (frame && tt_mem_readable(frame, sizeof(void *))) ? *(RPC_ASYNC_STATE_ **)frame : nullptr;
     if (!as || !tt_mem_writable(as, sizeof(RPC_ASYNC_STATE_)) || as->Signature != RPC_ASYNC_SIG) {
         raise_rpc(RPC_S_INVALID_ASYNC_HANDLE);
         return 0;
     }
-    uint32_t r = (uint32_t)tt_ndr_client_entry(desc, desc ? desc->pFormatTypes : nullptr, f, frame, false);
-    as->Lock = 0;
-    as->Reserved[0] = (LONG_PTR)r;
-    as->Reserved[1] = RPC_S_OK;
-    as->Reserved[2] = (LONG_PTR)sizeof(DWORD);
-    as->RuntimeInfo = as;
-    tt_rpc_async_notify(as);
-    return r;
+    DWORD st = tt_rpc_async_dispatch(as, desc, desc ? desc->pFormatTypes : nullptr, f, frame, false);
+    if (st) raise_rpc(st);
+    return 0;
 }
 #endif
 

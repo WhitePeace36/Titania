@@ -5978,6 +5978,7 @@ if errs:
 print("TEST_CONSOLE_TTY_1440 PTY OK")
 '
 run "test_cmd_conpty_mailslot_1440 (B35B: NCI-1 non-console cmd copy/move overwrite, CTR2-2 set /p =text, SCM-10 headless ConPTY std handles, CTC-2 ConPTY 0x03 CTRL_C_EVENT, SCM-11 ClosePseudoConsole CTRL_CLOSE_EVENT + EOF, PCN-2 cross-process inheritable mailslots)" "TEST_CMD_CONPTY_MAILSLOT_1440 OK" sh -c 'env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_cmd_conpty_mailslot_1440.exe ${XDG_RUNTIME_DIR:+--rundir "Z:$XDG_RUNTIME_DIR"}'
+run "test_rpc_impersonate_1440 (RPCS-1/2, RCM-12/22, SCM-13: interface endpoints, cross-process client token impersonation & RegisterIf3 SD, noserialize & /Os context handles, async RPC + cancel + Event/IOCP/APC)" "TEST_RPC_IMPERSONATE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_rpc_impersonate_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
