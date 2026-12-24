@@ -2145,10 +2145,15 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         if (o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock || o->u.file.is_dir) return io->Status = ST_INVALID_PARAMETER;
         int64_t v = 0; memcpy(&v, b, 8);
         if (v < 0) return io->Status = ST_INVALID_PARAMETER;
-        struct stat st; fstat(o->u.file.fd, &st);
+        struct stat st;
+        if (fstat(o->u.file.fd, &st)) return io->Status = win32_to_status(tt_errno_to_win(errno));
         /* an allocation below the end of the file cuts the file there; above it reserves space */
         if (cls == 20 || v < st.st_size) { if (ftruncate(o->u.file.fd, v)) return io->Status = win32_to_status(tt_errno_to_win(errno)); }
-        else if (v > st.st_size) fallocate(o->u.file.fd, FALLOC_FL_KEEP_SIZE, 0, v);
+        else if (v > st.st_size) {   /* (bug: success on a full disk). A file system that cannot reserve is no error */
+            int e;
+            do e = fallocate(o->u.file.fd, FALLOC_FL_KEEP_SIZE, 0, v) ? errno : 0; while (e == EINTR);
+            if (e && e != EOPNOTSUPP && e != ENOSYS) return io->Status = win32_to_status(tt_errno_to_win(e));
+        }
         break;
     }
     case 4: {                                                                                                                  /* FileBasicInformation: times, attributes */
