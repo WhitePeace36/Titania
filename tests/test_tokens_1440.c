@@ -7,7 +7,7 @@
  *   create:     ac_syscalls_528.c:399-402 and ntdll_wave3_531.c:880-888 on Windows. Bug: NtCreateToken made a token for anyone
  *   ace:        sweep182 ace.AddAccessAllowedAce.*
  *   sd:         sweep164 acl.AddConditionalAce.*, change.RtlMakeSelfRelativeSD.*, change.RtlValidSecurityDescriptor.*
- *   catalog:    a missing folder is ERROR_PATH_NOT_FOUND, as in every file function (not recorded for this one)
+ *   catalog:    a missing folder is ERROR_FILE_NOT_FOUND too (wintrust_cryptnet.c:501, 502 on Windows)
  */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
@@ -434,7 +434,7 @@ static void catalog(void)
     CreateDirectoryW(dir, NULL);
     CHECK(!drop(admin, L"none.cat", 0) && GetLastError() == ERROR_FILE_NOT_FOUND, "a missing catalog: %lu, not 2", GetLastError());
     CHECK(RemoveDirectoryW(dir), "RemoveDirectoryW %lu", GetLastError());
-    CHECK(!drop(admin, L"none.cat", 0) && GetLastError() == ERROR_PATH_NOT_FOUND, "a missing folder: %lu, not 3", GetLastError());
+    CHECK(!drop(admin, L"none.cat", 0) && GetLastError() == ERROR_FILE_NOT_FOUND, "a missing folder: %lu, not 2", GetLastError());
 }
 
 int main(int argc, char **argv)

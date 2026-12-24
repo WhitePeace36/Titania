@@ -23,7 +23,6 @@
 #include <unistd.h>
 
 using namespace cr;
-DWORD tt_path_error(const char *unix_path, int e);   /* file.cpp */
 
 namespace {
 
@@ -2525,9 +2524,9 @@ static WINAPI BOOL tt_CryptCATAdminRemoveCatalog(void *h, const WCHAR *catalogFi
     std::string target_name = find_ci_entry_in_dir(unix_dir, w2u(catalogFile));
     std::string dst = unix_dir + "/" + target_name;
     struct stat st;
-    if (lstat(dst.c_str(), &st) != 0) return fail(errno == ENOENT ? tt_path_error(dst.c_str(), ENOENT) : ERROR_ACCESS_DENIED);
+    if (lstat(dst.c_str(), &st) != 0) return fail(errno == ENOENT ? ERROR_FILE_NOT_FOUND_ : ERROR_ACCESS_DENIED);
     if (!S_ISREG(st.st_mode)) return fail(ERROR_ACCESS_DENIED);
-    if (unlink(dst.c_str()) != 0) return fail(errno == ENOENT ? tt_path_error(dst.c_str(), ENOENT) : ERROR_ACCESS_DENIED);
+    if (unlink(dst.c_str()) != 0) return fail(errno == ENOENT ? ERROR_FILE_NOT_FOUND_ : ERROR_ACCESS_DENIED);
     return TRUE;
 }
 
