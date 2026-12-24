@@ -577,13 +577,19 @@ static ws2_dns_tls *ws2_dns_tls_get()
     return p;
 }
 
+/* gethostbyname and WSAAsyncGetHostByName: nothing and "localhost" answer with the own machine's name, nothing also with its
+ * addresses (run 24 q1440.host.*; bug: localhost, 127.0.0.1) */
+static std::string answers_own_name(const char *name)
+{
+    return name && *name && strcasecmp(name, "localhost") ? "" : tt_fp::dns_host_name();
+}
 static WINAPI ws_hostent *tt_gethostbyname(const char *name)
 {
     if (not_started()) return nullptr;
     size_t nlen = 0;
     if (name && !tt_safe_cstrnlen(name, 1024, &nlen)) { set_wsa(WSAEFAULT); return nullptr; }
-    const std::string own = name && *name ? "" : tt_fp::dns_host_name();   /* nothing asks for the own machine (run 24 q1440.host.*; bug: localhost) */
-    const char *q = own.empty() ? name : own.c_str();
+    const std::string own = answers_own_name(name);
+    const char *q = name && *name ? name : own.c_str();
     addrinfo h = {}, *res = nullptr;
     h.ai_family = AF_INET; h.ai_socktype = SOCK_STREAM; h.ai_flags = AI_CANONNAME;
     int r = host_getaddrinfo(q, nullptr, &h, &res);
@@ -598,7 +604,7 @@ static WINAPI ws_hostent *tt_gethostbyname(const char *name)
         for (int j = 0; j < k; j++) if (!memcmp(ip_tmp + j * 4, ip_tmp + k * 4, 4)) dup = true;
         if (!dup) k++;
     }
-    const char *cname = res->ai_canonname && own.empty() ? res->ai_canonname : q;
+    const char *cname = !own.empty() ? own.c_str() : res->ai_canonname ? res->ai_canonname : q;
     memset(dtls->host_buf, 0, sizeof dtls->host_buf);
     ws_hostent *he = (ws_hostent *)dtls->host_buf;
     char **aliases = (char **)(he + 1);
@@ -790,11 +796,11 @@ static int host_by_name(const char *name, db_entry *e)
 {
     addrinfo h = {}, *res = nullptr;
     h.ai_family = AF_INET; h.ai_socktype = SOCK_STREAM; h.ai_flags = AI_CANONNAME;
-    const std::string own = name && *name ? "" : tt_fp::dns_host_name();   /* (as gethostbyname) */
-    const char *q = own.empty() ? name : own.c_str();
+    const std::string own = answers_own_name(name);
+    const char *q = name && *name ? name : own.c_str();
     int r = host_getaddrinfo(q, nullptr, &h, &res);
     if (r) return eai_to_wsa(r);
-    e->name = res->ai_canonname && own.empty() ? res->ai_canonname : q;
+    e->name = !own.empty() ? own.c_str() : res->ai_canonname ? res->ai_canonname : q;
     e->addrtype = AF_INET; e->addrlen = 4;
     for (addrinfo *a = res; a; a = a->ai_next) {
         std::string ad((const char *)&((sockaddr_in *)a->ai_addr)->sin_addr, 4);

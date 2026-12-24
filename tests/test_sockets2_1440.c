@@ -173,11 +173,14 @@ static void names(void)
         CHECK(h && !strcmp(h->h_name, own), "%s: %s, own %s", i ? "\"\"" : "NULL", h ? h->h_name : "-", own);
         for (int k = 0; h && k <= n && k < 8; k++) CHECK(k == n ? !h->h_addr_list[k] : h->h_addr_list[k] && !memcmp(h->h_addr_list[k], list[k], 4), "address %d", k);
     }
-    h = gethostbyname("localhost"); CHECK(h && *(ULONG *)h->h_addr_list[0] == htonl(INADDR_LOOPBACK) && !h->h_addr_list[1], "localhost");
+    h = gethostbyname("localhost"); CHECK(h && *(ULONG *)h->h_addr_list[0] == htonl(INADDR_LOOPBACK) && !h->h_addr_list[1] && !strcmp(h->h_name, own), "localhost: %s", h ? h->h_name : "-");
+    CHECK(!gethostbyname(" ") && WSAGetLastError() == WSAHOST_NOT_FOUND, "blank");
     h = gethostbyname("127.0.0.1"); CHECK(h && !strcmp(h->h_name, "127.0.0.1"), "127.0.0.1");
     /* the asynchronous one */
     HWND w = CreateWindowA("static", "", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL); MSG m; char buf[MAXGETHOSTSTRUCT];
-    HANDLE q = WSAAsyncGetHostByName(w, WM_APP, "", buf, sizeof buf);
+    HANDLE q = WSAAsyncGetHostByName(w, WM_APP, "localhost", buf, sizeof buf);
+    CHECK(q && GetMessageA(&m, w, WM_APP, WM_APP) > 0 && !WSAGETASYNCERROR(m.lParam) && !strcmp(((struct hostent *)buf)->h_name, own), "WSAAsyncGetHostByName localhost: %s", ((struct hostent *)buf)->h_name);
+    q = WSAAsyncGetHostByName(w, WM_APP, "", buf, sizeof buf);
     CHECK(q && GetMessageA(&m, w, WM_APP, WM_APP) > 0 && (HANDLE)m.wParam == q && !WSAGETASYNCERROR(m.lParam), "WSAAsyncGetHostByName");
     h = (struct hostent *)buf; CHECK(q && !strcmp(h->h_name, own) && (!n || !memcmp(h->h_addr_list[0], list[0], 4)), "WSAAsyncGetHostByName: %s", q ? h->h_name : "-");
     DestroyWindow(w);
