@@ -154,10 +154,15 @@ static void test_file_hotpaths(void)
 /* ---- 2. src/winmm_timer.cpp: VM-gen cached cb_executable + mid-timer VirtualProtect invalidation ---- */
 static volatile LONG g_timer_ticks = 0;
 static HANDLE g_fifth;
+static LONGLONG g_freq, g_at[5];   /* when the last five ticks came */
 static void CALLBACK periodic_cb(UINT id, UINT msg, DWORD_PTR user, DWORD_PTR dw1, DWORD_PTR dw2)
 {
     (void)id; (void)msg; (void)user; (void)dw1; (void)dw2;
-    if (InterlockedIncrement(&g_timer_ticks) == 5) SetEvent(g_fifth);
+    LARGE_INTEGER q;
+    LONG n = InterlockedIncrement(&g_timer_ticks);
+    QueryPerformanceCounter(&q);
+    g_at[n % 5] = q.QuadPart;
+    if (n >= 5 && (q.QuadPart - g_at[(n + 1) % 5]) * 1000 <= 25 * g_freq) SetEvent(g_fifth);   /* five ticks within 25 ms */
 }
 
 static void test_winmm_timer_cache(void)
@@ -166,10 +171,11 @@ static void test_winmm_timer_cache(void)
     g_timer_ticks = 0;
     g_fifth = CreateEventW(NULL, FALSE, FALSE, NULL);
     QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+    g_freq = f.QuadPart;
     UINT id = timeSetEvent(1, 1, periodic_cb, 0, TIME_PERIODIC | TIME_KILL_SYNCHRONOUS);
     CHECK(id != 0, "timeSetEvent periodic");
     if (id) {
-        CHECK(WaitForSingleObject(g_fifth, 5000) == WAIT_OBJECT_0, "the fifth tick of a periodic timer");   /* (bug of the test: it had to come within Sleep(25), also on a loaded PC) */
+        CHECK(WaitForSingleObject(g_fifth, 5000) == WAIT_OBJECT_0, "five ticks of a periodic timer within 25 ms");   /* (bug of the test: it had to come within Sleep(25), also on a loaded PC) */
         CHECK(timeKillEvent(id) == TIMERR_NOERROR, "timeKillEvent periodic");
         CHECK(g_timer_ticks >= 5, "periodic timer fired >= 5 ticks on cached fast path");
         QueryPerformanceCounter(&t1);
