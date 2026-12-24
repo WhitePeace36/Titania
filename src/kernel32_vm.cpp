@@ -84,8 +84,8 @@ static inline void mem_lock_enter(void)
 }
 static inline void mem_lock_release(void)
 {
-    __atomic_store_n(&vm_seq, vm_seq + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&vm_region_gen, vm_region_gen + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&vm_seq, vm_seq + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&mem_owner, (pthread_t)0, __ATOMIC_RELAXED); pthread_mutex_unlock(&mem_lock);
 }
 static void __attribute__((noinline, cold)) mem_lock_leave_warn(void)
@@ -122,7 +122,13 @@ template <class F> static bool vm_read(F &&f)
 {
     for (int i = 0; i < 4; i++) {
         unsigned s0 = __atomic_load_n(&vm_seq, __ATOMIC_ACQUIRE);
-        if (s0 & 1) continue;
+        if (s0 & 1) {
+            for (int spin = 0; spin < 64 && (s0 & 1); spin++) {
+                __builtin_ia32_pause();
+                s0 = __atomic_load_n(&vm_seq, __ATOMIC_ACQUIRE);
+            }
+            if (s0 & 1) return false;
+        }
         bool ok = f();
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&vm_seq, __ATOMIC_RELAXED) == s0) return ok;
@@ -3408,6 +3414,7 @@ static uintptr_t vm_low_place(size_t span, bool look, vm_free_node **n)
     }
     return 0;
 }
+static inline void vm_low_freed(uintptr_t lo, uintptr_t hi);
 static void *map_low(size_t size, int prot)
 {
     const uintptr_t span = up64k(size), top = vm_low_top();
@@ -3416,10 +3423,16 @@ static void *map_low(size_t size, int prot)
         vm_free_node *n;
         const uintptr_t a = vm_low_place(span, tries || size != span, &n);   /* (the mapping itself tells whether all of its units are free) */
         if (!a) return NULL;
+        if (!vm_cut(n, a, a + span)) return NULL;
+        tt_nosuspend_enter();
+        mem_lock_leave();
         void *p = mmap((void *)a, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0);
-        if (p == (void *)a) { vm_cut(n, a, a + span); return p; }
-        if (p != MAP_FAILED) { munmap(p, size); return NULL; }   /* a kernel without MAP_FIXED_NOREPLACE */
-        if (errno != EEXIST) return NULL;
+        int e = errno;
+        mem_lock_enter();
+        tt_nosuspend_leave();
+        if (p == (void *)a) return p;
+        if (p != MAP_FAILED) { munmap(p, size); vm_low_freed(a, a + span); return NULL; }   /* a kernel without MAP_FIXED_NOREPLACE */
+        if (e != EEXIST) { vm_low_freed(a, a + span); return NULL; }
     }
     return NULL;
 }
@@ -3507,9 +3520,18 @@ static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uin
         if (fn) {
             if (!vm_cut(fn, a, a + span)) { errno = ENOMEM; return NULL; }
             /* a free range of a pool is a fresh reservation (never touched, no access: tt_address_space_init and
-             * vm_unmap_locked map it so): a reservation costs no system call, a commit one mprotect. (Mapping
-             * over it measured 0.4-1 us more per VirtualAlloc/VirtualFree pair than the kernel's own placement.) */
-            if (prot != PROT_NONE && mprotect((void *)a, size, prot) != 0) { int e = errno; vm_give(a, a + span); errno = e == EEXIST ? ENOMEM : e; return NULL; }
+             * vm_unmap_locked map it so): a reservation costs no system call, a commit one mprotect. Drop mem_lock
+             * across mprotect so concurrent vm_read readers are not starved while [a, a + span) stays cut from
+             * vm_free under tt_nosuspend. */
+            if (prot != PROT_NONE) {
+                tt_nosuspend_enter();
+                mem_lock_leave();
+                int r = mprotect((void *)a, size, prot);
+                int e = errno;
+                mem_lock_enter();
+                tt_nosuspend_leave();
+                if (r != 0) { vm_give(a, a + span); errno = e == EEXIST ? ENOMEM : e; return NULL; }
+            }
             return (void *)a;
         }
     }
@@ -4171,7 +4193,7 @@ static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, u
             if (huge_req == 0x10000) {
                 /* Watched or sparse-mode block: prevent accidental THP (also on i386 where adjacent blocks merge) so sparse blocks waste zero RAM. */
                 if (madvise(res, size, MADV_NOHUGEPAGE) == 0) huge_flag = REG_F_HUGE_HINT;
-                if (watch) { watch->watched = (uint8_t *)res; watch->age = 0; }
+                if (watch && watch->size == size) { watch->watched = (uint8_t *)res; watch->age = 0; }
             } else if (__atomic_load_n(&thp_madvise_state, __ATOMIC_ACQUIRE) > 0) {
                 if (madvise(res, size, MADV_HUGEPAGE) == 0) huge_flag = REG_F_HUGE_HINT;
             }
@@ -4847,20 +4869,40 @@ template <bool TR> static NTSTATUS virtual_free_as(void *addr, SIZE_T size, DWOR
             uintptr_t u_lo = lo & ~(uintptr_t)0xFFFFu, u_hi = up64k(hi);
             if (vm_npool && !(rflags & ~(REG_F_SECURED | REG_F_STACK_ROOM)) && !__builtin_expect(vm_test_remap_fail, 0) &&
                 vm_pool_of(u_lo, u_hi) >= 0 && !region_overlaps_locked(u_lo, u_hi)) {
-                /* Pool VA [u_lo, u_hi): mprotect(PROT_NONE) first revokes access atomically (blocking concurrent stale
-                 * writers and merging split VMAs), then MADV_DONTNEED drops pages cleanly; VirtualLock/mlock falls back
-                 * to mmap(MAP_FIXED). Untouched MEM_RESERVE allocations need zero syscalls. */
-                vm_low_freed(lo, hi);
-                bool ok = true;
-                if (had_commit) {
-                    ok = (mprotect(ab, total, PROT_NONE) == 0 && madvise(ab, total, MADV_DONTNEED) == 0) ||
-                         mmap(ab, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+                /* Pool VA [u_lo, u_hi): untouched MEM_RESERVE needs zero syscalls. Otherwise drop mem_lock
+                 * across single-syscall mmap(MAP_FIXED, PROT_NONE) (1 TLB shootdown vs mprotect+madvise's 2)
+                 * while withholding [u_lo, u_hi) from vm_give under tt_nosuspend. */
+                if (!had_commit) {
+                    vm_low_freed(lo, hi);
+                    vm_give(u_lo, u_hi);
+                    return;
                 }
-                if (ok) vm_give(u_lo, u_hi);
-                else {
-                    mprotect(ab, total, PROT_NONE);
+                vm_unmap_gen++;
+                vm_changed();
+                tt_nosuspend_enter();
+                mem_lock_leave();
+                bool ok = mmap(ab, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED ||
+                          (mprotect(ab, total, PROT_NONE) == 0 && madvise(ab, total, MADV_DONTNEED) == 0);
+                if (!ok) mprotect(ab, total, PROT_NONE);
+                mem_lock_enter();
+                tt_nosuspend_leave();
+                if (ok) {
+                    vm_low_freed(lo, hi);
+                    vm_give(u_lo, u_hi);
+                } else {
                     region_insert((region){ ab, ab, total, 0, MEM_PRIVATE, 1, MEM_RESERVE, 16 });
                 }
+                return;
+            }
+            if (!vm_npool) {
+                vm_unmap_gen++;
+                vm_changed();
+                tt_nosuspend_enter();
+                mem_lock_leave();
+                munmap(ab, total);
+                mem_lock_enter();
+                tt_nosuspend_leave();
+                vm_low_freed(lo, hi);
                 return;
             }
             vm_release_subrange_locked(ab, total, (rflags & 2) == 0);
