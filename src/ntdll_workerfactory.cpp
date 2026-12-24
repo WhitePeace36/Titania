@@ -10,6 +10,7 @@
  */
 #include "titania.h"
 #include "util/sd_tail.h"
+#include "util/io_threads.h"
 #include "nt_due.h"
 #include <pthread.h>
 #include <stdint.h>
@@ -134,7 +135,7 @@ struct worker_factory_obj {
     ULONG thread_max = 0;
     ULONG thread_soft_max = 0;
     ULONG pending_workers = 0;
-    ULONG waiting_workers = 0;
+    tt_io_threads waiting;   /* the workers in NtWaitForWorkViaWorkerFactory */
     ULONG total_workers = 0;
     ULONG release_count = 0;
     int64_t infinite_wait_goal = 0;
@@ -315,7 +316,8 @@ static WINAPI NTSTATUS tt_NtQueryInformationWorkerFactory(HANDLE h, ULONG info_c
             out.bi.ThreadMinimum = wf->thread_min;
             out.bi.ThreadMaximum = wf->thread_max;
             out.bi.PendingWorkerCount = wf->pending_workers;
-            out.bi.WaitingWorkerCount = wf->waiting_workers;
+            wf->waiting.drop_ended([](pid_t) {});   /* (bug: a worker ended in its wait was counted for good) */
+            out.bi.WaitingWorkerCount = (ULONG)wf->waiting.tids.size();
             out.bi.TotalWorkerCount = wf->total_workers;
             out.bi.ReleaseCount = wf->release_count;
             out.bi.InfiniteWaitGoal = wf->infinite_wait_goal;
@@ -472,7 +474,7 @@ static WINAPI NTSTATUS tt_NtWaitForWorkViaWorkerFactory(HANDLE h, void *mini_pac
         } else {
             if (wf->has_timeout)
                 wait_ms = tt_nt_timeout_val_ms(wf->timeout);
-            wf->waiting_workers++;
+            wf->waiting.enter();
         }
     }
     if (is_shutdown) {
@@ -486,7 +488,7 @@ static WINAPI NTSTATUS tt_NtWaitForWorkViaWorkerFactory(HANDLE h, void *mini_pac
 
     {
         tt::ScopedLock lk(wf->lock);
-        if (wf->waiting_workers > 0) wf->waiting_workers--;
+        wf->waiting.leave(tt_current()->tid);
     }
 
     ULONG ret_n = (ULONG)got;

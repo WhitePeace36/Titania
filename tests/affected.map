@@ -10265,5 +10265,6 @@ src/util/io_threads.h          ^test_sound_callbacks_1440\b
 tests/test_sound_callbacks_1440.c ^test_sound_callbacks_1440\b
 src/sync.cpp                   ^test_timer_waits_1440\b
 src/ntdll_obj.cpp              ^test_timer_waits_1440\b
+src/ntdll_workerfactory.cpp    ^test_timer_waits_1440\b
 src/util/live_thread.h         ^test_timer_waits_1440\b
 tests/test_timer_waits_1440.c  ^test_timer_waits_1440\b

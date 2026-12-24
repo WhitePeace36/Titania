@@ -9,6 +9,7 @@
  *    Bug: 0 once it had been set. NtSetTimer and NtCancelTimer refuse a high-resolution timer with C000000D. Bug: C0000024.
  *  - alert (R10): NtAlertThreadByThreadId reaches the thread with that id, however many there are, and never one that has ended.
  *    With "alert N M": N idle threads and M alerts for one of them, for tests/count_instructions.py. Bug: it walked the list of all threads.
+ *  - worker (WS-31): a worker that was ended in NtWaitForWorkViaWorkerFactory is not counted as waiting. Bug: for good.
  *  - tls (REP-1): TlsAlloc gives the lowest free index, with holes, up to the last one.
  *    With "refill N": for tests/count_instructions.py. Bug: it asked for every index in use by itself, with a guarded copy each.
  *
@@ -325,6 +326,30 @@ static void alert_steps(int threads, int n)
     while (n--) if (alert((HANDLE)(ULONG_PTR)first)) { CHECK(0, "alert"); return; }
 }
 
+static HANDLE factory;
+static LONG (NTAPI *wait_work)(HANDLE, void *, ULONG, ULONG *, void *);
+static DWORD WINAPI worker(void *p) { static BYTE pkt[2][64]; ULONG n; (void)p; wait_work(factory, pkt, 1, &n, NULL); return 0; }
+static ULONG waiting(void)
+{
+    NT(NTSTATUS, NtQueryInformationWorkerFactory, (HANDLE, int, void *, ULONG, ULONG *));
+    struct { LONGLONG t[3]; BOOLEAN flags[8]; ULONG binding, min, max, pending, waiting, total, release; LONGLONG goal; BYTE rest[128]; } b;
+    ULONG n = 0; NTSTATUS s = -1;
+    for (ULONG len = 88; len <= 160 && s; len += 4) s = NtQueryInformationWorkerFactory(factory, 7, &b, len, &n);
+    CHECK(!s, "query: %#lx", s);
+    return b.waiting;
+}
+static void test_worker(void)
+{
+    NT(NTSTATUS, NtCreateWorkerFactory, (HANDLE *, ACCESS_MASK, void *, HANDLE, HANDLE, void *, void *, ULONG, SIZE_T, SIZE_T));
+    wait_work = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtWaitForWorkViaWorkerFactory");
+    HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    CHECK(!NtCreateWorkerFactory(&factory, 0xF00FF, NULL, port, GetCurrentProcess(), worker, NULL, 4, 0, 0), "factory");
+    HANDLE t = CreateThread(NULL, 0, worker, NULL, 0, NULL);
+    while (waiting() != 1) SwitchToThread();
+    TerminateThread(t, 1); WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    CHECK(waiting() == 0, "%lu wait after the only one has ended", waiting());
+    CloseHandle(factory); CloseHandle(port);
+}
 static void test_tls(void)
 {
     static DWORD got[1200]; int n = 0;
@@ -395,6 +420,7 @@ int main(int argc, char **argv)
     PART("others", test_others(argv[0]));
     PART("query", test_query());
     PART("alert", test_alert(20, 2000));
+    PART("worker", test_worker());
     PART("tls", test_tls());
     if (!fails) printf("TEST_TIMER_WAITS_1440 OK\n");
     return fails != 0;
