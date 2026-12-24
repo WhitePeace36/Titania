@@ -255,7 +255,7 @@ int main(void)
         CHK(pIsNormalizedString(1, lone_hi, 1) == FALSE && GetLastError() == ERROR_NO_UNICODE_TRANSLATION, "isnorm lone_hi");
         if (pRtlIsNormalizedString) {
             BOOLEAN res = TRUE;
-            CHK(pRtlIsNormalizedString(1, lone_hi, 1, &res) == (LONG)0xC0000512, "rtlisnorm lone_hi");
+            CHK(pRtlIsNormalizedString(1, lone_hi, 1, &res) == (LONG)0xC0000717, "rtlisnorm lone_hi");
         }
 
         SetLastError(GLE_SENT);
