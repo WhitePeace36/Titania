@@ -31,7 +31,7 @@ titania [OPTIONS] [--] program.exe [args...]
 | `--check-prefix [PREFIX]` | Report Windows 11 skeleton files/registry entries missing from `PREFIX` without modifying it. |
 | `--native-path <WINPATH>` | Print the resolved Linux path for a Windows path inside `TITANIA_PREFIX`. |
 | `--ffmpeg` | Print which FFmpeg libraries this runtime uses (exits `1` if none). |
-| `--vk-devices` | Print the count of host Vulkan physical devices detected. |
+| `--vk-devices` | Print the count of host Vulkan physical devices detected; nothing (exit code 1) when an error that may pass, such as no memory, hides it. |
 | `--check-exports` | Check builtin DLL export tables for duplicate symbol names across tables. |
 | `--no-z-drive` | Run the program without drive `Z:` (`/`); `C:` and the program's directory stay reachable. |
 | `--sandbox` | Limit the program's file access with Linux Landlock (same as `TITANIA_LANDLOCK=1`). |

@@ -21,6 +21,7 @@
 #include "amd_gpu.h"
 #include "display.h"
 #include "util/drm_ioctl.h"
+#include "util/fnv1a.h"
 #include "util/poll_eintr.h"
 #include <vulkan/vulkan.h>
 #include <dirent.h>
@@ -192,7 +193,9 @@ static void amdgpu_info(tt_gpu &g)
 static pthread_mutex_t gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 static tt_gpu *gpus;
 static int gpu_count = -1;
-static int vk_devices;   /* every Vulkan physical device, CPU rasterisers included (tt_vk_device_count) */
+static int vk_devices = -1;   /* every Vulkan physical device, CPU rasterisers included (tt_vk_device_count); -1: not known */
+/* the errors that say there is no driver or no card; any other one (no memory) may pass */
+static bool vk_says_none(int r) { return r == VK_ERROR_INCOMPATIBLE_DRIVER || r == VK_ERROR_INITIALIZATION_FAILED; }
 
 static bool has_ext(const std::vector<VkExtensionProperties> &e, const char *name)
 {
@@ -205,25 +208,31 @@ static void enumerate(std::vector<tt_gpu> &out)
     tt_set_driver_exe_name();
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-    if (!lib) return;
+    if (!lib) { vk_devices = 0; return; }
     auto gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
     auto create = gipa ? (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance") : nullptr;
     VkInstance inst = VK_NULL_HANDLE;
     VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "titania-amd", 1, "titania", 1, VK_API_VERSION_1_1 };
     VkInstanceCreateInfo ci = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, 0, NULL };
-    if (!create || create(&ci, NULL, &inst) != VK_SUCCESS) { dlclose(lib); return; }
+    VkResult r = create ? create(&ci, NULL, &inst) : VK_ERROR_INITIALIZATION_FAILED;
+    if (r != VK_SUCCESS) {
+        if (vk_says_none(r)) vk_devices = 0;
+        dlclose(lib);
+        return;
+    }
 #define VKF(n) auto n = (PFN_##n)gipa(inst, #n)
     VKF(vkDestroyInstance); VKF(vkEnumeratePhysicalDevices); VKF(vkGetPhysicalDeviceProperties2);
     VKF(vkGetPhysicalDeviceMemoryProperties); VKF(vkEnumerateDeviceExtensionProperties);
 #undef VKF
     uint32_t n = 0;
     std::vector<VkPhysicalDevice> pds;
-    if (vkEnumeratePhysicalDevices && vkGetPhysicalDeviceProperties2 && vkEnumeratePhysicalDevices(inst, &n, NULL) == VK_SUCCESS) {
+    r = VK_ERROR_UNKNOWN;
+    if (vkEnumeratePhysicalDevices && vkGetPhysicalDeviceProperties2 && (r = vkEnumeratePhysicalDevices(inst, &n, NULL)) == VK_SUCCESS) {
         pds.resize(n);
-        if (vkEnumeratePhysicalDevices(inst, &n, pds.data()) < 0) n = 0;
+        if ((r = vkEnumeratePhysicalDevices(inst, &n, pds.data())) < 0) n = 0;
         pds.resize(n);
     }
-    vk_devices = (int)pds.size();
+    if (r >= 0 || vk_says_none(r)) vk_devices = (int)pds.size();
     for (VkPhysicalDevice pd : pds) {
         uint32_t ne = 0;
         vkEnumerateDeviceExtensionProperties(pd, NULL, &ne, NULL);
@@ -305,6 +314,30 @@ int tt_vk_device_count(void)
     tt_gpu_list(&g);
     return vk_devices;
 }
+static int vk_present = -1;   /* tt_vk_has_device: 0 no, 1 yes or unknown */
+/* A yes counts for all processes until the next boot: an empty file next to the prefix's runtime directory (the rule of util/run_dir.h), for each
+ * architecture and choice of drivers. Never a no: a driver may be installed at any time. */
+static bool vk_yes_file(char *out, size_t n)
+{
+    extern char **environ;
+    const char *dir = tt_prefix_run_dir();
+    uint64_t h = TT_FNV1A_64_OFFSET;
+    for (char **e = environ; e && *e; e++)
+        if (!strncmp(*e, "VK_", 3) || !strncmp(*e, "LD_", 3) || !strncmp(*e, "XDG_DATA_", 9)) h = tt_fnv1a_64_update(h, *e, strlen(*e) + 1);
+    return *dir && (size_t)snprintf(out, n, "%s/../titania-vulkan%d-%016llx", dir, TT_64 ? 64 : 32, (unsigned long long)h) < n;
+}
+bool tt_vk_seen_device(void)
+{
+    char p[PATH_MAX];
+    if (__atomic_load_n(&vk_present, __ATOMIC_ACQUIRE) < 0 && vk_yes_file(p, sizeof p) && !access(p, F_OK))
+        __atomic_store_n(&vk_present, 1, __ATOMIC_RELEASE);
+    return __atomic_load_n(&vk_present, __ATOMIC_ACQUIRE) > 0;
+}
+void tt_vk_failed(int r)
+{
+    char p[PATH_MAX];
+    if (vk_says_none(r) && vk_yes_file(p, sizeof p)) unlink(p);
+}
 /* Asked in another process (titania --vk-devices, src/process.cpp): the caller holds the loader lock (src/proton.cpp's
  * DLL search), and a Vulkan instance there hung with Mesa's device-select layer, which connects to the Wayland display.
  * The child has a WAYLAND_DISPLAY with no socket (unset would be wayland-0 in XDG_RUNTIME_DIR, review 246 M2), no
@@ -312,8 +345,8 @@ int tt_vk_device_count(void)
  * child): true, as without the check. */
 bool tt_vk_has_device(void)
 {
-    static int cached = -1;   /* 0 no, 1 yes */
-    int c = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (tt_vk_seen_device()) return true;
+    int c = __atomic_load_n(&vk_present, __ATOMIC_ACQUIRE);
     if (c >= 0) return c;
     extern char **environ;
     std::vector<char *> env;
@@ -356,7 +389,12 @@ bool tt_vk_has_device(void)
             tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}   /* ECHILD when a SIGCHLD handler reaped it: the output decides */
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
-            if (eof && n && buf[0] >= '0' && buf[0] <= '9') c = atoi(buf) > 0;
+            if (eof && n && buf[0] >= '0' && buf[0] <= '9') {
+                c = atoi(buf) > 0;
+                char p[PATH_MAX];
+                int f = c && vk_yes_file(p, sizeof p) ? open(p, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
+                if (f >= 0) close(f);
+            }
             TT_TRACE("d7vk: titania --vk-devices said \"%.*s\"%s\n", (int)strcspn(buf, "\n"), buf, eof ? "" : " (no answer in 10 s)");
         }
         posix_spawn_file_actions_destroy(&fa);
@@ -364,7 +402,7 @@ bool tt_vk_has_device(void)
         if (fd[1] >= 0) close(fd[1]);
     }
     TT_TRACE("d7vk: Vulkan device %s\n", c ? "present (or unknown)" : "absent");
-    __atomic_store_n(&cached, c, __ATOMIC_RELEASE);
+    __atomic_store_n(&vk_present, c, __ATOMIC_RELEASE);
     return c;
 }
 bool tt_gpu_is_amd(const tt_gpu &g) { return g.vendor == 0x1002 && !amd_hidden(); }
