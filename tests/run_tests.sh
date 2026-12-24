@@ -1890,7 +1890,7 @@ wayland_tests() {  # compositor-label
         run "test_dcomp_alpha_1440 devices (another D3D11 device after a transparent swapchain could not be made)" "DCOMP DEVICES OK" ${NO_VK:+skip="DCOMP ALPHA SKIP"} \
             env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_dcomp_alpha_1440.exe devices
         # DC-1 (topmost=FALSE below GDI children) and DC-3 (D3D12 smaller swapchain clears uncovered area), on screen
-        for gm in dc1-screen dc3-screen; do
+        for gm in dc1-screen dc1-d3d12-screen dc3-screen; do
             gn="test_dcomp_gfx_1440 $gm (DC-1 topmost=FALSE below child / DC-3 D3D12 smaller swapchain cleared, on screen)"
             [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "$gn" || continue
             sd=$(mktemp -d); mkdir "$sd/p"
@@ -1900,6 +1900,7 @@ wayland_tests() {  # compositor-label
             png=$(ls "$sd"/p/*.png 2>/dev/null | head -1)
             case $gm in
                 dc1-screen) gc="00ff00:8000 ff0000:40000" ;;
+                dc1-d3d12-screen) gc="00ff00:3000 0000ff:11000 400040:1600 ff00ff:12400" ;;
                 dc3-screen) gc="00ff00:27800 0000ff:3000 ff00ff:3000 000000:11000" ;;
             esac
             if [ $gr != 0 ]; then cannot_run "$gn" "its program ended with exit code $gr: $(grep -m1 FAIL "$sd/out")"
@@ -5674,21 +5675,23 @@ run "test_faults_1440 com (FLR-2: such a page in the last Release of an object, 
 run "test_faults_1440 held (L6: a fault under a lock that no unwind gives back ends the process, also in a callback below a GDI call that would give its own back)" "FAULTS 1440 held OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 sh ../../tests/faults_1440.sh ../titania held"
 run "test_faults_1440 stack (SE-4: a C++ throw takes at most 16 KB of the program's stack and reaches its catch with 60 to 24 KB left, as recorded)" "FAULTS 1440 stack OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_faults_1440.exe stack
 run "test_dcomp_gfx_1440 dc1 (DC-1: DirectComposition target with topmost=FALSE punches holes for visible GDI children)" "TEST_DCOMP_GFX_1440 dc1 OK" skip="DCOMP GFX SKIP" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_dcomp_gfx_1440.exe dc1
-run "test_dcomp_gfx_1440 gfx18 (GFX-18: --sandbox / TITANIA_LANDLOCK=1 allows Mesa shader cache while blocking HOME and ~/.cache siblings)" "TEST_DCOMP_GFX_1440 gfx18 OK" sh -c '
-    if ! grep -qw landlock /sys/kernel/security/lsm 2>/dev/null; then echo "TEST_DCOMP_GFX_1440 gfx18 OK"; exit 0; fi
-    H=$(mktemp -d) || exit 1; trap "rm -rf $H" EXIT
+run "test_dcomp_gfx_1440 gfx18 (GFX-18: --sandbox / TITANIA_LANDLOCK=1 allows Mesa shader cache and shobj while blocking HOME, ~/.cache siblings, and root traversal)" "TEST_DCOMP_GFX_1440 gfx18 OK" skip="DCOMP GFX SKIP" sh -c '
+    if ! grep -qw landlock /sys/kernel/security/lsm 2>/dev/null; then echo "DCOMP GFX SKIP: no landlock"; exit 0; fi
+    H=$(mktemp -d) || exit 1; R=$(mktemp -d) || exit 1; trap "rm -rf $H $R" EXIT
     mkdir -p "$H/.cache" && printf secret >"$H/secret.txt" && printf other >"$H/.cache/other_secret.txt"
     SW="Z:$(echo "$H/secret.txt" | tr / \\\\)"
     MW="Z:$(echo "$H/.cache/mesa_shader_cache" | tr / \\\\)"
     OW="Z:$(echo "$H/.cache/other_secret.txt" | tr / \\\\)"
-    out=$(env -u XDG_CACHE_HOME -u MESA_SHADER_CACHE_DIR WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server HOME="$H" TITANIA_LANDLOCK=1 TITANIA_STRICT=1 ../titania test_dcomp_gfx_1440.exe gfx18 "$SW" "$MW" "$OW" 2>&1); rc=$?
+    out=$(env -u XDG_CACHE_HOME -u MESA_SHADER_CACHE_DIR WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server XDG_RUNTIME_DIR="$R" HOME="$H" __GL_SHADER_DISK_CACHE_PATH="/tmp/.." VKD3D_SHADER_CACHE_PATH="//" DXVK_STATE_CACHE_PATH="/tmp/missing/../../" TITANIA_INPUT_DIR="//" TITANIA_LANDLOCK=1 TITANIA_STRICT=1 ../titania test_dcomp_gfx_1440.exe gfx18 "$SW" "$MW" "$OW" 2>&1); rc=$?
     printf "%s\n" "$out"
     if [ $rc -ne 0 ]; then exit $rc; fi
+    if [ -e "$R/titania-orpc" ] || [ -e "$R/titania-procs" ]; then echo "FAIL: bogus titania-orpc/titania-procs created"; exit 1; fi
     if printf "%s\n" "$out" | grep -qi "Permission denied"; then echo "FAIL: Mesa shader cache Permission denied"; exit 1; fi
     n=$(find "$H/.cache/mesa_shader_cache" "$H/.cache/mesa_shader_cache_db" -type f 2>/dev/null | wc -l)
     if [ "$n" -lt 1 ]; then echo "FAIL: no Mesa shader cache files written"; exit 1; fi
+    env -u XDG_CACHE_HOME WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server XDG_RUNTIME_DIR="$R" HOME="$H" MESA_SHADER_CACHE_DIR="/tmp/.." TITANIA_INPUT_DIR="//" TITANIA_LANDLOCK=1 TITANIA_STRICT=1 ../titania test_dcomp_gfx_1440.exe gfx18-env "$SW" || exit 1
 '
-run "test_dcomp_gfx_1440 ansi1 (ANSI1-1: D3DCompile/D3DCompile2/D3DPreprocess/D3DAssemble ACP source name and D3DCompileFromFile wide path)" "TEST_DCOMP_GFX_1440 ansi1 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_dcomp_gfx_1440.exe ansi1
+run "test_dcomp_gfx_1440 ansi1 (ANSI1-1: D3DCompile/D3DCompile2/D3DPreprocess/D3DAssemble ACP source name and D3DCompileFromFile wide path)" "TEST_DCOMP_GFX_1440 ansi1 OK" skip="DCOMP GFX SKIP" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_dcomp_gfx_1440.exe ansi1
 run "test_dcomp_gfx_1440 w5 (W5: grown top-level windows without background brush match Win11 26100 sweep112)" "TEST_DCOMP_GFX_1440 w5 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_dcomp_gfx_1440.exe w5
 par_flush
 par_flush_serial

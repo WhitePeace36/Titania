@@ -379,6 +379,144 @@ static void test_dc3(const char *screen_dir)
     printf("TEST_DCOMP_GFX_1440 dc3-screen %s\n", fails ? "FAIL" : "OK");
 }
 
+/* ---- DC-1 + D3D12: topmost=FALSE PREMULTIPLIED shows GDI child; IGNORE keeps alpha=0 pixels opaque ---- */
+static void d12_clear_with_corner_and_present(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *ca,
+                                              ID3D12GraphicsCommandList *cl, ID3D12DescriptorHeap *heap,
+                                              ID3D12Fence *f, HANDLE ev, UINT64 *fv, IDXGISwapChain3 *s3,
+                                              const float body[4], const float corner[4], const D3D12_RECT *crect)
+{
+    for (int i = 0; i < 3; i++) {
+        ID3D12Resource *r = NULL;
+        CHECK_HR(IDXGISwapChain3_GetBuffer(s3, IDXGISwapChain3_GetCurrentBackBufferIndex(s3), &IID_ID3D12Resource, (void **)&r));
+        if (!r) return;
+        D3D12_CPU_DESCRIPTOR_HANDLE h;
+        heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap, &h);
+        ID3D12Device_CreateRenderTargetView(d, r, NULL, h);
+        D3D12_RESOURCE_BARRIER b = { 0 };
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = r;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        ID3D12CommandAllocator_Reset(ca);
+        ID3D12GraphicsCommandList_Reset(cl, ca, NULL);
+        ID3D12GraphicsCommandList_ResourceBarrier(cl, 1, &b);
+        ID3D12GraphicsCommandList_ClearRenderTargetView(cl, h, body, 0, NULL);
+        if (corner && crect) ID3D12GraphicsCommandList_ClearRenderTargetView(cl, h, corner, 1, crect);
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+        ID3D12GraphicsCommandList_ResourceBarrier(cl, 1, &b);
+        ID3D12GraphicsCommandList_Close(cl);
+        ID3D12CommandList *cl_base = (ID3D12CommandList *)cl;
+        ID3D12CommandQueue_ExecuteCommandLists(q, 1, &cl_base);
+        (*fv)++;
+        ID3D12CommandQueue_Signal(q, f, *fv);
+        ID3D12Fence_SetEventOnCompletion(f, *fv, ev);
+        WaitForSingleObject(ev, 5000);
+        ID3D12Resource_Release(r);
+        CHECK_HR(IDXGISwapChain3_Present(s3, 0, 0));
+    }
+}
+
+static void test_dc1_d3d12(const char *screen_dir)
+{
+    HMODULE dc_mod = LoadLibraryW(L"dcomp.dll");
+    HMODULE d12_mod = LoadLibraryW(L"d3d12.dll");
+    HMODULE dxgi_mod = LoadLibraryW(L"dxgi.dll");
+    pfn_DCompositionCreateDevice create_dc = dc_mod ? (pfn_DCompositionCreateDevice)(void *)GetProcAddress(dc_mod, "DCompositionCreateDevice") : NULL;
+    PFN_D3D12_CREATE_DEVICE create12 = d12_mod ? (PFN_D3D12_CREATE_DEVICE)(void *)GetProcAddress(d12_mod, "D3D12CreateDevice") : NULL;
+    typedef HRESULT (WINAPI *pfn_CreateDXGIFactory1)(const GUID *, void **);
+    pfn_CreateDXGIFactory1 create_fac = dxgi_mod ? (pfn_CreateDXGIFactory1)(void *)GetProcAddress(dxgi_mod, "CreateDXGIFactory1") : NULL;
+    ID3D12Device *d = NULL;
+    if (!create_dc || !create12 || !create_fac || FAILED(create12(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&d)) || !d) {
+        printf("DCOMP GFX SKIP: no D3D12 device\n");
+        return;
+    }
+    IDXGIFactory2 *fac = NULL;
+    CHECK_HR(create_fac(&IID_IDXGIFactory2, (void **)&fac));
+    DCompDev *dc = NULL;
+    CHECK_HR(create_dc(NULL, &IID_IDCompDevice_, (void **)&dc));
+    D3D12_COMMAND_QUEUE_DESC qd = { 0 };
+    ID3D12CommandQueue *q = NULL; ID3D12CommandAllocator *ca = NULL;
+    ID3D12GraphicsCommandList *cl = NULL; ID3D12DescriptorHeap *heap = NULL; ID3D12Fence *f = NULL;
+    D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+    CHECK_HR(ID3D12Device_CreateCommandQueue(d, &qd, &IID_ID3D12CommandQueue, (void **)&q));
+    CHECK_HR(ID3D12Device_CreateCommandAllocator(d, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator, (void **)&ca));
+    CHECK_HR(ID3D12Device_CreateCommandList(d, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, ca, NULL, &IID_ID3D12GraphicsCommandList, (void **)&cl));
+    CHECK_HR(ID3D12Device_CreateDescriptorHeap(d, &hd, &IID_ID3D12DescriptorHeap, (void **)&heap));
+    CHECK_HR(ID3D12Device_CreateFence(d, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&f));
+    if (fails || !fac || !dc || !q || !ca || !cl || !heap || !f) return;
+    ID3D12GraphicsCommandList_Close(cl);
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    UINT64 fv = 0;
+
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = plain_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"dc1d12_parent";
+    wc.hbrBackground = CreateSolidBrush(RGB(255, 255, 0));
+    RegisterClassW(&wc);
+    wc.lpszClassName = L"dc1d12_child";
+    wc.hbrBackground = CreateSolidBrush(RGB(0, 255, 0));
+    RegisterClassW(&wc);
+
+    /* p1 (topmost=FALSE, PREMULTIPLIED blue 140x100 + green GDI child 60x50 -> 3000 green, 11000 blue)
+     * p2 (topmost=FALSE, IGNORE magenta 140x100 with 40x40 alpha=0 corner 0x400040 + GDI child -> 1600 opaque 0x400040, never corrupted to yellow!) */
+    HWND parent = CreateWindowExW(0, L"dc1d12_parent", L"dc1d12", WS_POPUP | WS_VISIBLE, 40, 40, 320, 140, NULL, NULL, wc.hInstance, NULL);
+    HWND k1 = CreateWindowExW(0, L"dc1d12_parent", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 10, 20, 140, 100, parent, NULL, wc.hInstance, NULL);
+    HWND g1 = CreateWindowExW(0, L"dc1d12_child", L"", WS_CHILD | WS_VISIBLE, 40, 25, 60, 50, k1, NULL, wc.hInstance, NULL);
+    HWND k2 = CreateWindowExW(0, L"dc1d12_parent", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 170, 20, 140, 100, parent, NULL, wc.hInstance, NULL);
+    HWND g2 = CreateWindowExW(0, L"dc1d12_child", L"", WS_CHILD | WS_VISIBLE, 100, 70, 20, 20, k2, NULL, wc.hInstance, NULL);
+    CHECK(parent && k1 && g1 && k2 && g2);
+    UpdateWindow(parent);
+    UpdateWindow(k1); UpdateWindow(g1);
+    UpdateWindow(k2); UpdateWindow(g2);
+    pump(50);
+
+    DXGI_SWAP_CHAIN_DESC1 sd = { 0 };
+    sd.Width = 140; sd.Height = 100; sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount = 2; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    IDXGISwapChain1 *s1 = NULL, *s2 = NULL;
+    IDXGISwapChain3 *s1_3 = NULL, *s2_3 = NULL;
+    CHECK_HR(IDXGIFactory2_CreateSwapChainForComposition(fac, (IUnknown *)q, &sd, NULL, &s1));
+    sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    CHECK_HR(IDXGIFactory2_CreateSwapChainForComposition(fac, (IUnknown *)q, &sd, NULL, &s2));
+    if (s1) CHECK_HR(IDXGISwapChain1_QueryInterface(s1, &IID_IDXGISwapChain3, (void **)&s1_3));
+    if (s2) CHECK_HR(IDXGISwapChain1_QueryInterface(s2, &IID_IDXGISwapChain3, (void **)&s2_3));
+
+    DCompTgt *t1 = NULL, *t2 = NULL; DCompVis *v1 = NULL, *v2 = NULL;
+    CHECK_HR(dc->vt->CreateTargetForHwnd(dc, k1, FALSE, &t1));
+    CHECK_HR(dc->vt->CreateVisual(dc, &v1));
+    CHECK_HR(dc->vt->CreateTargetForHwnd(dc, k2, FALSE, &t2));
+    CHECK_HR(dc->vt->CreateVisual(dc, &v2));
+    if (t1 && v1 && s1_3 && t2 && v2 && s2_3) {
+        const float blue[4] = { 0, 0, 1, 1 }, mag[4] = { 1, 0, 1, 1 };
+        const float dark_a0[4] = { 64.0f / 255.0f, 0, 64.0f / 255.0f, 0.0f };
+        const D3D12_RECT corner = { 0, 0, 40, 40 };
+        CHECK_HR(t1->vt->SetRoot(t1, v1)); CHECK_HR(v1->vt->SetContent(v1, s1));
+        CHECK_HR(t2->vt->SetRoot(t2, v2)); CHECK_HR(v2->vt->SetContent(v2, s2));
+        CHECK_HR(dc->vt->Commit(dc));
+        d12_clear_with_corner_and_present(d, q, ca, cl, heap, f, ev, &fv, s1_3, blue, NULL, NULL);
+        d12_clear_with_corner_and_present(d, q, ca, cl, heap, f, ev, &fv, s2_3, mag, dark_a0, &corner);
+        pump(150);
+        if (screen_dir) wait_go(screen_dir);
+    }
+
+    if (t1) t1->vt->Release(t1); if (v1) v1->vt->Release(v1);
+    if (t2) t2->vt->Release(t2); if (v2) v2->vt->Release(v2);
+    if (s1_3) IDXGISwapChain3_Release(s1_3); if (s2_3) IDXGISwapChain3_Release(s2_3);
+    if (s1) IDXGISwapChain1_Release(s1); if (s2) IDXGISwapChain1_Release(s2);
+    DestroyWindow(parent);
+    CloseHandle(ev);
+    ID3D12Fence_Release(f); ID3D12DescriptorHeap_Release(heap);
+    ID3D12GraphicsCommandList_Release(cl); ID3D12CommandAllocator_Release(ca);
+    ID3D12CommandQueue_Release(q);
+    dc->vt->Release(dc); IDXGIFactory2_Release(fac); ID3D12Device_Release(d);
+    printf("TEST_DCOMP_GFX_1440 dc1-d3d12-screen %s\n", fails ? "FAIL" : "OK");
+}
+
 /* ---- GFX-18: Landlock allows driver shader cache & runtime paths while blocking $HOME & ~/.cache siblings ---- */
 static void test_gfx18(const char *secret_a, const char *mesa_dir_a, const char *cache_other_a)
 {
@@ -460,7 +598,45 @@ static void test_gfx18(const char *secret_a, const char *mesa_dir_a, const char 
     CHECK(hd == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
     if (hd != INVALID_HANDLE_VALUE) CloseHandle(hd);
 
+    /* 6. Named shared kernel objects (shobj.cpp ns_dir) must work under Landlock */
+    WCHAR ev_name[64], sec_name[64];
+    DWORD pid = GetCurrentProcessId();
+    _snwprintf(ev_name, 64, L"Local\\gfx18_shobj_ev_%lu", (unsigned long)pid);
+    _snwprintf(sec_name, 64, L"Local\\gfx18_shobj_sec_%lu", (unsigned long)pid);
+    HANDLE hev = CreateEventW(NULL, TRUE, FALSE, ev_name);
+    CHECK(hev != NULL);
+    if (hev) {
+        HANDLE hev2 = OpenEventW(EVENT_ALL_ACCESS, FALSE, ev_name);
+        CHECK(hev2 != NULL);
+        if (hev2) CloseHandle(hev2);
+        CloseHandle(hev);
+    }
+    HANDLE hsec = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, sec_name);
+    CHECK(hsec != NULL);
+    if (hsec) CloseHandle(hsec);
+
+    /* 7. Host root "/" must never be listable (even when env vars attempt "/tmp/.." or "//") */
+    WIN32_FIND_DATAA fd;
+    SetLastError(0);
+    HANDLE hroot = FindFirstFileA("Z:\\*", &fd);
+    CHECK(hroot == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    if (hroot != INVALID_HANDLE_VALUE) FindClose(hroot);
+
     printf("TEST_DCOMP_GFX_1440 gfx18 %s\n", fails ? "FAIL" : "OK");
+}
+
+static void test_gfx18_env(const char *secret_a)
+{
+    SetLastError(0);
+    HANDLE hs = CreateFileA(secret_a, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(hs == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    if (hs != INVALID_HANDLE_VALUE) CloseHandle(hs);
+    WIN32_FIND_DATAA fd;
+    SetLastError(0);
+    HANDLE hroot = FindFirstFileA("Z:\\*", &fd);
+    CHECK(hroot == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    if (hroot != INVALID_HANDLE_VALUE) FindClose(hroot);
+    printf("TEST_DCOMP_GFX_1440 gfx18-env %s\n", fails ? "FAIL" : "OK");
 }
 
 /* ---- ANSI1-1: D3DCompile/D3DCompile2/D3DPreprocess/D3DAssemble ACP source name & D3DCompileFromFile wide path ---- */
@@ -538,6 +714,9 @@ static void test_ansi1(void)
     if (hr == HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND)) {
         printf("DCOMP GFX SKIP: no libvkd3d-utils.so.1\n");
         if (err) err->vt->Release(err);
+        DeleteFileW(p_inc); DeleteFileW(p_main); DeleteFileW(p_asminc); DeleteFileW(p_asmmain);
+        RemoveDirectoryW(dir_acp); RemoveDirectoryW(dir_uni);
+        return;
     } else {
         CHECK_HR(hr);
         CHECK(code != NULL && code->vt->GetBufferSize(code) > 0);
@@ -624,8 +803,10 @@ int main(int argc, char **argv)
     const char *mode = argc > 1 ? argv[1] : "";
     if (!strcmp(mode, "dc1")) test_dc1(NULL);
     else if (!strcmp(mode, "dc1-screen") && argc > 2) test_dc1(argv[2]);
+    else if (!strcmp(mode, "dc1-d3d12-screen") && argc > 2) test_dc1_d3d12(argv[2]);
     else if (!strcmp(mode, "dc3-screen") && argc > 2) test_dc3(argv[2]);
     else if (!strcmp(mode, "gfx18") && argc > 4) test_gfx18(argv[2], argv[3], argv[4]);
+    else if (!strcmp(mode, "gfx18-env") && argc > 2) test_gfx18_env(argv[2]);
     else if (!strcmp(mode, "ansi1")) test_ansi1();
     else if (!strcmp(mode, "w5")) test_w5();
     else {
