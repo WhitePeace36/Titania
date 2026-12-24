@@ -4857,7 +4857,7 @@ run "test_name_calls_1440 threads (DEAR-7: the start of a thread does not ask fo
     command -v strace >/dev/null && strace -qq -o /dev/null true 2>/dev/null || { echo "SKIP: no strace"; exit 0; }
     t=$(mktemp) || exit 1; trap "rm -f $t" EXIT
     count() { strace -f --seccomp-bpf -qq -e trace=sched_getaffinity -e signal=none -o "$t" ../titania test_name_calls_1440.exe threads $1 2>&1 | grep -q "NAME CALLS threads OK" && grep -c "sched_getaffinity(" "$t"; }
-    count 0 >/dev/null   # (the first start makes the prefix)
+    ../titania test_name_calls_1440.exe threads 0 >/dev/null 2>&1   # makes the prefix and starts the services, which strace would wait for
     a=$(count 0) b=$(count 50); echo "sched_getaffinity: $a calls without threads, $b with 50"
     [ -n "$a" ] && [ -n "$b" ] && [ $((b - a)) -lt 10 ] && echo "NAME THREADS COUNTED"'
 run "test_name_calls_1440 find (FindFirstFile of one full name does not open its folder each time; right after each change of the folder and its rights)" "NAME CALLS FIND OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
