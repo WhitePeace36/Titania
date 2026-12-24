@@ -2507,9 +2507,10 @@ static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t l
 
 tt_version3 tt_told_version;
 /* The version the program is told (recorded: q1440vers, run21): the highest one its manifest names, older ones and unknown ones
- * are 6.2.9200; without any name the PE header's OS version counts the same way. The PEB keeps the real version.
+ * are 6.2.9200; without any name the higher of the PE header's OS and subsystem version counts the same way. Subsystem 10.0 is
+ * 10.0 whatever the manifest names. The PEB keeps the real version.
  * Windows does not start a program whose manifest is not well-formed; Titania does, and tells it the real one. */
-void tt_actctx_apply_exe_os_version(WORD pe_major, WORD pe_minor)
+void tt_actctx_apply_exe_os_version(WORD os_major, WORD os_minor, WORD sub_major, WORD sub_minor)
 {
     if (!tt_peb) return;
     /* the program's context is complete before its first code, as on Windows; not on its stack, at the first GetModuleHandle */
@@ -2526,9 +2527,11 @@ void tt_actctx_apply_exe_os_version(WORD pe_major, WORD pe_minor)
         else if (!memcmp(&e.Id, &g_win81, sizeof(GUID))) has_81 = true;
     }
     if (!any_os) {
-        has_10 = pe_major >= 10;
-        has_81 = pe_major > 6 || (pe_major == 6 && pe_minor >= 3);
+        const uint32_t pe = std::max((uint32_t)os_major << 16 | os_minor, (uint32_t)sub_major << 16 | sub_minor);
+        has_10 = pe >= 10u << 16;
+        has_81 = pe >= (6u << 16 | 3);
     }
+    if (sub_major >= 10) has_10 = true;
     if (has_10 || (unread && !any_os)) return;
     tt_told_version = has_81 ? tt_version3{ 6, 3, 9600 } : tt_version3{ 6, 2, 9200 };
     extern void tt_crt_told_version(unsigned major, unsigned minor, unsigned build);   /* msvcrt.cpp */

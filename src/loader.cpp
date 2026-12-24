@@ -3672,7 +3672,7 @@ static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_
         items.push_back({ nullptr, 14 /* RT_GROUP_ICON */, 100, std::move(grp) });
     }
     std::string dll = std::string(dll_stem) + (lname_has_ext(dll_stem) ? "" : ".dll");
-    std::vector<uint8_t> ver = tt_version_synth(dll.c_str());
+    std::vector<uint8_t> ver = tt_version_synth(is_comctl32_v6_lname(lname) ? "comctl32_v6.dll" : dll.c_str());
     if (!ver.empty()) items.push_back({ nullptr, 16 /* RT_VERSION */, 1, std::move(ver) });
     if (items.empty()) return {};
 
@@ -9750,7 +9750,8 @@ tt_module *tt_load_exe(const char *unix_path)
     }
     if (m->ldr && m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesReadyToInit, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&tt_loader_lock);
-    { extern void tt_actctx_apply_exe_os_version(WORD pe_major, WORD pe_minor); tt_actctx_apply_exe_os_version(oh.MajorOperatingSystemVersion, oh.MinorOperatingSystemVersion); }
+    extern void tt_actctx_apply_exe_os_version(WORD os_major, WORD os_minor, WORD sub_major, WORD sub_minor);
+    tt_actctx_apply_exe_os_version(oh.MajorOperatingSystemVersion, oh.MinorOperatingSystemVersion, oh.MajorSubsystemVersion, oh.MinorSubsystemVersion);
     { extern void tt_console_init_peb(void); tt_console_init_peb(); }
     return m;
 }

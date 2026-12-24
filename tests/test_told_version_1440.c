@@ -6,6 +6,7 @@
  * in unusual forms. Which files count as files of Windows and the forms: sweep339_oracle.c, run21 p40_sweep339, rows q1440.files.* and
  * q1440.manifest.*. */
 #include <windows.h>
+#include <shlwapi.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,6 +104,49 @@ static void told(DWORD maj, DWORD min, DWORD build)
     file_version(L"kernel32.dll", MAKELONG(0, 10));
 }
 
+/* a file with another version than Windows' 10.0, the same for every program */
+static void own_version(const WCHAR *file, DWORD version, DWORD product, const WCHAR *text)
+{
+    static BYTE data[8192];
+    VS_FIXEDFILEINFO *f = NULL;
+    WCHAR *s = NULL;
+    UINT n = 0;
+    CHECK(GetFileVersionInfoW(file, 0, sizeof data, data) && VerQueryValueW(data, L"\\", (void **)&f, &n));
+    CHECK(f && f->dwFileVersionMS == version && f->dwProductVersionMS == product && HIWORD(f->dwFileVersionLS) == 26100);
+    if (f && f->dwFileVersionMS != version) printf("  %ls: %u.%u\n", file, HIWORD(f->dwFileVersionMS), LOWORD(f->dwFileVersionMS));
+    CHECK(!text || (VerQueryValueW(data, L"\\StringFileInfo\\040904B0\\FileVersion", (void **)&s, &n) && s && !wcsncmp(s, text, wcslen(text))));
+}
+/* version 6 of the common controls, below WinSxS (q1440.files.WinSxS.comctl32), and the resource of the loaded module */
+static void comctl32_6(void)
+{
+    char tmp[MAX_PATH - 32], path[MAX_PATH];
+    WCHAR file[MAX_PATH] = L"";
+    GetTempPathA(sizeof tmp, tmp);
+    snprintf(path, sizeof path, "%stold6_%lu.manifest", tmp, GetCurrentProcessId());
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL);
+    if (!f) return;
+    fputs("<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\"><dependency><dependentAssembly><assemblyIdentity type=\"win32\" "
+          "name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/>"
+          "</dependentAssembly></dependency></assembly>", f);
+    fclose(f);
+    ACTCTXA c = { .cbSize = sizeof c, .lpSource = path };
+    ULONG_PTR cookie = 0;
+    HANDLE h = CreateActCtxA(&c);
+    CHECK(h != INVALID_HANDLE_VALUE && ActivateActCtx(h, &cookie));
+    HMODULE m = LoadLibraryA("comctl32.dll");
+    CHECK(DeactivateActCtx(0, cookie));
+    ReleaseActCtx(h);
+    DeleteFileA(path);
+    CHECK(m && GetModuleFileNameW(m, file, MAX_PATH) && StrStrIW(file, L"\\WinSxS\\"));
+    own_version(file, MAKELONG(10, 6), MAKELONG(0, 10), L"6.10 (WinBuild");
+    HRSRC r = FindResourceA(m, MAKEINTRESOURCEA(VS_VERSION_INFO), (char *)RT_VERSION);
+    VS_FIXEDFILEINFO *info = NULL;
+    UINT n = 0;
+    CHECK(r && VerQueryValueW(LockResource(LoadResource(m, r)), L"\\", (void **)&info, &n) && info->dwFileVersionMS == MAKELONG(10, 6));
+    FreeLibrary(m);
+}
+
 /* ==== the files (sweep339_oracle.c: q1440.files.*) ==== */
 static void files(void)
 {
@@ -123,17 +167,27 @@ static void files(void)
         { L"C:\\Windows\\System32\\msxml3.dll", MAKELONG(110, 8), MAKELONG(110, 8), NULL },
         { L"C:\\Windows\\System32\\mshtml.dll", MAKELONG(0, 11), MAKELONG(0, 11), L"11.00.26100." },
         { L"C:\\Windows\\System32\\ieframe.dll", MAKELONG(0, 11), MAKELONG(0, 11), L"11.00.26100." },
+        { L"C:\\Program Files\\Internet Explorer\\iexplore.exe", MAKELONG(0, 11), MAKELONG(0, 11), L"11.00.26100." },
+        /* run22 p42_versions.tsv */
+        { L"C:\\Windows\\System32\\wininet.dll", MAKELONG(0, 11), MAKELONG(0, 11), L"11.00.26100." },
+        { L"C:\\Windows\\System32\\urlmon.dll", MAKELONG(0, 11), MAKELONG(0, 11), L"11.00.26100." },
+        { L"C:\\Windows\\System32\\iertutil.dll", MAKELONG(0, 11), MAKELONG(0, 11), L"11.00.26100." },
+        { L"C:\\Windows\\System32\\jscript9.dll", MAKELONG(0, 11), MAKELONG(0, 11), L"11.00.26100." },
+        { L"C:\\Windows\\System32\\wmp.dll", MAKELONG(0, 12), MAKELONG(0, 12), L"12.0.26100." },
+        { L"C:\\Windows\\System32\\wmvcore.dll", MAKELONG(0, 12), MAKELONG(0, 12), L"12.0.26100." },
+        { L"C:\\Windows\\System32\\wmasf.dll", MAKELONG(0, 12), MAKELONG(0, 12), L"12.0.26100." },
+        { L"C:\\Windows\\System32\\msi.dll", MAKELONG(0, 5), MAKELONG(0, 5), L"5.0.26100." },
+        { L"C:\\Windows\\System32\\msxml6.dll", MAKELONG(30, 6), MAKELONG(30, 6), L"6.30.26100." },
     };
-    for (unsigned i = 0; i < sizeof own / sizeof *own; i++) {
-        static BYTE data[8192];
-        VS_FIXEDFILEINFO *f = NULL;
-        WCHAR *s = NULL;
-        UINT n = 0;
-        CHECK(GetFileVersionInfoW(own[i].file, 0, sizeof data, data) && VerQueryValueW(data, L"\\", (void **)&f, &n));
-        CHECK(f && f->dwFileVersionMS == own[i].version && f->dwProductVersionMS == own[i].product && HIWORD(f->dwFileVersionLS) == 26100);
-        if (f && f->dwFileVersionMS != own[i].version) printf("  %ls: %u.%u\n", own[i].file, HIWORD(f->dwFileVersionMS), LOWORD(f->dwFileVersionMS));
-        CHECK(!own[i].text || (VerQueryValueW(data, L"\\StringFileInfo\\040904B0\\FileVersion", (void **)&s, &n) && s && !wcsncmp(s, own[i].text, wcslen(own[i].text))));
-    }
+    /* the same version told to every program: DirectPlay's 10.0 (recorded); Titania's 10.0 for a file with another one on Windows, or not recorded */
+    static const WCHAR *const same[] = {
+        L"C:\\Windows\\System32\\dpnet.dll", L"C:\\Windows\\System32\\dpnhupnp.dll", L"C:\\Windows\\System32\\atl.dll", L"C:\\Windows\\System32\\vbscript.dll",
+        L"C:\\Windows\\System32\\scrrun.dll", L"C:\\Windows\\System32\\vulkan-1.dll", L"C:\\Windows\\System32\\opencl.dll", L"C:\\Windows\\System32\\msiexec.exe",
+    };
+    for (unsigned i = 0; i < sizeof same / sizeof *same; i++) file_version(same[i], MAKELONG(0, 10));
+    file_version(L"C:\\Windows\\System32\\jscript.dll", MAKELONG(2, 6));
+    for (unsigned i = 0; i < sizeof own / sizeof *own; i++) own_version(own[i].file, own[i].version, own[i].product, own[i].text);
+    comctl32_6();
     WCHAR before[MAX_PATH];
     GetCurrentDirectoryW(MAX_PATH, before);
     CHECK(SetCurrentDirectoryW(L"C:\\Windows\\System32"));   /* so a bare name is a full path to it */
@@ -167,16 +221,30 @@ static void files(void)
         CHECK(DeleteFileW(made[i].file));
     }
 }
-/* not recorded, the real version as before (WW7S-4) */
+/* GetFileVersionInfoByHandle allocates the block and tells every program the real version (run22 p41_sweep341, q1440.byhandle.*) */
 static void by_handle(void)
 {
-    static BYTE data[8192];
+    const WCHAR *const kernel = L"C:\\Windows\\System32\\kernel32.dll";
     VS_FIXEDFILEINFO *f = NULL;
     UINT n = 0;
-    BOOL (WINAPI *info)(DWORD, HANDLE, DWORD, void *) = (void *)GetProcAddress(LoadLibraryA("version.dll"), "GetFileVersionInfoByHandle");
-    HANDLE h = CreateFileW(L"C:\\Windows\\System32\\kernel32.dll", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    CHECK(info && info(0, h, sizeof data, data) && VerQueryValueW(data, L"\\", (void **)&f, &n) && f->dwFileVersionMS == MAKELONG(0, 10));
+    void *data = NULL;
+    DWORD len = 0;
+    BOOL (WINAPI *info)(DWORD, HANDLE, void **, DWORD *) = (void *)GetProcAddress(LoadLibraryA("version.dll"), "GetFileVersionInfoByHandle");
+    HANDLE h = CreateFileW(kernel, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    for (DWORD flags = 0; flags <= 2; flags += 2) {
+        CHECK(info && info(flags, h, &data, &len) && data && len == GetFileVersionInfoSizeW(kernel, NULL));
+        CHECK(data && VerQueryValueW(data, L"\\", (void **)&f, &n) && f->dwFileVersionMS == MAKELONG(0, 10) && f->dwProductVersionMS == MAKELONG(0, 10));
+        LocalFree(data);
+        data = NULL;
+    }
     CloseHandle(h);
+    h = CreateFileW(kernel, 0, 7, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    SetLastError(0);
+    CHECK(!info(0, h, &data, &len) && GetLastError() == ERROR_RESOURCE_DATA_NOT_FOUND && !data && !len);
+    CloseHandle(h);
+    SetLastError(0);
+    CHECK(!info(0, (HANDLE)(ULONG_PTR)0xdead0, &data, &len) && GetLastError() == ERROR_RESOURCE_DATA_NOT_FOUND && !data && !len);
 }
 
 #define OS(id) "<supportedOS Id=\"{" id "}\"/>"
@@ -187,26 +255,35 @@ static void by_handle(void)
 #define WIN81 OS("1f676c76-80e1-4239-95bb-83d0f6d0da78")
 #define WIN10 OS("8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a")
 #define TRUST "<trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\"><security><requestedPrivileges><requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\"/></requestedPrivileges></security></trustInfo>"
-static const struct { const char *name, *manifest; WORD os_major, os_minor; const char *want, *context; } cases[] = {
-    { "no manifest", NULL, 6, 0, "62", NULL },
-    { "assembly only", "", 6, 0, "62", NULL },
-    { "trustInfo only", TRUST, 6, 0, "62", NULL },
-    { "empty compatibility", COMPAT(""), 6, 0, "62", NULL },
-    { "unknown GUID", COMPAT(OS("11111111-2222-3333-4444-555555555555")), 6, 0, "62", NULL },
-    { "Vista", COMPAT(VISTA), 6, 0, "62", NULL },
-    { "Windows 7", COMPAT(WIN7), 6, 0, "62", NULL },
-    { "Windows 8", COMPAT(WIN8), 6, 0, "62", NULL },
-    { "Windows 8.1", COMPAT(WIN81), 6, 0, "63", NULL },
-    { "Vista to 8.1", COMPAT(VISTA WIN7 WIN8 WIN81), 6, 0, "63", NULL },
-    { "Windows 10", COMPAT(WIN10), 6, 0, "10", NULL },
-    { "Windows 7 and 10", COMPAT(WIN7 WIN10), 6, 0, "10", NULL },
-    { "OS version 6.3 in the header", NULL, 6, 3, "63", NULL },
-    { "a manifest without compatibility, OS version 6.3 in the header", TRUST, 6, 3, "63", NULL },
-    { "OS version 10.0 in the header", NULL, 10, 0, "10", NULL },
-    { "OS version 4.0 in the header", NULL, 4, 0, "62", NULL },
+static const struct { const char *name, *manifest; WORD os_major, os_minor; const char *want, *context; WORD sub_major, sub_minor; /* 0: as built */ } cases[] = {
+    { "no manifest", NULL, 6, 0, "62", NULL, 0, 0 },
+    { "assembly only", "", 6, 0, "62", NULL, 0, 0 },
+    { "trustInfo only", TRUST, 6, 0, "62", NULL, 0, 0 },
+    { "empty compatibility", COMPAT(""), 6, 0, "62", NULL, 0, 0 },
+    { "unknown GUID", COMPAT(OS("11111111-2222-3333-4444-555555555555")), 6, 0, "62", NULL, 0, 0 },
+    { "Vista", COMPAT(VISTA), 6, 0, "62", NULL, 0, 0 },
+    { "Windows 7", COMPAT(WIN7), 6, 0, "62", NULL, 0, 0 },
+    { "Windows 8", COMPAT(WIN8), 6, 0, "62", NULL, 0, 0 },
+    { "Windows 8.1", COMPAT(WIN81), 6, 0, "63", NULL, 0, 0 },
+    { "Vista to 8.1", COMPAT(VISTA WIN7 WIN8 WIN81), 6, 0, "63", NULL, 0, 0 },
+    { "Windows 10", COMPAT(WIN10), 6, 0, "10", NULL, 0, 0 },
+    { "Windows 7 and 10", COMPAT(WIN7 WIN10), 6, 0, "10", NULL, 0, 0 },
+    { "OS version 6.3 in the header", NULL, 6, 3, "63", NULL, 0, 0 },
+    { "a manifest without compatibility, OS version 6.3 in the header", TRUST, 6, 3, "63", NULL, 0, 0 },
+    { "OS version 10.0 in the header", NULL, 10, 0, "10", NULL, 0, 0 },
+    { "OS version 4.0 in the header", NULL, 4, 0, "62", NULL, 0, 0 },
+    /* the subsystem version (sweep329: q1440.subsys.as_built.*; Windows starts 6.3 and higher only with a load configuration) */
+    { "OS version 6.0, subsystem 6.1", NULL, 6, 0, "62", NULL, 6, 1 },
+    { "OS version 6.0, subsystem 6.3", NULL, 6, 0, "63", NULL, 6, 3 },
+    { "OS version 6.0, subsystem 6.10", NULL, 6, 0, "63", NULL, 6, 10 },
+    { "OS version 6.0, subsystem 10.0", NULL, 6, 0, "10", NULL, 10, 0 },
+    { "OS version 6.3, subsystem 6.0", NULL, 6, 3, "63", NULL, 6, 0 },
+    { "OS version 10.0, subsystem 6.0", NULL, 10, 0, "10", NULL, 6, 0 },
+    { "Windows 8.1, OS version 6.0, subsystem 10.0", COMPAT(WIN81), 6, 0, "10", NULL, 10, 0 },
+    { "Windows 8.1, OS version 10.0, subsystem 10.0", COMPAT(WIN81), 10, 0, "10", NULL, 10, 0 },
     /* the program decides, whatever context is active */
-    { "no manifest, a context for Windows 10 active", NULL, 6, 0, "62", COMPAT(WIN10) },
-    { "Windows 10, a context for Windows 7 active", COMPAT(WIN10), 6, 0, "10", COMPAT(WIN7) },
+    { "no manifest, a context for Windows 10 active", NULL, 6, 0, "62", COMPAT(WIN10), 0, 0 },
+    { "Windows 10, a context for Windows 7 active", COMPAT(WIN10), 6, 0, "10", COMPAT(WIN7), 0, 0 },
 };
 static char dir[MAX_PATH - 32];
 static void write_manifest(const char *path, const char *inner)
@@ -244,6 +321,8 @@ static void run_case(int i, const char *self)
     CHECK(f && !fseek(f, 0x3C, SEEK_SET) && fread(&nt, 4, 1, f) == 1 &&
           !fseek(f, nt + (LONG)offsetof(IMAGE_NT_HEADERS, OptionalHeader.MajorOperatingSystemVersion), SEEK_SET) &&
           fwrite(&cases[i].os_major, 2, 1, f) == 1 && fwrite(&cases[i].os_minor, 2, 1, f) == 1);
+    CHECK(!cases[i].sub_major || (!fseek(f, nt + (LONG)offsetof(IMAGE_NT_HEADERS, OptionalHeader.MajorSubsystemVersion), SEEK_SET) &&
+                                  fwrite(&cases[i].sub_major, 2, 1, f) == 1 && fwrite(&cases[i].sub_minor, 2, 1, f) == 1));
     if (f) fclose(f);
     if (cases[i].manifest) write_manifest(manifest, cases[i].manifest);
     if (cases[i].context) write_manifest(context, cases[i].context);

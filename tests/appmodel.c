@@ -28,7 +28,7 @@ typedef LONG (WINAPI *OfProcess_t)(HANDLE, UINT32 *, WCHAR *);
 typedef HMODULE (WINAPI *LoadPackaged_t)(const WCHAR *, DWORD);
 typedef BOOL (WINAPI *VhdBoot_t)(BOOL *);
 typedef BOOL (WINAPI *SelInfo_t)(void *);
-typedef BOOL (WINAPI *ByHandle_t)(DWORD, HANDLE, DWORD, void *);
+typedef BOOL (WINAPI *ByHandle_t)(DWORD, HANDLE, void **, DWORD *);
 typedef BOOL (WINAPI *Alias_t)(HANDLE, void *, const GUID *, void *);
 
 #define MS_PUBLISHER L"CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
@@ -195,18 +195,20 @@ int main(void)
 
     /* ---- GetFileVersionInfoByHandle ---- */
     {
-        static BYTE vi[8192];
+        void *vi = NULL; DWORD vlen = 0;
         /* a file named like a builtin: version.dll answers with the builtin's synthesised version block */
         CreateDirectoryW(L"vbh", NULL);
         HANDLE f = CreateFileW(L"vbh\\kernel32.dll", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
         SetLastError(0);
-        CHECK(!GetFileVersionInfoByHandle(0, f, 0, vi) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!GetFileVersionInfoByHandle(0, f, NULL, &vlen) && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0);
-        CHECK(!GetFileVersionInfoByHandle(0, (HANDLE)(ULONG_PTR)0xdead0, sizeof vi, vi) && GetLastError() == ERROR_INVALID_HANDLE);
-        CHECK(f != INVALID_HANDLE_VALUE && GetFileVersionInfoByHandle(0, f, sizeof vi, vi));
+        /* recorded: run22 q1440.byhandle.*.bad_handle */
+        CHECK(!GetFileVersionInfoByHandle(0, (HANDLE)(ULONG_PTR)0xdead0, &vi, &vlen) && GetLastError() == ERROR_RESOURCE_DATA_NOT_FOUND && !vi && !vlen);
+        CHECK(f != INVALID_HANDLE_VALUE && GetFileVersionInfoByHandle(0, f, &vi, &vlen) && vi && vlen > sizeof(VS_FIXEDFILEINFO));
         VS_FIXEDFILEINFO *ffi = NULL; UINT n = 0;
         CHECK(VerQueryValueW(vi, L"\\", (void **)&ffi, &n) && ffi && ffi->dwSignature == 0xFEEF04BD);
         CloseHandle(f);
+        LocalFree(vi);
         DeleteFileW(L"vbh\\kernel32.dll"); RemoveDirectoryW(L"vbh");
     }
 
