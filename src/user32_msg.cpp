@@ -967,6 +967,20 @@ static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool 
     return r;
 }
 
+/* The soonest due time before `limit` of the timers `takes` accepts (limit: none). Under the lock; a node's children in the heap are never due before it */
+template <class F> static uint64_t timer_soonest_locked(const std::vector<tt_timer *> &heap, uint64_t limit, F takes)
+{
+    uint32_t stack[32], sp = 0, n = (uint32_t)heap.size();   /* (at most one entry per level and one more) */
+    if (n) stack[sp++] = 0;
+    while (sp) {
+        uint32_t i = stack[--sp];
+        if (heap[i]->due >= limit) continue;
+        if (takes(heap[i])) { limit = heap[i]->due; continue; }
+        if (2 * i + 2 < n) stack[sp++] = 2 * i + 2;
+        if (2 * i + 1 < n) stack[sp++] = 2 * i + 1;
+    }
+    return limit;
+}
 static int64_t next_timer_ms(HWND filter, UINT fmin, UINT fmax)
 {
     struct tt_msgq *q = my_queue();
@@ -977,39 +991,11 @@ static int64_t next_timer_ms(HWND filter, UINT fmin, UINT fmax)
     uint64_t now = now_100ns();
     if (!filter && want_t && want_s)
         return earliest > now ? (int64_t)((earliest - now + 9999ull) / 10000ull) : 0;
-    int64_t best = -1;
+    uint64_t best = ~0ull;
     msgq_lock(q);
-    if (q->timer_store) {
-        for (tt_timer *t : q->timer_store->heap) {
-            UINT tmsg = t->sys ? 0x0118u /* WM_SYSTIMER */ : (UINT)WM_TIMER;
-            if (!hwnd_matches(filter, t->hwnd) || !range_matches(fmin, fmax, tmsg)) continue;
-            int64_t d = t->due > now ? (int64_t)((t->due - now + 9999ull) / 10000ull) : 0;
-            if (best < 0 || d < best) best = d;
-        }
-    }
+    if (q->timer_store) best = timer_soonest_locked(q->timer_store->heap, best, [&](const tt_timer *t) { return (t->sys ? want_s : want_t) && hwnd_matches(filter, t->hwnd); });
     msgq_unlock(q);
-    return best;
-}
-
-static bool timers_any_fresh_due_locked(const std::vector<tt_timer *> &heap, uint64_t seen, uint64_t now)
-{
-    if (heap[0]->due >= seen) return true;
-    uint32_t stack[64];
-    std::vector<uint32_t> overflow;
-    uint32_t sp = 0, n = (uint32_t)heap.size();
-    stack[sp++] = 0;
-    while (sp > 0 || !overflow.empty()) {
-        uint32_t idx;
-        if (!overflow.empty()) { idx = overflow.back(); overflow.pop_back(); }
-        else idx = stack[--sp];
-        uint64_t d = heap[idx]->due;
-        if (d > now) continue;
-        if (d >= seen) return true;
-        uint32_t l = (idx << 1) + 1u, r = l + 1u;
-        if (r < n && heap[r]->due <= now) { if (sp < 64) stack[sp++] = r; else overflow.push_back(r); }
-        if (l < n && heap[l]->due <= now) { if (sp < 64) stack[sp++] = l; else overflow.push_back(l); }
-    }
-    return false;
+    return best == ~0ull ? -1 : best > now ? (int64_t)((best - now + 9999ull) / 10000ull) : 0;
 }
 
 /* the QS bits of what is in the queue now (GetQueueStatus' low word); a timer that came due since
@@ -1024,7 +1010,7 @@ static uint32_t queue_wake_bits(struct tt_msgq *q)
         uint64_t now = now_100ns();
         if (q->timer_store->heap[0]->due <= now) {
             b |= QS_TIMER_;
-            if (timers_any_fresh_due_locked(q->timer_store->heap, q->timers_seen, now))
+            if (timer_soonest_locked(q->timer_store->heap, now + 1, [q](const tt_timer *t) { return t->due >= q->timers_seen; }) <= now)   /* one not seen due yet */
                 __atomic_or_fetch(&q->changed, (uint32_t)QS_TIMER_, __ATOMIC_RELEASE);
         }
         q->timers_seen = now + 1;
@@ -1039,31 +1025,7 @@ static int64_t next_unseen_timer_ms(struct tt_msgq *q)
     if (__atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE) == ~0ull) return -1;
     uint64_t best_due = ~0ull, now = now_100ns();
     msgq_lock(q);
-    if (q->timer_store && !q->timer_store->heap.empty()) {
-        const auto &heap = q->timer_store->heap;
-        uint64_t seen = q->timers_seen;
-        if (heap[0]->due >= seen) {
-            best_due = heap[0]->due;
-        } else {
-            uint32_t stack[64];
-            std::vector<uint32_t> overflow;
-            uint32_t sp = 0, n = (uint32_t)heap.size();
-            stack[sp++] = 0;
-            while (sp > 0 || !overflow.empty()) {
-                uint32_t idx;
-                if (!overflow.empty()) { idx = overflow.back(); overflow.pop_back(); }
-                else idx = stack[--sp];
-                uint64_t d = heap[idx]->due;
-                if (d >= seen) {
-                    if (d < best_due) best_due = d;
-                    continue;   /* min-heap: descendants all have due >= d >= best_due */
-                }
-                uint32_t l = (idx << 1) + 1u, r = l + 1u;
-                if (r < n) { if (sp < 64) stack[sp++] = r; else overflow.push_back(r); }
-                if (l < n) { if (sp < 64) stack[sp++] = l; else overflow.push_back(l); }
-            }
-        }
-    }
+    if (q->timer_store) best_due = timer_soonest_locked(q->timer_store->heap, best_due, [seen = q->timers_seen](const tt_timer *t) { return t->due >= seen; });
     msgq_unlock(q);
     if (best_due == ~0ull) return -1;
     return best_due > now ? (int64_t)((best_due - now + 9999ull) / 10000ull) : 0;
