@@ -1183,33 +1183,45 @@ static SIZE_T heap_free(void)
     CHECK(summary && summary(GetProcessHeap(), 0, &hs) && hs.committed > hs.allocated);
     return hs.committed - hs.allocated;
 }
-/* round 1: each thread was suspended once. The heap keeps more and more freed blocks until about thread 14500, 2 MB on i386 (NCE-1),
- * which a run of 12000 threads took for 155 to 189 bytes that each one left: all of them are measured, that memory is also taken off,
- * and the last threads must not add to it */
+/* one of them: it runs, is suspended when round is 1, and ends. false: there is no thread */
+static BOOL ended_thread(int i, int round)
+{
+    DWORD code;
+    ResetEvent(tl_go);
+    HANDLE h = CreateThread(NULL, 0, tl_job, (void *)(ULONG_PTR)i, 0, NULL);
+    if (!h) { CHECK(h != NULL); return FALSE; }
+    if (round) { Sleep(0); CHECK(SuspendThread(h) != (DWORD)-1); CHECK(ResumeThread(h) != (DWORD)-1); }   /* (its suspension context) */
+    SetEvent(tl_go);
+    CHECK(WaitForSingleObject(h, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(h, &code) && code == (DWORD)i);
+    CloseHandle(h);
+    return TRUE;
+}
+/* round 1: each thread was suspended once */
 static void ended_threads(int round)
 {
     tl_go = CreateEventA(NULL, TRUE, FALSE, NULL);
-    DWORD code;
-    int n = sizeof(void *) == 4 ? 18500 : 20000;
+    int n = sizeof(void *) == 4 ? 12000 : 20000;
     {
         SIZE_T before = 0, kept = 0, late = 0;
-        for (int i = 0; i < n + 500; i++) {
+        const int all = sizeof(void *) == 4 ? 18500 : n;   /* the heap kept more and more freed memory until about thread 14500 (NCE-1): i386 goes on after the first check */
+        int i = 0;
+        for (; i < n + 500; i++) {
             if (i == 500) { before = private_bytes(); kept = before - heap_free(); }   /* (after the stack cache and the heap have settled) */
-            if (i == n - 3500) late = private_bytes();
-            ResetEvent(tl_go);
-            HANDLE h = CreateThread(NULL, 0, tl_job, (void *)(ULONG_PTR)i, 0, NULL);
-            if (!h) { CHECK(h != NULL); break; }
-            if (round) { Sleep(0); CHECK(SuspendThread(h) != (DWORD)-1); CHECK(ResumeThread(h) != (DWORD)-1); }   /* (its suspension context) */
-            SetEvent(tl_go);
-            CHECK(WaitForSingleObject(h, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(h, &code) && code == (DWORD)i);
-            CloseHandle(h);
+            if (i == all - 3500) late = private_bytes();
+            if (!ended_thread(i, round)) break;
         }
         SIZE_T after = private_bytes();
         if (after > before + (SIZE_T)n * 160) { printf("FAIL: %d ended threads (%s) left %lu bytes each\n", n, round ? "suspended once" : "named", (unsigned long)((after - before) / n)); fails++; }
+        printf("%d threads: %ld bytes\n", n, (long)(after - before));
+        for (; i < all + 500; i++) {
+            if (i == all - 3500) late = private_bytes();
+            if (!ended_thread(i, round)) break;
+        }
+        after = private_bytes();
         if (after > late + 4000 * 24) { printf("FAIL: the last 4000 ended threads (%s) left %lu bytes each\n", round ? "suspended once" : "named", (unsigned long)((after - late) / 4000)); fails++; }
         const SIZE_T bare = after - heap_free();
-        if (bare > kept + (SIZE_T)n * (sizeof(void *) == 4 ? 5 : 16)) { printf("FAIL: %d ended threads (%s) left %lu bytes each beside the heap's free memory\n", n, round ? "suspended once" : "named", (unsigned long)((bare - kept) / n)); fails++; }
-        printf("%d threads: %ld bytes, the last 4000 %ld, without the heap's free memory %ld\n", n, (long)(after - before), (long)(after - late), (long)(bare - kept));
+        if (bare > kept + (SIZE_T)all * (sizeof(void *) == 4 ? 5 : 16)) { printf("FAIL: %d ended threads (%s) left %lu bytes each beside the heap's free memory\n", all, round ? "suspended once" : "named", (unsigned long)((bare - kept) / all)); fails++; }
+        printf("%d threads: %ld bytes, the last 4000 %ld, without the heap's free memory %ld\n", all, (long)(after - before), (long)(after - late), (long)(bare - kept));
     }
     CloseHandle(tl_go);
 }
