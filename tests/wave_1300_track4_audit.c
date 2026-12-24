@@ -537,11 +537,11 @@ static void test_dxdiag_and_ddraw_identity(void)
             DDDEVICEIDENTIFIER2_t id;
             memset(&id, 0, sizeof(id));
             hr = dd->lpVtbl->GetDeviceIdentifier(dd, &id, 0);
-            uint64_t want_ver = (31ULL << 48) | (0ULL << 32) | (100ULL << 16) | 0ULL;
+            uint64_t want_ver = (35ULL << 48) | (0ULL << 32) | (65535ULL << 16) | 65535ULL;
             CHECK(hr == S_OK && (uint64_t)id.liDriverVersion.QuadPart == want_ver,
                   "DDraw7 liDriverVersion=%#llx want %#llx", (unsigned long long)id.liDriverVersion.QuadPart, (unsigned long long)want_ver);
             const WCHAR *want_dx_ver = (id.dwVendorId == 0x10DE || id.dwVendorId == 0x1002 || id.dwVendorId == 0x8086)
-                ? L"31.0.100.0" : L"10.0.26100.1";
+                ? L"35.0.65535.65535" : L"10.0.26100.1";
             CHECK(wcscmp(dx_ver, want_dx_ver) == 0, "DxDiag szDriverVersion='%ls' want '%ls'", dx_ver, want_dx_ver);
             WCHAR dd_ven[32], dd_dev[32];
             swprintf(dd_ven, 32, L"0x%04X", (unsigned)id.dwVendorId);

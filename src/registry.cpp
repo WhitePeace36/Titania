@@ -46,6 +46,8 @@
 #include "iphlpapi_shared.h"
 #include "display.h"
 #include "skeleton.h"
+extern const char tt_amd_driver_version[];     /* src/amd_gpu.cpp */
+extern const char tt_amd_software_version[];   /* src/amd_gpu.cpp */
 #include "nls.h"
 #include "timezones.h"
 #include <algorithm>
@@ -2874,6 +2876,7 @@ void seed_volatile(Key *m)
         std::string guid, desc, chip, bios, svc, matching_id;
         tt_display_driver drv;
         uint64_t vram;
+        uint16_t ven;
     };
     struct devmap_vals {
         std::string scsi_drv, scsi_id, scsi_serial, video0;
@@ -2977,7 +2980,7 @@ void seed_volatile(Key *m)
                 tt_display_video_guid_str(tt_display_sysfs_hash(key.c_str()), ven, did, sven, sdev, rev),
                 "Microsoft Basic Display Adapter", "Microsoft Basic Display Adapter",
                 "Hardware Version 0.0", "BasicDisplay", std::move(match_id),
-                tt_display_driver_of(da), 2ULL << 30
+                tt_display_driver_of(da), 2ULL << 30, ven
             };
             char vn[128] = {}, dn[128] = {};
             tt_pci_names(ven, did, vn, sizeof vn, dn, sizeof dn);
@@ -3001,7 +3004,7 @@ void seed_volatile(Key *m)
                 tt_display_video_guid_str(TT_DISPLAY_FALLBACK_HASH, TT_DISPLAY_FALLBACK_VEN, TT_DISPLAY_FALLBACK_DEV, 0, 0, 0),
                 "Microsoft Basic Display Adapter", "Microsoft Basic Display Adapter",
                 "Hardware Version 0.0", "BasicDisplay", std::move(match_id),
-                tt_display_driver_of(da), 2ULL << 30
+                tt_display_driver_of(da), 2ULL << 30, da.ven
             });
         }
         r.video0 = std::string("\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\") + r.videos[0].guid + "\\0000";
@@ -3079,6 +3082,11 @@ void seed_volatile(Key *m)
         set_sz(k, u"HardwareInformation.ChipType", ve.chip);
         set_sz(k, u"HardwareInformation.BiosString", ve.bios);
         set_qword(k, u"HardwareInformation.qwMemorySize", ve.vram);
+        if (ve.ven == 0x1002) {
+            set_sz(k, u"RadeonSoftwareEdition", "Adrenalin");
+            set_sz(k, u"RadeonSoftwareVersion", tt_amd_software_version);
+            set_sz(k, u"ReleaseVersion", tt_amd_driver_version);
+        }
     };
     for (size_t i = 0; i < dv.videos.size(); i++) {
         const auto &ve = dv.videos[i];

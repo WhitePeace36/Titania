@@ -9071,6 +9071,9 @@ public:
          * user32 delivers messages in w->unicode; match that kind when subclassing so cross-kind
          * guest subclasses receive a WNDPROC handle and translate cleanly. */
         bool is_u = (tw && tw->cls && tw->cls->dual) ? tw->unicode : (iwu ? (iwu(hwndEdit) != 0) : true);
+        static bool sh32_loaded;
+        if (!__atomic_load_n(&sh32_loaded, __ATOMIC_ACQUIRE) && tt_load_library("shell32.dll", nullptr))
+            __atomic_store_n(&sh32_loaded, true, __ATOMIC_RELEASE);
         auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", is_u ? "SetWindowLongPtrW" : "SetWindowLongPtrA");
         pthread_mutex_lock(&g_ac_map_mu);
         auto it = g_ac_map.find(hwndEdit);

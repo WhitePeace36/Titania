@@ -390,6 +390,15 @@ static LRESULT WINAPI mshtml_msg_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
 TT_IMAGE_PROCS("mshtml", wndproc_mshtml_async, (void *)mshtml_msg_wndproc)
 
+static void mshtml_ensure_loaded()
+{
+    static bool mod_loaded = false;
+    if (!__atomic_load_n(&mod_loaded, __ATOMIC_ACQUIRE)) {
+        if (tt_load_library("mshtml.dll", nullptr))
+            __atomic_store_n(&mod_loaded, true, __ATOMIC_RELEASE);
+    }
+}
+
 static HWND mshtml_thread_window()
 {
     typedef BOOL (WINAPI *is_window_fn)(HWND);
@@ -412,11 +421,7 @@ static HWND mshtml_thread_window()
     find_fn const find = (find_fn)tt_cached_builtin(&find_slot_, "user32", "FindWindowW");
     if (!reg || !create) return nullptr;
 
-    static bool mod_loaded = false;
-    if (!__atomic_load_n(&mod_loaded, __ATOMIC_ACQUIRE)) {
-        if (tt_load_library("mshtml.dll", nullptr))
-            __atomic_store_n(&mod_loaded, true, __ATOMIC_RELEASE);
-    }
+    mshtml_ensure_loaded();
     WNDCLASSW_x wc = {};
     wc.proc = (void *)mshtml_msg_wndproc;
     wc.name = kCls;
@@ -453,6 +458,7 @@ HWND tt_mshtml_create_server_hwnd(HWND parent)
     reg_fn const reg = (reg_fn)tt_cached_builtin(&reg_slot_, "user32", "RegisterClassW");
     create_fn const create = (create_fn)tt_cached_builtin(&create_slot_, "user32", "CreateWindowExW");
     if (!reg || !create) return nullptr;
+    mshtml_ensure_loaded();
     WNDCLASSW_x wc = {};
     wc.proc = (void *)mshtml_msg_wndproc;
     wc.name = kSrvCls;

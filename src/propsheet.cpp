@@ -978,6 +978,9 @@ struct tmpl {
 };
 INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
 {
+    static bool cctl_loaded;
+    if (!__atomic_load_n(&cctl_loaded, __ATOMIC_ACQUIRE) && tt_load_library("comctl32.dll", nullptr))
+        __atomic_store_n(&cctl_loaded, true, __ATOMIC_RELEASE);
     if (!hdr || !tt_mem_readable(hdr, sizeof(DWORD))) return -1;
     DWORD hsz = 0;
     memcpy(&hsz, hdr, sizeof hsz);

@@ -40,7 +40,11 @@
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
 #include "util/uevent.h"
+#include "util/filetime.h"
+#include "util/host_clock.h"
 #include "com.h"
+extern const char tt_amd_driver_version[];     /* src/amd_gpu.cpp */
+extern const char tt_amd_software_version[];   /* src/amd_gpu.cpp */
 #include "user.h"
 #include "util/sized_read.h"
 #include <sys/eventfd.h>
@@ -1296,6 +1300,11 @@ void seed_builtin_nodes()
         write_sz(dp, "DriverDesc", inf.desc.empty() ? "Generic Device" : inf.desc);
         write_sz(dp, "ProviderName", dd.provider);
         write_sz(dp, "InfPath", dd.inf);
+        if (nd.kind == K_ADAPTER && nd.adapter && nd.adapter->pci && nd.adapter->ven == 0x1002) {
+            write_sz(dp, "RadeonSoftwareEdition", "Adrenalin");
+            write_sz(dp, "RadeonSoftwareVersion", tt_amd_software_version);
+            write_sz(dp, "ReleaseVersion", tt_amd_driver_version);
+        }
     }
     tt::ScopedLock l(nodes_lock);
     for (const auto &entry : pending)
@@ -2138,9 +2147,23 @@ tt_display_driver tt_display_driver_of(const tt_display_adapter &a)
         { 0x1002, "Advanced Micro Devices, Inc." }, { 0x10DE, "NVIDIA" }, { 0x8086, "Intel Corporation" } };
     const uint64_t v = TT_DISPLAY_DRIVER_VERSION;
     for (const auto &x : vendors)
-        if (a.pci && a.ven == x.ven)   /* the date: TT_DISPLAY_DRIVER_VERSION's, a WDDM 3.x driver's */
-            return { x.name, x.name, oem_inf(x.name), fmt("%u.%u.%u.%u", (unsigned)(v >> 48), (unsigned)(v >> 32) & 0xFFFF, (unsigned)(v >> 16) & 0xFFFF, (unsigned)v & 0xFFFF),
-                     "10-1-2024", "20241001000000.000000-000", 133722144000000000ULL /* 2024-10-01 */, v };
+        if (a.pci && a.ven == x.ven) {
+            /* Compute DriverDate once per process from current host UTC date so it never expires */
+            struct drv_date { std::string reg, cim; uint64_t ft; };
+            static const drv_date dt = [] {
+                int64_t sec = tt_host_clock(CLOCK_REALTIME).sec;
+                if (sec < 1767225600LL) sec = 1767225600LL; /* floor 2026-01-01 */
+                int64_t days = sec / 86400LL, y = 2026;
+                int mo = 1, dy = 1;
+                tt_civil_from_days(days, &y, &mo, &dy);
+                return drv_date{ fmt("%02d-%02d-%04lld", mo, dy, (long long)y),
+                                 fmt("%04lld%02d%02d000000.000000-000", (long long)y, mo, dy),
+                                 tt_unix_sec_to_ft100(days * 86400LL) };
+            }();
+            return { x.name, x.name, oem_inf(x.name),
+                     fmt("%u.%u.%u.%u", (unsigned)(v >> 48), (unsigned)(v >> 32) & 0xFFFF, (unsigned)(v >> 16) & 0xFFFF, (unsigned)v & 0xFFFF),
+                     dt.reg, dt.cim, dt.ft, v };
+        }
     tt_display_driver d = inbox_driver("display.inf");
     d.mfg = "(Standard display types)";
     return d;
