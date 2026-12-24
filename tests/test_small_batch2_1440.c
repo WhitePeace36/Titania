@@ -1,4 +1,4 @@
-/* Wave 1440, small batch 2: one part per bug (no argument: all of them; `part` names one).
+/* Wave 1440, small batch 2: one part per bug (no argument: all of them; part=part_orpc,...: tests/parts.h).
  *   orpc     the marshaller took tt_heap_size's -1 (a block an IMallocSpy moved) for a length and walked memory to its end
  *   sched    task times: 0 and -1 stood for "none", i386 ended in 2038, a start far away or long ago never came
  *   http     a Last-Modified date after January 2038 was refused on i386
@@ -28,6 +28,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "parts.h"
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); fflush(stdout); } } while (0)
@@ -951,8 +952,7 @@ static int resolve(void)
 
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*run)(void); } parts[] = {
-        { "orpc", part_orpc }, { "sched", part_sched }, { "http", part_http }, { "power", part_power }, { "kmt", part_kmt }, { "quartz", part_quartz }, { "gl", part_gl } };
+    static const struct part list[] = { PART(part_orpc), PART(part_sched), PART(part_http), PART(part_power), PART(part_kmt), PART(part_quartz), PART(part_gl) };
     const char *only = argc > 1 ? argv[1] : NULL;
     if (only && !strcmp(only, "short")) TerminateProcess(GetCurrentProcess(), 0);
     if (only && !strcmp(only, "query")) {   /* as a service that asks for another one's status and stays a while */
@@ -980,14 +980,7 @@ int main(int argc, char **argv)
     if (only && !strcmp(only, "orpc-server")) return orpc_server((HANDLE)(ULONG_PTR)strtoul(argv[2], NULL, 10));
     if (only && !strcmp(only, "kmt-opener")) return kmt_opener((HANDLE)(ULONG_PTR)strtoul(argv[2], NULL, 10));
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    for (size_t i = 0; i < sizeof parts / sizeof *parts; i++) {
-        if (only && strcmp(only, parts[i].name)) continue;
-        int before = fails;
-        DWORD t0 = GetTickCount();
-        parts[i].run();
-        printf("%s %s (%lu ms)\n", parts[i].name, fails == before ? "ok" : "FAILED", GetTickCount() - t0);
-        fflush(stdout);
-    }
+    parts(list, 7, &fails);
     CoUninitialize();
     if (!fails) printf("TEST_SMALL_BATCH2_1440 OK\n");
     return fails != 0;
