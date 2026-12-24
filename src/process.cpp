@@ -1312,6 +1312,7 @@ static void thread_bind_stack(tt_thread *t, uintptr_t prog_sb)
         { extern void tt_stack_guard_arm(tt_thread *t, void *lo, size_t size); tt_stack_guard_arm(t, lo, main_thread ? sz : 0); }
     }
 }
+static constexpr size_t TRAMPOLINE_STACK = 256u << 10, OWN_CODE_STACK = TT_64 ? 8u << 20 : 2u << 20;   /* the host stacks thread_trampoline runs on (the least) */
 /* bind the calling host thread to t: GS, ids, stack bounds (thread_bind_stack). All of it is there when the id is (bug: a
  * creator that read the TEB of its suspended thread at once found StackBase 0) */
 static void thread_bind(tt_thread *t, uintptr_t prog_sb)
@@ -1341,7 +1342,10 @@ static void thread_bind(tt_thread *t, uintptr_t prog_sb)
 #endif
     /* system calls the program makes itself (syscall.cpp): Syscall User Dispatch on x86-64, after the alt stack
      * (its SIGSYS handler runs there); WOW64's "call fs:[0xC0]" (WOW32Reserved) on i386 */
-    { extern void tt_syscall_thread_init(void); tt_syscall_thread_init(); }
+    {
+        extern void tt_syscall_thread_init(size_t stack);
+        tt_syscall_thread_init(!prog_sb ? 0 : tt_win_stack_of(t)->base ? TRAMPOLINE_STACK : OWN_CODE_STACK);
+    }
     { extern void tt_relay_thread_init(void); tt_relay_thread_init(); }
 #ifndef __x86_64__
     { extern void *tt_syscall_wow64_transition(void); *(void **)(t->teb + 0xC0) = tt_syscall_wow64_transition(); }
@@ -2696,9 +2700,9 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
         } else {
             *tt_win_stack_of(t) = { (uint8_t *)wbase, rsv, com };
         }
-        ss = 256u << 10;
+        ss = TRAMPOLINE_STACK;
     } else {
-        ss = TT_64 ? 8u << 20 : 2u << 20;
+        ss = OWN_CODE_STACK;
         if (stack > ss) ss = stack;
     }
 #ifndef __x86_64__
