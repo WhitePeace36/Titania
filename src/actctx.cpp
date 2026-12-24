@@ -69,7 +69,7 @@
 
 namespace {
 /* a resolved dependency: where its files are and which names it redirects */
-struct sxs_asm { std::string name, version, dir, manifest, manifest_xml; std::vector<std::string> files; };
+struct sxs_asm { std::string name, version, dir, manifest, manifest_xml; std::vector<std::string> files; int refused = 0; };   /* refused: sxs_set */
 /* registration-free COM/CLR/windowClass & assembly info: what FindActCtxSection* and QueryActCtxW hand out */
 struct sxs_class { GUID clsid, alias; tt_sxs_class info; ULONG roster = 1; bool is_clr = false; std::string dll_name; std::vector<std::string> progids; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_proxy { GUID iid, proxy; ULONG roster = 1; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
@@ -82,6 +82,7 @@ struct sxs_asm_info { std::string encoded_id, manifest_win, dir_win; ULONG file_
 struct sxs_set {
     bool resolved = false;
     bool dep_failed = false;
+    int refused = 0;   /* Windows was recorded refusing this set of assemblies, 1: a start and CreateActCtx, 2: CreateActCtx */
     unsigned generation = 0;
     std::string root_manifest_win, app_dir_win;
     std::vector<std::string> own_files;
@@ -484,7 +485,8 @@ static int open_reg_ro_nb(const char *path, struct stat *st_out)
     if (st_out) *st_out = st;
     return fd;
 }
-static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len, DWORD *why)
+/* *text: from a file that is the manifest itself, not a program or DLL */
+static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len, DWORD *why, bool *text)
 {
     tt::U8 u(path);
     char *p = tt_win_to_unix(u.c_str());
@@ -515,6 +517,7 @@ static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len, DWOR
         if (!r) *why = rwhy ? rwhy : 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */;
         return r;
     }
+    *text = true;
     char *m = st.st_size > 0 && (uint64_t)st.st_size < (64u << 20) ? (char *)malloc((size_t)st.st_size + 1) : nullptr;
     if (m) {
         size_t n = (size_t)st.st_size;
@@ -693,23 +696,17 @@ static bool is_hex_str(const std::string &s)
         if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
     return true;
 }
+static bool root_ok(const xmlNode *root)
+{
+    if (!root || strcmp((const char *)root->name, "assembly") || !asm_ns(root)) return false;
+    for (const xmlAttr *a = root->properties; a; a = a->next)
+        if (!a->ns && strcmp((const char *)a->name, "manifestVersion") && strcmp((const char *)a->name, "copyright")) return false;   /* (those with a namespace are ignored: sweep413, sweep437 unknown_attribute) */
+    return attr(root, "manifestVersion") == "1.0";
+}
 static bool validate_manifest_doc(xmlDocPtr d)
 {
     xmlNode *root = d ? xmlDocGetRootElement(d) : nullptr;
-    if (!root || strcmp((const char *)root->name, "assembly") || !asm_ns(root)) return false;
-    bool has_ver = false;
-    for (xmlAttr *a = root->properties; a; a = a->next) {
-        if (!strcmp((const char *)a->name, "manifestVersion")) {
-            xmlChar *v = xmlNodeListGetString(d, a->children, 1);
-            bool ok = v && !strcmp((const char *)v, "1.0");
-            if (v) xmlFree(v);
-            if (!ok) return false;
-            has_ver = true;
-        } else if (strcmp((const char *)a->name, "copyright") && !a->ns) {
-            return false;   /* (those with a namespace are ignored: sweep413, sweep437 unknown_attribute) */
-        }
-    }
-    if (!has_ver) return false;
+    if (!root_ok(root)) return false;
     int exec_level_cnt = 0;
     for (xmlNode *ch = root->children; ch; ch = ch->next) {
         if (ch->type != XML_ELEMENT_NODE) continue;
@@ -765,6 +762,91 @@ static bool validate_manifest_doc(xmlDocPtr d)
         }
     }
     return true;
+}
+/* What else Windows 11 was recorded refusing in the text of a manifest file, for CreateActCtx and for a start (win-26100-q1440 RUN28 part JN, table 2;
+ * sweep413, 437, 438). The names that each place takes, for elements of the assembly namespaces and attributes without one; names nobody
+ * asked about, or only as an empty element, are among them (clrClass, version of a file, culture): not refused. */
+struct manifest_place { const char *name, *attrs, *children; };
+static const manifest_place manifest_places[] = {
+    { "assembly", "manifestVersion copyright", "assemblyIdentity dependency description application trustInfo compatibility deployment entryPoint publisherIdentity registryKeys "
+      "memberships configuration localization migration feature file comInterfaceExternalProxyStub noInheritable noInherit clrClass clrSurrogate" },
+    { "assemblyIdentity", "name version type processorArchitecture publicKeyToken language culture", "" },   /* a dependency's: buildType and versionScope too */
+    { "file", "name hash hashalg loadFrom size group optional writeableType version",
+      "windowClass hash signatureInfo systemProtection comClass typelib comInterfaceProxyStub comInterfaceExternalProxyStub clrClass clrSurrogate activatableClass progid" },
+    { "dependency", "optional discoverable resourceType", "dependentAssembly dependentOS" },
+    { "dependentAssembly", "dependencyType allowDelayedBinding codebase size group", "assemblyIdentity bindingRedirect publisherPolicy probing codeBase hash" },
+    { "description", "publisher product supportUrl iconFile", "" },
+    { "trustInfo", "", "security" },
+    { "security", "", "requestedPrivileges applicationRequestMinimum" },
+    { "requestedPrivileges", "", "requestedExecutionLevel" },
+    { "requestedExecutionLevel", "level uiAccess", "" },
+    { "application", "", "windowsSettings" },
+};
+static bool in_list(const char *list, const xmlChar *name)
+{
+    const size_t n = strlen((const char *)name);
+    for (const char *p = list; (p = strstr(p, (const char *)name)); p += n)
+        if ((p == list || p[-1] == ' ') && (!p[n] || p[n] == ' ')) return n != 0;
+    return false;
+}
+static bool refused_settings(const xmlNode *ws)
+{
+    int dpi_aware = 0;
+    for (const xmlAttr *a = ws->properties; a; a = a->next) if (!a->ns) return true;
+    for (const xmlNode *c = ws->children; c; c = c->next) {
+        if (c->type != XML_ELEMENT_NODE) continue;
+        if (asm_ns(c)) return true;
+        if (ns_is(c, "http://schemas.microsoft.com/SMI/2005/WindowsSettings")) {
+            if (!in_list("autoElevate disableTheming dpiAware", c->name) || (!strcmp((const char *)c->name, "dpiAware") && ++dpi_aware > 1)) return true;
+        } else if (ns_is(c, "http://schemas.microsoft.com/SMI/2016/WindowsSettings") && !in_list("dpiAwareness longPathAware", c->name)) return true;
+    }
+    return false;
+}
+static bool refused_identity(const xmlNode *n, bool dependency)
+{
+    const std::string name = attr(n, "name"), version = attr(n, "version");
+    uint64_t v;
+    if (dependency && !attr(n, "publicKeyToken").empty()) return false;   /* (only recorded without one) */
+    return name.empty() || !parse_version(version.c_str(), &v) || (!dependency && (attr(n, "processorArchitecture") == "neutral" || attr(n, "language") == "*"));
+}
+static bool refused_element(const xmlNode *n)
+{
+    const char *nm = (const char *)n->name;
+    if (!strcmp(nm, "windowsSettings")) return refused_settings(n);
+    const manifest_place *at = nullptr;
+    for (const manifest_place &p : manifest_places) if (!strcmp(p.name, nm)) at = &p;
+    if (!at) return false;
+    const bool identity = !strcmp(nm, "assemblyIdentity"), dependency = identity && !strcmp((const char *)n->parent->name, "dependentAssembly");
+    for (const xmlAttr *a = n->properties; a; a = a->next)
+        if ((a->ns ? identity : !in_list(at->attrs, a->name) && !(dependency && in_list("buildType versionScope", a->name)))) return true;
+    if (identity && refused_identity(n, dependency)) return true;
+    for (const xmlNode *c = n->children; c; c = c->next)
+        if (c->type == XML_ELEMENT_NODE && asm_ns(c) && (!in_list(at->children, c->name) || refused_element(c))) return true;
+    return false;
+}
+static bool refused_text(const xmlDoc *d)
+{
+    const xmlNode *root = xmlDocGetRootElement(d);
+    if (!root_ok(root) || refused_element(root)) return true;
+    int identities = 0, trust = 0;
+    std::unordered_set<std::string> files;
+    for (const xmlNode *n = root->children; n; n = n->next) {
+        if (n->type != XML_ELEMENT_NODE || !asm_ns(n)) continue;
+        const char *nm = (const char *)n->name;
+        if (!strcmp(nm, "assemblyIdentity") && ++identities > 1) return true;
+        if (!strcmp(nm, "file")) {
+            const std::string f = attr(n, "name");
+            if (f.empty() || !files.insert(f).second) return true;
+        }
+        if (strcmp(nm, "trustInfo")) continue;
+        if (++trust > 1) return true;
+        const xmlNode *rp = child_el(child_el(n, "security"), "requestedPrivileges"), *rel = child_el(rp, "requestedExecutionLevel");
+        if (!rel) continue;
+        const std::string level = lower(attr(rel, "level")), ui = lower(attr(rel, "uiAccess"));
+        if (child_el(rp, "requestedExecutionLevel", rel) || (!ui.empty() && ui != "true" && ui != "false") ||
+            (level.find("asinvoker") == level.npos && level.find("highestavailable") == level.npos && level.find("requireadministrator") == level.npos)) return true;
+    }
+    return false;
 }
 /* Parse XML as-is (UTF-16 too), else after trimming leading/trailing NULs and ASCII whitespace that resource tools leave. */
 static xmlDocPtr parse_xml_trimmed(const char *xml, size_t len, size_t *out_a = nullptr, size_t *out_len = nullptr)
@@ -822,7 +904,7 @@ static std::vector<sxs_identity> manifest_deps(const char *xml, size_t len, std:
     return deps;
 }
 /* an assembly manifest's file names (lowercase); false when invalid or its identity is another assembly's */
-static bool manifest_files_xml(std::string &xml, const sxs_identity &want, bool check_version, std::vector<std::string> &files, std::string *lang = nullptr)
+static bool manifest_files_xml(std::string &xml, const sxs_identity &want, bool check_version, std::vector<std::string> &files, sxs_identity *there = nullptr)
 {
     size_t a = 0, nlen = xml.size();
     xmlDocPtr d = parse_xml_trimmed(xml.data(), xml.size(), &a, &nlen);
@@ -832,7 +914,7 @@ static bool manifest_files_xml(std::string &xml, const sxs_identity &want, bool 
         const xmlNode *root = xmlDocGetRootElement(d);
         const xmlNode *ai = child_el(root, "assemblyIdentity");
         sxs_identity id = ai ? identity_of(ai) : sxs_identity();
-        if (lang) *lang = id.lang;
+        if (there) *there = id;
         ok = ai && !strcasecmp(id.name.c_str(), want.name.c_str()) &&
              (!check_version || want.version.empty() || id.version == want.version);
         for (const xmlNode *f = ok ? child_el(root, "file") : nullptr; f; f = child_el(root, "file", f)) {
@@ -1121,35 +1203,45 @@ static bool resolve_dep(sxs_identity id, const std::string &app_dir, sxs_asm &ou
     std::string sub_dir = child_ci(base_dir, id.name);
     out.files.clear();
     out.manifest_xml.clear();
+    out.refused = 0;
     for (int pi = 0; pi < 6; pi++) {
         const std::string &dir = pi < 3 ? base_dir : sub_dir;
         const bool dll = pi % 3 != 1, first = pi % 3 == 0;
         const std::string path = dir.empty() ? "" : child_ci(dir, id.name + (dll ? ".dll" : ".manifest"));
         if (path.empty()) continue;
-        std::string xml, lang;
+        std::string xml;
+        sxs_identity there;
         WORD res = 0;
         if (dll ? !dll_manifest_smallest_id(path, xml, &res) || (first && res != 1) : !read_file(path, xml)) continue;
         out.files.clear();
-        if (!manifest_files_xml(xml, id, true, out.files, &lang)) {
+        if (!manifest_files_xml(xml, id, true, out.files, &there)) {
+            if (!there.name.empty() && !strcasecmp(there.name.c_str(), id.name.c_str())) out.refused |= first ? 2 : 1;   /* another version (sweep442 lang; sweep413, sweep442 nested) */
+            else if (!there.name.empty() && !first) out.refused |= 2;   /* another assembly (sweep415 nested) */
             if (first) continue;
             return false;
         }
-        /* a DLL of a certain language (x-ww: every language) nobody asked for: the .manifest beside it as before */
-        if (first && (id.lang.empty() || id.lang == "*") && !lang.empty() && lang != "*" && lang != "neutral" && lang != "x-ww") continue;
+        /* one of a certain language (x-ww: every language) nobody asked for: CreateActCtx refuses it in the plain folder (sweep422 order, sweep442
+         * lang). Whoever does not ask it: the .manifest beside such a DLL as before */
+        const bool a_language = !there.lang.empty() && there.lang != "*" && there.lang != "neutral" && there.lang != "x-ww", none_asked = id.lang.empty() || id.lang == "*";
+        if (a_language && pi < 3 && (none_asked || (first && id.lang == "neutral"))) out.refused |= 2;
+        if (first && none_asked && a_language) continue;
         out.name = id.name; out.version = id.version; out.dir = dir;
         out.manifest = path; out.manifest_xml = std::move(xml);
         return true;
     }
     return false;
 }
-/* CreateProcess (spawn.cpp): Windows does not start a program with an empty <program>.manifest beside it, unless one is inside it. What else
- * it refuses there waits for the names of real manifests (branch w1440-parked-actctx-refusals). */
-extern "C" DWORD tt_manifest_start_error(const char *exe)
+static bool lies_in(const std::string &dir, const std::string &name)
 {
-    const std::string program = exe, path = external_manifest(program);
-    std::string xml;
-    struct stat st;
-    return !path.empty() && !stat(path.c_str(), &st) && S_ISREG(st.st_mode) && !st.st_size && !dll_manifest_smallest_id(program, xml) ? 1006 /* ERROR_FILE_INVALID */ : 0;
+    return !child_ci(dir, name).empty() || !child_ci(dir, name + ".manifest").empty() || !child_ci(dir, name + ".dll").empty();
+}
+/* <program>.config beside a program, or beside a <program>.manifest: it may name other folders for assemblies (ACW-4) */
+static bool has_config(std::string path)
+{
+    const size_t n = path.size();
+    if (n > 9 && !strcasecmp(path.c_str() + n - 9, ".manifest")) path.resize(n - 9);
+    const size_t slash = path.rfind('/');
+    return !child_ci(slash == std::string::npos ? "." : path.substr(0, slash), path.substr(slash + 1) + ".config").empty();
 }
 /* ---- registration-free COM ---- */
 static bool guid_of(const std::string &s, GUID *g)
@@ -1939,6 +2031,7 @@ static void resolve_set(sxs_set &set, const char *xml, size_t len, const std::st
         const sxs_identity dep = deps[i];
         sxs_asm a;
         if (i >= direct && !strcasecmp(dep.name.c_str(), own.c_str())) continue;
+        const bool counts = !dep.optional && dep.token.empty();   /* one with a token may be Windows' own, or come with an install when its DLL is loaded */
         if (resolve_dep(dep, app_dir, a)) {
             bool there = false;   /* A needs B, B needs A: each once */
             for (const sxs_asm &o : set.asms) there |= o.manifest == a.manifest;
@@ -1952,12 +2045,17 @@ static void resolve_set(sxs_set &set, const char *xml, size_t len, const std::st
             std::string text = a.manifest_xml;
             if (!text.empty() || read_file(a.manifest, text)) {
                 manifest_com(set, text.data(), text.size(), a.dir, false, roster, dep_win_m, dep_win_d);
-                if (!there) for (sxs_identity &n : manifest_deps(text.data(), text.size())) deps.push_back(std::move(n));
+                if (!there) for (sxs_identity &n : manifest_deps(text.data(), text.size())) {
+                    n.optional |= dep.optional;
+                    deps.push_back(std::move(n));
+                }
             } else
                 manifest_com(set, nullptr, 0, a.dir, false, roster, dep_win_m, dep_win_d);
+            if (counts) set.refused |= a.refused;
             set.asms.push_back(a);
         } else {
-            if (!dep.optional && i < direct) set.dep_failed = true;   /* (a lower level is left out: w1440-parked-actctx-refusals) */
+            if (!dep.optional && i < direct) set.dep_failed = true;
+            if (counts) set.refused |= lies_in(app_dir, dep.name) ? a.refused : 1;   /* (also what an assembly needs itself is looked for beside the root and nowhere else: sweep442 nested) */
             TT_TRACE("sxs: %s %s (%s) is not installed\n", dep.name.c_str(), dep.version.c_str(), dep.arch.c_str());
         }
     }
@@ -1988,6 +2086,31 @@ static std::string dir_of(const char *unix_path)
     std::string p = unix_path ? unix_path : "";
     size_t sl = p.rfind('/');
     return sl == std::string::npos ? "" : p.substr(0, sl);
+}
+/* CreateProcess (spawn.cpp): why Windows does not start a program with this <program>.manifest beside it; 0: it does. The text of one inside
+ * the program, which comes first, is not looked at. */
+extern "C" DWORD tt_manifest_start_error(const char *exe)
+{
+    const std::string program = exe, path = external_manifest(program);
+    std::string xml;
+    struct stat st;
+    if (path.empty() || stat(path.c_str(), &st) || !S_ISREG(st.st_mode) || dll_manifest_smallest_id(program, xml)) return 0;
+    if (!st.st_size) return 1006 /* ERROR_FILE_INVALID */;
+    if (!read_file(path, xml)) return 0;
+    size_t at = 0, len = 0;
+    xmlDocPtr d = parse_xml_trimmed(xml.data(), xml.size(), &at, &len);
+    if (!d) {   /* recorded: no end tag, or something behind the end */
+        const xmlError *e = xmlGetLastError();
+        return e && (e->code == XML_ERR_TAG_NOT_FINISHED || e->code == XML_ERR_DOCUMENT_END) ? 14001 /* ERROR_SXS_CANT_GEN_ACTCTX */ : 0;
+    }
+    bool refused = refused_text(d);
+    xmlFreeDoc(d);
+    if (!refused && !has_config(program)) {
+        sxs_set set;
+        resolve_set(set, xml.data() + at, len, dir_of(path.c_str()));   /* (external_manifest: always with a folder) */
+        refused = set.refused & 1;
+    }
+    return refused ? 14001 : 0;
 }
 /* the sets of the program (its manifest: resource 1, else <exe>.manifest) and of DLLs with a manifest
  * of their own (resource 2); under sxs_lock */
@@ -2344,15 +2467,16 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     if (!c || !(c->source = copy(path))) return fail(ERROR_NOT_ENOUGH_MEMORY);
     if (asm_dir && asm_dir[0] && !(c->asm_dir = copy(full_path(asm_dir)))) return fail(ERROR_NOT_ENOUGH_MEMORY);
     DWORD why = 0;
+    bool text = false;
     if (from_module) c->manifest = module_manifest(mod, resname ? resname : (LPCWSTR)(uintptr_t)1, &c->manifest_len, &why);
-    else c->manifest = file_manifest(c->source, resname, &c->manifest_len, &why);
+    else c->manifest = file_manifest(c->source, resname, &c->manifest_len, &why, &text);
     if (!c->manifest) {
         if (!resname && why == 1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */) why = 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */;
         return fail(why ? why : (from_module ? 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */ : 14001 /* ERROR_SXS_CANT_GEN_ACTCTX */));
     }
     {   /* malformed or schema-invalid manifest: no context */
         xmlDocPtr d = parse_manifest(c->manifest, &c->manifest_len);
-        const bool ok = d && validate_manifest_doc(d);
+        const bool ok = d && validate_manifest_doc(d) && !(text && refused_text(d));
         const xmlNode *first = ok ? xmlDocGetRootElement(d)->children : nullptr;
         while (first && first->type != XML_ELEMENT_NODE) first = first->next;
         c->no_inherit = first && asm_ns(first) && !strcmp((const char *)first->name, "noInherit");   /* (documented: it is the first one) */
@@ -2361,6 +2485,12 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     }
     ctx_sxs_make(c);   /* now, while the manifests it needs are still on the disk (Windows reads them in CreateActCtx) */
     if (c->sxs->dep_failed) return fail(14001 /* ERROR_SXS_CANT_GEN_ACTCTX */);
+    if (text && c->sxs->refused) {
+        char *u = tt_win_to_unix(tt::U8(c->source).c_str());
+        const bool config = u && has_config(u);
+        free(u);
+        if (!config) return fail(14001 /* ERROR_SXS_CANT_GEN_ACTCTX */);
+    }
     if (set_proc_default) {   /* (its handle is never given to the program) */
         ctx_publish(c, 0);
         {   /* under sxs_lock: its readers see the old or the new one */

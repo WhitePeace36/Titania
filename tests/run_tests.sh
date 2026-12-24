@@ -5312,7 +5312,9 @@ run "test_remote_start_1440 keep (DBG-9: thread calls one after the other and fr
 # manifests and side-by-side assemblies (tests/test_actctx_1440.c)
 run "test_actctx_1440 make (BRK-5: which manifests CreateActCtx takes, raw rows of Windows 11)" "ACTCTX make OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_actctx_1440.exe make
 run "test_actctx_1440 start0 (BRK-5: which <program>.exe.manifest a program starts with)" "ACTCTX start0 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_actctx_1440.exe start0
-run "test_actctx_1440 start1 (BRK-5: the other half of start0)" "ACTCTX start1 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_actctx_1440.exe start1
+run "test_actctx_1440 start1 (BRK-5: a second quarter)" "ACTCTX start1 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_actctx_1440.exe start1
+run "test_actctx_1440 start2 (BRK-5: another quarter)" "ACTCTX start2 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_actctx_1440.exe start2
+run "test_actctx_1440 start3 (BRK-5: another quarter)" "ACTCTX start3 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_actctx_1440.exe start3
 run "test_actctx_1440 nested (ACX-1: an assembly that needs another assembly)" "ACTCTX nested OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_actctx_1440.exe nested
 run "test_actctx_1440 files (ACX-6: a DLL of the active context, beside its manifest)" "ACTCTX files OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_actctx_1440.exe files
 run "test_actctx_1440 order (ACX-8: .dll before .manifest, languages of a private assembly)" "ACTCTX order OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_actctx_1440.exe order
