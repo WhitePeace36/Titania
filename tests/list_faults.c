@@ -1,7 +1,7 @@
 /* LD_PRELOAD for test_lists_1440.exe: folders and attribute lists that cannot be read to their end, as on a network or FUSE file system.
  * A folder with a file "tt_breaks": reading it fails with EIO at that file. "tt_first" in its path: at the first name. "tt_emfile" and
  * "tt_eacces" in its path: it cannot be opened for a listing. "tt_grows" in the path of a file: its list of attributes has grown each time between the
- * question for its size and the one for its names. */
+ * question for its size and the one for its names; "tt_endless": each time. "tt_eintr" in the path of a folder: a signal at every second name. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
@@ -30,7 +30,8 @@ DIR *opendir(const char *path)
 #define BREAKS(type, name) \
 struct type *name(DIR *d) \
 { \
-    NEXT(name); char p[4096]; \
+    NEXT(name); char p[4096]; static int calls; \
+    if (strstr(path_of(dirfd(d), p, sizeof p), "tt_eintr") && calls++ & 1) { errno = EINTR; return NULL; } \
     struct type *e = next(d); \
     if (!e || (strcmp(e->d_name, "tt_breaks") && !strstr(path_of(dirfd(d), p, sizeof p), "tt_first"))) return e; \
     errno = EIO; \
@@ -42,7 +43,7 @@ BREAKS(dirent64, readdir64)
 static int grown(const char *path, size_t size)
 {
     static int calls;
-    if (!size || !strstr(path, "tt_grows") || calls++ & 1) return 0;
+    if (!size || (!strstr(path, "tt_endless") && (!strstr(path, "tt_grows") || calls++ & 1))) return 0;
     errno = ERANGE;
     return 1;
 }

@@ -10422,3 +10422,4 @@ tests/lists.sh                        ^test_lists_1440\b
 tests/list_faults.c                   ^test_lists_1440\b
 src/cli_text_exe.cpp                  ^test_lists_1440\b
 src/util/find_end.h                   ^test_lists_1440\b
+src/util/readdir.h                    ^test_lists_1440\b
