@@ -333,12 +333,14 @@ static void test_pipe(void)
     /* the other children do their work before the second that is measured */
     CHECK(WaitForSingleObject(dying, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(dying, &c) && c == 0, "reads that TerminateThread ends: %lu", c);
     CHECK(WaitForSingleObject(suspended, 5000) == WAIT_OBJECT_0, "the reads of one byte do not wait");
-    for (int i = 0; id && i < PIPES; i++) for (int k = 0; k < 200 && count_of(pids[1], id[i]) < 20; k++) Sleep(10);
+    for (int i = 0; id && i < PIPES; i++) for (int k = 0; k < 200 && count_of(pids[1], id[i]) < 1; k++) Sleep(10);
     settle(pids, 2);
     int nb;
     for (int i = 0; id && i < PIPES; i++) {
         ULONGLONG n = count_of(pids[1], id[i]);
-        CHECK(n >= 20 && n <= 60, "read %d (thread %lu) woke up %llu times until it settled", i, id[i], n);
+        /* Windows 11 26100: 2 to 4 switches from the thread's creation until it waits, then none (run 25, sweep403, x64 and x86:
+         * q1440.six.byte_pipes.0 and .1, q1440.read.byte_pipe.0 to .2, q1440.read.message_pipe.0 to .2) */
+        CHECK(n >= 1 && n <= 5, "read %d (thread %lu) woke up %llu times until it settled", i, id[i], n);
     }
     c = descriptors(pids[1], "inotify wd:");
     CHECK(c <= 1, "%lu inotify instances for the %d reads of a process", c, PIPES);

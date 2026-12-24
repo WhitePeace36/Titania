@@ -10,6 +10,9 @@
  *  wake     PCP-5: an overlapped request above the quota to a reader that waits (bug: 5 ms each); a read that waits does not look around.
  *  peek     PCN-21: PeekNamedPipe gives all of a long message (bug: 65536 bytes).
  *  killed   PCP-12: what a killed writer still had to write goes with the pipe (bug: it stayed in memory until logout).
+ *  old      PBR-1, PBR-2: the other end is a program that an older Titania runs (tests/pipe_old_peer.py plays it on the raw socket and the
+ *           page of the pipe): it is woken, and long messages fail on both sides instead of giving foreign bytes.
+ *  full     PBR-3, PBR-5: no descriptor is free (prlimit --nofile): a long message stays for the next read, a rest wakes the other read.
  */
 #include <windows.h>
 #include <stdio.h>
@@ -435,6 +438,115 @@ static void test_killed(const char *dir)
     }
 }
 
+/* ---- old: tests/pipe_old_peer.py plays the other end */
+static void test_old(const char *dir)
+{
+    DWORD n = 99, avail; int bad; char ready[MAX_PATH];
+    /* a read of an older Titania sleeps: it hears of data beside the socket only through the file of the pipe */
+    HANDLE s = server("old_wake", FILE_FLAG_OVERLAPPED, TRUE, 4096, FALSE); OVERLAPPED o = { 0 };
+    o.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!ConnectNamedPipe(s, &o) && GetLastError() == ERROR_IO_PENDING) CHECK(GetOverlappedResultEx(s, &o, &n, 5000, FALSE), "the old client: %lu", GetLastError());
+    CHECK(!WriteFile(s, big, 8000, NULL, &o) && GetLastError() == ERROR_IO_PENDING, "8000 bytes: %lu", GetLastError());
+    CHECK(!GetOverlappedResultEx(s, &o, &n, 5000, FALSE) && GetLastError() != WAIT_TIMEOUT, "the client has gone: %lu", GetLastError());
+    CloseHandle(s);
+    /* it cannot read our long messages */
+    s = server("old_read", 0, TRUE, 4096, FALSE); connected(s);
+    CHECK(!WriteFile(s, big, MUCH, &n, NULL) && GetLastError() == ERROR_NO_SYSTEM_RESOURCES && !n, "a long message to an old client: %lu, %lu bytes", GetLastError(), n);
+    n = 99;
+    CHECK(!TransactNamedPipe(s, big, MUCH, in, 100, &n, NULL) && GetLastError() == ERROR_NO_SYSTEM_RESOURCES && !n, "TransactNamedPipe: %lu, %lu bytes", GetLastError(), n);
+    CHECK(WriteFile(s, "bbbbb", 5, &n, NULL) && n == 5, "a short message to an old client: %lu", GetLastError());
+    CHECK(message(s, 100, 'x', &bad) == -1 && GetLastError() == ERROR_BROKEN_PIPE, "its end: %lu", GetLastError());
+    CloseHandle(s);
+    /* nor we its */
+    s = server("old_write", 0, TRUE, 4096, FALSE);
+    for (int peek = 0; peek < 2; peek++) {
+        connected(s);
+        if (peek) {
+            BOOL ok = FALSE;
+            for (int i = 0; i < 2000 && (ok = PeekNamedPipe(s, in, 200, &n, &avail, NULL)) && !avail; i++) Sleep(1);
+            CHECK(!ok && GetLastError() == ERROR_BROKEN_PIPE, "PeekNamedPipe of a long message of an old client: %d, %lu, %lu bytes", ok, GetLastError(), n);
+        }
+        for (int i = 0; i < 2; i++) {
+            n = 99;
+            CHECK(!ReadFile(s, in, 200, &n, NULL) && GetLastError() == ERROR_BROKEN_PIPE && !n, "read %d of a long message of an old client: %lu, %lu bytes", i, GetLastError(), n);
+        }
+        DisconnectNamedPipe(s);
+    }
+    CloseHandle(s);
+    /* the server is an old one (the peer takes our mark from the page) */
+    s = server("old_server", 0, TRUE, 4096, FALSE);
+    snprintf(ready, sizeof ready, "%s\\ready", dir);
+    for (int i = 0; i < 5000 && GetFileAttributesA(ready) == INVALID_FILE_ATTRIBUTES; i++) Sleep(1);
+    HANDLE p = run("child_old", NULL); connected(s);
+    expect(s, "from a client of an old server", 5, 'b');
+    ended(p, "child_old"); CloseHandle(s);
+}
+static int child_old(void)
+{
+    HANDLE h = client("old_server", 0, TRUE, FALSE); DWORD n = 99;
+    CHECK(!WriteFile(h, big, MUCH, &n, NULL) && GetLastError() == ERROR_NO_SYSTEM_RESOURCES && !n, "a long message to an old server: %lu, %lu bytes", GetLastError(), n);
+    CHECK(WriteFile(h, "bbbbb", 5, &n, NULL), "a short message to an old server: %lu", GetLastError());
+    return fails;
+}
+
+/* ---- full */
+enum { ROUNDS = 100 };
+struct one { HANDLE s, go, done, thread; int got; };
+static DWORD WINAPI one_byte(void *p)   /* one each round */
+{
+    struct one *o = p; BYTE b; DWORD n;
+    for (int i = 0; i < ROUNDS; i++) {
+        WaitForSingleObject(o->go, INFINITE);
+        b = 0;
+        o->got += (ReadFile(o->s, &b, 1, &n, NULL) || GetLastError() == ERROR_MORE_DATA) && n == 1 && b == 'b';
+        SetEvent(o->done);
+    }
+    return 0;
+}
+static int child_full(void)
+{
+    HANDLE h = client("full", 0, TRUE, FALSE); DWORD n;
+    memset(big, 'A', MUCH);
+    HANDLE full = event("full");
+    for (int i = 0; i < ROUNDS; i++) CHECK(!WaitForSingleObject(full, 5000) && WriteFile(h, "bb", 2, &n, NULL), "message %d: %lu", i, GetLastError());
+    CHECK(!WaitForSingleObject(full, 5000) && WriteFile(h, big, MUCH, &n, NULL) && n == MUCH, "WriteFile: %lu", GetLastError());
+    tell("written"); await("read");
+    return fails;
+}
+static void test_full(void)
+{
+    static HANDLE f[4096]; char self[MAX_PATH]; int k = 0; DWORD n, avail = 0, e; struct one r[2]; BOOL both = TRUE;
+    HANDLE s = server("full", 0, TRUE, 4 * MUCH, FALSE), p = run("child_full", NULL), full = event("full"), written = event("written");
+    connected(s); GetModuleFileNameA(NULL, self, sizeof self);
+    for (int i = 0; i < 2; i++) {
+        r[i] = (struct one){ s, CreateEventA(NULL, FALSE, FALSE, NULL), CreateEventA(NULL, FALSE, FALSE, NULL), NULL, 0 };
+        r[i].thread = CreateThread(NULL, 0, one_byte, &r[i], 0, NULL);
+    }
+    while (k < 4096 && (f[k] = CreateFileA(self, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL)) != INVALID_HANDLE_VALUE) k++;
+    e = GetLastError();
+    CHECK(k > 0 && k < 4096 && e == ERROR_TOO_MANY_OPEN_FILES, "no descriptor is free: %d files, %lu (prlimit --nofile is missing?)", k, e);
+    /* (the read that is woken when the other has already taken the message, and left a rest, must hear of the rest) */
+    for (int i = 0; both && i < ROUNDS; i++) {
+        HANDLE d[2] = { r[0].done, r[1].done };
+        SetEvent(r[0].go); SetEvent(r[1].go); Sleep(1); SetEvent(full);
+        both = WaitForMultipleObjects(2, d, TRUE, SOON) == WAIT_OBJECT_0;
+        CHECK(both, "two reads of one byte, message %d of two: one waits on", i);
+    }
+    CHECK(r[0].got == ROUNDS && r[1].got == ROUNDS, "bytes: %d, %d", r[0].got, r[1].got);
+    SetEvent(full);
+    CHECK(!WaitForSingleObject(written, SOON), "the long message");
+    for (int i = 0; i < 2; i++) {
+        n = 99;
+        CHECK(!ReadFile(s, in, MUCH, &n, NULL) && GetLastError() == ERROR_NO_SYSTEM_RESOURCES && !n, "ReadFile %d without a descriptor: %lu, %lu bytes", i, GetLastError(), n);
+        n = 99;
+        CHECK(!PeekNamedPipe(s, in, MUCH, &n, NULL, NULL) && GetLastError() == ERROR_NO_SYSTEM_RESOURCES, "PeekNamedPipe without a descriptor: %lu, %lu bytes", GetLastError(), n);
+    }
+    CHECK(PeekNamedPipe(s, NULL, 0, NULL, &avail, NULL) && avail == MUCH, "it is still there: %lu, %lu bytes", GetLastError(), avail);
+    while (k) CloseHandle(f[--k]);
+    expect(s, "after the files are closed", MUCH, 'A');
+    tell("read"); ended(p, "full"); CloseHandle(s);
+}
+
 static DWORD WINAPI too_long(void *p) { (void)p; Sleep(20000); printf("FAIL: hangs\nPIPE WHOLE FAIL (%d)\n", fails + 1); TerminateProcess(GetCurrentProcess(), 1); return 0; }
 int main(int argc, char **argv)
 {
@@ -450,6 +562,10 @@ int main(int argc, char **argv)
     else if (!strcmp(what, "wake")) test_wake();
     else if (!strcmp(what, "peek")) test_peek();
     else if (!strcmp(what, "killed")) test_killed(argv[2]);
+    else if (!strcmp(what, "old")) test_old(argv[2]);
+    else if (!strcmp(what, "full")) test_full();
+    else if (!strcmp(what, "child_old")) child_old();
+    else if (!strcmp(what, "child_full")) child_full();
     else if (!strcmp(what, "child_mixed")) child_mixed();
     else if (!strcmp(what, "child_short")) child_short();
     else if (!strcmp(what, "child_cancel")) child_cancel();
