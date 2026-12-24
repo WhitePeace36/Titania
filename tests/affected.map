@@ -11250,6 +11250,7 @@ src/xwindow.cpp                 ^test_window_geom_1440\b
 src/hbroker.cpp                 ^test_window_geom_1440\b
 tests/test_window_geom_1440.c   ^test_window_geom_1440\b
 src/user32_geom.cpp             ^test_dinput_replug_1440 force\b
-src/kernel32_vm.cpp             ^test_vm_edges_1440 kuser\b
+src/kernel32_vm.cpp             ^test_vm_edges_1440 (kuser|open|valid)\b
+src/kernel32_ext.cpp            ^test_vm_edges_1440 valid\b
 src/ntdll.cpp                   ^test_vm_edges_1440 kuser\b
-tests/test_vm_edges_1440.c      ^test_vm_edges_1440 kuser\b
+tests/test_vm_edges_1440.c      ^test_vm_edges_1440 (kuser|open|valid)\b

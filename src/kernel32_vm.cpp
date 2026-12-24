@@ -981,6 +981,11 @@ static int vm_host_noacc;   /* atomic: whether hnoacc has ever been used */
  * PROT_NONE until first touch (tt_vm_fault / tt_vm_ws_materialize restores real prot) so QueryWorkingSetEx reports Valid=0. */
 static host_noacc ws_evict[256]; static int nws_evict;
 static int vm_ws_evicted;   /* atomic: count of active ws_evict ranges */
+/* What is touched must be known only to a program that asks (tt_vm_page_ws_evicted). Until it does, and after WS_EXACT faults, a fault opens
+ * the whole 64 KiB unit: one signal instead of one for each page.
+ * shortcut: the first question may then find untouched pages of a unit in use valid that Windows has out; count for ever if a program minds */
+static bool vm_ws_asked;   /* atomic */
+static constexpr unsigned WS_EXACT = 64;
 static int win_to_prot_cow(DWORD p, bool cow_ro);
 static void ws_evict_restore_range_locked(uintptr_t a, uintptr_t e)
 {
@@ -1080,12 +1085,41 @@ static bool ws_evict_add_locked(uintptr_t a, uintptr_t e)
 }
 bool tt_vm_page_ws_evicted(const void *va)
 {
+    __atomic_store_n(&vm_ws_asked, true, __ATOMIC_RELAXED);
     if (!__atomic_load_n(&vm_ws_evicted, __ATOMIC_ACQUIRE)) return false;
     uintptr_t p = (uintptr_t)va & ~(uintptr_t)0xFFF;
     bool ev = false;
     auto look = [&] { ev = ws_evict_find(p) >= 0; return true; };
     if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
     return ev;
+}
+/* (mem_lock) gives all of [lo, hi) that is out of the working set the access the table has for it */
+static bool ws_open_locked(uintptr_t lo, uintptr_t hi)
+{
+    bool any = false;
+    for (;;) {
+        uintptr_t s = 0, t = 0;
+        int n = rget(nws_evict);
+        for (int k = 0; k < n; k++) {
+            uintptr_t glo = rget(ws_evict[k].lo), ghi = rget(ws_evict[k].hi);
+            if (ghi <= lo || glo >= hi) continue;
+            s = glo > lo ? glo : lo;
+            t = ghi < hi ? ghi : hi;
+            break;
+        }
+        if (s >= t) return any;
+        ws_evict_remove_locked(s, t);
+        ws_evict_restore_range_locked(s, t);
+        any = true;
+    }
+}
+/* up to 64 KiB of private memory: pages that were never touched are out of the working set by themselves (mincore, as K32QueryWorkingSetEx asks) */
+static __attribute__((noinline)) bool any_resident(void *a, size_t len)
+{
+    unsigned char in[16] = {};
+    if (mincore(a, len, in)) return true;
+    for (unsigned char c : in) if (c & 1) return true;
+    return false;
 }
 static bool rview_materialize(uintptr_t lo, uintptr_t hi);
 /* The pages of [addr, addr+len) that the program may use and that only a fault would give to the host: a system call into
@@ -1102,21 +1136,7 @@ bool tt_vm_ws_materialize(const void *addr, size_t len)
     bool hit = true;   /* without the lock first: a datagram socket asks before every receive */
     if (vm_read([&] { hit = ws_evict_overlaps_locked(lo, hi); return true; }) && !hit) return any;
     mem_lock_enter();
-    for (;;) {
-        uintptr_t s = 0, t = 0;
-        int n = rget(nws_evict);
-        for (int k = 0; k < n; k++) {
-            uintptr_t glo = rget(ws_evict[k].lo), ghi = rget(ws_evict[k].hi);
-            if (ghi <= lo || glo >= hi) continue;
-            s = glo > lo ? glo : lo;
-            t = ghi < hi ? ghi : hi;
-            break;
-        }
-        if (s >= t) break;
-        ws_evict_remove_locked(s, t);
-        ws_evict_restore_range_locked(s, t);
-        any = true;
-    }
+    if (ws_open_locked(lo, hi)) any = true;
     mem_lock_leave();
     return any;
 }
@@ -2002,6 +2022,9 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int access, uintptr_t sp)
             if (ws_evict_find(pg) >= 0) {
                 ws_evict_remove_locked(pg, pg + 4096);
                 const bool ok = page_open_locked(addr, access);
+                static unsigned n;   /* (mem_lock) */
+                if (ok && !__atomic_load_n(&vm_ws_asked, __ATOMIC_RELAXED) && (n >= WS_EXACT || ++n >= WS_EXACT))
+                    ws_open_locked(pg & ~(uintptr_t)0xFFFF, (pg | 0xFFFF) + 1);
                 mem_lock_leave();
                 if (ok) return 3;
             } else {
@@ -5846,6 +5869,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
         int old_kprot = win_to_prot_pure(old_prot, cow_ro);
         bool want_ws_evict = (old_prot & 0xFF) == 0x01 && (sp & 0xFF) != 0x01 && !(sp & 0x100) &&
                              len <= 0x10000u && !(len == 4096u && tt_veh_fault_in_range((uintptr_t)a, (uintptr_t)(a + len)));
+        if (want_ws_evict && len > 4096u && rtype == MEM_PRIVATE) want_ws_evict = any_resident(a, len);
         if (want_ws_evict && rtype == MEM_PRIVATE && old_kprot == PROT_NONE &&
             ws_evict_add_locked((uintptr_t)a, (uintptr_t)(a + len))) {
             /* Already PROT_NONE in kernel; stay PROT_NONE until first touch/materialize (0 mprotect syscalls). */
