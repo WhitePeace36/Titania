@@ -5,7 +5,7 @@
  *   test_script_limits_1440 levels SHAPE N     (one of the shapes, N levels; the measurement for the table in levels)
  *   test_script_limits_1440 cost put|get N     (for tests/count_instructions.py)
  * and calls and arguments (RSLM-10 to RSLM-14, SCRO-1):
- *   test_script_limits_1440 names | variable | lists */
+ *   test_script_limits_1440 names | variable | depth | lists */
 #define COBJMACROS
 #include <windows.h>
 #include <ole2.h>
@@ -449,6 +449,23 @@ static void variable(void)
     }
 }
 
+static DWORD WINAPI depth(void *unused)   /* RSLM-14: the stack is the limit, not 256 calls and blocks */
+{
+    static const struct { const char *name; int n; } t[] = { { "cond", 600 }, { "block", 300 }, { "method", 600 }, { "try", 200 }, { "sub", 600 }, { "function", 300 } };
+    (void)unused; CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+        char code[512], want[16];
+        size_t k = 0; while (strcmp(shape[k].name, t[i].name)) k++;
+        start(shape[k].vbs);
+        IS(shape[k].vbs ? "Dim r" : "var r;", "0", "0");
+        IS(shape[k].code, "0", "0");
+        snprintf(code, sizeof code, shape[k].run, t[i].n); snprintf(want, sizeof want, "%d", t[i].n);
+        IS(code, "r", want);
+        stop();
+    }
+    CoUninitialize(); return 0;
+}
+
 /* SCRO-1 and its siblings: a property without arguments that gives a list, called with an index, asks the list */
 static void lists(void)
 {
@@ -529,6 +546,10 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "names")) names();
     else if (!strcmp(mode, "variable")) variable();
     else if (!strcmp(mode, "lists")) lists();
+    else if (!strcmp(mode, "depth")) {
+        HANDLE t = CreateThread(NULL, 16 << 20, depth, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    }
     else if (!strcmp(mode, "timeout") && argc > 2) timeout(argv[2]);
     else if (!strcmp(mode, "levels")) {
         if (argc > 3) { only = argv[2]; only_n = atoi(argv[3]); }
@@ -536,7 +557,7 @@ int main(int argc, char **argv)
         WaitForSingleObject(t, INFINITE); CloseHandle(t);
     }
     else if (!strcmp(mode, "cost") && argc > 3) cost(argv[2], atoi(argv[3]));
-    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | recursion | timeout js|vbs | names | variable | lists | cost put|get N");
+    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | recursion | timeout js|vbs | names | variable | depth | lists | cost put|get N");
     CoUninitialize();
     if (!fails) printf("SCRIPT LIMITS %s OK\n", mode);
     return fails != 0;

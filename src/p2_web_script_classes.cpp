@@ -7379,14 +7379,7 @@ static inline bool double_fits_i4(double v)
 {
     return v >= (double)INT32_MIN && v <= (double)INT32_MAX && v == (double)(LONG)v;
 }
-static thread_local int g_script_call_depth = 0;
 static void script_count_unwound(void *p) { if (p) --*(int *)p; }
-struct ScriptDepthGuard {
-    bool ok;
-    tt::UnwindUndo on_unwind;   /* an exception out of the program's object */
-    __attribute__((always_inline)) ScriptDepthGuard() : ok(g_script_call_depth < 256), on_unwind(ok ? &g_script_call_depth : nullptr, script_count_unwound) { if (ok) g_script_call_depth++; }
-    ~ScriptDepthGuard() { if (ok) g_script_call_depth--; }
-};
 static thread_local int g_script_enter_depth = 0;
 struct ScriptEnterGuard {
     IActiveScriptSite_ *site;
@@ -9682,8 +9675,7 @@ public:
     {
         if (pvarRes) tt_VariantInit(pvarRes);
         if (is_closed()) return E_UNEXPECTED_;
-        ScriptDepthGuard dg;
-        if (!dg.ok || tt_stack_ends(SCRIPT_STACK_KEEP)) return script_out_of_stack(state_);
+        if (tt_stack_ends(SCRIPT_STACK_KEEP)) return script_out_of_stack(state_);
         if (builtin_id_ != JSB_NONE) {
             return script_invoke_builtin(this, builtin_id_, this_val, args, pvarRes, pspCaller);
         }
@@ -9994,8 +9986,6 @@ public:
         if (!is_vbs() && (wFlags & 0x4000u /* DISPATCH_CONSTRUCT */) && (wFlags & ~0x4000u)) return E_INVALIDARG;
 
         if (id == 0 /* DISPID_VALUE */) {
-            ScriptDepthGuard dg;
-            if (!dg.ok) return E_FAIL;
             std::u16string vdef = vbs_default_member();
             if (is_vbs() && !custom_type_name().empty() && vdef.empty())
                 return DISP_E_MEMBERNOTFOUND;
@@ -23234,8 +23224,6 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
 static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::shared_ptr<ScriptRuntimeState> &st,
                                       const std::u16string &code, bool is_expr, VARIANT *out, ScriptFlow *flow, int depth, ULONG line_offset, LONG col_offset)
 {
-    ScriptDepthGuard dg;
-    if (!dg.ok) return (st && !st->is_vbscript) ? (HRESULT)0x800A001Cu : E_FAIL;
     if (!scope) return S_OK;
     if (tt_stack_ends(SCRIPT_STACK_KEEP)) return script_out_of_stack(st);
     bool vbs = st && st->is_vbscript;
@@ -25363,8 +25351,6 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             if (!pvarDst || !pvarSrc || !tt_mem_writable(pvarDst, sizeof(VARIANT)) ||
                 !tt_mem_readable(pvarSrc, sizeof(VARIANT)))
                 return E_INVALIDARG;
-            ScriptDepthGuard dg;
-            if (!dg.ok) return E_FAIL;
             /* Win11 26100 (jscript9legacy): pvarDst is [out] (no pre-check on 0xdead), in-place same-type is a no-op,
              * and object coercion does not fire OnEnterScript/OnLeaveScript (jscript:caller 118/119/241/242/250) */
             VARTYPE src_base = (VARTYPE)(pvarSrc->vt & 0x0FFFu);
@@ -27206,9 +27192,9 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         tt::UnwindUndo exec_unwind(rt_.get(), script_exec_unwound);
 
         AddRef();
-        ScriptDepthGuard dg;
+        const bool room = !tt_stack_ends(SCRIPT_STACK_KEEP);
         HRESULT hr = S_OK;
-        if (gd && dg.ok) {
+        if (gd && room) {
             ScriptEnterGuard eg(site_ref ? site_ref->ptr : nullptr, !rt_->is_vbscript);
             ScriptCallerGuard caller_guard(false, nullptr);
             ScriptVbsErrorScope vbs_err_scope(rt_, true);
@@ -27243,7 +27229,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                     }
                 }
             }
-        } else if (!dg.ok) {
+        } else if (!room) {
             hr = E_FAIL;
         }
         exec_unwind.end();
