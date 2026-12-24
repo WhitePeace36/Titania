@@ -269,13 +269,15 @@ static void test_rename_overflow(void)
     wcscpy(ren.FileName, L"ren_ovf_526_dst.tmp");
 
     IOSB_ io;
+    /* Windows 11 26100: x64 C000000D for all six; x86 C000000D for FFFFFFF0 and 80000000 only, with FFFFFFF4, F8, FC and FF the 32-bit
+     * layer ends the process (C0000409), and C000000D is Titania's own answer */
     static const ULONG bad_lens[] = { 0xFFFFFFF0u, 0xFFFFFFF4u, 0xFFFFFFF8u, 0xFFFFFFFCu, 0xFFFFFFFFu, 0x80000000u };
     for (size_t i = 0; i < sizeof bad_lens / sizeof bad_lens[0]; i++) {
         ren.FileNameLength = bad_lens[i];
         NTSTATUS s1 = pNtSetInformationFile(f, &io, &ren, sizeof ren, 10 /* FileRenameInformation */);
         NTSTATUS s2 = pNtSetInformationFile(f, &io, &ren, sizeof ren, 65 /* FileRenameInformationEx */);
-        CHECK(s1 == ST_INFO_LENGTH_MISMATCH, "cls=10 nl=%#lx got %#lx", (unsigned long)bad_lens[i], (unsigned long)s1);
-        CHECK(s2 == ST_INFO_LENGTH_MISMATCH, "cls=65 nl=%#lx got %#lx", (unsigned long)bad_lens[i], (unsigned long)s2);
+        CHECK(s1 == ST_INVALID_PARAMETER, "cls=10 nl=%#lx got %#lx", (unsigned long)bad_lens[i], (unsigned long)s1);
+        CHECK(s2 == ST_INVALID_PARAMETER, "cls=65 nl=%#lx got %#lx", (unsigned long)bad_lens[i], (unsigned long)s2);
     }
     /* Odd byte length -> STATUS_INVALID_PARAMETER */
     ren.FileNameLength = 3;
