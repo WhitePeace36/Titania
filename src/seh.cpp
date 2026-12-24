@@ -5129,9 +5129,9 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         case FPE_FLTSUB: rec->ExceptionCode = 0xC000008C; break;   /* STATUS_ARRAY_BOUNDS_EXCEEDED */
         case FPE_FLTDIV: rec->ExceptionCode = 0xC000008E; break;   /* STATUS_FLOAT_DIVIDE_BY_ZERO */
         case FPE_FLTOVF: rec->ExceptionCode = 0xC0000091; break;   /* STATUS_FLOAT_OVERFLOW */
-        case FPE_FLTUND: {   /* Linux' code for a denormal operand too (bug: always an underflow) */
+        case FPE_FLTUND: {   /* Linux' code for a denormal operand too, for which Windows gives STATUS_FLOAT_INVALID_OPERATION (recorded: q1440.insn.denormal.*); an old denormal flag beside an underflow is none */
             DWORD raised = uc->uc_mcontext.gregs[REG_TRAPNO] == 19 ? ff->ctx.MxCsr & ~(ff->ctx.MxCsr >> 7) : ff->ctx.FltSave.StatusWord & ~(DWORD)ff->ctx.FltSave.ControlWord;
-            rec->ExceptionCode = (raised & 2) ? 0xC000008D /* STATUS_FLOAT_DENORMAL_OPERAND */ : 0xC0000093 /* STATUS_FLOAT_UNDERFLOW */;
+            rec->ExceptionCode = (raised & 0x12) == 2 ? 0xC0000090 : 0xC0000093 /* STATUS_FLOAT_UNDERFLOW */;
             break;
         }
         case FPE_FLTRES: rec->ExceptionCode = 0xC000008F; break;   /* STATUS_FLOAT_INEXACT_RESULT */

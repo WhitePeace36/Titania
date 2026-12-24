@@ -2308,8 +2308,9 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     case SIGFPE:
         if (g[REG_TRAPNO] == 19) {   /* #XM, SSE: what WOW64 reports, with { 0, MXCSR } */
             DWORD mxcsr; memcpy(&mxcsr, ff->ctx.ExtendedRegisters + 24, 4);   /* FXSAVE image: MXCSR at 24 */
-            /* FPE_FLTUND is Linux' code for a denormal operand too: found before the operation, as an invalid one or a zero divide (inferred) */
-            rec->ExceptionCode = si->si_code == FPE_FLTOVF || (si->si_code == FPE_FLTUND && !(mxcsr & ~(mxcsr >> 7) & 2)) || si->si_code == FPE_FLTRES
+            /* FPE_FLTUND is Linux' code for a denormal operand too: found before the operation, as an invalid one or a zero divide (recorded: q1440.insn.denormal.*);
+             * an old denormal flag beside an underflow is none */
+            rec->ExceptionCode = si->si_code == FPE_FLTOVF || (si->si_code == FPE_FLTUND && (mxcsr & ~(mxcsr >> 7) & 0x12) != 2) || si->si_code == FPE_FLTRES
                                  ? 0xC00002B4u /* STATUS_FLOAT_MULTIPLE_FAULTS */ : 0xC00002B5u /* STATUS_FLOAT_MULTIPLE_TRAPS */;
             rec->NumberParameters = 2;
             rec->ExceptionInformation[0] = 0;
@@ -2318,7 +2319,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
                                              * faulting x87 instruction, not the fwait that reported it */
             DWORD sw = ff->ctx.FloatSave.StatusWord & ~(ff->ctx.FloatSave.ControlWord & 0x3f);
             rec->ExceptionCode = (sw & 0x01) ? ((sw & 0x40) ? 0xC0000092u /* STACK_CHECK */ : 0xC0000090u /* INVALID_OPERATION */)
-                               : (sw & 0x02) ? 0xC000008Du   /* STATUS_FLOAT_DENORMAL_OPERAND */
+                               : (sw & 0x02) ? 0xC0000090u   /* a denormal operand (recorded) */
                                : (sw & 0x04) ? 0xC000008Eu   /* STATUS_FLOAT_DIVIDE_BY_ZERO */
                                : (sw & 0x08) ? 0xC0000091u   /* STATUS_FLOAT_OVERFLOW */
                                : (sw & 0x10) ? 0xC0000093u   /* STATUS_FLOAT_UNDERFLOW */

@@ -295,20 +295,22 @@ __attribute__((target("sse2"))) static void test_denormal()
     static const long double least = 3.4e-4932L; /* normal */
     const bool x64 = sizeof(void *) == 8;
     /* mask: of MXCSR >> 7 and the control word: 1 invalid, 2 denormal, 4 zero divide, 8 overflow, 0x10 underflow, 0x20 inexact */
-    static const struct { const char *what; const float *a, *b; unsigned mask; DWORD code64, code32; } sse[] = {
-        { "sse denormal operand, only that unmasked",         &denormal, &two,  0x3d, 0xC000008D, 0xC00002B5 },   /* (32 bit: inferred from a zero divide's) */
-        { "sse denormal operand, all unmasked",               &denormal, &two,  0,    0xC000008D, 0xC00002B5 },
-        { "sse underflow, all unmasked",                      &tiny,     &tiny, 0,    0xC0000093, 0xC00002B4 },
-        { "sse underflow of a denormal operand, that masked", &denormal, &tiny, 0x2f, 0xC0000093, 0xC00002B4 },
+    static const struct { const char *what; const float *a, *b; unsigned mask; DWORD code64, code32; unsigned old; } sse[] = {   /* old: flags set before */
+        /* a denormal operand: run23 sweep358 q1440.insn.denormal.mulss.only_denormal_unmasked, .all_unmasked, .fmul.only_denormal_unmasked */
+        { "sse denormal operand, only that unmasked",         &denormal, &two,  0x3d, 0xC0000090, 0xC00002B5, 0 },   /* x64 code=C0000090 mxcsr=1E82, x86 code=C00002B5 mxcsr=1E82 */
+        { "sse denormal operand, all unmasked",               &denormal, &two,  0,    0xC0000090, 0xC00002B5, 0 },   /* x64 code=C0000090 mxcsr=2, x86 code=C00002B5 mxcsr=2 */
+        { "sse underflow, all unmasked",                      &tiny,     &tiny, 0,    0xC0000093, 0xC00002B4, 0 },
+        { "sse underflow, an old denormal flag, all unmasked", &tiny,    &tiny, 0,    0xC0000093, 0xC00002B4, 2 },
+        { "sse underflow of a denormal operand, that masked", &denormal, &tiny, 0x2f, 0xC0000093, 0xC00002B4, 0 },
     };
     for (auto &t : sse) {
-        unsigned csr = t.mask << 7, normal = 0x1f80;
+        unsigned csr = t.mask << 7 | t.old, normal = 0x1f80;
         fp_code = 0;
         __asm__ volatile("ldmxcsr %0\n\tmovss %1, %%xmm0\n\tmulss %2, %%xmm0\n\tldmxcsr %3" : : "m"(csr), "m"(*t.a), "m"(*t.b), "m"(normal) : "xmm0", "memory");
         CHECK(fp_code == (x64 ? t.code64 : t.code32), "%s: %#lx", t.what, fp_code);
     }
     static const struct { const char *what; const long double *a, *b; unsigned short cw; DWORD code; } x87[] = {
-        { "x87 denormal operand, only that unmasked",         &small, &least, 0x37d, 0xC000008D },
+        { "x87 denormal operand, only that unmasked",         &small, &least, 0x37d, 0xC0000090 },   /* x64 and x86 code=C0000090 status=B882 control=37D */
         { "x87 underflow, only that unmasked",                &least, &least, 0x36f, 0xC0000093 },
         { "x87 underflow of a denormal operand, that masked", &small, &least, 0x36f, 0xC0000093 },
     };
