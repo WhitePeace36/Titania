@@ -13,6 +13,7 @@
 #include "console_session.h"
 #include "frame_trace.h"
 #include "util/call_site.h"
+#include "util/exit_code.h"
 #include "util/rwlock.h"
 #include "util/kernel_callback.h"
 #include "util/unwind_undo.h"
@@ -4964,7 +4965,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
             tt_relay_dump(120);
         }
         if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) tt_exit_process((int)0xC0000409);
-        if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, 0xC0000409u);
+        tt_own_exit_claim(0xC0000409u);
         tt_console_exit();   /* the terminal's mode */
         _exit((int)0xC0000409);
     }
@@ -5026,7 +5027,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
             }
         }
         if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) tt_exit_process((int)code);
-        if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, code);
+        tt_own_exit_claim(code);
         tt_console_exit();   /* the terminal's mode */
         _exit((int)code);
     }

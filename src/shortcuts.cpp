@@ -27,6 +27,7 @@
  */
 #include "lnk.h"
 #include "util/dib.h"
+#include "util/runtime_exe.h"
 #include "util/endian.h"
 #include <dirent.h>
 #include <errno.h>
@@ -107,11 +108,8 @@ std::string config_home()
 }
 std::string self_exe()
 {
-    char b[4096];
-    ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
-    if (n <= 0) return "titania";
-    b[n] = 0;
-    return b;
+    char b[PATH_MAX];
+    return tt_exe_link_path("/proc/self/exe", b) ? b : "titania";   /* (written down: the new file after an update) */
 }
 std::string user_name()
 {

@@ -26,6 +26,7 @@
 #include "prefix_tools.h"
 #include "remote_thread.h"
 #include "util/poll_eintr.h"
+#include "util/runtime_exe.h"
 extern bool tt_vm_page_is_private(const void *va);
 extern int tt_console_current_shm_fd(void);
 #include <errno.h>
@@ -231,17 +232,6 @@ bool peer_same_ns(pid_t pid)
 struct rt_file { dev_t dev; ino_t ino; char path[PATH_MAX]; };
 rt_file runtimes[8];
 int n_runtimes;
-/* a /proc/<pid>/exe link target without the " (deleted)" a replaced file gets (a runtime that kept running across a
- * package upgrade, and the new runtime it starts, are both the runtime at that path) */
-bool exe_path(const char *link, char *out)
-{
-    ssize_t n = readlink(link, out, PATH_MAX - 1);
-    if (n <= 0) return false;
-    out[n] = 0;
-    static const char del[] = " (deleted)";
-    if ((size_t)n > sizeof del - 1 && !strcmp(out + n - (sizeof del - 1), del)) out[n - (sizeof del - 1)] = 0;
-    return true;
-}
 void runtimes_init()
 {
     auto add = [](const char *p, bool link) {
@@ -249,7 +239,7 @@ void runtimes_init()
         rt_file &r = runtimes[n_runtimes];
         struct stat st;
         if (stat(p, &st)) return;
-        if (link) { if (!exe_path(p, r.path)) r.path[0] = 0; }
+        if (link) { if (!tt_exe_link_path(p, r.path)) r.path[0] = 0; }
         else if (!realpath(p, r.path)) r.path[0] = 0;
         r.dev = st.st_dev; r.ino = st.st_ino;
         n_runtimes++;
@@ -305,7 +295,7 @@ int exe_matches_runtime(pid_t pid)
     if (stat(p, &st)) return -1;
     for (int i = 0; i < n_runtimes; i++) if (runtimes[i].dev == st.st_dev && runtimes[i].ino == st.st_ino) return 1;
     char path[PATH_MAX];
-    if (exe_path(p, path)) for (int i = 0; i < n_runtimes; i++) if (runtimes[i].path[0] && !strcmp(runtimes[i].path, path)) return 1;
+    if (tt_exe_link_path(p, path)) for (int i = 0; i < n_runtimes; i++) if (runtimes[i].path[0] && !strcmp(runtimes[i].path, path)) return 1;
     return 0;
 }
 bool peer_is_titania(pid_t pid, int pidfd, bool need_pidfd)

@@ -19,6 +19,7 @@
 #include "titania.h"
 #include "prefix_tools.h"
 #include "util/wow64_mirror.h"
+#include "util/runtime_exe.h"
 #include "util/ascii.h"
 #include "nt_io.h"
 #include "console_session.h"
@@ -36,6 +37,7 @@
 #include "util/sa_copy.h"
 #include "util/share_hold.h"
 extern uint64_t tt_proclist_create_time_ft(DWORD pid);
+bool tt_proc_ours(void);   /* hbroker.cpp */
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -211,11 +213,13 @@ struct proc_times_rec {
     uint64_t exit_ft = 0;
     uint64_t kernel_100ns = 0;
     uint64_t user_100ns = 0;
+    uint64_t start = 0;    /* tt_proc_start's; 0: not known */
+    tt_exit_ref exit;      /* of a process we did not create, or when it is asked for */
 };
 pthread_mutex_t proc_times_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<const tt_object *, proc_times_rec> proc_times_map;
 
-bool read_pid_stat_times(pid_t pid, uint64_t *ut_100ns, uint64_t *kt_100ns, uint64_t *create_ft, DWORD tid = 0 /* one thread */)
+bool read_pid_stat_times(pid_t pid, uint64_t *ut_100ns, uint64_t *kt_100ns, uint64_t *create_ft, DWORD tid = 0 /* one thread */, uint64_t *start = nullptr)
 {
     char path[64];
     if (tid) snprintf(path, sizeof path, "/proc/%d/task/%u/stat", (int)pid, (unsigned)tid);
@@ -233,6 +237,7 @@ bool read_pid_stat_times(pid_t pid, uint64_t *ut_100ns, uint64_t *kt_100ns, uint
     if (sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu %*d %*d %*d %*d %*d %*d %llu",
                &ut, &st, &start_ticks) != 3)
         return false;
+    if (start) *start = start_ticks + 2;
     long hz = sysconf(_SC_CLK_TCK);
     if (hz <= 0) hz = 100;
     if (ut_100ns) *ut_100ns = ut * 10000000ull / (unsigned long long)hz;
@@ -250,12 +255,45 @@ tt_object *process_object(pid_t pid)
     if (o) {
         o->u.process.pid = pid;
         o->u.process.pidfd = -1;
-        uint64_t cft = 0, ut = 0, kt = 0;
-        if (!read_pid_stat_times(pid, &ut, &kt, &cft)) cft = tt_now_ft100();
+        uint64_t cft = 0, ut = 0, kt = 0, start = 0;
+        if (!read_pid_stat_times(pid, &ut, &kt, &cft, 0, &start)) cft = tt_now_ft100();
         tt::ScopedLock lk(proc_times_lock);
-        proc_times_map[o] = { cft, 0, kt, ut };
+        proc_times_map[o] = { cft, 0, kt, ut, tt_proc_ours() ? start : 0, nullptr };
     }
     return o;
+}
+/* where the process's exit code is (util/exit_code.h), kept from now on; NULL: not a process of the prefix, or too old */
+tt_exit_ref exit_code_at(const tt_object *o)
+{
+    uint64_t start;
+    {
+        tt::ScopedLock lk(proc_times_lock);
+        auto it = proc_times_map.find(o);
+        if (it == proc_times_map.end()) return nullptr;
+        if (it->second.exit) return it->second.exit;
+        start = it->second.start;
+    }
+    tt_exit_ref e = o->u.process.host ? nullptr : tt_proclist_exit_code((DWORD)o->u.process.pid, start);
+    if (e) {
+        tt::ScopedLock lk(proc_times_lock);
+        if (auto it = proc_times_map.find(o); it != proc_times_map.end()) it->second.exit = e;
+    }
+    return e;
+}
+void exit_code_keep(const tt_object *o, tt_exit_ref e)
+{
+    tt::ScopedLock lk(proc_times_lock);
+    if (auto it = proc_times_map.find(o); it != proc_times_map.end()) it->second.exit = std::move(e);
+}
+/* ends the process with code; when another end came first its code stays */
+void end_process(tt_object *o, uint32_t code)
+{
+    tt_spawn_shared *sh = o->u.process.shared;
+    if (o->u.process.pidfd < 0 || __atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return;
+    const tt_exit_ref e = exit_code_at(o);
+    const bool first = !e || tt_exit_claim(e.get(), code);
+    if (sh && (!first || !tt_spawn_claim_exit(sh, code))) return;   /* (it is on its way out: it saves its registry) */
+    pidfd_kill(o->u.process.pidfd, SIGKILL);
 }
 /* once everything about it is set: from here on find_process gives it to other threads (bug: they got a host process's before `host` was set) */
 void process_object_list(tt_object *o)
@@ -845,6 +883,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         }
         o->u.process.wow64 = wow64;
         if (!sd_str.empty()) tt_object_sd_import(o, sd_str.c_str());
+        exit_code_at(o);   /* (kept: its file goes with it) */
         process_object_list(o);
         monitor_add(o);
         break;
@@ -1312,18 +1351,18 @@ void tt_spawn_main_ended(DWORD)
 static int monitor_epoll = -1;
 static pthread_mutex_t monitor_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static DWORD exit_code_of(tt_object *o, const siginfo_t *si, bool have_si)
+/* what its creator shares with it, 0: it says nothing (then: ended by a process that is not its creator, or from outside) */
+static bool shared_exit_code(const tt_object *o, uint32_t *code)
 {
-    tt_spawn_shared *sh = o->u.process.shared;
-    if (sh) {
-        uint32_t e;
-        /* a claimed end is publishing its code; bounded: a claimer that died (or was stopped) between claim and publish
-         * would spin the monitor forever, then the wait status stands */
-        int spins = 0;
-        while ((e = __atomic_load_n(&sh->exited, __ATOMIC_ACQUIRE)) == 2 && spins++ < 1000) sched_yield();
-        if (e && e != 2) return sh->exit_code;
-    }
-    if (!have_si) return 0;   /* not our child: Windows would know, Linux does not tell */
+    const tt_spawn_shared *sh = o->u.process.shared;
+    return sh && tt_exit_read((const tt_exit_code *)&sh->exit_code, code);
+}
+/* at: where it is for everybody, looked up before the process was reaped */
+static DWORD exit_code_of(tt_object *o, const siginfo_t *si, bool have_si, const tt_exit_ref &at)
+{
+    uint32_t code;
+    if (shared_exit_code(o, &code) || (at && tt_exit_read(at.get(), &code))) return code;
+    if (!have_si) return at ? 1 : 0;   /* 1: ended from outside, as SIGKILL below; 0: nothing is known of it */
     if (si->si_code == CLD_EXITED) return (DWORD)si->si_status;
     switch (si->si_status) {
     case SIGSEGV: case SIGBUS: return 0xC0000005;   /* STATUS_ACCESS_VIOLATION */
@@ -1457,6 +1496,8 @@ static void process_finish(tt_object *o, bool from_monitor)
     }
     uint64_t stat_ut = 0, stat_kt = 0;
     bool have_stat = read_pid_stat_times(o->u.process.pid, &stat_ut, &stat_kt, nullptr);
+    uint32_t said;
+    const tt_exit_ref code_at = shared_exit_code(o, &said) ? nullptr : exit_code_at(o);   /* (before it is reaped: then its file may go) */
     siginfo_t si = {};
     struct rusage ru = {};
     int wr;
@@ -1479,7 +1520,7 @@ static void process_finish(tt_object *o, bool from_monitor)
         }
     }
     bool have = wr == 0 && si.si_pid != 0;
-    DWORD code = exit_code_of(o, &si, have);
+    DWORD code = exit_code_of(o, &si, have, code_at);
     {
         uint64_t exit_ft = tt_now_ft100();   /* (after GetSystemTimeAsFileTime, as on Windows: sweep119 273) */
         uint64_t ru_ut = (uint64_t)ru.ru_utime.tv_sec * 10000000ull + (uint64_t)ru.ru_utime.tv_usec * 10ull;
@@ -2547,10 +2588,8 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     struct stat mst;
     snprintf(spawn_fd, sizeof spawn_fd, "TITANIA_SPAWN_FD=3:%llu", fstat(mfd, &mst) ? 0ull : (unsigned long long)mst.st_ino);
     envp.push_back(spawn_fd); envp.push_back(NULL);
-    char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
+    char self[PATH_MAX];
     auto close_end_pipe = [&end_pipe]() { for (int &f : end_pipe) if (f >= 0) { close(f); f = -1; } };
-    if (sl <= 0) { posix_spawn_file_actions_destroy(&fa); close_std_tmp(); close_end_pipe(); abort_inh(); munmap(sh, size); close(mfd); return ERROR_FILE_NOT_FOUND; }
-    self[sl] = 0;
     char arg0[] = "titania";
     char *argv[] = { arg0, (char *)opt.exe.c_str(), NULL };
     pid_t pid;
@@ -2561,7 +2600,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     if (!child_il) child_il = (sh->flags & TT_SPAWN_ELEVATED) ? 12288u : 8192u;
     pthread_mutex_lock(&child_il_lock);
     const uint64_t created = spawn_times(sh)->created = tt_now_ft100();
-    int r = posix_spawn(&pid, self, &fa, NULL, argv, envp.data());
+    int r = posix_spawn(&pid, tt_runtime_exec(self), &fa, NULL, argv, envp.data());
     if (!r) child_il_record_locked(pid, child_il);
     pthread_mutex_unlock(&child_il_lock);
     posix_spawn_file_actions_destroy(&fa);
@@ -3493,7 +3532,7 @@ BOOL tt_rthread_terminate(tt_object *t, DWORD code)
             if (tt_spawn_times *ts = spawn_times(sh)) ts->main_ended = tt_now_ft100();
             __atomic_thread_fence(__ATOMIC_RELEASE);
             futex(&sh->main_state, FUTEX_WAKE, INT32_MAX);
-            if (tt_spawn_claim_exit(sh, code) && p->u.process.pidfd >= 0) pidfd_kill(p->u.process.pidfd, SIGKILL);
+            end_process(p, code);
             return TRUE;
         }
         if (st == TT_MAIN_ENDED) return TRUE;
@@ -3558,8 +3597,7 @@ bool tt_spawn_terminate(HANDLE h, UINT code)
     if (!ended && tt_process_is_self(o.get())) tt_exit_process((int)code);   /* a handle to ourselves */
     TT_TRACE("TerminateProcess: pid %d refs %d shared %p exited %d\n", (int)o->u.process.pid, o->refs, (void *)o->u.process.shared, (int)o->u.process.exited);
     if (ended || o->u.process.host) return false;
-    if (o->u.process.shared && !tt_spawn_claim_exit(o->u.process.shared, code)) return true;   /* it ended first: its code stays */
-    pidfd_kill(o->u.process.pidfd, SIGKILL);
+    end_process(o.get(), code);
     return true;
 }
 /* ntdll (NtQueryInformationProcess): what a handle says about its process. 0: a process (pid, parent, exit status or
@@ -3611,7 +3649,7 @@ void tt_spawn_sync_exited(HANDLE h, bool wait_if_dying)
         if (o->u.process.pid == getpid()) return;
         tt_obj_lock(o.get());
         if (!o->u.process.exited) {
-            o->u.process.status = exit_code_of(o.get(), nullptr, false);
+            o->u.process.status = exit_code_of(o.get(), nullptr, false, exit_code_at(o.get()));
             __atomic_store_n(&o->u.process.exited, true, __ATOMIC_RELEASE);
             tt_obj_wake_locked(o.get());
         }
@@ -3722,10 +3760,11 @@ HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max)
     if (err == ENOMEM || err == EMFILE || err == ENFILE) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }
     tt_scope scope = TT_SCOPE_NONE;
     tt_procinfo pi{};
+    tt_exit_ref ec;
     uint8_t wow64 = 0;
     if (fd >= 0 && (scope = tt_process_scope(pid))) {
         if (scope == TT_SCOPE_HOST) { if (WCHAR *w = tt_process_image_path(pid)) { char *u = tt_w2u(w, -1); pi.image = u ? u : ""; free(u); free(w); } }
-        else tt_procinfo_of(pid, pi);
+        else tt_procinfo_of(pid, pi, &ec);
         wow64 = pi.wow64 ? pi.wow64 : probe_pid_wow64((pid_t)pid);
         if (pidfd_readable(fd, 0)) scope = TT_SCOPE_NONE;
     }
@@ -3741,6 +3780,7 @@ HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max)
     o->u.process.pidfd = fd; o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = (pid_t)pi.ppid;
     o->u.process.wow64 = wow64;
     o->u.process.host = scope == TT_SCOPE_HOST;
+    exit_code_keep(o, std::move(ec));
     if (!pi.image.empty()) o->u.process.image = strdup(pi.image.c_str());
     process_object_list(o);
     monitor_add(o);
@@ -3816,7 +3856,7 @@ void job_destroy(void *p)
     if (j->shm_fd >= 0) { close(j->shm_fd); j->shm_fd = -1; }
     for (tt_object *o : j->procs) {
         if (last_holder && (j->limit_flags & 0x2000 /* KILL_ON_JOB_CLOSE */) && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE))
-            if ((!o->u.process.shared || tt_spawn_claim_exit(o->u.process.shared, 0)) && o->u.process.pidfd >= 0) pidfd_kill(o->u.process.pidfd, SIGKILL);
+            end_process(o, 0);
         tt_object_release(o);
     }
     tt_job_iorate_destroy(j);
@@ -4933,8 +4973,7 @@ NTSTATUS job_terminate(HANDLE jh, UINT code)
         self = j->has_self;
     }
     for (tt_object *o : procs) {
-        if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && (!o->u.process.shared || tt_spawn_claim_exit(o->u.process.shared, code)) && o->u.process.pidfd >= 0)
-            pidfd_kill(o->u.process.pidfd, SIGKILL);   /* (claim fails: it ended first) */
+        end_process(o, code);
         tt_object_release(o);
     }
     tt_obj_lock(jr.get());
@@ -5149,13 +5188,15 @@ static tt_object *member_object(pid_t pid)
 {
     if (tt_object *o = find_process((DWORD)pid, false)) return o;
     tt_procinfo pi{};
-    if (!tt_procinfo_of((DWORD)pid, pi)) return nullptr;   /* a Titania process of the prefix only */
+    tt_exit_ref ec;
+    if (!tt_procinfo_of((DWORD)pid, pi, &ec)) return nullptr;   /* a Titania process of the prefix only */
     int fd = pidfd_open(pid);
     if (fd < 0) return nullptr;
     tt_object *o = process_object(pid);
     if (!o) { close(fd); return nullptr; }
     o->u.process.pidfd = fd; o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = (pid_t)pi.ppid;
     o->u.process.wow64 = pi.wow64;
+    exit_code_keep(o, std::move(ec));
     if (!pi.image.empty()) o->u.process.image = strdup(pi.image.c_str());
     process_object_list(o);
     monitor_add(o);

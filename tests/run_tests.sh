@@ -4776,6 +4776,18 @@ run "test_storage_loss_1440 memory (64 MB in pieces of 512 bytes into a docfile 
 run "test_storage_loss_1440 flags (FILE_FLAG_NO_BUFFERING for STGFMT_DOCFILE)" "TEST_STORAGE_LOSS_1440 OK" sh -c 'P=$(mktemp -d) || exit 1; WAYLAND_DISPLAY=titania-none PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$P" ../titania test_storage_loss_1440.exe flags; r=$?; rm -rf "$P" 2>/dev/null || { sleep 1; rm -rf "$P"; }; exit $r'
 run "test_storage_loss_1440 targets (ADODB.Stream, shortcuts, InternetShortcut, hlink and msdelta saved to NUL, a pipe, a file with a second name and one held without write sharing)" "TEST_STORAGE_LOSS_1440 OK" sh -c 'P=$(mktemp -d) || exit 1; WAYLAND_DISPLAY=titania-none PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$P" ../titania test_storage_loss_1440.exe targets; r=$?; rm -rf "$P" 2>/dev/null || { sleep 1; rm -rf "$P"; }; exit $r'
 run "test_storage_loss_1440 full (ADODB.Stream, shortcuts, InternetShortcut, hlink and msdelta saved over a file on a full disk: an error, and the old file stays; bwrap)" "TEST_STORAGE_LOSS_1440 OK" skip="no usable bwrap" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/file_saves.sh ../titania test_storage_loss_1440.exe
+run "test_jobs_1440 codes (the exit code of a process for one that did not create it: ExitProcess, a crash, TerminateProcess of itself, by its creator, by a third process; the creator reads the same)" "JOBS codes OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_jobs_1440.exe codes
+run "test_jobs_1440 codes-other (the same between processes of both architectures)" "JOBS codes-other OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_jobs_1440.exe codes-other
+run "test_jobs_1440 top (the exit code of a process nobody created, for a child that opened it)" "JOBS top OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    f=$(mktemp -u ../jobs-top.XXXXXX); trap "rm -f \"$f\"" EXIT
+    ../titania test_jobs_1440.exe top "$f"; c=$?
+    i=0; while ! grep -q code "$f" 2>/dev/null && [ $i -lt 40 ]; do sleep 0.05; i=$((i+1)); done
+    cat "$f"; [ $c = 43 ] && grep -qx "code 2b" "$f" && echo "JOBS top OK"'
+run "test_jobs_1440 update (the runtime file is replaced while a program runs: it starts programs as before, and the link handler it leaves names the new file)" "JOBS update CHECKED" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    rt=$(cd .. && pwd)/titania-upd-$$; d=$(mktemp -d); trap "rm -rf \"$rt\" \"$d\"" EXIT
+    ln ../titania "$rt" && TITANIA_REGISTER_URI_HANDLERS=1 TITANIA_PREFIX="$d/pfx" XDG_DATA_HOME="$d/data" XDG_CONFIG_HOME="$d/cfg" "$rt" test_jobs_1440.exe update "$rt" &&
+    e=$(grep -h "^Exec=" "$d"/data/applications/titania-uri-*.desktop) && printf "%s\n" "$e" || exit 1
+    case $e in *deleted*) exit 1;; *titania-upd-*) echo "JOBS update CHECKED";; esac'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

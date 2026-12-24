@@ -41,6 +41,7 @@
  */
 #include "titania.h"
 #include "util/sa_copy.h"
+#include "util/exit_code.h"
 #include "console_session.h"
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
@@ -339,7 +340,7 @@ void hangup(void)
      * debugger closes the port after EXIT_PROCESS. Bug: that killed us before our exit code was set) */
     if (kill_on_exit && __atomic_load_n(&attach_answered, __ATOMIC_ACQUIRE) && !__atomic_load_n(&exiting, __ATOMIC_ACQUIRE)) {
         TT_TRACE("debugger gone: process ends\n");
-        if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, STATUS_DEBUGGER_INACTIVE_);
+        tt_own_exit_claim(STATUS_DEBUGGER_INACTIVE_);
         tt_console_exit();   /* the terminal's mode */
         kill(getpid(), SIGKILL);
         for (;;) pause();

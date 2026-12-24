@@ -4,6 +4,7 @@
  */
 #pragma once
 #include "titania.h"
+#include "util/exit_code.h"
 #include <string>
 #include <vector>
 struct tt_handle_table;   /* handle_table.h */
@@ -43,7 +44,7 @@ std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles);
 bool tt_process_handle_table(DWORD pid, uint64_t *start, tt_handle_table *t, DWORD *open);
 void tt_visible_totals(DWORD *processes, DWORD *threads, DWORD *handles);
 
-bool tt_procinfo_of(DWORD pid, tt_procinfo &out);           /* a Titania process of the prefix */
+bool tt_procinfo_of(DWORD pid, tt_procinfo &out, tt_exit_ref *exit = nullptr);   /* a Titania process of the prefix; exit: its exit code, to keep */
 WCHAR *tt_process_image_path(DWORD pid);                    /* of a process that can be seen: malloc'd, or NULL */
 std::string tt_process_image_name(DWORD pid);               /* its last component, "" */
 uint64_t tt_process_peb(DWORD pid);                         /* 0: not known */

@@ -12,6 +12,7 @@
 #include "prefix_tools.h"
 #include "nt_io.h"
 #include "util/wow64_mirror.h"
+#include "util/runtime_exe.h"
 #include "util/rwlock.h"
 #include "util/sig_entry.h"
 #include "util/tls_pointer.h"
@@ -3043,7 +3044,7 @@ static void *win_main_thread(void *p)
         extern DWORD tt_exe_load_status;
         tt_log("failed to load %s\n", exe_path);
         exit_status = (int)tt_exe_load_status;
-        if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)exit_status);
+        tt_own_exit_claim((uint32_t)exit_status);
         { extern void tt_anticheat_image_ready(bool mapped); tt_anticheat_image_ready(false); }
         tt_landlock_mark_done();
         return NULL;
@@ -3095,7 +3096,7 @@ static void *win_main_thread(void *p)
     /* Apply Linux Landlock containment before CREATE_SUSPENDED resume or any guest code (DllMain/TLS/EP/remote threads). */
     if (!tt_landlock_apply(exe_path)) {
         exit_status = 1;
-        if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, 1);
+        tt_own_exit_claim(1);
         return NULL;
     }
     /* CREATE_SUSPENDED: nothing of the program runs before ResumeThread (no DllMain, no TLS callback), as on Windows,
@@ -3516,8 +3517,7 @@ int main(int argc, char **argv)
             nargv.push_back((char *)"--"); nargv.push_back(stub);
             for (int i = ai + 1; i < argc - 1; i++) nargv.push_back(argv[i]);
             nargv.push_back(nullptr);
-            char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
-            if (sl > 0) { self[sl] = 0; execv(self, nargv.data()); }
+            char self[PATH_MAX]; execv(tt_runtime_exec(self), nargv.data());
             fprintf(stderr, "titania: cannot start the install window\n");
             return 2;
         }
@@ -3563,8 +3563,7 @@ int main(int argc, char **argv)
             nargv.push_back((char *)"--"); nargv.push_back(stub);
             for (int i = ai + 2; i < argc; i++) nargv.push_back(argv[i]);
             nargv.push_back(nullptr);
-            char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
-            if (sl > 0) { self[sl] = 0; execv(self, nargv.data()); }
+            char self[PATH_MAX]; execv(tt_runtime_exec(self), nargv.data());
             fprintf(stderr, "titania: cannot start %s\n", stub);
             return 2;
         }
@@ -3730,8 +3729,7 @@ int main(int argc, char **argv)
         nargv.push_back((char *)"--"); nargv.push_back(stub); nargv.push_back((char *)"/i"); nargv.push_back(pkg);
         for (int i = ai + 1; i < argc; i++) nargv.push_back(argv[i]);
         nargv.push_back(nullptr);
-        char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
-        if (sl > 0) { self[sl] = 0; execv(self, nargv.data()); }
+        char self[PATH_MAX]; execv(tt_runtime_exec(self), nargv.data());
         fprintf(stderr, "titania: cannot start msiexec for %s\n", exe_path);
         return 2;
     }
@@ -3782,8 +3780,7 @@ int main(int argc, char **argv)
                 nargv.push_back((char *)"--"); nargv.push_back(stub);
                 for (int i = ai + 1; i < argc; i++) nargv.push_back(argv[i]);
                 nargv.push_back(nullptr);
-                char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
-                if (sl > 0) { self[sl] = 0; execv(self, nargv.data()); }
+                char self[PATH_MAX]; execv(tt_runtime_exec(self), nargv.data());
                 unsetenv("PROTON_ORIG_LAUNCHER_NAME");   /* could not start it: the game's launcher runs as it is */
             }
         }
@@ -3842,6 +3839,7 @@ int main(int argc, char **argv)
         extern void tt_prefix_live_hold_shared(void);
         tt_prefix_live_hold_shared();
     }
+    { extern void tt_proclist_publish(void); tt_proclist_publish(); }   /* before anybody knows the id */
     tt_spawn_publish_tid_early((DWORD)early);
     signal(SIGPIPE, SIG_IGN);   /* a write to a closed pipe or socket fails with an error, as on Windows */
     /* TITANIA_ABORT_AFTER=<seconds>: after that long, log every Windows thread's stack
@@ -3869,7 +3867,6 @@ int main(int argc, char **argv)
     tt_suspend_init();
     peb_init();
     tt_spawn_child_init();
-    { extern void tt_proclist_publish(void); tt_proclist_publish(); }
     { extern void tt_hbroker_start(void); tt_hbroker_start(); }   /* after the inherited handles took their values */
     if (steam_launcher) {
         char *sargv[2] = { (char *)"C:\\Program Files (x86)\\Steam\\steam.exe", NULL };
@@ -3914,7 +3911,7 @@ int main(int argc, char **argv)
     { extern void tt_anticheat_name_process(const char *exe); tt_anticheat_name_process(exe_path); }   /* EOS Easy Anti-Cheat's game (anticheat.cpp) */
     pthread_join(th, NULL);
     if (main_stk) munmap(main_stk, main_ss + 0x1000u);
-    if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)exit_status);
+    tt_own_exit_claim((uint32_t)exit_status);
     /* (the exe did not load) the process ends as ExitProcess ends it: proclist entry, broker socket and share locks
      * cleaned up, never libc's exit, whose static destructors run under the still running broker and KUSER threads */
     tt_exit_process(exit_status);

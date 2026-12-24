@@ -21,6 +21,7 @@
  */
 #include "user.h"
 #include "util/k32_alloc.h"
+#include "util/runtime_exe.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -564,9 +565,8 @@ int redist_ui_main()
     }
     tt_LocalFree(argv);
     const char *pfx = getenv("TITANIA_PREFIX");
-    char self[4096]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
-    if (idlist.empty() || !pfx || sl <= 0) { fprintf(stderr, "titania: usage: titania --redist-ui [--for NAME] [--failed ID REASON]... IDS PREFIX\n"); return 2; }
-    self[sl] = 0;
+    char buf[PATH_MAX]; const char *self = tt_runtime_exec(buf);
+    if (idlist.empty() || !pfx) { fprintf(stderr, "titania: usage: titania --redist-ui [--for NAME] [--failed ID REASON]... IDS PREFIX\n"); return 2; }
     u.self = self; u.prefix = pfx;
     for (size_t s = 0; s <= idlist.size();) {
         size_t c = idlist.find(',', s);

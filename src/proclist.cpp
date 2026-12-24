@@ -9,12 +9,14 @@
  * dead process can be removed by name without ever hitting a live one (R5). Entries of other namespaces
  * are neither used nor removed: their pids are not ours to check.
  * Next to it, <name>.t: the process's Windows threads and its handle count, kept up to date by the process itself
- * (tt_proc_page), so a snapshot of all processes reads neither /proc nor asks anybody.
+ * (tt_proc_page), so a snapshot of all processes reads neither /proc nor asks anybody; and its exit code (util/exit_code.h).
  */
 #include "proclist.h"
 #include "handle_table.h"
 #include "util/clock_sync.h"
+#include "util/exit_code.h"
 #include "util/filetime.h"
+#include "util/runtime_exe.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -60,14 +62,15 @@ static std::string entry_file(DWORD pid)
  * One writer, any number of readers without a lock; thread ids in no order, 0: a free slot.
  * shortcut: a process's threads beyond the page's room are not listed to others, make the page bigger when one has 4000 */
 struct tt_proc_page {
-    uint32_t magic, top, pad[2];   /* top: tids[top] and later were never used */
+    uint32_t magic, top;   /* top: tids[top] and later were never used */
+    tt_exit_code exit;
     uint32_t tids[4092];
     tt_handle_table table;
     tt_open_handles open[TT_HANDLE_STRIPES];
     const uint32_t *end() const { uint32_t n = __atomic_load_n(&top, __ATOMIC_ACQUIRE); return tids + (n < 4092 ? n : 4092); }   /* (another process writes it) */
     uint32_t handles() const { uint32_t n = 0; for (const tt_open_handles &o : open) n += __atomic_load_n(&o.n, __ATOMIC_RELAXED); return n; }
 };
-static_assert(sizeof(tt_proc_page) == 20608 && offsetof(tt_proc_page, table) == 16384 && offsetof(tt_proc_page, open) == 16512, "one layout for 32- and 64-bit processes");
+static_assert(sizeof(tt_proc_page) == 20608 && offsetof(tt_proc_page, exit) == 8 && offsetof(tt_proc_page, table) == 16384 && offsetof(tt_proc_page, open) == 16512, "one layout for 32- and 64-bit processes");
 static const uint32_t PAGE_MAGIC = 0x32545054;   /* "TPT2" */
 static tt_proc_page first_page;                  /* until the process has registered */
 static tt_proc_page *own_page = &first_page;     /* (atomic) */
@@ -119,7 +122,15 @@ static void publish_page(const std::string &f)
     for (uint32_t t : first_page.tids) if (t && !page_has(p, t)) page_add(p, t);
 }
 
-/* before the handle broker answers (process.cpp): who gets an answer from it finds the page too */
+bool tt_own_exit_claim(uint32_t code)
+{
+    tt_exit_code *own = &__atomic_load_n(&own_page, __ATOMIC_ACQUIRE)->exit;
+    const bool first = tt_exit_claim(own, code);
+    if (!first) tt_exit_read(own, &code);   /* (a TerminateProcess of another process: our creator hears its code) */
+    return (!tt_spawn_info || tt_spawn_claim_exit(tt_spawn_info, code)) && first;
+}
+
+/* before the process's id is told (process.cpp): who opens it finds the page */
 void tt_proclist_publish(void)
 {
     const std::string f = entry_file((DWORD)getpid());
@@ -336,21 +347,21 @@ static bool read_entry(DWORD pid, uint64_t start, tt_procinfo &out)
 /* A process that has registered itself never changes its entry: kept here, so that the calls programs poll (OpenProcess,
  * snapshots) only ask whether it still runs. */
 namespace {
-struct member { uint64_t start; tt_procinfo info; const tt_proc_page *page; };
+typedef std::shared_ptr<tt_proc_page> page_ref;   /* mapped */
+struct member { uint64_t start; tt_procinfo info; page_ref page; };
 std::unordered_map<DWORD, member> members;   /* members_lock */
 pthread_mutex_t members_lock = PTHREAD_MUTEX_INITIALIZER;
 
-const tt_proc_page *map_page(DWORD pid, uint64_t start)
+page_ref map_page(DWORD pid, uint64_t start)
 {
-    int fd = open((proc_dir() + "/" + entry_name(pid, tt_pidns_id(), start) + ".t").c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open((proc_dir() + "/" + entry_name(pid, tt_pidns_id(), start) + ".t").c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
     struct stat st;
     void *m = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= (off_t)sizeof(tt_proc_page)
-              ? mmap(NULL, sizeof(tt_proc_page), PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+              ? mmap(NULL, sizeof(tt_proc_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;   /* (written: the exit code) */
     if (fd >= 0) close(fd);
     if (m == MAP_FAILED) return nullptr;
-    if (((const tt_proc_page *)m)->magic == PAGE_MAGIC) return (const tt_proc_page *)m;
-    munmap(m, sizeof(tt_proc_page));
-    return nullptr;
+    page_ref p((tt_proc_page *)m, [](tt_proc_page *x) { munmap(x, sizeof *x); });
+    return __atomic_load_n(&p->magic, __ATOMIC_ACQUIRE) == PAGE_MAGIC ? p : nullptr;
 }
 /* (members_lock held) the running process pid when it is kept */
 member *kept(DWORD pid)
@@ -358,19 +369,22 @@ member *kept(DWORD pid)
     auto it = members.find(pid);
     if (it == members.end()) return nullptr;
     if (tt_proc_alive((pid_t)pid, it->second.start)) return &it->second;
-    if (it->second.page) munmap((void *)it->second.page, sizeof(tt_proc_page));
     members.erase(it);
     return nullptr;
 }
+tt_exit_ref exit_of(const page_ref &p) { return p ? tt_exit_ref(p, &p->exit) : nullptr; }
 }
-static bool live_member(DWORD pid, tt_procinfo &out)
+tt_exit_ref tt_proclist_exit_code(DWORD pid, uint64_t start) { return start ? exit_of(map_page(pid, start)) : nullptr; }
+static bool live_member(DWORD pid, tt_procinfo &out, tt_exit_ref *exit = nullptr)
 {
     tt::ScopedLock l(members_lock);
-    if (member *m = kept(pid)) { out = m->info; return true; }
+    if (member *m = kept(pid)) { out = m->info; if (exit) *exit = exit_of(m->page); return true; }
     uint64_t start = pid ? tt_proc_start((pid_t)pid) : 0;
     if (!start || !read_entry(pid, start, out)) return false;
     /* (no peb: its parent wrote it, not final; no page: perhaps no descriptor was left just now) */
-    if (const tt_proc_page *pg = out.peb ? map_page(pid, start) : nullptr) members[pid] = { start, out, pg };
+    page_ref pg = out.peb || exit ? map_page(pid, start) : nullptr;
+    if (exit) *exit = exit_of(pg);
+    if (pg && out.peb) members[pid] = { start, out, std::move(pg) };
     return true;
 }
 /* f(page, start time) for the page of the running process pid, also of one that is still starting. false: there is none */
@@ -379,16 +393,15 @@ template <class F> static bool with_page(DWORD pid, F f)
     for (bool again = true;; again = false) {
         {
             tt::ScopedLock l(members_lock);
-            if (const member *m = kept(pid)) { f(m->page, m->start); return true; }
+            if (const member *m = kept(pid)) { f(m->page.get(), m->start); return true; }
         }
         tt_procinfo pi;
         if (!again || !live_member(pid, pi)) return false;
         if (pi.peb) continue;   /* (live_member keeps it now) */
         const uint64_t start = tt_proc_start((pid_t)pid);
-        const tt_proc_page *pg = start ? map_page(pid, start) : nullptr;
+        const page_ref pg = start ? map_page(pid, start) : nullptr;
         if (!pg) return false;
-        f(pg, start);
-        munmap((void *)pg, sizeof *pg);
+        f(pg.get(), start);
         return true;
     }
 }
@@ -407,7 +420,11 @@ template <class F> static bool each_member(F f)
         start = strtoull(p + 1, &p, 16);
         std::string name = entry_name((DWORD)pid, ens, start);
         if (name != std::string(e->d_name, (size_t)(p - e->d_name)) || (*p && *p != '.')) continue;
-        if (!tt_proc_alive((pid_t)pid, start)) { unlinkat(dirfd(dir), e->d_name, 0); continue; }   /* a dead process's: its name is no other's */
+        if (!tt_proc_alive((pid_t)pid, start)) {   /* a dead process's: its name is no other's */
+            if (!strcmp(p, ".t") && !kill((pid_t)pid, 0)) continue;   /* (perhaps not reaped yet: its creator looks for the exit code there) */
+            unlinkat(dirfd(dir), e->d_name, 0);
+            continue;
+        }
         if (!*p) f((DWORD)pid);   /* (else its page, or an entry being written) */
     }
     closedir(dir);
@@ -428,7 +445,6 @@ std::vector<tt_procinfo> tt_proclist(void)
         bool listed = false;
         for (const tt_procinfo &p : r) listed = listed || p.pid == it->first;
         if (listed) { ++it; continue; }
-        if (it->second.page) munmap((void *)it->second.page, sizeof(tt_proc_page));
         it = members.erase(it);
     }
     return r;
@@ -439,7 +455,7 @@ uint64_t tt_process_peb(DWORD pid)
     tt_procinfo pi;
     return live_member(pid, pi) ? pi.peb : 0;
 }
-bool tt_procinfo_of(DWORD pid, tt_procinfo &out) { return live_member(pid, out); }
+bool tt_procinfo_of(DWORD pid, tt_procinfo &out, tt_exit_ref *exit) { return live_member(pid, out, exit); }
 DWORD tt_process_session(DWORD pid)
 {
     tt_procinfo pi;
@@ -452,16 +468,6 @@ rt_entry proclist_rt[8];
 int proclist_n_rt;
 pthread_once_t proclist_rt_once = PTHREAD_ONCE_INIT;
 
-bool readlink_exe_stripped(const char *link, char out[PATH_MAX])
-{
-    ssize_t n = readlink(link, out, PATH_MAX - 1);
-    if (n <= 0) return false;
-    out[n] = '\0';
-    static const char del[] = " (deleted)";
-    if ((size_t)n > sizeof del - 1 && !strcmp(out + n - (sizeof del - 1), del))
-        out[n - (sizeof del - 1)] = '\0';
-    return true;
-}
 void proclist_rt_init(void)
 {
     auto add = [](const char *p, bool is_link) {
@@ -470,7 +476,7 @@ void proclist_rt_init(void)
         if (stat(p, &st) != 0) return;
         rt_entry &r = proclist_rt[proclist_n_rt++];
         r.dev = st.st_dev; r.ino = st.st_ino; r.path[0] = '\0';
-        if (is_link) { if (!readlink_exe_stripped(p, r.path)) r.path[0] = '\0'; }
+        if (is_link) { if (!tt_exe_link_path(p, r.path)) r.path[0] = '\0'; }
         else if (!realpath(p, r.path)) r.path[0] = '\0';
     };
     add("/proc/self/exe", true);
@@ -506,7 +512,7 @@ static WCHAR *host_parent_image(DWORD pid)
     if (stat(proc_exe, &tgt_st) != 0) return nullptr;
     for (int i = 0; i < proclist_n_rt; i++)
         if (proclist_rt[i].dev == tgt_st.st_dev && proclist_rt[i].ino == tgt_st.st_ino) return nullptr;
-    if (!readlink_exe_stripped(proc_exe, target)) return nullptr;
+    if (!tt_exe_link_path(proc_exe, target)) return nullptr;
     for (int i = 0; i < proclist_n_rt; i++)
         if (proclist_rt[i].path[0] && !strcmp(proclist_rt[i].path, target)) return nullptr;
     char *win = tt_unix_to_win(target);
@@ -615,7 +621,7 @@ tt_scope tt_thread_scope(DWORD tid, pid_t *owner)
     if (page_has(__atomic_load_n(&own_page, __ATOMIC_ACQUIRE), tid)) { *owner = getpid(); return TT_SCOPE_PREFIX; }
     {
         tt::ScopedLock l(members_lock);
-        for (auto &m : members) if (m.second.page && page_has(m.second.page, tid)) { *owner = (pid_t)m.first; break; }
+        for (auto &m : members) if (m.second.page && page_has(m.second.page.get(), tid)) { *owner = (pid_t)m.first; break; }
         if (*owner && kept((DWORD)*owner)) return TT_SCOPE_PREFIX;
     }
     pid_t pid = thread_group(tid);
@@ -626,7 +632,7 @@ tt_scope tt_thread_scope(DWORD tid, pid_t *owner)
         live_member((DWORD)pid, pi);
         tt::ScopedLock l(members_lock);
         member *m = kept((DWORD)pid);
-        if (m && m->page && !page_has(m->page, tid)) s = TT_SCOPE_NONE;
+        if (m && m->page && !page_has(m->page.get(), tid)) s = TT_SCOPE_NONE;
     } else if (s == TT_SCOPE_HOST && pid != (pid_t)tid) s = TT_SCOPE_NONE;   /* (the one thread it is listed with) */
     *owner = s ? pid : 0;
     return s;

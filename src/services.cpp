@@ -21,6 +21,7 @@
 #include "fingerprint.h"
 #include "proclist.h"
 #include "util/fd_io.h"
+#include "util/runtime_exe.h"
 #include "util/flock_ns.h"
 #include "util/poll_eintr.h"
 #include "util/k32_alloc.h"
@@ -1783,9 +1784,7 @@ static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, in
     /* System service hosts (services.exe, svchost.exe) are always 64-bit System32 on 64-bit Windows, even when
      * started by a 32-bit WOW64 process (bug: Battle.net Launcher spawned SysWOW64\services.exe/svchost.exe). */
     char runtime[PATH_MAX] = {}, self_exe[PATH_MAX] = {};
-    ssize_t sl = readlink("/proc/self/exe", self_exe, sizeof self_exe - 1);
-    if (sl <= 0) return ENOENT;
-    self_exe[sl] = 0;
+    if (!tt_exe_link_path("/proc/self/exe", self_exe)) return ENOENT;   /* (the environment's TITANIA32) */
     bool use_64 = TT_64;
     if (!TT_64) {
         extern bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);
@@ -1803,7 +1802,8 @@ static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, in
             }
         }
     }
-    if (!runtime[0]) snprintf(runtime, sizeof runtime, "%s", self_exe);
+    char exec[PATH_MAX];
+    const char *file = runtime[0] ? runtime : tt_runtime_exec(exec);
     struct HostRedirGuard {
         DWORD saved;
         explicit HostRedirGuard(bool off) : saved(tt_wow64_fsredir_off) { if (off) tt_wow64_fsredir_off = true; }
@@ -1843,7 +1843,7 @@ static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, in
     sigset_t none, all; sigemptyset(&none); sigfillset(&all);
     posix_spawnattr_setsigmask(&at, &none); posix_spawnattr_setsigdefault(&at, &all);
     posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-    int r = posix_spawn(pid, runtime, &fa, &at, argv.data(), envp.data());
+    int r = posix_spawn(pid, file, &fa, &at, argv.data(), envp.data());
     posix_spawn_file_actions_destroy(&fa); posix_spawnattr_destroy(&at);
     if (r) free(exe);
     else *unix_exe = exe;
