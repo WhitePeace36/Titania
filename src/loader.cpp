@@ -750,13 +750,32 @@ static tt_module *builtin_by_lname(const char *lname)
     tt::ModListRead rd;
     return builtin_by_lname_locked(lname);
 }
-std::string tt_loader::in_program_dir(const char *name)
+static bool amd64_image(const char *path);
+std::string tt_loader::in_program_dir(const char *name, bool load)
 {
     std::string at;
     if (!name[0] || name[0] == '\\' || name[0] == '/' || name[1] == ':' || !tt_main_module || !tt_main_module->win_path) return at;
     if (char *exe = tt_w2u(tt_main_module->win_path, -1)) { at = exe; free(exe); }
     at.resize(at.rfind('\\') + 1);
     if (at.empty()) return at;
+    at += name;
+    char *up = dll_unix_path(at.c_str(), true);
+    if (!up || access(up, F_OK) || (load && amd64_image(up))) at.clear();
+    free(up);
+    return at;
+}
+/* the same for the current folder, "C:sub\x.dll" of its drive included: one read of it, another thread may change it at any moment */
+static std::string in_current_dir(const char *name)
+{
+    char *cur = tt_cwd_get();
+    std::string at = cur ? cur : "";
+    free(cur);
+    if (name[1] == ':') {
+        if (at[0] == 0 || at[1] != ':' || tt_ascii_tolower(at[0]) != tt_ascii_tolower(name[0])) return "";
+        name += 2;
+    }
+    if (at.empty()) return at;
+    if (at.back() != '\\') at += '\\';
     at += name;
     char *up = dll_unix_path(at.c_str(), true);
     if (!up || access(up, F_OK)) at.clear();
@@ -6277,8 +6296,12 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     bool rel_subpath = by_path && name[0] != '\\' && name[0] != '/' && !(isalpha((unsigned char)name[0]) && name[1] == ':');
     bool restrict_rel = rel_subpath && ((explicit_search_path && *explicit_search_path) ||
                         (load_flags & 0x1f00) || (!(load_flags & 8) && (tt_default_dll_dirs() & 0x1e00)));
-    std::string in_prog;   /* a relative path becomes a full one here, once: the file and the module's name come from the same */
-    if (rel_subpath && !restrict_rel && !current_first && !(in_prog = in_program_dir(name)).empty()) name = in_prog.c_str();
+    std::string full_name;   /* a relative path becomes a full one here, once: the file and the module's name come from the same */
+    if (by_path && !restrict_rel && name[0] != '\\' && name[0] != '/' && (rel_subpath || (name[2] != '\\' && name[2] != '/'))) {
+        if (rel_subpath && !current_first) full_name = in_program_dir(name, true);
+        if (full_name.empty()) full_name = in_current_dir(name);
+        if (!full_name.empty()) name = full_name.c_str();
+    }
     char lname[64];
     if (!from_apiset && strlen(name) < sizeof lname && strlen(apiset_lname) < sizeof lname - 4) strcpy(lname, apiset_lname);   /* (neither was cut) */
     else base_name_lower(name, lname, sizeof lname, true);

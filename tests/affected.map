@@ -10646,7 +10646,7 @@ src/http.cpp                   ^test_http_upload_1440\b
 src/winhttp.cpp                ^test_http_upload_1440\b
 src/wininet.cpp                ^test_http_upload_1440\b
 src/urlmon.cpp                 ^test_http_upload_1440\b
-# UNL-1, 2, 5, LOAD-4, 7, 15, W19-154, NCD-3
+# UNL-1, 2, 5, LOAD-7, 15, W19-154, NCD-3
 src/loader*.cpp                ^test_loader_3_1440\b
 src/loader_internal.h          ^test_loader_3_1440\b
 include/module_lookup.h        ^test_loader_3_1440 path\b

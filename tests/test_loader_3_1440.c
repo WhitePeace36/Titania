@@ -302,6 +302,11 @@ static void put(const char *dir, const char *name, char mark)
     ReadFile(f, data, sizeof data, &n, NULL);
     CloseHandle(f);
     data[0x3A] = mark;
+    if (mark == 'w') {   /* a 64-bit file */
+        IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(data + ((IMAGE_DOS_HEADER *)data)->e_lfanew);
+        nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+        nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    }
     snprintf(p, sizeof p, "%s\\%s\\%s", tmp, dir, name);
     f = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     CHECK(n && n < sizeof data && WriteFile(f, data, n, &n, NULL), "%s: %lu", p, GetLastError());
@@ -309,9 +314,11 @@ static void put(const char *dir, const char *name, char mark)
 }
 static void names(void)
 {
-    static const char *const dirs[] = { "prog", "prog\\sub", "cur", "cur\\sub" };
+    static const char *const dirs[] = { "prog", "prog\\sub", "cur", "cur\\sub", "cur2", "cur2\\sub" };
     char p[MAX_PATH + 40], cmd[2 * MAX_PATH], cur[MAX_PATH + 40];
-    for (int i = 0; i < 4; i++) { snprintf(p, sizeof p, "%s\\%s", tmp, dirs[i]); CreateDirectoryA(p, NULL); put(dirs[i], "x.dll", i < 2 ? 'p' : 'c'); }
+    for (int i = 0; i < 6; i++) { snprintf(p, sizeof p, "%s\\%s", tmp, dirs[i]); CreateDirectoryA(p, NULL); put(dirs[i], "x.dll", i < 2 ? 'p' : 'c'); }
+    put("cur\\sub", "flip.dll", 'c'); put("cur2\\sub", "flip.dll", 'd');
+    put("prog\\sub", "wide.dll", 'w'); put("cur\\sub", "wide.dll", 'c');
     put("prog", "onlyp.dll", 'p'); put("prog\\sub", "onlyp.dll", 'p'); put("cur", "noext", 'c');
     snprintf(cmd, sizeof cmd, "%s\\test_loader_3_1440.exe", here);
     snprintf(p, sizeof p, "%s\\prog\\names.exe", tmp);
@@ -325,6 +332,14 @@ static void names(void)
     WaitForSingleObject(pi.hProcess, 10000);
     GetExitCodeProcess(pi.hProcess, &code);
     CHECK(code == 0, "the program ended with %lx", code);
+}
+static LONG stop_flip;
+static DWORD WINAPI flip(void *cur)
+{
+    char other[MAX_PATH + 1];
+    snprintf(other, sizeof other, "%s2", (char *)cur);
+    while (!stop_flip) { SetCurrentDirectoryA(other); SetCurrentDirectoryA(cur); }
+    return 0;
 }
 static void names_in(void)
 {
@@ -364,6 +379,31 @@ static void names_in(void)
             if (m) FreeLibrary(m);
         }
     }
+#ifndef _WIN64   /* the 64-bit file in the program's folder is passed over, as for a bare name; as a data file it is good */
+    HMODULE w = LoadLibraryA("sub\\wide.dll");
+    CHECK(w && ((const char *)w)[0x3A] == 'c' && GetModuleHandleA("sub\\wide.dll") == w, "a 64-bit file in the program's folder: %p, error %lu", (void *)w, GetLastError());
+    if (w) FreeLibrary(w);
+    w = LoadLibraryExA("sub\\wide.dll", NULL, LOAD_LIBRARY_AS_DATAFILE);
+    CHECK(w && ((const char *)((ULONG_PTR)w & ~(ULONG_PTR)3))[0x3A] == 'w', "the 64-bit file as data: %p, error %lu", (void *)w, GetLastError());
+    if (w) FreeLibrary(w);
+#endif
+    /* another thread changes the current folder: the module's name is the file that was loaded */
+    HANDLE t = CreateThread(NULL, 0, flip, cur, 0, NULL);
+    int seen_in[2] = { 0, 0 }, wrong = 0;
+    for (int i = 0; i < 200 || (i < 20000 && (!seen_in[0] || !seen_in[1])); i++) {
+        char file[MAX_PATH] = "", drive[] = "?:sub\\flip.dll";
+        drive[0] = cur[0];
+        HMODULE m = LoadLibraryA(i & 1 ? drive : "sub\\flip.dll");
+        if (!m) { wrong++; continue; }
+        const int second = ((const char *)m)[0x3A] == 'd';
+        seen_in[second]++;
+        GetModuleFileNameA(m, file, sizeof file);
+        wrong += second != (strstr(file, "\\cur2\\sub\\flip.dll") != NULL);
+        FreeLibrary(m);
+    }
+    stop_flip = 1;
+    WaitForSingleObject(t, 20000);
+    CHECK(!wrong && seen_in[0] && seen_in[1], "the folder changes: %d wrong names, files of the folders %d and %d", wrong, seen_in[0], seen_in[1]);
 }
 
 int main(int argc, char **argv)
