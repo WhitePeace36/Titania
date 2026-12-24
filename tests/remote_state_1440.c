@@ -5,12 +5,13 @@
  *   bases: prints where the system DLLs lie and what Linux calls the process; tests/run_tests.sh compares starts with a
  *          different address space
  *   quick ["Z:..."]: with TITANIA_TEST_HB_ACCEPT_DELAY=400 set (each answer takes 400 ms): what needs no answer is quick
- *   monitor: with TITANIA_TEST_HB_ACCEPT_DELAY=4000 set: a slow process does not keep the end of another one back
+ *   reads, or its halves reads-guard and reads-noaccess ["Z:..."]: the same for reads that fail
+ *   monitor: with TITANIA_TEST_HB_ACCEPT_DELAY=1800 set: a slow process does not keep the end of another one back
  *   look:  with TITANIA_TEST_LOOK_DELAY set: the child gets on and ends while we look at it
  *   slow:  with TITANIA_TEST_HB_BUSY set: the child's broker serves its first request late
  *   dlls:  with TITANIA_TEST_SLOW_DLL=<a DLL>: what another process reads of a DLL while and after the child loads it
  *   early: with TITANIA_TEST_DIR_RACE=win32u: a process's broker still builds an export directory for another one when its program begins
- *   late:  with TITANIA_TEST_HB_WORK_DELAY=200, its STOPME/CONTME lines obeyed (tests/run_tests.sh): a call that failed because
+ *   late-stopped, -threads, -process, -debugger, -new, -memory: with TITANIA_TEST_HB_WORK_DELAY=200, its STOPME/CONTME lines obeyed (tests/run_tests.sh): a call that failed because
  *          the child was stopped from Linux for 350 ms is not done afterwards
  *   gen:   its STOPME/CONTME lines obeyed: a failed read is not remembered longer than it is true
  *   keep:  with TITANIA_TEST_HB_ACCEPT_DELAY=40: queries do not connect to the child each time
@@ -483,11 +484,18 @@ static void test_quick(const char *program)
     if (wow) CHECK(!SetProcessWorkingSetSize(pi.hProcess, 1234567, big + 5) && GetLastError() == ERROR_INVALID_PARAMETER && GetProcessWorkingSetSize(pi.hProcess, &mn, &mx) && mx == 7654321);
     else CHECK(SetProcessWorkingSetSize(pi.hProcess, 1234567, big + 5) && GetProcessWorkingSetSize(pi.hProcess, &mn, &mx) && mn == 1234567 && mx == big + 5);
 #endif
+    finish(&pi);
+}
+static void test_reads(const char *program, int from, int to)
+{
+    PROCESS_INFORMATION pi;
+    if (!start(program, "idle", DETACHED_PROCESS, &pi)) return;   /* (without a console it asks us for nothing) */
+    CHECK(wait_for(&sh->ready));
     /* bug: a failed read of memory that is there but not to be read asked the child each time */
     static const DWORD prot[2] = { PAGE_READWRITE | PAGE_GUARD, PAGE_NOACCESS };
     BYTE *a = VirtualAllocEx(pi.hProcess, NULL, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE), b[0x2000];
     CHECK(a != NULL);
-    for (int i = 0; a && i < 2; i++) {
+    for (int i = from; a && i < to; i++) {
         DWORD old; SIZE_T n;
         CHECK(VirtualProtectEx(pi.hProcess, a, 0x4000, prot[i], &old));
         CHECK(!ReadProcessMemory(pi.hProcess, a + 0x10, b, sizeof b, &n));
@@ -502,12 +510,12 @@ static void test_monitor(void)
 {
     PROCESS_INFORMATION pi, own; DWORD code = 0; STARTUPINFOA si = { sizeof si };
     char cmd[2 * MAX_PATH + 100];
-    if (!start(self, "end77", 0, &pi)) return;
+    if (!start(self, "end77", DETACHED_PROCESS, &pi)) return;   /* (a child with a console asks us for it, and we are slow too) */
     CHECK(wait_for(&sh->ready));
     HANDLE t = OpenThread(SYNCHRONIZE | THREAD_QUERY_INFORMATION, FALSE, (DWORD)sh->wait_tid);
     CHECK(t != NULL);
     snprintf(cmd, sizeof cmd, "\"%s\" child %s nap", self, map_name);
-    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &own));
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &si, &own));
     CHECK(wait_for(&sh->spin_tid));
     FILETIME before, after, ft[4];
     GetSystemTimeAsFileTime(&before);
@@ -515,6 +523,7 @@ static void test_monitor(void)
     Sleep(200);
     sh->pad = 1;                        /* then our child */
     CHECK(WaitForSingleObject(own.hProcess, 2000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(t, 0) == WAIT_TIMEOUT);   /* (TITANIA_TEST_HB_ACCEPT_DELAY: the slow process has not answered yet) */
     GetSystemTimeAsFileTime(&after);
     CHECK(GetExitCodeProcess(own.hProcess, &code) && code == 7);
     CHECK(WaitForSingleObject(t, 60000) == WAIT_OBJECT_0);
@@ -704,14 +713,14 @@ static int threads_of(DWORD pid)
 }
 static volatile LONG poke_end;
 static DWORD WINAPI poke(void *t) { for (int i = 0; i < 80 && !poke_end; i++) { SuspendThread(t); ResumeThread(t); Sleep(50); } return 0; }
-/* bug: a call that had been told it failed was done all the same, when the stop came while the child worked on it */
-static void test_late(void)
+/* bug: a call that had been told it failed was done all the same, when the stop came while the child worked on it. In six parts,
+ * each with a child of its own */
+#define LATE_BEGIN PROCESS_INFORMATION pi; BOOL ok; if (!start(self, "idle", 0, &pi)) return; CHECK(wait_for(&sh->ready)); \
+    HANDLE w = OpenThread(THREAD_ALL_ACCESS, FALSE, (DWORD)sh->wait_tid), p = pi.hProcess, me = GetCurrentProcess(); (void)me; CHECK(w != NULL)
+#define LATE_END CloseHandle(w); finish(&pi)
+static void late_stopped(void)
 {
-    PROCESS_INFORMATION pi; BOOL ok; DWORD n0 = 0, n1 = 0; MEMORY_BASIC_INFORMATION m; HANDLE d = NULL, d2 = NULL;
-    if (!start(self, "idle", 0, &pi)) return;
-    CHECK(wait_for(&sh->ready));
-    HANDLE w = OpenThread(THREAD_ALL_ACCESS, FALSE, (DWORD)sh->wait_tid), p = pi.hProcess, me = GetCurrentProcess();
-    CHECK(w != NULL);
+    LATE_BEGIN; DWORD n0 = 0, n1 = 0; HANDLE d = NULL;
     /* bug: with the child stopped these two said 1 and were not done */
     linux_stop(pi.dwProcessId, TRUE);
     SetLastError(0); CHECK(SuspendThread(w) == (DWORD)-1 && GetLastError() == ERROR_ACCESS_DENIED);
@@ -732,11 +741,24 @@ static void test_late(void)
     CHECK(pResumeProcess(p) == 0);
     CHECK(ResumeThread(w) == 0 && ResumeThread(pi.hThread) == 0);
 
+    CHECK(GetProcessHandleCount(p, &n0));
+    STOPPED(ok, DuplicateHandle(me, me, p, &d, 0, FALSE, DUPLICATE_SAME_ACCESS), DuplicateHandle(p, d, NULL, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE));
+    CHECK(GetProcessHandleCount(p, &n1) && n1 == n0);
+    LATE_END;
+}
+static void late_threads(void)
+{
+    LATE_BEGIN;
     STOPPED(ok, SuspendThread(w) != (DWORD)-1, ResumeThread(w));
     CHECK(ResumeThread(w) == 0);
     CHECK(SuspendThread(w) == 0);
     STOPPED(ok, ResumeThread(w) != (DWORD)-1, SuspendThread(w));
     CHECK(ResumeThread(w) == 1);
+    LATE_END;
+}
+static void late_process(void)
+{
+    LATE_BEGIN;
     STOPPED(ok, pSuspendProcess(p) == 0, pResumeProcess(p));
     CHECK(ResumeThread(w) == 0 && counting(60000));
     CHECK(pSuspendProcess(p) == 0);
@@ -744,34 +766,51 @@ static void test_late(void)
     CHECK(ResumeThread(w) == 1 && !counting(100) && ResumeThread(pi.hThread) == 1 && counting(60000));
     STOPPED(ok, SuspendThread(pi.hThread) != (DWORD)-1, ResumeThread(pi.hThread));
     CHECK(ResumeThread(pi.hThread) == 0);
+    LATE_END;
+}
+static void new_threads(HANDLE p, DWORD pid, int from)
+{
     /* a new thread, stopped while it is made (stop_at 60) and while it is let go (260): none, or one that runs. Bug: there was
-     * one, and it stayed suspended for good */
-    const int nt = threads_of(pi.dwProcessId);
+     * one, and it stayed suspended for good. Half of the six (from 0 or 3); when that made none, the others too */
+    const int nt = threads_of(pid);
     LPTHREAD_START_ROUTINE f = (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleA("kernel32.dll"), "Sleep");
     int made = 0;
     CHECK(nt > 0);
-    for (int i = 0; i < 6; i++) {
+    for (int i = from; i < from + 3 || (!made && i < from + 6); i++) {
         stop_at = i & 1 ? 260 : 60;
-        HANDLE st = CreateThread(NULL, 0, stop_350, (void *)(ULONG_PTR)pi.dwProcessId, 0, NULL);
+        HANDLE st = CreateThread(NULL, 0, stop_350, (void *)(ULONG_PTR)pid, 0, NULL);
         HANDLE t = CreateRemoteThread(p, NULL, 0, f, (void *)1000, 0, NULL);
         WaitForSingleObject(st, INFINITE); CloseHandle(st);
         if (t) { made++; CHECK(WaitForSingleObject(t, 6000) == WAIT_OBJECT_0); CloseHandle(t); }
-        int now = threads_of(pi.dwProcessId);
-        for (int k = 0; k < 500 && now != nt; k++) { Sleep(10); now = threads_of(pi.dwProcessId); }
+        int now = threads_of(pid);
+        for (int k = 0; k < 500 && now != nt; k++) { Sleep(10); now = threads_of(pid); }
         if (now != nt) printf("%d threads, %d before\n", now, nt);
         CHECK(now == nt);
     }
     CHECK(made);
     stop_at = 60;
+}
+static void late_debugger(void)
+{
+    LATE_BEGIN;
+    new_threads(p, pi.dwProcessId, 0);
     /* bug: the end of a debugger that had been told it could not attach ended the child */
     STOPPED(ok, DebugActiveProcess(pi.dwProcessId), DebugActiveProcessStop(pi.dwProcessId));
     CHECK(WaitForSingleObject(p, 300) == WAIT_TIMEOUT && counting(60000));
     BOOL dbg = TRUE;
     for (int i = 0; i < 500 && dbg; i++) { CHECK(CheckRemoteDebuggerPresent(p, &dbg)); if (dbg) Sleep(10); }
     CHECK(!dbg);
-    CHECK(GetProcessHandleCount(p, &n0));
-    STOPPED(ok, DuplicateHandle(me, me, p, &d, 0, FALSE, DUPLICATE_SAME_ACCESS), DuplicateHandle(p, d, NULL, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE));
-    CHECK(GetProcessHandleCount(p, &n1) && n1 == n0);
+    LATE_END;
+}
+static void late_new(void)
+{
+    LATE_BEGIN; (void)ok;
+    new_threads(p, pi.dwProcessId, 3);
+    LATE_END;
+}
+static void late_memory(void)
+{
+    LATE_BEGIN; MEMORY_BASIC_INFORMATION m; HANDLE d = NULL, d2 = NULL;
     HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
     CHECK(DuplicateHandle(me, ev, p, &d, EVENT_MODIFY_STATE, TRUE, 0));
     STOPPED(ok, DuplicateHandle(p, d, me, &d2, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE), CloseHandle(d2); DuplicateHandle(me, ev, p, &d, EVENT_MODIFY_STATE, TRUE, 0));
@@ -787,8 +826,7 @@ static void test_late(void)
     STOPPED(ok, (v = a, vs = 0, pMapView(s, p, &v, 0, 0, NULL, &vs, 2 /* ViewUnmap */, 0, PAGE_READWRITE)) == 0, pUnmapView(p, a));
     CHECK(VirtualQueryEx(p, a, &m, sizeof m) == sizeof m && m.State == MEM_FREE);
     CloseHandle(s);
-    CloseHandle(w);
-    finish(&pi);
+    LATE_END;
 }
 /* bug: a process that ended because of the call, before it had answered, made the call fail. As recorded on Windows 11 (sweep192
  * remote.*, resume.*, each always so): the three ways to make a thread that ends the process at once, in a process that runs or
@@ -1026,11 +1064,19 @@ int main(int argc, char **argv)
     if (!strcmp(mode, "slow")) test_slow();
     else if (!strcmp(mode, "look")) test_look();
     else if (!strcmp(mode, "quick")) test_quick(prog);
+    else if (!strcmp(mode, "reads")) test_reads(prog, 0, 2);
+    else if (!strcmp(mode, "reads-guard")) test_reads(prog, 0, 1);
+    else if (!strcmp(mode, "reads-noaccess")) test_reads(prog, 1, 2);
     else if (!strcmp(mode, "monitor")) test_monitor();
     else if (!strcmp(mode, "dlls")) test_dlls();
     else if (!strcmp(mode, "early")) test_early();
     else if (!strcmp(mode, "gen")) test_gen();
-    else if (!strcmp(mode, "late")) test_late();
+    else if (!strcmp(mode, "late-stopped")) late_stopped();
+    else if (!strcmp(mode, "late-threads")) late_threads();
+    else if (!strcmp(mode, "late-process")) late_process();
+    else if (!strcmp(mode, "late-debugger")) late_debugger();
+    else if (!strcmp(mode, "late-new")) late_new();
+    else if (!strcmp(mode, "late-memory")) late_memory();
     else if (!strcmp(mode, "keep")) test_keep();
     else if (!strcmp(mode, "askers")) test_askers();
     else if (!strcmp(mode, "closed")) test_closed();
