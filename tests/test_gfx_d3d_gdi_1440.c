@@ -67,10 +67,28 @@ static int disasm_has_ineg_to_tof(const char *txt, size_t len)
             if (strncmp(m, "utof ", 5) == 0 || strncmp(m, "itof ", 5) == 0) {
                 const char *mc = strchr(m + 5, ',');
                 if (mc) {
+                    const char *tdst = m + 5;
+                    size_t tdlen = (size_t)(mc - tdst);
                     mc++;
                     while (*mc == ' ') mc++;
-                    if (strncmp(mc, dst, dlen) == 0 && (mc[dlen] == '\0' || mc[dlen] == '\r' || mc[dlen] == ' '))
+                    if (strncmp(mc, dst, dlen) == 0 && (mc[dlen] == '\0' || mc[dlen] == '\r' || mc[dlen] == ' ')) {
+                        /* Case B2 un-negate repair: ineg d, y; utof/itof d, d; mov[_sat] d, -d */
+                        if (j == i + 1 && tdlen == dlen && strncmp(tdst, dst, dlen) == 0 && j + 1 < nl) {
+                            const char *nx = lines[j + 1];
+                            while (*nx == ' ' || *nx == '\t') nx++;
+                            const char *rest = NULL;
+                            if (strncmp(nx, "mov ", 4) == 0) rest = nx + 4;
+                            else if (strncmp(nx, "mov_sat ", 8) == 0) rest = nx + 8;
+                            if (rest && strncmp(rest, dst, dlen) == 0 && rest[dlen] == ',') {
+                                const char *ns = rest + dlen + 1;
+                                while (*ns == ' ') ns++;
+                                if (*ns == '-' && strncmp(ns + 1, dst, dlen) == 0 &&
+                                    (ns[1 + dlen] == '\0' || ns[1 + dlen] == '\r' || ns[1 + dlen] == ' '))
+                                    break;
+                            }
+                        }
                         return 1;
+                    }
                 }
             }
             /* Stop if instruction j overwrites dst (e.g. iadd r0.w, ... before utof r0.w, r0.w) */
@@ -251,6 +269,49 @@ static void part_d3dc(void)
                 if (abs((int)px[0] - 179) > 2 || abs((int)px[1] - 153) > 2 || abs((int)px[2] - 153) > 2 || px[3] != 255)
                     printf("FAIL ps_math rendered (%u,%u,%u,%u), want (~179,~153,~153,255)\n", px[0], px[1], px[2], px[3]);
                 CHECK(abs((int)px[0] - 179) <= 2 && abs((int)px[1] - 153) <= 2 && abs((int)px[2] - 153) <= 2 && px[3] == 255);
+
+                /* Review #212 pins: high temp r66 (>= 64, self-clobbered vector ineg + iadd + utof),
+                 * vector CSE uint2/float2 sub, and saturate(1.0 - u) */
+                {
+                    char src_r66[12288];
+                    char *q = src_r66;
+                    q += sprintf(q, "cbuffer C : register(b0) { float4 v[68]; uint4 u; };\nfloat4 main() : SV_Target {\n");
+                    for (int k = 0; k < 66; k++)
+                        q += sprintf(q, "  float4 t%d = v[%d] * v[%d];\n", k, k, (k + 1) % 68);
+                    q += sprintf(q, "  uint x = u.x + 1u;\n  uint d = u.y - x;\n  float g = v[67].x - x;\n  float4 s = 0;\n");
+                    for (int k = 0; k < 66; k++)
+                        q += sprintf(q, "  s += t%d;\n", k);
+                    q += sprintf(q, "  return float4((float)d * 0.1, g * 0.1, saturate(1.0 - (u.x & 1u)) + s.x * 0.0, 1);\n}\n");
+                    ID3DBlob *b_r66 = compile_check(comp, dis, "ps_r66", src_r66, "ps_5_0");
+                    if (b_r66) {
+                        struct { float v[68][4]; uint32_t u[4]; } cb66;
+                        memset(&cb66, 0, sizeof cb66);
+                        cb66.v[67][0] = 10.0f;
+                        cb66.u[0] = 2u; cb66.u[1] = 9u; /* x=3, d=6 -> 0.6 (~153), g=7 -> 0.7 (~179), sat(1-0)=1 (255) */
+                        CHECK(draw_and_sample_px(dev, ctx, rtv, rt, stg, b_bug, b_r66, &cb66, sizeof cb66, px));
+                        if (abs((int)px[0] - 153) > 2 || abs((int)px[1] - 179) > 2 || px[2] != 255)
+                            printf("FAIL ps_r66 rendered (%u,%u,%u,%u), want (~153,~179,255,255)\n", px[0], px[1], px[2], px[3]);
+                        CHECK(abs((int)px[0] - 153) <= 2 && abs((int)px[1] - 179) <= 2 && px[2] == 255);
+                        ID3D10Blob_Release(b_r66);
+                    }
+                    static const char *ps_vcse =
+                        "cbuffer C : register(b0) { uint2 a; uint2 b; float2 f; float2 pad; };\n"
+                        "float4 main() : SV_Target {\n"
+                        "  uint2 d = a - b;\n"
+                        "  float2 g = f - b;\n"
+                        "  return float4(d.x * 0.1, g.y * 0.1, d.y * 0.1, saturate(g.x * 0.1));\n"
+                        "}";
+                    ID3DBlob *b_vcse = compile_check(comp, dis, "ps_vcse", ps_vcse, "ps_5_0");
+                    if (b_vcse) {
+                        struct { uint32_t a[2], b[2]; float f[4]; } cbv = { { 10u, 8u }, { 4u, 3u }, { 9.0f, 7.0f, 0, 0 } };
+                        /* d=(6,5), g=(5,4) -> RGBA = (0.6, 0.4, 0.5, 0.5) = (~153, ~102, ~128, ~128) */
+                        CHECK(draw_and_sample_px(dev, ctx, rtv, rt, stg, b_bug, b_vcse, &cbv, sizeof cbv, px));
+                        if (abs((int)px[0] - 153) > 2 || abs((int)px[1] - 102) > 2 || abs((int)px[2] - 128) > 2 || abs((int)px[3] - 128) > 2)
+                            printf("FAIL ps_vcse rendered (%u,%u,%u,%u), want (~153,~102,~128,~128)\n", px[0], px[1], px[2], px[3]);
+                        CHECK(abs((int)px[0] - 153) <= 2 && abs((int)px[1] - 102) <= 2 && abs((int)px[2] - 128) <= 2 && abs((int)px[3] - 128) <= 2);
+                        ID3D10Blob_Release(b_vcse);
+                    }
+                }
             }
             if (rtv) ID3D11RenderTargetView_Release(rtv);
             if (stg) ID3D11Texture2D_Release(stg);

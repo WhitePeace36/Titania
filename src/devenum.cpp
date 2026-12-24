@@ -2177,7 +2177,7 @@ bool tt_devenum_nic(const std::string &ifname, tt_devenum_nic_info &out)
         id = fmt("USB\\VID_%04X&PID_%04X", hex("/device/../idVendor"), hex("/device/../idProduct"));
     out.instance_id = id + "\\" + tt_fp::hex(tt_fp::machine_hash(ifname.c_str()), 8);
     char vn[128] = "", dn[128] = "";
-    if (ven) tt_pci_names((uint16_t)ven, (uint16_t)dev, vn, sizeof vn, dn, sizeof dn);
+    if (ven) tt_pci_ids_names((uint16_t)ven, (uint16_t)dev, vn, sizeof vn, dn, sizeof dn);
     out.mfg = vn;
     out.desc = *dn ? dn : !ifname.compare(0, 2, "wl") ? "Wireless Network Adapter" : "Ethernet Adapter";
     out.service.clear();

@@ -776,8 +776,11 @@ static_assert(sizeof(vk_gpu_cache_hdr) == 48, "fixed-width cross-arch cache head
 static uint64_t vk_gpu_env_hash(void)
 {
     uint64_t h = TT_FNV1A_64_OFFSET;
+    uint32_t ptr_sz = (uint32_t)sizeof(void *);
+    h = tt_fnv1a_64_update(h, &ptr_sz, sizeof ptr_sz);
     static const char *const vars[] = {
-        "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_LOADER_DRIVERS_SELECT",
+        "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_DRIVER_FILES",
+        "VK_LOADER_DRIVERS_SELECT", "VK_LOADER_DRIVERS_DISABLE",
         "MESA_VK_DEVICE_SELECT", "DRI_PRIME", "TITANIA_GPU_PREFERENCE",
     };
     for (const char *v : vars) {
@@ -807,6 +810,8 @@ static int vk_type_rank(uint32_t t)
     return 4;
 }
 
+extern "C" { void tt_nostop_refresh(void); }
+
 static void probe_vk_gpu_names(std::vector<vk_gpu_name_rec> &out)
 {
     out.clear();
@@ -815,6 +820,7 @@ static void probe_vk_gpu_names(std::vector<vk_gpu_name_rec> &out)
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     if (!lib) return;
+    tt_nostop_refresh();
     auto gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
     auto create = gipa ? (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance") : nullptr;
     VkInstance inst = VK_NULL_HANDLE;
@@ -824,6 +830,7 @@ static void probe_vk_gpu_names(std::vector<vk_gpu_name_rec> &out)
         dlclose(lib);
         return;
     }
+    tt_nostop_refresh();
     auto destroy = (PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance");
     auto enum_pd = (PFN_vkEnumeratePhysicalDevices)gipa(inst, "vkEnumeratePhysicalDevices");
     auto get_p2 = (PFN_vkGetPhysicalDeviceProperties2)gipa(inst, "vkGetPhysicalDeviceProperties2");
@@ -833,7 +840,8 @@ static void probe_vk_gpu_names(std::vector<vk_gpu_name_rec> &out)
     if (enum_pd && enum_pd(inst, &n, NULL) == VK_SUCCESS && n > 0) {
         if (n > 32) n = 32;
         std::vector<VkPhysicalDevice> pds(n);
-        if (enum_pd(inst, &n, pds.data()) == VK_SUCCESS) {
+        VkResult er = enum_pd(inst, &n, pds.data());
+        if (er == VK_SUCCESS || er == VK_INCOMPLETE) {
             pds.resize(n);
             for (VkPhysicalDevice pd : pds) {
                 bool have_pci = false;
@@ -959,6 +967,11 @@ void tt_display_gpu_name(bool is_pci, bool has_bdf, uint32_t domain, uint32_t bu
     vk_gpu_name_lookup(is_pci, has_bdf, domain, bus, dev, func, ven, did, dname, dn);
     if (dname && dn && !dname[0]) snprintf(dname, dn, "Microsoft Basic Display Adapter");
     if (vname && vn && !vname[0]) snprintf(vname, vn, "(Standard display types)");
+}
+
+void tt_pci_ids_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *dname, size_t dn)
+{
+    pci_names(ven, dev, vname, vn, dname, dn);
 }
 
 void tt_pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *dname, size_t dn)

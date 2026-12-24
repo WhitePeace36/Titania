@@ -17,3 +17,6 @@ bool tt_parse_pci_bdf(const std::string &dev_dir, const char *real_path,
 
 void tt_display_gpu_name(bool is_pci, bool has_bdf, uint32_t domain, uint32_t bus, uint32_t dev, uint32_t func,
                          uint16_t ven, uint16_t did, char *vname, size_t vn, char *dname, size_t dn);
+
+/* Pure pci.ids lookup (no Vulkan probe) for non-GPU PCI devices such as NICs. */
+void tt_pci_ids_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *dname, size_t dn);

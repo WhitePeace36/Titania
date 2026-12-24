@@ -457,11 +457,95 @@ void dxbc_checksum(unsigned char *d, size_t n)
     m.block(b);
     for (int i = 0; i < 4; i++) wr32(d + 4 + 4 * i, m.s[i]);
 }
+/* Shared SM4/SM5 SHDR/SHEX bytecode helpers used by fix_dxbc_uint_neg and fix_dxbc_sig_masks */
+struct Sm4Op {
+    uint32_t off = 0, len = 0, tok = 0;
+    uint32_t type = 0, dim = 0, reg = 0, sel_mode = 0, num_comp = 0;
+    uint8_t mask = 0;
+    bool direct = true, ext = false, is_swizzle = false;
+};
+static bool sm4_skip_ext(const unsigned char *shdr, uint32_t tok, uint32_t &cur, uint32_t end)
+{
+    uint32_t ext = tok >> 31;
+    while (ext && cur < end) ext = rd32(shdr + 4 * cur++) >> 31;
+    return ext == 0;
+}
+static bool sm4_parse_op(const unsigned char *shdr, uint32_t &cur, uint32_t end, Sm4Op &op)
+{
+    if (cur >= end) return false;
+    op = Sm4Op();
+    op.off = cur;
+    uint32_t tok = rd32(shdr + 4 * cur++);
+    op.tok = tok;
+    op.num_comp = tok & 3u;
+    op.sel_mode = (tok >> 2) & 3u;
+    op.type = (tok >> 12) & 0xffu;
+    op.dim = (tok >> 20) & 3u;
+    op.ext = (tok >> 31) != 0;
+    if (!sm4_skip_ext(shdr, tok, cur, end)) return false;
+    if (op.type == 4 /* IMM32 */) {
+        uint32_t cnt = (op.num_comp == 1) ? 1u : (op.num_comp == 2 ? 4u : 0u);
+        if (cur + cnt > end) return false;
+        cur += cnt;
+        op.len = cur - op.off;
+        return true;
+    }
+    if (op.type == 5 /* IMM64 */) {
+        uint32_t cnt = (op.num_comp == 1) ? 2u : (op.num_comp == 2 ? 4u : 0u); /* 4 components = a dvec2: 2 doubles */
+        if (cur + cnt > end) return false;
+        cur += cnt;
+        op.len = cur - op.off;
+        return true;
+    }
+    if (op.num_comp == 0 && (op.type == 14 || op.type == 21 || op.type == 26 || op.type == 27)) op.mask = 0x1;
+    else if (op.num_comp == 1) op.mask = 0x1;
+    else if (op.num_comp == 2) {
+        if (op.sel_mode == 0) op.mask = (uint8_t)((tok >> 4) & 0xfu);
+        else if (op.sel_mode == 1) { op.is_swizzle = true; op.mask = 0xf; }
+        else if (op.sel_mode == 2) op.mask = (uint8_t)(1u << ((tok >> 4) & 3u));
+    }
+    for (uint32_t k = 0; k < op.dim; k++) {
+        uint32_t rep = (tok >> (22 + 3 * k)) & 7u;
+        if (rep == 0 /* IMM32 */) {
+            if (cur >= end) return false;
+            op.reg = rd32(shdr + 4 * cur++);
+        } else if (rep == 1 /* IMM64 */) {
+            if (cur + 2 > end) return false;
+            cur += 2;
+            op.direct = false;
+        } else {
+            op.direct = false;
+            return false; /* relative indexing: abort conservatively */
+        }
+    }
+    op.len = cur - op.off;
+    return true;
+}
+static uint32_t sm4_n_dst(uint32_t opc)
+{
+    bool no_dst = (opc == 0x03 /* BREAKC */ || opc == 0x04 /* CALL */ || opc == 0x05 /* CALLC */ ||
+                   opc == 0x08 /* CONTINUEC */ || opc == 0x09 /* CUT */ || opc == 0x0d /* DISCARD */ ||
+                   opc == 0x13 /* EMIT */ || opc == 0x14 /* EMITTHENCUT */ || opc == 0x1f /* IF */ ||
+                   opc == 0x3e /* RET */ || opc == 0x3f /* RETC */ || opc == 0x4c /* SWITCH */ ||
+                   opc == 0x75 /* EMIT_STREAM */ || opc == 0x76 /* CUT_STREAM */ || opc == 0x77 /* EMITTHENCUT_STREAM */);
+    if (no_dst) return 0u;
+    return (opc == 0x26 /* IMUL */ || opc == 0x4d /* SINCOS */ || opc == 0x4e /* UDIV */ ||
+            opc == 0x51 /* UMUL */ || opc == 0x71 /* SWAPC */ || opc == 0x82 /* UADDC */ ||
+            opc == 0x83 /* USUBB */) ? 2u : 1u;
+}
+static uint8_t sm4_fixed_src_lanes(uint32_t opc)
+{
+    bool tex_all = (opc >= 0x45 && opc <= 0x4a) /* SAMPLE* */ || opc == 0x2d /* LD */ || opc == 0x2e /* LD_MS */ ||
+                   opc == 0x6c /* LOD */ || opc == 0x6d /* GATHER4 */ || (opc >= 0x7e && opc <= 0x80) /* GATHER4_* */;
+    return tex_all ? 0xf : (opc == 0x0f /* DP2 */) ? 0x3 : (opc == 0x10 /* DP3 */) ? 0x7 : (opc == 0x11 /* DP4 */) ? 0xf : 0;
+}
+
 /* vkd3d-shader 2.1 lowers HLSL `float - uint` (and `float - int`) as `float + (-uint)` before
  * promoting the integer operand to float, emitting `ineg rD, src; utof/itof dst, rD` which wraps
  * unsigned values through 2^32 (and INT_MIN to INT_MIN) instead of negating after conversion.
  * Rewrite those SM4/SM5 bytecode pairs so conversion happens on the un-negated source followed by
- * IEEE float negation (`mov dst, -dst` / `-rD`). */
+ * IEEE float negation (`mov dst, -dst` / `-rD`).
+ * shortcut: explicit `float(-u)` emits identical `ineg; utof` in vkd3d-shader 2.1, distinguish in HLSL AST when packaging/vkd3d.sh is patched. */
 static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
 {
     if (!blob_p || !*blob_p) return;
@@ -480,69 +564,15 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
     if (prog_words < 2 || prog_words > nwords) return;
     auto rd_w = [&](uint32_t idx) -> uint32_t { return rd32(shdr + 4 * idx); };
 
-    struct OpSpan {
-        uint32_t off = 0, len = 0, tok = 0;
-        uint32_t type = 0, dim = 0, reg = 0, sel_mode = 0, num_comp = 0;
-        uint8_t mask = 0;
-        bool direct = true, ext = false;
-    };
     struct Inst {
         uint32_t pos = 0, len = 0, opc = 0, tok = 0;
         uint32_t n_dst = 0, n_ops = 0;
-        OpSpan ops[8];
+        Sm4Op ops[8];
         bool non_exec = false, barrier = false;
-    };
-    auto parse_op = [&](uint32_t &cur, uint32_t end, OpSpan &op) -> bool {
-        if (cur >= end) return false;
-        op.off = cur;
-        uint32_t tok = rd_w(cur++);
-        op.tok = tok;
-        op.num_comp = tok & 3u;
-        op.sel_mode = (tok >> 2) & 3u;
-        op.type = (tok >> 12) & 0xffu;
-        op.dim = (tok >> 20) & 3u;
-        op.ext = (tok >> 31) != 0;
-        uint32_t ext = tok >> 31;
-        while (ext && cur < end) ext = rd_w(cur++) >> 31;
-        if (op.type == 4 /* IMM32 */) {
-            uint32_t cnt = (op.num_comp == 1) ? 1u : (op.num_comp == 2 ? 4u : 0u);
-            if (cur + cnt > end) return false;
-            cur += cnt;
-            op.len = cur - op.off;
-            return true;
-        }
-        if (op.type == 5 /* IMM64 */) {
-            uint32_t cnt = (op.num_comp == 1) ? 2u : (op.num_comp == 2 ? 4u : 0u);
-            if (cur + cnt > end) return false;
-            cur += cnt;
-            op.len = cur - op.off;
-            return true;
-        }
-        if (op.num_comp == 1) op.mask = 0x1;
-        else if (op.num_comp == 2) {
-            if (op.sel_mode == 0) op.mask = (uint8_t)((tok >> 4) & 0xfu);
-            else if (op.sel_mode == 1) op.mask = 0xf;
-            else if (op.sel_mode == 2) op.mask = (uint8_t)(1u << ((tok >> 4) & 3u));
-        }
-        for (uint32_t k = 0; k < op.dim; k++) {
-            uint32_t rep = (tok >> (22 + 3 * k)) & 7u;
-            if (rep == 0 /* IMM32 */) {
-                if (cur >= end) return false;
-                op.reg = rd_w(cur++);
-            } else if (rep == 1 /* IMM64 */) {
-                if (cur + 2 > end) return false;
-                cur += 2;
-                op.direct = false;
-            } else {
-                op.direct = false;
-                return false;
-            }
-        }
-        op.len = cur - op.off;
-        return true;
     };
 
     bool has_ineg = false;
+    uint32_t max_temp = 0;
     std::vector<Inst> insts;
     for (uint32_t pos = 2; pos < prog_words;) {
         uint32_t tok = rd_w(pos);
@@ -569,41 +599,40 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
                           opc == 0x07 || opc == 0x08 || opc == 0x0b || opc == 0x12 || opc == 0x15 ||
                           opc == 0x16 || opc == 0x17 || opc == 0x1f || opc == 0x2c || opc == 0x30 ||
                           opc == 0x3e || opc == 0x3f || opc == 0x4c || opc == 0x70 || opc == 0x71);
-            bool no_dst = (opc == 0x03 || opc == 0x04 || opc == 0x05 || opc == 0x08 || opc == 0x09 ||
-                           opc == 0x0d || opc == 0x13 || opc == 0x14 || opc == 0x1f || opc == 0x3e ||
-                           opc == 0x3f || opc == 0x4c || opc == 0x75 || opc == 0x76 || opc == 0x77);
-            in.n_dst = no_dst ? 0u : ((opc == 0x26 || opc == 0x4d || opc == 0x4e || opc == 0x51 ||
-                                       opc == 0x71 || opc == 0x82 || opc == 0x83) ? 2u : 1u);
+            in.n_dst = sm4_n_dst(opc);
             uint32_t cur = pos + 1, end = pos + ilen;
-            uint32_t ext = tok >> 31;
-            while (ext && cur < end) ext = rd_w(cur++) >> 31;
+            if (!sm4_skip_ext(shdr, tok, cur, end)) return;
             while (cur < end) {
                 if (in.n_ops >= 8) return;
-                if (!parse_op(cur, end, in.ops[in.n_ops++])) return;
+                Sm4Op &op = in.ops[in.n_ops++];
+                if (!sm4_parse_op(shdr, cur, end, op)) return;
+                if (op.type == 0 /* TEMP */ && op.direct) {
+                    if (op.reg >= 4096) return;
+                    if (op.reg + 1u > max_temp) max_temp = op.reg + 1u;
+                }
             }
         }
         insts.push_back(in);
         pos += ilen;
     }
-    if (!has_ineg) return;
+    if (!has_ineg || !max_temp) return;
 
-    auto lane_of = [](const OpSpan &op, int lane) -> int {
+    auto lane_of = [](const Sm4Op &op, int lane) -> int {
         if (op.num_comp == 1) return 0;
         if (op.sel_mode == 1) return (int)((op.tok >> (4 + 2 * lane)) & 3u);
         if (op.sel_mode == 2) return (int)((op.tok >> 4) & 3u);
         return lane;
     };
     auto src_read_mask = [&](const Inst &in, uint32_t oi) -> uint8_t {
-        const OpSpan &op = in.ops[oi];
+        const Sm4Op &op = in.ops[oi];
         if (op.num_comp == 1) return 0x1;
         if (op.sel_mode == 2) return (uint8_t)(1u << ((op.tok >> 4) & 3u));
         if (op.sel_mode != 1) return op.mask;
         uint8_t dmask = 0;
         for (uint32_t k = 0; k < in.n_dst && k < in.n_ops; k++)
             if (in.ops[k].type != 13 /* NULL */) dmask |= in.ops[k].mask;
-        bool tex_all = (in.opc >= 0x45 && in.opc <= 0x4a) || in.opc == 0x2d || in.opc == 0x2e ||
-                       in.opc == 0x6c || in.opc == 0x6d || (in.opc >= 0x7e && in.opc <= 0x80);
-        uint8_t lanes = tex_all ? 0xf : (in.opc == 0x0f ? 0x3 : in.opc == 0x10 ? 0x7 : in.opc == 0x11 ? 0xf : (dmask ? dmask : 0xf));
+        uint8_t fl = sm4_fixed_src_lanes(in.opc);
+        uint8_t lanes = fl ? fl : (dmask ? dmask : 0xf);
         uint8_t rm = 0;
         for (int c = 0; c < 4; c++) if (lanes & (1u << c)) rm |= (uint8_t)(1u << ((op.tok >> (4 + 2 * c)) & 3u));
         return rm;
@@ -611,7 +640,7 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
     auto inst_reads_temp = [&](const Inst &in, uint32_t reg, uint8_t mask) -> bool {
         if (in.non_exec) return false;
         for (uint32_t oi = in.n_dst; oi < in.n_ops; oi++) {
-            const OpSpan &op = in.ops[oi];
+            const Sm4Op &op = in.ops[oi];
             if (op.type == 0 /* TEMP */ && (!op.direct || (op.reg == reg && (src_read_mask(in, oi) & mask)))) return true;
         }
         return false;
@@ -620,18 +649,21 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
         if (in.non_exec) return 0;
         uint8_t wm = 0;
         for (uint32_t oi = 0; oi < in.n_dst && oi < in.n_ops; oi++) {
-            const OpSpan &op = in.ops[oi];
+            const Sm4Op &op = in.ops[oi];
             if (op.type == 0 /* TEMP */ && op.direct && op.reg == reg) wm |= op.mask;
         }
         return wm;
     };
-    auto make_self_neg_mov = [&](const OpSpan &dst, std::vector<uint32_t> &out) {
+    auto self_swiz_tok = [](const Sm4Op &dst) -> uint32_t {
         int first = 0;
         for (int c = 0; c < 4; c++) if (dst.mask & (1u << c)) { first = c; break; }
         uint32_t swiz = 0;
         for (int c = 0; c < 4; c++) swiz |= (uint32_t)((dst.mask & (1u << c)) ? c : first) << (2 * c);
-        uint32_t stok = (2u /* 4-comp */) | (1u << 2 /* SWIZZLE */) | (swiz << 4) | (1u << 20 /* 1D */);
-        out.push_back((6u << 24) | 0x36u /* MOV */);
+        return (2u /* 4-comp */) | (1u << 2 /* SWIZZLE */) | (swiz << 4) | (1u << 20 /* 1D */);
+    };
+    auto make_self_neg_mov = [&](const Sm4Op &dst, uint32_t sat, std::vector<uint32_t> &out) {
+        uint32_t stok = self_swiz_tok(dst);
+        out.push_back((6u << 24) | sat | 0x36u /* MOV */);
         out.push_back(dst.tok);
         out.push_back(dst.reg);
         out.push_back(stok | 0x80000000u);
@@ -641,12 +673,13 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
 
     struct NegDef {
         int ni = -1;
-        uint8_t n_mask = 0;
         int src_temp = -1;
         uint8_t src_rmask = 0;
-        bool other_use = false, src_clobbered = false;
+        bool src_clobbered = false;
     };
-    NegDef defs[64][4];
+    std::vector<NegDef> defs((size_t)max_temp * 4u);
+    auto def_at = [&](uint32_t r, int c) -> NegDef & { return defs[(size_t)r * 4u + (size_t)c]; };
+    std::vector<uint8_t> ineg_other_use(insts.size(), 0);
     std::vector<std::vector<uint32_t>> repl(insts.size());
     std::vector<bool> replaced(insts.size(), false);
     bool changed = false;
@@ -655,32 +688,32 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
         const Inst &in = insts[ii];
         if (in.non_exec) continue;
         if (in.barrier) {
-            for (int r = 0; r < 64; r++) for (int c = 0; c < 4; c++) defs[r][c] = NegDef();
+            std::fill(defs.begin(), defs.end(), NegDef());
             continue;
         }
         bool matched_tof = false;
-        if ((in.opc == 0x56 /* UTOF */ || in.opc == 0x2b /* ITOF */) && !(in.tok >> 31) && in.n_ops == 2) {
-            const OpSpan &dst = in.ops[0], &src = in.ops[1];
+        if ((in.opc == 0x56 /* UTOF */ || in.opc == 0x2b /* ITOF */) && !(in.tok & ~0x7f0027ffu) && in.n_ops == 2) {
+            const Sm4Op &dst = in.ops[0], &src = in.ops[1];
+            uint32_t sat = in.tok & 0x2000u; /* D3D10_SB_INSTRUCTION_SATURATE_MASK */
             if (dst.direct && dst.num_comp == 2 && dst.sel_mode == 0 && dst.mask && !dst.ext &&
-                src.type == 0 /* TEMP */ && src.direct && src.reg < 64 && !src.ext && src.num_comp == 2) {
+                src.type == 0 /* TEMP */ && src.direct && src.reg < max_temp && !src.ext && src.num_comp == 2) {
                 int ni = -1;
                 bool ok = true;
                 for (int c = 0; c < 4; c++) {
                     if (!(dst.mask & (1u << c))) continue;
                     int k = lane_of(src, c);
-                    if (defs[src.reg][k].ni < 0) { ok = false; break; }
-                    if (ni < 0) ni = defs[src.reg][k].ni;
-                    else if (defs[src.reg][k].ni != ni) { ok = false; break; }
+                    if (def_at(src.reg, k).ni < 0) { ok = false; break; }
+                    if (ni < 0) ni = def_at(src.reg, k).ni;
+                    else if (def_at(src.reg, k).ni != ni) { ok = false; break; }
                 }
                 if (ok && ni >= 0 && !replaced[(size_t)ni]) {
                     const Inst &nin = insts[(size_t)ni];
-                    const OpSpan &ndst = nin.ops[0], &nsrc = nin.ops[1];
+                    const Sm4Op &ndst = nin.ops[0], &nsrc = nin.ops[1];
                     uint8_t nmask = ndst.mask;
-                    bool used_before = false, clobbered = false;
-                    for (int c = 0; c < 4; c++) if (nmask & (1u << c)) {
-                        used_before |= defs[src.reg][c].other_use;
-                        clobbered |= defs[src.reg][c].src_clobbered;
-                    }
+                    bool used_before = ineg_other_use[(size_t)ni] != 0;
+                    bool clobbered = false;
+                    for (int c = 0; c < 4; c++) if ((nmask & (1u << c)) && def_at(src.reg, c).ni == ni)
+                        clobbered |= def_at(src.reg, c).src_clobbered;
                     /* Check whether any lane of rD.nmask is read after ii before overwrite/ret */
                     bool used_after = false;
                     uint8_t live = nmask;
@@ -693,7 +726,7 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
                         live &= (uint8_t)~inst_writes_temp_mask(insts[jj], src.reg);
                     }
                     if (!used_before && !used_after) {
-                        /* Case A: turn `ineg rD, src` -> `utof/itof rD, src`, and `utof/itof dst, rD` -> `mov dst, -rD` */
+                        /* Case A: turn `ineg rD, src` -> `utof/itof rD, src`, and `utof/itof[_sat] dst, rD` -> `mov[_sat] dst, -rD` */
                         std::vector<uint32_t> nwords_new;
                         nwords_new.reserve(nin.len);
                         nwords_new.push_back((nin.tok & ~0x7ffu) | in.opc);
@@ -702,7 +735,7 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
                         replaced[(size_t)ni] = true;
 
                         std::vector<uint32_t> iwords_new;
-                        iwords_new.push_back(((in.len + 1u) << 24) | 0x36u /* MOV */);
+                        iwords_new.push_back(((in.len + 1u) << 24) | sat | 0x36u /* MOV */);
                         for (uint32_t w = 0; w < dst.len; w++) iwords_new.push_back(rd_w(dst.off + w));
                         iwords_new.push_back(src.tok | 0x80000000u);
                         iwords_new.push_back(0x00000041u /* EXT_OPERAND_MODIFIER | NEG */);
@@ -711,32 +744,48 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
                         replaced[ii] = true;
                         changed = true;
                         matched_tof = true;
-                    } else if (!clobbered && dst.type == 0 /* TEMP */ && dst.reg < 64 && !nsrc.ext &&
-                               (nsrc.num_comp == 2 || nsrc.num_comp == 1) && nsrc.type != 4 && nsrc.type != 5) {
-                        /* Case B: keep `ineg` intact for other readers (e.g. iadd), rewrite `utof/itof` to
-                         * `utof/itof dst, <composed nsrc>` + `mov dst, -dst` */
-                        uint32_t new_stok = nsrc.tok;
-                        if (nsrc.num_comp == 2) {
-                            int first_m = 0; bool have_first = false;
-                            int mapped[4] = {};
-                            for (int c = 0; c < 4; c++) {
-                                if (!(dst.mask & (1u << c))) continue;
-                                int k = lane_of(src, c);
-                                int m = lane_of(nsrc, k);
-                                mapped[c] = m;
-                                if (!have_first) { first_m = m; have_first = true; }
-                            }
-                            uint32_t swiz = 0;
-                            for (int c = 0; c < 4; c++) swiz |= (uint32_t)((dst.mask & (1u << c)) ? mapped[c] : first_m) << (2 * c);
-                            new_stok = (nsrc.tok & ~0xffcu) | (1u << 2 /* SWIZZLE */) | (swiz << 4);
-                        }
-                        uint32_t ulen = 1u + dst.len + nsrc.len;
+                    } else if (dst.type == 0 /* TEMP */ && dst.dim == 1 && dst.reg < max_temp) {
+                        bool nsrc_immut = (nsrc.type == 1 /* INPUT */ || nsrc.type == 8 /* CBUFFER */ ||
+                                           nsrc.type == 9 /* TBUFFER */ || nsrc.type == 11 /* PRIMID */ ||
+                                           (nsrc.type >= 32 && nsrc.type <= 36));
+                        bool can_b1 = !clobbered && !nsrc.ext && (nsrc.num_comp == 2 || nsrc.num_comp == 1) &&
+                                      (nsrc.type == 0 /* tracked TEMP */ || nsrc_immut);
                         std::vector<uint32_t> iwords_new;
-                        iwords_new.push_back((ulen << 24) | in.opc);
-                        for (uint32_t w = 0; w < dst.len; w++) iwords_new.push_back(rd_w(dst.off + w));
-                        iwords_new.push_back(new_stok);
-                        for (uint32_t w = 1; w < nsrc.len; w++) iwords_new.push_back(rd_w(nsrc.off + w));
-                        make_self_neg_mov(dst, iwords_new);
+                        if (can_b1) {
+                            /* Case B1: keep `ineg` for other readers, convert un-negated nsrc then float-negate */
+                            uint32_t new_stok = nsrc.tok;
+                            if (nsrc.num_comp == 2) {
+                                int first_m = 0; bool have_first = false;
+                                int mapped[4] = {};
+                                for (int c = 0; c < 4; c++) {
+                                    if (!(dst.mask & (1u << c))) continue;
+                                    int m = lane_of(nsrc, lane_of(src, c));
+                                    mapped[c] = m;
+                                    if (!have_first) { first_m = m; have_first = true; }
+                                }
+                                uint32_t swiz = 0;
+                                for (int c = 0; c < 4; c++) swiz |= (uint32_t)((dst.mask & (1u << c)) ? mapped[c] : first_m) << (2 * c);
+                                new_stok = (nsrc.tok & ~0xffcu) | (1u << 2 /* SWIZZLE */) | (swiz << 4);
+                            }
+                            uint32_t ulen = 1u + dst.len + nsrc.len;
+                            iwords_new.push_back((ulen << 24) | in.opc);
+                            for (uint32_t w = 0; w < dst.len; w++) iwords_new.push_back(rd_w(dst.off + w));
+                            iwords_new.push_back(new_stok);
+                            for (uint32_t w = 1; w < nsrc.len; w++) iwords_new.push_back(rd_w(nsrc.off + w));
+                            make_self_neg_mov(dst, sat, iwords_new);
+                        } else {
+                            /* Case B2: nsrc clobbered/mutable; recover exact x = ineg(ineg(x)) from rD, convert, then float-negate */
+                            uint32_t ilen2 = 1u + dst.len + src.len;
+                            iwords_new.push_back((ilen2 << 24) | 0x28u /* INEG */);
+                            for (uint32_t w = 0; w < dst.len; w++) iwords_new.push_back(rd_w(dst.off + w));
+                            for (uint32_t w = 0; w < src.len; w++) iwords_new.push_back(rd_w(src.off + w));
+                            iwords_new.push_back((5u << 24) | in.opc);
+                            iwords_new.push_back(dst.tok);
+                            iwords_new.push_back(dst.reg);
+                            iwords_new.push_back(self_swiz_tok(dst));
+                            iwords_new.push_back(dst.reg);
+                            make_self_neg_mov(dst, sat, iwords_new);
+                        }
                         repl[ii] = std::move(iwords_new);
                         replaced[ii] = true;
                         changed = true;
@@ -745,42 +794,43 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
                 }
             }
         }
-        /* Mark non-matched reads on tracked `ineg` destinations */
+        /* Mark non-matched reads on tracked `ineg` destinations (keyed by ni so partial overwrites cannot clear it) */
         if (!matched_tof) {
             for (uint32_t oi = in.n_dst; oi < in.n_ops; oi++) {
-                const OpSpan &op = in.ops[oi];
+                const Sm4Op &op = in.ops[oi];
                 if (op.type != 0 /* TEMP */) continue;
                 if (!op.direct) {
-                    for (int r = 0; r < 64; r++) for (int c = 0; c < 4; c++) if (defs[r][c].ni >= 0) defs[r][c].other_use = true;
-                } else if (op.reg < 64) {
+                    for (const NegDef &nd : defs) if (nd.ni >= 0) ineg_other_use[(size_t)nd.ni] = 1;
+                } else if (op.reg < max_temp) {
                     uint8_t rm = src_read_mask(in, oi);
-                    for (int c = 0; c < 4; c++) if ((rm & (1u << c)) && defs[op.reg][c].ni >= 0) defs[op.reg][c].other_use = true;
+                    for (int c = 0; c < 4; c++) if ((rm & (1u << c)) && def_at(op.reg, c).ni >= 0)
+                        ineg_other_use[(size_t)def_at(op.reg, c).ni] = 1;
                 }
             }
         }
         /* Invalidate definitions overwritten by this instruction's dsts and mark clobbered sources */
         for (uint32_t oi = 0; oi < in.n_dst && oi < in.n_ops; oi++) {
-            const OpSpan &op = in.ops[oi];
+            const Sm4Op &op = in.ops[oi];
             if (op.type != 0 /* TEMP */) continue;
             if (!op.direct) {
-                for (int r = 0; r < 64; r++) for (int c = 0; c < 4; c++) defs[r][c] = NegDef();
-            } else if (op.reg < 64) {
-                for (int c = 0; c < 4; c++) if (op.mask & (1u << c)) defs[op.reg][c] = NegDef();
-                for (int r = 0; r < 64; r++) for (int c = 0; c < 4; c++)
-                    if (defs[r][c].ni >= 0 && defs[r][c].src_temp == (int)op.reg && (defs[r][c].src_rmask & op.mask))
-                        defs[r][c].src_clobbered = true;
+                std::fill(defs.begin(), defs.end(), NegDef());
+            } else if (op.reg < max_temp) {
+                for (int c = 0; c < 4; c++) if (op.mask & (1u << c)) def_at(op.reg, c) = NegDef();
+                for (NegDef &nd : defs)
+                    if (nd.ni >= 0 && nd.src_temp == (int)op.reg && (nd.src_rmask & op.mask))
+                        nd.src_clobbered = true;
             }
         }
         /* Record new `ineg rD, src` definitions */
-        if (in.opc == 0x28 /* INEG */ && !(in.tok >> 31) && in.n_ops == 2) {
-            const OpSpan &dst = in.ops[0], &src = in.ops[1];
-            if (dst.type == 0 /* TEMP */ && dst.direct && dst.reg < 64 && dst.num_comp == 2 && dst.sel_mode == 0 && dst.mask && !dst.ext && !src.ext) {
-                int st = (src.type == 0 && src.direct && src.reg < 64) ? (int)src.reg : -1;
+        if (in.opc == 0x28 /* INEG */ && !(in.tok & ~0x7f0007ffu) && in.n_ops == 2) {
+            const Sm4Op &dst = in.ops[0], &src = in.ops[1];
+            if (dst.type == 0 /* TEMP */ && dst.direct && dst.reg < max_temp && dst.num_comp == 2 && dst.sel_mode == 0 && dst.mask && !dst.ext && !src.ext) {
+                int st = (src.type == 0 && src.direct && src.reg < max_temp) ? (int)src.reg : -1;
                 uint8_t srm = st >= 0 ? src_read_mask(in, 1) : 0;
                 bool self_clob = (st == (int)dst.reg && (srm & dst.mask) != 0) || (src.type == 0 && !src.direct);
                 for (int c = 0; c < 4; c++) {
                     if (!(dst.mask & (1u << c))) continue;
-                    defs[dst.reg][c] = { (int)ii, dst.mask, st, srm, false, self_clob };
+                    def_at(dst.reg, c) = { (int)ii, st, srm, self_clob };
                 }
             }
         }
@@ -837,58 +887,6 @@ static void fix_dxbc_sig_masks(ID3DBlob_ *blob)
     bool prim_id_read = false, depth_written = false, cov_written = false, saw_loop = false;
     auto rd_w = [&](uint32_t idx) -> uint32_t { return rd32(shdr + 4 * idx); };
 
-    struct OpParsed {
-        uint32_t type = 0, dim = 0, reg = 0;
-        uint8_t mask = 0;
-        bool direct = true, is_swizzle = false;
-        uint32_t tok = 0;
-    };
-    auto parse_op = [&](uint32_t &cur, uint32_t end, OpParsed &op) -> bool {
-        if (cur >= end) return false;
-        uint32_t tok = rd_w(cur++);
-        op.tok = tok;
-        uint32_t num_comp = tok & 3u;
-        uint32_t sel_mode = (tok >> 2) & 3u;
-        op.type = (tok >> 12) & 0xffu;
-        op.dim = (tok >> 20) & 3u;
-        uint32_t ext = (tok >> 31) & 1u;
-        while (ext && cur < end) ext = (rd_w(cur++) >> 31) & 1u;
-        if (op.type == 4 /* IMM32 */) {
-            uint32_t cnt = (num_comp == 1) ? 1u : (num_comp == 2 ? 4u : 0u);
-            if (cur + cnt > end) return false;
-            cur += cnt;
-            return true;
-        }
-        if (op.type == 5 /* IMM64 */) {
-            uint32_t cnt = (num_comp == 1) ? 2u : (num_comp == 2 ? 4u : 0u);   /* 4 components = a dvec2: 2 doubles */
-            if (cur + cnt > end) return false;
-            cur += cnt;
-            return true;
-        }
-        if (num_comp == 0 && (op.type == 14 || op.type == 21 || op.type == 26 || op.type == 27)) op.mask = 0x1;
-        else if (num_comp == 1) op.mask = 0x1;
-        else if (num_comp == 2) {
-            if (sel_mode == 0) op.mask = (uint8_t)((tok >> 4) & 0xfu);
-            else if (sel_mode == 1) { op.is_swizzle = true; op.mask = 0xf; }
-            else if (sel_mode == 2) op.mask = (uint8_t)(1u << ((tok >> 4) & 3u));
-        }
-        for (uint32_t k = 0; k < op.dim; k++) {
-            uint32_t rep = (tok >> (22 + 3 * k)) & 7u;
-            if (rep == 0 /* IMM32 */) {
-                if (cur >= end) return false;
-                op.reg = rd_w(cur++);
-            } else if (rep == 1 /* IMM64 */) {
-                if (cur + 2 > end) return false;
-                cur += 2;
-                op.direct = false;
-            } else {
-                op.direct = false;
-                return false; /* relative indexing: abort conservatively */
-            }
-        }
-        return true;
-    };
-
     for (uint32_t pos = 2; pos < prog_words;) {
         uint32_t tok = rd_w(pos);
         uint32_t opc = tok & 0x7ffu;
@@ -904,19 +902,9 @@ static void fix_dxbc_sig_masks(ID3DBlob_ *blob)
         uint32_t end = pos + ilen;
         if (!tt_d3dc::is_sm4_non_exec_opcode(opc)) {
             uint32_t cur = pos + 1;
-            uint32_t ext = tok >> 31;
-            while (ext && cur < end) ext = rd_w(cur++) >> 31;
-            bool no_dst = (opc == 0x03 /* BREAKC */ || opc == 0x04 /* CALL */ || opc == 0x05 /* CALLC */ ||
-                           opc == 0x08 /* CONTINUEC */ || opc == 0x09 /* CUT */ || opc == 0x0d /* DISCARD */ ||
-                           opc == 0x13 /* EMIT */ || opc == 0x14 /* EMITTHENCUT */ || opc == 0x1f /* IF */ ||
-                           opc == 0x3e /* RET */ || opc == 0x3f /* RETC */ || opc == 0x4c /* SWITCH */ ||
-                           opc == 0x75 /* EMIT_STREAM */ || opc == 0x76 /* CUT_STREAM */ || opc == 0x77 /* EMITTHENCUT_STREAM */);
-            uint32_t n_dst = no_dst ? 0u : ((opc == 0x26 /* IMUL */ || opc == 0x4d /* SINCOS */ || opc == 0x4e /* UDIV */ ||
-                                             opc == 0x51 /* UMUL */ || opc == 0x71 /* SWAPC */ || opc == 0x82 /* UADDC */ ||
-                                             opc == 0x83 /* USUBB */) ? 2u : 1u);
-            bool tex_all = (opc >= 0x45 && opc <= 0x4a) /* SAMPLE* */ || opc == 0x2d /* LD */ || opc == 0x2e /* LD_MS */ ||
-                           opc == 0x6c /* LOD */ || opc == 0x6d /* GATHER4 */ || (opc >= 0x7e && opc <= 0x80) /* GATHER4_* */;
-            uint8_t fixed_src_lanes = tex_all ? 0xf : (opc == 0x0f /* DP2 */) ? 0x3 : (opc == 0x10 /* DP3 */) ? 0x7 : (opc == 0x11 /* DP4 */) ? 0xf : 0;
+            if (!sm4_skip_ext(shdr, tok, cur, end)) return;
+            uint32_t n_dst = sm4_n_dst(opc);
+            uint8_t fixed_src_lanes = sm4_fixed_src_lanes(opc);
             if (opc == 0x30 /* LOOP */ || opc == 0x16 /* ENDLOOP */ ||
                 opc == 0x04 /* CALL */ || opc == 0x05 /* CALLC */ || opc == 0x70 /* FCALL */) {
                 saw_loop = true;
@@ -925,10 +913,10 @@ static void fix_dxbc_sig_masks(ID3DBlob_ *blob)
             uint8_t dst_mask = 0;
             uint32_t oi = 0;
             bool defer_mov_out = false;
-            OpParsed mov_dst = {};
+            Sm4Op mov_dst = {};
             while (cur < end) {
-                OpParsed op;
-                if (!parse_op(cur, end, op)) return;
+                Sm4Op op;
+                if (!sm4_parse_op(shdr, cur, end, op)) return;
                 bool is_dst = oi < n_dst;
                 if (is_dst) {
                     if (op.type != 13 /* NULL */) dst_mask |= op.mask;
