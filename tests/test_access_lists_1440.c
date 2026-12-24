@@ -213,7 +213,8 @@ static struct { void *back; char *volatile used; BOOL ok; } fiber;
 static void WINAPI replaces(void *p)
 {
     (void)p;
-    ULONG_PTR low = (ULONG_PTR)((NT_TIB *)NtCurrentTeb())->StackLimit;
+    /* (StackLimit, as it was: a fiber's stack grows now, and 60 KB above its StackLimit is not its end) */
+    ULONG_PTR low = *(ULONG_PTR *)((BYTE *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x1478 : 0xE0C)) + 0x8000;
     fiber.used = __builtin_alloca((ULONG_PTR)&low - low - 60 * 1024);
     fiber.ok = ReplaceFileW(L"doc.txt", L"new.txt", NULL, 0, NULL, NULL);
     SwitchToFiber(fiber.back);

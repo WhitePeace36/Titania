@@ -890,7 +890,8 @@ static int process_info_tests(void)
     PCHECK(sip(self, 34, &v, 8) == (LONG)0xC0000004);
 #endif
     DWORD depf = 5; BOOL perm = 5;
-    PCHECK(GetProcessDEPPolicy(self, &depf, &perm) && depf == PROCESS_DEP_ENABLE && perm == TRUE);
+    /* x86, linked with NXCOMPAT: 3 (recorded: sweep441 x86 q1440.table.*, "dep=3,1"); x64 was not asked */
+    PCHECK(GetProcessDEPPolicy(self, &depf, &perm) && depf == (sizeof(void *) == 8 ? 1u : 3u) && perm == TRUE);
     PCHECK(GetSystemDEPPolicy() == 1 /* AlwaysOn */);
     SetLastError(0); PCHECK(!SetProcessDEPPolicy(0));
 #ifdef _WIN64

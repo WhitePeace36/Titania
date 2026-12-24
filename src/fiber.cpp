@@ -11,8 +11,8 @@
  */
 #include "titania.h"
 #include "nt_hook_call.h"
+#include "stack_room.h"
 #include "util/stack_sizes.h"
-#include <sys/mman.h>
 #include <unordered_set>
 #include <vector>
 
@@ -309,7 +309,7 @@ extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp)
 #endif
     if (!__atomic_load_n(&conv_fiber_count, __ATOMIC_ACQUIRE)) return;
     tt_fiber_park *to_wake = nullptr;
-    struct stack_unmap { void *base, *end; size_t size; };
+    struct stack_unmap { void *base, *end; };
     std::vector<stack_unmap> to_unmap;
     pthread_mutex_lock(&conv_fiber_lock);
     for (size_t i = 0; i < conv_stacks.size(); ) {
@@ -326,7 +326,7 @@ extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp)
                 e->park->next = to_wake;
                 to_wake = e->park;
             }
-            if (e->alloc_size) to_unmap.push_back({ e->dealloc, e->stack_base, e->alloc_size });
+            if (e->alloc_size) to_unmap.push_back({ e->dealloc, e->stack_base });
             conv_stack_erase_locked(i);
             free(e);
             continue;
@@ -336,7 +336,7 @@ extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp)
     pthread_mutex_unlock(&conv_fiber_lock);
     for (const auto &u : to_unmap) {
         tt_pe_stack_gone(u.base, u.end);
-        munmap(u.base, u.size);
+        tt_vm_stack_free(u.base);
     }
     while (to_wake) {
         tt_fiber_park *next = to_wake->next;
@@ -578,16 +578,17 @@ static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags,
      * thread's has (stack_room.h): D3D11CreateDevice needs more than 64 KB and the overflow was the program's */
     if (size < (256u << 10)) size = 1u << 20;
     if (!tt_stack_sizes(&size, &first, 0x1000) || size > SIZE_MAX / 2) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    size = (size + TT_FIBER_GUARD + 0xFFFF) & ~(size_t)0xFFFF;   /* the guard on top of what the program asked for */
-    uint8_t *mem = (uint8_t *)tt_vm_mmap_user(size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
-    if (mem == MAP_FAILED) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    mprotect(mem, TT_FIBER_GUARD, PROT_NONE);                /* opened at its first touch, STATUS_STACK_OVERFLOW (kernel32_vm.cpp) */
+    size = (size + TT_FIBER_GUARD + 0xFFFF) & ~(size_t)0xFFFF;   /* the end that is kept for an overflow, on top of what the program asked for */
+    /* laid out and grown as a thread's, with guard pages (recorded: sweep441 q1440.fiber.*; bug, GPG-28A: all of it was committed, without any) */
+    void *lo;
+    if (tt_vm_stack_alloc(&lo, size, first, 0, 0)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    uint8_t *mem = (uint8_t *)lo;
     tt_fiber *f = fiber_alloc();
-    if (!f || !(f->actctx = tt_actctx_fiber_new())) { fiber_free(f); munmap(mem, size); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!f || !(f->actctx = tt_actctx_fiber_new())) { fiber_free(f); tt_vm_stack_free(mem); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     f->param = param; f->proc = proc; f->flags = flags; f->magic = FIBER_MAGIC;
     fiber_init_fx(f->fx);
     f->dealloc = f->mem = mem; f->alloc_size = size;
-    f->stack_limit = mem + TT_FIBER_GUARD; f->stack_base = mem + size;
+    f->stack_limit = mem + size - first; f->stack_base = mem + size;
     /* the initial frame tt_fiber_switch pops: after its ret the stack is 16-byte aligned, as the
      * call in the trampoline needs */
 #ifdef __x86_64__
@@ -724,14 +725,6 @@ static WINAPI void tt_SwitchToFiber(void *target)
 /* for the stop handler's walk to the program's last frame (process.cpp): code that moves the thread to another
  * stack, where the walk ends (the frame it finds may be on the stack the thread leaves) */
 extern "C" bool tt_fiber_switch_fn(uintptr_t fn) { return fn == (uintptr_t)tt_SwitchToFiber || fn == (uintptr_t)tt_ConvertFiberToThread; }
-/* for the fault handlers: the running fiber is one CreateFiber made, on its stack at lo (no pointer of the TEB is trusted) */
-extern "C" bool tt_fiber_owns_stack(tt_thread *t, uintptr_t lo)
-{
-    if (!(__atomic_load_n((const uint16_t *)(t->teb + TEB_SameTebFlags), __ATOMIC_ACQUIRE) & TEB_STF_HAS_FIBER_DATA)) return false;
-    tt_fiber *f = *(tt_fiber **)(t->teb + TEB_FiberData);
-    size_t mem, size;
-    return f && tt_peek_word((const size_t *)&f->mem, &mem) && mem == lo && tt_peek_word(&f->alloc_size, &size) && size;
-}
 extern "C" void tt_pe_stack_gone(const void *lo, const void *hi);
 static WINAPI void tt_DeleteFiber(void *fiber)
 {
@@ -786,7 +779,7 @@ static WINAPI void tt_DeleteFiber(void *fiber)
     /* SetThreadContexts pending on its stack (process.cpp) */
     if (unmap_size) tt_pe_stack_gone(unmap_addr, (uint8_t *)unmap_addr + unmap_size);
     else tt_pe_stack_gone(f->stack_limit, f->stack_base);
-    if (unmap_size) munmap(unmap_addr, unmap_size);
+    if (unmap_size) tt_vm_stack_free(unmap_addr);
     fiber_free(f);
     if (park) fiber_park_wake(park);
 }

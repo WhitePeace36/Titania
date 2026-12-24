@@ -11142,6 +11142,8 @@ src/file_map.cpp               ^test_loader_lock_1440 links\b
 src/kernel32_vm.cpp            ^test_guard_page_1440 (stack|fiber|reset)\b
 src/fiber.cpp                  ^test_guard_page_1440 fiber\b
 src/seh32.cpp                  ^test_guard_page_1440 chain\b
+src/kernel32.cpp               ^(threads|test_guard_page_1440 chain)\b
+src/fiber.cpp                  ^(vm|test_page_race_1440|test_access_lists_1440)\b
 tests/test_guard_page_1440.c   ^test_guard_page_1440\b
 src/hbroker.cpp            ^test_remote_start_1440\b
 src/debugapi.cpp           ^test_remote_start_1440\b

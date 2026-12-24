@@ -139,12 +139,12 @@ static DWORD WINAPI churn(void *arg)
     while (churning) { void *p = VirtualAlloc(NULL, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); VirtualFree(p, 0, MEM_RELEASE); }
     return 0;
 }
-/* a page in the middle of a fiber's stack: the host's memory, not VirtualAlloc's */
+/* a page in the middle of a fiber's stack, in the part that CreateFiberEx commits (only that part is, as recorded: sweep441 q1440.fiber.CreateFiberEx_*) */
 static BYTE *fiber_page; static void *main_fiber;
 static void CALLBACK fiber(void *arg) { (void)arg; fiber_page = (BYTE *)(((ULONG_PTR)&arg & ~(ULONG_PTR)0xFFF) - 0x40000); SwitchToFiber(main_fiber); }
 static void *fiber_new(void)
 {
-    void *f = CreateFiberEx(0x10000, 0x100000, 0, fiber, NULL);
+    void *f = CreateFiberEx(0x50000, 0x100000, 0, fiber, NULL);
     main_fiber = ConvertThreadToFiber(NULL); OK(f && main_fiber);
     SwitchToFiber(f);
     return f;

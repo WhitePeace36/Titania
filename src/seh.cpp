@@ -3794,7 +3794,6 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int access, uintptr_t sp); 
 extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp);   /* kernel32_vm.cpp */
 extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot);
 extern "C" bool tt_stack_guard_on_stack(tt_thread *t, void *addr, uintptr_t sp);
-extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr, int write, uintptr_t sp);
 extern "C" bool tt_stack_end_quiet(tt_thread *t, uintptr_t sp);
 extern "C" bool tt_pe_ret_apply(void *uc);
 extern "C" bool tt_stack_zone_open(tt_thread *t);
@@ -3871,8 +3870,7 @@ static bool unwind_chkstk64(ucontext_t *uc, DWORD64 pc)
 
 /* Verify [addr, addr + len) is writable before populating fault_frame on the guest stack
  * (async-signal-safe). Probes one byte per 4 KiB page via tt_touch_write_byte (tt_peek_table);
- * if a page is PAGE_GUARD (vm == 1), the armed thread stack guard zone (vm == 2), or a fiber
- * guard page, lifts/opens it and retries once so Windows stack growth / PAGE_GUARD parity holds. */
+ * if a page is PAGE_GUARD (vm == 1) or the armed thread stack guard zone (vm == 2), lifts/opens it and retries once so Windows stack growth / PAGE_GUARD parity holds. */
 static bool fault_frame_writable(uintptr_t addr, size_t len, tt_thread *t, uintptr_t fault_sp)
 {
     if (!addr || !len) return false;
@@ -3890,7 +3888,6 @@ static bool fault_frame_writable(uintptr_t addr, size_t len, tt_thread *t, uintp
             if (fvm == 1) retry = true;   /* PAGE_GUARD lifted by tt_vm_fault */
             else if (fvm == 2 && t && tt_stack_zone_open(t)) retry = true;
             else if (fvm == 0 && t && tt_stack_guard_on_stack(t, (void *)probe, fault_sp) && tt_stack_zone_open(t)) retry = true;
-            else if (fvm == 0 && t && tt_vm_fiber_guard_open(t, (void *)probe, 1, fault_sp)) retry = true;
             else if (fvm == 0 && t && tt_vm_stack_host(t, (void *)probe, fault_sp) != 0) retry = true;
             if (!retry || !tt_touch_write_byte((void *)probe)) return false;
         }
@@ -4796,7 +4793,6 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_stack_guard_on_stack(t, fault_addr, chk_sp))
             vm = 2;
         if (vm == 2) tt_stack_zone_open(t);
-        else if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_fiber_guard_open(t, fault_addr, 1, chk_sp)) vm = 2;
         if (unwind_chkstk64(uc, pc)) {
             pc = (DWORD64)uc->uc_mcontext.gregs[REG_RIP];
             if (pc == (DWORD64)(uintptr_t)tt_pe_ret_tramp && tt_pe_ret_apply(ucv))
@@ -4868,7 +4864,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
             /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
             tt_thread *t = tt_current();
             int host = !vm ? tt_vm_stack_host(t, si->si_addr, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP]) : 0;
-            if (stack_end || host == 2 || (!vm && !host && tt_vm_fiber_guard_open(t, si->si_addr, (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP]))) {
+            if (stack_end || host == 2) {
                 tt_stack_end_host(t, si->si_addr, program_return_slot(t, (DWORD64)uc->uc_mcontext.gregs[REG_RSP]));
                 return;
             }
@@ -5004,9 +5000,6 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         tt_own_exit_claim(0xC0000409u);
         tt_console_exit();   /* the terminal's mode */
         _exit((int)0xC0000409);
-    }
-    if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_fiber_guard_open(tt_current(), fault_addr, (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP])) {
-        vm = 2; overflow_return = true;
     }
     if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
     DWORD64 rsp = uc->uc_mcontext.gregs[REG_RSP];

@@ -257,8 +257,8 @@ process and its children always see each other.
   thread's signal stack (`SA_ONSTACK`; the suspend, stack-dump and `SIGXCPU` handlers do), because there
   may be no room for a signal frame above the zone; nothing may write below a thread's stack pointer
   assuming the 64 KiB under `StackLimit` are writable; the zone is opened again when the thread ends
-  (glibc reuses the stack). A stack the program reserved itself (its guard page walks down, `stack_grow_locked`)
-  keeps its lowest quarter, 28 KiB at most, as that room (`stack_room`), a fiber's `TT_FIBER_GUARD`; host
+  (glibc reuses the stack). A stack the program reserved itself and a fiber's (`tt_vm_stack_alloc`: guard pages that walk down, `stack_grow_locked`)
+  keep their lowest quarter, 28 KiB at most, as that room (`stack_room`); host
   code that reaches it leaves the same pending overflow (`tt_stack_end_host`).
 - **Signals blocked on a program's stack**: the fault that grows the stack must be handled, and the kernel ends the process
   when SIGSEGV is blocked at that moment. glibc blocks every signal inside `pthread_create`, `pthread_cancel`,
