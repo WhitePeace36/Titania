@@ -230,6 +230,37 @@ static void test_huge(void)
         if (mblks[i]) VirtualFree(mblks[i], 0, MEM_RELEASE);
         if (msp[i]) VirtualFree(msp[i], 0, MEM_RELEASE);
     }
+
+    /* 5. Alternating dense 2 MB and 4 MB blocks: must hash to distinct slots and both align to 2 MB. */
+    char *alt2[10] = { 0 }, *alt4[10] = { 0 }, *asp2[10] = { 0 }, *asp4[10] = { 0 };
+    unsigned at_alt2 = 0, at_alt4 = 0;
+    for (int i = 0; i < 10; i++) {
+        alt2[i] = (char *)VirtualAlloc(NULL, 2 * MB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        asp2[i] = (char *)VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_READWRITE);
+        CHECK(alt2[i] != NULL);
+        if (alt2[i]) {
+            at_alt2 += AT_2MB(alt2[i]);
+            for (SIZE_T k = 0; k < 2 * MB; k += PG) alt2[i][k] = (char)(i + 11);
+        }
+        alt4[i] = (char *)VirtualAlloc(NULL, 4 * MB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        asp4[i] = (char *)VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_READWRITE);
+        CHECK(alt4[i] != NULL);
+        if (alt4[i]) {
+            at_alt4 += AT_2MB(alt4[i]);
+            for (SIZE_T k = 0; k < 4 * MB; k += PG) alt4[i][k] = (char)(i + 21);
+        }
+    }
+    printf("huge alternating 2MB/4MB: 2MB=%u/10 4MB=%u/10 on 2 MB boundary\n", at_alt2, at_alt4);
+#ifdef _WIN64
+    CHECK(at_alt2 >= 7);
+    CHECK(at_alt4 >= 7);
+#endif
+    for (int i = 0; i < 10; i++) {
+        if (alt2[i]) VirtualFree(alt2[i], 0, MEM_RELEASE);
+        if (alt4[i]) VirtualFree(alt4[i], 0, MEM_RELEASE);
+        if (asp2[i]) VirtualFree(asp2[i], 0, MEM_RELEASE);
+        if (asp4[i]) VirtualFree(asp4[i], 0, MEM_RELEASE);
+    }
 }
 
 /* ---- section (LONG-15) */
@@ -359,6 +390,43 @@ static void test_cow(void)
         for (unsigned i = 0; i < 32; i++) if (ref[i * PG] != 0xA5) leaked++;
         CHECK(leaked == 0);
         UnmapViewOfFile(sh);
+    }
+
+    /* 8. ReadFile directly into an open FILE_MAP_COPY COW run (tt_vm_cow_materialize must disarm uffd cleanly). */
+    unsigned char *v2 = (unsigned char *)MapViewOfFile(m, FILE_MAP_COPY, 0, 0, 0);
+    CHECK(v2 != NULL);
+    if (v2) {
+        char tmpdir[MAX_PATH] = "", tmpfile[MAX_PATH] = "";
+        CHECK(GetTempPathA(sizeof tmpdir, tmpdir) > 0 && GetTempFileNameA(tmpdir, "wwm", 0, tmpfile) != 0);
+        HANDLE hf = CreateFileA(tmpfile, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        CHECK(hf != INVALID_HANDLE_VALUE);
+        if (hf != INVALID_HANDLE_VALUE) {
+            unsigned char *src = (unsigned char *)VirtualAlloc(NULL, 8 * PG, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            CHECK(src != NULL);
+            if (src) {
+                memset(src, 0x7E, 8 * PG);
+                DWORD nw = 0, nr = 0;
+                CHECK(WriteFile(hf, src, 8 * PG, &nw, NULL) && nw == 8 * PG);
+                CHECK(SetFilePointer(hf, 0, NULL, FILE_BEGIN) == 0);
+                /* Write 16 consecutive pages so pages 16..31 are opened ahead (REG_F_COW_OPEN). */
+                for (unsigned i = 0; i < 16; i++) v2[i * PG] = (unsigned char)(i + 1);
+                CHECK(ReadFile(hf, v2 + 16 * PG, 8 * PG, &nr, NULL) && nr == 8 * PG);
+                unsigned bad_rd = 0;
+                for (unsigned i = 0; i < 8 * PG; i++) if (v2[16 * PG + i] != 0x7E) bad_rd++;
+                CHECK(bad_rd == 0);
+                CHECK(prot_of(v2 + 16 * PG, &rsz) == PAGE_READWRITE && rsz == 8 * PG);
+                CHECK(prot_of(v2 + 24 * PG, NULL) == PAGE_WRITECOPY);
+                /* Tail of the open run still transitions cleanly on write and keeps ref untouched. */
+                v2[25 * PG] = 0x5C;
+                CHECK(prot_of(v2 + 25 * PG, NULL) == PAGE_READWRITE);
+                CHECK(prot_of(v2 + 24 * PG, NULL) == PAGE_WRITECOPY);
+                CHECK(ref[16 * PG] == 0xA5 && ref[25 * PG] == 0xA5);
+                VirtualFree(src, 0, MEM_RELEASE);
+            }
+            CloseHandle(hf);
+        }
+        UnmapViewOfFile(v2);
     }
 
     UnmapViewOfFile(ref);

@@ -43,6 +43,7 @@ static constexpr uint16_t REG_F_STACK_ROOM = 0x400u;   /* below a thread's stack
 static constexpr uint16_t REG_F_COW_OPEN = 0x800u;   /* copy-on-write pages that are writable already: the kernel knows which were written (cow_ahead_locked) */
 static constexpr uint16_t REG_F_HUGE_HINT = 0x1000u; /* VMA had MADV_NOHUGEPAGE/MADV_HUGEPAGE applied: release via mmap(MAP_FIXED) to reset flags */
 static constexpr size_t HUGE_SIZE = 2u << 20, HUGE_MIN = 1u << 20;
+static int pagemap_fd = -1;   /* atomic: -1 not open yet, -2 no PAGEMAP_SCAN (Linux < 6.7) */
 static int pagemap_open(void);
 static int hguard_find(uintptr_t a);
 /* Windows refuses to take read or write access from the bits of a live DIB section, or to free them (sweep137_win26100,
@@ -1117,7 +1118,7 @@ static bool ws_page_not_resident(uintptr_t p)
     static __thread uint8_t last_kind = WS_SMALL;
     const uint64_t gen = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
     uint8_t kind;
-    if (p == last_p + 4096 && gen == last_gen && p >= run_lo && p < run_hi) {
+    if (!(gen & 1) && p == last_p + 4096 && gen == last_gen && p >= run_lo && p < run_hi) {
         last_p = p;
         kind = last_kind;
     } else {
@@ -1136,13 +1137,18 @@ static bool ws_page_not_resident(uintptr_t p)
         int r;
         do { r = ioctl(fd, PAGEMAP_SCAN, &arg); } while (r < 0 && errno == EINTR);
         if (r < 0) return false;
+        const uint64_t gen2 = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
         if (r > 0 && reg.start == p) {
             kind = (reg.categories & PAGE_IS_HUGE) ? WS_HUGE : WS_SMALL;
-            last_p = p;
-            last_gen = gen;
-            last_kind = kind;
-            run_lo = p;
-            run_hi = (uintptr_t)reg.end;
+            if (!(gen & 1) && gen2 == gen) {
+                last_p = p;
+                last_gen = gen;
+                last_kind = kind;
+                run_lo = p;
+                run_hi = (uintptr_t)reg.end;
+            } else {
+                run_hi = 0;
+            }
         } else {
             /* Never cache WS_ABSENT across calls: a plain guest touch can populate the next page without bumping vm_region_gen. */
             kind = WS_ABSENT;
@@ -1924,6 +1930,13 @@ static bool cow_already_private(const region &r)
 {
     return r.type == MEM_IMAGE || ((r.alloc_prot & 0xFF) == 0x08 || (r.alloc_prot & 0xFF) == 0x80);
 }
+/* The pages of an image or FILE_MAP_COPY view after a run of written ones, writable before anyone writes to them: the kernel
+ * notes which are written (util/page_writes.h), the table shows them as not written (REG_F_COW_OPEN) until somebody asks. */
+static tt::page_writes page_state;   /* (mem_lock) */
+static bool cow_opened;              /* atomic, stays set */
+static constexpr size_t COW_RUN = 8, COW_MOST = 512;   /* pages: written in a row before the next ones are opened; opened at once */
+static unsigned cow_pause;           /* (mem_lock) so many more first writes one by one: the last pages opened were asked about at once */
+static bool cow_open(const region &r) { return (r.flags & REG_F_COW_OPEN) && cow_candidate(r); }
 /* addr's page, or, where the pages are the process's own already, all of the region up to end */
 static bool cow_fault_locked(void *addr, uintptr_t end = 0)
 {
@@ -1954,17 +1967,10 @@ static bool cow_fault_locked(void *addr, uintptr_t end = 0)
         if (prot != (PROT_READ | PROT_WRITE) && mprotect(tmp, 4096, prot) != 0) { munmap(tmp, 4096); return false; }
         if (mremap(tmp, 4096, 4096, MREMAP_MAYMOVE | MREMAP_FIXED, page) != page) { munmap(tmp, 4096); return false; }
     }
+    if (cow_open(n->r)) page_state.disarm((uintptr_t)page, len);
     region_set(page, len, np, 0, 64 /* COW_DIRTY */, REG_F_COW_OPEN);
     return true;
 }
-/* The pages of an image after a run of written ones, writable before anyone writes to them: the kernel notes which are written
- * (util/page_writes.h), the table shows them as not written (REG_F_COW_OPEN) until somebody asks (cow_close_locked). Bug: each
- * page's first write was a signal and an mprotect (7 us), 0.5 s for the 77,000 pages an unpacker fills at a game's start. */
-static tt::page_writes page_state;   /* (mem_lock) */
-static bool cow_opened;              /* atomic, stays set */
-static constexpr size_t COW_RUN = 8, COW_MOST = 512;   /* pages: written in a row before the next ones are opened; opened at once */
-static unsigned cow_pause;           /* (mem_lock) so many more first writes one by one: the last pages opened were asked about at once */
-static bool cow_open(const region &r) { return (r.flags & REG_F_COW_OPEN) && cow_candidate(r); }
 /* the written pages of the open region part [lo, hi) are the process's own from now on; own: make them writable again (false: refused) */
 static bool cow_take_written(uintptr_t lo, uintptr_t hi, DWORD prot, bool own)
 {
@@ -4078,23 +4084,29 @@ uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool
 static constexpr unsigned HUGE_EVERY = 8;
 struct huge_size { size_t size; uint8_t *watched; unsigned age; bool filled; };
 static huge_size huge_sizes[32];   /* (mem_lock) by size; colliding sizes replace the slot */
-static huge_size *huge_slot(size_t size) { return &huge_sizes[(size >> 16) % std::size(huge_sizes)]; }
-static bool thp_madvise_mode(void)
+static_assert(std::size(huge_sizes) == 32);
+static huge_size *huge_slot(size_t size) { return &huge_sizes[((uint32_t)(size >> 16) * 2654435761u) >> 27]; }
+static int thp_madvise_state;      /* atomic: 0 unknown, 1 [madvise], -1 other */
+/* Pre-init pagemap_fd and thp_madvise_state off mem_lock so fault-handler mem_lock never calls pthread_atfork/open. */
+static void huge_init_off_lock(void)
 {
-    static const bool m = [] {
+    if (__atomic_load_n(&pagemap_fd, __ATOMIC_ACQUIRE) == -1) pagemap_open();
+    if (!__atomic_load_n(&thp_madvise_state, __ATOMIC_ACQUIRE)) {
         char b[64] = {};
         int fd = open("/sys/kernel/mm/transparent_hugepage/enabled", O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return false;
-        ssize_t r;
-        do { r = read(fd, b, sizeof b - 1); } while (r < 0 && errno == EINTR);
-        close(fd);
-        return r > 0 && strstr(b, "[madvise]") != nullptr;
-    }();
-    return m;
+        bool m = false;
+        if (fd >= 0) {
+            ssize_t r;
+            do { r = read(fd, b, sizeof b - 1); } while (r < 0 && errno == EINTR);
+            close(fd);
+            m = r > 0 && strstr(b, "[madvise]") != nullptr;
+        }
+        __atomic_store_n(&thp_madvise_state, m ? 1 : -1, __ATOMIC_RELEASE);
+    }
 }
 static bool huge_filled(const uint8_t *block, size_t size)
 {
-    int fd = pagemap_open();
+    int fd = __atomic_load_n(&pagemap_fd, __ATOMIC_ACQUIRE);
     if (fd < 0) return false;
     const size_t span = size < HUGE_SIZE ? size : HUGE_SIZE;
     uintptr_t lo = (uintptr_t)block + size - span, hi = (uintptr_t)block + size;
@@ -4143,7 +4155,8 @@ static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, u
     int p = (type & MEM_COMMIT) ? win_to_prot(prot) : PROT_NONE;
     huge_size *watch = NULL;
     bool huge_cand = (size >= HUGE_SIZE || size == HUGE_MIN) && !hint && !lo && !hi && align == 0x10000 &&
-                     !(type & ~(DWORD)(MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN));
+                     !(type & ~(DWORD)(MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN)) &&
+                     __atomic_load_n(&pagemap_fd, __ATOMIC_ACQUIRE) >= 0;
     size_t huge_req = huge_cand ? huge_align_locked(size, &watch) : 0x10000;
     if (vm_npool && huge_req > 0x10000) align = huge_req;
     void *res = vm_map_locked(hint, size, p, type & MEM_TOP_DOWN, lo, hi, align);
@@ -4159,7 +4172,7 @@ static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, u
                 /* Watched or sparse-mode block: prevent accidental THP (also on i386 where adjacent blocks merge) so sparse blocks waste zero RAM. */
                 if (madvise(res, size, MADV_NOHUGEPAGE) == 0) huge_flag = REG_F_HUGE_HINT;
                 if (watch) { watch->watched = (uint8_t *)res; watch->age = 0; }
-            } else if (thp_madvise_mode()) {
+            } else if (__atomic_load_n(&thp_madvise_state, __ATOMIC_ACQUIRE) > 0) {
                 if (madvise(res, size, MADV_HUGEPAGE) == 0) huge_flag = REG_F_HUGE_HINT;
             }
         }
@@ -4206,6 +4219,7 @@ void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo,
     if (DWORD e = alloc_physical_large_err(type, size)) { errno = e == 1314 ? EPERM : EINVAL; return NULL; }
     size = (size + 0xFFF) & ~0xFFFul;
     if (!size) { errno = ENOMEM; return NULL; }
+    if (size >= HUGE_MIN && !lo && !hi) huge_init_off_lock();
     for (int round = 1;; round++) {
         const uint32_t seen = tt_vm_away_seen();
         mem_lock_enter();
@@ -4479,6 +4493,7 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
      * is one too (Win11 26100: x86 VirtualAlloc(NULL, MEM_COMMIT | MEM_WRITE_WATCH) succeeds, x64 fails) */
     if ((type & 0x200000) && !(type & MEM_RESERVE) && (TT_64 || addr)) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
     if (DWORD e = alloc_physical_large_err(type, bytes)) { *err = e; return NULL; }
+    if (!addr && size >= HUGE_MIN) huge_init_off_lock();
     mem_lock_enter();
     void *res = NULL;
     if (type & 0x4000 /* MEM_REPLACE_PLACEHOLDER */) {
@@ -5109,7 +5124,6 @@ static_assert(sizeof(pm_scan_arg_) == 96 && sizeof(page_region_) == 24, "PAGEMAP
 #define TT_PROCMAP_QUERY _IOWR('f', 17, procmap_query_)
 #define TT_PAGEMAP_SCAN  _IOWR('f', 16, pm_scan_arg_)
 static int maps_fd = -1;      /* atomic: -1 not open yet, -2 no PROCMAP_QUERY (older kernel, or a sandbox that denies it): the callers parse the file */
-static int pagemap_fd = -1;   /* atomic: -1 not open yet, -2 no PAGEMAP_SCAN (Linux < 6.7) */
 static int pagemap_guard_ok;  /* atomic: 0 unknown, 1 PAGE_IS_GUARD supported (Linux >= 6.13), -1 unsupported */
 static void maps_fd_child(void)
 {
