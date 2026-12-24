@@ -6056,6 +6056,9 @@ w(f"{root}/card1-HEADLESS-1/edid", bytes(e)); w(f"{root}/card1-HEADLESS-1/status
 PY
 env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DRM_ROOT="$d" ../titania test_core_h7_cleanup_1440.exe tmr9 "$d"'
 run "test_media_dlls_wmv_1440 (MV-2 11 media/gamemode/MDM/drvstore DLLs, DOCR-1 wmvcore ASF writer & file sink, SDR-1 MCI video frame decode/render, SNU-7 DirectMusic playback/repeats/loop/tempo/volume, H7S-10 mfsource StreamByteStream Flush/Close)" "TEST_MEDIA_DLLS_WMV_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_media_dlls_wmv_1440.exe
+run "test_net_crypto_sspi_1440 scale10 (SCALE-10: sharded overlapped socket workers, non-blocking cross-shard completion, 8-socket FIFO & cancel/close races)" "TEST_NET_CRYPTO_SSPI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TT_TEST_WS2_DELAY_FIRST_MS=250 ../titania test_net_crypto_sspi_1440.exe scale10
+run "test_net_crypto_sspi_1440 ct10 (CT-10: Win11 26100 certificate file store held-file/DACL errors, COMMIT_CLEAR/FORCE & LastError parity)" "TEST_NET_CRYPTO_SSPI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_net_crypto_sspi_1440.exe ct10
+run "test_net_crypto_sspi_1440 sp2 (SP-2: Win11 26100 Schannel/SSPI QueryContextAttributes, EncryptMessage exact sizes, close_notify creds, WDigest & NTLM order)" "TEST_NET_CRYPTO_SSPI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_net_crypto_sspi_1440.exe sp2
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

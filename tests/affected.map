@@ -12000,3 +12000,10 @@ src/winmm_mci.cpp                    ^test_media_dlls_wmv_1440\b
 src/dmusic.cpp                       ^test_media_dlls_wmv_1440\b
 src/mfsource.cpp                     ^test_media_dlls_wmv_1440\b
 tests/test_media_dlls_wmv_1440.c     ^test_media_dlls_wmv_1440\b
+
+# test_net_crypto_sspi_1440: SCALE-10, CT-10, SP-2
+src/ws2_32.cpp                       ^test_net_crypto_sspi_1440 scale10\b
+src/ws2_32_internal.h                ^test_net_crypto_sspi_1440 scale10\b
+src/crypt32.cpp                      ^test_net_crypto_sspi_1440 ct10\b
+src/schannel.cpp                     ^test_net_crypto_sspi_1440 sp2\b
+tests/test_net_crypto_sspi_1440.c    ^test_net_crypto_sspi_1440\b

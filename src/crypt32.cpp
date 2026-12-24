@@ -448,7 +448,7 @@ void prop_set(std::vector<prop> &list, DWORD id, const BYTE *d, size_t n)
 /* the savers: 0 or the error, and then what was stored before is still stored */
 [[nodiscard]] DWORD reg_write(store *s, cdata *d, std::vector<prop> &list);
 [[nodiscard]] DWORD reg_delete(store *s, cdata *d);
-[[nodiscard]] DWORD file_save(store *s, bool force);
+[[nodiscard]] DWORD file_save(store *s, bool force, bool *wrote = nullptr);
 bool file_dirty(store *s) { return __atomic_load_n(&s->dirty_gen, __ATOMIC_ACQUIRE) != __atomic_load_n(&s->flushed_gen, __ATOMIC_ACQUIRE); }
 void tls_trust_changed();
 /* the contents changed (and, in a registry store, are saved already) */
@@ -1388,15 +1388,19 @@ std::string follow_link(std::string path)
 }
 /* saves run one at a time (the handle's file pointer); the generation is taken before the snapshot, so a change made
  * after it keeps the store dirty */
-DWORD file_save(store *s, bool force)
+DWORD file_save(store *s, bool force, bool *wrote)
 {
+    if (wrote) *wrote = false;
     tt::ScopedLock l(s->io_lock);
     uint64_t gen = __atomic_load_n(&s->dirty_gen, __ATOMIC_ACQUIRE);
     if (!force && gen <= s->flushed_gen) return 0;
     std::vector<BYTE> d = s->file_fmt == 1 ? store_pkcs7(s) : store_serialized(s);
     /* a file that became read-only after the open is still written (run9/sweep132 q1440.certstore.file.commit_enable.became_readonly.*) */
     DWORD err = s->hfile ? write_handle(s->hfile, d, true) : write_unix(s->path, d, true);
-    if (!err && gen > s->flushed_gen) __atomic_store_n(&s->flushed_gen, gen, __ATOMIC_RELEASE);
+    if (!err) {
+        if (gen > s->flushed_gen) __atomic_store_n(&s->flushed_gen, gen, __ATOMIC_RELEASE);
+        if (wrote) *wrote = true;
+    }
     return err;
 }
 std::string unix_of(const std::string &win) { char *u = tt_win_to_unix(win.c_str()); std::string s(u ? u : ""); free(u); return s; }
@@ -1736,13 +1740,45 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             s->path = unix_of(win);
             if (flags & OPEN_DELETE) { *err = unlink(s->path.c_str()) ? ERROR_FILE_NOT_FOUND : 0; store_release(s); return nullptr; }
             s->path = follow_link(std::move(s->path));
-            struct stat stt;
-            bool exists = !stat(s->path.c_str(), &stt);
-            if ((flags & OPEN_EXISTING) && !exists) { store_release(s); *err = ERROR_FILE_NOT_FOUND; return nullptr; }
-            if ((flags & OPEN_CREATE_NEW) && exists) { store_release(s); *err = ERROR_FILE_EXISTS; return nullptr; }
-            if (exists && !read_unix(s->path, f)) { store_release(s); *err = ERROR_ACCESS_DENIED; return nullptr; }
-            if (exists && s->commit && access(s->path.c_str(), W_OK)) { *err = save_err(errno); store_release(s); return nullptr; }   /* run16/sweep163 q1440.rostore.readonly_attribute.commit_enable*: 5 */
-            if (!exists && !s->readonly && s->commit) if (DWORD e = write_unix(s->path, store_serialized(s))) { store_release(s); *err = e; return nullptr; }
+            typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+            auto cfw = api<cfw_t>("kernel32", "CreateFileW");
+            auto closeh = api<handle_t>("kernel32", "CloseHandle");
+            std::vector<WCHAR> wwin = u2w(win);
+            if (s->commit) {
+                /* Open through CreateFileW so Windows share modes (32), DACLs (5), read-only attribute (5),
+                 * CREATE_NEW (80) and OPEN_EXISTING (2/3) match Win11 26100 (run16/sweep163 q1440.rostore.*). */
+                DWORD disp = (flags & OPEN_CREATE_NEW) ? 1u /* CREATE_NEW */
+                           : (flags & OPEN_EXISTING)   ? 3u /* OPEN_EXISTING */
+                                                       : 4u /* OPEN_ALWAYS */;
+                HANDLE hf = cfw(wwin.data(), 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */,
+                                7u /* FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE */,
+                                nullptr, disp, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+                if (hf == INVALID_HANDLE_VALUE) { *err = tt_get_last_error(); store_release(s); return nullptr; }
+                bool created = (disp == 1u) || (disp == 4u && tt_get_last_error() != 183u /* ERROR_ALREADY_EXISTS */);
+                DWORD re = created ? 0 : read_handle(hf, f);
+                if (!re && created) {
+                    std::vector<BYTE> empty = store_serialized(s);
+                    re = write_handle(hf, empty, false);
+                    if (re) { closeh(hf); unlink(unix_of(win).c_str()); *err = re; store_release(s); return nullptr; }
+                }
+                closeh(hf);
+                if (re) { *err = re; store_release(s); return nullptr; }
+                s->path = follow_link(unix_of(win));
+            } else {
+                struct stat stt;
+                bool exists = !stat(s->path.c_str(), &stt);
+                if ((flags & OPEN_EXISTING) && !exists) { store_release(s); *err = ERROR_FILE_NOT_FOUND; return nullptr; }
+                if ((flags & OPEN_CREATE_NEW) && exists) { store_release(s); *err = ERROR_FILE_EXISTS; return nullptr; }
+                if (exists) {
+                    HANDLE hf = cfw(wwin.data(), 0x80000000u /* GENERIC_READ */,
+                                    7u /* FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE */,
+                                    nullptr, 3u /* OPEN_EXISTING */, 0x80u, nullptr);
+                    if (hf == INVALID_HANDLE_VALUE) { *err = tt_get_last_error(); store_release(s); return nullptr; }
+                    DWORD re = read_handle(hf, f);
+                    closeh(hf);
+                    if (re) { *err = re; store_release(s); return nullptr; }
+                }
+            }
             size_t dot = win.rfind('.');
             if (dot != std::string::npos && (!tt_ascii_strcasecmp(win.c_str() + dot, ".p7c") || !tt_ascii_strcasecmp(win.c_str() + dot, ".spc") || !tt_ascii_strcasecmp(win.c_str() + dot, ".p7b"))) s->file_fmt = 1;
         }
@@ -1762,6 +1798,7 @@ static WINAPI void *tt_CertOpenStore(const char *provider, DWORD enc, ULONG_PTR 
     DWORD err = 0;
     store *s = open_store(provider, enc, prov, flags, para, &err);
     if (!s) { tt_set_last_error(err); if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertOpenStore(%p, %#x) failed: %#x\n", provider, flags, err); }
+    else if (s->kind == SK_FILE) tt_set_last_error(0);   /* Win11 26100 q1440.rostore.*.open: 0 */
     return store_grant_handle(s);
 }
 static WINAPI void *tt_CertOpenSystemStoreW(ULONG_PTR prov, const WCHAR *name)
@@ -1808,6 +1845,7 @@ static WINAPI BOOL tt_CertCloseStore(void *h, DWORD flags)
         last = __atomic_sub_fetch(&s->handles, 1, __ATOMIC_ACQ_REL) == 0;
     }
     /* contexts that are still out keep the store, not its save (CERT_STORE_DEFER_CLOSE_UNTIL_LAST_FREE_FLAG: that too) */
+    DWORD saved_err = tt_get_last_error();
     DWORD err = last && s->kind == SK_FILE && s->commit && !(s->flags & 4) ? file_save(s, false) : 0;
     {
         tt::ScopedWrLock l(store_table_lock);
@@ -1817,6 +1855,7 @@ static WINAPI BOOL tt_CertCloseStore(void *h, DWORD flags)
     if (gone) err = store_free(s);
     if (err) return fail(err);
     if (!gone && (flags & CLOSE_CHECK)) return fail(E_PENDING_CLOSE);
+    tt_set_last_error(saved_err);   /* Win11 26100 q1440.rostore.*.add_then_close: LastError kept */
     return TRUE;
 }
 /* CertControlStore: RESYNC re-reads a persisted store; COMMIT writes a file store; change notification
@@ -1847,8 +1886,17 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
         if (s->kind == SK_MEMORY) return fail(ERROR_CALL_NOT_IMPLEMENTED);
         if (s->kind == SK_FILE) {
             if ((s->flags & OPEN_READONLY) || !s->commit) return fail(ERROR_CALL_NOT_IMPLEMENTED);
-            DWORD err = file_save(s.get(), flags & 1 /* CERT_STORE_CTRL_COMMIT_FORCE_FLAG */);
-            return !err || fail(err);
+            if (flags & 2 /* CERT_STORE_CTRL_COMMIT_CLEAR_FLAG */) {
+                tt::ScopedLock l(s->io_lock);
+                uint64_t gen = __atomic_load_n(&s->dirty_gen, __ATOMIC_ACQUIRE);
+                if (gen > s->flushed_gen) __atomic_store_n(&s->flushed_gen, gen, __ATOMIC_RELEASE);
+                return TRUE;
+            }
+            bool wrote = false;
+            DWORD err = file_save(s.get(), (flags & 1 /* CERT_STORE_CTRL_COMMIT_FORCE_FLAG */) != 0, &wrote);
+            if (err) return fail(err);
+            if (wrote) tt_set_last_error(E_NOT_FOUND);   /* Win11 26100 q1440.rostore.*: 0x80092004 when written; kept when unchanged */
+            return TRUE;
         }
         return TRUE;
     default: return fail(ERROR_CALL_NOT_IMPLEMENTED);
@@ -2088,8 +2136,9 @@ static BOOL add_context(ctype t, void *h, const void *pub, DWORD disp, const voi
     if (!link) data_release(d);
     if (!r) {
         if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertAddContextToStore(type=%d store=%p link=%d disp=%u) failed: err=%#x\n", (int)t, h, (int)link, (unsigned)disp, (unsigned)tt_get_last_error());
-    } else if (out) {
-        *out = &res->pub;
+    } else {
+        if (out) *out = &res->pub;
+        tt_set_last_error(0);   /* Win11 26100 q1440.rostore.*.add: 0 */
     }
     return r;
 }
