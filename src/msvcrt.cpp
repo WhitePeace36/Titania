@@ -1192,9 +1192,11 @@ static CDECL int tt__timespec64_get(ms_timespec64 *ts, int base)
 
 /* ------------------------------------------------------------------ math (ms_abi wrappers) */
 
+/* a NaN made from a number has its sign set, but for these (Win11 26100, sweep458 crt.*.nan.*; bug: the sign the host's libm gives) */
+static double domain_nan(const char *name) { return !strcmp(name, "tgamma") || (!TT_64 && !strncmp(name, "log2", 4)) ? NAN : -NAN; }
 static double math_check1(const char *name, double x, double r, int saved)
 {
-    if (isnan(r) && !isnan(x)) return crt_math_error(1 /* _DOMAIN */, name, x, 0.0, r, saved);
+    if (isnan(r) && !isnan(x)) return crt_math_error(1 /* _DOMAIN */, name, x, 0.0, domain_nan(name), saved);
     if (isinf(r) && isfinite(x)) return crt_math_error(x == 0.0 ? 2 /* _SING */ : 3 /* _OVERFLOW */, name, x, 0.0, r, saved);
     if (r == 0.0 && isfinite(x) && errno == ERANGE && saved != ERANGE) return crt_math_error(4 /* _UNDERFLOW */, name, x, 0.0, r, saved);
     if (r != 0.0 && isfinite(r) && errno == ERANGE && saved != ERANGE) errno = saved;
@@ -1211,8 +1213,8 @@ static double math_check2(const char *name, double x, double y, double r, int sa
 #define M1_AS(f, n) static CDECL double f(double x) { int s = errno; double r; { X87LibmPrecision p; r = p.out(n(p.in(x))); } return math_check1(#n, x, r, s); }
 #define M1(n) M1_AS(tt_m_##n, n)
 #define M1_NAN_EDOM(n) static CDECL double tt_m_##n(double x) { int s = errno; if (isnan(x)) { errno = EDOM; return n(x); } double r; { X87LibmPrecision p; r = p.out(n(p.in(x))); } return math_check1(#n, x, r, s); }
-/* C99 functions: errno (the host's EDOM and ERANGE, not for an underflow), no _matherr */
-#define MC1(n) static CDECL double tt_m_##n(double x) { int s = errno; double r; { X87LibmPrecision p; r = p.out(n(p.in(x))); } if (r == 0.0 && errno == ERANGE) errno = s; return r; }
+/* C99 functions: errno (the host's EDOM and ERANGE, not for an underflow), no _matherr; the sign of a new NaN is clear (sweep458) */
+#define MC1(n) static CDECL double tt_m_##n(double x) { int s = errno; double r; { X87LibmPrecision p; r = p.out(n(p.in(x))); } if (r == 0.0 && errno == ERANGE) errno = s; return isnan(r) && !isnan(x) ? NAN : r; }
 #define M2_AS(f, n) static CDECL double f(double x, double y) { int s = errno; double r; { X87LibmPrecision p; r = p.out(n(p.in(x), p.in(y))); } return math_check2(#n, x, y, r, s); }
 #define M2(n) M2_AS(tt_m_##n, n)
 #define M1F_AS(f, n) static CDECL float f(float x) { int s = errno; float r; { X87LibmPrecision p; r = p.out(n(p.in(x))); } return (float)math_check1(#n, (double)x, (double)r, s); }
@@ -1273,6 +1275,13 @@ static CDECL double ucrt_m_pow(double x, double y)
     double r = pow(x, y);
     if (r == 0.0 && x != 0.0 && isfinite(x) && isfinite(y)) return crt_math_error(4 /* _UNDERFLOW */, "pow", x, y, r, s, true);
     return math_check2("pow", x, y, r, s);
+}
+/* fmod(1, 0): the sign of the NaN is clear here alone, not in msvcrt.dll and not on x86 (sweep458 crt.*.nan.fmod); an infinite x: no recording */
+static CDECL double ucrt_m_fmod(double x, double y)
+{
+    int s = errno;
+    double r = fmod(x, y);
+    return math_check2("fmod", x, y, isnan(r) && !isnan(x) && y == 0.0 ? NAN : r, s);
 }
 #endif
 M1F(sinf) M1F(cosf) M1F(tanf) M1F(asinf) M1F(acosf) M1F(atanf) M1F(expf) M1F(exp2f) M1F(logf) M1F(log10f) M1F(log2f)
@@ -1488,7 +1497,7 @@ static CDECL double tt__j0(double x) { X87LibmPrecision p; return p.out(j0(p.in(
 static CDECL double tt__j1(double x) { X87LibmPrecision p; return p.out(j1(p.in(x))); }
 static CDECL double tt__jn(int n, double x) { X87LibmPrecision p; return p.out(jn(p.in(n), p.in(x))); }
 static double bessel2(double x, double r) { if (!(x >= 0)) { errno = EDOM; return NAN; } return r; }
-static CDECL double tt__y0(double x) { X87LibmPrecision p; return bessel2(x, p.out(y0(p.in(x)))); }
+static CDECL double tt__y0(double x) { X87LibmPrecision p; const double r = bessel2(x, p.out(y0(p.in(x)))); return x < 0 ? -r : r; }   /* (sweep458 crt.*.nan._y0; _y1, _yn: no recording) */
 static CDECL double tt__y1(double x) { X87LibmPrecision p; return bessel2(x, p.out(y1(p.in(x)))); }
 static CDECL double tt__yn(int n, double x) { X87LibmPrecision p; return bessel2(x, p.out(yn(p.in(n), p.in(x)))); }
 /* the _s searches: the comparison gets the context first; NULL arguments are invalid parameters */
@@ -1964,7 +1973,7 @@ TT_EXPORTS("ucrtbase", ucrt_asctime_exp,
     { "_o_asctime_s", (void *)ucrt_asctime_s<CRT_SHARED> }, { "_o__wasctime_s", (void *)ucrt__wasctime_s<CRT_SHARED> },
     { "asctime_s", (void *)ucrt_asctime_s<CRT_UCRT> }, { "_wasctime_s", (void *)ucrt__wasctime_s<CRT_UCRT> },
 #ifdef __x86_64__
-    { "pow", (void *)ucrt_m_pow },
+    { "pow", (void *)ucrt_m_pow }, { "fmod", (void *)ucrt_m_fmod },
 #endif
     { "floor", (void *)ucrt_m_floor }, { "floorf", (void *)ucrt_m_floorf }, { "ceil", (void *)ucrt_m_ceil }, { "ceilf", (void *)ucrt_m_ceilf },
     { "fabs", (void *)ucrt_m_fabs }, { "exp", (void *)ucrt_m_exp })

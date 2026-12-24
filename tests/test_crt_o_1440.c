@@ -5,6 +5,8 @@
  *   o            the "_o_" names                 end <k>   call k with the "_o_" handler set to NULL (or a plain one without a handler)
  *   ends <k>     the calls that end a program, every second one from k
  *   dll <name>   the rest, in ucrtbase or msvcrt
+ *   plain        the names that are the plain function itself, without a stub (CRP-2)
+ *   cost         instructions of the ones called all the time (under step_count.py)
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -345,6 +347,144 @@ static void ends(int from)
         SAY("%08lX", code); snprintf(cmd, sizeof cmd, "end %d %s", k, k < N_PAIRS ? pair[k].name : ""); check(cmd, "C0000409");
     }
 }
+/* ---- the names without a stub. recorded[]: every name of which a row of win-26100-q1440 (runs 1 to 29) shows errno set, the handler called or
+ * the program ended in ucrtbase.dll; none of them may lack its stub, as nothing would keep the plain errno. The others that lack it are called
+ * with bad arguments here: both errnos and all handlers stay as they are */
+static const char recorded[] =
+    " _access _access_s _aligned_malloc _aligned_msize _aligned_offset_malloc _aligned_realloc _atof_l _atoi64 _beginthreadex _cgets _chdir _chdrive "
+    " _chmod _chsize_s _close _commit _controlfp_s _cputs _cputws _ctime64_s _cwait _difftime32 _difftime64 _dupenv_s _ecvt_s _expand _fcvt_s _fdopen "
+    " _fileno _findclose _findfirst64 _findnext64 _flushall _fsopen _fstat64 _fullpath _gcvt_s _get_daylight _get_dstbias _get_errno _get_osfhandle "
+    " _get_timezone _get_tzname _getcwd _getdcwd _gmtime64 _gmtime64_s _invalid_parameter_noinfo _invalid_parameter_noinfo_noreturn _itoa_s _lfind "
+    " _localtime64 _localtime64_s _makepath_s _mbscmp _mbscoll _mbsicmp _mbsnbcat_s _mbsnbset_s _mbsnset_s _mkdir _mktemp _mktemp_s _mktime64 _msize "
+    " _open _putenv _putenv_s _read _recalloc _rmdir _scalb _searchenv_s _sopen_s _spawnvp _splitpath _splitpath_s _stat64 _strerror_s _stricmp "
+    " _stricoll _strncoll _strnicmp _strnicoll _strnset_s _strtod_l _strtof_l _strtoi64 _strtoui64 _umask_s _unlink _waccess _waccess_s _wasctime "
+    " _wchmod _wcsicmp _wcsicoll _wcsnset_s _wcstod_l _wcstoi64 _wctime64 _wfopen _wfopen_s _wfsopen _wfullpath _wgetcwd _wgetdcwd _wgetenv_s _wmkdir "
+    " _wmktemp _wmktemp_s _wopen _wremove _wrename _write _wrmdir _wsopen_s _wstat64 _wtof _wtof_l _wtoi _wtoi64 _wtol _wunlink acos asctime asctime_s "
+    " asin atanh atof atoi atol bsearch calloc cosh exp exp2 fclose feof fgetc fgets fgetws fmod fopen fopen_s fputc fputs fread_s freopen fseek getenv "
+    " getenv_s ldexp llround log log10 log1p lrint lround malloc mbsrtowcs mbstowcs mbstowcs_s memcpy_s pow puts qsort qsort_s raise rand_s remove rename "
+    " setlocale setvbuf sin sinh sqrt strcat_s strcoll strcpy_s strerror_s strftime strncat_s strtod strtof strtok_s strtol strtold strtoul tan tgamma "
+    " tmpfile_s tmpnam_s ungetc wcscat_s wcscoll wcscpy_s wcsftime wcsncat_s wcsrtombs wcstod wcstof wcstol wcstombs wcstombs_s wcstoul wctomb_s ";
+/* these run the program's code, end the thread or the process, or raise; and memset's third argument is a size */
+static const char not_called[] = " _callnewh _cexit _endthread _endthreadex _execute_onexit_table _exit _purecall _seh_filter_dll _seh_filter_exe abort exit memset terminate set_terminate _lock_file _unlock_file ";
+static int in_list(const char *list, const char *n) { char key[80]; snprintf(key, sizeof key, " %s ", n); return strstr(list, key) != NULL; }
+static void *hurt[5]; static volatile int hurting;
+static LONG CALLBACK veh_hurt(EXCEPTION_POINTERS *p)
+{
+    if (!hurting || p->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    hurting = 0;
+#ifdef _WIN64
+    p->ContextRecord->Rip = (DWORD64)hurt[1]; p->ContextRecord->Rsp = (DWORD64)hurt[2]; p->ContextRecord->Rbp = (DWORD64)hurt[0];
+#else
+    p->ContextRecord->Eip = (DWORD)hurt[1]; p->ContextRecord->Esp = (DWORD)hurt[2]; p->ContextRecord->Ebp = (DWORD)hurt[0];
+#endif
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void plain(void)
+{
+    static const intptr_t bad[][3] = { { 0, 0, 0 }, { -2, -2, -2 }, { 300, 300, 300 }, { -100, 0, -1 }, { 0xE4, -1, 0 }, { 'a', 0x107, 0 }, { 0x7FFFFFFF, 1, 1 } };
+    const BYTE *base = (const BYTE *)dll;
+    const IMAGE_NT_HEADERS *nt = (const void *)(base + ((const IMAGE_DOS_HEADER *)base)->e_lfanew);
+    const IMAGE_EXPORT_DIRECTORY *e = (const void *)(base + nt->OptionalHeader.DataDirectory[0].VirtualAddress);
+    const DWORD *names = (const DWORD *)(base + e->AddressOfNames);
+    int stubs = 0, none = 0;
+    AddVectoredExceptionHandler(1, veh_hurt);
+    FN(char *, "setlocale", int, const char *)(0, "German_Germany.1252");
+    setup(h_plain, h_o, h_thread, h_thread);
+    for (DWORD i = 0; i < e->NumberOfNames; i++) {
+        const char *o = (const char *)base + names[i], *n = o + 3;
+        if (strncmp(o, "_o_", 3)) continue;
+        void *f = (void *)GetProcAddress(dll, o);
+        if (f != (void *)GetProcAddress(dll, n)) { stubs++; continue; }
+        none++;
+        SAY("%s", in_list(recorded, n) ? "without a stub" : "ok"); check(n, "ok");
+        if (in_list(not_called, n) || strstr(n, "libm_sse2") || !strncmp(n, "_CI", 3)) continue;
+        for (int k = 0; k < (int)(sizeof bad / sizeof *bad); k++) {
+            char what[80];
+            *e_plain = 77; *e_o = 88; plain_calls = o_calls = thread_calls = 0; hurting = 1;
+            /* a double comes back in st(0) on x86, and nobody takes it */
+            if (!__builtin_setjmp(hurt)) ((intptr_t (__cdecl *)(intptr_t, intptr_t, intptr_t))f)(bad[k][0], bad[k][1], bad[k][2]);
+            hurting = 0; __asm__ volatile("fninit");
+            SAY("errno %d %d", *e_plain, *e_o); say_calls(); snprintf(what, sizeof what, "%s, arguments %d", n, k); check(what, "errno 77 88 calls 0 0 0");
+        }
+    }
+    FN(char *, "setlocale", int, const char *)(0, "C");
+    SAY("%d %d", stubs > 700, none > 150); check("names with a stub and without", "1 1");
+    /* a few names of each kind by hand, so that the sums cannot hide one */
+    static const char *const want[] = { "isspace", "isalpha", "iswctype", "towlower", "__acrt_iob_func", "__p___argc", "free", "_ismbblead", "floor", "rand" };
+    for (int i = 0; i < 10; i++) { char n[40]; snprintf(n, sizeof n, "_o_%s", want[i]); SAY("%d", GetProcAddress(dll, n) == GetProcAddress(dll, want[i])); check(n, "1"); }
+    /* malloc, calloc, tolower, toupper go through the stub only when something is wrong */
+    setup(h_plain, h_o, NULL, NULL);
+    void *p = FN(void *, "_o_malloc", size_t)(100), *q = FN(void *, "_o_calloc", size_t, size_t)(10, 10), *z = FN(void *, "_o_malloc", size_t)(0);
+    SAY("%d%d%d %d", p != NULL, q && !((char *)q)[99], z != NULL, FN(int, "_o_tolower", int)('A') == 'a' && FN(int, "_o_toupper", int)('z') == 'Z');
+    SAY(" errno %d %d", *e_plain, *e_o); say_calls(); check("a block", "111 1 errno 77 88 calls 0 0 0");
+    FN(void, "_o_free", void *)(p); FN(void, "_o_free", void *)(q); FN(void, "_o_free", void *)(z);
+#define NONE(what, call) setup(h_plain, h_o, NULL, NULL); SAY("%d", (call) == NULL); SAY(" errno %d %d", *e_plain, *e_o); say_calls(); check(what, "1 errno 77 12 calls 0 0 0");
+    NONE("_o_malloc(-1)", FN(void *, "_o_malloc", size_t)((size_t)-1))
+    NONE("_o_malloc of nearly everything", FN(void *, "_o_malloc", size_t)((size_t)-1 / 2 - 0x100000))
+    NONE("_o_calloc(-1,2)", FN(void *, "_o_calloc", size_t, size_t)((size_t)-1, 2))
+    NONE("_o__malloc_base(-1)", FN(void *, "_o__malloc_base", size_t)((size_t)-1))
+    NONE("_o__calloc_base(-1,1)", FN(void *, "_o__calloc_base", size_t, size_t)((size_t)-1, 1))
+#ifndef _WIN64   /* the memory is full: the plain errno stays while the heap looks for room */
+    static void *block[4000]; int n = 0;
+    setup(h_plain, h_o, NULL, NULL);
+    while (n < 4000 && (block[n] = FN(void *, "_o_malloc", size_t)(1000000))) n++;
+    SAY("%d errno %d %d", n > 500 && n < 4000, *e_plain, *e_o); check("until nothing is left", "1 errno 77 12");
+    while (n) FN(void, "_o_free", void *)(block[--n]);
+    /* HeapAlloc keeps errno also then (sweep450 keeps.*; bug: 12) */
+    void *last = NULL, *b; HANDLE heap = HeapCreate(0, 0, 0);
+    *e_plain = 77;
+    while ((b = HeapAlloc(heap, 0, 60000))) { *(void **)b = last; last = b; n++; }
+    SAY("%d errno %d", n > 10000, *e_plain); HeapDestroy(heap); check("HeapAlloc until nothing is left", "1 errno 77");
+#endif
+    /* and VirtualAlloc of more than there is */
+    *e_plain = 77; SAY("%d", VirtualAlloc(NULL, (SIZE_T)-1 / 4 * 3, MEM_RESERVE, PAGE_READWRITE) == NULL); SAY(" errno %d", *e_plain); check("VirtualAlloc of too much", "1 errno 77");
+    /* run22 sweep344 calls.ucrtbase.raise(99): -1 errno=22 handler=1; .raise(15).ignored: 0 errno=77 handler=0 */
+    setup(h_plain, h_o, NULL, NULL); SAY("%d", FN(int, "_o_raise", int)(99)); SAY(" errno %d %d", *e_plain, *e_o); say_calls(); check("_o_raise(99)", "-1 errno 77 22 calls 0 1 0");
+    FN(void *, "signal", int, void *)(15, (void *)1 /* SIG_IGN */);
+    setup(h_plain, h_o, NULL, NULL); SAY("%d", FN(int, "_o_raise", int)(15)); SAY(" errno %d %d", *e_plain, *e_o); say_calls(); check("_o_raise(15), ignored", "0 errno 77 88 calls 0 0 0");
+    /* a byte with its sign, once a locale was set: EILSEQ, and that is the "_o_" one */
+    setup(h_plain, h_o, NULL, NULL); const int low = FN(int, "_o_tolower", int)(-28); SAY("errno %d %d", *e_plain, *e_o);
+    SAY(" %d", low == FN(int, "tolower", int)(-28)); check("_o_tolower(-28)", "errno 77 42 1");
+    setup(NULL, quiet, NULL, NULL);
+}
+#define STEP(n, call) do { __asm__ volatile("int3; jmp 1f; .ascii \"STEP\"; 1:" ::: "memory"); call; __asm__ volatile("int3; jmp 1f; .ascii \"DONE\"; 1:" : "=a"(n) :: "edx", "memory"); } while (0)
+/* only returns: what the test itself does around a call is counted with it and taken off */
+#ifdef _WIN64
+#define EMPTY "empty"
+#else
+#define EMPTY "_empty"
+#endif
+void empty(void); __asm__(".text\n .globl " EMPTY "\n" EMPTY ": ret");
+static int cost(void)
+{
+    enum { X64 = sizeof(void *) == 8 };
+    int n[3];
+    int (__cdecl *f[3])(int); void *(__cdecl *m[3])(size_t), *(__cdecl *c[3])(size_t, size_t); void (__cdecl *fr[3])(void *); volatile int r; void *volatile p;
+#define ALL(v, name) v[0] = (void *)GetProcAddress(dll, name); v[1] = (void *)GetProcAddress(dll, "_o_" name); v[2] = (void *)empty;
+    ALL(m, "malloc") ALL(c, "calloc") ALL(fr, "free")
+    fr[1](m[1](40)); fr[0](c[0](5, 8));
+    for (int k = 0; k < 4; k++) {
+        static const char *const name[] = { "isspace", "isalpha", "tolower", "toupper" }; char o[20];
+        snprintf(o, sizeof o, "_o_%s", name[k]); f[0] = (void *)GetProcAddress(dll, name[k]); f[1] = (void *)GetProcAddress(dll, o); f[2] = (void *)empty; f[0](65); f[1](65);
+        for (int i = 0; i < 3; i++) STEP(n[i], r = f[i](65));
+        for (int i = 0; i < 2; i++) n[i] -= n[2] - 1 /* the ret */ - 2 /* the argument and the call */;
+        printf("%s %d, _o_ %d\n", name[k], n[0], n[1]);
+        /* row CRP-2, before the stubs came: _o_isspace 41, x86 35 */
+        SAY("%d", n[1] > 10 && n[1] <= n[0] + (k > 1 ? 5 : 0) && (k > 1 || n[1] <= (X64 ? 41 : 35))); check(o, "1");
+    }
+    for (int k = 0; k < 2; k++) {
+        for (int i = 0; i < 3; i++) STEP(n[i], p = k ? c[i](5, 8) : m[i](40); fr[i](p));
+        for (int i = 0; i < 2; i++) n[i] -= n[2] - 2 - 4;
+        printf("%s and free %d, _o_ %d\n", k ? "calloc" : "malloc", n[0], n[1]);
+        /* before the stubs came: _o_malloc and _o_free 158, x86 191 */
+        SAY("%d", n[1] > 10 && n[1] <= n[0] && (k || n[1] <= (X64 ? 158 : 191))); check(k ? "_o_calloc and _o_free" : "_o_malloc and _o_free", "1");
+    }
+    (void)r;
+    printf("%d checks, %d failures\n", checks, failures);
+    if (failures || checks != 6) return 1;
+    printf("TEST_CRT_O_1440 OK\n");
+    return 0;
+}
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
@@ -354,6 +494,8 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "end")) { end(atoi(argv[2])); return 1; }
     if (!strcmp(argv[1], "ends")) ends(atoi(argv[2]));
     else if (!strcmp(argv[1], "o")) { AddVectoredExceptionHandler(1, veh); state(); pairs(); rows(0); rows(1); way(); }
+    else if (!strcmp(argv[1], "plain")) plain();
+    else if (!strcmp(argv[1], "cost")) return cost();
     else { if (!ms) set(SET, h_plain); modes(); wide(); rest(); DeleteFileW(file_w); }
     printf("%d checks, %d failures\n", checks, failures);
     if (failures || checks < 13) return 1;

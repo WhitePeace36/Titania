@@ -5,6 +5,7 @@
 #include "util/call_site.h"
 #include "util/count_lock.h"
 #include "util/unwind_lock.h"
+#include "util/keep_errno.h"
 #include "stack_room.h"
 #include "util/sig_entry.h"
 #include "util/known_wait.h"
@@ -1697,7 +1698,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
 #if TT_64
     tt_sig_teb(ucv);
 #endif
-    struct ErrnoGuard { int e; ~ErrnoGuard() { errno = e; } } eg{errno};
+    tt::KeepErrno keep_errno;
     if (si && tt_signal_foreign(sig, si, ucv)) return;
     if (!tt_thread_has_teb()) return;   /* not a Titania thread */
     tt_thread *t = tt_current();

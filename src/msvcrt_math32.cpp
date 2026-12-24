@@ -30,7 +30,8 @@ extern "C" {
 /* libm through local cdecl wrappers: a direct `call acos` from asm is a text relocation against libm in the
  * position-independent binary (27 of them made build32/titania TEXTREL: refused by SELinux execmod, PaX and
  * -z text hosts); the compiler calls libm from the wrappers through the PLT */
-#define M_UNARY(fn) static __attribute__((used, noinline)) double tt_m_##fn(double x) { X87LibmPrecision p; return p.out(fn(p.in(x))); }
+/* (a NaN made from a number has its sign set, as the plain functions': domain_nan in msvcrt.cpp) */
+#define M_UNARY(fn) static __attribute__((used, noinline)) double tt_m_##fn(double x) { X87LibmPrecision p; const double r = p.out(fn(p.in(x))); return isnan(r) && !isnan(x) ? -NAN : r; }
 #define M_BINARY(fn) static __attribute__((used, noinline)) double tt_m_##fn(double x, double y) { X87LibmPrecision p; return p.out(fn(p.in(x), p.in(y))); }
 M_UNARY(acos) M_UNARY(asin) M_UNARY(atan) M_UNARY(cos) M_UNARY(cosh) M_UNARY(exp) M_UNARY(log) M_UNARY(log10)
 M_UNARY(sin) M_UNARY(sinh) M_UNARY(sqrt) M_UNARY(tan) M_UNARY(tanh) M_BINARY(atan2) M_BINARY(fmod) M_BINARY(pow)

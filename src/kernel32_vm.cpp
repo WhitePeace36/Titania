@@ -9,6 +9,7 @@
 #include "util/fd_io.h"
 #include "util/x64_thunk.h"
 #include "util/vm_known.h"
+#include "util/keep_errno.h"
 #include "module_lookup.h"
 #include "stack_room.h"
 #include "proc_page.h"
@@ -4152,6 +4153,7 @@ static inline void maybe_shrink_stack_limit(uintptr_t a, size_t len, DWORD prot)
 /* VirtualAlloc's work, the error in *err (no TEB needed: the handle broker serves VirtualAllocEx from other processes) */
 void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err)
 {
+    tt::KeepErrno keep_errno;   /* no Win32 call touches the C runtime's errno (Win11 26100, sweep450 keeps.*) */
     vm_change changed_;   /* (when it returns) */
     *err = 0;
     if (!size || size > tt_max_app_address() + 1) {   /* more than user space holds: STATUS_INVALID_PARAMETER_4; at an address under WoW64 a conflict */
