@@ -13,10 +13,14 @@
   conns N                          how many have its node open; to <dir>/got
   unhid N
   mode N MODE                      permissions of its node
+  replug NODE KIND PID             unplug and plug while the process PID stands still: it finds both at once
+  rehid N KIND PID                 the same for a hidpad
+  uevent SUBSYSTEM                 a kernel event of that subsystem (needs a user and network namespace of its own)
+  instances N                      how many inotify instances the user of this namespace may have
   quit
 Usage: python3 -I tests/fake_dinput.py <dir> [timeout-seconds]
 """
-import os, select, socket, struct, sys, time
+import os, select, signal, socket, struct, sys, time
 
 d = sys.argv[1]
 end = time.time() + (float(sys.argv[2]) if len(sys.argv) > 2 else 30)
@@ -121,6 +125,17 @@ def read_reports():
             got.append(struct.unpack("<I", r[1:5])[0])
     write(f"{d}/got", " ".join(map(str, got)) + "\n")
 
+def frozen(pid, change):
+    os.kill(pid, signal.SIGSTOP)
+    while any(open(f"/proc/{pid}/task/{t}/stat").read().rsplit(")", 1)[1].split()[0] != "T" for t in os.listdir(f"/proc/{pid}/task")): time.sleep(0.001)
+    change()
+    os.kill(pid, signal.SIGCONT)
+def replug(node, kind): pads.pop(node).unplug(); pads[node] = Pad(node, kind)
+def rehid(n, kind): hidpads.pop(n).unplug(); hidpads[n] = HidPad(n, kind)
+def uevent(subsystem):
+    msg = f"add@/test\0ACTION=add\0DEVPATH=/test\0SUBSYSTEM={subsystem}\0".encode()
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 15) as s: s.sendto(struct.pack("IHHII", 16 + len(msg), 16, 1, 0, 0) + msg, (0, 0))
+
 cmd = f"{d}/cmd"
 print("FAKE DINPUT READY", flush=True)
 while time.time() < end:
@@ -150,5 +165,9 @@ while time.time() < end:
     elif a[0] == "conns": write(f"{d}/got", f"{len(hidpads[a[1]].live())}\n")
     elif a[0] == "mode": os.chmod(hidpads[a[1]].node, int(a[2], 8))
     elif a[0] == "unhid": hidpads.pop(a[1]).unplug()
+    elif a[0] == "replug": frozen(int(a[3]), lambda: replug(a[1], a[2]))
+    elif a[0] == "rehid": frozen(int(a[3]), lambda: rehid(a[1], a[2]))
+    elif a[0] == "uevent": uevent(a[1])
+    elif a[0] == "instances": write("/proc/sys/user/max_inotify_instances", a[1])
     os.unlink(cmd)
     if a[0] == "quit": break

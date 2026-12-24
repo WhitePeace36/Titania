@@ -11043,3 +11043,9 @@ src/loader_image.cpp    ^test_processes_1440\b
 src/util/exit_code.h    ^test_processes_1440\b
 src/ntdll.cpp           ^test_processes_1440\b
 src/proclist.h          ^test_processes_1440\b
+src/devenum.cpp               ^test_hotplug_1440\b
+src/hid.cpp                   ^test_hotplug_1440\b
+src/xinput.cpp                ^test_hotplug_1440\b
+src/user32_rawpads.cpp        ^test_hotplug_1440\b
+tests/fake_dinput.py          ^test_hotplug_1440\b
+tests/test_hotplug_1440.c     ^test_hotplug_1440\b

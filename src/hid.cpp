@@ -17,6 +17,7 @@
  * a device node there may be a SOCK_SEQPACKET socket, which carries reports both ways.
  */
 #include "hid.h"
+#include "joystick.h"
 #include "com.h"
 #include "nt_io.h"
 #include "util/completing.h"
@@ -371,7 +372,24 @@ static bool hid_parse_collection(const uint8_t *desc, size_t len, int want, tt_h
     return true;
 }
 
-bool tt_hid_describe(const uint8_t *desc, size_t len, tt_hid_coll *out) { return hid_parse_collection(desc, len, 0, out); }
+/* the report: a 0 for the missing report ID, 16 bits per axis (0..65535), the buttons, 4 bits per hat (1..8 clockwise from the
+ * top, 0 in the middle). shortcut: a Sony or Nintendo pad whose hidraw node may not be read has this instead of its own reports,
+ * until its descriptor is filled from evdev; programs that know those tell them by their length */
+bool tt_hid_describe_pad(uint16_t usage, const tt_joy_layout &l, tt_hid_coll *out)
+{
+    std::vector<uint8_t> d = { 0x05, 1, 0x09, (uint8_t)usage, 0xA1, 1, 0x15, 0, 0x27, 0xFF, 0xFF, 0, 0 };
+    auto put = [&](std::initializer_list<int> v) { for (int b : v) d.push_back((uint8_t)b); };
+    for (int i = 0; i < l.naxes; i++)        /* the usages of which the kernel makes these axes (hid-input.c) */
+        if (l.axes[i] <= ABS_WHEEL) put({ 0x05, 1, 0x09, 0x30 + l.axes[i] });
+        else put({ 0x05, 2, 0x09, 0xC4 + l.axes[i] - ABS_GAS });
+    if (l.naxes) put({ 0x75, 16, 0x95, l.naxes, 0x81, 2 });
+    if (l.nbuttons) put({ 0x05, 9, 0x19, 1, 0x29, l.nbuttons, 0x25, 1, 0x75, 1, 0x95, l.nbuttons, 0x81, 2 });
+    if (l.nbuttons % 8) put({ 0x75, 8 - l.nbuttons % 8, 0x95, 1, 0x81, 1 });
+    for (int i = 0; i < l.nhats; i++) put({ 0x05, 1, 0x09, 0x39, 0x15, 1, 0x25, 8, 0x35, 0, 0x46, 0x3B, 1, 0x65, 0x14, 0x75, 4, 0x95, 1, 0x81, 0x42 });
+    if (l.nhats % 2) put({ 0x75, 4, 0x95, 1, 0x81, 1 });
+    d.push_back(0xC0);
+    return hid_parse_collection(d.data(), d.size(), 0, out);
+}
 
 /* ================================================================== HidP_* */
 
@@ -1492,8 +1510,45 @@ int tt_hid_refresh(void)
         }
     }
     for (size_t i = 0; i < devs.size(); i++)
-        if (!seen[i]) __atomic_store_n(&devs[i]->present, false, __ATOMIC_RELEASE);
+        if (!seen[i] && !devs[i]->evdev) __atomic_store_n(&devs[i]->present, false, __ATOMIC_RELEASE);
     return (int)devs.size();
+}
+uint16_t tt_hid_pad_usage(const tt_joy_info *j) { return tt_joy_bit(j->keys, BTN_GAMEPAD) ? 5 : 4; }
+void tt_hid_pads(const tt_hid_pad *pads, int n, int *dev)
+{
+    tt_si_policy pol;
+    if (n) tt_si_load_policy(pol);
+    std::vector<tt_hid_dev *> made((size_t)n);
+    for (int i = 0; i < n; i++) {
+        const tt_joy_info &j = *pads[i].joy;
+        dev[i] = -1;
+        if (tt_si_device_hidden(pol, TT_SI_HIDRAW, j.vendor, j.product, j.name, true)) continue;
+        tt_joy_layout l;
+        tt_joy_layout_of(&j, &l);
+        tt_hid_dev *d = tt::zalloc<tt_hid_dev>();
+        d->coll = tt::zalloc<tt_hid_coll>(1);
+        if (!tt_hid_describe_pad(tt_hid_pad_usage(&j), l, d->coll)) { free_dev(d); continue; }
+        d->ncoll = 1;
+        d->evdev = true;
+        d->bus = j.bustype; d->vid = j.vendor; d->pid = j.product; d->ver = j.version;
+        d->iface = -1;
+        d->if_class[0] = 3;
+        snprintf(d->name, sizeof d->name, "%s", j.name);
+        snprintf(d->product, sizeof d->product, "%s", j.name);
+        d->hash = pads[i].hash; d->usb_hash = pads[i].container;
+        made[(size_t)i] = d;
+    }
+    tt::ScopedLock l(devs_lock);
+    for (int i = 0; i < n; i++) {
+        tt_hid_dev *d = made[(size_t)i];
+        if (!d) continue;
+        for (size_t k = 0; k < devs.size() && dev[i] < 0; k++)
+            if (devs[k]->evdev && devs[k]->hash == d->hash && devs[k]->ver == d->ver && same_dev(devs[k], d)) dev[i] = (int)k;
+        if (dev[i] >= 0) free_dev(d);
+        else { dev[i] = (int)devs.size(); devs.push_back(d); }
+    }
+    for (size_t k = 0; k < devs.size(); k++)
+        if (devs[k]->evdev) __atomic_store_n(&devs[k]->present, std::find(dev, dev + n, (int)k) != dev + n, __ATOMIC_RELEASE);
 }
 tt_hid_dev *tt_hid_get(int i) { tt::ScopedLock l(devs_lock); return i >= 0 && i < (int)devs.size() ? devs[i] : nullptr; }
 int tt_hid_count(void) { tt::ScopedLock l(devs_lock); return (int)devs.size(); }
@@ -1742,10 +1797,12 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
     bool present = false;
     if (!d || !tt_hid_copy_node(di, node, sizeof node, &present) || !present ||
         tt_si_device_hidden(TT_SI_HIDRAW, d->vid, d->pid, d->name, hid_is_game_controller(d)) ||
-        ::access(node, F_OK)) {
+        (!d->evdev && ::access(node, F_OK))) {
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
+    /* shortcut: a controller without a hidraw node answers queries only, until ReadFile gets the reports raw input makes for it */
+    if (d->evdev && (rd || wr)) { tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
     int fd = -1;
     if (rd || wr) {
         fd = open_node(node, rd && wr ? O_RDWR : wr ? O_WRONLY : O_RDONLY);

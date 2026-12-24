@@ -15,6 +15,8 @@
  *
  *   USB\VID_v&PID_p\6&..                    an XInput pad without a hidraw node (xpad, a virtual pad), class
  *                                              XnaComposite, interface {ec87f1e3-...} (XUSB, src/xusb.cpp)
+ *     HID\VID_v&PID_p&IG_00\8&..               its HID device (tt_hid_pads), as raw input shows it (src/user32_rawpads.cpp);
+ *                                              below ROOT\VID_v&PID_p\.. and without IG_00 for a stick or a wheel
  *   <bus node of a HID pad>\<its HID prefix>&IG_00\9&..  the XUSB side of an XInput pad that is a HID device too
  *                                              (HID\VID_v&PID_p[&MI_ii]&IG_00; Bluetooth: HID\{00001124-...}_VID&0002v_PID&p&IG_00)
  *                                              (as xinputhid makes it on Windows), in the HID device's container:
@@ -204,7 +206,12 @@ struct Node {
     DWORD devinst = 0;            /* lazy monotonic DEVINST handle (root = 1, located/created >= 2) */
     int ordinal = 0;              /* class_ordinal's answer, right while ordinal_gen == classes_gen */
     uint32_t ordinal_gen = 0;
+    /* K_HID, K_XUSB: which connection of the device this is, 0 unknown (a device that goes and comes back has the same node); what the
+     * watcher last reported of it */
+    uint64_t conn = 0, noted_conn = 0;
+    int noted_dev = -1;
 };
+void note(Node &n) { n.notified = n.present; n.noted_conn = n.conn; n.noted_dev = n.dev; }   /* nodes_lock held */
 struct CustomIface {
     int ni;
     GUID cls;
@@ -223,8 +230,8 @@ const GUID *iface_class(const Node &n)
            k == K_PORT ? &GUID_DEVINTERFACE_COMPORT :
            (k == K_USBDEV && n.usb && __atomic_load_n(&usbdev_on, __ATOMIC_ACQUIRE)) ? &GUID_DEVINTERFACE_USB_DEVICE : nullptr;
 }
-/* XInput pads are listed (K_XUSB) once a program asked for the XUSB interface class: listing them starts
- * XInput's input thread, which programs that only want HID devices or monitors do not need */
+/* Controllers are listed as what the joystick layer knows of them (K_XUSB, and K_HID for one without a hidraw node) once a program
+ * asked for the XUSB or the HID interface class: listing them starts XInput's input thread, which others do not need */
 bool xusb_on;
 uint32_t sync_dirty_gen = 1, sync_clean_gen = 0;   /* atomic: bumped on inotify / kick / xusb_on */
 uint64_t sync_last_ms = 0;                         /* atomic: monotonic ms of last completed sync */
@@ -238,15 +245,23 @@ uint64_t sync_now_ms()
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000 + (uint64_t)(ts.tv_nsec / 1000000);
 }
-void xusb_listener(void *, uint32_t, int type, int, int) { if (type == TT_JOY_ADDED || type == -1) tt_devenum_kick(); }
+bool pads_kick;                                    /* atomic: with the kick: a controller came or went */
+void xusb_listener(void *, uint32_t, int type, int, int)
+{
+    if (type != TT_JOY_ADDED && type != -1) return;
+    __atomic_store_n(&pads_kick, true, __ATOMIC_RELEASE);
+    tt_devenum_kick();
+}
+void sync_nodes(bool force = false);
 void want_xusb(const GUID *g)
 {
-    if (!g || memcmp(g, &GUID_DEVINTERFACE_XUSB, sizeof *g) || __atomic_load_n(&xusb_on, __ATOMIC_ACQUIRE)) return;
+    if (!g || __atomic_load_n(&xusb_on, __ATOMIC_ACQUIRE) || (!tt_guid_eq(*g, GUID_DEVINTERFACE_XUSB) && !tt_guid_eq(*g, GUID_DEVINTERFACE_HID))) return;
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, [] {
         tt_joy_listen(xusb_listener, nullptr);
         __atomic_store_n(&xusb_on, true, __ATOMIC_RELEASE);
         __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
+        sync_nodes();   /* those that are there now have not arrived */
     });
 }
 void want_usbdev(const GUID *g)
@@ -404,7 +419,7 @@ int game_coll(const tt_hid_dev *d)
 std::string hid_prefix(const tt_hid_dev *d)
 {
     if (d->bus == 3) return fmt("HID\\VID_%04X&PID_%04X%s", d->vid, d->pid, mi(d).c_str());
-    if (d->bus == 5) return fmt("HID\\%s_VID&0002%04X_PID&%04X", BT_HID_UUID, d->vid, d->pid);
+    if (d->bus == 5 && !d->evdev) return fmt("HID\\%s_VID&0002%04X_PID&%04X", BT_HID_UUID, d->vid, d->pid);
     return fmt("HID\\VID_%04X&PID_%04X", d->vid, d->pid);
 }
 /* the instance ID of a HID collection (ig: an XInput pad's game collection) */
@@ -422,6 +437,9 @@ std::string pad_position(const tt_joy_info &j)
         if (!access((up + "/idVendor").c_str(), F_OK)) { pos = up; break; }
     return pos.empty() ? std::string(j.path) : pos;
 }
+/* a pad without a hidraw node: its XUSB device, its HID device's hash */
+std::string pad_xusb_id(const tt_joy_info &j) { return fmt("USB\\VID_%04X&PID_%04X\\6&%08X&0&1", j.vendor, j.product, fnv((pad_position(j) + "/xusb").c_str())); }
+uint32_t pad_hid_hash(const tt_joy_info &j) { return fnv((pad_position(j) + "/hid").c_str()); }
 
 void seed_builtin_nodes();
 pthread_mutex_t seed_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -470,7 +488,7 @@ HwInfo nic_hw(const tt_devenum_nic_info &n, const char *ifname = nullptr)
     return h;
 }
 /* rescan and bring the tree up to date (cached via watcher inotify dirty gen, or 50 ms TTL when watcher isn't running) */
-void sync_nodes(bool force = false)
+void sync_nodes(bool force)
 {
     constexpr uint64_t SYNC_TTL_MS = 50;
     uint32_t fhash = si_filter_hash();
@@ -528,9 +546,19 @@ void sync_nodes(bool force = false)
     std::vector<std::pair<int, std::string>> com_ports;
     if (__atomic_load_n(&comport_on, __ATOMIC_ACQUIRE)) tt_comm_enumerate_ports(com_ports);
     std::vector<char> ig((size_t)(n > 0 ? n : 0));   /* the HID device is an XInput pad's */
+    std::vector<tt_hid_pad> evpads;                  /* the pads without a hidraw node, and their HID devices */
     for (auto &j : pads) {
         int di = hid_of_input(j.syspath, n);
         if (di >= 0 && xinput_served(j)) ig[(size_t)di] = 1;
+        if (di < 0) evpads.push_back({ &j, pad_hid_hash(j), fnv(pad_xusb_id(j).c_str()) });
+    }
+    std::vector<int> evdevs(evpads.size());
+    tt_hid_pads(evpads.data(), (int)evpads.size(), evdevs.data());
+    std::vector<uint64_t> conn((size_t)(n > 0 ? n : 0));   /* a hidraw node by its inode (its change time: udev's chmod changes it too) */
+    for (int di = 0; di < n; di++) {
+        char node[512];
+        struct stat st;
+        if (tt_hid_copy_node(di, node, sizeof node) && *node && !stat(node, &st)) conn[(size_t)di] = (uint64_t)st.st_ino ^ (uint64_t)st.st_rdev << 40;
     }
     bool need_seed = false;
     {
@@ -540,7 +568,7 @@ void sync_nodes(bool force = false)
     for (size_t i = 1; i < nodes.size(); i++) if (nodes[i].kind != K_CUSTOM) { nodes[i].present = false; if (nodes[i].kind == K_USBDEV) nodes[i].usb.reset(); }
     for (int di = 0; di < n; di++) {
         tt_hid_dev *d = tt_hid_get(di);
-        if (!tt_hid_present(d)) continue;
+        if (!tt_hid_present(d) || d->evdev) continue;
         int parent;
         if (d->bus == 3) {
             std::string inst = serial_ok(d->serial) ? d->serial : fmt("6&%08X&0&1", d->usb_hash);
@@ -555,7 +583,10 @@ void sync_nodes(bool force = false)
             parent = add_node_locked(fmt("%s\\VID_%04X&PID_%04X\\%08X", bus, d->vid, d->pid, d->usb_hash), 0, K_BUS, di, -1);
         }
         int gc = ig[(size_t)di] ? game_coll(d) : -1;
-        for (int c = 0; c < d->ncoll; c++) add_node_locked(hid_id(d, c, c == gc), parent, K_HID, di, c);
+        for (int c = 0; c < d->ncoll; c++) {
+            int hn = add_node_locked(hid_id(d, c, c == gc), parent, K_HID, di, c);
+            if (conn[(size_t)di]) nodes[hn].conn = conn[(size_t)di];
+        }
     }
     /* Ensure virtual HID, mouse, and keyboard nodes exist when headless/sandboxed or when hidraw
      * nodes for mouse/keyboard are root-only (unless TITANIA_HID_ROOT explicitly supplies a synthetic
@@ -601,12 +632,17 @@ void sync_nodes(bool force = false)
     }
     /* XInput pads (gamepads XInput serves) and their XUSB interface: on the HID device's bus node when the pad
      * is a hidraw device too, else a USB device of their own (named after the physical device, so a pad that
-     * comes back is the same node) */
-    if (__atomic_load_n(&xusb_on, __ATOMIC_ACQUIRE))
+     * comes back is the same node); one without hidraw node has its HID device here too */
+    static bool pads_listed;   /* nodes_lock */
+    if (__atomic_load_n(&xusb_on, __ATOMIC_ACQUIRE)) {
     for (auto &j : pads) {
-        if (!xinput_served(j) || !tt_joy_is_gamepad(&j)) continue;
-        int di = hid_of_input(j.syspath, n), ni;
-        if (di >= 0) {
+        bool xusb = xinput_served(j) && tt_joy_is_gamepad(&j);
+        int di = hid_of_input(j.syspath, n), ni, pd = -1;
+        for (size_t i = 0; i < evpads.size(); i++) if (evpads[i].joy == &j) pd = evdevs[i];
+        if (!xusb && pd < 0) continue;
+        if (!xusb)
+            ni = add_node_locked(fmt("ROOT\\VID_%04X&PID_%04X\\%08X", j.vendor, j.product, tt_hid_get(pd)->hash), 0, K_BUS, pd, -1);
+        else if (di >= 0) {
             tt_hid_dev *d = tt_hid_get(di);
             if (sony_or_nintendo(d->vid)) continue;
             int parent = 0;
@@ -614,8 +650,15 @@ void sync_nodes(bool force = false)
                 if (nodes[i].present && nodes[i].dev == di && (nodes[i].kind == K_USBDEV || nodes[i].kind == K_USBIF || nodes[i].kind == K_BT || nodes[i].kind == K_BUS)) parent = (int)i;
             ni = add_node_locked(fmt("%s&IG_00\\9&%08X&0&0000", hid_prefix(d).c_str(), d->hash), parent, K_XUSB, (int)j.id, di);
         } else
-            ni = add_node_locked(fmt("USB\\VID_%04X&PID_%04X\\6&%08X&0&1", j.vendor, j.product, fnv((pad_position(j) + "/xusb").c_str())), 0, K_XUSB, (int)j.id, -1);
-        nodes[ni].joy = std::make_shared<const tt_joy_info>(j);
+            ni = add_node_locked(pad_xusb_id(j), 0, K_XUSB, (int)j.id, -1);
+        if (xusb) { nodes[ni].joy = std::make_shared<const tt_joy_info>(j); nodes[ni].conn = j.id; }
+        if (!pads_listed) note(nodes[ni]);
+        if (pd < 0) continue;
+        int hn = add_node_locked(hid_id(tt_hid_get(pd), 0, xinput_served(j)), ni, K_HID, pd, 0);
+        nodes[hn].conn = j.id;
+        if (!pads_listed) note(nodes[hn]);
+    }
+    pads_listed = true;
     }
     /* every display adapter Win32_VideoController and DXGI list (bug: the first only), the monitors on the first */
     int first_an = -1;
@@ -1415,6 +1458,7 @@ template <typename T> void prop_val(Prop &p, DEVPROPTYPE t, T v) { p.type = t; p
 GUID container_of(const tt_hid_dev *d)
 {
     GUID g = { d->usb_hash, (WORD)d->vid, (WORD)d->pid, { 0x74, 0x74, (BYTE)(d->bus >> 8), (BYTE)d->bus, 'h', 'i', 'd', 0 } };
+    if (d->evdev) memcpy((char *)&g + 12, "xusb", 4);   /* its XUSB device's */
     return g;
 }
 void reg_to_prop(const RegPropSpec &sp, DWORD rt, std::vector<uint8_t> &&rv, Prop &p)
@@ -2344,7 +2388,10 @@ bool tt_xusb_path_lookup(const char *path, uint32_t *joy)
 bool tt_hid_path_lookup(const char *path, int *dev, int *coll)
 {
     int ni = find_iface(path, false);
-    if (ni < 0 || !node_copy(ni).present) ni = find_iface(path, true);
+    if (ni < 0 || !node_copy(ni).present) {   /* maybe a name from raw input or DirectInput: they know the controllers already */
+        want_xusb(&GUID_DEVINTERFACE_HID);
+        ni = find_iface(path, true);
+    }
     if (ni < 0 || node_copy(ni).kind != K_HID) return false;
     Node n = node_copy(ni);
     if (!n.present) return false;
@@ -2406,8 +2453,7 @@ void tt_joy_hid_path(const tt_joy_info *j, char *out, size_t n)
         int c = game_coll(d);
         nd.id = hid_id(d, c < 0 ? 0 : c, c >= 0 && xinput_served(*j));
     } else
-        nd.id = fmt("HID\\VID_%04X&PID_%04X%s\\8&%08X&0&0000", j->vendor, j->product, xinput_served(*j) ? "&IG_00" : "",
-                    fnv((pad_position(*j) + "/hid").c_str()));
+        nd.id = fmt("HID\\VID_%04X&PID_%04X%s\\8&%08X&0&0000", j->vendor, j->product, xinput_served(*j) ? "&IG_00" : "", pad_hid_hash(*j));
     snprintf(out, n, "%s", iface_path(nd).c_str());
 }
 /* a pad's stable identity (DirectInput's guidInstance): its physical position, vendor and product */
@@ -7353,6 +7399,11 @@ bool is_removable_mount(unsigned maj, unsigned min, const std::string &target,
     if (has_prefix("/proc") || has_prefix("/sys") || has_prefix("/dev")) return false;
     if (has_prefix("/run") && !has_prefix("/run/media")) return false;
     if (fstype == "iso9660" || fstype == "udf") { *flags_out = 1 /* DBTF_MEDIA */; return true; }
+    /* a USB hard disk is not "removable" (that is the medium): where desktops mount what the user plugs in, the plug counts */
+    if (maj && (has_prefix("/run/media") || has_prefix("/media"))) {
+        char real[PATH_MAX];
+        if (realpath(tt_fp::host_path(fmt("/sys/dev/block/%u:%u", maj, min).c_str()).c_str(), real) && strstr(real, "/usb")) return true;
+    }
     if (synthetic) {
         if (!source.compare(0, 7, "/dev/sr")) { *flags_out = 1 /* DBTF_MEDIA */; return true; }
         if (fstype == "vfat" || fstype == "exfat" || fstype == "ntfs" || fstype == "ntfs3" ||
@@ -7447,6 +7498,36 @@ std::string read_fd_all(int fd, bool *ok_out = nullptr)
     return out;
 }
 
+/* the top-level windows of this process (every process has a watcher of its own) */
+std::vector<HWND> own_windows()
+{
+    typedef BOOL (WINAPI *ew_t)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
+    typedef DWORD (WINAPI *wtp_t)(HWND, DWORD *);
+    typedef DWORD (WINAPI *gcp_t)(void);
+    static const ew_t ew = (ew_t)tt_builtin_lookup("user32", "EnumWindows");
+    static const wtp_t wtp = (wtp_t)tt_builtin_lookup("user32", "GetWindowThreadProcessId");
+    static const gcp_t gcp = (gcp_t)tt_builtin_lookup("kernel32", "GetCurrentProcessId");
+    struct EnumLocalCtx { std::vector<HWND> wins; wtp_t wtp; DWORD pid; } ectx{ {}, wtp, gcp ? gcp() : 0 };
+    if (ew) ew([](HWND h, LPARAM lp) WINAPI -> BOOL {
+        auto *c = (EnumLocalCtx *)lp;
+        if (c->wtp && c->pid) {
+            DWORD pid = 0;
+            c->wtp(h, &pid);
+            if (pid != c->pid) return TRUE;
+        }
+        c->wins.push_back(h);
+        return TRUE;
+    }, (LPARAM)&ectx);
+    return ectx.wins;
+}
+/* a device came or went: sent without waiting for the windows, and without a lock of ours */
+void send_devnodes_changed(HWND hwnd)
+{
+    typedef BOOL (WINAPI *snm_t)(HWND, UINT, WPARAM, LPARAM);
+    static const snm_t snm = (snm_t)tt_builtin_lookup("user32", "SendNotifyMessageW");
+    if (snm) snm(hwnd, 0x0219 /* WM_DEVICECHANGE */, 0x0007 /* DBT_DEVNODES_CHANGED */, 0);
+}
+
 void deliver_volume_change(const std::map<WORD, DWORD> &arrived_by_flags,
                            const std::map<WORD, DWORD> &removed_by_flags)
 {
@@ -7458,16 +7539,8 @@ void deliver_volume_change(const std::map<WORD, DWORD> &arrived_by_flags,
             if (!r->dead && r->type == 5) { r->refs++; reg_list.push_back(r); }
         }
     }
-    typedef BOOL (WINAPI *ew_t)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
     typedef LRESULT (WINAPI *smto_t)(HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *);
-    typedef BOOL (WINAPI *snm_t)(HWND, UINT, WPARAM, LPARAM);
-    typedef DWORD (WINAPI *wtp_t)(HWND, DWORD *);
-    typedef DWORD (WINAPI *gcp_t)(void);
-    static const ew_t ew = (ew_t)tt_builtin_lookup("user32", "EnumWindows");
     static const smto_t smto = (smto_t)tt_builtin_lookup("user32", "SendMessageTimeoutW");
-    static const snm_t snm = (snm_t)tt_builtin_lookup("user32", "SendNotifyMessageW");
-    static const wtp_t wtp = (wtp_t)tt_builtin_lookup("user32", "GetWindowThreadProcessId");
-    static const gcp_t gcp = (gcp_t)tt_builtin_lookup("kernel32", "GetCurrentProcessId");
 
     std::vector<std::pair<HWND, DWORD>> targets;
     std::map<uintptr_t, size_t> target_idx;
@@ -7482,21 +7555,7 @@ void deliver_volume_change(const std::map<WORD, DWORD> &arrived_by_flags,
             cur = (cur == 0 || mask == 0) ? 0u : (cur | mask);
         }
     };
-    if (ew) {
-        DWORD self_pid = gcp ? gcp() : 0;
-        struct EnumLocalCtx { std::vector<HWND> wins; wtp_t wtp; DWORD pid; } ectx{ {}, wtp, self_pid };
-        ew([](HWND h, LPARAM lp) WINAPI -> BOOL {
-            auto *c = (EnumLocalCtx *)lp;
-            if (c->wtp && c->pid) {
-                DWORD pid = 0;
-                c->wtp(h, &pid);
-                if (pid != c->pid) return TRUE;
-            }
-            c->wins.push_back(h);
-            return TRUE;
-        }, (LPARAM)&ectx);
-        for (HWND h : ectx.wins) add_target(h, 0u);
-    }
+    for (HWND h : own_windows()) add_target(h, 0u);
     for (Notif *r : reg_list) {
         HWND hwnd = nullptr;
         DWORD mask = 0;
@@ -7525,10 +7584,7 @@ void deliver_volume_change(const std::map<WORD, DWORD> &arrived_by_flags,
             }
         }
     }
-    if (snm) {
-        for (const auto &t : targets)
-            snm(t.first, 0x0219 /* WM_DEVICECHANGE */, 0x0007 /* DBT_DEVNODES_CHANGED */, 0);
-    }
+    for (const auto &t : targets) send_devnodes_changed(t.first);
     tt::ScopedLock l(notif_lock);
     for (Notif *r : reg_list) {
         r->refs--;
@@ -7701,15 +7757,27 @@ void deliver(const Node &n, bool arrival)
 
 /* rescan and report what changed since the last report (other threads rescan too, so the
  * comparison is against what was reported, not against the tree before this scan) */
-void rescan_and_notify()
+void rescan_and_notify(bool devices = false)   /* devices: a device that is no node of ours came or went as well */
 {
     sync_nodes(true);
-    std::vector<Node> changed;
+    std::vector<Node> gone, came;
     {
         tt::ScopedLock l(nodes_lock);
-        for (auto &n : nodes) if (n.notified != n.present) { n.notified = n.present; changed.push_back(n); }
+        for (auto &n : nodes) {
+            /* the same node, but another connection: it went and came back meanwhile, what programs have open of it is dead */
+            bool again = n.present && n.notified && n.noted_conn && n.conn != n.noted_conn;
+            if (n.notified == n.present && !again) continue;
+            if (again || !n.present) { gone.push_back(n); gone.back().present = false; }
+            if (again) gone.back().dev = n.noted_dev;
+            if (n.present) came.push_back(n);
+            note(n);
+        }
     }
-    for (auto &n : changed) deliver(n, n.present);
+    /* Microsoft, "Registering for device notification": every top-level window gets this without a registration. First: a window
+     * below may let its message wait */
+    if (devices || !gone.empty() || !came.empty()) for (HWND h : own_windows()) send_devnodes_changed(h);
+    for (auto &n : gone) deliver(n, false);
+    for (auto &n : came) deliver(n, true);
 }
 /* the state registrations start from */
 void baseline()
@@ -7717,22 +7785,70 @@ void baseline()
     sync_nodes(true);
     {
         tt::ScopedLock l(nodes_lock);
-        for (auto &n : nodes) n.notified = n.present;
+        for (auto &n : nodes) note(n);
     }
     rescan_mounts_file("/proc/self/mountinfo", false, false);
 }
 
-WINAPI DWORD watcher(void *)
+/* what a batch of events says: a block or USB device, a hidraw or event node (IN_ATTRIB too: a program that looked for the device
+ * before udev let the user open it has to look again) */
+enum : unsigned { EV_BLOCK = 1, EV_INPUT = 2 };
+int watch_nodes()   /* -1: no inotify instance left (the user's programs share 128) */
 {
-    __atomic_store_n(&watcher_tid, (DWORD)syscall(SYS_gettid), __ATOMIC_RELEASE);
-    int in = inotify_init1(IN_CLOEXEC);
-    if (in < 0) return 0;
-    if (inotify_add_watch(in, tt_hid_dev_dir(), IN_CREATE | IN_DELETE | IN_ATTRIB | IN_MOVED_TO | IN_MOVED_FROM) >= 0) {
+    int in = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    if (in < 0) return -1;
+    constexpr uint32_t what = IN_CREATE | IN_DELETE | IN_ATTRIB | IN_MOVED_TO | IN_MOVED_FROM;
+    inotify_add_watch(in, tt_joy_dev_dir(), what);
+    if (inotify_add_watch(in, tt_hid_dev_dir(), what) >= 0) {
         /* the tree from before the watch may be stale: dirty it first, so a sync_nodes that sees the
          * watcher active (and skips its TTL) still rescans once */
         __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&watcher_active, 1, __ATOMIC_RELEASE);
     }
+    return in;
+}
+unsigned node_events(int in)
+{
+    char buf[4096] __attribute__((aligned(8)));
+    unsigned got = 0;
+    ssize_t r;
+    do { r = read(in, buf, sizeof buf); } while (r < 0 && errno == EINTR);
+    for (char *p = buf; p < buf + r; ) {
+        struct inotify_event *e = (struct inotify_event *)p;
+        /* a queue overflow lost events: rescan as if a node changed */
+        if ((e->mask & IN_Q_OVERFLOW) || (e->len && (!strncmp(e->name, "hidraw", 6) || !strncmp(e->name, "event", 5)))) got = EV_INPUT;
+        p += sizeof *e + e->len;
+    }
+    return got;
+}
+unsigned uevents(int &fd)   /* closes fd (-1) when it is of no more use */
+{
+    unsigned got = 0;
+    char ubuf[4096];
+    for (;;) {
+        ssize_t nr = recv(fd, ubuf, sizeof(ubuf) - 1, MSG_DONTWAIT);
+        if (nr < 0) {
+            if (errno == EINTR) continue;
+            if (errno == ENOBUFS) { got = EV_BLOCK | EV_INPUT; continue; }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        }
+        if (nr <= 0) { close(fd); fd = -1; break; }
+        ubuf[nr] = 0;
+        for (ssize_t off = 0; off < nr; ) {
+            const char *kv = ubuf + off;
+            size_t kl = strlen(kv);
+            if (!strcmp(kv, "SUBSYSTEM=block") || !strcmp(kv, "SUBSYSTEM=usb")) got |= EV_BLOCK;
+            if (!strcmp(kv, "SUBSYSTEM=hidraw") || !strcmp(kv, "SUBSYSTEM=input")) got |= EV_INPUT;
+            off += (ssize_t)kl + 1;
+        }
+    }
+    return got;
+}
+
+WINAPI DWORD watcher(void *)
+{
+    __atomic_store_n(&watcher_tid, (DWORD)syscall(SYS_gettid), __ATOMIC_RELEASE);
+    int in = watch_nodes();
     int mount_fd = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
     if (mount_fd >= 0) {
         /* Initial drain clears Linux's mountinfo POLLPRI edge before the first poll(). */
@@ -7750,86 +7866,42 @@ WINAPI DWORD watcher(void *)
         }
     }
     rescan_and_notify();   /* anything that changed between the registration and the watch */
-    char buf[4096] __attribute__((aligned(8)));
     int kfd = __atomic_load_n(&kick_fd, __ATOMIC_ACQUIRE);
     for (;;) {
-        struct pollfd w[4];
-        int nw = 0;
-        int idx_in = nw++; w[idx_in] = { in, POLLIN, 0 };
-        int idx_kfd = -1, idx_mnt = -1, idx_nl = -1;
-        if (kfd >= 0) { idx_kfd = nw++; w[idx_kfd] = { kfd, POLLIN, 0 }; }
-        if (mount_fd >= 0) { idx_mnt = nw++; w[idx_mnt] = { mount_fd, (short)(POLLPRI | POLLERR), 0 }; }
-        if (nl_fd >= 0) { idx_nl = nw++; w[idx_nl] = { nl_fd, POLLIN, 0 }; }
-        if (poll(w, (nfds_t)nw, -1) < 0) { if (errno == EINTR) continue; break; }
-        if (idx_kfd >= 0 && (w[idx_kfd].revents & POLLIN)) {   /* monitors changed (tt_devenum_kick) */
+        /* (poll leaves out a descriptor of -1) */
+        struct pollfd w[4] = { { in, POLLIN, 0 }, { kfd, POLLIN, 0 }, { mount_fd, POLLPRI | POLLERR, 0 }, { nl_fd, POLLIN, 0 } };
+        if (poll(w, 4, -1) < 0) { if (errno == EINTR) continue; break; }
+        bool pads = false, mounts = false;
+        if (w[1].revents & POLLIN) {   /* tt_devenum_kick */
             uint64_t v; if (read(kfd, &v, 8) != 8) {}
-            rescan_and_notify();
+            pads = __atomic_exchange_n(&pads_kick, false, __ATOMIC_ACQ_REL);
+            if (!pads) rescan_and_notify();   /* monitors changed */
         }
-        if (idx_mnt >= 0 && (w[idx_mnt].revents & (POLLPRI | POLLERR | POLLNVAL))) {
-            if (w[idx_mnt].revents & POLLNVAL) {
-                mount_fd = -1;
-            } else {
-                bool ok = false;
-                std::string cur = read_fd_all(mount_fd, &ok);
-                if (!ok) { close(mount_fd); mount_fd = -1; }
-                else rescan_mounts_text(cur, true, false);
-            }
+        if (w[2].revents & POLLNVAL) mount_fd = -1;
+        else if (w[2].revents & (POLLPRI | POLLERR)) mounts = true;
+        if (w[3].revents & POLLNVAL) nl_fd = -1;
+        unsigned got = w[0].revents & POLLIN ? node_events(in) : 0;
+        if (nl_fd >= 0 && (w[3].revents & (POLLIN | POLLERR | POLLHUP))) got |= uevents(nl_fd) & (in < 0 ? ~0u : (unsigned)EV_BLOCK);
+        if ((got & EV_INPUT) || pads) {
+            __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
+            /* udev sets permissions right after the node appears: let it, then gather the burst */
+            for (int i = 0; i < 4 && tt_poll_fd_eintr(in >= 0 ? in : nl_fd, POLLIN, 50) > 0; i++) got |= in >= 0 ? node_events(in) : uevents(nl_fd);
+            if (in < 0) in = watch_nodes();   /* an instance may be free again */
+            rescan_and_notify(got & EV_INPUT);
         }
-        if (idx_nl >= 0 && (w[idx_nl].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
-            if (w[idx_nl].revents & POLLNVAL) {
-                nl_fd = -1;
-            } else {
-                bool block_or_usb = false;
-                char ubuf[4096];
-                for (;;) {
-                    ssize_t nr = recv(nl_fd, ubuf, sizeof(ubuf) - 1, MSG_DONTWAIT);
-                    if (nr < 0) {
-                        if (errno == EINTR) continue;
-                        if (errno == ENOBUFS) { block_or_usb = true; continue; }
-                        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                        close(nl_fd);
-                        nl_fd = -1;
-                        break;
-                    }
-                    if (nr == 0) { close(nl_fd); nl_fd = -1; break; }
-                    ubuf[nr] = 0;
-                    for (ssize_t off = 0; off < nr; ) {
-                        const char *kv = ubuf + off;
-                        size_t kl = strlen(kv);
-                        if (!strcmp(kv, "SUBSYSTEM=block") || !strcmp(kv, "SUBSYSTEM=usb")) block_or_usb = true;
-                        off += (ssize_t)kl + 1;
-                    }
-                }
-                if (block_or_usb && mount_fd >= 0) {
-                    bool ok = false;
-                    std::string cur = read_fd_all(mount_fd, &ok);
-                    if (!ok) { close(mount_fd); mount_fd = -1; }
-                    else rescan_mounts_text(cur, true, false);
-                }
-            }
+        if ((mounts || (got & EV_BLOCK)) && mount_fd >= 0) {
+            bool ok = false;
+            std::string cur = read_fd_all(mount_fd, &ok);
+            if (!ok) { close(mount_fd); mount_fd = -1; }
+            else rescan_mounts_text(cur, true, false);
         }
-        if (!(w[idx_in].revents & POLLIN)) continue;
-        ssize_t r = read(in, buf, sizeof buf);
-        if (r <= 0) { if (r < 0 && errno == EINTR) continue; break; }
-        bool hid = false;
-        for (char *p = buf; p < buf + r; ) {
-            struct inotify_event *e = (struct inotify_event *)p;
-            /* a queue overflow lost events: rescan as if a node changed */
-            if ((e->mask & IN_Q_OVERFLOW) || (e->len && !strncmp(e->name, "hidraw", 6))) hid = true;
-            p += sizeof *e + e->len;
-        }
-        if (!hid) continue;
-        __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
-        /* udev sets permissions right after the node appears: let it, then gather the burst */
-        for (int i = 0; i < 4 && tt_poll_fd_eintr(in, POLLIN, 50) > 0; i++) { r = read(in, buf, sizeof buf); (void)r; }
-        rescan_and_notify();
     }
     /* no more change events: back to sync_nodes' TTL, and rescan on the next call */
     __atomic_store_n(&watcher_active, 0, __ATOMIC_RELEASE);
     __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
     if (nl_fd >= 0) close(nl_fd);
     if (mount_fd >= 0) close(mount_fd);
-    close(in);
+    if (in >= 0) close(in);
     return 0;
 }
 /* (called without notif_lock) */
@@ -7906,7 +7978,8 @@ static WINAPI CONFIGRET tt_CM_Register_Notification(CM_NOTIFY_FILTER *f, void *c
         n->all = f->Flags & 1;
         GUID zero{};
         if (n->all && !tt_guid_eq(f->u.ClassGuid, zero)) { delete n; return CR_INVALID_DATA; }
-        if (!n->all) { n->guid = f->u.ClassGuid; want_xusb(&n->guid); }
+        if (!n->all) n->guid = f->u.ClassGuid;
+        want_xusb(n->all ? &GUID_DEVINTERFACE_HID : &n->guid);
         break;
     }
     case 1: {
@@ -7969,7 +8042,7 @@ static HANDLE register_device_notification(HANDLE recipient, void *filter, DWORD
         n->all = (flags & 4 /* DEVICE_NOTIFY_ALL_INTERFACE_CLASSES */) != 0;
         DEV_BROADCAST_DEVICEINTERFACE_ dbi; memcpy(&dbi, filter, sizeof dbi);
         n->guid = dbi.dbcc_classguid;
-        if (!n->all) want_xusb(&n->guid);
+        want_xusb(n->all ? &GUID_DEVINTERFACE_HID : &n->guid);
     } else if (devtype == 2 /* DBT_DEVTYP_VOLUME */) {
         if (sz < 18 /* offsetof(DEV_BROADCAST_VOLUME, dbcv_flags) + sizeof(WORD) */) {
             delete n; tt_set_last_error(ERROR_INVALID_DATA); return NULL;
