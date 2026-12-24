@@ -5049,23 +5049,35 @@ static WINAPI BOOL tt_K32QueryWorkingSetEx(HANDLE p, void *buf, DWORD size)
     entry *e = (entry *)buf;
     typedef SIZE_T (WINAPI *vq_t)(const void *, void *, SIZE_T);
     static void *vq_slot_; vq_t const vq = (vq_t)tt_cached_builtin(&vq_slot_, "kernel32", "VirtualQuery");
-    for (DWORD i = 0; i < size / sizeof *e; i++) {
-        unsigned char vec = 0;
-        void *page = (void *)((uintptr_t)e[i].va & ~(uintptr_t)4095);
+    const DWORD n = (DWORD)(size / sizeof *e);
+    struct { void *b, *ab; DWORD ap; TT_PAD64(p0) SIZE_T size; DWORD state, prot, type; TT_PAD64(p1) } mbi;
+    /* one question for each region and for each run of neighbouring pages in the list (bug: two for each page) */
+    uintptr_t rlo = 0, vlo = 0; SIZE_T rsize = 0, vsize = 0;   /* what mbi and vec are about */
+    unsigned char vec[1024];
+    for (DWORD i = 0; i < n; i++) {
         /* Valid, ShareCount 1 (only when Shared), Win32Protection (11 bits from bit 4), Shared for views and images.
          * A page that is not resident: all zero. */
-        struct { void *b, *ab; DWORD ap; TT_PAD64(p0) SIZE_T size; DWORD state, prot, type; TT_PAD64(p1) } mbi;
         extern bool tt_vm_page_ws_evicted(const void *va);
-        bool resident = !tt_vm_page_ws_evicted(page) && mincore(page, 4096, &vec) == 0 && (vec & 1);
-        if (vq(page, &mbi, sizeof mbi) && mbi.state == 0x1000 /* MEM_COMMIT */) {
-            extern bool tt_vm_page_is_private(const void *va);
-            bool shared = mbi.type != 0x20000 /* MEM_PRIVATE */ && !tt_vm_page_is_private(page);
-            if (resident && !(mbi.prot & 0x101) /* no access, guard */) {
-                e[i].attrs = 1u | ((ULONG_PTR)(mbi.prot & 0x7FFu) << 4) | (shared ? ((ULONG_PTR)1u << 1) | ((ULONG_PTR)1u << 15) : 0);
-            } else {
-                e[i].attrs = shared ? ((ULONG_PTR)1u << 15) : 0;
-            }
-        } else e[i].attrs = 0;
+        extern bool tt_vm_page_is_private(const void *va);
+        const uintptr_t at = (uintptr_t)e[i].va & ~(uintptr_t)4095;
+        void *page = (void *)at;
+        if (at - rlo >= rsize) {
+            vsize = 0; rlo = at;
+            rsize = vq(page, &mbi, sizeof mbi) ? mbi.size : 0;
+        }
+        if (!rsize || mbi.state != 0x1000 /* MEM_COMMIT */) { e[i].attrs = 0; continue; }
+        if (at - vlo >= vsize) {
+            SIZE_T k = 1;
+            while (k < sizeof vec && i + k < n && ((uintptr_t)e[i + k].va & ~(uintptr_t)4095) == at + k * 4096 && at + k * 4096 - rlo < rsize) k++;
+            vlo = at; vsize = k * 4096;
+            if (mincore(page, vsize, vec))   /* (one page without memory fails all) */
+                for (SIZE_T j = 0; j < k; j++) if (mincore((char *)page + j * 4096, 4096, &vec[j])) vec[j] = 0;
+        }
+        const bool resident = (vec[(at - vlo) / 4096] & 1) && !tt_vm_page_ws_evicted(page);
+        const bool shared = mbi.type != 0x20000 /* MEM_PRIVATE */ && !tt_vm_page_is_private(page);
+        if (resident && !(mbi.prot & 0x101) /* no access, guard */)
+            e[i].attrs = 1u | ((ULONG_PTR)(mbi.prot & 0x7FFu) << 4) | (shared ? ((ULONG_PTR)1u << 1) | ((ULONG_PTR)1u << 15) : 0);
+        else e[i].attrs = shared ? ((ULONG_PTR)1u << 15) : 0;
     }
     tt_set_last_error(keep_err);
     return TRUE;
