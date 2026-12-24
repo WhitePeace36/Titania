@@ -987,20 +987,25 @@ struct activation {
     uint8_t app;               /* APP_* */
     bool activate;             /* WM_NCACTIVATE and WM_ACTIVATE */
 };
+void tt_user32::activate_app(tt_thread *t, bool on, DWORD other_tid)
+{
+    std::vector<std::pair<int64_t, HWND>> to;
+    {
+        tt::ScopedLock l(win_lock);
+        FOR_WINDOWS(w)
+            if (!w->destroyed && !w->message_only && w->thread == t && !tt_is_child(w)) to.push_back({ w->zorder, w->hwnd });
+    }
+    std::sort(to.begin(), to.end());
+    for (auto &e : to) if (alive(tt_window_get(e.second))) send_notify(e.second, WM_ACTIVATEAPP, on, (LPARAM)tt_win_id(other_tid));
+}
 static void activation_run(void *p)
 {
     activation a = *(activation *)p;
     delete (activation *)p;
     auto tell = [](HWND h, UINT m, WPARAM wp, LPARAM lp) { if (alive(tt_window_get(h))) send_notify(h, m, wp, lp); };
     auto app = [&] {
-        std::vector<std::pair<int64_t, HWND>> to;
-        if (a.app == APP_THREAD) {
-            tt::ScopedLock l(win_lock);
-            FOR_WINDOWS(w)
-                if (!w->destroyed && !w->message_only && w->thread == tt_current() && !tt_is_child(w)) to.push_back({ w->zorder, w->hwnd });
-            std::sort(to.begin(), to.end());
-        } else if (a.app) to.push_back({ 0, a.hwnd });
-        for (auto &t : to) tell(t.second, WM_ACTIVATEAPP, a.on, (LPARAM)tt_win_id(a.other_tid));
+        if (a.app == APP_THREAD) activate_app(tt_current(), a.on, a.other_tid);
+        else if (a.app) tell(a.hwnd, WM_ACTIVATEAPP, a.on, (LPARAM)tt_win_id(a.other_tid));
     };
     if (a.on) app();
     if (a.activate) {

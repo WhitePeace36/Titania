@@ -1120,7 +1120,7 @@ struct async_fg_ctx {
     bool send_app;
 };
 
-static void activate_change_impl(tt_window *nw, bool click_active, bool from_async);
+static void activate_change_impl(tt_window *nw, bool click_active, bool from_async, DWORD to_tid = 0);
 static void async_fg_run(void *arg)
 {
     async_fg_ctx *ctx = (async_fg_ctx *)arg;
@@ -1217,7 +1217,15 @@ void tt_user32::activate_change(tt_window *nw, bool click_active)
 {
     activate_change_impl(nw, click_active, false);
 }
-static void activate_change_impl(tt_window *nw, bool click_active, bool from_async)
+void tt_dinput_ff_focus_lost(void);   /* dinput.cpp */
+static void activate_change_run(tt_window *nw, bool click_active, bool from_async, DWORD to_tid);
+/* to_tid: no window is active for now, one of this other thread of the program is next */
+static void activate_change_impl(tt_window *nw, bool click_active, bool from_async, DWORD to_tid)
+{
+    activate_change_run(nw, click_active, from_async, to_tid);
+    tt_dinput_ff_focus_lost();   /* a device of the window that was active before */
+}
+static void activate_change_run(tt_window *nw, bool click_active, bool from_async, DWORD to_tid)
 {
     HWND nh = nw ? nw->hwnd : NULL;
     tt_thread *me = tt_ensure_thread();
@@ -1337,8 +1345,9 @@ retry:
     } else {
         pw = prev ? tt_window_get(prev) : nullptr;
         if (pw && !pw->destroyed && !same_thread) {
-            if (!nw) {
-                send_notify(prev, WM_ACTIVATEAPP, FALSE, (LPARAM)tt_win_id(new_tid));
+            if (!nw) {   /* another program gets the foreground: every top-level window of the thread is told (recorded) */
+                if (to_tid) send_notify(prev, WM_ACTIVATEAPP, FALSE, (LPARAM)tt_win_id(to_tid));
+                else activate_app(pw->thread, false, 0);
             }
             HWND fh = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
             if (fh && (!nh || focus_within(prev))) {
@@ -1398,7 +1407,8 @@ retry:
     }
 
     if (!same_q && !nw_prev_local_act && !nw->parent && !tt_is_child(nw)) {
-        send_notify(nh, WM_ACTIVATEAPP, TRUE, (LPARAM)tt_win_id(prev_tid));
+        if (prev_tid) send_notify(nh, WM_ACTIVATEAPP, TRUE, (LPARAM)tt_win_id(prev_tid));
+        else activate_app(nw->thread, true, 0);   /* the foreground comes from another program */
         nw = tt_window_get(nh);
         if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
     }
@@ -1480,7 +1490,7 @@ static WINAPI BOOL tt_SetForegroundWindow(HWND h)
         DWORD tgt_tid = (DWORD)w->thread->tid;
         if (cur_w && !cur_w->destroyed) {
             if (own_input_queue(cur_w)) {
-                activate_change(nullptr);
+                activate_change_impl(nullptr, false, false, tgt_tid);
             } else if (cur_w->thread && cur_w->thread != w->thread) {
                 DWORD cur_tid = (DWORD)cur_w->thread->tid;
                 HWND fh = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
@@ -1907,6 +1917,15 @@ static WINAPI TT_NOSP HWND tt_GetFocus(void)
         return get_focus_slow(NULL, NULL);
     return NULL;
 }
+HWND tt_xembed_host_focus(HWND e);   /* xembed.cpp */
+/* hbroker.cpp, for the process of a child embedded under h (a native thread): the focus of h's input queue */
+uint32_t tt_user_queue_focus(uint32_t h)
+{
+    HWND fh = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+    tt_window *w = tt_window_get((HWND)(uintptr_t)h), *f = tt_window_get(fh);
+    if (!w || !w->thread || (f && (!f->thread || !same_input_queue((DWORD)w->thread->tid, (DWORD)f->thread->tid)))) return 0;
+    return (uint32_t)(uintptr_t)fh;
+}
 /* the focus leaves this thread's queue: SetFocus(NULL), or (to) a window of the process that shows ours in its window takes it */
 HWND tt_user32::drop_focus(HWND to)
 {
@@ -1916,7 +1935,7 @@ HWND tt_user32::drop_focus(HWND to)
     if (!fg_mine) {
         HWND o = bg_focus_get_queue(my_tid);
         if (!o) return NULL;
-        if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, 0, (LPARAM)o)) return NULL;
+        if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)to, (LPARAM)o)) return NULL;
         HWND prev = bg_focus_swap_queue(my_tid, NULL);
         client_event(EVENT_OBJECT_FOCUS_, nullptr);
         if (tt_window *ow = prev ? tt_window_get(prev) : nullptr; ow && !ow->destroyed)
@@ -1929,7 +1948,7 @@ HWND tt_user32::drop_focus(HWND to)
         tt_window *ow = tt_window_get(o);
         bool mine = ow ? own_input_queue(ow) : tt_xembed_owns_child(o);
         if (!mine) return NULL;
-        if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, 0, (LPARAM)o)) return NULL;
+        if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)to, (LPARAM)o)) return NULL;
         if (__atomic_compare_exchange_n(&focus_hwnd, &o, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             bg_focus_swap_queue(my_tid, NULL);
             if (!ow) tt_xembed_take_focus(to);
@@ -2018,7 +2037,7 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
                             bg_focus_swap_queue((DWORD)caw->thread->tid, fh);
                     }
                 }
-                if (can_fg) set_active(top);
+                if (can_fg) { set_active(top); tt_dinput_ff_focus_lost(); }
                 set_thread_active(top, top_h);
                 if (steal_local_fg) {
                     if (tt_window *caw = tt_window_get(cur_act); caw && !caw->destroyed && caw->thread)
@@ -2034,7 +2053,7 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
                     if (!top || top->destroyed) return NULL;
                 }
                 if (can_fg && !prev_act) {
-                    send_notify(top_h, WM_ACTIVATEAPP, TRUE, 0);
+                    activate_app(top->thread, true, 0);
                     top = tt_window_get(top_h);
                     if (!top || top->destroyed) return NULL;
                 }
@@ -2087,6 +2106,7 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
     {   /* a window under a child embedded in another process's window: that process routes the keys here */
         HWND oe = embed_root(ow), ne = embed_root(nw);
         if (oe && oe != ne) tt_xembed_focus(oe, NULL, false);
+        if (ne && !o) ret = o = tt_xembed_host_focus(ne);   /* its window that has the focus until then (recorded, run 18, sweep255: E:focus(T)) */
         if (ne) tt_xembed_focus(ne, h, true);
     }
     if (ow) send_notify(o, WM_KILLFOCUS, (WPARAM)h, 0);
@@ -2167,34 +2187,73 @@ static WINAPI TT_NOSP HWND tt_GetCapture(void)
  * Returns 0x8000 when the caption was "on" before the call, else 0 (Windows 11, never 1). flash_state: 0 no flashing,
  * FLASH_OFF or FLASH_ON, with FLASH_HALF after an odd number of calls and FLASH_OVER when the count is used up (the next call
  * only ends it and returns 0). FLASHW_CAPTION starts as if the caption was on. WM_NCACTIVATE (recorded, run 3, flash.*): the new
- * state with FLASHW_CAPTION, the real one when the flashing ends. No timer: FLASHW_TIMER only counts the call. */
+ * state with FLASHW_CAPTION, the real one when the flashing ends. FlashWindowEx with a count or FLASHW_TIMER goes on by a
+ * timer of the window's thread, each time as one more call (recorded, run 19, sweep304: 2n + 1 messages for a count n, no
+ * end for 0); a call meanwhile gives the rest its flags and count. FlashWindow starts no timer. */
 enum : uint8_t { FLASH_OFF = 1, FLASH_ON = 2, FLASH_OVER = 4, FLASH_HALF = 8 };
 struct FLASHWINFO_ { UINT cbSize; HWND hwnd; DWORD dwFlags; UINT uCount; DWORD dwTimeout; };
-static BOOL flash(HWND h, DWORD flags, UINT count)
+enum { IDSYS_FLASHWND = 0xFFF8 };
+struct flashing { HWND h; DWORD flags; UINT count; };   /* a window whose timer runs, and what its next flash does */
+static pthread_mutex_t flash_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<flashing> flashings;
+extern WINAPI UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol, bool sys);
+extern WINAPI BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys);
+static void flash_end(HWND h)
+{
+    {
+        tt::ScopedLock l(flash_lock);
+        if (!std::erase_if(flashings, [h](const flashing &f) { return f.h == h; })) return;
+    }
+    tt_kill_timer_ex(h, IDSYS_FLASHWND, true);
+}
+/* ms: the timer's interval; 0: none is started, one that runs goes on with these flags and this count */
+static BOOL flash(HWND h, DWORD flags, UINT count, DWORD ms, bool tick = false)
 {
     tt_window *w = tt_window_get(h);
     if (!w || (flags & ~0xFu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_window *top = tt_window_get(tt_GetAncestor(h, 2 /* GA_ROOT */));
     bool active = top && active_hwnd == top->hwnd;
-    if (flags && top && !active && top->visible && top->wl) tt_wl_request_attention(top->wl);
+    if (flags && !tick && top && !active && top->visible && top->wl) tt_wl_request_attention(top->wl);
     uint8_t st = w->flash_state;
     bool prev = st ? st & FLASH_ON : active || (flags & 1 /* FLASHW_CAPTION */);
-    auto over = [&] { w->flash_state = 0; send_notify(h, WM_NCACTIVATE, active, 0); };
+    auto over = [&] { w->flash_state = 0; flash_end(h); send_notify(h, WM_NCACTIVATE, active, 0); };
     if (!flags && !count) { over(); return prev ? 0x8000 : 0; }   /* FLASHW_STOP */
     if (st & FLASH_OVER) { over(); return 0; }
     w->flash_state = (uint8_t)(prev ? FLASH_OFF : FLASH_ON);
     if (!(st & FLASH_HALF)) w->flash_state |= FLASH_HALF;
     else if (flags & 8 /* FLASHW_TIMERNOFG's own bit */) { over(); return prev ? 0x8000 : 0; }
     else if (count == 1) w->flash_state |= FLASH_OVER;
+    else if (count) count--;
+    bool start = ms && flags && (count || (flags & 4 /* FLASHW_TIMER */));
+    {
+        tt::ScopedLock l(flash_lock);
+        auto f = std::find_if(flashings.begin(), flashings.end(), [h](const flashing &e) { return e.h == h; });
+        if (f != flashings.end()) *f = { h, flags, count };
+        else if (start) {
+            std::erase_if(flashings, [](const flashing &e) { return !tt_window_get(e.h); });   /* destroyed while they flashed */
+            flashings.push_back({ h, flags, count });
+        }
+    }
+    if (ms && !start) flash_end(h);
+    if (start) tt_set_timer_ex(h, IDSYS_FLASHWND, ms, (void *)flash_timer_proc, 0, true);
     if (flags & 1) send_notify(h, WM_NCACTIVATE, !prev, 0);
     return prev ? 0x8000 : 0;
 }
-static WINAPI BOOL tt_FlashWindow(HWND h, BOOL invert) { return flash(h, invert ? 3 /* FLASHW_ALL */ : 0, 1); }
+void WINAPI tt_user32::flash_timer_proc(HWND h, UINT, UINT_PTR, DWORD)
+{
+    flashing f = {};
+    {
+        tt::ScopedLock l(flash_lock);
+        for (const flashing &e : flashings) if (e.h == h) f = e;
+    }
+    if (f.h) flash(h, f.flags, f.count, 0, true);
+}
+static WINAPI BOOL tt_FlashWindow(HWND h, BOOL invert) { return flash(h, invert ? 3 /* FLASHW_ALL */ : 0, 1, 0); }
 static WINAPI BOOL tt_FlashWindowEx(const FLASHWINFO_ *f)
 {
     if (!f || !tt_mem_readable(f, sizeof *f)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (f->cbSize != sizeof *f) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return flash(f->hwnd, f->dwFlags, f->uCount);
+    return flash(f->hwnd, f->dwFlags, f->uCount, f->dwTimeout ? f->dwTimeout : 530 /* the caret's blink time */);
 }
 /* RDW_UPDATENOW / RDW_ERASENOW, UpdateWindow: the window (and, as the flags say, its children) gets
  * WM_NCPAINT, WM_ERASEBKGND and WM_PAINT now, the parent before its children. Window DCs released
@@ -2825,7 +2884,7 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         w = tt_window_get(h);
         if (!w) return old;
         sync_toplevel(w); embed_sync(w);   /* WS_CHILD under another process's window: embedded now (or no more) */
-        if (changed & (WS_DISABLED | WS_VISIBLE)) tt_xembed_relayout();
+        if ((changed & (WS_DISABLED | WS_VISIBLE)) || memcmp(&old_client, &cur_client, sizeof old_client)) tt_xembed_relayout();
         if ((w = tt_window_get(h))) {
             ss.styleOld = (DWORD)old;
             ss.styleNew = w->style;
@@ -2867,6 +2926,7 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
                 w->frame_dirty = true;
                 if (w->visible && w->wl) sync_backend(w);
                 else if (w->wl && cur_custom != old_custom) tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
+                tt_xembed_relayout();   /* children of other processes under it stand in the client area */
             } else if (!tt_window_is_unredirected_layered(w)) {
                 set_paint_flags(w, true, false, false);
             }

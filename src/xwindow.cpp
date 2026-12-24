@@ -40,6 +40,7 @@
 
 extern bool tt_window_draws_nowhere(tt_window *w);   /* user32_ext.cpp */
 int tt_xembed_test_place;   /* test hook (TitaniaXembedTest -9): ms the next relayout_one waits before its lock, -1: it did */
+int tt_xembed_test_focus;   /* test hook (TitaniaXembedTest -11): 1 a child's XE_FOCUS waits before it is taken, 2 before it is applied; negative: it does */
 extern bool tt_hbroker_window_info(pid_t pid, uint32_t hwnd, void *out, size_t n);
 extern bool tt_hbroker_embed_asked(pid_t pid, uint64_t start, uint32_t child, uint32_t parent);
 extern int tt_hbroker_window_channel(pid_t pid, uint32_t hwnd, void *out, size_t n);
@@ -1252,6 +1253,13 @@ bool chan_alive(channel *c)
     return !dead && tt_window_get(p) != NULL;   /* the parent (of the root embed) went: the child's process sees the channel close */
 }
 /* the control messages of an embedded child's process; true: handled */
+static void test_focus_hold(int at)
+{
+    int v = at;
+    if (__builtin_expect(__atomic_load_n(&tt_xembed_test_focus, __ATOMIC_RELAXED) != at, 1)) return;
+    if (!__atomic_compare_exchange_n(&tt_xembed_test_focus, &v, -at, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    for (int i = 0; i < 10000 && __atomic_load_n(&tt_xembed_test_focus, __ATOMIC_ACQUIRE) == -at; i++) usleep(1000);
+}
 bool embed_message(channel *c, const tt_xp_msg &m)
 {
     embed *e = c->e;
@@ -1278,6 +1286,7 @@ bool embed_message(channel *c, const tt_xp_msg &m)
     case XE_FOCUS: {
         HWND f = (HWND)(uintptr_t)(uint32_t)m.modifier;
         if (m.id && tt_xwin_owner(f, NULL) != e->pid) f = e->child;   /* only a window of that process */
+        if (m.id) test_focus_hold(1);
         tt_wl_lock();
         bool was = kbd == e;
         /* taken only by a child that is on screen, not clipped away, and whose toplevel is our active
@@ -1287,16 +1296,19 @@ bool embed_message(channel *c, const tt_xp_msg &m)
         if (take) {
             /* an embed of another process had it: it is told (review 104b R4) */
             if (kbd && kbd != e) { kbd->focus = false; embed_post(kbd, XE_KILLFOCUS, 0, 0, 0, 0, (uint64_t)(uintptr_t)f); }
-            kbd = e; e->focus = true; e->focus_win = f; e->focus_pending = true; e->refocus = NULL;
+            kbd = e; e->focus = true; e->focus_win = f; e->focus_pending = true;
         }
         else if (kbd == e) { kbd = NULL; e->focus = false; e->focus_pending = false; }
         /* the child gave the focus up by itself (not the answer to our deactivation): nothing to give back */
         if (!m.id) { if (e->deact_kill) e->deact_kill = false; else e->refocus = NULL; }
         HWND hp = root_of(e)->parent;   /* our window the (nested) child is under */
         tt_wl_unlock();
+        if (take) test_focus_hold(2);
         int ok = take ? tt_user_xembed_focus_changed(hp, f) : 0;
         tt_wl_lock();
         e->focus_pending = false;
+        /* only now: a change to another window and back while this was asked gives it back (it was nowhere then) */
+        if (take && ok >= 0 && kbd == e) e->refocus = NULL;
         if (take && ok <= 0) { if (kbd == e) kbd = NULL; e->focus = false; }
         /* refused only because our toplevel is not active yet (a child that focuses itself when it is
          * made, before the compositor activated us): kept and given on activation, as Windows keeps the

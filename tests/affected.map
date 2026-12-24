@@ -11043,3 +11043,12 @@ src/loader_image.cpp    ^test_processes_1440\b
 src/util/exit_code.h    ^test_processes_1440\b
 src/ntdll.cpp           ^test_processes_1440\b
 src/proclist.h          ^test_processes_1440\b
+# test_window_geom_1440: flashing, WM_ACTIVATEAPP, focus and place of a child in another process's window
+src/user32_geom.cpp             ^test_window_geom_1440\b
+src/user32_events.cpp           ^test_window_geom_1440\b
+src/user32_msg.cpp              ^test_window_geom_1440\b
+src/xembed.cpp                  ^test_window_geom_1440\b
+src/xwindow.cpp                 ^test_window_geom_1440\b
+src/hbroker.cpp                 ^test_window_geom_1440\b
+tests/test_window_geom_1440.c   ^test_window_geom_1440\b
+src/user32_geom.cpp             ^test_dinput_replug_1440 force\b
