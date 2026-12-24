@@ -38,7 +38,7 @@ int tt_gpu_list(const tt_gpu **out);
 /* the host's Vulkan physical devices of any type (0: no driver, -1: not known, an error that may pass; enumerated once
  * with tt_gpu_list) */
 int tt_vk_device_count(void);
-/* the same, asked in a child process (safe under the loader lock) unless a process of this boot has seen one: false only when it says 0 */
+/* the same, asked in a child process (safe under the loader lock) unless a process of this prefix and boot has seen one: false only when it says 0 */
 bool tt_vk_has_device(void);
 /* only whether one has been seen, at most one look at a file */
 bool tt_vk_seen_device(void);

@@ -4377,8 +4377,18 @@ run "test_no_gpu_1440 remember (a driver that is there is asked once for all pro
     export EGP_ICD=nodevice; one yes "the card is back"; asked 3
     rm $d/icd.json; ../titania test_no_gpu_1440.exe one no >/dev/null 2>&1   # as above
     one no "a driver removed"
-    put; chmod 500 $d/run; one yes "nothing can be remembered"; asked 4; one yes "nothing was remembered"; asked 5
+    put; rm -rf $d/run/titania-*; chmod 500 $d/run; export TITANIA_TEST_HOOKS=1 TITANIA_TEST_TMP=/nonexistent   # no runtime directory at all
+    one yes "nothing can be remembered"; asked 4; one yes "nothing was remembered"; asked 5
     chmod 700 $d/run; rm -rf "$d"; [ -n "$ok" ] && echo "NO GPU CHECKED"'
+run "test_no_gpu_1440 sandbox (NDV-1: programs started with --sandbox share the remembered yes, and forget it when the card is gone)" "NO GPU CHECKED" ${NO_LVP:+skip="NO_GPU SKIP"} env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server VK_DRIVER_FILES="$PWD/$T/env_gpu_icd.json" EGP_ICD=nodevice TITANIA_STRICT=1 sh -c '
+    d=$(mktemp -d); q=$(mktemp -p /dev/shm); export XDG_RUNTIME_DIR=$d EGP_ASKED=$q; ok=1   # (/dev/shm: writable in the sandbox)
+    asked() { n=$(wc -c <$q); [ $n = $1 ] || { echo "FAIL asked $n times after $2, not $1"; ok=; }; }
+    ../titania --sandbox test_no_gpu_1440.exe one yes || ok=; asked 1 "the first start"
+    ../titania --sandbox test_no_gpu_1440.exe one yes || ok=; asked 1 "the second start"
+    ../titania test_no_gpu_1440.exe one yes || ok=; asked 1 "a start without --sandbox"
+    export EGP_ICD=noenum; ../titania --sandbox test_no_gpu_1440.exe one no >/dev/null 2>&1   # the old yes still counts: it may end as it did before
+    ../titania --sandbox test_no_gpu_1440.exe one no || { echo "FAIL the card is gone: exit code $?"; ok=; }
+    rm -rf "$d" "$q"; [ -n "$ok" ] && echo "NO GPU CHECKED"'
 else skip "test_no_gpu_1440" "needs Titania's own DXVK and VKD3D-Proton (make deps)"; fi
 run "test_vk_submit_1440 (the release of a keyed mutex comes when the card has finished, vkQueueSubmit does not wait for it; a lost device is said)" "VK_SUBMIT OK" ${NO_VK:+skip="VK_SUBMIT SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server VK_DRIVER_FILES="$PWD/$T/env_gpu_icd.json" TITANIA_STRICT=1 ../titania test_vk_submit_1440.exe
 run "test_vk_submit_1440 groups low (device groups in the order of the GPU preference, as the devices)" "VK_SUBMIT OK" ${NO_VK:+skip="VK_SUBMIT SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server VK_DRIVER_FILES="$PWD/$T/env_gpu_icd.json" TITANIA_GPU_PREFERENCE=minimum-power TITANIA_STRICT=1 ../titania test_vk_submit_1440.exe groups low

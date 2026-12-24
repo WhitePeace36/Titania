@@ -315,8 +315,8 @@ int tt_vk_device_count(void)
     return vk_devices;
 }
 static int vk_present = -1;   /* tt_vk_has_device: 0 no, 1 yes or unknown */
-/* A yes counts for all processes until the next boot: an empty file next to the prefix's runtime directory (the rule of util/run_dir.h), for each
- * architecture and choice of drivers. Never a no: a driver may be installed at any time. */
+/* A yes counts for all processes of the prefix until the next boot: an empty file in its runtime directory (all that --sandbox lets a program
+ * write there), for each architecture and choice of drivers. Never a no: a driver may be installed at any time. */
 static bool vk_yes_file(char *out, size_t n)
 {
     extern char **environ;
@@ -324,7 +324,7 @@ static bool vk_yes_file(char *out, size_t n)
     uint64_t h = TT_FNV1A_64_OFFSET;
     for (char **e = environ; e && *e; e++)
         if (!strncmp(*e, "VK_", 3) || !strncmp(*e, "LD_", 3) || !strncmp(*e, "XDG_DATA_", 9)) h = tt_fnv1a_64_update(h, *e, strlen(*e) + 1);
-    return *dir && (size_t)snprintf(out, n, "%s/../titania-vulkan%d-%016llx", dir, TT_64 ? 64 : 32, (unsigned long long)h) < n;
+    return *dir && (size_t)snprintf(out, n, "%s/vulkan%d-%016llx", dir, TT_64 ? 64 : 32, (unsigned long long)h) < n;
 }
 bool tt_vk_seen_device(void)
 {
