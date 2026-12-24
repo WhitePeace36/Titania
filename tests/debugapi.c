@@ -115,6 +115,18 @@ static int child_attach(void)
     while (WaitForSingleObject(go, 5) == WAIT_TIMEOUT) if (IsDebuggerPresent()) seen = 1;
     return seen | (IsDebuggerPresent() ? 0 : 2);
 }
+static volatile LONG reattach_up;
+static DWORD WINAPI reattach_thread(void *p) { (void)p; InterlockedIncrement(&reattach_up); Sleep(INFINITE); return 0; }
+static int child_reattach(int threads)
+{
+    HANDLE ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, "dbgtest_reattach");
+    if (!ready || dbgtest(9, 0, NULL) != 1) return 100;
+    for (int i = 0; i < threads; i++) CloseHandle(CreateThread(NULL, 0, reattach_thread, NULL, 0, NULL));
+    while (reattach_up < threads) Sleep(1);
+    SetEvent(ready);
+    Sleep(300);
+    return 7;
+}
 static LONG CALLBACK step_veh(EXCEPTION_POINTERS *ep) { return ep->ExceptionRecord->ExceptionCode == EXCEPTION_SINGLE_STEP ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH; }
 /* the program raises the code of a single step itself */
 static int child_raisestep(void)
@@ -1050,6 +1062,32 @@ static void test_low_attach(void)
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(lt); CloseHandle(rt); CloseHandle(pt);
 }
 
+/* Attach, detach before the first answer, attach again: the second attach goes on (row DCX-4: the port thread of the first one read the second one's
+ * port and swallowed its answer; no event any more, the program frozen). Two threads that read a port take turns and only the last answer counts,
+ * one for each thread of the program comes before it: with an even and an odd number of threads */
+static void test_reattach_with(const char *child)
+{
+    PROCESS_INFORMATION pi;
+    HANDLE ready = CreateEventA(NULL, TRUE, FALSE, "dbgtest_reattach");
+    CHECK(start_child(child, 0, &pi) != NULL);
+    if (!pi.hProcess) return;
+    CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
+    CHECK(DebugActiveProcess(pi.dwProcessId) && DebugActiveProcessStop(pi.dwProcessId));
+    CHECK(DebugActiveProcess(pi.dwProcessId));
+    DEBUG_EVENT ev;
+    DWORD code = 0;
+    while (!code && WaitForDebugEvent(&ev, 2000)) {
+        if (ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT && ev.u.CreateProcessInfo.hFile) CloseHandle(ev.u.CreateProcessInfo.hFile);
+        if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && ev.u.LoadDll.hFile) CloseHandle(ev.u.LoadDll.hFile);
+        if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT && ev.dwProcessId == pi.dwProcessId) code = ev.u.ExitProcess.dwExitCode;
+        CHECK(ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE));
+    }
+    CHECK(code == 7);
+    TerminateProcess(pi.hProcess, 1);   /* (when it hangs) */
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(ready);
+}
+static void test_reattach(void) { test_reattach_with("child reattach 1"); test_reattach_with("child reattach 2"); }
+
 /* L5: DebugBreakProcess whose break-in thread cannot start (the debuggee's broker starts it, a thread without a TEB):
  * an error, the debuggee goes on (bug: the failure's last error went through the missing TEB: it crashed) */
 static DWORD breakfail_ev(DEBUG_EVENT *ev, void *p)
@@ -1866,6 +1904,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[2], "attach")) return child_attach();
         if (!strcmp(argv[2], "sleep")) return child_sleep();
         if (!strcmp(argv[2], "raisestep")) return child_raisestep();
+        if (!strcmp(argv[2], "reattach") && argc >= 4) return child_reattach(atoi(argv[3]));
         if (!strcmp(argv[2], "wideout")) return child_wideout();
         if (!strcmp(argv[2], "holdlock")) return child_holdlock();
         if (!strcmp(argv[2], "hostile") && argc >= 5) return child_hostile((DWORD)atoi(argv[3]), argv[4]);
@@ -1882,8 +1921,8 @@ int main(int argc, char **argv)
     static const struct part side[] = { PART(test_attach), PART(kill_on_exit), PART(keep_on_exit),
                                         PART(test_attach_loader_lock), PART(test_hostile), PART(test_low_attach),
                                         PART(test_breakin_fails), PART(test_reply_later_suspended), PART(test_freeze),
-                                        PART(test_wait_single_step) };
-    if (!parts(side, 10, &fails)) { if (!fails) printf("DEBUGAPI OK\n"); return fails; }
+                                        PART(test_wait_single_step), PART(test_reattach) };
+    if (!parts(side, 11, &fails)) { if (!fails) printf("DEBUGAPI OK\n"); return fails; }
     test_not_debugged();
     test_dbgprint();
     test_hw_breakpoints();

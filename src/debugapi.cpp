@@ -243,6 +243,7 @@ bool attach_answered = true;   /* the debugger was told that it has us */
 bool no_inherit;            /* DEBUG_ONLY_THIS_PROCESS: our children are not debugged with us */
 pthread_t port_thread;
 bool port_thread_set;
+bool detach_hold;             /* test hook (TitaniaDebugTest 9): after a detach the old port thread waits for the next port (2 s at most) */
 uint64_t port_stall_until;   /* test hook (TitaniaDebugTest 3): the port thread reads nothing until then (100 ns) */
 
 /* the event lock: 0 free, 1 held, 2 held with waiters (a futex mutex that the port thread releases for the event's
@@ -519,7 +520,8 @@ static bool is_ntdll_mod(const mod_info &i)
     const char *base = sl && (!sl2 || sl > sl2) ? sl + 1 : sl2 ? sl2 + 1 : s;
     return !strcasecmp(base, "ntdll.dll") || !strcasecmp(base, "ntdll");
 }
-void attach_events(void)
+/* false: detached, this port thread ends */
+bool attach_events(void)
 {
     /* the loader lock first (notify_dll's order: it holds it and takes the event lock), then the freeze: no thread is
      * stopped holding it (DllMain, TLS callbacks, LdrLockLoaderLock). Bug: frozen first, a thread stopped in a DllMain
@@ -627,18 +629,24 @@ void attach_events(void)
     __atomic_store_n(&start_sent, 1, __ATOMIC_RELEASE);   /* the program's own events from now on */
     tt_unfreeze();
     ev_unlock();
-    if (got_detach) { detach(); return; }
+    if (got_detach) {
+        const uint32_t gen = __atomic_load_n(&port_gen, __ATOMIC_ACQUIRE);
+        detach();
+        for (int i = 0; __builtin_expect(detach_hold, 0) && i < 20000 && __atomic_load_n(&port_gen, __ATOMIC_ACQUIRE) == gen; i++) usleep(100);
+        return false;
+    }
     bool do_break = false;
     pthread_mutex_lock(&state_lock);
     attach_pending = 0;
     if (pending_breakin) { pending_breakin = 0; do_break = true; }
     pthread_mutex_unlock(&state_lock);
     if (ok && do_break) breakin();
+    return true;
 }
 void *port_main(void *arg)
 {
     pthread_setname_np(pthread_self(), "tt-dbgport");
-    if (arg) attach_events();
+    if (arg && !attach_events()) return NULL;   /* (port_fd can be the next debugger's by now: this thread would swallow the answers to its events) */
     for (;;) {
         int fd = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE);
         if (fd < 0) return NULL;
@@ -3093,7 +3101,7 @@ void tt_dr_restore(const CONTEXT *c)
  * there, 3 the port thread stops reading for a ms, 4 an exception (code a) claiming 0xFFFFFFFF parameters; 5 Dr0 = a, set
  * between an event's capture and its turn (another thread's event): is it still there after the event?, 6 the Dr7 that a set of 0
  * leaves when the thread goes on meanwhile (tt_dr_ran); 7 as 5 for an exception (code 80000003) that shows its debug registers,
- * 8 the program's string with Dr0 = a set from outside right after its (first) event (late_set) */
+ * 8 the program's string with Dr0 = a set from outside right after its (first) event (late_set), 9 detach_hold */
 static WINAPI LONG_PTR tt_TitaniaDebugTest(int op, ULONG_PTR a, const char *s)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
@@ -3158,6 +3166,7 @@ static WINAPI LONG_PTR tt_TitaniaDebugTest(int op, ULONG_PTR a, const char *s)
         tt_dr_get(tt_current(), &d);
         return d.Dr0 == a && (d.Dr7 & 1);
     }
+    case 9: detach_hold = true; return 1;
     case 8: {
         alignas(16) CONTEXT d;
         late_dr0 = a;
