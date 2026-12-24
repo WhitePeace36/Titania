@@ -1157,7 +1157,8 @@ void complete_io_apc_impl(tt_thread *th, completion_t apc, void *ov, DWORD nt_st
     ex_apc *a = (ex_apc *)malloc(sizeof *a);
     if (!a) return;
     a->fn = apc;
-    a->err = nt_status ? (nt_status == ST_END_OF_FILE ? 38u /* ERROR_HANDLE_EOF */ : ::tt_ntstatus_to_dos_error((NTSTATUS)nt_status)) : 0u;
+    /* a warning is no error for the routine (10.0.26100: own-tests wave_1348:740, a message longer than the buffer) */
+    a->err = nt_status && nt_status >> 30 != 2 ? (nt_status == ST_END_OF_FILE ? 38u /* ERROR_HANDLE_EOF */ : ::tt_ntstatus_to_dos_error((NTSTATUS)nt_status)) : 0u;
     a->bytes = bytes;
     a->ov = ov;
     tt_queue_apc(th, ex_apc_thunk, (ULONG_PTR)a, tt_apc_drop_free);

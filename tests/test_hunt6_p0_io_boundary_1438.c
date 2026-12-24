@@ -177,7 +177,8 @@ static void test_xpw_readfileex_more_data(const char *exe_path)
         DWORD sw = SleepEx(5000, TRUE);
         CHECK(sw == WAIT_IO_COMPLETION, "SleepEx did not deliver APC: %lu", (unsigned long)sw);
         CHECK(g_apc_fired == 1, "APC count=%d", g_apc_fired);
-        CHECK(g_apc_err == ERROR_MORE_DATA, "APC err=%lu expected ERROR_MORE_DATA", (unsigned long)g_apc_err);
+        /* a warning is no error for the routine (10.0.26100, own-tests of this line: 0); Internal has it */
+        CHECK(g_apc_err == 0 && (DWORD)rov.Internal == 0x80000005, "APC err=%lu expected 0, Internal=%#lx", (unsigned long)g_apc_err, (unsigned long)rov.Internal);
         CHECK(g_apc_bytes == sizeof rbuf, "APC bytes=%lu expected %lu", (unsigned long)g_apc_bytes, (unsigned long)sizeof rbuf);
         CHECK(g_apc_ov == &rov, "APC ov mismatch");
         int bad = 0;
