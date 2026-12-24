@@ -11318,3 +11318,8 @@ src/kernel32_vm.cpp            ^test_huge_files_1440 own\b
 src/dirwatch.cpp               ^test_huge_files_1440 watch\b
 tests/test_huge_files_1440.c   ^test_huge_files_1440\b
 tests/huge_files_1440.sh       ^test_huge_files_1440\b
+# test_vk_submit_1440: keyed mutex releases, device groups
+src/vulkan.cpp                ^test_vk_submit_1440\b
+src/d3dkmt.cpp                ^test_vk_submit_1440\b
+tests/test_vk_submit_1440.c   ^test_vk_submit_1440\b
+tests/env_gpu_icd.c           ^test_vk_submit_1440\b

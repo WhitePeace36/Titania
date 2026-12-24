@@ -132,9 +132,11 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags);
  * an already-validated host UTF-16 name (or NULL). tt_kmt_dup_vk_*_fd probes guest name pointers. */
 struct kmt_mutex_obj;
 std::shared_ptr<kmt_mutex_obj> tt_kmt_create_vk_keyed_mutex(uint64_t initial_key = 0);
-/* Returns 0 on acquire success, 1 on timeout, -1 on abandoned/error. */
+/* Returns 0 on acquire success, 1 on timeout, -1 on abandoned/error. Waits first, without a limit, for a release that is on its way. */
 int tt_kmt_vk_keyed_mutex_acquire(const std::shared_ptr<kmt_mutex_obj> &km, uint64_t key, uint32_t timeout_ms);
 void tt_kmt_vk_keyed_mutex_release(const std::shared_ptr<kmt_mutex_obj> &km, uint64_t key);
+void tt_kmt_vk_keyed_mutex_releasing(const std::shared_ptr<kmt_mutex_obj> &km);   /* the release comes when the card has finished */
+void tt_vk_km_flush(void);   /* vulkan.cpp: those of finished submissions come now */
 
 bool tt_kmt_export_vk_memory(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit,
                              const std::shared_ptr<kmt_mutex_obj> &km, HANDLE *out_handle, UINT *out_global_kmt);
