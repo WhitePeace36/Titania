@@ -4864,6 +4864,7 @@ if [ "$B" != build32 ]; then
     run "test_split_unwind_1440 raise (an exception, a longjmp and a C++ throw out of each call of these functions)" "SPLIT UNWIND raise OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_split_unwind_1440.exe raise
     run "test_split_unwind_1440 broken (chains that are a circle or lead out of the image)" "SPLIT UNWIND broken OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_split_unwind_1440.exe broken
 fi
+run "test_split_unwind_1440 denormal (EXC2-3: the code of an unmasked denormal operand and of an underflow, SSE and x87)" "SPLIT UNWIND denormal OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_split_unwind_1440.exe denormal
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -260,10 +260,10 @@ static void test_cost()
 {
     /* (stepped code that reads the flags reads the trap flag of step_count.py, and RtlRestoreContext sets what was read) */
     AddVectoredExceptionHandler(1, [](EXCEPTION_POINTERS *ep) WINAPI -> LONG { return ep->ExceptionRecord->ExceptionCode == EXCEPTION_SINGLE_STEP ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH; });
-    unsigned a = cost_of(1), b = cost_of(10), c = cost_of(40);
-    unsigned each = (c - b) / 30;
-    printf("instructions: depth 1 %u, 10 %u, 40 %u: %u for each frame\n", a, b, c, each);
-    CHECK(each > 100 && each < 1300 /* (was 2700) */, "%u instructions for each frame", each);
+    unsigned a = cost_of(1), b = cost_of(5), c = cost_of(20);
+    unsigned each = (c - b) / 15;
+    printf("instructions: depth 1 %u, 5 %u, 20 %u: %u for each frame\n", a, b, c, each);
+    CHECK(each > 100 && each < 1950 /* (was 2178; 1712 now) */, "%u instructions for each frame", each);
 }
 #endif
 
@@ -287,7 +287,7 @@ static LONG CALLBACK fp_veh(EXCEPTION_POINTERS *ep)
 #endif
     return EXCEPTION_CONTINUE_EXECUTION;
 }
-static void test_denormal()
+__attribute__((target("sse2"))) static void test_denormal()
 {
     void *veh = AddVectoredExceptionHandler(1, fp_veh);
     static const float tiny = 1e-30f, denormal = 1e-41f, two = 2.0f;

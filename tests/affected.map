@@ -10586,3 +10586,4 @@ tests/lists.sh                 ^test_lists_1440\b
 tests/list_faults.c            ^test_lists_1440\b
 src/seh.cpp                    ^test_split_unwind_1440\b
 tests/test_split_unwind_1440.cpp ^test_split_unwind_1440\b
+src/seh32.cpp                  ^test_split_unwind_1440 denormal\b
