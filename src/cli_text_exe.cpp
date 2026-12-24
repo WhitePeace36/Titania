@@ -3,6 +3,7 @@
  * Wired via src/builtin_programs.cpp; run through Windows APIs only (src/cli_internal.h).
  */
 #include "cli_internal.h"
+#include "util/find_end.h"
 #include "util/win_path.h"
 #include <algorithm>
 #include <stdio.h>
@@ -249,6 +250,14 @@ static int xcopy_one_file(const ws &src, const ws &dst, const FindData &fd, cons
 
 static constexpr int MAX_WALK_DEPTH = 256;
 
+/* after a FindFirstFile that failed or the last FindNextFile: is there more in dir than was listed (bug: files were missing, and the exit code was 0) */
+static bool list_broke_off(const ws &dir)
+{
+    const DWORD e = GetLastError_()();
+    if (!tt_find_broke_off(e)) return false;
+    out((e == 5 ? u"Access denied - " : u"File read error - ") + dir + u"\n");
+    return true;
+}
 static int xcopy_walk(const ws &src_dir, const ws &pat, const ws &dst_dir, const XcopyOpt &opt,
                       int &copied, bool &any_found, int depth = 0)
 {
@@ -268,11 +277,12 @@ static int xcopy_walk(const ws &src_dir, const ws &pat, const ws &dst_dir, const
             int rc = xcopy_one_file(src_dir + name, dst_dir + name, fd, opt, copied);
             if (rc) { FindClose_()(h); return rc; }
         } while (FindNextFileW_()(h, &fd));
-        FindClose_()(h);
     }
+    if (list_broke_off(src_dir) && !opt.cont_err) { if (h != BAD_H) FindClose_()(h); return 5; }
+    if (h != BAD_H) FindClose_()(h);
     if (!opt.sub && !opt.empty) return 0;
     h = FindFirstFileW_()(W(src_dir + u"*"), &fd);
-    if (h == BAD_H) return 0;
+    if (h == BAD_H) return 0;   /* told above */
     std::vector<ws> subs;
     do {
         ws name((const char16_t *)fd.name);
