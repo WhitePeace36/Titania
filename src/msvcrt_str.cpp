@@ -438,6 +438,16 @@ template <class C> static C *env_dup(const C *s)
     if (d) memcpy(d, s, b);
     return d;
 }
+/* the malloc'd s, consumed, as a block of the process heap: what a table is made of, as in Windows' CRT. The program sees these
+   addresses (bug: host memory above 2 GiB in a 64-bit program that is not large-address-aware) */
+template <class C> static C *env_keep(C *s)
+{
+    if (!s) return nullptr;
+    size_t b = (env_len(s) + 1) * sizeof(C); C *d = (C *)tt_heap_alloc(b, false);
+    if (d) memcpy(d, s, b);
+    free(s);
+    return d;
+}
 template <class C> static ssize_t env_find(const CrtEnv<C> &t, const C *name, size_t l)
 {
     for (size_t i = 0; i < t.n; i++) if (env_name_eq(t.v[i], name, l)) return (ssize_t)i;
@@ -447,11 +457,11 @@ template <class C> static ssize_t env_find(const CrtEnv<C> &t, const C *name, si
    "=C:=C:\dir" drive entries as in Windows' CRT) */
 template <class C> static void env_fill(CrtEnv<C> &t, char **u8, size_t n)
 {
-    C **v = (C **)calloc(n + 1, sizeof(C *)); t.n = 0;
+    C **v = (C **)tt_heap_alloc((n + 1) * sizeof(C *), true); t.n = 0;
     if (!v) return;
     for (size_t i = 0; i < n; i++) {
         if (u8[i][0] == '=') continue;
-        if (C *e = env_from_u8(u8[i], (C *)nullptr)) v[t.n++] = e;
+        if (C *e = env_keep(env_from_u8(u8[i], (C *)nullptr))) v[t.n++] = e;
     }
     t.init = v;
     __atomic_store_n(&t.v, v, __ATOMIC_RELEASE);
@@ -495,28 +505,29 @@ void tt_crt::env_init(bool wide)
    in a loop does not grow). */
 template <class C> static void env_retire(CrtEnv<C> &t, C *s)
 {
-    free(t.old[t.old_at]); t.old[t.old_at] = s;
+    tt_heap_free(t.old[t.old_at]); t.old[t.old_at] = s;
     t.old_at = (t.old_at + 1) % (sizeof t.old / sizeof t.old[0]);
 }
 /* caller holds crt_env_lock; e ("name=value", name l characters, malloc'd) is consumed; an empty value deletes */
 template <class C> static bool env_store(CrtEnv<C> &t, C *e, size_t l)
 {
     if (!t.v) { free(e); return true; }
+    if (!(e = env_keep(e))) return false;
     if (t.v == t.init) {   /* first change: the initial table stays as it was */
-        C **c = (C **)calloc(t.n + 1, sizeof(C *));
-        if (!c) { free(e); return false; }
-        for (size_t i = 0; i < t.n; i++) if (!(c[i] = env_dup(t.v[i]))) { while (i) free(c[--i]); free(c); free(e); return false; }
+        C **c = (C **)tt_heap_alloc((t.n + 1) * sizeof(C *), true);
+        if (!c) { tt_heap_free(e); return false; }
+        for (size_t i = 0; i < t.n; i++) if (!(c[i] = env_keep(env_dup(t.v[i])))) { while (i) tt_heap_free(c[--i]); tt_heap_free(c); tt_heap_free(e); return false; }
         __atomic_store_n(&t.v, c, __ATOMIC_RELEASE);
     }
     ssize_t i = env_find<C>(t, e, l);
     if (!e[l + 1]) {
-        free(e);
+        tt_heap_free(e);
         if (i >= 0) { env_retire(t, t.v[i]); memmove(t.v + i, t.v + i + 1, (t.n - (size_t)i) * sizeof(C *)); t.n--; }
         return true;
     }
     if (i >= 0) { env_retire(t, t.v[i]); t.v[i] = e; return true; }
-    C **g = (C **)realloc(t.v, (t.n + 2) * sizeof(C *));
-    if (!g) { free(e); return false; }
+    C **g = (C **)tt_heap_realloc(t.v, (t.n + 2) * sizeof(C *), false);
+    if (!g) { tt_heap_free(e); return false; }
     g[t.n++] = e; g[t.n] = nullptr;
     __atomic_store_n(&t.v, g, __ATOMIC_RELEASE);
     return true;
