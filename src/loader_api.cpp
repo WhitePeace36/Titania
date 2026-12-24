@@ -722,6 +722,7 @@ static bool collectable(const tt_module *m)   /* not while a load still initiali
 {
     return !m->builtin && !m->pinned && m != tt_main_module && !module_dying(m) && !m->attaching;
 }
+static bool collecting;   /* collect_cycle decides which DLLs go: no reference is added meanwhile (tt_module_hold) */
 static void collect_cycle(tt_module *m)
 {
     if (!collectable(m)) return;
@@ -744,6 +745,8 @@ static void collect_cycle(tt_module *m)
     if (m->refcount != inner[0]) return;   /* held from outside as well */
     /* a DLL the cycle alone holds goes with it, and that one's count can change without the lock: not from here on */
     __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    tt_nosuspend_enter();   /* tt_module_hold waits for the end of it */
+    __atomic_store_n(&collecting, true, __ATOMIC_SEQ_CST);
     modlist_synchronize();
     std::vector<char> live(set.size(), 0);
     std::vector<int> work;
@@ -754,9 +757,14 @@ static void collect_cycle(tt_module *m)
         work.pop_back();
         for (int j : edges[i]) if (!live[j]) { live[j] = 1; work.push_back(j); }
     }
-    if (!live[0]) {
-        std::vector<tt_module *> unit;
-        for (size_t i = 0; i < set.size(); i++) if (!live[i]) unit.push_back(set[i]);
+    std::vector<tt_module *> unit;
+    if (!live[0]) for (size_t i = 0; i < set.size(); i++) if (!live[i]) {
+        unit.push_back(set[i]);
+        __atomic_store_n(&set[i]->unloading, true, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&collecting, false, __ATOMIC_RELEASE);
+    tt_nosuspend_leave();
+    if (!unit.empty()) {
         TT_TRACE("%s: %zu modules hold only each other, unloading them\n", m->name, unit.size());
         unload_unit(unit);
     }
@@ -879,9 +887,11 @@ static bool handle_ref_unlocked(HMODULE h, int d)
     return true;
 }
 /* The thread pool's references (threadpool.cpp): one more (1) or less (-1) on the DLL h. Never waits for the loader lock: a DllMain that
- * holds it may wait for the pool. 1: done; 0: h is not loaded, or goes; -1: not done, for -1 it may be the last one (FreeLibrary then):
- * with an import cycle, also when all others are references of modules, which may be the ones m itself keeps loaded. -2: not done, another
- * thread has the loader lock.
+ * holds it may wait for the pool. 1: done; 0: h is not loaded, or goes; -1: not done, h stays mapped, or for -1 it may be the last one
+ * (FreeLibrary then): with an import cycle, also when all others are references of modules, which may be the ones m itself keeps loaded.
+ * -2: not done, another thread has the loader lock (-1 with an import cycle only).
+ * Also for a DLL still in its DllMain(ATTACH), or whose DllMain returned FALSE (NCH-1): the load gives back a reference of its own, and a
+ * count above 0 is all it takes here.
  * A snapshot under way (refs_unsettled) does not matter: it gives its own reference back later, and that one can be the last. */
 int tt_module_hold(HMODULE h, int d)
 {
@@ -889,18 +899,19 @@ int tt_module_hold(HMODULE h, int d)
         tt_module *m = tt::find_module_by_addr_locked(h);
         return m && m->base == (uint8_t *)h && !module_dying(m) ? m : nullptr;
     };
-    {
+    for (;; sched_yield()) {
         tt::ModListRead rd;
         tt_module *m = find();
         if (!m) return 0;
-        if (m->builtin || m->pinned || m == tt_main_module) return -1;   /* (stays mapped) */
-        if (count_unlocked(m, d)) return 1;
+        if (m->builtin || m->pinned || m == tt_main_module) return -1;
+        const bool cycles = __atomic_load_n(&import_cycles, __ATOMIC_SEQ_CST);
+        if ((d > 0 ? !__atomic_load_n(&collecting, __ATOMIC_SEQ_CST) : !cycles) && module_ref_above_0(m, d)) { ldr_sync_refs(m); return 1; }
+        if (d < 0) { if (cycles) break; return -1; }
     }
-    if (d < 0 && !__atomic_load_n(&import_cycles, __ATOMIC_SEQ_CST)) return -1;
     if (pthread_mutex_trylock(&tt_loader_lock)) return -2;
     tt_module *m = find();
     int r = m != nullptr;
-    if (m && d < 0) {
+    if (m) {
         std::vector<tt_module *> refs;
         TT_FOR_EACH_MODULE(x) module_refs(x, refs);
         if (__atomic_load_n(&m->refcount, __ATOMIC_ACQUIRE) - 1 <= std::count(refs.begin(), refs.end(), m)) r = -1;

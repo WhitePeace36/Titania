@@ -7,7 +7,8 @@
  *    context was never freed, the one of the environment ignored.
  *  - library (LOAD-4; recorded: sweep353 race.library.*): with SetThreadpoolCallbackLibrary queued work or a callback that runs holds
  *    the DLL; an object, a timer, a wait or a queued simple callback (sweep413 group.*) does not, and is not called any more once the
- *    DLL is gone; nor are I/O callbacks (PLX-2; recorded: sweep409 race.*).
+ *    DLL is gone; nor are I/O callbacks (PLX-2; recorded: sweep409 race.*). NCH-1, PLD-3: also a callback that starts while the DLL is
+ *    still in its DllMain(ATTACH), or while another thread has the loader lock and DLLs import each other. Bug: it ran without the reference.
  *  - detach (LD3-1, 3, 4, 9; recorded: sweep393 pool.*, sweep353 race.order.*): FreeLibrary returns at once, DLL_PROCESS_DETACH runs in
  *    the pool's thread, after the callback and after its waiters are woken, before the finalization callback. Run with
  *    TITANIA_TEST_TP_REAP=1: a thread of the pool stays 200 ms where the waiters are woken.
@@ -343,7 +344,55 @@ static DWORD WINAPI holds_lock(void *c)
     lock(0, NULL, &k); SetEvent(e[0]); ARRIVES(e[1]); unlock(0, k);
     return 0;
 }
-static void submitted_behind_the_lock(void)   /* PLX-4: with an import cycle, no reference can be had at the submit */
+static int attach_kind, attach_ran;
+static void note_attach(int id, DWORD reason)
+{
+    if (reason != DLL_PROCESS_ATTACH) { note(id, reason); return; }
+    if (attach_kind == 1) SetThreadpoolTimer(CreateThreadpoolTimer(timer_cb, NULL, &env), &now_ft, 0, 0);
+    else TrySubmitThreadpoolCallback(simple_cb, NULL, &env);
+    attach_ran = ARRIVES(inside);   /* the callback runs before DllMain is over */
+}
+struct loaded { ULONG flags; const void *full, *base; HMODULE dll; ULONG size; };
+static void CALLBACK on_load(ULONG reason, const struct loaded *d, void *c)   /* before DllMain */
+{
+    (void)c;
+    void *at = reason == 1 ? (void *)GetProcAddress(d->dll, "l2_note") : NULL;
+    if (!at) return;
+    raced = d->dll;
+    *(void (**)(int, DWORD))at = note_attach;
+    *(BOOL *)(void *)GetProcAddress(d->dll, "l2_fails") = attach_kind == 2;
+    new_env(); SetThreadpoolCallbackLibrary(&env, raced);
+}
+static void started_in_attach(const char *after)   /* NCH-1 */
+{
+    static const char *const whats[] = { "simple", "timer", "simple, DllMain returns FALSE" };
+    LONG (NTAPI *reg)(ULONG, void *, void *, void **) = (LONG (NTAPI *)(ULONG, void *, void *, void **))(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrRegisterDllNotification");
+    LONG (NTAPI *unreg)(void *) = (LONG (NTAPI *)(void *))(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrUnregisterDllNotification");
+    char f[MAX_PATH + 20]; snprintf(f, sizeof f, "%s\\pd_race.dll", dir);
+    for (attach_kind = 0; attach_kind < 3; attach_kind++) {
+        const char *what = whats[attach_kind];
+        const BOOL refused = attach_kind == 2;
+        ResetEvent(go); ResetEvent(inside); ResetEvent(detached);
+        calls = attach_ran = 0; in_detach = NULL; free_after = NULL;
+        void *k = NULL;
+        CHECK(!reg(0, (void *)on_load, NULL, &k), "LdrRegisterDllNotification");
+        SetLastError(0);
+        HMODULE h = LoadLibraryA(f);
+        const DWORD err = GetLastError();
+        unreg(k);
+        CHECK(refused ? !h && err == ERROR_DLL_INIT_FAILED : h && h == raced, "%s%s: %p, %lu", what, after, (void *)h, err);
+        CHECK(attach_ran, "%s%s: no callback during DllMain", what, after);
+        if (h) free_it(what, TRUE);
+        MEMORY_BASIC_INFORMATION mi;
+        CHECK(VirtualQuery((void *)raced, &mi, sizeof mi) && mi.State == MEM_COMMIT, "%s%s: the DLL is unmapped under its callback", what, after);
+        if (refused) CHECK(!LoadLibraryA(f) && GetLastError() == ERROR_DLL_INIT_FAILED, "%s%s: a DLL that was refused is given out", what, after);
+        SetEvent(go);
+        CHECK(gone(LONG_WAIT) && calls == 1, "%s%s: %ld calls, the DLL stays", what, after, calls);
+        new_env(); one(0);   /* the only thread is through */
+        CHECK(!there(), "%s%s: still loaded", what, after);
+    }
+}
+static void submitted_behind_the_lock(void)   /* PLX-4, PLD-3: with an import cycle, too, the submit takes the reference (sweep353 race.library.*) */
 {
     HANDLE e[2] = { CreateEventA(NULL, FALSE, FALSE, NULL), CreateEventA(NULL, FALSE, FALSE, NULL) };
     race_dll();
@@ -360,7 +409,8 @@ static void submitted_behind_the_lock(void)   /* PLX-4: with an import cycle, no
     const BOOL went = !there();
     SetEvent(go);
     WaitForThreadpoolWorkCallbacks(first, FALSE); WaitForThreadpoolWorkCallbacks(w, FALSE);
-    CHECK(calls == (went ? 1 : 2), "submitted behind the loader lock: %ld calls, the DLL was %s", calls, went ? "gone" : "there");
+    CHECK(!went && calls == 2, "submitted behind the loader lock: %ld calls, the DLL was %s", calls, went ? "gone" : "there");
+    CHECK(gone(LONG_WAIT), "submitted behind the loader lock: the DLL stays");
     CloseThreadpoolWork(w); CloseThreadpoolWork(first);
     CloseHandle(e[0]); CloseHandle(e[1]);
 }
@@ -437,10 +487,12 @@ static void library(void)
     queued_simple();
     unloaded(1);
     unloaded(0);
+    started_in_attach("");
     HMODULE cyc = LoadLibraryA("unload_cyc_a.dll");   /* DLLs that import each other: from now on references change under the loader lock */
     CHECK(cyc, "%lu", GetLastError());
     runs(" with an import cycle");
     submitted_behind_the_lock();
+    started_in_attach(" with an import cycle");
     FreeLibrary(cyc);
 }
 static PTP_TIMER timer;

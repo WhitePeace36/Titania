@@ -416,7 +416,7 @@ void raise_status(NTSTATUS st);
  * so that who has waited unloads the DLL with a FreeLibrary of its own; the last one after they are woken, for then DllMain runs here
  * and may wait for this very callback. Until the waiters are woken nothing waits for the loader lock: a DllMain that has it may be the waiter. */
 inline bool race_queued(const item_owner *o) { return o->kind == 'W'; }
-/* a callback takes its reference -> h; NULL: goes on without one (the loader lock is needed and taken); RACE_GONE: the DLL is gone */
+/* a callback takes its reference -> h; NULL: goes on without one (the DLL stays for good); RACE_GONE: the DLL is gone */
 const HMODULE RACE_GONE = (HMODULE)(LONG_PTR)-1;
 __attribute__((noinline, cold)) HMODULE race_take(HMODULE h)
 {
