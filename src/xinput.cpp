@@ -12,7 +12,7 @@
  *  - mapping (positional, as XInput games expect): face buttons by position; xpad reports
  *    the left button as 0x133, while Sony/Nintendo drivers follow the kernel gamepad spec
  *    (0x133 = BTN_NORTH, top). Sticks are rescaled from their ABS ranges, Y inverted;
- *    analog triggers from ABS_Z/RZ (or HAT2), digital BTN_TL2/TR2 otherwise; the d-pad
+ *    right stick and analog triggers: find_axes(), digital BTN_TL2/TR2 otherwise; the d-pad
  *    from HAT0 or BTN_DPAD_*
  *  - rumble: FF_RUMBLE effect, left motor = strong (low frequency), right = weak. Requests are coalesced: a value the
  *    pad already has is not sent again, and one that comes within RUMBLE_MIN_MS of the last write waits for the
@@ -99,6 +99,7 @@ struct Pad {
     struct { int min = 0, max = 0; bool present = false; } abs[ABS_CNT];
     std::bitset<KEY_CNT> keys;
     bool ff = false, spec_layout = false, analog_lt = false, analog_rt = false;
+    bool right_z = false, gas_brake = false;     /* find_axes */
     int ff_id = -1;
     int ff_pins = 0;                 /* tt_joy_ff_* calls using fd outside xi.lock; closed: freed by the last one */
     bool closed = false, ff_gain_low = false;   /* ff_gain_low: FF_GAIN set below 0xFFFF */
@@ -236,6 +237,21 @@ WORD key_bit(const Pad &p, int code)
     return 0;
 }
 
+/* Which axes are the right stick and the triggers. The kernel's gamepad specification has the stick on RX/RY and the
+ * triggers on HAT2 (most drivers: Z/RZ). A HID pad without a driver of its own has the stick on Z/RZ and its triggers are
+ * accelerator and brake (Android's layout, most Bluetooth pads) or only buttons (bug: both triggers were half pressed at
+ * rest). Without a Y axis it is no pad with sticks: a wheel's Z/RZ and GAS/BRAKE are pedals. */
+void find_axes(Pad &p)
+{
+    auto both = [&](int a, int b) { return p.abs[a].present && p.abs[b].present; };
+    bool y = p.abs[ABS_Y].present, pedals = y && both(ABS_GAS, ABS_BRAKE);
+    p.right_z = y && both(ABS_Z, ABS_RZ) && !both(ABS_RX, ABS_RY) && (pedals || (p.keys.test(BTN_TL2) && p.keys.test(BTN_TR2)));
+    p.analog_lt = (p.abs[ABS_Z].present && !p.right_z) || p.abs[ABS_HAT2Y].present;
+    p.analog_rt = (p.abs[ABS_RZ].present && !p.right_z) || p.abs[ABS_HAT2X].present;
+    p.gas_brake = pedals && !p.analog_lt && !p.analog_rt;
+    if (p.gas_brake) p.analog_lt = p.analog_rt = true;
+}
+
 void apply(Pad &p, int type, int code, int v)
 {
     if (type == EV_KEY && code >= 0 && code < KEY_CNT) p.down.set((size_t)code, v != 0);
@@ -254,8 +270,12 @@ void apply(Pad &p, int type, int code, int v)
         case ABS_Y: p.pend.sThumbLY = stick(p, code, v, true); break;
         case ABS_RX: p.pend.sThumbRX = stick(p, code, v, false); break;
         case ABS_RY: p.pend.sThumbRY = stick(p, code, v, true); break;
-        case ABS_Z: case ABS_HAT2Y: if (p.analog_lt) p.pend.bLeftTrigger = trigger(p, code, v); break;
-        case ABS_RZ: case ABS_HAT2X: if (p.analog_rt) p.pend.bRightTrigger = trigger(p, code, v); break;
+        case ABS_Z: if (p.right_z) { p.pend.sThumbRX = stick(p, code, v, false); break; } [[fallthrough]];
+        case ABS_HAT2Y: if (p.analog_lt) p.pend.bLeftTrigger = trigger(p, code, v); break;
+        case ABS_RZ: if (p.right_z) { p.pend.sThumbRY = stick(p, code, v, true); break; } [[fallthrough]];
+        case ABS_HAT2X: if (p.analog_rt) p.pend.bRightTrigger = trigger(p, code, v); break;
+        case ABS_BRAKE: if (p.gas_brake) p.pend.bLeftTrigger = trigger(p, code, v); break;
+        case ABS_GAS: if (p.gas_brake) p.pend.bRightTrigger = trigger(p, code, v); break;
         case ABS_HAT0X: p.hat_x = v < 0 ? -1 : v > 0; break;
         case ABS_HAT0Y: p.hat_y = v < 0 ? -1 : v > 0; break;
         }
@@ -539,8 +559,7 @@ void open_device(const std::string &path)
                  : p->keys.test(BTN_GAMEPAD) ? 1 : 0;
     /* Sony and Nintendo drivers follow the kernel gamepad spec (0x133 = top button) */
     p->spec_layout = p->vendor == 0x054C || p->vendor == 0x057E;
-    p->analog_lt = p->abs[ABS_Z].present || p->abs[ABS_HAT2Y].present;
-    p->analog_rt = p->abs[ABS_RZ].present || p->abs[ABS_HAT2X].present;
+    find_axes(*p);
     if (!p->synthetic) sync_evdev(*p);
     if (!p->synthetic || getenv("TITANIA_SYSFS")) p->bat_resolve_at = 1;   /* the input thread looks for its battery */
     pthread_mutex_lock(&xi.lock);
