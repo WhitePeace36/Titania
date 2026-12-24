@@ -9,9 +9,14 @@
  *   q1440.pace11b.D3D11.DISCARD.minimized: DXGI_STATUS_OCCLUDED at once, PRESENT_TEST too
  *   q1440.pace11c/pace12c.*.composition_without_a_target.alone: S_OK, one refresh for each, DO_NOT_WAIT three times S_OK,
  *       then DXGI_ERROR_WAS_STILL_DRAWING at once
+ *       Present(0, 0): never paced, 17 to 109 ms for 60
  *   blt | comp | comp12
- *   flip | flip12 | early12   RED and therefore not in tests/run_tests.sh: a minimized flip-model window of Direct3D 11 (GFX-20
- *                   in the list of bugs) or 12 (GFX-1, PRE-1, PRE-2) still gets DXGI_STATUS_OCCLUDED at once
+ *   flip | flip12 | early12   a minimized flip-model window of Direct3D 11 (GFX-20 in the list of bugs) or 12 (GFX-1)
+ *                   early12 is RED on KWin and therefore not in tests/run_tests.sh: the compositor's late answer to the first show
+ *                   ("activated") restores the window that was minimized directly after its creation (P2W-2)
+ *   early12 answered   the same, minimized when the compositor has answered the first show
+ *   ... drained     for tests/no_fifo.c, a compositor without wp_fifo_v1: no present is under way when the window is minimized (one
+ *                   that is stands still there, PRE-4), and it is not shown again (Weston lets no program do that: no frame callback)
  *   shown | shown12 a composition swapchain in a window that is minimized and restored: paced, and the window's own D3D12
  *                   swapchain is the same afterwards (test hook)
  *   waitable        DO_NOT_WAIT with a frame latency waitable object, waited for before each present: never refused, paced
@@ -24,6 +29,7 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <dcomp.h>
+#include <dwmapi.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -32,6 +38,14 @@ static int fails;
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
 static void pump() { MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); }
 static double now() { LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t); return t.QuadPart * 1000.0 / f.QuadPart; }
+/* the refreshes so far, on the grid Present is paced on: a loaded computer makes both later, never one of them */
+static ULONGLONG refreshes()
+{
+    static auto info = (HRESULT (WINAPI *)(HWND, DWM_TIMING_INFO *))(void *)GetProcAddress(LoadLibraryW(L"dwmapi.dll"), "DwmGetCompositionTimingInfo");
+    DWM_TIMING_INFO ti = {}; ti.cbSize = sizeof ti;
+    CHECK(info(NULL, &ti) == S_OK && ti.cRefresh);
+    return ti.cRefresh;
+}
 static double cpu()
 {
     FILETIME c, e, k, u;
@@ -55,11 +69,12 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *mode = argc > 1 ? argv[1] : "flip";
     const bool d12 = strstr(mode, "12"), blt = !strcmp(mode, "blt"), target = !strncmp(mode, "shown", 5), waitable = !strcmp(mode, "waitable");
-    const bool comp = waitable || !strncmp(mode, "comp", 4), early = !strncmp(mode, "early", 5);
+    const bool comp = waitable || !strncmp(mode, "comp", 4), early = !strncmp(mode, "early", 5), drained = argc > 2 && !strcmp(argv[2], "drained");
     if (comp || target) LoadLibraryW(L"dcomp.dll");   /* as Godot: the swapchain first, the DirectComposition device later */
     WNDCLASSW wc = {}; wc.lpfnWndProc = proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"unseen";
     RegisterClassW(&wc);
     HWND w = CreateWindowExW(0, L"unseen", L"unseen", WS_OVERLAPPEDWINDOW | (comp ? 0 : WS_VISIBLE), 50, 50, 660, 400, NULL, NULL, wc.hInstance, NULL);
+    if (argc > 2 && !strcmp(argv[2], "answered")) for (double t0 = now(); now() - t0 < 200; Sleep(5)) pump();
     if (early) ShowWindow(w, SW_MINIMIZE);
     pump();
 
@@ -95,6 +110,7 @@ int main(int argc, char **argv)
     }
     if (!comp && !early) {
         presents(sc, "shown", 5, 1, 0, S_OK);
+        if (drained) Sleep(200);   /* twice as long as five refreshes and more */
         ShowWindow(w, SW_MINIMIZE);
         CHECK(IsIconic(w));
     }
@@ -103,6 +119,7 @@ int main(int argc, char **argv)
     const HRESULT want = blt ? DXGI_STATUS_OCCLUDED : S_OK;
     const int n = 33;
     const long long made = hook ? hook(2) : 0;
+    const ULONGLONG r0 = refreshes();
     double c0 = cpu(), t;
     if (waitable) {
         IDXGISwapChain2 *sc2 = NULL;
@@ -118,13 +135,17 @@ int main(int argc, char **argv)
         printf("waitable object: %d presents %.1f ms\n", n, t);
     } else t = presents(sc, "unseen, Present(1, 0)", n, 1, 0, want);
     const double c = cpu() - c0;
-    printf("refresh %d Hz\n", hz);
+    const int passed = (int)(refreshes() - r0);
+    printf("refresh %d Hz, %d refreshes for %d presents\n", hz, passed, n);
     /* a loaded computer only makes them later: at least one refresh for each after the three that are queued (and one that had begun) */
     if (blt) CHECK(t < refresh * n / 2);
     else {
         CHECK(t >= refresh * (n - 4) * 0.9);
         CHECK(c < t);   /* less than one processor */
+        CHECK(passed >= n - 4);
+        CHECK(passed <= n + n / 2);   /* one for each, not one for every third (KWin's pace for a minimized window) */
     }
+    if (!comp && !target) CHECK(presents(sc, "unseen, Present(0, 0)", 60, 0, 0, want) < refresh * 30);
     CHECK(presents(sc, "unseen, PRESENT_TEST", 20, 1, DXGI_PRESENT_TEST, want) < refresh * 10);
     if (comp && !waitable) {
         int ok = 0, busy = 0, longest = 0;
@@ -138,7 +159,8 @@ int main(int argc, char **argv)
     DXGI_SWAP_CHAIN_DESC1 d = {};
     NEED(sc->GetDesc1(&d));
     CHECK(d.Width == 640 && d.Height == 360);
-    if (!comp) {
+    if (!comp) CHECK(IsIconic(w));
+    if (!comp && !drained) {
         ShowWindow(w, SW_RESTORE); pump();
         CHECK(!IsIconic(w));
         presents(sc, "shown again", 5, 1, 0, S_OK);

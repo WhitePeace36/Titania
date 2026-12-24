@@ -295,6 +295,7 @@ extern void tt_gdi_window_destroyed(tt_window *);
 extern bool tt_gdi_erase_background(HWND, HDC);
 extern HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply = false, bool sync_thread = true);
 extern bool tt_vk_window_has_wayland_surface(HWND);
+extern void tt_vk_window_minimized(void);   /* vulkan.cpp: after every change of tt_window::minimized */
 extern "C" const void *tt_builtin_thunk_target(const void *p);
 extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);   /* kernel32.cpp: leaf invariant-TSC 100 ns timestamp (0 XMM spills) */
 extern "C" WINAPI uint64_t tt_awake_fast_100ns(void); /* the same without the time the PC slept: every time limit and timer here */

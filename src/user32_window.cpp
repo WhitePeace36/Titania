@@ -1997,6 +1997,7 @@ static void apply_create_minmax(tt_window *w, int cmd)
     if (to_min) target = compute_min_rect(w);
     else if (!compute_max_rect(w, &target)) return;
     w->minimized = to_min;
+    tt_vk_window_minimized();
     w->maximized = !to_min;
     if (to_min) { w->style = (w->style | WS_MINIMIZE) & ~WS_MAXIMIZE; tt_wl_set_minimized(w->wl); }
     else { w->style = (w->style | WS_MAXIMIZE) & ~WS_MINIMIZE; tt_wl_set_maximized(w->wl, true); }
@@ -2236,6 +2237,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     }
 
     w->minimized = new_min;
+    if (new_min != was_min) tt_vk_window_minimized();
     w->maximized = new_max;
     if (new_min) {
         w->style = (w->style | WS_MINIMIZE) & ~WS_MAXIMIZE;

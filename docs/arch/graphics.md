@@ -119,11 +119,18 @@ more); the figures on a real output are still to be measured.
 A composition swapchain that no window shows (no target, minimized, empty) is paced by `SwapChain::pace_unseen`
 (`src/dcomp.cpp`) on the vblank grid, with three frames queued, as on Windows 11.
 
-A swapchain on a minimized or empty window is not paced yet. Its surface's extent is 0x0, for which DXVK and VKD3D-Proton answer
-`DXGI_STATUS_OCCLUDED` at once. Windows 11 does that for the blt model only; for the flip model it answers `S_OK` and takes one
-refresh for each `Present(1, 0)`. Keeping the extent is not enough: the frames then depend on the compositor, which gives a
-minimized window no frame callback, so FIFO without `wp_fifo_v1` stands still for ever, and KWin's virtual backend lets 20 a
-second through.
+A flip-model swapchain on a minimized window goes on as on Windows 11: `S_OK`, one refresh for each `Present(1, 0)`, none for
+`Present(0, 0)`. For an extent of 0x0 DXVK and VKD3D-Proton would answer `DXGI_STATUS_OCCLUDED` at once, so `fix_extent`
+(`src/vulkan.cpp`) keeps the swapchain's extent for their surfaces (known by the engine name of the instance). DXVK gives that answer
+for the blt model, where it is right, by itself before it calls Vulkan.
+
+The frames never reach the compositor, which owes a minimized window no frame callback: without `wp_fifo_v1` FIFO would stand still
+for ever, and KWin's virtual backend lets 20 a second through. `wsi_unseen_present` waits for the present's semaphores and the
+queue, signals its fences and gives the image back (`vkReleaseSwapchainImages`; a device without swapchain_maintenance1 keeps 0x0);
+`wsi_unseen_pace` holds the next acquire until the refresh the present takes. A wait for a present id that ended this way is over at
+once. A window that is seen pays nothing: minimizing and restoring move `wsi_chains_gen`, which every present compares anyway.
+
+Still `DXGI_STATUS_OCCLUDED` at once: a window that is not minimized but empty (0x0), and a child of a minimized window.
 
 ## OpenGL (`src/opengl.cpp`, `gen/gen_opengl.py`)
 

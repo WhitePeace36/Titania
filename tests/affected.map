@@ -9382,6 +9382,8 @@ src/dcomp.cpp                  ^test_present_unseen_1440\b
 src/vulkan.cpp                 ^test_present_unseen_1440\b
 src/vblank.cpp                 ^test_present_unseen_1440\b
 tests/test_present_unseen_1440.cpp ^test_present_unseen_1440\b
+tests/no_fifo.c                ^test_present_unseen_1440\b
+src/user32_window.cpp          ^test_present_unseen_1440\b
 src/dcomp.cpp                  ^test_dcomp_alpha_1440\b
 src/dcomp_animator.inc         ^test_dcomp_alpha_1440\b
 src/vulkan.cpp                 ^test_dcomp_alpha_1440\b
