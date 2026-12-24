@@ -2341,7 +2341,7 @@ static WINAPI NTSTATUS tt_TpAllocPool(tp_pool **out, void *reserved)
     if (!out || reserved || !tt_mem_writable(out, sizeof(*out))) return STATUS_INVALID_PARAMETER;
     keep_last_error kle;
     *out = tt_CreateThreadpool(reserved);
-    return *out ? 0 : STATUS_NO_MEMORY;
+    return *out ? 0 : tt_get_last_error() == 193 /* ERROR_BAD_EXE_FORMAT */ ? (NTSTATUS)0xC000007B : STATUS_NO_MEMORY;
 }
 static WINAPI NTSTATUS tt_TpAllocWork(item_owner **out, TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
 {

@@ -10227,6 +10227,7 @@ src/util/stack_sizes.h         ^(test_fiber_stack_1440|test_stack_layout_1440|te
 src/util/same_stack.h          ^cxxeh64\b
 src/process.cpp                ^test_fiber_stack_1440\b
 src/threadpool.cpp             ^test_fiber_stack_1440 header\b
+src/hbroker.cpp                ^test_fiber_stack_1440 remote\b
 tests/cxxeh64.cpp              ^cxxeh64\b
 src/xembed.cpp                               ^test_embedded_windows_1440\b
 src/xwindow.cpp                              ^test_embedded_windows_1440\b

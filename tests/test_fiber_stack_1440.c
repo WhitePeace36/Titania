@@ -9,10 +9,13 @@
  *   header closed, guard, zeroed, reserve_2MB, commit_256KB   the program's own PE header is PAGE_NOACCESS, has PAGE_GUARD, is all zero
  *           or names other sizes, in memory: what each way to a stack makes of that, as recorded: sweep364, rows q1440.u.stack.* of
  *           both architectures (UNL-7: the next thread ended the process)
+ *   remote  another process whose header is closed, guarded or wiped: CreateRemoteThread gives the same errors (inferred from those
+ *           for the own process) and that process lives on (FBR-1: a closed header ended it)
  */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int fails;
@@ -101,10 +104,11 @@ static void test_sizes(void)
 typedef LONG (WINAPI *ntcte_t)(HANDLE *, DWORD, void *, HANDLE, void *, void *, ULONG, SIZE_T, SIZE_T, SIZE_T, void *);
 typedef LONG (WINAPI *rtlcut_t)(HANDLE, void *, BOOLEAN, ULONG, SIZE_T, SIZE_T, void *, void *, HANDLE *, void *);
 typedef LONG (WINAPI *ntqip_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
+typedef LONG (WINAPI *tpalloc_t)(PTP_POOL *, void *);
 typedef uintptr_t (__cdecl *beginthreadex_t)(void *, unsigned, unsigned (__stdcall *)(void *), void *, unsigned, unsigned *);
 static const char *const ops[] = { "CreateThread", "CreateThread.commit_1MB", "CreateRemoteThread", "NtCreateThreadEx", "RtlCreateUserThread", "_beginthreadex",
-    "CreateThreadpool", "CreateFiber", "QueueUserWorkItem", "CreateTimerQueueTimer", "NtQueryInformationProcess.37" };
-enum { THREADS = 6, POOL = 6, FIBER, WORK, TIMER, INFO, OPS };   /* the header now: up to FIBER; as it was at the start: from WORK on */
+    "CreateThreadpool", "CreateFiber", "TpAllocPool", "QueueUserWorkItem", "CreateTimerQueueTimer", "NtQueryInformationProcess.37" };
+enum { THREADS = 6, POOL = 6, FIBER, TPALLOC, WORK, TIMER, INFO, OPS };   /* the header now: up to FIBER; as it was at the start: from WORK on */
 static void test_header(const char *how)
 {
     static const struct { const char *how; DWORD thread, other; LONG nt; } state[] = {   /* the errors; none: started */
@@ -114,10 +118,11 @@ static void test_header(const char *how)
     rtlcut_t cut = (rtlcut_t)(void *)GetProcAddress(nt, "RtlCreateUserThread");
     ntqip_t qip = (ntqip_t)(void *)GetProcAddress(nt, "NtQueryInformationProcess");
     beginthreadex_t begin = (beginthreadex_t)(void *)GetProcAddress(LoadLibraryA("ucrtbase"), "_beginthreadex");
+    tpalloc_t alloc = (tpalloc_t)(void *)GetProcAddress(nt, "TpAllocPool");
     const HANDLE self = GetCurrentProcess();
     int k = 0;
     while (k < 5 && strcmp(how, state[k].how)) k++;
-    CHECK(k < 5 && cte && cut && qip && begin, "%s", how);
+    CHECK(k < 5 && cte && cut && qip && begin && alloc, "%s", how);
     if (fails) return;
     const SIZE_T was_com = headers->OptionalHeader.SizeOfStackCommit;
     for (int op = 0; op < OPS; op++) {
@@ -153,6 +158,11 @@ static void test_header(const char *how)
             if (w) SubmitThreadpoolWork(w);
             break;
         case FIBER: { void *f = CreateFiber(0, fiber, NULL); ok = f != NULL; DWORD e = GetLastError(); run_fiber(f); if (f) SetEvent(done); SetLastError(e); } break;
+        case TPALLOC:   /* (inferred: CreateThreadpool, which calls it, was recorded with 193) */
+            ok = !(st = alloc(&pool, NULL));
+            if (ok && QueryThreadpoolStackInformation(pool, &info)) { size = info.StackReserve; commit = info.StackCommit; }
+            if (ok) SetEvent(done);
+            break;
         case WORK: ok = QueueUserWorkItem(on_thread, NULL, 0); break;
         case TIMER: ok = CreateTimerQueueTimer(&h, NULL, on_timer, NULL, 1, 0, WT_EXECUTEONLYONCE); h = NULL; break;
         default:   /* SECTION_IMAGE_INFORMATION: entry point, zero bits, reserve, commit */
@@ -164,7 +174,7 @@ static void test_header(const char *how)
         const BOOL live = op < WORK, fail = live && k < 3;
         if (fail) {
             CHECK(!ok, "%s: %s works", how, ops[op]);
-            if (op == 3 || op == 4) CHECK(st == state[k].nt, "%s: %s: %lX", how, ops[op], st);
+            if (op == 3 || op == 4 || op == TPALLOC) CHECK(st == (op == TPALLOC ? (LONG)0xC000007B : state[k].nt), "%s: %s: %lX", how, ops[op], st);
             else CHECK(e == (op < THREADS ? state[k].thread : state[k].other), "%s: %s: error %lu", how, ops[op], e);
         } else CHECK(ok, "%s: %s: error %lu, %lX", how, ops[op], e, st);
         CHECK(!ok || WaitForSingleObject(done, 5000) == WAIT_OBJECT_0, "%s: %s", how, ops[op]);
@@ -178,6 +188,61 @@ static void test_header(const char *how)
         open_header(PAGE_READWRITE);
         memcpy((void *)GetModuleHandleA(NULL), saved, sizeof saved);
         open_header(PAGE_READONLY);
+    }
+}
+
+/* ------------------------------------------------------------------ remote */
+
+struct shared { HANDLE ready, go; LPTHREAD_START_ROUTINE run; volatile SIZE_T size; };
+static struct shared *view;   /* the child's */
+static DWORD WINAPI on_remote(void *p) { (void)p; look(); view->size = size; return 77; }
+static int child(const char *how, struct shared *s)
+{
+    const DWORD prot = !strcmp(how, "closed") ? PAGE_NOACCESS : !strcmp(how, "guard") ? PAGE_READONLY | PAGE_GUARD : PAGE_READONLY;
+    view = s;
+    s->run = on_remote;
+    open_header(PAGE_READWRITE);
+    if (!strcmp(how, "zeroed")) memset((void *)GetModuleHandleA(NULL), 0, sizeof saved);
+    open_header(prot);
+    SetEvent(s->ready); WaitForSingleObject(s->go, 5000);
+    open_header(PAGE_READWRITE);
+    memcpy((void *)GetModuleHandleA(NULL), saved, sizeof saved);
+    open_header(PAGE_READONLY);
+    SetEvent(s->ready); WaitForSingleObject(s->go, 5000);
+    return fails ? 1 : 5;
+}
+static void test_remote(void)
+{
+    static const struct { const char *how; DWORD error; } state[] = { { "closed", 998 }, { "guard", 0x80000001 }, { "zeroed", 193 } };
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE map = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, 4096, NULL);
+    struct shared *s = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    char self[MAX_PATH], cmd[MAX_PATH + 60];
+    CHECK(s, "gle %lu", GetLastError());
+    if (!s) return;
+    GetModuleFileNameA(NULL, self, sizeof self);
+    s->ready = CreateEventA(&sa, FALSE, FALSE, NULL); s->go = CreateEventA(&sa, FALSE, FALSE, NULL);
+    for (int k = 0; k < 3; k++) {
+        STARTUPINFOA si = { .cb = sizeof si };
+        PROCESS_INFORMATION pi;
+        DWORD code = 0;
+        ResetEvent(s->ready); ResetEvent(s->go);
+        snprintf(cmd, sizeof cmd, "\"%s\" child %s %lu", self, state[k].how, (ULONG)(ULONG_PTR)map);
+        const BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+        CHECK(ok, "gle %lu", GetLastError());
+        if (!ok) continue;
+        CHECK(!WaitForSingleObject(s->ready, 5000), "%s", state[k].how);
+        SetLastError(0);
+        HANDLE t = CreateRemoteThread(pi.hProcess, NULL, 0, s->run, NULL, 0, NULL);
+        CHECK(!t && GetLastError() == state[k].error, "%s: %p, error %lu", state[k].how, t, GetLastError());
+        SetEvent(s->go);
+        CHECK(!WaitForSingleObject(s->ready, 5000), "%s: the process is gone", state[k].how);
+        s->size = 0;
+        t = CreateRemoteThread(pi.hProcess, NULL, 0, s->run, NULL, 0, NULL);
+        CHECK(t && !WaitForSingleObject(t, 5000) && GetExitCodeThread(t, &code) && code == 77 && s->size == LINKED, "%s: %p, error %lu, code %lu, %#llx", state[k].how, t, GetLastError(), code, (unsigned long long)s->size);
+        SetEvent(s->go);
+        CHECK(!WaitForSingleObject(pi.hProcess, 5000) && GetExitCodeProcess(pi.hProcess, &code) && code == 5, "%s: the process ends with %#lx", state[k].how, code);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }
 }
 
@@ -221,6 +286,8 @@ int main(int argc, char **argv)
     memcpy(saved, (void *)GetModuleHandleA(NULL), sizeof saved);
     CHECK(done && home && argc > 1 && headers->OptionalHeader.SizeOfStackReserve == LINKED, "gle %lu", GetLastError());
     if (argc > 1 && !strcmp(argv[1], "words")) test_words();
+    else if (argc > 3) return child(argv[2], MapViewOfFile((HANDLE)(ULONG_PTR)strtoul(argv[3], NULL, 10), FILE_MAP_ALL_ACCESS, 0, 0, 0));
+    else if (argc > 1 && !strcmp(argv[1], "remote")) test_remote();
     else if (argc > 2) test_header(argv[2]);
     else test_sizes();
     if (!fails) printf("TEST_FIBER_STACK_1440 OK\n");
