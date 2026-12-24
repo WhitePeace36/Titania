@@ -11208,3 +11208,9 @@ src/regedit.cpp                        ^test_tools_data_1440 roots\b
 src/registry.cpp                       ^test_tools_data_1440 roots\b
 src/p4_com_classes.cpp                 ^test_tools_data_1440 saves\b
 src/file.cpp                           ^test_tools_data_1440 saves\b
+src/devenum.cpp               ^test_hotplug_1440\b
+src/hid.cpp                   ^test_hotplug_1440\b
+src/xinput.cpp                ^test_hotplug_1440\b
+src/user32_rawpads.cpp        ^test_hotplug_1440\b
+tests/fake_dinput.py          ^test_hotplug_1440\b
+tests/test_hotplug_1440.c     ^test_hotplug_1440\b

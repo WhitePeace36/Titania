@@ -30,6 +30,7 @@
  */
 #include "titania.h"
 #include "joystick.h"
+#include "hid.h"
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
 #include <linux/input.h>
@@ -94,6 +95,7 @@ struct Pad {
     int ff_max = 0;
     int synth_ff_next = 0;
     int fd = -1;
+    dev_t rdev = 0; ino_t ino = 0;   /* the node it was opened from: another device may get its name */
     bool synthetic = false;
     bool hidden = false;             /* Steam's filter hides it now (xi.filter): not for the joystick API's lists */
     std::string path, name, syspath;
@@ -598,6 +600,7 @@ void open_device(const std::string &path)
     if (stat(path.c_str(), &st) < 0) return;
     Pad *p = new Pad();
     p->path = path;
+    p->rdev = st.st_rdev; p->ino = st.st_ino;
     p->synthetic = S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode);
     /* keyboards and mice are not opened: the close of an evdev node waits for the kernel (RCU, 8 ms and more), here on the
      * thread of the game's first call */
@@ -787,8 +790,22 @@ void *input_thread(void *)
                 ssize_t n = read(xi.ino, buf, sizeof buf);
                 for (ssize_t off = 0; off < n;) {
                     auto *ev = (struct inotify_event *)(buf + off);
-                    if (ev->len && !strncmp(ev->name, "event", 5) && !strchr(ev->name, '.') && (ev->mask & (IN_CREATE | IN_ATTRIB | IN_MOVED_TO)))
-                        open_device(xi.dir + "/" + ev->name);
+                    if (ev->len && !strncmp(ev->name, "event", 5) && !strchr(ev->name, '.') && (ev->mask & (IN_CREATE | IN_ATTRIB | IN_MOVED_TO))) {
+                        std::string path = xi.dir + "/" + ev->name;
+                        /* the pad that had this node goes first (bug: its end was not read yet, so the pad that took its name,
+                         * or came back, was never opened) */
+                        struct stat st;
+                        Pad *old = nullptr;
+                        for (Pad *q : xi.pads) if (q->path == path) old = q;
+                        if (old && !stat(path.c_str(), &st) && (st.st_ino != old->ino || st.st_rdev != old->rdev)) {
+                            for (size_t k = 0; k < who.size(); k++) if (who[k] == old) pf[k].revents = 0;
+                            pthread_mutex_lock(&xi.lock);
+                            Pad *dead = close_device(old);
+                            pthread_mutex_unlock(&xi.lock);
+                            if (dead) free_pad(dead);
+                        }
+                        open_device(path);
+                    }
                     off += (ssize_t)sizeof *ev + ev->len;
                 }
                 continue;
@@ -826,8 +843,7 @@ void start()
     xi.xinput_off = off && !strcmp(off, "0");
     const char *joy = getenv("TITANIA_JOYSTICK");
     if (joy && !strcmp(joy, "0")) return;
-    const char *d = getenv("TITANIA_INPUT_DIR");
-    xi.dir = d && *d ? d : "/dev/input";
+    xi.dir = tt_joy_dev_dir();
     xi.ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (xi.ino >= 0 && inotify_add_watch(xi.ino, xi.dir.c_str(), IN_CREATE | IN_ATTRIB | IN_MOVED_TO) < 0) {
         TT_TRACE("xinput: cannot watch %s (%s); hotplug disabled\n", xi.dir.c_str(), strerror(errno));
@@ -1336,6 +1352,7 @@ static void lock_filtered()
         return;
     }
 }
+const char *tt_joy_dev_dir(void) { const char *d = getenv("TITANIA_INPUT_DIR"); return d && *d ? d : "/dev/input"; }
 int tt_joy_list(tt_joy_info *out, int max)
 {
     lock_filtered();
