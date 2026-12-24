@@ -125,13 +125,17 @@ static void clear(const WCHAR *dir_)
 static void names(void)
 {
     static const WCHAR *const odd[] = { L"R.E.M.", L"R.E.M", L"blank ", L"blank" };
-    WCHAR sys[MAX_PATH], wow[MAX_PATH], path[MAX_PATH + 40];
+    WCHAR sys[MAX_PATH], wow[MAX_PATH], path[MAX_PATH + 40]; void *old;
 
     /* System32 as a 32-bit program can reach it, beside the folder it gets for "C:\windows\system32" */
     GetWindowsDirectoryW(sys, 200); wcscpy(wow, sys);
     wcscat(sys, sizeof(void *) == 4 ? L"\\sysnative\\tnf1440" : L"\\system32\\tnf1440"); wcscat(wow, L"\\SysWOW64\\tnf1440");
     OK(CreateDirectoryW(sys, NULL)); OK(CreateDirectoryW(wow, NULL));
+    /* a name below a handle of sysnative stays there while the thread has redirection off, else it goes to SysWOW64: recorded,
+     * q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.* and redirection_on (test_conf_b_1440 roots) */
+    if (sizeof(void *) == 4) OK(Wow64DisableWow64FsRedirection(&old));
     below(sys, wow); clear(sys); clear(wow);
+    if (sizeof(void *) == 4) OK(Wow64RevertWow64FsRedirection(old));
     OK(CreateDirectoryW(sys, NULL)); OK(CreateDirectoryW(wow, NULL));
     below(wow, sys); clear(sys); clear(wow);
 

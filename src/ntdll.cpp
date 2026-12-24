@@ -191,7 +191,7 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
     if (NTSTATUS_ dst = expand_dir_root(oa)) return dst;
     std::u16string n = oa.name;
     if (n.find(u'\0') != std::u16string::npos) return ST_OBJECT_NAME_INVALID;
-    const bool real = !TT_64 && !oa.RootDirectory && istarts(n, "\\DosDevices\\");   /* WOW64 redirects "\??\", not this (test_redirection) */
+    const bool real = !TT_64 && !oa.RootDirectory && istarts(n, "\\DosDevices\\C:\\");   /* WOW64 redirects "\??\", never this (q1440.root.*) */
     /* Resolve dynamic NT symbolic links (e.g. \DosDevices\test_link -> \BaseNamedObjects) */
     if (!oa.RootDirectory && !n.empty() && n[0] == u'\\') {
         bool is_dir = false, trailing_dir = false;
@@ -211,9 +211,10 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
         out = exact_win_name(fp);
         if (out.empty()) return ST_NO_MEMORY;
         if (out.back() != u'\\' && !n.empty()) out += u'\\';
-        /* Windows redirects a name below the handle of System32 itself, not one below C:\ (ntdll:directory test_redirection) */
+        /* Every operation alike (Windows 11 26100, q1440.root.*): below a handle in System32 the thread's redirection decides now, not
+         * the way the handle was opened; a name below C:\ itself is never redirected. */
         if (!TT_64 && out.size() == 7 && istarts(out, "\\\\?\\C:\\") && wow64_name(n)) out += u'\\';
-        else if (!TT_64 && out.size() == 25 && istarts(out, "\\\\?\\C:\\\\windows\\system32\\")) out.erase(6, 1);
+        else if (!TT_64 && !n.empty() && istarts(out, "\\\\?\\C:\\\\")) out.erase(6, 1);   /* (the '\' of exact_win_name) */
         out += n;
         return ST_SUCCESS;
     }
@@ -2594,7 +2595,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                     cp->pipe_inst.push_back({ e.cur, e.max });
                 }
             } else if (o->u.file.link == TT_FILE_LINK) {   /* a directory link opened as itself: an empty directory, never the target's entries */
-                if (!(tt_file_link_stat(o.get(), nullptr) & 0x10)) { res_st = ST_NOT_A_DIRECTORY; return; }
+                if (!(tt_file_link_stat(o.get(), nullptr) & 0x10)) { cp->started = false; res_st = ST_INVALID_PARAMETER; return; }   /* (as a file below: q1440.query.link_to_a_file.*) */
                 for (const char *n : { ".", ".." }) if (wild_match(cp->mask, n)) cp->names.push_back(n);
             } else if (std::string lit; !cp->mask.empty() && cp->mask.find_first_of(u"*?<>\"~\\/") == std::u16string::npos &&
                        cp->mask != u"." && cp->mask != u".." && !(lit = utf8(cp->mask)).empty() &&

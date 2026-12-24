@@ -1637,7 +1637,8 @@ static_assert(NT_BODY_JMP == sizeof tt_builtin_thunk_head && NT_BODY_JMP + 6 <= 
 #ifndef __x86_64__
 /* NtQueryInformationProcess, the stub that works wherever a program copies it to, also out of the file (Windows 11 26100: q1440.stub.*):
  * behind "mov eax, n" it finds itself, and a byte of the image base below says whether it is relocated: 4Bh, it is not, and
- * fs:[0C0h] leads into the system call. Windows' stub is longer than a slot here, so that ours always says 4Bh. */
+ * fs:[0C0h] leads into the system call. Windows' stub is longer than a slot here, so that ours always says 4Bh:
+ * a program that replaces the pointer in Wow64Transition does not see this one call (the way through it does not fit the slot). */
 static const uint8_t wow64_qip_tail[27] = {
     0xE8, 0, 0, 0, 0, 0x5A,                         /* call +0; pop edx */
     0x80, 0x7A, 0x14, 0x4B, 0x75, 0x0E,             /* cmp byte [edx + 14h], 4Bh; jne */
@@ -1650,7 +1651,7 @@ static_assert(5 + sizeof wow64_qip_tail == LAZY_THUNK);
  * neighbours of them; for the others it is not known). Titania's transition takes the low half. */
 static const struct { uint16_t num, high; } wow64_ssn_high[] = {
     { 0x04, 0x0D }, { 0x06, 0x1A }, { 0x07, 0x1B }, { 0x0F, 0x03 }, { 0x2C, 0x07 }, { 0x2D, 0x03 }, { 0x31, 0x05 }, { 0x34, 0x06 },
-    { 0x44, 0x04 }, { 0x5B, 0x1D }, { 0x19B, 0x0A }, { 0x1D3, 0x02 }, { 0x1D4, 0x01 },
+    { 0x44, 0x04 }, { 0x5B, 0x1D }, { 0x19B, 0x0A }, { 0x1D3, 0x02 },
 };
 /* mov eax, n; mov edx, Wow64SystemServiceCall; call edx; ret */
 static inline bool is_wow64_stub(const uint8_t *b)
