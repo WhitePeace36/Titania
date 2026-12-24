@@ -1114,6 +1114,15 @@ int ctrl_any;                  /* there is a handler of the program: read by the
 int ctrl_closing;              /* CTRL_CLOSE_EVENT: its signal */
 int ctrl_pending;              /* host signals written to the pipe whose handlers have not finished */
 enum { CTRL_EV_COUNTED = 0x80 };
+int *ctrl_counts;              /* tt_ctrl_count_in; read by the signal handler */
+uint32_t ctrl_fence;           /* tt_ctrl_settle: its own signal has come */
+enum { CTRL_FENCE_SIGVAL = 0x54744366 };
+int ctrl_late;                 /* TITANIA_TEST_CTRL_LATE: 1 the signal handler, 2 the thread of an event starts 0.3 s late */
+void ctrl_be_late(int where)
+{
+    const struct timespec t = { 0, 300000000 };
+    if (__builtin_expect(ctrl_late == where, 0)) nanosleep(&t, nullptr);
+}
 
 void ctrl_default_end(int sig = SIGINT)    /* async-signal-safe. SIGINT for both events: the parent's STATUS_CONTROL_C_EXIT, no core dump */
 {
@@ -1129,11 +1138,19 @@ void ctrl_signal(int sig, siginfo_t *si, void *)
     int e = errno;
     char ev = sig == SIGQUIT ? 1 : 0;
     bool generated = si && si->si_code == SI_QUEUE && si->si_value.sival_int == TT_CTRL_SIGVAL;
+    if (si && si->si_code == SI_QUEUE && si->si_value.sival_int == CTRL_FENCE_SIGVAL) {
+        __atomic_store_n(&ctrl_fence, 1, __ATOMIC_RELEASE);
+        tt_futex_wake(&ctrl_fence, 1);
+        errno = e;
+        return;
+    }
     if (!ev && __atomic_load_n(&ctrl_ignore_c, __ATOMIC_ACQUIRE)) { errno = e; return; }   /* Ctrl+C disabled */
     /* without a console there are no console events (Windows): a host signal (Steam, a launcher or kill ending a GUI
      * program) is the default end, not the handlers (bug: a game's crash reporter took it for a crash) */
     if (__atomic_load_n(&ctrl_ready, __ATOMIC_ACQUIRE) && __atomic_load_n(&tt_has_console, __ATOMIC_ACQUIRE)) {
-        if (!generated && __atomic_fetch_add(&ctrl_pending, 1, __ATOMIC_ACQ_REL) > 0) ctrl_default_end();   /* escalation */
+        int *const counts = __atomic_load_n(&ctrl_counts, __ATOMIC_ACQUIRE);
+        if (counts) { ctrl_be_late(1); __atomic_fetch_add(&counts[(int)ev], 1, __ATOMIC_SEQ_CST); }
+        if (!generated && __atomic_fetch_add(&ctrl_pending, 1, __ATOMIC_ACQ_REL) > 0 && (ev || !counts)) ctrl_default_end();   /* escalation */
         if (!generated) ev |= CTRL_EV_COUNTED;
         ssize_t w;
         do { w = write(ctrl_pipe[1], &ev, 1); } while (w < 0 && errno == EINTR);
@@ -1167,7 +1184,7 @@ __attribute__((constructor)) void ctrl_signals_init(void)
     struct sigaction sa = {};
     sa.sa_sigaction = tt_sig_entry<ctrl_signal>;
     sa.sa_flags = SA_RESTART | SA_SIGINFO | SA_ONSTACK;
-    sigemptyset(&sa.sa_mask);
+    sigemptyset(&sa.sa_mask); sigaddset(&sa.sa_mask, SIGINT); sigaddset(&sa.sa_mask, SIGQUIT);   /* (tt_ctrl_settle) */
     struct sigaction old;
     /* a signal the parent ignored (nohup, background jobs) stays ignored */
     if (!sigaction(SIGINT, nullptr, &old) && old.sa_handler != SIG_IGN) sigaction(SIGINT, &sa, nullptr);
@@ -1177,6 +1194,7 @@ __attribute__((constructor)) void ctrl_signals_init(void)
 WINAPI DWORD ctrl_event_thread(void *arg)
 {
     DWORD raw = (DWORD)(ULONG_PTR)arg, ev = raw & 3;
+    ctrl_be_late(2);
     pthread_mutex_lock(&ctrl_lock);
     bool ignore = ev == 0 && __atomic_load_n(&ctrl_ignore_c, __ATOMIC_ACQUIRE);
     std::vector<BOOL (WINAPI *)(DWORD)> hs(ctrl_handlers);
@@ -1210,6 +1228,8 @@ WINAPI DWORD ctrl_service_thread(void *)
     for (;;) {
         unsigned char ev;
         ssize_t n = read(ctrl_pipe[0], &ev, 1);
+        /* a generated event reaches the whole group: a parent that waits (cmd.exe) does not end by it (bug: its program never got it) */
+        if (n == 1 && ev < 2) tt_spawn_ctrl_signal(tt_console_ctrl_group(), ev ? SIGQUIT : SIGINT);
         if (n == 1) ctrl_raise((DWORD)ev);
         else if (n < 0 && errno != EINTR) return 0;
     }
@@ -1232,6 +1252,7 @@ bool ctrl_start_locked(void)
     sigemptyset(&sa.sa_mask);
     const char *hooks = getenv("TITANIA_TEST_HOOKS"), *less = getenv("TITANIA_TEST_CLOSE_LESS");
     if (hooks && *hooks == '1' && less) ctrl_limit_ms -= atoi(less);
+    if (hooks && *hooks == '1') if (const char *late = getenv("TITANIA_TEST_CTRL_LATE")) ctrl_late = *late == 's' ? 1 : 2;
     for (int sig : { SIGHUP, SIGTERM }) {
         if (sigaction(sig, nullptr, &old) || old.sa_handler == SIG_IGN) continue;   /* (nohup) */
         struct sigevent se = {};
@@ -1244,6 +1265,30 @@ bool ctrl_start_locked(void)
     return true;
 }
 } // namespace
+
+/* cmd_exe.cpp: from now on each Ctrl+C is added to counts[0], each Ctrl+Break to counts[1], in the signal handler, before anybody
+ * else hears of it. A second Ctrl+C is then no reason to end the process while the first one is being handled */
+void tt_ctrl_count_in(int *counts) { __atomic_store_n(&ctrl_counts, counts, __ATOMIC_RELEASE); }
+/* cmd_exe.cpp, after its program has ended: every signal that was sent to this process before this call is counted when it returns.
+ * A terminal gives Ctrl+C to all its processes before one of them can end, but the kernel hands ours to the process's first thread
+ * (it only waits: process.cpp main), which may run after the caller. One that no thread has taken yet comes here when the mask changes.
+ * One that the first thread is just handling is through when that takes a signal of ours: SIGINT is blocked in the handler. */
+void tt_ctrl_settle(void)
+{
+    struct sigaction sa;
+    if (!__atomic_load_n(&ctrl_ready, __ATOMIC_ACQUIRE) || sigaction(SIGINT, nullptr, &sa) || sa.sa_sigaction != tt_sig_entry<ctrl_signal>) return;
+    sigset_t both, old;
+    sigemptyset(&both); sigaddset(&both, SIGINT); sigaddset(&both, SIGQUIT);
+    pthread_sigmask(SIG_BLOCK, &both, &old);
+    pthread_sigmask(SIG_SETMASK, &old, nullptr);
+    siginfo_t si = {};
+    si.si_signo = SIGINT; si.si_code = SI_QUEUE; si.si_pid = getpid(); si.si_uid = getuid();
+    si.si_value.sival_int = CTRL_FENCE_SIGVAL;
+    __atomic_store_n(&ctrl_fence, 0, __ATOMIC_RELEASE);
+    if (syscall(SYS_rt_tgsigqueueinfo, getpid(), getpid(), SIGINT, &si)) return;
+    const struct timespec t = { 0, 100000000 };
+    for (int i = 0; i < 50 && !__atomic_load_n(&ctrl_fence, __ATOMIC_ACQUIRE); i++) tt_futex_wait(&ctrl_fence, 0, &t);   /* (the limit: a kernel out of signals) */
+}
 
 /* console_input.cpp: a read found the terminal closed. The program's end of the input would come before its handler has saved,
  * and end the process: on Windows the read goes on until the process ends */
@@ -1316,7 +1361,7 @@ static WINAPI BOOL tt_SetConsoleCtrlHandler(BOOL (WINAPI *h)(DWORD), BOOL add)
  * here and in the children that joined it, the id of a child started with CREATE_NEW_PROCESS_GROUP that
  * child. Any other id is ERROR_INVALID_PARAMETER: a foreign or stale id never reaches a host process (bug:
  * it was passed to kill(), so a wrong id SIGINT/SIGQUIT-ed any process of the user). CTRL_C_EVENT and
- * CTRL_BREAK_EVENT only. Not reached yet: grandchildren and the parent (follow-up). */
+ * CTRL_BREAK_EVENT only. Not reached yet: the parent, and the children of a child without a handler (follow-up). */
 static WINAPI BOOL tt_GenerateConsoleCtrlEvent(DWORD ev, DWORD group)
 {
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }

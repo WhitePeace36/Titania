@@ -1970,7 +1970,8 @@ DWORD tt_console_ctrl_group(void)
 }
 /* Only our own live children, through their pidfds: a stale or foreign id can never reach a host process
  * (bug: GenerateConsoleCtrlEvent passed any id to kill()). The signal carries TT_CTRL_SIGVAL so the child
- * treats it as a generated event (no Ctrl+C escalation). Grandchildren are not reached (follow-up). */
+ * treats it as a generated event (no Ctrl+C escalation). A child with a handler passes it on
+ * to its own children (kernel32_more.cpp ctrl_service_thread); the default end does not. */
 int tt_spawn_ctrl_signal(DWORD group, int sig)
 {
     int matched = 0;

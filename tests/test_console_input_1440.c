@@ -667,6 +667,45 @@ static int jobs(const char *what, const char *arg)
         if (*arg == 'g') say("go\n", "");
         for (int i = 0; i < 4; i++) { HANDLE c = start("jobs cursor"); CHECK(WaitForSingleObject(c, 5000) == WAIT_OBJECT_0); CloseHandle(c); }
         if (*arg == 's') read_line(NULL);
+    } else if (!strcmp(what, "nobody")) {      /* a batch file that nobody can answer (%BAT%), whose program ends as by Ctrl+C. arg: inputs, a letter each */
+        STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; HANDLE end, null; char line[MAX_PATH + 60]; SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+        sprintf(line, "cmd.exe /c %s", getenv("BAT"));
+        null = CreateFileA("NUL", GENERIC_READ, 0, &sa, OPEN_EXISTING, 0, NULL);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = si.hStdError = GetStdHandle(STD_OUTPUT_HANDLE);
+        for (; *arg; arg++) {                  /* n: NUL, w: the same with CREATE_NO_WINDOW, c: a console without a terminal, p: a pipe that stays open */
+            si.hStdInput = null;
+            if (*arg == 'c') si.hStdInput = CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+            if (*arg == 'c') CHECK(GetConsoleMode(si.hStdInput, &m));
+            if (*arg == 'p') { CHECK(CreatePipe(&si.hStdInput, &end, &sa, 0)); SetHandleInformation(end, HANDLE_FLAG_INHERIT, 0); }
+            CHECK(CreateProcessA(NULL, line, NULL, NULL, TRUE, *arg == 'w' ? CREATE_NO_WINDOW : 0, NULL, NULL, &si, &pi));
+            const DWORD w = WaitForSingleObject(pi.hProcess, 3000);
+            GetExitCodeProcess(pi.hProcess, &m);
+            if (w || m != 3) { sprintf(b, "FAIL input %c: wait %lu, exit %lx\n", *arg, w, m); say("%s", b); fails++; }
+            TerminateProcess(pi.hProcess, 1);
+        }
+    } else if (!strcmp(what, "sleep")) {       /* writes R, and L when nothing ended it */
+        CHECK(WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "R", 1, &n, NULL));
+        Sleep(8000);
+        CHECK(WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "L", 1, &n, NULL));
+    } else if (!strcmp(what, "group")) {       /* a generated event for the group of cmd /c PROGRAM ends both. arg: break, to a group of its own; c, to all. The same for a batch file (%BAT%): stop; nul, which goes on */
+        STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; HANDLE r, w; char me[MAX_PATH], line[MAX_PATH + 60]; SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+        const BOOL own = *arg == 'b' || *arg == 's', goes_on = *arg == 'n';
+        CHECK(SetConsoleCtrlHandler(on_ctrl, TRUE) && CreatePipe(&r, &w, &sa, 0) && SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0));
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = CreateFileA("NUL", GENERIC_READ, 0, &sa, OPEN_EXISTING, 0, NULL);
+        si.hStdOutput = w; si.hStdError = w;
+        GetModuleFileNameA(NULL, me, MAX_PATH);
+        sprintf(line, *arg == 's' || goes_on ? "cmd.exe /c %s" : "cmd.exe /c \"%s\" jobs sleep", *arg == 's' || goes_on ? getenv("BAT") : me);
+        CHECK(CreateProcessA(NULL, line, NULL, NULL, TRUE, own ? CREATE_NEW_PROCESS_GROUP : 0, NULL, NULL, &si, &pi));
+        CloseHandle(w);
+        CHECK(ReadFile(r, b, 1, &n, NULL) && n == 1 && b[0] == 'R');
+        CHECK(GenerateConsoleCtrlEvent(own ? CTRL_BREAK_EVENT : CTRL_C_EVENT, own ? pi.dwProcessId : 0));
+        CHECK(WaitForSingleObject(pi.hProcess, 4000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &m) && m == (goes_on ? 3 : 0xC000013A));
+        static char text[1000]; DWORD len = 0; /* cmd.batch.program.input_is_NUL; else the end at once: nobody has the other side any more */
+        while (len < 990 && ReadFile(r, text + len, 990 - len, &n, NULL) && n) len += n;
+        if (strcmp(text, goes_on ? "^CTerminate batch job (Y/N)? \r\n[after] [-1073741510]\r\n" : "")) { say("FAIL output: %s\n", text); fails++; }
+        TerminateProcess(pi.hProcess, 1);
     } else if (!strcmp(what, "cursor")) {
         CONSOLE_SCREEN_BUFFER_INFO i = { { 0 } };
         say("go\n", "");
