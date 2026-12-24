@@ -161,12 +161,16 @@ static bool nothing_shows(const struct tt_wl_window *ww)
 {
     return ww->gdi_last < 0 && ww->win && tt_window_hidden_layer(ww->win, false, NULL) && !(ww->c_clip_on && pixman_region32_not_empty((pixman_region32_t *)&ww->c_clip));
 }
+/* the bars beside aspect-fit content (compute_placement) of a fullscreen window stay black; 1: its rounding */
+static bool fullscreen_bars(const struct tt_wl_window *ww)
+{
+    return ww->cfg_fullscreen && (ww->surf_w - ww->vk_w > 1 || ww->surf_h - ww->vk_h > 1);
+}
 /* The colour (premultiplied ARGB) of a surface nothing was drawn on. Windows shows nothing of a layered window before
  * its first UpdateLayeredWindow or SetLayeredWindowAttributes (bug: a splash screen was black until then) */
 static uint32_t background_fill(const struct tt_wl_window *ww)
 {
-    /* the bars beside aspect-fit content (compute_placement) of a fullscreen window stay black; 1: its rounding */
-    bool bars = ww->cfg_fullscreen && (ww->surf_w - ww->vk_w > 1 || ww->surf_h - ww->vk_h > 1);
+    bool bars = fullscreen_bars(ww);
     if (!bars && (tt_window_is_unredirected_layered(ww->win) || (ww->win && (ww->win->exstyle & 0x00200000u /* WS_EX_NOREDIRECTIONBITMAP */)))) return 0;
     /* glass that nothing was drawn on shows what is behind it, but for an opaque swapchain that does not fill it */
     if (!bars && ww->c_pixel_alpha == 1 && ww->vk_opaque_state != 1) return 0;
@@ -176,6 +180,7 @@ static void attach_background_buf(struct tt_wl_window *ww)
 {
     if (!ww->surface || ww->surf_w <= 0 || ww->surf_h <= 0) return;
     if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b && ww->gdi[ww->gdi_last].valid && !ww->gdi[ww->gdi_last].retired &&
+        !(fullscreen_bars(ww) && ww->gdi[ww->gdi_last].alpha) &&
         (ww->viewport || (ww->gdi[ww->gdi_last].w == ww->surf_w && ww->gdi[ww->gdi_last].h == ww->surf_h))) {   /* what GDI drew last, scaled to the surface */
         tt_wl_window::gdi_buf *g = &ww->gdi[ww->gdi_last];
         if (g->writing) {
@@ -485,6 +490,12 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
     if (!ww->viewport && ww->xdg && !ww->is_popup && (ww->cfg_fullscreen || ww->cfg_maximized) &&
         (g->w > ww->surf_w || g->h > ww->surf_h))
         return;
+    /* DGR-3: fullscreen aspect-fit bars stay opaque black rather than attaching an alpha GDI glass buffer */
+    if (fullscreen_bars(ww) && g->alpha) {
+        attach_background(ww);
+        wl_surface_commit(ww->surface);
+        return;
+    }
     /* The last frame of a swapchain stays until GDI paints: a program that makes the next one at once shows no gap.
      * (bug: it stayed for good and hid every paint after it) */
     if (__builtin_expect(ww->vk_stale, 0) && !ww->local_presenters && !ww->remote_content) {
@@ -1641,20 +1652,26 @@ bool tt_wl::focus_request(struct tt_wl_window *ww)
  * process's (until input elsewhere), not one window's, and the splash's focus makes the input-serial tokens for the
  * windows after it. Do not make it per window. A SetForegroundWindow made before the map asks for the focus now, or
  * flashes when it was denied (another program in front). */
+namespace tt_wl {
+void send_minimized_locked(struct tt_wl_window *ww);
+void state_roles_reset(struct tt_wl_window *ww);
+void state_on_configure(struct tt_wl_window *ww, bool pending_fs, bool pending_max, bool fs_done_now, bool max_done_now);
+}
 static bool activate_mapped(struct tt_wl_window *ww)
 {
     if (!ww->top || ww->is_popup) return false;
     bool want = ww->want_focus, flash = ww->want_attention;
     ww->want_focus = ww->want_attention = false;
     /* shown minimized (SW_SHOWMINIMIZED, WS_MINIMIZE): a compositor ignores set_minimized before the map (KWin
-     * focused the window instead, and the focus restored it) */
-    if (ww->win && ww->win->minimized) { xdg_toplevel_set_minimized(ww->top); return false; }
+     * focused the window instead, and the focus restored it); sync tracks when KWin processed it (P2W-2) */
+    if (ww->win && ww->win->minimized) { send_minimized_locked(ww); return true; }
     bool rt_tok = tt_wl_has_runtime_token();
     if (ww->win && ((ww->win->exstyle & 0x08000000 /* WS_EX_NOACTIVATE */) || ww->passive || tt_window_is_click_through(ww->win)) && !want && !rt_tok) return false;
     if (wl.keyboard_focus == ww) return false;
     /* (a WS_EX_NOACTIVATE or click-through window the compositor focused anyway is not one: on Windows it never steals focus on map) */
     struct tt_wl_window *f = wl.keyboard_focus;
-    if (f && !(f->win && ((f->win->exstyle & 0x08000000) || tt_window_is_click_through(f->win))) && !rt_tok) { if (want) focus_request(ww); return false; }
+    /* KWR-5: when our process already holds keyboard focus, the compositor focuses newly mapped toplevels itself */
+    if (f && !(f->win && ((f->win->exstyle & 0x08000000) || tt_window_is_click_through(f->win))) && !rt_tok) return false;
     if (startup_activate(ww)) return true;
     if (want && focus_request(ww)) return false;
     if (flash && wl.focus_away) demand_attention_locked(ww);
@@ -1956,6 +1973,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     ww->configured = true;
     if (ww->deco_answer) ww->deco_wait = ww->deco_answer = false;
     deco_send(ww);   /* a title bar mode wanted since the last one was asked for */
+    state_on_configure(ww, ww->pending_fs, ww->pending_max, settled != 0, m_settled);
     bool activated_now = false;
     if (mapped_now) { owner_mapped(ww); activated_now = activate_mapped(ww); }
     tt_window *w = ww->win;
@@ -2103,6 +2121,7 @@ void tt_wl::create_roles(struct tt_wl_window *ww)
         xdg_toplevel_set_fullscreen(ww->top, m ? ((wl_output*)m->output) : NULL);
     }
     if (ww->maximized) xdg_toplevel_set_maximized(ww->top);   /* also under fullscreen: back to it after */
+    state_roles_reset(ww);
     ww->icon_on_top = false;   /* a new toplevel: the icon goes on it again */
     apply_icon(ww);
     ww->parent_sent = NULL; ww->parent_gen = 0; ww->dialog = NULL; ww->modal_sent = false;   /* and its parent and dialog state */
