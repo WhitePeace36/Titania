@@ -729,8 +729,8 @@ fails=4" ]' || printf '%s\n' "$out"
 for f in $(grep -l '^CASES="' tests/*.sh); do   # a case without a run line would never run
     ck "each case of $f has an entry in run_tests.sh" '[ "$(sed -n "s/^CASES=\"\(.*\)\"$/\1/p" "$f" | tr " " "\n" | sort)" = "$(grep -oE "sh ../../$f .*" tests/run_tests.sh | sed "s/.* //" | sort)" ]'
 done
-for f in $(grep -l '^#include "parts.h"' tests/*.c); do   # the same for the cases of a C program (tests/parts.h)
-    x=${f##*/}; x=${x%.c}.exe
+for f in $(grep -l '^#include "parts.h"' tests/*.c tests/*.cpp); do   # the same for the cases of a C program (tests/parts.h)
+    x=${f##*/}; x=${x%.c*}.exe
     ck "each PART of $f has an entry in run_tests.sh" '[ "$({ grep -oE "PART\([a-z_A-Z0-9]*" "$f" | sed "s/.*(//"; ! grep -q "if (!parts(" "$f" || echo rest; } | sort)" = "$(grep -oE "$x .*part=[^ ]*" tests/run_tests.sh | sed "s/.*part=//" | tr , "\n" | sort)" ]'
 done
 TITANIA_TEST_NO_SANDBOX=1 sh -c '. tests/in_sandbox.sh; alone "$1/a b"; flock -n "$1/a b/services/explorer.lock" true && echo free; exit 0' sh "$D" >"$D/alone"

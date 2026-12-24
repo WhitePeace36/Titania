@@ -1783,7 +1783,20 @@ wayland_tests() {  # compositor-label
         # program (Wayland protocol error, a second wp_fifo_v1 on one surface); both present now (bug 282)
         run "d3d11clear: two devices and swapchains on one window (bugs 266, 282)" "D3D11 TWO DONE" \
             sh -c "out=\$(../titania d3d11clear.exe 30 1 two 2>&1); rc=\$?; printf '%s\n' \"\$out\"; if printf '%s\n' \"\$out\" | grep -q -i 'connection lost'; then exit 1; fi; printf '%s\n' \"\$out\" | grep -q 'D3D11 TWO OK' && echo D3D11 TWO DONE; exit \$rc"
-        run_dxvk "dcomp (DirectComposition: devices, targets, visual trees, surfaces, a composition swapchain shown in a window, paced)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe
+        run_dxvk "dcomp (DirectComposition: devices, targets, visual trees, surfaces, a composition swapchain shown in a window, paced)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=rest
+        run_dxvk "dcomp objects (transforms, clips, effects, surfaces and what an animation takes: the composed pixels)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=objects_still
+        run_dxvk "dcomp animation (the values of animations by the clock, at most one frame for each refresh)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=animation_values
+        run_dxvk "dcomp animation repeats (stretches without a change, animated transforms and clips, repeats)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=animation_repeats
+        run_dxvk "dcomp animation threads (an animation beside threads that use the device, also a single-threaded one)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=animation_threads
+        run_dxvk "dcomp animation presents (presents beside an animation)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=animation_presents
+        run_dxvk "dcomp locks (calls inside Enter/Leave of the context beside presents, an animation and a waiting Commit)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=locks_enter
+        run_dxvk "dcomp targets (targets released during an animation, rounds 1 to 50)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=locks_targets_a
+        run_dxvk "dcomp targets 2 (the same, rounds 51 to 100)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=locks_targets_b
+        run_dxvk "dcomp protection (the device protection switched during an animation; a begin time to come costs nothing)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=locks_protection
+        run_dxvk "dcomp hidden (an animation while the window is minimized or hidden)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=locks_hidden
+        run_dxvk "dcomp d3d12 (a composition swapchain of a D3D12 queue)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=direct3d12
+        run_dxvk "dcomp threads (commits beside a thread that presents, rounds 1 to 60; a resize)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=threads_first
+        run_dxvk "dcomp threads 2 (the same, rounds 61 to 120)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=threads_last
         run "dcomp: TITANIA_DCOMP=0 turns DirectComposition off (E_NOTIMPL)" "DCOMP OFF OK" env TITANIA_DCOMP=0 TITANIA_STRICT=1 ../titania dcomp.exe off
         # the composed window on screen: the swapchain's red, the clipped surface's 60x80 green at 100,50
         if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "DirectComposition on screen (a composition swapchain and a clipped surface)"; then

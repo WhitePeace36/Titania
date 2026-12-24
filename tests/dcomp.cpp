@@ -19,6 +19,7 @@
 #include <d3d12.h>
 #include <d3d11_4.h>
 #include "test_hooks.h"
+#include "parts.h"
 __CRT_UUID_DECL(IDCompositionVirtualSurface, 0xae471c51, 0x5f53, 0x4a24, 0x8d, 0x3e, 0xd0, 0xc3, 0x9c, 0x30, 0xb3, 0xf0)   /* missing in mingw's dcomp.h */
 __CRT_UUID_DECL(IDCompositionEffectGroup, 0xa7929a74, 0xe6b2, 0x4bd6, 0x8b, 0x95, 0x40, 0x40, 0x11, 0x9c, 0xa3, 0x4d)
 __CRT_UUID_DECL(IDCompositionEffect, 0xec81b08f, 0xbfcb, 0x4e8d, 0xb1, 0x93, 0xa9, 0x15, 0x58, 0x79, 0x99, 0xe8)
@@ -418,6 +419,15 @@ static void test_d3d12(IDXGIFactory2 *fac, const DXGI_SWAP_CHAIN_DESC1 &sd0, IDC
     dev->Release();
 }
 static long long (WINAPI *hook_fn)(int);
+static bool hooks()   /* without the test hooks nothing composed can be seen */
+{
+    const bool on = hook_fn && hook_fn(0) >= 0;
+    CHECK(on || !test_hooks_on());
+    return on;
+}
+/* what main made for all parts */
+static HWND g_w, g_w2;
+static ID3D11Device *g_dev; static ID3D11DeviceContext *g_ctx; static IDXGIFactory2 *g_fac; static IDCompositionDesktopDevice *g_d; static DXGI_SWAP_CHAIN_DESC1 g_sd;
 
 /* ---- what is composed, read back from Titania's copy of the last composed frame (test hook) */
 static bool near_px(int x, int y, unsigned want, int tol, int line)
@@ -757,7 +767,16 @@ static void test_animation(Shown &o)
     CHECK(n1 - n0 <= (long long)(took * rate) + 4 && n1 - n0 >= 3);   /* once per refresh at most */
     pump(200);
     CHECK(frames() == n1 && hook_fn(5) == 0);   /* over: no composing, no thread */
-
+    CHECK_HR(v->SetOffsetX(0.0f), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    CHECK(a->Release() == 0);
+}
+static void test_animation_repeats(Shown &o)
+{
+    IDCompositionDesktopDevice *d = o.d; IDCompositionVisual2 *v = o.v;
+    IDCompositionAnimation *a = NULL; long long n0;
+    CHECK_HR(d->CreateAnimation(&a), S_OK);
+    if (!a) return;
     /* a constant stretch composes nothing until its end; a transform's and a clip's properties */
     IDCompositionTranslateTransform *tr = NULL; IDCompositionTransform *g = NULL; IDCompositionRectangleClip *c = NULL;
     CHECK_HR(d->CreateTranslateTransform(&tr), S_OK); CHECK_HR(d->CreateRectangleClip(&c), S_OK);
@@ -1088,8 +1107,10 @@ static void test_animation_threads(UINT flags)
     d->Release(); ctx->Release(); dev->Release();
 }
 /* the program presents every refresh beside something animated: its presents show the animation, nobody composes twice */
-static void test_animation_presents(ID3D11Device *dev, ID3D11DeviceContext *ctx, IDXGIFactory2 *fac, const DXGI_SWAP_CHAIN_DESC1 &sd)
+static void animation_presents(void)
 {
+    if (!hooks()) return;
+    ID3D11Device *dev = g_dev; ID3D11DeviceContext *ctx = g_ctx; IDXGIFactory2 *fac = g_fac; const DXGI_SWAP_CHAIN_DESC1 &sd = g_sd;
     IDCompositionDesktopDevice *d = NULL; Shown o; IDCompositionAnimation *a = NULL; IDXGISwapChain1 *sc = NULL;
     CHECK_HR(DCompositionCreateDevice2(dev, __uuidof(IDCompositionDesktopDevice), (void **)&d), S_OK);
     CHECK_HR(fac->CreateSwapChainForComposition(dev, &sd, NULL, &sc), S_OK);
@@ -1146,8 +1167,10 @@ static DWORD WINAPI inside_main(void *p)
     rtv->Release(); t->Release();
     return 0;
 }
-static void test_animation_locks(ID3D11Device *dev, ID3D11DeviceContext *ctx, IDXGIFactory2 *fac, const DXGI_SWAP_CHAIN_DESC1 &sd)
+enum { ENTER = 1, TARGETS = 2, PROTECTION = 4, HIDDEN = 8 };   /* the parts of it; from, to: the rounds of TARGETS */
+static void test_animation_locks(int part, int from = 0, int to = 0)
 {
+    ID3D11Device *dev = g_dev; ID3D11DeviceContext *ctx = g_ctx; IDXGIFactory2 *fac = g_fac; const DXGI_SWAP_CHAIN_DESC1 &sd = g_sd;
     IDCompositionDesktopDevice *d = NULL; Shown o; IDCompositionAnimation *a = NULL; IDXGISwapChain1 *sc = NULL; ID3D11Multithread *mt = NULL;
     CHECK_HR(DCompositionCreateDevice2(dev, __uuidof(IDCompositionDesktopDevice), (void **)&d), S_OK);
     CHECK_HR(fac->CreateSwapChainForComposition(dev, &sd, NULL, &sc), S_OK);
@@ -1155,7 +1178,7 @@ static void test_animation_locks(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID
     if (!d || !sc || !mt || !o.open(dev, ctx, d)) { fails++; return; }
     CHECK_HR(sc->Present(0, 0), S_OK);
     CHECK_HR(o.root->SetContent(sc), S_OK);
-    {   /* no animation: one thread composes (quads: at half a pixel), scrolls, presents and makes surfaces, the other one calls in with the context entered */
+    if (part == ENTER) {   /* no animation: one thread composes (quads: at half a pixel), scrolls, presents and makes surfaces, the other one calls in with the context entered */
         Watch w("dcomp calls inside Enter/Leave beside a thread that presents");
         Inside in = { dev, ctx, mt, d, 0, 0, 0 };
         HANDLE th = CreateThread(NULL, 0, inside_main, &in, 0, NULL);
@@ -1174,10 +1197,12 @@ static void test_animation_locks(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID
         CHECK(in.bad == 0);
     }
     CHECK_HR(d->CreateAnimation(&a), S_OK);
-    CHECK_HR(a->AddCubic(0, 0, 100, 0, 0), S_OK); CHECK_HR(a->AddRepeat(2.0, 2.0), S_OK);
-    CHECK_HR(o.v->SetOffsetX(a), S_OK);
-    CHECK_HR(d->Commit(), S_OK);
-    {   /* Present inside Enter beside the animator's presents: it waited 0.5 s for one that waited for the context */
+    if (part != HIDDEN) {
+        CHECK_HR(a->AddCubic(0, 0, 100, 0, 0), S_OK); CHECK_HR(a->AddRepeat(2.0, 2.0), S_OK);
+        CHECK_HR(o.v->SetOffsetX(a), S_OK);
+        CHECK_HR(d->Commit(), S_OK);
+    }
+    if (part == ENTER) {   /* Present inside Enter beside the animator's presents: it waited 0.5 s for one that waited for the context */
         Watch w("Present inside Enter/Leave beside an animation");
         int slow = 0; double worst = 0;
         for (int i = 0; i < 80; i++) {
@@ -1194,7 +1219,7 @@ static void test_animation_locks(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID
         printf("Present inside Enter/Leave: %.1f ms at worst\n", worst * 1000);
         CHECK(slow <= 1);   /* (a busy machine) */
     }
-    {   /* Presents inside Enter while a Commit of another thread waits for that context: the fairness wait for it (2 ms) runs out
+    if (part == ENTER) {   /* Presents inside Enter while a Commit of another thread waits for that context: the fairness wait for it (2 ms) runs out
          * once, not at every Present */
         Watch w("Presents inside Enter beside a Commit that waits for the context");
         struct Late { IDCompositionDesktopDevice *d; IDCompositionVisual2 *root; static DWORD WINAPI main(void *p) { Late *l = (Late *)p; l->root->SetOffsetY(1.0f); return (DWORD)l->d->Commit(); } } late = { d, o.root };
@@ -1213,9 +1238,9 @@ static void test_animation_locks(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID
         CHECK(waits <= 1);   /* (20 when it waited at every Present) */
         CHECK_HR(o.root->SetOffsetY(0.0f), S_OK); CHECK_HR(d->Commit(), S_OK);
     }
-    {   /* the target goes while the animator is at it: the window and the root are free at once */
+    if (part == TARGETS) {   /* the target goes while the animator is at it: the window and the root are free at once */
         Watch w("targets released during an animation");
-        for (int i = 0; i < 100; i++) {
+        for (int i = from; i < to; i++) {
             CHECK(o.t->Release() == 0);
             o.t = NULL;
             HRESULT hr = d->CreateTargetForHwnd(o.w, TRUE, &o.t);
@@ -1226,7 +1251,7 @@ static void test_animation_locks(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID
         }
         CHECK(more_frames(3));
     }
-    {   /* the protection goes off and on again, also while the animator has the context: it lets go of it all the same */
+    if (part == PROTECTION) {   /* the protection goes off and on again, also while the animator has the context: it lets go of it all the same */
         Watch w("a device whose protection was switched during an animation");
         for (int i = 0; i < 150; i++) {
             mt->SetMultithreadProtected(FALSE);
@@ -1241,7 +1266,7 @@ static void test_animation_locks(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID
         CHECK_HR(d->Commit(), S_OK);
         CHECK(more_frames(3));   /* on again: so is the animator */
     }
-    {   /* a begin time to come: the thread sleeps until then */
+    if (part == PROTECTION) {   /* a begin time to come: the thread sleeps until then */
         CHECK_HR(a->Reset(), S_OK); CHECK_HR(a->SetAbsoluteBeginTime(qpc(1.0)), S_OK); CHECK_HR(a->AddCubic(0, 50, 0, 0, 0), S_OK); CHECK_HR(a->End(0.1, 77), S_OK);
         CHECK_HR(o.root->SetContent(NULL), S_OK); CHECK_HR(o.v->SetOffsetX(a), S_OK);
         CHECK_HR(d->Commit(), S_OK);
@@ -1265,7 +1290,8 @@ static void test_animation_locks(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID
         { "hidden, SetWindowPos", [](HWND h) { SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_HIDEWINDOW); },
           [](HWND h) { SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW); } },
     };
-    for (int k = 0; k < 4; k++) {
+    if (part == HIDDEN) { CHECK_HR(o.root->SetContent(NULL), S_OK); CHECK_HR(d->Commit(), S_OK); }
+    for (int k = 0; k < (part == HIDDEN ? 4 : 0); k++) {
         const Way &way = ways[k];
         CHECK_HR(a->Reset(), S_OK); CHECK_HR(a->AddCubic(0, 0, 100, 0, 0), S_OK); CHECK_HR(a->End(0.5, 120 + k), S_OK);
         way.away(o.w);
@@ -1291,23 +1317,30 @@ static void test_animation_locks(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID
     CHECK(d->Release() == 0);
 }
 /* objects set on visuals (needs the test hook: the composed pixels) */
-static void test_objects(ID3D11Device *dev, ID3D11DeviceContext *ctx)
+static void test_objects(void (*test)(Shown &o, IDCompositionDesktopDevice *other))
 {
+    if (!hooks()) return;
     IDCompositionDesktopDevice *d = NULL, *other = NULL; Shown o;   /* a device of its own: no other window is composed */
-    CHECK_HR(DCompositionCreateDevice2(dev, __uuidof(IDCompositionDesktopDevice), (void **)&d), S_OK);
-    CHECK_HR(DCompositionCreateDevice2(dev, __uuidof(IDCompositionDesktopDevice), (void **)&other), S_OK);
-    if (!d || !other || !o.open(dev, ctx, d)) return;
-    test_transforms(o, other);
-    test_clips(o);
-    test_animation_api(o, other);
-    test_animation(o);
-    test_effects(o, other);
-    test_surfaces(o);
+    CHECK_HR(DCompositionCreateDevice2(g_dev, __uuidof(IDCompositionDesktopDevice), (void **)&d), S_OK);
+    CHECK_HR(DCompositionCreateDevice2(g_dev, __uuidof(IDCompositionDesktopDevice), (void **)&other), S_OK);
+    if (!d || !other || !o.open(g_dev, g_ctx, d)) return;
+    test(o, other);
     o.close();
     CHECK(other->Release() == 0); CHECK(d->Release() == 0);   /* every object let go of its device */
-    test_animation_threads(0);
-    test_animation_threads(D3D11_CREATE_DEVICE_SINGLETHREADED);
 }
+static void objects_still(void)
+{
+    test_objects([](Shown &o, IDCompositionDesktopDevice *other) { test_transforms(o, other); test_clips(o); test_animation_api(o, other); test_effects(o, other); test_surfaces(o); });
+}
+static void animation_values(void) { test_objects([](Shown &o, IDCompositionDesktopDevice *) { test_animation(o); }); }
+static void animation_repeats(void) { test_objects([](Shown &o, IDCompositionDesktopDevice *) { test_animation_repeats(o); }); }
+static void animation_threads(void) { if (hooks()) { test_animation_threads(0); test_animation_threads(D3D11_CREATE_DEVICE_SINGLETHREADED); } }
+static void locks_enter(void) { if (hooks()) test_animation_locks(ENTER); }
+static void locks_targets_a(void) { if (hooks()) test_animation_locks(TARGETS, 0, 50); }
+static void locks_targets_b(void) { if (hooks()) test_animation_locks(TARGETS, 50, 100); }
+static void locks_protection(void) { if (hooks()) test_animation_locks(PROTECTION); }
+static void locks_hidden(void) { if (hooks()) test_animation_locks(HIDDEN); }
+static void direct3d12(void) { test_d3d12(g_fac, g_sd, g_d); }
 /* review 107 R-L8: Present's flags as DXGI checks them */
 static void test_present_flags(IDXGISwapChain1 *sc)
 {
@@ -1331,7 +1364,7 @@ static DWORD WINAPI presenter(void *p)
     }
     return 0;
 }
-static void test_threads(IDCompositionDesktopDevice *d, IDXGISwapChain1 *sc, IDCompositionVisual2 *kid, HWND w)
+static void test_threads(IDCompositionDesktopDevice *d, IDXGISwapChain1 *sc, IDCompositionVisual2 *kid, HWND w, int from)   /* 60 of 120 rounds */
 {
     long long w0 = hook_fn(1);
     ThreadArgs a = { sc, 0, 0, 0 };
@@ -1340,7 +1373,7 @@ static void test_threads(IDCompositionDesktopDevice *d, IDXGISwapChain1 *sc, IDC
     RECT wr; GetWindowRect(w, &wr);
     int commits = 0, still = 0, slow = 0;
     DWORD t0 = GetTickCount();
-    for (int i = 0; i < 120 && th; i++) {
+    for (int i = from; i < from + 60 && th; i++) {
         CHECK_HR(kid->SetOffsetX((float)(100 + (i & 7))), S_OK);
         DWORD c0 = GetTickCount();
         CHECK_HR(d->Commit(), S_OK);
@@ -1352,7 +1385,7 @@ static void test_threads(IDCompositionDesktopDevice *d, IDXGISwapChain1 *sc, IDC
         if (hr == DXGI_ERROR_WAS_STILL_DRAWING) still++;
         MSG msg; while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
     }
-    printf("120 commits beside a presenting thread: %lu ms\n", (unsigned long)(GetTickCount() - t0));
+    printf("60 commits beside a presenting thread: %lu ms\n", (unsigned long)(GetTickCount() - t0));
     a.stop = 1;
     if (th) { CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0); CloseHandle(th); }
     long long w1 = hook_fn(1);
@@ -1360,7 +1393,7 @@ static void test_threads(IDCompositionDesktopDevice *d, IDXGISwapChain1 *sc, IDC
     printf("threads: %d presents, %d commits, %d WAS_STILL_DRAWING, %lld waits, %lld overlapping presents\n", a.presents, commits, still, waits, overlaps);
     CHECK(overlaps == 0);          /* the bug: both threads in the window chain's Present at once */
     CHECK(waits > 0 || still > 0);  /* they did meet */
-    CHECK(slow <= 3);              /* a Commit gets its turn (some: a busy machine), it does not wait until the other thread pauses */
+    CHECK(slow <= (from ? 1 : 2));              /* a Commit gets its turn (some, 3 of all 120: a busy machine), it does not wait until the other thread pauses */
     CHECK(a.presents > 0);
     /* review 107 R-L6: a resize with an unchanged tree is composed at the next Commit */
     SetWindowPos(w, NULL, 0, 0, wr.right - wr.left, wr.bottom - wr.top, SWP_NOMOVE | SWP_NOZORDER);
@@ -1375,66 +1408,26 @@ static void test_threads(IDCompositionDesktopDevice *d, IDXGISwapChain1 *sc, IDC
     CHECK_HR(d->Commit(), S_OK);
 }
 
-int main(int argc, char **argv)
+/* the tree in the window. from < 0: composed at every present, paced; else the rounds from `from` on beside a thread that presents */
+static void shown(int from)
 {
-    setvbuf(stdout, NULL, _IONBF, 0);
-    if (argc > 1 && !strcmp(argv[1], "off")) {   /* TITANIA_DCOMP=0 (review 107 H2: the switch left DComp on) */
-        IDCompositionDevice *d = (IDCompositionDevice *)1;
-        CHECK_HR(DCompositionCreateDevice(NULL, __uuidof(IDCompositionDevice), (void **)&d), E_NOTIMPL);
-        CHECK(d == NULL);
-        CHECK_HR(DCompositionCreateDevice3(NULL, __uuidof(IDCompositionDesktopDevice), (void **)&d), E_NOTIMPL);
-        if (fails) { printf("%d failures\n", fails); return 1; }
-        printf("DCOMP OFF OK\n");
-        return 0;
-    }
-    WNDCLASSW wc = {}; wc.lpfnWndProc = proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"dcomptest";
-    RegisterClassW(&wc);
-    RECT rr = { 0, 0, 400, 300 }; AdjustWindowRect(&rr, WS_OVERLAPPEDWINDOW, FALSE);
-    HWND w = CreateWindowW(L"dcomptest", L"DirectComposition", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 20, 20, rr.right - rr.left, rr.bottom - rr.top, NULL, NULL, wc.hInstance, NULL);
-    HWND w2 = CreateWindowW(L"dcomptest", L"other", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL);
-    CHECK(w && w2);
-    pump(200);
-    test_api(w, w2);
-
-    /* with a D3D11 device (DXVK) */
-    ID3D11Device *dev = NULL; ID3D11DeviceContext *ctx = NULL;
-    HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, &dev, NULL, &ctx);
-    if (FAILED(hr)) { printf("DCOMP SKIP: no D3D11 device (%#lx): set TITANIA_DLL_PATH to DXVK\n", hr); return fails ? 1 : 0; }
-    {   /* the presenter thread of test_threads and the main thread share the immediate context */
-        ID3D11Multithread *mt = NULL;
-        if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11Multithread), (void **)&mt)) && mt) { mt->SetMultithreadProtected(TRUE); mt->Release(); }
-    }
-    IDXGIDevice *xd = NULL; IDXGIAdapter *ad = NULL; IDXGIFactory2 *fac = NULL;
-    dev->QueryInterface(__uuidof(IDXGIDevice), (void **)&xd);
-    if (xd) xd->GetAdapter(&ad);
-    if (ad) ad->GetParent(__uuidof(IDXGIFactory2), (void **)&fac);
-    CHECK(xd && ad && fac);
-    if (!fac) return 1;
-    IDCompositionDesktopDevice *d = NULL;
-    CHECK_HR(DCompositionCreateDevice2(dev, __uuidof(IDCompositionDesktopDevice), (void **)&d), S_OK);
-    IDCompositionDevice *d1 = NULL;
-    CHECK_HR(DCompositionCreateDevice3((IUnknown *)ctx, __uuidof(IDCompositionDevice), (void **)&d1), E_INVALIDARG);   /* not a rendering device */
-    CHECK(d1 == NULL);
-    if (!d) return 1;
-    /* the composition swapchain: Titania's (DXVK has none), presenting to no window */
-    DXGI_SWAP_CHAIN_DESC1 sd = {};
-    sd.Width = 400; sd.Height = 300; sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.BufferCount = 2; sd.Scaling = DXGI_SCALING_STRETCH; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; sd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    HWND w = g_w, w2 = g_w2; ID3D11Device *dev = g_dev; ID3D11DeviceContext *ctx = g_ctx; IDXGIFactory2 *fac = g_fac; IDCompositionDesktopDevice *d = g_d;
+    const DXGI_SWAP_CHAIN_DESC1 &sd = g_sd;
     IDXGISwapChain1 *sc = NULL;
-    test_swapchain_api(dev, fac, sd);
+    if (from < 0) test_swapchain_api(dev, fac, sd);
     CHECK_HR(fac->CreateSwapChainForComposition(dev, &sd, NULL, &sc), S_OK);
-    if (!sc) { printf("%d failures\n", fails + 1); return 1; }
+    if (!sc) { fails++; return; }
     IDCompositionTarget *t = NULL; IDCompositionVisual2 *root = NULL, *kid = NULL;
     CHECK_HR(d->CreateTargetForHwnd(w, TRUE, &t), S_OK);
     CHECK_HR(d->CreateVisual(&root), S_OK); CHECK_HR(d->CreateVisual(&kid), S_OK);
-    if (!t || !root || !kid) return 1;
+    if (!t || !root || !kid) { fails++; return; }
     /* a surface: drawn between BeginDraw and EndDraw */
     IDCompositionSurface *s = NULL;
     CHECK_HR(d->CreateSurface(0, 80, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &s), E_INVALIDARG);
     CHECK_HR(d->CreateSurface(120, 80, DXGI_FORMAT_R8G8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &s), E_INVALIDARG);
     CHECK_HR(d->CreateSurface(120, 80, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_STRAIGHT, &s), E_INVALIDARG);
     CHECK_HR(d->CreateSurface(120, 80, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &s), S_OK);
-    if (!s) return 1;
+    if (!s) { fails++; return; }
     IDCompositionVirtualSurface *vs = (IDCompositionVirtualSurface *)1;
     CHECK_HR(s->QueryInterface(__uuidof(IDCompositionVirtualSurface), (void **)&vs), E_NOINTERFACE);   /* not a virtual one */
     ID3D11Texture2D *tex = NULL; POINT off = { -1, -1 };
@@ -1496,7 +1489,7 @@ int main(int argc, char **argv)
     IDCompositionSurface *one = NULL; IDCompositionVisual2 *solid = NULL;
     CHECK_HR(d->CreateSurface(1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &one), S_OK);
     CHECK_HR(d->CreateVisual(&solid), S_OK);
-    if (!one || !solid) return 1;
+    if (!one || !solid) { fails++; return; }
     CHECK_HR(one->BeginDraw(NULL, __uuidof(ID3D11Texture2D), (void **)&tex, &off), S_OK);
     if (tex) { clear(dev, ctx, tex, 0, 0, 1); tex->Release(); }
     CHECK_HR(one->EndDraw(), S_OK);
@@ -1509,18 +1502,22 @@ int main(int argc, char **argv)
     IDCompositionSurface *rgba = NULL; IDCompositionVisual2 *rv = NULL;
     CHECK_HR(d->CreateSurface(10, 10, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_ALPHA_MODE_IGNORE, &rgba), S_OK);
     CHECK_HR(d->CreateVisual(&rv), S_OK);
-    if (!rgba || !rv) return 1;
+    if (!rgba || !rv) { fails++; return; }
     CHECK_HR(rgba->BeginDraw(NULL, __uuidof(ID3D11Texture2D), (void **)&tex, &off), S_OK);
     if (tex) { clear(dev, ctx, tex, 1, 1, 0); tex->Release(); }
     CHECK_HR(rgba->EndDraw(), S_OK);
     CHECK_HR(rv->SetContent(rgba), S_OK);
     CHECK_HR(root->AddVisual(rv, FALSE, NULL), S_OK);
     CHECK_HR(t->SetRoot(root), S_OK);
-    hook_fn = (long long (WINAPI *)(int))GetProcAddress(GetModuleHandleW(L"dcomp.dll"), "TitaniaDcompTest");
     auto hook = [] { return hook_fn ? hook_fn(0) : -1; };
     long long before = hook();
     CHECK(before >= 0 || !test_hooks_on());
     CHECK_HR(d->Commit(), S_OK);
+    if (from >= 0) {
+        test_threads(d, sc, kid, w, from);
+        goto out;
+    }
+    {
     ID3D11Texture2D *bb = NULL;
     CHECK_HR(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&bb), S_OK);
     LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
@@ -1528,7 +1525,7 @@ int main(int argc, char **argv)
     for (; frames < 60 && bb; frames++) {
         clear(dev, ctx, bb, 1, 0, 0);
         DXGI_PRESENT_PARAMETERS pp = {};
-        hr = sc->Present1(1, 0, &pp);
+        HRESULT hr = sc->Present1(1, 0, &pp);
         if (FAILED(hr)) { printf("Present1 %#lx\n", hr); fails++; break; }
         MSG msg; while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
     }
@@ -1559,16 +1556,72 @@ int main(int argc, char **argv)
     if (bb) bb->Release();
     bb = NULL;
     test_present_flags(sc);
-    if (hook() >= 0) test_threads(d, sc, kid, w);
-    if (hook() >= 0) { test_objects(dev, ctx); test_animation_presents(dev, ctx, fac, sd); test_animation_locks(dev, ctx, fac, sd); }
-    test_d3d12(fac, sd, d);
+    }
+out:
     /* the swapchain is no visual's content any more: it presents as before (nothing shown) */
     CHECK_HR(root->SetContent(NULL), S_OK);
     CHECK_HR(sc->Present(0, 0), S_OK);
     /* objects released in any order */
     CHECK_HR(root->SetContent(sc), S_OK);
     t->Release(); root->Release(); kid->Release(); s->Release(); solid->Release(); one->Release(); rv->Release(); rgba->Release();
-    sc->Release(); d->Release();
+    sc->Release();
+}
+static void threads_first(void) { if (hooks()) shown(0); }
+static void threads_last(void) { if (hooks()) shown(60); }
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1 && !strcmp(argv[1], "off")) {   /* TITANIA_DCOMP=0 (review 107 H2: the switch left DComp on) */
+        IDCompositionDevice *d = (IDCompositionDevice *)1;
+        CHECK_HR(DCompositionCreateDevice(NULL, __uuidof(IDCompositionDevice), (void **)&d), E_NOTIMPL);
+        CHECK(d == NULL);
+        CHECK_HR(DCompositionCreateDevice3(NULL, __uuidof(IDCompositionDesktopDevice), (void **)&d), E_NOTIMPL);
+        if (fails) { printf("%d failures\n", fails); return 1; }
+        printf("DCOMP OFF OK\n");
+        return 0;
+    }
+    WNDCLASSW wc = {}; wc.lpfnWndProc = proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"dcomptest";
+    RegisterClassW(&wc);
+    RECT rr = { 0, 0, 400, 300 }; AdjustWindowRect(&rr, WS_OVERLAPPEDWINDOW, FALSE);
+    HWND w = CreateWindowW(L"dcomptest", L"DirectComposition", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 20, 20, rr.right - rr.left, rr.bottom - rr.top, NULL, NULL, wc.hInstance, NULL);
+    HWND w2 = CreateWindowW(L"dcomptest", L"other", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL);
+    CHECK(w && w2);
+    pump(200);
+    test_api(w, w2);
+
+    /* with a D3D11 device (DXVK) */
+    ID3D11Device *dev = NULL; ID3D11DeviceContext *ctx = NULL;
+    HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, &dev, NULL, &ctx);
+    if (FAILED(hr)) { printf("DCOMP SKIP: no D3D11 device (%#lx): set TITANIA_DLL_PATH to DXVK\n", hr); return fails ? 1 : 0; }
+    {   /* the presenter thread of test_threads and the main thread share the immediate context */
+        ID3D11Multithread *mt = NULL;
+        if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11Multithread), (void **)&mt)) && mt) { mt->SetMultithreadProtected(TRUE); mt->Release(); }
+    }
+    IDXGIDevice *xd = NULL; IDXGIAdapter *ad = NULL; IDXGIFactory2 *fac = NULL;
+    dev->QueryInterface(__uuidof(IDXGIDevice), (void **)&xd);
+    if (xd) xd->GetAdapter(&ad);
+    if (ad) ad->GetParent(__uuidof(IDXGIFactory2), (void **)&fac);
+    CHECK(xd && ad && fac);
+    if (!fac) return 1;
+    IDCompositionDesktopDevice *d = NULL;
+    CHECK_HR(DCompositionCreateDevice2(dev, __uuidof(IDCompositionDesktopDevice), (void **)&d), S_OK);
+    IDCompositionDevice *d1 = NULL;
+    CHECK_HR(DCompositionCreateDevice3((IUnknown *)ctx, __uuidof(IDCompositionDevice), (void **)&d1), E_INVALIDARG);   /* not a rendering device */
+    CHECK(d1 == NULL);
+    if (!d) return 1;
+    /* the composition swapchain: Titania's (DXVK has none), presenting to no window */
+    DXGI_SWAP_CHAIN_DESC1 &sd = g_sd;
+    sd.Width = 400; sd.Height = 300; sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount = 2; sd.Scaling = DXGI_SCALING_STRETCH; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; sd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    hook_fn = (long long (WINAPI *)(int))GetProcAddress(GetModuleHandleW(L"dcomp.dll"), "TitaniaDcompTest");
+    g_w = w; g_w2 = w2; g_dev = dev; g_ctx = ctx; g_fac = fac; g_d = d;
+    static const struct part list[] = { PART(objects_still), PART(animation_values), PART(animation_repeats), PART(animation_threads), PART(animation_presents), PART(locks_enter),
+        PART(locks_targets_a), PART(locks_targets_b), PART(locks_protection), PART(locks_hidden), PART(direct3d12), PART(threads_first), PART(threads_last) };
+    if (!parts(list, getenv("DCOMP_HOLD") ? 0 : sizeof list / sizeof list[0], &fails)) goto out;   /* (DCOMP_HOLD, a picture is taken: only that window) */
+    shown(-1);
+out:
+    d->Release();
     fac->Release(); ad->Release(); xd->Release(); ctx->Release(); dev->Release();
     DestroyWindow(w); DestroyWindow(w2);
     if (fails) { printf("%d failures\n", fails); return 1; }
