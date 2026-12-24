@@ -16,7 +16,8 @@ static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); } } while (0)
 enum { X64 = sizeof(void *) == 8, CACHE_GOES_MAX = 8000,
     GROWS_48 = X64 ? 151 : 174, GROWS_2000 = X64 ? 263 : 305, MALLOC_100 = X64 ? 146 : 189, FREE_NULL = X64 ? 36 : 61,
-    NOSER_FREE = X64 ? 150 : 165, NOSER_PAIR = X64 ? 278 : 305 };
+    NOSER_FREE = X64 ? 150 : 168,   /* i386: main had 165; the pair counts (299, main 305), the free alone is 3 dearer since the fast path has no frame (HPS-4) */
+    NOSER_PAIR = X64 ? 278 : 305 };
 
 static __attribute__((noinline)) void step(void) { __asm__ volatile("int3; jmp 1f; .ascii \"STEP\"; 1:" ::: "memory"); }
 static __attribute__((noinline)) int done(void)
