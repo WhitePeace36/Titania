@@ -6,10 +6,11 @@
 #include "user32_rawpads.h"
 
 extern "C" {
+void tt_shm_ensure_init(void);
 void tt_shm_watch_set(int kind, bool on);
 bool tt_shm_watch_has_other(int kind);
 unsigned tt_evdev_to_dik(uint32_t evdev, uint8_t scan, bool ext);
-void tt_xproc_broadcast_raw_kbd(uint8_t scan, bool ext, uint8_t vk, bool down, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash);
+void tt_emit_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down, HWND w);
 bool tt_xproc_ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down, bool sys, bool alt, bool injected, uint64_t extra);
 bool tt_xproc_ll_mouse_eaten(UINT msg, LONG x, LONG y, DWORD mouse_data, bool injected, uint64_t extra);
 bool tt_xproc_send_input_key(pid_t pid, HWND hwnd, WORD vk, WORD scan, DWORD flags, DWORD time_ms, uint64_t extra);
@@ -134,6 +135,7 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
     for (const RAWINPUTDEVICE &e : in)
         pads |= e.usUsagePage == 1 && !(e.dwFlags & RIDEV_REMOVE) && (e.usUsage == 0 || raw_is_pad_usage(e.usUsage));
     if (pads) raw_pads_look();
+    tt_shm_ensure_init();
     pthread_mutex_lock(&raw_lock);
     bool was_mouse_nolegacy = raw_nolegacy(raw_mouse_rt);
     for (const RAWINPUTDEVICE &e : in) {
@@ -144,12 +146,12 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
     raw_route mouse = raw_effective_route(2), kbd = raw_effective_route(6);
     __atomic_store_n(&raw_mouse_rt, raw_route_word(mouse), __ATOMIC_RELEASE);
     __atomic_store_n(&raw_kbd_rt, raw_route_word(kbd), __ATOMIC_RELEASE);
+    sync_raw_watch(mouse, kbd);
     pads_changed = raw_pad_routes_locked();
     raw_sync_targeted_locked();
     drop_coalesced_mm = !was_mouse_nolegacy && mouse.on && (mouse.flags & 0x30) == RIDEV_NOLEGACY;
     mm_target = mouse.target;
     pthread_mutex_unlock(&raw_lock);
-    sync_raw_watch(mouse, kbd);
     if (drop_coalesced_mm) {
         /* Win11: enabling RIDEV_NOLEGACY for mouse discards pending coalescible WM_MOUSEMOVE. */
         tt_window *tw = mm_target ? tt_window_get(mm_target) : nullptr;
@@ -179,18 +181,20 @@ extern "C" void tt_user_dinput_raw_input(USHORT usage, DWORD flags, HWND target)
 {
     RAWINPUTDEVICE e = { 1, usage, flags, target };
     if (raw_check(e)) return;
+    tt_shm_ensure_init();
     pthread_mutex_lock(&raw_lock);
     raw_apply_entry(raw_regs, e);
     raw_route mouse = raw_effective_route(2), kbd = raw_effective_route(6);
     __atomic_store_n(&raw_mouse_rt, raw_route_word(mouse), __ATOMIC_RELEASE);
     __atomic_store_n(&raw_kbd_rt, raw_route_word(kbd), __ATOMIC_RELEASE);
+    sync_raw_watch(mouse, kbd);
     raw_sync_targeted_locked();
     pthread_mutex_unlock(&raw_lock);
-    sync_raw_watch(mouse, kbd);
 }
 void tt_user32::rawinput_window_destroyed(HWND h)
 {
     if (!h || !__atomic_load_n(&raw_targeted_live, __ATOMIC_ACQUIRE)) return;
+    tt_shm_ensure_init();
     pthread_mutex_lock(&raw_lock);
     bool erased = false, pads_changed = false;
     for (size_t i = 0; i < raw_regs.size(); ) {
@@ -201,16 +205,15 @@ void tt_user32::rawinput_window_destroyed(HWND h)
         if (app_raw_regs[i].hwndTarget == h) { app_raw_regs.erase(app_raw_regs.begin() + (ptrdiff_t)i); erased = true; }
         else i++;
     }
-    raw_route mouse = {}, kbd = {};
     if (erased) {
-        mouse = raw_effective_route(2); kbd = raw_effective_route(6);
+        raw_route mouse = raw_effective_route(2), kbd = raw_effective_route(6);
         __atomic_store_n(&raw_mouse_rt, raw_route_word(mouse), __ATOMIC_RELEASE);
         __atomic_store_n(&raw_kbd_rt, raw_route_word(kbd), __ATOMIC_RELEASE);
+        sync_raw_watch(mouse, kbd);
         pads_changed = raw_pad_routes_locked();
         raw_sync_targeted_locked();
     }
     pthread_mutex_unlock(&raw_lock);
-    if (erased) sync_raw_watch(mouse, kbd);
     if (pads_changed) raw_pads_changed();
 }
 static WINAPI UINT tt_GetRegisteredRawInputDevices(RAWINPUTDEVICE *d, UINT *n, UINT sz)
@@ -919,9 +922,7 @@ static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
      * RIDEV_NOLEGACY keyboard (bug: they queued WM_KEYDOWN/UP directly, past both) */
     if ((k.dwFlags & 0x4 /* KEYEVENTF_UNICODE */) && (k.wVk == 0 || k.wVk == 0xE7 /* VK_PACKET */)) {
         WCHAR ch = (k.wVk == 0xE7) ? (WCHAR)(BYTE)k.wScan : (WCHAR)k.wScan;
-        if (raw_on(raw_kbd_rt)) post_raw_key(0, false, 0xE7 /* VK_PACKET */, down);
-        if (tt_shm_watch_has_other(1))
-            tt_xproc_broadcast_raw_kbd(0, false, 0xE7, down, in_send_input, (ULONG)injected_extra, raw_foreground_active() && raw_on(raw_kbd_rt), raw_desk_hash(w));
+        tt_emit_raw_key(0, false, 0xE7 /* VK_PACKET */, down, w ? w->hwnd : NULL);
         bool ctrl_now = (__atomic_load_n(&key_state[0x11], __ATOMIC_RELAXED) & 0x80) != 0;
         bool alt_now = (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0;
         bool sys = alt_now && !ctrl_now;
@@ -946,9 +947,7 @@ static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
             uint8_t vk = tt_kbd_vk(hkl, (uint32_t)evdev);
             if (vk == 0xA1 && !ext) {
                 /* KEYEVENTF_SCANCODE for 0x36 without EXTENDEDKEY: hook sees VK_RSHIFT, state sets VK_LSHIFT */
-                if (raw_on(raw_kbd_rt)) post_raw_key(sc, false, 0x10, down);
-                if (tt_shm_watch_has_other(1))
-                    tt_xproc_broadcast_raw_kbd(sc, false, 0x10, down, in_send_input, (ULONG)injected_extra, raw_foreground_active() && raw_on(raw_kbd_rt), raw_desk_hash(w));
+                tt_emit_raw_key(sc, false, 0x10, down, w ? w->hwnd : NULL);
                 if (any_ll_key_eaten(0xA1, sc, false, down, false, false)) return;
                 bool was = (__atomic_load_n(&key_state[0x10], __ATOMIC_RELAXED) & 0x80) != 0;
                 set_key_state(0xA0, down);
@@ -964,9 +963,7 @@ static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
             key_input(w, (uint32_t)evdev, down, 0, down && was, 0);
             return;
         }
-        if (k.wVk && k.wVk < 256 && raw_on(raw_kbd_rt)) post_raw_key((uint8_t)k.wScan, ext, (uint8_t)k.wVk, down);
-        if (k.wVk && k.wVk < 256 && tt_shm_watch_has_other(1))
-            tt_xproc_broadcast_raw_kbd((uint8_t)k.wScan, ext, (uint8_t)k.wVk, down, in_send_input, (ULONG)injected_extra, raw_foreground_active() && raw_on(raw_kbd_rt), raw_desk_hash(w));
+        if (k.wVk && k.wVk < 256) tt_emit_raw_key((uint8_t)k.wScan, ext, (uint8_t)k.wVk, down, w ? w->hwnd : NULL);
         if (k.wVk && k.wVk < 256 &&
             any_ll_key_eaten((uint8_t)k.wVk, k.wScan, ext, down, false, (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0)) return;
         if (k.wVk && k.wVk < 256) set_key_state((uint8_t)k.wVk, down);
@@ -1013,9 +1010,7 @@ static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
         bool was_ev = (__atomic_load_n(&key_state[state_vk], __ATOMIC_RELAXED) & 0x80) != 0;
         if (!down || !was_ev) tt_dinput_keyboard_ex(raw_dik, vk_dik, down);
     }
-    if (raw_on(raw_kbd_rt)) post_raw_key(scan, msg_ext, msg_vk, down);
-    if (tt_shm_watch_has_other(1))
-        tt_xproc_broadcast_raw_kbd(scan, msg_ext, msg_vk, down, in_send_input, (ULONG)injected_extra, raw_foreground_active() && raw_on(raw_kbd_rt), raw_desk_hash(w));
+    tt_emit_raw_key(scan, msg_ext, msg_vk, down, w ? w->hwnd : NULL);
 
     bool ctrl_now = (__atomic_load_n(&key_state[0x11], __ATOMIC_RELAXED) & 0x80) != 0;
     bool alt_now = (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0;
@@ -1105,14 +1100,26 @@ static void inject_mouse(const MOUSEINPUT_ &m)
         tt_shm_cursor_sync(&cur);
         POINT dst = compute_mouse_dest(m, cur);
         HWND local_under = tt_thread_has_teb() ? window_from_point(dst) : window_from_point_geom(dst);
+        tt_window *local_root = local_under ? (tt_thread_has_teb() ? tt_window_get(tt_GetAncestor(local_under, 2 /* GA_ROOT */)) : local_root_window(local_under)) : nullptr;
+        bool local_topmost = local_root && (local_root->exstyle & 0x8u /* WS_EX_TOPMOST */) != 0;
         HWND rfg = NULL; pid_t rpid = 0;
-        if (xproc_other_fg_active(&rfg, &rpid) && rpid > 0) {
-            bool require_hit = (local_under != NULL);
-            if (tt_xproc_send_input_mouse(rpid, rfg, m.dx, m.dy, m.mouseData, f, m.time, (uint64_t)m.dwExtraInfo, dst.x, dst.y, require_hit))
+        bool other_fg = xproc_other_fg_active(&rfg, &rpid) && rpid > 0;
+        if (other_fg) {
+            bool rfg_can_beat_local = true;
+            if (local_topmost) {
+                tt_xwin_info xi = {};
+                rfg_can_beat_local = tt_xwin_query(rfg, &xi) && xi.visible && (xi.exstyle & 0x8u) != 0;
+            }
+            bool req_hit = (local_under != NULL) || has_btn_or_wheel;
+            if (rfg_can_beat_local &&
+                tt_xproc_send_input_mouse(rpid, rfg, m.dx, m.dy, m.mouseData, f, m.time, (uint64_t)m.dwExtraInfo, dst.x, dst.y, req_hit))
                 return;
         }
         if (has_btn_or_wheel && !local_under) {
             if (tt_xproc_send_input_mouse_any(rpid, m.dx, m.dy, m.mouseData, f, m.time, (uint64_t)m.dwExtraInfo, dst.x, dst.y))
+                return;
+            if (other_fg &&
+                tt_xproc_send_input_mouse(rpid, rfg, m.dx, m.dy, m.mouseData, f, m.time, (uint64_t)m.dwExtraInfo, dst.x, dst.y, false))
                 return;
         }
     }

@@ -111,6 +111,7 @@ static void sync_released(tt_window *w, tt_window *also, bool buttons)
         TT_TRACE("user32: sync key release dropped (queue full)\n");
 }
 extern "C" {
+void tt_shm_ensure_init(void);
 void tt_shm_fg_publish(uint32_t pid, uint32_t hwnd);
 void tt_shm_fg_clear_if(uint64_t expected);
 void tt_shm_key_publish(uint8_t vk, bool down, bool is_press);
@@ -1223,6 +1224,10 @@ void tt_user_on_focus_gone(tt_window *w)
     early_keys_lost();
     __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);
     __atomic_store_n(&wl_focus_seen, true, __ATOMIC_RELEASE);
+    uint32_t me = tt_self_pid();
+    if (w) tt_shm_fg_clear_if(((uint64_t)me << 32) | (uint32_t)(uintptr_t)w->hwnd);
+    if (HWND a = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE); a && (!w || a != w->hwnd))
+        tt_shm_fg_clear_if(((uint64_t)me << 32) | (uint32_t)(uintptr_t)a);
     auto run = [](const ll_event &e) {
         tt_window *a = tt_window_get(__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE));
         if (a && a != e.w) focus_event(a, false);
@@ -1475,22 +1480,29 @@ void tt_user32::post_raw_hid(const raw_route &rt, raw_pad &p, const uint8_t *rep
     queue_raw<true>(t->thread, t->hwnd, &ri, false, 0, &p, &b);
     free(b);
 }
-extern "C" bool tt_user_remote_raw_mouse_ex(LONG dx, LONG dy, USHORT usFlags, USHORT usButtonFlags, USHORT usButtonData,
-                                            bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
+static tt_window *raw_remote_target(const uint64_t &rt_word, bool fg_consumed, uint32_t sender_desk_hash, bool *out_fg)
 {
-    raw_route rt = raw_route_get(raw_mouse_rt);
-    if (!rt.on) return false;
-    bool fg = raw_foreground();
+    raw_route rt = raw_route_get(rt_word);
+    if (!rt.on) return NULL;
+    bool fg = *out_fg = raw_foreground();
     if (!fg) {
-        if (!(rt.flags & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK))) return false;
-        if ((rt.flags & RIDEV_EXINPUTSINK) && !(rt.flags & RIDEV_INPUTSINK) && fg_consumed) return false;
+        if (!(rt.flags & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK))) return NULL;
+        if ((rt.flags & RIDEV_EXINPUTSINK) && !(rt.flags & RIDEV_INPUTSINK) && fg_consumed) return NULL;
     }
     tt_window *t = rt.target ? tt_window_get(rt.target) : NULL;
     if (!t && fg) t = tt_window_get(focus_hwnd);
     if (!t && fg) t = tt_window_get(active_hwnd);
     if (!t && fg) t = tt_window_get(__atomic_load_n(&wl_focus_hwnd, __ATOMIC_RELAXED));
-    if (!t || t->destroyed) return false;
-    if (!fg && desktop_window_hash(t->hwnd) != sender_desk_hash) return false;
+    if (!t || t->destroyed) return NULL;
+    if (!fg && desktop_window_hash(t->hwnd) != sender_desk_hash) return NULL;
+    return t;
+}
+extern "C" bool tt_user_remote_raw_mouse_ex(LONG dx, LONG dy, USHORT usFlags, USHORT usButtonFlags, USHORT usButtonData,
+                                            bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
+{
+    bool fg = false;
+    tt_window *t = raw_remote_target(raw_mouse_rt, fg_consumed, sender_desk_hash, &fg);
+    if (!t) return false;
     RAWINPUT ri = { 0, sizeof(RAWINPUT), injected ? NULL : (HANDLE)(uintptr_t)0x10001u, fg ? 0u : 1u, { 0 } };
     ri.d.mouse.usFlags = usFlags;
     ri.d.mouse.usButtonFlags = usButtonFlags;
@@ -1507,19 +1519,9 @@ bool tt_user32::post_raw_remote_mouse(LONG dx, LONG dy, USHORT usFlags, bool inj
 }
 extern "C" bool tt_user_remote_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
 {
-    raw_route rt = raw_route_get(raw_kbd_rt);
-    if (!rt.on) return false;
-    bool fg = raw_foreground();
-    if (!fg) {
-        if (!(rt.flags & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK))) return false;
-        if ((rt.flags & RIDEV_EXINPUTSINK) && !(rt.flags & RIDEV_INPUTSINK) && fg_consumed) return false;
-    }
-    tt_window *t = rt.target ? tt_window_get(rt.target) : NULL;
-    if (!t && fg) t = tt_window_get(focus_hwnd);
-    if (!t && fg) t = tt_window_get(active_hwnd);
-    if (!t && fg) t = tt_window_get(__atomic_load_n(&wl_focus_hwnd, __ATOMIC_RELAXED));
-    if (!t || t->destroyed) return false;
-    if (!fg && desktop_window_hash(t->hwnd) != sender_desk_hash) return false;
+    bool fg = false;
+    tt_window *t = raw_remote_target(raw_kbd_rt, fg_consumed, sender_desk_hash, &fg);
+    if (!t) return false;
     RAWINPUT ri = { 1 /* RIM_TYPEKEYBOARD */, sizeof(RAWINPUT), injected ? NULL : (HANDLE)2, fg ? 0u : 1u, { 0 } };
     ri.d.kb.MakeCode = scan;
     ri.d.kb.Flags = (down ? 0 : 1) | (ext ? 2 : 0);
@@ -1609,6 +1611,15 @@ void tt_user32::post_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down)
     RAWINPUT ri = { 1 /* RIM_TYPEKEYBOARD */, sizeof(RAWINPUT), (HANDLE)2, 0, { 0 } };
     ri.d.kb.MakeCode = scan; ri.d.kb.Flags = (down ? 0 : 1) | (ext ? 2 : 0); ri.d.kb.VKey = vk; ri.d.kb.Message = down ? WM_KEYDOWN : WM_KEYUP;
     post_raw(&ri);
+}
+extern "C" void tt_emit_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down, HWND w)
+{
+    bool local = raw_on(raw_kbd_rt);
+    if (local) post_raw_key(scan, ext, vk, down);
+    if (tt_shm_watch_has_other(1))
+        tt_xproc_broadcast_raw_kbd(scan, ext, vk, down, in_send_input, (ULONG)injected_extra,
+                                   raw_foreground_active() && local,
+                                   tt_thread_has_teb() ? get_thread_desktop_hash(tt_ensure_thread()) : desktop_window_hash(w ? w : active_hwnd));
 }
 /* the characters a key-down makes (TranslateMessage posts them): WM_CHAR, or WM_SYSCHAR for Alt+key;
  * a dead key makes WM_DEADCHAR and combines with the next character (or both are sent) */
@@ -1703,15 +1714,19 @@ static void hotkey_portal_activated(uint64_t token)
     bool pruned = false;
     uint64_t pgen = 0;
     std::vector<tt_portal_shortcut> snap;
+    tt_shm_ensure_init();
     pthread_mutex_lock(&hotkey_lock);
     pruned = hotkeys_prune_locked();
     for (const tt_hotkey &k : hotkeys) {
         if (k.token == token) { hit = k; found = true; break; }
     }
-    if (pruned) { pgen = ++hotkey_portal_gen; snap = hotkeys_portal_snapshot_locked(); }
+    if (pruned) {
+        tt_shm_watch_set(4, !hotkeys.empty());
+        pgen = ++hotkey_portal_gen;
+        snap = hotkeys_portal_snapshot_locked();
+    }
     pthread_mutex_unlock(&hotkey_lock);
     if (pruned) tt_portal_shortcuts_sync(pgen, snap, hotkey_portal_activated);
-    if (pruned) tt_shm_watch_set(4, __atomic_load_n(&hotkey_count, __ATOMIC_ACQUIRE) > 0);
     if (found)
         queue_post_program(hit.thread, hit.hwnd, 0x0312 /* WM_HOTKEY */, (WPARAM)hit.id, (LPARAM)((hit.vk << 16) | (hit.mods & 0xF)));
 }
@@ -1721,21 +1736,18 @@ static bool hotkey_match_local(uint8_t vk, UINT mods, bool repeat)
 {
     if (!__atomic_load_n(&hotkey_count, __ATOMIC_ACQUIRE)) return false;
     UINT g = generic_vk(vk);
+    tt_shm_ensure_init();
     pthread_mutex_lock(&hotkey_lock);
-    bool pruned = hotkeys_prune_locked();
+    if (hotkeys_prune_locked()) tt_shm_watch_set(4, !hotkeys.empty());
     for (const tt_hotkey &k : hotkeys) {
         if ((k.mods & 0xF) != mods || (k.vk != vk && k.vk != g)) continue;
         tt_hotkey hit = k;
-        int cnt = __atomic_load_n(&hotkey_count, __ATOMIC_ACQUIRE);
         pthread_mutex_unlock(&hotkey_lock);
-        if (pruned) tt_shm_watch_set(4, cnt > 0);
         if (!(repeat && (hit.mods & MOD_NOREPEAT_)))
             queue_post_program(hit.thread, hit.hwnd, 0x0312 /* WM_HOTKEY */, (WPARAM)hit.id, (LPARAM)((hit.vk << 16) | (hit.mods & 0xF)));
         return true;
     }
-    int cnt = __atomic_load_n(&hotkey_count, __ATOMIC_ACQUIRE);
     pthread_mutex_unlock(&hotkey_lock);
-    if (pruned) tt_shm_watch_set(4, cnt > 0);
     return false;
 }
 extern "C" bool tt_user_remote_hotkey(uint8_t vk, UINT mods, bool repeat)
@@ -1754,17 +1766,19 @@ void tt_user32::hotkeys_window_destroyed(HWND h)
     bool removed = false;
     uint64_t pgen = 0;
     std::vector<tt_portal_shortcut> snap;
+    tt_shm_ensure_init();
     pthread_mutex_lock(&hotkey_lock);
     for (size_t i = hotkeys.size(); i-- > 0;)
         if (hotkeys[i].hwnd == h) { hotkeys.erase(hotkeys.begin() + (long)i); removed = true; }
     int cnt = (int)hotkeys.size();
     __atomic_store_n(&hotkey_count, cnt, __ATOMIC_RELEASE);
-    if (removed) { pgen = ++hotkey_portal_gen; snap = hotkeys_portal_snapshot_locked(); }
-    pthread_mutex_unlock(&hotkey_lock);
     if (removed) {
         tt_shm_watch_set(4, cnt > 0);
-        tt_portal_shortcuts_sync(pgen, snap, hotkey_portal_activated);
+        pgen = ++hotkey_portal_gen;
+        snap = hotkeys_portal_snapshot_locked();
     }
+    pthread_mutex_unlock(&hotkey_lock);
+    if (removed) tt_portal_shortcuts_sync(pgen, snap, hotkey_portal_activated);
 }
 /* the window's owner check: NULL is the thread, else a window of this thread */
 static bool hotkey_owner(HWND h)
@@ -1781,6 +1795,7 @@ static WINAPI BOOL tt_RegisterHotKey(HWND h, int id, UINT mods, UINT vk)
     if (vk > 0xFF || (mods & ~(UINT)(0xF | MOD_NOREPEAT_))) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return FALSE; }
     tt_thread *me = tt_ensure_thread();
     std::vector<tt_portal_shortcut> snap;
+    tt_shm_ensure_init();
     pthread_mutex_lock(&hotkey_lock);
     hotkeys_prune_locked();
     tt_hotkey *same = nullptr;
@@ -1794,10 +1809,10 @@ static WINAPI BOOL tt_RegisterHotKey(HWND h, int id, UINT mods, UINT vk)
     if (same) { same->mods = mods; same->vk = vk; same->token = hotkey_next_token++; }   /* the same window and id: a new combination */
     else { tt_thread_pin(me); hotkeys.push_back({ h, me, id, mods, vk, hotkey_next_token++ }); }
     __atomic_store_n(&hotkey_count, (int)hotkeys.size(), __ATOMIC_RELEASE);
+    tt_shm_watch_set(4, true);
     uint64_t pgen = ++hotkey_portal_gen;
     snap = hotkeys_portal_snapshot_locked();
     pthread_mutex_unlock(&hotkey_lock);
-    tt_shm_watch_set(4, true);
     tt_portal_shortcuts_sync(pgen, snap, hotkey_portal_activated);
     return TRUE;
 }
@@ -1806,16 +1821,17 @@ static WINAPI BOOL tt_UnregisterHotKey(HWND h, int id)
     if (!hotkey_owner(h)) return FALSE;
     tt_thread *me = tt_ensure_thread();
     std::vector<tt_portal_shortcut> snap;
+    tt_shm_ensure_init();
     pthread_mutex_lock(&hotkey_lock);
     for (size_t i = 0; i < hotkeys.size(); i++)
         if (hotkeys[i].hwnd == h && hotkeys[i].id == id && (h || hotkeys[i].thread == me)) {
             hotkeys.erase(hotkeys.begin() + (long)i);
             int cnt = (int)hotkeys.size();
             __atomic_store_n(&hotkey_count, cnt, __ATOMIC_RELEASE);
+            tt_shm_watch_set(4, cnt > 0);
             uint64_t pgen = ++hotkey_portal_gen;
             snap = hotkeys_portal_snapshot_locked();
             pthread_mutex_unlock(&hotkey_lock);
-            tt_shm_watch_set(4, cnt > 0);
             tt_portal_shortcuts_sync(pgen, snap, hotkey_portal_activated);
             return TRUE;
         }
@@ -1890,16 +1906,12 @@ void tt_user32::key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf3
     if (vk == 0xA5 && (down ? tt_kbd_altgr(hkl) : __atomic_load_n(&altgr_ctrl, __ATOMIC_RELAXED))) {
         if (!repeat) tt_dinput_keyboard(0x1D, down);
         __atomic_store_n(&altgr_ctrl, down, __ATOMIC_RELAXED);
-        if (raw_on(raw_kbd_rt)) post_raw_key(0x1D, false, 0x11, down);
-        if (tt_shm_watch_has_other(1))
-            tt_xproc_broadcast_raw_kbd(0x1D, false, 0x11, down, in_send_input, (ULONG)injected_extra, raw_foreground_active() && raw_on(raw_kbd_rt), current_desk_hash(f));
+        tt_emit_raw_key(0x1D, false, 0x11, down, f ? f->hwnd : NULL);
         key_deliver(w, { evdev, 0, hkl, ALTGR_CTRL_SCAN, 0xA2, false, down, repeat });
     }
     if (!repeat) tt_dinput_keyboard(tt_evdev_to_dik(evdev, scan, ext), down);   /* DIK codes: scan|80h, Pause=C5h (SPE-2) */
     if (!vk) return;
-    if (raw_on(raw_kbd_rt)) post_raw_key(scan, ext, generic_vk(vk), down);
-    if (tt_shm_watch_has_other(1))
-        tt_xproc_broadcast_raw_kbd(scan, ext, generic_vk(vk), down, in_send_input, (ULONG)injected_extra, raw_foreground_active() && raw_on(raw_kbd_rt), current_desk_hash(f));
+    tt_emit_raw_key(scan, ext, generic_vk(vk), down, f ? f->hwnd : NULL);
     key_deliver(w, { evdev, utf32, hkl, scan, vk, ext, down, repeat });
 }
 void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t sym, uint32_t utf32, bool repeat)

@@ -865,11 +865,12 @@ static bool xc_setlong_denied(tt_window *w, int idx, int size)
  * pid (SO_PEERCRED) */
 static void xm_list(HWND parent, uint32_t qflags, std::vector<uint8_t> *out);
 enum : uint32_t {
-    XM_U32_RAWKBD = 10,
-    XM_U32_LL_KEY = 11,
-    XM_U32_LL_MOUSE = 12,
-    XM_U32_HOTKEY = 13,
-    XM_U32_SENDINPUT = 14,
+    /* 10 reserved for XM_SETFG in xwindow.cpp */
+    XM_U32_RAWKBD = 11,
+    XM_U32_LL_KEY = 12,
+    XM_U32_LL_MOUSE = 13,
+    XM_U32_HOTKEY = 14,
+    XM_U32_SENDINPUT = 15,
 };
 struct xm_sendinput_mouse {
     int32_t dx, dy, tx, ty;
@@ -938,6 +939,24 @@ bool tt_user32::xproc_other_fg_active(HWND *out_hwnd, pid_t *out_pid)
 static pthread_mutex_t xpeer_skip_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { pid_t pid; uint64_t until_ns; } xpeer_skip[8];
 static uint32_t xpeer_skip_next;
+static uint32_t xpeer_skip_count;
+static __thread pid_t xpeer_warm[8];
+static __thread uint32_t xpeer_warm_next;
+
+static bool xpeer_is_warm(pid_t pid)
+{
+    for (pid_t p : xpeer_warm) if (p == pid) return true;
+    return false;
+}
+static void xpeer_set_warm(pid_t pid, bool on)
+{
+    for (pid_t &p : xpeer_warm) {
+        if (p == pid) { if (!on) p = 0; return; }
+    }
+    if (!on) return;
+    for (pid_t &p : xpeer_warm) if (!p) { p = pid; return; }
+    xpeer_warm[xpeer_warm_next++ % 8] = pid;
+}
 static uint64_t xpeer_mono_ns(void)
 {
     struct timespec ts;
@@ -946,16 +965,18 @@ static uint64_t xpeer_mono_ns(void)
 }
 static bool xpeer_is_skipped(pid_t pid)
 {
+    if (!__atomic_load_n(&xpeer_skip_count, __ATOMIC_ACQUIRE)) return false;
     uint64_t now = xpeer_mono_ns();
     pthread_mutex_lock(&xpeer_skip_lock);
     bool skip = false;
+    uint32_t live = 0;
     for (auto &e : xpeer_skip) {
-        if (e.pid == pid) {
-            if (now < e.until_ns) skip = true;
-            else e.pid = 0;
-            break;
-        }
+        if (!e.pid) continue;
+        if (now >= e.until_ns) { e.pid = 0; continue; }
+        live++;
+        if (e.pid == pid) skip = true;
     }
+    __atomic_store_n(&xpeer_skip_count, live, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&xpeer_skip_lock);
     return skip;
 }
@@ -963,10 +984,14 @@ static void xpeer_mark_skipped(pid_t pid)
 {
     uint64_t until = xpeer_mono_ns() + 3000000000ull;
     pthread_mutex_lock(&xpeer_skip_lock);
+    bool placed = false;
     for (auto &e : xpeer_skip) {
-        if (e.pid == pid || !e.pid) { e.pid = pid; e.until_ns = until; pthread_mutex_unlock(&xpeer_skip_lock); return; }
+        if (e.pid == pid || !e.pid) { e.pid = pid; e.until_ns = until; placed = true; break; }
     }
-    xpeer_skip[xpeer_skip_next++ % 8] = { pid, until };
+    if (!placed) xpeer_skip[xpeer_skip_next++ % 8] = { pid, until };
+    uint32_t live = 0;
+    for (const auto &e : xpeer_skip) if (e.pid) live++;
+    __atomic_store_n(&xpeer_skip_count, live, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&xpeer_skip_lock);
 }
 
@@ -975,6 +1000,10 @@ static bool xm_send_one_peer(pid_t pid, const tt_xm_hdr &req, const void *payloa
 {
     if (keep_conn && xpeer_is_skipped(pid)) return false;
     for (int attempt = 0; attempt < (keep_conn ? 2 : 1); attempt++) {
+        if (keep_conn && !xpeer_is_warm(pid) && tt_proc_stopped(pid)) {
+            xpeer_mark_skipped(pid);
+            return false;
+        }
         int err = 0;
         int fd = tt_xm_acquire(pid, !keep_conn, &err);
         if (fd < 0) { if (keep_conn && err != 1816) xpeer_mark_skipped(pid); return false; }
@@ -984,20 +1013,37 @@ static bool xm_send_one_peer(pid_t pid, const tt_xm_hdr &req, const void *payloa
         bool stale_eof = false;
         if (wrote) {
             std::vector<uint8_t> dummy;
-            pollfd p = { fd, POLLIN, 0 };
-            int pr = tt_poll_eintr(&p, 1, timeout_ms);
-            if (pr > 0) {
-                ok = tt_xm_read(fd, &rep, &dummy) && rep.op == req.op;
-                if (!ok) stale_eof = true;
+            if (tt_thread_has_teb()) {
+                /* Pump mq->sent while waiting so a peer calling back into our LL hook never deadlocks 300 ms */
+                bool prev_in = in_send_input;
+                ULONG_PTR prev_ex = injected_extra;
+                in_send_input = false;
+                injected_extra = 0;
+                tt_set_last_error(0);
+                bool rd = xm_wait_reply(fd, 0, (UINT)timeout_ms, &rep, &dummy);
+                DWORD werr = tt_get_last_error();
+                in_send_input = prev_in;
+                injected_extra = prev_ex;
+                ok = rd && rep.op == req.op;
+                if (!ok && werr != 1460 /* ERROR_TIMEOUT */) stale_eof = true;
+            } else {
+                pollfd p = { fd, POLLIN, 0 };
+                int pr = tt_poll_eintr(&p, 1, timeout_ms);
+                if (pr > 0) {
+                    ok = tt_xm_read(fd, &rep, &dummy) && rep.op == req.op;
+                    if (!ok) stale_eof = true;
+                }
             }
         } else {
             stale_eof = true;
         }
         tt_xm_release(fd, ok);
         if (ok) {
+            if (keep_conn) xpeer_set_warm(pid, true);
             if (rep_wp) *rep_wp = rep.wp;
             return true;
         }
+        if (keep_conn) xpeer_set_warm(pid, false);
         if (keep_conn && stale_eof && attempt == 0) continue;   /* retry once on stale cached socket */
         if (keep_conn) xpeer_mark_skipped(pid);
         else tt_xm_unreachable(pid);

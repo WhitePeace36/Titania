@@ -330,6 +330,41 @@ static void test_multi8(void)
     CloseHandle(done);
     if (ecB != 0) printf("MULTI-8 raw child exit=%lu\n", (unsigned long)ecB);
     CHECK(ecB == 0);
+
+    /* Part 3 (review #327 #2): SIGSTOP a raw-mouse WATCHING peer on cold connect.
+     * Must NOT stall 5000 ms in hbroker; 10 moves must complete in < 100 ms. */
+    snprintf(n_rdy, sizeof n_rdy, "Local\\M8RawRdy_%s", tag);
+    snprintf(n_done, sizeof n_done, "Local\\M8RawDone_%s", tag);
+    rdy = CreateEventA(NULL, TRUE, FALSE, n_rdy);
+    done = CreateEventA(NULL, TRUE, FALSE, n_done);
+    PROCESS_INFORMATION piC;
+    snprintf(arg, sizeof arg, "child_m8_raw %s", tag);
+    CHECK(spawn_self(arg, &piC) != NULL);
+    CHECK(WaitForSingleObject(rdy, 3000) == WAIT_OBJECT_0);
+    SetForegroundWindow(hw);
+    pump_until(NULL, 10);
+    DWORD cpidC_lin = (DWORD)linux_id(piC.dwProcessId);
+    BOOL stoppedC = xt && xt(12, NULL, NULL, 0, NULL, 0, cpidC_lin, 19 /* SIGSTOP */);
+    CHECK(stoppedC);
+    t0 = GetTickCount();
+    for (int i = 0; i < 10; i++) {
+        INPUT in = { 0 };
+        in.type = INPUT_MOUSE;
+        in.mi.dx = 1;
+        in.mi.dy = 0;
+        in.mi.dwFlags = MOUSEEVENTF_MOVE;
+        SendInput(1, &in, sizeof in);
+    }
+    dt = GetTickCount() - t0;
+    if (stoppedC) xt(12, NULL, NULL, 0, NULL, 0, cpidC_lin, 18 /* SIGCONT */);
+    TerminateProcess(piC.hProcess, 0);
+    WaitForSingleObject(piC.hProcess, 3000);
+    CloseHandle(piC.hThread);
+    CloseHandle(piC.hProcess);
+    CloseHandle(rdy);
+    CloseHandle(done);
+    if (dt >= 100) printf("MULTI-8 stopped watching-peer 10 moves took %lu ms (want < 100 ms)\n", (unsigned long)dt);
+    CHECK(dt < 100);
     DestroyWindow(hw);
 }
 
@@ -452,6 +487,24 @@ static int child_sts1(const char *tag)
     return s1_child_got_f15 ? 42 : 0;
 }
 
+static int child_sts1_fresh(void)
+{
+    /* Review #327 #5a: newly started process must NOT see phantom 0x0001 for already-consumed F14 */
+    SHORT st = GetAsyncKeyState(VK_F14);
+    return st == 0 ? 0 : (int)(USHORT)st;
+}
+
+static int child_sts1_hold_f16(const char *tag)
+{
+    char n[64];
+    snprintf(n, sizeof n, "Local\\S1F16_%s", tag);
+    HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, n);
+    keybd_event(VK_F16, 0, 0, 0);
+    if (ev) { SetEvent(ev); CloseHandle(ev); }
+    Sleep(10000);
+    return 0;
+}
+
 static void test_sts1(void)
 {
     WNDCLASSW wc = { 0 }; wc.lpfnWndProc = s1_parent_proc; wc.lpszClassName = L"S1Parent";
@@ -517,6 +570,43 @@ static void test_sts1(void)
     CHECK(s1_hotkey_hits == 1);
     CHECK(s1_raw_kbd_f14 >= 1 && s1_raw_kbd_b >= 1);
     CHECK(s1_raw_mouse_btn >= 1);
+
+    /* Review #327 #5a: newly spawned process must NOT see phantom 0x0001 tap bit for consumed F14 */
+    {
+        PROCESS_INFORMATION piF;
+        CHECK(spawn_self("child_sts1_fresh", &piF) != NULL);
+        CHECK(WaitForSingleObject(piF.hProcess, 3000) == WAIT_OBJECT_0);
+        DWORD ecF = 99;
+        GetExitCodeProcess(piF.hProcess, &ecF);
+        if (ecF != 0) printf("STS-1 fresh child saw phantom F14 state=0x%04lx\n", (unsigned long)ecF);
+        CHECK(ecF == 0);
+        CloseHandle(piF.hThread); CloseHandle(piF.hProcess);
+    }
+
+    /* Review #327 #5b: hard-killed child (unreaped zombie) holding VK_F16 must not leave key stuck down */
+    {
+        snprintf(n, sizeof n, "Local\\S1F16_%s", tag);
+        HANDLE ev_f16 = CreateEventA(NULL, TRUE, FALSE, n);
+        PROCESS_INFORMATION piZ;
+        snprintf(arg, sizeof arg, "child_sts1_f16 %s", tag);
+        CHECK(spawn_self(arg, &piZ) != NULL);
+        pump_until(ev_f16, 3000);
+        CHECK((GetAsyncKeyState(VK_F16) & 0x8000) != 0);
+        TerminateProcess(piZ.hProcess, 9);
+        /* Poll up to 200ms BEFORE reaping/closing handle so zombie detection is exercised */
+        DWORD t0 = GetTickCount();
+        SHORT st = (SHORT)0x8000;
+        while (GetTickCount() - t0 < 250) {
+            st = GetAsyncKeyState(VK_F16);
+            if (!(st & 0x8000)) break;
+            Sleep(15);
+        }
+        if (st & 0x8000) printf("STS-1 VK_F16 stuck down after TerminateProcess: 0x%04x\n", (unsigned)(USHORT)st);
+        CHECK(!(st & 0x8000));
+        WaitForSingleObject(piZ.hProcess, 3000);
+        CloseHandle(piZ.hThread); CloseHandle(piZ.hProcess);
+        CloseHandle(ev_f16);
+    }
 
     UnhookWindowsHookEx(hk);
     UnhookWindowsHookEx(hm);
@@ -611,6 +701,108 @@ static int child_sts2(const char *tag)
     return 0;
 }
 
+/* Review #327 #3 & #4 helpers for sts2 */
+static volatile LONG s2_bg_lbtn_dn;
+static LRESULT CALLBACK s2_bg_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_LBUTTONDOWN) InterlockedIncrement(&s2_bg_lbtn_dn);
+    return DefWindowProcW(h, m, w, l);
+}
+
+static int child_sts2_bgwin(const char *tag)
+{
+    char n_rdy[64], n_done[64];
+    snprintf(n_rdy, sizeof n_rdy, "Local\\S2BgRdy_%s", tag);
+    snprintf(n_done, sizeof n_done, "Local\\S2BgDone_%s", tag);
+    HANDLE rdy = OpenEventA(EVENT_MODIFY_STATE, FALSE, n_rdy);
+    HANDLE done = OpenEventA(SYNCHRONIZE, FALSE, n_done);
+    WNDCLASSW wc = { 0 }; wc.lpfnWndProc = s2_bg_proc; wc.lpszClassName = L"S2BgWnd";
+    RegisterClassW(&wc);
+    HWND hw = CreateWindowExW(0, L"S2BgWnd", L"bg", WS_POPUP | WS_VISIBLE, 500, 10, 200, 200, NULL, NULL, NULL, NULL);
+    if (rdy) SetEvent(rdy);
+    pump_until(done, 4000);
+    DestroyWindow(hw);
+    if (rdy) CloseHandle(rdy);
+    if (done) CloseHandle(done);
+    return (int)s2_bg_lbtn_dn;
+}
+
+static volatile LONG s2_sender_ll_z, s2_sender_ll_z_extra, s2_sender_topmost_dn;
+static LRESULT CALLBACK s2_sender_kbd_ll(int code, WPARAM wp, LPARAM lp)
+{
+    if (code == HC_ACTION && wp == WM_KEYDOWN) {
+        const KBDLLHOOKSTRUCT *k = (const KBDLLHOOKSTRUCT *)lp;
+        if (k->vkCode == 'Z') {
+            InterlockedIncrement(&s2_sender_ll_z);
+            if ((k->flags & LLKHF_INJECTED) && k->dwExtraInfo == 0x4321)
+                InterlockedIncrement(&s2_sender_ll_z_extra);
+        }
+    }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+static LRESULT CALLBACK s2_topmost_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_LBUTTONDOWN) InterlockedIncrement(&s2_sender_topmost_dn);
+    return DefWindowProcW(h, m, w, l);
+}
+
+static int child_sts2_reentrant(const char *tag)
+{
+    char n_rdy[64], n_go[64], n_done[64];
+    snprintf(n_rdy, sizeof n_rdy, "Local\\S2ReRdy_%s", tag);
+    snprintf(n_go, sizeof n_go, "Local\\S2ReGo_%s", tag);
+    snprintf(n_done, sizeof n_done, "Local\\S2ReDone_%s", tag);
+    HANDLE ev_rdy = OpenEventA(EVENT_MODIFY_STATE, FALSE, n_rdy);
+    HANDLE ev_go = OpenEventA(SYNCHRONIZE, FALSE, n_go);
+    HANDLE ev_dn = OpenEventA(EVENT_MODIFY_STATE, FALSE, n_done);
+
+    /* Create WS_EX_TOPMOST window overlapping Parent's (10,10)-(310,210), then let Parent take foreground */
+    WNDCLASSW wc = { 0 }; wc.lpfnWndProc = s2_topmost_proc; wc.lpszClassName = L"S2Topmost";
+    RegisterClassW(&wc);
+    HWND tw = CreateWindowExW(WS_EX_TOPMOST, L"S2Topmost", L"top", WS_POPUP | WS_VISIBLE, 10, 10, 150, 150, NULL, NULL, NULL, NULL);
+    HHOOK hk = SetWindowsHookExW(WH_KEYBOARD_LL, s2_sender_kbd_ll, GetModuleHandleW(NULL), 0);
+    if (ev_rdy) SetEvent(ev_rdy);
+    if (ev_go) pump_until(ev_go, 3000);
+
+    /* Review #327 #3: SendInput from UI thread that owns WH_KEYBOARD_LL while Parent is foreground.
+     * Must pump mq->sent during wait (no 300 ms deadlock) and fire our own WH_KEYBOARD_LL! */
+    DWORD t0 = GetTickCount();
+    keybd_event('Z', 0x2C, 0, 0x4321);
+    keybd_event('Z', 0x2C, KEYEVENTF_KEYUP, 0x4321);
+    DWORD dt = GetTickCount() - t0;
+
+    /* Review #327 #4b: Click at (60, 60) over our own WS_EX_TOPMOST window -> must hit US, not non-topmost Parent */
+    SetCursorPos(60, 60);
+    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    pump_until(NULL, 30);
+
+    UnhookWindowsHookEx(hk);
+    DestroyWindow(tw);
+    if (ev_dn) SetEvent(ev_dn);
+    if (ev_rdy) CloseHandle(ev_rdy);
+    if (ev_go) CloseHandle(ev_go);
+    if (ev_dn) CloseHandle(ev_dn);
+
+    if (dt >= 200) return 21;
+    if (s2_sender_ll_z != 1 || s2_sender_ll_z_extra != 1) return 22;
+    if (s2_sender_topmost_dn != 1) return 23;
+    return 0;
+}
+
+static int child_sts2_click_bg(const char *tag)
+{
+    char n[64];
+    snprintf(n, sizeof n, "Local\\S2ClickDone_%s", tag);
+    HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, n);
+    /* Review #327 #4a: headless process clicks at (550, 60) over 3rd background process C while Parent B is foreground */
+    SetCursorPos(550, 60);
+    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    if (ev) { SetEvent(ev); CloseHandle(ev); }
+    return 0;
+}
+
 static void test_sts2(void)
 {
     WNDCLASSW wc = { 0 }; wc.lpfnWndProc = s2_parent_proc; wc.lpszClassName = L"S2Parent";
@@ -649,6 +841,68 @@ static void test_sts2(void)
     CHECK(s2_llk_b_cnt == 1 && s2_llk_b_extra == 1);
     CHECK(s2_llm_dn_cnt == 1 && s2_llm_dn_extra == 1);
 
+    /* Review #327 #4a: 3-process click over background process C (500,10,200x200) while Parent B is foreground */
+    {
+        char n_rdy[64], n_done[64], n_cd[64];
+        snprintf(n_rdy, sizeof n_rdy, "Local\\S2BgRdy_%s", tag);
+        snprintf(n_done, sizeof n_done, "Local\\S2BgDone_%s", tag);
+        snprintf(n_cd, sizeof n_cd, "Local\\S2ClickDone_%s", tag);
+        HANDLE ev_br = CreateEventA(NULL, TRUE, FALSE, n_rdy);
+        HANDLE ev_bd = CreateEventA(NULL, TRUE, FALSE, n_done);
+        HANDLE ev_cd = CreateEventA(NULL, TRUE, FALSE, n_cd);
+        PROCESS_INFORMATION piC, piClick;
+        snprintf(arg, sizeof arg, "child_sts2_bg %s", tag);
+        CHECK(spawn_self(arg, &piC) != NULL);
+        pump_until(ev_br, 3000);
+        SetForegroundWindow(hw);
+        SetFocus(hw);
+        pump_until(NULL, 15);
+        LONG parent_dn_before = s2_lbtn_dn;
+        snprintf(arg, sizeof arg, "child_sts2_click %s", tag);
+        CHECK(spawn_self(arg, &piClick) != NULL);
+        pump_until(ev_cd, 3000);
+        WaitForSingleObject(piClick.hProcess, 3000);
+        pump_until(NULL, 30);
+        SetEvent(ev_bd);
+        CHECK(WaitForSingleObject(piC.hProcess, 3000) == WAIT_OBJECT_0);
+        DWORD ecC = 99;
+        GetExitCodeProcess(piC.hProcess, &ecC);
+        if (ecC != 1) printf("STS-2 3-process click: bg process C got %lu clicks (want 1), parent delta=%ld\n",
+                             (unsigned long)ecC, (long)(s2_lbtn_dn - parent_dn_before));
+        CHECK(ecC == 1 && s2_lbtn_dn == parent_dn_before);
+        CloseHandle(piC.hThread); CloseHandle(piC.hProcess);
+        CloseHandle(piClick.hThread); CloseHandle(piClick.hProcess);
+        CloseHandle(ev_br); CloseHandle(ev_bd); CloseHandle(ev_cd);
+    }
+
+    /* Review #327 #3 & #4b: UI thread with WH_KEYBOARD_LL + WS_EX_TOPMOST sending to foreground Parent */
+    {
+        char n_rdy[64], n_go[64], n_done[64];
+        snprintf(n_rdy, sizeof n_rdy, "Local\\S2ReRdy_%s", tag);
+        snprintf(n_go, sizeof n_go, "Local\\S2ReGo_%s", tag);
+        snprintf(n_done, sizeof n_done, "Local\\S2ReDone_%s", tag);
+        HANDLE ev_rr = CreateEventA(NULL, TRUE, FALSE, n_rdy);
+        HANDLE ev_rg = CreateEventA(NULL, TRUE, FALSE, n_go);
+        HANDLE ev_rd = CreateEventA(NULL, TRUE, FALSE, n_done);
+        PROCESS_INFORMATION piR;
+        snprintf(arg, sizeof arg, "child_sts2_re %s", tag);
+        CHECK(spawn_self(arg, &piR) != NULL);
+        pump_until(ev_rr, 3000);
+        SetForegroundWindow(hw);
+        SetFocus(hw);
+        pump_until(NULL, 15);
+        LONG parent_dn_before = s2_lbtn_dn;
+        SetEvent(ev_rg);
+        pump_until(ev_rd, 3000);
+        CHECK(WaitForSingleObject(piR.hProcess, 3000) == WAIT_OBJECT_0);
+        DWORD ecR = 99;
+        GetExitCodeProcess(piR.hProcess, &ecR);
+        if (ecR != 0) printf("STS-2 reentrant/topmost child exit=%lu (21=deadlock, 22=missing LL hook, 23=topmost stolen)\n", (unsigned long)ecR);
+        CHECK(ecR == 0 && s2_lbtn_dn == parent_dn_before);
+        CloseHandle(piR.hThread); CloseHandle(piR.hProcess);
+        CloseHandle(ev_rr); CloseHandle(ev_rg); CloseHandle(ev_rd);
+    }
+
     UnhookWindowsHookEx(hk);
     UnhookWindowsHookEx(hm);
     DestroyWindow(hw);
@@ -661,7 +915,12 @@ int main(int argc, char **argv)
     if (argc >= 3 && !strcmp(argv[1], "child_m8_idle")) return child_multi8_idle(argv[2]);
     if (argc >= 3 && !strcmp(argv[1], "child_m8_raw"))  return child_multi8_raw(argv[2]);
     if (argc >= 3 && !strcmp(argv[1], "child_sts1"))    return child_sts1(argv[2]);
+    if (argc >= 2 && !strcmp(argv[1], "child_sts1_fresh")) return child_sts1_fresh();
+    if (argc >= 3 && !strcmp(argv[1], "child_sts1_f16"))   return child_sts1_hold_f16(argv[2]);
     if (argc >= 3 && !strcmp(argv[1], "child_sts2"))    return child_sts2(argv[2]);
+    if (argc >= 3 && !strcmp(argv[1], "child_sts2_bg")) return child_sts2_bgwin(argv[2]);
+    if (argc >= 3 && !strcmp(argv[1], "child_sts2_click")) return child_sts2_click_bg(argv[2]);
+    if (argc >= 3 && !strcmp(argv[1], "child_sts2_re")) return child_sts2_reentrant(argv[2]);
 
     const char *mode = argc >= 2 ? argv[1] : "all";
     if (!strcmp(mode, "spe2")   || !strcmp(mode, "all")) test_spe2();

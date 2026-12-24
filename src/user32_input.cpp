@@ -207,7 +207,6 @@ void tt_user_dinput_exclusive_mouse_lost(HWND h)
  * write. Cross-process key/mouse state is read wait-free from u32input3 (STS-1). */
 struct shm_input_state;
 static shm_input_state *shm_inp_ptr;
-static uint32_t shm_seen_press_seq[256];
 static WINAPI __attribute__((noinline, cold)) SHORT get_async_key_state_init(int vk);
 static WINAPI __attribute__((noinline, cold)) bool shm_key_owner_alive_ms(shm_input_state *s, int vk, uint32_t owner);
 static WINAPI TT_NOSP SHORT tt_GetAsyncKeyState(int vk);
@@ -724,15 +723,16 @@ struct shm_input_state {
     shm_clip_slot clip_slots[2];
     alignas(8) uint64_t fg_packed;                 /* (pid << 32) | (uint32_t)hwnd of active foreground window */
     uint32_t key_down_pid[256];                    /* 0 = up; nonzero = pid of process holding vk down */
-    uint32_t key_press_seq[256];                   /* monotonic counter incremented on each down press */
+    uint8_t  key_pressed[256];                     /* 1 = pressed since last GetAsyncKeyState (Win11 global bit) */
     alignas(8) uint64_t watch_mask[SHM_WATCH_KINDS];   /* bit i set iff watch_pid[i] watches kind */
     uint32_t watch_pid[SHM_WATCH_SLOTS];               /* 0 = free, 0xFFFFFFFFu = reclaiming, else pid */
     uint32_t watch_overflow[SHM_WATCH_KINDS];          /* fallback count if all 64 slots are live */
     uint32_t watch_pad;
 };
-static_assert(sizeof(shm_input_state) == 2448 && offsetof(shm_input_state, cur_xy) == 8 &&
+static_assert(sizeof(shm_input_state) == 1680 && offsetof(shm_input_state, cur_xy) == 8 &&
               offsetof(shm_input_state, clip_slots) == 32 && offsetof(shm_input_state, fg_packed) == 72 &&
-              offsetof(shm_input_state, key_down_pid) == 80 && offsetof(shm_input_state, watch_mask) == 2128,
+              offsetof(shm_input_state, key_down_pid) == 80 && offsetof(shm_input_state, key_pressed) == 1104 &&
+              offsetof(shm_input_state, watch_mask) == 1360,
               "fixed 32/64-bit shm_input_state layout");
 static shm_input_state shm_inp_fallback;
 static int shm_inp_fd = -1;
@@ -939,6 +939,7 @@ extern "C" {
 void tt_shm_cursor_publish(LONG x, LONG y) { shm_cur_write(x, y); }
 void tt_shm_cursor_sync(POINT *out) { *out = shm_cur_sync_local(); }
 void tt_shm_clip_sync(void) { shm_clip_sync_local(); }
+void tt_shm_ensure_init(void) { (void)shm_inp_get(); }
 
 void tt_shm_fg_publish(uint32_t pid, uint32_t hwnd)
 {
@@ -965,7 +966,7 @@ void tt_shm_key_publish(uint8_t vk, bool down, bool is_press)
     if (!t) return;
     if (down) {
         __atomic_store_n(&t->key_down_pid[vk], tt_self_pid(), __ATOMIC_RELEASE);
-        if (is_press) __atomic_add_fetch(&t->key_press_seq[vk], 1u, __ATOMIC_RELEASE);
+        if (is_press) __atomic_store_n(&t->key_pressed[vk], 1u, __ATOMIC_RELEASE);
     } else {
         __atomic_store_n(&t->key_down_pid[vk], 0u, __ATOMIC_RELEASE);
     }
@@ -1008,7 +1009,7 @@ void tt_shm_watch_set(int kind, bool on)
             }
             for (int i = 0; i < SHM_WATCH_SLOTS && claimed < 0; i++) {
                 uint32_t p = __atomic_load_n(&t->watch_pid[i], __ATOMIC_ACQUIRE);
-                if (p && p != 0xFFFFFFFFu && p != me && kill((pid_t)p, 0) != 0 && errno == ESRCH) {
+                if (p && p != 0xFFFFFFFFu && p != me && !tt_pid_alive((pid_t)p)) {
                     shm_reclaim_watch_slot(t, i, p);
                     uint32_t exp = 0;
                     if (__atomic_compare_exchange_n(&t->watch_pid[i], &exp, me, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
@@ -1064,7 +1065,7 @@ int tt_shm_watch_peers(int kind, pid_t *out, int cap, bool *overflow_out)
         m &= m - 1;
         uint32_t pid = __atomic_load_n(&t->watch_pid[idx], __ATOMIC_ACQUIRE);
         if (!pid || pid == 0xFFFFFFFFu || pid == me) continue;
-        if (kill((pid_t)pid, 0) != 0 && errno == ESRCH) {
+        if (!tt_pid_alive((pid_t)pid)) {
             shm_reclaim_watch_slot(t, idx, pid);
             continue;
         }
@@ -1075,21 +1076,19 @@ int tt_shm_watch_peers(int kind, pid_t *out, int cap, bool *overflow_out)
 }
 static WINAPI __attribute__((noinline, cold)) bool shm_key_owner_alive_ms(shm_input_state *s, int vk, uint32_t owner)
 {
-    static uint32_t cached_pid;
-    alignas(8) static uint64_t cached_ns;
+    alignas(8) static uint64_t cached_alive;   /* (now_ms << 32) | owner */
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-    if (__atomic_load_n(&cached_pid, __ATOMIC_RELAXED) == owner &&
-        now - __atomic_load_n(&cached_ns, __ATOMIC_RELAXED) < 50000000ull)
+    uint32_t now_ms = (uint32_t)((uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull);
+    uint64_t prev = __atomic_load_n(&cached_alive, __ATOMIC_RELAXED);
+    if ((uint32_t)prev == owner && (uint32_t)(now_ms - (uint32_t)(prev >> 32)) < 50u)
         return true;
-    if (kill((pid_t)owner, 0) != 0 && errno == ESRCH) {
+    if (!tt_pid_alive((pid_t)owner)) {
         uint32_t exp = owner;
         __atomic_compare_exchange_n(&s->key_down_pid[vk], &exp, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         return false;
     }
-    __atomic_store_n(&cached_pid, owner, __ATOMIC_RELAXED);
-    __atomic_store_n(&cached_ns, now, __ATOMIC_RELAXED);
+    __atomic_store_n(&cached_alive, ((uint64_t)now_ms << 32) | owner, __ATOMIC_RELAXED);
     return true;
 }
 static WINAPI __attribute__((noinline, cold)) SHORT get_async_key_state_init(int vk)
@@ -1101,11 +1100,8 @@ static WINAPI __attribute__((noinline, cold)) SHORT get_async_key_state_init(int
     }
     uint32_t owner = __atomic_load_n(&s->key_down_pid[vk], __ATOMIC_ACQUIRE);
     bool down = owner && (owner == tt_self_pid() || shm_key_owner_alive_ms(s, vk, owner));
-    uint32_t seq = __atomic_load_n(&s->key_press_seq[vk], __ATOMIC_ACQUIRE);
-    if (seq != __atomic_load_n(&shm_seen_press_seq[vk], __ATOMIC_RELAXED)) {
-        uint32_t prev = __atomic_exchange_n(&shm_seen_press_seq[vk], seq, __ATOMIC_ACQ_REL);
-        if (prev != seq) tap = 1;
-    }
+    if (__atomic_load_n(&s->key_pressed[vk], __ATOMIC_ACQUIRE) && __atomic_exchange_n(&s->key_pressed[vk], 0u, __ATOMIC_ACQ_REL))
+        tap = 1;
     return (SHORT)((down ? 0x8000 : 0) | tap);
 }
 static WINAPI TT_NOSP SHORT tt_GetAsyncKeyState(int vk)
@@ -1119,11 +1115,9 @@ static WINAPI TT_NOSP SHORT tt_GetAsyncKeyState(int vk)
     if (__builtin_expect(owner != 0, 0)) {
         down = (owner == tt_self_pid()) ? true : shm_key_owner_alive_ms(s, vk, owner);
     }
-    uint32_t seq = __atomic_load_n(&s->key_press_seq[vk], __ATOMIC_ACQUIRE);
-    if (__builtin_expect(seq != __atomic_load_n(&shm_seen_press_seq[vk], __ATOMIC_RELAXED), 0)) {
-        uint32_t prev = __atomic_exchange_n(&shm_seen_press_seq[vk], seq, __ATOMIC_ACQ_REL);
-        if (prev != seq) tap = 1;
-    }
+    if (__builtin_expect(__atomic_load_n(&s->key_pressed[vk], __ATOMIC_ACQUIRE) != 0, 0) &&
+        __atomic_exchange_n(&s->key_pressed[vk], 0u, __ATOMIC_ACQ_REL))
+        tap = 1;
     return (SHORT)((down ? 0x8000 : 0) | tap);
 }
 static WINAPI __attribute__((noinline, cold)) POINT get_cursor_pos_sync_slow(void)

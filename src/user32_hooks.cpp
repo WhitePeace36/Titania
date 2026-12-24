@@ -53,20 +53,17 @@ uint32_t tt_user32::hook_mask;
 
 static bool is_ll(int id) { return id == WH_KEYBOARD_LL_ || id == WH_MOUSE_LL_; }
 extern "C" {
+void tt_shm_ensure_init(void);
 void tt_shm_watch_set(int kind, bool on);
 bool tt_shm_watch_has_other(int kind);
-}
-static void sync_ll_watch(void)
-{
-    uint32_t m = __atomic_load_n(&hook_mask, __ATOMIC_ACQUIRE);
-    tt_shm_watch_set(2, (m & HOOK_BIT(WH_KEYBOARD_LL_)) != 0);
-    tt_shm_watch_set(3, (m & HOOK_BIT(WH_MOUSE_LL_)) != 0);
 }
 static void mask_update_locked(void)
 {
     uint32_t m = hook_mask & HOOK_LL_BUSY;
     for (tt_hook *h = hook_list; h; h = h->next) if (!h->dead) m |= HOOK_BIT(h->id);
     __atomic_store_n(&hook_mask, m, __ATOMIC_RELEASE);
+    tt_shm_watch_set(2, (m & HOOK_BIT(WH_KEYBOARD_LL_)) != 0);
+    tt_shm_watch_set(3, (m & HOOK_BIT(WH_MOUSE_LL_)) != 0);
 }
 /* the first hook of the type from `from` on that is called on this thread, held (users) */
 static tt_hook *hook_hold_locked(tt_hook *from, int id, const tt_thread *me)
@@ -81,6 +78,7 @@ static tt_hook *hook_hold_locked(tt_hook *from, int id, const tt_thread *me)
 static void hooks_reap(void)
 {
     if (!tt_thread_has_teb()) return;
+    tt_shm_ensure_init();
     tt_hook *gone = NULL;
     pthread_mutex_lock(&hook_lock);
     for (tt_hook **p = &hook_list; *p;) {
@@ -91,7 +89,6 @@ static void hooks_reap(void)
     }
     mask_update_locked();
     pthread_mutex_unlock(&hook_lock);
-    sync_ll_watch();
     while (tt_hook *h = gone) {
         gone = h->next;
         if (h->mod) TT_BUILTIN_FN("kernel32", FreeLibrary, BOOL, HMODULE)(h->mod);
@@ -430,6 +427,7 @@ static HANDLE set_hook(int id, void *fn, HINSTANCE mod, DWORD tid, bool unicode)
     if (global) h->mod = ref;
     tt_thread_pin(me);
     h->id = id; h->fn = (HOOKPROC_)fn; h->unicode = unicode; h->owner = me; h->target = target;
+    tt_shm_ensure_init();
     pthread_mutex_lock(&hook_lock);
     HANDLE handle = h->handle = (HANDLE)(uintptr_t)(0x10000000u | (++hook_serial & 0x0FFFFFFF));   /* not reused soon: a stale handle finds nothing */
     tt_hook **p = &hook_list;
@@ -437,7 +435,6 @@ static HANDLE set_hook(int id, void *fn, HINSTANCE mod, DWORD tid, bool unicode)
     h->next = *p; *p = h;
     mask_update_locked();
     pthread_mutex_unlock(&hook_lock);
-    sync_ll_watch();
     TT_TRACE("SetWindowsHookEx(%d, %p, tid %u) -> %p\n", id, fn, tid, handle);
     if (mod) tt_set_last_error(0);   /* as Windows: only with a module */
     return handle;
@@ -462,13 +459,11 @@ static WINAPI BOOL tt_UnhookWindowsHookEx(HANDLE hh)
 void tt_user32::hooks_thread_exit(tt_thread *t)
 {
     if (!nframes && !(__atomic_load_n(&hook_mask, __ATOMIC_ACQUIRE) & ~HOOK_LL_BUSY)) return;
-    {
-        tt::ScopedLock l(hook_lock);
-        while (nframes) frames[--nframes].hook->users--;   /* ended inside a hook, or hooks that never returned */
-        for (tt_hook *h = hook_list; h; h = h->next) if ((h->target ? h->target : h->owner) == t) h->dead = true;
-        mask_update_locked();
-    }
-    sync_ll_watch();
+    tt_shm_ensure_init();
+    tt::ScopedLock l(hook_lock);
+    while (nframes) frames[--nframes].hook->users--;   /* ended inside a hook, or hooks that never returned */
+    for (tt_hook *h = hook_list; h; h = h->next) if ((h->target ? h->target : h->owner) == t) h->dead = true;
+    mask_update_locked();
 }
 /* the next hook behind the one running on this thread, whatever the handle says (NULL too), as on Windows */
 constexpr size_t CWP_BUF_SZ = 2560;
