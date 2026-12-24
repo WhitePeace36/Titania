@@ -124,7 +124,7 @@ static int holder(HANDLE map, HANDLE ready, HANDLE go, const char *what, const c
     Sleep(8000);
     return 18;
 }
-enum { END_ALL = 1, KEEP_CHILD = 2, KEEP_ALL = 4, SECOND_HANDLE = 8, SECOND_NAMED = 16, GONE = 32 };
+enum { END_ALL = 1, KEEP_CHILD = 2, KEEP_ALL = 4, SECOND_HANDLE = 8, SECOND_NAMED = 16, GONE = 32, TAKE_BACK = 64, SET_HERE = 128 };
 static void job_case(const char *name, const char *exe, const char *what, const char *opts, int want)
 {
     HANDLE ready = event(), go = event(), m[2], job = NULL;
@@ -136,6 +136,11 @@ static void job_case(const char *name, const char *exe, const char *what, const 
     CHECK((m[0] && m[1]) || (want & GONE), "%s: OpenProcess: %lu", name, GetLastError());
     if (want & SECOND_HANDLE) CHECK(DuplicateHandle(h, (HANDLE)(UINT_PTR)sh->job, GetCurrentProcess(), &job, 0, FALSE, DUPLICATE_SAME_ACCESS), "%s: %lu", name, GetLastError());
     if (want & SECOND_NAMED) CHECK((job = OpenJobObjectA(JOB_OBJECT_ALL_ACCESS, FALSE, "tt-jobs-1440-n")) != NULL, "%s: %lu", name, GetLastError());
+    if (want & (TAKE_BACK | SET_HERE)) {   /* by the second handle, while its creator runs */
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 };
+        li.BasicLimitInformation.LimitFlags = want & SET_HERE ? JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE : 0;
+        CHECK(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li), "%s: %lu", name, GetLastError());
+    }
     if (*what == 'w') TerminateProcess(h, 5);
     CHECK(WaitForSingleObject(h, 5000) == 0, "%s: the holder runs on", name);
     for (int i = 0; i < 2; i++) {
@@ -145,7 +150,10 @@ static void job_case(const char *name, const char *exe, const char *what, const 
     }
     if (job) {   /* the last handle, by CloseHandle */
         CloseHandle(job);
-        for (int i = 0; i < 2; i++) CHECK(WaitForSingleObject(m[i], 2000) == 0, "%s: the %s lives on after the last CloseHandle", name, i ? "helper's child" : "helper");
+        const int lives = want & TAKE_BACK;
+        for (int i = 0; i < 2; i++)
+            CHECK(WaitForSingleObject(m[i], lives ? 150 : 2000) == (lives ? WAIT_TIMEOUT : 0), "%s: the %s %s", name, i ? "helper's child" : "helper",
+                  lives ? "was ended by the last CloseHandle" : "lives on after the last CloseHandle");
     }
     for (int i = 0; i < 2; i++) if (m[i]) { TerminateProcess(m[i], 0); CloseHandle(m[i]); }
     CloseHandle(h); CloseHandle(ready); CloseHandle(go);
@@ -266,6 +274,8 @@ int main(int argc, char **argv)
             job_case("a child that broke away", self, "w", "ks", KEEP_CHILD);
             job_case("a duplicated handle", self, "w", "k", SECOND_HANDLE);
             job_case("a duplicated handle, the flag set last", self, "w", "l", SECOND_HANDLE);
+            job_case("the flag taken back by a duplicated handle", self, "w", "k", SECOND_HANDLE | TAKE_BACK);
+            job_case("the flag set by a duplicated handle", self, "w", "n", SECOND_HANDLE | SET_HERE);
             job_case("the name opened here", self, "w", "kN", SECOND_NAMED);
             if (other[0]) job_case("a duplicated handle of the other architecture", other, "w", "k", SECOND_HANDLE);
         } else if (!strcmp(mode, "named")) {

@@ -358,6 +358,7 @@ static constexpr uint32_t TT_INH_HFLAGS_PRESENT = 1u << 26;
 void tt_std_handle_adopt(int i, HANDLE h);   /* file.cpp */
 void tt_pipe_shared(tt_object *o);           /* pipe.cpp */
 void tt_sock_mark_shared(tt_object *o);      /* ws2_32_sock.cpp */
+DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uint32_t *out, int *life = nullptr);   /* hbroker.cpp */
 static bool job_export_state(const void *data, uint64_t *a, uint64_t *b, int *fd_out);
 static tt_object *job_import_state(uint64_t a, uint64_t b, int fd, int life);
 static constexpr uint32_t JOB_EXPORT_FD = 0x80000000u, JOB_EXPORT_LIFE = 0x40000000u;   /* with 'J': the descriptor is the state; the state and the life pipe */
@@ -2174,12 +2175,11 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     if (opt.inherit) {
         if (!opt.has_handle_list && opt.attr_ppid && opt.attr_ppid != (DWORD)getpid()) {
             /* PROC_THREAD_ATTRIBUTE_PARENT_PROCESS + bInheritHandles=TRUE inherits inheritable handles from attr_ppid. */
-            extern DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uint32_t *out, int *life);
             extern tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *access, DWORD *err, uint8_t *hflags);
             uint32_t cursor = 0;
             for (uint32_t iter = 0; iter < 4096; iter++) {
                 uint32_t hv = 0;
-                if (tt_hbroker_job((pid_t)opt.attr_ppid, cursor, 0, 0x80000001u /* JOB_SERVE_ENUM_INH */, &hv, nullptr) || hv <= cursor) break;
+                if (tt_hbroker_job((pid_t)opt.attr_ppid, cursor, 0, 0x80000001u /* JOB_SERVE_ENUM_INH */, &hv) || hv <= cursor) break;
                 cursor = hv;
                 DWORD acc = 0, gerr = 0; uint8_t hflags = 0;
                 tt_object *ro = tt_hbroker_get((pid_t)opt.attr_ppid, hv, false, &acc, &gerr, &hflags);
@@ -3794,6 +3794,7 @@ struct job { std::vector<tt_object *> procs; std::vector<pid_t> member_pids; boo
              int life = -1;
              struct line { const tt_object *o; int fd; };
              std::vector<line> lines; };
+constexpr uint32_t JOB_SERVE_IS_MEMBER = 0x80000002u, JOB_SERVE_KILL_ON_CLOSE = 0x80000004u;   /* (0x80000003: hbroker.cpp JOB_LIFELINE) */
 struct job_wire_state {
     uint32_t magic, limit_flags, active_process_limit, ui, end_of_job_action;
     uint32_t priority_class, sched_class, cpu_flags, cpu_rate;
@@ -4813,6 +4814,8 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         job_lifelines_locked(j, lines, true);
         l.unlock();
         job_lines_send(lines);
+        /* the members' lifelines are its creator's (bug: a flag taken back here, and they were ended all the same) */
+        if (uint32_t out; j->owner) tt_hbroker_job(j->owner, j->owner_id, (pid_t)(f & 0x2000u), JOB_SERVE_KILL_ON_CLOSE, &out);
         return J_SUCCESS;
     }
     case 4: {   /* JobObjectBasicUIRestrictions: { UIRestrictionsClass } */
@@ -5133,9 +5136,7 @@ static TT_TRACE_NI WINAPI HANDLE tt_OpenJobObjectW(DWORD access, BOOL inherit, c
 static TT_TRACE_NI WINAPI HANDLE tt_OpenJobObjectA(DWORD access, BOOL inherit, const char *name)
 { tt::A16 n(name); HANDLE h = open_job(access, inherit, n); TRACE_JOB("OpenJobObjectA", n, access, h, false); return h; }
 static DWORD spawn_job_error(NTSTATUS st) { return job_error(st); }
-DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uint32_t *out, int *life = nullptr);   /* hbroker.cpp */
 enum { JOB_IN, JOB_OUT, JOB_DENIED, JOB_QUOTA };   /* tt_job_serve's answers */
-constexpr uint32_t JOB_SERVE_IS_MEMBER = 0x80000002u;
 static bool job_live_member_locked(const job *j, pid_t pid)
 {
     if (pid == getpid()) return j->has_self;
@@ -5271,7 +5272,8 @@ static tt_object *member_object(pid_t pid)
 }
 /* HB_JOB (the broker's native thread): `sender`, a running member of our job `id`, created `child`. flags 1: it asks to break
  * away, 2: no job inside this one took the child, 4: this is its innermost job, 8: only the breakaway answer, before the
- * child exists (no child, no limit check); JOB_SERVE_IS_MEMBER: only whether `child` is in the job. *out: JOB_IN (it is in the job now),
+ * child exists (no child, no limit check); JOB_SERVE_IS_MEMBER: only whether `child` is in the job;
+ * JOB_SERVE_KILL_ON_CLOSE: a holder set or cleared that limit. *out: JOB_IN (it is in the job now),
  * JOB_OUT (it broke away, BREAKAWAY_OK / SILENT_BREAKAWAY_OK, or no such job or member: a job that ended keeps no one),
  * JOB_DENIED (CREATE_BREAKAWAY_FROM_JOB, no breakaway allowed), JOB_QUOTA (the active process limit,
  * JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT posted), as Windows decides at the child's creation. Always 0 (the answer is *out).
@@ -5288,6 +5290,17 @@ DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint3
             if (v > id && (!next || v < next)) next = v;
         }
         *out = next;
+        return 0;
+    }
+    if (flags == JOB_SERVE_KILL_ON_CLOSE) {   /* another holder set (child: the flag) or cleared it */
+        std::vector<job_send> lines;
+        tt::ScopedLock l(job_lock);
+        job *j = job_find_locked(id);
+        if (!j || j->owner) return 0;
+        j->limit_flags = (j->limit_flags & ~0x2000u) | ((DWORD)child & 0x2000u);
+        job_lifelines_locked(j, lines, true);
+        l.unlock();
+        job_lines_send(lines);
         return 0;
     }
     {   /* decided before the child is looked at: one that ended at once is refused all the same */
