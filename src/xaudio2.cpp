@@ -132,7 +132,10 @@ void adpcm_decode(const SrcFormat &f, const BYTE *in, float *out)
 void run_filter(const XAUDIO2_FILTER_PARAMETERS &p, std::vector<Svf> &st, float *buf, UINT32 frames, UINT32 ch)
 {
     if (st.size() < ch) st.resize(ch);
-    if (p.Type == LowPassFilter && p.Frequency >= 1.0f) return;   /* the default: no filtering */
+    if (p.Type == LowPassFilter && p.Frequency >= 1.0f) {   /* the default: no filtering. Closed later, the filter goes on from here */
+        if (frames) for (UINT32 c = 0; c < ch; c++) st[c] = { buf[(size_t)(frames - 1) * ch + c], 0 };
+        return;
+    }
     const float freq = p.Frequency, q = p.OneOverQ;
     for (UINT32 c = 0; c < ch; c++) {
         Svf &s = st[c];

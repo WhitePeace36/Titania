@@ -81,7 +81,7 @@ HRESULT set_sends(Engine *e, Voice *v, const XAUDIO2_VOICE_SENDS *sends, std::ve
     if (!sends) {   /* default: the mastering voice */
         if (v->kind == MASTER) return S_OK;
         if (!e->master) return XAUDIO2_E_INVALID_CALL;
-        ns.push_back({ e->master, 0, {}, {}, {} });
+        ns.push_back({ e->master, 0, {} });
     } else {
         if (!tt_mem_readable(sends, sizeof *sends)) return XAUDIO2_E_INVALID_CALL;
         XAUDIO2_VOICE_SENDS vs = {};
@@ -103,7 +103,7 @@ HRESULT set_sends(Engine *e, Voice *v, const XAUDIO2_VOICE_SENDS *sends, std::ve
                 return XAUDIO2_E_INVALID_CALL;
             for (Send &s : ns) if (s.dst == d) return XAUDIO2_E_INVALID_CALL;
             if (!ns.empty() && ns[0].dst->in_rate != d->in_rate) return XAUDIO2_E_INVALID_CALL;   /* one output rate */
-            ns.push_back({ d, sd.Flags, {}, {}, {} });
+            ns.push_back({ d, sd.Flags, {} });   /* (a {} for the filter made it one that lets nothing through) */
         }
     }
     if (v->kind == SOURCE && (v->flags & XAUDIO2_VOICE_NOSRC) && !ns.empty() && ns[0].dst->in_rate != v->in_rate) return XAUDIO2_E_INVALID_CALL;
