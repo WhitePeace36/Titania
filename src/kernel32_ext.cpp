@@ -6012,15 +6012,16 @@ namespace {
 HANDLE power_register(const pguid *setting, HANDLE recipient, const tt_power_subscribe *sub, tt_power_setting **slot)
 {
     int i = 0;
+    uint32_t id;
     {
         tt::ScopedLock l(power_lock);
         while (i < 256 && power_regs[i].used) i++;
         if (i == 256) return nullptr;
         power_regs[i].used = true; power_regs[i].suspend = !setting;
+        id = power_regs[i].listener = recipient ? tt_power_new_id() : 0;
     }
     *slot = &power_regs[i].setting;
-    power_regs[i].listener = recipient ? tt_power_new_id() : 0;
-    if (recipient) tt_power_listen(power_regs[i].listener, setting, sub ? nullptr : (HWND)recipient, sub ? nullptr : *slot, sub);
+    if (id) tt_power_listen(id, setting, sub ? nullptr : (HWND)recipient, sub ? nullptr : *slot, sub);
     return (HANDLE)(power_base + (uintptr_t)i * 4);
 }
 BOOL power_unregister(HANDLE h, bool suspend)

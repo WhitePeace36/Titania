@@ -11,7 +11,8 @@ struct tt_power_subscribe { ULONG (WINAPI *cb)(void *ctx, ULONG type, void *sett
 
 /* A recipient of sleep and wake-up (setting NULL) or of the setting's changes: a window (`slot` stays allocated: posted messages point
  * to it) or a callback, which also gets the setting's present value soon after the return. The caller keeps the new id before it
- * calls tt_power_listen: a callback may come, and end the registration, before that returns. The end waits for a callback that is
+ * gives out its handle and calls tt_power_listen: the registration may be ended before that (it does nothing then) or before that
+ * returns. Each new id needs its tt_power_unlisten. The end waits for a callback that is
  * running, 2 s at most: one that waits for the caller would never come back. */
 uint32_t tt_power_new_id();
 void tt_power_listen(uint32_t id, const void *setting, HWND hwnd, tt_power_setting *slot, const tt_power_subscribe *sub);

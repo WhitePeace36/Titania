@@ -293,6 +293,34 @@ static DWORD WINAPI register_self(void *arg)
     subscribe_t s = { called_self, arg };
     return reg_setting(&g_ac, DEVICE_NOTIFY_CALLBACK, &s, (HANDLE *)&((struct self *)arg)->handle);
 }
+/* PWT-1: another thread ends the registration as soon as it sees the handle: a breakpoint stops the registering one right behind the write */
+static struct self foreign;
+static HANDLE written, go_on;
+static LONG CALLBACK at_write(EXCEPTION_POINTERS *e)
+{
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
+    if (foreign.handle) { SetEvent(written); WaitForSingleObject(go_on, 2000); }   /* (0: only looked whether it can be written) */
+    e->ContextRecord->Dr6 = 0;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void ended_by_another(void)
+{
+    CONTEXT c = { .ContextFlags = CONTEXT_DEBUG_REGISTERS };
+    DWORD code = 99;
+    written = CreateEventW(NULL, FALSE, FALSE, NULL); go_on = CreateEventW(NULL, FALSE, FALSE, NULL);
+    void *veh = AddVectoredExceptionHandler(1, at_write);
+    HANDLE t = CreateThread(NULL, 0, register_self, &foreign, CREATE_SUSPENDED, NULL);
+    c.Dr0 = (DWORD_PTR)&foreign.handle;
+    c.Dr7 = 1 | 1 << 16 | (sizeof(void *) == 8 ? 2 : 3) << 18;   /* writes of a pointer */
+    CHECK(SetThreadContext(t, &c), "SetThreadContext");
+    ResumeThread(t);
+    CHECK(WaitForSingleObject(written, 1000) == 0, "not stopped at the write of the handle");
+    CHECK(unreg(foreign.handle) == ERROR_SUCCESS, "unregister from another thread");
+    SetEvent(go_on);
+    CHECK(WaitForSingleObject(t, 1000) == 0 && GetExitCodeThread(t, &code) && code == ERROR_SUCCESS, "the registration: %lu", code);
+    CloseHandle(t);
+    RemoveVectoredExceptionHandler(veh);
+}
 static void itself(void)
 {
     int early = 0;
@@ -316,7 +344,8 @@ static void itself(void)
         CloseHandle(t);
         CHECK(until_heard(&s->h, 1, 1000), "%d: no first value", i);
     }
-    printf("%d of %d came before the return\n", early, SELVES);
+    CHECK(early > 0, "none of %d callbacks came before the return", SELVES);
+    ended_by_another();
     tell("supply 0 42 Discharging 21000000 12000000");
     CHECK(until_heard(&cb_ac, 2, 1500) && cb_ac.value[1] == 1, "mains: %ld, %ld", cb_ac.n, cb_ac.value[1]);
     pump(50);
@@ -324,6 +353,7 @@ static void itself(void)
         CHECK(selves[i].ended == ERROR_SUCCESS && selves[i].h.n == 1, "%d: ended with %lu, called %ld times", i, selves[i].ended, selves[i].h.n);
         CHECK(unreg(selves[i].handle) != ERROR_SUCCESS, "%d: ended twice", i);
     }
+    CHECK(!foreign.h.n, "called %ld times after the end by another thread", foreign.h.n);
 }
 static void supply(void)
 {

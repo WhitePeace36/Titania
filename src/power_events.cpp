@@ -132,9 +132,11 @@ uint64_t supply_read() { return 1ull << 32 | tt_power_status_refresh(); }
 
 uint32_t tt_power_new_id()
 {
-    static std::atomic<uint32_t> last{0};
-    const uint32_t id = last.fetch_add(1, std::memory_order_relaxed) + 1;
-    return id ? id : tt_power_new_id();   /* (0: no listener) */
+    tt::ScopedLock l(lock);
+    static uint32_t last;
+    if (!++last) last = 1;   /* (0: no listener) */
+    listeners.push_back({ last, false, {}, nullptr, nullptr, {} });   /* (hears nothing: no setting, no recipient) */
+    return last;
 }
 void tt_power_listen(uint32_t id, const void *setting, HWND hwnd, tt_power_setting *slot, const tt_power_subscribe *sub)
 {
@@ -144,7 +146,9 @@ void tt_power_listen(uint32_t id, const void *setting, HWND hwnd, tt_power_setti
     {
         tt::NoSuspend region;
         tt::ScopedLock l(lock);
-        listeners.push_back(e);
+        const auto it = std::find_if(listeners.begin(), listeners.end(), [&](const Listener &x) { return x.id == id; });
+        if (it == listeners.end()) return;   /* another thread has ended the registration already */
+        *it = e;
     }
     if (supply && !supply_known.load()) {   /* what this registration tells: the thread compares with it when it listens */
         uint64_t none = 0;
