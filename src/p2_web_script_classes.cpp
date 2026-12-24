@@ -27,6 +27,7 @@
 #include "util/lru_map.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
+#include "util/stack_room.h"
 #include "util/str_conv.h"
 #include "util/url_pct.h"
 #include "util/win_path.h"
@@ -8142,8 +8143,9 @@ struct ScriptRuntimeState {
         if (--exec_depth > 0) { exec_tid = outer; return; }
         exec_depth = 0; exec_tid = 0;
         interrupt_has_custom_ei = false;
+        if (!is_vbscript) __atomic_store_n(&script_interrupted, 0u, __ATOMIC_RELEASE);   /* JScript runs the next script */
     }
-    uint32_t script_interrupted = 0; /* atomic: sticky until SetScriptState/Close */
+    uint32_t script_interrupted = 0; /* atomic: 1, JScript 2 when the site has had the error; VBScript: sticky until SetScriptState/Close */
     bool interrupt_has_custom_ei = false;
     HRESULT interrupt_scode = E_FAIL;
     WORD interrupt_wcode = 0;
@@ -8414,6 +8416,37 @@ static HRESULT script_raise_error(const std::shared_ptr<ScriptRuntimeState> &st,
                                   const std::u16string &desc, bool has_desc,
                                   const std::u16string &help_file = {}, DWORD help_ctx = 0,
                                   WORD wreserved = 0);
+constexpr size_t SCRIPT_STR_MAX = (size_t)1 << (sizeof(void *) == 8 ? 28 : 26);   /* characters of a text: more is "Out of memory" */
+constexpr size_t SCRIPT_ELEMS_MAX = 0x7FFFFFFF / sizeof(VARIANT);   /* elements of a VBScript array: more is "Out of memory" */
+constexpr size_t SCRIPT_DIMS_MAX = 60;             /* dimensions of a VBScript array, as documented */
+constexpr size_t SCRIPT_STACK_KEEP = 128 * 1024;   /* for one level of the interpreter and what it calls */
+constexpr ULONG SCRIPT_NO_LINES = 0xFFFFFFFFu;     /* a text without a place in the source (eval): errors are at the statement that runs it. For script_interrupted: the line JScript is at */
+static HRESULT script_out_of_stack(const std::shared_ptr<ScriptRuntimeState> &st)
+{
+    if (!st || !st->is_vbscript) return (HRESULT)0x800A001Cu; /* JS_E_STACK_OVERFLOW */
+    return script_raise_error(st, (HRESULT)0x800A001Cu /* MAKE_VBSERROR(28) */, u"Microsoft VBScript runtime error", true, u"Out of stack space", true);
+}
+static HRESULT script_out_of_memory(const std::shared_ptr<ScriptRuntimeState> &st)
+{
+    if (!st || !st->is_vbscript) return (HRESULT)0x800A0007u; /* JS_E_OUT_OF_MEMORY */
+    return script_raise_error(st, (HRESULT)0x800A0007u /* MAKE_VBSERROR(7) */, u"Microsoft VBScript runtime error", true, u"Out of memory", true);
+}
+/* Has the host stopped the script (InterruptScriptThread from its site, an object of its own or another thread)? *hr: what to return. */
+static bool script_interrupted(const std::shared_ptr<ScriptRuntimeState> &st, ULONG line, HRESULT *hr)
+{
+    if (__builtin_expect(!st || !__atomic_load_n(&st->script_interrupted, __ATOMIC_ACQUIRE), 1)) return false;
+    *hr = script_raise_interrupt(st, line);
+    return true;
+}
+/* The same before each turn of a loop, which the end of the engine (Close, SCRIPTSTATE_UNINITIALIZED) stops too. Nothing else ends a
+ * loop that the program does not end (bug: 100,000 turns in JScript, 10,000,000 in VBScript, and the script went on). */
+static bool script_stopped(const std::shared_ptr<ScriptRuntimeState> &st, ULONG line, HRESULT *hr)
+{
+    if (script_interrupted(st, line, hr)) return true;
+    if (!st || (!__atomic_load_n(&st->closed, __ATOMIC_ACQUIRE) && !__atomic_load_n(&st->uninitialized, __ATOMIC_ACQUIRE))) return false;
+    *hr = E_UNEXPECTED_;
+    return true;
+}
 static void script_js_normalize_var(VARIANT *v);
 static const char16_t *script_hresult_err_name(HRESULT hr);
 static void script_collect_garbage(const std::shared_ptr<ScriptRuntimeState> &st);
@@ -10819,6 +10852,9 @@ static void script_js_normalize_var(VARIANT *v)
 static std::u16string script_js_error_desc(const std::shared_ptr<ScriptRuntimeState> &st, HRESULT hr)
 {
     switch ((uint32_t)hr) {
+    case 0x800A0007u: return u"Out of memory";
+    case 0x800A001Cu: return u"Out of stack space";
+    case 0x800A13AAu: return u"Circular reference in value argument not supported";
     case 0x800A01BDu: return u"Object doesn't support this action";
     case 0x800A01B6u: return u"Object doesn't support this property or method";
     case 0x800A03EAu: return u"Syntax error";
@@ -10940,7 +10976,8 @@ static HRESULT script_raise_interrupt(const std::shared_ptr<ScriptRuntimeState> 
     std::u16string src, desc;
     bool has_src = false, has_desc = false;
     pthread_mutex_lock(&st->mu);
-    site_ref = st->site;
+    if (st->is_vbscript || __atomic_exchange_n(&st->script_interrupted, 2u, __ATOMIC_ACQ_REL) != 2u) site_ref = st->site;
+    if (line_num == SCRIPT_NO_LINES) line_num = st->cur_exec_line;
     src_ctx = st->cur_src_ctx;
     base_line = st->cur_start_line;
     if (st->interrupt_has_custom_ei) {
@@ -20023,7 +20060,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                             std::u16string cc_code;
                             ehr = js_preprocess_cc(st, ecode, &cc_code);
                             if (SUCCEEDED(ehr)) ehr = js_validate_compile(st, cc_code, false);
-                            if (SUCCEEDED(ehr)) ehr = script_eval_block(scope, st, cc_code, false, want_res ? out : nullptr, depth + 1);
+                            if (SUCCEEDED(ehr)) ehr = script_eval_block(scope, st, cc_code, false, want_res ? out : nullptr, depth + 1, depth > 0 ? SCRIPT_NO_LINES : 0);
                         }
                     }
                 }
@@ -20483,11 +20520,12 @@ static bool js_read_balanced(const std::u16string &code, size_t &i, char16_t ope
     return false;
 }
 
+static thread_local bool g_js_too_deep = false;   /* js_read_stmt did not read to the end; who calls it clears this */
 /* cond_close: index of the ')' closing the if/while/for/with condition this statement is the body of; a '/'
  * right after it starts a regex (the js_validate_compile rule) */
-static std::u16string js_read_stmt(const std::u16string &code, size_t &i, int depth = 0, size_t cond_close = std::u16string::npos)
+static std::u16string js_read_stmt(const std::u16string &code, size_t &i, size_t cond_close = std::u16string::npos)
 {
-    if (depth > 48) { i = code.size(); return u""; }
+    if (tt_stack_ends(SCRIPT_STACK_KEEP / 2)) { g_js_too_deep = true; i = code.size(); return u""; }
     js_skip_ws_comments(code, i);
     size_t n = code.size();
     if (i >= n) return u"";
@@ -20506,13 +20544,13 @@ static std::u16string js_read_stmt(const std::u16string &code, size_t &i, int de
         while (i < n && script_is_ident_char(code[i])) i++;
         std::u16string hdr;
         if (js_read_balanced(code, i, '(', ')', &hdr)) {
-            (void)js_read_stmt(code, i, depth + 1, i - 1);
+            (void)js_read_stmt(code, i, i - 1);
             if (is_if) {
                 size_t save = i;
                 js_skip_ws_comments(code, i);
                 if (i + 4 <= n && code.compare(i, 4, u"else") == 0 && (i + 4 == n || !script_is_ident_char(code[i + 4]))) {
                     i += 4;
-                    (void)js_read_stmt(code, i, depth + 1);
+                    (void)js_read_stmt(code, i);
                 } else {
                     i = save;
                 }
@@ -20877,7 +20915,8 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                               ScriptFlow *flow, int depth, const std::vector<ULONG> *line_nums = nullptr,
                               const std::vector<LONG> *stmt_cols = nullptr)
 {
-    if (depth > 32 || !scope) return S_OK;
+    if (!scope) return S_OK;
+    if (tt_stack_ends(SCRIPT_STACK_KEEP)) return script_out_of_stack(st);
     auto line_at = [&](size_t idx) -> ULONG {
         return (line_nums && idx < line_nums->size()) ? (*line_nums)[idx] : (ULONG)idx;
     };
@@ -21408,23 +21447,18 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                     if (FAILED(chr)) { tt_VariantClear(&col); return chr; }
                     bool col_err = (st && __atomic_load_n(&st->err_seq, __ATOMIC_ACQUIRE) != eseq);
                     bool valid_col = false;
-                    std::vector<VARIANT> items;
+                    const VARIANT *cells = nullptr;   /* of the array */
+                    uint64_t total = 0;
+                    IEnumVARIANT_ *en = nullptr;      /* or of the object: asked for each turn, so that Exit For ends an endless one */
                     if (!col_err && (col.vt & VT_ARRAY)) {
                         valid_col = true;
                         if (col.parray && tt_mem_readable(col.parray, sizeof(SAFEARRAY)) && (col.parray->fFeatures & 0x0800u /* FADF_VARIANT */) && col.parray->cDims >= 1 && col.parray->pvData) {
-                            uint64_t total = 1;
-                            for (USHORT d = 0; d < col.parray->cDims; d++) {
-                                uint64_t ce = col.parray->rgsabound[d].cElements;
-                                if (ce == 0 || total > 100000ULL / ce) { total = 0; break; }
-                                total *= ce;
-                            }
-                            if (total > 0 && tt_mem_readable(col.parray->pvData, (size_t)(total * sizeof(VARIANT)))) {
-                                const VARIANT *cells = static_cast<const VARIANT *>(col.parray->pvData);
-                                for (uint64_t k = 0; k < total && items.size() < 10000; k++) {
-                                    VARIANT iv; tt_VariantInit(&iv);
-                                    if (tt_VariantCopy(&iv, &cells[k]) >= 0) items.push_back(iv);
-                                    else tt_VariantClear(&iv);
-                                }
+                            size_t bytes = sizeof(VARIANT);
+                            bool fits = true;
+                            for (USHORT d = 0; d < col.parray->cDims; d++) fits = fits && tt::checked_mul(bytes, (size_t)col.parray->rgsabound[d].cElements, &bytes);
+                            if (fits && bytes && tt_mem_readable(col.parray->pvData, bytes)) {
+                                cells = static_cast<const VARIANT *>(col.parray->pvData);
+                                total = bytes / sizeof(VARIANT);
                             }
                         }
                     } else if (!col_err && col.vt == VT_DISPATCH && col.pdispVal && probe_com_vtable(col.pdispVal, 7)) {
@@ -21445,21 +21479,12 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                         if (ei0.bstrDescription) tt_SysFreeString(ei0.bstrDescription);
                         if (ei0.bstrHelpFile) tt_SysFreeString(ei0.bstrHelpFile);
                         if (SUCCEEDED(ehr) && (ev.vt == VT_UNKNOWN || ev.vt == VT_DISPATCH) && ev.punkVal) {
-                            IEnumVARIANT_ *en = nullptr;
-                            if (SUCCEEDED(ev.punkVal->QueryInterface(IID_IEnumVARIANT_, (void **)&en)) && en) {
-                                valid_col = true;
-                                for (int k = 0; k < 10000; k++) {
-                                    VARIANT iv; tt_VariantInit(&iv);
-                                    if (en->Next(1, &iv, nullptr) != S_OK) { tt_VariantClear(&iv); break; }
-                                    items.push_back(iv);
-                                }
-                                en->Release();
-                            }
+                            if (SUCCEEDED(ev.punkVal->QueryInterface(IID_IEnumVARIANT_, (void **)&en)) && en) valid_col = true;
                         }
                         tt_VariantClear(&ev);
                     }
-                    tt_VariantClear(&col);
                     if (!valid_col) {
+                        tt_VariantClear(&col);
                         if (!col_err) {
                             HRESULT ehr = script_raise_error(st, (HRESULT)0x800A01C3u /* MAKE_VBSERROR(451) */,
                                                              u"Microsoft VBScript runtime error", true,
@@ -21481,24 +21506,26 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                             if (FAILED(ehr)) return ehr;
                         }
                     } else {
-                        bool fe_broke = false;
-                        for (auto &iv : items) {
-                            if (st && __atomic_load_n(&st->script_interrupted, __ATOMIC_ACQUIRE)) {
-                                for (auto &x : items) tt_VariantClear(&x);
-                                return script_raise_interrupt(st, line_at(body_s < end_i ? body_s : li));
-                            }
+                        bool fe_broke = false, stopped = false;
+                        HRESULT hr = S_OK;
+                        for (uint64_t k = 0;; k++) {
+                            if (script_stopped(st, line_at(body_s < end_i ? body_s : li), &hr)) { stopped = true; break; }
+                            VARIANT iv; tt_VariantInit(&iv);
+                            if (en ? en->Next(1, &iv, nullptr) != S_OK : k >= total) { tt_VariantClear(&iv); break; }
+                            if (!en && tt_VariantCopy(&iv, &cells[k]) < 0) continue;
                             scope->set_member(vnm, iv, true);
+                            tt_VariantClear(&iv);
                             ScriptFlow lf;
-                            HRESULT hr = vbs_eval_lines(scope, st, lines, body_s, body_e, &lf, depth + 1, line_nums, stmt_cols);
-                            if (FAILED(hr)) { for (auto &x : items) tt_VariantClear(&x); return hr; }
-                            if (lf.kind == ScriptFlow::BREAK) { fe_broke = true; break; }
-                            if (lf.kind == ScriptFlow::RETURN) {
+                            hr = vbs_eval_lines(scope, st, lines, body_s, body_e, &lf, depth + 1, line_nums, stmt_cols);
+                            if (FAILED(hr) || lf.kind == ScriptFlow::BREAK || lf.kind == ScriptFlow::RETURN) {
                                 fe_broke = true;
-                                if (flow) { flow->kind = ScriptFlow::RETURN; tt_VariantCopy(&flow->val, &lf.val); }
+                                if (SUCCEEDED(hr) && lf.kind == ScriptFlow::RETURN && flow) { flow->kind = ScriptFlow::RETURN; tt_VariantCopy(&flow->val, &lf.val); }
                                 break;
                             }
                         }
-                        for (auto &x : items) tt_VariantClear(&x);
+                        if (en) en->Release();
+                        tt_VariantClear(&col);
+                        if (FAILED(hr) || stopped) return hr;
                         if (!fe_broke) {
                             VARIANT ev; tt_VariantInit(&ev);
                             scope->set_member(vnm, ev, true);
@@ -21549,9 +21576,8 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                     script_to_number(sv, &cur, true); script_to_number(ev, &lim, true); script_to_number(stv, &step, true);
                     tt_VariantClear(&sv); tt_VariantClear(&ev); tt_VariantClear(&stv);
                     bool for_err_break = false;
-                    for (int iter = 0; iter < 10000000; iter++) {
-                        if (st && __atomic_load_n(&st->script_interrupted, __ATOMIC_ACQUIRE))
-                            return script_raise_interrupt(st, line_at(body_s < end_i ? body_s : li));
+                    for (unsigned iter = 0;; iter++) {
+                        if (HRESULT ihr; script_stopped(st, line_at(body_s < end_i ? body_s : li), &ihr)) return ihr;
                         if ((iter & 1023) == 1023) sched_yield();
                         if (step >= 0.0 ? (cur > lim) : (cur < lim)) break;
                         VARIANT cv; script_set_number(&cv, cur, true);
@@ -21620,9 +21646,8 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                 tt_VariantClear(&cv);
                 return until ? !b : b;
             };
-            for (int iter = 0; iter < 10000000; iter++) {
-                if (st && __atomic_load_n(&st->script_interrupted, __ATOMIC_ACQUIRE))
-                    return script_raise_interrupt(st, line_at(body_s < end_i ? body_s : li));
+            for (unsigned iter = 0;; iter++) {
+                if (HRESULT ihr; script_stopped(st, line_at(body_s < end_i ? body_s : li), &ihr)) return ihr;
                 if ((iter & 1023) == 1023) sched_yield();
                 HRESULT chr = S_OK;
                 bool cerr = false;
@@ -21755,9 +21780,8 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
             size_t body_s = li + 1, body_e = j;
             std::u16string ce = script_trim(rest.substr(6));
             li = j;
-            for (int iter = 0; iter < 10000000; iter++) {
-                if (st && __atomic_load_n(&st->script_interrupted, __ATOMIC_ACQUIRE))
-                    return script_raise_interrupt(st, line_at(body_s < end_i ? body_s : li));
+            for (unsigned iter = 0;; iter++) {
+                if (HRESULT ihr; script_stopped(st, line_at(body_s < end_i ? body_s : li), &ihr)) return ihr;
                 if ((iter & 1023) == 1023) sched_yield();
                 VARIANT cv; tt_VariantInit(&cv);
                 uint64_t eseq = st ? __atomic_load_n(&st->err_seq, __ATOMIC_ACQUIRE) : 0;
@@ -22965,7 +22989,8 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
 {
     ScriptDepthGuard dg;
     if (!dg.ok) return (st && !st->is_vbscript) ? (HRESULT)0x800A001Cu : E_FAIL;
-    if (depth > 32 || !scope) return S_OK;
+    if (!scope) return S_OK;
+    if (tt_stack_ends(SCRIPT_STACK_KEEP)) return script_out_of_stack(st);
     bool vbs = st && st->is_vbscript;
     if (is_expr) {
         if (!vbs) {
@@ -22973,7 +22998,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
             script_split_top(code, ';', stmts, false);
             if (stmts.size() > 1) {
                 for (size_t i = 0; i + 1 < stmts.size(); i++) {
-                    HRESULT hr = script_eval_block_flow(scope, st, stmts[i], false, nullptr, flow, depth + 1);
+                    HRESULT hr = script_eval_block_flow(scope, st, stmts[i], false, nullptr, flow, depth + 1, depth > 0 ? SCRIPT_NO_LINES : 0, 0);
                     if (FAILED(hr) || (flow && flow->kind != ScriptFlow::NONE)) return hr;
                 }
                 return script_eval_expr(scope, st, stmts.back(), out, depth + 1);
@@ -23135,24 +23160,41 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
         }
     }
 
-    auto set_pos = [&](size_t idx) {
-        if (!st || depth > 1) return;
-        ULONG ln = line_offset;
-        size_t ls = 0;
-        for (size_t k = 0; k < idx && k < n; k++) {
-            if (code[k] == '\n') { ln++; ls = k + 1; }
-        }
-        pthread_mutex_lock(&st->mu);
-        st->cur_exec_line = ln;
-        st->cur_exec_col = (LONG)(idx - ls) + (ln == line_offset ? col_offset : 0);
-        pthread_mutex_unlock(&st->mu);
+    /* where a place in `code` is in the source (counted on from the line of the last one asked for) */
+    struct Place { ULONG line; LONG col; };
+    size_t line_start = 0, line_end = code.find(u'\n');
+    ULONG line_num = line_offset;
+    auto place = [&](size_t idx) -> Place {
+        if (line_offset == SCRIPT_NO_LINES) return { SCRIPT_NO_LINES, 0 };
+        if (idx < line_start) { line_start = 0; line_end = code.find(u'\n'); line_num = line_offset; }
+        for (; line_end < idx; line_end = code.find(u'\n', line_start)) { line_num++; line_start = line_end + 1; }
+        return { line_num, (LONG)(idx - line_start) + (line_num == line_offset ? col_offset : 0) };
+    };
+    auto set_place = [&](const Place &p) {
+        if (!st || p.line == SCRIPT_NO_LINES) return;
+        __atomic_store_n(&st->cur_exec_line, p.line, __ATOMIC_RELAXED);   /* (without the lock: at each statement) */
+        __atomic_store_n(&st->cur_exec_col, p.col, __ATOMIC_RELAXED);
+    };
+    auto set_pos = [&](size_t idx) { set_place(place(idx)); };
+    /* a block, or the body of a statement, that starts at p */
+    auto run = [&](const std::u16string &text, const Place &p, VARIANT *res, ScriptFlow *fl) {
+        return script_eval_block_flow(scope, st, text, false, res, fl, depth + 1, p.line, p.col);
     };
     size_t i = 0;
+    bool too_deep = false;
+    /* the statement that follows, as js_read_stmt reads it, and its place */
+    auto read_body = [&](Place *p, size_t cond_close = std::u16string::npos) -> std::u16string {
+        js_skip_ws_comments(code, i);
+        *p = place(i);
+        std::u16string text = js_read_stmt(code, i, cond_close);
+        if (__builtin_expect(g_js_too_deep, 0)) { g_js_too_deep = false; too_deep = true; }
+        return text;
+    };
     while (i < n) {
         if (flow && flow->kind != ScriptFlow::NONE) return S_OK;
         js_skip_ws_comments(code, i);
         if (i >= n) break;
-        set_pos(i);
+        if (HRESULT ihr; script_interrupted(st, SCRIPT_NO_LINES, &ihr)) return ihr;
 
         /* Optional statement label prefix(es): label1: label2: stmt */
         std::vector<std::u16string> stmt_labels;
@@ -23174,6 +23216,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
             break;
         }
         if (i >= n) break;
+        const size_t stmt_pos = i;
         set_pos(i);
         auto label_matches = [&](const std::u16string &lbl) -> bool {
             for (const auto &s : stmt_labels) if (s == lbl) return true;
@@ -23184,12 +23227,13 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
         if (code[i] == '{') {
             std::u16string blk;
             if (js_read_balanced(code, i, '{', '}', &blk)) {
+                const Place p = place(i - 1 - blk.size());
                 if (stmt_labels.empty()) {
-                    HRESULT hr = script_eval_block_flow(scope, st, blk, false, out, flow, depth + 1);
+                    HRESULT hr = run(blk, p, out, flow);
                     if (FAILED(hr)) return hr;
                 } else {
                     ScriptFlow bf;
-                    HRESULT hr = script_eval_block_flow(scope, st, blk, false, out, &bf, depth + 1);
+                    HRESULT hr = run(blk, p, out, &bf);
                     if (FAILED(hr)) return hr;
                     if (bf.kind == ScriptFlow::BREAK && !bf.label.empty() && label_matches(bf.label)) {
                         /* break matched this labeled block */
@@ -23267,11 +23311,12 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
             i += 2;
             std::u16string cond_s;
             if (js_read_balanced(code, i, '(', ')', &cond_s)) {
-                std::u16string then_s = js_read_stmt(code, i, 0, i - 1);
+                Place then_p, else_p = {};
+                std::u16string then_s = read_body(&then_p, i - 1);
                 std::u16string else_s;
                 size_t save = i;
                 js_skip_ws_comments(code, i);
-                if (match_kw(u"else", 4)) { i += 4; else_s = js_read_stmt(code, i); }
+                if (match_kw(u"else", 4)) { i += 4; else_s = read_body(&else_p); }
                 else i = save;
                 VARIANT cv; tt_VariantInit(&cv);
                 HRESULT hr = script_eval_expr(scope, st, cond_s, &cv, depth + 1);
@@ -23280,7 +23325,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                 tt_VariantClear(&cv);
                 const std::u16string &br = take ? then_s : else_s;
                 if (!br.empty()) {
-                    hr = script_eval_block_flow(scope, st, br, false, out, flow, depth + 1);
+                    hr = run(br, take ? then_p : else_p, out, flow);
                     if (FAILED(hr)) return hr;
                 }
                 continue;
@@ -23289,11 +23334,16 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
 
         /* while (cond) stmt */
         if (match_kw(u"while", 5)) {
+            const size_t head = i;
             i += 5;
             std::u16string cond_s;
             if (js_read_balanced(code, i, '(', ')', &cond_s)) {
-                std::u16string body_s = js_read_stmt(code, i, 0, i - 1);
-                for (int iter = 0; iter < 100000; iter++) {
+                Place body_p;
+                const Place head_p = place(head);
+                std::u16string body_s = read_body(&body_p, i - 1);
+                for (;;) {
+                    if (HRESULT ihr; script_stopped(st, SCRIPT_NO_LINES, &ihr)) return ihr;
+                    set_place(head_p);
                     VARIANT cv; tt_VariantInit(&cv);
                     HRESULT hr = script_eval_expr(scope, st, cond_s, &cv, depth + 1);
                     if (FAILED(hr)) { tt_VariantClear(&cv); return hr; }
@@ -23301,7 +23351,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                     tt_VariantClear(&cv);
                     if (!b) break;
                     ScriptFlow lf;
-                    hr = script_eval_block_flow(scope, st, body_s, false, nullptr, &lf, depth + 1);
+                    hr = run(body_s, body_p, nullptr, &lf);
                     if (FAILED(hr)) return hr;
                     if (lf.kind == ScriptFlow::BREAK) {
                         if (lf.label.empty() || label_matches(lf.label)) break;
@@ -23325,14 +23375,16 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
         /* do stmt while (cond) */
         if (match_kw(u"do", 2)) {
             i += 2;
-            std::u16string body_s = js_read_stmt(code, i);
+            Place body_p;
+            std::u16string body_s = read_body(&body_p);
             js_skip_ws_comments(code, i);
-            size_t while_pos = i;
+            const Place while_p = place(i);
             std::u16string cond_s;
             if (match_kw(u"while", 5)) { i += 5; js_read_balanced(code, i, '(', ')', &cond_s); }
-            for (int iter = 0; iter < 100000; iter++) {
+            for (;;) {
+                if (HRESULT ihr; script_stopped(st, SCRIPT_NO_LINES, &ihr)) return ihr;
                 ScriptFlow lf;
-                HRESULT hr = script_eval_block_flow(scope, st, body_s, false, nullptr, &lf, depth + 1);
+                HRESULT hr = run(body_s, body_p, nullptr, &lf);
                 if (FAILED(hr)) return hr;
                 if (lf.kind == ScriptFlow::BREAK) {
                     if (lf.label.empty() || label_matches(lf.label)) break;
@@ -23349,7 +23401,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                     if (flow) flow->copy_from(lf);
                     return S_OK;
                 }
-                set_pos(while_pos);
+                set_place(while_p);
                 VARIANT cv; tt_VariantInit(&cv);
                 hr = script_eval_expr(scope, st, cond_s, &cv, depth + 1);
                 if (FAILED(hr)) { tt_VariantClear(&cv); return hr; }
@@ -23367,7 +23419,8 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
             size_t hdr_start = (i < n && code[i] == '(') ? i + 1 : i;
             std::u16string hdr;
             if (js_read_balanced(code, i, '(', ')', &hdr)) {
-                std::u16string body_s = js_read_stmt(code, i, 0, i - 1);
+                Place body_p;
+                std::u16string body_s = read_body(&body_p, i - 1);
                 std::vector<std::u16string> hparts;
                 script_split_top(hdr, ';', hparts, false);
                 if (hparts.size() == 3) {
@@ -23376,22 +23429,23 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                         while (lead < part.size() && (part[lead] == ' ' || part[lead] == '\t' || part[lead] == '\r' || part[lead] == '\n')) lead++;
                         return base_off + lead;
                     };
-                    size_t p0_off = trim_off(hdr_start, hparts[0]);
-                    size_t p1_off = trim_off(hdr_start + hparts[0].size() + 1, hparts[1]);
-                    size_t p2_off = trim_off(hdr_start + hparts[0].size() + 1 + hparts[1].size() + 1, hparts[2]);
+                    const Place p0 = place(trim_off(hdr_start, hparts[0]));
+                    const Place p1 = place(trim_off(hdr_start + hparts[0].size() + 1, hparts[1]));
+                    const Place p2 = place(trim_off(hdr_start + hparts[0].size() + 1 + hparts[1].size() + 1, hparts[2]));
                     std::u16string init_s = script_trim(hparts[0]);
                     if (!init_s.empty()) {
-                        set_pos(p0_off);
+                        set_place(p0);
                         HRESULT hr = (init_s.size() > 3 && init_s.compare(0, 3, u"var") == 0 && !script_is_ident_char(init_s[3]))
-                            ? script_eval_block_flow(scope, st, init_s, false, nullptr, flow, depth + 2)
+                            ? run(init_s, p0, nullptr, flow)
                             : script_eval_expr(scope, st, init_s, nullptr, depth + 1);
                         if (FAILED(hr)) return hr;
                     }
                     std::u16string cond_s = script_trim(hparts[1]);
                     std::u16string step_s = script_trim(hparts[2]);
-                    for (int iter = 0; iter < 100000; iter++) {
+                    for (;;) {
+                        if (HRESULT ihr; script_stopped(st, SCRIPT_NO_LINES, &ihr)) return ihr;
                         if (!cond_s.empty()) {
-                            set_pos(p1_off);
+                            set_place(p1);
                             VARIANT cv; tt_VariantInit(&cv);
                             HRESULT hr = script_eval_expr(scope, st, cond_s, &cv, depth + 1);
                             if (FAILED(hr)) { tt_VariantClear(&cv); return hr; }
@@ -23400,7 +23454,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                             if (!b) break;
                         }
                         ScriptFlow lf;
-                        HRESULT hr = script_eval_block_flow(scope, st, body_s, false, nullptr, &lf, depth + 1);
+                        HRESULT hr = run(body_s, body_p, nullptr, &lf);
                         if (FAILED(hr)) return hr;
                         if (lf.kind == ScriptFlow::BREAK) {
                             if (lf.label.empty() || label_matches(lf.label)) break;
@@ -23418,7 +23472,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                             return S_OK;
                         }
                         if (!step_s.empty()) {
-                            set_pos(p2_off);
+                            set_place(p2);
                             HRESULT shr = script_eval_expr(scope, st, step_s, nullptr, depth + 1);
                             if (FAILED(shr)) return shr;
                         }
@@ -23447,7 +23501,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                                 auto own_k = sd->list_enumerable_keys();
                                 for (auto &k : own_k) if (seen.insert(k).second) keys.push_back(std::move(k));
                                 ComBox<ScriptDispatchObj> cur = sd->get_proto();
-                                for (int hop = 0; cur && hop < 16; hop++) {
+                                while (cur) {
                                     auto pk = cur->ptr->list_enumerable_keys();
                                     for (auto &k : pk) if (seen.insert(k).second) keys.push_back(std::move(k));
                                     cur = cur->ptr->get_proto();
@@ -23457,7 +23511,8 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                                 IDispatchEx_ *dex = nullptr;
                                 if (SUCCEEDED(guest_qi(obj.pdispVal, IID_IDispatchEx_, (void **)&dex)) && dex && probe_com_vtable(dex, 14)) {
                                     DISPID cur_id = -1 /* DISPID_STARTENUM */;
-                                    for (size_t guard = 0; guard < 10000; guard++) {
+                                    HRESULT ehr;
+                                    while (!script_stopped(st, SCRIPT_NO_LINES, &ehr)) {
                                         DISPID next_id = -1;
                                         HRESULT nhr;
                                         { tt::AppCall app; nhr = dex->GetNextDispID(script_host_grfdex(st, 1u /* fdexEnumDefault */), cur_id, &next_id); }
@@ -23480,11 +23535,12 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                         }
                         tt_VariantClear(&obj);
                         for (const auto &k : keys) {
+                            if (HRESULT ihr; script_stopped(st, SCRIPT_NO_LINES, &ihr)) return ihr;
                             VARIANT kv; tt_VariantInit(&kv); kv.vt = VT_BSTR; kv.bstrVal = alloc_bstr(k);
                             scope->set_member(lhs, kv, true);
                             tt_VariantClear(&kv);
                             ScriptFlow lf;
-                            HRESULT hr = script_eval_block_flow(scope, st, body_s, false, nullptr, &lf, depth + 1);
+                            HRESULT hr = run(body_s, body_p, nullptr, &lf);
                             if (FAILED(hr)) return hr;
                             if (lf.kind == ScriptFlow::BREAK) {
                                 if (lf.label.empty() || label_matches(lf.label)) break;
@@ -23512,8 +23568,8 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
             i += 4;
             std::u16string wexpr;
             if (js_read_balanced(code, i, '(', ')', &wexpr)) {
-                size_t wclose = i - 1;
-                std::u16string body_s = js_read_stmt(code, i, depth + 1, wclose);
+                Place body_p;
+                std::u16string body_s = read_body(&body_p, i - 1);
                 VARIANT wobj; tt_VariantInit(&wobj);
                 HRESULT whr = script_eval_expr(scope, st, wexpr, &wobj, depth + 1);
                 if (FAILED(whr)) { tt_VariantClear(&wobj); return whr; }
@@ -23531,7 +23587,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                     pushed = true;
                 }
                 tt_VariantClear(&wobj);
-                HRESULT hr = script_eval_block_flow(scope, st, body_s, false, out, flow, depth + 1);
+                HRESULT hr = run(body_s, body_p, out, flow);
                 if (pushed) {
                     ComBox<IDispatch> popped;
                     pthread_mutex_lock(&st->mu);
@@ -23554,6 +23610,8 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
             std::u16string try_blk, catch_var, catch_blk, fin_blk;
             bool has_catch = false, has_fin = false;
             if (js_read_balanced(code, i, '{', '}', &try_blk)) {
+                const Place try_p = place(i - 1 - try_blk.size());
+                Place catch_p = {}, fin_p = {};
                 size_t save = i;
                 js_skip_ws_comments(code, i);
                 if (match_kw(u"catch", 5)) {
@@ -23561,6 +23619,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                     js_read_balanced(code, i, '(', ')', &catch_var);
                     catch_var = script_trim(catch_var);
                     has_catch = js_read_balanced(code, i, '{', '}', &catch_blk);
+                    if (has_catch) catch_p = place(i - 1 - catch_blk.size());
                 } else i = save;
                 save = i;
                 js_skip_ws_comments(code, i);
@@ -23569,10 +23628,12 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                     fin_pos = i;
                     i += 7;
                     has_fin = js_read_balanced(code, i, '{', '}', &fin_blk);
+                    if (has_fin) fin_p = place(i - 1 - fin_blk.size());
                 } else i = save;
 
                 ScriptFlow tf;
-                HRESULT hr = script_eval_block_flow(scope, st, try_blk, false, out, &tf, depth + 1);
+                HRESULT hr = run(try_blk, try_p, out, &tf);
+                if (HRESULT ihr; script_interrupted(st, SCRIPT_NO_LINES, &ihr)) return ihr;   /* the script does not catch that */
                 if (has_catch && (FAILED(hr) || tf.kind == ScriptFlow::THROW)) {
                     VarBox pending_tv;
                     bool had_pending = false;
@@ -23609,27 +23670,21 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                         }
                     }
                     tf.reset();
-                    hr = script_eval_block_flow(scope, st, catch_blk, false, out, &tf, depth + 1);
+                    hr = run(catch_blk, catch_p, out, &tf);
                 }
                 if (has_fin) {
                     LONG saved_col = 0;
                     if (st) { pthread_mutex_lock(&st->mu); saved_col = st->cur_exec_col; pthread_mutex_unlock(&st->mu); }
-                    ULONG fin_ln = line_offset;
-                    for (size_t k = 0; k < fin_pos && k < n; k++) if (code[k] == '\n') fin_ln++;
+                    const ULONG fin_ln = place(fin_pos).line;
                     ScriptFlow ff;
-                    HRESULT fhr = script_eval_block_flow(scope, st, fin_blk, false, out, &ff, depth + 1, fin_ln);
+                    HRESULT fhr = run(fin_blk, fin_p, out, &ff);
                     if (FAILED(fhr)) return fhr;
                     if (ff.kind != ScriptFlow::NONE) {
                         if (ff.kind == ScriptFlow::BREAK && !ff.label.empty() && label_matches(ff.label)) continue;
                         if (flow) flow->copy_from(ff);
                         return S_OK;
                     }
-                    if (st && (FAILED(hr) || tf.kind == ScriptFlow::THROW)) {
-                        pthread_mutex_lock(&st->mu);
-                        st->cur_exec_line = fin_ln;
-                        st->cur_exec_col = saved_col;
-                        pthread_mutex_unlock(&st->mu);
-                    }
+                    if (FAILED(hr) || tf.kind == ScriptFlow::THROW) set_place({ fin_ln, saved_col });
                 }
                 if (FAILED(hr)) return hr;
                 if (tf.kind != ScriptFlow::NONE) {
@@ -23657,7 +23712,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                 HRESULT ehr = script_eval_expr(scope, st, expr_s, &sv, depth + 1);
                 if (FAILED(ehr)) { tt_VariantClear(&sv); return ehr; }
                 /* Simple case/default scanner */
-                struct SwCase { bool is_def; std::u16string val_expr; std::u16string body; size_t kw_off; };
+                struct SwCase { bool is_def; std::u16string val_expr; std::u16string body; size_t kw_off, body_off; };
                 std::vector<SwCase> cases;
                 size_t si = 0, sn = blk.size();
                 while (si < sn) {
@@ -23683,7 +23738,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                         script_scan_step(blk, si, bp, bb, bc, bq, false);
                         si++;
                     }
-                    cases.push_back({ is_d, ve, blk.substr(bstart, si - bstart), kw_off });
+                    cases.push_back({ is_d, ve, blk.substr(bstart, si - bstart), kw_off, blk_start + bstart });
                 }
                 size_t match_idx = cases.size(), def_idx = cases.size();
                 for (size_t ci = 0; ci < cases.size(); ci++) {
@@ -23700,7 +23755,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                 if (match_idx == cases.size()) match_idx = def_idx;
                 for (size_t ci = match_idx; ci < cases.size(); ci++) {
                     ScriptFlow lf;
-                    HRESULT hr = script_eval_block_flow(scope, st, cases[ci].body, false, nullptr, &lf, depth + 1);
+                    HRESULT hr = run(cases[ci].body, place(cases[ci].body_off), nullptr, &lf);
                     if (FAILED(hr)) return hr;
                     if (lf.kind == ScriptFlow::BREAK) {
                         if (lf.label.empty() || label_matches(lf.label)) break;
@@ -23718,9 +23773,10 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
 
         /* Read simple statement up to top-level ';' or '\n' */
         size_t stmt_start = i;
-        std::u16string stmt = js_read_stmt(code, i);
+        Place stmt_p;
+        std::u16string stmt = read_body(&stmt_p);
         if (stmt.empty()) continue;
-        set_pos(stmt_start);
+        if (stmt_start != stmt_pos) set_place(stmt_p);
 
         if (stmt == u"break" || (stmt.size() > 6 && stmt.compare(0, 6, u"break ") == 0)) {
             std::u16string lbl = stmt.size() > 6 ? script_trim(stmt.substr(6)) : u"";
@@ -23810,7 +23866,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
         HRESULT hr = script_eval_expr(scope, st, stmt, out, depth + 1);
         if (FAILED(hr)) return hr;
     }
-    return S_OK;
+    return too_deep ? script_out_of_stack(st) : S_OK;
 }
 
 static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr<ScriptRuntimeState> &st,
@@ -25832,7 +25888,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         std::vector<ScriptNamedItem> old_items;
         if (rt_) {
             pthread_mutex_lock(&rt_->mu);
-            rt_->closed = true;
+            __atomic_store_n(&rt_->closed, true, __ATOMIC_RELEASE);
             rt_->vct = nullptr;
             rt_->vct_refs = nullptr;
             old_site.swap(rt_->site);
@@ -27310,7 +27366,7 @@ public:
             pending_scripts_ = persistent_scripts_;
             pthread_mutex_lock(&rt_->mu);
             rt_->global_scope = next_gd;
-            rt_->uninitialized = true;
+            __atomic_store_n(&rt_->uninitialized, true, __ATOMIC_RELEASE);
             __atomic_store_n(&rt_->script_interrupted, 0u, __ATOMIC_RELEASE);
             rt_->interrupt_has_custom_ei = false;
             rt_->option_explicit = false;
@@ -27538,7 +27594,7 @@ public:
         pending_scripts_.clear();
         pthread_mutex_unlock(&mu_);
         pthread_mutex_lock(&rt_->mu);
-        rt_->closed = true;
+        __atomic_store_n(&rt_->closed, true, __ATOMIC_RELEASE);
         __atomic_store_n(&rt_->script_interrupted, 0u, __ATOMIC_RELEASE);
         rt_->interrupt_has_custom_ei = false;
         rt_->option_explicit = false;

@@ -1,0 +1,323 @@
+/* JScript and VBScript: no loop, array, text or expression ends silently at a number (SSPD-1 to SSPD-8, RSSP-1, RSSP-2).
+ *   test_script_limits_1440 turns | arrays | json | expr | vbs | cells | stop | place
+ *   test_script_limits_1440 cost put|get N     (for tests/count_instructions.py) */
+#define COBJMACROS
+#include <windows.h>
+#include <ole2.h>
+#include <oleauto.h>
+#include <activscp.h>
+#include <dispex.h>
+#include <ocidl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fails;
+#define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static const GUID clsid_js = { 0xF414C260, 0x6AC0, 0x11CF, { 0xB6, 0xD1, 0x00, 0xAA, 0x00, 0xBB, 0xBB, 0x58 } };
+static const GUID clsid_vbs = { 0xB54F3741, 0x5B07, 0x11CF, { 0xA4, 0xB0, 0x00, 0xAA, 0x00, 0x4A, 0x55, 0xE8 } };
+static const GUID iid_script = { 0xBB1A2AE1, 0xA4F9, 0x11CF, { 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64 } };
+static const GUID iid_property = { 0x4954E0D0, 0xFBC7, 0x11D1, { 0x84, 0x10, 0x00, 0x60, 0x08, 0xC3, 0xFB, 0xFC } };
+#ifdef _WIN64
+static const GUID iid_parse = { 0xC7EF7658, 0xE1EE, 0x480E, { 0x97, 0xEA, 0xD5, 0x2C, 0xB4, 0xD7, 0x6D, 0x17 } };
+#else
+static const GUID iid_parse = { 0xBB1A2AE2, 0xA4F9, 0x11CF, { 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64 } };
+#endif
+
+/* the program's own object in the scripts: stop() interrupts the script that calls it, finish() closes its engine, an endless collection */
+static IActiveScript *engine; static IActiveScriptParse *parse;
+static int asked;   /* of the collection */
+static HRESULT WINAPI e_qi(IEnumVARIANT *e, REFIID iid, void **out) { if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IEnumVARIANT)) { *out = e; return S_OK; } *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI e_ref(IEnumVARIANT *e) { (void)e; return 1; }
+static HRESULT WINAPI e_next(IEnumVARIANT *e, ULONG n, VARIANT *v, ULONG *got) { (void)e; if (n != 1) return E_INVALIDARG; V_VT(v) = VT_I4; V_I4(v) = ++asked; if (got) *got = 1; return S_OK; }
+static HRESULT WINAPI e_skip(IEnumVARIANT *e, ULONG n) { (void)e; (void)n; return S_OK; }
+static HRESULT WINAPI e_reset(IEnumVARIANT *e) { (void)e; return S_OK; }
+static HRESULT WINAPI e_clone(IEnumVARIANT *e, IEnumVARIANT **o) { (void)e; *o = NULL; return E_NOTIMPL; }
+static IEnumVARIANTVtbl enum_vtbl = { e_qi, e_ref, e_ref, e_next, e_skip, e_reset, e_clone };
+static IEnumVARIANT endless = { &enum_vtbl };
+static HRESULT WINAPI h_qi(IDispatch *d, REFIID iid, void **out) { if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IDispatch)) { *out = d; return S_OK; } *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI h_ref(IDispatch *d) { (void)d; return 1; }
+static HRESULT WINAPI h_count(IDispatch *d, UINT *n) { (void)d; *n = 0; return S_OK; }
+static HRESULT WINAPI h_info(IDispatch *d, UINT i, LCID l, ITypeInfo **t) { (void)d; (void)i; (void)l; *t = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI h_names(IDispatch *d, REFIID iid, LPOLESTR *w, UINT n, LCID l, DISPID *id)
+{
+    (void)d; (void)iid; (void)n; (void)l;
+    *id = !lstrcmpiW(*w, L"stop") ? 1 : !lstrcmpiW(*w, L"finish") ? 2 : !lstrcmpiW(*w, L"items") ? 3 : DISPID_UNKNOWN;
+    return *id == DISPID_UNKNOWN ? DISP_E_UNKNOWNNAME : S_OK;
+}
+static IDispatch host;
+static HRESULT WINAPI h_invoke(IDispatch *d, DISPID id, REFIID iid, LCID l, WORD fl, DISPPARAMS *p, VARIANT *r, EXCEPINFO *x, UINT *a)
+{
+    (void)d; (void)iid; (void)l; (void)fl; (void)p; (void)x; (void)a;
+    if (id == 1) return IActiveScript_InterruptScriptThread(engine, SCRIPTTHREADID_CURRENT, NULL, 0);
+    if (id == 2) return IActiveScript_Close(engine);
+    if (id == 3 && r) { V_VT(r) = VT_DISPATCH; V_DISPATCH(r) = &host; return S_OK; }
+    if (id == DISPID_NEWENUM && r) { V_VT(r) = VT_UNKNOWN; V_UNKNOWN(r) = (IUnknown *)&endless; return S_OK; }
+    return DISP_E_MEMBERNOTFOUND;
+}
+static IDispatchVtbl host_vtbl = { h_qi, h_ref, h_ref, h_count, h_info, h_names, h_invoke };
+static IDispatch host = { &host_vtbl };
+
+static ULONG err_line; static LONG err_col; static HRESULT err_code; static int errors;
+static HRESULT WINAPI s_qi(IActiveScriptSite *s, REFIID iid, void **out) { (void)iid; *out = s; return S_OK; }
+static ULONG WINAPI s_ref(IActiveScriptSite *s) { (void)s; return 1; }
+static HRESULT WINAPI s_lcid(IActiveScriptSite *s, LCID *l) { (void)s; *l = 1033; return S_OK; }
+static HRESULT WINAPI s_item(IActiveScriptSite *s, LPCOLESTR n, DWORD m, IUnknown **u, ITypeInfo **t) { (void)s; (void)t; if (lstrcmpW(n, L"host") || !(m & SCRIPTINFO_IUNKNOWN)) return TYPE_E_ELEMENTNOTFOUND; *u = (IUnknown *)&host; return S_OK; }
+static HRESULT WINAPI s_ver(IActiveScriptSite *s, BSTR *b) { (void)s; *b = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI s_term(IActiveScriptSite *s, const VARIANT *v, const EXCEPINFO *e) { (void)s; (void)v; (void)e; return S_OK; }
+static HRESULT WINAPI s_state(IActiveScriptSite *s, SCRIPTSTATE st) { (void)s; (void)st; return S_OK; }
+static HRESULT WINAPI s_error(IActiveScriptSite *s, IActiveScriptError *e)
+{
+    (void)s; DWORD ctx = 0; EXCEPINFO ei;
+    errors++; memset(&ei, 0, sizeof ei);
+    IActiveScriptError_GetSourcePosition(e, &ctx, &err_line, &err_col);
+    if (IActiveScriptError_GetExceptionInfo(e, &ei) == S_OK) { err_code = ei.scode; SysFreeString(ei.bstrSource); SysFreeString(ei.bstrDescription); SysFreeString(ei.bstrHelpFile); }
+    return S_OK;
+}
+static HRESULT WINAPI s_void(IActiveScriptSite *s) { (void)s; return S_OK; }
+static IActiveScriptSiteVtbl site_vtbl = { s_qi, s_ref, s_ref, s_lcid, s_item, s_ver, s_term, s_state, s_error, s_void, s_void };
+static IActiveScriptSite site = { &site_vtbl };
+
+static void start(BOOL vbs)   /* (JScript as version 5.8, which has JSON and Array.indexOf) */
+{
+    IActiveScriptProperty *prop = NULL; VARIANT v;
+    HRESULT hr = CoCreateInstance(vbs ? &clsid_vbs : &clsid_js, NULL, CLSCTX_INPROC_SERVER, &iid_script, (void **)&engine);
+    if (hr == S_OK) hr = IActiveScript_QueryInterface(engine, &iid_parse, (void **)&parse);
+    if (hr == S_OK) hr = IActiveScript_QueryInterface(engine, &iid_property, (void **)&prop);
+    V_VT(&v) = VT_I4; V_I4(&v) = 2;
+    if (hr == S_OK && !vbs) hr = IActiveScriptProperty_SetProperty(prop, 0x4000 /* SCRIPTPROP_INVOKEVERSIONING */, NULL, &v);
+    if (prop) IActiveScriptProperty_Release(prop);
+    if (hr == S_OK) hr = IActiveScript_SetScriptSite(engine, &site);
+    if (hr == S_OK) hr = parse->lpVtbl->InitNew(parse);
+    if (hr == S_OK) hr = IActiveScript_AddNamedItem(engine, L"host", SCRIPTITEM_ISVISIBLE);
+    if (hr == S_OK) hr = IActiveScript_SetScriptState(engine, SCRIPTSTATE_STARTED);
+    if (hr != S_OK) { printf("FAIL no engine: %08lx\n", (unsigned long)hr); exit(1); }
+}
+static void stop(void) { parse->lpVtbl->Release(parse); IActiveScript_Close(engine); IActiveScript_Release(engine); }
+static HRESULT run(const char *code)
+{
+    int n = MultiByteToWideChar(CP_ACP, 0, code, -1, NULL, 0); WCHAR *w = malloc(n * sizeof *w);
+    MultiByteToWideChar(CP_ACP, 0, code, -1, w, n);
+    HRESULT hr = parse->lpVtbl->ParseScriptText(parse, w, NULL, NULL, NULL, 0, 0, 0, NULL, NULL);
+    free(w); return hr;
+}
+static const char *value(const char *name)   /* of a variable, as text */
+{
+    static char text[512]; WCHAR w[64]; VARIANT v, s;
+    VariantInit(&v); VariantInit(&s); strcpy(text, "?");
+    MultiByteToWideChar(CP_ACP, 0, name, -1, w, 64);
+    if (parse->lpVtbl->ParseScriptText(parse, w, NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &v, NULL) == S_OK &&
+        VariantChangeType(&s, &v, 0, VT_BSTR) == S_OK) WideCharToMultiByte(CP_ACP, 0, s.bstrVal ? s.bstrVal : L"", -1, text, sizeof text, NULL, NULL);
+    VariantClear(&v); VariantClear(&s); return text;
+}
+#define IS(code, name, want) do { err_code = 0; HRESULT hr_ = run(code); const char *got_ = value(name); CHECK(hr_ == S_OK && !strcmp(got_, want), "%08lx (%08lx, line %lu) \"%s\", not \"%s\": %.120s", (unsigned long)hr_, (unsigned long)err_code, (unsigned long)err_line, got_, want, code); } while (0)
+
+/* the number of the JScript error that `code` ends with, as text in r */
+#define JS_ERROR(code) "r = 'none'; try { " code " } catch (e) { r = '' + (e.number & 0xFFFF); }"
+
+static void turns(void)   /* SSPD-1: a loop of JScript ended after 100,000 turns */
+{
+    start(FALSE);
+    IS("var n = 0; while (++n < 100002);", "n", "100002");
+    IS("n = 0; do ; while (++n < 100002);", "n", "100002");
+    IS("for (n = 0; n < 100002; n++);", "n", "100002");
+    stop();
+}
+
+static void arrays(void)   /* SSPD-6, SSPD-7, SSPD-8 */
+{
+    start(FALSE);
+    IS("var r, b, s = 'x,'; while (s.length < 140000) s += s; s = s.substr(0, 140000);"
+       "function big() { var b = s.split(','); b[69999] = 'y'; return b; } b = big(); r = b.length;", "r", "70001");   /* x, ..., x, y, '' */
+    IS("r = b.join().length + ' ' + b.join('').length + ' ' + b.toString().length + ' ' + new Array(70000).toLocaleString().length;", "r", "140000 70000 140000 139998");
+    IS("var c = b.slice(5); r = c.length + c[69994];", "r", "69996y");
+    IS("c = b.concat(b, 'z'); r = c.length + c[140000] + c[140002];", "r", "140003yz");
+    IS("c = big().reverse(); r = c.length + c[1] + c[2] + c[70000] + '.' + c[0];", "r", "70001yxx.");
+    IS("c = big(); c.unshift('a', 'b'); r = c.length + c[0] + c[1] + c[2] + c[70000] + c[70001];", "r", "70003abxxy");
+    IS("c = big(); var g = c.splice(1, 1, 'p', 'q', 'r'); r = g.length + g[0] + c.length + c[0] + c[1] + c[3] + c[4] + c[70001];", "r", "1x70003xprxy");
+    IS("g = c.splice(2, 100000); r = g.length + ' ' + g[69999] + ' ' + c.length + (2 in c);", "r", "70001 y 2false");
+    IS("c = big(); delete c[3]; c.shift(); r = c.length + c[69998] + (1 in c) + (2 in c) + (3 in c);", "r", "70000ytruefalsetrue");
+    IS("b.push('y'); r = b.indexOf('y') + ' ' + b.lastIndexOf('y') + ' ' + b.lastIndexOf('');", "r", "69999 70001 70000");
+    IS("c = s.substr(0, 10000).split(','); c[4500] = 'a'; c[5000] = 'z'; c.sort(); r = c.length + c[0] + c[1] + c[5000];", "r", "5001axz");
+    /* a function that is no order: the elements stay all, whatever it says */
+    IS("var n = 0; c = []; for (var i = 0; i < 100; i++) c[i] = 100 + i; c.sort(function () { return n++ ? -1 : 1; }); r = c.length + ' ' + c.sort().join('').length + c[0] + c[99];", "r", "100 300100199");
+    IS("c.sort(function (a, b) { return b - a; }); r = c[0] + ' ' + c[50] + ' ' + c[99];", "r", "199 149 100");
+    /* long, with hardly any element */
+    IS("c = []; c[2000000000] = 7; c[3] = 4; c.reverse(); r = c.length + ' ' + c[0] + c[1999999997] + (3 in c);", "r", "2000000001 74false");
+    IS("c.unshift(1); c.splice(1, 1); c.sort(); r = c.length + ' ' + c[0] + c[1] + (2 in c) + c.slice(1).length + c.indexOf(4);", "r", "2000000001 14false20000000001");
+    IS(JS_ERROR("c.join('--');"), "r", "7");
+    IS("r = s.match(/x/g).length + ' ' + s.replace(/x/g, '').length;", "r", "70000 70000");
+    IS("var p = '', t = ''; for (i = 0; i < 34; i++) { p += '(.)'; t += String.fromCharCode(65 + i); } c = new RegExp(p).exec(t); r = c.length + c[34];", "r", "35b");
+    IS("function count() { return arguments.length + arguments[arguments.length - 1]; } r = count.apply(null, b.slice(69700, 70000));", "r", "300y");
+    IS("s = 'x'; while (s.length < 3000000) s += s; r = s.length + ' ' + (s + 'y').charAt(s.length) + s.indexOf('y');", "r", "4194304 y-1");   /* a text of more than 1,048,576 was empty */
+#ifndef _WIN64   /* (much memory: the same code in a 64-bit program) */
+    IS("s = 'x'; " JS_ERROR("while (true) s = s + s;"), "r", "7");
+#endif
+    stop();
+}
+
+static void json(void)
+{
+    start(FALSE);
+    IS("var r, i, s = '1,'; while (s.length < 10000) s += s; s = '[' + s + '2]'; var a = JSON.parse(s); r = a.length + ' ' + a[a.length - 1] + ' ' + (JSON.stringify(a) == s);", "r", "8193 2 true");
+    IS("var n = 0; JSON.parse(s, function (k, v) { n++; return v; }); r = n;", "r", "8194");
+    IS("var o = 1; for (i = 0; i < 60; i++) o = i % 2 ? [o] : { o: o }; s = JSON.stringify(o); n = 0; JSON.parse(s, function (k, v) { n++; return v; }); r = s.length + ' ' + n + ' ' + (JSON.stringify(JSON.parse(s)) == s);", "r", "241 61 true");
+    IS("var q = { a: 1 }; r = JSON.stringify([q, q, { q: q }]);", "r", "[{\"a\":1},{\"a\":1},{\"q\":{\"a\":1}}]");
+    IS("q.b = [q]; " JS_ERROR("JSON.stringify(q);"), "r", "5034");
+    IS("s = '['; while (s.length < 30000) s += s; " JS_ERROR("JSON.parse(s);"), "r", "28");
+    /* a list goes at once with its first element */
+    IS("var h = null; for (i = 0; i < 20000; i++) h = { n: h }; h = null; r = 'gone';", "r", "gone");
+    stop();
+}
+
+static void expr(void)
+{
+    start(FALSE);
+    /* SSPD-2 */
+    IS("function parts(p, op) { for (var i = 0; i < 11; i++) p = p + op + p; return p; } var r = eval(parts('1', '+')) + ' ' + eval(parts('\"ab\"', ' + ')).length;", "r", "2048 4096");
+    IS("r = eval(parts('1', '-')) + ' ' + eval(parts('1', '*')) + ' ' + eval('4096' + '/2/2'.replace(/.*/, '/2/2/2/2/2/2/2/2/2/2/2')) + ' ' + eval('7%5*3*1*1*1*1*1*1*1*1*1*1');", "r", "-2046 1 2 6");
+    IS("var n = 0; r = eval(parts('0', '||') + '||(n=3)||(n=4)||0||0') + ' ' + n + ' ' + eval(parts('1', '&&') + '&&(n=0)&&(n=5)') + ' ' + n;", "r", "3 3 0 0");
+    /* levels: what the stack has room for, then the error */
+    IS("function times(p, n) { for (var o = ''; n--;) o += p; return o; } r = eval(times('(', 100) + '1' + times(')', 100)) + ' ' + eval(times('{', 40) + '3' + times('}', 40));", "r", "1 3");
+    IS("n = 59; eval(times('if (n == 0) r = 0; else ', 60) + 'r = 60'); eval('if (n == 1) r = 1; ' + times('else if (n == 5) r = 5; ', 58) + 'else r = \"last\";');", "r", "last");
+    IS(JS_ERROR("eval(times('!', 3000) + '1');"), "r", "28");
+    IS(JS_ERROR("eval(times('if (1) ', 3000) + 'n = 1;');"), "r", "28");
+    IS("function deep(k) { return k ? deep(k - 1) + 1 : 0; } function endless() { return endless() + 1; } r = deep(100); var e2 = 'none'; try { endless(); } catch (e) { e2 = e.number & 0xFFFF; } r += ' ' + e2;", "r", "100 28");
+    IS("var c = 'return x;'; for (var i = 0; i < 12; i++) c = 'return (function () { ' + c + ' })();'; r = new Function('x', c)(42);", "r", "42");
+    IS("function made(o) { function F() { } F.prototype = o; return new F(); } var o = { v: 9 }, first = o; for (i = 0; i < 20; i++) o = made(o); r = o.v + ' ' + first.isPrototypeOf(o); for (i in o) r += i;", "r", "9 truev");
+    /* SSPD-3 */
+    IS("var a = 5, b = 2; r = [a++ + b, a, a-- - b, a, a+++b, a, a---b, a, a++ - -b, a, a + ++b, b, a - --b, b, a++\n+ 1, a].join();", "r", "7,6,4,5,7,6,4,5,7,6,9,3,4,2,7,7");
+    IS("var l = [3]; r = [l[0]++ + 1, l[0]-- - 1, (a)++ + b, - -a, + +a, a - -1, 1e+2 + 1e-1].join();", "r", "4,3,9,8,8,9,100.1");
+    stop();
+}
+
+static void vbs(void)
+{
+    start(TRUE);
+    IS("Dim s, r, i, n, a\ns = \"1\"\nFor i = 1 To 11\n s = s & \"+\" & s\nNext\nr = Eval(s) & \" \" & Len(Eval(Replace(s, \"+\", \" & \"))) & \" \" & Eval(Replace(s, \"+\", \" Or \")) & \" \" & Eval(Replace(s, \"+\", \" And \") & \" And 0\")", "r", "2048 2048 1 0");
+    IS("r = Eval(\"100 \\ 7*1*1*1*1*1*1*1*1*1*1 Mod 5\") & Eval(\"100 Mod 7 Mod 7 Mod 7 Mod 7 Mod 7 Mod 7 Mod 7 Mod 7 Mod 7 Mod 7*1\")", "r", "42");
+    IS("s = String(70000, \",\")\nr = Len(s) & \" \" & Len(Space(70000)) & \" \" & Len(Join(Split(s, \",\"), \"-\")) & \" \" & UBound(Filter(Split(s, \",\"), \"\"))", "r", "70000 70000 70000 70000");
+    IS("s = String(3000000, \"a\")\nr = Len(s) & \" \" & Len(Replace(s, \"a\", \"bc\"))", "r", "3000000 6000000");
+    IS("n = 0\nFor Each i In Split(String(10500, \",\"), \",\")\n n = n + 1\nNext\nr = n", "r", "10501");
+    asked = 0;
+    IS("For Each i In host.items\n If i = 3 Then Exit For\nNext\nr = i", "r", "3");
+    CHECK(asked == 3, "For Each asked for %d elements and used 3", asked);
+    IS("ReDim a(200000)\na(200000) = 1\nDim f(150000)\nf(150000) = 2\nReDim g(1100, 1000)\ng(1100, 1000) = 3\nr = UBound(a) & a(200000) & \" \" & UBound(f) & f(150000) & \" \" & UBound(g, 2) & g(1100, 1000)", "r", "2000001 1500002 10003");
+    IS("Class K\n Public z(150000)\n Function U\n  z(150000) = 4\n  U = UBound(z) & z(150000)\n End Function\nEnd Class\nr = (New K).U", "r", "1500004");
+    IS("ReDim d(1, 1, 1, 1, 1, 1, 1, 1, 1, 2)\nd(1, 1, 1, 1, 1, 1, 1, 1, 1, 2) = 5\nr = UBound(d, 10) & d(1, 1, 1, 1, 1, 1, 1, 1, 1, 2)", "r", "25");
+    /* RSSP-2 and other things that do not fit */
+    IS("ReDim p(2)\np(1) = \"k\"\nOn Error Resume Next\nReDim Preserve p(2000000000)\nr = Err.Number & p(1) & UBound(p)\nErr.Clear\nReDim p(60000, 60000)\nr = r & \" \" & Err.Number & UBound(p)\nErr.Clear\ns = Space(2000000000)\nr = r & \" \" & Err.Number\nOn Error GoTo 0", "r", "7k2 72 7");
+    /* RSSP-1 */
+    IS("Dim [mod], [a-b], [x & y]\n[mod] = 7\n[a-b] = 3\n[x & y] = 2\nr = [mod] + 1 & [a-b] * 2 & [x & y] - 1 & ([mod] mod [a-b])", "r", "8611");
+    {
+        char code[4096] = "n = 1\n"; for (int i = 0; i < 40; i++) strcat(code, "If n = 1 Then\n");
+        strcat(code, "r = \"in\"\n"); for (int i = 0; i < 40; i++) strcat(code, "End If\n");
+        IS(code, "r", "in");
+    }
+    stop();
+}
+
+static void cells(void)   /* SSPD-5: a(i) = x is written in place; what else has the array keeps its own */
+{
+    start(TRUE);
+    IS("Dim a(3), b, r, v\na(1) = 1\nb = a\na(1) = 2\nb(2) = 5\nr = a(1) & b(1) & IsEmpty(a(2)) & b(2)", "r", "21True5");
+    IS("r = \"\"\na(0) = 0\na(1) = 1\na(2) = 2\na(3) = 3\nFor Each v In a\n a(3) = 9\n r = r & v\nNext\nr = r & a(3)", "r", "01239");
+    IS("Sub Inc(ByRef e)\n e = e + 1\nEnd Sub\nSub Fill(ByRef x)\n x(0) = \"f\"\n x(2) = x(2) * 2\nEnd Sub\nSub Own(ByVal x)\n x(0) = \"no\"\nEnd Sub\nInc a(1)\nFill a\nOwn a\nr = a(0) & a(1) & a(2)", "r", "f24");
+    IS("Dim n(1)\nn(0) = Array(1, Array(2, 3))\nb = n\nn(0)(1)(0) = 7\nn(0)(0) = 8\nr = n(0)(0) & n(0)(1)(0) & n(0)(1)(1) & b(0)(0) & b(0)(1)(0)", "r", "87312");
+    IS("Dim ends\nClass E\n Public w(2)\n Public Sub S(i, x)\n  w(i) = x\n  w(i) = w(i) & \"!\"\n End Sub\n Private Sub Class_Terminate\n  ends = ends + 1\n End Sub\nEnd Class\n"
+       "Set a(0) = New E\na(0).S 1, \"q\"\nr = a(0).w(1)\na(0) = 1\nr = r & ends & a(0)", "r", "q!11");
+    IS("a(1) = a\na(1)(2) = \"deep\"\nr = a(1)(2) & a(2) & UBound(a(1))", "r", "deep43");
+    IS("Dim t(1, 2)\nt(1, 2) = 6\nt(0, 0) = t(1, 2) + 1\nr = t(0, 0) & t(1, 2)\nOn Error Resume Next\na(4) = 1\nr = r & \" \" & Err.Number\nErr.Clear\na(1, 1) = 1\nr = r & \" \" & Err.Number\nErr.Clear\nv = a(-1)\nr = r & \" \" & Err.Number\nOn Error GoTo 0", "r", "76 9 9 9");
+    stop();
+}
+
+static DWORD WINAPI interrupt_later(void *unused)
+{
+    (void)unused; Sleep(100);
+    HRESULT hr = IActiveScript_InterruptScriptThread(engine, SCRIPTTHREADID_BASE, NULL, 0);
+    CHECK(hr == S_OK, "InterruptScriptThread from another thread: %08lx", (unsigned long)hr);
+    return 0;
+}
+static void stopping(void)   /* a loop without an end stops when the host says so, the script does not go on, the next one runs */
+{
+    static const char *const js[] = {
+        "n = 0; while (true) if (++n == 3) host.stop(); after = 1;",
+        "n = 0; do { if (++n == 3) host.stop(); } while (true); after = 1;",
+        "n = 0; try { for (;;) if (++n == 3) host.stop(); } catch (e) { after = 2; } finally { after = 3; } after = 1;",
+        "function f() { for (;;) if (++n == 3) host.stop(); } n = 0; f(); after = 1;" };
+    HRESULT hr; HANDLE t;
+    start(FALSE);
+    IS("var n = 0, after = 0;", "after", "0");
+    for (size_t i = 0; i < sizeof js / sizeof *js; i++) {
+        errors = 0; hr = run(js[i]);
+        CHECK(FAILED(hr) && errors <= 1, "%s: %08lx, errors %d", js[i], (unsigned long)hr, errors);
+        IS("n += ''; ", "n + '/' + after", "3/0");
+    }
+    t = CreateThread(NULL, 0, interrupt_later, NULL, 0, NULL);
+    hr = run("for (;;) n = 5; after = 1;");
+    WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    CHECK(FAILED(hr), "a loop interrupted by another thread: %08lx", (unsigned long)hr);
+    IS("n = 6;", "n + '/' + after", "6/0");
+    hr = run("for (;;) host.finish(); after = 1;");
+    CHECK(FAILED(hr), "a loop whose engine is closed: %08lx", (unsigned long)hr);
+    parse->lpVtbl->Release(parse); IActiveScript_Release(engine);
+
+    start(TRUE);
+    t = CreateThread(NULL, 0, interrupt_later, NULL, 0, NULL);
+    hr = run("Do\n n = 1\nLoop");
+    WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    CHECK(FAILED(hr), "a VBScript loop interrupted by another thread: %08lx", (unsigned long)hr);
+    parse->lpVtbl->Release(parse); IActiveScript_Close(engine); IActiveScript_Release(engine);
+}
+
+static void place(void)   /* SSPD-4: an error in a block is at its own line and column */
+{
+    static const struct { const char *code; ULONG line; LONG col; } t[] = {
+        { "var i;\nfor (i = 0; i < 2; i++) {\n  var q = 1;\n    nix + 1;\n}\n", 3, 4 },
+        { "if (true) {\n  if (true) {\n    while (true) {\n      nix + 1;\n    }\n  }\n}\n", 3, 6 },
+        { "if (true) nix + 1;", 0, 10 },
+        { "var z = 1; { z = 2; nix + 1; }", 0, 20 },
+        { "do {\n i = 1; if (i)\n   nix + 1;\n} while (true);\n", 2, 3 },
+        { "switch (1) {\n case 1:\n   nix + 1;\n}\n", 2, 3 },
+        { "try {\n  i = 1;\n} finally {\n   nix + 1;\n}\n", 3, 3 },
+        { "try {\n  nix + 1;\n} catch (e) {\n   i = 2;\n     nix + 1;\n}\n", 4, 5 },
+        { "function f() {\n  if (true) {\n    nix + 1;\n  }\n}\nf();\n", 2, 4 },
+        { "for (i in { a: 1 }) {\n  i = 1;\n  nix + 1;\n}\n", 2, 2 },
+        { "i = 0;\nwhile (true) {\n  if (i++) {\n    nix + 1;\n  }\n}\n", 3, 4 } };
+    start(FALSE);
+    for (size_t k = 0; k < sizeof t / sizeof *t; k++) {
+        errors = 0; HRESULT hr = run(t[k].code);
+        CHECK(hr == (HRESULT)0x80020101 && errors == 1 && err_line == t[k].line && err_col == t[k].col, "%08lx, errors %d, line %lu, column %ld, not %lu, %ld: %s",
+              (unsigned long)hr, errors, (unsigned long)err_line, (long)err_col, (unsigned long)t[k].line, (long)t[k].col, t[k].code);
+    }
+    stop();
+}
+
+static void cost(const char *what, int n)   /* 200 elements of n written or read */
+{
+    char code[256]; snprintf(code, sizeof code, "Dim a, s, i\nReDim a(%d)\na(7) = 7", n);
+    start(TRUE);
+    CHECK(run(code) == S_OK && run(!strcmp(what, "put") ? "For i = 1 To 200\n a(i) = i\nNext\ns = a(200)" : "For i = 1 To 200\n s = a(7)\nNext") == S_OK, "%s does not run", what);
+    printf("%s %d: %s\n", what, n, value("s"));
+    stop();
+}
+
+int main(int argc, char **argv)
+{
+    const char *mode = argc > 1 ? argv[1] : "";
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (!strcmp(mode, "turns")) turns();
+    else if (!strcmp(mode, "arrays")) arrays();
+    else if (!strcmp(mode, "json")) json();
+    else if (!strcmp(mode, "expr")) expr();
+    else if (!strcmp(mode, "vbs")) vbs();
+    else if (!strcmp(mode, "cells")) cells();
+    else if (!strcmp(mode, "stop")) stopping();
+    else if (!strcmp(mode, "place")) place();
+    else if (!strcmp(mode, "cost") && argc > 3) cost(argv[2], atoi(argv[3]));
+    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | cost put|get N");
+    CoUninitialize();
+    if (!fails) printf("SCRIPT LIMITS %s OK\n", mode);
+    return fails != 0;
+}

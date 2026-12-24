@@ -4291,6 +4291,9 @@ run "test_script_speed_1440 speed (PERF-9: instructions for one turn of a JScrip
     count js 0 >/dev/null   # (the first start makes the prefix)
     each js 0 1000 60000; each vbs 0 1000 60000; each shift 1000 4000 100000; each redim 1000 4000 2000   # were 81000, 142000, 585000 and 56000, on i386 more
     echo "SCRIPT SPEED COUNTED"'
+run "test_script_limits_1440 turns (SSPD-1: while, do and for of JScript run 100,002 turns)" "SCRIPT LIMITS turns OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_script_limits_1440.exe turns
+run "test_script_limits_1440 stop (a loop without an end stops with InterruptScriptThread and Close, try does not catch that, the next script runs)" "SCRIPT LIMITS stop OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_script_limits_1440.exe stop
+run "test_script_limits_1440 place (SSPD-4: line and column of an error in the blocks of loops, if, try, switch and functions)" "SCRIPT LIMITS place OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_script_limits_1440.exe place
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
