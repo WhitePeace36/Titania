@@ -27,6 +27,7 @@
 #include "util/endian.h"
 #include "util/wow64_out.h"
 #include "util/live_thread.h"
+#include "util/apc_due.h"
 #include "util/win_id.h"
 #include "util/named_object.h"
 #include "nt_internal.h"
@@ -2719,7 +2720,7 @@ NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *
             __atomic_exchange_n(&me_t->user_alerted, 0, __ATOMIC_ACQ_REL);
             return ST_ALERTED;
         }
-        if (__atomic_load_n(&me_t->apcs, __ATOMIC_ACQUIRE)) {
+        if (tt_apc_due(me_t)) {
             pthread_mutex_unlock(&b->lock);
             tt_run_apcs();
             return ST_USER_APC;
@@ -2758,7 +2759,7 @@ NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *
             uint32_t seq = __atomic_load_n(&me_t->wake_seq, __ATOMIC_ACQUIRE);
             if (alertable) {
                 bool got_alert = __atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE) != 0;
-                bool got_apc = !got_alert && __atomic_load_n(&me_t->apcs, __ATOMIC_ACQUIRE) != nullptr;
+                bool got_apc = !got_alert && tt_apc_due(me_t);
                 if (got_alert || got_apc) {
                     if (unlink_if_unmatched()) return ST_SUCCESS;
                     if (got_alert) {
@@ -2773,7 +2774,7 @@ NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *
             if (__atomic_load_n(&me.done, __ATOMIC_ACQUIRE) ||
                 __atomic_load_n(&me_t->wake_seq, __ATOMIC_ACQUIRE) != seq ||
                 (alertable && (__atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE) ||
-                               __atomic_load_n(&me_t->apcs, __ATOMIC_ACQUIRE)))) {
+                               tt_apc_due(me_t)))) {
                 __atomic_store_n(&me_t->wake_sleeping, 0, __ATOMIC_RELAXED);
                 continue;
             }
