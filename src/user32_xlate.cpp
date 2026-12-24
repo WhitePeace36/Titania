@@ -134,6 +134,8 @@ __attribute__((noinline)) bool tt_user32::runtime_takes_unicode(const tt_window 
      * take W messages). Bug: on an ANSI EDIT it took the window's kind, so DefSubclassProc's CallWindowProcW turned
      * the ANSI buffer of GetWindowTextA into UTF-16 and SetWindowTextA's string into "?" (UpDown buddies) */
     if (t == tt_comctl32_subclass_proc) return true;
+    bool dual_w = false;
+    if (dual_thunk_base((WNDPROC)t, &dual_w)) return dual_w;
     /* Only dual A/W system controls follow w->unicode; Unicode-registered runtime procs (comctl32 controls)
      * take the proc's own kind even when superclassed or installed on an ANSI window. */
     return (value_char_msg(m) && !(m == 0x00CC && w && !w->unicode && (!w->cls || !w->cls->dual))) || m == 0x0087 /* WM_GETDLGCODE: the MSG's character */ ||
@@ -380,6 +382,82 @@ WNDPROC tt_user32::proc_for(WNDPROC p, bool unicode, bool want_unicode, bool for
     pthread_mutex_unlock(&proc_lock);
     return (WNDPROC)(uintptr_t)(0xFFFF0000u | ((unsigned)gen << 12) | (unsigned)i);
 }
+/* Distinct A/W in-image procedures for dual user32 system control classes (Win11 26100, RUN17 K):
+ * each address runs in its own A/W kind whichever CallWindowProc calls it, translating to/from the
+ * underlying host control procedure when the window's kind differs. */
+enum { DUAL_SLOTS = 16 };
+static WNDPROC dual_base[DUAL_SLOTS];
+static int dual_count;
+static pthread_mutex_t dual_lock = PTHREAD_MUTEX_INITIALIZER;
+static LRESULT dual_dispatch(int slot, bool is_w, HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    WNDPROC base = __atomic_load_n(&dual_base[slot], __ATOMIC_ACQUIRE);
+    if (!base) return 0;
+    tt_window *w = tt_window_get(h);
+    if (w && xlate_msg(m)) {
+        bool to = takes_unicode(w, (const void *)base, is_w, m);
+        if (to != is_w)
+            return translate(w, m, wp, lp, to, MAP_CALL, [&](UINT m2, WPARAM a, LPARAM b) {
+                return call_proc_in_ctx(w, base, h, m2, a, b);
+            });
+    }
+    return w ? call_proc_in_ctx(w, base, h, m, wp, lp) : base(h, m, wp, lp);
+}
+template <int I> static LRESULT WINAPI dual_proc_a(HWND h, UINT m, WPARAM wp, LPARAM lp) { return dual_dispatch(I, false, h, m, wp, lp); }
+template <int I> static LRESULT WINAPI dual_proc_w(HWND h, UINT m, WPARAM wp, LPARAM lp) { return dual_dispatch(I, true, h, m, wp, lp); }
+static WNDPROC const dual_a_fns[DUAL_SLOTS] = {
+    dual_proc_a<0>,  dual_proc_a<1>,  dual_proc_a<2>,  dual_proc_a<3>,
+    dual_proc_a<4>,  dual_proc_a<5>,  dual_proc_a<6>,  dual_proc_a<7>,
+    dual_proc_a<8>,  dual_proc_a<9>,  dual_proc_a<10>, dual_proc_a<11>,
+    dual_proc_a<12>, dual_proc_a<13>, dual_proc_a<14>, dual_proc_a<15>,
+};
+static WNDPROC const dual_w_fns[DUAL_SLOTS] = {
+    dual_proc_w<0>,  dual_proc_w<1>,  dual_proc_w<2>,  dual_proc_w<3>,
+    dual_proc_w<4>,  dual_proc_w<5>,  dual_proc_w<6>,  dual_proc_w<7>,
+    dual_proc_w<8>,  dual_proc_w<9>,  dual_proc_w<10>, dual_proc_w<11>,
+    dual_proc_w<12>, dual_proc_w<13>, dual_proc_w<14>, dual_proc_w<15>,
+};
+TT_IMAGE_PROCS("user32", wndproc_user32_aw,
+    (void *)dual_proc_a<0>,  (void *)dual_proc_w<0>,  (void *)dual_proc_a<1>,  (void *)dual_proc_w<1>,
+    (void *)dual_proc_a<2>,  (void *)dual_proc_w<2>,  (void *)dual_proc_a<3>,  (void *)dual_proc_w<3>,
+    (void *)dual_proc_a<4>,  (void *)dual_proc_w<4>,  (void *)dual_proc_a<5>,  (void *)dual_proc_w<5>,
+    (void *)dual_proc_a<6>,  (void *)dual_proc_w<6>,  (void *)dual_proc_a<7>,  (void *)dual_proc_w<7>,
+    (void *)dual_proc_a<8>,  (void *)dual_proc_w<8>,  (void *)dual_proc_a<9>,  (void *)dual_proc_w<9>,
+    (void *)dual_proc_a<10>, (void *)dual_proc_w<10>, (void *)dual_proc_a<11>, (void *)dual_proc_w<11>,
+    (void *)dual_proc_a<12>, (void *)dual_proc_w<12>, (void *)dual_proc_a<13>, (void *)dual_proc_w<13>,
+    (void *)dual_proc_a<14>, (void *)dual_proc_w<14>, (void *)dual_proc_a<15>, (void *)dual_proc_w<15>)
+WNDPROC tt_user32::dual_thunk_base(WNDPROC p, bool *is_w)
+{
+    if (!p) return nullptr;
+    int n = __atomic_load_n(&dual_count, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++) {
+        if (p == dual_a_fns[i]) { if (is_w) *is_w = false; return __atomic_load_n(&dual_base[i], __ATOMIC_ACQUIRE); }
+        if (p == dual_w_fns[i]) { if (is_w) *is_w = true; return __atomic_load_n(&dual_base[i], __ATOMIC_ACQUIRE); }
+    }
+    return nullptr;
+}
+WNDPROC tt_user32::dual_ctrl_proc(WNDPROC p, bool unicode)
+{
+    if (!p) return p;
+    WNDPROC base = proc_in(p);
+    if (WNDPROC b2 = dual_thunk_base(base)) base = b2;
+    int n = __atomic_load_n(&dual_count, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++)
+        if (__atomic_load_n(&dual_base[i], __ATOMIC_ACQUIRE) == base)
+            return proc_out(unicode ? dual_w_fns[i] : dual_a_fns[i]);
+    pthread_mutex_lock(&dual_lock);
+    n = dual_count;
+    int slot = -1;
+    for (int i = 0; i < n; i++) if (dual_base[i] == base) { slot = i; break; }
+    if (slot < 0 && n < DUAL_SLOTS) {
+        slot = n;
+        __atomic_store_n(&dual_base[slot], base, __ATOMIC_RELEASE);
+        __atomic_store_n(&dual_count, n + 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&dual_lock);
+    return slot >= 0 ? proc_out(unicode ? dual_w_fns[slot] : dual_a_fns[slot]) : proc_out(p);
+}
+
 /* calls window w's procedure with a message handed over by an API of kind from_unicode; the translation
  * is out of line so that the common case stays a bit test and a call */
 __attribute__((noinline)) LRESULT tt_user32::call_wndproc_xlate(tt_window *w, WNDPROC p, UINT m, WPARAM wp, LPARAM lp, bool to, int slot)

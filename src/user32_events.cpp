@@ -715,21 +715,22 @@ static WINAPI LRESULT call_window_proc(WNDPROC p, HWND h, UINT m, WPARAM wp, LPA
     const bool handle = proc_is_handle((const void *)p);
     if (handle && !proc_from_handle((const void *)p, &p, &kind)) return 0;
     if (!p) return 0;
-    tt_window *win = tt_window_get(h);   /* the procedure runs in the window's DPI context */
+    tt_window *win = tt_window_get(h);   /* the procedure runs in the window's DPI & activation context */
     auto call = [&](UINT m2, WPARAM a, LPARAM b) -> LRESULT { return win ? call_proc_in_ctx(win, p, h, m2, a, b) : p(h, m2, a, b); };
     if (xlate_msg(m)) {
-        bool from = unicode;
-        if (!handle && win && runtime_proc((const void *)p)) {
-            /* EDIT's own address, called directly: no A/W translation (Windows does it through a handle only:
-             * user32:class:820,862), so what arrives is of the window's kind, whoever calls (bug: the bytes from an ANSI
-             * subclass of an ANSI EDIT were taken as UTF-16, a typed euro sign or Cyrillic letter became another one) */
-            if (win->cls && proc_in(p) == win->cls->proc && !wcscmp_ci(win->cls->name, (const WCHAR *)u"Edit")) from = kind = win->unicode;
-            /* Titania's procedure is one image address for both kinds: the window's own, called through it, takes the
-             * kind dispatch gives it, not the caller's (bug: CallWindowProcA on a RichEdit20W window got UTF-16 text) */
-            else if (proc_in(p) == win->proc) kind = win->proc_unicode;
+        if (handle) {
+            bool to = takes_unicode(win, (const void *)p, kind, m);
+            if (to != unicode) return translate(win, m, wp, lp, to, MAP_CALL, call);
+        } else {
+            WNDPROC in = proc_in(p);
+            if (!dual_thunk_base(in) && runtime_proc((const void *)in)) {
+                /* Raw non-dual runtime proc (RichEdit20W/A, comctl32, DefWindowProcA/W): runs in its
+                 * own A/W kind regardless of CallWindowProcA/W; only host-control char messages convert. */
+                bool own = win && win->cls && in == win->cls->proc ? win->cls->unicode : takes_unicode(win, (const void *)in, unicode, WM_GETTEXT);
+                bool to = takes_unicode(win, (const void *)in, own, m);
+                if (to != own) return translate(win, m, wp, lp, to, MAP_CALL, call);
+            }
         }
-        bool to = takes_unicode(win, (const void *)p, kind, m);
-        if (to != from) return translate(win, m, wp, lp, to, MAP_CALL, call);
     }
     return call(m, wp, lp);
 }
@@ -1157,10 +1158,12 @@ static void focus_event(tt_window *w, bool focused)
         HWND exp_a = w->hwnd;
         if (__atomic_compare_exchange_n(&active_hwnd, &exp_a, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || !exp_a) {   /* no active window (left): also when the program gave it up before */
             pthread_mutex_lock(&input_state_lock);
+            clip_active = false;
             lock_from_warp = false;
             set_pointer_locked(false);
             pointer_mode_cache_invalidate_locked();
             pthread_mutex_unlock(&input_state_lock);
+            clip_cursor_reset();   /* clears SHM clip; clip_active already false so no pointer-warp update_pointer_mode() */
             tt_wl_pointer_unlock_nowarp();
             tt_wnf_foreground(false);
             tt_dinput_foreground_lost();
@@ -1189,6 +1192,24 @@ static void focus_event(tt_window *w, bool focused)
             __atomic_compare_exchange_n(&focus_hwnd, &exp_g, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         }
     }
+}
+void tt_user32::xproc_focus_lost(void)
+{
+    tt_window *a = alive(tt_window_get(__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)));
+    if (a) {
+        focus_event(a, false);
+        return;
+    }
+    /* No local active window: only release clip/capture if THIS process holds one (another process
+     * switching between two of its own windows broadcasts XM_U32_FG to all peers; don't wipe its clip). */
+    bool had_clip = false;
+    pthread_mutex_lock(&input_state_lock);
+    had_clip = clip_active;
+    pthread_mutex_unlock(&input_state_lock);
+    if (had_clip) clip_cursor_reset();
+    HWND cur_c = __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE);
+    if (tt_window *cw = alive(tt_window_get(cur_c)); cw && cw->thread)
+        tt_post_thread_call(cw->thread, capture_lost_run, cur_c);
 }
 /* for raw input, which does not wait for low-level hooks: neither does this (or input is lost after a switch to the game) */
 static void raw_focus(tt_window *w, bool focused)

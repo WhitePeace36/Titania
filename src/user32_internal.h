@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <vector>
 #include "util/sent_text.h"
+extern __thread bool tt_actctx_used;
 
 void tt_dcomp_window_changed(void);   /* dcomp.cpp: animations in a hidden, minimized or empty window wait for this */
 
@@ -344,6 +345,12 @@ int client_w(const tt_window *w);
 extern HCURSOR current_cursor;
 uint32_t current_dpi_ctx(void);
 void window_dpi_scale_rect(const tt_window *w, RECT *rc, bool screen_coords);
+void window_dpi_rect_in(const tt_window *w, RECT *rc, bool screen_coords);
+void window_dpi_client_to_screen(const tt_window *w, POINT *p);
+void window_dpi_screen_to_client(const tt_window *w, POINT *p);
+void window_dpi_map_origin(const tt_window *w, LONG *x, LONG *y, LONG *cw);
+void window_dpi_swp_in(const tt_window *w, int *x, int *y, int *cx, int *cy, UINT flags);
+POINT window_dpi_point_for(const tt_window *w, POINT p);
 alignas(8) extern POINT cursor_pos;
 extern pthread_mutex_t input_state_lock;   /* leaf lock for cursor_pos, vcur_x/y, clip_rect/active, pointer_locked/lock_from_warp/pointer_window; NEVER held across tt_wl_* */
 extern struct tt_msgq dead_queue;
@@ -368,6 +375,9 @@ tt_class *find_class(const class_key &k, bool any);   /* win_lock held */
 tt_class *find_or_system_class(const class_key &k, bool any, tt_class *copy);   /* copy: the class as found, under win_lock */
 tt_class *find_class_of(const void *name, HINSTANCE inst, bool unicode, tt_class *copy);   /* (win32u_ext.cpp) */
 WNDPROC dual_proc(WNDPROC p, bool unicode);
+WNDPROC dual_defproc_only(WNDPROC p, bool unicode);
+WNDPROC dual_ctrl_proc(WNDPROC p, bool unicode);
+WNDPROC dual_thunk_base(WNDPROC p, bool *is_w = nullptr);
 DWORD fix_exstyle(DWORD style, DWORD ex);
 bool foreign(HWND h, tt_xwin_info *i);
 void foreign_children(HWND parent, std::vector<xm_win> &out);
@@ -522,6 +532,8 @@ void send_notify(HWND h, UINT m, WPARAM wp, LPARAM lp);
 bool same_input_queue(DWORD a, DWORD b);
 bool is_interactive_winsta(void);
 void clip_cursor_reset(void);
+void xproc_focus_lost(void);
+tt_window *zlist_first_locked(HWND parent);
 bool is_unlinked_window(const tt_window *w);
 void attached_queue_tids(DWORD tid, std::vector<DWORD> &out);
 void cursor_on_attach(DWORD from, DWORD to);
@@ -592,15 +604,20 @@ static inline uint32_t current_dpi_ctx_fast(void)
     uint32_t p = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_RELAXED);
     return p ? p : 0x6010u /* DPI_CTX_UNAWARE */;
 }
+extern uint32_t win_actctx_count;
+extern void *win_actctx[MAX_WINDOWS];
 /* (WINAPI: the program's procedure gets the first four as they came) */
-WINAPI __attribute__((noinline)) LRESULT call_proc_in_other_ctx(HWND h, UINT m, WPARAM wp, LPARAM lp, WNDPROC p, uint32_t ctx);
-/* a window procedure runs in its window's DPI context, and the caller's is back afterwards, whatever
- * the procedure set meanwhile. The process context is known here: creating the window decided it. */
+WINAPI __attribute__((noinline)) LRESULT call_proc_in_other_ctx(HWND h, UINT m, WPARAM wp, LPARAM lp, WNDPROC p, uint32_t ctx, tt_window *w);
+void call_timer_in_ctx(tt_window *w, void (WINAPI *proc)(HWND, UINT, UINT_PTR, DWORD), HWND h, UINT m, UINT_PTR id, DWORD time);
+/* a window procedure runs in its window's DPI and activation context, and the caller's is back afterwards.
+ * The process context is known here: creating the window decided it. */
 static inline __attribute__((always_inline)) LRESULT call_proc_in_ctx(tt_window *w, WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     uint32_t saved = thread_dpi_ctx, pc = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_RELAXED);
     uint32_t ctx = w->dpi_ctx == (pc ? pc : 0x6010u /* DPI_CTX_UNAWARE */) ? 0 : w->dpi_ctx;
-    if (__builtin_expect(ctx != saved || (saved && tt_undos.top != tt_undos.e), 0)) return call_proc_in_other_ctx(h, m, wp, lp, p, ctx);
+    if (__builtin_expect(ctx != saved || (saved && tt_undos.top != tt_undos.e) ||
+                         __atomic_load_n(&win_actctx_count, __ATOMIC_RELAXED) || ::tt_actctx_used, 0))
+        return call_proc_in_other_ctx(h, m, wp, lp, p, ctx, w);
     LRESULT r = p(h, m, wp, lp);
     thread_dpi_ctx = saved;
     return r;
@@ -1133,9 +1150,17 @@ template <class F> static tt_window *topmost_child(HWND parent, F take)
 {
     tt_window *best = NULL;
     pthread_mutex_lock(&win_lock);
-    FOR_WINDOWS(c) {
-        if (__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) || (parent ? c->parent != parent : (c->parent || (tt_is_child(c)) || c->message_only))) continue;
-        if ((!best || z_above(c, best)) && take(c)) best = c;
+    for (tt_window *c = zlist_first_locked(parent); c; c = c->next_sib) {
+        if (__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) ||
+            (parent ? c->parent != parent : (c->parent || tt_is_child(c) || c->message_only))) continue;
+        if (!parent) {
+            if ((!best || z_above(c, best)) && take(c)) {
+                best = c;
+                if (c->exstyle & WS_EX_TOPMOST) break;
+            }
+        } else {
+            if (take(c)) { best = c; break; }
+        }
     }
     pthread_mutex_unlock(&win_lock);
     return best;

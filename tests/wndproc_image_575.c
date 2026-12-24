@@ -44,9 +44,8 @@ static LRESULT CALLBACK cwp_hook(int code, WPARAM w, LPARAM l)
     if (code == HC_ACTION && s->hwnd == hook_wnd && s->message == WM_GETTEXTLENGTH) {
         hook_seen++;
         /* the window the hook sees is the one whose procedure is about to run: the same image address */
-        char cls[8] = { 0 };   /* (an ANSI EDIT gives GetWindowLongPtrW a handle: test_class) */
-        BOOL ansi_edit = GetClassNameA(s->hwnd, cls, sizeof cls) && !lstrcmpiA(cls, "EDIT") && !IsWindowUnicode(s->hwnd);
-        if (!in_image((const void *)(ansi_edit ? GetWindowLongPtrA(s->hwnd, GWLP_WNDPROC) : GetWindowLongPtrW(s->hwnd, GWLP_WNDPROC)), NULL) || !IsWindow(s->hwnd)) hook_bad++;
+        BOOL use_a = !IsWindowUnicode(s->hwnd);
+        if (!in_image((const void *)(use_a ? GetWindowLongPtrA(s->hwnd, GWLP_WNDPROC) : GetWindowLongPtrW(s->hwnd, GWLP_WNDPROC)), NULL) || !IsWindow(s->hwnd)) hook_bad++;
     }
     return CallNextHookEx(NULL, code, w, l);
 }
@@ -59,27 +58,33 @@ static void test_class(const char *cls, HMODULE mod, BOOL text, BOOL wide_made, 
     WNDCLASSEXW cw = { sizeof cw };
     HWND parent, h;
     WNDPROC pw, pa, cpw, cpa, own, other;
-    /* the one class whose window has a single procedure: the getter of the other kind gives a procedure handle (Wine's class.c:
-     * 815, 816, 830, 855, 856, which pass on Windows 26100 x64 and x86) */
+    /* Win11 26100 (p15_sweep207_win26100_{x64,x86}.tsv q1440.procs.*): user32 dual classes have distinct A and W
+     * addresses (EDIT gives a handle for the opposite kind of the window); non-dual comctl32/RichEdit classes
+     * give an image address for their native kind and a WNDPROC handle (0xFFFFxxxx) for the opposite kind. */
+    BOOL dual = (mod == GetModuleHandleA("user32.dll"));
     BOOL edit = !strcmp(cls, "EDIT");
+    BOOL a_is_handle = !dual && unicode;
+    BOOL w_is_handle = !dual && !unicode;
+    BOOL other_is_handle = edit || a_is_handle || w_is_handle;
     char a[32];
     WCHAR w[32];
     MultiByteToWideChar(CP_ACP, 0, cls, -1, wcls, 64);
     printf("  %s (%s)\n", cls, wide_made ? "W" : "A"); fflush(stdout);
-    CHECK(GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod));
-    CHECK(GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod));
+    CHECK(GetClassInfoExA(NULL, cls, &ca) && (a_is_handle ? IS_HANDLE(ca.lpfnWndProc) : in_image((const void *)ca.lpfnWndProc, mod)));
+    CHECK(GetClassInfoExW(NULL, wcls, &cw) && (w_is_handle ? IS_HANDLE(cw.lpfnWndProc) : in_image((const void *)cw.lpfnWndProc, mod)));
+    CHECK(ca.lpfnWndProc != cw.lpfnWndProc);
     parent = CreateWindowExA(0, "wp575", "p", WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, NULL, NULL, NULL, NULL);
     h = wide_made ? CreateWindowExW(0, wcls, L"one", WS_CHILD | WS_VISIBLE, 0, 0, 80, 40, parent, NULL, NULL, NULL)
                   : CreateWindowExA(0, cls, "one", WS_CHILD | WS_VISIBLE, 0, 0, 80, 40, parent, NULL, NULL, NULL);
     CHECK(parent && h);
     if (!h) { DestroyWindow(parent); return; }
-    /* both kinds of every getter: an address in the module, never a procedure handle or host memory */
     pw = (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC); pa = (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC);
     cpw = (WNDPROC)GetClassLongPtrW(h, GCLP_WNDPROC); cpa = (WNDPROC)GetClassLongPtrA(h, GCLP_WNDPROC);
-    own = edit && !wide_made ? pa : pw; other = own == pw ? pa : pw;
-    CHECK(in_image((const void *)own, mod)); CHECK(edit ? IS_HANDLE(other) : in_image((const void *)other, mod));
-    CHECK(in_image((const void *)cpw, mod)); CHECK(in_image((const void *)cpa, mod));
-    CHECK(cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc);
+    own = (w_is_handle || (edit && !wide_made)) ? pa : pw; other = own == pw ? pa : pw;
+    CHECK(in_image((const void *)own, mod)); CHECK(other_is_handle ? IS_HANDLE(other) : in_image((const void *)other, mod));
+    CHECK(w_is_handle ? IS_HANDLE(cpw) : in_image((const void *)cpw, mod));
+    CHECK(a_is_handle ? IS_HANDLE(cpa) : in_image((const void *)cpa, mod));
+    CHECK(cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc && pa != pw);
     CHECK(pw == (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC));   /* created once: the same address every time */
     CHECK(IsWindowUnicode(h) == unicode);
     /* called directly as a function, and through CallWindowProcA/W */
@@ -89,7 +94,7 @@ static void test_class(const char *cls, HMODULE mod, BOOL text, BOOL wide_made, 
         w[0] = 0; CHECK(CallWindowProcW(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 3 && !lstrcmpW(w, L"one"));
         a[0] = 0; CHECK(CallWindowProcA(pa, h, WM_GETTEXT, 32, (LPARAM)a) == 3 && !strcmp(a, "one"));
     } else {
-        pw(h, WM_NULL, 0, 0); CallWindowProcW(pw, h, WM_NULL, 0, 0); CallWindowProcA(pa, h, WM_NULL, 0, 0);
+        own(h, WM_NULL, 0, 0); CallWindowProcW(pw, h, WM_NULL, 0, 0); CallWindowProcA(pa, h, WM_NULL, 0, 0);
     }
     /* WH_CALLWNDPROC sees the window with the same procedure */
     {
@@ -104,10 +109,10 @@ static void test_class(const char *cls, HMODULE mod, BOOL text, BOOL wide_made, 
         WNDPROC prev;
         sub_wide = wide; sub_seen = 0;
         old_proc = wide ? (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)sub_proc) : (WNDPROC)SetWindowLongPtrA(h, GWLP_WNDPROC, (LONG_PTR)sub_proc);
-        CHECK(edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod));
+        CHECK(other_is_handle && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod));
         CHECK(old_proc == (wide ? pw : pa));
         CHECK((WNDPROC)(wide ? GetWindowLongPtrW(h, GWLP_WNDPROC) : GetWindowLongPtrA(h, GWLP_WNDPROC)) == sub_proc);
-        CHECK(in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod));   /* the class keeps its own */
+        CHECK(w_is_handle ? IS_HANDLE(GetClassLongPtrW(h, GCLP_WNDPROC)) : in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod));   /* the class keeps its own */
         if (text) {
             CHECK(wide ? SetWindowTextW(h, L"zwei") : SetWindowTextA(h, "zwei"));
             a[0] = 0; CHECK(GetWindowTextA(h, a, 32) == 4 && !strcmp(a, "zwei"));
@@ -137,18 +142,32 @@ static void test_class(const char *cls, HMODULE mod, BOOL text, BOOL wide_made, 
         CHECK(IsWindowUnicode(h) == unicode);
         CHECK((WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa);
     }
-    /* text through the address with either API: each caller gets and gives text of its own kind, also with the
-     * address the other getter returned (Titania: one address for both; on Windows the A and W procedures of most
-     * system classes are two addresses, each run as is) */
-    if (text) {
-        CHECK(CallWindowProcA(pw, h, WM_SETTEXT, 0, (LPARAM)"drei") == TRUE);
-        /* (EDIT read through its address: the control's own kind, class.c:861-862) */
-        memset(w, 0, sizeof w); CHECK(CallWindowProcW(pa, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && !wide_made ? !strcmp((char *)w, "drei") : !lstrcmpW(w, L"drei")));
-        memset(w, 0, sizeof w); CHECK(CallWindowProcA(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && !strcmp((char *)w, "drei"));
-        CHECK(CallWindowProcW(pa, h, WM_SETTEXT, 0, (LPARAM)L"vier!") == TRUE);
-        a[0] = 0; CHECK(CallWindowProcA(pa, h, WM_GETTEXT, 32, (LPARAM)a) == 5 && !strcmp(a, "vier!"));
-        w[0] = 0; CHECK(CallWindowProcW(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 5 && !lstrcmpW(w, L"vier!"));
-        a[0] = 0; CHECK(GetWindowTextA(h, a, 32) == 5 && !strcmp(a, "vier!"));
+    /* Win11 26100 (p15_sweep207_win26100_{x64,x86}.tsv q1440.text.*): a raw procedure address runs in its own A/W
+     * kind regardless of CallWindowProcA/W; a WNDPROC handle (0xFFFFxxxx) converts between caller and procedure. */
+    if (text && !edit) {
+        CHECK(SetWindowTextW(h, L"drei"));
+        if (dual) {
+            /* Dual A/W addresses (STATIC, BUTTON): pa takes ANSI, pw takes UTF-16 */
+            memset(w, 0, sizeof w); CHECK(CallWindowProcW(pa, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && !strcmp((char *)w, "drei"));
+            memset(w, 0, sizeof w); CHECK(CallWindowProcA(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && !lstrcmpW(w, L"drei"));
+            CHECK(CallWindowProcW(pa, h, WM_SETTEXT, 0, (LPARAM)L"vier!") == TRUE);
+            memset(w, 0, sizeof w); CHECK(GetWindowTextW(h, w, 32) == 1 && w[0] == L'v');
+            CHECK(CallWindowProcW(pw, h, WM_SETTEXT, 0, (LPARAM)L"vier!") == TRUE);
+            a[0] = 0; CHECK(CallWindowProcA(pa, h, WM_GETTEXT, 32, (LPARAM)a) == 5 && !strcmp(a, "vier!"));
+            w[0] = 0; CHECK(CallWindowProcW(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 5 && !lstrcmpW(w, L"vier!"));
+            a[0] = 0; CHECK(GetWindowTextA(h, a, 32) == 5 && !strcmp(a, "vier!"));
+        } else {
+            /* Non-dual (RichEdit20W/RICHEDIT50W: W=addr, A=handle; RichEdit20A/RichEdit: A=addr, W=handle) */
+            for (int by_w = 0; by_w < 2; by_w++) {
+                LRESULT (WINAPI *call)(WNDPROC, HWND, UINT, WPARAM, LPARAM) = by_w ? CallWindowProcW : CallWindowProcA;
+                memset(w, 0, sizeof w); CHECK(call(own, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (unicode ? !lstrcmpW(w, L"drei") : !strcmp((char *)w, "drei")));
+                memset(w, 0, sizeof w); CHECK(call(other, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (by_w ? !lstrcmpW(w, L"drei") : !strcmp((char *)w, "drei")));
+            }
+            CHECK(CallWindowProcW(pw, h, WM_SETTEXT, 0, (LPARAM)L"vier!") == TRUE);
+            a[0] = 0; CHECK(CallWindowProcA(pa, h, WM_GETTEXT, 32, (LPARAM)a) == 5 && !strcmp(a, "vier!"));
+            w[0] = 0; CHECK(CallWindowProcW(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 5 && !lstrcmpW(w, L"vier!"));
+            a[0] = 0; CHECK(GetWindowTextA(h, a, 32) == 5 && !strcmp(a, "vier!"));
+        }
     }
     if (edit) {   /* the address: the control's own kind, whichever API calls it; the handle: the caller's (class.c:817-828, 857-868) */
         CHECK(SetWindowTextW(h, L"drei"));
@@ -343,8 +362,12 @@ int main(void)
     CHECK(cc && InitCommonControlsEx(&icc));
     for (unsigned i = 0; i < sizeof comctl / sizeof *comctl; i++)
         for (int wide = 0; wide < 2; wide++) test_class(comctl[i], cc, FALSE, wide, TRUE);   /* comctl32 registers Unicode classes */
-    /* a class comctl32 registers without a procedure of its own is a default procedure: an image address too */
-    CHECK(GetClassInfoExA(NULL, "ReBarWindow32", &ci) && in_image((const void *)ci.lpfnWndProc, NULL));
+    /* Win11 26100 (p15_sweep207_win26100_{x64,x86}.tsv q1440.procs.ReBarWindow32.*): Unicode comctl32 class, A gives a handle, W gives comctl32 image address */
+    {
+        WNDCLASSEXW ciw = { sizeof ciw };
+        CHECK(GetClassInfoExA(NULL, "ReBarWindow32", &ci) && IS_HANDLE(ci.lpfnWndProc));
+        CHECK(GetClassInfoExW(NULL, L"ReBarWindow32", &ciw) && in_image((const void *)ciw.lpfnWndProc, cc));
+    }
     test_subclass(cc);
     test_ole_frame();
     printf("richedit\n");

@@ -11891,3 +11891,16 @@ src/p2_web_script_classes.cpp     ^test_launcher_web_mf_1440 mshtml\b
 src/p4_com_classes.cpp            ^test_launcher_web_mf_1440 stats\b
 src/shlwapi_url.cpp               ^test_launcher_web_mf_1440 cp932\b
 tests/test_launcher_web_mf_1440.c ^test_launcher_web_mf_1440\b
+
+# test_window_perf_clip_1440: PERF-11, R7, L5b-1, W19-180, W19-188, ACX-4, W17-7
+src/user32.cpp                       ^test_window_perf_clip_1440\b
+src/user32_window.cpp                ^test_window_perf_clip_1440\b
+src/user32_geom.cpp                  ^test_window_perf_clip_1440\b
+src/user32_display.cpp               ^test_window_perf_clip_1440\b
+src/user32_msg.cpp                   ^test_window_perf_clip_1440\b
+src/user32_xlate.cpp                 ^test_window_perf_clip_1440\b
+src/user32_events.cpp                ^test_window_perf_clip_1440\b
+src/user32_misc.cpp                  ^test_window_perf_clip_1440\b
+src/user32_xproc.cpp                 ^test_window_perf_clip_1440\b
+src/user32_internal.h                ^test_window_perf_clip_1440\b
+tests/test_window_perf_clip_1440.c   ^test_window_perf_clip_1440\b
