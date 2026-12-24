@@ -943,7 +943,7 @@ int64_t long_recv(tt_pipe *p, int fd, bool peek, int *mem, int *told)
         const ssize_t t = tiov[1].iov_base ? tt_recv_fds(fd, tiov, 2, tfds, 2, &n, MSG_DONTWAIT) : (errno = ENOMEM, -1);
         if (t >= 0 || errno != EMFILE) {
             close(fds[0]); if (fds[1] >= 0) close(fds[1]);
-            if (t < 0) { errno = EAGAIN; return -1; }
+            if (t <= 0) { errno = EAGAIN; return -1; }   /* (0: the end, an empty message has 4 bytes) */
             if (!n) {
                 p->left.assign(p->over, p->over + (t > (ssize_t)sizeof taken ? (size_t)t - sizeof taken : 0u)); p->loff = 0;
                 return 0;
@@ -3750,7 +3750,7 @@ bool tt_pipe_nb_transfer(tt_object *o, int fd, void *buf, DWORD n, bool write, D
 
 /* read() on the bare socket of a pipe end, which is all a program has of the input of its pseudo console, or _getch of descriptor 0: of a
  * message pipe the bytes of the messages (bug: with the 4 bytes of their length, and of a long one those alone). *rest: more is here
- * already, which no poll of the socket tells. */
+ * already, which no poll of the socket tells. Who passes it has polled: EAGAIN instead of a wait, as GetNumberOfConsoleInputEvents needs. */
 ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest)
 {
     int type = 0; socklen_t len = sizeof type;
@@ -3761,19 +3761,16 @@ ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest)
         return r;
     }
     static tt_pipe &end = *[] { tt_pipe *p = new tt_pipe(); p->message = p->shared = true; return p; }();   /* (there is one such end in a process) */
-    static bool said;   /* end.rl; that there is a rest: the caller does not want to wait for it, should it be void by now */
     for (;;) {
         DWORD got = 0;
         NTSTATUS st;
         {
             tt::ScopedLock l(end.rl);
             st = recv_locked(&end, fd, (char *)buf, (DWORD)n, &got);
-            const bool was = said;
-            said = rest && got && end.left_size();
-            if (rest) *rest = said;
-            if (st == ST_PENDING && was) { errno = EAGAIN; return -1; }
+            if (rest) *rest = got && end.left_size();
         }
         if (got) return (ssize_t)got;
+        if (rest && (!st || st == ST_PENDING)) { errno = EAGAIN; return -1; }   /* (an empty message, or it is gone or void by now) */
         if (st == ST_PENDING) { struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 }; if (poll(&pf, 1, -1) < 0) return -1; }
         else if (st) return 0;   /* (an empty message is no end) */
     }
@@ -5479,7 +5476,7 @@ void tt_pipe_shared(tt_object *o)
 {
     tt_pipe *p = o ? o->u.file.pipe : nullptr;
     if (!p) return;
-    __atomic_store_n(&p->shared, true, __ATOMIC_RELEASE);
+    { tt::ScopedLock l(p->rl); __atomic_store_n(&p->shared, true, __ATOMIC_RELEASE); }   /* (a read looks at a message and takes it under rl; nobody sleeps with it) */
     if (ns_slot *sl = slot_of(p)) {   /* (under the guard: a client that opens now sees it, or its connection is found below) */
         guard(p->n);
         if (p->server || sl->gen == p->gen) __atomic_or_fetch(&sl->c_sqos, end_bit(SHARED_END, p->server), __ATOMIC_SEQ_CST);

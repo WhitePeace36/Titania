@@ -58,7 +58,6 @@ extern DWORD tt_kmt_serve_broker(uint32_t is_global, uint32_t handle, uint32_t w
                                  const char *canon_name, int *out_fd, uint32_t *out_bflags, std::string *sd_path);
 extern tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags);
 extern void tt_sock_mark_shared(tt_object *o);   /* ws2_32_sock.cpp */
-extern void tt_pipe_shared(tt_object *o);        /* pipe.cpp */
 extern bool tt_xwin_serve_info(uint32_t hwnd, void *out, size_t n);   /* xwindow.cpp */
 extern bool tt_xwin_serve_present(int sock, uint32_t hwnd);
 extern bool tt_xwin_serve_messages(int sock);
@@ -669,7 +668,6 @@ int serve(int c, bool need_pidfd)
             break;
         }
         tt::Ref exp_ref(exp_raw);
-        if (exp_ref && exp_ref->type == TT_OBJ_FILE && exp_ref->u.file.pipe) ::tt_pipe_shared(exp_ref.get());
         if (exp_ref && exp_ref->type == TT_OBJ_FILE && exp_ref->u.file.sock)
             ::tt_sock_mark_shared(exp_ref.get());
         r.flags = tt_handle_flags((HANDLE)(uintptr_t)m.handle) & 3u;
@@ -1512,7 +1510,6 @@ uint32_t tt_hbroker_put_checked(pid_t pid, HANDLE h, DWORD access, uint8_t hflag
         }
         return 0;
     }
-    if (tt::Ref o = tt::handle(h, TT_OBJ_FILE); o && o->u.file.pipe) ::tt_pipe_shared(o.get());
     m.op = HB_PUT;
     m.flags = hflags & 0x0Fu;
     m.access = (hflags & 0x04u) ? access : (access ? access : m.e.pad);
