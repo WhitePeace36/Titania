@@ -933,6 +933,15 @@ extern "C++" void *tt_sec_pipe_token_from_blob(const uint8_t *buf, size_t size, 
 }
 extern "C++" void tt_sec_ref_pipe_token(void *tok) { if (tok) token_ref((token *)tok); }
 extern "C++" void tt_sec_release_pipe_token(void *tok) { token_unref((token *)tok); }
+extern "C++" BOOL tt_sec_impersonate_token(void *tok)
+{
+    if (!tok) return FALSE;
+    token *src = (token *)tok;
+    token *t = token_copy(src, src->kind);
+    if (!t) return FALSE;
+    set_thread_token(tt_current(), t);
+    return TRUE;
+}
 /* the client of a named pipe runs as the same user: its token is captured at open (static) or write (dynamic)
  * with its SECURITY_QUALITY_OF_SERVICE level & EffectiveOnly; ERROR_CANNOT_IMPERSONATE while no client context. */
 static WINAPI BOOL tt_ImpersonateNamedPipeClient(HANDLE pipe)

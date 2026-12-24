@@ -14,6 +14,9 @@
 
 extern "C" uintptr_t WINAPI tt_orpc_invoke(void *fn, const void *slots, size_t n);   /* src/orpc.cpp */
 IRpcChannelBuffer_ *tt_ndr_proxy_channel(void *itf, const GUID **iid);             /* src/rpcproxy.cpp */
+extern NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal_ex(const uint8_t *wire20, bool in, DWORD *status, uint32_t flags);
+struct tt_rpc_async_conn { void *binding; int fd; uint64_t tok_serial; uint32_t imp_level; bool reused; };
+extern DWORD tt_rpc_async_send(void *handle, RPC_MESSAGE_ *msg, tt_rpc_async_conn *out);
 
 namespace ndr {
 namespace {
@@ -86,7 +89,8 @@ bool by_reference(Eng &e, const Param &p)
 }
 
 /* ---- context handles (the type format FC_BIND_CONTEXT: flags, rundown index, parameter number) ---- */
-enum : uint8_t { CTX_CANNOT_BE_NULL = 0x01, CTX_RET = 0x10, CTX_OUT = 0x20, CTX_IN = 0x40, CTX_VIA_PTR = 0x80 };
+enum : uint8_t { CTX_CANNOT_BE_NULL = 0x01, CTX_SERIALIZE = 0x02, CTX_NOSERIALIZE = 0x04,
+                 CTX_RET = 0x10, CTX_OUT = 0x20, CTX_IN = 0x40, CTX_VIA_PTR = 0x80 };
 
 /* one call's state shared by the parameter loops */
 struct Call {
@@ -136,8 +140,8 @@ void ctx_param(Eng &e, Call &c, const Param &p, uint8_t *slot)
         if (p.attr & P_IN) {
             e.align(4);
             if (!e.get(wire, 20)) return;
-            s = tt_rpc_sctx_unmarshal(wire, true, &st);
-        } else s = tt_rpc_sctx_unmarshal(nullptr, false, &st);
+            s = tt_rpc_sctx_unmarshal_ex(wire, true, &st, flags & (CTX_SERIALIZE | CTX_NOSERIALIZE));
+        } else s = tt_rpc_sctx_unmarshal_ex(nullptr, false, &st, 0);
         if (!s) { e.fail(st ? st : RPC_X_SS_CONTEXT_MISMATCH); return; }
         c.sctx[i] = s;   /* record before validation so cleanup releases unregistered SCtx on error */
         if (!s->userContext && (p.attr & P_IN) && !(p.attr & P_OUT) && (flags & CTX_CANNOT_BE_NULL)) { e.fail(RPC_X_SS_IN_NULL_CONTEXT); return; }
@@ -756,7 +760,190 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
 }
 
 
+struct AsyncNdrState {
+    Call *cp = nullptr;
+    std::vector<uint8_t> frame_copy;
+    Binding b;
+    bool outs = false;
+    bool has_ret = false;
+    uint32_t ret_size = 0;
+};
+
+void async_unbind(AsyncNdrState *st_obj, DWORD *st)
+{
+    Call &c = *st_obj->cp;
+    Binding &b = st_obj->b;
+    if (b.gen && b.gen->unbind) {
+        GenUnbindCall uc = { b.gen->unbind, b.gen_obj, b.h };
+        DWORD code = 0;
+        if (!tt_seh_guard(gen_unbind_tramp, &uc, nullptr, nullptr, &code) && !*st) *st = code ? code : RPC_S_CALL_FAILED;
+    } else if (c.pr.handle_type == FC_BIND_GENERIC && b.h) {
+        const GENERIC_BINDING_INFO_ *g = (const GENERIC_BINDING_INFO_ *)c.desc.implicit_handle;
+        if (g && g->unbind) {
+            GenUnbindCall uc = { g->unbind, g->pObj, b.h };
+            DWORD code = 0;
+            if (!tt_seh_guard(gen_unbind_tramp, &uc, nullptr, nullptr, &code) && !*st) *st = code ? code : RPC_S_CALL_FAILED;
+        }
+    }
+}
+
 } // namespace
+
+DWORD tt_ndr_async_client_start(const MIDL_STUB_DESC_ *desc, const uint8_t *types, const uint8_t *f, uint8_t *frame,
+                                bool varargs, void **state_out, tt_rpc_async_conn *conn_out)
+{
+    *state_out = nullptr;
+    if (!desc || !f || !frame) return RPC_S_INTERNAL_ERROR;
+    auto *as = new (std::nothrow) AsyncNdrState;
+    if (!as) return RPC_S_OUT_OF_MEMORY;
+    as->cp = new (std::nothrow) Call;
+    if (!as->cp) { delete as; return RPC_S_OUT_OF_MEMORY; }
+    Call &c = *as->cp;
+    c.desc = *desc;
+    c.desc.pFormatTypes = types;
+    if (!parse(f, types, c.pr)) { delete as->cp; delete as; return RPC_S_INTERNAL_ERROR; }
+    Proc &pr = c.pr;
+    if (pr.oi_flags & OI_OBJECT) { delete as->cp; delete as; return RPC_S_CANNOT_SUPPORT; }
+    size_t fbytes = pr.stack ? (size_t)pr.stack : sizeof(void *);
+    if (!tt_mem_readable(frame, fbytes)) { delete as->cp; delete as; return RPC_S_INVALID_ARG; }
+    as->frame_copy.resize(fbytes);
+    memcpy(as->frame_copy.data(), frame, fbytes);
+    c.frame = as->frame_copy.data();
+    MIDL_STUB_MESSAGE_ &m = c.m;
+    m.RpcMsg = &c.msg;
+    m.StubDesc = &c.desc;
+    m.pfnAllocate = desc->pfnAllocate;
+    m.pfnFree = desc->pfnFree;
+    m.IsClient = 1;
+    m.StackTop = c.frame;
+    m.CorrDespIncrement = corr_increment(pr);
+    m.uFlags2 = varargs ? 0x8000 : 0;
+    m.dwDestContext = 2;
+    c.msg.ProcNum = pr.procnum;
+    c.msg.DataRepresentation = 0x10;
+    c.msg.RpcInterfaceInformation = (void *)desc->RpcInterfaceInformation;
+    DWORD st = client_binding(c, as->b);
+    c.binding = as->b.h;
+    m.SavedHandle = as->b.h;
+    c.msg.Handle = as->b.h;
+    if (!st) {
+        for (unsigned i = 0; i < pr.nparams && !st; i++) {
+            Param &p = pr.p[i];
+            if ((p.attr & P_OUT) && !(p.attr & P_RETURN) && ((p.attr & P_SIMPLEREF) || (!(p.attr & P_BASE) && (*p.type == FC_RP || is_ref_array_or_str(p)))) && !*(void **)(c.frame + p.off))
+                st = RPC_X_NULL_REF_POINTER;
+        }
+    }
+    size_t len = 0;
+    if (!st) {
+        Eng e(&m, M_MARSHAL);
+        e.dry = true;
+        FullPtr fp;
+        if (pr.oi_flags & OI_FULL_PTR) e.full = &fp;
+        m.Buffer = (uint8_t *)0;
+        for (unsigned i = 0; i < pr.nparams && !e.err; i++) if ((pr.p[i].attr & P_IN) && !(pr.p[i].attr & P_RETURN)) do_param(e, c, pr.p[i]);
+        st = e.err;
+        len = (size_t)(uintptr_t)m.Buffer;
+    }
+    uint8_t *buf = nullptr;
+    if (!st) {
+        if (len > 0x7FFFFFF0u || len > SIZE_MAX - 8) st = RPC_S_OUT_OF_MEMORY;
+        else {
+            buf = (uint8_t *)tt_heap_alloc(len + 8, true);
+            if (!buf) st = RPC_S_OUT_OF_MEMORY;
+            c.msg.Buffer = buf;
+        }
+    }
+    for (unsigned i = 0; i < pr.nparams; i++) if ((pr.p[i].attr & (P_OUT | P_RETURN | P_BASE)) == P_OUT) as->outs = true;
+    if (!st) {
+        Eng e(&m, M_MARSHAL);
+        if (pr.oi_flags & OI_FULL_PTR) e.full = &c.full;
+        if (as->outs) e.caps = &c.caps;
+        m.Buffer = m.BufferStart = buf;
+        m.BufferEnd = buf + len;
+        for (unsigned i = 0; i < pr.nparams && !e.err; i++) if ((pr.p[i].attr & P_IN) && !(pr.p[i].attr & P_RETURN)) do_param(e, c, pr.p[i]);
+        st = e.err;
+        c.msg.BufferLength = (unsigned)(m.Buffer - buf);
+        if (!st && as->outs) for (unsigned i = 0; i < pr.nparams; i++) snap_out(e, c, pr.p[i]);
+    }
+    if (!st) {
+        st = tt_rpc_async_send(as->b.h, &c.msg, conn_out);
+        c.msg.Buffer = nullptr;
+        c.msg.BufferLength = 0;
+    }
+    if (buf) tt_heap_free(buf);
+    if (st) {
+        clear_outs(c);
+        async_unbind(as, &st);
+        delete as->cp;
+        delete as;
+        return st;
+    }
+    if (pr.ret >= 0) {
+        as->has_ret = true;
+        Param &rp = pr.p[pr.ret];
+        if (rp.attr & P_BASE) as->ret_size = rp.fc == FC_RANGE ? base_mem_size(rp.type[1] & 0x0F) : base_mem_size(rp.fc);
+        else as->ret_size = (uint32_t)sizeof(void *);
+        if (!as->ret_size || as->ret_size > 8) as->ret_size = (uint32_t)sizeof(DWORD);
+    }
+    *state_out = as;
+    return 0;
+}
+
+DWORD tt_ndr_async_client_finish(void *state_ptr, DWORD wire_st, DWORD fault, uint8_t *reply_buf, uint32_t reply_len, void *reply_out)
+{
+    auto *as = (AsyncNdrState *)state_ptr;
+    if (!as) return RPC_S_INTERNAL_ERROR;
+    Call &c = *as->cp;
+    Proc &pr = c.pr;
+    MIDL_STUB_MESSAGE_ &m = c.m;
+    uint64_t retslot = 0;
+    DWORD st = wire_st ? wire_st : fault;
+    bool is_fault = !wire_st && fault != 0;
+    if (!st) {
+        Eng e(&m, M_UNMARSHAL);
+        std::vector<Check> checks;
+        e.checks = &checks;
+        if (pr.oi_flags & OI_FULL_PTR) e.full = &c.full;
+        if (as->outs) e.caps = &c.caps;
+        e.log = &c.log;
+        c.full = FullPtr();
+        m.Buffer = m.BufferStart = reply_buf;
+        m.BufferEnd = reply_buf ? reply_buf + reply_len : nullptr;
+        if ((uintptr_t)m.Buffer & 7) e.fail(RPC_S_INTERNAL_ERROR);
+        for (unsigned i = 0; i < pr.nparams && !e.err; i++) {
+            Param &p = pr.p[i];
+            if (!(p.attr & P_OUT)) continue;
+            if (p.attr & P_RETURN) {
+                uint16_t off = p.off;
+                p.off = 0;
+                uint8_t *save = c.frame;
+                c.frame = (uint8_t *)&retslot;
+                do_param(e, c, p);
+                c.frame = save;
+                p.off = off;
+            } else do_param(e, c, p);
+        }
+        e.finish_checks();
+        st = e.err;
+        if (st) e.rollback();
+    }
+    if (reply_buf) rpc_free_buf(reply_buf);
+    if (st) clear_outs(c);
+    async_unbind(as, &st);
+    if (st && (pr.oi_flags & OI_COMM_FAULT) && c.desc.CommFaultOffsets) {
+        const COMM_FAULT_OFFSETS_ &o = c.desc.CommFaultOffsets[pr.procnum];
+        short where = is_fault ? o.FaultOffset : o.CommOffset;
+        if (where == -2) { retslot = st; st = 0; }
+        else if (where >= 0) { DWORD *ps = *(DWORD **)(c.frame + where); if (ps && tt_mem_writable(ps, sizeof(DWORD))) *ps = st; st = 0; }
+    }
+    if (!st && reply_out && as->has_ret) {
+        if (!tt_mem_writable(reply_out, as->ret_size)) st = RPC_S_INVALID_ARG;
+        else memcpy(reply_out, &retslot, as->ret_size);
+    }
+    delete as->cp;
+    delete as;
+    return st;
+}
 
 DWORD stub_call(void *stub_buffer, IRpcChannelBuffer_ *channel, RPC_MESSAGE_ *msg)
 {
