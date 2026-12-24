@@ -9557,7 +9557,7 @@ src/file_lock.cpp              ^test_held_files_1440\b
 src/share.cpp                  ^test_held_files_1440\b
 tests/test_held_files_1440.c   ^test_held_files_1440\b
 tests/msi_ca.c                 ^test_held_files_1440\b
-tests/held_sync.c              ^test_held_files_1440 stages
+tests/held_sync.c              ^test_held_files_1440 (stages|names)
 src/msi_db.cpp                 ^(test_file_saves_1440|wave_1331_msi_closure_conformance|test_p7_win11_fuzz_parity_1440)\b
 src/p2_inst_ext.cpp            ^wave_1341_media_patch_closure\b
 src/msi_rollback.cpp           ^test_held_files_1440\b
@@ -9570,7 +9570,8 @@ src/process_env.cpp            ^test_held_files_1440 pending
 src/kernel32_p3_ext.cpp        ^test_held_files_1440\b
 src/kernel32_more.cpp          ^test_held_files_1440 stages
 src/ntdll.cpp                  ^test_held_files_1440 stages
-src/file.cpp                   ^test_held_files_1440 stages
+src/file.cpp                   ^test_held_files_1440 (stages|names)
+src/file_path.cpp              ^test_held_files_1440 names
 src/file.cpp                   ^test_hunt6_sibs_batch3_1438\b
 src/ntdll_ktm_syscalls.cpp     ^test_hunt6_sibs_batch3_1438\b
 src/process.cpp                ^test_stack_growth_1440\b

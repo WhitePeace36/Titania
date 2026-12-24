@@ -47,6 +47,8 @@
 struct SD_;
 namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
 void tt_share_keep(dev_t dev, ino_t ino);   /* share.cpp */
+void tt_name_hold(const std::string &key, bool on);   /* share.cpp */
+int tt_sync_folder(const char *path);   /* process_env.cpp */
 extern NTSTATUS tt_obj_resolve_name(const void *oa_ptr, std::u16string &out, bool need_name, ULONG *attrs_out);
 
 namespace {
@@ -589,12 +591,34 @@ static bool swap_back(const TxStagedFile &sf, const std::string &old)
            (kept == sf.stage_unix || !tt_move_noreplace(AT_FDCWD, kept.c_str(), AT_FDCWD, sf.stage_unix.c_str()));
 }
 
+using Staged = std::unordered_map<std::string, TxStagedFile>::iterator;
+void tx_hold_name(const std::string &key, TxStagedFile &f)
+{
+    if (!f.held) tt_name_hold(key, true);
+    f.held = true;
+}
+static void release_name(Staged it)
+{
+    if (it->second.held) tt_name_hold(it->first, false);
+}
+void tx_file_gone(tx_state *t, Staged it)
+{
+    TxStagedFile &f = it->second;
+    if (f.fresh) {   /* (bug, DATA LOSS: marked as deleted, the commit deleted what another program had made there) */
+        release_name(it);
+        t->staged_files.erase(it);
+        return;
+    }
+    f.stage_unix.clear();
+    f.stage_win.clear();
+    f.deleted = true;
+}
+
 int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStagedFile> &staged)
 {
     /* what a file replaces and what is deleted waits under another name until everything has its place. What is deleted comes last, while it is still
      * the same file: in a host folder that ignores case its name can be that of a placed one (bug, DATA LOSS: "strasse" went with "stra\u00dfe") */
     enum How { PLACED, SWAPPED, REMOVED };
-    using Staged = std::unordered_map<std::string, TxStagedFile>::iterator;
     struct Done { Staged it; How how; ino_t ino; std::string old; };
     std::vector<std::pair<Staged, ino_t>> todo, last;
     std::vector<Done> done;
@@ -646,6 +670,10 @@ int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStaged
             }
             break;
         }
+        if (e == EEXIST && sf.held) {   /* somebody else has the name: the program can delete that file and commit again */
+            release_name(it);
+            sf.held = false;
+        }
         if (e) err = e;
         else done.push_back({ it, how, ino, old });
     }
@@ -657,7 +685,7 @@ int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStaged
             bool back = d.how == REMOVED ? !tt_move_noreplace(AT_FDCWD, sf.stage_unix.c_str(), AT_FDCWD, sf.target_unix.c_str())
                       : named(sf.target_unix).st_ino == d.ino &&
                         (d.how == SWAPPED ? swap_back(sf, d.old) : !tt_move_noreplace(AT_FDCWD, sf.target_unix.c_str(), AT_FDCWD, sf.stage_unix.c_str()));
-            if (!back) staged.erase(d.it);
+            if (!back) { release_name(d.it); staged.erase(d.it); }
             else if (d.how == REMOVED) sf.stage_unix.clear();
         }
         tt::ScopedLock lk(ktm_reg().mu);
@@ -665,11 +693,18 @@ int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStaged
         t->state = 0;
         return err;
     }
+    std::unordered_map<std::string, bool> folders;
     for (const Done &d : done) {
         TxStagedFile &sf = d.it->second;
-        if (d.how != PLACED) (void)unlink(d.how == SWAPPED ? d.old.c_str() : sf.stage_unix.c_str());
         if (d.how != REMOVED && !sf.name_unix.empty()) (void)tt_host_move(sf.target_unix.c_str(), sf.target_unix.c_str(), false, &sf.name_unix);
+        folders[sf.target_unix.substr(0, sf.target_unix.rfind('/') + 1)] = true;
     }
+    /* the new names are on the disk before the old content goes and the program hears of it; when one cannot be, all of it stays:
+     * what goes here may have its new name there */
+    int bad = 0;
+    for (const auto &f : folders) bad |= tt_sync_folder(f.first.c_str());
+    for (const Done &d : done) if (d.how != PLACED && !bad) (void)unlink(d.how == SWAPPED ? d.old.c_str() : d.it->second.stage_unix.c_str());
+    for (Staged it = staged.begin(); it != staged.end(); ++it) release_name(it);
     staged.clear();
     return 0;
 }
@@ -680,6 +715,7 @@ void tx_discard_staged(std::unordered_map<std::string, TxStagedFile> &staged)
         const TxStagedFile &sf = kv.second;
         if (!sf.stage_unix.empty()) (void)unlink(sf.stage_unix.c_str());
     }
+    for (Staged it = staged.begin(); it != staged.end(); ++it) release_name(it);
     staged.clear();
 }
 

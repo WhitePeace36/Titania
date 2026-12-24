@@ -679,6 +679,49 @@ static void test_stages(void)
         for (int k = 0; k < 3; k++) DeleteFileW(f[k]);
         CHECK(RemoveDirectoryW(g_dir), "the folder is empty");
     }
+    /* a folder that cannot be synced, after the names have changed: what they replaced is kept beside them */
+    swprintf(g_dir, MAX_PATH, L"%ls\\badfolder", top);
+    in_dir(f[0], L"a.dat");
+    t = create(NULL, NULL, 0, 0, 0, 0, NULL);
+    CHECK(CreateDirectoryW(g_dir, NULL) && put(f[0], "old", 3), "old file");
+    CHECK((h = open(f[0], GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && WriteFile(h, "NEW", 3, &w, NULL) && CloseHandle(h), "staged file");
+    CHECK(commit(t) && holds(f[0], "NEW", 3), "the commit");
+    h = FindFirstFileW(in_dir(x, L".tt_ktm*"), &fd);
+    CHECK(h != INVALID_HANDLE_VALUE && FindClose(h) && holds(in_dir(x, fd.cFileName), "old", 3) && DeleteFileW(x), "the old content is kept");
+    CloseHandle(t); DeleteFileW(f[0]);
+    /* the same for what a file moved there leaves in a folder that can be synced: the only copy that is surely on the disk */
+    swprintf(f[1], MAX_PATH, L"%ls\\src", top);
+    swprintf(f[2], MAX_PATH, L"%ls\\a.dat", f[1]);
+    t = create(NULL, NULL, 0, 0, 0, 0, NULL);
+    CHECK(CreateDirectoryW(f[1], NULL) && put(f[2], "the only copy", 13) && move(f[2], f[0], NULL, NULL, 0, t), "a moved file");
+    CHECK(commit(t) && holds(f[0], "the only copy", 13) && !there(f[2]), "the commit of the move");
+    swprintf(x, MAX_PATH, L"%ls\\.tt_ktm*", f[1]);
+    h = FindFirstFileW(x, &fd);
+    CHECK(h != INVALID_HANDLE_VALUE && FindClose(h), "the source is kept");
+    swprintf(x, MAX_PATH, L"%ls\\%ls", f[1], fd.cFileName);
+    CHECK(holds(x, "the only copy", 13) && DeleteFileW(x), "the content of the source is kept");
+    CloseHandle(t); DeleteFileW(f[0]);
+    CHECK(RemoveDirectoryW(f[1]), "the folder of the source is empty");
+    CHECK(RemoveDirectoryW(g_dir), "the folder is empty");
+    /* a program that does not ask Titania takes the new name while the commit runs (held_sync.so, once for a file "arm"), as in test_ktm */
+    swprintf(g_dir, MAX_PATH, L"%ls\\taken", top);
+    CHECK(CreateDirectoryW(g_dir, NULL), "folder");
+    in_dir(f[0], L"tx.dat"); in_dir(f[1], L"gone.dat"); in_dir(f[2], L"arm");
+    for (int i = 0; i < 4; i++) {   /* a moved file; a new one; a moved one, and the transaction is given up (3: with the other file there) */
+        t = create(NULL, NULL, 0, 0, 0, 0, NULL);
+        if (i == 1) CHECK((h = open(f[0], GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && WriteFile(h, "the only copy", 13, &w, NULL) && CloseHandle(h), "a new file");
+        else CHECK(put(f[1], "the only copy", 13) && move(f[1], f[0], NULL, NULL, 0, t), "a moved file");
+        CHECK(put(f[2], "", 0), "the name will be taken");
+        CHECK(!commit(t) && !there(f[2]) && holds(f[0], "other", 5), "%d: the commit whose name was taken: %d", i, there(f[2]));
+        CHECK(i == 1 || holds(f[1], "the only copy", 13), "%d: the file after the failed commit", i);
+        if (i < 3) CHECK(DeleteFileW(f[0]), "%d: the other file goes: %lu", i, (unsigned long)GetLastError());
+        if (i == 2) CHECK(rollback(t) && holds(f[1], "the only copy", 13) && !there(f[0]), "RollbackTransaction");
+        else if (i == 3) CHECK(rollback(t) && holds(f[1], "the only copy", 13) && holds(f[0], "other", 5), "RollbackTransaction, the other file is there");
+        else CHECK(commit(t) && holds(f[0], "the only copy", 13) && !there(f[1]), "%d: the second commit", i);
+        CloseHandle(t);
+        DeleteFileW(f[0]); DeleteFileW(f[1]);
+    }
+    CHECK(RemoveDirectoryW(g_dir), "the folder is empty");
     wcscpy(g_dir, top);
     /* something else deleted the staged copy of a moved file */
     in_dir(f[0], L"a.dat"); in_dir(f[1], L"b.dat");
@@ -783,6 +826,127 @@ static void test_stages(void)
     CHECK((h = open(f[1], GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && CloseHandle(h), "another file");
     CHECK(!commit(t) && !there(f[0]) && !there(f[1]), "a commit without a file that the first handle kept: the other one %d", there(f[1]));
     rollback(t); CloseHandle(t); DeleteFileW(f[0]); DeleteFileW(f[1]);
+}
+/* ---- the names of a transaction ---- */
+typedef HANDLE (WINAPI *tx_create_t)(void *, void *, DWORD, DWORD, DWORD, DWORD, LPWSTR);
+typedef BOOL (WINAPI *tx_end_t)(HANDLE);
+typedef HANDLE (WINAPI *tx_open_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE, HANDLE, void *, void *);
+typedef BOOL (WINAPI *tx_del_t)(LPCWSTR, HANDLE);
+typedef BOOL (WINAPI *tx_move_t)(LPCWSTR, LPCWSTR, void *, void *, DWORD, HANDLE);
+static tx_create_t tx_create; static tx_end_t tx_commit, tx_rollback; static tx_open_t tx_open; static tx_del_t tx_del; static tx_move_t tx_move;
+static void tx_procs(void)
+{
+    tx_create = (tx_create_t)proc("ktmw32", "CreateTransaction"); tx_commit = (tx_end_t)proc("ktmw32", "CommitTransaction"); tx_rollback = (tx_end_t)proc("ktmw32", "RollbackTransaction");
+    tx_open = (tx_open_t)proc("kernel32", "CreateFileTransactedW"); tx_del = (tx_del_t)proc("kernel32", "DeleteFileTransactedW"); tx_move = (tx_move_t)proc("kernel32", "MoveFileTransactedW");
+}
+static BOOL tx_put(HANDLE t, const WCHAR *f, const char *text, DWORD disp)
+{
+    DWORD w; HANDLE h = tx_open(f, GENERIC_WRITE, 0, NULL, disp, 0, NULL, t, NULL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    BOOL ok = WriteFile(h, text, (DWORD)strlen(text), &w, NULL);
+    return CloseHandle(h) && ok;
+}
+/* what another process gets for the names of a moved (source: g) or new file f before the end of the transaction (sweep193, q1440.ktm.*) */
+static int child_others(const WCHAR *f, const WCHAR *g)
+{
+    WCHAR o[MAX_PATH]; HANDLE h;
+    swprintf(o, MAX_PATH, L"%ls.other", f);
+    CHECK(put(o, "other", 5), "a file of its own");
+    if (*g != L'-') {   /* the source is still there: these answers are the ordinary ones (main's, not recorded) */
+        SetLastError(0);
+        CHECK(CreateFileW(g, GENERIC_WRITE, 7, NULL, CREATE_NEW, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_EXISTS, "CREATE_NEW of the source: %lu", (unsigned long)GetLastError());
+        CHECK((h = CreateFileW(g, MAXIMUM_ALLOWED, 7, NULL, OPEN_EXISTING, 0, NULL)) != INVALID_HANDLE_VALUE && CloseHandle(h), "MAXIMUM_ALLOWED of the source: %lu", (unsigned long)GetLastError());
+        CHECK(!MoveFileExW(o, g, 0) && GetLastError() == ERROR_ALREADY_EXISTS, "a file moved to the source: %lu", (unsigned long)GetLastError());
+    }
+#define REFUSED(call, what) do { SetLastError(0); BOOL done_ = (call); DWORD e_ = GetLastError(); CHECK(!done_ && e_ == 6800, "%s: %d, error %lu", what, done_, (unsigned long)e_); } while (0)
+    REFUSED((h = CreateFileW(f, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL)) != INVALID_HANDLE_VALUE && CloseHandle(h), "CREATE_NEW of the target");
+    REFUSED((h = CreateFileW(f, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL)) != INVALID_HANDLE_VALUE && CloseHandle(h), "CREATE_ALWAYS of the target");
+    REFUSED(CreateDirectoryW(f, NULL), "CreateDirectory of the target");
+    REFUSED(MoveFileExW(o, f, 0), "a file moved there");
+    REFUSED(MoveFileExW(o, f, MOVEFILE_REPLACE_EXISTING), "a file moved there, REPLACE_EXISTING");
+    CHECK(!there(f) && GetLastError() == ERROR_FILE_NOT_FOUND, "asking for the target: %lu", (unsigned long)GetLastError());
+    CHECK(holds(o, "other", 5) && DeleteFileW(o), "its own file is where it was");
+    if (*g != L'-') {
+        REFUSED(DeleteFileW(g), "deleting the source");
+        REFUSED((h = CreateFileW(g, GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL)) != INVALID_HANDLE_VALUE && CloseHandle(h), "writing to the source");
+        CHECK(holds(g, "the only copy", 13), "the source reads as before");
+    }
+    const WCHAR *leaf = wcsrchr(f, L'\\');
+    if (leaf) {   /* the same with relative names */
+        WCHAR d[MAX_PATH];
+        swprintf(d, MAX_PATH, L"%.*ls", (int)(leaf - f), f);
+        CHECK(SetCurrentDirectoryW(d), "SetCurrentDirectory");
+        printf("relative names:\n");
+        child_others(leaf + 1, *g == L'-' ? g : wcsrchr(g, L'\\') + 1);
+        SetCurrentDirectoryW(L"C:\\");
+    }
+    return g_fail;
+}
+static HANDLE slow_commit_done;
+static DWORD WINAPI slow_commit(void *t) { return tx_commit(t); }
+static void test_names(void)
+{
+    WCHAR f[MAX_PATH], g[MAX_PATH], x[MAX_PATH], a[2 * MAX_PATH + 40]; DWORD e; HANDLE t, p;
+    tx_procs();
+    in_dir(f, L"f.dat"); in_dir(g, L"g.dat"); in_dir(x, L"x.dat");
+    /* KTM-2: a name that only the transaction used, and not any more: what somebody else puts there is not the commit's */
+    static const char *const ways[] = { "CREATE_NEW, deleted", "CREATE_ALWAYS, deleted", "moved to, deleted", "moved to with REPLACE_EXISTING, deleted", "CREATE_NEW, moved on", "moved to, moved on" };
+    for (int i = 0; i < (int)ARRAYSIZE(ways); i++) {
+        BOOL ok = TRUE, moved = i == 2 || i == 3 || i == 5, on = i >= 4;
+        t = tx_create(NULL, NULL, 0, 0, 0, 0, NULL);
+        if (moved) ok = put(g, "moved", 5) && tx_move(g, f, NULL, NULL, i == 3 ? MOVEFILE_REPLACE_EXISTING : 0, t);
+        else ok = tx_put(t, f, "moved", i == 1 ? CREATE_ALWAYS : CREATE_NEW);
+        CHECK(ok && (on ? tx_move(f, x, NULL, NULL, 0, t) : tx_del(f, t)), "%s", ways[i]);
+        SetLastError(0);
+        CHECK(!tx_del(f, t) && GetLastError() == ERROR_FILE_NOT_FOUND, "%s: nothing is there in the transaction", ways[i]);
+        CHECK(put(f, "foreign", 7), "%s: the name is free: %lu", ways[i], (unsigned long)GetLastError());
+        CHECK(tx_commit(t), "%s: CommitTransaction %lu", ways[i], (unsigned long)GetLastError());
+        CHECK(holds(f, "foreign", 7), "%s: the commit deleted the file of somebody else", ways[i]);
+        CHECK(there(g) == FALSE && (on ? holds(x, "moved", 5) : !there(x)), "%s: the rest of the commit", ways[i]);
+        CloseHandle(t); DeleteFileW(f); DeleteFileW(g); DeleteFileW(x);
+    }
+    /* what was there before goes, also when the transaction wrote it anew in between */
+    t = tx_create(NULL, NULL, 0, 0, 0, 0, NULL);
+    CHECK(put(f, "old", 3) && put(g, "old", 3) && tx_put(t, f, "new", CREATE_ALWAYS) && tx_del(f, t) && tx_del(g, t) && tx_put(t, g, "new", CREATE_NEW) && tx_del(g, t), "files that are there");
+    CHECK(tx_commit(t) && !there(f) && !there(g), "they are deleted: %d %d", there(f), there(g));
+    CloseHandle(t);
+    /* KTM-1: the names are taken for other processes until the end of the transaction */
+    for (int i = 0; i < 3; i++) {
+        t = tx_create(NULL, NULL, 0, 0, 0, 0, NULL);
+        if (i == 2) CHECK(tx_put(t, f, "the only copy", CREATE_NEW), "a new file");
+        else CHECK(put(g, "the only copy", 13) && tx_move(g, f, NULL, NULL, i ? MOVEFILE_REPLACE_EXISTING : 0, t), "a moved file");
+        swprintf(a, 2 * MAX_PATH + 40, L"others \"%ls\" %ls", f, i == 2 ? L"-" : g);
+        p = spawn(a);
+        CHECK(WaitForSingleObject(p, 30000) == WAIT_OBJECT_0 && GetExitCodeProcess(p, &e) && !e, "%d: another process: %lu", i, (unsigned long)e);
+        CloseHandle(p);
+        CHECK(i == 1 ? tx_rollback(t) : i ? CloseHandle(t) : tx_commit(t), "%d: the end", i);
+        CHECK(there(f) == !i && there(g) == (i == 1) && holds(i ? g : f, "the only copy", 13) == (i < 2), "%d: the files after it: %d %d", i, there(f), there(g));
+        if (i < 2) CloseHandle(t);
+        DeleteFileW(f); DeleteFileW(g);
+        CHECK(other_puts(f, L"free") && DeleteFileW(f) && CreateDirectoryW(g, NULL) && RemoveDirectoryW(g), "%d: the names are free again", i);
+    }
+    /* KTM-6: and while the commit runs (held_sync.so holds it up in the folder "slow") */
+    WCHAR top[MAX_PATH];
+    wcscpy(top, g_dir);
+    wcscat(g_dir, L"\\slow");
+    CHECK(CreateDirectoryW(g_dir, NULL), "folder");
+    in_dir(f, L"f.dat"); in_dir(g, L"syncing"); in_dir(x, L"go");
+    t = tx_create(NULL, NULL, 0, 0, 0, 0, NULL);
+    CHECK(tx_put(t, f, "staged", CREATE_NEW), "a new file");
+    slow_commit_done = CreateThread(NULL, 0, slow_commit, t, 0, NULL);
+    for (int ms = 0; ms < 10000 && !there(g); ms++) Sleep(1);
+    CHECK(there(g), "the commit has begun");
+    SetLastError(0);
+    BOOL took = put(f, "foreign", 7);
+    e = GetLastError();
+    CHECK(!took && e == 6800, "CREATE_ALWAYS during the commit: %d, error %lu", took, (unsigned long)e);
+    CHECK(put(x, "", 0), "go on");
+    WaitForSingleObject(slow_commit_done, INFINITE);
+    CHECK(GetExitCodeThread(slow_commit_done, &e) && e && holds(f, "staged", 6), "CommitTransaction: %lu", (unsigned long)e);
+    CloseHandle(slow_commit_done); CloseHandle(t);
+    DeleteFileW(f); DeleteFileW(g); DeleteFileW(x);
+    CHECK(RemoveDirectoryW(g_dir), "the folder is empty");
+    wcscpy(g_dir, top);
 }
 /* exports and transforms over a file another program has open (each is a save) */
 static void test_msi_savers(void)
@@ -1341,6 +1505,7 @@ int wmain(int argc, WCHAR **argv)
     if (argc > 2 && !wcscmp(argv[1], L"wait")) return child_wait(argv[2]);
     if (argc > 3 && !wcscmp(argv[1], L"count")) return child_count(argv[2], _wtoi(argv[3]));
     if (argc > 3 && !wcscmp(argv[1], L"put")) { char t[80]; return !put(argv[2], t, sprintf(t, "%ls", argv[3])); }
+    if (argc > 3 && !wcscmp(argv[1], L"others")) return child_others(argv[2], argv[3]);
     if (argc > 2 && !wcscmp(argv[1], L"pending")) {
         test_pending(_wtoi(argv[2]));
         if (!g_fail) printf("TEST_HELD_FILES_1440 PENDING %ls OK\n", argv[2]);
@@ -1350,6 +1515,7 @@ int wmain(int argc, WCHAR **argv)
     CHECK(CreateDirectoryW(g_dir, NULL), "folder");
     if (argc > 3 && !wcscmp(argv[1], L"bench")) bench(_wtoi(argv[2]), _wtoi(argv[3]));
     else if (argc > 1 && !wcscmp(argv[1], L"stages")) test_stages();
+    else if (argc > 1 && !wcscmp(argv[1], L"names")) test_names();
     else {
         test_icm();
         test_ini();

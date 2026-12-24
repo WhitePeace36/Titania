@@ -692,6 +692,8 @@ static BOOL u8_CreateDirectory(LPCSTR p, const void *sa, struct stat *made = nul
             if (refused && parent && S_ISDIR(pst.st_mode) && lstat(trimmed.c_str(), &pst)) { free(u); tt_set_last_error(refused); return FALSE; }   /* it would be made */
         }
     }
+    extern bool tt_tx_name_taken(const char *unix_path);   /* kernel32_p3_ext.cpp */
+    if (tt_tx_name_taken(u) && access(u, F_OK)) { free(u); tt_set_last_error(6800 /* ERROR_TRANSACTIONAL_CONFLICT */); return FALSE; }
     BOOL r = mkdir(u, 0755) == 0;
     if (!r) {
         if (errno == EEXIST) {

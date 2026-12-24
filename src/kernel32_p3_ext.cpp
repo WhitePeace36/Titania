@@ -66,6 +66,7 @@ DWORD tt_file_get_attrs_w(const WCHAR *p);   /* file_path.cpp */
 ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);   /* file_path.cpp */
 bool tt_fd_path(int fd, std::string *out);                     /* share.cpp */
 bool tt_share_path_delete_pending(dev_t dev, ino_t ino);
+bool tt_any_name_held(void), tt_name_held(const std::string &key);   /* share.cpp */
 
 extern int tt_console_kind(HANDLE h);
 extern int tt_console_kind_ref(HANDLE h, tt_object **out_obj);
@@ -181,6 +182,20 @@ static std::string tx_normalize_abs_unix(const std::string &raw)
     return out;
 }
 
+/* the absolute host path and the key of a transaction's names (TxStagedFile, tt_name_hold) of a host path */
+static bool tx_name_key(const char *unix_path, std::string &unix_out, std::string &key_out)
+{
+    std::string p(unix_path);
+    if (p[0] != '/') {
+        char cwd[PATH_MAX];
+        if (!getcwd(cwd, sizeof(cwd))) return false;
+        p = std::string(cwd) + "/" + p;
+    }
+    unix_out = tx_normalize_abs_unix(p);
+    key_out = tt_name_fold(unix_out.data(), unix_out.size());   /* (bug, DATA LOSS where the host ignores case: ASCII only, the commit deleted what it had placed) */
+    return true;
+}
+
 static bool tx_is_device_or_pipe_path(const std::string &u8)
 {
     std::string norm;
@@ -204,20 +219,12 @@ static bool tx_resolve_unix_path(const std::u16string &wpath, std::string &unix_
     if (!new_name) u = tt_win_to_unix(u8.c_str());
     else tt_new_name_resolve_unix(u8.c_str(), &u, new_name);
     if (!u || !u[0]) { free(u); return false; }
-    std::string p(u);
+    const bool ok = tx_name_key(u, unix_out, key_out);
     free(u);
-    if (p[0] != '/') {
-        char cwd[PATH_MAX];
-        if (!getcwd(cwd, sizeof(cwd))) return false;
-        p = std::string(cwd) + "/" + p;
-    }
-    unix_out = tx_normalize_abs_unix(p);
-    key_out = tt_name_fold(unix_out.data(), unix_out.size());   /* (bug, DATA LOSS where the host ignores case: ASCII only, the commit deleted what it had placed) */
+    if (!ok) return false;
     if (new_name) *new_name = unix_out.substr(0, unix_out.rfind('/') + 1) + new_name->substr(new_name->rfind('/') + 1);
     return true;
 }
-
-static std::atomic<bool> s_tx_new_names{false};   /* tt_tx_name_taken */
 
 static uint64_t tx_stage_nonce()
 {
@@ -702,22 +709,14 @@ static WINAPI BOOL tt_FindVolumeMountPointClose(HANDLE h)
 
 } // namespace
 
-/* A name that MoveFileTransacted without MOVEFILE_REPLACE_EXISTING or CREATE_NEW gives a file is taken from then on: CreateFile
- * outside of the transaction cannot make one there (win26100 own-tests test_hunt6_sibs_batch3_1438:288, 300).
- * shortcut: only the transactions of this process; where another program makes the file the commit fails */
-bool tt_tx_name_taken(const char *unix_path)
+/* The new name that MoveFileTransacted or CREATE_NEW gives a file, and the old one of a moved file, are the transaction's until it
+ * has ended: nobody outside of it, in any process, makes, writes, moves or deletes a file there (sweep193 q1440.ktm.*) */
+[[gnu::noinline, gnu::cold]] static bool tx_name_taken(const char *unix_path)
 {
-    if (!s_tx_new_names.load(std::memory_order_acquire)) return false;
-    const std::string p = tx_normalize_abs_unix(unix_path), key = tt_name_fold(p.data(), p.size());
-    auto &reg = tt_ktm::ktm_reg();
-    tt::ScopedLock lk(reg.mu);
-    for (auto &kv : reg.txs) {
-        auto *t = (tt_ktm::tx_state *)kv.second->u.custom.data;
-        auto it = t->staged_files.find(key);
-        if (t->state == 0 && it != t->staged_files.end() && it->second.noreplace && !it->second.deleted) return true;
-    }
-    return false;
+    std::string p, key;
+    return tx_name_key(unix_path, p, key) && tt_name_held(key);
 }
+bool tt_tx_name_taken(const char *unix_path) { return __builtin_expect(tt_any_name_held(), 0) && tx_name_taken(unix_path); }
 static bool stage_leaf(const char *p) { const char *s = p ? strrchr(p, '/') : nullptr; return s && !strncmp(s, "/.tt_ktm_", 9); }
 /* the file of a handle that was opened as a staged one has its place: the transaction has ended, and with it the handle's
  * DELETE_ON_CLOSE (sweep309 q1440.stage.*.closed_after_the_commit: the file stays) */
@@ -1182,8 +1181,9 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
                     if (it != t->staged_files.end())
                         old_stage = std::move(it->second.stage_unix);
                     bool noreplace = (!was_deleted && disp == DISP_CREATE_NEW);
-                    if (noreplace) s_tx_new_names.store(true, std::memory_order_release);
-                    t->staged_files[key] = { target_unix, stage_unix, stage_win, false, noreplace, (uint8_t)((flags & 0x04000000u /* FILE_FLAG_DELETE_ON_CLOSE */) != 0), {}, need_copy };
+                    auto &ent = t->staged_files[key];
+                    ent = { target_unix, stage_unix, stage_win, false, noreplace, (uint8_t)((flags & 0x04000000u /* FILE_FLAG_DELETE_ON_CLOSE */) != 0), {}, need_copy, !was_deleted && !exists, ent.held };
+                    if (noreplace) tt_ktm::tx_hold_name(key, ent);
                 }
             }
         }
@@ -1269,8 +1269,7 @@ static BOOL tx_delete_file_w(const WCHAR *name, HANDLE tx)
             if (it != t->staged_files.end()) {
                 if (it->second.deleted) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
                 old_stage = std::move(it->second.stage_unix);
-                it->second.stage_win.clear();
-                it->second.deleted = true;
+                tt_ktm::tx_file_gone(t.ptr, it);
                 handled = true;
             }
         }
@@ -1501,16 +1500,19 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
                     }
                     if (!stale) {
                         auto dit = t->staged_files.find(dst_key);
+                        const bool fresh = dit != t->staged_files.end() ? dit->second.fresh : !same && !dst_exists;
                         if (dit != t->staged_files.end() && dit->second.stage_unix != src_stage)
                             old_dst_stage = std::move(dit->second.stage_unix);
-                        auto &sent = t->staged_files[src_key];
-                        sent.target_unix = src_unix;
-                        sent.stage_unix.clear();
-                        sent.stage_win.clear();
-                        sent.deleted = true;
+                        if (!same) {
+                            sit = t->staged_files.try_emplace(src_key).first;
+                            sit->second.target_unix = src_unix;
+                            if (!sit->second.fresh) tt_ktm::tx_hold_name(src_key, sit->second);
+                            tt_ktm::tx_file_gone(t.ptr, sit);
+                        }
                         bool noreplace = same ? src_noreplace : (!dst_deleted && !(flags & 0x1u /* MOVEFILE_REPLACE_EXISTING */));
-                        if (noreplace) s_tx_new_names.store(true, std::memory_order_release);
-                        t->staged_files[dst_key] = { dst_unix, new_stage_unix, new_stage_win, false, noreplace, own_delete, dst_name };
+                        auto &ent = t->staged_files[dst_key];
+                        ent = { dst_unix, new_stage_unix, new_stage_win, false, noreplace, own_delete, dst_name, false, fresh, ent.held };
+                        if (fresh && !same) tt_ktm::tx_hold_name(dst_key, ent);
                     }
                 }
             }
