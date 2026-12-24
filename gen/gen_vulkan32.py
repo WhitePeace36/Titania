@@ -65,8 +65,8 @@ COUNT_EXCEPTIONS = {
 }
 # pointers to one structure although a count precedes them: an array whose count is not found stops the build
 ONE = {("vkCmdDrawIndirectByteCount2EXT", "pCounterInfo"), ("vkGetAccelerationStructureBuildSizesKHR", "pSizeInfo"), ("vkGetDeviceFaultInfoEXT", "pFaultInfo")}
-# arrays whose count is in another parameter: the thunk converts them (kind VK32_THUNK)
-BY_THUNK = {("VkDeviceFaultInfoEXT", "pAddressInfos")}
+# arrays whose count is in another parameter or pointers handled by the thunk (kind VK32_THUNK)
+BY_THUNK = {("VkDeviceFaultInfoEXT", "pAddressInfos"), ("VkCommandBufferBeginInfo", "pInheritanceInfo")}
 # discriminated unions whose arms differ in Win/Linux i386 layout or reach converting structs:
 # (parent_struct, union_member): (discriminator_member, [(enum_name, union_arm_member), ...])
 TAGGED_UNIONS = {
@@ -441,7 +441,7 @@ def main():
     o.append("};")
     # member programs
     o.append("static constexpr vk32_member vk32_members[] = {")
-    progs, pos, no_count = {}, 0, []
+    progs, pos, no_count, pnext_only = {}, 0, [], set()
     for n in conv:
         st = ok[n]
         members = []
@@ -496,6 +496,10 @@ def main():
             prev_name = name
         prog = join_entries(members, h[0])
         check_entries(n, members, prog, h[0], w[0])
+        if (not st.union and not differs[n] and
+                any(e.kind == "VK32_PNEXT" and e.woff == 4 for e in members) and
+                all(e.kind in ("VK32_COPY", "VK32_BYTES") for e in members if e.kind != "VK32_PNEXT")):
+            pnext_only.add(n)
         progs[n] = (pos, len(prog))
         pos += len(prog)
         for e in prog: o.append(f"    {{ {e.kind}, {e.woff}, {e.hoff}, {e.n}, {e.cwoff}, {e.choff}, {e.aux} }},   /* {n}.{e.name} */")
@@ -545,7 +549,7 @@ def main():
         if name in SPECIAL:
             o.append(f"static VKT_WINAPI {ret} tt_vk_special_{name}({decl});")
             target = f"tt_vk_special_{name}"
-        pre, post, call, counts = [], [], [], []
+        pre, post, call, counts, conv_args = [], [], [], [], []
         def count_of(k):
             """the count parameter args[k], None if it is none. A count by pointer belongs to the program, where another thread
             may write it any time: it is read once, the driver gets a copy of its own, and the program its answer."""
@@ -567,6 +571,7 @@ def main():
                     cnt = count_of(i - 2)   # two arrays sharing one count
                 if not cnt and any("Count" in a[1] or a[3] == "uint32_t" and a[4] and not a[5] for a in args[:i]) and (name, an) not in ONE: no_count.append(f"{name}.{an}")
                 cnt = cnt or "1"
+                conv_args.append((i, an, t, cnt, const))
                 pre.append(f"    void *h{i} = vk32_in(ar, {ok[t].sidx}, {an}, {cnt});")
                 call.append(f"({p.rsplit(an, 1)[0].strip()})h{i}")
                 if not const:
@@ -578,8 +583,11 @@ def main():
             n = "((VkDeviceFaultCountsEXT *)h1)->addressInfoCount"
             pre.append(f"    if (h1 && h2) {infos} = (VkDeviceFaultAddressInfoEXT *)vk32_in(ar, {aidx}, {infos}, {n});")
             post.append(f"    if (h1 && h2) vk32_out({aidx}, pFaultInfo->pAddressInfos, {infos}, {n});")
+        elif name == "vkBeginCommandBuffer":
+            aidx = ok[resolve("VkCommandBufferInheritanceInfo")].sidx
+            pre.append(f"    if (h1 && !ar->oom) {{ VkCommandBufferBeginInfo *_bi = (VkCommandBufferBeginInfo *)h1; if (_bi->pInheritanceInfo) {{ _bi->pInheritanceInfo = (const VkCommandBufferInheritanceInfo *)vk32_in(ar, {aidx}, _bi->pInheritanceInfo, 1); if (ar->oom) {{ ar->oom = false; _bi->pInheritanceInfo = NULL; }} }} }}")
         guard = name not in BLOCKING and name not in SPECIAL_SELF_NS
-        if not pre and name not in SPECIAL:
+        if not pre:
             rv = "" if ret == "void" else "return "
             # forget before the host destroy: once it returns the handle value may be reused by another thread
             hook = (" vk32_gpl_forget(device, pipeline);" if name == "vkDestroyPipeline" else
@@ -592,11 +600,17 @@ def main():
             else:
                 o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{{hook} {rv}{target}({', '.join(call)}); }}")
             continue
+        deferred = next((a[1] for a in args if a[3] == "VkDeferredOperationKHR" and a[4] == 0), None)
+        fast_pnext = (not deferred and not post and not counts and
+                      name not in ("vkCreateGraphicsPipelines", "vkGetDeviceFaultInfoEXT", "vkBeginCommandBuffer") and
+                      len(conv_args) == 1 and conv_args[0][3] == "1" and conv_args[0][4] and conv_args[0][2] in pnext_only)
         nconv += 1
-        o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl})")
+        if fast_pnext:
+            o.append(f"static __attribute__((noinline, cold)) {ret} tt_vk_slow_{name}({decl})")
+        else:
+            o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl})")
         o.append("{")
         # a deferred host operation may read the converted parameters after the call returns
-        deferred = next((a[1] for a in args if a[3] == "VkDeferredOperationKHR" and a[4] == 0), None)
         if deferred:
             if ret != "VkResult":
                 raise RuntimeError(f"gen_vulkan32: deferrable command {name} does not return VkResult")
@@ -634,6 +648,28 @@ def main():
         o.append("    " + free_ar.format(r="r"))
         if ret != "void": o.append("    return r;")
         o.append("}")
+        if fast_pnext:
+            fi, fan = conv_args[0][0], conv_args[0][1]
+            fast_call = [fan if i == fi else c for i, c in enumerate(call)]
+            raw_args = ", ".join(a[1] for a in args)
+            rv = "" if ret == "void" else "return "
+            o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl})")
+            o.append("{")
+            o.append("    void *_pn = NULL;")
+            o.append(f"    if (__builtin_expect(!{fan} || (tt_peek_ptr((const char *){fan} + 4, &_pn) && !_pn), 1)) {{")
+            if guard:
+                if ret == "void":
+                    o.append(f"        tt_nosuspend_enter(); {target}({', '.join(fast_call)}); tt_nosuspend_leave(); return;")
+                else:
+                    o.append(f"        tt_nosuspend_enter(); {ret} _r = {target}({', '.join(fast_call)}); tt_nosuspend_leave(); return _r;")
+            else:
+                if ret == "void":
+                    o.append(f"        {target}({', '.join(fast_call)}); return;")
+                else:
+                    o.append(f"        return {target}({', '.join(fast_call)});")
+            o.append("    }")
+            o.append(f"    {rv}tt_vk_slow_{name}({raw_args});")
+            o.append("}")
     if no_count: raise RuntimeError(f"gen_vulkan32: no count found for {', '.join(no_count)}: see COUNT_EXCEPTIONS, ONE and BY_THUNK")
     o.append("")
     o.append("typedef struct { const char *name; void *thunk; void **real; void *disp; int level; uint8_t has_dev_dispatch; } tt_vk_func;")
