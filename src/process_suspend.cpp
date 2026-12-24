@@ -1886,6 +1886,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     /* between the program and the routine of a special APC no registers are the program's: busy for these microseconds, also for a last resort (SAV-1) */
     if ((!pe && pw.way) || (UC_PC(ucv) > (uintptr_t)tt_apc_code && UC_PC(ucv) < (uintptr_t)tt_apc_end)) {
         if (t->special_apcs && !pw.way && UC_PC(ucv) > (uintptr_t)tt_apc_look) ((ucontext_t *)ucv)->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)tt_apc_again;
+        if (t->special_apcs) __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);   /* (this signal is used up, and the first routine may never return) */
         __atomic_store_n(&t->susp_in, 3, __ATOMIC_RELEASE);
         futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
         return;
@@ -2286,12 +2287,16 @@ static void susp_alloc(tt_thread *t)
     }
 }
 #ifdef __x86_64__
-/* t has a special APC to run (sync.cpp): it is led there by the signal of SuspendThread, without a stop */
-void tt_special_apc_lead(tt_thread *t)
+/* before a special APC is queued (sync.cpp), outside of its no-suspend region: suspend_lock may be held by who stops the caller */
+bool tt_special_apc_ready(tt_thread *t)
 {
     static const bool can = xsave_fits();
-    if (!can) return;   /* (a processor without XSAVE: at the end of its next wait) */
-    if (!__atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE) || !__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE)) { tt::ScopedLock l(suspend_lock); susp_alloc(t); }
+    if (can && (!__atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE) || !__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE))) { tt::ScopedLock l(suspend_lock); susp_alloc(t); }
+    return can;   /* (a processor without XSAVE: at the end of its next wait) */
+}
+/* t has a special APC to run: it is led there by the signal of SuspendThread, without a stop */
+void tt_special_apc_lead(tt_thread *t)
+{
     if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) && !t->suspended && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) && !suspend_signal(t)) __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);   /* (not started: at its start) */
 }
 /* kuser.cpp's updater: threads that were met where they could not be led into it (a few instructions, or a call of libc) are asked again */
@@ -2303,6 +2308,7 @@ void tt_special_apc_tick(void)
         if (__atomic_load_n(&t->special_apcs, __ATOMIC_ACQUIRE) && __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) && !t->suspended && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) suspend_signal(t);
 }
 #else
+bool tt_special_apc_ready(tt_thread *) { return false; }
 void tt_special_apc_lead(tt_thread *) {}
 void tt_special_apc_tick(void) {}
 #endif

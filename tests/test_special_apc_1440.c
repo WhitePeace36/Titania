@@ -391,6 +391,66 @@ static void test_nested(void)
     w = WaitForSingleObject(t, 3000); GetExitCodeThread(t, &bad);
     CHECK(!w && bad == 5 && ran == 3, "a routine that calls ExitThread: wait %lx, code %lu, %ld of 3 ran", w, bad, ran);
 }
+/* two wait in the list, and the first never returns: the second runs all the same, and a third one too (SAX-1) */
+static void *comp_fiber;
+static void WINAPI computes_on(void *p) { (void)p; deep_in = 1; while (!stop) YieldProcessor(); ExitThread(0); }
+static void CALLBACK leaves(ULONG_PTR p) { if (p) SwitchToFiber(comp_fiber); __builtin_longjmp(raw_out, 1); }
+static DWORD WINAPI left_behind(void *p)
+{
+    target = GetCurrentThreadId();
+    if (p) { ConvertThreadToFiber(NULL); comp_fiber = CreateFiber(0, computes_on, NULL); }
+    if (__builtin_setjmp(raw_out)) { deep_in = 1; while (!stop) YieldProcessor(); return 0; }
+    about = 1;
+    while (!stop) YieldProcessor();
+    return 1;
+}
+static void test_left_behind(void)
+{
+    for (int by = 0; by < 2; by++) {
+        ran = about = deep_in = 0; stop = 0;
+        HANDLE t = CreateThread(NULL, 0, left_behind, (void *)(INT_PTR)by, 0, NULL);
+        while (!about) Sleep(1);
+        SuspendThread(t);
+        apc2(leaves, t, by, 1);
+        apc2(routine, t, 7, 1);
+        ResumeThread(t);
+        LONGLONG from = now_ms();
+        while (ran < 1 && now_ms() - from < 700) YieldProcessor();
+        LONG second = ran;
+        apc2(routine, t, 7, 1);
+        while (ran < 2 && now_ms() - from < 1000) YieldProcessor();
+        CHECK(deep_in && second == 1 && ran == 2, "the first of two leaves by %s: the second ran %ld times, with a third one %ld", by ? "SwitchToFiber" : "__builtin_longjmp", second, ran);
+        stop = 1; WaitForSingleObject(t, 3000); CloseHandle(t);
+    }
+}
+/* the sender is stopped at any point of its call: what another thread sends runs meanwhile (SAX-2) */
+static volatile LONG by_sender, by_main, send_now;
+static void CALLBACK whose(ULONG_PTR p) { InterlockedIncrement(p ? &by_main : &by_sender); }
+static DWORD WINAPI sends_one(void *t) { InterlockedIncrement(&send_now); while (send_now < 2) YieldProcessor(); return apc2(whose, t, 0, 1); }
+static void test_sender_stopped(void)
+{
+    int rounds = 0, held_up = 0, lost = 0;
+    stop = 0;
+    for (LONGLONG from = now_ms(); rounds < 400 && !held_up && !lost && now_ms() - from < 1200; rounds++) {
+        by_sender = by_main = send_now = about = 0; stop = 0;
+        HANDLE t = CreateThread(NULL, 0, compute, NULL, 0, NULL), s = CreateThread(NULL, 0, sends_one, t, 0, NULL);
+        while (!about || !send_now) YieldProcessor();
+        send_now = 2;
+        for (int i = 0; i < rounds % 40 * 10; i++) YieldProcessor();
+        SuspendThread(s);
+        apc2(whose, t, 1, 1);
+        LONGLONG at = now_ms();
+        while (!by_main && now_ms() - at < 500) YieldProcessor();
+        held_up = !by_main;
+        ResumeThread(s);
+        while ((!by_main || !by_sender) && now_ms() - at < 1000) YieldProcessor();
+        lost = !by_main || !by_sender;
+        stop = 1;
+        if (WaitForSingleObject(s, 3000) || WaitForSingleObject(t, 3000)) lost = 1;
+        CloseHandle(s); CloseHandle(t);
+    }
+    CHECK(rounds > 20 && !held_up && !lost, "a sender stopped in its call: another thread's routine waited for it %d times, %d lost (round %d)", held_up, lost, held_up || lost ? rounds : 0);
+}
 /* a stop, or the end, of t in us; a call that does not come back within 2 s ends the test */
 static HANDLE stop_what;
 static volatile LONGLONG stop_took;
@@ -529,7 +589,8 @@ int main(int argc, char **argv)
     nt_keyed = (void *)GetProcAddress(nt, "NtWaitForKeyedEvent");
     if (!strcmp(part, "waits")) { test_waits(); test_many(); }
     else if (!strcmp(part, "stops")) test_stops();
-    else if (!strcmp(part, "nested")) test_nested();
+    else if (!strcmp(part, "nested")) { test_nested(); test_left_behind(); }
+    else if (!strcmp(part, "sender")) test_sender_stopped();
     else if (!strcmp(part, "hangs")) { test_system_routine(); test_storm(); test_jumping(); test_wait_left(); }
     else if (!strcmp(part, "left")) test_wait_left();
     else { test_computes(); test_pair(); test_raise(); test_fiber(); }

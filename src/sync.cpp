@@ -2478,6 +2478,7 @@ static __attribute__((noinline, cold)) void apc_await(struct tt_apc *a)
     if (__atomic_compare_exchange_n(&a->held, &v, (uint32_t)APC_AWAITED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) v = APC_AWAITED;
     while (v) { tt_futex_wait(&a->held, v, NULL); v = __atomic_load_n(&a->held, __ATOMIC_ACQUIRE); }
 }
+extern bool tt_apc_late;   /* process_suspend.cpp */
 static WINAPI __attribute__((noinline)) void run_apc_list(tt_thread *t, struct tt_apc **slot)
 {
     for (;;) {
@@ -2498,6 +2499,8 @@ static WINAPI __attribute__((noinline)) void run_apc_list(tt_thread *t, struct t
         apc_unlock(t);
         if (a && __builtin_expect(__atomic_load_n(&a->held, __ATOMIC_ACQUIRE) != 0, 0)) apc_await(a);
         free(a);
+        /* (this one may never return, and only the first in the list brings a signal: the clock thread asks for the others) */
+        if (slot == &t->special_apcs && __atomic_load_n(slot, __ATOMIC_ACQUIRE)) __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);
         /* through ntdll!KiUserApcDispatcher, as Windows delivers it: its hooks and the instrumentation callback see it
          * (instrcb.cpp) */
 #ifdef __x86_64__
@@ -2511,7 +2514,6 @@ static WINAPI __attribute__((noinline)) void run_apc_list(tt_thread *t, struct t
     }
 }
 static WINAPI __attribute__((noinline)) void run_apcs(tt_thread *t) { run_apc_list(t, &t->apcs); }
-extern bool tt_apc_late;   /* process_suspend.cpp */
 __thread uintptr_t tt_special_run;   /* &run of the innermost run_special_now on this stack: a jump out of it (seh.cpp) and a fiber switch take it along */
 /* one routine after the other: none starts inside another one's (SAV-5) */
 static WINAPI __attribute__((noinline)) void run_special_now(tt_thread *t)
@@ -2595,12 +2597,15 @@ bool tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, voi
 bool tt_queue_special_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR))
 {
     if (!t) { if (drop) drop(arg); return false; }
+    extern bool tt_special_apc_ready(tt_thread *t);   /* process_suspend.cpp */
+    extern void tt_special_apc_lead(tt_thread *t);
+    const bool self = t == tt_current(), lead = !self && tt_special_apc_ready(t);
+    tt_nosuspend_enter();   /* (stopped or ended between the two it would hold up the routines of all others: they send no signal) */
     const int r = queue_apc_to(t, &t->special_apcs, fn, arg, drop);
-    if (!r) return false;
-    extern void tt_special_apc_lead(tt_thread *t);   /* process_suspend.cpp */
-    if (t == tt_current()) run_special_now(t);
-    else if (r == 2) tt_special_apc_lead(t);   /* (one signal for the whole list. Bug: one each; a thread that got them faster ran nothing but the handler) */
-    return true;
+    if (r == 2 && lead) tt_special_apc_lead(t);   /* (one signal for the whole list. Bug: one each; a thread that got them faster ran nothing but the handler) */
+    tt_nosuspend_leave();
+    if (r && self) run_special_now(t);
+    return r != 0;
 }
 void tt_test_io_pause(int when);   /* iocp.cpp */
 struct tt_apc *tt_apc_hold_raw(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
