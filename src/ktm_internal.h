@@ -23,6 +23,7 @@
 /* ntdll_ktm_syscalls.cpp */
 bool tt_ktm_map_rights(const tt_object *o, DWORD access, DWORD *out);
 DWORD tt_ktm_open_rights(tt_object *o, DWORD access, DWORD *rights);
+void tt_tx_recover(void);   /* the rest of what programs were committing when they were killed */
 
 namespace tt_ktm {
 
@@ -178,6 +179,8 @@ struct TxStagedFile {
                                * DELETE_ON_CLOSE, 2 a disposition or such a handle that was closed, 4 the name is gone for good (a rename, NtDeleteFile) */
     std::string name_unix{};  /* target_unix as the program wrote it, where that is not the same */
     bool of_file = false;     /* a copy of the file that has the name: deleted through a handle, that one goes at the commit */
+    bool fresh = false;       /* no file had the name before: given up again, it is none of the transaction's (tx_file_gone) */
+    bool held = false;        /* nobody else can use the name: tx_hold_name */
 };
 
 struct tx_state {
@@ -308,10 +311,16 @@ void rm_deliver_notification(tt_object *rm_obj, const KtmNotification &n);
 /* Fan out a transaction notification to all enlisted RMs for tx_id (takes & releases reg.mu internally). */
 void tx_notify_enlistments(const KtmGuid &tx_id, ULONG notif_bit, int64_t vclock, bool superior_only = false);
 
+/* f, the entry with this key, has its name for itself in all processes until it leaves the transaction; and: the file goes in the
+ * transaction. Both under reg.mu */
+void tx_hold_name(const std::string &key, TxStagedFile &f);
+void tx_file_gone(tx_state *t, std::unordered_map<std::string, TxStagedFile>::iterator it);
+
 /* Apply or discard staged TxF files stolen from tx_state outside reg.mu.
  * Apply: 0, or the errno of a file that cannot take or leave its place. Then every file is again what it was before, and t
- * is active with all of staged: the program can commit again or roll back. */
-int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStagedFile> &staged);
+ * is active with all of staged: the program can commit again or roll back. journal: a killed program's commit is carried on
+ * by tt_tx_recover. */
+int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStagedFile> &staged, bool journal = true);
 void tx_discard_staged(std::unordered_map<std::string, TxStagedFile> &staged);
 
 /* Direct NT implementations for the 3 existing TX syscalls (called from src/ntdll_syscalls_ext.cpp) */

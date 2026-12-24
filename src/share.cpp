@@ -19,7 +19,8 @@
  *   gone-<device>-<inode>   there while the file is delete-pending (FileDispositionInformation, a closed
  *                        DELETE_ON_CLOSE handle); executable: with POSIX semantics. The deletion is the file's, not the
  *                        handle's: any handle takes it back (sweep309 q1440.undo.*)
- *   .hint                how many files are delete-pending: with none nobody has to look for a "gone" file
+ *   .hint                how many files are delete-pending: with none nobody has to look for a "gone" file; how many names
+ *                        transactions hold (tt_name_hold): their locks are in "locks-ffffffffffffffff-00"
  * OFD locks belong to the lock file's open file description and vanish with a crashed process, so
  * stale state never blocks anyone; a delete-pending mark nobody holds byte 4 for is stale and
  * cleared. A process opens a lock file when it first needs it and keeps it: closing any other descriptor of it loses
@@ -38,6 +39,7 @@
 #include "util/host_move.h"
 #include "util/readdir.h"
 #include "util/share_hold.h"
+#include "util/fnv1a.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -54,6 +56,7 @@ ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);
 void tt_link_mark_drop(const char *path, const struct stat *ls);
 void tt_link_mark_copy(const char *from, const struct stat *ls, const char *to, bool move);
 extern void tt_ci_cache_invalidate_dir(const char *unix_path);
+bool tt_tx_name_taken(const char *unix_path);   /* kernel32_p3_ext.cpp */
 
 namespace {
 enum { B_GUARD = 0, B_OPEN = 4, B_IMAGE = 8, NB = 9, SLOT = 16 };
@@ -93,7 +96,7 @@ struct share_hint {
     uint32_t magic;
     uint32_t multi;         /* 1 for processes of an older Titania, which took a way of their own while it was 0 */
     uint32_t del_pending;   /* count of delete-pending files */
-    uint32_t pad;
+    uint32_t names;         /* count of names that transactions hold; not less than there are */
 };
 /* Lock order: per-entry e->mu, then its guard (canonical (dev, ino) order for pairs) -> shard.mu.
  * No system call for a file is made under shard.mu. */
@@ -204,6 +207,7 @@ void init_lock_dir(void)
                         clear_old_files();
                         __atomic_store_n(&h->magic, HINT_MAGIC, __ATOMIC_RELAXED);
                         __atomic_store_n(&h->del_pending, 0u, __ATOMIC_RELEASE);
+                        __atomic_store_n(&h->names, 0u, __ATOMIC_RELEASE);
                     }
                     __atomic_store_n(&h->multi, 1u, __ATOMIC_SEQ_CST);
                     lk(fd, F_OFD_SETLK, F_RDLCK, 1);
@@ -755,6 +759,7 @@ DWORD tt_share_delete_path(const char *path, bool dir)
         if (k != TT_LINK_PLAIN) tt_link_mark_get(path, &st, &is_dir);   /* a Windows-made link: the kind it was made as */
     }
     if (dir != is_dir) return dir ? ERROR_DIRECTORY_ : ERROR_ACCESS_DENIED;
+    if (!dir && tt_tx_name_taken(path)) return 6800 /* ERROR_TRANSACTIONAL_CONFLICT */;
     if (!S_ISLNK(st.st_mode) && readonly_file(st, path)) return ERROR_ACCESS_DENIED;   /* a link has no read-only attribute of its own (its target's is the target's) */
     entry *e = attach(st.st_dev, st.st_ino);
     DWORD err = 0;
@@ -766,6 +771,46 @@ DWORD tt_share_delete_path(const char *path, bool dir)
     }
     if (e) release(e);
     return err;
+}
+
+/* The names that transactions hold, in every process (kernel32_p3_ext.cpp tt_tx_name_taken). key: tt_name_fold of the absolute path */
+namespace {
+constexpr dev_t NAMES_DEV = (dev_t)~0ull;
+uint32_t names_here;   /* instead of the count in .hint, when there is none */
+uint32_t *names_count(void) { share_hint *h = get_hint(); return h ? &h->names : &names_here; }
+off_t name_place(uint64_t id) { return lock_place((ino_t)(id / LOCK_FILES * LOCK_FILES)); }
+pthread_mutex_t names_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<uint64_t, int> names_held;   /* by the transactions of this process */
+}
+bool tt_any_name_held(void) { return __atomic_load_n(names_count(), __ATOMIC_ACQUIRE) != 0; }
+void tt_name_hold(const std::string &key, bool on)
+{
+    const uint64_t id = tt_fnv1a_64(key.data(), key.size());
+    tt::ScopedLock lock(names_mu);
+    int &n = names_held[id];
+    if (on ? n++ : --n) return;
+    if (!on) names_held.erase(id);
+    const int fd = lock_file(NAMES_DEV, 0);
+    uint32_t *count = names_count(), cur = __atomic_load_n(count, __ATOMIC_RELAXED);
+    if (on) {   /* the lock first: tt_name_held sets the count to 0 when there is none */
+        if (fd >= 0) lk(fd, F_OFD_SETLK, F_RDLCK, name_place(id));
+        __atomic_add_fetch(count, 1u, __ATOMIC_SEQ_CST);
+        return;
+    }
+    while (cur && !__atomic_compare_exchange_n(count, &cur, cur - 1u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    if (fd >= 0) lk(fd, F_OFD_SETLK, F_UNLCK, name_place(id));
+}
+bool tt_name_held(const std::string &key)
+{
+    const uint64_t id = tt_fnv1a_64(key.data(), key.size());
+    tt::ScopedLock lock(names_mu);
+    if (names_held.count(id)) return true;
+    const int fd = lock_file(NAMES_DEV, 0);
+    if (fd < 0) return false;
+    uint32_t *count = names_count(), n = __atomic_load_n(count, __ATOMIC_SEQ_CST);
+    if (others_range(fd, 0, 0 /* all of it */)) return others_range(fd, name_place(id), 1);
+    if (names_held.empty()) __atomic_compare_exchange_n(count, &n, 0u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);   /* what killed processes left */
+    return false;
 }
 
 /* the status of opening "path" for DELETE the way MoveFile does (sharing everything) */
@@ -911,6 +956,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
     if (lstat(src, &ss)) return errno == ENOENT ? (NTSTATUS)0xC0000034 /* OBJECT_NAME_NOT_FOUND */ : new_name_status(errno);
     if (o && o->u.file.access && !(o->u.file.access & DELETE_)) return ST_ACCESS_DENIED;
     if (S_ISDIR(ss.st_mode) && tt_any_open_file_under(src)) return ST_ACCESS_DENIED;
+    if (tt_tx_name_taken(src) || tt_tx_name_taken(dst)) return (NTSTATUS)0xC0190001 /* TRANSACTIONAL_CONFLICT */;
     bool target = !lstat(dst, &ds);
     bool one_file = target && one_inode(ss, ds);
     bool same = target && one_entry(src, ss, dst, ds);   /* a case change of one name */

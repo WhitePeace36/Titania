@@ -4397,7 +4397,15 @@ run "test_held_files_1440 pending (an installer that meets files in use keeps th
 run "test_held_files_1440 stages (the commit of a transaction: every new content is synced before the first name changes, a disk that fails or a staged file that is gone fails it and the old files stay, a file deleted on close does not)" "HELD STAGES IN ORDER" sh -c '
   o=$(WAYLAND_DISPLAY=titania-none PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 LD_PRELOAD="$PWD/held_sync.so" ../titania test_held_files_1440.exe stages 2>&1); r=$?
   printf "%s\n" "$o"; [ $r = 0 ] || exit 1
-  printf "%s\n" "$o" | awk "/STAGE synced .*\\/order\\// { s++; if (n) late = 1 } /STAGE renamed .*\\/order\\// { n++ } END { if (s != 3 || n != 3 || late) exit 1; print \"HELD STAGES IN ORDER\" }"
+  printf "%s\n" "$o" | awk "/STAGE synced .*\\/order\\// { s++; if (n) late = 1 } /STAGE renamed .*\\/order\\// { n++; d = 0 } /STAGE folder synced .*\\/order$/ { d = 1 } END { if (s != 3 || n != 3 || late || !d) exit 1; print \"HELD STAGES IN ORDER\" }"
+'
+run "test_held_files_1440 names (a name only the transaction used and gave up is not deleted by its commit; the names of a transaction are taken for other processes, during the commit too, and free after it, as recorded)" "TEST_HELD_FILES_1440 OK" sh -c 'WAYLAND_DISPLAY=titania-none PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 LD_PRELOAD="$PWD/held_sync.so" exec ../titania test_held_files_1440.exe names'
+run "test_held_files_1440 killed (a program killed in the middle of a commit: the next start of the prefix or the next transaction does the rest, but not over what was written since)" "TEST_HELD_FILES_1440 KILLED 2 OK" sh -c '
+  D=$(mktemp -d /tmp/tt-held-XXXXXX); trap "rm -rf \"$D\"" EXIT
+  for i in 1 2; do
+    WAYLAND_DISPLAY=titania-none PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_VCREDIST=0 TITANIA_PREFIX="$D/pfx" LD_PRELOAD="$PWD/held_sync.so" ../titania test_held_files_1440.exe killed $i; r=$?
+    [ $i = 1 ] || [ $r = 0 ] || exit 1
+  done
 '
 run "test_ini_version_1440 (Wave 1440: what a write changes in an .ini file in every encoding, a change by another program stays, a write does not take the whole file apart, hidden registry names, VerInstallFile over files in use or read-only, VerLanguageName)" "TEST_INI_VERSION_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ini_version_1440.exe
 run "test_ini_version_1440 monitor (the monitor is not read from sysfs for every query, a changed EDID is seen)" "TEST_INI_VERSION_1440 OK" sh -c 'd=$(mktemp -d); python3 -I ../../tests/fake_drm.py "$d" >/dev/null
