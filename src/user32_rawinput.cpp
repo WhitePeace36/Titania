@@ -531,7 +531,12 @@ static WINAPI INT_PTR tt_TitaniaXmTest(int what, HWND h, const void *in, UINT n,
     case 9: return tt_proc_alive_tag((pid_t)a, (uint32_t)b);
     case 10: if (!out || !outmax) return -1; tt_xm_test_broker_path((char *)out, outmax); return 1;
     case 11: return tt_xm_test_abstract((pid_t)a);
-    case 12: return kill((pid_t)a, (int)b) == 0;
+    case 12: {
+        if (kill((pid_t)a, (int)b) != 0) return 0;
+        if ((int)b == SIGSTOP)
+            for (int i = 0; i < 200 && !tt_proc_stopped((pid_t)a); i++) usleep(1000);
+        return 1;
+    }
     case 13: return (INT_PTR)getuid();
     case 14: return tt_pidns_id() == 0xEFFFFFFCull;
     case 15: return (INT_PTR)tt_proc_tag(tt_proc_start((pid_t)a));
