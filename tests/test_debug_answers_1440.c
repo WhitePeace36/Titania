@@ -7,6 +7,7 @@
  *   debug     a debugger and its child: closing NULL and -3 raises nothing, a bad handle does (13154-13161, sweep335); DBG_RIPEXCEPTION is
  *             a RIP_EVENT (13136, 13138); a refused output string is raised twice (13128, 13134) and arrives twice (sweep308);
  *             the upper halves of YMM read and set from outside (10127-10134)
+ *             a child that has not started: debug registers and AVX in one context, the debug registers are set (CAR-1)
  *   debug X   the same with X, this program of the other architecture, as the child: the upper halves of a 32-bit thread */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
@@ -30,6 +31,7 @@ static void *(WINAPI *pLocate)(CONTEXT *, DWORD, DWORD *);
 static BOOL (WINAPI *pGetMask)(CONTEXT *, DWORD64 *);
 static BOOL (WINAPI *pSetMask)(CONTEXT *, DWORD64);
 static LONG (WINAPI *pNtClose)(HANDLE);
+static LONG (WINAPI *pNtSetContextThread)(HANDLE, CONTEXT *);
 static LONG (WINAPI *pNtQueueApcThread)(HANDLE, void *, ULONG_PTR, ULONG_PTR, ULONG_PTR);
 static BOOL avx;
 static void lookup(void)
@@ -37,7 +39,7 @@ static void lookup(void)
     HMODULE k = GetModuleHandleA("kernel32.dll"), n = GetModuleHandleA("ntdll.dll");
     pInit = (void *)GetProcAddress(k, "InitializeContext"); pLocate = (void *)GetProcAddress(k, "LocateXStateFeature");
     pGetMask = (void *)GetProcAddress(k, "GetXStateFeaturesMask"); pSetMask = (void *)GetProcAddress(k, "SetXStateFeaturesMask");
-    pNtClose = (void *)GetProcAddress(n, "NtClose"); pNtQueueApcThread = (void *)GetProcAddress(n, "NtQueueApcThread");
+    pNtClose = (void *)GetProcAddress(n, "NtClose"); pNtSetContextThread = (void *)GetProcAddress(n, "NtSetContextThread"); pNtQueueApcThread = (void *)GetProcAddress(n, "NtQueueApcThread");
     DWORD64 (WINAPI *enabled)(void) = (void *)GetProcAddress(k, "GetEnabledXStateFeatures");
     avx = enabled && (enabled() & 4);
 }
@@ -211,6 +213,22 @@ static void ymm_event(HANDLE t)
     pSetMask(c, 7);
     CHECK(SetThreadContext(t, c));
 }
+static void not_started(char *cmd)
+{
+    static BYTE buf[8192];
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi = {0};
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi));
+    if (!pi.hProcess) return;
+    for (int nt = 0; nt < 2; nt++) {
+        CONTEXT *c = context(buf, sizeof buf, ARCH | 0x50u), got = { .ContextFlags = ARCH | 0x10u };
+        const DWORD at = 0x410000 + 16 * nt;
+        c->Dr0 = at; c->Dr1 = c->Dr2 = c->Dr3 = c->Dr6 = 0; c->Dr7 = 1;
+        if (nt) CHECKX((DWORD)pNtSetContextThread(pi.hThread, c), 0); else CHECK(SetThreadContext(pi.hThread, c));
+        CHECK(GetThreadContext(pi.hThread, &got)); CHECKX(got.Dr0, at); CHECKX(got.Dr7 & 0xFF, 1);
+    }
+    TerminateProcess(pi.hProcess, 0); CHECKX(WaitForSingleObject(pi.hProcess, 5000), WAIT_OBJECT_0);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+}
 static void debug(const char *exe)
 {
     char cmd[MAX_PATH + 16];
@@ -219,6 +237,7 @@ static void debug(const char *exe)
     const BOOL other = exe[0] != 0;
     if (!other) GetModuleFileNameA(NULL, cmd + 1, MAX_PATH); else lstrcpynA(cmd + 1, exe, MAX_PATH);
     cmd[0] = '"'; strcat(cmd, "\" child");
+    if (avx) not_started(cmd);
     CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, DEBUG_ONLY_THIS_PROCESS, NULL, NULL, &si, &pi));
     if (!pi.hProcess) return;
     for (BOOL on = TRUE; on; ) {

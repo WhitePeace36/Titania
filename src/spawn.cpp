@@ -3157,7 +3157,6 @@ BOOL tt_rthread_context_machine(tt_object *t, void *c, uint32_t size, uint32_t m
      * 32-bit child still had 0 there and the call went to a broker that does not run yet: ERROR_ACCESS_DENIED) */
     if (machine == 0x14Cu && sh && (sh->flags & TT_SPAWN_MAIN_THREAD) && size >= 0x2CC && rthread_state_wait(t) == TT_MAIN_READY) {
         if (sh->ctx_machine != machine) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* not a thread of that kind */
-        if (set && size > 0x2CC) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* (YMM upper halves: as tt_rthread_context) */
         DWORD f;   /* ContextFlags (offset 0) stay as they are on both sides */
         memcpy(&f, c, sizeof f);
         if (!set) { x86_context_copy((uint8_t *)c, sh->ctx, f); return TRUE; }
@@ -3359,7 +3358,7 @@ static void narrow_amd64_to_wow64(WOW64_CONTEXT_ *dst, const CONTEXT &src)
 /* with CONTEXT_XSTATE c is a tt_ctx_ymm's (remote_thread.h) */
 BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
 {
-    tt_ymm *const ymm = tt_ctx_ymm_of(c);
+    [[maybe_unused]] tt_ymm *const ymm = tt_ctx_ymm_of(c);   /* (i386: tt_ctx_len is enough) */
     if (t->u.thread.byid) {
 #ifdef __x86_64__
         if (t->u.thread.machine == 0x14Cu) {
@@ -3402,8 +3401,7 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
     uint32_t st = rthread_state_wait(t);
     extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
     if (st == TT_MAIN_READY) {   /* not started: its initial context, which SetThreadContext changes for the start */
-        /* shortcut: tt_spawn_shared has no room for YMM upper halves, so setting them before the start is refused; upgrade when a program does it */
-        if (set && ymm && ymm->state) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+        /* shortcut: tt_spawn_shared has no room for YMM upper halves: those set before the start are lost, the rest is set; upgrade when a program does it (CONF-A2) */
 #ifdef __x86_64__
         if (sh->ctx_machine == 0x14Cu) {
             WOW64_CONTEXT_ w32 = {};
