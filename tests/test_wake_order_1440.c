@@ -7,7 +7,8 @@
  *    Bug: it got none.
  *  - locks (q1440.suspended.SRW.*, critical_section.*) and mutex (q1440.suspended.mutex.released): a thread that waits is suspended and
  *    the lock is released: others get it. Bug (YZ-1): no reader got in, and the mutex went to the suspended thread.
- *  - resumed: after ResumeThread the thread gets what became free meanwhile, whatever way it waits.
+ *  - writer (SYOR-2): readers still let a running writer go first while some other thread is stopped.
+ *  - resumed: after ResumeThread the thread gets what became free meanwhile, whatever way it waits and wherever it was stopped.
  *  - bench WHAT N: for measurements (instructions, system calls, throughput), not part of the test.
  *
  * Every step waits for the event itself, 10 s at most; only "still waits" is looked at after a time (100 ms).
@@ -259,6 +260,71 @@ static void test_ended(void)
     if (WaitForSingleObject(other, 2000) != WAIT_OBJECT_0) { printf("FAIL: a reader waits for a writer that has ended\n"); exit(1); }
     CHECK(TryAcquireSRWLockShared(&srw), "a reader is refused for a writer that has ended");
     CloseHandle(t); CloseHandle(other);
+    InitializeSRWLock(&srw);   /* (the ended writer stays in it) */
+}
+
+/* the same in a call of the runtime that holds a lock of its own: such a thread takes itself apart when it is ended (SYOR-3) */
+static LONGLONG (WINAPI *region)(int, DWORD);   /* TITANIA_TEST_HOOKS */
+static void WINAPI wait_as_writer(void) { going = 1; AcquireSRWLockExclusive(&srw); }
+static DWORD WINAPI writer_in_call(void *arg)
+{
+    ULONGLONG f = (ULONG_PTR)wait_as_writer;
+    (void)arg;
+    region(48, (DWORD)f);
+    region(54, (DWORD)(f >> 32));   /* calls it under a tt::CallLock */
+    return 0;
+}
+static void test_ended_in_call(void)
+{
+    going = 0;
+    AcquireSRWLockShared(&srw);
+    HANDLE t = start(writer_in_call, 0), other;
+    CHECK(sleeps(t), "the writer does not wait");
+    CHECK(TerminateThread(t, 7) && WaitForSingleObject(t, LONG_MS) == WAIT_OBJECT_0, "error %lu", GetLastError());
+    ReleaseSRWLockShared(&srw);
+    got = 0;
+    other = start(taker, SHARED | GET_SHARED << 4);
+    if (WaitForSingleObject(other, 2000) != WAIT_OBJECT_0) { printf("FAIL: a reader waits for a writer that has ended in a call\n"); exit(1); }
+    CloseHandle(t); CloseHandle(other);
+    InitializeSRWLock(&srw);
+}
+
+/* a stopped thread that has nothing to do with the lock: a reader that comes back at once still lets a running writer go first
+ * (SYOR-2: readers passed it, 4 to 50 times instead of once). Compared with the same without such a thread. */
+static volatile LONG reads, no_more;
+static DWORD WINAPI busy_reader(void *arg) { (void)arg; while (!no_more) { AcquireSRWLockShared(&srw); InterlockedIncrement(&reads); Sleep(1); ReleaseSRWLockShared(&srw); } return 0; }
+static DWORD WINAPI idle(void *arg) { (void)arg; going = 1; Sleep(INFINITE); return 0; }
+static LONG passed_by(void)   /* reads that begin while the writer waits, in 100 turns */
+{
+    LONG sum = 0;
+    no_more = 0;
+    HANDLE t = start(busy_reader, 0);
+    for (int i = 0; i < 100; i++) {
+        for (LONG n = reads; reads == n;) YieldProcessor();   /* it has the lock now */
+        LONG n = reads;
+        AcquireSRWLockExclusive(&srw);
+        sum += reads - n;
+        ReleaseSRWLockExclusive(&srw);
+    }
+    no_more = 1;
+    WaitForSingleObject(t, LONG_MS);
+    CloseHandle(t);
+    return sum;
+}
+static void test_running_writer(void)
+{
+    LONG alone = passed_by(), with;
+    going = 0;
+    HANDLE t = start(idle, 0);
+    CHECK(sleeps(t), "the idle thread does not sleep");
+    stop(t);
+    with = passed_by();
+    CHECK(with <= 2 * alone + 50, "%ld readers passed a writer in 100 turns next to a suspended thread, %ld without it", with, alone);
+    TerminateThread(t, 0);
+    WaitForSingleObject(t, LONG_MS);
+    with = passed_by();
+    CHECK(with <= 2 * alone + 50, "%ld readers passed a writer in 100 turns after a suspended thread was ended, %ld before", with, alone);
+    CloseHandle(t);
 }
 
 /* ---- resumed ---- */
@@ -297,6 +363,53 @@ static void test_resumed(void)
         CloseHandle(t); CloseHandle(behind); CloseHandle(obj);
     }
     CloseHandle(never);
+}
+
+/* stopped when its wait is in the mutex's list and it has not begun to sleep (SYOR-1): it slept for ever */
+static BOOL (WINAPI *hold_object)(HANDLE, LONG *, LONG *);   /* TITANIA_TEST_HOOKS */
+static LONG held, let_go;
+static DWORD WINAPI object_holder(void *arg) { (void)arg; return hold_object(never, &held, &let_go); }
+static volatile LONG round_no, round_done;
+static DWORD WINAPI round_waiter(void *arg)
+{
+    for (LONG i = 1; i <= (LONG)(INT_PTR)arg; i++) {
+        while (round_no != i) YieldProcessor();
+        for (LONG k = i % 401; k; k--) YieldProcessor();
+        WaitForSingleObject(obj, INFINITE);
+        ReleaseMutex(obj);
+        round_done = i;
+    }
+    return 0;
+}
+static void test_resumed_early(void)
+{
+    /* for certain: the second object of the wait is held, so it is in the list of the first one and no further */
+    obj = CreateMutexW(NULL, TRUE, NULL);
+    never = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE h = start(object_holder, 0), t;
+    while (!*(volatile LONG *)&held) Sleep(0);
+    t = start(mutex_waiter, 3);
+    CHECK(wait_queued(t) && wait_queued(never), "the thread does not come to the second object");
+    stop(t);
+    ReleaseMutex(obj);
+    InterlockedExchange(&let_go, 1);
+    CHECK(WaitForSingleObject(h, LONG_MS) == WAIT_OBJECT_0, "the holder does not end");
+    ResumeThread(t);
+    if (WaitForSingleObject(t, LONG_MS) != WAIT_OBJECT_0) { printf("FAIL: suspended while it began to wait: it does not get the free mutex\n"); exit(1); }
+    CloseHandle(h); CloseHandle(t); CloseHandle(never);
+    /* and anywhere on the way */
+    t = start(round_waiter, 3000);
+    for (LONG i = 1; i <= 3000; i++) {
+        WaitForSingleObject(obj, INFINITE);
+        round_no = i;
+        stop(t);
+        ReleaseMutex(obj);
+        ResumeThread(t);
+        for (DWORD t0 = GetTickCount(); round_done != i; Sleep(0))
+            if (GetTickCount() - t0 > LONG_MS) { printf("FAIL: round %ld: the resumed thread does not get the free mutex\n", i); exit(1); }
+    }
+    WaitForSingleObject(t, LONG_MS);
+    CloseHandle(t); CloseHandle(obj);
 }
 
 /* ---- bench ---- */
@@ -382,14 +495,19 @@ int main(int argc, char **argv)
     InitializeCriticalSection(&cs);
     if (!strcmp(part, "bench") && argc > 3) return bench(argv[2], atoi(argv[3]), argc > 4 ? atoi(argv[4]) : 1);
     queued = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestWaitQueued");
-    if (!queued) { printf("FAIL: TitaniaTestWaitQueued is missing\n"); return 1; }
+    region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+    hold_object = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestHoldObject");
+    if (!queued || !region || !hold_object) { printf("FAIL: a test hook is missing\n"); return 1; }
 #define PART(n, call) do { if (!*part || !strcmp(part, n)) call; } while (0)
     PART("order", test_order());
     PART("turns", test_turns());
     PART("locks", test_suspended(FALSE));
+    PART("locks", test_ended_in_call());   /* (first: a writer that was ended counts for good) */
     PART("locks", test_ended());
+    PART("writer", test_running_writer());
     PART("mutex", test_suspended(TRUE));
     PART("resumed", test_resumed());
+    PART("resumed", test_resumed_early());
     if (!fails) printf("TEST_WAKE_ORDER_1440 OK\n");
     return fails != 0;
 }

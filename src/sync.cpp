@@ -2060,7 +2060,7 @@ static WINAPI void wake_locked(tt_object *o)
         tt_wait_q *q = e->q;
         if (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) != Q_PENDING) continue;
         /* a stopped thread gets no mutex, others can take it (q1440.suspended.mutex.released): it looks itself when it goes on
-         * (wait_core `again`; suspend_handler clears susp_in, then wakes it) */
+         * (wait_core `seen`; suspend_handler clears susp_in, then wakes it) */
         if (o->type == TT_OBJ_MUTEX && (__atomic_load_n(&q->thread->susp_in, __ATOMIC_ACQUIRE) & 3) == 1) continue;
         if (q->all == 2) wake_deferred(q->thread);
         else if (q->all) wake_all_try(q, o);
@@ -2570,6 +2570,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
          * entries stay queued. The blocks form a chain, innermost first. Bug: the inner wait cleared wait_q,
          * so a thread terminated after it (any message-pump thread) kept its entries queued. */
         q.outer = me->wait_q;
+        uint32_t seen = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);   /* before it is on any list: a release may pass over it from then on */
         __atomic_store_n(&me->wait_q, (void *)&q, __ATOMIC_RELEASE);
         if (extra) __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
         bool failed = false;
@@ -2653,14 +2654,15 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
         bool spun = false, timed_out = false;
         tt_wait_deadline dl;
         dl.armed = false;
-        for (bool again = false;; again = true) {
+        for (;;) {
             uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
             if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
             if (all && count && (!extra || ms_call_extra(extra))) {
                 all_lock(&al); all_try_locked(&q); all_unlock(&al);
                 if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
             }
-            if (!all && again) {   /* woken for nothing: maybe it was suspended when a mutex was released (wake_locked) */
+            if (!all && seq != seen) {   /* woken for nothing: maybe it was suspended when a mutex was released (wake_locked) */
+                seen = seq;
                 for (DWORD i = 0; i < count && __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING; i++) if (objs[i]->type == TT_OBJ_MUTEX) any_try(&q, i);
                 if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
             }
@@ -3107,6 +3109,18 @@ static WINAPI BOOL tt_TitaniaTestCountLockSleep(uint32_t *l, LONG *ready)
     while (!*(volatile int *)&tt_suspend_pending) __builtin_ia32_pause();
     tt_count_lock_sleep(l, ms_futex_wait);
     tt_nosuspend_leave();
+    return TRUE;
+}
+/* test hook: holds the lock of an object until *go: a wait that comes to it is queued at the objects before it and goes no further */
+static WINAPI BOOL tt_TitaniaTestHoldObject(HANDLE h, LONG *ready, LONG *go)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    tt::Ref o = tt::handle(h);
+    if (!e || e[0] != '1' || !o) return FALSE;
+    olock(o.get());
+    __atomic_store_n(ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(go, __ATOMIC_ACQUIRE)) __builtin_ia32_pause();
+    ounlock(o.get());
     return TRUE;
 }
 static WINAPI TT_NOSP DWORD tt_WaitForSingleObject(HANDLE h, DWORD ms) { return wait_single(h, ms, false, true); }
@@ -5545,14 +5559,19 @@ static WINAPI void tt_InitializeSRWLock(SRWLOCK *l) { TT_LEAF(); if (l) l->Ptr =
 /* Outlined contended SRWLOCK paths: ~400-iter (~4 us) spin before registering SRW_WWAIT_ONE /
  * SRW_SWAIT prevents short holds from triggering early writer sleeps that stall incoming readers,
  * while keeping uncontended AcquireSRWLockExclusive/Shared 3-instruction leaf fast paths (0 XMM spills). */
+/* the thread waits for a SRW lock as a writer: a stop in here counts in tt_stopped_writers (process_suspend.cpp) */
+__thread bool tt_srw_writer;
+static TT_AI uintptr_t srw_writer_done(void) { __atomic_store_n(&tt_srw_writer, false, __ATOMIC_RELEASE); return 0; }
 TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_excl_slow(uintptr_t lp, uintptr_t)
 {
+    __atomic_store_n(&tt_srw_writer, true, __ATOMIC_RELAXED);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* before the lock word shows it */
     uint32_t *s = (uint32_t *)lp;
     bool barrier = false;
     for (int spin = 0; spin < 400; spin++) {
         uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
         if ((v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == 0) {
-            if (__atomic_compare_exchange_n(s, &v, (v & ~SRW_WBARRIER) | SRW_EXCL, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+            if (__atomic_compare_exchange_n(s, &v, (v & ~SRW_WBARRIER) | SRW_EXCL, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return srw_writer_done();
             continue;
         }
         /* Set SRW_WBARRIER to stop new readers from streaming in while active readers drain,
@@ -5569,7 +5588,7 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_excl_slow(uintptr_t lp, uintptr_
         uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
         if ((v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == 0) {
             uint32_t nv = ((registered ? v - SRW_WWAIT_ONE : (v & ~SRW_WBARRIER)) | SRW_EXCL);
-            if (__atomic_compare_exchange_n(s, &v, nv, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+            if (__atomic_compare_exchange_n(s, &v, nv, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return srw_writer_done();
             continue;
         }
         if (!registered) {
@@ -5587,11 +5606,11 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_excl_slow(uintptr_t lp, uintptr_
     }
 }
 /* The lock is free, but a writer has asked for it and readers let it go first. It may be a suspended or ended one, which does not
- * come: with a stopped thread in the process they go on (q1440.suspended.SRW.*; bug: they waited until ResumeThread). */
-extern uint32_t tt_stopped_threads;   /* process_suspend.cpp */
+ * come: while such a writer (of any lock) is stopped they go on (q1440.suspended.SRW.*; bug: they waited until ResumeThread). */
+extern uint32_t tt_stopped_writers;   /* process_suspend.cpp */
 static TT_AI bool srw_waiter_stopped(uint32_t v)
 {
-    return !(v & (SRW_EXCL | SRW_SHARED_MASK)) && __atomic_load_n(&tt_stopped_threads, __ATOMIC_ACQUIRE) != 0;
+    return !(v & (SRW_EXCL | SRW_SHARED_MASK)) && __atomic_load_n(&tt_stopped_writers, __ATOMIC_ACQUIRE) != 0;
 }
 TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_shared_slow(uintptr_t lp, uintptr_t)
 {
@@ -5679,7 +5698,7 @@ static WINAPI BOOLEAN tt_TryAcquireSRWLockExclusive(SRWLOCK *l)
     return (v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == 0 &&
            __atomic_compare_exchange_n(s, &v, (v & ~SRW_WBARRIER) | SRW_EXCL, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
-/* (a call: the address of tt_stopped_threads would cost the hot path of i386 four instructions) */
+/* (a call: the address of tt_stopped_writers would cost the hot path of i386 four instructions) */
 TT_COLD_FN static uintptr_t cold_srw_try_shared_stopped(uintptr_t a, uintptr_t v0)
 {
     uint32_t v = (uint32_t)v0;
@@ -7023,7 +7042,7 @@ extern "C" WINAPI BOOL tt_sync_release_sem(HANDLE h, LONG n, LONG *prev) { retur
 
 /* x86-64: through tt_ntb_bridge while ntdll is patched (they may call a program hook on an ntdll export) */
 TT_NT_BRIDGE(CloseHandle)
-TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestCountLockSleep), TT_X(TitaniaTestClockStep),
+TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestCountLockSleep), TT_X(TitaniaTestHoldObject), TT_X(TitaniaTestClockStep),
     TT_XNT(CloseHandle), TT_X(DuplicateHandle), TT_X(GetHandleInformation), TT_X(SetHandleInformation),
     TT_X(WaitForSingleObject), TT_X(WaitForSingleObjectEx), TT_X(WaitForMultipleObjects), TT_X(WaitForMultipleObjectsEx),
     TT_X(SignalObjectAndWait), TT_X(QueueUserAPC), TT_X(Sleep), TT_X(SleepEx), TT_X(NtDelayExecution),
