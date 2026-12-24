@@ -1831,7 +1831,7 @@ static bool ov_kept(tt_object *o)
 {
     if (o->u.file.sock || o->u.file.disk) return false;
     if (o->u.file.hid || o->u.file.comm || (o->u.file.pipe && !o->u.file.overlapped)) return true;
-    return !o->u.file.pipe && (o->u.file.fd < 0 /* a mailslot */ || sync_waits(o, o->u.file.fd));
+    return !o->u.file.pipe && (o->u.file.fd < 0 /* a mailslot */ || (sync_waits(o, o->u.file.fd) & 1) /* 1 or 3 */);
 }
 static void file_ov_submit(tt_object *o, void *ov)
 {
