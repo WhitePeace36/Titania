@@ -471,6 +471,12 @@ bool probe_evdev(Pad &p)
 /* current state of an evdev node, so pads held at startup report correctly */
 void sync_evdev(Pad &p)
 {
+    if (p.synthetic) {   /* tests: lines "type code value" in <path>.state */
+        FILE *f = fopen((p.path + ".state").c_str(), "re");
+        for (int t, c, v; f && fscanf(f, "%d %d %d", &t, &c, &v) == 3;) apply(p, t, c, v);
+        if (f) fclose(f);
+        return;
+    }
     uint8_t keys[KEY_CNT / 8 + 1] = {};
     if (evdev_ioctl(p.fd, EVIOCGKEY(sizeof keys), keys) >= 0)
         for (int k = BTN_MISC; k < KEY_CNT; k++) if (p.keys.test(k)) apply(p, EV_KEY, k, TEST_BIT(keys, k) ? 1 : 0);
@@ -749,7 +755,14 @@ void *input_thread(void *)
             for (ssize_t k = 0; k < r / (ssize_t)sizeof *evs; k++) {
                 const input_event &e = evs[k];
                 if (e.type == EV_SYN && e.code == SYN_REPORT) commit(*p);
-                else if (e.type == EV_SYN && e.code == SYN_DROPPED && !p->synthetic) sync_evdev(*p);
+                else if (e.type == EV_SYN && e.code == SYN_DROPPED) {
+                    /* the rest of the queue is older than the state read now, and EVIOCGKEY takes the newer key events out of
+                     * it: applied afterwards it left a button pressed */
+                    while (read(p->fd, evs, sizeof evs) > 0) {}
+                    sync_evdev(*p);
+                    commit(*p);
+                    break;
+                }
                 else apply(*p, e.type, e.code, e.value);
             }
             pthread_mutex_unlock(&xi.lock);
