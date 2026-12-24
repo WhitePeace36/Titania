@@ -2269,6 +2269,21 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
         run "test_deco_1440 silent on KWin (KWR-2: a compositor that never answers gets the last wish after half a second)" "DECOPROTO silent OK" \
             sh -c "WAYLAND_DISPLAY=titania-kwin-de-$$ WAYLAND_DEBUG=1 TITANIA_TEST_NO_DECO_ANSWER=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_deco_1440.exe silent 2>&1 | awk -f ../../tests/decoproto.awk"
         kwin_lives "test_deco_1440 silent on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
+        run "test_kwin_surface_1440 grab on KWin (KWS-1: no xdg_toplevel.move/resize before first configure or while hidden)" "KWIN SURFACE grab OK" \
+            env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_kwin_surface_1440.exe grab
+        kwin_lives "test_kwin_surface_1440 grab on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
+        run "test_kwin_surface_1440 state on KWin (KWS-2/KWS-3: rapid unanswered fullscreen/maximize toggles coalesce to latest wish)" "KWINSURFACE state OK" \
+            sh -c "WAYLAND_DISPLAY=titania-kwin-de-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_kwin_surface_1440.exe state 2>&1 | awk -v check=state -f ../../tests/kwin_surface_wire.awk"
+        kwin_lives "test_kwin_surface_1440 state on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
+        run "test_kwin_surface_1440 minearly on KWin (P2W-2: window minimized right after creation stays minimized across delayed initial focus)" "KWIN SURFACE minearly OK" \
+            env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_kwin_surface_1440.exe minearly
+        kwin_lives "test_kwin_surface_1440 minearly on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
+        run "test_kwin_surface_1440 mapfocus on KWin (KWR-5: mapping a new window while focused asks for no activation token)" "KWIN SURFACE mapfocus OK" \
+            env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_kwin_surface_1440.exe mapfocus
+        kwin_lives "test_kwin_surface_1440 mapfocus on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
+        run "test_kwin_surface_1440 glassbars on KWin (DGR-3: fullscreen glass popup with aspect-fit bars keeps opaque black background)" "KWINSURFACE glassbars OK" \
+            sh -c "WAYLAND_DISPLAY=titania-kwin-de-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_kwin_surface_1440.exe glassbars 2>&1 | awk -v check=bars -f ../../tests/kwin_surface_wire.awk"
+        kwin_lives "test_kwin_surface_1440 glassbars on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         run "wlhints on KWin (SetCursorPos warps the pointer: wp_pointer_warp_v1, no echo, mouse-look loop, locked-pointer hint; content-type-v1 game; no shortcuts inhibitor by default; toplevel icons; owned windows as xdg children and dialogs)" "WLHINTS OK" \
             env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe wayland
         kwin_lives "wlhints on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"

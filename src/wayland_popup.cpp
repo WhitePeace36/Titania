@@ -753,6 +753,14 @@ void tt_wl_note_activated(struct tt_wl_window *ww, bool click)
     if (keys) flush();
     else if (on) { tt_wl_show(ww, false); tt_wl_show(ww, true); }
 }
+static void state_before_show(struct tt_wl_window *ww);
+static void state_reset_wait(struct tt_wl_window *ww);
+static void state_guard_erase(struct tt_wl_window *ww);
+namespace tt_wl {
+void state_roles_reset(struct tt_wl_window *ww);
+void state_on_configure(struct tt_wl_window *ww, bool pending_fs, bool pending_max, bool fs_done_now, bool max_done_now);
+void send_minimized_locked(struct tt_wl_window *ww);
+}
 void tt_wl_show(struct tt_wl_window *ww, bool show)
 {
     if (!ww || !wl.ok) return;
@@ -807,6 +815,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
                 create_roles(ww);
             }
             if (ww->surface) {
+                if (ww->top) state_before_show(ww);
                 ww->shown = true;
                 ww->configured = false;
                 wl_surface_commit(ww->surface);    /* initial commit without buffer -> configure */
@@ -831,6 +840,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
         ww->shown = false;
         ww->configured = false;   /* the new role objects get their own first configure */
         ww->cfg_fullscreen = ww->cfg_maximized = ww->cfg_tiled = false;
+        state_reset_wait(ww);
         if (ww->win) __atomic_store_n(&ww->win->tiled, false, __ATOMIC_RELAXED);
         pres_defer_remove(ww);
         /* a paced frame may still wait in the compositor: the unmapping commit would queue behind it
@@ -974,6 +984,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     ww->tearing = NULL; ww->vk_viewport = NULL; ww->vk_sub = NULL; ww->vk_surface = NULL; ww->vk_opaque_state = -1; ww->deco = NULL; ww->popup = NULL; ww->top = NULL;
     ww->xdg = NULL; ww->fscale = NULL; ww->viewport = NULL; ww->surface = NULL; ww->geom_w = ww->geom_h = 0; ww->shown = false; ww->want_show = false; ww->configured = false; ww->remote_content = false; ww->cfg_fullscreen = ww->cfg_maximized = ww->cfg_tiled = false;
     ww->fs_req = 0; ww->max_req = 0;
+    state_guard_erase(ww);
     tt_wl_unlock();
     if (grab_win) tt_user_on_grab_end(grab_win);
     if (pwin && !grab_win) tt_user_on_pointer_buttons_lost();
@@ -1080,27 +1091,124 @@ void tt_wl_set_content_offset(struct tt_wl_window *ww, int x, int y)
     if (sent) flush();
 }
 
-/* The compositor's answer to a set_(un)fullscreen request: a wl_display.sync sent after it is answered after the
- * compositor handled the request, so a configure that arrives after its done (or 500 ms after the request, a
- * compositor that never answers) is no longer one that predates the request, whatever its state: a compositor
- * may refuse the request (a KWin window rule) and user32 must not wait for a state that never comes (review 138
- * F2). Requests are numbered (fs_seq, under the Wayland lock); fs_done is the latest one answered (syncs are
- * answered in order). */
+/* The compositor's answer to a set_(un)fullscreen, set_(un)maximized, or set_minimized request:
+ * - KWS-2 / KWS-3: a new fullscreen or maximize request goes out only once the last one is answered
+ *   (xdg_configure, or 500 ms after its wl_display.sync for a silent/refusing compositor); rapid
+ *   unanswered toggles coalesce to the latest wish so KWin does not destroy/replace decorations twice.
+ * - P2W-2: set_minimized tracks its wl_display.sync so a delayed pre-minimize wl_keyboard.enter does
+ *   not restore a window minimized right after creation/map. */
+struct wl_state_guard {
+    bool fs_sent = false, fs_wait = false, fs_prev_cfg = false;
+    int fs_sent_mon = 0, fs_want_mon = 0;
+    uint32_t fs_wait_seq = 0, fs_done = 0;
+    int64_t fs_due_ns = 0, fs_sync_ns = 0;
+    bool max_sent = false, max_wait = false, max_prev_cfg = false;
+    uint32_t max_wait_seq = 0, max_done = 0;
+    int64_t max_due_ns = 0, max_sync_ns = 0;
+    bool min_wait = false;
+    uint32_t min_req = 0, min_done = 0;
+    int64_t min_req_ns = 0;
+};
+static std::vector<std::pair<struct tt_wl_window *, wl_state_guard>> state_guards;
+static int64_t deco_due;   /* earliest due_ns across deco/fs/max, 0 none; written under tt_wl_lock */
+static wl_state_guard *state_guard_find(struct tt_wl_window *ww)
+{
+    for (auto &e : state_guards) if (e.first == ww) return &e.second;
+    return NULL;
+}
+static wl_state_guard &state_guard(struct tt_wl_window *ww)
+{
+    if (wl_state_guard *g = state_guard_find(ww)) return *g;
+    state_guards.push_back({ ww, {} });
+    return state_guards.back().second;
+}
+static void state_guard_erase(struct tt_wl_window *ww)
+{
+    for (size_t i = 0; i < state_guards.size(); i++)
+        if (state_guards[i].first == ww) { state_guards[i] = state_guards.back(); state_guards.pop_back(); return; }
+}
+static void state_reset_wait(struct tt_wl_window *ww)
+{
+    if (wl_state_guard *g = state_guard_find(ww)) {
+        g->fs_wait = g->max_wait = g->min_wait = false;
+        g->fs_due_ns = g->max_due_ns = g->fs_sync_ns = g->max_sync_ns = 0;
+    }
+}
+static void state_arm_due(int64_t &slot, int64_t due = 0)
+{
+    if (!due) due = mono_ns() + 500000000;
+    slot = due;
+    int64_t cur = __atomic_load_n(&deco_due, __ATOMIC_ACQUIRE);
+    if (!cur || due < cur) {
+        __atomic_store_n(&deco_due, due, __ATOMIC_RELEASE);
+        if (pthread_self() != wl.thread) wl_wake_event_thread();
+    }
+}
 static uint32_t fs_seq, fs_done;
 static bool fs_refuse_test;   /* test hook: the compositor ignores set_(un)fullscreen */
 static void fs_sync_done(void *d, struct wl_callback *cb, uint32_t t)
 {
     (void)t;
     wl_callback_destroy(cb);
-    __atomic_store_n(&fs_done, (uint32_t)((uintptr_t)d & 0xFFFFFFFFu), __ATOMIC_RELEASE);
+    uint32_t seq = (uint32_t)((uintptr_t)d & 0xFFFFFFFFu);
+    __atomic_store_n(&fs_done, seq, __ATOMIC_RELEASE);
+    tt_wl_lock();
+    for (auto &e : state_guards) {
+        wl_state_guard &g = e.second;
+        if (g.fs_wait_seq == seq) {
+            g.fs_done = seq;
+            g.fs_sync_ns = mono_ns();
+            bool want_diff = e.first->fullscreen != g.fs_sent || (e.first->fullscreen && g.fs_want_mon != g.fs_sent_mon);
+            if (g.fs_wait && want_diff && !g.fs_due_ns) state_arm_due(g.fs_due_ns, g.fs_sync_ns + 500000000);
+            else if (!want_diff && e.first->fs_req) g.fs_done = e.first->fs_req;
+        }
+    }
+    tt_wl_unlock();
 }
 static const struct wl_callback_listener fs_sync_listener = { fs_sync_done };
 /* under the lock: the request a configure arriving now answers (the low 28 bits, never 0), 0 none or not yet */
 uint32_t tt_wl::fs_settled(struct tt_wl_window *ww)
 {
     if (!ww->fs_req) return 0;
-    bool done = (int32_t)(__atomic_load_n(&fs_done, __ATOMIC_ACQUIRE) - ww->fs_req) >= 0 || mono_ns() - ww->fs_req_ns > 500000000;
+    wl_state_guard *g = state_guard_find(ww);
+    uint32_t done_seq = g ? g->fs_done : __atomic_load_n(&fs_done, __ATOMIC_ACQUIRE);
+    bool done = (int32_t)(done_seq - ww->fs_req) >= 0 || mono_ns() - ww->fs_req_ns > 500000000;
     return done ? ww->fs_req & 0x0FFFFFFF : 0;
+}
+static bool fs_send_locked(struct tt_wl_window *ww)
+{
+    wl_state_guard *g = state_guard_find(ww);
+    if (!g || !ww->top || !ww->shown || !ww->configured) return false;
+    bool want_diff = ww->fullscreen != g->fs_sent || (ww->fullscreen && g->fs_want_mon != g->fs_sent_mon);
+    if (!want_diff) {
+        if (!g->fs_wait && ww->fs_req) g->fs_done = ww->fs_req;
+        return false;
+    }
+    if (g->fs_wait) {
+        if (g->fs_wait_seq && (int32_t)(g->fs_done - g->fs_wait_seq) >= 0) {
+            int64_t due = g->fs_sync_ns + 500000000;
+            if (mono_ns() >= due) { g->fs_wait = false; g->fs_due_ns = 0; }
+            else { if (!g->fs_due_ns) state_arm_due(g->fs_due_ns, due); return false; }
+        } else return false;
+    }
+    /* min/max size is double-buffered while set_fullscreen is immediate: lift fixed limits before asking */
+    if (!fs_refuse_test) {
+        if (ww->fullscreen && size_limits(ww) && ww->surface) wl_surface_commit(ww->surface);
+        if (ww->fullscreen) {
+            tt_monitor *m = tt_wl_monitor(g->fs_want_mon);
+            xdg_toplevel_set_fullscreen(ww->top, m ? (struct wl_output *)m->output : NULL);
+        } else xdg_toplevel_unset_fullscreen(ww->top);   /* xdg_configure restores fixed limits once unfullscreened */
+    }
+    g->fs_sent = ww->fullscreen;
+    g->fs_sent_mon = g->fs_want_mon;
+    g->fs_prev_cfg = ww->cfg_fullscreen;
+    g->fs_wait = true;
+    g->fs_due_ns = 0;
+    g->fs_sync_ns = 0;
+    if (!ww->fs_req) { do fs_seq++; while (!(fs_seq & 0x0FFFFFFF)); ww->fs_req = fs_seq; ww->fs_req_ns = mono_ns(); }
+    g->fs_wait_seq = ww->fs_req;
+    if (wl.ok) wl_callback_add_listener(wl_display_sync(wl_cb_display()), &fs_sync_listener, (void *)(uintptr_t)g->fs_wait_seq);
+    return true;
 }
 uint32_t tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
 {
@@ -1108,18 +1216,17 @@ uint32_t tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
     tt_wl_lock();
     if (!ww->win) { tt_wl_unlock(); return 0; }
     ww->fullscreen = fs;
-    if (ww->top && !fs_refuse_test) {
-        /* min/max size is double-buffered while set_fullscreen is immediate: lift fixed limits before asking.
-         * Commit even while !ww->configured (no buffer is attached yet, so a state-only commit is valid in xdg-shell). */
-        if (fs && size_limits(ww) && ww->shown && ww->surface) wl_surface_commit(ww->surface);
-        if (fs) {
-            tt_monitor *m = tt_wl_monitor(monitor);
-            xdg_toplevel_set_fullscreen(ww->top, m ? (struct wl_output *)m->output : NULL);
-        } else xdg_toplevel_unset_fullscreen(ww->top);   /* xdg_configure restores fixed limits once unfullscreened */
-    }
+    wl_state_guard &g = state_guard(ww);
+    g.fs_want_mon = monitor;
     do fs_seq++; while (!(fs_seq & 0x0FFFFFFF));
     ww->fs_req = fs_seq; ww->fs_req_ns = mono_ns();
-    if (wl.ok) wl_callback_add_listener(wl_display_sync(wl_cb_display()), &fs_sync_listener, (void *)(uintptr_t)fs_seq);
+    if (!ww->top || !ww->shown) {
+        g.fs_wait_seq = fs_seq;
+        if (wl.ok) wl_callback_add_listener(wl_display_sync(wl_cb_display()), &fs_sync_listener, (void *)(uintptr_t)fs_seq);
+    } else if (!fs_send_locked(ww) && !g.fs_wait && ww->configured) {
+        g.fs_wait_seq = fs_seq;
+        if (wl.ok) wl_callback_add_listener(wl_display_sync(wl_cb_display()), &fs_sync_listener, (void *)(uintptr_t)fs_seq);
+    }
     uint32_t r = fs_seq & 0x0FFFFFFF;
     update_inhibit_locked(ww);
     tt_wl_unlock();
@@ -1145,13 +1252,57 @@ static void max_sync_done(void *d, struct wl_callback *cb, uint32_t t)
 {
     (void)t;
     wl_callback_destroy(cb);
-    __atomic_store_n(&max_done, (uint32_t)((uintptr_t)d & 0xFFFFFFFFu), __ATOMIC_RELEASE);
+    uint32_t seq = (uint32_t)((uintptr_t)d & 0xFFFFFFFFu);
+    __atomic_store_n(&max_done, seq, __ATOMIC_RELEASE);
+    tt_wl_lock();
+    for (auto &e : state_guards) {
+        wl_state_guard &g = e.second;
+        if (g.max_wait_seq == seq) {
+            g.max_done = seq;
+            g.max_sync_ns = mono_ns();
+            bool want_diff = e.first->maximized != g.max_sent;
+            if (g.max_wait && want_diff && !g.max_due_ns) state_arm_due(g.max_due_ns, g.max_sync_ns + 500000000);
+            else if (!want_diff && e.first->max_req) g.max_done = e.first->max_req;
+        }
+    }
+    tt_wl_unlock();
 }
 static const struct wl_callback_listener max_sync_listener = { max_sync_done };
 bool tt_wl::max_settled(struct tt_wl_window *ww)
 {
     if (!ww->max_req) return false;
-    return (int32_t)(__atomic_load_n(&max_done, __ATOMIC_ACQUIRE) - ww->max_req) >= 0 || mono_ns() - ww->max_req_ns > 500000000;
+    wl_state_guard *g = state_guard_find(ww);
+    uint32_t done_seq = g ? g->max_done : __atomic_load_n(&max_done, __ATOMIC_ACQUIRE);
+    return (int32_t)(done_seq - ww->max_req) >= 0 || mono_ns() - ww->max_req_ns > 500000000;
+}
+static bool max_send_locked(struct tt_wl_window *ww)
+{
+    wl_state_guard *g = state_guard_find(ww);
+    if (!g || !ww->top || !ww->shown || !ww->configured) return false;
+    if (ww->maximized == g->max_sent) {
+        if (!g->max_wait && ww->max_req) { g->max_done = ww->max_req; ww->max_req = 0; }
+        return false;
+    }
+    if (g->max_wait) {
+        if (g->max_wait_seq && (int32_t)(g->max_done - g->max_wait_seq) >= 0) {
+            int64_t due = g->max_sync_ns + 500000000;
+            if (mono_ns() >= due) { g->max_wait = false; g->max_due_ns = 0; }
+            else { if (!g->max_due_ns) state_arm_due(g->max_due_ns, due); return false; }
+        } else return false;
+    }
+    /* min/max size is double-buffered while set_maximized is immediate: lift fixed limits before asking */
+    if (ww->maximized && size_limits(ww) && ww->surface) wl_surface_commit(ww->surface);
+    if (ww->maximized) xdg_toplevel_set_maximized(ww->top);
+    else xdg_toplevel_unset_maximized(ww->top);   /* xdg_configure restores fixed limits once unmaximized */
+    g->max_sent = ww->maximized;
+    g->max_prev_cfg = ww->cfg_maximized;
+    g->max_wait = true;
+    g->max_due_ns = 0;
+    g->max_sync_ns = 0;
+    if (!ww->max_req) { do max_seq++; while (!max_seq); ww->max_req = max_seq; ww->max_req_ns = mono_ns(); }
+    g->max_wait_seq = ww->max_req;
+    if (wl.ok) wl_callback_add_listener(wl_display_sync(wl_cb_display()), &max_sync_listener, (void *)(uintptr_t)g->max_wait_seq);
+    return true;
 }
 void tt_wl_set_maximized(struct tt_wl_window *ww, bool m)
 {
@@ -1159,17 +1310,78 @@ void tt_wl_set_maximized(struct tt_wl_window *ww, bool m)
     tt_wl_lock();
     if (!ww->win) { tt_wl_unlock(); return; }
     ww->maximized = m;   /* until the compositor's configure says otherwise; a later mapping asks again */
-    if (ww->top) {
-        /* min/max size is double-buffered while set_maximized is immediate: lift fixed limits before asking */
-        if (m && size_limits(ww) && ww->shown && ww->surface) wl_surface_commit(ww->surface);
-        if (m) xdg_toplevel_set_maximized(ww->top);
-        else xdg_toplevel_unset_maximized(ww->top);   /* xdg_configure restores fixed limits once unmaximized */
-    }
+    wl_state_guard &g = state_guard(ww);
     do max_seq++; while (!max_seq);
     ww->max_req = max_seq; ww->max_req_ns = mono_ns();
-    if (wl.ok) wl_callback_add_listener(wl_display_sync(wl_cb_display()), &max_sync_listener, (void *)(uintptr_t)max_seq);
+    if (!ww->top || !ww->shown) {
+        g.max_wait_seq = max_seq;
+        if (wl.ok) wl_callback_add_listener(wl_display_sync(wl_cb_display()), &max_sync_listener, (void *)(uintptr_t)max_seq);
+    } else if (!max_send_locked(ww) && !g.max_wait && ww->configured) {
+        g.max_wait_seq = max_seq;
+        if (wl.ok) wl_callback_add_listener(wl_display_sync(wl_cb_display()), &max_sync_listener, (void *)(uintptr_t)max_seq);
+    }
     tt_wl_unlock();
     flush();
+}
+/* under the lock: called by create_roles after initial set_fullscreen/set_maximized on a fresh toplevel */
+void tt_wl::state_roles_reset(struct tt_wl_window *ww)
+{
+    wl_state_guard &g = state_guard(ww);
+    g.fs_sent = ww->fullscreen;
+    g.fs_sent_mon = g.fs_want_mon = ww->win ? ww->win->fs_monitor : 0;
+    g.fs_wait = g.fs_prev_cfg = false; g.fs_due_ns = g.fs_sync_ns = 0;
+    g.max_sent = ww->maximized;
+    g.max_wait = g.max_prev_cfg = false; g.max_due_ns = g.max_sync_ns = 0;
+}
+/* under the lock: right before initial commit on show when ww->top was already created while hidden */
+static void state_before_show(struct tt_wl_window *ww)
+{
+    wl_state_guard *g = state_guard_find(ww);
+    if (g && ww->top) {
+        if (!fs_refuse_test && (ww->fullscreen != g->fs_sent || (ww->fullscreen && g->fs_want_mon != g->fs_sent_mon))) {
+            if (ww->fullscreen) {
+                size_limits(ww);
+                tt_monitor *m = tt_wl_monitor(g->fs_want_mon);
+                xdg_toplevel_set_fullscreen(ww->top, m ? (struct wl_output *)m->output : NULL);
+            } else xdg_toplevel_unset_fullscreen(ww->top);
+            g->fs_sent = ww->fullscreen; g->fs_sent_mon = g->fs_want_mon;
+        }
+        if (ww->maximized != g->max_sent) {
+            if (ww->maximized) { size_limits(ww); xdg_toplevel_set_maximized(ww->top); }
+            else xdg_toplevel_unset_maximized(ww->top);
+            g->max_sent = ww->maximized;
+        }
+    }
+    if (ww->win && ww->win->minimized && wl.ok) {
+        wl_state_guard &mg = state_guard(ww);
+        mg.min_wait = true; mg.min_req = 0; mg.min_req_ns = mono_ns();
+    }
+}
+/* under the lock: called from xdg_configure after ack+commit and ww->configured = true */
+void tt_wl::state_on_configure(struct tt_wl_window *ww, bool pending_fs, bool pending_max, bool fs_done_now, bool max_done_now)
+{
+    wl_state_guard *g = state_guard_find(ww);
+    if (!g) return;
+    if (g->fs_wait) {
+        bool sync_hit = g->fs_wait_seq && (int32_t)(g->fs_done - g->fs_wait_seq) >= 0;
+        if ((pending_fs == g->fs_sent && g->fs_sent != g->fs_prev_cfg) || sync_hit) {
+            g->fs_wait = false; g->fs_due_ns = 0;
+        }
+    }
+    if (!g->fs_wait) {
+        if (!ww->fs_req || fs_done_now) g->fs_sent = ww->cfg_fullscreen;
+        else fs_send_locked(ww);
+    }
+    if (g->max_wait) {
+        bool sync_hit = g->max_wait_seq && (int32_t)(g->max_done - g->max_wait_seq) >= 0;
+        if ((pending_max == g->max_sent && g->max_sent != g->max_prev_cfg) || sync_hit) {
+            g->max_wait = false; g->max_due_ns = 0;
+        }
+    }
+    if (!g->max_wait) {
+        if (!ww->max_req || max_done_now) g->max_sent = ww->cfg_maximized;
+        else max_send_locked(ww);
+    }
 }
 /* SC_MOVE / SC_SIZE (WM_NCLBUTTONDOWN on a caption or border, or an application dragging its
  * borderless window): the compositor moves or resizes the toplevel, started with the serial of the
@@ -1180,7 +1392,7 @@ bool tt_wl_begin_grab(struct tt_wl_window *ww, int edges)
     if (!ww || !wl.ok) return false;
     tt_wl_lock();
     bool test = wl.test_serial == wl.button_serial && wl.test_serial;   /* an injected press (test hooks) */
-    bool ok = ww->top && wl.buttons_down > 0 && wl.button_serial && (wl.seat || test);
+    bool ok = ww->top && ww->configured && ww->shown && wl.buttons_down > 0 && wl.button_serial && (wl.seat || test);
     if (ok) {
         wl.grab_ww = ww; wl.grab_left = false; wl.grab_edges = edges; wl.grab_resizing = false;
         wl.test_edges = edges; wl.test_grabs++;
@@ -1226,12 +1438,57 @@ void tt_wl_test_reenter(struct tt_wl_window *ww)
     if (end) grab_end();
 }
 int tt_wl_test_grab(uint32_t *serial, int *edges) { tt_wl_lock(); *serial = wl.button_serial; *edges = wl.test_edges; int r = wl.test_grabs; tt_wl_unlock(); return r; }
+static uint32_t min_seq;
+static void min_sync_done(void *d, struct wl_callback *cb, uint32_t t)
+{
+    (void)t;
+    wl_callback_destroy(cb);
+    uint32_t seq = (uint32_t)((uintptr_t)d & 0xFFFFFFFFu);
+    tt_wl_lock();
+    for (auto &e : state_guards) {
+        if (e.second.min_req == seq) { e.second.min_done = seq; e.second.min_wait = false; }
+    }
+    tt_wl_unlock();
+}
+static const struct wl_callback_listener min_sync_listener = { min_sync_done };
+void tt_wl::send_minimized_locked(struct tt_wl_window *ww)
+{
+    if (!ww || !ww->top) return;
+    xdg_toplevel_set_minimized(ww->top);
+    if (!wl.ok) return;
+    wl_state_guard &g = state_guard(ww);
+    g.min_wait = true;
+    g.min_req_ns = mono_ns();
+    if (ww->configured && ww->shown) {
+        if (!++min_seq) min_seq = 1;
+        g.min_req = min_seq;
+        wl_callback_add_listener(wl_display_sync(wl_cb_display()), &min_sync_listener, (void *)(uintptr_t)min_seq);
+    } else {
+        g.min_req = 0;   /* compositor ignores set_minimized before map; activate_mapped re-sends + syncs */
+    }
+}
+bool tt_wl_minimize_pending(struct tt_wl_window *ww)
+{
+    if (!ww || !wl.ok) return false;
+    tt_wl_lock();
+    wl_state_guard *g = state_guard_find(ww);
+    bool pending = false;
+    if (g && g->min_wait) {
+        if (!ww->configured || !g->min_req) pending = mono_ns() - g->min_req_ns <= 1000000000;
+        else pending = (int32_t)(g->min_done - g->min_req) < 0 && mono_ns() - g->min_req_ns <= 500000000;
+        if (!pending) g->min_wait = false;
+    }
+    tt_wl_unlock();
+    return pending;
+}
 void tt_wl_set_minimized(struct tt_wl_window *ww)
 {
     if (!ww) return;
     tt_wl_lock();
+    if (!ww->win) { tt_wl_unlock(); return; }
     bool sent = ww->top != NULL;
-    if (sent) xdg_toplevel_set_minimized(ww->top);
+    if (sent) send_minimized_locked(ww);
+    else if (wl.ok) { wl_state_guard &g = state_guard(ww); g.min_wait = true; g.min_req = 0; g.min_req_ns = mono_ns(); }
     tt_wl_unlock();
     if (sent) flush();
 }
@@ -1239,18 +1496,15 @@ void tt_wl_set_minimized(struct tt_wl_window *ww)
  * again before that. A wish meanwhile waits for the answer (xdg_configure), the last one counts. For a compositor that never
  * answers it goes out 500 ms after a wl_display.sync came back: a compositor that only stands still does not answer that either. */
 static uint32_t deco_seq;
-static int64_t deco_due;   /* the earliest deco_due_ns, 0 none; written under the lock */
-int64_t tt_wl::deco_next_due(void) { return __atomic_load_n(&deco_due, __ATOMIC_RELAXED); }
+int64_t tt_wl::deco_next_due(void) { return __atomic_load_n(&deco_due, __ATOMIC_ACQUIRE); }
 static void deco_sync_done(void *d, struct wl_callback *cb, uint32_t t)
 {
     (void)t;
     wl_callback_destroy(cb);
     tt_wl_lock();
     for (struct tt_wl_window *ww : wl.toplevels)
-        if (ww->deco_sync == (uint32_t)((uintptr_t)d & 0xFFFFFFFFu)) {
-            ww->deco_due_ns = mono_ns() + 500000000;
-            if (!deco_due) __atomic_store_n(&deco_due, ww->deco_due_ns, __ATOMIC_RELAXED);   /* (an earlier one stays) */
-        }
+        if (ww->deco_sync == (uint32_t)((uintptr_t)d & 0xFFFFFFFFu))
+            state_arm_due(ww->deco_due_ns);
     tt_wl_unlock();
 }
 static const struct wl_callback_listener deco_sync_listener = { deco_sync_done };
@@ -1272,7 +1526,7 @@ bool tt_wl::deco_send(struct tt_wl_window *ww)
     if (ww->shown && ww->surface) wl_surface_commit(ww->surface);
     return true;
 }
-/* event thread: the wishes a silent compositor left waiting */
+/* event thread: the wishes a silent compositor left waiting (decoration, fullscreen, maximize) */
 void tt_wl::deco_run_due(void)
 {
     int64_t due = deco_next_due(), now, next = 0;
@@ -1283,7 +1537,18 @@ void tt_wl::deco_run_due(void)
         if (now >= ww->deco_due_ns) { ww->deco_due_ns = 0; ww->deco_sync = 0; ww->deco_wait = false; deco_send(ww); }
         else if (!next || ww->deco_due_ns < next) next = ww->deco_due_ns;
     }
-    __atomic_store_n(&deco_due, next, __ATOMIC_RELAXED);
+    for (auto &e : state_guards) {
+        wl_state_guard &g = e.second;
+        if (g.fs_due_ns) {
+            if (now >= g.fs_due_ns) { g.fs_due_ns = 0; g.fs_wait = false; fs_send_locked(e.first); }
+            else if (!next || g.fs_due_ns < next) next = g.fs_due_ns;
+        }
+        if (g.max_due_ns) {
+            if (now >= g.max_due_ns) { g.max_due_ns = 0; g.max_wait = false; max_send_locked(e.first); }
+            else if (!next || g.max_due_ns < next) next = g.max_due_ns;
+        }
+    }
+    __atomic_store_n(&deco_due, next, __ATOMIC_RELEASE);
     tt_wl_unlock();
     wl_mark_flush();
 }
@@ -1508,6 +1773,12 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
      * a protocol error. GL surfaces are never given back, so they count for good. */
     ww->local_presenters++;   /* the channels of other processes on the window see it (xwindow.cpp) */
     if (ww->syncobj) { wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL; }
+    /* DGR-3: if a glass fullscreen window already attached an alpha GDI buffer under aspect-fit bars, replace it with opaque black now */
+    if (ww->configured && ww->shown && ww->surface && ww->cfg_fullscreen &&
+        (ww->surf_w - ww->vk_w > 1 || ww->surf_h - ww->vk_h > 1)) {
+        attach_background(ww);
+        wl_surface_commit(ww->surface);
+    }
     update_constraint();   /* the pointer is on the content surface now: a lock or confinement goes there */
     *display = wl.display;
     struct wl_surface *s = ww->vk_surface;
@@ -1960,7 +2231,10 @@ static struct tt_wl_child *child_create(struct tt_wl_window *ww, HWND hwnd, void
     c->next = ww->gl_children;
     ww->gl_children = c;
     if (wsi) __atomic_add_fetch(&tt_wl_wsi_extras, 1, __ATOMIC_RELAXED);
-    sync_gl_child_locked(ww, c, true);
+    bool bars = ww->configured && ww->shown && ww->surface && ww->cfg_fullscreen &&
+        (ww->surf_w - ww->vk_w > 1 || ww->surf_h - ww->vk_h > 1);
+    if (bars) attach_background(ww);
+    if (!sync_gl_child_locked(ww, c, true) && bars) wl_surface_commit(ww->surface);
     if (display) *display = wl.display;
     tt_wl_unlock();
     flush();

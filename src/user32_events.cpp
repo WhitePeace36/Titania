@@ -78,6 +78,7 @@ HWND tt_user_menu_capture(HWND h, bool enter)
 }
 /* lParam of the SC_RESTORE a compositor focus posts (tt_user_on_focus): DefWindowProc acts on it only while minimized */
 static const LPARAM TT_SC_RESTORE_FOCUS = 0x54540282;
+bool tt_wl_minimize_pending(struct tt_wl_window *ww);
 void tt_dinput_focus_lost(void);                                        /* dinput.cpp */
 void tt_dinput_foreground_lost(void);
 void tt_dinput_mouse_buttons_lost(void);
@@ -1093,8 +1094,10 @@ static void focus_event(tt_window *w, bool focused)
             return;
         }
         /* Wayland has no "unminimized" event: a minimized window the user brings back (task switcher, task
-         * bar) is restored the way Windows' shell does it (bug 282: Unity stayed minimized and drew nothing) */
-        if (w->minimized && w->restore_on_focus) queue_post(w->thread, w->hwnd, WM_SYSCOMMAND, 0xF120 /* SC_RESTORE */, TT_SC_RESTORE_FOCUS);
+         * bar) is restored the way Windows' shell does it (bug 282: Unity stayed minimized and drew nothing).
+         * A pre-minimize enter arriving before set_minimized settled on the compositor is not a restore (P2W-2). */
+        bool restore = w->minimized && w->restore_on_focus && !tt_wl_minimize_pending(w->wl);
+        if (restore) queue_post(w->thread, w->hwnd, WM_SYSCOMMAND, 0xF120 /* SC_RESTORE */, TT_SC_RESTORE_FOCUS);
         if (!had) {
             tt_window *pw = alive(tt_window_get(prev_act));   /* another window of the program: it stays the active program */
             DWORD ptid = pw && pw->thread ? (DWORD)pw->thread->tid : 0, tid = w->thread ? (DWORD)w->thread->tid : 0;
@@ -1111,7 +1114,7 @@ static void focus_event(tt_window *w, bool focused)
             }
             if (pw) post_activation(pw->thread, { pw->hwnd, same ? w->hwnd : NULL, same ? NULL : of, NULL, same ? keep : NULL, tid, pw->minimized ? 0x10000u : 0u, false, app, true });
             post_activation(w->thread, { w->hwnd, same ? prev_act : NULL, same || !pw ? of : NULL, back ? NULL : keep, keep, ptid,
-                                         w->minimized && !w->restore_on_focus ? 0x10001u : 1u /* HIWORD: fMinimized */, true, app, true });
+                                         w->minimized && !restore ? 0x10001u : 1u /* HIWORD: fMinimized */, true, app, true });
         }
         /* a clip or hidden cursor set while inactive takes effect now (on the window's thread, which owns that state). Not
          * on deactivation: the compositor ends the constraint itself then, and an unlock from here would warp the pointer */

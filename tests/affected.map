@@ -11607,3 +11607,8 @@ src/redist.cpp                ^test_start_perf_1440 regsp1\b
 src/proton.cpp                ^test_start_perf_1440 env20\b
 tests/test_start_perf_1440.c  ^test_start_perf_1440\b
 tests/start_perf_1440.sh      ^test_start_perf_1440 (regsp1|env20|eng2-stale|lazy-dup)\b
+src/wayland_popup.cpp          ^test_kwin_surface_1440\b
+src/wayland_surface.cpp        ^test_kwin_surface_1440\b
+src/user32_events.cpp          ^test_kwin_surface_1440 minearly\b
+tests/test_kwin_surface_1440.c ^test_kwin_surface_1440\b
+tests/kwin_surface_wire.awk    ^test_kwin_surface_1440 (state|glassbars)\b
