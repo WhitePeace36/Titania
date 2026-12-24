@@ -1,5 +1,6 @@
 /* loader_api.cpp: the kernel32/ntdll module APIs: LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr* (split from loader.cpp) */
 #include "loader_internal.h"
+#include "util/ascii.h"
 #include "nt_hook_call.h"
 #include "nls.h"
 #include "proclist.h"
@@ -161,7 +162,7 @@ static HMODULE load_wow64_system32_datafile(const char *path, DWORD flags)
     size_t fl = strlen(fn);
     if (fl <= 4 || fl >= 128 || strcasecmp(fn + fl - 4, ".dll") != 0) return NULL;
     char stem[128];
-    for (size_t i = 0; i < fl - 4; i++) stem[i] = (char)tolower((unsigned char)fn[i]);
+    for (size_t i = 0; i < fl - 4; i++) stem[i] = (char)tt_ascii_tolower((unsigned char)fn[i]);
     stem[fl - 4] = '\0';
     if (!builtin_group(stem)) return NULL;
 

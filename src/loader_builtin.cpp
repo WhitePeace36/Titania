@@ -2,6 +2,7 @@
 #include "loader_internal.h"
 #include "util/wow64_mirror.h"
 #include "nls.h"
+#include "util/ascii.h"
 #include "util/fnv1a.h"
 #include "util/str_is.h"
 #include <algorithm>
@@ -741,7 +742,7 @@ char tt_loader::dll_override(const char *lname)
     for (const char *g = env; *g;) {
         const char *ge = strchr(g, ';'); if (!ge) ge = g + strlen(g);
         const char *eq = (const char *)memchr(g, '=', (size_t)(ge - g));
-        char m = eq && eq + 1 < ge ? (char)tolower((unsigned char)eq[1]) : 0;
+        char m = eq && eq + 1 < ge ? (char)tt_ascii_tolower((unsigned char)eq[1]) : 0;
         for (const char *n = g; eq && n < eq;) {
             const char *ne = (const char *)memchr(n, ',', (size_t)(eq - n)); if (!ne) ne = eq;
             size_t l = (size_t)(ne - n);
@@ -766,7 +767,7 @@ void tt_loader::base_name_lower(const char *in, char *out, size_t outsz, bool st
     for (s = in; *s; s++) if (*s == '\\' || *s == '/') p = s + 1;
     size_t i = 0;
     bool ascii = true;
-    for (; *p && i + 1 < outsz; p++) { ascii &= (signed char)*p >= 0; out[i++] = (char)tolower((unsigned char)*p); }
+    for (; *p && i + 1 < outsz; p++) { ascii &= (signed char)*p >= 0; out[i++] = (char)tt_ascii_tolower((unsigned char)*p); }
     if (!ascii) {   /* other letters: Windows' case table (bug: GetModuleHandle took their case for a difference) */
         std::string f = tt_name_fold(out, i);
         if (f.size() < outsz) { i = f.size(); memcpy(out, f.data(), i); }
