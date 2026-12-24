@@ -1,6 +1,7 @@
 /*
  * What the most frequent calls of the heap cost, counted by tests/step_count.py, so no result depends on the load of the PC.
- *   steps   DEAR-1: what a thread that used a few sizes does when it gives its cache
+ *   steps   SPD-1: HeapAlloc and HeapFree of a small block, and the kinds beside it (golden 16963085d: 200 instructions for a pair on
+ *           x64, 209 on i386, with the export's thunk); DEAR-1: what a thread that used a few sizes does when it gives its cache
  *           back, as at its end (golden 11217 and 13732: it went through all 64 classes of the cache in full, twice). Beside it what
  *           the short way must still find: a double free, pointers that are no block, blocks with a forged word in front, zeros,
  *           sizes, the calls while a thread has the heap by HeapLock
@@ -19,6 +20,26 @@ static __attribute__((noinline)) int done(void)
     int n, locked;
     __asm__ volatile("int3; jmp 1f; .ascii \"DONE\"; 1:" : "=a"(n), "=d"(locked) :: "memory");
     return n;
+}
+
+/* instructions for a pair, after some rounds */
+static int pair(HANDLE h, DWORD flags, SIZE_T n)
+{
+    for (int i = 0; i < 100; i++) HeapFree(h, 0, HeapAlloc(h, flags, n));
+    step();
+    for (int i = 0; i < 8; i++) HeapFree(h, 0, HeapAlloc(h, flags, n));
+    return done() / 8;
+}
+static void test_pairs(void)
+{
+    HANDLE h = GetProcessHeap(), p = HeapCreate(0, 0, 0);
+    int n64 = pair(h, 0, 64), n1024 = pair(h, 0, 1024), zero = pair(h, HEAP_ZERO_MEMORY, 64), priv = pair(p, 0, 64);
+    printf("HeapAlloc and HeapFree: %d instructions, 1024 bytes %d, with zeros %d, a private heap %d\n", n64, n1024, zero, priv);
+    CHECK(n64 <= 170, "%d", n64);
+    CHECK(n1024 <= 180, "%d", n1024);
+    CHECK(zero <= 230, "%d", zero);
+    CHECK(priv <= (X64 ? 250 : 268), "%d", priv);
+    HeapDestroy(p);
 }
 
 /* A thread gives a cache back as it does when it ends, but where it can be counted (the end of a thread reads the clock, which does
@@ -140,6 +161,7 @@ int main(int argc, char **argv)
     const char *part = argc > 1 ? argv[1] : "";
     if (!strcmp(part, "steps")) {
         HANDLE p = HeapCreate(0, 0, 0);
+        test_pairs();
         test_cache_goes();
         test_answers(GetProcessHeap());
         for (int i = 0; i < 40; i++) HeapFree(p, 0, HeapAlloc(p, 0, 48));   /* (it has slabs from now on) */
