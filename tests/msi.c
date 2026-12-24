@@ -3578,9 +3578,15 @@ static void test_msi_services(const char *good, const char *driver, const char *
     MsiCloseHandle(db);
     CHECKR(MsiInstallProductA(rbpkg, NULL), 0);
     CHECK(svc_state("TitaniaMsiSvcgood", NULL) == SERVICE_RUNNING);
+    char raw[1024] = "";   /* its command line with a %variable% (SVQ-3) */
     {
         SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS), s = scm ? OpenServiceA(scm, "TitaniaMsiSvcgood", SERVICE_ALL_ACCESS) : NULL;
         SERVICE_DESCRIPTIONA d = { (char *)"set by the test" };
+        BYTE buf[4096]; DWORD need;
+        const char *was = s && QueryServiceConfigA(s, (QUERY_SERVICE_CONFIGA *)buf, sizeof buf, &need) ? ((QUERY_SERVICE_CONFIGA *)buf)->lpBinaryPathName : "", *drive = strstr(was, "C:\\");
+        CHECK(drive);
+        if (drive) snprintf(raw, sizeof raw, "%.*s%%SystemRoot%%\\..%s", (int)(drive - was), was, drive + 2);
+        CHECK(s && ChangeServiceConfigA(s, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, raw, NULL, NULL, NULL, NULL, NULL, NULL));
         CHECK(s && ChangeServiceConfigA(s, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, "changed by the test"));
         CHECK(s && ChangeServiceConfig2A(s, SERVICE_CONFIG_DESCRIPTION, &d));
         if (s) CloseServiceHandle(s);
@@ -3595,6 +3601,11 @@ static void test_msi_services(const char *good, const char *driver, const char *
         CHECK(s && QueryServiceConfigA(s, c, sizeof buf, &need) && !strcmp(c->lpDisplayName, "changed by the test") && c->dwStartType == SERVICE_AUTO_START);
         CHECK(s && QueryServiceConfig2A(s, SERVICE_CONFIG_DESCRIPTION, buf, sizeof buf, &need) &&
               ((SERVICE_DESCRIPTIONA *)buf)->lpDescription && !strcmp(((SERVICE_DESCRIPTIONA *)buf)->lpDescription, "set by the test"));
+        /* the text as it was, not the expanded one that QueryServiceConfig gives */
+        char path_now[1024] = ""; DWORD kind = 0, cb = sizeof path_now;
+        LONG err = RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\TitaniaMsiSvcgood", "ImagePath", RRF_RT_ANY | RRF_NOEXPAND, &kind, path_now, &cb);
+        if (err || kind != REG_EXPAND_SZ || strcmp(path_now, raw)) printf("ImagePath: error %ld, type %lu, %s, not %s\n", err, kind, path_now, raw);
+        CHECK(!err && kind == REG_EXPAND_SZ && !strcmp(path_now, raw));
         if (s) CloseServiceHandle(s);
         if (scm) CloseServiceHandle(scm);
     }

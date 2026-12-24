@@ -152,6 +152,24 @@ print("%s/svc-%x-%x-%016x.lock" % (sys.argv[1], st.st_dev, st.st_ino, h))' "$XDG
             echo "the Schedule service ends $e ms after its start"
             [ $e -ge 3900 ] && [ $e -lt 5000 ] || { echo "FAIL: the Schedule service ends after $e ms, not at its third look without a program (4 s)"; ok=0; }
             $T --kill-prefix "$P" ;;
+        deleted-again)  # (0.3 s: the program has read the file and waits for the lock)
+            python3 -I -c 'import fcntl, os, sys, time
+P, D = sys.argv[1:]
+def seen(n):
+    end = time.time() + 15
+    while not os.path.exists(D + "/" + n + ".log"):
+        if time.time() > end: sys.exit(1)
+        time.sleep(0.01)
+for name, old, new in ("TfsAgain", "deleted=1\n", ""), ("TfsChanged", " svc run ", " svc paused "):
+    seen(name + "-hold")
+    f = open(P + "/services/scm.lock", "a"); fcntl.flock(f, fcntl.LOCK_EX)
+    conf = P + "/services/" + name.lower() + ".conf"; text = open(conf).read(); assert old in text
+    open(D + "/" + name + "-held.log", "w").write("held\n")
+    seen(name + "-go"); time.sleep(0.3)
+    open(conf + ".test", "w").write(text.replace(old, new)); os.replace(conf + ".test", conf)
+    f.close()' "$P" "$D" & H=$!
+            t deleted-again; wait $H || { echo "FAIL: the holder of the lock"; ok=0; } ;;
+        deleted) t deleted; ended; t deleted2 ;;
         *) t $part ;;
         esac
     done

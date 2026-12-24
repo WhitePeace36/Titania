@@ -14,6 +14,9 @@
  *   undo    a change that cannot be completed is taken back, the registry's part too
  *   list    a list of services (of a group) read in pieces, and by net, sc, tasklist and WMI, while services come and go
  *   parent  PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: the child has the token of the process it names, not its session, nor our jobs
+ *   expand  a command line with %variables% runs, expanded with the system's environment, not the caller's
+ *   pending the error of a control for a service that starts or stops
+ *   deleted a service marked for deletion stays until it has stopped and no process has a handle to it
  *   tasks   a task's program: its session, by its principal, and its job; stays: the session lasts as long as such a program runs
  * Windows data: RUN2-ANSWERS.md (10.0.26100.34034): two CreateService calls with one name: exactly one succeeds, the other
  * is 1073; full volume: writes and RegSetValueEx fail with 112. run9 sweep130 q1440.service.*: display names, exit codes
@@ -54,11 +57,14 @@ static void report(DWORD state, DWORD exit)
     SERVICE_STATUS s = { SERVICE_WIN32_OWN_PROCESS, state, state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP : 0, exit, 0, 0, 0 };
     SetServiceStatus(sh, &s);
 }
+static DWORD WINAPI stop_later(void *p) { (void)p; Sleep(200); SetEvent(stop_ev); return 0; }
 static DWORD WINAPI handler(DWORD code, DWORD type, void *data, void *ctx)
 {
     (void)type; (void)data; (void)ctx;
+    if (!wcsncmp(what, L"as", 2)) return NO_ERROR;
     if (code == SERVICE_CONTROL_STOP) { report(SERVICE_STOP_PENDING, 0); SetEvent(stop_ev); }
     if (code == 200) Sleep(5000);
+    if (code == 201) { CloseHandle(CreateThread(NULL, 0, stop_later, NULL, 0, NULL)); }
     return NO_ERROR;
 }
 static int log_lines(const WCHAR *name, ULONGLONG *ticks, int max, char *last)
@@ -199,6 +205,12 @@ static void WINAPI service_main(DWORD argc, WCHAR **argv)
     sprintf(t, "%llu %lu %d %d", GetTickCount64(), argc, argc > 1 ? (int)wcslen(argv[1]) : 0, argc > 1 && wcschr(argv[1], '\n') ? 1 : 0);
     log_line(argv[0], t);
     int run = log_lines(argv[0], NULL, 0, NULL);
+    if (!wcsncmp(what, L"as", 2)) {   /* as<state><accepted controls>: stays there, whatever it is told */
+        SERVICE_STATUS s = { SERVICE_WIN32_OWN_PROCESS, what[2] - L'0', what[3] - L'0', 0, 0, 0, 20000 };
+        SetServiceStatus(sh, &s);
+        Sleep(20000);
+    }
+    if (!wcscmp(what, L"slow")) { report(SERVICE_START_PENDING, 0); starts(L"run", 1); }
     report(SERVICE_RUNNING, 0);
     if (!wcscmp(what, L"crash") || (!wcsncmp(what, L"crash", 5) && run < _wtoi(what + 5))) TerminateProcess(GetCurrentProcess(), 7);   /* crash<n>: the nth start stays up */
     if (!wcscmp(what, L"late") && run < 3) { Sleep(run == 1 ? 0 : 1300); TerminateProcess(GetCurrentProcess(), 7); }
@@ -216,6 +228,7 @@ static void WINAPI service_main(DWORD argc, WCHAR **argv)
     if (!wcscmp(what, L"helperstop")) { report(SERVICE_STOPPED, 0); return; }
     if (wcscmp(what, L"look") || run < 2) WaitForSingleObject(stop_ev, INFINITE);
     if (!wcscmp(what, L"look")) { if (run >= 2) starts(L"looking", 1); Sleep(run < 2 ? 100 : 200); }   /* the second time it stops on its own */
+    if (!wcscmp(what, L"slow")) starts(L"end", 1);
     report(SERVICE_STOPPED, 0);
 }
 
@@ -1364,6 +1377,263 @@ static void part_undo(int step)
     }
 }
 
+/* ---- the command line: ImagePath ---- */
+/* q1440.path.* of Windows 11 26100 (run 24, sweep377, the same on x64 and x86): the registry keeps the text (REG_EXPAND_SZ),
+ * QueryServiceConfig gives the expanded one, and services.exe expands it with its own environment, the system's, of a 64-bit
+ * program. shown: what QueryServiceConfig gives, NULL: "path as given"; err: StartService's */
+static const struct { const WCHAR *exe, *shown; DWORD err; BOOL alone; } paths[] = {
+    { L"\"%SystemRoot%\\temp\\tfsexp.exe\"", L"\"C:\\windows\\temp\\tfsexp.exe\"", 0, 0 },
+    { L"%SystemRoot%\\temp\\tfsexp.exe", L"C:\\windows\\temp\\tfsexp.exe", 0, 0 },
+    { L"\"%ProgramFiles%\\Tfs Exp\\tfsexp.exe\"", L"\"C:\\Program Files\\Tfs Exp\\tfsexp.exe\"", 0, 0 },   /* (of a 32-bit caller too) */
+    { L"%ProgramData%\\Tfs\\tfsexp.exe", L"C:\\ProgramData\\Tfs\\tfsexp.exe", 0, 0 },
+    { L"%tfsdir%\\tfsexp.exe", L"C:\\ProgramData\\Tfs\\tfsexp.exe", 0, 0 },
+    { L"%TfsBin%\\tfsexp.exe", L"C:\\ProgramData\\Tfs\\tfsexp.exe", 0, 0 },   /* a value that names a plain one of the same key */
+    { L"%TfsRaw%\\tfsexp.exe", L"%ProgramData%\\Tfs\\tfsexp.exe", ERROR_FILE_NOT_FOUND, 0 },   /* REG_SZ: the value is the text as it is */
+    /* the caller's environment does not choose the program */
+    { L"%systemroot%\\temp\\tfsexp.exe", L"C:\\windows\\temp\\tfsexp.exe", 0, 0 },
+    { L"%TfsMine%\\tfsexp.exe", NULL, ERROR_FILE_NOT_FOUND, 0 },
+    { L"%TEMP%\\tfsnone.exe", L"C:\\windows\\TEMP\\tfsnone.exe", ERROR_FILE_NOT_FOUND, 0 },
+    { L"\"C:\\windows\\temp\\tfsexp\"", NULL, 0, 0 },
+    { L"\"C:\\Program Files\\Tfs Exp\\tfsexp.exe\"", NULL, 0, 0 },
+    { L"\\??\\C:\\windows\\temp\\tfsexp.exe", NULL, ERROR_INVALID_NAME, 0 },
+    { L"\\SystemRoot\\temp\\tfsexp.exe", NULL, 0, 0 },
+    { L"system32\\..\\temp\\tfsexp.exe", NULL, 0, 0 },
+    { L"tfsexp.exe", NULL, ERROR_FILE_NOT_FOUND, 0 },
+    { L"C:\\tfsnone.exe", NULL, ERROR_FILE_NOT_FOUND, 0 },
+    { L"C:\\ProgramData\\Tfs", NULL, ERROR_ACCESS_DENIED, 1 },   /* a folder, without arguments */
+    { L"\"C:/windows/temp/tfsexp.exe\"", NULL, 0, 0 },
+};
+static void part_expand(void)
+{
+    HKEY k; WCHAR v[] = L"%ProgramData%\\Tfs", root[] = L"C:\\ProgramData", bin[] = L"%TfsRoot%\\Tfs";
+    limit(20000);
+    CreateDirectoryW(L"C:\\windows\\temp", NULL);
+    CHECK(CreateDirectoryW(L"C:\\Program Files\\Tfs Exp", NULL) && CreateDirectoryW(L"C:\\ProgramData\\Tfs", NULL), "directories");
+    CHECK(CopyFileW(self, L"C:\\windows\\temp\\tfsexp.exe", FALSE) && CopyFileW(self, L"C:\\Program Files\\Tfs Exp\\tfsexp.exe", FALSE) &&
+          CopyFileW(self, L"C:\\ProgramData\\Tfs\\tfsexp.exe", FALSE), "copies");
+    CHECK(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", 0, KEY_SET_VALUE, &k) &&
+          !RegSetValueExW(k, L"TfsDir", 0, REG_EXPAND_SZ, (BYTE *)v, sizeof v) && !RegSetValueExW(k, L"TfsRaw", 0, REG_SZ, (BYTE *)v, sizeof v) &&
+          !RegSetValueExW(k, L"TfsBin", 0, REG_EXPAND_SZ, (BYTE *)bin, sizeof bin) && !RegSetValueExW(k, L"TfsRoot", 0, REG_SZ, (BYTE *)root, sizeof root), "variables of the system");
+    SetEnvironmentVariableW(L"TfsMine", L"C:\\windows\\temp");
+    for (unsigned i = 0; i < ARRAYSIZE(paths); i++) {
+        WCHAR name[32], key[64], cmd[3 * MAX_PATH], want[3 * MAX_PATH], txt[3 * MAX_PATH] = L""; static BYTE b[8192]; DWORD n, type = 0, cb = sizeof txt;
+        const WCHAR *exe = paths[i].exe, *shown = paths[i].shown ? paths[i].shown : exe;
+        if (!wcsncmp(exe, L"%systemroot%", 12)) SetEnvironmentVariableW(L"SystemRoot", L"C:\\nowhere");
+        swprintf(name, 32, L"TfsExp%u", i);
+        swprintf(cmd, 3 * MAX_PATH, paths[i].alone ? L"%ls" : L"%ls svc run %ls", exe, dir);
+        swprintf(want, 3 * MAX_PATH, paths[i].alone ? L"%ls" : L"%ls svc run %ls", shown, dir);
+        SC_HANDLE h = CreateServiceW(scm, name, NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, NULL, NULL);
+        CHECK(h, "create %ls", exe);
+        BOOL ok = QueryServiceConfigW(h, (QUERY_SERVICE_CONFIGW *)b, sizeof b, &n);
+        CHECK(ok && !wcscmp(((QUERY_SERVICE_CONFIGW *)b)->lpBinaryPathName, want), "%ls: QueryServiceConfig gives %ls", exe, ok ? ((QUERY_SERVICE_CONFIGW *)b)->lpBinaryPathName : L"nothing");
+        swprintf(key, 64, L"SYSTEM\\CurrentControlSet\\Services\\%ls", name);
+        CHECK(!RegGetValueW(HKEY_LOCAL_MACHINE, key, L"ImagePath", RRF_RT_ANY | RRF_NOEXPAND, &type, txt, &cb) && type == REG_EXPAND_SZ && !wcscmp(txt, cmd), "ImagePath: type %lu, %ls", type, txt);
+        SetLastError(0);
+        ok = StartServiceW(h, 0, NULL); n = ok ? 0 : GetLastError();
+        CHECK(ok == !paths[i].err && n == paths[i].err, "StartService of %ls: error %lu, not %lu", exe, n, paths[i].err);
+        if (ok && reach(h, SERVICE_RUNNING)) stop(h);
+        CloseServiceHandle(h);
+    }
+    FAILS(CreateServiceW(scm, L"TfsExpNone", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"", NULL, NULL, NULL, NULL, NULL), ERROR_INVALID_PARAMETER);
+}
+
+/* ---- which controls a service gets ---- */
+/* q1440.control.* of Windows 11 26100 (run 24, sweep377, the same on x64 and x86): the errors of the calls below for a service in
+ * this state that accepts these controls and reports nothing more, whatever it is told. After a STOP that it got, the next is 1061 */
+static const DWORD ctl_codes[] = { SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_PAUSE, SERVICE_CONTROL_CONTINUE, SERVICE_CONTROL_PARAMCHANGE, 128, 255, 256, 0, 7,
+                                   SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_CONTROL_STOP };
+static const struct { DWORD state, accepts, err[ARRAYSIZE(ctl_codes)], ex_stop, start; } controls[] = {
+    /*          INTERR PAUSE CONT PARAM  128   255  256  0   7   SHUTD STOP  again  Ex   StartService */
+    { 2, 0, {     0, 1061, 1061, 1061, 1061, 1061, 87, 87, 1061, 87, 1052, 1052 }, 1052, 1056 },
+    { 2, 1, {     0, 1061, 1061, 1061, 1061, 1061, 87, 87, 1061, 87,    0, 1061 }, 1061, 1056 },
+    { 3, 0, {  1061, 1061, 1061, 1061, 1061, 1061, 87, 87, 1061, 87, 1061, 1061 }, 1061, 1056 },
+    { 3, 1, {  1061, 1061, 1061, 1061, 1061, 1061, 87, 87, 1061, 87, 1061, 1061 }, 1061, 1056 },
+    { 4, 0, {     0, 1052, 1052, 1052,    0,    0, 87, 87, 1052, 87, 1052, 1052 }, 1052, 1056 },
+    { 4, 1, {     0, 1052, 1052, 1052,    0,    0, 87, 87, 1052, 87,    0, 1061 }, 1061, 1056 },
+    { 4, 3, {     0,    0,    0, 1052,    0,    0, 87, 87, 1052, 87,    0, 1061 }, 1061, 1056 },
+    { 5, 1, {     0, 1052, 1052, 1052,    0,    0, 87, 87, 1052, 87,    0, 1061 }, 1061, 1056 },
+    { 6, 1, {     0, 1052, 1052, 1052,    0,    0, 87, 87, 1052, 87,    0, 1061 }, 1061, 1056 },
+    { 7, 0, {     0, 1052, 1052, 1052,    0,    0, 87, 87, 1052, 87, 1052, 1052 }, 1052, 1056 },
+    { 7, 3, {     0,    0,    0, 1052,    0,    0, 87, 87, 1052, 87,    0, 1061 }, 1061, 1056 },
+    { 1, 0, {  1062, 1062, 1062, 1062, 1062, 1062, 87, 87, 1062, 87, 1062, 1062 }, 1062, 0 },
+};
+static BOOL reach_as(SC_HANDLE h, DWORD state, DWORD accepts)
+{
+    for (int i = 0; i < 1000; i++) { SERVICE_STATUS_PROCESS s = query(h); if (s.dwCurrentState == state && s.dwControlsAccepted == accepts) return TRUE; Sleep(10); }
+    return FALSE;
+}
+static void end(SC_HANDLE h)   /* a service that takes no STOP */
+{
+    HANDLE p = OpenProcess(PROCESS_TERMINATE, FALSE, query(h).dwProcessId);
+    CHECK(p && TerminateProcess(p, 3) && reach(h, SERVICE_STOPPED), "end");
+    CloseHandle(p);
+}
+static void part_controls(void)
+{
+    limit(20000);
+    for (unsigned i = 0; i < ARRAYSIZE(controls); i++) {
+        const DWORD state = controls[i].state, accepts = controls[i].accepts;
+        WCHAR name[32], how[8]; SERVICE_CONTROL_STATUS_REASON_PARAMSW r = { 0 };
+        swprintf(name, 32, L"TfsControl%u", i);
+        swprintf(how, 8, L"as%lu%lu", state == 1 ? 4 : state, accepts);
+        SC_HANDLE h = make(name, how);
+        if (state != 1) CHECK(StartServiceW(h, 0, NULL) && starts(name, 1) && reach_as(h, state, accepts), "start %ls", how);
+        for (unsigned k = 0; k < ARRAYSIZE(ctl_codes); k++) {
+            SERVICE_STATUS s = { 0 };
+            SetLastError(0);
+            const BOOL ok = ControlService(h, ctl_codes[k], &s); const DWORD e = ok ? 0 : GetLastError(), want = controls[i].err[k];
+            CHECK(ok == !want && e == want, "state %lu, accepts %lu: call %u, control %lu: error %lu, not %lu", state, accepts, k, ctl_codes[k], e, want);
+            CHECK(want == 87 ? !s.dwCurrentState && !s.dwControlsAccepted : s.dwCurrentState == state && s.dwControlsAccepted == accepts,
+                  "state %lu, accepts %lu: control %lu gives state %lu, accepts %lu", state, accepts, ctl_codes[k], s.dwCurrentState, s.dwControlsAccepted);
+        }
+        r.dwReason = SERVICE_STOP_REASON_FLAG_PLANNED | SERVICE_STOP_REASON_MAJOR_OPERATINGSYSTEM | 4;
+        FAILS(ControlServiceExW(h, SERVICE_CONTROL_STOP, SERVICE_CONTROL_STATUS_REASON_INFO, &r), controls[i].ex_stop);
+        CHECK(r.ServiceStatus.dwCurrentState == state, "ControlServiceEx: state %lu, not %lu", r.ServiceStatus.dwCurrentState, state);
+        if (controls[i].start) FAILS(StartServiceW(h, 0, NULL), controls[i].start);
+        else CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start again");
+        end(h);
+    }
+}
+/* the same while a real one starts and stops */
+static void part_pending(void)
+{
+    SERVICE_STATUS s = { 0 };
+    limit(20000);
+    SC_HANDLE h = make(L"TfsSlow", L"slow");
+    CHECK(StartServiceW(h, 0, NULL) && starts(L"TfsSlow", 1) && reach(h, SERVICE_START_PENDING), "start");
+    FAILS(ControlService(h, SERVICE_CONTROL_STOP, &s), ERROR_INVALID_SERVICE_CONTROL);   /* START_PENDING.accepts_0: STOP=0/1052(2,0) */
+    CHECK(s.dwCurrentState == SERVICE_START_PENDING, "state %lu", s.dwCurrentState);
+    FAILS(ControlService(h, SERVICE_CONTROL_PAUSE, &s), ERROR_SERVICE_CANNOT_ACCEPT_CTRL);
+    log_line(L"run", "go");
+    CHECK(reach(h, SERVICE_RUNNING), "run");
+    FAILS(ControlService(h, SERVICE_CONTROL_PAUSE, &s), ERROR_INVALID_SERVICE_CONTROL);
+    CHECK(ControlService(h, SERVICE_CONTROL_STOP, &s) && reach(h, SERVICE_STOP_PENDING), "stop");
+    FAILS(ControlService(h, SERVICE_CONTROL_STOP, &s), ERROR_SERVICE_CANNOT_ACCEPT_CTRL);
+    CHECK(s.dwCurrentState == SERVICE_STOP_PENDING, "state %lu", s.dwCurrentState);
+    log_line(L"end", "go");
+    CHECK(reach(h, SERVICE_STOPPED), "end");
+}
+
+/* ---- DeleteService ---- */
+/* its page: "The database entry is not removed until all open handles to the service have been closed by calls to the
+ * CloseServiceHandle function, and the service is not running"; CreateService page: ERROR_SERVICE_MARKED_FOR_DELETE until then */
+static void there(const WCHAR *name)   /* marked, still in the database */
+{
+    WCHAR txt[MAX_PATH * 3]; SC_HANDLE h;
+    FAILS(CreateServiceW(scm, name, NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL), ERROR_SERVICE_MARKED_FOR_DELETE);
+    CHECK(reg_text(name, L"ImagePath", txt, sizeof txt), "%ls: its key is gone", name);
+    h = OpenServiceW(scm, name, SERVICE_ALL_ACCESS);
+    CHECK(h, "open %ls", name);
+    if (!h) return;
+    /* q1440.del.another_handle, .START_PENDING, .while_it_runs of Windows 11 26100 (run 24, sweep377), "by the other handle", in each
+     * state: QueryServiceConfig=1/0 StartService=0/1058 ChangeServiceConfig=0/1072 ChangeServiceConfig2=0/1072 ControlService=1/0
+     * (stopped: 0/1062) QueryServiceObjectSecurity=1/0 EnumDependentServices=1/0 DeleteService=0/1072 */
+    static BYTE b[8192]; DWORD n, late = 0; SERVICE_STATUS s;
+    CHECK(QueryServiceConfigW(h, (QUERY_SERVICE_CONFIGW *)b, sizeof b, &n), "QueryServiceConfig");
+    FAILS(StartServiceW(h, 0, NULL), ERROR_SERVICE_DISABLED);
+    FAILS(ChangeServiceConfigW(h, SERVICE_NO_CHANGE, SERVICE_DISABLED, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, L"q"), ERROR_SERVICE_MARKED_FOR_DELETE);
+    FAILS(ChangeServiceConfig2W(h, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &late), ERROR_SERVICE_MARKED_FOR_DELETE);
+    if (query(h).dwCurrentState == SERVICE_STOPPED) FAILS(ControlService(h, SERVICE_CONTROL_INTERROGATE, &s), ERROR_SERVICE_NOT_ACTIVE);
+    else CHECK(ControlService(h, SERVICE_CONTROL_INTERROGATE, &s), "ControlService");
+    CHECK(QueryServiceObjectSecurity(h, DACL_SECURITY_INFORMATION, b, sizeof b, &n), "QueryServiceObjectSecurity");
+    CHECK(EnumDependentServicesW(h, SERVICE_STATE_ALL, (ENUM_SERVICE_STATUSW *)b, sizeof b, &n, &n), "EnumDependentServices");
+    FAILS(DeleteService(h), ERROR_SERVICE_MARKED_FOR_DELETE);
+    CloseServiceHandle(h);
+}
+static void gone(const WCHAR *name)
+{
+    WCHAR txt[MAX_PATH * 3];
+    FAILS(OpenServiceW(scm, name, SERVICE_QUERY_STATUS), ERROR_SERVICE_DOES_NOT_EXIST);
+    CHECK(!reg_text(name, L"ImagePath", txt, sizeof txt), "%ls: its key is left", name);
+    SC_HANDLE h = make(name, L"run");   /* the name is free */
+    CHECK(h && DeleteService(h) && CloseServiceHandle(h), "delete");
+}
+static void part_deleted(BOOL second)
+{
+    WCHAR txt[MAX_PATH * 3];
+    limit(20000);
+    if (second) {   /* the next session: TfsDelRun ran until the end of the last one, TfsDelLeft's handle was never closed */
+        CHECK(!reg_text(L"TfsDelRun", L"ImagePath", txt, sizeof txt), "the end of the session leaves the key of a deleted service");
+        gone(L"TfsDelRun");
+        gone(L"TfsDelLeft");
+        return;
+    }
+    /* it runs, no handle is left; then a handle is left, and it has stopped */
+    SC_HANDLE h = make(L"TfsDel", L"run");
+    CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start");
+    DWORD pid = query(h).dwProcessId;
+    CHECK(DeleteService(h) && CloseServiceHandle(h), "delete");
+    there(L"TfsDel");
+    CHECK((h = OpenServiceW(scm, L"TfsDel", SERVICE_ALL_ACCESS)) && query(h).dwCurrentState == SERVICE_RUNNING && query(h).dwProcessId == pid, "still the one that runs");
+    if (h) { stop(h); there(L"TfsDel"); CloseServiceHandle(h); }
+    gone(L"TfsDel");
+    h = make(L"TfsDel", L"as20");   /* it starts */
+    CHECK(ChangeServiceConfigW(h, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, L"Tfs display") &&
+          StartServiceW(h, 0, NULL) && DeleteService(h), "delete");
+    there(L"TfsDel");
+    SC_HANDLE same = CreateServiceW(scm, L"TfsSame", L"Tfs display", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL);
+    CHECK(same && DeleteService(same) && CloseServiceHandle(same), "CreateService(same display name)");
+    end(h);
+    there(L"TfsDel");
+    CHECK(CloseServiceHandle(h), "close");
+    gone(L"TfsDel");
+    /* no handle: its own report ends it (code 201), or the end of its process */
+    for (int crash = 0; crash < 2; crash++) {
+        h = make(L"TfsDel", L"run"); SC_HANDLE st = OpenServiceW(scm, L"TfsDel", SERVICE_ALL_ACCESS);
+        CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start");
+        HANDLE p = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, query(h).dwProcessId); SERVICE_STATUS s;
+        CHECK(DeleteService(h) && CloseServiceHandle(h), "delete");
+        if (!crash) CHECK(ControlService(st, 201, &s), "stop later");
+        CloseServiceHandle(st);
+        if (crash) TerminateProcess(p, 3);
+        CHECK(p && !WaitForSingleObject(p, 10000), "its process ends");
+        if (!crash) CHECK(!reg_text(L"TfsDel", L"ImagePath", txt, sizeof txt), "it has stopped, its key is left");
+        gone(L"TfsDel");
+        CloseHandle(p);
+    }
+    /* another program has the handle, and ends without closing it */
+    WCHAR cmd[3 * MAX_PATH]; STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    h = make(L"TfsDelHeld", L"run");
+    swprintf(cmd, 3 * MAX_PATH, L"\"%ls\" deleted-hold %ls", self, dir);
+    CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi) && starts(L"held", 1), "the holder");
+    CHECK(DeleteService(h) && CloseServiceHandle(h), "delete");
+    there(L"TfsDelHeld");
+    TerminateProcess(pi.hProcess, 3); WaitForSingleObject(pi.hProcess, 10000);
+    gone(L"TfsDelHeld");
+    /* for the next session */
+    h = make(L"TfsDelRun", L"run");
+    CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING) && DeleteService(h) && CloseServiceHandle(h), "TfsDelRun");
+    CHECK(DeleteService(make(L"TfsDelLeft", L"run")), "TfsDelLeft");
+}
+/* the script takes the database's lock (scm.lock) at "<name>-hold", replaces the service's file once this program waits for it
+ * ("<name>-go") and lets go: what was read before the wait does not count any more */
+static void held(const WCHAR *name)
+{
+    WCHAR l[64];
+    swprintf(l, 64, L"%ls-hold", name); log_line(l, "");
+    swprintf(l, 64, L"%ls-held", name); CHECK(starts(l, 1), "the lock is held");
+    swprintf(l, 64, L"%ls-go", name); log_line(l, "");
+}
+static void part_deleted_again(void)
+{
+    WCHAR txt[MAX_PATH * 3];
+    limit(20000);
+    /* another program finishes the deletion and creates the service again while CloseServiceHandle waits */
+    SC_HANDLE h = make(L"TfsAgain", L"run");
+    CHECK(DeleteService(h), "delete");
+    held(L"TfsAgain");
+    CHECK(CloseServiceHandle(h), "close");
+    h = OpenServiceW(scm, L"TfsAgain", SERVICE_ALL_ACCESS);
+    CHECK(h, "the new service was deleted with the old one's mark");
+    CHECK(reg_text(L"TfsAgain", L"ImagePath", txt, sizeof txt), "its key");
+    if (h) { CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start"); stop(h); }
+    /* another program changes its command line ("run" to "paused") while StartService waits */
+    h = make(L"TfsChanged", L"run");
+    held(L"TfsChanged");
+    CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_PAUSED), "the old command line runs: state %lu", query(h).dwCurrentState);
+    stop(h);
+}
+
 int main(void)
 {
     int argc;
@@ -1375,7 +1645,8 @@ int main(void)
         SERVICE_TABLE_ENTRYW table[] = { { (WCHAR *)L"", service_main }, { NULL, NULL } };
         what = argv[2];
         wcscpy(dir, argv[3]);
-        return StartServiceCtrlDispatcherW(table) ? 0 : 1;
+        BOOL ran = StartServiceCtrlDispatcherW(table);
+        return ran ? 0 : 1;
     }
     wcscpy(dir, argv[2]);
     if (!wcscmp(argv[1], L"failcmd")) {
@@ -1429,6 +1700,12 @@ int main(void)
     else if (!wcscmp(argv[1], L"parent")) part_parent();
     else if (!wcscmp(argv[1], L"tasks")) part_tasks();
     else if (!wcscmp(argv[1], L"stays")) part_stays();
+    else if (!wcscmp(argv[1], L"expand")) part_expand();
+    else if (!wcscmp(argv[1], L"pending")) part_pending();
+    else if (!wcscmp(argv[1], L"controls")) part_controls();
+    else if (!wcscmp(argv[1], L"deleted") || !wcscmp(argv[1], L"deleted2")) part_deleted(argv[1][7] != 0);
+    else if (!wcscmp(argv[1], L"deleted-again")) part_deleted_again();
+    else if (!wcscmp(argv[1], L"deleted-hold")) { limit(20000); CHECK(OpenServiceW(scm, L"TfsDelHeld", SERVICE_QUERY_STATUS), "hold"); log_line(L"held", "here"); Sleep(INFINITE); }
     else if (!wcsncmp(argv[1], L"undo", 4)) part_undo(argv[1][4] - L'0');
     else if (!wcsncmp(argv[1], L"held-", 5)) part_held(argv[1] + 5);
     else if (!wcscmp(argv[1], L"sched")) { SC_HANDLE h = OpenServiceW(scm, L"Schedule", SERVICE_START); CHECK(h && StartServiceW(h, 0, NULL), "start"); }
