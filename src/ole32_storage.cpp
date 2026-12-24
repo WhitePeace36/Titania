@@ -347,6 +347,8 @@ struct Scope {
     std::unique_ptr<cfb::Overlay> ov;   /* a transacted storage's view */
     cfb::Tree *at_tree = nullptr;       /* the storage's element in its parent's view */
     uint32_t at_node = 0;
+    /* the scopes above that only this one keeps go one after the other: each in the destructor of the one below overflowed the stack */
+    ~Scope() { while (up && up.use_count() == 1) up = std::shared_ptr<Scope>(std::move(up->up)); }
     bool ok() const { for (const Scope *s = this; s; s = s->up.get()) if (!s->alive) return false; return true; }
 };
 
