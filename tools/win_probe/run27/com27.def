@@ -1,0 +1,5 @@
+LIBRARY com27.dll
+EXPORTS
+DllGetClassObject PRIVATE
+DllCanUnloadNow PRIVATE
+com27_asked

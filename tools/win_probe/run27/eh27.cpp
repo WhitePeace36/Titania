@@ -52,9 +52,14 @@ NI static void in_val() { try { throw H(); } catch (H h) { volatile int n = 0; S
 NI static void left_raise() { try { thr(1); } catch (O &) { L b('b'); try { L c('c'); thr(2); } catch (O &) { L d('d'); raise(); } } }
 NI static void left_jump() { try { thr(1); } catch (O &) { L b('b'); try { L c('c'); thr(2); } catch (O &) { L d('d'); jump(); } } }
 NI static void out_ref() { try { throw H(); } catch (H &) { L d('d'); jump(); } }
+struct DRaise { ~DRaise() noexcept(false) { say("!"); RaiseException(0xE0001440, 0, 0, 0); } };
+NI static void unwound() { L a('a'); { L b('b'); DRaise r; L c('c'); thr(1); } }
+NI static void scope_left() { L a('a'); { L b('b'); DRaise r; L c('c'); } }
+NI static void o_unwound() { L z('z'); unwound(); }
+NI static void o_scope_left() { L z('z'); scope_left(); }
 NI static void nothing() {}
 typedef void (*F)();
-static F const fn[] = { c_raise, c_fault, c_throw, d_throw, in_ref, in_val, left_raise, left_jump, out_ref, nothing };
+static F const fn[] = { c_raise, c_fault, c_throw, d_throw, in_ref, in_val, left_raise, left_jump, out_ref, nothing, o_unwound, o_scope_left };
 NI static void with_except(F f) { __try { f(); say(" returned"); } __except (1) { say(" taken"); } }
 NI static void with_catch_all(F f) { try { f(); say(" returned"); } catch (...) { say(" caught(...)"); } }
 NI static void with_catch_int(F f) { try { f(); say(" returned"); } catch (int i) { say(" caught(int %d)", i); } }
@@ -73,7 +78,7 @@ static int prog()
 #endif
         if (st) st(term); else say(" NO set_terminate");
     }
-    if (f < 0 || f > 9) return 1;
+    if (f < 0 || f > 11) return 1;
     switch (how) { case 0: fn[f](); say(" returned"); break; case 1: with_except(fn[f]); break; case 2: with_catch_all(fn[f]); break; case 3: with_catch_int(fn[f]); break; case 4: with_setjmp(fn[f]); break; }
     say(" end live=%d", live);
     return 77;
