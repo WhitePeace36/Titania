@@ -2803,6 +2803,7 @@ static bool spawn_has_jobs(const std::vector<HANDLE> &job_list);
 static void spawn_joined(tt_object *o);
 
 namespace { bool job_probe_sd_read(const void *sd, NTSTATUS *status); }
+extern "C" DWORD tt_manifest_start_error(const char *exe);   /* src/actctx.cpp */
 static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pattr, void *tattr, BOOL inherit, DWORD flags,
                                      void *env, const WCHAR *dir, STARTUPINFOW_ *si, PROCESS_INFORMATION_ *pi)
 {
@@ -2880,6 +2881,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     }
     if (DWORD e = program_error(opt.exe, &opt.subsys)) { tt_set_last_error(e); return FALSE; }
     if (tt_spawn_token_is_impersonation()) { tt_set_last_error(1349 /* ERROR_BAD_TOKEN_TYPE */); return FALSE; }
+    if (DWORD me = opt.batch ? 0 : tt_manifest_start_error(opt.exe.c_str())) { tt_set_last_error(me); return FALSE; }
     opt.envb = env ? env_block_from(env, (flags & 0x400 /* CREATE_UNICODE_ENVIRONMENT */) != 0) : env_block_of_parent();
     opt.inherit = inherit != 0;
     std::vector<HANDLE> job_list;
