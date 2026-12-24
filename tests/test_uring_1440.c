@@ -4,6 +4,8 @@
  *       order F  two reads of such a pipe, and of the FIFO F, are pending: the first gets the first data; three of them, when the
  *                oldest is cancelled, its thread ends, a message is longer than a read, the other end or the pipe is closed;
  *                ReadFileEx waits and gets a part of a message (OVR-1)
+ *       turn     a read or write that is issued while older ones wait has its turn after them, also when the data or the room for
+ *                the oldest is there already (URING-2, URR-4); TITANIA_TEST_IO_PAUSE places 0 and 13 make that moment last
  *       rights   ReadFileEx, WriteFileEx, ReadFileScatter on a handle without the right (ASY-2); Internal after a refused call
  *                (ASY-10, OVL-1); what the file system refuses to read, a folder or a locked range, is pending and ends with an
  *                error (URR-1, URR-2); a full disk and NtWriteFile (OVL-6); mailslots and
@@ -241,6 +243,229 @@ static void test_fifo(const char *fifo)
     CHECK(GetOverlappedResult(r, &ov[0], &n, TRUE) && n == 2 && !memcmp(b[0], "12", 2), "FIFO: the first read after that: %lu bytes", n);
     for (int i = 0; i < 2; i++) CloseHandle(ov[i].hEvent);
     CloseHandle(r); CloseHandle(w);
+}
+
+/* ---- turn ---- */
+static HANDLE turn_child;
+static void turn_pipe(DWORD type, HANDLE *p, HANDLE *c)
+{
+    static int serial;
+    char name[80];
+    HANDLE there;
+    snprintf(name, sizeof name, "\\\\.\\pipe\\tt_uring_turn_%lu_%d", GetCurrentProcessId(), serial++);
+    *p = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, type, 1, 4096, 4096, 0, NULL);
+    *c = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    CHECK(*p != INVALID_HANDLE_VALUE && *c != INVALID_HANDLE_VALUE, "a pipe");
+    CHECK(DuplicateHandle(GetCurrentProcess(), *p, turn_child, &there, 0, FALSE, DUPLICATE_SAME_ACCESS), "DuplicateHandle");
+}
+typedef struct { HANDLE h, t; const char *b; DWORD n; } Sender;
+static DWORD WINAPI sends(void *arg)   /* (the call may wait for the reader's completion, which the hook delays) */
+{
+    Sender *s = arg;
+    DWORD n = 0;
+    OVERLAPPED ov = { .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
+    CHECK((WriteFile(s->h, s->b, s->n, NULL, &ov) || GetLastError() == ERROR_IO_PENDING) && GetOverlappedResult(s->h, &ov, &n, TRUE) && n == s->n, "WriteFile: %lu bytes", n);
+    CloseHandle(ov.hEvent);
+    return 0;
+}
+static void send_beside(Sender *s, HANDLE h, const char *b) { *s = (Sender){ h, NULL, b, (DWORD)strlen(b) }; s->t = CreateThread(NULL, 0, sends, s, 0, NULL); }
+static void sent(Sender *s) { CHECK(!WaitForSingleObject(s->t, 5000), "the writing thread"); CloseHandle(s->t); }
+/* the oldest read has its data, `left` bytes are still there: it has not completed yet (the hook) */
+static void oldest_served(const char *what, HANDLE p, DWORD left, const OVERLAPPED *oldest)
+{
+    DWORD avail = 0;
+    for (ULONGLONG end = GetTickCount64() + 5000; GetTickCount64() < end; ) if (!PeekNamedPipe(p, NULL, 0, NULL, &avail, NULL) || avail == left) break;
+    CHECK(avail == left && status_of(oldest) == STATUS_PENDING, "%s: %lu bytes are left, status %lx", what, avail, (DWORD)status_of(oldest));
+}
+static void turn_reads(int msg)
+{
+    const char *const what = msg ? "parts of a message" : "bytes", *const data = msg ? "aaaabbbbcccc" : "123";
+    const DWORD k = msg ? 4 : 1;
+    char b[3][8] = { { 0 } };
+    OVERLAPPED ov[3] = { { 0 } };
+    DWORD n;
+    HANDLE p, c;
+    Sender s;
+    turn_pipe(msg ? PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE : 0, &p, &c);
+    for (int i = 0; i < 3; i++) {
+        ov[i].hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (i == 2) { send_beside(&s, c, data); oldest_served(what, p, 2 * k, &ov[0]); }
+        CHECK(!ReadFile(p, b[i], k, NULL, &ov[i]) && GetLastError() == ERROR_IO_PENDING, "%s: read %d does not wait for the older ones", what, i);
+    }
+    for (int i = 0; i < 3; i++) {
+        n = 0;
+        BOOL ok = !WaitForSingleObject(ov[i].hEvent, 5000) && GetOverlappedResult(p, &ov[i], &n, FALSE);
+        CHECK(ok == (!msg || i == 2) && n == k && !memcmp(b[i], data + i * k, k), "%s: read %d: %d, %lu bytes, %.4s", what, i, ok, n, b[i]);
+        CloseHandle(ov[i].hEvent);
+    }
+    sent(&s);
+    CloseHandle(p); CloseHandle(c);
+}
+/* the only read has its data but has not completed: the next one, for which data is there too, is not seen before it */
+static void turn_packets(void)
+{
+    char b[2] = { 0 };
+    OVERLAPPED ov[2] = { { 0 } }, *got;
+    DWORD n;
+    ULONG_PTR key;
+    HANDLE p, c;
+    Sender s;
+    turn_pipe(0, &p, &c);
+    HANDLE port = CreateIoCompletionPort(p, NULL, 7, 1);
+    CHECK(!ReadFile(p, &b[0], 1, NULL, &ov[0]) && GetLastError() == ERROR_IO_PENDING, "ReadFile");
+    send_beside(&s, c, "12");
+    oldest_served("packets", p, 1, &ov[0]);
+    CHECK(ReadFile(p, &b[1], 1, NULL, &ov[1]) || GetLastError() == ERROR_IO_PENDING, "the second ReadFile");
+    for (int i = 0; i < 2; i++) {
+        got = NULL;
+        CHECK(GetQueuedCompletionStatus(port, &n, &key, &got, 5000) && got == &ov[i] && n == 1 && b[i] == '1' + i, "packet %d: of read %d", i, got == &ov[1]);
+    }
+    sent(&s);
+    CloseHandle(p); CloseHandle(c); CloseHandle(port);
+}
+/* the older read ends while the new one is on its way to the list; then comes a write that nothing in the pipe tells of */
+static char big[8192], got_big[sizeof big];
+typedef struct { HANDLE p; OVERLAPPED ov; } Late;
+static DWORD WINAPI late_read(void *arg)
+{
+    Late *l = arg;
+    CHECK(ReadFile(l->p, got_big, sizeof big, NULL, &l->ov) || GetLastError() == ERROR_IO_PENDING, "ReadFile");
+    WaitForSingleObject(l->ov.hEvent, 4000);   /* (the read would end with its thread) */
+    return 0;
+}
+static void turn_late(void)
+{
+    char b = 0;
+    OVERLAPPED ov = { 0 }, wo = { 0 };
+    DWORD n = 0;
+    HANDLE c;
+    Late l = { 0 };
+    Sender s;
+    turn_pipe(0, &l.p, &c);
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL); wo.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL); l.ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(!ReadFile(l.p, &b, 1, NULL, &ov) && GetLastError() == ERROR_IO_PENDING, "ReadFile");
+    HANDLE t = CreateThread(NULL, 0, late_read, &l, 0, NULL);
+    Sleep(30);
+    send_beside(&s, c, "1");
+    CHECK(!WaitForSingleObject(ov.hEvent, 5000) && b == '1', "the older read: %d", b);
+    sent(&s);
+    memset(big, 'B', sizeof big);
+    CHECK(WriteFile(c, big, sizeof big, NULL, &wo) || GetLastError() == ERROR_IO_PENDING, "a write larger than the buffer");
+    CHECK(!WaitForSingleObject(l.ov.hEvent, 3000) && GetOverlappedResult(l.p, &l.ov, &n, FALSE) && n && got_big[0] == 'B', "the late read is woken: %lu bytes, status %lx", n, (DWORD)status_of(&l.ov));
+    CHECK(!WaitForSingleObject(t, 5000), "the reading thread");
+    CloseHandle(t); CloseHandle(l.p); CloseHandle(c); CloseHandle(ov.hEvent); CloseHandle(wo.hEvent); CloseHandle(l.ov.hEvent);
+}
+/* what is there, without a read that waits */
+static DWORD take(HANDLE c, char *to, DWORD want)
+{
+    DWORD at = 0, avail, n;
+    OVERLAPPED ov = { .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
+    for (ULONGLONG end = GetTickCount64() + 5000; at < want && GetTickCount64() < end; ) {
+        if (!PeekNamedPipe(c, NULL, 0, NULL, &avail, NULL)) break;
+        if (!avail) continue;
+        n = 0;
+        if (!ReadFile(c, to + at, avail < want - at ? avail : want - at, NULL, &ov) && GetLastError() != ERROR_IO_PENDING) break;
+        if (!GetOverlappedResult(c, &ov, &n, TRUE)) break;
+        at += n;
+    }
+    CloseHandle(ov.hEvent);
+    return at;
+}
+static void turn_writes(DWORD third)
+{
+    enum { CHUNK = 4096, MOST = 500 };
+    static char all[CHUNK * (MOST + 1)], x[100];
+    OVERLAPPED ov[3] = { { 0 } };
+    DWORD n = 0, k = 0;
+    HANDLE p, c;
+    turn_pipe(0, &p, &c);
+    memset(all, 'A', CHUNK); memset(x, 'X', sizeof x); memset(big, 'Y', sizeof big);
+    for (int i = 0; i < 3; i++) ov[i].hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    while (k < MOST && WriteFile(p, all, CHUNK, NULL, &ov[0])) k++;
+    CHECK(k < MOST && GetLastError() == ERROR_IO_PENDING, "no write waits after %lu", k);
+    CHECK(!WriteFile(p, x, sizeof x, NULL, &ov[1]) && GetLastError() == ERROR_IO_PENDING, "the second write waits");
+    k = (k + 1) * CHUNK;
+    CHECK(take(c, all, k) == k && status_of(&ov[0]) == STATUS_PENDING, "the oldest write is read, status %lx", (DWORD)status_of(&ov[0]));
+    CHECK(!WriteFile(p, big, third, NULL, &ov[2]) && GetLastError() == ERROR_IO_PENDING, "a write of %lu bytes does not wait for the older ones", third);
+    CHECK(take(c, all, sizeof x) == sizeof x && all[0] == 'X' && all[sizeof x - 1] == 'X', "behind the oldest write comes %c, not the second one", all[0]);
+    CHECK(take(c, all, third) == third && all[0] == 'Y' && all[third - 1] == 'Y', "then the third, %lu bytes", third);
+    for (int i = 0; i < 3; i++) {
+        CHECK(!WaitForSingleObject(ov[i].hEvent, 5000) && GetOverlappedResult(p, &ov[i], &n, FALSE) && n == (i == 2 ? third : i ? sizeof x : CHUNK), "write %d: %lu bytes, status %lx", i, n, (DWORD)status_of(&ov[i]));
+        CloseHandle(ov[i].hEvent);
+    }
+    CloseHandle(p); CloseHandle(c);
+}
+/* two connects wait, the client completes one: the one that is left is no older read (ASV-1) */
+static void turn_connects(int before)
+{
+    char name[80], b = 0;
+    OVERLAPPED co[2] = { { 0 } }, ov = { .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
+    HANDLE ev[2], there;
+    DWORD n = 0;
+    snprintf(name, sizeof name, "\\\\.\\pipe\\tt_uring_connects_%lu_%d", GetCurrentProcessId(), before);
+    HANDLE p = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 4096, 4096, 0, NULL);
+    for (int i = 0; i < 2; i++) {
+        ev[i] = co[i].hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        CHECK(!ConnectNamedPipe(p, &co[i]) && GetLastError() == ERROR_IO_PENDING, "ConnectNamedPipe %d", i);
+    }
+    HANDLE c = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD left = !WaitForMultipleObjects(2, ev, FALSE, 5000);
+    CHECK(c != INVALID_HANDLE_VALUE && status_of(&co[left]) == STATUS_PENDING, "a client: connect %lu has status %lx", left, (DWORD)status_of(&co[left]));
+    CHECK(DuplicateHandle(GetCurrentProcess(), p, turn_child, &there, 0, FALSE, DUPLICATE_SAME_ACCESS), "DuplicateHandle");
+    if (before) CHECK(WriteFile(c, "1", 1, &n, NULL), "WriteFile");
+    BOOL ok = ReadFile(p, &b, 1, NULL, &ov);
+    CHECK(ok == before && (ok || GetLastError() == ERROR_IO_PENDING), "a connect waits, data %s: ReadFile %d, error %lu", before ? "is there" : "comes", ok, GetLastError());
+    if (!before) CHECK(WriteFile(c, "1", 1, &n, NULL), "WriteFile");
+    n = 0;
+    CHECK(!WaitForSingleObject(ov.hEvent, 2000) && GetOverlappedResult(p, &ov, &n, FALSE) && n == 1 && b == '1', "a connect waits, data %s: %lu bytes, status %lx", before ? "is there" : "comes", n, (DWORD)status_of(&ov));
+    CHECK(CancelIoEx(p, &co[left]) && !GetOverlappedResult(p, &co[left], &n, TRUE) && GetLastError() == ERROR_OPERATION_ABORTED, "CancelIoEx of the connect that is left");
+    CloseHandle(p); CloseHandle(c); CloseHandle(ev[0]); CloseHandle(ev[1]); CloseHandle(ov.hEvent);
+}
+/* the older reads end after a read of 0 bytes has found them (hook place 14): the rest of the message is there for it (ASV-2) */
+static void turn_rest(void)
+{
+    char b[3][4];
+    OVERLAPPED ov[3] = { { 0 } };
+    DWORD n = 0;
+    HANDLE p, c;
+    Sender s;
+    turn_pipe(PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, &p, &c);
+    for (int i = 0; i < 3; i++) ov[i].hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    for (int i = 0; i < 2; i++) CHECK(!ReadFile(p, b[i], 4, NULL, &ov[i]) && GetLastError() == ERROR_IO_PENDING, "read %d", i);
+    send_beside(&s, c, "aaaabbbbcccc");
+    oldest_served("a rest", p, 8, &ov[0]);
+    CHECK(!ReadFile(p, b[2], 0, NULL, &ov[2]), "a read of 0 bytes gets a whole message");
+    CHECK(!WaitForSingleObject(ov[2].hEvent, 2000) && status_of(&ov[2]) == (DWORD)STATUS_BUFFER_OVERFLOW, "a read of 0 bytes with a rest there: status %lx", (DWORD)status_of(&ov[2]));
+    CHECK(!WaitForSingleObject(ov[1].hEvent, 5000) && !memcmp(b[1], "bbbb", 4), "the second read: %.4s", b[1]);
+    CHECK(PeekNamedPipe(p, NULL, 0, NULL, &n, NULL) && n == 4, "%lu bytes are left", n);
+    sent(&s);
+    CloseHandle(p); CloseHandle(c);
+    for (int i = 0; i < 3; i++) CloseHandle(ov[i].hEvent);
+}
+static void test_turn(int rest)
+{
+    char exe[MAX_PATH], cmd[MAX_PATH + 40];
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    HANDLE go = CreateEventW(&sa, TRUE, FALSE, NULL);
+    GetModuleFileNameA(NULL, exe, sizeof exe);
+    snprintf(cmd, sizeof cmd, "\"%s\" child %llu", exe, (unsigned long long)(uintptr_t)go);
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi), "CreateProcess");
+    turn_child = pi.hProcess;
+    if (rest) {
+        turn_rest();
+        turn_connects(1); turn_connects(0);
+        turn_writes(sizeof big);
+    } else {
+        turn_reads(0); turn_reads(1);
+        turn_packets();
+        turn_late();
+        turn_writes(100);
+    }
+    SetEvent(go);
+    CHECK(!WaitForSingleObject(pi.hProcess, 10000), "the child");
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(go);
 }
 
 /* ---- rights ---- */
@@ -665,6 +890,8 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "share")) test_share(0, TWO);
         else if (!strcmp(argv[i], "order") && i + 1 < argc) { test_share(TWO, HOWS); test_fifo(argv[++i]); test_routine_waits(); }
+        else if (!strcmp(argv[i], "turn")) test_turn(0);
+        else if (!strcmp(argv[i], "rest")) test_turn(1);
         else if (!strcmp(argv[i], "rights")) test_rights();
         else if (!strcmp(argv[i], "errors")) test_errors();
         else if (!strcmp(argv[i], "half") && i + 1 < argc) test_half(argv[++i]);

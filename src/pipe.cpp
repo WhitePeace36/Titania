@@ -27,12 +27,15 @@
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/fd_pass.h"
+#include "util/keep_errno.h"
 #include "util/sd_tail.h"
 #include "util/poll_eintr.h"
 #include "util/run_dir.h"
 #include "util/rwlock.h"
 #include "util/sleep_flag.h"
+#include "util/apc_hold.h"
 #include "nt_io.h"
+#include "async_behind.h"
 #include "proclist.h"
 #include <errno.h>
 #include <new>
@@ -598,14 +601,11 @@ DWORD status_error(NTSTATUS st)
 static void pipe_complete_apc(OVERLAPPED_ *ov, NTSTATUS st, DWORD bytes, pipe_apc_fn apc, tt_thread *th, bool write)
 {
     if (!ov) return;
+    DWORD err = st && st != ST_BUFFER_OVERFLOW /* part of a message: 0, as iocp.cpp */ ? (write && st == ST_PIPE_CLOSING ? ERROR_NO_DATA_ : status_error(st)) : 0u;
+    struct tt_apc *a = apc ? tt_apc_hold(th, pipe_ex_apc_thunk, pipe_ex_apc{ apc, err, bytes, ov }) : nullptr;
     tt_ov_store(ov, (DWORD)st, bytes);
     tt_ov_wake_if_needed(ov);
-    if (!apc || !th || __atomic_load_n(&th->finished, __ATOMIC_ACQUIRE)) return;
-    pipe_ex_apc *a = (pipe_ex_apc *)malloc(sizeof *a);
-    if (!a) return;
-    DWORD err = st && st != ST_BUFFER_OVERFLOW /* part of a message: 0, as iocp.cpp */ ? (write && st == ST_PIPE_CLOSING ? ERROR_NO_DATA_ : status_error(st)) : 0u;
-    *a = { apc, err, bytes, ov };
-    tt_queue_apc(th, pipe_ex_apc_thunk, (ULONG_PTR)a, tt_apc_drop_free);
+    tt_apc_let_go(th, a);
 }
 }
 
@@ -3025,6 +3025,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
 /* a write that nobody waits in and that has to pend here: a sidecar, or a long message that does not fit. As xpw_try_start_write */
 static int xpw_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD n, OVERLAPPED_ *ov, pipe_apc_fn apc)
 {
+    if (tt_async_behind(o, true)) return 0;   /* tt_async_io lists it behind the older write; what starts here would overtake that */
     const int r = apc ? 0 : xpw_try_start_write(o, p, buf, n, ov);
     if (r || !p->message || n <= PIPE_MSG_CHUNK || !ov || !o->u.file.overlapped || p->nowait || !slot_of(p) || long_fits(p, n)) return r;
     return xpw_defer_write_impl(o, p, buf, n, ov, nullptr, apc);
@@ -3751,7 +3752,8 @@ ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest)
 {
     int type = 0; socklen_t len = sizeof type;
     if (rest) *rest = false;
-    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_SEQPACKET) {
+    { tt::KeepErrno keep; if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len)) type = 0; }   /* (bug: an input that is no socket left its error in the program's errno) */
+    if (type != SOCK_SEQPACKET) {
         ssize_t r;
         do r = read(fd, buf, n); while (r < 0 && errno == EINTR);
         return r;
@@ -4747,7 +4749,7 @@ BOOL tt_pipe_io_ex(HANDLE h, tt_object *o, void *buf, DWORD n, void *ovp, void (
     if (o->u.file.overlapped && !p->nowait) {
         bool leftover = false;
         if (!write) { tt::ScopedLock l(p->rl); leftover = p->left_size() != 0 && (n == 0 || n <= p->left_size()); }
-        if (!leftover) {
+        if (!leftover || tt_async_behind(o, false)) {   /* (the rest of a message is for the oldest read) */
             int u = tt_async_io(h, o, ov, buf, n, write, nullptr, cb);
             if (u == 0) return FALSE;
             tt_set_last_error(saved_last);
@@ -4785,7 +4787,8 @@ static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD
     if (ov && o->u.file.overlapped && !p->nowait) {
         bool leftover = false;
         if (!write) { tt::ScopedLock l(p->rl); leftover = p->left_size() != 0 && (n == 0 || n <= p->left_size()); }
-        if (!leftover) {
+        if (!leftover || tt_async_behind(o, false)) {   /* (the rest of a message is for the oldest read) */
+            if (leftover) tt_test_io_pause(14);
             if (!write && buf && n) tt_vm_cow_materialize(buf, n);
             bool track_rioc = (p->remote_iocp_fd >= 0 && !((uintptr_t)ov->hEvent & 1u));
             if (track_rioc) pipe_rioc_send(p->remote_iocp_fd, 1u, (uint64_t)(uintptr_t)ov, 0, 0);

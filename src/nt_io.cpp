@@ -1,6 +1,7 @@
 /* NT asynchronous I/O requests, see nt_io.h. Completions come on native threads too: nothing here touches a TEB. */
 #include "nt_io.h"
 #include "iocp_post.h"
+#include "util/apc_hold.h"
 
 extern void tt_iocp_post_deferred(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, void *deferred_iosb);
 extern void tt_ov_wake_if_needed(void *ovp);
@@ -153,6 +154,7 @@ void tt_nt_req_complete(tt_object *o, tt_nt_req *r, DWORD status, ULONG_PTR byte
     tt_object *port = o && !r->apc && r->ctx && !(sync_success && (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1)) ? o->port : nullptr;
     ULONG_PTR key = port ? o->port_key : 0;
     char *io = (char *)r->iosb;
+    struct tt_apc *a = r->apc ? tt_apc_hold(r->thread, nt_apc_thunk, nt_apc{ (void (WINAPI *)(void *, void *, ULONG))r->apc, r->ctx, r->iosb }) : nullptr;
     tt_iocp_announce(port);
     if (tt_poke((ULONG_PTR *)(io + sizeof(void *)), bytes)) tt_poke<true>((DWORD *)io, status);
     tt_ov_wake_if_needed(r->iosb);
@@ -163,7 +165,7 @@ void tt_nt_req_complete(tt_object *o, tt_nt_req *r, DWORD status, ULONG_PTR byte
     tt_ov_wake_if_needed(&r->ov);
     if (!r->ev && o && o->type == TT_OBJ_FILE && o->u.file.pipe) tt_pipe_transfer_done(o);
     if (r->ev) tt_event_set(r->ev);
-    if (r->apc) tt_nt_queue_apc(r->thread, r->apc, r->ctx, r->iosb);
+    if (r->apc) tt_apc_let_go(r->thread, a);
     else if (port) {
         if (__builtin_expect(tt_debug >= 1, 0)) trace_nt_io_done(r->iosb, r->ctx, status, bytes, r->ev, port);
         tt_iocp_post_announced(port, key, r->ctx, status, bytes);

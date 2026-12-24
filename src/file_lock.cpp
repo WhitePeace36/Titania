@@ -6,6 +6,7 @@
 #include "nt_hook_call.h"
 #include "frame_trace.h"
 #include "util/known_wait.h"
+#include "util/apc_hold.h"
 #include <sys/resource.h>
 #include <sys/vfs.h>
 #include <limits>
@@ -838,16 +839,15 @@ static void nt_lock_complete(tt_object *o, const lk_nt &nt, NTSTATUS st, tt_thre
 {
     tt_object *port = !nt.apc && nt.ctx && o->port && !(sync && (o->port_flags & 1)) ? o->port : nullptr;
     ULONG_PTR key = port ? o->port_key : 0;
+    struct tt_apc *a = nt.apc ? tt_apc_hold(issuer, nt_apc_thunk, nt_apc{ (void (WINAPI *)(void *, IO_STATUS_BLOCK_ *, ULONG))nt.apc, nt.ctx, nt.io }) : nullptr;
     tt_iocp_announce(port);
     if (tt_poke(&nt.io->Information, (ULONG_PTR)0)) {
         tt_poke<true>((DWORD *)&nt.io->Status, (DWORD)st);
         tt_ov_wake_if_needed(nt.io);
     }
     if (nt.ev) tt_event_set(nt.ev);
-    if (nt.apc) {
-        nt_apc *a = issuer ? (nt_apc *)malloc(sizeof *a) : nullptr;
-        if (a) { *a = { (void (WINAPI *)(void *, IO_STATUS_BLOCK_ *, ULONG))nt.apc, nt.ctx, nt.io }; tt_queue_apc(issuer, nt_apc_thunk, (ULONG_PTR)a, tt_apc_drop_free); }
-    } else if (port) tt_iocp_post_announced(port, key, nt.ctx, (DWORD)st, 0);
+    if (nt.apc) tt_apc_let_go(issuer, a);
+    else if (port) tt_iocp_post_announced(port, key, nt.ctx, (DWORD)st, 0);
 }
 static void *lock_waiter(void *arg)
 {

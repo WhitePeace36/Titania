@@ -28,6 +28,7 @@
  */
 #include "titania.h"
 #include "nt_io.h"
+#include "async_behind.h"
 #include <errno.h>
 #include <linux/futex.h>
 #include <linux/io_uring.h>
@@ -101,6 +102,7 @@ struct alignas(64) ring {
     void *fin_ov = nullptr;
     uint64_t fin_issuer = 0;
     bool fin_file = false;     /* a transfer of a file, not a readiness request */
+    short fin_events = 0;      /* a readiness request's, atomic: until its completion can be seen */
 };
 enum { RINGS = 4 };
 ring rings[RINGS];         /* the first is set up before any other; without it there is no io_uring */
@@ -118,6 +120,9 @@ uint64_t next_op_id;
 op *by_obj[256];   /* the same requests in lists by their object's address, newest first: a cancel visits those of its file
                       (bug: each CancelIoEx went through all requests of the process) */
 op **obj_list(const tt_object *o) { uintptr_t p = (uintptr_t)o; return &by_obj[(p >> 5 ^ p >> 13) & 255]; }
+uint32_t polls[256][2];   /* atomic: the readiness requests of the objects of each list, to read and to write, that have not ended: a
+                           * write beside a pending read does not take pending_lock (tt_uring_queued) */
+uint32_t *polls_of(const op *x) { return &polls[obj_list(x->o) - by_obj][x->events == POLLOUT]; }
 
 void add_pending_locked(op *x)
 {
@@ -151,6 +156,7 @@ template <typename F> bool any_pending_locked(const tt_object *o, F f)
 void uring_inflight_begin(op *x)
 {
     x->inflight_tracked = true;
+    if (x->ready) __atomic_add_fetch(polls_of(x), 1u, __ATOMIC_RELAXED);
     __atomic_add_fetch(&x->o->async_io_inflight, 1u, __ATOMIC_SEQ_CST);
     if (x->issuer_th) {
         tt_thread_ref(x->issuer_th);
@@ -161,6 +167,7 @@ void uring_inflight_end(op *x)
 {
     if (!x->inflight_tracked) return;
     x->inflight_tracked = false;
+    if (x->ready) __atomic_sub_fetch(polls_of(x), 1u, __ATOMIC_RELEASE);
     __atomic_sub_fetch(&x->o->async_io_inflight, 1u, __ATOMIC_RELEASE);
     if (x->issuer_th) {
         tt_thread *th = x->issuer_th;
@@ -393,6 +400,7 @@ void *tt_uring_reaper(void *arg)
                 if (it != pending.end()) {
                     x = it->second;
                     R.fin_ov = x->ov; R.fin_issuer = x->issuer; R.fin_file = !x->ready;
+                    __atomic_store_n(&R.fin_events, x->events, __ATOMIC_RELAXED);
                     __atomic_store_n(&R.fin_o, x->o, __ATOMIC_RELEASE);
                     if (!x->ready) {
                         cow_retry = !x->write && c.res == -EFAULT && !x->cow_retried && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE);
@@ -446,6 +454,7 @@ void *tt_uring_reaper(void *arg)
                 }
                 tt_test_io_pause(0);
                 finish(x, status, bytes);
+                __atomic_store_n(&R.fin_events, (short)0, __ATOMIC_RELEASE);
                 if (x->done) x->done(x->ctx);
                 if (cancelled) tt_cancel_finishing(false);   /* (iocp.cpp's cancel_wait) */
                 uring_inflight_end(x);
@@ -456,6 +465,7 @@ void *tt_uring_reaper(void *arg)
                     c.res = 0;
                     tt::ScopedLock l(pending_lock);
                     R.fin_ov = x->ov; R.fin_issuer = x->issuer;
+                    __atomic_store_n(&R.fin_events, x->events, __ATOMIC_RELAXED);
                 }
             }
             if (!x) continue;
@@ -724,10 +734,11 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
  * one-shot IORING_OP_POLL_ADD instead of a thread per operation. When the fd is ready the reaper
  * calls ready(), which transfers (non-blocking) and returns false if another reader got there
  * first; then it polls again. done(ctx) runs after the completion. false: no io_uring. The OVERLAPPED says
- * STATUS_PENDING already. */
+ * STATUS_PENDING already. untried: the caller made no attempt, as an older request was waiting (tt_async_behind). Has that one ended
+ * by now, the reaper tries first: what is there may wake no poll any more (tt_pipe_has_xpw). */
 bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, completion_t apc,
                    bool (*ready)(void *, int, DWORD *, DWORD *), void (*done)(void *), void *ctx,
-                   uint64_t issuer_override = 0, tt_thread *issuer_th = nullptr)
+                   uint64_t issuer_override = 0, tt_thread *issuer_th = nullptr, bool untried = false)
 {
     if (!ring_ready(rings[0])) return false;
     ring *R = rings;
@@ -759,7 +770,8 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     if (!closed && !waits) {   /* (waits: x is the reaper's already) */
         {
             tt::ScopedLock l(R->sq_lock);
-            sr = submit_locked(*R, IORING_OP_POLL_ADD, fd, 0, 0, 0, x->id, (unsigned)events, x);
+            sr = untried ? submit_locked(*R, IORING_OP_NOP, -1, 0, 0, 0, x->id, 0, x)
+                         : submit_locked(*R, IORING_OP_POLL_ADD, fd, 0, 0, 0, x->id, (unsigned)events, x);
         }
         if (sr != SUBMIT_OK) {
             uint64_t turn = 0;
@@ -798,6 +810,20 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     return true;
 }
 
+bool tt_uring_queued(const tt_object *o, bool write)
+{
+    const short events = write ? POLLOUT : POLLIN;
+    if (!__atomic_load_n(&polls[obj_list(o) - by_obj][write], __ATOMIC_ACQUIRE)) return false;
+    for (int looks = 0;; looks++) {
+        {
+            tt::ScopedLock l(pending_lock);
+            if (any_pending_locked(o, [&](op *x) { return x->o == o && x->ready && x->events == events; })) return true;
+            /* taken off the list, but not completed yet: a new one that is done at once would be seen (its packet) before it */
+            if (__atomic_load_n(&rings[0].fin_o, __ATOMIC_ACQUIRE) != o || __atomic_load_n(&rings[0].fin_events, __ATOMIC_ACQUIRE) != events) return false;
+        }
+        if (looks < 64) __builtin_ia32_pause(); else usleep(50);
+    }
+}
 /* a request of the object is off `pending`, but its ring's thread still uses the object */
 bool tt_uring_finishing(const tt_object *o)
 {
