@@ -83,6 +83,12 @@ bool tt_registry_environment(bool path_only);   /* process.cpp: the registry env
 bool tt_dotnet_netcore_major(const char *prefix, bool x86, long major);   /* src/redist_dotnet.cpp */
 bool tt_pe_file_version(const char *unix_path, uint32_t *ms, uint32_t *ls);              /* src/version.cpp */
 bool tt_pe_version_string(const char *unix_path, const char16_t *key, std::string &out); /* src/version.cpp */
+struct tt_reg_hklm_snap;
+tt_reg_hklm_snap *tt_reg_hklm_open(const std::string &prefix);
+void tt_reg_hklm_close(tt_reg_hklm_snap *s);
+bool tt_reg_hklm_has_key(tt_reg_hklm_snap *s, const std::string &key);
+std::string tt_reg_hklm_installed(tt_reg_hklm_snap *s, const std::string &key, const char *flag);
+std::string tt_reg_hklm_string(tt_reg_hklm_snap *s, const std::string &key, const char *name);
 namespace {
 
 constexpr time_t RECHECK_SECS = 7 * 86400;   /* an unpinned cached installer is compared with Microsoft's link after a week */
@@ -1324,74 +1330,13 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
 
 /* ------------------------------------------------------------------ the prefix */
 
-/* HKLM\<key> in <prefix>/system.reg as stored (the 64-bit registry view): the key's Version string
- * when its DWORD value `flag` is 1 ("0" without a Version), else "" */
-std::string reg_installed(const std::string &reg, const std::string &key, const char *flag)
-{
-    std::string want = "[";
-    for (char c : key) { want += c; if (c == '\\') want += c; }
-    want += "]";
-    std::string fl = std::string("\"") + flag + "\"=dword:";
-    size_t p = 0;
-    while (p < reg.size()) {
-        size_t e = reg.find('\n', p);
-        if (e == std::string::npos) e = reg.size();
-        if (e - p > want.size() && !strncasecmp(reg.c_str() + p, want.c_str(), want.size())) {
-            bool installed = false; std::string ver;
-            for (size_t q = e + 1; q < reg.size() && reg[q] != '[';) {
-                size_t qe = reg.find('\n', q);
-                if (qe == std::string::npos) qe = reg.size();
-                std::string line = reg.substr(q, qe - q);
-                if (!strncasecmp(line.c_str(), fl.c_str(), fl.size())) installed = strtoul(line.c_str() + fl.size(), nullptr, 16) == 1;
-                if (!strncasecmp(line.c_str(), "\"Version\"=sz:\"", 14) && line.size() > 15) ver = line.substr(14, line.size() - 15);
-                else if (!strncasecmp(line.c_str(), "\"Version\"=\"", 11) && line.size() > 12) ver = line.substr(11, line.size() - 12);   /* Wine's syntax (snapshots since 2026-12) */
-                q = qe + 1;
-            }
-            return installed ? (ver.empty() ? "0" : ver) : "";
-        }
-        p = e + 1;
-    }
-    return "";
-}
-/* HKLM\<key> exists in <prefix>/system.reg */
-bool reg_has_key(const std::string &reg, const std::string &key)
-{
-    std::string want = "[";
-    for (char c : key) { want += c; if (c == '\\') want += c; }
-    want += "] ";   /* a key line: [escaped\\path] filetime */
-    for (size_t p = 0; p < reg.size();) {
-        if (!strncasecmp(reg.c_str() + p, want.c_str(), want.size())) return true;
-        size_t e = reg.find('\n', p);
-        if (e == std::string::npos) break;
-        p = e + 1;
-    }
-    return false;
-}
-/* the string value `name` of HKLM\<key> in <prefix>/system.reg as stored, "" when there is none (or it is empty) */
-std::string reg_string(const std::string &reg, const std::string &key, const char *name)
-{
-    std::string want = "[";
-    for (char c : key) { want += c; if (c == '\\') want += c; }
-    want += "] ";
-    std::string vn = std::string("\"") + name + "\"=\"", vo = std::string("\"") + name + "\"=sz:\"";   /* Wine's syntax, older snapshots' */
-    for (size_t p = 0; p < reg.size();) {
-        size_t e = reg.find('\n', p);
-        if (e == std::string::npos) e = reg.size();
-        if (!strncasecmp(reg.c_str() + p, want.c_str(), want.size())) {
-            for (size_t q = e + 1; q < reg.size() && reg[q] != '[';) {
-                size_t qe = reg.find('\n', q);
-                if (qe == std::string::npos) qe = reg.size();
-                for (const std::string *f : { &vn, &vo })
-                    if (qe - q > f->size() + 1 && !strncasecmp(reg.c_str() + q, f->c_str(), f->size()) && reg[qe - 1] == '"')
-                        return reg.substr(q + f->size(), qe - 1 - q - f->size());
-                q = qe + 1;
-            }
-            return "";
-        }
-        p = e + 1;
-    }
-    return "";
-}
+struct HklmView {
+    const std::string &prefix;
+    tt_reg_hklm_snap *s = nullptr;
+    explicit HklmView(const std::string &p) : prefix(p) {}
+    ~HklmView() { if (s) tt_reg_hklm_close(s); }
+    tt_reg_hklm_snap *get() { if (!s) s = tt_reg_hklm_open(prefix); return s; }
+};
 /* where a 32-bit program's HKLM\<key> is stored in a registry with WOW64 views, as on Windows:
  * Software\Classes\X in Software\Classes\Wow6432Node\X, the rest of Software\X in Software\Wow6432Node\X */
 std::string reg_view32(const std::string &key)
@@ -1478,18 +1423,17 @@ std::string path_ci(const std::string &dir, const char *rel)
 bool checks_ok(const Entry &e, const std::string &prefix, int ai, std::string &version)
 {
     version.clear();
-    std::string reg; bool reg_read = false;
+    HklmView reg(prefix);
     for (const Check &c : e.checks) {
         if (c.kind == CHK_END) break;
         if (c.kind == CHK_REG) {
-            if (!reg_read) { read_text(prefix + "/system.reg", reg); reg_read = true; }
             std::string key = c.a;
             size_t at = key.find("%ARCH%");
             if (at != std::string::npos) key.replace(at, 6, ARCHS[ai]);
-            std::string v = reg_installed(reg, key, c.b);
+            std::string v = tt_reg_hklm_installed(reg.get(), key, c.b);
             /* a 32-bit installer (Burn bundles, the x86 packages) writes Software\... to the 32-bit view,
              * WOW6432Node, as on Windows; a prefix from before the WOW64 views has it in the 64-bit one */
-            if (v.empty() && !strncasecmp(key.c_str(), "software\\", 9)) v = reg_installed(reg, "software\\wow6432node\\" + key.substr(9), c.b);
+            if (v.empty() && !strncasecmp(key.c_str(), "software\\", 9)) v = tt_reg_hklm_installed(reg.get(), "software\\wow6432node\\" + key.substr(9), c.b);
             if (v.empty()) return false;
             if (v != "0") version = v;
         } else if (c.kind == CHK_FILE) {
@@ -1501,12 +1445,10 @@ bool checks_ok(const Entry &e, const std::string &prefix, int ai, std::string &v
             if (v.empty() || version_cmp(v, c.b) < 0) return false;
             if (version.empty()) version = v;
         } else if (c.kind == CHK_KEY) {
-            if (!reg_read) { read_text(prefix + "/system.reg", reg); reg_read = true; }
-            if (!reg_has_key(reg, c.a) && !((ai == 1 || e.any_bitness) && reg_has_key(reg, reg_view32(c.a)))) return false;
+            if (!tt_reg_hklm_has_key(reg.get(), c.a) && !((ai == 1 || e.any_bitness) && tt_reg_hklm_has_key(reg.get(), reg_view32(c.a)))) return false;
         } else if (c.kind == CHK_REGSZ) {   /* either view: Chromium's setup writes EdgeUpdate's keys to the 32-bit one */
-            if (!reg_read) { read_text(prefix + "/system.reg", reg); reg_read = true; }
-            std::string v = reg_string(reg, c.a, c.b);
-            if (v.empty()) v = reg_string(reg, reg_view32(c.a), c.b);
+            std::string v = tt_reg_hklm_string(reg.get(), c.a, c.b);
+            if (v.empty()) v = tt_reg_hklm_string(reg.get(), reg_view32(c.a), c.b);
             if (v.empty()) return false;
             if (version.empty()) version = v;
         } else if (c.kind == CHK_SXS) {

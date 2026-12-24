@@ -56,6 +56,7 @@
  */
 #include "titania.h"
 #include "amd_gpu.h"
+#include "util/fd_io.h"
 #include "util/fd_sync.h"
 #include "util/flock_ns.h"
 #include "util/stale_temp.h"
@@ -506,6 +507,32 @@ static bool rec_matches_dst(const StageRec &r, const struct stat &st)
     for (int64_t g = 1; g <= 1000000000; g *= 10) if (st.st_mtim.tv_nsec == r.dst_nsec / g * g) return true;   /* 7z, NTFS: 100 ns, exFAT: 10 ms */
     return false;
 }
+static bool files_equal_at(int dirfd, const char *dst_name, const char *src_path, uint64_t size)
+{
+    int dfd = (int)TEMP_FAILURE_RETRY(openat(dirfd, dst_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    if (dfd < 0) return false;
+    int sfd = (int)TEMP_FAILURE_RETRY(open(src_path, O_RDONLY | O_CLOEXEC));
+    if (sfd < 0) { close(dfd); return false; }
+    uint8_t a[4096], b[4096];
+    uint64_t left = size;
+    bool eq = true;
+    while (left > 0) {
+        size_t chunk = left < sizeof a ? (size_t)left : sizeof a;
+        if (!tt_read_all_fd(dfd, a, chunk) || !tt_read_all_fd(sfd, b, chunk) || memcmp(a, b, chunk) != 0) {
+            eq = false;
+            break;
+        }
+        left -= chunk;
+    }
+    if (eq) {
+        uint8_t extra;
+        if (tt_read_some_fd(dfd, &extra, 1) != 0 || tt_read_some_fd(sfd, &extra, 1) != 0) eq = false;
+    }
+    close(sfd);
+    close(dfd);
+    return eq;
+}
+
 static bool rec_matches_src(const StageRec &r, const char *src, const struct stat &st)
 {
     return r.src == src && (uint64_t)st.st_size == r.src_size &&
@@ -579,6 +606,24 @@ static bool stage_reconcile_one(int dirfd, const char *dir_path, const std::stri
         } else if (replace_builtin_stub && S_ISREG(dst_st.st_mode) && dir_path && *dir_path) {
             std::string full = std::string(dir_path) + "/" + actual;
             if (tt_builtin_stub_file(full.c_str())) can_write = true;
+        }
+        /* ENV-20: a copied prefix that lost .titania-proton-dlls-* (or had its entry dropped by an older runtime)
+         * still has our exact DLL on disk: re-adopt it into the manifest when byte-for-byte identical to src so
+         * future Proton/DXVK updates apply instead of leaving it frozen. */
+        if (!can_write && S_ISREG(dst_st.st_mode) && (uint64_t)dst_st.st_size == (uint64_t)src_st.st_size &&
+            files_equal_at(dirfd, actual.c_str(), src, (uint64_t)src_st.st_size)) {
+            if (canon_src == src && realpath(src, real_src)) canon_src = real_src;
+            StageRec nr;
+            nr.name = actual; nr.src = canon_src;
+            nr.src_size = (uint64_t)src_st.st_size; nr.src_sec = src_st.st_mtim.tv_sec; nr.src_nsec = src_st.st_mtim.tv_nsec;
+            nr.src_ino = src_st.st_ino; nr.src_csec = src_st.st_ctim.tv_sec; nr.src_cnsec = src_st.st_ctim.tv_nsec;
+            nr.dst_size = (uint64_t)dst_st.st_size; nr.dst_sec = dst_st.st_mtim.tv_sec; nr.dst_nsec = dst_st.st_mtim.tv_nsec;
+            nr.dst_ino = (uint64_t)dst_st.st_ino;
+            std::erase_if(recs, named);
+            recs.push_back(std::move(nr));
+            dirty = true;
+            if (actual_out) *actual_out = actual;
+            return true;
         }
     }
     if (!can_write) {

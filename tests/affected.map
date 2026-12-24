@@ -11601,3 +11601,9 @@ src/dshow_source.cpp          ^test_ffmpeg_asm_1440\b
 src/mfav.cpp                  ^test_ffmpeg_asm_1440\b
 packaging/ffmpeg.sh           ^test_ffmpeg_asm_1440\b
 tests/test_ffmpeg_asm_1440.c  ^test_ffmpeg_asm_1440\b
+src/registry.cpp              ^test_start_perf_1440 (eng2|tdr7|rg4|leak6|lazy|regsp1|eng2-stale|lazy-dup)\b
+src/regedit.cpp               ^test_start_perf_1440 tdr7\b
+src/redist.cpp                ^test_start_perf_1440 regsp1\b
+src/proton.cpp                ^test_start_perf_1440 env20\b
+tests/test_start_perf_1440.c  ^test_start_perf_1440\b
+tests/start_perf_1440.sh      ^test_start_perf_1440 (regsp1|env20|eng2-stale|lazy-dup)\b
