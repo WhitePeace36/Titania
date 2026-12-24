@@ -386,6 +386,27 @@ void run_instance_actions(instance &in)
     if (in.free_lib) { static FreeLibrary_fn fl = k32<FreeLibrary_fn>("FreeLibrary"); fl(in.free_lib); }
 }
 
+/* SetThreadpoolCallbackLibrary, as recorded (RUN23 FX 1): a callback that is queued or runs holds the DLL; a timer or wait does not until
+ * it runs, and is not called any more once the DLL is gone. Both without a pool lock: DllMain may run. */
+typedef BOOL (WINAPI *GetModuleHandleExW_fn)(DWORD, LPCWSTR, HMODULE *);
+static __attribute__((noinline, cold)) void race_release(HMODULE h, int n = 1)
+{
+    static FreeLibrary_fn fl = k32<FreeLibrary_fn>("FreeLibrary");
+    while (n-- > 0) fl(h);
+}
+static __attribute__((noinline, cold)) bool race_hold(HMODULE h, bool look = false)   /* look: only whether it is loaded */
+{
+    static GetModuleHandleExW_fn gmh = k32<GetModuleHandleExW_fn>("GetModuleHandleExW");
+    const DWORD e = tt_get_last_error();
+    HMODULE got = nullptr;
+    if (gmh(look ? 6 : 4 /* FROM_ADDRESS */, (LPCWSTR)h, &got) && got == h) return true;
+    if (got && !look) race_release(got);
+    tt_set_last_error(e);
+    return false;
+}
+/* held from the submit on; the other kinds while they run */
+static inline bool race_at_submit(const item_owner *o) { return o->kind == 'W' || o->kind == 'P'; }
+
 static void group_disassoc_done(struct cleanup_group *g);
 
 /* what a callback left on its thread (sweep199, 200 state.*). Other state (priority, affinity, MXCSR, TLS, locks) stays for the
@@ -402,7 +423,18 @@ void left_behind(item_owner *o, tt_thread *t) __attribute__((noinline, cold));
 bool run_counted(item_owner *o, void *arg, tp_pool *p)
 {
     uint64_t prev = __atomic_fetch_add(&o->state, ST_R_ONE - ST_Q_ONE, __ATOMIC_SEQ_CST);
-    if (prev & ST_DROP) { if (o->free_arg) o->free_arg(arg); owner_done(o, DONE_RUNNING); return false; }   /* (may free o) */
+    HMODULE hold = o->race_dll;
+    bool drop = prev & ST_DROP;
+    if (__builtin_expect(hold != nullptr, 0) && !race_at_submit(o) && (drop || !race_hold(hold))) {
+        hold = nullptr;
+        drop |= o->kind != 'I';   /* (an I/O callback: not recorded, called as without the library) */
+    }
+    if (drop) {
+        if (o->free_arg) o->free_arg(arg);
+        owner_done(o, DONE_RUNNING);   /* (may free o) */
+        if (hold) race_release(hold);
+        return false;
+    }
     instance in; in.owner = o; in.pool = p;
     disassoc_frame df{ nullptr, nullptr };
     in.disassoc_node = &df;
@@ -425,6 +457,7 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
     } else {
         owner_done(o, DONE_RUNNING);
     }
+    if (__builtin_expect(hold != nullptr, 0)) race_release(hold);   /* last: DllMain may wait for the DLL's callbacks */
     return in.may_run_long;
 }
 
@@ -656,7 +689,9 @@ void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = fa
     if (counted && (__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP)) {
         pthread_mutex_unlock(&p->lock);
         if (o->free_arg) o->free_arg(arg);
+        HMODULE hold = race_at_submit(o) ? o->race_dll : nullptr;
         owner_done(o, DONE_QUEUED);
+        if (hold) race_release(hold);
         return;
     }
     bool kick = false;
@@ -691,6 +726,7 @@ bool cancel_queued(item_owner *o)
     }
     pthread_mutex_unlock(&p->lock);
     bool reap = false;
+    HMODULE hold = race_at_submit(o) ? o->race_dll : nullptr;
     if (removed) {
         pthread_mutex_lock(&o->lock);
         uint64_t after = __atomic_sub_fetch(&o->state, ST_Q_ONE * (uint64_t)removed, __ATOMIC_SEQ_CST);
@@ -700,6 +736,7 @@ bool cancel_queued(item_owner *o)
             pthread_cond_broadcast(&o->idle);
         pthread_mutex_unlock(&o->lock);
         if (reap) o->destroy(o);
+        if (hold) race_release(hold, removed);
     }
     return reap;
 }
@@ -827,7 +864,7 @@ void apply_env(item_owner *o, const callback_env *env)
     if (env->Pool && tp_valid(env->Pool, TP_KIND_POOL)) { o->pool = env->Pool; pool_ref(o->pool); }
     if (env->CleanupGroup && tp_valid(env->CleanupGroup, TP_KIND_GROUP)) o->group = env->CleanupGroup;
     o->cancel_cb = env->CancelCallback;
-    o->race_dll = env->RaceDll;
+    if (env->RaceDll && race_hold(env->RaceDll, true)) o->race_dll = env->RaceDll;
     if (tt_mem_readable(env, ENV_V1_FIN)) o->finalization_cb = env->FinalizationCallback;
     group_add(o);
 }
@@ -1430,7 +1467,7 @@ static WINAPI __attribute__((noinline)) void submit_work_slow_ms(item_owner *w)
 {
     item_owner *o = tp_pin_owner(w, TP_KIND_WORK);
     if (!o) return;
-    submit(o, nullptr);
+    if (!o->race_dll || race_hold(o->race_dll)) submit(o, nullptr);   /* (its DLL is gone: never called) */
     owner_unref(o);
 }
 static WINAPI __attribute__((no_stack_protector)) void tt_SubmitThreadpoolWork(item_owner *w)
@@ -1522,6 +1559,7 @@ static WINAPI BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *c
         o->run = run_simple_owned; o->destroy = destroy_simple_owned; o->free_mem = free_simple_owned;
         o->state = ST_Q_ONE;
         apply_env(o, env);
+        if (o->race_dll && !race_hold(o->race_dll)) o->race_dll = nullptr;
         submit(o, nullptr, nullptr, true);
         return TRUE;
     }
