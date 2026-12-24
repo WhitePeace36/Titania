@@ -2147,6 +2147,8 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         if (v < 0) return io->Status = ST_INVALID_PARAMETER;
         struct stat st;
         if (fstat(o->u.file.fd, &st)) return io->Status = win32_to_status(tt_errno_to_win(errno));
+        /* (sweep116 mapped.*). shortcut: a view or section of this process only, the row W11-23 has the design for the others */
+        if (v < st.st_size && ::tt_vm_file_is_mapped(st.st_dev, st.st_ino)) return io->Status = (NTSTATUS_)0xC0000243;   /* STATUS_USER_MAPPED_FILE */
         /* an allocation below the end of the file cuts the file there; above it reserves space */
         if (cls == 20 || v < st.st_size) { if (ftruncate(o->u.file.fd, v)) return io->Status = win32_to_status(tt_errno_to_win(errno)); }
         else if (v > st.st_size) {   /* (bug: success on a full disk). A file system that cannot reserve is no error */
