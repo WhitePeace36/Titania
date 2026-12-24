@@ -32704,7 +32704,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 }
             } else {
                 int32_t line = 1, col = 1;
-                ctx->pos_at(cstart, &line, &col);
+                ctx->pos_at(ctx->is_v6 && have_raw ? off - 1 : cstart, &line, &col);   /* msxml6: the closing '>' (own-tests run6, wave_1263) */
                 ctx->loc->set_pos(line, col);
                 std::u16string txt = val ? tt_utf8_to_u16(reinterpret_cast<const char *>(val)) : std::u16string();
                 HRESULT r;

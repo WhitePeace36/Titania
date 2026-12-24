@@ -514,7 +514,7 @@ static void test_locator_parity(const GUID *clsid, int is_v6, int normalize_lb, 
     }
 
     /* 6. Comment (calls pos_at(prev_end_off), right after preceding whitespace text node) */
-    size_t cmt_prev_end = find_off(kXml, "<!--cmt");
+    size_t cmt_prev_end = is_v6 ? find_off(kXml, "line-->") + 6 : find_off(kXml, "<!--cmt");   /* v6: the closing '>' (Win11 26100) */
     check_ev_pos(&h, EV_COMMENT, "cmt", 0, kXml, cmt_prev_end, label);
 
     /* 7. CDATA with CRLF (calls pos_at(data_start-1), split CRLF pos_at, pos_at(off-1)) */
@@ -534,7 +534,7 @@ static void test_locator_parity(const GUID *clsid, int is_v6, int normalize_lb, 
     size_t sc_open_end = find_off(kXml, "<sc/>") + 5;
     check_ev_pos(&h, EV_START, "sc", 0, kXml, is_v6 ? sc_open_end - 1 : sc_open_end, label);
     check_ev_pos(&h, EV_END, "sc", 0, kXml, is_v6 ? sc_open_end - 1 : sc_open_end, label);
-    check_ev_pos(&h, EV_COMMENT, "after_sc", 0, kXml, sc_open_end, label);
+    check_ev_pos(&h, EV_COMMENT, "after_sc", 0, kXml, is_v6 ? find_off(kXml, "after_sc-->") + 10 : sc_open_end, label);
 
     /* 9. Final </doc> */
     size_t doc_close = find_off(kXml, "</doc>");
