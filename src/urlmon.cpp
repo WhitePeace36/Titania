@@ -25,6 +25,7 @@
 #include "p2_web_ifaces.h"
 #include "com_moniker.h"
 #include "util/ascii.h"
+#include "util/close_error.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
 #include "util/url_pct.h"
@@ -12523,6 +12524,7 @@ static WINAPI HRESULT tt_URLDownloadToFileW(tt::IUnknown *pCaller, const WCHAR *
             break;
         }
     }
+    if (SUCCEEDED(write_hr) && tt_handle_close_error(hFile)) write_hr = E_FAIL_;
     ch(hFile);
     stm->Release();
     if (FAILED(write_hr)) {

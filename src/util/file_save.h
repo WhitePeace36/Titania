@@ -4,6 +4,7 @@
  * file plus rename would lose them; Titania's own files use tt_write_file_atomic). The old content is not cut before the
  * new one is written: a full disk leaves the old file, and a program killed meanwhile never leaves an empty one. */
 #include "titania.h"
+#include "close_error.h"
 #include "flock_ns.h"
 #include <algorithm>
 #include <errno.h>
@@ -48,6 +49,7 @@ static inline DWORD tt_save_over(HANDLE h, const char *old, uint64_t old_len, co
     DWORD e = len > old_len ? tt_save_tail(h, data, len, old_len) : 0;
     if (!e && same < both) { touched = true; e = tt_save_tail(h, data, both, same); }
     if (!e && (len < old_len || same < both)) e = tt_save_tail(h, data, len, len);   /* (seeks) */
+    if (!e) e = tt_handle_close_error(h);   /* before the end moves: a tail that is cut off is not kept */
     if (!e) {
         if (set_end(h)) return 0;
         e = tt_get_last_error();

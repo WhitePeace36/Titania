@@ -152,6 +152,12 @@ static DWORD WINAPI ftp_client(void *p)
         else if (!strncmp(line, "PASV", 4)) { sprintf(out, "227 passive (127,0,0,1,%u,%u)\r\n", dp >> 8, dp & 255); a = out; }
         else if (!strncmp(line, "RETR", 4) || !strncmp(line, "STOR", 4)) a = "150 here\r\n";
         send(c, a, (int)strlen(a), 0);
+        if (!strncmp(line, "RETR quota", 10)) {
+            SOCKET d = accept(data, NULL, NULL);
+            send(d, "all of it", 9, 0);
+            closesocket(d);
+            send(c, "226 sent\r\n", 10, 0);
+        }
         if (!strncmp(line, "STOR", 4)) {
             SOCKET d = accept(data, NULL, NULL);
             until_data(d);
@@ -547,9 +553,27 @@ static void cache(void)
     CHECK(full < 4 * few, "a delete costs %lld ticks among 4040 entries, %lld among 40", full, few);
 }
 
+/* with list_faults.so: the disk refuses the last part of the file at its close (batch FILE-CLOSE) */
+static void refused(void)
+{
+    char dir[MAX_PATH], to[MAX_PATH];
+    HINTERNET s = InternetOpenA("t", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0), c = ftp_connect(s);
+    GetTempPathA(MAX_PATH - 20, dir);
+    for (int good = 0; good < 2; good++) {
+        sprintf(to, "%s%s_%lu", dir, good ? "good" : "tt_quota", GetCurrentProcessId());
+        SetLastError(0);
+        BOOL r = FtpGetFileA(c, "quota", to, FALSE, FILE_ATTRIBUTE_NORMAL, FTP_TRANSFER_TYPE_BINARY, 0);
+        DWORD e = GetLastError();
+        const BOOL there = GetFileAttributesA(to) != INVALID_FILE_ATTRIBUTES;
+        CHECK(r == good && there == good && (good || e == ERROR_WRITE_FAULT), "%s: %d, %lu, the file is %s", to, r, e, there ? "there" : "gone");
+        DeleteFileA(to);
+    }
+    InternetCloseHandle(s);
+}
+
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*f)(void); } t[] = { { "credentials", credentials }, { "verbs", verbs }, { "proxies", proxies }, { "numbers", numbers }, { "ended", ended }, { "features", features }, { "cache", cache } };
+    static const struct { const char *name; void (*f)(void); } t[] = { { "credentials", credentials }, { "verbs", verbs }, { "proxies", proxies }, { "numbers", numbers }, { "ended", ended }, { "features", features }, { "cache", cache }, { "refused", refused } };
     WSADATA wd;
     int ran = 0;
     WSAStartup(0x202, &wd);

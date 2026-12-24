@@ -4764,7 +4764,7 @@ BOOL ftp_get_file_impl(HANDLE c, const std::string &remote, const std::string &l
         if (!ok) break;
     }
     tt_InternetCloseHandle(fh);
-    close(lfd);
+    if (close(lfd) && ok) { ok = false; fail_err = ERROR_WRITE_FAULT; }
     if (ok && fref && fref->ftp_close_code != 0 && (fref->ftp_close_code < 200 || fref->ftp_close_code >= 300)) {
         ok = false;
         fail_err = (fref->ftp_close_code < 0) ? ERROR_FTP_DROPPED : ERROR_INTERNET_EXTENDED_ERROR;

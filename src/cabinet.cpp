@@ -1289,8 +1289,9 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
             }
         }
         if (last && out_fds[idx] >= 0) {
-            close(out_fds[idx]);
+            const int e = close(out_fds[idx]) ? errno : 0;
             out_fds[idx] = -1;
+            if (e) { io_err = e; io_fail = true; return false; }
             if (nodes[idx] && tt_mem_writable(nodes[idx], sizeof(FILELIST_)))
                 nodes[idx]->DoExtract = FALSE;
             if (fnodes[idx] && fnodes[idx] != nodes[idx] && tt_mem_writable(fnodes[idx], sizeof(FILELIST_)))

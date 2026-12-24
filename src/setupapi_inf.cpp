@@ -2722,6 +2722,7 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
         uint64_t ft = 0, lt = 0;
         if (k32<dd_t>("DosDateTimeToFileTime")(f.date, f.time, &lt) && k32<lf_t>("LocalFileTimeToFileTime")(&lt, &ft))
             k32<sft_t>("SetFileTime")(out, nullptr, nullptr, &ft);
+        if (tt_handle_close_error(out)) write_err = true;
         k32<ch_t>("CloseHandle")(out);
         out = (HANDLE)-1;
         k32<sfa_t>("SetFileAttributesW")(wc(target), f.attribs & 0x27 ? f.attribs & 0x27 : 0x80);

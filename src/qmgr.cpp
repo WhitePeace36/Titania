@@ -10,6 +10,7 @@
 #include "http.h"
 #include "orpc.h"
 #include "util/ascii.h"
+#include "util/close_error.h"
 #include "util/com_alloc.h"
 #include "util/fd_io.h"
 #include "util/file_url.h"
@@ -1562,6 +1563,7 @@ static TransferError transfer_http(Transfer &t, FileData &f, const std::u16strin
         i++;
     }
     if (!api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEndOfFile")(file)) return local_error();   /* (a longer part of an older version) */
+    if (DWORD e = tt_handle_close_error(file)) { tt_set_last_error(e); return local_error(); }
     return {};
 }
 

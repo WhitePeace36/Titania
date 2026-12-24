@@ -34,6 +34,7 @@
  * Handles of other processes' LZ files are not shared (the state lives in the process, as on Windows).
  */
 #include "titania.h"
+#include "util/close_error.h"
 #include <ctype.h>
 #include <string.h>
 #include <string>
@@ -422,6 +423,7 @@ static WINAPI LONG tt_LZCopy(int src, int dst)
         if (put != (DWORD)n) { total = LZERROR_WRITE; break; }
         total += n;
     }
+    if (total >= 0 && tt_handle_close_error(H(dst))) total = LZERROR_WRITE;
     if (total >= 0) {                                       /* the target gets the source's write time */
         typedef BOOL (WINAPI *gft_t)(HANDLE, FT *, FT *, FT *);
         typedef BOOL (WINAPI *sft_t)(HANDLE, const FT *, const FT *, const FT *);
