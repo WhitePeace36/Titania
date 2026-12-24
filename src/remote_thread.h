@@ -8,6 +8,8 @@
 
 /* HB_TTHREAD calls beside include/titania.h's TT_MT_*; the numbers are part of the protocol between processes */
 enum { TTX_THREAD_GET = 110, TTX_THREAD_SET = 111 };
+/* HB_DEBUG's calls (debugapi.cpp) */
+enum { HD_ATTACH = 1, HD_CREATED, HD_QUERY, HD_BREAK, HD_ORIGIN };
 /* which value: the THREADINFOCLASS that names it; data: the value, one layout for 32 and 64 bits */
 enum : uint32_t {
     TT_RT_NAME = 38,             /* UTF-16 without a terminator */

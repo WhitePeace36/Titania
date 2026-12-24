@@ -11120,3 +11120,10 @@ src/kernel32_vm.cpp            ^test_guard_page_1440 (stack|fiber|reset)\b
 src/fiber.cpp                  ^test_guard_page_1440 fiber\b
 src/seh32.cpp                  ^test_guard_page_1440 chain\b
 tests/test_guard_page_1440.c   ^test_guard_page_1440\b
+src/hbroker.cpp            ^test_remote_start_1440\b
+src/debugapi.cpp           ^test_remote_start_1440\b
+src/process.cpp            ^test_remote_start_1440\b
+src/spawn.cpp              ^test_remote_start_1440\b
+src/process_thread.cpp     ^test_remote_start_1440\b
+src/util/lock_for.h        ^test_remote_start_1440\b
+tests/test_remote_start_1440.c ^test_remote_start_1440\b

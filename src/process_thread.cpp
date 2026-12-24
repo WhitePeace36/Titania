@@ -2,6 +2,7 @@
  * thread operations by id (split from process.cpp) */
 #include "process_internal.h"
 #include "console_session.h"
+#include "util/lock_for.h"
 #include "util/rwlock.h"
 #include "util/sig_entry.h"
 #include "util/str_conv.h"
@@ -1231,12 +1232,14 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
         exit_wait_other();
     }
     __atomic_store_n(&shutdown_threads_dead, 1, __ATOMIC_RELEASE);
+    alarm(5);   /* (again: a thread stopped in its debug event had put it off, send_event) */
     /* Win11 26100 (kernel32:loader Phase 5): ExitProcess acquires FastPebLock directly and
      * intentionally deadlocks (never running DLL_PROCESS_DETACH) if a terminated thread held it. */
     tt_fast_peb_lock_acquire();
     if (!locked) {
-        reclaim_abandoned_loader_lock();
-        pthread_mutex_lock(&tt_loader_lock);
+        /* A thread that was waiting for it, or was in the runtime, stops a little later (term_deferred) and can have it only then: so
+         * look again until it is ours (bug: we waited for the ended thread) */
+        do reclaim_abandoned_loader_lock(); while (tt_mutex_lock_for(&tt_loader_lock, 5));
     }
     { extern void tt_clip_process_exit(void); tt_clip_process_exit(); }   /* the clipboard it left open */
     { extern void tt_fls_thread_callbacks(tt_thread *t); tt_fls_thread_callbacks(tt_current()); }

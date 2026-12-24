@@ -32,6 +32,7 @@
 extern bool tt_vm_page_is_private(const void *va);
 extern int tt_console_current_shm_fd(void);
 #include <errno.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <dirent.h>
@@ -96,7 +97,8 @@ enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, 
  * INFO's tt_rthread_info, LIST's entries with their count in r.handle). TTX_THREAD_GET/SET (remote_thread.h): hb_tt.arg the
  * value, which follows the message in the same record, both ways */
 struct hb_tt { uint32_t il, arg; };
-/* in m.flags of an HB_VM call that changes nothing (it may be asked twice): the connection serves more of them */
+/* in m.flags of an HB_VM call that changes nothing (it may be asked twice), in m.status of an HB_THREAD or HB_TTHREAD call: the
+ * connection serves more of them */
 constexpr uint32_t HB_KEEP = 16;
 /* HB_TTHREAD calls of this file, beside TT_MT_*: every thread of the process (NtSuspendProcess, NtResumeProcess), an APC
  * for one (hb_apc behind hb_tt in m.path) */
@@ -315,14 +317,14 @@ bool peer_is_titania(pid_t pid, int pidfd, bool need_pidfd)
  * waits for another process (review 107 L4, R-M1): a redirected one (the composing process asks us and the child's
  * process back) and a nested one (the child's process is asked whether it asked). At most JOB_MAX at once, and per
  * sender 2 redirected / 1 nested / 4 thread operations (review 107 R-L3: one process cannot take the slots of others);
- * the rest are refused at once (1816; thread operations run on the listener then). */
-enum { JOB_MAX = 16 };
+ * the rest are refused at once (1816; thread operations wait for their turn, put_off_reason). */
+enum { JOB_MAX = 16, THREAD_JOBS = 4 };
 pthread_mutex_t jobs_lock = PTHREAD_MUTEX_INITIALIZER;
 struct job_peer { pid_t pid; int n[3]; } job_peers[JOB_MAX];
 int jobs;
 bool job_admit(pid_t peer, int kind)
 {
-    static const int cap[3] = { 2, 1, 4 };
+    static const int cap[3] = { 2, 1, THREAD_JOBS };
     tt::ScopedLock l(jobs_lock);
     if (jobs >= JOB_MAX) return false;
     job_peer *p = NULL, *free_ = NULL;
@@ -335,10 +337,70 @@ bool job_admit(pid_t peer, int kind)
     p->n[kind]++; jobs++;
     return true;
 }
+/* What the listener has to look at besides its sockets. An eventfd, made by the listener when it first needs one */
+int wake_fd = -1;
+bool put_off;   /* it leaves a request where it is (not_yet) */
+int n_later;    /* requests it has left there, or is about to */
+void listener_wake()
+{
+    const uint64_t one = 1;
+    if (const int f = __atomic_load_n(&wake_fd, __ATOMIC_SEQ_CST); f >= 0) while (write(f, &one, sizeof one) < 0 && errno == EINTR) { }
+}
+bool wake_ready()   /* (the listener) */
+{
+    if (wake_fd < 0) __atomic_store_n(&wake_fd, eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), __ATOMIC_SEQ_CST);
+    return wake_fd >= 0;
+}
 void job_done(pid_t peer, int kind)
 {
+    {
+        tt::ScopedLock l(jobs_lock);
+        for (job_peer &x : job_peers) if (x.pid == peer && x.n[kind]) { x.n[kind]--; __atomic_sub_fetch(&jobs, 1, __ATOMIC_SEQ_CST); break; }
+    }
+    if (__atomic_exchange_n(&put_off, false, __ATOMIC_SEQ_CST)) listener_wake();
+}
+/* connections that a worker has answered on and that serve more requests (HB_KEEP): the listener takes them back */
+int back[JOB_MAX], n_back;
+void give_back(int c)
+{
+    {
+        tt::ScopedLock l(jobs_lock);
+        if (n_back < JOB_MAX) { back[n_back++] = c; c = -1; }
+    }
+    if (c >= 0) close(c); else listener_wake();
+}
+bool start_ready;          /* our image and the DLLs it imports are mapped, our main thread stands at its start or runs */
+uint64_t start_waits_until;   /* (now_ms) */
+/* Why the request that waits on c stays there for now; the listener looks again when that changes. Our creator waits for our start itself
+ * (tt_spawn_wait_setup), others cannot see it: a mod loader or a debugger that finds us in the process list. Bug: a thread they made
+ * jumped into DLLs that were not mapped (C0000005), a debugger saw no process and no DLLs. Memory could be given away that the image
+ * needs, and a process suspended while it loads never got to the point where anything works. After 30 s (a loader that hangs) memory
+ * calls are served all the same, as our creator gives up then; a thread or a debugger is not. The second reason: all workers of that
+ * sender are busy. Bug: its next thread call was done here, and everybody else's request waited until the thread had stopped */
+bool put_off_reason(int c)
+{
+    const bool starting = !__atomic_load_n(&start_ready, __ATOMIC_SEQ_CST), busy = __atomic_load_n(&jobs, __ATOMIC_SEQ_CST) >= THREAD_JOBS;
+    uint32_t h[2];   /* op, handle */
+    if ((!starting && !busy) || recv(c, h, sizeof h, MSG_PEEK | MSG_DONTWAIT) != (ssize_t)sizeof h) return false;
+    if (starting && ((h[0] == HB_VM && h[1] == TT_VM_CREATE_THREAD) || (h[0] == HB_DEBUG && (h[1] == HD_ATTACH || h[1] == HD_BREAK)))) return true;
+    if (starting && now_ms() < start_waits_until &&
+        ((h[0] == HB_VM && (h[1] == TT_VM_ALLOC || h[1] == TT_VM_FREE || h[1] == TT_VM_PROTECT || h[1] == TT_VM_MAP_VIEW || h[1] == TT_VM_UNMAP_VIEW)) ||
+         (h[0] == HB_TTHREAD && (h[1] == TT_MT_SUSPEND || h[1] == TT_MT_GETCTX || h[1] == TT_MT_SETCTX || h[1] == TTX_SUSPEND_ALL || h[1] == TTX_APC)))) return true;
+    if (!busy || (h[0] != HB_THREAD && (h[0] != HB_TTHREAD || h[1] == TTX_THREAD_GET || h[1] == TTX_THREAD_SET))) return false;
+    ucred cr = {}; socklen_t cl = sizeof cr;
+    getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cr, &cl);
     tt::ScopedLock l(jobs_lock);
-    for (job_peer &x : job_peers) if (x.pid == peer && x.n[kind]) { x.n[kind]--; jobs--; return; }
+    if (jobs >= JOB_MAX) return true;
+    for (const job_peer &x : job_peers) if (x.pid == cr.pid && x.n[2] >= THREAD_JOBS) return true;
+    return false;
+}
+bool not_yet(int c)
+{
+    if (__builtin_expect(!put_off_reason(c), 1)) return false;
+    wake_ready();
+    __atomic_store_n(&n_later, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&put_off, true, __ATOMIC_SEQ_CST);
+    return put_off_reason(c);   /* (again: from now on a change wakes us) */
 }
 struct embed_job { int c; uint32_t child, parent, via; pid_t peer; };
 void *embed_worker(void *arg)
@@ -416,7 +478,7 @@ void turn_leave(op_turn *t)   /* before its socket is closed */
 /* HB_THREAD (our main thread) and HB_TTHREAD (any thread of ours by its id: another process's OpenThread handle, a
  * debugger's thread handles): the operation and its answer on c. HB_TTHREAD's rights were checked on its side, by its
  * handle, as Windows checks the handle; never for a process of a lower integrity level (as HB_VM). */
-void thread_op_work(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sender)
+bool thread_op_work(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sender)   /* false: not (wholly) answered */
 {
     hb_msg r = {}; r.op = m.op;
     int op = (int)m.handle;
@@ -454,30 +516,32 @@ void thread_op_work(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t 
         op == TTX_APC || op == TT_MT_TERMINATE) work_delay();
     if (!send_msg(c, r, -1)) {   /* the caller gave up while we worked on it (recv_answer): it was told it failed, so it is undone */
         DWORD out;
-        if (r.status) return;
+        if (r.status) return false;
         work_delay();   /* (the caller's next request overtakes) */
         if (op == TTX_SUSPEND_ALL) tt_suspend_process_threads(true);
         for (DWORD tid : resumed) tt_thread_op_by_id(tid, TT_MT_SUSPEND, 0, NULL, &out, NULL);
-        if (op != TT_MT_SUSPEND && (op != TT_MT_RESUME || !r.handle)) return;
+        if (op != TT_MT_SUSPEND && (op != TT_MT_RESUME || !r.handle)) return false;
         const int back = op == TT_MT_SUSPEND ? TT_MT_RESUME : TT_MT_SUSPEND;
         if (m.op == HB_THREAD) tt_main_thread_op(back, 0, NULL, &out); else tt_thread_op_by_id(m.flags, back, 0, NULL, &out, NULL);
-        return;
+        return false;
     }
     if (!r.status && op == TT_MT_GETCTX) {
         size_t off = 0;
         while (off < ctx_got) {
             ssize_t w = send(c, (const char *)ctx + off, ctx_got - off, MSG_NOSIGNAL);
-            if (w < 0) { if (errno == EINTR) continue; break; }
-            if (w == 0) break;
+            if (w < 0) { if (errno == EINTR) continue; return false; }
+            if (w == 0) return false;
             off += (size_t)w;
         }
     }
+    return true;
 }
-void thread_op(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sender)
+bool thread_op(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sender)
 {
     op_turn t; turn_enter(&t, c);
-    if (ttx_anyway(m.handle) || !gave_up(c)) thread_op_work(c, m, ctx, ctx_got, sender);
+    const bool answered = (ttx_anyway(m.handle) || !gave_up(c)) && thread_op_work(c, m, ctx, ctx_got, sender);
     turn_leave(&t);
+    return answered;
 }
 /* thread operations on a worker of their own (kind 2, at most 4 per sender): SuspendThread and GetThreadContext wait
  * for the thread to stop, and the one listener never waits (bug: another process's SuspendThread of a busy thread
@@ -486,10 +550,11 @@ struct thread_job { int c; hb_msg m; tt_ctx_ymm<CONTEXT> ctx; size_t ctx_got; pi
 void *thread_worker(void *arg)
 {
     thread_job *j = (thread_job *)arg;
-    set_timeouts(j->c, 250);
-    thread_op(j->c, j->m, &j->ctx.c, j->ctx_got, j->peer);
-    close(j->c);
+    const bool keep = j->m.status == HB_KEEP;
+    if (!keep) set_timeouts(j->c, 250);
+    const bool answered = thread_op(j->c, j->m, &j->ctx.c, j->ctx_got, j->peer);
     job_done(j->peer, 2);
+    if (keep && answered) give_back(j->c); else close(j->c);
     delete j;
     return NULL;
 }
@@ -569,7 +634,9 @@ int serve(int c, bool need_pidfd)
      * gets no SCM_CREDENTIALS/SCM_PIDFD with its messages (the channels' control buffers hold one fd: MSG_CTRUNC made
      * xwindow drop every message, and a pidfd would be installed per message). The listening socket set both; its
      * connections inherit them (review 141 R1). */
-    const bool keep = m.op == HB_VM && (m.flags & HB_KEEP);   /* (only VM calls follow: each is checked by its sender as this one) */
+    /* (what follows is checked by its sender as this one) */
+    const bool thread = m.op == HB_THREAD || m.op == HB_TTHREAD, keep = thread ? m.status == HB_KEEP && wake_ready() : m.op == HB_VM && (m.flags & HB_KEEP);
+    if (thread && !keep) m.status = 0;
     if (!keep) {
         int zero = 0;
         setsockopt(c, SOL_SOCKET, SO_PASSPIDFD, &zero, sizeof zero);
@@ -744,8 +811,7 @@ int serve(int c, bool need_pidfd)
             break;
         }
         if (thread_job_start(c, m, *(const tt_ctx_ymm<CONTEXT> *)extra, ctx_got, sender)) return SV_TAKEN;   /* (the worker answers and closes c) */
-        thread_op(c, m, (CONTEXT *)extra, ctx_got, sender);   /* no worker free: here, as before */
-        return SV_CLOSE;
+        return thread_op(c, m, (CONTEXT *)extra, ctx_got, sender) && keep ? SV_KEEP : SV_CLOSE;   /* no worker (no memory): here */
     case HB_DEBUG: {
         /* a debugger (debugapi.cpp): attach (the port in fd), query, break in; never for a process of a lower integrity
          * level, as HB_VM. The answer in r.handle. */
@@ -1041,41 +1107,60 @@ void *listener(void *arg)
     int busy = test_delay("TITANIA_TEST_HB_BUSY");   /* before the first request is served, once */
     enum { MAXC = 64, KEEP_MS = 1000 };
     const int hook_max = test_delay("TITANIA_TEST_HB_CLIENTS"), maxc = hook_max > 0 && hook_max < MAXC ? hook_max : MAXC;
-    struct client { int fd; uint64_t deadline; bool idle; } cl[MAXC];   /* idle: served before, kept for more (HB_KEEP) */
+    struct client { int fd; uint64_t deadline; bool idle, later; } cl[MAXC];   /* idle: served before, kept for more (HB_KEEP); later: not_yet */
     int n = 0;
-    pollfd p[MAXC + 1];
+    pollfd p[MAXC + 2];
     uint64_t no_accept_until = 0;   /* L9: out of descriptors, the listening socket stays readable: wait before the next accept */
     for (;;) {
         uint64_t now = now_ms(), first = ~0ull;
         bool accepting = now >= no_accept_until;
         if (!accepting) first = no_accept_until;
-        p[0] = { accepting ? s : -1, POLLIN, 0 };
-        for (int i = 0; i < n; i++) { p[i + 1] = { cl[i].fd, POLLIN, 0 }; if (cl[i].deadline < first) first = cl[i].deadline; }
+        int later = 0;
+        for (int i = 0; i < n; i++) {
+            p[i + 1] = { cl[i].fd, (short)(cl[i].later ? 0 : POLLIN), 0 };
+            later += cl[i].later;
+            if (!cl[i].later && cl[i].deadline < first) first = cl[i].deadline;
+        }
+        __atomic_store_n(&n_later, later, __ATOMIC_SEQ_CST);
+        p[0] = { accepting && later < maxc ? s : -1, POLLIN, 0 };
+        p[n + 1] = { wake_fd, POLLIN, 0 };
+        if (later && now < start_waits_until && start_waits_until < first) first = start_waits_until;
+        if (later && wake_fd < 0 && now + 10 < first) first = now + 10;   /* (out of descriptors) */
         int wait = -1;
         if (first != ~0ull) {
             uint64_t rem = first > now ? first - now : 0;
             wait = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem;
         }
-        int r = poll(p, (nfds_t)n + 1, wait);
+        int r = poll(p, (nfds_t)n + 2, wait);
         if (r < 0) { if (errno == EINTR) continue; return NULL; }
         now = now_ms();
+        const bool p_wake = p[n + 1].revents;
+        if (uint64_t v; p_wake) while (read(wake_fd, &v, sizeof v) < 0 && errno == EINTR) { }
         /* in the order they connected, as the listener took them before */
         int kept = 0;
         for (int i = 0; i < n; i++) {
-            if (!p[i + 1].revents && cl[i].deadline > now) { cl[kept++] = cl[i]; continue; }
+            const bool here = p[i + 1].revents || cl[i].later;
+            if (!here && cl[i].deadline > now) { cl[kept++] = cl[i]; continue; }
             if (busy) { usleep((useconds_t)busy * 1000); busy = 0; }
-            const int sv = p[i + 1].revents ? serve(cl[i].fd, listen_pidfd) : SV_CLOSE;
-            if (sv == SV_KEEP) cl[kept++] = { cl[i].fd, now + KEEP_MS, true };
+            if (here && !(p[i + 1].revents & (POLLHUP | POLLERR)) && not_yet(cl[i].fd)) { cl[i].later = true; cl[kept++] = cl[i]; continue; }
+            if (uint32_t op; __builtin_expect(accept_delay, 0) && here && cl[i].idle && recv(cl[i].fd, &op, 4, MSG_PEEK | MSG_DONTWAIT) == 4 && (op == HB_THREAD || op == HB_TTHREAD))
+                usleep((useconds_t)accept_delay * 1000);   /* (the hook: thread calls are slow on a connection that was kept, too) */
+            const int sv = here ? serve(cl[i].fd, listen_pidfd) : SV_CLOSE;
+            if (sv == SV_KEEP) cl[kept++] = { cl[i].fd, now + KEEP_MS, true, false };
             else if (sv == SV_CLOSE) close(cl[i].fd);
         }
         n = kept;
+        if (p_wake) {
+            tt::ScopedLock l(jobs_lock);
+            for (; n_back; n_back--) if (n < maxc) cl[n++] = { back[n_back - 1], now + KEEP_MS, true, false }; else close(back[n_back - 1]);
+        }
         if (!(p[0].revents & POLLIN)) continue;
         for (;;) {
             /* full: requests that are here already are served first (bug: with more askers than places the oldest was closed
              * with its request unread) */
-            bool idle_one = n < maxc, waiting = false;
-            for (int i = 0; i < n && !idle_one; i++) { pollfd x = { cl[i].fd, POLLIN, 0 }; idle_one = cl[i].idle; waiting |= poll(&x, 1, 0) > 0; }
-            if (!idle_one && waiting) break;
+            bool idle_one = n < maxc, waiting = false, all_later = true;
+            for (int i = 0; i < n && !idle_one; i++) { pollfd x = { cl[i].fd, POLLIN, 0 }; idle_one = cl[i].idle; waiting |= !cl[i].later && poll(&x, 1, 0) > 0; all_later &= cl[i].later; }
+            if (!idle_one && (waiting || all_later)) break;
             int c = accept4(s, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
             if (c < 0) {
                 if (errno == EINTR || errno == ECONNABORTED) continue;
@@ -1089,10 +1174,10 @@ void *listener(void *arg)
             if (n == maxc) {   /* full: the idle one unused for longest goes (its owner connects again), without one the oldest */
                 int x = -1;
                 for (int i = 0; i < n; i++) if (cl[i].idle && (x < 0 || cl[i].deadline < cl[x].deadline)) x = i;
-                if (x < 0) x = 0;
+                if (x < 0) while (cl[++x].later) { }   /* (one is not: all_later) */
                 close(cl[x].fd); memmove(cl + x, cl + x + 1, (size_t)(--n - x) * sizeof *cl);
             }
-            cl[n++] = { c, now + 5000, false };
+            cl[n++] = { c, now + 5000, false, false };
         }
     }
 }
@@ -1168,9 +1253,8 @@ void idle_put(pid_t pid, uint64_t start, int fd)
     *to = { pid, getpid(), start, fd, ++idle_clock };
 }
 /* connects to a process's broker for a call on its threads: one that has just been started listens in a moment */
-bool connect_thread_op(int s, pid_t pid, bool once, int step = 10)
+bool connect_thread_op(int s, pid_t pid, uint64_t start, bool once, int step = 10)
 {
-    const uint64_t start = tt_proc_start(pid);
     sockaddr_un a; const socklen_t al = addr_of(pid, start, &a);
     if (!al) return false;
     set_timeouts(s, once ? WAIT_STEP_MS : 5000);
@@ -1181,6 +1265,34 @@ bool connect_thread_op(int s, pid_t pid, bool once, int step = 10)
         usleep((useconds_t)step * 1000);
     }
     return true;
+}
+/* a call on a thread of process pid (HB_THREAD, HB_TTHREAD), its CONTEXT in ctx, for TT_MT_GETCTX the answer's too. 0 or, without an
+ * answer, a Win32 error (errno: recv_answer; a process that cannot be reached is ending or gone: ERROR_ACCESS_DENIED) */
+DWORD thread_call(pid_t pid, hb_msg &m, void *ctx, size_t len, bool once, hb_msg *r)
+{
+    m.status = HB_KEEP;
+    for (;;) {
+        uint64_t start = 0;
+        int s = idle_take(pid, &start);
+        const bool kept = s >= 0;
+        if (!kept) {
+            s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+            if (s < 0) return ERROR_NOT_ENOUGH_MEMORY;
+            start = tt_proc_start(pid);
+            if (!connect_thread_op(s, pid, start, once)) { close(s); errno = ENOTCONN; return ERROR_ACCESS_DENIED; }
+        }
+        int fd = -1;
+        /* R2: the request and its CONTEXT in one record (two records failed when we were preempted between them) */
+        bool ok = send_msg(s, m, -1, ctx, len) && recv_answer(s, pid, start, r, &fd);
+        const int e = errno;
+        if (fd >= 0) close(fd);
+        const bool cut = ok && !r->status && m.handle == TT_MT_GETCTX && (!wait_readable(s, pid, start) || recv(s, ctx, len, MSG_DONTWAIT) != (ssize_t)len);
+        if (ok && !cut) { idle_put(pid, start, s); return 0; }
+        close(s);
+        if (kept && (e == ECONNRESET || e == EPIPE)) continue;   /* it had closed this one: not carried out */
+        errno = cut ? EIO : e;
+        return ERROR_ACCESS_DENIED;
+    }
 }
 int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *keep = NULL, bool *transport_err = NULL,
          void *extra = NULL, size_t extra_len = 0, size_t *extra_got = NULL, const void *req = NULL, size_t req_len = 0, int again = 0)
@@ -1446,6 +1558,18 @@ uint64_t tt_pidns_id(void)
     return v;
 }
 
+/* Our main thread stands at its start: what others wanted from us meanwhile (put_off_reason) comes first, then it goes on. Bug: it ran
+ * on, and the program was under way when NtSuspendProcess or DebugActiveProcess returned. Not for good (somebody can ask without end) */
+void tt_hbroker_ready(void)
+{
+    extern bool tt_dbg_attaching(void);   /* debugapi.cpp */
+    if (__atomic_exchange_n(&start_ready, true, __ATOMIC_SEQ_CST) || !__atomic_load_n(&n_later, __ATOMIC_SEQ_CST)) return;
+    __atomic_store_n(&put_off, false, __ATOMIC_SEQ_CST);
+    listener_wake();
+    const uint64_t until = now_ms() + 5000;
+    do usleep(1000);   /* (a suspend or a debugger stops us here) */
+    while ((__atomic_load_n(&n_later, __ATOMIC_SEQ_CST) || __atomic_load_n(&jobs, __ATOMIC_SEQ_CST) || tt_dbg_attaching()) && now_ms() < until);
+}
 /* started early in every process, before the parent can duplicate anything into it */
 void tt_hbroker_start(void)
 {
@@ -1477,6 +1601,7 @@ void tt_hbroker_start(void)
     }
     bool bound = !bind(s, (sockaddr *)&a, al);
     if (!bound || listen(s, 64)) { tt_log("handle broker: %s: %s\n", a.sun_path, strerror(errno)); close(s); if (bound) unlink(a.sun_path); return; }
+    start_waits_until = now_ms() + 30000;
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 128 << 10);
     if (pthread_create(&t, &at, listener, (void *)(intptr_t)s)) { close(s); unlink(a.sun_path); }
@@ -1652,32 +1777,16 @@ DWORD tt_hbroker_thread_op(pid_t pid, int op, DWORD arg, CONTEXT *c, DWORD *out)
     hb_msg m = {}; m.op = HB_THREAD; m.handle = (uint32_t)op; m.flags = arg;
     bool has_ctx = op == TT_MT_GETCTX || op == TT_MT_SETCTX;
     if (has_ctx) m.access = TT_64 ? 0x8664u : 0x14Cu;
-    int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    if (s < 0) return ERROR_NOT_ENOUGH_MEMORY;
-    /* a child that cannot be reached is ending (or gone): its thread is, as Windows says, ERROR_ACCESS_DENIED (review 106 R4) */
-    if (!connect_thread_op(s, pid, false)) { close(s); return ERROR_ACCESS_DENIED; }
     alignas(16) uint8_t tmp[sizeof(tt_ctx_ymm<CONTEXT>)];
     const size_t len = has_ctx ? tt_ctx_len(c) : 0;
     if (has_ctx) memcpy(tmp, c, len);
-    hb_msg r; int fd = -1;
-    /* R2: the request and its CONTEXT in one record (two records failed when we were preempted between them) */
-    iovec v[2] = { { &m, sizeof m }, { tmp, len } };
-    msghdr h = {}; h.msg_iov = v; h.msg_iovlen = has_ctx ? 2 : 1;
-    ssize_t sent;
-    do sent = sendmsg(s, &h, MSG_NOSIGNAL); while (sent < 0 && errno == EINTR);
-    const uint64_t start = tt_proc_start(pid);
-    bool ok = sent == (ssize_t)(sizeof m + len) && recv_answer(s, pid, start, &r, &fd);
-    if (!ok && op == TT_MT_TERMINATE && ended_by_it(op)) { r = {}; ok = true; }   /* (TT_MT_RESUME: tt_rthread_suspend) */
-    if (fd >= 0) close(fd);
-    DWORD err = ok ? (DWORD)r.status : ERROR_ACCESS_DENIED;   /* (no answer: it is ending) */
-    if (!err && op == TT_MT_GETCTX) {
-        ssize_t n = wait_readable(s, pid, start) ? recv(s, tmp, len, MSG_DONTWAIT) : -1;
-        if (n != (ssize_t)len) err = ERROR_ACCESS_DENIED;
-        else { DWORD f = c->ContextFlags; memcpy(c, tmp, len); c->ContextFlags = f; }
-    }
-    close(s);
-    if (!err) *out = r.handle;
-    return err;
+    hb_msg r = {};
+    DWORD err = thread_call(pid, m, tmp, len, false, &r);
+    if (err && op == TT_MT_TERMINATE && ended_by_it(op)) err = 0;   /* (TT_MT_RESUME: tt_rthread_suspend) */
+    if (err || (err = (DWORD)r.status)) return err;
+    if (op == TT_MT_GETCTX) { DWORD f = c->ContextFlags; memcpy(c, tmp, len); c->ContextFlags = f; }
+    *out = r.handle;
+    return 0;
 }
 /* the embed channel for our window child, a child of another process's window parent (xembed.cpp), -1 on failure */
 static int window_embed(pid_t pid, uint32_t child, uint32_t parent, uint32_t via)
@@ -1709,28 +1818,13 @@ DWORD tt_hbroker_tthread(pid_t pid, DWORD tid, int op, DWORD arg, void *ctx, uin
     if (has_ctx && (!ctx || ctx_size > 2048)) return ERROR_INVALID_PARAMETER;
     bool brief = (op == TT_MT_INFO && arg == 1);
     if (brief && tt_proc_stopped(pid)) return ERROR_ACCESS_DENIED;
-    int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    if (s < 0) return ERROR_NOT_ENOUGH_MEMORY;
-    if (!connect_thread_op(s, pid, brief)) { close(s); return ERROR_ACCESS_DENIED; }   /* gone or ending */
     alignas(16) uint8_t tmp[2048];
     if (has_ctx) memcpy(tmp, ctx, ctx_size);
-    iovec v[2] = { { &m, sizeof m }, { tmp, ctx_size } };
-    msghdr h = {}; h.msg_iov = v; h.msg_iovlen = has_ctx ? 2 : 1;
-    ssize_t sent;
-    do sent = sendmsg(s, &h, MSG_NOSIGNAL); while (sent < 0 && errno == EINTR);
-    hb_msg r; int fd = -1;
-    const uint64_t start = tt_proc_start(pid);
-    bool ok = sent == (ssize_t)(sizeof m + (has_ctx ? ctx_size : 0)) && recv_answer(s, pid, start, &r, &fd);
-    if (!ok && ended_by_it(op)) { r = {}; r.handle = op == TT_MT_RESUME; ok = true; }   /* (a thread that did it was suspended once) */
-    if (fd >= 0) close(fd);
-    DWORD err = ok ? (DWORD)r.status : ERROR_ACCESS_DENIED;
-    if (!err && op == TT_MT_GETCTX) {
-        ssize_t got = wait_readable(s, pid, start) ? recv(s, tmp, ctx_size, MSG_DONTWAIT) : -1;
-        if (got != (ssize_t)ctx_size) err = ERROR_ACCESS_DENIED;
-        else { DWORD f; memcpy(&f, (uint8_t *)ctx + (machine == 0x8664u ? 0x30 : 0), 4); memcpy(ctx, tmp, ctx_size); memcpy((uint8_t *)ctx + (machine == 0x8664u ? 0x30 : 0), &f, 4); }
-    }
-    close(s);
-    if (err) return err;
+    hb_msg r = {};
+    DWORD err = thread_call(pid, m, tmp, has_ctx ? ctx_size : 0, brief, &r);
+    if (err && ended_by_it(op)) { err = 0; r = {}; r.handle = op == TT_MT_RESUME; }   /* (a thread that did it was suspended once) */
+    if (err || (err = (DWORD)r.status)) return err;
+    if (op == TT_MT_GETCTX) { DWORD f; memcpy(&f, (uint8_t *)ctx + (machine == 0x8664u ? 0x30 : 0), 4); memcpy(ctx, tmp, ctx_size); memcpy((uint8_t *)ctx + (machine == 0x8664u ? 0x30 : 0), &f, 4); }
     if (out) *out = r.handle;
     if (op == TT_MT_INFO && info) memcpy(info, r.path, sizeof *info);
     if (op == TT_MT_LIST && list && n) {
@@ -1819,8 +1913,9 @@ bool tt_hbroker_job_lifeline(pid_t pid, int fd)
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (s < 0) return false;
     hb_msg m = {}; m.op = HB_JOB; m.flags = JOB_LIFELINE;
-    const bool ok = connect_thread_op(s, pid, false, 1) && send_msg(s, m, fd);
-    if (ok) wait_readable(s, pid, tt_proc_start(pid));
+    const uint64_t start = tt_proc_start(pid);
+    const bool ok = connect_thread_op(s, pid, start, false, 1) && send_msg(s, m, fd);
+    if (ok) wait_readable(s, pid, start);
     close(s);
     return ok;
 }
