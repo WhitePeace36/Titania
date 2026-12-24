@@ -481,6 +481,7 @@ static inline xheap *xh_chunk_heap_raw(const xchunk *c)
     return (xheap *)((d1 >> 16) << 16);
 }
 #endif
+static inline size_t xh_free_size(const xchunk *c) { return c->size & ~(XALIGN - 1); }   /* (one that lies in a bin) */
 static inline xchunk *xh_next(xchunk *c) { return (xchunk *)((uint8_t *)c + xh_csize(c)); }
 static inline xchunk *xh_prev(xchunk *c) { return (xchunk *)((uint8_t *)c - ((size_t *)c)[-1]); }   /* when !PINUSE */
 static inline uint8_t *xh_seg_base(const xseg *s, const xheap *h) { return s == &h->seg0 ? (uint8_t *)h : s->base; }
@@ -747,9 +748,10 @@ static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
     }
     return NULL;
 }
-/* a new segment with room for a chunk of `need` bytes: its one free chunk (lock held). room: address space behind a big block
- * that it can grow into (xh_commit_more), if there is that much. fresh: its pages are zero */
-static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, size_t room = 0)
+/* a new segment with room for a chunk of `need` bytes, not in the heap yet; NULL: none. Without the heap's lock (bug: every other
+ * thread waited while the system mapped it). room: address space behind a big block that it can grow into (xh_commit_more), if there
+ * is that much. fresh: its pages are zero */
+static __attribute__((noinline)) xseg *xh_map_seg(xheap *h, size_t need, bool *fresh, size_t room = 0)
 {
     if (need > (size_t)-1 / 2 || h->fixed || (h->external_base && !(h->flags & HEAP_GROWABLE_))) return NULL;
     static constexpr size_t XSEG_MAX_GROW = 0xFD0000;   /* Windows max subheap grow size */
@@ -758,15 +760,9 @@ static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, size_t room = 0)
     bool vblk = need > XFIXED_MAX;
     size_t seg_hdr = vblk ? XVBLK_OFF : XSEG;
     size_t want = need + seg_hdr + XFENCE, min_sz = (want + 0xFFFF) & ~(size_t)0xFFFF;
-    size_t g = h->next_grow ? h->next_grow : XSEG_MIN;
+    size_t g = __atomic_load_n(&h->next_grow, __ATOMIC_RELAXED);
     size_t sz = vblk ? min_sz + (room & ~(size_t)0xFFFF) : min_sz >= g ? min_sz : g;
     DWORD err = 0;
-    if (h->nsegs == h->segs_cap) {
-        unsigned cap = h->segs_cap ? h->segs_cap * 2 : 16;
-        xseg_at *at = (xseg_at *)realloc(h->segs, cap * sizeof *at);
-        if (!at) return NULL;
-        h->segs = at; h->segs_cap = cap;
-    }
     const DWORD type = h->is_process && !(vblk && room) ? MEM_RESERVE | MEM_COMMIT : MEM_RESERVE;
     size_t commit_sz = 0x1000 + ((need + 0xFFFu) & ~(size_t)0xFFFu);
     if (commit_sz < ((want + 0xFFFu) & ~(size_t)0xFFFu)) commit_sz = (want + 0xFFFu) & ~(size_t)0xFFFu;
@@ -790,8 +786,20 @@ static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, size_t room = 0)
         s->base = base; s->gen = h->gen;
         *fresh = true;
     }
-    if (*fresh && !h->is_process && !vblk && sz >= g) h->next_grow = g < XSEG_MAX_GROW / 2 ? g * 2 : XSEG_MAX_GROW;
-    s->size = commit_sz; s->reserved = sz; s->hdr_off = seg_hdr;   /* append at tail so HeapWalk preserves creation order */
+    if (*fresh && !h->is_process && !vblk && sz >= g) __atomic_store_n(&h->next_grow, g < XSEG_MAX_GROW / 2 ? g * 2 : XSEG_MAX_GROW, __ATOMIC_RELAXED);
+    s->size = commit_sz; s->reserved = sz; s->hdr_off = seg_hdr;
+    return s;
+}
+/* it becomes one of the heap's: its one free chunk (lock held) */
+static xchunk *xh_link_seg(xheap *h, xseg *s)
+{
+    if (h->nsegs == h->segs_cap) {
+        unsigned cap = h->segs_cap ? h->segs_cap * 2 : 16;
+        xseg_at *at = (xseg_at *)realloc(h->segs, cap * sizeof *at);
+        if (!at) { s->next = h->dead_segs; h->dead_segs = s; return NULL; }
+        h->segs = at; h->segs_cap = cap;
+    }
+    /* append at tail so HeapWalk preserves creation order */
     xseg *tail = h->seg0.prev ? h->seg0.prev : &h->seg0;
     s->prev = tail; s->next = NULL;
     tail->next = s;
@@ -800,7 +808,15 @@ static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, size_t room = 0)
     memmove(h->segs + at + 1, h->segs + at, (h->nsegs++ - at) * sizeof *h->segs);
     h->segs[at] = { (uintptr_t)xh_seg_base(s, h), s };
     h->walk_seg = NULL;
-    return xh_format(h, s, seg_hdr, commit_sz - seg_hdr - XFENCE);
+    return xh_format(h, s, s->hdr_off, s->size - s->hdr_off - XFENCE);
+}
+/* the heap grows for a chunk of `need` bytes; its lock is let go meanwhile */
+static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, xh_held &held)
+{
+    xh_leave(h, held);
+    xseg *s = xh_map_seg(h, need, fresh);
+    held = xh_enter(h);
+    return s ? xh_link_seg(h, s) : NULL;
 }
 /* split a free or unsplit chunk `c` of total size `csz` into `need` + free remainder (if >= XMIN); returns final size of `c` */
 static size_t xh_split_raw(xheap *h, xchunk *c, size_t csz, size_t need)
@@ -1019,7 +1035,7 @@ static xchunk *xh_fit(xheap *h, unsigned b, size_t need, size_t looks)
     return NULL;
 }
 /* a chunk of `need` bytes from the heap itself, under its lock; NULL when there is no room. */
-__attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n, bool *fresh_out, size_t room)
+__attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n, bool *fresh_out)
 {
     unsigned b = xh_bin(need);
     xh_held taken = xh_enter(h);
@@ -1033,37 +1049,45 @@ __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n
         if (fresh_out) *fresh_out = false;
         return c;
     }
-    const bool want_vblk = (need > XFIXED_MAX && !h->fixed);
+    const bool one_size = need < XFAST_MAX;
 search:
     unsigned from_bin = b;
-    if (want_vblk) {
-        c = xh_grow(h, need, &fresh, room); from_bin = XNBINS;
-    } else {
-        const bool one_size = need < XFAST_MAX;
-        c = one_size ? h->bins[b] : xh_fit(h, b, need, 16);
-        if (!c) { int nb = xh_next_bin(h, b + 1); if (nb >= 0) { c = h->bins[nb]; from_bin = (unsigned)nb; } }   /* every chunk there is bigger */
-        if (!c && !one_size) c = xh_fit(h, b, need, (size_t)-1);   /* the heap grows only when none fits */
-        if (!c && h->nfast) { xh_consolidate(h); goto search; }
-        if (!c && xtb_drain(h)) goto search;
-        if (!c) { c = xh_grow_commit(h, need, taken); from_bin = XNBINS; }
-        if (!c) { c = xh_grow(h, need, &fresh); from_bin = XNBINS; }
-    }
+    c = one_size ? h->bins[b] : xh_fit(h, b, need, 16);
+    if (!c) { int nb = xh_next_bin(h, b + 1); if (nb >= 0) { c = h->bins[nb]; from_bin = (unsigned)nb; } }   /* every chunk there is bigger */
+    if (!c && !one_size) c = xh_fit(h, b, need, (size_t)-1);   /* the heap grows only when none fits */
+    if (!c && h->nfast) { xh_consolidate(h); goto search; }
+    if (!c && xtb_drain(h)) goto search;
+    if (!c) { c = xh_grow_commit(h, need, taken); from_bin = XNBINS; }
+    if (!c) c = xh_grow(h, need, &fresh, taken);
     if (!c) { xh_leave(h, taken); return NULL; }
     if (!xh_unlink(h, c)) {
         if (from_bin < XNBINS) {
             h->bins[from_bin] = NULL;
             h->map[from_bin / 64] &= ~(1ull << (from_bin % 64));
         }
-        c = xh_grow(h, need, &fresh);
+        c = xh_grow(h, need, &fresh, taken);
         if (!c || !xh_unlink(h, c)) { xh_leave(h, taken); return NULL; }
     }
     if (h->spare && c == xh_first(h->spare, h)) h->spare = NULL;   /* the spare is in use again */
-    size_t csz = xh_csize(c);
-    if (!want_vblk) csz = xh_split_raw(h, c, csz, need);
-    xh_set_inuse(c, csz, n, h, want_vblk);
+    size_t csz = xh_split_raw(h, c, xh_free_size(c), need);
+    xh_set_inuse(c, csz, n, h, false);
     xh_or_size((xchunk *)((uint8_t *)c + csz), XH_PINUSE);
     xh_leave(h, taken);
     if (fresh_out) *fresh_out = fresh;
+    return c;
+}
+/* a big block, in a segment of its own */
+static __attribute__((noinline)) xchunk *xh_take_big(xheap *h, size_t need, size_t n, bool *fresh, size_t room)
+{
+    xseg *s = xh_map_seg(h, need, fresh, room);
+    if (!s) return NULL;
+    xh_held taken = xh_enter(h);
+    xchunk *c = xh_link_seg(h, s);
+    if (c && xh_unlink(h, c)) {
+        xh_set_inuse(c, xh_free_size(c), n, h, true);
+        xh_or_size(xh_fence(s, h), XH_PINUSE);
+    } else c = NULL;
+    xh_leave(h, taken);
     return c;
 }
 static inline void *xh_alloc_raw(xheap *h, size_t n, bool zero, size_t room = 0)
@@ -1079,10 +1103,10 @@ static inline void *xh_alloc_raw(xheap *h, size_t n, bool zero, size_t room = 0)
         t->bin[need >> XSHIFT] = xh_fast_next(c); t->n[need >> XSHIFT]--; t->total--;
         p = (uint8_t *)c + XHDR;
         xh_revive(c, n);
-    } else if (need >= XTB_MIN && need <= XFIXED_MAX && __atomic_load_n(&h->waits, __ATOMIC_RELAXED) >= XTB_WAITS && (c = xtb_take(h, need, n))) {
-        p = (uint8_t *)c + XHDR;
     } else {
-        if (!(c = xh_take(h, need, n, &fresh, room))) return NULL;
+        if (need > XFIXED_MAX && !h->fixed) c = xh_take_big(h, need, n, &fresh, room);
+        else if (need < XTB_MIN || __atomic_load_n(&h->waits, __ATOMIC_RELAXED) < XTB_WAITS || !(c = xtb_take(h, need, n))) c = xh_take(h, need, n, &fresh);
+        if (!c) return NULL;
         p = (uint8_t *)c + XHDR;
     }
     if (zero || fresh) {
@@ -1920,9 +1944,11 @@ static __attribute__((noinline, cold)) bool xh_kept_drop(unsigned gen)
 /* the program's own allocation finds no room (tt_vm_away_wait): whether kept segments went back to the system */
 bool tt_heap_give_room(void) { return xh_kept_drop(0); }
 /* memory for a heap; when there is no room the reserve goes first */
+static unsigned xh_map_pause;   /* ms, TitaniaHeapTest: a mapping takes that long */
 static void *xh_map(size_t size, DWORD type, DWORD prot)
 {
     DWORD err = 0;
+    if (__builtin_expect(xh_map_pause, 0)) usleep(xh_map_pause * 1000);
     void *p = tt_virtual_alloc(NULL, size, type, prot, &err);
     return p || !(lfh_reserve_drop(0) | xh_kept_drop(0)) ? p : tt_virtual_alloc(NULL, size, type, prot, &err);
 }
@@ -4941,13 +4967,15 @@ bool tt_global_owned_size(const void *p, size_t *n)
 /* test hook (TITANIA_TEST_HOOKS=1, test_heap_threads_1440.exe). 0: how often calls took a lock on the heap's small blocks
  * since it was made, 1: how often a thread gave up its cache of a private heap for another heap, 2: how often one looked
  * whether the heaps of its caches are still there (both from the first question on), 3: how many
- * larger chunks this thread keeps, 4: how often one had to wait for it (counted up to 64) */
+ * larger chunks this thread keeps, 4: how often one had to wait for it (counted up to 64), 5 and 6: from now on memory for a heap takes
+ * 200 ms to map, or no longer */
 static WINAPI LONGLONG tt_TitaniaHeapTest(HANDLE h, int op)
 {
     xheap *x = xheap_lookup(h);
     LONGLONG n = 0;
     if (op == 1 || op == 2) lfh_tc_counts = true;
     if (op == 1 || op == 2) return __atomic_load_n(op == 1 ? &lfh_tc_evictions : &lfh_tc_looks, __ATOMIC_RELAXED);
+    if (op == 5 || op == 6) { xh_map_pause = op == 5 ? 200 : 0; return 0; }
     if (!x || (op && op != 3 && op != 4)) return -1;
     if (op == 3) return xtc_p ? xtc_p->nbig : 0;
     if (op == 4) return __atomic_load_n(&x->waits, __ATOMIC_RELAXED);
