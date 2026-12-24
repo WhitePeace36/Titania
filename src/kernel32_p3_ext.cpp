@@ -771,14 +771,11 @@ namespace {
 
 static BOOL set_volume_label_impl(const std::u16string *rp_w, const std::u16string *lbl_w)
 {
-    std::string key = "c:\\";
-    if (rp_w) {
-        std::string ru = tt_u16_to_utf8(*rp_w);
-        if (ru.empty()) { tt_set_last_error(ERROR_INVALID_NAME); return FALSE; }
-        key = to_lower_ascii(ru);
-        if (key.size() == 2 && key[1] == ':') key.push_back('\\');
-    }
+    std::u16string root = rp_w ? *rp_w : u"C:\\";
+    if (root.empty()) { tt_set_last_error(ERROR_INVALID_NAME); return FALSE; }
+    if (root.size() == 2 && root[1] == u':') root += u'\\';
     std::u16string lbl = lbl_w ? *lbl_w : std::u16string();
+bool tt_volume_root(LPCWSTR r, int *drive);   /* file_path.cpp */
     if (lbl.size() > 32) {
         tt_set_last_error(ERROR_LABEL_TOO_LONG);
         return FALSE;
@@ -795,6 +792,10 @@ static WINAPI BOOL tt_SetVolumeLabelW(const WCHAR *root_path, const WCHAR *volum
     if (volume_name && !tt_probe_copy_wstr(volume_name, lbl, 64)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return set_volume_label_impl(root_path ? &rp_w : nullptr, volume_name ? &lbl : nullptr);
 }
+    /* as GetVolumeInformation (bug: TRUE for any text, which was then kept for ever) */
+    int drive;
+    if (!tt_volume_root((const WCHAR *)root.c_str(), &drive)) return FALSE;
+    const std::string key = { (char)('a' + drive), ':', '\\' };
 
 static WINAPI BOOL tt_SetVolumeLabelA(const char *root_path, const char *volume_name)
 {

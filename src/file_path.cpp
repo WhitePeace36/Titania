@@ -2129,7 +2129,7 @@ static WINAPI LONG tt_GetDiskSpaceInformationA(LPCSTR p, DISK_SPACE_INFORMATION_
  * The serial is the one the file APIs report for files on the volume (src/fingerprint.cpp; bug: 0x48434C4E for
  * every drive of every machine while GetFileInformationByHandle said st_dev). No trailing backslash:
  * ERROR_INVALID_NAME; a directory below the root: ERROR_DIR_NOT_ROOT; no such drive: ERROR_PATH_NOT_FOUND. */
-static __attribute__((noinline)) bool volume_root(LPCWSTR r, int *drive)
+__attribute__((noinline)) bool tt_volume_root(LPCWSTR r, int *drive)   /* false: the last error */
 {
     WCHAR cur[MAX_PATH * 4];
     if (!r) {
@@ -2238,7 +2238,7 @@ static __attribute__((noinline)) DWORD drive_serial(int d)
 static WINAPI BOOL tt_GetVolumeInformationW(LPCWSTR r, LPWSTR name, DWORD nl, DWORD *serial, DWORD *maxc, DWORD *flags, LPWSTR fs, DWORD fl)
 {
     int d;
-    if (!volume_root(r, &d)) return FALSE;
+    if (!tt_volume_root(r, &d)) return FALSE;
     extern bool tt_lookup_custom_vol_label(const char *root_path, std::u16string &label_out);
     char root_key[4] = { (char)('a' + d), ':', '\\', 0 };
     std::u16string lbl;
