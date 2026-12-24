@@ -241,7 +241,7 @@ const char *const image_dlls[] = {
 #endif
     "iprop", "xolehlp", "actxprxy", "dispex", "mtxdm", "rometadata",
     "comctl32", "comdlg32", "oledlg", "msimg32", "usp10", "propsys", "mfplat", "mfreadwrite", "wmvcore", "wmasf", "mf", "evr",
-    "mfmediaengine", "mfplay", "mfsrcsnk", "mfasfsrcsnk", "mfmp4srcsnk", "mfh264enc", "msmpeg2vdec", "mp3dmod", "msauddecmft", "mfksproxy", "mfsensorgroup", "rtworkq", "winspool.drv", "spoolss", "localspl", "winprint", "localui", "printui", "prntvpt", "xpsprint", "xpssvcs", "t2embed", "fontsub", "fntcache", "msls31", "wing32", "dciman32", "compstui", "magnification", "icmui", "dwrite", "d2d1", "dcomp", "windowscodecs", "windowscodecsext", "shdocvw", "uiautomationcore", "ninput", "oleacc", "coremessaging", "twinapi.appcore", "setupapi", "updspapi",
+    "mfmediaengine", "mfplay", "mfsrcsnk", "mfasfsrcsnk", "mfmp4srcsnk", "mfh264enc", "msmpeg2vdec", "msvproc", "mp3dmod", "msauddecmft", "mfksproxy", "mfsensorgroup", "rtworkq", "winspool.drv", "spoolss", "localspl", "winprint", "localui", "printui", "prntvpt", "xpsprint", "xpssvcs", "t2embed", "fontsub", "fntcache", "msls31", "wing32", "dciman32", "compstui", "magnification", "icmui", "dwrite", "d2d1", "dcomp", "windowscodecs", "windowscodecsext", "shdocvw", "uiautomationcore", "ninput", "oleacc", "coremessaging", "twinapi.appcore", "setupapi", "updspapi",
     "advpack", "sfc", "sfc_os", "difxapi", "newdev", "dbghelp", "dbgeng", "imagehlp", "wer", "faultrep", "msi", "msisip", "mspatcha", "mstask",
 #ifdef __x86_64__
     "qmgr",

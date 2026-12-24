@@ -553,7 +553,65 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         else if (pkt_) av.av_packet_unref(pkt_);   /* left behind by an exception while it was filled */
         return pkt_;
     }
-    bool is_d3d11_capable() const { return info_->video && info_->decoder; }
+    bool is_d3d11_capable() const { return (info_->video && info_->decoder) || is_videoproc(); }
+    static bool lock_2d_buf(IMFMediaBuffer_ *b, DWORD lock_flags, tt::CallRefs &refs,
+                            IMF2DBuffer_ **out_b2, BYTE **scan0, LONG *pitch, bool *out_has_bounds, BYTE **out_start, DWORD *out_cap)
+    {
+        *out_b2 = nullptr; *scan0 = nullptr; *pitch = 0; *out_has_bounds = false; *out_start = nullptr; *out_cap = 0;
+        IMF2DBuffer2_ *b22 = nullptr;
+        if (b->QueryInterface(IID_IMF2DBuffer2, (void **)&b22) >= 0 && b22) {
+            refs.hold(b22);
+            BYTE *start = nullptr; DWORD len = 0;
+            if (b22->Lock2DSize(lock_flags, scan0, pitch, &start, &len) >= 0) {
+                refs.locked2d(b22);
+                *out_b2 = b22;
+                *out_has_bounds = true;
+                *out_start = start;
+                *out_cap = len;
+                return true;
+            }
+        }
+        IMF2DBuffer_ *b2 = nullptr;
+        if (b->QueryInterface(IID_IMF2DBuffer, (void **)&b2) >= 0 && b2) {
+            refs.hold(b2);
+            if (b2->Lock2D(scan0, pitch) >= 0) {
+                refs.locked2d(b2);
+                DWORD cap = 0;
+                if (b->GetMaxLength(&cap) < 0 || !cap) b2->GetContiguousLength(&cap);
+                *out_b2 = b2;
+                *out_cap = cap;
+                return true;
+            }
+        }
+        return false;
+    }
+    static bool buf_2d_bounds_ok(const BYTE *scan0, LONG pitch, int rows, uint64_t row_bytes, uint64_t planar_span,
+                                 bool has_bounds, const BYTE *start, DWORD cap, const BYTE **out_lo, uint64_t *out_span)
+    {
+        if (!scan0 || pitch == 0 || pitch == (LONG)0x80000000L || rows <= 0 || row_bytes == 0) return false;
+        uint64_t abs_p = pitch > 0 ? (uint64_t)pitch : (uint64_t)(-(int64_t)pitch);
+        if (abs_p < row_bytes) return false;
+        uint64_t span = planar_span ? planar_span : ((uint64_t)(rows - 1) * abs_p + row_bytes);
+        uint64_t need = planar_span ? planar_span : (abs_p * (uint64_t)rows);
+        if (span > 0x40000000ull || need > 0x40000000ull) return false;
+        const BYTE *lo = scan0;
+        if (pitch < 0) {
+            if (planar_span) return false;
+            uint64_t back = (uint64_t)(rows - 1) * abs_p;
+            if ((uintptr_t)scan0 < (uintptr_t)back) return false;
+            lo = scan0 - (ptrdiff_t)back;
+        }
+        if (has_bounds) {
+            if (!start || cap == 0 || (uintptr_t)lo < (uintptr_t)start) return false;
+            uint64_t off = (uint64_t)((uintptr_t)lo - (uintptr_t)start);
+            if (off > (uint64_t)cap || span > (uint64_t)cap - off) return false;
+        } else if (cap && need > (uint64_t)cap) {
+            return false;
+        }
+        if (out_lo) *out_lo = lo;
+        if (out_span) *out_span = span;
+        return true;
+    }
     static UINT dxgi_format_for_subtype(const GUID &sub)
     {
         if (tt_guid_eq(sub, MFVideoFormat_NV12)) return DXGI_NV12_;
@@ -789,51 +847,41 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             }
             f->format = pix;
             IMF2DBuffer_ *b2 = nullptr;
-            BYTE *scan0 = nullptr; LONG pitch = 0;
-            if (is_videoproc() && f->width > 0 && f->height > 0 && b->QueryInterface(IID_IMF2DBuffer, (void **)&b2) >= 0 && b2) {
-                refs.hold(b2);
-                bool ok = b2->Lock2D(&scan0, &pitch) >= 0;
-                if (ok) refs.locked2d(b2);
-                if (ok && scan0 && pitch != 0) {
-                    int exp_lines[4] = {};
-                    av.av_image_fill_linesizes(exp_lines, pix, f->width);
-                    int64_t abs_pitch = pitch >= 0 ? (int64_t)pitch : -(int64_t)pitch;
-                    bool pitch_ok = false;
-                    if (pix == AV_PIX_FMT_NV12 || pix == AV_PIX_FMT_YUV420P) {
-                        pitch_ok = (pitch > 0 && (int64_t)pitch >= ((int64_t)f->width + 1) / 2 * 2);
-                    } else if (exp_lines[1] == 0) {
-                        pitch_ok = (exp_lines[0] > 0 && abs_pitch >= exp_lines[0]);
-                    }
-                    DWORD bcap = 0;
-                    if (b->GetMaxLength(&bcap) < 0 || !bcap) b2->GetContiguousLength(&bcap);
-                    uint64_t need2d = 0;
-                    if (pix == AV_PIX_FMT_NV12)
-                        need2d = (uint64_t)abs_pitch * (uint64_t)(f->height + (f->height + 1) / 2);
-                    else if (pix == AV_PIX_FMT_YUV420P)
-                        need2d = (uint64_t)abs_pitch * (uint64_t)f->height + (uint64_t)(abs_pitch / 2) * (uint64_t)((f->height + 1) / 2) * 2ull;
-                    else
-                        need2d = (uint64_t)abs_pitch * (uint64_t)f->height;
-                    if (pitch_ok && (!bcap || need2d <= bcap)) {
-                        *locked = b2;
-                        if (!(scan0 = tt_av_guard_2d(pix, f->width, f->height, scan0, pitch, src_copy_))) return false;
-                        memset(f->data, 0, sizeof f->data);
-                        memset(f->linesize, 0, sizeof f->linesize);
-                        f->data[0] = scan0;
-                        f->linesize[0] = (int)pitch;
-                        if (pix == AV_PIX_FMT_NV12) {
-                            f->data[1] = scan0 + (ptrdiff_t)pitch * f->height;
-                            f->linesize[1] = (int)pitch;
-                        } else if (pix == AV_PIX_FMT_YUV420P) {
-                            uint8_t *p1 = scan0 + (ptrdiff_t)pitch * f->height;
-                            uint8_t *p2 = p1 + (ptrdiff_t)(pitch / 2) * ((f->height + 1) / 2);
-                            f->data[1] = swap ? p2 : p1;
-                            f->data[2] = swap ? p1 : p2;
-                            f->linesize[1] = f->linesize[2] = (int)(pitch / 2);
-                        }
-                        return true;
-                    }
+            BYTE *scan0 = nullptr, *bstart = nullptr; LONG pitch = 0; DWORD bcap = 0; bool has_bounds = false;
+            if (is_videoproc() && f->width > 0 && f->height > 0 && lock_2d_buf(b, 1 /* LOCK_READ */, refs, &b2, &scan0, &pitch, &has_bounds, &bstart, &bcap)) {
+                int exp_lines[4] = {};
+                av.av_image_fill_linesizes(exp_lines, pix, f->width);
+                uint64_t rb = 0, pspan = 0;
+                uint64_t abs_p = (pitch != 0 && pitch != (LONG)0x80000000L) ? (pitch > 0 ? (uint64_t)pitch : (uint64_t)(-(int64_t)pitch)) : 0;
+                if (pix == AV_PIX_FMT_NV12) {
+                    rb = (uint64_t)((f->width + 1) & ~1);
+                    pspan = abs_p * (uint64_t)(f->height + (f->height + 1) / 2);
+                } else if (pix == AV_PIX_FMT_YUV420P) {
+                    rb = (uint64_t)((f->width + 1) & ~1);
+                    pspan = abs_p * (uint64_t)f->height + (abs_p / 2) * (uint64_t)((f->height + 1) / 2) * 2ull;
+                } else if (exp_lines[1] == 0 && exp_lines[0] > 0) {
+                    rb = (uint64_t)exp_lines[0];
                 }
-                if (ok) refs.undo(b2);
+                if (buf_2d_bounds_ok(scan0, pitch, f->height, rb, pspan, has_bounds, bstart, bcap, nullptr, nullptr)) {
+                    *locked = b2;
+                    if (!(scan0 = tt_av_guard_2d(pix, f->width, f->height, scan0, pitch, src_copy_))) return false;
+                    memset(f->data, 0, sizeof f->data);
+                    memset(f->linesize, 0, sizeof f->linesize);
+                    f->data[0] = scan0;
+                    f->linesize[0] = (int)pitch;
+                    if (pix == AV_PIX_FMT_NV12) {
+                        f->data[1] = scan0 + (ptrdiff_t)pitch * f->height;
+                        f->linesize[1] = (int)pitch;
+                    } else if (pix == AV_PIX_FMT_YUV420P) {
+                        uint8_t *p1 = scan0 + (ptrdiff_t)pitch * f->height;
+                        uint8_t *p2 = p1 + (ptrdiff_t)(pitch / 2) * ((f->height + 1) / 2);
+                        f->data[1] = swap ? p2 : p1;
+                        f->data[2] = swap ? p1 : p2;
+                        f->linesize[1] = f->linesize[2] = (int)(pitch / 2);
+                    }
+                    return true;
+                }
+                refs.undo(b2);
             }
             BYTE *p = nullptr; DWORD len = 0, max_len = 0;
             if (b->Lock(&p, &max_len, &len) < 0) return false;
@@ -1213,6 +1261,326 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         has_pending_ = false;
         return hr;
     }
+    static int sw_pix_bpp(AVPixelFormat pix)
+    {
+        if (pix == AV_PIX_FMT_BGRA || pix == AV_PIX_FMT_BGR0) return 4;
+        if (pix == AV_PIX_FMT_BGR24) return 3;
+        if (pix == AV_PIX_FMT_RGB565LE || pix == AV_PIX_FMT_RGB555LE || pix == AV_PIX_FMT_YUYV422 || pix == AV_PIX_FMT_UYVY422) return 2;
+        return 0;
+    }
+    static bool sw_is_422(AVPixelFormat pix) { return pix == AV_PIX_FMT_YUYV422 || pix == AV_PIX_FMT_UYVY422; }
+    static uint64_t sw_row_bytes(AVPixelFormat pix, int w)
+    {
+        if (w <= 0) return 0;
+        if (sw_is_422(pix)) return (uint64_t)((w + 1) / 2) * 4ull;
+        int bpp = sw_pix_bpp(pix);
+        return bpp > 0 ? (uint64_t)w * (uint64_t)bpp : 0;
+    }
+    static uint64_t sw_pix_bytes(AVPixelFormat pix, int w, int h)
+    {
+        if (w <= 0 || h <= 0) return 0;
+        uint64_t rb = sw_row_bytes(pix, w);
+        if (rb > 0) return rb * (uint64_t)h;
+        if (pix == AV_PIX_FMT_NV12) return (uint64_t)w * (uint64_t)h + (uint64_t)((w + 1) & ~1) * (uint64_t)((h + 1) / 2);
+        if (pix == AV_PIX_FMT_YUV420P) return (uint64_t)w * (uint64_t)h + 2ull * (uint64_t)((w + 1) / 2) * (uint64_t)((h + 1) / 2);
+        return 0;
+    }
+    static inline uint8_t sw_clamp(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
+    static inline void sw_yuv_to_bgra(uint8_t yv, uint8_t uv, uint8_t vv, uint8_t *dst)
+    {
+        int c = (int)yv - 16, d = (int)uv - 128, e = (int)vv - 128;
+        dst[0] = sw_clamp((298 * c + 516 * d + 128) >> 8);
+        dst[1] = sw_clamp((298 * c - 100 * d - 208 * e + 128) >> 8);
+        dst[2] = sw_clamp((298 * c + 409 * e + 128) >> 8);
+        dst[3] = 255;
+    }
+    static inline void sw_bgra_to_yuv(const uint8_t *p, uint8_t *yv, uint8_t *uv, uint8_t *vv)
+    {
+        int b = p[0], g = p[1], r = p[2];
+        *yv = sw_clamp(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+        *uv = sw_clamp(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+        *vv = sw_clamp(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+    }
+    /* Software VideoProcessorMFT fallback when FFmpeg/libswscale is absent (e.g. i386). */
+    HRESULT vp_sw_convert(IMFSample_ **out, tt::CallRefs &refs, bool flip, LONGLONG ts)
+    {
+        GUID isub{}; ULONGLONG ifs = 0;
+        if (in_->GetGUID(MF_MT_SUBTYPE, &isub) < 0 || in_->GetUINT64(MF_MT_FRAME_SIZE, &ifs) < 0) return E_INVALIDARG;
+        int iw = (int)(UINT32)(ifs >> 32), ih = (int)(UINT32)ifs;
+        int ow = conv_.w, oh = conv_.h;
+        if (iw <= 0 || ih <= 0 || iw > 16384 || ih > 16384 || ow <= 0 || oh <= 0 || ow > 16384 || oh > 16384)
+            return E_INVALIDARG;
+        bool in_swap = false;
+        AVPixelFormat in_pix = tt_av_pixel_format(isub, &in_swap);
+        AVPixelFormat out_pix = conv_.pix;
+        uint64_t in_need = sw_pix_bytes(in_pix, iw, ih);
+        uint64_t out_need = sw_pix_bytes(out_pix, ow, oh);
+        if (!in_need || !out_need || in_need > 0x40000000ull || out_need > 0x40000000ull) return E_NOTIMPL;
+
+        LONGLONG dur = 0;
+        bool has_dur = raw_->GetSampleDuration(&dur) >= 0;
+        IMFMediaBuffer_ *ib = nullptr;
+        HRESULT hr = raw_->ConvertToContiguousBuffer(&ib);
+        if (hr < 0 || !ib) return hr < 0 ? hr : E_FAIL;
+        refs.hold(ib);
+
+        int in_bpp = sw_pix_bpp(in_pix), out_bpp = sw_pix_bpp(out_pix);
+        IMF2DBuffer_ *ib2 = nullptr;
+        BYTE *sp = nullptr, *bstart = nullptr; LONG spitch = 0, s_uvpitch = 0; DWORD bcap = 0; bool has_bounds = false;
+        void *locked = nullptr;
+        bool ok_in = false;
+        if (lock_2d_buf(ib, 1 /* LOCK_READ */, refs, &ib2, &sp, &spitch, &has_bounds, &bstart, &bcap)) {
+            uint64_t abs_sp = (spitch != 0 && spitch != (LONG)0x80000000L) ? (spitch > 0 ? (uint64_t)spitch : (uint64_t)(-(int64_t)spitch)) : 0;
+            uint64_t rb = in_bpp > 0 ? sw_row_bytes(in_pix, iw) : (uint64_t)((iw + 1) & ~1);
+            uint64_t pspan = 0;
+            if (in_pix == AV_PIX_FMT_NV12) pspan = abs_sp * (uint64_t)(ih + (ih + 1) / 2);
+            else if (in_pix == AV_PIX_FMT_YUV420P) pspan = abs_sp * (uint64_t)ih + (abs_sp / 2) * (uint64_t)((ih + 1) / 2) * 2ull;
+            const BYTE *lo = nullptr; uint64_t span = 0;
+            if (buf_2d_bounds_ok(sp, spitch, ih, rb, pspan, has_bounds, bstart, bcap, &lo, &span) && tt_mem_readable(lo, (size_t)span)) {
+                locked = ib2;
+                s_uvpitch = (in_pix == AV_PIX_FMT_NV12) ? spitch : (in_pix == AV_PIX_FMT_YUV420P ? spitch / 2 : 0);
+                ok_in = true;
+            } else {
+                refs.undo(ib2);
+            }
+        }
+        if (!ok_in) {
+            DWORD slen = 0, smax = 0;
+            if (ib->Lock(&sp, &smax, &slen) < 0 || !sp) return E_FAIL;
+            refs.locked(ib);
+            locked = ib;
+            DWORD avail = slen ? slen : smax;
+            if ((uint64_t)avail < in_need || !tt_mem_readable(sp, (size_t)in_need)) { refs.undo(locked); return E_INVALIDARG; }
+            if (in_bpp > 0) {
+                LONG row = (LONG)sw_row_bytes(in_pix, iw);
+                UINT32 stride = 0;
+                bool has_s = in_->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride) >= 0 && stride != 0;
+                bool flip_in = (has_s && (int32_t)stride < 0) || (!has_s && is_rgb_subtype(isub));
+                if (flip_in) { sp += (ptrdiff_t)row * (ih - 1); spitch = -row; }
+                else spitch = row;
+            } else {
+                spitch = (LONG)iw;
+                s_uvpitch = (in_pix == AV_PIX_FMT_NV12) ? (LONG)((iw + 1) & ~1) : (LONG)((iw + 1) / 2);
+            }
+        }
+
+        int sx = 0, sy = 0, sw = iw, sh = ih;
+        if (conv_.src_w > 0 && conv_.src_h > 0 && conv_.src_x >= 0 && conv_.src_y >= 0 &&
+            conv_.src_x + conv_.src_w <= iw && conv_.src_y + conv_.src_h <= ih) {
+            sx = conv_.src_x; sy = conv_.src_y; sw = conv_.src_w; sh = conv_.src_h;
+        }
+        int dx = 0, dy = 0, dw = ow, dh = oh;
+        if (conv_.dst_w > 0 && conv_.dst_h > 0 && conv_.dst_x >= 0 && conv_.dst_y >= 0 &&
+            conv_.dst_x + conv_.dst_w <= ow && conv_.dst_y + conv_.dst_h <= oh) {
+            dx = conv_.dst_x; dy = conv_.dst_y; dw = conv_.dst_w; dh = conv_.dst_h;
+        }
+        if (sw_is_422(in_pix)) {
+            sx &= ~1; sw &= ~1;
+            if (sw <= 0 || sx + sw > iw) { sx = 0; sw = iw & ~1; }
+            if (sw <= 0) { refs.undo(locked); return E_INVALIDARG; }
+        }
+        if (sw_is_422(out_pix)) {
+            dx &= ~1; dw &= ~1;
+            if (dw <= 0 || dx + dw > ow) { dx = 0; dw = ow & ~1; }
+            if (dw <= 0) { refs.undo(locked); return E_INVALIDARG; }
+        }
+
+        IMFSample_ *ns = nullptr; IMFMediaBuffer_ *ob = nullptr;
+        BYTE *dp = nullptr;
+        if ((hr = tt_mf_create_sample(&ns)) < 0) { refs.undo(locked); return hr; }
+        refs.hold(ns);
+        if ((hr = tt_mf_create_memory_buffer((DWORD)out_need, &ob)) < 0) { refs.undo(locked); return hr; }
+        refs.hold(ob);
+        if (ob->Lock(&dp, nullptr, nullptr) < 0 || !dp) { refs.undo(locked); return E_FAIL; }
+        refs.locked(ob);
+
+        bool same_copy = (in_pix == out_pix && in_swap == conv_.swap_uv && iw == ow && ih == oh &&
+                          !flip && conv_.src_w == 0 && conv_.dst_w == 0);
+        if (same_copy) {
+            if (in_bpp > 0) {
+                size_t rb = (size_t)sw_row_bytes(in_pix, iw);
+                for (int y = 0; y < ih; ++y) memcpy(dp + (size_t)y * rb, sp + (ptrdiff_t)y * spitch, rb);
+            } else if (in_pix == AV_PIX_FMT_NV12) {
+                int ch = (ih + 1) / 2;
+                size_t uv_rb = (size_t)((iw + 1) & ~1);
+                for (int y = 0; y < ih; ++y) memcpy(dp + (size_t)y * (size_t)iw, sp + (ptrdiff_t)y * spitch, (size_t)iw);
+                BYTE *duv = dp + (size_t)iw * (size_t)ih;
+                const BYTE *suv = sp + (ptrdiff_t)ih * spitch;
+                for (int y = 0; y < ch; ++y) memcpy(duv + (size_t)y * uv_rb, suv + (ptrdiff_t)y * s_uvpitch, uv_rb);
+            } else if (in_pix == AV_PIX_FMT_YUV420P) {
+                int cw = (iw + 1) / 2, ch = (ih + 1) / 2;
+                for (int y = 0; y < ih; ++y) memcpy(dp + (size_t)y * (size_t)iw, sp + (ptrdiff_t)y * spitch, (size_t)iw);
+                BYTE *d1 = dp + (size_t)iw * (size_t)ih, *d2 = d1 + (size_t)cw * (size_t)ch;
+                const BYTE *s1 = sp + (ptrdiff_t)ih * spitch, *s2 = s1 + (ptrdiff_t)ch * s_uvpitch;
+                for (int y = 0; y < ch; ++y) {
+                    memcpy(d1 + (size_t)y * (size_t)cw, s1 + (ptrdiff_t)y * s_uvpitch, (size_t)cw);
+                    memcpy(d2 + (size_t)y * (size_t)cw, s2 + (ptrdiff_t)y * s_uvpitch, (size_t)cw);
+                }
+            }
+        } else {
+            if ((uint64_t)sw * (uint64_t)sh * 4ull > 0x10000000ull || (uint64_t)dw * (uint64_t)dh * 4ull > 0x10000000ull) {
+                refs.undo(ob); refs.undo(locked); return E_OUTOFMEMORY;
+            }
+            uint8_t *in_bgra = (uint8_t *)calloc((size_t)sw * (size_t)sh, 4u);
+            if (!in_bgra) { refs.undo(ob); refs.undo(locked); return E_OUTOFMEMORY; }
+            refs.hold(in_bgra, free);
+            const BYTE *sp1 = nullptr, *sp2 = nullptr;
+            if (in_pix == AV_PIX_FMT_NV12) {
+                sp1 = sp + (ptrdiff_t)ih * spitch;
+            } else if (in_pix == AV_PIX_FMT_YUV420P) {
+                const BYTE *p1 = sp + (ptrdiff_t)ih * spitch;
+                const BYTE *p2 = p1 + (ptrdiff_t)((ih + 1) / 2) * s_uvpitch;
+                sp1 = in_swap ? p2 : p1;
+                sp2 = in_swap ? p1 : p2;
+            }
+            for (int y = 0; y < sh; ++y) {
+                int iy = sy + y;
+                const BYTE *sr = sp + (ptrdiff_t)iy * spitch;
+                uint8_t *dr = in_bgra + (size_t)y * (size_t)sw * 4u;
+                for (int x = 0; x < sw; ++x) {
+                    int ix = sx + x;
+                    uint8_t *q = dr + (size_t)x * 4u;
+                    if (in_pix == AV_PIX_FMT_BGRA || in_pix == AV_PIX_FMT_BGR0) {
+                        const BYTE *s = sr + (size_t)ix * 4u;
+                        q[0] = s[0]; q[1] = s[1]; q[2] = s[2]; q[3] = (in_pix == AV_PIX_FMT_BGRA) ? s[3] : 255;
+                    } else if (in_pix == AV_PIX_FMT_BGR24) {
+                        const BYTE *s = sr + (size_t)ix * 3u;
+                        q[0] = s[0]; q[1] = s[1]; q[2] = s[2]; q[3] = 255;
+                    } else if (in_pix == AV_PIX_FMT_RGB565LE) {
+                        uint16_t v = (uint16_t)sr[ix * 2] | ((uint16_t)sr[ix * 2 + 1] << 8);
+                        q[2] = (uint8_t)(((v >> 11) & 31) * 255 / 31);
+                        q[1] = (uint8_t)(((v >> 5) & 63) * 255 / 63);
+                        q[0] = (uint8_t)((v & 31) * 255 / 31); q[3] = 255;
+                    } else if (in_pix == AV_PIX_FMT_RGB555LE) {
+                        uint16_t v = (uint16_t)sr[ix * 2] | ((uint16_t)sr[ix * 2 + 1] << 8);
+                        q[2] = (uint8_t)(((v >> 10) & 31) * 255 / 31);
+                        q[1] = (uint8_t)(((v >> 5) & 31) * 255 / 31);
+                        q[0] = (uint8_t)((v & 31) * 255 / 31); q[3] = 255;
+                    } else if (sw_is_422(in_pix)) {
+                        const BYTE *pair = sr + (size_t)(ix & ~1) * 2u;
+                        uint8_t yv, uv, vv;
+                        if (in_pix == AV_PIX_FMT_YUYV422) {
+                            yv = (ix & 1) ? pair[2] : pair[0]; uv = pair[1]; vv = pair[3];
+                        } else {
+                            uv = pair[0]; yv = (ix & 1) ? pair[3] : pair[1]; vv = pair[2];
+                        }
+                        sw_yuv_to_bgra(yv, uv, vv, q);
+                    } else if (in_pix == AV_PIX_FMT_NV12) {
+                        const BYTE *uvr = sp1 + (ptrdiff_t)(iy / 2) * s_uvpitch;
+                        int cx = ix & ~1;
+                        sw_yuv_to_bgra(sr[ix], uvr[cx], uvr[cx + 1], q);
+                    } else if (in_pix == AV_PIX_FMT_YUV420P) {
+                        const BYTE *ur = sp1 + (ptrdiff_t)(iy / 2) * s_uvpitch;
+                        const BYTE *vr = sp2 + (ptrdiff_t)(iy / 2) * s_uvpitch;
+                        sw_yuv_to_bgra(sr[ix], ur[ix / 2], vr[ix / 2], q);
+                    }
+                }
+            }
+            const uint8_t *src_px = in_bgra;
+            if (sw != dw || sh != dh) {
+                uint8_t *scaled = (uint8_t *)malloc((size_t)dw * (size_t)dh * 4u);
+                if (!scaled) { refs.undo(ob); refs.undo(locked); return E_OUTOFMEMORY; }
+                refs.hold(scaled, free);
+                for (int y = 0; y < dh; ++y) {
+                    int fy = (int)(((int64_t)y * sh) / dh);
+                    const uint8_t *srow = in_bgra + (size_t)fy * (size_t)sw * 4u;
+                    uint8_t *drow = scaled + (size_t)y * (size_t)dw * 4u;
+                    for (int x = 0; x < dw; ++x) {
+                        int fx = (int)(((int64_t)x * sw) / dw);
+                        memcpy(drow + (size_t)x * 4u, srow + (size_t)fx * 4u, 4);
+                    }
+                }
+                src_px = scaled;
+            }
+            if (dx != 0 || dy != 0 || dw != ow || dh != oh) memset(dp, 0, (size_t)out_need);
+            if (out_bpp > 0) {
+                size_t rb = (size_t)sw_row_bytes(out_pix, ow);
+                for (int y = 0; y < dh; ++y) {
+                    int oy = flip ? (oh - 1 - (dy + y)) : (dy + y);
+                    BYTE *dr = dp + (size_t)oy * rb;
+                    const uint8_t *sr = src_px + (size_t)y * (size_t)dw * 4u;
+                    if (sw_is_422(out_pix)) {
+                        for (int x = 0; x + 1 < dw && (size_t)(dx + x + 2) * 2u <= rb; x += 2) {
+                            uint8_t y0, u0, v0, y1, u1, v1;
+                            sw_bgra_to_yuv(sr + (size_t)x * 4u, &y0, &u0, &v0);
+                            sw_bgra_to_yuv(sr + (size_t)(x + 1) * 4u, &y1, &u1, &v1);
+                            uint8_t um = (uint8_t)(((int)u0 + (int)u1) >> 1);
+                            uint8_t vm = (uint8_t)(((int)v0 + (int)v1) >> 1);
+                            BYTE *q = dr + (size_t)(dx + x) * 2u;
+                            if (out_pix == AV_PIX_FMT_YUYV422) { q[0] = y0; q[1] = um; q[2] = y1; q[3] = vm; }
+                            else { q[0] = um; q[1] = y0; q[2] = vm; q[3] = y1; }
+                        }
+                    } else {
+                        for (int x = 0; x < dw; ++x) {
+                            const uint8_t *s = sr + (size_t)x * 4u;
+                            int ox = dx + x;
+                            if (out_pix == AV_PIX_FMT_BGRA || out_pix == AV_PIX_FMT_BGR0) {
+                                BYTE *q = dr + (size_t)ox * 4u;
+                                q[0] = s[0]; q[1] = s[1]; q[2] = s[2]; q[3] = (out_pix == AV_PIX_FMT_BGRA) ? s[3] : 255;
+                            } else if (out_pix == AV_PIX_FMT_BGR24) {
+                                BYTE *q = dr + (size_t)ox * 3u;
+                                q[0] = s[0]; q[1] = s[1]; q[2] = s[2];
+                            } else if (out_pix == AV_PIX_FMT_RGB565LE) {
+                                uint16_t v = (uint16_t)(((s[2] >> 3) << 11) | ((s[1] >> 2) << 5) | (s[0] >> 3));
+                                dr[ox * 2] = (BYTE)(v & 0xFF); dr[ox * 2 + 1] = (BYTE)(v >> 8);
+                            } else if (out_pix == AV_PIX_FMT_RGB555LE) {
+                                uint16_t v = (uint16_t)(((s[2] >> 3) << 10) | ((s[1] >> 3) << 5) | (s[0] >> 3));
+                                dr[ox * 2] = (BYTE)(v & 0xFF); dr[ox * 2 + 1] = (BYTE)(v >> 8);
+                            }
+                        }
+                    }
+                }
+            } else if (out_pix == AV_PIX_FMT_NV12 || out_pix == AV_PIX_FMT_YUV420P) {
+                int cw = (ow + 1) / 2, ch = (oh + 1) / 2;
+                size_t uv_rb = (size_t)((ow + 1) & ~1);
+                BYTE *duv = dp + (size_t)ow * (size_t)oh;
+                BYTE *du = conv_.swap_uv ? (duv + (size_t)cw * (size_t)ch) : duv;
+                BYTE *dv = conv_.swap_uv ? duv : (duv + (size_t)cw * (size_t)ch);
+                for (int y = 0; y < dh; ++y) {
+                    const uint8_t *sr = src_px + (size_t)y * (size_t)dw * 4u;
+                    BYTE *yr = dp + (size_t)(dy + y) * (size_t)ow;
+                    for (int x = 0; x < dw; ++x) {
+                        uint8_t yv, uv, vv;
+                        sw_bgra_to_yuv(sr + (size_t)x * 4u, &yv, &uv, &vv);
+                        yr[dx + x] = yv;
+                    }
+                }
+                for (int y = 0; y < dh; y += 2) {
+                    int y2 = (y + 1 < dh) ? (y + 1) : y;
+                    const uint8_t *r0 = src_px + (size_t)y * (size_t)dw * 4u;
+                    const uint8_t *r1 = src_px + (size_t)y2 * (size_t)dw * 4u;
+                    int cy = (dy + y) / 2;
+                    for (int x = 0; x < dw; x += 2) {
+                        int x2 = (x + 1 < dw) ? (x + 1) : x;
+                        uint8_t y0, u0, v0, y1, u1, v1, y2v, u2, v2, y3, u3, v3;
+                        sw_bgra_to_yuv(r0 + (size_t)x * 4u, &y0, &u0, &v0);
+                        sw_bgra_to_yuv(r0 + (size_t)x2 * 4u, &y1, &u1, &v1);
+                        sw_bgra_to_yuv(r1 + (size_t)x * 4u, &y2v, &u2, &v2);
+                        sw_bgra_to_yuv(r1 + (size_t)x2 * 4u, &y3, &u3, &v3);
+                        uint8_t ua = (uint8_t)(((int)u0 + (int)u1 + (int)u2 + (int)u3 + 2) >> 2);
+                        uint8_t va = (uint8_t)(((int)v0 + (int)v1 + (int)v2 + (int)v3 + 2) >> 2);
+                        int cx = (dx + x) / 2;
+                        if (out_pix == AV_PIX_FMT_NV12) {
+                            duv[(size_t)cy * uv_rb + (size_t)cx * 2u] = ua;
+                            duv[(size_t)cy * uv_rb + (size_t)cx * 2u + 1u] = va;
+                        } else {
+                            du[(size_t)cy * (size_t)cw + (size_t)cx] = ua;
+                            dv[(size_t)cy * (size_t)cw + (size_t)cx] = va;
+                        }
+                    }
+                }
+            }
+        }
+        refs.undo(ob);
+        ob->SetCurrentLength((DWORD)out_need);
+        ns->AddBuffer(ob);
+        ns->SetSampleTime(ts);
+        if (has_dur) ns->SetSampleDuration(dur);
+        ns->SetUINT32(MFSampleExtension_CleanPoint, 1);
+        *out = ns;
+        refs.undo(locked);
+        return S_OK;
+    }
     /* the next converted sample (video): S_OK, or MF_E_TRANSFORM_NEED_MORE_INPUT / STREAM_CHANGE */
     HRESULT next(IMFSample_ **out, tt::CallRefs &refs,   /* refs owns *out */
                  bool override_flip = false, bool flip_val = false)
@@ -1227,86 +1595,10 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 DWORD bc = 0;
                 if (raw_->GetBufferCount(&bc) < 0 || bc == 0) return E_INVALIDARG;
                 if (!tt_av_load() && in_ && out_ && conv_.w > 0 && conv_.h > 0) {
-                    /* Fallback for uncompressed same-format VideoProcessorMFT copy when FFmpeg is absent (e.g. i386). */
-                    GUID isub{}, osub{};
-                    ULONGLONG ifs = 0, ofs = 0;
-                    int bpp = (conv_.pix == AV_PIX_FMT_BGRA || conv_.pix == AV_PIX_FMT_RGBA || conv_.pix == AV_PIX_FMT_0RGB || conv_.pix == AV_PIX_FMT_BGR0) ? 4
-                            : (conv_.pix == AV_PIX_FMT_BGR24 || conv_.pix == AV_PIX_FMT_RGB24) ? 3
-                            : (conv_.pix == AV_PIX_FMT_RGB565LE || conv_.pix == AV_PIX_FMT_RGB555LE || conv_.pix == AV_PIX_FMT_YUYV422 || conv_.pix == AV_PIX_FMT_UYVY422) ? 2 : 0;
-                    if (bpp > 0 && in_->GetGUID(MF_MT_SUBTYPE, &isub) >= 0 && out_->GetGUID(MF_MT_SUBTYPE, &osub) >= 0 &&
-                        tt_guid_eq(isub, osub) && in_->GetUINT64(MF_MT_FRAME_SIZE, &ifs) >= 0 &&
-                        out_->GetUINT64(MF_MT_FRAME_SIZE, &ofs) >= 0 && ifs == ofs &&
-                        (uint64_t)conv_.w * (uint64_t)bpp <= 0x10000000ull &&
-                        (uint64_t)conv_.w * (uint64_t)bpp * (uint64_t)conv_.h <= 0x40000000ull) {
-                        DWORD row_bytes = (DWORD)(conv_.w * bpp);
-                        DWORD need = row_bytes * (DWORD)conv_.h;
-                        IMFMediaBuffer_ *ib = nullptr, *ob = nullptr;
-                        IMF2DBuffer_ *ib2 = nullptr;
-                        IMFSample_ *ns = nullptr;
-                        LONGLONG dur = 0;
-                        bool has_dur = raw_->GetSampleDuration(&dur) >= 0;
-                        HRESULT hr = raw_->ConvertToContiguousBuffer(&ib);
-                        if (hr >= 0 && ib) {
-                            refs.hold(ib);
-                            BYTE *sp = nullptr; LONG spitch = 0;
-                            bool use_2d = false;
-                            if (ib->QueryInterface(IID_IMF2DBuffer, (void **)&ib2) >= 0 && ib2) {
-                                refs.hold(ib2);
-                                if (ib2->Lock2D(&sp, &spitch) >= 0) { use_2d = true; refs.locked2d(ib2); }
-                            }
-                            if (use_2d) {
-                                int64_t abs_sp = spitch >= 0 ? (int64_t)spitch : -(int64_t)spitch;
-                                DWORD bcap = 0;
-                                if (ib->GetMaxLength(&bcap) < 0 || !bcap) ib2->GetContiguousLength(&bcap);
-                                uint64_t need2d = (uint64_t)abs_sp * (uint64_t)conv_.h;
-                                uint64_t span = (uint64_t)(conv_.h - 1) * (uint64_t)abs_sp + (uint64_t)row_bytes;
-                                const BYTE *lo = (!sp || spitch >= 0) ? sp : (sp + (ptrdiff_t)(conv_.h - 1) * spitch);
-                                if (!sp || spitch == 0 || abs_sp < (int64_t)row_bytes || need2d > 0x40000000ull ||
-                                    (bcap && need2d > bcap) || span > 0x40000000ull || !tt_mem_readable(lo, (size_t)span)) {
-                                    hr = E_INVALIDARG;
-                                } else if ((hr = tt_mf_create_sample(&ns)) >= 0 && (hr = tt_mf_create_memory_buffer(need, &ob)) >= 0) {
-                                    refs.hold(ob);
-                                    BYTE *dp = nullptr;
-                                    if (ob->Lock(&dp, nullptr, nullptr) >= 0 && dp) {
-                                        for (int y = 0; y < conv_.h; ++y)
-                                            memcpy(dp + (size_t)y * row_bytes, sp + (ptrdiff_t)y * spitch, row_bytes);
-                                        ob->Unlock();
-                                        ob->SetCurrentLength(need);
-                                        ns->AddBuffer(ob);
-                                        ns->SetSampleTime(ts);
-                                        if (has_dur) ns->SetSampleDuration(dur);
-                                        *out = ns;
-                                    } else hr = E_FAIL;
-                                }
-                                refs.undo(ib2);
-                            } else {
-                                DWORD slen = 0, smax = 0;
-                                if (ib->Lock(&sp, &smax, &slen) >= 0 && sp) {
-                                    refs.locked(ib);
-                                    DWORD avail = slen ? slen : smax;
-                                    if (avail < need || !tt_mem_readable(sp, need)) hr = E_INVALIDARG;
-                                    else if ((hr = tt_mf_create_sample(&ns)) >= 0 && (hr = tt_mf_create_memory_buffer(need, &ob)) >= 0) {
-                                        refs.hold(ob);
-                                        BYTE *dp = nullptr;
-                                        if (ob->Lock(&dp, nullptr, nullptr) >= 0 && dp) {
-                                            memcpy(dp, sp, need);
-                                            ob->Unlock();
-                                            ob->SetCurrentLength(need);
-                                            ns->AddBuffer(ob);
-                                            ns->SetSampleTime(ts);
-                                            if (has_dur) ns->SetSampleDuration(dur);
-                                            *out = ns;
-                                        } else hr = E_FAIL;
-                                    }
-                                    refs.undo(ib);
-                                } else hr = E_FAIL;
-                            }
-                        }
-                        if (ns) refs.hold(ns);
-                        release_raw(refs);
-                        draining_ = false;
-                        return hr;
-                    }
+                    HRESULT hr = vp_sw_convert(out, refs, flip, ts);
+                    release_raw(refs);
+                    draining_ = false;
+                    return hr;
                 }
             }
             AVFrame *f = ensure_frame();
@@ -2706,17 +2998,14 @@ public:
             }
             IMFMediaBuffer_ *dst_buf = nullptr;
             IMF2DBuffer_ *dst_2d = nullptr;
-            BYTE *dst_scan0 = nullptr; LONG dst_pitch = 0;
+            BYTE *dst_scan0 = nullptr, *dst_2d_start = nullptr; LONG dst_pitch = 0; DWORD dst_2d_cap = 0;
+            bool dst_2d_has_bounds = false;
             bool use_2d_dst = false;
             if (dst && (is_videoproc() || is_h264dec() || is_wmvdec()) && dst->GetBufferByIndex(0, &dst_buf) >= 0 && dst_buf) {
                 refs.hold(dst_buf);
-                if (dst_buf->QueryInterface(IID_IMF2DBuffer, (void **)&dst_2d) >= 0 && dst_2d) {
-                    refs.hold(dst_2d);
-                    if (dst_2d->Lock2D(&dst_scan0, &dst_pitch) >= 0) {
-                        if (dst_scan0 && dst_pitch != 0) use_2d_dst = true;
-                        refs.locked2d(dst_2d);
-                        if (!use_2d_dst) refs.undo(dst_2d);
-                    }
+                if (lock_2d_buf(dst_buf, 3 /* LOCK_READWRITE */, refs, &dst_2d, &dst_scan0, &dst_pitch, &dst_2d_has_bounds, &dst_2d_start, &dst_2d_cap)) {
+                    if (dst_scan0 && dst_pitch != 0) use_2d_dst = true;
+                    else refs.undo(dst_2d);
                 }
             }
             IMFSample_ *s = nullptr;
@@ -2734,8 +3023,9 @@ public:
                 } else if (!dst && is_h264dec() && !d3d_mgr_) {
                     hr = E_INVALIDARG;
                 } else {
-                    bool override_flip = use_2d_dst, flip_val = false;
-                    if (!use_2d_dst && is_wmvdec() && out_) {
+                    bool want_d3d_out = !dst && snap_mgr != nullptr && dxgi_format_for_subtype(snap_out_sub) != 0;
+                    bool override_flip = use_2d_dst || want_d3d_out, flip_val = false;
+                    if (!override_flip && is_wmvdec() && out_) {
                         GUID osub = {};
                         out_->GetGUID(MF_MT_SUBTYPE, &osub);
                         override_flip = true;
@@ -2786,28 +3076,41 @@ public:
                             uint8_t *splanes[4] = {}; int slines[4] = {};
                             if (tt_av_load()) {
                                 av.av_image_fill_arrays(splanes, slines, sp, conv_pix, conv_w, conv_h, 1);
-                            } else {
-                                int bpp = (conv_pix == AV_PIX_FMT_BGRA || conv_pix == AV_PIX_FMT_RGBA || conv_pix == AV_PIX_FMT_0RGB || conv_pix == AV_PIX_FMT_BGR0) ? 4
-                                        : (conv_pix == AV_PIX_FMT_BGR24 || conv_pix == AV_PIX_FMT_RGB24) ? 3
-                                        : (conv_pix == AV_PIX_FMT_RGB565LE || conv_pix == AV_PIX_FMT_RGB555LE || conv_pix == AV_PIX_FMT_YUYV422 || conv_pix == AV_PIX_FMT_UYVY422) ? 2 : 0;
-                                if (bpp > 0 && conv_w > 0 && conv_h > 0 &&
-                                    (uint64_t)conv_w * (uint64_t)bpp <= 0x10000000ull &&
-                                    (uint64_t)conv_w * (uint64_t)bpp * (uint64_t)conv_h <= slen) {
+                            } else if (conv_w > 0 && conv_h > 0) {
+                                uint64_t rb = sw_row_bytes(conv_pix, conv_w);
+                                if (rb > 0 && rb <= 0x10000000ull && rb * (uint64_t)conv_h <= slen) {
                                     splanes[0] = sp;
-                                    slines[0] = conv_w * bpp;
+                                    slines[0] = (int)rb;
+                                } else if (conv_pix == AV_PIX_FMT_NV12) {
+                                    int uv_rb = (conv_w + 1) & ~1;
+                                    uint64_t ysz = (uint64_t)conv_w * (uint64_t)conv_h;
+                                    uint64_t uvsz = (uint64_t)uv_rb * (uint64_t)((conv_h + 1) / 2);
+                                    if (ysz + uvsz <= slen) {
+                                        splanes[0] = sp; slines[0] = conv_w;
+                                        splanes[1] = sp + ysz; slines[1] = uv_rb;
+                                    }
+                                } else if (conv_pix == AV_PIX_FMT_YUV420P) {
+                                    int cw = (conv_w + 1) / 2, ch = (conv_h + 1) / 2;
+                                    uint64_t ysz = (uint64_t)conv_w * (uint64_t)conv_h;
+                                    uint64_t csz = (uint64_t)cw * (uint64_t)ch;
+                                    if (ysz + csz * 2ull <= slen) {
+                                        splanes[0] = sp; slines[0] = conv_w;
+                                        splanes[1] = sp + ysz; slines[1] = cw;
+                                        splanes[2] = sp + ysz + csz; slines[2] = cw;
+                                    }
                                 }
                             }
                             if (conv_swap_uv) { uint8_t *x = splanes[1]; splanes[1] = splanes[2]; splanes[2] = x; }
-                            DWORD dst_cap = 0;
-                            if (dst_buf->GetMaxLength(&dst_cap) < 0 || !dst_cap) dst_2d->GetContiguousLength(&dst_cap);
+                            DWORD dst_cap = dst_2d_cap;
+                            if (!dst_2d_has_bounds && !dst_cap && (dst_buf->GetMaxLength(&dst_cap) < 0 || !dst_cap)) dst_2d->GetContiguousLength(&dst_cap);
                             bool copy_ok = true;
                             if (!splanes[1]) {
                                 int row_bytes = slines[0];
-                                int64_t abs_pitch = dst_pitch >= 0 ? (int64_t)dst_pitch : -(int64_t)dst_pitch;
-                                if (conv_h <= 0 || row_bytes <= 0 || abs_pitch <= 0 ||
-                                    (dst_cap && (uint64_t)abs_pitch * (uint64_t)conv_h > dst_cap)) {
+                                if (conv_h <= 0 || row_bytes <= 0 ||
+                                    !buf_2d_bounds_ok(dst_scan0, dst_pitch, conv_h, (uint64_t)row_bytes, 0, dst_2d_has_bounds, dst_2d_start, dst_cap, nullptr, nullptr)) {
                                     copy_ok = false;
                                 } else {
+                                    int64_t abs_pitch = dst_pitch >= 0 ? (int64_t)dst_pitch : -(int64_t)dst_pitch;
                                     int bpp = conv_w > 0 ? row_bytes / conv_w : 0;
                                     int x0 = 0, y0 = 0, copy_w = conv_w, copy_h = conv_h;
                                     if (conv_dw > 0 && conv_dh > 0 && conv_dx >= 0 && conv_dy >= 0 &&
@@ -2827,29 +3130,26 @@ public:
                                 }
                             } else {
                                 int ch = (conv_h + 1) / 2, cw = (conv_w + 1) / 2;
-                                if (conv_w <= 0 || conv_h <= 0 || dst_pitch <= 0 || (int64_t)dst_pitch < (int64_t)cw * 2) {
+                                uint64_t needed = (dst_pitch > 0) ? ((conv_pix == AV_PIX_FMT_NV12)
+                                    ? (uint64_t)dst_pitch * (uint64_t)(conv_h + ch)
+                                    : (uint64_t)dst_pitch * (uint64_t)conv_h + (uint64_t)(dst_pitch / 2) * (uint64_t)ch * 2ull) : 0;
+                                if (conv_w <= 0 || conv_h <= 0 || dst_pitch <= 0 ||
+                                    !buf_2d_bounds_ok(dst_scan0, dst_pitch, conv_h, (uint64_t)cw * 2ull, needed, dst_2d_has_bounds, dst_2d_start, dst_cap, nullptr, nullptr)) {
                                     copy_ok = false;
                                 } else {
-                                    uint64_t needed = (conv_pix == AV_PIX_FMT_NV12)
-                                        ? (uint64_t)dst_pitch * (uint64_t)(conv_h + ch)
-                                        : (uint64_t)dst_pitch * (uint64_t)conv_h + (uint64_t)(dst_pitch / 2) * (uint64_t)ch * 2ull;
-                                    if (dst_cap && needed > dst_cap) {
-                                        copy_ok = false;
-                                    } else {
-                                        for (int y = 0; y < conv_h; y++)
-                                            memcpy(dst_scan0 + (ptrdiff_t)y * dst_pitch, splanes[0] + (ptrdiff_t)y * slines[0], (size_t)conv_w);
-                                        BYTE *duv = dst_scan0 + (ptrdiff_t)conv_h * dst_pitch;
-                                        if (conv_pix == AV_PIX_FMT_NV12) {
-                                            for (int y = 0; y < ch; y++)
-                                                memcpy(duv + (ptrdiff_t)y * dst_pitch, splanes[1] + (ptrdiff_t)y * slines[1], (size_t)(cw * 2));
-                                        } else if (conv_pix == AV_PIX_FMT_YUV420P) {
-                                            LONG cpitch = dst_pitch / 2;
-                                            for (int y = 0; y < ch; y++)
-                                                memcpy(duv + (ptrdiff_t)y * cpitch, splanes[1] + (ptrdiff_t)y * slines[1], (size_t)cw);
-                                            BYTE *dv = duv + (ptrdiff_t)ch * cpitch;
-                                            for (int y = 0; y < ch; y++)
-                                                memcpy(dv + (ptrdiff_t)y * cpitch, splanes[2] + (ptrdiff_t)y * slines[2], (size_t)cw);
-                                        }
+                                    for (int y = 0; y < conv_h; y++)
+                                        memcpy(dst_scan0 + (ptrdiff_t)y * dst_pitch, splanes[0] + (ptrdiff_t)y * slines[0], (size_t)conv_w);
+                                    BYTE *duv = dst_scan0 + (ptrdiff_t)conv_h * dst_pitch;
+                                    if (conv_pix == AV_PIX_FMT_NV12) {
+                                        for (int y = 0; y < ch; y++)
+                                            memcpy(duv + (ptrdiff_t)y * dst_pitch, splanes[1] + (ptrdiff_t)y * slines[1], (size_t)(cw * 2));
+                                    } else if (conv_pix == AV_PIX_FMT_YUV420P) {
+                                        LONG cpitch = dst_pitch / 2;
+                                        for (int y = 0; y < ch; y++)
+                                            memcpy(duv + (ptrdiff_t)y * cpitch, splanes[1] + (ptrdiff_t)y * slines[1], (size_t)cw);
+                                        BYTE *dv = duv + (ptrdiff_t)ch * cpitch;
+                                        for (int y = 0; y < ch; y++)
+                                            memcpy(dv + (ptrdiff_t)y * cpitch, splanes[2] + (ptrdiff_t)y * slines[2], (size_t)cw);
                                     }
                                 }
                             }
@@ -4801,3 +5101,27 @@ static WINAPI HRESULT tt_MFCreateTransformActivate(IMFActivate_ **out)
 TT_EXPORTS("mfplat", mfplat_mft,
     TT_X(MFTEnumEx), TT_X(MFTEnum2), TT_X(MFTEnum), TT_X(MFTGetInfo), TT_X(MFTRegisterLocal), TT_X(MFTUnregisterLocal), TT_X(MFClearLocalMFTs),
     TT_X(MFTRegisterLocalByCLSID), TT_X(MFTUnregisterLocalByCLSID), TT_X(MFCreateTransformActivate))
+
+/* msvproc.dll (MV-1): Video Processor MFT server. Recorded Win11 26100 exports (ordinals differ across builds: not pinned). */
+static WINAPI HRESULT tt_msvproc_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_msvproc_DllGetActivationFactory(void *name, void **factory)
+{
+    (void)name;
+    if (!factory || !tt_mem_writable(factory, sizeof(*factory))) return E_POINTER;
+    *factory = nullptr;
+    return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+static WINAPI HRESULT tt_msvproc_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(*clsid)) || !tt_mem_readable(iid, sizeof(*iid)))
+        return E_INVALIDARG;
+    if (!tt_guid_eq(*clsid, CLSID_VideoProcessorMFT))
+        return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
+    return tt_dll_get_class_object(clsid, iid, out);
+}
+TT_EXPORTS("msvproc", msvproc,
+    { "DllCanUnloadNow", (void *)tt_msvproc_DllCanUnloadNow },
+    { "DllGetActivationFactory", (void *)tt_msvproc_DllGetActivationFactory },
+    { "DllGetClassObject", (void *)tt_msvproc_DllGetClassObject })
