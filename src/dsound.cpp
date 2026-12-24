@@ -364,9 +364,11 @@ HRESULT Device::open(IMMDevice_ *dev, int role)
     keep.spec.dur = 200000;   /* 20 ms */
     keep.spec.fmt = f;
     keep.spec.event = event;
+    keep.spec.rests = true;
     if (role < 0) { dev->AddRef(); keep.spec.dev = dev; } else keep.spec.role = role;
     HRESULT hr = client->Initialize(0 /* shared */, keep.spec.flags, keep.spec.dur, 0, &f.Format, nullptr);
     if (hr == S_OK) hr = client->SetEventHandle(event);
+    if (hr == S_OK) tt_audio_client_rests(client);
     if (hr == S_OK) hr = client->GetBufferSize(&bufsize);
     if (hr == S_OK) hr = client->GetService(IID_IAudioRenderClient_, (void **)&render);
     if (hr != S_OK) { tt_log("dsound: cannot open the WASAPI stream (0x%08x)\n", (unsigned)hr); return DSERR_NODRIVER; }
@@ -397,22 +399,28 @@ HRESULT Device::open(IMMDevice_ *dev, int role)
         t_mixer_dev = d;
         tt_mmcss_scope mmcss("Audio");
         HANDLE hs[2] = { d->quit, d->event };
-        for (;;) {
-            if (k32().WaitForMultipleObjects(2, hs, FALSE, d->keep.active() ? 10 : 100) == 0) break;
+        for (tt_own_thread own;;) {
+            if (k32().WaitForMultipleObjects(2, hs, FALSE, d->keep.active() ? 10 : d->rests ? INFINITE : 100) == 0) break;
             pthread_mutex_lock(&d->lock);
             UINT32 pad = 0;
             HRESULT hr = d->dead ? E_FAIL : d->client->GetCurrentPadding(&pad);
             if (hr == S_OK) d->held = pad;
-            if (hr == S_OK && pad < d->bufsize) {
+            const bool sounds = d->sounds() || d->watched;
+            d->watched = false;
+            if (d->rests && sounds) { d->rests = false; d->lead_in = true; d->step_at = d->mixed; d->step_time = tt_qpc_fast_100ns(); }
+            if (hr == S_OK && !d->rests && pad < d->bufsize) {
                 UINT32 n = d->bufsize - pad;
+                if (pad) d->lead_in = false;
                 for (Buffer *b : d->buffers) if (b->stale3d && b->playing) b->recalc();
-                d->run_app_fx(n);
+                if (!d->lead_in) d->run_app_fx(n);
                 BYTE *out = nullptr;
                 if (!d->dead && d->render->GetBuffer(n, &out) == S_OK) {
-                    d->mix_pass((float *)out, n);
-                    d->render->ReleaseBuffer(n, 0);
+                    if (d->lead_in) d->mixed += n; else d->mix_pass((float *)out, n);
+                    d->render->ReleaseBuffer(n, d->lead_in ? 2 /* AUDCLNT_BUFFERFLAGS_SILENT */ : 0);
                     d->held = pad + n;
                 }
+                d->silent = sounds ? 0 : d->silent + n;
+                d->rests = d->silent >= 2 * d->rate;
             }
             if (d->npend) d->flush_events();
             const UINT32 left = d->held;
@@ -437,6 +445,13 @@ HRESULT Device::open(IMMDevice_ *dev, int role)
         return DSERR_NODRIVER;
     }
     return DS_OK_;
+}
+
+bool Device::sounds() const
+{
+    if (primary && primary->playing) return true;   /* (documented: a playing primary buffer keeps the mixer at work) */
+    for (const Buffer *b : buffers) if (b->playing) return true;
+    return false;
 }
 
 /* The device went away (bug: no sound and a cursor that stood still for the rest of the session), or it may be back. The mix
@@ -695,9 +710,12 @@ void Device::run_app_fx(UINT32 frames)
     if (fx_jobs.empty()) return;
     __atomic_store_n(&fx_inflight, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&lock);
-    for (FxJob &j : fx_jobs)
-        for (int k = 0; k < 2 && j.bytes[k]; k++)
-            for (FxSlot &s : j.b->fx) if (s.inplace()) app_dmo_process(s.inplace(), j.p[k], j.bytes[k]);
+    {
+        tt_program_call prog;
+        for (FxJob &j : fx_jobs)
+            for (int k = 0; k < 2 && j.bytes[k]; k++)
+                for (FxSlot &s : j.b->fx) if (s.inplace()) app_dmo_process(s.inplace(), j.p[k], j.bytes[k]);
+    }
     pthread_mutex_lock(&lock);
     for (FxJob &j : fx_jobs) {
         if (j.gen == j.b->fx_gen) j.b->fx_count += j.frames;
@@ -958,9 +976,12 @@ HRESULT WINAPI Buffer::GetCaps(DSBCAPS *caps)
 HRESULT WINAPI Buffer::GetCurrentPosition(DWORD *play, DWORD *write)
 {
     DWORD pc = 0, wc = 0;
+    bool wake = false;
     {
         tt::ScopedLock l(dev->lock);
         if (primary && dev->level != DSSCL_WRITEPRIMARY) {
+            dev->watched = true;
+            wake = dev->rests;
             /* the primary buffer as the device plays it: a ring of the primary format's size */
             DWORD len = data ? data->len : 4096, blk = fmt.block ? fmt.block : 1;
             const uint64_t lag = dev->lag();
@@ -971,6 +992,7 @@ HRESULT WINAPI Buffer::GetCurrentPosition(DWORD *play, DWORD *write)
             pc = play_cursor_locked() * fmt.block;
         }
     }
+    if (wake) k32().SetEvent(dev->event);
     if (play) *play = pc;
     if (write) *write = wc;
     return DS_OK_;
@@ -1125,7 +1147,7 @@ HRESULT WINAPI Buffer::Play(DWORD r1, DWORD prio, DWORD pflags)
     HRESULT hr = DS_OK_;
     {
         tt::ScopedLock fl(fx_lock);
-        bool started = false;
+        bool started = false, wake;
         {
             tt::ScopedLock l(dev->lock);
             if (primary) {
@@ -1142,7 +1164,9 @@ HRESULT WINAPI Buffer::Play(DWORD r1, DWORD prio, DWORD pflags)
                 }
                 acquired = true;
             }
+            wake = dev->rests;
         }
+        if (wake) k32().SetEvent(dev->event);
         if (hr == DS_OK_ && started) {
             for (FxSlot &s : fx)
                 if (s.inplace() && s.obj()) dmos.push_back(s.box);

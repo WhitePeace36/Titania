@@ -624,3 +624,7 @@ inline HRESULT resolve_render_device(IMMDeviceEnumerator *en, LPCWSTR device, in
 }
 
 } // namespace tt_wasapi
+
+/* audio.cpp, for the APIs above WASAPI: the owner of this event-driven client needs its event only while the stream runs and
+ * something is queued or recorded, and when that ends. A program's client gives its event while stopped too, as on Windows */
+void tt_audio_client_rests(tt_wasapi::IAudioClient *c);

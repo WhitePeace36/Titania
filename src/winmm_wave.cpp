@@ -24,6 +24,7 @@
  */
 #include "titania.h"
 #include "util/audio_keep.h"
+#include "util/known_wait.h"
 #include "util/com_alloc.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
@@ -260,7 +261,7 @@ void fire_cb(const CbInfo &c, UINT msg, DWORD_PTR p1)
 {
     switch (c.type) {
     case CALLBACK_FUNCTION:
-        if (c.cb) ((void (WINAPI *)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR))c.cb)(c.h, msg, c.inst, p1, 0);
+        if (c.cb) { tt_program_call prog; ((void (WINAPI *)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR))c.cb)(c.h, msg, c.inst, p1, 0); }
         break;
     case CALLBACK_WINDOW: api<BOOL (WINAPI *)(HANDLE, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")((HANDLE)c.cb, msg, (WPARAM)c.h, (LPARAM)p1); break;
     case CALLBACK_THREAD: api<BOOL (WINAPI *)(DWORD, UINT, WPARAM, LPARAM)>("user32", "PostThreadMessageW")((DWORD)c.cb, msg, (WPARAM)c.h, (LPARAM)p1); break;
@@ -439,6 +440,7 @@ bool valid_format(const WAVEFORMATEX_ *f) { return check_format(f, false) == MMS
 HRESULT open_stream(UINT dev, const WFX_EXT &fmt, tt::AudioSpec &spec, IAudioClient_ **client, void **service)
 {
     spec.flags = 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */;
+    spec.rests = true;
     memcpy(&spec.fmt, &fmt, sizeof spec.fmt);
     if (dev != WAVE_MAPPER && !(spec.dev = get_dev(spec.flow, dev))) return E_FAIL;
     HRESULT hr = spec.open(client, service);
@@ -603,14 +605,18 @@ DWORD WINAPI worker(void *arg)
     }
     auto wait = api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
     std::vector<WAVEHDR_ *> done;
-    for (;;) {
-        wait(w->event, 10);
+    DWORD ms = 10;
+    for (tt_own_thread own;;) {
+        wait(w->event, w->keep.active() ? 10 : ms);
         bool lost;
         {
             tt::ScopedLock l(w->lock);
             if (w->quit) break;
             pump(w, done);
             lost = w->lost;
+            /* nothing to do: until waveOutWrite, waveOutRestart, waveOutClose or the end of the device. The stream gives an event
+             * each period while it holds something; a header without a whole frame gives it nothing and is done in the next round */
+            ms = w->paused || w->queue.empty() ? 0xFFFFFFFF : w->held ? 100 : 10;
         }
         for (auto *h : done) callback(w, WOM_DONE, (DWORD_PTR)h);
         done.clear();
@@ -881,7 +887,7 @@ static WINAPI MMRESULT tt_waveOutRestart(HANDLE h)
         tt::ScopedLock l(w->lock);
         if (w->paused) { w->paused = false; cl = w->client; }
     }
-    if (cl) cl->Start();
+    if (cl) { cl->Start(); api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(w->event); }   /* headers written in the pause */
     return MMSYSERR_NOERROR;
 }
 /* stop, return every queued header (WHDR_DONE, WOM_DONE) and set the position back to 0 */
@@ -1207,14 +1213,16 @@ DWORD WINAPI in_worker(void *arg)
     }
     auto wait = api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
     std::vector<WAVEHDR_ *> done;
-    for (;;) {
-        wait(w->event, 20);
+    bool rests = true;   /* until waveInStart, waveInClose or the end of the device */
+    for (tt_own_thread own;;) {
+        wait(w->event, w->keep.active() ? 20 : rests ? 0xFFFFFFFF : 100);   /* the stream gives an event for each packet */
         bool lost;
         {
             tt::ScopedLock l(w->lock);
             if (w->quit) break;
             in_pump(w, done);
             lost = w->lost;
+            rests = !w->started;
         }
         for (auto *h : done) in_callback(w, WIM_DATA, (DWORD_PTR)h);
         done.clear();
@@ -1429,7 +1437,7 @@ static WINAPI MMRESULT tt_waveInStart(HANDLE h)
         tt::ScopedLock l(w->lock);
         if (!w->started) { w->started = true; cl = w->client; }
     }
-    if (cl) cl->Start();
+    if (cl) { cl->Start(); api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(w->event); }
     return MMSYSERR_NOERROR;
 }
 /* stops recording; the header being filled is returned with what it holds, empty ones stay queued */

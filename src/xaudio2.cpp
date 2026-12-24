@@ -278,6 +278,7 @@ HRESULT open_device(Voice *v, LPCWSTR device, UINT32 ch, UINT32 rate)
     f.Format.cbSize = 22; f.wValidBitsPerSample = 32; f.dwChannelMask = v->in_mask; f.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_;
     hr = v->client->Initialize(0, 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */, 400000 /* 40 ms */, 0, &f.Format, nullptr);
     if (hr == S_OK) hr = v->client->SetEventHandle(v->e->dev_event);
+    if (hr == S_OK) tt_audio_client_rests(v->client);
     if (hr == S_OK) hr = v->client->GetBufferSize(&v->bufsize);
     if (hr == S_OK) hr = v->client->GetService(IID_IAudioRenderClient_, (void **)&v->render);
     if (hr != S_OK) {
@@ -291,6 +292,7 @@ HRESULT open_device(Voice *v, LPCWSTR device, UINT32 ch, UINT32 rate)
 /* Runs WITHOUT Engine::lock: guest XAPO UnlockForProcess / Release may acquire app locks or call XAudio2. */
 void release_fx_list(std::vector<Fx> &list)
 {
+    tt_program_call prog;
     for (Fx &f : list) {
         if (f.locked) { { tt::AppCall app; f.xapo->UnlockForProcess(); } f.locked = false; }
         if (f.params) { tt::AppCall app; f.params->Release(); }
@@ -395,7 +397,7 @@ bool Engine::apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 
         UINT32 och = f.out_ch;
         void *out_buf = out.pBuffer;
         callout([&]() {
-            { tt::AppCall app; x->Process(1, &in, 1, &out, en); }
+            { tt_program_call prog; tt::AppCall app; x->Process(1, &in, 1, &out, en); }
             if (out.BufferFlags == 0 /* XAPO_BUFFER_SILENT */) memset(out_buf, 0, (size_t)frames * och * sizeof(float));
             else all_silent = false;
         });
@@ -962,7 +964,7 @@ void Engine::process_pass(float *out, UINT32 frames)
             if (quit) return;   /* released from a callback: the application may have freed the others */
             if (std::find(cbs.begin(), cbs.end(), cb) == cbs.end()) continue;
             set_busy(&cb_busy, cb);
-            callout([&]() { tt::AppCall app; if (start) cb->OnProcessingPassStart(); else cb->OnProcessingPassEnd(); });
+            callout([&]() { tt_program_call prog; tt::AppCall app; if (start) cb->OnProcessingPassStart(); else cb->OnProcessingPassEnd(); });
             clear_busy(&cb_busy);
         }
     };
@@ -1002,7 +1004,7 @@ void Engine::device_lost()
         if (quit) break;   /* released meanwhile: the application may have freed the others */
         if (std::find(cbs.begin(), cbs.end(), cb) == cbs.end()) continue;
         set_busy(&cb_busy, cb);
-        callout([&]() { tt::AppCall app; cb->OnCriticalError(XAUDIO2_E_DEVICE_INVALIDATED); });
+        callout([&]() { tt_program_call prog; tt::AppCall app; cb->OnCriticalError(XAUDIO2_E_DEVICE_INVALIDATED); });
         clear_busy(&cb_busy);
     }
 }
@@ -1011,14 +1013,15 @@ void Engine::run()
 {
     tt_mmcss_scope mmcss("Audio");
     auto wait_multi = api<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD)>("kernel32", "WaitForMultipleObjects");
-    for (;;) {
+    for (tt_own_thread own;;) {
         HANDLE hs[2] = { wake, dev_event };
-        DWORD n = dev_event ? 2 : 1;
+        DWORD n = dev_event ? 2 : 1, ms = 50;
         {
             EngineHold l(lock);
             if (quit) return;
+            if (!running || !master || !master->client || master->lost) ms = 0xFFFFFFFF;   /* until StartEngine or a mastering voice (wake) */
         }
-        wait_multi(n, hs, FALSE, 50);
+        wait_multi(n, hs, FALSE, ms);
         EngineHold l(lock);
         if (quit) return;
         if (!running || !master || !master->client || master->lost) continue;

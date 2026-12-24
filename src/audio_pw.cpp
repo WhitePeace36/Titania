@@ -595,6 +595,7 @@ public:
     uint32_t rt_seq_ = 0;         /* bumped ONLY on RT process() */
     uint32_t underrun_seq_ = 0;   /* bumped on RT render underrun (avail < quantum) */
     uint32_t waiters_ = 0;        /* sleeper count for waiter-gated futex_wake */
+    bool rest_ = false;           /* atomic: see Stream::rest */
     bool invalidated_ = false;    /* atomic: true after core_error / stream error / unexpected disconnect */
     bool connected_ = false;      /* loop thread: stream reached PAUSED or STREAMING */
     bool registered_ = false;     /* loop thread: added to active_streams */
@@ -635,6 +636,7 @@ public:
     /* RT-safe, lock-free waiter-gated wakeup (no allocations, no mutexes, no TEB) */
     void notify_waiter(bool from_rt)
     {
+        if (from_rt && __atomic_load_n(&rest_, __ATOMIC_RELAXED)) return;
         if (from_rt) __atomic_add_fetch(&rt_seq_, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&wake_seq_, 1, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&waiters_, __ATOMIC_SEQ_CST) != 0)
@@ -653,6 +655,7 @@ public:
     }
     uint32_t wake_seq() const override { return __atomic_load_n(&wake_seq_, __ATOMIC_ACQUIRE); }
     void wake() override { notify_waiter(false); }
+    void rest(bool on) override { __atomic_store_n(&rest_, on, __ATOMIC_RELAXED); }
     int wait_event(uint32_t &last_rt_seq, uint32_t expected_wseq, const struct timespec *abs_mono) override
     {
         uint32_t rt = __atomic_load_n(&rt_seq_, __ATOMIC_ACQUIRE);

@@ -34,6 +34,7 @@ struct AudioSpec {
     tt_wasapi::WAVEFORMATEXTENSIBLE fmt = {};
     GUID session = {};
     HANDLE event = nullptr;
+    bool rests = false;                    /* tt_audio_client_rests */
 
     /* without the event: the thread that opens again may outlive it */
     HRESULT open(tt_wasapi::IAudioClient **client, void **service) const
@@ -52,6 +53,7 @@ struct AudioSpec {
         d->Release();
         if (hr == S_OK) hr = c->Initialize(0 /* shared */, flags, dur, 0, &fmt.Format, &session);
         if (hr == S_OK) hr = c->GetService(flow ? tt_wasapi::IID_IAudioCaptureClient : tt_wasapi::IID_IAudioRenderClient, service);
+        if (hr == S_OK && rests) tt_audio_client_rests(c);
         if (hr == S_OK) *client = c;
         else if (c) c->Release();
         return hr;

@@ -97,7 +97,9 @@ while *every* thread of the program is in a wait that the clock knows and the pr
 asked for with `timeBeginPeriod`/`NtSetTimerResolution` (with `timeBeginPeriod(1)` a waiting program
 therefore still wakes 1000 times a second, as on Windows). A program does not see the slow clock (on
 Windows InterruptTime and SystemTime are at most 2 ms old): a known wait that ends, a new thread and
-the first call that reads the page bring it up to date and return to 1 ms ticks.
+the first call that reads the page bring it up to date and return to 1 ms ticks. Our own threads with a TEB (the workers of the
+wave functions, DirectSound, XAudio2, the MIDI synthesizer) count as waiting and their CPU time is taken off (`tt_own_thread`), except while they run a
+callback of the program (`tt_program_call`): sound that plays leaves the clock slow.
 
 A *known* wait stands inside a `tt_known_wait` (`src/util/known_wait.h`), which `tt_wait_syscall`, the
 condition waits (`tt_cond_clockwait`) and `SyncIo::poll` contain: a mark in the thread's TEB block, two

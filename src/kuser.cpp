@@ -560,6 +560,24 @@ static void slow_down(void)
 static int64_t cpu_ns(clockid_t id) { struct timespec ts = {}; clock_gettime(id, &ts); return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec; }
 extern bool tt_tp_starved;   /* threadpool.cpp */
 void tt_tp_tick(void);
+/* our own threads (known_wait.h tt_own_thread), and their CPU time: sound that plays does not mean that the program runs.
+ * One without a place counts as the program's here: the clock runs on */
+static pid_t own_tids[16];
+void tt_kuser_own_thread(bool begins)
+{
+    const pid_t self = tt_process::bound_thread->tid;
+    for (pid_t &t : own_tids) {
+        pid_t was = begins ? 0 : self;
+        if (__atomic_compare_exchange_n(&t, &was, begins ? self : 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    }
+}
+static int64_t own_cpu_ns(void)
+{
+    int64_t ns = 0;
+    for (const pid_t &t : own_tids)
+        if (pid_t tid = __atomic_load_n(&t, __ATOMIC_ACQUIRE)) ns += cpu_ns((clockid_t)(~(unsigned)tid << 3 | 6));   /* (the kernel's number for a thread's CPU clock; 0: it was terminated) */
+    return ns;
+}
 static void *updater(void *)
 {
     pthread_setname_np(pthread_self(), "tt-kuser");
@@ -568,7 +586,7 @@ static void *updater(void *)
     syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0);   /* (refused: the clock never slows down) */
     const uint64_t LOOK = (uint64_t)TICK_US * 1000;
     uint64_t look = tt_monotonic_100ns() * 100 + LOOK;   /* when to ask next whether the program pauses */
-    int64_t used = 0;                                    /* the CPU time of its threads at the last look */
+    int64_t used = 0, own_used = 0;                      /* the CPU time of its threads and of ours at the last look */
     for (;;) {
         uint32_t seen = __atomic_load_n(&period_wake, __ATOMIC_ACQUIRE);
         clock_state st = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
@@ -585,9 +603,9 @@ static void *updater(void *)
         look = next + LOOK;
         /* a thread that wakes once uses some 10 us, an interrupt between the two readings adds up to 30 us. (The kernel
          * counts a running thread's time at its own ticks, 10 ms apart at worst: no shorter windows) */
-        int64_t cpu = cpu_ns(CLOCK_PROCESS_CPUTIME_ID) - cpu_ns(CLOCK_THREAD_CPUTIME_ID);
-        bool pauses = cpu - used < 100000;
-        used = cpu;
+        int64_t cpu = cpu_ns(CLOCK_PROCESS_CPUTIME_ID) - cpu_ns(CLOCK_THREAD_CPUTIME_ID), own = own_cpu_ns();
+        bool pauses = cpu - used - std::max<int64_t>(own - own_used, 0) < 100000;   /* (below 0: one of ours has ended) */
+        used = cpu; own_used = own;
         if (st == CLOCK_RUNS) { if (pauses) slow_down(); }
         else if (!pauses || !all_wait()) resume_clock();   /* (a thread that left its wait in no regular way) */
     }
