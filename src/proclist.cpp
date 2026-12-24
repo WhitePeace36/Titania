@@ -642,12 +642,8 @@ bool tt_thread_foreign(DWORD tid)
 }
 std::vector<tt_procinfo> tt_visible_processes(void)
 {
-    DWORD self = (DWORD)getpid();
     std::vector<tt_procinfo> r = tt_proclist();
-    size_t at = 0;
-    while (at < r.size() && r[at].pid != self) at++;
-    if (at == r.size()) r.push_back(own_info());   /* (not registered yet) */
-    if (at) std::swap(r[0], r[at]);
+    if (std::none_of(r.begin(), r.end(), [](const tt_procinfo &p) { return p.pid == tt_self_pid(); })) r.push_back(own_info());   /* (not registered yet) */
     uint64_t start;
     for (DWORD pid : { tt_steam_presented_pid(0), (DWORD)tt_host_parent_pid(&start) }) {
         bool listed = !pid;
@@ -655,23 +651,15 @@ std::vector<tt_procinfo> tt_visible_processes(void)
         tt_procinfo hp;
         if (!listed && host_process(pid, &hp)) r.push_back(std::move(hp));
     }
+    /* the oldest first (one whose start is not known yet is the newest) */
+    std::sort(r.begin(), r.end(), [](const tt_procinfo &a, const tt_procinfo &b) { return std::pair(a.create_time - 1, a.pid) < std::pair(b.create_time - 1, b.pid); });
     add_kernel_processes(r);
     return r;
 }
 std::vector<DWORD> tt_visible_pids(void)
 {
-    DWORD self = (DWORD)getpid();
-    std::vector<DWORD> r = { self };
-    if (!each_member([&](DWORD pid) { if (pid != self) r.push_back(pid); }))
-        for (const tt_procinfo &p : tt_proclist()) if (p.pid != self) r.push_back(p.pid);   /* (no descriptor left: the ones that are kept) */
-    uint64_t start;
-    for (DWORD pid : { tt_steam_presented_pid(0), (DWORD)tt_host_parent_pid(&start) }) {
-        bool listed = !pid;
-        for (DWORD p : r) listed = listed || p == pid;
-        if (!listed && host_process(pid, nullptr)) r.push_back(pid);
-    }
-    r.insert(r.begin(), 2, 0);   /* Idle and System first, as add_kernel_processes */
-    r[1] = SYSTEM_PID;
+    std::vector<DWORD> r;
+    for (const tt_procinfo &p : tt_visible_processes()) r.push_back(p.pid);
     return r;
 }
 std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles)

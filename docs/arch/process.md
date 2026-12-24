@@ -40,11 +40,17 @@
 
 Every list and every call that takes a process or thread id goes by one set: the Titania processes of the prefix, and
 at most two host processes that answer queries and nothing else (the process that started a top-level one; to a Steam
-game, the Steam client as `steam.exe`). Windows' kernel processes come first in every list, as on Windows: Idle (pid 0)
-and System (pid 4, left out while a process of ours has pid 4 in a pid namespace); no host process is behind them, they
-never open (`OpenProcess`: 0 `ERROR_INVALID_PARAMETER`, 4 `ERROR_ACCESS_DENIED`), System's thread ids lie above Linux's
+game, the Steam client as `steam.exe`). The lists come as on Windows: Idle (id 0), System (id 4), then the oldest process
+first. No host process is behind Idle and System, they never open (`OpenProcess`: 0 `ERROR_INVALID_PARAMETER`, 4 `ERROR_ACCESS_DENIED`), System's thread ids lie above Linux's
 `PID_MAX_LIMIT`. Each process writes an entry and a page with its thread ids into
 `$XDG_RUNTIME_DIR/titania-<prefix hash>/procs` (without `XDG_RUNTIME_DIR` under `$TMPDIR` or `/tmp`).
+
+**Ids** (`src/util/win_id.h`): a program sees 4 * Linux id + 4, for processes and threads: multiples of 4, as on Windows,
+and never System's 4. `id + 1` to `id + 3` name the same process or thread, 1 to 3 none. Inside Titania every id is
+Linux' (parameters of functions, shared pages, files, sockets, the handle broker, logs); `tt_win_id` converts where one is
+handed to the program, `tt_linux_id` where one comes from it. The input method and clipboard tables hold the program's ids
+throughout, because only `GetCurrentThreadId` fills them. The TEB holds the program's ids, so the fast paths convert nothing.
+To find a program's process in Linux: id / 4 - 1.
 
 **The handles of other processes** (`NtQuerySystemInformation` classes 64 and 16, `NtQueryInformationProcess` classes 51
 and 58): the page also says how many handles are open and where the handle table lies (`src/handle_table.h`), and the
