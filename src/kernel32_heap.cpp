@@ -1546,7 +1546,7 @@ struct alignas(64) lfh_class {
     lfh_slab *empty_spare;
     unsigned nlocks;       /* times a call took the lock (TitaniaHeapTest, lfh_trim) */
     uint32_t depot_slabs;  /* the slabs its magazines are from, counted once for each */
-    lfh_mag *depot;        /* full magazines a thread had no use for */
+    lfh_mag *depot;        /* magazines a thread had no use for: full, but the first may have given some to threads that want few */
     unsigned trim_mark;    /* nlocks when lfh_trim was here last */
     uint32_t cap;
     uint32_t stride;
@@ -2402,9 +2402,16 @@ retry:
         got += lfh_take_free_locked(s, slots + got, room - got);
         if (s->used == s->capacity) lfh_avail_remove(c, s);
     }
+    lfh_mag *spent = NULL;
+    uint32_t taken = 0;
+    if (lfh_mag *m = got ? NULL : c->depot) {   /* some of a magazine's, which stays there (bug: threads with a block or two took never-used slots instead) */
+        taken = m->n < room ? m->n : room;
+        memcpy(slots, m->slot + (m->n -= taken), taken * sizeof *slots);
+        if (!m->n) spent = lfh_depot_pop_locked(lfh, c);
+    }
     void *p = NULL;
     bool clean = false;    /* still as the kernel gave it: zero */
-    if (lfh_slab *s = got ? NULL : c->avail_head; s && s->bump < s->capacity) {   /* nothing free, so it has never-used ones (none: the program wrote to its list): they are handed out untouched (XIGNCODE3 reads new blocks) */
+    if (lfh_slab *s = got || taken ? NULL : c->avail_head; s && s->bump < s->capacity) {   /* nothing free, so it has never-used ones (none: the program wrote to its list): they are handed out untouched (XIGNCODE3 reads new blocks) */
         run = s->capacity - s->bump < want ? s->capacity - s->bump : want;
         p = lfh_slot_user(s, s->bump);
         s->bump += run; s->used += run;
@@ -2412,7 +2419,9 @@ retry:
         if (s->used == s->capacity) lfh_avail_remove(c, s);
     }
     pthread_mutex_unlock(&c->lock);
-    if (got && (got = lfh_drop_live(slots, got))) p = slots[got - 1];
+    free(spent);
+    got = taken ? taken : got ? lfh_drop_live(slots, got) : 0;
+    if (got) p = slots[got - 1];
     if (p) {
         if (got) { if (slots != &one) tc->top[ci] = slots + got - 1; }
         else if (run > 1) { tc->fresh[ci] = (uint8_t *)p + c->stride; tc->fresh_end[ci] = (uint8_t *)p + (size_t)run * c->stride; }

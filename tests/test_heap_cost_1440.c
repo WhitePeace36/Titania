@@ -8,9 +8,12 @@
  *   room    HEAP3-11 (i386): the address space is full and a private heap has only freed small blocks: they are merged and given back
  *           before HeapAlloc or VirtualAlloc fails; not while a thread has that heap by HeapLock
  *   threads SPEED-THREAD: what the heap costs a thread that has a few small blocks in its life, or none of its own (golden 185df4258: a cache
- *           for 64 sizes made for its first block and taken apart at its end, a magazine for the first it freed)
+ *           for 64 sizes made for its first block and taken apart at its end, a magazine for the first it freed); NCE-1: blocks
+ *           that such threads allocate and another one frees are used again, not memory that nobody had
  */
 #include <windows.h>
+#include <psapi.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -294,11 +297,19 @@ static DWORD WINAPI few_blocks(void *a)
     }
     return 0;
 }
+static void *volatile g_one;
+static DWORD WINAPI one_block(void *a) { g_one = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)a); return 0; }
 static void run_thread(LPTHREAD_START_ROUTINE fn, void *arg)
 {
     HANDLE t = CreateThread(NULL, 0, fn, arg, 0, NULL);
     CHECK(t && WaitForSingleObject(t, 10000) == WAIT_OBJECT_0, "a thread");
     CloseHandle(t);
+}
+static SIZE_T private_bytes(void)
+{
+    PROCESS_MEMORY_COUNTERS_EX m = { sizeof m };
+    CHECK(GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&m, sizeof m), "%lu", GetLastError());
+    return m.PrivateUsage;
 }
 static void test_threads(void)
 {
@@ -308,6 +319,22 @@ static void test_threads(void)
     CHECK(g_cost.first + g_cost.next + g_cost.freed <= FEW_BLOCKS, "%d, %d, %d", g_cost.first, g_cost.next, g_cost.freed);
     CHECK(g_cost.most <= CACHE_COMES, "%d", g_cost.most);
 
+    /* twice, the smaller counts: what a process maps once in its life (a huge page, an arena of the C library) is not growth */
+    SIZE_T at = 0;
+    long grew = LONG_MAX;
+    for (int i = 0; i < 1500; i++) {
+        if (i == 500) at = private_bytes();
+        run_thread(one_block, (void *)1000);
+        CHECK(g_one && HeapFree(GetProcessHeap(), 0, g_one), "thread %d", i);
+        if (i == 999 || i == 1499) {
+            SIZE_T now = private_bytes();
+            long more = (long)((SSIZE_T)(now - at) / 1024);
+            if (more < grew) grew = more;
+            at = now;
+        }
+    }
+    printf("500 threads with a block of 1000 bytes each that another one freed: %ld KB more\n", grew);
+    CHECK(grew < 128, "%ld KB", grew);
     CHECK(HeapValidate(GetProcessHeap(), 0, NULL), "the heap");
 }
 
