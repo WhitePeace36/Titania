@@ -175,6 +175,7 @@ bool i386_only_export(const char *lname, const char *n);
 const char *import_dll_name(tt_module *m, const char *dll);
 bool in_system_dir(const char *unix_path);
 char *dll_unix_path(const char *name, bool current_only = false);   /* a by-path DLL name as a Unix path, ".dll" added as Windows does */
+std::string in_program_dir(const char *name);   /* a relative path as the full one of the file in the program's folder; empty: not there */
 bool is_builtin_only(const char *lname);
 bool ntdll_has_zw_alias(const char *nt_name);
 const char *ordinal_name(const char *lname, const char *func);
@@ -182,6 +183,7 @@ extern __thread const char *load_dir;
 void loader_mirror_enter(void);
 void loader_mirror_leave(void);
 extern __thread DWORD load_flags;
+constexpr DWORD LOAD_CURRENT_FIRST = 0x10000;   /* a load_flags bit of our own: a relative path is not looked for in the program's folder first */
 bool lsteamclient_enabled(void);
 void *make_stub(const char *dll, const char *func);
 #ifndef __x86_64__

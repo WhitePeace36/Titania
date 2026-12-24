@@ -750,20 +750,28 @@ static tt_module *builtin_by_lname(const char *lname)
     tt::ModListRead rd;
     return builtin_by_lname_locked(lname);
 }
+std::string tt_loader::in_program_dir(const char *name)
+{
+    std::string at;
+    if (!name[0] || name[0] == '\\' || name[0] == '/' || name[1] == ':' || !tt_main_module || !tt_main_module->win_path) return at;
+    if (char *exe = tt_w2u(tt_main_module->win_path, -1)) { at = exe; free(exe); }
+    at.resize(at.rfind('\\') + 1);
+    if (at.empty()) return at;
+    at += name;
+    char *up = dll_unix_path(at.c_str(), true);
+    if (!up || access(up, F_OK)) at.clear();
+    free(up);
+    return at;
+}
 /* the Unix path of a DLL named by path (malloc'd, NULL on failure): a file name without an extension gets ".dll"
  * (Windows; a trailing dot keeps it bare). The program's name decides: the path conversion drops a trailing dot.
  * LoadLibrary and GetModuleHandle both use it. A relative path is looked for in the program's folder before the current
  * one (Windows 26100, RUN23 FW 5) */
 char *tt_loader::dll_unix_path(const char *name, bool current_only)
 {
-    if (!current_only && name[0] && name[0] != '\\' && name[0] != '/' && name[1] != ':' && tt_main_module && tt_main_module->unix_path) {
-        char *exe = tt_unix_to_win(tt_main_module->unix_path);
-        std::string at = exe ? exe : "";
-        free(exe);
-        at.resize(at.rfind('\\') + 1);
-        char *up = at.empty() ? NULL : dll_unix_path((at + name).c_str());
-        if (up && !access(up, F_OK)) return up;
-        free(up);
+    if (!current_only) {
+        std::string at = in_program_dir(name);
+        if (!at.empty()) return dll_unix_path(at.c_str(), true);
     }
     const char *bn = name;
     for (const char *q = name; *q; q++) if (*q == '\\' || *q == '/') bn = q + 1;
@@ -6247,8 +6255,8 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     }
     /* LoadLibraryEx's DONT_RESOLVE_DLL_REFERENCES (1) and REQUIRE_SIGNED_TARGET (0x80): this DLL only, not the DLLs it
      * imports (the caller, u8_LoadLibrary, restores load_flags) */
-    const bool no_resolve = load_flags & 1, require_signed = load_flags & 0x80;
-    load_flags &= ~0x81u;
+    const bool no_resolve = load_flags & 1, require_signed = load_flags & 0x80, current_first = load_flags & LOAD_CURRENT_FIRST;
+    load_flags &= ~(0x81u | LOAD_CURRENT_FIRST);
     /* Windows 10/11 API-Set redirection: api-ms-win-* / ext-ms-win-* resolve directly to their real
      * host DLL (e.g. ucrtbase.dll, kernelbase.dll, combase.dll, sechost.dll, user32.dll) from system32/builtin
      * so callers and manual PE EAT walkers receive a real populated PE module. */
@@ -6266,6 +6274,11 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         from_apiset = true;
     }
     bool by_path = strchr(name, '\\') || strchr(name, '/');   /* by path: matched by the file below */
+    bool rel_subpath = by_path && name[0] != '\\' && name[0] != '/' && !(isalpha((unsigned char)name[0]) && name[1] == ':');
+    bool restrict_rel = rel_subpath && ((explicit_search_path && *explicit_search_path) ||
+                        (load_flags & 0x1f00) || (!(load_flags & 8) && (tt_default_dll_dirs() & 0x1e00)));
+    std::string in_prog;   /* a relative path becomes a full one here, once: the file and the module's name come from the same */
+    if (rel_subpath && !restrict_rel && !current_first && !(in_prog = in_program_dir(name)).empty()) name = in_prog.c_str();
     char lname[64];
     if (!from_apiset && strlen(name) < sizeof lname && strlen(apiset_lname) < sizeof lname - 4) strcpy(lname, apiset_lname);   /* (neither was cut) */
     else base_name_lower(name, lname, sizeof lname, true);
@@ -6313,7 +6326,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     bool only_builtin = false;
     if (builtin_only_dll) {
         if (by_path && !strcmp(lname, "psapi")) {
-            char *up = dll_unix_path(name);
+            char *up = dll_unix_path(name, true);
             bool local_real = up && !in_system_dir(up) && access(up, R_OK) == 0;
             free(up);
             if (!local_real) only_builtin = true;
@@ -6350,11 +6363,8 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     bool direct_by_path = false;
     if (!only_builtin) {
         bool sys_path = false;
-        bool rel_subpath = by_path && name[0] != '\\' && name[0] != '/' && !(isalpha((unsigned char)name[0]) && name[1] == ':');
-        bool restrict_rel = rel_subpath && ((explicit_search_path && *explicit_search_path) ||
-                            (load_flags & 0x1f00) || (!(load_flags & 8) && (tt_default_dll_dirs() & 0x1e00)));
         if (by_path && !restrict_rel) {
-            char *up = dll_unix_path(name);
+            char *up = dll_unix_path(name, true);
             sys_path = up && in_system_dir(up);
             if (up && (access(up, R_OK) == 0 || (errno == EACCES && !sys_path))) { snprintf(path, sizeof path, "%s", up); have_file = true; }   /* (map_pe says why one that may not be read fails) */
             if (have_file && !TT_64) wow64_dll_redirect(path, sizeof path);

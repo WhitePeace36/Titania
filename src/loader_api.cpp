@@ -411,7 +411,6 @@ static bool free_datafile(HMODULE h)
     delete d;
     return true;
 }
-DWORD tt_default_dll_dirs(void);   /* kernel32_ext.cpp */
 static HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags, const void *caller = nullptr) {
     load_init_status = 0;
     TT_TRACE("LoadLibraryEx(%s, %#x)\n", name ? name : "(null)", flags);
@@ -436,12 +435,6 @@ static HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags, const void *
     bool bare_loaded = !strpbrk(name, "\\/:") && is_loaded();   /* Windows checks loaded modules before search-path flags */
     if (!qualified && !bare_loaded &&
         (((flags & 8) && (flags & 0x1f00)) || (flags & 0x100))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    char *in_cur = nullptr;   /* ALTERED with "sub\x.dll" or ".\x.dll" (not "sub/x.dll"): the current folder's (RUN23 FW 5) */
-    if (!qualified && (flags & 8) && strchr(name, '\\') && !(tt_default_dll_dirs() & 0x1e00)) {
-        char *up = dll_unix_path(name, true);
-        if (up && !access(up, F_OK) && (in_cur = tt_unix_to_win(up))) name = in_cur;
-        free(up);
-    }
     char *dir = nullptr;
     if (qualified && (flags & 0x108)) {
         dir = tt_win_to_unix(name);
@@ -450,9 +443,8 @@ static HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags, const void *
         else { free(dir); dir = nullptr; }
     }
     /* (with DONT_RESOLVE_DLL_REFERENCES and REQUIRE_SIGNED_TARGET: tt_load_library) */
-    HMODULE h = u8_LoadLibrary(name, dir, flags & (dir ? 0x1f89 : 0x1f81), caller ? caller : __builtin_return_address(0));
-    free(in_cur);
-    return h;
+    const DWORD current = !qualified && (flags & 8) && strchr(name, '\\') ? LOAD_CURRENT_FIRST : 0;   /* ("sub\x.dll", not "sub/x.dll": RUN23 FW 5) */
+    return u8_LoadLibrary(name, dir, (flags & (dir ? 0x1f89 : 0x1f81)) | current, caller ? caller : __builtin_return_address(0));
 }
 static WINAPI HMODULE tt_LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD flags) { char *s = tt_w2u(name, -1); HMODULE h = u8_LoadLibraryEx(s, f, flags, __builtin_return_address(0)); free(s); return h; }
 /* LdrRegisterDllNotification: callbacks for DLLs loaded (after mapping and imports, before
@@ -931,7 +923,7 @@ static bool same_win_path(const char *name, const WCHAR *path)   /* letters beyo
         if (!c) return true;
     }
 }
-static void *module_base_by_path(const char *name)
+static void *module_base_by_path(const char *name, bool current_only = false)
 {
     if (name[0] && name[1] == ':') {   /* as Windows: the full names of the loaded modules; the files only when none is it */
         tt::ModListRead rd;
@@ -943,7 +935,7 @@ static void *module_base_by_path(const char *name)
         }
         if (b) return b;
     }
-    char *up = dll_unix_path(name);
+    char *up = dll_unix_path(name, current_only);
     if (!up) return NULL;
     bool sys = in_system_dir(up);
     char *rp = realpath(up, NULL);
@@ -1008,6 +1000,7 @@ static void *module_base_by_path(const char *name)
         }
     }
     free(rp);
+    if (!b && !current_only && !in_program_dir(name).empty()) return module_base_by_path(name, true);   /* (what ALTERED loaded from the current folder) */
     return b;
 }
 extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name);   /* src/actctx.cpp */

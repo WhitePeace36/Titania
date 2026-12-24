@@ -346,7 +346,19 @@ static void names_in(void)
             HMODULE m = LoadLibraryExA(n, NULL, flags[how]);
             const int got = m ? ((const char *)((ULONG_PTR)m & ~(ULONG_PTR)3))[0x3A] : (int)GetLastError();
             CHECK(got == want, "%s, flags %lx: %d (%c), wanted %d", s, flags[how], got, m ? got : '-', want);
-            if (m && !how) CHECK(GetModuleHandleA(n) == m, "%s: GetModuleHandle %p, not %p", s, (void *)GetModuleHandleA(n), (void *)m);
+            if (m && (!how || how == 3)) {
+                const char *tail = s + strspn(s, "@*?.\\");
+                char file[MAX_PATH], full[2 * MAX_PATH];
+                if (!strncmp(tail, "cur\\", 4)) tail += 4;
+                snprintf(full, sizeof full, "%s%s\\%s%s", s[0] == '\\' ? "\\\\?\\" : "" /* (not recorded, as on main) */, want == 'p' ? here : cur, tail, strchr(tail, '.') ? "" : ".dll");
+                for (char *c = full; *c; c++) if (*c == '/') *c = '\\';
+                GetModuleFileNameA(m, file, sizeof file);
+                CHECK(!strcmp(file, full), "%s, flags %lx: GetModuleFileName %s, not %s", s, flags[how], file, full);
+                CHECK(GetModuleHandleA(n) == m && GetModuleHandleA(file) == m, "%s, flags %lx: GetModuleHandle %p and %p, not %p", s, flags[how], (void *)GetModuleHandleA(n), (void *)GetModuleHandleA(file), (void *)m);
+                HMODULE again = LoadLibraryExA(n, NULL, flags[how]);
+                CHECK(again == m, "%s, flags %lx: loaded again %p, not %p", s, flags[how], (void *)again, (void *)m);
+                if (again) FreeLibrary(again);
+            }
             if (m) FreeLibrary(m);
         }
     }
