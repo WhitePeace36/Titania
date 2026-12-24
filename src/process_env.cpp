@@ -354,10 +354,13 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     }
     bool cacheable = have_fstat;
 
-    bool matched = false;
+    bool matched = false, whole = true;
     CiNames names;
     std::shared_ptr<const CiShortNames> shorts;
-    while (struct dirent *de = readdir(d)) {
+    while (errno = 0, true) {
+        struct dirent *de = readdir(d);
+        if (!de && errno) cacheable = whole = false;   /* broke off (a network share): not the whole folder (bug: kept as that) */
+        if (!de) break;
         const char *dn = de->d_name;
         if (dn[0] == '.' && (dn[1] == '\0' || (dn[1] == '.' && dn[2] == '\0'))) continue;
         std::string name(dn), folded = ci_fold(dn, name.size());
@@ -391,7 +394,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
         c.total_entries += add;
         c.cached_dirs.store(c.map.size(), std::memory_order_release);
     }
-    if (!matched && settled && settled_miss_out) *settled_miss_out = true;
+    if (!matched && settled && whole && settled_miss_out) *settled_miss_out = true;
     return matched;
 }
 } // namespace
