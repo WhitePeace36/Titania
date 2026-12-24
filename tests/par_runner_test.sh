@@ -727,7 +727,7 @@ fails=2 X=none
 good in good
 fails=4" ]' || printf '%s\n' "$out"
 for f in $(grep -l '^CASES="' tests/*.sh); do   # a case without a run line would never run
-    ck "each case of $f has an entry in run_tests.sh" '[ "$(sed -n "s/^CASES=\"\(.*\)\"$/\1/p" "$f" | tr " " "\n" | sort)" = "$(grep -oE "sh ../../$f .*" tests/run_tests.sh | sed "s/.* //" | sort)" ]'
+    ck "each case of $f has an entry in run_tests.sh" '[ "$(sed -n "s/^CASES=\"\(.*\)\"$/\1/p" "$f" | tr " " "\n" | sort)" = "$(grep -oE "sh ../../$f .*" tests/run_tests.sh | sed "s/.*[.\/\"][^ ]* //" | tr " " "\n" | sort)" ]'   # (one entry can have several)
 done
 for f in $(grep -l '^#include "parts.h"' tests/*.c tests/*.cpp); do   # the same for the cases of a C program (tests/parts.h)
     x=${f##*/}; x=${x%.c*}.exe
