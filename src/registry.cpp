@@ -5490,7 +5490,7 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *s
     }
     /* nothing of it: the installer's rollback has not kept a hive. below_hive: one loaded from a file and named itself, not the user's
      * under its other names (bug: HKEY_USERS\<SID>_Classes emptied HKCU\Software\Classes) */
-    if (one && root && !(below_hive && hive_root(k) && k->parent == p)) return ERROR_ACCESS_DENIED;
+    if (one && root && !(below_hive && hive_root(k) && !named_link(p, cr, open_view(sam, view), sub))) return ERROR_ACCESS_DENIED;
     if (!tree && (root || !k->children.empty())) return sub ? ERROR_ACCESS_DENIED : 145 /* ERROR_DIR_NOT_EMPTY */;   /* RegDeleteKey requires no subkeys */
     if (named && (!k->parent || is_builtin_user_hive(k))) return ERROR_ACCESS_DENIED;
     if (tm && t->hive == 0) t.reset();   /* the class is only the machine's: tm saves it (a nested Txn saves nothing) */

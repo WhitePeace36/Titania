@@ -105,7 +105,9 @@ static void saves(void)
         /* they make the file anew: refused for a hidden or system file, ARCHIVE is set (sweep208 attr.CreateFileW.CREATE_ALWAYS.on_a_*.with_NORMAL) */
         for (DWORD a = FILE_ATTRIBUTE_HIDDEN; good && a <= FILE_ATTRIBUTE_NORMAL; a = a == FILE_ATTRIBUTE_HIDDEN ? FILE_ATTRIBUTE_SYSTEM : a == FILE_ATTRIBUTE_SYSTEM ? FILE_ATTRIBUTE_NORMAL : ~0u) {
             SetFileAttributesA(p, FILE_ATTRIBUTE_NORMAL); put(p, OLD); CHECK(SetFileAttributesA(p, a), "attributes: %lu", GLE);
-            const BOOL s = savers[i].save(p); const DWORD is = GetFileAttributesA(p), want = a == FILE_ATTRIBUTE_NORMAL ? FILE_ATTRIBUTE_ARCHIVE : a;
+            SetLastError(0);
+            const BOOL s = savers[i].save(p); const DWORD gle = GLE; if (i >= 2 && i < 7 && !s) CHECK(gle == ERROR_ACCESS_DENIED, "%s, refused: last error %lu", savers[i].name, gle);   /* (in this process) */
+            const DWORD is = GetFileAttributesA(p), want = a == FILE_ATTRIBUTE_NORMAL ? FILE_ATTRIBUTE_ARCHIVE : a;
             CHECK(s == (a == FILE_ATTRIBUTE_NORMAL) && s == !!strcmp(got(p, NULL), OLD) && is == want, "%s over a file with attributes %02lx: %d, then %02lx, not %02lx, it holds '%.40s'", savers[i].name, a, s, is, want, got(p, NULL));
         }
         SetFileAttributesA(p, FILE_ATTRIBUTE_NORMAL);
@@ -277,19 +279,22 @@ static void roots(void)
         { HKEY_USERS, "HKEY_USERS", "%s_Classes" }, { HKEY_USERS, "HKEY_USERS", "%s" }, { HKEY_USERS, "HKEY_USERS", ".DEFAULT" }, { HKEY_USERS, "HKEY_USERS", "S-1-5-18" },
         { HKEY_USERS, "HKEY_USERS", "S-1-5-19" }, { HKEY_USERS, "HKEY_USERS", "S-1-5-20" }, { HKEY_CURRENT_USER, "HKEY_CURRENT_USER", "" }, { HKEY_CLASSES_ROOT, "HKEY_CLASSES_ROOT", "" },
         { HKEY_LOCAL_MACHINE, "HKEY_LOCAL_MACHINE", "" }, { HKEY_USERS, "HKEY_USERS", "" }, { HKEY_CURRENT_CONFIG, "HKEY_CURRENT_CONFIG", "" },
-        { HKEY_CURRENT_USER, "HKEY_CURRENT_USER", "ToolsLink" } };
+        { HKEY_CURRENT_USER, "HKEY_CURRENT_USER", "ToolsLink" }, { HKEY_USERS, "HKEY_USERS", "ToolsLink" }, { HKEY_LOCAL_MACHINE, "HKEY_LOCAL_MACHINE", "ToolsLink" },
+        { HKEY_CURRENT_USER, "HKEY_CURRENT_USER", "ToolsUsers\\ToolsHive" } };
     char user[200], *sid = NULL, reg[MAX_PATH], text[400], c[600]; DWORD n = sizeof user; HANDLE tok; HKEY k; BOOLEAN was;
     BOOLEAN (WINAPI *priv)(ULONG, BOOLEAN, BOOLEAN, BOOLEAN *) = (void *)GetProcAddress(GetModuleHandleA("ntdll"), "RtlAdjustPrivilege");
     CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) && GetTokenInformation(tok, TokenUser, user, n, &n) && ConvertSidToStringSidA(((TOKEN_USER *)user)->User.Sid, &sid), "the SID"); CloseHandle(tok);
     priv(17, TRUE, FALSE, &was); priv(18, TRUE, FALSE, &was);
-    /* a hive from a file under another name: a link from the user's own */
+    /* a hive from a file under other names: links to it from each root, and one to HKEY_USERS */
     strcpy(c, at("link.dat")); strcpy(reg, at("roots.reg"));
     CHECK(!RegCreateKeyA(HKEY_CURRENT_USER, "ToolsHive\\keep", &k), "keys"); RegCloseKey(k);
     CHECK(!RegOpenKeyA(HKEY_CURRENT_USER, "ToolsHive", &k) && !RegSaveKeyA(k, c, NULL), "a hive"); RegCloseKey(k);
     CHECK(!RegDeleteTreeA(HKEY_CURRENT_USER, "ToolsHive") && !RegLoadKeyA(HKEY_USERS, "ToolsHive", c), "RegLoadKey");
-    static const WCHAR to[] = L"\\REGISTRY\\USER\\ToolsHive";
-    CHECK(!RegCreateKeyExA(HKEY_CURRENT_USER, "ToolsLink", 0, NULL, REG_OPTION_CREATE_LINK | REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &k, NULL)
-        && !RegSetValueExW(k, L"SymbolicLinkValue", 0, REG_LINK, (const BYTE *)to, sizeof to - 2), "a link"); RegCloseKey(k);
+    for (int i = 11; i < 15; i++) {
+        const WCHAR *to = i < 14 ? L"\\REGISTRY\\USER\\ToolsHive" : L"\\REGISTRY\\USER";
+        CHECK(!RegCreateKeyExA(t[i].root, i < 14 ? "ToolsLink" : "ToolsUsers", 0, NULL, REG_OPTION_CREATE_LINK | REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &k, NULL)
+            && !RegSetValueExW(k, L"SymbolicLinkValue", 0, REG_LINK, (const BYTE *)to, 2 * lstrlenW(to)), "link %d", i); RegCloseKey(k);
+    }
     for (int i = 0; i < (int)(sizeof t / sizeof *t); i++) {
         char sub[200], mark[260]; snprintf(sub, sizeof sub, t[i].sub, sid); snprintf(mark, sizeof mark, "%s%sToolsKeep%s", sub, *sub ? "\\" : "", t[i].root == HKEY_LOCAL_MACHINE || (t[i].root == HKEY_USERS && !*sub) ? "" : "\\below");
         const char *keep = !*sub && t[i].root == HKEY_LOCAL_MACHINE ? "SOFTWARE" : !*sub && t[i].root == HKEY_USERS ? ".DEFAULT" : mark;

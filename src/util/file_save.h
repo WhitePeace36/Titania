@@ -193,6 +193,7 @@ static inline DWORD tt_save_file(const WCHAR *path, const void *data, size_t len
     if (!e) e = tt_save_handle(h, readable, data, len);
     if (!e && attrs) tt_file_anew(h, &attrs);
     close(h);
+    if (e) tt_set_last_error(e);   /* (183 of the open) */
     return e;
 }
 static inline DWORD tt_save_file(const char *utf8_path, const void *data, size_t len)

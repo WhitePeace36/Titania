@@ -183,7 +183,7 @@ bool reg_import(const ws &text, RegImport &opt)
                 ws leaf;
                 HANDLE p = open_parent(root, rest, opt.sam, leaf);
                 if (!p) continue;
-                tt_reg_delete_tree(p, leaf, opt.sam, true);
+                tt_reg_delete_tree(p, leaf, opt.sam, p == root);   /* (another p may be a link to HKEY_USERS) */
                 if (p != root) RegCloseKey_()(p);
             } else if (rest.empty()) key = root;
             else if (RegCreateKeyExW_()(root, W(rest), 0, nullptr, 0, K_ALL | opt.sam, nullptr, &key, nullptr)) { key = nullptr; opt.keys_failed++; }
