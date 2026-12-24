@@ -318,6 +318,7 @@ static inline bool hooked(int id) { return __builtin_expect(__atomic_load_n(&hoo
 static inline bool sent_hooked(void) { return __builtin_expect(__atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & (HOOK_BIT(WH_CALLWNDPROC_) | HOOK_BIT(WH_CALLWNDPROCRET_)), 0); }
 LRESULT call_hooks(int id, int code, WPARAM wp, LPARAM lp, bool unicode = true);
 LRESULT call_wndproc_hooked(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from, int slot, bool same_thread);
+WINAPI __attribute__((noinline)) LRESULT call_wndproc_hooked_kernel(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from, int slot);
 bool cbt_refuses_activation(HWND h, bool mouse);   /* HCBT_ACTIVATE; callers test hooked(WH_CBT_) */
 void hooks_thread_exit(tt_thread *t);
 /* orig: the queue entry as peeked; *queued: still in the queue (dropped here when eaten, then false) */
@@ -538,6 +539,14 @@ tt_window *zlist_first_locked(HWND parent);
 bool is_unlinked_window(const tt_window *w);
 void attached_queue_tids(DWORD tid, std::vector<DWORD> &out);
 void cursor_on_attach(DWORD from, DWORD to);
+bool allows_layered_child(void);
+bool paintable_on_screen(const tt_window *w);
+extern uint32_t idle_peek_notified;
+extern uint64_t idle_peek_fast_100ns;
+void *idle_enter(void);
+void idle_leave(void *shm);
+WINAPI __attribute__((noinline)) void idle_peek_empty(uint64_t awake100);
+WINAPI __attribute__((noinline)) void idle_peek_got_msg(void);
 void cursor_thread_exit(DWORD tid);
 void sync_queue_cursor_state(DWORD tid);
 void attach_thread_exit(DWORD tid);
@@ -938,7 +947,7 @@ static inline LRESULT call_wndproc_from_nohook(tt_window *w, UINT m, WPARAM wp, 
 }
 static inline LRESULT call_wndproc_from(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool from_unicode, int slot)
 {
-    if (sent_hooked() && w && slot != MAP_DISPATCH) return call_wndproc_hooked(w, m, wp, lp, from_unicode ? 2 : 1, slot, true);
+    if (sent_hooked() && w && slot != MAP_DISPATCH) return call_wndproc_hooked_kernel(w, m, wp, lp, from_unicode ? 2 : 1, slot);
     return call_wndproc_from_nohook(w, m, wp, lp, from_unicode, slot);
 }
 /* Convert ANSI/Unicode Static resource-ordinal title escapes ({0xFF, lo, hi} <-> {0xFFFF, id, 0}) with safe probing. */

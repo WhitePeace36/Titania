@@ -151,6 +151,20 @@ static int foreign_text(HWND h, void *buf, int n, bool ansi, bool length)
     if (!tt_mem_writable(buf, need)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
     return text_back(t.data(), (int)t.size() - 1, buf, n, ansi, true);
 }
+/* Win11 26100 (sweep143 cb2): GetWindowText swallows exceptions out of WM_GETTEXT and returns 0 / ERROR_INVALID_WINDOW_HANDLE */
+static int send_wm_gettext_guarded(HWND h, WPARAM n, LPARAM buf, uint8_t from)
+{
+    struct Arg { HWND h; WPARAM n; LPARAM buf; uint8_t from; int r; } a = { h, n, buf, from, 0 };
+    DWORD code = 0;
+    if (!tt_seh_guard([](void *p) {
+        auto *x = (Arg *)p;
+        x->r = (int)send_message_from(x->h, WM_GETTEXT, x->n, x->buf, x->from);
+    }, &a, nullptr, nullptr, &code)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
+    return a.r;
+}
 static WINAPI int tt_GetWindowTextW(HWND h, LPWSTR buf, int n)
 {
     tt_window *w = tt_window_get(h);
@@ -166,7 +180,7 @@ static WINAPI int tt_GetWindowTextW(HWND h, LPWSTR buf, int n)
     if (n <= 0 || !buf) return 0;
     if (!tt_mem_writable(buf, sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
     buf[0] = 0;
-    return (int)send_message_from(h, WM_GETTEXT, (WPARAM)n, (LPARAM)buf, 2);
+    return send_wm_gettext_guarded(h, (WPARAM)n, (LPARAM)buf, 2);
 }
 void tt_trace_text_a(const char *what, HWND h, const char *buf, int r, const void *ra);   /* user32.cpp */
 static WINAPI int tt_GetWindowTextA(HWND h, LPSTR buf, int n)
@@ -188,7 +202,7 @@ static WINAPI int tt_GetWindowTextA(HWND h, LPSTR buf, int n)
     if (n <= 0 || !buf) return 0;
     if (!tt_mem_writable(buf, 1)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
     buf[0] = 0;
-    int r = (int)send_message_from(h, WM_GETTEXT, (WPARAM)n, (LPARAM)buf, 1);
+    int r = send_wm_gettext_guarded(h, (WPARAM)n, (LPARAM)buf, 1);
     if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetWindowTextA", h, buf, r, __builtin_return_address(0));
     return r;
 }
@@ -2422,7 +2436,7 @@ __thread uint32_t tt_user32::paint_seq;   /* BeginPaint calls of this thread (Di
 void tt_window_painted(void) { paint_seq++; }
 static void update_now(tt_window *w, UINT f, int depth)
 {
-    if (!w || w->destroyed || !tt_window_get(w->hwnd) || depth > 64 || (depth && !shown_on_screen(w))) return;   /* the window asked for paints even when hidden, as Titania always did */
+    if (!w || w->destroyed || !tt_window_get(w->hwnd) || depth > 64 || !paintable_on_screen(w)) return;
     HWND hwnd = w->hwnd;
     if (f & RDW_UPDATENOW_) {
         bool nc_only = false;
@@ -3098,6 +3112,11 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         /* WS_EX_NOREDIRECTIONBITMAP is for creation: a value that would change it fails, and only WS_EX_LAYERED is taken from it */
         bool nrb = (cur_o ^ ss.styleNew) & 0x200000u;
         if (nrb) ss.styleNew = (cur_o & ~0x80000u) | (ss.styleNew & 0x80000u);
+        /* Win11 (WI-1): adding WS_EX_LAYERED to a WS_CHILD without a Windows 8+ manifest fails with ERROR_INVALID_PARAMETER */
+        if (tt_is_child(w) && (ss.styleNew & 0x80000u) && !(cur_o & 0x80000u) && !allows_layered_child()) {
+            eg.e = ERROR_INVALID_PARAMETER;
+            return 0;
+        }
         w->exstyle = fix_exstyle(w->style, (ss.styleNew & ~0x8u) | (cur_o & 0x8u /* WS_EX_TOPMOST */));
         frame_insets(w->style, w->exstyle, &ins_after, tt_is_child(w));
         DWORD diff = cur_o ^ w->exstyle;

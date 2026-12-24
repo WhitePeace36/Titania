@@ -271,8 +271,10 @@ static void test_user32_misc(const char *argv0)
         CHECK(closed, "CloseDesktop after thread exit failed err=%lu", GetLastError());
     }
 
-    /* WaitForInputIdle: current process == 0, spawned CUI child == WAIT_FAILED, truncated opt header != CUI */
-    CHECK(WaitForInputIdle(GetCurrentProcess(), 0) == 0, "WaitForInputIdle(self)");
+    /* WaitForInputIdle: current process and CUI child both return WAIT_FAILED / ERROR_NOT_GUI_PROCESS (Win11 26100) */
+    SetLastError(0);
+    CHECK(WaitForInputIdle(GetCurrentProcess(), 0) == WAIT_FAILED && GetLastError() == ERROR_NOT_GUI_PROCESS,
+          "WaitForInputIdle(self) err=%lu", GetLastError());
     char cmd[MAX_PATH + 32];
     snprintf(cmd, sizeof cmd, "\"%s\" child_cui", argv0);
     STARTUPINFOA si = { sizeof si };
@@ -287,7 +289,7 @@ static void test_user32_misc(const char *argv0)
         CHECK(0, "CreateProcess child_cui failed err=%lu", GetLastError());
     }
 
-    /* Truncated SizeOfOptionalHeader (< 70) must not be classified as CUI by proc_is_console_image */
+    /* Swapping a live CUI child's .exe on disk with a truncated PE must NOT change its creation-time CUI subsystem */
     {
         char tdir[MAX_PATH] = { 0 }, texe[MAX_PATH] = { 0 }, texe_run[MAX_PATH] = { 0 }, texe_trunc[MAX_PATH] = { 0 };
         DWORD n = GetTempPathA(sizeof tdir, tdir);
@@ -331,8 +333,11 @@ static void test_user32_misc(const char *argv0)
                 BOOL mv2 = mv1 && MoveFileExA(texe_trunc, texe, MOVEFILE_REPLACE_EXISTING);
                 CHECK(mv1 && mv2, "swap truncated PE into texe path failed (mv1=%d mv2=%d err=%lu)", mv1, mv2, GetLastError());
                 if (mv1 && mv2) {
+                    SetLastError(0);
                     DWORD w2 = WaitForInputIdle(tpi.hProcess, 50);
-                    CHECK(w2 == 0, "WaitForInputIdle(truncated SizeOfOptionalHeader) got %#lx expected 0", w2);
+                    CHECK(w2 == WAIT_FAILED && GetLastError() == ERROR_NOT_GUI_PROCESS,
+                          "WaitForInputIdle(truncated SizeOfOptionalHeader) got %#lx err=%lu expected WAIT_FAILED/1471",
+                          w2, GetLastError());
                 }
                 TerminateProcess(tpi.hProcess, 0);
                 WaitForSingleObject(tpi.hProcess, 5000);

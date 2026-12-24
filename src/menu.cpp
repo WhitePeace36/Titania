@@ -16,7 +16,9 @@
 #include "ui.h"
 #include "nls.h"
 #include "xwindow.h"
+#include "util/acp_cut.h"
 #include "util/guest_probe.h"
+#include "util/kernel_callback.h"
 bool tt_window_popups_free(HWND owner);   /* user32.cpp: popups are xdg_popups, not drawn into the owner */
 extern HWND tt_user_menu_capture(HWND h, bool enter);   /* user32_events.cpp */
 #include <sys/syscall.h>
@@ -770,10 +772,19 @@ static void get_info(const item *i, MII *mi, bool ansi)
             std::string a; if (ansi) { tt::A8 s((const WCHAR *)i->text.c_str()); a = s.c_str(); }
             UINT len = ansi ? (UINT)a.size() : (UINT)i->text.size();
             if (buf) {
-                UINT n = len < mi->cch - 1 ? len : mi->cch - 1;
-                if (ansi) { memcpy(mi->dwTypeData, a.data(), n); ((char *)mi->dwTypeData)[n] = 0; }
-                else { memcpy(mi->dwTypeData, i->text.data(), (size_t)n * 2); mi->dwTypeData[n] = 0; }
-                mi->cch = n;
+                if (ansi) {
+                    size_t cap = std::min<size_t>(mi->cch, a.size() + 1);
+                    std::string tmp(cap, '\0');
+                    tt_utf16_to_acp_cut((const WCHAR *)i->text.data(), i->text.size(), tmp.data(), cap);
+                    size_t n = strlen(tmp.c_str());
+                    memcpy(mi->dwTypeData, tmp.c_str(), n + 1);
+                    mi->cch = (UINT)n;
+                } else {
+                    UINT n = len < mi->cch - 1 ? len : mi->cch - 1;
+                    memcpy(mi->dwTypeData, i->text.data(), (size_t)n * 2);
+                    mi->dwTypeData[n] = 0;
+                    mi->cch = n;
+                }
             } else mi->cch = len;
         }
     }
@@ -1171,13 +1182,9 @@ thread_local tracker *cur;
 void menu_mark_aborted();
 LRESULT guarded_send(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    struct Arg { HWND h; UINT msg; WPARAM wp; LPARAM lp; LRESULT r; } a = { h, msg, wp, lp, 0 };
-    DWORD code = 0;
-    if (!tt_seh_guard([](void *p) { Arg *x = (Arg *)p; x->r = send(x->h, x->msg, x->wp, x->lp); }, &a, nullptr, nullptr, &code)) {
-        menu_mark_aborted();
-        return 0;
-    }
-    return a.r;
+    /* Win11 26100 (sweep143 cb2): menu notifications (WM_INITMENUPOPUP, etc.) run as kernel callbacks -> C000041D */
+    tt::KernelCallback kernel;
+    return send(h, msg, wp, lp);
 }
 void guarded_dispatch(const MSG *m)
 {
@@ -2438,12 +2445,16 @@ static WINAPI int tt_GetMenuStringA(HMENU h, UINT pos, LPSTR buf, int n, UINT fl
         if (i) { found = true; text = i->text; }
     }
     if (!found) return menu_string_fail(buf, n, 1456 /* ERROR_MENU_ITEM_NOT_FOUND */);
-    tt::A8 s((const WCHAR *)text.c_str());
-    int len = (int)strlen(s.c_str());
-    if (!buf || n <= 0) return len;
-    if (len > n - 1) len = n - 1;
-    memcpy(buf, s.c_str(), (size_t)len); buf[len] = 0;
-    return len;
+    if (!buf || n <= 0) {
+        tt::A8 s((const WCHAR *)text.c_str());
+        return (int)strlen(s.c_str());
+    }
+    size_t cap = std::min<size_t>((size_t)n, text.size() * 4 + 1);
+    std::string tmp(cap, '\0');
+    tt_utf16_to_acp_cut((const WCHAR *)text.data(), text.size(), tmp.data(), cap);
+    size_t len = strlen(tmp.c_str());
+    memcpy(buf, tmp.c_str(), len + 1);
+    return (int)len;
 }
 static WINAPI BOOL tt_ModifyMenuA(HMENU h, UINT pos, UINT flags, UINT_PTR id, LPCSTR text)
 {

@@ -7,14 +7,22 @@
 #include "util/sa_copy.h"
 #include "util/fd_io.h"
 #include "util/guest_probe.h"
+#include "util/host_clock.h"
+#include "util/poll_eintr.h"
+#include "util/run_dir.h"
 #include "util/rwlock.h"
 #include "util/win_id.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <poll.h>
 #include <signal.h>
+#include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <new>
 #include <unordered_map>
@@ -1168,11 +1176,10 @@ static WINAPI UINT tt_GetCurrentMonitorTopologyId(void)
     return id ? id : 1;
 }
 static bool process_handle_ok(HANDLE p) { return p == (HANDLE)(LONG_PTR)-1 || tt::handle(p, TT_OBJ_PROCESS); }
-static bool proc_is_console_image(HANDLE p)
+static bool image_is_console_pe(const char *win_path)
 {
-    auto o = tt::handle(p, TT_OBJ_PROCESS);
-    if (!o || !o->u.process.image || !o->u.process.image[0]) return false;
-    char *up = tt_win_to_unix(o->u.process.image);
+    if (!win_path || !win_path[0]) return false;
+    char *up = tt_win_to_unix(win_path);
     if (!up) return false;
     int fd = open(up, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     free(up);
@@ -1199,18 +1206,289 @@ static bool proc_is_console_image(HANDLE p)
     close(fd);
     return is_cui;
 }
-/* (audit 5.5: returned 0 for any handle.) A handle that is no process fails as on Windows. Console processes
- * have no GUI startup event and fail with WAIT_FAILED on Win11; GUI processes count as idle at once. */
+static bool read_remote_u32(pid_t pid, uint64_t addr, uint32_t *out)
+{
+#if !TT_64
+    if (addr > 0xFFFFFFFFull - sizeof(*out)) {
+        char path[32];
+        snprintf(path, sizeof path, "/proc/%d/mem", (int)pid);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        ssize_t r;
+        do { r = pread64(fd, out, sizeof *out, (off64_t)addr); } while (r < 0 && errno == EINTR);
+        close(fd);
+        return r == (ssize_t)sizeof *out;
+    }
+#endif
+    struct iovec lv = { out, sizeof *out };
+    struct iovec rv = { (void *)(uintptr_t)addr, sizeof *out };
+    return process_vm_readv(pid, &lv, 1, &rv, 1, 0) == (ssize_t)sizeof *out;
+}
+static bool proc_is_console_image(HANDLE p, tt_object *o)
+{
+    if (!o) return false;
+    /* Read the target's creation-time PEB.ImageSubsystem (written by tt_load_exe before publishing PEB)
+     * so swapping/truncating/deleting the .exe on disk after launch cannot flip CUI <-> GUI. */
+    if (!o->u.process.host && o->u.process.pid > 0) {
+        extern uint64_t tt_spawn_peb(HANDLE h, DWORD pid);
+        extern uint64_t tt_process_peb(DWORD pid);
+        extern int tt_process_is_32bit(HANDLE h);
+        extern bool tt_spawn_ended(HANDLE h);
+        DWORD pid = (DWORD)o->u.process.pid;
+        uint64_t peb = tt_proc_stopped(o->u.process.pid) ? 0 : tt_spawn_peb(p, pid);
+        if (!peb && !tt_spawn_ended(p)) peb = tt_process_peb(pid);
+        int is32 = peb ? tt_process_is_32bit(p) : -1;
+        uint32_t subsys = 0;
+        if (peb && is32 >= 0 && !tt_spawn_ended(p) &&
+            read_remote_u32(o->u.process.pid, peb + (is32 > 0 ? 0x0B4ull : 0x128ull), &subsys) &&
+            !tt_spawn_ended(p) && subsys != 0)
+            return subsys == 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */;
+    }
+    if (o->u.process.image && o->u.process.image[0]) return image_is_console_pe(o->u.process.image);
+    for (const auto &pi : tt_proclist())
+        if (pi.pid == (DWORD)o->u.process.pid && !pi.image.empty()) return image_is_console_pe(pi.image.c_str());
+    return false;
+}
+
+/* Cross-process GUI input-idle state (ENG-1, Win11 26100 sweep343): a small per-PID shared file under
+ * tt_shared_run_dir("idle") records active message-loop waiters and recent empty PeekMessage(PM_REMOVE)
+ * polls, tagged with /proc/<pid>/stat starttime to guard PID reuse. Transitions into idle pwrite 4 bytes
+ * so WaitForInputIdle wakes immediately via inotify + pidfd without polling. */
+struct alignas(8) tt_idle_shm {
+    uint32_t magic;
+    uint32_t pid;
+    uint32_t waiters;
+    uint32_t pad;
+    uint64_t start_time;
+    uint64_t last_peek_100ns;
+};
+static_assert(sizeof(tt_idle_shm) == 32 && offsetof(tt_idle_shm, start_time) == 16 &&
+              offsetof(tt_idle_shm, last_peek_100ns) == 24, "32/64 shared idle layout");
+static constexpr uint32_t TT_IDLE_MAGIC = 0x49444C45u;
+static constexpr uint64_t TT_IDLE_PEEK_WINDOW_100NS = 1500000ull; /* 150 ms */
+
+static uint64_t read_proc_starttime(pid_t pid)
+{
+    char path[64], buf[512];
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = tt_read_some_fd(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    const char *rp = strrchr(buf, ')');
+    if (!rp || rp[1] != ' ') return 0;
+    const char *p = rp + 2;
+    /* field 3 is state; skip 19 space-separated fields to reach field 22 (starttime) */
+    for (int f = 3; f < 22; f++) {
+        p = strchr(p, ' ');
+        if (!p) return 0;
+        p++;
+    }
+    return strtoull(p, nullptr, 10);
+}
+
+static bool idle_dir_path(char *out, size_t cap)
+{
+    char base[PATH_MAX];
+    if (!tt_shared_run_dir("idle", base, sizeof base)) return false;
+    if (snprintf(out, cap, "%s", base) >= (int)cap) return false;
+    return true;
+}
+
+static pthread_mutex_t idle_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static tt_idle_shm *idle_shm_ptr = nullptr;
+static int idle_shm_fd = -1;
+static char idle_shm_path[PATH_MAX];
+static uint32_t idle_tmp_seq = 0;
+uint32_t tt_user32::idle_peek_notified = 0;
+uint64_t tt_user32::idle_peek_fast_100ns = 0;
+
+static void idle_shm_cleanup(void)
+{
+    if (idle_shm_path[0]) unlink(idle_shm_path);
+}
+
+static tt_idle_shm *idle_shm_ensure(void)
+{
+    tt_idle_shm *p = __atomic_load_n(&idle_shm_ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(p != nullptr, 1)) return p;
+    tt::ScopedLock lk(idle_init_lock);
+    if (idle_shm_ptr) return idle_shm_ptr;
+    char dir[PATH_MAX], path[PATH_MAX], tmp[PATH_MAX];
+    if (!idle_dir_path(dir, sizeof dir)) return nullptr;
+    pid_t me = (pid_t)tt_self_pid();
+    if (snprintf(path, sizeof path, "%s/%d", dir, (int)me) >= (int)sizeof path) return nullptr;
+    if (snprintf(tmp, sizeof tmp, "%s/.tmp.%d.%u", dir, (int)me, ++idle_tmp_seq) >= (int)sizeof tmp) return nullptr;
+    unlink(tmp);
+    int fd = open(tmp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return nullptr;
+    uint8_t init_buf[64] = {};
+    tt_idle_shm init_s = {};
+    init_s.magic = TT_IDLE_MAGIC;
+    init_s.pid = (uint32_t)me;
+    init_s.start_time = read_proc_starttime(me);
+    memcpy(init_buf, &init_s, sizeof init_s);
+    if (!tt_pwrite_all(fd, init_buf, sizeof init_buf, 0)) { close(fd); unlink(tmp); return nullptr; }
+    void *m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) { close(fd); unlink(tmp); return nullptr; }
+    if (rename(tmp, path) != 0) { munmap(m, 4096); close(fd); unlink(tmp); return nullptr; }
+    auto *s = (tt_idle_shm *)m;
+    __atomic_store_n(&idle_shm_fd, fd, __ATOMIC_RELEASE);
+    snprintf(idle_shm_path, sizeof idle_shm_path, "%s", path);
+    atexit(idle_shm_cleanup);
+    __atomic_store_n(&idle_shm_ptr, s, __ATOMIC_RELEASE);
+    return s;
+}
+
+static inline void idle_poke(void)
+{
+    int fd = __atomic_load_n(&idle_shm_fd, __ATOMIC_ACQUIRE);
+    if (fd >= 0) {
+        uint32_t m = TT_IDLE_MAGIC;
+        (void)tt_pwrite_all(fd, &m, sizeof m, 0);
+    }
+}
+
+void *tt_user32::idle_enter(void)
+{
+    tt_idle_shm *s = idle_shm_ensure();
+    if (!s) return nullptr;
+    uint32_t prev = __atomic_fetch_add(&s->waiters, 1, __ATOMIC_ACQ_REL);
+    if (prev == 0) {
+        __atomic_store_n(&idle_peek_notified, 0, __ATOMIC_RELAXED);
+        idle_poke();
+    }
+    return s;
+}
+
+void tt_user32::idle_leave(void *shm)
+{
+    auto *s = (tt_idle_shm *)shm;
+    if (!s) return;
+    if (__atomic_sub_fetch(&s->waiters, 1, __ATOMIC_ACQ_REL) == 0) {
+        __atomic_store_n(&s->last_peek_100ns, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&idle_peek_notified, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&idle_peek_fast_100ns, 0, __ATOMIC_RELEASE);
+    }
+}
+
+WINAPI __attribute__((noinline)) void tt_user32::idle_peek_empty(uint64_t awake100)
+{
+    tt_idle_shm *s = idle_shm_ensure();
+    if (!s) return;
+    __atomic_store_n(&idle_peek_fast_100ns, awake100 ? awake100 : 1ull, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&s->waiters, __ATOMIC_RELAXED) > 0) return;
+    uint64_t now = tt_host_monotonic_100ns();
+    uint64_t prev = __atomic_exchange_n(&s->last_peek_100ns, now, __ATOMIC_ACQ_REL);
+    if (!__atomic_exchange_n(&idle_peek_notified, 1, __ATOMIC_ACQ_REL) ||
+        !prev || (now > prev && (now - prev) >= TT_IDLE_PEEK_WINDOW_100NS / 2))
+        idle_poke();
+}
+
+WINAPI __attribute__((noinline)) void tt_user32::idle_peek_got_msg(void)
+{
+    __atomic_store_n(&idle_peek_notified, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&idle_peek_fast_100ns, 0, __ATOMIC_RELAXED);
+    tt_idle_shm *s = __atomic_load_n(&idle_shm_ptr, __ATOMIC_ACQUIRE);
+    if (s) __atomic_store_n(&s->last_peek_100ns, 0, __ATOMIC_RELEASE);
+}
+
+static bool target_is_idle(const char *dir, pid_t pid, uint64_t start_time)
+{
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof path, "%s/%d", dir, (int)pid) >= (int)sizeof path) return false;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    tt_idle_shm s = {};
+    bool ok = tt_pread_all(fd, &s, sizeof s, 0);
+    close(fd);
+    if (!ok || s.magic != TT_IDLE_MAGIC || s.pid != (uint32_t)pid || s.start_time != start_time) return false;
+    if (s.waiters > 0) return true;
+    if (s.last_peek_100ns) {
+        uint64_t now = tt_host_monotonic_100ns();
+        if (now < s.last_peek_100ns || (now - s.last_peek_100ns) < TT_IDLE_PEEK_WINDOW_100NS) return true;
+    }
+    return false;
+}
+
 static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms)
 {
-    (void)ms;
-    if (!process_handle_ok(p)) { tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
-    extern bool tt_spawn_ended(HANDLE h);
-    if (p != (HANDLE)(LONG_PTR)-1 && (tt_spawn_ended(p) || proc_is_console_image(p))) {
+    if (p == (HANDLE)(LONG_PTR)-2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }
+    if (p == (HANDLE)(LONG_PTR)-1) { tt_set_last_error(1471 /* ERROR_NOT_GUI_PROCESS */); return WAIT_FAILED; }
+    auto o = tt::handle(p, TT_OBJ_PROCESS);
+    if (!o || !tt_process_access_ok(p, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     }
-    return 0;
+    if (o->u.process.pid == (pid_t)tt_self_pid()) {
+        tt_set_last_error(1471 /* ERROR_NOT_GUI_PROCESS */);
+        return WAIT_FAILED;
+    }
+    extern bool tt_spawn_ended(HANDLE h);
+    if (tt_spawn_ended(p)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return WAIT_FAILED;
+    }
+    if (proc_is_console_image(p, o.get())) {
+        tt_set_last_error(1471 /* ERROR_NOT_GUI_PROCESS */);
+        return WAIT_FAILED;
+    }
+    pid_t pid = o->u.process.pid;
+    uint64_t start_time = read_proc_starttime(pid);
+    if (!start_time) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return WAIT_FAILED;
+    }
+    char dir[PATH_MAX];
+    if (!idle_dir_path(dir, sizeof dir)) return WAIT_TIMEOUT;
+    if (target_is_idle(dir, pid, start_time)) return 0;
+    if (ms == 0) return WAIT_TIMEOUT;
+
+    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    int wd = ifd >= 0 ? inotify_add_watch(ifd, dir, IN_CREATE | IN_MODIFY | IN_MOVED_TO) : -1;
+    int pfd = o->u.process.pidfd;
+    bool own_pfd = false;
+    if (pfd < 0) {
+        pfd = (int)syscall(SYS_pidfd_open, pid, 0);
+        if (pfd >= 0) own_pfd = true;
+        else if (errno == ESRCH) {
+            if (ifd >= 0) close(ifd);
+            return 0; /* child exited while waited for */
+        }
+    }
+    auto cleanup = [&] {
+        if (wd >= 0 && ifd >= 0) inotify_rm_watch(ifd, wd);
+        if (ifd >= 0) close(ifd);
+        if (own_pfd && pfd >= 0) close(pfd);
+    };
+    if (target_is_idle(dir, pid, start_time) || tt_spawn_ended(p)) { cleanup(); return 0; }
+
+    const uint64_t deadline = (ms == INFINITE) ? UINT64_MAX : tt_host_monotonic_100ns() + (uint64_t)ms * 10000ull;
+    for (;;) {
+        uint64_t now = tt_host_monotonic_100ns();
+        if (now >= deadline) { cleanup(); return WAIT_TIMEOUT; }
+        int rem_ms = -1;
+        if (deadline != UINT64_MAX) {
+            uint64_t rem = (deadline - now + 9999ull) / 10000ull;
+            rem_ms = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem;
+        }
+        struct pollfd pfds[2];
+        int nfds = 0, pfd_idx = -1, ifd_idx = -1;
+        if (pfd >= 0) { pfd_idx = nfds; pfds[nfds++] = { pfd, POLLIN, 0 }; }
+        if (ifd >= 0 && wd >= 0) { ifd_idx = nfds; pfds[nfds++] = { ifd, POLLIN, 0 }; }
+        if (nfds == 0) { cleanup(); return WAIT_TIMEOUT; }
+        int pr = tt_poll_eintr(pfds, nfds, rem_ms);
+        if (pr < 0) { cleanup(); return WAIT_TIMEOUT; }
+        if (pfd_idx >= 0 && (pfds[pfd_idx].revents & (POLLIN | POLLHUP | POLLERR))) { cleanup(); return 0; }
+        if (ifd_idx >= 0 && (pfds[ifd_idx].revents & POLLIN)) {
+            char evbuf[512];
+            while (tt_read_some_fd(ifd, evbuf, sizeof evbuf) > 0) {}
+        }
+        if (target_is_idle(dir, pid, start_time) || tt_spawn_ended(p)) { cleanup(); return 0; }
+        if (pr == 0) { cleanup(); return WAIT_TIMEOUT; }
+    }
 }
 /* IsImmersiveProcess: no process here is a UWP (immersive) app. Like Windows it needs a process handle with query
  * access, and clears the last error on the answer FALSE so callers can tell it from a failure. */
@@ -1807,8 +2085,9 @@ static HWND window_from_point_impl(POINT pt, bool send_hittest, bool caller_dpi 
         POINT cpt = caller_dpi ? window_dpi_point_for(c, pt) : pt;
         if (!c->visible || c->minimized || !on_window(c, cpt)) return false;
         if (tt_window_is_click_through(c)) return false;
+        /* Win11 26100 (sweep147 hit/hit2): WS_EX_TRANSPARENT alone skips only same-thread windows */
         if (c->exstyle & 0x20 /* WS_EX_TRANSPARENT */) {
-            if (!me || c->thread != me) return false;
+            if (me && c->thread == me) return false;
         }
         return true;
     });

@@ -17,6 +17,7 @@
  * the GetPrinter levels report, AddPrinter/forms changes, and the XPS print APIs.
  */
 #include "print_internal.h"
+#include "util/acp_cut.h"
 #include "util/str_conv.h"
 #include "util/poll_eintr.h"
 #include "util/unwind_lock.h"
@@ -377,8 +378,9 @@ static tt_wstr fixed_w(const WCHAR *s, size_t n) { size_t k = 0; while (k < n &&
 void tt_devmode_w_to_a(const tt_devmodew *w, tt_devmodea *a)
 {
     memset(a, 0, sizeof(*a));
-    std::string n = to_acp(fixed_w(w->dmDeviceName, 32)), f = to_acp(fixed_w(w->dmFormName, 32));
-    strncpy(a->dmDeviceName, n.c_str(), 31); strncpy(a->dmFormName, f.c_str(), 31);
+    tt_wstr dn = fixed_w(w->dmDeviceName, 32), fn = fixed_w(w->dmFormName, 32);
+    tt_utf16_to_acp_cut(dn.data(), dn.size(), a->dmDeviceName, sizeof a->dmDeviceName);
+    tt_utf16_to_acp_cut(fn.data(), fn.size(), a->dmFormName, sizeof a->dmFormName);
     memcpy(&a->dmSpecVersion, &w->dmSpecVersion, offsetof(tt_devmodew, dmFormName) - offsetof(tt_devmodew, dmSpecVersion));
     memcpy(&a->dmLogPixels, &w->dmLogPixels, sizeof(tt_devmodew) - offsetof(tt_devmodew, dmLogPixels));
     a->dmSize = sizeof(tt_devmodea);
@@ -1467,7 +1469,7 @@ static int device_caps(const WCHAR *device, WORD cap, void *out, const void *dev
             for (int i = 0; i < count; i++) {
                 tt_wstr s = get(i);
                 if (wide) { WCHAR *d = (WCHAR *)out + i * width; memset(d, 0, width * 2); memcpy(d, s.c_str(), (s.size() < (size_t)width ? s.size() : width - 1) * 2); }
-                else { char *d = (char *)out + i * width; std::string a = to_acp(s); memset(d, 0, width); memcpy(d, a.c_str(), a.size() < (size_t)width ? a.size() : width - 1); }
+                else { char *d = (char *)out + i * width; memset(d, 0, width); if (width > 0) tt_utf16_to_acp_cut(s.data(), s.size(), d, (size_t)width); }
             }
         }
         return count;
