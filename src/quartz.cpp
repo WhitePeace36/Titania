@@ -33,7 +33,7 @@
 #include <math.h>
 #include <new>
 
-extern bool tt_process_in_exit_process(void);   /* process_thread.cpp */
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 namespace ds {
 
@@ -1379,7 +1379,7 @@ public:
                 }
                 if (res < 0) {
                     disconnect_all(f);
-                    remove_new(f);
+                    RemoveFilter(f);
                     if (f) { refs.undo(f); f = nullptr; }
                 }
             }
@@ -1971,7 +1971,7 @@ public:
             want_ = State_Stopped;   /* also for a Run that came since cancel_run() */
             run_pending_ = false;
             if (!changing_here_locked(true)) run_gen_++;
-            if (!changing_elsewhere_locked() || now_100ns() >= deadline || tt_process_in_exit_process()) break;
+            if (!changing_elsewhere_locked() || now_100ns() >= deadline || tt_process_only_exiter()) break;
             tt::cond_wait_answering(&async_cond_, &async_lock_);
         }
         if (!entry) return;
@@ -2014,7 +2014,7 @@ public:
     {
         const REFERENCE_TIME deadline = now_100ns() + 10000000;
         tt::ScopedLock al(async_lock_);
-        while (changing_elsewhere_locked(true) && now_100ns() < deadline && !tt_process_in_exit_process()) tt::cond_wait_answering(&async_cond_, &async_lock_);
+        while (changing_elsewhere_locked(true) && now_100ns() < deadline && !tt_process_only_exiter()) tt::cond_wait_answering(&async_cond_, &async_lock_);
         changers_.push_back({ pthread_self(), Changer::Change });
         entry.held(this);
     }

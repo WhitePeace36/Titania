@@ -30,7 +30,7 @@
 using namespace tt_mfattr;
 
 extern long tt_com_apartment(void); /* src/misc.cpp */
-extern bool tt_process_in_exit_process(void);   /* process_thread.cpp: a wait for another thread in DLL_PROCESS_DETACH is endless */
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp: a wait for another thread in DLL_PROCESS_DETACH is endless */
 
 constexpr HRESULT MF_E_NO_AUDIO_PLAYBACK_DEVICE = (HRESULT)0xC00D4E84, MF_E_STATE_TRANSITION_PENDING = (HRESULT)0xC00D36DC, E_ABORT_ = (HRESULT)0x80004004;
 enum : DWORD { MEDIASINK_FIXED_STREAMS = 1, MEDIASINK_RATELESS = 4, MEDIASINK_CAN_PREROLL = 16, MEStreamSinkScrubSampleComplete_ = 308 };
@@ -801,7 +801,7 @@ public:
                 if (pthread_equal(pthread_self(), tid)) { self = true; break; }
             }
             if (!self) {
-                while ((!render_tids_.empty() || thread_running_) && !tt_process_in_exit_process())
+                while ((!render_tids_.empty() || thread_running_) && !tt_process_only_exiter())
                     pthread_cond_wait(&cond_, &lock_);   /* Win11 sweep170: sent=0; do not hang in DLL_PROCESS_DETACH */
             }
         }
@@ -3410,7 +3410,7 @@ public:
     {
         {
             tt::ScopedLock l(lock_);
-            while (io_busy_ && !tt_process_in_exit_process()) {
+            while (io_busy_ && !tt_process_only_exiter()) {
                 if (pthread_equal(pthread_self(), io_tid_)) return MF_E_INVALIDREQUEST;
                 pthread_cond_wait(&io_cond_, &lock_);
             }
@@ -3691,7 +3691,7 @@ public:
                     /* Reentrant Shutdown from inside IMFByteStream callback: defer muxer/bs teardown until FFmpeg unwinds */
                     close_pending_ = true;
                 } else {
-                    while (io_busy_ && !tt_process_in_exit_process()) pthread_cond_wait(&io_cond_, &lock_);
+                    while (io_busy_ && !tt_process_only_exiter()) pthread_cond_wait(&io_cond_, &lock_);
                     if (!io_busy_) {
                         detach_muxer_locked(
 #ifdef TT_HAVE_FFMPEG
@@ -3727,7 +3727,7 @@ public:
         if (!cb) return E_POINTER;
         {
             tt::ScopedLock l(lock_);
-            while (io_busy_ && !tt_process_in_exit_process()) {
+            while (io_busy_ && !tt_process_only_exiter()) {
                 if (pthread_equal(pthread_self(), io_tid_)) return MF_E_INVALIDREQUEST;
                 pthread_cond_wait(&io_cond_, &lock_);
             }

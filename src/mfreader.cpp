@@ -33,7 +33,7 @@
 #include <new>
 
 constexpr DWORD FIRST_VIDEO = 0xFFFFFFFC, FIRST_AUDIO = 0xFFFFFFFD, ALL_STREAMS = 0xFFFFFFFE, MEDIASOURCE = 0xFFFFFFFF;
-extern bool tt_process_in_exit_process(void);   /* process_thread.cpp */
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern HRESULT tt_mf_open_media_url(const WCHAR *url, IMFByteStream_ **out);   /* mfsource.cpp */
 enum : DWORD { RF_ERROR = 1, RF_ENDOFSTREAM = 2, RF_CURRENTMEDIATYPECHANGED = 0x20 };
 namespace {
@@ -497,10 +497,10 @@ public:
             } else {
                 TtAvOut *o = new (std::nothrow) TtAvOut;
                 if (!o) return E_OUTOFMEMORY;
-                tt::UnwindUndo free_o([&] { return (void *)o; }, [](void *p) { if (!tt_unwind_ending) delete (TtAvOut *)p; });
+                tt::UnwindUndo free_o((void *)o, [](void *p) { if (!tt_unwind_ending) delete (TtAvOut *)p; });
                 HRESULT hr;
                 { tt::AppCall app; hr = tt_av_output_type(type, s->native, o, &t); }
-                free_o.back();
+                free_o.end();
                 if (hr < 0) { delete o; return hr; }
                 if (t) refs.hold(t);
                 if (!s->dec && !s->raw) {   /* a decoder for this stream */
@@ -1364,7 +1364,7 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
     {
         {
             tt::ScopedLock sl(start_lock_);
-            while (starting_ && !tt_process_in_exit_process()) pthread_cond_wait(&start_cv_, &start_lock_);   /* Win11 sweep170: sent=0 */
+            while (starting_ && !tt_process_only_exiter()) pthread_cond_wait(&start_cv_, &start_lock_);   /* Win11 sweep170: sent=0 */
             if (starting_) return MF_E_SHUTDOWN;
             starting_ = true;
         }

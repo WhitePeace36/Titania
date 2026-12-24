@@ -2130,7 +2130,7 @@ static void part_file_sink_window(void)
         IMFMediaSink *sink = make_mp3_sink(&st[i], &bs, &ss);
         static void *arg[2];
         arg[0] = ss; arg[1] = make_sample(64);
-        /* Windows 11 (sweep170 q1440.wait.IMFMediaSink_Shutdown.*.while_the_stream_writes, IMFSinkWriter_{WriteSample,Finalize}): sent=0 */
+        /* Windows 11 (sweep171 q1440.wait.IMFMediaSink_Shutdown.*.while_the_stream_writes, IMFSinkWriter_{WriteSample,Finalize}): sent=0 */
         if (i == 0) NOT_ANSWERED(process_sample, arg, sink_shutdown, sink);
         else if (i == 1) NOT_ANSWERED(process_sample, arg, process_sample, arg);
         else NOT_ANSWERED(process_sample, arg, begin_finalize, sink);

@@ -2964,13 +2964,15 @@ public:
                                 AVPacket *pkt = ensure_pkt();
                                 if (!pkt || av.av_new_packet(pkt, (int)len) < 0) hr = E_OUTOFMEMORY;
                                 else {
-                                    tt::AppCall app;
-                                    memcpy(pkt->data, p, len);
-                                    LONGLONG ts, dur;
-                                    pkt->pts = sample->GetSampleTime(&ts) >= 0 ? ts : AV_NOPTS_VALUE;
-                                    if (sample->GetSampleDuration(&dur) >= 0) pkt->duration = dur;
-                                    UINT32 key = 0;
-                                    if (sample->GetUINT32(MFSampleExtension_CleanPoint, &key) >= 0 && key) pkt->flags |= AV_PKT_FLAG_KEY;
+                                    {
+                                        tt::AppCall app;
+                                        memcpy(pkt->data, p, len);
+                                        LONGLONG ts, dur;
+                                        pkt->pts = sample->GetSampleTime(&ts) >= 0 ? ts : AV_NOPTS_VALUE;
+                                        if (sample->GetSampleDuration(&dur) >= 0) pkt->duration = dur;
+                                        UINT32 key = 0;
+                                        if (sample->GetUINT32(MFSampleExtension_CleanPoint, &key) >= 0 && key) pkt->flags |= AV_PKT_FLAG_KEY;
+                                    }
                                     int r = av.avcodec_send_packet(dec_, pkt);
                                     if (r == AVERROR(EAGAIN)) hr = MF_E_NOTACCEPTING;
                                     else if (r < 0 && r != AVERROR_INVALIDDATA) hr = E_FAIL;   /* corrupt data is dropped, like Windows */

@@ -19,7 +19,7 @@
 #include <new>
 #include <unordered_map>
 
-extern bool tt_process_in_exit_process(void);   /* process_thread.cpp */
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 namespace ds {
 
@@ -208,8 +208,8 @@ void thread_join(HANDLE h)
 {
     if (!h) return;
     /* the thread itself dropped the last reference: it ends after returning */
-    if (!tt_process_in_exit_process() && (!w32.GetThreadId || w32.GetThreadId(h) != w32.GetCurrentThreadId()))
-        while (w32.WaitForSingleObject(h, 10) == 0x102 /* WAIT_TIMEOUT */ && !tt_process_in_exit_process())
+    if (!tt_process_only_exiter() && (!w32.GetThreadId || w32.GetThreadId(h) != w32.GetCurrentThreadId()))
+        while (w32.WaitForSingleObject(h, 10) == 0x102 /* WAIT_TIMEOUT */ && !tt_process_only_exiter())
             tt::answer_sent_messages();   /* it delivers to the program */
     w32.CloseHandle(h);
 }
@@ -1633,7 +1633,7 @@ void Renderer::wait_render()
 {
     abort_render();
     cond_broadcast();
-    while (rendering_ && !tt_process_in_exit_process()) cond_wait_answering();   /* (CBaseRenderer::WaitForReceiveToComplete) */
+    while (rendering_ && !tt_process_only_exiter()) cond_wait_answering();   /* (CBaseRenderer::WaitForReceiveToComplete) */
 }
 HRESULT Renderer::on_stop()
 {

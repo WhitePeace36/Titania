@@ -36,7 +36,7 @@
 
 using namespace tt_mfattr;
 
-extern bool tt_process_in_exit_process(void);   /* process_thread.cpp */
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 constexpr HRESULT MF_E_END_OF_STREAM = (HRESULT)0xC00D3E84, MF_E_OPERATION_CANCELLED = (HRESULT)0xC00D36ED;
 constexpr HRESULT NS_E_FILE_NOT_FOUND_ = (HRESULT)0xC00D001Au, NS_E_SERVER_NOT_FOUND_ = (HRESULT)0xC00D0035u;
@@ -1529,8 +1529,7 @@ public:
     ComRef<IMFByteStream_> bytes_;
     AVFormatContext *fmt_ = nullptr;
     AVIOContext *io_ = nullptr;
-    int io_busy_ = 0;
-    pthread_t io_tid_{};
+    std::vector<pthread_t> io_tids_;
     bool pending_close_ = false;
     std::vector<SourceStream *> streams_;
     IMFPresentationDescriptor_ *pd_ = nullptr;
@@ -1924,7 +1923,7 @@ public:
         ComRef<IMFByteStream_> drop_bs;
         {
             tt::CallLock l(&lock_);
-            if (!pending_close_ || io_busy_ > 0) return;
+            if (!pending_close_ || !io_tids_.empty()) return;
             pending_close_ = false;
             drop_fmt = fmt_; fmt_ = nullptr;
             drop_io = io_; io_ = nullptr;
@@ -1932,22 +1931,33 @@ public:
         }
         tt_av_close(&drop_fmt, &drop_io);
     }
-    struct IoFrame { MediaSource *self; pthread_t prev_tid; };
+    void io_pop_one(bool prefer_self)
+    {
+        if (io_tids_.empty()) return;
+        if (prefer_self) {
+            for (size_t i = io_tids_.size(); i--;)
+                if (pthread_equal(io_tids_[i], pthread_self())) { io_tids_.erase(io_tids_.begin() + (long)i); return; }
+        }
+        io_tids_.erase(io_tids_.begin());
+    }
+    static void io_leave(void *p)
+    {
+        if (!p) return;
+        MediaSource *s = (MediaSource *)p;
+        tt_mutex_lock_plain(&s->lock_);
+        s->io_pop_one(true);
+        tt_mutex_unlock_plain(&s->lock_);
+    }
     void seek(LONGLONG t)
     {
         if (!fmt_ || state_ == SHUTDOWN) return;
-        IoFrame frame{ this, io_tid_ };
-        tt::UnwindUndo undo([&] {
-            io_tid_ = pthread_self();
-            io_busy_++;
-            return (void *)&frame;
-        }, [](void *p) {
-            IoFrame *f = (IoFrame *)p;
-            if (--f->self->io_busy_ > 0) f->self->io_tid_ = f->prev_tid;
-        });
+        tt::UnwindUndo undo((void *)nullptr, io_leave, /*at_end=*/true);
+        io_tids_.push_back(pthread_self());
+        undo.held(this);
         { tt::AppCall app; av.av_seek_frame(fmt_, -1, t / 10, AVSEEK_FLAG_BACKWARD); }
         undo.back();
-        if (--io_busy_ > 0) io_tid_ = frame.prev_tid;
+        io_pop_one(true);
+        undo.end();
         if (state_ == SHUTDOWN) return;
         for (auto *s : streams_) { s->clear_packets(); s->eos = false; }
         demux_eof_ = false; ended_ = false;
@@ -2060,7 +2070,9 @@ public:
                 s->detach_source();
                 s->st = nullptr;
             }
-            if (io_busy_ > 0 && pthread_equal(io_tid_, pthread_self())) {
+            bool self_io = false;
+            for (pthread_t t : io_tids_) if (pthread_equal(t, pthread_self())) { self_io = true; break; }
+            if (self_io) {
                 pending_close_ = true;
             } else {
                 drop_fmt = fmt_; fmt_ = nullptr;
@@ -2083,21 +2095,19 @@ public:
         if (!fmt_ || state_ == SHUTDOWN) { demux_eof_ = true; return; }
         AVPacket *p = av.av_packet_alloc();
         if (!p) { demux_eof_ = true; return; }
-        struct DemuxFrame { MediaSource *self; pthread_t prev_tid; AVPacket *pkt; };
-        DemuxFrame frame{ this, io_tid_, p };
-        tt::UnwindUndo undo([&] {
-            io_tid_ = pthread_self();
-            io_busy_++;
-            return (void *)&frame;
-        }, [](void *arg) {
-            DemuxFrame *f = (DemuxFrame *)arg;
-            if (--f->self->io_busy_ > 0) f->self->io_tid_ = f->prev_tid;
-            if (f->pkt && !tt_unwind_ending) av.av_packet_free(&f->pkt);
+        tt::UnwindUndo free_p((void *)p, [](void *arg) {
+            AVPacket *pkt = (AVPacket *)arg;
+            if (pkt && !tt_unwind_ending) av.av_packet_free(&pkt);
         });
+        tt::UnwindUndo undo((void *)nullptr, io_leave, /*at_end=*/true);
+        io_tids_.push_back(pthread_self());
+        undo.held(this);
         int r;
         { tt::AppCall app; r = av.av_read_frame(fmt_, p); }
         undo.back();
-        if (--io_busy_ > 0) io_tid_ = frame.prev_tid;
+        io_pop_one(true);
+        undo.end();
+        free_p.end();
         if (r < 0 || state_ == SHUTDOWN) { av.av_packet_free(&p); demux_eof_ = true; return; }   /* OOM/shutdown ends it too */
         for (auto *s : streams_)
             if (s->av_index == p->stream_index && s->active && !s->eos) { s->push_packet(p); return; }
@@ -2166,18 +2176,27 @@ public:
         s->event_unk(MEMediaSample, smp);
         drop.push_back(smp);
     }
+    static void worker_leave(void *p)
+    {
+        if (!p) return;
+        MediaSource *src = (MediaSource *)p;
+        tt_mutex_lock_plain(&src->lock_);
+        src->worker_ = false;
+        tt_mutex_unlock_plain(&src->lock_);
+    }
     static void worker(void *p)
     {
         MediaSource *src = (MediaSource *)p;
+        tt::UnwindUndo w_undo((void *)src, worker_leave, /*at_end=*/true);
         for (;;) {
             std::vector<tt::IUnknown *> drop;
             bool done = false;
             {
-                tt::ScopedLock l(src->lock_);
+                tt::UnwindLock l(src->lock_);
                 SourceStream *s = nullptr;
                 if (src->state_ == STARTED)
                     for (auto *x : src->streams_) if (x->active && !x->requests.empty()) { s = x; break; }
-                if (!s) { src->worker_ = false; done = true; }
+                if (!s) { src->worker_ = false; w_undo.end(); done = true; }
                 else src->deliver(s, drop);
             }
             for (auto *u : drop) u->Release();
@@ -2499,7 +2518,7 @@ public:
     IMFAsyncResult_ *wait()
     {
         tt::ScopedLock l(m_);
-        while (!done_ && !tt_process_in_exit_process()) pthread_cond_wait(&c_, &m_);   /* Win11 sweep170: sent=0 */
+        while (!done_ && !tt_process_only_exiter()) pthread_cond_wait(&c_, &m_);   /* Win11 sweep170: sent=0 */
         IMFAsyncResult_ *r = res_;
         res_ = nullptr;
         return r;

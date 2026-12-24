@@ -689,7 +689,11 @@ typedef struct {
     DWORD len;
     QWORD pos;
     volatile LONG fault_on_seek;
+    volatile LONG lj_on_io;
+    volatile LONG lj_fired;
+    jmp_buf *lj_env;
     volatile LONG block_on_read;
+    volatile DWORD reader_tid;
     HANDLE blocked_ev;
 } FaultByteStream;
 
@@ -706,12 +710,19 @@ static HRESULT WINAPI fbs_qi(IMFByteStream *self, REFIID riid, void **out)
 static ULONG WINAPI fbs_addref(IMFByteStream *self) { return InterlockedIncrement(&((FaultByteStream *)self)->refs); }
 static ULONG WINAPI fbs_release(IMFByteStream *self) { return InterlockedDecrement(&((FaultByteStream *)self)->refs); }
 static HRESULT WINAPI fbs_caps(IMFByteStream *self, DWORD *c) { (void)self; *c = MFBYTESTREAM_IS_READABLE | MFBYTESTREAM_IS_SEEKABLE; return S_OK; }
-static HRESULT WINAPI fbs_len(IMFByteStream *self, QWORD *l) { *l = ((FaultByteStream *)self)->len; return S_OK; }
+static HRESULT WINAPI fbs_len(IMFByteStream *self, QWORD *l)
+{
+    FaultByteStream *s = (FaultByteStream *)self;
+    if (s->lj_on_io && s->lj_env) { s->lj_on_io = 0; s->lj_fired = 1; longjmp(*s->lj_env, 1); }
+    *l = s->len;
+    return S_OK;
+}
 static HRESULT WINAPI fbs_setlen(IMFByteStream *self, QWORD l) { (void)self; (void)l; return E_NOTIMPL; }
 static HRESULT WINAPI fbs_getpos(IMFByteStream *self, QWORD *p) { *p = ((FaultByteStream *)self)->pos; return S_OK; }
 static HRESULT WINAPI fbs_setpos(IMFByteStream *self, QWORD p)
 {
     FaultByteStream *s = (FaultByteStream *)self;
+    if (s->lj_on_io && s->lj_env) { s->lj_on_io = 0; s->lj_fired = 1; longjmp(*s->lj_env, 1); }
     if (s->fault_on_seek) *(volatile BYTE *)g_bad = 1;
     s->pos = p > s->len ? s->len : p;
     return S_OK;
@@ -720,7 +731,9 @@ static HRESULT WINAPI fbs_eos(IMFByteStream *self, BOOL *e) { FaultByteStream *s
 static HRESULT WINAPI fbs_read(IMFByteStream *self, BYTE *b, ULONG cb, ULONG *got)
 {
     FaultByteStream *s = (FaultByteStream *)self;
+    if (s->lj_on_io && s->lj_env) { s->lj_on_io = 0; s->lj_fired = 1; longjmp(*s->lj_env, 1); }
     if (s->block_on_read) {
+        s->reader_tid = GetCurrentThreadId();
         if (s->blocked_ev) SetEvent(s->blocked_ev);
         Sleep(INFINITE);
     }
@@ -853,6 +866,18 @@ static HRESULT WINAPI fpd_get_by_idx(IMFPresentationDescriptor *s, DWORD i, BOOL
     return E_FAIL;
 }
 
+/* Minimal CBR MPEG-1 Layer 3 (128 kbps, 44100 Hz, stereo): 417 bytes/frame, 1152 samples/frame */
+static void make_mp3(BYTE *buf, DWORD *out_len, DWORD frames)
+{
+    DWORD sz = frames * 417;
+    memset(buf, 0, sz);
+    for (DWORD i = 0; i < frames; i++) {
+        BYTE *f = buf + i * 417;
+        f[0] = 0xFF; f[1] = 0xFB; f[2] = 0x90; f[3] = 0x00;
+    }
+    *out_len = sz;
+}
+
 static void part_te1_me4(void)
 {
     DWORD wav_len = 0;
@@ -908,8 +933,51 @@ static void part_te1_me4(void)
                 CHECK(after_refs == base_refs, "ME-4 mfsource: Start leaked IMFStreamDescriptor (refs %lu -> %lu)", base_refs, after_refs);
                 IMFStreamDescriptor_Release(sd0);
             }
-            PROPVARIANT pos;
-            PropVariantInit(&pos);
+            /* 1b. ME-4 (mfsource.cpp): longjmp out of MediaSource::seek() -> av_seek_frame -> bs->SetCurrentPosition/Read
+             *     must unwind lock_ AND io_tids_ without touching dead stack locals (UnwindUndo obj != stack). */
+            {
+                DWORD mp3_len = 0;
+                BYTE *mp3 = (BYTE *)malloc(2000 * 417);
+                make_mp3(mp3, &mp3_len, 2000);
+                static FaultByteStream mfbs;
+                memset(&mfbs, 0, sizeof mfbs);
+                mfbs.bs.lpVtbl = &g_fbs_vtbl;
+                mfbs.refs = 1;
+                mfbs.data = mp3;
+                mfbs.len = mp3_len;
+
+                IMFMediaSource *mms = NULL;
+                IMFPresentationDescriptor *mpd = NULL;
+                MF_OBJECT_TYPE mot = MF_OBJECT_INVALID;
+                IUnknown *munk = NULL;
+                HRESULT mhr = IMFSourceResolver_CreateObjectFromByteStream(res, &mfbs.bs, L"x.mp3", MF_RESOLUTION_MEDIASOURCE, NULL, &mot, &munk);
+                CHECK(mhr == S_OK && munk, "CreateObjectFromByteStream(mp3) %#lx", mhr);
+                if (munk) { IUnknown_QueryInterface(munk, &IID_IMFMediaSource, (void **)&mms); IUnknown_Release(munk); }
+                if (mms && IMFMediaSource_CreatePresentationDescriptor(mms, &mpd) == S_OK && mpd) {
+                    static const GUID kNullGuid = { 0 };
+                    PROPVARIANT pos;
+                    PropVariantInit(&pos);
+                    pos.vt = VT_I8;
+                    pos.hVal.QuadPart = 250000000LL; /* 25s -> ~400 KB offset (past 256 KB AvIo cache) */
+                    jmp_buf lj;
+                    mfbs.lj_env = &lj;
+                    mfbs.lj_fired = 0;
+                    if (!setjmp(lj)) {
+                        mfbs.lj_on_io = 1;
+                        IMFMediaSource_Start(mms, mpd, &kNullGuid, &pos);
+                        mfbs.lj_on_io = 0;
+                    }
+                    mfbs.lj_env = NULL;
+                    CHECK(mfbs.lj_fired == 1, "seek longjmp did not fire on FaultByteStream (fired=%ld)", mfbs.lj_fired);
+                    DWORD caps = 0;
+                    CHECK(IMFMediaSource_GetCharacteristics(mms, &caps) == S_OK, "GetCharacteristics after seek longjmp");
+                    CHECK(IMFMediaSource_Shutdown(mms) == S_OK, "Shutdown after seek longjmp");
+                    IMFPresentationDescriptor_Release(mpd);
+                    IMFMediaSource_Release(mms);
+                    CHECK(mfbs.refs == 1, "ME-4 mfsource: seek longjmp leaked bytes_ (refs=%ld, want 1)", mfbs.refs);
+                }
+                free(mp3);
+            }
             CHECK(IMFMediaSource_Shutdown(ms) == S_OK, "Shutdown");
             IMFPresentationDescriptor_Release(real_pd);
             IMFMediaSource_Release(ms);
@@ -918,7 +986,8 @@ static void part_te1_me4(void)
         if (res) IMFSourceResolver_Release(res);
     }
 
-    /* 2. ME-4 (quartz.cpp): exception inside Graph::Connect after EnumMediaTypes must not leak IEnumMediaTypes */
+    /* 2. ME-4 (quartz.cpp): exception inside Graph::Connect after EnumMediaTypes must not leak IEnumMediaTypes,
+     *    and a normal failed splitter connect must not double-release the temporary splitter filter. */
     {
         static CountEnum ce;
         ce.e.lpVtbl = &g_ce_vtbl;
@@ -933,9 +1002,94 @@ static void part_te1_me4(void)
         CHECK(CoCreateInstance(&CLSID_FilterGraph, NULL, CLSCTX_INPROC_SERVER, &IID_IGraphBuilder, (void **)&g) == S_OK && g, "FilterGraph");
         if (g) {
             RAISES(IGraphBuilder_Connect(g, &outp.p, &inp.p));
-            IGraphBuilder_Release(g);
             CHECK(ce.refs == 1, "ME-4 quartz: Graph::Connect leaked IEnumMediaTypes (refs=%ld, want 1)", ce.refs);
+            /* Normal failed connect through temporary FFmpeg splitter: must fail cleanly without UAF/double-release */
+            outp.fault_on_second_enum = FALSE;
+            outp.enum_calls = 0;
+            for (int k = 0; k < 8; k++) {
+                HRESULT chr = IGraphBuilder_Connect(g, &outp.p, &inp.p);
+                CHECK(chr == VFW_E_CANNOT_CONNECT, "failed splitter Connect(%d): %#lx", k, chr);
+            }
+            IGraphBuilder_Release(g);
+            CHECK(ce.refs == 1, "quartz failed splitter Connect leaked IEnumMediaTypes (refs=%ld, want 1)", ce.refs);
         }
+    }
+
+    /* 2b. TE-1/ME-4 (mfsource.cpp): TerminateThread on MediaSource::worker while blocked inside demux() -> bs->Read
+     *     must unlock src->lock_ (UnwindLock), unwind io_tids_ (at_end=true), and clear worker_ so GetCharacteristics
+     *     does not deadlock and Shutdown() releases bytes_. */
+    {
+        static FaultByteStream fbs;
+        memset(&fbs, 0, sizeof fbs);
+        fbs.bs.lpVtbl = &g_fbs_vtbl;
+        fbs.refs = 1;
+        fbs.data = wav;
+        fbs.len = wav_len;
+        fbs.blocked_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+
+        IMFSourceResolver *res = NULL;
+        IMFMediaSource *ms = NULL;
+        IMFPresentationDescriptor *pd = NULL;
+        MF_OBJECT_TYPE ot = MF_OBJECT_INVALID;
+        IUnknown *unk = NULL;
+
+        CHECK(MFCreateSourceResolver(&res) == S_OK && res, "MFCreateSourceResolver(2b)");
+        HRESULT hr = IMFSourceResolver_CreateObjectFromByteStream(res, &fbs.bs, L"y.wav", MF_RESOLUTION_MEDIASOURCE, NULL, &ot, &unk);
+        CHECK(hr == S_OK && unk, "CreateObjectFromByteStream(2b) %#lx", hr);
+        if (unk) { IUnknown_QueryInterface(unk, &IID_IMFMediaSource, (void **)&ms); IUnknown_Release(unk); }
+        if (ms && IMFMediaSource_CreatePresentationDescriptor(ms, &pd) == S_OK && pd) {
+            static const GUID kNullGuid = { 0 };
+            PROPVARIANT pos;
+            PropVariantInit(&pos);
+            CHECK(IMFMediaSource_Start(ms, pd, &kNullGuid, &pos) == S_OK, "MediaSource::Start(2b)");
+            /* Pull MENewStream event to get IMFMediaStream */
+            IMFMediaStream *stream = NULL;
+            for (int k = 0; k < 4 && !stream; k++) {
+                IMFMediaEvent *ev = NULL;
+                if (IMFMediaSource_GetEvent(ms, 0, &ev) != S_OK || !ev) break;
+                MediaEventType met = 0;
+                IMFMediaEvent_GetType(ev, &met);
+                if (met == MENewStream) {
+                    PROPVARIANT v;
+                    PropVariantInit(&v);
+                    if (IMFMediaEvent_GetValue(ev, &v) == S_OK && v.vt == VT_UNKNOWN && v.punkVal) {
+                        IUnknown_QueryInterface(v.punkVal, &IID_IMFMediaStream, (void **)&stream);
+                        IUnknown_Release(v.punkVal);
+                    }
+                }
+                IMFMediaEvent_Release(ev);
+            }
+            CHECK(stream != NULL, "got MENewStream");
+            if (stream) {
+                /* Request samples past the 256 KB AvIo block cache so worker->demux->fbs_read blocks */
+                fbs.block_on_read = 1;
+                for (int k = 0; k < 120; k++) IMFMediaStream_RequestSample(stream, NULL);
+                CHECK(WaitForSingleObject(fbs.blocked_ev, 2000) == WAIT_OBJECT_0 && fbs.reader_tid != 0,
+                      "MediaSource worker did not enter blocked fbs_read (tid=%lu)", fbs.reader_tid);
+                if (fbs.reader_tid) {
+                    typedef LONG (WINAPI *NtTermThrFn)(HANDLE, LONG);
+                    NtTermThrFn pNtTerminateThread = (NtTermThrFn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtTerminateThread");
+                    HANDLE wt = OpenThread(THREAD_TERMINATE | SYNCHRONIZE, FALSE, fbs.reader_tid);
+                    CHECK(wt != NULL && pNtTerminateThread != NULL, "OpenThread(worker %lu) err=%lu", fbs.reader_tid, GetLastError());
+                    if (wt && pNtTerminateThread) {
+                        CHECK(pNtTerminateThread(wt, 0) == 0, "NtTerminateThread(worker)");
+                        CHECK(WaitForSingleObject(wt, 2000) == WAIT_OBJECT_0, "MediaSource worker did not exit");
+                        CloseHandle(wt);
+                    }
+                }
+                fbs.block_on_read = 0;
+                /* Must not deadlock on src->lock_ (deadlocks on fc9711b93 where worker held ScopedLock!) */
+                DWORD caps = 0;
+                CHECK(IMFMediaSource_GetCharacteristics(ms, &caps) == S_OK, "GetCharacteristics after terminated worker");
+                CHECK(IMFMediaSource_Shutdown(ms) == S_OK, "Shutdown after terminated worker");
+                IMFMediaStream_Release(stream);
+            }
+            IMFPresentationDescriptor_Release(pd);
+            IMFMediaSource_Release(ms);
+            CHECK(fbs.refs == 1, "ME-4/TE-1 mfsource: terminated worker leaked bytes_ (refs=%ld, want 1)", fbs.refs);
+        }
+        if (res) IMFSourceResolver_Release(res);
+        CloseHandle(fbs.blocked_ev);
     }
 
     /* 3. TE-1 (mfreader.cpp): TerminateThread while ReadSample is blocked inside guest IMFByteStream::Read
@@ -947,7 +1101,7 @@ static void part_te1_me4(void)
         fbs.refs = 1;
         fbs.data = wav;
         fbs.len = wav_len;
-        fbs.blocked_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        fbs.blocked_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
 
         IMFSourceReader *sr = NULL;
         HRESULT hr = MFCreateSourceReaderFromByteStream(&fbs.bs, NULL, &sr);
