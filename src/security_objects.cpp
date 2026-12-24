@@ -159,7 +159,7 @@ static bool owner_allowed(const void *sid)
     if (sid_eq(sid, make_sid(5, { 18 }).b) && tt_caller_is_system_service()) return true;
     TokRef t((HANDLE)(LONG_PTR)-6);
     if (!t) return false;
-    sid_buf u = user_sid(), ba = make_sid(5, { 32, 544 });
+    sid_buf u = token_user_sid(t.t), ba = make_sid(5, { 32, 544 });
     if (sid_eq(sid, u.b) || (sid_eq(sid, ba.b) && token_has_sid(t.t, ba.b, false))) return true;
     return token_priv_enabled(t.t, 18 /* SeRestorePrivilege */);
 }
@@ -1072,7 +1072,7 @@ bool tt_key_creation_sd(const void *sa, std::vector<BYTE> *sd, bool *dyn)
     return true;
 }
 /* "MACHINE\Software", "CURRENT_USER\...", "CLASSES_ROOT\...", "USERS\..." (GetNamedSecurityInfo's key names) */
-static HANDLE open_named_key(const char *n, DWORD access, DWORD *err)
+static HANDLE open_named_key(const char *n, int type, DWORD access, DWORD *err)
 {
     static const struct { const char *p; uintptr_t k; } roots[] = { { "CLASSES_ROOT", 0x80000000 }, { "CURRENT_USER", 0x80000001 }, { "MACHINE", 0x80000002 },
                                                                      { "USERS", 0x80000003 }, { "CURRENT_CONFIG", 0x80000005 } };
@@ -1080,12 +1080,14 @@ static HANDLE open_named_key(const char *n, DWORD access, DWORD *err)
      * non-ASCII key name was converted from the ANSI code page a second time) */
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     open_t op = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    DWORD view = type == 12 /* SE_REGISTRY_WOW64_32KEY */ ? 0x0200u /* KEY_WOW64_32KEY */
+               : type == 13 /* SE_REGISTRY_WOW64_64KEY */ ? 0x0100u /* KEY_WOW64_64KEY */ : 0u;
     for (auto &r : roots) {
         size_t l = strlen(r.p);
         if (strncasecmp(n, r.p, l) || (n[l] && n[l] != '\\')) continue;
         HANDLE h = NULL;
         tt::U16 sub(n[l] ? n + l + 1 : "");
-        LONG e = op ? op((HANDLE)(LONG_PTR)(LONG)r.k, sub, 0, access ? access : 0x20000 /* READ_CONTROL */, &h) : ERROR_INVALID_FUNCTION;
+        LONG e = op ? op((HANDLE)(LONG_PTR)(LONG)r.k, sub, 0, (access ? access : 0x20000 /* READ_CONTROL */) | view, &h) : ERROR_INVALID_FUNCTION;
         if (e) { *err = (DWORD)e; return NULL; }
         return h;
     }
@@ -1228,13 +1230,13 @@ static tt_object *open_named_kernel_obj(const char *n, DWORD need, DWORD *err)
 static DWORD named_security(const char *n, int type, DWORD what, void **o, void **g, void **d, void **s, void **sd)
 {
     if (!n) return ERROR_INVALID_PARAMETER;
-    if (type <= 0 || type > 12) return ERROR_INVALID_PARAMETER;
+    if (type <= 0 || type > 13) return ERROR_INVALID_PARAMETER;
     if (type == 3 /* SE_PRINTER */) { tt_set_last_error(1801u /* ERROR_INVALID_PRINTER_NAME */); return 1801u; }
     if ((what & 8) && !priv_enabled(8)) return ERROR_PRIVILEGE_NOT_HELD;
     std::vector<BYTE> k;
     if (is_registry_type(type)) {
         DWORD e = 0;
-        HANDLE key = open_named_key(n, tt_sec_info_rights(what, false), &e);
+        HANDLE key = open_named_key(n, type, tt_sec_info_rights(what, false), &e);
         if (!key) return e;
         k = tt_key_sd(key, what & 0x1F, &e);
         typedef LONG (WINAPI *close_t)(HANDLE);
@@ -1316,7 +1318,7 @@ static WINAPI DWORD tt_SetSecurityInfo(HANDLE h, int type, DWORD what, void *o, 
 static DWORD set_named_security(const char *n, int type, DWORD what, void *o, void *g, void *d, void *s)
 {
     if (!n) return ERROR_INVALID_PARAMETER;
-    if (type <= 0 || type > 12) return ERROR_INVALID_PARAMETER;
+    if (type <= 0 || type > 13) return ERROR_INVALID_PARAMETER;
     if (type == 3 /* SE_PRINTER */) { tt_set_last_error(1801u /* ERROR_INVALID_PRINTER_NAME */); return 1801u; }
     if (((what & 1) && o && !sid_readable_valid(o)) || ((what & 2) && g && !sid_readable_valid(g)) ||
         ((what & 4) && d && !acl_readable_ok((const ACL_ *)d)) || ((what & 0x18) && s && !acl_readable_ok((const ACL_ *)s)))
@@ -1325,7 +1327,7 @@ static DWORD set_named_security(const char *n, int type, DWORD what, void *o, vo
     SD_ sd = sd_from_parts(what, o, g, d, s);
     if (is_registry_type(type)) {
         DWORD e = 0;
-        HANDLE key = open_named_key(n, tt_sec_info_rights(what, true), &e);
+        HANDLE key = open_named_key(n, type, tt_sec_info_rights(what, true), &e);
         if (!key) return e;
         e = tt_key_store(key, what, &sd, true);
         typedef LONG (WINAPI *close_t)(HANDLE);
@@ -1350,7 +1352,7 @@ static DWORD set_named_security(const char *n, int type, DWORD what, void *o, vo
 static WINAPI DWORD tt_SetNamedSecurityInfoW(WCHAR *n, int type, DWORD what, void *o, void *g, void *d, void *s)
 {
     TT_REG_CALL;
-    if (type <= 0 || type > 12) return ERROR_INVALID_PARAMETER;
+    if (type <= 0 || type > 13) return ERROR_INVALID_PARAMETER;
     size_t nlen = 0;
     if (!n || !tt_safe_cwcsnlen(n, 32768, &nlen)) return ERROR_INVALID_PARAMETER;
     char *a = tt_w2u(n, -1);
@@ -1361,7 +1363,7 @@ static WINAPI DWORD tt_SetNamedSecurityInfoW(WCHAR *n, int type, DWORD what, voi
 static WINAPI DWORD tt_SetNamedSecurityInfoA(char *n, int type, DWORD what, void *o, void *g, void *d, void *s)
 {
     TT_REG_CALL;
-    if (type <= 0 || type > 12) return ERROR_INVALID_PARAMETER;
+    if (type <= 0 || type > 13) return ERROR_INVALID_PARAMETER;
     size_t nlen = 0;
     if (!n || !tt_safe_cstrnlen(n, 32768, &nlen)) return ERROR_INVALID_PARAMETER;
     return set_named_security(tt::AU(n), type, what, o, g, d, s);

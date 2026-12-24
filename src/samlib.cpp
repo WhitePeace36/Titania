@@ -479,9 +479,9 @@ struct SamState {
         seeded = true;
         server_sd = make_default_sam_sd();
 
-        std::u16string comp = tt_ascii_to_u16(tt_fp::computer_name());
+        std::u16string comp = tt_utf8_to_u16(tt_fp::computer_name());
         if (comp.empty()) comp = u"DESKTOP";
-        std::u16string cur_user = tt_ascii_to_u16(tt_user_name());
+        std::u16string cur_user = tt_utf8_to_u16(tt_user_name());
         if (cur_user.empty()) cur_user = u"User";
 
         /* Domain 0: local account domain */
@@ -599,9 +599,9 @@ static bool is_local_server_name(const std::u16string &name)
     std::u16string s = name;
     while (s.size() >= 2 && s[0] == u'\\' && s[1] == u'\\') s.erase(0, 2);
     if (s.empty() || s == u"." || u16_ieq(s, u"localhost") || s == u"127.0.0.1") return true;
-    std::u16string comp = tt_ascii_to_u16(tt_fp::computer_name());
+    std::u16string comp = tt_utf8_to_u16(tt_fp::computer_name());
     if (!comp.empty() && u16_ieq(s, comp)) return true;
-    std::u16string dns = tt_ascii_to_u16(tt_fp::dns_host_name());
+    std::u16string dns = tt_utf8_to_u16(tt_fp::dns_host_name());
     if (!dns.empty() && u16_ieq(s, dns)) return true;
     return false;
 }
@@ -2768,6 +2768,18 @@ static WINAPI NTSTATUS tt_SamiLmChangePasswordUser(HANDLE UserHandle, BOOLEAN Lm
                                      NewLmEncryptedWithOldLm, FALSE, nullptr, nullptr);
 }
 
+static std::u16string oem_to_u16(const std::string &s)
+{
+    if (s.empty() || s.size() > (size_t)INT_MAX) return {};
+    int need = tt_mb_to_utf16(tt_oemcp, s.data(), (int)s.size(), nullptr, 0);
+    if (need <= 0) return {};
+    std::u16string out((size_t)need, u'\0');
+    int got = tt_mb_to_utf16(tt_oemcp, s.data(), (int)s.size(), reinterpret_cast<WCHAR *>(&out[0]), need);
+    if (got <= 0) return {};
+    out.resize((size_t)got);
+    return out;
+}
+
 static WINAPI NTSTATUS tt_SamiOemChangePasswordUser2(SAM_OEM_STRING_ *ServerName, SAM_OEM_STRING_ *UserName,
                                                      void *NewPasswordEncryptedWithOldLm, void *OldLmOwfPasswordEncryptedWithNewLm)
 {
@@ -2777,9 +2789,9 @@ static WINAPI NTSTATUS tt_SamiOemChangePasswordUser2(SAM_OEM_STRING_ *ServerName
     if (!NewPasswordEncryptedWithOldLm || !tt_mem_readable(NewPasswordEncryptedWithOldLm, 16) ||
         !OldLmOwfPasswordEncryptedWithNewLm || !tt_mem_readable(OldLmOwfPasswordEncryptedWithNewLm, 16))
         return ST_INVALID_PARAMETER;
-    if (!is_local_server_name(tt_ascii_to_u16(sname))) return ST_RPC_SERVER_UNAVAILABLE;
+    if (!is_local_server_name(oem_to_u16(sname))) return ST_RPC_SERVER_UNAVAILABLE;
 
-    std::u16string u16 = tt_ascii_to_u16(uname);
+    std::u16string u16 = oem_to_u16(uname);
     auto &st = sam_state();
     tt::ScopedLock lk(st.mu);
     st.ensure_seeded_locked();

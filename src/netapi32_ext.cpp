@@ -13,6 +13,8 @@
  */
 #include "titania.h"
 #include "util/guest_probe.h"
+#include "util/host_clock.h"
+#include "util/time64.h"
 #include "netapi32_internal.h"
 #include <algorithm>
 #include <cctype>
@@ -2735,11 +2737,9 @@ static WINAPI DWORD tt_NetpGetDomainName(LPWSTR *domain_name_ptr)
 
 static WINAPI LONG tt_NetpLocalTimeZoneOffset(void)
 {
-    time_t now = time(nullptr);
-    struct tm loc{};
-    localtime_r(&now, &loc);
+    tt_host_time ht = tt_host_clock(CLOCK_REALTIME);
     /* Windows NetpLocalTimeZoneOffset returns seconds WEST of UTC */
-    return (LONG)(-loc.tm_gmtoff);
+    return (LONG)(-tt_local_offset(ht.sec));
 }
 
 static WINAPI BOOL tt_NetpCopyStringToBuffer(LPCWSTR string, DWORD char_count, LPBYTE fixed_end,

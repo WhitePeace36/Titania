@@ -1571,13 +1571,13 @@ static WINAPI LONG tt_LsaGetRemoteUserName(LSA_US_ *system, LSA_US_ **user_out, 
         if (!read_lsa_us(system, sys, true, &st)) return st;
     }
 
-    std::u16string uname = tt_ascii_to_u16(tt_user_name());
+    std::u16string uname = tt_utf8_to_u16(tt_user_name());
     LSA_US_ *u_blk = alloc_lsa_us(uname);
     if (!u_blk) return ST_NO_MEMORY_;
 
     if (domain_out) {
         std::string comp = tt_fp::host_computer_name();
-        LSA_US_ *d_blk = alloc_lsa_us(tt_ascii_to_u16(comp.c_str()));
+        LSA_US_ *d_blk = alloc_lsa_us(tt_utf8_to_u16(comp));
         if (!d_blk) {
             tt_heap_free(u_blk);
             return ST_NO_MEMORY_;
@@ -1919,7 +1919,7 @@ static WINAPI DWORD tt_MSChapSrvChangePassword(WCHAR *server_name, WCHAR *user_n
         if (!tt_mem_readable(lm_old_owf, 16) || !tt_mem_readable(lm_new_owf, 16)) return ERR_NOACCESS_;
     }
 
-    std::u16string cur = to_lower_u16(tt_ascii_to_u16(tt_user_name()));
+    std::u16string cur = to_lower_u16(tt_utf8_to_u16(tt_user_name()));
     if (to_lower_u16(usr) != cur) return ERR_NO_SUCH_USER_;
     return ERR_WRONG_PASSWORD_;
 }
@@ -1942,7 +1942,7 @@ static WINAPI DWORD tt_MSChapSrvChangePassword2(WCHAR *server_name, WCHAR *user_
             return ERR_NOACCESS_;
     }
 
-    std::u16string cur = to_lower_u16(tt_ascii_to_u16(tt_user_name()));
+    std::u16string cur = to_lower_u16(tt_utf8_to_u16(tt_user_name()));
     if (to_lower_u16(usr) != cur) return ERR_NO_SUCH_USER_;
     return ERR_WRONG_PASSWORD_;
 }

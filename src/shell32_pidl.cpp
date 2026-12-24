@@ -2851,11 +2851,13 @@ static WINAPI HRESULT tt_SHCreateShellItemArray(const void *pidlParent, IShellFo
     if (!ppsiItemArray || !tt_shell::can_write(ppsiItemArray, sizeof(*ppsiItemArray))) return E_POINTER;
     *ppsiItemArray = nullptr;
     if (!pidlParent && !psf) return E_POINTER;
+    if (!ppidl || !cidl) return E_INVALIDARG;
+    if (cidl > (1u << 20)) return E_OUTOFMEMORY;
     size_t arr_bytes = 0;
-    if (!ppidl || !cidl || !tt::checked_mul((size_t)cidl, sizeof(void *), &arr_bytes) || !tt_shell::can_read(ppidl, arr_bytes)) return E_INVALIDARG;
+    if (!tt::checked_mul((size_t)cidl, sizeof(void *), &arr_bytes) || !tt_shell::can_read(ppidl, arr_bytes)) return E_INVALIDARG;
 
     std::vector<IShellItem_s32 *> items;
-    items.reserve(cidl);
+    items.reserve(std::min<UINT>(cidl, 64u));
     HRESULT hr = S_OK;
     for (UINT i = 0; i < cidl; i++) {
         IShellItem_s32 *it = nullptr;
@@ -3062,9 +3064,11 @@ static WINAPI HRESULT tt_CIDLData_CreateFromIDArray(const void *pidlFolder, UINT
 {
     if (!ppdtobj || !tt_shell::can_write(ppdtobj, sizeof(*ppdtobj))) return E_POINTER;
     *ppdtobj = nullptr;
+    if (cidl > 0 && !apidl) return E_INVALIDARG;
+    if (cidl > (1u << 20)) return E_OUTOFMEMORY;
     if (cidl > 0) {
         size_t bytes = 0;
-        if (!apidl || !tt::checked_mul((size_t)cidl, sizeof(void *), &bytes) || !tt_shell::can_read(apidl, bytes))
+        if (!tt::checked_mul((size_t)cidl, sizeof(void *), &bytes) || !tt_shell::can_read(apidl, bytes))
             return E_INVALIDARG;
     }
 
@@ -3077,7 +3081,7 @@ static WINAPI HRESULT tt_CIDLData_CreateFromIDArray(const void *pidlFolder, UINT
         folder = { 0, 0 };
     }
     std::vector<std::vector<uint8_t>> items;
-    items.reserve(cidl);
+    items.reserve(std::min<UINT>(cidl, 64u));
     for (UINT i = 0; i < cidl; i++) {
         size_t sz = safe_pidl_size(apidl[i]);
         if (!sz) return E_INVALIDARG;

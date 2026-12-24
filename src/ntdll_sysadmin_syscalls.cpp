@@ -616,17 +616,46 @@ NTSTATUS port_handle(HANDLE h)
 pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
 bool ui_language_committed = true;
 
-/* temporary hive file for NtSaveMergedKeys (as ntdll.cpp's NtSaveKey) */
+/* temporary hive file for NtSaveMergedKeys (works with >MAX_PATH %TEMP% where GetTempFileNameW fails) */
 std::u16string temp_hive_name(void)
 {
     typedef DWORD (WINAPI *GetTempPathW_t)(DWORD, WCHAR *);
-    typedef UINT (WINAPI *GetTempFileNameW_t)(const WCHAR *, const WCHAR *, UINT, WCHAR *);
+    typedef HANDLE (WINAPI *CreateFileW_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     static void *s1, *s2;
+    static uint32_t seq;
     GetTempPathW_t gtp = (GetTempPathW_t)tt_cached_builtin(&s1, "kernel32", "GetTempPathW");
-    GetTempFileNameW_t gtf = (GetTempFileNameW_t)tt_cached_builtin(&s2, "kernel32", "GetTempFileNameW");
-    WCHAR dir[260], name[260];
-    if (!gtp || !gtf || !gtp(260, dir) || !gtf(dir, (const WCHAR *)u"reg", 0, name)) return std::u16string();
-    return std::u16string((const char16_t *)name);
+    CreateFileW_t cf = (CreateFileW_t)tt_cached_builtin(&s2, "kernel32", "CreateFileW");
+    if (!gtp || !cf) return std::u16string();
+    std::u16string dir(260, u'\0');
+    DWORD n = 0;
+    for (int tries = 0; tries < 4; tries++) {
+        DWORD cap = (DWORD)dir.size();
+        n = gtp(cap, (WCHAR *)dir.data());
+        if (!n) return std::u16string();
+        if (n < cap) break;
+        if (n > 32768u) return std::u16string();
+        dir.resize((size_t)n + 1u);
+    }
+    if (!n || n >= dir.size()) return std::u16string();
+    dir.resize(n);
+    if (dir.back() != u'\\' && dir.back() != u'/') dir.push_back(u'\\');
+    uint32_t pid = (uint32_t)getpid();
+    for (int attempt = 0; attempt < 64; attempt++) {
+        uint32_t id = __atomic_add_fetch(&seq, 1u, __ATOMIC_RELAXED);
+        char suf[32];
+        int sl = snprintf(suf, sizeof(suf), "reg%x_%x.tmp", pid, id);
+        std::u16string cand = dir;
+        for (int i = 0; i < sl; i++) cand.push_back((char16_t)(unsigned char)suf[i]);
+        HANDLE h = cf((const WCHAR *)cand.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr,
+                      1 /* CREATE_NEW */, 0x100u /* FILE_ATTRIBUTE_TEMPORARY */, nullptr);
+        if (h != (HANDLE)(LONG_PTR)-1) {
+            tt::Ref hr = tt::handle(h, 0);
+            if (hr) tt_handle_close_if(h, hr.get());
+            return cand;
+        }
+        if (tt_get_last_error() != 80 /* ERROR_FILE_EXISTS */) break;
+    }
+    return std::u16string();
 }
 
 NTSTATUS copy_temp_to_handle(const std::u16string &tmp, HANDLE file)
