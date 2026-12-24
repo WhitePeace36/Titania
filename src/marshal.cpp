@@ -39,6 +39,9 @@
 
 extern bool tt_com_seh_filter(const EXCEPTION_RECORD *rec, void *);
 extern HRESULT tt_com_seh_hresult(DWORD code);
+extern bool tt_com_in_input_sync_call(void);
+extern tt::IUnknown *tt_com_ei_take(void);
+extern void tt_com_ei_set(tt::IUnknown *ei);
 extern void tt_orpc_disconnect_object(tt::IUnknown *identity, long apt);
 /* Synthetic host-STA apartment ID (> PID_MAX_LIMIT, positive on both 32-bit and 64-bit long) */
 static constexpr long kSyntheticHostStaApt = 0x7FFFFFFFl;
@@ -50,29 +53,6 @@ void safe_release(tt::IUnknown *u)
     if (!u) return;
     DWORD code = 0;
     tt_seh_guard(marshal_release_thunk, u, tt::memory_fault, nullptr, &code);
-}
-tt::IUnknown *marshal_ei_take(void)
-{
-    typedef HRESULT (WINAPI *gei_t)(ULONG, tt::IUnknown **);
-    static gei_t gei;
-    if (!gei) gei = (gei_t)tt_builtin_lookup("ole32", "GetErrorInfo");
-    tt::IUnknown *ei = nullptr;
-    if (gei) gei(0, &ei);
-    return ei;
-}
-void marshal_ei_set(tt::IUnknown *ei)
-{
-    typedef HRESULT (WINAPI *sei_t)(ULONG, tt::IUnknown *);
-    static sei_t sei;
-    if (!sei) sei = (sei_t)tt_builtin_lookup("ole32", "SetErrorInfo");
-    if (sei) sei(0, ei);
-}
-bool marshal_in_input_sync_call(void)
-{
-    typedef DWORD (WINAPI *isme_t)(void *);
-    static isme_t isme;
-    if (!isme) isme = (isme_t)tt_builtin_lookup("user32", "InSendMessageEx");
-    return isme && (isme(nullptr) & 0x9u) == 0x1u;
 }
 void marshal_release_on_apt(tt::IUnknown *u, long apt)
 {
@@ -87,34 +67,36 @@ void marshal_release_on_apt(tt::IUnknown *u, long apt)
 template <typename Fn>
 HRESULT marshal_apt_invoke(long target_apt, Fn &&fn)
 {
+    long cur = tt_com_apartment();
+    if (cur > 0 && target_apt != cur && tt_com_in_input_sync_call())
+        return (HRESULT)0x8001010Du; /* RPC_E_CANTCALLOUT_ININPUTSYNCCALL */
     struct CallBox { Fn *fn; HRESULT hr; tt::IUnknown *ei; };
     CallBox box = { &fn, S_OK, nullptr };
     auto run = [](void *p) {
         auto *b = static_cast<CallBox *>(p);
-        tt::IUnknown *saved = marshal_ei_take();
+        tt::IUnknown *saved = tt_com_ei_take();
         DWORD code = 0;
         bool ok = tt_seh_guard([](void *q) { auto *x = static_cast<CallBox *>(q); x->hr = (*x->fn)(); },
                                b, tt_com_seh_filter, nullptr, &code);
-        b->ei = marshal_ei_take();
-        marshal_ei_set(saved);
+        b->ei = tt_com_ei_take();
+        tt_com_ei_set(saved);
         if (saved) safe_release(saved);
         if (!ok) {
             if (b->ei) { safe_release(b->ei); b->ei = nullptr; }
             b->hr = tt_com_seh_hresult(code);
         }
     };
-    long cur = tt_com_apartment();
     HRESULT chr = S_OK;
     if (target_apt >= 0 && target_apt != kSyntheticHostStaApt && cur != target_apt)
         chr = orpc::call_sta(target_apt, run, &box);
     else
         run(&box);
     if (chr < 0) {
-        marshal_ei_set(nullptr);
+        tt_com_ei_set(nullptr);
         if (box.ei) safe_release(box.ei);
         return chr;
     }
-    marshal_ei_set(box.ei);
+    tt_com_ei_set(box.ei);
     if (box.ei) safe_release(box.ei);
     return box.hr;
 }
@@ -709,8 +691,8 @@ static void stub_finish_teardown(StubTeardown &td, bool async_sta = false)
     if (apt > 0 && apt != kSyntheticHostStaApt && apt != tt_com_apartment()) {
         if (async_sta) {
             StubTeardown *heap_td = new (std::nothrow) StubTeardown(std::move(td));
-            td.sm = nullptr;
             if (heap_td) {
+                td.sm = nullptr;
                 auto run = [](void *p) {
                     auto *t = static_cast<StubTeardown *>(p);
                     stub_finish_teardown_now(t);
@@ -1035,9 +1017,6 @@ public:
         if (!msg || !stub_) return RPC_E_DISCONNECTED_M;
         if (status) *status = 0;
         if (__atomic_load_n(&disconnected_, __ATOMIC_ACQUIRE)) return CO_E_OBJNOTCONNECTED;
-        long cur = tt_com_apartment();
-        if (cur > 0 && stub_apt_ != cur && marshal_in_input_sync_call())
-            return RPC_E_CANTCALLOUT_ININPUTSYNCCALL_M;
         return marshal_apt_invoke(stub_apt_, [&]() { return stub_->Invoke(msg, this); });
     }
     HRESULT WINAPI FreeBuffer(RPCOLEMESSAGE_ *msg) override
@@ -1466,11 +1445,8 @@ struct InprocProxyManager {
                 tt::ScopedLock l(table_lock);
                 if (m->stub->disconnected) return RPC_E_DISCONNECTED_M;
             }
-            if (cur > 0 && m->src_apt != cur) {
-                auto isme = (DWORD (WINAPI *)(void *))tt_builtin_lookup("user32", "InSendMessageEx");
-                if (isme && (isme(nullptr) & 0x9u) == 0x1u /* ISMEX_SEND && !ISMEX_REPLIED */)
-                    return RPC_E_CANTCALLOUT_ININPUTSYNCCALL_M;
-            }
+            if (cur > 0 && m->src_apt != cur && tt_com_in_input_sync_call())
+                return RPC_E_CANTCALLOUT_ININPUTSYNCCALL_M;
             tt::IUnknown *raw = nullptr;
             HRESULT hr = stub_ensure_iface(m->stub, IID_IClassFactory_m, &raw);
             if (hr < 0 || !raw) return hr < 0 ? hr : E_NOINTERFACE;
@@ -1508,12 +1484,12 @@ struct InprocProxyManager {
                             return;
                         }
                     }
-                    tt::IUnknown *saved = marshal_ei_take();
+                    tt::IUnknown *saved = tt_com_ei_take();
                     DWORD code = 0;
                     bool ok = tt_seh_guard([](void *q) { auto *x = static_cast<CallCtx *>(q); x->hr = (*x->fn)(x->cf); },
                                            c, tt_com_seh_filter, nullptr, &code);
-                    c->ei = marshal_ei_take();
-                    marshal_ei_set(saved);
+                    c->ei = tt_com_ei_take();
+                    tt_com_ei_set(saved);
                     if (saved) safe_release(saved);
                     if (!ok) {
                         if (c->ei) { safe_release(c->ei); c->ei = nullptr; }
@@ -1521,12 +1497,12 @@ struct InprocProxyManager {
                     }
                 }, &ctx);
                 if (chr < 0) {
-                    marshal_ei_set(nullptr);
+                    tt_com_ei_set(nullptr);
                     if (ctx.ei) safe_release(ctx.ei);
                     return chr;
                 }
                 if (ctx.servercall == 0) {
-                    marshal_ei_set(ctx.ei);
+                    tt_com_ei_set(ctx.ei);
                     if (ctx.ei) safe_release(ctx.ei);
                     return ctx.hr;
                 }
@@ -1896,9 +1872,30 @@ struct InprocProxyManager {
                             safe_release(id_ref); safe_release(raw);
                             return chr;
                         }
+                        bool raced_disc = false;
+                        void *existing_iface = nullptr;
                         pthread_mutex_lock(&lock);
-                        ps_bindings.push_back({ local_iid, pb, sb, ch, iface_ptr });
+                        if (__atomic_load_n(&disconnected, __ATOMIC_ACQUIRE)) {
+                            raced_disc = true;
+                        } else {
+                            for (const auto &b : ps_bindings) {
+                                if (b.iid == local_iid) { existing_iface = b.iface_ptr; break; }
+                            }
+                            if (!existing_iface)
+                                ps_bindings.push_back({ local_iid, pb, sb, ch, iface_ptr });
+                        }
                         pthread_mutex_unlock(&lock);
+                        if (raced_disc || existing_iface) {
+                            ch->mark_disconnected();
+                            pb->Disconnect(); pb->Release();
+                            sb->Disconnect(); sb->Release();
+                            ch->Release();
+                            release();
+                            safe_release(id_ref);
+                            safe_release(raw);
+                            if (existing_iface) { *out = existing_iface; addref(); return S_OK; }
+                            return CO_E_OBJNOTCONNECTED;
+                        }
                         safe_release(id_ref);
                         safe_release(raw);
                         *out = iface_ptr; /* CreateProxy already called outer->AddRef() */
@@ -1914,12 +1911,8 @@ struct InprocProxyManager {
         tt::IUnknown *owned = nullptr;
         HRESULT hr = stub_ensure_iface(stub, local_iid, &owned);
         if (hr < 0 || !owned) return hr < 0 ? hr : E_NOINTERFACE;
-        if (src_apt != dst_apt) {
-            HRESULT whr = wrap_iface_proxy(owned, (long)src_apt, local_iid, out);
-            if (whr >= 0) return whr;
-            safe_release(owned);
-            return whr;
-        }
+        if (src_apt != dst_apt)
+            return wrap_iface_proxy(owned, (long)src_apt, local_iid, out);
         *out = owned;
         return S_OK;
     }
@@ -1929,6 +1922,9 @@ static void proxy_detach_for_stub_locked(StubMgr *sm)
 {
     for (InprocProxyManager *pm : sm->proxies) {
         __atomic_store_n(&pm->disconnected, true, __ATOMIC_RELEASE);
+        pthread_mutex_lock(&pm->lock);
+        for (const auto &b : pm->ps_bindings) if (b.chan) b.chan->mark_disconnected();
+        pthread_mutex_unlock(&pm->lock);
         pm->stub_strong_held = false;
     }
 }
@@ -1974,7 +1970,7 @@ HRESULT wrap_iface_proxy(tt::IUnknown *raw, long src_apt, const GUID &iid, void 
     {
         long orpc_apt = (src_apt == kSyntheticHostStaApt) ? 0 : src_apt;
         HRESULT phr = tt_orpc_wrap_inproc(raw, orpc_apt, iid, out);
-        if (phr >= 0) {
+        if (phr != E_NOINTERFACE) {
             safe_release(raw);
             return phr;
         }

@@ -1566,7 +1566,7 @@ $(BUILD)/tests/rpcndr.exe: tests/rpcndr.c $(RNT).h $(RNT)_c.c $(RNT)_s.c $(RNT)_
 $(BUILD)/tests/comrt.exe: tests/comrt.c $(BUILD)/tests/comserver.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/test_com_marshal_1440.exe: tests/test_com_marshal_1440.c $(BUILD)/tests/comserver.dll | $(BUILD)/tests
-	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
+	$(MINGW) -O2 -static -Wl,--kill-at -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/comserver.dll: tests/comserver_dll.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -Wl,--kill-at -o $@ $< -lole32 -luuid
 # Proton's Steam client bridge: stand-ins for Valve's steamclient(64).dll and Proton's lsteamclient.dll

@@ -28,6 +28,7 @@ static const CLSID CLSID_RcmRevoke  = { 0x6b4e1440, 0x0002, 0x4f00, { 0x90,0x01,
 static const CLSID CLSID_RcmPs      = { 0x6b4e1440, 0x0003, 0x4f00, { 0x90,0x01,0xaa,0xbb,0xcc,0xdd,0xee,0x03 } };
 static const IID   IID_IRcmBig      = { 0x6b4e1440, 0x0004, 0x4f00, { 0x90,0x01,0xaa,0xbb,0xcc,0xdd,0xee,0x04 } };
 static const CLSID CLSID_RcmView    = { 0x6b4e1440, 0x0005, 0x4f00, { 0x90,0x01,0xaa,0xbb,0xcc,0xdd,0xee,0x05 } };
+static const CLSID CLSID_AskCount   = { 0x6b4e1440, 0x0008, 0x4f00, { 0x90,0x01,0xaa,0xbb,0xcc,0xdd,0xee,0x08 } };
 static const CLSID CLSID_TestAddDll = { 0x6d1f4a60, 0x3c2b, 0x4e59, { 0x9a,0x1e,0x2b,0x7c,0x5d,0x9e,0x0f,0x11 } };
 static const IID   IID_ITestAddDll  = { 0x6d1f4a61, 0x3c2b, 0x4e59, { 0x9a,0x1e,0x2b,0x7c,0x5d,0x9e,0x0f,0x11 } };
 static const GUID  GUID_ErrTest     = { 0x6b4e1440, 0x0006, 0x4f00, { 0x90,0x01,0xaa,0xbb,0xcc,0xdd,0xee,0x06 } };
@@ -126,6 +127,7 @@ enum {
     ACT_EI_NONE_FAIL = 7,
     ACT_SENDMSG = 8,
     ACT_DISCONNECT_SELF = 9,
+    ACT_EXIT_THREAD = 10,
 };
 
 typedef struct TestObj {
@@ -177,6 +179,8 @@ static void run_action(TestObj *o, HRESULT *hr_out)
         o->sendmsg_res = SendMessageW(o->target_hwnd, WM_APP + 1, 0x1234, 0x5678);
     } else if (act == ACT_DISCONNECT_SELF) {
         CoDisconnectObject((IUnknown *)o, 0);
+    } else if (act == ACT_EXIT_THREAD) {
+        ExitThread(0);
     }
 }
 
@@ -647,6 +651,13 @@ static void test_comw2(void)
               "COMW-2: CF on MTA ran on tid %lu (STA=%lu)", (unsigned long)mta_obj.last_cf_tid, (unsigned long)sta_tid);
         CHECK(mta_obj.sendmsg_res == (LRESULT)(0x1234 + 0x5678),
               "COMW-2: SendMessage back to STA returned %ld", (long)mta_obj.sendmsg_res);
+
+        /* Review #166.4: ExitThread inside STA->MTA call must not hang the STA caller */
+        mta_obj.action = ACT_EXIT_THREAD;
+        hr = IClassFactory_LockServer(cf, TRUE);
+        CHECK(hr == (HRESULT)0x800706BEu, "COMW-2/#166.4: ExitThread in STA->MTA returned hr=0x%08lx expected 0x800706BE", (unsigned long)hr);
+        mta_obj.action = ACT_SENDMSG;
+
         IClassFactory_Release(cf);
     }
 
@@ -675,6 +686,97 @@ static void test_comw2(void)
     CloseHandle(c.ready);
     CloseHandle(c.stop);
     DestroyWindow(hwnd);
+}
+
+/* Review #166.5 & #166.6: in-proc sent-message checks on DataObjectProxy and wrap_iface_proxy error path */
+typedef struct Rev166Ctx {
+    TestObj *sta1_obj;
+    IStream *st_persist;
+    IStream *st_data;
+    IDataObject *data_proxy;
+    HRESULT hr_unmarshal_sync;
+    IPersist *unmarshal_ptr;
+    HRESULT hr_data_before_reply;
+    HRESULT hr_data_after_reply;
+    HWND sta2_hwnd;
+    HANDLE sta2_ready;
+    HANDLE msg_done;
+    HANDLE sta2_done;
+} Rev166Ctx;
+static Rev166Ctx *g_rev166;
+
+static LRESULT CALLBACK rev166_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_APP + 20 && g_rev166) {
+        FORMATETC fe = { CF_TEXT, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+        g_rev166->hr_data_before_reply = IDataObject_QueryGetData(g_rev166->data_proxy, &fe);
+        IPersist *p = (IPersist *)0x1;
+        g_rev166->hr_unmarshal_sync = CoGetInterfaceAndReleaseStream(g_rev166->st_persist, &IID_IPersist, (void **)&p);
+        g_rev166->st_persist = NULL;
+        g_rev166->unmarshal_ptr = p;
+        if (p && p != (IPersist *)0x1) IPersist_Release(p);
+        ReplyMessage(1);
+        g_rev166->hr_data_after_reply = IDataObject_QueryGetData(g_rev166->data_proxy, &fe);
+        SetEvent(g_rev166->msg_done);
+        return 1;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static DWORD WINAPI rev166_sta2_thread(void *arg)
+{
+    Rev166Ctx *r = (Rev166Ctx *)arg;
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    WNDCLASSW wc = {0};
+    wc.lpfnWndProc = rev166_wndproc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"Rev166Sta2Wnd";
+    RegisterClassW(&wc);
+    r->sta2_hwnd = CreateWindowW(wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+    CoGetInterfaceAndReleaseStream(r->st_data, &IID_IDataObject, (void **)&r->data_proxy);
+    r->st_data = NULL;
+    SetEvent(r->sta2_ready);
+    pump_until(r->msg_done, 5000);
+    if (r->data_proxy) { IDataObject_Release(r->data_proxy); r->data_proxy = NULL; }
+    DestroyWindow(r->sta2_hwnd);
+    CoUninitialize();
+    SetEvent(r->sta2_done);
+    return 0;
+}
+
+static DWORD WINAPI rev166_sender_thread(void *arg)
+{
+    Rev166Ctx *r = (Rev166Ctx *)arg;
+    SendMessageW(r->sta2_hwnd, WM_APP + 20, 0, 0);
+    return 0;
+}
+
+static void test_rev166_inproc_sync(TestObj *sta1_obj)
+{
+    Rev166Ctx r = {0};
+    r.sta1_obj = sta1_obj;
+    r.sta2_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    r.msg_done   = CreateEventW(NULL, TRUE, FALSE, NULL);
+    r.sta2_done  = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CoMarshalInterThreadInterfaceInStream(&IID_IPersist, (IUnknown *)&sta1_obj->persist_vt, &r.st_persist);
+    CoMarshalInterThreadInterfaceInStream(&IID_IDataObject, (IUnknown *)&sta1_obj->data_vt, &r.st_data);
+    g_rev166 = &r;
+    HANDLE t2 = CreateThread(NULL, 0, rev166_sta2_thread, &r, 0, NULL);
+    pump_until(r.sta2_ready, 5000);
+    HANDLE ts = CreateThread(NULL, 0, rev166_sender_thread, &r, 0, NULL);
+    pump_until(r.sta2_done, 5000);
+    WaitForSingleObject(ts, 5000);
+    WaitForSingleObject(t2, 5000);
+    CloseHandle(ts); CloseHandle(t2);
+    CloseHandle(r.sta2_ready); CloseHandle(r.msg_done); CloseHandle(r.sta2_done);
+    g_rev166 = NULL;
+    CHECK(r.hr_data_before_reply == (HRESULT)0x8001010Du,
+          "#166.6: DataObjectProxy in SendMessage hr=0x%08lx expected 0x8001010D", (unsigned long)r.hr_data_before_reply);
+    CHECK(r.hr_data_after_reply == S_OK,
+          "#166.6: DataObjectProxy after ReplyMessage hr=0x%08lx expected S_OK", (unsigned long)r.hr_data_after_reply);
+    CHECK(r.hr_unmarshal_sync == (HRESULT)0x8001010Du && r.unmarshal_ptr == NULL,
+          "#166.5: wrap_iface_proxy on non-E_NOINTERFACE error must not return raw STA ptr (hr=0x%08lx ptr=%p)",
+          (unsigned long)r.hr_unmarshal_sync, (void *)r.unmarshal_ptr);
 }
 
 static int run_inproc(void)
@@ -730,6 +832,9 @@ static int run_inproc(void)
         if (c.git_disp)    IGlobalInterfaceTable_RevokeInterfaceFromGlobal(git, c.git_disp);
         IGlobalInterfaceTable_Release(git);
     }
+
+    /* Review #166.5/#166.6: sent-message COMW-1 on DataObjectProxy and wrap_iface_proxy error path */
+    test_rev166_inproc_sync(&obj);
 
     /* COMW-2 on same STA */
     test_comw2();
@@ -1487,6 +1592,50 @@ static int run_view_server_mode(void)
     return 0;
 }
 
+static volatile LONG g_dcun_asked;
+static HRESULT WINAPI ask_cf_qi(IClassFactory *p, REFIID i, void **o)
+{
+    if (!o) return E_POINTER;
+    *o = NULL;
+    if (IsEqualIID(i, &IID_IUnknown) || IsEqualIID(i, &IID_IClassFactory)) { *o = p; return S_OK; }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI ask_cf_ar(IClassFactory *p) { (void)p; return 2; }
+static ULONG WINAPI ask_cf_rl(IClassFactory *p) { (void)p; return 1; }
+static HRESULT WINAPI ask_cf_create(IClassFactory *p, IUnknown *u, REFIID i, void **o)
+{
+    (void)u;
+    if (IsEqualIID(i, &IID_IUnknown)) { *o = p; return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static HRESULT WINAPI ask_cf_lock(IClassFactory *p, BOOL l) { (void)p;(void)l; return S_OK; }
+static const IClassFactoryVtbl g_ask_cf_vt = { ask_cf_qi, ask_cf_ar, ask_cf_rl, ask_cf_create, ask_cf_lock };
+static IClassFactory g_ask_cf = { (IClassFactoryVtbl *)&g_ask_cf_vt };
+
+__declspec(dllexport) HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void **out)
+{
+    if (!IsEqualGUID(clsid, &CLSID_AskCount)) { *out = NULL; return CLASS_E_CLASSNOTAVAILABLE; }
+    return ask_cf_qi(&g_ask_cf, iid, out);
+}
+__declspec(dllexport) HRESULT WINAPI DllCanUnloadNow(void)
+{
+    InterlockedIncrement(&g_dcun_asked);
+    return S_OK;
+}
+
+static void reg_askcount_model(const char *exe_path, const char *model)
+{
+    const char *key = "Software\\Classes\\CLSID\\{6B4E1440-0008-4F00-9001-AABBCCDDEE08}\\InprocServer32";
+    HKEY hk = NULL;
+    RegCreateKeyExA(HKEY_CURRENT_USER, key, 0, NULL, 0, KEY_WRITE, NULL, &hk, NULL);
+    if (hk) {
+        RegSetValueExA(hk, NULL, 0, REG_SZ, (const BYTE *)exe_path, (DWORD)strlen(exe_path) + 1);
+        if (model) RegSetValueExA(hk, "ThreadingModel", 0, REG_SZ, (const BYTE *)model, (DWORD)strlen(model) + 1);
+        else RegDeleteValueA(hk, "ThreadingModel");
+        RegCloseKey(hk);
+    }
+}
+
 static int run_lib(void)
 {
     HMODULE ole = GetModuleHandleW(L"ole32.dll");
@@ -1546,6 +1695,33 @@ static int run_lib(void)
     CoUninitialize();
     CHECK(GetModuleHandleA("comserver.dll") == NULL, "RCM-6: STA CoUninitialize must unload Free server");
     unreg_comserver();
+
+    /* Review #166.3 (RUN27 JG 5): DllCanUnloadNow must be asked on EVERY call even for Free-from-STA / Apartment-from-MTA */
+    {
+        IUnknown *u = NULL;
+        reg_askcount_model(exe, "Free");
+        CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        HRESULT hr = CoCreateInstance(&CLSID_AskCount, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&u);
+        CHECK(SUCCEEDED(hr) && u != NULL, "#166.3 CCI AskCount Free hr=0x%08lx", (unsigned long)hr);
+        if (u) { IUnknown_Release(u); u = NULL; }
+        g_dcun_asked = 0;
+        free_ex(0, 0);
+        free_ex(0, 0);
+        CHECK(g_dcun_asked == 2, "#166.3: STA+Free DllCanUnloadNow asked=%ld expected 2", (long)g_dcun_asked);
+        CoUninitialize();
+
+        reg_askcount_model(exe, "Apartment");
+        CoInitializeEx(NULL, COINIT_MULTITHREADED);
+        hr = CoCreateInstance(&CLSID_AskCount, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&u);
+        CHECK(SUCCEEDED(hr) && u != NULL, "#166.3 CCI AskCount Apt hr=0x%08lx", (unsigned long)hr);
+        if (u) { IUnknown_Release(u); u = NULL; }
+        g_dcun_asked = 0;
+        free_ex(0, 0);
+        free_ex(0, 0);
+        CHECK(g_dcun_asked == 2, "#166.3: MTA+Apartment DllCanUnloadNow asked=%ld expected 2", (long)g_dcun_asked);
+        CoUninitialize();
+        RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\Classes\\CLSID\\{6B4E1440-0008-4F00-9001-AABBCCDDEE08}");
+    }
 
     /* RCM-7: LocalServer32 registered ONLY in the OTHER registry view + ACTIVATE_32/64_BIT_SERVER */
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);

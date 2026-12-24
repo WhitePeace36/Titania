@@ -857,6 +857,41 @@ HRESULT tt_com_seh_hresult(DWORD code)
     if (code && (LONG)code >= 0 && code <= 0xFFFFu) return (HRESULT)(0x80070000u | code);
     return (HRESULT)0x80010105u; /* RPC_E_SERVERFAULT */
 }
+bool tt_com_in_input_sync_call(void)
+{
+    typedef DWORD (WINAPI *isme_t)(void *);
+    static isme_t isme;
+    isme_t fn_p = __atomic_load_n(&isme, __ATOMIC_ACQUIRE);
+    if (!fn_p) {
+        fn_p = (isme_t)tt_builtin_lookup("user32", "InSendMessageEx");
+        if (fn_p) __atomic_store_n(&isme, fn_p, __ATOMIC_RELEASE);
+    }
+    return fn_p && (fn_p(nullptr) & 0x9u) == 0x1u /* ISMEX_SEND && !ISMEX_REPLIED */;
+}
+tt::IUnknown *tt_com_ei_take(void)
+{
+    typedef HRESULT (WINAPI *gei_t)(ULONG, tt::IUnknown **);
+    static gei_t gei;
+    gei_t fn_p = __atomic_load_n(&gei, __ATOMIC_ACQUIRE);
+    if (!fn_p) {
+        fn_p = (gei_t)tt_builtin_lookup("ole32", "GetErrorInfo");
+        if (fn_p) __atomic_store_n(&gei, fn_p, __ATOMIC_RELEASE);
+    }
+    tt::IUnknown *ei = nullptr;
+    if (fn_p) fn_p(0, &ei);
+    return ei;
+}
+void tt_com_ei_set(tt::IUnknown *ei)
+{
+    typedef HRESULT (WINAPI *sei_t)(ULONG, tt::IUnknown *);
+    static sei_t sei;
+    sei_t fn_p = __atomic_load_n(&sei, __ATOMIC_ACQUIRE);
+    if (!fn_p) {
+        fn_p = (sei_t)tt_builtin_lookup("ole32", "SetErrorInfo");
+        if (fn_p) __atomic_store_n(&sei, fn_p, __ATOMIC_RELEASE);
+    }
+    if (fn_p) fn_p(0, ei);
+}
 /* a builtin DLL's DllGetClassObject: needs no apartment, unlike CoGetClassObject */
 HRESULT tt_dll_get_class_object(const GUID *clsid, const GUID *iid, void **out)
 {
@@ -1190,14 +1225,12 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
     bool is_sta = apt > 0;
     typedef HRESULT (WINAPI *dcun_t)(void);
     std::vector<HMODULE> cand, ok_unload, unload;
-    /* Snapshot non-probing servers eligible for this apartment (Win11 26100 RUN27 JG 5) and mark them probing
-     * so no concurrent call frees them while we call DllCanUnloadNow unlocked. */
+    /* Snapshot all non-probing servers and mark them probing so no concurrent call frees them while we call
+     * DllCanUnloadNow unlocked (Win11 26100 RUN27 JG 5: DllCanUnloadNow is asked on every call even for
+     * non-matching ThreadingModel/apartment combinations). */
     pthread_mutex_lock(&servers_lock);
     for (server_dll &s : servers) {
         if (s.probing) continue;
-        bool eligible = is_sta ? ((s.models & (SRV_MOD_STA | SRV_MOD_BOTH)) != 0)
-                               : ((s.models & (SRV_MOD_FREE | SRV_MOD_BOTH)) != 0);
-        if (!eligible) continue;
         s.probing = true;
         s.used = false;
         cand.push_back(s.mod);
@@ -1218,7 +1251,9 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
         for (HMODULE u : ok_unload) if (u == m) { want = true; break; }
         for (size_t i = 0; i < servers.size(); i++) {
             if (servers[i].mod != m) continue;
-            if (want && !servers[i].used) {
+            bool eligible = is_sta ? ((servers[i].models & (SRV_MOD_STA | SRV_MOD_BOTH)) != 0)
+                                   : ((servers[i].models & (SRV_MOD_FREE | SRV_MOD_BOTH)) != 0);
+            if (want && !servers[i].used && eligible) {
                 bool immediate = is_sta && (servers[i].models == SRV_MOD_STA);
                 if (!servers[i].ok_since_100ns) servers[i].ok_since_100ns = now_100ns;
                 uint64_t need = immediate ? 0 : delay_100ns;
@@ -1229,7 +1264,7 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
                     servers[i].probing = false;
                 }
             } else {
-                servers[i].ok_since_100ns = 0;
+                if (!want || servers[i].used) servers[i].ok_since_100ns = 0;
                 servers[i].probing = false;
             }
             break;

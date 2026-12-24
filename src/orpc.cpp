@@ -62,6 +62,9 @@ extern void tt_com_set_dispatcher_mta(bool on);
 extern bool tt_com_mta_alive(void);
 extern bool tt_com_seh_filter(const EXCEPTION_RECORD *rec, void *);
 extern HRESULT tt_com_seh_hresult(DWORD code);
+extern bool tt_com_in_input_sync_call(void);
+extern tt::IUnknown *tt_com_ei_take(void);
+extern void tt_com_ei_set(tt::IUnknown *ei);
 extern bool tt_com_class_value_view(const GUID &clsid, const char *sub, DWORD rrf_view, WCHAR *out, DWORD bytes);
 
 namespace tt_orpc_ei {
@@ -904,30 +907,7 @@ struct ConnGuard {
     ~ConnGuard() { conn_release(c); }
     void release() { conn_release(c); c = nullptr; }
 };
-bool in_input_sync_call(void)
-{
-    typedef DWORD (WINAPI *isme_t)(void *);
-    static isme_t isme;
-    if (!isme) isme = fn<isme_t>("user32", "InSendMessageEx");
-    return isme && (isme(nullptr) & 0x9u) == 0x1u /* ISMEX_SEND && !ISMEX_REPLIED */;
-}
 TT_GUID(IID_IErrorInfo_orpc, 0x1CF2B120, 0x547D, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
-tt::IUnknown *ei_take_thread(void)
-{
-    typedef HRESULT (WINAPI *gei_t)(ULONG, tt::IUnknown **);
-    static gei_t gei;
-    if (!gei) gei = fn<gei_t>("ole32", "GetErrorInfo");
-    tt::IUnknown *ei = nullptr;
-    if (gei) gei(0, &ei);
-    return ei;
-}
-void ei_set_thread(tt::IUnknown *ei)
-{
-    typedef HRESULT (WINAPI *sei_t)(ULONG, tt::IUnknown *);
-    static sei_t sei;
-    if (!sei) sei = fn<sei_t>("ole32", "SetErrorInfo");
-    if (sei) sei(0, ei);
-}
 void ei_put_bstr(Wr &w, WCHAR *b)
 {
     if (!b) { w.v<int32_t>(-1); return; }
@@ -978,22 +958,26 @@ void ei_write_wire(Wr &w, tt::IUnknown *u)
 }
 void ei_read_and_set(Rd &r)
 {
-    if (r.e - r.p < 1) { ei_set_thread(nullptr); return; }
+    if (r.e - r.p < 1) { tt_com_ei_set(nullptr); return; }
     uint8_t has = r.v<uint8_t>();
-    if (!has || r.err < 0) { ei_set_thread(nullptr); return; }
+    if (!has || r.err < 0) { tt_com_ei_set(nullptr); return; }
     GUID g = r.v<GUID>();
     DWORD ctx = r.v<DWORD>();
     std::u16string src, desc, help;
     bool has_src = false, has_desc = false, has_help = false;
     if (r.err < 0 || !ei_get_wstr(r, src, has_src) || !ei_get_wstr(r, desc, has_desc) || !ei_get_wstr(r, help, has_help)) {
-        ei_set_thread(nullptr);
+        tt_com_ei_set(nullptr);
         return;
     }
     typedef HRESULT (WINAPI *cei_t)(void **);
     static cei_t cei_fn;
-    if (!cei_fn) cei_fn = fn<cei_t>("oleaut32", "CreateErrorInfo");
+    cei_t fn_p = __atomic_load_n(&cei_fn, __ATOMIC_ACQUIRE);
+    if (!fn_p) {
+        fn_p = fn<cei_t>("oleaut32", "CreateErrorInfo");
+        if (fn_p) __atomic_store_n(&cei_fn, fn_p, __ATOMIC_RELEASE);
+    }
     tt_orpc_ei::ICreateErrorInfo_ *cei = nullptr;
-    if (!cei_fn || cei_fn((void **)&cei) < 0 || !cei) { ei_set_thread(nullptr); return; }
+    if (!fn_p || fn_p((void **)&cei) < 0 || !cei) { tt_com_ei_set(nullptr); return; }
     cei->SetGUID(&g);
     if (has_src) cei->SetSource((const WCHAR *)src.c_str());
     if (has_desc) cei->SetDescription((const WCHAR *)desc.c_str());
@@ -1001,10 +985,10 @@ void ei_read_and_set(Rd &r)
     cei->SetHelpContext(ctx);
     tt::IUnknown *ei = nullptr;
     if (cei->QueryInterface(IID_IErrorInfo_orpc, (void **)&ei) >= 0 && ei) {
-        ei_set_thread(ei);
+        tt_com_ei_set(ei);
         safe_release(ei);
     } else {
-        ei_set_thread(nullptr);
+        tt_com_ei_set(nullptr);
     }
     safe_release(cei);
 }
@@ -1023,7 +1007,7 @@ Apt *sta_for_wait(void) { return my_apt || tt_nosuspend || !tt::can_get_sent_mes
 /* a request and its reply; an STA thread runs calls into its apartment while it waits */
 HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint32_t method, uint32_t aux, Hdr *rh, Rd *rr, TConn **used)
 {
-    if ((type == M_CALL || type == M_GETCLASS || type == M_QI) && in_input_sync_call())
+    if ((type == M_CALL || type == M_GETCLASS || type == M_QI) && tt_com_in_input_sync_call())
         return (HRESULT)0x8001010Du; /* RPC_E_CANTCALLOUT_ININPUTSYNCCALL */
     TConn *c = conn_to(pid);
     if (!c) return RPC_S_SERVER_UNAVAILABLE_;
@@ -1307,7 +1291,7 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
     else st = rpc(self->mgr->pid, w, M_CALL, self->mgr->oid, self->iid, idx, 0, &h, &r, &used_conn.c);
     if (own_buf) { if (w.b.capacity() <= (1u << 20)) w.b.swap(tc->buf); tc->buf_busy = false; }
     if (st < 0) {
-        ei_set_thread(nullptr);
+        tt_com_ei_set(nullptr);
         for (uint16_t i = 0; i < m.n; i++) {   /* out-only pointers come back cleared */
             const Param &p = m.p[i];
             if (!p.in && p.out && p.t->kind == K_PTR && p.t->sub && *(void **)(args + p.off) &&
@@ -1360,7 +1344,7 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
         if (r.err < 0 && ptr) release(p.t->sub, ptr);   /* the program never sees a short array */
     }
     if (r.err >= 0) ei_read_and_set(r);
-    else ei_set_thread(nullptr);
+    else tt_com_ei_set(nullptr);
     used_conn.release();
     if (r.err < 0) return (uintptr_t)(intptr_t)r.err;
     return (uintptr_t)(intptr_t)ret;
@@ -1475,13 +1459,13 @@ void exec_call(void *arg)
         bool outer_imp = tt_com_call_impersonating;
         tt_com_call_client = j.client;   /* CoGetCallContext in the callee (src/misc.cpp): the caller's process */
         tt_com_call_impersonating = false;
-        tt::IUnknown *saved_ei = ei_take_thread();
+        tt::IUnknown *saved_ei = tt_com_ei_take();
         struct OrpcInvokeArg { void *fn; uint8_t *frame; size_t nslots; HRESULT ret; };
         OrpcInvokeArg oia = { f, frame, TT_64 ? fsize / 8 : m.stack / 4, S_OK };
         DWORD code = 0;
         bool ok = tt_seh_guard([](void *arg) { OrpcInvokeArg *a = (OrpcInvokeArg *)arg; a->ret = (HRESULT)tt_orpc_invoke(a->fn, a->frame, a->nslots); }, &oia, tt_com_seh_filter, nullptr, &code);
-        tt::IUnknown *call_ei = ei_take_thread();
-        ei_set_thread(saved_ei);
+        tt::IUnknown *call_ei = tt_com_ei_take();
+        tt_com_ei_set(saved_ei);
         if (saved_ei) safe_release(saved_ei);
         tt_com_call_client = outer;
         tt_com_call_impersonating = outer_imp;   /* a callee that did not revert: reverted with the call's end, as on Windows */
@@ -1620,15 +1604,15 @@ struct ClientChannel final : ChannelBase {
         Hdr h; Rd r;
         ConnGuard used_conn;
         HRESULT hr = rpc(pid, w, M_CALL, oid, iid, msg->ProcNum & ~0x8000u /* RPC_FLAGS_VALID_BIT of /Os proxies */, AUX_NDR, &h, &r, &used_conn.c);
-        if (hr < 0) { ei_set_thread(nullptr); return hr; }
+        if (hr < 0) { tt_com_ei_set(nullptr); return hr; }
         int32_t fault = r.v<int32_t>();
         uint32_t ndr_len = r.v<uint32_t>();
-        if (r.err < 0) { ei_set_thread(nullptr); return RPC_E_INVALID_DATA_; }
+        if (r.err < 0) { tt_com_ei_set(nullptr); return RPC_E_INVALID_DATA_; }
         if (h.aux & 1u) {
-            if ((size_t)(r.e - r.p) < ndr_len) { ei_set_thread(nullptr); return RPC_E_INVALID_DATA_; }
+            if ((size_t)(r.e - r.p) < ndr_len) { tt_com_ei_set(nullptr); return RPC_E_INVALID_DATA_; }
             if (!fault) {
                 void *b = ndr_buffer(ndr_len);
-                if (!b) { ei_set_thread(nullptr); return E_OUTOFMEMORY; }
+                if (!b) { tt_com_ei_set(nullptr); return E_OUTOFMEMORY; }
                 if (ndr_len) memcpy(b, r.p, ndr_len);
                 msg->Buffer = b;
                 msg->BufferLength = (ULONG)ndr_len;
@@ -1639,7 +1623,7 @@ struct ClientChannel final : ChannelBase {
             if (fault) { if (status) *status = (ULONG)fault; return RPC_E_FAULT_; }
             return S_OK;
         }
-        ei_set_thread(nullptr);
+        tt_com_ei_set(nullptr);
         if (fault) { if (status) *status = (ULONG)fault; return RPC_E_FAULT_; }
         size_t n = (size_t)(r.e - r.p);
         void *b = ndr_buffer(n);
@@ -1779,7 +1763,7 @@ void exec_ndr(CallJob &j)
     bool outer_imp = tt_com_call_impersonating;
     tt_com_call_client = j.client;   /* CoGetCallContext in the callee: the caller's process */
     tt_com_call_impersonating = false;
-    tt::IUnknown *saved_ei = ei_take_thread();
+    tt::IUnknown *saved_ei = tt_com_ei_take();
     typedef HRESULT (WINAPI *invoke_t)(tt::IUnknown *, RPCOLEMESSAGE_ *, IRpcChannelBuffer_ *);
     struct NdrInvokeArg { invoke_t fn; tt::IUnknown *stub; RPCOLEMESSAGE_ *msg; IRpcChannelBuffer_ *chan; HRESULT hr; };
     NdrInvokeArg nia = { (invoke_t)(*(void ***)stub)[5], stub, &msg, &chan, S_OK };
@@ -1787,8 +1771,8 @@ void exec_ndr(CallJob &j)
     if (!tt_seh_guard([](void *arg) { NdrInvokeArg *a = (NdrInvokeArg *)arg; tt::AppCall app; a->hr = a->fn(a->stub, a->msg, a->chan); }, &nia, tt_com_seh_filter, nullptr, &code))
         nia.hr = tt_com_seh_hresult(code);
     HRESULT hr = nia.hr;
-    tt::IUnknown *call_ei = ei_take_thread();
-    ei_set_thread(saved_ei);
+    tt::IUnknown *call_ei = tt_com_ei_take();
+    tt_com_ei_set(saved_ei);
     if (saved_ei) safe_release(saved_ei);
     tt_com_call_client = outer;
     tt_com_call_impersonating = outer_imp;
@@ -2102,6 +2086,8 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
                 delete m;
             }
             else mgr_release(m);
+            if ((ref.flags & REF_UNCLAIMED) && !(ref.flags & (REF_TABLE | REF_SENDER)) && ref.pid == (DWORD)getpid())
+                drop_ref(ref);
             return hr;
         }
     } else if (!fresh && !(ref.flags & (REF_NOREF | REF_TABLE | REF_SENDER)))   /* we hold one already: give the new one back */
@@ -2315,7 +2301,7 @@ HRESULT service_class_object(const GUID &clsid, const WCHAR *svc_name, const GUI
 extern __thread bool tt_spawn_deelevate, tt_spawn_no_job;
 HRESULT tt_orpc_local_class_object_ctx(const GUID &clsid, DWORD ctx, const GUID &iid, void **out)
 {
-    if (in_input_sync_call()) return (HRESULT)0x8001010Du; /* RPC_E_CANTCALLOUT_ININPUTSYNCCALL */
+    if (tt_com_in_input_sync_call()) return (HRESULT)0x8001010Du; /* RPC_E_CANTCALLOUT_ININPUTSYNCCALL */
     if (!com_ok()) return CO_E_SERVER_EXEC_FAILURE_;   /* no private directory to meet servers in */
     std::string cp = class_path(clsid);
     HRESULT hr;
@@ -2405,15 +2391,14 @@ namespace {
 struct StaCall { void (*f)(void *); void *arg; HANDLE done; HRESULT hr; };
 void sta_call_run(void *p) { StaCall *c = (StaCall *)p; c->f(c->arg); fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(c->done); }
 void sta_call_fail(void *p) { StaCall *c = (StaCall *)p; c->hr = RPC_E_DISCONNECTED_; fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(c->done); }
-struct MtaCall { void (*f)(void *); void *arg; HANDLE done; };
+struct MtaCall { void (*f)(void *); void *arg; bool finished; };
 DWORD WINAPI mta_call_thread(void *p)
 {
     MtaCall *c = (MtaCall *)p;
-    HANDLE done = c->done;
     tt_com_set_dispatcher_mta(true);
     c->f(c->arg);
+    c->finished = true;
     tt_com_set_dispatcher_mta(false);
-    fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(done);
     return 0;
 }
 }
@@ -2421,19 +2406,18 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
 {
     long here = tt_com_apartment();
     if (apt == 0 && here > 0) {
-        /* COMW-2: STA calling an MTA object in the same process runs on an MTA thread while the STA pumps via CoWaitForMultipleHandles */
+        /* COMW-2: STA calling an MTA object in the same process runs on an MTA thread while the STA pumps via
+         * CoWaitForMultipleHandles directly on the thread handle (survives ExitThread/TerminateThread/uncaught SEH). */
         if (!tt_com_mta_alive()) return RPC_E_DISCONNECTED_;
-        MtaCall c = { f, arg, fn<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, TRUE, FALSE, nullptr) };
-        if (!c.done) return E_OUTOFMEMORY;
+        MtaCall c = { f, arg, false };
         DWORD err = 0;
-        HANDLE t = tt_thread_create_internal(256 << 10, mta_call_thread, &c, 0, nullptr, &err);
-        if (!t) { fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(c.done); return E_OUTOFMEMORY; }
-        tt_handle_close(t);
+        HANDLE t = tt_thread_create_internal(0, mta_call_thread, &c, 0, nullptr, &err);
+        if (!t) return E_OUTOFMEMORY;
         DWORD index;
-        if (fn<HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *)>("ole32", "CoWaitForMultipleHandles")(0, INFINITE, 1, &c.done, &index) < 0)
-            fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(c.done, INFINITE);
-        fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(c.done);
-        return S_OK;
+        if (fn<HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *)>("ole32", "CoWaitForMultipleHandles")(0, INFINITE, 1, &t, &index) < 0)
+            fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(t, INFINITE);
+        tt_handle_close(t);
+        return c.finished ? S_OK : (HRESULT)0x800706BEu /* RPC_S_CALL_FAILED */;
     }
     if (here <= 0 || here == apt) return run_in(apt, f, arg);
     StaCall c = { f, arg, fn<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, TRUE, FALSE, nullptr), S_OK };
