@@ -89,14 +89,13 @@ static LONG nt_name(const WCHAR *file, int cls, HANDLE root, const WCHAR *n)
     return st;
 }
 
-/* what a program does below a handle of `dir`; `other` is the folder that must stay as it is */
-static void below(const WCHAR *dir_, const WCHAR *other_)
+/* what a program does below a handle of `root` happens in `dir`; `other` is the folder that must stay as it is */
+static void below(const WCHAR *root, const WCHAR *dir_, const WCHAR *other_)
 {
-    WCHAR dir[MAX_PATH], other[MAX_PATH]; BYTE basic[40]; HANDLE h;
+    WCHAR dir[MAX_PATH], other[MAX_PATH]; BYTE basic[40]; HANDLE h = folder(root);
     wcscpy(dir, dir_); wcscpy(other, other_);
     put(at(dir, L"x"), "here"); put(at(dir, L"gone"), "gone"); put(at(dir, L"old"), "old");
     put(at(other, L"x"), "there"); put(at(other, L"gone"), "there"); put(at(other, L"renamed"), "there"); put(at(other, L"beside"), "there"); put(at(other, L"linked"), "there");
-    h = folder(dir);
     IS(nt_file(h, L"x", 5, "new"), 0); HAS(at(dir, L"x"), "new"); HAS(at(other, L"x"), "there");
     IS(nt_file(h, L"made", 2, "made"), 0); HAS(at(dir, L"made"), "made"); HAS(at(other, L"made"), "-");
     IS(pAttrs(name(h, L"made"), basic), 0);
@@ -134,14 +133,18 @@ static void names(void)
     /* a name below a handle of sysnative stays there while the thread has redirection off, else it goes to SysWOW64: recorded,
      * q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.* and redirection_on (test_conf_b_1440 roots) */
     if (sizeof(void *) == 4) OK(Wow64DisableWow64FsRedirection(&old));
-    below(sys, wow); clear(sys); clear(wow);
-    if (sizeof(void *) == 4) OK(Wow64RevertWow64FsRedirection(old));
+    below(sys, sys, wow); clear(sys); clear(wow);
+    if (sizeof(void *) == 4) {
+        OK(Wow64RevertWow64FsRedirection(old));
+        OK(CreateDirectoryW(sys, NULL)); OK(CreateDirectoryW(wow, NULL));
+        below(sys, wow, sys); clear(sys); clear(wow);
+    }
     OK(CreateDirectoryW(sys, NULL)); OK(CreateDirectoryW(wow, NULL));
-    below(wow, sys); clear(sys); clear(wow);
+    below(wow, wow, sys); clear(sys); clear(wow);
 
     for (int i = 0; i < 4; i += 2) {
         OK(CreateDirectoryW(at(D, odd[i]), NULL)); OK(CreateDirectoryW(at(D, odd[i + 1]), NULL));
-        below(at(D, odd[i]), at(D, odd[i + 1]));
+        below(at(D, odd[i]), at(D, odd[i]), at(D, odd[i + 1]));
         clear(at(D, odd[i + 1]));   /* without the neighbour */
         wcscpy(path, at(D, odd[i]));
         IS(nt_name(at(path, L"x"), 10, NULL, L"alone"), 0); HAS(at(path, L"alone"), "new");
