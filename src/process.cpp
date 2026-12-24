@@ -1470,10 +1470,18 @@ static void ensure_thread_dtor(void *p)
 }
 static void ensure_thread_key_init(void) { pthread_key_create(&ensure_thread_key, ensure_thread_dtor); }
 
+static inline void reset_win_fpu(void)
+{
+    uint16_t fcw = 0x027Fu;
+    uint32_t mxcsr = 0x1F80u;
+    __asm__ __volatile__("fninit\n\tfldcw %0\n\tldmxcsr %1" : : "m"(fcw), "m"(mxcsr));
+}
+
 tt_thread *tt_ensure_thread(void)
 {
     if (tt_thread_has_teb()) return tt_current();
     tt_thread *t = tt_thread_setup(NULL, NULL);
+    reset_win_fpu();   /* (bug: a driver's thread ran the program's callback with 64-bit precision, x87 word 037Fh) */
     extern tt_object *tt_thread_object_new(tt_thread *t);
     t->handle_obj = tt_thread_object_new(t);
     if (!t->handle_obj) { tt_log("out of memory for a thread's object\n"); abort(); }   /* (no failure path: the host thread is already in PE code) */
@@ -2046,14 +2054,15 @@ static WINAPI LONG tt_TitaniaStackCallTest(DWORD which)
     if (!on) return -1;
     if (which == 0) return sigaction(SIGABRT, nullptr, &a);
     if (which == 1) return signal(SIGABRT, SIG_DFL) == SIG_ERR;
-    if (which == 4) {   /* tests/test_fp_unmasked_1440.c: x87 word << 16 | MXCSR a thread of the runtime starts with */
+    if (which == 4 || which == 5) {   /* tests/test_fp_unmasked_1440.c: x87 word << 16 | MXCSR a thread of the runtime starts with; 5: once it is a program's */
         pthread_t th;
         void *words = nullptr;
-        if (pthread_create(&th, nullptr, [](void *) -> void * {
+        if (pthread_create(&th, nullptr, [](void *attach) -> void * {
+                if (attach) tt_ensure_thread();
                 unsigned mxcsr; unsigned short cw;
                 __asm__ volatile("stmxcsr %0\n\tfnstcw %1" : "=m"(mxcsr), "=m"(cw));
                 return (void *)(uintptr_t)((unsigned)cw << 16 | (mxcsr & 0xffffu));
-            }, nullptr) == 0) pthread_join(th, &words);
+            }, which == 5 ? &th : nullptr) == 0) pthread_join(th, &words);
         return (LONG)(uintptr_t)words;
     }
     return which == 2 ? get_nprocs() : (LONG)sysconf(_SC_NPROCESSORS_ONLN);
@@ -2067,13 +2076,6 @@ struct thread_exit_frame {
     void *volatile off_stack_buf;
 };
 static_assert(offsetof(thread_exit_frame, jb) == 0);
-
-static inline void reset_win_fpu(void)
-{
-    uint16_t fcw = 0x027Fu;
-    uint32_t mxcsr = 0x1F80u;
-    __asm__ __volatile__("fninit\n\tfldcw %0\n\tldmxcsr %1" : : "m"(fcw), "m"(mxcsr));
-}
 
 extern "C" void tt_pe_stack_gone(const void *lo, const void *hi);
 static uint8_t *win_stack_query_limit(uint8_t *lo, uint8_t *sb, uint8_t *fallback)

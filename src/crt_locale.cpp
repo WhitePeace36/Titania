@@ -1026,6 +1026,13 @@ template <class C> size_t c99_span(const C *s, const C *dp, size_t dl, size_t &a
     if ((s[n] | 0x20) == (hex ? 'p' : 'e')) { n++; sign(); digits(false); }
     return n;
 }
+template <class T> [[gnu::noinline, gnu::cold]] T c99_long(const char *text, size_t used, unsigned rounding)
+{
+    std::string cut(text, used);
+    crt_cut_digits(cut.data(), 768);
+    X87ReadRounding mode(rounding);
+    return sizeof(T) == 4 ? strtof(cut.c_str(), nullptr) : strtod(cut.c_str(), nullptr);
+}
 /* the UCRT's: C99 (INF, NAN, hex floats; no 'd' exponent), the host parser, which gets the number alone with '.' for the
  * locale's decimal point (bug: a copy of up to 4096 characters of whatever followed, and no digit beyond them) */
 /* ends: NULL ends a program without a handler (Win11 26100, sweep241 errno.*: strtod, wcstod, atof, _wtof, _atof_l, _wtof_l) */
@@ -1044,8 +1051,9 @@ template <class T, bool keep_errno = false, bool ends = keep_errno, class C> T c
     std::string big;
     size_t at = SIZE_MAX, dl = 0;
     while (dp[dl]) dl++;
-    unsigned rounding = X87ReadRounding::ucrt();
-    if (sizeof(C) == 1 && dl == 1 && dp[0] == '.' && X87ReadRounding::as_it_is(rounding)) text = (const char *)s;
+    const x87_words words;
+    unsigned rounding = words.ucrt();
+    if (sizeof(C) == 1 && dl == 1 && dp[0] == '.' && !words.other(rounding)) text = (const char *)s;
     else {
         size_t n = c99_span(s, dp, dl, at);
         if (n >= sizeof small) { big.resize(n); text = t = big.data(); }
@@ -1055,14 +1063,9 @@ template <class T, bool keep_errno = false, bool ends = keep_errno, class C> T c
     int saved = errno;
     errno = 0;
     T r;
-    { X87ReadRounding mode(rounding); r = sizeof(T) == 4 ? strtof(text, &te) : strtod(text, &te); }
+    { X87ReadRounding mode(rounding, words); r = sizeof(T) == 4 ? strtof(text, &te) : strtod(text, &te); }
     size_t used = (size_t)(te - text);
-    if (__builtin_expect(used > 768, 0)) {
-        std::string cut(text, used);
-        crt_cut_digits(cut.data(), 768);
-        X87ReadRounding mode(rounding);
-        r = sizeof(T) == 4 ? strtof(cut.c_str(), nullptr) : strtod(cut.c_str(), nullptr);
-    }
+    if (__builtin_expect(used > 768, 0)) r = c99_long<T>(text, used, rounding);
     range_errno(r, text, rounding, saved);
     if (keep_errno) errno = saved;
     if (end) *end = (C *)s + (used > at ? used + dl - 1 : used);
@@ -1075,7 +1078,12 @@ template <class T> int ato_status(T v, T min, int err) { tt_fp_mask mask; v = ma
 double crt_strtod(const char *s, char **end, void *loc) { return ms_strto<double>(s, end, loc); }
 
 /* msvcrt.dll's */
-static CDECL double tt_strtod(const char *s, char **e) { return ms_strto<double>(s, e, nullptr); }
+static CDECL double tt_strtod(const char *s, char **e)
+{
+    double r = ms_strto<double>(s, e, nullptr);
+    if (__builtin_expect(!(tt_double_bits(r) >> 53) && !tt_fp_zero(r), 0)) _mm_setcsr(_mm_getcsr() | _MM_EXCEPT_DENORM);   /* a denormal; none of the others does (Win11 26100, sweep392 num.*) */
+    return r;
+}
 static CDECL double tt__strtod_l(const char *s, char **e, void *l) { return ms_strto<double>(s, e, l); }
 static CDECL float tt_strtof(const char *s, char **e) { return ms_strto<float>(s, e, nullptr); }
 static CDECL float tt__strtof_l(const char *s, char **e, void *l) { return ms_strto<float>(s, e, l); }

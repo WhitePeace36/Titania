@@ -46,40 +46,47 @@ private:
 #endif
 };
 
+struct x87_words {
+    unsigned mxcsr = _mm_getcsr();
+    unsigned short cw;
+    [[gnu::always_inline]] x87_words() { __asm__ volatile("fnstcw %0" : "=m"(cw) : : "memory"); }
+    /* ucrtbase.dll's mode for these words: 0 nearest, 1 down, 2 up, 3 cut */
+    unsigned ucrt() const
+    {
+        unsigned sse = (mxcsr & _MM_ROUND_MASK) >> 13;
+#ifdef __i386__
+        if (sse != (cw >> 10 & 3u)) return 3;
+#endif
+        return sse;
+    }
+    /* that mode with all masked needs other words; if not, the call may read the program's memory */
+    bool other(unsigned mode) const { return ((cw ^ (mode << 10 | 0x3f)) & 0xc3f) | (~mxcsr & 0x1f80); }
+};
 /* The host's strtof, strtod and strtold round as the x87 control word says, Windows' readers do not: msvcrt.dll's round to
  * nearest whatever the program has set, as ucrtbase.dll's _atoldbl does; ucrtbase.dll's others follow MXCSR in a 64-bit program and
  * both words in a 32-bit one, which cuts where they disagree (Win11 26100, sweep250; every pair of words: sweep315). Hold one of
  * these around the call. No access to the program's memory meanwhile: a fault there would leave the word changed.
  * The program's unmasked exceptions are masked meanwhile (bug: atof("1e400") ended a Delphi program). */
 struct __attribute__((unused)) X87ReadRounding {
-    tt_fp_mask mask;
-    unsigned short cw;
-    bool changed;
-    static unsigned word() { unsigned short w; __asm__ volatile("fnstcw %0" : "=m"(w) : : "memory"); return w >> 10 & 3u; }
-    /* ucrtbase.dll's mode for the words as they are: 0 nearest, 1 down, 2 up, 3 cut */
-    static unsigned ucrt()
+    const x87_words was;
+    const bool other;
+    static unsigned ucrt() { return x87_words().ucrt(); }
+    [[gnu::always_inline]] X87ReadRounding(unsigned mode, x87_words now = {}) : was(now), other(now.other(mode)) { if (__builtin_expect(other, 0)) enter(mode); }
+    [[gnu::always_inline]] ~X87ReadRounding()
     {
-        unsigned sse = (_mm_getcsr() & _MM_ROUND_MASK) >> 13;
-#ifdef __i386__
-        if (sse != word()) return 3;
-#endif
-        return sse;
+        if (__builtin_expect(other, 0)) leave();
+        else if (_mm_getcsr() != was.mxcsr) _mm_setcsr(was.mxcsr);
     }
-    /* the words need no change for that mode: the call may read the program's memory */
-    [[gnu::always_inline]] static bool as_it_is(unsigned mode)
+    X87ReadRounding(const X87ReadRounding &) = delete;
+private:
+    fenv_t env;
+    [[gnu::noinline, gnu::cold]] void enter(unsigned mode)
     {
-        unsigned short w; __asm__ volatile("fnstcw %0" : "=m"(w) : : "memory");
-        return (w >> 10 & 3u) == mode && !(~(w & _mm_getcsr() >> 7) & 0x3f);
+        feholdexcept(&env);
+        unsigned short w = (unsigned short)((was.cw & ~0xC00) | 0x3f | mode << 10);
+        __asm__ volatile("fldcw %0" : : "m"(w) : "memory");
     }
-    [[gnu::always_inline]] X87ReadRounding(unsigned mode)
-    {
-        cw = __builtin_expect(mask.held, 0) ? mask.cw | 0x3f : mask.cw;
-        changed = (cw >> 10 & 3u) != mode;
-        if (__builtin_expect(!changed, 1)) return;
-        unsigned short as_mode = (unsigned short)((cw & ~0xC00) | mode << 10);
-        __asm__ volatile("fldcw %0" : : "m"(as_mode) : "memory");
-    }
-    ~X87ReadRounding() { if (__builtin_expect(changed, 0)) __asm__ volatile("fldcw %0" : : "m"(cw) : "memory"); }
+    [[gnu::noinline, gnu::cold]] void leave() { fesetenv(&env); }
 };
 
 /* The host said ERANGE for num and gave r: what Windows gives in that rounding mode (Win11 26100, sweep315 read.*). Too large is

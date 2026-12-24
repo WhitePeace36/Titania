@@ -5,10 +5,14 @@
  *   math      a CRT function that raises one: STATUS_FLOAT_* for a vectored and for a frame's handler, the program goes on with its
  *             control words, and a handler that masks the exception gets the function's result (CRTN-6: the process ended)
  *   pending   i386: the program's own x87 exception, which the first x87 instruction in the runtime reports, is the program's (CRTN-6b)
- *   thread    the runtime's own threads do not start with the words of the program's thread that made them (TITANIA_TEST_HOOKS=1)
+ *   thread    the runtime's own threads do not start with the words of the program's thread that made them, and one that becomes a
+ *             program's thread has Windows' words, 027Fh and 1F80h (CNR-1; TITANIA_TEST_HOOKS=1). Says nothing about a runtime from
+ *             before 2026-12-24: that one has no hook 4 or 5 and answers with the number of processors
  *   recalloc  I32-6: size 0 frees, a failure sets ENOMEM and asks the new handler
- * Inferred, not recorded on Windows 11: that math functions raise the CPU's exception (parameters are not looked at), and that
- * reading a number raises none (documented: HUGE_VAL and ERANGE).
+ * Recorded on Windows 11 26100 (sweep392 num.*): atof, strtod, strtof, _atoflt, sscanf raise none, give the masked call's bits and
+ * errno and leave no flag, except msvcrt's strtod: a subnormal result leaves "denormal" (02) in MXCSR, on x86 in the x87 word, too.
+ * Inferred: the same for the other readers and the writers, and that math functions raise the CPU's exception (parameters are not
+ * looked at).
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -60,13 +64,13 @@ static int __cdecl print(int d, char *buf, const char *fmt, ...)
     return r;
 }
 static HRESULT (WINAPI *var_from_str)(const WCHAR *, LCID, ULONG, double *);
-static const char *const texts[] = { "1e400", "-1e400", "1e60", "1e39", "1e-400", "1e-310", "1e-50", "0.1", "16777217.5", "1.7976931348623159e308", "2.4703282292062327e-324" };
+static const char *const texts[] = { "1e400", "-1e400", "1e60", "1e39", "1e-400", "1e-310", "1e-50", "0.1", "16777217.5", "1.7976931348623159e308", "2.4703282292062327e-324", "4.9e-324", "2.5" };
 static const uint64_t values[] = { 0x7FF0000000000001ull, 0x7FF8000000000001ull, 0xFFF8000000000000ull, 0x7FF0000000000000ull, 1, 0x000FFFFFFFFFFFFFull, 0x3FB999999999999Aull, 0x7FEFFFFFFFFFFFFFull, 0 };
 static const char *const formats[] = { "%f", "%.3e", "%g", "%a", "%.0f", "%.20g" };
 enum { READERS = 9, WRITERS = 6 };
 static int one_case(int d, int how, int i)
 {
-    const char *s = texts[i % 11];
+    const char *s = texts[i % 13];
     WCHAR w[40]; int n = 0;
     double v = 0; float f = 0;
     void *fn;
@@ -110,7 +114,7 @@ static void test_read(void)
 #endif
     static const unsigned mxcsrs[] = { 0x0024, 0x1f80, 0x6004 };
     static const double least = 4.9406564584124654e-324;
-    for (int k = 0; k < 3; k++) for (int d = 0; d < 2; d++) for (int how = 0; how < READERS + WRITERS + 3; how++) for (int i = 0; i < 11; i++) {
+    for (int k = 0; k < 3; k++) for (int d = 0; d < 2; d++) for (int how = 0; how < READERS + WRITERS + 3; how++) for (int i = 0; i < 13; i++) {
         struct result want;
         double t;
         unsigned rounding = mxcsrs[k] & 0x6000;
@@ -134,6 +138,12 @@ static void test_read(void)
         if (!done) continue;
         if (how != 8) out.err = *errno_of[d]();
         CHECK(!memcmp(&out, &want, sizeof out), "%s case %d %d, words %d: %I64x \"%s\" %d, masked %I64x \"%s\" %d", dll_name[d], how, i, k, out.v, out.text, out.err, want.v, want.text, want.err);
+        if (d == 1 && how == 1 && out.v << 1 && !(out.v << 1 >> 53)) {   /* CNR-7 */
+            before.mxcsr |= 2;
+#ifndef _WIN64
+            CHECK(after.sw & 2, "msvcrt strtod case %d, words %d: x87 status %x", i, k, after.sw);
+#endif
+        }
         CHECK(before.mxcsr == after.mxcsr && before.cw == after.cw && (k == 1 || before.sw == after.sw), "%s case %d %d, words %d: MXCSR %x -> %x, x87 %x -> %x, status %x -> %x", dll_name[d], how, i, k,
               before.mxcsr, after.mxcsr, before.cw, after.cw, before.sw, after.sw);
     }
@@ -286,10 +296,11 @@ static void test_thread(void)
     CHECK(hook, "no hook");
     if (!hook) return;
     load(0x6000, 0x0c40);
-    LONG got = hook(4);
+    LONG got = hook(4), attached = hook(5);
     struct words after = words();
     load(0x1f80, 0x27f);
     CHECK(got == 0x037f1f80, "a thread of the runtime starts with %lx (x87 word, MXCSR)", got);
+    CHECK(attached == 0x027f1f80, "a thread of the runtime that became a program's has %lx", attached);
     CHECK(after.mxcsr == 0x6000 && after.cw == 0x0c40, "the program's words: MXCSR %x, x87 %x", after.mxcsr, after.cw);
 }
 static int asked;
