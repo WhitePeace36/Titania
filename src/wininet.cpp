@@ -539,14 +539,17 @@ void created(inet *h)
 inet *session_of(inet *h) { while (h && h->kind != K_SESSION) h = h->parent; return h; }
 
 struct PerConnFileTime_ { DWORD dwLowDateTime, dwHighDateTime; };
-/* the per-connection options of the process (a NULL handle) */
-struct GlobalPerConn_ {
-    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    bool set = false;   /* the program chose flags: they come before the host's proxy settings */
+struct PerConn_ {
     DWORD flags = 1 /* PROXY_TYPE_DIRECT */;
     DWORD autodiscovery_flags = 0, reload_mins = 0;
     std::string proxy, bypass, autoconfig_url, secondary_url, last_detect_url;
     PerConnFileTime_ last_detect_time = { 0, 0 };
+};
+/* the per-connection options of the process (a NULL handle) */
+struct GlobalPerConn_ : PerConn_ {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    bool set = false;   /* the program chose flags: they come before the host's proxy settings */
+    std::map<std::string, PerConn_> *named = nullptr;   /* those of a dial-up or VPN connection, by its name: only given back */
 };
 static GlobalPerConn_ g_per_conn;
 
@@ -2121,6 +2124,15 @@ static bool valid_per_conn_option(DWORD opt)
     return opt >= 1 && opt <= 10;
 }
 
+/* the connection that a list is for; "": the network without a name */
+template <class C> static std::string per_conn_name(const PerConnOptionList_ &list)
+{
+    std::string n;
+    if constexpr (sizeof(C) == 1) (void)safe_a8((const char *)list.pszConnection, n);
+    else (void)safe_u8((const WCHAR *)list.pszConnection, n);
+    return n;
+}
+
 template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *len)
 {
     if (!buf) {
@@ -2164,7 +2176,14 @@ template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *
     DWORD flags = 1, autodisc = 0, reload = 0;
     std::string proxy, bypass, auto_url, sec_url, detect_url;
     PerConnFileTime_ detect_ft = { 0, 0 };
-    if (s) {
+    std::string name = per_conn_name<C>(list);
+    PerConn_ g;
+    pthread_mutex_lock(&g_per_conn.mu);
+    bool named = !name.empty() && g_per_conn.named && g_per_conn.named->count(name);
+    if (named) g = (*g_per_conn.named)[name];
+    else if (!s) g = g_per_conn;
+    pthread_mutex_unlock(&g_per_conn.mu);
+    if (s && !named) {
         pthread_mutex_lock(&s->mu);
         flags = s->per_conn_flags; autodisc = s->autodiscovery_flags; reload = s->autoconfig_reload_mins;
         proxy = s->proxy; bypass = s->bypass; auto_url = s->autoconfig_url;
@@ -2172,12 +2191,10 @@ template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *
         detect_ft = { s->autoconfig_last_detect_time.lo, s->autoconfig_last_detect_time.hi };
         pthread_mutex_unlock(&s->mu);
     } else {
-        pthread_mutex_lock(&g_per_conn.mu);
-        flags = g_per_conn.flags; autodisc = g_per_conn.autodiscovery_flags; reload = g_per_conn.reload_mins;
-        proxy = g_per_conn.proxy; bypass = g_per_conn.bypass; auto_url = g_per_conn.autoconfig_url;
-        sec_url = g_per_conn.secondary_url; detect_url = g_per_conn.last_detect_url;
-        detect_ft = g_per_conn.last_detect_time;
-        pthread_mutex_unlock(&g_per_conn.mu);
+        flags = g.flags; autodisc = g.autodiscovery_flags; reload = g.reload_mins;
+        proxy = g.proxy; bypass = g.bypass; auto_url = g.autoconfig_url;
+        sec_url = g.secondary_url; detect_url = g.last_detect_url;
+        detect_ft = g.last_detect_time;
     }
     std::vector<void *> allocs;
     auto put_str = [&](PerConnOption_ &o, const std::string &src) -> bool {
@@ -2272,8 +2289,18 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
             }
         }
     }
+    std::string name = per_conn_name<C>(list);
+    if (name.empty() && s && s->kind != K_SESSION) {   /* documented for a handle of InternetOpen */
+        TT_TRACE("InternetSetOption(%p, PER_CONNECTION_OPTION): not a session, no effect\n", s->self);
+        list.dwOptionError = 0;
+        memcpy(buf, &list, sizeof list);
+        return TRUE;
+    }
+    if (!name.empty()) s = nullptr;
     pthread_mutex_t *mu = s ? &s->mu : &g_per_conn.mu;
     pthread_mutex_lock(mu);
+    if (!name.empty() && !g_per_conn.named) g_per_conn.named = new std::map<std::string, PerConn_>;
+    PerConn_ &g = name.empty() ? g_per_conn : (*g_per_conn.named)[name];
     bool has_flags = false;
     DWORD req_flags = 0;
     for (DWORD i = 0; i < list.dwOptionCount; i++) {
@@ -2284,34 +2311,34 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
                 has_flags = true;
                 req_flags = o.Value.dwValue;
             } else {
-                g_per_conn.flags = o.Value.dwValue;
-                __atomic_store_n(&g_per_conn.set, true, __ATOMIC_RELEASE);
+                g.flags = o.Value.dwValue;
+                if (name.empty()) __atomic_store_n(&g_per_conn.set, true, __ATOMIC_RELEASE);
             }
             break;
         case 2:
-            if (s) s->proxy = std::move(parsed[i].str); else g_per_conn.proxy = std::move(parsed[i].str);
+            if (s) s->proxy = std::move(parsed[i].str); else g.proxy = std::move(parsed[i].str);
             break;
         case 3:
-            if (s) s->bypass = std::move(parsed[i].str); else g_per_conn.bypass = std::move(parsed[i].str);
+            if (s) s->bypass = std::move(parsed[i].str); else g.bypass = std::move(parsed[i].str);
             break;
         case 4:
-            if (s) s->autoconfig_url = std::move(parsed[i].str); else g_per_conn.autoconfig_url = std::move(parsed[i].str);
+            if (s) s->autoconfig_url = std::move(parsed[i].str); else g.autoconfig_url = std::move(parsed[i].str);
             break;
         case 5:
-            if (s) s->autodiscovery_flags = o.Value.dwValue; else g_per_conn.autodiscovery_flags = o.Value.dwValue;
+            if (s) s->autodiscovery_flags = o.Value.dwValue; else g.autodiscovery_flags = o.Value.dwValue;
             break;
         case 6:
-            if (s) s->autoconfig_secondary_url = std::move(parsed[i].str); else g_per_conn.secondary_url = std::move(parsed[i].str);
+            if (s) s->autoconfig_secondary_url = std::move(parsed[i].str); else g.secondary_url = std::move(parsed[i].str);
             break;
         case 7:
-            if (s) s->autoconfig_reload_mins = o.Value.dwValue; else g_per_conn.reload_mins = o.Value.dwValue;
+            if (s) s->autoconfig_reload_mins = o.Value.dwValue; else g.reload_mins = o.Value.dwValue;
             break;
         case 8:
             if (s) s->autoconfig_last_detect_time = { o.Value.ftValue.dwLowDateTime, o.Value.ftValue.dwHighDateTime };
-            else g_per_conn.last_detect_time = o.Value.ftValue;
+            else g.last_detect_time = o.Value.ftValue;
             break;
         case 9:
-            if (s) s->autoconfig_last_detect_url = std::move(parsed[i].str); else g_per_conn.last_detect_url = std::move(parsed[i].str);
+            if (s) s->autoconfig_last_detect_url = std::move(parsed[i].str); else g.last_detect_url = std::move(parsed[i].str);
             break;
         default:
             break;
@@ -2714,7 +2741,7 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
     if (hh && !h) return FALSE;
     if (opt >= 256) { tt_set_last_error(ERROR_INTERNET_INVALID_OPTION); return FALSE; }
     if (opt == 75 /* INTERNET_OPTION_PER_CONNECTION_OPTION */)
-        return set_per_conn_option<C>(h ? session_of(h.get()) : nullptr, buf, len);
+        return set_per_conn_option<C>(h.get(), buf, len);
     if (opt == 48 /* POLICY */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto dword_arg = [&](DWORD &v) -> bool {
         if (!buf || len != sizeof(DWORD)) { tt_set_last_error(ERROR_INTERNET_BAD_OPTION_LENGTH); return false; }
@@ -2751,7 +2778,7 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
         return TRUE;
     }
     if (opt == 38 /* PROXY */) {
-        if (!set_proxy_info<C>(h ? session_of(h.get()) : nullptr, buf, len)) TT_TRACE("InternetSetOption(%p, PROXY): not usable, no effect\n", hh);
+        if ((h && h->kind != K_SESSION) || !set_proxy_info<C>(h.get(), buf, len)) TT_TRACE("InternetSetOption(%p, PROXY): not a session or not usable, no effect\n", hh);
         tt_set_last_error(0);
         return TRUE;
     }
