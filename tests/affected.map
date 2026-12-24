@@ -10584,3 +10584,7 @@ src/file_path.cpp              ^test_lists_1440\b
 tests/test_lists_1440.c        ^test_lists_1440\b
 tests/lists.sh                 ^test_lists_1440\b
 tests/list_faults.c            ^test_lists_1440\b
+src/kernel32_vm.cpp            ^test_page_race_1440\b
+src/seh.cpp                    ^test_page_race_1440\b
+src/seh32.cpp                  ^test_page_race_1440\b
+tests/test_page_race_1440.c    ^test_page_race_1440\b

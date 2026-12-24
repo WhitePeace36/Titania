@@ -1897,18 +1897,34 @@ bool tt_vm_cow_materialize(void *addr, size_t len)
 }
 /* (mem_lock or vm_read) the access is allowed by now: another thread took the guard off (its fault, VirtualProtect)
  * between this fault and now */
-static bool fault_now_ok(void *addr, int write)
+static bool fault_now_ok(void *addr, int access)
 {
     region_node *n = region_find(addr);
     DWORD st = n ? rget(n->r.state) : 0, pr = n ? rget(n->r.prot) : 0;
     DWORD acc = n && st == MEM_COMMIT && !(pr & 0x100) ? pr & 0xFF : 0x01;
-    bool ok = acc != 0x01 && (!write || acc == 0x04 || acc == 0x40);
+    bool ok = acc != 0x01 && (access != 1 || acc == 0x04 || acc == 0x40) && (access != 8 || (acc & 0xF0));
     if (!n) for (uintptr_t p : hguard_lifted) if (p && p == ((uintptr_t)addr & ~(uintptr_t)0xFFF)) ok = true;
     return ok;
 }
-static bool rview_fault(void *addr, int write);
-extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write, uintptr_t sp)
+/* The table allows the access: it is retried, but not forever, should the pages not be what the table says: three times in a
+ * row while nobody changed the table. seq: vm_seq when the fault came. Bug: three times for as long as the thread touched no
+ * other such page: with a page that is closed and opened again and again (or guarded, or copied on write), whoever came second
+ * for the fourth time got an access violation for memory it may use (VMEM-1). */
+static __attribute__((noinline, cold)) bool fault_retry(void *addr, int access, unsigned seq)
 {
+    static __thread void *last; static __thread int last_access, n; static __thread unsigned left;
+    if (last != addr || last_access != access || left != seq) n = 0;
+    last = addr; last_access = access;
+    left = __atomic_load_n(&vm_seq, __ATOMIC_RELAXED);   /* (after this fault's own use of mem_lock) */
+    return ++n <= 3;
+}
+static bool rview_fault(void *addr, int access);
+/* access: 0 read, 1 write, 8 execute, as in the exception's record */
+extern "C" int tt_vm_fault(void *addr, tt_thread *t, int access, uintptr_t sp)
+{
+    const unsigned seq = __atomic_load_n(&vm_seq, __ATOMIC_RELAXED);
+    const bool write = access == 1;
+    bool now_ok = false;
     if (__builtin_expect(__atomic_load_n(&vm_ws_evicted, __ATOMIC_ACQUIRE) != 0, 0) &&
         __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) != pthread_self()) {
         uintptr_t pg = (uintptr_t)addr & ~(uintptr_t)0xFFF;
@@ -1929,7 +1945,7 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write, uintptr_t sp)
                         ok = cow_fault_locked(addr);
                         region_in_fault = false;
                     } else {
-                        ok = fault_now_ok(addr, write);
+                        ok = fault_now_ok(addr, access);
                     }
                 }
                 mem_lock_leave();
@@ -1941,7 +1957,7 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write, uintptr_t sp)
     }
     bool guards = __atomic_load_n(&vm_guards, __ATOMIC_RELAXED), cow_on = write && __atomic_load_n(&vm_cow_armed, __ATOMIC_RELAXED);
     if ((guards || cow_on) && __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) != pthread_self()) {
-        bool g = false, cow = false, now_ok = false;
+        bool g = false, cow = false;
         int grown = 0;
         /* mem_lock only for a page that changes (a guard to lift, a copy-on-write page): any other fault, the
          * program's access violation, is answered without it */
@@ -1951,7 +1967,7 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write, uintptr_t sp)
                 region r = rload(n->r);
                 if ((guards && r.state == MEM_COMMIT && (r.prot & 0x100)) || (cow_on && cow_candidate(r))) return false;
             } else if (guards && hguard_find((uintptr_t)addr) >= 0) return false;
-            now_ok = fault_now_ok(addr, write);
+            now_ok = fault_now_ok(addr, access);
             return true;
         });
         if (!quick) {
@@ -1962,26 +1978,18 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write, uintptr_t sp)
             cow = !g && cow_on ? cow_fault_locked(addr) : false;
             if (cow) cow_ahead_locked((uint8_t *)((uintptr_t)addr & ~(uintptr_t)0xFFF));
             region_in_fault = false;
-            now_ok = !g && !cow && fault_now_ok(addr, write);
+            now_ok = !g && !cow && fault_now_ok(addr, access);
             mem_lock_leave();
         }
         if (cow || grown == 1) return 3;
         if (g) return grown == 2 ? 4 : 1;
-        if (now_ok) {   /* the access is retried; not forever, should the pages not be what the table says */
-            static __thread uintptr_t last; static __thread int n;
-            if (last != ((uintptr_t)addr | (uintptr_t)write)) { last = (uintptr_t)addr | (uintptr_t)write; n = 0; }
-            if (++n <= 3) return 3;
-        }
+        if (now_ok && fault_retry(addr, access, seq)) return 3;
     }
     if (tt_stack_guard_on_stack(t, addr, sp) && (write || sp < (uintptr_t)t->stack_guard_end + 0x10000u)) {
         /* shortcut: statically-linked 32-bit MSVC _chkstk read probes > 64 KiB fall back to AV */
         return 2;
     }
-    if (rview_fault(addr, write)) {   /* committed through another view of the section; retried, not forever */
-        static __thread uintptr_t last; static __thread int n;
-        if (last != ((uintptr_t)addr | (uintptr_t)write)) { last = (uintptr_t)addr | (uintptr_t)write; n = 0; }
-        if (++n <= 3) return 3;
-    }
+    if (!now_ok && rview_fault(addr, access) && fault_retry(addr, access, seq)) return 3;   /* committed through another view of the section */
     return 0;
 }
 
@@ -2624,7 +2632,7 @@ void tt_memory_section_shared(void *sec)
  * (another view committed it since) with a protection that allows it. Not for any committed page: a write to a
  * read-only or no-access one is the program's access violation at once (as the guard path's check). The pick-up
  * splits at most one region into three: region_insert keeps that slack, so the handler never reallocates. */
-static bool rview_fault(void *addr, int write)
+static bool rview_fault(void *addr, int access)
 {
     if (!__atomic_load_n(&nrviews, __ATOMIC_ACQUIRE) || __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return false;
     uint8_t *pg = (uint8_t *)((uintptr_t)addr & ~(uintptr_t)0xFFF);
@@ -2634,7 +2642,7 @@ static bool rview_fault(void *addr, int write)
             region_node *n = region_find(pg);
             DWORD st = n ? rget(n->r.state) : 0, pr = n ? rget(n->r.prot) : 0;
             DWORD acc = n && st == MEM_COMMIT && !(pr & 0x100) ? pr & 0xFF : 0x01;
-            no = !n || (st != MEM_RESERVE && (acc == 0x01 || (write && acc != 0x04 && acc != 0x08 && acc != 0x40 && acc != 0x80)));
+            no = !n || (st != MEM_RESERVE && (acc == 0x01 || (access == 1 && !(acc & 0xCC)) || (access == 8 && !(acc & 0xF0))));
             return true; }) && no) return false;
     mem_lock_enter();
     int k = rview_find(pg);
@@ -2646,7 +2654,7 @@ static bool rview_fault(void *addr, int write)
         region_in_fault = false;
     }
     DWORD acc = n && n->r.state == MEM_COMMIT && !(n->r.prot & 0x100) ? n->r.prot & 0xFF : 0x01;
-    bool ok = acc != 0x01 && (!write || acc == 0x04 || acc == 0x08 || acc == 0x40 || acc == 0x80);
+    bool ok = acc != 0x01 && (access != 1 || (acc & 0xCC)) && (access != 8 || (acc & 0xF0));
     mem_lock_leave();
     return ok;
 }
