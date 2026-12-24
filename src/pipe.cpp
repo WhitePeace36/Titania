@@ -33,6 +33,7 @@
 #include "util/rwlock.h"
 #include "util/sleep_flag.h"
 #include "nt_io.h"
+#include "async_behind.h"
 #include "proclist.h"
 #include <errno.h>
 #include <new>
@@ -3025,6 +3026,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
 /* a write that nobody waits in and that has to pend here: a sidecar, or a long message that does not fit. As xpw_try_start_write */
 static int xpw_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD n, OVERLAPPED_ *ov, pipe_apc_fn apc)
 {
+    if (tt_async_behind(o, true)) return 0;   /* tt_async_io lists it behind the older write; what starts here would overtake that */
     const int r = apc ? 0 : xpw_try_start_write(o, p, buf, n, ov);
     if (r || !p->message || n <= PIPE_MSG_CHUNK || !ov || !o->u.file.overlapped || p->nowait || !slot_of(p) || long_fits(p, n)) return r;
     return xpw_defer_write_impl(o, p, buf, n, ov, nullptr, apc);
@@ -4747,7 +4749,7 @@ BOOL tt_pipe_io_ex(HANDLE h, tt_object *o, void *buf, DWORD n, void *ovp, void (
     if (o->u.file.overlapped && !p->nowait) {
         bool leftover = false;
         if (!write) { tt::ScopedLock l(p->rl); leftover = p->left_size() != 0 && (n == 0 || n <= p->left_size()); }
-        if (!leftover) {
+        if (!leftover || tt_async_behind(o, false)) {   /* (the rest of a message is for the oldest read) */
             int u = tt_async_io(h, o, ov, buf, n, write, nullptr, cb);
             if (u == 0) return FALSE;
             tt_set_last_error(saved_last);
@@ -4785,7 +4787,7 @@ static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD
     if (ov && o->u.file.overlapped && !p->nowait) {
         bool leftover = false;
         if (!write) { tt::ScopedLock l(p->rl); leftover = p->left_size() != 0 && (n == 0 || n <= p->left_size()); }
-        if (!leftover) {
+        if (!leftover || tt_async_behind(o, false)) {   /* (the rest of a message is for the oldest read) */
             if (!write && buf && n) tt_vm_cow_materialize(buf, n);
             bool track_rioc = (p->remote_iocp_fd >= 0 && !((uintptr_t)ov->hEvent & 1u));
             if (track_rioc) pipe_rioc_send(p->remote_iocp_fd, 1u, (uint64_t)(uintptr_t)ov, 0, 0);

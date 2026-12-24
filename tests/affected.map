@@ -10888,6 +10888,7 @@ src/misc.cpp                   ^unixcall\b
 tests/test_thread_end_1440.c   ^test_thread_end_1440\b
 # test_uring_1440: pending pipe reads shared by a thread that ends, order of pending reads, rights and errors of file reads, wake-ups of folder watches
 src/uring.cpp                  ^test_uring_1440\b
+src/async_behind.h             ^test_uring_1440\b
 src/iocp.cpp                   ^test_uring_1440\b
 src/pipe.cpp                   ^test_uring_1440\b
 src/file.cpp                   ^test_uring_1440\b
