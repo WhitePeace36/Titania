@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include "linux_id.h"
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: ", __LINE__); printf("%s ", #c); printf("" __VA_ARGS__); printf("\n"); } } while (0)
@@ -41,7 +42,7 @@ int main(int argc, char **argv)
         CHECK(a == INVALID_FILE_ATTRIBUTES && (GetLastError() == ERROR_PATH_NOT_FOUND || GetLastError() == ERROR_FILE_NOT_FOUND),
               "steam.exe is there (%lx, %lu)", a, GetLastError());
     } else if (!strcmp(argv[1], "set") && argc > 2) {
-        DWORD want = (DWORD)strtoul(argv[2], NULL, 10);
+        DWORD want = windows_id(strtoul(argv[2], NULL, 10));
         LONG r = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", 0, KEY_READ, &k);
         CHECK(!r, "no ActiveProcess key (%ld)", r);
         if (!r) {
@@ -121,7 +122,7 @@ int main(int argc, char **argv)
         RegCloseKey(k);
         CHECK(!RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", 0, KEY_READ, &k));
         DWORD pid = 0, t, n = 4;
-        CHECK(!RegQueryValueExW(k, L"pid", NULL, &t, (BYTE *)&pid, &n) && pid == (DWORD)strtoul(argv[2], NULL, 10), "pid %lu", pid);
+        CHECK(!RegQueryValueExW(k, L"pid", NULL, &t, (BYTE *)&pid, &n) && pid == windows_id(strtoul(argv[2], NULL, 10)), "pid %lu", pid);
         CHECK(get_sz(k, L"SteamClientDll64", v, sizeof v) && !wcscmp(v, L"C:\\Program Files (x86)\\Steam\\steamclient64.dll"));
         RegCloseKey(k);
         CHECK(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Valve\\Steam", 0, KEY_READ | KEY_WOW64_32KEY, &k));
@@ -281,7 +282,7 @@ int main(int argc, char **argv)
         return fails != 0;
     } else if (!strcmp(argv[1], "check-pid") && argc > 2) {
         /* Wave 643: verify HKCU\Software\Valve\Steam\ActiveProcess\pid equals expected value. */
-        DWORD want = (DWORD)strtoul(argv[2], NULL, 10);
+        DWORD want = windows_id(strtoul(argv[2], NULL, 10));
         LONG r = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", 0, KEY_READ, &k);
         CHECK(!r, "ActiveProcess missing (%ld)", r);
         if (!r) {
@@ -293,8 +294,8 @@ int main(int argc, char **argv)
     } else if (!strcmp(argv[1], "xproc-open") && argc > 3) {
         /* Wave 643: non-Steam-env process in a prefix where ActiveProcess\pid was published can
          * OpenProcess(ActiveProcess\pid) via lazy tt_steam_presented_pid, while arbitrary host PIDs fail. */
-        DWORD steam_pid = (DWORD)strtoul(argv[2], NULL, 10);
-        DWORD bogus_pid = (DWORD)strtoul(argv[3], NULL, 10);
+        DWORD steam_pid = windows_id(strtoul(argv[2], NULL, 10));
+        DWORD bogus_pid = windows_id(strtoul(argv[3], NULL, 10));
         LONG r = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", 0, KEY_READ, &k);
         CHECK(!r, "ActiveProcess missing (%ld)", r);
         if (!r) {
@@ -313,8 +314,8 @@ int main(int argc, char **argv)
         HANDLE hb = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, bogus_pid);
         CHECK(hb == NULL, "xproc OpenProcess(bogus_pid=%lu) unexpectedly succeeded", (unsigned long)bogus_pid);
         if (hb) CloseHandle(hb);
-        HANDLE h1 = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 1);
-        CHECK(h1 == NULL, "xproc OpenProcess(pid=1) unexpectedly succeeded");
+        HANDLE h1 = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, windows_id(1));
+        CHECK(h1 == NULL, "xproc OpenProcess(Linux' pid 1) unexpectedly succeeded");
         if (h1) CloseHandle(h1);
     } else return 2;
     if (!fails) printf("STEAMBRIDGE OK\n");

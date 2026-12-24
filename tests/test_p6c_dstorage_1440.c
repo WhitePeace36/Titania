@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <initguid.h>
 #include "thread_wakes.h"
+#include "linux_id.h"
 
 /* ---- DirectStorage 1.2+ ABI definitions ---- */
 
@@ -478,7 +479,7 @@ static int test_ended(void)
         HANDLE t = CreateThread(NULL, 0, held_thread, NULL, 0, NULL);
         while (!held_tid) SwitchToThread();
         char p[MAX_PATH], l[256], state = 0;
-        snprintf(p, sizeof p, "Z:\\proc\\self\\task\\%lu\\status", held_tid);
+        snprintf(p, sizeof p, "Z:\\proc\\self\\task\\%lu\\status", linux_id(held_tid));
         while (state != 'S' && !held_back) {   /* until it sleeps in the call */
             SwitchToThread();
             FILE *f = fopen(p, "r");

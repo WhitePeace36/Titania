@@ -24,6 +24,7 @@
 #include "oleauto.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/win_id.h"
 
 #include <pthread.h>
 
@@ -3603,7 +3604,7 @@ ULONG WINAPI ThreadMgrImpl::Release()
 
 static DWORD current_tid(void)
 {
-    return tt_thread_has_teb() ? tt_current()->tid : 1;
+    return tt_thread_has_teb() ? tt_win_id(tt_current()->tid) : 1;
 }
 
 static HRESULT get_or_create_thread_mgr(bool create, const GUID &iid, void **out)

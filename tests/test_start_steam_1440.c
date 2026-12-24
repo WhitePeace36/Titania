@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "linux_id.h"
 
 #ifdef SCAN_DLL   /* imports a function of each of 24 DLLs that do not exist */
 #define EACH(X) X(10) X(11) X(12) X(13) X(14) X(15) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(24) X(25) X(26) X(27) X(28) X(29) X(30) X(31) X(32) X(33)
@@ -33,19 +34,19 @@ static long number_in(const char *file, const char *key)   /* -1: not there */
 static long reads(void)
 {
     char p[64];
-    snprintf(p, sizeof p, "Z:\\proc\\%lu\\io", GetCurrentProcessId());
+    snprintf(p, sizeof p, "Z:\\proc\\%lu\\io", linux_id(GetCurrentProcessId()));
     return number_in(p, "syscr:");
 }
 static long sleeps_of_thread(DWORD pid, DWORD tid)
 {
     char p[96];
-    snprintf(p, sizeof p, "Z:\\proc\\%lu\\task\\%lu\\status", pid, tid);
+    snprintf(p, sizeof p, "Z:\\proc\\%lu\\task\\%lu\\status", linux_id(pid), tid);
     return number_in(p, "voluntary_ctxt_switches:");
 }
 static int clock_thread(DWORD pid, DWORD tid)   /* it sets the clock of the shared page, up to every ms */
 {
     char p[96], line[64] = "";
-    snprintf(p, sizeof p, "Z:\\proc\\%lu\\task\\%lu\\status", pid, tid);
+    snprintf(p, sizeof p, "Z:\\proc\\%lu\\task\\%lu\\status", linux_id(pid), tid);
     FILE *f = fopen(p, "r");
     if (f) { if (!fgets(line, sizeof line, f)) line[0] = 0; fclose(f); }
     return !strncmp(line, "Name:\ttt-kuser", 14);
@@ -99,8 +100,8 @@ static void scan(void)
 static DWORD parent_of(DWORD pid)
 {
     char p[64];
-    snprintf(p, sizeof p, "Z:\\proc\\%lu\\status", pid);
-    return (DWORD)number_in(p, "PPid:");
+    snprintf(p, sizeof p, "Z:\\proc\\%lu\\status", linux_id(pid));
+    return windows_id(number_in(p, "PPid:"));
 }
 static int start(const char *args, PROCESS_INFORMATION *pi)
 {
@@ -121,7 +122,7 @@ static void game(DWORD boot)
     int n = 0;
     char dir[64];
     WIN32_FIND_DATAA fd;
-    snprintf(dir, sizeof dir, "Z:\\proc\\%lu\\task\\*", launcher);
+    snprintf(dir, sizeof dir, "Z:\\proc\\%lu\\task\\*", linux_id(launcher));
     HANDLE h = FindFirstFileA(dir, &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do if (n < 64 && (tid[n] = (DWORD)atoi(fd.cFileName))) { before[n] = sleeps_of_thread(launcher, tid[n]); n++; } while (FindNextFileA(h, &fd));

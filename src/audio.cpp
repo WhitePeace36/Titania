@@ -44,6 +44,7 @@
 #include "util/com_box.h"
 #include "util/guid.h"
 #include "util/random.h"
+#include "util/win_id.h"
 #include <initializer_list>
 #include <errno.h>
 #include <limits.h>
@@ -3236,7 +3237,7 @@ public:
     }
     HRESULT WINAPI GetSessionIdentifier(LPWSTR *id) override { return identifier(id, false); }
     HRESULT WINAPI GetSessionInstanceIdentifier(LPWSTR *id) override { return identifier(id, true); }
-    HRESULT WINAPI GetProcessId(DWORD *pid) override { if (!pid) return E_POINTER; *pid = (DWORD)getpid(); return S_OK; }
+    HRESULT WINAPI GetProcessId(DWORD *pid) override { if (!pid) return E_POINTER; *pid = tt_win_id(getpid()); return S_OK; }
     HRESULT WINAPI IsSystemSoundsSession() override { return S_FALSE; }
     HRESULT WINAPI SetDuckingPreference(BOOL) override { return S_OK; }
 private:
@@ -3260,7 +3261,7 @@ private:
             }
         }
         if (!exe && tt_main_module && tt_main_module->win_path) exe = tt_w2u(tt_main_module->win_path, -1);
-        if (instance) snprintf(b, sizeof b, "%s|%s%%b%s|1%%b%u", s_->dev->id.c_str(), exe ? exe : app_name(), g, (unsigned)getpid());
+        if (instance) snprintf(b, sizeof b, "%s|%s%%b%s|1%%b%u", s_->dev->id.c_str(), exe ? exe : app_name(), g, tt_win_id(getpid()));
         else snprintf(b, sizeof b, "%s|%s%%b%s", s_->dev->id.c_str(), exe ? exe : app_name(), g);
         free(exe);
         *out = co_u8dup(b);

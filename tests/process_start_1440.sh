@@ -27,19 +27,19 @@ syspid)
     # a namespace of process ids: sh is 1, two programs are 2 and 3, Titania is 4
     unshare -Urpf --mount-proc true 2>/dev/null || { echo "SKIP: no namespace of process ids"; exit 0; }
     unshare -Urpf --mount-proc sh -c 'true & wait; true & wait; "$0" "$1" syspid; r=$?; [ $! = 3 ] || { echo "FAIL: not the process 4"; exit 1; }; exit $r' "$R" $exe || exit 1
-    # the exit code and a signal go through the process that stands for the program (a command behind it: else sh gives it its own id, 1)
+    # the exit code and a signal are the program's own (a command behind it: else sh gives it its own id, 1)
     unshare -Urpf --mount-proc sh -c 'true & wait; true & wait; "$0" "$1" child; r=$?; [ $! = 3 ] || exit 1; exit $r' "$R" $exe; r=$?
     [ $r = 42 ] || { echo "FAIL: exit code $r, not 42"; exit 1; }
     timeout -s KILL 8 unshare -Urpf --kill-child --mount-proc sh -c 'true & wait; true & wait; "$0" "$1" sleep "$2" & [ $! = 4 ] || exit 1
-        until [ -s "$3" ]; do sleep 0.05; done; p=$(cat "$3"); [ "$p" != 4 ] && kill -0 "$p" || { echo "FAIL: the program is $p"; exit 1; }
+        until [ -s "$3" ]; do sleep 0.05; done; p=$(cat "$3"); [ "$p" = 4 ] && kill -0 "$p" || { echo "FAIL: the program is $p"; exit 1; }
         kill -TERM 4; wait 4; r=$?; ! kill -0 "$p" 2>/dev/null || { echo "FAIL: the program runs on"; exit 1; }; exit $r' \
         "$R" $exe "Z:$(echo "$T/up" | tr / '\\')" "$T/up"; r=$?
     [ $r = 143 ] || { echo "FAIL: SIGTERM to process 4: $r, not 143"; exit 1; }
-    # who starts it ignores SIGCHLD, and the program ends while the stand-in is held in its fork (bug: it waited for ever)
+    # who starts it ignores SIGCHLD: it ends, and no other process stands in for it (bug: it waited for ever for one that did)
     command -v strace >/dev/null || { echo "SKIP: no strace"; exit 0; }
-    timeout -s KILL 5 unshare -Urpf --kill-child --mount-proc strace -f -qq -e trace=clone,clone3,fork -e signal=none -e inject=clone,clone3,fork:delay_exit=500000:when=1 -o "$T/forks" \
+    timeout -s KILL 5 unshare -Urpf --kill-child --mount-proc strace -f -qq -e trace=clone,clone3,fork -e signal=none -o "$T/forks" \
         sh -c 'echo 3 >/proc/sys/kernel/ns_last_pid; env --ignore-signal=CHLD "$0" --version >/dev/null & [ $! = 4 ] || exit 1; wait 4' "$R"; r=$?
-    grep -q '^4 .*DELAYED' "$T/forks" || { echo "FAIL: process 4 was not held: $r"; exit 1; }
+    grep -q '^[0-9]* .*fork\|clone' "$T/forks" && ! grep '^4 ' "$T/forks" || { echo "FAIL: process 4 has a child (or strace shows nothing): $r"; exit 1; }
     [ $r = 0 ] || { echo "FAIL: SIGCHLD ignored: $r, not 0 (137: it hangs)"; exit 1; } ;;
 calls)
     # glibc asks the kernel for the mask of processors only when it can read neither of these

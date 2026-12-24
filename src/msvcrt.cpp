@@ -20,6 +20,7 @@
 #include "util/leaf.h"
 #include "util/mem_block.h"
 #include "util/page_scan.h"
+#include "util/win_id.h"
 #include <limits.h>
 #include <sys/syscall.h>
 #include <unordered_map>
@@ -1501,7 +1502,7 @@ static CDECL uint64_t tt__rotl64(uint64_t v, int s) { s &= 63; return (v << s) |
 static CDECL unsigned short tt__byteswap_ushort(unsigned short v) { return __builtin_bswap16(v); }
 static CDECL ULONG tt__byteswap_ulong(ULONG v) { return __builtin_bswap32(v); }
 static CDECL uint64_t tt__byteswap_uint64(uint64_t v) { return __builtin_bswap64(v); }
-static CDECL __attribute__((no_stack_protector)) int tt__getpid(void) { return (int)tt_self_pid(); }   /* the Windows PID (GetCurrentProcessId), not the host's */
+static CDECL __attribute__((no_stack_protector)) int tt__getpid(void) { return (int)tt_win_id(tt_self_pid()); }   /* the Windows PID (GetCurrentProcessId), not the host's */
 CDECL unsigned tt_crt::tt__getdrive(void)
 {
     char *w = tt_cwd_get();

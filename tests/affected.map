@@ -10675,3 +10675,13 @@ src/util/readdir.h                    ^test_lists_1440\b
 src/seh.cpp                    ^test_split_unwind_1440\b
 tests/test_split_unwind_1440.cpp ^test_split_unwind_1440\b
 src/seh32.cpp                  ^test_split_unwind_1440 denormal\b
+# test_win_ids_1440: Windows' ids of processes and threads at every border
+src/util/win_id.h              ^test_win_ids_1440\b
+src/proclist.cpp               ^test_win_ids_1440 list\b
+src/process.cpp                ^test_win_ids_1440 out\b
+src/misc.cpp                   ^test_win_ids_1440 in\b
+src/pipe.cpp                   ^test_win_ids_1440 across\b
+src/debugapi.cpp               ^test_win_ids_1440 across\b
+src/user32_msg.cpp             ^test_win_ids_1440 in\b
+tests/linux_id.h               ^(test_win_ids_1440|threads|remote_state_1440|test_process_start_1440 syspid)\b
+tests/test_win_ids_1440.c      ^test_win_ids_1440\b

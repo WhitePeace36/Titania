@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include "util/sa_copy.h"
+#include "util/win_id.h"
 #include "proclist.h"
 #include "nt_internal.h"
 #include "remote_thread.h"
@@ -187,7 +188,7 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
             return ST_ACCESS_DENIED;
         }
         if (inherit) tt_handle_set_flags(h, 1, 1);
-        if (cid_out) { cid_out->UniqueProcess = (HANDLE)(ULONG_PTR)rpid; cid_out->UniqueThread = (HANDLE)(ULONG_PTR)rtid; }
+        if (cid_out) { cid_out->UniqueProcess = (HANDLE)(ULONG_PTR)tt_win_id(rpid); cid_out->UniqueThread = (HANDLE)(ULONG_PTR)tt_win_id(rtid); }
         if (teb_out) *teb_out = NULL;
         *out = h;
         return ST_SUCCESS;
@@ -232,7 +233,7 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
     }
     if (inherit) tt_handle_set_flags(h, 1, 1);
     if (track_access) tt_handle_set_access(h, tt_thread_rights(access));
-    if (cid_out) { cid_out->UniqueProcess = (HANDLE)(ULONG_PTR)tt_self_pid(); cid_out->UniqueThread = (HANDLE)(ULONG_PTR)tid; }
+    if (cid_out) { cid_out->UniqueProcess = (HANDLE)(ULONG_PTR)tt_win_id(tt_self_pid()); cid_out->UniqueThread = (HANDLE)(ULONG_PTR)tt_win_id(tid); }
     *out = h;
     return ST_SUCCESS;
 }
@@ -429,11 +430,11 @@ static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, con
     if (named) return len_ok ? ST_OBJECT_NAME_NOT_FOUND : ST_INVALID_PARAMETER;   /* ObOpenObjectByName; threads have no names */
     if (!cid) return oa ? ST_INVALID_PARAMETER_MIX : ST_ACCESS_VIOLATION;
     if (c.UniqueProcess) {   /* both ids (as SystemProcessInformation gives them): the thread must be that process's (bug: another process's never was) */
-        tt_object *own = tt_thread_object_by_id((DWORD)(ULONG_PTR)c.UniqueThread);   /* (also one of ours that has ended) */
+        tt_object *own = tt_thread_object_by_id(tt_linux_id((DWORD)(ULONG_PTR)c.UniqueThread));   /* (also one of ours that has ended) */
         if (own) tt_object_release(own);
         pid_t owner = (pid_t)tt_self_pid();
-        if (!own) tt_thread_scope((DWORD)(ULONG_PTR)c.UniqueThread, &owner);
-        if ((ULONG_PTR)c.UniqueProcess != (ULONG_PTR)owner || (ULONG_PTR)c.UniqueThread > 0xFFFFFFFFu) return ST_INVALID_CID;
+        if (!own) tt_thread_scope(tt_linux_id((DWORD)(ULONG_PTR)c.UniqueThread), &owner);
+        if ((ULONG_PTR)c.UniqueProcess > 0xFFFFFFFFu || tt_linux_id((DWORD)(ULONG_PTR)c.UniqueProcess) != owner || (ULONG_PTR)c.UniqueThread > 0xFFFFFFFFu) return ST_INVALID_CID;
     }
     API(ot, "kernel32", OpenThread, HANDLE (WINAPI *OpenThread_t)(DWORD, BOOL, DWORD));
     KeepLastError keep;
@@ -453,7 +454,7 @@ static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, con
     HANDLE h = ot(access, (attrs & 2) != 0, (DWORD)(ULONG_PTR)c.UniqueThread);
     NTSTATUS st = h ? ST_SUCCESS : (tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_CID : last_status());
     if (h) memcpy(out, &h, sizeof h);
-    if (__builtin_expect(tt_debug, 0) && tt_thread_has_teb() && (DWORD)(ULONG_PTR)c.UniqueThread == (DWORD)tt_current()->tid)
+    if (__builtin_expect(tt_debug, 0) && tt_thread_has_teb() && tt_linux_id((DWORD)(ULONG_PTR)c.UniqueThread) == tt_current()->tid)
         TT_TRACE("NtOpenThread(self tid=%u, access=%#x, h=%p) -> %#x from %p\n",
                  (unsigned)(ULONG_PTR)c.UniqueThread, (unsigned)access, h, (unsigned)st,
                  tt_sud_unwrap_caller(ra));

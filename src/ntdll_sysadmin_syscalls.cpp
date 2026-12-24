@@ -25,6 +25,7 @@
 #include "nt_internal.h"
 #include "util/sd_tail.h"
 #include "util/secureboot.h"
+#include "util/win_id.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
@@ -790,7 +791,7 @@ static WINAPI NTSTATUS tt_NtQueryOpenSubKeysEx(const void *target, ULONG buf_len
     memset(b, 0, hdr);
     put_ulong((ULONG *)b, (ULONG)subs.size());
     size_t str_at = hdr + arr_bytes;
-    HANDLE pid = (HANDLE)(ULONG_PTR)(DWORD)getpid();
+    HANDLE pid = (HANDLE)(ULONG_PTR)tt_win_id(getpid());
     for (size_t i = 0; i < subs.size(); i++) {
         uint8_t *e = b + hdr + entry * i;
         USHORT nb = (USHORT)std::min<size_t>(names[i].size() * 2, 0xFFFCu);

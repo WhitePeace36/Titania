@@ -32,6 +32,7 @@
 #include "nls.h"
 #include "proclist.h"
 #include "util/task_children.h"
+#include "util/win_id.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <signal.h>
@@ -222,6 +223,7 @@ bool active_steam_launcher_alive(HANDLE k)
     DWORD pid = 0, t = 0, sz = sizeof pid;
     if (api<query_t>("RegQueryValueExW")(k, (const WCHAR *)u"pid", NULL, &t, (BYTE *)&pid, &sz) || t != 4 /* REG_DWORD */ || sz != sizeof pid)
         return false;
+    pid = tt_linux_id(pid);
     if (pid <= 1) return false;
     if (pid == (DWORD)getpid()) return true;
     tt_procinfo pi;
@@ -251,7 +253,7 @@ DWORD reg_active_pid(void)
     DWORD pid = 0, t = 0, sz = sizeof pid;
     LONG r = reg_query(k, (const WCHAR *)u"pid", NULL, &t, (BYTE *)&pid, &sz);
     reg_close(k);
-    return !r && t == 4 /* REG_DWORD */ && sz == sizeof pid ? pid : 0;
+    return !r && t == 4 /* REG_DWORD */ && sz == sizeof pid ? tt_linux_id(pid) : 0;
 }
 
 void cache_presented_steam(DWORD pid, uint64_t st)
@@ -328,8 +330,8 @@ void steam_bridge_setup_impl(const char *unix_exe, bool force)
     }
     if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam\\ActiveProcess")) {
         if (!active_steam_launcher_alive(k)) {
-            DWORD pid = steam_pid();
-            set_if(k, "pid", 4 /* REG_DWORD */, &pid, sizeof pid);
+            DWORD pid = steam_pid(), shown = tt_win_id(pid);
+            set_if(k, "pid", 4 /* REG_DWORD */, &shown, sizeof shown);
             cache_presented_steam(pid, pid ? tt_proc_start((pid_t)pid) : 0);
         }
         set_sz(k, "SteamClientDll", "C:\\Program Files (x86)\\Steam\\steamclient.dll");
@@ -464,7 +466,7 @@ void tt_steam_bridge_setup_launcher(const char *unix_exe) { steam_bridge_setup_i
 int tt_steam_launcher_main(int argc, char **argv)
 {
     if (argc < 1 || !argv || !argv[0] || !*argv[0]) return 2;
-    const DWORD self_pid = (DWORD)getpid();
+    const DWORD self_pid = tt_win_id(getpid());
     if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam\\ActiveProcess")) {
         set_if(k, "pid", 4 /* REG_DWORD */, &self_pid, sizeof self_pid);
         api<close_t>("RegCloseKey")(k);
@@ -564,8 +566,8 @@ int tt_steam_launcher_main(int argc, char **argv)
     free(app_w); free(cmd_w);
     ch(pi.thread);
 
-    snprintf(steam_children_path, sizeof steam_children_path, "/proc/self/task/%ld/children", (long)self_pid);
-    steam_child_pid = (sig_atomic_t)pi.pid;
+    snprintf(steam_children_path, sizeof steam_children_path, "/proc/self/task/%ld/children", (long)getpid());
+    steam_child_pid = (sig_atomic_t)tt_linux_id(pi.pid);
     struct sigaction sa = {}, old_term = {}, old_int = {};
     sa.sa_handler = steam_sig_forward;
     sa.sa_flags = SA_RESTART;

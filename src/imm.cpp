@@ -22,6 +22,7 @@
  */
 #include "user.h"
 #include "util/k32_alloc.h"
+#include "util/win_id.h"
 #include "xwindow.h"
 #include <list>
 #include <string>
@@ -299,7 +300,7 @@ DWORD current_tid() { return api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrent
 DWORD hwnd_tid(HWND h)
 {
     tt_window *w = h ? tt_window_get(h) : nullptr;
-    return (w && w->thread) ? (DWORD)w->thread->tid : current_tid();
+    return (w && w->thread) ? tt_win_id(w->thread->tid) : current_tid();
 }
 bool thread_disabled(DWORD tid)
 {
@@ -815,7 +816,7 @@ static WINAPI void *tt_ImmGetContext(HWND h)
         tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
         return nullptr;
     }
-    DWORD wtid = w->thread ? (DWORD)w->thread->tid : current_tid();
+    DWORD wtid = w->thread ? tt_win_id(w->thread->tid) : current_tid();
     if (thread_disabled(wtid)) return nullptr;
     return window_ctx(h).get();
 }
@@ -879,7 +880,7 @@ UINT tt_imm_associate_context_ex(HWND h, void *himc, DWORD flags, bool notify)
     tt_window *w = h ? tt_window_get(h) : nullptr;
     if (!w) { tt_set_last_error(1400); return 2 /* AICR_FAILED */; }
     DWORD cur_tid = current_tid();
-    DWORD wtid = w->thread ? (DWORD)w->thread->tid : cur_tid;
+    DWORD wtid = w->thread ? tt_win_id(w->thread->tid) : cur_tid;
     imc *target_c = nullptr;
     imc_ref target_ref;
     if (himc && !(flags & IACE_DEFAULT)) {
@@ -947,7 +948,7 @@ static WINAPI void *tt_ImmAssociateContext(HWND h, void *himc)
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(1400); return nullptr; }
     DWORD cur_tid = current_tid();
-    DWORD wtid = w->thread ? (DWORD)w->thread->tid : cur_tid;
+    DWORD wtid = w->thread ? tt_win_id(w->thread->tid) : cur_tid;
     imc *old = nullptr;
     imc *c = nullptr;
     {
@@ -1596,7 +1597,7 @@ static WINAPI HWND tt_ImmGetDefaultIMEWnd(HWND h)
             tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
             return nullptr;
         }
-        tid = w->thread ? (DWORD)w->thread->tid : tid;
+        tid = w->thread ? tt_win_id(w->thread->tid) : tid;
     }
     tt::ScopedLock l(imm_lock);
     auto it = ime_windows.find(tid);
@@ -3775,6 +3776,7 @@ void tt_imm_hwnd_destroyed(HWND h)
 void tt_imm_thread_exit(DWORD tid)
 {
     if (!tid) return;
+    tid = tt_win_id(tid);   /* (all of this file keeps the ids programs see) */
     std::vector<imc *> to_del;
     {
         tt::ScopedLock l(imm_lock);

@@ -21,6 +21,7 @@
 #include <string.h>
 #include <windows.h>
 #include <tlhelp32.h>
+#include "linux_id.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -127,7 +128,7 @@ static void cmd_eos_boot(int on, int own_dir)
     /* a Linux system call from this Windows code runs as one (the bootstrapper has no Syscall User Dispatch; an
      * ordinary program runs here with TITANIA_SYSCALL_DISPATCH=0, anticheat.sh: with it, the instruction is a Windows
      * system call, tests/syscall.c) */
-    CHECK((DWORD)raw(NR_getpid, 0, 0, 0, 0, 0, 0) == GetCurrentProcessId());
+    CHECK((DWORD)raw(NR_getpid, 0, 0, 0, 0, 0, 0) == linux_id(GetCurrentProcessId()));
 #ifdef _WIN64
     /* ... and from a page the program maps for it high in the address space, as the real bootstrapper does: one
      * page at 0x700100000000 (Wine's sigsys_handler names the address). The runtime keeps the 64-bit address space
@@ -151,7 +152,7 @@ static void cmd_eos_boot(int on, int own_dir)
         static const uint8_t stub[] = { 0x57, 0x56, 0x48, 0x89, 0xC8, 0x48, 0x89, 0xD7, 0x4C, 0x89, 0xC6, 0x4C, 0x89, 0xCA, 0x0F, 0x05, 0x5E, 0x5F, 0xC3 };
         memcpy(page, stub, sizeof stub);   /* push rdi; push rsi; mov rax,rcx; mov rdi,rdx; mov rsi,r8; mov rdx,r9; syscall; pop rsi; pop rdi; ret */
         intptr_t (*high)(intptr_t, intptr_t, intptr_t, intptr_t) = (void *)page;
-        CHECK((DWORD)high(NR_getpid, 0, 0, 0) == GetCurrentProcessId());
+        CHECK((DWORD)high(NR_getpid, 0, 0, 0) == linux_id(GetCurrentProcessId()));
         CHECK(high(NR_wait4, -1, 0, 0) == -10);   /* ECHILD: the kernel's own answer */
     }
 #endif
@@ -329,8 +330,8 @@ static void cmd_maps(int named)
  * script, which checks that it is gone after the exit. */
 static void cmd_eacpid(int want)
 {
-    char path[64]; snprintf(path, sizeof path, "Z:\\tmp\\eac_wine_pid_%lX", (unsigned long)GetCurrentProcessId());
-    printf("EACPID /tmp/eac_wine_pid_%lX\n", (unsigned long)GetCurrentProcessId());
+    char path[64]; snprintf(path, sizeof path, "Z:\\tmp\\eac_wine_pid_%lX", linux_id(GetCurrentProcessId()));
+    printf("EACPID /tmp/eac_wine_pid_%lX\n", linux_id(GetCurrentProcessId()));
     HANDLE f = CreateFileA(path, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
     if (!want) { CHECK(f == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND); if (f != INVALID_HANDLE_VALUE) CloseHandle(f); return; }
     CHECK(f != INVALID_HANDLE_VALUE);
@@ -352,7 +353,7 @@ static void cmd_eacpid_plant(const char *what)
     snprintf(cmd, sizeof cmd, "\"%s\" eacpid 1", exe);
     STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
     if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) { CHECK(!"CreateProcess"); return; }
-    snprintf(rec, sizeof rec, "/tmp/eac_wine_pid_%lX", (unsigned long)pi.dwProcessId);
+    snprintf(rec, sizeof rec, "/tmp/eac_wine_pid_%lX", linux_id(pi.dwProcessId));
     snprintf(victim, sizeof victim, "/tmp/eac_victim_%lX", (unsigned long)pi.dwProcessId);
     raw(NR_unlink, (intptr_t)rec, 0, 0, 0, 0, 0);
     if (!strcmp(what, "fifo")) CHECK(raw(NR_mknod, (intptr_t)rec, 010600 /* S_IFIFO | 0600 */, 0, 0, 0, 0) == 0);

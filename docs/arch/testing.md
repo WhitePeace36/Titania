@@ -34,7 +34,8 @@ the review covered and what is still unverified.
 ## Reading a TITANIA_DEBUG log
 
 With `TITANIA_DEBUG` or `TITANIA_FRAME_TRACE` set every line `tt_log`/`TT_TRACE` and the crash and relay writers write starts with a 13-byte time
-stamp, `SSSSSSSS.mmm ` (CLOCK_MONOTONIC in seconds: one base for all processes of a run), then `[titania:<thread id>] `.
+stamp, `SSSSSSSS.mmm ` (CLOCK_MONOTONIC in seconds: one base for all processes of a run), then `[titania:<thread id>] `. (Linux' id, as in `ps`; a program and
+Windows tools show 4 * id + 4, tests convert with `tests/linux_id.h`.)
 Without it there is no stamp. About 50 direct `fprintf(stderr, "titania: ...")` messages (usage errors, start-up
 failures) never have one, so a parser must accept both (`^([0-9]{8}\.[0-9]{3} )?`).
 

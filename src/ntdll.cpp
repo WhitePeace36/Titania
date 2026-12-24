@@ -44,6 +44,7 @@
 #include "util/handle_rights.h"
 #include "util/iosb_store.h"
 #include "util/readdir.h"
+#include "util/win_id.h"
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
 #include "display.h"
@@ -1877,7 +1878,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         if (!need(sz47)) return io->Status;
         memset(b, 0, sz47);
         tt_wr32_le(b, 1u);
-        ULONG_PTR pid47 = (ULONG_PTR)tt_self_pid();
+        ULONG_PTR pid47 = tt_win_id(tt_self_pid());
         memcpy(b + sizeof(ULONG_PTR), &pid47, sizeof pid47);
         break;
     }
@@ -3521,8 +3522,8 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             spi.ImageName.MaximumLength = pr.name.empty() ? 0 : (USHORT)(pr.name.size() * 2 + 2);
             spi.ImageName.Buffer = pr.name.empty() ? nullptr : nm;   /* Idle's: {0, 0, NULL} */
             spi.BasePriority = pr.kernel && !pr.pid ? 0 : 8;
-            spi.UniqueProcessId = (HANDLE)(ULONG_PTR)pr.pid;
-            spi.InheritedFromUniqueProcessId = (HANDLE)(ULONG_PTR)pr.ppid;
+            spi.UniqueProcessId = (HANDLE)(ULONG_PTR)tt_win_id(pr.pid);
+            spi.InheritedFromUniqueProcessId = (HANDLE)(ULONG_PTR)tt_win_id(pr.ppid);
             spi.HandleCount = pr.handles;
             spi.SessionId = pr.session;
             if (!pr.kernel) fill_proc_stats(pr.pid, spi);   /* (no /proc of Idle's or System's) */
@@ -3543,8 +3544,8 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 SYS_THREAD_INFO_ sti = {};
                 sti.CreateTime = (LONGLONG)pr.threads[j].create_time;
                 sti.StartAddress = pr.threads[j].start;
-                sti.UniqueProcess = (HANDLE)(ULONG_PTR)pr.pid;
-                sti.UniqueThread = (HANDLE)(ULONG_PTR)pr.threads[j].tid;
+                sti.UniqueProcess = (HANDLE)(ULONG_PTR)tt_win_id(pr.pid);
+                sti.UniqueThread = (HANDLE)(ULONG_PTR)tt_win_id(pr.threads[j].tid);
                 bool idle = pr.kernel && !pr.pid;
                 sti.Priority = sti.BasePriority = idle ? 0 : 8;
                 sti.ContextSwitches = 1;
@@ -4171,7 +4172,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         }
         extern LONG tt_process_get_base_priority(void);
         o.BasePriority = tt_process_get_base_priority();
-        o.UniqueProcessId = (ULONG_PTR)tt_self_pid(); o.InheritedFromUniqueProcessId = (ULONG_PTR)tt_parent_pid();
+        o.UniqueProcessId = tt_win_id(tt_self_pid()); o.InheritedFromUniqueProcessId = tt_win_id(tt_parent_pid());
         if (h != (HANDLE)(LONG_PTR)-1) {   /* the process the handle names (bug: always ours) */
             DWORD pid, ppid, status;
             if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
@@ -4188,7 +4189,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
                 extern int tt_process_is_32bit(HANDLE h);
                 if (peb >= 0x1000u && tt_process_is_32bit(h) > 0) peb -= 0x1000u;
 #endif
-                o.UniqueProcessId = pid; o.InheritedFromUniqueProcessId = ppid; o.PebBaseAddress = (void *)(uintptr_t)peb;
+                o.UniqueProcessId = tt_win_id(pid); o.InheritedFromUniqueProcessId = tt_win_id(ppid); o.PebBaseAddress = (void *)(uintptr_t)peb;
                 uint8_t d[24] = {}; bool reached; o.BasePriority = 8;   /* (bug: ours) */
                 if (!tt_process_info_remote(h, false, 5, d, &reached) && reached) memcpy(&o.BasePriority, d, 4);
             }
@@ -4699,7 +4700,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         if (!is_self) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
         PTI o = {};
         o.HeaderSize = sizeof(PTI);
-        o.ProcessId = pid;
+        o.ProcessId = tt_win_id(pid);
         o.ProcessStartKey = (1ULL << 48) | (uint64_t)pid;
         if (is_self) {
             uint64_t boot_ft = tt_boot_filetime_100ns();
@@ -5435,11 +5436,11 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
             }
 #endif
             o->TebBaseAddress = rteb;
-            o->UniqueProcess = (ULONG_PTR)p->u.process.pid; o->UniqueThread = (ULONG_PTR)tt_rthread_tid(ro);
+            o->UniqueProcess = tt_win_id(p->u.process.pid); o->UniqueThread = tt_win_id(tt_rthread_tid(ro));
         } else {
             o->ExitStatus = t->finished ? (LONG)t->exit_code : 0x103;
             o->TebBaseAddress = t->teb;
-            o->UniqueProcess = (ULONG_PTR)tt_self_pid(); o->UniqueThread = (ULONG_PTR)tt_thread_id(t);
+            o->UniqueProcess = tt_win_id(tt_self_pid()); o->UniqueThread = tt_win_id(tt_thread_id(t));
         }
         extern ULONG_PTR tt_thread_get_affinity(const tt_thread *t);
         if (remote) {
@@ -6433,7 +6434,7 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
         for (size_t i = 0; i < live.size(); i++) {
             SYS_HANDLE_ENTRY_EX_ e = {};
             e.Object = (void *)(uintptr_t)live[i].obj;
-            e.UniqueProcessId = (ULONG_PTR)live[i].pid;
+            e.UniqueProcessId = tt_win_id(live[i].pid);
             e.HandleValue = (ULONG_PTR)live[i].h;
             e.GrantedAccess = live[i].access;
             e.ObjectTypeIndex = live[i].type_idx;
@@ -6445,7 +6446,7 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
         memcpy(b, &cnt, sizeof cnt);
         for (size_t i = 0; i < live.size(); i++) {
             SYS_HANDLE_ENTRY_ e = {};
-            e.UniqueProcessId = live[i].pid;
+            e.UniqueProcessId = tt_win_id(live[i].pid);
             e.ObjectTypeIndex = (BYTE)live[i].type_idx;
             e.HandleAttributes = live[i].attrs;
             e.HandleValue = (USHORT)live[i].h;
@@ -9981,8 +9982,8 @@ static WINAPI NTSTATUS_ tt_RtlQueryProcessDebugInformation(ULONG pid, ULONG mask
     if (!tt_probe_write_range(buf, sizeof(RTL_DEBUG_INFO_), &pst)) return (NTSTATUS_)pst;
     if (buf->ViewBaseClient != buf || buf->ViewSize < sizeof(RTL_DEBUG_INFO_)) return ST_INVALID_PARAMETER;
     ULONG self_pid = (ULONG)tt_self_pid();
-    if (pid != 0 && pid != self_pid) {
-        if (!tt_process_scope(pid))
+    if (pid != 0 && (ULONG)tt_linux_id(pid) != self_pid) {
+        if (!tt_process_scope(tt_linux_id(pid)))
             return (NTSTATUS_)0xC000000B; /* STATUS_INVALID_CID */
         return ST_ACCESS_DENIED;
     }
@@ -9992,7 +9993,7 @@ static WINAPI NTSTATUS_ tt_RtlQueryProcessDebugInformation(ULONG pid, ULONG mask
     buf->Heaps = nullptr;
     buf->Locks = nullptr;
     buf->Flags = mask;
-    buf->TargetProcessId = (HANDLE)(uintptr_t)self_pid;
+    buf->TargetProcessId = (HANDLE)(uintptr_t)tt_win_id(self_pid);
 
     if (mask & 0x00000001u /* RTL_QUERY_PROCESS_MODULES */) {
         struct mod_snap {

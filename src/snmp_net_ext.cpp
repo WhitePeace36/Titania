@@ -22,6 +22,7 @@
 #include "util/random.h"
 #include "util/str_conv.h"
 #include "util/proc_table.h"
+#include "util/win_id.h"
 #include "iphlpapi_shared.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -9955,7 +9956,7 @@ static WINAPI ULONG tt_TcEnumerateFlows(HANDLE ifc, HANDLE *pEnum, ULONG *pCnt, 
         for (size_t i = 0; i < batch.size(); i++) {
             memset(&out[i], 0, sizeof(TcEnumBufHdr_));
             out[i].Length = (ULONG)sizeof(TcEnumBufHdr_);
-            out[i].OwnerProcessId = (ULONG)getpid();
+            out[i].OwnerProcessId = tt_win_id(getpid());
             size_t n = std::min(batch[i].name.size(), (size_t)255);
             out[i].FlowNameLength = (USHORT)n;
             if (n) memcpy(out[i].FlowName, batch[i].name.data(), n * sizeof(WCHAR));

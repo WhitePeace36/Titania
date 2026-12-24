@@ -21,6 +21,7 @@
 #include "util/filetime.h"
 #include "util/random.h"
 #include "util/k32_alloc.h"
+#include "util/win_id.h"
 #include "proclist.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -206,8 +207,8 @@ BYTE *ts_process_list(size_t head, TS_SYS_PROCESS_INFORMATION_ **first, ULONG *c
             WCHAR *nm = (WCHAR *)(proc + 1);
             proc->NextEntryOffset = &it == &items.back() ? 0 : (ULONG)it.size;
             proc->NumberOfThreads = it.threads;
-            proc->UniqueProcessId = it.p.pid;
-            proc->InheritedFromUniqueProcessId = it.p.ppid;
+            proc->UniqueProcessId = tt_win_id(it.p.pid);
+            proc->InheritedFromUniqueProcessId = tt_win_id(it.p.ppid);
             proc->HandleCount = it.handles;
             proc->SessionId = it.p.session;
             proc->ImageName.Length = (USHORT)(it.name_len * 2);
@@ -284,7 +285,7 @@ static WINAPI BOOLEAN tt_WinStationGetProcessSid(HANDLE hServer, DWORD ProcessId
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    bool kernel = !ProcessId || tt_system_process(ProcessId);   /* Idle and System: LocalSystem, as WinStationGetAllProcesses */
+    bool kernel = !ProcessId || tt_system_process(tt_linux_id(ProcessId));   /* Idle and System: LocalSystem, as WinStationGetAllProcesses */
     const DWORD SID_LEN = kernel ? (DWORD)sizeof system_sid : 28;
     if (!pProcessUserSid || *dwSidSize < SID_LEN) {
         *dwSidSize = SID_LEN;

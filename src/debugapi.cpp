@@ -53,6 +53,7 @@
 #include "nt_internal.h"
 #include "module_lookup.h"
 #include "util/known_wait.h"
+#include "util/win_id.h"
 struct SD_;
 namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
 #include <dirent.h>
@@ -1532,7 +1533,7 @@ void convert_win(target *t, const dbg_msg &m, DEBUG_EVENT_ *ev, bool ex, int img
 {
     if (m.code != 3 && m.code != 6 && img >= 0) { close(img); img = -1; }
     memset(ev, 0, sizeof *ev);
-    ev->dwDebugEventCode = m.code; ev->dwProcessId = t->pid; ev->dwThreadId = m.tid;
+    ev->dwDebugEventCode = m.code; ev->dwProcessId = tt_win_id(t->pid); ev->dwThreadId = tt_win_id(m.tid);
     switch (m.code) {
     case 1: {
         /* with any number of parameters, 0 for a missing one (recorded, sweep335 ods.*; NtWaitForDebugEvent reports an exception: convert_nt) */
@@ -1587,8 +1588,8 @@ void convert_nt(target *t, const dbg_msg &m, DBGUI_WAIT_STATE_CHANGE_ *st, int i
 {
     if (m.code != 3 && m.code != 6 && img >= 0) { close(img); img = -1; }
     memset(st, 0, sizeof *st);
-    st->AppClientId.UniqueProcess = (HANDLE)(ULONG_PTR)t->pid;
-    st->AppClientId.UniqueThread = (HANDLE)(ULONG_PTR)m.tid;
+    st->AppClientId.UniqueProcess = (HANDLE)(ULONG_PTR)tt_win_id(t->pid);
+    st->AppClientId.UniqueThread = (HANDLE)(ULONG_PTR)tt_win_id(m.tid);
     switch (m.code) {
     case 1: {
         st->NewState = m.exc_code == 0x80000003u ? 7 /* DbgBreakpointStateChange */
@@ -1735,9 +1736,9 @@ struct AlertWakeGuard {
 void synth_exit_win(target *t, DEBUG_EVENT_ *ev, DWORD code)
 {
     memset(ev, 0, sizeof *ev);
-    ev->dwDebugEventCode = 5; ev->dwProcessId = t->pid;
+    ev->dwDebugEventCode = 5; ev->dwProcessId = tt_win_id(t->pid);
     DWORD tid = t->threads.empty() ? 0 : t->threads[0].tid;
-    ev->dwThreadId = tid;
+    ev->dwThreadId = tt_win_id(tid);
     ev->u.ExitProcess.dwExitCode = code;
     t->exit_reported = true; t->pending = true; t->synth = true; t->ptid = tid; t->pcode = 5;
 }
@@ -1747,8 +1748,8 @@ void synth_exit_nt(target *t, DBGUI_WAIT_STATE_CHANGE_ *st, DWORD code)
     memset(st, 0, sizeof *st);
     st->NewState = 5; /* DbgExitProcessStateChange */
     DWORD tid = t->threads.empty() ? 0 : t->threads[0].tid;
-    st->AppClientId.UniqueProcess = (HANDLE)(ULONG_PTR)t->pid;
-    st->AppClientId.UniqueThread = (HANDLE)(ULONG_PTR)tid;
+    st->AppClientId.UniqueProcess = (HANDLE)(ULONG_PTR)tt_win_id(t->pid);
+    st->AppClientId.UniqueThread = (HANDLE)(ULONG_PTR)tt_win_id(tid);
     st->StateInfo.ExitProcess.ExitStatus = (NTSTATUS)code;
     t->exit_reported = true; t->pending = true; t->synth = true; t->ptid = tid; t->pcode = 5;
 }
@@ -2367,7 +2368,8 @@ static NTSTATUS nt_debug_continue_impl(HANDLE dbg_handle, const DBG_CID_ *cid, N
     debug_object *d = nullptr;
     if (NTSTATUS r = dbg_obj_ref(dbg_handle, DBG_READ_EVENT, dr, &d)) return r;
 
-    DWORD pid = (DWORD)(ULONG_PTR)c.UniqueProcess, tid = (DWORD)(ULONG_PTR)c.UniqueThread;
+    DWORD pid = tt_linux_id((DWORD)(ULONG_PTR)c.UniqueProcess), tid = tt_linux_id((DWORD)(ULONG_PTR)c.UniqueThread);
+    if (tt_win_id(pid) != (DWORD)(ULONG_PTR)c.UniqueProcess || tt_win_id(tid) != (DWORD)(ULONG_PTR)c.UniqueThread) return DBG_ST_BAD_PARAM;   /* (compared with the event's: id + 1 names none here) */
     int afd = -1;
     pthread_mutex_lock(&d->mu);
     target *t = find_target_locked(d, pid);
@@ -2595,8 +2597,8 @@ static WINAPI BOOL tt_DebugActiveProcess(DWORD pid)
     /* the thread's debug object first, as Windows: it stays when the process cannot be opened (a later
      * WaitForDebugEvent times out with ERROR_SEM_TIMEOUT, oracle p13.dbgloop.wait_empty_object) */
     if (NTSTATUS st = tt_DbgUiConnectToDbg()) { tt_set_last_nt_error(st); return FALSE; }
-    if (pid == (DWORD)getpid()) { tt_set_last_nt_error(DBG_ST_ACC_DENIED); return FALSE; }
-    HANDLE hp = tt_spawn_open(pid);
+    if (tt_linux_id(pid) == getpid()) { tt_set_last_nt_error(DBG_ST_ACC_DENIED); return FALSE; }
+    HANDLE hp = tt_spawn_open(tt_linux_id(pid));
     if (!hp) return FALSE;   /* (the last error is set: no process of that id, or one that is not a program's to change) */
     tt::Ref hp_obj = tt::handle(hp, TT_OBJ_PROCESS);
     if (!TT_64 && tt_process_is_32bit(hp) == 0) { if (hp_obj) tt_handle_close_if(hp, hp_obj.get()); tt_set_last_nt_error(DBG_ST_NOT_SUPP); return FALSE; }
@@ -2607,8 +2609,9 @@ static WINAPI BOOL tt_DebugActiveProcess(DWORD pid)
 }
 /* Windows' order: the process (no such id: ERROR_INVALID_PARAMETER), the thread's debug object (none: ERROR_INVALID_HANDLE),
  * then NtRemoveProcessDebug (a process this debugger does not debug, itself too: ERROR_ACCESS_DENIED) */
-static WINAPI BOOL tt_DebugActiveProcessStop(DWORD pid)
+static WINAPI BOOL tt_DebugActiveProcessStop(DWORD id)
 {
+    const DWORD pid = tt_linux_id(id);
     HANDLE hp = tt_spawn_open(pid);
     if (!hp) return FALSE;   /* (the last error is set) */
     if (tt::Ref hp_obj = tt::handle(hp, TT_OBJ_PROCESS)) tt_handle_close_if(hp, hp_obj.get());

@@ -32,6 +32,7 @@
 #include "util/guest_probe.h"
 #include "util/com_alloc.h"
 #include "util/oleaut_decl.h"
+#include "util/win_id.h"
 #include "oaidl.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -155,7 +156,7 @@ inline bool probe_fn_ptr(const void *p)
 inline DWORD current_tid(void)
 {
     auto fn = cb_api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
-    return fn ? fn() : (DWORD)syscall(SYS_gettid);
+    return fn ? fn() : tt_win_id((uint32_t)syscall(SYS_gettid));
 }
 
 /* Matches src/session.cpp's HSTRING_HEADER layout identically */
@@ -1025,7 +1026,7 @@ static uint64_t serial_for_tid(DWORD tid)
     uint64_t s = 0;
     tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
-        if ((DWORD)t->tid == tid) { s = t->serial; break; }
+        if (t->tid == tt_linux_id(tid)) { s = t->serial; break; }
     }
     return s;
 }

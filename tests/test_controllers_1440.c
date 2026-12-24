@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "thread_wakes.h"
+#include "linux_id.h"
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf(" (error %lu)\n", GetLastError()); } } while (0)
@@ -205,7 +206,7 @@ static void test_late(const char *what, HANDLE h, DWORD code, void *in, DWORD in
     HANDLE t = CreateThread(NULL, 0, late_thread, NULL, 0, NULL);
     while (!late.tid) SwitchToThread();
     char p[MAX_PATH], st[512], *s; DWORD n;
-    snprintf(p, sizeof p, "Z:\\proc\\self\\task\\%lu\\status", late.tid);
+    snprintf(p, sizeof p, "Z:\\proc\\self\\task\\%lu\\status", linux_id(late.tid));
     HANDLE f = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     BOOL held = FALSE;
     while (!held && late.r == 2) {   /* until it sleeps in the call */

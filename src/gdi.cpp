@@ -9,6 +9,7 @@
  */
 #include "gdi_internal.h"
 #include "util/dib.h"
+#include "util/win_id.h"
 #include <unistd.h>
 #include <new>
 #include <unordered_map>
@@ -261,7 +262,7 @@ static pthread_once_t gdi_shared_once = PTHREAD_ONCE_INIT;
 
 static void init_gdi_shared_table(void)
 {
-    gdi_cached_pid = (uint16_t)tt_self_pid();
+    gdi_cached_pid = (uint16_t)tt_win_id(tt_self_pid());
     void *p = tt_vm_mmap_user((size_t)GDI_MAX_HANDLES * sizeof(gdi_handle_entry_),
                               PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p && p != MAP_FAILED) {
