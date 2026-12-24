@@ -106,6 +106,7 @@ ring rings[RINGS];         /* the first is set up before any other; without it t
 bool always;               /* TITANIA_IO_URING=always: skip the RWF_NOWAIT attempt (tests: every request pends) */
 bool short_hook;           /* TITANIA_IO_URING=short + TITANIA_TEST_HOOKS=1: 64 KiB parts, a pause for a cancel between */
 bool rshort_hook;          /* TITANIA_TEST_SHORT_READ=1 + TITANIA_TEST_HOOKS=1: first read comes back half */
+bool rfail_hook;           /* TITANIA_TEST_SHORT_READ=fail: and the rest fails with EIO */
 bool refuse_hook;          /* TITANIA_IO_URING=refuse + TITANIA_TEST_HOOKS=1: every request goes to the ring, which takes none */
 bool wfail_hook;           /* TITANIA_IO_URING=wfail + TITANIA_TEST_HOOKS=1: a write stops halfway, its rest fails with ENOSPC */
 uint64_t page_size = 4096;
@@ -186,7 +187,8 @@ int setup_locked(ring &R)
         const char *hooks = getenv("TITANIA_TEST_HOOKS");
         const char *rs = getenv("TITANIA_TEST_SHORT_READ");
         short_hook = e && !strcmp(e, "short") && hooks && !strcmp(hooks, "1");
-        rshort_hook = rs && !strcmp(rs, "1") && hooks && !strcmp(hooks, "1");
+        rfail_hook = rs && !strcmp(rs, "fail") && hooks && !strcmp(hooks, "1");
+        rshort_hook = rfail_hook || (rs && !strcmp(rs, "1") && hooks && !strcmp(hooks, "1"));
         wfail_hook = e && !strcmp(e, "wfail") && hooks && !strcmp(hooks, "1");
         refuse_hook = e && !strcmp(e, "refuse") && hooks && !strcmp(hooks, "1");
         always = e && (!strcmp(e, "always") || short_hook || refuse_hook);
@@ -558,6 +560,31 @@ void *tt_uring_reaper(void *arg)
     return NULL;
 }
 
+/* loop to full n or EOF (MAX_RW_COUNT, FUSE/NFS short reads, signals, TITANIA_TEST_SHORT_READ); an error after some data: -1
+ * (bug: that was a short read, which a program takes for the end of the file) */
+[[gnu::noinline, gnu::cold]] static int64_t rest_of_read(int fd, char *buf, DWORD n, int64_t r, uint64_t off)
+{
+    while ((DWORD)r < n) {
+        ssize_t k;
+        if (rfail_hook) { k = -1; errno = EIO; }
+        else do k = pread(fd, buf + (DWORD)r, n - (DWORD)r, (off_t)(off + (uint64_t)r)); while (k < 0 && errno == EINTR);
+        if (k < 0 && errno == EFAULT && tt_vm_cow_materialize(buf + (DWORD)r, n - (DWORD)r)) {
+            do k = pread(fd, buf + (DWORD)r, n - (DWORD)r, (off_t)(off + (uint64_t)r)); while (k < 0 && errno == EINTR);
+        }
+        if (k < 0) return -1;
+        if (!k) break;
+        r += k;
+    }
+    return r;
+}
+/* a transfer that failed at once with errno: nothing completes */
+[[gnu::noinline, gnu::cold]] static int refused(DWORD *done)
+{
+    tt_set_last_error(tt_errno_to_win(errno));
+    if (done) *done = 0;
+    return 0;
+}
+
 /* ReadFile/WriteFile(Ex) with an OVERLAPPED on a seekable file of an overlapped handle.
  * Returns 1 (completed at once: *done set, the OVERLAPPED completed or the APC queued), 0 (failed
  * now, error set), -1 (pending: ERROR_IO_PENDING set), -2 (no io_uring, or a write to the end of the file: use the old path). */
@@ -611,16 +638,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
             if (r < 0 && errno == EFAULT && tt_vm_cow_materialize(buf, iov.iov_len)) {
                 do r = pread(fd, buf, iov.iov_len, (off_t)off); while (r < 0 && errno == EINTR);
             }
-            /* loop to full n or EOF (MAX_RW_COUNT, FUSE/NFS short reads, signals, TITANIA_TEST_SHORT_READ) */
-            while (r > 0 && (DWORD)r < n) {
-                ssize_t k;
-                do k = pread(fd, (char *)buf + (DWORD)r, n - (DWORD)r, (off_t)(off + (uint64_t)r)); while (k < 0 && errno == EINTR);
-                if (k < 0 && errno == EFAULT && tt_vm_cow_materialize((char *)buf + (DWORD)r, n - (DWORD)r)) {
-                    do k = pread(fd, (char *)buf + (DWORD)r, n - (DWORD)r, (off_t)(off + (uint64_t)r)); while (k < 0 && errno == EINTR);
-                }
-                if (k <= 0) break;   /* EOF (or error after data: keep partial read) */
-                r += k;
-            }
+            if (r > 0 && (DWORD)r < n) r = rest_of_read(fd, (char *)buf, n, r, off);
         } else errno = EAGAIN;   /* would wait for the disk (or cannot tell): async */
     }
     if (r < 0 && errno == EOPNOTSUPP) errno = EAGAIN;
@@ -649,7 +667,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
         if (apc) finish(&x, 0, (DWORD)r); else tt_overlapped_complete(o, ov, 0, (DWORD)r, true);
         return 1;
     }
-    if (errno != EAGAIN) { tt_set_last_error(tt_errno_to_win(errno)); if (done) *done = 0; return 0; }
+    if (errno != EAGAIN) return refused(done);
     op *x = new (std::nothrow) op{ o, ov, h, n, write, apc, tt_current() };
     if (!x) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); if (done) *done = 0; return 0; }
     if (apc) tt_thread_pin(tt_current());   /* the APC goes to it later, whenever the request completes */

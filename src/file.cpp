@@ -1788,24 +1788,33 @@ static bool sync_waits(tt_object *o, int fd)
 static bool closed_before(tt_object *o) { return o->u.file.fd > 2 && __atomic_load_n(&o->handles, __ATOMIC_SEQ_CST) <= 0; }
 static bool regular_fd(int fd) { struct stat st; return !fstat(fd, &st) && S_ISREG(st.st_mode); }
 /* TITANIA_TEST_SHORT_READ=1 + TITANIA_TEST_HOOKS=1: a regular file's synchronous read comes back half first, as the
- * 0x7ffff000 cap or a signal cuts one (its own variable: uring.cpp's TITANIA_IO_URING=short changes the ring path) */
-static bool sync_rshort_hook(void)
+ * 0x7ffff000 cap or a signal cuts one (its own variable: uring.cpp's TITANIA_IO_URING=short changes the ring path).
+ * =fail (2): and the rest fails with EIO */
+[[gnu::always_inline]] static inline int sync_rshort_hook(void)
 {
-    static const bool h = [] { const char *e = getenv("TITANIA_TEST_SHORT_READ"), *k = getenv("TITANIA_TEST_HOOKS"); return e && !strcmp(e, "1") && k && !strcmp(k, "1"); }();
+    static const int h = []() __attribute__((noinline, cold)) { const char *e = getenv("TITANIA_TEST_SHORT_READ"), *k = getenv("TITANIA_TEST_HOOKS"); return !e || !k || strcmp(k, "1") ? 0 : !strcmp(e, "1") ? 1 : !strcmp(e, "fail") ? 2 : 0; }();
     return h;
 }
 /* A regular file's read that came back short: the rest up to the end of the file, as one NTFS request returns it
  * (Linux caps a transfer at 0x7ffff000 bytes, FUSE/NFS and signals cut it; bug: a whole-file NtReadFile got part of
- * it). Pipes, sockets and devices keep their partial reads. An error after some data: the data, as there.
+ * it). Pipes, sockets and devices keep their partial reads. An error after some data: the read fails and the file pointer
+ * stays (bug: a disk or network error was a short read, which a program takes for the end of the file).
  * at < 0: at the file pointer. int64_t: an i386 total past 2 GiB (LAA) overflows ssize_t. */
 static int64_t read_rest(int fd, void *buf, DWORD n, int64_t r, off_t at)
 {
     if (r <= 0 || (DWORD)r >= n || !regular_fd(fd)) return r;
     while ((DWORD)r < n) {
         ssize_t k;
-        do k = at >= 0 ? pread(fd, (char *)buf + r, n - (DWORD)r, at + r) : read(fd, (char *)buf + r, n - (DWORD)r);
-        while (k < 0 && errno == EINTR);
-        if (k <= 0) break;   /* the end of the file */
+        if (sync_rshort_hook() == 2) { k = -1; errno = EIO; }
+        else do k = at >= 0 ? pread(fd, (char *)buf + r, n - (DWORD)r, at + r) : read(fd, (char *)buf + r, n - (DWORD)r);
+             while (k < 0 && errno == EINTR);
+        if (k < 0) {
+            const int e = errno;
+            if (at < 0) lseek(fd, -(off_t)r, SEEK_CUR);
+            errno = e;
+            return -1;
+        }
+        if (!k) break;   /* the end of the file */
         r += k;
     }
     return r;
@@ -2288,8 +2297,9 @@ static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD 
         struct iovec part[64]; int c = 0;
         for (size_t i = done_iov; i < pages && c < 64; i++, c++) part[c] = iov[i];
         part[0].iov_base = (char *)part[0].iov_base + skip; part[0].iov_len -= skip;
-        do k = write ? pwritev(fd, part, c, at + r) : preadv(fd, part, c, at + r); while (k < 0 && errno == EINTR);
-        if (k < 0) { if (r) break; tt_set_last_error(errno == EBADF ? ERROR_ACCESS_DENIED : tt_errno_to_win(errno)); return FALSE; }
+        if (r && !write && sync_rshort_hook() == 2) { k = -1; errno = EIO; }
+        else do k = write ? pwritev(fd, part, c, at + r) : preadv(fd, part, c, at + r); while (k < 0 && errno == EINTR);
+        if (k < 0) { tt_set_last_error(errno == EBADF ? ERROR_ACCESS_DENIED : tt_errno_to_win(errno)); return FALSE; }
         if (!k) break;   /* the end of the file (a write: no space) */
         r += k;
         size_t left = (size_t)k + skip;
