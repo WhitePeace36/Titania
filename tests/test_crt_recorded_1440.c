@@ -4,8 +4,9 @@
  *   calls   _cwait of no process (CRS-3), _spawn* with a mode that is none (CRS-17), the sign of a NaN (CRS-15), _stat64 before 1970 and
  *           after 3000 (W19-113)
  *   cwait, modes, nans, times: one of them alone (without the repair _cwait waits for ever)
- *   exits   exit on two threads (CRTR-3), each case in a child: exit <dll> <how>. The cases "lock_8", "ExitThread", "longjmp" and "full_pipe"
- *           (CRW2-1 to 3) are not recorded: the program has to come to its end there, as it did before exit waited for another thread
+ *   exits   exit while a function of it runs, each case in a child: exit <dll> <how>. The cases "lock_8", "ExitThread", "longjmp" and "full_pipe"
+ *           (CRW2-1 to 3) are not recorded: the program has to come to its end there. That a second exit waits for the functions of the first
+ *           (CRTR-3) is on the branch w1440-parked-exit-order with its cases
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -155,7 +156,6 @@ static DWORD WINAPI second(void *p)
 {
     (void)p; WaitForSingleObject(in_a, INFINITE); say("second ");
     if (!strcmp(how, "ExitProcess")) ExitProcess(7);
-    if (!strcmp(how, "_cexit")) { FN(void, "_cexit", void)(); say("came back "); return 0; }
     FN(void, how, int)(7);
     return 0;
 }
@@ -171,7 +171,7 @@ static int exits_child(const char *d, const char *h)
 {
     dll = LoadLibraryA(d); how = h; in_a = CreateEventA(NULL, FALSE, FALSE, NULL);
     typedef void (__cdecl *fn)(void);
-    /* MinGW's start code has fflush(NULL) as an exit function of every program. It is the program's, so _exit waits for it as for each function;
+    /* MinGW's start code has fflush(NULL) as an exit function of every program. It is the program's;
      * here it is the runtime's flush, after the functions, that stands still */
     if (!strcmp(h, "full_pipe")) FN(void, "_cexit", void)();
     if (!strcmp(d, "ucrtbase")) { FN(int, "_crt_atexit", fn)(fn_b); FN(int, "_crt_atexit", fn)(fn_a); }
@@ -195,12 +195,10 @@ static int exits_child(const char *d, const char *h)
 }
 static void exits(void)
 {
-    /* the exit code: that of the one or the other, both were seen for two calls that end the program */
     static const struct { const char *how, *says; int code, or_code, msvcrt; } t[] = {
-        { "exit", "A(second )A B()B ", 7, 3, 1 }, { "_exit", "A(second )A B()B ", 7, 3, 1 }, { "quick_exit", "A(second )A B()B ", 7, 3, 0 },
-        { "ExitProcess", "A(second ", 7, 7, 1 }, { "_cexit", "A(second )A B()B came back ", 3, 3, 1 }, { "inner_exit", "A(B()B ", 9, 9, 1 }, { "inner__exit", "A(", 9, 9, 1 },
+        { "ExitProcess", "A(second ", 7, 7, 1 }, { "inner_exit", "A(B()B ", 9, 9, 1 }, { "inner__exit", "A(", 9, 9, 1 },
         { "lock_8", "A(locked )A B()B ", 3, 3, 0 }, { "ExitThread", "A(B()B ", 7, 7, 1 }, { "longjmp", "A(jumped B()B ", 7, 7, 1 }, { "full_pipe", "A()A B()B watchdog ", 7, 7, 1 } };
-    for (int i = 0; i < 11; i++) {
+    for (int i = 0; i < 7; i++) {
         if (ms && !t[i].msvcrt) continue;
         HANDLE r, w; SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
         CreatePipe(&r, &w, &sa, 0); SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
@@ -214,9 +212,7 @@ static void exits(void)
         got[all] = 0;
         WaitForSingleObject(pi.hProcess, INFINITE); GetExitCodeProcess(pi.hProcess, &code);
         CloseHandle(r); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-        /* Windows' _cexit thread came back before the first one ended the process; that is a race of the program's own */
-        const int same = !strcmp(got, t[i].says) || (!strcmp(t[i].how, "_cexit") && !strcmp(got, "A(second )A B()B "));
-        CHECK(same && (code == (DWORD)t[i].code || code == (DWORD)t[i].or_code), "exit and %s: %s, code %lu", t[i].how, got, code);
+        CHECK(!strcmp(got, t[i].says) && (code == (DWORD)t[i].code || code == (DWORD)t[i].or_code), "exit and %s: %s, code %lu", t[i].how, got, code);
     }
 }
 int main(int argc, char **argv)

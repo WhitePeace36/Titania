@@ -22,7 +22,6 @@
 #include "util/leaf.h"
 #include "util/mem_block.h"
 #include "util/page_scan.h"
-#include "util/unwind_lock.h"
 #include "util/win_id.h"
 #include <limits.h>
 #include <sys/syscall.h>
@@ -468,29 +467,14 @@ static void run_exit_fns(void)
         f();
     }
 }
-/* exit, _exit, quick_exit and _cexit of a second thread wait until the first one's functions are done (Win11 26100, sweep344 exit.*; bug: two
- * functions ran at the same time, and the process ended while the first was in one). Only the functions run under it, not the flush of the
- * streams, which waits for a reader. A function that leaves with a jump or ends its thread gives it back. Once the process ends nobody takes
- * it, and it is not given back: the next one would run more functions */
-extern bool tt_process_is_shutting_down(void);   /* process_thread.cpp */
-static tt::CallMutex exit_mutex;   /* not a number of _lock: those are the programs' too */
-struct exit_turn {
-    tt::CallEntry entry;
-    const bool locked = !tt_process_is_shutting_down();
-    static void give(void *m) { if (m && !tt_process_is_shutting_down()) ((tt::CallMutex *)m)->unlock(); }
-    __attribute__((always_inline)) exit_turn() : entry(give) { if (locked) entry.lock(&exit_mutex, &exit_mutex, false); }
-    __attribute__((always_inline)) ~exit_turn() { if (locked && !tt_process_is_shutting_down()) entry.unlock(&exit_mutex); }
-    exit_turn(const exit_turn &) = delete;
-    exit_turn &operator=(const exit_turn &) = delete;
-};
-static CDECL void tt__cexit(void) { { exit_turn turn; run_exit_fns(); } fflush(NULL); }
+static CDECL void tt__cexit(void) { run_exit_fns(); fflush(NULL); }
 static CDECL void tt__c_exit(void) { fflush(NULL); }
 /* exit flushes the streams and waits for a slow reader as long as it takes, as on Windows; everything after
  * that is under the exit watchdog */
 static CDECL void __attribute__((noreturn)) tt_exit(int c)
 {
     if (tt_debug) tt_trace_exit("exit", __builtin_return_address(0), NULL, (unsigned)c);
-    { exit_turn turn; run_exit_fns(); }
+    run_exit_fns();
     { extern void tt_crt_flush_all_exit(int mode); tt_crt_flush_all_exit(0); }
     tt_process_shutdown((UINT)c);
 }
@@ -501,13 +485,12 @@ static CDECL void __attribute__((noreturn)) tt_exit(int c)
 static CDECL void __attribute__((noreturn)) tt__exit(int c)
 {
     if (tt_debug) tt_trace_exit("_exit", __builtin_return_address(0), NULL, (unsigned)c);
-    { exit_turn turn; }
     tt_process_shutdown((UINT)c);
 }
 static CDECL void __attribute__((noreturn)) tt_quick_exit(int c)
 {
     if (tt_debug) tt_trace_exit("quick_exit", __builtin_return_address(0), NULL, (unsigned)c);
-    for (exit_turn turn;;) {
+    for (;;) {
         pthread_mutex_lock(&exit_lock);
         vfn f = n_quick_exit_fns ? quick_exit_fns[--n_quick_exit_fns] : nullptr;
         pthread_mutex_unlock(&exit_lock);
