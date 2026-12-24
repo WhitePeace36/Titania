@@ -3,6 +3,7 @@
  *            MEM_TOP_DOWN with limits the highest one; VMX-5: pages of a SEC_RESERVE section that were committed through one view
  *            come to another view together; VMX-9, CORE-8: placeholders as recorded (Windows 11 26100: own-tests core_ntdll_614.c:400
  *            and 402, RUN20 DN 4); HID-1: the runtime's own memory stays hidden, however many pieces it has
+ *            and what is not used of its list takes no memory
  *   steps    MAPLOW-1, VMX-6, VMX-7: what the search and VirtualQuery cost, counted by tests/step_count.py */
 #include <windows.h>
 #include <winternl.h>
@@ -210,6 +211,25 @@ static void hidden(void)
     for (int i = 0; i < WATCHES; i++) VirtualFree(w[i], 0, MEM_RELEASE);
 }
 
+/* The list of the runtime's memory (3 tables, 6 MB, i386 1.5 MB) is asked to be in small pages: with huge ones always on the first entry
+ * took all of it. Asked of the kernel, which says so whatever its setting is */
+static void list_memory(void)
+{
+    if (GetFileAttributesA("Z:\\sys\\kernel\\mm\\transparent_hugepage") == INVALID_FILE_ATTRIBUTES) return;   /* a kernel without them, or Windows */
+    FILE *f = fopen("Z:\\proc\\self\\smaps", "rb");
+    CHECK(f, "smaps");
+    if (!f) return;
+    char line[512];
+    int size = 0, rss = 0, found = 0;
+    while (fgets(line, sizeof line, f)) {
+        sscanf(line, "Size: %d", &size);
+        sscanf(line, "Rss: %d", &rss);
+        if (!strncmp(line, "VmFlags:", 8) && strstr(line, " nh") && size == (X64 ? 6144 : 1536)) { found++; CHECK(rss <= size / 4, "%d of %d KB in use", rss, size); }
+    }
+    fclose(f);
+    CHECK(found == 1, "%d", found);
+}
+
 /* VMX-6: the state of a page in a MEM_RESERVE view of a large file */
 static void query_cost(void)
 {
@@ -279,7 +299,7 @@ int main(int argc, char **argv)
     map_section = (void *)GetProcAddress(nt, "NtMapViewOfSection");
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "steps")) { search_cost(); query_cost(); }
-    else { lowest(); highest(); two_views(); placeholders(); hidden(); }
+    else { lowest(); highest(); two_views(); placeholders(); list_memory(); hidden(); }
     if (!fails) printf("VM PLACES OK\n");
     return fails != 0;
 }

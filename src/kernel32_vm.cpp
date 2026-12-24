@@ -128,16 +128,23 @@ static uint64_t *vm_gen_page;   /* atomic */
 static int vm_gen_memfd = -1;
 static inline void vm_changed(void) { if (uint64_t *g = __atomic_load_n(&vm_gen_page, __ATOMIC_ACQUIRE)) __atomic_add_fetch(g, 1, __ATOMIC_RELEASE); }
 struct vm_change { vm_change() = default; vm_change(const vm_change &) = delete; ~vm_change() { vm_changed(); } };
-/* a thread, a heap and a write watch take some each; what is not used costs no memory. (Bug: 8192, and VirtualQuery showed the
+/* a thread, a heap and a write watch take some each; what is not used costs no memory (hidden_small_pages). (Bug: 8192, and VirtualQuery showed the
  * runtime's memory behind that as the program's.) shortcut: what comes after these is not hidden; a table that grows if a program has so many threads */
 static constexpr int HIDDEN_MAX = TT_64 ? 131072 : 65536;
 /* Sorted, merged non-overlapping hidden spans published under hidden_seq (matching elf_spans) for
  * O(log N) binary-search readers; raw exact entries stay sorted under leaf mutex hidden_lock so
  * overlapping hide/unhide pairs never lose sibling spans. */
 struct hidden_span { uintptr_t lo, hi; };
-static hidden_span hidden_raw[HIDDEN_MAX];
+alignas(4096) static hidden_span hidden_mem[3][HIDDEN_MAX];
+static constexpr auto &hidden_raw = hidden_mem[0], &hidden_spans = hidden_mem[1], &hidden_tmp = hidden_mem[2];
+/* before the first entry; what a huge page around a variable beside it took of it goes back. (Bug: with huge pages always on the
+ * first entry took all 6 MB, in every process) */
+static void hidden_small_pages(void)
+{
+    madvise(hidden_mem, sizeof hidden_mem, MADV_NOHUGEPAGE);
+    madvise(hidden_mem, sizeof hidden_mem, MADV_DONTNEED);
+}
 static int hidden_nraw;
-static hidden_span hidden_spans[HIDDEN_MAX];
 static int hidden_nspans;
 static unsigned hidden_seq;   /* seqlock over hidden_spans/hidden_nspans (odd while publishing) */
 static pthread_mutex_t hidden_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -154,7 +161,7 @@ template <class F> static bool hidden_read(F &&f)
 }
 static void hidden_publish_locked(void)
 {
-    static hidden_span tmp[HIDDEN_MAX];
+    hidden_span *const tmp = hidden_tmp;
     int m = 0;
     for (int i = 0; i < hidden_nraw; i++) {
         if (m && hidden_raw[i].lo <= tmp[m - 1].hi) {
@@ -206,6 +213,7 @@ void tt_vm_hide_range(const void *base, size_t size)
     uintptr_t hi = ((uintptr_t)base + size + 0xFFF) & ~(uintptr_t)0xFFF;
     if (hi <= lo) return;
     pthread_mutex_lock(&hidden_lock);
+    if (!hidden_nraw) hidden_small_pages();
     if (hidden_nraw < HIDDEN_MAX) {
         int l = 0, r = hidden_nraw;
         while (l < r) {
