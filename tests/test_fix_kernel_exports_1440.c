@@ -213,6 +213,220 @@ static void test_dll_names(void)
     }
 }
 
+/* Inline hooks on ntdll must still fire when called through kernel32's non-forwarded pass-through stubs
+ * (BDO-HOOK-1: BlackDesert64 hooks ntdll!RtlPcToFileHeader for manually-mapped XignCode RTTI) and through
+ * builtin vcruntime x64 RTTI col_base (__RTtypeid on signature-0 CompleteObjectLocator). */
+typedef struct {
+    BYTE *addr;
+    BYTE orig[16];
+    size_t len;
+    DWORD old_prot;
+} hook_state;
+
+static int patch_fn(FARPROC target, void *detour, hook_state *st)
+{
+    st->addr = (BYTE *)target;
+#ifdef _WIN64
+    st->len = 14;
+#else
+    st->len = 5;
+#endif
+    if (!VirtualProtect(st->addr, st->len, PAGE_EXECUTE_READWRITE, &st->old_prot)) return 0;
+    memcpy(st->orig, st->addr, st->len);
+#ifdef _WIN64
+    BYTE jmp[14] = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
+    uint64_t dst = (uint64_t)(uintptr_t)detour;
+    memcpy(jmp + 6, &dst, 8);
+#else
+    BYTE jmp[5] = { 0xE9 };
+    int32_t rel = (int32_t)((uintptr_t)detour - ((uintptr_t)st->addr + 5));
+    memcpy(jmp + 1, &rel, 4);
+#endif
+    memcpy(st->addr, jmp, st->len);
+    FlushInstructionCache(GetCurrentProcess(), st->addr, st->len);
+    return 1;
+}
+
+static void unpatch_fn(const hook_state *st)
+{
+    DWORD dummy = 0;
+    memcpy(st->addr, st->orig, st->len);
+    FlushInstructionCache(GetCurrentProcess(), st->addr, st->len);
+    VirtualProtect(st->addr, st->len, st->old_prot, &dummy);
+}
+
+static void *g_pctfh_priv;
+static int g_pctfh_hits;
+static PVOID WINAPI hook_pctfh(PVOID pc, PVOID *base_out)
+{
+    g_pctfh_hits++;
+    if (g_pctfh_priv && (uintptr_t)pc >= (uintptr_t)g_pctfh_priv &&
+        (uintptr_t)pc < (uintptr_t)g_pctfh_priv + 0x1000u) {
+        if (base_out) *base_out = g_pctfh_priv;
+        return g_pctfh_priv;
+    }
+    if (base_out) *base_out = NULL;
+    return NULL;
+}
+
+static int g_setle_hits;
+static DWORD g_setle_arg;
+static void WINAPI hook_setle(DWORD err)
+{
+    g_setle_hits++;
+    g_setle_arg = err;
+}
+
+#ifdef _WIN64
+static int g_lookup_hits;
+static RUNTIME_FUNCTION g_fake_rf = { 0x10, 0x20, 0x30 };
+static PRUNTIME_FUNCTION WINAPI hook_lookup(DWORD64 pc, PDWORD64 base_out, PVOID hist)
+{
+    (void)pc; (void)hist;
+    g_lookup_hits++;
+    if (base_out) *base_out = 0x12340000ULL;
+    return &g_fake_rf;
+}
+
+static int g_move_hits;
+static void WINAPI hook_move(void *dst, const void *src, SIZE_T len)
+{
+    (void)src;
+    g_move_hits++;
+    memset(dst, 0xEE, len);
+}
+#endif
+
+static void test_ntdll_hooks(HMODULE k32)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    CHECK(nt != NULL, "ntdll missing");
+    if (!nt) return;
+
+    /* 1. RtlPcToFileHeader: kernel32 keeps a distinct non-forwarded stub inside kernel32, yet hits ntdll's hook */
+    FARPROC k32_pc = GetProcAddress(k32, "RtlPcToFileHeader");
+    FARPROC nt_pc = GetProcAddress(nt, "RtlPcToFileHeader");
+    MEMORY_BASIC_INFORMATION mbi = { 0 };
+    CHECK(k32_pc && nt_pc && k32_pc != nt_pc, "RtlPcToFileHeader k32=%p nt=%p", (void *)k32_pc, (void *)nt_pc);
+    CHECK(VirtualQuery((void *)k32_pc, &mbi, sizeof mbi) == sizeof mbi && mbi.AllocationBase == (void *)k32,
+          "kernel32!RtlPcToFileHeader not inside kernel32");
+
+    BYTE *priv = (BYTE *)VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(priv != NULL, "VirtualAlloc priv");
+    if (priv && k32_pc && nt_pc) {
+        g_pctfh_priv = priv;
+        g_pctfh_hits = 0;
+        PVOID base = (PVOID)(uintptr_t)0xDEAD;
+        PVOID ret = NULL;
+        hook_state st;
+        if (patch_fn(nt_pc, (void *)hook_pctfh, &st)) {
+            ret = ((PVOID (WINAPI *)(PVOID, PVOID *))k32_pc)(priv + 0x40, &base);
+            unpatch_fn(&st);
+            CHECK(g_pctfh_hits == 1 && ret == priv && base == priv,
+                  "kernel32!RtlPcToFileHeader bypassed ntdll hook (hits=%d ret=%p base=%p want=%p)",
+                  g_pctfh_hits, ret, base, (void *)priv);
+        } else {
+            CHECK(0, "patch ntdll!RtlPcToFileHeader failed");
+        }
+#ifdef _WIN64
+        /* vcruntime col_base (__RTtypeid on signature-0 CompleteObjectLocator in private memory) */
+        HMODULE msv = LoadLibraryA("msvcrt.dll");
+        const void *(__cdecl *p_rttypeid)(void *) = msv ? (const void *(__cdecl *)(void *))GetProcAddress(msv, "__RTtypeid") : NULL;
+        CHECK(p_rttypeid != NULL, "msvcrt!__RTtypeid missing");
+        if (p_rttypeid) {
+            struct { void *vt; char *undec; char dec[32]; } ti = { NULL, NULL, ".?AVPrivBdoTest@@" };
+            struct { UINT td, nc; int to, vd, vo; UINT attr, hier; } bd = { 0x200, 0, 0, -1, 0, 0, 0x100 };
+            UINT bases_arr[1] = { 0x180 };
+            struct { UINT sig, attr, cnt, bases; } hier = { 0, 0, 1, 0x160 };
+            struct { UINT sig; int off; UINT cd, td, hier, self; } col = { 0, 0, 0, 0x200, 0x100, 0 };
+            void *vt[2] = { priv + 0x080, NULL };
+            void *obj = priv + 0x040 + sizeof(void *);
+            memcpy(priv + 0x200, &ti, sizeof ti);
+            memcpy(priv + 0x180, &bd, sizeof bd);
+            memcpy(priv + 0x160, bases_arr, sizeof bases_arr);
+            memcpy(priv + 0x100, &hier, sizeof hier);
+            memcpy(priv + 0x080, &col, sizeof col);
+            memcpy(priv + 0x040, vt, sizeof vt);
+            memcpy(priv + 0x020, &obj, sizeof obj);
+
+            g_pctfh_hits = 0;
+            const void *rt = NULL;
+            if (patch_fn(nt_pc, (void *)hook_pctfh, &st)) {
+                rt = p_rttypeid(priv + 0x020);
+                unpatch_fn(&st);
+                CHECK(g_pctfh_hits >= 1 && rt == priv + 0x200 && !strcmp((const char *)rt + 2 * sizeof(void *), ".?AVPrivBdoTest@@"),
+                      "vcruntime __RTtypeid bypassed ntdll!RtlPcToFileHeader hook (hits=%d rt=%p want=%p)",
+                      g_pctfh_hits, rt, (void *)(priv + 0x200));
+            } else {
+                CHECK(0, "patch ntdll!RtlPcToFileHeader for __RTtypeid failed");
+            }
+        }
+#endif
+        g_pctfh_priv = NULL;
+        VirtualFree(priv, 0, MEM_RELEASE);
+    }
+
+    /* 2. SetLastError -> ntdll!RtlSetLastWin32Error (both arches) */
+    FARPROC k32_se = GetProcAddress(k32, "SetLastError");
+    FARPROC nt_se = GetProcAddress(nt, "RtlSetLastWin32Error");
+    CHECK(k32_se && nt_se && k32_se != nt_se, "SetLastError k32=%p nt=%p", (void *)k32_se, (void *)nt_se);
+    if (k32_se && nt_se) {
+        g_setle_hits = 0;
+        g_setle_arg = 0;
+        hook_state st;
+        if (patch_fn(nt_se, (void *)hook_setle, &st)) {
+            ((void (WINAPI *)(DWORD))k32_se)(0x5A5A1234u);
+            unpatch_fn(&st);
+            CHECK(g_setle_hits == 1 && g_setle_arg == 0x5A5A1234u,
+                  "kernel32!SetLastError bypassed ntdll!RtlSetLastWin32Error hook (hits=%d arg=%#lx)",
+                  g_setle_hits, (unsigned long)g_setle_arg);
+        } else {
+            CHECK(0, "patch ntdll!RtlSetLastWin32Error failed");
+        }
+    }
+
+#ifdef _WIN64
+    /* 3. RtlLookupFunctionEntry (x64) */
+    FARPROC k32_lu = GetProcAddress(k32, "RtlLookupFunctionEntry");
+    FARPROC nt_lu = GetProcAddress(nt, "RtlLookupFunctionEntry");
+    CHECK(k32_lu && nt_lu && k32_lu != nt_lu, "RtlLookupFunctionEntry k32=%p nt=%p", (void *)k32_lu, (void *)nt_lu);
+    if (k32_lu && nt_lu) {
+        g_lookup_hits = 0;
+        DWORD64 img_base = 0;
+        PRUNTIME_FUNCTION rf = NULL;
+        hook_state st;
+        if (patch_fn(nt_lu, (void *)hook_lookup, &st)) {
+            rf = ((PRUNTIME_FUNCTION (WINAPI *)(DWORD64, PDWORD64, PVOID))k32_lu)(0x12340040ULL, &img_base, NULL);
+            unpatch_fn(&st);
+            CHECK(g_lookup_hits == 1 && rf == &g_fake_rf && img_base == 0x12340000ULL,
+                  "kernel32!RtlLookupFunctionEntry bypassed ntdll hook (hits=%d rf=%p base=%#llx)",
+                  g_lookup_hits, (void *)rf, (unsigned long long)img_base);
+        } else {
+            CHECK(0, "patch ntdll!RtlLookupFunctionEntry failed");
+        }
+    }
+
+    /* 4. RtlMoveMemory (x64) */
+    FARPROC k32_mv = GetProcAddress(k32, "RtlMoveMemory");
+    FARPROC nt_mv = GetProcAddress(nt, "RtlMoveMemory");
+    CHECK(k32_mv && nt_mv && k32_mv != nt_mv, "RtlMoveMemory k32=%p nt=%p", (void *)k32_mv, (void *)nt_mv);
+    if (k32_mv && nt_mv) {
+        g_move_hits = 0;
+        BYTE src[4] = { 1, 2, 3, 4 }, dst[4] = { 0 };
+        hook_state st;
+        if (patch_fn(nt_mv, (void *)hook_move, &st)) {
+            ((void (WINAPI *)(void *, const void *, SIZE_T))k32_mv)(dst, src, sizeof dst);
+            unpatch_fn(&st);
+            CHECK(g_move_hits == 1 && dst[0] == 0xEE && dst[3] == 0xEE,
+                  "kernel32!RtlMoveMemory bypassed ntdll hook (hits=%d dst=%02x%02x%02x%02x)",
+                  g_move_hits, dst[0], dst[1], dst[2], dst[3]);
+        } else {
+            CHECK(0, "patch ntdll!RtlMoveMemory failed");
+        }
+    }
+#endif
+}
+
 int main(void)
 {
     HMODULE k32 = GetModuleHandleA("kernel32.dll"), kb = GetModuleHandleA("kernelbase.dll");
@@ -222,6 +436,7 @@ int main(void)
     test_forwarders(k32, "kernel32", K32);
     test_forwarders(kb, "kernelbase", KB);
     test_calls(k32, kb);
+    test_ntdll_hooks(k32);
     test_dll_names();
     if (!g_fail) printf("TEST_FIX_KERNEL_EXPORTS_1440 OK\n");
     return g_fail != 0;
