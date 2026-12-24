@@ -2990,11 +2990,19 @@ WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
     if (t == main_thread) main_thread_exit(t, code);
     tt_exit_process((int)code);   /* a host thread that was given a TEB */
 }
+/* The program's ExitThread and RtlExitUserThread: in a thread of a pool they raise C000071C (recorded: RUN16 AY, RUN25 HX 3). A thread
+ * of the pool that is done returns, straight to tt_ExitThread */
+extern void tt_tp_check_terminate(HANDLE h);   /* process_thread.cpp */
+static WINAPI void __attribute__((noreturn)) tt_ExitThread_program(DWORD code)
+{
+    if (!tt_process_in_exit_process()) tt_tp_check_terminate(NULL);
+    tt_ExitThread(code);
+}
 /* Worker threads of a DLL end with this (VKD3D-Proton does): it must never return */
 static WINAPI void __attribute__((noreturn)) tt_FreeLibraryAndExitThread(HMODULE h, DWORD code)
 {
     tt_free_library(h);
-    tt_ExitThread(code);
+    tt_ExitThread_program(code);
 }
 
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
@@ -3054,5 +3062,5 @@ static WINAPI DWORD tt_GetProcessId(HANDLE h)
 }
 
 TT_EXPORTS("kernel32", process_suspend, TT_X(ResumeThread), TT_X(SuspendThread), TT_X(TitaniaRegionTest), TT_X(GetThreadPriorityBoost),
-    TT_X(ExitThread), TT_X(FreeLibraryAndExitThread), TT_X(GetExitCodeThread), TT_X(GetThreadId), TT_X(GetCurrentThreadId), TT_X(GetCurrentProcessId),
+    { "ExitThread", (void *)tt_ExitThread_program }, TT_X(FreeLibraryAndExitThread), TT_X(GetExitCodeThread), TT_X(GetThreadId), TT_X(GetCurrentThreadId), TT_X(GetCurrentProcessId),
     TT_X(GetCurrentThread), TT_X(GetCurrentProcess), TT_X(GetProcessId))
