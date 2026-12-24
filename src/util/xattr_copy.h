@@ -6,14 +6,15 @@
 #include <vector>
 
 /* The names of all attributes, each ending in a NUL, by listxattr, llistxattr or flistxattr (list: buffer, size). Their length; -1 with errno.
- * The list may have grown between the question for its size and the one for the names */
+ * The list may have grown between the question for its size and the one for the names: at most 8 tries (bug: a file system that always says so held the caller for ever) */
 template <class F> static inline ssize_t tt_xattr_names(std::vector<char> &names, F list)
 {
     ssize_t n;
+    int tries = 8;
     do {
         if ((n = list(nullptr, (size_t)0)) <= 0) return n;
         names.resize((size_t)n);
-    } while ((n = list(names.data(), names.size())) < 0 && errno == ERANGE);
+    } while ((n = list(names.data(), names.size())) < 0 && errno == ERANGE && --tries);
     return n;
 }
 

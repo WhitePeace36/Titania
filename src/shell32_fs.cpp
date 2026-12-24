@@ -9,6 +9,7 @@
 #include "util/dir_rm.h"
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
+#include "util/readdir.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -1013,7 +1014,7 @@ static WINAPI HRESULT tt_SHQueryRecycleBinW(const WCHAR *pszRootPath, SHQUERYRBI
     if (!d) return errno == ENOENT ? S_OK : list_hr(errno);
 
     int64_t total_size = 0, total_items = 0;
-    while (struct dirent *e = (errno = 0, readdir(d))) {
+    while (struct dirent *e = tt_readdir(d)) {
         std::string nm(e->d_name);
         if (nm.size() <= 10 || nm.compare(nm.size() - 10, 10, ".trashinfo") != 0) continue;
         std::string item_name = nm.substr(0, nm.size() - 10);
@@ -1056,7 +1057,7 @@ static WINAPI HRESULT tt_SHEmptyRecycleBinW(HWND hwnd, const WCHAR *pszRootPath,
     if (!d) return errno == ENOENT ? S_OK : list_hr(errno);
 
     std::vector<std::string> doomed;
-    while (struct dirent *e = (errno = 0, readdir(d))) {
+    while (struct dirent *e = tt_readdir(d)) {
         std::string nm(e->d_name);
         if (nm.size() <= 10 || nm.compare(nm.size() - 10, 10, ".trashinfo") != 0) continue;
         std::string item_name = nm.substr(0, nm.size() - 10);
