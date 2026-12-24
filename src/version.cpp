@@ -228,22 +228,43 @@ std::string description(const std::string &lfile)
 /* the file's own name as its neutral version block has it: verified per file (Windows 26100 kernel32.dll: "kernel32",
  * oracle p13.res.ver.query_original_filename), otherwise the file name in lower case */
 static std::string own_name(const std::string &lfile) { return lfile == "kernel32.dll" ? "kernel32" : lfile; }
+/* the kernel's files as Windows 26100 has them (recorded: titania-patches/win-26100-q1440/run18, q1440.disk.*.version) */
+const struct kernel_file { const char *file; uint32_t subtype; const char *description, *internal, *original; } kernel_files[] = {
+    { "ci.dll", 7, "Code Integrity Module", "ci.dll", "ci.dll.mui" },
+    { "clfs.sys", 7, "Common Log File System Driver", "clfs.sys", "Clfs.Sys" },
+    { "cng.sys", 7, "Kernel Cryptography, Next Generation", "cng.sys", "cng.sys" },
+    { "dxgkrnl.sys", 7, "DirectX Graphics Kernel", "dxgkrnl.sys", "dxgkrnl.sys" },
+    { "fltmgr.sys", 7, "Microsoft Filesystem Filter Manager", "fltMgr.sys", "fltMgr.sys.mui" },
+    { "kd.dll", 10, "Local Kernel Debugger", "kd.dll", "kd.dll" },
+    { "ksecdd.sys", 7, "Kernel Security Support Provider Interface", "ksecdd.sys", "ksecdd.sys" },
+    { "ndis.sys", 6, "Network Driver Interface Specification (NDIS)", "NDIS.SYS", "NDIS.SYS.MUI" },
+    { "ntfs.sys", 7, "NT File System Driver", "ntfs.sys", "ntfs.sys.mui" },
+    { "tcpip.sys", 6, "TCP/IP Driver", "tcpip.sys", "tcpip.sys.mui" },
+    { "wdf01000.sys", 7, "Kernel Mode Driver Framework Runtime", "wdf01000.sys", "wdf01000.sys.mui" },
+    { "win32k.sys", 7, "Multi-User Win32 Driver", "win32k.sys", "win32k.sys" },
+    { "win32kbase.sys", 7, "Base Win32k Kernel Driver", "win32kbase.sys", "win32kbase.sys.mui" },
+    { "win32kfull.sys", 7, "Full/Desktop Win32k Kernel Driver", "win32kfull.sys", "win32kfull.sys" },
+};
 std::vector<uint8_t> synth(const std::string &file)
 {
     const uint32_t ms = (TT_WIN_MAJOR << 16) | TT_WIN_MINOR, ls = ((uint32_t)TT_WIN_BUILD << 16) | TT_WIN_UBR;
     std::string lfile;
     for (char c : file) lfile += (char)tolower((unsigned char)c);
     const std::string ext = lfile.size() > 4 ? lfile.substr(lfile.size() - 4) : "";
+    const kernel_file *kf = nullptr;
+    for (const kernel_file &k : kernel_files) if (lfile == k.file) kf = &k;
+    const bool drv = kf || ext == ".sys";
     node root; root.key = u"VS_VERSION_INFO"; root.text = false;
     uint32_t fixed[13] = { 0xFEEF04BD, 0x10000, ms, ls, ms, ls, 0x3F, 0, 0x40004 /* VOS_NT_WINDOWS32 */,
-                           ext == ".exe" ? 1u /* VFT_APP */ : ext == ".sys" ? 3u /* VFT_DRV */ : 2u /* VFT_DLL */, 0, 0, 0 };
+                           ext == ".exe" ? 1u /* VFT_APP */ : drv ? 3u /* VFT_DRV */ : 2u /* VFT_DLL */,
+                           kf ? kf->subtype : drv ? 7u /* VFT2_DRV_SYSTEM */ : 0, 0, 0 };
     root.value.assign((uint8_t *)fixed, (uint8_t *)fixed + sizeof fixed);
     node sfi; sfi.key = u"StringFileInfo"; sfi.text = true;
     node table; table.key = u"040904B0"; table.text = true;
     const std::string ver = "10.0." TT_WIN_BUILD_STR "." TT_FP_STR(TT_WIN_UBR);
-    table.children = { str(u"CompanyName", "Microsoft Corporation"), str(u"FileDescription", description(lfile)),
-                       str(u"FileVersion", ver + " (WinBuild.160101.0800)"), str(u"InternalName", own_name(lfile)),
-                       str(u"LegalCopyright", "\u00A9 Microsoft Corporation. All rights reserved."), str(u"OriginalFilename", own_name(lfile)),
+    table.children = { str(u"CompanyName", "Microsoft Corporation"), str(u"FileDescription", kf ? kf->description : description(lfile)),
+                       str(u"FileVersion", ver + " (WinBuild.160101.0800)"), str(u"InternalName", kf ? kf->internal : own_name(lfile)),
+                       str(u"LegalCopyright", "\u00A9 Microsoft Corporation. All rights reserved."), str(u"OriginalFilename", kf ? kf->original : own_name(lfile)),
                        str(u"ProductName", "Microsoft\u00AE Windows\u00AE Operating System"), str(u"ProductVersion", ver) };
     sfi.children = { table };
     node vfi; vfi.key = u"VarFileInfo"; vfi.text = true;
