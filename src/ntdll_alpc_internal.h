@@ -249,6 +249,9 @@ struct PortChannel {
     /* mu held: the thread waiting for mid's reply leaves; what is left for it goes too */
     void stop_waiting(ULONG mid) { waiting_replies.erase(mid); replies.erase(mid); aborted_replies.erase(mid); }
 
+    /* mu held: a message for whoever receives here */
+    void queue(PortMsg &&m);
+
     ~PortChannel();
 };
 

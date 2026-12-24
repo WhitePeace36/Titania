@@ -196,6 +196,7 @@ static inline bool fd_is_socket(tt_object *o, int fd)
 }
 
 extern int wait_spin;   /* sync.cpp */
+extern void tt_test_io_pause(int when);
 namespace {
 struct packet { ULONG_PTR key; void *ov; DWORD status; ULONG_PTR bytes; uint64_t wcp_tag; void *deferred_iosb; };
 /* A thread blocked on a port: an entry on the port's waiter stack (on its own stack). A post hands
@@ -203,7 +204,11 @@ struct packet { ULONG_PTR key; void *ov; DWORD status; ULONG_PTR bytes; uint64_t
  * wake word, the one alertable waits sleep on, so an APC queued to it (tt_queue_apc bumps the same
  * word) ends the wait as well. */
 enum { W_WAITING, W_PACKET, W_ABANDONED, W_GONE, W_CANCELLED };
-struct waiter { tt_thread *t; packet pk; uint32_t state; waiter *next; const uint32_t *cancel_flag; };
+struct port;
+/* outer, p: it is one of the thread's wait blocks (tt_thread::wait_q, low bits 2; sync.cpp): whoever ends the thread, or takes it
+ * out of the wait, finds it there (tt_iocp_wait_cancel) */
+struct waiter { tt_thread *t; packet pk; uint32_t state; waiter *next; const uint32_t *cancel_flag; void *outer; port *p; };
+static_assert(alignof(waiter) >= 4);
 static uint64_t g_port_id_seq = 0;
 static __thread uint64_t tls_iocp_id = 0;
 struct alignas(64) port {
@@ -268,12 +273,13 @@ WINAPI __attribute__((noinline, cold)) void port_lock_slow(port *p)
 }
 /* (a no-suspend region, titania.h: a thread stopped or terminated with the port's lock blocked the port) */
 TT_AI void port_lock(port *p) { tt_nosuspend_enter(); uint32_t z = 0; if (__builtin_expect(!__atomic_compare_exchange_n(&p->lock, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0)) port_lock_slow(p); }
-TT_AI void port_unlock(port *p)
+TT_AI void port_release(port *p) { if (__builtin_expect(__atomic_sub_fetch(&p->lock, 1u, __ATOMIC_RELEASE) != 0, 0)) ms_futex_wake(&p->lock, 1); }   /* (the region goes on) */
+TT_AI void port_region_leave(void)
 {
-    if (__builtin_expect(__atomic_sub_fetch(&p->lock, 1u, __ATOMIC_RELEASE) != 0, 0)) ms_futex_wake(&p->lock, 1);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0)) ms_nosuspend_slow();
 }
+TT_AI void port_unlock(port *p) { port_release(p); port_region_leave(); }
 /* lock held; false: no memory for a bigger ring (Windows: the post fails with STATUS_INSUFFICIENT_RESOURCES) */
 WINAPI __attribute__((noinline, cold)) bool ring_grow(port *p)
 {
@@ -287,11 +293,14 @@ WINAPI __attribute__((noinline, cold)) bool ring_grow(port *p)
     p->ring = n; p->cap = nc; p->head = 0;
     return true;
 }
+/* front: before the queued ones (it was posted before them) */
+template <bool front = false>
 TT_AI bool ring_push(port *p, const packet &pk)
 {
     if (__builtin_expect(p->count == p->cap, 0) && !ring_grow(p)) return false;
     uint32_t c = p->count;
-    p->ring[(p->head + c) & (p->cap - 1)] = pk;
+    if constexpr (front) p->head = (p->head - 1) & (p->cap - 1);
+    p->ring[(p->head + (front ? 0 : c)) & (p->cap - 1)] = pk;
     __atomic_store_n(&p->count, c + 1, __ATOMIC_RELEASE);
     return true;
 }
@@ -315,11 +324,17 @@ TT_AI void publish_count(port *p)
         if (p->obj) (void)__atomic_exchange_n(&p->obj->u.iocp.queued, sig, __ATOMIC_SEQ_CST);
     }
 }
+static const bool test_pauses = getenv("TITANIA_TEST_IO_PAUSE") != nullptr;   /* asked first where every completion passes */
+WINAPI __attribute__((noinline, cold)) void ms_wake_sleeper(tt_thread *t)
+{
+    if (__builtin_expect(test_pauses, 0)) tt_test_io_pause(12);
+    tt_futex_wake(&t->wake_seq, 1);
+}
 /* the waiting thread's wake word (the wake_sleeping protocol of sync.cpp: no syscall while it is awake) */
 TT_AI void wake_thread(tt_thread *t)
 {
     __atomic_add_fetch(&t->wake_seq, 1, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&t->wake_sleeping, __ATOMIC_SEQ_CST) != 0, 0)) ms_futex_wake(&t->wake_seq, 1);
+    if (__builtin_expect(__atomic_load_n(&t->wake_sleeping, __ATOMIC_SEQ_CST) != 0, 0)) ms_wake_sleeper(t);
 }
 /* lock held: take w off the stack (false: a post or the close already did) */
 TT_AI bool unlink_waiter(port *p, waiter *w)
@@ -351,8 +366,10 @@ WINAPI __attribute__((noinline, cold)) bool ms_announced_wait(port *p, const wai
 /* Slow path of port_remove: entered with port_lock held and the ring empty; queues w, then drops the lock to sleep. */
 WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread *me, packet *out, size_t max, size_t *got, DWORD ms, bool alertable, const uint32_t *cancel_flag)
 {
-    waiter w = { me, {}, W_WAITING, p->waiters, cancel_flag };
+    waiter w;   /* (pk: written by the post that hands it over) */
+    w.t = me; w.state = W_WAITING; w.next = p->waiters; w.cancel_flag = cancel_flag; w.outer = me->wait_q; w.p = p;
     p->waiters = &w;
+    __atomic_store_n(&me->wait_q, (void *)((uintptr_t)&w | 2u), __ATOMIC_RELEASE);
     port_unlock(p);
 
     struct timespec deadline = {};
@@ -436,10 +453,11 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
         __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
     }
     uint32_t st = __atomic_load_n(&w.state, __ATOMIC_ACQUIRE);
+    if (st == W_PACKET) out[0] = w.pk;
+    __atomic_store_n(&me->wait_q, w.outer, __ATOMIC_RELEASE);   /* (after the copy: until here the packet goes back if the thread is ended) */
     if (st == W_ABANDONED) return PR_ABANDONED;
     if (st == W_CANCELLED) return PR_TIMEOUT;
     if (st != W_PACKET) return r;
-    out[0] = w.pk;
     *got = 1;
     if (max > 1) {   /* GetQueuedCompletionStatusEx: whatever else is queued */
         port_lock(p);
@@ -485,7 +503,7 @@ again:
 /* an APC ended an alertable wait: run the queued APCs without touching user_alerted */
 WINAPI __attribute__((noinline, cold)) void run_apcs_now(void) { tt_run_apcs(); }
 /* 1: queued in the ring, 0: handed to a waiting thread (or the sink, or no port), -1: no memory to queue it */
-template <bool announced = false>
+template <bool announced = false, bool front = false>
 WINAPI TT_NOSP int iocp_post_wcp_ms(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, uint64_t wcp_tag, void *deferred_iosb = nullptr)
 {
     port *p = port_of(o);
@@ -496,12 +514,13 @@ WINAPI TT_NOSP int iocp_post_wcp_ms(tt_object *o, ULONG_PTR key, void *ov, DWORD
     if constexpr (announced) __atomic_sub_fetch(&p->announced, 1u, __ATOMIC_RELEASE);
     waiter *w = p->waiters;
     if (!w) {
-        if (__builtin_expect(!ring_push(p, pk), 0)) { port_unlock(p); return -1; }
+        if (__builtin_expect(!ring_push<front>(p, pk), 0)) { port_unlock(p); return -1; }
         publish_count(p);
         bool first = p->count == 1;
-        port_unlock(p);
+        port_release(p);
         if (first && __builtin_expect(__atomic_load_n(&o->wait_head, __ATOMIC_SEQ_CST) != nullptr, 0))
-            ms_obj_wake_port(o);   /* threads waiting on the port object */
+            ms_obj_wake_port(o);   /* threads waiting on the port object (in the region too, as below) */
+        port_region_leave();
         return 1;
     }
     p->waiters = w->next;
@@ -509,11 +528,29 @@ WINAPI TT_NOSP int iocp_post_wcp_ms(tt_object *o, ULONG_PTR key, void *ov, DWORD
     iocp_thread_ref(t);    /* pin t across unlock + wake_thread so reap_threads cannot free t first */
     w->pk = pk;
     __atomic_store_n(&w->state, (uint32_t)W_PACKET, __ATOMIC_RELEASE);
-    port_unlock(p);
-    wake_thread(t);
+    port_release(p);
+    wake_thread(t);        /* (still in the region: a poster stopped or ended before it left the taker asleep with its packet) */
     iocp_thread_unref(t);
+    port_region_leave();
     return 0;
 }
+}
+/* sync.cpp (cancel_wait, tt_wait_unwound): the thread this wait block belongs to was ended, or left the wait in a way of its own.
+ * Off the port before its stack goes; a packet it was handed and did not take goes to the next waiter or to the head of the queue.
+ * (Bug: the entry stayed, the next packet went into the ended thread's stack and was lost.) */
+void tt_iocp_wait_cancel(void *block, void **outer)
+{
+    waiter *w = (waiter *)block;
+    port *p = w->p;
+    *outer = w->outer;
+    tt_nosuspend_enter();   /* (off the list and posted again, or neither) */
+    port_lock(p);
+    const uint32_t st = w->state;
+    if (st == W_WAITING) unlink_waiter(p, w);
+    w->state = W_GONE;
+    port_unlock(p);
+    if (st == W_PACKET) iocp_post_wcp_ms<false, true>(p->obj, w->pk.key, w->pk.ov, w->pk.status, w->pk.bytes, w->pk.wcp_tag, w->pk.deferred_iosb);
+    tt_nosuspend_leave();
 }
 
 bool tt_iocp_post_wcp(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, uint64_t wcp_tag)
@@ -524,8 +561,6 @@ void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR
 {
     iocp_post_wcp_ms(o, key, ov, status, bytes, 0);
 }
-extern void tt_test_io_pause(int when);
-static const bool test_pauses = getenv("TITANIA_TEST_IO_PAUSE") != nullptr;   /* asked first where every completion passes */
 /* (a thread pool's port has no queue anybody could look into) */
 void tt_iocp_announce(tt_object *o)
 {
@@ -667,6 +702,7 @@ void tt_iocp_last_close(tt_object *o)
     port *p = port_of(o);
     if (!p) return;
     tt_thread *wake[64]; int n = 0;
+    tt_nosuspend_enter();   /* (taken off the port and woken, or neither) */
     for (;;) {
         port_lock(p);
         p->closed = true;
@@ -689,6 +725,7 @@ void tt_iocp_last_close(tt_object *o)
     __atomic_or_fetch(&o->u.iocp.queued, PORT_CLOSED_BIT, __ATOMIC_RELEASE);
     tt_obj_wake_locked(o);
     tt_obj_unlock(o);
+    tt_nosuspend_leave();
 }
 
 void tt_overlapped_complete(tt_object *o, void *ovp, DWORD status, ULONG_PTR bytes, bool sync_success)
@@ -997,15 +1034,16 @@ uint32_t tt_iocp_lock_sleepers(tt_object *o) { port *p = port_of(o); return p ? 
  * that is queued, before it sleeps, 5: the thread that finishes it, before it wakes it, 6: ConnectNamedPipe that listens,
  * 7: a thread that has completed a connection's requests, before it counts itself out, 8: after that, before it looks for sleepers,
  * and who waits for it, between its look at the count and its sleep, 9: a blocking write that was taken back out of the queue;
- * 10: tt_test_until_closed; 11: a completion between the program's view of it (status, event) and its packet */
+ * 10: tt_test_until_closed; 11: a completion between the program's view of it (status, event) and its packet;
+ * 12: a thread that has handed a packet to one that sleeps in the port, or closed the port, before it wakes it */
 static int test_io_pause_ms(int when)
 {
-    struct pause { int ms[12]; };
+    struct pause { int ms[13]; };
     static const pause p = [] {
         pause r = {};
         const char *hooks = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_IO_PAUSE");
-        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &r.ms[0], &r.ms[1], &r.ms[2], &r.ms[3], &r.ms[4],
-                                                                &r.ms[5], &r.ms[6], &r.ms[7], &r.ms[8], &r.ms[9], &r.ms[10], &r.ms[11]);
+        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &r.ms[0], &r.ms[1], &r.ms[2], &r.ms[3], &r.ms[4],
+                                                                &r.ms[5], &r.ms[6], &r.ms[7], &r.ms[8], &r.ms[9], &r.ms[10], &r.ms[11], &r.ms[12]);
         return r;
     }();
     return p.ms[when];
@@ -2843,6 +2881,7 @@ void tt_iocp_cancel_waiters(tt_object *o, const uint32_t *cancel_flag)
     port *p = port_of(o);
     if (!p) return;
     std::vector<tt_thread *> to_wake;
+    tt_nosuspend_enter();   /* (taken off the port and woken, or neither) */
     port_lock(p);
     for (waiter **pp = &p->waiters; *pp; ) {
         waiter *w = *pp;
@@ -2861,6 +2900,7 @@ void tt_iocp_cancel_waiters(tt_object *o, const uint32_t *cancel_flag)
         wake_thread(t);
         tt_thread_unref(t);
     }
+    tt_nosuspend_leave();
 }
 
 /* ---- WaitCompletionPacket syscalls (Windows 10 ntdll) ---- */

@@ -619,13 +619,19 @@ static void test_alpc_iocp_access(HMODULE ntdll)
               "DuplicateHandle(IOCP RO) failed (%lu)", GetLastError());
         if (iocp_ro) {
             ALPC_ASSOC_CP_ acp = { (PVOID)(ULONG_PTR)0x1234, iocp_ro };
-            NTSTATUS s1 = fnSet(port, 1 /* AlpcAssociateCompletionPortInformation */, &acp, sizeof acp);
+            /* Win11 26100 (x64, 16 bytes, an unconnected connection port, own-tests/classified.tsv 21134, 21135): class 1 is not the
+             * association. Not recorded: x86 (8 bytes), and the answers of class 2 */
+            NTSTATUS s0 = fnSet(port, 1 /* AlpcPortInformation */, &acp, sizeof acp);
+            CHECK(s0 == (NTSTATUS)0xC0000004, "NtAlpcSetInformation(class 1, 16 bytes) st=%#lx want=0xC0000004", (unsigned long)s0);
+            NTSTATUS s1 = fnSet(port, 2 /* AlpcAssociateCompletionPortInformation */, &acp, sizeof acp);
             CHECK(s1 == (NTSTATUS)0xC0000022,
                   "NtAlpcSetInformation(IOCP no MODIFY_STATE) st=%#lx want=0xC0000022", (unsigned long)s1);
             CloseHandle(iocp_ro);
         }
         ALPC_ASSOC_CP_ acp_ok = { (PVOID)(ULONG_PTR)0x1234, iocp };
-        NTSTATUS s2 = fnSet(port, 1, &acp_ok, sizeof acp_ok);
+        NTSTATUS s0 = fnSet(port, 1, &acp_ok, sizeof acp_ok);
+        CHECK(s0 == (NTSTATUS)0xC0000004, "NtAlpcSetInformation(class 1, IOCP full) st=%#lx want=0xC0000004", (unsigned long)s0);
+        NTSTATUS s2 = fnSet(port, 2, &acp_ok, sizeof acp_ok);
         CHECK(s2 == 0, "NtAlpcSetInformation(IOCP full) st=%#lx", (unsigned long)s2);
         CloseHandle(iocp);
     }

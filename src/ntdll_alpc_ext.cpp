@@ -44,7 +44,8 @@ constexpr NTSTATUS ST_NOT_SUPPORTED            = (NTSTATUS)0xC00000BB;
 constexpr NTSTATUS ST_NOT_FOUND                = (NTSTATUS)0xC0000225;
 
 constexpr ULONG ALPC_PORT_BASIC_INFO                 = 0;
-constexpr ULONG ALPC_PORT_ASSOCIATE_COMPLETION_PORT  = 1;
+constexpr ULONG ALPC_PORT_ATTRIBUTES_INFO            = 1;
+constexpr ULONG ALPC_PORT_ASSOCIATE_COMPLETION_PORT  = 2;
 constexpr ULONG ALPC_PORT_MESSAGE_ZONE_INFO          = 5;
 constexpr ULONG ALPC_PORT_REGISTER_COMPLETION_LIST   = 6;
 constexpr ULONG ALPC_PORT_UNREGISTER_COMPLETION_LIST = 7;
@@ -129,8 +130,7 @@ static WINAPI NTSTATUS tt_NtRequestPort(HANDLE port_h, PORT_MESSAGE_ *req_msg)
 
     pthread_mutex_lock(&target->mu);
     if (target->disconnected) { pthread_mutex_unlock(&target->mu); return ST_PORT_DISCONNECTED; }
-    target->inbox.push_back(std::move(m));
-    pthread_cond_signal(&target->cv);
+    target->queue(std::move(m));
     pthread_mutex_unlock(&target->mu);
     return ST_OK;
 }
@@ -668,6 +668,8 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
     if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
 
     switch (info_class) {
+    case ALPC_PORT_ATTRIBUTES_INFO:
+        return ST_INFO_LENGTH_MISMATCH;   /* (recorded for the 16 bytes of an association; the attributes themselves are not taken) */
     case ALPC_PORT_ASSOCIATE_COMPLETION_PORT: {
         if (len != sizeof(ALPC_PORT_ASSOCIATE_COMPLETION_PORT_)) return ST_INFO_LENGTH_MISMATCH;
         ALPC_PORT_ASSOCIATE_COMPLETION_PORT_ acp{};
