@@ -271,18 +271,38 @@ static void test_xau1(void)
 static LONG g_mm_read, g_mm_write, g_mm_seek, g_mm_flush, g_mm_close;
 static LONG g_mm_last_seek_pos;
 static volatile LONG g_mm_flush_ok;
+static int g_mm_flush_mode; /* 0: normal, 1: re-entrant mmioFlush, 2: re-dirty mid-flush, 3: re-entrant mmioClose */
+static LONG g_mm_flush_reentry_ret;
+static LONG g_mm_open_offset;
 
 static LRESULT CALLBACK mm1b_proc(LPSTR lpmmioinfo, UINT uMsg, LPARAM lParam1, LPARAM lParam2)
 {
     MMIOINFO *mi = (MMIOINFO *)lpmmioinfo;
     switch (uMsg) {
-    case MMIOM_OPEN: mi->lDiskOffset = 0; return 0;
+    case MMIOM_OPEN: mi->lDiskOffset = g_mm_open_offset; return 0;
     case MMIOM_CLOSE: InterlockedIncrement(&g_mm_close); return 0;
-    case MMIOM_READ: InterlockedIncrement(&g_mm_read); return lParam2;
-    case MMIOM_WRITE: InterlockedIncrement(&g_mm_write); return lParam2;
-    case MMIOM_WRITEFLUSH:
-        InterlockedIncrement(&g_mm_flush);
+    case MMIOM_READ: InterlockedIncrement(&g_mm_read); mi->lDiskOffset += (LONG)lParam2; return lParam2;
+    case MMIOM_WRITE: InterlockedIncrement(&g_mm_write); mi->lDiskOffset += (LONG)lParam2; return lParam2;
+    case MMIOM_WRITEFLUSH: {
+        LONG d = InterlockedIncrement(&g_mm_flush);
+        if (g_mm_flush_mode == 1 && d == 1) {
+            g_mm_flush_reentry_ret = (LONG)mmioFlush(mi->hmmio, 0);
+            return lParam2;
+        }
+        if (g_mm_flush_mode == 2 && d == 1) {
+            MMIOINFO cur;
+            if (mmioGetInfo(mi->hmmio, &cur, 0) == 0) {
+                cur.dwFlags |= MMIO_DIRTY;
+                mmioSetInfo(mi->hmmio, &cur, 0);
+            }
+            return lParam2;
+        }
+        if (g_mm_flush_mode == 3 && d == 1) {
+            g_mm_flush_reentry_ret = (LONG)mmioClose(mi->hmmio, 0);
+            return lParam2;
+        }
         return g_mm_flush_ok ? lParam2 : 0; /* 0 != lParam2 -> MMIOERR_CANNOTWRITE (262) */
+    }
     case MMIOM_SEEK:
         InterlockedIncrement(&g_mm_seek);
         g_mm_last_seek_pos = (LONG)lParam1;
@@ -295,6 +315,9 @@ static void mm_reset_counts(void)
 {
     g_mm_read = g_mm_write = g_mm_seek = g_mm_flush = g_mm_close = 0;
     g_mm_last_seek_pos = -1;
+    g_mm_flush_mode = 0;
+    g_mm_flush_reentry_ret = -99;
+    g_mm_open_offset = 0;
 }
 
 typedef struct { HMMIO h; LONG ret; int op; } MmThreadArg;
@@ -386,6 +409,66 @@ static void test_mm1b(void)
         CHECK(mmioClose(h, 0) == 0 && g_mm_flush == 7 && g_mm_close == 1,
               "mmioClose once flush succeeds: FLUSH=%ld CLOSE=%ld", g_mm_flush, g_mm_close);
         CHECK(mmioClose(h, 0) == MMSYSERR_INVALHANDLE && g_mm_close == 1, "mmioClose after real close");
+    }
+
+    /* 2d (review #1a): re-entrant mmioFlush inside MMIOM_WRITEFLUSH must not recurse */
+    memset(&mi, 0, sizeof mi); mi.pIOProc = mm1b_proc;
+    mm_reset_counts(); g_mm_flush_ok = 1; g_mm_flush_mode = 1;
+    h = mmioOpenW(NULL, &mi, MMIO_READWRITE | MMIO_ALLOCBUF);
+    CHECK(h != NULL, "mmioOpen reentrant flush");
+    if (h) {
+        MMIOINFO info;
+        CHECK(mmioGetInfo(h, &info, 0) == 0, "getinfo 2d");
+        memcpy(info.pchNext, "abcd", 4); info.pchNext += 4; info.dwFlags |= MMIO_DIRTY;
+        CHECK(mmioSetInfo(h, &info, 0) == 0, "setinfo 2d");
+        CHECK(mmioFlush(h, 0) == 0 && g_mm_flush == 1 && g_mm_flush_reentry_ret == 0,
+              "reentrant mmioFlush: FLUSH=%ld inner=%ld", g_mm_flush, g_mm_flush_reentry_ret);
+        CHECK(mmioClose(h, 0) == 0, "close 2d");
+    }
+
+    /* 2e (review #1b): MMIO_DIRTY set by another call during MMIOM_WRITEFLUSH must survive */
+    memset(&mi, 0, sizeof mi); mi.pIOProc = mm1b_proc;
+    mm_reset_counts(); g_mm_flush_ok = 1; g_mm_flush_mode = 2;
+    h = mmioOpenW(NULL, &mi, MMIO_READWRITE | MMIO_ALLOCBUF);
+    CHECK(h != NULL, "mmioOpen redirty");
+    if (h) {
+        MMIOINFO info;
+        CHECK(mmioGetInfo(h, &info, 0) == 0, "getinfo 2e");
+        memcpy(info.pchNext, "abcd", 4); info.pchNext += 4; info.dwFlags |= MMIO_DIRTY;
+        CHECK(mmioSetInfo(h, &info, 0) == 0, "setinfo 2e");
+        CHECK(mmioFlush(h, 0) == 0 && g_mm_flush == 1, "mmioFlush redirty");
+        CHECK(mmioGetInfo(h, &info, 0) == 0 && (info.dwFlags & MMIO_DIRTY) != 0,
+              "MMIO_DIRTY set during flush was lost: flags=0x%lx", (unsigned long)info.dwFlags);
+        CHECK(mmioClose(h, 0) == 0 && g_mm_flush == 2, "close flushes re-dirtied buffer: FLUSH=%ld", g_mm_flush);
+    }
+
+    /* 2f (review #2): re-entrant mmioClose inside MMIOM_WRITEFLUSH makes outer mmioClose return INVALHANDLE (5) */
+    memset(&mi, 0, sizeof mi); mi.pIOProc = mm1b_proc;
+    mm_reset_counts(); g_mm_flush_ok = 1; g_mm_flush_mode = 3;
+    h = mmioOpenW(NULL, &mi, MMIO_READWRITE | MMIO_ALLOCBUF);
+    CHECK(h != NULL, "mmioOpen reentrant close");
+    if (h) {
+        MMIOINFO info;
+        CHECK(mmioGetInfo(h, &info, 0) == 0, "getinfo 2f");
+        memcpy(info.pchNext, "abcd", 4); info.pchNext += 4; info.dwFlags |= MMIO_DIRTY;
+        CHECK(mmioSetInfo(h, &info, 0) == 0, "setinfo 2f");
+        UINT rc = mmioClose(h, 0);
+        CHECK(rc == MMSYSERR_INVALHANDLE && g_mm_flush_reentry_ret == 0 && g_mm_close == 1,
+              "outer mmioClose after inner close: rc=%u inner=%ld CLOSE=%ld", rc, g_mm_flush_reentry_ret, g_mm_close);
+    }
+
+    /* 2g (review #3): unbuffered MMIOM_OPEN setting non-zero lDiskOffset (archive subfile) must not spuriously seek to 0 */
+    memset(&mi, 0, sizeof mi); mi.pIOProc = mm1b_proc;
+    mm_reset_counts(); g_mm_open_offset = 128;
+    h = mmioOpenW(NULL, &mi, MMIO_READWRITE);
+    CHECK(h != NULL, "mmioOpen non-zero lDiskOffset");
+    if (h) {
+        CHECK(mmioSeek(h, 0, SEEK_CUR) == 128 && g_mm_seek == 0,
+              "cur pos after MMIOM_OPEN(lDiskOffset=128): pos=%ld SEEK=%ld", mmioSeek(h, 0, SEEK_CUR), g_mm_seek);
+        CHECK(mmioRead(h, buf, 8) == 8 && g_mm_seek == 0 && g_mm_read == 1,
+              "first read on archive subfile must not seek to 0: SEEK=%ld READ=%ld", g_mm_seek, g_mm_read);
+        CHECK(mmioSeek(h, 0, SEEK_CUR) == 136 && g_mm_seek == 0, "pos after read 8 from 128");
+        CHECK(mmioClose(h, 0) == 0, "close 2g");
     }
 }
 
@@ -585,13 +668,21 @@ static void test_sdr2(const char *avi_path)
         e = mciSendStringA("window mv state hide", ret, sizeof ret, NULL);
         CHECK(e == 0 && !IsWindowVisible(vh), "window state hide: err=%lu vis=%d", (unsigned long)e, (int)IsWindowVisible(vh));
 
-        /* window handle H & window handle default */
-        snprintf(cmd, sizeof cmd, "window mv handle %llu", (unsigned long long)(uintptr_t)host2);
+        /* window handle H (including zero-padded decimal — review #4) & window handle default */
+        snprintf(cmd, sizeof cmd, "window mv handle 000%llu", (unsigned long long)(uintptr_t)host2);
         e = mciSendStringA(cmd, ret, sizeof ret, NULL);
-        CHECK(e == 0, "window handle host2: %lu", (unsigned long)e);
+        CHECK(e == 0, "window handle zero-padded host2: %lu", (unsigned long)e);
         e = mciSendStringA("status mv window handle", ret, sizeof ret, NULL);
         HWND vh2 = (HWND)(uintptr_t)strtoull(ret, NULL, 10);
-        CHECK(e == 0 && vh2 == host2, "status window handle after reparent: err=%lu got=%p want=%p", (unsigned long)e, (void *)vh2, (void *)host2);
+        CHECK(e == 0 && vh2 == host2, "status window handle after zero-padded reparent: err=%lu got=%p want=%p", (unsigned long)e, (void *)vh2, (void *)host2);
+
+        /* review #4: reject leading-space/negative handle and overflowing signed coordinates */
+        CHECK(mciSendStringA("window mv handle \" -1\"", ret, sizeof ret, NULL) == MCIERR_BAD_INTEGER,
+              "window handle \" -1\" must be MCIERR_BAD_INTEGER");
+        CHECK(mciSendStringA("put mv destination at 99999999999999 0 10 10", ret, sizeof ret, NULL) == MCIERR_BAD_INTEGER,
+              "put destination overflow must be MCIERR_BAD_INTEGER");
+        CHECK(mciSendStringA("put mv destination at \" 10\" 0 10 10", ret, sizeof ret, NULL) == MCIERR_BAD_INTEGER,
+              "put destination leading space must be MCIERR_BAD_INTEGER");
 
         e = mciSendStringA("window mv handle default", ret, sizeof ret, NULL);
         CHECK(e == 0, "window handle default: %lu", (unsigned long)e);
@@ -601,6 +692,14 @@ static void test_sdr2(const char *avi_path)
 
         CHECK(mciSendStringA("close mv", ret, sizeof ret, NULL) == 0, "close mv");
     }
+
+    /* review #5: digitalvideo-only status keywords must not collide with waveaudio items (0x4001 = FORMATTAG) */
+    CHECK(mciSendStringA("open new type waveaudio alias wv_sdr2", ret, sizeof ret, NULL) == 0, "open waveaudio");
+    e = mciSendStringA("status wv_sdr2 window handle", ret, sizeof ret, NULL);
+    CHECK(e == MCIERR_BAD_CONSTANT, "waveaudio status window handle must fail 290, got %lu '%s'", (unsigned long)e, ret);
+    e = mciSendStringA("status wv_sdr2 frame rate", ret, sizeof ret, NULL);
+    CHECK(e == MCIERR_BAD_CONSTANT, "waveaudio status frame rate must fail 290, got %lu '%s'", (unsigned long)e, ret);
+    CHECK(mciSendStringA("close wv_sdr2", ret, sizeof ret, NULL) == 0, "close waveaudio");
 
     DestroyWindow(host1);
     DestroyWindow(host2);

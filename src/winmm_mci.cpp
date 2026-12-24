@@ -29,6 +29,8 @@
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
 #endif
+#include <errno.h>
+#include <limits.h>
 #include <time.h>
 #include <string>
 #include <vector>
@@ -1625,17 +1627,23 @@ bool parse_int(const str &s, DWORD *v)
 }
 bool parse_ptr(const str &s, uintptr_t *v)
 {
-    if (s.empty() || s[0] == '-' || s[0] == '+') return false;
-    char *end; unsigned long long x = strtoull(s.c_str(), &end, 0);
-    if (*end) return false;
+    if (s.empty() || s[0] < '0' || s[0] > '9') return false;
+    int base = (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) ? 16 : 10;
+    if (base == 16 && !((s[2] >= '0' && s[2] <= '9') || (s[2] >= 'a' && s[2] <= 'f') || (s[2] >= 'A' && s[2] <= 'F'))) return false;
+    errno = 0; char *end = nullptr;
+    unsigned long long x = strtoull(s.c_str(), &end, base);
+    if (*end || errno == ERANGE || x > UINTPTR_MAX) return false;
     *v = (uintptr_t)x;
     return true;
 }
 bool parse_signed(const str &s, LONG *v)
 {
     if (s.empty()) return false;
-    char *end; long x = strtol(s.c_str(), &end, 10);
-    if (*end) return false;
+    size_t d0 = (s[0] == '-' || s[0] == '+') ? 1 : 0;
+    if (d0 >= s.size() || s[d0] < '0' || s[d0] > '9') return false;
+    errno = 0; char *end = nullptr;
+    long long x = strtoll(s.c_str(), &end, 10);
+    if (*end || errno == ERANGE || x < INT32_MIN || x > INT32_MAX) return false;
     *v = (LONG)x;
     return true;
 }
@@ -1808,17 +1816,18 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
             else r = MCIERR_UNRECOGNIZED_KEYWORD;
             break;
         case MCI_STATUS: {
-            static const struct { const char *a, *b, *c; DWORD item; int rt; } items[] = {
-                { "position", nullptr, nullptr, MCI_STATUS_POSITION, R_INT }, { "length", nullptr, nullptr, MCI_STATUS_LENGTH, R_INT },
-                { "number", "of", "tracks", MCI_STATUS_NUMBER_OF_TRACKS, R_INT }, { "mode", nullptr, nullptr, MCI_STATUS_MODE, R_MODE },
-                { "media", "present", nullptr, MCI_STATUS_MEDIA_PRESENT, R_BOOL }, { "time", "format", nullptr, MCI_STATUS_TIME_FORMAT, R_FORMAT },
-                { "ready", nullptr, nullptr, MCI_STATUS_READY, R_BOOL }, { "current", "track", nullptr, MCI_STATUS_CURRENT_TRACK, R_INT },
-                { "format", "tag", nullptr, MCI_WAVE_STATUS_FORMATTAG, R_INT }, { "channels", nullptr, nullptr, MCI_WAVE_STATUS_CHANNELS, R_INT },
-                { "samplespersec", nullptr, nullptr, MCI_WAVE_STATUS_SAMPLESPERSEC, R_INT }, { "bytespersec", nullptr, nullptr, MCI_WAVE_STATUS_AVGBYTESPERSEC, R_INT },
-                { "alignment", nullptr, nullptr, MCI_WAVE_STATUS_BLOCKALIGN, R_INT }, { "bitspersample", nullptr, nullptr, MCI_WAVE_STATUS_BITSPERSAMPLE, R_INT },
-                { "level", nullptr, nullptr, MCI_WAVE_STATUS_LEVEL, R_INT }, { "tempo", nullptr, nullptr, MCI_SEQ_STATUS_TEMPO, R_INT },
-                { "port", nullptr, nullptr, MCI_SEQ_STATUS_PORT, R_INT }, { "volume", nullptr, nullptr, 0x4019, R_INT },
-                { "window", "handle", nullptr, 0x4001, R_INT }, { "frame", "rate", nullptr, MCI_DGV_STATUS_FRAME_RATE, R_INT },
+            static const struct { const char *a, *b, *c; DWORD item; int rt; UINT dt; } items[] = {
+                { "position", nullptr, nullptr, MCI_STATUS_POSITION, R_INT, 0 }, { "length", nullptr, nullptr, MCI_STATUS_LENGTH, R_INT, 0 },
+                { "number", "of", "tracks", MCI_STATUS_NUMBER_OF_TRACKS, R_INT, 0 }, { "mode", nullptr, nullptr, MCI_STATUS_MODE, R_MODE, 0 },
+                { "media", "present", nullptr, MCI_STATUS_MEDIA_PRESENT, R_BOOL, 0 }, { "time", "format", nullptr, MCI_STATUS_TIME_FORMAT, R_FORMAT, 0 },
+                { "ready", nullptr, nullptr, MCI_STATUS_READY, R_BOOL, 0 }, { "current", "track", nullptr, MCI_STATUS_CURRENT_TRACK, R_INT, 0 },
+                { "format", "tag", nullptr, MCI_WAVE_STATUS_FORMATTAG, R_INT, 0 }, { "channels", nullptr, nullptr, MCI_WAVE_STATUS_CHANNELS, R_INT, 0 },
+                { "samplespersec", nullptr, nullptr, MCI_WAVE_STATUS_SAMPLESPERSEC, R_INT, 0 }, { "bytespersec", nullptr, nullptr, MCI_WAVE_STATUS_AVGBYTESPERSEC, R_INT, 0 },
+                { "alignment", nullptr, nullptr, MCI_WAVE_STATUS_BLOCKALIGN, R_INT, 0 }, { "bitspersample", nullptr, nullptr, MCI_WAVE_STATUS_BITSPERSAMPLE, R_INT, 0 },
+                { "level", nullptr, nullptr, MCI_WAVE_STATUS_LEVEL, R_INT, 0 }, { "tempo", nullptr, nullptr, MCI_SEQ_STATUS_TEMPO, R_INT, 0 },
+                { "port", nullptr, nullptr, MCI_SEQ_STATUS_PORT, R_INT, 0 }, { "volume", nullptr, nullptr, 0x4019, R_INT, 0 },
+                { "window", "handle", nullptr, 0x4001, R_INT, MCI_DEVTYPE_DIGITAL_VIDEO },
+                { "frame", "rate", nullptr, MCI_DGV_STATUS_FRAME_RATE, R_INT, MCI_DEVTYPE_DIGITAL_VIDEO },
             };
             if (ps.is("track")) { if ((r = num_arg(&pb.status.dwTrack))) break; flags |= MCI_TRACK; break; }
             if (ps.is("start")) { flags |= MCI_STATUS_START; ps.i++; break; }
@@ -1827,6 +1836,7 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
             if (d && d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO && ps.is("right")) { flags |= 0x100000; ps.i++; break; }
             bool hit = false;
             for (auto &it : items) {
+                if (it.dt && (!d || d->devtype != it.dt)) continue;
                 size_t n = it.c ? 3 : it.b ? 2 : 1;
                 if (ps.i + n > ps.t.size() || !ieq(ps.t[ps.i].s, it.a) || (it.b && !ieq(ps.t[ps.i + 1].s, it.b)) || (it.c && !ieq(ps.t[ps.i + 2].s, it.c))) continue;
                 if (flags & MCI_STATUS_ITEM) { r = MCIERR_FLAGS_NOT_COMPATIBLE; hit = true; break; }
