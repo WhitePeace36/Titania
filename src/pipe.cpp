@@ -30,6 +30,7 @@
 #include "util/fd_io.h"
 #include "util/sd_tail.h"
 #include "util/poll_eintr.h"
+#include "util/run_dir.h"
 #include "util/rwlock.h"
 #include "util/sleep_flag.h"
 #include "nt_io.h"
@@ -382,13 +383,8 @@ std::vector<ns *> nss;
 
 std::string pipe_dir(void)
 {
-    const char *rt = getenv("XDG_RUNTIME_DIR");
-    if (rt && *rt && tt_safe_parent_dir(rt)) {
-        std::string d = std::string(rt) + "/titania-pipes";
-        if (tt_private_dir(d.c_str())) return d;
-    }
     char b[PATH_MAX];
-    return tt_tmp_private_dir("titania-pipes", b, sizeof b) ? b : "/nonexistent/titania-pipes";   /* none: no pipe opens */
+    return tt_shared_run_dir("titania-pipes", b, sizeof b) ? b : "/nonexistent/titania-pipes";   /* none: no pipe opens */
 }
 /* <dir>/<hash of the lowercased name>: any name fits sun_path, "a/b" and "a\b" stay apart */
 std::string pipe_base(const char *name)
@@ -3794,6 +3790,45 @@ static inline bool pipe_dbg_budget(DWORD err = 0)
 static constexpr off_t PIPE_SD_OFF_ = (sizeof(ns_page) + 4095) & ~(size_t)4095;   /* behind the namespace's page */
 extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
 extern DWORD tt_sd_buf_access_check(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, DWORD *granted_out);
+/* The pipes of ended processes that nobody made again, once in a process that makes pipes itself (bug: a namespace file and a socket
+ * for each stayed in memory until the logout): a file whose instances are all dead goes as release_instance removes it, under the
+ * guard, its sockets first, since a new server of the name makes a new file and may bind some at once. In doubt it stays. */
+static void pipes_sweep(void)
+{
+    const std::string dir = pipe_dir() + "/";
+    std::vector<std::string> all;
+    if (DIR *d = opendir(dir.c_str())) {
+        while (struct dirent *e = readdir(d)) if (e->d_name[0] != '.') all.push_back(e->d_name);
+        closedir(d);
+    }
+    std::sort(all.begin(), all.end());
+    for (const std::string &ns_file : all) {
+        if (ns_file.size() != 19 || ns_file.compare(16, 3, ".ns")) continue;
+        const std::string path = dir + ns_file, own = ns_file.substr(0, 17);   /* "<hash>." */
+        const int fd = open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) continue;
+        tt_nosuspend_enter();
+        if (lk(fd, F_OFD_SETLK, F_WRLCK, 0)) {
+            struct stat a, b;
+            struct flock f = {};
+            f.l_type = F_WRLCK; f.l_whence = SEEK_SET; f.l_start = 1; f.l_len = NSLOTS;   /* any slot alive */
+            std::vector<const std::string *> socks;
+            bool dead = !fstat(fd, &a) && !lstat(path.c_str(), &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev &&
+                        !fcntl(fd, F_OFD_GETLK, &f) && f.l_type == F_UNLCK;
+            for (auto i = std::lower_bound(all.begin(), all.end(), own); dead && i != all.end() && !i->compare(0, own.size(), own); ++i) {
+                if (!i->compare(own.size(), 3, "pw.")) dead = false;   /* a message somebody may still read */
+                else if (*i != ns_file) socks.push_back(&*i);
+            }
+            if (dead) {
+                for (const std::string *k : socks) unlink((dir + *k).c_str());
+                unlink(path.c_str());
+            }
+            lk(fd, F_OFD_SETLK, F_UNLCK, 0);
+        }
+        tt_nosuspend_leave();
+        close(fd);
+    }
+}
 static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD pipe_mode, DWORD max_inst, DWORD out_size, DWORD in_size, DWORD timeout, void *sa, bool must_exist, DWORD nt_access = 0)
 {
     DWORD access = open_mode & 3;
@@ -3820,6 +3855,8 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
         if (pipe_dbg_budget((DWORD)ne)) { int se = errno; TT_TRACE("CreateNamedPipeW('%s') bad name -> err=%u\n", u.c_str() ? u.c_str() : "", (unsigned)ne); errno = se; }
         tt_set_last_error(ne); return INVALID_HANDLE_VALUE;
     }
+    static bool swept;
+    if (!__atomic_load_n(&swept, __ATOMIC_RELAXED) && !__atomic_exchange_n(&swept, true, __ATOMIC_RELAXED)) pipes_sweep();
     ns *n = ns_open_guarded(pipe_base(name), true);
     if (!n) {
         if (pipe_dbg_budget(1450))
