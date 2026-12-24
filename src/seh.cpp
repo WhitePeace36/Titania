@@ -4772,26 +4772,29 @@ static uint64_t fault_mask;   /* the signals that wait while a fault is handled 
 }
 [[gnu::no_stack_protector]] bool tt_sig_wait(int sig, siginfo_t *si, void *ucv)
 {
+    if (sig == SIGSYS) return false;
     ucontext_t *const uc = (ucontext_t *)ucv;
     greg_t *const g = uc->uc_mcontext.gregs;
     const uintptr_t pc = (uintptr_t)g[REG_RIP], sp = (uintptr_t)g[REG_RSP];
     tt_sig_top *const top = tt_sig_top_of(ucv);
     ucontext_t *trap = nullptr;
+    bool in_go = false;
     if (pc >= (uintptr_t)tt_trap_entry && pc < (uintptr_t)tt_trap_noted) trap = (ucontext_t *)g[REG_RDX];
     else if (pc >= (uintptr_t)tt_trap_go && pc < (uintptr_t)tt_trap_go_end) {   /* half out: by rt_sigreturn after all */
         trap = (ucontext_t *)(pc < (uintptr_t)tt_trap_go_sp ? (uintptr_t)g[REG_RDI] : sp);
         g[REG_RSP] = (greg_t)trap;
         g[REG_RIP] = ((const greg_t *)trap)[-1];   /* (the handler's return address: libc's __restore_rt) */
-        top->trap = 0;
+        in_go = true;
     } else if (pc == (uintptr_t)tt_trap_go_end) { g[REG_RIP] = (greg_t)tt_trap_target; return false; }   /* out but for the jump */
     else if (top && sp < top->trap && sp >= (uintptr_t)uc->uc_stack.ss_sp) trap = (ucontext_t *)top->trap;
-    if (!trap || sig == SIGSYS) return false;
+    if (!trap) return false;
     trap->uc_link = trap;
     uint64_t m;
     memcpy(&m, &uc->uc_sigmask, sizeof m);   /* (the kernel's 64 bits; its siginfo follows them) */
     m |= fault_mask;
     memcpy(&uc->uc_sigmask, &m, sizeof m);
     syscall(SYS_rt_sigprocmask, SIG_BLOCK, &fault_mask, NULL, sizeof fault_mask);
+    if (in_go && top) top->trap = 0;
     while (syscall(SYS_rt_tgsigqueueinfo, getpid(), (pid_t)syscall(SYS_gettid), sig, si) < 0 && errno == EAGAIN) {}   /* (another process of the user took the place this one just left) */
     return true;
 }

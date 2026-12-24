@@ -1039,7 +1039,6 @@ tt_trap_noted:
 tt_trap_go:
     cmpq $0, 8(%rdi)
     jne 1f
-    movq $0, 56(%rsi)
     movq 224(%rdi), %rcx               /* fpregs, all the parts the kernel saved: _fpx_sw_bytes.xfeatures */
     movl 472(%rcx), %eax
     movl 476(%rcx), %edx
@@ -1054,12 +1053,13 @@ tt_trap_go:
     movq 80(%rdi), %r13
     movq 88(%rdi), %r14
     movq 96(%rdi), %r15
-    movq 112(%rdi), %rsi
     movq 120(%rdi), %rbp
     movq 128(%rdi), %rbx
     movq 136(%rdi), %rdx
     movq 144(%rdi), %rax
     movq 152(%rdi), %rcx
+    movq $0, 56(%rsi)
+    movq 112(%rdi), %rsi
     movq %rdi, %rsp
 tt_trap_go_sp:
     movq 104(%rsp), %rdi
