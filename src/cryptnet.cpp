@@ -371,7 +371,7 @@ struct NegEntry {
 pthread_mutex_t g_neg_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<std::string, NegEntry> g_neg_cache;
 
-uint64_t mono_ms_early()
+uint64_t mono_ms()
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -380,7 +380,7 @@ uint64_t mono_ms_early()
 
 bool neg_cache_hit(const std::string &key, DWORD *err_out)
 {
-    const uint64_t now = mono_ms_early();
+    const uint64_t now = mono_ms();
     tt::ScopedLock lk(g_neg_cache_mu);
     auto it = g_neg_cache.find(key);
     if (it == g_neg_cache.end()) return false;
@@ -394,7 +394,7 @@ bool neg_cache_hit(const std::string &key, DWORD *err_out)
 
 void neg_cache_put(const std::string &key, DWORD err)
 {
-    const uint64_t now = mono_ms_early();
+    const uint64_t now = mono_ms();
     tt::ScopedLock lk(g_neg_cache_mu);
     if (g_neg_cache.size() >= NEG_CACHE_MAX && g_neg_cache.find(key) == g_neg_cache.end()) {
         for (auto it = g_neg_cache.begin(); it != g_neg_cache.end();) {
@@ -846,8 +846,6 @@ const CERT_CONTEXT *resolve_issuer_cert(const CERT_CONTEXT *cert, DWORD idx, DWO
     if (cert_is_self_signed_verified(cert)) return pdup(cert);
     return nullptr;
 }
-
-uint64_t mono_ms() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
 
 uint64_t asn1_time_to_ft(const ASN1_TIME *t)
 {
@@ -1353,10 +1351,11 @@ static WINAPI BOOL tt_CryptGetTimeValidObject(const char *pszTimeValidOid, void 
                 if (!crl_valid_at((const CRL_CONTEXT *)obj, when)) {
                     crl_free((const CRL_CONTEXT *)obj);
                     obj = nullptr;
-                    /* a stale cached copy: fetch it afresh (unless the caller keeps to the cache, or the stale
-                     * copy just came off the wire) */
+                    /* a stale cached copy: fetch it afresh (unless the caller keeps to the cache, the URL is
+                     * negatively cached, or the stale copy just came off the wire) */
                     now = mono_ms();
                     if (!cached || (f & CRYPT_CACHE_ONLY_RETRIEVAL_) || now >= deadline ||
+                        (!(f & CRYPT_WIRE_ONLY_RETRIEVAL_) && neg_cache_hit(w2u(arr->rgwszUrl[i]), nullptr)) ||
                         !retrieve_object_by_url_impl(arr->rgwszUrl[i], ctx_oid, f | CRYPT_WIRE_ONLY_RETRIEVAL_, (DWORD)(deadline - now), &obj, nullptr, false) ||
                         !obj || !crl_valid_at((const CRL_CONTEXT *)obj, when)) {
                         if (obj) crl_free((const CRL_CONTEXT *)obj);

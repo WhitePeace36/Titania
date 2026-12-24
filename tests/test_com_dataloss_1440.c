@@ -161,6 +161,15 @@ static void test_tda1(const WCHAR *src_override)
     CloseHandle(hlk);
     CHECK(file_holds(lk, old_s, (DWORD)strlen(old_s)), "tda1 locked target preserved");
 
+    /* Target open with FILE_SHARE_READ|FILE_SHARE_WRITE (no FILE_SHARE_DELETE) must also fail and stay intact */
+    hlk = CreateFileW(lk, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                      NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(hlk != INVALID_HANDLE_VALUE, "tda1 open share_rw no_share_delete");
+    hr = dlW(NULL, url, lk, 0, NULL);
+    CHECK(FAILED(hr), "tda1 share_rw (no delete) target fails hr=0x%08lx", (unsigned long)hr);
+    CloseHandle(hlk);
+    CHECK(file_holds(lk, old_s, (DWORD)strlen(old_s)), "tda1 share_rw target preserved");
+
     DeleteFileW(src); DeleteFileW(dst); DeleteFileW(ro); DeleteFileW(lk);
 }
 
@@ -509,7 +518,7 @@ typedef struct {
     volatile LONG hits;
     const BYTE *crl_der;
     DWORD crl_len;
-    int blackhole;
+    volatile LONG blackhole;
 } RevServer;
 
 static DWORD WINAPI rev_server_thread(void *arg)
@@ -526,7 +535,7 @@ static DWORD WINAPI rev_server_thread(void *arg)
         SOCKET c = accept(srv->lsock, NULL, NULL);
         if (c == INVALID_SOCKET) continue;
         InterlockedIncrement(&srv->hits);
-        if (srv->blackhole) {
+        if (InterlockedCompareExchange(&srv->blackhole, 0, 0)) {
             if (nheld < 32) held[nheld++] = c;
             else closesocket(c);
         } else {
@@ -792,6 +801,84 @@ static void test_clr55b(void)
         CertFreeCertificateContext(leaf_dead);
     }
 
+    /* Part C: Stale disk-cached CRL must respect negative cache on wire refresh failure */
+    CRL_INFO stale_info;
+    memset(&stale_info, 0, sizeof stale_info);
+    stale_info.dwVersion = CRL_V2;
+    stale_info.SignatureAlgorithm = sigAlg;
+    stale_info.Issuer = ca->pCertInfo->Subject;
+    {
+        ULARGE_INTEGER tu, snu;
+        tu.LowPart = crl_info.ThisUpdate.dwLowDateTime;
+        tu.HighPart = crl_info.ThisUpdate.dwHighDateTime;
+        tu.QuadPart -= 2ULL * 86400ULL * 10000000ULL;
+        snu.QuadPart = tu.QuadPart + 86400ULL * 10000000ULL; /* expired 1 day ago */
+        stale_info.ThisUpdate.dwLowDateTime = tu.LowPart;
+        stale_info.ThisUpdate.dwHighDateTime = tu.HighPart;
+        stale_info.NextUpdate.dwLowDateTime = snu.LowPart;
+        stale_info.NextUpdate.dwHighDateTime = snu.HighPart;
+    }
+    DWORD stale_cb = 0;
+    BYTE *stale_der = NULL;
+    if (CryptSignAndEncodeCertificate(hProv, AT_SIGNATURE, X509_ASN_ENCODING, X509_CERT_CRL_TO_BE_SIGNED,
+                                      &stale_info, &sigAlg, NULL, NULL, &stale_cb) && stale_cb) {
+        stale_der = (BYTE *)malloc(stale_cb);
+        if (stale_der && CryptSignAndEncodeCertificate(hProv, AT_SIGNATURE, X509_ASN_ENCODING, X509_CERT_CRL_TO_BE_SIGNED,
+                                                       &stale_info, &sigAlg, NULL, stale_der, &stale_cb)) {
+            RevServer stale_srv;
+            memset(&stale_srv, 0, sizeof stale_srv);
+            stale_srv.crl_der = stale_der;
+            stale_srv.crl_len = stale_cb;
+            HANDLE th_stale = NULL;
+            unsigned short stale_port = 0;
+            if (start_server(&stale_srv, &th_stale, &stale_port) != INVALID_SOCKET) {
+                WCHAR stale_url[128];
+                swprintf(stale_url, 128, L"http://127.0.0.1:%u/stale.crl", (unsigned)stale_port);
+                HMODULE hcn = LoadLibraryA("cryptnet.dll");
+                typedef BOOL (WINAPI *pfn_RetrW)(LPCWSTR, LPCSTR, DWORD, DWORD, LPVOID *, HANDLE, void *, void *, void *);
+                pfn_RetrW retrW = (pfn_RetrW)(void *)GetProcAddress(hcn, "CryptRetrieveObjectByUrlW");
+                void *cached_crl = NULL;
+                CHECK(retrW && retrW(stale_url, CONTEXT_OID_CRL, 0, 500, &cached_crl, NULL, NULL, NULL, NULL) && cached_crl,
+                      "clr55b seed stale CRL into disk cache");
+                if (cached_crl) CertFreeCRLContext((PCCRL_CONTEXT)cached_crl);
+
+                /* Now turn the server into a blackhole while the expired CRL sits in the disk cache */
+                InterlockedExchange(&stale_srv.blackhole, 1);
+                PCCERT_CONTEXT leaf_stale = make_leaf_cert(hProv, ca, NULL, stale_url);
+                CHECK(leaf_stale != NULL, "clr55b leaf_stale");
+                if (leaf_stale) {
+                    CERT_REVOCATION_PARA rp;
+                    memset(&rp, 0, sizeof rp);
+                    rp.cbSize = sizeof rp;
+                    rp.pIssuerCert = ca;
+                    rp.dwUrlRetrievalTimeout = 250;
+                    CERT_REVOCATION_STATUS rs;
+                    void *ctxs[1] = { (void *)leaf_stale };
+
+                    LONG sh0 = stale_srv.hits;
+                    memset(&rs, 0, sizeof rs); rs.cbSize = sizeof rs;
+                    BOOL ok1 = CertVerifyRevocation(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, ctxs, 0, &rp, &rs);
+                    CHECK(!ok1 && stale_srv.hits > sh0, "clr55b stale-cache 1st refresh attempts wire (ok=%d hits=%ld)",
+                          ok1, (long)(stale_srv.hits - sh0));
+
+                    LONG sh1 = stale_srv.hits;
+                    memset(&rs, 0, sizeof rs); rs.cbSize = sizeof rs;
+                    ULONGLONG t0 = GetTickCount64();
+                    BOOL ok2 = CertVerifyRevocation(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, ctxs, 0, &rp, &rs);
+                    ULONGLONG dt2 = GetTickCount64() - t0;
+                    CHECK(!ok2 && dt2 < 100 && stale_srv.hits == sh1,
+                          "clr55b stale-cache 2nd refresh must hit negative cache (dt=%llums, wire_hits_delta=%ld)",
+                          (unsigned long long)dt2, (long)(stale_srv.hits - sh1));
+                    CertFreeCertificateContext(leaf_stale);
+                }
+                InterlockedExchange(&stale_srv.stop, 1);
+                closesocket(stale_srv.lsock);
+                if (th_stale) { WaitForSingleObject(th_stale, 3000); CloseHandle(th_stale); }
+            }
+        }
+        free(stale_der);
+    }
+
     InterlockedExchange(&bh_srv.stop, 1);
     InterlockedExchange(&crl_srv.stop, 1);
     closesocket(bh_srv.lsock);
@@ -1030,6 +1117,9 @@ static void test_scro4(void)
             CHECK(disp_get(pObj.pdispVal, L"Value", &r) == S_OK && r.vt == VT_I4 && r.lVal == 42,
                   "scro4 Param.Value");
             VariantClear(&r);
+            CHECK(disp_get(pObj.pdispVal, L"Size", &r) == S_OK && r.vt == VT_I4 && r.lVal == 4,
+                  "scro4 Param.Size must narrow ADO_LONGPTR to VT_I4 (vt=%u)", r.vt);
+            VariantClear(&r);
 
             VARIANT params;
             CHECK(disp_get(cmd, L"Parameters", &params) == S_OK && params.vt == VT_DISPATCH && params.pdispVal,
@@ -1071,6 +1161,9 @@ static void test_scro4(void)
         VariantClear(&v);
         CHECK(disp_get(rs, L"Sort", &r) == S_OK && r.vt == VT_BSTR && r.bstrVal && wcscmp(r.bstrVal, L"ColA ASC") == 0, "scro4 RS.get Sort");
         VariantClear(&r);
+        CHECK(disp_get(rs, L"RecordCount", &r) == S_OK && r.vt == VT_I4,
+              "scro4 RS.RecordCount must narrow ADO_LONGPTR to VT_I4 (vt=%u)", r.vt);
+        VariantClear(&r);
 
         VARIANT fields;
         CHECK(disp_get(rs, L"Fields", &fields) == S_OK && fields.vt == VT_DISPATCH && fields.pdispVal, "scro4 RS.Fields");
@@ -1102,6 +1195,12 @@ static void test_scro4(void)
                       "scro4 Field.Name");
                 VariantClear(&fv);
                 CHECK(disp_get(r.pdispVal, L"Type", &fv) == S_OK && fv.vt == VT_I4 && fv.lVal == 200, "scro4 Field.Type");
+                VariantClear(&fv);
+                CHECK(disp_get(r.pdispVal, L"DefinedSize", &fv) == S_OK && fv.vt == VT_I4 && fv.lVal == 32,
+                      "scro4 Field.DefinedSize must narrow ADO_LONGPTR to VT_I4 (vt=%u)", fv.vt);
+                VariantClear(&fv);
+                CHECK(disp_get(r.pdispVal, L"ActualSize", &fv) == S_OK && fv.vt == VT_I4,
+                      "scro4 Field.ActualSize must narrow ADO_LONGPTR to VT_I4 (vt=%u)", fv.vt);
                 VariantClear(&fv);
             }
             VariantClear(&r);

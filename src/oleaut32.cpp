@@ -1685,12 +1685,12 @@ static WINAPI __attribute__((no_stack_protector)) HRESULT tt_SafeArrayGetElement
         const VARIANT c = *(VARIANT *)cell, *from = out == cell ? (VARIANT *)cell : &c;   /* read first: out can lie over the cell */
         if (out != cell) tt_VariantInit((VARIANT *)out);
         if (!vt_calls(c.vt)) return tt_VariantCopy((VARIANT *)out, from);
-        return psa->cLocks >= 0xFFFF ? sa_get_full(psa) : sa_variant_copy_held(psa, (VARIANT *)out, from);
+        return sa_variant_copy_held(psa, (VARIANT *)out, from);
     }
     if (feat & FADF_RECORD) {   /* out: the caller's record (initialised by the copy) */
         IRecordInfo *ri = sa_rec(psa);
         if (!ri || !tt_mem_readable(cell, cb) || !tt_probe_com_iface(ri, 6, true)) return E_INVALIDARG;
-        return psa->cLocks >= 0xFFFF ? sa_get_full(psa) : sa_record_copy_held(psa, ri, cell, out);   /* out is the record info's business alone, as on Windows (bug: it was zeroed first, a fault for a pointer only RecordCopy understands) */
+        return sa_record_copy_held(psa, ri, cell, out);   /* out is the record info's business alone, as on Windows (bug: it was zeroed first, a fault for a pointer only RecordCopy understands) */
     }
     if (feat & FADF_BSTR) {
         if (!tt_mem_writable(out, sizeof(BSTR)) || !tt_mem_readable(cell, sizeof(BSTR))) return E_INVALIDARG;

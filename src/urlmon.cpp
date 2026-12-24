@@ -12485,6 +12485,14 @@ static WINAPI HRESULT tt_ZonesReInit(DWORD dwReserved)
     return S_OK;
 }
 
+static DWORD url_download_share_check(const char *unix_path)
+{
+    struct stat st;
+    bool dir = false;
+    if (tt_link_mark_get(unix_path, nullptr, &dir) && dir) return 267;   /* ERROR_DIRECTORY */
+    return stat(unix_path, &st) ? 0 : tt_share_check(st.st_dev, st.st_ino, 0x00010002u /* DELETE | FILE_WRITE_DATA */, 0);
+}
+
 static WINAPI HRESULT tt_URLDownloadToFileW(tt::IUnknown *pCaller, const WCHAR *szURL, const WCHAR *szFileName,
                                             DWORD dwReserved, IBindStatusCallback_ *lpfnCB)
 {
@@ -12519,7 +12527,7 @@ static WINAPI HRESULT tt_URLDownloadToFileW(tt::IUnknown *pCaller, const WCHAR *
         if (up) {
             local_unix = up;
             free(up);
-            if (tt_save_share_check(local_unix.c_str())) {
+            if (url_download_share_check(local_unix.c_str())) {
                 stm->Release();
                 return INET_E_CANNOT_CONNECT_;
             }
@@ -12543,7 +12551,7 @@ static WINAPI HRESULT tt_URLDownloadToFileW(tt::IUnknown *pCaller, const WCHAR *
         if (close(lfd) && SUCCEEDED(write_hr)) write_hr = E_FAIL_;
         stm->Release();
         if (SUCCEEDED(write_hr)) {
-            if (tt_save_share_check(local_unix.c_str()) || rename(beside.c_str(), local_unix.c_str()) != 0)
+            if (url_download_share_check(local_unix.c_str()) || rename(beside.c_str(), local_unix.c_str()) != 0)
                 write_hr = E_FAIL_;
         }
         if (FAILED(write_hr)) {

@@ -11,7 +11,6 @@
 #include "util/endian.h"
 #include "util/filetime.h"
 #include <algorithm>
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1037,38 +1036,10 @@ bool File::read_at(const std::vector<uint32_t> &secs, uint64_t off, void *buf, s
 
 /* STL-6: track which node snapshots apply() actually pushed to base so finish() never drops
  * writes/metadata changes made by guest code inside ILockBytes::WriteAt during Commit. */
-struct OvApplied {
-    std::shared_ptr<Buf> data;
-    Info inf;
-    bool data_applied = false;
-    bool info_applied = false;
-};
-static pthread_mutex_t g_ov_applied_mu = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<const Overlay *, std::unordered_map<uint32_t, OvApplied>> g_ov_applied;
-
 static bool info_meta_eq(const Info &a, const Info &b)
 {
     return a.name == b.name && a.state == b.state && a.ctime == b.ctime && a.mtime == b.mtime &&
            memcmp(a.clsid, b.clsid, 16) == 0;
-}
-static void ov_applied_clear(const Overlay *ov)
-{
-    tt::ScopedLock lk(g_ov_applied_mu);
-    g_ov_applied.erase(ov);
-}
-static void ov_applied_set_data(const Overlay *ov, uint32_t gen, const std::shared_ptr<Buf> &d)
-{
-    tt::ScopedLock lk(g_ov_applied_mu);
-    OvApplied &a = g_ov_applied[ov][gen];
-    a.data = d;
-    a.data_applied = true;
-}
-static void ov_applied_set_info(const Overlay *ov, uint32_t gen, const Info &inf)
-{
-    tt::ScopedLock lk(g_ov_applied_mu);
-    OvApplied &a = g_ov_applied[ov][gen];
-    a.inf = inf;
-    a.info_applied = true;
 }
 static bool ov_unshare_buf(std::shared_ptr<Buf> &p)
 {
@@ -1087,7 +1058,7 @@ Overlay::Overlay(Tree *b, uint32_t bn) : base(b), base_root(bn), base_gen(b->gen
 
 void Overlay::revert()
 {
-    ov_applied_clear(this);
+    applied.clear();
     uint32_t root_gen = nodes.empty() ? gen_next++ : nodes[0].gen;
     nodes.clear();
     Node r;
@@ -1289,12 +1260,12 @@ HRESULT Overlay::commit_new(uint32_t on, uint32_t bparent, Work &work)
     nodes[on].b = bn;
     Info inf_snap = nodes[on].inf;
     if ((hr = base->set_info(bn, full_set(inf_snap))) < 0) return hr;
-    ov_applied_set_info(this, og, inf_snap);
+    { Applied &a = applied[og]; a.inf = inf_snap; a.info_applied = true; }
     if (on >= nodes.size() || nodes[on].dead || nodes[on].gen != og) return S_OK;
     if (tp == T_STREAM) {
         if (nodes[on].own && nodes[on].data) {
             std::shared_ptr<Buf> dsnap = nodes[on].data;
-            ov_applied_set_data(this, og, dsnap);
+            { Applied &a = applied[og]; a.data = dsnap; a.data_applied = true; }
             if (dsnap->size() && (hr = base->write(bn, 0, dsnap->data(), dsnap->size())) < 0) return hr;
         }
     } else work.push_back({ on, bn });
@@ -1310,7 +1281,7 @@ HRESULT Overlay::commit_dir(uint32_t on, uint32_t bn, Work &work)
         Info inf_snap = nodes[on].inf;
         const uint32_t og = nodes[on].gen;
         if ((hr = base->set_info(bn, full_set(inf_snap))) < 0) return hr;
-        ov_applied_set_info(this, og, inf_snap);
+        Applied &a = applied[og]; a.inf = inf_snap; a.info_applied = true;
     }
     if (on >= nodes.size() || nodes[on].dead || !nodes[on].loaded) return S_OK;
     std::vector<uint32_t> bk, keep;
@@ -1350,14 +1321,14 @@ HRESULT Overlay::commit_dir(uint32_t on, uint32_t bn, Work &work)
             const uint32_t cg = nodes[c].gen;
             if (nodes[c].own && nodes[c].data) {
                 std::shared_ptr<Buf> dsnap = nodes[c].data;
-                ov_applied_set_data(this, cg, dsnap);
+                { Applied &a = applied[cg]; a.data = dsnap; a.data_applied = true; }
                 if ((hr = base->set_size(cb, dsnap->size())) < 0) return hr;
                 if (dsnap->size() && (hr = base->write(cb, 0, dsnap->data(), dsnap->size())) < 0) return hr;
             }
             if (c < nodes.size() && !nodes[c].dead && nodes[c].gen == cg && nodes[c].dirty) {
                 Info inf_snap = nodes[c].inf;
                 if ((hr = base->set_info(cb, full_set(inf_snap))) < 0) return hr;
-                ov_applied_set_info(this, cg, inf_snap);
+                Applied &a = applied[cg]; a.inf = inf_snap; a.info_applied = true;
             }
         } else work.push_back({ c, nodes[c].b });
     }
@@ -1367,7 +1338,7 @@ HRESULT Overlay::commit_dir(uint32_t on, uint32_t bn, Work &work)
 HRESULT Overlay::apply()
 {
     if (!base_alive()) return STG_E_REVERTED;
-    ov_applied_clear(this);
+    applied.clear();
     /* no recursion: nesting has no limit when the storages are created, so the commit must not have one either */
     Work work = { { 0, base_root } };
     while (!work.empty()) {
@@ -1381,15 +1352,8 @@ HRESULT Overlay::apply()
 /* committed: the base holds what apply() wrote; keep anything rewritten after apply() took it */
 void Overlay::finish()
 {
-    std::unordered_map<uint32_t, OvApplied> app;
-    {
-        tt::ScopedLock lk(g_ov_applied_mu);
-        auto it = g_ov_applied.find(this);
-        if (it != g_ov_applied.end()) {
-            app = std::move(it->second);
-            g_ov_applied.erase(it);
-        }
-    }
+    auto app = std::move(applied);
+    applied.clear();
     for (Node &n : nodes) {
         auto it = app.find(n.gen);
         if (n.dirty && it != app.end() && it->second.info_applied && info_meta_eq(n.inf, it->second.inf))
@@ -1404,7 +1368,7 @@ void Overlay::finish()
 
 void Overlay::undo(const std::vector<uint32_t> &b)
 {
-    ov_applied_clear(this);
+    applied.clear();
     for (size_t i = 0; i < nodes.size() && i < b.size(); i++) nodes[i].b = b[i];
     base_gen = base->gen(base_root);
 }
