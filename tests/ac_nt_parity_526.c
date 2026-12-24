@@ -269,6 +269,8 @@ static void test_rename_overflow(void)
     wcscpy(ren.FileName, L"ren_ovf_526_dst.tmp");
 
     IOSB_ io;
+    /* Windows 11 26100: x64 C000000D for all six; x86 C000000D for FFFFFFF0 and 80000000 only, with FFFFFFF4, F8, FC and FF the 32-bit
+     * layer ends the process (C0000409), and C000000D is Titania's own answer */
     static const ULONG bad_lens[] = { 0xFFFFFFF0u, 0xFFFFFFF4u, 0xFFFFFFF8u, 0xFFFFFFFCu, 0xFFFFFFFFu, 0x80000000u };
     for (size_t i = 0; i < sizeof bad_lens / sizeof bad_lens[0]; i++) {
         ren.FileNameLength = bad_lens[i];

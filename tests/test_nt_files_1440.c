@@ -108,12 +108,16 @@ static void below(const WCHAR *dir_, const WCHAR *other_)
     IS(pDelete(name(h, L"gone")), 0); HAS(at(dir, L"gone"), "-"); HAS(at(other, L"gone"), "there");
     CloseHandle(h);
 }
+/* the folder with all that is in it */
 static void clear(const WCHAR *dir_)
 {
     WCHAR dir[MAX_PATH]; WIN32_FIND_DATAW fd; HANDLE h;
     wcscpy(dir, dir_); h = FindFirstFileW(at(dir, L"*"), &fd);
     if (h != INVALID_HANDLE_VALUE) {
-        do if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileW(at(dir, fd.cFileName)); while (FindNextFileW(h, &fd));
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileW(at(dir, fd.cFileName));
+            else if (wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L"..")) clear(at(dir, fd.cFileName));
+        } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
     RemoveDirectoryW(dir);
@@ -261,7 +265,7 @@ static void iosb(void)
 
 static void full(void)
 {
-    HANDLE f = CreateFileW(at(D, L"f"), GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL); LONGLONG n = 64 << 20;
+    HANDLE f = CreateFileW(at(D, L"f"), GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL), rd = NULL, wr = NULL; LONGLONG n = 64 << 20;
     OK(f != INVALID_HANDLE_VALUE);
     IS(size_to(f, 19, n), 0xC000007F);
     SetLastError(0);
@@ -269,6 +273,12 @@ static void full(void)
     IS(size_of(f), 0);
     IS(size_to(f, 19, 65536), 0); IS(size_of(f), 0);   /* there is room for this */
     CloseHandle(f);
+    /* what has no space to reserve does not report a full disk (Titania's answers, Windows is not recorded: row NTF-5) */
+    f = CreateFileW(L"NUL", GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL); OK(f != INVALID_HANDLE_VALUE);
+    IS(size_to(f, 19, 65536), 0); n = 65536; OK(SetFileInformationByHandle(f, FileAllocationInfo, &n, sizeof n));
+    CloseHandle(f);
+    OK(CreatePipe(&rd, &wr, NULL, 0)); IS(size_to(wr, 19, 65536), 0);
+    CloseHandle(rd); CloseHandle(wr);
 }
 
 int main(int argc, char **argv)
@@ -291,6 +301,7 @@ int main(int argc, char **argv)
     else if (!strcmp(part, "iosb")) iosb();
     else if (!strcmp(part, "full")) full();
     else { printf("names, lengths, global, mapped, rights, iosb or full DIR\n"); return 2; }
+    if (argc < 3) { clear(D); IS(GetFileAttributesW(D), INVALID_FILE_ATTRIBUTES); }
     if (fails) printf("NT FILES 1440: %d failed\n", fails); else printf("NT FILES 1440 OK\n");
     return fails != 0;
 }
