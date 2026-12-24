@@ -5065,6 +5065,13 @@ run "test_exit_twice_1440 terminate (NCD-1: TerminateProcess of itself beside Ex
 run "test_exit_twice_1440 crash (the same for an access violation beside ExitProcess, a return from main and a second crash, and for two ExitProcess)" "EXIT TWICE crash OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_exit_twice_1440.exe crash
 run "test_exit_twice_1440 order (the same with a certain order: the other end comes while the first one is reported or cleans up; no DLL_PROCESS_DETACH after TerminateProcess and a crash)" "EXIT TWICE order OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_exit_twice_1440.exe order
 run "test_exit_twice_1440 others (... when ExitProcess is already stopping the threads, with a held stream and loader lock, beside a thread that cannot be stopped and the TerminateProcess of another process; a thread ended inside ExitProcess leaves the end to the next one)" "EXIT TWICE others OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_exit_twice_1440.exe others
+run "test_install_data_1440 dead (FCL-10: a killed installation: the next one puts back what was moved away or changed, not over a file changed since; what it cannot place stays in Config.Msi)" "INSTALL DATA dead OK" sh ../../tests/install_data.sh dead
+run "test_install_data_1440 beside (FC2R-4: the same with backups beside the files; the folder that only a backup kept goes after the commit)" "INSTALL DATA dead OK" sh ../../tests/install_data.sh beside
+run "test_install_data_1440 refused (FCL-11: no copy of a file can be made: the installation fails and the file stays as it was)" "INSTALL DATA refused OK" sh ../../tests/install_data.sh refused
+run "test_install_data_1440 regs (FCL-8, FC2R-5, DFULL-1: a registry value saved by advpack that cannot be put back stays saved, E_FAIL)" "INSTALL DATA regs OK" sh ../../tests/install_data.sh regs
+run "test_install_data_1440 numbers (FCL-9: the backups of two programs under one base name)" "INSTALL DATA numbers OK" sh ../../tests/install_data.sh numbers
+run "test_install_data_1440 sound (DFULL-1: mmio calls and mmioClose on a full disk)" "INSTALL DATA sound OK" sh ../../tests/install_data.sh sound
+run "test_install_data_1440 tasks (DFULL-1: a task or folder of the scheduler whose state cannot be saved)" "INSTALL DATA tasks OK" sh ../../tests/install_data.sh tasks
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

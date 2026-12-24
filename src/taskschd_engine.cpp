@@ -1157,11 +1157,8 @@ WINAPI void rpc_SchRpcCreateFolder(RPC_MESSAGE_ *msg)
                         at = x;
                     }
                     if (dirfd >= 0) close(dirfd);
-                    if (hr != S_OK) {
-                        for (size_t k = created.size(); k-- > 0;) rmdir(created[k].c_str());
-                    } else if (has_sddl && !sddl.empty()) {
-                        set_folder_sd(join_path(parts), sddl);
-                    }
+                    if (hr == S_OK && has_sddl && !sddl.empty() && !set_folder_sd(join_path(parts), sddl)) hr = TS_HR_WIN32(5);   /* (never a folder without its descriptor) */
+                    if (hr != S_OK) for (size_t k = created.size(); k-- > 0;) rmdir(created[k].c_str());
                 }
             }
         }
@@ -1538,8 +1535,12 @@ WINAPI void rpc_SchRpcRename(RPC_MESSAGE_ *msg)
                                 {
                                     StateLock lk;
                                     TaskState st = load_state(old_tp);
-                                    save_state(new_tp, st);
-                                    drop_state(old_tp);
+                                    if (save_state(new_tp, st)) drop_state(old_tp);
+                                    else {   /* without its hash and rights it is no task: back to the old name, whose state is still there */
+                                        hr = TS_HR_WIN32(5);
+                                        if (renameat2(ddfd, dst_p.back().c_str(), sdfd, src_p.back().c_str(), RENAME_NOREPLACE) != 0)
+                                            tt_log("task %s: its state could not be saved, nor its old name %s given back (errno %d)\n", new_tp.c_str(), old_tp.c_str(), errno);
+                                    }
                                 }
                                 /* Drop StateLock before update_armed()/request("reload") to avoid ABBA with service_main */
                                 update_armed();

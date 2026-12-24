@@ -2784,6 +2784,10 @@ static void test_rollback(const char *pkg, const char *pkg2)
     CHECK(rollback_starts == 1);
     MsiSetExternalUIA(NULL, 0, NULL);
     CHECK(!exists("C:\\Config.Msi\\tt4242-0") && !exists("C:\\Config.Msi\\ttAb12Cd"));
+    /* what was in them can be the only copy, and nothing tells its place: it is kept (FCL-10). Nothing else stays */
+    CHECK(file_text("C:\\Config.Msi\\tt4242-0-0.rbf", buf, sizeof buf) && !strcmp(buf, "orphan") && DeleteFileA("C:\\Config.Msi\\tt4242-0-0.rbf"));
+    CHECK(file_text("C:\\Config.Msi\\ttAb12Cd-3.rbf", buf, sizeof buf) && !strcmp(buf, "orphan") && DeleteFileA("C:\\Config.Msi\\ttAb12Cd-3.rbf"));
+    CHECK(RemoveDirectoryA("C:\\Config.Msi"));
     check_nothing_installed(__LINE__);
     CHECK(exists(marker));
     DeleteFileA(marker);

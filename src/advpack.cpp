@@ -19,6 +19,7 @@
 #include "titania.h"
 #include "msi.h"
 #include "com_server.h"
+#include "util/reg_list.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -1196,11 +1197,12 @@ WINAPI LONG tt_AddDelBackupEntryW(const WCHAR *file_list, const WCHAR *backup_di
     static const char16_t sec[] = u"backup";
     static const char16_t val_add[] = u"-1,0,0,0,0,0,-1";
     const WCHAR *val = (flags & AADBE_ADD_ENTRY) ? (const WCHAR *)val_add : nullptr;
+    LONG hr = HR_S_OK;
     if (flags & (AADBE_ADD_ENTRY | AADBE_DEL_ENTRY)) {
-        for (const ustr &f : files) write_ini((const WCHAR *)sec, wc(f), val, wc(ini));
+        for (const ustr &f : files) if (!write_ini((const WCHAR *)sec, wc(f), val, wc(ini)) && val) hr = HR_E_FAIL;
     }
     set_attr(wc(ini), 0x03 /* FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN */);
-    return HR_S_OK;
+    return hr;
 }
 
 WINAPI LONG tt_AddDelBackupEntryA(const char *file_list, const char *backup_dir, const char *base_name, DWORD flags)
@@ -1251,20 +1253,22 @@ LONG file_save_restore_impl(const std::vector<ustr> *files, const ustr *dir, con
 
     if (!(flags & IE4_RESTORE)) {
         if (!files || files->empty()) { set_attr(wc(ini), 0x03); return HR_S_OK; }
-        /* Find next free backup index */
-        static std::atomic<uint32_t> bak_seq{1};
+        LONG hr = HR_S_OK;
+        uint32_t id = 1;   /* the next free number: the ones before are other programs' backups */
         for (const ustr &f : *files) {
             if (path_exists(f)) {
-                uint32_t id = bak_seq.fetch_add(1, std::memory_order_relaxed);
-                ustr bak = join_path(bdir, base + u"_" + msi::itos((int)id) + u".bak");
-                if (!copy_file(wc(f), wc(bak), FALSE)) { set_attr(wc(ini), 0x03); return HR_E_FAIL; }
-                write_ini((const WCHAR *)sec, wc(f), wc(bak), wc(ini));
+                ustr bak;
+                BOOL ok;
+                do bak = join_path(bdir, base + u"_" + msi::itos((int)id++) + u".bak");
+                while (!(ok = copy_file(wc(f), wc(bak), TRUE)) && last_err() == 80 /* ERROR_FILE_EXISTS */);
+                if (ok && !write_ini((const WCHAR *)sec, wc(f), wc(bak), wc(ini))) { del_file(wc(bak)); ok = FALSE; }
+                if (!ok) { set_attr(wc(ini), 0x03); return HR_E_FAIL; }
             } else if (flags & IE4_BACKNEW) {
-                write_ini((const WCHAR *)sec, wc(f), (const WCHAR *)marker_new, wc(ini));
+                if (!write_ini((const WCHAR *)sec, wc(f), (const WCHAR *)marker_new, wc(ini))) hr = HR_E_FAIL;
             }
         }
         set_attr(wc(ini), 0x03);
-        return HR_S_OK;
+        return hr;
     }
 
     /* Restore mode: preserve backup file and INI entry if copy/delete fails. */
@@ -2283,43 +2287,36 @@ bool reg_read_dw(HKEY hk, const char16_t *vname, DWORD &out)
     return true;
 }
 
+/* S_OK: the entry's value is back, and only then may the entry go: it can be the only copy */
 LONG reg_restore_entry(HKEY entry_key)
 {
     ustr root_s, subkey, vname;
     DWORD existed = 0, vtype = 0;
-    if (!reg_read_sz(entry_key, u"Root", root_s) || !reg_read_sz(entry_key, u"SubKey", subkey)) return HR_E_FAIL;
-    reg_read_sz(entry_key, u"ValueName", vname);
-    reg_read_dw(entry_key, u"Existed", existed);
-    reg_read_dw(entry_key, u"Type", vtype);
+    if (!reg_read_sz(entry_key, u"Root", root_s) || !reg_read_sz(entry_key, u"SubKey", subkey) || !reg_read_sz(entry_key, u"ValueName", vname) ||
+        !reg_read_dw(entry_key, u"Existed", existed) || !reg_read_dw(entry_key, u"Type", vtype)) return HR_E_FAIL;
     HKEY root = parse_root_key(root_s);
     if (!root) return HR_E_FAIL;
 
     auto reg_create = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY *, DWORD *)>("RegCreateKeyExW");
     auto reg_open = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, DWORD, HKEY *)>("RegOpenKeyExW");
     auto reg_set = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)>("RegSetValueExW");
-    auto reg_query = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("RegQueryValueExW");
     auto reg_delv = adv<LONG (WINAPI *)(HKEY, const WCHAR *)>("RegDeleteValueW");
     auto reg_close = adv<LONG (WINAPI *)(HKEY)>("RegCloseKey");
 
+    LONG e;
+    HKEY dst = nullptr;
     if (existed) {
-        DWORD dsz = 0, dt = 0;
-        std::vector<BYTE> data;
-        if (reg_query(entry_key, (const WCHAR *)u"Data", nullptr, &dt, nullptr, &dsz) == 0 && dsz <= (4u << 20)) {
-            data.resize(dsz);
-            if (dsz) reg_query(entry_key, (const WCHAR *)u"Data", nullptr, &dt, data.data(), &dsz);
-        }
-        HKEY dst = nullptr;
+        std::vector<uint8_t> data;
+        if (tt_reg_nt_query_value(entry_key, u"Data", nullptr, &data, nullptr) != 0) return HR_E_FAIL;
         if (reg_create(root, wc(subkey), 0, nullptr, 0, 0x20006, nullptr, &dst, nullptr) != 0) return HR_E_FAIL;
-        reg_set(dst, vname.empty() ? nullptr : wc(vname), 0, vtype, data.empty() ? nullptr : data.data(), dsz);
-        reg_close(dst);
+        e = reg_set(dst, vname.empty() ? nullptr : wc(vname), 0, vtype, data.empty() ? nullptr : data.data(), (DWORD)data.size());
     } else {
-        HKEY dst = nullptr;
-        if (reg_open(root, wc(subkey), 0, 0x20006, &dst) == 0 && dst) {
-            reg_delv(dst, vname.empty() ? nullptr : wc(vname));
-            reg_close(dst);
-        }
+        if ((e = reg_open(root, wc(subkey), 0, 0x20006, &dst)) != 0 || !dst) return e == 5 /* ERROR_ACCESS_DENIED */ ? HR_E_FAIL : HR_S_OK;
+        e = reg_delv(dst, vname.empty() ? nullptr : wc(vname));
+        if (tt_reg_gone(e)) e = 0;
     }
-    return HR_S_OK;
+    reg_close(dst);
+    return e ? HR_E_FAIL : HR_S_OK;
 }
 
 WINAPI LONG tt_RegSaveRestoreW(HANDLE hwnd, const WCHAR *title, HKEY hk_backup, const WCHAR *root_str,
@@ -2336,34 +2333,42 @@ WINAPI LONG tt_RegSaveRestoreW(HANDLE hwnd, const WCHAR *title, HKEY hk_backup, 
     auto reg_create = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY *, DWORD *)>("RegCreateKeyExW");
     auto reg_open = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, DWORD, HKEY *)>("RegOpenKeyExW");
     auto reg_set = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)>("RegSetValueExW");
-    auto reg_query = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("RegQueryValueExW");
     auto reg_enum = adv<LONG (WINAPI *)(HKEY, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *)>("RegEnumKeyExW");
     auto reg_deltree = adv<LONG (WINAPI *)(HKEY, const WCHAR *)>("RegDeleteTreeW");
     auto reg_close = adv<LONG (WINAPI *)(HKEY)>("RegCloseKey");
 
     if (!(flags & IE4_RESTORE)) {
-        DWORD existed = 0, vtype = 0, dsz = 0;
-        std::vector<BYTE> data;
+        /* what is there and cannot be read is not "was not there": the restore would delete it */
+        DWORD existed = 0, vtype = 0, disp = 0;
+        std::vector<uint8_t> data;
         HKEY src = nullptr;
-        if (reg_open(root, wc(subkey), 0, 0x20019, &src) == 0 && src) {
-            if (reg_query(src, val_str ? wc(vname) : nullptr, nullptr, &vtype, nullptr, &dsz) == 0 && dsz <= (4u << 20)) {
-                data.resize(dsz);
-                if (!dsz || reg_query(src, val_str ? wc(vname) : nullptr, nullptr, &vtype, data.data(), &dsz) == 0)
-                    existed = 1;
-            }
+        LONG e = reg_open(root, wc(subkey), 0, 0x20019, &src);
+        if (e == 5 /* ERROR_ACCESS_DENIED */) return HR_E_FAIL;
+        if (e == 0 && src) {
+            e = tt_reg_nt_query_value(src, vname, &vtype, &data, nullptr);
             reg_close(src);
+            if (e && !tt_reg_gone(e)) return HR_E_FAIL;
+            existed = !e;
         }
-        ustr slot = reg_backup_slot_name(next_reg_backup_slot(hk_backup));
+        ustr slot;
         HKEY ek = nullptr;
-        if (reg_create(hk_backup, wc(slot), 0, nullptr, 0, 0x20006, nullptr, &ek, nullptr) != 0) return HR_E_FAIL;
-        reg_set(ek, (const WCHAR *)u"Root", 0, 1, (const BYTE *)root_s.c_str(), (DWORD)((root_s.size() + 1) * sizeof(WCHAR)));
-        reg_set(ek, (const WCHAR *)u"SubKey", 0, 1, (const BYTE *)subkey.c_str(), (DWORD)((subkey.size() + 1) * sizeof(WCHAR)));
-        reg_set(ek, (const WCHAR *)u"ValueName", 0, 1, (const BYTE *)vname.c_str(), (DWORD)((vname.size() + 1) * sizeof(WCHAR)));
-        reg_set(ek, (const WCHAR *)u"Existed", 0, 4, (const BYTE *)&existed, sizeof(DWORD));
-        reg_set(ek, (const WCHAR *)u"Type", 0, 4, (const BYTE *)&vtype, sizeof(DWORD));
-        if (existed) reg_set(ek, (const WCHAR *)u"Data", 0, 3 /* REG_BINARY */, data.empty() ? nullptr : data.data(), dsz);
+        for (uint32_t id = next_reg_backup_slot(hk_backup);; id++) {
+            slot = reg_backup_slot_name(id);
+            if (reg_create(hk_backup, wc(slot), 0, nullptr, 0, 0x20006, nullptr, &ek, &disp) != 0) return HR_E_FAIL;
+            if (disp == 1 /* REG_CREATED_NEW_KEY */) break;
+            reg_close(ek);   /* another program took the number meanwhile */
+        }
+        auto put = [&](const char16_t *n, DWORD type, const void *d, size_t len) { if (!e) e = reg_set(ek, (const WCHAR *)n, 0, type, (const BYTE *)d, (DWORD)len); };
+        e = 0;
+        put(u"Root", 1, root_s.c_str(), (root_s.size() + 1) * sizeof(WCHAR));
+        put(u"SubKey", 1, subkey.c_str(), (subkey.size() + 1) * sizeof(WCHAR));
+        put(u"ValueName", 1, vname.c_str(), (vname.size() + 1) * sizeof(WCHAR));
+        put(u"Existed", 4, &existed, sizeof(DWORD));
+        put(u"Type", 4, &vtype, sizeof(DWORD));
+        if (existed) put(u"Data", 3 /* REG_BINARY */, data.empty() ? nullptr : data.data(), data.size());
         reg_close(ek);
-        return HR_S_OK;
+        if (e) reg_deltree(hk_backup, wc(slot));
+        return e ? HR_E_FAIL : HR_S_OK;
     }
 
     /* Restore matching entries (LIFO) */
@@ -2375,6 +2380,7 @@ WINAPI LONG tt_RegSaveRestoreW(HANDLE hwnd, const WCHAR *title, HKEY hk_backup, 
         slots.push_back(wz(nm));
     }
     std::sort(slots.begin(), slots.end());
+    LONG hr = HR_S_OK;
     for (size_t i = slots.size(); i-- > 0; ) {
         HKEY ek = nullptr;
         if (reg_open(hk_backup, wc(slots[i]), 0, 0x20019, &ek) != 0) continue;
@@ -2385,11 +2391,12 @@ WINAPI LONG tt_RegSaveRestoreW(HANDLE hwnd, const WCHAR *title, HKEY hk_backup, 
             reg_read_sz(ek, u"ValueName", ev);
             match = ieq(ev, vname);
         }
-        if (match) reg_restore_entry(ek);
+        LONG r = match ? reg_restore_entry(ek) : HR_S_OK;
         reg_close(ek);
-        if (match && (flags & IE4_REMOVREGBKDATA)) reg_deltree(hk_backup, wc(slots[i]));
+        if (r != HR_S_OK) hr = r;
+        else if (match && (flags & IE4_REMOVREGBKDATA)) reg_deltree(hk_backup, wc(slots[i]));
     }
-    return HR_S_OK;
+    return hr;
 }
 
 WINAPI LONG tt_RegSaveRestoreA(HANDLE hwnd, const char *title, HKEY hk_backup, const char *root_str,
@@ -2420,15 +2427,17 @@ WINAPI LONG tt_RegRestoreAllW(HANDLE hwnd, WCHAR *title, HKEY hk_backup)
         slots.push_back(wz(nm));
     }
     std::sort(slots.begin(), slots.end());
+    LONG hr = HR_S_OK;
     for (size_t i = slots.size(); i-- > 0; ) {
         HKEY ek = nullptr;
         if (reg_open(hk_backup, wc(slots[i]), 0, 0x20019, &ek) == 0 && ek) {
-            reg_restore_entry(ek);
+            LONG r = reg_restore_entry(ek);
             reg_close(ek);
-            reg_deltree(hk_backup, wc(slots[i]));
+            if (r != HR_S_OK) hr = r;
+            else reg_deltree(hk_backup, wc(slots[i]));
         }
     }
-    return HR_S_OK;
+    return hr;
 }
 
 WINAPI LONG tt_RegRestoreAllA(HANDLE hwnd, char *title, HKEY hk_backup)
@@ -2453,6 +2462,7 @@ WINAPI LONG tt_RegSaveRestoreOnINFW(HANDLE hwnd, const WCHAR *title, const WCHAR
     auto find_first = sp<BOOL (WINAPI *)(void *, const WCHAR *, const WCHAR *, INFCONTEXT_ *)>("SetupFindFirstLineW");
     auto find_next = sp<BOOL (WINAPI *)(INFCONTEXT_ *, INFCONTEXT_ *)>("SetupFindNextLine");
 
+    LONG hr = HR_S_OK;   /* one line that fails does not keep the others from being saved or restored */
     auto process_reg_sec = [&](const ustr &rsec) -> LONG {
         INFCONTEXT_ c = {};
         if (!find_first(hinf, wc(rsec), nullptr, &c)) return HR_S_OK;
@@ -2463,7 +2473,8 @@ WINAPI LONG tt_RegSaveRestoreOnINFW(HANDLE hwnd, const WCHAR *title, const WCHAR
             HKEY parsed = parse_root_key(rroot);
             HKEY bak = (parsed == HKCU_) ? h_hkcu_bak : h_hklm_bak;
             if (!bak) continue;
-            tt_RegSaveRestoreW(hwnd, title, bak, wc(rroot), wc(rsub), has_v ? wc(rval) : nullptr, flags);
+            LONG r = tt_RegSaveRestoreW(hwnd, title, bak, wc(rroot), wc(rsub), has_v ? wc(rval) : nullptr, flags);
+            if (hr == HR_S_OK) hr = r;
         } while (find_next(&c, &c));
         return HR_S_OK;
     };
@@ -2475,7 +2486,7 @@ WINAPI LONG tt_RegSaveRestoreOnINFW(HANDLE hwnd, const WCHAR *title, const WCHAR
         iterate_sec_fields(hinf, sec, u"DelReg", process_reg_sec);
     }
     sp<void (WINAPI *)(void *)>("SetupCloseInfFile")(hinf);
-    return HR_S_OK;
+    return hr;
 }
 
 WINAPI LONG tt_RegSaveRestoreOnINFA(HANDLE hwnd, const char *title, const char *inf_file, const char *section,
