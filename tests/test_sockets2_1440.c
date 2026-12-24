@@ -2,7 +2,8 @@
  * One argument per run line:
  *   rest     what a non-blocking send has accepted arrives after closesocket, whatever then ends the process; without closesocket and
  *            with SO_LINGER the connection ends in an error, never in a clean end in the middle (q1440.rest.*)
- *   many     70 sockets with a rest, a thread that waits on the socket meanwhile, SO_LINGER as the program set it, the port is free
+ *   many     70 sockets with a rest, a thread that waits on the socket meanwhile, SO_LINGER as the program set it, the port is free,
+ *            closesocket with SO_LINGER and a rest while a second handle or a child has the socket too (q1440.linger.*)
  *   crowd    more rests than the channel to a late helper holds, then the end of the process (TITANIA_TEST_SEND_LATE)
  *   stall    the rest is given up after a time without progress, not after one in all (TITANIA_TEST_SEND_STALL)
  *   answers  gethostbyname of nothing (q1440.host.*), small datagrams (q1440.udp.*), a reset that wakes, select (q1440.select.*)
@@ -120,11 +121,30 @@ static void crowd(void)
     STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi = { 0 }; DWORD code = 0;
     GetModuleFileNameA(NULL, self, sizeof self); snprintf(cmd, sizeof cmd, "\"%s\" crowd-child %u", self, port_of(l));
     CHECK(CreateProcessA(self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "CreateProcess");
-    for (int i = 0; i < CROWD; i++) a[i] = accept(l, NULL, NULL);
+    for (int i = 0; i < CROWD; i++) a[i] = INVALID_SOCKET;
+    for (int i = 0; i < CROWD; i++) {
+        fd_set f; FD_ZERO(&f); FD_SET(l, &f); struct timeval tv = { 10, 0 };   /* (a child that ended early connects no more) */
+        int ready = select(0, &f, NULL, NULL, &tv); CHECK(ready == 1, "no connection %d", i);
+        if (ready != 1) break;
+        a[i] = accept(l, NULL, NULL);
+    }
     CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 7, "exit code %lu", code);
     for (int i = 0; i < CROWD; i++) { if (read_all(a[i], want, PART, &err) == PART && !err) whole++; closesocket(a[i]); }
     CHECK(whole == CROWD, "%d of %d whole", whole, CROWD);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread); closesocket(l); free(want);
+}
+/* exactly n bytes of a connection that stays open; -1: other bytes than sent */
+static int read_part(SOCKET s, const char *want, int n)
+{
+    static char b[1 << 18]; int got = 0, k; DWORD limit = 4000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char *)&limit, sizeof limit);
+    for (; got < n && (k = recv(s, b, n - got < (int)sizeof b ? n - got : (int)sizeof b, 0)) > 0; got += k) if (memcmp(b, want + got, (size_t)k)) return -1;
+    return got;
+}
+static BOOL close_later(SOCKET s)   /* the rest leaves in the background: 10035 until it has, at most 5 s */
+{
+    for (int i = 0; i < 500; i++, Sleep(10)) { if (!closesocket(s)) return TRUE; if (WSAGetLastError() != WSAEWOULDBLOCK) break; }
+    return FALSE;
 }
 static DWORD WINAPI receiver(void *p) { char b[4]; return (DWORD)recv((SOCKET)p, b, sizeof b, 0); }
 static void many(void)
@@ -139,7 +159,8 @@ static void many(void)
     HANDLE d; CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)c, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS), "DuplicateHandle");
     CHECK(!getsockopt((SOCKET)d, SOL_SOCKET, SO_LINGER, (char *)&g, &n) && g.l_onoff == 1 && g.l_linger == 5, "second handle: linger %d %d", g.l_onoff, g.l_linger);
     CloseHandle(d);
-    CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)c, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS) && !closesocket((SOCKET)d), "closesocket of one of two handles");   /* (nothing to wait for yet) */
+    CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)c, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS) && closesocket((SOCKET)d) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK, "closesocket of one of two handles");   /* (q1440.linger.DuplicateHandle) */
+    CHECK(CloseHandle(d), "CloseHandle");
     CHECK(closesocket(c) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK, "closesocket of the last one");
     BOOL dont = TRUE; CHECK(!setsockopt(c, SOL_SOCKET, SO_DONTLINGER, (char *)&dont, sizeof dont) && !getsockopt(c, SOL_SOCKET, SO_LINGER, (char *)&g, &n) && !g.l_onoff, "SO_DONTLINGER");
     CHECK(!setsockopt(c, SOL_SOCKET, SO_LINGER, (char *)&five, sizeof five) && !shutdown(c, SD_SEND) && read_all(s, want, PART, &err) == PART && !err, "end %d", err);
@@ -152,6 +173,21 @@ static void many(void)
     CHECK(select(0, &f, NULL, NULL, &tv) == 1 && recv(c, &b, 1, 0) == SOCKET_ERROR && WSAGetLastError() == WSAECONNRESET, "the reset"); Sleep(50);
     CHECK(!getsockopt(c, SOL_SOCKET, SO_LINGER, (char *)&g, &n) && !g.l_onoff && !g.l_linger, "after a reset: linger %d %d", g.l_onoff, g.l_linger);
     CHECK(!getsockopt(c, SOL_SOCKET, SO_DONTLINGER, (char *)&dont, &dn) && dont == 1, "after a reset: SO_DONTLINGER %d", dont); closesocket(c);
+    /* SO_LINGER and a rest: closesocket gives 10035 and the handle stays, whoever else has the socket; it closes once the peer has read (q1440.linger.*) */
+    c = connect_to(port_of(l)); s = accept(l, NULL, NULL);
+    CHECK(big_send(c, want, PART) && !setsockopt(c, SOL_SOCKET, SO_LINGER, (char *)&five, sizeof five) && DuplicateHandle(GetCurrentProcess(), (HANDLE)c, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS), "send");
+    CHECK(closesocket(c) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK, "closesocket beside a second handle");
+    CHECK(read_part(s, want, PART) == PART, "beside a second handle"); CHECK(close_later(c), "closesocket again");
+    CHECK(send((SOCKET)d, want, 2, 0) == 2 && !closesocket((SOCKET)d) && read_all(s, want, 2, &err) == 2 && !err, "the second handle: end %d", err); closesocket(s);
+    /* the same with a child that has inherited the handle (CreateProcess gives the rest 2 s in which the peer reads nothing) */
+    char self[MAX_PATH], cmd[MAX_PATH + 100]; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi = { 0 }; SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE }; HANDLE go = CreateEventA(&sa, TRUE, FALSE, NULL);
+    GetModuleFileNameA(NULL, self, sizeof self); snprintf(cmd, sizeof cmd, "\"%s\" hold %u", self, (unsigned)(UINT_PTR)go);
+    c = connect_to(port_of(l)); s = accept(l, NULL, NULL);
+    CHECK(big_send(c, want, PART) && !setsockopt(c, SOL_SOCKET, SO_LINGER, (char *)&five, sizeof five) && SetHandleInformation((HANDLE)c, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT), "send");
+    CHECK(CreateProcessA(self, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi), "CreateProcess");
+    CHECK(closesocket(c) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK, "closesocket of a socket that a child has too");
+    CHECK(read_part(s, want, PART) == PART, "a child has the socket too"); CHECK(close_later(c), "closesocket again"); SetEvent(go);
+    CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0, "the child"); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(go); closesocket(s);
     /* a thread waits in recv on the socket that is closed */
     c = connect_to(port_of(l)); s = accept(l, NULL, NULL);
     HANDLE t = CreateThread(NULL, 0, receiver, (void *)c, 0, NULL); Sleep(50);
@@ -364,6 +400,7 @@ int main(int argc, char **argv)
     const char *a = argc > 1 ? argv[1] : "";
     if (!strcmp(a, "child")) return child(ends + atoi(argv[2]), (USHORT)atoi(argv[3]), (HANDLE)(UINT_PTR)strtoul(argv[4], NULL, 10));
     if (!strcmp(a, "crowd-child")) return crowd_child((USHORT)atoi(argv[2]));
+    if (!strcmp(a, "hold")) return WaitForSingleObject((HANDLE)(UINT_PTR)strtoul(argv[2], NULL, 10), 20000) != WAIT_OBJECT_0;
     if (!strcmp(a, "rest")) rest();
     else if (!strcmp(a, "crowd")) crowd();
     else if (!strcmp(a, "many")) many();

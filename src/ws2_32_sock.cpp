@@ -751,7 +751,7 @@ WINAPI int tt_ws2::tt_closesocket(SOCKET h)
     if (!obj) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     if (__builtin_expect(tt_debug >= 2, 0)) TT_TRACE("closesocket(%p fd %d)\n", (void *)h, fd);
     tt_sock *cs = obj->u.file.sock;
-    if (cs && cs->nonblock && __atomic_load_n(&cs->snd_buf_len, __ATOMIC_ACQUIRE) && __atomic_load_n(&obj->handles, __ATOMIC_ACQUIRE) <= 1) {   /* the last handle would have to wait: the socket stays (run 24 q1440.rest.*.linger_5s) */
+    if (cs && cs->nonblock && __atomic_load_n(&cs->snd_buf_len, __ATOMIC_ACQUIRE)) {   /* it would have to wait: the handle stays, whatever other handles there are (run 25 q1440.linger.*) */
         tt::ScopedLock l(cs->m);
         if (cs->snd_buf && cs->snd_linger.l_onoff && cs->snd_linger.l_linger) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
     }
