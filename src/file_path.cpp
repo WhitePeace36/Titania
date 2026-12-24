@@ -1904,6 +1904,7 @@ uint32_t tt_drive_lists;   /* atomic: how often the drives or the disks (fingerp
 static WINAPI DWORD tt_GetLogicalDrives(void)
 {
     /* the links there are, not a look at each of 24 names */
+    const int saved = errno;   /* the program's: _getdrives keeps it */
     DWORD m = 0, links = 0;
     char dir[PATH_MAX];
     snprintf(dir, sizeof dir, "%s/dosdevices", tt_prefix);
@@ -1917,6 +1918,7 @@ static WINAPI DWORD tt_GetLogicalDrives(void)
         closedir(d);
     } else if (errno != ENOENT) links = ~0u;
     for (int i = 0; i < 26; i++) if ((i == 2 || i == 25 || (links >> i & 1) || tt_no_z_exe_drive_root((char)('a' + i))) && drive_present(i)) m |= 1u << i;
+    errno = saved;
     return m;
 }
 /* the test hook (TITANIA_TEST_HOOKS=1, files.exe ntpaths) */

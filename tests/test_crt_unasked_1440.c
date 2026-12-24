@@ -59,7 +59,7 @@ static const struct { const char *name, *text; } table[] = {
     { "_o__fcvt_s", "22 e22|22 e22||22 e22||22 e22|||22 e22" },
     { "_o__fdopen", "|0 e22|AV||0 e9|0 e22|AV|0 e9||AV" },
     { "_o__fileno", "-1 e22|||-1 e22|||||-1 e22" },
-    { "_o__findclose", "-1 e2|-1 e2|-1 e2|-1 e2|-1 e2|-1 e2|-1 e2|-1 e2|-1 e2|-1 e2" },
+    { "_o__findclose", "-1 e2|-1 e2|-1 e2|-1 e2|-1 e22|-1 e2|-1 e2|-1 e2|-1 e2|-1 e2" },
     { "_o__findfirst32", "-1 e22|||-1 e22|||||-1 e22" },
     { "_o__findfirst64", "-1 e22|||-1 e22|||||-1 e22" },
     { "_o__findnext32", "-1 e22|-1 e22|-1 e22|-1 e22|-1 e2|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22" },
@@ -116,7 +116,7 @@ static const struct { const char *name, *text; } table[] = {
     { "_o__mbstrnlen", "-1 e22|0|1|-1 e22||0|1||-1 e22|1" },
     { "_o__mbstrnlen_l", "-1 e22|0|1|-1 e22||AV|AV||-1 e22|AV" },
     { "_o__mbsupr_s", "0|22 e22|0|22 e22|AV|22 e22|22 e22|0|22 e22|0" },
-    { "_o__mkdir", "-1 e22|||-1 e22|||||-1 e22" },
+    { "_o__mkdir", "-1 e2|||-1 e2|||||-1 e2" },
     { "_o__mktemp", "0 e22|||0 e22|||||0 e22" },
     { "_o__mktemp_s", "22 e22|||22 e22|||||22 e22" },
     { "_o__mktime64", "-1 e22|-1 e22|-1 e22|-1 e22|AV|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22" },
@@ -124,7 +124,7 @@ static const struct { const char *name, *text; } table[] = {
     { "_o__putenv", "-1 e22|||-1 e22|||||-1 e22" },
     { "_o__putenv_s", "22 e22|||AV|||||22 e22" },
     { "_o__read", "|-1 e9|-1 e9||-1 e9|-1 e9|-1 e9|-1 e9||-1 e9" },
-    { "_o__rmdir", "-1 e22|||-1 e22|||||-1 e22" },
+    { "_o__rmdir", "-1 e2|||-1 e2|||||-1 e2" },
     { "_o__searchenv_s", "22 e22|||22 e22|||||22 e22" },
     { "_o__set_fmode", "|22 e22|22 e22||22 e22|22 e22|22 e22|22 e22||22 e22" },
     { "_o__setmode", "|-1 e22|-1 e22||-1 e22|-1 e22|-1 e22|-1 e22||-1 e22" },
@@ -150,7 +150,7 @@ static const struct { const char *name, *text; } table[] = {
     { "_o__ultow_s", "22 e22|22 e22|22 e22|AV|AV|22 e22|AV|22 e22|AV|AV" },
     { "_o__umask", "0" },
     { "_o__umask_s", "22 e22" },
-    { "_o__unlink", "-1 e22|||-1 e22|||||-1 e22" },
+    { "_o__unlink", "-1 e2|||-1 e2|||||-1 e2" },
     { "_o__waccess", "-1 e22|||-1 e22|||||-1 e22" },
     { "_o__waccess_s", "22 e22|||22 e22|||||22 e22" },
     { "_o__wasctime", "0 e22|0 e22|0 e22|0 e22|AV|0 e22|0 e22|0 e22|0 e22|0 e22" },
@@ -228,8 +228,8 @@ static const struct { const char *name, *text; } table[] = {
     { "_o_qsort", "returns e22|returns|returns e22|returns e22|returns e22|returns e22|returns e22|returns e22|returns e22|AV" },
     { "_o_qsort_s", "returns e22|returns|returns e22|returns e22|returns e22|returns e22|returns e22|returns e22|returns e22|AV" },
     { "_o_rand_s", "returns e22|returns|returns|returns e22|AV|AV|returns|returns|returns e22|returns" },
-    { "_o_remove", "-1 e22|||-1 e22|||||-1 e22" },
-    { "_o_rename", "-1 e22|||-1 e22|||||-1 e22" },
+    { "_o_remove", "-1 e2|||-1 e2|||||-1 e2" },
+    { "_o_rename", "-1 e2|||-1 e2|||||-1 e2" },
     { "_o_rewind", "returns e22|||returns e22|||||returns e22" },
     { "_o_setvbuf", "-1 e22|||-1 e22|||||-1 e22" },
     { "_o_strcat_s", "22 e22|22 e22|22 e22||AV|22 e22|22 e22|22 e22||0" },
@@ -585,9 +585,9 @@ static const struct { const char *what, *ucrt, *ms; } extra[] = {   /* "ENDS x":
     { "_access_s(folder,17)", "22 e22", "22 e22" },
     { "_waccess_s(folder,17)", "22 e22", "22 e22" },
     { "_wgetenv_s(&r,b,0,PATH)", "ENDS 22 e22 h1", "22 e22" },
-    { "_getdcwd(0,NULL,-1)", "ENDS 0 e22 h1", "open" },
-    { "_wgetdcwd(0,NULL,-1)", "ENDS 0 e22 h1", "open" },
-    { "_wgetcwd(NULL,-1)", "ENDS 0 e22 h1", "open" },
+    { "_getdcwd(0,NULL,-1)", "ENDS 0 e22 h1", "set" },
+    { "_wgetdcwd(0,NULL,-1)", "ENDS 0 e22 h1", "set" },
+    { "_wgetcwd(NULL,-1)", "ENDS 0 e22 h1", "set" },
     { "_write(-2,NULL,1)", "-1 e9", "-1 e9" },
     { "_o__write(-2,NULL,1)", "-1 e9", "" },
     { "_chdrive(0)", "ENDS -1 e13 h1", "-1 e13" },
@@ -655,7 +655,7 @@ static const struct { const char *what, *ucrt, *ms; } extra[] = {   /* "ENDS x":
     { "strftime(%Y) of field 5 = 8101", "0 e22", "0 e22" },
     { "strftime(%Y) of field 5 = 10000", "0 e22", "0 e22" },
     { "strftime(%Y) of field 5 = -3000", "0 e22", "0 e22" },
-    { "strftime(%y) of field 5 = -1901", "ENDS 0 e22 h2", "open" },
+    { "strftime(%y) of field 5 = -1901", "ENDS 0 e22 h2", "2" },
     { "strftime(%y) of field 5 = 8101", "0 e22", "2" },
     { "strftime(%y) of field 5 = 10000", "0 e22", "2" },
     { "strftime(%y) of field 5 = -3000", "0 e22", "0 e22" },
@@ -723,8 +723,8 @@ static const struct { const char *what, *ucrt, *ms; } extra[] = {   /* "ENDS x":
     { "strftime(%W) of field 7 = 2147483647", "ENDS 0 e22 h2", "0 e22" },
     { "strftime(%Y) of field 5 = -2147483648", "ENDS 0 e22 h2", "0 e22" },
     { "strftime(%Y) of field 5 = 2147483647", "ENDS 0 e22 h2", "0 e22" },
-    { "strftime(%y) of field 5 = -2147483648", "ENDS 0 e22 h2", "open" },
-    { "strftime(%y) of field 5 = 2147483647", "ENDS 0 e22 h2", "open" },
+    { "strftime(%y) of field 5 = -2147483648", "ENDS 0 e22 h2", "2" },
+    { "strftime(%y) of field 5 = 2147483647", "ENDS 0 e22 h2", "2" },
     { "strftime(%c) of field 4 = -2147483648", "0 e22", "0 e22" },
     { "strftime(%c) of field 4 = 2147483647", "0 e22", "0 e22" },
     { "strftime(%x) of field 4 = -2147483648", "0 e22", "0 e22" },
@@ -733,6 +733,8 @@ static const struct { const char *what, *ucrt, *ms; } extra[] = {   /* "ENDS x":
 /* what the same names leave behind for deep_pat[]: "result e<errno> h<calls of the handler> O=, P=<an out parameter, x: an address or more> B=x #<how many
  * other bytes of the buffer and the out parameters changed>.<hash of them>"; golden a76e23dba. "!": without a handler it ends or answers otherwise;
  * a~b: x64~x86; empty: recorded, or not the same twice (time, folder, descriptors 0 and 3), or a file's name was accepted (_o__chdrive(3) left errno 61 until 704592034 */
+/* recorded since: sweep420 o.ucrtbase._o__fcvt_s.*, _o__strerror_s.* (no line end), _o_wcstombs_s.*, _o_mbstowcs_s.*, _o__splitpath_s.*, _o__mktemp*, _o__wmktemp*;
+ * sweep394 none.* and handler.* of _mkdir, _rmdir, _unlink, remove, rename with NULL and _findclose(-1) (both tables) */
 static const struct { const char *name, *text; } deep_table[] = {
     { "_o__access", "|||||||||||||||||||||-1 e22 h1||||||" },
     { "_o__access_s", "22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1||22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1||22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
@@ -761,7 +763,7 @@ static const struct { const char *name, *text; } deep_table[] = {
     { "_o__dupenv_s", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|0 B=x|22 e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
     { "_o__ecvt_s", "0 O=1 P=0 #4.24D4|0 O=3 P=1 #4.A890|0 O=-3 P=1 #4.3385|0 O=1 P=0 #4.24D4|0 O=3 P=1 #4.A890|0 O=-3 P=1 #4.3385|0 O=1 P=0 #1.0000|0 O=3 P=1 #1.0000|0 O=-3 P=1 #1.0000|0 O=1 P=0 #1.0000|0 O=3 P=1 #1.0000|0 O=-3 P=1 #1.0000|0 O=1 P=0 #1.0000|0 O=3 P=1 #1.0000|0 O=-3 P=1 #1.0000|0 O=1 P=0 #1.0000|0 O=3 P=1 #1.0000|0 O=-3 P=1 #1.0000|0 O=1 P=0 #5.9959|0 O=3 P=1 #5.7191|0 O=-3 P=1 #5.4756|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
     { "_o__expand", "|||||||||||||||||||||0||||||" },
-    { "_o__fcvt_s", "0 O=1 P=0 #5.9959|0 O=3 P=1 #7.18CD|0 O=-3 P=1 #1.0000|34 e34 h1 P=0 #1.0000|34 e34 h1 P=1 #1.0000|0 O=-3 P=1 #1.0000|0 O=1 P=0 #1.0000|0 O=3 P=1 #3.66DF|0 O=-3 P=1 #1.0000|0 O=1 P=0 #1.0000|0 O=3 P=1 #3.66DF|0 O=-3 P=1 #1.0000|0 O=1 P=0 #2.101E|0 O=3 P=1 #4.A890|0 O=-3 P=1 #1.0000|0 O=1 P=0 #2.101E|0 O=3 P=1 #4.A890|0 O=-3 P=1 #1.0000|0 O=1 P=0 #6.1690|0 O=3 P=1 #8.D7EB|0 O=-3 P=1 #2.32D7|34 e34 h1 P=0 #1.0000|34 e34 h1 P=1 #1.0000|0 O=-3 P=1 #2.32D7|22 e22 h1|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1" },
+    { "_o__fcvt_s", "0 O=1 P=0 #5.9959|0 O=3 P=1 #7.18CD|0 O=-3 P=1 #2.5C6B|34 e34 h1 #1.0000|34 e34 h1 #1.0000|0 O=-3 P=1 #2.5C6B|0 O=1 P=0 #2.5C6B|0 O=3 P=1 #3.66DF|0 O=-3 P=1 #2.5C6B|0 O=1 P=0 #2.5C6B|0 O=3 P=1 #3.66DF|0 O=-3 P=1 #2.5C6B|0 O=1 P=0 #2.101E|0 O=3 P=1 #4.A890|0 O=-3 P=1 #2.5C6B|0 O=1 P=0 #2.101E|0 O=3 P=1 #4.A890|0 O=-3 P=1 #2.5C6B|0 O=1 P=0 #6.1690|0 O=3 P=1 #8.D7EB|0 O=-3 P=1 #2.32D7|34 e34 h1 #1.0000|34 e34 h1 #1.0000|0 O=-3 P=1 #2.32D7|22 e22 h1|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1" },
     { "_o__fdopen", "|||||||||||||||0 e22 h1||0 e22 h1|0 e22 h1||0 e22 h1||||||0 e22 h1|" },
     { "_o__fileno", "|||||||||||||||||||||-1 e22 h1||||||" },
     { "_o__findfirst32", "||||||||||||||||||||-1 e22 h1|-1 e22 h1||||||" },
@@ -820,22 +822,22 @@ static const struct { const char *name, *text; } deep_table[] = {
     { "_o__mbstrnlen", "1|1|1|1|1|1|-1 e22 h1~128|-1 e22 h1~128|-1 e22 h1~128|-1 e22 h1~128|-1 e22 h1~128|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~6|-1 e22 h1~1|-1 e22 h1~1|-1 e22 h1~1|-1 e22 h1~6|-1 e22 h1~1|1|0|-1 e22 h1|8|5|1|-1 e22 h1~AV|-1 e22 h1~128|1" },
     { "_o__mbstrnlen_l", "AV|AV|AV|AV|AV|AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~6|-1 e22 h1~1|1|0|-1 e22 h1|8|5|1|-1 e22 h1~AV|-1 e22 h1~128|1" },
     { "_o__mbsupr_s", "0 #1.2753|0 #1.2753|0 #1.2753|0 #1.2753|0 #1.2753|0 #1.2753|0|0|0|0|0|AV|AV|AV|AV|0 #1.2753|0 #1.2753|AV|AV|0 #1.2753|22 e22 h1|22 e22 h1|0 #2.7DAD|22 e22 h1 #1.0000|0 #1.2753|AV|0|0 #1.2753" },
-    { "_o__mkdir", "|||||||||||||||||||||-1 e22 h1||||||" },
-    { "_o__mktemp", "0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 O=x|0 e22 h1 O=x|0 e22 h1 O=x|0 e22 h1 O=x|0 e22 h1 O=x|AV|AV|AV|AV|0 e22 h1 #1.0000|0 e22 h1 #1.0000|AV|AV|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1|set e2 #6.9D8C|set e2 #6.9D8C|0 e22 h1 #1.0000|AV|0 e22 h1 O=x|0 e22 h1 #1.0000" },
-    { "_o__mktemp_s", "22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1 O=x|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|0 e2 #6.9D8C|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o__mkdir", "|||||||||||||||||||||-1 e2||||||" },
+    { "_o__mktemp", "0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 O=x|0 e22 h1 O=x|0 e22 h1 O=x|0 e22 h1 O=x|0 e22 h1 O=x|AV|AV|AV|AV|0 e22 h1 #1.0000|0 e22 h1 #1.0000|AV|AV|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1|set #6.9D8C|set #6.9D8C|0 e22 h1 #1.0000|AV|0 e22 h1 O=x|0 e22 h1 #1.0000" },
+    { "_o__mktemp_s", "22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1 O=x|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|0 #6.9D8C|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
     { "_o__mktime64", "-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|AV|AV|-1 e22|AV|-1 e22|-1 e22|-1 e22|AV|-1 e22|-1 e22|-1 e22 h1|-1 e22|-1 e22|-1 e22|AV|-1 e22|-1 e22" },
     { "_o__msize", "|||||||||||||||||||||0||||||" },
     { "_o__putenv", "-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|AV|AV|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22 h1|-1 e22|-1 e22|-1 e22|AV|-1 e22|-1 e22" },
     { "_o__putenv_s", "AV|AV|AV|AV|AV|AV|0|0|0|0|0|AV|AV|0|0|0|0|0|0|AV|22 e22 h1|22 e22 h1|AV|AV|AV|AV|0|AV" },
     { "_o__read", "-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1||-1 e9 h1|-1 e9 h1|-1 e9 h1||-1 e9 h1|-1 e9 h1" },
-    { "_o__rmdir", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o__rmdir", "|||||||||||||||||||||-1 e2||||||" },
     { "_o__searchenv_s", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|2 e2 #1.0000|2 e2 #1.0000|22 e22 h1|AV|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
     { "_o__set_fmode", "22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
     { "_o__setmode", "-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1||-1 e22 h1|-1 e22 h1|-1 e22 h1||-1 e22 h1|-1 e22 h1" },
     { "_o__splitpath", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV" },
     { "_o__stat64", "|||||||||||||||||||||-1 e22 h1 O=0 #48.EEB5~-1 e22 h1 O=0 #52.D238||||||" },
     { "_o__strdate_s", "0 #9.C81A|34 e34 h1 #1.0000|0 #9.C81A|34 e34 h1 #1.0000|0 #9.C81A|34 e34 h1 #1.0000|0 O=x #1.34F2~0 O=x #5.862B|0 O=x #1.34F2~0 O=x #5.862B|0 O=x #1.34F2~0 O=x #5.862B|0 O=x #1.34F2~0 O=x #5.862B|0 O=x #1.34F2~0 O=x #5.862B|AV|AV|AV|AV|0 #9.C81A|0 #9.C81A|AV|AV|0 #9.C81A|22 e22 h1|22 e22 h1|0 #8.B25F|34 e34 h1 #1.0000|0 #9.C81A|AV|0 O=x #1.34F2~0 O=x #5.862B|0 #9.C81A" },
-    { "_o__strerror_s", "0 #9.3B1E|0 #2.0314|0 #9.0070|0 #2.D94B|0 #9.3B1E|0 #5.5978|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|0 #10.A84B|22 e22 h1|22 e22 h1|0 #8.1AB3|0 #5.170D|0 #9.0B7E|AV|0 O=x #7.52A5~0 O=x #11.6C43|0 #15.846D" },
+    { "_o__strerror_s", "0 #9.3B1E|0 #2.0314|0 #9.0070|0 #2.D94B|0 #9.3B1E|0 #5.5978|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|0 #10.A84B|22 e22 h1|22 e22 h1|0 #8.1AB3|0 #5.170D|0 #9.0B7E|AV|0 O=x #6.249E~0 O=x #10.0C12|0 #14.FD48" },
     { "_o__stricmp", "AV|AV|AV|AV|AV|AV|25~1|25~1|25~1|25~1|25~1|AV|AV|98~1|0|-98~-1|0|-25~-1|-25~-1|AV|set e22 h1|set e22 h1|AV|AV|AV|AV|25~1|AV" },
     { "_o__stricoll", "AV|AV|AV|AV|AV|AV|25|25|25|25|25|AV|AV|98|0|-98|0|-25|-25|AV|set e22 h1|set e22 h1|AV|AV|AV|AV|25|AV" },
     { "_o__strlwr_s", "0|0|0|0|0|0|0 O=x P=x #112.C6A3~0 O=x P=x #120.55B6|0 O=x P=x #112.C6A3~0 O=x P=x #120.55B6|0 O=x P=x #112.C6A3~0 O=x P=x #120.55B6|0 O=x P=x #112.C6A3~0 O=x P=x #120.55B6|0 O=x P=x #112.C6A3~0 O=x P=x #120.55B6|AV|AV|0|0|0|0|0|0|0|22 e22 h1|22 e22 h1|0 #6.2EE7|22 e22 h1 #1.0000|0|AV|0 O=x P=x #112.C6A3~0 O=x P=x #120.55B6|0" },
@@ -853,7 +855,7 @@ static const struct { const char *name, *text; } deep_table[] = {
     { "_o__ultoa_s", "AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|0 #5.8334|34 e34 h1 #3.6CF4|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|AV|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1|22 e22 h1|0 O=x|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
     { "_o__ultow_s", "AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|0 #8.6DC8|34 e34 h1 #4.DF23|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|AV|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1|22 e22 h1|0 O=48|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
     { "_o__umask_s", "22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1||22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
-    { "_o__unlink", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o__unlink", "|||||||||||||||||||||-1 e2||||||" },
     { "_o__waccess", "|||||||||||||||||||||-1 e22 h1||||||" },
     { "_o__waccess_s", "22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1||22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1||22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
     { "_o__wasctime", "0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|AV|AV|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|AV|0 e22 h1|0 e22 h1" },
@@ -884,8 +886,8 @@ static const struct { const char *name, *text; } deep_table[] = {
     { "_o__wmakepath", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|returns|AV|AV|AV|AV|returns O=x~returns O=x #2.67FD|AV" },
     { "_o__wmakepath_s", "AV|AV|AV|AV|34 e34 h1 #16.526D|34 e34 h1 #8.E911|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|34 e34 h1 #17.D8ED|22 e22 h1|22 e22 h1|0 #2.5C6B|0 #2.5C6B|0 #1.0000|AV|0 O=x|0 #1.0000" },
     { "_o__wmkdir", "|||||||||||||||||||||-1 e22 h1||||||" },
-    { "_o__wmktemp", "0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 O=x|0 e22 h1 O=x|0 e22 h1 O=x|0 e22 h1 O=x|0 e22 h1 O=x|AV|AV|AV|AV|0 e22 h1 #1.0000|0 e22 h1 #1.0000|AV|AV|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1|0 e22 h1 #2.5C6B|0 e22 h1 #2.5C6B|set e2 #6.7937|AV|0 e22 h1 O=x|0 e22 h1 #1.0000" },
-    { "_o__wmktemp_s", "22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1 O=x|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|22 e22 h1 #2.5C6B|22 e22 h1 #2.5C6B|0 e2 #6.7937|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o__wmktemp", "0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 O=x|0 e22 h1 O=x|0 e22 h1 O=x|0 e22 h1 O=x|0 e22 h1 O=x|AV|AV|AV|AV|0 e22 h1 #1.0000|0 e22 h1 #1.0000|AV|AV|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1|0 e22 h1 #2.5C6B|0 e22 h1 #2.5C6B|set #6.7937|AV|0 e22 h1 O=x|0 e22 h1 #1.0000" },
+    { "_o__wmktemp_s", "22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1 O=x|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|22 e22 h1 #2.5C6B|22 e22 h1 #2.5C6B|0 #6.7937|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
     { "_o__wputenv", "-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|AV|AV|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22 h1|-1 e22|-1 e22|-1 e22|AV|-1 e22|-1 e22" },
     { "_o__wputenv_s", "AV|AV|AV|AV|AV|AV|0|0|0|0|0|AV|AV|0|0|0|0|0|0|AV|22 e22 h1|22 e22 h1|AV|AV|AV|AV|0|AV" },
     { "_o__wremove", "|||||||||||||||||||||-1 e22 h1||||||" },
@@ -924,14 +926,14 @@ static const struct { const char *name, *text; } deep_table[] = {
     { "_o_mblen", "1|1|1|1|1|1|1|1|1|1|1|AV|AV|1|1|1|1|1|1|1|0|0|1|1|1|AV|1|1" },
     { "_o_mbsrtowcs", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|-1 e22 h1||AV|AV|AV|0|AV|AV" },
     { "_o_mbstowcs", "AV|AV|AV|AV|AV|AV|1 O=97|1 O=97|1 O=97|1 O=97|1 O=97|AV|AV|AV|AV|3 #3.E510|1|AV|AV|0|-1 e22 h1|128|0|0|0|0|0|0" },
-    { "_o_mbstowcs_s", "AV|AV|AV|AV|AV|AV|0 O=7 #11.DB75|34 e34 h1 O=0 #1.0000|0 O=2|0 O=2|0 O=2|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #5.E15B~22 e22 h1 #1.0000|22 e22 h1 #5.E15B~22 e22 h1 #1.0000|0 O=x|22 e22 h1 #8.7470~22 e22 h1 #4.2C47|22 e22 h1 #8.7470~22 e22 h1 #4.2C47|22 e22 h1 #4.588E~22 e22 h1 #2.B8D6|AV|22 e22 h1 O=0|22 e22 h1 #5.E15B~22 e22 h1 #1.0000" },
+    { "_o_mbstowcs_s", "AV|AV|AV|AV|AV|AV|0 O=7 #11.DB75|34 e34 h1 O=0 #4.E510|0 O=2|0 O=2|0 O=2|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #5.E15B~22 e22 h1 #1.0000|22 e22 h1 #5.E15B~22 e22 h1 #1.0000|0 O=x|22 e22 h1 #8.7470~22 e22 h1 #4.2C47|22 e22 h1 #8.7470~22 e22 h1 #4.2C47|22 e22 h1 #4.588E~22 e22 h1 #2.B8D6|AV|22 e22 h1 O=0|22 e22 h1 #5.E15B~22 e22 h1 #1.0000" },
     { "_o_memcpy_s", "0 #2.74AD|34 e34 h1 #2.B8D6|34 e34 h1 #9.45C0|0|34 e34 h1 #9.45C0|34 e34 h1 #5.1F91|AV|AV|AV|AV|AV|AV|AV|AV|AV|||AV|AV|22 e22 h1 #9.45C0|34 e34 h1|22 e22 h1|0|0|0|0|0|0" },
     { "_o_puts", "|||||||||||||||||||||-1 e22 h1||||||" },
     { "_o_qsort", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV||returns|returns e22 h1|returns e22 h1|returns e22 h1|returns e22 h1|returns e22 h1|returns e22 h1|returns e22 h1" },
     { "_o_qsort_s", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|returns e22 h1|returns|returns e22 h1|returns e22 h1|returns e22 h1|returns e22 h1|returns e22 h1|returns e22 h1|returns e22 h1" },
     { "_o_rand_s", "|||||||||||AV|AV|AV|AV|||AV|AV|||returns e22 h1||||AV||" },
-    { "_o_remove", "|||||||||||||||||||||-1 e22 h1||||||" },
-    { "_o_rename", "||||||||||||||||||||-1 e22 h1|-1 e22 h1||||||" },
+    { "_o_remove", "|||||||||||||||||||||-1 e2||||||" },
+    { "_o_rename", "||||||||||||||||||||-1 e2|-1 e2||||||" },
     { "_o_rewind", "|||||||||||||||||||||returns e22 h1||||||" },
     { "_o_setvbuf", "|||||||||||||||||||||-1 e22 h1||||||" },
     { "_o_strcat_s", "0 #7.2D8E|34 e34 h1 #3.D09E|0 #2.88D7|0 #2.88D7|0 #7.2D8E|0 #2.88D7|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1||22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
@@ -960,14 +962,14 @@ static const struct { const char *name, *text; } deep_table[] = {
     { "_o_wcstok_s", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|set B=x|set B=x|0 e22 h1|0 e22 h1|AV|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1" },
     { "_o_wcstol", "AV|AV|AV|AV|AV|AV|0 B=x|0 B=x|0 B=x|0 B=x|0 B=x|AV|AV|0 B=x|0 B=x|AV|AV|0 e22 h1 O=x|0 e22 h1 O=x|AV|0 e22 h1|0 e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
     { "_o_wcstombs", "AV|AV|AV|AV|AV|AV|1 O=x|1 O=x|1 O=x|1 O=x|1 O=x|AV|AV|AV|AV|-1 e42|3 #2.74AD|-1 e42|-1 e42|0|-1 e22 h1|-1 e42|0|0|0|0|0|0" },
-    { "_o_wcstombs_s", "AV|AV|AV|AV|AV|AV|42 e42 O=0 #1.0000|42 e42 O=0 #1.0000|0 O=5 #4.16D2|34 e34 O=0 #1.0000|80 O=3 #1.8A60|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #5.E15B~22 e22 h1 #1.0000|22 e22 h1 #5.E15B~22 e22 h1 #1.0000|0 O=x|22 e22 h1 #8.7470~22 e22 h1 #4.2C47|22 e22 h1 #8.7470~22 e22 h1 #4.2C47|22 e22 h1 #4.588E~22 e22 h1 #2.B8D6|AV|22 e22 h1 O=0|22 e22 h1 #5.E15B~22 e22 h1 #1.0000" },
+    { "_o_wcstombs_s", "AV|AV|AV|AV|AV|AV|42 e42 O=0 #1.0000|42 e42 O=0 #1.0000|0 O=5 #4.16D2|34 e34 h1 O=0 #3.74AD|80 O=3 #1.8A60|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #5.E15B~22 e22 h1 #1.0000|22 e22 h1 #5.E15B~22 e22 h1 #1.0000|0 O=x|22 e22 h1 #8.7470~22 e22 h1 #4.2C47|22 e22 h1 #8.7470~22 e22 h1 #4.2C47|22 e22 h1 #4.588E~22 e22 h1 #2.B8D6|AV|22 e22 h1 O=0|22 e22 h1 #5.E15B~22 e22 h1 #1.0000" },
     { "_o_wcstoul", "AV|AV|AV|AV|AV|AV|0 B=x|0 B=x|0 B=x|0 B=x|0 B=x|AV|AV|0 B=x|0 B=x|AV|AV|0 e22 h1 O=x|0 e22 h1 O=x|AV|0 e22 h1|0 e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
     { "_o_wctomb", "1 #1.05BE|1 #1.07B9|1 #1.05BE|1 #1.07B9|1 #1.05BE|1 #1.0F72|-1 e42|-1 e42|-1 e42|-1 e42|-1 e42|-1 e42|-1 e42|-1 e42|-1 e42|-1 e42|-1 e42|-1 e42|-1 e42|1 #1.05BE|1 #1.0000|0|1 #1.072B|1 #1.02DF|1 #1.072B|-1 e42|-1 e42|1 #1.16F8" },
     { "_o_wctomb_s", "22 e22 h1 #4.075E~AV|22 e22 h1 #4.075E~42 e42 #4.075E|22 e22 h1 #4.075E~42 e42 #4.075E|22 e22 h1 #4.075E~AV|22 e22 h1 #4.075E~42 e42 #4.075E|22 e22 h1 #4.075E~42 e42 #4.075E|42 e42 O=-1|42 e42 O=-1|42 e42 O=-1|42 e42 O=-1|42 e42 O=-1|AV|AV|AV|AV|42 e42 #4.075E|42 e42 #4.075E|AV|AV|42 e42 #4.075E|22 e22 h1 #4.075E|22 e22 h1~0 O=x|34 e34 h1 #4.075E|34 e34 h1 #4.075E|34 e34 h1 #4.075E|AV|34 e34 h1 O=-1|34 e34 h1 #4.075E" },
     { "_o_wmemcpy_s", "0 #5.1E36|34 e34 h1 #3.43A0|34 e34 h1 #17.52AF|0 #1.4E09|34 e34 h1 #17.52AF|34 e34 h1 #9.9D44|AV|AV|AV|AV|AV|AV|AV|AV|AV|||AV|AV|22 e22 h1 #17.52AF|34 e34 h1|22 e22 h1|0|0|0|0|0|0" },
     { "_o_wmemmove_s", "0 #5.1E36|34 e34 h1|34 e34 h1|0 #1.4E09|34 e34 h1|34 e34 h1|AV|AV|AV|AV|AV|AV|AV|34 e34 h1|34 e34 h1|34 e34 h1|34 e34 h1|AV|AV|22 e22 h1|34 e34 h1|22 e22 h1|0|0|0|0|0|0" },
     { "_o_strtold", "AV|AV|AV|AV|AV|AV|returns B=x|returns B=x|returns B=x|returns B=x|returns B=x|AV|AV|returns B=x|returns B=x|AV|AV|returns O=x|returns O=x|AV|returns|returns e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
-    { "_o__splitpath_s", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|34 e34 h1 O=x P=x #1.0000|0 O=x P=x #1.0000|AV|AV|22 e22 h1 O=x|22 e22 h1 O=x|AV|22 e22 h1|22 e22 h1 O=x|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__splitpath_s", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|34 e34 O=x P=x #1.0000|0 O=x P=x #1.0000|AV|AV|22 e22 h1 O=x|22 e22 h1 O=x|AV|22 e22 h1|22 e22 h1 O=x|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
     { "_o__wsplitpath_s", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|0 O=x P=x #1.0000~0 O=x P=x #5.2F2C|0 O=x P=x #7.C565~0 O=x P=x #11.5D5C|AV|AV|22 e22 h1 O=x|22 e22 h1 O=x|AV|22 e22 h1|22 e22 h1 O=x|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
     { "_o__strtod_l", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|returns e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
     { "_o__strtof_l", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|returns e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
@@ -985,6 +987,11 @@ static char dll_name[20];
 #define SAY(...) snprintf(out + strlen(out), sizeof out - strlen(out), __VA_ARGS__)
 #define FN(ret, name, ...) ((ret (__cdecl *)(__VA_ARGS__))(void *)GetProcAddress(dll, name))
 #define ERRNO (*FN(int *, "_errno", void)())
+/* an "_o_" name: its errno lies in _o__errno(), and it touches neither the plain one nor the plain handler (sweep406 calls.*, sweep420 o.*) */
+static int o_name, plain_hits;
+static void *o_quiet;                                      /* what _o__get_invalid_parameter_handler gives at the start */
+#define O_ERRNO (*FN(int *, "_o__errno", void)())
+static void __cdecl on_plain(const WCHAR *a, const WCHAR *b, const WCHAR *c, unsigned l, uintptr_t r) { (void)a; (void)b; (void)c; (void)l; (void)r; plain_hits++; }
 static void *jb[5];
 static volatile int armed, fault;
 static LONG CALLBACK veh(EXCEPTION_POINTERS *p)
@@ -998,8 +1005,9 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *p)
 #endif
     return EXCEPTION_CONTINUE_EXECUTION;
 }
-static int begin(void) { out[0] = 0; fault = 0; if (number++ < first) return 0; *place = number; ERRNO = 77; hits = 0; return armed = 1; }
-static void end(void) { armed = 0; if (fault) snprintf(out, sizeof out, "AV"); else if (ERRNO != 77) SAY(" e%d", ERRNO); if (hits) SAY(" h%d", hits); }
+static int begin(void) { out[0] = 0; fault = 0; if (number++ < first) return 0; *place = number; ERRNO = 77; if (o_name) O_ERRNO = 77; hits = plain_hits = 0; return armed = 1; }
+static void end(void) { armed = 0; if (fault) snprintf(out, sizeof out, "AV"); else if ((o_name ? O_ERRNO : ERRNO) != 77) SAY(" e%d", o_name ? O_ERRNO : ERRNO); if (hits) SAY(" h%d", hits);
+    if (o_name && ERRNO != 77) SAY(" and _errno %d", ERRNO); if (plain_hits) SAY(" and the plain handler"); }
 static void check(const char *what, const char *want)
 {
     checks++;
@@ -1044,6 +1052,7 @@ static void one(const char *name, int p)
     if (!f || (at >= 0 && pat[p][at]) || (p && strstr(name, "_recalloc"))) { number++; return; }
     memset(buffer, 0, sizeof buffer); buffer[0] = 'a';
     for (int i = 0; i < 5; i++) a[i] = pat[p][i] == B ? (intptr_t)buffer : pat[p][i] == S ? (intptr_t)constant : pat[p][i];
+    o_name = !strncmp(name, "_o_", 3);
     if (!begin()) return;
     if (!__builtin_setjmp(jb)) { intptr_t r = ((intptr_t (__cdecl *)(intptr_t, intptr_t, intptr_t, intptr_t, intptr_t))f)(a[0], a[1], a[2], a[3], a[4]); if (no_answer(name)) SAY("returns"); else say(r); }
     end();
@@ -1101,6 +1110,7 @@ static void two(const char *name, int p)
     fill(cvt ? 0 : deep_pat[p][0] == T || deep_pat[p][0] == WT ? deep_pat[p][0] : strstr(name, "wcs") || strstr(name, "ws") || strstr(name, "tow") || strstr(name, "_o__w") || strstr(name, "_o_w") ? 4 : 2); masked = strstr(name, "date") || strstr(name, "strtime") || strstr(name, "mktemp");
     address = strstr(name, "_strto") || (strstr(name, "_wcsto") && !strstr(name, "_wcstom")) || strstr(name, "tmpfile_s") || strstr(name, "dupenv") || strstr(name, "tzname") || strstr(name, "fopen_s");
     for (int i = 0; i < 9; i++) { const int v = deep_pat[p][i]; a[i] = v == B || v == T || v == WT ? (intptr_t)area.b : v == O || v == P ? (intptr_t)area.out[v == P] : v == L ? (intptr_t)abc.text : v == W ? (intptr_t)abc.wide : v; }
+    o_name = !strncmp(name, "_o_", 3);
     if (!begin()) return;
     ERRNO = 77;
     if (cvt) {                                              /* a number: the last four calls lack one argument */
@@ -1136,7 +1146,8 @@ static void deep(void)
     GetCurrentDirectoryW(MAX_PATH, before); FN(void, "_tzset", void)();
     GetTempPathW(MAX_PATH, deep_dir); swprintf(deep_dir + wcslen(deep_dir), 30, L"unasked_%lu", GetCurrentProcessId()); CreateDirectoryW(deep_dir, NULL); SetCurrentDirectoryW(deep_dir);
     for (int h = 0; h < 2; h++) {
-        FN(void *, "_set_invalid_parameter_handler", void *)(h ? (void *)on_invalid : NULL);
+        FN(void *, "_set_invalid_parameter_handler", void *)(h ? (void *)on_plain : NULL);
+        FN(void *, "_o__set_invalid_parameter_handler", void *)(h ? (void *)on_invalid : o_quiet);
         for (int i = 0; i < (int)(sizeof deep_table / sizeof *deep_table); i++) {
             const char *s = deep_table[i].text;
             for (int p = 0; p < DEEPS; p++, s += *s == '|') {
@@ -1155,7 +1166,7 @@ static void deep(void)
             }
         }
     }
-    no_handler();
+    no_handler(); FN(void *, "_o__set_invalid_parameter_handler", void *)(o_quiet); o_name = 0;
     SetCurrentDirectoryW(before); RemoveDirectoryW(deep_dir);
 }
 static WCHAR file_w[MAX_PATH]; static char file_a[MAX_PATH];
@@ -1218,7 +1229,9 @@ static void files(void)
     CALL("_wgetdcwd(0,NULL,-1)", say((intptr_t)FN(WCHAR *, "_wgetdcwd", int, WCHAR *, int)(0, NULL, -1));)
     CALL("_wgetcwd(NULL,-1)", say((intptr_t)FN(WCHAR *, "_wgetcwd", WCHAR *, int)(NULL, -1));)
     CALL("_write(-2,NULL,1)", say(FN(int, "_write", int, const void *, unsigned)(-2, NULL, 1));)
+    o_name = 1;
     if (strcmp(dll_name, "msvcrt")) CALL("_o__write(-2,NULL,1)", say(FN(int, "_o__write", int, const void *, unsigned)(-2, NULL, 1));)
+    o_name = 0;
     CALL("_chdrive(0)", say(FN(int, "_chdrive", int)(0));)
 }
 static void dates(void)
@@ -1240,6 +1253,7 @@ static int child(int from)
     first = from; dll = LoadLibraryA(dll_name);
     AddVectoredExceptionHandler(1, veh);
     no_handler();
+    if (!strcmp(dll_name, "ucrtbase")) o_quiet = FN(void *, "_o__get_invalid_parameter_handler", void)();
     if (!first) SetEnvironmentVariableA("PATH", "C:\\Windows");
     names(); deep(); modes(); streams(); files(); dates();
     if (!parts && !strcmp(dll_name, "ucrtbase")) {          /* the calls that end a program, with a handler */
@@ -1256,13 +1270,14 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "list")) {
         LONG at; place = &at; listing = 1; snprintf(dll_name, sizeof dll_name, "%s", argv[2]); dll = LoadLibraryA(dll_name); AddVectoredExceptionHandler(1, veh);
         no_handler();
+        if (!strcmp(dll_name, "ucrtbase")) o_quiet = FN(void *, "_o__get_invalid_parameter_handler", void)();
         if (argc == 3 || argc == 4) { first = argc == 4 ? atoi(argv[3]) : 0; modes(); streams(); files(); dates(); fflush(stdout); ExitProcess(0); }
         int from = atoi(argv[3]), k = 0;
         if (!strcmp(argv[4], "deep")) {
             GetTempPathW(MAX_PATH, deep_dir); swprintf(deep_dir + wcslen(deep_dir), 30, L"unasked_%lu", GetCurrentProcessId()); CreateDirectoryW(deep_dir, NULL); SetCurrentDirectoryW(deep_dir);
             char name[80]; FN(void, "_tzset", void)(); FILE *in = fopen(argv[5], "r");
             while (fscanf(in, "%79s", name) == 1) for (int p = 0; p < 2 * DEEPS; p++, k++) if (k >= from) {
-                if (!(p % DEEPS)) FN(void *, "_set_invalid_parameter_handler", void *)(p ? (void *)on_invalid : NULL);
+                if (!(p % DEEPS)) FN(void *, "_o__set_invalid_parameter_handler", void *)(p ? (void *)on_invalid : o_quiet);
                 printf("%d %s %d ", k, name, p); fflush(stdout); out[0] = dump[0] = 0; two(name, p % DEEPS); printf("=> %s  {%s }\n", out, dump); }
             fflush(stdout); ExitProcess(0);
         }
@@ -1275,8 +1290,9 @@ int main(int argc, char **argv)
     map = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, 4096, NULL);
     place = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 0);
     int ended = 0;
+    const HANDLE nul = CreateFileA("NUL", GENERIC_READ, 3, &sa, OPEN_EXISTING, 0, NULL);   /* some calls read descriptor 0: they would wait for whatever this process was given */
     for (int from = 0; ; ) {
-        char exe[MAX_PATH], cmd[2 * MAX_PATH]; STARTUPINFOA si = { .cb = sizeof si }; PROCESS_INFORMATION pi; DWORD code = 0;
+        char exe[MAX_PATH], cmd[2 * MAX_PATH]; STARTUPINFOA si = { .cb = sizeof si, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = nul, .hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE), .hStdError = GetStdHandle(STD_ERROR_HANDLE) }; PROCESS_INFORMATION pi; DWORD code = 0;
         GetModuleFileNameA(NULL, exe, sizeof exe); snprintf(cmd, sizeof cmd, "\"%s\" %s %d %lu", exe, dll_name, from, (DWORD)(ULONG_PTR)map);
         if (parts) snprintf(cmd + strlen(cmd), 40, " %d %d ends", part, parts); fflush(stdout);
         if (!CreateProcessA(exe, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { printf("FAIL no process\n"); return 1; }

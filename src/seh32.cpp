@@ -33,6 +33,7 @@
 #include "util/walk_module.h"
 #define TT_SEH_ENABLE_RESOURCE_WRITE 1
 #include "seh_diag.h"
+#include "crt_o.h"
 #include "util/sig_entry.h"
 #include "util/tls_pointer.h"
 #include <sys/uio.h>
@@ -543,6 +544,7 @@ extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
     unwind_locks_drop(sp);
     tt_unix_call_unwind(sp, frame_left32);
+    tt_crt_o_unwind(sp, frame_left32);
     veh_calls.unwind(sp);
     uintptr_t f = top_filter_frame;
     if (f && sp > f && on_this_stack(f)) { top_filter_frame = 0; top_filter_fn = nullptr; top_filter_depth = 0; top_filter_unhandled = false; }

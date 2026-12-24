@@ -112,7 +112,7 @@ template <crt_dll D = CRT_SHARED> int fcvt_impl(char *buf, size_t bufsz, double 
         if (buf && bufsz) buf[0] = 0;
         return crt_refuse<D>(EINVAL);
     }
-    if (!secure || D == CRT_SHARED || !tt_fp_finite(number)) *sign = signbit(number) ? 1 : 0;
+    if (!secure || !tt_fp_finite(number)) *sign = signbit(number) ? 1 : 0;
     if (!tt_fp_finite(number)) return cvt_special(buf, bufsz, number, ndigits > 1000 ? 1000 : ndigits + 1, decpt);
     double mag = fabs(number);
     int frac = ndigits > 350 ? 350 : ndigits < -350 ? -350 : ndigits;   /* below 0: tens, hundreds ... (Win11 26100: 25 at -1 is "3", 2) */
@@ -128,7 +128,7 @@ template <crt_dll D = CRT_SHARED> int fcvt_impl(char *buf, size_t bufsz, double 
     if (out.size() >= bufsz) {
         if (secure) {
             buf[0] = 0;
-            return crt_refuse<D>(ERANGE);                                   /* the plain names leave *sign (sweep324 p3._fcvt_s short) */
+            return crt_refuse<D>(ERANGE);                                   /* *sign is left alone (sweep324 p3._fcvt_s short) */
         }
         memcpy(buf, out.data(), bufsz - 1);
         buf[bufsz - 1] = 0;
@@ -136,7 +136,7 @@ template <crt_dll D = CRT_SHARED> int fcvt_impl(char *buf, size_t bufsz, double 
         return 0;
     }
     memcpy(buf, out.data(), out.size() + 1);
-    if (D != CRT_SHARED && out.empty() && bufsz > 1) buf[1] = 0;                /* (sweep368 *._fcvt_s(b,10,count_-1)) */
+    if (secure && out.empty() && bufsz > 1) buf[1] = 0;                /* (sweep368 *._fcvt_s(b,10,count_-1)) */
     *sign = signbit(number) ? 1 : 0;
     *decpt = dp;
     return 0;
@@ -717,7 +717,7 @@ static CDECL WCHAR *tt_cgetws_fwd(WCHAR *s)
 }
 
 TT_EXPORTS("ucrtbase", ucrt_conio_ext,
-    { "_gcvt_s", (void *)ucrt__gcvt_s }, TT_UCRT(_ecvt_s), TT_UCRT(_fcvt_s), TT_O(_ecvt_s), TT_O(_fcvt_s), { "_o__gcvt_s", (void *)o__gcvt_s },
+    { "_gcvt_s", (void *)ucrt__gcvt_s }, TT_UCRT(_ecvt_s), TT_UCRT(_fcvt_s), TT_O(_ecvt_s), { "_o__gcvt_s", (void *)o__gcvt_s },
     { "_o__cgets_s", (void *)tt__cgets_s },
     { "_o__cgetws", (void *)tt_cgetws_fwd },
     { "_o__cgetws_s", (void *)tt__cgetws_s })

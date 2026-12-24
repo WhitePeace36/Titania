@@ -7,6 +7,7 @@
  * loader_api.cpp (LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr*).
  */
 #include "loader_internal.h"
+#include "crt_o.h"
 #include "util/ascii.h"
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
@@ -1293,16 +1294,6 @@ static bool gdi32full_gdi32_name(const char *n)
     };
     return sorted_has(names, n);
 }
-/* ucrtbase exports `n` a second time as "_o_" + n */
-static bool ucrt_o_name(const char *n)
-{
-    static const char *const names[] = {
-#define TT_EAT_UCRT_O
-#include "eat_shared_names.inc"
-#undef TT_EAT_UCRT_O
-    };
-    return sorted_has(names, n);
-}
 static bool winmmbase_name(const char *n)
 {
     static const char *const names[] = {
@@ -2422,7 +2413,7 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
             cap += t->count;
             for (size_t i = 0; (is_ntdll || is_ucrt) && i < t->count; i++) {
                 const char *nm = t->exports[i].name;
-                if (is_ucrt || ntdll_has_zw_alias(nm)) {   /* (ucrt_o_name searches a list: once per name is enough) */
+                if (is_ucrt || ntdll_has_zw_alias(nm)) {   /* (tt_crt_o_fn searches a list: once per name is enough) */
                     syn_cap++;
                     syn_bytes += strlen(nm) + 4;
                 }
@@ -2473,9 +2464,18 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     }
     /* A second name for what the tables hold: ntdll's Zw* for every Nt* export (except NtCurrentTeb / NtGetTickCount),
      * matching builtin_lookup_uncached, and ucrtbase's _o_*; explicit entries have a lower pos and win deduplication */
+    for (size_t i = 0; is_ucrt && i < sc.n && si < syn_cap; i++) {   /* first the bodies for an "_o_" name alone: the stub keeps its first one */
+        const tt_export *e = sc.ex[i];
+        void *fn = strncmp(e->name, "_o_", 3) || !e->fn ? nullptr : tt_crt_o_fn(e->name + 3, e->fn);
+        if (!fn) continue;
+        syn_ex[si] = (tt_export){ e->name, fn };
+        sc.ex[i] = &syn_ex[si++];
+    }
     for (size_t i = 0, n_own = is_ntdll || is_ucrt ? sc.n : 0; i < n_own; i++) {
         const tt_export *e = sc.ex[i];
-        if (!(is_ntdll ? ntdll_has_zw_alias(e->name) : ucrt_o_name(e->name))) continue;
+        void *fn = e->fn;
+        if (is_ucrt ? !(fn = tt_crt_o_fn(e->name, fn)) : !ntdll_has_zw_alias(e->name)) continue;
+        if (!e->fn) fn = nullptr;   /* a name this DLL does not have */
         const char *rest = is_ntdll ? e->name + 2 : e->name;
         size_t l = strlen(rest) + 1, pre = is_ntdll ? 2 : 3;
         if (si >= syn_cap || so + pre + l > syn_bytes || sc.n >= sc.cap) break;
@@ -2483,7 +2483,7 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
         memcpy(nm, is_ntdll ? "Zw" : "_o_", pre);
         memcpy(nm + pre, rest, l);
         so += pre + l;
-        syn_ex[si] = (tt_export){ nm, e->fn };
+        syn_ex[si] = (tt_export){ nm, fn };
         sc.ex[sc.n++] = &syn_ex[si++];
     }
     if (is_ntdll) scan_table_only(lname, "msvcrt", sc, tt_loader::ntdll_crt_name);
@@ -8449,7 +8449,7 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
         }
         if (depth < 8 && lookup && !strncmp(lookup, "_o_", 3) && lookup[3] && !strcmp(mlname, "ucrtbase")) {
             if (own_export_blocked(mlname, lookup + 3)) return NULL;
-            if (void *r = find_export(m, lookup + 3, 0, depth + 1)) return r;
+            if (void *r = find_export(m, lookup + 3, 0, depth + 1)) { void *o = tt_crt_o_fn(lookup + 3, r); return o ? o : r; }
         }
         /* Non-base builtins whose group fallback resolves an export owned by another builtin (e.g. shcore -> shlwapi,
          * sechost -> advapi32): route through the owning DLL's in-image thunk for pointer-identity parity.

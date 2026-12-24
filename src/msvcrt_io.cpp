@@ -57,6 +57,8 @@ constexpr int EF_UTF8 = 0x01, EF_UTF16 = 0x02, EF_CRIT_INIT = 0x04, EF_UNK_UNICO
 constexpr int EF_LA_U16 = 0x10;
 /* the stream's mode is one of CCS_ASKED (below), or _setmode made its text wide; the next _setmode takes it away */
 constexpr int EF_CCS = 0x100;
+/* opened with _O_U8TEXT: ucrtbase.dll's next _setmode names it (sweep396 wide.*.ucrtbase._open_with_40000) */
+constexpr int EF_OPEN_U8 = 0x200;
 /* FILE._flag (msvcrt.dll vs UCRT __crt_stdio_stream_data) */
 constexpr int IOREAD = 0x1, IOWRT = 0x2, IONBF = 0x4, IOMYBUF = 0x8, IOEOF = 0x10, IOERR = 0x20, IOSTRG = 0x40, IORW = 0x80,
               IOUSERBUF = 0x100, IOSETVBUF = 0x400, IOCOMMIT = 0x4000;
@@ -492,7 +494,7 @@ extern "C" int tt_crt_wsopen(const WCHAR *path, int oflags, int shflags, int pmo
     if (!(oflags & O_BINARY_)) {
         if (oflags & O_WTEXT_) set_unicode(i, true);
         if (oflags & O_U16TEXT_) set_textmode(i, TM_UTF16);
-        else if (oflags & O_U8TEXT_) set_textmode(i, TM_UTF8);
+        else if (oflags & O_U8TEXT_) { set_textmode(i, TM_UTF8); i->exflag |= EF_OPEN_U8; }
     }
     return 0;
 }
@@ -718,7 +720,7 @@ static int setmode_(int fd, int mode, bool ucrt, bool asked = false)
     IoLock l(fd);
     ioinfo *i = l.i;
     if (!(i->wxflag & WX_OPEN)) return fail_fd(fd);
-    int ret = (i->wxflag & WX_TEXT) ? (get_textmode(i) == TM_ANSI ? O_TEXT_ : ucrt && (i->exflag & EF_CCS) && get_textmode(i) == TM_UTF8 ? O_U8TEXT_ : O_WTEXT_) : O_BINARY_;
+    int ret = (i->wxflag & WX_TEXT) ? (get_textmode(i) == TM_ANSI ? O_TEXT_ : ucrt && (i->exflag & (EF_CCS | EF_OPEN_U8)) && get_textmode(i) == TM_UTF8 ? O_U8TEXT_ : O_WTEXT_) : O_BINARY_;
     if (mode == O_BINARY_) { i->wxflag &= ~WX_TEXT; set_textmode(i, TM_ANSI); }
     else {
         i->wxflag |= WX_TEXT;
@@ -1647,11 +1649,14 @@ static CDECL size_t tt__fread_nolock(void *p, size_t size, size_t n, void *fp)
     }
     return got / size;
 }
-static CDECL int tt__ungetc_nolock(int c, void *fp)
+static CDECL bool is_ccs(void *f);
+/* REFUSE: -2 for a wide stream that has no buffer yet (sweep396 wide.*.ungetc) */
+template <bool REFUSE> static inline int ungetc_to(int c, void *fp)
 {
     if (!fp) return fail_pmt(EINVAL_);
     FView f(fp);
     if (c == EOF_ || !((f.flag() & f.fl_read()) || (!f.u && (f.flag() & f.fl_rw()) && !(f.flag() & f.fl_wrt())))) return EOF_;
+    if (REFUSE && !buffered(f) && is_ccs(fp)) return -2;
     if ((!buffered(f) && alloc_buffer(f)) || (!f.cnt() && f.ptr() == f.base())) f.ptr()++;
     if (f.ptr() > f.base()) {
         f.ptr()--;
@@ -1665,6 +1670,7 @@ static CDECL int tt__ungetc_nolock(int c, void *fp)
     }
     return EOF_;
 }
+static CDECL int tt__ungetc_nolock(int c, void *fp) { return ungetc_to<false>(c, fp); }
 namespace {
 /* the stream's descriptor converts wide characters itself (binary or a Unicode text mode) */
 bool wide_raw(const FView &f) { ioinfo *i = fdinfo(f); return get_textmode(i) != TM_ANSI || !(i->wxflag & WX_TEXT); }
@@ -1792,18 +1798,6 @@ static CDECL size_t tt_fread_s(void *buf, size_t bufsize, size_t elsize, size_t 
 }
 
 /* ---- strings */
-static CDECL char *tt_fgets(char *s, int size, void *f)
-{
-    if (!f || !s || size <= 0) { fail_pmt(EINVAL_); return nullptr; }
-    FLock l(f);
-    char *start = s;
-    int c = EOF_;
-    while (size > 1 && (c = tt__fgetc_nolock(f)) != EOF_ && c != '\n') { *s++ = (char)c; size--; }
-    if (c == EOF_ && s == start) return nullptr;
-    if (c != EOF_ && size > 1) *s++ = (char)c;
-    *s = 0;
-    return start;
-}
 static CDECL WCHAR *tt_fgetws(WCHAR *s, int size, void *f)
 {
     if (!f || !s || size <= 0) { fail_pmt(EINVAL_); return nullptr; }
@@ -2353,6 +2347,7 @@ template <crt_dll D> void *wfsopen(const WCHAR *path, const WCHAR *mode, int sha
     int of, sf;
     if (!path || !mode) { refuse<D>(EINVAL_); return nullptr; }
     if (asked && listed(asked, mode)) { refuse<D>(EINVAL_); return nullptr; }
+    if (!ucrt && listed("rbt", mode)) mode = (const WCHAR *)u"rb"; else if (!ucrt && listed("rtb", mode)) mode = (const WCHAR *)u"rt";   /* the first of b and t counts (sweep396 open.none.msvcrt.*) */
     if (parse_mode(mode, &of, &sf, ucrt) < 0) return nullptr;
     if (D != CRT_SHARED && !*path) { errno = EINVAL_; return nullptr; }   /* no handler (sweep324 p3.fopen empty) */
     (void)tt_wcslen(path);   /* a bad pointer faults here, not with the lock held */
@@ -2389,7 +2384,7 @@ void *wfdopen_(int fd, const WCHAR *mode, bool ucrt)
 }
 template <crt_dll D> static CDECL void *fopen_(const char *p, const char *m)
 {
-    if (D == CRT_MSVCRT && m && *m == 'r') m = listed("rbt|rwbt", m) ? "rb" : listed("rtb", m) ? "rt" : m;   /* the first of b and t counts (sweep369 modes.msvcrt.*) */
+    if (D == CRT_MSVCRT && m && listed("rwbt", m)) m = "rb";   /* (sweep369 modes.msvcrt.*) */
     void *f = fsopen_a<D>(p, m, SH_DENYNO_, D == CRT_UCRT, D == CRT_UCRT ? MODES_UCRT : MODES_MSVCRT);
     if (f && listed(CCS_ASKED, m)) {
         IoLock l(FView(f).file());
@@ -2397,8 +2392,10 @@ template <crt_dll D> static CDECL void *fopen_(const char *p, const char *m)
     }
     return f;
 }
-static CDECL void *tt__wfsopen(const WCHAR *p, const WCHAR *m, int sh) { return wfsopen<CRT_SHARED>(p, m, sh, false); }
-static CDECL void *tt__fsopen(const char *p, const char *m, int sh) { return fsopen_a<CRT_SHARED>(p, m, sh, false); }
+/* what fopen refuses _fsopen refuses too; the rest was not asked (sweep396 open.*._fsopen.*, open.*._wfsopen.*) */
+template <crt_dll D, class C> static bool not_shared(const char *list, const C *p, const C *m) { if (!p || !m || !listed(list, m)) return false; refuse<D>(EINVAL_); return true; }
+static CDECL void *tt__wfsopen(const WCHAR *p, const WCHAR *m, int sh) { return not_shared<CRT_MSVCRT>(MS_396_W, p, m) ? nullptr : wfsopen<CRT_SHARED>(p, m, sh, false); }
+static CDECL void *tt__fsopen(const char *p, const char *m, int sh) { return not_shared<CRT_MSVCRT>(MS_396, p, m) ? nullptr : fsopen_a<CRT_SHARED>(p, m, sh, false); }
 static CDECL void *tt__wfopen(const WCHAR *p, const WCHAR *m) { return wfsopen<CRT_MSVCRT>(p, m, SH_DENYNO_, false, MODES_W<CRT_MSVCRT>); }
 template <crt_dll D> static CDECL int fopen_s_(void **out, const char *p, const char *m)
 {
@@ -2413,8 +2410,8 @@ template <crt_dll D> static CDECL int wfopen_s_(void **out, const WCHAR *p, cons
     return *out ? 0 : errno;
 }
 /* the UCRT's versions know "x" and allocate UCRT FILEu streams */
-static CDECL void *ucrt__wfsopen(const WCHAR *p, const WCHAR *m, int sh) { return wfsopen<CRT_SHARED>(p, m, sh, true); }
-static CDECL void *ucrt__fsopen(const char *p, const char *m, int sh) { return fsopen_a<CRT_SHARED>(p, m, sh, true); }
+static CDECL void *ucrt__wfsopen(const WCHAR *p, const WCHAR *m, int sh) { return not_shared<CRT_UCRT>(UCRT_396, p, m) ? nullptr : wfsopen<CRT_SHARED>(p, m, sh, true); }
+static CDECL void *ucrt__fsopen(const char *p, const char *m, int sh) { return not_shared<CRT_UCRT>(UCRT_396, p, m) ? nullptr : fsopen_a<CRT_SHARED>(p, m, sh, true); }
 static CDECL void *ucrt__wfopen(const WCHAR *p, const WCHAR *m) { return wfsopen<CRT_UCRT>(p, m, SH_DENYNO_, true, MODES_W<CRT_UCRT>); }
 /* the "_o_" names: not asked */
 static CDECL void *o_fopen(const char *p, const char *m) { return fsopen_a<CRT_SHARED>(p, m, SH_DENYNO_, true); }
@@ -2672,7 +2669,6 @@ TT_D int d_fclose(void *f) { REFUSE_IF(!f, EINVAL_, -1) return tt_fclose(f); }
 TT_D int d_feof(void *f) { REFUSE_IF(!f, EINVAL_, 0) return tt_feof(f); }
 TT_D int d_ferror(void *f) { REFUSE_IF(!f, EINVAL_, 0) return tt_ferror(f); }
 TT_D int d__fileno(void *f) { REFUSE_IF(!f, EINVAL_, -1) return tt__fileno(f); }
-TT_D char *d_fgets(char *s, int n, void *f) { REFUSE_IF(!f, EINVAL_, nullptr) return tt_fgets(s, n, f); }
 /* a stream opened with ccs= has no narrow characters (sweep369 modes.*."r,ccs=UTF-8"); asked only while the buffer is empty */
 [[gnu::noinline, gnu::noipa]] static CDECL bool is_ccs(void *f) { return fdinfo(FView(f))->exflag & EF_CCS; }
 /* -2: refused, after the lock is given back; one way out of the block: a second one costs every call ten saved registers */
@@ -2706,7 +2702,48 @@ TT_D int d_fputs(const char *s, void *f)
     return __builtin_expect(r == -2, 0) ? refuse<D>(EINVAL_) : r;
 }
 TT_D int d_puts(const char *s) { REFUSE_IF(!s, EINVAL_, -1) return tt_puts(s); }
-TT_D int d_ungetc(int c, void *f) { REFUSE_IF(!f, EINVAL_, -1) FLock l(f); return tt__ungetc_nolock(c, f); }
+/* fgets, ungetc and fputc as fgetc (sweep396 wide.*) */
+TT_D char *d_fgets(char *s, int size, void *f)
+{
+    REFUSE_IF(!f, EINVAL_, nullptr)
+    if (!s || size <= 0) { fail_pmt(EINVAL_); return nullptr; }
+    char *start = s;
+    int c = EOF_;
+    {
+        FLock l(f);
+        const FView v(f);
+        while (size > 1) {
+            if (__builtin_expect(v.cnt() > 0, 1)) { v.cnt()--; c = *(unsigned char *)v.ptr()++; }
+            else c = D != CRT_SHARED && s == start && is_ccs(f) ? -2 : tt__filbuf(f);
+            if (c < 0 || c == '\n') break;
+            *s++ = (char)c; size--;
+        }
+    }
+    if (__builtin_expect(c == -2, 0)) { refuse<D>(EINVAL_); return nullptr; }
+    if (c == EOF_ && s == start) return nullptr;
+    if (c != EOF_ && size > 1) *s++ = (char)c;
+    *s = 0;
+    return start;
+}
+TT_D int d_ungetc(int c, void *f)
+{
+    REFUSE_IF(!f, EINVAL_, -1)
+    int r;
+    { FLock l(f); r = ungetc_to<D != CRT_SHARED>(c, f); }
+    return __builtin_expect(r == -2, 0) ? refuse<D>(EINVAL_) : r;
+}
+TT_D int d_fputc(int c, void *f)
+{
+    if (!f) return fail_pmt(EINVAL_);
+    int r;
+    {
+        FLock l(f);
+        const FView v(f);
+        if (__builtin_expect(v.cnt() > 0, 1)) { *v.ptr()++ = (char)c; v.cnt()--; r = c & 0xff; }
+        else r = D != CRT_SHARED && is_ccs(f) ? -2 : tt__flsbuf(c, f);
+    }
+    return __builtin_expect(r == -2, 0) ? refuse<D>(EINVAL_) : r;
+}
 TT_D int d_tmpfile_s(void **out) { REFUSE_IF(!out, EINVAL_, EINVAL_) return D != CRT_MSVCRT ? ucrt_tmpfile_s(out) : tt_tmpfile_s(out); }
 TT_D void *d_freopen(const char *p, const char *m, void *f) { REFUSE_IF(!f, EINVAL_, nullptr) return freopen_a(p, m, f, D != CRT_MSVCRT); }
 TT_D void *d__fdopen(int fd, const char *m)
@@ -2735,7 +2772,7 @@ TT_D int d__set_fmode(int m) { REFUSE_IF(m != O_TEXT_ && m != O_BINARY_ && m != 
     { o "fread", (void *)d_fread<D> }, { o "fwrite", (void *)d_fwrite<D> }, { o "ftell", (void *)d_ftell<D> }, { o "fseek", (void *)d_fseek<D> }, \
     { o "rewind", (void *)d_rewind<D> }, { o "setvbuf", (void *)d_setvbuf<D> }, \
     { o "_open", (void *)d__open<D> }, { o "_wopen", (void *)d__wopen<D> }, { o "_get_fmode", (void *)d__get_fmode<D> }, { o "_set_fmode", (void *)d__set_fmode<D> }, \
-    { o "fgetc", (void *)d_fgetc<D> }, { o "puts", (void *)d_puts<D> }, { o "ungetc", (void *)d_ungetc<D> }, { o "tmpfile_s", (void *)d_tmpfile_s<D> }, \
+    { o "fgetc", (void *)d_fgetc<D> }, { o "puts", (void *)d_puts<D> }, { o "ungetc", (void *)d_ungetc<D> }, { o "fputc", (void *)d_fputc<D> }, { o "tmpfile_s", (void *)d_tmpfile_s<D> }, \
     { o "freopen", (void *)d_freopen<D> }, { o "_fdopen", (void *)d__fdopen<D> }
 
 #define OPEN_EXPORTS(u) \
@@ -2754,7 +2791,7 @@ TT_EXPORTS("msvcrt", crt_io, ASKED(CRT_MSVCRT, ""),
     { "_close_nolock", (void *)tt__close }, { "_read_nolock", (void *)tt__read }, { "_write_nolock", (void *)tt__write },
     { "_lseek_nolock", (void *)tt__lseek }, { "_lseeki64_nolock", (void *)tt__lseeki64 }, { "_commit_nolock", (void *)tt__commit },
     TT_X(_lock_file), TT_X(_unlock_file), TT_X(_filbuf), TT_X(_flsbuf), TT_X(__iob_func), { "__p__iob", (void *)tt___iob_func }, TT_X(__acrt_iob_func),
-    TT_X(fputc), { "getc", (void *)tt_fgetc }, { "putc", (void *)tt_fputc }, TT_X(getchar), TT_X(putchar),
+    { "getc", (void *)tt_fgetc }, { "putc", (void *)tt_fputc }, TT_X(getchar), TT_X(putchar),
     { "_fgetchar", (void *)tt_getchar }, { "_fputchar", (void *)tt_putchar },
     TT_X(_fgetc_nolock), TT_X(_fputc_nolock), TT_X(_ungetc_nolock), { "_getc_nolock", (void *)tt__fgetc_nolock }, { "_putc_nolock", (void *)tt__fputc_nolock },
     TT_X(_getchar_nolock), TT_X(_putchar_nolock),

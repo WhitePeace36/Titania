@@ -1,5 +1,6 @@
 /* loader_builtin.cpp: the builtin registry (export tables, DLL groups, API sets), unimplemented-import stubs (split from loader.cpp) */
 #include "loader_internal.h"
+#include "crt_o.h"
 #include "util/wow64_mirror.h"
 #include "nls.h"
 #include "util/ascii.h"
@@ -1019,10 +1020,12 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
          (!strncmp(func, "Windows", 7) && (strstr(func, "String") != nullptr || !strcmp(func, "WindowsIsStringEmpty"))) ||
          !strcmp(func, "GetRestrictedErrorInfo") || !strcmp(func, "SetRestrictedErrorInfo")))
         fn = builtin_lookup_own_only("kernel32", func);
-    /* the UCRT's "_o_" exports (api-ms-win-crt-private, ucrtbase) are the plain functions under another
-     * name: _o_malloc is malloc (Steam's binaries import them) */
-    if (!fn && !strncmp(func, "_o_", 3) && func[3] && (!strcmp(lname, "ucrtbase") || !strncmp(lname, "api-ms-win-crt-", 15)))
-        fn = builtin_lookup_name(dll, func + 3);
+    /* the UCRT's "_o_" exports (api-ms-win-crt-private, ucrtbase) are the plain functions with an errno and handlers of their
+     * own: _o_malloc is malloc (Steam's binaries import them) */
+    if (!strncmp(func, "_o_", 3) && func[3] && (!strcmp(lname, "ucrtbase") || !strncmp(lname, "api-ms-win-crt-", 15))) {
+        if (!fn) fn = builtin_lookup_name(dll, func + 3);
+        if (void *o = fn ? tt_crt_o_fn(func + 3, fn) : nullptr) fn = o;
+    }
     bool shlwapi = !strcmp(lname, "shlwapi");
     if (!fn && shlwapi && func[0] != '#') fn = shlwapi_wrap_alias(func);
     if (fn || func[0] != '#') return fn;
