@@ -2,6 +2,7 @@
 # test_processes_2_1440: what only Linux sees. In the tests directory: sh processes_2.sh TITANIA search|quiet
 # search (PCR-5): a program name that is nowhere is looked for once in each folder
 # quiet (FAT-8): a program that starts again because the kernel put something where the system DLLs belong says nothing about it
+. "$(dirname "$0")/in_sandbox.sh"
 case $2 in
 search)
     command -v strace >/dev/null && strace -qq -o /dev/null true 2>/dev/null || { echo "SKIP: no strace"; exit 0; }
