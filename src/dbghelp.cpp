@@ -15,6 +15,7 @@
  */
 #include "titania.h"
 #include "util/filetime.h"
+#include "util/fd_io.h"
 #include "util/pe_view.h"
 #include "util/ldr_walk.h"
 #include "util/k32_alloc.h"
@@ -2287,20 +2288,47 @@ void parse_tpi_stream(const std::vector<uint8_t> &tpi, module_info &mi)
     }
 }
 
-bool parse_pdb_file(const char *unix_path, module_info &mi)
+struct FileSnap {
+    uint8_t *data = nullptr;
+    size_t size = 0;
+    FileSnap() = default;
+    FileSnap(const FileSnap &) = delete;
+    FileSnap &operator=(const FileSnap &) = delete;
+    ~FileSnap() { free(data); }
+};
+
+/* Snapshot a regular file into private heap memory so concurrent disk truncation never causes SIGBUS under sym_lock. */
+static bool read_file_snap(const char *unix_path, bool nofollow, size_t min_sz, size_t max_sz, FileSnap &out)
 {
-    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (!unix_path) return false;
+    int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | (nofollow ? O_NOFOLLOW : 0);
+    int fd;
+    do { fd = open(unix_path, flags); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 56 || st.st_size > 256ll * 1024 * 1024) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size < min_sz || (uint64_t)st.st_size > max_sz) {
         close(fd);
         return false;
     }
     size_t fsz = (size_t)st.st_size;
-    void *mapped = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    uint8_t *buf = (uint8_t *)malloc(fsz);
+    if (!buf) { close(fd); return false; }
+    size_t got = 0;
+    bool ok = tt_read_all_fd(fd, buf, fsz, &got);
     close(fd);
-    if (mapped == MAP_FAILED) return false;
-    const uint8_t *file = (const uint8_t *)mapped;
+    if (!ok || got < min_sz) { free(buf); return false; }
+    out.data = buf;
+    out.size = got;
+    return true;
+}
+
+bool parse_pdb_file(const char *unix_path, module_info &mi)
+{
+    FileSnap snap;
+    if (!read_file_snap(unix_path, false, 56u, 256u * 1024u * 1024u, snap)) return false;
+    const uint8_t *file = snap.data;
+    size_t fsz = snap.size;
     static const char magic[32] = "Microsoft C/C++ MSF 7.00\r\n\x1a" "DS\0\0";
     bool ok = false;
     do {
@@ -2656,7 +2684,6 @@ bool parse_pdb_file(const char *unix_path, module_info &mi)
         }
         ok = true;
     } while (0);
-    munmap(mapped, fsz);
     return ok;
 }
 
@@ -3122,18 +3149,10 @@ bool write_guest_str_w(WCHAR *dst, size_t cap, const std::string &src)
 /* Read MSF 7.00 PDB Stream 1 signature (timestamp), age, and 16-byte GUID */
 bool read_pdb_sig_info(const char *unix_path, DWORD *out_sig, DWORD *out_age, uint8_t out_guid[16])
 {
-    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return false;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 56 || st.st_size > 256ll * 1024 * 1024) {
-        close(fd);
-        return false;
-    }
-    size_t fsz = (size_t)st.st_size;
-    void *mapped = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (mapped == MAP_FAILED) return false;
-    const uint8_t *file = (const uint8_t *)mapped;
+    FileSnap snap;
+    if (!read_file_snap(unix_path, true, 56u, 256u * 1024u * 1024u, snap)) return false;
+    const uint8_t *file = snap.data;
+    size_t fsz = snap.size;
     static const char magic[32] = "Microsoft C/C++ MSF 7.00\r\n\x1a" "DS\0\0";
     bool ok = false;
     do {
@@ -3202,7 +3221,6 @@ bool read_pdb_sig_info(const char *unix_path, DWORD *out_sig, DWORD *out_age, ui
         if (out_guid) memcpy(out_guid, s1.data() + 12, 16);
         ok = true;
     } while (0);
-    munmap(mapped, fsz);
     return ok;
 }
 
@@ -3211,18 +3229,10 @@ bool read_pe_sig_info(const char *unix_path, DWORD *out_ts, DWORD *out_imgsz,
                       std::string *out_pdb_name, uint8_t out_pdb_guid[16], DWORD *out_pdb_age, bool *out_has_rsds)
 {
     if (out_has_rsds) *out_has_rsds = false;
-    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return false;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0x80 || st.st_size > 256ll * 1024 * 1024) {
-        close(fd);
-        return false;
-    }
-    size_t fsz = (size_t)st.st_size;
-    void *mapped = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (mapped == MAP_FAILED) return false;
-    const uint8_t *b = (const uint8_t *)mapped;
+    FileSnap snap;
+    if (!read_file_snap(unix_path, true, 0x80u, 256u * 1024u * 1024u, snap)) return false;
+    const uint8_t *b = snap.data;
+    size_t fsz = snap.size;
     bool ok = false;
     do {
         if (b[0] != 'M' || b[1] != 'Z') break;
@@ -3296,7 +3306,6 @@ bool read_pe_sig_info(const char *unix_path, DWORD *out_ts, DWORD *out_imgsz,
             }
         }
     } while (0);
-    munmap(mapped, fsz);
     return ok;
 }
 
@@ -4738,21 +4747,13 @@ static bool read_dbg_file_info(const char *unix_path, DWORD *out_ts, DWORD *out_
     if (out_has_rsds) *out_has_rsds = false;
     if (out_has_nb10) *out_has_nb10 = false;
     if (out_has_dbgdir) *out_has_dbgdir = false;
-    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return false;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 48 || st.st_size > 256ll * 1024 * 1024) {
-        close(fd);
-        return false;
-    }
-    size_t fsz = (size_t)st.st_size;
-    void *m = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (m == MAP_FAILED) return false;
-    const uint8_t *b = (const uint8_t *)m;
+    FileSnap snap;
+    if (!read_file_snap(unix_path, true, 48u, 256u * 1024u * 1024u, snap)) return false;
+    const uint8_t *b = snap.data;
+    size_t fsz = snap.size;
     uint16_t sig = 0;
     memcpy(&sig, b, 2);
-    if (sig != 0x4944u /* IMAGE_SEPARATE_DEBUG_SIGNATURE "DI" */) { munmap(m, fsz); return false; }
+    if (sig != 0x4944u /* IMAGE_SEPARATE_DEBUG_SIGNATURE "DI" */) return false;
     DWORD ts = 0, imgsz = 0, nsec = 0, exp_sz = 0, dbg_sz = 0;
     memcpy(&ts, b + 8, 4);
     memcpy(&imgsz, b + 20, 4);
@@ -4792,7 +4793,6 @@ static bool read_dbg_file_info(const char *unix_path, DWORD *out_ts, DWORD *out_
             }
         }
     }
-    munmap(m, fsz);
     return true;
 }
 
@@ -4805,14 +4805,11 @@ static bool read_pe_index_details(const char *unix_path, DWORD &ts, DWORD &imgsz
     memset(pdb_guid, 0, 16); pdb_sig = 0; pdb_age = 0; has_rsds = false; has_nb10 = false; has_debug_dir = false;
     if (!read_pe_sig_info(unix_path, &ts, &imgsz, nullptr, nullptr, nullptr, nullptr))
         return false;
-    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return true;
-    struct stat st;
-    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0x80 && st.st_size <= 256ll * 1024 * 1024) {
-        size_t fsz = (size_t)st.st_size;
-        void *m = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (m != MAP_FAILED) {
-            const uint8_t *b = (const uint8_t *)m;
+    FileSnap snap;
+    if (read_file_snap(unix_path, true, 0x80u, 256u * 1024u * 1024u, snap)) {
+        {
+            const uint8_t *b = snap.data;
+            size_t fsz = snap.size;
             uint32_t lfanew = 0;
             memcpy(&lfanew, b + 0x3C, 4);
             if (lfanew <= fsz && fsz - lfanew >= 24) {
@@ -4893,10 +4890,8 @@ static bool read_pe_index_details(const char *unix_path, DWORD &ts, DWORD &imgsz
                     }
                 }
             }
-            munmap(m, fsz);
         }
     }
-    close(fd);
     return true;
 }
 
@@ -6713,25 +6708,70 @@ DWORD tt_path_error(const char *unix_path, int e);   /* src/file.cpp */
  * trailing separator 3, a plain directory ERROR_ACCESS_DENIED) */
 static DWORD map_and_sum(const char *unix_path, DWORD *header_sum, DWORD *check_sum, bool trailing_sep)
 {
-    int fd = unix_path ? open(unix_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
+    int fd = -1;
+    if (unix_path) {
+        do { fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+    }
     if (fd < 0) { tt_set_last_error(unix_path ? tt_path_error(unix_path, errno) : 3 /* ERROR_PATH_NOT_FOUND */); return 1; }
     struct stat st = {};
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > 0xFFFFFFFFll) {
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 0xFFFFFFFFll) {
         tt_set_last_error(S_ISDIR(st.st_mode) && trailing_sep ? 3 /* ERROR_PATH_NOT_FOUND */ : 5 /* ERROR_ACCESS_DENIED */);
         close(fd);
         return 1;
     }
-    size_t n = (size_t)st.st_size;
-    void *m = n ? mmap(nullptr, n, PROT_READ, MAP_PRIVATE, fd, 0) : nullptr;
-    close(fd);
-    if (n && m == MAP_FAILED) return 2;
-    if (n) {
-        tt_CheckSumMappedFile(m, (DWORD)n, header_sum, check_sum);
-        munmap(m, n);
-    } else {
-        *header_sum = 0;
-        *check_sum = 0;
+    /* Stream via read() so concurrent disk truncation never causes SIGBUS and large files need no huge allocation */
+    uint8_t buf[16384], dos[0x40] = {}, pe_sig[4] = {}, cs_raw[4] = {};
+    uint64_t pe_off = 0, cs_off = 0, off = 0;
+    bool have_dos = false, want_pe = false;
+    uint32_t sig_mask = 0, cs_mask = 0, sum = 0;
+    auto capture = [](uint64_t chunk_off, const uint8_t *p, size_t n, uint64_t target, uint8_t dst[4], uint32_t &mask) {
+        uint64_t chunk_end = chunk_off + n;
+        if (chunk_end <= target || chunk_off >= target + 4u) return;
+        uint64_t lo = chunk_off > target ? chunk_off : target;
+        uint64_t hi = chunk_end < target + 4u ? chunk_end : target + 4u;
+        for (uint64_t a = lo; a < hi; a++) {
+            uint32_t idx = (uint32_t)(a - target);
+            dst[idx] = p[a - chunk_off];
+            mask |= 1u << idx;
+        }
+    };
+    for (;;) {
+        ssize_t r = tt_read_some_fd(fd, buf, sizeof buf);
+        if (r < 0) { close(fd); return 2; }
+        if (r == 0) break;
+        size_t n = (size_t)r;
+        if (off > 0xFFFFFFFFull || n > (size_t)(0xFFFFFFFFull - off)) { close(fd); return 2; }
+        if (!have_dos && off < sizeof dos) {
+            size_t take = std::min<size_t>(n, sizeof dos - (size_t)off);
+            memcpy(dos + off, buf, take);
+            if (off + take >= sizeof dos) {
+                have_dos = true;
+                if (dos[0] == 'M' && dos[1] == 'Z') {
+                    uint32_t e = 0;
+                    memcpy(&e, dos + 0x3C, sizeof e);
+                    if ((uint64_t)e + 24ull + 0x44ull <= 0xFFFFFFFFull) {
+                        pe_off = e;
+                        cs_off = pe_off + 24ull + 64ull;
+                        want_pe = true;
+                        if (pe_off < sizeof dos) capture(0, dos, sizeof dos, pe_off, pe_sig, sig_mask);
+                        if (cs_off < sizeof dos) capture(0, dos, sizeof dos, cs_off, cs_raw, cs_mask);
+                    }
+                }
+            }
+        }
+        if (want_pe) {
+            capture(off, buf, n, pe_off, pe_sig, sig_mask);
+            capture(off, buf, n, cs_off, cs_raw, cs_mask);
+        }
+        sum = tt_pe_checksum_update(sum, (size_t)off, buf, n);
+        off += n;
     }
+    close(fd);
+    uint32_t stored = 0;
+    if (want_pe && sig_mask == 0xFu && cs_mask == 0xFu && memcmp(pe_sig, "PE\0\0", 4) == 0 && pe_off + 24ull + 0x44ull <= off)
+        memcpy(&stored, cs_raw, sizeof stored);
+    *header_sum = stored;
+    *check_sum = off ? tt_pe_checksum_finalize(sum, (size_t)off, stored) : 0;
     return 0;
 }
 static DWORD map_file_and_checksum_u8(const char *u8_path, DWORD *header_sum, DWORD *check_sum)

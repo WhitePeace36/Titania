@@ -11788,3 +11788,11 @@ src/gdi_blit.cpp              ^test_h7_gfx_d2d_1440 gdi\b
 src/vulkan.cpp                ^test_h7_gfx_d2d_1440 vk\b
 src/xembed.cpp                ^test_h7_gfx_d2d_1440 xembed\b
 tests/test_h7_gfx_d2d_1440.c  ^test_h7_gfx_d2d_1440\b
+# test_h7_sigbus_oom_1440: H7P-1, H7P-5, H7P-6, H7P-9, H7P-14, H7P-15 (wic), H7P-16
+src/shlwapi_ui.cpp               ^test_h7_sigbus_oom_1440\b
+src/msi_db.cpp                   ^test_h7_sigbus_oom_1440\b
+src/dbghelp.cpp                  ^test_h7_sigbus_oom_1440\b
+src/wic.cpp                      ^test_h7_sigbus_oom_1440\b
+src/lzms.cpp                     ^test_h7_sigbus_oom_1440\b
+src/util/regf.h                  ^test_h7_sigbus_oom_1440\b
+tests/test_h7_sigbus_oom_1440.c  ^test_h7_sigbus_oom_1440\b

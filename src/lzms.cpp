@@ -16,6 +16,7 @@
  */
 #include "cab.h"
 #include "util/endian.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -432,19 +433,23 @@ bool tt_lzms_decompress(const uint8_t *in, size_t in_size, uint8_t *o, size_t ou
 namespace {
 
 struct RangeOut {
-    std::vector<uint8_t> &out;
+    tt::TryBuf out;
     uint64_t low = 0;
     uint32_t range = 0xFFFFFFFFu, pending = 1;
     uint16_t cache = 0;
     bool first = true;                      /* the first committed unit is a placeholder, never stored */
-    explicit RangeOut(std::vector<uint8_t> &o) : out(o) {}
+    bool oom = false;
     void shift_low()
     {
         if ((uint32_t)low < 0xFFFF0000u || (low >> 32) != 0) {
             uint16_t carry = (uint16_t)(low >> 32);
             uint16_t c = cache;
             do {
-                if (!first) { uint16_t u = (uint16_t)(c + carry); out.push_back((uint8_t)u); out.push_back((uint8_t)(u >> 8)); }
+                if (!first) {
+                    uint16_t u = (uint16_t)(c + carry);
+                    uint8_t b[2] = { (uint8_t)u, (uint8_t)(u >> 8) };
+                    if (!oom && !out.append(b, 2)) oom = true;
+                }
                 first = false;
                 c = 0xFFFF;
             } while (--pending != 0);
@@ -467,15 +472,21 @@ struct RangeOut {
 };
 
 struct BitsOut {
-    std::vector<uint16_t> units;            /* in write order: the first one ends the block */
+    tt::TryBuf units;                       /* little-endian 16-bit units in write order: the first one ends the block */
     uint64_t buf = 0;
     unsigned count = 0;
+    bool oom = false;
+    void emit(uint16_t u)
+    {
+        uint8_t b[2] = { (uint8_t)u, (uint8_t)(u >> 8) };
+        if (!oom && !units.append(b, 2)) oom = true;
+    }
     void put(uint32_t v, unsigned nb)
     {
         if (!nb) return;
         buf = (buf << nb) | v;
         count += nb;
-        while (count >= 16) { count -= 16; units.push_back((uint16_t)(buf >> count)); }
+        while (count >= 16) { count -= 16; emit((uint16_t)(buf >> count)); }
     }
     void sym(Huff &h, unsigned s) { put(h.code[s], h.len[s]); h.used(s); }
     void slot_value(Huff &h, const uint32_t *base, const uint8_t *bits, unsigned nslots, uint32_t v)
@@ -484,7 +495,7 @@ struct BitsOut {
         sym(h, s);
         put(v - base[s], bits[s]);
     }
-    void flush() { if (count) units.push_back((uint16_t)(buf << (16 - count))); count = 0; }
+    void flush() { if (count) emit((uint16_t)(buf << (16 - count))); count = 0; }
 };
 
 struct EncodeState {
@@ -513,83 +524,106 @@ bool tt_lzms_compress(const uint8_t *in, size_t n, bool max_effort, std::vector<
 {
     out.clear();
     if (n > MAX_BLOCK) return false;
-    std::vector<uint8_t> buf(in, in + n);
-    if (!x86_filter(buf.data(), n, false)) return false;
-    const uint8_t *d = buf.data();
-    std::unique_ptr<EncodeState> st(new (std::nothrow) EncodeState(n));
-    if (!st) return false;
-    Model &m = st->m;
-    Codes &cd = st->codes;
-    RangeOut rc(out);
+    RangeOut rc;
     BitsOut bs;
-    std::vector<int32_t> head(size_t(1) << HASH_BITS, -1), chain(std::min(n, WIN), -1);
-    const unsigned max_chain = max_effort ? 256 : 32;
-    const size_t nice = max_effort ? 258 : 64;
-    uint32_t lz_q[4] = { 1, 2, 3, 4 };
-    unsigned prev = 0;
-    auto insert = [&](size_t p) {
-        if (p + 3 > n) return;
-        uint32_t h = hash3(d + p);
-        chain[p & (WIN - 1)] = head[h];
-        head[h] = (int32_t)p;
-    };
-    for (size_t pos = 0; pos < n;) {
-        size_t avail = n - pos;
-        /* repeat offsets first: no offset to send */
-        size_t rep_len = 0;
-        unsigned rep_idx = 0;
-        for (unsigned k = 0; k < 3; k++) {
-            uint32_t off = lz_q[k + (prev & 1)];
-            if (off > pos) continue;
-            size_t l = match_len(d + pos, d + pos - off, avail);
-            if (l > rep_len) { rep_len = l; rep_idx = k; }
+    {
+        std::unique_ptr<uint8_t[]> buf;
+        if (n) {
+            buf.reset(new (std::nothrow) uint8_t[n]);
+            if (!buf) return false;
+            memcpy(buf.get(), in, n);
         }
-        size_t best_len = 0, best_off = 0;
-        if (avail >= 3) {
-            int32_t cand = head[hash3(d + pos)];
-            for (unsigned steps = 0; cand >= 0 && steps < max_chain; steps++) {
-                size_t c = (size_t)cand;
-                if (pos - c > WIN - 1) break;
-                size_t l = match_len(d + pos, d + c, avail);
-                if (l > best_len) { best_len = l; best_off = pos - c; if (l >= nice) break; }
-                cand = chain[c & (WIN - 1)];
+        if (!x86_filter(buf.get(), n, false)) return false;
+        const uint8_t *d = buf.get();
+        std::unique_ptr<EncodeState> st(new (std::nothrow) EncodeState(n));
+        if (!st) return false;
+        Model &m = st->m;
+        Codes &cd = st->codes;
+        const size_t head_n = size_t(1) << HASH_BITS;
+        const size_t chain_n = std::min(n, WIN);
+        std::unique_ptr<int32_t[]> head(new (std::nothrow) int32_t[head_n]);
+        std::unique_ptr<int32_t[]> chain(chain_n ? new (std::nothrow) int32_t[chain_n] : nullptr);
+        if (!head || (chain_n && !chain)) return false;
+        std::fill_n(head.get(), head_n, -1);
+        if (chain_n) std::fill_n(chain.get(), chain_n, -1);
+        const unsigned max_chain = max_effort ? 256 : 32;
+        const size_t nice = max_effort ? 258 : 64;
+        uint32_t lz_q[4] = { 1, 2, 3, 4 };
+        unsigned prev = 0;
+        auto insert = [&](size_t p) {
+            if (p + 3 > n) return;
+            uint32_t h = hash3(d + p);
+            chain[p & (WIN - 1)] = head[h];
+            head[h] = (int32_t)p;
+        };
+        for (size_t pos = 0; pos < n;) {
+            if (rc.oom || bs.oom) return false;
+            size_t avail = n - pos;
+            /* repeat offsets first: no offset to send */
+            size_t rep_len = 0;
+            unsigned rep_idx = 0;
+            for (unsigned k = 0; k < 3; k++) {
+                uint32_t off = lz_q[k + (prev & 1)];
+                if (off > pos) continue;
+                size_t l = match_len(d + pos, d + pos - off, avail);
+                if (l > rep_len) { rep_len = l; rep_idx = k; }
             }
+            size_t best_len = 0, best_off = 0;
+            if (avail >= 3) {
+                int32_t cand = head[hash3(d + pos)];
+                for (unsigned steps = 0; cand >= 0 && steps < max_chain; steps++) {
+                    size_t c = (size_t)cand;
+                    if (pos - c > WIN - 1) break;
+                    size_t l = match_len(d + pos, d + c, avail);
+                    if (l > best_len) { best_len = l; best_off = pos - c; if (l >= nice) break; }
+                    cand = chain[c & (WIN - 1)];
+                }
+            }
+            size_t take;
+            if (rep_len >= 2 && rep_len + 2 >= best_len) {
+                rc.bit(m.c_main, 1);
+                rc.bit(m.c_match, 0);
+                rc.bit(m.c_lz, 1);
+                for (unsigned k = 0; k < rep_idx; k++) rc.bit(m.c_lz_rep[k], 1);
+                if (rep_idx < 2) rc.bit(m.c_lz_rep[rep_idx], 0);
+                lz_q[0] = rep_take(lz_q, rep_idx, prev & 1);
+                take = rep_len;
+            } else if (best_len >= 3 && (best_len >= 5 || best_off < 65536)) {
+                rc.bit(m.c_main, 1);
+                rc.bit(m.c_match, 0);
+                rc.bit(m.c_lz, 0);
+                bs.slot_value(cd.lz_off, kSlots.off_base, kSlots.off_bits, cd.lz_off.n, (uint32_t)best_off);
+                rep_push_explicit(lz_q);
+                lz_q[0] = (uint32_t)best_off;
+                take = best_len;
+            } else {
+                rc.bit(m.c_main, 0);
+                bs.sym(cd.lit, d[pos]);
+                prev = 0;
+                insert(pos);
+                pos++;
+                continue;
+            }
+            prev = 1;
+            bs.slot_value(cd.length, kSlots.len_base, kSlots.len_bits, NUM_LEN, (uint32_t)take);
+            for (size_t k = 0; k < take; k++) insert(pos + k);
+            pos += take;
         }
-        size_t take;
-        if (rep_len >= 2 && rep_len + 2 >= best_len) {
-            rc.bit(m.c_main, 1);
-            rc.bit(m.c_match, 0);
-            rc.bit(m.c_lz, 1);
-            for (unsigned k = 0; k < rep_idx; k++) rc.bit(m.c_lz_rep[k], 1);
-            if (rep_idx < 2) rc.bit(m.c_lz_rep[rep_idx], 0);
-            lz_q[0] = rep_take(lz_q, rep_idx, prev & 1);
-            take = rep_len;
-        } else if (best_len >= 3 && (best_len >= 5 || best_off < 65536)) {
-            rc.bit(m.c_main, 1);
-            rc.bit(m.c_match, 0);
-            rc.bit(m.c_lz, 0);
-            bs.slot_value(cd.lz_off, kSlots.off_base, kSlots.off_bits, cd.lz_off.n, (uint32_t)best_off);
-            rep_push_explicit(lz_q);
-            lz_q[0] = (uint32_t)best_off;
-            take = best_len;
-        } else {
-            rc.bit(m.c_main, 0);
-            bs.sym(cd.lit, d[pos]);
-            prev = 0;
-            insert(pos);
-            pos++;
-            continue;
-        }
-        prev = 1;
-        bs.slot_value(cd.length, kSlots.len_base, kSlots.len_bits, NUM_LEN, (uint32_t)take);
-        for (size_t k = 0; k < take; k++) insert(pos + k);
-        pos += take;
+        rc.flush();
+        bs.flush();
     }
-    rc.flush();
-    bs.flush();
-    size_t front = out.size();
-    out.resize(front + bs.units.size() * 2);
+    if (rc.oom || bs.oom) return false;
+    size_t front = rc.out.size(), back = bs.units.size(), total = 0;
+    if (__builtin_add_overflow(front, back, &total)) return false;
+    if (total) {
+        void *probe = malloc(total);
+        if (!probe) return false;
+        free(probe);
+    }
+    out.resize(total);
+    if (front) memcpy(out.data(), rc.out.data(), front);
+    const char *src = bs.units.data();
     uint8_t *w = out.data() + front;
-    for (size_t k = bs.units.size(); k-- > 0; w += 2) { w[0] = (uint8_t)bs.units[k]; w[1] = (uint8_t)(bs.units[k] >> 8); }
+    for (size_t k = back; k >= 2; k -= 2, w += 2) { w[0] = (uint8_t)src[k - 2]; w[1] = (uint8_t)src[k - 1]; }
     return true;
 }

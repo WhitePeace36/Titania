@@ -198,34 +198,43 @@ bool Storage::open(const char *path)
     mem.reset();
     if (map) { munmap((void *)map, map_size); map = nullptr; map_size = 0; }
     if (fd >= 0) { close(fd); fd = -1; }
-    fd = ::open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
     struct stat st;
-    if (fstat(fd, &st) || st.st_size < 512) { close(fd); fd = -1; return false; }
+    fd = tt_open_regular_ro(path, &st);
+    if (fd < 0) return false;
+    constexpr uint64_t MAX_MSI_SIZE = sizeof(size_t) > 4 ? (1ULL << 30) : (512ULL << 20);
+    if (st.st_size < 512 || (uint64_t)st.st_size > MAX_MSI_SIZE) { close(fd); fd = -1; return false; }
+    uint8_t sig[8];
+    static const uint8_t cfb_magic[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
+    if (!tt_pread_all(fd, sig, sizeof sig, 0) || memcmp(sig, cfb_magic, sizeof sig) != 0) { close(fd); fd = -1; return false; }
+    /* Private anonymous snapshot: concurrent disk truncation can never SIGBUS under db_lock */
     map_size = (size_t)st.st_size;
-    void *m = mmap(nullptr, map_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    void *m = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) { close(fd); fd = -1; map_size = 0; return false; }
+    if (!tt_pread_all(fd, m, map_size, 0)) { munmap(m, map_size); close(fd); fd = -1; map_size = 0; return false; }
     map = (const uint8_t *)m;
     mem.reset(new (std::nothrow) cfb::MemBacking(map, map_size));
-    if (!mem) { munmap((void *)map, map_size); map = nullptr; map_size = 0; close(fd); fd = -1; return false; }
-    return cfb::File::open(mem.get(), false) >= 0;
+    if (!mem || cfb::File::open(mem.get(), false) < 0) {
+        mem.reset();
+        munmap((void *)map, map_size); map = nullptr; map_size = 0;
+        close(fd); fd = -1;
+        return false;
+    }
+    return true;
 }
 bool Storage::open_mem(const uint8_t *data, size_t size)
 {
+    mem.reset();
+    if (map) { munmap((void *)map, map_size); map = nullptr; map_size = 0; }
+    if (fd >= 0) { close(fd); fd = -1; }
     if (!data || size < 512) return false;
-    mem.reset(new cfb::MemBacking(data, size));
+    mem.reset(new (std::nothrow) cfb::MemBacking(data, size));
+    if (!mem) return false;
     return cfb::File::open(mem.get(), false) >= 0;
 }
 
 bool Storage::detach()
 {
-    if (!map || fd < 0) return true;
-    void *m = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (m == MAP_FAILED) return false;
-    memcpy(m, map, map_size);
-    /* to the same address: readers of the old mapping go on */
-    if (mremap(m, map_size, map_size, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)map) == MAP_FAILED) { munmap(m, map_size); return false; }
-    close(fd); fd = -1;
+    if (fd >= 0) { close(fd); fd = -1; }
     return true;
 }
 
@@ -872,9 +881,17 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
              * its size (win26100 sweep152 msi.existing_file.CREATEDIRECT.*: size_while_open) */
             cfb::VecBacking img;
             struct stat st;
+            off_t keep_size = (!stat(unix_path.c_str(), &st) && S_ISREG(st.st_mode)) ? st.st_size : 0;
             if (!storage_image(img, {}, clsid)) return E_CREATE_FAILED;
-            if (!stat(unix_path.c_str(), &st) && (uint64_t)st.st_size > img.v.size()) img.v.resize((size_t)st.st_size);
             if (!save(img)) return E_CREATE_FAILED;
+            if (keep_size > 0 && (uint64_t)keep_size > (uint64_t)img.v.size()) {
+                tt::Ref o = tt::handle(file, TT_OBJ_FILE);
+                int ffd = o ? o->u.file.fd : -1;
+                if (ffd < 0) return E_CREATE_FAILED;
+                int tr;
+                do { tr = ftruncate(ffd, keep_size); } while (tr < 0 && errno == EINTR);
+                if (tr < 0) return E_CREATE_FAILED;
+            }
         }
         dirty = m == 4;   /* a database afterwards, also without tables (close_files) */
         created_new = m == 3;

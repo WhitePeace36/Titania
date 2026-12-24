@@ -145,7 +145,6 @@ public:
             tt::ScopedLock l(g_wic_stream_lock);
             wic_live_streams().erase(static_cast<const IWICStream_ *>(this));
         }
-        if (kind == FILEMAP && mem) munmap(mem, size);
         free(owned_buf);
         if (inner) { tt::AppCall app; inner->Release(); }
     }
@@ -355,14 +354,25 @@ public:
             if (e == EISDIR || e == EINVAL) return WIC_HR_WIN32(5);
             return WIC_HR_WIN32(e == ENOENT ? 2 : e == ENOTDIR ? 3 : tt_errno_to_win(e));
         }
-        if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)SIZE_MAX) { close(fd); return E_OUTOFMEMORY; }
-        size = (size_t)st.st_size; pos = 0;
-        if (size) {
-            void *p = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-            if (p == MAP_FAILED) { close(fd); return E_OUTOFMEMORY; }
-            mem = (BYTE *)p;
+        constexpr uint64_t kMaxFile = sizeof(size_t) > 4 ? (512ULL << 20) : (256ULL << 20);
+        if (st.st_size < 0 || (uint64_t)st.st_size > kMaxFile) { close(fd); return E_OUTOFMEMORY; }
+        size_t want = (size_t)st.st_size, got = 0;
+        BYTE *buf = nullptr;
+        if (want) {
+            buf = (BYTE *)malloc(want);
+            if (!buf) { close(fd); return E_OUTOFMEMORY; }
+            if (!tt_read_all_fd(fd, buf, want, &got)) {
+                int re = errno;
+                free(buf);
+                close(fd);
+                return WIC_HR_WIN32(tt_errno_to_win(re));
+            }
         }
         close(fd);
+        owned_buf = buf;
+        mem = buf;
+        size = got;
+        pos = 0;
         kind = FILEMAP;
         return S_OK;
     }
@@ -387,7 +397,9 @@ public:
 HRESULT wic_create_stream(IWICStream_ **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = new WicStream();
+    WicStream *s = new (std::nothrow) WicStream();
+    if (!s) return E_OUTOFMEMORY;
+    *out = s;
     return S_OK;
 }
 

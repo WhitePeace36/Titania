@@ -14,6 +14,8 @@
 #include "str_conv.h"
 #include <algorithm>
 #include <limits.h>
+#include <memory>
+#include <new>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -583,20 +585,24 @@ struct ReaderCtx {
                         const uint8_t *slp = nullptr;
                         uint32_t sllen = 0;
                         if (!get_cell(seg_list_off, &slp, &sllen) || (uint32_t)nseg > sllen / 4u) return false;
-                        std::vector<uint8_t> big;
-                        big.reserve(raw_dsz);
-                        uint32_t rem = raw_dsz;
+                        std::unique_ptr<uint8_t[]> big(new (std::nothrow) uint8_t[raw_dsz]);
+                        if (!big) return false;
+                        std::unordered_set<uint32_t> seen_segs;
+                        uint32_t rem = raw_dsz, written = 0;
                         for (uint16_t si = 0; si < nseg && rem > 0u; si++) {
+                            uint32_t seg_off = tt_rd32_le(slp + (size_t)si * 4u);
+                            if (!seen_segs.insert(seg_off).second) return false;
                             const uint8_t *segp = nullptr;
                             uint32_t seglen = 0;
-                            if (!get_cell(tt_rd32_le(slp + (size_t)si * 4u), &segp, &seglen)) return false;
+                            if (!get_cell(seg_off, &segp, &seglen)) return false;
                             uint32_t take = rem > TT_REGF_BIG_DATA_LIMIT ? TT_REGF_BIG_DATA_LIMIT : rem;
                             if (seglen < take) return false;
-                            big.insert(big.end(), segp, segp + take);
+                            memcpy(big.get() + written, segp, take);
+                            written += take;
                             rem -= take;
                         }
                         if (rem != 0u) return false;
-                        b.add_value(k, vname, vtype, big.data(), big.size());
+                        b.add_value(k, vname, vtype, big.get(), written);
                     } else {
                         if (raw_dsz > dlen) return false;
                         b.add_value(k, vname, vtype, dp, raw_dsz);
@@ -693,7 +699,7 @@ static inline bool tt_regf_read(const uint8_t *buf, size_t len, typename Builder
     ctx.bins = bins;
     ctx.bins_size = bins_size;
     ctx.minor = minor;
-    ctx.max_val_bytes = std::max<uint64_t>((uint64_t)bins_size * 4ULL, 64ULL << 20);
+    ctx.max_val_bytes = std::min<uint64_t>((uint64_t)bins_size * 4ULL, 64ULL << 20);
     return ctx.read_nk(root_off, root, true, b, 0u);
 }
 

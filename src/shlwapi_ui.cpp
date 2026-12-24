@@ -8,6 +8,8 @@
  */
 #include "shlwapi_int.h"
 #include "util/k32_alloc.h"
+#include <memory>
+#include <new>
 #include <vector>
 
 using namespace shl;
@@ -495,13 +497,29 @@ static WINAPI DWORD tt_SHRestrictionLookup(DWORD policy, const WCHAR *initial, c
 static WINAPI DWORD tt_SHGetIniStringW(const WCHAR *app, const WCHAR *key, WCHAR *out, DWORD len, const WCHAR *file)
 {
     if (!len || !out) return 0;
-    std::vector<WCHAR> buf(len + 1, 0);
-    DWORD r = SHL_API("kernel32", GetPrivateProfileStringW, DWORD, const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)(
-        app, key, nullptr, buf.data(), len, file);
-    if (!r) { out[0] = 0; return 0; }
-    size_t n = slen(buf.data());
-    put(out, buf.data(), n, len);
-    return (DWORD)slen(out);
+    auto gpps = SHL_API("kernel32", GetPrivateProfileStringW, DWORD, const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *);
+    if (app && key) {
+        DWORD r = gpps(app, key, nullptr, out, len, file);
+        if (!r) {
+            if (tt_mem_writable(out, sizeof(WCHAR))) out[0] = 0;
+            return 0;
+        }
+        return (DWORD)slen(out);
+    }
+    /* Key/section list: only the first name is returned; cap temp buffer to avoid 32-bit len+1 wrap and OOM */
+    DWORD cap = len < 65536u ? len : 65536u;
+    std::unique_ptr<WCHAR[]> buf(new (std::nothrow) WCHAR[(size_t)cap + 1u]());
+    if (!buf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    DWORD r = gpps(app, key, nullptr, buf.get(), cap, file);
+    if (!r) {
+        if (tt_mem_writable(out, sizeof(WCHAR))) out[0] = 0;
+        return 0;
+    }
+    size_t n = slen(buf.get());
+    if (n >= len) n = (size_t)len - 1u;
+    if (!tt_mem_writable(out, (n + 1u) * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    put(out, buf.get(), n, len);
+    return (DWORD)n;
 }
 static WINAPI BOOL tt_SHSetIniStringW(const WCHAR *app, const WCHAR *key, const WCHAR *val, const WCHAR *file)
 {
