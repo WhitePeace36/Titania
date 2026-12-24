@@ -5679,13 +5679,19 @@ static WINAPI BOOLEAN tt_TryAcquireSRWLockExclusive(SRWLOCK *l)
     return (v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == 0 &&
            __atomic_compare_exchange_n(s, &v, (v & ~SRW_WBARRIER) | SRW_EXCL, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
-static WINAPI BOOLEAN tt_TryAcquireSRWLockShared(SRWLOCK *l)
+/* (a call: the address of tt_stopped_threads would cost the hot path of i386 four instructions) */
+TT_COLD_FN static uintptr_t cold_srw_try_shared_stopped(uintptr_t a, uintptr_t v0)
 {
-    TT_LEAF();
+    uint32_t v = (uint32_t)v0;
+    return srw_waiter_stopped(v) && __atomic_compare_exchange_n((uint32_t *)a, &v, v + SRW_SHARED_ONE, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+static WINAPI TT_NOSP BOOLEAN tt_TryAcquireSRWLockShared(SRWLOCK *l)
+{
     uint32_t *s = (uint32_t *)l, v = __atomic_load_n(s, __ATOMIC_RELAXED);
     bool win_shared = (v & SRW_EXCL) && (v & SRW_SHARED_MASK) && !(v & (SRW_SWAIT | SRW_WBARRIER | SRW_WWAIT_MASK));
-    return (!(v & (SRW_EXCL | SRW_WBARRIER | SRW_WWAIT_MASK)) || win_shared || (!(v & SRW_SWAIT) && srw_waiter_stopped(v))) && (v & SRW_SHARED_MASK) != SRW_SHARED_MASK &&
-           __atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+    if (__builtin_expect((!(v & (SRW_EXCL | SRW_WBARRIER | SRW_WWAIT_MASK)) || win_shared) && (v & SRW_SHARED_MASK) != SRW_SHARED_MASK, 1))
+        return __atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+    return v & (SRW_EXCL | SRW_SHARED_MASK | SRW_SWAIT) ? FALSE : (BOOLEAN)TT_COLD_CALL(cold_srw_try_shared_stopped, s, v);
 }
 void tt_srw_convert_excl_to_shared(void *lp)
 {
