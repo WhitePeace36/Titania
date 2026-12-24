@@ -275,10 +275,12 @@ static void search_cost(void)
     printf("VirtualFree and a VirtualAlloc that does not fit there, %d blocks: %d instructions\n", BLOCKS, cost);
     CHECK(cost < 6000, "%d", cost);
     const ULONG_PTR end = X64 ? 0x4FFFFFFFFFF : 0xFFFEFFFF;
-    BYTE *first = top_down(MB, KB64, end);
+    BYTE *first = NULL;
     LIMITS l = { (void *)KB64, (void *)end, 0 };
     EXTENDED e = { 1, { .pointer = &l } };
     SIZE_T n = MB;
+    /* the same request twice: with an alignment for the first one, the second got a higher place when the stack was in the last MB */
+    CHECK(!alloc_ex(SELF, (void **)&first, &n, MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE, &e, 1) && first, "%p", first);
     step();
     NTSTATUS st = alloc_ex(SELF, (void **)&p, &n, MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE, &e, 1);
     cost = done();
