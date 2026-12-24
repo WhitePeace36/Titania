@@ -56,12 +56,12 @@ constexpr int EF_UTF8 = 0x01, EF_UTF16 = 0x02, EF_CRIT_INIT = 0x04, EF_UNK_UNICO
 constexpr int EF_LA_U16 = 0x10;
 /* FILE._flag (msvcrt.dll vs UCRT __crt_stdio_stream_data) */
 constexpr int IOREAD = 0x1, IOWRT = 0x2, IONBF = 0x4, IOMYBUF = 0x8, IOEOF = 0x10, IOERR = 0x20, IOSTRG = 0x40, IORW = 0x80,
-              IOUSERBUF = 0x100, IOCOMMIT = 0x4000;
+              IOUSERBUF = 0x100, IOSETVBUF = 0x400, IOCOMMIT = 0x4000;
 constexpr int UIOREAD = 0x1, UIOWRT = 0x2, UIORW = 0x4, UIOEOF = 0x8, UIOERR = 0x10,
-              UIOMYBUF = 0x40, UIOUSERBUF = 0x80, UIONBF = 0x400, UIOALLOC = 0x2000, UIOCOMMIT = 0x4000;
+              UIOMYBUF = 0x40, UIOUSERBUF = 0x80, UIOSETVBUF = 0x100, UIONBF = 0x400, UIOALLOC = 0x2000, UIOCOMMIT = 0x4000;
 constexpr int EOF_ = -1;
 constexpr unsigned short WEOF_ = 0xFFFF;
-constexpr int INTERNAL_BUFSIZ = 4096, STD_BUFSIZ = 512;
+constexpr int INTERNAL_BUFSIZ = 4096, SMALL_BUFSIZ = 512, STD_BUFSIZ = 512;
 constexpr int IOB_ENTRIES = 20, STREAM_LOCKS = 16, IOB_SCAN_LOCK = 1;
 constexpr int FD_BLOCK = 32, MAX_FILES = 8192, MAX_STREAMS = 8192;
 const HANDLE INVALID_H = (HANDLE)(intptr_t)-1, NO_CONSOLE_H = (HANDLE)(intptr_t)-2;
@@ -290,6 +290,11 @@ int fd_of(const ioinfo *i)
     }
     return -1;
 }
+/* Where a descriptor was after the runtime's own last call on it, plus 1; 0: not known, -1: that call read text. Only a hint, as its handle can be moved
+ * elsewhere: an fseek to a place that is surely not in the buffer need not ask the system first. */
+int64_t fd_at[MAX_FILES];
+void set_fd_at(int fd, int64_t v) { __atomic_store_n(&fd_at[fd], v, __ATOMIC_RELAXED); }
+int64_t get_fd_at(int fd) { return (unsigned)fd < MAX_FILES ? __atomic_load_n(&fd_at[fd], __ATOMIC_RELAXED) : 0; }   /* (a program may have written _file) */
 DWORD std_id(int fd) { return (DWORD)(-10 - fd); }   /* STD_INPUT_HANDLE ... STD_ERROR_HANDLE */
 void set_fdinfo(ioinfo *i, HANDLE h, int flag)
 {
@@ -303,6 +308,7 @@ void set_fd(ioinfo *i, HANDLE h, int flag)
 {
     set_fdinfo(i, h, flag & ~(WX_ATEOF | WX_READNL));
     int fd = fd_of(i);
+    if (fd >= 0) set_fd_at(fd, 0);
     if (fd >= 0 && fd < 3 && h != NO_CONSOLE_H) KCALL(SetStdHandle, std_id(fd), h);
 }
 void free_fd(ioinfo *i)
@@ -477,6 +483,7 @@ extern "C" int tt_crt_wsopen(const WCHAR *path, int oflags, int shflags, int pmo
     }
     ioinfo *i = slot.i;
     set_fd(i, h, wx);
+    set_fd_at(nfd, !unicode);   /* (behind the mark of a Unicode file) */
     *fd = nfd;
     if (!(oflags & O_BINARY_)) {
         if (oflags & O_WTEXT_) set_unicode(i, true);
@@ -655,7 +662,14 @@ int64_t lseek_locked(ioinfo *i, int64_t off, int whence)
     return np;
 }
 }
-static CDECL int64_t tt__lseeki64(int fd, int64_t off, int whence) { IoLock l(fd); return fd_closed(l.i) ? fail_fd(fd) : lseek_locked(l.i, off, whence); }
+static CDECL int64_t tt__lseeki64(int fd, int64_t off, int whence)
+{
+    IoLock l(fd);
+    if (fd_closed(l.i)) return fail_fd(fd);
+    int64_t r = lseek_locked(l.i, off, whence);
+    set_fd_at(fd, r + 1);
+    return r;
+}
 static CDECL LONG tt__lseek(int fd, LONG off, int whence)
 {
     IoLock l(fd);
@@ -666,8 +680,9 @@ static CDECL LONG tt__lseek(int fd, LONG off, int whence)
     if (r > 0x7FFFFFFF) {   /* the position does not fit a long: the file pointer goes back */
         lseek_locked(l.i, cur, 0);
         errno = EINVAL_;
-        return -1;
+        r = -1;
     }
+    set_fd_at(fd, r + 1);
     return (LONG)r;
 }
 static CDECL int64_t tt__telli64(int fd) { return tt__lseeki64(fd, 0, 1); }
@@ -877,7 +892,10 @@ static CDECL int tt__read(int fd, void *buf, unsigned count)
 {
     IoLock l(fd);
     if (fd_closed(l.i)) return fail_fd(fd);
-    return read_i(l.i, buf, count);
+    int r = read_i(l.i, buf, count);
+    int64_t at = get_fd_at(fd);
+    set_fd_at(fd, l.i->wxflag & WX_TEXT ? -1 : at > 0 && r >= 0 ? at + r : 0);
+    return r;
 }
 
 /* ------------------------------------------------------------------ _write */
@@ -1230,6 +1248,7 @@ struct FView {
     int fl_nbf() const { return u ? UIONBF : IONBF; }
     int fl_mybuf() const { return u ? UIOMYBUF : IOMYBUF; }
     int fl_userbuf() const { return u ? UIOUSERBUF : IOUSERBUF; }
+    int fl_setvbuf() const { return u ? UIOSETVBUF : IOSETVBUF; }
     int fl_eof() const { return u ? UIOEOF : IOEOF; }
     int fl_err() const { return u ? UIOERR : IOERR; }
     int fl_strg() const { return u ? 0 : IOSTRG; }
@@ -1414,7 +1433,7 @@ int init_fp(void *fp, int fd, int flags)
 ioinfo *fdinfo(const FView &f) { return get_ioinfo_nolock(f.file()); }
 bool is_text(const FView &f) { return fdinfo(f)->wxflag & WX_TEXT; }
 
-int flush_buffer(const FView &f)
+CDECL int flush_buffer(const FView &f)   /* (CDECL: no xmm6-15 spill in the callers) */
 {
     int ret = 0;
     if ((f.flag() & (f.fl_read() | f.fl_wrt())) == f.fl_wrt() && (f.flag() & (f.fl_mybuf() | f.fl_userbuf()))) {
@@ -1431,6 +1450,22 @@ int flush_buffer(const FView &f)
     f.cnt() = 0;
     return ret;
 }
+/* _charbuf of a stream whose buffer is the runtime's own (else the character of an unbuffered one lies there): what the buffer
+ * holds. BUF_BYTES: the bytes of the file before the descriptor's place; BUF_NEW: it was never filled; BUF_SEEK: emptied by an
+ * fseek; BUF_OTHER: text, or bytes of an earlier place. With BUF_SMALL: out of SMALL_BUFSIZ bytes, which ftell of a text needs */
+enum { BUF_BYTES, BUF_NEW, BUF_SEEK, BUF_OTHER, BUF_SMALL = 4 };
+[[gnu::always_inline]] inline bool own_buffer(const FView &f) { return (f.flag() & (f.fl_mybuf() | f.fl_setvbuf())) == f.fl_mybuf(); }
+/* Reads the next bytes into the buffer, for a call that wants so many. After an fseek in a stream for reading 512 bytes, once
+ * (Win11 26100, sweep357 c.*, e.*); not for a call that wants as much or more (not recorded, and it would be two reads) */
+[[gnu::always_inline]] inline int fill(const FView &f, size_t want)
+{
+    const bool own = own_buffer(f), small = own && f.charbuf() == BUF_SEEK && want < SMALL_BUFSIZ;
+    int r = tt__read(f.file(), f.base(), small ? (unsigned)SMALL_BUFSIZ : (unsigned)f.bufsiz());
+    if (own) f.charbuf() = r <= 0 ? BUF_OTHER | (f.charbuf() & BUF_SMALL) : (get_fd_at(f.file()) >= 0 ? BUF_BYTES : BUF_OTHER) | (small ? BUF_SMALL : 0);
+    return r;
+}
+/* what the buffer holds is no longer what lies before the descriptor's place */
+void buffer_passed(const FView &f) { if (own_buffer(f) && f.charbuf() != BUF_NEW) f.charbuf() = BUF_OTHER | (f.charbuf() & BUF_SMALL); }
 /* a buffer for the stream; stdout on a terminal stays unbuffered, as stderr does on a terminal
  * (msvcrt.dll) or always (the UCRT) */
 bool alloc_buffer(const FView &f)
@@ -1438,7 +1473,7 @@ bool alloc_buffer(const FView &f)
     if ((f.file() == 1 || f.file() == 2) && tt__isatty(f.file())) return false;
     if (f.file() == 2 && (f.u || __atomic_load_n(&ufstreams_ready, __ATOMIC_ACQUIRE))) return false;
     f.base() = (char *)calloc(1, INTERNAL_BUFSIZ);
-    if (f.base()) { f.bufsiz() = INTERNAL_BUFSIZ; f.flag() |= f.fl_mybuf(); }
+    if (f.base()) { f.bufsiz() = INTERNAL_BUFSIZ; f.flag() |= f.fl_mybuf(); f.charbuf() = BUF_NEW; }
     else { f.base() = (char *)&f.charbuf(); f.bufsiz() = 2; f.flag() |= f.fl_nbf(); }
     f.ptr() = f.base();
     f.cnt() = 0;
@@ -1473,6 +1508,7 @@ static CDECL int tt__filbuf(void *fp)
     if (f.flag() & f.fl_strg()) return EOF_;
     if (!buffered(f)) alloc_buffer(f);
     if (!(f.flag() & f.fl_read())) {
+        if ((f.flag() & f.fl_wrt()) && (f.flag() & f.fl_rw()) && flush_buffer(f)) return EOF_;   /* (bug: read over what was written) */
         if (f.flag() & f.fl_rw()) f.flag() |= f.fl_read();
         else { f.flag() |= f.fl_err(); return EOF_; }        /* (Win11 26100, sweep315 close.*.a_read_error_before) */
     }
@@ -1482,8 +1518,7 @@ static CDECL int tt__filbuf(void *fp)
         if (r != 1) { f.flag() |= r == 0 ? f.fl_eof() : f.fl_err(); return EOF_; }
         return c;
     }
-    unsigned rsz = (f.flag() & f.fl_nbf()) && get_textmode(fdinfo(f)) == TM_ANSI ? 1u : (unsigned)f.bufsiz();
-    f.cnt() = tt__read(f.file(), f.base(), rsz);
+    f.cnt() = (f.flag() & f.fl_nbf()) && get_textmode(fdinfo(f)) == TM_ANSI ? tt__read(f.file(), f.base(), 1) : fill(f, 1);
     if (f.cnt() <= 0) { f.flag() |= f.cnt() == 0 ? f.fl_eof() : f.fl_err(); f.cnt() = 0; return EOF_; }
     f.cnt()--;
     f.ptr() = f.base() + 1;
@@ -1554,6 +1589,7 @@ static CDECL size_t tt__fwrite_nolock(const void *p, size_t size, size_t n, void
     while (left) {
         if (f.cnt() < 0) { f.flag() |= f.fl_err(); break; }
         if (f.cnt()) {
+            if (f.u && (f.flag() & UIOREAD)) break;   /* they would never reach the file (Win11 26100, sweep357 f.*); msvcrt.dll says yes */
             size_t k = (size_t)f.cnt() > left ? left : (size_t)f.cnt();
             memcpy(f.ptr(), s, k);
             f.cnt() -= (int)k; f.ptr() += k;
@@ -1588,21 +1624,25 @@ static CDECL size_t tt__fread_nolock(void *p, size_t size, size_t n, void *fp)
         memcpy(d, f.ptr(), k);
         f.cnt() -= (int)k; f.ptr() += k;
         got += k; left -= k; d += k;
-    } else if (!(f.flag() & f.fl_read())) {
-        if (f.flag() & f.fl_rw()) f.flag() |= f.fl_read();
-        else { f.flag() |= f.fl_err(); return 0; }   /* (Win11 26100, sweep341 none.*) */
+        if (!left) return n;
     }
-    if (left && !buffered(f)) alloc_buffer(f);
+    if (!(f.flag() & f.fl_read())) {
+        if ((f.flag() & f.fl_wrt()) && (f.flag() & f.fl_rw()) && flush_buffer(f)) return got / size;   /* as in _filbuf */
+        if (f.flag() & f.fl_rw()) f.flag() |= f.fl_read();
+        else { f.flag() |= f.fl_err(); return got / size; }   /* (Win11 26100, sweep341 none.*) */
+    }
+    if (!buffered(f)) alloc_buffer(f);
     while (left) {
         int r;
         int bs = f.bufsiz() ? f.bufsiz() : INTERNAL_BUFSIZ;
         if (!f.cnt() && left < (size_t)f.bufsiz() && (f.flag() & (f.fl_mybuf() | f.fl_userbuf()))) {
-            r = tt__read(f.file(), f.base(), (unsigned)f.bufsiz());
+            r = fill(f, left);
             f.ptr() = f.base();
             if (r > 0) { f.cnt() = r; if ((size_t)r > left) r = (int)left; memcpy(d, f.ptr(), (size_t)r); f.cnt() -= r; f.ptr() += r; }
-        } else if (left > INT_MAX) r = tt__read(f.file(), d, INT_MAX);
-        else if (left < (size_t)bs) r = tt__read(f.file(), d, (unsigned)left);
-        else r = tt__read(f.file(), d, (unsigned)(left - left % (size_t)bs));
+        } else {
+            buffer_passed(f);
+            r = tt__read(f.file(), d, left > INT_MAX ? INT_MAX : left < (size_t)bs ? (unsigned)left : (unsigned)(left - left % (size_t)bs));
+        }
         /* what came before an error counts, and a stream that met its end reads on (Win11 26100, sweep344 grow.*.fread) */
         if (r < 1) { f.flag() |= r ? f.fl_err() : f.fl_eof(); break; }
         got += (size_t)r; left -= (size_t)r; d += r;
@@ -1619,6 +1659,7 @@ static CDECL int tt__ungetc_nolock(int c, void *fp)
         f.ptr()--;
         if (f.flag() & f.fl_strg()) { if (*f.ptr() != (char)c) { f.ptr()++; return EOF_; } }
         else *f.ptr() = (char)c;
+        if (!f.cnt()) buffer_passed(f);   /* the only character in the buffer: gone at the next fseek, as before (not recorded) */
         f.cnt()++;
         f.flag() &= ~(f.fl_err() | f.fl_eof());
         f.flag() |= f.fl_read();
@@ -1999,7 +2040,7 @@ static CDECL int64_t tt__ftelli64_nolock(void *fp)
             pos -= f.cnt();
             for (int k = 0; k + step <= f.cnt(); k += step) if (is_nl(f.ptr() + k)) pos -= step;
         } else {
-            pos -= f.bufsiz();
+            pos -= own_buffer(f) && (f.charbuf() & BUF_SMALL) ? SMALL_BUFSIZ : f.bufsiz();
             pos += f.ptr() - f.base();
             if (fdinfo(f)->wxflag & WX_READNL) pos -= step;
             for (char *p = f.base(); p + step <= f.ptr(); p += step) if (is_nl(p)) pos += step;
@@ -2015,20 +2056,47 @@ static CDECL LONG tt__ftell_nolock(void *f)
     return (LONG)p;
 }
 static CDECL LONG tt_ftell(void *f) { if (!f) return fail_pmt(EINVAL_); FLock l(f); return tt__ftell_nolock(f); }
+namespace {
+/* ucrtbase.dll, a binary stream for reading only: a place inside the buffer keeps the buffer and the descriptor's place, also when
+ * the file has changed since. Where the buffer lies is worked out from where the descriptor is now (Win11 26100, sweep357 c.*, e.*) */
+[[gnu::always_inline]] inline bool seek_in_buffer(FILEu *f, int64_t off, int whence)
+{
+    if (whence == 2 || f->_cnt <= 0 || (f->_flag & (UIOREAD | UIOWRT | UIORW | UIOMYBUF | UIOSETVBUF)) != (UIOREAD | UIOMYBUF) || (f->_charbuf & ~BUF_SMALL) != BUF_BYTES) return false;
+    int64_t first = f->_base - f->_ptr, last = f->_cnt;   /* the buffer, from here */
+    if (whence == 1 ? off < first || off > last : off < 0) return false;
+    if (int64_t at = get_fd_at(f->_file); whence == 0 && at > 0 && (off > at - 1 || off < at - 1 - (last - first))) return false;
+    if (get_ioinfo_nolock(f->_file)->wxflag & WX_TEXT) return false;
+    int64_t pos = tt__telli64(f->_file);
+    if (pos < 0) return false;
+    if (whence == 0) off -= pos - last;
+    if (off < first || off > last || pos - last + off < 0) return false;
+    f->_ptr += off; f->_cnt -= (int)off;
+    f->_flag &= ~UIOEOF;
+    return true;
+}
+[[gnu::always_inline]] inline int seek_file(const FView &f, int64_t off, int whence, bool small)
+{
+    if (f.flag() & f.fl_wrt()) flush_buffer(f);
+    f.ptr() = f.base();
+    f.cnt() = 0;
+    if (f.flag() & f.fl_rw()) f.flag() &= ~(f.fl_read() | f.fl_wrt());
+    f.flag() &= ~f.fl_eof();
+    if (own_buffer(f) && f.charbuf() != BUF_NEW) f.charbuf() = small && (f.flag() & f.fl_read()) ? BUF_SEEK : BUF_OTHER;
+    return tt__lseeki64(f.file(), off, whence) == -1 ? -1 : 0;
+}
+}
 static CDECL int tt__fseeki64_nolock(void *fp, int64_t off, int whence)
 {
     if (!fp || whence < 0 || whence > 2) return fail_pmt(EINVAL_);
     FView f(fp);
+    if (f.u && seek_in_buffer((FILEu *)fp, off, whence)) return 0;
     if (whence == 1 && (f.flag() & f.fl_read())) {
         int64_t cur = tt__ftelli64_nolock(fp);
         if (cur < 0) return -1;
         whence = 0;
         off += cur;
     }
-    flush_buffer(f);
-    if (f.flag() & f.fl_rw()) f.flag() &= ~(f.fl_read() | f.fl_wrt());
-    f.flag() &= ~f.fl_eof();
-    return tt__lseeki64(f.file(), off, whence) == -1 ? -1 : 0;
+    return seek_file(f, off, whence, true);
 }
 static CDECL int tt__fseeki64(void *f, int64_t off, int whence) { if (!f) return fail_pmt(EINVAL_); FLock l(f); return tt__fseeki64_nolock(f, off, whence); }
 static CDECL int tt__fseek_nolock(void *f, LONG off, int whence) { return tt__fseeki64_nolock(f, off, whence); }
@@ -2038,7 +2106,7 @@ static CDECL void tt_rewind(void *fp)
     if (!fp) { fail_pmt(EINVAL_); return; }
     FView f(fp);
     FLock l(fp);
-    tt__fseeki64_nolock(fp, 0, 0);
+    seek_file(f, 0, 0, false);
     f.flag() &= ~(f.fl_err() | f.fl_eof());
 }
 static CDECL int tt_fgetpos(void *f, int64_t *pos)
@@ -2078,14 +2146,14 @@ static CDECL int tt_setvbuf(void *fp, char *buf, int mode, size_t size)
     flush_buffer(f);
     if (f.flag() & f.fl_rw()) f.flag() &= ~(f.fl_read() | f.fl_wrt());
     if (f.flag() & f.fl_mybuf()) free(f.base());
-    f.flag() &= ~(f.fl_nbf() | f.fl_mybuf() | f.fl_userbuf());
+    f.flag() &= ~(f.fl_nbf() | f.fl_mybuf() | f.fl_userbuf() | f.fl_setvbuf());
     f.cnt() = 0;
     if (mode == 4) { f.flag() |= f.fl_nbf(); f.base() = f.ptr() = (char *)&f.charbuf(); f.bufsiz() = 2; }
     else if (buf) { f.base() = f.ptr() = buf; f.flag() |= f.fl_userbuf(); f.bufsiz() = (int)size; }
     else {
         f.base() = f.ptr() = (char *)malloc(size);
         if (!f.base()) { f.bufsiz() = 0; return -1; }
-        f.flag() |= f.fl_mybuf();
+        f.flag() |= f.fl_mybuf() | f.fl_setvbuf();
         f.bufsiz() = (int)size;
     }
     return 0;
@@ -2135,7 +2203,8 @@ static CDECL int tt__fflush_nolock(void *fp)
 {
     if (!fp) return flush_null();
     FView f(fp);
-    int r = flush_buffer(f);
+    /* ucrtbase.dll: a stream that reads keeps what it has read ahead (Win11 26100, sweep357 d.*, h.*; bug: up to 4096 bytes were lost) */
+    int r = f.u && (f.flag() & (UIOREAD | UIOWRT)) == UIOREAD ? 0 : flush_buffer(f);
     if (!r && (f.flag() & f.fl_commit())) r = tt__commit(f.file()) ? EOF_ : 0;
     return r;
 }
