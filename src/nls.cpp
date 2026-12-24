@@ -251,6 +251,21 @@ const tt_nls_locale *env_locale(std::initializer_list<const char *> vars)
     for (; v[n] && v[n] != '.' && v[n] != '@' && n + 1 < sizeof buf; n++) buf[n] = v[n] == '_' ? '-' : v[n];
     buf[n] = 0;
     WCHAR w[86]; widen(buf, w, 86);
+#ifdef __x86_64__
+    /* What from_icu finds for the usual ones, so that a program start does not load ICU for it (libicuuc, libicudata, libstdc++:
+     * a tenth of the start of a small program). test_start_cost_1440 locales compares the two.
+     * Not in 32-bit programs: ICU needs 35 MB in one go, and without room for it hostlibs.cpp ends the process, at the start still sure to be there */
+    static const struct { char name[6]; WORD lcid; } usual[] = {
+        { "en-US", 0x409 }, { "en-GB", 0x809 }, { "en-CA", 0x1009 }, { "en-AU", 0xC09 }, { "de-DE", 0x407 }, { "de-AT", 0xC07 }, { "de-CH", 0x807 },
+        { "fr-FR", 0x40C }, { "fr-CA", 0xC0C }, { "fr-BE", 0x80C }, { "fr-CH", 0x100C }, { "es-ES", 0xC0A }, { "es-MX", 0x80A }, { "es-AR", 0x2C0A },
+        { "it-IT", 0x410 }, { "pt-BR", 0x416 }, { "pt-PT", 0x816 }, { "nl-NL", 0x413 }, { "nl-BE", 0x813 }, { "pl-PL", 0x415 }, { "ru-RU", 0x419 },
+        { "uk-UA", 0x422 }, { "cs-CZ", 0x405 }, { "sk-SK", 0x41B }, { "hu-HU", 0x40E }, { "ro-RO", 0x418 }, { "bg-BG", 0x402 }, { "el-GR", 0x408 },
+        { "tr-TR", 0x41F }, { "sv-SE", 0x41D }, { "da-DK", 0x406 }, { "fi-FI", 0x40B }, { "nb-NO", 0x414 }, { "ja-JP", 0x411 }, { "ko-KR", 0x412 },
+        { "zh-CN", 0x804 }, { "zh-TW", 0x404 }, { "th-TH", 0x41E }, { "vi-VN", 0x42A }, { "id-ID", 0x421 },
+    };
+    for (const auto &u : usual)
+        if (!strcmp(u.name, buf)) { buf[2] = '_'; return add_locale(buf, w, u.lcid, false, false); }
+#endif
     const tt_nls_locale *l = tt_nls_from_name(w);
     if (!l || l->invariant) { WCHAR us[] = { 'e', 'n', '-', 'U', 'S', 0 }; l = tt_nls_from_name(us); }
     return l;

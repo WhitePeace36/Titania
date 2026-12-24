@@ -5145,6 +5145,7 @@ extern "C" bool tt_manual_builtin_fault(void *ucv, uintptr_t pc)
 static tt_module *builtin_module(const char *lname_noext, const char *stands_for = nullptr, bool dependency = true, const char *spelling = nullptr)
 {
     if (!strcmp(lname_noext, "win32u")) tt_win32u_init();
+    if (!strcmp(lname_noext, "winsqlite3")) { extern void tt_winsqlite3_init(void); tt_winsqlite3_init(); }
     const bool cc6 = is_comctl32_v6_lname(lname_noext);
     const char *mod_stem = eat_dll_stem(lname_noext);
     char mod_name[tt::module_name_max];

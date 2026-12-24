@@ -11425,3 +11425,24 @@ src/kernel32_sysinfo.cpp       ^test_one_object_1440 rights\b
 src/kernel32_vm.cpp            ^test_one_object_1440 rights\b
 src/kernel32_more.cpp          ^test_one_object_1440 rights\b
 tests/test_one_object_1440.c   ^test_one_object_1440\b
+
+# test_start_cost_1440: what the start of a small program does not do any more (host libraries it has no use for, the names of the C library)
+src/nls.cpp                     ^test_start_cost_1440 (opens|locales)\b
+src/winsqlite3.cpp              ^test_start_cost_1440 (opens|sqlite)\b
+src/loader.cpp                  ^test_start_cost_1440 sqlite\b
+src/hostlibs.cpp                ^test_start_cost_1440 (opens|locales)\b
+tests/test_start_cost_1440.c    ^test_start_cost_1440\b
+tests/start_cost_1440.sh        ^test_start_cost_1440\b
+src/vulkan.cpp                  ^test_start_cost_1440 early\b
+tests/count_instructions.py     ^test_start_cost_1440 (early|cost)\b
+src/crypto.cpp                  ^test_start_cost_1440 cost\b
+src/fingerprint.cpp             ^test_start_cost_1440 cost\b
+src/registry.cpp                ^test_start_cost_1440 cost\b
+src/process_suspend.cpp         ^test_start_cost_1440 cost\b
+
+# test_late_library_1440: ICU loaded for the first time by a program without a free descriptor
+src/hostlibs.cpp                ^test_late_library_1440\b
+src/process.cpp                 ^test_late_library_1440\b
+src/nls.cpp                     ^test_late_library_1440\b
+tests/test_late_library_1440.c  ^test_late_library_1440\b
+tests/late_library_1440.sh      ^test_late_library_1440\b
