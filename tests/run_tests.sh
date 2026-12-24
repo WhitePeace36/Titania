@@ -2220,6 +2220,7 @@ run "keyboard (German layout from XKB_DEFAULT_LAYOUT: HKL/KLID, MapVirtualKey, V
 par_group imgcache
 run "imgcache (PE images mapped from the image cache: contents, relocation, copy-on-write, protections, invalidation)" "IMGCACHE OK" env TITANIA_STRICT=1 XDG_CACHE_HOME=$PWD/$B/test-cache ../titania imgcache.exe
 run "imgcache without the cache (TITANIA_IMAGE_CACHE=0)" "IMGCACHE OK" env TITANIA_STRICT=1 TITANIA_IMAGE_CACHE=0 ../titania imgcache.exe
+run "imgcache changed (a file changed with its size and date kept, or just now, never gives the old copy)" "IMGCACHE OK" sh -c 'D=$(mktemp -d) || exit 1; trap "rm -rf \"\$D\"" EXIT; mkdir "$D/c"; XDG_CACHE_HOME=$D/c TITANIA_STRICT=1 ../titania imgcache.exe changed' "$PWD/$T/syncfail.so"
 par_group ""
 run "pipe with a thread per pending operation (TITANIA_IO_URING=0)" "PIPE OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania pipe.exe
 run "mfsession (Media Foundation topologies, presentation clock, MFT enumeration, media session and sinks without media)" "MFSESSION OK" env TITANIA_STRICT=1 TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 ../titania mfsession.exe

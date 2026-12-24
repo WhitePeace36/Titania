@@ -1,5 +1,6 @@
 /* loader_image.cpp: PE headers, mapping images, the image cache, relocations, section protections (split from loader.cpp) */
 #include "loader_internal.h"
+#include "util/ctime_proof.h"
 #include "util/fd_io.h"
 #include "util/fnv1a.h"
 #include "util/pe_view.h"
@@ -196,8 +197,9 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
  * memory, in a file under $XDG_CACHE_HOME/titania/images and mapped from there (MAP_PRIVATE):
  * pages arrive from the page cache when touched, relocations and writes copy only the pages they
  * change, and processes running the same image share its clean pages. The file name hashes the
- * source's path, device, inode, size and modification time, so a changed file gets a new entry; the
- * directory is trimmed to TITANIA_IMAGE_CACHE_MB (default 4096) by access time when an entry is
+ * source's path, device, inode, size, modification and change time, so a changed file gets a new entry
+ * (a program can set the modification time back); a file whose change time proves nothing gets none
+ * (util/ctime_proof.h). The directory is trimmed to TITANIA_IMAGE_CACHE_MB (default 4096) by access time when an entry is
  * added. TITANIA_IMAGE_CACHE=0 turns it off. */
 struct img_sec { size_t va, off, len; };
 
@@ -274,7 +276,7 @@ int tt_image_cache_clean(void)
 }
 
 /* map the image at base from its cache entry (creating it); false: copy as before */
-static bool image_cache_map(const char *path, const struct stat *st, const uint8_t *file, uint8_t *base, size_t size,
+static bool image_cache_map(const char *path, int src, const struct stat *st, const uint8_t *file, uint8_t *base, size_t size,
                             size_t hdr, const img_sec *secs, int nsec)
 {
     const char *e = getenv("TITANIA_IMAGE_CACHE");
@@ -291,13 +293,14 @@ static bool image_cache_map(const char *path, const struct stat *st, const uint8
     static const char layout[] = "titania-image-v2";
     mix(layout, sizeof layout); mix(real, strlen(real));
     mix(&st->st_dev, sizeof st->st_dev); mix(&st->st_ino, sizeof st->st_ino); mix(&st->st_size, sizeof st->st_size);
-    mix(&st->st_mtim, sizeof st->st_mtim); mix(&size, sizeof size);
+    mix(&st->st_mtim, sizeof st->st_mtim); mix(&st->st_ctim, sizeof st->st_ctim); mix(&size, sizeof size);
     char name[4200];
     snprintf(name, sizeof name, "%s/%016llx.img", dir, (unsigned long long)h);
     int fd = open(name, O_RDONLY | O_CLOEXEC);
     struct stat cs;
     if (fd >= 0 && (fstat(fd, &cs) || (size_t)cs.st_size != size)) { close(fd); fd = -1; unlink(name); }
     if (fd < 0) {
+        if (!tt_ctime_proof(src, *st)) return false;
         /* lay the image out: headers at 0, every section at its address, holes read as zeros */
         int t = open(dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
         char tmpname[4300] = "";
@@ -611,7 +614,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
         if (len) secs.push_back({ sec[i].VirtualAddress, off, len });
     }
     size_t hdr_len = std::min<size_t>(oh->SizeOfHeaders, (size_t)st.st_size);   /* the rest of SizeOfHeaders: zeros */
-    if (!image_cache_map(path, &st, file, base, size, hdr_len, secs.data(), (int)secs.size())) {
+    if (!image_cache_map(path, fd, &st, file, base, size, hdr_len, secs.data(), (int)secs.size())) {
         memcpy(base, file, hdr_len);
         for (const img_sec &x : secs) memcpy(base + x.va, file + x.off, x.len);
     }

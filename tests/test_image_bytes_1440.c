@@ -298,6 +298,8 @@ int main(int argc, char **argv)
     const char *t = argc > 1 ? argv[1] : "";
     if (!strcmp(t, "bytes")) {
         test_bytes(0); test_bytes(1);
+        Sleep(150);   /* the image cache takes no file that changed less than 100 ms ago: laid out now, then found again */
+        test_bytes(1); test_bytes(1);
         static const char *const f[] = { "ib_slack.dll", "ib_odd.dll", "ib_low.dll", "ib_cut.dll", "ib_il.dll" };
         for (int i = 0; i < 5; i++) DeleteFileA(f[i]);
     } else if (!strcmp(t, "moved")) test_moved();
