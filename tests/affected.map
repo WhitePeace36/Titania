@@ -10412,4 +10412,6 @@ src/syscall.cpp                ^test_conf_b_1440 stub\b
 src/kernel32_vm.cpp            ^test_conf_b_1440 stack\b
 src/ntdll.cpp                  ^test_conf_b_1440 names\b
 src/process_env.cpp            ^test_conf_b_1440 names\b
+src/sync.cpp                   ^test_conf_b_1440 handles\b
+src/file.cpp                   ^test_conf_b_1440 handles\b
 tests/test_conf_b_1440.c       ^test_conf_b_1440\b

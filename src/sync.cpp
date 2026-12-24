@@ -1455,7 +1455,7 @@ static inline bool is_pseudo_handle(HANDLE h)
 static WINAPI BOOL tt_GetHandleInformation(HANDLE h, DWORD *f)
 {
     if (!f) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
-    if (is_pseudo_handle(h)) { *f = 0; return TRUE; }
+    if (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2) { *f = 0; return TRUE; }   /* not the tokens, -4 to -6 (q1440.close.plain.*) */
     tt::Ref o = tt::handle(h, 0);
     if (!o) {
         if ((uintptr_t)h - 0x4E00u < 64u && tt_user_object_get_flags(h, f)) return TRUE;

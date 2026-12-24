@@ -4691,6 +4691,7 @@ else skip "test_nt_files_1440 full" "bwrap is missing or cannot make a namespace
 run "test_conf_b_1440 stub (the first bytes of the system call functions in memory and in the file as recorded; a copy of NtQueryInformationProcess out of the file works)" "CONF B 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_b_1440.exe stub
 run "test_conf_b_1440 stack (a stack with one page left below its committed part has a guard page there)" "CONF B 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_b_1440.exe stack
 run "test_conf_b_1440 names (native names and folder handles of a 32-bit program lead to System32 or SysWOW64 as on Windows 11)" "CONF B 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_b_1440.exe names
+run "test_conf_b_1440 handles (GetHandleInformation of the pseudo handles, a folder's classes on a file, as recorded)" "CONF B 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_b_1440.exe handles
 run "test_crt_answers_1440 (both C runtimes as recorded on Windows 11: fflush(NULL) on a full disk, Ctrl+C as SIGINT, strcoll in the code page of the locale, _fcvt, _gcvt, printf with fesetround, _atodbl, the digits strtod and scanf read, scanf %ls)" "TEST_CRT_ANSWERS_1440 OK" env TITANIA_STRICT=1 ../titania test_crt_answers_1440.exe
 par_flush
 par_flush_serial

@@ -3422,10 +3422,6 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         if (o->u.file.pipe && !tt_pipe_is_dir(o.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (fd < 0 && !tt_pipe_is_dir(o.get())) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         if (!buf || !tt_mem_writable(buf, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        if (fd >= 0) {
-            struct stat dst;
-            if (fstat(fd, &dst) || !S_ISDIR(dst.st_mode)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        }
         static void *s_qdf;
         void *qdf = tt_cached_builtin(&s_qdf, "ntdll", "NtQueryDirectoryFile");
         if (!qdf) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
