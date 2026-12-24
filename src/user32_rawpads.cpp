@@ -11,6 +11,7 @@
  * Locks: look_lock, then the joystick lock, then pads_lock, then the message queues. look_lock is never taken by the listener,
  * pads_lock never held around tt_joy_* functions; nobody sleeps with one of them. */
 #include "user32_rawpads.h"
+#include "util/hid_pad_report.h"
 #include "util/poll_eintr.h"
 
 uint64_t tt_user32::raw_pad_rt[3] __attribute__((aligned(8)));
@@ -44,24 +45,9 @@ static void announce(const raw_pad &p, WPARAM wp)
 /* ---- pads without a HID device to read */
 static void send_state(raw_pad &p)           /* pads_lock held; the report tt_hid_describe_pad describes */
 {
-    const tt_joy_layout &l = p.layout;
-    uint8_t r[1 + 2 * 16 + 128 / 8 + 4 / 2] = {};
-    size_t at = 1;
-    for (int i = 0; i < l.naxes; i++) {
-        const tt_joy_axis &a = p.info.abs[l.axes[i]];
-        int64_t span = (int64_t)a.max - a.min, v = span > 0 ? ((int64_t)std::clamp(p.abs[l.axes[i]], a.min, a.max) - a.min) * 65535 / span : 0;
-        r[at++] = (uint8_t)v; r[at++] = (uint8_t)(v >> 8);
-    }
-    for (int i = 0; i < l.nbuttons; i++) if (tt_joy_bit(p.keys, l.buttons[i])) r[at + (size_t)i / 8] |= (uint8_t)(1 << i % 8);
-    at += ((size_t)l.nbuttons + 7) / 8;
-    for (int i = 0; i < l.nhats; i++) {
-        static const uint8_t dir[9] = { 8, 1, 2, 7, 0, 3, 6, 5, 4 };
-        int x, y;
-        tt_joy_hat_state(&l, i, p.abs, p.keys, &x, &y);
-        r[at + (size_t)i / 2] |= (uint8_t)(dir[(y + 1) * 3 + x + 1] << 4 * (i % 2));
-    }
-    size_t n = p.coll ? p.coll->len[0] : 0;
-    if (!n || n > sizeof r || (p.report.size() == n && !memcmp(p.report.data(), r, n))) return;
+    uint8_t r[TT_HID_PAD_REPORT_MAX];
+    size_t n = tt_hid_pad_report(p.info, p.layout, p.abs, p.keys, p.coll ? p.coll->len[0] : 0, r, sizeof r);
+    if (!n || (p.report.size() == n && !memcmp(p.report.data(), r, n))) return;
     p.report.assign(r, r + n);
     post_raw_hid(route_of(p.usage), p, r);
 }

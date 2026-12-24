@@ -11625,3 +11625,11 @@ src/orpc.cpp                  ^test_com_marshal_1440\b
 src/com_runtime.cpp           ^test_com_marshal_1440\b
 src/misc.cpp                  ^test_com_marshal_1440\b
 tests/test_com_marshal_1440.c ^test_com_marshal_1440\b
+
+src/dinput.cpp                ^test_dinput_hid_1440\b
+src/winmm_joy.cpp             ^test_dinput_hid_1440\b
+src/hid.cpp                   ^test_dinput_hid_1440\b
+src/user32_rawpads.cpp        ^test_dinput_hid_1440\b
+src/util/pad_layout.h         ^test_dinput_hid_1440\b
+src/util/hid_pad_report.h     ^test_dinput_hid_1440\b
+tests/test_dinput_hid_1440.c  ^test_dinput_hid_1440\b

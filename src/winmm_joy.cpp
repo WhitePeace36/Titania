@@ -10,6 +10,7 @@
  */
 #include "com.h"
 #include "joystick.h"
+#include "util/pad_layout.h"
 
 namespace {
 
@@ -69,8 +70,13 @@ void refresh()
 }
 
 /* the evdev codes behind X Y Z R U V (-1: absent) */
-void axis_codes(const tt_joy_info &j, int *ax)
+void axis_codes(const tt_joy_info &j, const tt_pad_layout &play, int *ax)
 {
+    if (play.xbox) {
+        ax[0] = play.ax[0]; ax[1] = play.ax[1]; ax[2] = play.ax[2];
+        ax[3] = play.ax[5]; ax[4] = play.ax[3]; ax[5] = play.ax[4];
+        return;
+    }
     auto pick = [&](std::initializer_list<int> c) { for (int k : c) if (j.abs[k].present) return k; return -1; };
     ax[0] = pick({ ABS_X }); ax[1] = pick({ ABS_Y }); ax[2] = pick({ ABS_Z, ABS_THROTTLE, ABS_GAS });
     ax[3] = pick({ ABS_RZ, ABS_RUDDER, ABS_BRAKE }); ax[4] = pick({ ABS_RX }); ax[5] = pick({ ABS_RY });
@@ -94,22 +100,25 @@ UINT caps_w(UINT_PTR id, JOYCAPSW *c, UINT size)
     }
     tt_joy_layout lay;
     tt_joy_layout_of(&j, &lay);
+    tt_pad_layout play;
+    tt_pad_layout_of(&j, &play);
     int ax[6];
-    axis_codes(j, ax);
+    axis_codes(j, play, ax);
     c->wMid = j.vendor; c->wPid = j.product;
     WCHAR *w = tt_u2w(j.name, -1);
     for (int i = 0; i < 31 && w[i]; i++) c->szPname[i] = w[i];
     free(w);
     c->wXmax = c->wYmax = c->wZmax = c->wRmax = c->wUmax = c->wVmax = 0xFFFF;
-    c->wNumButtons = lay.nbuttons < 32 ? lay.nbuttons : 32;
+    int nbtn = play.xbox ? play.nbuttons : lay.nbuttons;
+    c->wNumButtons = nbtn < 32 ? nbtn : 32;
     c->wPeriodMin = PERIOD_MIN; c->wPeriodMax = PERIOD_MAX;
-    if (ax[2] >= 0) c->wCaps |= JOYCAPS_HASZ;
-    if (ax[3] >= 0) c->wCaps |= JOYCAPS_HASR;
-    if (ax[4] >= 0) c->wCaps |= JOYCAPS_HASU;
-    if (ax[5] >= 0) c->wCaps |= JOYCAPS_HASV;
+    if (ax[2] != -1) c->wCaps |= JOYCAPS_HASZ;
+    if (ax[3] != -1) c->wCaps |= JOYCAPS_HASR;
+    if (ax[4] != -1) c->wCaps |= JOYCAPS_HASU;
+    if (ax[5] != -1) c->wCaps |= JOYCAPS_HASV;
     if (lay.nhats) c->wCaps |= JOYCAPS_HASPOV | JOYCAPS_POV4DIR | JOYCAPS_POVCTS;
     c->wMaxAxes = 6;
-    for (int a : ax) if (a >= 0) c->wNumAxes++;
+    for (int a : ax) if (a != -1) c->wNumAxes++;
     c->wMaxButtons = 32;
     return JOYERR_NOERROR;
 }
@@ -133,13 +142,17 @@ UINT pos_ex(UINT id, JOYINFOEX *info)
     if (!tt_joy_info_of(joy, &j) || !tt_joy_state(joy, abs, keys)) return JOYERR_UNPLUGGED;
     tt_joy_layout lay;
     tt_joy_layout_of(&j, &lay);
+    tt_pad_layout play;
+    tt_pad_layout_of(&j, &play);
     int ax[6];
-    axis_codes(j, ax);
+    axis_codes(j, play, ax);
     DWORD fl = info->dwFlags, *out[6] = { &info->dwXpos, &info->dwYpos, &info->dwZpos, &info->dwRpos, &info->dwUpos, &info->dwVpos };
     for (int a = 0; a < 6; a++) {
         if (!(fl & (JOY_RETURNX << a))) continue;
         DWORD v = 32767;
-        if (ax[a] >= 0) {
+        if (ax[a] == TT_PAD_COMBINED_Z) {
+            v = (DWORD)tt_pad_combined_z(j, play.lt_code, play.rt_code, abs[play.lt_code], abs[play.rt_code]);
+        } else if (ax[a] >= 0) {
             const tt_joy_axis &r = j.abs[ax[a]];
             long long raw = abs[ax[a]] - r.min, span = r.max - r.min;
             if (fl & JOY_RETURNRAWDATA) v = (DWORD)(raw < 0 ? 0 : raw);
@@ -161,8 +174,10 @@ UINT pos_ex(UINT id, JOYINFOEX *info)
     }
     if (fl & JOY_RETURNBUTTONS) {
         info->dwButtons = info->dwButtonNumber = 0;
-        for (int b = 0; b < lay.nbuttons && b < 32; b++)
-            if (tt_joy_bit(keys, lay.buttons[b])) { info->dwButtons |= 1u << b; info->dwButtonNumber++; }
+        const int *btns = play.xbox ? play.buttons : lay.buttons;
+        int nbtn = play.xbox ? play.nbuttons : lay.nbuttons;
+        for (int b = 0; b < nbtn && b < 32; b++)
+            if (tt_joy_bit(keys, btns[b])) { info->dwButtons |= 1u << b; info->dwButtonNumber++; }
     }
     return JOYERR_NOERROR;
 }

@@ -27,6 +27,7 @@
 #include "util/crc32.h"
 #include "util/fd_io.h"
 #include "util/guest_probe.h"
+#include "util/pad_layout.h"
 #include <pthread.h>
 #include <math.h>
 #include <string>
@@ -337,6 +338,19 @@ bool joy_listening;
 struct DevOwner { GUID guid; std::string user; };
 std::vector<DevOwner> g_owners;               /* action-map device ownership; di_lock */
 HWND g_di_emwin = nullptr;                    /* hidden "DIEmWin" window for RawInput registration */
+struct joy_stamp { uint32_t id; uint64_t seq; };
+uint64_t joy_ev_seq = 0;                      /* monotonic order of joystick connect/disconnect events; di_lock */
+std::deque<joy_stamp> joy_added_log, joy_gone_log;
+void record_joy_stamp_locked(std::deque<joy_stamp> &log, uint32_t id)
+{
+    log.push_back({ id, ++joy_ev_seq });
+    if (log.size() > 64) log.pop_front();
+}
+uint64_t find_joy_stamp_locked(const std::deque<joy_stamp> &log, uint32_t id)
+{
+    for (size_t i = log.size(); i-- > 0; ) if (log[i].id == id) return log[i].seq;
+    return 0;
+}
 
 std::string owner_get_locked(const GUID &g)
 {
@@ -372,7 +386,7 @@ HWND ensure_di_emwin()
     if (dw) dw(created);
     return exp;
 }
-void update_raw_input_for(dev_kind kind);
+void update_raw_input_for(dev_kind kind, bool allow_create = true);
 DWORD dik_to_scancode(BYTE dik)
 {
     if (dik == 0x45) return 0x451DE1u;        /* DIK_NUMLOCK */
@@ -547,6 +561,9 @@ struct Device {
     std::vector<Effect *> effects;            /* not referenced: effects remove themselves */
     std::string place; int nth = 0;           /* JOY: joy_place(), and how many like it there were before this one (constant) */
     DWORD number = 0;                         /* JOY: DIPROP_JOYSTICKID as last seen */
+    bool xbox_pad = false;                    /* JOY: Windows Xbox 5-axis/10-button layout (CTL-103) */
+    int lt_code = -1, rt_code = -1;
+    int lt_raw = 0, rt_raw = 0;               /* latest raw trigger readings under lock */
     DeviceT<WCHAR> *w = nullptr; DeviceT<char> *a = nullptr;
 
     ~Device() { pthread_mutex_destroy(&lock); }
@@ -610,36 +627,69 @@ void Device::build_objects()
     } else {
         const tt_joy_info &j = d.info;
         bool ff = d.ff;
-        int slider = 0;
-        for (auto &a : joy_axes) {
-            if (!j.abs[a.code].present) continue;
-            int native = a.guid == &GUID_Slider ? 24 + 4 * (slider < 2 ? slider : 1) : 4 * (int)(&a - joy_axes);
-            if (a.guid == &GUID_Slider) slider++;
-            bool act = ff && (a.code == ABS_X || a.code == ABS_Y);
-            add(*a.guid, DIDFT_ABSAXIS | (n_axes << 8) | (act ? (DWORD)DIDFT_FFACTUATOR : 0u), DIDOI_ASPECTPOSITION | (act ? (DWORD)DIDOI_FFACTUATOR : 0u),
-                1, a.usage, a.name, a.code, native);
-            objs.back().raw_min = j.abs[a.code].min; objs.back().raw_max = j.abs[a.code].max;
-            n_axes++;
+        tt_pad_layout play;
+        tt_pad_layout_of(&j, &play);
+        if (play.xbox) {
+            xbox_pad = true;
+            lt_code = play.lt_code; rt_code = play.rt_code;
+            lt_raw = j.abs[lt_code].min; rt_raw = j.abs[rt_code].min;
+            static const struct { const GUID *guid; WORD usage; const char *name; int native; } xbox_axes[5] = {
+                { &GUID_XAxis, 0x30, "X Axis", 0 }, { &GUID_YAxis, 0x31, "Y Axis", 4 },
+                { &GUID_ZAxis, 0x32, "Z Axis", 8 }, { &GUID_RxAxis, 0x33, "X Rotation", 12 },
+                { &GUID_RyAxis, 0x34, "Y Rotation", 16 },
+            };
+            for (int i = 0; i < 5; i++) {
+                int code = play.ax[i];
+                if (code == -1) continue;
+                bool act = ff && (code == ABS_X || code == ABS_Y);
+                add(*xbox_axes[i].guid, DIDFT_ABSAXIS | (n_axes << 8) | (act ? (DWORD)DIDFT_FFACTUATOR : 0u),
+                    DIDOI_ASPECTPOSITION | (act ? (DWORD)DIDOI_FFACTUATOR : 0u), 1, xbox_axes[i].usage,
+                    xbox_axes[i].name, code, xbox_axes[i].native);
+                if (code == TT_PAD_COMBINED_Z) { objs.back().raw_min = 0; objs.back().raw_max = 65535; }
+                else { objs.back().raw_min = j.abs[code].min; objs.back().raw_max = j.abs[code].max; }
+                n_axes++;
+            }
+        } else {
+            int slider = 0;
+            for (auto &a : joy_axes) {
+                if (!j.abs[a.code].present) continue;
+                int native = a.guid == &GUID_Slider ? 24 + 4 * (slider < 2 ? slider : 1) : 4 * (int)(&a - joy_axes);
+                if (a.guid == &GUID_Slider) slider++;
+                bool act = ff && (a.code == ABS_X || a.code == ABS_Y);
+                add(*a.guid, DIDFT_ABSAXIS | (n_axes << 8) | (act ? (DWORD)DIDFT_FFACTUATOR : 0u), DIDOI_ASPECTPOSITION | (act ? (DWORD)DIDOI_FFACTUATOR : 0u),
+                    1, a.usage, a.name, a.code, native);
+                objs.back().raw_min = j.abs[a.code].min; objs.back().raw_max = j.abs[a.code].max;
+                n_axes++;
+            }
         }
         for (int h = 0; h < 4; h++) {
+            if (play.xbox && h == 2 && play.lt_code == ABS_HAT2Y) continue;
             if (!j.abs[ABS_HAT0X + 2 * h].present && !j.abs[ABS_HAT0Y + 2 * h].present) continue;
             add(GUID_POV, DIDFT_POV | (n_povs << 8), 0, 1, 0x39, "Hat Switch", h, 32 + 4 * n_povs);
             n_povs++;
         }
         bool dpad = tt_joy_bit(j.keys, BTN_DPAD_UP) && tt_joy_bit(j.keys, BTN_DPAD_DOWN);
         if (dpad && !j.abs[ABS_HAT0X].present && n_povs < 4) { add(GUID_POV, DIDFT_POV | (n_povs << 8), 0, 1, 0x39, "Hat Switch", DPAD_POV, 32 + 4 * n_povs); n_povs++; }
-        /* buttons: joystick/gamepad range first, then misc and trigger-happy buttons */
-        std::vector<int> codes;
-        for (int k = BTN_JOYSTICK; k < BTN_DIGI; k++) if (tt_joy_bit(j.keys, k)) codes.push_back(k);
-        for (int k = BTN_MISC; k < BTN_MOUSE; k++) if (tt_joy_bit(j.keys, k)) codes.push_back(k);
-        for (int k = BTN_TRIGGER_HAPPY; k < KEY_CNT; k++) if (tt_joy_bit(j.keys, k)) codes.push_back(k);
-        if (!dpad || j.abs[ABS_HAT0X].present)
-            for (int k = BTN_DPAD_UP; k <= BTN_DPAD_RIGHT; k++) if (tt_joy_bit(j.keys, k)) codes.push_back(k);
-        for (int k : codes) {
-            if (n_buttons >= 128) break;
-            add(GUID_Button, DIDFT_PSHBUTTON | (n_buttons << 8) | (ff ? (DWORD)DIDFT_FFEFFECTTRIGGER : 0u), ff ? (DWORD)DIDOI_FFEFFECTTRIGGER : 0u,
-                9, (WORD)(n_buttons + 1), "Button " + std::to_string(n_buttons), k, 48 + n_buttons);
-            n_buttons++;
+        if (play.xbox) {
+            for (int i = 0; i < play.nbuttons && n_buttons < 128; i++) {
+                add(GUID_Button, DIDFT_PSHBUTTON | (n_buttons << 8) | (ff ? (DWORD)DIDFT_FFEFFECTTRIGGER : 0u), ff ? (DWORD)DIDOI_FFEFFECTTRIGGER : 0u,
+                    9, (WORD)(n_buttons + 1), "Button " + std::to_string(n_buttons), play.buttons[i], 48 + n_buttons);
+                n_buttons++;
+            }
+        } else {
+            /* buttons: joystick/gamepad range first, then misc and trigger-happy buttons */
+            std::vector<int> codes;
+            for (int k = BTN_JOYSTICK; k < BTN_DIGI; k++) if (tt_joy_bit(j.keys, k)) codes.push_back(k);
+            for (int k = BTN_MISC; k < BTN_MOUSE; k++) if (tt_joy_bit(j.keys, k)) codes.push_back(k);
+            for (int k = BTN_TRIGGER_HAPPY; k < KEY_CNT; k++) if (tt_joy_bit(j.keys, k)) codes.push_back(k);
+            if (!dpad || j.abs[ABS_HAT0X].present)
+                for (int k = BTN_DPAD_UP; k <= BTN_DPAD_RIGHT; k++) if (tt_joy_bit(j.keys, k)) codes.push_back(k);
+            for (int k : codes) {
+                if (n_buttons >= 128) break;
+                add(GUID_Button, DIDFT_PSHBUTTON | (n_buttons << 8) | (ff ? (DWORD)DIDFT_FFEFFECTTRIGGER : 0u), ff ? (DWORD)DIDOI_FFEFFECTTRIGGER : 0u,
+                    9, (WORD)(n_buttons + 1), "Button " + std::to_string(n_buttons), k, 48 + n_buttons);
+                n_buttons++;
+            }
         }
     }
 }
@@ -733,13 +783,21 @@ void Device::put(int obj, DWORD value, bool rel_delta)
     /* Steam overlay: presses go to the overlay; releases of keys/buttons the game saw down still reach it (no stuck keys) */
     if (overlay && button && ((value & 0x80) || !state[(size_t)o.ofs])) return;
     DWORD stored = value;
+    bool changed = true;
     if (o.type & DIDFT_AXIS) {
         LONG *slot = (LONG *)&state[(size_t)o.ofs];
         if (rel_delta) { if (!overlay) { *slot += (LONG)value; if (!relative) stored = (DWORD)*slot; } }
-        else *slot = (LONG)value;
-    } else if (o.type & DIDFT_POV) *(DWORD *)&state[(size_t)o.ofs] = value;
-    else state[(size_t)o.ofs] = (BYTE)value;
+        else { changed = *slot != (LONG)value; *slot = (LONG)value; }
+    } else if (o.type & DIDFT_POV) {
+        DWORD *slot = (DWORD *)&state[(size_t)o.ofs];
+        changed = *slot != value;
+        *slot = value;
+    } else {
+        changed = state[(size_t)o.ofs] != (BYTE)value;
+        state[(size_t)o.ofs] = (BYTE)value;
+    }
     if (!relative) publish_snap_locked();
+    if (d.kind == JOY && !changed) return;
     if (overlay && !button) { if (!rel_delta) o.ov_moved = true; return; }   /* queued when the overlay closes */
     if (buffer_size) queue_put(o, stored);
     signal_locked();
@@ -792,12 +850,31 @@ ff_stops Device::stop_effects_locked()
  * used twice). Recognised by what it is and where it is, so two equal ones never change places. */
 bool Device::find_joy(tt_joy_info *out) const
 {
-    if (tt_joy_info_of(__atomic_load_n(&d.joy_id, __ATOMIC_RELAXED), out)) return true;
-    if (place.empty()) return false;
+    uint32_t cur = __atomic_load_n(&d.joy_id, __ATOMIC_RELAXED);
+    if (tt_joy_info_of(cur, out)) return true;
     tt_joy_info js[16];
-    int n = std::min(tt_joy_list(js, 16), 16), before = 0;
+    int n = std::min(tt_joy_list(js, 16), 16);
+    if (!place.empty()) {
+        int before = 0;
+        for (int i = 0; i < n; i++)
+            if (joy_product(js[i]) == d.product.d1 && joy_place(js[i]) == place && before++ == nth) { *out = js[i]; return true; }
+        return false;
+    }
+    /* virtual pad without uniq (uinput/Steam Input): take the sole matching virtual pad connected after ours went */
+    bool cand[16] = {};
     for (int i = 0; i < n; i++)
-        if (joy_product(js[i]) == d.product.d1 && joy_place(js[i]) == place && before++ == nth) { *out = js[i]; return true; }
+        cand[i] = joy_product(js[i]) == d.product.d1 && joy_place(js[i]).empty();
+    int best = -1, matches = 0;
+    pthread_mutex_lock(&di_lock);
+    uint64_t gone = find_joy_stamp_locked(joy_gone_log, cur);
+    if (gone) {
+        for (int i = 0; i < n; i++) {
+            if (!cand[i]) continue;
+            if (find_joy_stamp_locked(joy_added_log, js[i].id) > gone) { best = i; matches++; }
+        }
+    }
+    pthread_mutex_unlock(&di_lock);
+    if (matches == 1) { *out = js[best]; return true; }
     return false;
 }
 /* plugged in again: it knows nothing of the effects that were downloaded before */
@@ -823,43 +900,54 @@ ff_stops Device::unacquire_locked()
     }
     return stops;
 }
-void update_raw_input_for(dev_kind kind)
+void update_raw_input_for(dev_kind kind, bool allow_create)
 {
     if (kind != KBD && kind != MOUSE) return;
-    bool any = false, excl_fg = false;
-    pthread_mutex_lock(&di_lock);
-    for (Device *d : acquired) {
-        if (d->d.kind != kind || d->version < 0x800) continue;
-        any = true;
-        if ((__atomic_load_n(&d->coop, __ATOMIC_ACQUIRE) & (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) == (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) excl_fg = true;
+    HWND checked = nullptr;
+    for (;;) {
+        pthread_mutex_lock(&di_lock);
+        bool any = false, excl_fg = false;
+        for (Device *d : acquired) {
+            if (d->d.kind != kind || d->version < 0x800) continue;
+            any = true;
+            if ((__atomic_load_n(&d->coop, __ATOMIC_ACQUIRE) & (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) == (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) excl_fg = true;
+        }
+        HWND tgt = nullptr;
+        DWORD flags = RIDEV_REMOVE;
+        if (any) {
+            tgt = __atomic_load_n(&g_di_emwin, __ATOMIC_ACQUIRE);
+            if (allow_create && (!tgt || tgt != checked)) {
+                pthread_mutex_unlock(&di_lock);
+                checked = ensure_di_emwin();
+                if (!checked) return;
+                continue;
+            }
+            if (!tgt) { pthread_mutex_unlock(&di_lock); return; }
+            if (excl_fg) flags = kind == MOUSE ? (RIDEV_CAPTUREMOUSE | RIDEV_NOLEGACY) : (RIDEV_NOHOTKEYS | RIDEV_NOLEGACY);
+            else flags = RIDEV_INPUTSINK;
+        }
+        tt_user_dinput_raw_input((USHORT)(kind == MOUSE ? 2 : 6), flags, tgt);
+        pthread_mutex_unlock(&di_lock);
+        return;
     }
-    pthread_mutex_unlock(&di_lock);
-    USHORT usage = (USHORT)(kind == MOUSE ? 2 : 6);
-    DWORD flags = RIDEV_REMOVE;
-    HWND tgt = nullptr;
-    if (any) {
-        tgt = ensure_di_emwin();
-        if (!tgt) return;
-        if (excl_fg) flags = kind == MOUSE ? (RIDEV_CAPTUREMOUSE | RIDEV_NOLEGACY) : (RIDEV_NOHOTKEYS | RIDEV_NOLEGACY);
-        else flags = RIDEV_INPUTSINK;
-    }
-    tt_user_dinput_raw_input(usage, flags, tgt);
 }
 HRESULT Device::handle_input_lost()
 {
-    bool drop_excl_mouse = false;
+    bool drop_excl_mouse = false, update_raw = false;
     ff_stops stops;
     HRESULT hr = DI_OK;
     pthread_mutex_lock(&di_lock);
     pthread_mutex_lock(&lock);
     if (lost) {                                           /* unplugged, or tt_dinput_foreground_lost: reported once, then not acquired */
         __atomic_store_n(&lost, false, __ATOMIC_RELEASE);
+        update_raw = is_acquired && version >= 0x800;
         stops = unacquire_locked();
         hr = DIERR_INPUTLOST;
     } else if (!is_acquired) {
         hr = DIERR_NOTACQUIRED;
     } else if (!foreground_ok()) {
         drop_excl_mouse = d.kind == MOUSE && (coop & DISCL_EXCLUSIVE);
+        update_raw = version >= 0x800;
         stops = unacquire_locked();
         hr = DIERR_INPUTLOST;
     }
@@ -867,6 +955,7 @@ HRESULT Device::handle_input_lost()
     pthread_mutex_unlock(&di_lock);
     if (drop_excl_mouse) tt_user_dinput_exclusive_mouse(false);
     stops.run();
+    if (update_raw) update_raw_input_for(d.kind);
     return hr;
 }
 
@@ -885,6 +974,12 @@ void test_acquire_gap(LONG at)
 void on_joy_event(void *, uint32_t id, int type, int code, int value)
 {
     pthread_mutex_lock(&di_lock);
+    if (type == TT_JOY_ADDED) {
+        record_joy_stamp_locked(joy_added_log, id);
+        pthread_mutex_unlock(&di_lock);
+        return;
+    }
+    if (type < 0) record_joy_stamp_locked(joy_gone_log, id);
     for (Device *dv : acquired) {
         if (dv->d.kind != JOY || dv->d.joy_id != id) continue;
         pthread_mutex_lock(&dv->lock);
@@ -895,6 +990,13 @@ void on_joy_event(void *, uint32_t id, int type, int code, int value)
             continue;
         }
         dv->joy_events++;
+        if (type == EV_ABS && dv->xbox_pad && (code == dv->lt_code || code == dv->rt_code)) {
+            if (code == dv->lt_code) dv->lt_raw = value; else dv->rt_raw = value;
+            int z = tt_pad_combined_z(dv->d.info, dv->lt_code, dv->rt_code, dv->lt_raw, dv->rt_raw);
+            for (size_t i = 0; i < dv->objs.size(); i++)
+                if ((dv->objs[i].type & DIDFT_AXIS) && dv->objs[i].src == TT_PAD_COMBINED_Z)
+                    dv->put((int)i, (DWORD)dv->scale_axis(dv->objs[i], z), false);
+        }
         /* one of a window in the background too, as long as it is acquired (tt_dinput_foreground_lost): the state stays true */
         for (size_t i = 0; i < dv->objs.size(); i++) {
             dobj &o = dv->objs[i];
@@ -1014,12 +1116,17 @@ void tt_dinput_foreground_lost(void)
 {
     std::vector<ff_stops> stops;
     HWND excl_mouse = nullptr;
+    bool lost_mouse = false, lost_kbd = false;
     pthread_mutex_lock(&di_lock);
     for (size_t i = acquired.size(); i-- > 0; ) {
         Device *dv = acquired[i];
         pthread_mutex_lock(&dv->lock);
         if (!dv->foreground_ok() && !tt_user_deactivation_waits(dv->hwnd)) {
             if (dv->d.kind == MOUSE && (dv->coop & DISCL_EXCLUSIVE)) excl_mouse = dv->hwnd;
+            if (dv->version >= 0x800) {
+                if (dv->d.kind == MOUSE) lost_mouse = true;
+                else if (dv->d.kind == KBD) lost_kbd = true;
+            }
             stops.push_back(dv->unacquire_locked());
             __atomic_store_n(&dv->lost, true, __ATOMIC_RELEASE);
         }
@@ -1028,6 +1135,8 @@ void tt_dinput_foreground_lost(void)
     pthread_mutex_unlock(&di_lock);
     if (excl_mouse) tt_user_dinput_exclusive_mouse_lost(excl_mouse);
     for (const ff_stops &s : stops) s.run();
+    if (lost_mouse) update_raw_input_for(MOUSE, false);
+    if (lost_kbd) update_raw_input_for(KBD, false);
 }
 void tt_dinput_focus_lost(void) { release_held(true); release_held(false); }
 void tt_dinput_mouse_buttons_lost(void) { release_held(false); }
@@ -1486,9 +1595,15 @@ public:
         auto positions = [&] {                                 /* of the controller, as read (lock held) */
             DWORD bs = dv->buffer_size; __atomic_store_n(&dv->buffer_size, 0u, __ATOMIC_RELEASE);     /* the initial state is not a buffered event */
             tt_object *n = dv->notify; dv->notify = nullptr;
+            if (dv->xbox_pad) { dv->lt_raw = abs[dv->lt_code]; dv->rt_raw = abs[dv->rt_code]; }
             for (size_t i = 0; i < dv->objs.size(); i++) {
                 dobj &o = dv->objs[i];
-                if (o.type & DIDFT_AXIS) dv->put((int)i, (DWORD)dv->scale_axis(o, abs[o.src]), false);
+                if (o.type & DIDFT_AXIS) {
+                    int raw = o.src == TT_PAD_COMBINED_Z
+                        ? tt_pad_combined_z(dv->d.info, dv->lt_code, dv->rt_code, dv->lt_raw, dv->rt_raw)
+                        : abs[o.src];
+                    dv->put((int)i, (DWORD)dv->scale_axis(o, raw), false);
+                }
                 else if ((o.type & DIDFT_POV) && o.src < 4) {
                     int x = abs[ABS_HAT0X + 2 * o.src], y = abs[ABS_HAT0Y + 2 * o.src];
                     dv->hat[o.src][0] = x < 0 ? -1 : x > 0; dv->hat[o.src][1] = y < 0 ? -1 : y > 0;

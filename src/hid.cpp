@@ -21,6 +21,7 @@
 #include "com.h"
 #include "nt_io.h"
 #include "util/completing.h"
+#include "util/hid_pad_report.h"
 #include "util/io_closed.h"
 #include "util/steam_input_filter.h"
 #include <dirent.h>
@@ -36,6 +37,7 @@
 #include <linux/hidraw.h>
 #include <deque>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <algorithm>
 #include <unordered_set>
@@ -1513,6 +1515,7 @@ int tt_hid_refresh(void)
         if (!seen[i] && !devs[i]->evdev) __atomic_store_n(&devs[i]->present, false, __ATOMIC_RELEASE);
     return (int)devs.size();
 }
+static std::unordered_map<int, uint32_t> evdev_joy_ids;   /* devs_lock: tt_hid_dev index -> current tt_joy_info::id */
 uint16_t tt_hid_pad_usage(const tt_joy_info *j) { return tt_joy_bit(j->keys, BTN_GAMEPAD) ? 5 : 4; }
 void tt_hid_pads(const tt_hid_pad *pads, int n, int *dev)
 {
@@ -1546,6 +1549,7 @@ void tt_hid_pads(const tt_hid_pad *pads, int n, int *dev)
             if (devs[k]->evdev && devs[k]->hash == d->hash && devs[k]->ver == d->ver && same_dev(devs[k], d)) dev[i] = (int)k;
         if (dev[i] >= 0) free_dev(d);
         else { dev[i] = (int)devs.size(); devs.push_back(d); }
+        evdev_joy_ids[dev[i]] = pads[i].joy->id;
     }
     for (size_t k = 0; k < devs.size(); k++)
         if (devs[k]->evdev) __atomic_store_n(&devs[k]->present, std::find(dev, dev + n, (int)k) != dev + n, __ATOMIC_RELEASE);
@@ -1597,13 +1601,27 @@ struct tt_hidh {
     int stop_fd;
     pthread_t th;
     bool th_started;
+    bool can_read, ev_write;         /* evdev-only pad handles: fed by evdev_on_joy instead of hidraw fd */
+    struct evdev_state {
+        uint32_t joy_id = 0;
+        tt_joy_info info = {};
+        tt_joy_layout layout = {};
+        int abs[ABS_CNT] = {};
+        uint8_t keys[KEY_CNT / 8 + 1] = {};
+        uint64_t seen_abs = 0;
+        uint8_t seen_keys[KEY_CNT / 8 + 1] = {};
+        bool synced = false;
+        std::vector<uint8_t> last;
+    } *ev;
 };
+static_assert(ABS_CNT <= 64, "evdev_state::seen_abs");
 typedef struct { ULONG_PTR Internal, InternalHigh; DWORD Offset, OffsetHigh; HANDLE hEvent; } OVL;
 /* the open handles, for CancelSynchronousIo and thread exits (as xusb.cpp); lock order: hid_list.lock, then h->m */
 static struct {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::vector<tt_hidh *> handles;
-    int open;   /* (atomic) thread exits skip the lock while there are none */
+    int open;                        /* (atomic) thread exits skip the lock while there are none */
+    int ev_open;                     /* (atomic) evdev_on_joy skips the lock while there are no evdev readers */
 } hid_list;
 
 static bool has_id(const uint8_t *set, unsigned id) { return set[id / 8] & (1 << (id % 8)); }
@@ -1689,6 +1707,75 @@ static void *reader(void *arg)
         pthread_mutex_unlock(&h->m);
     }
     return NULL;
+}
+
+/* joystick listener feeding open evdev-only HID handles (runs on xinput thread with xi.lock held;
+ * lock order: xi.lock -> hid_list.lock -> h->m; completions always run after dropping both locks) */
+static void evdev_on_joy(void *, uint32_t id, int type, int code, int v)
+{
+    if (!__atomic_load_n(&hid_list.ev_open, __ATOMIC_RELAXED)) return;
+    struct ev_done { tt_object *obj; tt_hidh *h; tt_hidh::pend p; DWORD st; std::vector<uint8_t> data; };
+    std::vector<ev_done> done;
+    {
+        tt::ScopedLock l(hid_list.lock);
+        for (tt_hidh *h : hid_list.handles) {
+            if (!h->ev || h->ev->joy_id != id) continue;
+            pthread_mutex_lock(&h->m);
+            if (type < 0) {
+                h->dead = true;
+                for (size_t i = 0; i < h->pending.size(); ) {
+                    if (tt_object_try_ref(h->obj)) {
+                        h->completing.begin();
+                        done.push_back({ h->obj, h, std::move(h->pending[i]), ST_NOT_CONNECTED, {} });
+                        h->pending.erase(h->pending.begin() + (long)i);
+                    } else i++;
+                }
+                pthread_cond_broadcast(&h->c);
+            } else if (type == EV_ABS && code >= 0 && code < ABS_CNT) {
+                h->ev->abs[code] = v;
+                h->ev->seen_abs |= 1ull << code;
+            } else if (type == EV_KEY && code >= 0 && code < KEY_CNT) {
+                uint8_t bit = (uint8_t)(1u << (code % 8));
+                if (v) h->ev->keys[code / 8] |= bit; else h->ev->keys[code / 8] &= (uint8_t)~bit;
+                h->ev->seen_keys[code / 8] |= bit;
+            } else if (type == EV_SYN && h->ev->synced) {
+                uint8_t rep[TT_HID_PAD_REPORT_MAX];
+                size_t n = tt_hid_pad_report(h->ev->info, h->ev->layout, h->ev->abs, h->ev->keys, h->len[0], rep, sizeof rep);
+                if (n && (h->ev->last.size() != n || memcmp(h->ev->last.data(), rep, n) != 0)) {
+                    h->ev->last.assign(rep, rep + n);
+                    if (!h->pending.empty() && tt_object_try_ref(h->obj)) {
+                        tt_hidh::pend p = std::move(h->pending.front());
+                        h->pending.pop_front();
+                        h->completing.begin();
+                        done.push_back({ h->obj, h, std::move(p), 0, std::vector<uint8_t>(rep, rep + n) });
+                    } else {
+                        if (h->count == h->nbuf) { h->head = (h->head + 1) % h->nbuf; h->count--; }
+                        memcpy(h->ring + ((h->head + h->count) % h->nbuf) * h->len[0], rep, n);
+                        h->count++;
+                        pthread_cond_broadcast(&h->c);
+                    }
+                }
+            }
+            pthread_mutex_unlock(&h->m);
+        }
+    }
+    for (auto &d : done) {
+        DWORD st = d.st, len = 0;
+        if (!st) {
+            if (tt_poke_copy(d.p.buf, d.data.data(), d.data.size())) len = (DWORD)d.data.size();
+            else st = (DWORD)STATUS_ACCESS_VIOLATION;
+        }
+        hid_finish_pend(d.obj, d.p, st, len);
+        pthread_mutex_lock(&d.h->m);
+        d.h->completing.end(&d.h->c);
+        pthread_mutex_unlock(&d.h->m);
+        tt_object_release(d.obj);
+    }
+}
+static void ensure_evdev_listener()
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, [] { tt_joy_listen(evdev_on_joy, nullptr); });
 }
 
 static DWORD xfer_errno(int e) { return e == ENODEV || e == EPIPE || e == ESHUTDOWN || e == ENOTCONN ? 1167 /* ERROR_DEVICE_NOT_CONNECTED */ : e == ETIMEDOUT ? 121 /* ERROR_SEM_TIMEOUT */ : 31 /* ERROR_GEN_FAILURE */; }
@@ -1801,10 +1888,39 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
-    /* shortcut: a controller without a hidraw node answers queries only, until ReadFile gets the reports raw input makes for it */
-    if (d->evdev && (rd || wr)) { tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
+    uint32_t ev_joy_id = 0;
+    tt_joy_info ev_ji = {};
+    if (d->evdev && (rd || wr)) {
+        {
+            tt::ScopedLock l(devs_lock);
+            auto it = evdev_joy_ids.find(di);
+            if (it != evdev_joy_ids.end()) ev_joy_id = it->second;
+        }
+        if (!ev_joy_id || !tt_joy_info_of(ev_joy_id, &ev_ji)) {
+            /* Replug on the same port without a new SetupDi scan leaves evdev_joy_ids[di] stale:
+             * rescan live joysticks off-lock and match by HID path (ignoring \\?\ vs \\.\ prefix). */
+            ev_joy_id = 0;
+            tt_joy_info js[16];
+            int nj = std::min(tt_joy_list(js, 16), 16);
+            for (int i = 0; i < nj; i++) {
+                char jp[512];
+                tt_joy_hid_path(&js[i], jp, sizeof jp);
+                if (strlen(jp) > 4 && !strcasecmp(jp + 4, path + 4)) {
+                    ev_ji = js[i];
+                    ev_joy_id = js[i].id;
+                    tt::ScopedLock l(devs_lock);
+                    evdev_joy_ids[di] = ev_joy_id;
+                    break;
+                }
+            }
+        }
+        if (!ev_joy_id) {
+            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
     int fd = -1;
-    if (rd || wr) {
+    if (!d->evdev && (rd || wr)) {
         fd = open_node(node, rd && wr ? O_RDWR : wr ? O_WRONLY : O_RDONLY);
         if (fd < 0) {
             int err = errno;
@@ -1855,11 +1971,51 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
             h->th_started = pthread_create(&h->th, &a, reader, h) == 0;
             pthread_attr_destroy(&a);
         }
+        h->can_read = h->th_started;
+    } else if (d->evdev) {
+        h->ev_write = wr;
+        if (rd && h->len[0]) {
+            ensure_evdev_listener();
+            h->ev = new tt_hidh::evdev_state();
+            h->ev->joy_id = ev_joy_id;
+            h->ev->info = ev_ji;
+            tt_joy_layout_of(&ev_ji, &h->ev->layout);
+            h->can_read = true;
+        }
     }
     {
         tt::ScopedLock l(hid_list.lock);
         hid_list.handles.push_back(h);
         __atomic_add_fetch(&hid_list.open, 1, __ATOMIC_RELAXED);
+        if (h->ev) __atomic_add_fetch(&hid_list.ev_open, 1, __ATOMIC_RELAXED);
+    }
+    if (h->ev) {
+        int abs[ABS_CNT];
+        uint8_t keys[KEY_CNT / 8 + 1];
+        bool ok = tt_joy_state(ev_joy_id, abs, keys);
+        pthread_mutex_lock(&h->m);
+        if (!ok) {
+            h->dead = true;
+            pthread_cond_broadcast(&h->c);
+        } else {
+            bool early = h->ev->seen_abs != 0;
+            for (int i = 0; i < ABS_CNT; i++) if (!(h->ev->seen_abs >> i & 1)) h->ev->abs[i] = abs[i];
+            for (size_t i = 0; i < sizeof keys; i++) {
+                early |= h->ev->seen_keys[i] != 0;
+                h->ev->keys[i] = (uint8_t)((h->ev->keys[i] & h->ev->seen_keys[i]) | (keys[i] & ~h->ev->seen_keys[i]));
+            }
+            h->ev->synced = true;
+            uint8_t rep[TT_HID_PAD_REPORT_MAX];
+            size_t n = tt_hid_pad_report(h->ev->info, h->ev->layout, h->ev->abs, h->ev->keys, h->len[0], rep, sizeof rep);
+            if (n) {
+                h->ev->last.assign(rep, rep + n);
+                if (early) {
+                    memcpy(h->ring + ((h->head + h->count) % h->nbuf) * h->len[0], rep, n);
+                    h->count++;
+                }
+            }
+        }
+        pthread_mutex_unlock(&h->m);
     }
     HANDLE hh = tt_handle_alloc(o);
     if (!hh) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }   /* handle table full (unlists h) */
@@ -1876,7 +2032,9 @@ void tt_hid_release(tt_object *o)
         for (size_t i = 0; i < hid_list.handles.size(); i++)
             if (hid_list.handles[i] == h) { hid_list.handles.erase(hid_list.handles.begin() + (long)i); break; }
         __atomic_sub_fetch(&hid_list.open, 1, __ATOMIC_RELAXED);
+        if (h->ev) __atomic_sub_fetch(&hid_list.ev_open, 1, __ATOMIC_RELAXED);
     }
+    if (h->ev) hid_drain_in_flight(h);
     if (h->th_started) {
         pthread_mutex_lock(&h->m); h->stop = true; pthread_mutex_unlock(&h->m);
         uint64_t one = 1;
@@ -1892,6 +2050,7 @@ void tt_hid_release(tt_object *o)
     pthread_mutex_destroy(&h->m);
     pthread_cond_destroy(&h->c);
     pthread_cond_destroy(&h->wc);
+    delete h->ev;
     delete h;
     o->u.file.hid = NULL;
 }
@@ -1919,7 +2078,7 @@ BOOL tt_hid_read_ex(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp,
     tt_hidh *h = o->u.file.hid;
     OVL *ov = (OVL *)ovp;
     if (nread) *nread = 0;
-    if (h->fd < 0 || !h->th_started) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!h->can_read) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     uint32_t L = h->len[0];
     if (n < L) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
     NTSTATUS pst = 0;
@@ -2088,7 +2247,7 @@ BOOL tt_hid_write_ex(tt_object *o, const void *buf, DWORD n, DWORD *written, voi
 {
     tt_hidh *h = o->u.file.hid;
     if (written) *written = 0;
-    if (h->fd < 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (h->fd < 0 && !h->ev_write) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (!n) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
     NTSTATUS pst = 0;   /* the I/O manager probes the buffer: an error, not a fault in here (as tt_hid_read) */
     if ((ov && !tt_is_nt_req(ov) && !tt_probe_write_range(ov, sizeof(OVL), &pst)) || !tt_probe_read_range(buf, n, &pst)) {
@@ -2241,7 +2400,7 @@ static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out,
         if (get ? !tt_probe_write_range(b, L, &pst) : !tt_probe_read_range(b, L, &pst)) {
             tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
         }
-        if (h->fd < 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        if (h->fd < 0) { tt_set_last_error(h->ev || h->ev_write ? 1 /* ERROR_INVALID_FUNCTION */ : ERROR_ACCESS_DENIED); return FALSE; }
         unsigned long req = code == IOCTL_HID_GET_FEATURE ? HIDIOCGFEATURE(L) : code == IOCTL_HID_SET_FEATURE ? HIDIOCSFEATURE(L)
                           : code == IOCTL_HID_GET_INPUT_REPORT ? HIDIOCGINPUT(L) : HIDIOCSOUTPUT(L);
         if (get) memset(b + 1, 0, L - 1);
