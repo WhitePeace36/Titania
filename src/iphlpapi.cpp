@@ -938,11 +938,27 @@ route_info route_get(int fam, const uint8_t *dst, const uint8_t *src, unsigned o
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     if (fd < 0) { ri.err = errno; return ri; }
     sockaddr_nl sa = {}; sa.nl_family = AF_NETLINK;
-    timeval tv = { 2, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     alignas(nlmsghdr) char buf[4096];
+    ssize_t sr;
+    do { sr = sendto(fd, &req, req.h.nlmsg_len, 0, (sockaddr *)&sa, sizeof sa); } while (sr < 0 && errno == EINTR);
     ssize_t n = -1;
-    if (sendto(fd, &req, req.h.nlmsg_len, 0, (sockaddr *)&sa, sizeof sa) >= 0) n = recv(fd, buf, sizeof buf, 0);
+    if (sr >= 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t dl = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + 2000000000ull;
+        for (;;) {
+            n = recv(fd, buf, sizeof buf, MSG_DONTWAIT);
+            if (n >= 0) break;
+            if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) break;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+            if (now >= dl) { errno = EAGAIN; n = -1; break; }
+            uint64_t left = (dl - now + 999999ull) / 1000000ull;
+            int rem = left > (uint64_t)INT_MAX ? INT_MAX : (int)left;
+            int pr = tt_poll_fd_eintr(fd, POLLIN, rem);
+            if (pr <= 0) { if (pr == 0) errno = EAGAIN; n = -1; break; }
+        }
+    }
     if (n < 0) ri.err = errno;
     close(fd);
     for (nlmsghdr *h = (nlmsghdr *)buf; n > 0 && NLMSG_OK(h, (unsigned)n); h = NLMSG_NEXT(h, n)) {
@@ -1719,14 +1735,25 @@ tt_dump diag_dump(bool tcp, bool v6, uint32_t states, bool big, std::vector<diag
     bool ok = buf;
     if (ok && big) {   /* the kernel sizes its messages after the largest receive buffer it has seen: receive an acknowledgement first */
         req.h.nlmsg_len = sizeof req.h; req.h.nlmsg_type = NLMSG_NOOP; req.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
-        ok = send(fd, &req, sizeof req.h, 0) == (ssize_t)sizeof req.h && recv(fd, buf, BUF, MSG_DONTWAIT) > 0;
+        ssize_t sr, rr;
+        do { sr = send(fd, &req, sizeof req.h, 0); } while (sr < 0 && errno == EINTR);
+        rr = (sr == (ssize_t)sizeof req.h) ? -1 : 0;
+        if (sr == (ssize_t)sizeof req.h) {
+            do { rr = recv(fd, buf, BUF, MSG_DONTWAIT); } while (rr < 0 && errno == EINTR);
+        }
+        ok = sr == (ssize_t)sizeof req.h && rr > 0;
     }
     req.h.nlmsg_len = sizeof req; req.h.nlmsg_type = SOCK_DIAG_BY_FAMILY; req.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP; req.h.nlmsg_seq = 1;
     req.r.sdiag_family = v6 ? AF_INET6 : AF_INET; req.r.sdiag_protocol = tcp ? IPPROTO_TCP : IPPROTO_UDP; req.r.idiag_states = states;
-    ok = ok && send(fd, &req, sizeof req, 0) == (ssize_t)sizeof req;
+    if (ok) {
+        ssize_t sr;
+        do { sr = send(fd, &req, sizeof req, 0); } while (sr < 0 && errno == EINTR);
+        ok = sr == (ssize_t)sizeof req;
+    }
     int msgs = 0; bool done = false, full = false;
     while (ok && !done) {
-        ssize_t n = recv(fd, buf, BUF, MSG_DONTWAIT);   /* (the answer is made in send and recv themselves: nothing to wait for) */
+        ssize_t n;
+        do { n = recv(fd, buf, BUF, MSG_DONTWAIT); } while (n < 0 && errno == EINTR);   /* (the answer is made in send and recv themselves: nothing to wait for) */
         if (n <= 0) { ok = false; break; }
         size_t before = out.size();
         full = full || (size_t)n > BUF - 1024;   /* (so full that a row may not have fitted: a cut, also when nothing follows) */

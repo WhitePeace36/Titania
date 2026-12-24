@@ -11798,3 +11798,15 @@ src/cab.h                        ^test_h7_sigbus_oom_1440\b
 src/cabinet.cpp                  ^test_h7_sigbus_oom_1440\b
 src/util/regf.h                  ^test_h7_sigbus_oom_1440\b
 tests/test_h7_sigbus_oom_1440.c  ^test_h7_sigbus_oom_1440\b
+# test_h7_http_rpc_1440: H7P-2, H7P-3, H7S-2, TMR-2, TMR-4, H7P-12, UNF-2, UNF-9
+src/http.cpp                    ^test_h7_http_rpc_1440 http_hdr\b
+src/msxml_http.cpp              ^test_h7_http_rpc_1440 msxml_oom\b
+src/wininet.cpp                 ^test_h7_http_rpc_1440 (cache_xproc|timers|ws_rpc_proxy)\b
+src/rpc_rt.cpp                  ^test_h7_http_rpc_1440 (timers|ws_rpc_proxy)\b
+src/rpcrt4.cpp                  ^test_h7_http_rpc_1440 ws_rpc_proxy\b
+src/util/nl_dump.h              ^test_h7_http_rpc_1440 timers\b
+src/iphlpapi.cpp                ^test_h7_http_rpc_1440 timers\b
+src/websocket.cpp               ^test_h7_http_rpc_1440 ws_rpc_proxy\b
+src/jsproxy.cpp                 ^test_h7_http_rpc_1440 ws_rpc_proxy\b
+src/util/proxy_list.h           ^test_h7_http_rpc_1440 ws_rpc_proxy\b
+tests/test_h7_http_rpc_1440.c   ^test_h7_http_rpc_1440\b

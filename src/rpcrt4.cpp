@@ -165,18 +165,20 @@ static WINAPI LONG tt_RpcStringFreeW(WCHAR **s)
     if (*s) { tt_heap_free(*s); *s = NULL; }
     return RPC_S_OK;
 }
-/* MIDL stubs' __except filter: handle everything except the exceptions that must reach the debugger */
-static WINAPI int tt_I_RpcExceptionFilter(DWORD code)
+/* MIDL stubs' __except filter (shared by I_RpcExceptionFilter and RpcExceptionFilter):
+ * handle everything except the exceptions that must reach the debugger */
+int tt_rpc_exception_filter(DWORD code)
 {
     switch (code) {
     case 0xC0000005: case 0xC0000006: case 0x80000002: case 0xC000001D: case 0xC0000096:
-    case 0xC00000FD: case 0x80000003: case 0xC0000194: case 0xC0000420:
+    case 0xC00000FD: case 0x80000003: case 0xC0000194: case 0xC0000420: case 0xC0000409:
     case 0x80000001: case 0xC00000AA: case 0xC0000235:
         return 0;   /* EXCEPTION_CONTINUE_SEARCH */
     default:
         return 1;   /* EXCEPTION_EXECUTE_HANDLER */
     }
 }
+static WINAPI int tt_I_RpcExceptionFilter(DWORD code) { return tt_rpc_exception_filter(code); }
 static ULONG g_rpc_server_stack_size = 256u << 10;
 ULONG tt_rpc_get_server_stack_size(void)
 {

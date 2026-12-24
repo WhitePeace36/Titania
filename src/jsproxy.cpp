@@ -11,6 +11,7 @@
  * output proxy strings via GlobalAlloc(GPTR, ...) per MSDN.
  */
 #include "titania.h"
+#include "util/proxy_list.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cmath>
@@ -1189,23 +1190,7 @@ bool host_in_no_proxy(const std::string &host)
 {
     std::string np_s = win_or_host_env("no_proxy");
     if (np_s.empty()) np_s = win_or_host_env("NO_PROXY");
-    if (np_s.empty()) return false;
-    std::string h = to_lower_ascii(host);
-    const char *p = np_s.c_str();
-    while (*p) {
-        while (*p == ',' || *p == ';' || *p == ' ') p++;
-        const char *e = p;
-        while (*e && *e != ',' && *e != ';' && *e != ' ') e++;
-        if (e > p) {
-            std::string ent = to_lower_ascii(std::string(p, (size_t)(e - p)));
-            if (ent == "*" || ent == h) return true;
-            if (ent[0] == '.' && h.size() >= ent.size() && h.compare(h.size() - ent.size(), ent.size(), ent) == 0) return true;
-            if (ent[0] != '.' && h.size() > ent.size() && h[h.size() - ent.size() - 1] == '.' &&
-                h.compare(h.size() - ent.size(), ent.size(), ent) == 0) return true;
-        }
-        p = e;
-    }
-    return false;
+    return tt_proxy_bypassed(host, np_s, true, true);
 }
 
 std::string proxy_from_env(const std::string &url, const std::string &host)

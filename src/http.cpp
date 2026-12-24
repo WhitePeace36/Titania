@@ -896,6 +896,7 @@ struct xfer {
     curl_off_t last_ul = 0, last_dl = 0;
     uint64_t acked = 0;   /* see quiet_ms */
     uint64_t up_acked = 0;   /* what the server had taken when a waiting writer asked last */
+    size_t hdr_lines = 0;    /* total non-status header lines in current response (colon + folded/colon-less) */
     std::string ck, app_ck_val, ck_url;   /* ck_url: cookie_url of this hop */
     curl_slist *hl = nullptr, *hop_hl = nullptr;   /* the request's headers; for a hop to another origin */
 };
@@ -1028,6 +1029,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
     pthread_mutex_lock(&r->mu);
     if (r->cancel) { pthread_mutex_unlock(&r->mu); return 0; }
     size_t cap = r->max_resp_hdr ? r->max_resp_hdr : (1u << 20);
+    if (cap > (16u << 20)) cap = (16u << 20);
     bool is_status = len >= 5 && !memcmp(p, "HTTP/", 5);
     bool is_blank = (len == 2 && p[0] == '\r' && p[1] == '\n') || (len == 1 && p[0] == '\n');
     size_t cur_raw = is_status ? 0 : r->raw.size();
@@ -1038,7 +1040,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
         pthread_mutex_unlock(&r->mu);
         return 0;
     }
-    if (is_status) ((xfer *)u)->in_head = true;
+    if (is_status) { ((xfer *)u)->in_head = true; ((xfer *)u)->hdr_lines = 0; }
     else if (is_blank) ((xfer *)u)->in_head = false;
     std::string line(p, len);
     if (is_status) {   /* a new response (interim, redirect or final) */
@@ -1129,22 +1131,41 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             else { r->headers_done = true; r->sent = true; pthread_cond_broadcast(&r->cv); }
         }
     } else {
-        size_t c = line.find(':');
-        if (c != std::string::npos && r->resp.size() >= 4096) {
+        xfer *x = (xfer *)u;
+        if (x->hdr_lines >= 4096 || r->resp.size() >= 4096) {
             r->err = TT_HTTP_PROTOCOL;
             r->errtext = "too many response headers";
             pthread_mutex_unlock(&r->mu);
             return 0;
         }
+        x->hdr_lines++;
+        size_t c = line.find(':');
         std::string sc_val;
         if (c != std::string::npos) {   /* raw lines are rebuilt as "Name: value" (Windows: "A  :   b" reads "A: b") */
-            r->resp.emplace_back(trim(line.substr(0, c)), trim(line.substr(c + 1)));
+            std::string nm = trim(line.substr(0, c)), vl = trim(line.substr(c + 1));
+            size_t norm_len = nm.size() + 2 + vl.size() + 2;
+            if (norm_len > cap || r->raw.size() > cap - norm_len) {
+                r->err = TT_HTTP_PROTOCOL;
+                r->errtext = "response headers exceed limit";
+                pthread_mutex_unlock(&r->mu);
+                return 0;
+            }
+            r->resp.emplace_back(std::move(nm), std::move(vl));
             r->raw += r->resp.back().first + ": " + r->resp.back().second + "\r\n";
-            if (r->cookies && ((xfer *)u)->sh && ((xfer *)u)->in_head /* no trailer */ && ieq(r->resp.back().first, "Set-Cookie"))
+            if (r->cookies && x->sh && x->in_head /* no trailer */ && ieq(r->resp.back().first, "Set-Cookie"))
                 sc_val = r->resp.back().second;
         } else {
+            if (!r->resp.empty() && (line[0] == ' ' || line[0] == '\t')) {
+                std::string t = trim(line);
+                if (1 + t.size() > cap || r->resp.back().second.size() > cap - (1 + t.size())) {
+                    r->err = TT_HTTP_PROTOCOL;
+                    r->errtext = "response headers exceed limit";
+                    pthread_mutex_unlock(&r->mu);
+                    return 0;
+                }
+                r->resp.back().second += " " + t;   /* folded */
+            }
             r->raw += line;
-            if (!r->resp.empty() && (line[0] == ' ' || line[0] == '\t')) r->resp.back().second += " " + trim(line);   /* folded */
         }
         pthread_mutex_unlock(&r->mu);
         if (!sc_val.empty()) {

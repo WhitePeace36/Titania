@@ -3,6 +3,7 @@
  * set for it (routes and neighbours, Linux 7.3). So no reading can be trusted at its own cuts. Inside a message nothing is missing:
  * a cut is bridged when one message of another reading has rows from both sides of it. */
 #pragma once
+#include "poll_eintr.h"
 #include <errno.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
@@ -38,19 +39,38 @@ template <class T, class F> static bool tt_nl_dump_once(int type, int family, si
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     if (fd < 0) return false;
     sockaddr_nl sa = {}; sa.nl_family = AF_NETLINK;
-    timeval tv = { 2, 0 }; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     std::vector<uint64_t> mem(ROOM / 8); char *buf = (char *)mem.data();   /* aligned for nlmsghdr */
     /* a message is as large as the largest buffer this socket has received with: the answer to a request that does nothing */
     nlmsghdr noop = { NLMSG_LENGTH(0), NLMSG_NOOP, NLM_F_REQUEST | NLM_F_ACK, 0, 0 };
-    if (sendto(fd, &noop, noop.nlmsg_len, 0, (sockaddr *)&sa, sizeof sa) >= 0) (void)!recv(fd, buf, first, MSG_DONTWAIT);
+    ssize_t sr;
+    do { sr = sendto(fd, &noop, noop.nlmsg_len, 0, (sockaddr *)&sa, sizeof sa); } while (sr < 0 && errno == EINTR);
+    if (sr >= 0) {
+        ssize_t dr;
+        do { dr = recv(fd, buf, first, MSG_DONTWAIT); } while (dr < 0 && errno == EINTR);
+        (void)dr;
+    }
     struct { nlmsghdr h; rtmsg r; } req = {};
     req.h.nlmsg_len = NLMSG_LENGTH(sizeof(rtmsg)); req.h.nlmsg_type = (unsigned short)type;
     req.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP; req.h.nlmsg_seq = 1;
     req.r.rtm_family = (unsigned char)family;
-    bool ok = sendto(fd, &req, req.h.nlmsg_len, 0, (sockaddr *)&sa, sizeof sa) >= 0, done = false, full = false;
+    do { sr = sendto(fd, &req, req.h.nlmsg_len, 0, (sockaddr *)&sa, sizeof sa); } while (sr < 0 && errno == EINTR);
+    bool ok = sr >= 0, done = false, full = false;
     while (ok && !done) {
-        ssize_t n = recv(fd, buf, ROOM, 0);
-        if (n < 0 && errno == EINTR) continue;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t dl = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + 2000000000ull;
+        ssize_t n = -1;
+        for (;;) {
+            n = recv(fd, buf, ROOM, MSG_DONTWAIT);
+            if (n >= 0) break;
+            if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) break;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+            if (now >= dl) { n = -1; break; }
+            uint64_t left = (dl - now + 999999ull) / 1000000ull;
+            int rem = left > (uint64_t)INT_MAX ? INT_MAX : (int)left;
+            if (tt_poll_fd_eintr(fd, POLLIN, rem) <= 0) { n = -1; break; }
+        }
         if (n <= 0) { ok = false; break; }
         const size_t had = rows.size(), got = (size_t)n;
         for (nlmsghdr *h = (nlmsghdr *)buf; NLMSG_OK(h, (unsigned)n); h = NLMSG_NEXT(h, n)) {

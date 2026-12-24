@@ -11,6 +11,7 @@
 #include "util/ascii.h"
 #include "util/base64.h"
 #include "util/random.h"
+#include "util/try_alloc.h"
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <algorithm>
@@ -18,6 +19,8 @@
 #include <cctype>
 #include <cstring>
 #include <deque>
+#include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -348,9 +351,11 @@ struct WsHandle {
 
     /* Receive state */
     std::deque<RecvReq> recv_queue;
-    std::vector<BYTE> rx_net_buf;
-    std::vector<BYTE> rx_out_buf;
-    std::vector<BYTE> rx_raw;
+    std::unique_ptr<BYTE[]> rx_net_buf;
+    size_t rx_net_buf_size = 0;
+    std::unique_ptr<BYTE[]> rx_out_buf;
+    size_t rx_out_buf_size = 0;
+    tt::TryBuf rx_raw;
     size_t rx_raw_pos = 0;
     bool rx_eof = false;
     HRESULT rx_proto_err = WS_S_OK;
@@ -545,16 +550,28 @@ std::vector<BYTE> build_wire_frame(int op, bool fin, bool mask, const BYTE *payl
     return out;
 }
 
+size_t ws_max_rx_raw()
+{
+    static const size_t cap = []() -> size_t {
+        if (getenv("TITANIA_TEST_HOOKS")) {
+            if (const char *s = getenv("TITANIA_TEST_WS_RX_MAX")) {
+                unsigned long long v = strtoull(s, nullptr, 10);
+                if (v > 0 && v < WS_MAX_BUF_SIZE) return (size_t)v;
+            }
+        }
+        return WS_MAX_BUF_SIZE;
+    }();
+    return cap;
+}
+
 void compact_rx_raw(WsHandle *h)
 {
     if (h->rx_raw_pos == 0) return;
     if (h->rx_raw_pos >= h->rx_raw.size()) {
-        h->rx_raw.clear();
+        h->rx_raw = tt::TryBuf();
         h->rx_raw_pos = 0;
     } else if (h->rx_raw_pos >= 65536) {
-        size_t rem = h->rx_raw.size() - h->rx_raw_pos;
-        memmove(h->rx_raw.data(), h->rx_raw.data() + h->rx_raw_pos, rem);
-        h->rx_raw.resize(rem);
+        h->rx_raw.drop_front(h->rx_raw_pos);
         h->rx_raw_pos = 0;
     }
 }
@@ -652,7 +669,7 @@ HRESULT emit_recv_action(WsHandle *h, bool allow_send_fallback,
         size_t avail = h->rx_raw.size() - h->rx_raw_pos;
         if (!h->rx_in_frame) {
             if (avail < 2) break;
-            const BYTE *p = h->rx_raw.data() + h->rx_raw_pos;
+            const BYTE *p = (const BYTE *)h->rx_raw.data() + h->rx_raw_pos;
             BYTE b0 = p[0], b1 = p[1];
             bool fin = (b0 & 0x80u) != 0;
             BYTE rsv = (BYTE)(b0 & 0x70u);
@@ -759,8 +776,14 @@ HRESULT emit_recv_action(WsHandle *h, bool allow_send_fallback,
                     memcpy(req.caller_buf, ctrl + 2, rlen);
                     rptr = req.caller_buf;
                 } else {
-                    h->rx_out_buf.assign(ctrl + 2, ctrl + 2 + rlen);
-                    rptr = h->rx_out_buf.data();
+                    if (h->rx_out_buf_size < rlen) {
+                        std::unique_ptr<BYTE[]> nb(new (std::nothrow) BYTE[rlen]);
+                        if (!nb) return WS_E_OUTOFMEMORY;
+                        h->rx_out_buf = std::move(nb);
+                        h->rx_out_buf_size = rlen;
+                    }
+                    memcpy(h->rx_out_buf.get(), ctrl + 2, rlen);
+                    rptr = h->rx_out_buf.get();
                 }
             }
             bufs[0].CloseStatus.pbReason = rptr;
@@ -814,8 +837,13 @@ HRESULT emit_recv_action(WsHandle *h, bool allow_send_fallback,
         if (req.caller_buf) {
             dst = req.caller_buf;
         } else {
-            h->rx_out_buf.resize(take);
-            dst = h->rx_out_buf.data();
+            if (h->rx_out_buf_size < take) {
+                std::unique_ptr<BYTE[]> nb(new (std::nothrow) BYTE[take]);
+                if (!nb) return WS_E_OUTOFMEMORY;
+                h->rx_out_buf = std::move(nb);
+                h->rx_out_buf_size = take;
+            }
+            dst = h->rx_out_buf.get();
         }
         memcpy(dst, h->rx_raw.data() + h->rx_raw_pos, take);
         if (h->rx_frame_masked) {
@@ -867,9 +895,14 @@ HRESULT emit_recv_action(WsHandle *h, bool allow_send_fallback,
     if (h->rx_eof) return WS_E_FAIL;
 
     /* Need more wire bytes from network */
-    h->rx_net_buf.resize(h->recv_buf_size);
-    bufs[0].Data.pbBuffer = h->rx_net_buf.data();
-    bufs[0].Data.ulBufferLength = (ULONG)h->rx_net_buf.size();
+    if (h->rx_net_buf_size < h->recv_buf_size) {
+        std::unique_ptr<BYTE[]> nb(new (std::nothrow) BYTE[h->recv_buf_size]);
+        if (!nb) return WS_E_OUTOFMEMORY;
+        h->rx_net_buf = std::move(nb);
+        h->rx_net_buf_size = h->recv_buf_size;
+    }
+    bufs[0].Data.pbBuffer = h->rx_net_buf.get();
+    bufs[0].Data.ulBufferLength = (ULONG)h->recv_buf_size;
     *buf_count = 1;
     *action = WEB_SOCKET_RECEIVE_FROM_NETWORK_ACTION;
     if (app_ctx) *app_ctx = nullptr;
@@ -1614,8 +1647,21 @@ static WINAPI void tt_WebSocketCompleteAction(WEB_SOCKET_HANDLE hWebSocket,
             if (ulBytesTransferred == 0) {
                 h->rx_eof = true;
             } else {
-                size_t n = std::min<size_t>(ulBytesTransferred, h->rx_net_buf.size());
-                if (n) h->rx_raw.insert(h->rx_raw.end(), h->rx_net_buf.data(), h->rx_net_buf.data() + n);
+                size_t n = std::min<size_t>(ulBytesTransferred, h->rx_net_buf_size);
+                if (n) {
+                    const size_t max_rx = ws_max_rx_raw();
+                    if (h->rx_raw_pos > 0 && (h->rx_raw.size() > max_rx || n > max_rx - h->rx_raw.size())) {
+                        h->rx_raw.drop_front(h->rx_raw_pos);
+                        h->rx_raw_pos = 0;
+                    }
+                    size_t avail = h->rx_raw.size() - h->rx_raw_pos;
+                    if (n > max_rx || avail > max_rx - n || !h->rx_raw.append(h->rx_net_buf.get(), n)) {
+                        h->aborted = true;
+                        h->rx_raw = tt::TryBuf();
+                        h->rx_raw_pos = 0;
+                        h->recv_queue.clear();
+                    }
+                }
             }
         } else if (h->recv_act_kind == ACT_RECV_DONE) {
             if (h->recv_act_was_close) h->rx_close_delivered = true;

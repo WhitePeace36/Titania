@@ -20,24 +20,26 @@ static inline std::string tt_proxy_pick(const std::string &list, bool secure)
     return pick;
 }
 
-/* host (without port and brackets) is in the bypass list; <local>: a name without a dot. star_end: "10.*", too (WinINet; for WinHTTP not recorded) */
-static inline bool tt_proxy_bypassed(const std::string &host, const std::string &bypass_list, bool star_end = false)
+/* host (without port and brackets) is in the bypass list; <local>: a name without a dot.
+ * star_end: "10.*", too (WinINet; for WinHTTP not recorded).
+ * bare_suffix: "example.com" also matches "sub.example.com" (no_proxy semantics). */
+static inline bool tt_proxy_bypassed(const std::string &host, const std::string &bypass_list, bool star_end = false, bool bare_suffix = false)
 {
     if (bypass_list.empty() || host.empty()) return false;
     auto lower = [](std::string s) { for (char &c : s) if (c >= 'A' && c <= 'Z') c += 32; return s; };
     std::string lh = lower(host);
     for (size_t a = 0, e; a <= bypass_list.size(); a = e + 1) {
-        e = bypass_list.find_first_of(";,", a);
+        e = bypass_list.find_first_of(";, \t", a);
         if (e == std::string::npos) e = bypass_list.size();
         std::string tok = bypass_list.substr(a, e - a);
-        while (!tok.empty() && tok.front() == ' ') tok.erase(tok.begin());
-        while (!tok.empty() && tok.back() == ' ') tok.pop_back();
         if (tok.empty()) continue;
         tok = lower(tok);
         if (tok == "<local>" && lh.find('.') == std::string::npos) return true;
         if (tok == "*" || tok == lh) return true;
         std::string end = tok[0] == '*' ? tok.substr(1) : tok[0] == '.' ? tok : "";
         if (!end.empty() && lh.size() >= end.size() && lh.compare(lh.size() - end.size(), end.size(), end) == 0) return true;
+        if (bare_suffix && tok[0] != '.' && tok[0] != '*' && lh.size() > tok.size() &&
+            lh[lh.size() - tok.size() - 1] == '.' && lh.compare(lh.size() - tok.size(), tok.size(), tok) == 0) return true;
         if (star_end && tok.back() == '*' && lh.compare(0, tok.size() - 1, tok, 0, tok.size() - 1) == 0) return true;
     }
     return false;

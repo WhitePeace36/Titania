@@ -14,6 +14,9 @@
 #include "http.h"
 #include "util/guest_probe.h"
 #include "util/take_msg.h"
+#include "util/try_alloc.h"
+#include <limits.h>
+#include <memory>
 #include <string>
 #include <vector>
 #include <deque>
@@ -139,7 +142,29 @@ static std::string url_origin(const std::string &u)
 
 bool same(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
 std::string utf8(const WCHAR *w) { if (!w) return ""; char *u = tt_w2u(w, -1); std::string s(u); free(u); return s; }
-BSTR bstr(const std::string &s) { WCHAR *w = tt_a2w(s.c_str(), (int)s.size(), 65001); BSTR b = tt_SysAllocStringLen(w, (UINT)tt_wcslen(w)); free(w); return b; }
+BSTR bstr_n(const char *s, size_t n)
+{
+    if (n > (size_t)INT_MAX) return NULL;
+    WCHAR *w = tt_a2w(s ? s : "", (int)n, 65001);
+    if (!w) return NULL;
+    BSTR b = tt_SysAllocStringLen(w, (UINT)tt_wcslen(w));
+    free(w);
+    return b;
+}
+BSTR bstr(const std::string &s) { return bstr_n(s.c_str(), s.size()); }
+size_t xhr_max_body()
+{
+    static const size_t cap = []() -> size_t {
+        if (getenv("TITANIA_TEST_HOOKS")) {
+            if (const char *s = getenv("TITANIA_TEST_XHR_MAX_BODY")) {
+                unsigned long long v = strtoull(s, nullptr, 10);
+                if (v > 0 && v < (256ull << 20)) return (size_t)v;
+            }
+        }
+        return 256u << 20;
+    }();
+    return cap;
+}
 HRESULT from_win32(DWORD e) { return (HRESULT)(0x80070000 | (e & 0xffff)); }
 
 /* the hidden message window of a thread that sent an asynchronous request: readyState changes are
@@ -221,7 +246,8 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     std::string method, url, user, pass;
     std::vector<std::pair<std::string, std::string>> headers;
     IDispatch *sink = NULL;
-    long status = 0; std::string status_text, raw_headers, body;
+    long status = 0; std::string status_text, raw_headers;
+    tt::TryBuf body;
     std::vector<std::pair<std::string, std::string>> resp;
     long timeout_connect = 60000, timeout_recv = 30000;
     LONG cert_flags = 0;               /* SXH_OPTION_IGNORE_SERVER_SSL_CERT_ERROR_FLAGS */
@@ -609,7 +635,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             async_mode = as;
             for (char &ch : mm) ch = (char)toupper((unsigned char)ch);   /* "get" is sent as GET */
             method = mm; url = uu; user = un; pass = pw;
-            headers.clear(); resp.clear(); body.clear(); raw_headers.clear(); status = 0; status_text.clear();
+            headers.clear(); resp.clear(); body = tt::TryBuf(); raw_headers.clear(); status = 0; status_text.clear();
         }
         set_state(LOADING);
         return S_OK;
@@ -780,15 +806,19 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         resp.swap(h.resp);
         raw_headers.swap(h.raw_headers);
     }
-    /* the body to the end; S_OK or the transfer's error */
-    HRESULT read_body(tt_http_req *r, std::string &data)
+    /* the body to the end into a fallible TryBuf; S_OK, E_OUTOFMEMORY, or the transfer's error */
+    HRESULT read_body(tt_http_req *r, tt::TryBuf &data)
     {
-        std::vector<char> buf(65536);
+        std::unique_ptr<char[]> buf(new (std::nothrow) char[65536]);
+        if (!buf) return E_OUTOFMEMORY;
+        const size_t cap = xhr_max_body();
         for (;;) {
-            long n = tt_http_read(r, buf.data(), buf.size(), true);
+            long n = tt_http_read(r, buf.get(), 65536, true);
             if (n < 0) return send_error(tt_http_get_err(r));
             if (!n) return S_OK;
-            data.append(buf.data(), (size_t)n);
+            size_t got = (size_t)n;
+            if (got > cap || data.size() > cap - got || !data.append(buf.get(), got))
+                return E_OUTOFMEMORY;
         }
     }
     HRESULT WINAPI send(VARIANT b) override
@@ -857,18 +887,18 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             if (go) set_state(LOADED);
             { tt::ScopedLock l(mu); go = live(); }
             if (go) set_state(INTERACTIVE);
-            std::string data;
+            tt::TryBuf rdata;
             { tt::ScopedLock l(mu); go = live(); }
-            if (go) hr = read_body(r, data);
+            if (go) hr = read_body(r, rdata);
             tt::ScopedLock l(mu);
-            if (live()) body.swap(data);
+            if (live() && hr >= 0) body.swap(rdata);
         }
         bool mine;
         {
             tt::ScopedLock l(mu);
             mine = live();
             if (mine) { cur = NULL; xfer_done = true; completed = hr >= 0; pthread_cond_broadcast(&done_cv); }
-            if (mine && hr < 0) state = UNINITIALIZED;
+            if (mine && hr < 0) { state = UNINITIALIZED; body = tt::TryBuf(); }
         }
         tt_http_stop(r);
         delete r;
@@ -905,18 +935,21 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 if (!tt_post_native(wnd, WM_XHR_STATE, 0, (LPARAM)x))
                     __atomic_sub_fetch(&x->refs, 1, __ATOMIC_ACQ_REL);
             }
-            std::string data;
-            if (live && x->read_body(r, data) < 0) hr = transfer_error(tt_http_get_err(r));
+            tt::TryBuf rdata;
+            if (live) {
+                HRESULT rhr = x->read_body(r, rdata);
+                if (rhr < 0) hr = rhr;
+            }
             if (live) {
                 tt::ScopedLock l(x->mu);
-                if (j->gen == x->gen && hr >= 0) x->body.swap(data);
+                if (j->gen == x->gen && hr >= 0) x->body.swap(rdata);
             }
         }
         {
             tt::ScopedLock l(x->mu);
             if (j->gen == x->gen) {
                 /* a failed transfer completes too: status is the WinINet/WinHTTP error number (12029, 12007, ...) */
-                if (hr < 0) { x->status = hr & 0xffff; x->status_text.clear(); x->resp.clear(); x->raw_headers.clear(); x->body.clear(); }
+                if (hr < 0) { x->status = hr & 0xffff; x->status_text.clear(); x->resp.clear(); x->raw_headers.clear(); x->body = tt::TryBuf(); }
                 x->pending.push_back(COMPLETE);
                 x->cur = NULL; x->xfer_done = true; x->completed = true;
                 pthread_cond_broadcast(&x->done_cv);
@@ -975,7 +1008,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         tt::ScopedLock l(mu);
         cancel_locked();   /* an asynchronous transfer stops; its pending changes are dropped */
         state = UNINITIALIZED;
-        body.clear(); resp.clear(); raw_headers.clear(); status = 0; status_text.clear();
+        body = tt::TryBuf(); resp.clear(); raw_headers.clear(); status = 0; status_text.clear();
         return S_OK;
     }
     HRESULT WINAPI get_status(LONG *s) override
@@ -1020,60 +1053,78 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     HRESULT WINAPI get_responseText(BSTR *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        std::string b, cs;
+        tt::TryBuf b;
+        std::string cs;
         {
             tt::ScopedLock l(mu);
             if (state != COMPLETE) return version >= 6 ? (HRESULT)0xc00c023f : E_FAIL;
-            b = body;
+            if (!b.append(body.data(), body.size())) return E_OUTOFMEMORY;
             cs = charset();
         }
+        const char *bd = b.data() ? b.data() : "";
+        size_t bn = b.size();
         /* a byte order mark wins, then the Content-Type charset; UTF-8 otherwise */
-        if (b.size() >= 2 && (unsigned char)b[0] == 0xFF && (unsigned char)b[1] == 0xFE) { *out = tt_SysAllocStringLen((const WCHAR *)(b.data() + 2), (UINT)((b.size() - 2) / 2)); return S_OK; }
-        if (b.size() >= 3 && !b.compare(0, 3, "\xEF\xBB\xBF")) { *out = bstr(b.substr(3)); return S_OK; }
-        if (!strcasecmp(cs.c_str(), "utf-16") || !strcasecmp(cs.c_str(), "utf-16le")) { *out = tt_SysAllocStringLen((const WCHAR *)b.data(), (UINT)(b.size() / 2)); return S_OK; }
+        if (bn >= 2 && (unsigned char)bd[0] == 0xFF && (unsigned char)bd[1] == 0xFE) {
+            *out = tt_SysAllocStringLen((const WCHAR *)(bd + 2), (UINT)((bn - 2) / 2));
+            return *out ? S_OK : E_OUTOFMEMORY;
+        }
+        if (bn >= 3 && !memcmp(bd, "\xEF\xBB\xBF", 3)) {
+            *out = bstr_n(bd + 3, bn - 3);
+            return *out ? S_OK : E_OUTOFMEMORY;
+        }
+        if (!strcasecmp(cs.c_str(), "utf-16") || !strcasecmp(cs.c_str(), "utf-16le")) {
+            *out = tt_SysAllocStringLen((const WCHAR *)bd, (UINT)(bn / 2));
+            return *out ? S_OK : E_OUTOFMEMORY;
+        }
         if (!cs.empty() && strcasecmp(cs.c_str(), "utf-8") && strcasecmp(cs.c_str(), "us-ascii")) {
             iconv_t ic = iconv_open("UTF-8", cs.c_str());
             if (ic != (iconv_t)-1) {   /* an unknown charset falls back to UTF-8 */
-                if (b.size() > (SIZE_MAX - 16) / 4) { iconv_close(ic); return E_OUTOFMEMORY; }
-                std::string u(b.size() * 4 + 16, '\0');
-                char *in = (char *)b.data(), *o = u.data(); size_t il = b.size(), ol = u.size();
+                if (bn > (SIZE_MAX - 16) / 4) { iconv_close(ic); return E_OUTOFMEMORY; }
+                size_t ucap = bn * 4 + 16;
+                std::unique_ptr<char[]> u(new (std::nothrow) char[ucap]);
+                if (!u) { iconv_close(ic); return E_OUTOFMEMORY; }
+                char *in = (char *)bd, *o = u.get(); size_t il = bn, ol = ucap;
                 while (il && iconv(ic, &in, &il, &o, &ol) == (size_t)-1) {
                     if (errno != EILSEQ && errno != EINVAL) break;
                     in++; il--; if (ol >= 3) { memcpy(o, "\xEF\xBF\xBD", 3); o += 3; ol -= 3; }   /* U+FFFD */
                 }
                 iconv_close(ic);
-                u.resize(u.size() - ol);
-                *out = bstr(u);
-                return S_OK;
+                *out = bstr_n(u.get(), ucap - ol);
+                return *out ? S_OK : E_OUTOFMEMORY;
             }
         }
-        *out = bstr(b);
-        return S_OK;
+        *out = bstr_n(bd, bn);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_responseXML(IDispatch **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
         *out = NULL;
-        std::string b;
-        { tt::ScopedLock l(mu); if (state != COMPLETE) return E_FAIL; b = body; }
-        HRESULT hr = tt_msxml_doc_from_bytes(b, version, out);
+        tt::TryBuf b;
+        {
+            tt::ScopedLock l(mu);
+            if (state != COMPLETE) return E_FAIL;
+            if (!b.append(body.data(), body.size())) return E_OUTOFMEMORY;
+        }
+        std::string s(b.data() ? b.data() : "", b.size());
+        HRESULT hr = tt_msxml_doc_from_bytes(s, version, out);
         return hr < 0 ? hr : S_OK;   /* a body that is no XML gives an empty document */
     }
     HRESULT WINAPI get_responseBody(VARIANT *v) override
     {
         if (!v || !tt_mem_writable(v, sizeof *v)) return E_INVALIDARG;
         tt_VariantInit(v);
-        std::string b;
+        tt::TryBuf b;
         {
             tt::ScopedLock l(mu);
             if (state != COMPLETE) return version >= 6 ? (HRESULT)0xc00c023f : (HRESULT)0x8000000A;   /* E_PENDING */
-            b = body;
+            if (!b.append(body.data(), body.size())) return E_OUTOFMEMORY;
         }
         typedef SAFEARRAY *(WINAPI *vec_fn)(VARTYPE, LONG, ULONG);
         static void *vec_slot_; vec_fn const vec = (vec_fn)tt_cached_builtin(&vec_slot_, "oleaut32", "SafeArrayCreateVector");
         SAFEARRAY *sa = vec ? vec(VT_UI1, 0, (ULONG)b.size()) : NULL;
         if (!sa) return E_OUTOFMEMORY;
-        if (!b.empty()) memcpy(sa->pvData, b.data(), b.size());
+        if (b.size()) memcpy(sa->pvData, b.data(), b.size());
         v->vt = VT_ARRAY | VT_UI1; v->parray = sa;
         return S_OK;
     }
@@ -1081,11 +1132,11 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     {
         if (!v || !tt_mem_writable(v, sizeof *v)) return E_INVALIDARG;
         tt_VariantInit(v);
-        std::string b;
+        tt::TryBuf b;
         {
             tt::ScopedLock l(mu);
             if (state != COMPLETE) return version >= 6 ? (HRESULT)0xc00c023f : (HRESULT)0x8000000A;   /* E_PENDING */
-            b = body;
+            if (!b.append(body.data(), body.size())) return E_OUTOFMEMORY;
         }
         typedef HRESULT (WINAPI *create_fn)(void *, BOOL, IUnknown **);
         static void *create_slot_; create_fn const create = (create_fn)tt_cached_builtin(&create_slot_, "ole32", "CreateStreamOnHGlobal");
@@ -1095,7 +1146,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         ISequentialStream_ *st = NULL;
         u->QueryInterface(IID_ISequentialStream_, (void **)&st);
         ULONG w = 0;
-        if (st && !b.empty()) st->Write(b.data(), (ULONG)b.size(), &w);
+        if (st && b.size()) st->Write(b.data(), (ULONG)b.size(), &w);
         if (st) st->Release();
         /* positioned at the start */
         typedef HRESULT (WINAPI *seek_fn)(IUnknown *, int64_t, DWORD, void *);

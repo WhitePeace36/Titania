@@ -973,33 +973,82 @@ int tcp_connect_host(const std::string &host, WORD port, long connect_ms, long r
     }
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-    struct timeval tv_rcv = { rcv_ms / 1000, (rcv_ms % 1000) * 1000 };
-    struct timeval tv_snd = { ms / 1000, (ms % 1000) * 1000 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv_rcv, sizeof tv_rcv);
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv_snd, sizeof tv_snd);
+    (void)rcv_ms;
     return fd;
 }
 
-bool tcp_send_all(int fd, const void *data, size_t len)
+uint64_t tcp_mono_ns()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+int tcp_timeout_ms(long v, long fallback = 15000)
+{
+    if (v > 0 && v < 300000) return (int)v;
+    return (fallback > 0 && fallback < 300000) ? (int)fallback : 15000;
+}
+
+int inet_send_timeout_ms(const inet *h)
+{
+    if (!h) return 15000;
+    long v = h->send_ms > 0 ? h->send_ms : h->connect_ms;
+    return tcp_timeout_ms(v, 15000);
+}
+
+int inet_recv_timeout_ms(const inet *h)
+{
+    if (!h) return 15000;
+    long v = h->recv_ms > 0 ? h->recv_ms : h->connect_ms;
+    return tcp_timeout_ms(v, 15000);
+}
+
+bool tcp_send_all(int fd, const void *data, size_t len, int timeout_ms = 15000)
 {
     const char *p = (const char *)data;
     size_t sent = 0;
+    uint64_t dl = 0;
     while (sent < len) {
-        ssize_t w = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return false;
+        ssize_t w = send(fd, p + sent, len - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w > 0) {
+            sent += (size_t)w;
+            dl = 0;
+            continue;
         }
         if (w == 0) return false;
-        sent += (size_t)w;
+        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) return false;
+        uint64_t now = tcp_mono_ns();
+        if (!dl) dl = now + (uint64_t)(timeout_ms > 0 ? timeout_ms : 15000) * 1000000ull;
+        if (now >= dl) { errno = ETIMEDOUT; return false; }
+        uint64_t left = (dl - now + 999999ull) / 1000000ull;
+        int rem = left > (uint64_t)INT_MAX ? INT_MAX : (int)left;
+        if (tt_poll_fd_eintr(fd, POLLOUT, rem) <= 0) { errno = ETIMEDOUT; return false; }
     }
     return true;
+}
+
+ssize_t tcp_recv_some(int fd, void *buf, size_t len, int flags, int timeout_ms)
+{
+    uint64_t dl = 0;
+    for (;;) {
+        ssize_t r = recv(fd, buf, len, flags | MSG_DONTWAIT);
+        if (r >= 0) return r;
+        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) return -1;
+        uint64_t now = tcp_mono_ns();
+        if (!dl) dl = now + (uint64_t)(timeout_ms > 0 ? timeout_ms : 15000) * 1000000ull;
+        if (now >= dl) { errno = ETIMEDOUT; return -1; }
+        uint64_t left = (dl - now + 999999ull) / 1000000ull;
+        int rem = left > (uint64_t)INT_MAX ? INT_MAX : (int)left;
+        if (tt_poll_fd_eintr(fd, POLLIN, rem) <= 0) { errno = ETIMEDOUT; return -1; }
+    }
 }
 
 bool ftp_read_line(inet *ch, std::string &line)
 {
     line.clear();
     if (ch->ftp_ctrl < 0) return false;
+    int rcv_ms = inet_recv_timeout_ms(ch);
     for (;;) {
         size_t nl = ch->ftp_buf.find('\n');
         if (nl != std::string::npos) {
@@ -1009,8 +1058,7 @@ bool ftp_read_line(inet *ch, std::string &line)
         }
         if (ch->ftp_buf.size() > 65536) return false;
         char tmp[1024];
-        ssize_t r;
-        do { r = recv(ch->ftp_ctrl, tmp, sizeof tmp, 0); } while (r < 0 && errno == EINTR);
+        ssize_t r = tcp_recv_some(ch->ftp_ctrl, tmp, sizeof tmp, 0, rcv_ms);
         if (r <= 0) return false;
         ch->ftp_buf.append(tmp, (size_t)r);
     }
@@ -1051,7 +1099,7 @@ int ftp_send_cmd(inet *ch, const std::string &cmd, std::string &reply)
     wire.append(cmd);
     wire.append("\r\n", 2);
     tt_wipe_on_exit scrub_wire{ wire };
-    if (!tcp_send_all(ch->ftp_ctrl, wire.data(), wire.size())) {
+    if (!tcp_send_all(ch->ftp_ctrl, wire.data(), wire.size(), inet_send_timeout_ms(ch))) {
         tt_set_last_error(ERROR_FTP_DROPPED);
         return -1;
     }
@@ -1647,9 +1695,10 @@ static WINAPI BOOL tt_InternetWriteFile(HANDLE r, const void *buf, DWORD n, DWOR
             return FALSE;
         }
         int dfd = h->data_fd;
+        int sm = inet_send_timeout_ms(h.get());
         h->io.enter();
         pthread_mutex_unlock(&h->mu);
-        bool ok = !n || tcp_send_all(dfd, buf, n);
+        bool ok = !n || tcp_send_all(dfd, buf, n, sm);
         pthread_mutex_lock(&h->mu);
         h->io_leave();
         pthread_mutex_unlock(&h->mu);
@@ -1723,10 +1772,10 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
             return TRUE;
         }
         int dfd = h->data_fd;
+        int rm = inet_recv_timeout_ms(h.get());
         h->io.enter();
         pthread_mutex_unlock(&h->mu);
-        ssize_t k;
-        do { k = recv(dfd, buf, n, 0); } while (k < 0 && errno == EINTR);
+        ssize_t k = tcp_recv_some(dfd, buf, n, 0, rm);
         bool closing = false;
         pthread_mutex_lock(&h->mu);
         closing = h->io_closing || h->data_closing;
@@ -1923,11 +1972,11 @@ static WINAPI BOOL tt_InternetQueryDataAvailable(HANDLE r, DWORD *avail, DWORD f
             return TRUE;
         }
         int dfd = h->data_fd;
+        int rm = inet_recv_timeout_ms(h.get());
         h->io.enter();
         pthread_mutex_unlock(&h->mu);
         char peek[1024];
-        ssize_t k;
-        do { k = recv(dfd, peek, sizeof peek, MSG_PEEK); } while (k < 0 && errno == EINTR);
+        ssize_t k = tcp_recv_some(dfd, peek, sizeof peek, MSG_PEEK, rm);
         bool closing = false;
         pthread_mutex_lock(&h->mu);
         closing = h->io_closing || h->data_closing;
@@ -4248,23 +4297,7 @@ static WINAPI BOOL tt_IsHostInProxyBypassList(int scheme, const char *host, DWOR
     if (h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]") return TRUE;
     std::string np_s = win_or_host_env("no_proxy");
     if (np_s.empty()) np_s = win_or_host_env("NO_PROXY");
-    if (np_s.empty()) return FALSE;
-    const char *p = np_s.c_str();
-    while (*p) {
-        while (*p == ',' || *p == ';' || *p == ' ') p++;
-        const char *e = p;
-        while (*e && *e != ',' && *e != ';' && *e != ' ') e++;
-        if (e > p) {
-            std::string entry(p, (size_t)(e - p));
-            for (char &c : entry) c = (char)tt_ascii_tolower((unsigned char)c);
-            if (entry == "*" || entry == h) return TRUE;
-            if (entry[0] == '.' && h.size() >= entry.size() && h.compare(h.size() - entry.size(), entry.size(), entry) == 0) return TRUE;
-            if (entry[0] != '.' && h.size() > entry.size() && h[h.size() - entry.size() - 1] == '.' &&
-                h.compare(h.size() - entry.size(), entry.size(), entry) == 0) return TRUE;
-        }
-        p = e;
-    }
-    return FALSE;
+    return tt_proxy_bypassed(h, np_s, true, true) ? TRUE : FALSE;
 }
 
 static WINAPI DWORD tt_PrivacySetZonePreferenceW(DWORD zone, DWORD type, DWORD tmpl, const WCHAR *pref)
@@ -4658,9 +4691,9 @@ template <class C> HANDLE ftp_find_first_impl(HANDLE c, const std::string &searc
     std::string listing;
     if (!closing) {
         char tmp[4096];
+        int rm = inet_recv_timeout_ms(ch.get());
         for (;;) {
-            ssize_t r;
-            do { r = recv(dfd, tmp, sizeof tmp, 0); } while (r < 0 && errno == EINTR);
+            ssize_t r = tcp_recv_some(dfd, tmp, sizeof tmp, 0, rm);
             if (r <= 0) break;
             if (listing.size() + (size_t)r > 8 * 1024 * 1024) break;
             listing.append(tmp, (size_t)r);
@@ -5221,12 +5254,12 @@ template <class C> HANDLE gopher_find_first_impl(HANDLE c, const std::string &lo
     std::string req = sel;
     if (!search.empty()) { req.push_back('\t'); req += search; }
     req += "\r\n";
-    if (!tcp_send_all(fd, req.data(), req.size())) { close(fd); tt_set_last_error(ERROR_GOPHER_PROTOCOL_ERROR); return nullptr; }
+    if (!tcp_send_all(fd, req.data(), req.size(), inet_send_timeout_ms(ch.get()))) { close(fd); tt_set_last_error(ERROR_GOPHER_PROTOCOL_ERROR); return nullptr; }
     std::string resp;
     char tmp[4096];
+    int rm = inet_recv_timeout_ms(ch.get());
     for (;;) {
-        ssize_t r;
-        do { r = recv(fd, tmp, sizeof tmp, 0); } while (r < 0 && errno == EINTR);
+        ssize_t r = tcp_recv_some(fd, tmp, sizeof tmp, 0, rm);
         if (r <= 0) break;
         if (resp.size() + (size_t)r > 8 * 1024 * 1024) break;
         resp.append(tmp, (size_t)r);
@@ -5278,7 +5311,7 @@ HANDLE gopher_open_file_impl(HANDLE c, const std::string &locator, const std::st
     std::string req = sel;
     if (!view.empty()) { req += "\t+"; req += view; }
     req += "\r\n";
-    if (!tcp_send_all(fd, req.data(), req.size())) { close(fd); tt_set_last_error(ERROR_GOPHER_PROTOCOL_ERROR); return nullptr; }
+    if (!tcp_send_all(fd, req.data(), req.size(), inet_send_timeout_ms(ch.get()))) { close(fd); tt_set_last_error(ERROR_GOPHER_PROTOCOL_ERROR); return nullptr; }
     href fh = create(K_GOPHER_FILE, ch.get(), ctx);
     fh->data_fd = fd;
     fh->data_write = false;
@@ -5820,7 +5853,12 @@ bool read_str(const std::vector<BYTE> &b, size_t &off, std::string &s)
 pthread_mutex_t g_cache_io_mu = PTHREAD_MUTEX_INITIALIZER;
 std::vector<BYTE> g_cache_pending;       /* to append, in order (g_cache_mu) */
 std::unordered_map<std::string, uint64_t> *g_cache_saved = nullptr;   /* URL -> hash of the record read or queued last (g_cache_mu) */
-uint64_t g_cache_compact_at = 0;         /* the file size that asks for a rewrite (g_cache_io_mu; set by the load before) */
+uint64_t g_cache_compact_at = 0;         /* the file size that asks for a rewrite (atomic) */
+bool g_cache_idx_valid = false;          /* last synced index.dat stat (g_cache_mu) */
+dev_t g_cache_idx_dev = 0;
+ino_t g_cache_idx_ino = 0;
+off_t g_cache_idx_size = 0;
+struct timespec g_cache_idx_mtim = {};
 constexpr size_t MAX_CACHE_ENTRIES = 8192;
 constexpr uint64_t CACHE_COMPACT_MIN = 64 * 1024;
 
@@ -5920,6 +5958,21 @@ bool cache_header_ok(const BYTE *h)
     memcpy(&ver, h + 4, 4);
     return !memcmp(h, "TTIC", 4) && ver == 1u;
 }
+/* Replay TTID/TTIX delta records from raw[off..] into m. */
+void apply_cache_deltas(const std::vector<BYTE> &raw, size_t off, std::unordered_map<std::string, CacheEntry> &m)
+{
+    auto magic_at = [&raw](size_t at, const char *magic) { return at + 4 <= raw.size() && !memcmp(raw.data() + at, magic, 4); };
+    while (off + 4 <= raw.size()) {
+        bool gone = magic_at(off, "TTIX");
+        size_t end = off + 4;
+        CacheEntry e;
+        if ((!gone && !magic_at(off, "TTID")) || !(gone ? read_str(raw, end, e.url) : read_cache_entry_rec(raw, end, e)) ||
+            (end != raw.size() && !magic_at(end, "TTID") && !magic_at(end, "TTIX"))) { off++; continue; }
+        off = end;
+        if (gone) m.erase(e.url);
+        else if (!e.url.empty()) m[e.url] = std::move(e);
+    }
+}
 /* what the index says: URL -> entry. A record cut short (its writer was killed) is skipped, not the ones behind it */
 std::unordered_map<std::string, CacheEntry> parse_cache_index(const std::vector<BYTE> &raw)
 {
@@ -5933,17 +5986,7 @@ std::unordered_map<std::string, CacheEntry> parse_cache_index(const std::vector<
         if (!read_cache_entry_rec(raw, off, e)) break;
         if (!e.url.empty()) m[e.url] = std::move(e);
     }
-    auto magic_at = [&raw](size_t at, const char *magic) { return at + 4 <= raw.size() && !memcmp(raw.data() + at, magic, 4); };
-    while (off + 4 <= raw.size()) {
-        bool gone = magic_at(off, "TTIX");
-        size_t end = off + 4;
-        CacheEntry e;
-        if ((!gone && !magic_at(off, "TTID")) || !(gone ? read_str(raw, end, e.url) : read_cache_entry_rec(raw, end, e)) ||
-            (end != raw.size() && !magic_at(end, "TTID") && !magic_at(end, "TTIX"))) { off++; continue; }
-        off = end;
-        if (gone) m.erase(e.url);
-        else if (!e.url.empty()) m[e.url] = std::move(e);
-    }
+    apply_cache_deltas(raw, off, m);
     return m;
 }
 /* the entry's file on this system; false: it is gone, and the entry with it */
@@ -5960,7 +6003,8 @@ bool resolve_cache_file(CacheEntry &e, const std::string &dir)
 }
 bool read_cache_index(const std::string &idx, std::vector<BYTE> &raw)
 {
-    int fd = open(idx.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int fd;
+    do { fd = open(idx.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     bool ok = read_all_fd(fd, raw);
     close(fd);
@@ -5979,15 +6023,19 @@ void compact_cache_index(const std::string &idx, const std::string &dir)
     append_u32(out, n);
     out.insert(out.end(), recs.begin(), recs.end());
     bool ok = tt_write_file_atomic(idx.c_str(), out.data(), out.size(), 0644, true);
-    g_cache_compact_at = CACHE_COMPACT_MIN + 2 * (uint64_t)(ok ? out.size() : raw.size());
+    uint64_t next_at = CACHE_COMPACT_MIN + 2 * (uint64_t)(ok ? out.size() : raw.size());
+    __atomic_store_n(&g_cache_compact_at, next_at, __ATOMIC_RELEASE);
 }
 bool append_cache_index(const std::string &dir, const std::vector<BYTE> &buf)
 {
     ensure_dir_p(dir);
     std::string idx = dir + "/index.dat";
-    tt::ScopedFlockFd lk(open((idx + ".lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644));
-    if (lk.fd() >= 0) (void)lk.lock(LOCK_EX);
-    int fd = open(idx.c_str(), O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
+    int lfd;
+    do { lfd = open((idx + ".lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644); } while (lfd < 0 && errno == EINTR);
+    tt::ScopedFlockFd lk(lfd);
+    if (lk.fd() < 0 || lk.lock(LOCK_EX) != 0) return false;
+    int fd;
+    do { fd = open(idx.c_str(), O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     struct stat st;
     BYTE h[12];
@@ -6000,7 +6048,8 @@ bool append_cache_index(const std::string &dir, const std::vector<BYTE> &buf)
     /* a full disk: no half record */
     if (ok && !tt_write_all_fd(fd, buf.data(), buf.size())) { ok = false; if (ftruncate(fd, st.st_size) != 0) {} }
     if (close(fd) != 0) ok = false;
-    if (ok && (uint64_t)st.st_size + buf.size() > g_cache_compact_at) compact_cache_index(idx, dir);
+    if (ok && (uint64_t)st.st_size + buf.size() > __atomic_load_n(&g_cache_compact_at, __ATOMIC_ACQUIRE))
+        compact_cache_index(idx, dir);
     return ok;
 }
 
@@ -6010,10 +6059,166 @@ void flush_index_unlocked(const CacheIndexSnap &s)
     tt::ScopedLock io(g_cache_io_mu);
     std::vector<BYTE> buf;
     std::string dir;
-    { tt::ScopedLock g(g_cache_mu); buf.swap(g_cache_pending); dir = g_cache_dir_unix; }
-    if (buf.empty() || append_cache_index(dir, buf)) return;   /* (empty: another thread's flush took them) */
-    tt::ScopedLock g(g_cache_mu);   /* with the next change, then */
-    if (buf.size() < (4u << 20)) g_cache_pending.insert(g_cache_pending.begin(), buf.begin(), buf.end());
+    size_t n = 0;
+    {
+        tt::ScopedLock g(g_cache_mu);
+        n = g_cache_pending.size();
+        if (!n) return;
+        buf = g_cache_pending;
+        dir = g_cache_dir_unix;
+    }
+    bool ok = append_cache_index(dir, buf);
+    tt::ScopedLock g(g_cache_mu);
+    if (ok) {
+        if (n <= g_cache_pending.size())
+            g_cache_pending.erase(g_cache_pending.begin(), g_cache_pending.begin() + (ptrdiff_t)n);
+        else
+            g_cache_pending.clear();
+    } else if (g_cache_pending.size() >= (4u << 20)) {
+        g_cache_pending.clear();
+    }
+}
+
+void apply_disk_entry_locked(CacheEntry &&e)
+{
+    if (!resolve_cache_file(e, g_cache_dir_unix)) {
+        auto it = g_cache_entries->find(e.url);
+        if (it != g_cache_entries->end()) {
+            if (it->second.lock_count > 0) g_cache_retired->push_back(std::move(it->second));
+            g_cache_entries->erase(it);
+        }
+        g_cache_saved->erase(e.url);
+        return;
+    }
+    uint64_t h = cache_entry_hash(e);
+    auto it = g_cache_entries->find(e.url);
+    if (it != g_cache_entries->end()) {
+        if (cache_entry_hash(it->second) == h) {
+            (*g_cache_saved)[e.url] = h;
+            return;
+        }
+        if (it->second.lock_count > 0) {
+            if (same_unix_file(it->second.local_file_unix, e.local_file_unix)) {
+                e.lock_count = it->second.lock_count;
+                e.id = it->second.id;
+                if (e.url_w.empty()) e.url_w = it->second.url_w;
+            } else {
+                g_cache_retired->push_back(std::move(it->second));
+                e.id = g_cache_entry_seq++;
+            }
+        } else {
+            e.id = g_cache_entry_seq++;
+            if (e.url_w.empty()) e.url_w = it->second.url_w;
+        }
+    } else {
+        e.id = g_cache_entry_seq++;
+    }
+    (*g_cache_saved)[e.url] = h;
+    (*g_cache_entries)[e.url] = std::move(e);
+}
+
+void erase_disk_entry_locked(const std::string &url)
+{
+    auto it = g_cache_entries->find(url);
+    if (it != g_cache_entries->end()) {
+        if (it->second.lock_count > 0) g_cache_retired->push_back(std::move(it->second));
+        g_cache_entries->erase(it);
+    }
+    g_cache_saved->erase(url);
+}
+
+void apply_delta_stream_locked(const std::vector<BYTE> &raw, size_t off)
+{
+    auto magic_at = [&raw](size_t at, const char *magic) { return at + 4 <= raw.size() && !memcmp(raw.data() + at, magic, 4); };
+    while (off + 4 <= raw.size()) {
+        bool gone = magic_at(off, "TTIX");
+        size_t end = off + 4;
+        CacheEntry e;
+        if ((!gone && !magic_at(off, "TTID")) || !(gone ? read_str(raw, end, e.url) : read_cache_entry_rec(raw, end, e)) ||
+            (end != raw.size() && !magic_at(end, "TTID") && !magic_at(end, "TTIX"))) { off++; continue; }
+        off = end;
+        if (gone) erase_disk_entry_locked(e.url);
+        else if (!e.url.empty()) apply_disk_entry_locked(std::move(e));
+    }
+}
+
+void sync_cache_index_locked(bool initial)
+{
+    if (g_cache_dir_unix.empty()) return;
+    std::string idx = g_cache_dir_unix + "/index.dat";
+    struct stat st;
+    if (stat(idx.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (initial) __atomic_store_n(&g_cache_compact_at, CACHE_COMPACT_MIN, __ATOMIC_RELEASE);
+        return;
+    }
+    if (!initial && g_cache_idx_valid &&
+        st.st_dev == g_cache_idx_dev && st.st_ino == g_cache_idx_ino &&
+        st.st_size == g_cache_idx_size &&
+        st.st_mtim.tv_sec == g_cache_idx_mtim.tv_sec && st.st_mtim.tv_nsec == g_cache_idx_mtim.tv_nsec) {
+        return;
+    }
+    int lfd;
+    do { lfd = open((idx + ".lock").c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC); } while (lfd < 0 && errno == EINTR);
+    tt::ScopedFlockFd lk(lfd);
+    if (lk.fd() >= 0 && lk.lock(LOCK_SH) != 0) return;
+    int fd;
+    do { fd = open(idx.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 64 * 1024 * 1024) {
+        close(fd);
+        return;
+    }
+    bool same_file = !initial && g_cache_idx_valid && g_cache_idx_size >= 12 &&
+                     st.st_dev == g_cache_idx_dev && st.st_ino == g_cache_idx_ino &&
+                     st.st_size >= g_cache_idx_size;
+    if (same_file) {
+        size_t delta = (size_t)(st.st_size - g_cache_idx_size);
+        if (delta > 0) {
+            std::vector<BYTE> tail(delta);
+            size_t got = 0;
+            while (got < delta) {
+                ssize_t r = pread(fd, tail.data() + got, delta - got, g_cache_idx_size + (off_t)got);
+                if (r < 0) { if (errno == EINTR) continue; close(fd); return; }
+                if (r == 0) break;
+                got += (size_t)r;
+            }
+            tail.resize(got);
+            apply_delta_stream_locked(tail, 0);
+            if (!g_cache_pending.empty()) apply_delta_stream_locked(g_cache_pending, 0);
+        }
+        close(fd);
+        if (g_cache_pending.empty()) {
+            g_cache_idx_size = st.st_size;
+            g_cache_idx_mtim = st.st_mtim;
+        }
+        return;
+    }
+    std::vector<BYTE> raw;
+    bool ok = read_all_fd(fd, raw);
+    close(fd);
+    if (!ok) return;
+    auto disk = parse_cache_index(raw);
+    if (!g_cache_pending.empty()) apply_cache_deltas(g_cache_pending, 0, disk);
+    for (auto it = g_cache_entries->begin(); it != g_cache_entries->end();) {
+        if (disk.count(it->first)) { ++it; continue; }
+        if (it->second.lock_count > 0) g_cache_retired->push_back(std::move(it->second));
+        g_cache_saved->erase(it->first);
+        it = g_cache_entries->erase(it);
+    }
+    uint64_t live = 0;
+    for (auto &kv : disk) {
+        CacheEntry &e = kv.second;
+        live += 100 + e.url.size() + e.local_file_win.size() + e.ext.size() + e.headers.size() + e.original_url.size();
+        apply_disk_entry_locked(std::move(e));
+    }
+    if (g_cache_pending.empty()) {
+        g_cache_idx_valid = true;
+        g_cache_idx_dev = st.st_dev;
+        g_cache_idx_ino = st.st_ino;
+        g_cache_idx_size = st.st_size;
+        g_cache_idx_mtim = st.st_mtim;
+    }
+    __atomic_store_n(&g_cache_compact_at, CACHE_COMPACT_MIN + 2 * live, __ATOMIC_RELEASE);
 }
 
 void ensure_cache_init_locked()
@@ -6028,7 +6233,10 @@ void ensure_cache_init_locked()
     if (!g_cache_containers) g_cache_containers = new std::map<std::string, CacheContainer>();
     if (!g_cache_container_enums) g_cache_container_enums = new std::unordered_map<uintptr_t, CacheContainerEnum *>();
 
-    if (g_cache_loaded) return;
+    if (g_cache_loaded) {
+        sync_cache_index_locked(false);
+        return;
+    }
     g_cache_loaded = true;
 
     g_cache_dir_win = resolve_cache_dir_win();
@@ -6046,21 +6254,7 @@ void ensure_cache_init_locked()
         free(u);
         while (g_cache_dir_unix.size() > 1 && g_cache_dir_unix.back() == '/') g_cache_dir_unix.pop_back();
     }
-    if (g_cache_dir_unix.empty()) return;
-
-    std::vector<BYTE> raw;
-    uint64_t live = 0;
-    if (read_cache_index(g_cache_dir_unix + "/index.dat", raw)) {
-        for (auto &kv : parse_cache_index(raw)) {
-            CacheEntry &e = kv.second;
-            if (!resolve_cache_file(e, g_cache_dir_unix)) continue;
-            e.id = g_cache_entry_seq++;
-            live += 100 + e.url.size() + e.local_file_win.size() + e.ext.size() + e.headers.size() + e.original_url.size();
-            (*g_cache_saved)[e.url] = cache_entry_hash(e);
-            (*g_cache_entries)[e.url] = std::move(e);
-        }
-    }
-    g_cache_compact_at = CACHE_COMPACT_MIN + 2 * live;
+    sync_cache_index_locked(true);
 }
 
 template <class C> std::vector<C> encode_str(const std::string &utf8)

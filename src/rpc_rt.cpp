@@ -24,6 +24,7 @@
 #include "util/fnv1a.h"
 #include "util/url_pct.h"
 #include "util/flock_ns.h"
+#include "util/poll_eintr.h"
 #include "util/sd_tail.h"
 #include "util/win_id.h"
 #include "ntdll_alpc_internal.h"
@@ -48,6 +49,7 @@
 
 bool tt_hb_peer_ok(int fd);   /* src/hbroker.cpp */
 ULONG tt_rpc_get_server_stack_size(void);   /* src/rpcrt4.cpp */
+int tt_rpc_exception_filter(DWORD code);    /* src/rpcrt4.cpp */
 extern bool tt_sched_ensure_rpc(void) __attribute__((weak));   /* src/taskschd_engine.cpp */
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
@@ -390,14 +392,44 @@ struct RepHdr { uint32_t len, type, status, pad; };
 static_assert(sizeof(ReqHdr) % 8 == 0 && sizeof(RepHdr) % 8 == 0, "8-aligned payloads");
 constexpr uint32_t MAX_MSG = 128u << 20;
 
-bool write_all(int fd, const void *p, size_t n)
+int rpc_srv_snd_timeout_ms()
+{
+    static const int ms = []() -> int {
+        if (getenv("TITANIA_TEST_HOOKS")) {
+            if (const char *s = getenv("TITANIA_TEST_RPC_SNDTIMEO_MS")) {
+                int v = atoi(s);
+                if (v > 0 && v < 30000) return v;
+            }
+        }
+        return 30000;
+    }();
+    return ms;
+}
+bool write_all(int fd, const void *p, size_t n, int timeout_ms = -1)
 {
     const uint8_t *b = (const uint8_t *)p;
+    uint64_t dl = 0;
     while (n) {
-        ssize_t k = send(fd, b, n, MSG_NOSIGNAL);
-        if (k < 0 && errno == EINTR) continue;
-        if (k <= 0) return false;
-        b += k; n -= (size_t)k;
+        ssize_t k = send(fd, b, n, MSG_NOSIGNAL | (timeout_ms >= 0 ? MSG_DONTWAIT : 0));
+        if (k > 0) {
+            b += k; n -= (size_t)k;
+            dl = 0;
+            continue;
+        }
+        if (k == 0) return false;
+        if (timeout_ms < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) return false;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+        if (!dl) dl = now + (uint64_t)timeout_ms * 1000000ull;
+        if (now >= dl) return false;
+        uint64_t left = (dl - now + 999999ull) / 1000000ull;
+        int rem = left > (uint64_t)INT_MAX ? INT_MAX : (int)left;
+        if (tt_poll_fd_eintr(fd, POLLOUT, rem) <= 0) return false;
     }
     return true;
 }
@@ -544,8 +576,9 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
     /* (test hook, tests/run_tests.sh rpcndr: the reply leaves this many ms late, a server's exit must still wait) */
     static const int reply_delay = getenv("TITANIA_TEST_HOOKS") && getenv("TITANIA_TEST_RPC_REPLY_DELAY") ? atoi(getenv("TITANIA_TEST_RPC_REPLY_DELAY")) : 0;
     if (__builtin_expect(reply_delay > 0, 0)) usleep((useconds_t)reply_delay * 1000);
-    bool ok = write_all(fd, &r, sizeof r);
-    if (ok && rlen) ok = write_all(fd, reply, rlen);
+    const int snd_ms = rpc_srv_snd_timeout_ms();
+    bool ok = write_all(fd, &r, sizeof r, snd_ms);
+    if (ok && rlen) ok = write_all(fd, reply, rlen, snd_ms);
     if (reply) rpc_buf_free(reply);
     /* The call is complete once its reply is with the client, as on Windows, where RpcMgmtWaitServerListen and
      * RpcServerUnregisterIf(wait) return after the calls in progress have completed. Bug: it counted as over
@@ -607,7 +640,7 @@ DWORD WINAPI conn_thread(void *p)
         if (h.type == T_LISTENING && h.len == sizeof h) {
             RepHdr r = { (uint32_t)sizeof r, T_REPLY, 0, 0 };
             { tt::ScopedLock l(srv_lock); r.status = listening && !stop_requested ? 0 : RPC_S_NOT_LISTENING; }
-            if (!write_all(fd, &r, sizeof r)) break;
+            if (!write_all(fd, &r, sizeof r, rpc_srv_snd_timeout_ms())) break;
             continue;
         }
         if (h.type != T_CALL || h.len < sizeof h || h.len > MAX_MSG) break;   /* a malformed stream ends the connection */
@@ -646,9 +679,8 @@ DWORD WINAPI accept_thread(void *p)
         }
         struct ucred cr; socklen_t cl = sizeof cr;
         if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || !tt_hb_peer_ok(fd)) { close(fd); continue; }
-        /* a client that stops reading its reply must not hold the call, and with it the server's stop, for good */
-        struct timeval snd = { 30, 0 };
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd, sizeof snd);
+        /* a client that stops reading its reply must not hold the call, and with it the server's stop, for good:
+         * server-side write_all enforces a monotonic 30 s deadline via tt_poll_fd_eintr (immune to EINTR resets). */
         ConnArg *a = new (std::nothrow) ConnArg{ fd, (DWORD)cr.pid, arg.ps };
         if (!a) { close(fd); continue; }
         HANDLE t = fn<ct_t>("kernel32", "CreateThread")(nullptr, tt_rpc_get_server_stack_size(), conn_thread, a, 0, nullptr);
@@ -1726,18 +1758,8 @@ static WINAPI LONG tt_RpcBindingInqAuthClientA(void *h, void **privs, char **pri
     if (!st && princ) { *princ = w ? dup_a(from_w(w)) : nullptr; tt_heap_free(w); }
     return st;
 }
-/* RpcExceptionFilter: as I_RpcExceptionFilter (src/rpcrt4.cpp) */
-static WINAPI int tt_RpcExceptionFilter(DWORD code)
-{
-    switch (code) {
-    case 0xC0000005: case 0xC0000006: case 0x80000002: case 0xC000001D: case 0xC0000096:
-    case 0xC00000FD: case 0x80000003: case 0xC0000194: case 0xC0000420: case 0xC0000409:
-    case 0x80000001: case 0xC00000AA: case 0xC0000235:
-        return 0;
-    default:
-        return 1;
-    }
-}
+/* RpcExceptionFilter: shared with I_RpcExceptionFilter (src/rpcrt4.cpp) */
+static WINAPI int tt_RpcExceptionFilter(DWORD code) { return tt_rpc_exception_filter(code); }
 static WINAPI void tt_RpcSsDestroyClientContext(void **ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return;
