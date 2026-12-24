@@ -1270,18 +1270,6 @@ std::shared_ptr<EventTargetStore> tt_mshtml_create_event_store()
     return std::shared_ptr<EventTargetStore>(new (std::nothrow) EventTargetStore());
 }
 
-/* what scripts set; the sinks of a connection point are the program's */
-void tt_mshtml_ev_drop_handlers(const std::shared_ptr<EventTargetStore> &st)
-{
-    if (!st) return;
-    EventTargetStore old;   /* releases them off-lock */
-    pthread_mutex_lock(&st->mu_);
-    old.on_handlers_.swap(st->on_handlers_);
-    old.attached_.swap(st->attached_);
-    old.listeners_.swap(st->listeners_);
-    pthread_mutex_unlock(&st->mu_);
-}
-
 HRESULT tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, const std::u16string &ev_name,
                             const VARIANT &v, bool ie9)
 {

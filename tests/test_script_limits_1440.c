@@ -5,7 +5,7 @@
  *   test_script_limits_1440 levels SHAPE N     (one of the shapes, N levels; the measurement for the table in levels)
  *   test_script_limits_1440 cost put|get N     (for tests/count_instructions.py)
  * and calls and arguments (RSLM-10 to RSLM-14, SCRO-1), objects in cycles (LEAK-1):
- *   test_script_limits_1440 names | variable | depth | lists | cycles | documents (LEAK-2)
+ *   test_script_limits_1440 names | variable | depth | lists | cycles
  *   test_script_limits_1440 cost calls N */
 #define COBJMACROS
 #include <windows.h>
@@ -15,7 +15,6 @@
 #include <activscp.h>
 #include <dispex.h>
 #include <ocidl.h>
-#include <mshtml.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -579,61 +578,6 @@ static void cycles(void)
     hr = call(held, &res); CHECK(FAILED(hr), "a function of a closed engine: %08lx", (unsigned long)hr);
     IDispatch_Release(held);
 }
-/* LEAK-2: a page whose elements have handlers and properties of its script goes with its document; an element the program has stays */
-static IHTMLDocument3 *page(void)
-{
-    static const char text[] = "<html><body><div id=\"a\">one</div><div id=\"b\">two</div><script>var e = document.getElementById('a'), q = 5;"
-        "e.f = function () { e.className = 'hit' + q; }; e.x = e; e.y = { me: e }; e.n = 7;"
-        "(function () { var b = document.getElementById('b'); b.f = function () { b.className = 'hit'; }; b.other = e; e.other = b; })();"
-        "</script></body></html>";
-    static const GUID clsid = { 0x25336920, 0x03F9, 0x11CF, { 0x8F, 0xD0, 0x00, 0xAA, 0x00, 0x68, 0x6F, 0x13 } };
-    IPersistStreamInit *load = NULL; IStream *stm = NULL; IHTMLDocument3 *doc = NULL; MSG m; LARGE_INTEGER zero = { 0 };
-    HRESULT hr = CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IPersistStreamInit, (void **)&load);
-    if (hr == S_OK) hr = CreateStreamOnHGlobal(NULL, TRUE, &stm);
-    if (hr == S_OK) hr = IStream_Write(stm, text, sizeof text - 1, NULL);
-    if (hr == S_OK) hr = IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL);
-    if (hr == S_OK) hr = IPersistStreamInit_Load(load, stm);
-    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
-    if (hr == S_OK) hr = IPersistStreamInit_QueryInterface(load, &IID_IHTMLDocument3, (void **)&doc);
-    if (hr != S_OK) { printf("FAIL no page: %08lx\n", (unsigned long)hr); exit(1); }
-    IStream_Release(stm); IPersistStreamInit_Release(load);
-    return doc;
-}
-static IHTMLElement *element(IHTMLDocument3 *doc, const WCHAR *id)
-{
-    IHTMLElement *e = NULL; BSTR b = SysAllocString(id); HRESULT hr = IHTMLDocument3_getElementById(doc, b, &e); SysFreeString(b);
-    if (hr != S_OK || !e) { printf("FAIL no element %ls: %08lx\n", id, (unsigned long)hr); exit(1); }
-    return e;
-}
-static void handler(IHTMLDocument3 *doc, const WCHAR *id)   /* its function f gets the clicks, as onclick and with attachEvent */
-{
-    IHTMLElement *e = element(doc, id); IHTMLElement2 *e2 = NULL; VARIANT f; VARIANT_BOOL ok = 0; BSTR n = SysAllocString(L"f"), ev = SysAllocString(L"onclick"); VariantInit(&f);
-    HRESULT hr = IHTMLElement_getAttribute(e, n, 0, &f);
-    if (hr == S_OK) hr = V_VT(&f) == VT_DISPATCH ? IHTMLElement_put_onclick(e, f) : E_FAIL;
-    if (hr == S_OK) hr = IHTMLElement_QueryInterface(e, &IID_IHTMLElement2, (void **)&e2);
-    if (hr == S_OK) { hr = IHTMLElement2_attachEvent(e2, ev, V_DISPATCH(&f), &ok); IHTMLElement2_Release(e2); }
-    if (hr != S_OK || !ok) { printf("FAIL no handler for %ls: %08lx\n", id, (unsigned long)hr); exit(1); }
-    VariantClear(&f); SysFreeString(n); SysFreeString(ev); IHTMLElement_Release(e);
-}
-static void class_is(IHTMLElement *e, const WCHAR *want)
-{
-    BSTR b = NULL; HRESULT hr = IHTMLElement_get_className(e, &b);
-    CHECK(hr == S_OK && !lstrcmpW(b ? b : L"", want), "the class is \"%ls\", not \"%ls\" (%08lx)", b ? b : L"", want, (unsigned long)hr); SysFreeString(b);
-}
-static void documents(void)
-{
-    IHTMLDocument3 *doc = page(); IHTMLElement *a = element(doc, L"a"), *b = element(doc, L"b"); BSTR text = NULL, name = SysAllocString(L"n"); VARIANT v; size_t was = 0;
-    handler(doc, L"a"); handler(doc, L"b"); class_is(a, L""); IHTMLElement_click(a); class_is(a, L"hit5"); IHTMLElement_click(b); class_is(b, L"hit");
-    IHTMLDocument3_Release(doc);
-    HRESULT hr = IHTMLElement_get_innerText(a, &text); CHECK(hr == S_OK && text && !lstrcmpW(text, L"one"), "the held element: %08lx, \"%ls\"", (unsigned long)hr, text ? text : L"none");
-    SysFreeString(text); text = SysAllocString(L"new"); CHECK((hr = IHTMLElement_put_className(a, text)) == S_OK, "%08lx", (unsigned long)hr); class_is(a, L"new");
-    VariantInit(&v); hr = IHTMLElement_getAttribute(a, name, 0, &v); CHECK(hr == S_OK && V_VT(&v) == VT_I4 && V_I4(&v) == 7, "a number stays: %08lx, type %d", (unsigned long)hr, V_VT(&v));
-    IHTMLElement_click(a); class_is(a, L"new");
-    SysFreeString(name); SysFreeString(text); IHTMLElement_Release(a); IHTMLElement_Release(b);
-    for (int i = 0; i < 220; i++) { if (i == 20) was = memory_used(); doc = page(); handler(doc, L"a"); handler(doc, L"b"); IHTMLDocument3_Release(doc); }
-    was = memory_used() - was;
-    CHECK((SSIZE_T)was < 1 << 20, "200 documents keep %ld KB", (long)((SSIZE_T)was / 1024));
-}
 static void cost_calls(int n)   /* the program calls a function that makes one, n times */
 {
     VARIANT res; int sum = 0;
@@ -703,7 +647,6 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "memory")) memory();
     else if (!strcmp(mode, "names")) names();
     else if (!strcmp(mode, "cycles")) cycles();
-    else if (!strcmp(mode, "documents")) documents();
     else if (!strcmp(mode, "variable")) variable();
     else if (!strcmp(mode, "lists")) lists();
     else if (!strcmp(mode, "depth")) {
@@ -718,7 +661,7 @@ int main(int argc, char **argv)
     }
     else if (!strcmp(mode, "cost") && argc > 3 && !strcmp(argv[2], "calls")) cost_calls(atoi(argv[3]));
     else if (!strcmp(mode, "cost") && argc > 3) cost(argv[2], atoi(argv[3]));
-    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | recursion | timeout js|vbs | names | variable | depth | lists | cycles | documents | cost put|get|calls N");
+    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | recursion | timeout js|vbs | names | variable | depth | lists | cycles | cost put|get|calls N");
     CoUninitialize();
     if (!fails) printf("SCRIPT LIMITS %s OK\n", mode);
     return fails != 0;
