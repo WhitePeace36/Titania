@@ -510,7 +510,8 @@ ns *ns_open(const std::string &base, bool create)
             if (!create || (stat_ok && !trusted)) return NULL;
             continue;
         }
-        if ((!create && (size_t)a.st_size < sizeof(ns_page)) || !tt_fd_fill(fd, sizeof(ns_page))) {   /* (the size alone: its maker found no room) */
+        if ((!create && (size_t)a.st_size < sizeof(ns_page)) || !tt_fd_fill(fd, sizeof(ns_page))) {   /* (the size alone: its maker was killed) */
+            if ((size_t)a.st_size < sizeof(ns_page)) (void)!ftruncate(fd, a.st_size);   /* (nobody has it mapped. Bug: tt_pipe_enum did, by the size, and died) */
             lk(fd, F_OFD_SETLK, F_UNLCK, 0);
             tt_nosuspend_leave();
             close(fd);
@@ -5855,11 +5856,12 @@ void tt_pipe_enum(void (*cb)(const char *name, uint32_t cur_inst, uint32_t max_i
         tt_nosuspend_enter();
         if (lk(fd, F_OFD_SETLKW, F_RDLCK, 0)) {   /* do NOT hold ns_lock: avoids lock inversion with guard(n) */
             struct stat st;
-            if (!fstat(fd, &st) && (size_t)st.st_size >= sizeof(ns_page)) {
+            uint32_t magic = 0;   /* read, not mapped: a file of a killed maker may have no pages */
+            if (!fstat(fd, &st) && (size_t)st.st_size >= sizeof(ns_page) && tt_pread_all(fd, &magic, sizeof magic, 0) && magic == NS_MAGIC) {
                 void *m = mmap(NULL, sizeof(ns_page), PROT_READ, MAP_SHARED, fd, 0);
                 if (m != MAP_FAILED) {
                     const ns_page *pg = (const ns_page *)m;
-                    if (pg->magic == NS_MAGIC && pg->name[0] != '\0' && strncmp(pg->name, "<unnamed>\\", 10) != 0) {
+                    if (pg->name[0] != '\0' && strncmp(pg->name, "<unnamed>\\", 10) != 0) {
                         memcpy(nm, pg->name, sizeof nm);
                         nm[sizeof nm - 1] = '\0';
                         max_inst = pg->max_inst;

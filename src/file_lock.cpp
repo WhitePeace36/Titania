@@ -339,13 +339,15 @@ static bool fill_small(int fd, const struct stat &st, size_t size)
     if (st.st_size < (off_t)size && ftruncate(fd, (off_t)size)) return false;
     void *p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) return false;
+    madvise(p, size, MADV_NOHUGEPAGE);   /* (kernels before about 6.11 look at this only, not at the size of the mapping) */
     const bool ok = !madvise(p, size, 23 /* MADV_POPULATE_WRITE, Linux 5.14: an error where a touch would be a SIGBUS */);
     munmap(p, size);
     return ok;
 }
 /* A small file shared by mapping gets its pages here: one left out (a hole, as ftruncate leaves it) is a SIGBUS at the
  * first touch when tmpfs has no room for it. Any error: false, the caller goes on without the file, whose size may be there all the
- * same: who opens one that others make calls this, too, and does not go by the size. */
+ * same: who opens one that others make calls this, too, and does not go by the size. (Not cut again here: another process may have
+ * filled and mapped it meanwhile. A caller whose lock keeps the others out does that.) */
 bool tt_fd_fill(int fd, size_t size)
 {
     /* already backed (its first hole at or after size: st_blocks would also count pages past it): no fallocate, which

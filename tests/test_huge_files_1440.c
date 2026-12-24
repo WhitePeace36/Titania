@@ -100,6 +100,18 @@ static int child(void)
     return all == BIG ? 0 : 3;
 }
 
+/* the pipes that are listed: 1: HugePipe100, 2: HugePipe200, 4: another one of ours */
+static int listed(void)
+{
+    WIN32_FIND_DATAA d;
+    int r = 0;
+    HANDLE h = FindFirstFileA("\\\\.\\pipe\\*", &d);
+    CHECK(h != INVALID_HANDLE_VALUE, "%lu", GLE);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    do if (!strncmp(d.cFileName, "HugePipe", 8)) r |= !strcmp(d.cFileName + 8, "100") ? 1 : !strcmp(d.cFileName + 8, "200") ? 2 : 4; while (FindNextFileA(h, &d));
+    FindClose(h);
+    return r;
+}
 /* ---- the folder of the names is full: each kind fails with an error, again and again, and works once there is room. No crash */
 static void full(const char *dir)
 {
@@ -107,8 +119,8 @@ static void full(const char *dir)
     static char block[65536];
     DWORD n;
     HANDLE h[KINDS];
-    HANDLE before = make(EVENT, 100);
-    CHECK(before, "%lu", GLE);
+    HANDLE before = make(EVENT, 100), pipe = make(PIPE, 100);
+    CHECK(before && pipe, "%lu", GLE);
     snprintf(path, sizeof path, "%s\\filler", dir);
     HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     CHECK(f != INVALID_HANDLE_VALUE, "%lu", GLE);
@@ -121,11 +133,20 @@ static void full(const char *dir)
         }
         HANDLE c = CreateFileA(name("Pipe", 200), GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
         CHECK(c == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND, "%lu", GLE);
+        CHECK(listed() == 1, "HFR-1: after the calls that failed");
     }
+    /* what a program leaves that is killed while it makes a pipe: the size without the pages */
+    snprintf(path, sizeof path, "%s\\titania-pipes\\0123456789abcdef.ns", dir);
+    HANDLE cut = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+    CHECK(cut != INVALID_HANDLE_VALUE && SetFilePointer(cut, 65536, NULL, FILE_BEGIN) == 65536 && SetEndOfFile(cut), "%lu", GLE);
+    CloseHandle(cut);
+    CHECK(listed() == 1, "HFR-1: with a file that has no pages");
+    snprintf(path, sizeof path, "%s\\filler", dir);
     CHECK(SetEvent(before) && WaitForSingleObject(before, 0) == 0);
     CloseHandle(f);
     CHECK(DeleteFileA(path), "%lu", GLE);
     for (int k = 0; k < KINDS; k++) { h[k] = make(k, 200); CHECK(h[k] && GetLastError() != ERROR_ALREADY_EXISTS, "kind %d: %lu", k, GLE); }
+    CHECK(listed() == 3);
 }
 
 /* ---- the runtime's own variables, which follow its file in memory: asked to be in small pages, whatever this kernel's setting is */
@@ -136,7 +157,7 @@ static void own(void)
     CHECK(f, "smaps");
     if (!f) return;
     char line[600];
-    unsigned long long lo, hi, next = 0, from = 0;
+    unsigned long long lo, hi, next = 0, from = 0, first = 0;
     int kb = 0, rss = 0, huge = 0, n, is = 0;
     while (fgets(line, sizeof line, f)) {
         char w; int inode, at = 0;
@@ -145,6 +166,7 @@ static void own(void)
             const size_t l = strlen(line);
             is = !inode && w == 'w' && lo == next;
             from = lo;
+            if (is && !first) first = lo;
             if (is) kb += (int)((hi - lo) >> 10);
             next = is || (inode && l > 8 && !strcmp(line + l - 8, "/titania")) ? hi : 0;
         } else if (is && sscanf(line, "Rss: %d", &n) == 1) rss += n;
@@ -153,7 +175,8 @@ static void own(void)
     }
     fclose(f);
     printf("%d KB of variables, %d KB in use, %d KB of that in huge pages\n", kb, rss, huge);
-    CHECK(kb > 8192 && !huge && rss < kb / 4, "");
+    /* HFR-3: ld.so writes the first page before any of the runtime's code runs. Where that is the first of a huge page (1 start in 512) it is one */
+    CHECK(kb > 8192 && (!huge || (huge == 2048 && first % (2 << 20) == 0)) && rss < kb / 4, "from %llx", first);
 }
 
 /* ---- CRS-5: one thread closes its watch of a folder, which the script makes last CLOSE_MS; the other goes on with its own */
