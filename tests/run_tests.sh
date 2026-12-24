@@ -5858,6 +5858,7 @@ else
     skip "test_portal_ui_1440 portal" "dbus-run-session or python3-dbus/gi missing"
     skip "test_portal_ui_1440 screencast" "dbus-run-session or python3-dbus/gi missing"
 fi
+run "test_h7_audio_stab_1440 (DLS-1, HPP-1, DLS-6, HPP-12, H7S-10: AudioClient init-fail g_clients_lock UAF, SpatialAudio 0-alloc mix/compaction, XAudio2 off-lock teardown & AppCall, GetOutputMatrix SBO, PropertyStore Commit E_ACCESSDENIED)" "H7 AUDIO STAB 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=512 ../titania test_h7_audio_stab_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

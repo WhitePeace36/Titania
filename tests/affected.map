@@ -11747,3 +11747,9 @@ src/clipboard.cpp              ^test_portal_ui_1440 ui\b
 src/listview.cpp               ^test_portal_ui_1440 ui\b
 tests/fake_portal.py           ^test_portal_ui_1440 (portal|screencast)\b
 tests/test_portal_ui_1440.c    ^test_portal_ui_1440\b
+# test_h7_audio_stab_1440: DLS-1, HPP-1, DLS-6, HPP-12, H7S-10
+src/audio.cpp                    ^test_h7_audio_stab_1440\b
+src/xaudio2.cpp                  ^test_h7_audio_stab_1440\b
+src/xaudio2_internal.h           ^test_h7_audio_stab_1440\b
+src/xaudio2_voice.cpp            ^test_h7_audio_stab_1440\b
+tests/test_h7_audio_stab_1440.c  ^test_h7_audio_stab_1440\b

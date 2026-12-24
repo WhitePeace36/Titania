@@ -305,7 +305,29 @@ void release_fx_list(std::vector<Fx> &list)
     list.clear();
 }
 
-void release_fx(Voice *v) { release_fx_list(v->fx); }
+/* Runs WITHOUT Engine::lock: AudioClient::Release joins its stream thread. */
+void release_master_client(MasterClient &mc)
+{
+    if (!mc.client) return;
+    mc.client->Stop();
+    if (mc.render) mc.render->Release();
+    mc.client->Release();
+    mc.client = nullptr;
+    mc.render = nullptr;
+}
+
+static void detach_voice_resources(Voice *v, std::vector<Fx> &fx_out, std::vector<MasterClient> &clients_out)
+{
+    if (!v->fx.empty()) {
+        if (fx_out.empty()) fx_out.swap(v->fx);
+        else { fx_out.insert(fx_out.end(), v->fx.begin(), v->fx.end()); v->fx.clear(); }
+    }
+    if (v->kind == MASTER && v->client) {
+        clients_out.push_back({ v->client, v->render });
+        v->client = nullptr;
+        v->render = nullptr;
+    }
+}
 
 /* DestroyVoice: synchronous, as on Windows: once it returns the voice makes no callbacks and its
  * pending operations are gone (bug: CommitChanges ran them on the freed voice). During a pass (from a
@@ -313,9 +335,8 @@ void release_fx(Voice *v) { release_fx_list(v->fx); }
  * engine runs application code without the lock) the voice leaves the engine at once and its memory
  * goes at the end of the pass, so the pass never reads a freed voice; another thread then waits for a
  * callback of the voice still running (VoiceImpl::DestroyVoice, wait_idle). */
-void Engine::destroy(Voice *v, bool force)
+void Engine::destroy_locked(Voice *v, bool force, std::vector<Fx> &fx_out, std::vector<MasterClient> &clients_out)
 {
-    EngineHold l(lock);
     if (!voices.contains(v)) return;
     /* (traces only: a log line per misuse under the lock the mixer takes every period stalled the audio thread
      * behind a full stderr pipe) */
@@ -345,15 +366,24 @@ void Engine::destroy(Voice *v, bool force)
         doomed.push_back(v);
         return;
     }
-    free_voice(v);
+    detach_voice_resources(v, fx_out, clients_out);
+    free_voice_mem(v);
 }
 
-void Engine::free_voice(Voice *v)
+void Engine::destroy(Voice *v, bool force)
 {
-    release_fx(v);
-    if (v->kind == MASTER) {
-        if (v->client) { v->client->Stop(); v->render->Release(); v->client->Release(); }
+    std::vector<Fx> fx;
+    std::vector<MasterClient> clients;
+    {
+        EngineHold l(lock);
+        destroy_locked(v, force, fx, clients);
     }
+    for (MasterClient &mc : clients) release_master_client(mc);
+    release_fx_list(fx);
+}
+
+void Engine::free_voice_mem(Voice *v)
+{
     if (v->free_iface) v->free_iface(v->iface);
     tt_xa_codec_close(v->codec);
     delete v;
@@ -365,14 +395,18 @@ void Engine::drain_doomed()
         std::vector<Voice *> d;
         d.swap(doomed);
         std::vector<Fx> fx;
+        std::vector<MasterClient> clients;
         for (Voice *v : d) {
-            for (Fx &f : v->fx) fx.push_back(f);
-            v->fx.clear();
-            free_voice(v);
+            detach_voice_resources(v, fx, clients);
+            free_voice_mem(v);
         }
-        if (!fx.empty()) {
-            if (lock.depth == 1) callout([&]() { release_fx_list(fx); });
-            else release_fx_list(fx);
+        if (!clients.empty() || !fx.empty()) {
+            auto drop = [&]() {
+                for (MasterClient &mc : clients) release_master_client(mc);
+                release_fx_list(fx);
+            };
+            if (lock.depth == 1) callout(drop);
+            else drop();
         }
     }
 }

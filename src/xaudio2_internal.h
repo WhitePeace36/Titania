@@ -332,7 +332,12 @@ struct Fx {
     UINT32 out_ch;
     int8_t was = -1;   /* enabled while the voice is HELD (-1: an effect set since) */
 };
+struct MasterClient {
+    IAudioClient_ *client = nullptr;
+    IAudioRenderClient_ *render = nullptr;
+};
 void release_fx_list(std::vector<Fx> &list);
+void release_master_client(MasterClient &mc);
 struct QBuf {
     XAUDIO2_BUFFER b;
     UINT32 total, play_end, loop_begin, loop_end, pos, loops;
@@ -629,15 +634,16 @@ public:
         case OP_FX_PARAMS:
             if (p.idx < v->fx.size() && v->fx[p.idx].params) {
                 IXAPOParameters *params = v->fx[p.idx].params;
-                params->AddRef();
+                { tt_program_call prog; tt::AppCall app; params->AddRef(); }
                 const BYTE *data = p.size <= sizeof p.bbuf ? p.bbuf : p.bbig.data();
                 UINT32 sz = p.size;
-                if (lock.depth == 1) {
-                    callout([&]() { tt_program_call prog; params->SetParameters(data, sz); params->Release(); });
-                } else {
-                    params->SetParameters(data, sz);
-                    params->Release();
-                }
+                auto apply = [&]() {
+                    tt_program_call prog;
+                    { tt::AppCall app; params->SetParameters(data, sz); }
+                    { tt::AppCall app; params->Release(); }
+                };
+                if (lock.depth == 1) callout(apply);
+                else apply();
             }
             break;
         case OP_FILTER: v->filt = p.filt; break;
@@ -811,7 +817,8 @@ public:
         busy_waiters--;
     }
     void destroy(Voice *v, bool force);
-    void free_voice(Voice *v);
+    void destroy_locked(Voice *v, bool force, std::vector<Fx> &fx_out, std::vector<MasterClient> &clients_out);
+    void free_voice_mem(Voice *v);
     void drain_doomed();
     void device_lost();
 

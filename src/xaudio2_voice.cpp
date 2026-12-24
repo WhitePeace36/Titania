@@ -9,8 +9,9 @@ namespace tt_xa2 {
 
 static HRESULT lock_fx_list(std::vector<Fx> &list, UINT32 in_ch, UINT32 rate)
 {
+    tt_program_call prog;
     UINT32 ch = in_ch, maxf = rate / 100 + 2;
-    for (Fx &f : list) if (f.locked) { f.xapo->UnlockForProcess(); f.locked = false; }
+    for (Fx &f : list) if (f.locked) { { tt::AppCall app; f.xapo->UnlockForProcess(); } f.locked = false; }
     for (size_t i = 0; i < list.size(); i++) {
         Fx &f = list[i];
         WAVEFORMATEXTENSIBLE in = {}, out;
@@ -19,10 +20,11 @@ static HRESULT lock_fx_list(std::vector<Fx> &list, UINT32 in_ch, UINT32 rate)
         out = in;
         out.Format.nChannels = (WORD)f.out_ch; out.Format.nBlockAlign = (WORD)(4 * f.out_ch); out.Format.nAvgBytesPerSec = rate * 4 * f.out_ch;
         XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS li = { &in.Format, maxf }, lo = { &out.Format, maxf };
-        HRESULT hr = f.xapo->LockForProcess(1, &li, 1, &lo);
+        HRESULT hr;
+        { tt::AppCall app; hr = f.xapo->LockForProcess(1, &li, 1, &lo); }
         if (hr != S_OK) {
             for (size_t j = 0; j < i; j++) {
-                if (list[j].locked) { list[j].xapo->UnlockForProcess(); list[j].locked = false; }
+                if (list[j].locked) { { tt::AppCall app; list[j].xapo->UnlockForProcess(); } list[j].locked = false; }
             }
             return XAUDIO2_E_INVALID_CALL;
         }
@@ -54,16 +56,25 @@ static HRESULT build_and_lock_fx(const XAUDIO2_EFFECT_CHAIN *chain, UINT32 in_ch
         memcpy(&d, &c.pEffectDescriptors[i], sizeof d);
         Fx f = {};
         if (!d.pEffect || !tt_mem_readable(d.pEffect, sizeof(void *)) ||
-            !d.OutputChannels || d.OutputChannels > XAUDIO2_MAX_AUDIO_CHANNELS ||
-            d.pEffect->QueryInterface(IID_IXAPO, (void **)&f.xapo) != S_OK || !f.xapo) { hr = XAUDIO2_E_INVALID_CALL; break; }
+            !d.OutputChannels || d.OutputChannels > XAUDIO2_MAX_AUDIO_CHANNELS) { hr = XAUDIO2_E_INVALID_CALL; break; }
+        HRESULT qhr;
+        { tt_program_call prog; tt::AppCall app; qhr = d.pEffect->QueryInterface(IID_IXAPO, (void **)&f.xapo); }
+        if (qhr != S_OK || !f.xapo) { hr = XAUDIO2_E_INVALID_CALL; break; }
         XAPO_REGISTRATION_PROPERTIES *rp = nullptr;
         UINT32 fl = 0;
-        if (f.xapo->GetRegistrationProperties(&rp) == S_OK && rp) { fl = rp->Flags; tt_CoTaskMemFree(rp); }
-        if ((fl & XAPO_FLAG_CHANNELS_MUST_MATCH) && d.OutputChannels != ch) { f.xapo->Release(); hr = XAUDIO2_E_INVALID_CALL; break; }
+        HRESULT rhr;
+        { tt_program_call prog; tt::AppCall app; rhr = f.xapo->GetRegistrationProperties(&rp); }
+        if (rhr == S_OK && rp) { fl = rp->Flags; tt_CoTaskMemFree(rp); }
+        if ((fl & XAPO_FLAG_CHANNELS_MUST_MATCH) && d.OutputChannels != ch) {
+            { tt_program_call prog; tt::AppCall app; f.xapo->Release(); }
+            hr = XAUDIO2_E_INVALID_CALL;
+            break;
+        }
         f.inplace = fl & (XAPO_FLAG_INPLACE_SUPPORTED | XAPO_FLAG_INPLACE_REQUIRED);
         f.enabled = d.InitialState;
         f.out_ch = d.OutputChannels;
-        if (d.pEffect->QueryInterface(IID_IXAPOParameters, (void **)&f.params) != S_OK) f.params = nullptr;
+        { tt_program_call prog; tt::AppCall app; qhr = d.pEffect->QueryInterface(IID_IXAPOParameters, (void **)&f.params); }
+        if (qhr != S_OK) f.params = nullptr;
         nfx.push_back(f);
         ch = d.OutputChannels;
     }
@@ -282,10 +293,10 @@ public:
                 return S_OK;
             }
             params = v_->fx[i].params;
-            params->AddRef();
+            { tt_program_call prog; tt::AppCall app; params->AddRef(); }
         }
-        params->SetParameters(p, size);
-        params->Release();
+        { tt_program_call prog; tt::AppCall app; params->SetParameters(p, size); }
+        { tt_program_call prog; tt::AppCall app; params->Release(); }
         return S_OK;
     }
     HRESULT WINAPI GetEffectParameters(UINT32 i, void *p, UINT32 size) override
@@ -296,10 +307,10 @@ public:
             EngineHold l(e()->lock);
             if (i >= v_->fx.size() || !v_->fx[i].params) return XAUDIO2_E_INVALID_CALL;
             params = v_->fx[i].params;
-            params->AddRef();
+            { tt_program_call prog; tt::AppCall app; params->AddRef(); }
         }
-        params->GetParameters(p, size);
-        params->Release();
+        { tt_program_call prog; tt::AppCall app; params->GetParameters(p, size); }
+        { tt_program_call prog; tt::AppCall app; params->Release(); }
         return S_OK;
     }
     HRESULT WINAPI SetFilterParameters(const XAUDIO2_FILTER_PARAMETERS *p, UINT32 opset) override
@@ -417,18 +428,25 @@ public:
         if (!m || !sch || !dch || sch > XAUDIO2_MAX_AUDIO_CHANNELS || dch > XAUDIO2_MAX_AUDIO_CHANNELS) return;
         size_t cnt = (size_t)sch * (size_t)dch;
         if (!tt_mem_writable(m, cnt * sizeof(float))) return;
-        std::vector<float> tmp;
+        float sbuf[XAUDIO2_MAX_AUDIO_CHANNELS];
+        std::vector<float> lbig;
+        bool ok = false;
         {
             EngineHold l(e()->lock);
             Send *s = find_send(dst);
-            if (s && s->m.size() == cnt) tmp = s->m;
+            if (s && s->m.size() == cnt) {
+                if (cnt <= XAUDIO2_MAX_AUDIO_CHANNELS) memcpy(sbuf, s->m.data(), cnt * sizeof(float));
+                else lbig = s->m;
+                ok = true;
+            }
         }
-        if (tmp.size() == cnt) memcpy(m, tmp.data(), cnt * sizeof(float));
+        if (ok) memcpy(m, cnt <= XAUDIO2_MAX_AUDIO_CHANNELS ? sbuf : lbig.data(), cnt * sizeof(float));
     }
     void WINAPI DestroyVoice() override
     {
         Engine *en = e();
         std::vector<Fx> old_fx;
+        std::vector<MasterClient> old_clients;
         {
             EngineHold l(en->lock);
             if (!en->find(this)) return;
@@ -444,8 +462,9 @@ public:
             en->wait_idle(v, true, true, true);
             if (!v->fx.empty() && __atomic_load_n(&en->fx_busy, __ATOMIC_ACQUIRE) != v)
                 old_fx.swap(v->fx);
-            en->destroy(v, false);   /* frees this object too, unless in_pass defers to doomed */
+            en->destroy_locked(v, false, old_fx, old_clients);   /* frees this object too, unless in_pass defers to doomed */
         }
+        for (MasterClient &mc : old_clients) release_master_client(mc);
         release_fx_list(old_fx);
     }
 protected:
@@ -774,37 +793,25 @@ public:
             if (!tt_mem_readable(chain, sizeof *chain)) return XAUDIO2_E_INVALID_CALL;
             has_chain = chain->EffectCount != 0;
         }
-        Voice *v = nullptr;
-        UINT32 in_ch = 0, in_rate = 0;
         {
             EngineHold l(e->lock);
             if (e->master) { TT_TRACE("xaudio2: CreateMasteringVoice rejected (master already exists)\n"); return XAUDIO2_E_INVALID_CALL; }   /* one mastering voice per engine */
-            v = new Voice();
-            v->kind = MASTER; v->e = e;
-            HRESULT hr = open_device(v, device, ch, rate);
-            if (hr != S_OK) { TT_TRACE("xaudio2: CreateMasteringVoice open_device failed hr=0x%08x\n", (unsigned)hr); delete v; return hr; }
-            in_ch = v->in_ch;
-            in_rate = v->in_rate;
-            if (!has_chain) {
-                v->out_ch = in_ch;
-                auto *impl = new MasteringVoice(v);
-                v->free_iface = [](IXAudio2Voice *i) { delete static_cast<MasteringVoice *>(i); };
-                e->voices.push_back(v);
-                e->master = v;
-                if (e->running) v->client->Start();
-                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(e->wake);
-                *out = impl;
-                return S_OK;
-            }
         }
+        Voice *v = new Voice();
+        v->kind = MASTER; v->e = e;
+        HRESULT hr = open_device(v, device, ch, rate);
+        if (hr != S_OK) { TT_TRACE("xaudio2: CreateMasteringVoice open_device failed hr=0x%08x\n", (unsigned)hr); delete v; return hr; }
         std::vector<Fx> nfx;
-        UINT32 out_ch = in_ch;
-        HRESULT hr = build_and_lock_fx(chain, in_ch, in_rate, nfx, &out_ch);
-        if (hr != S_OK) {
-            TT_TRACE("xaudio2: CreateMasteringVoice set_chain failed hr=0x%08x\n", (unsigned)hr);
-            if (v->client) { v->render->Release(); v->client->Release(); }
-            delete v;
-            return hr;
+        UINT32 out_ch = v->in_ch;
+        if (has_chain) {
+            hr = build_and_lock_fx(chain, v->in_ch, v->in_rate, nfx, &out_ch);
+            if (hr != S_OK) {
+                TT_TRACE("xaudio2: CreateMasteringVoice set_chain failed hr=0x%08x\n", (unsigned)hr);
+                MasterClient mc = { v->client, v->render };
+                release_master_client(mc);
+                delete v;
+                return hr;
+            }
         }
         IXAudio2MasteringVoice *impl = nullptr;
         {
@@ -815,8 +822,10 @@ public:
                 v->out_ch = out_ch;
                 impl = new MasteringVoice(v);
                 v->free_iface = [](IXAudio2Voice *i) { delete static_cast<MasteringVoice *>(i); };
-                v->fx.swap(nfx);
-                v->fx_rate = in_rate;
+                if (has_chain) {
+                    v->fx.swap(nfx);
+                    v->fx_rate = v->in_rate;
+                }
                 e->voices.push_back(v);
                 e->master = v;
                 if (e->running) v->client->Start();
@@ -824,8 +833,9 @@ public:
             }
         }
         if (hr != S_OK) {
+            MasterClient mc = { v->client, v->render };
+            release_master_client(mc);
             release_fx_list(nfx);
-            if (v->client) { v->render->Release(); v->client->Release(); }
             delete v;
             return hr;
         }

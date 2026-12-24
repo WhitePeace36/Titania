@@ -1985,7 +1985,12 @@ private:
         /* lock_ is held until the stream is complete; before anything that lasts, so that there is only the server's stream to undo */
         thread_started_ = !test_thread_fails() && !pthread_create(&thread_, nullptr, [](void *p) -> void * { ((AudioClient *)p)->run(); return nullptr; }, this);
         if (!thread_started_) {
-            delete __atomic_exchange_n(&stream_, nullptr, __ATOMIC_ACQ_REL);
+            tt_audio_be::Stream *st;
+            {
+                tt::ScopedLock cl(g_clients_lock);
+                st = __atomic_exchange_n(&stream_, nullptr, __ATOMIC_ACQ_REL);
+            }
+            delete st;
             return fail(E_OUTOFMEMORY, "stream thread");
         }
         session_ = session_get(d, sess == GUID_NULL_ ? nullptr : &sess);
@@ -4029,7 +4034,7 @@ public:
         if (!pk || !pv || !tt_mem_readable(pk, sizeof *pk) || !tt_mem_readable(pv, sizeof *pv)) return E_POINTER;
         return E_ACCESSDENIED_;
     }
-    HRESULT WINAPI Commit() override { return S_OK; }
+    HRESULT WINAPI Commit() override { return E_ACCESSDENIED_; }
 };
 
 /* ------------------------------------------------------------------ Spatial Audio (ISpatialAudioClient / 2) */
@@ -4273,6 +4278,8 @@ class SpatialAudioStream final : public tt::Com<SpatialAudioStream, ISpatialAudi
     AudioClient *ac_;
     SpatialStreamState *st_;
     ISpatialAudioObjectRenderStreamNotify *notify_;
+    pthread_mutex_t submit_lock_;
+    std::vector<float> mix_buf_;
 
     /* Constant-power / spherical-head ILD spatial pan into stereo or multichannel speaker bed */
     void mix_object(const SpatialAudioObject *obj, UINT32 frames, unsigned ch, DWORD mask, float *dst)
@@ -4368,7 +4375,10 @@ class SpatialAudioStream final : public tt::Com<SpatialAudioStream, ISpatialAudi
 
 public:
     SpatialAudioStream(AudioClient *ac, SpatialStreamState *st, ISpatialAudioObjectRenderStreamNotify *notify)
-        : ac_(ac), st_(st), notify_(notify) {}
+        : ac_(ac), st_(st), notify_(notify), mix_buf_((size_t)st->max_frames * st->out_ch, 0.0f)
+    {
+        pthread_mutex_init(&submit_lock_, nullptr);
+    }
     ~SpatialAudioStream()
     {
         {
@@ -4387,6 +4397,7 @@ public:
         notify_ = nullptr;
         if (n) { tt::AppCall app; n->Release(); }
         st_->release();
+        pthread_mutex_destroy(&submit_lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -4456,26 +4467,31 @@ public:
     }
     HRESULT WINAPI EndUpdatingAudioObjects() override
     {
+        /* Serialize reusable mix_buf_ + WASAPI submission across concurrent callers without per-quantum heap allocs */
+        tt::ScopedLock sl(submit_lock_);
         UINT32 frames = 0;
         unsigned ch = 2;
         DWORD mask = 0x3;
+        size_t samples = 0;
         bool any_audio = false;
-        std::vector<float> local_mix;
         {
             tt::ScopedLock l(st_->lock);
             if (!st_->in_update) return SPTLAUDCLNT_E_OUT_OF_ORDER;
             frames = st_->cur_frames;
             ch = st_->out_ch;
             mask = st_->out_mask;
-            local_mix.assign((size_t)frames * ch, 0.0f);
-            std::vector<SpatialAudioObject *> keep;
-            keep.reserve(st_->objects.size());
+            samples = (size_t)frames * ch;
+            if (mix_buf_.size() < samples) mix_buf_.resize(samples);
+            size_t keep = 0;
             for (SpatialAudioObject *o : st_->objects) {
                 if (o->updated_) {
                     UINT32 mix_n = o->eos_ ? (o->eos_frames_ < frames ? o->eos_frames_ : frames) : frames;
-                    if (mix_n > 0) {
-                        mix_object(o, mix_n, ch, mask, local_mix.data());
-                        any_audio = true;
+                    if (mix_n > 0 && samples > 0) {
+                        if (!any_audio) {
+                            memset(mix_buf_.data(), 0, samples * sizeof(float));
+                            any_audio = true;
+                        }
+                        mix_object(o, mix_n, ch, mask, mix_buf_.data());
                     }
                 }
                 if (o->eos_ || !o->updated_) {
@@ -4489,16 +4505,19 @@ public:
                     }
                     o->registered_ = false;
                 } else {
-                    keep.push_back(o);
+                    st_->objects[keep++] = o;
                 }
             }
-            st_->objects.swap(keep);
+            st_->objects.resize(keep);
             st_->in_update = false;
         }
-        /* Clamp local mix buffer off-lock and submit to the underlying WASAPI AudioClient */
+        /* Clamp reusable mix buffer off st_->lock and submit to the underlying WASAPI AudioClient */
         if (any_audio) {
-            for (float &s : local_mix)
-                s = !(s >= -1.0f) ? (s < -1.0f ? -1.0f : 0.0f) : (s > 1.0f ? 1.0f : s);
+            float *mp = mix_buf_.data();
+            for (size_t i = 0; i < samples; i++) {
+                float s = mp[i];
+                mp[i] = !(s >= -1.0f) ? (s < -1.0f ? -1.0f : 0.0f) : (s > 1.0f ? 1.0f : s);
+            }
         }
         UINT32 bufsize = 0, pad = 0;
         HRESULT phr = ac_->GetCurrentPadding(&pad);
@@ -4511,7 +4530,7 @@ public:
                 HRESULT ghr = ac_->get_buffer(n, &dst);
                 if (ghr == AUDCLNT_E_DEVICE_INVALIDATED) return AUDCLNT_E_DEVICE_INVALIDATED;
                 if (ghr == S_OK && dst) {
-                    if (any_audio) memcpy(dst, local_mix.data(), (size_t)n * ch * sizeof(float));
+                    if (any_audio) memcpy(dst, mix_buf_.data(), (size_t)n * ch * sizeof(float));
                     HRESULT rhr = ac_->release_buffer(n, any_audio ? 0 : AUDCLNT_BUFFERFLAGS_SILENT);
                     if (rhr == AUDCLNT_E_DEVICE_INVALIDATED) return AUDCLNT_E_DEVICE_INVALIDATED;
                 }
