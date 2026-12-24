@@ -255,14 +255,30 @@ static bool list_broke_off(const ws &dir)
 {
     const DWORD e = GetLastError_()();
     if (!tt_find_broke_off(e)) return false;
-    out((e == 5 ? u"Access denied - " : u"File read error - ") + dir + u"\n");
+    out(u"File read error - " + dir + u"\n");
     return true;
 }
+/* dir exists, but its descriptor or the host does not let us list it */
+static bool list_denied(const ws &dir)
+{
+    HANDLE h = CreateFileW_()(W(dir.empty() ? ws(u".") : dir), 1 /* FILE_LIST_DIRECTORY */, 7, nullptr, 3 /* OPEN_EXISTING */, 0x02000000u /* FILE_FLAG_BACKUP_SEMANTICS */, nullptr);
+    if (h == BAD_H) return GetLastError_()() == 5;
+    CloseHandle_()(h);
+    return false;
+}
+static void copied_line(int copied) { out(num((unsigned long long)copied) + u" File(s) copied\n"); }   /* (with /Q too: q1440.prog.xcopy_*) */
 static int xcopy_walk(const ws &src_dir, const ws &pat, const ws &dst_dir, const XcopyOpt &opt,
                       int &copied, bool &any_found, int depth = 0)
 {
     if (depth > MAX_WALK_DEPTH) {
         out(u"Insufficient memory or path too deep\n");
+        return 4;
+    }
+    if (list_denied(src_dir)) {   /* Win11 26100: q1440.prog.xcopy_*: /S leaves it out, /E ends there, /E /C goes on */
+        if (!opt.empty) return 0;
+        out(u"Access denied\nUnable to create directory - " + dst_dir.substr(0, dst_dir.size() - 1) + u"\n");
+        if (opt.cont_err) return 0;
+        copied_line(copied);
         return 4;
     }
     if (opt.empty && !opt.list_only) ensure_dir_recursive(dst_dir);
@@ -436,7 +452,8 @@ static int xcopy_main()
         }
         int rc = xcopy_walk(sdir, u"*", ddir, opt, copied, any_found);
         if (rc) return rc;
-        if (!opt.quiet) out(num((unsigned long long)copied) + u" File(s) copied\n");
+        if (list_denied(sdir)) out(u"File not found - *.*\n");
+        copied_line(copied);
         return 0;
     }
 
@@ -472,7 +489,7 @@ static int xcopy_main()
         }
         int rc = xcopy_one_file(src, target, fd, opt, copied);
         if (rc) return rc;
-        if (!opt.quiet) out(num((unsigned long long)copied) + u" File(s) copied\n");
+        copied_line(copied);
         return 0;
     }
 
@@ -482,13 +499,18 @@ static int xcopy_main()
         out(u"Cannot perform a cyclic copy\n");
         return 4;
     }
+    if (list_denied(sdir)) {
+        if (opt.empty && !opt.list_only) ensure_dir_recursive(ddir);
+        out(u"Access is denied.\r\r\n");   /* (the system's text, through a text-mode stream) */
+        return 5;
+    }
     int rc = xcopy_walk(sdir, pat, ddir, opt, copied, any_found);
     if (rc) return rc;
     if (!any_found && !opt.empty) {
         out(u"File not found - " + pat + u"\n0 File(s) copied\n");
         return 1;
     }
-    if (!opt.quiet) out(num((unsigned long long)copied) + u" File(s) copied\n");
+    copied_line(copied);
     return 0;
 }
 
