@@ -1,6 +1,6 @@
 ---
 name: titania-reviewer
-description: Independent Titania code reviewer and codebase scanner, read-only. Reviews real code changes (test-only code when needed) or scans the codebase for one class of bug. Always Opus 5.6 at high; not counted among the 12 workers; no fixed total, limited only by free memory.
+description: Independent Titania code reviewer and codebase scanner, read-only. Reviews real code changes (test-only code when needed) or scans the codebase for one class of bug. Always Opus 5.6 at high; not counted among the 8 workers; no fixed total, limited only by free memory.
 tools: Bash, Read, Write
 model: opus
 effort: high

@@ -1,6 +1,6 @@
 ---
 name: titania-worker
-description: Titania implementation worker, usually in its own git worktree. Analyzes, implements, fixes review findings, writes and runs targeted tests, and commits cleanly. Also used as integrator. Always Opus 5.6 at high; at most 12 at the same time; no fixed total of agents, limited only by free memory.
+description: Titania implementation worker, usually in its own git worktree. Analyzes, implements, fixes review findings, writes and runs targeted tests, and commits cleanly. Also used as integrator. Always Opus 5.6 at high; at most 8 at the same time; no fixed total of agents, limited only by free memory.
 tools: Bash, Read, Edit, Write, ToolSearch, SendMessage
 model: opus
 effort: high
