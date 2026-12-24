@@ -8,6 +8,7 @@
 #include "util/pe_view.h"
 #include "util/pe_image.h"
 #include "util/traced.h"
+#include "util/guest_raise.h"
 #include <new>
 
 /* ------------------------------------------------------------------ kernel32 module exports */
@@ -52,7 +53,35 @@ static bool hooked_builtin_drop(tt_module *m)
         if (*it == m) { hooked_builtin_attached.erase(it); return true; }
     return false;
 }
+/* The program's DLL whose export was looked up has closed the page in export_fault. As recorded (run 24): the program's access violation
+ * (or guard page). One in the header is caught when no vectored handler goes on: false, the DLL exports nothing. Tables: nobody
+ * catches it here. true: a handler made the page readable, look again. No lock of ours is held. */
+static __attribute__((noinline, cold)) bool closed_page(void)
+{
+    auto raise = [](void *) {
+        tt_peek_fault_addr = export_fault.at;
+        tt_peek_fault_vm = export_fault.vm;
+        tt_raise_guest_fault(false);
+    };
+    DWORD code;
+    if (export_fault.header) return tt_seh_guard(raise, nullptr, nullptr, nullptr, &code);
+    raise(nullptr);
+    return true;
+}
 static void builtin_release_deps(tt_module *m);
+static void unload_module(tt_module *m);
+/* FreeLibrary took the last reference of a module inside its own load (its DllMain, a notification): it goes when the load is over */
+static bool freed_in_load;   /* loader lock */
+static void unload_freed_in_load(void)
+{
+    freed_in_load = false;
+    for (tt_module *x = tt_modules; x; ) {
+        if (x->builtin || x->refcount > 0 || x->unloading) { x = x->next; continue; }
+        if (!x->initialized && !x->init_failed) { freed_in_load = true; x = x->next; continue; }   /* (the load around this one) */
+        unload_module(x);
+        x = tt_modules;
+    }
+}
 static __attribute__((noipa)) HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0, const void *caller = nullptr)
 {
     load_init_status = 0;
@@ -62,10 +91,16 @@ static __attribute__((noipa)) HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nu
     image_status = 0;
     const char *prev_dir = load_dir;
     DWORD prev_flags = load_flags;
-    load_dir = dir; load_flags = flags;
     bool locked = false;
-    tt_module *m = tt_load_library_impl(name, &err, &locked);
+    tt_module *m;
+again:
+    load_dir = dir; load_flags = flags;
+    m = tt_load_library_impl(name, &err, &locked);
     load_dir = prev_dir; load_flags = prev_flags;
+    if (__builtin_expect(!m, 0) && err == ERROR_NOACCESS) {   /* (only from resolve_imports: an export table it needs is closed) */
+        if (closed_page()) goto again;
+        err = 193;   /* ERROR_BAD_EXE_FORMAT */
+    }
     NTSTATUS cur_img = image_status;
     image_status = prev_img;
     free(dir);
@@ -130,8 +165,10 @@ static __attribute__((noipa)) HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nu
         tt_set_last_nt_error((NTSTATUS)0xC0000142);
         return NULL;
     }
+    HMODULE h = (HMODULE)m->base;
+    if (__builtin_expect(freed_in_load, 0)) unload_freed_in_load();   /* (one that freed itself: its handle all the same, as recorded in run 24) */
     pthread_mutex_unlock(&tt_loader_lock);
-    return m->base;
+    return h;
 }
 static WINAPI HMODULE tt_LoadLibraryW(LPCWSTR name) { char *s = tt_w2u(name, -1); HMODULE h = u8_LoadLibrary(s, nullptr, 0, __builtin_return_address(0)); free(s); return h; }
 /* LOAD_LIBRARY_AS_DATAFILE(_EXCLUSIVE) / AS_IMAGE_RESOURCE: the image layout (headers and sections at
@@ -854,6 +891,14 @@ BOOL tt_free_library(HMODULE h)
     pthread_mutex_lock(&tt_loader_lock);
     tt_module *m = tt::find_module_by_addr_locked(h);
     if (!m || m->base != (uint8_t *)h || (m->builtin && m->refcount <= 0)) { pthread_mutex_unlock(&tt_loader_lock); tt_set_last_error(ERROR_MOD_NOT_FOUND); return FALSE; }
+    if (!m->builtin && !m->initialized && !m->init_failed && !m->unloading && !m->pinned && m != tt_main_module && m->refcount <= 1 &&
+        tt_loader_lock.__data.__count > 1) {   /* from inside its own load, which goes on with it */
+        const bool held = m->refcount > 0;
+        if (held) { module_unref(m); ldr_sync_refs(m); freed_in_load = true; }
+        pthread_mutex_unlock(&tt_loader_lock);
+        if (!held) tt_set_last_error(ERROR_MOD_NOT_FOUND);
+        return held;
+    }
     release_and_collect(m);
     pthread_mutex_unlock(&tt_loader_lock);
     return TRUE;
@@ -1211,6 +1256,12 @@ static inline bool gpa_hash_peek(const char *s, uint32_t *out)
         h ^= c; h *= 16777619u;
     }
 }
+static inline bool gpa_name_readable(const char *s)
+{
+    uint8_t c = 1;
+    for (size_t n = 0; n < 32768 && tt_peek_u8(s + n, &c); n++) if (!c) return true;
+    return false;
+}
 static inline bool gpa_streq_peek(const char *a, const char *b, bool *eq)
 {
     for (;; a++, b++) {
@@ -1272,7 +1323,7 @@ static bool manual_pe_validate(HMODULE h, const uint8_t **nt_out, size_t *size_o
 
 /* Fault-safe export resolution from a manually-mapped PE base (with possible section gaps).
  * Never probes the full SizeOfImage; only touches PE header + EAT directory + probed entries. */
-static FARPROC manual_pe_get_proc_address(HMODULE h, LPCSTR name, bool *valid_pe)
+static __attribute__((noinline)) FARPROC manual_pe_get_proc_address(HMODULE h, LPCSTR name, bool *valid_pe)
 {
     const uint8_t *nt = NULL;
     size_t img_size = 0;
@@ -1292,9 +1343,8 @@ static FARPROC manual_pe_get_proc_address(HMODULE h, LPCSTR name, bool *valid_pe
     uint32_t exp_rva = 0, exp_sz = 0;
     if (!tt_peek_u32(opt + min_opt, &exp_rva) || !tt_peek_u32(opt + min_opt + 4u, &exp_sz)) return NULL;
     if (!exp_rva || !exp_sz || !rva_in(img_size, exp_rva, sizeof(IMAGE_EXPORT_DIRECTORY))) return NULL;
-    if (!pe_readable_range(base + exp_rva, sizeof(IMAGE_EXPORT_DIRECTORY))) return NULL;
-    IMAGE_EXPORT_DIRECTORY ed = {};
-    memcpy(&ed, base + exp_rva, sizeof ed);
+    IMAGE_EXPORT_DIRECTORY ed;
+    if (!tt_peek_copy(&ed, base + exp_rva, sizeof ed)) return NULL;   /* (another thread may unload it at this moment) */
     if (!ed.NumberOfFunctions || ed.NumberOfFunctions > 0x100000u) return NULL;
     if (!rva_in(img_size, ed.AddressOfFunctions, (uint64_t)ed.NumberOfFunctions * 4u)) return NULL;
 
@@ -1412,49 +1462,34 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
     tt_module *perm = nullptr;
     bool found = false, native_done = false, bad_name = false;
     void *p = NULL;
-    char mod_name[64] = "";
     bool by_name = (uintptr_t)name >> 16;
     if (!h) {
         perm = tt_main_module;
         found = perm != nullptr;
     } else {
-        tt::with_module_by_addr(h, [&](tt_module *m) {
-            if (!m || m->base != (uint8_t *)h || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) return;
-            found = true;
-            if (m->builtin || m == tt_main_module) { perm = m; return; }
-            size_t nlen = 0;
-            if (by_name && !tt_safe_cstrnlen(name, 32768, &nlen)) { bad_name = true; return; }
-            memcpy(mod_name, m->name, sizeof mod_name);
-            const IMAGE_DATA_DIRECTORY *dd = pe_dir(m->base, DIR_EXPORT);
-            if (!dd->Size || !export_dir_ok(m->base, m->size, dd)) { native_done = true; return; }
-            const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)rva(m, dd->VirtualAddress);
-            const DWORD *funcs = (const DWORD *)rva(m, ed->AddressOfFunctions);
-            const DWORD *names = (const DWORD *)rva(m, ed->AddressOfNames);
-            const WORD *ords = (const WORD *)rva(m, ed->AddressOfNameOrdinals);
-            DWORD idx = (DWORD)-1;
-            if (by_name) {
-                size_t cmp_len = nlen + 1;
-                int lo = 0, hi = (int)ed->NumberOfNames - 1;
-                while (lo <= hi) {
-                    int mid = (lo + hi) / 2;
-                    DWORD r = names[mid];
-                    if (r >= m->size) break;
-                    size_t lim = m->size - r;
-                    int c = strncmp(name, (const char *)rva(m, r), cmp_len < lim ? cmp_len : lim);
-                    if (!c && lim < cmp_len) c = 1;
-                    if (!c) { idx = ords[mid]; break; }
-                    if (c < 0) hi = mid - 1; else lo = mid + 1;
+        bool closed;
+        do {
+            closed = native_done = false;
+            tt::with_module_by_addr(h, [&](tt_module *m) {
+                if (!m || m->base != (uint8_t *)h) return;
+                if (m->builtin || m == tt_main_module) {
+                    if (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) return;
+                    found = true;
+                    perm = m;
+                    return;
                 }
-            } else {
-                WORD ord = (WORD)(uintptr_t)name;
-                if (ord >= ed->Base && ord - ed->Base < ed->NumberOfFunctions) idx = ord - ed->Base;
-            }
-            if (idx == (DWORD)-1 || idx >= ed->NumberOfFunctions || !funcs[idx]) { native_done = true; return; }
-            DWORD f = funcs[idx];
-            if (f >= dd->VirtualAddress && f < dd->VirtualAddress + dd->Size) return;   /* forwarder -> loader lock */
-            p = rva(m, f);
-            native_done = true;
-        });
+                found = true;
+                if (by_name && !gpa_name_readable(name)) { bad_name = true; return; }
+                uint32_t f;
+                bool forwarder;
+                int r = by_name ? native_export(m, name, -1, &f, &forwarder) : native_export_ord(m, (WORD)(uintptr_t)name, &f, &forwarder);
+                if (r > 0) {
+                    if (forwarder) return;   /* -> loader lock */
+                    p = rva(m, f);
+                } else closed = r < 0;
+                native_done = true;
+            });
+        } while (closed && closed_page());
     }
     if (bad_name) {
         tt_set_last_nt_error((NTSTATUS)0xC0000005);   /* STATUS_ACCESS_VIOLATION */
@@ -1496,7 +1531,6 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
     if (native_done) {
         /* resolved lock-free above */
     } else if (perm) {
-        memcpy(mod_name, perm->name, sizeof mod_name);
         p = by_name ? tt_get_proc_address(perm, name, 0) : tt_get_proc_address(perm, NULL, (WORD)(uintptr_t)name);
         if (perm->builtin && (HMODULE)perm->base == h) {
             gpa_last = perm;
@@ -1523,13 +1557,15 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
         tt::ScopedLock l(tt_loader_lock);
         tt_module *m = tt::find_module_by_addr_locked(h);
         if (!m || m->base != (uint8_t *)h || (m->builtin && m->refcount <= 0)) { tt_set_last_nt_error((NTSTATUS)0xC0000135); return NULL; }
-        memcpy(mod_name, m->name, sizeof mod_name);
         p = by_name ? tt_get_proc_address(m, name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
     }
     if (!p) {
-        const char *null_h = h ? "" : "NULL = ";   /* a NULL handle is the main module: say which the program passed */
-        if (by_name) TT_TRACE("GetProcAddress(%s%s, %s) -> NULL\n", null_h, mod_name, name);
-        else TT_TRACE("GetProcAddress(%s%s, #%u) -> NULL\n", null_h, mod_name, (unsigned)(uintptr_t)name);
+        if (__builtin_expect(tt_debug, 0)) {
+            const char *null_h = h ? "" : "NULL = ";   /* a NULL handle is the main module: say which the program passed */
+            const tt::module_loc m = tt::locate_module_by_addr(h ? (void *)h : perm ? perm->base : NULL);
+            if (by_name) TT_TRACE("GetProcAddress(%s%s, %s) -> NULL\n", null_h, m.name, name);
+            else TT_TRACE("GetProcAddress(%s%s, #%u) -> NULL\n", null_h, m.name, (unsigned)(uintptr_t)name);
+        }
         if (tt_fwd_loop_err) { tt_fwd_loop_err = false; tt_set_last_nt_error((NTSTATUS)0xC000007B /* STATUS_INVALID_IMAGE_FORMAT -> ERROR_BAD_EXE_FORMAT */); }
         else tt_set_last_nt_error(gpa_not_found_nt(name));
     }

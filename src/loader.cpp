@@ -6671,7 +6671,7 @@ tt_module *tt_load_library(const char *name, DWORD *err) { return tt_load_librar
 
 /* ------------------------------------------------------------------ exports */
 
-static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth, bool program = false);
+static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth, bool program = false, int hint = -1);
 
 /* "dll.name" / "dll.#ord" exported by m. As on Windows the target DLL becomes a dependency of m: loaded
  * (one reference) the first time one of m's forwarders names it, released when m unloads. */
@@ -8290,8 +8290,8 @@ static const char *find_export_owner(const char *group, const char *skip_dll, co
 }
 extern "C" void *tt_crtdll_data_lookup(const char *func);
 /* program: GetProcAddress asks, so a builtin has what its export directory holds, as on Windows; imports and forwarders
- * also find what MinGW's import libraries and Titania's group tables put elsewhere */
-static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth, bool program)
+ * also find what MinGW's import libraries and Titania's group tables put elsewhere. hint: native_export's */
+static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth, bool program, int hint)
 {
     if (m->builtin) {   /* builtin ordinal exports are registered as "#N" */
         char ord[8] = "";
@@ -8462,31 +8462,17 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
         }
         return name ? relay_wrap(fn, m->name, name, 0) : relay_wrap(fn, m->name, NULL, ordinal);
     }
-    const IMAGE_DATA_DIRECTORY *dd = pe_dir(m->base, DIR_EXPORT);
-    /* a directory or table outside the image exports nothing (review R1); O(1) per lookup */
-    if (!dd->Size || !export_dir_ok(m->base, m->size, dd)) return NULL;
-    IMAGE_EXPORT_DIRECTORY *ed = ((IMAGE_EXPORT_DIRECTORY*)rva(m, dd->VirtualAddress));
-    DWORD *funcs = ((DWORD*)rva(m, ed->AddressOfFunctions)), *names = ((DWORD*)rva(m, ed->AddressOfNames));
-    WORD *ords = ((WORD*)rva(m, ed->AddressOfNameOrdinals));
-    DWORD idx = (DWORD)-1;
-    if (name) {
-        size_t nlen = strlen(name) + 1;   /* strcmp reads no more of an export name than this */
-        int lo = 0, hi = (int)ed->NumberOfNames - 1;
-        while (lo <= hi) {   /* export names are sorted */
-            int mid = (lo + hi) / 2;
-            DWORD r = names[mid];
-            if (r >= m->size) break;
-            size_t lim = m->size - r;
-            int c = strncmp(name, (char *)rva(m, r), nlen < lim ? nlen : lim);
-            if (!c && lim < nlen) c = 1;   /* the image ends inside that name */
-            if (!c) { idx = ords[mid]; break; }
-            if (c < 0) hi = mid - 1; else lo = mid + 1;
+    uint32_t f;
+    bool forwarder;
+    if ((name ? native_export(m, name, hint, &f, &forwarder) : native_export_ord(m, ordinal, &f, &forwarder)) <= 0) return NULL;
+    if (forwarder) {
+        std::string to;   /* a copy: its page may be closed at any moment */
+        for (uint8_t c; ; to.push_back((char)c)) {
+            if (f + to.size() >= m->size || !tt_peek_u8(m->base + f + to.size(), &c)) return NULL;
+            if (!c) break;
         }
-    } else if (ordinal >= ed->Base && ordinal - ed->Base < ed->NumberOfFunctions) idx = ordinal - ed->Base;
-    if (idx == (DWORD)-1 || idx >= ed->NumberOfFunctions || !funcs[idx]) return NULL;
-    DWORD f = funcs[idx];
-    if (f >= dd->VirtualAddress && f < dd->VirtualAddress + dd->Size)
-        return rva_str(m->base, m->size, f) ? resolve_forwarder(m, ((const char*)rva(m, f)), depth) : NULL;
+        return resolve_forwarder(m, to.c_str(), depth);
+    }
     return rva(m, f);
 }
 
@@ -8775,26 +8761,34 @@ void tt_loader_commit_deferred_iat(void)
     commit_deferred_iat_slots(slots, exe_base);
 }
 
-/* Does an import that find_export did not find fail the load of its DLL, as on Windows (STATUS_ENTRYPOINT_NOT_FOUND, by
- * ordinal STATUS_ORDINAL_NOT_FOUND)? Only when dep is a DLL of the program's and its export directory has no such entry:
+/* The error with which an import that find_export did not find fails the load of its DLL, as on Windows (STATUS_ENTRYPOINT_NOT_FOUND, by
+ * ordinal STATUS_ORDINAL_NOT_FOUND); 0: it gets a stub. Only when dep is a DLL of the program's and its export directory has no such entry:
  * a DLL that stands for one of Windows' (a builtin, DXVK, NVIDIA's, Wine's) may lack what Windows' has: it gets a stub.
  * So does an entry that is there but leads nowhere: a forwarder to such a DLL, or to a function that another DLL of the
  * program's lacks (Windows fails there, LDR2-2). */
-static __attribute__((noinline, cold)) bool import_must_exist(tt_module *dep, const char *name, WORD ordinal)
+static __attribute__((noinline, cold)) DWORD import_must_exist(tt_module *dep, const char *name, WORD ordinal)
 {
-    if (dep->builtin || dep->steam_redirected || dep->wine_names > 0) return false;
+    export_dir d;
+    if (dep->builtin) return 0;
+    if (!native_export_dir(dep, &d)) return ERROR_NOACCESS;
+    if (dep->steam_redirected || dep->wine_names > 0) return 0;
     char lname[64];
     base_name_lower(tt::module_full_name(dep), lname, sizeof lname, true);
     if (builtin_group(lname, false) || is_direct3d_name(lname) || tt_str_starts(lname, "nvapi") || tt_str_starts(lname, "nvofapi") ||
-        tt_str_starts(lname, "amdxcffx") || (dep->unix_path && tt_wine_builtin_file(dep->unix_path))) return false;
-    const IMAGE_DATA_DIRECTORY *dd = pe_dir(dep->base, DIR_EXPORT);
-    if (!dd->Size || !export_dir_ok(dep->base, dep->size, dd)) return true;
-    const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)rva(dep, dd->VirtualAddress);
-    if (!name) return ordinal < ed->Base || ordinal - ed->Base >= ed->NumberOfFunctions || !((const DWORD *)rva(dep, ed->AddressOfFunctions))[ordinal - ed->Base];
-    const DWORD *names = (const DWORD *)rva(dep, ed->AddressOfNames);
-    for (DWORD i = 0; i < ed->NumberOfNames; i++)   /* each one: a table that is not sorted has it for Windows, which looks at the hint first */
-        if (rva_str(dep->base, dep->size, names[i]) && !strcmp((const char *)rva(dep, names[i]), name)) return false;
-    return true;
+        tt_str_starts(lname, "amdxcffx") || (dep->unix_path && tt_wine_builtin_file(dep->unix_path))) return 0;
+    if (!d.at) return 193;   /* ERROR_BAD_EXE_FORMAT: no export directory (recorded, RUN23 FW 1; a wiped header: run 24) */
+    uint32_t f, r;
+    if (!name) {
+        if (ordinal < d.base || ordinal - d.base >= d.nfuncs) return 182;   /* ERROR_INVALID_ORDINAL */
+        if (!tt_peek_u32(dep->base + d.funcs + (size_t)(ordinal - d.base) * 4, &f)) { export_unreadable(false); return ERROR_NOACCESS; }
+        return f ? 0 : 182;
+    }
+    for (DWORD i = 0; i < d.nnames; i++) {   /* each one: a table that is not sorted may have it */
+        int c = tt_peek_u32(dep->base + d.names + (size_t)i * 4, &r) ? native_export_cmp(dep, name, r) : EXPORT_UNREADABLE;
+        if (c == EXPORT_UNREADABLE) { export_unreadable(false); return ERROR_NOACCESS; }
+        if (!c) return 0;
+    }
+    return ERROR_PROC_NOT_FOUND;
 }
 
 bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
@@ -8839,7 +8833,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
         bool stub_all = !dep && m->steam_redirected;   /* only a client that was redirected (re-check N3) */
         if (!dep && !stub_all) {
             LOAD_LOG("%s: cannot load dependency %s (error %u)\n", m->name, dll, err);
-            if (err_out && (err == ERROR_PROC_NOT_FOUND || err == 182 /* ERROR_INVALID_ORDINAL */)) *err_out = err;   /* what dll's own load failed with */
+            if (err_out && (err == ERROR_PROC_NOT_FOUND || err == 182 /* ERROR_INVALID_ORDINAL */ || err == ERROR_NOACCESS)) *err_out = err;   /* what dll's own load failed with */
             rollback_deps();
             return false;
         }
@@ -8847,6 +8841,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
             void *fn; char fname[96];
             const char *n = NULL;
             WORD ord = 0;
+            export_fault.at = 0;
             if (*ilt >> ord_bit) {
                 ord = (WORD)(*ilt & 0xFFFF);
                 snprintf(fname, sizeof fname, "#%u", ord);
@@ -8854,12 +8849,14 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
             } else {
                 n = (const char *)rva(m, (DWORD)*ilt) + 2;
                 snprintf(fname, sizeof fname, "%s", n);
-                fn = stub_all ? NULL : find_export(dep, n, 0, 0);
+                WORD hint;
+                memcpy(&hint, n - 2, sizeof hint);
+                fn = stub_all ? NULL : find_export(dep, n, 0, 0, false, hint);
             }
             if (!fn) {
-                if (!stub_all && !m->steam_redirected && !tt_list_imports && import_must_exist(dep, n, ord)) {
-                    LOAD_LOG("%s: %s has no function %s\n", m->name, dep->name, fname);
-                    if (err_out) *err_out = n ? ERROR_PROC_NOT_FOUND : 182 /* ERROR_INVALID_ORDINAL */;
+                if (DWORD e = !stub_all && !m->steam_redirected && !tt_list_imports ? export_fault.at ? ERROR_NOACCESS : import_must_exist(dep, n, ord) : 0) {
+                    LOAD_LOG("%s: %s has no function %s (error %u)\n", m->name, dep->name, fname, e);
+                    if (err_out) *err_out = e;
                     rollback_deps();
                     return false;
                 }
