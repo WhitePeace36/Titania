@@ -3411,7 +3411,7 @@ run "wave_1277_diag_vp_sleep_chains (Wave 1277: TITANIA_DEBUG>=1 trace_vp_exec a
     [ ! -s w1277_0_$$.log ] || ok=0
     o1=$(env TITANIA_DEBUG=1 TITANIA_LOG=w1277_1_$$.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1277_diag_vp_sleep_chains.exe 2>/dev/null | tr -d "\015")
     echo "$o1" | grep -qE "^WAVE_1277 OK (x64|i386)$" || ok=0
-    tids=$(echo "$o1" | awk "/^TIDS /{print \$2, \$3}")
+    tids=$(echo "$o1" | awk "/^TIDS /{print \$2 / 4 - 1, \$3 / 4 - 1}")   # as Linux has them (tests/linux_id.h): so the log names them
     tm=$(echo "$tids" | awk "{print \$1}")
     tw=$(echo "$tids" | awk "{print \$2}")
     [ -n "$tm" ] && [ -n "$tw" ] || ok=0
@@ -3482,7 +3482,7 @@ run "wave_1294_display_guid_tname (Wave 1294: unified Control\\Video display GUI
     printf "0xa1\n" > "$td/card0/device/revision"
     o1=$(env TITANIA_DRM_ROOT="$td" TITANIA_DEBUG=1 TITANIA_LOG=w1294_1_$$.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1294_display_guid_tname.exe 2>/dev/null | tr -d "\015")
     echo "$o1" | grep -q "^WAVE_1294_DISPLAY_GUID_TNAME OK$" || ok=0
-    tids=$(echo "$o1" | awk "/^TIDS /{print \$2, \$3}")
+    tids=$(echo "$o1" | awk "/^TIDS /{print \$2 / 4 - 1, \$3 / 4 - 1}")   # as Linux has them (tests/linux_id.h): so the log names them
     tm=$(echo "$tids" | awk "{print \$1}")
     tw=$(echo "$tids" | awk "{print \$2}")
     [ -n "$tm" ] && [ -n "$tw" ] || ok=0
