@@ -1,0 +1,3 @@
+/* a30.h - out() and seen(): the letters of the manifests of the current context (each manifest names a file markX.dll) */
+static __inline void out(const char *b, const char *e) { DWORD n = 0; if (e) n = (DWORD)(e - b); else while (b[n]) n++; WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), b, n, &n, NULL); }
+static __inline char *seen(char *p) { static const char all[] = "PCDKEBMA"; WCHAR n[] = L"mark?.dll"; ACTCTX_SECTION_KEYED_DATA k; HANDLE h = NULL; int i, any = 0; for (i = 0; all[i]; i++) { n[4] = all[i]; k.cbSize = sizeof k; if (FindActCtxSectionStringW(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, n, &k)) { *p++ = all[i]; any = 1; } } if (!any) *p++ = '-'; if (!GetCurrentActCtx(&h)) *p++ = '!'; else if (h) { *p++ = '*'; ReleaseActCtx(h); } return p; }
