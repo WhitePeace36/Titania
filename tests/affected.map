@@ -11195,6 +11195,9 @@ src/actctx.cpp                 ^test_actctx_1440\b
 src/util/guid_hash.h           ^test_actctx_1440\b
 tests/test_actctx_1440.c       ^test_actctx_1440\b
 tests/slow_open.c              ^test_actctx_1440\b
+tests/test_actctx_own_dll.c    ^test_actctx_1440\b
+src/loader.cpp                 ^test_actctx_1440 (inside|ends|files)\b
+src/loader_api.cpp             ^test_actctx_1440 (inside|ends|files)\b
 src/spawn.cpp                  ^test_actctx_1440 start
 src/user32.cpp                 ^test_once_locks_1440 class\b
 src/user32_xlate.cpp           ^test_once_locks_1440 class\b

@@ -199,6 +199,7 @@ void *module_base_by_addr(const void *addr);
 WINAPI void *module_base_by_addr_unchanged(const void *addr);
 void *module_base_by_name(const char *name, bool *redirected, bool sys_only = false);   /* *redirected: a match was skipped as LDRP_REDIRECTED */
 tt_module *module_by_file(const char *real);
+tt_module *module_of_gone_file(const char *path);   /* loaded from there, the file was renamed or deleted since; path: any case */
 void module_unlink(tt_module *m);
 void builtin_listed(tt_module *m, bool on);
 void notify_dll(tt_module *m, ULONG reason);

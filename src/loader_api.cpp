@@ -658,6 +658,7 @@ void tt_loader::module_free(tt_module *m)
 /* after the detach: the module leaves the lists, gives back its TLS slot and is unmapped, then releases what it held
  * outside its unit (the members are going too, possibly freed already) */
 extern "C" void tt_sxs_module_unloaded(const void *base);
+void tt_actctx_release(void *h);   /* src/actctx.cpp */
 static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
 {
     notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
@@ -696,7 +697,10 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
     tt_sxs_module_unloaded(c.base);
     tt_alt_res_unload((HMODULE)c.base);
     tt_unmap_view_local(c.base, true);
-    if (c.ldr) ddag_unlink_and_free(c.ldr->DdagNode);
+    if (c.ldr) {
+        tt_actctx_release(c.ldr->EntryPointActivationContext);   /* (NULL: it has none) */
+        ddag_unlink_and_free(c.ldr->DdagNode);
+    }
     tt_heap_free(c.ldr);
     free(c.unix_path);
     tt_heap_free(c.win_path);
@@ -1046,15 +1050,24 @@ static void *module_base_by_path(const char *name, bool current_only = false)
     if (!b && !current_only && !in_program_dir(name).empty()) return module_base_by_path(name, true);   /* (what ALTERED loaded from the current folder) */
     return b;
 }
-extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name);   /* src/actctx.cpp */
+extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name, bool *missing);   /* src/actctx.cpp */
 /* a DLL an activation context redirected is found by its bare name only while that context (or the program's) is
  * active, as LoadLibrary finds it (tt_load_library): the module mapped from the file the context names */
 static __attribute__((noinline, cold)) void *sxs_module_base(const char *name)
 {
-    char *p = tt_sxs_dll_path(nullptr, name);
+    char *p = tt_sxs_dll_path(nullptr, name, nullptr);
     void *b = p ? module_base_by_path(p) : NULL;
     free(p);
     return b;
+}
+/* the file the context names is not at `path` (sweep442 res): NULL, but one loaded from there before, one of the system or beside the program is found as before (not recorded) */
+static __attribute__((noinline, cold)) void *sxs_gone_base(const char *name, const char *lname, const char *path)
+{
+    if (tt_module *m = module_of_gone_file(path)) return m->base;
+    bool redirected = false;
+    if (void *b = module_base_by_name(lname, &redirected, true)) return b;
+    const std::string at = in_program_dir(name);
+    return at.empty() ? NULL : module_base_by_path(at.c_str());
 }
 static WINAPI __attribute__((noinline, cold)) void trace_gmh(const char *api, const char *name, HMODULE h, const void *ra)
 {
@@ -1103,10 +1116,11 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
     HMODULE h = NULL;
     if (!by_path && !from_apiset) {
         /* (no buffer of a path's size: this runs on the program's stack, of which Windows commits 12 KB at the start) */
-        if (char *sxs_p = tt_sxs_dll_path(nullptr, name)) {
-            h = (HMODULE)module_base_by_path(sxs_p);
+        bool missing = false;
+        if (char *sxs_p = tt_sxs_dll_path(nullptr, name, &missing)) {
+            h = (HMODULE)(missing ? sxs_gone_base(name, lname, sxs_p) : module_base_by_path(sxs_p));
             free(sxs_p);
-            if (!h) {
+            if (!h && !(missing && is_builtin_only(lname))) {   /* (a built-in one is there all the same, as for LoadLibrary) */
                 tt_set_last_error(ERROR_MOD_NOT_FOUND);
                 return NULL;
             }

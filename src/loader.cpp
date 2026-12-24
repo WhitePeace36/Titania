@@ -734,6 +734,12 @@ tt_module *tt_loader::module_by_file(const char *real)
     TT_FOR_EACH_MODULE(m) if (!m->builtin && !module_dying(m) && m->unix_path && !strcmp(m->unix_path, real)) return m;
     return NULL;
 }
+tt_module *tt_loader::module_of_gone_file(const char *path)
+{
+    tt::ModListRead rd;
+    TT_FOR_EACH_MODULE(m) if (!m->builtin && !module_dying(m) && m->unix_path && !strcasecmp(m->unix_path, path)) return m;
+    return NULL;
+}
 static tt_module *builtin_by_lname_locked(const char *lname)
 {
     if (!strcmp(lname, "comctl32")) return __atomic_load_n(&comctl32_v5_mod, __ATOMIC_ACQUIRE);
@@ -5860,7 +5866,7 @@ static void wow64_dll_redirect(char *path, size_t n)
     char found[4096];
     if (*alt && file_exists_ci(alt, path + l + 26, found, sizeof found)) snprintf(path, n, "%s", found);
 }
-extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out, size_t outsz);   /* src/actctx.cpp */
+extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out, size_t outsz, bool *missing);   /* src/actctx.cpp */
 extern "C" void tt_sxs_flush(void);
 static __thread tt_module *sxs_importer;   /* the module whose imports are being resolved (its manifest names assemblies) */
 /* a bare DLL name: the assembly file an activation context redirects it to, else the search order */
@@ -6018,7 +6024,7 @@ bool tt_loader::search_dll(const char *name, char *out, size_t outsz, bool syste
 
 static bool find_dll(const char *name, char *out, size_t outsz)
 {
-    if (!strchr(name, '\\') && !strchr(name, '/') && tt_sxs_find_dll(sxs_importer, name, out, outsz)) return true;
+    if (!strchr(name, '\\') && !strchr(name, '/') && tt_sxs_find_dll(sxs_importer, name, out, outsz, nullptr)) return true;
     return search_dll(name, out, outsz);
 }
 
@@ -6356,7 +6362,8 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     /* A DLL the program has loaded is found before the overrides are read (Wine's order, too): they are in the program's
      * environment, which would be scanned on every LoadLibrary */
     char sxs_path[4096] = "";
-    bool sxs_found = !by_path && !from_apiset && !(builtin_only_dll && known) && tt_sxs_find_dll(sxs_importer, name, sxs_path, sizeof sxs_path);
+    bool sxs_missing = false;
+    bool sxs_found = !by_path && !from_apiset && !(builtin_only_dll && known) && tt_sxs_find_dll(sxs_importer, name, sxs_path, sizeof sxs_path, sxs_importer ? nullptr : &sxs_missing);   /* (an import takes the loaded one: not recorded, as before) */
     const bool by_name = !by_path && !sxs_found && strcmp(lname, "comctl32");
     tt_module *m = NULL;
     if (by_name) {   /* loaded and initialised: no wait for another thread's load */
@@ -6410,13 +6417,16 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     bool ags = !strcmp(lname, TT_64 ? "amd_ags_x64" : "amd_ags_x86");
     if ((ovr == OVR_BUILTIN_ONLY || ovr == OVR_BUILTIN_NATIVE) && builtin_group(lname) && !ags) only_builtin = true;
 
-    bool sxs_redirect = sxs_found && !only_builtin;
+    const bool sxs_gone = sxs_missing && !only_builtin;   /* the module loaded from there, else only the search decides, not one of that name from elsewhere */
+    bool sxs_redirect = sxs_found && !sxs_missing && !only_builtin;
     bool comctl32_v6 = !strcmp(lname, "comctl32") &&
                        ((!by_path && comctl32_v6_active()) || (by_path && strcasestr(name, "winsxs") != nullptr));
     if (comctl32_v6) {
         m = __atomic_load_n(&comctl32_v6_mod, __ATOMIC_ACQUIRE);
     } else if (sxs_redirect) {
         if (char *rp = realpath(sxs_path, NULL)) { m = module_by_file(rp); free(rp); }
+    } else if (sxs_gone) {
+        m = module_of_gone_file(sxs_path);
     } else if (!by_path && !by_name) {
         m = find_live_module_by_name_locked(name, from_apiset);
     }
@@ -9379,10 +9389,29 @@ static const char *reason_name(DWORD reason)
  * as one that points into data, took the process down.) tt::AppCall is taken outside the guard: the guard then
  * notes the lock state of the program's code, sees a lock a Titania function below it holds, and the destructor
  * runs after a caught exception too. */
+void *tt_actctx_of_dll(HMODULE dll);   /* src/actctx.cpp */
+ULONG_PTR tt_actctx_enter_own(void *h);
+void tt_actctx_leave_own(ULONG_PTR cookie);
+void tt_actctx_thread_ends(void);
+/* A DLL with a manifest resource 2 runs its TLS callbacks and its DllMain in the context of that manifest, over whatever is active (Windows:
+ * LDR_DATA_TABLE_ENTRY.EntryPointActivationContext; sweep422 inside). An exception ends in tt_seh_guard, so the context goes away then too. */
+namespace {
+struct OwnContext {
+    ULONG_PTR cookie = 0;
+    explicit OwnContext(const tt_module *m)
+    {
+        void *h = m->ldr ? m->ldr->EntryPointActivationContext : nullptr;
+        if (__builtin_expect(h != nullptr, 0)) cookie = tt_actctx_enter_own(h);
+    }
+    ~OwnContext() { if (__builtin_expect(cookie != 0, 0)) tt_actctx_leave_own(cookie); }
+    OwnContext(const OwnContext &) = delete;
+};
+}
 BOOL tt_loader::call_dllmain(tt_module *m, DWORD reason, void *reserved)
 {
     dllmain_call c = { tt_module_entry(m), m, reason, reserved, TRUE };
     if (!c.ep) return TRUE;
+    OwnContext own(m);
     tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
     DWORD code = 0;
     if (!tt_seh_guard(dllmain_run, &c, nullptr, nullptr, &code)) {
@@ -9405,6 +9434,7 @@ void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
 {
     void *cbs = tls_callbacks(m);
     if (!cbs) return;
+    OwnContext own(m);
     tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
     tls_call c = { m, reason, cbs };
     DWORD code = 0;
@@ -9492,6 +9522,8 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, vo
         if (m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesInitializing, __ATOMIC_RELEASE);
         if (m != tt_main_module && !m->exe_as_library)
             __atomic_fetch_or(&m->ldr->Flags, LDRP_PROCESS_ATTACH_CALLED, __ATOMIC_RELEASE);
+        if (m != tt_main_module && !m->ldr->EntryPointActivationContext && pe_dir(m->base, 2)->Size && (tt_module_entry(m) || tls_callbacks(m)))
+            m->ldr->EntryPointActivationContext = tt_actctx_of_dll((HMODULE)m->base);
     }
     call_tls_callbacks(m, DLL_PROCESS_ATTACH);
     if (m != tt_main_module && tt_module_entry(m)) {
@@ -9561,6 +9593,7 @@ void tt_loader_unlock_for_thread_exit(void)
     bool owns_lock = ((pid_t)__atomic_load_n(&tt_loader_lock.__data.__owner, __ATOMIC_ACQUIRE) == me);
     if (!owns_lock && !tl_attaching_top && !tl_snap_top) return;
     if (!owns_lock) pthread_mutex_lock(&tt_loader_lock);
+    tt_actctx_thread_ends();
     while (tls_attaching_frame *af = tl_attaching_top) {
         tl_attaching_top = af->prev;
         if (af->m) af->m->attaching = false;
@@ -9764,6 +9797,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
             return;
     }
     if (reason == DLL_THREAD_ATTACH) tt_actctx_thread_init();
+    else tt_actctx_thread_ends();
     pthread_mutex_lock(&tt_loader_lock);
     /* Snapshot & pin module refs before invoking DllMain/TLS callbacks: tt_loader_lock is recursive,
      * so a callback calling FreeLibrary could otherwise unlink and free m or m->next mid-walk.

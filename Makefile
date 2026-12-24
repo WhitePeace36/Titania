@@ -848,7 +848,9 @@ $(BUILD)/tests/test_tools_data_1440.exe: | $(BUILD)/tests/list_faults.so
 $(BUILD)/tests/test_affinity_1440.exe: | $(BUILD)/tests/affinity_faults.so
 $(BUILD)/tests/test_curdir_1440.exe: | $(BUILD)/tests/cwd_race.so
 $(BUILD)/tests/test_gl_current_1440.exe: | $(BUILD)/tests/gl_watch.so
-$(BUILD)/tests/test_actctx_1440.exe: | $(BUILD)/tests/slow_open.so $(BUILD)/tests/test_loader_2_dep.dll
+$(BUILD)/tests/test_actctx_1440.exe: | $(BUILD)/tests/slow_open.so $(BUILD)/tests/test_loader_2_dep.dll $(BUILD)/tests/test_loader_2_dll.dll $(BUILD)/tests/test_actctx_own_dll.dll
+$(BUILD)/tests/test_actctx_own_dll.dll: tests/test_actctx_own_dll.c | $(BUILD)/tests
+	$(MINGW) -O2 -s -shared -nostdlib -Wl,-e,$(if $(filter i386,$(ARCH)),_DllMain@12,DllMain) -o $@ $< -lkernel32
 $(BUILD)/tests/test_file_close_1440.exe: TEST_LIBS += -lsetupapi -lshell32 -lurlmon -llz32 -lmsi -lcrypt32 -lgdi32 -lole32 -loleaut32
 $(BUILD)/tests/test_file_close_1440.exe: | $(BUILD)/tests/list_faults.so $(BUILD)/tests/folder_during.so
 $(BUILD)/tests/test_install_data_1440.exe: TEST_LIBS += -lmsi
