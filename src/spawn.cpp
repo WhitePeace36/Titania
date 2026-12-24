@@ -38,6 +38,7 @@
 #include "util/sa_copy.h"
 #include "util/share_hold.h"
 #include "util/win_id.h"
+#include "util/named_object.h"
 extern uint64_t tt_proclist_create_time_ft(DWORD pid);
 bool tt_proc_ours(void);   /* hbroker.cpp */
 #include <errno.h>
@@ -2105,6 +2106,15 @@ bool tt_spawn_console_info(uint32_t *flags_out, int *pcon_w, int *pcon_h)
     return true;
 }
 
+/* all of them (bug: the first 4096, the others were missing in the child) */
+static std::vector<HANDLE> inheritable_handles(void)
+{
+    std::vector<HANDLE> v(4096);
+    int n;
+    while ((n = tt_handle_enum(v.data(), (int)v.size(), true)) == (int)v.size()) v.resize(v.size() * 2);
+    v.resize((size_t)n);
+    return v;
+}
 static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *proc_out = nullptr, tt::Ref *thr_out = nullptr)
 {
     if (opt.has_handle_list) {   /* a handle twice in PROC_THREAD_ATTRIBUTE_HANDLE_LIST: ERROR_INVALID_PARAMETER (Win11 26100) */
@@ -2204,7 +2214,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
             /* PROC_THREAD_ATTRIBUTE_PARENT_PROCESS + bInheritHandles=TRUE inherits inheritable handles from attr_ppid. */
             extern tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *access, DWORD *err, uint8_t *hflags);
             uint32_t cursor = 0;
-            for (uint32_t iter = 0; iter < 4096; iter++) {
+            for (;;) {   /* (hv grows each time) */
                 uint32_t hv = 0;
                 if (tt_hbroker_job((pid_t)opt.attr_ppid, cursor, 0, 0x80000001u /* JOB_SERVE_ENUM_INH */, &hv) || hv <= cursor) break;
                 cursor = hv;
@@ -2232,7 +2242,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
             if (opt.has_handle_list) {
                 hs = opt.handle_list;
             } else {
-                HANDLE buf[4096]; int n = tt_handle_enum(buf, 4096, true); hs.assign(buf, buf + n);
+                hs = inheritable_handles();
             }
             for (HANDLE h : hs) {
                 tt_inherit_entry e; int fd; std::string path;
@@ -4284,11 +4294,9 @@ NTSTATUS job_sec_err_nt(DWORD e)
     default: return tt_sa_status(e, J_INVALID_PARAMETER);
     }
 }
-HANDLE job_handle(tt_object *o, bool inherit, DWORD access, DWORD tracked_override = 0)
+HANDLE job_handle(tt_object *o, bool inherit, DWORD access, DWORD tracked_override, bool counted = true)
 {
-    HANDLE h = tt_handle_alloc_access(o, tracked_override ? tracked_override : (map_job_access(access) | (access & 0x01000000u)));
-    if (h && inherit) tt_handle_set_flags(h, 1, 1);
-    return h;
+    return tt_handle_alloc_counted(o, tracked_override ? tracked_override : (map_job_access(access) | (access & 0x01000000u)), inherit, counted);
 }
 /* Cross-process named job backing file under $XDG_RUNTIME_DIR/titania-jobs/<hash>.job:
  * byte 0 carries F_OFD_SETLK F_RDLCK for the lifetime of every open handle across processes;
@@ -4443,13 +4451,13 @@ NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit,
     if (err) return err == ERROR_INVALID_NAME ? J_OBJECT_NAME_INVALID : J_OBJECT_PATH_NOT_FOUND;
     if (cn) name = cn;
     auto open_existing = [&](tt_object *ex) -> NTSTATUS {
-        if (!is_job(ex)) { tt_object_release(ex); return J_OBJECT_TYPE_MISMATCH; }
-        if (!openif) { tt_object_release(ex); return J_OBJECT_NAME_COLLISION; }
+        if (!is_job(ex)) { tt_object_handle_unpin(ex); return J_OBJECT_TYPE_MISMATCH; }
+        if (!openif) { tt_object_handle_unpin(ex); return J_OBJECT_NAME_COLLISION; }
         DWORD req = map_job_access(access) & ~JOB_ACCESS_TRACKED;
-        if (!req && !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) { tt_object_release(ex); return J_ACCESS_DENIED; }
+        if (!req && !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) { tt_object_handle_unpin(ex); return J_ACCESS_DENIED; }
         DWORD granted_sd = 0;
         if (DWORD se = tt_object_access_check(ex, access, false, &granted_sd)) {
-            tt_object_release(ex);
+            tt_object_handle_unpin(ex);
             return job_sec_err_nt(se);
         }
         DWORD tracked = (access & 0x02000000u) && granted_sd ? (granted_sd | (access & 0x01000000u) | JOB_ACCESS_TRACKED) : 0;
@@ -4462,7 +4470,7 @@ NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit,
     std::vector<BYTE> init_sd;
     if (sa) tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, 'J', sa, &init_sd);
     if (name) {
-        if (tt_object *ex = tt_named_lookup(name)) {
+        if (tt_object *ex = tt_named_open(name)) {
             free(cn);
             return open_existing(ex);
         }
@@ -4514,7 +4522,7 @@ NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit,
             return open_existing(ex);
         }
     }
-    HANDLE h = job_handle(o, inherit, access, tracked);
+    HANDLE h = job_handle(o, inherit, access, tracked, name != NULL);
     if (!h) { tt_object_release(o); return J_NO_MEMORY; }
     *out = h;
     return cross_existed ? J_OBJECT_NAME_EXISTS : J_SUCCESS;
@@ -4525,7 +4533,7 @@ NTSTATUS job_open(HANDLE *out, const char *name, bool inherit, DWORD access)
     char *cn = name && *name ? tt_pns_translate(name, &err) : NULL;
     if (err) return err == ERROR_INVALID_NAME ? J_OBJECT_NAME_INVALID : J_OBJECT_PATH_NOT_FOUND;
     const char *key = cn ? cn : name;
-    tt_object *o = key && *key ? tt_named_lookup(key) : NULL;
+    tt_object *o = key && *key ? tt_named_open(key) : NULL;
     if (!o && key && *key) {
         int sfd = -1, life = -1; job_shm *shm = nullptr; bool existed = false;
         NTSTATUS sst = job_shm_open(key, false, true, {}, &sfd, &shm, &existed, &life);
@@ -4559,12 +4567,12 @@ NTSTATUS job_open(HANDLE *out, const char *name, bool inherit, DWORD access)
     }
     free(cn);
     if (!o) return J_OBJECT_NAME_NOT_FOUND;
-    if (!is_job(o)) { tt_object_release(o); return J_OBJECT_TYPE_MISMATCH; }
+    if (!is_job(o)) { tt_object_handle_unpin(o); return J_OBJECT_TYPE_MISMATCH; }
     DWORD req = map_job_access(access) & ~JOB_ACCESS_TRACKED;
-    if (!req && !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) { tt_object_release(o); return J_ACCESS_DENIED; }
+    if (!req && !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) { tt_object_handle_unpin(o); return J_ACCESS_DENIED; }
     DWORD granted_sd = 0;
     if (DWORD se = tt_object_access_check(o, access, false, &granted_sd)) {
-        tt_object_release(o);
+        tt_object_handle_unpin(o);
         return job_sec_err_nt(se);
     }
     DWORD tracked = (access & 0x02000000u) && granted_sd ? (granted_sd | JOB_ACCESS_TRACKED) : 0;
@@ -5379,11 +5387,9 @@ DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint3
 {
     *out = JOB_OUT;
     if (flags == 0x80000001u /* JOB_SERVE_ENUM_INH */) {
-        HANDLE buf[4096];
-        int n = tt_handle_enum(buf, 4096, true);
         uint32_t next = 0;
-        for (int i = 0; i < n; i++) {
-            uint32_t v = (uint32_t)(uintptr_t)buf[i];
+        for (HANDLE h : inheritable_handles()) {
+            uint32_t v = (uint32_t)(uintptr_t)h;
             if (v > id && (!next || v < next)) next = v;
         }
         *out = next;

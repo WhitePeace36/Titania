@@ -104,7 +104,7 @@ int main(void)
     fill = (HANDLE *)calloc(CAP, sizeof(HANDLE));
     if (!fill) { printf("calloc failed\n"); return 1; }
     if (!fill_table()) {
-        printf("handle table not exhausted after %d handles (not Titania's 65536-slot table): skipping\n", CAP);
+        CHECK(0, "the handle table is not full after %d handles (run_tests.sh ends it at 65536: TT_TEST_HANDLE_BLOCKS=1)", CAP);
         drain_table();
     } else {
         printf("handle table full at %d handles\n", nfill);

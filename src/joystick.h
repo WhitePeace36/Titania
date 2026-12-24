@@ -63,7 +63,8 @@ bool tt_joy_battery_cached(uint32_t id, tt_joy_battery_info *out);
 
 /* force feedback: effect upload (e->id -1 for a new slot; returns the slot or -errno), playback
  * (count 0 stops), erase, and the device-wide FF_GAIN / FF_AUTOCENTER (0..0xffff). The ioctl or write runs
- * without the joystick lock (it may take a USB round trip); a FF_GAIN below 0xffff is restored when the pad closes. */
+ * without the joystick lock (it may take a USB round trip); a FF_GAIN below 0xffff is restored when the pad closes, and one
+ * that another program left is set to full before the first effect of this process. */
 int tt_joy_ff_upload(uint32_t id, struct ff_effect *e);
 int tt_joy_ff_play(uint32_t id, int effect, int count);
 int tt_joy_ff_erase(uint32_t id, int effect);

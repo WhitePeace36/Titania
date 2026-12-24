@@ -7136,6 +7136,7 @@ static WINAPI LONG tt_RegOverridePredefKey(HANDLE k, HANDLE n)
         if (!to) return ERROR_INVALID_HANDLE;
     }
     overrides[v - 0x80000000u] = to;
+    __atomic_add_fetch(&reg_local_gen, 1, __ATOMIC_RELEASE);   /* other keys behind the same names */
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_RegDisablePredefinedCache(void) { TT_REG_CALL; return ERROR_SUCCESS; }

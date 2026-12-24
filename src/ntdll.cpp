@@ -6225,7 +6225,7 @@ static bool remote_handles(DWORD pid, uint64_t start, const tt_handle_table &t, 
     if (!rd(t.stripes, stripes, sizeof stripes)) return false;
     uint32_t n = 0;
     for (uint32_t s = 0; s < TT_HANDLE_STRIPES; s++) n = std::max(n, tt_rd32_le(stripes + s * 64 + t.high_water));
-    n = std::min(n, TT_MAX_HANDLES);
+    n = std::min(n, t.blocks ? TT_MAX_HANDLES : TT_HANDLE_BLOCK);
     auto ptr = [wide](const uint8_t *p) -> uint64_t { return wide ? tt_rd64_le(p) : tt_rd32_le(p); };
     /* a part of the table at a time: the shorter it takes, the less has changed */
     enum : uint32_t { PART = 1024 };
@@ -6233,8 +6233,10 @@ static bool remote_handles(DWORD pid, uint64_t start, const tt_handle_table &t, 
     std::vector<slots> two(2);
     slots *was = &two[0], *now = &two[1];
     uint32_t base = 0, m = 0;
+    uint64_t tab = t.handles, flags = t.flags, access = t.access;   /* of the block that base is in */
     auto read_slots = [&](slots *s) {   /* (a slot's flags and access are written before its object) */
-        return rd(t.handles + (uint64_t)base * t.ptr, s->tab, (size_t)m * t.ptr) && rd(t.flags + base, s->flags, m) && rd(t.access + (uint64_t)base * 4, s->access, (size_t)m * 4);
+        const uint64_t i = base % TT_HANDLE_BLOCK;
+        return rd(tab + i * t.ptr, s->tab, (size_t)m * t.ptr) && rd(flags + i, s->flags, m) && rd(access + i * 4, s->access, (size_t)m * 4);
     };
     /* objects made one after the other lie side by side, but in slots 64 apart (sync.cpp's stripes): in the order of their
      * addresses one read brings many of them */
@@ -6253,6 +6255,12 @@ static bool remote_handles(DWORD pid, uint64_t start, const tt_handle_table &t, 
     const size_t first = out.size();
     bool ok = true;
     for (; ok && base < n; base += PART) {
+        if (base && base % TT_HANDLE_BLOCK == 0) {
+            uint8_t v[8] = {};
+            if (!(ok = rd(t.blocks + (uint64_t)(base / TT_HANDLE_BLOCK) * t.ptr, v, t.ptr))) break;
+            if (!(tab = ptr(v))) { base += TT_HANDLE_BLOCK - PART; continue; }
+            flags = tab + t.block_flags; access = tab + t.block_access;
+        }
         m = std::min<uint32_t>(n - base, PART);
         const size_t part = out.size();
         bool settled[PART] = {}, again = true;
@@ -7203,7 +7211,8 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
             }
 #endif
             tt_vm_mbi v;
-            if (NTSTATUS_ st = tt_vm_status(tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)base, 0, 0, 0, 0, NULL, &v), TT_VM_QUERY)) return st;
+            extern DWORD tt_vm_query_other(pid_t pid, uintptr_t a, tt_vm_mbi *v);   /* kernel32_ext.cpp */
+            if (NTSTATUS_ st = tt_vm_status(tt_vm_query_other(pid, (uintptr_t)base, &v), TT_VM_QUERY)) return st;
             MBI_ m;
             if (!tt_vm_mbi_native(v, &m)) return ST_INVALID_PARAMETER;
             if (!TT_64 && cls == 8) if (NTSTATUS_ pst = probe_out()) return pst;
@@ -10078,6 +10087,7 @@ static WINAPI NTSTATUS_ tt_RtlQueryProcessDebugInformation(ULONG pid, ULONG mask
 }
 
 /* RtlGetProcessPreferredUILanguages / RtlSetProcessPreferredUILanguages / RtlSetThreadPreferredUILanguages */
+unsigned tt_proc_ui_gen;   /* kernel32_ext.cpp: another value, another list of the process */
 namespace {
 constexpr DWORD MUI_RESET_FILTERS_ = 0x1, MUI_LANGUAGE_ID_ = 0x4, MUI_LANGUAGE_NAME_ = 0x8,
     MUI_CONSOLE_FILTER_ = 0x100, MUI_COMPLEX_SCRIPT_FILTER_ = 0x200;
@@ -10179,6 +10189,14 @@ NTSTATUS tt_nt_enumerate_value_key_internal(HANDLE k, ULONG idx, int cls, void *
 NTSTATUS tt_nt_query_key_internal(HANDLE k, int cls, void *buf, ULONG len, ULONG *ret)
 { return (NTSTATUS)nt_query_key_impl(k, cls, buf, len, ret, false); }
 
+/* the process's list for kernel32_ext.cpp, and which one it is */
+int tt_proc_ui_languages(WORD out[5], unsigned *gen)
+{
+    tt::ScopedLock l(proc_ui_lock);
+    *gen = tt_proc_ui_gen;
+    memcpy(out, proc_ui_langs, sizeof proc_ui_langs);
+    return proc_ui_nlangs;
+}
 static WINAPI NTSTATUS_ tt_RtlGetProcessPreferredUILanguages(DWORD flags, ULONG *count, WCHAR *buf, ULONG *size)
 {
     if ((flags & ~(MUI_LANGUAGE_ID_ | MUI_LANGUAGE_NAME_)) ||
@@ -10249,6 +10267,7 @@ static WINAPI NTSTATUS_ tt_RtlSetProcessPreferredUILanguages(DWORD flags, const 
         tt::ScopedLock l(proc_ui_lock);
         proc_ui_nlangs = n;
         if (n > 0) memcpy(proc_ui_langs, langs, (size_t)n * sizeof(WORD));
+        __atomic_store_n(&tt_proc_ui_gen, tt_proc_ui_gen + 1, __ATOMIC_RELEASE);
     }
     if (count) {
         ULONG c = (ULONG)n;

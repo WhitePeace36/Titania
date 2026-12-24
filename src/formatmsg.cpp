@@ -17,6 +17,7 @@
  */
 #include "titania.h"
 #include "module_lookup.h"
+#include "nls.h"
 #include <limits.h>
 #include <string>
 #include <unordered_map>
@@ -154,12 +155,14 @@ const char *system_message(DWORD id)
     if (!s && (id & 0x10000000)) s = table_find(ntdll_messages, sizeof ntdll_messages / sizeof *ntdll_messages, id & ~0x10000000u);
     return s;
 }
-/* the system tables exist in English only; mask to 16-bit LANGID and accept any English sublanguage
- * (en-GB 0x0809, en-AU 0x0C09, en-CA 0x1009, etc.), matching Windows/Wine primary-language fallback */
+/* The system tables exist in English only; mask to 16-bit LANGID and accept any English sublanguage
+ * (en-GB 0x0809, en-AU 0x0C09, en-CA 0x1009, etc.), and the display language Titania reports: a Windows in that
+ * language has the texts, so a program that asks for them gets the English ones, not an empty error text. */
 bool english_ok(DWORD lang)
 {
     WORD primary = (WORD)lang & 0x3FF;
-    return primary == 0 /* LANG_NEUTRAL / USER_DEFAULT / SYSTEM_DEFAULT */ || primary == 9 /* LANG_ENGLISH */;
+    return primary == 0 /* LANG_NEUTRAL / USER_DEFAULT / SYSTEM_DEFAULT */ || primary == 9 /* LANG_ENGLISH */ ||
+           (WORD)lang == (WORD)tt_nls_lcid(tt_nls_ui());   /* (not its sister languages: recorded, 0809 on en-US is 15100) */
 }
 
 template <typename F> F k32(const char *name) { return (F)tt_builtin_lookup("kernel32", name); }
@@ -842,7 +845,7 @@ static WINAPI NTSTATUS tt_RtlFormatMessageEx(LPCWSTR src, ULONG max_width, BOOLE
     NTSTATUS pst = 0;
     if (!src) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
     size_t slen = 0;
-    if (!tt_safe_wcsnlen(src, 65536, &slen)) return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
+    if (!tt_safe_cwcsnlen(src, 0x3FFFFFFF, &slen)) return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
     std::u16string msg((const char16_t *)src, slen);
     DWORD fm_flags = (ignore_inserts ? 0x200u : 0u) | (is_array ? 0x2000u : 0u);
     args_t a = { nullptr, nullptr, {}, is_array != 0 };

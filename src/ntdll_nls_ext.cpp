@@ -921,7 +921,8 @@ static WINAPI NTSTATUS tt_RtlpQueryDefaultUILanguage(USHORT *lang, BOOLEAN syste
 {
     NTSTATUS st = ST_SUCCESS;
     if (!lang) return ST_INVALID_PARAMETER;
-    const tt_nls_locale *loc = system ? tt_nls_user() : tt_nls_ui();
+    (void)system;   /* one display language: GetSystemDefaultUILanguage and GetUserDefaultUILanguage are the same here */
+    const tt_nls_locale *loc = tt_nls_ui();
     USHORT id = (USHORT)(tt_nls_lcid(loc) & 0xFFFFu);
     if (!tt_probe_write_val(lang, id, &st)) return st;
     return ST_SUCCESS;
@@ -1552,9 +1553,9 @@ static WINAPI NTSTATUS tt_RtlpGetSystemDefaultUILanguage(USHORT *lang)
 }
 static WINAPI NTSTATUS tt_RtlpGetUserOrMachineUILanguage4NLS(BOOLEAN machine, ULONG flags, ULONG *lang)
 {
-    (void)flags;
+    (void)machine; (void)flags;
     if (!lang) return ST_INVALID_PARAMETER;
-    *lang = tt_nls_lcid(machine ? tt_nls_user() : tt_nls_ui());
+    *lang = tt_nls_lcid(tt_nls_ui());
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlpInitializeLangRegistryInfo(void **info)

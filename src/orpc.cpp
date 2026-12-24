@@ -30,6 +30,8 @@
 #include "util/flock_ns.h"
 #include "util/io_threads.h"
 #include "util/random.h"
+#include "util/sent_messages.h"
+#include "util/unwind_undo.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -56,6 +58,7 @@ extern "C" void tt_extconn_acquire(tt::IUnknown *identity, const GUID &iid);
 extern "C" void tt_extconn_release(tt::IUnknown *identity, const GUID &iid);
 
 long tt_com_apartment(void);   /* misc.cpp */
+bool tt_process_is_shutting_down(void);   /* process_thread.cpp */
 void tt_orpc_put_byref_args(Wr &w, const void *dp, const Ctx &c);   /* orpc_types.cpp */
 void tt_orpc_get_byref_args(Rd &r, void *dp, const Ctx &c);
 tt::IUnknown *tt_com_remote_class(const GUID &clsid, const GUID &iid, long *apt, HRESULT *hr);   /* com_runtime.cpp */
@@ -362,12 +365,14 @@ LRESULT WINAPI apt_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 /* this helper window's procedure as a program reads it (GetWindowLongPtr): a thunk in the owning DLL's image */
 TT_IMAGE_PROCS("ole32", wndproc_apt, (void *)apt_wndproc)
 TT_IMAGE_PROCS("combase", wndproc_apt_cb, (void *)apt_wndproc)
-/* the calling thread's STA record (made when the apartment first exports an object) */
+/* the calling thread's STA record (made when the apartment first exports an object or waits for a call) */
 Apt *sta_here(void)
 {
     if (my_apt) return my_apt;
     long id = tt_com_apartment();
-    if (id <= 0) return nullptr;
+    if (id <= 0 || tt_process_is_shutting_down()) return nullptr;   /* (a window's locks may belong to a thread that was ended) */
+    static __thread bool making;   /* a WH_CBT hook sees the window below made: its own COM call must not make another (CWR-3) */
+    if (making) return nullptr;
     static bool ole32_loaded;
     if (!__atomic_load_n(&ole32_loaded, __ATOMIC_ACQUIRE)) {
         if (tt_load_library("ole32.dll", nullptr))
@@ -379,8 +384,13 @@ Apt *sta_here(void)
     struct WNDCLASSW_ { UINT style; void *proc; int cbc, cbw; HINSTANCE inst; HICON icon; HCURSOR cur; HBRUSH bg; const WCHAR *menu, *name; } wc = {};
     wc.proc = (void *)apt_wndproc; wc.name = cls;
     fn<WORD (WINAPI *)(const WNDCLASSW_ *)>("user32", "RegisterClassW")(&wc);   /* fails harmlessly when registered */
-    a->hwnd = fn<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)>("user32", "CreateWindowExW")(
-        0, cls, name, 0, 0, 0, 0, 0, (HWND)(LONG_PTR)-3 /* HWND_MESSAGE */, nullptr, nullptr, nullptr);
+    {
+        tt::UnwindUndo on_unwind(&making, [](void *m) { *(bool *)m = false; });   /* the hook may longjmp */
+        making = true;
+        a->hwnd = fn<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)>("user32", "CreateWindowExW")(
+            0, cls, name, 0, 0, 0, 0, 0, (HWND)(LONG_PTR)-3 /* HWND_MESSAGE */, nullptr, nullptr, nullptr);
+        making = false;
+    }
     tt::ScopedLock l(apts_lock);
     apts.push_back(a);
     my_apt = a;
@@ -867,6 +877,9 @@ void pump_sent(void)
     struct { HWND h; UINT m; WPARAM w; LPARAM l; DWORD t; LONG x, y; DWORD priv; } msg;
     peek(&msg, nullptr, 0, 0, 0 /* PM_NOREMOVE */ | 0x00400000 /* PM_QS_SENDMESSAGE */);
 }
+/* the record a wait of this thread needs: none is made while no other thread can call into it or send to it (no message
+ * queue), nor with a region lock held (the launch lock: what is handled meanwhile runs the program's code) */
+Apt *sta_for_wait(void) { return my_apt || tt_nosuspend || !tt::can_get_sent_messages() ? my_apt : sta_here(); }
 /* a request and its reply; an STA thread runs calls into its apartment while it waits */
 HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint32_t method, uint32_t aux, Hdr *rh, Rd *rr, TConn **used)
 {
@@ -874,7 +887,7 @@ HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint
     if (!c) return RPC_S_SERVER_UNAVAILABLE_;
     c->busy = true;
     if (!send_msg(c->c.fd, w, type, oid, iid, method, aux, 0)) { conn_drop(c); return RPC_S_SERVER_UNAVAILABLE_; }
-    Apt *a = my_apt;
+    Apt *a = sta_for_wait();   /* bug (SCM-1): one that had exported nothing handled no sent messages */
     if (a && c->c.have == c->c.used) {
         /* Windows' modal loop: incoming COM calls and messages other threads send to this thread's windows
          * run while it waits (bug, review 103 F10: a SendMessage to the waiting STA deadlocked). A sent
@@ -882,6 +895,7 @@ HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint
         tt_thread *me = tt_current();
         if (me) __atomic_store_n(&me->msg_wake_fd1, a->efd + 1, __ATOMIC_SEQ_CST);
         a->waits++;
+        pump_sent();   /* those sent before the eventfd was set woke nobody */
         for (;;) {
             /* an incoming call may end the apartment (CoUninitialize): its eventfd is not polled then, and
              * the record stays until this wait is over (review 103 R4) */

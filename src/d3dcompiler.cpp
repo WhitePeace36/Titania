@@ -19,6 +19,7 @@
  * HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND) and the runtime logs why once.
  */
 #include "d3dcompiler_int.h"
+#include "util/close_error.h"
 #include "util/endian.h"
 #include "com.h"
 #include <algorithm>
@@ -1115,9 +1116,9 @@ static WINAPI HRESULT tt_D3DWriteBlobToFile(ID3DBlob_ *blob, const WCHAR *file, 
     if (h == INVALID_HANDLE_VALUE) return hr_from_win32(gle());
     DWORD done = 0, n = (DWORD)blob->GetBufferSize();
     BOOL ok = !n || wf(h, blob->GetBufferPointer(), n, &done, nullptr);
-    DWORD e = ok ? 0 : gle();
+    DWORD e = ok ? tt_handle_close_error(h) : gle();
     ch(h);
-    return ok && done == n ? S_OK : hr_from_win32(e ? e : 29 /* ERROR_WRITE_FAULT */);
+    return ok && done == n && !e ? S_OK : hr_from_win32(e ? e : 29 /* ERROR_WRITE_FAULT */);
 }
 
 /* ---- D3DCompressShaders / D3DDecompressShaders (zlib-backed lossless shader bundle) ---- */

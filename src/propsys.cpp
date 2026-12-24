@@ -4797,7 +4797,7 @@ static WINAPI HRESULT tt_InitPropVariantFromStrRet(void *pstrret_raw, const void
     if (sr->uType == 0 /* STRRET_WSTR */) {
         if (!sr->pOleStr) return E_INVALIDARG_;
         size_t len = 0;
-        if (!tt_safe_wcsnlen(sr->pOleStr, 65536, &len)) return E_INVALIDARG_;
+        if (!tt_safe_cwcsnlen(sr->pOleStr, 0x3FFFFFFF, &len)) return E_INVALIDARG_;
         WCHAR *copy = (WCHAR *)co_alloc((len + 1) * sizeof(WCHAR));
         if (!copy) return E_OUTOFMEMORY_;
         if (len) memcpy(copy, sr->pOleStr, len * sizeof(WCHAR));
@@ -4818,7 +4818,7 @@ static WINAPI HRESULT tt_InitPropVariantFromStrRet(void *pstrret_raw, const void
         return E_INVALIDARG_;
     }
     size_t clen = 0;
-    if (!tt_safe_strnlen(csrc, 1, 65536, &clen)) return E_INVALIDARG_;
+    if (!tt_safe_cstrnlen(csrc, 0x3FFFFFFF, &clen)) return E_INVALIDARG_;
     int wneed = clen ? tt_acp_to_utf16(csrc, (int)clen, nullptr, 0) : 0;
     if (wneed < 0) wneed = 0;
     WCHAR *copy = (WCHAR *)co_alloc(((size_t)wneed + 1) * sizeof(WCHAR));
@@ -4850,7 +4850,7 @@ static WINAPI HRESULT tt_InitPropVariantFromPropVariantVectorElem(const PROPVARI
             if (!tt_mem_readable(arr + iElem, sizeof(WCHAR *))) return E_INVALIDARG_;
             const WCHAR *s = arr[iElem];
             size_t len = 0;
-            if (s && !tt_safe_wcsnlen(s, 65536, &len)) return E_INVALIDARG_;
+            if (s && !tt_safe_cwcsnlen(s, 0x3FFFFFFF, &len)) return E_INVALIDARG_;
             WCHAR *copy = (WCHAR *)co_alloc((len + 1) * sizeof(WCHAR));
             if (!copy) return E_OUTOFMEMORY_;
             if (len) memcpy(copy, s, len * sizeof(WCHAR));
@@ -5060,7 +5060,7 @@ static WINAPI HRESULT tt_InitVariantFromStringArray(const WCHAR *const *strs, UL
         for (ULONG i = 0; i < cElems; i++) {
             const WCHAR *s = strs[i];
             size_t len = 0;
-            if (s && !tt_safe_wcsnlen(s, 65536, &len)) { sa_unaccess(psa); sa_destroy(psa); return E_INVALIDARG_; }
+            if (s && !tt_safe_cwcsnlen(s, 0x3FFFFFFF, &len)) { sa_unaccess(psa); sa_destroy(psa); return E_INVALIDARG_; }
             dst[i] = bstr_alloc_len(s ? s : (const WCHAR *)u"", (UINT)len);
             if (!dst[i]) { sa_unaccess(psa); sa_destroy(psa); return E_OUTOFMEMORY_; }
         }
@@ -5538,7 +5538,7 @@ static WINAPI HRESULT tt_StgSerializePropVariant(const PROPVARIANT *ppropvar, vo
     }
     case VT_LPWSTR: {
         size_t len = 0;
-        if (v.pwszVal && !tt_safe_wcsnlen(v.pwszVal, 65536, &len)) return E_INVALIDARG_;
+        if (v.pwszVal && !tt_safe_cwcsnlen(v.pwszVal, 0x3FFFFFFF, &len)) return E_INVALIDARG_;
         uint32_t chars = (uint32_t)(len + 1);
         push_u32(chars);
         if (len) {

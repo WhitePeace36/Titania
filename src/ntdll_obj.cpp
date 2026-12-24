@@ -27,6 +27,7 @@
 #include "util/wow64_out.h"
 #include "util/live_thread.h"
 #include "util/win_id.h"
+#include "util/named_object.h"
 #include "nt_internal.h"
 #include "display.h"
 #include "fingerprint.h"
@@ -2850,33 +2851,31 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
     DWORD rights = keyed_rights(access) | (access & 0x01000000u);
     if (name) {
         o->name = cn ? cn : strdup(name);
-        tt_object *ex = refused ? tt_named_lookup(name) : tt_named_insert(o);
+        tt_object *ex = refused ? tt_named_open(name) : tt_named_insert(o);
         if (refused && !ex) { tt_object_release(o); return ntobj_sec_err_to_nt(refused); }
         if (ex) {
             tt_object_release(o);
             bool keyed = ex->type == TT_OBJ_CUSTOM && ex->u.custom.kind == KEYED_KIND;
-            if (!keyed) { tt_object_release(ex); return ST_OBJECT_TYPE_MISMATCH; }
-            if (!(oa_copy.Attributes & OBJ_OPENIF)) { tt_object_release(ex); return ST_OBJECT_NAME_COLLISION; }
-            if (!access) { tt_object_release(ex); return ST_ACCESS_DENIED; }
+            if (!keyed) { tt_object_handle_unpin(ex); return ST_OBJECT_TYPE_MISMATCH; }
+            if (!(oa_copy.Attributes & OBJ_OPENIF)) { tt_object_handle_unpin(ex); return ST_OBJECT_NAME_COLLISION; }
+            if (!access) { tt_object_handle_unpin(ex); return ST_ACCESS_DENIED; }
             extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
             DWORD req = keyed_rights(access) & ~0x00800000u;
             DWORD check_mask = (access & 0x02000000u) ? access : (req | (access & 0x0DE00000u) | (access & ~0x001F0003u & 0x00FFFFFFu));
             DWORD granted_sd = 0;
             if (DWORD se = tt_object_access_check(ex, check_mask, false, &granted_sd)) {
-                tt_object_release(ex);
+                tt_object_handle_unpin(ex);
                 return ntobj_sec_err_to_nt(se);
             }
             DWORD ex_rights = ((access & 0x02000000u) && granted_sd) ? (granted_sd | 0x00800000u) : rights;
-            HANDLE h = tt_handle_alloc_access(ex, ex_rights);
+            HANDLE h = tt_handle_alloc_counted(ex, ex_rights, (oa_copy.Attributes & OBJ_INHERIT) != 0);
             if (!h) { tt_object_release(ex); return ST_NO_MEMORY; }
-            if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
             memcpy(out, &h, sizeof h);
             return ST_OBJECT_NAME_EXISTS;
         }
     }
-    HANDLE h = tt_handle_alloc_access(o, rights);
+    HANDLE h = tt_handle_alloc_counted(o, rights, oa && (oa_copy.Attributes & OBJ_INHERIT), name != NULL);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    if (oa && (oa_copy.Attributes & OBJ_INHERIT)) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return ST_SUCCESS;
 }
@@ -2893,25 +2892,24 @@ static WINAPI NTSTATUS tt_NtOpenKeyedEvent(HANDLE *out, ACCESS_MASK access, cons
     DWORD err = 0;
     char *cn = tt_pns_translate(u, &err);
     if (err) return ST_OBJECT_PATH_NOT_FOUND;
-    tt_object *o = tt_named_lookup(cn ? cn : u.c_str());
+    tt_object *o = tt_named_open(cn ? cn : u.c_str());
     free(cn);
     if (!o) return ST_OBJECT_NAME_NOT_FOUND;
-    if (o->type != TT_OBJ_CUSTOM || o->u.custom.kind != KEYED_KIND) { tt_object_release(o); return ST_OBJECT_TYPE_MISMATCH; }
+    if (o->type != TT_OBJ_CUSTOM || o->u.custom.kind != KEYED_KIND) { tt_object_handle_unpin(o); return ST_OBJECT_TYPE_MISMATCH; }
     ACCESS_MASK mapped = keyed_rights(access);
     DWORD req = mapped & ~0x00800000u;
-    if (!req && !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) { tt_object_release(o); return ST_ACCESS_DENIED; }
+    if (!req && !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) { tt_object_handle_unpin(o); return ST_ACCESS_DENIED; }
     extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
     DWORD check_mask = (access & 0x02000000u) ? access : (req | (access & 0x0DE00000u) | (access & ~0x001F0003u & 0x00FFFFFFu));
     DWORD granted_sd = 0;
     if (DWORD se = tt_object_access_check(o, check_mask, false, &granted_sd)) {
-        tt_object_release(o);
+        tt_object_handle_unpin(o);
         return se == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ ? (NTSTATUS)0xC0000061 : ST_ACCESS_DENIED;
     }
     if ((access & 0x02000000u) && granted_sd) mapped = granted_sd | 0x00800000u;
     else if (access & 0x01000000u) mapped |= 0x01000000u;
-    HANDLE h = tt_handle_alloc_access(o, mapped);
+    HANDLE h = tt_handle_alloc_counted(o, mapped, (oa_copy.Attributes & OBJ_INHERIT) != 0);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return ST_SUCCESS;
 }

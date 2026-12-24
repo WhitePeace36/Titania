@@ -13,6 +13,7 @@
  * also restores the product it removed.
  */
 #include "msi.h"
+#include "util/close_error.h"
 #include "util/random.h"
 #include "util/readdir.h"
 #include "util/xattr_copy.h"
@@ -157,7 +158,8 @@ bool rb_reg_tree(HKEY_ root, const ustr &key, DWORD view)
 
 /* ------------------------------------------------------------------ files and folders */
 
-static bool copy_file(const std::string &from, const std::string &to, mode_t mode)
+/* synced: from is deleted next. False: errno, and to is gone */
+static bool copy_file(const std::string &from, const std::string &to, mode_t mode, bool synced = false)
 {
     int in;
     do { in = open(from.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC); } while (in < 0 && errno == EINTR);
@@ -189,6 +191,7 @@ static bool copy_file(const std::string &from, const std::string &to, mode_t mod
         struct stat st;
         if (!fstat(in, &st)) { struct timespec ts[2] = { st.st_atim, st.st_mtim }; futimens(out, ts); }
         tt_copy_xattrs(in, out);
+        if ((synced && (errno = tt_fd_sync(out, true))) || (errno = tt_fd_close_error(out))) ok = false;
     }
     close(in);
     if (out >= 0) close(out);
@@ -298,11 +301,17 @@ void rb_sweep()
     close(rfd);
     rmdir(root.c_str());
 }
-static void move_back(const std::string &b, const std::string &u, mode_t mode)
+/* b takes the place of u, whatever is there now. The last copy goes last: a rollback that finds no room, or dies on the way, leaves it in
+ * Config.Msi itself, where no installation sweeps files */
+static void move_back(std::string b, const std::string &u, mode_t mode)
 {
     if (!rename(b.c_str(), u.c_str())) return;
-    if (copy_file(b, u, mode)) unlink(b.c_str());
-    else rb_log("%s could not be restored (errno %d)", u.c_str(), errno);
+    std::string kept = b;
+    kept[b.rfind('/')] = '-';
+    if (!rename(b.c_str(), kept.c_str())) b = kept;
+    unlink(u.c_str());
+    if (copy_file(b, u, mode, true)) unlink(b.c_str());
+    else rb_log("%s could not be restored (errno %d), it is kept as %s", u.c_str(), errno, b.c_str());
 }
 
 bool rb_file(const ustr &win, bool keep)
@@ -318,14 +327,20 @@ bool rb_file(const ustr &win, bool keep)
     }
     if (!S_ISREG(st.st_mode)) return false;
     std::string d = backup_dir(j);
-    if (d.empty()) return false;
     std::string b = d + "/" + std::to_string(j->backups.size()) + ".rbf";
     bool moved = false;
-    if (!keep && !rename(u.c_str(), b.c_str())) moved = true;
-    else if (!copy_file(u, b, st.st_mode)) return false;
+    auto save = [&] { return (moved = !keep && !rename(u.c_str(), b.c_str())) || copy_file(u, b, st.st_mode); };
+    if (d.empty() || !save()) {   /* no room there: beside the file, where a move needs none */
+        b = u + ".XXXXXX.rbf";
+        const int fd = mkostemps(b.data(), 4, O_CLOEXEC);
+        if (fd < 0) return false;
+        (void)!fchmod(fd, st.st_mode & 07777);
+        close(fd);
+        if (!save()) { unlink(b.c_str()); return false; }
+    }
     j->backups.push_back(b);
     mode_t mode = st.st_mode;
-    j->undo.push_back([u, b, mode]() { unlink(u.c_str()); move_back(b, u, mode); });
+    j->undo.push_back([u, b, mode]() { move_back(b, u, mode); });
     return moved;
 }
 void rb_dir_created(const ustr &win)
@@ -362,6 +377,7 @@ void rb_replay(Journal &j, Package *log)
     u.swap(j.undo);
     for (auto it = u.rbegin(); it != u.rend(); ++it) (*it)();
     u.clear();
+    j.backups.clear();   /* what is still there could not be restored */
     clear(j);
     journal = prev;
     replaying = prev_log;

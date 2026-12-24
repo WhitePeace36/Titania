@@ -3997,6 +3997,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
                 total += (uint64_t)r;
             }
             if (hr >= 0 && ftruncate(out_fd, (off_t)total) != 0) hr = E_FAIL;
+            if (tt_fd_close_error(out_fd) && hr >= 0) hr = E_FAIL;
             ::close(out_fd);
             ::close(in_fd);
             if (hr >= 0) __atomic_store_n(&save_pct_, 100u, __ATOMIC_RELEASE);

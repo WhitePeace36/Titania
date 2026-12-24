@@ -14,6 +14,7 @@
 #include "util/told_version.h"
 #include "util/traced.h"
 #include "util/pe_view.h"
+#include "util/res_lang.h"
 #include "util/str_conv.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -71,7 +72,7 @@ bool read_version_resource(const char *path, std::vector<uint8_t> &out, bool *ha
     uint64_t root = 0;
     if (!tt_pe_rva_to_off_raw_sections(sec_raw.data(), nsec, fsize, res_rva, &root)) { close(fd); return false; }
 
-    /* type 16 (RT_VERSION) -> first name -> first language */
+    /* type 16 (RT_VERSION) -> first name -> the language FindResource takes */
     auto find_entry = [&](uint64_t dir, bool by_id, uint32_t id, uint64_t *child) -> bool {
         if (dir > fsize || fsize - dir < 16) return false;
         uint8_t hdr[16];
@@ -119,6 +120,15 @@ bool read_version_resource(const char *path, std::vector<uint8_t> &out, bool *ha
     if (!find_entry(t, false, 0, &n) || !find_entry(n, false, 0, &l)) {
         close(fd);
         return false;
+    }
+    uint16_t count[2];   /* names and numbers: more than one language */
+    if (pread_all(fd, count, sizeof count, n + 12) && count[0] + count[1] > 1 && (count[0] + count[1]) * 8ull <= fsize - n - 16) {
+        struct entry { uint32_t Name, OffsetToData; };
+        std::vector<entry> e((size_t)count[0] + count[1]);
+        if (pread_all(fd, e.data(), e.size() * sizeof(entry), n + 16)) {
+            uint32_t rel = tt::res_pick_language(e.data(), (uint32_t)e.size(), 0)->OffsetToData & 0x7FFFFFFFu;
+            if (rel <= fsize - root) l = root + rel;
+        }
     }
     if (l > fsize || fsize - l < 8) { close(fd); return false; }
     uint32_t data_hdr[2] = {};

@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include "linux_id.h"
 
 static int g_fail;
 #define CHECK(cond, fmt, ...) do { DWORD gle_ = GetLastError(); if (!(cond)) { if (g_fail++ < 20) \
@@ -86,7 +87,7 @@ static void calls(void)
     HANDLE other = start(g_self, args, FALSE, 0);   /* (a session has its service processes: never alone) */
     CHECK(other && came(up, other), "the other process");
     if (GetEnvironmentVariableA("TT_FILE_CALLS", to, sizeof to)) {
-        snprintf(win, sizeof win, "Z:%s.%lu", to, GetCurrentProcessId());
+        snprintf(win, sizeof win, "Z:%s.%lu", to, linux_id(GetCurrentProcessId())   /* file_calls.c names it by getpid() */);
         HANDLE f = CreateFileA(win, GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
         HANDLE m = CreateFileMappingW(f, NULL, PAGE_READWRITE, 0, 0, NULL);
         count = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);

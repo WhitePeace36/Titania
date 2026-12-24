@@ -6781,11 +6781,12 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
     return err;
 }
 /* another process's answer as our MEMORY_BASIC_INFORMATION: false when it lies beyond what we can address (a 32-bit
- * caller, a 64-bit target) */
+ * caller, a 64-bit target: the last region ends at FFFF0000 and the walk there, Win11 26100, RUN22 part FK 1; bug: it ended
+ * at 4 GB, base + size was 0 and the program started again) */
 bool tt_vm_mbi_native(const tt_vm_mbi &v, void *out)
 {
     MEMORY_BASIC_INFORMATION *m = (MEMORY_BASIC_INFORMATION *)out;
-    const uint64_t top = (uint64_t)UINTPTR_MAX;
+    const uint64_t top = TT_64 ? (uint64_t)UINTPTR_MAX : 0xFFFEFFFFu;
     if (!m || v.base > top) return false;
     memset(m, 0, sizeof *m);
     m->BaseAddress = (void *)(uintptr_t)v.base; m->AllocationBase = (void *)(uintptr_t)(v.alloc_base <= top ? v.alloc_base : 0);
@@ -6799,6 +6800,7 @@ bool tt_k32_wow64_host_mod_at(HANDLE p, pid_t pid, const void *addr,
                               WCHAR *wpath_out, size_t wpath_cap,
                               void *mbi_out);   /* kernel32_ext.cpp */
 #endif
+DWORD tt_vm_query_other(pid_t pid, uintptr_t a, tt_vm_mbi *v);   /* kernel32_ext.cpp */
 static inline __attribute__((always_inline)) SIZE_T virtual_query_ex_call(HANDLE p, const void *a, MEMORY_BASIC_INFORMATION *m, SIZE_T l, const void *ra)
 {
     LONG_PTR pv = (LONG_PTR)p;
@@ -6823,7 +6825,7 @@ static inline __attribute__((always_inline)) SIZE_T virtual_query_ex_call(HANDLE
     }
 #endif
     tt_vm_mbi v;
-    if (DWORD e = tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)a, 0, 0, 0, 0, NULL, &v)) { tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY)); return 0; }
+    if (DWORD e = tt_vm_query_other(pid, (uintptr_t)a, &v)) { tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY)); return 0; }
     if (!tt_vm_mbi_native(v, m)) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return 0; }
     if (ra && tt_debug >= 2) tt_trace_query_vm_ok("VirtualQueryEx", p, a, 0, m, sizeof *m, nullptr, ra);
     return sizeof *m;

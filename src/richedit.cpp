@@ -6930,7 +6930,9 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
             }
             off += wrote;
         }
+        const DWORD late = tt_handle_close_error(hf);
         CloseHandle_(hf);
+        if (late) return (HRESULT)(0x80070000u | late);
         if (ed) ed->modified = false;
         return S_OK;
     }

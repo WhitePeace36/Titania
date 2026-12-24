@@ -248,8 +248,8 @@ int16_t level(double x) { return (int16_t)lround(clamp(x, -1, 1) * 0x7FFF); }
 double slope(double c) { return c != c ? 0 : atan(c) / M_PI_2; }
 uint16_t ulevel(double x) { return (uint16_t)lround(clamp(x, 0, 1) * 0x7FFF); }
 double length(Vector3 v) { double l = sqrt((double)v.X * v.X + (double)v.Y * v.Y + (double)v.Z * v.Z); return l != l ? 0 : l; }
-/* the direction of a force along (x, y), as src/dinput.cpp's cartesian directions: evdev measures the angle of
- * the force's origin from "down" (0 = pushing up, 0x4000 = from the left... pushing right is 0xC000) */
+/* the evdev direction (linux/input.h: 0 down, 0x4000 left, 0x8000 up, 0xC000 right) of a force that pushes along (x, y), +x
+ * right and +y down. Half a turn from DirectInput's angle, which says where a force comes from (src/dinput.cpp ff_direction) */
 uint16_t direction(double x, double y)
 {
     double deg = atan2(x, -y) * 180 / M_PI;

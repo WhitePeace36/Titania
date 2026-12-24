@@ -3342,7 +3342,7 @@ static WINAPI void tt_SnmpSvcReportEvent(DWORD nMsgId, DWORD cSubStrings, const 
 static WINAPI DWORD tt_SnmpUtilStrlenW(const WCHAR *s)
 {
     size_t n = 0;
-    if (!s || !tt_safe_wcsnlen(s, 65536, &n)) return 0;
+    if (!s || !tt_safe_cwcsnlen(s, 0x3FFFFFFF, &n)) return 0;
     return (DWORD)n;
 }
 
