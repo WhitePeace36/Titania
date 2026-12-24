@@ -2161,6 +2161,7 @@ static NTSTATUS win_stack_alloc(void **base, SIZE_T rsv, SIZE_T com, ULONG_PTR z
     return st && room > TT_STACK_ROOM_LEAST ? tt_vm_stack_alloc(base, rsv, com, zero_bits, TT_STACK_ROOM_LEAST) : st;
 }
 size_t tt_program_stack_reserve, tt_program_stack_commit;
+bool tt_program_nx;   /* the program is linked with /NXCOMPAT: DEP is on for a 32-bit one (seh32.cpp) */
 NTSTATUS tt_program_stack_now(SIZE_T *rsv, SIZE_T *com)
 {
     if (!tt_main_module || (*rsv && *com)) return 0;
@@ -2992,7 +2993,7 @@ void tt_main_stack_start(void)
     const uint8_t *mb = (const uint8_t *)tt_main_module->base;
     const size_t size = tt_main_module->size, oh = size >= 0x40 ? (size_t)tt_pe_rd32(mb + 0x3C) + 24u : 0;
     uint64_t r, c;
-    if (oh > 24u && oh < size && size - oh >= 88u && tt_pe_stack_sizes(mb + oh, &r, &c)) { tt_program_stack_reserve = (size_t)r; tt_program_stack_commit = (size_t)c; }
+    if (oh > 24u && oh < size && size - oh >= 88u && tt_pe_stack_sizes(mb + oh, &r, &c)) { tt_program_stack_reserve = (size_t)r; tt_program_stack_commit = (size_t)c; tt_program_nx = tt_pe_rd16(mb + oh + 70) & 0x100; }
     if (tt_program_stack_reserve < 0x100000u) rsv = 0x100000u;
     if (!tt_stack_sizes(&rsv, &com, 0x3000u) || win_stack_alloc(&lo, rsv, com, 0, true)) {   /* no room for that much: the usual size */
         rsv = 0x100000u; com = 0x3000u;

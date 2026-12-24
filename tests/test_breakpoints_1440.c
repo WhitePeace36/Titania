@@ -197,7 +197,8 @@ static DWORD run_self(const char *args)
 }
 #ifdef __i386__
 enum { NEXT_CALLED = 71, FILTER_CALLED, GOES_ON, REPAIRED };
-/* a function of the image in a page without access, which a vectored handler gives back (BKS-5; not recorded: main's answer) */
+/* a function of the image in a page without access, which a vectored handler would give back (BKS-5). In a program with DEP it is not asked
+ * (recorded: sweep417 q1440.chain.code_page_NOACCESS.*.first_record.vectored_handler_makes_it_executable; without DEP: test_guard_page_1440 chain) */
 static int __cdecl __attribute__((section(".hidden"), aligned(4096))) hidden_handler(EXCEPTION_RECORD *r, void *f, CONTEXT *c, void *d) { (void)r; (void)f; (void)c; (void)d; TerminateProcess(GetCurrentProcess(), REPAIRED); return 1; }
 static LONG CALLBACK opens_page(EXCEPTION_POINTERS *ep)
 {
@@ -238,7 +239,7 @@ static void test_chain(void)
         char a[32];
         snprintf(a, sizeof a, "chain_child %d %d", h, e);
         const DWORD got = run_self(a);
-        CHECK(got == (h == 5 ? (DWORD)NEXT_CALLED : h == 6 ? (DWORD)REPAIRED : want[e]), "%s, event %d: the process ends with %lx", names[h], e, got);
+        CHECK(got == (h == 5 ? (DWORD)NEXT_CALLED : want[e]), "%s, event %d: the process ends with %lx", names[h], e, got);
     }
 #endif
 }

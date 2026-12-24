@@ -11049,3 +11049,7 @@ src/actctx.cpp                 ^test_pool_dll_1440 context\b
 src/loader_api.cpp             ^test_pool_dll_1440 (library|detach)\b
 src/process_suspend.cpp        ^test_pool_dll_1440 ends\b
 tests/test_pool_dll_1440.c     ^test_pool_dll_1440\b
+src/kernel32_vm.cpp            ^test_guard_page_1440 (stack|fiber|reset)\b
+src/fiber.cpp                  ^test_guard_page_1440 fiber\b
+src/seh32.cpp                  ^test_guard_page_1440 chain\b
+tests/test_guard_page_1440.c   ^test_guard_page_1440\b
