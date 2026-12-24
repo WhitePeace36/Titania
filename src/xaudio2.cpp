@@ -865,7 +865,9 @@ static void clamp_to_master(float *master_out, UINT32 master_frames, UINT32 in_c
     size_t total = (size_t)master_frames * in_ch;
     if (m_och == in_ch && total <= buf.size()) {
         const float *src = buf.data();
-        for (size_t i = 0; i < total; i++) {
+        size_t i = 0;
+        for (; i + 4 <= total; i += 4) _mm_storeu_ps(master_out + i, _mm_min_ps(_mm_set1_ps(1.0f), _mm_max_ps(_mm_set1_ps(-1.0f), _mm_loadu_ps(src + i))));
+        for (; i < total; i++) {
             float s = src[i];
             master_out[i] = s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s;
         }
@@ -950,6 +952,7 @@ void Engine::process_mix(Voice *v, float *master_out, UINT32 master_frames)
  * whenever application code or unlocked DSP runs (the lock is dropped there): everything is re-checked after it */
 void Engine::process_pass(float *out, UINT32 frames)
 {
+    const UINT64 t0 = pass_tsc = __builtin_ia32_rdtsc();
     Voice *m = master;   /* a mastering voice made by a callback starts with the next pass (no input, no device buffer) */
     /* engine callbacks: from a copy, one unregistered during the pass is neither skipped nor called afterwards */
     auto engine_cbs = [this](bool start) {
@@ -978,6 +981,11 @@ void Engine::process_pass(float *out, UINT32 frames)
         if (m && master == m && !m->dead && !quit) process_mix(m, out, frames);
         engine_cbs(false);
     }
+    count_pass();
+    UINT32 took = (UINT32)std::min<UINT64>(pass_tsc - t0, 0xFFFFFFFF);
+    if (!pass_min || took < pass_min) pass_min = took;
+    if (took > pass_max) pass_max = took;
+    pass_tsc = 0;
     pass++;
 }
 

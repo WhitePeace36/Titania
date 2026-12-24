@@ -854,7 +854,14 @@ public:
             }
             snap.GlitchesSinceEngineStarted = e->glitches;
             if (e->master) snap.CurrentLatencyInSamples = e->master->bufsize;
-            snap.MinimumCyclesPerQuantum = snap.MaximumCyclesPerQuantum = 1;
+            if (e->pass_tsc) e->count_pass();
+            UINT64 t = __builtin_ia32_rdtsc();
+            UINT64 total = t > e->perf_since ? t - e->perf_since : 1;   /* (programs divide by it) */
+            snap.TotalCyclesSinceLastQuery = total;
+            snap.AudioCyclesSinceLastQuery = std::min(e->pass_cycles, total);
+            snap.MinimumCyclesPerQuantum = e->pass_min ? e->pass_min : 1;
+            snap.MaximumCyclesPerQuantum = e->pass_max ? e->pass_max : 1;
+            e->perf_since = t; e->pass_cycles = 0; e->pass_min = e->pass_max = 0;
         }
         memcpy(p, &snap, sizeof snap);
     }

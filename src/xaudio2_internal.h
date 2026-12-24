@@ -549,6 +549,10 @@ public:
     bool self_delete = false;   /* the final Release came from a callback: the engine thread frees the engine */
     UINT64 pass = 0;
     UINT32 glitches = 0;
+    /* GetPerformanceData, in cycles of the TSC: when it was last called, spent in passes since, the pass that runs (0: none) */
+    UINT64 perf_since = __builtin_ia32_rdtsc(), pass_cycles = 0, pass_tsc = 0;
+    UINT32 pass_min = 0, pass_max = 0;
+    void count_pass() { UINT64 t = __builtin_ia32_rdtsc(); if (t > pass_tsc) pass_cycles += t - pass_tsc; pass_tsc = t; }
     HANDLE thread = nullptr, wake = nullptr, dev_event = nullptr;
     DWORD thread_id = 0;
     /* Application code (voice and engine callbacks, XAPO Process) and voice DSP math (decode, resample,
