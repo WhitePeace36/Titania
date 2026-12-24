@@ -777,12 +777,15 @@ void tt_wl_set_alpha(struct tt_wl_window *ww, bool on)
     if (ww->alpha != on) { ww->alpha = ww->composes = on; ww->compose_gen++; }
     tt_wl_unlock();
 }
-/* tt_window_glass and the parts that are opaque all the same (buffer pixels). tt_wl_set_compose comes after it. */
-void tt_wl_set_glass(struct tt_wl_window *ww, int glass, const pixman_region32_t *solid)
+extern int tt_window_glass(const tt_window *w);   /* user32_ext.cpp */
+/* Takes over tt_window_glass and the parts that are opaque all the same (buffer pixels). tt_wl_set_compose comes after it. */
+void tt_wl_set_glass(struct tt_wl_window *ww, const pixman_region32_t *solid)
 {
     if (!ww) return;
     tt_wl_lock();
-    bool on = solid && pixman_region32_not_empty((pixman_region32_t *)solid);
+    /* asked under the lock: who switches glass off comes here after it, no older answer is stored over that one (DGR-2) */
+    int glass = ww->win ? tt_window_glass(ww->win) : 0;
+    bool on = glass && solid && pixman_region32_not_empty((pixman_region32_t *)solid);
     if (ww->c_solid_on != on || (on && !pixman_region32_equal(&ww->c_solid, (pixman_region32_t *)solid))) {
         if (ww->c_solid_on) pixman_region32_fini(&ww->c_solid);
         ww->c_solid_on = on;

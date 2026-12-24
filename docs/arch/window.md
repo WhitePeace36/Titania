@@ -81,8 +81,9 @@
 - **Glass** (`tt_window_glass`, `src/user32_ext.cpp`; recorded on Windows 11, `tests/test_dwm_glass_1440.c`): the alpha of
   a window's GDI pixels means nothing, except after `DwmEnableBlurBehindWindow(TRUE)` (any region, any frame) and after
   `DwmExtendFrameIntoClientArea` with a negative margin in a window without a frame: what is behind the window shows
-  (premultiplied, without the blur; GDI's own colours have alpha 0 and add). With a caption and a sizing border the
-  negative margin puts the white frame below the pixels, the surface stays opaque. Margins of 0 or more change nothing (the
+  (premultiplied, without the blur; GDI's own colours have alpha 0 and add). With the normal caption and sizing border the
+  negative margin puts the white frame below the pixels, the surface stays opaque; where `WM_NCCALCSIZE` took a part of the
+  frame away (borderless launchers), and in layered windows, the alpha means nothing, as nothing is recorded. Margins of 0 or more change nothing (the
   shadow of borderless games and launchers), nor does a dark or coloured frame. Layered children stay opaque.
   Swapchains are opaque in every window (only DirectComposition trees have alpha).
 - **Non-client area** (`src/nonclient.cpp`, `src/scrollbar.cpp`, `src/menu.cpp`). The compositor

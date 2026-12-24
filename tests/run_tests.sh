@@ -1629,11 +1629,11 @@ wayland_tests() {  # compositor-label
     fi
     # windows made transparent with DwmExtendFrameIntoClientArea or DwmEnableBlurBehindWindow were black: one after the other over
     # a green window, the program says which colours the compositor's picture must have
-    for dm in "0 2" "3 5" "6 7" "8 9"; do
+    for dm in "0 2" "3 5" "6 7" "8 9" "10 12" "13 15"; do
         dn="test_dwm_glass_1440 shots $dm (windows with a sheet of glass, margins of 0 and 1, blur: what is behind them, on screen)"
         [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "$dn" || continue
         sd=$(mktemp -d); k=${dm% *}; bad=
-        (cd $T && TITANIA_STRICT=1 exec ../titania test_dwm_glass_1440.exe shots "Z:$sd" $dm >"$sd/out" 2>&1) & gp=$!
+        (cd $T && TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 exec ../titania test_dwm_glass_1440.exe shots "Z:$sd" $dm >"$sd/out" 2>&1) & gp=$!
         while [ $k -le ${dm#* } ]; do
             shown "DWM GLASS SHOWN $k "; mkdir "$sd/p$k"; (cd "$sd/p$k" && weston-screenshooter >/dev/null 2>&1); : >"$sd/$k"
             want=$(sed -n "s/^DWM GLASS SHOWN $k \([^:]*\): *\(.*[0-9]\).*/\2/p" "$sd/out")

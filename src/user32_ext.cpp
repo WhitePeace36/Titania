@@ -336,31 +336,38 @@ void tt_layered_sync_input_region(tt_window *w)
     if (has) pixman_region32_fini(&in);
 }
 /* Does the alpha of a window's pixels count? 0: no, it is opaque; 1: yes, what is behind the window shows; 2: yes, over the
- * white frame, the window stays opaque. As recorded (Windows 11 26100, sweep180, rows q1440.glass.*): blur behind any window
- * and a sheet of glass without a frame are 1, a sheet of glass with a frame is 2. What is not recorded stays opaque. */
+ * white frame, the window stays opaque.
+ * Recorded (Windows 11 26100, sweep180, rows q1440.glass.*, GDI content): 1 after blur behind the whole window or an empty
+ * region, with and without a frame; 1 after the margins -1 (all four) without a frame; 2 after them with the normal frame.
+ * Documented by Microsoft: one negative margin does the same (the sample MARGINS {-1}); with blur the alpha of the window
+ * counts (whatever its frame is), also outside a region that is a part of it.
+ * Inferred: 2 while the window is inactive; 1 for a window nothing was drawn on, and for blur and margins without a frame.
+ * Everything else is not recorded and stays as it was, opaque: layered windows, frames that WM_NCCALCSIZE took away or cut
+ * (borderless launchers; bug DGR-1: they were all white), partial, dark and coloured ones, blur and margins with a frame. */
 int tt_window_glass(const tt_window *w)
 {
     uint8_t f = __atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE);
-    if (!(f & (W_F_SHEET | W_F_BLUR)) || tt_is_child(w)) return 0;
-    if ((w->exstyle & WS_EX_LAYERED_) && (__atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) != 1 || (__atomic_load_n(&w->lw_flags, __ATOMIC_ACQUIRE) & LWA_COLORKEY_))) return 0;
-    if (!(f & W_F_SHEET) || !(w->style & 0x00C40000u /* WS_CAPTION | WS_THICKFRAME */)) return 1;
-    return (w->style & 0x00C40000u) == 0x00C40000u && !(f & (W_F_BLUR | W_F_FRAME)) ? 2 : 0;
+    if (!(f & (W_F_SHEET | W_F_BLUR)) || tt_is_child(w) || (w->exstyle & WS_EX_LAYERED_)) return 0;
+    if (!(f & W_F_SHEET)) return 1;
+    /* no caption, sizing border or scroll bar, and none that WM_NCCALCSIZE made */
+    if (!(w->style & 0x00F40000u) && !__atomic_load_n(&w->client.left, __ATOMIC_RELAXED) && !__atomic_load_n(&w->client.top, __ATOMIC_RELAXED)) return 1;
+    return (w->style & 0x00C40000u) == 0x00C40000u && tt_window_wants_ssd(w) && !(f & (W_F_BLUR | W_F_FRAME)) ? 2 : 0;
 }
 void tt_gdi_window_glass(HWND h, bool see_through);   /* gdi_region.cpp */
-void tt_wl_set_glass(struct tt_wl_window *ww, int glass, const pixman_region32_t *solid);   /* wayland_surface.cpp */
+void tt_wl_set_glass(struct tt_wl_window *ww, const pixman_region32_t *solid);   /* wayland_surface.cpp */
 /* what: 0 the colour of the frame, 1 the sheet of glass, 2 blur behind */
 void tt_window_set_glass(tt_window *w, int what, bool on)
 {
     int before = tt_window_glass(w);
     uint8_t bit = what == 0 ? W_F_FRAME : what == 1 ? W_F_SHEET : W_F_BLUR;
-    if (on) __atomic_or_fetch(&w->ulw_flags, bit, __ATOMIC_RELEASE);
-    else __atomic_and_fetch(&w->ulw_flags, (uint8_t)~bit, __ATOMIC_RELEASE);
+    uint8_t old = on ? __atomic_fetch_or(&w->ulw_flags, bit, __ATOMIC_ACQ_REL) : __atomic_fetch_and(&w->ulw_flags, (uint8_t)~bit, __ATOMIC_ACQ_REL);
     int now = tt_window_glass(w);
-    if (now == before) return;
-    if (!now) tt_wl_set_glass(__atomic_load_n(&w->wl, __ATOMIC_ACQUIRE), 0, nullptr);
+    if (now == before && (on || !(old & bit))) return;   /* (off: the surface may still have what an older style meant) */
+    if (!now) tt_wl_set_glass(__atomic_load_n(&w->wl, __ATOMIC_ACQUIRE), nullptr);
     tt_layered_compose(w);
     tt_gdi_window_glass(w->hwnd, now == 1);
 }
+int tt_glass_test_off;   /* test hook (user32_msg.cpp TitaniaTestMsg 3) */
 void tt_layered_compose(tt_window *w)
 {
     if (!w) return;
@@ -379,11 +386,11 @@ void tt_layered_compose(tt_window *w)
         }
     }
     if (w->ulw_flags & (W_F_SHEET | W_F_BLUR)) {
-        int glass = tt_window_glass(w);
         pixman_region32_t solid;   /* its layered children are opaque, their alpha means nothing */
         pixman_region32_init(&solid);
-        if (glass) layers_below(w, false, 0, &solid);
-        tt_wl_set_glass(wl, glass, &solid);
+        layers_below(w, false, 0, &solid);
+        if (__builtin_expect(tt_glass_test_off, 0)) { tt_glass_test_off = 0; tt_window_set_glass(w, 1, false); }
+        tt_wl_set_glass(wl, &solid);
         pixman_region32_fini(&solid);
     }
     pixman_region32_t clip;
