@@ -2358,7 +2358,7 @@ DWORD tt_vm_query_other(pid_t pid, uintptr_t a, tt_vm_mbi *v)
 }
 static WINAPI DWORD tt_K32GetModuleBaseNameW(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 {
-    if (!psapi_check_proc(p)) return 0;
+    if (!psapi_check_proc(p, h ? 0x400 /* (recorded only without a module) */ : 0x1400)) return 0;
     std::u16string name;
     DWORD rpid = 0;
     bool found = false;
