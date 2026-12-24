@@ -926,12 +926,12 @@ def check_split_return_address(obj_dir: str, files: Sequence[Tuple[str, str]], c
         seen = len(asks)
         word = re.compile(r"\b(?:%s)\b" % "|".join(sorted(asks)))
         for rel, _ in files:
-            if word.search(cache.raw(rel)):
+            if any(a in cache.raw(rel) for a in asks):   # (plain text first: the regex over all files took 4.6 s)
                 asks |= {m.group(1) for m in _RA_MACRO_RE.finditer(cache.stripped_no_strings(rel)) if word.search(m.group(2))}
     nm = shutil.which("nm")
     findings: List[Finding] = []
     for rel, _ in files if nm else []:
-        if not rel.endswith(".cpp") or not word.search(cache.raw(rel)):
+        if not rel.endswith(".cpp") or not any(a in cache.raw(rel) for a in asks):
             continue
         code = cache.stripped_no_strings(rel)
         fns = [f for f in cache.functions(rel) if word.search(code, f.body_start, f.body_end)

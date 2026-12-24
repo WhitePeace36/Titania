@@ -7,6 +7,8 @@
 #include <io.h>
 #include <sys/stat.h>
 #include <lzexpand.h>
+#include <oleauto.h>
+#include <errno.h>
 #include <fcntl.h>
 
 /* byte-range locks, attributes, file times: at least one successful and one failing case each */
@@ -3444,6 +3446,90 @@ static int test_sync_fail(void)
 static void lock_cross(void) { test_lock_cross_process(); }
 static void lock_io(void) { test_lock_io_cross_process(); }
 static void file_ids(void) { test_file_ids(); }
+static void five_bytes(const WCHAR *name)
+{
+    HANDLE h = CreateFileW(name, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD n = 0;
+    RCHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, "12345", 5, &n, NULL) && n == 5);
+    CloseHandle(h);
+    SetLastError(0);
+}
+static void truncate_kept(const char *what, BOOL refused, DWORD error, DWORD want)
+{
+    WIN32_FILE_ATTRIBUTE_DATA d = { 0 };
+    RCHECK(GetFileAttributesExA("truncread.bin", GetFileExInfoStandard, &d));
+    if (refused && error == want && d.nFileSizeLow == 5) return;
+    printf("FAIL: %s: %s, error %lu (%lu), size %lu of 5\n", what, refused ? "refused" : "opened", error, want, d.nFileSizeLow);
+    rfails++;
+}
+/* functions that hand the program's access on to CreateFileW (bug: a call from Titania's own code was let off the rule, TRR-1) */
+static void truncate_wrappers(void)
+{
+    static const WCHAR name[] = L"truncread.bin";
+    HANDLE (WINAPI *from_app)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE) =
+        (void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "CreateFileFromAppW");
+    RCHECK(from_app != NULL);
+    if (from_app) {
+        five_bytes(name);
+        HANDLE h = from_app(name, GENERIC_READ, 7, NULL, TRUNCATE_EXISTING, 0, NULL);
+        const DWORD e = GetLastError();
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        truncate_kept("CreateFileFromAppW", h == INVALID_HANDLE_VALUE, e, ERROR_INVALID_PARAMETER);
+    }
+    static const char *const lz[] = { "lz32.dll", "kernel32.dll", "kernelbase.dll" };
+    int found = 0;
+    for (int i = 0; i < 3; i++) {
+        int (WINAPI *create)(const WCHAR *, DWORD, DWORD, DWORD, WCHAR *) = (void *)GetProcAddress(LoadLibraryA(lz[i]), "LZCreateFileW");
+        void (WINAPI *lz_close)(int) = (void *)GetProcAddress(LoadLibraryA("lz32.dll"), "LZCloseFile");
+        WCHAR expanded[MAX_PATH];
+        if (!create) continue;
+        found++;
+        five_bytes(name);
+        const int h = create(name, GENERIC_READ, 7, TRUNCATE_EXISTING, expanded);
+        const DWORD e = GetLastError();
+        if (h >= 0 && lz_close) lz_close(h);
+        truncate_kept("LZCreateFileW", h == LZERROR_BADINHANDLE, e, ERROR_INVALID_PARAMETER);
+    }
+    RCHECK(found);
+    /* the published UCRT source: _O_TRUNC is TRUNCATE_EXISTING, _O_RDONLY is GENERIC_READ, and the error 87 is EINVAL */
+    static const char *const crt[] = { "ucrtbase.dll", "msvcrt.dll" };
+    for (int i = 0; i < 2; i++) {
+        HMODULE m = LoadLibraryA(crt[i]);
+        int (__cdecl *open)(const char *, int, ...) = (void *)GetProcAddress(m, "_open"), (__cdecl *close)(int) = (void *)GetProcAddress(m, "_close");
+        int *(__cdecl *err)(void) = (void *)GetProcAddress(m, "_errno");
+        unsigned long *(__cdecl *dos)(void) = (void *)GetProcAddress(m, "__doserrno");
+        RCHECK(open && close && err && dos);
+        if (!open || !close || !err || !dos) continue;
+        five_bytes(name);
+        *err() = 0;
+        *dos() = 0;
+        const int fd = open("truncread.bin", _O_TRUNC);
+        const int e = *err();
+        const DWORD d = *dos();
+        if (fd >= 0) close(fd);
+        truncate_kept(crt[i], fd == -1, d, ERROR_INVALID_PARAMETER);
+        RCHECK(e == EINVAL);
+    }
+    /* ITextDocument::Open, tomReadOnly | tomTruncateExisting */
+    static const GUID doc_iid = { 0x8CC497C0, 0xA1DF, 0x11CE, { 0x80, 0x98, 0x00, 0xAA, 0x00, 0x47, 0xBE, 0x5D } };
+    LoadLibraryA("riched20.dll");
+    HWND w = CreateWindowExW(0, L"RichEdit20W", L"", ES_MULTILINE, 0, 0, 100, 100, HWND_MESSAGE, NULL, NULL, NULL);
+    IUnknown *ole = NULL;
+    void ***doc = NULL;
+    RCHECK(w && SendMessageW(w, WM_USER + 60 /* EM_GETOLEINTERFACE */, 0, (LPARAM)&ole) && ole && ole->lpVtbl->QueryInterface(ole, &doc_iid, (void **)&doc) == S_OK);
+    if (doc) {
+        VARIANT v;
+        V_VT(&v) = VT_BSTR;
+        V_BSTR(&v) = SysAllocString(name);
+        five_bytes(name);
+        const HRESULT hr = ((HRESULT (WINAPI *)(void *, VARIANT *, long, long))(*doc)[16])(doc, &v, 0x150, 0);
+        ((ULONG (WINAPI *)(void *))(*doc)[2])(doc);
+        truncate_kept("ITextDocument::Open", FAILED(hr), (DWORD)hr, (DWORD)HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER));
+        SysFreeString(V_BSTR(&v));
+    }
+    if (ole) ole->lpVtbl->Release(ole);
+    DestroyWindow(w);
+}
 /* TRUNCATE_EXISTING wants the GENERIC_WRITE bit itself, before the file is looked up; refused, the file keeps its content (recorded: run22
  * p42_sweep345, q1440.trunc.*. Bug: CreateFileW emptied it: GCC had split the function, so that the program counted as Titania itself) */
 static void truncate_read(void)
@@ -3459,12 +3545,8 @@ static void truncate_read(void)
         const BOOL ansi = i & 1, opens = disposition != TRUNCATE_EXISTING || rows[i / 6].opens;
         const DWORD want = !opens ? ERROR_INVALID_PARAMETER : disposition == TRUNCATE_EXISTING ? 0 : ERROR_ALREADY_EXISTS;
         const DWORD size = opens && disposition != OPEN_ALWAYS ? 0 : 5;
-        HANDLE h = CreateFileW(L"truncread.bin", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-        DWORD n = 0;
-        RCHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, "12345", 5, &n, NULL) && n == 5);
-        CloseHandle(h);
-        SetLastError(0);
-        h = ansi ? CreateFileA("truncread.bin", access, 7, NULL, disposition, 0, NULL) : CreateFileW(L"truncread.bin", access, 7, NULL, disposition, 0, NULL);
+        five_bytes(L"truncread.bin");
+        HANDLE h = ansi ? CreateFileA("truncread.bin", access, 7, NULL, disposition, 0, NULL) : CreateFileW(L"truncread.bin", access, 7, NULL, disposition, 0, NULL);
         const DWORD e = GetLastError();
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
         WIN32_FILE_ATTRIBUTE_DATA d = { 0 };
@@ -3475,6 +3557,7 @@ static void truncate_read(void)
             rfails++;
         }
     }
+    truncate_wrappers();
     RCHECK(DeleteFileA("truncread.bin"));
     SetLastError(0);
     RCHECK(CreateFileW(L"truncread.bin", GENERIC_READ, 7, NULL, TRUNCATE_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
