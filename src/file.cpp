@@ -578,8 +578,9 @@ static inline void set_file_win_err(DWORD err) { set_file_err(err, win32_to_file
 
 /* refused (ERROR_PRIVILEGE_NOT_HELD for the creator's SACL): 1: a file that exists is opened, none is made; 2: that is
  * refused too, after the errors of its name (sweep190, q1440.exists.CreateFileW.*)
- * made: a directory this call has just made (NtCreateFile): its descriptor is not asked, a creator gets the access it wants */
-static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow = false, int refused = 0, const struct stat *made = nullptr);
+ * made: a directory this call has just made (NtCreateFile): its descriptor is not asked, a creator gets the access it wants
+ * again: how often this call has already seen the name come or go between its look and the open */
+static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow = false, int refused = 0, const struct stat *made = nullptr, int again = 0);
 HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags)
 {
     return create_file_impl(wpath, acc, share, disp, flags, true);
@@ -595,7 +596,7 @@ static bool local_name_is_file(const char *dn)
 }
 /* nofollow (OBJ_DONT_REPARSE): the last component is opened with O_NOFOLLOW, so a link swapped in after NtCreateFile's
  * check fails the open (STATUS_REPARSE_POINT_ENCOUNTERED) instead of being followed; Titania's own aliases still open */
-static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow, int refused, const struct stat *made)
+static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow, int refused, const struct stat *made, int again)
 {
     const bool no_new = refused && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING;
     auto not_made = [&](const char *path) {
@@ -1076,6 +1077,11 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     default: free(up); set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D); return INVALID_HANDLE_VALUE;
     }
     if (no_new && disp != CREATE_NEW) of &= ~O_CREAT;   /* gone since: not made */
+    /* The host decides who makes the file (bug: two programs were both told they had made it, and the second one's attributes
+     * and descriptor replaced the first one's): a name that has come or gone since the look above is looked at again.
+     * shortcut: not for what a dangling link leads to, O_EXCL opens no link; when a program is found that needs it */
+    const bool decided = (of & O_CREAT) && disp != CREATE_NEW && again < 8 && (existed || link == TT_LINK_NONE);   /* (8: a name that changes for ever) */
+    if (decided) of ^= existed ? O_CREAT : O_EXCL;
     if (truncate && (of & O_ACCMODE) == O_RDONLY) of = (of & ~O_ACCMODE) | O_RDWR;
     /* DELETE_ON_CLOSE on a read-only file: STATUS_ACCESS_DENIED if write/truncate also requested, else STATUS_CANNOT_DELETE */
     if ((flags & FILE_FLAG_DELETE_ON_CLOSE) && existed && link == TT_LINK_NONE && !(st.st_mode & S_IWUSR)) {
@@ -1092,7 +1098,13 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         return INVALID_HANDLE_VALUE;
     }
     bool fifo_meta = existed && ((S_ISFIFO(st.st_mode) && !rd && !wr && !max_allow && !truncate) || S_ISSOCK(st.st_mode));
-    int fd = open(up, fifo_meta ? (of & ~(O_ACCMODE | O_CREAT)) | O_PATH : of, 0644);
+    int fd = existed && disp == CREATE_NEW ? (errno = EEXIST, -1) : open(up, fifo_meta ? (of & ~(O_ACCMODE | O_CREAT)) | O_PATH : of, 0644);
+    if (fd < 0 && decided && errno == (existed ? ENOENT : EEXIST)) {
+        extern void tt_ci_cache_invalidate_dir(const char *unix_path);
+        tt_ci_cache_invalidate_dir(up);
+        free(up);
+        return create_file_impl(wpath, acc, share, disp, flags, strict_trunc, nofollow, refused, made, again + 1);
+    }
     if (fd < 0 && (errno == EACCES || errno == EROFS || errno == ETXTBSY) && max_allow && !wr && !truncate && (!(of & O_CREAT) || existed) && !fifo_meta) {
         /* MAXIMUM_ALLOWED on a read-only file or ROFS: fall back from O_RDWR to O_RDONLY and drop write rights */
         fd = open(up, (of & ~(O_ACCMODE | O_CREAT)) | O_RDONLY, 0644);

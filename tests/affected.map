@@ -10263,3 +10263,7 @@ src/winmm_wave.cpp             ^test_sound_callbacks_1440\b
 src/winmm_midi.cpp             ^test_sound_callbacks_1440\b
 src/util/io_threads.h          ^test_sound_callbacks_1440\b
 tests/test_sound_callbacks_1440.c ^test_sound_callbacks_1440\b
+src/file.cpp                   ^test_file_dates_1440\b
+tests/test_file_dates_1440.c   ^test_file_dates_1440\b
+tests/file_dates.sh            ^test_file_dates_1440\b
+tests/name_race.c              ^test_file_dates_1440\b
