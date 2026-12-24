@@ -864,11 +864,43 @@ static bool xc_setlong_denied(tt_window *w, int idx, int size)
 /* another process's request about our windows (xwindow.cpp, on the connection's native thread); peer: its
  * pid (SO_PEERCRED) */
 static void xm_list(HWND parent, uint32_t qflags, std::vector<uint8_t> *out);
+enum : uint32_t {
+    XM_U32_RAWKBD = 10,
+    XM_U32_LL_KEY = 11,
+    XM_U32_LL_MOUSE = 12,
+    XM_U32_HOTKEY = 13,
+    XM_U32_SENDINPUT = 14,
+};
+struct xm_sendinput_mouse {
+    int32_t dx, dy, tx, ty;
+    uint32_t data, flags, time_ms, require_hit;
+    alignas(8) uint64_t extra;
+};
+static_assert(sizeof(xm_sendinput_mouse) == 40, "fixed 32/64-bit xm_sendinput_mouse layout");
+
+extern "C" {
+void tt_shm_fg_publish(uint32_t pid, uint32_t hwnd);
+uint64_t tt_shm_fg_read(void);
+void tt_shm_fg_clear_if(uint64_t expected);
+int tt_shm_watch_peers(int kind, pid_t *out, int cap, bool *overflow_out);
+bool tt_user_remote_raw_mouse_ex(LONG dx, LONG dy, USHORT usFlags, USHORT usButtonFlags, USHORT usButtonData,
+                                 bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash);
+bool tt_user_remote_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash);
+bool tt_user_remote_ll_key(UINT msg, DWORD vk, DWORD scan, DWORD flags, DWORD time_ms, uint64_t extra);
+bool tt_user_remote_ll_mouse(UINT msg, LONG x, LONG y, DWORD mouse_data, DWORD flags, DWORD time_ms, uint64_t extra);
+bool tt_user_remote_hotkey(uint8_t vk, UINT mods, bool repeat);
+bool tt_user_remote_send_input_key(HWND target, WORD vk, WORD scan, DWORD flags, DWORD time_ms, uint64_t extra);
+bool tt_user_remote_send_input_mouse(HWND target, LONG dx, LONG dy, DWORD data, DWORD flags, DWORD time_ms,
+                                     uint64_t extra, LONG tx, LONG ty, bool require_hit);
+}
+
 alignas(8) uint64_t tt_user32::xproc_fg = 0;
 
 void tt_user32::xproc_fg_clear(void)
 {
     __atomic_store_n(&xproc_fg, 0ull, __ATOMIC_RELEASE);
+    uint64_t sv = tt_shm_fg_read();
+    if (sv && (uint32_t)(sv >> 32) != tt_self_pid()) tt_shm_fg_clear_if(sv);
 }
 
 static inline uint64_t pack_xproc_fg(pid_t p, HWND h)
@@ -881,38 +913,116 @@ bool tt_user32::xproc_other_fg_active(HWND *out_hwnd, pid_t *out_pid)
     uint64_t v = __atomic_load_n(&xproc_fg, __ATOMIC_ACQUIRE);
     pid_t p = (pid_t)(uint32_t)(v >> 32);
     HWND h = (HWND)(uintptr_t)(uint32_t)v;
-    if (p <= 0 || !h) return false;
-    if (tt_xwin_owner(h, NULL) != p) {
+    if (p > 0 && h) {
+        if (tt_xwin_owner(h, NULL) == p) {
+            if (out_hwnd) *out_hwnd = h;
+            if (out_pid) *out_pid = p;
+            return true;
+        }
         __atomic_compare_exchange_n(&xproc_fg, &v, 0ull, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-        return false;
     }
-    if (out_hwnd) *out_hwnd = h;
-    if (out_pid) *out_pid = p;
-    return true;
+    uint64_t sv = tt_shm_fg_read();
+    pid_t sp = (pid_t)(uint32_t)(sv >> 32);
+    HWND sh = (HWND)(uintptr_t)(uint32_t)sv;
+    if (sp > 0 && (uint32_t)sp != tt_self_pid() && sh) {
+        if (tt_xwin_owner(sh, NULL) == sp) {
+            if (out_hwnd) *out_hwnd = sh;
+            if (out_pid) *out_pid = sp;
+            return true;
+        }
+        tt_shm_fg_clear_if(sv);
+    }
+    return false;
 }
 
-static bool xm_send_one_peer(pid_t pid, const tt_xm_hdr &req, uint64_t *rep_wp)
+static pthread_mutex_t xpeer_skip_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { pid_t pid; uint64_t until_ns; } xpeer_skip[8];
+static uint32_t xpeer_skip_next;
+static uint64_t xpeer_mono_ns(void)
 {
-    int err = 0;
-    int fd = tt_xm_acquire(pid, true, &err);
-    if (fd < 0) return false;
-    bool ok = tt_xm_write(fd, &req, NULL, 0);
-    tt_xm_hdr rep = {};
-    if (ok) {
-        std::vector<uint8_t> dummy;
-        pollfd p = { fd, POLLIN, 0 };
-        ok = tt_poll_eintr(&p, 1, 200) > 0 && tt_xm_read(fd, &rep, &dummy) && rep.op == req.op;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+static bool xpeer_is_skipped(pid_t pid)
+{
+    uint64_t now = xpeer_mono_ns();
+    pthread_mutex_lock(&xpeer_skip_lock);
+    bool skip = false;
+    for (auto &e : xpeer_skip) {
+        if (e.pid == pid) {
+            if (now < e.until_ns) skip = true;
+            else e.pid = 0;
+            break;
+        }
     }
-    tt_xm_release(fd, ok);
-    if (!ok) tt_xm_unreachable(pid);
-    if (ok && rep_wp) *rep_wp = rep.wp;
-    return ok;
+    pthread_mutex_unlock(&xpeer_skip_lock);
+    return skip;
+}
+static void xpeer_mark_skipped(pid_t pid)
+{
+    uint64_t until = xpeer_mono_ns() + 3000000000ull;
+    pthread_mutex_lock(&xpeer_skip_lock);
+    for (auto &e : xpeer_skip) {
+        if (e.pid == pid || !e.pid) { e.pid = pid; e.until_ns = until; pthread_mutex_unlock(&xpeer_skip_lock); return; }
+    }
+    xpeer_skip[xpeer_skip_next++ % 8] = { pid, until };
+    pthread_mutex_unlock(&xpeer_skip_lock);
+}
+
+static bool xm_send_one_peer(pid_t pid, const tt_xm_hdr &req, const void *payload, size_t plen,
+                             uint64_t *rep_wp, bool keep_conn = true, int timeout_ms = 200)
+{
+    if (keep_conn && xpeer_is_skipped(pid)) return false;
+    for (int attempt = 0; attempt < (keep_conn ? 2 : 1); attempt++) {
+        int err = 0;
+        int fd = tt_xm_acquire(pid, !keep_conn, &err);
+        if (fd < 0) { if (keep_conn && err != 1816) xpeer_mark_skipped(pid); return false; }
+        bool wrote = tt_xm_write(fd, &req, payload, plen);
+        tt_xm_hdr rep = {};
+        bool ok = false;
+        bool stale_eof = false;
+        if (wrote) {
+            std::vector<uint8_t> dummy;
+            pollfd p = { fd, POLLIN, 0 };
+            int pr = tt_poll_eintr(&p, 1, timeout_ms);
+            if (pr > 0) {
+                ok = tt_xm_read(fd, &rep, &dummy) && rep.op == req.op;
+                if (!ok) stale_eof = true;
+            }
+        } else {
+            stale_eof = true;
+        }
+        tt_xm_release(fd, ok);
+        if (ok) {
+            if (rep_wp) *rep_wp = rep.wp;
+            return true;
+        }
+        if (keep_conn && stale_eof && attempt == 0) continue;   /* retry once on stale cached socket */
+        if (keep_conn) xpeer_mark_skipped(pid);
+        else tt_xm_unreachable(pid);
+        return false;
+    }
+    return false;
+}
+
+static void collect_watch_peers(int kind, std::vector<pid_t> *out)
+{
+    pid_t buf[64];
+    bool overflow = false;
+    int n = tt_shm_watch_peers(kind, buf, 64, &overflow);
+    if (overflow) {
+        tt_xwin_pids(out);
+        return;
+    }
+    if (n > 0) out->assign(buf, buf + n);
 }
 
 void tt_user32::xproc_notify_foreground(HWND h)
 {
     xproc_fg_clear();
     if (!h) return;
+    tt_shm_fg_publish(tt_self_pid(), (uint32_t)(uintptr_t)h);
     std::vector<pid_t> pids;
     tt_xwin_pids(&pids);
     if (pids.empty()) return;
@@ -920,14 +1030,15 @@ void tt_user32::xproc_notify_foreground(HWND h)
     req.op = XM_U32_FG;
     req.hwnd = (uint32_t)(uintptr_t)h;
     DWORD saved_err = tt_thread_has_teb() ? tt_get_last_error() : 0;
-    for (pid_t pid : pids) xm_send_one_peer(pid, req, nullptr);
+    for (pid_t pid : pids) xm_send_one_peer(pid, req, nullptr, 0, nullptr, false, 200);
     if (tt_thread_has_teb()) tt_set_last_error(saved_err);
 }
 
-bool tt_user32::xproc_broadcast_raw_mouse(LONG dx, LONG dy, USHORT usFlags, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
+static bool broadcast_raw_mouse_impl(LONG dx, LONG dy, USHORT usFlags, USHORT btn_flags, USHORT btn_data,
+                                     bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
 {
     std::vector<pid_t> pids;
-    tt_xwin_pids(&pids);
+    collect_watch_peers(0 /* RAW_MOUSE */, &pids);
     if (pids.empty()) return false;
     tt_xm_hdr req = {};
     req.op = XM_U32_RAWMOUSE;
@@ -935,27 +1046,182 @@ bool tt_user32::xproc_broadcast_raw_mouse(LONG dx, LONG dy, USHORT usFlags, bool
     req.lp = (uint64_t)(uint16_t)usFlags | (injected ? (1ull << 16) : 0ull) | (fg_consumed ? (1ull << 17) : 0ull)
            | ((uint64_t)sender_desk_hash << 32);
     req.arg[0] = (uint64_t)extra;
+    req.arg[1] = (uint64_t)btn_flags | ((uint64_t)btn_data << 16);
     DWORD saved_err = tt_thread_has_teb() ? tt_get_last_error() : 0;
     pid_t fg_pid = 0;
     bool remote_fg = false;
     /* Query the current foreign foreground peer first so fg_consumed propagates to other peers' RIDEV_EXINPUTSINK. */
     if (!fg_consumed && xproc_other_fg_active(nullptr, &fg_pid) && fg_pid > 0) {
-        uint64_t wp_rep = 0;
-        if (xm_send_one_peer(fg_pid, req, &wp_rep) && wp_rep) {
-            remote_fg = true;
-            req.lp |= (1ull << 17);
+        bool fg_watches = false;
+        for (pid_t p : pids) if (p == fg_pid) { fg_watches = true; break; }
+        if (fg_watches) {
+            uint64_t wp_rep = 0;
+            if (xm_send_one_peer(fg_pid, req, nullptr, 0, &wp_rep, true, 200) && wp_rep) {
+                remote_fg = true;
+                req.lp |= (1ull << 17);
+            }
+        } else {
+            fg_pid = 0;
         }
     }
     for (pid_t pid : pids) {
         if (pid == fg_pid) continue;
         uint64_t wp_rep = 0;
-        if (xm_send_one_peer(pid, req, &wp_rep) && wp_rep) {
+        if (xm_send_one_peer(pid, req, nullptr, 0, &wp_rep, true, 200) && wp_rep) {
             remote_fg = true;
             req.lp |= (1ull << 17);
         }
     }
     if (tt_thread_has_teb()) tt_set_last_error(saved_err);
     return remote_fg;
+}
+
+bool tt_user32::xproc_broadcast_raw_mouse(LONG dx, LONG dy, USHORT usFlags, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
+{
+    return broadcast_raw_mouse_impl(dx, dy, usFlags, 0, 0, injected, extra, fg_consumed, sender_desk_hash);
+}
+
+extern "C" void tt_xproc_broadcast_raw_mouse_btn(USHORT btn_flags, USHORT btn_data, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
+{
+    broadcast_raw_mouse_impl(0, 0, 0, btn_flags, btn_data, injected, extra, fg_consumed, sender_desk_hash);
+}
+
+extern "C" void tt_xproc_broadcast_raw_kbd(uint8_t scan, bool ext, uint8_t vk, bool down, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
+{
+    std::vector<pid_t> pids;
+    collect_watch_peers(1 /* RAW_KBD */, &pids);
+    if (pids.empty()) return;
+    tt_xm_hdr req = {};
+    req.op = XM_U32_RAWKBD;
+    req.wp = (uint64_t)scan | ((uint64_t)vk << 16) | (ext ? (1ull << 32) : 0ull) | (down ? (1ull << 33) : 0ull) |
+             (injected ? (1ull << 34) : 0ull) | (fg_consumed ? (1ull << 35) : 0ull);
+    req.lp = (uint64_t)sender_desk_hash;
+    req.arg[0] = (uint64_t)extra;
+    DWORD saved_err = tt_thread_has_teb() ? tt_get_last_error() : 0;
+    for (pid_t pid : pids) {
+        uint64_t wp_rep = 0;
+        if (xm_send_one_peer(pid, req, nullptr, 0, &wp_rep, true, 200) && wp_rep)
+            req.wp |= (1ull << 35);
+    }
+    if (tt_thread_has_teb()) tt_set_last_error(saved_err);
+}
+
+extern "C" bool tt_xproc_ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down, bool sys, bool alt, bool injected, uint64_t extra)
+{
+    std::vector<pid_t> pids;
+    collect_watch_peers(2 /* LL_KBD */, &pids);
+    if (pids.empty()) return false;
+    tt_xm_hdr req = {};
+    req.op = XM_U32_LL_KEY;
+    req.msg = down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP);
+    req.wp = (uint64_t)vk | ((uint64_t)scan << 32);
+    DWORD flags = (ext ? 0x1u : 0u) | (injected ? 0x10u : 0u) | (alt ? 0x20u : 0u) | (down ? 0u : 0x80u);
+    req.lp = (uint64_t)flags;
+    req.arg[0] = extra;
+    req.arg[1] = (uint64_t)msg_time();
+    DWORD saved_err = tt_thread_has_teb() ? tt_get_last_error() : 0;
+    bool eaten = false;
+    for (pid_t pid : pids) {
+        uint64_t wp_rep = 0;
+        if (xm_send_one_peer(pid, req, nullptr, 0, &wp_rep, true, 350) && wp_rep) {
+            eaten = true;
+            break;
+        }
+    }
+    if (tt_thread_has_teb()) tt_set_last_error(saved_err);
+    return eaten;
+}
+
+extern "C" bool tt_xproc_ll_mouse_eaten(UINT msg, LONG x, LONG y, DWORD mouse_data, bool injected, uint64_t extra)
+{
+    std::vector<pid_t> pids;
+    collect_watch_peers(3 /* LL_MOUSE */, &pids);
+    if (pids.empty()) return false;
+    tt_xm_hdr req = {};
+    req.op = XM_U32_LL_MOUSE;
+    req.msg = msg;
+    req.wp = (uint64_t)(uint32_t)x | ((uint64_t)(uint32_t)y << 32);
+    req.lp = (uint64_t)mouse_data | ((uint64_t)(injected ? 1u : 0u) << 32);
+    req.arg[0] = extra;
+    req.arg[1] = (uint64_t)msg_time();
+    DWORD saved_err = tt_thread_has_teb() ? tt_get_last_error() : 0;
+    bool eaten = false;
+    for (pid_t pid : pids) {
+        uint64_t wp_rep = 0;
+        if (xm_send_one_peer(pid, req, nullptr, 0, &wp_rep, true, 350) && wp_rep) {
+            eaten = true;
+            break;
+        }
+    }
+    if (tt_thread_has_teb()) tt_set_last_error(saved_err);
+    return eaten;
+}
+
+extern "C" bool tt_xproc_hotkey_pressed(uint8_t vk, UINT mods, bool repeat)
+{
+    std::vector<pid_t> pids;
+    collect_watch_peers(4 /* HOTKEY */, &pids);
+    if (pids.empty()) return false;
+    tt_xm_hdr req = {};
+    req.op = XM_U32_HOTKEY;
+    req.wp = (uint64_t)vk | ((uint64_t)(mods & 0xFu) << 16) | (repeat ? (1ull << 32) : 0ull);
+    DWORD saved_err = tt_thread_has_teb() ? tt_get_last_error() : 0;
+    bool hit = false;
+    for (pid_t pid : pids) {
+        uint64_t wp_rep = 0;
+        if (xm_send_one_peer(pid, req, nullptr, 0, &wp_rep, true, 200) && wp_rep) {
+            hit = true;
+            break;
+        }
+    }
+    if (tt_thread_has_teb()) tt_set_last_error(saved_err);
+    return hit;
+}
+
+extern "C" bool tt_xproc_send_input_key(pid_t pid, HWND hwnd, WORD vk, WORD scan, DWORD flags, DWORD time_ms, uint64_t extra)
+{
+    if (pid <= 0) return false;
+    tt_xm_hdr req = {};
+    req.op = XM_U32_SENDINPUT;
+    req.hwnd = (uint32_t)(uintptr_t)hwnd;
+    req.msg = 1 /* INPUT_KEYBOARD */;
+    req.wp = (uint64_t)vk | ((uint64_t)scan << 16) | ((uint64_t)flags << 32);
+    req.lp = (uint64_t)time_ms;
+    req.arg[0] = extra;
+    DWORD saved_err = tt_thread_has_teb() ? tt_get_last_error() : 0;
+    uint64_t wp_rep = 0;
+    bool ok = xm_send_one_peer(pid, req, nullptr, 0, &wp_rep, true, 500) && wp_rep != 0;
+    if (tt_thread_has_teb()) tt_set_last_error(saved_err);
+    return ok;
+}
+
+extern "C" bool tt_xproc_send_input_mouse(pid_t pid, HWND hwnd, LONG dx, LONG dy, DWORD data, DWORD flags, DWORD time_ms,
+                                          uint64_t extra, LONG tx, LONG ty, bool require_hit)
+{
+    if (pid <= 0) return false;
+    tt_xm_hdr req = {};
+    req.op = XM_U32_SENDINPUT;
+    req.hwnd = (uint32_t)(uintptr_t)hwnd;
+    req.msg = 0 /* INPUT_MOUSE */;
+    xm_sendinput_mouse mi = { (int32_t)dx, (int32_t)dy, (int32_t)tx, (int32_t)ty, (uint32_t)data, (uint32_t)flags, (uint32_t)time_ms, require_hit ? 1u : 0u, extra };
+    DWORD saved_err = tt_thread_has_teb() ? tt_get_last_error() : 0;
+    uint64_t wp_rep = 0;
+    bool ok = xm_send_one_peer(pid, req, &mi, sizeof mi, &wp_rep, true, 500) && wp_rep != 0;
+    if (tt_thread_has_teb()) tt_set_last_error(saved_err);
+    return ok;
+}
+
+extern "C" bool tt_xproc_send_input_mouse_any(pid_t skip_pid, LONG dx, LONG dy, DWORD data, DWORD flags, DWORD time_ms,
+                                              uint64_t extra, LONG tx, LONG ty)
+{
+    std::vector<pid_t> pids;
+    tt_xwin_pids(&pids);
+    for (pid_t p : pids) {
+        if (p == skip_pid) continue;
+        if (tt_xproc_send_input_mouse(p, NULL, dx, dy, data, flags, time_ms, extra, tx, ty, true))
+            return true;
+    }
+    return false;
 }
 
 /* test hook: 1: the next post waits (2) between the lookup of the window and its queue until the window's thread has ended; the state */
@@ -981,11 +1247,76 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
             LONG dx = (LONG)(int32_t)(uint32_t)(q->wp & 0xFFFFFFFFu);
             LONG dy = (LONG)(int32_t)(uint32_t)(q->wp >> 32);
             USHORT usFlags = (USHORT)(q->lp & 0xFFFFu);
+            USHORT btn_flags = (USHORT)(q->arg[1] & 0xFFFFu);
+            USHORT btn_data = (USHORT)((q->arg[1] >> 16) & 0xFFFFu);
             bool injected = (q->lp & (1ull << 16)) != 0;
             bool fg_consumed = (q->lp & (1ull << 17)) != 0;
             uint32_t sender_desk_hash = (uint32_t)(q->lp >> 32);
-            if (post_raw_remote_mouse(dx, dy, usFlags, injected, (ULONG)q->arg[0], fg_consumed, sender_desk_hash))
+            if (tt_user_remote_raw_mouse_ex(dx, dy, usFlags, btn_flags, btn_data, injected, (ULONG)q->arg[0], fg_consumed, sender_desk_hash))
                 r->wp = 1;
+        }
+        return;
+    }
+    if (q->op == XM_U32_RAWKBD) {
+        if (!n && peer > 0) {
+            uint8_t scan = (uint8_t)(q->wp & 0xFFu);
+            uint8_t vk = (uint8_t)((q->wp >> 16) & 0xFFu);
+            bool ext = (q->wp & (1ull << 32)) != 0;
+            bool down = (q->wp & (1ull << 33)) != 0;
+            bool injected = (q->wp & (1ull << 34)) != 0;
+            bool fg_consumed = (q->wp & (1ull << 35)) != 0;
+            uint32_t sender_desk_hash = (uint32_t)q->lp;
+            if (tt_user_remote_raw_key(scan, ext, vk, down, injected, (ULONG)q->arg[0], fg_consumed, sender_desk_hash))
+                r->wp = 1;
+        }
+        return;
+    }
+    if (q->op == XM_U32_LL_KEY) {
+        if (!n && peer > 0) {
+            DWORD vk = (DWORD)(q->wp & 0xFFFFFFFFu);
+            DWORD scan = (DWORD)(q->wp >> 32);
+            DWORD flags = (DWORD)(q->lp & 0xFFFFFFFFu);
+            if (tt_user_remote_ll_key(q->msg, vk, scan, flags, (DWORD)q->arg[1], q->arg[0]))
+                r->wp = 1;
+        }
+        return;
+    }
+    if (q->op == XM_U32_LL_MOUSE) {
+        if (!n && peer > 0) {
+            LONG x = (LONG)(int32_t)(uint32_t)(q->wp & 0xFFFFFFFFu);
+            LONG y = (LONG)(int32_t)(uint32_t)(q->wp >> 32);
+            DWORD mdata = (DWORD)(q->lp & 0xFFFFFFFFu);
+            DWORD flags = (DWORD)(q->lp >> 32);
+            if (tt_user_remote_ll_mouse(q->msg, x, y, mdata, flags, (DWORD)q->arg[1], q->arg[0]))
+                r->wp = 1;
+        }
+        return;
+    }
+    if (q->op == XM_U32_HOTKEY) {
+        if (!n && peer > 0) {
+            uint8_t vk = (uint8_t)(q->wp & 0xFFu);
+            UINT mods = (UINT)((q->wp >> 16) & 0xFu);
+            bool repeat = (q->wp & (1ull << 32)) != 0;
+            if (tt_user_remote_hotkey(vk, mods, repeat))
+                r->wp = 1;
+        }
+        return;
+    }
+    if (q->op == XM_U32_SENDINPUT) {
+        if (peer > 0) {
+            if (q->msg == 1 && !n) {
+                WORD vk = (WORD)(q->wp & 0xFFFFu);
+                WORD scan = (WORD)((q->wp >> 16) & 0xFFFFu);
+                DWORD flags = (DWORD)(q->wp >> 32);
+                if (tt_user_remote_send_input_key(h, vk, scan, flags, (DWORD)q->lp, q->arg[0]))
+                    r->wp = 1;
+            } else if (q->msg == 0 && n == sizeof(xm_sendinput_mouse)) {
+                xm_sendinput_mouse mi;
+                memcpy(&mi, d, sizeof mi);
+                if (tt_user_remote_send_input_mouse(h, (LONG)mi.dx, (LONG)mi.dy, (DWORD)mi.data, (DWORD)mi.flags,
+                                                    (DWORD)mi.time_ms, mi.extra, (LONG)mi.tx, (LONG)mi.ty, mi.require_hit != 0))
+                    r->wp = 1;
+            }
         }
         return;
     }

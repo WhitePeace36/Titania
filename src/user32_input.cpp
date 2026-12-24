@@ -204,13 +204,13 @@ void tt_user_dinput_exclusive_mouse_lost(HWND h)
 
 /* a virtual key outside 0..255: 0 with ERROR_INVALID_PARAMETER (Windows). Bit 0: pressed since the last call, taken
  * with one exchange, so a tap between two polls (a load hitch) is still seen; read first, a key not pressed costs no
- * write */
-static WINAPI SHORT tt_GetAsyncKeyState(int vk)
-{
-    if ((unsigned)vk >= 256) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    SHORT tap = __atomic_load_n(&key_pressed_async[vk], __ATOMIC_RELAXED) && __atomic_exchange_n(&key_pressed_async[vk], 0, __ATOMIC_RELAXED);
-    return (SHORT)(((__atomic_load_n(&key_state[vk], __ATOMIC_RELAXED) & 0x80) ? 0x8000 : 0) | tap);
-}
+ * write. Cross-process key/mouse state is read wait-free from u32input3 (STS-1). */
+struct shm_input_state;
+static shm_input_state *shm_inp_ptr;
+static uint32_t shm_seen_press_seq[256];
+static WINAPI __attribute__((noinline, cold)) SHORT get_async_key_state_init(int vk);
+static WINAPI __attribute__((noinline, cold)) bool shm_key_owner_alive_ms(shm_input_state *s, int vk, uint32_t owner);
+static WINAPI TT_NOSP SHORT tt_GetAsyncKeyState(int vk);
 static WINAPI __attribute__((noinline)) SHORT get_key_state_slow(int vk)
 {
     if ((unsigned)vk >= 256) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
@@ -711,6 +711,9 @@ struct shm_clip_slot {
 };
 static_assert(sizeof(shm_clip_slot) == 20, "fixed 32/64-bit shm_clip_slot layout");
 
+static constexpr int SHM_WATCH_SLOTS = 64;
+static constexpr int SHM_WATCH_KINDS = 5;   /* 0=RAW_MOUSE, 1=RAW_KBD, 2=LL_KBD, 3=LL_MOUSE, 4=HOTKEY */
+
 struct shm_input_state {
     alignas(8) uint64_t cookie;
     alignas(8) uint64_t cur_xy;
@@ -719,21 +722,66 @@ struct shm_input_state {
     uint32_t clip_lock_pid;
     uint32_t pad;
     shm_clip_slot clip_slots[2];
+    alignas(8) uint64_t fg_packed;                 /* (pid << 32) | (uint32_t)hwnd of active foreground window */
+    uint32_t key_down_pid[256];                    /* 0 = up; nonzero = pid of process holding vk down */
+    uint32_t key_press_seq[256];                   /* monotonic counter incremented on each down press */
+    alignas(8) uint64_t watch_mask[SHM_WATCH_KINDS];   /* bit i set iff watch_pid[i] watches kind */
+    uint32_t watch_pid[SHM_WATCH_SLOTS];               /* 0 = free, 0xFFFFFFFFu = reclaiming, else pid */
+    uint32_t watch_overflow[SHM_WATCH_KINDS];          /* fallback count if all 64 slots are live */
+    uint32_t watch_pad;
 };
-static_assert(sizeof(shm_input_state) == 72 && offsetof(shm_input_state, cur_xy) == 8 &&
-              offsetof(shm_input_state, clip_slots) == 32, "fixed 32/64-bit shm_input_state layout");
+static_assert(sizeof(shm_input_state) == 2448 && offsetof(shm_input_state, cur_xy) == 8 &&
+              offsetof(shm_input_state, clip_slots) == 32 && offsetof(shm_input_state, fg_packed) == 72 &&
+              offsetof(shm_input_state, key_down_pid) == 80 && offsetof(shm_input_state, watch_mask) == 2128,
+              "fixed 32/64-bit shm_input_state layout");
 static shm_input_state shm_inp_fallback;
-static shm_input_state *shm_inp_ptr;
 static int shm_inp_fd = -1;
 static pthread_once_t shm_inp_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t shm_clip_write_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t shm_watch_lock = PTHREAD_MUTEX_INITIALIZER;
+static int my_watch_slot = -1;
+static uint32_t my_watch_flags;
+static uint32_t my_watch_overflow;
+alignas(8) static uint64_t my_watch_bit;
+static bool shm_exit_registered;
 static uint32_t local_cur_seq;
+
+static void shm_inp_atexit(void)
+{
+    shm_input_state *t = __atomic_load_n(&shm_inp_ptr, __ATOMIC_ACQUIRE);
+    if (!t || t == &shm_inp_fallback) return;
+    uint32_t me = tt_self_pid();
+    for (int i = 0; i < 256; i++) {
+        uint32_t exp = me;
+        __atomic_compare_exchange_n(&t->key_down_pid[i], &exp, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
+    uint64_t fg = __atomic_load_n(&t->fg_packed, __ATOMIC_ACQUIRE);
+    if ((uint32_t)(fg >> 32) == me)
+        __atomic_compare_exchange_n(&t->fg_packed, &fg, 0ull, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&shm_watch_lock);
+    if (my_watch_slot >= 0) {
+        uint64_t bit = 1ull << my_watch_slot;
+        for (int k = 0; k < SHM_WATCH_KINDS; k++)
+            __atomic_and_fetch(&t->watch_mask[k], ~bit, __ATOMIC_RELEASE);
+        uint32_t exp = me;
+        __atomic_compare_exchange_n(&t->watch_pid[my_watch_slot], &exp, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        my_watch_slot = -1;
+        __atomic_store_n(&my_watch_bit, 0ull, __ATOMIC_RELEASE);
+    }
+    for (int k = 0; k < SHM_WATCH_KINDS; k++) {
+        if (my_watch_overflow & (1u << k))
+            __atomic_sub_fetch(&t->watch_overflow[k], 1u, __ATOMIC_RELEASE);
+    }
+    my_watch_overflow = 0;
+    my_watch_flags = 0;
+    pthread_mutex_unlock(&shm_watch_lock);
+}
 
 static void shm_inp_init_once(void)
 {
     char name[96];
     uint64_t cookie = 0;
-    int fd = tt_session_shm_name(name, sizeof name, "u32input2", &cookie) ? tt_session_shm_open(name) : -1;
+    int fd = tt_session_shm_name(name, sizeof name, "u32input3", &cookie) ? tt_session_shm_open(name) : -1;
     if (fd < 0) { __atomic_store_n(&shm_inp_ptr, &shm_inp_fallback, __ATOMIC_RELEASE); return; }
     if (!tt_fd_fill(fd, sizeof(shm_input_state))) { close(fd); __atomic_store_n(&shm_inp_ptr, &shm_inp_fallback, __ATOMIC_RELEASE); return; }
     void *p = mmap(nullptr, sizeof(shm_input_state), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -784,6 +832,7 @@ static void shm_inp_init_once(void)
     }
     shm_inp_fd = fd; /* pin fd open for process lifetime so LOCK_SH + F_RDLCK protect the table */
     __atomic_store_n(&shm_inp_ptr, t, __ATOMIC_RELEASE);
+    if (!shm_exit_registered) { shm_exit_registered = true; atexit(shm_inp_atexit); }
 }
 static shm_input_state *shm_inp_get(void)
 {
@@ -890,6 +939,192 @@ extern "C" {
 void tt_shm_cursor_publish(LONG x, LONG y) { shm_cur_write(x, y); }
 void tt_shm_cursor_sync(POINT *out) { *out = shm_cur_sync_local(); }
 void tt_shm_clip_sync(void) { shm_clip_sync_local(); }
+
+void tt_shm_fg_publish(uint32_t pid, uint32_t hwnd)
+{
+    shm_input_state *t = shm_inp_get();
+    if (!t) return;
+    uint64_t v = pid && hwnd ? (((uint64_t)pid << 32) | hwnd) : 0ull;
+    __atomic_store_n(&t->fg_packed, v, __ATOMIC_RELEASE);
+}
+uint64_t tt_shm_fg_read(void)
+{
+    shm_input_state *t = shm_inp_get();
+    return t ? __atomic_load_n(&t->fg_packed, __ATOMIC_ACQUIRE) : 0ull;
+}
+void tt_shm_fg_clear_if(uint64_t expected)
+{
+    shm_input_state *t = shm_inp_get();
+    if (!t) return;
+    uint64_t exp = expected;
+    __atomic_compare_exchange_n(&t->fg_packed, &exp, 0ull, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+void tt_shm_key_publish(uint8_t vk, bool down, bool is_press)
+{
+    shm_input_state *t = shm_inp_get();
+    if (!t) return;
+    if (down) {
+        __atomic_store_n(&t->key_down_pid[vk], tt_self_pid(), __ATOMIC_RELEASE);
+        if (is_press) __atomic_add_fetch(&t->key_press_seq[vk], 1u, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&t->key_down_pid[vk], 0u, __ATOMIC_RELEASE);
+    }
+}
+void tt_shm_key_release_mine(uint8_t vk)
+{
+    shm_input_state *t = __atomic_load_n(&shm_inp_ptr, __ATOMIC_ACQUIRE);
+    if (!t || t == &shm_inp_fallback) return;
+    uint32_t exp = tt_self_pid();
+    __atomic_compare_exchange_n(&t->key_down_pid[vk], &exp, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+static void shm_reclaim_watch_slot(shm_input_state *t, int idx, uint32_t dead_pid)
+{
+    uint32_t exp = dead_pid;
+    if (!__atomic_compare_exchange_n(&t->watch_pid[idx], &exp, 0xFFFFFFFFu, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return;
+    uint64_t bit = 1ull << idx;
+    for (int k = 0; k < SHM_WATCH_KINDS; k++)
+        __atomic_and_fetch(&t->watch_mask[k], ~bit, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->watch_pid[idx], 0u, __ATOMIC_RELEASE);
+}
+void tt_shm_watch_set(int kind, bool on)
+{
+    if (kind < 0 || kind >= SHM_WATCH_KINDS) return;
+    shm_input_state *t = shm_inp_get();
+    if (!t) return;
+    uint32_t bitflag = 1u << kind;
+    pthread_mutex_lock(&shm_watch_lock);
+    bool was = (my_watch_flags & bitflag) != 0;
+    if (was == on) { pthread_mutex_unlock(&shm_watch_lock); return; }
+    uint32_t me = tt_self_pid();
+    if (on) {
+        my_watch_flags |= bitflag;
+        if (my_watch_slot < 0) {
+            int claimed = -1;
+            for (int i = 0; i < SHM_WATCH_SLOTS && claimed < 0; i++) {
+                uint32_t exp = 0;
+                if (__atomic_compare_exchange_n(&t->watch_pid[i], &exp, me, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                    claimed = i;
+            }
+            for (int i = 0; i < SHM_WATCH_SLOTS && claimed < 0; i++) {
+                uint32_t p = __atomic_load_n(&t->watch_pid[i], __ATOMIC_ACQUIRE);
+                if (p && p != 0xFFFFFFFFu && p != me && kill((pid_t)p, 0) != 0 && errno == ESRCH) {
+                    shm_reclaim_watch_slot(t, i, p);
+                    uint32_t exp = 0;
+                    if (__atomic_compare_exchange_n(&t->watch_pid[i], &exp, me, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                        claimed = i;
+                }
+            }
+            if (claimed >= 0) {
+                my_watch_slot = claimed;
+                __atomic_store_n(&my_watch_bit, 1ull << claimed, __ATOMIC_RELEASE);
+            }
+        }
+        if (my_watch_slot >= 0) {
+            __atomic_or_fetch(&t->watch_mask[kind], 1ull << my_watch_slot, __ATOMIC_RELEASE);
+        } else {
+            my_watch_overflow |= bitflag;
+            __atomic_add_fetch(&t->watch_overflow[kind], 1u, __ATOMIC_RELEASE);
+        }
+    } else {
+        my_watch_flags &= ~bitflag;
+        if (my_watch_slot >= 0)
+            __atomic_and_fetch(&t->watch_mask[kind], ~(1ull << my_watch_slot), __ATOMIC_RELEASE);
+        if (my_watch_overflow & bitflag) {
+            my_watch_overflow &= ~bitflag;
+            __atomic_sub_fetch(&t->watch_overflow[kind], 1u, __ATOMIC_RELEASE);
+        }
+    }
+    pthread_mutex_unlock(&shm_watch_lock);
+}
+bool tt_shm_watch_has_other(int kind)
+{
+    if (kind < 0 || kind >= SHM_WATCH_KINDS) return false;
+    shm_input_state *t = __atomic_load_n(&shm_inp_ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!t, 0)) t = shm_inp_get();
+    if (!t || t == &shm_inp_fallback) return false;
+    uint64_t mine = __atomic_load_n(&my_watch_bit, __ATOMIC_ACQUIRE);
+    return ((__atomic_load_n(&t->watch_mask[kind], __ATOMIC_ACQUIRE) & ~mine) != 0) ||
+           (__atomic_load_n(&t->watch_overflow[kind], __ATOMIC_ACQUIRE) != 0);
+}
+int tt_shm_watch_peers(int kind, pid_t *out, int cap, bool *overflow_out)
+{
+    if (overflow_out) *overflow_out = false;
+    if (kind < 0 || kind >= SHM_WATCH_KINDS) return 0;
+    shm_input_state *t = __atomic_load_n(&shm_inp_ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!t, 0)) t = shm_inp_get();
+    if (!t || t == &shm_inp_fallback) return 0;
+    if (overflow_out) *overflow_out = (__atomic_load_n(&t->watch_overflow[kind], __ATOMIC_ACQUIRE) != 0);
+    uint64_t mine = __atomic_load_n(&my_watch_bit, __ATOMIC_ACQUIRE);
+    uint64_t m = __atomic_load_n(&t->watch_mask[kind], __ATOMIC_ACQUIRE) & ~mine;
+    uint32_t me = tt_self_pid();
+    int n = 0;
+    while (m && n < cap) {
+        int idx = __builtin_ctzll(m);
+        m &= m - 1;
+        uint32_t pid = __atomic_load_n(&t->watch_pid[idx], __ATOMIC_ACQUIRE);
+        if (!pid || pid == 0xFFFFFFFFu || pid == me) continue;
+        if (kill((pid_t)pid, 0) != 0 && errno == ESRCH) {
+            shm_reclaim_watch_slot(t, idx, pid);
+            continue;
+        }
+        out[n++] = (pid_t)pid;
+    }
+    return n;
+}
+}
+static WINAPI __attribute__((noinline, cold)) bool shm_key_owner_alive_ms(shm_input_state *s, int vk, uint32_t owner)
+{
+    static uint32_t cached_pid;
+    alignas(8) static uint64_t cached_ns;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    if (__atomic_load_n(&cached_pid, __ATOMIC_RELAXED) == owner &&
+        now - __atomic_load_n(&cached_ns, __ATOMIC_RELAXED) < 50000000ull)
+        return true;
+    if (kill((pid_t)owner, 0) != 0 && errno == ESRCH) {
+        uint32_t exp = owner;
+        __atomic_compare_exchange_n(&s->key_down_pid[vk], &exp, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        return false;
+    }
+    __atomic_store_n(&cached_pid, owner, __ATOMIC_RELAXED);
+    __atomic_store_n(&cached_ns, now, __ATOMIC_RELAXED);
+    return true;
+}
+static WINAPI __attribute__((noinline, cold)) SHORT get_async_key_state_init(int vk)
+{
+    SHORT tap = __atomic_load_n(&key_pressed_async[vk], __ATOMIC_RELAXED) && __atomic_exchange_n(&key_pressed_async[vk], 0, __ATOMIC_RELAXED);
+    shm_input_state *s = shm_inp_get();
+    if (!s) {
+        return (SHORT)(((__atomic_load_n(&key_state[vk], __ATOMIC_RELAXED) & 0x80) ? 0x8000 : 0) | tap);
+    }
+    uint32_t owner = __atomic_load_n(&s->key_down_pid[vk], __ATOMIC_ACQUIRE);
+    bool down = owner && (owner == tt_self_pid() || shm_key_owner_alive_ms(s, vk, owner));
+    uint32_t seq = __atomic_load_n(&s->key_press_seq[vk], __ATOMIC_ACQUIRE);
+    if (seq != __atomic_load_n(&shm_seen_press_seq[vk], __ATOMIC_RELAXED)) {
+        uint32_t prev = __atomic_exchange_n(&shm_seen_press_seq[vk], seq, __ATOMIC_ACQ_REL);
+        if (prev != seq) tap = 1;
+    }
+    return (SHORT)((down ? 0x8000 : 0) | tap);
+}
+static WINAPI TT_NOSP SHORT tt_GetAsyncKeyState(int vk)
+{
+    if (__builtin_expect((unsigned)vk >= 256, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    shm_input_state *s = __atomic_load_n(&shm_inp_ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!s || s == &shm_inp_fallback, 0)) return get_async_key_state_init(vk);
+    SHORT tap = __atomic_load_n(&key_pressed_async[vk], __ATOMIC_RELAXED) && __atomic_exchange_n(&key_pressed_async[vk], 0, __ATOMIC_RELAXED);
+    uint32_t owner = __atomic_load_n(&s->key_down_pid[vk], __ATOMIC_ACQUIRE);
+    bool down = false;
+    if (__builtin_expect(owner != 0, 0)) {
+        down = (owner == tt_self_pid()) ? true : shm_key_owner_alive_ms(s, vk, owner);
+    }
+    uint32_t seq = __atomic_load_n(&s->key_press_seq[vk], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(seq != __atomic_load_n(&shm_seen_press_seq[vk], __ATOMIC_RELAXED), 0)) {
+        uint32_t prev = __atomic_exchange_n(&shm_seen_press_seq[vk], seq, __ATOMIC_ACQ_REL);
+        if (prev != seq) tap = 1;
+    }
+    return (SHORT)((down ? 0x8000 : 0) | tap);
 }
 static WINAPI __attribute__((noinline, cold)) POINT get_cursor_pos_sync_slow(void)
 {

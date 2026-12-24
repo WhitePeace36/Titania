@@ -110,12 +110,37 @@ static void sync_released(tt_window *w, tt_window *also, bool buttons)
     if (also && (!w || also->thread != w->thread) && !tt_post_thread_call_input(also->thread, sync_released_run, arg))
         TT_TRACE("user32: sync key release dropped (queue full)\n");
 }
+extern "C" {
+void tt_shm_fg_publish(uint32_t pid, uint32_t hwnd);
+void tt_shm_fg_clear_if(uint64_t expected);
+void tt_shm_key_publish(uint8_t vk, bool down, bool is_press);
+void tt_shm_key_release_mine(uint8_t vk);
+void tt_shm_watch_set(int kind, bool on);
+bool tt_shm_watch_has_other(int kind);
+void tt_xproc_broadcast_raw_kbd(uint8_t scan, bool ext, uint8_t vk, bool down, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash);
+void tt_xproc_broadcast_raw_mouse_btn(USHORT btn_flags, USHORT btn_data, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash);
+bool tt_xproc_ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down, bool sys, bool alt, bool injected, uint64_t extra);
+bool tt_xproc_ll_mouse_eaten(UINT msg, LONG x, LONG y, DWORD mouse_data, bool injected, uint64_t extra);
+bool tt_xproc_hotkey_pressed(uint8_t vk, UINT mods, bool repeat);
+}
+static inline bool ll_waits_any(uint32_t mask)
+{
+    if (ll_waits(mask)) return true;
+    if ((mask & HOOK_BIT(WH_KEYBOARD_LL_)) && tt_shm_watch_has_other(2)) return true;
+    if ((mask & HOOK_BIT(WH_MOUSE_LL_)) && tt_shm_watch_has_other(3)) return true;
+    return false;
+}
+static inline uint32_t current_desk_hash(tt_window *w)
+{
+    return tt_thread_has_teb() ? get_thread_desktop_hash(tt_ensure_thread()) : desktop_window_hash(w ? w->hwnd : active_hwnd);
+}
 static void clear_mouse_buttons(void)
 {
     bool held = false;
     for (uint8_t vk : mouse_vks) {
         held |= (__atomic_fetch_and(&key_state[vk], (uint8_t)~0x80, __ATOMIC_RELAXED) & 0x80) != 0;
         __atomic_add_fetch(&key_async_seq[vk], 1, __ATOMIC_RELEASE);
+        tt_shm_key_release_mine(vk);
     }
     /* none held: every release came as a message, which updates the sync state itself */
     if (held) sync_released(tt_window_get(__atomic_load_n(&button_hwnd, __ATOMIC_RELAXED)), tt_window_get(capture_hwnd), true);
@@ -1045,6 +1070,7 @@ static void keys_lost(tt_window *w, bool all)
         if (!all && __atomic_load_n(&key_injected[i], __ATOMIC_RELAXED)) continue;
         if (__atomic_fetch_and(&key_state[i], 1, __ATOMIC_RELAXED) & 0x80) {
             __atomic_add_fetch(&key_async_seq[i], 1, __ATOMIC_RELEASE);
+            tt_shm_key_release_mine((uint8_t)i);
             held = true;
         }
     }
@@ -1169,10 +1195,13 @@ static void raw_focus(tt_window *w, bool focused)
     HWND h = w->hwnd;
     if (focused) {
         xproc_fg_clear();
+        tt_shm_fg_publish(tt_self_pid(), (uint32_t)(uintptr_t)h);
         __atomic_store_n(&wl_focus_hwnd, h, __ATOMIC_SEQ_CST);
     }
-    if (!focused || !alive(w))   /* destroyed: destroy_window may have looked before it was set */
+    if (!focused || !alive(w)) {   /* destroyed: destroy_window may have looked before it was set */
         __atomic_compare_exchange_n(&wl_focus_hwnd, &h, (HWND)NULL, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+        tt_shm_fg_clear_if(((uint64_t)tt_self_pid() << 32) | (uint32_t)(uintptr_t)h);
+    }
     __atomic_store_n(&wl_focus_seen, true, __ATOMIC_RELEASE);
 }
 static void early_keys_lost(void)   /* not with the rest: key_input reads altgr_ctrl and feeds DirectInput before the keys queue */
@@ -1446,7 +1475,8 @@ void tt_user32::post_raw_hid(const raw_route &rt, raw_pad &p, const uint8_t *rep
     queue_raw<true>(t->thread, t->hwnd, &ri, false, 0, &p, &b);
     free(b);
 }
-bool tt_user32::post_raw_remote_mouse(LONG dx, LONG dy, USHORT usFlags, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
+extern "C" bool tt_user_remote_raw_mouse_ex(LONG dx, LONG dy, USHORT usFlags, USHORT usButtonFlags, USHORT usButtonData,
+                                            bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
 {
     raw_route rt = raw_route_get(raw_mouse_rt);
     if (!rt.on) return false;
@@ -1463,9 +1493,39 @@ bool tt_user32::post_raw_remote_mouse(LONG dx, LONG dy, USHORT usFlags, bool inj
     if (!fg && desktop_window_hash(t->hwnd) != sender_desk_hash) return false;
     RAWINPUT ri = { 0, sizeof(RAWINPUT), injected ? NULL : (HANDLE)(uintptr_t)0x10001u, fg ? 0u : 1u, { 0 } };
     ri.d.mouse.usFlags = usFlags;
+    ri.d.mouse.usButtonFlags = usButtonFlags;
+    ri.d.mouse.usButtonData = usButtonData;
     ri.d.mouse.lLastX = dx;
     ri.d.mouse.lLastY = dy;
     ri.d.mouse.ulExtraInformation = extra;
+    queue_raw(t->thread, t->hwnd, &ri, injected, (LPARAM)extra);
+    return fg;
+}
+bool tt_user32::post_raw_remote_mouse(LONG dx, LONG dy, USHORT usFlags, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
+{
+    return tt_user_remote_raw_mouse_ex(dx, dy, usFlags, 0, 0, injected, extra, fg_consumed, sender_desk_hash);
+}
+extern "C" bool tt_user_remote_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
+{
+    raw_route rt = raw_route_get(raw_kbd_rt);
+    if (!rt.on) return false;
+    bool fg = raw_foreground();
+    if (!fg) {
+        if (!(rt.flags & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK))) return false;
+        if ((rt.flags & RIDEV_EXINPUTSINK) && !(rt.flags & RIDEV_INPUTSINK) && fg_consumed) return false;
+    }
+    tt_window *t = rt.target ? tt_window_get(rt.target) : NULL;
+    if (!t && fg) t = tt_window_get(focus_hwnd);
+    if (!t && fg) t = tt_window_get(active_hwnd);
+    if (!t && fg) t = tt_window_get(__atomic_load_n(&wl_focus_hwnd, __ATOMIC_RELAXED));
+    if (!t || t->destroyed) return false;
+    if (!fg && desktop_window_hash(t->hwnd) != sender_desk_hash) return false;
+    RAWINPUT ri = { 1 /* RIM_TYPEKEYBOARD */, sizeof(RAWINPUT), injected ? NULL : (HANDLE)2, fg ? 0u : 1u, { 0 } };
+    ri.d.kb.MakeCode = scan;
+    ri.d.kb.Flags = (down ? 0 : 1) | (ext ? 2 : 0);
+    ri.d.kb.VKey = vk;
+    ri.d.kb.Message = down ? WM_KEYDOWN : WM_KEYUP;
+    ri.d.kb.ExtraInformation = extra;
     queue_raw(t->thread, t->hwnd, &ri, injected, (LPARAM)extra);
     return fg;
 }
@@ -1488,18 +1548,21 @@ void tt_user32::set_key_state(uint8_t vk, bool down)
         __atomic_and_fetch(&key_state[vk], (uint8_t)~0x80, __ATOMIC_RELAXED);
     }
     __atomic_add_fetch(&key_async_seq[vk], 1, __ATOMIC_RELEASE);
+    tt_shm_key_publish(vk, down, down);
     uint8_t g = generic_vk(vk);
     __atomic_store_n(&key_injected[vk], down && in_send_input, __ATOMIC_RELAXED);
     __atomic_store_n(&key_injected[g], down && in_send_input, __ATOMIC_RELAXED);
     if (g != vk) {   /* the generic modifier VKs mirror L/R */
         uint8_t l = g == 0x10 ? 0xA0 : g == 0x11 ? 0xA2 : 0xA4;
-        if ((__atomic_load_n(&key_state[l], __ATOMIC_RELAXED) | __atomic_load_n(&key_state[l + 1], __ATOMIC_RELAXED)) & 0x80) {
+        bool g_down = ((__atomic_load_n(&key_state[l], __ATOMIC_RELAXED) | __atomic_load_n(&key_state[l + 1], __ATOMIC_RELAXED)) & 0x80) != 0;
+        if (g_down) {
             if (down) __atomic_store_n(&key_pressed_async[g], 1, __ATOMIC_RELAXED);
             __atomic_or_fetch(&key_state[g], 0x80, __ATOMIC_RELAXED);
         }
         else
             __atomic_and_fetch(&key_state[g], (uint8_t)~0x80, __ATOMIC_RELAXED);
         __atomic_add_fetch(&key_async_seq[g], 1, __ATOMIC_RELEASE);
+        tt_shm_key_publish(g, g_down, down && g_down);
     }
 }
 static bool alt_down(void) { return (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0; }
@@ -1527,7 +1590,10 @@ static bool key_is_sys(uint8_t vk, bool down)
 /* WH_KEYBOARD_LL, before the key changes anything */
 static bool key_eaten(uint8_t vk, DWORD scan, bool ext, bool down)
 {
-    return ll_key_eaten(vk, scan, ext, down, key_would_be_sys(vk, down), generic_vk(vk) == 0x12 ? down : alt_down());
+    bool sys = key_would_be_sys(vk, down);
+    bool alt = generic_vk(vk) == 0x12 ? down : alt_down();
+    if (hooked(WH_KEYBOARD_LL_) && ll_key_eaten(vk, scan, ext, down, sys, alt)) return true;
+    return tt_shm_watch_has_other(2) && tt_xproc_ll_key_eaten(vk, scan, ext, down, sys, alt, in_send_input, (uint64_t)injected_extra);
 }
 static void post_key_msg(tt_window *w, uint8_t vk, uint8_t scan, bool ext, bool down, bool was, bool sys, uint64_t xc)
 {
@@ -1645,27 +1711,42 @@ static void hotkey_portal_activated(uint64_t token)
     if (pruned) { pgen = ++hotkey_portal_gen; snap = hotkeys_portal_snapshot_locked(); }
     pthread_mutex_unlock(&hotkey_lock);
     if (pruned) tt_portal_shortcuts_sync(pgen, snap, hotkey_portal_activated);
+    if (pruned) tt_shm_watch_set(4, __atomic_load_n(&hotkey_count, __ATOMIC_ACQUIRE) > 0);
     if (found)
         queue_post_program(hit.thread, hit.hwnd, 0x0312 /* WM_HOTKEY */, (WPARAM)hit.id, (LPARAM)((hit.vk << 16) | (hit.mods & 0xF)));
 }
 /* a key-down: a registered combination posts WM_HOTKEY and eats the key (lost, too, when 10000 posted messages wait: Windows 11
  * 26100, question 260) */
-bool tt_user32::hotkey_pressed(uint8_t vk, bool repeat)
+static bool hotkey_match_local(uint8_t vk, UINT mods, bool repeat)
 {
     if (!__atomic_load_n(&hotkey_count, __ATOMIC_ACQUIRE)) return false;
-    UINT mods = current_mods(), g = generic_vk(vk);
+    UINT g = generic_vk(vk);
     pthread_mutex_lock(&hotkey_lock);
-    hotkeys_prune_locked();
+    bool pruned = hotkeys_prune_locked();
     for (const tt_hotkey &k : hotkeys) {
         if ((k.mods & 0xF) != mods || (k.vk != vk && k.vk != g)) continue;
         tt_hotkey hit = k;
+        int cnt = __atomic_load_n(&hotkey_count, __ATOMIC_ACQUIRE);
         pthread_mutex_unlock(&hotkey_lock);
+        if (pruned) tt_shm_watch_set(4, cnt > 0);
         if (!(repeat && (hit.mods & MOD_NOREPEAT_)))
             queue_post_program(hit.thread, hit.hwnd, 0x0312 /* WM_HOTKEY */, (WPARAM)hit.id, (LPARAM)((hit.vk << 16) | (hit.mods & 0xF)));
         return true;
     }
+    int cnt = __atomic_load_n(&hotkey_count, __ATOMIC_ACQUIRE);
     pthread_mutex_unlock(&hotkey_lock);
+    if (pruned) tt_shm_watch_set(4, cnt > 0);
     return false;
+}
+extern "C" bool tt_user_remote_hotkey(uint8_t vk, UINT mods, bool repeat)
+{
+    return hotkey_match_local(vk, mods & 0xFu, repeat);
+}
+bool tt_user32::hotkey_pressed(uint8_t vk, bool repeat)
+{
+    UINT mods = current_mods();
+    if (hotkey_match_local(vk, mods, repeat)) return true;
+    return tt_shm_watch_has_other(4) && tt_xproc_hotkey_pressed(vk, mods, repeat);
 }
 void tt_user32::hotkeys_window_destroyed(HWND h)
 {
@@ -1676,10 +1757,14 @@ void tt_user32::hotkeys_window_destroyed(HWND h)
     pthread_mutex_lock(&hotkey_lock);
     for (size_t i = hotkeys.size(); i-- > 0;)
         if (hotkeys[i].hwnd == h) { hotkeys.erase(hotkeys.begin() + (long)i); removed = true; }
-    __atomic_store_n(&hotkey_count, (int)hotkeys.size(), __ATOMIC_RELEASE);
+    int cnt = (int)hotkeys.size();
+    __atomic_store_n(&hotkey_count, cnt, __ATOMIC_RELEASE);
     if (removed) { pgen = ++hotkey_portal_gen; snap = hotkeys_portal_snapshot_locked(); }
     pthread_mutex_unlock(&hotkey_lock);
-    if (removed) tt_portal_shortcuts_sync(pgen, snap, hotkey_portal_activated);
+    if (removed) {
+        tt_shm_watch_set(4, cnt > 0);
+        tt_portal_shortcuts_sync(pgen, snap, hotkey_portal_activated);
+    }
 }
 /* the window's owner check: NULL is the thread, else a window of this thread */
 static bool hotkey_owner(HWND h)
@@ -1712,6 +1797,7 @@ static WINAPI BOOL tt_RegisterHotKey(HWND h, int id, UINT mods, UINT vk)
     uint64_t pgen = ++hotkey_portal_gen;
     snap = hotkeys_portal_snapshot_locked();
     pthread_mutex_unlock(&hotkey_lock);
+    tt_shm_watch_set(4, true);
     tt_portal_shortcuts_sync(pgen, snap, hotkey_portal_activated);
     return TRUE;
 }
@@ -1724,10 +1810,12 @@ static WINAPI BOOL tt_UnregisterHotKey(HWND h, int id)
     for (size_t i = 0; i < hotkeys.size(); i++)
         if (hotkeys[i].hwnd == h && hotkeys[i].id == id && (h || hotkeys[i].thread == me)) {
             hotkeys.erase(hotkeys.begin() + (long)i);
-            __atomic_store_n(&hotkey_count, (int)hotkeys.size(), __ATOMIC_RELEASE);
+            int cnt = (int)hotkeys.size();
+            __atomic_store_n(&hotkey_count, cnt, __ATOMIC_RELEASE);
             uint64_t pgen = ++hotkey_portal_gen;
             snap = hotkeys_portal_snapshot_locked();
             pthread_mutex_unlock(&hotkey_lock);
+            tt_shm_watch_set(4, cnt > 0);
             tt_portal_shortcuts_sync(pgen, snap, hotkey_portal_activated);
             return TRUE;
         }
@@ -1757,10 +1845,10 @@ static __attribute__((noinline, cold)) void log_key_deliver(const key_event &k, 
 static void key_deliver(tt_window *w, const key_event &k)
 {
     constexpr uint32_t ll = HOOK_BIT(WH_KEYBOARD_LL_) | HOOK_LL_BUSY;
-    if (ll_waits(ll) && ll_defer({ [](const ll_event &e) {
+    if (ll_waits_any(ll) && ll_defer({ [](const ll_event &e) {
             key_deliver(e.w, { e.a & 0xFFFF, e.c, e.hkl, (uint16_t)(e.b >> 8), (uint8_t)e.b, (e.d & 1) != 0, (e.a >> 16) != 0, (e.d & 2) != 0 });
         }, w, k.evdev | ((uint32_t)k.down << 16), k.vk | ((uint32_t)k.scan << 8), k.utf32, (k.ext ? 1u : 0) | (k.repeat ? 2u : 0), 0, 0, 0, k.hkl }, ll, k.repeat ? LL_REPEAT : LL_KEEP)) return;
-    if (hooked(WH_KEYBOARD_LL_) && key_eaten(k.vk, k.scan, k.ext, k.down)) return;
+    if ((hooked(WH_KEYBOARD_LL_) || tt_shm_watch_has_other(2)) && key_eaten(k.vk, k.scan, k.ext, k.down)) return;
     bool was = (__atomic_load_n(&key_state[k.vk], __ATOMIC_RELAXED) & 0x80) != 0, altgr = k.scan == ALTGR_CTRL_SCAN;
     set_key_state(k.vk, k.down);
     bool sys = key_is_sys(k.vk, k.down);   /* also for an eaten hot key: Alt was not pressed alone */
@@ -1781,6 +1869,11 @@ static bool num_lock_on(void)
 }
 /* a key from the compositor (or SendInput): virtual key and characters from the active layout.
  * force_vk: SendInput's own virtual key (VK_NUMPAD5 stays VK_NUMPAD5 without Num Lock) */
+extern "C" unsigned tt_evdev_to_dik(uint32_t evdev, uint8_t scan, bool ext)
+{
+    if (evdev == 119 /* KEY_PAUSE */) return 0xC5u /* DIK_PAUSE */;
+    return (unsigned)scan | (ext ? 0x80u : 0u);
+}
 void tt_user32::key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf32, bool repeat, uint8_t force_vk)
 {
     uint8_t scan; bool ext;
@@ -1798,11 +1891,15 @@ void tt_user32::key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf3
         if (!repeat) tt_dinput_keyboard(0x1D, down);
         __atomic_store_n(&altgr_ctrl, down, __ATOMIC_RELAXED);
         if (raw_on(raw_kbd_rt)) post_raw_key(0x1D, false, 0x11, down);
+        if (tt_shm_watch_has_other(1))
+            tt_xproc_broadcast_raw_kbd(0x1D, false, 0x11, down, in_send_input, (ULONG)injected_extra, raw_foreground_active() && raw_on(raw_kbd_rt), current_desk_hash(f));
         key_deliver(w, { evdev, 0, hkl, ALTGR_CTRL_SCAN, 0xA2, false, down, repeat });
     }
-    if (!repeat) tt_dinput_keyboard(scan | (ext ? 0x80u : 0u), down);   /* DIK codes are scan codes, 0x80 = extended */
+    if (!repeat) tt_dinput_keyboard(tt_evdev_to_dik(evdev, scan, ext), down);   /* DIK codes: scan|80h, Pause=C5h (SPE-2) */
     if (!vk) return;
     if (raw_on(raw_kbd_rt)) post_raw_key(scan, ext, generic_vk(vk), down);
+    if (tt_shm_watch_has_other(1))
+        tt_xproc_broadcast_raw_kbd(scan, ext, generic_vk(vk), down, in_send_input, (ULONG)injected_extra, raw_foreground_active() && raw_on(raw_kbd_rt), current_desk_hash(f));
     key_deliver(w, { evdev, utf32, hkl, scan, vk, ext, down, repeat });
 }
 void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t sym, uint32_t utf32, bool repeat)
@@ -1834,7 +1931,8 @@ static void held_key(tt_window *w, uint8_t vk)
     uint8_t g = generic_vk(vk);
     if (__atomic_fetch_or(&key_state[vk], 0x80, __ATOMIC_RELAXED) & 0x80) return;   /* down already (a key event came first) */
     __atomic_add_fetch(&key_async_seq[vk], 1, __ATOMIC_RELEASE);
-    if (g != vk) { __atomic_or_fetch(&key_state[g], 0x80, __ATOMIC_RELAXED); __atomic_add_fetch(&key_async_seq[g], 1, __ATOMIC_RELEASE); }
+    tt_shm_key_publish(vk, true, false);
+    if (g != vk) { __atomic_or_fetch(&key_state[g], 0x80, __ATOMIC_RELAXED); __atomic_add_fetch(&key_async_seq[g], 1, __ATOMIC_RELEASE); tt_shm_key_publish(g, true, false); }
     tt_window *f = tt_window_get(focus_hwnd);
     if (!f) f = alive(w);
     if (f && !tt_post_thread_call_input(f->thread, held_key_run, (void *)(uintptr_t)vk)) TT_TRACE("user32: held key sync dropped (queue full)\n");
@@ -1854,7 +1952,7 @@ void tt_user_on_focus_keys(tt_window *w, const uint32_t *evdev, size_t n)
             tt_dinput_sync_key(0x1D, true);
             held_key(w, 0xA2);
         }
-        tt_dinput_sync_key(scan | (ext ? 0x80u : 0u), true);
+        tt_dinput_sync_key(tt_evdev_to_dik(evdev[i], scan, ext), true);
         if (vk) held_key(w, vk);
     }
 }
@@ -1951,9 +2049,13 @@ void tt_user32::surface_origin(tt_window *w, LONG *x, LONG *y) { RECT r; tt_wind
 static bool motion_void(tt_window *w, uint32_t epoch) { return !alive(w) || (epoch != __atomic_load_n(&cursor_epoch, __ATOMIC_RELAXED) && !in_send_input); }
 static void pointer_motion(tt_window *w, double sx, double sy, uint32_t epoch)
 {
-    if (ll_waits(LL_MOUSE) && ll_defer({ [](const ll_event &e) { pointer_motion(e.w, e.x, e.y, e.epoch); }, w, 0, 0, 0, 0, sx, sy, epoch }, LL_MOUSE, LL_REPLACE)) return;
+    if (ll_waits_any(LL_MOUSE) && ll_defer({ [](const ll_event &e) { pointer_motion(e.w, e.x, e.y, e.epoch); }, w, 0, 0, 0, 0, sx, sy, epoch }, LL_MOUSE, LL_REPLACE)) return;
     LONG ox, oy; surface_origin(w, &ox, &oy);   /* surface coordinates: the menu bar and scroll bars are on the surface too */
-    if (hooked(WH_MOUSE_LL_) && (motion_void(w, epoch) || ll_mouse_eaten(WM_MOUSEMOVE, { (LONG)(ox + sx), (LONG)(oy + sy) }, 0))) return;
+    POINT mpt = { (LONG)(ox + sx), (LONG)(oy + sy) };
+    if ((hooked(WH_MOUSE_LL_) || tt_shm_watch_has_other(3)) &&
+        (motion_void(w, epoch) || (hooked(WH_MOUSE_LL_) && ll_mouse_eaten(WM_MOUSEMOVE, mpt, 0)) ||
+         (tt_shm_watch_has_other(3) && tt_xproc_ll_mouse_eaten(WM_MOUSEMOVE, mpt.x, mpt.y, 0, in_send_input, (uint64_t)injected_extra))))
+        return;
     pthread_mutex_lock(&input_state_lock);
     if (motion_void(w, epoch)) { pthread_mutex_unlock(&input_state_lock); return; }
     pointer_window = w;
@@ -1973,13 +2075,16 @@ void tt_user_on_pointer_motion(tt_window *w, double sx, double sy)
  * not void a relative motion: a game that centres the cursor every frame would lose what the user moved meanwhile. */
 static void locked_motion(double dx, double dy, uint32_t epoch)
 {
-    if (ll_waits(LL_MOUSE) && ll_defer({ [](const ll_event &e) { locked_motion(e.x, e.y, e.epoch); }, NULL, 0, 0, 0, 0, dx, dy, epoch }, LL_MOUSE, LL_ADD)) return;
-    if (hooked(WH_MOUSE_LL_)) {
+    if (ll_waits_any(LL_MOUSE) && ll_defer({ [](const ll_event &e) { locked_motion(e.x, e.y, e.epoch); }, NULL, 0, 0, 0, 0, dx, dy, epoch }, LL_MOUSE, LL_ADD)) return;
+    if (hooked(WH_MOUSE_LL_) || tt_shm_watch_has_other(3)) {
         pthread_mutex_lock(&input_state_lock);
         bool locked = pointer_locked && pointer_window && epoch == lock_epoch;
         POINT np = { (LONG)(vcur_x + dx), (LONG)(vcur_y + dy) }, old = cursor_pos_get();
         pthread_mutex_unlock(&input_state_lock);
-        if (locked && (np.x != old.x || np.y != old.y) && ll_mouse_eaten(WM_MOUSEMOVE, np, 0)) return;
+        if (locked && (np.x != old.x || np.y != old.y) &&
+            ((hooked(WH_MOUSE_LL_) && ll_mouse_eaten(WM_MOUSEMOVE, np, 0)) ||
+             (tt_shm_watch_has_other(3) && tt_xproc_ll_mouse_eaten(WM_MOUSEMOVE, np.x, np.y, 0, in_send_input, (uint64_t)injected_extra))))
+            return;
     }
     tt_window *pw = NULL;
     pthread_mutex_lock(&input_state_lock);
@@ -2017,12 +2122,15 @@ void tt_user_on_pointer_relative(double dx, double dy, double udx, double udy, b
 struct mouse_button { UINT msg; uint8_t vk; WORD x; USHORT raw; };
 static void pointer_button(tt_window *w, const mouse_button &b, bool down)
 {
-    if (ll_waits(LL_MOUSE) && ll_defer({ [](const ll_event &e) { pointer_button(alive(e.w), { e.a, (uint8_t)e.b, (WORD)e.c, 0 }, e.d); }, w, b.msg, b.vk, b.x, down }, LL_MOUSE)) return;
-    if (hooked(WH_MOUSE_LL_) && ll_mouse_eaten(b.msg, cursor_pos_get(), b.x)) return;
+    if (ll_waits_any(LL_MOUSE) && ll_defer({ [](const ll_event &e) { pointer_button(alive(e.w), { e.a, (uint8_t)e.b, (WORD)e.c, 0 }, e.d); }, w, b.msg, b.vk, b.x, down }, LL_MOUSE)) return;
+    POINT cp = cursor_pos_get();
+    if (hooked(WH_MOUSE_LL_) && ll_mouse_eaten(b.msg, cp, b.x)) return;
+    if (tt_shm_watch_has_other(3) && tt_xproc_ll_mouse_eaten(b.msg, cp.x, cp.y, (DWORD)b.x << 16, in_send_input, (uint64_t)injected_extra)) return;
     if (down && w) __atomic_store_n(&button_hwnd, w->hwnd, __ATOMIC_RELAXED);
     if (down) { __atomic_store_n(&key_pressed_async[b.vk], 1, __ATOMIC_RELAXED); __atomic_or_fetch(&key_state[b.vk], 0x80, __ATOMIC_RELAXED); }
     else __atomic_and_fetch(&key_state[b.vk], (uint8_t)~0x80, __ATOMIC_RELAXED);
     __atomic_add_fetch(&key_async_seq[b.vk], 1, __ATOMIC_RELEASE);
+    tt_shm_key_publish(b.vk, down, down);
     post_mouse(w, b.msg, (WPARAM)b.x << 16);
 }
 void tt_user_on_pointer_button(tt_window *w, uint32_t button, bool down)
@@ -2039,14 +2147,18 @@ void tt_user_on_pointer_button(tt_window *w, uint32_t button, bool down)
     }
     tt_dinput_mouse_button((int)(button - 0x110), down);
     if (raw_on(raw_mouse_rt)) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = b.raw; post_raw(&ri); }
+    if (tt_shm_watch_has_other(0))
+        tt_xproc_broadcast_raw_mouse_btn(b.raw, 0, in_send_input, (ULONG)injected_extra, raw_foreground_active() && raw_on(raw_mouse_rt), current_desk_hash(w));
     pointer_button(w, b, down);
 }
 static void pointer_axis(tt_window *w, bool horizontal, int value120)
 {
-    if (ll_waits(LL_MOUSE) && ll_defer({ [](const ll_event &e) { pointer_axis(alive(e.w), e.a, (int)e.b); }, w, horizontal, (uint32_t)value120 }, LL_MOUSE)) return;
+    if (ll_waits_any(LL_MOUSE) && ll_defer({ [](const ll_event &e) { pointer_axis(alive(e.w), e.a, (int)e.b); }, w, horizontal, (uint32_t)value120 }, LL_MOUSE)) return;
     POINT p = cursor_pos_get();
-    if (hooked(WH_MOUSE_LL_) && ll_mouse_eaten(horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL, p, (WORD)value120)) return;
-    if (w && !raw_nolegacy(raw_mouse_rt) && tt_xembed_route_mouse(w->hwnd, p, horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL,
+    UINT wm = horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL;
+    if (hooked(WH_MOUSE_LL_) && ll_mouse_eaten(wm, p, (WORD)value120)) return;
+    if (tt_shm_watch_has_other(3) && tt_xproc_ll_mouse_eaten(wm, p.x, p.y, (DWORD)(uint16_t)(int16_t)value120 << 16, in_send_input, (uint64_t)injected_extra)) return;
+    if (w && !raw_nolegacy(raw_mouse_rt) && tt_xembed_route_mouse(w->hwnd, p, wm,
                                                                   mouse_keys() | ((WPARAM)(uint16_t)(int16_t)value120 << 16), false)) return;
     if (raw_nolegacy(raw_mouse_rt)) return;
     bool under;   /* (the program moved the pointer off w, which a locked or hidden one allows: the focus window) */
@@ -2054,13 +2166,17 @@ static void pointer_axis(tt_window *w, bool horizontal, int value120)
     if (!t) t = w;
     if (!t) return;
     LPARAM lp = (LPARAM)(((p.y & 0xFFFF) << 16) | (p.x & 0xFFFF));   /* wheel uses screen coords */
-    queue_input(t->thread, t->hwnd, horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL, mouse_keys() | ((WPARAM)(uint16_t)(int16_t)value120 << 16), lp, under);
+    queue_input(t->thread, t->hwnd, wm, mouse_keys() | ((WPARAM)(uint16_t)(int16_t)value120 << 16), lp, under);
 }
 void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120)
 {
     note_input();
     if (!horizontal) tt_dinput_mouse_wheel(value120);
-    if (raw_on(raw_mouse_rt)) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = horizontal ? 0x800 : 0x400; ri.d.mouse.usButtonData = (USHORT)(int16_t)value120; post_raw(&ri); }
+    USHORT bf = horizontal ? 0x800 : 0x400;
+    USHORT bd = (USHORT)(int16_t)value120;
+    if (raw_on(raw_mouse_rt)) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = bf; ri.d.mouse.usButtonData = bd; post_raw(&ri); }
+    if (tt_shm_watch_has_other(0))
+        tt_xproc_broadcast_raw_mouse_btn(bf, bd, in_send_input, (ULONG)injected_extra, raw_foreground_active() && raw_on(raw_mouse_rt), current_desk_hash(w));
     pointer_axis(w, horizontal, value120);
 }
 

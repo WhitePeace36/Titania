@@ -5,6 +5,22 @@
 #include "util/tls_pointer.h"
 #include "user32_rawpads.h"
 
+extern "C" {
+void tt_shm_watch_set(int kind, bool on);
+bool tt_shm_watch_has_other(int kind);
+unsigned tt_evdev_to_dik(uint32_t evdev, uint8_t scan, bool ext);
+void tt_xproc_broadcast_raw_kbd(uint8_t scan, bool ext, uint8_t vk, bool down, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash);
+bool tt_xproc_ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down, bool sys, bool alt, bool injected, uint64_t extra);
+bool tt_xproc_ll_mouse_eaten(UINT msg, LONG x, LONG y, DWORD mouse_data, bool injected, uint64_t extra);
+bool tt_xproc_send_input_key(pid_t pid, HWND hwnd, WORD vk, WORD scan, DWORD flags, DWORD time_ms, uint64_t extra);
+bool tt_xproc_send_input_mouse(pid_t pid, HWND hwnd, LONG dx, LONG dy, DWORD data, DWORD flags, DWORD time_ms, uint64_t extra, LONG tx, LONG ty, bool require_hit);
+bool tt_xproc_send_input_mouse_any(pid_t skip_pid, LONG dx, LONG dy, DWORD data, DWORD flags, DWORD time_ms, uint64_t extra, LONG tx, LONG ty);
+}
+static void sync_raw_watch(const raw_route &mouse, const raw_route &kbd)
+{
+    tt_shm_watch_set(0, mouse.on);
+    tt_shm_watch_set(1, kbd.on);
+}
 /* raw input */
 typedef struct { USHORT usUsagePage, usUsage; DWORD dwFlags; HWND hwndTarget; } RAWINPUTDEVICE;
 /* the process's registrations, sorted by usage page and usage as GetRegisteredRawInputDevices reports them;
@@ -133,6 +149,7 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
     drop_coalesced_mm = !was_mouse_nolegacy && mouse.on && (mouse.flags & 0x30) == RIDEV_NOLEGACY;
     mm_target = mouse.target;
     pthread_mutex_unlock(&raw_lock);
+    sync_raw_watch(mouse, kbd);
     if (drop_coalesced_mm) {
         /* Win11: enabling RIDEV_NOLEGACY for mouse discards pending coalescible WM_MOUSEMOVE. */
         tt_window *tw = mm_target ? tt_window_get(mm_target) : nullptr;
@@ -169,6 +186,7 @@ extern "C" void tt_user_dinput_raw_input(USHORT usage, DWORD flags, HWND target)
     __atomic_store_n(&raw_kbd_rt, raw_route_word(kbd), __ATOMIC_RELEASE);
     raw_sync_targeted_locked();
     pthread_mutex_unlock(&raw_lock);
+    sync_raw_watch(mouse, kbd);
 }
 void tt_user32::rawinput_window_destroyed(HWND h)
 {
@@ -183,14 +201,16 @@ void tt_user32::rawinput_window_destroyed(HWND h)
         if (app_raw_regs[i].hwndTarget == h) { app_raw_regs.erase(app_raw_regs.begin() + (ptrdiff_t)i); erased = true; }
         else i++;
     }
+    raw_route mouse = {}, kbd = {};
     if (erased) {
-        raw_route mouse = raw_effective_route(2), kbd = raw_effective_route(6);
+        mouse = raw_effective_route(2); kbd = raw_effective_route(6);
         __atomic_store_n(&raw_mouse_rt, raw_route_word(mouse), __ATOMIC_RELEASE);
         __atomic_store_n(&raw_kbd_rt, raw_route_word(kbd), __ATOMIC_RELEASE);
         pads_changed = raw_pad_routes_locked();
         raw_sync_targeted_locked();
     }
     pthread_mutex_unlock(&raw_lock);
+    if (erased) sync_raw_watch(mouse, kbd);
     if (pads_changed) raw_pads_changed();
 }
 static WINAPI UINT tt_GetRegisteredRawInputDevices(RAWINPUTDEVICE *d, UINT *n, UINT sz)
@@ -862,8 +882,35 @@ struct INPUT_ { DWORD type; union { MOUSEINPUT_ mi; KEYBDINPUT_ ki; struct { DWO
 static_assert(sizeof(INPUT_) == (TT_64 ? 40 : 28));
 void tt_dinput_keyboard(unsigned dik, bool down);
 void tt_dinput_keyboard_ex(unsigned raw_dik, unsigned vk_dik, bool down);
+static __thread bool in_remote_send_input;
+static inline tt_window *local_root_window(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    for (int d = 0; w && d < 64 && tt_is_child(w); d++) {
+        tt_window *p = tt_window_get(w->parent);
+        if (!p) break;
+        w = p;
+    }
+    return w;
+}
+static inline uint32_t raw_desk_hash(tt_window *w)
+{
+    return tt_thread_has_teb() ? get_thread_desktop_hash(tt_ensure_thread()) : desktop_window_hash(w ? w->hwnd : active_hwnd);
+}
+static inline bool any_ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down, bool sys, bool alt)
+{
+    if (hooked(WH_KEYBOARD_LL_) && ll_key_eaten(vk, scan, ext, down, sys, alt)) return true;
+    return tt_shm_watch_has_other(2) && tt_xproc_ll_key_eaten(vk, scan, ext, down, sys, alt, in_send_input, (uint64_t)injected_extra);
+}
 static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
 {
+    if (!in_remote_send_input && !synth_altgr) {
+        HWND rfg = NULL; pid_t rpid = 0;
+        if (xproc_other_fg_active(&rfg, &rpid) && rpid > 0) {
+            if (tt_xproc_send_input_key(rpid, rfg, k.wVk, k.wScan, k.dwFlags, k.time, (uint64_t)k.dwExtraInfo))
+                return;
+        }
+    }
     bool up = k.dwFlags & 0x2 /* KEYEVENTF_KEYUP */, ext = k.dwFlags & 0x1 /* EXTENDEDKEY */;
     bool down = !up;
     tt_window *w = tt_window_get(focus_hwnd);
@@ -873,10 +920,12 @@ static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
     if ((k.dwFlags & 0x4 /* KEYEVENTF_UNICODE */) && (k.wVk == 0 || k.wVk == 0xE7 /* VK_PACKET */)) {
         WCHAR ch = (k.wVk == 0xE7) ? (WCHAR)(BYTE)k.wScan : (WCHAR)k.wScan;
         if (raw_on(raw_kbd_rt)) post_raw_key(0, false, 0xE7 /* VK_PACKET */, down);
+        if (tt_shm_watch_has_other(1))
+            tt_xproc_broadcast_raw_kbd(0, false, 0xE7, down, in_send_input, (ULONG)injected_extra, raw_foreground_active() && raw_on(raw_kbd_rt), raw_desk_hash(w));
         bool ctrl_now = (__atomic_load_n(&key_state[0x11], __ATOMIC_RELAXED) & 0x80) != 0;
         bool alt_now = (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0;
         bool sys = alt_now && !ctrl_now;
-        if (hooked(WH_KEYBOARD_LL_) && ll_key_eaten(0xE7, ch, false, down, sys, sys)) return;
+        if (any_ll_key_eaten(0xE7, ch, false, down, sys, sys)) return;
         bool was = (__atomic_load_n(&key_state[0xE7], __ATOMIC_RELAXED) & 0x80) != 0;
         set_key_state(0xE7, down);
         if (sys) __atomic_store_n(&alt_alone, false, __ATOMIC_RELAXED);
@@ -888,7 +937,7 @@ static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
         queue_input(f->thread, f->hwnd, km, 0xE7, lp, false, down ? key_chars_pack(&ch, 1, false, sys) : 0);
         return;
     }
-    HANDLE hkl = w ? thread_hkl_of(w->thread) : thread_hkl_of(tt_ensure_thread());
+    HANDLE hkl = w ? thread_hkl_of(w->thread) : (tt_thread_has_teb() ? thread_hkl_of(tt_ensure_thread()) : NULL);
     if (k.dwFlags & 0x8 /* KEYEVENTF_SCANCODE */) {
         int evdev = -1;
         uint8_t sc = (uint8_t)k.wScan;
@@ -898,7 +947,9 @@ static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
             if (vk == 0xA1 && !ext) {
                 /* KEYEVENTF_SCANCODE for 0x36 without EXTENDEDKEY: hook sees VK_RSHIFT, state sets VK_LSHIFT */
                 if (raw_on(raw_kbd_rt)) post_raw_key(sc, false, 0x10, down);
-                if (hooked(WH_KEYBOARD_LL_) && ll_key_eaten(0xA1, sc, false, down, false, false)) return;
+                if (tt_shm_watch_has_other(1))
+                    tt_xproc_broadcast_raw_kbd(sc, false, 0x10, down, in_send_input, (ULONG)injected_extra, raw_foreground_active() && raw_on(raw_kbd_rt), raw_desk_hash(w));
+                if (any_ll_key_eaten(0xA1, sc, false, down, false, false)) return;
                 bool was = (__atomic_load_n(&key_state[0x10], __ATOMIC_RELAXED) & 0x80) != 0;
                 set_key_state(0xA0, down);
                 tt_window *f = tt_window_get(focus_hwnd);
@@ -914,8 +965,10 @@ static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
             return;
         }
         if (k.wVk && k.wVk < 256 && raw_on(raw_kbd_rt)) post_raw_key((uint8_t)k.wScan, ext, (uint8_t)k.wVk, down);
-        if (k.wVk && k.wVk < 256 && hooked(WH_KEYBOARD_LL_) &&
-            ll_key_eaten((uint8_t)k.wVk, k.wScan, ext, down, false, (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0)) return;
+        if (k.wVk && k.wVk < 256 && tt_shm_watch_has_other(1))
+            tt_xproc_broadcast_raw_kbd((uint8_t)k.wScan, ext, (uint8_t)k.wVk, down, in_send_input, (ULONG)injected_extra, raw_foreground_active() && raw_on(raw_kbd_rt), raw_desk_hash(w));
+        if (k.wVk && k.wVk < 256 &&
+            any_ll_key_eaten((uint8_t)k.wVk, k.wScan, ext, down, false, (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0)) return;
         if (k.wVk && k.wVk < 256) set_key_state((uint8_t)k.wVk, down);
         if (w && k.wVk && !raw_nolegacy(raw_kbd_rt)) queue_input(w->thread, w->hwnd, up ? WM_KEYUP : WM_KEYDOWN, k.wVk, 1 | ((LPARAM)k.wScan << 16) | (up ? ((LPARAM)3 << 30) : 0));
         return;
@@ -953,14 +1006,16 @@ static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
     int evdev = tt_kbd_evdev(hkl, state_vk, ext);
     if (evdev >= 0) {
         uint8_t psc = 0; bool pex = false;
-        if (tt_kbd_scan((uint32_t)evdev, &psc, &pex)) vk_dik = psc | (pex ? 0x80u : 0u);
+        if (tt_kbd_scan((uint32_t)evdev, &psc, &pex)) vk_dik = tt_evdev_to_dik((uint32_t)evdev, psc, pex);
     }
-    unsigned raw_dik = scan ? (unsigned)(scan | (ext ? 0x80u : 0u)) : 0u;
+    unsigned raw_dik = scan ? ((state_vk == 0x13 /* VK_PAUSE */ && scan == 0x45 && !ext) ? 0xC5u : (unsigned)(scan | (ext ? 0x80u : 0u))) : 0u;
     if (raw_dik || vk_dik) {
         bool was_ev = (__atomic_load_n(&key_state[state_vk], __ATOMIC_RELAXED) & 0x80) != 0;
         if (!down || !was_ev) tt_dinput_keyboard_ex(raw_dik, vk_dik, down);
     }
     if (raw_on(raw_kbd_rt)) post_raw_key(scan, msg_ext, msg_vk, down);
+    if (tt_shm_watch_has_other(1))
+        tt_xproc_broadcast_raw_kbd(scan, msg_ext, msg_vk, down, in_send_input, (ULONG)injected_extra, raw_foreground_active() && raw_on(raw_kbd_rt), raw_desk_hash(w));
 
     bool ctrl_now = (__atomic_load_n(&key_state[0x11], __ATOMIC_RELAXED) & 0x80) != 0;
     bool alt_now = (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0;
@@ -968,7 +1023,7 @@ static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
                   : (msg_vk == 0x11) ? (!down && alt_now)
                   : (alt_now && !ctrl_now);
     bool hook_sys = hook_alt || msg_vk == 0x79;
-    if (hooked(WH_KEYBOARD_LL_) && ll_key_eaten(hook_vk, scan, ll_ext, down, hook_sys, hook_alt)) return;
+    if (any_ll_key_eaten(hook_vk, scan, ll_ext, down, hook_sys, hook_alt)) return;
 
     bool was = (__atomic_load_n(&key_state[msg_vk], __ATOMIC_RELAXED) & 0x80) != 0;
     set_key_state(state_vk, down);
@@ -1019,29 +1074,61 @@ void tt_shm_cursor_publish(LONG x, LONG y);
 void tt_shm_cursor_sync(POINT *out);
 void tt_shm_clip_sync(void);
 }
+static POINT compute_mouse_dest(const MOUSEINPUT_ &m, POINT cur)
+{
+    DWORD f = m.dwFlags;
+    if (!((f & 0x1) && ((f & 0x8000) || m.dx || m.dy))) return cur;
+    if (f & 0x8000 /* ABSOLUTE */) {
+        RECT r;
+        if (f & 0x4000 /* VIRTUALDESK */) {
+            r.left = r.top = 0x7FFFFFFF; r.right = r.bottom = -0x7FFFFFFF - 1;
+            for (int i = 0; i < tt_wl_monitor_count(); i++) {
+                RECT mr = monitor_rect(i);
+                if (mr.left < r.left) r.left = mr.left;
+                if (mr.top < r.top) r.top = mr.top;
+                if (mr.right > r.right) r.right = mr.right;
+                if (mr.bottom > r.bottom) r.bottom = mr.bottom;
+            }
+        } else r = monitor_rect(0);
+        return { r.left + (LONG)(((long long)m.dx * (r.right - r.left) + 32768) / 65536),
+                 r.top + (LONG)(((long long)m.dy * (r.bottom - r.top) + 32768) / 65536) };
+    }
+    return { cur.x + m.dx, cur.y + m.dy };
+}
 static void inject_mouse(const MOUSEINPUT_ &m)
 {
     DWORD f = m.dwFlags;
     tt_window *w = tt_window_get(capture_hwnd);
+    if (!in_remote_send_input && !w) {
+        bool has_btn_or_wheel = (f & (0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x800 | 0x1000)) != 0;
+        POINT cur;
+        tt_shm_cursor_sync(&cur);
+        POINT dst = compute_mouse_dest(m, cur);
+        HWND local_under = tt_thread_has_teb() ? window_from_point(dst) : window_from_point_geom(dst);
+        HWND rfg = NULL; pid_t rpid = 0;
+        if (xproc_other_fg_active(&rfg, &rpid) && rpid > 0) {
+            bool require_hit = (local_under != NULL);
+            if (tt_xproc_send_input_mouse(rpid, rfg, m.dx, m.dy, m.mouseData, f, m.time, (uint64_t)m.dwExtraInfo, dst.x, dst.y, require_hit))
+                return;
+        }
+        if (has_btn_or_wheel && !local_under) {
+            if (tt_xproc_send_input_mouse_any(rpid, m.dx, m.dy, m.mouseData, f, m.time, (uint64_t)m.dwExtraInfo, dst.x, dst.y))
+                return;
+        }
+    }
     if ((f & 0x1 /* MOUSEEVENTF_MOVE */) && ((f & 0x8000 /* ABSOLUTE */) || m.dx || m.dy)) {
         POINT cur;
         tt_shm_cursor_sync(&cur);
         tt_shm_clip_sync();
-        LONG nx, ny;
-        if (f & 0x8000 /* ABSOLUTE */) {                    /* 0..65535 across the primary monitor or the virtual desktop */
-            RECT r;
-            if (f & 0x4000 /* VIRTUALDESK */) { r.left = r.top = 0x7FFFFFFF; r.right = r.bottom = -0x7FFFFFFF - 1;
-                for (int i = 0; i < tt_wl_monitor_count(); i++) { RECT mr = monitor_rect(i); if (mr.left < r.left) r.left = mr.left; if (mr.top < r.top) r.top = mr.top; if (mr.right > r.right) r.right = mr.right; if (mr.bottom > r.bottom) r.bottom = mr.bottom; } }
-            else r = monitor_rect(0);
-            nx = r.left + (LONG)(((long long)m.dx * (r.right - r.left) + 32768) / 65536);
-            ny = r.top + (LONG)(((long long)m.dy * (r.bottom - r.top) + 32768) / 65536);
-        } else { nx = cur.x + m.dx; ny = cur.y + m.dy; }
+        POINT dst = compute_mouse_dest(m, cur);
+        LONG nx = dst.x, ny = dst.y;
         LONG ddx = (f & 0x8000) ? nx - cur.x : m.dx, ddy = (f & 0x8000) ? ny - cur.y : m.dy;
         if (!w) {
             POINT np = { nx, ny };
-            if (HWND under = window_from_point(np)) w = tt_window_get(tt_GetAncestor(under, 2 /* GA_ROOT */));
+            HWND under = tt_thread_has_teb() ? window_from_point(np) : window_from_point_geom(np);
+            if (under) w = tt_thread_has_teb() ? tt_window_get(tt_GetAncestor(under, 2 /* GA_ROOT */)) : local_root_window(under);
             HWND rfg = NULL;
-            if (w && xproc_other_fg_active(&rfg)) {
+            if (!in_remote_send_input && w && xproc_other_fg_active(&rfg)) {
                 tt_xwin_info xi = {};
                 if (tt_xwin_query(rfg, &xi) && xi.visible &&
                     nx >= xi.window.left && nx < xi.window.right && ny >= xi.window.top && ny < xi.window.bottom &&
@@ -1052,7 +1139,8 @@ static void inject_mouse(const MOUSEINPUT_ &m)
         if (!(f & (0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100)))
             pointer_record_mouse(w ? w->hwnd : nullptr, { nx, ny }, 0x1u);
         if (w) { LONG ox, oy; surface_origin(w, &ox, &oy); tt_user_on_pointer_motion(w, nx - ox, ny - oy); }
-        else if (!(hooked(WH_MOUSE_LL_) && ll_mouse_eaten(WM_MOUSEMOVE, { nx, ny }, 0))) {
+        else if (!((hooked(WH_MOUSE_LL_) && ll_mouse_eaten(WM_MOUSEMOVE, { nx, ny }, 0)) ||
+                   (tt_shm_watch_has_other(3) && tt_xproc_ll_mouse_eaten(WM_MOUSEMOVE, nx, ny, 0, in_send_input, (uint64_t)injected_extra)))) {
             pthread_mutex_lock(&input_state_lock);
             vcur_x = nx; vcur_y = ny; clamp_clip();
             cursor_pos_store((LONG)vcur_x, (LONG)vcur_y);
@@ -1066,7 +1154,7 @@ static void inject_mouse(const MOUSEINPUT_ &m)
             bool local_fg_consumed = raw_foreground_active() && raw_on(raw_mouse_rt);
             bool remote_fg_consumed = xproc_broadcast_raw_mouse((f & 0x8000) ? m.dx : ddx, (f & 0x8000) ? m.dy : ddy,
                                                                 (f & 0x8000) ? 1 : 0, in_send_input, (ULONG)injected_extra,
-                                                                local_fg_consumed, get_thread_desktop_hash(tt_ensure_thread()));
+                                                                local_fg_consumed, raw_desk_hash(w));
             if (raw_on(raw_mouse_rt)) {
                 RAWINPUT ri = { 0, sizeof(RAWINPUT), NULL, 0, { 0 } };
                 ri.d.mouse.usFlags = (f & 0x8000) ? 1 /* MOUSE_MOVE_ABSOLUTE */ : 0;
@@ -1075,7 +1163,11 @@ static void inject_mouse(const MOUSEINPUT_ &m)
             }
         }
     }
-    if (!w) { if (HWND under = window_from_point(cursor_pos_get())) w = tt_window_get(tt_GetAncestor(under, 2 /* GA_ROOT */)); }
+    if (!w) {
+        POINT cp = cursor_pos_get();
+        HWND under = tt_thread_has_teb() ? window_from_point(cp) : window_from_point_geom(cp);
+        if (under) w = tt_thread_has_teb() ? tt_window_get(tt_GetAncestor(under, 2 /* GA_ROOT */)) : local_root_window(under);
+    }
     if (!w) { pthread_mutex_lock(&input_state_lock); w = pointer_window; pthread_mutex_unlock(&input_state_lock); }
     if (!w) w = tt_window_get(active_hwnd);
     if (f & (0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100))
@@ -1089,6 +1181,46 @@ static void inject_mouse(const MOUSEINPUT_ &m)
     }
     if (f & 0x800) tt_user_on_pointer_axis(w, false, (int)m.mouseData);
     if (f & 0x1000) tt_user_on_pointer_axis(w, true, (int)m.mouseData);
+}
+extern "C" bool tt_user_remote_send_input_key(HWND target, WORD vk, WORD scan, DWORD flags, DWORD time_ms, uint64_t extra)
+{
+    if (!tt_window_get(focus_hwnd) && !tt_window_get(active_hwnd) && (!target || !tt_window_get(target)))
+        return false;
+    note_input();
+    bool prev_in = in_send_input, prev_rem = in_remote_send_input;
+    ULONG_PTR prev_extra = injected_extra;
+    in_send_input = true;
+    in_remote_send_input = true;
+    injected_extra = (ULONG_PTR)extra;
+    KEYBDINPUT_ ki = { vk, scan, flags, time_ms, (ULONG_PTR)extra };
+    inject_key(ki);
+    in_send_input = prev_in;
+    in_remote_send_input = prev_rem;
+    injected_extra = prev_extra;
+    return true;
+}
+extern "C" bool tt_user_remote_send_input_mouse(HWND target, LONG dx, LONG dy, DWORD data, DWORD flags, DWORD time_ms,
+                                                uint64_t extra, LONG tx, LONG ty, bool require_hit)
+{
+    tt_window *cap = tt_window_get(capture_hwnd);
+    HWND hit = window_from_point_geom(POINT{ tx, ty });
+    if (require_hit && !cap && !hit) return false;
+    if (!cap && !hit && !tt_window_get(active_hwnd) && (!target || !tt_window_get(target))) return false;
+    note_input();
+    bool prev_in = in_send_input, prev_rem = in_remote_send_input;
+    ULONG_PTR prev_extra = injected_extra;
+    in_send_input = true;
+    in_remote_send_input = true;
+    injected_extra = (ULONG_PTR)extra;
+    /* Sync shared cursor before injecting so button/wheel lands at sender's SetCursorPos coords */
+    POINT cur;
+    tt_shm_cursor_sync(&cur);
+    MOUSEINPUT_ mi = { dx, dy, data, flags, time_ms, (ULONG_PTR)extra };
+    inject_mouse(mi);
+    in_send_input = prev_in;
+    in_remote_send_input = prev_rem;
+    injected_extra = prev_extra;
+    return true;
 }
 static WINAPI UINT tt_SendInput(UINT n, INPUT_ *in, int sz)
 {

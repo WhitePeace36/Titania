@@ -52,6 +52,16 @@ static pthread_mutex_t hook_lock = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock: th
 uint32_t tt_user32::hook_mask;
 
 static bool is_ll(int id) { return id == WH_KEYBOARD_LL_ || id == WH_MOUSE_LL_; }
+extern "C" {
+void tt_shm_watch_set(int kind, bool on);
+bool tt_shm_watch_has_other(int kind);
+}
+static void sync_ll_watch(void)
+{
+    uint32_t m = __atomic_load_n(&hook_mask, __ATOMIC_ACQUIRE);
+    tt_shm_watch_set(2, (m & HOOK_BIT(WH_KEYBOARD_LL_)) != 0);
+    tt_shm_watch_set(3, (m & HOOK_BIT(WH_MOUSE_LL_)) != 0);
+}
 static void mask_update_locked(void)
 {
     uint32_t m = hook_mask & HOOK_LL_BUSY;
@@ -81,6 +91,7 @@ static void hooks_reap(void)
     }
     mask_update_locked();
     pthread_mutex_unlock(&hook_lock);
+    sync_ll_watch();
     while (tt_hook *h = gone) {
         gone = h->next;
         if (h->mod) TT_BUILTIN_FN("kernel32", FreeLibrary, BOOL, HMODULE)(h->mod);
@@ -305,6 +316,18 @@ __attribute__((noinline)) bool tt_user32::ll_mouse_eaten(UINT msg, POINT pt, WOR
     MSLLHOOKSTRUCT_ m = { pt, (DWORD)data << 16, in_send_input ? 1u /* LLMHF_INJECTED */ : 0, msg_time(), in_send_input ? injected_extra : 0 };
     return ll_call(WH_MOUSE_LL_, msg, &m);
 }
+extern "C" bool tt_user_remote_ll_key(UINT msg, DWORD vk, DWORD scan, DWORD flags, DWORD time_ms, uint64_t extra)
+{
+    if (!hooked(WH_KEYBOARD_LL_)) return false;
+    KBDLLHOOKSTRUCT_ k = { vk, scan, flags, time_ms ? time_ms : msg_time(), (ULONG_PTR)extra };
+    return ll_call(WH_KEYBOARD_LL_, msg, &k);
+}
+extern "C" bool tt_user_remote_ll_mouse(UINT msg, LONG x, LONG y, DWORD mouse_data, DWORD flags, DWORD time_ms, uint64_t extra)
+{
+    if (!hooked(WH_MOUSE_LL_)) return false;
+    MSLLHOOKSTRUCT_ m = { { x, y }, mouse_data, flags, time_ms ? time_ms : msg_time(), (ULONG_PTR)extra };
+    return ll_call(WH_MOUSE_LL_, msg, &m);
+}
 
 static std::deque<ll_event> *ll_queue;   /* (hook_lock) never freed: its thread outlives the static destructors */
 static pthread_cond_t ll_cond = PTHREAD_COND_INITIALIZER;
@@ -335,9 +358,11 @@ static void *ll_thread(void *)
  * for its hook; give it an ll_event too if a program with both shows up. */
 __attribute__((noinline)) bool tt_user32::ll_defer(const ll_event &e, uint32_t mask, ll_merge merge)
 {
-    if (ll_self || (mask != HOOK_LL_BUSY && tt_thread_has_teb())) return false;
+    if (ll_self || (mask != HOOK_LL_BUSY && (tt_thread_has_teb() || in_send_input))) return false;
+    bool remote = ((mask & HOOK_BIT(WH_KEYBOARD_LL_)) && tt_shm_watch_has_other(2)) ||
+                  ((mask & HOOK_BIT(WH_MOUSE_LL_)) && tt_shm_watch_has_other(3));
     tt::ScopedLock l(hook_lock);
-    if (!(hook_mask & mask)) return false;
+    if (!(hook_mask & mask) && !remote) return false;
     if (!ll_queue) {
         std::deque<ll_event> *q = new std::deque<ll_event>;
         pthread_t t;
@@ -412,6 +437,7 @@ static HANDLE set_hook(int id, void *fn, HINSTANCE mod, DWORD tid, bool unicode)
     h->next = *p; *p = h;
     mask_update_locked();
     pthread_mutex_unlock(&hook_lock);
+    sync_ll_watch();
     TT_TRACE("SetWindowsHookEx(%d, %p, tid %u) -> %p\n", id, fn, tid, handle);
     if (mod) tt_set_last_error(0);   /* as Windows: only with a module */
     return handle;
@@ -436,10 +462,13 @@ static WINAPI BOOL tt_UnhookWindowsHookEx(HANDLE hh)
 void tt_user32::hooks_thread_exit(tt_thread *t)
 {
     if (!nframes && !(__atomic_load_n(&hook_mask, __ATOMIC_ACQUIRE) & ~HOOK_LL_BUSY)) return;
-    tt::ScopedLock l(hook_lock);
-    while (nframes) frames[--nframes].hook->users--;   /* ended inside a hook, or hooks that never returned */
-    for (tt_hook *h = hook_list; h; h = h->next) if ((h->target ? h->target : h->owner) == t) h->dead = true;
-    mask_update_locked();
+    {
+        tt::ScopedLock l(hook_lock);
+        while (nframes) frames[--nframes].hook->users--;   /* ended inside a hook, or hooks that never returned */
+        for (tt_hook *h = hook_list; h; h = h->next) if ((h->target ? h->target : h->owner) == t) h->dead = true;
+        mask_update_locked();
+    }
+    sync_ll_watch();
 }
 /* the next hook behind the one running on this thread, whatever the handle says (NULL too), as on Windows */
 constexpr size_t CWP_BUF_SZ = 2560;
