@@ -10886,7 +10886,7 @@ public:
             int r = fn_shfo(&s);
             if (s.fAnyOperationsAborted) any_aborted = TRUE;
             if (r == 0) return S_OK;
-            if (r == 0x74 /* DE_ROOTDIR */ || r == 5 /* ERROR_ACCESS_DENIED */) return E_ACCESSDENIED_;
+            if (r == 0x74 /* DE_ROOTDIR */ || r == 0x78 /* DE_ACCESSDENIEDSRC */ || r == 5 /* ERROR_ACCESS_DENIED */) return E_ACCESSDENIED_;
             if (r == 0x7C /* DE_INVALIDFILES */ || r == 2 /* ERROR_FILE_NOT_FOUND */) return HRESULT_ERROR_FILE_NOT_FOUND_;
             return hresult_from_win32_err((DWORD)r);
         };
@@ -10970,8 +10970,9 @@ public:
                             }
                             kids.push_back({ (fd.attrs & 0x10u) != 0, nm });
                         } while (fn_fnf(h, &fd));
+                        if (tt_get_last_error() != ERROR_NO_MORE_FILES) any_aborted = TRUE;   /* not all of it was listed: the rest stays */
                         fn_fc(h);
-                    }
+                    } else if (tt_get_last_error() != ERROR_FILE_NOT_FOUND) any_aborted = TRUE;
                     std::sort(kids.begin(), kids.end());
                     for (const auto &k : kids)
                         self(path_join(sp, k.second), target, tgt_it, std::u16string(), kMergeTsf, true, item_sink, depth + 1, self);
