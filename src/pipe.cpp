@@ -29,6 +29,7 @@
 #include "util/fd_pass.h"
 #include "util/keep_errno.h"
 #include "util/sd_tail.h"
+#include "util/completing.h"
 #include "util/poll_eintr.h"
 #include "util/run_dir.h"
 #include "util/rwlock.h"
@@ -402,6 +403,8 @@ struct xpw_op {
     int fd = -1;
     int cancel_fd = -1;
     uint32_t cancel_status = 0;   /* atomic: 0 = not cancelled */
+    uint64_t seq = 0;                /* monotonic per-pipe op id (guarded by fd_lock) */
+    uint64_t cur_d_seq = 0;          /* monotonic per-pipe cur_d id (guarded by fd_lock) */
     xpw_deferred *cur_d = nullptr;   /* currently draining deferred write (guarded by fd_lock) */
     std::string path;
     PipeIssuerTrack issuer_track;
@@ -726,9 +729,12 @@ struct tt_pipe {
     xpw_op *xpw = nullptr;                           /* active cross-process pending write / drainer op (guarded by fd_lock) */
     std::deque<xpw_deferred *> xpw_q;                /* FIFO deferred writes behind active xpw / migrated pipe_pw (guarded by fd_lock) */
     uint32_t xpw_busy = 0;                           /* atomic: non-zero while xpw or xpw_q is active */
+    uint64_t xpw_seq = 0;                            /* monotonic id for xpw / cur_d cancel barriers (guarded by fd_lock) */
+    pthread_cond_t xpw_cv = PTHREAD_COND_INITIALIZER;/* guarded by fd_lock: xpw_completing & op->ov/cur_d completion barrier */
+    tt_completing xpw_completing;                    /* xpw_q flush_pipe_done barrier (guarded by fd_lock) */
     size_t live_idx = SIZE_MAX;                      /* slot index in g_live_pipes (g_live_pipes_lock) */
     int remote_iocp_fd = -1;                         /* cross-process SOCK_SEQPACKET relay to owning process's IOCP */
-    ~tt_pipe() { left_drop(); delete[] over; if (rest_fd >= 0) close(rest_fd); pthread_mutex_destroy(&rl); pthread_mutex_destroy(&fd_lock); }
+    ~tt_pipe() { left_drop(); delete[] over; if (rest_fd >= 0) close(rest_fd); pthread_cond_destroy(&xpw_cv); pthread_mutex_destroy(&rl); pthread_mutex_destroy(&fd_lock); }
 };
 
 namespace {
@@ -2853,24 +2859,22 @@ static inline void xpw_wake_cancel_fd(int cfd)
     do { wr = write(cfd, &one, sizeof one); } while (wr < 0 && errno == EINTR);
     (void)wr;
 }
-static uint32_t g_xpw_done_seq;
-static uint32_t g_xpw_done_waiters;
-static inline void xpw_signal_done_wake()
-{
-    __atomic_add_fetch(&g_xpw_done_seq, 1u, __ATOMIC_SEQ_CST);
-    if (tt_sleep_flag_take(&g_xpw_done_waiters))
-        syscall(SYS_futex, &g_xpw_done_seq, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
-}
 static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD status,
-                              bool *did_any = nullptr, std::vector<PipeDone> *done_out = nullptr)
+                              bool *did_any = nullptr)
 {
     uint64_t only_serial = only ? only->serial : 0;
     uint32_t cst = status ? status : (uint32_t)ST_CANCELLED;
     std::vector<PipeDone> local_done;
-    std::vector<PipeDone> *done = done_out ? done_out : &local_done;
-    xpw_op *wait_op = nullptr;
+    uint64_t wait_op_seq = 0;
     OVERLAPPED_ *wait_ov = nullptr;
-    xpw_deferred *wait_cur_d = nullptr;
+    uint64_t wait_cur_d_seq = 0;
+    bool completing = false;
+    auto wait_barriers_locked = [&]() {
+        while (wait_op_seq && p->xpw && p->xpw->seq == wait_op_seq &&
+               ((wait_ov && p->xpw->ov == wait_ov) || (wait_cur_d_seq && p->xpw->cur_d && p->xpw->cur_d_seq == wait_cur_d_seq)))
+            pthread_cond_wait(&p->xpw_cv, &p->fd_lock);
+        p->xpw_completing.wait(&p->xpw_cv, &p->fd_lock);
+    };
     {
         tt::ScopedLock l(p->fd_lock);
         xpw_op *op = p->xpw;
@@ -2882,7 +2886,7 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
                     wake = true;
                     if (did_any) *did_any = true;
                 }
-                wait_op = op;
+                wait_op_seq = op->seq;
                 wait_ov = op->ov;
             }
             if (op->cur_d && op->cur_d->ov && (!ovp || op->cur_d->ov == (OVERLAPPED_ *)ovp) && (!only_serial || op->cur_d->issuer == only_serial)) {
@@ -2891,42 +2895,36 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
                     wake = true;
                     if (did_any) *did_any = true;
                 }
-                wait_op = op;
-                wait_cur_d = op->cur_d;
+                wait_op_seq = op->seq;
+                wait_cur_d_seq = op->cur_d_seq;
             }
         }
         for (auto it = p->xpw_q.begin(); it != p->xpw_q.end(); ) {
             xpw_deferred *qd = *it;
             if (qd->ov && (!ovp || qd->ov == (OVERLAPPED_ *)ovp) && (!only_serial || qd->issuer == only_serial)) {
                 it = p->xpw_q.erase(it);
-                done->push_back({ qd->o, qd->ov, (NTSTATUS)cst, 0, qd->apc, qd->apc_thread, true });
+                local_done.push_back({ qd->o, qd->ov, (NTSTATUS)cst, 0, qd->apc, qd->apc_thread, true });
                 delete qd;
                 if (did_any) *did_any = true;
             } else {
                 ++it;
             }
         }
+        if (!local_done.empty()) {
+            p->xpw_completing.begin();
+            completing = true;
+        }
         if (!p->xpw && p->xpw_q.empty()) xpw_idle(p);
         if (wake && op) xpw_wake_cancel_fd(op->cancel_fd);
-    }
-    if (wait_op) {
-        /* Completion barrier: wait until xpw_watcher finishes writing the cancelled OVERLAPPED. */
-        uint64_t end = tt_monotonic_100ns() + 5000000ull;   /* 500 ms bound */
-        for (;;) {
-            uint32_t seq = __atomic_load_n(&g_xpw_done_seq, __ATOMIC_SEQ_CST);
-            tt_sleep_flag_set(&g_xpw_done_waiters);
-            bool busy = false;
-            {
-                tt::ScopedLock l(p->fd_lock);
-                if (p->xpw == wait_op && ((wait_ov && wait_op->ov == wait_ov) || (wait_cur_d && wait_op->cur_d == wait_cur_d)))
-                    busy = true;
-            }
-            if (!busy || tt_monotonic_100ns() >= end) break;
-            struct timespec ts = { 0, 10000000 };
-            syscall(SYS_futex, &g_xpw_done_seq, FUTEX_WAIT_PRIVATE, seq, &ts, NULL, 0);
+        if (!completing) {
+            wait_barriers_locked();
+            return;
         }
     }
-    if (!done_out) flush_pipe_done(local_done);
+    flush_pipe_done(local_done);
+    tt::ScopedLock l(p->fd_lock);
+    p->xpw_completing.end(&p->xpw_cv);
+    wait_barriers_locked();
 }
 /* what poll says of the socket without what the close of this end itself has brought (end_disconnect shuts it down for reads) */
 static short own_close(tt_pipe *p, short events) { return __atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) ? events & ~POLLRDHUP : events; }
@@ -2984,9 +2982,8 @@ static void *xpw_watcher(void *arg)
         OVERLAPPED_ *pov = op->ov;
         if (pov) tt_overlapped_complete(o, pov, (DWORD)comp_st, comp_bytes, false);
         if (!op->skip_done) tt_pipe_transfer_done(o);
-        if (p) { tt::ScopedLock l(p->fd_lock); op->ov = nullptr; }
+        if (p) { tt::ScopedLock l(p->fd_lock); op->ov = nullptr; pthread_cond_broadcast(&p->xpw_cv); }
         else { op->ov = nullptr; }
-        xpw_signal_done_wake();
     } else if (p && sl && xpw_active_dir(p, true)) {
         /* Phase 1b: waiter mode — wait for another process's same-direction sidecar to clear before draining xpw_q. */
         SidecarWatch side;
@@ -3015,12 +3012,14 @@ static void *xpw_watcher(void *arg)
             op->cur_d = nullptr;
             if (p->xpw_q.empty()) {
                 if (p->xpw == op) p->xpw = nullptr;
+                pthread_cond_broadcast(&p->xpw_cv);
                 xpw_idle(p);
                 break;
             }
             d = p->xpw_q.front();
             p->xpw_q.pop_front();
             op->cur_d = d;
+            op->cur_d_seq = ++p->xpw_seq;
         } else {
             break;
         }
@@ -3066,13 +3065,11 @@ static void *xpw_watcher(void *arg)
         if (d->apc && d->ov) pipe_complete_apc(d->ov, dst, dst ? 0 : d->orig_n, d->apc, d->apc_thread, true);
         else if (d->ov) tt_overlapped_complete(d->o, d->ov, (DWORD)dst, dst ? 0 : d->orig_n, false);
         if (!d->skip_done && d->ov) tt_pipe_transfer_done(d->o);
-        if (p) { tt::ScopedLock l(p->fd_lock); if (op->cur_d == d) op->cur_d = nullptr; }
-        xpw_signal_done_wake();
+        if (p) { tt::ScopedLock l(p->fd_lock); if (op->cur_d == d) op->cur_d = nullptr; pthread_cond_broadcast(&p->xpw_cv); }
         tt_object *do_rel = d->o;
         delete d;
         if (do_rel) tt_object_release(do_rel);
     }
-    xpw_signal_done_wake();
     close(op->cancel_fd);
     delete op;
     tt_object_release(o);
@@ -3103,6 +3100,7 @@ static bool xpw_enqueue_deferred(tt_object *o, tt_pipe *p, xpw_deferred *d)
             }
             spawn_op->o = o;
             spawn_op->cancel_fd = cfd;
+            spawn_op->seq = ++p->xpw_seq;
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
             p->xpw = spawn_op;
         }
@@ -3115,6 +3113,7 @@ static bool xpw_enqueue_deferred(tt_object *o, tt_pipe *p, xpw_deferred *d)
         pthread_attr_destroy(&attr);
         if (rc != 0) {
             bool found_d = false;
+            bool orphan_comp = false;
             std::vector<PipeDone> orphan_done;
             std::vector<tt_object *> orphan_rel;
             {
@@ -3127,13 +3126,18 @@ static bool xpw_enqueue_deferred(tt_object *o, tt_pipe *p, xpw_deferred *d)
                     else if (qd->o) orphan_rel.push_back(qd->o);
                     delete qd;
                 }
-                if (p->xpw == spawn_op) p->xpw = nullptr;
+                if (!orphan_done.empty()) { p->xpw_completing.begin(); orphan_comp = true; }
+                if (p->xpw == spawn_op) { p->xpw = nullptr; pthread_cond_broadcast(&p->xpw_cv); }
                 if (!p->xpw && p->xpw_q.empty()) xpw_idle(p);
             }
             close(cfd);
             delete spawn_op;
+            if (orphan_comp) {
+                flush_pipe_done(orphan_done);
+                tt::ScopedLock l(p->fd_lock);
+                p->xpw_completing.end(&p->xpw_cv);
+            }
             tt_object_release(o);
-            flush_pipe_done(orphan_done);
             for (tt_object *ro : orphan_rel) tt_object_release(ro);
             return !found_d;
         }
@@ -3404,6 +3408,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
             close(cfd); close(fd); unlink(sp.c_str()); delete op; tt_object_release(o);
             return 0;
         }
+        op->seq = ++p->xpw_seq;
         p->xpw = op;
         __atomic_store_n(&p->xpw_busy, 1u, __ATOMIC_RELEASE);
     }
@@ -3417,6 +3422,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
     pthread_attr_destroy(&attr);
     if (rc != 0) {
         bool already_read = false;
+        bool orphan_comp = false;
         std::vector<PipeDone> orphan_done;
         std::vector<tt_object *> orphan_rel;
         guard(p->n);
@@ -3437,15 +3443,20 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
                 else if (qd->o) orphan_rel.push_back(qd->o);
                 delete qd;
             }
-            if (p->xpw == op) p->xpw = nullptr;
+            if (!orphan_done.empty()) { p->xpw_completing.begin(); orphan_comp = true; }
+            if (p->xpw == op) { p->xpw = nullptr; pthread_cond_broadcast(&p->xpw_cv); }
             if (!p->xpw && p->xpw_q.empty()) xpw_idle(p);
         }
         unguard(p->n);
         bool skip_done = op->skip_done;
         close(cfd); close(fd); delete op;
         if (!skip_done) tt_pipe_transfer_done(o);
+        if (orphan_comp) {
+            flush_pipe_done(orphan_done);
+            tt::ScopedLock l(p->fd_lock);
+            p->xpw_completing.end(&p->xpw_cv);
+        }
         tt_object_release(o);
-        flush_pipe_done(orphan_done);
         for (tt_object *ro : orphan_rel) tt_object_release(ro);
         if (already_read) {
             __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
@@ -3472,10 +3483,9 @@ bool tt_pipe_cancel_conn(tt_object *o, void *ovp, tt_thread *only, DWORD status)
     tt_pipe *p = o && o->type == TT_OBJ_FILE ? o->u.file.pipe : nullptr;
     if (!p) return false;
     bool any = false;
-    std::vector<PipeDone> xpw_done;
-    xpw_signal_cancel(p, ovp, only, status, &any, &xpw_done);
+    xpw_signal_cancel(p, ovp, only, status, &any);
     pipe_conn *c = conn_acquire(o, p, true);
-    if (!c) { flush_pipe_done(xpw_done); return any; }
+    if (!c) return any;
     int wr_dir = p->server ? 0 : 1;
     int rd_dir = p->server ? 1 : 0;
     uint64_t only_serial = only ? only->serial : 0;
@@ -3514,7 +3524,6 @@ bool tt_pipe_cancel_conn(tt_object *o, void *ovp, tt_thread *only, DWORD status)
         }
         done.flush();
     }
-    flush_pipe_done(xpw_done);
     pipe_conn_finishing(c);
     conn_unref(c);
     return any;
@@ -4203,7 +4212,7 @@ ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest)
         }
         if (got) return (ssize_t)got;
         if (rest && (!st || st == ST_PENDING)) { errno = EAGAIN; return -1; }   /* (an empty message, or it is gone or void by now) */
-        if (st == ST_PENDING) { struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 }; if (poll(&pf, 1, -1) < 0) return -1; }
+        if (st == ST_PENDING) { if (tt_poll_fd_eintr(fd, POLLIN | POLLRDHUP, -1) < 0) return -1; }
         else if (st) return 0;   /* (an empty message is no end) */
     }
 }
@@ -4329,6 +4338,7 @@ void tt_pipe_last_close(tt_object *o)
             conn_unref(c);
         }
         if (sh) xpw_signal_cancel(p, nullptr, nullptr, (DWORD)ST_CANCELLED);
+        else { tt::ScopedLock l(p->fd_lock); p->xpw_completing.wait(&p->xpw_cv, &p->fd_lock); }
         /* overlapped writes to another process wait on, as those in this one above */
         const bool writes_wait = !sh && (__atomic_load_n(&p->xpw_busy, __ATOMIC_ACQUIRE) || tt_async_behind(o, true) || tt_async_write_thread(o));
         release_instance(p, writes_wait);

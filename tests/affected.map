@@ -11778,3 +11778,6 @@ src/sync.cpp                    ^test_h7_sync_d3dkmt_1440\b
 src/shobj.cpp                   ^test_h7_sync_d3dkmt_1440\b
 src/d3dkmt.cpp                  ^test_h7_sync_d3dkmt_1440\b
 tests/test_h7_sync_d3dkmt_1440.c ^test_h7_sync_d3dkmt_1440\b
+# test_h7_pipe_cancel_1440: DLS-3, DLS-10
+src/pipe.cpp                  ^test_h7_pipe_cancel_1440\b
+tests/test_h7_pipe_cancel_1440.c  ^test_h7_pipe_cancel_1440\b
