@@ -39,8 +39,10 @@ DEFINE_GUID(MY_MF_SA_D3D11_AWARE,       0x206b4fc8, 0xfcf9, 0x4c51, 0xaf, 0xe3, 
 DEFINE_GUID(MY_MFT_DYNAMIC_FMT,         0x53476a11, 0x3f13, 0x49fb, 0xac, 0x42, 0xee, 0x27, 0x33, 0xc9, 0x67, 0x41);
 DEFINE_GUID(MY_IID_IMFDXGIDeviceMgr,    0xeb533d5d, 0x2db6, 0x40f8, 0x97, 0xa9, 0x49, 0x46, 0x92, 0x01, 0x4f, 0x07);
 DEFINE_GUID(MY_IID_IMFDXGIBuffer,       0xe7174cfa, 0x1c9e, 0x48b1, 0x88, 0x66, 0x62, 0x62, 0x26, 0xbf, 0xc2, 0x58);
+DEFINE_GUID(MY_IID_IMF2DBuffer2,        0x33ae5ea6, 0x4316, 0x436f, 0x8d, 0xdd, 0xd7, 0x3d, 0x22, 0xf8, 0x29, 0xec);
 DEFINE_GUID(MY_IID_ID3D11Device,        0xdb6f6ddb, 0xac77, 0x4e88, 0x82, 0x53, 0x81, 0x9d, 0xf9, 0xbb, 0xf1, 0x40);
 DEFINE_GUID(MY_IID_ID3D11Texture2D,     0x6f15aaf2, 0xd208, 0x4e89, 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c);
+DEFINE_GUID(MY_MFVideoFormat_AYUV,      0x56555941, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
 
 #define DXGI_FMT_B8G8R8A8_UNORM 87u
 #define DXGI_FMT_NV12           103u
@@ -289,6 +291,14 @@ static IMFMediaType *make_vtype(const GUID *sub, UINT32 w, UINT32 h, LONG stride
 static void test_dll_and_registration(IMFTransform **out_mft)
 {
     *out_mft = NULL;
+    /* Finding 6: pre-load on-disk presence in System32 (and SysWOW64 on x64) BEFORE LoadLibraryW */
+    WCHAR sys_dir[MAX_PATH], dll_path[MAX_PATH];
+    UINT n = GetSystemDirectoryW(sys_dir, MAX_PATH);
+    CHECK(n > 0 && n < MAX_PATH - 16);
+    if (n > 0 && n < MAX_PATH - 16) {
+        swprintf(dll_path, MAX_PATH, L"%ls\\msvproc.dll", sys_dir);
+        CHECK(GetFileAttributesW(dll_path) != INVALID_FILE_ATTRIBUTES);
+    }
     HMODULE m = LoadLibraryW(L"msvproc.dll");
     CHECK(m != NULL);
     if (!m) return;
@@ -574,6 +584,234 @@ static void test_cpu_conversions(IMFTransform *t)
     IMFMediaBuffer_Release(bi); IMFMediaBuffer_Release(bo);
     IMFSample_Release(si); IMFSample_Release(so);
     IMFMediaType_Release(in_mt); IMFMediaType_Release(out_mt);
+
+    /* 5. Odd-width 4:2:2 YUY2 (3x2, stride ((3+1)/2)*4 = 8B -> 16B) -> RGB32 (3x2) & RGB32 (3x2) -> YUY2 (3x2) (Finding 1) */
+    in_mt = make_vtype(&MFVideoFormat_YUY2, 3, 2, 0);
+    out_mt = make_vtype(&MFVideoFormat_RGB32, 3, 2, 3 * 4);
+    CHECK_HR(IMFTransform_SetInputType(t, 0, in_mt, 0), S_OK);
+    CHECK_HR(IMFTransform_SetOutputType(t, 0, out_mt, 0), S_OK);
+    CHECK_HR(MFCreateSample(&si), S_OK); CHECK_HR(MFCreateSample(&so), S_OK);
+    CHECK_HR(MFCreateMemoryBuffer(16, &bi), S_OK);
+    CHECK_HR(MFCreateMemoryBuffer(3 * 2 * 4, &bo), S_OK);
+    CHECK_HR(IMFMediaBuffer_Lock(bi, &p, NULL, NULL), S_OK);
+    for (int y = 0; y < 2; y++) { BYTE *r = p + y * 8; r[0] = 235; r[1] = 128; r[2] = 16; r[3] = 128; r[4] = 16; r[5] = 128; r[6] = 16; r[7] = 128; }
+    IMFMediaBuffer_Unlock(bi); IMFMediaBuffer_SetCurrentLength(bi, 16);
+    IMFSample_AddBuffer(si, bi); IMFSample_SetSampleTime(si, 410000);
+    IMFSample_AddBuffer(so, bo);
+    o.pSample = so; o.dwStatus = 0;
+    CHECK_HR(IMFTransform_ProcessInput(t, 0, si, 0), S_OK);
+    CHECK_HR(IMFTransform_ProcessOutput(t, 0, 1, &o, &st), S_OK);
+    CHECK_HR(IMFMediaBuffer_Lock(bo, &p, NULL, &len), S_OK);
+    CHECK(len == 24 && p[0] > 245 && p[1] > 245 && p[2] > 245);
+    IMFMediaBuffer_Unlock(bo);
+    IMFMediaBuffer_Release(bi); IMFMediaBuffer_Release(bo); IMFSample_Release(si); IMFSample_Release(so);
+    IMFMediaType_Release(in_mt); IMFMediaType_Release(out_mt);
+
+    /* RGB32 (3x2) -> YUY2 (3x2, 16B buffer) must not overflow heap buffer */
+    in_mt = make_vtype(&MFVideoFormat_RGB32, 3, 2, 3 * 4);
+    out_mt = make_vtype(&MFVideoFormat_YUY2, 3, 2, 0);
+    CHECK_HR(IMFTransform_SetInputType(t, 0, in_mt, 0), S_OK);
+    CHECK_HR(IMFTransform_SetOutputType(t, 0, out_mt, 0), S_OK);
+    CHECK_HR(MFCreateSample(&si), S_OK); CHECK_HR(MFCreateSample(&so), S_OK);
+    CHECK_HR(MFCreateMemoryBuffer(24, &bi), S_OK); CHECK_HR(MFCreateMemoryBuffer(16, &bo), S_OK);
+    CHECK_HR(IMFMediaBuffer_Lock(bi, &p, NULL, NULL), S_OK);
+    memset(p, 255, 24);
+    IMFMediaBuffer_Unlock(bi); IMFMediaBuffer_SetCurrentLength(bi, 24);
+    IMFSample_AddBuffer(si, bi); IMFSample_SetSampleTime(si, 420000);
+    IMFSample_AddBuffer(so, bo);
+    o.pSample = so; o.dwStatus = 0;
+    CHECK_HR(IMFTransform_ProcessInput(t, 0, si, 0), S_OK);
+    CHECK_HR(IMFTransform_ProcessOutput(t, 0, 1, &o, &st), S_OK);
+    CHECK_HR(IMFMediaBuffer_Lock(bo, &p, NULL, &len), S_OK);
+    CHECK(len == 16 && p[0] > 220 && p[1] >= 120 && p[1] <= 136);
+    IMFMediaBuffer_Unlock(bo);
+    IMFMediaBuffer_Release(bi); IMFMediaBuffer_Release(bo); IMFSample_Release(si); IMFSample_Release(so);
+    IMFMediaType_Release(in_mt); IMFMediaType_Release(out_mt);
+
+    /* 6. Odd-width planar NV12 (3x4) and I420 (3x4) linear input -> RGB32 (3x4) (Finding 2) */
+    in_mt = make_vtype(&MFVideoFormat_NV12, 3, 4, 0);
+    out_mt = make_vtype(&MFVideoFormat_RGB32, 3, 4, 3 * 4);
+    CHECK_HR(IMFTransform_SetInputType(t, 0, in_mt, 0), S_OK);
+    CHECK_HR(IMFTransform_SetOutputType(t, 0, out_mt, 0), S_OK);
+    CHECK_HR(MFCreateSample(&si), S_OK); CHECK_HR(MFCreateSample(&so), S_OK);
+    CHECK_HR(MFCreateMemoryBuffer(3 * 4 + 4 * 2, &bi), S_OK);
+    CHECK_HR(MFCreateMemoryBuffer(3 * 4 * 4, &bo), S_OK);
+    CHECK_HR(IMFMediaBuffer_Lock(bi, &p, NULL, NULL), S_OK);
+    for (int y = 0; y < 4; y++) { p[y * 3 + 0] = 235; p[y * 3 + 1] = 235; p[y * 3 + 2] = 16; }
+    memset(p + 12, 128, 8);
+    IMFMediaBuffer_Unlock(bi); IMFMediaBuffer_SetCurrentLength(bi, 20);
+    IMFSample_AddBuffer(si, bi); IMFSample_SetSampleTime(si, 430000);
+    IMFSample_AddBuffer(so, bo);
+    o.pSample = so; o.dwStatus = 0;
+    CHECK_HR(IMFTransform_ProcessInput(t, 0, si, 0), S_OK);
+    CHECK_HR(IMFTransform_ProcessOutput(t, 0, 1, &o, &st), S_OK);
+    CHECK_HR(IMFMediaBuffer_Lock(bo, &p, NULL, &len), S_OK);
+    CHECK(len == 48);
+    for (int y = 0; y < 4; y++) {
+        const BYTE *wpx = p + (y * 3 + 0) * 4, *bpx = p + (y * 3 + 2) * 4;
+        CHECK(wpx[0] > 245 && wpx[1] > 245 && wpx[2] > 245 && bpx[0] < 10 && bpx[1] < 10 && bpx[2] < 10);
+    }
+    IMFMediaBuffer_Unlock(bo);
+    IMFMediaBuffer_Release(bi); IMFMediaBuffer_Release(bo); IMFSample_Release(si); IMFSample_Release(so);
+    IMFMediaType_Release(in_mt); IMFMediaType_Release(out_mt);
+
+    in_mt = make_vtype(&MFVideoFormat_I420, 3, 4, 0);
+    out_mt = make_vtype(&MFVideoFormat_RGB32, 3, 4, 3 * 4);
+    CHECK_HR(IMFTransform_SetInputType(t, 0, in_mt, 0), S_OK);
+    CHECK_HR(IMFTransform_SetOutputType(t, 0, out_mt, 0), S_OK);
+    CHECK_HR(MFCreateSample(&si), S_OK); CHECK_HR(MFCreateSample(&so), S_OK);
+    CHECK_HR(MFCreateMemoryBuffer(3 * 4 + 2 * 2 * 2, &bi), S_OK);
+    CHECK_HR(MFCreateMemoryBuffer(3 * 4 * 4, &bo), S_OK);
+    CHECK_HR(IMFMediaBuffer_Lock(bi, &p, NULL, NULL), S_OK);
+    for (int y = 0; y < 4; y++) { p[y * 3 + 0] = 235; p[y * 3 + 1] = 235; p[y * 3 + 2] = 16; }
+    memset(p + 12, 128, 8);
+    IMFMediaBuffer_Unlock(bi); IMFMediaBuffer_SetCurrentLength(bi, 20);
+    IMFSample_AddBuffer(si, bi); IMFSample_SetSampleTime(si, 440000);
+    IMFSample_AddBuffer(so, bo);
+    o.pSample = so; o.dwStatus = 0;
+    CHECK_HR(IMFTransform_ProcessInput(t, 0, si, 0), S_OK);
+    CHECK_HR(IMFTransform_ProcessOutput(t, 0, 1, &o, &st), S_OK);
+    CHECK_HR(IMFMediaBuffer_Lock(bo, &p, NULL, &len), S_OK);
+    CHECK(len == 48);
+    for (int y = 0; y < 4; y++) {
+        const BYTE *wpx = p + (y * 3 + 0) * 4, *bpx = p + (y * 3 + 2) * 4;
+        CHECK(wpx[0] > 245 && wpx[1] > 245 && wpx[2] > 245 && bpx[0] < 10 && bpx[1] < 10 && bpx[2] < 10);
+    }
+    IMFMediaBuffer_Unlock(bo);
+    IMFMediaBuffer_Release(bi); IMFMediaBuffer_Release(bo); IMFSample_Release(si); IMFSample_Release(so);
+    IMFMediaType_Release(in_mt); IMFMediaType_Release(out_mt);
+
+    /* 7. Error-path recovery: AYUV (unsupported in i386 fallback) or 1x2 YUY2 must NOT leave MFT stuck in MF_E_NOTACCEPTING (Finding 5) */
+    in_mt = make_vtype(&MFVideoFormat_YUY2, 1, 2, 0);
+    out_mt = make_vtype(&MFVideoFormat_RGB32, 1, 2, 4);
+    CHECK_HR(IMFTransform_SetInputType(t, 0, in_mt, 0), S_OK);
+    CHECK_HR(IMFTransform_SetOutputType(t, 0, out_mt, 0), S_OK);
+    CHECK_HR(MFCreateSample(&si), S_OK); CHECK_HR(MFCreateSample(&so), S_OK);
+    CHECK_HR(MFCreateMemoryBuffer(4, &bi), S_OK); CHECK_HR(MFCreateMemoryBuffer(8, &bo), S_OK);
+    IMFMediaBuffer_SetCurrentLength(bi, 4);
+    IMFSample_AddBuffer(si, bi); IMFSample_SetSampleTime(si, 450000);
+    IMFSample_AddBuffer(so, bo);
+    o.pSample = so; o.dwStatus = 0;
+    CHECK_HR(IMFTransform_ProcessInput(t, 0, si, 0), S_OK);
+    CHECK(FAILED(IMFTransform_ProcessOutput(t, 0, 1, &o, &st)));
+    /* Immediately feed another sample without FLUSH: must NOT return MF_E_NOTACCEPTING */
+    CHECK_HR(IMFTransform_ProcessInput(t, 0, si, 0), S_OK);
+    IMFTransform_ProcessMessage(t, MFT_MESSAGE_COMMAND_FLUSH, 0);
+    IMFMediaBuffer_Release(bi); IMFMediaBuffer_Release(bo); IMFSample_Release(si); IMFSample_Release(so);
+    IMFMediaType_Release(in_mt); IMFMediaType_Release(out_mt);
+
+    in_mt = make_vtype(&MY_MFVideoFormat_AYUV, 4, 4, 0);
+    out_mt = make_vtype(&MFVideoFormat_RGB32, 4, 4, 16);
+    if (IMFTransform_SetInputType(t, 0, in_mt, 0) == S_OK && IMFTransform_SetOutputType(t, 0, out_mt, 0) == S_OK) {
+        CHECK_HR(MFCreateSample(&si), S_OK); CHECK_HR(MFCreateSample(&so), S_OK);
+        CHECK_HR(MFCreateMemoryBuffer(64, &bi), S_OK); CHECK_HR(MFCreateMemoryBuffer(64, &bo), S_OK);
+        IMFMediaBuffer_SetCurrentLength(bi, 64);
+        IMFSample_AddBuffer(si, bi); IMFSample_SetSampleTime(si, 460000);
+        IMFSample_AddBuffer(so, bo);
+        o.pSample = so; o.dwStatus = 0;
+        CHECK_HR(IMFTransform_ProcessInput(t, 0, si, 0), S_OK);
+        (void)IMFTransform_ProcessOutput(t, 0, 1, &o, &st); /* S_OK on x64 FFmpeg, E_NOTIMPL on i386 fallback */
+        /* Either way, MFT must accept the next input without MF_E_NOTACCEPTING */
+        CHECK_HR(IMFTransform_ProcessInput(t, 0, si, 0), S_OK);
+        IMFTransform_ProcessMessage(t, MFT_MESSAGE_COMMAND_FLUSH, 0);
+        IMFMediaBuffer_Release(bi); IMFMediaBuffer_Release(bo); IMFSample_Release(si); IMFSample_Release(so);
+    }
+    IMFMediaType_Release(in_mt); IMFMediaType_Release(out_mt);
+}
+
+/* ---- Mock IMFMediaBuffer + IMF2DBuffer2 for Lock2DSize bounds checks (Finding 3) ---- */
+typedef struct Bad2DBuf Bad2DBuf;
+typedef struct {
+    void **vtbl;
+    Bad2DBuf *owner;
+} Bad2DIface;
+struct Bad2DBuf {
+    void **vtbl;
+    Bad2DIface twod;
+    LONG refs;
+    BYTE *buf, *scan0, *start;
+    LONG pitch;
+    DWORD len;
+    int unlocked;
+};
+static ULONG WINAPI bad2d_addref(Bad2DBuf *b) { return (ULONG)InterlockedIncrement(&b->refs); }
+static ULONG WINAPI bad2d_release(Bad2DBuf *b) { return (ULONG)InterlockedDecrement(&b->refs); }
+static HRESULT WINAPI bad2d_qi(Bad2DBuf *b, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IMFMediaBuffer)) { bad2d_addref(b); *out = b; return S_OK; }
+    if (IsEqualGUID(iid, &IID_IMF2DBuffer) || IsEqualGUID(iid, &MY_IID_IMF2DBuffer2)) { bad2d_addref(b); *out = &b->twod; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static HRESULT WINAPI bad2d_lock(Bad2DBuf *b, BYTE **p, DWORD *mx, DWORD *cur) { (void)b; (void)p; (void)mx; (void)cur; return E_NOTIMPL; }
+static HRESULT WINAPI bad2d_unlock(Bad2DBuf *b) { (void)b; return E_NOTIMPL; }
+static HRESULT WINAPI bad2d_get_cur(Bad2DBuf *b, DWORD *l) { (void)b; if (l) *l = 0; return S_OK; }
+static HRESULT WINAPI bad2d_set_cur(Bad2DBuf *b, DWORD l) { (void)b; (void)l; return S_OK; }
+static HRESULT WINAPI bad2d_get_max(Bad2DBuf *b, DWORD *l) { if (l) *l = b->len; return S_OK; }
+static HRESULT WINAPI bad2d_2_qi(Bad2DIface *i, REFIID iid, void **out) { return bad2d_qi(i->owner, iid, out); }
+static ULONG WINAPI bad2d_2_addref(Bad2DIface *i) { return bad2d_addref(i->owner); }
+static ULONG WINAPI bad2d_2_release(Bad2DIface *i) { return bad2d_release(i->owner); }
+static HRESULT WINAPI bad2d_2_lock2d(Bad2DIface *i, BYTE **s0, LONG *p) { *s0 = i->owner->scan0; *p = i->owner->pitch; return S_OK; }
+static HRESULT WINAPI bad2d_2_unlock2d(Bad2DIface *i) { i->owner->unlocked++; return S_OK; }
+static HRESULT WINAPI bad2d_2_getsp(Bad2DIface *i, BYTE **s0, LONG *p) { *s0 = i->owner->scan0; *p = i->owner->pitch; return S_OK; }
+static HRESULT WINAPI bad2d_2_iscontig(Bad2DIface *i, BOOL *c) { (void)i; *c = FALSE; return S_OK; }
+static HRESULT WINAPI bad2d_2_getclen(Bad2DIface *i, DWORD *l) { *l = i->owner->len; return S_OK; }
+static HRESULT WINAPI bad2d_2_copyto(Bad2DIface *i, BYTE *d, DWORD l) { (void)i; (void)d; (void)l; return E_NOTIMPL; }
+static HRESULT WINAPI bad2d_2_copyfrom(Bad2DIface *i, const BYTE *s, DWORD l) { (void)i; (void)s; (void)l; return E_NOTIMPL; }
+static HRESULT WINAPI bad2d_2_lock2dsize(Bad2DIface *i, DWORD f, BYTE **s0, LONG *p, BYTE **st, DWORD *l)
+{
+    (void)f;
+    *s0 = i->owner->scan0; *p = i->owner->pitch; *st = i->owner->start; *l = i->owner->len;
+    return S_OK;
+}
+static HRESULT WINAPI bad2d_2_copy2dto(Bad2DIface *i, void *d) { (void)i; (void)d; return E_NOTIMPL; }
+static void *g_bad2d_mb_vtbl[] = { bad2d_qi, bad2d_addref, bad2d_release, bad2d_lock, bad2d_unlock, bad2d_get_cur, bad2d_set_cur, bad2d_get_max };
+static void *g_bad2d_2d_vtbl[] = { bad2d_2_qi, bad2d_2_addref, bad2d_2_release, bad2d_2_lock2d, bad2d_2_unlock2d, bad2d_2_getsp, bad2d_2_iscontig, bad2d_2_getclen, bad2d_2_copyto, bad2d_2_copyfrom, bad2d_2_lock2dsize, bad2d_2_copy2dto };
+
+static void test_lock2dsize_bounds(IMFTransform *t)
+{
+    IMFMediaType *in_mt = make_vtype(&MFVideoFormat_NV12, 16, 16, 0);
+    IMFMediaType *out_mt = make_vtype(&MFVideoFormat_RGB32, 16, 16, 16 * 4);
+    CHECK_HR(IMFTransform_SetInputType(t, 0, in_mt, 0), S_OK);
+    CHECK_HR(IMFTransform_SetOutputType(t, 0, out_mt, 0), S_OK);
+    IMFSample *si = NULL; IMFMediaBuffer *bi = NULL;
+    CHECK_HR(MFCreateSample(&si), S_OK);
+    CHECK_HR(MFCreateMemoryBuffer(16 * 24, &bi), S_OK);
+    BYTE *p = NULL;
+    CHECK_HR(IMFMediaBuffer_Lock(bi, &p, NULL, NULL), S_OK);
+    memset(p, 235, 256); memset(p + 256, 128, 128);
+    IMFMediaBuffer_Unlock(bi); IMFMediaBuffer_SetCurrentLength(bi, 384);
+    IMFSample_AddBuffer(si, bi); IMFSample_SetSampleTime(si, 470000);
+
+    BYTE mem[4096];
+    for (int mode = 0; mode < 3; mode++) {
+        memset(mem, 0xCC, sizeof(mem));
+        Bad2DBuf b = { g_bad2d_mb_vtbl, { g_bad2d_2d_vtbl, &b }, 1, mem, NULL, NULL, 0, 0, 0 };
+        if (mode == 0) {
+            /* Lock2DSize len == 0 must NOT be treated as unbounded */
+            b.start = mem + 512; b.scan0 = mem + 512; b.pitch = 64; b.len = 0;
+        } else if (mode == 1) {
+            /* scan0 > start so scan0 + span exceeds start + len by 64B */
+            b.start = mem + 512; b.scan0 = mem + 576; b.pitch = 64; b.len = 16 * 64;
+        } else {
+            /* bottom-up pitch < 0 where scan0 - 15*64 < start */
+            b.start = mem + 512; b.scan0 = mem + 512 + 10 * 64; b.pitch = -64; b.len = 16 * 64;
+        }
+        IMFSample *so = NULL;
+        CHECK_HR(MFCreateSample(&so), S_OK);
+        IMFSample_AddBuffer(so, (IMFMediaBuffer *)&b);
+        CHECK_HR(IMFTransform_ProcessInput(t, 0, si, 0), S_OK);
+        MFT_OUTPUT_DATA_BUFFER o = { 0, so, 0, NULL };
+        DWORD st = 0;
+        CHECK_HR(IMFTransform_ProcessOutput(t, 0, 1, &o, &st), MF_E_BUFFERTOOSMALL);
+        CHECK(b.unlocked == 1);
+        int untouched = 1;
+        for (size_t k = 0; k < sizeof(mem); k++) if (mem[k] != 0xCC) { untouched = 0; break; }
+        CHECK(untouched == 1);
+        IMFSample_Release(so);
+    }
+    IMFMediaBuffer_Release(bi); IMFSample_Release(si);
+    IMFMediaType_Release(in_mt); IMFMediaType_Release(out_mt);
 }
 
 static void test_d3d11_videoproc(IMFTransform *t)
@@ -699,6 +937,35 @@ static void test_d3d11_videoproc(IMFTransform *t)
     CHECK(nv12_out->data[56 * nv12_out->pitch + 32] < 30);
     CHECK(nv12_out->data[(64 + 4) * nv12_out->pitch + 32] >= 120 && nv12_out->data[(64 + 4) * nv12_out->pitch + 32] <= 136);
 
+    /* 5d. D3D11 manager set + non-DXGI RGB24 output (pSample == NULL) -> CPU fallback MUST keep bottom-up DIB orientation (Finding 4) */
+    IMFMediaType_Release(in_mt); IMFMediaType_Release(out_mt);
+    in_mt = make_vtype(&MFVideoFormat_NV12, 64, 64, 0);
+    out_mt = make_vtype(&MFVideoFormat_RGB24, 64, 64, 0);
+    CHECK_HR(IMFTransform_SetInputType(t, 0, in_mt, 0), S_OK);
+    CHECK_HR(IMFTransform_SetOutputType(t, 0, out_mt, 0), S_OK);
+    CHECK_HR(IMFTransform_ProcessInput(t, 0, si, 0), S_OK);
+    o.pSample = NULL; o.dwStatus = 0;
+    CHECK_HR(IMFTransform_ProcessOutput(t, 0, 1, &o, &st), S_OK);
+    CHECK(o.pSample != NULL);
+    if (o.pSample) {
+        IMFMediaBuffer *rb = NULL; BYTE *rp = NULL; DWORD rlen = 0;
+        CHECK_HR(IMFSample_ConvertToContiguousBuffer(o.pSample, &rb), S_OK);
+        if (rb) {
+            CHECK_HR(IMFMediaBuffer_Lock(rb, &rp, NULL, &rlen), S_OK);
+            CHECK(rlen == 64 * 64 * 3);
+            /* Input in_tex is top white / bottom black -> bottom-up RGB24 has black at row 8 and white at row 56 */
+            if (rp && rlen == 64 * 64 * 3) {
+                const BYTE *low = rp + (8 * 64 + 32) * 3;
+                const BYTE *high = rp + (56 * 64 + 32) * 3;
+                CHECK(low[0] < 10 && low[1] < 10 && low[2] < 10);
+                CHECK(high[0] > 245 && high[1] > 245 && high[2] > 245);
+            }
+            IMFMediaBuffer_Unlock(rb);
+            IMFMediaBuffer_Release(rb);
+        }
+        IMFSample_Release(o.pSample);
+    }
+
     /* Clear D3D manager -> MFT_OUTPUT_STREAM_PROVIDES_SAMPLES cleared */
     CHECK_HR(IMFTransform_ProcessMessage(t, MFT_MSG_SET_D3D_MANAGER, 0), S_OK);
     CHECK_HR(IMFTransform_GetOutputStreamInfo(t, 0, &osi), S_OK);
@@ -723,6 +990,7 @@ int main(void)
     if (t) {
         test_negotiation_and_errors(t);
         test_cpu_conversions(t);
+        test_lock2dsize_bounds(t);
         test_d3d11_videoproc(t);
         CHECK(IMFTransform_Release(t) == 0);
     }
