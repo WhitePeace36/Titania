@@ -242,7 +242,9 @@ static void run_was3_case(LONGLONG (WINAPI *hook)(int), int speed_pm, int latenc
         CHECK(IMFPresentationClock_Pause(clk) == S_OK, "Pause");
         LONGLONG p1 = 0, p2 = 0, r1 = 0;
         IMFPresentationClock_GetTime(clk, &p1);
-        for (int i = 0; i < 10; i++) hook(STEP | 10000);
+        /* Stream is stopped (not in wait_event), so STEP hits 5s settled() timeout; advance via late_quantum + wall time */
+        CHECK(hook(0x80000 | 50000) == 0, "late_quantum while paused");
+        Sleep(30);
         IMFPresentationClock_GetTime(clk, &p2);
         CHECK(p1 == p2, "paused clock moved: %lld -> %lld", p1, p2);
         CHECK(IMFPresentationClock_Start(clk, 0x7fffffffffffffffLL) == S_OK, "Restart");
