@@ -4006,6 +4006,7 @@ static size_t append_host_addr(char *buf, size_t n, size_t p, DWORD64 pc)   /* "
 /* ret: the host return address of a call that landed in the program's memory (0: pc is the host code) */
 static void log_host_fault(int sig, const siginfo_t *si, DWORD64 pc, DWORD64 ret, const char *fatal)
 {
+    if (sig == SIGFPE && !fatal && !tt_debug) return;   /* what the program asked for by unmasking it */
     int slot = fatal ? 0 : tt_host_fault_log_slot((uintptr_t)(ret ? ret : pc), ret ? 0 : (uintptr_t)si->si_addr >> 16, sig);
     if (slot > 1) return;
     char buf[512]; size_t p = 0;
@@ -4023,7 +4024,7 @@ static void log_host_fault(int sig, const siginfo_t *si, DWORD64 pc, DWORD64 ret
         p = crash_append_hex(buf, sizeof buf, p, *(DWORD *)(tt_teb() + 0x48));   /* TEB.ClientId.UniqueThread */
         p = crash_append_str(buf, sizeof buf, p, " addr=0x");
         p = crash_append_hex(buf, sizeof buf, p, (uint64_t)(uintptr_t)si->si_addr);
-        p = crash_append_str(buf, sizeof buf, p, fatal ? ": fatal, " : ": dispatched to the program as its access violation");
+        p = crash_append_str(buf, sizeof buf, p, fatal ? ": fatal, " : sig == SIGFPE ? ": dispatched to the program as its floating-point exception" : ": dispatched to the program as its access violation");
         if (fatal) p = crash_append_str(buf, sizeof buf, p, fatal);
     }
     crash_write_line(tt_process::tt_log_fd_cached(), buf, p, /*dup_stderr=*/true);
@@ -4888,7 +4889,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
          * API, or a bad callback Titania called. Windows raises the access violation inside the system DLL and the
          * program's handlers see it, so it is dispatched as any fault of the program, with the real context (a handler
          * that repairs the memory continues the host code). Bug: the process died of the signal, silently. */
-        host_fault = pe_thread && (sig == SIGSEGV || sig == SIGBUS);
+        host_fault = pe_thread && tt_program_fault(sig, si);
         if (!host_fault) {
             /* any other fault in host code is the end: never silent, then the previous/default action (a core dump) */
             log_host_crash(sig, si, uc, pe_thread, /*phase2=*/true);

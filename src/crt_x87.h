@@ -14,16 +14,22 @@
  * the flags libm raised. Costs nothing on x64 and with the precision already at 64 bits.
  * GCC knows libm functions do not touch memory, so the "memory" clobbers alone let it move the call out
  * past either fldcw: take every argument through in() and the result through out(), e.g.
- * r = p.out(sin(p.in(x))). */
+ * r = p.out(sin(p.in(x))).
+ * The exceptions the program has unmasked are raised at the end, under its own control word: an x87 instruction that raises one leaves
+ * no result, so a handler that masks it and goes on would get garbage. One of an SSE instruction comes from the middle (seh32.cpp
+ * gives it to the program), and the handler may leave: tt_x87_libm_word is the program's control word for that, 0 outside. */
+#ifdef __i386__
+extern __thread unsigned short tt_x87_libm_word;   /* seh32.cpp */
+#endif
 struct __attribute__((unused)) X87LibmPrecision {   /* empty on x64: no unused-variable warnings */
 #ifdef __i386__
     unsigned short cw;
     X87LibmPrecision()
     {
         __asm__ volatile("fnstcw %0" : "=m"(cw) : : "memory");
-        if ((cw & 0x300) != 0x300) { unsigned short full = (unsigned short)(cw | 0x300); __asm__ volatile("fldcw %0" : : "m"(full) : "memory"); }
+        if ((cw & 0x33f) != 0x33f) { unsigned short full = (unsigned short)(cw | 0x33f); tt_x87_libm_word = cw | 0x40; __asm__ volatile("fldcw %0" : : "m"(full) : "memory"); }
     }
-    ~X87LibmPrecision() { if ((cw & 0x300) != 0x300) __asm__ volatile("fldcw %0" : : "m"(cw) : "memory"); }
+    ~X87LibmPrecision() { if ((cw & 0x33f) != 0x33f) { tt_x87_libm_word = 0; __asm__ volatile("fldcw %0\n\tfwait" : : "m"(cw) : "memory"); } }
     template <class T> static T in(T v) { pin(v); return v; }
     template <class T> static T out(T v) { pin(v); return v; }
 private:

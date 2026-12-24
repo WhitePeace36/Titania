@@ -1595,6 +1595,7 @@ static void host_ranges_init(void)
     }
     vdso_lo = lo; vdso_len = hi - lo;
 }
+__thread unsigned short tt_x87_libm_word;   /* crt_x87.h */
 static bool in_host_code(uintptr_t pc)
 {
     if (pc >= (uintptr_t)tt_int64_begin && pc < (uintptr_t)tt_int64_end) return false;
@@ -1892,6 +1893,7 @@ static void log_host_crash32(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thr
 /* one line for a memory fault of host code on a program thread (seh.cpp's log_host_fault; async-signal-safe) */
 static void log_host_fault32(int sig, const siginfo_t *si, uintptr_t pc, const char *fatal)
 {
+    if (sig == SIGFPE && !fatal && !tt_debug) return;   /* what the program asked for by unmasking it */
     int slot = fatal ? 0 : tt_host_fault_log_slot(pc, (uintptr_t)si->si_addr >> 16, sig);
     if (slot > 1) return;
     char buf[512]; size_t p = tt_log_stamp(buf);
@@ -1916,7 +1918,7 @@ static void log_host_fault32(int sig, const siginfo_t *si, uintptr_t pc, const c
         p = crash32_hex(buf, sizeof buf, p, *(DWORD *)(tt_teb() + 0x24));   /* TEB.ClientId.UniqueThread */
         p = crash32_str(buf, sizeof buf, p, " addr=0x");
         p = crash32_hex(buf, sizeof buf, p, (uint32_t)(uintptr_t)si->si_addr);
-        p = crash32_str(buf, sizeof buf, p, fatal ? ": fatal, " : ": dispatched to the program as its access violation");
+        p = crash32_str(buf, sizeof buf, p, fatal ? ": fatal, " : sig == SIGFPE ? ": dispatched to the program as its floating-point exception" : ": dispatched to the program as its access violation");
         if (fatal) p = crash32_str(buf, sizeof buf, p, fatal);
     }
     p = crash32_str(buf, sizeof buf, p, "\n");
@@ -2134,12 +2136,19 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
          * the thread's frame chain, no host frame to step (seh.cpp has the x64 side). Bug: the process died of the
          * signal, silently. Anything else in host code is the end: never silent, then the default action. */
         exit_fault_park();
-        const char *fatal = pe_thread && (sig == SIGSEGV || sig == SIGBUS) ? tt_host_fault_fatal(si, (uintptr_t)g[REG_ESP]) : NULL;
-        if (pe_thread && (sig == SIGSEGV || sig == SIGBUS)) log_host_fault32(sig, si, pc, fatal);   /* never silent (seh.cpp) */
-        if (!pe_thread || (sig != SIGSEGV && sig != SIGBUS) || fatal) {
+        const bool theirs = pe_thread && tt_program_fault(sig, si);
+        const char *fatal = theirs ? tt_host_fault_fatal(si, (uintptr_t)g[REG_ESP]) : NULL;
+        if (theirs) log_host_fault32(sig, si, pc, fatal);   /* never silent (seh.cpp) */
+        if (!theirs || fatal) {
             log_host_crash32(sig, si, uc, pe_thread, /*phase2=*/true);
             sigaction(sig, &prev_actions[sig], NULL);
             return;
+        }
+        if (sig == SIGFPE && tt_x87_libm_word) {   /* in libm: the program goes on with its own control word */
+            uint8_t *fp = (uint8_t *)uc->uc_mcontext.fpregs;   /* the FSAVE image, the FXSAVE image behind it */
+            memcpy(fp, &tt_x87_libm_word, 2);
+            if (tt_rd16_le(fp + 110) != 0xffffu) memcpy(fp + 112, &tt_x87_libm_word, 2);
+            tt_x87_libm_word = 0;
         }
     }
     exit_fault_park();
