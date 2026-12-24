@@ -35,6 +35,9 @@
 #include "titania.h"
 #include "util/win_path.h"
 #include "util/com_alloc.h"
+#include "util/guid.h"
+#include "util/service_profile.h"
+#include "util/disp_table.h"
 #include "util/oleaut_decl.h"
 #include "user.h"
 #include "util/guest_probe.h"
@@ -48,6 +51,7 @@
 extern uint8_t *tt_current_peb(void);
 
 #include <pthread.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <cmath>
 #include <cstdint>
@@ -7035,11 +7039,14 @@ struct IShellUIHelper_ : IDispatch {
     virtual HRESULT WINAPI ShowBrowserUI(BSTR bstrName, VARIANT *pvarIn, VARIANT *pvarOut) = 0;
 };
 
-#define TT_DISPATCH_BOILERPLATE                                                                         \
+#define TT_DISPATCH_NO_TYPEINFO                                                                         \
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override                                                   \
     { if (!tt_probe_write_obj(n)) return E_POINTER; *n = 0; return S_OK; }                                     \
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override                                     \
-    { if (tt_probe_out_ptr((void **)ti)) return E_NOTIMPL; return E_POINTER; }                             \
+    { if (tt_probe_out_ptr((void **)ti)) return E_NOTIMPL; return E_POINTER; }
+
+#define TT_DISPATCH_BOILERPLATE                                                                         \
+    TT_DISPATCH_NO_TYPEINFO                                                                             \
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override                 \
     { return DISP_E_UNKNOWNNAME; }                                                                      \
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override \
@@ -11552,6 +11559,8 @@ static const KnownFolderDesc kKnownFolders[] = {
     { { 0x0762D272, 0xC50A, 0x4BB0, { 0xA3, 0x82, 0x69, 0x7D, 0xCD, 0x72, 0x9B, 0x80 } }, -1,   2, u"UserProfiles", nullptr, nullptr, 0x1, kKF_Null },
     { { 0x5CD7AEE2, 0x2219, 0x4A67, { 0xB8, 0x5D, 0x6C, 0x9C, 0xE1, 0x56, 0x60, 0xCB } }, -1,   4, u"UserProgramFiles", u"Programs", nullptr, 0x0, kKF_LocalAppData },
     { { 0xBCBD3057, 0xCA5C, 0x4622, { 0xB4, 0x2D, 0xBC, 0x56, 0xDB, 0x0A, 0xE5, 0x16 } }, -1,   4, u"UserProgramFilesCommon", u"Common", nullptr, 0x0, kKF_UserProgramFiles },
+    { { 0xC5ABBF53, 0xE17F, 0x4121, { 0x89, 0x00, 0x86, 0x62, 0x6F, 0xC2, 0xC9, 0x73 } }, 0x13, 4, u"NetHood", u"Microsoft\\Windows\\Network Shortcuts", nullptr, 0x0, kKF_RoamingAppData },
+    { { 0x9274BD8D, 0xCFD1, 0x41C3, { 0xB3, 0x5E, 0xB1, 0x3F, 0x55, 0xA7, 0x58, 0xF4 } }, 0x1B, 4, u"PrintHood", u"Microsoft\\Windows\\Printer Shortcuts", nullptr, 0x0, kKF_RoamingAppData },
 };
 
 struct CustomKnownFolderEntry {
@@ -11597,93 +11606,83 @@ static void kf_ensure_dir(const std::u16string &p)
     cdw((const WCHAR *)p.c_str(), nullptr);
 }
 
-static std::u16string kf_norm_path(std::u16string s)
+/* one of the two folders is the other or lies in it on the disk, whatever the spelling and the links; also when that cannot be told */
+static bool kf_nested(const std::u16string &a, const std::u16string &b)
 {
-    for (char16_t &c : s) if (c == u'/') c = u'\\';
-    while (s.size() > 3 && s.back() == u'\\') s.pop_back();
-    return to_lower_u16(s);
+    auto inside = [](std::string c, const std::string &parent) {
+        struct stat p, s;
+        if (stat(parent.c_str(), &p)) return errno != ENOENT && errno != ENOTDIR;   /* not there: nothing lies in it */
+        char *r;
+        while (!(r = realpath(c.c_str(), nullptr))) {   /* what is not there yet: the nearest folder above that is */
+            const size_t sl = c.rfind('/');
+            if (errno != ENOENT || !sl || sl == c.npos) return true;
+            c.resize(sl);
+        }
+        c = r;
+        free(r);
+        for (;;) {
+            if (stat(c.c_str(), &s) || (s.st_dev == p.st_dev && s.st_ino == p.st_ino)) return true;
+            if (c == "/") return false;
+            c.resize(std::max<size_t>(c.rfind('/'), 1));
+        }
+    };
+    char *ua = tt_win_to_unix(tt_u16_to_utf8(a).c_str()), *ub = tt_win_to_unix(tt_u16_to_utf8(b).c_str());
+    const bool r = !ua || !ub || inside(ua, ub) || inside(ub, ua);
+    free(ua);
+    free(ub);
+    return r;
 }
 
-static bool kf_path_is_subpath(const std::u16string &child, const std::u16string &parent)
-{
-    std::u16string c = kf_norm_path(child), p = kf_norm_path(parent);
-    if (c.empty() || p.empty()) return false;
-    if (c == p) return true;
-    if (p.back() == u'\\') return c.size() > p.size() && c.compare(0, p.size(), p) == 0;
-    return c.size() > p.size() && c.compare(0, p.size(), p) == 0 && c[p.size()] == u'\\';
-}
+struct KfItem { std::u16string rel; bool is_dir; };   /* rel: "\name" below the folder */
 
-static bool kf_copy_tree(const std::u16string &src, const std::u16string &dst, int depth = 0)
+/* what is in src\rel, a folder before its content; false when something cannot be listed, is a link or would meet a file in dst */
+static bool kf_list_tree(const std::u16string &src, const std::u16string &dst, const std::u16string &rel, std::vector<KfItem> &items, int depth = 0)
 {
-    if (depth > 64 || src.empty() || dst.empty()) return false;
-    if (tt_host_protected((const WCHAR *)src.c_str()) || tt_host_protected((const WCHAR *)dst.c_str())) return false;
-    if (kf_path_is_subpath(dst, src)) return false;
-    auto gfa = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
-    DWORD sa = gfa ? gfa((const WCHAR *)src.c_str()) : 0xFFFFFFFFu;
-    if (sa == 0xFFFFFFFFu || !(sa & 0x10u) || (sa & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */)) return false;
     auto fff = lookup_api<HANDLE (WINAPI *)(const WCHAR *, void *)>("kernel32", "FindFirstFileW");
     auto fnf = lookup_api<BOOL (WINAPI *)(HANDLE, void *)>("kernel32", "FindNextFileW");
     auto fc  = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose");
-    auto cfw = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW");
+    auto gfa = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
     auto gle = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
-    kf_ensure_dir(dst);
-    if (!kf_dir_exists(dst)) return false;
-    if (!fff || !fnf || !fc) return false;
+    if (depth > 64 || !fff || !fnf || !fc || !gfa || !gle) return false;
     struct FindDataW_ {
         DWORD attrs; DWORD ft[6]; DWORD sz_hi, sz_lo, r0, r1; WCHAR name[260]; WCHAR alt[14];
     } fd = {};
-    std::u16string pat = src + u"\\*";
-    HANDLE h = fff((const WCHAR *)pat.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return gle && gle() == 2u /* ERROR_FILE_NOT_FOUND */;
+    HANDLE h = fff((const WCHAR *)(src + rel + u"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
     bool ok = true;
     do {
         std::u16string nm((const char16_t *)fd.name);
         if (nm == u"." || nm == u"..") continue;
-        if (!tt_is_safe_win_child_name(nm) || (fd.attrs & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */)) { ok = false; continue; }
-        std::u16string sp = src + u"\\" + nm;
-        std::u16string dp = dst + u"\\" + nm;
-        if (fd.attrs & 0x10u) {
-            if (!kf_copy_tree(sp, dp, depth + 1)) ok = false;
-        } else {
-            if (!cfw || !cfw((const WCHAR *)sp.c_str(), (const WCHAR *)dp.c_str(), FALSE)) ok = false;
-        }
+        const std::u16string r = rel + u"\\" + nm;
+        const DWORD there = gfa((const WCHAR *)(dst + r).c_str());
+        ok = tt_is_safe_win_child_name(nm) && !(fd.attrs & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) &&
+             (there == 0xFFFFFFFFu || (fd.attrs & there & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */));
+        if (!ok) break;
+        items.push_back({ r, (fd.attrs & 0x10u) != 0 });
+        if ((fd.attrs & 0x10u) && !kf_list_tree(src, dst, r, items, depth + 1)) { ok = false; break; }
     } while (fnf(h, &fd));
+    if (ok && gle() != 18u /* ERROR_NO_MORE_FILES */) ok = false;   /* the listing broke off */
     fc(h);
     return ok;
 }
 
-static void kf_delete_tree(const std::u16string &dir)
+/* true: everything in src is in dst too; nothing in dst was overwritten */
+static bool kf_copy_tree(const std::u16string &src, const std::u16string &dst)
 {
-    if (dir.empty() || tt_host_protected((const WCHAR *)dir.c_str())) return;
-    auto gfa = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
-    DWORD a = gfa ? gfa((const WCHAR *)dir.c_str()) : 0xFFFFFFFFu;
-    if (a == 0xFFFFFFFFu || (a & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */)) return;
-#if defined(__i386__)
-#pragma pack(push, 1)
-#endif
-    struct ShfoW_ {
-        HWND hwnd;
-        UINT wFunc;
-        const WCHAR *pFrom;
-        const WCHAR *pTo;
-        WORD fFlags;
-        BOOL fAnyOperationsAborted;
-        void *hNameMappings;
-        const WCHAR *lpszProgressTitle;
-    };
-#if defined(__i386__)
-#pragma pack(pop)
-#endif
-    auto fn_shfo = lookup_api<int (WINAPI *)(ShfoW_ *)>("shell32", "SHFileOperationW");
-    if (!fn_shfo) return;
-    std::u16string from = dir;
-    from.push_back(0);
-    from.push_back(0);
-    ShfoW_ op = {};
-    op.wFunc = 3u /* FO_DELETE */;
-    op.pFrom = (const WCHAR *)from.c_str();
-    op.fFlags = 0x0004u | 0x0010u | 0x0400u /* FOF_SILENT|FOF_NOCONFIRMATION|FOF_NOERRORUI */;
-    fn_shfo(&op);
+    std::vector<KfItem> items;
+    if (tt_host_protected((const WCHAR *)src.c_str()) || tt_host_protected((const WCHAR *)dst.c_str()) || kf_nested(src, dst)) return false;
+    auto cfw = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW");
+    if (!cfw || !kf_list_tree(src, dst, {}, items)) return false;
+    kf_ensure_dir(dst);
+    if (!kf_dir_exists(dst)) return false;
+    for (const KfItem &i : items) {
+        const std::u16string to = dst + i.rel;
+        if (i.is_dir) {
+            kf_ensure_dir(to);
+            if (!kf_dir_exists(to)) return false;
+        } else if (!cfw((const WCHAR *)(src + i.rel).c_str(), (const WCHAR *)to.c_str(), TRUE /* fail if it exists */)) return false;
+    }
+    return true;
 }
 
 static HRESULT kf_resolve_path_locked(const GUID &id, DWORD flags, std::u16string &out, int depth = 0)
@@ -11773,25 +11772,60 @@ extern "C" bool tt_custom_kf_get_path(const GUID *id, DWORD flags, WCHAR **out, 
     return true;
 }
 
-extern "C" bool tt_custom_kf_set_path(const GUID *id, DWORD, const WCHAR *pszPath, HRESULT *out_hr)
+/* a folder Windows knows: its value in "User Shell Folders" (read by SHGetFolderPath and SHGetKnownFolderPath) and the resolved
+ * copy in "Shell Folders". Only a folder that has such a value can move; Windows, System and Program Files cannot. */
+static HRESULT kf_set_builtin_path(const KnownFolderDesc &kf, HANDLE tok, const std::u16string &path)
 {
-    if (!id || !out_hr) return false;
-    GUID gid = *id;
+    static constexpr char16_t usf[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
+    static constexpr char16_t sf[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders";
+    char profile[260 * 4];
+    if (kf.category == 1 || kf.category == 2 || tok == (HANDLE)(LONG_PTR)-1 /* the Default User */ ||
+        tt_service_profile_root_u8(tok ? tok : (HANDLE)(LONG_PTR)-6, profile, sizeof profile))   /* its folders are not in the registry */
+        return (HRESULT)0x80070005u;   /* E_ACCESSDENIED */
+    auto get = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW");
+    auto set = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, const void *, DWORD)>("advapi32", "RegSetKeyValueW");
+    auto expand = lookup_api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW");
+    if (!get || !set || !expand) return E_FAIL;
+    WCHAR full[260];
+    const DWORD n = expand((const WCHAR *)path.c_str(), full, 260);
+    if (!n || n > 260) return (HRESULT)0x800700CEu;   /* ERROR_FILENAME_EXCED_RANGE: SHGetFolderPath could not return it */
+    const std::u16string name = kf.csidl >= 0 ? kf.name : tt_guid_format_w(kf.id);
+    HANDLE root = (HANDLE)(ULONG_PTR)(kf.category == 3 ? 0x80000002u : 0x80000001u);
+    tt_reg_system reg_sys_;   /* the shell's own keys, as its lookup reads them */
+    if (get(root, (const WCHAR *)usf, (const WCHAR *)name.c_str(), 0xFFFF, nullptr, nullptr, nullptr)) return (HRESULT)0x80070005u;
+    LONG e = set(root, (const WCHAR *)usf, (const WCHAR *)name.c_str(), 2 /* REG_EXPAND_SZ */, path.c_str(), (DWORD)((path.size() + 1) * sizeof(WCHAR)));
+    if (e) return (HRESULT)(0x80070000u | ((DWORD)e & 0xFFFF));
+    set(root, (const WCHAR *)sf, (const WCHAR *)name.c_str(), 1 /* REG_SZ */, full, n * (DWORD)sizeof(WCHAR));
+    return S_OK;
+}
+/* the one setter of SHSetKnownFolderPath, SHSetFolderPath (id nullptr: csidl), IKnownFolder::SetPath and IKnownFolderManager::Redirect */
+extern "C" HRESULT tt_kf_set_path(const GUID *id, int csidl, HANDLE tok, const WCHAR *pszPath)
+{
     std::u16string s;
-    if (!tt_read_guest_wstr(pszPath, s) || s.empty()) { *out_hr = E_INVALIDARG; return true; }
+    if (!tt_read_guest_wstr(pszPath, s) || s.empty()) return E_INVALIDARG;
+    if (csidl == 0x10 /* CSIDL_DESKTOPDIRECTORY */) csidl = 0;
+    GUID gid = id ? *id : GUID{};
+    for (const auto &kf : kKnownFolders)
+        if (id ? kf.id == gid : kf.csidl == csidl) {
+            HRESULT hr = kf_set_builtin_path(kf, tok, s);
+            pthread_mutex_lock(&g_kf_mu);
+            if (hr >= 0) kf_invalidate_children_locked(kf.id);
+            pthread_mutex_unlock(&g_kf_mu);
+            return hr;
+        }
+    HRESULT hr = (HRESULT)0x80070005u;   /* E_ACCESSDENIED */
     pthread_mutex_lock(&g_kf_mu);
-    auto it = g_custom_kfs.find(GuidKey{ gid });
-    if (it == g_custom_kfs.end()) { pthread_mutex_unlock(&g_kf_mu); return false; }
-    if (it->second.category == 1 || it->second.category == 2) {
-        pthread_mutex_unlock(&g_kf_mu);
-        *out_hr = E_INVALIDARG;
-        return true;
+    auto it = id ? g_custom_kfs.find(GuidKey{ gid }) : g_custom_kfs.end();
+    if (it != g_custom_kfs.end()) {
+        if (it->second.category == 1 || it->second.category == 2) hr = E_INVALIDARG;
+        else {
+            it->second.current_path = std::move(s);
+            kf_invalidate_children_locked(gid);
+            hr = S_OK;
+        }
     }
-    it->second.current_path = std::move(s);
-    kf_invalidate_children_locked(gid);
     pthread_mutex_unlock(&g_kf_mu);
-    *out_hr = S_OK;
-    return true;
+    return hr;
 }
 
 class KnownFolderImpl final : public IKnownFolder_ {
@@ -11849,17 +11883,12 @@ public:
         if (!fn) return E_FAIL;
         return fn(&id_, dwFlags, nullptr, ppszPath);
     }
-    HRESULT WINAPI SetPath(DWORD dwFlags, const WCHAR *pszPath) override
+    HRESULT WINAPI SetPath(DWORD, const WCHAR *pszPath) override
     {
         if (category_ == 1 || category_ == 2) return E_INVALIDARG;
         std::u16string s;
         if (!tt_read_guest_wstr(pszPath, s) || s.empty()) return E_INVALIDARG;
-        if (is_custom_) {
-            HRESULT hr = E_FAIL;
-            tt_custom_kf_set_path(&id_, dwFlags, pszPath, &hr);
-            return hr;
-        }
-        return S_OK;
+        return tt_kf_set_path(&id_, 0, nullptr, pszPath);
     }
     HRESULT WINAPI GetShellItem(DWORD dwFlags, const GUID &riid, void **ppv) override
     {
@@ -12182,36 +12211,34 @@ public:
         if (!tt_probe_guid_ref(rfid, &id)) return E_INVALIDARG;
         std::u16string target;
         if (!tt_read_guest_wstr(pszTargetPath, target) || target.empty()) return E_INVALIDARG;
+        auto expand = lookup_api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW");
+        auto full = lookup_api<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW");
+        std::vector<WCHAR> exp(32768), dir(32768);
+        const DWORD n = expand ? expand((const WCHAR *)target.c_str(), exp.data(), 32768) : 0;
 
         pthread_mutex_lock(&g_kf_mu);
         auto it = g_custom_kfs.find(GuidKey{ id });
-        if (it == g_custom_kfs.end()) {
+        const bool custom = it != g_custom_kfs.end();
+        int32_t category = custom ? it->second.category : 0;
+        for (const auto &kf : kKnownFolders) if (kf.id == id) category = kf.category;
+        if (!category || category == 1 || category == 2) {
             pthread_mutex_unlock(&g_kf_mu);
-            return HRESULT_ERROR_FILE_NOT_FOUND_;
-        }
-        if (it->second.category == 1 || it->second.category == 2) {
-            pthread_mutex_unlock(&g_kf_mu);
-            return E_INVALIDARG;
+            return category ? E_INVALIDARG : HRESULT_ERROR_FILE_NOT_FOUND_;
         }
         std::u16string old_path;
         kf_resolve_path_locked(id, 0x4000u /* KF_FLAG_DONT_VERIFY */, old_path);
         pthread_mutex_unlock(&g_kf_mu);
+        if (!n || n > (custom ? 32768u : 260u)) return (HRESULT)0x800700CEu;   /* ERROR_FILENAME_EXCED_RANGE, as the setter says */
 
-        if ((flags & 0x200u /* KF_REDIRECT_COPY_CONTENTS */) && !old_path.empty() &&
-            normalize_kf_path(old_path) != normalize_kf_path(target)) {
-            if (kf_dir_exists(old_path)) {
-                if (kf_copy_tree(old_path, target) && (flags & 0x400u /* KF_REDIRECT_DEL_SOURCE_CONTENTS */))
-                    kf_delete_tree(old_path);
-            }
+        if ((flags & 0x200u /* KF_REDIRECT_COPY_CONTENTS */) && kf_dir_exists(old_path)) {
+            const bool absolute = (n > 3 && exp[1] == ':' && (exp[2] == '\\' || exp[2] == '/')) || (n > 2 && exp[0] == '\\' && exp[1] == '\\');
+            const DWORD len = absolute && full ? full(exp.data(), 32768, dir.data(), nullptr) : 0;
+            if (!len || len >= 32768) return E_FAIL;
+            const std::u16string to((const char16_t *)dir.data());
+            if (normalize_kf_path(old_path) != normalize_kf_path(to) && !kf_copy_tree(old_path, to)) return E_FAIL;   /* the folder stays where its files are */
         }
-        pthread_mutex_lock(&g_kf_mu);
-        it = g_custom_kfs.find(GuidKey{ id });
-        if (it != g_custom_kfs.end()) {
-            it->second.current_path = target;
-            kf_invalidate_children_locked(id);
-        }
-        pthread_mutex_unlock(&g_kf_mu);
-        return S_OK;
+        /* KF_REDIRECT_DEL_SOURCE_CONTENTS (0x400) deletes nothing: CopyFileW neither syncs nor keeps named streams, so the originals stay (KF-DEL in scans/bugs.tsv) */
+        return tt_kf_set_path(&id, 0, nullptr, custom ? exp.data() : (const WCHAR *)target.c_str());
     }
 };
 
@@ -12511,6 +12538,99 @@ struct IShellLinkDual2_p2 : IShellLinkDual_p2 {
     virtual HRESULT WINAPI get_Target(FolderItem_p2 **ppfi) = 0;
 };
 
+/* names, numbers and argument names of the interfaces (shldisp.h); a member without a number of its own has 0x60020000 (a
+ * derived interface: 0x60030000, ...) + its place in the interface */
+/* the path goes to the caller's variable, the icon's index is the result */
+static HRESULT link_icon_location_by_name(void *self, VARIANT *const *args, VARIANT *res, DISPID, size_t *bad)
+{
+    VARIANT *out = args[0]->vt == (VT_BYREF | VT_VARIANT) ? args[0]->pvarVal : nullptr;
+    BSTR *str = args[0]->vt == (VT_BYREF | VT_BSTR) ? args[0]->pbstrVal : nullptr, path = nullptr;
+    if (!(out ? tt_probe_write_obj(out) : tt_probe_write_obj(str))) { *bad = 0; return DISP_E_TYPEMISMATCH; }
+    int icon = 0;
+    HRESULT hr = static_cast<IShellLinkDual_p2 *>(self)->GetIconLocation(&path, &icon);
+    if (hr < 0) return hr;
+    if (str) { tt_SysFreeString(*str); *str = path; }
+    else { tt_VariantClear(out); out->vt = VT_BSTR; out->bstrVal = path; }
+    res->vt = VT_I4;
+    res->lVal = icon;
+    return hr;
+}
+static constexpr tt::DispMember kFolderItemVerb[] = {
+    TT_DISP_GET(FolderItemVerb_p2, Application, 0x60020000), TT_DISP_GET(FolderItemVerb_p2, Parent, 0x60020001),
+    TT_DISP_GET(FolderItemVerb_p2, Name, 0), TT_DISP_METHOD(FolderItemVerb_p2, DoIt, "", 0x60020003),
+};
+static constexpr tt::DispTable kFolderItemVerbT = { kFolderItemVerb, std::size(kFolderItemVerb) };
+static constexpr tt::DispMember kFolderItemVerbs[] = {
+    TT_DISP_GET(FolderItemVerbs_p2, Count, 0x60020000), TT_DISP_GET(FolderItemVerbs_p2, Application, 0x60020001),
+    TT_DISP_GET(FolderItemVerbs_p2, Parent, 0x60020002), TT_DISP_METHOD(FolderItemVerbs_p2, Item, " index?", 0x60020003),
+    TT_DISP_METHOD(FolderItemVerbs_p2, _NewEnum, "", -4),
+};
+static constexpr tt::DispTable kFolderItemVerbsT = { kFolderItemVerbs, std::size(kFolderItemVerbs) };
+static constexpr tt::DispMember kFolderItem[] = {
+    TT_DISP_GET(FolderItem_p2, Application, 0x60020000), TT_DISP_GET(FolderItem_p2, Parent, 0x60020001),
+    TT_DISP_PROP(FolderItem_p2, Name, 0), TT_DISP_GET(FolderItem_p2, Path, 0x60020004),
+    TT_DISP_GET(FolderItem_p2, GetLink, 0x60020005), TT_DISP_GET(FolderItem_p2, GetFolder, 0x60020006),
+    TT_DISP_GET(FolderItem_p2, IsLink, 0x60020007), TT_DISP_GET(FolderItem_p2, IsFolder, 0x60020008),
+    TT_DISP_GET(FolderItem_p2, IsFileSystem, 0x60020009), TT_DISP_GET(FolderItem_p2, IsBrowsable, 0x6002000a),
+    TT_DISP_PROP(FolderItem_p2, ModifyDate, 0x6002000b), TT_DISP_GET(FolderItem_p2, Size, 0x6002000d),
+    TT_DISP_GET(FolderItem_p2, Type, 0x6002000e), TT_DISP_METHOD(FolderItem_p2, Verbs, "", 0x6002000f),
+    TT_DISP_METHOD(FolderItem_p2, InvokeVerb, " vVerb?", 0x60020010),
+};
+static constexpr tt::DispTable kFolderItemT = { kFolderItem, std::size(kFolderItem) };
+static constexpr tt::DispMember kFolderItem2[] = {
+    TT_DISP_METHOD(FolderItem2_p2, InvokeVerbEx, " verb? args?", 0x60030000),
+    TT_DISP_METHOD(FolderItem2_p2, ExtendedProperty, " propname", 0x60030001),
+};
+static constexpr tt::DispTable kFolderItem2T = { kFolderItem2, std::size(kFolderItem2), &kFolderItemT };
+static constexpr tt::DispMember kFolderItems[] = {
+    TT_DISP_GET(FolderItems_p2, Count, 0x60020000), TT_DISP_GET(FolderItems_p2, Application, 0x60020001),
+    TT_DISP_GET(FolderItems_p2, Parent, 0x60020002), TT_DISP_METHOD(FolderItems_p2, Item, " index?", 0x60020003),
+    TT_DISP_METHOD(FolderItems_p2, _NewEnum, "", -4),
+};
+static constexpr tt::DispTable kFolderItemsT = { kFolderItems, std::size(kFolderItems) };
+static constexpr tt::DispMember kFolderItems2[] = {
+    TT_DISP_METHOD(FolderItems2_p2, InvokeVerbEx, " verb? args?", 0x60030000),
+};
+static constexpr tt::DispTable kFolderItems2T = { kFolderItems2, std::size(kFolderItems2), &kFolderItemsT };
+static constexpr tt::DispMember kFolderItems3[] = {
+    TT_DISP_METHOD(FolderItems3_p2, Filter, " flags spec", 0x60040000), TT_DISP_GET(FolderItems3_p2, Verbs, 0),
+};
+static constexpr tt::DispTable kFolderItems3T = { kFolderItems3, std::size(kFolderItems3), &kFolderItems2T };
+static constexpr tt::DispMember kFolder[] = {
+    TT_DISP_GET(Folder_p2, Title, 0), TT_DISP_GET(Folder_p2, Application, 0x60020001),
+    TT_DISP_GET(Folder_p2, Parent, 0x60020002), TT_DISP_GET(Folder_p2, ParentFolder, 0x60020003),
+    TT_DISP_METHOD(Folder_p2, Items, "", 0x60020004), TT_DISP_METHOD(Folder_p2, ParseName, " bName", 0x60020005),
+    TT_DISP_METHOD(Folder_p2, NewFolder, " bName vOptions?", 0x60020006),
+    TT_DISP_METHOD(Folder_p2, MoveHere, " vItem vOptions?", 0x60020007),
+    TT_DISP_METHOD(Folder_p2, CopyHere, " vItem vOptions?", 0x60020008),
+    TT_DISP_METHOD(Folder_p2, GetDetailsOf, " vItem iColumn", 0x60020009),
+};
+static constexpr tt::DispTable kFolderT = { kFolder, std::size(kFolder) };
+static constexpr tt::DispMember kFolder2[] = {
+    TT_DISP_GET(Folder2_p2, Self, 0x60030000), TT_DISP_GET(Folder2_p2, OfflineStatus, 0x60030001),
+    TT_DISP_METHOD(Folder2_p2, Synchronize, "", 0x60030002), TT_DISP_GET(Folder2_p2, HaveToShowWebViewBarricade, 1),
+    TT_DISP_METHOD(Folder2_p2, DismissedWebViewBarricade, "", 0x60030004),
+};
+static constexpr tt::DispTable kFolder2T = { kFolder2, std::size(kFolder2), &kFolderT };
+static constexpr tt::DispMember kFolder3[] = {
+    TT_DISP_PROP(Folder3_p2, ShowWebViewBarricade, 2),
+};
+static constexpr tt::DispTable kFolder3T = { kFolder3, std::size(kFolder3), &kFolder2T };
+static constexpr tt::DispMember kIShellLinkDual[] = {
+    TT_DISP_PROP(IShellLinkDual_p2, Path, 0x60020000), TT_DISP_PROP(IShellLinkDual_p2, Description, 0x60020002),
+    TT_DISP_PROP(IShellLinkDual_p2, WorkingDirectory, 0x60020004), TT_DISP_PROP(IShellLinkDual_p2, Arguments, 0x60020006),
+    TT_DISP_PROP(IShellLinkDual_p2, Hotkey, 0x60020008), TT_DISP_PROP(IShellLinkDual_p2, ShowCommand, 0x6002000a),
+    TT_DISP_METHOD(IShellLinkDual_p2, Resolve, " fFlags", 0x6002000c),
+    tt::disp_custom("GetIconLocation pbs", 0x6002000d, tt::DISP_METHOD, &link_icon_location_by_name),
+    TT_DISP_METHOD(IShellLinkDual_p2, SetIconLocation, " bs iIcon", 0x6002000e),
+    TT_DISP_METHOD(IShellLinkDual_p2, Save, " vWhere?", 0x6002000f),
+};
+static constexpr tt::DispTable kIShellLinkDualT = { kIShellLinkDual, std::size(kIShellLinkDual) };
+static constexpr tt::DispMember kIShellLinkDual2[] = {
+    TT_DISP_GET(IShellLinkDual2_p2, Target, 0x60030000),
+};
+static constexpr tt::DispTable kIShellLinkDual2T = { kIShellLinkDual2, std::size(kIShellLinkDual2), &kIShellLinkDualT };
+
 struct IShellLinkW_p2 : tt::IUnknown {
     virtual HRESULT WINAPI GetPath(WCHAR *pszFile, int cch, void *pfd, DWORD fFlags) = 0;
     virtual HRESULT WINAPI GetIDList(void **ppidl) = 0;
@@ -12632,7 +12752,8 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    TT_DISPATCH_BOILERPLATE
+    TT_DISPATCH_NO_TYPEINFO
+    TT_DISPATCH_BY_NAME(IShellLinkDual2_p2, kIShellLinkDual2T)
     HRESULT WINAPI get_Path(BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
@@ -12725,16 +12846,70 @@ public:
         if (bs && !tt_read_guest_wstr(bs, s)) return E_INVALIDARG;
         return sl_ ? sl_->SetIconLocation((const WCHAR *)s.c_str(), iIcon) : E_FAIL;
     }
-    HRESULT WINAPI Save(VARIANT) override { return S_OK; }
+    HRESULT WINAPI Save(VARIANT where) override
+    {
+        const VARIANT *v = unwrap_var(&where);
+        std::u16string to;   /* empty: the file the link came from */
+        if (v && v->vt == VT_BSTR && v->bstrVal && !tt_read_guest_wstr(v->bstrVal, to)) return E_INVALIDARG;
+        IPersistFile_p2 *pf = nullptr;
+        if (!sl_ || sl_->QueryInterface(IID_IPersistFile_p2, (void **)&pf) != S_OK || !pf) return E_FAIL;
+        HRESULT hr = pf->Save(to.empty() ? nullptr : (const WCHAR *)to.c_str(), TRUE);
+        pf->Release();
+        return hr;
+    }
     HRESULT WINAPI get_Target(FolderItem_p2 **ppfi) override;
 };
 
+/* ShellExecuteW, and why it failed */
+static HRESULT shell_run(const std::u16string &file, const std::u16string &args, const std::u16string &verb)
+{
+    auto exec = lookup_api<HINSTANCE (WINAPI *)(HWND, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, int)>("shell32", "ShellExecuteW");
+    auto gle = lookup_api<DWORD (WINAPI *)()>("kernel32", "GetLastError");
+    if (!exec || !gle) return E_FAIL;
+    auto opt = [](const std::u16string &t) { return t.empty() ? nullptr : (const WCHAR *)t.c_str(); };
+    if ((uintptr_t)exec(nullptr, opt(verb), (const WCHAR *)file.c_str(), opt(args), nullptr, 1 /* SW_SHOWNORMAL */) > 32) return S_OK;
+    const DWORD e = gle();
+    return e ? (HRESULT)(0x80070000u | (e & 0xFFFF)) : E_FAIL;
+}
+/* A verb of a file or folder. The context menu knows those that Explorer itself carries out (a deleted file goes to the recycle
+ * bin), ShellExecute the registered ones, open and runas. */
+static HRESULT shell_item_verb(const std::u16string &path, const std::u16string &verb, const std::u16string &args)
+{
+    const char *cmd = nullptr;
+    for (const char *m : { "delete", "cut", "copy", "paste", "properties" }) if (tt_u16_ascii_ieq(verb, m)) cmd = m;
+    if (!cmd) return shell_run(path, args, verb);
+    auto parse = lookup_api<HRESULT (WINAPI *)(const WCHAR *, void *, void **, ULONG, ULONG *)>("shell32", "SHParseDisplayName");
+    auto bind = lookup_api<HRESULT (WINAPI *)(const void *, const GUID *, void **, const void **)>("shell32", "SHBindToParent");
+    if (!parse || !bind) return E_FAIL;
+    void *pidl = nullptr;
+    const void *child = nullptr;
+    IShellFolder_p2 *sf = nullptr;
+    IContextMenu_p2 *cm = nullptr;
+    HRESULT hr = parse((const WCHAR *)path.c_str(), nullptr, &pidl, 0, nullptr);
+    if (hr >= 0) hr = bind(pidl, &IID_IShellFolder_p2, (void **)&sf, &child);
+    if (hr >= 0) hr = sf->GetUIObjectOf(nullptr, 1, &child, IID_IContextMenu_p2, nullptr, (void **)&cm);
+    if (hr >= 0) {
+        struct { DWORD size, mask; HWND hwnd; const char *verb, *args, *dir; int show; DWORD hotkey; HANDLE icon; } ci = {};
+        ci.size = sizeof ci;
+        ci.verb = cmd;
+        ci.show = 1 /* SW_SHOWNORMAL */;
+        hr = cm->InvokeCommand(&ci);
+    }
+    if (cm) cm->Release();
+    if (sf) sf->Release();
+    if (pidl) tt_CoTaskMemFree(pidl);
+    return hr;
+}
+
+/* text: as a menu shows it; verb: what it does with path */
+struct ShellVerb { std::u16string text, verb, path; };
+
 class ShellVerbImpl final : public FolderItemVerb_p2 {
     LONG refs_ = 1;
-    std::u16string name_;
+    ShellVerb v_;
     ~ShellVerbImpl() = default;
 public:
-    explicit ShellVerbImpl(std::u16string name) : name_(std::move(name)) {}
+    explicit ShellVerbImpl(ShellVerb v) : v_(std::move(v)) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -12747,24 +12922,38 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    TT_DISPATCH_BOILERPLATE
+    TT_DISPATCH_NO_TYPEINFO
+    TT_DISPATCH_BY_NAME(FolderItemVerb_p2, kFolderItemVerbT)
     HRESULT WINAPI get_Application(IDispatch **p) override { if (tt_probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI get_Parent(IDispatch **p) override { if (tt_probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI get_Name(BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
-        *pbs = tt_SysAllocStringLen((const WCHAR *)name_.data(), (UINT)name_.size());
+        *pbs = tt_SysAllocStringLen((const WCHAR *)v_.text.data(), (UINT)v_.text.size());
         return *pbs ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI DoIt() override { return S_OK; }
+    /* the empty verb that ends the list does nothing */
+    HRESULT WINAPI DoIt() override { return v_.verb.empty() ? S_OK : shell_item_verb(v_.path, v_.verb, {}); }
 };
 
 class ShellVerbsImpl final : public FolderItemVerbs_p2 {
     LONG refs_ = 1;
-    std::vector<std::u16string> verbs_;
+    std::vector<ShellVerb> verbs_;
     ~ShellVerbsImpl() = default;
 public:
-    ShellVerbsImpl() { verbs_.push_back(u"&Open"); }
+    ShellVerbsImpl(const std::u16string &path, bool is_dir)
+    {
+        verbs_.push_back({ u"&Open", u"open", path });
+        if (path.empty() || path[0] == u':') return;   /* a virtual folder */
+        const size_t dot = path.rfind(u'.');
+        if (!is_dir && dot != path.npos)
+            for (const char *e : { ".exe", ".bat", ".cmd", ".msi" })
+                if (tt_u16_ascii_ieq(path.substr(dot), e)) verbs_.push_back({ u"Run as &administrator", u"runas", path });
+        verbs_.push_back({ u"Cu&t", u"cut", path });
+        verbs_.push_back({ u"&Copy", u"copy", path });
+        verbs_.push_back({ u"&Delete", u"delete", path });
+        verbs_.push_back({ u"P&roperties", u"properties", path });
+    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -12777,7 +12966,8 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    TT_DISPATCH_BOILERPLATE
+    TT_DISPATCH_NO_TYPEINFO
+    TT_DISPATCH_BY_NAME(FolderItemVerbs_p2, kFolderItemVerbsT)
     HRESULT WINAPI get_Count(LONG *plCount) override
     {
         if (!tt_probe_write_obj(plCount)) return E_POINTER;
@@ -12791,15 +12981,15 @@ public:
         if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
         LONG idx = -1;
         if (!var_to_long(&index, &idx) || idx < 0 || idx > (LONG)verbs_.size()) return S_OK; /* *ppid = nullptr */
-        if (idx == (LONG)verbs_.size()) *ppid = new (std::nothrow) ShellVerbImpl(u"");
+        if (idx == (LONG)verbs_.size()) *ppid = new (std::nothrow) ShellVerbImpl(ShellVerb());
         else *ppid = new (std::nothrow) ShellVerbImpl(verbs_[(size_t)idx]);
         return *ppid ? S_OK : E_OUTOFMEMORY;
     }
     struct VerbEnumImpl final : tt::IUnknown {
         LONG refs_ = 1;
-        std::vector<std::u16string> verbs_;
+        std::vector<ShellVerb> verbs_;
         size_t pos_ = 0;
-        explicit VerbEnumImpl(std::vector<std::u16string> v, size_t p = 0) : verbs_(std::move(v)), pos_(p) {}
+        explicit VerbEnumImpl(std::vector<ShellVerb> v, size_t p = 0) : verbs_(std::move(v)), pos_(p) {}
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
         {
             if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -12881,7 +13071,8 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    TT_DISPATCH_BOILERPLATE
+    TT_DISPATCH_NO_TYPEINFO
+    TT_DISPATCH_BY_NAME(FolderItem2_p2, kFolderItem2T)
     HRESULT WINAPI get_Application(IDispatch **ppid) override
     {
         if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
@@ -12966,11 +13157,18 @@ public:
     HRESULT WINAPI Verbs(FolderItemVerbs_p2 **ppfic) override
     {
         if (!tt_probe_out_ptr((void **)ppfic)) return E_POINTER;
-        *ppfic = new (std::nothrow) ShellVerbsImpl();
+        *ppfic = new (std::nothrow) ShellVerbsImpl(path_, is_dir_);
         return *ppfic ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI InvokeVerb(VARIANT) override { return S_OK; }
-    HRESULT WINAPI InvokeVerbEx(VARIANT, VARIANT) override { return S_OK; }
+    HRESULT WINAPI InvokeVerb(VARIANT verb) override { return InvokeVerbEx(verb, VARIANT{}); }
+    HRESULT WINAPI InvokeVerbEx(VARIANT verb, VARIANT args) override
+    {
+        std::u16string sverb, sargs;   /* no verb: the default one */
+        const VARIANT *v = unwrap_var(&verb), *a = unwrap_var(&args);
+        if (v && v->vt == VT_BSTR && v->bstrVal && !tt_read_guest_wstr(v->bstrVal, sverb)) return E_INVALIDARG;
+        if (a && a->vt == VT_BSTR && a->bstrVal && !tt_read_guest_wstr(a->bstrVal, sargs)) return E_INVALIDARG;
+        return shell_item_verb(path_, sverb, sargs);
+    }
     HRESULT WINAPI ExtendedProperty(BSTR, VARIANT *ret) override
     {
         if (!tt_probe_write_obj(ret)) return E_POINTER;
@@ -13112,7 +13310,8 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    TT_DISPATCH_BOILERPLATE
+    TT_DISPATCH_NO_TYPEINFO
+    TT_DISPATCH_BY_NAME(FolderItems3_p2, kFolderItems3T)
     HRESULT WINAPI get_Count(LONG *plCount) override
     {
         if (!tt_probe_write_obj(plCount)) return E_POINTER;
@@ -13178,7 +13377,7 @@ public:
         *ppunk = new (std::nothrow) EnumImpl(this);
         return *ppunk ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI InvokeVerbEx(VARIANT, VARIANT) override { return S_OK; }
+    HRESULT WINAPI InvokeVerbEx(VARIANT, VARIANT) override { return E_NOTIMPL; }   /* not on every item while Filter does nothing */
     HRESULT WINAPI Filter(LONG, BSTR) override { return S_OK; }
     HRESULT WINAPI get_Verbs(FolderItemVerbs_p2 **ppfic) override
     {
@@ -13213,7 +13412,8 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    TT_DISPATCH_BOILERPLATE
+    TT_DISPATCH_NO_TYPEINFO
+    TT_DISPATCH_BY_NAME(Folder3_p2, kFolder3T)
     HRESULT WINAPI get_Title(BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
@@ -13426,6 +13626,37 @@ struct IShellDispatch2_ : IShellDispatch_ {
     virtual HRESULT WINAPI ShowBrowserBar(BSTR clsid, VARIANT show, VARIANT *ret) = 0;
 };
 
+static constexpr tt::DispMember kIShellDispatch[] = {
+    TT_DISP_GET(IShellDispatch_, Application, 0x60020000), TT_DISP_GET(IShellDispatch_, Parent, 0x60020001),
+    TT_DISP_METHOD(IShellDispatch_, NameSpace, " vDir", 0x60020002),
+    TT_DISP_METHOD(IShellDispatch_, BrowseForFolder, " Hwnd Title Options RootFolder?", 0x60020003),
+    TT_DISP_METHOD(IShellDispatch_, Windows, "", 0x60020004), TT_DISP_METHOD(IShellDispatch_, Open, " vDir", 0x60020005),
+    TT_DISP_METHOD(IShellDispatch_, Explore, " vDir", 0x60020006), TT_DISP_METHOD(IShellDispatch_, MinimizeAll, "", 0x60020007),
+    TT_DISP_METHOD(IShellDispatch_, UndoMinimizeALL, "", 0x60020008), TT_DISP_METHOD(IShellDispatch_, FileRun, "", 0x60020009),
+    TT_DISP_METHOD(IShellDispatch_, CascadeWindows, "", 0x6002000a),
+    TT_DISP_METHOD(IShellDispatch_, TileVertically, "", 0x6002000b),
+    TT_DISP_METHOD(IShellDispatch_, TileHorizontally, "", 0x6002000c),
+    TT_DISP_METHOD(IShellDispatch_, ShutdownWindows, "", 0x6002000d), TT_DISP_METHOD(IShellDispatch_, Suspend, "", 0x6002000e),
+    TT_DISP_METHOD(IShellDispatch_, EjectPC, "", 0x6002000f), TT_DISP_METHOD(IShellDispatch_, SetTime, "", 0x60020010),
+    TT_DISP_METHOD(IShellDispatch_, TrayProperties, "", 0x60020011), TT_DISP_METHOD(IShellDispatch_, Help, "", 0x60020012),
+    TT_DISP_METHOD(IShellDispatch_, FindFiles, "", 0x60020013), TT_DISP_METHOD(IShellDispatch_, FindComputer, "", 0x60020014),
+    TT_DISP_METHOD(IShellDispatch_, RefreshMenu, "", 0x60020015),
+    TT_DISP_METHOD(IShellDispatch_, ControlPanelItem, " bstrDir", 0x60020016),
+};
+static constexpr tt::DispTable kIShellDispatchT = { kIShellDispatch, std::size(kIShellDispatch) };
+static constexpr tt::DispMember kIShellDispatch2[] = {
+    TT_DISP_METHOD(IShellDispatch2_, IsRestricted, " group restriction", 0x60030000),
+    TT_DISP_METHOD(IShellDispatch2_, ShellExecute, " File vArgs? vDir? vOperation? vShow?", 0x60030001),
+    TT_DISP_METHOD(IShellDispatch2_, FindPrinter, " name= location= model=", 0x60030002),
+    TT_DISP_METHOD(IShellDispatch2_, GetSystemInformation, " name", 0x60030003),
+    TT_DISP_METHOD(IShellDispatch2_, ServiceStart, " service persistent", 0x60030004),
+    TT_DISP_METHOD(IShellDispatch2_, ServiceStop, " service persistent", 0x60030005),
+    TT_DISP_METHOD(IShellDispatch2_, IsServiceRunning, " service", 0x60030006),
+    TT_DISP_METHOD(IShellDispatch2_, CanStartStopService, " service", 0x60030007),
+    TT_DISP_METHOD(IShellDispatch2_, ShowBrowserBar, " clsid show", 0x60030008),
+};
+static constexpr tt::DispTable kIShellDispatch2T = { kIShellDispatch2, std::size(kIShellDispatch2), &kIShellDispatchT };
+
 class ShellDispatchImpl final : public IShellDispatch2_ {
     LONG refs_ = 1;
     ~ShellDispatchImpl() = default;
@@ -13465,17 +13696,7 @@ public:
         *pp = (ITypeInfo *)new (std::nothrow) MinimalTypeInfoImpl(IID_IShellDispatch2_);
         return *pp ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT cNames, LCID, DISPID *rg) override
-    {
-        if (cNames) {
-            size_t bytes = 0;
-            if (!rg || !tt::checked_mul((size_t)cNames, sizeof(DISPID), &bytes) || !tt_mem_writable(rg, bytes))
-                return E_POINTER;
-            for (UINT i = 0; i < cNames; i++) rg[i] = -1;
-        }
-        return (HRESULT)0x80020006 /* DISP_E_UNKNOWNNAME */;
-    }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return (HRESULT)0x80020003 /* DISP_E_MEMBERNOTFOUND */; }
+    TT_DISPATCH_BY_NAME(IShellDispatch2_, kIShellDispatch2T)
     HRESULT WINAPI get_Application(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
     HRESULT WINAPI get_Parent(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
     HRESULT WINAPI NameSpace(VARIANT vDir, IDispatch **p) override
@@ -13543,18 +13764,39 @@ public:
     }
     HRESULT WINAPI BrowseForFolder(LONG, BSTR, LONG, VARIANT, IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
     HRESULT WINAPI Windows(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
-    HRESULT WINAPI Open(VARIANT) override { return S_OK; }
-    HRESULT WINAPI Explore(VARIANT) override { return S_OK; }
+    /* a path, or the number of a special folder */
+    HRESULT WINAPI Open(VARIANT where) override
+    {
+        const VARIANT *v = unwrap_var(&where);
+        std::u16string path;
+        if (v && v->vt == VT_BSTR) {
+            if (!v->bstrVal || !tt_read_guest_wstr(v->bstrVal, path)) return E_INVALIDARG;
+            return path.empty() ? E_INVALIDARG : shell_run(path, {}, {});
+        }
+        IDispatch *folder = nullptr;
+        HRESULT hr = NameSpace(where, &folder);
+        if (hr != S_OK || !folder) return hr < 0 ? hr : E_INVALIDARG;
+        FolderItem_p2 *self = nullptr;
+        BSTR p = nullptr;
+        hr = static_cast<Folder3_p2 *>(folder)->get_Self(&self);
+        if (hr >= 0 && self) hr = self->get_Path(&p);
+        if (hr >= 0 && p) hr = shell_run((const char16_t *)p, {}, {});
+        tt_SysFreeString(p);
+        if (self) self->Release();
+        folder->Release();
+        return hr;
+    }
+    HRESULT WINAPI Explore(VARIANT where) override { return Open(where); }
     HRESULT WINAPI MinimizeAll() override { return S_OK; }
     HRESULT WINAPI UndoMinimizeALL() override { return S_OK; }
     HRESULT WINAPI FileRun() override { return S_OK; }
     HRESULT WINAPI CascadeWindows() override { return S_OK; }
     HRESULT WINAPI TileVertically() override { return S_OK; }
     HRESULT WINAPI TileHorizontally() override { return S_OK; }
-    HRESULT WINAPI ShutdownWindows() override { return S_OK; }
-    HRESULT WINAPI Suspend() override { return S_OK; }
-    HRESULT WINAPI EjectPC() override { return S_OK; }
-    HRESULT WINAPI SetTime() override { return S_OK; }
+    HRESULT WINAPI ShutdownWindows() override { return E_NOTIMPL; }
+    HRESULT WINAPI Suspend() override { return E_NOTIMPL; }
+    HRESULT WINAPI EjectPC() override { return E_NOTIMPL; }
+    HRESULT WINAPI SetTime() override { return E_NOTIMPL; }
     HRESULT WINAPI TrayProperties() override { return S_OK; }
     HRESULT WINAPI Help() override { return S_OK; }
     HRESULT WINAPI FindFiles() override { return S_OK; }

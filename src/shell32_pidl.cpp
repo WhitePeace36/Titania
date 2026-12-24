@@ -3193,27 +3193,27 @@ static WINAPI HRESULT tt_SHGetAttributesFromDataObject(IDataObject_s32 *pdo, DWO
     return S_OK;
 }
 
-static WINAPI HRESULT tt_SHSetFolderPathW(int csidl, HANDLE hToken, DWORD dwFlags, const WCHAR *pszPath)
+extern "C" HRESULT tt_kf_set_path(const GUID *id, int csidl, HANDLE tok, const WCHAR *path);
+static WINAPI HRESULT tt_SHSetFolderPathW(int csidl, HANDLE hToken, DWORD, const WCHAR *pszPath)
 {
-    (void)csidl; (void)hToken; (void)dwFlags;
     if (!pszPath || !tt_shell::can_read(pszPath, sizeof(WCHAR))) return E_INVALIDARG;
-    return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
+    return tt_kf_set_path(nullptr, csidl & 0xFF, hToken, pszPath);
 }
 static WINAPI HRESULT tt_SHSetFolderPathA(int csidl, HANDLE hToken, DWORD dwFlags, const char *pszPath)
 {
-    (void)csidl; (void)hToken; (void)dwFlags;
-    if (!pszPath || !tt_shell::can_read(pszPath, 1)) return E_INVALIDARG;
-    return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
+    size_t n = 0;
+    if (!pszPath || !tt_safe_strnlen(pszPath, 1, 32768, &n) || n >= 32768) return E_INVALIDARG;
+    WCHAR *w = tt_acp2w(pszPath, -1);
+    if (!w) return E_OUTOFMEMORY;
+    HRESULT hr = tt_SHSetFolderPathW(csidl, hToken, dwFlags, w);
+    free(w);
+    return hr;
 }
-extern "C" bool tt_custom_kf_set_path(const GUID *id, DWORD flags, const WCHAR *path, HRESULT *out_hr);
-static WINAPI HRESULT tt_SHSetKnownFolderPath(const GUID *rfid, DWORD dwFlags, HANDLE hToken, const WCHAR *pszPath)
+static WINAPI HRESULT tt_SHSetKnownFolderPath(const GUID *rfid, DWORD, HANDLE hToken, const WCHAR *pszPath)
 {
-    (void)hToken;
     if (!rfid || !tt_shell::can_read(rfid, sizeof(GUID)) || !pszPath || !tt_shell::can_read(pszPath, sizeof(WCHAR)))
         return E_INVALIDARG;
-    HRESULT hr = (HRESULT)0x80070005u;
-    if (tt_custom_kf_set_path(rfid, dwFlags, pszPath, &hr)) return hr;
-    return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
+    return tt_kf_set_path(rfid, 0, hToken, pszPath);
 }
 
 static WINAPI HRESULT tt_SHAddDefaultPropertiesByExt(const WCHAR *pszExt, IPropertyStore_s32 *pPropStore)

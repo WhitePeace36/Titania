@@ -35,6 +35,7 @@
 #include "util/guid.h"
 #include "util/live_com.h"
 #include "util/str_conv.h"
+#include "util/disp_table.h"
 #include "util/com_alloc.h"
 #include "display.h"
 #include "user.h"
@@ -3224,6 +3225,23 @@ struct _Stream_ : IDispatch {
     virtual HRESULT WINAPI WriteText(BSTR data, LONG options) = 0;
     virtual HRESULT WINAPI Cancel() = 0;
 };
+
+} // namespace tt_p4_com
+template <> inline constexpr const GUID *tt::disp_iid<tt_p4_com::_Stream_> = &tt_p4_com::IID__Stream_;
+namespace tt_p4_com {
+static constexpr tt::DispMember kStream[] = {
+    TT_DISP_GET(_Stream_, Size, 1), TT_DISP_GET(_Stream_, EOS, 2), TT_DISP_PROP(_Stream_, Position, 3),
+    TT_DISP_PROP(_Stream_, Type, 4), TT_DISP_PROP(_Stream_, LineSeparator, 5), TT_DISP_GET(_Stream_, State, 6),
+    TT_DISP_PROP(_Stream_, Mode, 7), TT_DISP_PROP(_Stream_, Charset, 8), TT_DISP_METHOD(_Stream_, Read, " NumBytes=-1", 9),
+    TT_DISP_METHOD(_Stream_, Open, " Source? Mode=0 Options=-1 UserName= Password=", 10),
+    TT_DISP_METHOD(_Stream_, Close, "", 11), TT_DISP_METHOD(_Stream_, SkipLine, "", 12),
+    TT_DISP_METHOD(_Stream_, Write, " Buffer", 13), TT_DISP_METHOD(_Stream_, SetEOS, "", 14),
+    TT_DISP_METHOD(_Stream_, CopyTo, " DestStream CharNumber=-1", 15), TT_DISP_METHOD(_Stream_, Flush, "", 16),
+    TT_DISP_METHOD(_Stream_, SaveToFile, " FileName Options=1", 17), TT_DISP_METHOD(_Stream_, LoadFromFile, " FileName", 18),
+    TT_DISP_METHOD(_Stream_, ReadText, " NumChars=-1", 19), TT_DISP_METHOD(_Stream_, WriteText, " Data Options=0", 20),
+    TT_DISP_METHOD(_Stream_, Cancel, "", 21),
+};
+static constexpr tt::DispTable kStreamTable = { kStream, std::size(kStream) };
 
 /* ---- Shared COM Error / ConnectionPoint / OLE DB Rowset / ADO Collection helpers ---- */
 
@@ -7771,29 +7789,7 @@ public:
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override
-    {
-        static const DispEntry kTbl[] = {
-            { "Size", 1 }, { "EOS", 2 }, { "Position", 3 }, { "Type", 4 }, { "State", 6 }, { "Charset", 8 },
-            { "Close", 11 }, { "SetEOS", 14 },
-        };
-        return dispatch_get_ids(kTbl, 8, g, nm, n, ids);
-    }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
-    {
-        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        if (id == 11 && (flags & DISPATCH_METHOD_)) return Close();
-        if (id == 14 && (flags & DISPATCH_METHOD_)) return SetEOS();
-        if (flags & DISPATCH_PROPERTYGET_) {
-            if (id == 1) { ADO_LONGPTR_ sz = 0; HRESULT hr = get_Size(&sz); if (hr < 0) return hr; if (res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = (LONG)sz; } return S_OK; }
-            if (id == 2) { VARIANT_BOOL e = VARIANT_FALSE; HRESULT hr = get_EOS(&e); if (hr < 0) return hr; if (res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = e; } return S_OK; }
-            if (id == 3) { ADO_LONGPTR_ p = 0; HRESULT hr = get_Position(&p); if (hr < 0) return hr; if (res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = (LONG)p; } return S_OK; }
-            if (id == 4) { LONG t = 0; get_Type(&t); if (res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = t; } return S_OK; }
-            if (id == 6) { LONG s = 0; get_State(&s); if (res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = s; } return S_OK; }
-            if (id == 8) { BSTR b = nullptr; HRESULT hr = get_Charset(&b); if (hr < 0) return hr; if (res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); return S_OK; }
-        }
-        return DISP_E_MEMBERNOTFOUND;
-    }
+    TT_DISPATCH_BY_NAME(_Stream_, kStreamTable)
 
     HRESULT WINAPI get_Size(ADO_LONGPTR_ *size) override
     {
@@ -9125,7 +9121,7 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
     static HRESULT read_src_wstr(DBTYPE_ wSrcType, DBLENGTH_ cbSrcLength, void *pSrc, DWORD dwFlags, std::u16string *out)
     {
         out->clear();
-        bool nts = (dwFlags & 1u /* DBDATACONVERT_LENGTHFROMNTS */) != 0;
+        bool nts = (dwFlags & 2u /* DBDATACONVERT_LENGTHFROMNTS */) != 0;
         if (wSrcType == 8 /* BSTR */) {
             if (!pSrc || !tt_mem_readable(pSrc, sizeof(BSTR))) return E_INVALIDARG;
             BSTR sb = nullptr; memcpy(&sb, pSrc, sizeof(BSTR));
@@ -9544,7 +9540,7 @@ public:
         if (wSrcType == 129 /* DBTYPE_STR */) {
             if (!pSrc) return E_INVALIDARG;
             size_t len = cbSrcLength;
-            if ((dwFlags & 1u) /* DBDATACONVERT_LENGTHFROMNTS */ || len == 0) {
+            if ((dwFlags & 2u) /* DBDATACONVERT_LENGTHFROMNTS */ || len == 0) {
                 if (!tt_safe_strnlen((const char *)pSrc, 1, 65536, &len)) return E_INVALIDARG;
             } else {
                 if (len > (size_t)INT_MAX || !tt_mem_readable(pSrc, len)) return E_INVALIDARG;
@@ -9852,7 +9848,7 @@ public:
             if (wSrcType == 129 /* STR -> STR preserves embedded NULs */) {
                 if (!pSrc) return E_INVALIDARG;
                 size_t len = 0;
-                if ((dwFlags & 1u) || cbSrcLength == 0) {
+                if ((dwFlags & 2u) /* DBDATACONVERT_LENGTHFROMNTS */ || cbSrcLength == 0) {
                     if (!tt_safe_strnlen((const char *)pSrc, 1, 65536, &len)) return E_INVALIDARG;
                 } else {
                     len = cbSrcLength;
@@ -16326,7 +16322,7 @@ public:
     DWORD WINAPI GetActions() override
     {
         if (cancel_ && __atomic_load_n(cancel_.get(), __ATOMIC_ACQUIRE))
-            return 2u; /* SPVES_ABORT */
+            return 1u; /* SPVES_ABORT */
         pthread_mutex_lock(&mu_);
         DWORD a = actions_;
         pthread_mutex_unlock(&mu_);

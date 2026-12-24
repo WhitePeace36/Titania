@@ -21,6 +21,8 @@
 #include "util/file_save.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
+#include "util/disp_result.h"
+#include "util/disp_table.h"
 #include "util/oleaut_decl.h"
 #include "util/rwlock.h"
 #include "util/unwind_lock.h"
@@ -257,6 +259,14 @@ struct IXTLRuntime : IXMLDOMNode {
     M formatDate(VARIANT, BSTR, VARIANT, BSTR *) = 0;
     M formatTime(VARIANT, BSTR, VARIANT, BSTR *) = 0;
 };
+struct IXMLDOMSchemaCollection : IDispatch {
+    M add(BSTR, VARIANT) = 0; M get(BSTR, IXMLDOMNode **) = 0; M remove(BSTR) = 0; M get_length(LONG *) = 0;
+    M get_namespaceURI(LONG, BSTR *) = 0; M addCollection(IXMLDOMSchemaCollection *) = 0; M get__newEnum(IUnknown **) = 0;
+};
+struct IXMLDOMSchemaCollection2 : IXMLDOMSchemaCollection {
+    M validate() = 0; M put_validateOnLoad(VARIANT_BOOL) = 0; M get_validateOnLoad(VARIANT_BOOL *) = 0;
+    M getSchema(BSTR, void **) = 0; M getDeclaration(IXMLDOMNode *, void **) = 0;
+};
 struct IXMLDOMImplementation : IDispatch { M hasFeature(BSTR, BSTR, VARIANT_BOOL *) = 0; };
 struct ISequentialStream_ : IUnknown { M Read(void *, ULONG, ULONG *) = 0; M Write(const void *, ULONG, ULONG *) = 0; };
 struct IDispatchEx_ : IDispatch {
@@ -315,6 +325,193 @@ struct IEnumConnectionPoints_ : IUnknown {
     M Reset() = 0;
     M Clone(IEnumConnectionPoints_ **) = 0;
 };
+
+} // namespace msx
+template <> inline constexpr const GUID *tt::disp_iid<msx::IXMLDOMNode> = &msx::IID_Node;
+template <> inline constexpr const GUID *tt::disp_iid<msx::IXMLDOMElement> = &msx::IID_Element;
+template <> inline constexpr const GUID *tt::disp_iid<msx::IXMLDOMAttribute> = &msx::IID_Attribute;
+template <> inline constexpr const GUID *tt::disp_iid<msx::IXMLDOMSchemaCollection> = &msx::IID_SchemaCollection;
+namespace msx {
+
+/* names, numbers and argument names of the interfaces (msxml2.h, msxml2did.h) */
+static constexpr tt::DispMember kIXMLDOMNode[] = {
+    TT_DISP_GET(IXMLDOMNode, nodeName, 2), TT_DISP_PROP(IXMLDOMNode, nodeValue, 3), TT_DISP_GET(IXMLDOMNode, nodeType, 4),
+    TT_DISP_GET(IXMLDOMNode, parentNode, 6), TT_DISP_GET(IXMLDOMNode, childNodes, 7), TT_DISP_GET(IXMLDOMNode, firstChild, 8),
+    TT_DISP_GET(IXMLDOMNode, lastChild, 9), TT_DISP_GET(IXMLDOMNode, previousSibling, 10),
+    TT_DISP_GET(IXMLDOMNode, nextSibling, 11), TT_DISP_GET(IXMLDOMNode, attributes, 12),
+    TT_DISP_METHOD(IXMLDOMNode, insertBefore, " newChild refChild", 13),
+    TT_DISP_METHOD(IXMLDOMNode, replaceChild, " newChild oldChild", 14),
+    TT_DISP_METHOD(IXMLDOMNode, removeChild, " childNode", 15), TT_DISP_METHOD(IXMLDOMNode, appendChild, " newChild", 16),
+    TT_DISP_METHOD(IXMLDOMNode, hasChildNodes, "", 17), TT_DISP_GET(IXMLDOMNode, ownerDocument, 18),
+    TT_DISP_METHOD(IXMLDOMNode, cloneNode, " deep", 19), TT_DISP_GET(IXMLDOMNode, nodeTypeString, 21),
+    TT_DISP_PROP(IXMLDOMNode, text, 24), TT_DISP_GET(IXMLDOMNode, specified, 22), TT_DISP_GET(IXMLDOMNode, definition, 23),
+    TT_DISP_PROP(IXMLDOMNode, nodeTypedValue, 25), TT_DISP_PROP(IXMLDOMNode, dataType, 26), TT_DISP_GET(IXMLDOMNode, xml, 27),
+    TT_DISP_METHOD(IXMLDOMNode, transformNode, " stylesheet", 28), TT_DISP_METHOD(IXMLDOMNode, selectNodes, " queryString", 29),
+    TT_DISP_METHOD(IXMLDOMNode, selectSingleNode, " queryString", 30), TT_DISP_GET(IXMLDOMNode, parsed, 31),
+    TT_DISP_GET(IXMLDOMNode, namespaceURI, 32), TT_DISP_GET(IXMLDOMNode, prefix, 33), TT_DISP_GET(IXMLDOMNode, baseName, 34),
+    TT_DISP_METHOD(IXMLDOMNode, transformNodeToObject, " stylesheet outputObject", 35),
+};
+static constexpr tt::DispMember kIXMLDOMDocument[] = {
+    TT_DISP_GET(IXMLDOMDocument, doctype, 38), TT_DISP_GET(IXMLDOMDocument, implementation, 39),
+    TT_DISP_GET(IXMLDOMDocument, documentElement, 40),
+    tt::disp_putref<&IXMLDOMDocument::putref_documentElement>("documentElement", 40),
+    TT_DISP_METHOD(IXMLDOMDocument, createElement, " tagName", 41),
+    TT_DISP_METHOD(IXMLDOMDocument, createDocumentFragment, "", 42),
+    TT_DISP_METHOD(IXMLDOMDocument, createTextNode, " data", 43), TT_DISP_METHOD(IXMLDOMDocument, createComment, " data", 44),
+    TT_DISP_METHOD(IXMLDOMDocument, createCDATASection, " data", 45),
+    TT_DISP_METHOD(IXMLDOMDocument, createProcessingInstruction, " target data", 46),
+    TT_DISP_METHOD(IXMLDOMDocument, createAttribute, " name", 47),
+    TT_DISP_METHOD(IXMLDOMDocument, createEntityReference, " name", 49),
+    TT_DISP_METHOD(IXMLDOMDocument, getElementsByTagName, " tagName", 50),
+    TT_DISP_METHOD(IXMLDOMDocument, createNode, " Type name namespaceURI", 54),
+    TT_DISP_METHOD(IXMLDOMDocument, nodeFromID, " idString", 56), TT_DISP_METHOD(IXMLDOMDocument, load, " xmlSource", 58),
+    TT_DISP_GET(IXMLDOMDocument, readyState, -525), TT_DISP_GET(IXMLDOMDocument, parseError, 59),
+    TT_DISP_GET(IXMLDOMDocument, url, 60), TT_DISP_PROP(IXMLDOMDocument, async, 61),
+    TT_DISP_METHOD(IXMLDOMDocument, abort, "", 62), TT_DISP_METHOD(IXMLDOMDocument, loadXML, " bstrXML", 63),
+    TT_DISP_METHOD(IXMLDOMDocument, save, " destination", 64), TT_DISP_PROP(IXMLDOMDocument, validateOnParse, 65),
+    TT_DISP_PROP(IXMLDOMDocument, resolveExternals, 66), TT_DISP_PROP(IXMLDOMDocument, preserveWhiteSpace, 67),
+    tt::disp_put<&IXMLDOMDocument::put_onreadystatechange>("onreadystatechange", 68),
+    tt::disp_put<&IXMLDOMDocument::put_ondataavailable>("ondataavailable", 69),
+    tt::disp_put<&IXMLDOMDocument::put_ontransformnode>("ontransformnode", 70),
+};
+static constexpr tt::DispMember kIXMLDOMDocument2[] = {
+    TT_DISP_GET(IXMLDOMDocument2, namespaces, 200), TT_DISP_GET(IXMLDOMDocument2, schemas, 201),
+    tt::disp_putref<&IXMLDOMDocument2::putref_schemas>("schemas", 201), TT_DISP_METHOD(IXMLDOMDocument2, validate, "", 202),
+    TT_DISP_METHOD(IXMLDOMDocument2, setProperty, " name value", 203),
+    TT_DISP_METHOD(IXMLDOMDocument2, getProperty, " name", 204),
+};
+static constexpr tt::DispMember kIXMLDOMDocument3[] = {
+    TT_DISP_METHOD(IXMLDOMDocument3, validateNode, " node", 207),
+    TT_DISP_METHOD(IXMLDOMDocument3, importNode, " node deep", 208),
+};
+static constexpr tt::DispMember kIXMLDOMElement[] = {
+    TT_DISP_GET(IXMLDOMElement, tagName, 97), TT_DISP_METHOD(IXMLDOMElement, getAttribute, " name", 99),
+    TT_DISP_METHOD(IXMLDOMElement, setAttribute, " name value", 100),
+    TT_DISP_METHOD(IXMLDOMElement, removeAttribute, " name", 101),
+    TT_DISP_METHOD(IXMLDOMElement, getAttributeNode, " name", 102),
+    TT_DISP_METHOD(IXMLDOMElement, setAttributeNode, " DOMAttribute", 103),
+    TT_DISP_METHOD(IXMLDOMElement, removeAttributeNode, " DOMAttribute", 104),
+    TT_DISP_METHOD(IXMLDOMElement, getElementsByTagName, " tagName", 105), TT_DISP_METHOD(IXMLDOMElement, normalize, "", 106),
+};
+static constexpr tt::DispMember kIXMLDOMAttribute[] = {
+    TT_DISP_GET(IXMLDOMAttribute, name, 118), TT_DISP_PROP(IXMLDOMAttribute, value, 120),
+};
+static constexpr tt::DispMember kIXMLDOMCharacterData[] = {
+    TT_DISP_PROP(IXMLDOMCharacterData, data, 109), TT_DISP_GET(IXMLDOMCharacterData, length, 110),
+    TT_DISP_METHOD(IXMLDOMCharacterData, substringData, " offset count", 111),
+    TT_DISP_METHOD(IXMLDOMCharacterData, appendData, " data", 112),
+    TT_DISP_METHOD(IXMLDOMCharacterData, insertData, " offset data", 113),
+    TT_DISP_METHOD(IXMLDOMCharacterData, deleteData, " offset count", 114),
+    TT_DISP_METHOD(IXMLDOMCharacterData, replaceData, " offset count data", 115),
+};
+static constexpr tt::DispMember kIXMLDOMText[] = {
+    TT_DISP_METHOD(IXMLDOMText, splitText, " offset", 123),
+};
+static constexpr tt::DispMember kIXMLDOMProcessingInstruction[] = {
+    TT_DISP_GET(IXMLDOMProcessingInstruction, target, 127), TT_DISP_PROP(IXMLDOMProcessingInstruction, data, 128),
+};
+static constexpr tt::DispMember kIXMLDOMDocumentType[] = {
+    TT_DISP_GET(IXMLDOMDocumentType, name, 131), TT_DISP_GET(IXMLDOMDocumentType, entities, 132),
+    TT_DISP_GET(IXMLDOMDocumentType, notations, 133),
+};
+static constexpr tt::DispMember kIXMLDOMNotation[] = {
+    TT_DISP_GET(IXMLDOMNotation, publicId, 136), TT_DISP_GET(IXMLDOMNotation, systemId, 137),
+};
+static constexpr tt::DispMember kIXMLDOMEntity[] = {
+    TT_DISP_GET(IXMLDOMEntity, publicId, 140), TT_DISP_GET(IXMLDOMEntity, systemId, 141),
+    TT_DISP_GET(IXMLDOMEntity, notationName, 142),
+};
+static constexpr tt::DispMember kIXTLRuntime[] = {
+    TT_DISP_METHOD(IXTLRuntime, uniqueID, " pNode", 186), TT_DISP_METHOD(IXTLRuntime, depth, " pNode", 187),
+    TT_DISP_METHOD(IXTLRuntime, childNumber, " pNode", 188),
+    TT_DISP_METHOD(IXTLRuntime, ancestorChildNumber, " bstr pNode", 189),
+    TT_DISP_METHOD(IXTLRuntime, absoluteChildNumber, " pNode", 190),
+    TT_DISP_METHOD(IXTLRuntime, formatIndex, " lIndex bstr", 191),
+    TT_DISP_METHOD(IXTLRuntime, formatNumber, " dblNumber bstr", 192),
+    TT_DISP_METHOD(IXTLRuntime, formatDate, " var1 bstr var2?", 193),
+    TT_DISP_METHOD(IXTLRuntime, formatTime, " var1 bstr var2?", 194),
+};
+static constexpr tt::DispMember kIXMLDOMNodeList[] = {
+    tt::disp_get<&IXMLDOMNodeList::get_item>("item index", 0), TT_DISP_GET(IXMLDOMNodeList, length, 74),
+    TT_DISP_METHOD(IXMLDOMNodeList, nextNode, "", 76), TT_DISP_METHOD(IXMLDOMNodeList, reset, "", 77),
+    TT_DISP_GET(IXMLDOMNodeList, _newEnum, -4),
+};
+static constexpr tt::DispMember kIXMLDOMSelection[] = {
+    TT_DISP_PROP(IXMLDOMSelection, expr, 11), TT_DISP_GET(IXMLDOMSelection, context, 12),
+    tt::disp_putref<&IXMLDOMSelection::putref_context>("context", 12), TT_DISP_METHOD(IXMLDOMSelection, peekNode, "", 13),
+    TT_DISP_METHOD(IXMLDOMSelection, matches, " pNode", 14), TT_DISP_METHOD(IXMLDOMSelection, removeNext, "", 15),
+    TT_DISP_METHOD(IXMLDOMSelection, removeAll, "", 16), TT_DISP_METHOD(IXMLDOMSelection, clone, "", 17),
+    TT_DISP_METHOD(IXMLDOMSelection, getProperty, " name", 18), TT_DISP_METHOD(IXMLDOMSelection, setProperty, " name value", 19),
+};
+static constexpr tt::DispMember kIXMLDOMNamedNodeMap[] = {
+    TT_DISP_METHOD(IXMLDOMNamedNodeMap, getNamedItem, " name", 83),
+    TT_DISP_METHOD(IXMLDOMNamedNodeMap, setNamedItem, " newItem", 84),
+    TT_DISP_METHOD(IXMLDOMNamedNodeMap, removeNamedItem, " name", 85),
+    tt::disp_get<&IXMLDOMNamedNodeMap::get_item>("item index", 0), TT_DISP_GET(IXMLDOMNamedNodeMap, length, 74),
+    TT_DISP_METHOD(IXMLDOMNamedNodeMap, getQualifiedItem, " baseName namespaceURI", 87),
+    TT_DISP_METHOD(IXMLDOMNamedNodeMap, removeQualifiedItem, " baseName namespaceURI", 88),
+    TT_DISP_METHOD(IXMLDOMNamedNodeMap, nextNode, "", 89), TT_DISP_METHOD(IXMLDOMNamedNodeMap, reset, "", 90),
+    TT_DISP_GET(IXMLDOMNamedNodeMap, _newEnum, -4),
+};
+static constexpr tt::DispMember kIXMLDOMParseError[] = {
+    TT_DISP_GET(IXMLDOMParseError, errorCode, 0), TT_DISP_GET(IXMLDOMParseError, url, 178),
+    TT_DISP_GET(IXMLDOMParseError, reason, 179), TT_DISP_GET(IXMLDOMParseError, srcText, 180),
+    TT_DISP_GET(IXMLDOMParseError, line, 181), TT_DISP_GET(IXMLDOMParseError, linepos, 182),
+    TT_DISP_GET(IXMLDOMParseError, filepos, 183),
+};
+static constexpr tt::DispMember kIXMLDOMParseError2[] = {
+    TT_DISP_GET(IXMLDOMParseError2, errorXPath, 189), TT_DISP_GET(IXMLDOMParseError2, allErrors, 186),
+    TT_DISP_METHOD(IXMLDOMParseError2, errorParameters, " index", 187),
+    TT_DISP_GET(IXMLDOMParseError2, errorParametersCount, 188),
+};
+static constexpr tt::DispMember kIXMLDOMParseErrorCollection_[] = {
+    tt::disp_get<&IXMLDOMParseErrorCollection_::get_item>("item index", 0), TT_DISP_GET(IXMLDOMParseErrorCollection_, length, 192),
+    TT_DISP_GET(IXMLDOMParseErrorCollection_, next, 193), TT_DISP_METHOD(IXMLDOMParseErrorCollection_, reset, "", 194),
+    TT_DISP_GET(IXMLDOMParseErrorCollection_, _newEnum, -4),
+};
+static constexpr tt::DispMember kIXMLDOMImplementation[] = {
+    TT_DISP_METHOD(IXMLDOMImplementation, hasFeature, " feature version", 145),
+};
+static constexpr tt::DispMember kIXMLDOMSchemaCollection[] = {
+    TT_DISP_METHOD(IXMLDOMSchemaCollection, add, " namespaceURI var", 3),
+    TT_DISP_METHOD(IXMLDOMSchemaCollection, get, " namespaceURI", 4),
+    TT_DISP_METHOD(IXMLDOMSchemaCollection, remove, " namespaceURI", 5), TT_DISP_GET(IXMLDOMSchemaCollection, length, 6),
+    tt::disp_get<&IXMLDOMSchemaCollection::get_namespaceURI>("namespaceURI index", 0),
+    TT_DISP_METHOD(IXMLDOMSchemaCollection, addCollection, " otherCollection", 8),
+    TT_DISP_GET(IXMLDOMSchemaCollection, _newEnum, -4),
+};
+static constexpr tt::DispMember kIXMLDOMSchemaCollection2[] = {   /* without getSchema and getDeclaration: E_NOTIMPL, untyped */
+    TT_DISP_METHOD(IXMLDOMSchemaCollection2, validate, "", 1419), TT_DISP_PROP(IXMLDOMSchemaCollection2, validateOnLoad, 1420),
+};
+/* the table of an interface; a failed method's HRESULT is Invoke's result (recorded: createElement 80004005, save 80070003) */
+template <class I> inline constexpr tt::DispTable kDom = {};
+#define DOM_TABLE(I, base) template <> inline constexpr tt::DispTable kDom<I> = { k##I, std::size(k##I), base, true }
+DOM_TABLE(IXMLDOMNode, nullptr);
+DOM_TABLE(IXMLDOMDocument, &kDom<IXMLDOMNode>);
+DOM_TABLE(IXMLDOMDocument2, &kDom<IXMLDOMDocument>);
+DOM_TABLE(IXMLDOMDocument3, &kDom<IXMLDOMDocument2>);
+DOM_TABLE(IXMLDOMElement, &kDom<IXMLDOMNode>);
+DOM_TABLE(IXMLDOMAttribute, &kDom<IXMLDOMNode>);
+DOM_TABLE(IXMLDOMCharacterData, &kDom<IXMLDOMNode>);
+DOM_TABLE(IXMLDOMText, &kDom<IXMLDOMCharacterData>);
+DOM_TABLE(IXMLDOMProcessingInstruction, &kDom<IXMLDOMNode>);
+DOM_TABLE(IXMLDOMDocumentType, &kDom<IXMLDOMNode>);
+DOM_TABLE(IXMLDOMNotation, &kDom<IXMLDOMNode>);
+DOM_TABLE(IXMLDOMEntity, &kDom<IXMLDOMNode>);
+DOM_TABLE(IXTLRuntime, &kDom<IXMLDOMNode>);
+DOM_TABLE(IXMLDOMNodeList, nullptr);
+DOM_TABLE(IXMLDOMSelection, &kDom<IXMLDOMNodeList>);
+DOM_TABLE(IXMLDOMNamedNodeMap, nullptr);
+DOM_TABLE(IXMLDOMParseError, nullptr);
+DOM_TABLE(IXMLDOMParseError2, &kDom<IXMLDOMParseError>);
+DOM_TABLE(IXMLDOMParseErrorCollection_, nullptr);
+DOM_TABLE(IXMLDOMImplementation, nullptr);
+DOM_TABLE(IXMLDOMSchemaCollection, nullptr);
+DOM_TABLE(IXMLDOMSchemaCollection2, &kDom<IXMLDOMSchemaCollection>);
+template <> inline constexpr tt::DispTable kDom<IXMLDOMComment> = kDom<IXMLDOMCharacterData>;
+template <> inline constexpr tt::DispTable kDom<IXMLDOMCDATASection> = kDom<IXMLDOMText>;
+template <> inline constexpr tt::DispTable kDom<IXMLDOMDocumentFragment> = kDom<IXMLDOMNode>;
+template <> inline constexpr tt::DispTable kDom<IXMLDOMEntityReference> = kDom<IXMLDOMNode>;
 
 struct MsxTypeInfo final : ITypeInfo {
     LONG refs = 1;
@@ -497,7 +694,9 @@ template <class Owner, bool ZeroResOnErr = true> struct MsxDispExTearOff final :
     HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *id) override { return owner->GetIDsOfNames(r, n, c, l, id); }
     HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *ae) override
     {
-        if (ZeroResOnErr && res && tt_mem_writable(res, sizeof(VARIANT))) memset(res, 0, sizeof(VARIANT));
+        if (!ZeroResOnErr || !res || !tt_mem_writable(res, sizeof(VARIANT))) return owner->Invoke(id, r, l, f, p, res, e, ae);
+        tt::DispResult out(res);   /* it can be one of the arguments */
+        memset(res, 0, sizeof(VARIANT));
         return owner->Invoke(id, r, l, f, p, res, e, ae);
     }
     HRESULT WINAPI GetDispID(BSTR name, DWORD, DISPID *pid) override
@@ -548,9 +747,10 @@ template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return owner->GetTypeInfo(i, l, t); }
     HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *id) override { return owner->GetIDsOfNames(r, n, c, l, id); }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &g, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *ae) override
     {
-        if (res && tt_mem_writable(res, sizeof(VARIANT))) memset(res, 0, sizeof(VARIANT));
+        if (!tt_mem_writable(res, sizeof(VARIANT))) res = nullptr;
+        tt::DispResult result(res);
         if (id == 0 /* DISPID_VALUE */) {
             if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS)) || p->cArgs != 1) return (HRESULT)0x8002000Eu /* DISP_E_BADPARAMCOUNT */;
             if (!p->rgvarg || !tt_mem_readable(p->rgvarg, sizeof(VARIANT))) return E_INVALIDARG;
@@ -579,7 +779,7 @@ template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
             else if (n) n->Release();
             return S_OK;
         }
-        return DISP_E_MEMBERNOTFOUND;
+        return owner->Invoke(id, g, l, f, p, res, e, ae);
     }
     HRESULT WINAPI GetDispID(BSTR name, DWORD, DISPID *pid) override
     {
@@ -592,11 +792,7 @@ template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
             *pid = COLL_BASE + idx;
             return S_OK;
         }
-        std::string s;
-        if (!safe_utf8(name, &s)) return E_INVALIDARG;
-        if (!strcasecmp(s.c_str(), "item")) { *pid = 0; return S_OK; }
-        if (!strcasecmp(s.c_str(), "length")) { *pid = DISP_LENGTH; return S_OK; }
-        return DISP_E_UNKNOWNNAME;
+        return owner->GetIDsOfNames(GUID_NULL_, &name, 1, 0, pid);
     }
     HRESULT WINAPI InvokeEx(DISPID id, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, IUnknown *) override
     {
@@ -1203,8 +1399,7 @@ template <class I> struct NodeImpl : I {
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { return make_msx_typeinfo(i, IID_Node, "IXMLDOMNode", ti); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(I, kDom<I>)
 
     HRESULT WINAPI get_nodeName(BSTR *out) override
     {
@@ -3427,22 +3622,32 @@ struct NodeDispExObj final : IDispatchEx_ {
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_Node, "IXMLDOMNode", t); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *id) override
     {
-        if (res && tt_mem_writable(res, sizeof(VARIANT))) memset(res, 0, sizeof(VARIANT));
-        return DISP_E_MEMBERNOTFOUND;
+        IDispatch *d = nullptr;
+        HRESULT hr = unk->QueryInterface(IID_IDispatch_, (void **)&d);
+        if (hr >= 0) { hr = d->GetIDsOfNames(r, n, c, l, id); d->Release(); }
+        return hr;
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *ae) override
+    {
+        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        tt::DispResult out(res);
+        if (res) memset(res, 0, sizeof(VARIANT));
+        IDispatch *d = nullptr;
+        HRESULT hr = unk->QueryInterface(IID_IDispatch_, (void **)&d);
+        if (hr >= 0) { hr = d->Invoke(id, r, l, f, p, res, e, ae); d->Release(); }
+        return hr;
     }
     HRESULT WINAPI GetDispID(BSTR name, DWORD, DISPID *pid) override
     {
         if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
         *pid = -1;
-        return name ? DISP_E_UNKNOWNNAME : E_INVALIDARG;
+        return name ? GetIDsOfNames(GUID_NULL_, &name, 1, 0, pid) : E_INVALIDARG;
     }
-    HRESULT WINAPI InvokeEx(DISPID, LCID, WORD, DISPPARAMS *, VARIANT *res, EXCEPINFO *, IUnknown *) override
+    HRESULT WINAPI InvokeEx(DISPID id, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, IUnknown *) override
     {
-        if (res && tt_mem_writable(res, sizeof(VARIANT))) memset(res, 0, sizeof(VARIANT));
-        return DISP_E_MEMBERNOTFOUND;
+        return Invoke(id, GUID_NULL_, l, f, p, res, e, nullptr);
     }
     HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return E_NOTIMPL; }
     HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return E_NOTIMPL; }
@@ -3908,8 +4113,7 @@ struct NodeList final : IXMLDOMSelection {
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, is_selection ? IID_Selection : IID_NodeList, is_selection ? "IXMLDOMSelection" : "IXMLDOMNodeList", t); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(IXMLDOMSelection, is_selection ? kDom<IXMLDOMSelection> : kDom<IXMLDOMNodeList>)
     LONG count()
     {
         if (!live) return !raw_items.empty() ? (LONG)raw_items.size() : (LONG)item_unks.size();
@@ -4538,8 +4742,7 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_NamedNodeMap, "IXMLDOMNamedNodeMap", t); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(IXMLDOMNamedNodeMap, kDom<IXMLDOMNamedNodeMap>)
     HRESULT WINAPI getNamedItem(BSTR name, IXMLDOMNode **out) override
     {
         LOCK; if (!out) return E_INVALIDARG;
@@ -4809,8 +5012,7 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_NamedNodeMap, "IXMLDOMNamedNodeMap", t); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(IXMLDOMNamedNodeMap, kDom<IXMLDOMNamedNodeMap>)
     HRESULT WINAPI getNamedItem(BSTR name, IXMLDOMNode **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
@@ -5014,8 +5216,7 @@ struct ParseErrorCollection final : IXMLDOMParseErrorCollection_ {
     {
         return make_msx_typeinfo(i, IID_IXTLRuntime, "IXTLRuntime", t);
     }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(IXMLDOMParseErrorCollection_, kDom<IXMLDOMParseErrorCollection_>)
     HRESULT WINAPI get_item(LONG idx, IUnknown **error) override
     {
         if (!error || !tt_mem_writable(error, sizeof(void *))) return E_POINTER;
@@ -5089,8 +5290,7 @@ struct ParseError final : IXMLDOMParseError2 {
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_ParseError, "IXMLDOMParseError", t); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(IXMLDOMParseError2, kDom<IXMLDOMParseError2>)
     HRESULT WINAPI get_errorCode(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_INVALIDARG; *v = code; return code ? S_OK : S_FALSE; }
     HRESULT WINAPI get_url(BSTR *v) override { return str_out(v, bstr8n(url)); }
     HRESULT WINAPI get_reason(BSTR *v) override { if (!v || !tt_mem_writable(v, sizeof(BSTR))) return E_INVALIDARG; if (!code) { *v = NULL; return S_FALSE; } return str_out(v, bstr8n(reason)); }
@@ -5189,8 +5389,7 @@ struct StaticNamedNodeMap final : IXMLDOMNamedNodeMap {
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_NamedNodeMap, "IXMLDOMNamedNodeMap", t); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(IXMLDOMNamedNodeMap, kDom<IXMLDOMNamedNodeMap>)
     HRESULT WINAPI getNamedItem(BSTR name, IXMLDOMNode **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
@@ -5240,8 +5439,7 @@ struct DetachedDtdItemBase : I {
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_Node, "IXMLDOMNode", t); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(I, kDom<I>)
     HRESULT WINAPI get_nodeName(BSTR *o) override { return str_out(o, bstr8n(name_)); }
     HRESULT WINAPI get_nodeValue(VARIANT *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_INVALIDARG; tt_VariantInit(v); v->vt = VT_NULL; return S_FALSE; }
     HRESULT WINAPI put_nodeValue(VARIANT) override { return E_FAIL; }
@@ -5795,8 +5993,7 @@ struct Implementation final : IXMLDOMImplementation {
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_Implementation, "IXMLDOMImplementation", t); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(IXMLDOMImplementation, kDom<IXMLDOMImplementation>)
     HRESULT WINAPI hasFeature(BSTR f, BSTR v, VARIANT_BOOL *out) override
     {
         if (!f || !out || !tt_mem_writable(out, sizeof(VARIANT_BOOL))) return E_INVALIDARG;
@@ -8349,11 +8546,25 @@ struct IXSLProcessor : IDispatch {
     M addObject(IDispatch *, BSTR) = 0; M get_stylesheet(IXMLDOMNode **) = 0;
 };
 #undef M
-#define NO_DISPATCH \
+static constexpr tt::DispMember kIXSLTemplate[] = {
+    tt::disp_putref<&IXSLTemplate::putref_stylesheet>("stylesheet", 2), TT_DISP_GET(IXSLTemplate, stylesheet, 2),
+    TT_DISP_METHOD(IXSLTemplate, createProcessor, "", 3),
+};
+static constexpr tt::DispMember kIXSLProcessor[] = {
+    tt::disp_put<&IXSLProcessor::put_input>("input", 2), TT_DISP_GET(IXSLProcessor, input, 2),
+    TT_DISP_GET(IXSLProcessor, ownerTemplate, 3), TT_DISP_METHOD(IXSLProcessor, setStartMode, " p uri=", 4),
+    TT_DISP_GET(IXSLProcessor, startMode, 5), TT_DISP_GET(IXSLProcessor, startModeURI, 6),
+    tt::disp_put<&IXSLProcessor::put_output>("output", 7), TT_DISP_GET(IXSLProcessor, output, 7),
+    TT_DISP_METHOD(IXSLProcessor, transform, "", 8), TT_DISP_METHOD(IXSLProcessor, reset, "", 9),
+    TT_DISP_GET(IXSLProcessor, readyState, 10), TT_DISP_METHOD(IXSLProcessor, addParameter, " p var uri=", 11),
+    TT_DISP_METHOD(IXSLProcessor, addObject, " obj uri", 12), TT_DISP_GET(IXSLProcessor, stylesheet, 13),
+};
+DOM_TABLE(IXSLTemplate, nullptr);
+DOM_TABLE(IXSLProcessor, nullptr);
+#define XSL_DISPATCH(I) \
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; } \
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_IDispatch_, "IDispatch", t); } \
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; } \
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(I, kDom<I>)
 
 struct XslTemplate final : IXSLTemplate {
     LONG refs = 1;
@@ -8387,7 +8598,7 @@ struct XslTemplate final : IXSLTemplate {
         }
         return (ULONG)r;
     }
-    NO_DISPATCH
+    XSL_DISPATCH(IXSLTemplate)
     HRESULT WINAPI putref_stylesheet(IXMLDOMNode *n) override
     {
         if (!n) {
@@ -8524,7 +8735,7 @@ struct XslProcessor final : IXSLProcessor {
         }
         return (ULONG)r;
     }
-    NO_DISPATCH
+    XSL_DISPATCH(IXSLProcessor)
     HRESULT WINAPI put_input(VARIANT v) override
     {
         VARIANT s; tt_VariantInit(&s);
@@ -8829,16 +9040,6 @@ HRESULT create_xsl_template(const GUID &iid, void **out)
 }
 
 /* ---- XMLSchemaCache: XSD schemas for validate()/validateOnParse ---- */
-#define M virtual HRESULT WINAPI
-struct IXMLDOMSchemaCollection : IDispatch {
-    M add(BSTR, VARIANT) = 0; M get(BSTR, IXMLDOMNode **) = 0; M remove(BSTR) = 0; M get_length(LONG *) = 0;
-    M get_namespaceURI(LONG, BSTR *) = 0; M addCollection(IXMLDOMSchemaCollection *) = 0; M get__newEnum(IUnknown **) = 0;
-};
-struct IXMLDOMSchemaCollection2 : IXMLDOMSchemaCollection {
-    M validate() = 0; M put_validateOnLoad(VARIANT_BOOL) = 0; M get_validateOnLoad(VARIANT_BOOL *) = 0;
-    M getSchema(BSTR, void **) = 0; M getDeclaration(IXMLDOMNode *, void **) = 0;
-};
-#undef M
 struct SchemaCache;
 SchemaCache *our_cache(IUnknown *u);
 static LONG xdr_validate(xmlDocPtr schema, xmlNodePtr el, std::string *why);
@@ -8882,7 +9083,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         if (!r) { LOCK; for (Entry &e : entries) free_entry(e); if (caches) caches->erase(this); delete this; }
         return (ULONG)r;
     }
-    NO_DISPATCH
+    XSL_DISPATCH(IXMLDOMSchemaCollection2)
     static void free_entry(Entry &e) { if (e.schema) xmlSchemaFree(e.schema); if (e.doc) xmlFreeDoc(e.doc); }
     Entry *find(const std::string &u) { for (Entry &e : entries) if (e.uri == u) return &e; return NULL; }
     HRESULT WINAPI add(BSTR uri, VARIANT var) override
@@ -9518,7 +9719,7 @@ struct DocNamespacesCollection final : IXMLDOMSchemaCollection {
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    NO_DISPATCH
+    XSL_DISPATCH(IXMLDOMSchemaCollection)
     HRESULT WINAPI add(BSTR, VARIANT) override { return E_FAIL; }
     HRESULT WINAPI get(BSTR, IXMLDOMNode **out) override
     {
