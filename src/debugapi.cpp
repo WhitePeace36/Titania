@@ -50,6 +50,8 @@
 #include "util/sig_entry.h"
 #include "util/tls_pointer.h"
 #include "remote_thread.h"
+#include "loader_internal.h"
+#include "util/lock_for.h"
 #include "seh_diag.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
@@ -523,19 +525,43 @@ static bool is_ntdll_mod(const mod_info &i)
     const char *base = sl && (!sl2 || sl > sl2) ? sl + 1 : sl2 ? sl2 + 1 : s;
     return !strcasecmp(base, "ntdll.dll") || !strcasecmp(base, "ntdll");
 }
+/* The others are stopped and somebody else has the loader lock: does it load a DLL? The list of modules is no answer then: a DLL
+ * is in it and its LOAD_DLL is still to come, or it is not in it yet and nobody would report it. A thread that did not stop is in the
+ * runtime, perhaps in a load. */
+bool load_under_way(void)
+{
+    const pid_t owner = __atomic_load_n(&tt_loader_lock.__data.__owner, __ATOMIC_ACQUIRE);
+    bool stopped = false;
+    {
+        tt::ScopedRdLock rlk(tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next)
+            if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == owner) stopped = (__atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) & 3) == 1;
+    }
+    if (!stopped) return true;
+    tt::ModListRead rd;
+    TT_FOR_EACH_MODULE(m) {
+        if (m->builtin || m == tt_main_module) continue;   /* (a builtin is in the list and reported without a call into the program in between) */
+        if (!m->initialized && !(tt_module_ldr_flags(m) & LDRP_LOAD_NOTIFICATIONS_SENT)) return true;   /* (initialized without the flag: DONT_RESOLVE_DLL_REFERENCES) */
+    }
+    return false;
+}
 /* false: detached, this port thread ends */
 bool attach_events(void)
 {
     /* the loader lock first (notify_dll's order: it holds it and takes the event lock), then the freeze: no thread is
      * stopped holding it (DllMain, TLS callbacks, LdrLockLoaderLock). Bug: frozen first, a thread stopped in a DllMain
      * deadlocked the attach (review 157 H1). Released before the debugger's round trips. A program that keeps it, in a
-     * DllMain that hangs, is debugged all the same: nothing here needs the lock (bug: the attach waited for it) */
-    timespec until;
-    clock_gettime(CLOCK_MONOTONIC, &until);
-    if ((until.tv_nsec += 200000000) >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
-    const bool loader = !pthread_mutex_clocklock(&tt_loader_lock, CLOCK_MONOTONIC, &until);
-    ev_lock();
-    tt_freeze_others();
+     * DllMain that hangs, is debugged all the same (bug: the attach waited for it), but a load under way is waited for (bug:
+     * its LOAD_DLL came twice) */
+    bool loader;
+    for (unsigned ms = 200;; ms = 1000) {
+        loader = !tt_mutex_lock_for(&tt_loader_lock, ms);
+        ev_lock();
+        tt_freeze_others();
+        if (loader || !load_under_way()) break;
+        tt_unfreeze();
+        ev_unlock();
+    }
     struct th { DWORD tid; uint64_t teb, start; };
     std::vector<th> threads;
     DWORD main_tid = tt_main_thread_id();
@@ -876,6 +902,7 @@ DWORD install_port(int fd, bool created, bool only_this, bool auto_breakin = tru
 }
 }   /* namespace */
 
+bool tt_dbg_attaching(void) { return __atomic_load_n(&attach_pending, __ATOMIC_ACQUIRE) != 0; }
 /* The answer to HD_ATTACH went out. Until then the end of the port is a debugger that gave up (we were stopped from Linux)
  * and was told that it failed: we go on. Bug: we were killed. */
 void tt_dbg_answered(int op) { if (op == HD_ATTACH) __atomic_store_n(&attach_answered, true, __ATOMIC_RELEASE); }

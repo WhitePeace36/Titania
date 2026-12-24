@@ -1384,6 +1384,7 @@ $(BUILD)/tests/wave_918.exe: TEST_LIBS += -lusp10 -lole32 -loleaut32 -luuid -lgd
 $(BUILD)/tests/wave_927.exe: TEST_LIBS += -lusp10 -ldbghelp -lole32 -loleaut32 -luuid -lgdi32 -luser32
 $(BUILD)/tests/wave_847.exe: $(BUILD)/tests/unload_dep.dll
 $(BUILD)/tests/test_opt_u32_com_ldr_1440.exe: $(BUILD)/tests/unload_dep.dll
+$(BUILD)/tests/test_remote_start_1440.exe: $(BUILD)/tests/unload_dll.dll
 $(BUILD)/tests/test_loader_speed_1440.exe: $(BUILD)/tests/unload_dll.dll $(BUILD)/tests/unload_cyc_a.dll $(BUILD)/tests/unload_cyc_b.dll
 # test_loader_2_dep.dll: a few KB, no C runtime
 $(BUILD)/tests/test_loader_2_dep.dll $(BUILD)/tests/libtest_loader_2_dep.a &: tests/test_loader_2_dep.c tests/test_loader_2_dep.def | $(BUILD)/tests

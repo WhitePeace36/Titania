@@ -340,6 +340,7 @@ bool job_admit(pid_t peer, int kind)
 /* What the listener has to look at besides its sockets. An eventfd, made by the listener when it first needs one */
 int wake_fd = -1;
 bool put_off;   /* it leaves a request where it is (not_yet) */
+int n_later;    /* requests it has left there, or is about to */
 void listener_wake()
 {
     const uint64_t one = 1;
@@ -397,6 +398,7 @@ bool not_yet(int c)
 {
     if (__builtin_expect(!put_off_reason(c), 1)) return false;
     wake_ready();
+    __atomic_store_n(&n_later, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&put_off, true, __ATOMIC_SEQ_CST);
     return put_off_reason(c);   /* (again: from now on a change wakes us) */
 }
@@ -1119,6 +1121,7 @@ void *listener(void *arg)
             later += cl[i].later;
             if (!cl[i].later && cl[i].deadline < first) first = cl[i].deadline;
         }
+        __atomic_store_n(&n_later, later, __ATOMIC_SEQ_CST);
         p[0] = { accepting && later < maxc ? s : -1, POLLIN, 0 };
         p[n + 1] = { wake_fd, POLLIN, 0 };
         if (later && now < start_waits_until && start_waits_until < first) first = start_waits_until;
@@ -1555,11 +1558,17 @@ uint64_t tt_pidns_id(void)
     return v;
 }
 
-/* our main thread stands at its start, or runs: what others wanted from us meanwhile (put_off_reason) */
+/* Our main thread stands at its start: what others wanted from us meanwhile (put_off_reason) comes first, then it goes on. Bug: it ran
+ * on, and the program was under way when NtSuspendProcess or DebugActiveProcess returned. Not for good (somebody can ask without end) */
 void tt_hbroker_ready(void)
 {
-    __atomic_store_n(&start_ready, true, __ATOMIC_SEQ_CST);
-    if (__atomic_exchange_n(&put_off, false, __ATOMIC_SEQ_CST)) listener_wake();
+    extern bool tt_dbg_attaching(void);   /* debugapi.cpp */
+    if (__atomic_exchange_n(&start_ready, true, __ATOMIC_SEQ_CST) || !__atomic_load_n(&n_later, __ATOMIC_SEQ_CST)) return;
+    __atomic_store_n(&put_off, false, __ATOMIC_SEQ_CST);
+    listener_wake();
+    const uint64_t until = now_ms() + 5000;
+    do usleep(1000);   /* (a suspend or a debugger stops us here) */
+    while ((__atomic_load_n(&n_later, __ATOMIC_SEQ_CST) || __atomic_load_n(&jobs, __ATOMIC_SEQ_CST) || tt_dbg_attaching()) && now_ms() < until);
 }
 /* started early in every process, before the parent can duplicate anything into it */
 void tt_hbroker_start(void)

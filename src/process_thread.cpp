@@ -2,6 +2,7 @@
  * thread operations by id (split from process.cpp) */
 #include "process_internal.h"
 #include "console_session.h"
+#include "util/lock_for.h"
 #include "util/rwlock.h"
 #include "util/sig_entry.h"
 #include "util/str_conv.h"
@@ -1238,12 +1239,7 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
     if (!locked) {
         /* A thread that was waiting for it, or was in the runtime, stops a little later (term_deferred) and can have it only then: so
          * look again until it is ours (bug: we waited for the ended thread) */
-        timespec until;
-        do {
-            reclaim_abandoned_loader_lock();
-            clock_gettime(CLOCK_MONOTONIC, &until);
-            if ((until.tv_nsec += 5000000) >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
-        } while (pthread_mutex_clocklock(&tt_loader_lock, CLOCK_MONOTONIC, &until));
+        do reclaim_abandoned_loader_lock(); while (tt_mutex_lock_for(&tt_loader_lock, 5));
     }
     { extern void tt_clip_process_exit(void); tt_clip_process_exit(); }   /* the clipboard it left open */
     { extern void tt_fls_thread_callbacks(tt_thread *t); tt_fls_thread_callbacks(tt_current()); }

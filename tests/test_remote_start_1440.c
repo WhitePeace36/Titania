@@ -4,6 +4,7 @@
  *   thread:  VirtualAllocEx, WriteProcessMemory, CreateRemoteThread(LoadLibraryA)
  *   suspend: NtSuspendProcess first, then the same, then NtResumeProcess; and a target that stays CREATE_SUSPENDED
  *   attach:  DebugActiveProcess: the events in order, the program's own exit code
+ *   load:    DebugActiveProcess while the program is in a slow LoadLibrary: each DLL once (RMR-2)
  *   exit:    a debugged process ends while its threads end: EXIT_PROCESS comes, nothing hangs (RMT-1, RMT-2)
  *   lock:    DebugActiveProcess of a program that holds its loader lock (a DllMain that hangs)
  *   busy:    with TITANIA_TEST_HB_WORK_DELAY=600: five thread calls at once do not hold up everybody else's
@@ -22,7 +23,7 @@
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (error %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
 
-struct shared { volatile LONG pid, ran, quit, loaded, locked, unlock, code, tid[5], count; };
+struct shared { volatile LONG pid, ran, quit, loaded, locked, unlock, code, tid[5], count, tls; void *volatile base[2]; };
 static struct shared *sh;
 static char self[MAX_PATH], map_name[64];
 enum { CODE = 37 };
@@ -43,6 +44,29 @@ static HANDLE start(const char *role, const char *how, DWORD flags, HANDLE *thre
 }
 
 /* ---- the target */
+/* the first code of the program: before main, before the entry point */
+static void WINAPI tls_first(void *base, DWORD reason, void *r)
+{
+    const char *c = strstr(GetCommandLineA(), " target ");
+    (void)base; (void)r;
+    if (reason != DLL_PROCESS_ATTACH || !c) return;
+    char name[64] = "";
+    sscanf(c + 8, "%63s", name);
+    HANDLE m = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name);
+    struct shared *s = m ? MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, sizeof *s) : NULL;
+    if (s) s->tls = 1;
+}
+__attribute__((section(".CRT$XLB"), used)) static PIMAGE_TLS_CALLBACK tls_first_p = tls_first;
+/* LDR_DLL_NOTIFICATION_DATA begins with Flags, FullDllName, BaseDllName (PCUNICODE_STRING) */
+struct notified { ULONG flags; void *full; struct { USHORT len, max; WCHAR *s; } *name; void *base; };
+static void CALLBACK slow_import(ULONG reason, const struct notified *d, void *ctx)
+{
+    (void)ctx;
+    if (reason != 1 || d->name->len < 20 || _wcsnicmp(d->name->s, L"unload_dep", 10)) return;
+    sh->locked = 1;
+    Sleep(1000);
+    sh->locked = 0;
+}
 static DWORD WINAPI hold_lock(void *arg)
 {
     LONG (WINAPI *lock)(ULONG, ULONG *, ULONG_PTR *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrLockLoaderLock");
@@ -70,6 +94,13 @@ static int target(const char *how)
         for (int i = 0; i < 8; i++) CloseHandle(CreateThread(NULL, 0, ends, all, 0, NULL));
         SetEvent(all);
         ExitProcess(CODE);
+    }
+    if (!strcmp(how, "load")) {
+        LONG (WINAPI *notify)(ULONG, void *, void *, void **) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrRegisterDllNotification");
+        void *cookie;
+        notify(0, slow_import, NULL, &cookie);
+        sh->base[0] = LoadLibraryA("unload_dll.dll");
+        sh->base[1] = GetModuleHandleA("unload_dep.dll");
     }
     if (!strcmp(how, "lock")) CloseHandle(CreateThread(NULL, 0, hold_lock, NULL, 0, NULL));
     if (!strcmp(how, "threads")) for (INT_PTR i = 0; i < 5; i++) CloseHandle(CreateThread(NULL, 0, counter, (void *)i, 0, NULL));
@@ -166,8 +197,11 @@ static void test_suspend(void)
     HANDLE h = find("plain", FALSE), t;
     CHECK(suspend(h) == 0);
     const LONG ran = sh->ran;
+    CHECK(!sh->ran && !sh->tls);   /* nothing of the program has run */
     t = inject(h);
     CHECK(sh->ran == ran);
+    Sleep(50);
+    CHECK(!sh->ran && !sh->tls);
     CHECK(resume(h) == 0);
     injected(t);
     finish(h, TRUE);
@@ -186,7 +220,7 @@ static void test_suspend(void)
     finish(h, TRUE);
 }
 /* the events of a debugged program up to its end; stop: until there is none for so long */
-static struct { int process, dlls, dlls_at_break, breaks, exits, other; DWORD code; } ev;
+static struct { int process, dlls, dlls_at_break, breaks, exits, other; DWORD code; void *base[256]; } ev;
 static void events(DWORD first, DWORD next, void (*at_break)(void))
 {
     DEBUG_EVENT e;
@@ -198,7 +232,7 @@ static void events(DWORD first, DWORD next, void (*at_break)(void))
             ev.process++;
             CloseHandle(e.u.CreateProcessInfo.hFile);
             break;
-        case LOAD_DLL_DEBUG_EVENT: ev.dlls++; CloseHandle(e.u.LoadDll.hFile); break;
+        case LOAD_DLL_DEBUG_EVENT: if (ev.dlls < 256) ev.base[ev.dlls] = e.u.LoadDll.lpBaseOfDll; ev.dlls++; CloseHandle(e.u.LoadDll.hFile); break;
         case EXCEPTION_DEBUG_EVENT:
             if (e.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT) { ev.breaks++; ev.dlls_at_break = ev.dlls; if (at_break) at_break(); }
             else { ev.other++; printf("  exception %08lx at %p\n", e.u.Exception.ExceptionRecord.ExceptionCode, e.u.Exception.ExceptionRecord.ExceptionAddress); how = DBG_EXCEPTION_NOT_HANDLED; }
@@ -224,9 +258,28 @@ static void test_attach(void)
         HANDLE h = find(i < 2 ? "early" : "plain", i == 1);
         memset(&ev, 0, sizeof ev);
         CHECK(DebugActiveProcess((DWORD)sh->pid));
+        if (i == 2) { CHECK(!sh->ran && !sh->tls); Sleep(50); CHECK(!sh->ran && !sh->tls); }   /* it stands until the events are answered */
         events(4000, 4000, go_on);
         debugged(h);
     }
+}
+static void test_load(void)
+{
+    HANDLE h = find("load", FALSE);
+    memset(&ev, 0, sizeof ev);
+    until(&sh->locked, 5000);
+    CHECK(sh->locked);
+    CHECK(DebugActiveProcess((DWORD)sh->pid));
+    events(4000, 4000, go_on);
+    int twice = 0, there[2] = { 0, 0 };
+    for (int i = 0; i < ev.dlls && i < 256; i++) {
+        for (int k = 0; k < i; k++) twice += ev.base[k] == ev.base[i];
+        for (int k = 0; k < 2; k++) there[k] += ev.base[i] == sh->base[k];
+    }
+    CHECK(sh->base[0] && sh->base[1]);
+    CHECK(twice == 0);
+    CHECK(there[0] == 1 && there[1] == 1);
+    debugged(h);
 }
 static void test_exit(void)
 {
@@ -351,6 +404,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "suspend")) test_suspend();
     else if (!strcmp(argv[1], "attach")) test_attach();
     else if (!strcmp(argv[1], "exit")) test_exit();
+    else if (!strcmp(argv[1], "load")) test_load();
     else if (!strcmp(argv[1], "lock")) test_lock();
     else if (!strcmp(argv[1], "busy")) test_busy();
     else if (!strcmp(argv[1], "keep")) test_keep();
