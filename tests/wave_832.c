@@ -94,9 +94,9 @@ static void test_create_messages(void)
     CHECK(msg_index(WM_CREATE) > msg_index(WM_NCCALCSIZE));
     CHECK(msg_index(WM_SIZE) > msg_index(WM_CREATE));
     CHECK(msg_index(WM_MOVE) > msg_index(WM_SIZE));
-    /* the only WM_WINDOWPOSCHANGED is the WS_VISIBLE show's, after the size messages */
+    /* no WM_WINDOWPOSCHANGED, not for the WS_VISIBLE show either (Win11 26100 x64 and x86) */
     CHECK(msg_index(WM_SHOWWINDOW) > msg_index(WM_MOVE));
-    CHECK(msg_index(WM_WINDOWPOSCHANGED) > msg_index(WM_SHOWWINDOW));
+    CHECK(msg_index(WM_WINDOWPOSCHANGED) == -1);
     CHECK(GetWindowLongA(child, GWL_STYLE) & WS_VISIBLE);
 
     /* an overlapped window gets them at its first ShowWindow, once */
