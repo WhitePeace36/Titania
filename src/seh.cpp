@@ -19,6 +19,7 @@
 #include "util/unwind_undo.h"
 #include "util/after_call.h"
 #include "module_lookup.h"
+#include "util/walk_module.h"
 #define TT_SEH_ENABLE_RESOURCE_WRITE 1
 #include "seh_diag.h"
 #include "util/sig_entry.h"
@@ -448,7 +449,27 @@ static inline bool is_known_code_signal(DWORD64 pc, bool allow_cache_update)
 static uintptr_t built_pdata[16];   /* atomic; by address */
 static inline uintptr_t *built_slot(const void *tab) { return &built_pdata[((uintptr_t)tab >> 16 ^ (uintptr_t)tab >> 20) & 15]; }
 
-static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_code, bool allow_cb = true)
+/* the entry for pc in a module's table, through those that only point to another one */
+static inline RUNTIME_FUNCTION *module_entry(RUNTIME_FUNCTION *tab, DWORD ntab, DWORD64 mod_base, size_t size, DWORD64 pc)
+{
+    RUNTIME_FUNCTION *f = search_table(tab, ntab, (DWORD)(pc - mod_base));
+    for (int hops = 0; f && hops < 32; hops++) {
+        uint32_t uw = 0;
+        if (!tt_peek_u32(&f->UnwindData, &uw)) { f = NULL; break; }
+        if (!(uw & 1u)) break;
+        DWORD rva = uw & ~1u;
+        if (rva > size || size - rva < sizeof(RUNTIME_FUNCTION)) { f = NULL; break; }
+        f = (RUNTIME_FUNCTION *)(mod_base + rva);
+    }
+    if (f) {
+        uint32_t uw = 0;
+        if (!tt_peek_u32(&f->UnwindData, &uw) || (uw & 1u)) f = NULL;
+    }
+    return f;
+}
+
+/* in: the module a stack walk is in, whose table the walk looks for once */
+static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_code, bool allow_cb = true, tt_walk_module *in = nullptr)
 {
     *known_code = false;
     DWORD64 mod_base = 0;
@@ -468,23 +489,16 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
             builtin_len = ntab * (DWORD)sizeof(RUNTIME_FUNCTION);
             return NULL;   /* materialize outside ModListRead before searching */
         }
-        RUNTIME_FUNCTION *f = search_table(tab, ntab, (DWORD)(pc - mod_base));
-        for (int hops = 0; f && hops < 32; hops++) {
-            uint32_t uw = 0;
-            if (!tt_peek_u32(&f->UnwindData, &uw)) { f = NULL; break; }
-            if (!(uw & 1u)) break;
-            DWORD rva = uw & ~1u;
-            if (rva > m->size || m->size - rva < sizeof(RUNTIME_FUNCTION)) { f = NULL; break; }
-            f = (RUNTIME_FUNCTION *)(mod_base + rva);
-        }
-        if (f) {
-            uint32_t uw = 0;
-            if (!tt_peek_u32(&f->UnwindData, &uw) || (uw & 1u)) f = NULL;
-        }
-        return f;
+        if (in && in->base == mod_base) { in->pdata = tab; in->npdata = ntab; }
+        return module_entry(tab, ntab, mod_base, m->size, pc);
     };
-    RUNTIME_FUNCTION *fe = allow_cb ? tt::with_module_by_addr((void *)pc, probe)
-                                    : tt::with_module_by_addr_signal((void *)pc, probe);
+    RUNTIME_FUNCTION *fe;
+    if (in && in->pdata && in->holds(pc)) {
+        mod_known = !in->builtin;
+        mod_base = in->base;
+        fe = module_entry((RUNTIME_FUNCTION *)in->pdata, in->npdata, mod_base, in->size, pc);
+    } else fe = allow_cb ? tt::with_module_by_addr((void *)pc, probe)
+                         : tt::with_module_by_addr_signal((void *)pc, probe);
     if (allow_cb && builtin_tab) {
         tt_lazy_export_dir(builtin_tab, builtin_len);
         __atomic_store_n(built_slot(builtin_tab), (uintptr_t)builtin_tab, __ATOMIC_RELEASE);
@@ -5983,12 +5997,12 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
 /* RtlWalkFrameChain / RtlGetCallersAddress (x64): asm entry captures the caller's CONTEXT with
  * Rip = return address and Rsp = post-return stack pointer, then unwinds through PE .pdata /
  * leaf return slots using zero-syscall probes so corrupt stacks or invalid caller buffers never fault. */
-extern "C" bool tt_pc_is_guest_code(uintptr_t pc)
+extern "C" bool tt_pc_is_guest_code(uintptr_t pc, tt_walk_module &in)
 {
     if (pc < 0x10000) return false;
     uint8_t b = 0;
     if (!tt_peek_u8((const void *)pc, &b)) return false;
-    if (tt::with_module_by_addr((void *)pc, [](tt_module *m) { return m != nullptr; })) return true;
+    if (in.find(pc)) return true;
     if (host_exec_code((DWORD64)pc)) return false;
     DWORD64 base = 0;
     bool known = false;
@@ -5997,11 +6011,12 @@ extern "C" bool tt_pc_is_guest_code(uintptr_t pc)
     int prot = tt_vm_program_prot((const void *)pc);
     return prot > 0 && (prot & 0xF0);
 }
-extern "C" bool tt_seh_unwind_step(CONTEXT *ctx, ULONG_PTR lo, ULONG_PTR hi)
+extern "C" bool tt_seh_unwind_step(CONTEXT *ctx, ULONG_PTR lo, ULONG_PTR hi, tt_walk_module &in)
 {
     DWORD64 pc = ctx->Rip, base = 0, frame = 0;
     void *data = nullptr;
-    RUNTIME_FUNCTION *fe = tt_RtlLookupFunctionEntry(pc, &base, nullptr);
+    bool known = false;
+    RUNTIME_FUNCTION *fe = lookup_entry(pc, &base, &known, true, &in);
     if (fe) {
         bool ok = false;
         virtual_unwind(0, base, pc, fe, ctx, &data, &frame, nullptr, nullptr, &ok);
@@ -6021,10 +6036,11 @@ static ULONG walk_frame_chain_from_impl(CONTEXT *ctx, void **callers, ULONG coun
     ULONG_PTR lo = (dealloc && (!sl || dealloc < sl)) ? dealloc : sl;
     ULONG_PTR hi = TEB_FIELD(ULONG_PTR, TEB_StackBase);
     ULONG got = 0;
+    tt_walk_module in;
     for (ULONG i = 0; i < count; i++) {
         DWORD64 pc = ctx->Rip;
         DWORD64 old_rsp = ctx->Rsp;
-        if (!tt_pc_is_guest_code((uintptr_t)pc)) break;
+        if (!tt_pc_is_guest_code((uintptr_t)pc, in)) break;
         if (i >= skip) {
             void *addr = (void *)pc;
             if (probe_out) {
@@ -6035,7 +6051,7 @@ static ULONG walk_frame_chain_from_impl(CONTEXT *ctx, void **callers, ULONG coun
             }
             got++;
         }
-        if (!tt_seh_unwind_step(ctx, lo, hi)) break;
+        if (!tt_seh_unwind_step(ctx, lo, hi, in)) break;
         if (ctx->Rsp < lo || ctx->Rsp > hi || ctx->Rsp < old_rsp) break;
         if (ctx->Rsp == old_rsp && ctx->Rip == pc) break;
     }

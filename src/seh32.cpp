@@ -30,6 +30,7 @@
 #include "util/endian.h"
 #include "util/rwlock.h"
 #include "module_lookup.h"
+#include "util/walk_module.h"
 #define TT_SEH_ENABLE_RESOURCE_WRITE 1
 #include "seh_diag.h"
 #include "util/sig_entry.h"
@@ -2677,12 +2678,12 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
 /* RtlWalkFrameChain / RtlGetCallersAddress (i386): asm entry passes {caller_ebp, ret_addr}
  * and walks the EBP frame chain with zero-syscall probes so corrupt stacks or invalid caller
  * buffers never fault. */
-extern "C" bool tt_pc_is_guest_code(uintptr_t pc)
+extern "C" bool tt_pc_is_guest_code(uintptr_t pc, tt_walk_module &in)
 {
     if (pc < 0x10000) return false;
     uint8_t b = 0;
     if (!tt_peek_u8((const void *)pc, &b)) return false;
-    if (tt::with_module_by_addr((void *)pc, [](tt_module *m) { return m != nullptr; })) return true;
+    if (in.find(pc)) return true;
     if ((titania_len && pc - titania_lo < titania_len) || (vdso_len && pc - vdso_lo < vdso_len)) return false;
     struct dl_find_object o;
     if (_dl_find_object((void *)pc, &o) == 0) return false;
@@ -2697,8 +2698,9 @@ static ULONG walk_frame_chain_from_impl(void *ctxp, void **callers, ULONG count,
     ULONG_PTR *r = (ULONG_PTR *)ctxp;
     ULONG_PTR ebp = r[0], pc = tt_real_return(r[1], (uintptr_t)&r[1]);
     ULONG got = 0;
+    tt_walk_module in;
     for (ULONG i = 0; i < count; i++) {
-        if (!tt_pc_is_guest_code((uintptr_t)pc)) break;
+        if (!tt_pc_is_guest_code((uintptr_t)pc, in)) break;
         if (i >= skip) {
             void *addr = (void *)pc;
             if (probe_out) {

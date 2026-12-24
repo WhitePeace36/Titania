@@ -25,6 +25,7 @@
 #include "util/rwlock.h"
 #include "util/flock_ns.h"
 #include "util/time64.h"
+#include "util/walk_module.h"
 #include <sys/stat.h>
 /* ------------------------------------------------------------------ last error */
 
@@ -1765,17 +1766,14 @@ __thread tt_exc_bt_stack tt_exc_bt = {};
 /* RtlCaptureStackBackTrace: seh_asm.S captures the caller's registers and calls this. x86-64 unwinds
  * through the PE unwind tables (a frame without one is a leaf); i386 follows the EBP chain like Windows.
  * The walk stays inside the thread's stack and stops at the first frame outside any module. */
-extern "C" bool tt_pc_is_guest_code(uintptr_t pc);   /* seh.cpp / seh32.cpp */
 extern "C" uintptr_t tt_real_return(uintptr_t ret, uintptr_t slot);   /* kernel32_vm.cpp */
-#ifdef __x86_64__
-extern "C" bool tt_seh_unwind_step(CONTEXT *ctx, ULONG_PTR lo, ULONG_PTR hi);   /* seh.cpp */
-#endif
 extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void **frames, ULONG *hash)
 {
     if (!tt_thread_has_teb()) return 0;
     ULONG_PTR lo = TEB_FIELD(ULONG_PTR, TEB_StackLimit), hi = TEB_FIELD(ULONG_PTR, TEB_StackBase);
     USHORT got = 0;
     ULONG sum = 0;
+    tt_walk_module in;
     if (!frames) n = 0;
     auto emit_frame = [&](void *addr) -> bool {
         NTSTATUS pst = 0;
@@ -1802,11 +1800,11 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
     for (uint64_t i = 0; got < n && i < limit; i++) {
         DWORD64 old_rsp = ctx->Rsp;
         DWORD64 pc = ctx->Rip = tt_real_return(ctx->Rip, old_rsp - 8);
-        if (!tt_pc_is_guest_code((uintptr_t)pc)) {
+        if (!tt_pc_is_guest_code((uintptr_t)pc, in)) {
             const CONTEXT *fctx = take_exc((ULONG_PTR)ctx->Rsp);
             if (!fctx) break;
             void *kued = __atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
-            if (kued && tt_pc_is_guest_code((uintptr_t)kued)) {
+            if (kued && tt_pc_is_guest_code((uintptr_t)kued, in)) {
                 if (i >= skip && !emit_frame(kued)) break;
             } else {
                 i--;
@@ -1815,7 +1813,7 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
             continue;
         }
         if (i >= skip && !emit_frame((void *)pc)) break;
-        if (!tt_seh_unwind_step(ctx, lo, hi)) break;
+        if (!tt_seh_unwind_step(ctx, lo, hi, in)) break;
         if (ctx->Rsp < lo || ctx->Rsp > hi || ctx->Rsp < old_rsp) break;
         if (ctx->Rsp == old_rsp && ctx->Rip == pc) break;
     }
@@ -1825,11 +1823,11 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
     ULONG_PTR ebp = r[0], pc = tt_real_return(r[1], (uintptr_t)&r[1]);
     uint64_t limit = (uint64_t)skip + n;
     for (uint64_t i = 0; got < n && i < limit; i++) {
-        if (!tt_pc_is_guest_code((uintptr_t)pc)) {
+        if (!tt_pc_is_guest_code((uintptr_t)pc, in)) {
             const CONTEXT *fctx = take_exc(cur_sp);
             if (!fctx) break;
             void *kued = __atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
-            if (kued && tt_pc_is_guest_code((uintptr_t)kued)) {
+            if (kued && tt_pc_is_guest_code((uintptr_t)kued, in)) {
                 if (i >= skip && !emit_frame(kued)) break;
             } else {
                 i--;
