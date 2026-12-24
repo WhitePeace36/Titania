@@ -3,8 +3,7 @@
  *
  *  - context (BRK-1, PLX-1; recorded: sweep413 where.*): the activation context of the callback environment, else the one that was active
  *    when the object was made, or at the call of TrySubmitThreadpoolCallback and QueueUserWorkItem; not one that is active only at
- *    Submit/Set. As golden, not recorded (PLD-4): CreateThreadpoolIo and WT_EXECUTEINWAITTHREAD take no active context; what the other
- *    kinds leave active stays, too; a context in the environment while another one is active is not checked. Bug: a thread of the pool kept the context of the thread that had caused its start, for every later callback; the
+ *    Submit/Set (CreateThreadpoolIo, WT_EXECUTEINWAITTHREAD and what a callback leaves active: sweep423). Bug: a thread of the pool kept the context of the thread that had caused its start, for every later callback; the
  *    context was never freed, the one of the environment ignored.
  *  - library (LOAD-4; recorded: sweep353 race.library.*): with SetThreadpoolCallbackLibrary queued work or a callback that runs holds
  *    the DLL; an object, a timer, a wait or a queued simple callback (sweep413 group.*) does not, and is not called any more once the
@@ -135,7 +134,7 @@ static void io_and_fiber(HANDLE a)
     memset(&ov, 0, sizeof ov);
     StartThreadpoolIo(io);
     CHECK(WriteFile(f, "x", 1, NULL, &ov) || GetLastError() == ERROR_IO_PENDING, "WriteFile: %lu", GetLastError());
-    CHECK(ARRIVES(ran) && !seen[0], "I/O: %p", seen[0]);
+    CHECK(ARRIVES(ran) && seen[0] == a, "I/O: %p, not the context active at CreateThreadpoolIo (%p)", seen[0], a);   /* sweep423 which.ThreadpoolIo.made_while_A.started_while_A */
     CHECK(DeactivateActCtx(0, k), "%lu", GetLastError());
     WaitForThreadpoolIoCallbacks(io, FALSE); CloseThreadpoolIo(io); CloseHandle(f);
     /* PLW-5: the context belongs to the fiber, whatever thread runs it */
@@ -160,8 +159,7 @@ static void context(void)
         new_pool();
         CHECK(ActivateActCtx(a, &k), "%lu", GetLastError());
         one(i);   /* starts the thread */
-        if (i != 5) CHECK(seen[0] == a, "%s: %p, not the context active at the call (%p)", kn[i], seen[0], a);
-        else CHECK(!seen[0], "%s: %p", kn[i], seen[0]);
+        CHECK(seen[0] == a, "%s: %p, not the context active at the call (%p)", kn[i], seen[0], a);   /* (wait thread: sweep423 which.RegisterWait.EXECUTEINWAITTHREAD.made_while_A.started_while_A) */
         {   /* a thread of the program's own does take it over (recorded: kernel32 thread.c test_thread_actctx) */
             nseen = 0;
             HANDLE t = CreateThread(NULL, 0, c_item, NULL, 0, NULL);
@@ -172,7 +170,7 @@ static void context(void)
         CHECK(one(i) == NULL, "%s: %p, the context of the thread that caused the start (%p)", kn[i], seen[0], a);
         CHECK(ActivateActCtx(b, &k), "%lu", GetLastError());
         CHECK(one(i) != a, "%s: that context while another one is active", kn[i]);
-        if (i != 5) CHECK(seen[0] == b, "%s: %p, not the context active at the call (%p)", kn[i], seen[0], b);
+        CHECK(seen[0] == b, "%s: %p, not the context active at the call (%p)", kn[i], seen[0], b);
         if (i < 4) {
             env.ActivationContext = (void *)(LONG_PTR)-1;
             CHECK(one(i) == NULL, "%s: %p, the environment says none", kn[i], seen[0]);

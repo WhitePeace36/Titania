@@ -11049,3 +11049,6 @@ src/actctx.cpp                 ^test_pool_dll_1440 context\b
 src/loader_api.cpp             ^test_pool_dll_1440 (library|detach)\b
 src/process_suspend.cpp        ^test_pool_dll_1440 ends\b
 tests/test_pool_dll_1440.c     ^test_pool_dll_1440\b
+src/threadpool.cpp             ^test_pool_timers_1440\b
+src/kuser.cpp                  ^test_pool_timers_1440 (work|wait|next)\b
+tests/test_pool_timers_1440.c  ^test_pool_timers_1440\b

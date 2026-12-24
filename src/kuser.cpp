@@ -532,6 +532,7 @@ static void updater_set_slice(void)
     if (syscall(SYS_sched_getattr, tid, &a, sizeof a, 0)) return;
     if (a.policy != 0 /* SCHED_OTHER */ && a.policy != 3 /* SCHED_BATCH */ && a.policy != 5 /* SCHED_IDLE */) return;   /* inherited realtime: nothing to gain */
     a.size = sizeof a; a.runtime = 100000;   /* 0.1 ms, the shortest slice; policy and nice stay untouched */
+    a.flags |= 1 /* SCHED_FLAG_RESET_ON_FORK */;   /* not for the threads tt_tp_tick starts */
     syscall(SYS_sched_setattr, tid, &a, 0);
 }
 
@@ -557,6 +558,8 @@ static void slow_down(void)
     if (syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) || !all_wait()) set_state_locked(CLOCK_RUNS);
 }
 static int64_t cpu_ns(clockid_t id) { struct timespec ts = {}; clock_gettime(id, &ts); return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec; }
+extern bool tt_tp_starved;   /* threadpool.cpp */
+void tt_tp_tick(void);
 static void *updater(void *)
 {
     pthread_setname_np(pthread_self(), "tt-kuser");
@@ -576,6 +579,7 @@ static void *updater(void *)
         struct timespec abs = { (time_t)(next / 1000000000), (long)(next % 1000000000) };
         syscall(SYS_futex, &period_wake, FUTEX_WAIT_BITSET_PRIVATE, seen, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
         update_clocks();
+        if (__builtin_expect(__atomic_load_n(&tt_tp_starved, __ATOMIC_ACQUIRE), 0)) tt_tp_tick();   /* (the pool can make no thread: this one is there and awake) */
         if (__atomic_load_n(&period_wake, __ATOMIC_ACQUIRE) != seen) { look = tt_monotonic_100ns() * 100 + LOOK; continue; }   /* the program runs */
         if (st == CLOCK_RUNS && next < look) continue;
         look = next + LOOK;
@@ -733,7 +737,7 @@ void tt_kuser_init(void)
     put<uint8_t>(0x3C4, 1);                         /* ActiveGroupCount */
     update_clocks();
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a);
-    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);   /* (tt_tp_tick starts threads) */
     /* without the updater the page keeps its constants (version, features) but its clocks stand still:
      * the API then reads the clock itself (tt_kuser_mapped stays false) */
     const char *no = getenv("TITANIA_TEST_NO_TICK_UPDATER");   /* tests: the paths that cannot rely on the updater */
