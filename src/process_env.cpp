@@ -3209,7 +3209,7 @@ extern bool tt_drive_root_path(const char *u);
 int tt_sync_folder(const char *path)   /* 0 or errno */
 {
     const char *sl = strrchr(path, '/');
-    const int fd = sl ? (int)TEMP_FAILURE_RETRY(open(std::string(path, (size_t)(sl - path) + 1).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)) : -1;
+    const int fd = (int)TEMP_FAILURE_RETRY(open(sl ? std::string(path, (size_t)(sl - path) + 1).c_str() : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (fd < 0) return 0;   /* (a folder that may not be read) */
     const int e = tt_fd_sync(fd, false);
     if (e) tt_log("rename: %s is not on the disk (%s)\n", path, strerror(e));

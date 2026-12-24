@@ -228,6 +228,33 @@ static void through(void)
     CHECK(!r && GLE == ERROR_IO_DEVICE && holds(in(one, "f"), "text") && GONE(in(in(O, "tt_badsync"), "f")), "%d, %lu:\n%s", r, GLE, l);
     l = moved(in(one, "f"), at("tt_badsync\\f"), MOVEFILE_WRITE_THROUGH, &r);
     CHECK(!r && GLE == ERROR_IO_DEVICE, "%d, %lu:\n%s", r, GLE, l);
+
+    /* only the folder of the old name: the file is at its new one, that is no failure */
+    char bad[MAX_PATH]; strcpy(bad, in(O, "tt_badsync"));
+    put(in(at("tt_badsync"), "g"), "text", 4);
+    l = moved(in(at("tt_badsync"), "g"), in(far_dir, "g"), MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED, &r);
+    CHECK(r && holds(in(far_dir, "g"), "text") && GONE(in(at("tt_badsync"), "g")), "%d, %lu:\n%s", r, GLE, l);
+    put(in(at("tt_badsync"), "ro"), "text", 4); SetFileAttributesA(in(at("tt_badsync"), "ro"), FILE_ATTRIBUTE_READONLY);
+    l = moved(in(at("tt_badsync"), "ro"), in(far_dir, "ro"), MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED, &r);
+    CHECK(r && holds(in(far_dir, "ro"), "text") && GONE(in(at("tt_badsync"), "ro")), "read-only: %d, %lu:\n%s", r, GLE, l);
+    SetFileAttributesA(in(far_dir, "ro"), FILE_ATTRIBUTE_NORMAL);
+    put(in(at("tt_badsync"), "g"), "text", 4);
+    l = moved(in(at("tt_badsync"), "g"), in(one, "g"), MOVEFILE_WRITE_THROUGH, &r);
+    CHECK(r && holds(in(one, "g"), "text") && strstr(l, log_of("sync", one)), "%d, %lu:\n%s", r, GLE, l);
+    /* a read-only file to a folder the disk refuses: no copy stays */
+    SetFileAttributesA(in(one, "g"), FILE_ATTRIBUTE_READONLY);
+    l = moved(in(one, "g"), in(bad, "g"), MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED, &r);
+    CHECK(!r && GLE == ERROR_IO_DEVICE && GetFileAttributesA(in(one, "g")) == FILE_ATTRIBUTE_READONLY && GONE(in(bad, "g")), "%d, %lu:\n%s", r, GLE, l);
+    SetFileAttributesA(in(bad, "g"), FILE_ATTRIBUTE_NORMAL); SetFileAttributesA(in(one, "g"), FILE_ATTRIBUTE_NORMAL);
+    /* inside one folder: that folder, once */
+    l = moved(in(one, "g"), in(one, "h"), MOVEFILE_WRITE_THROUGH, &r);
+    a = strstr(l, log_of("sync", one)); CHECK(r && a && !strstr(a + 1, log_of("sync", one)), "%d, %lu:\n%s", r, GLE, l);
+    char cwd[MAX_PATH]; GetCurrentDirectoryA(MAX_PATH, cwd); SetCurrentDirectoryA(one);   /* names without a folder */
+    l = moved("h", "i", MOVEFILE_WRITE_THROUGH, &r);
+    a = strstr(l, log_of("sync", one)); CHECK(r && a && !strstr(a + 1, log_of("sync", one)), "%d, %lu:\n%s", r, GLE, l);
+    l = moved("i", in(two, "i"), MOVEFILE_WRITE_THROUGH, &r);
+    CHECK(r && strstr(l, log_of("sync", two)) && strstr(l, log_of("sync", one)), "%d, %lu:\n%s", r, GLE, l);
+    SetCurrentDirectoryA(cwd);
 }
 
 int main(int argc, char **argv)

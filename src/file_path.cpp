@@ -974,15 +974,16 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
         if (!u8_CopyFile(a, b, !(flags & 1), true)) return FALSE;
         if (!on_disk(ub)) {   /* as a copy that failed: the source stays */
             const DWORD e = tt_get_last_error();
+            u8_SetFileAttributes(b, FILE_ATTRIBUTE_NORMAL);   /* (a read-only copy is not deleted) */
             u8_DeleteFile(b);
             tt_set_last_error(e);
             return FALSE;
         }
-        if (u8_DeleteFile(a)) return on_disk(ua);
+        if (u8_DeleteFile(a)) { on_disk(ua); return TRUE; }   /* (the file is at its new name, and on the disk: no failure any more) */
         DWORD err = tt_get_last_error();
         const DWORD at = err == ERROR_ACCESS_DENIED ? u8_GetFileAttributes(a) : INVALID_FILE_ATTRIBUTES;
         if (at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_READONLY) && u8_SetFileAttributes(a, at & ~FILE_ATTRIBUTE_READONLY)) {   /* a read-only file moves too (sweep113 volume.cross) */
-            if (u8_DeleteFile(a)) return on_disk(ua);
+            if (u8_DeleteFile(a)) { on_disk(ua); return TRUE; }
             err = tt_get_last_error();
             u8_SetFileAttributes(a, at);   /* it stays, as it was */
         }
@@ -994,7 +995,11 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
         tt_set_last_error(src_err ? name_error(a, src_err) : name_error(b, base_err));
         return FALSE;
     }
-    return on_disk(ub) && on_disk(ua);
+    if (!on_disk(ub)) return FALSE;
+    const char *leaf = strrchr(ub, '/');
+    const size_t folder = leaf ? (size_t)(leaf + 1 - ub) : 0;   /* (none: a name in the current folder) */
+    if (strncmp(ua, ub, folder) || strchr(ua + folder, '/')) on_disk(ua);   /* another one than ub's */
+    return TRUE;
 }
 static WINAPI BOOL tt_MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); BOOL r = u8_MoveFileEx(x, y, f); free(x); free(y); return r; }
 static WINAPI BOOL tt_MoveFileW(LPCWSTR a, LPCWSTR b) { return tt_MoveFileExW(a, b, 2 /* MOVEFILE_COPY_ALLOWED: a file may go to another drive, as documented */); }
