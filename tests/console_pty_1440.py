@@ -610,6 +610,28 @@ def jobs_case(name, arg):
                 os.write(j.fd, b"exit 5\r")
             check(j.finish(5) == (3 if arg == "prompt n" else 5) and (b"[after]" in j.out) == (arg == "prompt n"), "it ended with %s" % j.code)
             return bad
+        if arg[:6] == "input ":                # set /p in a loop, its input is no console: it does not take the Ctrl+C away, and v gets its value
+            with open(os.environ["SIGNS"] + "line", "w", newline="") as f:
+                f.write("new\r\n")
+            body = {"input nul": "<nul set /p v=x", "input file": "(set v=old&set /p v=<%s&if !v!==old echo [lost])" % z(os.environ["SIGNS"] + "line")}[arg]
+            j = Job([cmd[0], cmd[1], "/v:on", "/c", batch("echo [go]\r\nfor /l %%i in (1,1,2000000000) do " + body)])
+            check(j.said(b"[go]"), "it did not start")
+            for i in range(5):
+                time.sleep(0.03)
+                os.write(j.fd, b"\x03")
+                answer(b"y" if i == 4 else b"n", i)
+            check(j.finish(5) == 255 and b"[lost]" not in j.out and b"[after]" not in j.out, "it ended with %s, or v kept its old value" % j.code)
+            return bad
+        if arg == "commands":                  # the same for a cmd whose commands come from a file: it ends, and the batch file asks
+            with open(os.environ["SIGNS"] + "line", "w", newline="") as f:
+                f.write(child + "sleep\r\necho [n^ext]\r\n")   # (sleep does not read the file)
+            j = Job(cmd + ["/c", batch("cmd <" + z(os.environ["SIGNS"] + "line"))])
+            check(j.said(b"R"), "it did not start")
+            time.sleep(0.05)
+            os.write(j.fd, b"\x03")
+            answer(b"n")
+            check(j.finish(5) == 3 and b"[after] [-1073741510]" in j.out and b"[next]" not in j.out, "it ended with %s, or went on" % j.code)
+            return bad
         if arg == "break":                     # Ctrl+Break is not recorded: it ends cmd.exe, as before that
             j = Job(cmd)
             check(j.until(lambda: b">" in j.out and reads(j), 4), "no prompt")
@@ -741,7 +763,7 @@ CASES += [("end", how) for how in ("fastfail", "FatalExit", "LdrFastFailInLoader
 GROUPS = {"events": [("close", how) for how in ("HUP 1", "HUP 0", "TERM 1", "terminal 1", "terminal 0", "HUP hang", "TERM none")] + [("attach", ""), ("children", "go"), ("children", "silent")],
           "cmd": [("cmd", how) for how in ("prompt", "child", "yes", "no", "alone", "set", "pause", "loop", "loop 0", "loop one", "loop wrap", "own", "walk")],
           "nobody": [("cmd", how) for how in ("nobody", "group break", "group c", "group stop", "group nul", "nul", "nul break")],
-          "late": [("cmd", how) for how in ("child late", "set late", "own late", "nul late", "twice", "type", "break", "prompt n", "prompt y")]}
+          "late": [("cmd", how) for how in ("child late", "set late", "own late", "nul late", "twice", "type", "break", "prompt n", "prompt y", "input nul", "input file", "commands")]}
 
 
 def jobs():

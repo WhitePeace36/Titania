@@ -273,19 +273,21 @@ BOOL read_in(HANDLE h, void *buf, DWORD size, DWORD *n)
     return FALSE;
 }
 
-/* a line from a handle (the console's input code page), false at the end and at Ctrl+C: never a part of a line then */
-bool read_line(HANDLE h, ws &line)
+/* a line from a handle (the console's input code page), false at the end and at Ctrl+C: never a part of a line then. A file gives its
+ * line all the same: the read does not wait, and the question comes after the command. on: the caller reads on after Ctrl+C */
+bool read_line(HANDLE h, ws &line, bool on = false)
 {
+    const bool file = GetFileType_()(h) == 1 /* FILE_TYPE_DISK */;
     std::string b;
     char c = 0; DWORD n;
     bool any = false;
     {
-        Reading r(h);
-        while ((any || !pending()) && read_on(h, &c, 1, &n) && n) { any = true; if (c == '\n') break; b += c; }
+        Reading r(file ? nullptr : h);
+        while ((any || file || !pending()) && read_on(h, &c, 1, &n) && n) { any = true; if (c == '\n') break; b += c; }
     }
     if (!any) return false;
-    if (DWORD m; pending()) {
-        if (c != '\n') return false;
+    if (DWORD m; !file && pending()) {
+        if (!on || c != '\n') return false;
         if (GetConsoleMode_()(h, &m) && can_answer()) take();   /* a terminal throws away what was typed before Ctrl+C: this line came after it */
     }
     if (!b.empty() && b.back() == '\r') b.pop_back();
@@ -1254,8 +1256,10 @@ int b_set(const ws &rest, const IO &io, bool batch)
         if (eq == ws::npos || !eq) return syntax_error(io);
         say(io, x.substr(eq + 1));
         ws line;
+        DWORD m;
+        const bool console = GetConsoleMode_()(io.in, &m);
         bool ok;
-        while (!(ok = read_line(io.in, line)) && pending() && can_answer()) take();   /* (Ctrl+C: it reads on, cmd.batch.set_p) */
+        while (!(ok = read_line(io.in, line, true)) && pending() && console && can_answer()) take();   /* (Ctrl+C: it reads on, cmd.batch.set_p) */
         if (!ok || line.empty()) return 1;
         setenv_w(x.substr(0, eq), &line);
         return 0;
@@ -2962,7 +2966,7 @@ bool interrupted()
             say(con, u"Terminate batch job (Y/N)? ");
             ws line;
             bool ok;
-            while (!(ok = read_line(con.in, line)) && pending() && !broke_in()) take();   /* (Ctrl+C: the question stays) */
+            while (!(ok = read_line(con.in, line, true)) && pending() && !broke_in()) take();   /* (Ctrl+C: the question stays) */
             if (!ok && !user) say(con, u"\n");
             line = ltrim(line);
             const char16_t c = line.empty() ? u'\0' : lc(line[0]);
@@ -3291,14 +3295,15 @@ int cmd_exec_cmdline(const ws &s, IO io)
     bool console = GetConsoleMode_()(io.in, &cm);
     if (console && !mode) say(io, version_text() + u"\n(c) Microsoft Corporation. All rights reserved.\n");
     for (;;) {
-        if (broke_in() || (pending() && !can_answer())) return (int)CONTROL_C_EXIT;
+        if (broke_in() || (pending() && !(console && can_answer()))) return (int)CONTROL_C_EXIT;   /* (the cmd that started this one asks) */
         take(); by_code = caught = false;      /* a new prompt is what Ctrl+C gives here */
         if (console && echo_on) say(io, u"\n" + prompt_text());
         ws line;
-        if (!read_line(io.in, line)) { if (stopped()) continue; return 0; }
+        if (!read_line(io.in, line, true)) { if (stopped()) continue; return 0; }
         run_text(expand_percent(line), io, false);
-        if (ctrl == EXIT_PROC && !aborted) return exit_code;
+        const bool back = aborted && console;
         aborted = false;
+        if (ctrl == EXIT_PROC && !back) return exit_code;
         ctrl = NONE;
     }
 }
