@@ -10985,3 +10985,10 @@ src/dsound_ds.cpp              ^test_dsound_pos_1440\b
 src/dsound_fx.cpp              ^test_dsound_pos_1440\b
 src/dsound_internal.h          ^test_dsound_pos_1440\b
 tests/test_dsound_pos_1440.c   ^test_dsound_pos_1440\b
+# breakpoints, single steps, bad handler records, the end of the stack
+src/debugapi.cpp              ^test_breakpoints_1440 dr\b
+src/seh.cpp                   ^test_breakpoints_1440\b
+src/seh32.cpp                 ^test_breakpoints_1440\b
+src/seh_diag.h                ^test_breakpoints_1440\b
+src/kernel32_vm.cpp           ^test_breakpoints_1440 (room|noreset)\b
+tests/test_breakpoints_1440.c ^test_breakpoints_1440\b

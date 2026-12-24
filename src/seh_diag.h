@@ -512,6 +512,37 @@ static inline bool tt_trap_single_step(int si_code, long trapno)
     return si_code == 2 /* TRAP_TRACE */ || si_code == 4 /* TRAP_HWBKPT */ || si_code == 6 /* TRAP_PERF */
         || (si_code == 1 /* TRAP_BRKPT */ && trapno == 1);
 }
+/* The trap flag in the runtime's own code: it stays, so that the step is reported when the program's code is there again, behind the
+ * call or in a callback (bug: it went off, and a program that traces itself saw nothing behind its first call of an API; Windows
+ * reports the steps inside its DLLs, too). shortcut: at most 2^17 instructions, 0.7 s (measured, x64); a longer call ends the trace.
+ * Not into a system call that blocks SIGTRAP: with that blocked, the next step ends the process. */
+inline __thread unsigned tt_host_steps;
+/* The handlers of a raised exception start without the trap flag, as those of a fault do; the CONTEXT keeps it */
+static inline void tt_step_raise(void)
+{
+    if (__builtin_expect(tt_host_steps == 0, 1)) return;
+    tt_host_steps = 0;
+#ifdef __x86_64__
+    __builtin_ia32_writeeflags_u64(__builtin_ia32_readeflags_u64() & ~0x100ull);
+#else
+    __builtin_ia32_writeeflags_u32(__builtin_ia32_readeflags_u32() & ~0x100u);
+#endif
+}
+static inline bool tt_step_host(uintptr_t pc, const greg_t *g)
+{
+    uint16_t insn = 0;
+    if (++tt_host_steps >= 1u << 17 || !tt_peek_u16((const void *)pc, &insn)) { tt_host_steps = 0; return false; }
+    if (__builtin_expect(insn != 0x050F /* syscall */ && insn != 0x340F /* sysenter */ && insn != 0x80CD /* int 80h */, 1)) return true;
+#ifdef __x86_64__
+    const bool mask = g[REG_RAX] == SYS_rt_sigprocmask;
+    const long how = (long)g[REG_RDI]; const uint32_t *const set = (const uint32_t *)g[REG_RSI];
+#else
+    const bool mask = g[REG_EAX] == SYS_rt_sigprocmask || g[REG_EAX] == SYS_sigprocmask;
+    const long how = (long)g[REG_EBX]; const uint32_t *const set = (const uint32_t *)g[REG_ECX];
+#endif
+    if (mask && how != SIG_UNBLOCK && set && (*set >> (SIGTRAP - 1) & 1)) { tt_host_steps = 0; return false; }
+    return true;
+}
 /* A data breakpoint of the program that the runtime's own code touches: nobody is told (the code runs on). With TITANIA_TEST_HOOKS=1
  * the program is, as for a system DLL on Windows, so that a test can change a value between two reads (test_locked_reads_1440) */
 extern bool tt_test_hooks;   /* loader_builtin.cpp: read once at the start */

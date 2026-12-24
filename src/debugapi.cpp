@@ -3075,13 +3075,31 @@ void tt_dr_clear(tt_thread *t)
 void tt_dr_trap(CONTEXT *c, const void *siginfo)
 {
     const siginfo_t *si = (const siginfo_t *)siginfo;
+    tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
     uint32_t dr6 = DR6_NONE;
     if (si->si_code == 6 /* TRAP_PERF */) {
         uintptr_t data;   /* si_perf_data: right after si_addr */
         memcpy(&data, (const char *)&si->si_addr + sizeof(void *), sizeof data);
         if (data >= 1 && data <= 4) dr6 |= 1u << (data - 1);
+        if (dr6 & 15 && t) {
+            /* Linux tells one register of several (recorded: all of them, q1440.hit.two_on_the_same_variable, q1440.step.Dr0_*): with it the
+             * armed ones that cover all of its bytes, of its kind; a watch for reads and writes when it is one for writes */
+            const uint32_t dr7 = __atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE);
+            auto place = [&](unsigned k) {
+                const uintptr_t mask = "\0\1\7\3"[dr7 >> (18 + 4 * k) & 3];
+                struct { uintptr_t lo, hi; unsigned kind; } p = { (uintptr_t)__atomic_load_n(&t->dr[k], __ATOMIC_RELAXED) & ~mask, 0, dr7 >> (16 + 4 * k) & 3 };
+                p.hi = p.lo + mask;
+                return p;
+            };
+            const auto hit = place((unsigned)data - 1);
+            for (unsigned k = 0; k < 4; k++) {
+                const auto p = place(k);
+                if ((dr7 >> (2 * k) & 1) && p.lo <= hit.lo && p.hi >= hit.hi && (p.kind == hit.kind || (hit.kind == 1 && p.kind == 3))) dr6 |= 1u << k;
+            }
+            /* a breakpoint on code: Linux sets the resume flag, Windows leaves that to the handler and the place hits again (recorded, q1440.hit.execute.*) */
+            if (!hit.kind) c->EFlags &= ~0x10000u;
+        }
     } else dr6 |= 0x4000;   /* BS */
-    tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
     /* Windows' kernel hands the debug registers to a context only while one is armed (DebugActive): a trap-flag step
      * of a thread without breakpoints reports Dr6 0, no BS (oracle; x86 once they were set: Dr7 100h, and BS). GetThreadContext does not show the hit (recorded, q1440.hit.*) */
     if (t) { tt_dr_get(t, c); if (c->Dr7) c->Dr6 = dr6; }

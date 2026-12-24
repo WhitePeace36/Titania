@@ -1160,6 +1160,21 @@ static __attribute__((noinline, cold)) void trace_veh_disp32(DWORD code, DWORD o
            (unsigned)ctx->Eax, (unsigned)ctx->Ecx, (unsigned)ctx->Edx, (unsigned)ctx->Ebx);
 }
 static __thread const EXCEPTION_RECORD *kued_dbg_done_rec;
+/* What the call of the first record's handler "returns" when no code can run there: fault_handler answers for it */
+static constexpr DWORD HANDLER_IS_NO_CODE = 0x80E70BADu;
+static bool __attribute__((noinline, cold)) handler_no_code(uintptr_t pc, greg_t *g)   /* (in the fault handler) true: the call returns that */
+{
+    const uintptr_t esp = (uintptr_t)g[REG_ESP];
+    const nest_record *n = (const nest_record *)chain_head();
+    size_t frame = 0;
+    void *handler = nullptr;
+    if (!(pc <= tt_max_app_address() && on_this_stack((uintptr_t)n) && (uintptr_t)n > esp && n->r.Handler == nested_handler && n->r.Next == n->frame &&
+           tt_peek_word((const size_t *)esp + 2, &frame) && frame == (uintptr_t)n->frame && tt_peek_ptr(&n->frame->Handler, &handler) && (uintptr_t)handler == pc)
+        /* (in an image: closed for now perhaps, a vectored handler opens it) */
+        || tt::with_module_by_addr_signal((void *)pc, [](tt_module *m) { return m != nullptr; })) return false;
+    g[REG_EIP] = *(const greg_t *)esp; g[REG_ESP] += 4; g[REG_EAX] = (greg_t)HANDLER_IS_NO_CODE;
+    return true;
+}
 static void __attribute__((noreturn)) raise_via_kued32(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *ymmh);
 static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool int3 = false)
 {
@@ -1213,6 +1228,9 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
     EXCEPTION_REGISTRATION_RECORD *nested = nullptr;   /* frame of the handler a nested exception came from */
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
     DWORD exit_code = 0;
+    /* Windows looks at a record before it calls the handler. With a first one that is no good it calls neither that, nor the next one, nor the
+     * filter: the process ends with the code of the exception, the processor's int3 as 4000001F (recorded: q1440.chain.*, .chain2.*; bug:
+     * address 0 was called, C0000005 whatever had been raised). Of a later record that is not recorded */
     for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {   /* (a NULL link: frame_ok fails it, EXCEPTION_STACK_INVALID) */
         void *next_raw = nullptr, *handler_raw = nullptr;
         const tt_undo_list::entry *u = __builtin_expect(tt_undos.top != tt_undos.e, 0) ? undo_entry(f, live) : nullptr;
@@ -1222,6 +1240,8 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
         if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next_raw) || !tt_peek_ptr(&f->Handler, &handler_raw) ||
             !safeseh_valid(handler_raw)) {
             rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
+            /* (on the stack and readable: it is misaligned, or its handler is not in the table) */
+            if (f == chain_head() && frame_ok((EXCEPTION_REGISTRATION_RECORD *)((uintptr_t)f & ~(uintptr_t)3)) && tt_peek_ptr(&f->Handler, &handler_raw)) unhandled(rec, ctx, region.count, region.blocked, &orig_fp, int3 ? 0x4000001Fu : 0, TopFilter::Skip);
             break;
         }
         /* Match Win11 RtlDispatchException & tt_rtl_unwind_impl32: invoke valid frame f first;
@@ -1247,8 +1267,10 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
             bt_guard.pop();
             restore_context(ctx, &orig_fp);
         }
-        if (r != ExceptionContinueSearch && r != ExceptionNestedException)
+        if (r != ExceptionContinueSearch && r != ExceptionNestedException) {
+            if ((DWORD)r == HANDLER_IS_NO_CODE) unhandled(rec, ctx, region.count, region.blocked, &orig_fp, int3 ? 0x4000001Fu : 0, TopFilter::Skip);
             tt_log("exception handler %p returned invalid disposition %d\n", handler_raw, r);
+        }
         if (!tt_peek_ptr(&f->Next, &next_raw)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
         if (next_raw != REG_END && (uintptr_t)next_raw <= (uintptr_t)f && !undo_entry(next_raw, live)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
         f = (EXCEPTION_REGISTRATION_RECORD *)next_raw;
@@ -1298,7 +1320,7 @@ static void __attribute__((noreturn, noinline)) raise_exception32(DWORD code, DW
     for (DWORD i = 0; i < rec.NumberParameters; i++) rec.ExceptionInformation[i] = args[i];
     dispatch_exception(&rec, ctx);
 }
-extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx) { tt_tls_pointer_check(); raise_exception32(code, flags, nargs, args, ctx); }
+extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx) { tt_step_raise(); tt_tls_pointer_check(); raise_exception32(code, flags, nargs, args, ctx); }
 extern "C" uintptr_t tt_real_return(uintptr_t ret, uintptr_t slot);   /* kernel32_vm.cpp */
 static void __attribute__((noreturn, noinline)) rtl_raise32(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
@@ -1514,6 +1536,7 @@ extern "C" void __attribute__((noreturn)) tt_dispatch_signal(EXCEPTION_RECORD *r
  * apply STATUS_BREAKPOINT Eip fixup, and enter KiUserExceptionDispatcher with a Windows fault_frame. */
 static void __attribute__((noreturn)) raise_via_kued32(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *ymmh)
 {
+    tt_step_raise();
     if (tt_dbg_on) {
         struct { int count, blocked; } region = { tt_nosuspend, tt_ns_blocked };
         tt_nosuspend = tt_ns_blocked = 0;
@@ -2075,6 +2098,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     if (stack_end) vm = 1;
     bool overflow_return = false;
     bool chkstk_fault = false;
+    if (!vm && sig == SIGSEGV && pe_thread && (g[REG_ERR] & 0x10) && pc == (uintptr_t)si->si_addr && handler_no_code(pc, g)) return;
     if ((sig == SIGSEGV || sig == SIGBUS) && pe_thread
         && pc >= (uintptr_t)tt__chkstk && pc < (uintptr_t)tt__chkstk_u3) {
         if (vm == 1 && !stack_end) return;   /* PAGE_GUARD lifted by tt_vm_fault: retry the probe */
@@ -2127,9 +2151,9 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         }
         if (vm == 1 && pc != (uintptr_t)tt_slist_pop_fault) return;   /* the runtime's own code touched the page: the access goes through now (but InterlockedPopEntrySList raises: sweep157 slist.*) */
         if (walking) { tt_in_fault_handler--; tt_walk_fault_jump(uc); }
-        /* the trap flag carried into the runtime's own code, or a data breakpoint it touched: the step ends (seh.cpp) */
+        /* the trap flag carried into the runtime's own code, or a data breakpoint it touched (seh.cpp) */
         if (single_step && pe_thread) {
-            g[REG_EFL] &= ~(greg_t)0x100;
+            if (!tt_step_host(pc, g)) g[REG_EFL] &= ~(greg_t)0x100;
             return;
         }
         /* A memory fault of the runtime's code on a program thread (a bad pointer handed to an API): the program's
@@ -2152,6 +2176,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
             tt_x87_libm_word = 0;
         }
     }
+    if (single_step) tt_host_steps = 0;
     exit_fault_park();
     /* __fastfail: "int 0x29" is a #GP (SI_KERNEL) whose error code names the gate (0x29 << 3 | IDT). The code is read
      * only to confirm, fault-safe (bug: a plain read of an execute fault's pc faulted inside this handler and the

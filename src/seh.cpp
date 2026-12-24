@@ -3352,7 +3352,7 @@ static __attribute__((noinline)) WINAPI void raise_exception(DWORD code, DWORD f
     if (args) { rec.NumberParameters = nargs; memcpy(rec.ExceptionInformation, args, nargs * sizeof(ULONG_PTR)); }
     dispatch_exception(&rec, ctx, false, false, resume);
 }
-extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx) { tt_tls_pointer_check(); raise_exception(code, flags, nargs, args, ctx); }
+extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx) { tt_step_raise(); tt_tls_pointer_check(); raise_exception(code, flags, nargs, args, ctx); }
 
 /* Retriable variant for builtin functions that raise Win32 faults from a PE caller's context:
  * returns if a handler returns EXCEPTION_CONTINUE_EXECUTION without redirecting Rip/Rsp so the
@@ -3360,6 +3360,7 @@ extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD na
  * fault_pc overrides the default kernelbase return stub (e.g. tt_ntdll_fault_pc for ntdll!MD5*). */
 extern "C" WINAPI void tt_raise_exception_retriable(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx, uintptr_t fault_pc)
 {
+    tt_step_raise();
     capture_debug_context(ctx);
     uintptr_t pc = fault_pc ? fault_pc : __atomic_load_n(&tt_raise_return_pc, __ATOMIC_ACQUIRE);
     if (pc) { ctx->Rip = pc; ctx->Rsp -= 8; }
@@ -3386,7 +3387,7 @@ static __attribute__((noinline)) WINAPI void rtl_raise(EXCEPTION_RECORD *rec, CO
     tt_xstate_raise(ctx, ymmh);
     dispatch_exception(rec, ctx, false, false, resume);
 }
-extern "C" WINAPI void tt_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx) { tt_tls_pointer_check(); rtl_raise(rec, ctx); }
+extern "C" WINAPI void tt_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx) { tt_step_raise(); tt_tls_pointer_check(); rtl_raise(rec, ctx); }
 
 /* ------------------------------------------------------------------ phase 2 */
 
@@ -3654,6 +3655,7 @@ extern "C" void tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispat
  * Windows x64 entry layout (%rsp = &ff.ctx, %r12 = ctx.R12). */
 static void __attribute__((noreturn)) raise_via_kued(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *ymmh)
 {
+    tt_step_raise();
     if (tt_dbg_on) {
         nosuspend_region region = { tt_nosuspend, tt_ns_blocked };
         tt_nosuspend = tt_ns_blocked = 0;
@@ -4857,6 +4859,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
             known = true;
         if (!known && single_step) known = tt_dr_hit_told(si->si_code);
     }
+    if (single_step && known) tt_host_steps = 0;
     if (!pe_thread || !known) {
         if (ac) { uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x40000; return; }   /* not the program's code: above */
         if (pe_thread && sig == SIGSEGV && si->si_code == SEGV_ACCERR) {
@@ -4872,13 +4875,12 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         }
         if (vm == 1) return;   /* the runtime's own code touched the page: the access goes through now */
         if (walking) { tt_in_fault_handler--; tt_walk_fault_jump(uc); }
-        /* the trap flag carried into the runtime's own code (a debugger stepped into an API) or a data breakpoint the
-         * runtime touched: the step ends here, the code runs on (the program's next breakpoint stops it) */
+        /* the trap flag carried into the runtime's own code (tt_step_host), or a data breakpoint the runtime touched */
         if (single_step && pe_thread) {
             /* ... into a system call stub's builtin (the stub's jump just ran): the call is made as the program's own
              * "syscall" there, which reports the step when it returns (syscall.cpp) */
             if (tt_syscall_step_stub(ucv)) return;
-            uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x100;
+            if (!tt_step_host((uintptr_t)pc, uc->uc_mcontext.gregs)) uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x100;
             return;
         }
         /* a host library's handler of its own faults (recorded by syscall.cpp's sigaction: Titania's stays first) */
