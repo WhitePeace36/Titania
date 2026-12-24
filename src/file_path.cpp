@@ -11,8 +11,10 @@
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
 #include "util/host_move.h"
+#include "util/nosuspend.h"
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
+#include "util/win_path.h"
 #include "util/xattr_copy.h"
 #include <sys/ioctl.h>
 #include <linux/fs.h>
@@ -1396,6 +1398,7 @@ static std::string full_path_str(const char *in);
 /* the process keeps the Windows string, as given ("c:\\" stays lowercase, Win11), and a 32-bit one does not report
  * C:\windows\system32 as the SysWOW64 that redirection made of it (relative names resolve through the string with
  * the redirection state of the moment: tt_win_to_unix) */
+static pthread_mutex_t set_cwd_lock = PTHREAD_MUTEX_INITIALIZER;   /* the host's directory and the string for it change together; only who changes them waits here */
 static BOOL u8_SetCurrentDirectory(LPCSTR p)
 {
     if (!p || !*p) { tt_set_last_error(p ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1426,21 +1429,34 @@ static BOOL u8_SetCurrentDirectory(LPCSTR p)
     } else {
         u = tt_win_to_unix(full.empty() ? p : full.c_str());
     }
-    BOOL r = u && chdir(u) == 0;
-    if (!r) tt_set_last_error(!u ? name_error(p, ERROR_PATH_NOT_FOUND) : errno == ENOTDIR ? 267 /* ERROR_DIRECTORY */ : (errno == ENOENT || errno == ENAMETOOLONG) ? name_error(p, tt_path_error(u, errno)) : tt_errno_to_win(errno));
-    free(u);
-    if (r) {
-        std::string cw = full;
-        if ((!strncmp(cw.c_str(), "\\\\?\\", 4) || !strncmp(cw.c_str(), "\\\\.\\", 4)) &&
-            cw.size() >= 6 && isalpha((unsigned char)cw[4]) && cw[5] == ':')
-            cw.erase(0, 4);
-        if (cw.size() >= 2 && cw[1] == ':') {
-            while (cw.size() > 3 && cw.back() == '\\') cw.pop_back();
-            char host[PATH_MAX];
-            if (getcwd(host, sizeof host)) tt_cwd_set(cw.c_str(), host);   /* also the same directory in another case (Win11 26100) */
+    const int fd = u ? open(u, O_PATH | O_DIRECTORY | O_CLOEXEC) : -1;   /* a slow network folder is waited for here, without the lock */
+    int err = errno;
+    BOOL r = FALSE;
+    if (fd >= 0 || (u && (err == EMFILE || err == ENFILE))) {
+        /* Bug: two threads left GetCurrentDirectory with the folder of one and relative names with that of the other; one that was
+         * suspended or ended in between did, too. The last caller wins for both; each publishes what is current then. */
+        tt::NoSuspend whole;
+        {
+            tt::ScopedLock l(set_cwd_lock);
+            r = (fd >= 0 ? fchdir(fd) : chdir(u)) == 0;
+            err = errno;
+            if (r) {
+                std::string cw = full;
+                if ((!strncmp(cw.c_str(), "\\\\?\\", 4) || !strncmp(cw.c_str(), "\\\\.\\", 4)) &&
+                    cw.size() >= 6 && isalpha((unsigned char)cw[4]) && cw[5] == ':')
+                    cw.erase(0, 4);
+                if (cw.size() >= 2 && cw[1] == ':') {
+                    while (cw.size() > 3 && cw.back() == '\\') cw.pop_back();
+                    char host[PATH_MAX];
+                    if (getcwd(host, sizeof host)) tt_cwd_set(cw.c_str(), host);   /* also the same directory in another case (Win11 26100) */
+                }
+            }
         }
+        if (r) tt_cwd_publish();
     }
-    if (r) tt_cwd_publish();
+    if (!r) tt_set_last_error(!u ? name_error(p, ERROR_PATH_NOT_FOUND) : err == ENOTDIR ? 267 /* ERROR_DIRECTORY */ : (err == ENOENT || err == ENAMETOOLONG) ? name_error(p, tt_path_error(u, err)) : tt_errno_to_win(err));
+    if (fd >= 0) close(fd);
+    free(u);
     return r;
 }
 static WINAPI BOOL tt_SetCurrentDirectoryW(LPCWSTR p) { char *a = tt_w2u(p, -1); BOOL r = u8_SetCurrentDirectory(a); free(a); return r; }
@@ -1740,6 +1756,16 @@ static bool resolve_long_or_short_u8(const char *p, size_t wlen, bool want_short
         pos = 4;
         if (!strncasecmp(p + pos, "Volume{", 7) && pos + 44 <= plen && p[pos + 43] == '}') pos += 44;
         else if (pos + 2 <= plen && isalpha((unsigned char)p[pos]) && p[pos + 1] == ':') pos += 2;
+        else if (!strncasecmp(p + pos, "GLOBALROOT", 10) && is_sep(p[pos + 10])) {
+            /* a device ("GLOBALROOT\Device\HarddiskVolume1") has no short names: the first part that leads to a folder ends it */
+            for (bool found = false; !found && pos < plen; ) {
+                while (pos < plen && is_sep(p[pos])) pos++;
+                while (pos < plen && !is_sep(p[pos])) pos++;
+                char *root = tt_win_to_unix((std::string(p, pos) + "\\").c_str());
+                found = root != nullptr;
+                free(root);
+            }
+        }
     } else if (plen >= 2 && isalpha((unsigned char)p[0]) && p[1] == ':') {
         pos = 2;
     }
@@ -1772,17 +1798,23 @@ static bool resolve_long_or_short_u8(const char *p, size_t wlen, bool want_short
             }
         } else {
             std::string on_disk = comp;
+            bool as_written = false;
             std::string cand = (cur_unix == "/" ? "/" : cur_unix + "/") + comp;
             struct stat cst;
             if (lstat(cand.c_str(), &cst) != 0) {
                 char matched[NAME_MAX + 1];
                 if (tt_resolve_comp_in_dir(cur_unix.c_str(), comp.c_str(), cl, matched))
                     on_disk = matched;
+                else if (want_short) {   /* there without the points and blanks at its end, which Win32 ignores: Windows 11 leaves "f.txt." as written */
+                    size_t tl = comp.find_last_not_of(". ") + 1;
+                    as_written = tl && tl < cl && tt_resolve_comp_in_dir(cur_unix.c_str(), comp.c_str(), tl, matched);
+                    if (as_written) on_disk = matched;
+                }
             }
             if (want_short) {
                 char sh[16];
                 if (tt_dir_short_name(cur_unix.c_str(), on_disk.c_str(), sh)) out += sh;
-                else out += on_disk;
+                else out += as_written ? comp : on_disk;
             } else {
                 /* Windows GetLongPathName resolves on-disk case/expansion for 8.3 components on every segment,
                  * while preserving caller case for already-long non-8.3 components (kernel32:path:829, Don't Starve). */
@@ -1940,6 +1972,12 @@ static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
             return 0;   /* DRIVE_UNKNOWN: \\.\pipe\ is a valid NPFS root */
     }
     WCHAR here[4];
+    if (tt_win_path_is_prefixed_volume(r) && r[48] == '\\' && !r[49]) {   /* a volume's root (FindFirstVolume): its drive's */
+        extern int tt_kernel_info_caller(void);   /* security.cpp */
+        if (tt_kernel_info_caller() == 2) return 1;   /* the anonymous logon may not open it (recorded, sweep182) */
+        here[0] = tt_fp::volume_letter(std::string(r + 10, r + 48)); here[1] = ':'; here[2] = '\\'; here[3] = 0;
+        p = here;
+    }
     if ((p[0] == '\\' || p[0] == '/') && !p[1]) {   /* the current drive's root */
         DWORD n = tt_GetCurrentDirectoryW(MAX_PATH * 4, cur);
         if (!n || n >= MAX_PATH * 4 || cur[1] != ':') return 1;

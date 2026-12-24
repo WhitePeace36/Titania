@@ -10836,3 +10836,10 @@ src/msvcrt_io.cpp              ^test_crt_buffer_1440\b
 src/file.cpp                   ^test_crt_buffer_1440\b
 tests/test_crt_buffer_1440.c   ^test_crt_buffer_1440\b
 tests/crt_buffer_1440.h        ^test_crt_buffer_1440\b
+# test_curdir_1440: the current directory set by two threads at once, drive type and short names of unusual path forms
+src/file_path.cpp              ^test_curdir_1440\b
+src/process_env.cpp            ^test_curdir_1440 race
+src/rtl_path.cpp               ^test_curdir_1440 race
+src/msvcrt_file.cpp            ^test_curdir_1440 race
+tests/test_curdir_1440.c       ^test_curdir_1440\b
+tests/cwd_race.c               ^test_curdir_1440 race
