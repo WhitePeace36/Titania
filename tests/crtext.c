@@ -1520,9 +1520,10 @@ static void test_conv_case(void)
     size_t (__cdecl *u_wcsrtombs)(char *, const wchar_t **, size_t, mbstate_t *) = ucrt("wcsrtombs");
     int (__cdecl *u_wcstombs_s)(size_t *, char *, size_t, const wchar_t *, size_t) = ucrt("wcstombs_s");
     int (__cdecl *u__wcstombs_s_l)(size_t *, char *, size_t, const wchar_t *, size_t, _locale_t) = ucrt("_wcstombs_s_l");
+    int (__cdecl *u__mbstowcs_s_l)(size_t *, wchar_t *, size_t, const char *, size_t, _locale_t) = ucrt("_mbstowcs_s_l");
     void *(__cdecl *_set_invalid_parameter_handler)(void *) = ucrt("_set_invalid_parameter_handler");
     if (!mbstowcs || !wcstombs || !mbsrtowcs || !wcsrtombs || !wcstombs_s || !_wcstombs_s_l || !_mbstowcs_s_l || !_strlwr || !_strupr || !_strlwr_s ||
-        !_strupr_s || !_strupr_s_l || !_strlwr_l || !_mbbtype || !msetlocale || !u_mbsrtowcs || !u_wcsrtombs || !u_wcstombs_s || !u__wcstombs_s_l || !_set_invalid_parameter_handler) return;
+        !_strupr_s || !_strupr_s_l || !_strlwr_l || !_mbbtype || !msetlocale || !u_mbsrtowcs || !u_wcsrtombs || !u_wcstombs_s || !u__wcstombs_s_l || !u__mbstowcs_s_l || !_set_invalid_parameter_handler) return;
     void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
     wchar_t w[8]; char a[16]; size_t r = 0;
     ip_calls = 0; errno = 0;
@@ -1564,6 +1565,8 @@ static void test_conv_case(void)
             CHECK(wcstombs_s(&r, a, sizeof a, we, 4) == 0 && r == 5 && !strcmp(a, "abcd"));
             CHECK(_wcstombs_s_l(&r, a, 3, we, _TRUNCATE, NULL) == STRUNCATE && r == 3 && !strcmp(a, "ab"));
             CHECK(wcstombs_s(&r, a, 3, we, 8) == ERANGE && a[0] == 0);
+            CHECK(u__mbstowcs_s_l(&r, w, 8, ae, 4, NULL) == 0 && r == 5 && !wcscmp(w, L"abcd"));
+            CHECK(u__mbstowcs_s_l(&r, w, 3, ae, _TRUNCATE, NULL) == STRUNCATE && r == 3 && !wcscmp(w, L"ab"));
             CHECK(_mbstowcs_s_l(&r, w, 8, ae, 4, NULL) == 0 && r == 5 && !wcscmp(w, L"abcd"));
             CHECK(_mbstowcs_s_l(&r, w, 3, ae, _TRUNCATE, NULL) == STRUNCATE && r == 3 && !wcscmp(w, L"ab"));
             setlocale(LC_ALL, "C");

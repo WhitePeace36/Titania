@@ -43,20 +43,20 @@ L1(int, _iswdigit_l, iswdigit, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswlower_l,
 L1(int, _iswprint_l, iswprint, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswpunct_l, iswpunct, int (CDECL *)(WCHAR), WCHAR)
 L1(int, _iswspace_l, iswspace, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswupper_l, iswupper, int (CDECL *)(WCHAR), WCHAR)
 L1(int, _iswxdigit_l, iswxdigit, int (CDECL *)(WCHAR), WCHAR)
-namespace tt_crt { int crt_case_compat(void *loc, const unsigned char *map, int c, bool upper); }
-static CDECL __attribute__((noinline, cold)) int crt_case_l_slow_ms(int c, void *loc, bool upper)
+namespace tt_crt { int crt_case_compat(void *loc, const unsigned char *map, int c, bool upper, bool ucrt); }
+template <bool U> static CDECL __attribute__((noinline, cold)) int crt_case_l_slow_ms(int c, void *loc, bool upper)
 {
-    return tt_crt::crt_case_compat(loc, crt_case_of(loc, upper), c, upper);
+    return tt_crt::crt_case_compat(loc, crt_case_of(loc, upper, U), c, upper, U);
 }
-static CDECL __attribute__((no_stack_protector)) int tt__tolower_l(int c, void *loc)
+template <bool U> static CDECL __attribute__((no_stack_protector)) int tolower_l_(int c, void *loc)
 {
-    if (__builtin_expect(!loc && (unsigned)c < 256u, 1)) return crt_lower_cur()[c];
-    return crt_case_l_slow_ms(c, loc, false);
+    if (__builtin_expect(!loc && (unsigned)c < 256u, 1)) return crt_lower_cur<U>()[c];
+    return crt_case_l_slow_ms<U>(c, loc, false);
 }
-static CDECL __attribute__((no_stack_protector)) int tt__toupper_l(int c, void *loc)
+template <bool U> static CDECL __attribute__((no_stack_protector)) int toupper_l_(int c, void *loc)
 {
-    if (__builtin_expect(!loc && (unsigned)c < 256u, 1)) return crt_upper_cur()[c];
-    return crt_case_l_slow_ms(c, loc, true);
+    if (__builtin_expect(!loc && (unsigned)c < 256u, 1)) return crt_upper_cur<U>()[c];
+    return crt_case_l_slow_ms<U>(c, loc, true);
 }
 static CDECL int tt_isctype(int c, int mask) { CRT(_isctype, int (CDECL *)(int, int)); return _isctype_(c, mask); }
 
@@ -1017,7 +1017,7 @@ static int adjust_fdiv;                                                 /* no Pe
 
 TT_EXPORTS("msvcrt", msvcrt_extra,
     TT_X(_iswalpha_l), TT_X(_iswcntrl_l), TT_X(_iswdigit_l), TT_X(_iswlower_l), TT_X(_iswprint_l), TT_X(_iswpunct_l), TT_X(_iswspace_l),
-    TT_X(_iswupper_l), TT_X(_iswxdigit_l), TT_X(_tolower_l), TT_X(_toupper_l),
+    TT_X(_iswupper_l), TT_X(_iswxdigit_l), { "_tolower_l", (void *)tolower_l_<false> }, { "_toupper_l", (void *)toupper_l_<false> },
     TT_X(isctype),
     TT_X(_stat32), TT_X(_wstat32), TT_X(_stat32i64), TT_X(_wstat32i64), TT_X(_stat64i32), TT_X(_wstat64i32),
     /* msvcrt.dll's names: x64 _stat = _stat64i32, _stati64 = _stat64; x86 _stat = _stat32, _stati64 = _stat32i64 */
@@ -1071,4 +1071,5 @@ TT_EXPORTS("ucrtbase", ucrt_stat,
     { "__dcrt_initial_narrow_environment", (void *)&ucrt_init_narrow_env },
     { "_o__lsearch_s", (void *)tt__lsearch_s }, { "_o__strerror_s", (void *)tt__strerror_s<CRT_SHARED> }, { "_o__strset_s", (void *)tt__strset_s<CRT_SHARED> },
     { "wcrtomb_s", (void *)wcrtomb_s_<true> }, { "_mbstowcs_s_l", (void *)mbstowcs_s_l_<true> }, { "_mbstrlen", (void *)mbstrlen_<true> }, { "_mbstrlen_l", (void *)mbstrlen_l_<true> },
+    { "_tolower_l", (void *)tolower_l_<true> }, { "_toupper_l", (void *)toupper_l_<true> },
     { "_o__wstat64", (void *)o__wstat64 }, { "_o_mbstowcs_s", (void *)o_mbstowcs_s }, { "_o__mktemp", (void *)ucrt__mktemp<CRT_SHARED> }, { "_o__wmktemp", (void *)ucrt_mktemp<CRT_SHARED, WCHAR> })

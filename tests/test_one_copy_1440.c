@@ -322,14 +322,22 @@ typedef struct {
     int (__cdecl *toupper)(int);
     int (__cdecl *tolower)(int);
     int (__cdecl *isalpha)(int);
+    int (__cdecl *fn_iscsym)(int);
+    int (__cdecl *fn_iscsymf)(int);
     WCHAR (__cdecl *towupper)(WCHAR);
     WCHAR (__cdecl *towlower)(WCHAR);
+    WCHAR (__cdecl *towctrans)(WCHAR, unsigned short);
+    unsigned short (__cdecl *wctrans)(const char *);
     int (__cdecl *strcoll)(const char *, const char *);
     unsigned (__cdecl *lc_cp)(void);
     void *(__cdecl *get_cur_loc)(void);
     void (__cdecl *free_loc)(void *);
     int (__cdecl *cfg_thread)(int);
     char *(__cdecl *getdays)(void);
+    size_t (__cdecl *Strftime)(char *, size_t, const char *, const void *, void *);
+    size_t (__cdecl *Wcsftime)(WCHAR *, size_t, const WCHAR *, const void *, void *);
+    size_t (__cdecl *mbrlen)(const char *, size_t, void *);
+    size_t (__cdecl *wcsrtombs)(char *, const WCHAR **, size_t, void *);
     void (__cdecl *free_fn)(void *);
     int (__cdecl *ms_sprintf)(char *, const char *, ...);
     int (__cdecl *ms_sscanf)(const char *, const char *, ...);
@@ -356,14 +364,22 @@ static int load_crt(crt_api *a, const char *dll, int is_ucrt)
     G(toupper, "toupper");
     G(tolower, "tolower");
     G(isalpha, "isalpha");
+    G(fn_iscsym, "__iscsym");
+    G(fn_iscsymf, "__iscsymf");
     G(towupper, "towupper");
     G(towlower, "towlower");
+    G(towctrans, "towctrans");
+    G(wctrans, "wctrans");
     G(strcoll, "strcoll");
     G(lc_cp, "___lc_codepage_func");
     G(get_cur_loc, "_get_current_locale");
     G(free_loc, "_free_locale");
     G(cfg_thread, "_configthreadlocale");
     G(getdays, "_Getdays");
+    G(Strftime, "_Strftime");
+    G(Wcsftime, "_Wcsftime");
+    G(mbrlen, "mbrlen");
+    G(wcsrtombs, "wcsrtombs");
     G(free_fn, "free");
     G(ms_sprintf, "sprintf");
     G(ms_sscanf, "sscanf");
@@ -371,8 +387,10 @@ static int load_crt(crt_api *a, const char *dll, int is_ucrt)
     G(uc_vsscanf, "__stdio_common_vsscanf");
 #undef G
     return a->setlocale && a->wsetlocale && a->atof && a->strtod && a->wtof && a->wcstod &&
-           a->localeconv && a->toupper && a->tolower && a->isalpha && a->towupper && a->towlower &&
-           a->strcoll && a->lc_cp && a->get_cur_loc && a->free_loc && a->cfg_thread && a->getdays && a->free_fn;
+           a->localeconv && a->toupper && a->tolower && a->isalpha && a->fn_iscsym && a->fn_iscsymf &&
+           a->towupper && a->towlower && a->towctrans && a->wctrans && a->strcoll && a->lc_cp &&
+           a->get_cur_loc && a->free_loc && a->cfg_thread && a->getdays && a->Strftime && a->Wcsftime &&
+           a->mbrlen && a->wcsrtombs && a->free_fn;
 }
 
 static int crt_fmt_dbl(const crt_api *a, char *buf, size_t n, const char *fmt, ...)
@@ -470,8 +488,13 @@ static void check_crt_isolation(crt_api *own, crt_api *other)
     CHECK(own->toupper(0xE4) == 0xC4 && other->toupper(0xE4) == 0xE4, "%s->%s toupper(E4): own=%x other=%x", own->name, other->name, own->toupper(0xE4), other->toupper(0xE4));
     CHECK(own->tolower(0xC4) == 0xE4 && other->tolower(0xC4) == 0xC4, "%s->%s tolower(C4): own=%x other=%x", own->name, other->name, own->tolower(0xC4), other->tolower(0xC4));
     CHECK(own->isalpha(0xE4) != 0 && other->isalpha(0xE4) == 0, "%s->%s isalpha(E4): own=%d other=%d", own->name, other->name, own->isalpha(0xE4), other->isalpha(0xE4));
+    CHECK(own->fn_iscsym(0xE4) != 0 && other->fn_iscsym(0xE4) == 0, "%s->%s __iscsym(E4): own=%d other=%d", own->name, other->name, own->fn_iscsym(0xE4), other->fn_iscsym(0xE4));
+    CHECK(own->fn_iscsymf(0xE4) != 0 && other->fn_iscsymf(0xE4) == 0, "%s->%s __iscsymf(E4): own=%d other=%d", own->name, other->name, own->fn_iscsymf(0xE4), other->fn_iscsymf(0xE4));
     CHECK(own->towupper(0x00E4) == 0x00C4 && other->towupper(0x00E4) == 0x00E4, "%s->%s towupper(E4): own=%x other=%x", own->name, other->name, own->towupper(0x00E4), other->towupper(0x00E4));
     CHECK(own->towlower(0x00C4) == 0x00E4 && other->towlower(0x00C4) == 0x00C4, "%s->%s towlower(C4): own=%x other=%x", own->name, other->name, own->towlower(0x00C4), other->towlower(0x00C4));
+    unsigned short ct_up = own->wctrans("toupper"), ct_lo = own->wctrans("tolower");
+    CHECK(own->towctrans(0x00E4, ct_up) == 0x00C4 && other->towctrans(0x00E4, ct_up) == 0x00E4, "%s->%s towctrans(toupper,E4)", own->name, other->name);
+    CHECK(own->towctrans(0x00C4, ct_lo) == 0x00E4 && other->towctrans(0x00C4, ct_lo) == 0x00C4, "%s->%s towctrans(tolower,C4)", own->name, other->name);
 
     /* printf & scanf */
     char po[32] = "", pt[32] = "";
@@ -494,6 +517,14 @@ static void check_crt_isolation(crt_api *own, crt_api *other)
     CHECK(dt_ && strstr(dt_, "Sunday") != NULL, "%s leaked _Getdays='%s' to %s", own->name, dt_ ? dt_ : "(null)", other->name);
     if (do_) own->free_fn(do_);
     if (dt_) other->free_fn(dt_);
+    /* _Strftime / _Wcsftime with lc == NULL must read that CRT's own LC_TIME */
+    int tm_sun[9] = { 0, 0, 12, 2, 2, 103, 0, 60, 0 };
+    char tbo[32] = "", tbt[32] = "";
+    WCHAR wbo[32] = { 0 }, wbt[32] = { 0 };
+    CHECK(own->Strftime(tbo, sizeof tbo, "%A", tm_sun, NULL) > 0 && strcmp(tbo, "Sonntag") == 0, "%s _Strftime(NULL)='%s'", own->name, tbo);
+    CHECK(other->Strftime(tbt, sizeof tbt, "%A", tm_sun, NULL) > 0 && strcmp(tbt, "Sunday") == 0, "%s leaked _Strftime(NULL)='%s' to %s", own->name, tbt, other->name);
+    CHECK(own->Wcsftime(wbo, 32, L"%A", tm_sun, NULL) > 0 && wcscmp(wbo, L"Sonntag") == 0, "%s _Wcsftime(NULL)", own->name);
+    CHECK(other->Wcsftime(wbt, 32, L"%A", tm_sun, NULL) > 0 && wcscmp(wbt, L"Sunday") == 0, "%s leaked _Wcsftime(NULL) to %s", own->name, other->name);
 
     /* Reset both to C and test per-thread isolation on a worker thread */
     own->setlocale(0, "C");
@@ -514,6 +545,14 @@ static void test_crt_locale_isolation(void)
     if (!g_ms.mod || !g_uc.mod) return;
     check_crt_isolation(&g_uc, &g_ms);
     check_crt_isolation(&g_ms, &g_uc);
+    /* Independent internal mbrlen state & C-locale wcsrtombs(NULL, ...) EILSEQ check */
+    CHECK(g_uc.setlocale(0, ".utf8") != NULL && g_ms.setlocale(0, "C") != NULL, "setup .utf8/C failed");
+    CHECK(g_uc.mbrlen("\xe3\x81", 2, NULL) == (size_t)-2, "ucrt mbrlen partial UTF-8");
+    CHECK(g_ms.mbrlen("a", 1, NULL) == 1, "msvcrt mbrlen in C corrupted by ucrt internal state");
+    CHECK(g_uc.mbrlen("\x82", 1, NULL) == 1, "ucrt mbrlen internal state clobbered by msvcrt");
+    const WCHAR *badw = L"\x0100";
+    CHECK(g_ms.wcsrtombs(NULL, &badw, 0, NULL) == (size_t)-1, "msvcrt wcsrtombs(NULL) C-locale EILSEQ");
+    g_uc.setlocale(0, "C");
 }
 
 int main(void)
