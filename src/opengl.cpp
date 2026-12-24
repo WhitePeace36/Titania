@@ -3298,11 +3298,12 @@ static WINAPI BOOL tt_wglChoosePixelFormatARB(HDC dc, const int *ia, const float
             if (!attrib_value(fi, a, &have)) continue;   /* unknown attributes do not restrict */
             switch (a) {   /* exact matches; everything else is a minimum */
             case WGL_DRAW_TO_WINDOW_ARB: case WGL_DRAW_TO_BITMAP_ARB: case WGL_SUPPORT_OPENGL_ARB: case WGL_SUPPORT_GDI_ARB:
-            case WGL_DOUBLE_BUFFER_ARB: case WGL_STEREO_ARB: case WGL_PIXEL_TYPE_ARB: case WGL_ACCELERATION_ARB:
+            case WGL_DOUBLE_BUFFER_ARB: case WGL_STEREO_ARB: case WGL_ACCELERATION_ARB:
             case WGL_DRAW_TO_PBUFFER_ARB: case WGL_NEED_PALETTE_ARB: case WGL_TRANSPARENT_ARB:
                 if (a == WGL_ACCELERATION_ARB && v != WGL_FULL_ACCELERATION_ARB) fits = false;
                 else if (a != WGL_ACCELERATION_ARB && (have != 0) != (v != 0)) fits = false;
                 break;
+            case WGL_PIXEL_TYPE_ARB: if (have != v) fits = false; break;
             case WGL_SWAP_METHOD_ARB: if (v != WGL_SWAP_UNDEFINED_ARB && have != v) fits = false; break;
             case WGL_COLORSPACE_EXT: break;
             case WGL_FRAMEBUFFER_SRGB_CAPABLE_ARB: if (v && !have) fits = false; break;
