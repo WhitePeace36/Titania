@@ -2112,12 +2112,27 @@ static TT_AI tt_object *href(HANDLE h, int type)
         return o;
     }
 }
+/* the handle was closed, and maybe opened again, while its rights were read: once more, with the slot held still */
+static WINAPI __attribute__((noinline, cold)) tt_object *href_rights_locked(HANDLE h, int type, tt_object *stale, DWORD *access_out)
+{
+    const uint32_t idx = (uint32_t)((uintptr_t)h / 4), s = idx & HSTRIPE_MASK;
+    oref_drop(stale);
+    hstripe_lock(s);
+    tt_object *o = handles[idx];
+    if (o) { __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); *access_out = handle_access[idx]; }
+    hstripe_unlock(s);
+    if (o && type && o->type != type) { oref_drop(o); o = NULL; }
+    return o;
+}
 WINAPI TT_NOSP tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out)
 {
     tt_object *o = href(h, type);
     if (o && access_out) {
         uintptr_t v = (uintptr_t)h;
-        *access_out = v / 4 < MAX_HANDLES ? __atomic_load_n(&handle_access[v / 4], __ATOMIC_RELAXED) : 0;
+        if (v / 4 >= MAX_HANDLES) { *access_out = 0; return o; }
+        *access_out = __atomic_load_n(&handle_access[v / 4], __ATOMIC_ACQUIRE);
+        /* a slot is emptied before its rights change and filled after: still o, so these are the rights of o's handle */
+        if (__builtin_expect(__atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) != o, 0)) return href_rights_locked(h, type, o, access_out);
     }
     return o;
 }
