@@ -2049,11 +2049,13 @@ public:
         if (!type) return E_POINTER;
         *type = nullptr;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
+        tt::CallRefs refs;
         IMFMediaType_ *res = nullptr;
         IMFMediaType_ *drop = nullptr;
+        bool held = false;
         HRESULT ret = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            UnwindLock l(lock_);
             do {
             if (is_videoproc()) {
                 if (!in_) { ret = MF_E_NO_MORE_TYPES; break; }
@@ -2061,7 +2063,9 @@ public:
                     IMFMediaType_ *mt = nullptr;
                     HRESULT hr = tt_mf_create_media_type(&mt);
                     if (hr < 0 || !mt) { ret = hr < 0 ? hr : E_OUTOFMEMORY; break; }
-                    in_->CopyAllItems(mt);
+                    refs.hold(mt);
+                    held = true;
+                    { tt::AppCall app; in_->CopyAllItems(mt); }
                     res = mt;
                     break;
                 }
@@ -2338,8 +2342,10 @@ public:
             } while (0);
         }
         if (drop) drop->Release();
-        if (ret < 0) { if (res) res->Release(); return ret; }
+        if (ret < 0) { if (res && !held) res->Release(); return ret; }
+        if (res && !held) refs.hold(res);
         *type = res;
+        if (res) refs.give(res);
         return S_OK;
     }
     /* The program's media type, copied before the lock: its methods may raise, which would leave half of a new type */
@@ -2774,16 +2780,22 @@ public:
         if (!type) return E_POINTER;
         *type = nullptr;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
+        tt::CallRefs refs;
         IMFMediaType_ *mt = nullptr;
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            UnwindLock l(lock_);
             if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
             hr = tt_mf_create_media_type(&mt);
-            if (hr >= 0 && mt) in_->CopyAllItems(mt);
+            if (hr >= 0 && mt) {
+                refs.hold(mt);
+                tt::AppCall app;
+                in_->CopyAllItems(mt);
+            }
         }
         if (hr < 0 || !mt) return hr < 0 ? hr : E_OUTOFMEMORY;
         *type = mt;
+        refs.give(mt);
         return S_OK;
     }
     HRESULT WINAPI GetOutputCurrentType(DWORD id, IMFMediaType_ **type) override
@@ -2791,6 +2803,7 @@ public:
         if (!type) return E_POINTER;
         *type = nullptr;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
+        tt::CallRefs refs;
         IMFMediaType_ *mt = nullptr;
         HRESULT hr = S_OK;
         {
@@ -2800,7 +2813,9 @@ public:
             if (hr >= 0 && mt) out_->CopyAllItems(mt);
         }
         if (hr < 0 || !mt) return hr < 0 ? hr : E_OUTOFMEMORY;
+        refs.hold(mt);
         *type = mt;
+        refs.give(mt);
         return S_OK;
     }
     bool output_ready()
@@ -4075,8 +4090,12 @@ public:
     {
         if (idx) return (HRESULT)0x80040201;
         if (!max_lat || !tt_mem_writable(max_lat, sizeof(*max_lat))) return E_POINTER;
-        tt::ScopedLock l(t_->lock_);
-        *max_lat = max_latency_;
+        LONGLONG lat;
+        {
+            tt::ScopedLock l(t_->lock_);
+            lat = max_latency_;
+        }
+        *max_lat = lat;
         return S_OK;
     }
     HRESULT WINAPI SetInputMaxLatency(DWORD idx, LONGLONG max_lat) override
@@ -4463,9 +4482,14 @@ public:
             !tt_mem_writable(dx, sizeof(*dx)) || !tt_mem_writable(dy, sizeof(*dy)) ||
             !tt_mem_writable(dw, sizeof(*dw)) || !tt_mem_writable(dh, sizeof(*dh)))
             return E_POINTER;
-        tt::ScopedLock l(t_->lock_);
-        *sx = t_->resizer_sx_; *sy = t_->resizer_sy_; *sw = t_->resizer_sw_; *sh = t_->resizer_sh_;
-        *dx = t_->resizer_dx_; *dy = t_->resizer_dy_; *dw = t_->resizer_dw_; *dh = t_->resizer_dh_;
+        LONG rsx, rsy, rsw, rsh, rdx, rdy, rdw, rdh;
+        {
+            tt::ScopedLock l(t_->lock_);
+            rsx = t_->resizer_sx_; rsy = t_->resizer_sy_; rsw = t_->resizer_sw_; rsh = t_->resizer_sh_;
+            rdx = t_->resizer_dx_; rdy = t_->resizer_dy_; rdw = t_->resizer_dw_; rdh = t_->resizer_dh_;
+        }
+        *sx = rsx; *sy = rsy; *sw = rsw; *sh = rsh;
+        *dx = rdx; *dy = rdy; *dw = rdw; *dh = rdh;
         return S_OK;
     }
 };

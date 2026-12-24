@@ -23,6 +23,7 @@
 #include <mfmediaengine.h>
 #include <mferror.h>
 #include <math.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -259,6 +260,7 @@ typedef struct Dls4Ctx {
     IBaseFilter *flt;
     IBasicAudio *ba;
     volatile LONG stop_workers;
+    volatile LONG poke_active;
     HANDLE entered;
 } Dls4Ctx;
 
@@ -274,8 +276,12 @@ static DWORD WINAPI dls4_poke_thread(void *arg)
 {
     Dls4Ctx *c = (Dls4Ctx *)arg;
     while (!InterlockedCompareExchange(&c->stop_workers, 0, 0)) {
+        if (!InterlockedCompareExchange(&c->poke_active, 0, 0)) {
+            SwitchToThread();
+            continue;
+        }
         /* Rapidly broadcasts cond_ (waking write_ds's cond_wait_ms so it cycles through
-         * holding bare lock_ continuously) and exercises dev_lock_ via put_Volume. */
+         * holding lock_ continuously) and exercises dev_lock_ via put_Volume. */
         IBaseFilter_SetSyncSource(c->flt, NULL);
         if (c->ba) IBasicAudio_put_Volume(c->ba, -100);
     }
@@ -314,7 +320,7 @@ static void test_dls4(void)
     /* 24 KB sample (> 8 KB buffer): fills DS ring buffer immediately and blocks in write_ds space < min_space */
     TestSample *smp = make_sample(24000);
     HANDLE entered = CreateEventW(NULL, FALSE, FALSE, NULL);
-    Dls4Ctx ctx = { mem, &smp->iface, flt, ba, 0, entered };
+    Dls4Ctx ctx = { mem, &smp->iface, flt, ba, 0, 0, entered };
     HANDLE poker = CreateThread(NULL, 0, dls4_poke_thread, &ctx, 0, NULL);
 
     int deadlocked = 0;
@@ -329,11 +335,13 @@ static void test_dls4(void)
         FILTER_STATE st = State_Stopped;
         HRESULT ghr = IBaseFilter_GetState(flt, 1000, &st);
         CHECK(ghr == S_OK, "iter %d GetState hr=0x%lx", iter, (unsigned long)ghr);
-        /* Kill while write_ds is cycling lock_ / cond_wait_ms / dev_lock_ */
+        /* Poke lock_ / dev_lock_ concurrently with write_ds while killing streaming thread */
+        InterlockedExchange(&ctx.poke_active, 1);
         if (iter & 1) SwitchToThread();
         TerminateThread(th, 1);
         WaitForSingleObject(th, 1000);
         CloseHandle(th);
+        InterlockedExchange(&ctx.poke_active, 0);
 
         /* Verify Stop() does NOT deadlock on leaked lock_ or corrupted dev_lock_ */
         HANDLE st_th = CreateThread(NULL, 0, dls4_stop_thread, flt, 0, NULL);
@@ -598,6 +606,7 @@ typedef struct SpyMediaType {
     IMFMediaType **watched_out;
     volatile LONG saw_nonnull_out;
     volatile LONG copy_calls;
+    volatile LONG raise_in_copy;
 } SpyMediaType;
 
 static HRESULT WINAPI smt_qi(IMFMediaType *s, REFIID iid, void **out)
@@ -652,6 +661,9 @@ static HRESULT WINAPI smt_CopyAllItems(IMFMediaType *s, IMFAttributes *d)
     if (m->watched_out && *m->watched_out != NULL) {
         InterlockedIncrement(&m->saw_nonnull_out);
     }
+    if (InterlockedCompareExchange(&m->raise_in_copy, 0, 0)) {
+        RaiseException(0xE0001440u, 0, 0, NULL);
+    }
     return IMFMediaType_CopyAllItems(m->inner, d);
 }
 static HRESULT WINAPI smt_GetMajorType(IMFMediaType *s, GUID *g) { return IMFMediaType_GetMajorType(((SpyMediaType *)s)->inner, g); }
@@ -677,6 +689,31 @@ typedef struct RaceCtx {
     MF_SINK_WRITER_STATISTICS *stats;
     IMFMediaType **mt_slot;
 } RaceCtx;
+
+static __thread volatile LONG t_dls12_armed;
+static __thread jmp_buf t_dls12_jmp;
+static LONG CALLBACK dls12_veh(PEXCEPTION_POINTERS ep)
+{
+    if (t_dls12_armed && ep->ExceptionRecord->ExceptionCode == 0xE0001440u) {
+        t_dls12_armed = 0;
+        longjmp(t_dls12_jmp, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+typedef struct Dls12ProbeCtx {
+    IMFTransform *t;
+    HRESULT hr;
+} Dls12ProbeCtx;
+
+static DWORD WINAPI dls12_probe_lock_thread(void *arg)
+{
+    Dls12ProbeCtx *c = (Dls12ProbeCtx *)arg;
+    MFT_INPUT_STREAM_INFO si;
+    memset(&si, 0, sizeof si);
+    c->hr = IMFTransform_GetInputStreamInfo(c->t, 0, &si);
+    return 0;
+}
 
 static DWORD WINAPI dls12_clobber_mt_thread(void *arg)
 {
@@ -743,7 +780,40 @@ static void test_dls12(void)
         if (out) { IMFMediaType_Release(out); out = NULL; }
 
         spy->watched_out = NULL;
-        IMFTransform_Release(vp);
+
+        /* Part A2: Guest CopyAllItems raising SEH inside VideoProcessorMFT::GetOutputAvailableType /
+         * GetInputCurrentType must unwind Transform::lock_ (via UnwindLock) and release the temp
+         * media type (via CallRefs) so another thread calling GetInputStreamInfo never deadlocks. */
+        PVOID veh = AddVectoredExceptionHandler(1, dls12_veh);
+        int lock_leaked = 0;
+        for (int which = 0; which < 2 && !lock_leaked; which++) {
+            spy->raise_in_copy = 1;
+            volatile int caught = 0;
+            t_dls12_armed = 1;
+            if (!setjmp(t_dls12_jmp)) {
+                out = NULL;
+                if (which == 0) IMFTransform_GetOutputAvailableType(vp, 0, 0, &out);
+                else IMFTransform_GetInputCurrentType(vp, 0, &out);
+                t_dls12_armed = 0;
+            } else {
+                caught = 1;
+            }
+            spy->raise_in_copy = 0;
+            CHECK(caught == 1, "DLS-12 SEH raise in CopyAllItems (which=%d) not caught", which);
+            Dls12ProbeCtx pc = { vp, E_FAIL };
+            HANDLE pth = CreateThread(NULL, 0, dls12_probe_lock_thread, &pc, 0, NULL);
+            if (WaitForSingleObject(pth, 1500) != WAIT_OBJECT_0) {
+                lock_leaked = 1;
+                TerminateThread(pth, 1);
+                CloseHandle(pth);
+                CHECK(0, "DLS-12 SEH unwind (which=%d) leaked Transform::lock_ (GetInputStreamInfo deadlocked)", which);
+            } else {
+                CloseHandle(pth);
+                CHECK(pc.hr == S_OK, "DLS-12 post-SEH GetInputStreamInfo (which=%d) hr=0x%lx", which, (unsigned long)pc.hr);
+            }
+        }
+        if (veh) RemoveVectoredExceptionHandler(veh);
+        if (!lock_leaked) IMFTransform_Release(vp);
         IMFMediaType_Release(&spy->iface);
     }
 
