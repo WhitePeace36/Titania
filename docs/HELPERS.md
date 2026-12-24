@@ -148,6 +148,8 @@ All reusable internal helpers live under `src/util/` (included from `src/*.cpp` 
 | `src/util/reg_root.h` | The registry root a path begins with, by its long or short name (`HKEY_LOCAL_MACHINE\...`, `hklm\...`), and the rest of the path | `tt_reg_root` |
 | `src/security_internal.h` | Private copies of a SID, ACL or security descriptor in the program's memory (the header with the lengths is read once, the copy is checked and used). Never check a program's SID or ACL and then read it again | `tt_sec::sid_copy`, `tt_sec::acl_copy`, `tt_sec::sd_copy` (`sd_snap::err`: why it was refused) |
 | `src/util/sa_copy.h` | The `SECURITY_ATTRIBUTES` of a creation call: a checked copy for a function that makes more than one object from it (two calls that read the program's memory can see two descriptors), the `NTSTATUS` of an error of `tt_sa_check`, and whether that error still lets the call open an object that exists | `tt_sa_copy`, `tt_sa_status`, `tt_sa_refuses_new` |
+| `include/module_lookup.h` | A loaded module by address or name inside a read section, and its whole lowercase base name: `tt_module::name` holds only 63 bytes, compare names with `tt::module_full_name` in buffers of `tt::module_name_max` | `tt::with_module_by_addr`, `tt::with_module_by_name`, `tt::module_full_name`, `tt::module_name_max` |
+| `src/loader_internal.h` | Makes a `tt_module` with its name (a long one stands in full behind the struct); never `calloc` one | `tt_loader::module_alloc` |
 
 ## Adding New Helpers
 - Whenever you implement new shareable logic (e.g. UTF-8/UTF-16 conversion, parsing, encoding, bounds-checked readers), put it directly in `src/util/` from the start and reuse/migrate callers across `src/` rather than keeping a local copy in one `.cpp` file.
