@@ -4,7 +4,7 @@
  *  - cost (HOT-9): a thread that waits for a timer of its own process is woken once, by itself. Bug: a helper thread was woken when the
  *    timer was set and again when it was due, and then it woke the waiter; a timer that was set and cancelled woke it too.
  *  - orders: what other threads and processes do to a timer meanwhile: set again (sooner, later), cancel, a second waiter, a waiter that is
- *    suspended or ended, a routine, other objects in the same wait, a time limit, a wait completion packet, a child process.
+ *    suspended, busy or ended, a routine, other objects in the same wait, a time limit, a wait completion packet, a child process.
  *  - query (TM-1b, KL-4; q1440.timer.*, sweep189, x64 = x86): the remaining time of a timer that does not run is minus the uptime.
  *    Bug: 0 once it had been set. NtSetTimer and NtCancelTimer refuse a high-resolution timer with C000000D. Bug: C0000024.
  *  - alert (R10): NtAlertThreadByThreadId reaches the thread with that id, however many there are, and never one that has ended.
@@ -31,6 +31,9 @@ typedef struct { LARGE_INTEGER left; BOOLEAN on; } timer_info;
 static NTSTATUS (NTAPI *NtSetTimer_)(HANDLE, LARGE_INTEGER *, void *, void *, BOOLEAN, LONG, BOOLEAN *);
 static NTSTATUS (NTAPI *NtCancelTimer_)(HANDLE, BOOLEAN *);
 static NTSTATUS (NTAPI *NtQueryTimer_)(HANDLE, int, void *, ULONG, ULONG *);
+#ifdef _WIN64
+static NTSTATUS (NTAPI *queue_apc)(HANDLE, HANDLE, void *, ULONG_PTR, ULONG_PTR, ULONG_PTR);
+#endif
 static int (WINAPI *queued)(HANDLE);   /* TITANIA_TEST_HOOKS: wait-list entries of a thread */
 
 static double now_ms(void) { LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f); return (double)q.QuadPart * 1000 / (double)f.QuadPart; }
@@ -103,6 +106,9 @@ static void ended(HANDLE t, const waiter *w, DWORD want, const char *what)
     CHECK(w->got == want, "%s: %#lx", what, w->got);
     CloseHandle(t);
 }
+#ifdef _WIN64
+static void NTAPI busy(ULONG_PTR a, ULONG_PTR b, ULONG_PTR c) { (void)a; (void)b; (void)c; Sleep(60); }
+#endif
 static volatile LONG routines;
 static void CALLBACK routine(void *arg, DWORD lo, DWORD hi) { (void)arg; (void)lo; (void)hi; routines++; }
 static void test_orders(void)
@@ -142,13 +148,15 @@ static void test_orders(void)
         set(t, 3600000, 0); a = W(.limit = 10); b = W(); th = start(&a); th2 = start(&b);
         ended(th, &a, WAIT_TIMEOUT, what); set(t, 1, 0); ended(th2, &b, 0, what);
         set(t, 30, 0); a = W(.limit = 1); b = W(); th = start(&a); th2 = start(&b);
-        CHECK(WaitForSingleObject(th, LONG_MS) == 0 && WaitForSingleObject(th2, a.got ? LONG_MS : 0) == (a.got || manual ? 0 : WAIT_TIMEOUT), "%s: the other one", what);
+        CHECK(WaitForSingleObject(th, LONG_MS) == 0 && WaitForSingleObject(th2, a.got || manual ? LONG_MS : 0) == (a.got || manual ? 0 : WAIT_TIMEOUT), "%s: the other one", what);
         if (!a.got && !manual) set(t, 1, 0);
         ended(th, &a, a.got, what); ended(th2, &b, 0, what);
 
         /* a time limit before the due time, then the rest of it; an event before it */
         at = now_ms(); set(t, 40, 0);
-        CHECK(WaitForSingleObject(t, 5) == WAIT_TIMEOUT || now_ms() - at > 39, "%s: before it was due", what);
+        DWORD early = WaitForSingleObject(t, 5);
+        CHECK(early == WAIT_TIMEOUT || (early == WAIT_OBJECT_0 && now_ms() - at > 39), "%s: before it was due", what);
+        if (early != WAIT_TIMEOUT) { at = now_ms(); set(t, 40, 0); }   /* (a busy computer: that wait has taken it) */
         CHECK(WaitForSingleObject(t, LONG_MS) == WAIT_OBJECT_0 && now_ms() - at > 39, "%s: %.1f ms", what, now_ms() - at);
         set(t, 3600000, 0); a = (waiter){ .h = { t, ev }, .n = 2, .limit = 3 * LONG_MS }; th = start(&a); SetEvent(ev); ended(th, &a, 1, what);
         CHECK(WaitForSingleObject(t, 0) == WAIT_TIMEOUT, "%s: set again and not due", what);
@@ -188,8 +196,20 @@ static void test_orders(void)
         set(t, 30, 0); a = W(); th = start(&a); SuspendThread(th); { CONTEXT c = { .ContextFlags = CONTEXT_CONTROL }; GetThreadContext(th, &c); }
         b = W(); th2 = start(&b); if (!manual) { Sleep(35); set(t, 1, 0); } ended(th2, &b, 0, what); ResumeThread(th); ended(th, &a, 0, what);
         /* ended: the timer is still there for the next one */
-        set(t, 30, 0); a = W(); th = start(&a); TerminateThread(th, 7); WaitForSingleObject(th, LONG_MS); CloseHandle(th);
-        CHECK(WaitForSingleObject(t, LONG_MS) == WAIT_OBJECT_0, "%s: after the end of the waiter", what);
+        for (double ms = 30, first;; ms *= 2) {
+            first = now_ms(); set(t, ms, 0); a = W(); th = start(&a); TerminateThread(th, 7); WaitForSingleObject(th, LONG_MS); CloseHandle(th);
+            if (now_ms() - first >= ms) continue;   /* (a busy computer: the waiter may have taken it) */
+            CHECK(WaitForSingleObject(t, LONG_MS) == WAIT_OBJECT_0, "%s: after the end of the waiter", what);
+            break;
+        }
+#ifdef _WIN64
+        /* busy with a special APC (i386 refuses them) from before the due time until after the limit: the timer came first
+         * (TIM2-5; bug: WAIT_TIMEOUT, and the timer was still signaled) */
+        set(t, 20, 0); a = W(.limit = 50); th = start(&a); Sleep(5);   /* (so that it sleeps) */
+        CHECK(!queue_apc(th, (HANDLE)1, busy, 0, 0, 0), "%s: a special APC", what);
+        ended(th, &a, 0, what);
+        CHECK(WaitForSingleObject(t, 0) == (manual ? WAIT_OBJECT_0 : WAIT_TIMEOUT), "%s: due while its waiter was busy", what);
+#endif
         /* its last handle is closed during the wait */
         HANDLE t2 = timer(manual, high); set(t2, 20, 0); a = W(.h = { t2 }); th = start(&a); CloseHandle(t2); ended(th, &a, 0, what);
 
@@ -408,6 +428,9 @@ int main(int argc, char **argv)
     NtSetTimer_ = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetTimer");
     NtCancelTimer_ = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCancelTimer");
     NtQueryTimer_ = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryTimer");
+#ifdef _WIN64
+    queue_apc = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueueApcThreadEx");
+#endif
     if (!strcmp(part, "child")) return argc < 3 || WaitForSingleObject((HANDLE)(size_t)strtoull(argv[2], NULL, 10), LONG_MS) != 0;
     if (!strcmp(part, "measure")) return measure(argc > 2 ? argv[2] : "", argc > 3 ? atoi(argv[3]) : 0);
     if (!strcmp(part, "alert") && argc == 4) { alert_steps(atoi(argv[2]), atoi(argv[3])); return fails != 0; }

@@ -2678,6 +2678,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 if (!dl.armed) {
                     wait_deadline_init(&dl, timeout_rel);
                 } else if (wait_deadline_expired(&dl, false)) {
+                    if (poll & POLL_TIMER) timers_look(objs, count);   /* (due before the limit, and this thread was busy: a special APC) */
                     q_claim(&q, Q_TIMEOUT);
                     continue;
                 }
