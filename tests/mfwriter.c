@@ -1137,11 +1137,11 @@ static void test_archive_sinks_media(void)
     IMFMediaType *nv12 = video_type(&MFVideoFormat_NV12, 64, 48);
     IMFMediaType *pcm = audio_type(&MFAudioFormat_PCM, 44100, 2, 16);
 
-    /* 1. MFCreateMPEG4MediaSink (video + audio) -> read back with SourceReader */
+    /* 1. MFCreateMPEG4MediaSink (video + audio) -> read back with SourceReader
+     * Win11 26100 (p19_sweep220_win26100_{x64,x86}.tsv lines 304-306,331-333): MPEG-4 sinks require a writable file byte stream */
     {
-        IStream *stm = NULL; IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL; IMFSinkWriter *w = NULL;
-        CreateStreamOnHGlobal(NULL, TRUE, &stm);
-        CHECK(onstream(stm, &bs) == S_OK && bs);
+        IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL; IMFSinkWriter *w = NULL;
+        CHECK(MFCreateTempFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, 0, &bs) == S_OK && bs);
         CHECK(pMPEG4(bs, h264, aac, &sink) == S_OK && sink);
         if (sink) {
             CHECK(MFCreateSinkWriterFromMediaSink(sink, NULL, &w) == S_OK && w);
@@ -1167,15 +1167,13 @@ static void test_archive_sinks_media(void)
             IMFSourceReader_Release(r);
         }
         IMFByteStream_Release(bs);
-        IStream_Release(stm);
     }
 
     /* the MPEG-4 sink also takes new streams: they follow the ones it has, under a number that is free */
     {
-        IStream *stm = NULL; IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL; IMFSinkWriter *w = NULL;
+        IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL; IMFSinkWriter *w = NULL;
         DWORD i = 7, n = 0;
-        CreateStreamOnHGlobal(NULL, TRUE, &stm);
-        CHECK(onstream(stm, &bs) == S_OK && bs);
+        CHECK(MFCreateTempFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, 0, &bs) == S_OK && bs);
         CHECK(pMPEG4(bs, NULL, aac, &sink) == S_OK && sink);
         if (sink) {
             CHECK(MFCreateSinkWriterFromMediaSink(sink, NULL, &w) == S_OK && w);
@@ -1188,14 +1186,12 @@ static void test_archive_sinks_media(void)
             IMFMediaSink_Release(sink);
         }
         IMFByteStream_Release(bs);
-        IStream_Release(stm);
     }
 
     /* 2. MFCreateFMPEG4MediaSink (fragmented MP4 with moof atom) */
     {
-        IStream *stm = NULL; IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL; IMFSinkWriter *w = NULL;
-        CreateStreamOnHGlobal(NULL, TRUE, &stm);
-        CHECK(onstream(stm, &bs) == S_OK && bs);
+        IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL; IMFSinkWriter *w = NULL;
+        CHECK(MFCreateTempFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, 0, &bs) == S_OK && bs);
         CHECK(pFMPEG4(bs, h264, NULL, &sink) == S_OK && sink);
         if (sink) {
             CHECK(MFCreateSinkWriterFromMediaSink(sink, NULL, &w) == S_OK && w);
@@ -1222,14 +1218,12 @@ static void test_archive_sinks_media(void)
             free(buf);
         }
         IMFByteStream_Release(bs);
-        IStream_Release(stm);
     }
 
     /* 3. MFCreate3GPMediaSink & MFCreateADTSMediaSink */
     {
-        IStream *stm = NULL; IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL; IMFSinkWriter *w = NULL;
-        CreateStreamOnHGlobal(NULL, TRUE, &stm);
-        CHECK(onstream(stm, &bs) == S_OK && bs);
+        IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL; IMFSinkWriter *w = NULL;
+        CHECK(MFCreateTempFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, 0, &bs) == S_OK && bs);
         CHECK(p3GP(bs, h264, aac, &sink) == S_OK && sink);
         if (sink) {
             CHECK(MFCreateSinkWriterFromMediaSink(sink, NULL, &w) == S_OK && w);
@@ -1248,7 +1242,6 @@ static void test_archive_sinks_media(void)
         QWORD len = 0;
         CHECK(IMFByteStream_GetLength(bs, &len) == S_OK && len > 200);
         IMFByteStream_Release(bs);
-        IStream_Release(stm);
     }
     {
         IStream *stm = NULL; IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL; IMFSinkWriter *w = NULL;

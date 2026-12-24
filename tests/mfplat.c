@@ -1037,7 +1037,8 @@ static void test_formats(void)
     vih.bmiHeader.biBitCount = 12;
     CHECK(MFInitMediaTypeFromVideoInfoHeader(t, &vih, sizeof vih, NULL) == E_INVALIDARG);   /* no subtype for 12 bpp */
     CHECK(MFInitMediaTypeFromVideoInfoHeader(t, &vih, sizeof vih, &MFVideoFormat_NV12) == S_OK);
-    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_DEFAULT_STRIDE, &v) == S_OK && (INT32)v == -16);
+    /* Win11 26100 (p19_sweep220_win26100_{x64,x86}.tsv line 108): NV12 stride is +16 for both height signs */
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_DEFAULT_STRIDE, &v) == S_OK && (INT32)v == 16);
     VIDEOINFOHEADER2 vih2;
     memset(&vih2, 0, sizeof vih2);
     vih2.bmiHeader = vih.bmiHeader; vih2.bmiHeader.biBitCount = 32; vih2.bmiHeader.biHeight = 8;

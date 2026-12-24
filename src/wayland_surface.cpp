@@ -856,14 +856,23 @@ void tt_wl_recompose(struct tt_wl_window *ww)
     tt_wl_unlock();
 }
 extern int tt_window_glass_info(const tt_window *w, uint32_t *frame_rgb);   /* user32_ext.cpp */
+extern void tt_dcomp_hook_glass_d3d(void);   /* dcomp.cpp */
+extern void tt_vk_glass_changed(HWND h);     /* vulkan.cpp */
+static uint8_t wl_glass_seen = 0;
+bool tt_wl_glass_seen(void) { return __atomic_load_n(&wl_glass_seen, __ATOMIC_ACQUIRE) != 0; }
 /* Takes over tt_window_glass_info and the parts that are opaque all the same (buffer pixels). tt_wl_set_compose comes after it. */
 void tt_wl_set_glass(struct tt_wl_window *ww, const pixman_region32_t *solid)
 {
     if (!ww) return;
+    HWND hwnd = NULL;
+    int glass = 0;
+    bool glass_changed = false;
     tt_wl_lock();
     /* asked under the lock: who switches glass off comes here after it, no older answer is stored over that one (DGR-2) */
     uint32_t frame_rgb = 0xFFFFFFu;
-    int glass = ww->win ? tt_window_glass_info(ww->win, &frame_rgb) : 0;
+    hwnd = ww->win ? ww->win->hwnd : NULL;
+    glass = ww->win ? tt_window_glass_info(ww->win, &frame_rgb) : 0;
+    if (glass) __atomic_store_n(&wl_glass_seen, 1, __ATOMIC_RELEASE);
     bool on = glass && solid && pixman_region32_not_empty((pixman_region32_t *)solid);
     if (ww->c_solid_on != on || (on && !pixman_region32_equal(&ww->c_solid, (pixman_region32_t *)solid))) {
         if (ww->c_solid_on) pixman_region32_fini(&ww->c_solid);
@@ -872,11 +881,14 @@ void tt_wl_set_glass(struct tt_wl_window *ww, const pixman_region32_t *solid)
         ww->compose_gen++;
     }
     if (ww->c_glass != (uint8_t)glass || (glass == 2 && ww->c_frame != frame_rgb)) {
+        if (ww->c_glass != (uint8_t)glass) glass_changed = true;
         ww->c_glass = (uint8_t)glass;
         ww->c_frame = frame_rgb;
         ww->compose_gen++;
     }
     tt_wl_unlock();
+    if (glass) tt_dcomp_hook_glass_d3d();
+    if (glass_changed && hwnd) tt_vk_glass_changed(hwnd);
 }
 /* layered windows (SetLayeredWindowAttributes, UpdateLayeredWindow) and window regions: see compose_rect_snap.
  * key: COLORREF, or ~0u for none; clip: buffer pixels, NULL for none. The next presented frame shows it. */

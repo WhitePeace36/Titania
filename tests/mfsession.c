@@ -2780,7 +2780,7 @@ static IMFByteStream *make_mem_bytestream(IStream **out_stm)
     return bs;
 }
 
-static void check_archive_sink_lifecycle(IMFMediaSink *sink, DWORD expected_streams, BOOL expect_initial_type, const GUID *first_major, IMFMediaType *set_type)
+static void check_archive_sink_lifecycle(IMFMediaSink *sink, DWORD expected_streams, BOOL expect_initial_type, const GUID *first_major, IMFMediaType *set_type, BOOL is_mp4, IMFMediaType *add_type)
 {
     DWORD caps = 0, n = 0, id = 99;
     IMFStreamSink *ss = NULL, *ss2 = NULL;
@@ -2792,14 +2792,30 @@ static void check_archive_sink_lifecycle(IMFMediaSink *sink, DWORD expected_stre
     GUID major = { 0 };
 
     CHECK(IMFMediaSink_GetCharacteristics(sink, NULL) == E_POINTER);
-    CHECK(IMFMediaSink_GetCharacteristics(sink, &caps) == S_OK &&
-          (caps & MEDIASINK_FIXED_STREAMS) && (caps & MEDIASINK_RATELESS));
-    CHECK(IMFMediaSink_AddStreamSink(sink, 9, NULL, &ss) == MF_E_STREAMSINKS_FIXED && !ss);
-    CHECK(IMFMediaSink_RemoveStreamSink(sink, 0) == MF_E_STREAMSINKS_FIXED);
-    CHECK(IMFMediaSink_GetStreamSinkCount(sink, NULL) == E_POINTER);
-    CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == S_OK && n == expected_streams);
-    CHECK(IMFMediaSink_GetStreamSinkByIndex(sink, expected_streams, &ss) == MF_E_INVALIDINDEX && !ss);
-    CHECK(IMFMediaSink_GetStreamSinkById(sink, 99, &ss) == MF_E_INVALIDSTREAMNUMBER && !ss);
+    /* Win11 26100 (p19_sweep220_win26100_{x64,x86}.tsv lines 295-377): MPEG-4/FMPEG4/3GP are RATELESS only (4), dynamic streams, preserve out-param on OOB */
+    if (is_mp4) {
+        CHECK(IMFMediaSink_GetCharacteristics(sink, &caps) == S_OK && caps == MEDIASINK_RATELESS);
+        ss = NULL;
+        CHECK(IMFMediaSink_AddStreamSink(sink, 9, add_type, &ss) == S_OK && ss);
+        if (ss) { IMFStreamSink_Release(ss); ss = NULL; }
+        CHECK(IMFMediaSink_RemoveStreamSink(sink, 0) == MF_E_INVALIDSTREAMNUMBER);
+        CHECK(IMFMediaSink_RemoveStreamSink(sink, 9) == S_OK);
+        CHECK(IMFMediaSink_GetStreamSinkCount(sink, NULL) == E_POINTER);
+        CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == S_OK && n == expected_streams);
+        ss = (IMFStreamSink *)(uintptr_t)0xdeadbeef;
+        CHECK(IMFMediaSink_GetStreamSinkByIndex(sink, expected_streams, &ss) == MF_E_INVALIDINDEX && ss == (IMFStreamSink *)(uintptr_t)0xdeadbeef);
+        CHECK(IMFMediaSink_GetStreamSinkById(sink, 99, &ss) == MF_E_INVALIDSTREAMNUMBER && ss == (IMFStreamSink *)(uintptr_t)0xdeadbeef);
+        ss = NULL;
+    } else {
+        CHECK(IMFMediaSink_GetCharacteristics(sink, &caps) == S_OK &&
+              (caps & MEDIASINK_FIXED_STREAMS) && (caps & MEDIASINK_RATELESS));
+        CHECK(IMFMediaSink_AddStreamSink(sink, 9, NULL, &ss) == MF_E_STREAMSINKS_FIXED && !ss);
+        CHECK(IMFMediaSink_RemoveStreamSink(sink, 0) == MF_E_STREAMSINKS_FIXED);
+        CHECK(IMFMediaSink_GetStreamSinkCount(sink, NULL) == E_POINTER);
+        CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == S_OK && n == expected_streams);
+        CHECK(IMFMediaSink_GetStreamSinkByIndex(sink, expected_streams, &ss) == MF_E_INVALIDINDEX && !ss);
+        CHECK(IMFMediaSink_GetStreamSinkById(sink, 99, &ss) == MF_E_INVALIDSTREAMNUMBER && !ss);
+    }
     CHECK(IMFMediaSink_GetStreamSinkByIndex(sink, 0, &ss) == S_OK && ss);
     if (!ss) return;
 
@@ -3100,8 +3116,10 @@ static void test_archive_sinks_basic(void)
 
     IStream *stm = NULL;
     IMFByteStream *bs = make_mem_bytestream(&stm);
+    IMFByteStream *file_bs = NULL;
     CHECK(bs != NULL);
-    if (!bs) return;
+    CHECK(MFCreateTempFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, 0, &file_bs) == S_OK && file_bs);
+    if (!bs || !file_bs) return;
 
     IMFMediaType *h264 = video_type(&MFVideoFormat_H264, 64, 48);
     IMFMediaType *rgb = video_type(&MFVideoFormat_RGB32, 64, 48);
@@ -3113,14 +3131,19 @@ static void test_archive_sinks_basic(void)
 
     /* invalid argument checks */
     CHECK(pMPEG4(bs, h264, aac, NULL) == E_POINTER);
-    /* 26100, rows mp4sink.*.NULL_stream, .no_type, .a_wrong_type: a refused MPEG-4 sink leaves the output as it was, an audio sink sets it to NULL */
+    /* 26100 (p19_sweep220_win26100_{x64,x86}.tsv lines 304-306, 331-333, 357): refused MPEG-4 leaves output untouched;
+     * non-writable mem stream -> E_INVALIDARG; writable file stream with NULL,NULL -> S_OK (0 streams) */
     CHECK(pMPEG4(NULL, h264, aac, &sink) == E_POINTER && sink == (IMFMediaSink *)1);
     sink = (IMFMediaSink *)1;
-    CHECK(pMPEG4(bs, NULL, NULL, &sink) == E_INVALIDARG && sink == (IMFMediaSink *)1);
-    if (sink && sink != (IMFMediaSink *)1) { DWORD n0 = 9; CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n0) == S_OK && n0 == 0); IMFMediaSink_Release(sink); }
+    CHECK(pMPEG4(bs, h264, aac, &sink) == E_INVALIDARG && sink == (IMFMediaSink *)1);
     sink = (IMFMediaSink *)1;
-    CHECK(pMPEG4(bs, rgb, NULL, &sink) == MF_E_INVALIDMEDIATYPE && sink == (IMFMediaSink *)1);
-    CHECK(pFMPEG4(bs, h264, NULL, NULL) == E_POINTER);
+    CHECK(pMPEG4(bs, NULL, NULL, &sink) == E_INVALIDARG && sink == (IMFMediaSink *)1);
+    sink = NULL;
+    CHECK(pMPEG4(file_bs, NULL, NULL, &sink) == S_OK && sink != NULL);
+    if (sink) { DWORD n0 = 9; CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n0) == S_OK && n0 == 0); IMFMediaSink_Shutdown(sink); IMFMediaSink_Release(sink); }
+    sink = (IMFMediaSink *)1;
+    CHECK(pMPEG4(file_bs, rgb, NULL, &sink) == MF_E_INVALIDMEDIATYPE && sink == (IMFMediaSink *)1);
+    CHECK(pFMPEG4(file_bs, h264, NULL, NULL) == E_POINTER);
     sink = (IMFMediaSink *)1;
     CHECK(p3GP(NULL, h264, aac, &sink) == E_POINTER && sink == (IMFMediaSink *)1);
     CHECK(pMP3(bs, NULL) == E_POINTER);
@@ -3142,7 +3165,7 @@ static void test_archive_sinks_basic(void)
     sink = (IMFMediaSink *)1;
     CHECK(pADTS(bs, pcm, &sink) == MF_E_INVALIDMEDIATYPE && !sink);
 
-    /* MFCreateMuxSink without a type (its attributes are optional) makes the MPEG-4 sinks that the exports above refuse; AddStreamSink brings the types */
+    /* Win11 26100 (p19_sweep220_win26100_{x64,x86}.tsv lines 241-252): MFCreateMuxSink without types refuses mem stream (E_INVALIDARG) and file stream (MF_E_INVALIDMEDIATYPE) */
     {
         typedef HRESULT (WINAPI *mux_sink_t)(GUID, IMFAttributes *, IMFByteStream *, IMFMediaSink **);
         static const GUID container[] = {
@@ -3152,43 +3175,37 @@ static void test_archive_sinks_basic(void)
         mux_sink_t pMux = (mux_sink_t)(void *)GetProcAddress(hmf, "MFCreateMuxSink");
         CHECK(pMux != NULL);
         for (int i = 0; pMux && i < 3; i++) {
-            IMFStreamSink *ss = NULL;
-            DWORD n = 9;
-            sink = NULL;
-            CHECK(pMux(container[i], NULL, bs, &sink) == S_OK && sink);
-            if (!sink) continue;
-            CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == S_OK && n == 0);
-            if (i == 0) CHECK(IMFMediaSink_AddStreamSink(sink, 1, h264, &ss) == S_OK && ss);
-            if (ss) IMFStreamSink_Release(ss);
-            CHECK(IMFMediaSink_Shutdown(sink) == S_OK);
-            CHECK(IMFMediaSink_Release(sink) == 0);
+            sink = (IMFMediaSink *)1;
+            CHECK(pMux(container[i], NULL, bs, &sink) == E_INVALIDARG && sink == (IMFMediaSink *)1);
+            sink = (IMFMediaSink *)1;
+            CHECK(pMux(container[i], NULL, file_bs, &sink) == MF_E_INVALIDMEDIATYPE && sink == (IMFMediaSink *)1);
         }
         sink = NULL;
     }
 
     /* MPEG4 (video + audio) */
-    CHECK(pMPEG4(bs, h264, aac, &sink) == S_OK && sink);
-    if (sink) { check_archive_sink_lifecycle(sink, 2, TRUE, &MFMediaType_Video, NULL); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
+    CHECK(pMPEG4(file_bs, h264, aac, &sink) == S_OK && sink);
+    if (sink) { check_archive_sink_lifecycle(sink, 2, TRUE, &MFMediaType_Video, NULL, TRUE, h264); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
 
     /* FMPEG4 (video only) */
-    CHECK(pFMPEG4(bs, h264, NULL, &sink) == S_OK && sink);
-    if (sink) { check_archive_sink_lifecycle(sink, 1, TRUE, &MFMediaType_Video, NULL); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
+    CHECK(pFMPEG4(file_bs, h264, NULL, &sink) == S_OK && sink);
+    if (sink) { check_archive_sink_lifecycle(sink, 1, TRUE, &MFMediaType_Video, NULL, TRUE, h264); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
 
     /* 3GP (video + audio) */
-    CHECK(p3GP(bs, h264, aac, &sink) == S_OK && sink);
-    if (sink) { check_archive_sink_lifecycle(sink, 2, TRUE, &MFMediaType_Video, NULL); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
+    CHECK(p3GP(file_bs, h264, aac, &sink) == S_OK && sink);
+    if (sink) { check_archive_sink_lifecycle(sink, 2, TRUE, &MFMediaType_Video, NULL, TRUE, h264); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
 
     /* MP3 (media type set via handler) */
     CHECK(pMP3(bs, &sink) == S_OK && sink);
-    if (sink) { check_archive_sink_lifecycle(sink, 1, FALSE, &MFMediaType_Audio, mp3); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
+    if (sink) { check_archive_sink_lifecycle(sink, 1, FALSE, &MFMediaType_Audio, mp3, FALSE, NULL); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
 
     /* AC3 */
     CHECK(pAC3(bs, ac3, &sink) == S_OK && sink);
-    if (sink) { check_archive_sink_lifecycle(sink, 1, TRUE, &MFMediaType_Audio, NULL); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
+    if (sink) { check_archive_sink_lifecycle(sink, 1, TRUE, &MFMediaType_Audio, NULL, FALSE, NULL); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
 
     /* ADTS */
     CHECK(pADTS(bs, aac, &sink) == S_OK && sink);
-    if (sink) { check_archive_sink_lifecycle(sink, 1, TRUE, &MFMediaType_Audio, NULL); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
+    if (sink) { check_archive_sink_lifecycle(sink, 1, TRUE, &MFMediaType_Audio, NULL, FALSE, NULL); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
 
     /* C1 + L2 + L4 regressions: reentrant Shutdown/ProcessSample/BeginFinalize inside IMFByteStream::Write,
      * NULL-data buffer Lock (L2), and failed AddClockStateSink rollback (L4) */
@@ -3265,6 +3282,7 @@ static void test_archive_sinks_basic(void)
     IMFMediaType_Release(mp3);
     IMFMediaType_Release(ac3);
     IMFMediaType_Release(pcm);
+    IMFByteStream_Release(file_bs);
     IMFByteStream_Release(bs);
     IStream_Release(stm);
 }

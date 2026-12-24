@@ -2750,6 +2750,11 @@ bool archive_is_elementary(ArchiveKind kind)
     return kind == ARCHIVE_MP3 || kind == ARCHIVE_AC3 || kind == ARCHIVE_ADTS;
 }
 
+bool archive_is_mp4_family(ArchiveKind kind)
+{
+    return kind == ARCHIVE_MPEG4 || kind == ARCHIVE_FMPEG4 || kind == ARCHIVE_3GP;
+}
+
 bool archive_video_subtype_ok(ArchiveKind kind, const GUID &sub)
 {
     if (kind == ARCHIVE_MPEG4 || kind == ARCHIVE_FMPEG4) {
@@ -2798,7 +2803,15 @@ bool archive_type_supported(ArchiveKind kind, const GUID &stream_major, IMFMedia
     GUID major = {}, sub = {};
     if (t->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !guid_eq(major, stream_major)) return false;
     if (t->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return false;
-    if (guid_eq(major, MFMediaType_Video)) return archive_video_subtype_ok(kind, sub);
+    if (guid_eq(major, MFMediaType_Video)) {
+        if (!archive_video_subtype_ok(kind, sub)) return false;
+        /* Win11 (RUN18 part J, p19_sweep220): MPEG-4 family rejects bare H.264 / video without frame size. */
+        if (archive_is_mp4_family(kind)) {
+            UINT64 fs = 0;
+            if (t->GetUINT64(MF_MT_FRAME_SIZE, &fs) < 0 || !(fs >> 32) || !(fs & 0xFFFFFFFFu)) return false;
+        }
+        return true;
+    }
     if (guid_eq(major, MFMediaType_Audio)) return archive_audio_subtype_ok(kind, sub);
     return false;
 }
@@ -3520,14 +3533,14 @@ public:
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
         }
-        *caps = (kind_ == ARCHIVE_MPEG4) ? MEDIASINK_RATELESS : (MEDIASINK_FIXED_STREAMS | MEDIASINK_RATELESS);
+        *caps = archive_is_mp4_family(kind_) ? MEDIASINK_RATELESS : (MEDIASINK_FIXED_STREAMS | MEDIASINK_RATELESS);
         return S_OK;
     }
     HRESULT WINAPI AddStreamSink(DWORD id, IMFMediaType_ *mt, IMFStreamSink_ **out) override
     {
         if (out && !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         if (out) *out = nullptr;
-        if (kind_ != ARCHIVE_MPEG4) {
+        if (!archive_is_mp4_family(kind_)) {
             tt::ScopedLock l(lock_);
             return shutdown_ ? MF_E_SHUTDOWN : MF_E_STREAMSINKS_FIXED;
         }
@@ -3556,7 +3569,7 @@ public:
     }
     HRESULT WINAPI RemoveStreamSink(DWORD id) override
     {
-        if (kind_ != ARCHIVE_MPEG4) {
+        if (!archive_is_mp4_family(kind_)) {
             tt::ScopedLock l(lock_);
             return shutdown_ ? MF_E_SHUTDOWN : MF_E_STREAMSINKS_FIXED;
         }
@@ -3594,7 +3607,7 @@ public:
     HRESULT WINAPI GetStreamSinkByIndex(DWORD i, IMFStreamSink_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (kind_ != ARCHIVE_MPEG4) *out = nullptr;
+        if (!archive_is_mp4_family(kind_)) *out = nullptr;
         ArchiveStreamSink *s = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -3609,7 +3622,7 @@ public:
     HRESULT WINAPI GetStreamSinkById(DWORD id, IMFStreamSink_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (kind_ != ARCHIVE_MPEG4) *out = nullptr;
+        if (!archive_is_mp4_family(kind_)) *out = nullptr;
         ArchiveStreamSink *found = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -4149,13 +4162,18 @@ static bool mf_com_ready()
 
 HRESULT tt_mfx_create_av_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaType_ *video, IMFMediaType_ *audio, bool types_required, IMFMediaSink_ **out)
 {
+    (void)types_required;
     if (!mf_com_ready()) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    /* Win11: every refusal leaves *out as it was */
+    /* Win11 (RUN18 part J, p19_sweep220): every refusal leaves *out untouched; types checked before stream
+     * writability; non-writable (memory) byte streams fail with E_INVALIDARG; NULL,NULL on writable stream succeeds. */
     if (!bs) return E_POINTER;
-    if (types_required && !video && !audio) return E_INVALIDARG;
     if (video && !archive_type_supported(kind, MFMediaType_Video, video)) return MF_E_INVALIDMEDIATYPE;
     if (audio && !archive_type_supported(kind, MFMediaType_Audio, audio)) return MF_E_INVALIDMEDIATYPE;
+    DWORD bscaps = 0;
+    HRESULT chr;
+    { tt::AppCall app; chr = bs->GetCapabilities(&bscaps); }
+    if (chr < 0 || !(bscaps & 2u /* MFBYTESTREAM_IS_WRITABLE */)) return E_INVALIDARG;
     ArchiveMediaSink *sink = new ArchiveMediaSink(kind, bs);
     if (video) sink->add_fixed_stream(MFMediaType_Video, video, 1);
     if (audio) sink->add_fixed_stream(MFMediaType_Audio, audio, 2);

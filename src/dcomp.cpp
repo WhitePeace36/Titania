@@ -41,6 +41,7 @@
 #include "xwindow.h"
 #include "dcomp_math.h"
 #include "dcomp_anim.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include <vector>
 #include <unordered_map>
@@ -51,6 +52,7 @@
 #include <unistd.h>
 
 void tt_vk_blend_next(HWND h);   /* vulkan.cpp */
+void tt_vk_set_blt_hwnd(HWND h, bool blt);   /* vulkan.cpp */
 void tt_vk_keep_child(HWND h);
 bool tt_vk_window_has_wayland_surface(HWND h);
 namespace {
@@ -1211,6 +1213,197 @@ void factory_hook(void)
     install_factory_hook();
     looking = false;
     __atomic_store_n(&hook_looked, true, __ATOMIC_RELEASE);
+}
+
+/* D9-1 / PIC-6 (RUN30 part KP): record whether a DXVK D3D9/D3D11 swapchain on an HWND uses a
+ * bit-block swap effect (alpha composites on glass) vs flip model (always opaque). Installed
+ * lazily ONLY after a window enables DWM glass and only for already-loaded dxgi.dll / d3d9.dll. */
+struct DxgiSwapDesc {
+    UINT w, h, rate_n, rate_d, fmt, scanline, scaling;
+    UINT sample_count, sample_qual;
+    UINT usage, count;
+    HWND hwnd;
+    BOOL windowed;
+    UINT swap_effect;
+    UINT flags;
+};
+struct D3DPresentParams {
+    UINT w, h, fmt, count, ms_type;
+    DWORD ms_qual;
+    UINT swap_effect;
+    HWND device_window;
+    BOOL windowed;
+    BOOL auto_ds;
+    UINT ds_fmt;
+    DWORD flags;
+    UINT rate, interval;
+};
+#ifdef __x86_64__
+static_assert(sizeof(DxgiSwapDesc) == 72 && offsetof(DxgiSwapDesc, hwnd) == 48 && offsetof(DxgiSwapDesc, swap_effect) == 60);
+static_assert(sizeof(D3DPresentParams) == 64 && offsetof(D3DPresentParams, swap_effect) == 24 && offsetof(D3DPresentParams, device_window) == 32);
+#else
+static_assert(sizeof(DxgiSwapDesc) == 60 && offsetof(DxgiSwapDesc, hwnd) == 44 && offsetof(DxgiSwapDesc, swap_effect) == 52);
+static_assert(sizeof(D3DPresentParams) == 56 && offsetof(D3DPresentParams, swap_effect) == 24 && offsetof(D3DPresentParams, device_window) == 28);
+#endif
+
+enum {
+    FAC_CreateSwapChain = 10,
+    D3D9_CreateDevice = 16, D3D9EX_CreateDeviceEx = 20,
+    D3D9DEV_CreateAdditionalSwapChain = 13, D3D9DEV_Reset = 16, D3D9DEVEX_ResetEx = 132,
+};
+typedef HRESULT (WINAPI *dxgi_create_sc_t)(void *, void *, const DxgiSwapDesc *, void **);
+typedef HRESULT (WINAPI *dxgi_create_sc_hwnd_t)(void *, void *, HWND, const SwapDesc1 *, const void *, void *, void **);
+typedef HRESULT (WINAPI *d3d9_create_dev_t)(void *, UINT, UINT, HWND, DWORD, D3DPresentParams *, void **);
+typedef HRESULT (WINAPI *d3d9_create_dev_ex_t)(void *, UINT, UINT, HWND, DWORD, D3DPresentParams *, void *, void **);
+typedef HRESULT (WINAPI *d3d9_add_sc_t)(void *, D3DPresentParams *, void **);
+typedef HRESULT (WINAPI *d3d9_reset_t)(void *, D3DPresentParams *);
+typedef HRESULT (WINAPI *d3d9_reset_ex_t)(void *, D3DPresentParams *, void *);
+
+dxgi_create_sc_t dxvk_create_sc;
+dxgi_create_sc_hwnd_t dxvk_create_sc_hwnd;
+d3d9_create_dev_t dxvk_d3d9_create_dev, dxvk_d3d9_create_dev_base;
+d3d9_create_dev_ex_t dxvk_d3d9_create_dev_ex;
+d3d9_add_sc_t dxvk_d3d9_add_sc;
+d3d9_reset_t dxvk_d3d9_reset;
+d3d9_reset_ex_t dxvk_d3d9_reset_ex;
+void *d3d9_ref_fn;
+bool dxgi_glass_hooked, d3d9_glass_hooked, d3d9_dev_hooked;
+
+bool patch_dxvk_slot(void *ref_fn, void **vt, unsigned slot, void **orig_out, void *hook_fn)
+{
+    void *fn = vt[slot];
+    if (fn == hook_fn) return true;
+    bool own = tt::with_module_by_addr(ref_fn, [vt, fn](tt_module *dm) {
+        return dm && tt::find_module_by_addr_locked(vt) == dm && tt::find_module_by_addr_locked(fn) == dm;
+    });
+    if (!own) return false;
+    DWORD old = 0;
+    auto prot = k32<BOOL (WINAPI *)(void *, size_t, DWORD, DWORD *)>("VirtualProtect");
+    tt::ScopedLock l(hook_lock);
+    if (!*orig_out && vt[slot] != hook_fn && prot(&vt[slot], sizeof(void *), 0x04 /* PAGE_READWRITE */, &old)) {
+        *orig_out = vt[slot];
+        __atomic_store_n(&vt[slot], hook_fn, __ATOMIC_RELEASE);
+        prot(&vt[slot], sizeof(void *), old, &old);
+    }
+    return *orig_out != NULL;
+}
+void d3d9_record_pp(HWND focus, const D3DPresentParams *pp)
+{
+    D3DPresentParams p = {};
+    if (!pp || !tt_peek_copy(&p, pp, sizeof p)) return;
+    HWND h = p.device_window ? p.device_window : focus;
+    if (h) tt_vk_set_blt_hwnd(h, p.swap_effect >= 1 && p.swap_effect <= 3);   /* DISCARD(1), FLIP(2), COPY(3); not FLIPEX(5) */
+}
+HRESULT WINAPI hk_dxgi_create_sc(void *fac, void *dev, const DxgiSwapDesc *d, void **out)
+{
+    DxgiSwapDesc s = {};
+    if (d && tt_peek_copy(&s, d, sizeof s) && s.hwnd)
+        tt_vk_set_blt_hwnd(s.hwnd, s.swap_effect == 0 || s.swap_effect == 1);   /* DISCARD(0), SEQUENTIAL(1) */
+    return dxvk_create_sc(fac, dev, d, out);
+}
+HRESULT WINAPI hk_dxgi_create_sc_hwnd(void *fac, void *dev, HWND hwnd, const SwapDesc1 *d, const void *fs, void *ro, void **out)
+{
+    SwapDesc1 s = {};
+    if (hwnd && d && tt_peek_copy(&s, d, sizeof s))
+        tt_vk_set_blt_hwnd(hwnd, s.effect == 0 || s.effect == 1);   /* DISCARD(0), SEQUENTIAL(1) */
+    return dxvk_create_sc_hwnd(fac, dev, hwnd, d, fs, ro, out);
+}
+HRESULT WINAPI hk_d3d9_add_sc(void *dev, D3DPresentParams *pp, void **out)
+{
+    d3d9_record_pp(NULL, pp);
+    return dxvk_d3d9_add_sc(dev, pp, out);
+}
+HRESULT WINAPI hk_d3d9_reset(void *dev, D3DPresentParams *pp)
+{
+    d3d9_record_pp(NULL, pp);
+    return dxvk_d3d9_reset(dev, pp);
+}
+HRESULT WINAPI hk_d3d9_reset_ex(void *dev, D3DPresentParams *pp, void *dm)
+{
+    d3d9_record_pp(NULL, pp);
+    return dxvk_d3d9_reset_ex(dev, pp, dm);
+}
+void hook_d3d9_dev_vtable(void *dev, bool is_ex)
+{
+    if (!dev || !d3d9_ref_fn || __atomic_load_n(&d3d9_dev_hooked, __ATOMIC_ACQUIRE)) return;
+    void **vt = *(void ***)dev;
+    patch_dxvk_slot(d3d9_ref_fn, vt, D3D9DEV_CreateAdditionalSwapChain, (void **)&dxvk_d3d9_add_sc, (void *)hk_d3d9_add_sc);
+    patch_dxvk_slot(d3d9_ref_fn, vt, D3D9DEV_Reset, (void **)&dxvk_d3d9_reset, (void *)hk_d3d9_reset);
+    if (is_ex) patch_dxvk_slot(d3d9_ref_fn, vt, D3D9DEVEX_ResetEx, (void **)&dxvk_d3d9_reset_ex, (void *)hk_d3d9_reset_ex);
+    if (is_ex && dxvk_d3d9_reset_ex) __atomic_store_n(&d3d9_dev_hooked, true, __ATOMIC_RELEASE);
+}
+HRESULT WINAPI hk_d3d9_create_dev(void *d3d, UINT ad, UINT dt, HWND focus, DWORD fl, D3DPresentParams *pp, void **out)
+{
+    d3d9_record_pp(focus, pp);
+    HRESULT hr = dxvk_d3d9_create_dev(d3d, ad, dt, focus, fl, pp, out);
+    if (hr >= 0 && out && *out) hook_d3d9_dev_vtable(*out, false);
+    return hr;
+}
+HRESULT WINAPI hk_d3d9_create_dev_base(void *d3d, UINT ad, UINT dt, HWND focus, DWORD fl, D3DPresentParams *pp, void **out)
+{
+    d3d9_record_pp(focus, pp);
+    HRESULT hr = dxvk_d3d9_create_dev_base(d3d, ad, dt, focus, fl, pp, out);
+    if (hr >= 0 && out && *out) hook_d3d9_dev_vtable(*out, false);
+    return hr;
+}
+HRESULT WINAPI hk_d3d9_create_dev_ex(void *d3d, UINT ad, UINT dt, HWND focus, DWORD fl, D3DPresentParams *pp, void *dm, void **out)
+{
+    d3d9_record_pp(focus, pp);
+    HRESULT hr = dxvk_d3d9_create_dev_ex(d3d, ad, dt, focus, fl, pp, dm, out);
+    if (hr >= 0 && out && *out) hook_d3d9_dev_vtable(*out, true);
+    return hr;
+}
+void hook_glass_d3d(void)
+{
+    if (__builtin_expect(__atomic_load_n(&dxgi_glass_hooked, __ATOMIC_ACQUIRE) &&
+                         __atomic_load_n(&d3d9_glass_hooked, __ATOMIC_ACQUIRE), 1)) return;
+    static __thread bool glass_hooking;
+    if (glass_hooking) return;
+    tt::UnwindUndo left(nullptr, [](void *) { glass_hooking = false; });
+    glass_hooking = true;
+    auto gmh = k32<HMODULE (WINAPI *)(const WCHAR *)>("GetModuleHandleW");
+    auto gpa = k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress");
+    if (!__atomic_load_n(&dxgi_glass_hooked, __ATOMIC_ACQUIRE)) {
+        if (HMODULE m = gmh((const WCHAR *)u"dxgi.dll")) {
+            void *create = gpa(m, "CreateDXGIFactory1");
+            void *f = NULL;
+            if (create && ((HRESULT (WINAPI *)(const GUID *, void **))create)(&IID_IDXGIFactory2, &f) >= 0 && f) {
+                void **vt = *(void ***)f;
+                patch_dxvk_slot(create, vt, FAC_CreateSwapChain, (void **)&dxvk_create_sc, (void *)hk_dxgi_create_sc);
+                patch_dxvk_slot(create, vt, FAC_CreateSwapChainForHwnd, (void **)&dxvk_create_sc_hwnd, (void *)hk_dxgi_create_sc_hwnd);
+                rel(f);
+            }
+            __atomic_store_n(&dxgi_glass_hooked, true, __ATOMIC_RELEASE);
+        }
+    }
+    if (!__atomic_load_n(&d3d9_glass_hooked, __ATOMIC_ACQUIRE)) {
+        if (HMODULE m = gmh((const WCHAR *)u"d3d9.dll")) {
+            void *c9ex = gpa(m, "Direct3DCreate9Ex");
+            void *c9 = gpa(m, "Direct3DCreate9");
+            void **vt_ex = NULL;
+            if (c9ex) {
+                d3d9_ref_fn = c9ex;
+                void *d = NULL;
+                if (((HRESULT (WINAPI *)(UINT, void **))c9ex)(32, &d) >= 0 && d) {
+                    vt_ex = *(void ***)d;
+                    patch_dxvk_slot(c9ex, vt_ex, D3D9_CreateDevice, (void **)&dxvk_d3d9_create_dev, (void *)hk_d3d9_create_dev);
+                    patch_dxvk_slot(c9ex, vt_ex, D3D9EX_CreateDeviceEx, (void **)&dxvk_d3d9_create_dev_ex, (void *)hk_d3d9_create_dev_ex);
+                    rel(d);
+                }
+            }
+            if (c9) {
+                if (!d3d9_ref_fn) d3d9_ref_fn = c9;
+                if (void *d = ((void *(WINAPI *)(UINT))c9)(32)) {
+                    void **vt = *(void ***)d;
+                    if (vt != vt_ex)
+                        patch_dxvk_slot(c9, vt, D3D9_CreateDevice, (void **)&dxvk_d3d9_create_dev_base, (void *)hk_d3d9_create_dev_base);
+                    rel(d);
+                }
+            }
+            __atomic_store_n(&d3d9_glass_hooked, true, __ATOMIC_RELEASE);
+        }
+    }
+    glass_hooking = false;
 }
 
 /* ------------------------------------------------------------------ the device */
@@ -3122,6 +3315,7 @@ void tt_dcomp_attach(void)
     if (!env || strcmp(env, "0")) factory_hook();
 }
 void tt_dcomp_window_changed(void) { wake_animator(); }
+void tt_dcomp_hook_glass_d3d(void) { hook_glass_d3d(); }
 
 /* test hook (TITANIA_TEST_HOOKS=1): 0: frames composed | items drawn << 32; 1, 2: see below; 3: keep a copy of each
  * composed frame from now on, 4: no more, 6: no more but keep the last; 5: the animator's thread is there, 7: how often

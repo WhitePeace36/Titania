@@ -12164,3 +12164,11 @@ src/debugapi.cpp                     ^test_aion2_ft_perf_1440\b
 src/sync.cpp                         ^test_aion2_ft_perf_1440\b
 src/frame_trace.cpp                  ^test_aion2_ft_perf_1440\b
 tests/test_aion2_ft_perf_1440.c      ^test_aion2_ft_perf_1440\b
+src/vulkan.cpp                 ^test_gfx_mf_p2p3_1440\b
+src/wayland_surface.cpp        ^test_gfx_mf_p2p3_1440\b
+src/dcomp.cpp                  ^test_gfx_mf_p2p3_1440\b
+src/opengl.cpp                 ^test_gfx_mf_p2p3_1440\b
+src/mfsession.cpp              ^test_gfx_mf_p2p3_1440\b
+src/mfsinks.cpp                ^test_gfx_mf_p2p3_1440\b
+src/mf_ext.cpp                 ^test_gfx_mf_p2p3_1440\b
+src/mfformat.cpp               ^test_gfx_mf_p2p3_1440\b

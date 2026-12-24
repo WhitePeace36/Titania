@@ -802,8 +802,13 @@ static_assert(sizeof(VIDEOINFOHEADER_) == 88 && sizeof(VIDEOINFOHEADER2_) == 112
 enum : DWORD { AMINTERLACE_IsInterlaced = 1, AMINTERLACE_DisplayModeBobOrWeave = 0x80, AMCONTROL_COLORINFO_PRESENT = 0x80 };
 }
 
+static void par_of(DWORD ax, DWORD ay, DWORD w, DWORD h, DWORD *px, DWORD *py);
+
 static HRESULT init_from_vih2(IMFMediaType_ *t, const VIDEOINFOHEADER2_ *v, const GUID *sub, DWORD par_x, DWORD par_y)
 {
+    t->DeleteAllItems();
+    Setter s{ t };
+    s.guid(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     GUID g;
     if (!sub) {
         DWORD code;
@@ -819,23 +824,29 @@ static HRESULT init_from_vih2(IMFMediaType_ *t, const VIDEOINFOHEADER2_ *v, cons
         g = mf_subtype(code);
         sub = &g;
     }
-    t->DeleteAllItems();
-    Setter s{ t };
-    DWORD height = v->bmi.biHeight < 0 ? 0u - (DWORD)v->bmi.biHeight : (DWORD)v->bmi.biHeight;   /* INT_MIN safe */
-    s.guid(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     s.guid(MF_MT_SUBTYPE, *sub);
-    s.u64(MF_MT_PIXEL_ASPECT_RATIO, par_x, par_y);
-    if (v->bmi.biWidth || height) s.u64(MF_MT_FRAME_SIZE, (DWORD)v->bmi.biWidth, height);
-    LONG stride = 0;
-    if (tt_MFGetStrideForBitmapInfoHeader(sub->d1, (DWORD)v->bmi.biWidth, &stride) >= 0) {
-        if (v->bmi.biHeight < 0) stride = (LONG)(0u - (DWORD)stride);   /* top-down DIB */
-        if (stride) {
-            s.u32(MF_MT_DEFAULT_STRIDE, (UINT)stride);
-            uint64_t sample = (uint64_t)(stride < 0 ? 0u - (DWORD)stride : (DWORD)stride) * height;
-            if (sample <= 0xFFFFFFFFu) s.u32(MF_MT_SAMPLE_SIZE, (UINT)sample);
-        }
+    const VideoFormat *fmt = find_format(*sub);
+    if (fmt) {
         s.u32(MF_MT_FIXED_SIZE_SAMPLES, 1);
         s.u32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+    }
+    DWORD height = v->bmi.biHeight < 0 ? 0u - (DWORD)v->bmi.biHeight : (DWORD)v->bmi.biHeight;   /* INT_MIN safe */
+    if (v->bmi.biWidth && height) {
+        s.u64(MF_MT_FRAME_SIZE, (DWORD)v->bmi.biWidth, height);
+        if (fmt) {
+            LONG stride = 0;
+            if (tt_MFGetStrideForBitmapInfoHeader(fmt->code, (DWORD)v->bmi.biWidth, &stride) >= 0) {
+                if (fmt->bottom_up && v->bmi.biHeight < 0) stride = (LONG)(0u - (DWORD)stride);   /* top-down RGB DIB */
+                if (stride) s.u32(MF_MT_DEFAULT_STRIDE, (UINT)stride);
+            }
+            UINT sample = 0;
+            HRESULT ihr = tt_MFCalculateImageSize(sub, (UINT)v->bmi.biWidth, height, &sample);
+            if (ihr < 0) return ihr;
+            s.u32(MF_MT_SAMPLE_SIZE, sample);
+        }
+        if (par_x && par_y) s.u64(MF_MT_PIXEL_ASPECT_RATIO, par_x, par_y);
+        if (!(v->interlace_flags & AMINTERLACE_IsInterlaced)) s.u32(MF_MT_INTERLACE_MODE, INTERLACE_PROGRESSIVE);
+        else if (v->interlace_flags & AMINTERLACE_DisplayModeBobOrWeave) s.u32(MF_MT_INTERLACE_MODE, INTERLACE_MIXED);
     }
     if (v->bmi.biSizeImage) s.u32(MF_MT_SAMPLE_SIZE, v->bmi.biSizeImage);
     if (v->src.left || v->src.top || v->src.right || v->src.bottom) {
@@ -862,8 +873,6 @@ static HRESULT init_from_vih2(IMFMediaType_ *t, const VIDEOINFOHEADER2_ *v, cons
         if (c >> 22 & 0x1f) s.u32(MF_MT_VIDEO_PRIMARIES, c >> 22 & 0x1f);
         if (c >> 27 & 0x1f) s.u32(MF_MT_TRANSFER_FUNCTION, c >> 27 & 0x1f);
     }
-    if (!(v->interlace_flags & AMINTERLACE_IsInterlaced)) s.u32(MF_MT_INTERLACE_MODE, INTERLACE_PROGRESSIVE);
-    else if (v->interlace_flags & AMINTERLACE_DisplayModeBobOrWeave) s.u32(MF_MT_INTERLACE_MODE, INTERLACE_MIXED);
     return s.hr;
 }
 
@@ -871,7 +880,11 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromVideoInfoHeader2(IMFMediaType_ *t, c
 {
     if (!t || !v || size < sizeof *v || size > (16u << 20) || !tt_mem_readable(v, size)) return E_INVALIDARG;
     if (sub && !tt_mem_readable(sub, sizeof *sub)) return E_POINTER;
-    HRESULT hr = init_from_vih2(t, v, sub, 1, 1);
+    DWORD px = 0, py = 0;
+    DWORD height = v->bmi.biHeight < 0 ? 0u - (DWORD)v->bmi.biHeight : (DWORD)v->bmi.biHeight;
+    if (v->aspect_x && v->aspect_y && v->bmi.biWidth && height)
+        par_of(v->aspect_x, v->aspect_y, (DWORD)v->bmi.biWidth, height, &px, &py);
+    HRESULT hr = init_from_vih2(t, v, sub, px, py);
     if (hr >= 0 && size > sizeof *v) hr = t->SetBlob(MF_MT_USER_DATA, (const BYTE *)(v + 1), size - (UINT)sizeof *v);
     return hr;
 }

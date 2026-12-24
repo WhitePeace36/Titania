@@ -32,6 +32,7 @@
 #include "gamma.h"
 #include "frame_trace.h"
 #include "util/guest_copy.h"
+#include "util/guest_array.h"
 #include "util/guest_probe.h"
 #include "user.h"
 #include "gdi.h"
@@ -1259,7 +1260,8 @@ static void gl_sw_sem_gen(GLsizei n, GLuint *ids)
     if ((size_t)n > (1u << 20) || !tt_mem_writable(ids, (size_t)n * sizeof(GLuint))) {
         gl_set_pending_error(GL_INVALID_VALUE); return;
     }
-    std::vector<GLuint> tmp((size_t)n);
+    tt::guest_array<GLuint, 16> tmp((size_t)n);
+    if (!tmp.p) { gl_set_pending_error(GL_OUT_OF_MEMORY); return; }
     pthread_mutex_lock(&cur_ctx->group->lock);
     __atomic_store_n(&cur_ctx->group->has_objects, true, __ATOMIC_RELEASE);
     for (GLsizei i = 0; i < n; i++) {
@@ -1267,10 +1269,10 @@ static void gl_sw_sem_gen(GLsizei n, GLuint *ids)
         do { id = cur_ctx->group->next_sw_sem_id++; }
         while (!id || cur_ctx->group->sw_sems_gen.count(id) || cur_ctx->group->sw_sems_live.count(id));
         cur_ctx->group->sw_sems_gen.insert(id);
-        tmp[(size_t)i] = id;
+        tmp.p[(size_t)i] = id;
     }
     pthread_mutex_unlock(&cur_ctx->group->lock);
-    memcpy(ids, tmp.data(), (size_t)n * sizeof(GLuint));
+    tmp.write(ids, (size_t)n);
 }
 static void gl_sw_sem_bind(GLuint id)
 {
@@ -1285,13 +1287,16 @@ static bool gl_sw_sem_del(GLsizei n, const GLuint *ids)
 {
     if (n < 0) { gl_set_pending_error(GL_INVALID_VALUE); return false; }
     if (n == 0 || !ids || !cur_ctx || !cur_ctx->group) return true;
-    if ((size_t)n > (1u << 20) || !tt_mem_readable(ids, (size_t)n * sizeof(GLuint))) {
+    if ((size_t)n > (1u << 20)) {
         gl_set_pending_error(GL_INVALID_VALUE); return false;
     }
-    std::vector<GLuint> tmp((size_t)n);
-    memcpy(tmp.data(), ids, (size_t)n * sizeof(GLuint));
+    tt::guest_array<GLuint, 16> tmp((size_t)n);
+    if (!tmp.p) { gl_set_pending_error(GL_OUT_OF_MEMORY); return false; }
+    if (!tmp.read(ids, (size_t)n)) {
+        gl_set_pending_error(GL_INVALID_VALUE); return false;
+    }
     pthread_mutex_lock(&cur_ctx->group->lock);
-    for (GLuint id : tmp) if (id) { cur_ctx->group->sw_sems_gen.erase(id); cur_ctx->group->sw_sems_live.erase(id); }
+    for (GLsizei i = 0; i < n; i++) if (GLuint id = tmp.p[i]) { cur_ctx->group->sw_sems_gen.erase(id); cur_ctx->group->sw_sems_live.erase(id); }
     pthread_mutex_unlock(&cur_ctx->group->lock);
     return true;
 }
@@ -1476,24 +1481,22 @@ static bool gl_ext_fbo_translate_delete(GLsizei n, const GLuint *ids, std::vecto
 }
 static void gl_record_rbos(GLsizei n, const GLuint *ids)
 {
-    if (!cur_ctx || !cur_ctx->group || n <= 0 || !ids) return;
-    if ((size_t)n > (1u << 20) || !tt_mem_readable(ids, (size_t)n * sizeof(GLuint))) return;
-    std::vector<GLuint> copy((size_t)n);
-    memcpy(copy.data(), ids, (size_t)n * sizeof(GLuint));
+    if (!cur_ctx || !cur_ctx->group || n <= 0 || !ids || (size_t)n > (1u << 20)) return;
+    tt::guest_array<GLuint, 16> copy((size_t)n);
+    if (!copy.p || !copy.read(ids, (size_t)n)) return;
     gl_share_group *g = cur_ctx->group.get();
     tt::ScopedLock l(g->lock);
     __atomic_store_n(&g->has_objects, true, __ATOMIC_RELEASE);
-    for (GLuint id : copy) if (id) g->gen_rbos.insert(id);
+    for (GLsizei i = 0; i < n; i++) if (GLuint id = copy.p[i]) g->gen_rbos.insert(id);
 }
 static void gl_erase_rbos(GLsizei n, const GLuint *ids)
 {
-    if (!cur_ctx || !cur_ctx->group || n <= 0 || !ids) return;
-    if ((size_t)n > (1u << 20) || !tt_mem_readable(ids, (size_t)n * sizeof(GLuint))) return;
-    std::vector<GLuint> copy((size_t)n);
-    memcpy(copy.data(), ids, (size_t)n * sizeof(GLuint));
+    if (!cur_ctx || !cur_ctx->group || n <= 0 || !ids || (size_t)n > (1u << 20)) return;
+    tt::guest_array<GLuint, 16> copy((size_t)n);
+    if (!copy.p || !copy.read(ids, (size_t)n)) return;
     gl_share_group *g = cur_ctx->group.get();
     tt::ScopedLock l(g->lock);
-    for (GLuint id : copy) g->gen_rbos.erase(id);
+    for (GLsizei i = 0; i < n; i++) g->gen_rbos.erase(copy.p[i]);
 }
 static bool gl_has_rbo(GLuint id)
 {

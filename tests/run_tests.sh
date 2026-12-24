@@ -1856,6 +1856,30 @@ wayland_tests() {  # compositor-label
         # program (Wayland protocol error, a second wp_fifo_v1 on one surface); both present now (bug 282)
         run "d3d11clear: two devices and swapchains on one window (bugs 266, 282)" "D3D11 TWO DONE" \
             sh -c "out=\$(../titania d3d11clear.exe 30 1 two 2>&1); rc=\$?; printf '%s\n' \"\$out\"; if printf '%s\n' \"\$out\" | grep -q -i 'connection lost'; then exit 1; fi; printf '%s\n' \"\$out\" | grep -q 'D3D11 TWO OK' && echo D3D11 TWO DONE; exit \$rc"
+        if have_dll d3d9.dll; then
+            run "test_gfx_mf_p2p3_1440 glass_d9 (D9-1/PIC-6: D3D9 DISCARD/COPY/blur glass alpha vs FLIPEX and non-glass opaque; WAYLAND_DEBUG)" "GFX GLASS WIRE OK" \
+                sh -c 'for spec in "d9_glass_discard:alpha" "d9_glass_x8r8:alpha" "d9_glass_blur:alpha" "d9_glass_flipex:opaque" "d9_opaque_a8r8:opaque"; do
+                    m=${spec%:*}; want=${spec#*:}
+                    out=$(WAYLAND_DEBUG=1 TITANIA_STRICT=1 ../titania test_gfx_mf_p2p3_1440.exe "$m" 2>&1) || { printf "%s\n" "$out"; exit 1; }
+                    printf "%s\n" "$out" | grep -q "TEST_GFX_MF_P2P3_1440 OK" || { printf "%s\n" "$out"; exit 1; }
+                    printf "%s\n" "$out" | awk -v want="$want" -v m="$m" '\''
+                        /mesa vk display queue/ && /create_buffer\(/ { split($0, a, ", "); if (a[3]+0 == 200 && a[4]+0 == 120) { n++; f = a[6]+0; aok = (f==0 || f==875713089 || f==875708993); ook = (f==1 || f==875713112 || f==875709016); if (want=="alpha" && !aok) bad++; if (want=="opaque" && !ook) bad++; } }
+                        /mesa vk display queue/ && /create_immed\(/ { if ($0 ~ /, 200, 120, /) { n++; aok = ($0 ~ /875713089|875708993|0x34325241|0x34324241/); ook = ($0 ~ /875713112|875709016|0x34325258|0x34324258/); if (want=="alpha" && !aok) bad++; if (want=="opaque" && !ook) bad++; } }
+                        END { if (n == 0 || bad > 0) { printf "FAIL %s: want=%s n=%d bad=%d\n", m, want, n, bad; exit 1 } }
+                    '\'' || { printf "%s\n" "$out"; exit 1; }
+                done; echo "GFX GLASS WIRE OK"'
+        fi
+        run "test_gfx_mf_p2p3_1440 glass_d11 (D9-1/PIC-6: D3D11 DISCARD glass alpha vs FLIP_DISCARD and non-glass opaque; WAYLAND_DEBUG)" "GFX GLASS WIRE OK" \
+            sh -c 'for spec in "d11_glass_discard:alpha" "d11_glass_flip:opaque" "d11_opaque_bgra:opaque"; do
+                m=${spec%:*}; want=${spec#*:}
+                out=$(WAYLAND_DEBUG=1 TITANIA_STRICT=1 ../titania test_gfx_mf_p2p3_1440.exe "$m" 2>&1) || { printf "%s\n" "$out"; exit 1; }
+                printf "%s\n" "$out" | grep -q "TEST_GFX_MF_P2P3_1440 OK" || { printf "%s\n" "$out"; exit 1; }
+                printf "%s\n" "$out" | awk -v want="$want" -v m="$m" '\''
+                    /mesa vk display queue/ && /create_buffer\(/ { split($0, a, ", "); if (a[3]+0 == 200 && a[4]+0 == 120) { n++; f = a[6]+0; aok = (f==0 || f==875713089 || f==875708993); ook = (f==1 || f==875713112 || f==875709016); if (want=="alpha" && !aok) bad++; if (want=="opaque" && !ook) bad++; } }
+                    /mesa vk display queue/ && /create_immed\(/ { if ($0 ~ /, 200, 120, /) { n++; aok = ($0 ~ /875713089|875708993|0x34325241|0x34324241/); ook = ($0 ~ /875713112|875709016|0x34325258|0x34324258/); if (want=="alpha" && !aok) bad++; if (want=="opaque" && !ook) bad++; } }
+                    END { if (n == 0 || bad > 0) { printf "FAIL %s: want=%s n=%d bad=%d\n", m, want, n, bad; exit 1 } }
+                '\'' || { printf "%s\n" "$out"; exit 1; }
+            done; echo "GFX GLASS WIRE OK"'
         run_dxvk "dcomp (DirectComposition: devices, targets, visual trees, surfaces, a composition swapchain shown in a window, paced)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=rest
         run_dxvk "dcomp objects (transforms, clips, effects, surfaces and what an animation takes: the composed pixels)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=objects_still
         run_dxvk "dcomp animation (the values of animations by the clock, at most one frame for each refresh)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=animation_values
@@ -6145,6 +6169,7 @@ run "test_tokens_lua_1440 lua (NTR-1, NTR-9, NTS-2, NTS-5: CreateRestrictedToken
 run "test_tokens_lua_1440 lowbox (NTS-7, TKB-2, DELR3-3, RUN30 KZ: NtCreateLowBoxToken & CreateAppContainerToken package SID, capabilities, classes 29-31, cross-process blob, AppContainer DACL & label parity)" "TEST_TOKENS_LUA_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tokens_lua_1440.exe lowbox
 run "test_unify_cleanup_1440 (UNIFY-CLEANUP-P3: #607 Shell_TrayWnd/SysLink/SHELLDLL_DefView TT_IMAGE_PROCS, UNF-8 hid/iocp probes, UNF-13 winspool driver packer, UNF-20 iphlpapi/nsi ICMP stats)" "TEST_UNIFY_CLEANUP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_unify_cleanup_1440.exe
 run "test_aion2_ft_perf_1440 (AION2-FT-1..4: XState single-probe vzeroupper, tt_dr_ever_set 0->1, contended CS *f==2 anti-convoy, frame_trace exception storm)" "TEST_AION2_FT_PERF_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_FRAME_TRACE=1 ../titania test_aion2_ft_perf_1440.exe
+run "test_gfx_mf_p2p3_1440 headless (PLY-5 mfsession rearm/Shutdown race, W18-18 MPEG-4/Mux/VIH parity, HPP-12 GL RBO SBO)" "TEST_GFX_MF_P2P3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_MF_REARM_GAP=1 ../titania test_gfx_mf_p2p3_1440.exe headless
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

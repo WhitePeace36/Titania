@@ -1120,6 +1120,37 @@ static int surfaces_live = 0;
  * destroy sets this again. NULL: none. */
 static __thread HWND blend_next;
 void tt_vk_blend_next(HWND h) { blend_next = h; }
+/* D9-1 / PIC-6 (RUN30 part KP): bit-block D3D9/D3D11 swapchains (D3D9 DISCARD/FLIP/COPY,
+ * DXGI DISCARD/SEQUENTIAL) composite alpha on glass windows, while flip swapchains stay opaque. */
+static HWND blt_hwnds[64];
+static int blt_hwnds_live = 0;
+extern int tt_window_glass(const tt_window *w);   /* user32_ext.cpp */
+extern bool tt_wl_glass_seen(void);               /* wayland_surface.cpp */
+extern void tt_dcomp_hook_glass_d3d(void);        /* dcomp.cpp */
+void tt_vk_set_blt_hwnd(HWND h, bool blt)
+{
+    if (!h) return;
+    tt::ScopedLock l(vk_lock);
+    int free_i = -1;
+    for (int i = 0; i < 64; i++) {
+        if (blt_hwnds[i] == h) {
+            if (!blt) { blt_hwnds[i] = NULL; __atomic_sub_fetch(&blt_hwnds_live, 1, __ATOMIC_RELEASE); }
+            return;
+        }
+        if (free_i < 0 && !blt_hwnds[i]) free_i = i;
+    }
+    if (blt && free_i >= 0) {
+        blt_hwnds[free_i] = h;
+        __atomic_add_fetch(&blt_hwnds_live, 1, __ATOMIC_RELEASE);
+    }
+}
+static bool hwnd_is_blt(HWND h)
+{
+    if (!h || __atomic_load_n(&blt_hwnds_live, __ATOMIC_ACQUIRE) == 0) return false;
+    tt::ScopedLock l(vk_lock);
+    for (HWND x : blt_hwnds) if (x == h) return true;
+    return false;
+}
 /* false: the table is full (the caller destroys the surface: untracked, its Wayland surface would leak for good) */
 static bool surface_map(VkSurfaceKHR s, HWND h, void *wls, struct tt_wl_window *ww = NULL, bool remote = false, struct tt_wl_child *child = NULL, uint8_t d3d = 0) { bool ok = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i] = { s, h, wls != NULL, remote, wls, ww, child, 0, 0, 0, 0, h && h == blend_next, d3d }; __atomic_add_fetch(&surfaces_live, 1, __ATOMIC_RELEASE); ok = true; break; } pthread_mutex_unlock(&vk_lock); return ok; }
 static void surface_get_info(VkSurfaceKHR s, void **wls, HWND *hwnd, struct tt_wl_child **child, uint32_t *min_w, uint32_t *min_h, uint32_t *max_w, uint32_t *max_h) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { *wls = surfaces[i].wls; *hwnd = surfaces[i].hwnd; if (child) *child = surfaces[i].child; *min_w = surfaces[i].min_w; *min_h = surfaces[i].min_h; *max_w = surfaces[i].max_w; *max_h = surfaces[i].max_h; break; } pthread_mutex_unlock(&vk_lock); }
@@ -1151,7 +1182,9 @@ static void wsi_window_destroying(HWND hwnd);
  * subsurface role and keep c->s alive in wsi_dead until vkDestroySurfaceKHR */
 void tt_vk_window_destroyed(HWND hwnd)
 {
-    if (!hwnd || __atomic_load_n(&surfaces_live, __ATOMIC_ACQUIRE) == 0) return;
+    if (!hwnd) return;
+    if (__atomic_load_n(&blt_hwnds_live, __ATOMIC_ACQUIRE) != 0) tt_vk_set_blt_hwnd(hwnd, false);
+    if (__atomic_load_n(&surfaces_live, __ATOMIC_ACQUIRE) == 0) return;
     wsi_window_destroying(hwnd);
     bool changed = false;
     pthread_mutex_lock(&vk_lock);
@@ -2043,6 +2076,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
             resolve_instance_functions(*out);
         }
         tt_nostop_refresh();
+        if (d3d == 1 && __builtin_expect(tt_wl_glass_seen(), 0)) tt_dcomp_hook_glass_d3d();
     } else {
         tt_vk_failed(r);
         for (cb_wrap *w : ci_wraps) free(w);
@@ -4492,6 +4526,9 @@ static struct wsi_chain { VkSwapchainKHR sc; VkDevice dev; VkSurfaceKHR surface;
     uint64_t unseen_id;     /* the last present id that ended here */
     vk_gamma *gamma;        /* its ramp; NULL if created without gamma or HDR */
     bool gamma_no;          /* created with a ramp on, or HDR: a new swapchain would not get one either */
+    bool blt;               /* D3D9/D3D11 bit-block swapchain (D9-1 glass alpha eligible) */
+    bool blend;             /* created with VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR */
+    bool glass_dirty;       /* window glass toggled after creation: trigger VK_SUBOPTIMAL_KHR */
 } wsi_chains[64];
 static unsigned wsi_chains_gen;
 static uint32_t wsi_in_present;   /* bits 0..30: threads in local_queue_present; bit 31: a minimize/destroy waits */
@@ -4688,7 +4725,7 @@ static __attribute__((noinline)) void wsi_log_recreate(const VkSwapchainCreateIn
 static bool wsi_gamma_possible(VkDevice dev, const VkSwapchainCreateInfoKHR *ci);   /* below: they need the device's record */
 static vk_gamma *wsi_gamma_new(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR sc);
 /* vkCreateSwapchainKHR on a window of this process (both architectures) */
-static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *out, const void *caller, bool blend)
+static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *out, const void *caller, bool blend, bool blt = false)
 {
     PFN_vkCreateSwapchainKHR real_cs = __atomic_load_n(&tt_real_vkCreateSwapchainKHR, __ATOMIC_ACQUIRE);
     void *wls = NULL; HWND hwnd = NULL; struct tt_wl_child *child = NULL;
@@ -4720,7 +4757,7 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
         if (!slot)
             for (auto &c : wsi_chains)
                 if (c.sc != WSI_PENDING && !tt_window_get(c.hwnd) && !(c.wls && tt_wl_vulkan_surface_dead(c.wls))) { slot = &c; evicted = c.gamma; break; }
-        if (slot) *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, child, ci->imageExtent.width, ci->imageExtent.height, min_w, min_h, max_w, max_h, false, false, false, false, false, 0, d3d, false, ci->presentMode, 0, 0, NULL, false };
+        if (slot) *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, child, ci->imageExtent.width, ci->imageExtent.height, min_w, min_h, max_w, max_h, false, false, false, false, false, 0, d3d, false, ci->presentMode, 0, 0, NULL, false, blt, blend, false };
         else tt_log("vulkan: more than %zu Wayland swapchains: not tracked (no stacking on present)\n", sizeof wsi_chains / sizeof wsi_chains[0]);
     }
     if (__builtin_expect(evicted != NULL, 0)) { vk_nosuspend ns; vk_gamma_free(evicted); }
@@ -4829,13 +4866,13 @@ static void wsi_surface_destroyed(VkSurfaceKHR s)
 /* Wayland wl_surface / headless surfaces carry no intrinsic size, so Mesa WSI keeps returning
  * VK_SUCCESS after SetWindowPos / ChangeDisplaySettings resizes the HWND. Compare the swapchain's
  * imageExtent against the HWND's live client size on a zero-lock TLS hot path. */
-static __thread struct { VkSwapchainKHR sc; VkDevice dev; HWND hwnd; uint32_t w, h, min_w, min_h, max_w, max_h; unsigned gen; bool presented /* and seen */; uint8_t d3d; } wsi_ext_cache;
+static __thread struct { VkSwapchainKHR sc; VkDevice dev; HWND hwnd; uint32_t w, h, min_w, min_h, max_w, max_h; unsigned gen; bool presented /* and seen */; uint8_t d3d; bool glass_dirty; } wsi_ext_cache;
 static __attribute__((noinline, cold)) void wsi_extent_cache_fill(VkSwapchainKHR sc, VkDevice dev)
 {
     HWND hwnd = NULL;
     VkDevice matched_dev = dev;
     uint32_t w = 0, h = 0, min_w = 0, min_h = 0, max_w = 0, max_h = 0;
-    bool presented = false;
+    bool presented = false, glass_dirty = false;
     uint8_t d3d = 0;
     unsigned gen;
     {
@@ -4846,12 +4883,27 @@ static __attribute__((noinline, cold)) void wsi_extent_cache_fill(VkSwapchainKHR
                 matched_dev = c.dev;
                 hwnd = c.hwnd; w = c.w; h = c.h;
                 min_w = c.min_w; min_h = c.min_h; max_w = c.max_w; max_h = c.max_h;
-                presented = c.presented && !c.destroyed && !wsi_unseen(c); d3d = c.d3d;
+                presented = c.presented && !c.destroyed && !wsi_unseen(c); d3d = c.d3d; glass_dirty = c.glass_dirty;
                 break;
             }
         }
     }
-    wsi_ext_cache = { sc, matched_dev, hwnd, w, h, min_w, min_h, max_w, max_h, gen, presented, d3d };
+    wsi_ext_cache = { sc, matched_dev, hwnd, w, h, min_w, min_h, max_w, max_h, gen, presented, d3d, glass_dirty };
+}
+void tt_vk_glass_changed(HWND h)
+{
+    if (!h || __atomic_load_n(&blt_hwnds_live, __ATOMIC_ACQUIRE) == 0) return;
+    tt_window *w = tt_window_get(h);
+    bool want = w && tt_window_glass(w) != 0;
+    tt::ScopedLock l(wsi_lock);
+    bool bumped = false;
+    for (auto &c : wsi_chains) {
+        if (c.sc && c.sc != WSI_PENDING && !c.retired && c.hwnd == h && c.blt && c.blend != want) {
+            c.glass_dirty = true;
+            bumped = true;
+        }
+    }
+    if (bumped) __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
 }
 /* 0 normal, 1 unseen (wsi_unseen_present), 2 destroyed (wsi_lost_present) */
 static __attribute__((noinline, cold)) int wsi_mark_presented_slow(const VkSwapchainKHR *scs, uint32_t n)
@@ -4897,6 +4949,7 @@ static inline bool wsi_extent_suboptimal(VkSwapchainKHR sc, VkDevice dev = VK_NU
     if (__builtin_expect(wsi_ext_cache.sc != sc || (dev && wsi_ext_cache.dev != dev) || wsi_ext_cache.gen != gen, 0))
         wsi_extent_cache_fill(sc, dev);
     if (!wsi_ext_cache.hwnd) return false;
+    if (__builtin_expect(wsi_ext_cache.glass_dirty, 0)) return true;
     tt_window *win = tt_window_get(wsi_ext_cache.hwnd);
     if (!win) return false;
     if (__atomic_load_n(&win->minimized, __ATOMIC_RELAXED))
@@ -5990,6 +6043,15 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
 {
     (void)a;
     bool blend = surface_blends(ci->surface);
+    bool blt = false;
+    if (!blend) {
+        HWND h = surface_hwnd(ci->surface);
+        if (h && hwnd_is_blt(h)) {
+            blt = true;
+            tt_window *w = tt_window_get(h);
+            if (w && tt_window_glass(w) != 0) blend = true;
+        }
+    }
     if (!surface_is_remote(ci->surface)) {
         const void *caller = __builtin_return_address(0);
         if (blend) {   /* (the driver's own list: ours says opaque only) */
@@ -5998,8 +6060,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
             blend = d && __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, __ATOMIC_ACQUIRE)(d->pd, ci->surface, &caps) == VK_SUCCESS &&
                     (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR);
         }
-        if (rswap_ref old = rswap_of(ci->oldSwapchain, dev)) { VkSwapchainCreateInfoKHR c = *ci; c.oldSwapchain = old->shadow; return wsi_create_swapchain(dev, &c, out, caller, blend); }
-        return wsi_create_swapchain(dev, ci, out, caller, blend);
+        if (rswap_ref old = rswap_of(ci->oldSwapchain, dev)) { VkSwapchainCreateInfoKHR c = *ci; c.oldSwapchain = old->shadow; return wsi_create_swapchain(dev, &c, out, caller, blend, blt); }
+        return wsi_create_swapchain(dev, ci, out, caller, blend, blt);
     }
     if (ci->minImageCount > 64u) return VK_ERROR_OUT_OF_HOST_MEMORY;
     dev_ref d = dev_of(dev);
@@ -6253,9 +6315,9 @@ static VkResult wsi_local_acquire(VkDevice dev, VkSwapchainKHR s, uint64_t timeo
     const uint64_t slice_max = 50000000ull;   /* 50 ms */
     if (timeout <= slice_max || !wsi_swapchain_hwnd(s, dev)) return call(timeout);
     uint64_t start = timeout == UINT64_MAX ? 0 : clock_ns(CLOCK_MONOTONIC);
-    for (;;) {
+    for (bool first = true; ; first = false) {
         uint64_t rem = timeout;
-        if (timeout != UINT64_MAX) {
+        if (timeout != UINT64_MAX && !first) {
             uint64_t now = clock_ns(CLOCK_MONOTONIC);
             uint64_t spent = now >= start ? now - start : 0;
             if (spent >= timeout) return VK_TIMEOUT;
@@ -6798,9 +6860,9 @@ static VkResult wsi_local_wait_present(VkDevice dev, VkSwapchainKHR s, uint64_t 
     }
     const uint64_t slice_max = 50000000ull;   /* 50 ms */
     uint64_t start = timeout == UINT64_MAX ? 0 : clock_ns(CLOCK_MONOTONIC);
-    for (;;) {
+    for (bool first = true; ; first = false) {
         uint64_t rem = timeout;
-        if (timeout != UINT64_MAX) {
+        if (timeout != UINT64_MAX && !first) {
             uint64_t now = clock_ns(CLOCK_MONOTONIC);
             uint64_t spent = now >= start ? now - start : 0;
             if (spent >= timeout) return VK_TIMEOUT;

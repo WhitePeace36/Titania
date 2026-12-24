@@ -4378,10 +4378,17 @@ static WINAPI HRESULT tt_MFCreateEncryptedMediaExtensionsStoreActivate(void *app
 static WINAPI HRESULT tt_MFCreateMuxSink(GUID guidOutputSubType, void *pOutputAttributes, void *pOutputByteStream, void **ppMuxSink)
 {
     if (!ppMuxSink || !tt_mem_writable(ppMuxSink, sizeof(void *))) return E_POINTER;
-    *ppMuxSink = nullptr;
-    if (!pOutputByteStream) return E_INVALIDARG;
-    auto *bs = static_cast<IMFByteStream_ *>(pOutputByteStream);
-    if (!tt_probe_com_iface(bs, 18, true)) return E_INVALIDARG;
+    /* Win11 (RUN18 part J, p19_sweep220): refusals leave *ppMuxSink untouched; non-writable (memory)
+     * stream -> E_INVALIDARG; missing types (incl. NULL stream) -> MF_E_INVALIDMEDIATYPE for all containers. */
+    IMFByteStream_ *bs = nullptr;
+    if (pOutputByteStream) {
+        bs = static_cast<IMFByteStream_ *>(pOutputByteStream);
+        if (!tt_probe_com_iface(bs, 18, true)) return E_INVALIDARG;
+        DWORD bscaps = 0;
+        HRESULT chr;
+        { tt::AppCall app; chr = bs->GetCapabilities(&bscaps); }
+        if (chr < 0 || !(bscaps & 2u /* MFBYTESTREAM_IS_WRITABLE */)) return E_INVALIDARG;
+    }
     TranscodeTargets t;
     t.container = guidOutputSubType;
     if (pOutputAttributes) {
@@ -4407,6 +4414,8 @@ static WINAPI HRESULT tt_MFCreateMuxSink(GUID guidOutputSubType, void *pOutputAt
             if (tt_probe_com_iface(mt, 3, true)) { tt::AppCall app; mt->Release(); }
         }
     }
+    if (!t.video && !t.audio) return MF_E_INVALIDMEDIATYPE;
+    if (!bs) return E_INVALIDARG;
     IMFMediaSink_ *sink = nullptr;
     HRESULT hr = create_container_sink(t, bs, &sink);
     if (hr < 0) return hr;
