@@ -1,4 +1,4 @@
-/* A growing byte buffer for sizes that a program or a server chooses: append and assign answer false when there is no room. A std
+/* A growing byte buffer for sizes that a program or a server chooses: append answers false when there is no room. A std
  * container ends the process then (no exceptions), and in a 32-bit program one block of 100 MB is often not to be had. */
 #pragma once
 #include <stddef.h>

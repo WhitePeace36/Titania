@@ -891,7 +891,7 @@ struct xfer {
     tt_http_req *r; CURL *h; tt_http_share *sh;
     bool full_in_mem = false, prereq_ck = false, has_app_ck = false, ck_set = false, seen_https = false, jar_enabled = true, in_head = false, hopped = false;
     uint64_t acked = 0;   /* see quiet_ms */
-    uint64_t up_acked = 0;   /* what the server had taken when a waiting writer asked last; 0: not since the last piece */
+    uint64_t up_acked = 0;   /* what the server had taken when a waiting writer asked last */
     std::string ck, app_ck_val, ck_url;   /* ck_url: cookie_url of this hop */
     curl_slist *hl = nullptr, *hop_hl = nullptr;   /* the request's headers; for a hop to another origin */
 };
@@ -1122,8 +1122,7 @@ void drop_sent(tt_http_req *r)
 }
 size_t on_upload(char *p, size_t sz, size_t n, void *u)
 {
-    xfer *x = (xfer *)u;
-    tt_http_req *r = x->r;
+    tt_http_req *r = ((xfer *)u)->r;
     pthread_mutex_lock(&r->mu);
     while (!r->cancel && r->up_pos == r->up.size() &&
            (r->chunked_upload ? !r->upload_eof : r->up_sent < r->upload_total))
@@ -1134,8 +1133,7 @@ size_t on_upload(char *p, size_t sz, size_t n, void *u)
     if (k) {
         memcpy(p, r->up.data() + r->up_pos, k);
         r->up_pos += k; r->up_sent += k;
-        r->last_data_ms = r->up_moved = now_ms();
-        x->up_acked = 0;
+        r->last_data_ms = now_ms();
     }
     drop_sent(r);
     pthread_cond_broadcast(&r->cv);
@@ -1157,31 +1155,34 @@ int on_seek(void *u, curl_off_t offset, int origin)
     pthread_mutex_unlock(&r->mu);
     return CURL_SEEKFUNC_OK;
 }
+bool tcp_state(xfer *x, tcp_info &ti)
+{
+    curl_socket_t s = CURL_SOCKET_BAD;
+    socklen_t n = sizeof ti;
+    return cu.easy_getinfo(x->h, CURLINFO_ACTIVESOCKET, &s) == CURLE_OK && s != CURL_SOCKET_BAD && !getsockopt(s, IPPROTO_TCP, TCP_INFO, &ti, &n) &&
+           n >= offsetof(tcp_info, tcpi_bytes_acked) + sizeof ti.tcpi_bytes_acked;
+}
 /* How long the connection has been without progress; ~0: unknown. Asked only when the receive limit seems up, which starts again with every
  * piece of the answer, also in the middle of a header line, which libcurl keeps to itself (run14/p2 to p4_sweep149_win26100_*.tsv, q1440.drip.*.head:
  * all 40 bytes; the rows with 12002 are Titania's own, p2_sweep149_titania-*.tsv), and does not run while the server still takes in the request. */
 uint64_t quiet_ms(xfer *x)
 {
-    curl_socket_t s = CURL_SOCKET_BAD;
     tcp_info ti{};
-    socklen_t n = sizeof ti;
-    if (cu.easy_getinfo(x->h, CURLINFO_ACTIVESOCKET, &s) != CURLE_OK || s == CURL_SOCKET_BAD || getsockopt(s, IPPROTO_TCP, TCP_INFO, &ti, &n) ||
-        n < offsetof(tcp_info, tcpi_bytes_acked) + sizeof ti.tcpi_bytes_acked) return ~0ull;
+    if (!tcp_state(x, ti)) return ~0ull;
     if (ti.tcpi_bytes_acked == x->acked) return ti.tcpi_last_data_recv;   /* (last_ack_recv will not do: a server that takes nothing more still answers probes) */
     x->acked = ti.tcpi_bytes_acked;
     return std::min(ti.tcpi_last_data_recv, ti.tcpi_last_ack_recv);
 }
 /* (r->mu) libcurl asks for the next piece only when the socket has much room again: over a slow line that takes longer than the limit for
- * sending. A waiting writer therefore wants to know whether the server has taken anything since it asked before */
+ * sending, and what it puts into a socket whose buffer is not quite full has not reached the server. A waiting writer therefore wants to
+ * know whether the server has taken anything since it asked before */
 void look_at_upload(xfer *x)
 {
-    curl_socket_t s = CURL_SOCKET_BAD;
     tcp_info ti{};
-    socklen_t n = sizeof ti;
     x->r->up_ask = false;
-    if (cu.easy_getinfo(x->h, CURLINFO_ACTIVESOCKET, &s) != CURLE_OK || s == CURL_SOCKET_BAD || getsockopt(s, IPPROTO_TCP, TCP_INFO, &ti, &n) ||
-        n < offsetof(tcp_info, tcpi_bytes_acked) + sizeof ti.tcpi_bytes_acked) return;
-    if (x->up_acked && ti.tcpi_bytes_acked != x->up_acked) x->r->up_moved = now_ms();
+    pthread_cond_broadcast(&x->r->cv);
+    if (!tcp_state(x, ti)) return;
+    if (ti.tcpi_bytes_acked != x->up_acked) x->r->up_moved = now_ms();
     x->up_acked = ti.tcpi_bytes_acked;
 }
 int on_progress(void *u, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
@@ -2013,17 +2014,19 @@ bool tt_http_write_waits(tt_http_req *r, size_t n)
     pthread_mutex_unlock(&r->mu);
     return w;
 }
-/* (r->mu) until c more bytes have room: 1. 0: nobody will take them, the server has answered. -1: *why */
-static int wait_for_room(tt_http_req *r, size_t c, long send_ms, tt_http_err *why)
+/* (r->mu; begin: when the call began to wait, 0 at first) until c more bytes have room: 1. 0: nobody will take them, the server has answered. -1: *why */
+static int wait_for_room(tt_http_req *r, size_t c, long send_ms, uint64_t &begin, tt_http_err *why)
 {
     /* before SENDING_REQUEST has returned nothing goes out: a write from inside that callback must not wait for itself */
     const bool wait = send_ms >= 0 && !(r->hold_send && !r->send_go);
-    const size_t max = wait ? TT_HTTP_UPLOAD_WAIT : TT_HTTP_UPLOAD_MAX;
-    uint64_t begin = 0, ask = 0;
-    while (unsent(r) > max - c) {
-        if (!wait) return -1;
+    uint64_t ask = 0, looked = 0;
+    for (;;) {
+        /* an answer that came before the body: the writer does not wait any more, but as long as the transfer goes on libcurl may still
+         * send all of it before it reads the rest of the answer (HTTR-1) */
+        const bool answered = r->headers_done && r->status >= 300 && !r->done;
+        if (unsent(r) <= (wait && !answered ? TT_HTTP_UPLOAD_WAIT : TT_HTTP_UPLOAD_MAX) - c) return 1;
+        if (!wait || (answered && !r->cancel && !r->timed_out)) return -1;
         if (r->cancel) { *why = TT_HTTP_CANCELLED; return -1; }
-        if (r->headers_done && r->status >= 300) return 0;   /* libcurl sends no more of the body then, but may still read the answer */
         if (r->timed_out) { *why = TT_HTTP_TIMEOUT; return -1; }
         if (r->done) {
             if (r->err == TT_HTTP_OK || r->status) return 0;
@@ -2032,19 +2035,20 @@ static int wait_for_room(tt_http_req *r, size_t c, long send_ms, tt_http_err *wh
         }
         if (!send_ms) { pthread_cond_wait(&r->cv, &r->mu); continue; }
         const uint64_t now = now_ms(), step = std::max(send_ms / 4, 1l);
-        if (!begin) { begin = now; ask = now + step; }
+        if (!begin) begin = now;
         const uint64_t end = std::max(begin, r->up_moved) + (uint64_t)send_ms;
-        if (now >= end || now >= ask) {
-            if (now >= end) r->timed_out = true;   /* a part of the piece is gone already: the request ends here, or a second try would send it twice */
+        const bool over = now >= end, last = over && looked == end;   /* last: the socket was asked once more at the end */
+        if (now >= ask || (last ? !r->up_ask : over)) {
+            if (last) r->timed_out = true;   /* a part of the piece is gone already: the request ends here, or a second try would send it twice */
+            if (over) looked = end;
             r->up_ask = true; ask = now + step;
             if (r->multi) cu.multi_wakeup((CURLM *)r->multi);
             continue;
         }
-        const uint64_t until = std::min(ask, end);
+        const uint64_t until = last ? ask : std::min(ask, end);
         timespec ts = { (time_t)(until / 1000), (long)(until % 1000) * 1000000 };
         pthread_cond_clockwait(&r->cv, &r->mu, CLOCK_MONOTONIC, &ts);
     }
-    return 1;
 }
 bool tt_http_write(tt_http_req *r, const void *p, size_t n, long send_ms, tt_http_err *why)
 {
@@ -2056,11 +2060,12 @@ bool tt_http_write(tt_http_req *r, const void *p, size_t n, long send_ms, tt_htt
     size_t csz = n < 16384 ? n : 16384;
     std::unique_ptr<char[]> chunk(new (std::nothrow) char[csz]);
     if (!chunk) return false;
+    uint64_t begin = 0;
     for (size_t off = 0, c; off < n; off += c) {
         c = std::min(n - off, csz);
         if (!tt_peek_copy(chunk.get(), (const char *)p + off, c)) return false;
         pthread_mutex_lock(&r->mu);
-        int room = wait_for_room(r, c, send_ms, why);
+        int room = wait_for_room(r, c, send_ms, begin, why);
         if (room > 0) {
             drop_sent(r);
             if (!r->up.append(chunk.get(), c)) room = -1;

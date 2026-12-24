@@ -5,6 +5,7 @@
  *             4 MB and what the sockets hold), a second asynchronous write is refused with 12019, the send limit gives 12002, a close ends the wait
  *   wininet   the same for InternetWriteFile; an asynchronous one never waits on the program's thread
  *   answers   a server that answers 413 or 401 before it has read the body
+ *   limit     HTTR-2: the limit for sending counts from the last byte the server took
  *   cost      OOM-2: 96 MB in pieces of 64 KB
  *   room      OOM-3: a 96 MB body in a 32-bit program without a free block of that size
  *   monikers  OOM-14: BindToObject and BindToStorage with more than 64 MB
@@ -23,6 +24,7 @@ __declspec(dllimport) void *WINAPI WinHttpConnect(void *, const WCHAR *, WORD, D
 __declspec(dllimport) void *WINAPI WinHttpOpenRequest(void *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR **, DWORD);
 __declspec(dllimport) BOOL WINAPI WinHttpSendRequest(void *, const WCHAR *, DWORD, void *, DWORD, DWORD, DWORD_PTR);
 __declspec(dllimport) BOOL WINAPI WinHttpWriteData(void *, const void *, DWORD, DWORD *);
+__declspec(dllimport) BOOL WINAPI WinHttpReadData(void *, void *, DWORD, DWORD *);
 __declspec(dllimport) BOOL WINAPI WinHttpReceiveResponse(void *, void *);
 __declspec(dllimport) BOOL WINAPI WinHttpQueryHeaders(void *, DWORD, const WCHAR *, void *, DWORD *, DWORD *);
 __declspec(dllimport) BOOL WINAPI WinHttpSetTimeouts(void *, int, int, int, int);
@@ -39,6 +41,7 @@ static DWORD ms_since(ULONGLONG t) { return (DWORD)(GetTickCount64() - t); }
 /* ---- the server ---- */
 static WORD port;
 static ULONGLONG slow_until;              /* 16 KB every 20 ms until then */
+static ULONGLONG burst_at;                /* 128 KB then (so little that libcurl does not send yet), the rest 600 ms later */
 static HANDLE read_now, answered;          /* the server reads bodies only while read_now is set */
 static volatile LONGLONG taken; static volatile LONG wrong, connections, round_;
 static void say(SOCKET c, const char *t) { send(c, t, (int)strlen(t), 0); }
@@ -68,17 +71,23 @@ static DWORD WINAPI client(void *p)
         closesocket(c);
         return 0;
     }
+    const BOOL late = strstr(head, "/late ") != NULL;   /* the head of the answer now, its body when the request's body is in */
+    if (late) { say(c, "HTTP/1.1 413 Too Large\r\nContent-Length: 4\r\nConnection: close\r\n\r\n"); SetEvent(answered); }
     if (strstr(head, "Expect: 100")) say(c, "HTTP/1.1 100 Continue\r\n\r\n");
     while (at < want) {
         WaitForSingleObject(read_now, INFINITE);
         BOOL slow = GetTickCount64() < slow_until;
         if (slow) Sleep(20);
-        if ((r = recv(c, buf, (int)min(want - at, slow ? 16 << 10 : MB), 0)) <= 0) break;
+        if (strstr(head, "/burst ") && at < 256 << 10) {
+            const ULONGLONG when = at < 128 << 10 ? burst_at : burst_at + 600;
+            while (GetTickCount64() < when) Sleep(5);
+        }
+        if ((r = recv(c, buf, (int)min(want - at, slow ? 16 << 10 : strstr(head, "/burst ") && at < 128 << 10 ? (128 << 10) - at : MB), 0)) <= 0) break;
         if (mine == round_) for (int i = 0; i < r; i += 1021) if (buf[i] != piece[(at + i) % PIECE]) InterlockedIncrement(&wrong);
         at += r;
         if (mine == round_) InterlockedExchangeAdd64(&taken, r);
     }
-    say(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nin");
+    say(c, late ? "full" : "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nin");
     shutdown(c, SD_SEND);
     while (recv(c, buf, sizeof buf, 0) > 0) ;
     closesocket(c);
@@ -263,6 +272,42 @@ static void first_piece(struct up *u)   /* (the head of the request goes out wit
     u->done = got;
     CHECK(!e && got == u->size && !WaitForSingleObject(answered, 5000), "the server answers: %lu", e);
 }
+struct reader { struct up *u; DWORD n, err; char b[8]; };
+static DWORD WINAPI reader(void *p)
+{
+    struct reader *d = p; DWORD k = 0;
+    while (d->n < 4) {
+        if (!(d->u->inet ? InternetReadFile(d->u->req, d->b + d->n, 4 - d->n, &k) : WinHttpReadData(d->u->req, d->b + d->n, 4 - d->n, &k))) { d->err = GetLastError(); break; }
+        if (!k) break;
+        d->n += k;
+    }
+    return 0;
+}
+/* the limit for sending counts from the last byte that the server took, also when that was shortly before its end (HTTR-2) */
+static void limit(void)
+{
+    struct up u = { .size = MB, .total = 24 * MB };
+    /* what only goes into the socket's own buffer does not count */
+    fresh(FALSE);
+    open_up(&u, "/", 400, NULL);
+    ULONGLONG t; DWORD e, got;
+    do { t = GetTickCount64(); e = start_write(&u, piece, MB, &got); u.done += MB; } while (!e && u.done < 24 * MB);
+    CHECK(e == 12002 && ms_since(t) >= 390 && ms_since(t) < 800, "limit of 400 ms, the server takes nothing: error %lu after %lu ms in the call", e, ms_since(t));
+    SetEvent(read_now);
+    close_up(&u);
+    fresh(TRUE); burst_at = GetTickCount64() + 1050;
+    open_up(&u, "/burst", 1200, NULL); run_writer(&u);
+    CHECK(ended(&u, 10000) && !u.err && u.done == 24 * MB, "limit of 1200 ms, the server takes 128 KB after 1050 and all after 1650 ms: error %lu after %ld KB", u.err, u.done >> 10);
+    if (!u.err) { DWORD st = answer(&u); CHECK(st == 200 && taken == 24 * MB && !wrong, "status %lu, error %lu, %lld KB", st, u.err, taken >> 10); }
+    close_up(&u);
+    /* the writer itself stood still beyond the limit, while the server took something */
+    fresh(TRUE); burst_at = GetTickCount64() + 700;
+    open_up(&u, "/burst", 400, NULL); run_writer(&u);
+    Sleep(300); SuspendThread(u.thread);
+    Sleep(900); ResumeThread(u.thread);
+    CHECK(ended(&u, 10000) && !u.err && u.done == 24 * MB, "a writer that was suspended: error %lu after %ld KB", u.err, u.done >> 10);
+    close_up(&u);
+}
 static void answers(void)
 {
     for (int i = 0; i < 2; i++) {
@@ -276,6 +321,24 @@ static void answers(void)
         CHECK(st == 413, "413, %d: status %lu, error %lu", i, st, u.err);
         SetEvent(read_now);
         close_up(&u);
+    }
+    /* the same answer, but the server still takes in the whole body before it sends the rest of the answer (HTTR-1) */
+    for (int i = 0; i < 2; i++) {
+        struct up u = { .inet = i, .size = PIECE, .total = 32 * MB };
+        fresh(FALSE);
+        open_up(&u, "/late", 0, NULL);
+        first_piece(&u);
+        run_writer(&u);
+        CHECK(ended(&u, 5000) && !u.err && u.done == 32 * MB, "413 and the body is read, %d: %ld KB, error %lu", i, u.done >> 10, u.err);
+        SetEvent(read_now);
+        DWORD st = answer(&u);
+        CHECK(st == 413, "413 and the body is read, %d: status %lu, error %lu", i, st, u.err);
+        struct reader d = { &u };
+        HANDLE t = CreateThread(NULL, 0, reader, &d, 0, NULL);
+        BOOL came = !WaitForSingleObject(t, 3000);
+        CHECK(came && d.n == 4 && !memcmp(d.b, "full", 4) && taken == 32 * MB && !wrong, "413 and the body is read, %d: the answer %s, %lu bytes, error %lu, the server got %lld KB", i, came ? "came" : "did not come", d.n, d.err, taken >> 10);
+        close_up(&u);
+        WaitForSingleObject(t, 5000); CloseHandle(t);
     }
     /* name and password are there: the body goes out again on a second connection */
     struct up u = { .inet = TRUE, .size = PIECE, .total = 32 * MB };
@@ -434,7 +497,7 @@ static void monikers(void)
 
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*f)(void); } t[] = { { "winhttp", winhttp }, { "wininet", inet }, { "answers", answers }, { "cost", cost }, { "room", room }, { "monikers", monikers } };
+    static const struct { const char *name; void (*f)(void); } t[] = { { "winhttp", winhttp }, { "wininet", inet }, { "answers", answers }, { "limit", limit }, { "cost", cost }, { "room", room }, { "monikers", monikers } };
     WSADATA wd; struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) }; int al = sizeof a, small_ = 256 << 10;
     WSAStartup(0x202, &wd);
     for (int i = 0; i < MB; i++) piece[i] = (char)((i % PIECE) * 7 + ((i % PIECE) >> 8));
