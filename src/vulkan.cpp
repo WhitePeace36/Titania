@@ -3943,7 +3943,7 @@ static void *km_releaser(void *p)
             r = k->wait(k->dev, 1, &f, VK_TRUE, 100000000ull);
             pthread_mutex_lock(&km_lock);
         } while (r == VK_TIMEOUT && !k->stop);
-        if (r < 0) k->lost = r;
+        if (r == VK_ERROR_DEVICE_LOST) k->lost = r;   /* no memory passes */
         submit_release_kms(k->list.front().rels);   /* (none left if tt_vk_km_flush was first) */
         k->destroy(k->dev, f, NULL);
         k->list.pop_front();
