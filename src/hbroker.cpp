@@ -1538,7 +1538,16 @@ static bool alive_as(pid_t pid, uint64_t want, bool tag)
         tt::ScopedLock l(pc_lock);
         if (!alive) {
             bool found = false;
-            for (pcache &c : pc) if (match_entry(c) && c.dead) { found = true; break; }
+            for (pcache &c : pc) {
+                if (!match_entry(c)) continue;
+                if (!c.dead) {
+                    if (c.pidfd >= 0) drop_fd = c.pidfd;
+                    c.pidfd = -1;
+                    c.dead = true;
+                }
+                found = true;
+                break;
+            }
             if (!found) {
                 pcache *slot = &pc[pc_next++ % 128];
                 if (slot->pid && slot->pidfd >= 0) drop_fd = slot->pidfd;

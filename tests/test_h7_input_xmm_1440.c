@@ -241,9 +241,57 @@ static void test_lpf8_alive_cache(xmtest_t xt)
     int fd1 = count_self_fds();
     CHECK(fd1 <= fd0 + 1, "lpf8: fd leak before=%d after=%d", fd0, fd1);
 
-    /* After child exits, live tag transitions cleanly to dead (0). */
+    /* After child exits, live tag transitions cleanly to dead (0) and stays dead-cached (no /proc storm). */
     stop_peer(&pi, er, es);
     CHECK(xt(9, NULL, NULL, 0, NULL, 0, lpid, real_tag) == 0, "lpf8: exited child still alive");
+    s0 = read_self_syscr();
+    alive_cnt = 0;
+    for (int i = 0; i < 400; i++) {
+        if (xt(9, NULL, NULL, 0, NULL, 0, lpid, real_tag) != 0) alive_cnt++;
+    }
+    s1 = read_self_syscr();
+    CHECK(alive_cnt == 0, "lpf8: post-exit real_tag reported alive %d times", alive_cnt);
+    if (s0 >= 0 && s1 >= 0) {
+        long long d = s1 - s0;
+        CHECK(d < 50, "lpf8: 400 post-exit dead-cache checks caused %lld syscr reads (expected < 50)", d);
+    }
+
+    /* Concurrent cold live-miss vs process exit: must update existing slot in-place without shadowing dead cache or leaking pidfd. */
+    int fd_race0 = count_self_fds();
+    for (int r = 0; r < 6; r++) {
+        char tagbuf[32];
+        snprintf(tagbuf, sizeof tagbuf, "lpf8x%d", r);
+        HANDLE er2, es2;
+        PROCESS_INFORMATION pi2 = spawn_peer(tagbuf, &er2, &es2);
+        DWORD lpid2 = (DWORD)linux_id(pi2.dwProcessId);
+        UINT_PTR rtag2 = (UINT_PTR)xt(15, NULL, NULL, 0, NULL, 0, lpid2, 0);
+        UINT_PTR btag2 = (rtag2 ^ 1u) | 0x80000000u;
+        struct lpf8_arg a2 = { xt, lpid2, rtag2, btag2, 0 };
+        HANDLE th2[4];
+        for (int i = 0; i < 4; i++) th2[i] = CreateThread(NULL, 0, lpf8_worker, &a2, 0, NULL);
+        SetEvent(es2);
+        WaitForSingleObject(pi2.hProcess, 5000);
+        WaitForMultipleObjects(4, th2, TRUE, 5000);
+        for (int i = 0; i < 4; i++) CloseHandle(th2[i]);
+        CloseHandle(pi2.hThread);
+        CloseHandle(pi2.hProcess);
+        CloseHandle(er2);
+        CloseHandle(es2);
+        CHECK(xt(9, NULL, NULL, 0, NULL, 0, lpid2, rtag2) == 0, "lpf8 race %d: exited child alive", r);
+        long long rs0 = read_self_syscr();
+        int r_alive = 0;
+        for (int i = 0; i < 200; i++) {
+            if (xt(9, NULL, NULL, 0, NULL, 0, lpid2, rtag2) != 0) r_alive++;
+        }
+        long long rs1 = read_self_syscr();
+        CHECK(r_alive == 0, "lpf8 race %d: post-exit alive=%d", r, r_alive);
+        if (rs0 >= 0 && rs1 >= 0) {
+            long long rd = rs1 - rs0;
+            CHECK(rd < 50, "lpf8 race %d: post-exit dead cache shadowed (%lld syscr reads)", r, rd);
+        }
+    }
+    int fd_race1 = count_self_fds();
+    CHECK(fd_race1 <= fd_race0 + 1, "lpf8 race: pidfd leak before=%d after=%d", fd_race0, fd_race1);
 }
 
 /* ================================================================== DLS-9 */
