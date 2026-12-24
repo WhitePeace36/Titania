@@ -4453,7 +4453,9 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
             break;
         }
         pg->next_gen = gen;
-        if (__atomic_load_n(&sl->server_pid, __ATOMIC_ACQUIRE) == (uint32_t)tt_self_pid()) {
+        /* both ends are here, unless the server's was given to another process while it listened (bug: a write above the quota waited for a
+         * reader in this process, for ever) */
+        if (!given && __atomic_load_n(&sl->server_pid, __ATOMIC_ACQUIRE) == (uint32_t)tt_self_pid()) {
             pipe_conn *new_conn = new (std::nothrow) pipe_conn();
             if (new_conn) {
                 new_conn->gen = gen;
