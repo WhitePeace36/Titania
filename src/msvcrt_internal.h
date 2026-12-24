@@ -93,8 +93,6 @@ WCHAR *env_dup_w(const WCHAR *n);
 WCHAR *env_dup_for(const WCHAR *name, bool wide);   /* the runtime's own readers: from the caller's kind of table */
 CDECL int u8_chdir(const char *p);
 CDECL char *u8_getcwd(char *b, int n);
-CDECL int u8_putenv(const char *s);
-CDECL int u8_putenv_s(const char *n, const char *v);
 CDECL int ucrt_atoi(const char *s);
 CDECL int ucrt_strncmp(const char *a, const char *b, size_t n);
 CDECL ULONG ucrt_strtoul(const char *s, char **e, int b);

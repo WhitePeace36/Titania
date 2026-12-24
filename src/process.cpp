@@ -3844,7 +3844,7 @@ int main(int argc, char **argv)
     {   /* the process affinity is final now (PROTON_CPU_TOPOLOGY): the CPUs Windows reports, what an unpinned thread runs on */
         extern void tt_affinity_snapshot(void); tt_affinity_snapshot();
         int ncpu = tt_ncpus();
-        char n[16]; snprintf(n, sizeof n, "%d", ncpu); tt_env_set("NUMBER_OF_PROCESSORS", n);
+        char n[16]; snprintf(n, sizeof n, "%d", ncpu); if (!tt_spawn_info || spawn_service) tt_env_set("NUMBER_OF_PROCESSORS", n);   /* a child has its parent's block */
         *(ULONG *)(tt_peb + PEB_NumberOfProcessors) = (ULONG)ncpu;
         *(ULONG_PTR *)(tt_peb + PEB_ActiveProcessAffinityMask) = peb_affinity_mask(ncpu);
 #if !TT_64

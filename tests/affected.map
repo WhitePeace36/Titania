@@ -10831,3 +10831,9 @@ src/formatmsg.cpp              ^test_ini_long_1440 others\b
 src/snmp_net_ext.cpp           ^test_ini_long_1440 others\b
 src/rpcrt4_ext.cpp             ^test_ini_long_1440 others\b
 tests/test_ini_long_1440.c     ^test_ini_long_1440\b
+src/msvcrt_str.cpp             ^test_crt_env_1440\b
+src/msvcrt_file.cpp            ^test_crt_env_1440 spawn\b
+src/util/peek_len.h            ^test_crt_env_1440\b
+src/process_env.cpp            ^(test_crt_env_1440 spawn|shelldefaults)\b
+src/process.cpp                ^test_crt_env_1440 spawn\b
+tests/test_crt_env_1440.c      ^test_crt_env_1440\b

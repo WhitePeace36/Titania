@@ -2575,6 +2575,23 @@ static void wow64_environment(void)
     tt_env_set("PROCESSOR_ARCHITEW6432", w32 ? "AMD64" : nullptr);
     cpu_environment();
 }
+/* A child has its parent's block as it is (Win11 26100, win-26100-q1440 sweep380: a block of one variable stays one; bug: 11 were
+ * added), but for the names that mean something else to a program of the other bitness. They come from the block too, not from the
+ * system: with ProgramFiles=C:\Wrong and no ProgramFiles(x86) a 32-bit child keeps C:\Wrong (own-tests/run5, shelldefaults.c:792) */
+static void wow64_child_environment(void)
+{
+    auto take = [](const char *to, const char *from) { char *v = tt_env_get(from); if (v) tt_env_set(to, v); free(v); };
+#if TT_64
+    take("ProgramFiles", "ProgramW6432"); take("CommonProgramFiles", "CommonProgramW6432");
+    take("PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432"); tt_env_set("PROCESSOR_ARCHITEW6432", nullptr);
+#else
+    take("ProgramFiles", "ProgramFiles(x86)"); take("CommonProgramFiles", "CommonProgramFiles(x86)");
+    char *cpu = tt_env_get("PROCESSOR_ARCHITECTURE"), *native = tt_env_get("PROCESSOR_ARCHITEW6432");
+    if (cpu) tt_env_set("PROCESSOR_ARCHITECTURE", "x86");
+    if (cpu && !native) tt_env_set("PROCESSOR_ARCHITEW6432", "AMD64");
+    free(cpu); free(native);
+#endif
+}
 /* a process started by CreateProcess: the parent's environment block replaces the host's, and the
  * command line is exactly what the parent passed. A service the SCM starts (its block names it: TITANIA_SERVICE,
  * src/services.cpp) keeps the system environment instead, as services.exe gives it on Windows: the defaults
@@ -2612,7 +2629,7 @@ static void spawn_environment(void)
     memcpy(tt_cmdline_w, c, (tt_spawn_info->cmdline_chars + 1) * 2);
     tt_cmdline_a = start_need(tt_w2u(tt_cmdline_w, -1));
     split_command_line(tt_cmdline_a);
-    wow64_environment();
+    if (spawn_service) wow64_environment(); else { service_marker(); wow64_child_environment(); }
 }
 
 /* Host variables that stay in the Linux environment only (the runtime and in-process host code read them with

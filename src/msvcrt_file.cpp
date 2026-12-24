@@ -1,5 +1,6 @@
 /* msvcrt_file.cpp: files: stdio and the descriptors (the rest is in msvcrt_io.cpp) (split from msvcrt.cpp) */
 #include "msvcrt_internal.h"
+#include "util/ascii.h"
 #include "util/dos_device.h"
 #include "util/file_stamp.h"
 #include "util/file_times.h"
@@ -284,14 +285,24 @@ static bool spawn_find(const WCHAR *path, bool search, std::u16string &out, bool
     }
     return false;
 }
+void __attribute__((noreturn)) tt_process_shutdown(UINT code);   /* ExitProcess (process_thread.cpp) */
 static intptr_t spawn_w(int mode, const WCHAR *path, const WCHAR *const *argv, const WCHAR *const *envp, bool search, bool wide_env = true)
 {
     /* as the CRT: a program name and an argv[0] are required (EINVAL) */
     if (!path || !*path || !argv || !argv[0] || !*argv[0]) { crt_einval(); return -1; }
+    const int was = errno;
     std::u16string cmd;
     for (int i = 0; argv[i]; i++) { if (i) cmd += u' '; cmd += (const char16_t *)argv[i]; }
     std::u16string env;
-    if (envp) { for (int i = 0; envp[i]; i++) { env += (const char16_t *)envp[i]; env += u'\0'; } env += u'\0'; if (env.size() == 1) env += u'\0'; }
+    if (envp) {   /* the list, and SystemRoot if it does not have it (Win11 26100, win-26100-q1440 sweep380) */
+        bool root = false;
+        for (int i = 0; envp[i]; i++) {
+            root = root || tt_u16_ascii_ieq(std::u16string_view((const char16_t *)envp[i]).substr(0, 11), "SystemRoot=");
+            env += (const char16_t *)envp[i]; env += u'\0';
+        }
+        if (WCHAR *r = root ? nullptr : env_dup_for((const WCHAR *)u"SystemRoot", wide_env)) { env += u"SystemRoot="; env += (const char16_t *)r; env += u'\0'; free(r); }
+        env += u'\0'; if (env.size() == 1) env += u'\0';
+    }
     struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
     si.cb = sizeof si;
     std::vector<BYTE> fdtab = tt_crt_fd_table();
@@ -307,17 +318,19 @@ static intptr_t spawn_w(int mode, const WCHAR *path, const WCHAR *const *argv, c
     }
     tt_CloseHandle(pi.t);
     /* _P_OVERLAY (_exec*): the caller ends at once with 0, as the CRT's _exit(0) after CreateProcess (bug:
-     * it waited for the child and exited with its code, keeping its windows, locks and mutexes) */
-    if (mode == 2) { tt_CloseHandle(pi.p); tt_exit_process(0); }
+     * it waited for the child and exited with its code, keeping its windows, locks and mutexes). The FLS callbacks and
+     * DLL_PROCESS_DETACH run (Win11 26100, sweep380) */
+    if (mode == 2) { tt_CloseHandle(pi.p); tt_process_shutdown(0); }
+    intptr_t r = mode == 4 ? 0 : (intptr_t)pi.p;
     if (mode == 0 /* _P_WAIT */) {
         ((crt_wait_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(pi.p, 0xFFFFFFFF);
         DWORD code = 0;
         ((crt_gec_t)tt_builtin_lookup("kernel32", "GetExitCodeProcess"))(pi.p, &code);
-        tt_CloseHandle(pi.p);
-        return (intptr_t)code;
+        r = (intptr_t)code;
     }
-    if (mode == 4) { tt_CloseHandle(pi.p); return 0; }
-    return (intptr_t)pi.p;
+    if (mode == 0 || mode == 4) tt_CloseHandle(pi.p);
+    errno = was;   /* success leaves it alone */
+    return r;
 }
 static WCHAR **argv_w(const char *const *a, bool acp = false)
 {

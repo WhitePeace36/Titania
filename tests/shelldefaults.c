@@ -734,14 +734,26 @@ static void test_hostopen(void)
 
 /* the program folders by bitness, as on 64-bit Windows (bug: a 32-bit program got C:\Program Files for
  * CSIDL_PROGRAM_FILES and ProgramFiles, and every program got it for CSIDL_PROGRAM_FILESX86, so 32-bit installers
- * such as EdgeUpdate installed into the 64-bit folder; CSIDL_SYSTEMX86 was system32). The environment is WOW64's
- * also when the parent is of the other bitness: `child` checks it in a process started with a planted block. */
-static int check_wow64_env(void)
+ * such as EdgeUpdate installed into the 64-bit folder; CSIDL_SYSTEMX86 was system32). A process started with a planted
+ * block (planted) has exactly that: nothing is added or put right, only the processor's names change with the bitness
+ * (Win11 26100, win-26100-q1440/own-tests/run5, x64 and x86: 7 of these 8 differ from an ordinary process's). */
+static int check_wow64_env(BOOL planted)
 {
     const BOOL w32 = sizeof(void *) == 4;
     WCHAR v[MAX_PATH];
     int bad = 0;
 #define ENVIS(n, want) do { DWORD r_ = GetEnvironmentVariableW(n, v, MAX_PATH); if ((want) ? (!r_ || wcscmp(v, (want))) : (r_ || GetLastError() != ERROR_ENVVAR_NOT_FOUND)) { printf("FAIL: %ls is '%ls'\n", n, r_ ? v : L"(unset)"); bad++; } } while (0)
+    if (planted) {
+        ENVIS(L"ProgramFiles", L"C:\\Wrong");
+        ENVIS(L"CommonProgramFiles", L"C:\\Wrong");
+        ENVIS(L"ProgramFiles(x86)", NULL);
+        ENVIS(L"CommonProgramFiles(x86)", NULL);
+        ENVIS(L"ProgramW6432", L"C:\\Wrong");
+        ENVIS(L"CommonProgramW6432", NULL);
+        ENVIS(L"PROCESSOR_ARCHITECTURE", w32 ? L"x86" : L"Wrong");
+        ENVIS(L"PROCESSOR_ARCHITEW6432", w32 ? L"Wrong" : NULL);
+        return bad;
+    }
     ENVIS(L"ProgramFiles", w32 ? L"C:\\Program Files (x86)" : L"C:\\Program Files");
     ENVIS(L"CommonProgramFiles", w32 ? L"C:\\Program Files (x86)\\Common Files" : L"C:\\Program Files\\Common Files");
     ENVIS(L"ProgramFiles(x86)", L"C:\\Program Files (x86)");
@@ -778,8 +790,8 @@ static void test_wow64_folders(const char *exe)
     CoTaskMemFree(p); p = NULL;
     char a[MAX_PATH] = "";
     CHECK(SHGetFolderPathA(NULL, CSIDL_PROGRAM_FILESX86, NULL, SHGFP_TYPE_CURRENT, a) == S_OK && !strcmp(a, "C:\\Program Files (x86)"));
-    fails += check_wow64_env();
-    /* a child started with the other bitness's values (and a stale PROCESSOR_ARCHITEW6432) gets its own */
+    fails += check_wow64_env(FALSE);
+    /* a child started with a block of its own */
     static const WCHAR block[] = L"ProgramFiles=C:\\Wrong\0CommonProgramFiles=C:\\Wrong\0PROCESSOR_ARCHITECTURE=IA64\0"
                                  L"PROCESSOR_ARCHITEW6432=Wrong\0ProgramW6432=C:\\Wrong\0SystemRoot=C:\\windows\0\0";
     char cmd[MAX_PATH + 16];
@@ -1109,7 +1121,7 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "verify-cache")) return verify_cache();
     if (argc > 1 && !strcmp(argv[1], "record")) return record_main();
     if (argc > 1 && !strcmp(argv[1], "noop")) return 0;
-    if (argc > 1 && !strcmp(argv[1], "wow64env")) return check_wow64_env();
+    if (argc > 1 && !strcmp(argv[1], "wow64env")) return check_wow64_env(TRUE);
     CoInitialize(NULL);
     test_shell_folders();
     char exe[MAX_PATH];

@@ -1,10 +1,13 @@
 /* msvcrt_str.cpp: narrow and wide (UTF-16) strings (split from msvcrt.cpp) */
 #include "crt_locale.h"
 #include "util/endian.h"
+#include "util/guest_array.h"
+#include "util/guest_raise.h"
 #include "util/leaf.h"
 #include "util/measured_copy.h"
 #include "util/mem_block.h"
 #include "util/page_scan.h"
+#include "util/peek_len.h"
 #include "util/rwlock.h"
 #include "nls.h"
 #include "msvcrt_internal.h"
@@ -390,13 +393,20 @@ static size_t wcslen16(const WCHAR *s) { size_t n = 0; while (rd16(s + n)) n++; 
    not seen), _putenv changes it and the process environment. getenv returns a pointer into the entry, which stays
    valid until that variable changes; entries keep their order (replace in place, append, close the gap).
    The table the program did not start with does not exist (NULL) until one of its functions is used; it is then
-   made from the process environment. __initenv/__winitenv keep the first array: the first change copies the table. */
-template <class C> struct CrtEnv { C **v, **init; size_t n; C *old[16]; unsigned old_at; };
+   made from the process environment. __initenv/__winitenv keep the first array: the first change copies the table.
+   _environ and _wenviron are the program's: it may empty the table, change its entries or name another one or none, and the next
+   call reads what is there (Win11 26100, win-26100-q1440 sweep380). So all of it is read as the program's memory: what cannot be
+   read is the program's access violation, raised after the lock is given back. */
+template <class C> struct CrtEnv { bool made; C **own; C *old[16]; unsigned old_at; };   /* own: the array the runtime changes in place */
 static CrtEnv<char> env_a;
 static CrtEnv<WCHAR> env_w;
 static pthread_rwlock_t crt_env_lock = PTHREAD_RWLOCK_INITIALIZER;   /* order: crt_env_lock, then tt_env_lock */
 char **tt_crt::crt_environ, **tt_crt::crt_initenv;
 WCHAR **tt_crt::crt_wenviron, **tt_crt::crt_winitenv;
+static char **&env_table(CrtEnv<char> &) { return tt_crt::crt_environ; }
+static WCHAR **&env_table(CrtEnv<WCHAR> &) { return tt_crt::crt_wenviron; }
+static char **&env_first(CrtEnv<char> &) { return tt_crt::crt_initenv; }
+static WCHAR **&env_first(CrtEnv<WCHAR> &) { return tt_crt::crt_winitenv; }
 
 static size_t env_len(const char *s) { return strlen(s); }
 static size_t env_len(const WCHAR *s) { return wcslen16(s); }
@@ -408,37 +418,51 @@ static WCHAR env_up(WCHAR c)
     return c;
 }
 /* names compare without case: ASCII inline, anything else as characters of the ANSI code page (Windows:
-   _mbsnbicoll), in fixed buffers because the caller holds crt_env_lock */
-[[gnu::noinline]] static bool env_name_eq_acp(const char *e, const char *n, size_t l)
+   _mbsnbicoll), in fixed buffers because the caller holds crt_env_lock. 1: "name=", 0: another entry, -1: e cannot be read */
+[[gnu::noinline]] static int env_name_eq_acp(const char *e, const char *n, size_t l)
 {
-    WCHAR a[256], b[256];
-    if (l > 255 || strnlen(e, l) < l) return false;
-    int na = tt_mb_to_utf16(tt_acp, e, (int)l, a, 256), nb = tt_mb_to_utf16(tt_acp, n, (int)l, b, 256);
-    if (na <= 0 || na != nb) return false;
-    for (int i = 0; i < na; i++) if (env_up(a[i]) != env_up(b[i])) return false;
-    return true;
-}
-static bool env_name_eq(const char *e, const char *n, size_t l)
-{
-    for (size_t i = 0; i < l; i++) {
-        unsigned char x = (unsigned char)e[i], y = (unsigned char)n[i];
-        if (x == y) { if (!x) return false; continue; }
-        if ((x | y) & 0x80) return env_name_eq_acp(e, n, l) && e[l] == '=';
-        if ((x | 0x20) != (y | 0x20) || (x | 0x20) < 'a' || (x | 0x20) > 'z') return false;
+    char c[256]; WCHAR a[256], b[256];
+    if (l > 255) return 0;
+    for (size_t i = 0; i <= l; i++) {
+        if (!tt_peek_char(e + i, &c[i])) return -1;
+        if (!c[i]) return 0;
     }
-    return e[l] == '=';
+    int na = tt_mb_to_utf16(tt_acp, c, (int)l, a, 256), nb = tt_mb_to_utf16(tt_acp, n, (int)l, b, 256);
+    if (na <= 0 || na != nb) return 0;
+    for (int i = 0; i < na; i++) if (env_up(a[i]) != env_up(b[i])) return 0;
+    return c[l] == '=';
 }
-static bool env_name_eq(const WCHAR *e, const WCHAR *n, size_t l)
+static int env_name_eq(const char *e, const char *n, size_t l)
 {
-    for (size_t i = 0; i < l; i++) if (!e[i] || (e[i] != n[i] && env_up(e[i]) != env_up(n[i]))) return false;
-    return e[l] == '=';
+    char c;
+    for (const char *const end = n + l; n != end; e++, n++) {   /* (n has no NUL, so this ends at e's) */
+        if (!tt_peek_char(e, &c)) return -1;
+        const unsigned d = (unsigned char)c ^ (unsigned char)*n;
+        if (d && (d != 0x20 || (unsigned char)((c | 0x20) - 'a') > 'z' - 'a')) return (c | *n) & 0x80 ? env_name_eq_acp(e - (n - (end - l)), end - l, l) : 0;
+    }
+    return tt_peek_char(e, &c) ? c == '=' : -1;
+}
+static int env_name_eq(const WCHAR *e, const WCHAR *n, size_t l)
+{
+    WCHAR c;
+    for (const WCHAR *const end = n + l; n != end; e++, n++) {
+        if (!tt_peek_char(e, &c)) return -1;
+        if (c != *n && env_up(c) != env_up(*n)) return 0;   /* (n has no NUL, so this ends at e's) */
+    }
+    return tt_peek_char(e, &c) ? c == '=' : -1;
 }
 static char *env_from_u8(const char *s, char *) { return tt_u2a(s, -1, tt_acp); }
 static WCHAR *env_from_u8(const char *s, WCHAR *) { return tt_u2w(s, -1); }
+template <class C> static C *const ENV_BAD = (C *)~(uintptr_t)0;   /* env_dup, env_find: the program's memory cannot be read */
+/* a malloc'd copy of an entry's text */
 template <class C> static C *env_dup(const C *s)
 {
-    size_t b = (env_len(s) + 1) * sizeof(C); C *d = (C *)malloc(b);
-    if (d) memcpy(d, s, b);
+    size_t n;
+    if (!tt_peek_len(s, &n)) return ENV_BAD<C>;
+    C *d = (C *)malloc((n + 1) * sizeof(C));
+    if (!d) return nullptr;
+    if (!tt_copy_short(d, s, n * sizeof(C))) { free(d); return ENV_BAD<C>; }
+    d[n] = 0;
     return d;
 }
 /* the malloc'd s, consumed, as a block of the process heap: what a table is made of, as in Windows' CRT. The program sees these
@@ -451,38 +475,44 @@ template <class C> static C *env_keep(C *s)
     free(s);
     return d;
 }
-template <class C> static ssize_t env_find(const CrtEnv<C> &t, const C *name, size_t l)
+/* name's entry in the table v, or NULL */
+template <class C> static C *env_find(C *const *v, const C *name, size_t l)
 {
-    for (size_t i = 0; i < t.n; i++) if (env_name_eq(t.v[i], name, l)) return (ssize_t)i;
-    return -1;
+    for (void *e;; v++) {
+        C c;
+        if (!tt_peek_ptr(v, &e)) return ENV_BAD<C>;
+        if (!e) return nullptr;
+        if (!tt_peek_char((C *)e, &c)) return ENV_BAD<C>;
+        if (((c ^ name[0]) & ~0x20) && (c | name[0]) < 0x80 && (c | name[0]) >= 0) continue;   /* most entries: another first letter */
+        if (int r = env_name_eq((C *)e, name, l)) return r < 0 ? ENV_BAD<C> : (C *)e;
+    }
 }
 /* the table from n UTF-8 "name=value" strings (entries that cannot be converted are left out, and the
    "=C:=C:\dir" drive entries as in Windows' CRT) */
 template <class C> static void env_fill(CrtEnv<C> &t, char **u8, size_t n)
 {
-    C **v = (C **)tt_heap_alloc((n + 1) * sizeof(C *), true); t.n = 0;
+    C **v = (C **)tt_heap_alloc((n + 1) * sizeof(C *), true);
     if (!v) return;
-    size_t len = 0;
+    size_t len = 0, m = 0;
     for (size_t i = 0; i < n; i++) {
         if (u8[i][0] == '=') continue;
-        if (C *e = env_from_u8(u8[i], (C *)nullptr)) { v[t.n++] = e; len += env_len(e) + 1; }
+        if (C *e = env_from_u8(u8[i], (C *)nullptr)) { v[m++] = e; len += env_len(e) + 1; }
     }
     /* one block for all strings: they are never freed (bug: one for each opened a slab of 64 KB for every size, 832 KB in all) */
     C *all = (C *)tt_heap_alloc(len * sizeof(C), false);
-    for (size_t i = 0; i < t.n; i++) {
+    for (size_t i = 0; i < m; i++) {
         C *e = v[i]; v[i] = nullptr;
         if (all) { len = env_len(e) + 1; v[i] = (C *)memcpy(all, e, len * sizeof(C)); all += len; }
         free(e);
     }
-    if (!all) t.n = 0;
-    t.init = v;
-    __atomic_store_n(&t.v, v, __ATOMIC_RELEASE);
+    t.made = true; env_first(t) = v;
+    __atomic_store_n(&env_table(t), v, __ATOMIC_RELEASE);
 }
 /* caller holds crt_env_lock: make the table if it does not exist, from the process environment as it is now
    (as UCRT's common_initialize_environment: a wide table made late still has what the ANSI code page cannot hold) */
 template <class C> static bool env_ensure(CrtEnv<C> &t)
 {
-    if (t.v) return true;
+    if (t.made || env_table(t)) return true;
     /* the live PEB block (GetEnvironmentStringsW: what a program wrote into it too), tt_env if it cannot be read */
     typedef WCHAR *(WINAPI *ges_t)(void); typedef BOOL (WINAPI *fes_t)(WCHAR *);
     static const ges_t ges = (ges_t)tt_builtin_lookup("kernel32", "GetEnvironmentStringsW");
@@ -493,24 +523,18 @@ template <class C> static bool env_ensure(CrtEnv<C> &t)
         fes(blk);
         env_fill(t, u8.data(), u8.size());
         for (char *e : u8) free(e);
-        return t.v != nullptr;
+        return t.made;
     }
     extern char **tt_env; extern int tt_env_n;
     extern pthread_mutex_t tt_env_lock;
     tt::ScopedLock l(tt_env_lock);
     env_fill(t, tt_env, (size_t)tt_env_n);
-    return t.v != nullptr;
-}
-static void env_publish(void)
-{
-    tt_crt::crt_environ = env_a.v; tt_crt::crt_initenv = env_a.init;
-    tt_crt::crt_wenviron = env_w.v; tt_crt::crt_winitenv = env_w.init;
+    return t.made;
 }
 void tt_crt::env_init(bool wide)
 {
     tt::ScopedWrLock l(crt_env_lock);
     if (wide) env_ensure(env_w); else env_ensure(env_a);
-    env_publish();
 }
 /* Windows frees a replaced or deleted entry at once, and programs that still hold the getenv pointer mostly get
    away with it there (the heap block stays readable). Here the last few stay allocated (bounded: a variable set
@@ -520,70 +544,101 @@ template <class C> static void env_retire(CrtEnv<C> &t, C *s)
     tt_heap_free(t.old[t.old_at]); t.old[t.old_at] = s;
     t.old_at = (t.old_at + 1) % (sizeof t.old / sizeof t.old[0]);
 }
-/* caller holds crt_env_lock; e ("name=value", name l characters, malloc'd) is consumed; an empty value deletes */
-template <class C> static bool env_store(CrtEnv<C> &t, C *e, size_t l)
+/* caller holds crt_env_lock; e ("name=value", name l characters, malloc'd) is consumed; an empty value deletes. bad: nothing is
+   changed, the program's table cannot be read. A program that set the table to NULL gets a new one from msvcrt.dll, none from
+   ucrtbase.dll, which reports success all the same (Win11 26100, sweep380) */
+template <class C> static bool env_store(CrtEnv<C> &t, C *e, size_t l, bool ucrt, bool &bad)
 {
-    if (!t.v) { free(e); return true; }
+    C **v = env_table(t);
+    if (!v && (ucrt || !t.made)) { free(e); return true; }
     if (!(e = env_keep(e))) return false;
-    if (t.v == t.init) {   /* first change: the initial table stays as it was */
-        C **c = (C **)tt_heap_alloc((t.n + 1) * sizeof(C *), true);
-        if (!c) { tt_heap_free(e); return false; }
-        for (size_t i = 0; i < t.n; i++) if (!(c[i] = env_keep(env_dup(t.v[i])))) { while (i) tt_heap_free(c[--i]); tt_heap_free(c); tt_heap_free(e); return false; }
-        __atomic_store_n(&t.v, c, __ATOMIC_RELEASE);
+    size_t n = 0;
+    for (void *p; v; n++) {
+        if (!tt_peek_ptr(v + n, &p)) { bad = true; tt_heap_free(e); return false; }
+        if (!p) break;
     }
-    ssize_t i = env_find<C>(t, e, l);
+    if (!v || v != t.own) {   /* the initial table stays as it was; one of the program's may be static (Windows ends the program then, C0000374): a copy */
+        C **c = (C **)tt_heap_alloc((n + 1) * sizeof(C *), true);
+        if (!c) { tt_heap_free(e); return false; }
+        for (size_t i = 0; i < n; i++) {
+            void *p;
+            C *d = tt_peek_ptr(v + i, &p) ? env_dup((C *)p) : ENV_BAD<C>;
+            if (d == ENV_BAD<C>) { bad = true; d = nullptr; }
+            if (!(c[i] = env_keep(d))) { while (i) tt_heap_free(c[--i]); tt_heap_free(c); tt_heap_free(e); return false; }
+        }
+        t.own = v = c;
+        __atomic_store_n(&env_table(t), c, __ATOMIC_RELEASE);
+    }
+    C *old = env_find<C>(v, e, l);
+    if (old == ENV_BAD<C>) { bad = true; tt_heap_free(e); return false; }
+    size_t i = 0;
+    while (i < n && (!old || v[i] != old)) i++;
     if (!e[l + 1]) {
         tt_heap_free(e);
-        if (i >= 0) { env_retire(t, t.v[i]); memmove(t.v + i, t.v + i + 1, (t.n - (size_t)i) * sizeof(C *)); t.n--; }
+        if (i < n) { env_retire(t, old); memmove(v + i, v + i + 1, (n - i) * sizeof(C *)); }
         return true;
     }
-    if (i >= 0) { env_retire(t, t.v[i]); t.v[i] = e; return true; }
-    C **g = (C **)tt_heap_realloc(t.v, (t.n + 2) * sizeof(C *), false);
+    if (i < n) { env_retire(t, old); v[i] = e; return true; }
+    C **g = (C **)tt_heap_realloc(v, (n + 2) * sizeof(C *), false);
     if (!g) { tt_heap_free(e); return false; }
-    g[t.n++] = e; g[t.n] = nullptr;
-    __atomic_store_n(&t.v, g, __ATOMIC_RELEASE);
+    g[n++] = e; g[n] = nullptr;
+    t.own = g;
+    __atomic_store_n(&env_table(t), g, __ATOMIC_RELEASE);
     return true;
 }
 /* _putenv/_wputenv on a UTF-8 "name=value": both tables that exist, then the process environment.
    No '=' or an empty name: -1, EINVAL (UCRT). */
-static int env_put_u8(const char *s, bool wide, bool raw_narrow = false)
+static int env_put_u8(const char *s, bool wide, bool ucrt, bool raw_narrow = false)
 {
     const char *eq = strchr(s, '=');
     if (!eq || eq == s) { errno = EINVAL; return -1; }
     char *name = strndup(s, (size_t)(eq - s));
     if (!name) { errno = ENOMEM; return -1; }
-    bool ok;
-    {
-        tt::ScopedWrLock l(crt_env_lock);
-        ok = wide ? env_ensure(env_w) : env_ensure(env_a);
-        char *a = env_a.v ? (raw_narrow ? strdup(s) : tt_u2a(s, -1, tt_acp)) : nullptr;
-        WCHAR *w = env_w.v ? (raw_narrow ? tt_a2w(s, -1, tt_acp) : tt_u2w(s, -1)) : nullptr;
-        if ((env_a.v && !a) || (env_w.v && !w)) ok = false;   /* a table that exists must get the entry */
-        if (a) { size_t l = 0; while (a[l] && a[l] != '=') l++; ok = env_store(env_a, a, l) && ok; }
-        if (w) { size_t l = 0; while (w[l] && w[l] != '=') l++; ok = env_store(env_w, w, l) && ok; }
-        env_publish();
-        if (ok) tt_env_set(name, eq[1] ? eq + 1 : NULL);   /* the tables first, then the process environment */
-    }
+    bool ok, bad;
+    do {
+        bad = false;
+        {
+            tt::ScopedWrLock l(crt_env_lock);
+            ok = wide ? env_ensure(env_w) : env_ensure(env_a);
+            const bool has_a = env_a.made || crt_environ, has_w = env_w.made || crt_wenviron;
+            char *a = has_a ? (raw_narrow ? strdup(s) : tt_u2a(s, -1, tt_acp)) : nullptr;
+            WCHAR *w = has_w ? (raw_narrow ? tt_a2w(s, -1, tt_acp) : tt_u2w(s, -1)) : nullptr;
+            if ((has_a && !a) || (has_w && !w)) ok = false;   /* a table that exists must get the entry */
+            if (a) { size_t l = 0; while (a[l] && a[l] != '=') l++; ok = env_store(env_a, a, l, ucrt, bad) && ok; }
+            if (w) { size_t l = 0; while (w[l] && w[l] != '=') l++; ok = env_store(env_w, w, l, ucrt, bad) && ok; }
+            if (ok) tt_env_set(name, eq[1] ? eq + 1 : NULL);   /* the tables first, then the process environment */
+        }
+        if (bad) tt_raise_guest_fault(false);   /* a handler that goes on has made the memory readable */
+    } while (bad);
     free(name);
     if (!ok) { errno = ENOMEM; return -1; }
     return 0;
 }
 /* the value of name: the pointer into the table (dup false, getenv) or a malloc'd copy made under the lock
    (the _s forms: another thread's _putenv frees the entry). The name is measured before the lock is taken, so a
-   bad pointer faults in the caller's code while the runtime holds no lock. */
-template <class C> static C *env_value(CrtEnv<C> &t, const C *name, bool dup)
+   bad pointer faults in the caller's code while the runtime holds no lock. raise false: a table that cannot be read has nothing */
+template <bool dup, bool raise = true, class C> static C *env_value(CrtEnv<C> &t, const C *name)
 {
     size_t l = env_len(name);
-    if (__builtin_expect(!__atomic_load_n(&t.v, __ATOMIC_ACQUIRE), 0)) {
-        tt::ScopedWrLock wl(crt_env_lock);
-        if (!env_ensure(t)) return nullptr;
-        env_publish();
+    for (;;) {
+        if (__builtin_expect(!__atomic_load_n(&env_table(t), __ATOMIC_ACQUIRE), 0)) {
+            tt::ScopedWrLock wl(crt_env_lock);
+            if (!env_ensure(t)) return nullptr;
+        }
+        C *r = nullptr;
+        {
+            tt::ScopedRdLock lk(crt_env_lock);
+            C **v = __atomic_load_n(&env_table(t), __ATOMIC_ACQUIRE);   /* once: the program writes it without our lock */
+            if (__builtin_expect(v != nullptr, 1)) r = env_find<C>(v, name, l);
+            if ((uintptr_t)r + 1 > 1) {   /* neither NULL nor ENV_BAD */
+                if (!dup) return r + l + 1;
+                r = env_dup(r + l + 1);
+            }
+        }
+        if (__builtin_expect(r != ENV_BAD<C>, 1)) return r;
+        if (!raise) return nullptr;
+        tt_raise_guest_fault(false);
     }
-    tt::ScopedRdLock lk(crt_env_lock);
-    if (!t.v) return nullptr;
-    ssize_t i = env_find<C>(t, name, l);
-    if (i < 0) return nullptr;
-    return dup ? env_dup(t.v[i] + l + 1) : t.v[i] + l + 1;
 }
 static __attribute__((noinline, cold)) void trace_env_w(const char *fn, const WCHAR *n, void *ra, const void *v)
 {
@@ -593,22 +648,22 @@ static __attribute__((noinline, cold)) void trace_env_w(const char *fn, const WC
 }
 char *tt_crt::env_dup_a(const char *n)
 {
-    char *v = n ? env_value(env_a, n, true) : nullptr;
+    char *v = n ? env_value<true>(env_a, n) : nullptr;
     if (__builtin_expect(tt_debug && n, 0)) tt_trace_env("getenv_s", n, __builtin_return_address(0), v);
     return v;
 }
 WCHAR *tt_crt::env_dup_w(const WCHAR *n)
 {
-    WCHAR *v = n ? env_value(env_w, n, true) : nullptr;
+    WCHAR *v = n ? env_value<true>(env_w, n) : nullptr;
     if (__builtin_expect(tt_debug && n, 0)) trace_env_w("_wgetenv_s", n, __builtin_return_address(0), v);
     return v;
 }
 /* the runtime's own readers (PATH, ComSpec, TMP, TZ): a copy, so another thread's _putenv cannot free it, and from
-   the caller's kind of table, so a narrow function does not create _wenviron */
+   the caller's kind of table, so a narrow function does not create _wenviron. No exception: they may hold a lock */
 WCHAR *tt_crt::env_dup_for(const WCHAR *name, bool wide)
 {
-    if (wide) return env_value(env_w, name, true);
-    char *n = tt_w2a(name, -1, tt_acp), *v = n ? env_value(env_a, n, true) : nullptr;
+    if (wide) return env_value<true, false>(env_w, name);
+    char *n = tt_w2a(name, -1, tt_acp), *v = n ? env_value<true, false>(env_a, (const char *)n) : nullptr;
     WCHAR *w = v ? tt_a2w(v, -1, tt_acp) : nullptr;
     free(n); free(v);
     return w;
@@ -616,14 +671,14 @@ WCHAR *tt_crt::env_dup_for(const WCHAR *name, bool wide)
 static CDECL char *tt_getenv(const char *n)
 {
     if (!n) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
-    char *v = env_value(env_a, n, false);
+    char *v = env_value<false>(env_a, n);
     if (__builtin_expect(tt_debug, 0)) tt_trace_env("getenv", n, __builtin_return_address(0), v);
     return v;
 }
 CDECL WCHAR *tt_crt::tt__wgetenv(const WCHAR *n)
 {
     if (!n) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
-    WCHAR *v = env_value(env_w, n, false);
+    WCHAR *v = env_value<false>(env_w, n);
     if (__builtin_expect(tt_debug, 0)) trace_env_w("_wgetenv", n, __builtin_return_address(0), v);
     return v;
 }
@@ -663,48 +718,47 @@ template <class C> static int dupenv_s_impl(C **out, size_t *len, const C *name,
 }
 static CDECL int tt__dupenv_s(char **out, size_t *len, const char *name) { return dupenv_s_impl<char>(out, len, name, tt_crt::env_dup_a); }
 static CDECL int tt__wdupenv_s(WCHAR **out, size_t *len, const WCHAR *name) { return dupenv_s_impl<WCHAR>(out, len, name, tt_crt::env_dup_w); }
-CDECL int tt_crt::u8_putenv(const char *s) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return -1; } return env_put_u8(s, false); }
 /* _putenv_s: "name=value" as _putenv takes it; an empty value deletes */
-static int putenv_s_u8(const char *n, const char *v, bool wide, bool raw_narrow = false)
+static int putenv_s_u8(const char *n, const char *v, bool wide, bool ucrt, bool raw_narrow = false)
 {
     if (!n || !v) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
     size_t nl = strlen(n), vl = strlen(v);
     char *s = (char *)malloc(nl + vl + 2);
     if (!s) { errno = ENOMEM; return ENOMEM; }
     memcpy(s, n, nl); s[nl] = '='; tt_copy_measured(s + nl + 1, v, vl);
-    int r = env_put_u8(s, wide, raw_narrow);
+    int r = env_put_u8(s, wide, ucrt, raw_narrow);
     int e = r ? errno : 0;
     free(s);
     if (e) errno = e;
     return e;
 }
-CDECL int tt_crt::u8_putenv_s(const char *n, const char *v) { return putenv_s_u8(n, v, false); }
-static CDECL int tt__putenv(const char *s)
+template <bool UCRT> static CDECL int tt__putenv(const char *s)
 {
     if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return -1; }
-    return crt_ctype_cp(nullptr) == 65001 ? env_put_u8(s, false, true) : u8_putenv(tt::AU(s));
+    return crt_ctype_cp(nullptr) == 65001 ? env_put_u8(s, false, UCRT, true) : env_put_u8(tt::AU(s), false, UCRT);
 }
-static CDECL int tt__putenv_s(const char *n, const char *v)
+template <bool UCRT> static CDECL int tt__putenv_s(const char *n, const char *v)
 {
-    if (crt_ctype_cp(nullptr) == 65001) return putenv_s_u8(n, v, false, true);
+    if (crt_ctype_cp(nullptr) == 65001) return putenv_s_u8(n, v, false, UCRT, true);
     tt::AU a(n), b(v);
-    return u8_putenv_s(a, b);
+    return putenv_s_u8(a, b, false, UCRT);
 }
-static CDECL int tt__wputenv(const WCHAR *s)
+template <bool UCRT> static CDECL int tt__wputenv(const WCHAR *s)
 {
     if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return -1; }
     char *a = tt_w2u(s, -1);
     if (!a) { errno = ENOMEM; return -1; }
-    int r = env_put_u8(a, true); free(a); return r;
+    int r = env_put_u8(a, true, UCRT); free(a); return r;
 }
-static CDECL int tt__wputenv_s(const WCHAR *n, const WCHAR *v)
+template <bool UCRT> static CDECL int tt__wputenv_s(const WCHAR *n, const WCHAR *v)
 {
     if (!n || !v) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
     char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1);
-    int r = a && b ? putenv_s_u8(a, b, true) : (errno = ENOMEM);
+    int r = a && b ? putenv_s_u8(a, b, true, UCRT) : (errno = ENOMEM);
     free(a); free(b);
     return r;
 }
+#define PUTENV_EXPORTS(U) { "_putenv", (void *)tt__putenv<U> }, { "_putenv_s", (void *)tt__putenv_s<U> }, { "_wputenv", (void *)tt__wputenv<U> }, { "_wputenv_s", (void *)tt__wputenv_s<U> }
 
 /* qsort/bsearch with ms_abi comparators */
 typedef int (CDECL *cmp_fn)(const void *, const void *);
@@ -1625,7 +1679,7 @@ TT_EXPORTS("msvcrt", crt_str, TT_X(wcsncat_s), TT_X(__p__pctype), TT_X(__p__pwct
     TT_X(isspace), TT_X(isupper), TT_X(islower), TT_X(isxdigit), TT_X(ispunct), TT_X(_ispunct_l), TT_X(isprint), TT_X(isgraph), TT_X(iscntrl), TT_X(isblank), TT_X(_isblank_l),
     TT_X(_isctype), { "strtol", (void *)msvcrt_strtol }, { "strtoul", (void *)msvcrt_strtoul }, TT_X(_strtoi64), TT_X(_strtoui64), TT_X(strtoll), TT_X(strtoull), TT_X(atoi), TT_X(atol),
     TT_X(atoll), TT_X(_atoi64), TT_X(abs), TT_X(labs), TT_X(llabs), TT_X(_abs64), TT_X(div), TT_X(ldiv), TT_X(srand), TT_X(rand), TT_X(rand_s),
-    TT_X(_isctype_l), TT_X(getenv), TT_X(getenv_s), TT_X(_dupenv_s), TT_X(_wgetenv_s), TT_X(_wdupenv_s), TT_X(_wputenv), TT_X(_wputenv_s), TT_X(_wgetenv), TT_X(_putenv), TT_X(_putenv_s), TT_X(qsort), TT_X(qsort_s), TT_X(bsearch),
+    TT_X(_isctype_l), TT_X(getenv), TT_X(getenv_s), TT_X(_dupenv_s), TT_X(_wgetenv_s), TT_X(_wdupenv_s), PUTENV_EXPORTS(false), TT_X(_wgetenv), TT_X(qsort), TT_X(qsort_s), TT_X(bsearch),
     { "wcslen", (void *)tt_crt_wcslen }, TT_X(wcsnlen), TT_X(wcscmp), TT_X(wcsncmp), TT_X(_wcsicmp), TT_X(_wcsnicmp), TT_X(wcscpy), TT_X(wcsncpy),
     TT_X(wcscat), TT_X(wcsncat), TT_X(wcscpy_s), TT_X(wcscat_s), TT_X(wcsncpy_s), TT_X(wcschr), TT_X(wcsrchr), TT_X(wcsstr), TT_X(wcspbrk),
     TT_X(wcsspn), TT_X(wcscspn), TT_X(_wcsdup), TT_X(wcstok), { "wcstok_s", (void *)tt_wcstok_s<false> }, TT_X(wmemcpy), TT_X(wmemmove), TT_X(wmemset), TT_X(wmemcmp),
@@ -1637,7 +1691,7 @@ TT_EXPORTS("msvcrt", crt_str, TT_X(wcsncat_s), TT_X(__p__pctype), TT_X(__p__pwct
 
 TT_EXPORTS("msvcrt", crt_conv_more_str, TT_X(_wcstoui64), { "wcstoull", (void *)tt__wcstoui64 }, { "wcstoll", (void *)tt__wcstoi64 }, TT_X(_wtoi64),
     TT_X(_wtoi64_l), TT_X(_wtoi_l), TT_X(_wtol_l), TT_X(_wtoll), TT_X(_wtoll_l), TT_X(_atoi_l), { "_atol_l", (void *)tt__atoi_l })
-TT_EXPORTS("ucrtbase", ucrt_str, { "strtok_s", (void *)tt_strtok_s<true> }, { "wcstok_s", (void *)tt_wcstok_s<true> }, { "strtol", (void *)tt_strtol }, { "strerror", (void *)ucrt_strerror }, { "strerror_s", (void *)ucrt_strerror_s },
+TT_EXPORTS("ucrtbase", ucrt_str, PUTENV_EXPORTS(true), { "strtok_s", (void *)tt_strtok_s<true> }, { "wcstok_s", (void *)tt_wcstok_s<true> }, { "strtol", (void *)tt_strtol }, { "strerror", (void *)ucrt_strerror }, { "strerror_s", (void *)ucrt_strerror_s },
     { "_strerror", (void *)ucrt__strerror }, { "wcstok", (void *)ucrt_wcstok },
     { "mbrtowc", (void *)ucrt_mbrtowc }, { "mbrlen", (void *)ucrt_mbrlen }, { "wcrtomb", (void *)ucrt_wcrtomb },
     { "mbsrtowcs", (void *)ucrt_mbsrtowcs }, { "mbsrtowcs_s", (void *)ucrt_mbsrtowcs_s }, { "wctob", (void *)ucrt_wctob },
