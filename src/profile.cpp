@@ -108,13 +108,15 @@ static bool ieq(const ws &a, const ws &b)
     for (size_t i = 0; i < a.size(); i++) if (tt_upcase16(a[i]) != tt_upcase16(b[i])) return false;
     return true;
 }
+/* a longer text, or one without an end, is refused (ERROR_NOACCESS): never written cut */
+static constexpr size_t INI_TEXT_MAX = 1u << 24;
 static ws from_w(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
 static bool safe_from_w(const WCHAR *s, ws &out)
 {
     out.clear();
     if (!s) return true;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(s, 65536, &len)) return false;
+    if (!tt_safe_cwcsnlen(s, INI_TEXT_MAX, &len)) return false;
     out.assign((const char16_t *)s, len);
     return true;
 }
@@ -123,7 +125,7 @@ static bool safe_from_a(const char *s, ws &out)
     out.clear();
     if (!s) return true;
     size_t len = 0;
-    if (!tt_safe_strnlen(s, 1, 65536, &len)) return false;
+    if (!tt_safe_cstrnlen(s, INI_TEXT_MAX, &len)) return false;
     std::string tmp(s, len);
     WCHAR *w = tt_acp2w(tmp.c_str(), -1);
     if (!w) return false;
@@ -136,25 +138,24 @@ static bool safe_list_w(const WCHAR *list, std::vector<WCHAR> &out)
     out.clear();
     if (!list) return true;
     const WCHAR *p = list;
-    while (out.size() < (1u << 20)) {
+    while (out.size() < INI_TEXT_MAX) {
         size_t n = 0;
-        if (!tt_safe_wcsnlen(p, 65536, &n)) return false;
+        if (!tt_safe_cwcsnlen(p, INI_TEXT_MAX, &n)) return false;
         out.insert(out.end(), p, p + n);
         out.push_back(0);
         if (n == 0) return true;
         p += n + 1;
     }
-    out.push_back(0);
-    return true;
+    return false;
 }
 static bool safe_list_a(const char *list, ws &out)
 {
     out.clear();
     if (!list) return true;
     const char *p = list;
-    while (out.size() < (1u << 20)) {
+    while (out.size() < INI_TEXT_MAX) {
         size_t n = 0;
-        if (!tt_safe_strnlen(p, 1, 65536, &n)) return false;
+        if (!tt_safe_cstrnlen(p, INI_TEXT_MAX, &n)) return false;
         if (n == 0) { out += u'\0'; return true; }
         std::string seg(p, n);
         WCHAR *w = tt_acp2w(seg.c_str(), -1);
@@ -164,8 +165,7 @@ static bool safe_list_a(const char *list, ws &out)
         out += u'\0';
         p += n + 1;
     }
-    out += u'\0';
-    return true;
+    return false;
 }
 
 /* The file as Windows opens it: writes with GENERIC_READ | GENERIC_WRITE sharing read and write
