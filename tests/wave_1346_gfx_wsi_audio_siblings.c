@@ -22,6 +22,7 @@
 #include <mediaobj.h>
 #include <objbase.h>
 #include <stdint.h>
+#include <setjmp.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -896,6 +897,16 @@ static void test_sib4_c2_dsound_mixer_self_shutdown(void)
  * SIB4-C7: Unprobed guest output/fmt pointers in winmm wave/mixer/MIDI exports
  * ============================================================================ */
 
+static jmp_buf c7_av_jb;
+static volatile LONG c7_av_armed;
+static LONG CALLBACK c7_av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !c7_av_armed) return EXCEPTION_CONTINUE_SEARCH;
+    c7_av_armed = 0;
+    longjmp(c7_av_jb, 1);
+}
+#define C7_EXPECT_AV(call) do { int av_ = 0; if (!setjmp(c7_av_jb)) { c7_av_armed = 1; (void)(call); } else av_ = 1; c7_av_armed = 0; CHECK(av_ == 1); } while (0)
+
 static void test_sib4_c7_winmm_probes(void)
 {
     /* Allocate a 2-page region: page 0 is RW, page 1 is PAGE_NOACCESS */
@@ -935,12 +946,16 @@ static void test_sib4_c7_winmm_probes(void)
     HMIDIOUT hmo = NULL;
     MMRESULT mo_ok = midiOutOpen(&hmo, MIDI_MAPPER, 0, 0, CALLBACK_NULL);
 
+    PVOID c7_vh = AddVectoredExceptionHandler(1, c7_av_veh);
+    CHECK(waveOutOpen(NULL, WAVE_MAPPER, &pcm, 0, 0, CALLBACK_NULL) == MMSYSERR_INVALPARAM);
+    CHECK(waveOutOpen(&hwo, WAVE_MAPPER, NULL, 0, 0, WAVE_FORMAT_QUERY) == MMSYSERR_INVALPARAM);
     for (int i = 0; i < 2; i++) {
         void *bad = bad_ptrs[i];
         CHECK(waveOutGetDevCapsW(WAVE_MAPPER, (WAVEOUTCAPSW *)bad, sizeof(WAVEOUTCAPSW)) == MMSYSERR_INVALPARAM);
         CHECK(waveOutGetDevCapsA(WAVE_MAPPER, (WAVEOUTCAPSA *)bad, sizeof(WAVEOUTCAPSA)) == MMSYSERR_INVALPARAM);
-        CHECK(waveOutOpen((LPHWAVEOUT)bad, WAVE_MAPPER, &pcm, 0, 0, CALLBACK_NULL) == MMSYSERR_INVALPARAM);
-        CHECK(waveOutOpen(&hwo, WAVE_MAPPER, (LPCWAVEFORMATEX)bad, 0, 0, WAVE_FORMAT_QUERY) == MMSYSERR_INVALPARAM);
+        /* Recorded on Win11 26100 (own-tests wave_1346:942-943 & run6 sweep121): unreadable handle/format raises C0000005 */
+        C7_EXPECT_AV(waveOutOpen((LPHWAVEOUT)bad, WAVE_MAPPER, &pcm, 0, 0, CALLBACK_NULL));
+        C7_EXPECT_AV(waveOutOpen(&hwo, WAVE_MAPPER, (LPCWAVEFORMATEX)bad, 0, 0, WAVE_FORMAT_QUERY));
         CHECK(waveInOpen(&hwi, WAVE_MAPPER, (LPCWAVEFORMATEX)bad, 0, 0, WAVE_FORMAT_QUERY) == MMSYSERR_INVALPARAM);
         CHECK(mixerGetDevCapsW(0, (MIXERCAPSW *)bad, sizeof(MIXERCAPSW)) == MMSYSERR_INVALPARAM);
         CHECK(mixerGetDevCapsA(0, (MIXERCAPSA *)bad, sizeof(MIXERCAPSA)) == MMSYSERR_INVALPARAM);
@@ -1025,6 +1040,7 @@ static void test_sib4_c7_winmm_probes(void)
     if (mo_ok == MMSYSERR_NOERROR) midiOutClose(hmo);
     if (wi_ok == MMSYSERR_NOERROR) waveInClose(hwi);
     if (wo_ok == MMSYSERR_NOERROR) waveOutClose(hwo);
+    if (c7_vh) RemoveVectoredExceptionHandler(c7_vh);
     VirtualFree(region, 0, MEM_RELEASE);
 }
 

@@ -11721,3 +11721,8 @@ src/dirwatch.cpp              ^test_pipes_iocp_1440 misc\b
 src/pipe.cpp                  ^test_pipes_iocp_1440 (pcp6|pib3|misc)\b
 src/security.cpp              ^test_pipes_iocp_1440 pcp6\b
 tests/test_pipes_iocp_1440.c  ^test_pipes_iocp_1440\b
+# test_audio_legacy_1440: XAU1-1, MM-1b, SNDT-5, SDR-2
+src/winmm_wave.cpp             ^test_audio_legacy_1440 (xau1|sndt5)\b
+src/mmio.cpp                   ^test_audio_legacy_1440 mm1b\b
+src/winmm_mci.cpp              ^test_audio_legacy_1440 (sndt5|sdr2)\b
+tests/test_audio_legacy_1440.c ^test_audio_legacy_1440\b

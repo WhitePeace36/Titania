@@ -28,6 +28,7 @@
 #include "util/com_alloc.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
+#include "util/guest_raise.h"
 #include "util/io_threads.h"
 #include "util/win_id.h"
 #include "com.h"
@@ -203,6 +204,7 @@ struct wave_out {
     std::deque<std::pair<WAVEHDR_ *, uint64_t>> pending;   /* fully copied: completes at that byte position */
     size_t loop_start = (size_t)-1;          /* index of the WHDR_BEGINLOOP header of the current loop */
     DWORD loops_left = 0;
+    uint64_t loop_copied_start = 0;          /* copied_bytes at start of current loop pass (XAU1-1: break zero-progress loops) */
     bool break_loop = false;
     uint64_t copied_bytes = 0;               /* written to the endpoint since the last reset */
     UINT ep_align = 0;                       /* bytes per endpoint frame: fmt.nBlockAlign, or 16-bit PCM for a codec */
@@ -482,7 +484,7 @@ void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
         hdr_refresh(w->queue[w->cur]);
         queued q = w->queue[w->cur];
         if (q.len < w->cur_off) q.len = w->cur_off;   /* shortened while it plays: used up */
-        if (w->cur_off == 0 && w->dec_pos == w->dec_frames && (q.flags & WHDR_BEGINLOOP) && w->loop_start != w->cur) { w->loop_start = w->cur; w->loops_left = q.loops; }
+        if (w->cur_off == 0 && w->dec_pos == w->dec_frames && (q.flags & WHDR_BEGINLOOP) && w->loop_start != w->cur) { w->loop_start = w->cur; w->loops_left = q.loops; w->loop_copied_start = w->copied_bytes; }
         UINT32 frames = 0;
         DWORD unit = w->fmt.nBlockAlign;   /* less than this left: the header is used up (a partial last frame is dropped) */
         if (!w->codec) {
@@ -537,7 +539,7 @@ void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
         if (q.len - w->cur_off < unit && w->dec_pos == w->dec_frames) {   /* this header is copied */
             w->cur_off = 0;
             bool in_loop = w->loop_start != (size_t)-1, end_loop = in_loop && (q.flags & WHDR_ENDLOOP);
-            if (end_loop && w->loops_left > 1 && !w->break_loop) { w->loops_left--; w->cur = w->loop_start; continue; }
+            if (end_loop && w->loops_left > 1 && !w->break_loop && w->copied_bytes != w->loop_copied_start) { w->loops_left--; w->loop_copied_start = w->copied_bytes; w->cur = w->loop_start; continue; }
             if (end_loop) {                                  /* the loop's headers complete together, after the last pass */
                 for (size_t i = w->loop_start; i <= w->cur; i++) w->pending.emplace_back(w->queue[i].hdr, w->copied_bytes);
                 w->loop_start = (size_t)-1; w->break_loop = false;
@@ -732,7 +734,12 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     if ((flags & 0x10 /* WAVE_MAPPED_DEFAULT_COMMUNICATION_DEVICE */) && id != WAVE_MAPPER) return MMSYSERR_INVALFLAG;
     if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
         return MMSYSERR_INVALFLAG;
-    if (!(flags & WAVE_FORMAT_QUERY) && (!out || !tt_mem_writable(out, sizeof(*out)))) return MMSYSERR_INVALPARAM;
+    if (!(flags & WAVE_FORMAT_QUERY)) {
+        if (!out) return MMSYSERR_INVALPARAM;
+        tt_guest_touch(out, sizeof(*out));
+    }
+    if (!fmt) return MMSYSERR_INVALPARAM;
+    tt_guest_need(fmt, 16);
     std::vector<BYTE> fmt_buf;
     if (!snapshot_fmt(fmt, fmt_buf)) return MMSYSERR_INVALPARAM;
     const WAVEFORMATEX_ *sfmt = (const WAVEFORMATEX_ *)fmt_buf.data();
@@ -830,8 +837,10 @@ static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
 }
 static WINAPI MMRESULT tt_waveOutPrepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
+    if (!hdr || size < sizeof(WAVEHDR_)) return MMSYSERR_INVALPARAM;
+    tt_guest_touch(hdr, sizeof(WAVEHDR_));
     WaveOutUse u(h);
-    if (MMRESULT r = check_hdr(u.get(), hdr, size)) return r;
+    if (!u.get()) return MMSYSERR_INVALHANDLE;
     return prepare(hdr);
 }
 static WINAPI MMRESULT tt_waveOutUnprepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)

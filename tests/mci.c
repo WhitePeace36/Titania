@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <setjmp.h>
 #include <math.h>
 #include <windows.h>
 #include <mmsystem.h>
@@ -15,6 +16,15 @@
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 #define S(cmd, buf) mciSendStringA(cmd, buf, sizeof buf, NULL)
+
+static jmp_buf mci_av_jb;
+static volatile LONG mci_av_armed;
+static LONG CALLBACK mci_av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !mci_av_armed) return EXCEPTION_CONTINUE_SEARCH;
+    mci_av_armed = 0;
+    longjmp(mci_av_jb, 1);
+}
 
 static HWND win;
 /* the next MM_MCINOTIFY for our window within ms (0: none arrived) */
@@ -132,7 +142,15 @@ static void test_parser(void)
         st.dwItem = MCI_STATUS_TIME_FORMAT; st.dwReturn = 0xFEEDABAD;
         CHECK(mciSendCommandA(1, MCI_STATUS, MCI_STATUS_ITEM, (DWORD_PTR)&st) == 0 && st.dwReturn == MCI_FORMAT_MILLISECONDS);
         CHECK(mciSendCommandA(1, MCI_STATUS, 0, (DWORD_PTR)&st) == MCIERR_MISSING_PARAMETER);
-        CHECK(mciSendCommandA(1, MCI_STATUS, MCI_STATUS_ITEM, 0) == MCIERR_NULL_PARAMETER_BLOCK);
+        /* Recorded on Win11 26100 (own-tests mci.c:135 & run7 sweep123): null MCI_STATUS block raises C0000005 */
+        {
+            PVOID vh = AddVectoredExceptionHandler(1, mci_av_veh);
+            int av = 0;
+            if (!setjmp(mci_av_jb)) { mci_av_armed = 1; mciSendCommandA(1, MCI_STATUS, MCI_STATUS_ITEM, 0); } else av = 1;
+            mci_av_armed = 0;
+            if (vh) RemoveVectoredExceptionHandler(vh);
+            CHECK(av == 1);
+        }
         CHECK(mciSendCommandA(99, MCI_STATUS, MCI_STATUS_ITEM, (DWORD_PTR)&st) == MCIERR_INVALID_DEVICE_ID);
         MCI_GETDEVCAPS_PARMS caps = { 0 };
         caps.dwItem = MCI_GETDEVCAPS_DEVICE_TYPE;
