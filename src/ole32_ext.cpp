@@ -6560,6 +6560,11 @@ static WINAPI void tt_CoHandlePriorityEventsFromMessagePump()
     auto peek = api<BOOL (WINAPI *)(MSG_p *, HWND, UINT, UINT, UINT)>("user32", "PeekMessageW");
     if (peek) peek(&msg, nullptr, 0, 0, 0 /* PM_NOREMOVE */);
 }
+/* where ole32's forwarders of these three lead on Windows */
+TT_EXPORTS("combase", ole32_ext_combase,
+    { "#110", (void *)tt_CoSetMessageDispatcher },
+    { "#111", (void *)tt_CoHandlePriorityEventsFromMessagePump },
+    { "#112", (void *)tt_CoRegisterChannelHook })
 static WINAPI HRESULT tt_IsRoInitializeASTAAllowedInDesktop(BOOL *pfAllowed)
 {
     if (!pfAllowed || !tt_mem_writable(pfAllowed, sizeof *pfAllowed)) return E_INVALIDARG;
