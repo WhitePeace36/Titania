@@ -3,6 +3,7 @@
 
 #include "wasapi_com.h"
 #include "mmcss.h"
+#include "util/audio_keep.h"
 #include <math.h>
 #include <mutex>
 #include <string>
@@ -314,6 +315,7 @@ const K32 &k32();
 std::vector<BYTE> copy_format(const WAVEFORMATEX *w);
 bool endpoint_guid(IMMDevice_ *dev, GUID *g, WCHAR **name);
 IMMDeviceEnumerator_ *enumerator();
+int default_role(int flow, const GUID *want);
 HRESULT find_endpoint(int flow, const GUID *want, IMMDevice_ **out, GUID *resolved);
 HRESULT parse_format(const WAVEFORMATEX *w, Fmt *f);
 HANDLE new_event();
@@ -417,6 +419,8 @@ struct Device {
     GUID guid = {};
     IAudioClient_ *client = nullptr;
     IAudioRenderClient_ *render = nullptr;
+    tt::AudioKeep keep;              /* when the device goes away */
+    UINT32 held = 0;                 /* the last padding(): what the device had when it went away */
     HANDLE event = nullptr, quit = nullptr, thread = nullptr;
     UINT32 bufsize = 0, rate = 48000, ch = 2;
     DWORD mask = 3;
@@ -443,7 +447,15 @@ struct Device {
     Device() { for (float &m : master) m = 1.0f; lis.cur = lis.pend = default_listener; }
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release();
-    HRESULT open(IMMDevice_ *dev);
+    HRESULT open(IMMDevice_ *dev, int role);   /* role: default_role(), of the GUID it was found by */
+    UINT32 padding()                  /* frames the device has not played yet (lock held) */
+    {
+        UINT32 pad;
+        if (!client || dead) return 0;
+        if (client->GetCurrentPadding(&pad) == S_OK) held = pad;
+        return held;
+    }
+    void renew(bool lost, UINT32 left);   /* the mixer thread, unlocked; left: held */
     void shutdown();
     void mix_pass(float *out, UINT32 frames);   /* lock held; dropped while it mixes */
     void run_app_fx(UINT32 frames);   /* lock held; dropped while the DMOs run */

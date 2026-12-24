@@ -10407,3 +10407,12 @@ src/crt_locale.cpp             ^test_crt_answers_1440\b
 src/crt_x87.h                  ^test_crt_answers_1440\b
 src/util/decimal_digits.h      ^test_crt_answers_1440\b
 tests/test_crt_answers_1440.c  ^test_crt_answers_1440\b
+# test_sound_lost_1440: DirectSound, waveOut, waveIn and the Media Foundation audio renderer while their device is gone
+src/util/audio_keep.h          ^(test_sound_lost_1440|dsound|winmm)\b
+src/dsound.cpp                 ^test_sound_lost_1440 dsound\b
+src/dsound_internal.h          ^test_sound_lost_1440 (dsound|record)\b
+src/dsound_capture.cpp         ^test_sound_lost_1440 record\b
+src/winmm_wave.cpp             ^test_sound_lost_1440 (waveout|record)\b
+src/mfsinks.cpp                ^test_sound_lost_1440 mf\b
+src/audio.cpp                  ^test_sound_lost_1440\b
+tests/test_sound_lost_1440.c   ^test_sound_lost_1440\b

@@ -114,6 +114,12 @@ IMMDeviceEnumerator_ *enumerator()
     return en;
 }
 
+/* the role whose default device a GUID stands for (NULL, GUID_NULL, a DSDEVID_* alias); -1: it names a device */
+int default_role(int flow, const GUID *want)
+{
+    if (!want || *want == GUID_NULL_ || *want == (flow ? DSDEVID_DefaultCapture : DSDEVID_DefaultPlayback)) return 1 /* eMultimedia */;
+    return *want == (flow ? DSDEVID_DefaultVoiceCapture : DSDEVID_DefaultVoicePlayback) ? 2 /* eCommunications */ : -1;
+}
 /* a DirectSound device GUID (a DSDEVID_* alias, NULL or GUID_NULL for the default) -> the active endpoint */
 HRESULT find_endpoint(int flow, const GUID *want, IMMDevice_ **out, GUID *resolved)
 {
@@ -121,11 +127,9 @@ HRESULT find_endpoint(int flow, const GUID *want, IMMDevice_ **out, GUID *resolv
     IMMDeviceEnumerator_ *en = enumerator();
     if (!en) return DSERR_NODRIVER;
     HRESULT hr = DSERR_NODRIVER;
-    int role = -1;
-    if (!want || *want == GUID_NULL_ || *want == (flow ? DSDEVID_DefaultCapture : DSDEVID_DefaultPlayback)) role = 1 /* eMultimedia */;
-    else if (*want == (flow ? DSDEVID_DefaultVoiceCapture : DSDEVID_DefaultVoicePlayback)) role = 2 /* eCommunications */;
-    else if (*want == DSDEVID_DefaultPlayback || *want == DSDEVID_DefaultVoicePlayback || *want == DSDEVID_DefaultCapture ||
-             *want == DSDEVID_DefaultVoiceCapture) { en->Release(); return DSERR_NODRIVER; }   /* the other direction's default */
+    const int role = default_role(flow, want);
+    if (role < 0 && (*want == DSDEVID_DefaultPlayback || *want == DSDEVID_DefaultVoicePlayback || *want == DSDEVID_DefaultCapture ||
+             *want == DSDEVID_DefaultVoiceCapture)) { en->Release(); return DSERR_NODRIVER; }   /* the other direction's default */
     if (role >= 0) {
         IMMDevice_ *d = nullptr;
         if (en->GetDefaultAudioEndpoint(flow, role, &d) == S_OK) {
@@ -338,7 +342,7 @@ void matrix_2d(const Device *d, const Fmt &f, LONG vol, LONG pan, float m[MAX_CH
     }
 }
 
-HRESULT Device::open(IMMDevice_ *dev)
+HRESULT Device::open(IMMDevice_ *dev, int role)
 {
     if (dev->Activate(IID_IAudioClient_, 1 /* CLSCTX_INPROC_SERVER */, nullptr, (void **)&client) != S_OK) return DSERR_NODRIVER;
     WAVEFORMATEX *mf = nullptr;
@@ -355,7 +359,12 @@ HRESULT Device::open(IMMDevice_ *dev)
     f.wValidBitsPerSample = 32; f.dwChannelMask = mask; f.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_;
     event = new_event();
     quit = new_event();
-    HRESULT hr = client->Initialize(0 /* shared */, 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */, 200000 /* 20 ms */, 0, &f.Format, nullptr);
+    keep.spec.flags = 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */;
+    keep.spec.dur = 200000;   /* 20 ms */
+    keep.spec.fmt = f;
+    keep.spec.event = event;
+    if (role < 0) { dev->AddRef(); keep.spec.dev = dev; } else keep.spec.role = role;
+    HRESULT hr = client->Initialize(0 /* shared */, keep.spec.flags, keep.spec.dur, 0, &f.Format, nullptr);
     if (hr == S_OK) hr = client->SetEventHandle(event);
     if (hr == S_OK) hr = client->GetBufferSize(&bufsize);
     if (hr == S_OK) hr = client->GetService(IID_IAudioRenderClient_, (void **)&render);
@@ -388,21 +397,26 @@ HRESULT Device::open(IMMDevice_ *dev)
         tt_mmcss_scope mmcss("Audio");
         HANDLE hs[2] = { d->quit, d->event };
         for (;;) {
-            if (k32().WaitForMultipleObjects(2, hs, FALSE, 100) == 0) break;
+            if (k32().WaitForMultipleObjects(2, hs, FALSE, d->keep.active() ? 10 : 100) == 0) break;
             pthread_mutex_lock(&d->lock);
             UINT32 pad = 0;
-            if (!d->dead && d->client->GetCurrentPadding(&pad) == S_OK && pad < d->bufsize) {
+            HRESULT hr = d->dead ? E_FAIL : d->client->GetCurrentPadding(&pad);
+            if (hr == S_OK) d->held = pad;
+            if (hr == S_OK && pad < d->bufsize) {
                 UINT32 n = d->bufsize - pad;
                 d->run_app_fx(n);
                 BYTE *out = nullptr;
                 if (!d->dead && d->render->GetBuffer(n, &out) == S_OK) {
                     d->mix_pass((float *)out, n);
                     d->render->ReleaseBuffer(n, 0);
+                    d->held = pad + n;
                 }
             }
             if (d->npend) d->flush_events();
+            const UINT32 left = d->held;
             pthread_mutex_unlock(&d->lock);
             d->drop_jobs();
+            if (hr == tt::AUDIO_DEVICE_LOST || d->keep.active()) d->renew(hr == tt::AUDIO_DEVICE_LOST, left);
         }
         t_mixer_dev = nullptr;
         HANDLE self_th = nullptr;
@@ -421,6 +435,25 @@ HRESULT Device::open(IMMDevice_ *dev)
         return DSERR_NODRIVER;
     }
     return DS_OK_;
+}
+
+/* The device went away (bug: no sound and a cursor that stood still for the rest of the session), or it may be back. The mix
+ * format stays, as the buffers are set up for it. */
+void Device::renew(bool lost, UINT32 left)
+{
+    IAudioClient_ *c = nullptr;
+    void *r = nullptr;
+    if (!keep.renew(lost, true, left, bufsize, &c, &r)) return;
+    if (lost) tt_log("dsound: the audio device went away; opening it again (%u Hz)\n", rate);
+    UINT32 size = 0;
+    c->GetBufferSize(&size);
+    pthread_mutex_lock(&lock);
+    std::swap(c, client);
+    void *old = render;
+    render = (IAudioRenderClient_ *)r;
+    bufsize = std::min(size, (UINT32)(mix.size() / ch));
+    pthread_mutex_unlock(&lock);
+    keep.drop(c, old, 0);
 }
 
 void Device::shutdown()
@@ -543,8 +576,7 @@ void Device::recalc_3d_all()
 DWORD Buffer::play_cursor_locked()
 {
     if (!playing) return (DWORD)(pos >> 32);
-    UINT32 pad = 0;
-    if (dev->client && !dev->dead) dev->client->GetCurrentPadding(&pad);
+    UINT32 pad = dev->padding();
     UINT32 lag = pad < dev_mixed ? pad : dev_mixed;
     uint64_t back = (uint64_t)lag * step, n = (uint64_t)nframes() << 32;
     uint64_t p = pos;
@@ -892,8 +924,7 @@ HRESULT WINAPI Buffer::GetCurrentPosition(DWORD *play, DWORD *write)
         if (primary && dev->level != DSSCL_WRITEPRIMARY) {
             /* the primary buffer as the device plays it: a ring of the primary format's size */
             DWORD len = data ? data->len : 4096, blk = fmt.block ? fmt.block : 1;
-            UINT32 pad = 0;
-            if (dev->client && !dev->dead) dev->client->GetCurrentPadding(&pad);
+            UINT32 pad = dev->padding();
             uint64_t played = dev->mixed > pad ? dev->mixed - pad : 0;
             pc = (DWORD)((played * fmt.rate / dev->rate) * blk % len);
             wc = (DWORD)(((uint64_t)pc + (uint64_t)pad * fmt.rate / dev->rate * blk) % len) / blk * blk;
