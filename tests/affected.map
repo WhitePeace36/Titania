@@ -10938,3 +10938,12 @@ src/wayland_input.cpp          ^test_activation_1440 (seat|layer|program)\b
 src/wayland_popup.cpp          ^test_activation_1440 (seat|layer|program)\b
 src/wayland_surface.cpp        ^test_activation_1440 (seat|layer|program)\b
 tests/test_activation_1440.c   ^test_activation_1440\b
+src/user32_rawpads.cpp         ^(test_pads_raw_1440|rawinput|xinput)\b
+src/user32_rawpads.h           ^test_pads_raw_1440\b
+src/user32_rawinput.cpp        ^test_pads_raw_1440\b
+src/user32_events.cpp          ^test_pads_raw_1440\b
+src/hid.cpp                    ^test_pads_raw_1440\b
+src/hid.h                      ^test_pads_raw_1440\b
+src/devenum.cpp                ^test_pads_raw_1440\b
+tests/fake_dinput.py           ^test_pads_raw_1440\b
+tests/test_pads_raw_1440.c     ^test_pads_raw_1440\b

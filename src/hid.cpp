@@ -371,6 +371,8 @@ static bool hid_parse_collection(const uint8_t *desc, size_t len, int want, tt_h
     return true;
 }
 
+bool tt_hid_describe(const uint8_t *desc, size_t len, tt_hid_coll *out) { return hid_parse_collection(desc, len, 0, out); }
+
 /* ================================================================== HidP_* */
 
 namespace {
@@ -1569,6 +1571,19 @@ static void hid_drain_in_flight(tt_hidh *h)
     h->completing.wait(&h->c, &h->m);
     pthread_mutex_unlock(&h->m);
 }
+/* takes one input report, with the report ID first (0 without IDs), into buf (cap + 1 bytes), filled up with zeros to len. 0: none, or
+ * one of another collection, -1: unplugged */
+static int take_report(int fd, bool numbered, const uint8_t *ids, uint32_t len, uint8_t *buf, size_t cap)
+{
+    ssize_t r;
+    do r = read(fd, numbered ? buf : buf + 1, cap); while (r < 0 && errno == EINTR);
+    if (r < 0 && errno == EAGAIN) return 0;
+    if (r <= 0) return -1;
+    if (!numbered) { buf[0] = 0; r++; }
+    if (!has_id(ids, buf[0])) return 0;
+    if ((uint32_t)r < len) memset(buf + r, 0, len - (size_t)r);
+    return 1;
+}
 /* the reader thread (native: no TEB, no Windows calls besides overlapped completion) */
 static void *reader(void *arg)
 {
@@ -1579,15 +1594,10 @@ static void *reader(void *arg)
         struct pollfd pf[2] = { { h->fd, POLLIN, 0 }, { h->stop_fd, POLLIN, 0 } };
         if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; break; }
         if (pf[1].revents) break;
-        ssize_t r;
-        uint8_t *dst = h->numbered ? buf.data() : buf.data() + 1;
-        do r = read(h->fd, dst, cap); while (r < 0 && errno == EINTR);
-        if (r < 0 && errno == EAGAIN) continue;
-        if (r <= 0) break;   /* unplugged */
-        if (!h->numbered) { buf[0] = 0; r++; }
-        if (!has_id(h->ids[0], buf[0])) continue;   /* another collection's report */
         uint32_t L = h->len[0];
-        if ((uint32_t)r < L) memset(buf.data() + r, 0, L - r);
+        int r = take_report(h->fd, h->numbered, h->ids[0], L, buf.data(), cap);
+        if (r < 0) break;
+        if (!r) continue;
         pthread_mutex_lock(&h->m);
         if (!h->pending.empty()) {
             tt_hidh::pend p = h->pending.front();
@@ -1701,6 +1711,18 @@ static int open_node(const char *node, int mode)
         if (cr) { int e = errno; close(fd); errno = e; return -1; }
     }
     return fd;
+}
+
+int tt_hid_open_node(int dev)
+{
+    char node[512];
+    bool present = false;
+    if (!tt_hid_copy_node(dev, node, sizeof node, &present) || !present) { errno = ENOENT; return -1; }
+    return open_node(node, O_RDONLY);
+}
+int tt_hid_read_node(int fd, int dev, const tt_hid_coll &c, uint8_t *buf)
+{
+    return take_report(fd, tt_hid_get(dev)->numbered, c.ids[0], c.len[0], buf, TT_HID_REPORT_MAX - 1);
 }
 
 HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
