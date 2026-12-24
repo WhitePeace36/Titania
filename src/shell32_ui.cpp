@@ -4607,8 +4607,8 @@ static bool progman_write_lnk(const std::string &lnk_path, const std::string &ta
     append_str(target);
     if (!args.empty()) append_str(args);
 
-    tt::AU path(lnk_path.c_str(), tt_file_cp());   /* as CreateFileA reads it */
-    return !tt_save_file(path, buf.data(), buf.size());
+    tt::U16 path(tt::AU(lnk_path.c_str(), tt_file_cp()));   /* as CreateFileA reads it */
+    return path.c_str() && !tt_save_file(path.c_str(), buf.data(), buf.size(), 0 /* not shared */);
 }
 
 static bool progman_exec_one(const std::string &name, bool has_parens, const std::vector<std::string> &args)
