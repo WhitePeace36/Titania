@@ -11043,3 +11043,9 @@ src/loader_image.cpp    ^test_processes_1440\b
 src/util/exit_code.h    ^test_processes_1440\b
 src/ntdll.cpp           ^test_processes_1440\b
 src/proclist.h          ^test_processes_1440\b
+src/user32.cpp                 ^test_once_locks_1440 class\b
+src/user32_xlate.cpp           ^test_once_locks_1440 class\b
+src/dcomp.cpp                  ^test_once_locks_1440 (dcomp|again)\b
+src/cxa_guard.cpp              ^test_once_locks_1440\b
+tests/test_once_locks_1440.c   ^test_once_locks_1440\b
+tests/test_once_locks_dll.c    ^test_once_locks_1440 (dcomp|again)\b
