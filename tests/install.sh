@@ -106,9 +106,9 @@ ck "reinstall keeps the manifest size" '[ "$(wc -l <"$M")" -eq "$n1" ] && [ "$(s
 # --clean-cache removes the cache entries and leaves other files alone (bin/titania points at
 # /usr/lib outside DESTDIR, so the runtime is called directly)
 C=$XDG_CACHE_HOME/titania/images
-mkdir -p "$C" && head -c 8192 /dev/zero >"$C/0123456789abcdef.img" && : >"$C/.tmp-abc123"
+mkdir -p "$C" && head -c 8192 /dev/zero >"$C/0123456789abcdef.img" && : >"$C/0123456789abcdef.new" && : >"$C/.tmp-abc123"
 out=$("$D/usr/lib/titania/x86_64/titania" --clean-cache 2>&1); rc=$?
-ck "--clean-cache succeeds" '[ $rc -eq 0 ] && printf "%s" "$out" | grep -q "removed 2 image cache entries"'
+ck "--clean-cache succeeds" '[ $rc -eq 0 ] && printf "%s" "$out" | grep -q "removed 3 image cache entries"'
 ck "--clean-cache removes the directory" '[ ! -e "$C" ] && [ ! -e "$XDG_CACHE_HOME/titania" ]'
 out=$("$D/usr/lib/titania/x86_64/titania" --clean-cache 2>&1); rc=$?
 ck "--clean-cache without a cache" '[ $rc -eq 0 ] && printf "%s" "$out" | grep -q "no image cache"'

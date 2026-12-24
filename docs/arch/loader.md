@@ -57,8 +57,9 @@ resolves imports, applies section protections, and handles:
   the file directly. Images of 1 MiB and more are laid out once, as in memory, in
   `$XDG_CACHE_HOME/titania/images` and mapped `MAP_PRIVATE` from there: pages arrive lazily from
   the page cache, relocations and writes copy only the pages they touch, and processes share
-  the clean pages (Windows also pages images in lazily). Entries are keyed by path, inode, size
-  and mtime and trimmed to 4 GiB; `TITANIA_IMAGE_CACHE=0` copies sections as before.
+  the clean pages (Windows also pages images in lazily). Entries are keyed by path, inode, size,
+  mtime and ctime and trimmed to 4 GiB; a file whose ctime proves nothing (FAT, FUSE, network folders,
+  changed less than 100 ms ago) gets none, and an entry outlives the boot only once the disk has it; `TITANIA_IMAGE_CACHE=0` copies sections as before.
 - **Image headers from the file.** Whatever the sections come from, an image's header pages are a
   private mapping of the image file itself (written once at load, so later changes of the file do
   not show through), as Windows backs an image by its file and Wine maps the headers from it:

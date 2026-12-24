@@ -26,16 +26,15 @@
 #include "titania.h"
 #include "builtin_image.h"
 #include "util/boot_id.h"
+#include "util/ctime_proof.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/pe_view.h"
 #include <errno.h>
 #include <stdio.h>
 #include <fcntl.h>
-#include <linux/magic.h>
 #include <sys/file.h>
 #include <sys/stat.h>
-#include <sys/vfs.h>
 #include <unistd.h>
 #include <string.h>
 #include <string>
@@ -1160,19 +1159,7 @@ int tt_builtin_image_proof(const char *lname, int fd, const struct stat &st, boo
                                   tt_pread_all(pf, have, LINE, at * LINE) && !memcmp(have, want, LINE));
     if (pf >= 0) close(pf);
     if (ok || store) return ok;
-    /* storable only where every change gives a new ctime (FAT has none, a network's or FUSE's may be late), and not for a file
-     * changed in this tick of the kernel's clock (10 ms at most; a second where ctime has only full ones, as an ext4 with small
-     * inodes): a change during the comparison could have the same ctime */
-    struct statfs fs;
-    struct timespec now;
-    if (fstatfs(fd, &fs) || clock_gettime(CLOCK_REALTIME, &now)) return -1;
-    switch ((uint32_t)fs.f_type) {
-    case BTRFS_SUPER_MAGIC: case EXT4_SUPER_MAGIC: case XFS_SUPER_MAGIC: case F2FS_SUPER_MAGIC: case TMPFS_MAGIC:
-    case OVERLAYFS_SUPER_MAGIC: case 0xCA451A4E /* bcachefs */: case 0x2FC12FC1 /* ZFS */: break;
-    default: return -1;
-    }
-    int64_t age = (int64_t)(now.tv_sec - st.st_ctim.tv_sec) * 1000000000 + (now.tv_nsec - st.st_ctim.tv_nsec);
-    return age >= (st.st_ctim.tv_nsec ? 100000000 : 2000000000) ? 0 : -1;
+    return tt_ctime_proof(fd, st) ? 0 : -1;
 }
 #endif
 

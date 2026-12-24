@@ -1,6 +1,9 @@
 /* loader_image.cpp: PE headers, mapping images, the image cache, relocations, section protections (split from loader.cpp) */
 #include "loader_internal.h"
+#include "util/boot_id.h"
+#include "util/ctime_proof.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/fnv1a.h"
 #include "util/pe_view.h"
 #include "util/pe_image.h"
@@ -196,7 +199,10 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
  * memory, in a file under $XDG_CACHE_HOME/titania/images and mapped from there (MAP_PRIVATE):
  * pages arrive from the page cache when touched, relocations and writes copy only the pages they
  * change, and processes running the same image share its clean pages. The file name hashes the
- * source's path, device, inode, size and modification time, so a changed file gets a new entry; the
+ * source's path, device, inode, size, modification and change time, so a changed file gets a new entry
+ * (a program can set the modification time back); a file whose change time proves nothing gets none
+ * (util/ctime_proof.h). An entry is <hash>.new, only for this boot, until the disk has all of it: after a
+ * power loss it could have its size and hold zeros. image_cache_keep makes it <hash>.img. The
  * directory is trimmed to TITANIA_IMAGE_CACHE_MB (default 4096) by access time when an entry is
  * added. TITANIA_IMAGE_CACHE=0 turns it off. */
 struct img_sec { size_t va, off, len; };
@@ -257,7 +263,7 @@ int tt_image_cache_clean(void)
     uint64_t bytes = 0; unsigned n = 0, failed = 0;
     while (struct dirent *de = readdir(dp)) {
         size_t l = strlen(de->d_name);
-        bool entry = l > 4 && !strcmp(de->d_name + l - 4, ".img"), tmp = !strncmp(de->d_name, ".tmp-", 5);
+        bool entry = l > 4 && (!strcmp(de->d_name + l - 4, ".img") || !strcmp(de->d_name + l - 4, ".new")), tmp = !strncmp(de->d_name, ".tmp-", 5);
         if (!entry && !tmp) continue;   /* only what the cache writes */
         struct stat st;
         if (fstatat(dirfd(dp), de->d_name, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode)) continue;
@@ -273,8 +279,34 @@ int tt_image_cache_clean(void)
     return 0;
 }
 
+static int image_cache_open(const char *name, size_t size)
+{
+    int fd = open(name, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (fd >= 0 && (fstat(fd, &st) || (size_t)st.st_size != size)) { close(fd); fd = -1; unlink(name); }
+    return fd;
+}
+
+struct img_job { const char *dir; uint64_t fresh, kept; };
+/* a thread of its own: the sync may take seconds, and the program's start does not wait for it */
+static void *image_cache_keep(void *arg)
+{
+    const img_job j = *(img_job *)arg;
+    free(arg);
+    char fresh[4200], kept[4200];
+    snprintf(fresh, sizeof fresh, "%s/%016llx.new", j.dir, (unsigned long long)j.fresh);
+    snprintf(kept, sizeof kept, "%s/%016llx.img", j.dir, (unsigned long long)j.kept);
+    sleep(1);   /* not beside the program's own start; a program that ends sooner leaves it to the next one */
+    int fd = open(fresh, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;   /* another process was first */
+    if (tt_fd_sync(fd, true)) unlink(fresh);
+    else rename(fresh, kept);
+    close(fd);
+    return NULL;
+}
+
 /* map the image at base from its cache entry (creating it); false: copy as before */
-static bool image_cache_map(const char *path, const struct stat *st, const uint8_t *file, uint8_t *base, size_t size,
+static bool image_cache_map(const char *path, int src, const struct stat *st, const uint8_t *file, uint8_t *base, size_t size,
                             size_t hdr, const img_sec *secs, int nsec)
 {
     const char *e = getenv("TITANIA_IMAGE_CACHE");
@@ -288,15 +320,22 @@ static bool image_cache_map(const char *path, const struct stat *st, const uint8
     if (!realpath(path, real)) snprintf(real, sizeof real, "%s", path);
     uint64_t h = TT_FNV1A_64_OFFSET;
     auto mix = [&h](const void *p, size_t n) { h = tt_fnv1a_64_update(h, p, n); };
-    static const char layout[] = "titania-image-v2";
+    static const char layout[] = "titania-image-v3";
     mix(layout, sizeof layout); mix(real, strlen(real));
     mix(&st->st_dev, sizeof st->st_dev); mix(&st->st_ino, sizeof st->st_ino); mix(&st->st_size, sizeof st->st_size);
-    mix(&st->st_mtim, sizeof st->st_mtim); mix(&size, sizeof size);
+    mix(&st->st_mtim, sizeof st->st_mtim); mix(&st->st_ctim, sizeof st->st_ctim); mix(&size, sizeof size);
     char name[4200];
     snprintf(name, sizeof name, "%s/%016llx.img", dir, (unsigned long long)h);
-    int fd = open(name, O_RDONLY | O_CLOEXEC);
-    struct stat cs;
-    if (fd >= 0 && (fstat(fd, &cs) || (size_t)cs.st_size != size)) { close(fd); fd = -1; unlink(name); }
+    int fd = image_cache_open(name, size);
+    const bool kept = fd >= 0;
+    const uint64_t kept_hash = h;
+    if (!kept) {
+        char boot[37];
+        if (!tt_ctime_proof(src, *st) || !tt_boot_id(boot)) return false;
+        mix(boot, sizeof boot);
+        snprintf(name, sizeof name, "%s/%016llx.new", dir, (unsigned long long)h);
+        fd = image_cache_open(name, size);
+    }
     if (fd < 0) {
         /* lay the image out: headers at 0, every section at its address, holes read as zeros */
         int t = open(dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
@@ -333,6 +372,14 @@ static bool image_cache_map(const char *path, const struct stat *st, const uint8
         image_cache_trim(dir, (cm ? strtoull(cm, NULL, 0) : 4096ull) << 20);
         TT_TRACE("image cache: %s laid out as %s\n", path, name);
     }
+    if (!kept)
+        if (img_job *job = (img_job *)malloc(sizeof *job)) {
+            *job = { dir, h, kept_hash };
+            pthread_t t; pthread_attr_t a; pthread_attr_init(&a);
+            pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
+            if (pthread_create(&t, &a, image_cache_keep, job)) free(job);
+            pthread_attr_destroy(&a);
+        }
     void *m = mmap(base, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
     close(fd);
     return m == base;
@@ -617,7 +664,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
         if (len) secs.push_back({ sec[i].VirtualAddress, off, len });
     }
     size_t hdr_len = std::min<size_t>(oh->SizeOfHeaders, (size_t)st.st_size);   /* the rest of SizeOfHeaders: zeros */
-    if (!image_cache_map(path, &st, file, base, size, hdr_len, secs.data(), (int)secs.size())) {
+    if (!image_cache_map(path, fd, &st, file, base, size, hdr_len, secs.data(), (int)secs.size())) {
         memcpy(base, file, hdr_len);
         for (const img_sec &x : secs) memcpy(base + x.va, file + x.off, x.len);
     }

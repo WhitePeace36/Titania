@@ -1980,6 +1980,11 @@ src/wininet.cpp           ^(WinINet|WinHTTP|wave_934|wave_947|wave_962)\b
 src/seh.cpp               ^(seh_parity_577|wave_962)\b
 src/cxx_eh64.cpp          ^(cxx|wave_962)\b
 
+src/util/ctime_proof.h    ^(imgcache|test_image_bytes_1440 cached)\b
+src/proton.cpp            ^wave_912_restage\b
+tests/syncfail.c          ^(imgcache|wave_912_restage|files syncfail)\b
+tests/imgcache.c          ^imgcache\b
+
 # Wave 961: Audit #4 P0/P1 Loader / Sync / RTL hardening
 tests/wave_961.c          ^wave_961\b
 src/loader.cpp            ^(unload|loader_reentrant|TITANIA_DLLOVERRIDES|LoadLibrary\w*|rtl|wave_961)\b
