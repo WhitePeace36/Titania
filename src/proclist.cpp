@@ -117,6 +117,7 @@ static void publish_page(const std::string &f)
     tt_proc_page *p = (tt_proc_page *)m;
     for (uint32_t t : first_page.tids) if (t) page_add(p, t);
     tt_handles_publish(&p->table, p->open);
+    p->exit.code = 1;
     __atomic_store_n(&p->magic, PAGE_MAGIC, __ATOMIC_RELEASE);
     __atomic_store_n(&own_page, p, __ATOMIC_SEQ_CST);
     /* (a thread that came meanwhile; one that went meanwhile stays in the list: there is one thread this early) */
@@ -129,6 +130,12 @@ bool tt_own_exit_claim(uint32_t code)
     const bool first = tt_exit_claim(own, code);
     if (!first) tt_exit_read(own, &code);   /* (a TerminateProcess of another process: our creator hears its code) */
     return (!tt_spawn_info || tt_spawn_claim_exit(tt_spawn_info, code)) && first;
+}
+
+void tt_own_exit_by_job(void)
+{
+    tt_exit_code *own = &__atomic_load_n(&own_page, __ATOMIC_ACQUIRE)->exit, runs = { 1, 0 }, by_job = { 0, 0 };
+    __atomic_compare_exchange(own, &runs, &by_job, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);   /* (as one: not over a code that is being written) */
 }
 
 /* before the process's id is told (process.cpp): who opens it finds the page */

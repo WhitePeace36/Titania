@@ -2030,7 +2030,7 @@ HRESULT service_class_object(const GUID &clsid, const WCHAR *svc_name, const GUI
 }
 }
 
-extern __thread bool tt_spawn_deelevate;
+extern __thread bool tt_spawn_deelevate, tt_spawn_no_job;
 HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
 {
     if (!com_ok()) return CO_E_SERVER_EXEC_FAILURE_;   /* no private directory to meet servers in */
@@ -2082,9 +2082,10 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
         si.cb = sizeof si;
         struct { HANDLE process, thread; DWORD pid, tid; } pi = {};
         tt_spawn_deelevate = explorer;   /* Explorer runs with the user's filtered token, whoever starts it */
+        tt_spawn_no_job = true;      /* RPCSS starts it on Windows */
         BOOL ok = create_proc(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr,
                               (const WCHAR *)u"C:\\windows\\system32" /* as RPCSS, not the client's directory */, &si, &pi);
-        tt_spawn_deelevate = false;
+        tt_spawn_deelevate = tt_spawn_no_job = false;
         if (!ok) {
             TT_TRACE("COM: cannot start the server of {%08x-...}\n", clsid.d1);
             continue;

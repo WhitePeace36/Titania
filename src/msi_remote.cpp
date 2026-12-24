@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <poll.h>
 #include <unordered_set>
+extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 namespace msi {
 
@@ -717,8 +718,10 @@ bool ca_server_call(Package *p, DWORD hinst, const ustr &dll, const ustr &entry,
     if (listed) si.attrs = alist.data();
     struct { void *p, *t; DWORD pid, tid; } pi = {};
     typedef BOOL (WINAPI *cpw_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
+    tt_spawn_no_job = true;   /* the Windows Installer service starts it */
     BOOL ok = k32<cpw_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, TRUE, listed ? 0x80000 /* EXTENDED_STARTUPINFO_PRESENT */ : 0,
                                           nullptr, nullptr, &si, &pi);
+    tt_spawn_no_job = false;
     if (listed) k32<void (WINAPI *)(void *)>("DeleteProcThreadAttributeList")(alist.data());
     k32<ch_t>("CloseHandle")(h2s_r);
     k32<ch_t>("CloseHandle")(s2h_w);

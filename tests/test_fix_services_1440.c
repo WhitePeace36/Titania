@@ -960,6 +960,18 @@ static void part_look(const WCHAR *step)
     fence();
     CHECK(log_lines(L"TfsLook", NULL, 0, NULL) == 1, "%d starts after a clean stop, not 1", log_lines(L"TfsLook", NULL, 0, NULL));
 }
+/* what a failed check of part_early says of its service: state, exit code, whether its process p lives, its log */
+static const char *early_is(SC_HANDLE h, HANDLE p)
+{
+    static char t[4096]; char l[2048]; WCHAR f[MAX_PATH]; SERVICE_STATUS_PROCESS q = query(h);
+    swprintf(f, MAX_PATH, L"%ls\\TfsEarly.log", dir);
+    FILE *in = _wfopen(f, L"r");
+    l[in ? fread(l, 1, sizeof l - 1, in) : 0] = 0;
+    if (in) fclose(in);
+    snprintf(t, sizeof t, "state %lu, exit code %lu, process %lu %s, its log:\n%s", q.dwCurrentState, q.dwWin32ExitCode, q.dwProcessId,
+             !p ? "not opened" : WaitForSingleObject(p, 0) ? "lives" : "has ended", l);
+    return t;
+}
 /* the script stops services.exe and explorer.exe as soon as they exist, before their first steps, and lets them go on
  * when "go" is logged */
 static void part_early(void)
@@ -968,7 +980,11 @@ static void part_early(void)
     SC_HANDLE h = make(L"TfsEarly", L"crash2");
     SC_ACTION a = { SC_ACTION_RESTART, 0 };
     set_actions(h, INFINITE, NULL, 1, &a);
-    CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_STOPPED), "crashed");
+    HANDLE p = NULL;
+    const BOOL ran = StartServiceW(h, 0, NULL);
+    CHECK(ran, "%s", early_is(h, p));
+    if (ran) p = OpenProcess(SYNCHRONIZE, FALSE, query(h).dwProcessId);   /* (NULL: it has crashed already) */
+    CHECK(reach(h, SERVICE_STOPPED), "%s", early_is(h, p));
     log_line(L"go", "go");
     CHECK(starts(L"TfsEarly", 2), "a crash before services.exe looked first is a failure too");
     /* explorer.exe lists itself after this program did: it is nobody's child then too (bug: this program's) */

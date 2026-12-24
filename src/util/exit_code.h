@@ -4,7 +4,9 @@
  * terminates it. Whoever opens the process maps the page then and keeps it: its file goes with the process. */
 #include "titania.h"
 #include <memory>
-struct tt_exit_code { uint32_t code, state; };   /* as tt_spawn_shared's exit_code and exited: 0 runs, 2 being written, 1 written */
+/* as tt_spawn_shared's exit_code and exited: 0 runs, 2 being written, 1 written. In the page code is, before that, what a process
+ * has that ended without a word: 1 (killed from outside), 0 once a job may end it that way (tt_own_exit_by_job) */
+struct alignas(8) tt_exit_code { uint32_t code, state; };
 static_assert(offsetof(tt_spawn_shared, exited) == offsetof(tt_spawn_shared, exit_code) + 4 && sizeof(tt_exit_code) == 8, "one layout");
 typedef std::shared_ptr<tt_exit_code> tt_exit_ref;
 
@@ -24,5 +26,7 @@ static inline bool tt_exit_read(const tt_exit_code *e, uint32_t *code)
 }
 /* this process ends with code: for its creator and for everybody who opened it. False: another end came first, its code stays */
 bool tt_own_exit_claim(uint32_t code);
+/* from now on the kernel may end this process with the last handle of a job (spawn.cpp job::life): Windows 11 26100 gives it 0 */
+void tt_own_exit_by_job(void);
 /* the exit code of the process pid that started at `start` (tt_proc_start's), also when it has ended and is not reaped yet */
 tt_exit_ref tt_proclist_exit_code(DWORD pid, uint64_t start);
