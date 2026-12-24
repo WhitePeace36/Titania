@@ -75,10 +75,12 @@ static void grp_bits(int arg)
         if (s == BG_JOB_STATE_TRANSFERRED) { HANDLE q = INVALID_HANDLE_VALUE; HRESULT r; BG_JOB_STATE z; if (i >= 6 && i <= 8) { q = CreateFileW(f, GENERIC_READ, i == 6 ? 0 : i == 7 ? 3 : 7, NULL, OPEN_ALWAYS, 0, NULL); SAY(" opened=%d", q != INVALID_HANDLE_VALUE); } r = IBackgroundCopyJob_Complete(j); IBackgroundCopyJob_GetState(j, &z); SAY(" Complete=%08lX state=%s", (unsigned long)r, bs(z)); if (q != INVALID_HANDLE_VALUE) { CloseHandle(q); r = IBackgroundCopyJob_Complete(j); IBackgroundCopyJob_GetState(j, &z); SAY(" closed, Complete again=%08lX state=%s", (unsigned long)r, bs(z)); } { WIN32_FILE_ATTRIBUTE_DATA d; SAY(" file=%s", GetFileAttributesExW(f, GetFileExInfoStandard, &d) ? d.nFileSizeLow == 10 ? "10 bytes" : "another size" : "none"); } }
         IBackgroundCopyJob_Cancel(j); hrow(); NEXT_PROCESS(); }
 }
+#ifndef Q317_PART
 static const Group groups[] = { { "inet", grp_inet, 0, 0, 20000 }, { "winhttp", grp_winhttp, 0, 0, 15000 }, { "verbs", grp_verbs, 0, 0, 20000 }, { "bits", grp_bits, 0, 0, 60000 } };
 int main(int argc, char **argv)
 {
     if (argc >= 4 && !strcmp(argv[1], "cwd")) { char d[MAX_PATH], w[MAX_PATH]; FILE *f = fopen(argv[2], "wb"); GetCurrentDirectoryA(MAX_PATH, d); GetSystemDirectoryA(w, MAX_PATH); if (f) { fprintf(f, "%s, %d arguments", !_stricmp(d, argv[3]) ? "the caller's" : !_stricmp(d, w) ? "the system folder" : strstr(d, "sers\\") ? "below the profiles" : d, argc); fclose(f); } return 0; }
     (void)grp_env; (void)guarded; (void)sv_run; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440proxy");
 }
+#endif
 static void sv_work(int m) { (void)m; }

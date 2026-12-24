@@ -23,3 +23,25 @@ static void run_lines(const char *what, const WCHAR *prog, const WCHAR *args, co
     }
     g_ret = code; g_exc = 0; ROWST("%slines=%d", late ? "ended_by_force " : "", lines);
 }
+/* ---- programs whose rows begin with "@number " and that write a row's name before its call: when a call ends the process or stands still, the next start goes on behind it ---- */
+static HANDLE outfile(WCHAR *o, int i) { SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE }; WCHAR n[20]; _snwprintf(n, 20, L"b%d.txt", i); path_in(o, n); return CreateFileW(o, GENERIC_READ | GENERIC_WRITE, 3, &sa, CREATE_ALWAYS, 0, NULL); }
+static HANDLE start(const WCHAR *f, const WCHAR *args, HANDLE out) { STARTUPINFOW si; PROCESS_INFORMATION pi; WCHAR c[2 * MAX_PATH]; memset(&si, 0, sizeof si); si.cb = sizeof si; si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = out; si.hStdError = NULL; _snwprintf(c, 2 * MAX_PATH, L"\"%ls\" %ls", f, args); if (!CreateProcessW(f, c, NULL, NULL, TRUE, 0, NULL, g_dir, &si, &pi)) return NULL; CloseHandle(pi.hThread); return pi.hProcess; }
+static char *slurp(HANDLE h) { DWORD n = GetFileSize(h, NULL), g = 0; char *b = malloc((size_t)n + 1); SetFilePointer(h, 0, NULL, FILE_BEGIN); if (n) ReadFile(h, b, n, &g, NULL); b[g] = 0; CloseHandle(h); return b; }
+static __inline void restart_rows(const WCHAR *f, int quiet, int limit, void (*seen)(int, const char *, const char *))
+{
+    WCHAR o[MAX_PATH], a[40]; int from = 1, starts = 0, end = 0;
+    while (!end && starts++ < limit) {
+        HANDLE h = outfile(o, 100), p; DWORD c = 0, sz = 0, z, t; char *b, *s, *e, *x; int late = 0, last = from; _snwprintf(a, 40, L"all %d", from); p = start(f, a, h); if (!p) break;
+        for (t = GetTickCount(); WaitForSingleObject(p, 50); ) { z = GetFileSize(h, NULL); if (z != sz) { sz = z; t = GetTickCount(); } else if (GetTickCount() - t > 2500) { late = 1; TerminateProcess(p, 0xDEAD); WaitForSingleObject(p, 3000); break; } }
+        GetExitCodeProcess(p, &c); CloseHandle(p); b = slurp(h);
+        for (s = b; *s; s = e + 1) {
+            char none = 0; e = strchr(s, '\n'); if (!e) e = s + strlen(s) - 1; else { *e = 0; if (e > s && e[-1] == '\r') e[-1] = 0; } for (x = s; *x; x++) if (*x == '\t' || *x == '\r') *x = ' '; (void)none;
+            if (!strcmp(s, "@end")) { end = 1; break; }
+            if (*s != '@') { if (from == 1 && *s && !quiet && CASE("other_%d", g_cur + 1)) { g_ret = 0; g_exc = 0; ROWST("%s", s); } continue; }
+            last = atoi(s + 1); s = strchr(s, ' ') + 1; x = strstr(s, " | "); if (x) { *x = 0; x += 3; } if (seen) seen(last, s, x);
+            if (!quiet && CASE("%s", s)) { g_exc = 0; g_ret = x ? 0 : c; if (x) ROWST("%s", x); else ROWST(late ? "STANDS STILL" : "THE PROCESS ENDS HERE"); }
+        }
+        from = last + 1; free(b); if (!end && !c && !late) break;
+    }
+    if (!quiet && CASE("starts")) { g_ret = 0; g_exc = 0; ROWST("%d%s", starts, end ? "" : " not at the end"); }
+}

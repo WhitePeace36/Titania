@@ -86,10 +86,12 @@ static void grp_trust(int arg)
         if (k != 2) { d.dwUnionChoice = WTD_CHOICE_FILE; d.pFile = &f; f.cbStruct = sizeof f; f.pcwszFilePath = p; } else { void *a = NULL, *cx; BYTE hs[64]; DWORD hl = sizeof hs; static CATALOG_INFO inf; static WCHAR tag[140]; DWORD j; BOOL b1 = aq(&a, NULL, L"SHA256", NULL, 0), b2 = ch(a, h, &hl, hs, 0); cx = en(a, hs, hl, 0, NULL); SAY(" context=%d hash=%d/%lu catalog=%s/%lu", b1, b2, hl, cx ? "found" : "none", cx ? 0 : GetLastError()); if (!cx) { put_row(); continue; } inf.cbStruct = sizeof inf; ci(cx, &inf, 0); for (j = 0; j < hl; j++) _snwprintf(tag + 2 * j, 3, L"%02X", hs[j]); SAY(" %s", wcsstr(inf.wszCatalogFile, L"CatRoot\\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}") ? "in CatRoot\\{F750E6C3...}" : "elsewhere"); d.dwUnionChoice = WTD_CHOICE_CATALOG; d.pCatalog = &c; c.cbStruct = sizeof c; c.pcwszCatalogFilePath = inf.wszCatalogFile; c.pcwszMemberFilePath = p; c.pcwszMemberTag = tag; c.hMemberFile = h; c.pbCalculatedFileHash = hs; c.cbCalculatedFileHash = hl; c.hCatAdmin = a; }
         SetLastError(0); r = vt((HWND)INVALID_HANDLE_VALUE, &act, &d); SAY(" WinVerifyTrust=%08lX/%lu", (unsigned long)r, GetLastError()); d.dwStateAction = WTD_STATEACTION_CLOSE; vt((HWND)INVALID_HANDLE_VALUE, &act, &d); if (h != INVALID_HANDLE_VALUE) CloseHandle(h); put_row(); if (k == 3) DeleteFileW(p); }
 }
+#ifndef Q311_PART
 static const Group groups[] = { { "procs", grp_procs, 0, 0, 25000 }, { "modules", grp_modules, 0, 0, 45000 }, { "version", grp_version, 0, 0, 8000 }, { "trust", grp_trust, 0, 0, 20000 } };
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "list")) { FILE *f = fopen(argv[2], "wb"); g_nt = GetModuleHandleW(L"ntdll.dll"); if (!f) return 3; list_all(f); fclose(f); return 0; }
     (void)grp_env; (void)guarded; (void)sv_run; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440sys");
 }
+#endif
 static void sv_work(int mode) { (void)mode; }

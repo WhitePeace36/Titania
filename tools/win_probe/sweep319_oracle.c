@@ -69,6 +69,8 @@ static void grp_shell(int arg)
     static const char *const cn[] = { "EjectPC", "SetTime" }; int i; (void)arg;
     for (i = 0; i < 2; i++) if (CASE("%s", cn[i])) { CLSID c; IDispatch *d = NULL; DISPID id = 0; WCHAR w[20], *p = w; DISPPARAMS dp = { NULL, NULL, 0, 0 }; VARIANT v; HRESULT h; HWND f = NULL; int k, n = 0; o_[0] = 0; CoInitializeEx(NULL, COINIT_APARTMENTTHREADED); CLSIDFromProgID(L"Shell.Application", &c); h = CoCreateInstance(&c, NULL, 1, &IID_IDispatch, (void **)&d); if (!d) { SAY("no Shell.Application %08lX", (unsigned long)h); put_row(); continue; } MultiByteToWideChar(CP_ACP, 0, cn[i], -1, w, 20); h = IDispatch_GetIDsOfNames(d, &IID_NULL, &p, 1, 0x409, &id); SAY("name=%08lX", (unsigned long)h); VariantInit(&v); h = IDispatch_Invoke(d, id, &IID_NULL, 0x409, DISPATCH_METHOD, &dp, &v, NULL, NULL); SAY(" call=%08lX result type %d", (unsigned long)h, v.vt); for (k = 0; k < 25; k++) { Sleep(100); f = NULL; n = 0; while ((f = FindWindowExW(NULL, f, L"#32770", NULL)) != NULL) if (IsWindowVisible(f)) n++; if (n) break; } SAY(" dialog windows=%d", n); put_row(); NEXT_PROCESS(); }
 }
+#ifndef Q319_PART
 static const Group groups[] = { { "bad", grp_bad, 0, 0, 25000 }, { "procs", grp_procs, 0, 0, 15000 }, { "gl", grp_gl, 0, 0, 12000 }, { "ink", grp_ink, 0, 0, 5000 }, { "redirect", grp_redirect, 0, 0, 20000 }, { "shell", grp_shell, 0, 0, 10000 } };
 int main(int argc, char **argv) { (void)grp_env; (void)guarded; (void)sv_run; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440gui3"); }
+#endif
 static void sv_work(int m) { (void)m; }
