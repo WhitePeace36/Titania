@@ -218,6 +218,13 @@ uint32_t tt_joy_winmm_id(unsigned id)
     refresh();
     return slots[id].unplugged ? 0 : slots[id].id;
 }
+int tt_joy_winmm_index(uint32_t joy_id)
+{
+    tt::ScopedLock l(lock);
+    refresh();
+    for (unsigned i = 0; i < MAX_JOY; i++) if (slots[i].id == joy_id) return (int)i;
+    return -1;
+}
 
 static WINAPI UINT tt_joyGetNumDevs(void) { return MAX_JOY; }
 static WINAPI UINT tt_joyGetDevCapsW(UINT_PTR id, JOYCAPSW *c, UINT size) { return caps_w(id, c, size); }
@@ -272,9 +279,14 @@ static WINAPI UINT tt_joySetCapture(HWND hwnd, UINT id, UINT period, BOOL change
     if (id >= 2 || !hwnd) return JOYERR_PARMS;   /* the messages exist for joysticks 1 and 2 */
     if (period < PERIOD_MIN) period = PERIOD_MIN;
     if (period > PERIOD_MAX) period = PERIOD_MAX;
-    if (!api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow")(hwnd)) return JOYERR_PARMS;
+    auto is_window = api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow");
+    if (!is_window(hwnd)) return JOYERR_PARMS;
+    HWND before;
+    { tt::ScopedLock l(lock); before = slots[id].capture; }
+    bool gone = before && !is_window(before);   /* "or destroy the window to release the joystick automatically" (learn.microsoft.com, joySetCapture) */
     {
         tt::ScopedLock l(lock);
+        if (gone && slots[id].capture == before) slots[id].capture = nullptr;
         if (slots[id].capture || slots[id].capturing) return JOYERR_NOCANDO;
         slots[id].capturing = true;
     }

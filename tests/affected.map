@@ -10533,3 +10533,12 @@ src/winmm_wave.cpp             ^test_sound_lost_1440 (waveout|record)\b
 src/mfsinks.cpp                ^test_sound_lost_1440 mf\b
 src/audio.cpp                  ^test_sound_lost_1440\b
 tests/test_sound_lost_1440.c   ^test_sound_lost_1440\b
+src/dinput.cpp                 ^test_dinput_replug_1440\b
+src/user32_events.cpp          ^test_dinput_replug_1440\b
+src/user32_window.cpp          ^test_dinput_replug_1440\b
+src/winmm_joy.cpp              ^test_dinput_replug_1440\b
+src/hid.cpp                    ^test_dinput_replug_1440\b
+src/xinput.cpp                 ^test_dinput_replug_1440\b
+src/joystick.h                 ^test_dinput_replug_1440\b
+tests/fake_dinput.py           ^test_dinput_replug_1440\b
+tests/test_dinput_replug_1440.c ^test_dinput_replug_1440\b

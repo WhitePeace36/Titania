@@ -76,6 +76,7 @@ HWND tt_user_menu_capture(HWND h, bool enter)
 /* lParam of the SC_RESTORE a compositor focus posts (tt_user_on_focus): DefWindowProc acts on it only while minimized */
 static const LPARAM TT_SC_RESTORE_FOCUS = 0x54540282;
 void tt_dinput_focus_lost(void);                                        /* dinput.cpp */
+void tt_dinput_ff_focus_lost(void);
 void tt_dinput_mouse_buttons_lost(void);
 void tt_dinput_sync_key(unsigned dik, bool down);
 static const uint8_t mouse_vks[5] = { 1, 2, 4, 5, 6 };
@@ -1072,6 +1073,7 @@ static void focus_event(tt_window *w, bool focused)
             HWND exp_g = gone;
             __atomic_compare_exchange_n(&focus_hwnd, &exp_g, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         }
+        tt_dinput_ff_focus_lost();   /* also when the program gave active_hwnd up itself before (SW_MINIMIZE, SW_HIDE) */
     }
 }
 /* for raw input, which does not wait for low-level hooks: neither does this (or input is lost after a switch to the game) */

@@ -17,6 +17,7 @@ extern DWORD g_proc_default_layout;            /* user32_ui_ext.cpp: SetProcessD
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
 void tt_timers_window_destroyed(tt_thread *th, HWND h);
+void tt_dinput_ff_focus_lost(void);   /* dinput.cpp */
 extern "C" void tt_shell_window_destroyed(HWND h);
 extern "C" { void tt_clip_window_destroyed(HWND h); }
 extern "C" void tt_user32_focus_window_destroyed(HWND h);
@@ -1704,6 +1705,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
                     tt_wnf_foreground(false);
                     update_pointer_mode();
                 }
+                tt_dinput_ff_focus_lost();   /* (also when another window of the program is active now) */
             }
             if (messages && focus_within(h)) {
                 tt_SetFocus(NULL);
@@ -1832,6 +1834,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
         lock_from_warp = false;
         pthread_mutex_unlock(&input_state_lock);
         tt_wnf_foreground(false);
+        tt_dinput_ff_focus_lost();
         update_pointer_mode();
     }
     if (wl_focus_hwnd == h) __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);   /* the compositor focuses another surface next */
