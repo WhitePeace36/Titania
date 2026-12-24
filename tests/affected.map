@@ -11733,3 +11733,10 @@ src/wnf.cpp                    ^test_focus_xproc_1440 wnd8_11\b
 src/user32_geom.cpp            ^test_focus_xproc_1440 wnd8_11\b
 src/user32_misc.cpp            ^test_focus_xproc_1440 wnd8_11\b
 tests/test_focus_xproc_1440.c  ^test_focus_xproc_1440\b
+# test_input_xproc_1440: SPE-2, MULTI-8, STS-1, STS-2
+src/user32_input.cpp          ^test_input_xproc_1440\b
+src/user32_rawinput.cpp       ^test_input_xproc_1440\b
+src/user32_xproc.cpp          ^test_input_xproc_1440\b
+src/user32_events.cpp         ^test_input_xproc_1440\b
+src/user32_hooks.cpp          ^test_input_xproc_1440\b
+tests/test_input_xproc_1440.c ^test_input_xproc_1440\b
