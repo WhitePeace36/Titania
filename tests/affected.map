@@ -11522,3 +11522,7 @@ src/util/memory_fault.h       ^test_faults_1440 com\b
 src/com_runtime.cpp           ^test_faults_1440 com\b
 src/marshal.cpp               ^test_faults_1440 com\b
 src/orpc.cpp                  ^test_faults_1440 com\b
+
+src/kernel32_vm.cpp           ^test_wwm_vm_1440\b
+src/file_map.cpp              ^test_wwm_vm_1440 (fw4|section|cow|cowcost)\b
+tests/test_wwm_vm_1440.c      ^test_wwm_vm_1440\b

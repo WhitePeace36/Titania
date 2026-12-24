@@ -3373,6 +3373,7 @@ static int host_vma_range_fast(uintptr_t a, uintptr_t *lo, uintptr_t *hi);
  * host itself unmapped is found by beginning again, at every 65th request for which there is no room. mem_lock held.
  * shortcut: without PROCMAP_QUERY (kernels before 6.11) the kernel places it; parse /proc/self/maps if that matters. */
 static constexpr uintptr_t VM_LOW_TOP = 0x80000000u;
+static inline uintptr_t vm_low_top(void) { return std::min<uintptr_t>(tt_max_app_address() + 1, VM_LOW_TOP); }
 static bool vm_low_known;
 static unsigned vm_low_skip;
 static uintptr_t vm_exe_lo, vm_exe_hi;   /* the program's image at its preferred base (tt_address_space_init): Windows maps it
@@ -3380,13 +3381,14 @@ static uintptr_t vm_exe_lo, vm_exe_hi;   /* the program's image at its preferred
 /* a place for span bytes, in free range *n; look: the kernel is asked, too. 0: none */
 static uintptr_t vm_low_place(size_t span, bool look, vm_free_node **n)
 {
+    const uintptr_t top = vm_low_top();
     for (int budget = 4096; budget > 0; budget--) {
-        const uintptr_t a = vm_place_lo(vm_free_root, span, 0x10000, VM_LOW_TOP - 1, 0x10000, n);
+        const uintptr_t a = vm_place_lo(vm_free_root, span, 0x10000, top - 1, 0x10000, n);
         if (!a) {
             if (vm_low_skip) { vm_low_skip--; return 0; }
             vm_low_skip = 64;
             while (vm_free_root) vm_free_erase(vm_free_root);
-            if (!(vm_low_known = vm_free_insert(0x10000, VM_LOW_TOP))) return 0;
+            if (!(vm_low_known = vm_free_insert(0x10000, top))) return 0;
             continue;
         }
         uintptr_t lo = vm_exe_lo, hi = vm_exe_hi;
@@ -3402,8 +3404,8 @@ static uintptr_t vm_low_place(size_t span, bool look, vm_free_node **n)
 }
 static void *map_low(size_t size, int prot)
 {
-    const uintptr_t span = up64k(size);
-    if (tt_max_app_address() < VM_LOW_TOP || span < size || span > VM_LOW_TOP - 0x10000) return NULL;   /* not large-address-aware: below 2 GiB already */
+    const uintptr_t span = up64k(size), top = vm_low_top();
+    if (span < size || span > top - 0x10000) return NULL;
     for (int tries = 0; tries < 8; tries++) {   /* (a host thread may map there meanwhile) */
         vm_free_node *n;
         const uintptr_t a = vm_low_place(span, tries || size != span, &n);   /* (the mapping itself tells whether all of its units are free) */
@@ -3420,9 +3422,10 @@ static void *map_low(size_t size, int prot)
 static inline void vm_low_freed(uintptr_t lo, uintptr_t hi)
 {
 #ifdef __i386__
-    if (!vm_low_known || lo >= VM_LOW_TOP) return;
+    const uintptr_t top = vm_low_top();
+    if (!vm_low_known || lo >= top) return;
     lo &= ~(uintptr_t)0xFFFF;
-    hi = hi < VM_LOW_TOP ? up64k(hi) : VM_LOW_TOP;
+    hi = hi < top ? up64k(hi) : top;
     /* (what was believed to be free although it was not: memory at an address of the program's choice) */
     for (vm_free_node *n; (n = vm_free_at(lo)) && n->lo < hi; vm_free_erase(n)) { lo = std::min(lo, n->lo); hi = std::max(hi, n->hi); }
     vm_give(lo, hi);
