@@ -779,7 +779,7 @@ $(BUILD)/tests/vk32_layout_icd.so: tests/vk32_layout_icd.c tests/vk32_layout.h |
 	printf '{"file_format_version":"1.0.0","ICD":{"library_path":"./vk32_layout_icd.so","api_version":"1.3.0"}}\n' > $(BUILD)/tests/vk32_layout_icd.json
 $(BUILD)/tests/regfault.so: tests/regfault_unix.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -Wall -Wextra -shared -fPIC -o $@ $< -ldl
-$(BUILD)/tests/files.exe $(BUILD)/tests/test_small_objects_1440.exe: | $(BUILD)/tests/syncfail.so
+$(BUILD)/tests/files.exe $(BUILD)/tests/test_small_objects_1440.exe $(BUILD)/tests/imgcache.exe $(BUILD)/tests/wave_912.exe: | $(BUILD)/tests/syncfail.so
 $(BUILD)/tests/test_small_objects_1440.exe: TEST_LIBS += -lcomdlg32 -lurlmon
 $(BUILD)/tests/test_disk_full_1440.exe: TEST_LIBS += -lole32 -lsetupapi -lshell32 -luuid
 $(BUILD)/tests/test_disk_full_1440.exe: | $(BUILD)/tests/norename.so

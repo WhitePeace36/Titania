@@ -1981,6 +1981,7 @@ src/seh.cpp               ^(seh_parity_577|wave_962)\b
 src/cxx_eh64.cpp          ^(cxx|wave_962)\b
 
 src/util/ctime_proof.h    ^(imgcache|test_image_bytes_1440 cached)\b
+tests/syncfail.c          ^(imgcache|files syncfail)\b
 tests/imgcache.c          ^imgcache\b
 
 # Wave 961: Audit #4 P0/P1 Loader / Sync / RTL hardening
