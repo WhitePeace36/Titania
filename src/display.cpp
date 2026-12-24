@@ -394,12 +394,39 @@ void tt_display_monitor(int i, tt_display_mon *m)
     k->topo.store(topo, std::memory_order_release);
 }
 
-/* Per-monitor HDR/WCG override set via DisplayConfigSetDeviceInfo (-1 = auto, 0 = SDR, 1 = WCG, 2 = HDR) */
-static int hdr_mode_override[16] = { -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 };
+/* Per-monitor HDR/WCG override set via DisplayConfigSetDeviceInfo (-1 = auto, 0 = SDR, 1 = WCG, 2 = HDR),
+ * keyed by stable monitor identity (Wayland output id + connector hash) so hot-plug/reordering never transfers overrides. */
+struct hdr_override_entry { uint64_t key; int mode; };
+static pthread_mutex_t hdr_override_lock = PTHREAD_MUTEX_INITIALIZER;
+static hdr_override_entry hdr_mode_override[16];
+static unsigned hdr_override_next = 0;
+
+static uint64_t hdr_override_key(int i, const tt_monitor *wm, const tt_display_mon *dm)
+{
+    uint64_t k = ((uint64_t)(wm ? wm->id : 0u) << 32) | (uint64_t)dm->hash;
+    return k ? k : (uint64_t)(uint32_t)(i + 1);
+}
+
 void tt_display_set_hdr_override(int i, int mode)
 {
     if (i < 0 || i >= 16) return;
-    __atomic_store_n(&hdr_mode_override[i], mode, __ATOMIC_RELEASE);
+    tt_monitor *wm = tt_wl_monitor(i);
+    tt_display_mon dm;
+    tt_display_monitor(i, &dm);
+    uint64_t key = hdr_override_key(i, wm, &dm);
+    tt::ScopedLock l(hdr_override_lock);
+    int free_slot = -1;
+    for (int k = 0; k < 16; k++) {
+        if (hdr_mode_override[k].key == key) {
+            if (mode < 0) hdr_mode_override[k] = { 0, -1 };
+            else hdr_mode_override[k].mode = mode;
+            return;
+        }
+        if (free_slot < 0 && hdr_mode_override[k].key == 0) free_slot = k;
+    }
+    if (mode < 0) return;
+    int slot = free_slot >= 0 ? free_slot : (int)(hdr_override_next++ & 15u);
+    hdr_mode_override[slot] = { key, mode };
 }
 
 void tt_display_monitor_hdr(int i, tt_display_hdr_info *out)
@@ -489,7 +516,14 @@ void tt_display_monitor_hdr(int i, tt_display_hdr_info *out)
     }
 
     /* 4. Per-monitor user override via DisplayConfigSetDeviceInfo */
-    int ov = (i >= 0 && i < 16) ? __atomic_load_n(&hdr_mode_override[i], __ATOMIC_ACQUIRE) : -1;
+    int ov = -1;
+    if (i >= 0 && i < 16) {
+        uint64_t key = hdr_override_key(i, wm, &dm);
+        tt::ScopedLock l(hdr_override_lock);
+        for (int k = 0; k < 16; k++) {
+            if (hdr_mode_override[k].key == key) { ov = hdr_mode_override[k].mode; break; }
+        }
+    }
     if (ov == 0) {
         out->hdr_enabled = false;
         out->wcg_enabled = false;

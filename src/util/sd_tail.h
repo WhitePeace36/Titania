@@ -69,7 +69,8 @@ static inline bool tt_sd_tail_put(int fd, off_t at, const std::vector<BYTE> &sd)
     tt_sd_tail_lock l(fd, at, F_WRLCK);
     tt_sd_tail_at w = {};
     if (!l.ok || tt_pread_some(fd, &w, sizeof w, (uint64_t)at) < 0) return false;
-    w = { (uint32_t)sd.size(), w.n && !w.place };
+    /* place != 1 keeps legacy v1 bytes at at+4 intact until the header flips if upgrading from v1 */
+    w = { (uint32_t)sd.size(), (uint32_t)(!sd.empty() && w.n && w.place != 1) };
     return tt_pwrite_all(fd, sd.data(), sd.size(), w.where(at)) && tt_pwrite_all(fd, &w, sizeof w, (uint64_t)at);
 }
 /* false: there is none */
@@ -77,13 +78,22 @@ static inline bool tt_sd_tail_get(int fd, off_t at, std::vector<BYTE> *out)
 {
     tt_sd_tail_at w = {};
     ssize_t r = tt_pread_some(fd, &w, sizeof w, (uint64_t)at);
-    if (!r || (r == (ssize_t)sizeof w && !w.n)) return false;
+    if (!r || (r >= 4 && !w.n)) return false;
     tt_sd_tail_lock l(fd, at, F_RDLCK);
-    if (l.ok && tt_pread_all(fd, &w, sizeof w, (uint64_t)at)) {
-        if (!w.n) return false;
-        if (w.n >= 20 && w.n <= TT_SD_MAX && w.place <= 1) {
-            out->resize(w.n);
-            if (tt_pread_all(fd, out->data(), w.n, w.where(at))) return true;
+    if (l.ok) {
+        ssize_t rn = tt_pread_some(fd, &w.n, sizeof w.n, (uint64_t)at);
+        if (!rn) return false;
+        if (rn == (ssize_t)sizeof w.n) {
+            if (!w.n) return false;
+            if (w.n >= 20 && w.n <= TT_SD_MAX && tt_pread_all(fd, &w.place, sizeof w.place, (uint64_t)at + sizeof w.n)) {
+                uint64_t off = 0;
+                if (w.place <= 1) off = w.where(at);
+                else if ((w.place & 0x8000FFFFu) == 0x80000001u) off = (uint64_t)at + 4;   /* legacy v1 (pre-3219da38b): no place word */
+                if (off) {
+                    out->resize(w.n);
+                    if (tt_pread_all(fd, out->data(), w.n, off)) return true;
+                }
+            }
         }
     }
     out->assign(TT_SD_NOBODY.sd, TT_SD_NOBODY.sd + TT_SD_NOBODY.n);

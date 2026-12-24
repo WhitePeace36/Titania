@@ -1970,7 +1970,7 @@ static WINAPI DWORD tt_GdiGetBitmapBitsSize(const BIH *lpbmi)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    uint64_t abs_h = (uint64_t)(h < 0 ? -h : h);
+    uint64_t abs_h = h < 0 ? (uint64_t)-(int64_t)h : (uint64_t)h;
     uint64_t row_bits = (uint64_t)w * (uint64_t)bpp;
     if (row_bits > 0xFFFFFFFFULL) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);

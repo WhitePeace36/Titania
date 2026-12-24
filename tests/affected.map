@@ -11978,3 +11978,16 @@ tests/test_sec_acls_shell_1440.c   ^test_sec_acls_shell_1440\b
 src/qmgr.cpp                    ^test_bits_webservices_1440\b
 src/webservices_channel.cpp     ^test_bits_webservices_1440\b
 tests/test_bits_webservices_1440.c ^test_bits_webservices_1440\b
+
+# test_core_h7_cleanup_1440: MXV-2, UNF-7, H7S-7, UNF-5, H7P-17/18/19, TMR-9/10/11
+src/util/sd_tail.h                   ^test_core_h7_cleanup_1440\b
+src/kernel32_ext.cpp                 ^test_core_h7_cleanup_1440\b
+src/oleaut32_ext.cpp                 ^test_core_h7_cleanup_1440\b
+src/gdi_text.cpp                     ^test_core_h7_cleanup_1440\b
+src/odbc32.cpp                       ^test_core_h7_cleanup_1440\b
+src/lzexpand.cpp                     ^test_core_h7_cleanup_1440\b
+src/gdi_opm_icm_dpi.cpp              ^test_core_h7_cleanup_1440\b
+src/display.cpp                      ^test_core_h7_cleanup_1440\b
+src/kernel32.cpp                     ^test_core_h7_cleanup_1440\b
+src/proclist.cpp                     ^test_core_h7_cleanup_1440\b
+tests/test_core_h7_cleanup_1440.c    ^test_core_h7_cleanup_1440\b

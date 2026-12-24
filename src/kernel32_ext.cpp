@@ -12,6 +12,8 @@
 #include "util/rwlock.h"
 #include "console_session.h"
 #include "util/filetime.h"
+#include "util/host_clock.h"
+#include "util/time64.h"
 #include "util/handle_rights.h"
 #include "util/host_move.h"
 #include "util/com_alloc.h"
@@ -3747,10 +3749,18 @@ static bool valid_date(const SYSTEMTIME_ &st)
 static int dow(int y, int m, int d) { static const int t[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 }; if (m < 3) y--; return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7; }
 static void now_local(SYSTEMTIME_ *st)
 {
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
-    struct tm tm; localtime_r(&ts.tv_sec, &tm);
-    st->wYear = (WORD)(tm.tm_year + 1900); st->wMonth = (WORD)(tm.tm_mon + 1); st->wDay = (WORD)tm.tm_mday; st->wDayOfWeek = (WORD)tm.tm_wday;
-    st->wHour = (WORD)tm.tm_hour; st->wMinute = (WORD)tm.tm_min; st->wSecond = (WORD)tm.tm_sec; st->wMilliseconds = (WORD)(ts.tv_nsec / 1000000);
+    extern void tt_zone_look(void);
+    tt_zone_look();
+    tt_host_time t = tt_host_clock(CLOCK_REALTIME);
+    int64_t lsec = t.sec + (int64_t)tt_local_offset(t.sec);
+    int64_t days = lsec >= 0 ? lsec / 86400 : (lsec - 86399) / 86400;
+    int64_t sod = lsec - days * 86400;
+    int64_t y = 0; int m = 0, d = 0;
+    tt_civil_from_days(days, &y, &m, &d);
+    st->wYear = (WORD)y; st->wMonth = (WORD)m; st->wDay = (WORD)d;
+    st->wDayOfWeek = (WORD)(((days + 4) % 7 + 7) % 7);
+    st->wHour = (WORD)(sod / 3600); st->wMinute = (WORD)((sod % 3600) / 60); st->wSecond = (WORD)(sod % 60);
+    st->wMilliseconds = (WORD)(t.nsec / 1000000u);
 }
 /* Check whether the next date format token (skipping non-token literals and quoted strings) is a day number (d or dd). */
 static bool next_tok_is_day_num(const WCHAR *p)
@@ -5642,23 +5652,37 @@ static WINAPI BOOL tt_LeaveCriticalPolicySection(HANDLE h)
     auto fn = TT_BUILTIN_FN("kernelbase", LeaveCriticalPolicySectionInternal, BOOL, HANDLE);
     return fn ? fn(h) : FALSE;
 }
+static bool userenv_get_env_u16(const WCHAR *var, std::u16string *out)
+{
+    typedef DWORD (WINAPI *gev_t)(const WCHAR *, WCHAR *, DWORD);
+    static void *gev_slot_; gev_t const gev = (gev_t)tt_cached_builtin(&gev_slot_, "kernel32", "GetEnvironmentVariableW");
+    if (!gev) return false;
+    WCHAR tmp[MAX_PATH];
+    DWORD cap = MAX_PATH;
+    DWORD n = gev(var, tmp, cap);
+    if (!n) return false;
+    if (n < cap) { out->assign((const char16_t *)tmp, n); return true; }
+    std::vector<WCHAR> dyn;
+    while (n >= cap) {
+        if (n > 32768u) return false;
+        cap = n;
+        dyn.resize(cap);
+        n = gev(var, dyn.data(), cap);
+        if (!n) return false;
+    }
+    out->assign((const char16_t *)dyn.data(), n);
+    return true;
+}
 static BOOL userenv_get_user_profile_dir_w(WCHAR *buf, DWORD *size, HANDLE token = nullptr)
 {
     if (!size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    std::u16string svc_prof;
-    WCHAR tmp[MAX_PATH];
-    const WCHAR *src = tmp;
-    DWORD n = 0;
-    if (tt_service_profile_root_u16(token, &svc_prof)) {
-        src = (const WCHAR *)svc_prof.c_str();
-        n = (DWORD)svc_prof.size();
-    } else {
-        typedef DWORD (WINAPI *gev_t)(const WCHAR *, WCHAR *, DWORD);
-        static void *gev_slot_; gev_t const gev = (gev_t)tt_cached_builtin(&gev_slot_, "kernel32", "GetEnvironmentVariableW");
+    std::u16string prof;
+    if (!tt_service_profile_root_u16(token, &prof)) {
         static const WCHAR up[] = { 'U','S','E','R','P','R','O','F','I','L','E',0 };
-        n = gev(up, tmp, MAX_PATH);
-        if (!n || n >= MAX_PATH) return set_error_ret(ERROR_FILE_NOT_FOUND, FALSE);
+        if (!userenv_get_env_u16(up, &prof)) return set_error_ret(ERROR_FILE_NOT_FOUND, FALSE);
     }
+    const WCHAR *src = (const WCHAR *)prof.c_str();
+    DWORD n = (DWORD)prof.size();
     if (!buf || *size < n + 1) { *size = n + 1; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
     if (!tt_mem_writable(buf, (n + 1) * sizeof(WCHAR))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     memcpy(buf, src, (n + 1) * sizeof(WCHAR)); *size = n + 1;
@@ -5718,11 +5742,8 @@ static bool userenv_copy_adir(const WCHAR *src, char *dst, DWORD *size)
 
 static std::u16string userenv_env_or(const WCHAR *var, const char16_t *fallback)
 {
-    typedef DWORD (WINAPI *gev_t)(const WCHAR *, WCHAR *, DWORD);
-    static void *gev_slot_; gev_t const gev = (gev_t)tt_cached_builtin(&gev_slot_, "kernel32", "GetEnvironmentVariableW");
-    WCHAR tmp[MAX_PATH] = {};
-    DWORD n = gev ? gev(var, tmp, MAX_PATH) : 0;
-    if (n > 0 && n < MAX_PATH) return std::u16string((const char16_t *)tmp, n);
+    std::u16string out;
+    if (userenv_get_env_u16(var, &out)) return out;
     return std::u16string(fallback);
 }
 
@@ -5732,8 +5753,11 @@ static WINAPI BOOL tt_GetUserProfileDirectoryA(HANDLE token, char *buf, DWORD *s
     if (*size > 0x7FFF0000u) return FALSE;
     WCHAR tmp[MAX_PATH] = {};
     DWORD wlen = MAX_PATH;
-    if (!tt_GetUserProfileDirectoryW(token, tmp, &wlen)) return FALSE;
-    return userenv_copy_adir(tmp, buf, size) ? TRUE : FALSE;
+    if (tt_GetUserProfileDirectoryW(token, tmp, &wlen)) return userenv_copy_adir(tmp, buf, size) ? TRUE : FALSE;
+    if (tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER || !wlen || wlen > 32768u) return FALSE;
+    std::vector<WCHAR> dyn(wlen);
+    if (!tt_GetUserProfileDirectoryW(token, dyn.data(), &wlen)) return FALSE;
+    return userenv_copy_adir(dyn.data(), buf, size) ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_GetAllUsersProfileDirectoryW(WCHAR *buf, DWORD *size)

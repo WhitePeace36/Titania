@@ -14,6 +14,7 @@
  */
 #include "gdi_internal.h"
 #include "util/guest_probe.h"
+#include "util/dib.h"
 #include "util/endian.h"
 #include "util/filetime.h"
 #include "util/cache_file.h"
@@ -2944,25 +2945,28 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
                         } else {
                             int bw = (int)b.width, bh = (int)b.rows;
                             out_gm.gmBlackBoxX = (UINT)bw; out_gm.gmBlackBoxY = (UINT)bh; out_gm.gmptGlyphOrigin = { s->bitmap_left, s->bitmap_top };
-                            int pitch = mono ? ((bw + 31) / 32) * 4 : ((bw + 3) / 4) * 4;
-                            DWORD size = (DWORD)(pitch * bh);
-                            if (!want_buf) {
-                                ret_val = size;
-                            } else if (n >= size) {
-                                FT_Bitmap px; FT_Bitmap_Init(&px);
-                                if (!FT_Bitmap_Convert(s->library, &b, &px, 1) && (int)px.width == bw && (int)px.rows == bh) {
-                                    int top = std::max(1, (int)px.num_grays - 1);
-                                    out_bytes.assign(size, 0);
-                                    for (int y = 0; y < bh; y++)
-                                        for (int x = 0; x < bw; x++) {
-                                            int v = px.buffer[(long)y * px.pitch + x] * 255 / top;
-                                            uint8_t *o = out_bytes.data() + (long)y * pitch;
-                                            if (mono) { if (v >= 128) o[x / 8] |= (uint8_t)(0x80 >> (x % 8)); }
-                                            else o[x] = (uint8_t)((v * levels + 127) / 255);
-                                        }
+                            uint64_t stride64 = 0, size64 = 0;
+                            if (tt_dib_size((uint64_t)b.width, (uint64_t)b.rows, mono ? 1u : 8u, &stride64, &size64, 0xFFFFFFFEu)) {
+                                size_t pitch = (size_t)stride64;
+                                DWORD size = (DWORD)size64;
+                                if (!want_buf) {
                                     ret_val = size;
+                                } else if (n >= size) {
+                                    FT_Bitmap px; FT_Bitmap_Init(&px);
+                                    if (!FT_Bitmap_Convert(s->library, &b, &px, 1) && (int)px.width == bw && (int)px.rows == bh) {
+                                        int top = std::max(1, (int)px.num_grays - 1);
+                                        out_bytes.assign(size, 0);
+                                        for (int y = 0; y < bh; y++)
+                                            for (int x = 0; x < bw; x++) {
+                                                int v = px.buffer[(intptr_t)y * px.pitch + x] * 255 / top;
+                                                uint8_t *o = out_bytes.data() + (size_t)y * pitch;
+                                                if (mono) { if (v >= 128) o[x / 8] |= (uint8_t)(0x80 >> (x % 8)); }
+                                                else o[x] = (uint8_t)((v * levels + 127) / 255);
+                                            }
+                                        ret_val = size;
+                                    }
+                                    FT_Bitmap_Done(s->library, &px);
                                 }
-                                FT_Bitmap_Done(s->library, &px);
                             }
                         }
                     }
