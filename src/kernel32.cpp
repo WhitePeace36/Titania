@@ -9,6 +9,7 @@
 #include "console_session.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
+#include "util/host_clock.h"
 #include "util/muldiv64.h"
 #include "util/wow64_mirror.h"
 #include "nt_internal.h"
@@ -24,6 +25,7 @@
 #include "util/rwlock.h"
 #include "util/flock_ns.h"
 #include "util/time64.h"
+#include "util/walk_module.h"
 #include <sys/stat.h>
 /* ------------------------------------------------------------------ last error */
 
@@ -152,12 +154,13 @@ DWORD tt_set_last_nt_error(NTSTATUS s)
 
 typedef struct { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; } SYSTEMTIME;
 
-static uint64_t now_filetime(void) { return tt_now_ft100(); }
 extern uint64_t tt_qpc_tsc_mono0_ns;   /* kuser.cpp */
 #define TT_K32_NOSP __attribute__((no_stack_protector))
 #define TT_K32_AI inline __attribute__((always_inline))
-static WINAPI __attribute__((noinline, cold)) uint64_t ms_qpc_100ns_slow(void) { return tt_boottime_100ns(); }
-static WINAPI __attribute__((noinline, cold)) uint64_t ms_awake_100ns_slow(void) { return tt_monotonic_100ns(); }
+/* The kernel's clock, for each reading where the counter cannot be used (kvm-clock). Not cold: that is compiled for size, with a
+ * division for each reading */
+static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64_t ms_qpc_100ns_slow(void) { return tt_host_boottime_100ns(); }
+static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64_t ms_awake_100ns_slow(void) { return tt_host_monotonic_100ns(); }
 /* The updater writes: until it has. It can be interrupted there (bug: given up after 256 pauses). At most some 10 ms: a forked
  * process has no updater */
 static WINAPI __attribute__((noinline, cold)) bool ms_qpc_updated(void)
@@ -169,7 +172,11 @@ static WINAPI __attribute__((noinline, cold)) bool ms_qpc_updated(void)
     }
     return false;
 }
-static WINAPI __attribute__((noinline, cold)) uint64_t ms_now_filetime_slow(void) { return now_filetime(); }
+static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64_t ms_now_filetime_slow(void)
+{
+    tt_host_time t = tt_host_clock(CLOCK_REALTIME);
+    return tt_unix_sec_to_ft100(t.sec) + t.nsec / 100;
+}
 
 /* Per-thread monotonic QPC floor: guarantees zero single-thread regressions across fast/slow
  * fallback transitions or inter-core TSC skew at zero cross-core cache-line cost. Read and written in one piece, also on
@@ -1764,17 +1771,14 @@ __thread tt_exc_bt_stack tt_exc_bt = {};
 /* RtlCaptureStackBackTrace: seh_asm.S captures the caller's registers and calls this. x86-64 unwinds
  * through the PE unwind tables (a frame without one is a leaf); i386 follows the EBP chain like Windows.
  * The walk stays inside the thread's stack and stops at the first frame outside any module. */
-extern "C" bool tt_pc_is_guest_code(uintptr_t pc);   /* seh.cpp / seh32.cpp */
 extern "C" uintptr_t tt_real_return(uintptr_t ret, uintptr_t slot);   /* kernel32_vm.cpp */
-#ifdef __x86_64__
-extern "C" bool tt_seh_unwind_step(CONTEXT *ctx, ULONG_PTR lo, ULONG_PTR hi);   /* seh.cpp */
-#endif
 extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void **frames, ULONG *hash)
 {
     if (!tt_thread_has_teb()) return 0;
     ULONG_PTR lo = TEB_FIELD(ULONG_PTR, TEB_StackLimit), hi = TEB_FIELD(ULONG_PTR, TEB_StackBase);
     USHORT got = 0;
     ULONG sum = 0;
+    tt_walk_module in;
     if (!frames) n = 0;
     auto emit_frame = [&](void *addr) -> bool {
         NTSTATUS pst = 0;
@@ -1801,11 +1805,11 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
     for (uint64_t i = 0; got < n && i < limit; i++) {
         DWORD64 old_rsp = ctx->Rsp;
         DWORD64 pc = ctx->Rip = tt_real_return(ctx->Rip, old_rsp - 8);
-        if (!tt_pc_is_guest_code((uintptr_t)pc)) {
+        if (!tt_pc_is_guest_code((uintptr_t)pc, in)) {
             const CONTEXT *fctx = take_exc((ULONG_PTR)ctx->Rsp);
             if (!fctx) break;
             void *kued = __atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
-            if (kued && tt_pc_is_guest_code((uintptr_t)kued)) {
+            if (kued && tt_pc_is_guest_code((uintptr_t)kued, in)) {
                 if (i >= skip && !emit_frame(kued)) break;
             } else {
                 i--;
@@ -1814,7 +1818,7 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
             continue;
         }
         if (i >= skip && !emit_frame((void *)pc)) break;
-        if (!tt_seh_unwind_step(ctx, lo, hi)) break;
+        if (!tt_seh_unwind_step(ctx, lo, hi, in)) break;
         if (ctx->Rsp < lo || ctx->Rsp > hi || ctx->Rsp < old_rsp) break;
         if (ctx->Rsp == old_rsp && ctx->Rip == pc) break;
     }
@@ -1824,11 +1828,11 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
     ULONG_PTR ebp = r[0], pc = tt_real_return(r[1], (uintptr_t)&r[1]);
     uint64_t limit = (uint64_t)skip + n;
     for (uint64_t i = 0; got < n && i < limit; i++) {
-        if (!tt_pc_is_guest_code((uintptr_t)pc)) {
+        if (!tt_pc_is_guest_code((uintptr_t)pc, in)) {
             const CONTEXT *fctx = take_exc(cur_sp);
             if (!fctx) break;
             void *kued = __atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
-            if (kued && tt_pc_is_guest_code((uintptr_t)kued)) {
+            if (kued && tt_pc_is_guest_code((uintptr_t)kued, in)) {
                 if (i >= skip && !emit_frame(kued)) break;
             } else {
                 i--;
