@@ -2,7 +2,12 @@
 #include "ws2_32_internal.h"
 #include "util/poll_eintr.h"
 #include "util/known_wait.h"
+#include "util/fd_io.h"
+#include "util/runtime_exe.h"
 #include <linux/icmp.h>
+#include <linux/sockios.h>
+#include <spawn.h>
+#include <sys/mman.h>
 #include <netinet/icmp6.h>
 #include <sys/un.h>
 
@@ -35,6 +40,17 @@ static __attribute__((noinline, cold)) void provider_load(void)
 {
     /* by its path, not under the program's search rules (SetDefaultDllDirectories) */
     if (tt_thread_has_teb() && !__atomic_exchange_n(&provider_loaded, true, __ATOMIC_ACQ_REL)) tt_load_library("C:\\windows\\system32\\mswsock.dll", nullptr);
+}
+/* Windows' SO_RCVBUF counts the bytes of the waiting datagrams (run 24 q1440.udp.*: 1311 of 100 bytes in 131072), Linux about 800 more
+ * for each and allows twice the value: five times as much holds datagrams of 100 bytes. The host's net.core.rmem_max cuts it. Never less than now. */
+static int udp_rcvbuf(int fd, int v)
+{
+    int cur = 0, want = v > INT_MAX / 10 ? INT_MAX / 2 : v * 5; socklen_t n = sizeof cur;
+    if (!getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &cur, &n) && want <= cur / 2) return 0;
+    int rc = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &want, sizeof want);
+    if (__builtin_expect(tt_debug, 0) && !rc && !getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &cur, &n) && cur / 2 < want)
+        TT_TRACE("SO_RCVBUF %d: the host's net.core.rmem_max allows %d of %d bytes, many small datagrams may be lost\n", v, cur / 2, want);
+    return rc;
 }
 static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFOW_ *info, unsigned g, DWORD flags)
 {
@@ -73,7 +89,14 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
     if (family == AF_INET6) { int on = 1; setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on); }   /* Windows sockets are v6-only by default */
     ttl_default(fd, family);
     if (!proto) { socklen_t l = sizeof proto; getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &l); }
-    if (type == SOCK_DGRAM && proto == IPPROTO_UDP && (family == AF_INET || family == AF_INET6)) udp_recverr(fd, family, true);   /* SIO_UDP_CONNRESET is on */
+    if (type == SOCK_DGRAM && proto == IPPROTO_UDP && (family == AF_INET || family == AF_INET6)) {
+        udp_recverr(fd, family, true);   /* SIO_UDP_CONNRESET is on */
+        /* no "don't fragment" (IP_DONTFRAGMENT reads 0), also for what an IPv6 socket sends over IPv4. Bug: the host's default sets it
+         * on every datagram, and where a router's path is smaller and its answer is filtered the large ones never arrive */
+        const int p = IP_PMTUDISC_DONT;
+        setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &p, sizeof p);
+        udp_rcvbuf(fd, 0x20000);   /* Windows' default (tt_getsockopt) */
+    }
     if (type == SOCK_STREAM && proto == IPPROTO_TCP && (family == AF_INET || family == AF_INET6)) tcp_defaults(fd);
     if (type == SOCK_RAW && family == AF_INET && proto == IPPROTO_ICMP) {
         /* Windows raw ICMP sockets do not receive outgoing loopback Echo Requests; Linux delivers both request and reply. */
@@ -439,44 +462,165 @@ void tt_ws2::excl_bind_promote_port(uint16_t port)
         pthread_mutex_unlock(&c.s->m);
     }
 }
-struct snd_drain_job {
-    int fd; uint8_t *buf; size_t len, off;
-    ~snd_drain_job() { free(buf); }
-};
-static uint32_t snd_drain_active = 0;
-static constexpr uint32_t SND_DRAIN_MAX_THREADS = 64;
+/* SO_LINGER of the program: while a rest of a send is kept the host socket has {1, 0} */
+int tt_ws2::sock_linger(tt_sock *s, int fd, linger *l, bool set)
+{
+    tt::ScopedLock lk(s->m);
+    socklen_t n = sizeof *l;
+    if (s->snd_buf) {
+        if (!set) *l = s->snd_linger; else s->snd_linger = *l;
+        if (!set || !__atomic_load_n(&s->dup_other_proc, __ATOMIC_ACQUIRE)) return 0;
+    }
+    return set ? setsockopt(fd, SOL_SOCKET, SO_LINGER, l, n) : getsockopt(fd, SOL_SOCKET, SO_LINGER, l, &n);
+}
+/* What a non-blocking send accepted above the kernel's buffer, after closesocket. Windows keeps it in the kernel: it arrives also
+ * when the process is terminated right after (run 24 q1440.rest.*). Here the first such rest starts `titania --send-rest`, one for
+ * the process, which gets each rest over a channel (socket, memfd, struct snd_rest_msg) and ends when the process and its rests have. */
+struct snd_rest { int fd; uint8_t *buf; size_t len, off; linger lg; int64_t until; int unsent; bool mapped; };
+struct snd_rest_msg { uint64_t len; int32_t onoff, seconds; };
 static int64_t snd_mono_ms()
 {
     timespec ts = {};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + (int64_t)((uint32_t)ts.tv_nsec / 1000000u);
 }
-static void *snd_drain_thread(void *arg)
+/* one rest from the channel; false: the process has ended */
+static bool snd_rest_take(int chan, std::vector<snd_rest> &v, int64_t until)
 {
-    std::unique_ptr<snd_drain_job> j((snd_drain_job *)arg);
-    int64_t deadline = snd_mono_ms() + 10000;   /* 10s total drain budget */
-    while (j->off < j->len) {
-        int64_t left = deadline - snd_mono_ms();
-        if (left <= 0) break;
-        short revents = 0;
-        int pr = tt_poll_fd_eintr(j->fd, POLLOUT, (int)(left > 5000 ? 5000 : left), &revents);
-        if (pr <= 0) break;
-        if (revents & (POLLERR | POLLHUP | POLLNVAL)) break;
-        ssize_t k = send(j->fd, j->buf + j->off, j->len - j->off, MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (k > 0) { j->off += (size_t)k; continue; }
-        if (k < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        break;
+    alignas(cmsghdr) char c[CMSG_SPACE(2 * sizeof(int))]; snd_rest_msg d; iovec io = { &d, sizeof d };
+    msghdr m = {}; m.msg_iov = &io; m.msg_iovlen = 1; m.msg_control = c; m.msg_controllen = sizeof c;
+    ssize_t r;
+    do r = recvmsg(chan, &m, MSG_CMSG_CLOEXEC | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+    if (r <= 0) return r < 0 && errno == EAGAIN;
+    int fd[2] = { -1, -1 };
+    if (cmsghdr *h = CMSG_FIRSTHDR(&m); h && h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS)
+        memcpy(fd, CMSG_DATA(h), std::min(sizeof fd, (size_t)h->cmsg_len - CMSG_LEN(0)));
+    void *p = r == (ssize_t)sizeof d && !(m.msg_flags & MSG_CTRUNC) && fd[1] >= 0 ? mmap(nullptr, (size_t)d.len, PROT_READ, MAP_PRIVATE, fd[1], 0) : MAP_FAILED;
+    if (fd[1] >= 0) close(fd[1]);
+    if (p != MAP_FAILED) v.push_back({ fd[0], (uint8_t *)p, (size_t)d.len, 0, { d.onoff, d.seconds }, until, INT_MAX, true });
+    else if (fd[0] >= 0) close(fd[0]);   /* (still {1, 0}: a reset) */
+    return true;
+}
+/* milliseconds from the environment with TITANIA_TEST_HOOKS=1 (tests/test_sockets2_1440.c), else otherwise */
+static int snd_rest_hook(const char *name, int otherwise)
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *t = getenv(name);
+    return h && *h == '1' && t ? atoi(t) : otherwise;
+}
+/* sends the rests in v and those that come over chan (-1: none). There is no limit in all; one that got nowhere for 30 s is given up
+ * with a reset, so that the peer does not take a part for the whole */
+static void snd_rest_run(int chan, std::vector<snd_rest> v)
+{
+    const int64_t stall = snd_rest_hook("TITANIA_TEST_SEND_STALL", 30000);
+    std::vector<pollfd> p;
+    for (snd_rest &r : v) { r.until = snd_mono_ms() + stall; r.unsent = INT_MAX; }
+    while (chan >= 0 || !v.empty()) {
+        int64_t first = INT64_MAX;
+        p.assign(1, { chan, POLLIN, 0 });
+        for (snd_rest &r : v) { p.push_back({ r.fd, POLLOUT, 0 }); first = std::min(first, r.until); }
+        if (poll(p.data(), p.size(), v.empty() ? -1 : (int)std::clamp<int64_t>(first - snd_mono_ms(), 0, stall)) < 0) { if (errno == EINTR) continue; break; }
+        const int64_t now = snd_mono_ms();
+        for (size_t i = v.size(); i--; ) {
+            snd_rest &r = v[i]; const short e = p[i + 1].revents;
+            bool over = e & (POLLERR | POLLHUP | POLLNVAL);
+            if (!over && (e & POLLOUT)) {
+                ssize_t k = send(r.fd, r.buf + r.off, std::min<size_t>(r.len - r.off, 1u << 20), MSG_NOSIGNAL | MSG_DONTWAIT);
+                if (k > 0) { r.off += (size_t)k; r.until = now + stall; if (ioctl(r.fd, SIOCOUTQ, &r.unsent)) r.unsent = 0; }
+                else if (k < 0 && errno != EINTR && errno != EAGAIN) over = true;
+            } else if (!over && now >= r.until) {   /* a slow peer may take less than what makes the socket writable */
+                int q = 0;
+                if (ioctl(r.fd, SIOCOUTQ, &q) || q >= r.unsent) over = true;
+                r.unsent = q; r.until = now + stall;
+            }
+            if (!over && r.off < r.len) continue;
+            const linger reset = { 1, 0 };
+            setsockopt(r.fd, SOL_SOCKET, SO_LINGER, r.off < r.len ? &reset : &r.lg, sizeof reset);
+            close_sock_fd(r.fd, false);
+            if (r.mapped) munmap(r.buf, r.len); else free(r.buf);
+            v.erase(v.begin() + (ptrdiff_t)i);
+        }
+        if (p[0].revents && !snd_rest_take(chan, v, now + stall)) { close(chan); chan = -1; }
     }
-    close_sock_fd(j->fd, false);
-    __atomic_sub_fetch(&snd_drain_active, 1u, __ATOMIC_RELEASE);
-    return nullptr;
+}
+[[noreturn]] void tt_send_rest_main() { usleep((useconds_t)snd_rest_hook("TITANIA_TEST_SEND_LATE", 0) * 1000); snd_rest_run(3, {}); _exit(0); }   /* titania --send-rest (process.cpp) */
+/* starts it; the process's end of the channel or -1. It holds nothing else of the process: no descriptor, no directory, no terminal */
+static int snd_rest_helper()
+{
+    int c[2]; char self[PATH_MAX]; pid_t pid;
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, c)) return -1;
+    if (const int small = 1; snd_rest_hook("TITANIA_TEST_SEND_LATE", 0)) setsockopt(c[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof small);
+    const char *argv[] = { "titania", "--send-rest", nullptr };
+    posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, c[1], 3);
+    posix_spawn_file_actions_addclosefrom_np(&fa, 4);
+    for (int i = 0; i < 3; i++) posix_spawn_file_actions_addopen(&fa, i, "/dev/null", O_RDWR, 0);
+    posix_spawn_file_actions_addchdir_np(&fa, "/");
+    posix_spawnattr_t at; posix_spawnattr_init(&at);
+    sigset_t none, all; sigemptyset(&none); sigfillset(&all);
+    posix_spawnattr_setsigmask(&at, &none); posix_spawnattr_setsigdefault(&at, &all);
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+    const int r = posix_spawn(&pid, tt_runtime_exec(self), &fa, &at, (char *const *)argv, environ);
+    posix_spawn_file_actions_destroy(&fa); posix_spawnattr_destroy(&at);
+    close(c[1]);
+    TT_TRACE("the rest of a send after closesocket: titania --send-rest: %s\n", r ? strerror(r) : "started");
+    if (r) { close(c[0]); return -1; }
+    return c[0];
+}
+static bool snd_rest_give(const snd_rest &r)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; static int chan = -1;
+    int fd[2] = { r.fd, memfd_create("titania-send-rest", MFD_CLOEXEC) };
+    bool ok = fd[1] >= 0 && tt_write_all_fd(fd[1], r.buf + r.off, r.len - r.off);
+    if (ok) {
+        snd_rest_msg d = { r.len - r.off, r.lg.l_onoff, r.lg.l_linger }; iovec io = { &d, sizeof d };
+        alignas(cmsghdr) char c[CMSG_SPACE(sizeof fd)] = {};
+        msghdr m = {}; m.msg_iov = &io; m.msg_iovlen = 1; m.msg_control = c; m.msg_controllen = sizeof c;
+        cmsghdr *h = CMSG_FIRSTHDR(&m); h->cmsg_level = SOL_SOCKET; h->cmsg_type = SCM_RIGHTS; h->cmsg_len = CMSG_LEN(sizeof fd); memcpy(CMSG_DATA(h), fd, sizeof fd);
+        ok = false;
+        const int64_t until = snd_mono_ms() + 2000;
+        for (int ended = 0; !ok && ended < 2; ) {   /* (once more when somebody ended it) */
+            pollfd full = { -1, POLLOUT, 0 };
+            {
+                tt::ScopedLock l(lock);
+                if (chan < 0 && (chan = snd_rest_helper()) < 0) break;
+                ssize_t k;
+                do k = sendmsg(chan, &m, MSG_NOSIGNAL | MSG_DONTWAIT); while (k < 0 && errno == EINTR);
+                ok = k == (ssize_t)sizeof d;
+                if (ok) break;
+                if (errno == EPIPE || errno == ECONNRESET) { close(chan); chan = -1; ended++; continue; }
+                if (errno != EAGAIN || (full.fd = fcntl(chan, F_DUPFD_CLOEXEC, 0)) < 0) break;
+            }
+            /* full: the helper still starts (bug: the rest was lost with the process). Waits without the lock, on a descriptor of its own */
+            const int64_t left = until - snd_mono_ms();
+            if (left > 0) poll(&full, 1, (int)left);
+            close(full.fd);
+            if (left <= 0) break;
+        }
+    }
+    if (fd[1] >= 0) close(fd[1]);
+    return ok;
+}
+/* takes over r.fd and r.buf. Without the helper a thread sends, and what is left at the end of the process is a reset */
+static void snd_rest_start(const snd_rest &r)
+{
+    if (!snd_rest_give(r)) {
+        auto *v = new (std::nothrow) std::vector<snd_rest>(1, r);
+        pthread_t th; pthread_attr_t at; pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
+        const int e = !v ? ENOMEM : pthread_create(&th, &at, [](void *a) -> void * {
+            auto *j = (std::vector<snd_rest> *)a; snd_rest_run(-1, std::move(*j)); delete j; return nullptr; }, v);
+        pthread_attr_destroy(&at);
+        if (!e) return;
+        delete v;
+    }
+    free(r.buf); close(r.fd);
 }
 /* the socket goes away: pending operations end cancelled, the reactor lets go, the fd closes */
 static void sock_teardown(tt_object *o)
 {
     tt_sock *s = o->u.file.sock;
     std::vector<sock_op *> c;
-    uint8_t *tail_buf = nullptr; size_t tail_len = 0, tail_off = 0;
+    uint8_t *tail_buf = nullptr; size_t tail_len = 0, tail_off = 0; int tail_fd = -1; linger tail_linger = {};
     HWND close_hwnd = nullptr; UINT close_msg = 0; ULONG_PTR close_wp = 0;
     pthread_mutex_lock(&s->m);
     if (s->closed) { pthread_mutex_unlock(&s->m); return; }
@@ -524,9 +668,14 @@ static void sock_teardown(tt_object *o)
         s->snd_len = s->snd_off = 0;
         __atomic_store_n(&s->snd_buf_len, (size_t)0, __ATOMIC_RELEASE);
         s->snd_shut_pending = false;
+        tail_linger = s->snd_linger;
+        /* linger 0 throws it away: the host socket has {1, 0} */
+        if (!tail_linger.l_onoff || tail_linger.l_linger) tail_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     }
     if (!own) retire_fd_locked(s, fd);
     pthread_mutex_unlock(&s->m);
+    if (tail_fd >= 0) snd_rest_start({ tail_fd, tail_buf, tail_len, tail_off, tail_linger, 0, 0, false });
+    else free(tail_buf);
     if (close_hwnd) post_msg(close_hwnd, close_msg, (WPARAM)close_wp, (LPARAM)WS_FD_CLOSE);
     /* a connection WSAAccept deferred goes with the listener, not with the last reference to it */
     if (int dfd = __atomic_exchange_n(&s->deferred_fd, -1, __ATOMIC_ACQ_REL); dfd >= 0) close(dfd);
@@ -574,37 +723,7 @@ static void sock_teardown(tt_object *o)
     if (nr) notify_removed(s, nr);   /* the closed socket's registration ends with SOCK_NOTIFY_EVENT_REMOVE */
     if (!s->type) afd_cancel(o, nullptr, nullptr);   /* \\Device\\Afd; polls issued on a socket outlive it, as on Windows */
     wait_reactor_finishing();
-    if (own) {
-        bool handoff = false;
-        if (tail_buf && tail_off < tail_len && fd >= 0) {
-            linger lg = {}; socklen_t ll = sizeof lg;
-            bool abortive = !getsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, &ll) && lg.l_onoff && !lg.l_linger;
-            if (!abortive) {
-                uint32_t cur = __atomic_load_n(&snd_drain_active, __ATOMIC_RELAXED);
-                bool claimed = false;
-                while (cur < SND_DRAIN_MAX_THREADS) {
-                    if (__atomic_compare_exchange_n(&snd_drain_active, &cur, cur + 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) { claimed = true; break; }
-                }
-                if (claimed) {
-                    auto *job = new (std::nothrow) snd_drain_job{ fd, tail_buf, tail_len, tail_off };
-                    if (job) {
-                        pthread_t th; pthread_attr_t at; pthread_attr_init(&at);
-                        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-                        pthread_attr_setstacksize(&at, 256 << 10);
-                        if (!pthread_create(&th, &at, snd_drain_thread, job)) { handoff = true; tail_buf = nullptr; }
-                        else { job->buf = nullptr; delete job; __atomic_sub_fetch(&snd_drain_active, 1u, __ATOMIC_RELEASE); }
-                        pthread_attr_destroy(&at);
-                    } else {
-                        __atomic_sub_fetch(&snd_drain_active, 1u, __ATOMIC_RELEASE);
-                    }
-                }
-            }
-        }
-        free(tail_buf);
-        if (!handoff) close_sock_fd(fd, may_block);   /* (last: a linger wait delays no completion) */
-    } else {
-        free(tail_buf);
-    }
+    if (own) close_sock_fd(fd, may_block);   /* (last: a linger wait delays no completion) */
     uint16_t freed_port = 0;
     excl_bind_remove(s, &freed_port);
     if (freed_port) excl_bind_promote_port(freed_port);
@@ -632,6 +751,10 @@ WINAPI int tt_ws2::tt_closesocket(SOCKET h)
     if (!obj) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     if (__builtin_expect(tt_debug >= 2, 0)) TT_TRACE("closesocket(%p fd %d)\n", (void *)h, fd);
     tt_sock *cs = obj->u.file.sock;
+    if (cs && cs->nonblock && __atomic_load_n(&cs->snd_buf_len, __ATOMIC_ACQUIRE) && __atomic_load_n(&obj->handles, __ATOMIC_ACQUIRE) <= 1) {   /* the last handle would have to wait: the socket stays (run 24 q1440.rest.*.linger_5s) */
+        tt::ScopedLock l(cs->m);
+        if (cs->snd_buf && cs->snd_linger.l_onoff && cs->snd_linger.l_linger) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
+    }
     if (cs) __atomic_add_fetch(&cs->closing_by_closesocket, 1, __ATOMIC_ACQ_REL);
     bool ok = tt_handle_close_if((HANDLE)h, obj.get());
     if (cs) __atomic_sub_fetch(&cs->closing_by_closesocket, 1, __ATOMIC_RELEASE);
@@ -1702,7 +1825,7 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
     case K_LINGER: {   /* struct linger { u_short l_onoff, l_linger } */
         USHORT onoff = ((const USHORT *)val)[0], ltime = ((const USHORT *)val)[1];
         struct linger l = { onoff, ltime };
-        if (sso(s, hl, ho, &l, sizeof l)) return SOCKET_ERROR;
+        if (sock_linger(r.s, s, &l, true)) return fail();
         emu_set(r.s, 0xFFFF, 0x0080, (int)onoff);
         return 0;
     }
@@ -1729,6 +1852,11 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
                 int rc = sso(s, hl, ho, &hv, sizeof hv);
                 if (!rc) emu_set(r.s, level, opt, v);
                 return rc;
+            }
+            if (ho == SO_RCVBUF && v >= 0 && is_udp(r.s)) {
+                if (udp_rcvbuf(s, v)) return fail();
+                emu_set(r.s, level, opt, v);
+                return 0;
             }
             int cur = 0; socklen_t cl = sizeof cur;
             bool keep = v >= 0 && !getsockopt(s, hl, ho, &cur, &cl) && v <= cur / 2;
@@ -1796,10 +1924,10 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         return 0;
     }
     case ~0x0080: {   /* SO_DONTLINGER: linger off (on with the kept timeout when FALSE) */
-        struct linger l; socklen_t n = sizeof l;
-        if (getsockopt(s, SOL_SOCKET, SO_LINGER, &l, &n)) return fail();
+        struct linger l;
+        if (sock_linger(r.s, s, &l, false)) return fail();
         l.l_onoff = !v;
-        if (sso(s, SOL_SOCKET, SO_LINGER, &l, sizeof l)) return SOCKET_ERROR;
+        if (sock_linger(r.s, s, &l, true)) return fail();
         emu_set(r.s, 0xFFFF, 0x0080, l.l_onoff);
         return 0;
     }
@@ -1816,6 +1944,8 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
     case 5: case 14: {   /* TCP_MAXRT (s) / TCP_MAXRTMS (ms); -1 (and 0xFFFF for MAXRTMS): never time out */
         uint64_t ms = v == -1 || (opt == 14 && v == 0xFFFF) ? 0 : (uint64_t)(DWORD)v * (opt == 5 ? 1000 : 1);
         int hms = ms > INT_MAX ? INT_MAX : (int)ms;
+        tt::ScopedLock l(r.s->m);
+        r.s->syn_limit = false;
         return sso(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &hms, sizeof hms);
     }
     }
@@ -1960,8 +2090,8 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
         return put_val(ev);
     }
     case K_LINGER: {
-        struct linger l; socklen_t n = sizeof l;
-        if (getsockopt(s, hl, ho, &l, &n)) return fail();
+        struct linger l;
+        if (sock_linger(r.s, s, &l, false)) return fail();
         if (in_len < 4) { memset(val, 0, (size_t)in_len); return ofail(WSAEFAULT); }
         int eo = 0;
         USHORT onoff = (l.l_onoff && emu_find(r.s, 0xFFFF, 0x0080, &eo) && eo) ? (USHORT)eo : (USHORT)l.l_onoff;
@@ -2020,7 +2150,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
         if (host_int(SOL_SOCKET, SO_REUSEADDR, &v)) return SOCKET_ERROR;
         return put_val(v != 0);
     case ~0x0004: return put_val(emu_get(r.s, 0xFFFF, ~0x0004) != 0);
-    case ~0x0080: { struct linger l; socklen_t n = sizeof l; if (getsockopt(s, SOL_SOCKET, SO_LINGER, &l, &n)) return fail(); return put_val(!l.l_onoff); }
+    case ~0x0080: { struct linger l; if (sock_linger(r.s, s, &l, false)) return fail(); return put_val(!l.l_onoff); }
     case 0x2003: return put_val(r.s->type == SOCK_STREAM ? -1 : r.s->family == AF_INET6 ? 65527 : 65507);   /* SO_MAX_MSG_SIZE: 65535 - UDP (- IPv4) header */
     case 0x7009: case 0x700A: return put_val(r.s->type == SOCK_STREAM ? 0 : 65467);   /* SO_MAXDG, SO_MAXPATHDG */
     case 0x700C: {   /* SO_CONNECT_TIME */
@@ -2052,7 +2182,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     }
     if (level == IPPROTO_TCP) switch (opt) {
     case 3: case 17: if (host_int(IPPROTO_TCP, ho, &v)) return SOCKET_ERROR; return put_val(v);
-    case 5: case 14: if (host_int(IPPROTO_TCP, TCP_USER_TIMEOUT, &v)) return SOCKET_ERROR; return put_val(opt == 5 ? (v ? (v / 1000) : -1) : (v ? v : 0xFFFF));
+    case 5: case 14: { tt::ScopedLock l(r.s->m); if (r.s->syn_limit) v = 0; else if (host_int(IPPROTO_TCP, TCP_USER_TIMEOUT, &v)) return SOCKET_ERROR; } return put_val(opt == 5 ? (v ? (v / 1000) : -1) : (v ? v : 0xFFFF));
     case 8: { int m = 0; if (ioctl(s, SIOCATMARK, &m)) return fail(); return put_val(m ? 1 : 0); }
     case 19: return in_len < 4 ? kfail(WSAEFAULT) : kfail(WSAEINVAL);   /* TCP_ICMP_ERROR_INFO: no ICMP error */
     }
@@ -2159,12 +2289,11 @@ typedef struct { UINT fd_count; SOCKET fd_array[1]; } WS_FD_SET;
  * gone[i] reports that socket (bug: the pin dropped right after the fd was copied, so poll slept on a
  * dead descriptor or reported a reused one's readiness for the closed socket). A UDP error that is
  * nothing on Windows (udp_poll_err) is no readiness, and the wait goes on for the rest of the timeout
- * when nothing else is ready. */
-static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, bool *gone)
+ * when nothing else is ready. end: 0, or when a wait that goes on is over (set here) */
+static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, bool *gone, int64_t &end)
 {
     auto sk = [&](size_t i) -> tt_sock * { return refs[i].s; };
-    int64_t end = 0;
-    if (timeout_ns > 0) {
+    if (timeout_ns > 0 && !end) {
         int64_t now0 = mono_ns();
         end = timeout_ns > INT64_MAX - now0 ? INT64_MAX : now0 + timeout_ns;
     }
@@ -2222,8 +2351,14 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, boo
                 break;
             }
             size_t k = 0;
-            for (; k < n; k++) if (tt_sock *s = sk(k)) { w[k] = { nullptr, sockwake_tid, false, s, nullptr, me }; if (waiter_add(s, &w[k], refs[k].fd) < 0) break; }
+            for (; k < n; k++)
+                if (tt_sock *s = sk(k)) {
+                    w[k] = { nullptr, sockwake_tid, false, s, nullptr, me };
+                    if (waiter_add(s, &w[k], refs[k].fd) < 0) break;
+                    if ((p[k].events & POLLIN) && udp_readable_pending(s)) pend = true;   /* a send took a reset meanwhile (udp_reset_wake) */
+                }
             if (k < n) { unregister(k); r = 0; break; }   /* closed meanwhile: gone below */
+            if (pend) { unregister(n); r = 0; break; }
             timespec ts;
             timespec *tp = rem_ts(ts);
             __atomic_store_n(&me->sock_wait, 1, __ATOMIC_SEQ_CST);
@@ -2355,7 +2490,10 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
             if (__atomic_load_n(&s->errs[4], __ATOMIC_ACQUIRE) && (owner[i] & 4)) timeout_ns = 0;
         }
     }
-    if (poll_sockets(pfd, refs.p, cnt, timeout_ns, gone) < 0) return fail();
+    int64_t end = 0;
+again:
+    int woke = poll_sockets(pfd, refs.p, cnt, timeout_ns, gone, end);
+    if (woke < 0) return fail();
     /* a socket closed during the select: readable when it is in the read set, else the select fails
        with WSAENOTSOCK and clears the sets (Windows, Wine sock.c test_select) */
     for (size_t i = 0; i < cnt; i++)
@@ -2376,17 +2514,23 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
         if (st == ST_CONNECTING && (pfd[i].revents & (POLLOUT | POLLERR | POLLHUP))) {
             if (finish_connecting(s, (uint32_t)pfd[i].revents)) {
                 owner[i] &= 4;
-                pfd[i].revents = (owner[i] & 4) ? POLLERR : 0;
+                pfd[i].fd = -1; pfd[i].events = 0;
+                pfd[i].revents = (owner[i] & 4) ? POLLPRI : 0;
                 continue;
             }
             st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
         }
         if (st == ST_FRESH) {
             owner[i] &= 4;
-            pfd[i].revents = (__atomic_load_n(&s->errs[4], __ATOMIC_ACQUIRE) && (owner[i] & 4)) ? POLLERR : 0;
-        } else if (pfd[i].revents & POLLPRI) {
+            pfd[i].fd = -1; pfd[i].events = 0;
+            pfd[i].revents = (__atomic_load_n(&s->errs[4], __ATOMIC_ACQUIRE) && (owner[i] & 4)) ? POLLPRI : 0;
+            continue;
+        }
+        /* a reset: readable and writable, no except condition (run 24 q1440.select.reset_by_the_peer.*) */
+        if ((pfd[i].revents & POLLERR) && s->family != AF_UNIX) pfd[i].revents = (short)((pfd[i].revents & ~POLLERR) | POLLIN);
+        if (pfd[i].revents & POLLPRI) {
             int inl = 0; socklen_t il = sizeof inl;
-            if (!getsockopt(pfd[i].fd, SOL_SOCKET, SO_OOBINLINE, &inl, &il) && inl) pfd[i].revents &= ~POLLPRI;
+            if (!getsockopt(pfd[i].fd, SOL_SOCKET, SO_OOBINLINE, &inl, &il) && inl) { pfd[i].revents &= ~POLLPRI; pfd[i].events &= ~POLLPRI; }
         }
     }
     int total = 0;
@@ -2407,6 +2551,13 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
     rebuild_set(rs);
     if (ws != rs) rebuild_set(ws);
     if (es != rs && es != ws) rebuild_set(es);
+    if (!total && woke > 0 && timeout_ns) {
+        /* woken by something that is in none of the sets asked for (a hangup, a refused connect): such a socket is left out, and the
+         * wait goes on for the rest of its time (bug: 0 at once, a loop around select ran without a pause) */
+        for (size_t i = 0; i < cnt; i++) if (pfd[i].revents) { pfd[i].fd = -1; pfd[i].events = pfd[i].revents = 0; }
+        if (timeout_ns > 0) timeout_ns = std::max<int64_t>(end - mono_ns(), 0);
+        goto again;
+    }
     return wsa_ok(total);
 }
 static WINAPI int tt___WSAFDIsSet(SOCKET s, WS_FD_SET *set)
@@ -2463,7 +2614,8 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
         return SOCKET_ERROR;
     }
     int64_t timeout_ns = timeout < 0 ? -1 : (int64_t)timeout * 1000000LL;
-    int r = poll_sockets(p, refs.p, n, timeout_ns, gone);
+    int64_t end = 0;
+    int r = poll_sockets(p, refs.p, n, timeout_ns, gone, end);
     if (r < 0) return fail();
     r = 0;
     for (ULONG i = 0; i < n; i++) {

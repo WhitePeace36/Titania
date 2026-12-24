@@ -8860,6 +8860,15 @@ src/ws2_32_internal.h          ^test_sockets_1440\b
 src/ws2_32_dns.cpp             ^test_sockets_1440\b
 src/ws2_32_ws1.cpp             ^test_sockets_1440\b
 tests/test_sockets_1440.c      ^test_sockets_1440\b
+# test_sockets2_1440: the rest of a send after closesocket, answers and wakes of WSK-1 to WSK-7
+src/ws2_32.cpp                 ^test_sockets2_1440\b
+src/ws2_32_sock.cpp            ^(test_sockets2_1440|udp_dontfragment)\b
+src/ws2_32_afd.cpp             ^test_sockets2_1440\b
+src/ws2_32_internal.h          ^test_sockets2_1440\b
+src/ws2_32_dns.cpp             ^test_sockets2_1440\b
+src/process.cpp                ^test_sockets2_1440 rest\b
+tests/test_sockets2_1440.c     ^(test_sockets2_1440|udp_dontfragment)\b
+tests/udp_dontfragment.py      ^udp_dontfragment\b
 # test_net_state_1440 (tests/net_state_wakes.sh): what a socket still knows after a call that ended early
 src/ws2_32.cpp                 ^(test_net_state_1440|net_state_wakes)\b
 src/ws2_32_sock.cpp            ^(test_net_state_1440|net_state_wakes)\b

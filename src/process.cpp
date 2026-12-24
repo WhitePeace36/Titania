@@ -3413,6 +3413,7 @@ int main(int argc, char **argv)
 {
     /* signals the starter had blocked stay blocked over exec (bug: SuspendThread hung, a blocked SIGSYS or SIGSEGV killed the start) */
     { sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, nullptr); }
+    if (argc == 2 && !strcmp(argv[1], "--send-rest")) { [[noreturn]] extern void tt_send_rest_main(); tt_send_rest_main(); }   /* (ws2_32_sock.cpp) */
     argc = wine_cli_drop_loader(argc, argv);
     if (const char *m = getenv("TITANIA_MILESTONES")) tt_milestones_on = (*m && strcmp(m, "0")) ? 1 : 0;
     /* host environment defaults, set before any thread runs (before glibc 2.40 a setenv of a new name could free the

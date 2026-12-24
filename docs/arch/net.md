@@ -17,6 +17,16 @@ for the next `accept`/`WSAAccept`/`AcceptEx`; the listener stays readable and FD
 whole). A failed `connect` can be repeated (the host's one-off answer with the old result is retried). `socket` with
 type 0 takes the protocol's type (TCP without one), as `getaddrinfo` results without a socket type need it. `ConnectEx`
 always completes through its OVERLAPPED, also when the host refuses at once.
+`connect` to an address that does not answer ends after 21 s or `TCP_MAXRT` (the host's `TCP_USER_TIMEOUT`, taken off once connected).
+UDP datagrams leave without "don't fragment" unless the program asks for it. `SO_RCVBUF` of a UDP socket counts the bytes of the
+datagrams on Windows, Linux adds about 800 per datagram: the host is asked for five times the value, as far as its
+`net.core.rmem_max` allows (`TITANIA_DEBUG=1` names it when it cuts; raise it when many small datagrams get lost).
+A non-blocking `send` takes everything at once, as on Windows; what the kernel's buffer does not hold waits in `tt_sock::snd_buf`.
+After `closesocket` it still arrives, even when the process is terminated right away: the first such rest starts one
+`titania --send-rest` for the process (`snd_rest_run`, `ws2_32_sock.cpp`), which gets every further rest over a channel. It holds nothing of the
+process but these sockets, gives a rest up (with a reset) after 30 s without progress, and ends when the process and its rests have.
+While a rest is kept the host socket has `SO_LINGER {1, 0}`, so a process that ends without `closesocket` resets the connection, as on Windows;
+`getsockopt` answers with the program's own value (`sock_linger`).
 One native reactor thread watches sockets with epoll for overlapped operations (events, IOCP,
 completion routines), `AcceptEx`/`ConnectEx`, `WSAEventSelect` and `WSAAsyncSelect`. Both select
 kinds share the network-event state (mask, events reported but not yet re-enabled by

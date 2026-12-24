@@ -182,6 +182,7 @@ struct alignas(64) tt_sock {
     size_t snd_len = 0, snd_off = 0;           /* length & read cursor in snd_buf (m) */
     size_t snd_buf_len = 0;                    /* atomic mirror of (snd_len - snd_off) for lock-free empty check */
     bool snd_shut_pending = false;             /* deferred shutdown(SHUT_WR) once snd_buf drains (m) */
+    linger snd_linger = {};                    /* while there is a snd_buf: SO_LINGER as the program set it, the host socket has {1, 0} (m) */
     bool dup_other_proc = false;               /* atomic: duplicated into another process (suppress local AFD_POLL_LOCAL_CLOSE) */
     int closing_by_closesocket = 0;            /* atomic: active closesocket() close count (suppress FD_CLOSE on closesocket) */
     bool dead = false;                         /* reset or error: no more readiness events */
@@ -222,6 +223,7 @@ struct alignas(64) tt_sock {
     std::deque<sock_op *> rq, wq;
     std::vector<sock_op *> accepted_ops;       /* AcceptEx ops moved to as->rq: kept cancellable via CancelIo/closesocket(ls) */
     std::deque<sock_op *> notes; bool note_armed = false;   /* SIO_ADDRESS_LIST_CHANGE waiting for IP Helper's next address change */
+    bool syn_limit = false;                    /* the host's TCP_USER_TIMEOUT is ours, for a connect under way (m; syn_limit_locked) */
     uint64_t connected_at_ms = 0;              /* atomic: 0 = not connected, else mono_ms() + 1 */
     struct tt_ws2::sock_notify *notify = nullptr;   /* ProcessSocketNotifications registration (m; holds a reference to o) */
     struct tt_ws2::afd_ent *afd_polls = nullptr; struct tt_ws2::afd_poll *afd_main = nullptr;   /* IOCTL_AFD_POLL requests watching it (ws2_32_afd.cpp, afd_lock) */
@@ -320,6 +322,7 @@ int attempt_xmit(tt_sock *s, sock_op *op, DWORD *st);
 extern __thread FARPROC blocking_hook;
 void close_retired_locked(tt_sock *s);
 void close_sock_fd(int fd, bool may_block);
+int sock_linger(tt_sock *s, int fd, linger *l, bool set);
 void op_mark_busy(sock_op *op);
 void op_clear_busy(sock_op *op);
 void cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std::vector<sock_op *> &out, bool &fin);
@@ -347,8 +350,10 @@ int host_rflags(int f);
 bool is_udp(const tt_sock *s);
 uint64_t mono_ms();
 int64_t mono_ns();
+void syn_limit_locked(tt_sock *s, bool on);
 inline void mark_connected_at(tt_sock *s)
 {
+    if (__builtin_expect(s->syn_limit, 0)) syn_limit_locked(s, false);
     __atomic_store_n(&s->connected_at_ms, mono_ms() + 1u, __ATOMIC_RELEASE);
 }
 inline void clear_connected_at(tt_sock *s)
