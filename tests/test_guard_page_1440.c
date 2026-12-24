@@ -275,10 +275,12 @@ static LONG CALLBACK chain_veh(EXCEPTION_POINTERS *p)
 static LONG WINAPI chain_filter(EXCEPTION_POINTERS *p) { (void)p; TerminateProcess(GetCurrentProcess(), FILTER_CALLED + hits); return 0; }
 static HANDLE good_called;
 static int __cdecl good(EXCEPTION_RECORD *r, void *f, CONTEXT *c, void *d) { (void)f; (void)c; (void)d; if (!(r->ExceptionFlags & 6)) SetEvent(good_called); return 1; }
-enum { DATA_PAGE, CODE_NOACCESS, CODE_READONLY, MEM_RW, MEM_RWX, MEM_NOACCESS, NOTHING, UNMAPPED, HEAP, VIEW_RWX, FUNCTION, MISALIGNED, IMAGE_VIEW, KINDS };
+enum { DATA_PAGE, CODE_NOACCESS, CODE_READONLY, MEM_RW, MEM_RWX, MEM_NOACCESS, NOTHING, UNMAPPED, HEAP, VIEW_RWX, FUNCTION, MISALIGNED, IMAGE_VIEW, IMAGE_NO_SEH, KINDS };
+enum { WITHOUT_NX, WITH_TABLE, NO_SEH };   /* copy_changed */
 static const char *const kinds[] = { "data page of the image", "code page without access", "code page READONLY", "VirtualAlloc READWRITE", "VirtualAlloc EXECUTE_READWRITE",
     "VirtualAlloc NOACCESS", "NULL", "address 9000", "heap", "view of a section with FILE_MAP_EXECUTE",
-    "a function", "a misaligned record", "view of an image" };
+    "a function", "a misaligned record", "view of an image", "image with NO_SEH" };
+static void copy_name(char *to, int how) { GetTempPathA(MAX_PATH, to); strcat(to, how == NO_SEH ? "test_guard_page_1440_noseh.exe" : how == WITH_TABLE ? "test_guard_page_1440_table.exe" : "test_guard_page_1440_nonx.exe"); }
 static int __cdecl counts(EXCEPTION_RECORD *r, void *f, CONTEXT *c, void *d) { (void)r; (void)f; (void)c; (void)d; hits++; return 1; }
 static int chain_child(int kind, int event, int second, int veh, int dep)
 {
@@ -305,6 +307,12 @@ static int chain_child(int kind, int event, int second, int veh, int dep)
         if (!hp) return 1;
         hp += hpass - (BYTE *)GetModuleHandleA(NULL);
         break;
+    case IMAGE_NO_SEH:
+        copy_name(me, NO_SEH);
+        hp = (BYTE *)LoadLibraryA(me);
+        if (!hp) return 1;
+        hp += hpass - (BYTE *)GetModuleHandleA(NULL);
+        break;
     }
     if (dep) {   /* turned on here: once, and for good */
         DWORD flags = 9; BOOL perm = 9;
@@ -326,19 +334,19 @@ static int chain_child(int kind, int event, int second, int veh, int dep)
     return GOES_ON;
 }
 /* this program without NXCOMPAT (a 32-bit one has no DEP then), or with a table of handlers */
-static void copy_changed(const char *me, char *to, BOOL table)
+static void copy_changed(const char *me, char *to, int how)
 {
     DWORD pe = 0, n, dir[2] = { (DWORD)((BYTE *)load_config - (BYTE *)GetModuleHandleA(NULL)), 64 };
     WORD flags = 0;
-    GetTempPathA(MAX_PATH, to); strcat(to, table ? "test_guard_page_1440_table.exe" : "test_guard_page_1440_nonx.exe");
+    copy_name(to, how);
     CHECK(CopyFileA(me, to, FALSE), "CopyFile: %lu", GetLastError());
     HANDLE f = CreateFileA(to, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
     SetFilePointer(f, 0x3C, NULL, FILE_BEGIN); ReadFile(f, &pe, 4, &n, NULL);
     SetFilePointer(f, pe + 24 + 70, NULL, FILE_BEGIN); ReadFile(f, &flags, 2, &n, NULL);
     CHECK(flags & IMAGE_DLLCHARACTERISTICS_NX_COMPAT, "the test itself is not linked with NXCOMPAT: %x", flags);
-    flags &= ~IMAGE_DLLCHARACTERISTICS_NX_COMPAT;
-    SetFilePointer(f, pe + 24 + (table ? 96 + 10 * 8 : 70), NULL, FILE_BEGIN);
-    CHECK(table ? WriteFile(f, dir, 8, &n, NULL) && n == 8 : WriteFile(f, &flags, 2, &n, NULL) && n == 2, "WriteFile: %lu", GetLastError());
+    flags = how == NO_SEH ? flags | IMAGE_DLLCHARACTERISTICS_NO_SEH : flags & ~IMAGE_DLLCHARACTERISTICS_NX_COMPAT;
+    SetFilePointer(f, pe + 24 + (how == WITH_TABLE ? 96 + 10 * 8 : 70), NULL, FILE_BEGIN);
+    CHECK(how == WITH_TABLE ? WriteFile(f, dir, 8, &n, NULL) && n == 8 : WriteFile(f, &flags, 2, &n, NULL) && n == 2, "WriteFile: %lu", GetLastError());
     CloseHandle(f);
 }
 static DWORD run_chain(const char *file, int kind, int event, int second, int veh, int dep)
@@ -375,7 +383,11 @@ static void test_chain(const char *me)
         got = run_chain(me, IMAGE_VIEW, 0, second, 1, 0);
         CHECK(got == FILTER_CALLED && WaitForSingleObject(good_called, 0) == WAIT_OBJECT_0, "view of an image, record %d: %lx", second + 1, got);
     }
-    copy_changed(me, other, TRUE);
+    copy_changed(me, other, NO_SEH);
+    got = run_chain(me, IMAGE_NO_SEH, 0, 1, 0, 0);   /* not recorded (GPR-8): the filter is asked */
+    CHECK(got == FILTER_CALLED && WaitForSingleObject(good_called, 0) == WAIT_OBJECT_0, "image with NO_SEH, record 2: %lx", got);
+    DeleteFileA(other);
+    copy_changed(me, other, WITH_TABLE);
     CHECK(seh_table[0] < seh_table[1], "the table is not in order");
     for (int second = 0; second < 2; second++) {
         got = run_chain(other, FUNCTION, 2 * second, second, 0, 0);
@@ -384,7 +396,7 @@ static void test_chain(const char *me)
     got = run_chain(other, CODE_NOACCESS, 0, 0, 2, 0);
     CHECK(got == FILTER_CALLED + 1 && WaitForSingleObject(good_called, 0) == WAIT_OBJECT_0, "in the table, its page is opened by the vectored handler: %lx", got);
     DeleteFileA(other);
-    copy_changed(me, other, FALSE);
+    copy_changed(me, other, WITHOUT_NX);
     static const struct { int kind, veh; } called[] = { { CODE_NOACCESS, 2 }, { MEM_NOACCESS, 2 }, { MEM_RWX, 0 }, { FUNCTION, 0 } };
     for (int i = 0; i < 4; i++) {
         got = run_chain(other, called[i].kind, 0, 0, called[i].veh, 0);

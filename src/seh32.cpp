@@ -1105,9 +1105,9 @@ extern "C" void tt_seh_fiber_free(void *raw) { ((seh32_fiber_state *)raw)->undos
 /* SafeSEH validation (Win11 RtlIsValidHandler): for handlers inside a loaded native PE32 image,
  * reject IMAGE_DLLCHARACTERISTICS_NO_SEH (0x0400) and verify membership in SEHandlerTable when present.
  * listed: a table names it (or it is a builtin's). in_image: it lies in a module. */
-static bool safeseh_valid(const void *handler, bool *listed, bool *in_image)
+static bool safeseh_valid(const void *handler, bool *listed, bool *in_image, bool *no_seh)
 {
-    return tt::with_module_by_addr(handler, [handler, listed, in_image](tt_module *m) -> bool {
+    return tt::with_module_by_addr(handler, [handler, listed, in_image, no_seh](tt_module *m) -> bool {
         *in_image = m != nullptr;
         *listed = m && m->builtin;
         if (!m || m->builtin || !m->base || m->size < 0x100) return true;
@@ -1117,7 +1117,7 @@ static bool safeseh_valid(const void *handler, bool *listed, bool *in_image)
         if (!tt_peek_u16(m->base + lfanew + 24u, &magic) || magic != 0x10Bu) return true;
         uint16_t dll_chars = 0;
         if (!tt_peek_u16(m->base + lfanew + 24u + 70u, &dll_chars)) return true;
-        if (dll_chars & 0x0400u /* IMAGE_DLLCHARACTERISTICS_NO_SEH */) return false;
+        if (dll_chars & 0x0400u /* IMAGE_DLLCHARACTERISTICS_NO_SEH */) { *no_seh = true; return false; }
         uint32_t ndirs = 0;
         if (!tt_peek_u32(m->base + lfanew + 24u + 92u, &ndirs) || ndirs <= 10u) return true;
         if (m->size - lfanew < 24u + 96u + 11u * 8u) return true;
@@ -1250,19 +1250,19 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
      * filter: the process ends with the code of the exception, the processor's int3 as 4000001F (recorded: q1440.chain.*, .chain2.*; bug:
      * address 0 was called, C0000005 whatever had been raised). The same for a later record whose handler is no code of an image or
      * not in its image's table, once the ones before it have been called (q1440bks27 chain.*.second_record, q1440.table.of_the_image_not_in_the_table.*).
-     * Without DEP the later one is not recorded: the filter is asked */
+     * Without DEP, or in an image with NO_SEH, the later one is not recorded: the filter is asked */
     for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {   /* (a NULL link: frame_ok fails it, EXCEPTION_STACK_INVALID) */
         void *next_raw = nullptr, *handler_raw = nullptr;
         const tt_undo_list::entry *u = __builtin_expect(tt_undos.top != tt_undos.e, 0) ? undo_entry(f, live) : nullptr;
         if (u && undo_kernel(*u, live)) { exit_code = 0xC000041Du /* STATUS_FATAL_USER_CALLBACK_EXCEPTION */; break; }
         live = std::max(live, (uintptr_t)f + 1);
         if (u) { f = (EXCEPTION_REGISTRATION_RECORD *)u->next; continue; }
-        bool listed = false, in_image = true;
+        bool listed = false, in_image = true, no_seh = false;
         if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next_raw) || !tt_peek_ptr(&f->Handler, &handler_raw) ||
-            !safeseh_valid(handler_raw, &listed, &in_image) || (!in_image && tt_program_nx && tt_vm_program_no_image(handler_raw))) {
+            !safeseh_valid(handler_raw, &listed, &in_image, &no_seh) || (!in_image && tt_program_nx && tt_vm_program_no_image(handler_raw))) {
             rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
             /* (on the stack and readable: it is misaligned, or its handler is not in the table or in memory of the program: heap, stack, VirtualAlloc, a view) */
-            if ((tt_program_nx || f == chain_head()) && frame_ok((EXCEPTION_REGISTRATION_RECORD *)((uintptr_t)f & ~(uintptr_t)3)) && tt_peek_ptr(&f->Handler, &handler_raw)) unhandled(rec, ctx, region.count, region.blocked, &orig_fp, int3 ? 0x4000001Fu : 0, TopFilter::Skip);
+            if (((tt_program_nx && !no_seh) || f == chain_head()) && frame_ok((EXCEPTION_REGISTRATION_RECORD *)((uintptr_t)f & ~(uintptr_t)3)) && tt_peek_ptr(&f->Handler, &handler_raw)) unhandled(rec, ctx, region.count, region.blocked, &orig_fp, int3 ? 0x4000001Fu : 0, TopFilter::Skip);
             break;
         }
         /* Match Win11 RtlDispatchException & tt_rtl_unwind_impl32: invoke valid frame f first;

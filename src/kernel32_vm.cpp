@@ -963,7 +963,7 @@ static bool range_in_allocation(region_node *n, uint8_t *a, size_t len, bool com
     }
     return cur >= end;
 }
-/* PAGE_GUARD on memory that has no region: blocks of the heap (glibc's), thread and fiber stacks, whatever the
+/* PAGE_GUARD on memory that has no region: stacks of host threads (a console handler runs on one), whatever else the
  * host mapped. VirtualProtect notes the range and the protection behind the guard here (mem_lock), so that the
  * first touch lifts it like any other guard page. Bug: such pages were made inaccessible and stayed so (no
  * region to take the guard from): every later access was an access violation, also malloc's own in the page. */
@@ -1273,7 +1273,9 @@ static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
         const bool committed = n && n->r.state == MEM_COMMIT;
         if (committed && (n->r.prot & 0x101)) continue;   /* (a guard page already, or PAGE_NOACCESS) */
         const DWORD prot = committed ? (n->r.prot & 0xFF) | 0x100 : 0x104 /* PAGE_READWRITE | PAGE_GUARD */;
-        if (!n || (!committed && n->r.state != MEM_RESERVE) || mprotect((void *)p, 4096, win_to_prot(prot)) != 0) {
+        const int access = win_to_prot(prot);
+        const bool closed = n && !committed && n->r.type == 0x20000;   /* (MEM_PRIVATE: a reserved page has no access already) */
+        if (!n || (!committed && n->r.state != MEM_RESERVE) || (!closed && mprotect((void *)p, 4096, access) != 0)) {
             if (p == next) return 0;
             break;
         }

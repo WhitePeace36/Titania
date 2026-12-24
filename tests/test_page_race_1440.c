@@ -142,6 +142,25 @@ static DWORD WINAPI churn(void *arg)
 /* a page in the middle of a fiber's stack, in the part that CreateFiberEx commits (only that part is, as recorded: sweep441 q1440.fiber.CreateFiberEx_*) */
 static BYTE *fiber_page; static void *main_fiber;
 static void CALLBACK fiber(void *arg) { (void)arg; fiber_page = (BYTE *)(((ULONG_PTR)&arg & ~(ULONG_PTR)0xFFF) - 0x40000); SwitchToFiber(main_fiber); }
+/* a page of the host's memory, which the table of VirtualAlloc does not hold: on the stack that a console handler runs on. The handler
+ * waits there until the end. OK: as private memory of the table the page could be committed again; it moves there: another one is needed here
+ * (a system DLL's header is an image in the table) */
+static BYTE *volatile handler_page; static HANDLE handler_runs;
+static BOOL WINAPI console_handler(DWORD event)
+{
+    handler_page = (BYTE *)(((ULONG_PTR)&event & ~(ULONG_PTR)0xFFF) - 0x10000);
+    SetEvent(handler_runs); Sleep(INFINITE);
+    return TRUE;
+}
+static BYTE *outside(void)
+{
+    MEMORY_BASIC_INFORMATION m = { 0 };
+    if (handler_page) return handler_page;
+    handler_runs = CreateEventW(NULL, TRUE, FALSE, NULL);
+    OK(SetConsoleCtrlHandler(console_handler, TRUE) && GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0) && !WaitForSingleObject(handler_runs, 5000));
+    OK(VirtualQuery(handler_page, &m, sizeof m) && m.State == MEM_COMMIT && m.Type == MEM_PRIVATE && !VirtualAlloc(handler_page, 0x1000, MEM_COMMIT, PAGE_READWRITE));
+    return handler_page;
+}
 static void *fiber_new(void)
 {
     void *f = CreateFiberEx(0x50000, 0x100000, 0, fiber, NULL);
@@ -192,6 +211,10 @@ static void closed(void)
     beside("fiber's stack, guard used up, READONLY, write", fiber_page, PAGE_READONLY, WRITE);
     protect(fiber_page, 0x1000, PAGE_READWRITE);
     DeleteFiber(f); ConvertFiberToThread();
+    BYTE *host = outside();
+    beside("host's memory, guard used up, NOACCESS, read", host, PAGE_NOACCESS, READ);
+    beside("host's memory, guard used up, READONLY, write", host, PAGE_READONLY, WRITE);
+    protect(host, 0x1000, PAGE_READWRITE);
     BYTE *awe = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE); OK(awe != NULL);
     beside("AWE window without a page, read", awe, 0, READ);
     VirtualFree(awe, 0, MEM_RELEASE);
@@ -239,15 +262,16 @@ static void guards(void)
     HANDLE m = CreateFileMappingW(f, NULL, PAGE_READWRITE, 0, 0, NULL); OK(m != NULL);
     for (int n = 2; n <= MOST; n += 2) {
         start(n);
-        for (int host = 0; host < 3; host++) {   /* the program's memory, its heap's, a fiber's stack */
+        for (int host = 0; host < 4; host++) {   /* the program's memory, its heap's, a fiber's stack, the host's */
             void *f = host == 2 ? fiber_new() : NULL;
-            BYTE *raw = f ? fiber_page : host ? HeapAlloc(GetProcessHeap(), 0, 0x3000) : VirtualAlloc(NULL, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            BYTE *raw = f ? fiber_page : host == 3 ? outside() : host ? HeapAlloc(GetProcessHeap(), 0, 0x3000) : VirtualAlloc(NULL, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             BYTE *p = (BYTE *)(((ULONG_PTR)raw + 0xFFF) & ~(ULONG_PTR)0xFFF);
             for (int what = READ; what <= WRITE; what++) {
                 for (int r = 0; r < ROUNDS; r++) { protect(p, 0x1000, PAGE_READWRITE | PAGE_GUARD); turn(n, what, p + 0x800, FALSE); }
-                expect(f ? "guard page in a fiber's stack" : host ? "guard page in the heap" : "guard page", n, 0, ROUNDS);
+                expect(f ? "guard page in a fiber's stack" : host == 3 ? "guard page in the host's memory" : host ? "guard page in the heap" : "guard page", n, 0, ROUNDS);
             }
             protect(p, 0x1000, PAGE_READWRITE);
+            if (host == 3) continue;
             if (f) { DeleteFiber(f); ConvertFiberToThread(); } else if (host) HeapFree(GetProcessHeap(), 0, raw); else VirtualFree(raw, 0, MEM_RELEASE);
         }
         BYTE *at = MapViewOfFile(m, FILE_MAP_COPY, 0, 0, 0); int lost = 0;
