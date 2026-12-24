@@ -2404,6 +2404,90 @@ struct builtin_eat_plan {
         return fwd_to[i] && !*fwd_to[i] ? export_forwarder(lname, ex[i]->name, buf, bufsz, &fwd) : fwd_to[i];
     }
 };
+/* Build-time sorted/filtered export tables for the 6 base/core DLLs (ntdll, kernelbase, kernel32, win32u,
+ * user32, gdi32), patched read-only into section "tt_base_eat" by gen/gen_base_eat.py. All code/data
+ * pointers are 32-bit offsets from __executable_start (PIE-safe, zero relocations, async-signal-safe). */
+enum : uint32_t {
+    BASE_EAT_MAGIC        = 0x54414542u,   /* "BEAT" */
+    BASE_EAT_VERSION      = 1u,
+    BASE_EAT_NDLLS        = 6u,
+    BASE_EAT_NO_FN        = 0xFFFFFFFFu,
+    BASE_EAT_CAP          = 896u * 1024u,
+    BASE_EAT_F_TABLE_DATA = 1u,            /* host-backed DATA export stored in .data table (dereferenced by find_export) */
+};
+static constexpr const char *const base_eat_dlls[BASE_EAT_NDLLS] = {
+    "ntdll", "kernelbase", "kernel32", "win32u", "user32", "gdi32"
+};
+struct base_eat_named {
+    uint32_t name_off;
+    uint32_t fn_off;          /* offset from __executable_start, or BASE_EAT_NO_FN for forwarder */
+    uint32_t slot;            /* 0-based slot in AddressOfFunctions[] (Windows ordinal - 1) */
+    uint32_t fwd_off;         /* offset into blob string pool, or 0 */
+    uint32_t same_fn_slot;    /* slot of earlier alias (ntdll Zw->Nt, gdi32 same-fn), or UINT32_MAX */
+    uint32_t rva[2];          /* exact EAT RVA: [0] stubs=false, [1] stubs=true (0 for forwarders) */
+    uint32_t flags;           /* BASE_EAT_F_* */
+};
+struct base_eat_ord {
+    uint32_t ordinal;
+    int32_t  alias_of;
+    uint32_t fn_off;
+};
+struct base_eat_alias {
+    uint32_t dst_slot;
+    uint32_t src_slot;
+};
+struct base_eat_tbl {
+    uint32_t idx;
+    uint32_t fn_off;
+};
+struct base_eat_dll {
+    uint32_t named_off, n_names;
+    uint32_t ord_off, n_ord_ex, n_ord_unique;
+    uint32_t sec_ord_off, n_sec_ord;       /* secondary ordinals.inc aliases (dst_slot <- src_slot) */
+    uint32_t tbl_off, n_tbl;               /* non-zero .data table entries for active mode (x64 stubs=1, i386 stubs=0) */
+    uint32_t num_funcs, strings;
+    uint32_t dir_span, thunk_span, pdata_span, table_span, reloc_span;   /* for gdi32's lazy_dir_measure */
+    uint32_t dir_rva[2], data_rva[2], table_rva[2];                      /* layout verification guards */
+    uint32_t pdata_or_reloc[2], lazy_sum[2];
+};
+struct base_eat_hdr {
+    uint32_t magic, version, total_size, arch_bits;
+    base_eat_dll dlls[BASE_EAT_NDLLS];
+};
+/* Emitted via asm so GCC never constant-folds reads from the zero placeholder before gen/gen_base_eat.py patches it. */
+__asm__(".pushsection tt_base_eat,\"aR\",@progbits\n"
+        ".balign 8\n"
+        "tt_base_eat_blob:\n"
+        ".zero 917504\n"
+        ".size tt_base_eat_blob, .-tt_base_eat_blob\n"
+        ".popsection\n");
+extern "C" const uint8_t tt_base_eat_blob[];
+static_assert(BASE_EAT_CAP == 917504u, "BASE_EAT_CAP matches .zero in tt_base_eat");
+static int base_eat_index(const char *lname)
+{
+    for (int i = 0; i < (int)BASE_EAT_NDLLS; i++)
+        if (!strcmp(lname, base_eat_dlls[i])) return i;
+    return -1;
+}
+static inline const base_eat_hdr *base_eat_header(void)
+{
+    const base_eat_hdr *h = (const base_eat_hdr *)(const void *)tt_base_eat_blob;
+    if (__builtin_expect(h->magic == BASE_EAT_MAGIC && h->version == BASE_EAT_VERSION &&
+                         h->arch_bits == (TT_64 ? 64u : 32u), 1))
+        return h;
+    return nullptr;
+}
+static inline const base_eat_dll *base_eat_find(const char *lname)
+{
+    const base_eat_hdr *h = base_eat_header();
+    if (!h) return nullptr;
+    int idx = base_eat_index(lname);
+    return idx >= 0 && h->dlls[idx].n_names ? &h->dlls[idx] : nullptr;
+}
+static inline const char *base_eat_str(uint32_t off) { return (const char *)(tt_base_eat_blob + off); }
+static inline void *base_eat_fn(uint32_t off) { return off == BASE_EAT_NO_FN ? nullptr : (void *)(__executable_start + off); }
+static void base_eat_dump(const char *out_path);
+static bool base_eat_verify(const char *lname);
 /* Collect, sort, deduplicate, and assign real Windows ordinal slots for builtin `lname` into a single
  * mmap'd scratch buffer (`plan.mem`, `plan.scratch`). Async-signal-safe (mmap only, no malloc/STL/locks).
  * Caller munmaps `plan.mem` of size `plan.scratch` on return true. */
@@ -2664,9 +2748,14 @@ void tt_lazy_dir_plans_end(void)   /* the main thread, its program loaded and no
     }
     if (__builtin_expect(dir_race[0], 0)) __atomic_store_n(&dir_race_step, 2, __ATOMIC_RELEASE);
 }
-/* `titania --check-exports`: GetProcAddress finds nothing at all in this builtin */
+/* `titania --check-exports`: GetProcAddress finds nothing at all in this builtin.
+ * Also drives build-time tt_base_eat generation (TITANIA_GEN_BASE_EAT) and parity verification. */
 bool tt_builtin_exports_nothing(const char *lname)
 {
+    if (const char *dump = getenv("TITANIA_GEN_BASE_EAT"))
+        base_eat_dump(dump);   /* writes blob and _exit(0) */
+    if (base_eat_index(lname) >= 0 && !base_eat_verify(lname))
+        return true;   /* fails --check-exports */
     builtin_eat_plan plan;
     if (!collect_builtin_exports(lname, plan)) return true;
     munmap(plan.mem, plan.scratch);
@@ -2691,8 +2780,21 @@ static size_t image_proc_count(const char *lname) { return image_procs_visit(lna
  * exportable code symbols (stays header-only, 4 KiB).
  * keep: gets the collected exports, for lazy_dir_fill; the caller unmaps them. */
 static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *thunk_span,
-                             uint32_t *pdata_span, uint32_t *table_span, uint32_t *reloc_span, builtin_eat_plan *keep)
+                             uint32_t *pdata_span, uint32_t *table_span, uint32_t *reloc_span, builtin_eat_plan *keep,
+                             bool skip_pre = false)
 {
+    if (!skip_pre) {
+        if (const base_eat_dll *pre = base_eat_find(lname)) {
+            if (pre->dir_span) {
+                *dir_span = pre->dir_span;
+                *thunk_span = pre->thunk_span;
+                *pdata_span = pre->pdata_span;
+                *table_span = pre->table_span;
+                *reloc_span = pre->reloc_span;
+                return true;
+            }
+        }
+    }
     builtin_eat_plan plan;
     if (!collect_builtin_exports(lname, plan)) return false;
     size_t n = plan.n_names, n_procs = image_proc_count(lname);
@@ -2797,12 +2899,13 @@ static inline uint32_t rdata_export_end(const builtin_layout &L)
 static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_stubs, uint8_t *dir, uint8_t *thunks,
                           uint8_t *pdata, uint32_t *pdata_used, uint8_t *table, bool relay = false, uint32_t image_base = 0,
                           uint8_t *reloc = nullptr, uint32_t *reloc_used = nullptr, bool sentinel_table = false,
-                          uint32_t *disk_sum = nullptr, const builtin_eat_plan *kept = nullptr)
+                          uint32_t *disk_sum = nullptr, const builtin_eat_plan *kept = nullptr, bool skip_pre = false)
 {
     if (pdata_used) *pdata_used = 0;
     if (reloc_used) *reloc_used = 0;
     if (disk_sum) *disk_sum = 0;
-    builtin_eat_plan plan;
+    const base_eat_dll *pre = (!kept && !skip_pre && (!dir_race[0] || strcmp(dir_race, lname))) ? base_eat_find(lname) : nullptr;
+    builtin_eat_plan plan = {};
     if (kept) {
         plan = *kept;
         if (__builtin_expect(dir_race[0], 0) && !strcmp(lname, dir_race) && (int)gettid() != dir_race_tid) {
@@ -2811,12 +2914,19 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             dir_race_wait(2, 1000);
         }
     }
-    else if (!collect_builtin_exports(lname, plan)) return false;
-    const tt_export **ex = plan.ex;
-    const size_t n = plan.n_names;
+    else if (!pre && !collect_builtin_exports(lname, plan)) return false;
+    const base_eat_named *p_named = pre ? (const base_eat_named *)(const void *)(tt_base_eat_blob + pre->named_off) : nullptr;
+    const base_eat_ord *p_ord = pre ? (const base_eat_ord *)(const void *)(tt_base_eat_blob + pre->ord_off) : nullptr;
+    auto ex_name = [&](size_t i) -> const char * { return pre ? base_eat_str(p_named[i].name_off) : plan.ex[i]->name; };
+    auto ex_fn = [&](size_t i) -> void * { return pre ? base_eat_fn(p_named[i].fn_off) : plan.ex[i]->fn; };
+    auto ex_slot = [&](size_t i) -> uint32_t { return pre ? p_named[i].slot : plan.slot[i]; };
+    auto ex_has_fwd = [&](size_t i) -> bool { return pre ? (p_named[i].fwd_off != 0) : (plan.fwd_to[i] != nullptr); };
+    const size_t n = pre ? (size_t)pre->n_names : plan.n_names;
     const size_t n_procs = image_proc_count(lname);
-    const size_t n_thunks = n + plan.n_ord_unique + n_procs;
-    const uint32_t num_funcs = plan.num_funcs;
+    const size_t n_ord_ex = pre ? (size_t)pre->n_ord_ex : plan.n_ord_ex;
+    const size_t n_thunks = n + (pre ? (size_t)pre->n_ord_unique : plan.n_ord_unique) + n_procs;
+    const uint32_t num_funcs = pre ? pre->num_funcs : plan.num_funcs;
+    const size_t plan_strings = pre ? (size_t)pre->strings : plan.strings;
     const bool is_base = is_base_dll(lname);
     const bool is_ntdll = !strcmp(lname, "ntdll"), is_user32 = !strcmp(lname, "user32");
     const char *dll_stem = eat_dll_stem(lname);
@@ -2833,6 +2943,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     const uint32_t ntb_rva = L.nt_body ? L.nt_body_rva : 0;
     const bool has_ext = lname_has_ext(dll_stem);
     char fbuf[160];
+    auto ex_fwd = [&](size_t i) -> const char * { return pre ? (p_named[i].fwd_off ? base_eat_str(p_named[i].fwd_off) : nullptr) : plan.forwarder(lname, i, fbuf, sizeof fbuf); };
+    (void)ex_has_fwd;
     constexpr size_t PTR = sizeof(void *);
     uint32_t funcs = at + sizeof(IMAGE_EXPORT_DIRECTORY);
     uint32_t names = funcs + 4u * num_funcs;
@@ -2840,7 +2952,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     uint32_t str = ords + 2u * (uint32_t)n;
     /* the base DLLs' full thunk span has a table slot each, so the procedure thunks in its last slots always fit */
     static_assert(LAZY_THUNK_SPAN / LAZY_THUNK * sizeof(void *) <= LAZY_TABLE);
-    bool ok = num_funcs && num_funcs <= 65536u && str - at + plan.strings <= span &&
+    bool ok = num_funcs && num_funcs <= 65536u && str - at + plan_strings <= span &&
               (n_thunks + (TT_64 ? 2u : 1u)) * LAZY_THUNK <= L.thunk_end - L.thunk_rva && n_thunks * PTR <= L.table_span &&
               (!n_procs || (L.thunk_end - L.thunk_rva) / LAZY_THUNK * PTR <= L.table_span);
     if (num_funcs && !ok) {
@@ -3053,8 +3165,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             for (uint32_t k = 0; k < nt_nstubs; k++) ssn_ex_idx[k] = -1;
             size_t ssn_matched = 0;
             for (size_t i = 0; i < n; i++) {
-                const char *en = ex[i]->name;
-                if (en[0] == 'N' && en[1] == 't' && is_code(ex[i]->fn) && !plan.fwd_to[i]) {
+                const char *en = ex_name(i);
+                if (en[0] == 'N' && en[1] == 't' && is_code(ex_fn(i)) && !ex_has_fwd(i)) {
                     int nargs = 0;
                     int ssn = tt_syscall_stub_info32(en, &nargs);
                     if (ssn < 0 && tt_str_is(en, "NtQuerySystemTime")) ssn = 0x005a;
@@ -3067,11 +3179,11 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             /* Count extra slots needed after 0..nt_nstubs-1 and verify total <= n before emitting. */
             size_t extra_slots = 0;
             for (size_t i = 0; i < n; i++) {
-                const char *en = ex[i]->name;
-                if (plan.fwd_to[i]) continue;
+                const char *en = ex_name(i);
+                if (ex_has_fwd(i)) continue;
                 if (tt_str_is(en, "LdrSystemDllInitBlock") || tt_str_is(en, "__wine_unix_call_dispatcher") ||
                     tt_str_is(en, "_fltused") || tt_str_is(en, "Wow64Transition")) continue;
-                if (!is_code(ex[i]->fn)) { extra_slots++; continue; }
+                if (!is_code(ex_fn(i))) { extra_slots++; continue; }
                 if (tt_str_is(en, "KiUserExceptionDispatcher") || tt_str_is(en, "KiFastSystemCallRet") ||
                     tt_str_is(en, "RtlUserThreadStart") || tt_str_is(en, "DbgBreakPoint") || tt_str_is(en, "DbgUserBreakPoint"))
                     continue;
@@ -3083,8 +3195,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                         bool found = false;
                         while (lo < hi) {
                             size_t mid = (lo + hi) / 2;
-                            int c = strcmp(ex[mid]->name, nt_alias);
-                            if (!c) { found = is_code(ex[mid]->fn); break; }
+                            int c = strcmp(ex_name(mid), nt_alias);
+                            if (!c) { found = is_code(ex_fn(mid)); break; }
                             if (c < 0) lo = mid + 1; else hi = mid;
                         }
                         if (found) continue;
@@ -3100,8 +3212,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             } else {
                 for (uint32_t k = 0; k < nt_nstubs; k++) {
                     if (ssn_ex_idx[k] >= 0) {
-                        const tt_export *e = ex[ssn_ex_idx[k]];
-                        emit_thunk(k, e->fn, e->name, 0);
+                        size_t idx = (size_t)ssn_ex_idx[k];
+                        emit_thunk(k, ex_fn(idx), ex_name(idx), 0);
                     } else {
                         emit_pad(k);
                     }
@@ -3114,19 +3226,19 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
 #endif
         for (size_t i = 0; i < n; i++) {
             uint32_t name_rva = at + (uint32_t)so, f = 0;
-            const char *en = ex[i]->name;
+            const char *en = ex_name(i);
             size_t nl = strlen(en) + 1;
             if (dir) memcpy(dir + so, en, nl);
             if (disk_sum) pe_sum_at(sum, at + so, en, nl);
             so += nl;
-            uint32_t s = plan.slot[i];
+            uint32_t s = ex_slot(i);
             uint16_t ord = (uint16_t)s;
-            void *fn = ex[i]->fn;
+            void *fn = ex_fn(i);
             if (tt_str_is(en, "DllGetVersion")) {
                 if (!strcmp(lname, "comctl32")) fn = (void *)tt_comctl32_v5_DllGetVersion;
                 else if (is_comctl32_v6_lname(lname)) fn = (void *)tt_comctl32_v6_DllGetVersion;
             }
-            const char *fwd = plan.forwarder(lname, i, fbuf, sizeof fbuf);
+            const char *fwd = ex_fwd(i);
             if (fwd) {
                 if (!nt_ssn_layout) emit_pad(i);
                 f = at + (uint32_t)so;
@@ -3188,35 +3300,42 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                     else if (tt_str_is(en, "DbgUserBreakPoint")) { f = ntb_rva + NT_BODY_USERBP_OFF; has_special = true; }
                     else if (tt_str_is(en, "DbgBreakPoint")) { f = ntb_rva + NT_BODY_DBGBP_OFF; has_special = true; }
                 }
-                /* Real Windows ntdll aliases Zw* directly to the exact same EAT RVA as Nt*. Since exports are sorted
-                 * alphabetically ('N' < 'Z'), Nt* is already in ex[0..i-1] and its RVA is already in funcs_arr. */
-                if (!has_special && is_ntdll && en[0] == 'Z' && en[1] == 'w' && en[2] >= 'A' && en[2] <= 'Z') {
-                    size_t lo = 0, hi = i;
-                    while (lo < hi) {
-                        size_t mid = (lo + hi) / 2;
-                        const char *m = ex[mid]->name;
-                        int c = m[0] != 'N' ? (int)(unsigned char)m[0] - 'N'
-                              : m[1] != 't' ? (int)(unsigned char)m[1] - 't'
-                              : strcmp(m + 2, en + 2);
-                        if (!c) {
-                            if (ex[mid]->fn == fn) {
-                                f = funcs_arr[plan.slot[mid]];
-                                has_special = true;
-                            }
-                            break;
-                        }
-                        if (c < 0) lo = mid + 1; else hi = mid;
-                    }
-                }
-                /* Non-base builtins: alias identical same-DLL code exports (e.g. winmm PlaySound == PlaySoundA)
-                 * to the exact same EAT RVA so GetProcAddress and EAT walks preserve Windows pointer identity. */
-                if (!is_base) {
-                    uint32_t h = (uint32_t)((uintptr_t)fn >> 4) * 0x9E3779B1u >> 7 & (plan.by_fn_size - 1);
-                    while (plan.by_fn[h] && ex[plan.by_fn[h] - 1]->fn != fn) h = (h + 1) & (plan.by_fn_size - 1);
-                    if (!plan.by_fn[h]) plan.by_fn[h] = (uint32_t)i + 1;
-                    else if (!has_special) {
-                        f = funcs_arr[plan.slot[plan.by_fn[h] - 1]];
+                if (pre) {
+                    if (!has_special && p_named[i].same_fn_slot != UINT32_MAX) {
+                        f = funcs_arr[p_named[i].same_fn_slot];
                         has_special = true;
+                    }
+                } else {
+                    /* Real Windows ntdll aliases Zw* directly to the exact same EAT RVA as Nt*. Since exports are sorted
+                     * alphabetically ('N' < 'Z'), Nt* is already in ex[0..i-1] and its RVA is already in funcs_arr. */
+                    if (!has_special && is_ntdll && en[0] == 'Z' && en[1] == 'w' && en[2] >= 'A' && en[2] <= 'Z') {
+                        size_t lo = 0, hi = i;
+                        while (lo < hi) {
+                            size_t mid = (lo + hi) / 2;
+                            const char *m = plan.ex[mid]->name;
+                            int c = m[0] != 'N' ? (int)(unsigned char)m[0] - 'N'
+                                  : m[1] != 't' ? (int)(unsigned char)m[1] - 't'
+                                  : strcmp(m + 2, en + 2);
+                            if (!c) {
+                                if (plan.ex[mid]->fn == fn) {
+                                    f = funcs_arr[plan.slot[mid]];
+                                    has_special = true;
+                                }
+                                break;
+                            }
+                            if (c < 0) lo = mid + 1; else hi = mid;
+                        }
+                    }
+                    /* Non-base builtins: alias identical same-DLL code exports (e.g. winmm PlaySound == PlaySoundA)
+                     * to the exact same EAT RVA so GetProcAddress and EAT walks preserve Windows pointer identity. */
+                    if (!is_base) {
+                        uint32_t h = (uint32_t)((uintptr_t)fn >> 4) * 0x9E3779B1u >> 7 & (plan.by_fn_size - 1);
+                        while (plan.by_fn[h] && plan.ex[plan.by_fn[h] - 1]->fn != fn) h = (h + 1) & (plan.by_fn_size - 1);
+                        if (!plan.by_fn[h]) plan.by_fn[h] = (uint32_t)i + 1;
+                        else if (!has_special) {
+                            f = funcs_arr[plan.slot[plan.by_fn[h] - 1]];
+                            has_special = true;
+                        }
                     }
                 }
                 if (has_special) {
@@ -3260,37 +3379,48 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         }
 #endif
         /* Secondary ordinals.inc aliases for the same named export (e.g. shell32!ReadCabinetState at #651 and #654). */
-        for (const auto *p = plan.own; p != plan.own_end; p++) {
-            const auto &o = *p;
-            if (!tt_str_is(o.dll, dll_stem)) continue;
-            size_t lo = 0, hi = n;
-            while (lo < hi) {
-                size_t mid = (lo + hi) / 2;
-                int c = strcmp(ex[mid]->name, o.name);
-                if (!c) {
-                    uint32_t s = (uint32_t)(o.ordinal - 1);
-                    if (s != plan.slot[mid] && s < num_funcs)
-                        funcs_arr[s] = funcs_arr[plan.slot[mid]];
-                    break;
+        if (pre) {
+            const base_eat_alias *sa = (const base_eat_alias *)(const void *)(tt_base_eat_blob + pre->sec_ord_off);
+            for (uint32_t k = 0; k < pre->n_sec_ord; k++)
+                if (sa[k].dst_slot < num_funcs && sa[k].src_slot < num_funcs)
+                    funcs_arr[sa[k].dst_slot] = funcs_arr[sa[k].src_slot];
+        } else {
+            for (const auto *p = plan.own; p != plan.own_end; p++) {
+                const auto &o = *p;
+                if (!tt_str_is(o.dll, dll_stem)) continue;
+                size_t lo = 0, hi = n;
+                while (lo < hi) {
+                    size_t mid = (lo + hi) / 2;
+                    int c = strcmp(plan.ex[mid]->name, o.name);
+                    if (!c) {
+                        uint32_t s = (uint32_t)(o.ordinal - 1);
+                        if (s != plan.slot[mid] && s < num_funcs)
+                            funcs_arr[s] = funcs_arr[plan.slot[mid]];
+                        break;
+                    }
+                    if (c < 0) lo = mid + 1; else hi = mid;
                 }
-                if (c < 0) lo = mid + 1; else hi = mid;
             }
         }
         /* Explicit "#N" TT_EXPORTS entries: alias matched named exports or emit ordinal-only thunks. */
         size_t ti = n;
-        for (size_t k = 0; k < plan.n_ord_ex; k++) {
-            uint32_t s = (uint32_t)(plan.ord_ex[k].ordinal - 1);
+        for (size_t k = 0; k < n_ord_ex; k++) {
+            uint32_t ord_num = pre ? p_ord[k].ordinal : (uint32_t)plan.ord_ex[k].ordinal;
+            int32_t alias_of = pre ? p_ord[k].alias_of : plan.ord_ex[k].alias_of;
+            void *ofn = pre ? base_eat_fn(p_ord[k].fn_off) : plan.ord_ex[k].fn;
+            uint32_t s = ord_num - 1u;
             if (s >= num_funcs) continue;
-            if (plan.ord_ex[k].alias_of >= 0) {
-                size_t j = (size_t)plan.ord_ex[k].alias_of;
-                if (s != plan.slot[j]) funcs_arr[s] = funcs_arr[plan.slot[j]];
-            } else if (!is_code(plan.ord_ex[k].fn)) {
+            if (alias_of >= 0) {
+                size_t j = (size_t)alias_of;
+                uint32_t js = ex_slot(j);
+                if (s != js) funcs_arr[s] = funcs_arr[js];
+            } else if (!is_code(ofn)) {
                 emit_pad(ti);
-                if (table && !sentinel_table) memcpy(table + PTR * ti, &plan.ord_ex[k].fn, PTR);
+                if (table && !sentinel_table) memcpy(table + PTR * ti, &ofn, PTR);
                 funcs_arr[s] = L.table_rva + (uint32_t)(ti * PTR);
                 ti++;
             } else {
-                funcs_arr[s] = emit_thunk(ti, plan.ord_ex[k].fn, nullptr, plan.ord_ex[k].ordinal);
+                funcs_arr[s] = emit_thunk(ti, ofn, nullptr, (WORD)ord_num);
                 ti++;
             }
         }
@@ -3462,7 +3592,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         if (disk_sum) *disk_sum = ok ? sum : 0;
     }
     if (funcs_arr) munmap(funcs_arr, funcs_map_sz);
-    if (!kept) munmap(plan.mem, plan.scratch);
+    if (!kept && !pre) munmap(plan.mem, plan.scratch);
     return ok;
 }
 /* The NT headers of a builtin's header page (in memory or the file's buffer): always at the offset builtin_headers
@@ -3843,7 +3973,8 @@ static void layout_rsrc(builtin_layout &L, uint32_t rsrc_size)
  *   .rsrc  (all but API sets): RT_VERSION, user32's RT_STRING, ntdll/kernelbase/kernel32's RT_MESSAGETABLE
  *   .reloc (i386): HIGHLOW relocations for .text thunks & nt_body
  *   .data  (last): ntdll/kernel32/win32u body pointer/data page + thunk function pointer table */
-static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_size = 0, builtin_eat_plan *keep = nullptr)
+static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_size = 0, builtin_eat_plan *keep = nullptr,
+                                int stubs_override = -1, bool skip_pre = false)
 {
     builtin_layout L = {};
     uint32_t thunk_span = 0, dir_span = 0, pdata_span = 0;
@@ -3855,7 +3986,7 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
         L.table_span = LAZY_TABLE;
         L.reloc_span = LAZY_RELOC;
     } else if (dir_slot) {
-        if (lazy_dir_measure(lname, &dir_span, &thunk_span, &pdata_span, &L.table_span, &L.reloc_span, keep))
+        if (lazy_dir_measure(lname, &dir_span, &thunk_span, &pdata_span, &L.table_span, &L.reloc_span, keep, skip_pre))
             L.dir = true;
     }
     if (!L.dir) { L.rsrc_rva = 0x1000; layout_rsrc(L, rsrc_size); return L; }   /* the header page [+ .rsrc] */
@@ -3865,7 +3996,11 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
     L.u32_data = !strcmp(lname, "user32");
 #ifdef __x86_64__
     extern bool tt_syscall_stubs_active(void);
-    L.stubs = stub_set(lname) >= 0 && tt_syscall_stubs_active();
+    L.stubs = stub_set(lname) >= 0 && (stubs_override >= 0 ? stubs_override != 0 : tt_syscall_stubs_active());
+#else
+    (void)stubs_override;
+#endif
+#ifdef __x86_64__
     if (L.stubs) {
         /* Place syscall stubs FIRST in .text (at LAZY_TEXT_AT, before export thunks) so all
          * Nt* / Zw* syscall stubs 0..NSYS-1 sit contiguously in ascending SSN order ahead of
@@ -3919,6 +4054,243 @@ static builtin_layout layout_with_rsrc(const char *lname, bool dir_slot, std::ve
         layout_rsrc(L, (uint32_t)rsrc.size());
     }
     return L;
+}
+/* Build-time serialization (gen/gen_base_eat.py) and --check-exports verification of tt_base_eat_blob. */
+static uint32_t base_eat_ptr_off(const void *fn, const char *ctx)
+{
+    if (!fn) return BASE_EAT_NO_FN;
+    uintptr_t off = (uintptr_t)fn - (uintptr_t)__executable_start;
+    if (!addr_in_titania(fn) || off >= (uintptr_t)BASE_EAT_NO_FN) {
+        fprintf(stderr, "gen_base_eat: %s pointer %p outside Titania image [%p, %p)\n", ctx, fn, (void *)__executable_start, (void *)_end);
+        _exit(1);
+    }
+    return (uint32_t)off;
+}
+static void base_eat_init_syscalls(void)
+{
+    static bool done;
+    if (done) return;
+    done = true;
+    setenv("TITANIA_SYSCALL_DISPATCH", "0", 1);
+    extern void tt_syscall_init(const char *exe);
+    tt_syscall_init(nullptr);
+}
+static void base_eat_dump(const char *out_path)
+{
+    base_eat_init_syscalls();
+    const uint64_t preferred_base = TT_64 ? 0x180000000ull : 0x10000000ull;
+    std::vector<uint8_t> blob(sizeof(base_eat_hdr), 0);
+    base_eat_hdr hdr = {};
+    hdr.magic = BASE_EAT_MAGIC;
+    hdr.version = BASE_EAT_VERSION;
+    hdr.arch_bits = TT_64 ? 64u : 32u;
+    auto add_str = [&](const char *s) -> uint32_t {
+        uint32_t off = (uint32_t)blob.size();
+        size_t len = strlen(s) + 1u;
+        blob.insert(blob.end(), (const uint8_t *)s, (const uint8_t *)s + len);
+        return off;
+    };
+    auto add_vec = [&](const void *data, size_t bytes) -> uint32_t {
+        if (!bytes) return 0u;
+        while (blob.size() & 3u) blob.push_back(0);
+        uint32_t off = (uint32_t)blob.size();
+        blob.insert(blob.end(), (const uint8_t *)data, (const uint8_t *)data + bytes);
+        return off;
+    };
+    for (uint32_t d = 0; d < BASE_EAT_NDLLS; d++) {
+        const char *lname = base_eat_dlls[d];
+        base_eat_dll &dh = hdr.dlls[d];
+        builtin_eat_plan plan;
+        if (!collect_builtin_exports(lname, plan)) {
+            fprintf(stderr, "gen_base_eat: collect_builtin_exports(%s) failed\n", lname);
+            _exit(1);
+        }
+        const bool is_ntdll = !strcmp(lname, "ntdll");
+        const bool is_base = is_base_dll(lname);
+        dh.n_names = (uint32_t)plan.n_names;
+        dh.n_ord_ex = (uint32_t)plan.n_ord_ex;
+        dh.n_ord_unique = (uint32_t)plan.n_ord_unique;
+        dh.num_funcs = plan.num_funcs;
+        dh.strings = (uint32_t)plan.strings;
+
+        std::vector<base_eat_named> named(plan.n_names);
+        std::unordered_map<void *, uint32_t> first_fn;
+        char fbuf[160];
+        for (size_t i = 0; i < plan.n_names; i++) {
+            const char *en = plan.ex[i]->name;
+            void *fn = plan.ex[i]->fn;
+            const char *fwd = plan.forwarder(lname, i, fbuf, sizeof fbuf);
+            named[i].name_off = add_str(en);
+            named[i].fn_off = fwd ? BASE_EAT_NO_FN : base_eat_ptr_off(fn, en);
+            named[i].slot = plan.slot[i];
+            named[i].fwd_off = fwd ? add_str(fwd) : 0u;
+            named[i].same_fn_slot = UINT32_MAX;
+            named[i].rva[0] = named[i].rva[1] = 0u;
+            named[i].flags = 0u;
+            if (!fwd && is_code(fn)) {
+                if (is_ntdll && en[0] == 'Z' && en[1] == 'w' && en[2] >= 'A' && en[2] <= 'Z') {
+                    size_t lo = 0, hi = i;
+                    while (lo < hi) {
+                        size_t mid = (lo + hi) / 2;
+                        const char *m = plan.ex[mid]->name;
+                        int c = m[0] != 'N' ? (int)(unsigned char)m[0] - 'N'
+                              : m[1] != 't' ? (int)(unsigned char)m[1] - 't'
+                              : strcmp(m + 2, en + 2);
+                        if (!c) {
+                            if (plan.ex[mid]->fn == fn) named[i].same_fn_slot = plan.slot[mid];
+                            break;
+                        }
+                        if (c < 0) lo = mid + 1; else hi = mid;
+                    }
+                } else if (!is_base) {
+                    auto it = first_fn.find(fn);
+                    if (it == first_fn.end()) first_fn.emplace(fn, plan.slot[i]);
+                    else named[i].same_fn_slot = it->second;
+                }
+            }
+        }
+        std::vector<base_eat_ord> ords(plan.n_ord_ex);
+        for (size_t k = 0; k < plan.n_ord_ex; k++) {
+            ords[k].ordinal = plan.ord_ex[k].ordinal;
+            ords[k].alias_of = plan.ord_ex[k].alias_of;
+            ords[k].fn_off = base_eat_ptr_off(plan.ord_ex[k].fn, lname);
+        }
+        std::vector<base_eat_alias> sec_ords;
+        const char *dll_stem = eat_dll_stem(lname);
+        for (const auto *p = plan.own; p != plan.own_end; p++) {
+            if (!tt_str_is(p->dll, dll_stem)) continue;
+            size_t lo = 0, hi = plan.n_names;
+            while (lo < hi) {
+                size_t mid = (lo + hi) / 2;
+                int c = strcmp(plan.ex[mid]->name, p->name);
+                if (!c) {
+                    uint32_t s = (uint32_t)(p->ordinal - 1);
+                    if (s != plan.slot[mid] && s < plan.num_funcs) sec_ords.push_back({ s, plan.slot[mid] });
+                    break;
+                }
+                if (c < 0) lo = mid + 1; else hi = mid;
+            }
+        }
+        std::vector<uint8_t> rsrc = builtin_rsrc_build(lname, 0);
+#ifdef __x86_64__
+        const int max_s = stub_set(lname) >= 0 ? 2 : 1;
+#else
+        const int max_s = 1;
+#endif
+        const int active_s = max_s - 1;
+        std::vector<base_eat_tbl> tbl;
+        for (int s = 0; s < max_s; s++) {
+            builtin_layout L = layout_of(lname, true, (uint32_t)rsrc.size(), nullptr, s, /*skip_pre=*/true);
+            if (s == 0 && !is_base) {
+                dh.dir_span = L.dir_end - L.dir_rva;
+                dh.thunk_span = L.thunk_end - L.thunk_rva;
+                dh.pdata_span = L.pdata_span;
+                dh.table_span = L.table_span;
+                dh.reloc_span = L.reloc_span;
+            }
+            dh.dir_rva[s] = L.dir_rva;
+            dh.data_rva[s] = L.data_rva;
+            dh.table_rva[s] = L.table_rva;
+            std::vector<uint8_t> dir(L.dir_end - L.dir_rva, 0);
+            uint32_t pdata_bytes = 0, reloc_bytes = 0, lazy_sum = 0;
+            if (!lazy_dir_fill(lname, L, L.stubs, dir.data(), nullptr, nullptr, &pdata_bytes, nullptr, false,
+                               (uint32_t)preferred_base, nullptr, &reloc_bytes, /*sentinel_table=*/true, &lazy_sum,
+                               &plan, /*skip_pre=*/true)) {
+                fprintf(stderr, "gen_base_eat: lazy_dir_fill(%s, s=%d) failed\n", lname, s);
+                _exit(1);
+            }
+            dh.pdata_or_reloc[s] = TT_64 ? pdata_bytes : reloc_bytes;
+            dh.lazy_sum[s] = lazy_sum;
+            const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(const void *)dir.data();
+            const uint32_t *funcs = (const uint32_t *)(const void *)(dir.data() + (ed->AddressOfFunctions - L.dir_rva));
+            for (size_t i = 0; i < plan.n_names; i++) {
+                if (named[i].fwd_off) continue;
+                uint32_t f = funcs[plan.slot[i]];
+                named[i].rva[s] = f;
+                if (f >= L.table_rva && f < L.table_rva + L.table_span) named[i].flags |= BASE_EAT_F_TABLE_DATA;
+            }
+            if (s == active_s) {
+                std::vector<uint8_t> tbuf(L.table_span, 0);
+                if (!lazy_dir_fill(lname, L, L.stubs, nullptr, nullptr, nullptr, nullptr, tbuf.data(), false,
+                                   (uint32_t)preferred_base, nullptr, nullptr, /*sentinel_table=*/false, nullptr,
+                                   &plan, /*skip_pre=*/true)) {
+                    fprintf(stderr, "gen_base_eat: lazy_dir_fill table(%s) failed\n", lname);
+                    _exit(1);
+                }
+                constexpr size_t PTR = sizeof(void *);
+                for (size_t k = 0; k * PTR + PTR <= tbuf.size(); k++) {
+                    void *p = nullptr;
+                    memcpy(&p, tbuf.data() + k * PTR, PTR);
+                    if (p) tbl.push_back({ (uint32_t)k, base_eat_ptr_off(p, lname) });
+                }
+            }
+        }
+        dh.named_off = add_vec(named.data(), named.size() * sizeof(base_eat_named));
+        dh.ord_off = add_vec(ords.data(), ords.size() * sizeof(base_eat_ord));
+        dh.sec_ord_off = add_vec(sec_ords.data(), sec_ords.size() * sizeof(base_eat_alias));
+        dh.n_sec_ord = (uint32_t)sec_ords.size();
+        dh.tbl_off = add_vec(tbl.data(), tbl.size() * sizeof(base_eat_tbl));
+        dh.n_tbl = (uint32_t)tbl.size();
+        munmap(plan.mem, plan.scratch);
+    }
+    hdr.total_size = (uint32_t)blob.size();
+    memcpy(blob.data(), &hdr, sizeof hdr);
+    if (blob.size() > BASE_EAT_CAP) {
+        fprintf(stderr, "gen_base_eat: blob size %zu exceeds BASE_EAT_CAP %u\n", blob.size(), BASE_EAT_CAP);
+        _exit(1);
+    }
+    int fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0 || !tt_write_all_fd(fd, blob.data(), blob.size())) {
+        fprintf(stderr, "gen_base_eat: write %s failed: %s\n", out_path, strerror(errno));
+        if (fd >= 0) close(fd);
+        _exit(1);
+    }
+    close(fd);
+    _exit(0);
+}
+static bool base_eat_verify(const char *lname)
+{
+    base_eat_init_syscalls();
+    const base_eat_dll *pre = base_eat_find(lname);
+    if (!pre) { printf("tt_base_eat not populated for %s (gen/gen_base_eat.py did not run)\n", lname); return false; }
+    builtin_eat_plan plan;
+    if (!collect_builtin_exports(lname, plan)) { printf("tt_base_eat: dynamic collect failed for %s\n", lname); return false; }
+    bool ok = pre->n_names == plan.n_names && pre->n_ord_ex == plan.n_ord_ex &&
+              pre->n_ord_unique == plan.n_ord_unique && pre->num_funcs == plan.num_funcs &&
+              pre->strings == plan.strings;
+    const base_eat_named *en = (const base_eat_named *)(const void *)(tt_base_eat_blob + pre->named_off);
+    char fbuf[160];
+    for (size_t i = 0; ok && i < plan.n_names; i++) {
+        const char *fwd = plan.forwarder(lname, i, fbuf, sizeof fbuf);
+        const char *pfwd = en[i].fwd_off ? base_eat_str(en[i].fwd_off) : nullptr;
+        if (strcmp(base_eat_str(en[i].name_off), plan.ex[i]->name) || en[i].slot != plan.slot[i] ||
+            (!fwd != !pfwd) || (fwd && strcmp(fwd, pfwd)) ||
+            (!fwd && base_eat_fn(en[i].fn_off) != plan.ex[i]->fn)) {
+            printf("tt_base_eat entry mismatch in %s at %zu (%s)\n", lname, i, plan.ex[i]->name);
+            ok = false;
+        }
+    }
+    const uint64_t preferred_base = TT_64 ? 0x180000000ull : 0x10000000ull;
+    std::vector<uint8_t> rsrc = builtin_rsrc_build(lname, 0);
+#ifdef __x86_64__
+    const int max_s = stub_set(lname) >= 0 ? 2 : 1;
+#else
+    const int max_s = 1;
+#endif
+    for (int s = 0; ok && s < max_s; s++) {
+        builtin_layout L = layout_of(lname, true, (uint32_t)rsrc.size(), nullptr, s, /*skip_pre=*/true);
+        uint32_t pdata_bytes = 0, reloc_bytes = 0, lazy_sum = 0;
+        if (!lazy_dir_fill(lname, L, L.stubs, nullptr, nullptr, nullptr, &pdata_bytes, nullptr, false,
+                           (uint32_t)preferred_base, nullptr, &reloc_bytes, /*sentinel_table=*/true, &lazy_sum,
+                           &plan, /*skip_pre=*/true) ||
+            pre->dir_rva[s] != L.dir_rva || pre->data_rva[s] != L.data_rva || pre->table_rva[s] != L.table_rva ||
+            pre->pdata_or_reloc[s] != (TT_64 ? pdata_bytes : reloc_bytes) || pre->lazy_sum[s] != lazy_sum) {
+            printf("tt_base_eat layout/checksum mismatch in %s (s=%d)\n", lname, s);
+            ok = false;
+        }
+    }
+    munmap(plan.mem, plan.scratch);
+    return ok;
 }
 #ifdef __x86_64__
 /* kernel32!GetProcAddress on x86-64 is code inside kernel32's image, as on Windows and in Wine, and imports, GetProcAddress
@@ -4585,24 +4957,87 @@ void tt_builtin_file_back_base_dlls(void)
         });
         if (!loc.found) continue;
         /* the layout the module was built with, never re-read from its header page (the program's to change) */
-        const lazy_dir *ld = nullptr;
+        lazy_dir *ld = nullptr;
         for (int i = 0, ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE); i < ldc && !ld; i++)
             if (lazy_dirs[i].base == loc.base) ld = &lazy_dirs[i];
         if (!ld || !ld->layout.dir) continue;
         const builtin_layout L = ld->layout;
-        tt_lazy_export_dir(loc.base + L.dir_rva, 1);
-        if (!tt_prefix || !*tt_prefix) continue;
         size_t map_len = L.data_rva ? L.data_rva : L.size;
-        if (map_len <= L.text_end || loc.size < map_len) continue;
-        char rel[64], path[PATH_MAX];
-        snprintf(rel, sizeof rel, "drive_c/windows/system32/%s.dll", n);
-        if (!*tt_prefix_path(path, sizeof path, NULL, rel)) continue;
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        int fd = -1;
+        struct stat st = {};
+        char path[PATH_MAX] = "";
+        if (tt_prefix && *tt_prefix && map_len > L.text_end && loc.size >= map_len) {
+            char rel[64];
+            snprintf(rel, sizeof rel, "drive_c/windows/system32/%s.dll", n);
+            if (*tt_prefix_path(path, sizeof path, NULL, rel)) {
+                fd = open(path, O_RDONLY | O_CLOEXEC);
+                /* the file holds the whole image (.data's sentinels last, Topic 525); only [0, map_len) is compared and mapped,
+                 * .data stays this module's filled table */
+                if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (size_t)st.st_size != L.size)) {
+                    close(fd);
+                    fd = -1;
+                }
+            }
+        }
+        extern int tt_builtin_image_proof(const char *lname, int fd, const struct stat &st, bool store);   /* builtin_programs.cpp */
+        const int proof = fd >= 0 ? tt_builtin_image_proof(n, fd, st, false) : -1;   /* 1: compared before, not changed since */
+        /* Fast path: verified system32 image on disk + unbuilt lazy dir + pre-built table -> fill ONLY .data table
+         * and mmap [0, map_len) directly from fd (skips building & discarding ~2 MiB of .text/.rdata/.pdata). */
+        const base_eat_dll *pre = (proof == 1 && !relay_enabled() && (!dir_race[0] || strcmp(dir_race, n)))
+                                  ? base_eat_find(n) : nullptr;
+        const int sidx = L.stubs ? 1 : 0;
+        if (pre && L.stubs == (stub_set(n) >= 0) &&
+            L.dir_rva == pre->dir_rva[sidx] && L.data_rva == pre->data_rva[sidx] && L.table_rva == pre->table_rva[sidx] &&
+            __atomic_load_n(&ld->state, __ATOMIC_ACQUIRE) == 0) {
+            void *probe = mmap(NULL, 0x1000, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, LAZY_TEXT_AT);
+            if (probe != MAP_FAILED) {
+                munmap(probe, 0x1000);
+                tt_nosuspend_enter();
+                int zero = 0;
+                if (__atomic_compare_exchange_n(&ld->state, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    uint8_t hdr[0x1000];
+                    memcpy(hdr, loc.base, sizeof hdr);
+                    bool ok = mprotect(ld->table, L.table_span, PROT_READ | PROT_WRITE) == 0;
+                    if (ok) {
+                        const base_eat_tbl *te = (const base_eat_tbl *)(const void *)(tt_base_eat_blob + pre->tbl_off);
+                        for (uint32_t k = 0; k < pre->n_tbl; k++) {
+                            void *fn = base_eat_fn(te[k].fn_off);
+                            memcpy(ld->table + sizeof(void *) * te[k].idx, &fn, sizeof fn);
+                        }
+                        void *r = mmap(loc.base, map_len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0);
+                        int e = r != loc.base ? errno : 0;
+                        close(fd);
+                        fd = -1;
+                        if (r != loc.base) {
+                            tt_log("file-back %s from %s failed: %s\n", loc.name, path, strerror(e));
+                            ok = false;
+                        } else {
+                            const uint32_t iat_lo = L.kb_imp_rva ? (L.kb_imp_rva + KB_IMP_IAT_OFF) : 0u;
+                            if (iat_lo) {
+                                uint64_t iat[KB_NT_SLOTS + 1] = {};
+                                for (uint32_t i = 0; i < KB_NT_SLOTS; i++) iat[i] = (uint64_t)(uintptr_t)kb_iat_addr(i);
+                                uint8_t *iat_pg = loc.base + (iat_lo & ~0xFFFu);
+                                if (mprotect(iat_pg, 0x1000, PROT_READ | PROT_WRITE) == 0)
+                                    memcpy(loc.base + iat_lo, iat, sizeof iat);
+                            }
+                            if (mprotect(loc.base, 0x1000, PROT_READ | PROT_WRITE) == 0) memcpy(loc.base, hdr, sizeof hdr);
+                            mprotect(loc.base, 0x1000, PROT_READ);
+                            if (map_len > L.dir_rva) mprotect(loc.base + L.dir_rva, map_len - L.dir_rva, PROT_READ);
+                        }
+                    }
+                    if (!ok) lazy_dir_build(*ld, false);
+                    __atomic_store_n(&ld->state, 2, __ATOMIC_RELEASE);
+                    __atomic_sub_fetch(&lazy_unbuilt_count, 1, __ATOMIC_ACQ_REL);
+                    syscall(SYS_futex, &ld->state, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+                    tt_nosuspend_leave();
+                    if (fd >= 0) close(fd);
+                    continue;
+                }
+                tt_nosuspend_leave();
+            }
+        }
+        tt_lazy_export_dir(loc.base + L.dir_rva, 1);
         if (fd < 0) continue;
-        struct stat st;
-        /* the file holds the whole image (.data's sentinels last, Topic 525); only [0, map_len) is compared and mapped,
-         * .data stays this module's filled table */
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (size_t)st.st_size != L.size) { close(fd); continue; }
         /* The file may be another runtime's or stale (write_image failed, kept or renamed one in between): its thunks
          * would jump through this table's wrong slots. Compare everything mapped but page 0 (restored from memory below)
          * and kernelbase's snapped read-only .rdata IAT slots (disk holds ILT RVAs, memory holds resolved ntdll VAs),
@@ -4611,8 +5046,6 @@ void tt_builtin_file_back_base_dlls(void)
         const uint32_t iat_lo = L.kb_imp_rva ? (L.kb_imp_rva + KB_IMP_IAT_OFF) : 0u;
         const uint32_t iat_hi = iat_lo ? (iat_lo + (uint32_t)sizeof saved_iat) : 0u;
         if (iat_lo) memcpy(saved_iat, loc.base + iat_lo, sizeof saved_iat);
-        extern int tt_builtin_image_proof(const char *lname, int fd, const struct stat &st, bool store);   /* builtin_programs.cpp */
-        const int proof = tt_builtin_image_proof(n, fd, st, false);   /* 1: compared before, not changed since */
         bool same = true;
         static uint8_t buf[0x10000];   /* main PE thread only, once per process */
         for (size_t at = LAZY_TEXT_AT; proof <= 0 && same && at < map_len; at += sizeof buf) {
@@ -5404,15 +5837,23 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         /* Measure exact .pdata (x64) / .reloc (i386) size and fold the on-disk bytes of the lazy sections into
          * disk_sum so page 0 carries exact DataDirectory sizes and exact Windows PE CheckSum matching disk. */
         uint32_t pdata_bytes = 0, reloc_bytes = 0, lazy_sum = 0;
-        const bool keep = lazy_dir_plans_on && is_base_dll(d.lname);
-        if (keep) collect_builtin_exports(d.lname, kept);
-        if (__builtin_expect(dir_race[0], 0) && !strcmp(d.lname, dir_race)) dir_race_tid = (int)gettid();
-        if (!lazy_dir_fill(d.lname, L, L.stubs, nullptr, nullptr, nullptr, &pdata_bytes, nullptr, false,
-                           (uint32_t)preferred_base, nullptr, &reloc_bytes, /*sentinel_table=*/true, &lazy_sum, kept.mem ? &kept : nullptr)) {
-            pdata_bytes = 0; reloc_bytes = 0; lazy_sum = 0;
+        const base_eat_dll *pre = (!dir_race[0] || strcmp(dir_race, d.lname)) ? base_eat_find(d.lname) : nullptr;
+        const int sidx = (TT_64 && L.stubs) ? 1 : 0;
+        if (pre && L.dir_rva == pre->dir_rva[sidx] && L.data_rva == pre->data_rva[sidx] && L.table_rva == pre->table_rva[sidx]) {
+            if (TT_64) pdata_bytes = pre->pdata_or_reloc[sidx];
+            else reloc_bytes = pre->pdata_or_reloc[sidx];
+            lazy_sum = pre->lazy_sum[sidx];
+        } else {
+            const bool keep = lazy_dir_plans_on && is_base_dll(d.lname);
+            if (keep) collect_builtin_exports(d.lname, kept);
+            if (__builtin_expect(dir_race[0], 0) && !strcmp(d.lname, dir_race)) dir_race_tid = (int)gettid();
+            if (!lazy_dir_fill(d.lname, L, L.stubs, nullptr, nullptr, nullptr, &pdata_bytes, nullptr, false,
+                               (uint32_t)preferred_base, nullptr, &reloc_bytes, /*sentinel_table=*/true, &lazy_sum, kept.mem ? &kept : nullptr)) {
+                pdata_bytes = 0; reloc_bytes = 0; lazy_sum = 0;
+            }
+            if (keep) lazy_dir_plans[lazy_dir_count] = kept;
+            else if (kept.mem) munmap(kept.mem, kept.scratch);
         }
-        if (keep) lazy_dir_plans[lazy_dir_count] = kept;
-        else if (kept.mem) munmap(kept.mem, kept.scratch);
 #ifdef __x86_64__
         (void)reloc_bytes;
         if (L.pdata_rva) {
@@ -8478,7 +8919,38 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
             return tt_builtin_lookup(m->name, lookup);
 #endif
         if (lookup && ld) {
-            lazy_dir_ensure(*ld, relay_enabled());
+            const bool want_relay = relay_enabled();
+            if (!want_relay && __atomic_load_n(&ld->state, __ATOMIC_ACQUIRE) != 2 &&
+                (!dir_race[0] || strcmp(dir_race, ld->lname))) {
+                if (const base_eat_dll *pre = base_eat_find(ld->lname)) {
+                    const int sidx =
+#ifdef __x86_64__
+                        (ld->layout.stubs && is_stub_base(ld->base + ld->layout.stubs_rva)) ? 1 : 0;
+#else
+                        0;
+#endif
+                    if (ld->layout.dir_rva == pre->dir_rva[sidx] &&
+                        ld->layout.data_rva == pre->data_rva[sidx] &&
+                        ld->layout.table_rva == pre->table_rva[sidx]) {
+                        const base_eat_named *en = (const base_eat_named *)(const void *)(tt_base_eat_blob + pre->named_off);
+                        int lo = 0, hi = (int)pre->n_names - 1;
+                        while (lo <= hi) {
+                            int mid = (lo + hi) / 2;
+                            int c = strcmp(lookup, base_eat_str(en[mid].name_off));
+                            if (!c) {
+                                if (en[mid].fwd_off)
+                                    return resolve_forwarder(m, base_eat_str(en[mid].fwd_off), depth);
+                                if (en[mid].flags & BASE_EAT_F_TABLE_DATA)
+                                    return base_eat_fn(en[mid].fn_off);
+                                return ld->base + en[mid].rva[sidx];
+                            }
+                            if (c < 0) hi = mid - 1; else lo = mid + 1;
+                        }
+                        goto after_eat_name_lookup;
+                    }
+                }
+            }
+            lazy_dir_ensure(*ld, want_relay);
             const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(const void *)(ld->base + ld->layout.dir_rva);
             if (ed->NumberOfNames) {
                 const DWORD *funcs = (const DWORD *)(const void *)(ld->base + ed->AddressOfFunctions);
@@ -8506,6 +8978,7 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
                 }
             }
         }
+after_eat_name_lookup:
         /* Builtin PE EAT ordinal lookup: resolve any populated slot in funcs[ordinal - ed->Base]
          * (matching Windows LdrGetProcedureAddressForCaller on the module's EAT; unpinned holes have RVA 0). */
         if (!name && ld && ordinal > 0) {

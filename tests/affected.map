@@ -11680,3 +11680,7 @@ src/gdi.cpp                   ^test_gfx_d3d_gdi_1440 gd2\b
 src/gdi_blit.cpp              ^test_gfx_d3d_gdi_1440 gd2\b
 src/gdi_draw.cpp              ^test_gfx_d3d_gdi_1440 gd2\b
 tests/test_gfx_d3d_gdi_1440.c ^test_gfx_d3d_gdi_1440\b
+
+src/loader.cpp                ^test_export_speed_1440\b
+gen/gen_base_eat.py           ^test_export_speed_1440\b
+tests/test_export_speed_1440.c ^test_export_speed_1440\b
