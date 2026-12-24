@@ -3077,7 +3077,10 @@ void tt_sock_destroy(tt_object *o)
 __thread FARPROC tt_ws2::blocking_hook;
 __thread bool tt_ws2::in_blocking, tt_ws2::cancel_blocking;
 bool tt_ws2::winsock2_caller() { return (BYTE)__atomic_load_n(&wsa_version, __ATOMIC_RELAXED) >= 2; }
-static pthread_mutex_t adopt_lock = PTHREAD_MUTEX_INITIALIZER;
+struct alignas(64) adopt_stripe { pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; };
+static adopt_stripe adopt_locks[16];
+static pthread_mutex_t &adopt_lock_of(const tt_object *o) { return adopt_locks[((uintptr_t)o >> 6) & 15].m; }
+extern void tt_sock_last_close(tt_object *o);
 static uint64_t next_sock_serial()
 {
     static uint64_t serials;
@@ -3095,89 +3098,85 @@ tt_sock *tt_ws2::sock_new(tt_object *o, int family, int type, int proto)
 tt_sock *tt_ws2::adopt(tt_object *o)
 {
     if (tt_sock *ex = __atomic_load_n(&o->u.file.sock, __ATOMIC_ACQUIRE)) return ex;
-    int fd = __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE);
-    struct stat st;
-    if (fd < 0 || fstat(fd, &st) || !S_ISSOCK(st.st_mode)) return nullptr;
-    int type = 0, proto = 0, acc = 0; socklen_t l = sizeof type;
-    getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &l); l = sizeof proto;
-    getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &l); l = sizeof acc;
-    getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &acc, &l);
-    sockaddr_storage ss{}; socklen_t sl = sizeof ss;
-    bool got_local = getsockname(fd, (sockaddr *)&ss, &sl) == 0;
-    int family = got_local ? ss.ss_family : AF_INET;
-    bool is_bound = false;
-    if (got_local) {
-        if (type == SOCK_RAW) {
-            /* Linux sets sin_port/sin6_port = htons(proto) on unbound SOCK_RAW sockets. */
-            if (family == AF_INET && sl >= sizeof(sockaddr_in)) is_bound = ((const sockaddr_in *)&ss)->sin_addr.s_addr != 0;
-            else if (family == AF_INET6 && sl >= sizeof(sockaddr_in6)) is_bound = !IN6_IS_ADDR_UNSPECIFIED(&((const sockaddr_in6 *)&ss)->sin6_addr);
-        } else if (family == AF_INET && sl >= sizeof(sockaddr_in)) is_bound = ((const sockaddr_in *)&ss)->sin_port != 0 || ((const sockaddr_in *)&ss)->sin_addr.s_addr != 0;
-        else if (family == AF_INET6 && sl >= sizeof(sockaddr_in6)) is_bound = ((const sockaddr_in6 *)&ss)->sin6_port != 0;
-        else if (family == AF_UNIX && sl > sizeof(sa_family_t)) is_bound = true;
-    }
-    if (!__atomic_load_n(&o->u.file.sock, __ATOMIC_ACQUIRE)) {
+    tt_sock *s = nullptr;
+    {
+        tt::ScopedLock lk(adopt_lock_of(o));
+        if (o->u.file.sock) return o->u.file.sock;
+        int fd = __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE);
+        struct stat st;
+        if (fd < 0 || fstat(fd, &st) || !S_ISSOCK(st.st_mode)) return nullptr;
+        int type = 0, proto = 0, acc = 0; socklen_t l = sizeof type;
+        getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &l); l = sizeof proto;
+        getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &l); l = sizeof acc;
+        getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &acc, &l);
+        sockaddr_storage ss{}; socklen_t sl = sizeof ss;
+        bool got_local = getsockname(fd, (sockaddr *)&ss, &sl) == 0;
+        int family = got_local ? ss.ss_family : AF_INET;
+        bool is_bound = false;
+        if (got_local) {
+            if (type == SOCK_RAW) {
+                /* Linux sets sin_port/sin6_port = htons(proto) on unbound SOCK_RAW sockets. */
+                if (family == AF_INET && sl >= sizeof(sockaddr_in)) is_bound = ((const sockaddr_in *)&ss)->sin_addr.s_addr != 0;
+                else if (family == AF_INET6 && sl >= sizeof(sockaddr_in6)) is_bound = !IN6_IS_ADDR_UNSPECIFIED(&((const sockaddr_in6 *)&ss)->sin6_addr);
+            } else if (family == AF_INET && sl >= sizeof(sockaddr_in)) is_bound = ((const sockaddr_in *)&ss)->sin_port != 0 || ((const sockaddr_in *)&ss)->sin_addr.s_addr != 0;
+            else if (family == AF_INET6 && sl >= sizeof(sockaddr_in6)) is_bound = ((const sockaddr_in6 *)&ss)->sin6_port != 0;
+            else if (family == AF_UNIX && sl > sizeof(sa_family_t)) is_bound = true;
+        }
         int fl = fcntl(fd, F_GETFL);
         if (fl >= 0 && !(fl & O_NONBLOCK)) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    }
-    /* Probe kernel-persisted socket state off adopt_lock so concurrent adoptions do not serialize on syscalls
-     * and readers never observe a half-initialized tt_sock. */
-    tt_sock *s = new tt_sock();
-    s->o = o; s->family = family; s->type = type; s->proto = proto;
-    s->sync_io = !o->u.file.overlapped;
-    __atomic_store_n(&s->dup_other_proc, true, __ATOMIC_RELAXED);
-    if (is_bound) __atomic_store_n(&s->bound_fd, fd, __ATOMIC_RELAXED);
-    struct timeval tv{}; l = sizeof tv;
-    if (!getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &l) && (tv.tv_sec > 0 || tv.tv_usec > 0))
-        s->rcv_ms = (DWORD)((uint64_t)tv.tv_sec * 1000u + (uint64_t)tv.tv_usec / 1000u);
-    tv = {}; l = sizeof tv;
-    if (!getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, &l) && (tv.tv_sec > 0 || tv.tv_usec > 0))
-        s->snd_ms = (DWORD)((uint64_t)tv.tv_sec * 1000u + (uint64_t)tv.tv_usec / 1000u);
-    int optv = 0; l = sizeof optv;
-    if (!getsockopt(fd, SOL_SOCKET, SO_BROADCAST, &optv, &l) && optv)
-        __atomic_store_n(&s->so_broadcast, true, __ATOMIC_RELAXED);
-    optv = 0; l = sizeof optv;
-    if (!getsockopt(fd, SOL_SOCKET, SO_OOBINLINE, &optv, &l) && optv)
-        __atomic_store_n(&s->oob_inline, true, __ATOMIC_RELAXED);
-    struct linger lg{}; l = sizeof lg;
-    if (!getsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, &l) && lg.l_onoff)
-        s->emu.push_back({ ((uint32_t)0xFFFFu << 16) ^ 0x0080u, (int)lg.l_onoff });
-    if (family == AF_INET) {
+        /* Build and populate tt_sock completely before publishing under per-object stripe lock so
+         * readers never observe a half-initialized tt_sock and concurrent closes cannot race FD reuse. */
+        s = new tt_sock();
+        s->o = o; s->family = family; s->type = type; s->proto = proto;
+        s->serial = next_sock_serial();
+        s->sync_io = !o->u.file.overlapped;
+        __atomic_store_n(&s->dup_other_proc, true, __ATOMIC_RELAXED);
+        if (is_bound) __atomic_store_n(&s->bound_fd, fd, __ATOMIC_RELAXED);
+        struct timeval tv{}; l = sizeof tv;
+        if (!getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &l) && (tv.tv_sec > 0 || tv.tv_usec > 0))
+            s->rcv_ms = (DWORD)((uint64_t)tv.tv_sec * 1000u + (uint64_t)tv.tv_usec / 1000u);
+        tv = {}; l = sizeof tv;
+        if (!getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, &l) && (tv.tv_sec > 0 || tv.tv_usec > 0))
+            s->snd_ms = (DWORD)((uint64_t)tv.tv_sec * 1000u + (uint64_t)tv.tv_usec / 1000u);
+        int optv = 0; l = sizeof optv;
+        if (!getsockopt(fd, SOL_SOCKET, SO_BROADCAST, &optv, &l) && optv)
+            __atomic_store_n(&s->so_broadcast, true, __ATOMIC_RELAXED);
         optv = 0; l = sizeof optv;
-        if (!getsockopt(fd, IPPROTO_IP, IP_RECVTOS, &optv, &l) && optv) s->rcv_opts |= 1;
-        if (type == SOCK_DGRAM) {
+        if (!getsockopt(fd, SOL_SOCKET, SO_OOBINLINE, &optv, &l) && optv)
+            __atomic_store_n(&s->oob_inline, true, __ATOMIC_RELAXED);
+        struct linger lg{}; l = sizeof lg;
+        if (!getsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, &l) && lg.l_onoff)
+            s->emu.push_back({ ((uint32_t)0xFFFFu << 16) ^ 0x0080u, (int)lg.l_onoff });
+        if (family == AF_INET) {
             optv = 0; l = sizeof optv;
-            if (!getsockopt(fd, IPPROTO_IP, IP_RECVERR, &optv, &l)) s->udp_connreset = optv != 0;
-        }
-    } else if (family == AF_INET6) {
-        optv = 0; l = sizeof optv;
-        if (!getsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &optv, &l) && optv) s->rcv_opts |= 4;
-        if (type == SOCK_DGRAM) {
+            if (!getsockopt(fd, IPPROTO_IP, IP_RECVTOS, &optv, &l) && optv) s->rcv_opts |= 1;
+            if (type == SOCK_DGRAM) {
+                optv = 0; l = sizeof optv;
+                if (!getsockopt(fd, IPPROTO_IP, IP_RECVERR, &optv, &l)) s->udp_connreset = optv != 0;
+            }
+        } else if (family == AF_INET6) {
             optv = 0; l = sizeof optv;
-            if (!getsockopt(fd, IPPROTO_IPV6, IPV6_RECVERR, &optv, &l)) s->udp_connreset = optv != 0;
+            if (!getsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &optv, &l) && optv) s->rcv_opts |= 4;
+            if (type == SOCK_DGRAM) {
+                optv = 0; l = sizeof optv;
+                if (!getsockopt(fd, IPPROTO_IPV6, IPV6_RECVERR, &optv, &l)) s->udp_connreset = optv != 0;
+            }
         }
+        sl = sizeof ss;
+        if (acc) s->state = ST_LISTENING;
+        else if (!getpeername(fd, (sockaddr *)&ss, &sl)) {
+            s->state = ST_CONNECTED; s->peer = ss; s->peer_len = sl;
+            if (type == SOCK_STREAM) {
+                struct pollfd pfd = { fd, 0, 0 };
+                if (poll(&pfd, 1, 0) >= 0 && !(pfd.revents & POLLERR) && send(fd, "", 0, MSG_NOSIGNAL) < 0 && errno == EPIPE)
+                    __atomic_store_n(&s->wr_shut, true, __ATOMIC_RELAXED);
+            }
+        } else s->state = ST_FRESH;
+        __atomic_store_n(&o->u.file.sock, s, __ATOMIC_SEQ_CST);
     }
-    sl = sizeof ss;
-    if (acc) s->state = ST_LISTENING;
-    else if (!getpeername(fd, (sockaddr *)&ss, &sl)) {
-        s->state = ST_CONNECTED; s->peer = ss; s->peer_len = sl;
-        if (type == SOCK_STREAM) {
-            struct pollfd pfd = { fd, 0, 0 };
-            if (poll(&pfd, 1, 0) >= 0 && !(pfd.revents & POLLERR) && send(fd, "", 0, MSG_NOSIGNAL) < 0 && errno == EPIPE)
-                __atomic_store_n(&s->wr_shut, true, __ATOMIC_RELAXED);
-        }
-    } else s->state = ST_FRESH;
-    tt_sock *winner;
-    {
-        tt::ScopedLock lk(adopt_lock);
-        winner = o->u.file.sock;
-        if (!winner) {
-            s->serial = next_sock_serial();
-            __atomic_store_n(&o->u.file.sock, s, __ATOMIC_RELEASE);
-            return s;
-        }
-    }
-    delete s;
-    return winner;
+    /* Dekker pair with tt_io_last_close: if the last handle closed while sock was still null, tear down now. */
+    if (__atomic_load_n(&o->handles, __ATOMIC_SEQ_CST) <= 0) tt_sock_last_close(o);
+    return s;
 }
 tt_thread *tt_ws2::tt_current_or_null() { return tt_thread_has_teb() ? tt_current() : nullptr; }
 /* the calling thread's tt_thread, remembered per host thread (tt_thread_has_teb makes two system

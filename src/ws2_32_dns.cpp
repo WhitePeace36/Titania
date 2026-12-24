@@ -285,10 +285,12 @@ constexpr uint64_t DNS_POSITIVE_MS = 30000, DNS_NEGATIVE_MS = 2000, DNS_RESOLV_C
 struct dns_entry { std::string key; uint64_t expires; int err; ws_addrinfo *res; };
 struct resolv_stamp {
     bool valid, exists;
-    dev_t dev; ino_t ino; off_t size; int64_t mtime_sec; long mtime_nsec;
+    dev_t dev; ino_t ino; off_t size;
+    int64_t mtime_sec, ctime_sec; long mtime_nsec, ctime_nsec;
     bool eq(const resolv_stamp &o) const {
         return exists == o.exists && dev == o.dev && ino == o.ino && size == o.size &&
-               mtime_sec == o.mtime_sec && mtime_nsec == o.mtime_nsec;
+               mtime_sec == o.mtime_sec && mtime_nsec == o.mtime_nsec &&
+               ctime_sec == o.ctime_sec && ctime_nsec == o.ctime_nsec;
     }
 };
 pthread_rwlock_t dns_lock = PTHREAD_RWLOCK_INITIALIZER;
@@ -318,17 +320,23 @@ static bool clone_ai(const ws_addrinfo *src, ws_addrinfo **out)
     return true;
 }
 static void dns_drop(dns_entry &e) { tt_freeaddrinfo(e.res); e.res = nullptr; e.key.clear(); e.expires = 0; }
-static void dns_check_resolv(uint64_t now)
+static resolv_stamp stat_resolv()
 {
-    uint64_t last = __atomic_load_n(&dns_resolv_checked_ms, __ATOMIC_ACQUIRE);
-    if (last && (int64_t)(now - last) >= 0 && now - last < DNS_RESOLV_CHECK_MS) return;
     struct stat st;
     resolv_stamp cur = {};
     cur.valid = true;
     if (stat("/etc/resolv.conf", &st) == 0) {
         cur.exists = true; cur.dev = st.st_dev; cur.ino = st.st_ino; cur.size = st.st_size;
         cur.mtime_sec = (int64_t)st.st_mtim.tv_sec; cur.mtime_nsec = st.st_mtim.tv_nsec;
+        cur.ctime_sec = (int64_t)st.st_ctim.tv_sec; cur.ctime_nsec = st.st_ctim.tv_nsec;
     }
+    return cur;
+}
+static void dns_check_resolv(uint64_t now)
+{
+    uint64_t last = __atomic_load_n(&dns_resolv_checked_ms, __ATOMIC_ACQUIRE);
+    if (last && (int64_t)(now - last) >= 0 && now - last < DNS_RESOLV_CHECK_MS) return;
+    resolv_stamp cur = stat_resolv();
     uint64_t stamp_ms = now ? now : 1;
     {
         tt::ScopedRdLock l(dns_lock);
@@ -339,7 +347,7 @@ static void dns_check_resolv(uint64_t now)
         }
     }
     tt::ScopedWrLock l(dns_lock);
-    if (__atomic_load_n(&dns_resolv_checked_ms, __ATOMIC_RELAXED) != last) return;
+    cur = stat_resolv();   /* re-stat under WrLock so concurrent RdLock CAS cannot drop a live edit */
     if (dns_resolv_stamp.valid && !dns_resolv_stamp.eq(cur)) {
         dns_gen++;
         for (dns_entry &e : dns_cache) if (!e.key.empty()) dns_drop(e);

@@ -405,9 +405,35 @@ static DWORD WINAPI adopt_racer(void *p)
     return 0;
 }
 
+typedef struct {
+    SOCKET h;
+    HANDLE go;
+    int use_closehandle;
+} adopt_close_ctx;
+
+static DWORD WINAPI adopt_prober_fn(void *p)
+{
+    adopt_close_ctx *c = (adopt_close_ctx *)p;
+    WaitForSingleObject(c->go, 5000);
+    struct sockaddr_in sa;
+    int sl = sizeof sa;
+    getsockname(c->h, (struct sockaddr *)&sa, &sl);
+    getpeername(c->h, (struct sockaddr *)&sa, &sl);
+    return 0;
+}
+
+static DWORD WINAPI adopt_closer_fn(void *p)
+{
+    adopt_close_ctx *c = (adopt_close_ctx *)p;
+    WaitForSingleObject(c->go, 5000);
+    if (c->use_closehandle) CloseHandle((HANDLE)c->h);
+    else closesocket(c->h);
+    return 0;
+}
+
 static int run_adopt_child(int argc, char **argv)
 {
-    if (argc < 7) { printf("FAIL adopt_child argc=%d\n", argc); return 1; }
+    if (argc < 11) { printf("FAIL adopt_child argc=%d\n", argc); return 1; }
     adopt_race_ctx ctx;
     memset(&ctx, 0, sizeof ctx);
     for (int i = 0; i < 5; i++) ctx.socks[i] = (SOCKET)(uintptr_t)strtoull(argv[2 + i], NULL, 16);
@@ -447,6 +473,30 @@ static int run_adopt_child(int argc, char **argv)
     len = sizeof peer; CHECK(getpeername(ctx.socks[4], (struct sockaddr *)&peer, &len) == 0 && peer.sin_family == AF_INET, "adopt sync peer4");
 
     for (int i = 0; i < 5; i++) closesocket(ctx.socks[i]);
+
+    /* Review #381 #1: concurrent adopt + closesocket/CloseHandle + FD reuse on 4 fresh inherited sockets */
+    for (int i = 0; i < 4; i++) {
+        adopt_close_ctx ac;
+        ac.h = (SOCKET)(uintptr_t)strtoull(argv[7 + i], NULL, 16);
+        ac.go = CreateEventW(NULL, TRUE, FALSE, NULL);
+        ac.use_closehandle = (i >= 2);
+        HANDLE t1 = CreateThread(NULL, 0, adopt_prober_fn, &ac, 0, NULL);
+        HANDLE t2 = CreateThread(NULL, 0, adopt_closer_fn, &ac, 0, NULL);
+        Sleep(2);
+        SetEvent(ac.go);
+        /* Immediately allocate & bind a fresh UDP socket to exercise host FD reuse */
+        SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        struct sockaddr_in ua = { 0 };
+        ua.sin_family = AF_INET;
+        ua.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(u != INVALID_SOCKET && bind(u, (struct sockaddr *)&ua, sizeof ua) == 0, "adopt reuse udp %d", i);
+        HANDLE pair[2] = { t1, t2 };
+        CHECK(WaitForMultipleObjects(2, pair, TRUE, 5000) == WAIT_OBJECT_0, "adopt close race join %d", i);
+        CloseHandle(t1); CloseHandle(t2); CloseHandle(ac.go);
+        u_long avail = 0xdeadbeefu;
+        CHECK(ioctlsocket(u, FIONREAD, &avail) == 0 && avail == 0, "adopt reuse udp %d spurious pkt avail=%lu", i, avail);
+        closesocket(u);
+    }
     return g_fail != 0;
 }
 
@@ -480,24 +530,33 @@ static void part_adopt(void)
     s_sync_s = accept(s_lis, NULL, NULL);
     CHECK(s_sync_s != INVALID_SOCKET, "sync accept");
 
-    SOCKET inh[5] = { s_c, s_s, s_lis, s_udp, s_sync_c };
-    for (int i = 0; i < 5; i++)
+    SOCKET race_c[4], race_s[4];
+    for (int i = 0; i < 4; i++) tcp_pair(&race_c[i], &race_s[i]);
+
+    SOCKET inh[9] = { s_c, s_s, s_lis, s_udp, s_sync_c, race_c[0], race_c[1], race_c[2], race_c[3] };
+    for (int i = 0; i < 9; i++)
         CHECK(SetHandleInformation((HANDLE)inh[i], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT), "inherit %d", i);
 
     char exe[MAX_PATH], cmd[1024];
     GetModuleFileNameA(NULL, exe, sizeof exe);
-    snprintf(cmd, sizeof cmd, "\"%s\" adopt_child %llx %llx %llx %llx %llx",
+    snprintf(cmd, sizeof cmd, "\"%s\" adopt_child %llx %llx %llx %llx %llx %llx %llx %llx %llx",
              exe,
              (unsigned long long)(uintptr_t)inh[0],
              (unsigned long long)(uintptr_t)inh[1],
              (unsigned long long)(uintptr_t)inh[2],
              (unsigned long long)(uintptr_t)inh[3],
-             (unsigned long long)(uintptr_t)inh[4]);
+             (unsigned long long)(uintptr_t)inh[4],
+             (unsigned long long)(uintptr_t)inh[5],
+             (unsigned long long)(uintptr_t)inh[6],
+             (unsigned long long)(uintptr_t)inh[7],
+             (unsigned long long)(uintptr_t)inh[8]);
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si); si.cb = sizeof si;
     memset(&pi, 0, sizeof pi);
     CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi), "spawn adopt_child");
+    /* Close parent's copies of race_c so child's close drops the last host FD and peer race_s sees EOF */
+    for (int i = 0; i < 4; i++) closesocket(race_c[i]);
     if (pi.hProcess) {
         CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0, "wait adopt_child");
         DWORD ec = 1;
@@ -505,6 +564,13 @@ static void part_adopt(void)
         CHECK(ec == 0, "adopt_child exit=%lu", (unsigned long)ec);
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
+    }
+    for (int i = 0; i < 4; i++) {
+        DWORD tv = 500;
+        setsockopt(race_s[i], SOL_SOCKET, SO_RCVTIMEO, (char *)&tv, sizeof tv);
+        char c;
+        CHECK(recv(race_s[i], &c, 1, 0) == 0, "adopt race peer %d expected EOF after child close", i);
+        closesocket(race_s[i]);
     }
     closesocket(s_c); closesocket(s_s); closesocket(s_lis); closesocket(s_udp);
     closesocket(s_sync_c); closesocket(s_sync_s);
@@ -523,6 +589,16 @@ static int resolve_v4(const char *host, uint32_t *ip_out)
         freeaddrinfo(res);
     }
     return r;
+}
+
+typedef struct { HANDLE go; uint32_t stale; volatile LONG bad; } dns_conc_ctx;
+static DWORD WINAPI dns_conc_worker(void *p)
+{
+    dns_conc_ctx *c = (dns_conc_ctx *)p;
+    WaitForSingleObject(c->go, 5000);
+    uint32_t ip = 0;
+    if (resolve_v4("ctime.titania.test", &ip) != 0 || ip <= c->stale || ip > c->stale + 8u) InterlockedIncrement(&c->bad);
+    return 0;
 }
 
 static void part_dns(void)
@@ -569,12 +645,37 @@ static void part_dns(void)
     CHECK(resolve_v4("switch.titania.test", &sip3) == 0 && sip3 == 0x7f000066u,
           "TMR-5 cache missed live /etc/resolv.conf change: got 0x%08x want 0x7f000066", sip3);
 
-    /* 4. Hot-path cached lookup burst stays fast (rate-limited stat) */
+    /* 4. Review #381 #2: mtime- and size-preserving /etc/resolv.conf update (only ctime changes) + concurrent lookups */
+    uint32_t cip1 = 0, cip2 = 0;
+    CHECK(resolve_v4("ctime.titania.test", &cip1) == 0 && cip1 == 0x7f0000c9u, "dns ctime q1 ip=0x%08x", cip1);
+    CHECK(resolve_v4("ctime.titania.test", &cip2) == 0 && cip2 == 0x7f0000c9u, "dns ctime cached ip=0x%08x", cip2);
+    char cflip[320], cflipped[320];
+    snprintf(cflip, sizeof cflip, "Z:%s/flip_ctime", dir);
+    snprintf(cflipped, sizeof cflipped, "Z:%s/flipped_ctime", dir);
+    HANDLE hcf = CreateFileA(cflip, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(hcf != INVALID_HANDLE_VALUE, "create flip_ctime trigger");
+    if (hcf != INVALID_HANDLE_VALUE) CloseHandle(hcf);
+    for (int k = 0; k < 100 && GetFileAttributesA(cflipped) == INVALID_FILE_ATTRIBUTES; k++) Sleep(20);
+    CHECK(GetFileAttributesA(cflipped) != INVALID_FILE_ATTRIBUTES, "resolv.conf ctime flip did not complete");
+    Sleep(150);
+    dns_conc_ctx dctx = { CreateEventW(NULL, TRUE, FALSE, NULL), 0x7f0000c9u, 0 };
+    HANDLE dth[4];
+    for (int i = 0; i < 4; i++) dth[i] = CreateThread(NULL, 0, dns_conc_worker, &dctx, 0, NULL);
+    Sleep(5);
+    SetEvent(dctx.go);
+    CHECK(WaitForMultipleObjects(4, dth, TRUE, 5000) == WAIT_OBJECT_0, "dns ctime concurrent join");
+    for (int i = 0; i < 4; i++) CloseHandle(dth[i]);
+    CloseHandle(dctx.go);
+    CHECK(dctx.bad == 0, "TMR-5 ctime/concurrent invalidation failed: bad=%ld (stale cache on mtime-preserving update)", dctx.bad);
+
+    /* 5. Hot-path cached lookup burst stays fast (rate-limited stat) */
+    uint32_t cached_ip = 0;
+    CHECK(resolve_v4("ctime.titania.test", &cached_ip) == 0 && cached_ip > 0x7f0000c9u, "dns cached_ip=0x%08x", cached_ip);
     ULONGLONG t0 = GetTickCount64();
     for (int i = 0; i < 2000; i++) {
         uint32_t hip = 0;
-        if (resolve_v4("switch.titania.test", &hip) != 0 || hip != 0x7f000066u) {
-            CHECK(0, "dns burst iter=%d ip=0x%08x", i, hip);
+        if (resolve_v4("ctime.titania.test", &hip) != 0 || hip != cached_ip) {
+            CHECK(0, "dns burst iter=%d ip=0x%08x want=0x%08x", i, hip, cached_ip);
             break;
         }
     }
