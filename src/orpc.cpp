@@ -31,6 +31,7 @@
 #include "util/io_threads.h"
 #include "util/random.h"
 #include "util/sent_messages.h"
+#include "util/unwind_undo.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -349,7 +350,7 @@ void drain(Apt *a, bool all, WPARAM upto = 0)
         if (a->q.empty() || (!all && (LONG_PTR)(a->q.front()->seq - upto) > 0)) { pthread_mutex_unlock(&a->lock); break; }
         Job *j = a->q.front(); a->q.pop_front();
         pthread_mutex_unlock(&a->lock);
-        { tt::AppCall app; j->fn(j->arg); }   /* the launch lock can be held */
+        j->fn(j->arg);
         if (!j->async) j->complete(1);
         j->unref();
     }
@@ -369,6 +370,8 @@ Apt *sta_here(void)
     if (my_apt) return my_apt;
     long id = tt_com_apartment();
     if (id <= 0 || tt_process_is_shutting_down()) return nullptr;   /* (a window's locks may belong to a thread that was ended) */
+    static __thread bool making;   /* a WH_CBT hook sees the window below made: its own COM call must not make another (CWR-3) */
+    if (making) return nullptr;
     static bool ole32_loaded;
     if (!__atomic_load_n(&ole32_loaded, __ATOMIC_ACQUIRE)) {
         if (tt_load_library("ole32.dll", nullptr))
@@ -380,8 +383,13 @@ Apt *sta_here(void)
     struct WNDCLASSW_ { UINT style; void *proc; int cbc, cbw; HINSTANCE inst; HICON icon; HCURSOR cur; HBRUSH bg; const WCHAR *menu, *name; } wc = {};
     wc.proc = (void *)apt_wndproc; wc.name = cls;
     fn<WORD (WINAPI *)(const WNDCLASSW_ *)>("user32", "RegisterClassW")(&wc);   /* fails harmlessly when registered */
-    a->hwnd = fn<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)>("user32", "CreateWindowExW")(
-        0, cls, name, 0, 0, 0, 0, 0, (HWND)(LONG_PTR)-3 /* HWND_MESSAGE */, nullptr, nullptr, nullptr);
+    {
+        tt::UnwindUndo on_unwind(&making, [](void *m) { *(bool *)m = false; });   /* the hook may longjmp */
+        making = true;
+        a->hwnd = fn<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)>("user32", "CreateWindowExW")(
+            0, cls, name, 0, 0, 0, 0, 0, (HWND)(LONG_PTR)-3 /* HWND_MESSAGE */, nullptr, nullptr, nullptr);
+        making = false;
+    }
     tt::ScopedLock l(apts_lock);
     apts.push_back(a);
     my_apt = a;
@@ -866,18 +874,11 @@ void pump_sent(void)
     static peek_t peek;
     if (!peek) peek = fn<peek_t>("user32", "PeekMessageW");
     struct { HWND h; UINT m; WPARAM w; LPARAM l; DWORD t; LONG x, y; DWORD priv; } msg;
-    tt::AppCall app;   /* the launch lock can be held */
     peek(&msg, nullptr, 0, 0, 0 /* PM_NOREMOVE */ | 0x00400000 /* PM_QS_SENDMESSAGE */);
 }
-/* the record a wait of this thread needs: none while no other thread can call into it or send to it (no message queue) */
-Apt *sta_for_wait(void) { return my_apt || !tt::can_get_sent_messages() ? my_apt : sta_here(); }
-/* one turn of a wait for a server that starts: an STA goes on with incoming calls and sent messages meanwhile, as in a call */
-void start_turn(void)
-{
-    if (!tt::can_get_sent_messages() || tt_com_apartment() <= 0) return;
-    orpc::run_sta_calls();
-    pump_sent();
-}
+/* the record a wait of this thread needs: none is made while no other thread can call into it or send to it (no message
+ * queue), nor with a region lock held (the launch lock: what is handled meanwhile runs the program's code) */
+Apt *sta_for_wait(void) { return my_apt || tt_nosuspend || !tt::can_get_sent_messages() ? my_apt : sta_here(); }
 /* a request and its reply; an STA thread runs calls into its apartment while it waits */
 HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint32_t method, uint32_t aux, Hdr *rh, Rd *rr, TConn **used)
 {
@@ -2035,7 +2036,6 @@ HRESULT service_class_object(const GUID &clsid, const WCHAR *svc_name, const GUI
         if (!fn<BOOL (WINAPI *)(HANDLE, Status *)>("advapi32", "QueryServiceStatus")(svc, &st) || st.state == 1 /* SERVICE_STOPPED */) {
             if (ms > 500) { TT_TRACE("COM: the service of {%08x-...} stopped before registering\n", clsid.d1); break; }
         }
-        start_turn();
         fn<void (WINAPI *)(DWORD)>("kernel32", "Sleep")(10);
     }
     fn<close_t>("advapi32", "CloseServiceHandle")(svc);
@@ -2067,16 +2067,10 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
      * Test hook (TITANIA_TEST_HOOKS=1, TT_TEST_COM_LAUNCH_MS=ms) */
     static const unsigned COM_LAUNCH_MS = 120000;
     static const unsigned limit_ms = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TT_TEST_COM_LAUNCH_MS"); return h && h[0] == '1' && n ? (unsigned)atoi(n) : COM_LAUNCH_MS; }();
-    sta_for_wait();   /* its window is made before the lock */
     /* one launch at a time per class (two clients must not start two servers) */
     std::string lp = cp + ".lock";
     tt::ScopedFlockFd lfk(open(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600));
-    const uint64_t lock_end = tt_monotonic_100ns() + (uint64_t)limit_ms * 10000u;
-    bool busy;
-    while ((busy = lfk.fd() >= 0 && lfk.lock_for(LOCK_EX, 10) && errno == EWOULDBLOCK) && tt_monotonic_100ns() < lock_end) {
-        start_turn();
-        if (ask_running(clsid, iid, out, &hr)) return hr;   /* asked before the lock is free: a message handled during our own launch can want the class, too */
-    }
+    const bool busy = lfk.fd() >= 0 && lfk.lock_for(LOCK_EX, limit_ms) && errno == EWOULDBLOCK;
     if (ask_running(clsid, iid, out, &hr)) return hr;   /* another client started it meanwhile */
     if (busy) { TT_TRACE("COM: another client still starts the server of {%08x-...}\n", clsid.d1); return CO_E_SERVER_EXEC_FAILURE_; }
     const uint64_t end = tt_monotonic_100ns() + (uint64_t)limit_ms * 10000u;
@@ -2114,7 +2108,6 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
             if (!access(mine.c_str(), F_OK)) { hr = ask_class(pi.pid, clsid, iid, out); break; }
             if (!wait(pi.process, ms < 100 ? 1 : 10)) { TT_TRACE("COM: the server of {%08x-...} exited before registering\n", clsid.d1); exited = true; break; }
             ms += ms < 100 ? 1 : 10;
-            start_turn();
         }
         close_h(pi.process);
         close_h(pi.thread);
