@@ -597,6 +597,7 @@ static void decode_pcm_adpcm(Voice *v, const SrcFormat &f, const BYTE *data, UIN
  * Each decode chunk runs unlocked under dsp_busy == v, committing qb.pos under lock before clearing dsp_busy. */
 bool Engine::decode(Voice *v, UINT32 need)
 {
+    UINT32 empty = 0;   /* reads that gave no frame */
     while (v->rs.frames < need && !v->q.empty() && !v->dead && !quit) {
         QBuf &qb = v->q.front();
         void *ctx = qb.b.pContext;
@@ -640,12 +641,15 @@ bool Engine::decode(Voice *v, UINT32 need)
                     qb2.total = qb2.play_end = qb2.pos + got;
                     if (qb2.loop_end > qb2.total) qb2.loop_end = qb2.total;
                     if (qb2.loop_begin >= qb2.loop_end) qb2.loop_begin = 0;
+                    if (!qb2.loop_end) qb2.b.LoopCount = 0;   /* nothing to loop (a loop for ever never came out of this pass) */
                 }
                 qb2.pos += got;
             }
             clear_busy(&dsp_busy);
             if (v->dead || quit) return false;
             if (err) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnVoiceError(ctx, (HRESULT)0x88960002 /* XAUDIO2_E_XMA_DECODER_ERROR */); });
+            /* OnBufferEnd may submit a broken buffer again and again: the pass goes on without this voice */
+            if (!got && ++empty == XAUDIO2_MAX_QUEUED_BUFFERS) return true;
             continue;
         }
         if (looping) {   /* end of the loop region */
