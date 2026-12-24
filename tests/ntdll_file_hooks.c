@@ -263,6 +263,10 @@ int main(void)
 
     CHECK(FlushFileBuffers(h) && n_flush == 1);
     CHECK(CloseHandle(h) && n_close == 1 && g_vfs == NULL);
+    /* TRUNCATE_EXISTING wants GENERIC_WRITE before any system call, the file keeps its content (bug: with GENERIC_ALL it was emptied; read below) */
+    const int c0 = n_create;
+    SetLastError(0);
+    CHECK(CreateFileW(path, GENERIC_ALL, 0, NULL, TRUNCATE_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER && n_create == c0);
 
     /* a rename: the hook gets the whole counted NT path, whatever the program wrote as FileNameLength (here the number of characters) */
     {

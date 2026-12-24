@@ -3444,6 +3444,42 @@ static int test_sync_fail(void)
 static void lock_cross(void) { test_lock_cross_process(); }
 static void lock_io(void) { test_lock_io_cross_process(); }
 static void file_ids(void) { test_file_ids(); }
+/* TRUNCATE_EXISTING wants the GENERIC_WRITE bit itself, before the file is looked up; refused, the file keeps its content (recorded: run22
+ * p42_sweep345, q1440.trunc.*. Bug: CreateFileW emptied it: GCC had split the function, so that the program counted as Titania itself) */
+static void truncate_read(void)
+{
+    static const struct { DWORD access; BOOL opens; } rows[] = {
+        { GENERIC_READ, FALSE }, { GENERIC_WRITE, TRUE }, { FILE_WRITE_DATA, FALSE }, { FILE_APPEND_DATA, FALSE }, { GENERIC_ALL, FALSE }, { DELETE, FALSE },
+        { 0, FALSE }, { GENERIC_EXECUTE, FALSE }, { GENERIC_READ | FILE_WRITE_DATA, FALSE }, { GENERIC_READ | GENERIC_WRITE, TRUE },
+        { MAXIMUM_ALLOWED, FALSE }, { FILE_WRITE_ATTRIBUTES, FALSE }, { FILE_GENERIC_WRITE, FALSE },
+    };
+    static const DWORD how[] = { TRUNCATE_EXISTING, CREATE_ALWAYS, OPEN_ALWAYS };
+    for (unsigned i = 0; i < 2 * 3 * sizeof rows / sizeof *rows; i++) {
+        const DWORD access = rows[i / 6].access, disposition = how[i / 2 % 3];
+        const BOOL ansi = i & 1, opens = disposition != TRUNCATE_EXISTING || rows[i / 6].opens;
+        const DWORD want = !opens ? ERROR_INVALID_PARAMETER : disposition == TRUNCATE_EXISTING ? 0 : ERROR_ALREADY_EXISTS;
+        const DWORD size = opens && disposition != OPEN_ALWAYS ? 0 : 5;
+        HANDLE h = CreateFileW(L"truncread.bin", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        DWORD n = 0;
+        RCHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, "12345", 5, &n, NULL) && n == 5);
+        CloseHandle(h);
+        SetLastError(0);
+        h = ansi ? CreateFileA("truncread.bin", access, 7, NULL, disposition, 0, NULL) : CreateFileW(L"truncread.bin", access, 7, NULL, disposition, 0, NULL);
+        const DWORD e = GetLastError();
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        WIN32_FILE_ATTRIBUTE_DATA d = { 0 };
+        RCHECK(GetFileAttributesExA("truncread.bin", GetFileExInfoStandard, &d));
+        if ((h != INVALID_HANDLE_VALUE) != opens || e != want || d.nFileSizeLow != size) {
+            printf("FAIL: CreateFile%c, access %08lx, disposition %lu: %s, error %lu (%lu), size %lu (%lu)\n", ansi ? 'A' : 'W', access, disposition,
+                   h == INVALID_HANDLE_VALUE ? "refused" : "opened", e, want, d.nFileSizeLow, size);
+            rfails++;
+        }
+    }
+    RCHECK(DeleteFileA("truncread.bin"));
+    SetLastError(0);
+    RCHECK(CreateFileW(L"truncread.bin", GENERIC_READ, 7, NULL, TRUNCATE_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    RCHECK(CreateFileW(L"truncread.bin", GENERIC_WRITE, 7, NULL, TRUNCATE_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+}
 int main(int argc, char **argv) {
     if (argc > 1 && (!strncmp(argv[1], "share-", 6) || !strcmp(argv[1], "lock-try") || !strcmp(argv[1], "io-try") || !strcmp(argv[1], "lock-hold") || !strcmp(argv[1], "susp-io") || !strcmp(argv[1], "lock-spin"))) return share_child(argc, argv);
     if (argc > 2 && !strcmp(argv[1], "fartime")) {   /* run_tests.sh: a directory with host-set far times */
@@ -3469,8 +3505,8 @@ int main(int argc, char **argv) {
         return r;
     }
     static const struct part side[] = { PART(suspended_io_1), PART(suspended_io_2), PART(test_lock_review_fixes), PART(lock_cross),
-                                        PART(lock_io), PART(file_ids) };
-    if (!parts(side, 6, &rfails)) { if (!rfails) printf("FILES OK\n"); return rfails; }
+                                        PART(lock_io), PART(file_ids), PART(truncate_read) };
+    if (!parts(side, 7, &rfails)) { if (!rfails) printf("FILES OK\n"); return rfails; }
     char tmp[MAX_PATH]; GetTempPathA(sizeof tmp, tmp); printf("temp=%s\n", tmp);
     CreateDirectoryA("C:\\titania_test", NULL);
     HANDLE h = CreateFileA("C:\\titania_test\\Data.TXT", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);

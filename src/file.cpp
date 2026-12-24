@@ -1267,8 +1267,8 @@ static __attribute__((noinline)) WINAPI HANDLE create_file_via_nt(void *fn, cons
         free(p);
         return h;
     }
-    if (disp == TRUNCATE_EXISTING && strict_trunc && !(acc & (GENERIC_WRITE | GENERIC_ALL | 2u /* FILE_WRITE_DATA */))) {
-        set_file_win_err(ERROR_ACCESS_DENIED);
+    if (disp == TRUNCATE_EXISTING && strict_trunc && !(acc & GENERIC_WRITE)) {   /* as in create_file_impl */
+        set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D);
         return INVALID_HANDLE_VALUE;
     }
     struct oa_t { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
@@ -1612,7 +1612,7 @@ void tt_diag_dump_open_files(const char *reason)
         }
     }
 }
-static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t)
+static WINAPI __attribute__((noipa)) HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t)   /* noipa: split by GCC it takes itself for its caller (audit_guardrails.py, check 47) */
 {
     (void)t;
     if (d < 1 || d > 5) { set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D); return INVALID_HANDLE_VALUE; }
