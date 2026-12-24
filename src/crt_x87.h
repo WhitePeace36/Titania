@@ -70,7 +70,8 @@ struct __attribute__((unused)) X87ReadRounding {
 /* The host said ERANGE for num and gave r: what Windows gives in that rounding mode (Win11 26100, sweep315 read.*). Too large is
  * infinity in every mode (the host: the largest value where it rounds down). What is far below the smallest denormal is 0, also
  * where the mode rounds away from 0: the UCRT's source shifts its digits, one bit more than T has, out of 64 bits. To nearest that
- * is half the smallest denormal; asked here, because the host rounds such a result by MXCSR. */
+ * is half the smallest denormal; asked here, because the host rounds such a result by MXCSR. (Not "v <= low": strtold rounds a
+ * text just above the half to the half, and for the half itself the host gives 0.) */
 template <class T> [[gnu::noinline, gnu::cold, maybe_unused]] static T crt_out_of_range(T r, const char *num, unsigned mode)
 {
     if (r > 1 || r < -1) return copysign(std::numeric_limits<T>::infinity(), r);
@@ -78,7 +79,7 @@ template <class T> [[gnu::noinline, gnu::cold, maybe_unused]] static T crt_out_o
         constexpr T least = std::numeric_limits<T>::denorm_min();
         if (r != least && r != -least) return r;
         long double v = fabsl(strtold(num, nullptr)), low = mode ? ldexpl(least, std::numeric_limits<T>::digits - 63) : (long double)least / 2;
-        if (mode ? v < low : v <= low) return copysign((T)0, r);
+        if (v < low) return copysign((T)0, r);
     }
     return r;
 }
