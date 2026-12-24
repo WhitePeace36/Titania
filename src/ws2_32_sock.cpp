@@ -41,6 +41,17 @@ static __attribute__((noinline, cold)) void provider_load(void)
     /* by its path, not under the program's search rules (SetDefaultDllDirectories) */
     if (tt_thread_has_teb() && !__atomic_exchange_n(&provider_loaded, true, __ATOMIC_ACQ_REL)) tt_load_library("C:\\windows\\system32\\mswsock.dll", nullptr);
 }
+/* Windows' SO_RCVBUF counts the bytes of the waiting datagrams (run 24 q1440.udp.*: 1311 of 100 bytes in 131072), Linux about 800 more
+ * for each and allows twice the value: five times as much holds datagrams of 100 bytes. The host's net.core.rmem_max cuts it. Never less than now. */
+static int udp_rcvbuf(int fd, int v)
+{
+    int cur = 0, want = v > INT_MAX / 10 ? INT_MAX / 2 : v * 5; socklen_t n = sizeof cur;
+    if (!getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &cur, &n) && want <= cur / 2) return 0;
+    int rc = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &want, sizeof want);
+    if (__builtin_expect(tt_debug, 0) && !rc && !getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &cur, &n) && cur / 2 < want)
+        TT_TRACE("SO_RCVBUF %d: the host's net.core.rmem_max allows %d of %d bytes, many small datagrams may be lost\n", v, cur / 2, want);
+    return rc;
+}
 static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFOW_ *info, unsigned g, DWORD flags)
 {
     if (not_started()) return INVALID_SOCKET;
@@ -78,7 +89,14 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
     if (family == AF_INET6) { int on = 1; setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on); }   /* Windows sockets are v6-only by default */
     ttl_default(fd, family);
     if (!proto) { socklen_t l = sizeof proto; getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &l); }
-    if (type == SOCK_DGRAM && proto == IPPROTO_UDP && (family == AF_INET || family == AF_INET6)) udp_recverr(fd, family, true);   /* SIO_UDP_CONNRESET is on */
+    if (type == SOCK_DGRAM && proto == IPPROTO_UDP && (family == AF_INET || family == AF_INET6)) {
+        udp_recverr(fd, family, true);   /* SIO_UDP_CONNRESET is on */
+        /* no "don't fragment" (IP_DONTFRAGMENT reads 0), also for what an IPv6 socket sends over IPv4. Bug: the host's default sets it
+         * on every datagram, and where a router's path is smaller and its answer is filtered the large ones never arrive */
+        const int p = IP_PMTUDISC_DONT;
+        setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &p, sizeof p);
+        udp_rcvbuf(fd, 0x20000);   /* Windows' default (tt_getsockopt) */
+    }
     if (type == SOCK_STREAM && proto == IPPROTO_TCP && (family == AF_INET || family == AF_INET6)) tcp_defaults(fd);
     if (type == SOCK_RAW && family == AF_INET && proto == IPPROTO_ICMP) {
         /* Windows raw ICMP sockets do not receive outgoing loopback Echo Requests; Linux delivers both request and reply. */
@@ -1817,6 +1835,11 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
                 int rc = sso(s, hl, ho, &hv, sizeof hv);
                 if (!rc) emu_set(r.s, level, opt, v);
                 return rc;
+            }
+            if (ho == SO_RCVBUF && v >= 0 && is_udp(r.s)) {
+                if (udp_rcvbuf(s, v)) return fail();
+                emu_set(r.s, level, opt, v);
+                return 0;
             }
             int cur = 0; socklen_t cl = sizeof cur;
             bool keep = v >= 0 && !getsockopt(s, hl, ho, &cur, &cl) && v <= cur / 2;
