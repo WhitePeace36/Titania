@@ -25,11 +25,19 @@ static volatile LONG g_bp_count;
 static volatile LONG g_av_count;
 static volatile LONG g_expect_av;
 static void *volatile g_av_target;
+static void *volatile g_vq_reenter_b;
+static volatile LONG g_guard_hits;
 
 static LONG CALLBACK test_veh(EXCEPTION_POINTERS *ep)
 {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     CONTEXT *ctx = ep->ContextRecord;
+    if (code == EXCEPTION_GUARD_PAGE && g_vq_reenter_b) {
+        InterlockedIncrement(&g_guard_hits);
+        MEMORY_BASIC_INFORMATION inner_m = { 0 };
+        VirtualQuery(g_vq_reenter_b, &inner_m, sizeof inner_m);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (code == EXCEPTION_BREAKPOINT) {
         InterlockedIncrement(&g_bp_count);
 #ifdef _WIN64
@@ -184,6 +192,37 @@ static void test_starve(void)
     free_fillers(fillers, FILLER_N);
 }
 
+typedef struct {
+    MEMORY_BASIC_INFORMATION *mbi_page;
+    HANDLE target_thread;
+    volatile LONG stop;
+} guard_race_ctx;
+
+static DWORD WINAPI guard_race_worker(LPVOID p)
+{
+    guard_race_ctx *c = (guard_race_ctx *)p;
+    DWORD old = 0;
+    int iter = 0;
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        /* Alternate PAGE_GUARD arming on mbi_page and bounded SuspendThread/ResumeThread (SIGUSR1)
+         * to exercise both fault/VEH and async-signal re-entrancy against vm_vq_cache without
+         * starving the target thread. */
+        VirtualProtect(c->mbi_page, PG, PAGE_READWRITE | PAGE_GUARD, &old);
+        if ((++iter & 31) == 0 && iter <= 640 && c->target_thread) {
+            if (SuspendThread(c->target_thread) != (DWORD)-1) {
+                CONTEXT ctx;
+                ctx.ContextFlags = CONTEXT_CONTROL;
+                GetThreadContext(c->target_thread, &ctx);
+                ResumeThread(c->target_thread);
+            }
+            Sleep(1);
+        } else {
+            SwitchToThread();
+        }
+    }
+    return 0;
+}
+
 /* ---- cache (AI2-2 correctness & invalidation) */
 static void test_cache(void)
 {
@@ -289,7 +328,54 @@ static void test_cache(void)
         }
     }
 
-    /* 3. Builtin DLL (kernel32.dll) VirtualQuery still works and materializes lazy export dir cleanly. */
+    /* 3. Fault/VEH and async-signal re-entrant VirtualQuery on a cache hit must never tear outer MBI with B. */
+    MEMORY_BASIC_INFORMATION *mbi_guard = (MEMORY_BASIC_INFORMATION *)VirtualAlloc(NULL, PG, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void *other_b = VirtualAlloc(NULL, 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+    CHECK(mbi_guard != NULL && other_b != NULL);
+    if (mbi_guard && other_b && mview) {
+        /* 3a: Synchronous VEH re-entry via guard page right after warming vm_vq_cache with mview. */
+        CHECK(VirtualProtect(mbi_guard, PG, PAGE_READWRITE | PAGE_GUARD, &old));
+        CHECK(VirtualQuery(mview, &m, sizeof m) == sizeof m);
+        CHECK(m.AllocationBase == mview && m.Type == MEM_MAPPED && m.Protect == PAGE_EXECUTE_READWRITE);
+        g_guard_hits = 0;
+        g_vq_reenter_b = other_b;
+        *(volatile char *)mbi_guard = 1; /* fires VEH -> VirtualQuery(other_b) -> overwrites vm_vq_cache with B */
+        CHECK(g_guard_hits == 1);
+        CHECK(VirtualQuery(mview + PG, mbi_guard, sizeof *mbi_guard) == sizeof *mbi_guard);
+        CHECK(mbi_guard->BaseAddress == mview + PG && mbi_guard->AllocationBase == mview &&
+              mbi_guard->RegionSize == 0x10000 - PG && mbi_guard->State == MEM_COMMIT &&
+              mbi_guard->Protect == PAGE_EXECUTE_READWRITE && mbi_guard->Type == MEM_MAPPED);
+
+        /* 3b: Concurrent PAGE_GUARD on mbi_guard + SuspendThread/SIGUSR1 racing hot VirtualQuery(mview) hits. */
+        HANDLE self_dup = NULL;
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self_dup,
+                        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0);
+        guard_race_ctx gc = { mbi_guard, self_dup, 0 };
+        HANDLE gth = CreateThread(NULL, 0, guard_race_worker, &gc, 0, NULL);
+        CHECK(gth != NULL);
+        int torn = 0, ok_cnt = 0;
+        for (int i = 0; i < 4000; i++) {
+            SIZE_T r = VirtualQuery(mview + PG, mbi_guard, sizeof *mbi_guard);
+            if (r == sizeof *mbi_guard) {
+                ok_cnt++;
+                if (mbi_guard->BaseAddress != mview + PG || mbi_guard->AllocationBase != mview ||
+                    mbi_guard->RegionSize != 0x10000 - PG || mbi_guard->State != MEM_COMMIT ||
+                    mbi_guard->Protect != PAGE_EXECUTE_READWRITE || mbi_guard->Type != MEM_MAPPED)
+                    torn++;
+            }
+        }
+        InterlockedExchange(&gc.stop, 1);
+        WaitForSingleObject(gth, 5000);
+        CloseHandle(gth);
+        if (self_dup) CloseHandle(self_dup);
+        g_vq_reenter_b = NULL;
+        CHECK(torn == 0);
+        CHECK(ok_cnt > 0);
+    }
+    if (other_b) VirtualFree(other_b, 0, MEM_RELEASE);
+    if (mbi_guard) VirtualFree(mbi_guard, 0, MEM_RELEASE);
+
+    /* 4. Builtin DLL (kernel32.dll) VirtualQuery still works and materializes lazy export dir cleanly. */
     HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
     CHECK(k32 != NULL);
     if (k32) {

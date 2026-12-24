@@ -2229,8 +2229,15 @@ extern "C" int tt_vm_program_prot(const void *addr)
     if (__atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return -1;
     const uintptr_t a = (uintptr_t)addr;
     const uint64_t g0 = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!(g0 & 1) && vm_prot_cache.gen == g0 && a >= vm_prot_cache.lo && a < vm_prot_cache.hi, 1))
-        return vm_prot_cache.prot;
+    if (__builtin_expect(!(g0 & 1) && !vm_prot_cache.busy, 1)) {
+        vm_prot_cache.busy = true;
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+        const bool hit = vm_prot_cache.gen == g0 && a >= vm_prot_cache.lo && a < vm_prot_cache.hi;
+        const int p = vm_prot_cache.prot;
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        vm_prot_cache.busy = false;
+        if (__builtin_expect(hit, 1)) return p;
+    }
     int prot = -1;
     uintptr_t lo = 0, hi = 0;
     uint64_t g_snap = 0;
@@ -6879,16 +6886,26 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
     if (!mbi) { *err = ERROR_NOACCESS; return 0; }
     uintptr_t page = (uintptr_t)addr & ~(uintptr_t)0xFFF;
     const uint64_t g0 = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!(g0 & 1) && vm_vq_cache.gen == g0 && page >= vm_vq_cache.lo && page < vm_vq_cache.hi, 1)) {
-        memset(mbi, 0, sizeof *mbi);
-        mbi->BaseAddress = (void *)page;
-        mbi->AllocationBase = vm_vq_cache.alloc_base;
-        mbi->AllocationProtect = vm_vq_cache.alloc_prot;
-        mbi->RegionSize = (SIZE_T)(vm_vq_cache.hi - page);
-        mbi->State = vm_vq_cache.state;
-        mbi->Protect = vm_vq_cache.prot;
-        mbi->Type = vm_vq_cache.type;
-        return sizeof *mbi;
+    if (__builtin_expect(!(g0 & 1) && !vm_vq_cache.busy, 1)) {
+        vm_vq_cache.busy = true;
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+        const bool hit = vm_vq_cache.gen == g0 && page >= vm_vq_cache.lo && page < vm_vq_cache.hi;
+        MEMORY_BASIC_INFORMATION q = {};
+        if (__builtin_expect(hit, 1)) {
+            q.BaseAddress = (void *)page;
+            q.AllocationBase = vm_vq_cache.alloc_base;
+            q.AllocationProtect = vm_vq_cache.alloc_prot;
+            q.RegionSize = (SIZE_T)(vm_vq_cache.hi - page);
+            q.State = vm_vq_cache.state;
+            q.Protect = vm_vq_cache.prot;
+            q.Type = vm_vq_cache.type;
+        }
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        vm_vq_cache.busy = false;
+        if (__builtin_expect(hit, 1)) {
+            memcpy(mbi, &q, sizeof q);
+            return sizeof *mbi;
+        }
     }
     memset(mbi, 0, sizeof *mbi);
     tt_lazy_export_dir(addr, 1);   /* not "no access" for a builtin's export directory that was never read */
@@ -7054,17 +7071,27 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
 int tt_virtual_query_region(const void *addr, void **alloc_base, DWORD *alloc_prot,
                             DWORD *type, SIZE_T *region_size, SIZE_T *commit_size)
 {
-    struct reg_cache_t { uint64_t gen; uintptr_t ab; SIZE_T size, commit; DWORD ap, tp; };
-    static thread_local reg_cache_t cache = {};
+    struct reg_cache_t { uint64_t gen; uintptr_t ab; SIZE_T size, commit; DWORD ap, tp; bool busy; };
+    static __thread reg_cache_t cache;
     uint64_t g0 = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
     uintptr_t a = (uintptr_t)addr;
-    if (!(g0 & 1) && cache.gen == g0 && a >= cache.ab && a - cache.ab < cache.size) {
-        if (alloc_base) *alloc_base = (void *)cache.ab;
-        if (alloc_prot) *alloc_prot = cache.ap;
-        if (type) *type = cache.tp;
-        if (region_size) *region_size = cache.size;
-        if (commit_size) *commit_size = cache.commit;
-        return 1;
+    if (__builtin_expect(!(g0 & 1) && !cache.busy, 1)) {
+        cache.busy = true;
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+        const bool hit = cache.gen == g0 && a >= cache.ab && a - cache.ab < cache.size;
+        const uintptr_t cab = cache.ab;
+        const SIZE_T csz_r = cache.size, csz_c = cache.commit;
+        const DWORD cap = cache.ap, ctp = cache.tp;
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        cache.busy = false;
+        if (hit) {
+            if (alloc_base) *alloc_base = (void *)cab;
+            if (alloc_prot) *alloc_prot = cap;
+            if (type) *type = ctp;
+            if (region_size) *region_size = csz_r;
+            if (commit_size) *commit_size = csz_c;
+            return 1;
+        }
     }
     int kind = 0;   /* 1: AVL region, 2: tombstone (MEM_FREE), 0: host/free/rview fallback */
     void *ab = nullptr; DWORD ap = 0, tp = 0; SIZE_T rsz = 0, csz = 0;
@@ -7103,8 +7130,22 @@ int tt_virtual_query_region(const void *addr, void **alloc_base, DWORD *alloc_pr
     }
     if (kind == 2) return 0;
     if (kind == 1) {
-        if (!(g_snap & 1) && rsz && a >= (uintptr_t)ab && a - (uintptr_t)ab < rsz)
-            cache = { g_snap, (uintptr_t)ab, rsz, csz, ap, tp };
+        if (!(g_snap & 1) && rsz && a >= (uintptr_t)ab && a - (uintptr_t)ab < rsz &&
+            __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE) == g_snap && !cache.busy) {
+            cache.busy = true;
+            __atomic_signal_fence(__ATOMIC_ACQ_REL);
+            cache.gen = 0;
+            __atomic_signal_fence(__ATOMIC_RELEASE);
+            cache.ab = (uintptr_t)ab;
+            cache.size = rsz;
+            cache.commit = csz;
+            cache.ap = ap;
+            cache.tp = tp;
+            __atomic_signal_fence(__ATOMIC_RELEASE);
+            cache.gen = g_snap;
+            __atomic_signal_fence(__ATOMIC_RELEASE);
+            cache.busy = false;
+        }
         if (alloc_base) *alloc_base = ab;
         if (alloc_prot) *alloc_prot = ap;
         if (type) *type = tp;
