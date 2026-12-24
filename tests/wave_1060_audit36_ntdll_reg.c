@@ -19,7 +19,7 @@ typedef LONG (NTAPI *NtOpenKey_t)(HANDLE *, ACCESS_MASK, OATTR *);
 typedef BOOLEAN (NTAPI *RtlCreateUnicodeString_t)(USTR *, const WCHAR *);
 typedef void (NTAPI *RtlFreeUnicodeString_t)(USTR *);
 
-#define MAX_DUPS 200000   /* Titania's table holds 65536; Windows' millions: skipped there */
+#define MAX_DUPS 200000   /* tests/run_tests.sh ends the table at 65536 handles (TT_TEST_HANDLE_BLOCKS=1): without that this test fails */
 
 static void test_full_handle_table(void)
 {
@@ -65,7 +65,7 @@ static void test_full_handle_table(void)
         RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaWave1060");
     } else {
         while (n) CloseHandle(dups[--n]);
-        printf("skip: handle table holds more than %d handles\n", MAX_DUPS);
+        printf("FAIL: the handle table is not full after %d handles\n", MAX_DUPS); fails++;
     }
     free(dups);
     CloseHandle(ev);

@@ -130,11 +130,6 @@ void *relay_main(void *arg)
     }
     return NULL;
 }
-void group_changed(reg_group *g)
-{
-    __atomic_add_fetch(&g->ctl, 1, __ATOMIC_RELEASE);
-    syscall(SYS_futex, &g->ctl, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
-}
 /* all signals blocked: process-directed signals go to Windows threads, never to a relay */
 size_t static_tls;   /* the PT_TLS sizes of the objects loaded at start (under groups_lock) */
 int add_tls(struct dl_phdr_info *info, size_t, void *)
@@ -183,12 +178,15 @@ void reg_add(tt_object *o, tt_shobj *s)
             else { groups->push_back(g); groups_unstarted++; }
         }
     }
-    tt::ScopedLock l(g->lock);
-    unsigned i = g->n;
-    g->e[i] = { o, s, __atomic_load_n(&s->p->seq, __ATOMIC_ACQUIRE) };
-    s->group = g; s->slot = i;
-    __atomic_store_n(&g->n, i + 1, __ATOMIC_RELAXED);
-    group_changed(g);
+    {
+        tt::ScopedLock l(g->lock);
+        unsigned i = g->n;
+        g->e[i] = { o, s, __atomic_load_n(&s->p->seq, __ATOMIC_ACQUIRE) };
+        s->group = g; s->slot = i;
+        __atomic_store_n(&g->n, i + 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g->ctl, 1, __ATOMIC_RELEASE);
+    }
+    syscall(SYS_futex, &g->ctl, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);   /* after the lock: the relay takes it first (a group is never freed) */
 }
 void reg_remove(tt_shobj *s)
 {
@@ -199,7 +197,7 @@ void reg_remove(tt_shobj *s)
     if (i != last) { g->e[i] = g->e[last]; g->e[i].s->slot = i; }   /* (entries carry the tt_shobj: o->sh may already be NULL) */
     __atomic_store_n(&g->n, last, __ATOMIC_RELAXED);
     s->group = NULL;
-    group_changed(g);
+    __atomic_add_fetch(&g->ctl, 1, __ATOMIC_RELEASE);   /* no wake: the relay makes its list anew when it wakes the next time */
 }
 
 /* ---- pages ---- */
@@ -338,7 +336,10 @@ static DWORD ns_error(int e)
 int ns_open(const std::string &path, bool create, bool *fresh, DWORD *err, bool (*ready)(int fd))
 {
     *fresh = false;
-    for (int attempt = 0; attempt < 16; attempt++) {
+    /* A round is lost when others made or removed the name meanwhile. That is no error, and it can happen many times in a row: a
+     * thread that creates and closes the name in a loop is faster than we wake up (bug: after 16 rounds CreateMutex failed with
+     * "access denied", which a program takes for a copy of itself with higher rights). The end is for a file that nobody can remove. */
+    for (int attempt = 0; attempt < 10000; attempt++) {
         int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
         if (fd < 0 && errno == ENOENT) {
             if (!create) { *err = ERROR_FILE_NOT_FOUND; return -1; }
@@ -373,15 +374,9 @@ int ns_open(const std::string &path, bool create, bool *fresh, DWORD *err, bool 
 void ns_release(int fd, const char *path)
 {
     tt_nosuspend_enter();
+    /* our shared hold becomes the exclusive one: we were the last holder. If another has a hold, ours is gone all the same */
+    if (path && !tt_flock_eintr_blocked(fd, LOCK_EX | LOCK_NB) && ns_linked(fd)) unlink(path);
     while (flock(fd, LOCK_UN) < 0 && errno == EINTR) {}
-    if (path) {
-        int r;
-        while ((r = flock(fd, LOCK_EX | LOCK_NB)) < 0 && errno == EINTR) {}
-        if (r == 0) {   /* we were the last holder */
-            if (ns_linked(fd)) unlink(path);
-            while (flock(fd, LOCK_UN) < 0 && errno == EINTR) {}
-        }
-    }
     tt_nosuspend_leave();
 }
 }
@@ -634,6 +629,7 @@ extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *s
 extern void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
 extern DWORD tt_sd_buf_access_check(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, DWORD *granted_out);
 
+/* the caller's handle is counted (util/named_object.h) */
 tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, bool create, bool *existed, DWORD *err, const void *sa);
 tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, bool create, bool *existed, DWORD *err)
 {

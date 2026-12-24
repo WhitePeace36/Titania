@@ -18,6 +18,7 @@
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
 #include "util/unwind_undo.h"
+#include "util/named_object.h"
 #include <stddef.h>
 #include <sys/stat.h>
 #include <string>
@@ -47,7 +48,7 @@
 
 /* ------------------------------------------------------------------ handle table */
 
-#define MAX_HANDLES TT_MAX_HANDLES
+#define MAX_HANDLES TT_HANDLE_BLOCK   /* slots in the arrays here; those behind them: "more handles" below */
 static constexpr uint32_t HSTRIPE_CNT = TT_HANDLE_STRIPES;
 static constexpr uint32_t HSTRIPE_MASK = HSTRIPE_CNT - 1;
 static constexpr uint32_t HSTRIPE_SLOTS = MAX_HANDLES / HSTRIPE_CNT;   /* 1024 slots per stripe */
@@ -71,6 +72,8 @@ struct alignas(64) HandleStripe {
     uint32_t next_fresh = 0;   /* 0 => lazy-init to (s ? s : HSTRIPE_CNT) */
     uint32_t high_water = 1;   /* max(next_fresh, max installed inherited idx + 1) in this stripe */
     uint32_t count = 0;        /* exact open handles in this stripe */
+    /* the same for the slots behind the arrays: a list of closed ones < block_fresh (closed_tail: with a closed_head only) */
+    uint32_t closed_head = 0, closed_tail = 0, block_fresh = 0;
 };
 static HandleStripe g_hstripes[HSTRIPE_CNT];
 static uint32_t g_hstripe_rr = 0;
@@ -136,6 +139,88 @@ static inline __attribute__((always_inline)) int stripe_pop_slot(uint32_t s)
         return (int)handle_free_ring[s][st.free_head++ & (HSTRIPE_SLOTS - 1)];
     return 0;
 }
+/* ---- more handles: slots 65536 and up ----
+ * Blocks of 65536 slots. The next one is made when all slots before it are taken, and it stays where it is until the process
+ * ends, so a look-up needs no lock here either. Same stripes, same locks as the arrays above. A program that never has so
+ * many handles pays nothing: all of this hangs on the branch that finds a value too large for the arrays. */
+struct HandleBlock {
+    tt_object *obj[TT_HANDLE_BLOCK];
+    DWORD access[TT_HANDLE_BLOCK];
+    uint32_t next[TT_HANDLE_BLOCK];   /* of a closed slot: the one of its stripe closed after it (0: none) */
+    uint8_t flags[TT_HANDLE_BLOCK];
+};
+static HandleBlock *g_hblocks[TT_MAX_HANDLES / TT_HANDLE_BLOCK];   /* [0] stays NULL: the arrays */
+static uint32_t g_hlimit = TT_HANDLE_BLOCK;                        /* new handles get slots below it */
+struct HandleSlot { tt_object **obj; DWORD *access; uint8_t *flags; };
+/* any slot, obj NULL: there is none (yet) */
+static HandleSlot slot_at(uintptr_t i)
+{
+    if (i < MAX_HANDLES) return { &handles[i], &handle_access[i], &handle_flags[i] };
+    HandleBlock *b = i < TT_MAX_HANDLES ? __atomic_load_n(&g_hblocks[i / TT_HANDLE_BLOCK], __ATOMIC_ACQUIRE) : nullptr;
+    if (!b) return {};
+    i %= TT_HANDLE_BLOCK;
+    return { &b->obj[i], &b->access[i], &b->flags[i] };
+}
+static uint32_t &next_closed(uint32_t i) { return g_hblocks[i / TT_HANDLE_BLOCK]->next[i % TT_HANDLE_BLOCK]; }
+static bool block_make(uint32_t b)
+{
+    if (__atomic_load_n(&g_hblocks[b], __ATOMIC_ACQUIRE)) return true;
+    HandleBlock *n = (HandleBlock *)calloc(1, sizeof *n), *none = nullptr;
+    if (!n) return false;
+    if (!__atomic_compare_exchange_n(&g_hblocks[b], &none, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(n);   /* another thread's */
+    return true;
+}
+/* every slot below limit was taken: one block more (true also when another thread did it). Test hook (TITANIA_TEST_HOOKS=1,
+ * TT_TEST_HANDLE_BLOCKS=n): the table ends after n blocks, the arrays included */
+static bool blocks_grow(uint32_t limit)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static const uint32_t most = [] {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TT_TEST_HANDLE_BLOCKS");
+        return h && h[0] == '1' && n ? (uint32_t)atoi(n) * TT_HANDLE_BLOCK : TT_MAX_HANDLES;
+    }();
+    tt::ScopedLock l(lock);
+    if (g_hlimit != limit) return true;
+    if (limit >= most || !block_make(limit / TT_HANDLE_BLOCK)) return false;
+    __atomic_store_n(&g_hlimit, limit + TT_HANDLE_BLOCK, __ATOMIC_RELEASE);
+    return true;
+}
+/* a free slot of stripe s (locked) in the blocks, 0: none. Closed ones first: opening and closing touches no new memory */
+static uint32_t block_pop_slot(uint32_t s, uint32_t limit)
+{
+    HandleStripe &st = g_hstripes[s];
+    if (const uint32_t i = st.closed_head) { st.closed_head = next_closed(i); return i; }
+    if (!st.block_fresh) st.block_fresh = TT_HANDLE_BLOCK + s;
+    while (st.block_fresh < limit) {
+        const uint32_t i = st.block_fresh;
+        st.block_fresh += HSTRIPE_CNT;
+        if (!*slot_at(i).obj) return i;   /* (an inherited handle can have it) */
+    }
+    return 0;
+}
+/* The hot calls look at this once and give a value behind the arrays, and a pseudo handle, to a second copy of themselves
+ * (..._behind): in the first one the compiler then knows that it is an index of the arrays wherever that matters. */
+#define BEHIND_ARRAYS(h) __builtin_expect((uintptr_t)(h) / 4 >= MAX_HANDLES, 0)
+#define TT_BEHIND static __attribute__((noinline, cold)) WINAPI
+/* the rights of an open handle there (0 for all others). It is called from the middle of hot functions: it saves every register
+ * it uses, so that the compiler makes the same code around it as without it */
+static WINAPI __attribute__((noinline, cold, no_caller_saved_registers, target("general-regs-only"))) DWORD block_access(uintptr_t v)
+{
+    const HandleBlock *b = v / 4 < TT_MAX_HANDLES ? __atomic_load_n(&g_hblocks[v / 4 / TT_HANDLE_BLOCK], __ATOMIC_ACQUIRE) : nullptr;
+    const uint32_t i = v / 4 % TT_HANDLE_BLOCK;
+    return b && __atomic_load_n(&b->obj[i], __ATOMIC_ACQUIRE) ? __atomic_load_n(&b->access[i], __ATOMIC_ACQUIRE) : 0;
+}
+/* the same for any handle */
+static __attribute__((noinline, cold)) DWORD access_behind(HANDLE h)
+{
+    const HandleSlot e = slot_at((uintptr_t)h / 4);
+    return e.obj && __atomic_load_n(e.obj, __ATOMIC_ACQUIRE) ? __atomic_load_n(e.access, __ATOMIC_ACQUIRE) : 0;
+}
+template <uint8_t mask> static __attribute__((noinline, cold)) uint8_t flags_behind(HANDLE h)
+{
+    const HandleSlot e = slot_at((uintptr_t)h / 4);
+    return e.obj && __atomic_load_n(e.obj, __ATOMIC_ACQUIRE) ? (uint8_t)(__atomic_load_n(e.flags, __ATOMIC_RELAXED) & mask) : (uint8_t)0;
+}
 void tt_handles_publish(tt_handle_table *t, tt_open_handles *open)
 {
     static_assert(sizeof(HandleStripe) == 64 && sizeof(tt_object) <= 1024 && sizeof(tt_thread) < 65536 && TT_OBJ_FILE == 1 && TT_OBJ_CUSTOM == 13,
@@ -145,7 +230,8 @@ void tt_handles_publish(tt_handle_table *t, tt_open_handles *open)
            offsetof(tt_object, type), offsetof(tt_object, refs), offsetof(tt_object, handles), offsetof(tt_object, sh),
            offsetof(tt_object, u.custom.kind), offsetof(tt_object, u.custom.data), offsetof(tt_object, u.timer.is_ir_timer),
            offsetof(tt_object, u.file.fd), offsetof(tt_object, u.file.is_dir), offsetof(tt_object, u.process.pid),
-           offsetof(tt_object, u.thread.t), offsetof(tt_object, u.thread.tid), offsetof(tt_shobj, id), offsetof(tt_thread, tid), {} };
+           offsetof(tt_object, u.thread.t), offsetof(tt_object, u.thread.tid), offsetof(tt_shobj, id), offsetof(tt_thread, tid), {},
+           (uintptr_t)g_hblocks, offsetof(HandleBlock, access), offsetof(HandleBlock, flags) };
     for (uint32_t s = 0; s < HSTRIPE_CNT; s++) { hstripe_lock(s); open[s].n = g_hstripes[s].count; }
     g_open = open;
     for (int s = (int)HSTRIPE_CNT - 1; s >= 0; s--) hstripe_unlock((uint32_t)s);
@@ -323,45 +409,91 @@ bool tt_object_try_ref(tt_object *o)
 
 HANDLE tt_handle_alloc(tt_object *o) { return tt_handle_alloc_access(o, 0); }
 static void handle_count_drop(tt_object *o);
-/* reserved: named_find already counted the handle (dropped again when no slot is free) */
-static HANDLE handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access, bool reserved = false)
+/* this thread's stripe has no free slot in the arrays: the other stripes and the blocks, then a new block. The thread stays at
+ * the stripe that had one, or each of its next handles would look through all of them again */
+static __attribute__((noinline, cold)) HANDLE handle_alloc_elsewhere(tt_object *o, uint8_t flags, DWORD access, bool reserved)
 {
-    uint32_t start = my_hstripe();
-    for (uint32_t off = 0; off < HSTRIPE_CNT; off++) {
-        uint32_t s = (start + off) & HSTRIPE_MASK;
-        hstripe_lock(s);
-        int i = stripe_pop_slot(s);
-        if (__builtin_expect(i != 0, 1)) {
-            HandleStripe &st = g_hstripes[s];
-            if ((uint32_t)i + 1 > st.high_water) st.high_water = (uint32_t)i + 1;
-            __atomic_store_n(&handle_flags[i], flags, __ATOMIC_RELAXED);
-            __atomic_store_n(&handle_access[i], grant(o, access), __ATOMIC_RELAXED);
-            stripe_count_add(st, 1);
-            if (!reserved) __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
-            __atomic_store_n(&handles[i], o, __ATOMIC_RELEASE);
+    const uint32_t start = my_hstripe();
+    for (;;) {
+        const uint32_t limit = __atomic_load_n(&g_hlimit, __ATOMIC_ACQUIRE);
+        for (uint32_t off = 0; off < HSTRIPE_CNT; off++) {
+            const uint32_t s = (start + off) & HSTRIPE_MASK;
+            hstripe_lock(s);
+            uint32_t i = (uint32_t)stripe_pop_slot(s);
+            if (!i) i = block_pop_slot(s, limit);
+            if (i) {
+                HandleStripe &st = g_hstripes[s];
+                const HandleSlot e = slot_at(i);
+                if (i + 1 > st.high_water) st.high_water = i + 1;
+                __atomic_store_n(e.flags, flags, __ATOMIC_RELAXED);
+                __atomic_store_n(e.access, grant(o, access), __ATOMIC_RELAXED);
+                stripe_count_add(st, 1);
+                if (!reserved) __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
+                __atomic_store_n(e.obj, o, __ATOMIC_RELEASE);
+                hstripe_unlock(s);
+                tls_hstripe_p1 = s + 1;
+                return (HANDLE)(uintptr_t)(i * 4);
+            }
             hstripe_unlock(s);
-            return (HANDLE)(uintptr_t)(i * 4);
         }
-        hstripe_unlock(s);
+        if (!blocks_grow(limit)) break;
     }
     if (reserved) handle_count_drop(o);
     return NULL;
 }
-HANDLE tt_handle_alloc_access(tt_object *o, DWORD access) { return handle_alloc_flags_access(o, 0, access); }
-
-tt_object *tt_handle_get(HANDLE h, int type)
+/* reserved: the handle is counted already (util/named_object.h; dropped again when no slot is free) */
+static HANDLE handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access, bool reserved = false)
+{
+    uint32_t s = my_hstripe();
+    hstripe_lock(s);
+    int i = stripe_pop_slot(s);
+    if (__builtin_expect(i != 0, 1)) {
+        HandleStripe &st = g_hstripes[s];
+        if ((uint32_t)i + 1 > st.high_water) st.high_water = (uint32_t)i + 1;
+        __atomic_store_n(&handle_flags[i], flags, __ATOMIC_RELAXED);
+        __atomic_store_n(&handle_access[i], grant(o, access), __ATOMIC_RELAXED);
+        stripe_count_add(st, 1);
+        if (!reserved) __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&handles[i], o, __ATOMIC_RELEASE);
+        hstripe_unlock(s);
+        return (HANDLE)(uintptr_t)(i * 4);
+    }
+    hstripe_unlock(s);
+    return handle_alloc_elsewhere(o, flags, access, reserved);
+}
+/* tt_handle_get and href of a value behind the arrays, or a pseudo handle */
+TT_BEHIND tt_object *href_behind(HANDLE h, int type)
 {
     uintptr_t v = (uintptr_t)h;
     if (h == (HANDLE)(LONG_PTR)-2) {   /* current thread pseudo handle */
         tt_object *o = tt_current()->handle_obj;
-        if (!o || (type && type != TT_OBJ_THREAD)) return NULL;   /* no reference taken for a mismatch */
+        if (!o || (type && type != TT_OBJ_THREAD)) return NULL;
         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
         return o;
     }
+    tt_object **const slot = slot_at(v / 4).obj;
+    if (!slot) return NULL;
+    for (;;) {
+        tt_object *o = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+        if (!o) return NULL;
+        int n = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
+        do { if (n <= 0) break; } while (!__atomic_compare_exchange_n(&o->refs, &n, n + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+        if (n <= 0) return NULL;
+        if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) != o) { tt_object_release(o); continue; }
+        if (type && o->type != type) { tt_object_release(o); return NULL; }
+        return o;
+    }
+}
+HANDLE tt_handle_alloc_access(tt_object *o, DWORD access) { return handle_alloc_flags_access(o, 0, access); }
+HANDLE tt_handle_alloc_counted(tt_object *o, DWORD access, bool inherit, bool counted) { return handle_alloc_flags_access(o, inherit ? 1 : 0, access, counted); }
+
+tt_object *tt_handle_get(HANDLE h, int type)
+{
+    uintptr_t v = (uintptr_t)h;
     /* The low two bits of a handle value are tag bits the kernel ignores: h, h|1, h|2 and h|3 name the same
      * handle in every call (programs keep flags there, as GetQueuedCompletionStatus documents for hEvent).
      * Bug: a handle with a tag bit set was invalid. The pseudo handles (-1, -2, ...) index far outside the table. */
-    if (v / 4 >= MAX_HANDLES) return NULL;
+    if (BEHIND_ARRAYS(h)) return href_behind(h, type);
     /* lock-free: every wait, signal and I/O call looks a handle up, from every thread */
     for (;;) {
         tt_object *o = __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE);
@@ -390,13 +522,38 @@ static WINAPI __attribute__((noinline, cold)) void ms_handle_count_drop_named(tt
 {
     handle_count_drop(o);
 }
+/* handle_close_impl for a value behind the arrays */
+static WINAPI __attribute__((noinline, cold)) NTSTATUS block_close(uintptr_t v, tt_object *expect, bool force_unprotect)
+{
+    const uintptr_t i = v / 4;
+    const HandleSlot e = slot_at(i);
+    if (!e.obj) return (NTSTATUS)0xC0000008;
+    const uint32_t idx = (uint32_t)i, s = idx & HSTRIPE_MASK;
+    hstripe_lock(s);
+    tt_object *o = *e.obj;
+    NTSTATUS st = !o || (expect && o != expect) ? (NTSTATUS)0xC0000008 : (*e.flags & 2) && !force_unprotect ? (NTSTATUS)0xC0000235 : 0;
+    if (!st) {
+        HandleStripe &hs = g_hstripes[s];
+        __atomic_store_n(e.flags, (uint8_t)0, __ATOMIC_RELAXED);
+        __atomic_store_n(e.obj, (tt_object *)NULL, __ATOMIC_RELEASE);
+        stripe_count_add(hs, -1);
+        if (idx < hs.block_fresh) {
+            next_closed(idx) = 0;
+            (hs.closed_head ? next_closed(hs.closed_tail) : hs.closed_head) = idx;
+            hs.closed_tail = idx;
+        }
+    }
+    hstripe_unlock(s);
+    if (!st) { handle_count_drop(o); tt_object_release(o); }
+    return st;
+}
 /* expect: close h only while it still refers to that object (a sweep that found it earlier).
  * Returns 0 on close, STATUS_HANDLE_NOT_CLOSABLE (0xC0000235) if HANDLE_FLAG_PROTECT_FROM_CLOSE
  * is set on a live handle, or STATUS_INVALID_HANDLE (0xC0000008) otherwise. */
 static WINAPI __attribute__((no_stack_protector)) NTSTATUS handle_close_impl(HANDLE h, tt_object *expect, bool force_unprotect = false)
 {
     uintptr_t v = (uintptr_t)h;
-    if (__builtin_expect(v / 4 >= MAX_HANDLES || v < 4, 0)) return (NTSTATUS)0xC0000008;
+    if (__builtin_expect(v / 4 >= MAX_HANDLES || v < 4, 0)) return block_close(v, expect, force_unprotect);   /* (slot 0 is never taken) */
     uint32_t idx = (uint32_t)(v / 4);
     uint32_t s = idx & HSTRIPE_MASK;
     hstripe_lock(s);
@@ -508,9 +665,10 @@ extern "C" bool tt_any_open_file_under(const char *dir_unix)
     std::vector<tt_object *> snap;
     for (uint32_t s = 0; s < HSTRIPE_CNT; s++) {
         hstripe_lock(s);
-        uint32_t lim = g_hstripes[s].high_water < MAX_HANDLES ? g_hstripes[s].high_water : MAX_HANDLES;
+        const uint32_t lim = g_hstripes[s].high_water;
         for (uint32_t i = (s ? s : HSTRIPE_CNT); i < lim; i += HSTRIPE_CNT) {
-            tt_object *o = handles[i];
+            const HandleSlot e = slot_at(i);
+            tt_object *o = e.obj ? *e.obj : nullptr;
             if (o && o->type == TT_OBJ_FILE && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) {
                 __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
                 snap.push_back(o);
@@ -550,32 +708,34 @@ void tt_handle_set_flags(HANDLE h, uint8_t mask, uint8_t value)
 {
     uintptr_t v = (uintptr_t)h;
     mask &= 3u;
-    if (!mask || v / 4 >= MAX_HANDLES || v < 4) return;
-    uint32_t idx = (uint32_t)(v / 4), s = idx & HSTRIPE_MASK;
+    const HandleSlot e = slot_at(v / 4);
+    if (!mask || !e.obj) return;
+    uint32_t s = (uint32_t)(v / 4) & HSTRIPE_MASK;
     hstripe_lock(s);
-    if (handles[idx]) __atomic_store_n(&handle_flags[idx], (uint8_t)((handle_flags[idx] & ~mask) | (value & mask)), __ATOMIC_RELAXED);
+    if (*e.obj) __atomic_store_n(e.flags, (uint8_t)((*e.flags & ~mask) | (value & mask)), __ATOMIC_RELAXED);
     hstripe_unlock(s);
 }
 uint8_t tt_handle_flags(HANDLE h)
 {
     uintptr_t v = (uintptr_t)h;
-    if (v / 4 >= MAX_HANDLES || v < 4) return 0;
+    if (v / 4 >= MAX_HANDLES || v < 4) return flags_behind<3>(h);
     return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? (uint8_t)(__atomic_load_n(&handle_flags[v / 4], __ATOMIC_RELAXED) & 3u) : 0;
 }
 void tt_handle_set_internal_flags(HANDLE h, uint8_t mask, uint8_t value)
 {
     uintptr_t v = (uintptr_t)h;
     mask &= (uint8_t)~3u;
-    if (!mask || v / 4 >= MAX_HANDLES || v < 4) return;
-    uint32_t idx = (uint32_t)(v / 4), s = idx & HSTRIPE_MASK;
+    const HandleSlot e = slot_at(v / 4);
+    if (!mask || !e.obj) return;
+    uint32_t s = (uint32_t)(v / 4) & HSTRIPE_MASK;
     hstripe_lock(s);
-    if (handles[idx]) __atomic_store_n(&handle_flags[idx], (uint8_t)((handle_flags[idx] & ~mask) | (value & mask)), __ATOMIC_RELAXED);
+    if (*e.obj) __atomic_store_n(e.flags, (uint8_t)((*e.flags & ~mask) | (value & mask)), __ATOMIC_RELAXED);
     hstripe_unlock(s);
 }
 uint8_t tt_handle_get_internal_flags(HANDLE h)
 {
     uintptr_t v = (uintptr_t)h;
-    if (v / 4 >= MAX_HANDLES || v < 4) return 0;
+    if (v / 4 >= MAX_HANDLES || v < 4) return flags_behind<(uint8_t)~3u>(h);
     return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? (uint8_t)(__atomic_load_n(&handle_flags[v / 4], __ATOMIC_RELAXED) & ~3u) : 0;
 }
 /* SECURITY_ATTRIBUTES { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; } */
@@ -602,7 +762,8 @@ HANDLE tt_handle_alloc_sa(tt_object *o, const void *sa)
 bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
 {
     uintptr_t v = (uintptr_t)h;
-    if (v & 3 || v / 4 >= MAX_HANDLES || !v) return false;
+    if (v & 3 || v / 4 >= TT_MAX_HANDLES || !v) return false;
+    if (v / 4 >= MAX_HANDLES && !block_make((uint32_t)(v / 4 / TT_HANDLE_BLOCK))) return false;
     uint8_t fl = (uint8_t)(flags & 3u);
     if (o->type == TT_OBJ_SOCKET) fl |= 4u;
     else if (o->type == TT_OBJ_FILE && o->u.file.fd >= 0) {
@@ -610,14 +771,19 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
         else if (!o->u.file.pipe) { struct stat st; if (!fstat(o->u.file.fd, &st) && S_ISSOCK(st.st_mode)) fl |= 4u; }
     }
     uint32_t idx = (uint32_t)(v / 4), s = idx & HSTRIPE_MASK;
+    const HandleSlot e = slot_at(idx);
     hstripe_lock(s);
     HandleStripe &st = g_hstripes[s];
-    bool ok = !handles[idx];
+    bool ok = !*e.obj;
     /* Do not bump next_fresh past inherited values: child allocations should fill low free slots
      * instead of landing directly on max_inherited+1 (which often collides with parent's next non-inheritable handle). */
     if (ok) {
         if (idx + 1 > st.high_water) st.high_water = idx + 1;
-        if (st.next_fresh && idx < st.next_fresh) {
+        if (idx >= MAX_HANDLES) {
+            uint32_t *p = &st.closed_head, before = 0;
+            while (idx < st.block_fresh && *p && *p != idx) p = &next_closed(before = *p);
+            if (*p == idx) { *p = next_closed(idx); if (st.closed_tail == idx) st.closed_tail = before; }
+        } else if (st.next_fresh && idx < st.next_fresh) {
             for (uint32_t p = st.free_head; p != st.free_tail; p++) {
                 if (handle_free_ring[s][p & (HSTRIPE_SLOTS - 1)] == (uint16_t)idx) {
                     for (uint32_t q = p; q + 1 != st.free_tail; q++)
@@ -627,9 +793,9 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
                 }
             }
         }
-        __atomic_store_n(&handle_flags[idx], fl, __ATOMIC_RELAXED); __atomic_store_n(&handle_access[idx], grant(o, 0), __ATOMIC_RELAXED); stripe_count_add(st, 1);
+        __atomic_store_n(e.flags, fl, __ATOMIC_RELAXED); __atomic_store_n(e.access, grant(o, 0), __ATOMIC_RELAXED); stripe_count_add(st, 1);
         __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
-        __atomic_store_n(&handles[idx], o, __ATOMIC_RELEASE);
+        __atomic_store_n(e.obj, o, __ATOMIC_RELEASE);
     }
     hstripe_unlock(s);
     return ok;
@@ -639,11 +805,12 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
 static bool handle_replace(HANDLE h, tt_object *expect, tt_object *o, uint8_t flags, DWORD access)
 {
     uintptr_t v = (uintptr_t)h;
-    if (v / 4 >= MAX_HANDLES || v < 4) return false;
-    uint32_t idx = (uint32_t)(v / 4), s = idx & HSTRIPE_MASK;
+    const HandleSlot e = slot_at(v / 4);
+    if (!e.obj) return false;
+    uint32_t s = (uint32_t)(v / 4) & HSTRIPE_MASK;
     hstripe_lock(s);
-    bool ok = handles[idx] == expect && !(handle_flags[idx] & 2);
-    if (ok) { __atomic_store_n(&handle_flags[idx], flags, __ATOMIC_RELAXED); __atomic_store_n(&handle_access[idx], grant(o, access), __ATOMIC_RELAXED); __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL); __atomic_store_n(&handles[idx], o, __ATOMIC_RELEASE); }
+    bool ok = *e.obj == expect && !(*e.flags & 2);
+    if (ok) { __atomic_store_n(e.flags, flags, __ATOMIC_RELAXED); __atomic_store_n(e.access, grant(o, access), __ATOMIC_RELAXED); __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL); __atomic_store_n(e.obj, o, __ATOMIC_RELEASE); }
     hstripe_unlock(s);
     if (ok) { handle_count_drop(expect); tt_object_release(expect); }
     return ok;
@@ -658,9 +825,11 @@ int tt_handle_enum(HANDLE *out, int max, bool inheritable_only)
     }
     for (uint32_t s = 0; s < HSTRIPE_CNT; s++) hstripe_lock(s);
     for (uint32_t s = 0; s < HSTRIPE_CNT && (!out || n < max); s++) {
-        uint32_t lim = g_hstripes[s].high_water < MAX_HANDLES ? g_hstripes[s].high_water : MAX_HANDLES;
-        for (uint32_t i = (s ? s : HSTRIPE_CNT); i < lim && (!out || n < max); i += HSTRIPE_CNT)
-            if (handles[i] && (!inheritable_only || (handle_flags[i] & 1))) { if (out) out[n] = (HANDLE)(uintptr_t)(i * 4); n++; }
+        const uint32_t lim = g_hstripes[s].high_water;
+        for (uint32_t i = (s ? s : HSTRIPE_CNT); i < lim && (!out || n < max); i += HSTRIPE_CNT) {
+            const HandleSlot e = slot_at(i);
+            if (e.obj && *e.obj && (!inheritable_only || (*e.flags & 1))) { if (out) out[n] = (HANDLE)(uintptr_t)(i * 4); n++; }
+        }
     }
     for (int s = (int)HSTRIPE_CNT - 1; s >= 0; s--) hstripe_unlock((uint32_t)s);
     return n;
@@ -719,16 +888,17 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_CloseHandle(HANDLE h)
 void tt_handle_set_access(HANDLE h, DWORD access)
 {
     uintptr_t v = (uintptr_t)h;
-    if (v / 4 >= MAX_HANDLES || v < 4) return;
-    uint32_t idx = (uint32_t)(v / 4), s = idx & HSTRIPE_MASK;
+    const HandleSlot e = slot_at(v / 4);
+    if (!e.obj) return;
+    uint32_t s = (uint32_t)(v / 4) & HSTRIPE_MASK;
     hstripe_lock(s);
-    if (handles[idx]) __atomic_store_n(&handle_access[idx], grant(handles[idx], access), __ATOMIC_RELAXED);
+    if (*e.obj) __atomic_store_n(e.access, grant(*e.obj, access), __ATOMIC_RELAXED);
     hstripe_unlock(s);
 }
 DWORD tt_handle_access(HANDLE h)
 {
     uintptr_t v = (uintptr_t)h;
-    if (v / 4 >= MAX_HANDLES) return 0;
+    if (BEHIND_ARRAYS(h)) return access_behind(h);
     return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? __atomic_load_n(&handle_access[v / 4], __ATOMIC_RELAXED) : 0;   /* WriteFile checks it */
 }
 /* section rights: generic rights mapped, masked to Section ValidAccessMask (0x001F001F) */
@@ -1514,9 +1684,32 @@ static inline __attribute__((always_inline)) void overlay_sync(const tt_object *
         overlay_set(sig);
 }
 
+/* test hook (TITANIA_TEST_HOOKS=1, test_named_objects_1440.exe gap): the next thread that comes between a name and the handle of
+ * its object sets *gap to 1 and waits (at most 10 s) until the test sets 2 */
+static volatile LONG *named_gap;
+static __attribute__((noinline, cold)) void named_gap_wait()
+{
+    volatile LONG *g = __atomic_exchange_n(&named_gap, nullptr, __ATOMIC_ACQ_REL);
+    if (!g) return;
+    __atomic_store_n(g, 1, __ATOMIC_RELEASE);
+    for (int t = 0; t < 10000 && __atomic_load_n(g, __ATOMIC_ACQUIRE) != 2; t++) usleep(1000);
+}
+static inline void named_gap_test() { if (__builtin_expect(__atomic_load_n(&named_gap, __ATOMIC_RELAXED) != nullptr, 0)) named_gap_wait(); }
+struct NamedGap { ~NamedGap() { named_gap_test(); } };
+static WINAPI BOOL tt_TitaniaTestNamedGap(volatile LONG *gap)   /* NULL turns it off; FALSE without test hooks */
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1') return FALSE;
+    __atomic_store_n(&named_gap, gap, __ATOMIC_RELEASE);
+    return TRUE;
+}
+
 void tt_named_register(tt_object *o)
 {
-    if (!o || !o->name) return;
+    if (!o) return;
+    o->handles = 1;   /* the caller's, before anybody can find the name (util/named_object.h) */
+    if (!o->name) return;
+    NamedGap gap;   /* (after the unlock) */
     tt::ScopedWrLock l(named_lock);
     auto [it, added] = named_index.emplace(o->name, o);   /* the first object of a name stays the one found */
     if (added && is_steam_overlay_event(o)) {
@@ -1549,7 +1742,7 @@ static bool handle_count_dec(tt_object *o)
     }
     return true;
 }
-/* reserve: an object of that type (a timer: with that is_ir_timer) also counts the handle the caller makes with
+/* reserve: an object of that type (a timer: with that is_ir_timer; -1: of any type) also counts the handle the caller makes with
  * handle_alloc_flags_access(..., true); another type gets no count */
 static tt_object *named_find(const char *name, int type, int reserve = 0, bool ir = false)
 {
@@ -1562,13 +1755,14 @@ static tt_object *named_find(const char *name, int type, int reserve = 0, bool i
         auto n = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
         while (n > 0 && !__atomic_compare_exchange_n(&o->refs, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
         if (n > 0) {
-            if (reserve && o->type == reserve && (reserve != TT_OBJ_TIMER || o->u.timer.is_ir_timer == ir)) __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
+            if (reserve && ((o->type == reserve && (reserve != TT_OBJ_TIMER || o->u.timer.is_ir_timer == ir)) || reserve < 0)) __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
             r = o;
         }
     }
     return r;
 }
 tt_object *tt_named_lookup(const char *name) { return named_find(name, 0); }
+tt_object *tt_named_open(const char *name) { tt_object *o = named_find(name, 0, -1); if (o) named_gap_test(); return o; }
 void tt_named_enumerate(std::vector<std::tuple<std::string, int, int>> &out)
 {
     tt::ScopedRdLock l(named_lock);
@@ -1583,9 +1777,11 @@ void tt_named_enumerate(std::vector<std::tuple<std::string, int, int>> &out)
 }
 tt_object *tt_named_insert(tt_object *o)
 {
+    NamedGap gap;
     tt::ScopedWrLock l(named_lock);
     auto [it, added] = named_index.emplace(o->name, o);
     if (added) {
+        o->handles = 1;
         if (is_steam_overlay_event(o)) {
             __atomic_store_n(&steam_overlay_ev, o, __ATOMIC_RELEASE);
             overlay_set(__atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_ACQUIRE));
@@ -1595,7 +1791,8 @@ tt_object *tt_named_insert(tt_object *o)
     tt_object *ex = it->second;
     auto n = __atomic_load_n(&ex->refs, __ATOMIC_ACQUIRE);
     while (n > 0 && !__atomic_compare_exchange_n(&ex->refs, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-    if (n > 0) return ex;
+    if (n > 0) { __atomic_add_fetch(&ex->handles, 1, __ATOMIC_ACQ_REL); return ex; }
+    o->handles = 1;
     it->second = o;   /* the old one is being destroyed (its unregister skips an entry that is no longer its own) */
     if (is_steam_overlay_event(o)) {
         __atomic_store_n(&steam_overlay_ev, o, __ATOMIC_RELEASE);
@@ -2098,13 +2295,7 @@ static TT_AI void oref_drop(tt_object *o) { if (__atomic_sub_fetch(&o->refs, 1, 
 static TT_AI tt_object *href(HANDLE h, int type)
 {
     uintptr_t v = (uintptr_t)h;
-    if (h == (HANDLE)(LONG_PTR)-2) {   /* current thread pseudo handle */
-        tt_object *o = tt_current()->handle_obj;
-        if (!o || (type && type != TT_OBJ_THREAD)) return NULL;
-        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-        return o;
-    }
-    if (v / 4 >= MAX_HANDLES) return NULL;   /* tag bits ignored, as in tt_handle_get */
+    if (BEHIND_ARRAYS(h)) return href_behind(h, type);   /* tag bits ignored, as in tt_handle_get */
     for (;;) {
         tt_object *o = __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE);
         if (!o) return NULL;
@@ -2128,12 +2319,25 @@ static WINAPI __attribute__((noinline, cold)) tt_object *href_rights_locked(HAND
     if (o && type && o->type != type) { oref_drop(o); o = NULL; }
     return o;
 }
+/* of a value behind the arrays: object and rights of one and the same handle (the object again after its rights); a pseudo
+ * handle has all (0) */
+TT_BEHIND tt_object *tt_handle_get_ms_behind(HANDLE h, int type, DWORD *access_out)
+{
+    for (;;) {
+        tt_object *o = href(h, type);
+        if (!o || !access_out) return o;
+        *access_out = access_behind(h);
+        const HandleSlot e = slot_at((uintptr_t)h / 4);
+        if (!e.obj || __atomic_load_n(e.obj, __ATOMIC_ACQUIRE) == o) return o;
+        oref_drop(o);   /* closed (and maybe reused) meanwhile */
+    }
+}
 WINAPI TT_NOSP tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out)
 {
+    if (BEHIND_ARRAYS(h)) return tt_handle_get_ms_behind(h, type, access_out);
     tt_object *o = href(h, type);
     if (o && access_out) {
         uintptr_t v = (uintptr_t)h;
-        if (v / 4 >= MAX_HANDLES) { *access_out = 0; return o; }
         *access_out = __atomic_load_n(&handle_access[v / 4], __ATOMIC_ACQUIRE);
         /* a slot is emptied before its rights change and filled after: still o, so these are the rights of o's handle */
         if (__builtin_expect(__atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) != o, 0)) return href_rights_locked(h, type, o, access_out);
@@ -2760,8 +2964,7 @@ done:
 static TT_AI bool handle_has_right(HANDLE h, DWORD right)
 {
     uintptr_t v = (uintptr_t)h;
-    if (__builtin_expect(v / 4 >= MAX_HANDLES, 0)) return true;   /* pseudo handles (-1, -2) */
-    DWORD a = __atomic_load_n(&handle_access[v / 4], __ATOMIC_RELAXED);
+    DWORD a = __builtin_expect(v / 4 >= MAX_HANDLES, 0) ? block_access(v) /* 0 for pseudo handles (-1, -2) */ : __atomic_load_n(&handle_access[v / 4], __ATOMIC_RELAXED);
     return __builtin_expect(!a || (a & right) != 0, 1);
 }
 /* Waitable NT object types: dispatcher objects (Event, Mutant, Semaphore, Timer, Thread, Process,
@@ -2864,6 +3067,16 @@ static WINAPI __attribute__((noinline, cold)) DWORD ms_wait_fail_err(DWORD err)
     tt_set_last_nt_error(st);
     return WAIT_FAILED;
 }
+/* a wait on several handles, for one behind the arrays or a translated standard handle (no pseudo handles here): *o has a reference if the answer is 0 */
+TT_BEHIND NTSTATUS wait_ref_behind(HANDLE h, tt_object **o)
+{
+    DWORD rights = 0;
+    *o = h == (HANDLE)(LONG_PTR)-2 ? NULL : tt_handle_get_ms_behind(h, 0, &rights);
+    if (!*o) return (NTSTATUS)0xC0000008;
+    if (!rights || (rights & 0x100000u /* SYNCHRONIZE */)) return 0;
+    oref_drop(*o);
+    return (NTSTATUS)0xC0000022;
+}
 /* the MS ABI core of WaitForMultipleObjects(Ex), NtWaitForMultipleObjects, MsgWaitForMultipleObjects */
 static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, const HANDLE *hs, bool all, DWORD timeout, bool alertable, bool (*extra)(void), bool kernel32)
 {
@@ -2881,10 +3094,14 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, co
             drop_all(objs, i);
             return ms_wait_fail_nt((NTSTATUS)0xC0000005 /* STATUS_ACCESS_VIOLATION */);
         }
-        HANDLE h = kernel32 ? std_translate((HANDLE)hv) : (HANDLE)hv;
-        objs[i] = h == (HANDLE)(LONG_PTR)-2 ? NULL : href(h, 0);   /* no pseudo handles here */
-        if (!objs[i]) { drop_all(objs, i); return ms_wait_fail_nt((NTSTATUS)0xC0000008); }
-        if (!wait_access_ok(h)) { drop_all(objs, i + 1); return ms_wait_fail_nt((NTSTATUS)0xC0000022); }
+        HANDLE h = (HANDLE)hv;
+        if (BEHIND_ARRAYS(h)) {   /* (the values of the standard handles too) */
+            if (NTSTATUS st = wait_ref_behind(kernel32 ? std_translate(h) : h, &objs[i])) { drop_all(objs, i); return ms_wait_fail_nt(st); }
+        } else {
+            objs[i] = href(h, 0);
+            if (!objs[i]) { drop_all(objs, i); return ms_wait_fail_nt((NTSTATUS)0xC0000008); }
+            if (!wait_access_ok(h)) { drop_all(objs, i + 1); return ms_wait_fail_nt((NTSTATUS)0xC0000022); }
+        }
         if (__builtin_expect(!obj_waitable(objs[i]), 0)) {
             NTSTATUS st = wait_refused(objs[i]);
             drop_all(objs, i + 1);
@@ -2972,7 +3189,7 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
 /* NtWaitForSingleObject core: probes optional Timeout BEFORE validating handle and SYNCHRONIZE
  * access (Windows 10/11 ntoskrnl PreviousMode probe order), preserves exact 100 ns precision, and
  * leaves LastError untouched. */
-WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLONG *timeout)
+static TT_AI NTSTATUS tt_wait_single_nt_any(HANDLE h, bool alertable, const LONGLONG *timeout)
 {
     struct timespec ts;
     const struct timespec *prel = NULL;
@@ -3030,6 +3247,8 @@ WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLO
     if (__builtin_expect(r == WAIT_TIMEOUT && v > 0, 0)) tt_kuser_reach(v);
     return (NTSTATUS)r;
 }
+TT_BEHIND NTSTATUS tt_wait_single_nt_behind(HANDLE h, bool alertable, const LONGLONG *timeout) { return tt_wait_single_nt_any(h, alertable, timeout); }
+WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLONG *timeout) { return BEHIND_ARRAYS(h) ? tt_wait_single_nt_behind(h, alertable, timeout) : tt_wait_single_nt_any(h, alertable, timeout); }
 /* NtWaitForMultipleObjects core: exact 100 ns timeout precision, LastError untouched. */
 WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all, bool alertable, const LONGLONG *timeout)
 {
@@ -3045,11 +3264,13 @@ WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all
     tt_object *objs[64];
     for (DWORD i = 0; i < count; i++) {
         HANDLE h = hs[i];
-        LONG_PTR hv = (LONG_PTR)h;
-        if (hv == -4 || hv == -5 || hv == -6) { drop_all(objs, i); return (NTSTATUS)0xC0000008; }
-        objs[i] = hv == -2 ? NULL : href(h, 0);   /* no pseudo handles here */
-        if (!objs[i]) { drop_all(objs, i); return (NTSTATUS)0xC0000008; }
-        if (!wait_access_ok(h)) { drop_all(objs, i + 1); return (NTSTATUS)0xC0000022; }
+        if (BEHIND_ARRAYS(h)) {
+            if (NTSTATUS st = wait_ref_behind(h, &objs[i])) { drop_all(objs, i); return st; }
+        } else {
+            objs[i] = href(h, 0);
+            if (!objs[i]) { drop_all(objs, i); return (NTSTATUS)0xC0000008; }
+            if (!wait_access_ok(h)) { drop_all(objs, i + 1); return (NTSTATUS)0xC0000022; }
+        }
         if (__builtin_expect(!obj_waitable(objs[i]), 0)) {
             NTSTATUS st = wait_refused(objs[i]);
             drop_all(objs, i + 1);
@@ -3128,8 +3349,9 @@ static WINAPI BOOL tt_TitaniaTestHoldObject(HANDLE h, LONG *ready, LONG *go)
     ounlock(o.get());
     return TRUE;
 }
-static WINAPI TT_NOSP DWORD tt_WaitForSingleObject(HANDLE h, DWORD ms) { return wait_single(h, ms, false, true); }
-static WINAPI TT_NOSP DWORD tt_WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable) { return wait_single(h, ms, alertable, true); }
+TT_BEHIND DWORD wait_single_behind(HANDLE h, DWORD ms, bool alertable) { return wait_single(h, ms, alertable, true); }
+static WINAPI TT_NOSP DWORD tt_WaitForSingleObject(HANDLE h, DWORD ms) { return BEHIND_ARRAYS(h) ? wait_single_behind(h, ms, false) : wait_single(h, ms, false, true); }
+static WINAPI TT_NOSP DWORD tt_WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable) { return BEHIND_ARRAYS(h) ? wait_single_behind(h, ms, alertable) : wait_single(h, ms, alertable, true); }
 static WINAPI DWORD tt_WaitForMultipleObjects(DWORD n, const HANDLE *h, BOOL all, DWORD ms) { return wait_multi(n, h, all, ms, false, NULL, true); }
 static WINAPI DWORD tt_WaitForMultipleObjectsEx(DWORD n, const HANDLE *h, BOOL all, DWORD ms, BOOL alertable) { return wait_multi(n, h, all, ms, alertable, NULL, true); }
 /* Cold MS-ABI helpers so tt_SignalObjectAndWait keeps 0 XMM spills on the fast path while preserving
@@ -3145,11 +3367,11 @@ static WINAPI __attribute__((noinline, cold)) bool ms_caller_is_titania(const vo
 /* Both handles are checked before anything happens. The signal comes after this thread is on
  * the wait list (Windows only promises "more efficient than two calls"; this is the stronger
  * guarantee programs written against Wine's server-side implementation rely on). */
-static WINAPI TT_NOSP DWORD tt_SignalObjectAndWait(HANDLE sig, HANDLE w, DWORD ms, BOOL alertable)
+static TT_AI DWORD signal_and_wait(HANDLE sig, HANDLE w, DWORD ms, BOOL alertable, const void *caller)
 {
     LONG_PTR sv = (LONG_PTR)sig, wv = (LONG_PTR)w;
     if (__builtin_expect(sv == -1 || sv == -2 || sv == -4 || sv == -5 || sv == -6, 0)) {
-        tt_set_last_error(ms_soaw_type_mismatch(__builtin_return_address(0)));
+        tt_set_last_error(ms_soaw_type_mismatch(caller));
         return WAIT_FAILED;
     }
     tt_object *s = href(sig, 0);
@@ -3159,7 +3381,7 @@ static WINAPI TT_NOSP DWORD tt_SignalObjectAndWait(HANDLE sig, HANDLE w, DWORD m
     }
     if (s->type != TT_OBJ_EVENT && s->type != TT_OBJ_SEMAPHORE && s->type != TT_OBJ_MUTEX) {
         oref_drop(s);
-        tt_set_last_error(ms_soaw_type_mismatch(__builtin_return_address(0)));
+        tt_set_last_error(ms_soaw_type_mismatch(caller));
         return WAIT_FAILED;
     }
     if ((s->type == TT_OBJ_EVENT || s->type == TT_OBJ_SEMAPHORE) && !handle_has_right(sig, 0x2u /* *_MODIFY_STATE */)) {
@@ -3169,18 +3391,18 @@ static WINAPI TT_NOSP DWORD tt_SignalObjectAndWait(HANDLE sig, HANDLE w, DWORD m
     }
     if (__builtin_expect(wv == -4 || wv == -5 || wv == -6, 0)) {
         oref_drop(s);
-        tt_set_last_error(ms_soaw_type_mismatch(__builtin_return_address(0)));
+        tt_set_last_error(ms_soaw_type_mismatch(caller));
         return WAIT_FAILED;
     }
     tt_object *o = href(w, 0);
     if (!o && wv != -1) {
         HANDLE t = std_translate(w);
-        if (t != w && !ms_caller_is_titania(__builtin_return_address(0))) { o = href(t, 0); w = t; }
+        if (t != w && !ms_caller_is_titania(caller)) { o = href(t, 0); w = t; }
     }
     if (!o && wv != -1) { oref_drop(s); tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
     if (o && !wait_access_ok(w)) { oref_drop(o); oref_drop(s); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
     if (__builtin_expect(o && !obj_waitable(o), 0)) {
-        DWORD err = o->type == TT_OBJ_FIND ? ERROR_INVALID_HANDLE : ms_soaw_type_mismatch(__builtin_return_address(0));
+        DWORD err = o->type == TT_OBJ_FIND ? ERROR_INVALID_HANDLE : ms_soaw_type_mismatch(caller);
         oref_drop(o); oref_drop(s); tt_set_last_error(err); return WAIT_FAILED;
     }
     if (o && __builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_look_first(o);
@@ -3193,6 +3415,12 @@ static WINAPI TT_NOSP DWORD tt_SignalObjectAndWait(HANDLE sig, HANDLE w, DWORD m
     oref_drop(s);
     if (r == WAIT_FAILED) tt_set_last_error(err);
     return r;
+}
+TT_BEHIND DWORD signal_and_wait_behind(HANDLE sig, HANDLE w, DWORD ms, BOOL alertable, const void *caller) { return signal_and_wait(sig, w, ms, alertable, caller); }
+static WINAPI TT_NOSP DWORD tt_SignalObjectAndWait(HANDLE sig, HANDLE w, DWORD ms, BOOL alertable)
+{
+    if (BEHIND_ARRAYS(sig) || BEHIND_ARRAYS(w)) return signal_and_wait_behind(sig, w, ms, alertable, __builtin_return_address(0));
+    return signal_and_wait(sig, w, ms, alertable, __builtin_return_address(0));
 }
 
 static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULONG_PTR arg)
@@ -3375,7 +3603,7 @@ bool tt_wait_called(uintptr_t fn, uintptr_t called)
     for (const void *f : { (void *)tt_WaitForSingleObject, (void *)tt_WaitForSingleObjectEx, (void *)tt_WaitForMultipleObjects, (void *)tt_WaitForMultipleObjectsEx,
                            (void *)sleep_ex_slow, (void *)tt_NtDelayExecution, (void *)delay_wait })
         if (fn == (uintptr_t)f) return true;
-    return called == (uintptr_t)sleep_ex_slow;
+    return called == (uintptr_t)sleep_ex_slow || called == (uintptr_t)wait_single_behind;
 }
 
 /* ------------------------------------------------------------------ thread objects */
@@ -3669,21 +3897,21 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
     DWORD eff = tracked_access | (raw_access & 0x01000000u);
     if (existed) {
         if (tt_nt_create_no_openif) {
-            tt_object_release(sh);
+            tt_object_handle_unpin(sh);
             tt_set_last_nt_error((NTSTATUS)0xC0000035 /* STATUS_OBJECT_NAME_COLLISION */);
             return NULL;
         }
         DWORD granted_sd = 0;
         if (raw_access) {
             if (DWORD se = tt_object_access_check(sh, raw_access, false, &granted_sd)) {
-                tt_object_release(sh);
+                tt_object_handle_unpin(sh);
                 tt_set_last_nt_error(sync_named_nt(se));
                 return NULL;
             }
         }
         if ((raw_access & 0x02000000u) && granted_sd) eff = granted_sd | (raw_access & 0x01000000u) | TT_ACCESS_TRACKED_;
     }
-    HANDLE h = sync_handle(sh, flags, eff);
+    HANDLE h = sync_handle(sh, flags, eff, true);
     if (h) tt_set_last_error(existed ? ERROR_ALREADY_EXISTS : 0);
     return h;
 }
@@ -3696,7 +3924,6 @@ static HANDLE open_named_(const char *name, int type, BOOL inherit, DWORD tracke
     if (o && (o->type != type || (type == TT_OBJ_TIMER && o->u.timer.is_ir_timer))) {   /* (not reserved) */
         tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000024); return NULL;
     }
-    bool reserved = o != NULL;
     if (!o) {
         bool existed; DWORD err = ERROR_FILE_NOT_FOUND;
         o = tt_shobj_named(type, name, NULL, false, &existed, &err);
@@ -3704,22 +3931,20 @@ static HANDLE open_named_(const char *name, int type, BOOL inherit, DWORD tracke
     }
     DWORD req = tracked_access & ~TT_ACCESS_TRACKED_;
     if (!req && !(raw_access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) {
-        if (reserved) handle_count_drop(o);
-        tt_object_release(o);
+        tt_object_handle_unpin(o);
         tt_set_last_nt_error((NTSTATUS)0xC0000022);
         return NULL;
     }
     extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
     DWORD granted_sd = 0;
     if (DWORD se = tt_object_access_check(o, raw_access, false, &granted_sd)) {
-        if (reserved) handle_count_drop(o);
-        tt_object_release(o);
+        tt_object_handle_unpin(o);
         tt_set_last_nt_error(sync_named_nt(se));
         return NULL;
     }
     if ((raw_access & 0x02000000u) && granted_sd) tracked_access = granted_sd | TT_ACCESS_TRACKED_;
     else if (raw_access & 0x01000000u) tracked_access |= 0x01000000u;
-    return sync_handle(o, inherit ? 1 : 0, tracked_access, reserved);
+    return sync_handle(o, inherit ? 1 : 0, tracked_access, true);
 }
 
 /* TITANIA_DEBUG=1: the named kernel objects a program opens, and the ones it creates that already exist or fail (a protector
@@ -3877,9 +4102,10 @@ static TT_AI BOOL event_op(HANDLE h, int op)
     oref_drop(o);
     return TRUE;
 }
-static WINAPI BOOL tt_SetEvent(HANDLE h) { return event_op(h, 0); }
-static WINAPI BOOL tt_ResetEvent(HANDLE h) { return event_op(h, 1); }
-static WINAPI BOOL tt_PulseEvent(HANDLE h) { return event_op(h, 2); }
+TT_BEHIND BOOL event_op_behind(HANDLE h, int op) { return event_op(h, op); }
+static WINAPI BOOL tt_SetEvent(HANDLE h) { return BEHIND_ARRAYS(h) ? event_op_behind(h, 0) : event_op(h, 0); }
+static WINAPI BOOL tt_ResetEvent(HANDLE h) { return BEHIND_ARRAYS(h) ? event_op_behind(h, 1) : event_op(h, 1); }
+static WINAPI BOOL tt_PulseEvent(HANDLE h) { return BEHIND_ARRAYS(h) ? event_op_behind(h, 2) : event_op(h, 2); }
 
 static HANDLE u8_CreateMutex(void *sa, BOOL owned, LPCSTR name, DWORD access)
 {
@@ -3918,7 +4144,7 @@ static HANDLE u8_OpenMutex(DWORD a, BOOL i, LPCSTR name) { return open_named(nam
 static HANDLE u8_OpenSemaphore(DWORD a, BOOL i, LPCSTR name) { return open_named(name, TT_OBJ_SEMAPHORE, i, sem_rights(a), a); }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenSemaphoreW(DWORD a, BOOL i, LPCWSTR name)
 { char *n = tt_w2u(name, -1); HANDLE h = u8_OpenSemaphore(a, i, n); free(n); TRACE_OBJ("OpenSemaphoreW", name, a, h, false); return h; }
-static WINAPI TT_NOSP BOOL tt_ReleaseMutex(HANDLE h)
+static TT_AI BOOL tt_ReleaseMutex_any(HANDLE h)
 {
     tt_object *o = href(h, TT_OBJ_MUTEX);
     if (!o) return ms_bool_fail_nt((NTSTATUS)0xC0000008);
@@ -3942,6 +4168,8 @@ static WINAPI TT_NOSP BOOL tt_ReleaseMutex(HANDLE h)
     if (!ok) return ms_bool_fail_nt((NTSTATUS)0xC0000046 /* STATUS_MUTANT_NOT_OWNED */);
     return TRUE;
 }
+TT_BEHIND BOOL tt_ReleaseMutex_behind(HANDLE h) { return tt_ReleaseMutex_any(h); }
+static WINAPI TT_NOSP BOOL tt_ReleaseMutex(HANDLE h) { return BEHIND_ARRAYS(h) ? tt_ReleaseMutex_behind(h) : tt_ReleaseMutex_any(h); }
 
 /* the threadpool's waiter gives back a mutex its wait acquired for nobody (threadpool.cpp): released by the waiter
  * thread, its owner; abandoned again if the wait took it abandoned, so the next owner still sees WAIT_ABANDONED
@@ -4010,7 +4238,7 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateMutexExA(void *sa, LPCSTR name, DWORD 
 }
 /* n <= 0: ERROR_INVALID_PARAMETER, above the maximum: ERROR_TOO_MANY_POSTS; *prev is only
  * written on success */
-static WINAPI TT_NOSP BOOL tt_ReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
+static TT_AI BOOL tt_ReleaseSemaphore_any(HANDLE h, LONG n, LONG *prev)
 {
     tt_object *o = href(h, TT_OBJ_SEMAPHORE);
     if (!o) return ms_bool_fail_nt((NTSTATUS)0xC0000008);
@@ -4035,6 +4263,8 @@ static WINAPI TT_NOSP BOOL tt_ReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
     if (prev) *prev = old;
     return TRUE;
 }
+TT_BEHIND BOOL tt_ReleaseSemaphore_behind(HANDLE h, LONG n, LONG *prev) { return tt_ReleaseSemaphore_any(h, n, prev); }
+static WINAPI TT_NOSP BOOL tt_ReleaseSemaphore(HANDLE h, LONG n, LONG *prev) { return BEHIND_ARRAYS(h) ? tt_ReleaseSemaphore_behind(h, n, prev) : tt_ReleaseSemaphore_any(h, n, prev); }
 
 /* Zero-XMM-spill MS-ABI core helpers for ntdll_obj.cpp (NtSet/Reset/Clear/PulseEvent, NtReleaseMutant, NtReleaseSemaphore):
  * single href()/oref_drop(), zero LastError save/restore churn, zero SysV calls on hot path. */
@@ -4058,7 +4288,7 @@ static WINAPI __attribute__((noinline, cold)) bool ms_event_op_shared_prev(tt_ob
     if (op != 1 && is_shared) ms_page_notify(o);
     return prev;
 }
-WINAPI TT_NOSP NTSTATUS tt_nt_event_op(HANDLE h, int op, LONG *prev)
+static TT_AI NTSTATUS tt_nt_event_op_any(HANDLE h, int op, LONG *prev)
 {
     NTSTATUS pst = 0;
     if (prev && __builtin_expect(!tt_probe_write_aligned(prev, sizeof(LONG), 4, &pst), 0)) return pst;
@@ -4082,7 +4312,9 @@ WINAPI TT_NOSP NTSTATUS tt_nt_event_op(HANDLE h, int op, LONG *prev)
     if (prev) { LONG w = was ? 1 : 0; memcpy(prev, &w, sizeof w); }
     return 0;
 }
-WINAPI TT_NOSP NTSTATUS tt_nt_release_mutant(HANDLE h, LONG *prev)
+TT_BEHIND NTSTATUS tt_nt_event_op_behind(HANDLE h, int op, LONG *prev) { return tt_nt_event_op_any(h, op, prev); }
+WINAPI TT_NOSP NTSTATUS tt_nt_event_op(HANDLE h, int op, LONG *prev) { return BEHIND_ARRAYS(h) ? tt_nt_event_op_behind(h, op, prev) : tt_nt_event_op_any(h, op, prev); }
+static TT_AI NTSTATUS tt_nt_release_mutant_any(HANDLE h, LONG *prev)
 {
     NTSTATUS pst = 0;
     if (prev && __builtin_expect(!tt_probe_write_aligned(prev, sizeof(LONG), 4, &pst), 0)) return pst;
@@ -4115,7 +4347,9 @@ WINAPI TT_NOSP NTSTATUS tt_nt_release_mutant(HANDLE h, LONG *prev)
     if (prev) memcpy(prev, &prev_count, sizeof prev_count);
     return 0;
 }
-WINAPI TT_NOSP NTSTATUS tt_nt_release_semaphore(HANDLE h, LONG n, LONG *prev)
+TT_BEHIND NTSTATUS tt_nt_release_mutant_behind(HANDLE h, LONG *prev) { return tt_nt_release_mutant_any(h, prev); }
+WINAPI TT_NOSP NTSTATUS tt_nt_release_mutant(HANDLE h, LONG *prev) { return BEHIND_ARRAYS(h) ? tt_nt_release_mutant_behind(h, prev) : tt_nt_release_mutant_any(h, prev); }
+static TT_AI NTSTATUS tt_nt_release_semaphore_any(HANDLE h, LONG n, LONG *prev)
 {
     if (__builtin_expect(n <= 0, 0)) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
     NTSTATUS pst = 0;
@@ -4143,6 +4377,8 @@ WINAPI TT_NOSP NTSTATUS tt_nt_release_semaphore(HANDLE h, LONG n, LONG *prev)
     if (prev) memcpy(prev, &old, sizeof old);
     return 0;
 }
+TT_BEHIND NTSTATUS tt_nt_release_semaphore_behind(HANDLE h, LONG n, LONG *prev) { return tt_nt_release_semaphore_any(h, n, prev); }
+WINAPI TT_NOSP NTSTATUS tt_nt_release_semaphore(HANDLE h, LONG n, LONG *prev) { return BEHIND_ARRAYS(h) ? tt_nt_release_semaphore_behind(h, n, prev) : tt_nt_release_semaphore_any(h, n, prev); }
 
 /* ------------------------------------------------------------------ waitable timers
  * One native timer thread per process serves all armed timers: a list sorted by due time (CLOCK_MONOTONIC
@@ -7090,7 +7326,7 @@ extern "C" WINAPI BOOL tt_sync_release_sem(HANDLE h, LONG n, LONG *prev) { retur
 
 /* x86-64: through tt_ntb_bridge while ntdll is patched (they may call a program hook on an ntdll export) */
 TT_NT_BRIDGE(CloseHandle)
-TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestCountLockSleep), TT_X(TitaniaTestHoldObject), TT_X(TitaniaTestClockStep),
+TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestNamedGap), TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestCountLockSleep), TT_X(TitaniaTestHoldObject), TT_X(TitaniaTestClockStep),
     TT_XNT(CloseHandle), TT_X(DuplicateHandle), TT_X(GetHandleInformation), TT_X(SetHandleInformation),
     TT_X(WaitForSingleObject), TT_X(WaitForSingleObjectEx), TT_X(WaitForMultipleObjects), TT_X(WaitForMultipleObjectsEx),
     TT_X(SignalObjectAndWait), TT_X(QueueUserAPC), TT_X(Sleep), TT_X(SleepEx), TT_X(NtDelayExecution),

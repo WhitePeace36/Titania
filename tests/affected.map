@@ -10277,7 +10277,14 @@ tests/folders.sh               ^test_folders_1440\b
 tests/one_dirent.c             ^test_folders_1440\b
 
 # test_named_objects_1440: names shared by processes, what they and the start of a program cost, sort rules, launching a COM server
-src/shobj.cpp                  ^test_named_objects_1440 (calls|dirs|errors)\b
+src/shobj.cpp                  ^test_named_objects_1440 (calls|race|gap|lost|dirs|errors)\b
+src/sync.cpp                   ^test_named_objects_1440 (calls|race|gap)\b
+src/util/named_object.h        ^test_named_objects_1440 gap\b
+src/file_map.cpp               ^test_named_objects_1440 gap\b
+src/security_objects.cpp       ^test_named_objects_1440 gap\b
+src/spawn.cpp                  ^test_named_objects_1440 gap\b
+src/ntdll_ktm_syscalls.cpp     ^test_named_objects_1440 gap\b
+src/ntdll_obj.cpp              ^test_named_objects_1440 gap\b
 src/orpc.cpp                   ^test_named_objects_1440 (calls|dirs|start|launch|export)\b
 src/nls.cpp                    ^test_named_objects_1440 (start|sort|first|locales)\b
 src/util/cache_file.h          ^test_named_objects_1440 (sort|first)\b
@@ -10782,3 +10789,10 @@ src/formatmsg.cpp              ^test_ui_language_1440 pc\b
 src/ntdll_nls_ext.cpp          ^test_ui_language_1440 user\b
 src/ntdll_syscalls_ext.cpp     ^test_ui_language_1440 user\b
 tests/test_ui_language_1440.*  ^test_ui_language_1440\b
+src/handle_table.h             ^test_many_handles_1440\b
+src/sync.cpp                   ^test_many_handles_1440\b
+src/ntdll.cpp                  ^test_many_handles_1440\b
+src/spawn.cpp                  ^test_many_handles_1440\b
+src/ws2_32.cpp                 ^test_many_handles_1440\b
+tests/test_many_handles_1440.c ^test_many_handles_1440\b
+src/handle_table.h             ^(wave_882|wave_965|wave_1062_handle_table_full_siblings|wave_1060_audit36_ntdll_reg|test_file_saves_1440)\b

@@ -1,6 +1,10 @@
 #!/bin/sh
 # named_objects_1440.sh RUNTIME CASE...   run in build*/tests (tests/run_tests.sh has an entry for each case)
 #   calls    PERF-13: what the host is asked for OpenEvent of a name that does not exist, and for a new event (strace)
+#   race     PERF-13-1: ... and that one name is one object while two processes with eight threads each make and close it all the time
+#   gap      HTB-6: ... and when a thread stands between the name and the handle of an object it makes or opens; no way out without a
+#            handle leaves the name behind
+#   lost     ... and that CreateMutex goes on for as long as others make and remove the name under its hands
 #   dirs     ... and that the directory of the names is still made again when it is gone, and never used when it is a link, open to
 #            others or below a directory others may change
 #   errors   E-G: a host without free descriptors is ERROR_TOO_MANY_OPEN_FILES, not "access denied"
@@ -14,7 +18,7 @@
 . "$(dirname "$0")/in_sandbox.sh"
 R=$1; shift
 H=$(cd "$(dirname "$0")" && pwd) EXE=test_named_objects_1440.exe
-CASES="calls dirs errors services start sort first locales launch export"
+CASES="calls race gap lost dirs errors services start sort first locales launch export"
 T=$(mktemp -d "$PWD/named-objects.XXXXXX") || exit 1
 P=
 trap 'exec 3>&-; [ -z "$P" ] || wait $P; rm_prefixes "$R" "$T"' EXIT
@@ -53,9 +57,31 @@ c_calls() {
         on && $1 == t && $0 ~ q "end" { print int(n / 100); on = 0; next }
         on && $1 == t && !/resumed>/ { n++ }' "$T/log")
     echo "OpenEvent of a missing name: $1 system calls; a new event and its end: $2"
-    [ $fails = 0 ] && [ "${1:-99}" -le 4 ] && [ "${2:-99}" -le 22 ] || awk '/o[.]tt-mark-begin/ { t = $1 } $1 == t && !/resumed>/ { sub(/[(].*/, "", $2); print $2 }' "$T/log" | command sort | uniq -c | command sort -rn | head -20
+    [ $fails = 0 ] && [ "${1:-99}" -le 4 ] && [ "${2:-99}" -le 19 ] || awk '/o[.]tt-mark-begin/ { t = $1 } $1 == t && !/resumed>/ { sub(/[(].*/, "", $2); print $2 }' "$T/log" | command sort | uniq -c | command sort -rn | head -20
     [ "${1:-99}" -le 4 ] || bad "OpenEvent of a missing name: $1 system calls, not 4"
-    [ "${2:-99}" -le 22 ] || bad "a new event and its end: $2 system calls, not 22"
+    [ "${2:-99}" -le 19 ] || bad "a new event and its end: $2 system calls, not 19"
+    # the relay thread is woken when the lock it needs is free: otherwise it sleeps again, and who holds the lock wakes it twice
+    m=$(awk '/futex_waitv/ { r[$1] } /FUTEX_WAIT_PRIVATE/ && $1 in r { n++ } END { print n + 0 }' "$T/log")
+    echo "the relay met a lock $m times in 100 events"
+    [ "$m" -le 10 ] || bad "the relay met a lock $m times in 100 events, not 10 at most"
+}
+c_race() { "$R" $EXE race 2>&1 | tr -d '\r' >"$T/out"; grep -q '^= race 0' "$T/out" || bad "$(head -20 "$T/out")"; grep '^the name' "$T/out"; }
+c_gap() {
+    for m in gap ways; do
+        TT_TEST_HANDLE_BLOCKS=1 "$R" $EXE $m 2>&1 | tr -d '\r' >"$T/out"; grep -q "^= $m 0" "$T/out" || bad "$(head -60 "$T/out")"
+    done
+}
+# a dangling link in place of the name: nothing to open, but the name is taken; every round of CreateMutex is a lost one. Ten links of
+# 2000 "./" each make a round slow (some 0.1 ms): the link goes long after the first rounds and long before the last one
+c_lost() {
+    talk; say create first 0
+    D=$(ls -d "$T"/run/titania-????????-*); dots=$(printf '%02000d' 0 | sed 's|0|./|g')
+    for i in 1 2 3 4 5 6 7 8 9 10; do ln -s "$dots$((i + 1))" "$T/$i"; done
+    ln -s "$T/1" "$D/o.lost"
+    { sleep 0.03; rm "$D/o.lost"; } 3>&- & _rm=$!
+    say mutex lost 0; wait $_rm; [ -f "$D/o.lost" ] || bad "no mutex o.lost"
+    ln -s none "$D/o.stays"; say mutex stays 5   # a name that nobody can use: an error, not a wait for ever
+    hush
 }
 c_dirs() {
     talk; say create a 0

@@ -6,6 +6,7 @@
 #include "util/pe_image.h"
 #include "util/rwlock.h"
 #include "util/fd_io.h"
+#include "util/named_object.h"
 #include "nt_internal.h"
 #include "builtin_image.h"
 #include <map>
@@ -444,6 +445,7 @@ static HANDLE alloc_handle_sa_access(tt_object *o, const void *sa, DWORD access)
     return h;
 }
 static void file_map_track(tt_object *o, int fd, DWORD prot);
+/* the caller's handle is counted (util/named_object.h) */
 static tt_object *section_object(const tt_named_sec &s, DWORD prot, char *name, const void *sa = nullptr, bool track_file = false)
 {
     tt_object *o = tt_object_new(TT_OBJ_MAPPING);
@@ -570,20 +572,21 @@ static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size
     extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
     extern bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD prot, bool create, tt_named_sec *out, DWORD *err, const void *sa);
     extern __thread bool tt_nt_create_no_openif;
-    if (tt_object *ex = tt_named_lookup(nm)) {
+    const bool inherit = tt_sa_inherit(sa);
+    if (tt_object *ex = tt_named_open(nm)) {
         free(pn);
-        if (ex->type != TT_OBJ_MAPPING) { tt_object_release(ex); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-        if (tt_nt_create_no_openif) { tt_object_release(ex); tt_set_last_error(ERROR_ALREADY_EXISTS); return NULL; }
+        if (ex->type != TT_OBJ_MAPPING) { tt_object_handle_unpin(ex); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+        if (tt_nt_create_no_openif) { tt_object_handle_unpin(ex); tt_set_last_error(ERROR_ALREADY_EXISTS); return NULL; }
         DWORD check_acc = from_cfm ? (prot_to_section_access(prot) & ~TT_ACCESS_TRACKED_) : raw_access;
         DWORD granted_sd = 0;
         if (check_acc) {
             if (DWORD se = tt_object_access_check(ex, check_acc, false, &granted_sd)) {
-                tt_object_release(ex); tt_set_last_error(se); return NULL;
+                tt_object_handle_unpin(ex); tt_set_last_error(se); return NULL;
             }
         }
         DWORD eff = from_cfm ? prot_to_section_access(ex->u.mapping.prot)
                              : (((raw_access & 0x02000000u) && granted_sd) ? (granted_sd | (raw_access & 0x01000000u) | TT_ACCESS_TRACKED_) : (access | (raw_access & 0x01000000u)));
-        HANDLE h = alloc_handle_sa_access(ex, sa, eff);   /* (takes the reference) */
+        HANDLE h = tt_handle_alloc_counted(ex, eff, inherit);   /* (takes the reference) */
         if (h) tt_set_last_error(ERROR_ALREADY_EXISTS);
         else { tt_object_release(ex); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
         return h;
@@ -594,17 +597,17 @@ static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size
     if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     DWORD eff = (from_cfm && s.existed) ? prot_to_section_access(o->u.mapping.prot) : (access | (raw_access & 0x01000000u));
     if (s.existed) {
-        if (tt_nt_create_no_openif) { tt_object_release(o); tt_set_last_error(ERROR_ALREADY_EXISTS); return NULL; }
+        if (tt_nt_create_no_openif) { tt_object_handle_unpin(o); tt_set_last_error(ERROR_ALREADY_EXISTS); return NULL; }
         DWORD check_acc = from_cfm ? (prot_to_section_access(prot) & ~TT_ACCESS_TRACKED_) : raw_access;
         DWORD granted_sd = 0;
         if (check_acc) {
             if (DWORD se = tt_object_access_check(o, check_acc, false, &granted_sd)) {
-                tt_object_release(o); tt_set_last_error(se); return NULL;
+                tt_object_handle_unpin(o); tt_set_last_error(se); return NULL;
             }
         }
         if (!from_cfm && (raw_access & 0x02000000u) && granted_sd) eff = granted_sd | (raw_access & 0x01000000u) | TT_ACCESS_TRACKED_;
     }
-    HANDLE h = alloc_handle_sa_access(o, sa, eff);
+    HANDLE h = tt_handle_alloc_counted(o, eff, inherit);
     if (h) tt_set_last_error(s.existed ? ERROR_ALREADY_EXISTS : 0);
     else { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
     return h;
@@ -781,28 +784,27 @@ static HANDLE open_section_u8(DWORD raw_access, bool inherit, LPCSTR name)
     char *pn = tt_pns_translate(name, &err);
     if (err) { tt_set_last_error(err); return NULL; }
     const char *nm = pn ? pn : name;
-    tt_object *o = tt_named_lookup(nm);
+    tt_object *o = tt_named_open(nm);
     if (o) {
         free(pn);
-        if (o->type != TT_OBJ_MAPPING) { tt_object_release(o); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+        if (o->type != TT_OBJ_MAPPING) { tt_object_handle_unpin(o); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     } else {
         tt_named_sec s;
         if (!tt_named_section_open(nm, -1, 0, 0, false, &s, &err)) { free(pn); tt_set_last_error(err); return NULL; }
         o = section_object(s, s.prot, pn ? pn : strdup(name), nullptr, s.hold >= 0);
         if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     }
-    if (!raw_access) { tt_object_release(o); tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+    if (!raw_access) { tt_object_handle_unpin(o); tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
     DWORD granted_sd = 0;
     if (DWORD se = tt_object_access_check(o, raw_access, false, &granted_sd)) {
-        tt_object_release(o);
+        tt_object_handle_unpin(o);
         tt_set_last_error(se);
         return NULL;
     }
     DWORD tracked = ((raw_access & 0x02000000u) && granted_sd ? (granted_sd | (raw_access & 0x01000000u)) : (tt_section_access(raw_access) | (raw_access & 0x01000000u))) | TT_ACCESS_TRACKED_;
-    HANDLE h = tt_handle_alloc_access(o, tracked);   /* (takes the reference; no access=0 publish window) */
+    HANDLE h = tt_handle_alloc_counted(o, tracked, inherit);   /* (takes the reference; no access=0 publish window) */
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    if (inherit) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 WINAPI HANDLE tt_file::u8_OpenFileMapping(DWORD access, BOOL inherit, LPCSTR name)
