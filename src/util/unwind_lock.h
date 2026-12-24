@@ -15,7 +15,8 @@ namespace tt {
 /* A recursive lock for the entries below, cheaper than a pthread mutex: a free one is a compare-and-swap, inline. No
  * no-suspend region. Its owner is named by the address of a variable of the thread. */
 struct CallMutex {
-    std::atomic<uint32_t> state{0};   /* 0 free, 1 held, 2 held with waiters (futex word) */
+    /* futex word: 0 free, 1 held, 2 held with waiters, 3 the same and one has waited for long, 4 free, but for those that waited */
+    std::atomic<uint32_t> state{0};
     std::atomic<uintptr_t> owner{0};
     unsigned depth = 0;
     __attribute__((always_inline)) bool try_lock()
@@ -32,10 +33,11 @@ struct CallMutex {
     {
         if (__builtin_expect(--depth != 0, 0)) return;
         owner.store(0, std::memory_order_relaxed);
-        if (__builtin_expect(state.exchange(0, std::memory_order_release) == 2, 0)) wake(&state);
+        uint32_t c = 1;
+        if (__builtin_expect(!state.compare_exchange_strong(c, 0, std::memory_order_release, std::memory_order_relaxed), 0)) unlock_waited();
     }
     WINAPI __attribute__((noinline, cold)) bool wait();   /* takes it. false: a stop came first and is due (tt_stop_due) */
-    static WINAPI __attribute__((noinline, cold)) void wake(void *state);
+    WINAPI __attribute__((noinline, cold)) void unlock_waited();
 };
 
 /* takes or gives back a lock and notes it in one step for a stop */

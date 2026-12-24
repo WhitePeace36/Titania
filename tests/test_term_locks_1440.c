@@ -12,7 +12,8 @@
  *
  * Ours too: the many rounds (the object is whole for its next user, or a damaged ILockBytes document says STG_E_REVERTED),
  * that a thread which only waits for the object ends at once, the locks of 12 nested documents, the rounds with three more
- * threads at work ("busy": on the same object; "own layouts": on theirs, of the same font), the program's own font objects.
+ * threads at work ("busy": on the same object; "own layouts": on theirs, of the same font), the program's own font objects;
+ * a layout that three threads use without a pause is had by a fourth in its turn ("turns").
  *
  * Threads ended in BitBlt and SetPixel next to a thread that paints ("gdi"): it paints on. (Bug: one ended in BitBlt gave the
  * reader's side of the GDI lock back twice, every later GDI call of the process waited for good.)
@@ -46,7 +47,8 @@
 #include <string.h>
 
 static int g_fail;
-#define CHECK(c, ...) do { if (!(c)) { int e_ = (int)GetLastError(); g_fail++; printf("FAIL line %d: %s (err %#x): ", __LINE__, #c, e_); printf(__VA_ARGS__); printf("\n"); } } while (0)
+static char g_why[200];   /* the first failure, for the last line: the host faults of a red run fill what the runner shows (PB-6) */
+#define CHECK(c, ...) do { if (!(c)) { int e_ = (int)GetLastError(); if (!g_fail++) snprintf(g_why, sizeof g_why, __VA_ARGS__); printf("FAIL line %d: %s (err %#x): ", __LINE__, #c, e_); printf(__VA_ARGS__); printf("\n"); } } while (0)
 #define N(a) ((int)(sizeof(a) / sizeof *(a)))
 enum { BIG = 32 << 20 };
 static BYTE *g_big;
@@ -689,6 +691,28 @@ static void t_rounds(const struct rounds *r)
     CHECK(broken < r->n, "rounds: %s: always damaged", r->name);
 }
 
+/* ---- one layout, three threads that measure it without a pause: the fourth gets its turn (TERM-LOCKS-1: who gave the lock back had
+ * it again before the thread it woke, so that one waited for hundreds of measurements). Counted in turns, not in time */
+static volatile LONG g_turns;
+static DWORD WINAPI turns_thread(void *p) { (void)p; for (int i = 1; !g_quit; i++) { rd_work(i); InterlockedIncrement(&g_turns); } return 0; }
+static void t_turns(void)
+{
+    HANDLE c[3]; enum { MINE = 20 };
+    rd_open();
+    g_quit = 0;
+    for (int k = 0; k < N(c); k++) CHECK(c[k] = CreateThread(NULL, 0, turns_thread, NULL, 0, NULL), "turns: thread");
+    while (g_turns < 3) Sleep(1);
+    LONG at = g_turns;
+    for (int i = 0; i < MINE; i++) CHECK(!rd_work(i), "turns: %d", i);
+    at = g_turns - at;
+    g_quit = 1;
+    CHECK(WaitForMultipleObjects(N(c), c, TRUE, 10000) == WAIT_OBJECT_0, "turns: a thread hangs");
+    for (int k = 0; k < N(c); k++) CloseHandle(c[k]);
+    printf("turns: %ld of three threads during %d of a fourth\n", at, MINE);
+    CHECK(at <= 15 * MINE, "turns: %ld of the others for %d: the lock goes to who had it last", at, MINE);
+    rd_close();
+}
+
 /* ---- ended in the program's ILockBytes, under the locks of 12 documents, each in a stream of the one before: none stays
  * locked, and what the calls left half changed is not used */
 enum { DEEP = 12 };
@@ -976,7 +1000,7 @@ static void all(void)
     HANDLE h[4]; struct job *at[4]; int n = 0, next = 0;
     for (int i = 0; i < N(rounds); i++) job("rounds", rounds[i].name);
     for (int i = 0; i < N(users); i++) { job("user", users[i].name); job("x", users[i].name)->exits = &users[i]; if (i < 6) job("waiter", users[i].name); }
-    job("deep", NULL); job("inline", NULL); job("region", NULL); job("reenter", NULL); job("gdi", NULL); job("acm", NULL); job("xaudio2", NULL);
+    job("turns", NULL); job("deep", NULL); job("inline", NULL); job("region", NULL); job("reenter", NULL); job("gdi", NULL); job("acm", NULL); job("xaudio2", NULL);
     while (n || next < g_njobs) {
         while (n < N(h) && next < g_njobs) {
             struct job *j = &g_jobs[next++];
@@ -1018,6 +1042,7 @@ int main(int argc, char **argv)
     if (!part) { all(); goto done; }
     if (!strcmp(part, "waiter")) for (int i = 0; i < 6; i++) if (!only || !strcmp(only, users[i].name)) t_waiter(&users[i]);
     if (!strcmp(part, "rounds")) for (int i = 0; i < N(rounds); i++) if (!only || !strcmp(only, rounds[i].name)) t_rounds(&rounds[i]);
+    if (!strcmp(part, "turns")) t_turns();
     if (!strcmp(part, "deep")) t_deep();
     if (!strcmp(part, "inline")) t_inline();
     if (!strcmp(part, "region")) t_region();
@@ -1025,7 +1050,7 @@ int main(int argc, char **argv)
     if (!strcmp(part, "acm")) t_acm();
     if (!strcmp(part, "xaudio2")) t_xaudio2();
     if (!strcmp(part, "reenter")) { capi_open(); t_reenter(); }
-    if (strchr("wrdiga", part[0])) goto done;
+    if (strchr("wrdigat", part[0]) && strcmp(part, "term")) goto done;
     bool user = !strcmp(part, "user");
     for (int i = 0; i < N(users); i++) {
         const struct user *u = &users[i];
@@ -1043,7 +1068,7 @@ int main(int argc, char **argv)
         if (user || !strcmp(part, "exitthread")) t_exitthread(u);
     }
 done:
-    if (g_fail) { printf("TEST_TERM_LOCKS_1440 FAILED (%d): %s\n", g_fail, part ? part : "all"); return 1; }
+    if (g_fail) { printf("TEST_TERM_LOCKS_1440 FAILED (%d): %s: %s\n", g_fail, part ? part : "all", g_why); return 1; }
     if (!part) printf("TEST_TERM_LOCKS_1440 OK\n");   /* (a child's word is not the whole test's) */
     return 0;
 }
