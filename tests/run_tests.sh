@@ -4863,6 +4863,7 @@ if [ "$B" != build32 ]; then
     run "test_split_unwind_1440 steps (EXC2-1, EXC2-2: the caller at every instruction of functions split into chained parts: a call directly before a jmp into another part, tail calls, also to the own start)" "SPLIT UNWIND steps OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_split_unwind_1440.exe steps
     run "test_split_unwind_1440 raise (an exception, a longjmp and a C++ throw out of each call of these functions)" "SPLIT UNWIND raise OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_split_unwind_1440.exe raise
     run "test_split_unwind_1440 broken (chains that are a circle or lead out of the image)" "SPLIT UNWIND broken OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_split_unwind_1440.exe broken
+    run "test_split_unwind_1440 cost (EXC2-5: instructions of an exception for each frame it passes)" "SPLIT UNWIND cost OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 python3 -I ../../tests/step_count.py ../titania test_split_unwind_1440.exe cost
 fi
 run "test_split_unwind_1440 denormal (EXC2-3: the code of an unmasked denormal operand and of an underflow, SSE and x87)" "SPLIT UNWIND denormal OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_split_unwind_1440.exe denormal
 par_flush

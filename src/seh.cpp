@@ -1220,7 +1220,7 @@ static bool host_exec_code(DWORD64 pc)
     return false;
 }
 /* one step up the stack; returns false at the end of PE code */
-static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTEXT *dc, bool allow_cb = true)
+static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTEXT *dc, bool allow_cb = true, bool same = false)   /* same: *out equals *ctx */
 {
     DWORD64 pc = ctx->Rip, base = 0;
     bool known;
@@ -1232,7 +1232,7 @@ static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTE
     DWORD64 ret = 0;
     if (!known && host_exec_code(pc)) return false;
     if (!fe && (!stack_ok(ctx->Rsp) || !peek_ret(ctx->Rsp, &ret) || !ret)) return false;
-    *out = *ctx;
+    if (!same) *out = *ctx;
     dc->ControlPc = pc; dc->ImageBase = base; dc->FunctionEntry = fe; dc->LanguageHandler = NULL; dc->HandlerData = NULL;
     if (fe) {
         bool ok = false;
@@ -1240,6 +1240,15 @@ static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTE
         if (!ok) return false;
     } else { dc->EstablisherFrame = ctx->Rsp; out->Rip = ret; out->Rsp += 8; }   /* leaf */
     return true;
+}
+
+/* *ctx = *next behind an unwind_step from ctx to next when no handler ran: what virtual_unwind can change (EXC2-5: each frame
+ * copied the whole context four times) */
+static inline void unwound(CONTEXT *ctx, const CONTEXT *next)
+{
+    static_assert(offsetof(CONTEXT, Rip) == offsetof(CONTEXT, Rax) + 16 * 8);
+    memcpy(&ctx->Rax, &next->Rax, 17 * 8);
+    memcpy(ctx->FltSave.XmmRegisters, next->FltSave.XmmRegisters, sizeof ctx->FltSave.XmmRegisters);
 }
 
 /* ------------------------------------------------------------------ dispatcher stack */
@@ -3034,9 +3043,11 @@ static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CON
     DISPATCHER_CONTEXT *collided = NULL;   /* a running unwind's frame comes next */
     DWORD64 nested_limit = 0;              /* highest NestedFrame EstablisherFrame (EXCEPTION_NESTED_CALL scope) */
     TopFilter filter = TopFilter::Ask;     /* the handler of the thread's first frame calls the top-level filter: not when that was cleared */
+    bool same = false;                     /* next equals ctx */
     for (size_t steps = walk_limit(); steps; steps--) {
         DISPATCHER_CONTEXT dc = { 0 };
-        bool ok_ = unwind_step(UNW_FLAG_EHANDLER, &ctx, &next, &dc);
+        bool ok_ = unwind_step(UNW_FLAG_EHANDLER, &ctx, &next, &dc, true, same);
+        same = false;
         if (tt_debug > 1 && shown) tt_log("  p1 pc=%#llx ok=%d frame=%#llx handler=%p\n", (unsigned long long)ctx.Rip, ok_, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
         if (!ok_) {
             level = dstack_live(level, ctx.Rsp);
@@ -3062,6 +3073,7 @@ static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CON
         }
         take_collided(&dc, collided);
         collided = NULL;
+        const bool asked = dc.LanguageHandler;
         while (dc.LanguageHandler) {
             /* the frame's caller's context, as on Windows (RtlDispatchException passes the context it unwound to) */
             dc.ContextRecord = &next;
@@ -3134,7 +3146,8 @@ static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CON
             if (tt_thread_start_frame_gone()) filter = TopFilter::Skip;
             break;
         }
-        ctx = next;
+        if (asked) ctx = next; else unwound(&ctx, &next);
+        same = true;
     }
     ddepth = level;
     unhandled(rec, orig, region.count, region.blocked, retriable, orig_rip, orig_rsp, 0, filter);
@@ -3411,11 +3424,12 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
         if (!((uintptr_t)dstack[level] & 3) && context->Rip)
             while (level > 0 && on_this_stack((uintptr_t)dstack_ctx(level - 1)) && (uintptr_t)dstack_ctx(level - 1) < context->Rsp) level--;
     };
-    bool first = true;
+    bool first = true, same = false;   /* same: next equals *context */
+    CONTEXT next;
     for (size_t steps = walk_limit(); steps; steps--, first = false) {
         DISPATCHER_CONTEXT dc = { 0 };
-        CONTEXT next;
-        bool ok_ = unwind_step(UNW_FLAG_UHANDLER, context, &next, &dc);
+        bool ok_ = unwind_step(UNW_FLAG_UHANDLER, context, &next, &dc, true, same);
+        same = false;
         if (log_p2) tt_log("  p2 pc=%#llx ok=%d frame=%#llx target=%p level=%d\n", (unsigned long long)context->Rip, ok_, (unsigned long long)dc.EstablisherFrame, end_frame, level);
         if (!ok_) {
             level = dstack_live(level, context->Rsp);
@@ -3440,7 +3454,8 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
         /* collided unwind: the target stays this unwind's */
         if (take_collided(&dc, collided)) rec->ExceptionFlags |= EXCEPTION_COLLIDED_UNWIND;
         collided = NULL;
-        if (dc.LanguageHandler) {
+        const bool asked = dc.LanguageHandler;
+        if (asked) {
         again:
             if (dc.EstablisherFrame == (DWORD64)end_frame) rec->ExceptionFlags |= EXCEPTION_TARGET_UNWIND;
             dc.TargetIp = (DWORD64)target_ip;
@@ -3501,7 +3516,8 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
             tt_log("RtlUnwindEx: target frame %p not found on the stack\n", end_frame);
             unwind_raise((DWORD)STATUS_INVALID_UNWIND_TARGET, rec);
         }
-        *context = next;
+        if (asked) *context = next; else unwound(context, &next);
+        same = true;
     }
     if (!reached) {
         unwind_longjmp_lost(rec, retval);
