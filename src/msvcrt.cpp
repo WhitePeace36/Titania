@@ -384,6 +384,13 @@ static CDECL void tt__invoke_watson(const WCHAR *a, const WCHAR *b, const WCHAR 
     if (tt_debug) tt_trace_exit("_invoke_watson", __builtin_return_address(0), NULL, 0xC0000409u);
     tt_exit_process(0xC0000409);
 }
+/* ucrtbase.dll: the handler, and without one the end of the program. For the calls that Windows was recorded to end at
+ * (win-26100-q1440, sweep241); the others still go on after tt_crt_invalid_parameter */
+extern "C" void tt_crt_invalid_or_end(void)
+{
+    if (tt_crt_tl_ip_handler() || __atomic_load_n(&crt_ip_handler, __ATOMIC_ACQUIRE)) tt_crt_invalid_parameter();
+    else tt__invoke_watson(NULL, NULL, NULL, 0, 0);
+}
 static CDECL int tt__crt_debugger_hook(int x) { return x; }
 static CDECL int tt__fpclass(double x) { switch (fpclassify(x)) { case FP_NAN: return 2; case FP_INFINITE: return signbit(x) ? 4 : 0x200; case FP_ZERO: return signbit(x) ? 0x20 : 0x40; case FP_SUBNORMAL: return signbit(x) ? 0x10 : 0x80; default: return signbit(x) ? 8 : 0x100; } }
 static CDECL int tt__isnan(double x) { return isnan(x); }
@@ -1768,21 +1775,40 @@ static void find_fill(void *out, find_layout L, bool wide, const crt_wfd &w)
     f.name = w.cFileName;
     find_store(out, L, wide, f);
 }
-static intptr_t find_first(const WCHAR *spec, void *out, find_layout L, bool wide)
+/* the errno Microsoft documents for them (bug: ENOENT for everything); one that finds leaves it alone */
+static int find_failed(void)
 {
+    switch (tt_get_last_error()) {
+    case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: case ERROR_NO_MORE_FILES: errno = ENOENT; break;
+    case ERROR_NOT_ENOUGH_MEMORY: errno = ENOMEM; break;
+    default: errno = EINVAL;
+    }
+    return -1;
+}
+/* NULL: ucrtbase.dll calls the program's handler, msvcrt.dll has none (Win11 26100, sweep324 p3.*) */
+static int find_refused(bool ucrt) { if (ucrt) crt_einval(); else errno = EINVAL; return -1; }
+static intptr_t find_first(const WCHAR *spec, void *out, find_layout L, bool wide, bool ucrt)
+{
+    if (!spec || !out) return find_refused(ucrt);
+    int saved = errno;
     static FindFirstFileW_fn ff = (FindFirstFileW_fn)tt_builtin_lookup("kernel32", "FindFirstFileW");
     crt_wfd w;
     HANDLE h = ff(spec, &w);
-    if (h == (HANDLE)(LONG_PTR)-1) { errno = ENOENT; return -1; }
+    if (h == (HANDLE)(LONG_PTR)-1) return find_failed();
     find_fill(out, L, wide, w);
+    errno = saved;
     return (intptr_t)h;
 }
-static int find_next(intptr_t h, void *out, find_layout L, bool wide)
+static int find_next(intptr_t h, void *out, find_layout L, bool wide, bool ucrt)
 {
+    if (!out) return find_refused(ucrt);
+    int saved = errno;
     static FindNextFileW_fn fn = (FindNextFileW_fn)tt_builtin_lookup("kernel32", "FindNextFileW");
     crt_wfd w;
-    if (h == -1 || !fn((HANDLE)h, &w)) { errno = ENOENT; return -1; }
+    if (h == -1) { errno = ENOENT; return -1; }
+    if (!fn((HANDLE)h, &w)) return find_failed();
     find_fill(out, L, wide, w);
+    errno = saved;
     return 0;
 }
 static CDECL int tt__findclose(intptr_t h)
@@ -1792,10 +1818,10 @@ static CDECL int tt__findclose(intptr_t h)
     return 0;
 }
 #define FIND_PAIR(suffix, layout)                                                                                         \
-    static CDECL intptr_t tt__findfirst##suffix(const char *s, void *o) { WCHAR *w = s ? crt_path_to_w(s) : NULL; intptr_t r = find_first(w, o, layout, false); free(w); return r; } \
-    static CDECL int tt__findnext##suffix(intptr_t h, void *o) { return find_next(h, o, layout, false); }               \
-    static CDECL intptr_t tt__wfindfirst##suffix(const WCHAR *s, void *o) { return find_first(s, o, layout, true); }    \
-    static CDECL int tt__wfindnext##suffix(intptr_t h, void *o) { return find_next(h, o, layout, true); }
+    template <bool ucrt> static CDECL intptr_t tt__findfirst##suffix(const char *s, void *o) { WCHAR *w = s ? crt_path_to_w(s) : NULL; intptr_t r = find_first(w, o, layout, false, ucrt); free(w); return r; } \
+    template <bool ucrt> static CDECL int tt__findnext##suffix(intptr_t h, void *o) { return find_next(h, o, layout, false, ucrt); }               \
+    template <bool ucrt> static CDECL intptr_t tt__wfindfirst##suffix(const WCHAR *s, void *o) { return find_first(s, o, layout, true, ucrt); }    \
+    template <bool ucrt> static CDECL int tt__wfindnext##suffix(intptr_t h, void *o) { return find_next(h, o, layout, true, ucrt); }
 FIND_PAIR(32, F32)
 FIND_PAIR(32i64, F32I64)
 FIND_PAIR(64i32, F64I32)
@@ -1900,15 +1926,17 @@ TT_EXPORTS("ucrtbase", ucrt_asctime_exp,
     { "floor", (void *)ucrt_m_floor }, { "floorf", (void *)ucrt_m_floorf }, { "ceil", (void *)ucrt_m_ceil }, { "ceilf", (void *)ucrt_m_ceilf },
     { "fabs", (void *)ucrt_m_fabs }, { "exp", (void *)ucrt_m_exp })
 
+#define FIND_EXPORTS(suffix, ucrt) \
+    { "_findfirst" #suffix, (void *)tt__findfirst##suffix<ucrt> }, { "_findnext" #suffix, (void *)tt__findnext##suffix<ucrt> }, \
+    { "_wfindfirst" #suffix, (void *)tt__wfindfirst##suffix<ucrt> }, { "_wfindnext" #suffix, (void *)tt__wfindnext##suffix<ucrt> }
+TT_EXPORTS("ucrtbase", ucrt_find, FIND_EXPORTS(32, true), FIND_EXPORTS(32i64, true), FIND_EXPORTS(64i32, true), FIND_EXPORTS(64, true))
 TT_EXPORTS("msvcrt", crt_find,
-    TT_X(_findfirst32), TT_X(_findnext32), TT_X(_wfindfirst32), TT_X(_wfindnext32), TT_X(_findfirst32i64), TT_X(_findnext32i64),
-    TT_X(_wfindfirst32i64), TT_X(_wfindnext32i64), TT_X(_findfirst64i32), TT_X(_findnext64i32), TT_X(_wfindfirst64i32),
-    TT_X(_wfindnext64i32), TT_X(_findfirst64), TT_X(_findnext64), TT_X(_wfindfirst64), TT_X(_wfindnext64), TT_X(_findclose),
+    FIND_EXPORTS(32, false), FIND_EXPORTS(32i64, false), FIND_EXPORTS(64i32, false), FIND_EXPORTS(64, false), TT_X(_findclose),
     /* msvcrt.dll names: _finddata_t = 64-bit times (x86: 32-bit), 32-bit size; *i64 = 64-bit size */
-    { "_findfirst", TT_64 ? (void *)tt__findfirst64i32 : (void *)tt__findfirst32 }, { "_findnext", TT_64 ? (void *)tt__findnext64i32 : (void *)tt__findnext32 },
-    { "_wfindfirst", TT_64 ? (void *)tt__wfindfirst64i32 : (void *)tt__wfindfirst32 }, { "_wfindnext", TT_64 ? (void *)tt__wfindnext64i32 : (void *)tt__wfindnext32 },
-    { "_findfirsti64", TT_64 ? (void *)tt__findfirst64 : (void *)tt__findfirst32i64 }, { "_findnexti64", TT_64 ? (void *)tt__findnext64 : (void *)tt__findnext32i64 },
-    { "_wfindfirsti64", TT_64 ? (void *)tt__wfindfirst64 : (void *)tt__wfindfirst32i64 }, { "_wfindnexti64", TT_64 ? (void *)tt__wfindnext64 : (void *)tt__wfindnext32i64 },
+    { "_findfirst", TT_64 ? (void *)tt__findfirst64i32<false> : (void *)tt__findfirst32<false> }, { "_findnext", TT_64 ? (void *)tt__findnext64i32<false> : (void *)tt__findnext32<false> },
+    { "_wfindfirst", TT_64 ? (void *)tt__wfindfirst64i32<false> : (void *)tt__wfindfirst32<false> }, { "_wfindnext", TT_64 ? (void *)tt__wfindnext64i32<false> : (void *)tt__wfindnext32<false> },
+    { "_findfirsti64", TT_64 ? (void *)tt__findfirst64<false> : (void *)tt__findfirst32i64<false> }, { "_findnexti64", TT_64 ? (void *)tt__findnext64<false> : (void *)tt__findnext32i64<false> },
+    { "_wfindfirsti64", TT_64 ? (void *)tt__wfindfirst64<false> : (void *)tt__wfindfirst32i64<false> }, { "_wfindnexti64", TT_64 ? (void *)tt__wfindnext64<false> : (void *)tt__wfindnext32i64<false> },
     TT_X(__dllonexit), TT_X(_wfullpath), TT_X(__lconv_init), TT_X(__initialize_lconv_for_unsigned_char), TT_X(_lock_locales), TT_X(_unlock_locales),
     TT_X(__sys_nerr), TT_X(__sys_errlist), { "_sys_nerr", (void *)&crt_sys_nerr },
     { "_sys_errlist", (void *)crt_sys_errlist }, TT_X(_get_wide_winmain_command_line), TT_X(_get_narrow_winmain_command_line),

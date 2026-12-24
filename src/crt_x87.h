@@ -2,6 +2,9 @@
 #pragma once
 #include <xmmintrin.h>
 #include <type_traits>
+#include <limits>
+#include <math.h>
+#include <stdlib.h>
 
 /* Windows starts i386 programs with the x87 at 53-bit precision (control word 0x27F; Direct3D sets 24 bits),
  * but the host's i386 libm computes exp, pow, cbrt, asin, hypot, j0, the float functions and more with x87
@@ -37,9 +40,9 @@ private:
 };
 
 /* The host's strtof, strtod and strtold round as the x87 control word says, Windows' readers do not: msvcrt.dll's round to
- * nearest whatever the program has set; ucrtbase.dll's follow MXCSR in a 64-bit program and both words in a 32-bit one, which
- * cuts where they disagree (Win11 26100, sweep250). Hold one of these around the call. No access to the program's memory
- * meanwhile: a fault there would leave the word changed. */
+ * nearest whatever the program has set, as ucrtbase.dll's _atoldbl does; ucrtbase.dll's others follow MXCSR in a 64-bit program and
+ * both words in a 32-bit one, which cuts where they disagree (Win11 26100, sweep250; every pair of words: sweep315). Hold one of
+ * these around the call. No access to the program's memory meanwhile: a fault there would leave the word changed. */
 struct __attribute__((unused)) X87ReadRounding {
     unsigned short cw;
     bool changed;
@@ -53,26 +56,6 @@ struct __attribute__((unused)) X87ReadRounding {
 #endif
         return sse;
     }
-    /* ucrtbase.dll's _atodbl: as recorded (sweep280) where _controlfp has set the mode; for other pairs of words, which are not
-     * recorded, what the host's strtod does: in a 64-bit program MXCSR's mode if that is not "nearest", else the x87 word's */
-    static unsigned host()
-    {
-#ifdef __x86_64__
-        if (unsigned sse = (_mm_getcsr() & _MM_ROUND_MASK) >> 13) return sse;
-#endif
-        return word();
-    }
-    /* msvcrt.dll's _atodbl, _atoldbl, __STRINGTOLD and ucrtbase.dll's _atoldbl: nearest where recorded (sweep280, set by _controlfp:
-     * MXCSR alone in a 64-bit program, both words alike in a 32-bit one), host()'s for every other pair of words */
-    static unsigned unmoved()
-    {
-        unsigned x87 = word();
-#ifdef __x86_64__
-        return x87 ? host() : 0;
-#else
-        return x87 == (_mm_getcsr() & _MM_ROUND_MASK) >> 13 ? 0 : x87;
-#endif
-    }
     X87ReadRounding(unsigned mode)
     {
         __asm__ volatile("fnstcw %0" : "=m"(cw) : : "memory");
@@ -83,6 +66,23 @@ struct __attribute__((unused)) X87ReadRounding {
     }
     ~X87ReadRounding() { if (__builtin_expect(changed, 0)) __asm__ volatile("fldcw %0" : : "m"(cw) : "memory"); }
 };
+
+/* The host said ERANGE for num and gave r: what Windows gives in that rounding mode (Win11 26100, sweep315 read.*). Too large is
+ * infinity in every mode (the host: the largest value where it rounds down). What is far below the smallest denormal is 0, also
+ * where the mode rounds away from 0: the UCRT's source shifts its digits, one bit more than T has, out of 64 bits. To nearest that
+ * is half the smallest denormal; asked here, because the host rounds such a result by MXCSR. (Not "v <= low": strtold rounds a
+ * text just above the half to the half, and for the half itself the host gives 0.) */
+template <class T> [[gnu::noinline, gnu::cold, maybe_unused]] static T crt_out_of_range(T r, const char *num, unsigned mode)
+{
+    if (r > 1 || r < -1) return copysign(std::numeric_limits<T>::infinity(), r);
+    if constexpr (sizeof(T) <= 8) {
+        constexpr T least = std::numeric_limits<T>::denorm_min();
+        if (r != least && r != -least) return r;
+        long double v = fabsl(strtold(num, nullptr)), low = mode ? ldexpl(least, std::numeric_limits<T>::digits - 63) : (long double)least / 2;
+        if (v < low) return copysign((T)0, r);
+    }
+    return r;
+}
 
 /* msvcrt.dll reads the first digits of a number only, 20 for sscanf's %f and 19 for everything else, ucrtbase.dll 768; those behind
  * them are zeros (Win11 26100, sweep280 last_digit_that_counts.*). num: a decimal number as the host's strtod takes it */

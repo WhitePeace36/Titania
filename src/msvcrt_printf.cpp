@@ -260,16 +260,11 @@ template <class C> void fmt_int(out_buf<C> &o, const spec &s, uint64_t raw, uint
 /* ---------------------------------------------------------------- floating point */
 __thread unsigned digits_worked;   /* msvcrt!TitaniaDecimalDigits: the cost of this thread's %e %f %g, in digits */
 /* The rounding: HALF_AWAY, whatever fesetround says, or with _CRT_INTERNAL_PRINTF_STANDARD_ROUNDING fesetround's mode (Win11 26100,
- * sweep280 round.printf_%.0f.*). Two control words that disagree (32-bit programs): not recorded, nearest */
+ * sweep280 round.printf_%.0f.*), which is the readers' mode: cut where two control words of a 32-bit program disagree (sweep315 print.*) */
 enum { NEAREST, DOWN, UP, CHOP, HALF_AWAY };
 unsigned rounding_of(bool standard)
 {
-    if (!standard) return HALF_AWAY;
-    unsigned sse = (_mm_getcsr() & _MM_ROUND_MASK) >> 13;
-#ifdef __i386__
-    if (sse != X87ReadRounding::word()) return NEAREST;
-#endif
-    return sse;
+    return standard ? X87ReadRounding::ucrt() : (unsigned)HALF_AWAY;
 }
 /* round to 'keep' significant digits (keep >= 0; 0 keeps nothing and may round up to a new digit) */
 void round_digits(tt_decimal &x, int keep, unsigned how, bool neg)
@@ -355,7 +350,9 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
             int drop = (13 - prec) * 4;
             uint64_t rem = mant & ((1ull << drop) - 1), half = 1ull << (drop - 1);
             mant >>= drop;
-            bool up = standard ? (rem > half || (rem == half && (mant & 1 || (prec == 0 && (lead & 1))))) : rem >= half;
+            unsigned how = rounding_of(standard);          /* (sweep315 print.*: %.0a of 1.5, %.1a of 1.03125) */
+            bool up = how == NEAREST ? rem > half || (rem == half && (mant & 1 || (prec == 0 && (lead & 1)))) : how != HALF_AWAY ? rem && how == (neg ? DOWN : UP)
+                : opt & O_MSVCRT_DLL ? rem > half : rem >= half;
             if (up) { mant++; if (prec == 0 || mant >> (prec * 4)) { mant &= prec ? (1ull << (prec * 4)) - 1 : 0; lead++; } }
         }
         const char *hex = upper ? "0123456789ABCDEF" : "0123456789abcdef";

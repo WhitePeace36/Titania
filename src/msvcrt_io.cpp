@@ -1462,7 +1462,7 @@ static CDECL int tt__filbuf(void *fp)
     if (!buffered(f)) alloc_buffer(f);
     if (!(f.flag() & f.fl_read())) {
         if (f.flag() & f.fl_rw()) f.flag() |= f.fl_read();
-        else return EOF_;
+        else { f.flag() |= f.fl_err(); return EOF_; }        /* (Win11 26100, sweep315 close.*.a_read_error_before) */
     }
     if (!buffered(f)) {
         unsigned char c;
@@ -2041,7 +2041,8 @@ static CDECL int tt_fsetpos(void *f, const int64_t *pos) { if (!f || !pos) retur
 
 /* ---- state */
 static CDECL int tt_feof(void *fp) { if (!fp) return fail_pmt(EINVAL_), 0; FView f(fp); return f.flag() & f.fl_eof(); }
-static CDECL int tt_ferror(void *fp) { if (!fp) return fail_pmt(EINVAL_), 0; FView f(fp); return f.flag() & f.fl_err(); }
+/* ucrtbase.dll: 1, msvcrt.dll the flag, 32 (Win11 26100, sweep315 close.*) */
+static CDECL int tt_ferror(void *fp) { if (!fp) return fail_pmt(EINVAL_), 0; FView f(fp); int e = f.flag() & f.fl_err(); return f.u ? e != 0 : e; }
 namespace {
 /* clearerr also forgets the descriptor's end of file (FEOFLAG), as the CRT does: a program following a
  * growing file, or reading the console after Ctrl-Z, reads on */
@@ -2352,7 +2353,6 @@ static int fclose_nolock(void *fp, bool keep_reserved)
     if (!fp) return fail_pmt(EINVAL_);
     FView f(fp);
     if (!f.opened()) { f.flag() = keep_reserved ? f.fl_nbf() : 0; return EOF_; }
-    int flag = f.flag();
     char *tmpname = f.tmpfname();
     f.tmpfname() = nullptr;
     int flushed = f.flag() & f.fl_wrt() ? flush_buffer(f) : 0;   /* no commit, as the UCRT (bug: a full disk that showed up here only was a success) */
@@ -2363,7 +2363,7 @@ static int fclose_nolock(void *fp, bool keep_reserved)
     int r = tt__close(f.file());
     f.flag() = keep_reserved ? f.fl_nbf() : 0;
     free(tmpname);   /* tmpfile: _O_TEMPORARY deleted it with the handle */
-    return r == -1 || flushed || (flag & f.fl_err()) ? EOF_ : 0;
+    return r == -1 || flushed ? EOF_ : 0;   /* an earlier error does not count (Win11 26100, sweep315 close.*) */
 }
 static CDECL int tt__fclose_nolock(void *fp) { return fclose_nolock(fp, false); }
 static CDECL int tt_fclose(void *f)
