@@ -239,7 +239,8 @@ struct xheap {
     typedef NTSTATUS (WINAPI *commit_routine_t)(void *base, void **addr, SIZE_T *size);
     commit_routine_t commit_routine;   /* RtlCreateHeap RTL_HEAP_PARAMETERS.CommitRoutine */
     unsigned lfh_class, lfh_run;       /* lfh_auto_note: the last small size class and its run of allocations */
-    unsigned nfast;                    /* chunks in the fast lists */
+    ssize_t fast_room, fast_max;       /* the fast lists hold fast_max - fast_room bytes. fast_max 0: they take no more (xh_fast_full) */
+    size_t fast_limit, fast_again;     /* fast_max otherwise; the bytes of small blocks allocated since they were full */
     unsigned waits;                    /* times a call had to wait for the lock, up to XTB_WAITS */
     xchunk *given;                     /* chunks thread caches gave back: a chain pushed without the lock, taken in under it */
     xseg_at *segs;                     /* the extra segments by address, in the runtime's memory */
@@ -294,13 +295,16 @@ static inline size_t xchunk_tag(const xchunk *c) { return ((((uintptr_t)c * 0x9E
 static inline xchunk *&xh_nextf(xchunk *c) { return ((xchunk **)c)[1]; }      /* free in bin: next chunk (8 mod 16) */
 static inline xchunk *&xh_prevf(xchunk *c) { return ((xchunk **)c)[2]; }      /* free in bin: prev chunk */
 static inline xchunk *&xh_fast_next(xchunk *c) { return ((xchunk **)c)[1]; }  /* fast/tcache/given: inside user area */
-static TT_AI size_t xh_csize(const xchunk *c)
+static TT_AI size_t xh_used_csize(const xchunk *c, size_t m)   /* m: its header, with XH_INUSE */
 {
-    size_t m = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
-    if (!(m & XH_INUSE)) return m & ~XH_FLAGS;
     if (m & XH_VBLK) return xh_vblk(c)->csize;
     size_t d = m ^ xchunk_tag(c);
     return ((d >> 4) & 0x1FFFFu) << 4;
+}
+static TT_AI size_t xh_csize(const xchunk *c)
+{
+    size_t m = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
+    return m & XH_INUSE ? xh_used_csize(c, m) : m & ~XH_FLAGS;
 }
 static inline void xh_set_size(xchunk *c, size_t v) { __atomic_store_n(&c->size, v, __ATOMIC_RELAXED); }
 static inline void xh_set_fence(xchunk *f, size_t fl) { xh_set_size(f, (fl | XH_INUSE) ^ xchunk_tag(f)); }
@@ -388,13 +392,16 @@ static inline size_t xchunk_tag1(const xchunk *c) { return (((uintptr_t)c * 0x85
 static inline xchunk *&xh_nextf(xchunk *c) { return ((xchunk **)c)[1]; }      /* free in bin: next chunk (0 mod 8) */
 static inline xchunk *&xh_prevf(xchunk *c) { return ((xchunk **)c)[2]; }      /* free in bin: prev chunk */
 static inline xchunk *&xh_fast_next(xchunk *c) { return ((xchunk **)c)[2]; }  /* fast/tcache/given: inside user area */
-static TT_AI size_t xh_csize(const xchunk *c)
+static TT_AI size_t xh_used_csize(const xchunk *c, size_t m)   /* m: its header, with XH_INUSE */
 {
-    size_t m = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
-    if (!(m & XH_INUSE)) return m & ~(size_t)7u;
     if (m & XH_VBLK) return xh_vblk(c)->csize;
     size_t d = m ^ xchunk_tag0(c);
     return ((d >> 4) & 0x3FFFFu) << 3;
+}
+static TT_AI size_t xh_csize(const xchunk *c)
+{
+    size_t m = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
+    return m & XH_INUSE ? xh_used_csize(c, m) : m & ~(size_t)7u;
 }
 static inline void xh_set_size(xchunk *c, size_t v) { __atomic_store_n(&c->size, v, __ATOMIC_RELAXED); }
 static inline void xh_set_fence(xchunk *f, size_t fl) { xh_set_size(f, (fl | XH_INUSE) ^ xchunk_tag0(f)); }
@@ -862,6 +869,7 @@ static inline unsigned xtc_cap(size_t sz) { return sz < 256 ? 16 : sz < 1024 ? 4
  * (Review 114 R1: waiting for the heap's lock under heaps_lock deadlocked against a HeapLock holder that
  * called HeapCreate, or waited for this thread to end.) */
 static void xh_release(xheap *h, xchunk *c);
+static void xh_consolidate(xheap *h);
 static void xh_give(xheap *h, xchunk *head, xchunk *tail)
 {
     xchunk *old = __atomic_load_n(&h->given, __ATOMIC_RELAXED);
@@ -919,23 +927,25 @@ void tt_heap_thread_gone(uint64_t serial)
 {
     if (xh_tcache *t = serial ? xtb_leave(NULL, serial) : NULL) while (t->nbig) xtb_give(xtb_remove(t, 0));
 }
+static void xtc_empty(xh_tcache *t, xheap *h)   /* (h: it is there) */
+{
+    xchunk *head = NULL, *tail = NULL;
+    for (int i = 0; h && i < XTC_CLASSES; i++) {
+        if (!t->bin[i]) continue;
+        if (tail) xh_fast_next(tail) = t->bin[i]; else head = t->bin[i];
+        for (tail = t->bin[i]; xh_fast_next(tail); tail = xh_fast_next(tail)) {}
+    }
+    if (head) xh_give(h, head, tail);
+    memset(t->bin, 0, sizeof t->bin); memset(t->n, 0, sizeof t->n);
+    t->total = 0;
+}
 static void xtc_flush(xh_tcache *t)
 {
     if (!t->total) return;
     pthread_mutex_lock(&heaps_lock);
     xheap *h = xheap_lookup((HANDLE)t->h);
-    if (h && h->gen == t->gen) {
-        xchunk *head = NULL, *tail = NULL;
-        for (int i = 0; i < XTC_CLASSES; i++) {
-            if (!t->bin[i]) continue;
-            if (tail) xh_fast_next(tail) = t->bin[i]; else head = t->bin[i];
-            for (tail = t->bin[i]; xh_fast_next(tail); tail = xh_fast_next(tail)) {}
-        }
-        if (head) xh_give(h, head, tail);
-    }
+    xtc_empty(t, h && h->gen == t->gen ? h : NULL);
     pthread_mutex_unlock(&heaps_lock);
-    memset(t->bin, 0, sizeof t->bin); memset(t->n, 0, sizeof t->n);
-    t->total = 0;
 }
 static void xtc_thread_end(void *v) { xh_tcache *t = (xh_tcache *)v; xtc_flush(t); if (t->keeps) xtb_leave(t, 0); while (t->nbig) xtb_give(xtb_remove(t, 0)); xtc_p = NULL; free(t); }
 static void xtc_key_init(void) { pthread_key_create(&xtc_key, xtc_thread_end); }
@@ -955,12 +965,49 @@ __attribute__((noinline)) static xh_tcache *xtc_switch(xheap *h)
     if (!t && !(t = xtc_make())) return NULL;
     if (t->total && t->h == h && t->gen != h->gen) xtc_flush(t);   /* (a heap gone, another at its address) */
     if (t->total && ++t->misses < 64) return NULL;
+    if (!__atomic_load_n(&h->fast_max, __ATOMIC_RELAXED)) return NULL;   /* (xh_fast_full) */
     xtc_flush(t);
     t->h = h; t->gen = h->gen; t->misses = 0;
     return t;
 }
 static inline xh_tcache *xtc_for(xheap *h) { xh_tcache *t = xtc_p; return t && t->h == h && t->gen == h->gen ? t : NULL; }
 
+/* The fast lists hold XFAST_BYTES, then freed chunks are merged at once, and with each a few of the lists, so that no call has much
+ * to do (bug: 250 MB of freed small blocks stayed committed until an allocation found nothing). Merging and splitting the chunks of
+ * a program that frees and allocates them every frame costs up to twice as much, so once as much was allocated again as the lists held
+ * they are used again, for twice as much each time, up to XFAST_BYTES_MAX. The cache of a thread that comes here goes, too: 300 chunks
+ * in it, freed in any order, keep all segments of the heap (lock held) */
+static const size_t XFAST_BYTES = (size_t)4 << 20, XFAST_BYTES_MAX = (size_t)64 << 20;
+static void xh_take_given(xheap *h);
+static __attribute__((noinline, cold)) void xh_fast_full(xheap *h, size_t sz)
+{
+    h->fast_room += sz;   /* (this chunk does not go there) */
+    if (h->fast_max) { h->fast_room -= h->fast_max; __atomic_store_n(&h->fast_max, 0, __ATOMIC_RELAXED); h->fast_again = 0; }
+    if (xh_tcache *t = xtc_for(h)) { t->h = NULL; xtc_empty(t, h); xh_take_given(h); }
+    for (unsigned i = 0, left = 8; i < 64 && left && h->fast_room; ) {
+        xchunk *c = h->fast[i];
+        if (!c) { i++; continue; }
+        if (!xh_find_seg(h, c) || !(c->size & XH_INUSE)) { xh_consolidate(h); return; }   /* (damaged) */
+        h->fast[i] = xh_fast_next(c); h->fast_room += xh_csize(c); left--;
+        xh_clear_inuse_for_release(c); xh_release(h, c);
+    }
+}
+static __attribute__((noinline, cold)) void xh_fast_again(xheap *h, size_t need)
+{
+    if ((h->fast_again += need) < h->fast_limit) return;
+    h->fast_limit = std::min(h->fast_limit * 2, XFAST_BYTES_MAX);
+    __atomic_store_n(&h->fast_max, h->fast_limit, __ATOMIC_RELAXED);
+    h->fast_room += h->fast_max;
+}
+/* a chunk nobody uses any more: into the fast lists or, merged, into the bins (lock held) */
+static TT_AI void xh_unused(xheap *h, xchunk *c, size_t sz)
+{
+    if (sz < XFAST_MAX && !(h->flags & 1)) {
+        if (__builtin_expect((h->fast_room -= sz) >= 0, 1)) { xh_fast_next(c) = h->fast[sz >> XSHIFT]; h->fast[sz >> XSHIFT] = c; return; }
+        xh_fast_full(h, sz);
+    }
+    xh_clear_inuse_for_release(c); xh_release(h, c);
+}
 /* the chunks thread caches gave back, into the fast lists (or the bins, from 1 KiB) (lock held) */
 __attribute__((noinline)) static void xh_take_given(xheap *h)
 {
@@ -969,11 +1016,9 @@ __attribute__((noinline)) static void xh_take_given(xheap *h)
         if (!xh_find_seg(h, c)) { xh_corrupt_log("xh_take_given", h, c); break; }
         n = xh_fast_next(c);
         size_t sz = xh_csize(c);
-        if (sz < XFAST_MAX) { xh_fast_next(c) = h->fast[sz >> XSHIFT]; h->fast[sz >> XSHIFT] = c; h->nfast++; }
-        else { xh_clear_inuse_for_release(c); xh_release(h, c); }
+        xh_unused(h, c, sz);
     }
 }
-static void xh_consolidate(xheap *h);
 /* a larger chunk this thread freed, of just that size (only the header is touched); NULL: none */
 static __attribute__((noinline)) xchunk *xtb_take(xheap *h, size_t need, size_t n)
 {
@@ -1051,19 +1096,20 @@ __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n
     bool fresh = false;
     if (__atomic_load_n(&h->given, __ATOMIC_RELAXED)) xh_take_given(h);
     if (need < XFAST_MAX && (c = h->fast[need >> XSHIFT])) {   /* a freed chunk of this size, as it was */
-        h->fast[need >> XSHIFT] = xh_fast_next(c); h->nfast--;
+        h->fast[need >> XSHIFT] = xh_fast_next(c); h->fast_room += need;
         xh_revive(c, n);
         xh_leave(h, taken);
         if (fresh_out) *fresh_out = false;
         return c;
     }
     const bool one_size = need < XFAST_MAX;
+    if (one_size && __builtin_expect(!h->fast_max, 0)) xh_fast_again(h, need);
 search:
     unsigned from_bin = b;
     c = one_size ? h->bins[b] : xh_fit(h, b, need, 16);
     if (!c) { int nb = xh_next_bin(h, b + 1); if (nb >= 0) { c = h->bins[nb]; from_bin = (unsigned)nb; } }   /* every chunk there is bigger */
     if (!c && !one_size) c = xh_fit(h, b, need, (size_t)-1);   /* the heap grows only when none fits */
-    if (!c && h->nfast) { xh_consolidate(h); goto search; }
+    if (!c && h->fast_room != h->fast_max) { xh_consolidate(h); goto search; }
     if (!c && xtb_drain(h)) goto search;
     if (!c) { c = xh_grow_commit(h, need, taken); from_bin = XNBINS; }
     if (!c) c = xh_grow(h, need, &fresh, taken);
@@ -1196,13 +1242,13 @@ static void xh_release(xheap *h, xchunk *c)
 static void xh_consolidate(xheap *h)
 {
     if (__atomic_load_n(&h->given, __ATOMIC_RELAXED)) xh_take_given(h);
-    for (int i = 0; i < 64 && h->nfast; i++)
+    for (int i = 0; i < 64 && h->fast_room < h->fast_max; i++)
         for (xchunk *c = h->fast[i], *n; c; c = n) {
-            if (!xh_find_seg(h, c) || !(c->size & XH_INUSE) || !h->nfast) { xh_corrupt_log("xh_consolidate", h, c); break; }
-            n = xh_fast_next(c); h->nfast--; xh_clear_inuse_for_release(c); xh_release(h, c);
+            if (!xh_find_seg(h, c) || !(c->size & XH_INUSE) || h->fast_room >= h->fast_max) { xh_corrupt_log("xh_consolidate", h, c); break; }
+            n = xh_fast_next(c); h->fast_room += xh_csize(c); xh_clear_inuse_for_release(c); xh_release(h, c);
         }
     memset(h->fast, 0, sizeof h->fast);
-    h->nfast = 0;
+    h->fast_room = h->fast_max;
 }
 __attribute__((noinline)) static DWORD xh_free_locked(xheap *h, xchunk *c, void *p)
 {
@@ -1212,9 +1258,7 @@ __attribute__((noinline)) static DWORD xh_free_locked(xheap *h, xchunk *c, void 
         xh_leave(h, taken);
         return ERROR_INVALID_PARAMETER;
     }
-    size_t sz = xh_csize(c);
-    if (sz < XFAST_MAX && !(h->flags & 1)) { xh_fast_next(c) = h->fast[sz >> XSHIFT]; h->fast[sz >> XSHIFT] = c; h->nfast++; }
-    else { xh_clear_inuse_for_release(c); xh_release(h, c); }
+    xh_unused(h, c, xh_used_csize(c, c->size));
     xh_leave(h, taken);
     return 0;
 }
@@ -1356,7 +1400,7 @@ static bool xh_resize_in_place(void *p, size_t n, bool commit)
                 for (xchunk **pp = &t->bin[k]; *pp; pp = &xh_fast_next(*pp))
                     if (*pp == nx) { *pp = xh_fast_next(nx); t->n[k]--; t->total--; xh_clear_inuse_for_release(nx); xh_release(h, nx); break; }
             if (xh_csize(nx) >= XTB_MIN) xtb_drain(h);
-            if (nx == xh_next(c) && (nx->size & XH_INUSE) && (h->nfast || __atomic_load_n(&h->given, __ATOMIC_RELAXED))) xh_consolidate(h);
+            if (nx == xh_next(c) && (nx->size & XH_INUSE) && (h->fast_room != h->fast_max || __atomic_load_n(&h->given, __ATOMIC_RELAXED))) xh_consolidate(h);
             nx = xh_next(c);
             if (!xh_span_writable(nx, sizeof(xchunk))) { xh_leave(h, taken); return false; }
         }
@@ -2647,6 +2691,7 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
     if (h->seg0.size < h->seg0.reserved) h->roomy = &h->seg0;
     h->keep = sz < XSEG_MIN ? XSEG_MIN : sz;   /* retain up to at least 1 MiB as the spare segment */
     h->next_grow = XSEG_MIN;
+    h->fast_limit = h->fast_max = h->fast_room = XFAST_BYTES;
     if (is_process) {
         lfh_state *lfh = lfh_state_create();
         if (!lfh) {
