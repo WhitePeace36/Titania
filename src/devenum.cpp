@@ -36,6 +36,7 @@
 #include "util/guid.h"
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
+#include "util/uevent.h"
 #include "com.h"
 #include "user.h"
 #include "util/sized_read.h"
@@ -52,7 +53,6 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/inotify.h>
-#include <linux/netlink.h>
 #include <unistd.h>
 #include <string>
 #include <vector>
@@ -7739,16 +7739,7 @@ WINAPI DWORD watcher(void *)
         std::string init_mounts = read_fd_all(mount_fd);
         rescan_mounts_text(init_mounts, true, false);
     }
-    int nl_fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
-    if (nl_fd >= 0) {
-        struct sockaddr_nl nl = {};
-        nl.nl_family = AF_NETLINK;
-        nl.nl_groups = 1;
-        if (bind(nl_fd, (struct sockaddr *)&nl, sizeof(nl)) < 0) {
-            close(nl_fd);
-            nl_fd = -1;
-        }
-    }
+    int nl_fd = tt_uevent_open();
     rescan_and_notify();   /* anything that changed between the registration and the watch */
     char buf[4096] __attribute__((aligned(8)));
     int kfd = __atomic_load_n(&kick_fd, __ATOMIC_ACQUIRE);
@@ -7779,27 +7770,7 @@ WINAPI DWORD watcher(void *)
             if (w[idx_nl].revents & POLLNVAL) {
                 nl_fd = -1;
             } else {
-                bool block_or_usb = false;
-                char ubuf[4096];
-                for (;;) {
-                    ssize_t nr = recv(nl_fd, ubuf, sizeof(ubuf) - 1, MSG_DONTWAIT);
-                    if (nr < 0) {
-                        if (errno == EINTR) continue;
-                        if (errno == ENOBUFS) { block_or_usb = true; continue; }
-                        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                        close(nl_fd);
-                        nl_fd = -1;
-                        break;
-                    }
-                    if (nr == 0) { close(nl_fd); nl_fd = -1; break; }
-                    ubuf[nr] = 0;
-                    for (ssize_t off = 0; off < nr; ) {
-                        const char *kv = ubuf + off;
-                        size_t kl = strlen(kv);
-                        if (!strcmp(kv, "SUBSYSTEM=block") || !strcmp(kv, "SUBSYSTEM=usb")) block_or_usb = true;
-                        off += (ssize_t)kl + 1;
-                    }
-                }
+                const bool block_or_usb = tt_uevent_read(&nl_fd, { "SUBSYSTEM=block", "SUBSYSTEM=usb" });
                 if (block_or_usb && mount_fd >= 0) {
                     bool ok = false;
                     std::string cur = read_fd_all(mount_fd, &ok);

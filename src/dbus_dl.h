@@ -52,6 +52,7 @@ struct Dbus {
     void (*flush)(DBusConnection *);
     unsigned (*is_method_call)(DBusMessage *, const char *, const char *);
     const char *(*get_member)(DBusMessage *);
+    const char *(*get_sender)(DBusMessage *);
     const char *(*get_interface)(DBusMessage *);
     int (*get_type)(DBusMessage *);
     uint32_t (*get_reply_serial)(DBusMessage *);

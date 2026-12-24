@@ -28,6 +28,7 @@
 #include "module_lookup.h"
 #include "proc_page.h"
 #include "fingerprint.h"
+#include "power_events.h"
 #include <fcntl.h>
 #include <poll.h>
 #include "nls.h"
@@ -272,17 +273,16 @@ static WINAPI void tt_DeleteProcThreadAttributeList(attr_list *l)
 }
 
 /* power requests: a count per type (PowerRequestDisplayRequired, -SystemRequired, -AwayModeRequired, -ExecutionRequired);
- * while a display or system request is set the screen stays awake (tt_power_hold, shared with SetThreadExecutionState).
- * Closing the last handle ends the request's holds. */
+ * while one is set the screen (display) or the PC (system, and execution, which implies it on PCs that sleep: documented) stays
+ * awake (tt_power_hold, shared with SetThreadExecutionState). Closing the last handle ends the request's holds. */
 constexpr int POWER_REQ_KIND = 0x50575251;   /* "PWRQ" */
 struct power_req { LONG count[4]; };
 extern void tt_power_hold(int display_delta, int system_delta);
+static void power_type_hold(int type, int delta) { if (type != 2) tt_power_hold(type == 0 ? delta : 0, type == 0 ? 0 : delta); }
 static void power_destroy(void *p)
 {
     power_req *r = (power_req *)p;
-    int dd = r->count[0] > 0 ? -1 : 0;
-    int sd = r->count[1] > 0 ? -1 : 0;
-    if (dd || sd) tt_power_hold(dd, sd);
+    for (int t = 0; t < 4; t++) if (r->count[t] > 0) power_type_hold(t, -1);
     delete r;
 }
 static WINAPI HANDLE tt_PowerCreateRequest(void *ctx)
@@ -318,8 +318,7 @@ static WINAPI BOOL tt_PowerSetRequest(HANDLE h, int type)
     tt::Ref r;
     LONG *c = power_count(h, type, r);
     if (!c) return FALSE;
-    if (__atomic_add_fetch(c, 1, __ATOMIC_ACQ_REL) == 1 && type < 2)
-        tt_power_hold(type == 0 ? 1 : 0, type == 1 ? 1 : 0);
+    if (__atomic_add_fetch(c, 1, __ATOMIC_ACQ_REL) == 1) power_type_hold(type, 1);
     return TRUE;
 }
 static WINAPI BOOL tt_PowerClearRequest(HANDLE h, int type)
@@ -330,8 +329,7 @@ static WINAPI BOOL tt_PowerClearRequest(HANDLE h, int type)
     LONG n = __atomic_load_n(c, __ATOMIC_ACQUIRE);
     do if (n <= 0) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);   /* not set */
     while (!__atomic_compare_exchange_n(c, &n, n - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
-    if (n == 1 && type < 2)
-        tt_power_hold(type == 0 ? -1 : 0, type == 1 ? -1 : 0);
+    if (n == 1) power_type_hold(type, -1);
     return TRUE;
 }
 
@@ -5883,10 +5881,11 @@ static WINAPI DWORD tt_ReclaimVirtualMemory(const void *addr, SIZE_T size) { ret
  * system supplies count: a "Device" scope supply is a peripheral's battery (headset, mouse, controller) whose HID
  * capacity read can block for seconds. Several batteries count by what they hold when full (bug: the last one read), a
  * USB supply that delivers is a line like Mains, and what charges or stays full has one (bug: "unknown" while charging by USB) */
-static uint32_t power_status_read()
+static uint32_t power_status_read(tt_battery_state *more)
 {
     BYTE st[4] = {};
     int ac = -1, batteries = 0, levels = 0; bool charging = false, full = false, weighed = true;
+    if (more) *more = {};
     unsigned long long sum = 0, weighted = 0, weight = 0;
     const std::string dir = tt_fp::host_path("/sys/class/power_supply");
     DIR *d = opendir(dir.c_str());
@@ -5905,6 +5904,15 @@ static uint32_t power_status_read()
             batteries++;
             std::string c = rd("capacity"), s = rd("status"), f = rd("energy_full");
             charging |= s == "Charging"; full |= s == "Full";
+            if (more) {   /* uWh and uW, or uAh and uA at the design voltage */
+                auto num = [&](const char *name) { return llabs(strtoll(rd(name).c_str(), nullptr, 10)); };   /* (a rate has a sign with some drivers) */
+                const bool energy = !rd("energy_full").empty();
+                const double volt = energy ? 1 : (double)num("voltage_min_design") / 1e6;
+                more->full_uwh += (uint64_t)((double)num(energy ? "energy_full" : "charge_full") * volt);
+                more->now_uwh += (uint64_t)((double)num(energy ? "energy_now" : "charge_now") * volt);
+                more->rate_uw += (uint64_t)((double)num(energy ? "power_now" : "current_now") * volt);
+                more->discharging |= s == "Discharging";
+            }
             if (c.empty()) continue;
             if (f.empty()) f = rd("charge_full");
             const unsigned long long pc = strtoull(c.c_str(), nullptr, 10), w = strtoull(f.c_str(), nullptr, 10);
@@ -5918,6 +5926,7 @@ static uint32_t power_status_read()
     if (!batteries) st[1] = 128;                                            /* BatteryFlag: no battery */
     else st[1] = (BYTE)((percent >= 66 ? 1 : percent < 33 ? (percent < 5 ? 4 : 2) : 0) | (charging ? 8 : 0));
     st[2] = (BYTE)(percent >= 0 ? percent : 255);                           /* BatteryLifePercent */
+    if (more) { more->ac = st[0] != 0; more->present = batteries > 0; more->charging = charging; }
     uint32_t v; memcpy(&v, st, 4);
     return v;
 }
@@ -5925,6 +5934,13 @@ static uint32_t power_status_read()
  * 0-3; one thread refreshes, the others return the last snapshot instead of waiting (only the very first call waits) */
 static std::atomic<uint64_t> power_snap{0};
 static pthread_mutex_t power_refresh = PTHREAD_MUTEX_INITIALIZER;
+uint32_t tt_power_status_refresh(tt_battery_state *more)
+{
+    tt::ScopedLock l(power_refresh);
+    const uint32_t v = power_status_read(more);
+    power_snap.store((uint64_t)((uint32_t)tt_tick_ms() | 1) << 32 | v, std::memory_order_release);
+    return v;
+}
 static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
 {
     if (!st) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
@@ -5934,7 +5950,7 @@ static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
         if (!(s >> 32) ? !pthread_mutex_lock(&power_refresh) : !pthread_mutex_trylock(&power_refresh)) {
             s = power_snap.load(std::memory_order_acquire);
             if (!(s >> 32) || now - (uint32_t)(s >> 32) >= 1000) {
-                s = (uint64_t)now << 32 | power_status_read();
+                s = (uint64_t)now << 32 | power_status_read(nullptr);
                 power_snap.store(s, std::memory_order_release);
             }
             pthread_mutex_unlock(&power_refresh);
@@ -5948,26 +5964,30 @@ static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
 
 /* ------------------------------------------------------------------ user32 power notifications */
 
-/* Registrations are real handles (HPOWERNOTIFY), unregistered once. Titania sees no suspend, resume or power-setting
- * changes, so the only message is the one Windows posts at registration for a window: PBT_POWERSETTINGCHANGE with
- * the setting's current value (AC line, display and monitor on, user present, no away mode, battery level, the
- * Balanced scheme). Its POWERBROADCAST_SETTING lives in the registration's slot, which stays allocated */
+/* Registrations are real handles (HPOWERNOTIFY), unregistered once. Windows posts a window PBT_POWERSETTINGCHANGE with the setting's
+ * current value (AC line, display and monitor on, user present, no away mode, no energy saver, battery level, the Balanced scheme) at
+ * the registration; what changes later (sleep, mains, battery level) comes from power_events.cpp. The POWERBROADCAST_SETTING lives
+ * in the registration's slot, which stays allocated */
 namespace {
 struct pguid { DWORD a; WORD b, c; BYTE d[8]; };
-struct power_reg { bool used, suspend; BYTE setting[sizeof(pguid) + 4 + sizeof(pguid)]; };   /* { GUID, DataLength, Data } */
+struct power_reg { bool used, ending, suspend; uint32_t listener; tt_power_setting setting; };
 power_reg power_regs[256];
 pthread_mutex_t power_lock = PTHREAD_MUTEX_INITIALIZER;
 constexpr uintptr_t power_base = 0x5D000;
 const pguid balanced_scheme = { 0x381b4222, 0xf694, 0x41f0, { 0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e } };
+}
 /* the setting's current value; false: none Windows reports at registration */
-bool power_setting_now(const pguid &g, BYTE *data, DWORD *len)
+bool tt_power_setting_now(const void *guid, BYTE *data, DWORD *len)
 {
+    pguid g;
+    memcpy(&g, guid, sizeof g);
     static const struct { pguid g; DWORD v; } dw[] = {
         { { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } }, 1 },   /* CONSOLE_DISPLAY_STATE: on */
         { { 0x02731015, 0x4510, 0x4526, { 0x99, 0xe6, 0xe5, 0xa1, 0x7e, 0xbd, 0x1a, 0xea } }, 1 },   /* MONITOR_POWER_ON */
         { { 0x2b84c20e, 0xad23, 0x4ddf, { 0x93, 0xdb, 0x05, 0xff, 0xbd, 0x7e, 0xfc, 0xa5 } }, 1 },   /* SESSION_DISPLAY_STATUS: on */
         { { 0x3c0f4548, 0xc03f, 0x4c4d, { 0xb9, 0xf2, 0x23, 0x7e, 0xde, 0x68, 0x63, 0x76 } }, 0 },   /* SESSION_USER_PRESENCE: present */
         { { 0x98a7f580, 0x01f7, 0x48aa, { 0x9c, 0x0f, 0x44, 0x35, 0x2c, 0x29, 0xe5, 0xc0 } }, 0 },   /* SYSTEM_AWAYMODE: off */
+        { { 0xe00958c0, 0xc213, 0x4ace, { 0xac, 0x77, 0xfe, 0xcc, 0xed, 0x2e, 0xee, 0xa5 } }, 0 },   /* POWER_SAVING_STATUS: off (recorded) */
     };
     static const pguid acdc = { 0x5d3e9a59, 0xe9d5, 0x4b00, { 0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48 } },
                        battery = { 0xa7ad8041, 0xb45a, 0x4cae, { 0x87, 0xa3, 0xee, 0xcb, 0xb4, 0x68, 0xa9, 0xe1 } },
@@ -5986,40 +6006,59 @@ bool power_setting_now(const pguid &g, BYTE *data, DWORD *len)
     memcpy(data, &v, 4); *len = 4;
     return true;
 }
-HANDLE power_register(bool suspend, BYTE **setting)
+namespace {
+/* `sub`: a callback instead of the window */
+HANDLE power_register(const pguid *setting, HANDLE recipient, const tt_power_subscribe *sub, tt_power_setting **slot)
 {
-    tt::ScopedLock l(power_lock);
-    for (int i = 0; i < 256; i++) {
-        if (power_regs[i].used) continue;
-        power_regs[i].used = true; power_regs[i].suspend = suspend; *setting = power_regs[i].setting;
-        return (HANDLE)(power_base + (uintptr_t)i * 4);
+    int i = 0;
+    {
+        tt::ScopedLock l(power_lock);
+        while (i < 256 && power_regs[i].used) i++;
+        if (i == 256) return nullptr;
+        power_regs[i].used = true; power_regs[i].suspend = !setting;
     }
-    return nullptr;
+    *slot = &power_regs[i].setting;
+    power_regs[i].listener = recipient ? tt_power_listen(setting, sub ? nullptr : (HWND)recipient, sub ? nullptr : *slot, sub) : 0;
+    return (HANDLE)(power_base + (uintptr_t)i * 4);
 }
 BOOL power_unregister(HANDLE h, bool suspend)
 {
     uintptr_t v = (uintptr_t)h - power_base;
+    uint32_t listener;
+    {
+        tt::ScopedLock l(power_lock);
+        if ((uintptr_t)h < power_base || (v & 3) || v / 4 >= 256 || !power_regs[v / 4].used || power_regs[v / 4].ending || power_regs[v / 4].suspend != suspend)
+            return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+        listener = power_regs[v / 4].listener;
+        power_regs[v / 4].ending = true;
+    }
+    tt_power_unlisten(listener);   /* (nothing writes into the slot any more: free for the next) */
     tt::ScopedLock l(power_lock);
-    if ((uintptr_t)h < power_base || (v & 3) || v / 4 >= 256 || !power_regs[v / 4].used || power_regs[v / 4].suspend != suspend)
-        return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
-    power_regs[v / 4].used = false;
+    power_regs[v / 4].used = power_regs[v / 4].ending = false;
     return TRUE;
+}
+/* DEVICE_NOTIFY_CALLBACK's recipient */
+bool power_subscribe_of(HANDLE recipient, tt_power_subscribe *sub)
+{
+    if (!tt_mem_readable(recipient, sizeof *sub)) return false;
+    memcpy(sub, recipient, sizeof *sub);
+    return sub->cb != nullptr;
 }
 }
 /* flags: DEVICE_NOTIFY_WINDOW_HANDLE 0 (a window gets WM_POWERBROADCAST), DEVICE_NOTIFY_SERVICE_HANDLE 1 (a service's
- * HandlerEx gets SERVICE_CONTROL_POWEREVENT: nothing to send at registration here) */
+ * HandlerEx gets SERVICE_CONTROL_POWEREVENT: not sent), DEVICE_NOTIFY_CALLBACK 2 */
 static WINAPI HANDLE tt_RegisterPowerSettingNotification(HANDLE recipient, const pguid *g, DWORD flags)
 {
-    if (!g || flags > 1) return (HANDLE)(uintptr_t)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    BYTE *slot;
-    HANDLE h = power_register(false, &slot);
+    tt_power_subscribe sub;
+    if (!g || flags > 2 || (flags == 2 && !power_subscribe_of(recipient, &sub))) return (HANDLE)(uintptr_t)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    tt_power_setting *slot;
+    HANDLE h = power_register(g, flags == 1 ? nullptr : recipient, flags == 2 ? &sub : nullptr, &slot);
     if (!h) return (HANDLE)(uintptr_t)set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
-    DWORD len;
-    if (flags == 0 && power_setting_now(*g, slot + sizeof *g + 4, &len)) {
-        memcpy(slot, g, sizeof *g); memcpy(slot + sizeof *g, &len, 4);
+    if (flags == 0 && tt_power_setting_now(g, slot->data, &slot->len)) {
+        memcpy(slot->guid, g, sizeof *g);
         typedef BOOL (WINAPI *post_fn)(HANDLE, UINT, WPARAM, LPARAM);
         static void *post_slot_; post_fn const post = (post_fn)tt_cached_builtin(&post_slot_, "user32", "PostMessageW");
-        post(recipient, 0x0218 /* WM_POWERBROADCAST */, 0x8013 /* PBT_POWERSETTINGCHANGE */, (LPARAM)slot);
+        post(recipient, 0x0218 /* WM_POWERBROADCAST */, TT_PBT_SETTING_CHANGE, (LPARAM)slot);
     }
     return h;
 }
@@ -6028,8 +6067,10 @@ static WINAPI BOOL tt_UnregisterPowerSettingNotification(HANDLE h) { return powe
 static WINAPI HANDLE tt_RegisterSuspendResumeNotification(HANDLE recipient, DWORD flags)
 {
     if ((flags != 0 && flags != 2) || (flags == 2 && !recipient)) return (HANDLE)(uintptr_t)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    BYTE *slot;
-    HANDLE h = power_register(true, &slot);
+    tt_power_subscribe sub;
+    const bool ok = flags == 0 || power_subscribe_of(recipient, &sub);   /* (not recorded for bad memory: nobody is told) */
+    tt_power_setting *slot;
+    HANDLE h = power_register(nullptr, ok ? recipient : nullptr, flags == 2 ? &sub : nullptr, &slot);
     return h ? h : (HANDLE)(uintptr_t)set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
 }
 static WINAPI BOOL tt_UnregisterSuspendResumeNotification(HANDLE h) { return power_unregister(h, true); }

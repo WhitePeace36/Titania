@@ -11043,3 +11043,14 @@ src/loader_image.cpp    ^test_processes_1440\b
 src/util/exit_code.h    ^test_processes_1440\b
 src/ntdll.cpp           ^test_processes_1440\b
 src/proclist.h          ^test_processes_1440\b
+src/power_events.cpp         ^test_power_1440\b
+src/power_events.h           ^test_power_1440\b
+src/kernel32_ext.cpp         ^(test_power_1440|user32 resources)\b
+src/powrprof.cpp             ^test_power_1440 (sleep|slow|supply)\b
+src/session.cpp              ^(test_power_1440 (sleep|slow|supply)|wtsapi)\b
+src/portal.cpp               ^test_power_1440 (idle|request|late|demand)\b
+src/ntdll_syscalls_ext.cpp   ^test_power_1440 idle\b
+src/util/uevent.h            ^(test_power_1440 supply|setupapi)\b
+tests/test_power_1440.c      ^test_power_1440\b
+tests/power.sh               ^test_power_1440\b
+tests/fake_power.py          ^test_power_1440\b
