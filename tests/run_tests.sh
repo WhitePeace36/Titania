@@ -1959,6 +1959,8 @@ wayland_tests() {  # compositor-label
             run "test_present_unseen_1440 $m (Present for a window nobody sees: Direct3D 12, composition swapchains)" "PRESENT UNSEEN OK" ${NO_VK:+skip="PRESENT UNSEEN SKIP"} \
                 env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED DXVK_LOG_LEVEL=none TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_present_unseen_1440.exe $m
         done
+        run "test_vk_present_1440 p2w3_12 (P2W-3: D3D12 flip-model in 0x0 window and child of minimized parent)" "VK PRESENT 1440 OK" ${NO_VK:+skip="VK PRESENT 1440 SKIP"} \
+            env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED DXVK_LOG_LEVEL=none TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_vk_present_1440.exe p2w3_12
     else skip "test_present_unseen_1440 (Direct3D 12)" "make deps"; fi
     if [ -f deps/vkd3d-proton/$vka/d3d12.dll ] && [ -f deps/dxvk/$dxa/dxgi.dll ] && [ "$B" = build ]; then
         run "d3d12clear (Titania's own VKD3D-Proton, the default)" "D3D12 OK" env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED ../titania d3d12clear.exe 120
@@ -2037,6 +2039,8 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want wayland
                 run "test_present_unseen_1440 $m drained on Weston (Present for a minimized window, a compositor without wp_fifo_v1)" "PRESENT UNSEEN OK" ${NO_VK:+skip="PRESENT UNSEEN SKIP"} \
                     env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-weston-$$ LD_PRELOAD="$PWD/$B/tests/no_fifo.so" DXVK_LOG_LEVEL=none TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_present_unseen_1440.exe $m drained
             done
+            run "test_vk_present_1440 pre4 on Weston (PRE-4: in-flight D3D12 FIFO present on minimize/destroy without wp_fifo_v1)" "VK PRESENT 1440 OK" ${NO_VK:+skip="VK PRESENT 1440 SKIP"} \
+                env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-weston-$$ LD_PRELOAD="$PWD/$B/tests/no_fifo.so" DXVK_LOG_LEVEL=none TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_vk_present_1440.exe pre4
         fi
         # a compositor without the optional hint protocols (and without a seat): nothing is sent
         run "wlhints on Weston (none of the hint globals, no seat)" "WLHINTS OK" env WAYLAND_DISPLAY=titania-weston-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe
@@ -2564,6 +2568,7 @@ run "vk_rswap_timing_504 (rswap real wp_presentation XP_PRESENTED feedback, vkWa
 run "vk_external_win32_502 (VK_KHR_external_{memory,semaphore,fence}_win32 + D3DKMT NT/KMT/Escape handle bridge)" "VK_EXTERNAL_WIN32_502 OK (0 failures)" ${NO_VK:+skip="VK_EXTERNAL_WIN32_502 OK (skipped"} env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania vk_external_win32_502.exe
 run "vk32_tagged_unions_505 (32-bit Vulkan discriminated tagged-union struct conversion + un-hidden extensions)" "VK32_TAGGED_UNIONS_505 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania vk32_tagged_unions_505.exe
 run "test_vk32_layout_1440 (every kind of member of the 32-bit Vulkan conversion arrives at a driver as its own compiler lays it out, both ways; a count is read once; what 8 descriptor writes cost)" "TEST_VK32_LAYOUT_1440 OK" ${NO_VK:+skip="TEST_VK32_LAYOUT_1440 SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server VK_DRIVER_FILES="$PWD/$T/vk32_layout_icd.json" TITANIA_STRICT=1 ../titania test_vk32_layout_1440.exe
+run "test_vk_present_1440 v32_7 (V32-7: primary vkBeginCommandBuffer uninitialized pInheritanceInfo; 6d: vkCreateFence/vkDestroyFence fast and slow paths)" "VK PRESENT 1440 OK" ${NO_VK:+skip="VK PRESENT 1440 SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vk_present_1440.exe v32_7
 run "vk_keyed_mutex_xproc_503 (VK_{KHR,NV}_win32_keyed_mutex + VkD3D12FenceSubmitInfoKHR + VK_NV_external_memory_win32 + cross-process KMT_NT_KIND)" "VK_KEYED_MUTEX_XPROC_503 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania vk_keyed_mutex_xproc_503.exe
 run "realgame_run15_507 (AION 2 CS=0x23 Heaven's Gate SEH/iretq, Battle.net xembed WS_DISABLED/WS_EX_TRANSPARENT click-through, custom-chrome WM_NCCALCSIZE + Wayland CSD/SSD)" "REALGAME_RUN15_507 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania realgame_run15_507.exe
 run "kmt_keyed_mutex_shm_506 (cross-process memfd-backed kmt_mutex_obj: D3DKMT + Vulkan keyed mutex sync, timeout & crash abandonment)" "KMT_KEYED_MUTEX_SHM_506 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kmt_keyed_mutex_shm_506.exe

@@ -9380,6 +9380,10 @@ src/ntdll_obj.cpp              ^test_frame_trace_1440\b
 src/process.cpp                ^test_frame_trace_1440\b
 src/dcomp.cpp                  ^test_present_unseen_1440\b
 src/vulkan.cpp                 ^test_present_unseen_1440\b
+src/vulkan.cpp                 ^test_vk_present_1440\b
+gen/gen_vulkan32.py            ^test_vk_present_1440\b
+tests/test_vk_present_1440.cpp ^test_vk_present_1440\b
+tests/no_fifo.c                ^test_vk_present_1440\b
 src/vblank.cpp                 ^test_present_unseen_1440\b
 tests/test_present_unseen_1440.cpp ^test_present_unseen_1440\b
 tests/no_fifo.c                ^test_present_unseen_1440\b
