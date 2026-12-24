@@ -214,13 +214,13 @@ template <class C> void emit_padded(out_buf<C> &o, const spec &s, const std::bas
 template <class C> std::basic_string<C> widen_ascii(const std::string &a) { return std::basic_string<C>(a.begin(), a.end()); }
 /* a number's text: POINT stands for the locale's decimal point, which is not always one ASCII character (fa-IR: U+066B) */
 constexpr char POINT = '\1';
-template <class C> std::basic_string<C> widen_number(const std::string &a, void *loc)
+template <class C> std::basic_string<C> widen_number(const std::string &a, void *loc, bool ucrt)
 {
     std::basic_string<C> r = widen_ascii<C>(a);
     size_t at = a.find(POINT);
     if (at == a.npos) return r;
     const C *dp;
-    if constexpr (sizeof(C) == 1) dp = crt_decimal_point(loc); else dp = crt_decimal_point_w(loc);
+    if constexpr (sizeof(C) == 1) dp = crt_decimal_point(loc, ucrt); else dp = crt_decimal_point_w(loc, ucrt);
     if (*dp) r.replace(at, 1, dp); else r[at] = '.';
     return r;
 }
@@ -330,7 +330,7 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
                 body = "1" + (f.empty() && !s.hash ? std::string() : POINT + f);
                 if (lc == 'e') body += std::string(upper ? "E" : "e") + (three ? "+000" : "+00");
             }
-            emit_padded(o, s, widen_ascii<C>(prefix), widen_number<C>(body, loc), s.zero && !s.minus);
+            emit_padded(o, s, widen_ascii<C>(prefix), widen_number<C>(body, loc, !(opt & O_MSVCRT_DLL)), s.zero && !s.minus);
             return;
         }
         std::string body = !tt_fp_nan(v) ? "inf" : ind ? "nan(ind)" : snan ? "nan(snan)" : "nan";
@@ -364,7 +364,7 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
         char eb[16]; snprintf(eb, sizeof eb, "%c%+d", upper ? 'P' : 'p', e2);
         body += eb;
         prefix += upper ? "0X" : "0x";
-        emit_padded(o, s, widen_ascii<C>(prefix), widen_number<C>(body, loc), s.zero && !s.minus);
+        emit_padded(o, s, widen_ascii<C>(prefix), widen_number<C>(body, loc, !(opt & O_MSVCRT_DLL)), s.zero && !s.minus);
         return;
     }
     int prec = s.prec >= 0 ? s.prec : 6;
@@ -408,25 +408,25 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
         if (X < -4 || X >= P) body = expo(x, P - 1, !s.hash);
         else body = fixed(x, P - 1 - X, !s.hash);
     }
-    emit_padded(o, s, widen_ascii<C>(prefix), widen_number<C>(body, loc), s.zero && !s.minus);
+    emit_padded(o, s, widen_ascii<C>(prefix), widen_number<C>(body, loc, !(opt & O_MSVCRT_DLL)), s.zero && !s.minus);
 }
 
 /* ---------------------------------------------------------------- strings and characters */
 /* narrow text (LC_CTYPE's encoding, bug: always UTF-8) into C */
-template <class C> std::basic_string<C> from_narrow(const char *a, size_t n, void *loc);
-template <> std::string from_narrow<char>(const char *a, size_t n, void *) { return std::string(a, n); }
-template <> std::basic_string<WCHAR> from_narrow<WCHAR>(const char *a, size_t n, void *loc)
+template <class C> std::basic_string<C> from_narrow(const char *a, size_t n, void *loc, bool ucrt);
+template <> std::string from_narrow<char>(const char *a, size_t n, void *, bool) { return std::string(a, n); }
+template <> std::basic_string<WCHAR> from_narrow<WCHAR>(const char *a, size_t n, void *loc, bool ucrt)
 {
-    std::u16string u = crt_to_wide(crt_ctype_cp(loc), a, n);
+    std::u16string u = crt_to_wide(crt_ctype_cp(loc, ucrt), a, n);
     return std::basic_string<WCHAR>((const WCHAR *)u.data(), u.size());
 }
 /* Decode narrow input incrementally into WCHARs without reading past the bytes that form
  * max_wchars output WCHARs (used for wide %.*hs / %.*S with positive precision). */
-static std::basic_string<WCHAR> from_narrow_bounded_wide(const char *a, size_t max_wchars, bool safe_ptrs, bool &fault, void *loc)
+static std::basic_string<WCHAR> from_narrow_bounded_wide(const char *a, size_t max_wchars, bool safe_ptrs, bool &fault, void *loc, bool ucrt)
 {
     std::basic_string<WCHAR> out;
     if (!max_wchars) return out;
-    unsigned cp = crt_ctype_cp(loc);
+    unsigned cp = crt_ctype_cp(loc, ucrt);
     const char *p = a;
     auto read_byte = [&](const char *q, unsigned char &b) -> bool {
         if (safe_ptrs && !tt_mem_readable(q, 1)) { fault = true; return false; }
@@ -493,9 +493,9 @@ static std::basic_string<WCHAR> from_narrow_bounded_wide(const char *a, size_t m
     }
     return out;
 }
-template <class C> std::basic_string<C> from_wide(const WCHAR *w, size_t n, void *loc);
-template <> std::basic_string<WCHAR> from_wide<WCHAR>(const WCHAR *w, size_t n, void *) { return std::basic_string<WCHAR>(w, n); }
-template <> std::string from_wide<char>(const WCHAR *w, size_t n, void *loc) { return crt_to_narrow(crt_ctype_cp(loc), w, n); }
+template <class C> std::basic_string<C> from_wide(const WCHAR *w, size_t n, void *loc, bool ucrt);
+template <> std::basic_string<WCHAR> from_wide<WCHAR>(const WCHAR *w, size_t n, void *, bool) { return std::basic_string<WCHAR>(w, n); }
+template <> std::string from_wide<char>(const WCHAR *w, size_t n, void *loc, bool ucrt) { return crt_to_narrow(crt_ctype_cp(loc, ucrt), w, n); }
 /* cut to a precision without splitting a UTF-8 sequence or a surrogate pair */
 template <class C> void cut(std::basic_string<C> &s, int prec)
 {
@@ -539,19 +539,20 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
             have_probed_n = true;
         }
     }
+    bool ucrt = !(opt & O_MSVCRT_DLL);
     if (s.conv == 'Z' && ptr) {   /* ANSI_STRING / UNICODE_STRING: Length in bytes, then the buffer */
         USHORT len; memcpy(&len, ptr, 2);
         const void *b; memcpy(&b, (const uint8_t *)ptr + sizeof(void *), sizeof b);
         if (wide && (len & 1)) return false;                            /* half a character */
         if (!b) ptr = nullptr;
-        else body = wide ? from_wide<C>((const WCHAR *)b, len / 2, loc) : from_narrow<C>((const char *)b, len, loc);
+        else body = wide ? from_wide<C>((const WCHAR *)b, len / 2, loc, ucrt) : from_narrow<C>((const char *)b, len, loc, ucrt);
     }
     if (!ptr) body = widen_ascii<C>("(null)");
     else if (s.conv != 'Z') {
         if constexpr (sizeof(C) == 2) {
             if (narrow_to_wide_prec) {
                 size_t mw = (size_t)s.prec > MAX_OUT + 1 ? MAX_OUT + 1 : (size_t)s.prec;
-                body = from_narrow_bounded_wide((const char *)ptr, mw, (opt & O_SAFE_PTRS) != 0, o.fault, loc);
+                body = from_narrow_bounded_wide((const char *)ptr, mw, (opt & O_SAFE_PTRS) != 0, o.fault, loc, ucrt);
                 if (o.fault) return false;
                 if (body.size() > MAX_OUT) { o.oom = true; return false; }
             } else if (wide) {
@@ -560,14 +561,14 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
                 if (have_probed_n) n = probed_n;
                 else while (n < limit && w[n]) n++;
                 if (n > MAX_OUT) { o.oom = true; return false; }
-                body = from_wide<C>(w, n, loc);
+                body = from_wide<C>(w, n, loc, ucrt);
             } else {
                 const char *a = (const char *)ptr;
                 size_t n = 0;
                 if (have_probed_n) n = probed_n;
                 else while (n < limit && a[n]) n++;
                 if (n > MAX_OUT) { o.oom = true; return false; }
-                body = from_narrow<C>(a, n, loc);
+                body = from_narrow<C>(a, n, loc, ucrt);
             }
         } else {
             if (wide) {
@@ -576,19 +577,19 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
                 if (have_probed_n) n = probed_n;
                 else while (n < limit && w[n]) n++;
                 if (n > MAX_OUT) { o.oom = true; return false; }
-                if (crt_ctype_cp(loc) == 0) {   /* the "C" locale's wctomb: U+0000-U+00FF are their byte, beyond: EILSEQ */
+                if (crt_ctype_cp(loc, ucrt) == 0) {   /* the "C" locale's wctomb: U+0000-U+00FF are their byte, beyond: EILSEQ */
                     for (size_t i = 0; i < n; i++) {
                         if (w[i] > 0xff) { o.encoding_err = true; return false; }
                     }
                 }
-                body = from_wide<C>(w, n, loc);
+                body = from_wide<C>(w, n, loc, ucrt);
             } else {
                 const char *a = (const char *)ptr;
                 size_t n = 0;
                 if (have_probed_n) n = probed_n;
                 else while (n < limit && a[n]) n++;
                 if (n > MAX_OUT) { o.oom = true; return false; }
-                body = from_narrow<C>(a, n, loc);
+                body = from_narrow<C>(a, n, loc, ucrt);
             }
         }
     }
@@ -598,13 +599,13 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
 }
 template <class C> void fmt_char(out_buf<C> &o, const spec &s, uint32_t v, uint64_t opt, void *loc)
 {
-    bool wide = wants_wide<C>(s, opt);
+    bool wide = wants_wide<C>(s, opt), ucrt = !(opt & O_MSVCRT_DLL);
     std::basic_string<C> body;
     if (wide) {
         WCHAR w = (WCHAR)v;
         if constexpr (sizeof(C) == 2) body = std::basic_string<C>(1, (C)w);
-        else if (crt_ctype_cp(loc) == 0 && w > 0xff) body.clear();
-        else body = from_wide<C>(&w, 1, loc);
+        else if (crt_ctype_cp(loc, ucrt) == 0 && w > 0xff) body.clear();
+        else body = from_wide<C>(&w, 1, loc, ucrt);
     }
     else { unsigned char b = (unsigned char)v; body = sizeof(C) == 1 ? std::basic_string<C>(1, (C)b) : std::basic_string<C>(1, (C)b); }
     spec t = s; t.prec = -1;
@@ -785,7 +786,7 @@ static int to_file(void *f, const std::basic_string<WCHAR> &w)
 }
 static void *stdout_file(void) { static void *slot; return tt::builtin_fn<void *(CDECL *)(unsigned)>(slot, "msvcrt", "__acrt_iob_func")(1); }
 /* console output for _cprintf: CONOUT$ through the kernel32 console */
-static int to_console(const std::string &s)
+static int to_console(const std::string &s, bool = false)
 {
     typedef HANDLE (WINAPI *gsh_t)(DWORD); typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
     HANDLE h = ((gsh_t)tt_builtin_lookup("kernel32", "GetStdHandle"))((DWORD)-11);
@@ -793,7 +794,7 @@ static int to_console(const std::string &s)
     if (!((wf_t)tt_builtin_lookup("kernel32", "WriteFile"))(h, s.data(), (DWORD)s.size(), &done, nullptr)) return -1;
     return (int)s.size();
 }
-static int to_console(const std::basic_string<WCHAR> &w) { std::string a = from_wide<char>(w.data(), w.size(), nullptr); return to_console(a) < 0 ? -1 : (int)w.size(); }
+static int to_console(const std::basic_string<WCHAR> &w, bool ucrt = false) { std::string a = from_wide<char>(w.data(), w.size(), nullptr, ucrt); return to_console(a) < 0 ? -1 : (int)w.size(); }
 
 /* ---- the UCRT ---- */
 static CDECL int tt___stdio_common_vfprintf(uint64_t opt, void *f, const char *fmt, void *loc, void *args)
@@ -963,7 +964,7 @@ static CDECL int tt__vcwprintf_p(const W *f, void *a) { return m_cons(f, nullptr
 static CDECL int tt__cwprintf_p(const W *f, ...) { VA_BEGIN(f); int r = tt__vcwprintf_p(f, args); VA_END(); return r; }
 /* the UCRT's console entry points */
 static CDECL int tt___conio_common_vcprintf(uint64_t opt, const char *f, void *l, void *a) { std::string s; return run(s, f, a, opt, l) ? to_console(s) : -1; }
-static CDECL int tt___conio_common_vcwprintf(uint64_t opt, const W *f, void *l, void *a) { std::basic_string<W> s; return run(s, f, a, opt, l) ? to_console(s) : -1; }
+static CDECL int tt___conio_common_vcwprintf(uint64_t opt, const W *f, void *l, void *a) { std::basic_string<W> s; return run(s, f, a, opt, l) ? to_console(s, !(opt & O_MSVCRT_DLL)) : -1; }
 static CDECL int tt___conio_common_vcprintf_p(uint64_t opt, const char *f, void *l, void *a) { return tt___conio_common_vcprintf(opt | O_POSITIONAL, f, l, a); }
 static CDECL int tt___conio_common_vcwprintf_p(uint64_t opt, const W *f, void *l, void *a) { return tt___conio_common_vcwprintf(opt | O_POSITIONAL, f, l, a); }
 static CDECL int tt___conio_common_vcprintf_s(uint64_t opt, const char *f, void *l, void *a) { return tt___conio_common_vcprintf(opt | ((opt & O_MSVCRT_DLL) ? (uint64_t)O_MSVCRT_S : 0ull), f, l, a); }

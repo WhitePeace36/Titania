@@ -5731,6 +5731,7 @@ run "test_dcomp_gfx_1440 ansi1 (ANSI1-1: D3DCompile/D3DCompile2/D3DPreprocess/D3
 run "test_dcomp_gfx_1440 w5 (W5: grown top-level windows without background brush match Win11 26100 sweep112)" "TEST_DCOMP_GFX_1440 w5 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_dcomp_gfx_1440.exe w5
 run "test_ww10_1440 core (WW10-2 mscoree Win11 ordinals x64/x86 #137-#140/#142 + WW10-1 dead Titania peer)" "TEST_WW10_1440 CORE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww10_1440.exe core
 run "test_ww10_1440 foreign (WW10-1 live foreign/cross-version peer NtDuplicateObject get/put/close fails <200ms with STATUS_ACCESS_DENIED)" "TEST_WW10_1440 FOREIGN OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_HB_FOREIGN=1 ../titania test_ww10_1440.exe foreign
+run "test_one_copy_1440 (CSPD-1, CRTR-1: Rtl*Memory uses mem_block/page_scan with zero x64 spill <=256B, and msvcrt/ucrtbase keep separate locale state)" "TEST_ONE_COPY_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_one_copy_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

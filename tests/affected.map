@@ -11554,3 +11554,16 @@ src/ordinals.inc              ^test_ww10_1440 core\b
 src/mscoree.cpp               ^test_ww10_1440 core\b
 src/hbroker.cpp               ^test_ww10_1440\b
 tests/test_ww10_1440.c        ^test_ww10_1440\b
+
+src/kernel32.cpp              ^test_one_copy_1440\b
+src/crt_locale.cpp            ^test_one_copy_1440\b
+include/crt_locale.h          ^test_one_copy_1440\b
+src/msvcrt_internal.h         ^test_one_copy_1440\b
+src/msvcrt_printf.cpp         ^test_one_copy_1440\b
+src/msvcrt_scanf.cpp          ^test_one_copy_1440\b
+src/msvcrt.cpp                ^test_one_copy_1440\b
+src/msvcrt_ext.cpp            ^test_one_copy_1440\b
+src/msvcrt_extra.cpp          ^test_one_copy_1440\b
+src/msvcrt_str.cpp            ^test_one_copy_1440\b
+src/msvcrt_time.cpp           ^test_one_copy_1440\b
+tests/test_one_copy_1440.c    ^test_one_copy_1440\b

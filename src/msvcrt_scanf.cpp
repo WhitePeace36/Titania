@@ -82,15 +82,15 @@ std::u16string to_wide(const std::string &s, void *loc, bool ms)
  * UTF-8 the two (or a byte that is no lead byte) are EILSEQ if they are no character; in 932 nothing is (sweeps 241 and 280) */
 template <class Src> [[gnu::noinline]] void take_trail(Src &in, int c)
 {
-    unsigned cp = crt_ctype_cp(nullptr);
+    unsigned cp = crt_ctype_cp(nullptr, true);
     char b[2] = { (char)c, 0 }; WCHAR w; size_t n = 1;
     if (crt_mb_char(cp, b, 1, &w) == -2) { int t = in.get(); if (t == EOF_) in.unget(t); else { b[1] = (char)t; n = 2; } }
     if (cp == 65001 && crt_mb_char(cp, b, n, &w) < 0) errno = EILSEQ_;
 }
 /* to narrow: by the current locale, even in the _l functions; what has no bytes there is nothing, and ok gets false */
-std::string to_narrow(const std::u16string &w, bool &ok)
+std::string to_narrow(const std::u16string &w, bool &ok, bool ucrt)
 {
-    unsigned cp = crt_ctype_cp(nullptr);
+    unsigned cp = crt_ctype_cp(nullptr, ucrt);
     if (cp == 65001) return crt_to_narrow(cp, (const WCHAR *)w.data(), w.size());
     std::string r;
     for (char16_t c : w) { char b[4]; int n = crt_wc_char(cp, (WCHAR)c, b); if (n > 0) r.append(b, (size_t)n); else { ok = false; errno = EILSEQ_; } }
@@ -230,7 +230,7 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
             /* the token's characters are input characters */
             std::u16string wtok; std::string ntok; bool ok = true;
             if (sizeof(C) == 1) { ntok.assign(token.begin(), token.end()); if (wide_store) wtok = to_wide(ntok, loc, opt & SCANF_MSVCRT); }
-            else { wtok = token; if (!wide_store) ntok = to_narrow(token, ok); }
+            else { wtok = token; if (!wide_store) ntok = to_narrow(token, ok, !(opt & SCANF_MSVCRT)); }
             size_t len = wide_store ? wtok.size() : ntok.size(), need = len + (is_c ? 0 : 1);
             if (need > cap) {   /* too small: what fits is written, then the first character cleared (as Windows leaves it) */
                 if (cap) {
@@ -264,7 +264,8 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
             if (!(opt & SCANF_MSVCRT) && c == '0' && len < width) { take(c); if ((c == 'x' || c == 'X') && len < width) { take(c); hexf = 1; } }
             bool digits = len && num[len - 1] == '0', whole = true;
             const C *dp;                                         /* what printf writes and strtod reads; narrow it may be several bytes */
-            if constexpr (sizeof(C) == 1) dp = crt_decimal_point(loc); else dp = crt_decimal_point_w(loc);
+            bool ucrt = !(opt & SCANF_MSVCRT);
+            if constexpr (sizeof(C) == 1) dp = crt_decimal_point(loc, ucrt); else dp = crt_decimal_point_w(loc, ucrt);
             size_t at = 0, dl = 0;                               /* where num has it: dl characters, '.' for the host's strtod */
             auto isd = [&](int ch) { return hexf ? digit_val(ch) < 16 : (ch >= '0' && ch <= '9'); };
             if ((c | 0x20) == 'i' || (c | 0x20) == 'n') {        /* "inf", "infinity", "nan": the longest complete one */
