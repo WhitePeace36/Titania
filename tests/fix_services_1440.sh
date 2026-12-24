@@ -131,10 +131,10 @@ print("%s/svc-%x-%x-%016x.lock" % (sys.argv[1], st.st_dev, st.st_ino, h))' "$XDG
             flock -w 20 "$P/tasksched/engine.lock" true || { echo "FAIL: the Schedule service still runs"; ok=0; } ;;
         up) # a program that loads for ten looks: it holds the prefix's lock from its first steps on, but is not listed yet
             stay TfsUp; k= n=0; : > "$D/holds"
-            for f in "$XDG_RUNTIME_DIR"/titania-*/prefix-live.lock; do flock -s "$f" sh -c 'echo >> "$0"; exec sleep 8' "$D/holds" >/dev/null 2>&1 & k="$k $!"; n=$((n+1)); done
+            for f in "$XDG_RUNTIME_DIR"/titania-*/prefix-live.lock; do flock -s "$f" sh -c 'echo $$ >> "$0"; exec sleep 8' "$D/holds" >/dev/null 2>&1 & k="$k $!"; n=$((n+1)); done
             i=0; until [ "$(wc -l < "$D/holds")" = $n ] || [ $i -gt 200 ]; do sleep 0.05; i=$((i+1)); done
             over; h=$(hosts); sleep 1; t down   # (a program starts the hosts that ended again)
-            kill $k; wait
+            kill $k $(cat "$D/holds"); wait   # (flock's child holds the lock too)
             [ "$(hosts)" = "$h" ] || { echo "FAIL: the session's hosts ended while a program was loading"; ok=0; } ;;
         end-hosts)  # in real time: the hosts of a session end at the third look after its last program, the looks a second apart
             rm "$fast"; t sched; a=$(date +%s%N)
