@@ -22,27 +22,27 @@ static inline int tt_proc_kept_fd(uint64_t *kept, const char *path)
 }
 
 /* The numbers of n lines "Name:   123 kB" of the open file fd, read from its start; the names with their colon, in the
- * file's order (then the rest of it is not looked at). A missing one: -1 */
+ * file's order (no line is compared with names already met, nothing behind the last one is looked at). A missing one: -1 */
 static inline void tt_proc_numbers(int fd, const std::string_view *names, int n, long long *v)
 {
     for (int i = 0; i < n; i++) v[i] = -1;
     if (fd < 0) return;
-    char buf[4096]; size_t have = 0; off_t off = 0; int left = n;
-    for (bool eof = false; left && !eof; ) {
+    char buf[4096]; size_t have = 0; off_t off = 0; int next = 0;
+    for (bool eof = false; next < n && !eof; ) {
         ssize_t r = pread(fd, buf + have, sizeof buf - 1 - have, off);   /* room for an added '\n' */
         if (r < 0 && errno == EINTR) continue;
         if (r > 0) { have += (size_t)r; off += r; }
         else { if (!have) return; buf[have++] = '\n'; eof = true; }   /* a last line without its newline */
         char *s = buf, *e;
-        while (left && (e = (char *)memchr(s, '\n', (size_t)(buf + have - s)))) {
-            for (int i = 0; i < n; i++) {
+        while (next < n && (e = (char *)memchr(s, '\n', (size_t)(buf + have - s)))) {
+            for (int i = next; i < n; i++) {
                 const size_t l = names[i].size();
-                if (v[i] >= 0 || *s != names[i][0] || (size_t)(e - s) < l || s[l - 1] != ':' || memcmp(s, names[i].data(), l)) continue;
+                if (*s != names[i][0] || (size_t)(e - s) < l || s[l - 1] != ':' || memcmp(s, names[i].data(), l)) continue;
                 const char *d = s + l;
                 while (*d == ' ' || *d == '\t') d++;
                 long long x = 0;
                 for (; *d >= '0' && *d <= '9'; d++) x = x * 10 + (*d - '0');
-                v[i] = x; left--;
+                v[i] = x; next = i + 1;
                 break;
             }
             s = e + 1;
