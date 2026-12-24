@@ -257,6 +257,33 @@ static void test_ctr2(void)
 /* ============================================================================
  * Helper: spawn a child in a ConPTY (NO STARTF_USESTDHANDLES)
  * ============================================================================ */
+static BOOL spawn_with_hpcon(const char *self, const char *args, BOOL inherit,
+                             HPCON_ hpcon, PROCESS_INFORMATION *pi_out)
+{
+    SIZE_T asz = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &asz);
+    LPPROC_THREAD_ATTRIBUTE_LIST al = (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, asz);
+    if (!InitializeProcThreadAttributeList(al, 1, 0, &asz) ||
+        !UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hpcon, sizeof(hpcon), NULL, NULL)) {
+        HeapFree(GetProcessHeap(), 0, al);
+        return FALSE;
+    }
+
+    STARTUPINFOEXA si;
+    memset(&si, 0, sizeof(si));
+    si.StartupInfo.cb = sizeof(si);
+    si.lpAttributeList = al;
+
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd), "\"%s\" %s", self, args);
+    memset(pi_out, 0, sizeof(*pi_out));
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, inherit, EXTENDED_STARTUPINFO_PRESENT,
+                             NULL, NULL, &si.StartupInfo, pi_out);
+    DeleteProcThreadAttributeList(al);
+    HeapFree(GetProcessHeap(), 0, al);
+    return ok;
+}
+
 static BOOL spawn_in_conpty(const char *self, const char *args, BOOL inherit,
                             HPCON_ *hpcon_out, HANDLE *in_w_out, HANDLE *out_r_out,
                             PROCESS_INFORMATION *pi_out)
@@ -273,32 +300,7 @@ static BOOL spawn_in_conpty(const char *self, const char *args, BOOL inherit,
         CloseHandle(out_r);
         return FALSE;
     }
-
-    SIZE_T asz = 0;
-    InitializeProcThreadAttributeList(NULL, 1, 0, &asz);
-    LPPROC_THREAD_ATTRIBUTE_LIST al = (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, asz);
-    if (!InitializeProcThreadAttributeList(al, 1, 0, &asz) ||
-        !UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hpcon, sizeof(hpcon), NULL, NULL)) {
-        HeapFree(GetProcessHeap(), 0, al);
-        pClosePseudoConsole(hpcon);
-        CloseHandle(in_w);
-        CloseHandle(out_r);
-        return FALSE;
-    }
-
-    STARTUPINFOEXA si;
-    memset(&si, 0, sizeof(si));
-    si.StartupInfo.cb = sizeof(si);
-    si.lpAttributeList = al;
-
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd), "\"%s\" %s", self, args);
-    memset(pi_out, 0, sizeof(*pi_out));
-    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, inherit, EXTENDED_STARTUPINFO_PRESENT,
-                             NULL, NULL, &si.StartupInfo, pi_out);
-    DeleteProcThreadAttributeList(al);
-    HeapFree(GetProcessHeap(), 0, al);
-    if (!ok) {
+    if (!spawn_with_hpcon(self, args, inherit, hpcon, pi_out)) {
         pClosePseudoConsole(hpcon);
         CloseHandle(in_w);
         CloseHandle(out_r);
@@ -741,6 +743,369 @@ static void test_pcn2(const char *self)
     }
 }
 
+/* ============================================================================
+ * 7. Review follow-up tests:
+ *    - ConPTY 2-child sequential shm refresh + grandchild CTRL_CLOSE_EVENT (#3)
+ *    - Cross-process DuplicateHandle access narrowing on mailslot client (#5)
+ *    - Cross-process async NtReadFile + CancelIoEx/CloseHandle (#1) & export/close race (#2)
+ *    - Steady-queue mailslot file compaction (#6)
+ * ============================================================================ */
+typedef LONG NTSTATUS_;
+typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } UNICODE_STRING_;
+typedef struct { ULONG Length; HANDLE RootDirectory; UNICODE_STRING_ *ObjectName; ULONG Attributes; void *SecurityDescriptor; void *SecurityQualityOfService; } OBJECT_ATTRIBUTES_;
+typedef struct { union { NTSTATUS_ Status; void *Pointer; }; ULONG_PTR Information; } IO_STATUS_BLOCK_;
+typedef NTSTATUS_ (WINAPI *fn_NtCreateMailslotFile)(HANDLE *, ULONG, OBJECT_ATTRIBUTES_ *, IO_STATUS_BLOCK_ *, ULONG, ULONG, ULONG, LARGE_INTEGER *);
+typedef NTSTATUS_ (WINAPI *fn_NtReadFile)(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK_ *, void *, ULONG, LARGE_INTEGER *, ULONG *);
+
+static int child_scm11_parent(const char *self, const char *gc_ready, const char *gc_closed)
+{
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd), "\"%s\" --child-scm11 %s %s", self, gc_ready, gc_closed);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 90;
+    WaitForSingleObject(pi.hProcess, 10000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 0;
+}
+
+static int child_pcn2_dup_ro(const char *map_name, const char *ev_go_name)
+{
+    HANDLE ev = OpenEventA(SYNCHRONIZE, FALSE, ev_go_name);
+    HANDLE fm = OpenFileMappingA(FILE_MAP_READ, FALSE, map_name);
+    if (!ev || !fm) return 91;
+    if (WaitForSingleObject(ev, 3000) != WAIT_OBJECT_0) return 92;
+    ULONGLONG *p = (ULONGLONG *)MapViewOfFile(fm, FILE_MAP_READ, 0, 0, sizeof(ULONGLONG));
+    if (!p) return 93;
+    HANDLE h = (HANDLE)(ULONG_PTR)(*p);
+    UnmapViewOfFile(p);
+    CloseHandle(fm);
+    CloseHandle(ev);
+    DWORD w = 0;
+    SetLastError(0);
+    BOOL ok = WriteFile(h, "nope", 4, &w, NULL);
+    DWORD err = GetLastError();
+    CloseHandle(h);
+    if (ok || err != ERROR_ACCESS_DENIED) return 94;
+    return 0;
+}
+
+static int child_pcn2_async_writer(const char *slot_name)
+{
+    HANDLE cli = CreateFileA(slot_name, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (cli == INVALID_HANDLE_VALUE) return 95;
+    DWORD w = 0;
+    BOOL ok = WriteFile(cli, "async_xproc", 11, &w, NULL);
+    CloseHandle(cli);
+    return (ok && w == 11) ? 0 : 96;
+}
+
+typedef struct {
+    volatile HANDLE h;
+    volatile LONG stop;
+} export_race_ctx;
+
+static DWORD WINAPI export_race_closer(void *arg)
+{
+    export_race_ctx *c = (export_race_ctx *)arg;
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        HANDLE h = (HANDLE)InterlockedExchangePointer((PVOID *)&c->h, NULL);
+        if (h) CloseHandle(h);
+        SwitchToThread();
+    }
+    return 0;
+}
+
+static void test_review_followups(const char *self, const char *rundir)
+{
+    DWORD pid = GetCurrentProcessId();
+
+    /* R3a: 2-child sequential ConPTY shm refresh (child 1 processed -> exits -> child 2 raw on SAME HPCON) */
+    if (pCreatePseudoConsole && pClosePseudoConsole) {
+        char ev_r1[64], ev_g1[64], ev_r2[64], args[256];
+        snprintf(ev_r1, sizeof(ev_r1), "tt_r3a_r1_%lu", (unsigned long)pid);
+        snprintf(ev_g1, sizeof(ev_g1), "tt_r3a_g1_%lu", (unsigned long)pid);
+        snprintf(ev_r2, sizeof(ev_r2), "tt_r3a_r2_%lu", (unsigned long)pid);
+        HANDLE hr1 = CreateEventA(NULL, TRUE, FALSE, ev_r1);
+        HANDLE hg1 = CreateEventA(NULL, TRUE, FALSE, ev_g1);
+        HANDLE hr2 = CreateEventA(NULL, TRUE, FALSE, ev_r2);
+
+        HPCON_ hpcon = NULL;
+        HANDLE in_w = NULL, out_r = NULL;
+        PROCESS_INFORMATION pi1, pi2;
+        snprintf(args, sizeof(args), "--child-ctc2-proc %s %s", ev_r1, ev_g1);
+        CHECK(spawn_in_conpty(self, args, FALSE, &hpcon, &in_w, &out_r, &pi1), "R3a spawn child1 failed");
+        if (hpcon) {
+            CHECK(WaitForSingleObject(hr1, 3000) == WAIT_OBJECT_0, "R3a child1 ready");
+            char c3 = 0x03;
+            DWORD wr = 0;
+            CHECK(WriteFile(in_w, &c3, 1, &wr, NULL) && wr == 1, "R3a write 0x03 child1");
+            DWORD w1 = WaitForSingleObject(pi1.hProcess, 3000);
+            DWORD ec1 = 0;
+            if (w1 == WAIT_OBJECT_0) GetExitCodeProcess(pi1.hProcess, &ec1);
+            else TerminateProcess(pi1.hProcess, 99);
+            CHECK(w1 == WAIT_OBJECT_0 && ec1 == 42, "R3a child1 expected 42 got w=%lu ec=%lu", w1, ec1);
+            CloseHandle(pi1.hThread);
+            CloseHandle(pi1.hProcess);
+
+            /* Now spawn child 2 in RAW mode on the SAME HPCON after child 1 exited */
+            snprintf(args, sizeof(args), "--child-ctc2-raw %s", ev_r2);
+            CHECK(spawn_with_hpcon(self, args, FALSE, hpcon, &pi2), "R3a spawn child2 failed");
+            if (pi2.hProcess) {
+                CHECK(WaitForSingleObject(hr2, 3000) == WAIT_OBJECT_0, "R3a child2 ready");
+                CHECK(WriteFile(in_w, &c3, 1, &wr, NULL) && wr == 1, "R3a write 0x03 child2");
+                DWORD w2 = WaitForSingleObject(pi2.hProcess, 3000);
+                DWORD ec2 = 0;
+                if (w2 == WAIT_OBJECT_0) GetExitCodeProcess(pi2.hProcess, &ec2);
+                else TerminateProcess(pi2.hProcess, 99);
+                CHECK(w2 == WAIT_OBJECT_0 && ec2 == 43, "R3a child2 raw 0x03 on reused HPCON expected 43 got w=%lu ec=%lu", w2, ec2);
+                CloseHandle(pi2.hThread);
+                CloseHandle(pi2.hProcess);
+            }
+            pClosePseudoConsole(hpcon);
+            CloseHandle(in_w);
+            CloseHandle(out_r);
+        }
+        CloseHandle(hr1);
+        CloseHandle(hg1);
+        CloseHandle(hr2);
+    }
+
+    /* R3b: Grandchild attached to inherited ConPTY receives CTRL_CLOSE_EVENT on ClosePseudoConsole */
+    if (pCreatePseudoConsole && pClosePseudoConsole) {
+        char ev_gcr[64], ev_gcc[64], args[512];
+        snprintf(ev_gcr, sizeof(ev_gcr), "tt_r3b_r_%lu", (unsigned long)pid);
+        snprintf(ev_gcc, sizeof(ev_gcc), "tt_r3b_c_%lu", (unsigned long)pid);
+        HANDLE hgcr = CreateEventA(NULL, TRUE, FALSE, ev_gcr);
+        HANDLE hgcc = CreateEventA(NULL, TRUE, FALSE, ev_gcc);
+
+        HPCON_ hpcon = NULL;
+        HANDLE in_w = NULL, out_r = NULL;
+        PROCESS_INFORMATION pi;
+        snprintf(args, sizeof(args), "--child-scm11-parent %s %s", ev_gcr, ev_gcc);
+        CHECK(spawn_in_conpty(self, args, FALSE, &hpcon, &in_w, &out_r, &pi), "R3b spawn failed");
+        if (hpcon) {
+            pipe_reader_ctx rc;
+            memset(&rc, 0, sizeof(rc));
+            rc.pipe = out_r;
+            HANDLE rt = CreateThread(NULL, 0, pipe_reader_proc, &rc, 0, NULL);
+
+            CHECK(WaitForSingleObject(hgcr, 3000) == WAIT_OBJECT_0, "R3b grandchild not ready");
+            pClosePseudoConsole(hpcon);
+
+            CHECK(WaitForSingleObject(hgcc, 3000) == WAIT_OBJECT_0, "R3b grandchild CTRL_CLOSE_EVENT not delivered");
+            DWORD pw = WaitForSingleObject(pi.hProcess, 3000);
+            if (pw != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 99);
+            CHECK(pw == WAIT_OBJECT_0, "R3b parent did not exit after ClosePseudoConsole");
+            DWORD rtw = WaitForSingleObject(rt, 3000);
+            CHECK(rtw == WAIT_OBJECT_0 && rc.eof_seen, "R3b output pipe did not hit EOF");
+
+            CloseHandle(rt);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            CloseHandle(in_w);
+            CloseHandle(out_r);
+        }
+        CloseHandle(hgcr);
+        CloseHandle(hgcc);
+    }
+
+    /* R5: Cross-process DuplicateHandle access narrowing on mailslot client */
+    {
+        char slot[128], map_name[64], ev_go_name[64], cmd[512];
+        snprintf(slot, sizeof(slot), "\\\\.\\mailslot\\pcn2_dupro_%lu", (unsigned long)pid);
+        snprintf(map_name, sizeof(map_name), "tt_dupro_m_%lu", (unsigned long)pid);
+        snprintf(ev_go_name, sizeof(ev_go_name), "tt_dupro_e_%lu", (unsigned long)pid);
+
+        HANDLE srv = CreateMailslotA(slot, 4096, 1000, NULL);
+        HANDLE cli = CreateFileA(slot, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        HANDLE fm = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, map_name);
+        HANDLE ev = CreateEventA(NULL, TRUE, FALSE, ev_go_name);
+        CHECK(srv != INVALID_HANDLE_VALUE && cli != INVALID_HANDLE_VALUE && fm && ev, "R5 setup failed");
+        if (srv != INVALID_HANDLE_VALUE && cli != INVALID_HANDLE_VALUE && fm && ev) {
+            STARTUPINFOA si;
+            PROCESS_INFORMATION pi;
+            memset(&si, 0, sizeof(si));
+            memset(&pi, 0, sizeof(pi));
+            si.cb = sizeof(si);
+            snprintf(cmd, sizeof(cmd), "\"%s\" --child-pcn2-dup-ro %s %s", self, map_name, ev_go_name);
+            CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "R5 spawn failed");
+            if (pi.hProcess) {
+                HANDLE dup_ro = NULL;
+                CHECK(DuplicateHandle(GetCurrentProcess(), cli, pi.hProcess, &dup_ro,
+                                      FILE_READ_DATA | FILE_READ_ATTRIBUTES, FALSE, 0),
+                      "R5 DuplicateHandle(FILE_READ_DATA) failed err=%lu", GetLastError());
+                ULONGLONG *p = (ULONGLONG *)MapViewOfFile(fm, FILE_MAP_WRITE, 0, 0, sizeof(ULONGLONG));
+                if (p) { *p = (ULONGLONG)(ULONG_PTR)dup_ro; UnmapViewOfFile(p); }
+                SetEvent(ev);
+                DWORD w = WaitForSingleObject(pi.hProcess, 3000);
+                DWORD ec = 99;
+                if (w == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &ec);
+                else TerminateProcess(pi.hProcess, 98);
+                CHECK(w == WAIT_OBJECT_0 && ec == 0, "R5 narrowed client write expected ERROR_ACCESS_DENIED (w=%lu ec=%lu)", w, ec);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+        if (ev) CloseHandle(ev);
+        if (fm) CloseHandle(fm);
+        if (cli != INVALID_HANDLE_VALUE) CloseHandle(cli);
+        if (srv != INVALID_HANDLE_VALUE) CloseHandle(srv);
+    }
+
+    /* R1 & R2: Cross-process async NtReadFile + CancelIoEx/CloseHandle + concurrent export/close */
+    {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        fn_NtCreateMailslotFile pNtCreateMS = (fn_NtCreateMailslotFile)(void *)GetProcAddress(nt, "NtCreateMailslotFile");
+        fn_NtReadFile pNtRead = (fn_NtReadFile)(void *)GetProcAddress(nt, "NtReadFile");
+        if (pNtCreateMS && pNtRead) {
+            WCHAR wslot[128];
+            char aslot[128], cmd[512];
+            swprintf(wslot, 128, L"\\??\\mailslot\\pcn2_async_%lu", (unsigned long)pid);
+            snprintf(aslot, sizeof(aslot), "\\\\.\\mailslot\\pcn2_async_%lu", (unsigned long)pid);
+            UNICODE_STRING_ us = { (USHORT)(wcslen(wslot) * 2), (USHORT)((wcslen(wslot) + 1) * 2), wslot };
+            OBJECT_ATTRIBUTES_ oa = { sizeof(oa), NULL, &us, 0x40 /* OBJ_CASE_INSENSITIVE */, NULL, NULL };
+            IO_STATUS_BLOCK_ iosb = { { 0 }, 0 };
+            LARGE_INTEGER to; to.QuadPart = -1;
+            HANDLE ms = NULL;
+            NTSTATUS_ st = pNtCreateMS(&ms, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, 0 /* async */, 0, 4096, &to);
+            CHECK(st == 0 && ms != NULL, "R1 NtCreateMailslotFile st=0x%lx", (unsigned long)st);
+            if (st == 0 && ms) {
+                HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+                char rbuf[64] = { 0 };
+                IO_STATUS_BLOCK_ rio = { { 0 }, 0 };
+                st = pNtRead(ms, ev, NULL, NULL, &rio, rbuf, sizeof(rbuf), NULL, NULL);
+                CHECK(st == 0x103 /* STATUS_PENDING */, "R1 NtReadFile expected PENDING got 0x%lx", (unsigned long)st);
+
+                STARTUPINFOA si;
+                PROCESS_INFORMATION pi;
+                memset(&si, 0, sizeof(si));
+                memset(&pi, 0, sizeof(pi));
+                si.cb = sizeof(si);
+                snprintf(cmd, sizeof(cmd), "\"%s\" --child-pcn2-async-writer %s", self, aslot);
+                CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "R1 spawn writer failed");
+                CHECK(WaitForSingleObject(ev, 3000) == WAIT_OBJECT_0, "R1 cross-process async read not signaled");
+                CHECK(rio.Status == 0 && rio.Information == 11 && memcmp(rbuf, "async_xproc", 11) == 0,
+                      "R1 async payload st=0x%lx info=%lu [%s]", (unsigned long)rio.Status, (unsigned long)rio.Information, rbuf);
+                if (pi.hProcess) { WaitForSingleObject(pi.hProcess, 3000); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+
+                /* Second pending read cancelled + CloseHandle must not deadlock */
+                ResetEvent(ev);
+                IO_STATUS_BLOCK_ rio2 = { { 0 }, 0 };
+                st = pNtRead(ms, ev, NULL, NULL, &rio2, rbuf, sizeof(rbuf), NULL, NULL);
+                CHECK(st == 0x103, "R1 second NtReadFile expected PENDING");
+                CHECK(CancelIoEx(ms, NULL), "R1 CancelIoEx failed err=%lu", GetLastError());
+                CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0 && rio2.Status == (NTSTATUS_)0xC0000120,
+                      "R1 cancelled read st=0x%lx", (unsigned long)rio2.Status);
+                CloseHandle(ms);
+                CloseHandle(ev);
+            }
+        }
+        /* R2: concurrent DuplicateHandle/CloseHandle on mailslot server handle */
+        export_race_ctx erc = { NULL, 0 };
+        HANDLE th = CreateThread(NULL, 0, export_race_closer, &erc, 0, NULL);
+        for (int i = 0; i < 40; i++) {
+            char rslot[128];
+            snprintf(rslot, sizeof(rslot), "\\\\.\\mailslot\\pcn2_race_%lu_%d", (unsigned long)pid, i);
+            HANDLE ms = CreateMailslotA(rslot, 256, 0, NULL);
+            if (ms == INVALID_HANDLE_VALUE) continue;
+            InterlockedExchangePointer((PVOID *)&erc.h, ms);
+            HANDLE dup = NULL;
+            if (DuplicateHandle(GetCurrentProcess(), ms, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS))
+                CloseHandle(dup);
+            HANDLE rem = (HANDLE)InterlockedExchangePointer((PVOID *)&erc.h, NULL);
+            if (rem) CloseHandle(rem);
+        }
+        InterlockedExchange(&erc.stop, 1);
+        WaitForSingleObject(th, 3000);
+        CloseHandle(th);
+    }
+
+    /* R6: Steady-queue mailslot compaction (msg_count stays >= 1 across 2+ MiB of traffic) */
+    {
+        char key[64], slot[128];
+        snprintf(key, sizeof(key), "pcn2_compact_%lu", (unsigned long)pid);
+        snprintf(slot, sizeof(slot), "\\\\.\\mailslot\\%s", key);
+        HANDLE srv = CreateMailslotA(slot, 0, 1000, NULL);
+        HANDLE cli = CreateFileA(slot, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(srv != INVALID_HANDLE_VALUE && cli != INVALID_HANDLE_VALUE, "R6 open failed");
+        if (srv != INVALID_HANDLE_VALUE && cli != INVALID_HANDLE_VALUE) {
+            unsigned char wbuf[4096], rbuf[4096];
+            DWORD n = 0;
+            memset(wbuf, 0xA5, sizeof(wbuf));
+            wbuf[0] = 0; wbuf[1] = 0;
+            CHECK(WriteFile(cli, wbuf, sizeof(wbuf), &n, NULL) && n == sizeof(wbuf), "R6 seed write failed");
+            for (int i = 1; i <= 520; i++) {
+                wbuf[0] = (unsigned char)(i & 0xFF);
+                wbuf[1] = (unsigned char)((i >> 8) & 0xFF);
+                CHECK(WriteFile(cli, wbuf, sizeof(wbuf), &n, NULL) && n == sizeof(wbuf), "R6 write %d failed", i);
+                CHECK(ReadFile(srv, rbuf, sizeof(rbuf), &n, NULL) && n == sizeof(rbuf) &&
+                      rbuf[0] == (unsigned char)((i - 1) & 0xFF) && rbuf[1] == (unsigned char)(((i - 1) >> 8) & 0xFF),
+                      "R6 read %d failed", i - 1);
+            }
+            /* Compute the FNV-1a state file path in XDG_RUNTIME_DIR or /tmp and verify compaction bounded its size (< 1.6 MiB) */
+            ULONGLONG h = 14695981039346656037ULL;
+            for (const char *p = key; *p; p++) {
+                unsigned char c = (unsigned char)*p;
+                if (c >= 'A' && c <= 'Z') c += 32;
+                h ^= c;
+                h *= 1099511628211ULL;
+            }
+            char fpath[512] = { 0 };
+            HANDLE fh = INVALID_HANDLE_VALUE;
+            if (rundir && rundir[0]) {
+                snprintf(fpath, sizeof(fpath), "%s\\titania-mailslots\\%016llx", rundir, (unsigned long long)h);
+                fh = CreateFileA(fpath, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            }
+            if (fh == INVALID_HANDLE_VALUE) {
+                WIN32_FIND_DATAA fd;
+                HANDLE ff = FindFirstFileA("Z:\\run\\user\\*", &fd);
+                if (ff != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (fd.cFileName[0] == '.') continue;
+                        snprintf(fpath, sizeof(fpath), "Z:\\run\\user\\%s\\titania-mailslots\\%016llx", fd.cFileName, (unsigned long long)h);
+                        fh = CreateFileA(fpath, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                        if (fh != INVALID_HANDLE_VALUE) break;
+                    } while (FindNextFileA(ff, &fd));
+                    FindClose(ff);
+                }
+            }
+            if (fh == INVALID_HANDLE_VALUE) {
+                WIN32_FIND_DATAA fd;
+                HANDLE ff = FindFirstFileA("Z:\\tmp\\titania-mailslots-*", &fd);
+                if (ff != INVALID_HANDLE_VALUE) {
+                    do {
+                        snprintf(fpath, sizeof(fpath), "Z:\\tmp\\%s\\%016llx", fd.cFileName, (unsigned long long)h);
+                        fh = CreateFileA(fpath, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                        if (fh != INVALID_HANDLE_VALUE) break;
+                    } while (FindNextFileA(ff, &fd));
+                    FindClose(ff);
+                }
+            }
+            CHECK(fh != INVALID_HANDLE_VALUE, "R6 could not stat mailslot state file [%s]", fpath);
+            if (fh != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER sz = { { 0 } };
+                CHECK(GetFileSizeEx(fh, &sz) && sz.QuadPart < (1600LL * 1024LL),
+                      "R6 steady-queue state file grew unboundedly: %lld bytes", (long long)sz.QuadPart);
+                CloseHandle(fh);
+            }
+            /* Drain final message */
+            CHECK(ReadFile(srv, rbuf, sizeof(rbuf), &n, NULL) && n == sizeof(rbuf) &&
+                  rbuf[0] == (unsigned char)(520 & 0xFF) && rbuf[1] == (unsigned char)((520 >> 8) & 0xFF),
+                  "R6 final read failed");
+            CloseHandle(cli);
+            CloseHandle(srv);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--child-scm10") == 0)
@@ -751,6 +1116,15 @@ int main(int argc, char **argv)
         return child_ctc2_raw(argv[2]);
     if (argc >= 3 && strcmp(argv[1], "--child-scm11") == 0)
         return child_scm11(argv[2], argc >= 4 ? argv[3] : NULL);
+    if (argc >= 4 && strcmp(argv[1], "--child-scm11-parent") == 0) {
+        char self_p[MAX_PATH];
+        GetModuleFileNameA(NULL, self_p, sizeof(self_p));
+        return child_scm11_parent(self_p, argv[2], argv[3]);
+    }
+    if (argc >= 4 && strcmp(argv[1], "--child-pcn2-dup-ro") == 0)
+        return child_pcn2_dup_ro(argv[2], argv[3]);
+    if (argc >= 3 && strcmp(argv[1], "--child-pcn2-async-writer") == 0)
+        return child_pcn2_async_writer(argv[2]);
     if (argc >= 5 && strcmp(argv[1], "--child-pcn2") == 0) {
         HANDLE h = NULL;
         sscanf(argv[4], "%p", &h);
@@ -777,7 +1151,9 @@ int main(int argc, char **argv)
         test_ctc2(self);
         test_scm11(self);
     }
+    const char *rundir = (argc >= 3 && strcmp(argv[1], "--rundir") == 0) ? argv[2] : NULL;
     test_pcn2(self);
+    test_review_followups(self, rundir);
 
     if (g_fails) {
         fprintf(stderr, "TEST_CMD_CONPTY_MAILSLOT_1440 FAILED (%d failures)\n", g_fails);

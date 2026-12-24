@@ -593,6 +593,7 @@ static bool object_export_obj(HANDLE h, DWORD rights, tt_object *o, tt_inherit_e
             if (!tt_mailslot_export(o, &src, path, &mflags)) return false;
             e->flags |= 32u | mflags;
             *fd_out = export_dup(src);
+            close(src);
             if (*fd_out < 0) { *fd_out = -2; return false; }
             return true;
         }
