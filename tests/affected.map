@@ -10405,5 +10405,7 @@ src/msvcrt_printf.cpp          ^test_crt_answers_1440\b
 src/msvcrt_scanf.cpp           ^test_crt_answers_1440\b
 src/crt_locale.cpp             ^test_crt_answers_1440\b
 src/crt_x87.h                  ^test_crt_answers_1440\b
+src/crt_c99.cpp                ^test_crt_answers_1440\b
+src/msvcrt_str.cpp             ^test_crt_answers_1440\b
 src/util/decimal_digits.h      ^test_crt_answers_1440\b
 tests/test_crt_answers_1440.c  ^test_crt_answers_1440\b

@@ -6,24 +6,31 @@
  *   collate  narrow text is compared in the code page of the locale
  *   numbers  _fcvt, _gcvt, _gcvt_s, printf with fesetround, _atodbl and its kin, how many digits are read
  *   scan     sscanf %ls of bytes beyond ASCII and swscanf %hs of characters without bytes, with errno
+ *   modes    the readers and printf with every pair of x87 word and MXCSR (run 20, sweep315)
+ *   errors   ferror and fclose after an earlier error, strcoll and strxfrm of bytes that are no text (sweep315)
+ *   checks   what the documentation says of forbidden arguments: strtok_s, _aligned_malloc, _cputs, _wcserror_s, _findfirst;
+ *            ucrtbase.dll ends a program without a handler (C0000409: run 18, sweep241 errno.*, gcvt.*)
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <errno.h>
 #include <float.h>
+#include <io.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int fails;
-#define CHECK(c, ...) do { if (!(c) && ++fails <= 400) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+#define CHECK(c, ...) do { if (!(c) && ++fails <= 4000) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 static HMODULE dll[2];
 static const char *const dll_name[2] = { "ucrtbase", "msvcrt" };
 #define SYM(d, n) ((void *)GetProcAddress(dll[d], n))
 static uint64_t bits(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
 static uint32_t bitsf(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
-static void __cdecl on_invalid(const WCHAR *e, const WCHAR *f, const WCHAR *file, unsigned line, uintptr_t r) { (void)e; (void)f; (void)file; (void)line; (void)r; }
+static int invalid_calls;
+static void __cdecl on_invalid(const WCHAR *e, const WCHAR *f, const WCHAR *file, unsigned line, uintptr_t r) { (void)e; (void)f; (void)file; (void)line; (void)r; invalid_calls++; }
 
 /* ================================================================== a full disk: /dev/full */
 static void test_disk(void)
@@ -338,10 +345,197 @@ static void test_scan(void)
     }
 }
 
-int main(void)
+/* ================================================================== every pair of x87 word and MXCSR (sweep315 read.*, print.*) */
+static int mode_of(int d, int x87, int sse) { return d ? 0 : sizeof(void *) == 8 || x87 == sse ? sse : 3; }      /* msvcrt.dll: nearest; two words that differ in a 32-bit program: cut */
+static void test_read_pairs(void)
+{
+#define ALL(v) { v, v, v, v }
+    static const struct { const char *text; uint64_t v[4]; uint32_t f[4]; int over, tiny; uint64_t ld; WORD exp; } num[] = {
+        { "0.1", { 0x3FB999999999999Aull, 0x3FB9999999999999ull, 0x3FB999999999999Aull, 0x3FB9999999999999ull }, { 0x3DCCCCCD, 0x3DCCCCCC, 0x3DCCCCCD, 0x3DCCCCCC }, 0, 0, 0xCCCCCCCCCCCCCCCDull, 0x3FFB },
+        { "-0.1", { 0xBFB999999999999Aull, 0xBFB999999999999Aull, 0xBFB9999999999999ull, 0xBFB9999999999999ull }, { 0xBDCCCCCD, 0xBDCCCCCD, 0xBDCCCCCC, 0xBDCCCCCC }, 0, 0, 0xCCCCCCCCCCCCCCCDull, 0xBFFB },
+        { "1e999", ALL(0x7FF0000000000000ull), ALL(0x7F800000), 1, 0, 0xC2D7C194B0FE2338ull, 0x4CF5 }, { "-1e999", ALL(0xFFF0000000000000ull), ALL(0xFF800000), 1, 0, 0xC2D7C194B0FE2338ull, 0xCCF5 },
+        { "3.5e38", { 0x47F074F8C4D3CD7Bull, 0x47F074F8C4D3CD7Aull, 0x47F074F8C4D3CD7Bull, 0x47F074F8C4D3CD7Aull }, ALL(0x7F800000), 0, 0, 0x83A7C6269E6BD7D6ull, 0x407F },
+        { "1e-330", ALL(0), ALL(0), 0, 1, 0xD953E8624B85DD79ull, 0x3BB6 }, { "4.9406564584124654e-324", { 1, 0, 1, 0 }, ALL(0), 0, 1, 0xFFFFFFFFFFFFFF64ull, 0x3BCC } };
+    for (int d = 0; d < 2; d++) for (int x87 = 0; x87 < 4; x87++) for (int sse = 0; sse < 4; sse++) for (int i = 0; i < 7; i++) {
+        double (__cdecl *to)(const char *, char **) = SYM(d, "strtod"), (__cdecl *wto)(const WCHAR *, WCHAR **) = SYM(d, "wcstod"), (__cdecl *ato)(const char *) = SYM(d, "atof"), (__cdecl *wato)(const WCHAR *) = SYM(d, "_wtof"), (__cdecl *tol)(const char *, char **, void *) = SYM(d, "_strtod_l");
+        int (__cdecl *todbl)(double *, const char *) = SYM(d, "_atodbl"), (__cdecl *toflt)(float *, const char *) = SYM(0, "_atoflt"), (__cdecl *told)(void *, const char *) = SYM(d, "_atoldbl"), (__cdecl *str)(void *, const char **, const char *, int) = SYM(1, "__STRINGTOLD");
+        float (__cdecl *tof)(const char *, char **) = SYM(0, "strtof");
+        const char *t = num[i].text, *end; WCHAR w[40]; int m = mode_of(d, x87, sse), r, rf = 0;
+        volatile double v[7]; volatile float f[3] = { 0 }; struct { uint64_t m; WORD e; } ld = { 0, 0 }, ls = { 0, 0 };
+        for (int k = 0; !k || t[k - 1]; k++) w[k] = (BYTE)t[k];
+        set_words(x87, sse);
+        v[0] = to(t, NULL); v[1] = wto(w, NULL); v[2] = ato(t); v[3] = wato(w); v[4] = tol(t, NULL, NULL); r = todbl((double *)&v[5], t); scan_a(d, t, "%lf", (void *)&v[6], NULL);
+        scan_a(d, t, "%f", (void *)&f[0], NULL); told(&ld, t);
+        if (!d) { f[1] = tof(t, NULL); rf = toflt((float *)&f[2], t); } else str(&ls, &end, t, 0);
+        set_words(0, 0);
+        for (int k = 0; k < 7; k++) CHECK(bits(v[k]) == num[i].v[m], "%s, x87 %d, MXCSR %d: reader %d of %s: %016llx, on Windows %016llx", dll_name[d], x87, sse, k, t, (unsigned long long)bits(v[k]), (unsigned long long)num[i].v[m]);
+        for (int k = 0; k < (d ? 1 : 3); k++) CHECK(bitsf(f[k]) == num[i].f[m], "%s, x87 %d, MXCSR %d: float reader %d of %s: %08x, on Windows %08x", dll_name[d], x87, sse, k, t, bitsf(f[k]), num[i].f[m]);
+        /* a denormal is _UNDERFLOW for msvcrt.dll, for ucrtbase.dll only what is lost */
+        int want = num[i].over ? 3 : num[i].tiny && (d || !num[i].v[m]) ? 4 : 0;
+        CHECK(r == want, "%s, x87 %d, MXCSR %d: _atodbl(%s) returns %d, on Windows %d", dll_name[d], x87, sse, t, r, want);
+        CHECK(d || rf == (bitsf(f[2]) << 1 == 0xFF000000 ? 3 : num[i].tiny ? 4 : 0), "x87 %d, MXCSR %d: _atoflt(%s) returns %d", x87, sse, t, rf);
+        CHECK(ld.m == num[i].ld && ld.e == num[i].exp && (!d || (ls.m == ld.m && ls.e == ld.e)), "%s, x87 %d, MXCSR %d: _atoldbl(%s) is %04x%016llx, __STRINGTOLD %04x%016llx", dll_name[d], x87, sse, t, ld.e, (unsigned long long)ld.m, ls.e, (unsigned long long)ls.m);
+    }
+}
+static void test_print_pairs(void)
+{
+    static const struct { const char *format; double v; const char *std[4], *old, *msvcrt; } row[] = {      /* std: _CRT_INTERNAL_PRINTF_STANDARD_ROUNDING */
+        { "%.0a", 1.5, { "0x2p+0", "0x1p+0", "0x2p+0", "0x1p+0" }, "0x2p+0", "0x1p+0" }, { "%.1a", 1.03125, { "0x1.0p+0", "0x1.0p+0", "0x1.1p+0", "0x1.0p+0" }, "0x1.1p+0", "0x1.0p+0" },
+        { "%.0f", 1.5, { "2", "1", "2", "1" }, "2", "2" }, { "%.0f", 0.99, { "1", "0", "1", "0" }, "1", "1" }, { "%.0f", 0.01, { "0", "0", "0", "0" }, "0", "0" }, { "%.1f", 0.05, { "0.1", "0.0", "0.1", "0.0" }, "0.1", "0.1" },
+        { "%.17g", 0.1, { "0.10000000000000001", "0.1", "0.10000000000000001", "0.1" }, "0.10000000000000001", "0.10000000000000001" } };
+    int (__cdecl *sprintf_m)(char *, const char *, ...) = SYM(1, "sprintf");
+    for (int x87 = 0; x87 < 4; x87++) for (int sse = 0; sse < 4; sse++) for (int i = 0; i < 7; i++) {
+        char b[3][64]; const char *want = row[i].std[mode_of(0, x87, sse)];
+        set_words(x87, sse); print_u(0x20, b[0], row[i].format, row[i].v); print_u(0, b[1], row[i].format, row[i].v); sprintf_m(b[2], row[i].format, row[i].v); set_words(0, 0);
+        CHECK(!strcmp(b[0], want) && !strcmp(b[1], row[i].old) && !strcmp(b[2], row[i].msvcrt), "x87 %d, MXCSR %d: %s of %g is %s with standard rounding, %s, msvcrt.dll's %s, on Windows %s, %s, %s",
+              x87, sse, row[i].format, row[i].v, b[0], b[1], b[2], want, row[i].old, row[i].msvcrt);
+    }
+}
+
+/* ================================================================== sweep315 close.*, coll.* */
+static void test_close(void)
+{
+    char path[MAX_PATH]; GetTempPathA(MAX_PATH - 20, path); strcat(path, "crt_close.txt");
+    enum { FLUSH_THEN_FREE, FLUSH_LOCKED, LOCKED, UNBUFFERED, READ_ERROR, NO_WRITE_ACCESS, READ_ONLY, KINDS };
+    static const struct { const char *name; int first, error, flush, flush_error, set, close, close_error; } row[KINDS] = {
+        { "fflush failed", 0, 0, -1, 13, 1, 0, 0 }, { "fflush failed, still locked", 0, 0, -1, 13, 1, 0, 0 }, { "nothing flushed, still locked", 0, 0, 9, 0, 0, -1, 13 }, { "unbuffered fputs failed", -1, 13, 9, 0, 1, 0, 0 },
+        { "fgetc of a stream for writing", -1, 0, 9, 0, 1, 0, 0 }, { "a handle without write access", 0, 0, -1, 9, 1, 0, 0 }, { "fputs to a stream for reading", -1, 9, 9, 0, 1, 0, 0 } };
+    for (int d = 0; d < 2; d++) for (int i = 0; i < KINDS; i++) {
+        FILE *(__cdecl *open_)(const char *, const char *) = SYM(d, "fopen"), *(__cdecl *fdopen_)(int, const char *) = SYM(d, "_fdopen"), *f; int *e = ((int *(__cdecl *)(void))SYM(d, "_errno"))();
+        int (__cdecl *puts_)(const char *, FILE *) = SYM(d, "fputs"), (__cdecl *flush)(FILE *) = SYM(d, "fflush"), (__cdecl *close_)(FILE *) = SYM(d, "fclose"), (__cdecl *error)(FILE *) = SYM(d, "ferror"), (__cdecl *get)(FILE *) = SYM(d, "fgetc"),
+            (__cdecl *buf)(FILE *, char *, int, size_t) = SYM(d, "setvbuf"), (__cdecl *fd_of)(intptr_t, int) = SYM(d, "_open_osfhandle");
+        OVERLAPPED o = { 0 }; int got[7] = { 0, 0, 9, 0, 0, 0, 0 }, locks = i <= UNBUFFERED;
+        HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+        if (i == NO_WRITE_ACCESS) f = fdopen_(fd_of((intptr_t)CreateFileA(path, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL), 1), "w"); else f = open_(path, i == READ_ONLY ? "r" : "w");
+        CHECK(h != INVALID_HANDLE_VALUE && f, "%s", path);
+        if (!f) return;
+        if (i == UNBUFFERED) buf(f, NULL, 4 /* _IONBF */, 0);
+        if (locks) CHECK(LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1000, 0, &o), "LockFileEx");
+        *e = 0; got[0] = i == READ_ERROR ? get(f) : puts_("hello", f) < 0 ? -1 : 0; got[1] = *e;
+        *e = 0; if (row[i].flush != 9) { got[2] = flush(f); got[3] = *e; }
+        got[4] = error(f);
+        if (locks && i != FLUSH_LOCKED && i != LOCKED) UnlockFileEx(h, 0, 1000, 0, &o);
+        *e = 0; got[5] = close_(f); got[6] = *e;
+        CloseHandle(h);
+        CHECK(got[0] == row[i].first && got[1] == row[i].error && got[2] == row[i].flush && got[3] == row[i].flush_error && got[4] == (row[i].set ? d ? 32 : 1 : 0) && got[5] == row[i].close && got[6] == row[i].close_error,
+              "%s, %s: %d errno %d, fflush %d errno %d, ferror %d, fclose %d errno %d", dll_name[d], row[i].name, got[0], got[1], got[2], got[3], got[4], got[5], got[6]);
+    }
+    DeleteFileA(path);
+}
+static void test_no_text(void)
+{
+    enum { JA, UTF8, WEST };
+    static const struct { const char *name; int cp; } loc[] = { { ".932", JA }, { "Japanese_Japan.932", JA }, { ".1252", WEST }, { "C", WEST }, { ".UTF-8", UTF8 } };
+    static const struct { const char *a, *b; int bad[2]; } pair[] = { { "\x81 ", "a", { 1, 1 } }, { "a", "\x81 ", { 2, 2 } }, { "\x81 ", "\x81 ", { 1, 1 } }, { "\xff", "a", { 1, 1 } }, { "a", "\xff", { 2, 2 } }, { "\x81", "a", { 1, 1 } }, { "ab\xff", "ab", { 1, 1 } },
+        { "\xc3", "a", { 0, 1 } }, { "\x82\xa0", "a", { 0, 1 } }, { "\xc3\xa9", "e", { 0, 0 } }, { "\xed\xa0\x80", "a", { 0, 1 } }, { "a", "b", { 0, 0 } } };       /* 1: a is no text there, 2: b */
+    for (int d = 0; d < 2; d++) for (int l = 0; l < (d ? 4 : 5); l++) for (int i = 0; i < 12; i++) {
+        char *(__cdecl *set)(int, const char *) = SYM(d, "setlocale"); int *e = ((int *(__cdecl *)(void))SYM(d, "_errno"))();
+        int (__cdecl *coll[2])(const char *, const char *) = { SYM(d, "strcoll"), SYM(d, "_stricoll") }, (__cdecl *ncoll[2])(const char *, const char *, size_t) = { SYM(d, "_strncoll"), SYM(d, "_strnicoll") };
+        size_t (__cdecl *xfrm)(char *, const char *, size_t) = SYM(d, "strxfrm"), len;
+        const char *a = pair[i].a, *b = pair[i].b; int bad = loc[l].cp == WEST ? 0 : pair[i].bad[loc[l].cp], error; char o[100] = "U";
+        CHECK(set(0, loc[l].name), "%s!setlocale(%s)", dll_name[d], loc[l].name);
+        if (loc[l].name[0] == 'C') {                         /* bytes */
+            int r = coll[0](a, b), n = ncoll[0](a, b, 10), want = strcmp(a, b); want = (want > 0) - (want < 0);
+            CHECK(r == want, "%s, C: strcoll of pair %d is %d, on Windows %d", dll_name[d], i, r, want);
+            /* 32-bit msvcrt.dll gives the difference of the bytes: bugs.tsv CRT2-1 */
+            if (sizeof(void *) == 8 || !d) CHECK(n == want, "%s, C: _strncoll of pair %d is %d", dll_name[d], i, n);
+            continue;
+        }
+        for (int k = 0; k < 4; k++) {
+            *e = 0; int r = k < 2 ? coll[k](a, b) : ncoll[k - 2](a, b, 10); error = *e;
+            CHECK(bad ? r == 0x7FFFFFFF && error == 22 : r != 0x7FFFFFFF && !r == (i == 2) && error == 0, "%s, %s: strcoll form %d of pair %d is %x, errno %d", dll_name[d], loc[l].name, k, i, r, error);
+        }
+        *e = 0; len = xfrm(NULL, a, 0); error = *e;
+        CHECK(bad == 1 ? len == 0x7FFFFFFF && error == 42 : len < 90 && !error, "%s, %s: the length of strxfrm of pair %d is %lx, errno %d", dll_name[d], loc[l].name, i, (unsigned long)len, error);
+        *e = 0; len = xfrm(o, a, 90); error = *e;
+        CHECK(bad == 1 ? len == 0x7FFFFFFF && error == 42 && !o[0] : len < 90 && !error && o[0] != 'U', "%s, %s: strxfrm of pair %d is %lx, errno %d, first byte %02x", dll_name[d], loc[l].name, i, (unsigned long)len, error, (BYTE)o[0]);
+        set(0, "C");
+    }
+}
+
+/* ================================================================== forbidden arguments, as documented */
+#define REFUSED(call, value, error, name) do { invalid_calls = 0; *e = 0; int same = (call) == (value); \
+    CHECK(same && *e == (error) && (d || invalid_calls == 1), "%s: " name ": %s, errno %d, the handler called %d times", dll_name[d], same ? "refused" : "another result", *e, invalid_calls); } while (0)
+static void test_checks(void)
+{
+    void *(__cdecl *set_invalid)(void *) = SYM(0, "_set_invalid_parameter_handler"), *was = set_invalid((void *)on_invalid);
+    for (int d = 0; d < 2; d++) {
+        int *e = ((int *(__cdecl *)(void))SYM(d, "_errno"))();
+        void *(__cdecl *al)(size_t, size_t) = SYM(d, "_aligned_malloc"), *(__cdecl *off)(size_t, size_t, size_t) = SYM(d, "_aligned_offset_malloc"), *(__cdecl *re)(void *, size_t, size_t) = SYM(d, "_aligned_realloc");
+        size_t (__cdecl *size)(void *, size_t, size_t) = SYM(d, "_aligned_msize");
+        REFUSED(al(16, 3), NULL, 22, "_aligned_malloc, alignment 3"); REFUSED(off(16, 16, 16), NULL, 22, "_aligned_offset_malloc, offset 16 of 16"); REFUSED(re(NULL, 16, 3), NULL, 22, "_aligned_realloc, alignment 3");
+        if (size && !d) REFUSED(size(NULL, 16, 0), (size_t)-1, 22, "_aligned_msize(NULL)");
+        invalid_calls = 0; *e = 0;
+        void *big = al((size_t)-8, 16);
+        CHECK(!big && *e == ENOMEM && !invalid_calls, "%s: _aligned_malloc of all memory: errno %d, the handler called %d times", dll_name[d], *e, invalid_calls);
+        int (__cdecl *put)(const char *) = SYM(d, "_cputs"), (__cdecl *wput)(const WCHAR *) = SYM(0, "_cputws"), (__cdecl *text_of)(WCHAR *, size_t, int) = SYM(d, "_wcserror_s"), (__cdecl *text_with)(WCHAR *, size_t, const WCHAR *) = SYM(d, "__wcserror_s");
+        char *(__cdecl *get)(char *) = SYM(d, "_cgets"); WCHAR room[8];
+        REFUSED(put(NULL), -1, 22, "_cputs(NULL)"); if (!d) REFUSED(wput(NULL), -1, 22, "_cputws(NULL)"); REFUSED(get(NULL), NULL, 22, "_cgets(NULL)");
+        REFUSED(text_of(NULL, 8, 2), 22, 22, "_wcserror_s(NULL)"); REFUSED(text_of(room, 0, 2), 22, 22, "_wcserror_s, size 0"); REFUSED(text_with(NULL, 8, L"x"), 22, 22, "__wcserror_s(NULL)"); REFUSED(text_with(room, 0, L"x"), 22, 22, "__wcserror_s, size 0");
+
+        intptr_t (__cdecl *first)(const char *, struct __finddata64_t *) = SYM(d, "_findfirst64"), (__cdecl *wfirst)(const WCHAR *, struct _wfinddata64_t *) = SYM(d, "_wfindfirst64");
+        int (__cdecl *next)(intptr_t, struct __finddata64_t *) = SYM(d, "_findnext64"), (__cdecl *end)(intptr_t) = SYM(d, "_findclose"); struct __finddata64_t found; struct _wfinddata64_t wfound;
+        REFUSED(first(NULL, &found), -1, 22, "_findfirst64(NULL)"); REFUSED(wfirst(NULL, &wfound), -1, 22, "_wfindfirst64(NULL)");
+        invalid_calls = 0; *e = 0;
+        int r[4]; intptr_t h;
+        h = first("C:\\no such file", &found); r[0] = *e; CHECK(h == -1 && r[0] == ENOENT, "%s: _findfirst64 of a missing file: errno %d", dll_name[d], r[0]);
+        *e = 0; h = first("C:\\no such\\file", &found); r[1] = *e; CHECK(h == -1 && r[1] == ENOENT, "%s: _findfirst64 in a missing directory: errno %d", dll_name[d], r[1]);
+        *e = 0; h = first("C:\\a|b", &found); r[2] = *e; CHECK(h == -1 && r[2] == EINVAL, "%s: _findfirst64 of a bad name: errno %d", dll_name[d], r[2]);
+        *e = 77; h = first("C:\\windows", &found); r[3] = *e; CHECK(h != -1 && r[3] == 77, "%s: _findfirst64 that finds: errno %d, was 77 (FDR-9)", dll_name[d], r[3]);
+        *e = 0; r[0] = next(h, &found); CHECK(r[0] == -1 && *e == ENOENT, "%s: _findnext64 at the end: %d, errno %d", dll_name[d], r[0], *e);
+        CHECK(end(h) == 0 && !invalid_calls, "%s: _findclose", dll_name[d]);
+    }
+    set_invalid(was);
+}
+static void test_crashes(void)                           /* what ended with C0000005 */
+{
+    void *(__cdecl *set_invalid)(void *) = SYM(0, "_set_invalid_parameter_handler"), *was = set_invalid((void *)on_invalid);
+    for (int d = 0; d < 2; d++) {
+        int *e = ((int *(__cdecl *)(void))SYM(d, "_errno"))();
+        intptr_t (__cdecl *first)(const char *, struct __finddata64_t *) = SYM(d, "_findfirst64");
+        char *(__cdecl *tok)(char *, const char *, char **) = SYM(d, "strtok_s"), text[] = " a b", *ctx = NULL; WCHAR *(__cdecl *wtok)(WCHAR *, const WCHAR *, WCHAR **) = SYM(d, "wcstok_s"), wide[] = L" a b", *wctx = NULL;
+        REFUSED(tok(text, " ", NULL), NULL, 22, "strtok_s without a context"); REFUSED(tok(text, NULL, &ctx), NULL, 22, "strtok_s without delimiters"); REFUSED(tok(NULL, " ", &ctx), NULL, 22, "strtok_s without a text");
+        REFUSED(wtok(wide, L" ", NULL), NULL, 22, "wcstok_s without a context"); REFUSED(wtok(wide, NULL, &wctx), NULL, 22, "wcstok_s without delimiters"); REFUSED(wtok(NULL, L" ", &wctx), NULL, 22, "wcstok_s without a text");
+        REFUSED(first("C:\\windows", NULL), -1, 22, "_findfirst64 without room");
+        invalid_calls = 0; *e = 0;
+        char *t[4] = { tok(text, " ", &ctx), tok(NULL, " ", &ctx), tok(NULL, " ", &ctx), tok(NULL, " ", &ctx) }; WCHAR *w[4] = { wtok(wide, L" ", &wctx), wtok(NULL, L" ", &wctx), wtok(NULL, L" ", &wctx), wtok(NULL, L" ", &wctx) };
+        CHECK(t[0] == text + 1 && !strcmp(t[0], "a") && t[1] == text + 3 && !t[2] && !t[3] && w[0] == wide + 1 && w[1] == wide + 3 && !w[2] && !w[3] && !invalid_calls && !*e, "%s: strtok_s and wcstok_s over a text, errno %d", dll_name[d], *e);
+    }
+    set_invalid(was);
+}
+/* a call ucrtbase.dll does not come back from without a handler; msvcrt.dll does */
+static int forbidden(int d, int n)
+{
+    char tight[8];
+    double (__cdecl *one)(const void *) = SYM(d, n == 1 || n == 3 ? "_wtof" : "atof"), (__cdecl *two)(const void *, void *) = SYM(d, n == 4 ? "strtod" : n == 5 ? "wcstod" : n == 2 ? "_atof_l" : "_wtof_l"); int (__cdecl *g)(char *, size_t, double, int) = SYM(d, "_gcvt_s");
+    switch (n) {
+    case 0: case 1: return one(NULL) == 0;
+    case 2: case 3: case 4: case 5: return two(NULL, NULL) == 0;
+    case 6: return g(tight, 7, 0.01, 5) == ERANGE;          /* the text has no room, */
+    default: return g(tight, 3, 1.5, 5) == ERANGE;          /* the digits have none */
+    }
+}
+static void test_end(const char *self)
+{
+    void *(__cdecl *set_invalid)(void *) = SYM(0, "_set_invalid_parameter_handler");
+    for (int n = 0; n < 8; n++) {
+        char line[MAX_PATH + 20]; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD code = 0;
+        CHECK(forbidden(1, n), "msvcrt: forbidden call %d", n);
+        void *was = set_invalid((void *)on_invalid); invalid_calls = 0;
+        CHECK(forbidden(0, n) && invalid_calls == 1, "ucrtbase: forbidden call %d with a handler: called %d times", n, invalid_calls);
+        set_invalid(was);
+        sprintf(line, "\"%s\" end %d", self, n);
+        CHECK(CreateProcessA(NULL, line, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi) && WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code), "the child for call %d", n);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        CHECK(code == 0xC0000409, "ucrtbase: forbidden call %d without a handler: the program ends with %08lx, on Windows C0000409", n, code);
+    }
+}
+
+int main(int argc, char **argv)
 {
     dll[0] = LoadLibraryA("ucrtbase.dll"); dll[1] = LoadLibraryA("msvcrt.dll");
     if (!dll[0] || !dll[1]) { printf("FAIL: no C runtime\n"); return 1; }
+    if (argc == 3) { ((void *(__cdecl *)(void *))SYM(0, "_set_invalid_parameter_handler"))(NULL); return forbidden(0, atoi(argv[2])); }     /* mingw's start code has set one */
     setvbuf(stdout, NULL, _IONBF, 0);
     test_disk();
     test_commit();
@@ -351,6 +545,13 @@ int main(void)
     test_digits();
     test_scan();
     test_text_of_numbers();
+    test_read_pairs();
+    test_print_pairs();
+    test_close();
+    test_no_text();
+    test_end(argv[0]);
+    test_checks();
+    test_crashes();
     if (fails) printf("%d checks failed\n", fails); else printf("TEST_CRT_ANSWERS_1440 OK\n");
     fflush(stdout);
     return fails != 0;
