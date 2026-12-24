@@ -568,6 +568,12 @@ int main(int argc, char **argv)
         HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, strtoul(argv[2], NULL, 10));
         return p && GetProcessId(p) == strtoul(argv[2], NULL, 10) ? 0 : 1;
     }
+    if (argc > 2 && !strcmp(argv[1], "end")) {   /* tests/proc_identity_1440.sh: opens and ends the process with this Linux id */
+        HANDLE p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, windows_id(strtoul(argv[2], NULL, 10)));
+        if (!p) printf("REFUSED %u\n", (unsigned)GetLastError());
+        else puts(TerminateProcess(p, 7) && !WaitForSingleObject(p, 5000) ? "ENDED" : "STILL THERE");
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "parent")) {   /* tests/procscope_prefix.sh: without a runtime directory */
         char e[MAX_PATH];
         GetModuleFileNameA(NULL, e, sizeof e);

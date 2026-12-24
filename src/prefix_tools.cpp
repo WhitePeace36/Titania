@@ -9,6 +9,7 @@
 #include "titania.h"
 #include "prefix_tools.h"
 #include "util/ascii.h"
+#include "util/proc_id.h"
 #include "util/runtime_exe.h"
 #include "util/home_dir.h"
 #include <dirent.h>
@@ -17,6 +18,7 @@
 #include <limits.h>
 #include <linux/fs.h>
 #include <linux/landlock.h>
+#include <linux/openat2.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -42,6 +44,7 @@ extern const char *tt_rt_dir(void);                                       /* src
 extern uint64_t tt_proc_start(pid_t pid);                                 /* src/hbroker.cpp */
 extern bool tt_proc_alive(pid_t pid, uint64_t start);                     /* src/hbroker.cpp */
 extern uint64_t tt_pidns_id(void);                                        /* src/hbroker.cpp */
+extern bool tt_proc_ours(void);                                           /* src/hbroker.cpp */
 extern bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);          /* src/process.cpp */
 
 #ifndef SYS_landlock_create_ruleset
@@ -52,9 +55,6 @@ extern bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);          /* src
 #endif
 #ifndef SYS_landlock_restrict_self
 #define SYS_landlock_restrict_self 446
-#endif
-#ifndef SYS_pidfd_open
-#define SYS_pidfd_open 434
 #endif
 #ifndef SYS_pidfd_send_signal
 #define SYS_pidfd_send_signal 424
@@ -439,7 +439,7 @@ bool proc_is_titania_runtime(pid_t pid, const std::vector<RtIdentity> &rts)
     return false;
 }
 
-/* Extract the canonical TITANIA_PREFIX of a running Titania process from /proc/<pid>/environ. */
+/* The TITANIA_PREFIX of a running Titania process from /proc/<pid>/environ, as a path in that process's own mount namespace. */
 std::string proc_prefix_of(pid_t pid)
 {
     char ep[64];
@@ -477,7 +477,36 @@ std::string proc_prefix_of(pid_t pid)
             pfx = std::string(cwd) + "/" + pfx;
         }
     }
-    return canonical_or_clean(pfx.c_str());
+    return pfx;
+}
+
+/* Whether the folder the process has as its prefix is this one, by device and inode: its path can name another folder in a sandbox's
+ * mount namespace. Links in it are followed below the process's own root. SAME, OTHER (another folder under our path), UNKNOWN */
+enum class Prefix { SAME, OTHER, UNKNOWN };
+Prefix proc_prefix(pid_t pid, const std::string &canon_pfx, const struct stat &own)
+{
+    const std::string pfx = proc_prefix_of(pid);
+    char rp[64];
+    snprintf(rp, sizeof rp, "/proc/%d/root", (int)pid);
+    int root = pfx[0] != '/' ? -1 : open(rp, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    struct open_how how = {};
+    how.flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+    how.resolve = RESOLVE_IN_ROOT;
+    int fd = root < 0 ? -1 : (int)syscall(SYS_openat2, root, pfx.c_str(), &how, sizeof how);
+    struct stat st;
+    const bool have = fd >= 0 && !fstat(fd, &st);
+    if (fd >= 0) close(fd);
+    if (root >= 0) close(root);
+    if (!have) return Prefix::UNKNOWN;
+    if (st.st_dev == own.st_dev && st.st_ino == own.st_ino) return Prefix::SAME;
+    return canonical_or_clean(pfx.c_str()) == canon_pfx ? Prefix::OTHER : Prefix::UNKNOWN;
+}
+bool proc_in_our_pidns(pid_t pid)
+{
+    char p[64];
+    snprintf(p, sizeof p, "/proc/%d/ns/pid", (int)pid);
+    struct stat st;
+    return !stat(p, &st) && (uint64_t)st.st_ino == tt_pidns_id();
 }
 
 struct KillTarget {
@@ -538,16 +567,22 @@ void cleanup_dead_procs_in(const std::string &pdir, uint64_t my_ns)
     closedir(d);
 }
 
+/* 0, or 1 (and says so) when programs of the prefix go on running: those of another pid namespace, and processes that cannot be
+ * told apart from strangers with the same id (util/proc_id.h) */
 int kill_prefix_impl(const std::string &canon_pfx)
 {
     pid_t self_pid = getpid();
     uid_t my_uid = getuid();
     uint64_t my_ns = tt_pidns_id();
-    std::vector<KillTarget> targets;
+    struct stat own = {};
+    (void)stat(canon_pfx.c_str(), &own);
+    bool unproven = false;
+    std::vector<KillTarget> targets, nested;   /* nested: in another PID namespace below ours */
     auto add_target = [&](pid_t pid, uint64_t start) {
         if (pid <= 1 || pid == self_pid || !start) return;
         for (const auto &t : targets) if (t.pid == pid) return;
         if (!tt_proc_alive(pid, start)) return;
+        if (!tt_proc_proven(start)) { unproven = true; return; }
         int pfd = (int)syscall(SYS_pidfd_open, pid, 0);
         if (pfd >= 0) {
             fcntl(pfd, F_SETFD, FD_CLOEXEC);
@@ -572,7 +607,8 @@ int kill_prefix_impl(const std::string &canon_pfx)
                     if (ends_with(de->d_name, ".t") || ends_with(de->d_name, ".tmp") || ends_with(de->d_name, ".ptmp")) continue;
                     unsigned pid = 0;
                     unsigned long long ns = 0, st_t = 0;
-                    if (sscanf(de->d_name, "%u-%llx-%llx", &pid, &ns, &st_t) == 3 && ns == my_ns)
+                    if (sscanf(de->d_name, "%u-%llx-%llx", &pid, &ns, &st_t) == 3 && ns == my_ns &&
+                        !(tt_proc_ours() && proc_prefix((pid_t)pid, canon_pfx, own) == Prefix::OTHER))   /* (its runtime directory is ours, its prefix not) */
                         add_target((pid_t)pid, (uint64_t)st_t);
                 }
                 closedir(d);
@@ -584,7 +620,7 @@ int kill_prefix_impl(const std::string &canon_pfx)
 
     /* 2. Scan /proc for any live Titania runtime belonging to canon_pfx (catches early-startup or service processes). */
     std::vector<RtIdentity> rts = own_runtimes();
-    if (DIR *pd = opendir("/proc")) {
+    if (DIR *pd = tt_proc_ours() ? opendir("/proc") : nullptr) {   /* (else: its numbers are another namespace's) */
         while (struct dirent *de = readdir(pd)) {
             if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
             char *end = nullptr;
@@ -599,7 +635,8 @@ int kill_prefix_impl(const std::string &canon_pfx)
             struct stat pst;
             if (stat(ppath, &pst) != 0 || pst.st_uid != my_uid) continue;
             if (!proc_is_titania_runtime(pid, rts)) continue;
-            if (proc_prefix_of(pid) != canon_pfx) continue;
+            if (proc_prefix(pid, canon_pfx, own) != Prefix::SAME) continue;
+            if (!proc_in_our_pidns(pid)) { nested.push_back({ pid, start, -1 }); continue; }
             add_target(pid, start);
         }
         closedir(pd);
@@ -647,9 +684,9 @@ int kill_prefix_impl(const std::string &canon_pfx)
     }
     for (auto &t : targets) if (t.pidfd >= 0) { close(t.pidfd); t.pidfd = -1; }
 
+    bool idle = true;
     if (have_rdir) {
         /* Only sweep prefix runtime sockets when no live process holds prefix-live.lock. */
-        bool idle = true;
         std::string lockp = std::string(rdir) + "/prefix-live.lock";
         int lfd = open(lockp.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
         if (lfd >= 0) {
@@ -664,7 +701,11 @@ int kill_prefix_impl(const std::string &canon_pfx)
         }
         if (lfd >= 0) close(lfd);
     }
-    return 0;
+    const bool left = std::any_of(nested.begin(), nested.end(), target_alive);
+    if (!left && (!unproven || idle)) return 0;
+    fprintf(stderr, "titania: programs of %s are still running: %s\n", canon_pfx.c_str(),
+            left ? "they are in another PID namespace (a sandbox), end them there" : "without a /proc of this PID namespace they cannot be told apart from other processes here, end them outside");
+    return 1;
 }
 
 int cmd_kill_prefix(const char *pfx_arg)
@@ -761,7 +802,7 @@ int cmd_reset_prefix(int argc, char **argv, int ai)
     }
 
     /* Stop any live processes in this prefix before resetting files. */
-    kill_prefix_impl(canon);
+    if (kill_prefix_impl(canon)) return 1;
 
     int pfd = open(canon.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (pfd < 0) {

@@ -498,6 +498,11 @@ tests/hostfault.c ^hostfault\b
 tests/seh_parity_577.c ^seh_parity_577\b
 tests/procscope_581.c ^(procscope_581|steambridge host)\b
 tests/procscope_prefix.sh ^procscope_581 prefix
+tests/proc_identity_1440.sh ^(proc_identity_1440|procscope_581)\b
+src/util/proc_id.h ^(proc_identity_1440|procscope_581)\b
+src/proclist.cpp ^(proc_identity_1440|procscope_581)\b
+src/hbroker.cpp ^(proc_identity_1440|procscope_581)\b
+src/prefix_tools.cpp ^(proc_identity_1440|test_p7p_packaging_prefix_1440)\b
 tests/unmap_pe_image_510.c ^unmap_pe_image_510\b
 tests/xproc_vm_mapped_name_511.c ^xproc_vm_mapped_name_511\b
 tests/ntdll_pe_cls30_512.c ^ntdll_pe_cls30_512\b
