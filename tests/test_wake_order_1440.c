@@ -507,8 +507,10 @@ static void test_signals(void)
         for (int way = 0; way < WAYS && on; way++) for (int what = 0; what < 4 && on; what++) if (what != 2 || k < PULSE) on = signals_row(k, way, what);
     }
 }
+static double now_ms(void) { LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f); return (double)q.QuadPart * 1000 / (double)f.QuadPart; }
 static volatile LONG returned;
-static DWORD WINAPI limited_waiter(void *ms) { DWORD r = WaitForSingleObject(obj, (DWORD)(INT_PTR)ms); returned = 1; while (stay) Sleep(0); return r; }
+static volatile double returned_at;
+static DWORD WINAPI limited_waiter(void *ms) { DWORD r = WaitForSingleObject(obj, (DWORD)(INT_PTR)ms); returned_at = now_ms(); returned = 1; while (stay) Sleep(0); return r; }
 static DWORD WINAPI signal_rounds(void *arg)
 {
     for (LONG i = 1; i <= (LONG)(INT_PTR)arg; i++) {
@@ -517,6 +519,49 @@ static DWORD WINAPI signal_rounds(void *arg)
         round_done = i;
     }
     return 0;
+}
+/* several objects, two of them signalled while the waiter is suspended, in either order: it looks again when it goes on and takes the lowest
+ * index, the other object stays signalled. (Inferred from q1440.susp.*; SW2-1, SW2-2: the timer or the thread won, before that: whichever
+ * came first) */
+static HANDLE several[3];
+static DWORD WINAPI several_waiter(void *arg) { (void)arg; return WaitForMultipleObjects(3, several, FALSE, INFINITE); }
+static DWORD WINAPI ends_on(void *ev) { return WaitForSingleObject(ev, INFINITE); }
+static void set_timer(HANDLE t, double ms) { LARGE_INTEGER due = { .QuadPart = -(LONGLONG)(ms * 10000) - 1 }; CHECK(SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE), "error %lu", GetLastError()); }
+static void test_lowest(void)
+{
+    enum { ASLEEP, ON_THE_WAY, LISTED, THREAD, SECONDS };
+    static const char *const second_name[] = { "its own timer, asleep", "its own timer, on the way into the wait", "a manual-reset timer", "a thread" };
+    for (int k = 0; k < SECONDS; k++) for (int event_first = 0; event_first < 2; event_first++) for (double ms = 30;; ms *= 2) {
+        HANDLE end = CreateEventW(NULL, TRUE, FALSE, NULL), h = NULL, second, t;
+        second = k == THREAD ? CreateThread(NULL, 0, ends_on, end, 0, NULL) : CreateWaitableTimerW(NULL, k == LISTED, NULL);
+        several[0] = CreateEventW(NULL, FALSE, FALSE, NULL); several[1] = second; several[2] = never;
+        if (k == ON_THE_WAY) { held = let_go = 0; h = start(object_holder, 0); while (!*(volatile LONG *)&held) Sleep(0); }
+        double first = now_ms();
+        if (k <= ON_THE_WAY) set_timer(second, ms);
+        t = start(several_waiter, 0);
+        while (queued(t) < (h ? 2 : 3) && WaitForSingleObject(t, 0)) SwitchToThread();   /* (a busy computer: it may have come back) */
+        if (k == ASLEEP) Sleep((DWORD)(ms / 2));
+        if (WaitForSingleObject(t, 0)) stop(t);
+        BOOL in_time = k > ON_THE_WAY || now_ms() - first < ms;
+        InterlockedExchange(&let_go, 1);
+        if (event_first) SetEvent(several[0]);
+        if (k == THREAD) SetEvent(end); else if (k == LISTED) set_timer(second, 0);
+        if (k <= ON_THE_WAY) while (now_ms() - first < ms + 2) Sleep(1);   /* (not looked at: that would make it expire) */
+        else CHECK(WaitForSingleObject(second, 2000) == WAIT_OBJECT_0, "%s does not come", second_name[k]);
+        if (!event_first) SetEvent(several[0]);
+        ResumeThread(t);
+        CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0, "%s: the wait does not end", second_name[k]);
+        if (in_time) {   /* (else the timer was there before the stop, and won) */
+            DWORD r = WAIT_FAILED;
+            GetExitCodeThread(t, &r);
+            CHECK(r == WAIT_OBJECT_0, "an event%s, %s: index %lu", event_first ? " first" : "", second_name[k], r);
+            CHECK(WaitForSingleObject(several[0], 0) == WAIT_TIMEOUT, "%s: the event is still set", second_name[k]);
+            CHECK(WaitForSingleObject(second, 0) == WAIT_OBJECT_0, "%s: its signal is lost", second_name[k]);
+        }
+        if (h) { WaitForSingleObject(h, LONG_MS); CloseHandle(h); }
+        CloseHandle(t); CloseHandle(second); CloseHandle(several[0]); CloseHandle(end);
+        if (in_time) break;
+    }
 }
 static void test_moments(void)
 {
@@ -562,10 +607,13 @@ static void test_moments(void)
     /* its time is over while it is suspended: the signal is for it or stays there, and without one it is a timeout. (Suspended only after
      * its wait had returned, on a busy computer: the same holds, and once more with more time) */
     for (int with = 0, in_time; with < 2; with++) for (int ms = 20;; ms *= 2) {
-        obj = make(AUTO); returned = 0; stay = 1; t = start(limited_waiter, ms);
+        obj = make(AUTO); returned = 0; stay = 1;
+        double first = now_ms();
+        t = start(limited_waiter, ms);
         while (queued(t) < 1 && !returned) SwitchToThread();
         stop(t);
         in_time = !returned;
+        if (returned) CHECK(returned_at - first > ms - 0.1, "a wait of %d ms ended after %.1f", ms, returned_at - first);
         Sleep(ms + 10);
         if (with) give(AUTO);
         stay = 0; ResumeThread(t);
@@ -574,6 +622,7 @@ static void test_moments(void)
         CloseHandle(t); CloseHandle(obj);
         if (in_time) break;
     }
+    test_lowest();
     /* the signal comes from SignalObjectAndWait */
     obj = make(AUTO); t = start_way(SINGLE); b = start_way(SINGLE);
     stop(t);
@@ -682,6 +731,11 @@ static int bench(const char *what, int n, int threads)
     else if (!strcmp(what, "mutex")) for (int i = 0; i < n; i++) { WaitForSingleObject(m, INFINITE); ReleaseMutex(m); }
     else if (!strcmp(what, "event")) { there = CreateEventW(NULL, FALSE, FALSE, NULL); for (int i = 0; i < n; i++) { SetEvent(there); WaitForSingleObject(there, INFINITE); } }
     else if (!strcmp(what, "semaphore")) { there = CreateSemaphoreW(NULL, 0, 9, NULL); for (int i = 0; i < n; i++) { ReleaseSemaphore(there, 1, NULL); WaitForSingleObject(there, INFINITE); } }
+    else if (!strncmp(what, "multiple", 8)) {   /* multiple2, multiple64: the last one is signalled */
+        HANDLE all[64]; int c = atoi(what + 8);
+        for (int i = 0; i < c; i++) all[i] = CreateEventW(NULL, TRUE, i == c - 1, NULL);
+        for (int i = 0; i < n; i++) WaitForMultipleObjects(c, all, FALSE, INFINITE);
+    }
     else if (!strcmp(what, "timeout")) { there = CreateEventW(NULL, FALSE, FALSE, NULL); for (int i = 0; i < n; i++) WaitForSingleObject(there, 1); }   /* a wait that sleeps */
     else if (!strcmp(what, "turns-event")) {
         there = CreateEventW(NULL, FALSE, FALSE, NULL); back = CreateEventW(NULL, FALSE, FALSE, NULL);

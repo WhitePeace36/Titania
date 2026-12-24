@@ -2048,12 +2048,12 @@ static WINAPI __attribute__((noinline)) void wake_all_try(tt_wait_q *q, tt_objec
 static WINAPI __attribute__((noinline, cold)) void wcp_wake_entry_locked(tt_object *o, tt_wait_entry *e);
 
 /* What a stopped thread does not take, others can have it: events, semaphores, synchronization timers (q1440.susp.*) and mutexes
- * (q1440.suspended.mutex.released); all of them for a wait for all. The other kinds are not used up by a wait: it gets them as before. */
+ * (q1440.suspended.mutex.released); all of them for a wait for several, which takes the lowest index when it looks. The other kinds are not used up by a wait: it gets them as before. */
 static __thread bool to_stopped;   /* tt_event_set_own */
 static TT_AI bool stopped_takes(const tt_wait_q *q, tt_object *o)
 {
     if (to_stopped) return true;
-    return !q->all && o->type != TT_OBJ_EVENT && o->type != TT_OBJ_SEMAPHORE && o->type != TT_OBJ_MUTEX && (o->type != TT_OBJ_TIMER || tt_tms(o)->manual);
+    return q->count == 1 && !q->all && o->type != TT_OBJ_EVENT && o->type != TT_OBJ_SEMAPHORE && o->type != TT_OBJ_MUTEX && (o->type != TT_OBJ_TIMER || tt_tms(o)->manual);
 }
 /* o (and its page) locked: hand it to its waiters, oldest first */
 static WINAPI void wake_locked(tt_object *o)
@@ -2717,6 +2717,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                     wait_deadline_init(&dl, timeout_rel);
                 } else if (wait_deadline_expired(&dl, false)) {
                     if (poll & POLL_TIMER) timers_look(objs, count, stops);   /* (due before the limit, and this thread was busy: a special APC) */
+                    if (__atomic_load_n(&tt_stops, __ATOMIC_ACQUIRE) != stops) continue;   /* (just suspended: it was not given what came) */
                     q_claim(&q, Q_TIMEOUT);
                     continue;
                 }
@@ -4567,7 +4568,8 @@ static WINAPI __attribute__((noinline)) int64_t timer_look(tt_object *o, uint32_
             s->due += missed * pns;
             timer_expire_locked(o, now);
             expired = true;
-            tt_obj_wake_locked(o);
+            /* (suspended in its wait meanwhile: that looks at all its objects next and takes the lowest index) */
+            if (tt_stops == stops || o->wait_head != o->wait_tail) tt_obj_wake_locked(o);
             /* the first one was for a waiter (a busy one), the others are still to be had. Not when this thread was suspended in its wait
              * meanwhile: nobody took the first one, so they are one signal (a stop cannot come under the lock) */
             if (missed && !s->signaled && tt_stops == stops) {
