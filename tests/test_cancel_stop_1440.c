@@ -166,13 +166,13 @@ static DWORD (WINAPI *nsi_req)(DWORD, const modid *, DWORD, OVERLAPPED *, HANDLE
 static DWORD (WINAPI *nsi_can)(OVERLAPPED *);
 static int nsi_setup(void)
 {
-    OVERLAPPED *many = calloc(3000, sizeof *many);
+    OVERLAPPED *many = calloc(20000, sizeof *many);   /* (with 3000 a cancel took 0.7 us: whether a stop came in one was chance) */
     HMODULE m = LoadLibraryA("nsi.dll");
     HANDLE h;
     nsi_req = (void *)GetProcAddress(m, "NsiRequestChangeNotification");
     nsi_can = (void *)GetProcAddress(m, "NsiCancelChangeNotification");
     if (!nsi_req || !nsi_can) return 0;
-    for (int i = 0; i < 3000; i++)
+    for (int i = 0; i < 20000; i++)
         if (nsi_req(0, &ipv4, 10, &many[i], &h) != ERROR_IO_PENDING) return 0;
     return 1;
 }
