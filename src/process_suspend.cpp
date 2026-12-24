@@ -1630,6 +1630,13 @@ static bool in_finishing_call(void *ucv, const pe_walk *pw)
     tt_unwind_guard = outer;
     return !program;
 }
+extern __thread uint32_t tt_stops;   /* sync.cpp */
+/* the calling thread goes on after a stop (susp_in says so already): a wait it is in looks at its objects, sync.cpp wake_locked passed over it */
+static void stop_over(tt_thread *t)
+{
+    __atomic_add_fetch(&tt_stops, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&t->wake_seq, 1, __ATOMIC_SEQ_CST);
+}
 extern __thread uint32_t *tt_srw_writer;   /* sync.cpp: the thread waits for a SRW lock as a writer; where its stop counts, NULL: no such wait */
 /* stopped, and told to end or to give back its locks (term_deferred): true, the handler returns */
 static bool term_take(tt_thread *t, void *ucv, const pe_walk *pw)
@@ -1639,7 +1646,7 @@ static bool term_take(tt_thread *t, void *ucv, const pe_walk *pw)
     __atomic_store_n(&t->susp_in, 2, __ATOMIC_SEQ_CST);
     __atomic_store_n(&t->susp_ack, __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
-    if (in_finishing_call(ucv, pw)) { tt_suspend_pending = 1; return true; }   /* on to its end (tt::CallEntry) */
+    if (in_finishing_call(ucv, pw)) { stop_over(t); tt_suspend_pending = 1; return true; }   /* on to its end (tt::CallEntry) */
     if (tt_srw_writer) __atomic_add_fetch(tt_srw_writer, 1u, __ATOMIC_SEQ_CST);   /* for good: suspend_handler takes only its own back */
     /* out of SIG_SUSPEND to normal context before anything is taken apart */
     ucontext_t *uc = (ucontext_t *)ucv;
@@ -1812,7 +1819,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         if (at_overflow_return && t->so_slot && UC_PC(ucv) == (uintptr_t)t->so_ret) UC_PC_LV(ucv) = (greg_t)tt_stack_overflow_magic();
     }
     __atomic_store_n(&t->susp_in, 0, __ATOMIC_RELEASE);
-    __atomic_add_fetch(&t->wake_seq, 1, __ATOMIC_SEQ_CST);   /* a wait looks at its mutexes again (sync.cpp wake_locked passed over it) */
+    stop_over(t);
 }
 __thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked, tt_in_fault_handler;
 __thread uint32_t *tt_count_lock_wait;

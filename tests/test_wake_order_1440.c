@@ -9,6 +9,11 @@
  *    the lock is released: others get it. Bug (YZ-1): no reader got in, and the mutex went to the suspended thread.
  *  - writer (SYOR-2): readers still let a running writer go first while some other thread is stopped.
  *  - resumed: after ResumeThread the thread gets what became free meanwhile, whatever way it waits and wherever it was stopped.
+ *  - signals (SYNC-Q1; q1440.susp.*, sweep348, x64 = x86): a suspended waiter takes no signal of an event, a semaphore or a synchronization
+ *    timer, whatever way it waits: another waiter gets it, also one that comes later, or a poll. After ResumeThread it waits on and takes the
+ *    next one, or what is still there. Bug: the signal went to the suspended thread, everybody else waited until ResumeThread.
+ *  - moments: semaphores with several signals, stopped just after the wake-up or on the way into the wait, a time limit that passes
+ *    meanwhile, SignalObjectAndWait; processes: the same with a second process.
  *  - bench WHAT N: for measurements (instructions, system calls, throughput), not part of the test.
  *
  * Every step waits for the event itself, 10 s at most; only "still waits" is looked at after a time (100 ms).
@@ -422,6 +427,271 @@ static void test_resumed_early(void)
     CloseHandle(t); CloseHandle(obj);
 }
 
+/* ---- signals ---- */
+enum { AUTO, MANUAL, SEMA, TIMER, PULSE, PULSE_MANUAL, SIGNALS };
+static const char *const signal_name[] = { "auto-reset event", "manual-reset event", "semaphore", "synchronization timer", "PulseEvent", "PulseEvent, manual-reset" };
+enum { SINGLE, LIMITED, ALERTABLE, ANY, ALL, MESSAGES, AND_SIGNAL, WAYS };
+static const char *const way_name[] = { "WaitForSingleObject", "with a time limit", "alertable", "WaitForMultipleObjects, any", "all", "MsgWaitForMultipleObjects", "SignalObjectAndWait" };
+static HANDLE is_set, spare;
+static volatile LONG stay;   /* the thread does not end yet */
+static DWORD WINAPI way_waiter(void *arg)
+{
+    HANDLE any[2] = { obj, never }, all[2] = { obj, is_set };
+    DWORD r;
+    switch ((int)(INT_PTR)arg) {
+    case SINGLE: r = WaitForSingleObject(obj, INFINITE); break;
+    case LIMITED: r = WaitForSingleObject(obj, 60000); break;
+    case ALERTABLE: r = WaitForSingleObjectEx(obj, INFINITE, TRUE); break;
+    case ANY: r = WaitForMultipleObjects(2, any, FALSE, INFINITE); break;
+    case ALL: r = WaitForMultipleObjects(2, all, TRUE, INFINITE); break;
+    case MESSAGES: r = MsgWaitForMultipleObjects(1, any, FALSE, INFINITE, QS_ALLINPUT); break;
+    default: r = SignalObjectAndWait(spare, obj, INFINITE, FALSE); break;
+    }
+    while (stay) Sleep(0);
+    return r;
+}
+static HANDLE make(int k)
+{
+    HANDLE h = k == SEMA ? CreateSemaphoreW(NULL, 0, 9, NULL) : k == TIMER ? CreateWaitableTimerW(NULL, FALSE, NULL) : CreateEventW(NULL, k == MANUAL || k == PULSE_MANUAL, FALSE, NULL);
+    CHECK(h, "%s: error %lu", signal_name[k], GetLastError());
+    return h;
+}
+static void give(int k)
+{
+    LARGE_INTEGER now = { .QuadPart = -1 };
+    BOOL ok = k == SEMA ? ReleaseSemaphore(obj, 1, NULL) : k == TIMER ? SetWaitableTimer(obj, &now, 0, NULL, NULL, FALSE) : k >= PULSE ? PulseEvent(obj) : SetEvent(obj);
+    CHECK(ok, "%s: error %lu", signal_name[k], GetLastError());
+}
+static HANDLE start_way(int way) { HANDLE t = start(way_waiter, way); CHECK(wait_queued(t), "%s: the thread does not wait", way_name[way]); return t; }
+static BOOL takes(HANDLE t)   /* its wait ends, with this object */
+{
+    DWORD r = WAIT_FAILED;
+    return WaitForSingleObject(t, 2000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &r) && r == WAIT_OBJECT_0;
+}
+static DWORD poll(int k) { return WaitForSingleObject(obj, k == TIMER ? 2000 : 0); }   /* (a timer comes when it is due) */
+static BOOL signals_row(int k, int way, int what)   /* false: the rest of this kind would only wait for its time limits */
+{
+    static const char *const what_name[] = { "a poll", "one that waits behind it", "one that comes later", "nobody else" };
+    LONG before = fails;
+#define ROW(c, text) CHECK(c, "%s, %s, %s: %s", signal_name[k], way_name[way], what_name[what], text)
+    obj = make(k);
+    HANDLE t = start_way(way), other = NULL;
+    if (what == 1) other = start_way(way);
+    stop(t);
+    give(k);
+    if (what == 0) ROW(poll(k) == (k >= PULSE ? WAIT_TIMEOUT : WAIT_OBJECT_0), "the poll");
+    if (what == 2) other = start(way_waiter, way);
+    if (other) ROW(takes(other), "the other thread waits for the suspended one");
+    if (fails != before) return FALSE;
+    ResumeThread(t);
+    if (k != MANUAL && (what < 3 || k >= PULSE)) {   /* taken, or gone */
+        ROW(WaitForSingleObject(t, 10) == WAIT_TIMEOUT, "its wait ended after ResumeThread");
+        give(k);
+        ROW(takes(t), "it does not get the next signal");
+    } else ROW(takes(t), "it does not get what is still there");
+    if (fails != before) return FALSE;
+    ROW(WaitForSingleObject(obj, 0) == (k == MANUAL ? WAIT_OBJECT_0 : WAIT_TIMEOUT), "one signal for two");
+    CloseHandle(t); if (other) CloseHandle(other);
+    CloseHandle(obj);
+    return TRUE;
+}
+static void signals_begin(void)
+{
+    never = CreateEventW(NULL, TRUE, FALSE, NULL); is_set = CreateEventW(NULL, TRUE, TRUE, NULL); spare = CreateEventW(NULL, TRUE, FALSE, NULL);
+}
+static void test_signals(void)
+{
+    signals_begin();
+    for (int k = 0; k < SIGNALS; k++) {
+        BOOL on = TRUE;
+        for (int way = 0; way < WAYS && on; way++) for (int what = 0; what < 4 && on; what++) if (what != 2 || k < PULSE) on = signals_row(k, way, what);
+    }
+}
+static double now_ms(void) { LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f); return (double)q.QuadPart * 1000 / (double)f.QuadPart; }
+static volatile LONG returned;
+static volatile double returned_at;
+static DWORD WINAPI limited_waiter(void *ms) { DWORD r = WaitForSingleObject(obj, (DWORD)(INT_PTR)ms); returned_at = now_ms(); returned = 1; while (stay) Sleep(0); return r; }
+static DWORD WINAPI signal_rounds(void *arg)
+{
+    for (LONG i = 1; i <= (LONG)(INT_PTR)arg; i++) {
+        while (round_no != i) YieldProcessor();
+        WaitForSingleObject(obj, INFINITE);
+        round_done = i;
+    }
+    return 0;
+}
+/* several objects, two of them signalled while the waiter is suspended, in either order: it looks again when it goes on and takes the lowest
+ * index, the other object stays signalled. (Inferred from q1440.susp.*; SW2-1, SW2-2: the timer or the thread won, before that: whichever
+ * came first) */
+static HANDLE several[3];
+static DWORD WINAPI several_waiter(void *arg) { (void)arg; return WaitForMultipleObjects(3, several, FALSE, INFINITE); }
+static DWORD WINAPI ends_on(void *ev) { return WaitForSingleObject(ev, INFINITE); }
+static void set_timer(HANDLE t, double ms) { LARGE_INTEGER due = { .QuadPart = -(LONGLONG)(ms * 10000) - 1 }; CHECK(SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE), "error %lu", GetLastError()); }
+static void test_lowest(void)
+{
+    enum { ASLEEP, ON_THE_WAY, LISTED, THREAD, SECONDS };
+    static const char *const second_name[] = { "its own timer, asleep", "its own timer, on the way into the wait", "a manual-reset timer", "a thread" };
+    for (int k = 0; k < SECONDS; k++) for (int event_first = 0; event_first < 2; event_first++) for (double ms = 30;; ms *= 2) {
+        HANDLE end = CreateEventW(NULL, TRUE, FALSE, NULL), h = NULL, second, t;
+        second = k == THREAD ? CreateThread(NULL, 0, ends_on, end, 0, NULL) : CreateWaitableTimerW(NULL, k == LISTED, NULL);
+        several[0] = CreateEventW(NULL, FALSE, FALSE, NULL); several[1] = second; several[2] = never;
+        if (k == ON_THE_WAY) { held = let_go = 0; h = start(object_holder, 0); while (!*(volatile LONG *)&held) Sleep(0); }
+        double first = now_ms();
+        if (k <= ON_THE_WAY) set_timer(second, ms);
+        t = start(several_waiter, 0);
+        while (queued(t) < (h ? 2 : 3) && WaitForSingleObject(t, 0)) SwitchToThread();   /* (a busy computer: it may have come back) */
+        if (k == ASLEEP) Sleep((DWORD)(ms / 2));
+        if (WaitForSingleObject(t, 0)) stop(t);
+        BOOL in_time = k > ON_THE_WAY || now_ms() - first < ms;
+        InterlockedExchange(&let_go, 1);
+        if (event_first) SetEvent(several[0]);
+        if (k == THREAD) SetEvent(end); else if (k == LISTED) set_timer(second, 0);
+        if (k <= ON_THE_WAY) while (now_ms() - first < ms + 2) Sleep(1);   /* (not looked at: that would make it expire) */
+        else CHECK(WaitForSingleObject(second, 2000) == WAIT_OBJECT_0, "%s does not come", second_name[k]);
+        if (!event_first) SetEvent(several[0]);
+        ResumeThread(t);
+        CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0, "%s: the wait does not end", second_name[k]);
+        if (in_time) {   /* (else the timer was there before the stop, and won) */
+            DWORD r = WAIT_FAILED;
+            GetExitCodeThread(t, &r);
+            CHECK(r == WAIT_OBJECT_0, "an event%s, %s: index %lu", event_first ? " first" : "", second_name[k], r);
+            CHECK(WaitForSingleObject(several[0], 0) == WAIT_TIMEOUT, "%s: the event is still set", second_name[k]);
+            CHECK(WaitForSingleObject(second, 0) == WAIT_OBJECT_0, "%s: its signal is lost", second_name[k]);
+        }
+        if (h) { WaitForSingleObject(h, LONG_MS); CloseHandle(h); }
+        CloseHandle(t); CloseHandle(second); CloseHandle(several[0]); CloseHandle(end);
+        if (in_time) break;
+    }
+}
+static void test_moments(void)
+{
+    HANDLE t, b, c;
+    DWORD r;
+    signals_begin();
+    /* two and three signals of a semaphore, three waiters, the first one is suspended */
+    for (int n = 2; n <= 3; n++) {
+        obj = make(SEMA); t = start_way(SINGLE); b = start_way(SINGLE); c = start_way(ANY);
+        stop(t);
+        CHECK(ReleaseSemaphore(obj, n, NULL), "error %lu", GetLastError());
+        CHECK(takes(b) && takes(c), "%d signals: not for the two that run", n);
+        ResumeThread(t);
+        if (n == 2) { CHECK(WaitForSingleObject(t, 10) == WAIT_TIMEOUT, "a third thread got one of two signals"); give(SEMA); }
+        CHECK(takes(t), "%d signals: the resumed one", n);
+        CHECK(poll(SEMA) == WAIT_TIMEOUT, "a signal too many");
+        CloseHandle(t); CloseHandle(b); CloseHandle(c); CloseHandle(obj);
+    }
+    /* suspended after the signal: it was given to it already */
+    for (int k = 0; k < SIGNALS; k++) if (k != TIMER) {
+        obj = make(k); stay = 1; t = start_way(SINGLE);
+        give(k); stop(t);
+        CHECK(poll(k) == (k == MANUAL ? WAIT_OBJECT_0 : WAIT_TIMEOUT), "%s: given twice", signal_name[k]);
+        ResumeThread(t); stay = 0;
+        CHECK(takes(t), "%s: suspended after the signal, which is lost", signal_name[k]);
+        CloseHandle(t); CloseHandle(obj);
+    }
+    /* suspended when its wait is in the object's list and goes no further */
+    if (!hold_object) { printf("FAIL: TitaniaTestHoldObject is missing\n"); exit(1); }
+    for (int k = 0; k < PULSE; k++) {
+        obj = make(k); held = let_go = 0;
+        b = start(object_holder, 0);
+        while (!*(volatile LONG *)&held) Sleep(0);
+        t = start_way(ANY);
+        stop(t);
+        give(k);
+        InterlockedExchange(&let_go, 1);
+        WaitForSingleObject(b, LONG_MS);
+        ResumeThread(t);
+        CHECK(takes(t), "%s: suspended while it began to wait: it does not get the signal", signal_name[k]);
+        CloseHandle(t); CloseHandle(b); CloseHandle(obj);
+    }
+    /* its time is over while it is suspended: the signal is for it or stays there, and without one it is a timeout. (Suspended only after
+     * its wait had returned, on a busy computer: the same holds, and once more with more time) */
+    for (int with = 0, in_time; with < 2; with++) for (int ms = 20;; ms *= 2) {
+        obj = make(AUTO); returned = 0; stay = 1;
+        double first = now_ms();
+        t = start(limited_waiter, ms);
+        while (queued(t) < 1 && !returned) SwitchToThread();
+        stop(t);
+        in_time = !returned;
+        if (returned) CHECK(returned_at - first > ms - 0.1, "a wait of %d ms ended after %.1f", ms, returned_at - first);
+        Sleep(ms + 10);
+        if (with) give(AUTO);
+        stay = 0; ResumeThread(t);
+        CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &r), "a suspended wait with a time limit does not end");
+        CHECK(poll(AUTO) == (with && r == WAIT_TIMEOUT ? WAIT_OBJECT_0 : WAIT_TIMEOUT) && (with || r == WAIT_TIMEOUT), "signal %d, the wait ended with %lu: lost or given twice", with, r);
+        CloseHandle(t); CloseHandle(obj);
+        if (in_time) break;
+    }
+    test_lowest();
+    /* the signal comes from SignalObjectAndWait */
+    obj = make(AUTO); t = start_way(SINGLE); b = start_way(SINGLE);
+    stop(t);
+    CHECK(SignalObjectAndWait(obj, b, 2000, FALSE) == WAIT_OBJECT_0, "SignalObjectAndWait: the other thread waits for the suspended one");
+    ResumeThread(t); give(AUTO); CHECK(takes(t), "SignalObjectAndWait: the resumed one");
+    CloseHandle(t); CloseHandle(b); CloseHandle(obj);
+    /* suspended anywhere on the way into the wait or out of it: every signal ends one wait */
+    obj = make(AUTO); round_no = round_done = 0;
+    t = start(signal_rounds, 2000);
+    for (LONG i = 1; i <= 2000; i++) {
+        round_no = i;
+        for (LONG n = i % 97; n; n--) YieldProcessor();
+        stop(t); SetEvent(obj); ResumeThread(t);
+        for (DWORD t0 = GetTickCount(); round_done != i; Sleep(0))
+            if (GetTickCount() - t0 > LONG_MS) { printf("FAIL: round %ld: the resumed thread does not get the signal\n", i); exit(1); }
+    }
+    CHECK(takes(t) && poll(AUTO) == WAIT_TIMEOUT, "a signal too many");
+    CloseHandle(t); CloseHandle(obj);
+}
+
+/* ---- processes: named objects, a suspended waiter here, a second process that waits, then one that gives the signal ---- */
+static HANDLE named(int k, const char *what)
+{
+    char name[64];
+    snprintf(name, sizeof name, "titania-suspended-%d-%s", k, what);
+    return !strcmp(what, "obj") && k == SEMA ? CreateSemaphoreA(NULL, 0, 9, name) : !strcmp(what, "obj") && k == TIMER ? CreateWaitableTimerA(NULL, FALSE, name) : CreateEventA(NULL, FALSE, FALSE, name);
+}
+static int second_process(void)
+{
+    for (int k = 0; k < PULSE; k++) if (k != MANUAL) {
+        HANDLE got_it = named(k, "got"), go = named(k, "go");
+        obj = named(k, "obj");
+        if (WaitForSingleObject(obj, LONG_MS) != WAIT_OBJECT_0) return 1;
+        SetEvent(got_it);
+        if (WaitForSingleObject(go, LONG_MS) != WAIT_OBJECT_0) return 1;
+        give(k);
+    }
+    return 0;
+}
+static void test_processes(void)
+{
+    char cmd[MAX_PATH + 16];
+    STARTUPINFOA si = { .cb = sizeof si };
+    PROCESS_INFORMATION pi;
+    HANDLE got_it[PULSE], go[PULSE], o[PULSE], t, b;
+    signals_begin();
+    for (int k = 0; k < PULSE; k++) { got_it[k] = named(k, "got"); go[k] = named(k, "go"); o[k] = named(k, "obj"); }
+    snprintf(cmd, sizeof cmd, "\"%s\" second", _pgmptr);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { printf("FAIL: CreateProcess: error %lu\n", GetLastError()); exit(1); }
+    for (int k = 0; k < PULSE; k++) if (k != MANUAL) {
+        obj = o[k];
+        t = start_way(SINGLE); stop(t);
+        give(k);
+        if (WaitForSingleObject(got_it[k], 5000) != WAIT_OBJECT_0) { printf("FAIL: %s: the other process waits for a suspended thread of this one\n", signal_name[k]); InterlockedIncrement(&fails); break; }
+        b = start_way(SINGLE);
+        SetEvent(go[k]);
+        CHECK(takes(b), "%s: a signal of the other process goes to the suspended thread", signal_name[k]);
+        ResumeThread(t);
+        CHECK(WaitForSingleObject(t, 10) == WAIT_TIMEOUT, "%s: one signal for two", signal_name[k]);
+        give(k);
+        CHECK(takes(t), "%s: the resumed one", signal_name[k]);
+        CloseHandle(t); CloseHandle(b);
+    }
+    DWORD code = 1;
+    if (fails) TerminateProcess(pi.hProcess, 1);
+    CHECK(WaitForSingleObject(pi.hProcess, LONG_MS) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 0, "the other process ended with %lu", code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+
 /* ---- bench ---- */
 static volatile LONG quit, turn, jobs, done;
 static DWORD WINAPI bench_partner(void *arg)   /* answers every turn */
@@ -459,6 +729,14 @@ static int bench(const char *what, int n, int threads)
     else if (!strcmp(what, "address")) for (int i = 0; i < n; i++) WakeByAddressSingle((void *)&word);
     else if (!strcmp(what, "cv")) for (int i = 0; i < n; i++) WakeConditionVariable(&cv);
     else if (!strcmp(what, "mutex")) for (int i = 0; i < n; i++) { WaitForSingleObject(m, INFINITE); ReleaseMutex(m); }
+    else if (!strcmp(what, "event")) { there = CreateEventW(NULL, FALSE, FALSE, NULL); for (int i = 0; i < n; i++) { SetEvent(there); WaitForSingleObject(there, INFINITE); } }
+    else if (!strcmp(what, "semaphore")) { there = CreateSemaphoreW(NULL, 0, 9, NULL); for (int i = 0; i < n; i++) { ReleaseSemaphore(there, 1, NULL); WaitForSingleObject(there, INFINITE); } }
+    else if (!strncmp(what, "multiple", 8)) {   /* multiple2, multiple64: the last one is signalled */
+        HANDLE all[64]; int c = atoi(what + 8);
+        for (int i = 0; i < c; i++) all[i] = CreateEventW(NULL, TRUE, i == c - 1, NULL);
+        for (int i = 0; i < n; i++) WaitForMultipleObjects(c, all, FALSE, INFINITE);
+    }
+    else if (!strcmp(what, "timeout")) { there = CreateEventW(NULL, FALSE, FALSE, NULL); for (int i = 0; i < n; i++) WaitForSingleObject(there, 1); }   /* a wait that sleeps */
     else if (!strcmp(what, "turns-event")) {
         there = CreateEventW(NULL, FALSE, FALSE, NULL); back = CreateEventW(NULL, FALSE, FALSE, NULL);
         t[0] = start(bench_event_partner, 0);
@@ -503,6 +781,7 @@ int main(int argc, char **argv)
     const char *part = argc > 1 ? argv[1] : "";
     setvbuf(stdout, NULL, _IONBF, 0);   /* (what was found is seen even if it hangs later) */
     InitializeCriticalSection(&cs);
+    if (!strcmp(part, "second")) return second_process();
     if (!strcmp(part, "bench") && argc > 3) return bench(argv[2], atoi(argv[3]), argc > 4 ? atoi(argv[4]) : 1);
     queued = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestWaitQueued");
     region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
@@ -518,6 +797,9 @@ int main(int argc, char **argv)
     PART("mutex", test_suspended(TRUE));
     PART("resumed", test_resumed());
     PART("resumed", test_resumed_early());
+    PART("signals", test_signals());
+    PART("moments", test_moments());
+    PART("processes", test_processes());
     if (!fails) printf("TEST_WAKE_ORDER_1440 OK\n");
     return fails != 0;
 }

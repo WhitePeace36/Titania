@@ -38,6 +38,9 @@
     boundary descriptor next to the named objects; `alias\name` becomes a name in it.
   - *SignalObjectAndWait* locks both objects and queues the waiter before the signal becomes
     visible, so a `PulseEvent` provoked by the signal always reaches it.
+  - *Suspended waiters* take no event, semaphore, mutex or synchronization timer (`q1440.susp.*`): `wake_locked` passes over
+    them, the signal goes to the next waiter or stays in the object, and the thread looks at its objects itself when it goes on
+    (`tt_stops`). Named objects: every process does this for its own threads.
   - *Spinning before sleeping* (beyond Windows): a waiter about to sleep first watches its wait
     block for up to 20 µs (`TITANIA_WAIT_SPIN_US`, 0 disables). When the object comes within
     that window (thread ping-pong, job queues, a short hand-off chain on a mutex) neither side

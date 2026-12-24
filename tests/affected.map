@@ -10492,6 +10492,7 @@ src/stack_room.h               ^test_thread_memory_1440\b
 src/sync.cpp                   ^test_thread_memory_1440\b
 tests/test_thread_memory_1440.c ^test_thread_memory_1440\b
 src/sync.cpp                   ^test_timer_waits_1440\b
+src/process_suspend.cpp        ^test_timer_waits_1440 orders\b
 src/ntdll_obj.cpp              ^test_timer_waits_1440\b
 src/ntdll_workerfactory.cpp    ^test_timer_waits_1440\b
 src/util/live_thread.h         ^test_timer_waits_1440\b

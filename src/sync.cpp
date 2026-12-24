@@ -2245,6 +2245,14 @@ static WINAPI __attribute__((noinline)) void wake_all_try(tt_wait_q *q, tt_objec
  * (e->q low bit 1 distinguishes WCP entries from thread tt_wait_q entries). */
 static WINAPI __attribute__((noinline, cold)) void wcp_wake_entry_locked(tt_object *o, tt_wait_entry *e);
 
+/* What a stopped thread does not take, others can have it: events, semaphores, synchronization timers (q1440.susp.*) and mutexes
+ * (q1440.suspended.mutex.released); all of them for a wait for several, which takes the lowest index when it looks. The other kinds are not used up by a wait: it gets them as before. */
+static __thread bool to_stopped;   /* tt_event_set_own */
+static TT_AI bool stopped_takes(const tt_wait_q *q, tt_object *o)
+{
+    if (to_stopped) return true;
+    return q->count == 1 && !q->all && o->type != TT_OBJ_EVENT && o->type != TT_OBJ_SEMAPHORE && o->type != TT_OBJ_MUTEX && (o->type != TT_OBJ_TIMER || tt_tms(o)->manual);
+}
 /* o (and its page) locked: hand it to its waiters, oldest first */
 static WINAPI void wake_locked(tt_object *o)
 {
@@ -2257,9 +2265,9 @@ static WINAPI void wake_locked(tt_object *o)
         }
         tt_wait_q *q = e->q;
         if (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) != Q_PENDING) continue;
-        /* a stopped thread gets no mutex, others can take it (q1440.suspended.mutex.released): it looks itself when it goes on
-         * (wait_core `seen`; suspend_handler clears susp_in, then wakes it) */
-        if (o->type == TT_OBJ_MUTEX && (__atomic_load_n(&q->thread->susp_in, __ATOMIC_ACQUIRE) & 3) == 1) continue;
+        /* a stopped thread is passed over: it looks itself when it goes on (wait_core `stops`; suspend_handler clears susp_in, counts
+         * the stop, then wakes it) */
+        if (__builtin_expect((__atomic_load_n(&q->thread->susp_in, __ATOMIC_ACQUIRE) & 3) == 1, 0) && !stopped_takes(q, o)) continue;
         if (q->all == 2) wake_deferred(q->thread);
         else if (q->all) wake_all_try(q, o);
         else if (obj_signaled(o, q->tid) && q_claim(q, Q_CLAIMING)) {
@@ -2366,6 +2374,8 @@ static WINAPI __attribute__((noinline)) void event_op_shared(tt_object *o, int o
     if (op != 1 && is_shared) ms_page_notify(o);
 }
 void tt_event_set(tt_object *o) { if (o->sh) event_op_shared(o, 0); else event_set_local(o); }
+/* an event of the runtime itself, for the one thread that waits for it: that wait ends now, also while the thread is suspended */
+void tt_event_set_own(tt_object *o) { to_stopped = true; tt_event_set(o); to_stopped = false; }
 void tt_event_reset(tt_object *o)
 {
     if (o->sh) { event_op_shared(o, 1); return; }
@@ -2608,12 +2618,14 @@ void tt_thread_wake_msg(tt_thread *t)
 }
 
 /* ---- waiting ---- */
-static WINAPI __attribute__((noinline)) int64_t timer_look(tt_object *o);
+__thread uint32_t tt_stops;   /* how often this thread was stopped and went on (process_suspend.cpp) */
+/* stops: tt_stops when the caller's wait began to look at its objects, now if it is in none */
+static WINAPI __attribute__((noinline)) int64_t timer_look(tt_object *o, uint32_t stops = tt_stops);
 /* o->sock_ev_dirty is set: look at the object before it is waited for. When it has to be looked at again (CLOCK_MONOTONIC ns);
  * INT64_MAX: whoever changes it wakes its waiters */
-static WINAPI __attribute__((noinline, cold)) int64_t ms_look_first(tt_object *o)
+static WINAPI __attribute__((noinline, cold)) int64_t ms_look_first(tt_object *o, uint32_t stops = tt_stops)
 {
-    if (o->type == TT_OBJ_TIMER) return timer_look(o);
+    if (o->type == TT_OBJ_TIMER) return timer_look(o, stops);
     tt_sock_ev_flush(o);
     return INT64_MAX;
 }
@@ -2712,11 +2724,11 @@ static WINAPI __attribute__((noinline)) void wait_slice(struct timespec *end, bo
     end->tv_sec = (time_t)(at / 1000000000); end->tv_nsec = (long)(at % 1000000000);
 }
 /* the next due time of those timers among objs that nobody else watches */
-static WINAPI __attribute__((noinline)) int64_t timers_look(tt_object **objs, DWORD count)
+static WINAPI __attribute__((noinline)) int64_t timers_look(tt_object **objs, DWORD count, uint32_t stops)
 {
     int64_t next = INT64_MAX;
     for (DWORD i = 0; i < count; i++)
-        if (objs[i]->type == TT_OBJ_TIMER) { int64_t due = timer_look(objs[i]); if (due < next) next = due; }
+        if (objs[i]->type == TT_OBJ_TIMER) { int64_t due = timer_look(objs[i], stops); if (due < next) next = due; }
     return next;
 }
 
@@ -2779,7 +2791,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
          * entries stay queued. The blocks form a chain, innermost first. Bug: the inner wait cleared wait_q,
          * so a thread terminated after it (any message-pump thread) kept its entries queued. */
         q.outer = me->wait_q;
-        uint32_t seen = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);   /* before it is on any list: a release may pass over it from then on */
+        uint32_t stops = __atomic_load_n(&tt_stops, __ATOMIC_ACQUIRE);   /* before it is on any list: a signal may pass over it from then on */
         __atomic_store_n(&me->wait_q, (void *)&q, __ATOMIC_RELEASE);
         if (extra) __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
         bool failed = false;
@@ -2853,7 +2865,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
             for (DWORD i = 0; i < count; i++) {
                 if (__builtin_expect(__atomic_load_n(&objs[i]->sock_ev_dirty, __ATOMIC_SEQ_CST) != 0, 0)) {
-                    int64_t due = ms_look_first(objs[i]);
+                    int64_t due = ms_look_first(objs[i], stops);
                     if (due == INT64_MAX) continue;
                     if (!(poll & POLL_TIMER)) { poll |= POLL_TIMER; timer_due = INT64_MAX; }
                     if (due < timer_due) timer_due = due;
@@ -2866,13 +2878,14 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
         for (;;) {
             uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
             if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
-            if (all && count && (!extra || ms_call_extra(extra))) {
-                all_lock(&al); all_try_locked(&q); all_unlock(&al);
+            if (uint32_t now = __atomic_load_n(&tt_stops, __ATOMIC_ACQUIRE); __builtin_expect(now != stops, 0)) {   /* it was suspended: signals passed over it (wake_locked) */
+                if (poll & POLL_TIMER) timer_due = timers_look(objs, count, stops);
+                stops = now;
+                if (!all) for (DWORD i = 0; i < count && __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING; i++) any_try(&q, i);
                 if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
             }
-            if (!all && seq != seen) {   /* woken for nothing: maybe it was suspended when a mutex was released (wake_locked) */
-                seen = seq;
-                for (DWORD i = 0; i < count && __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING; i++) if (objs[i]->type == TT_OBJ_MUTEX) any_try(&q, i);
+            if (all && count && (!extra || ms_call_extra(extra))) {
+                all_lock(&al); all_try_locked(&q); all_unlock(&al);
                 if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
             }
             if (__builtin_expect(special_apc_pending(me), 0)) { run_special_apcs(me); continue; }
@@ -2912,7 +2925,8 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 if (!dl.armed) {
                     wait_deadline_init(&dl, timeout_rel);
                 } else if (wait_deadline_expired(&dl, false)) {
-                    if (poll & POLL_TIMER) timers_look(objs, count);   /* (due before the limit, and this thread was busy: a special APC) */
+                    if (poll & POLL_TIMER) timers_look(objs, count, stops);   /* (due before the limit, and this thread was busy: a special APC) */
+                    if (__atomic_load_n(&tt_stops, __ATOMIC_ACQUIRE) != stops) continue;   /* (just suspended: it was not given what came) */
                     q_claim(&q, Q_TIMEOUT);
                     continue;
                 }
@@ -2932,7 +2946,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
             __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
             if (has_timeout && !slice && r != 0 && ms_errno() == ETIMEDOUT && wait_deadline_expired(&dl, true)) timed_out = true;
             if (slice && (poll & POLL_TIMER)) {
-                timer_due = timers_look(objs, count);   /* (hands a due one to its waiters, this wait too) */
+                timer_due = timers_look(objs, count, stops);   /* (hands a due one to its waiters, this wait too) */
                 if (timer_due == INT64_MAX) poll &= ~(uint32_t)POLL_TIMER;
             }
             if (slice && !all) for (DWORD i = 0; i < count && __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING; i++) any_try(&q, i);
@@ -4776,7 +4790,7 @@ static void timer_expire_locked(tt_object *o, int64_t now)
 }
 /* A timer that is not on the list (sock_ev_dirty): makes it expire when it is due. When it is due next; INT64_MAX: it does not
  * run, or from now on the timer thread watches it */
-static WINAPI __attribute__((noinline)) int64_t timer_look(tt_object *o)
+static WINAPI __attribute__((noinline)) int64_t timer_look(tt_object *o, uint32_t stops)
 {
     if (!__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE)) return INT64_MAX;
     int64_t next = INT64_MAX;
@@ -4791,8 +4805,11 @@ static WINAPI __attribute__((noinline)) int64_t timer_look(tt_object *o)
             s->due += missed * pns;
             timer_expire_locked(o, now);
             expired = true;
-            tt_obj_wake_locked(o);
-            if (missed && !s->signaled) {   /* the first one was for a waiter (a suspended one), the others are still to be had */
+            /* (suspended in its wait meanwhile: that looks at all its objects next and takes the lowest index) */
+            if (tt_stops == stops || o->wait_head != o->wait_tail) tt_obj_wake_locked(o);
+            /* the first one was for a waiter (a busy one), the others are still to be had. Not when this thread was suspended in its wait
+             * meanwhile: nobody took the first one, so they are one signal (a stop cannot come under the lock) */
+            if (missed && !s->signaled && tt_stops == stops) {
                 __atomic_store_n(&s->signaled, true, __ATOMIC_RELAXED);
                 tt_obj_wake_locked(o);
             }
