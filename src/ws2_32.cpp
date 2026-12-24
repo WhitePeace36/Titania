@@ -884,17 +884,23 @@ int tt_ws2::status_wsa(DWORD st)
 int tt_ws2::ep_fd = -1, tt_ws2::ep_wake = -1, tt_ws2::nt_fd = -1;
 static int et_fd = -1;
 static void ev_et_drain();
-static __thread bool on_reactor_thread;
+static constexpr int REACTOR_THREADS = 4;
+static __thread uint8_t reactor_slot;          /* 0: app thread, 1..REACTOR_THREADS: reactor thread (1 + id) */
+static inline bool is_reactor_thread() { return reactor_slot != 0; }
 static pthread_mutex_t rel_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<tt_object *> rel_list;   /* references dropped by the reactor after its current batch */
-static uint32_t rel_pending;                /* atomic gate: 1 while rel_list is non-empty */
+static std::vector<tt_object *> rel_incoming, rel_active;   /* 2-epoch quiescent deferred releases across shared ep_fd reactors */
+static uint32_t rel_pending;                /* atomic gate: 1 while rel_incoming or rel_active is non-empty */
+static uint32_t rel_seen, rel_epoch;        /* rel_epoch: futex word bumped when an epoch activates/completes */
+static uint32_t reactor_active_mask = 1u;   /* bitmask of started reactor threads (bit id) */
+static uint32_t armed_total;                /* atomic count of sockets ever armed; extra reactors start lazily at >= 2 */
 
 static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vector<afd_poll *> &pout);
 /* operations taken off their queues (reactor ops, AFD polls, IP Helper address-change notes) and not
  * finished yet: cancelling and closing wait for them, as Windows has an I/O's completion before
  * CancelIoEx/closesocket of it returns (bug: the OVERLAPPED was written after closesocket had returned
- * and the program had freed it). Plain count of active finishers; waiters sleep on its futex word. */
-alignas(64) static uint32_t finishing;
+ * and the program had freed it). Sharded per reactor slot to avoid cross-core cache-line bouncing. */
+struct alignas(64) finish_count { uint32_t n; };
+static finish_count finishing[1 + REACTOR_THREADS];
 /* bit 31: somebody sleeps. The finisher that finds it takes it away and wakes all, and who still has to wait sets it again
  * (bug: a count beside the word. A thread ended in its sleep never took itself off, and every finisher in the process made
  * a system call from then on). */
@@ -902,70 +908,174 @@ static constexpr uint32_t FINISHING_WAIT = 0x80000000u;
 static __thread uint32_t finishing_self;
 /* begin and end run on the same thread; the span between is a no-suspend region: a finisher suspended
  * or terminated in it held every closesocket/CancelIo in the process (wait_finishing) */
-void tt_ws2::finishing_begin() { tt_nosuspend_enter(); finishing_self++; __atomic_add_fetch(&finishing, 1, __ATOMIC_SEQ_CST); }
+void tt_ws2::finishing_begin() { tt_nosuspend_enter(); finishing_self++; __atomic_add_fetch(&finishing[reactor_slot].n, 1, __ATOMIC_SEQ_CST); }
 void tt_ws2::finishing_end()
 {
     finishing_self--;
-    if (__builtin_expect(__atomic_sub_fetch(&finishing, 1, __ATOMIC_SEQ_CST) & FINISHING_WAIT, 0)) {
-        __atomic_and_fetch(&finishing, ~FINISHING_WAIT, __ATOMIC_SEQ_CST);
-        syscall(SYS_futex, &finishing, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+    uint32_t *n = &finishing[reactor_slot].n;
+    if (__builtin_expect(__atomic_sub_fetch(n, 1, __ATOMIC_SEQ_CST) & FINISHING_WAIT, 0)) {
+        __atomic_and_fetch(n, ~FINISHING_WAIT, __ATOMIC_SEQ_CST);
+        syscall(SYS_futex, n, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+    }
+    tt_nosuspend_leave();
+}
+static void wait_finish_slot(uint32_t *n, uint32_t self)
+{
+    uint32_t v = __atomic_load_n(n, __ATOMIC_SEQ_CST);
+    if ((v & ~FINISHING_WAIT) <= self) return;
+    tt_nosuspend_enter();
+    while (((v = __atomic_load_n(n, __ATOMIC_SEQ_CST)) & ~FINISHING_WAIT) > self) {
+        if (!(v & FINISHING_WAIT) && !__atomic_compare_exchange_n(n, &v, v | FINISHING_WAIT, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        syscall(SYS_futex, n, FUTEX_WAIT_PRIVATE, v | FINISHING_WAIT, nullptr, nullptr, 0);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     }
     tt_nosuspend_leave();
 }
 static void wait_finishing()
 {
-    if (on_reactor_thread) return;
+    if (is_reactor_thread()) return;
     uint32_t self = finishing_self;
-    uint32_t v = __atomic_load_n(&finishing, __ATOMIC_SEQ_CST);
-    if ((v & ~FINISHING_WAIT) <= self) return;
-    tt_nosuspend_enter();
-    while (((v = __atomic_load_n(&finishing, __ATOMIC_SEQ_CST)) & ~FINISHING_WAIT) > self) {
-        if (!(v & FINISHING_WAIT) && !__atomic_compare_exchange_n(&finishing, &v, v | FINISHING_WAIT, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        syscall(SYS_futex, &finishing, FUTEX_WAIT_PRIVATE, v | FINISHING_WAIT, nullptr, nullptr, 0);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-    }
-    tt_nosuspend_leave();
+    for (int i = 0; i < 1 + REACTOR_THREADS; i++)
+        wait_finish_slot(&finishing[i].n, i == 0 ? self : 0);
 }
 void tt_ws2::wait_reactor_finishing() { wait_finishing(); }
-static void *reactor(void *)
+
+static const int ws2_test_delay_ms = [] {
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *d = getenv("TT_TEST_WS2_DELAY_FIRST_MS");
+    return h && !strcmp(h, "1") && d ? atoi(d) : 0;
+}();
+static uint32_t ws2_test_delay_used;
+static inline void run_sock_event(tt_sock *s, uint32_t ev, std::vector<done_op> &done, std::vector<afd_poll *> &pdone)
 {
-    on_reactor_thread = true;
+    pthread_mutex_lock(&s->m);
+    if (s->closed || !s->armed) { pthread_mutex_unlock(&s->m); return; }
+    if (s->rx_busy) {
+        /* Another reactor thread is finishing an earlier op on this socket; defer to preserve strict per-socket FIFO order */
+        s->rx_pending |= ev;
+        pthread_mutex_unlock(&s->m);
+        return;
+    }
+    s->rx_busy = true;
+    for (;;) {
+        if (!s->closed && s->armed) process(s, ev, done, pdone);
+        bool has_done = !done.empty();
+        if (has_done) finishing_begin();   /* (under s->m: whoever finds the queue empty sees it) */
+        if (!has_done && !s->rx_pending) { s->rx_busy = false; pthread_mutex_unlock(&s->m); break; }
+        pthread_mutex_unlock(&s->m);
+        if (has_done) {
+            if (__builtin_expect(ws2_test_delay_ms > 0, 0) && !__atomic_exchange_n(&ws2_test_delay_used, 1u, __ATOMIC_ACQ_REL)) {
+                struct timespec ts = { ws2_test_delay_ms / 1000, (long)(ws2_test_delay_ms % 1000) * 1000000L };
+                nanosleep(&ts, nullptr);
+            }
+            for (done_op &d : done) finish(d.op, d.status, false);
+            done.clear();
+            finishing_end();
+        }
+        afd_finish(pdone);
+        pthread_mutex_lock(&s->m);
+        if (!s->rx_pending) { s->rx_busy = false; pthread_mutex_unlock(&s->m); break; }
+        ev = s->rx_pending;
+        s->rx_pending = 0;
+    }
+}
+static void rel_quiescent(int id, uint32_t *my_ep)
+{
+    std::vector<tt_object *> to_free;
+    bool wake_peers = false;
+    uint32_t wait_ep = 0;
+    {
+        tt::ScopedLock l(rel_lock);
+        uint32_t mask = __atomic_load_n(&reactor_active_mask, __ATOMIC_ACQUIRE);
+        if (rel_active.empty() && !rel_incoming.empty()) {
+            rel_active.swap(rel_incoming);
+            rel_seen = 0;
+            __atomic_add_fetch(&rel_epoch, 1u, __ATOMIC_RELEASE);
+        }
+        if (!rel_active.empty()) {
+            uint32_t ep = __atomic_load_n(&rel_epoch, __ATOMIC_RELAXED);
+            if (*my_ep != ep) { *my_ep = ep; rel_seen |= (1u << id); }
+            if ((rel_seen & mask) == mask) {
+                to_free.swap(rel_active);
+                if (!rel_incoming.empty()) {
+                    rel_active.swap(rel_incoming);
+                    rel_seen = 0;
+                } else {
+                    __atomic_store_n(&rel_pending, 0u, __ATOMIC_RELEASE);
+                    uint64_t v; ssize_t r = read(ep_wake, &v, 8); (void)r;
+                }
+                __atomic_add_fetch(&rel_epoch, 1u, __ATOMIC_RELEASE);
+                wake_peers = true;
+            } else {
+                wait_ep = ep;
+            }
+        } else {
+            __atomic_store_n(&rel_pending, 0u, __ATOMIC_RELEASE);
+            uint64_t v; ssize_t r = read(ep_wake, &v, 8); (void)r;
+        }
+    }
+    if (wake_peers) syscall(SYS_futex, &rel_epoch, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+    for (tt_object *o : to_free) tt_object_release(o);
+    if (wait_ep) {
+        struct timespec ts = { 0, 200000 };
+        syscall(SYS_futex, &rel_epoch, FUTEX_WAIT_PRIVATE, wait_ep, &ts, nullptr, 0);
+    }
+}
+static void *reactor(void *arg);
+static void extra_reactors_start(int from, int to)
+{
+    pthread_attr_t a; pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, 256 << 10);
+    for (int i = from; i < to; i++) {
+        pthread_t t;
+        if (pthread_create(&t, &a, reactor, (void *)(intptr_t)i) == 0) {
+            tt::ScopedLock l(rel_lock);
+            __atomic_or_fetch(&reactor_active_mask, 1u << i, __ATOMIC_RELEASE);
+        }
+    }
+    pthread_attr_destroy(&a);
+}
+static void *reactor(void *arg)
+{
+    int id = (int)(intptr_t)arg;
+    reactor_slot = (uint8_t)(1 + id);
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, nullptr);   /* faster system calls: process.cpp, thread_trampoline */
-    pthread_setname_np(pthread_self(), "tt-sockets");   /* (scheduler rules such as ananicy's can find it, as tt-io_uring) */
-    epoll_event evs[64];
+    char nm[16];
+    if (id == 0) snprintf(nm, sizeof nm, "tt-sockets");
+    else snprintf(nm, sizeof nm, "tt-sockets-%d", id);
+    pthread_setname_np(pthread_self(), nm);   /* (scheduler rules such as ananicy's can find it, as tt-io_uring) */
+    epoll_event evs[16];
     std::vector<done_op> done;
     std::vector<afd_poll *> pdone;
+    uint32_t my_rel_epoch = 0;
+    int extras_stage = (id == 0) ? 0 : 2;   /* 0: 1 reactor, 1: 2 reactors (>=2 sockets), 2: 4 reactors (>=6 sockets) */
     for (;;) {
         int wait = afd_timeouts(pdone);
         afd_finish(pdone);   /* (the ones whose time is over, before this thread sleeps) */
-        int n = epoll_wait(ep_fd, evs, 64, wait);
+        int n = epoll_wait(ep_fd, evs, 16, wait);
         if (n < 0) {   /* keep serving: a dead reactor left every queued OVERLAPPED pending for good */
             if (errno != EINTR) { TT_TRACE("winsock reactor: epoll_wait failed: errno %d\n", errno); poll(nullptr, 0, 10); }
             continue;
         }
+        if (extras_stage < 2) {
+            uint32_t armed = __atomic_load_n(&armed_total, __ATOMIC_ACQUIRE);
+            if (extras_stage == 0 && armed >= 2u) { extras_stage = 1; extra_reactors_start(1, 2); }
+            if (extras_stage == 1 && armed >= 6u) { extras_stage = 2; extra_reactors_start(2, REACTOR_THREADS); }
+        }
         for (int i = 0; i < n; i++) {
-            if (!evs[i].data.ptr) { uint64_t v; ssize_t r = read(ep_wake, &v, 8); (void)r; continue; }
+            if (!evs[i].data.ptr) {
+                tt::ScopedLock l(rel_lock);
+                if (!__atomic_load_n(&rel_pending, __ATOMIC_RELAXED)) { uint64_t v; ssize_t r = read(ep_wake, &v, 8); (void)r; }
+                continue;
+            }
             if (evs[i].data.ptr == &nt_fd) { notify_drain(); continue; }
             if (evs[i].data.ptr == &et_fd) { ev_et_drain(); continue; }
             tt_sock *s = (tt_sock *)evs[i].data.ptr;   /* alive: its registration reference is released after this batch at the earliest */
-            pthread_mutex_lock(&s->m);
-            if (!s->closed && s->armed) process(s, evs[i].events, done, pdone);
-            bool has_done = !done.empty();
-            if (has_done) finishing_begin();   /* (under s->m: whoever finds the queue empty sees it) */
-            pthread_mutex_unlock(&s->m);
-            if (has_done) {
-                for (done_op &d : done) finish(d.op, d.status, false);
-                done.clear();
-                finishing_end();
-            }
-            afd_finish(pdone);
+            run_sock_event(s, evs[i].events, done, pdone);
         }
-        while (__builtin_expect(__atomic_load_n(&rel_pending, __ATOMIC_ACQUIRE), 0)) {
-            std::vector<tt_object *> rel;
-            { tt::ScopedLock l(rel_lock); rel.swap(rel_list); __atomic_store_n(&rel_pending, 0u, __ATOMIC_RELEASE); }
-            for (tt_object *o : rel) tt_object_release(o);
-        }
+        if (__builtin_expect(__atomic_load_n(&rel_pending, __ATOMIC_ACQUIRE), 0))
+            rel_quiescent(id, &my_rel_epoch);
     }
     return nullptr;
 }
@@ -1002,13 +1112,10 @@ bool tt_ws2::reactor_ensure()
 }
 void tt_ws2::defer_release(tt_object *o)
 {
-    uint32_t prev;
-    {
-        tt::ScopedLock l(rel_lock);
-        rel_list.push_back(o);
-        prev = __atomic_exchange_n(&rel_pending, 1u, __ATOMIC_ACQ_REL);
-    }
-    if (!on_reactor_thread && prev == 0) {
+    tt::ScopedLock l(rel_lock);
+    rel_incoming.push_back(o);
+    uint32_t prev = __atomic_exchange_n(&rel_pending, 1u, __ATOMIC_ACQ_REL);
+    if (prev == 0 && (!is_reactor_thread() || __atomic_load_n(&reactor_active_mask, __ATOMIC_ACQUIRE) != 1u)) {
         uint64_t one = 1; ssize_t r = write(ep_wake, &one, 8); (void)r;
     }
 }
@@ -1191,6 +1298,8 @@ int tt_ws2::update_interest(tt_sock *s)
     if (!s->in_epoll) {
         __atomic_add_fetch(&s->o->refs, 1, __ATOMIC_ACQ_REL);
         s->in_epoll = true;
+        if (__atomic_load_n(&armed_total, __ATOMIC_RELAXED) < 6u)
+            __atomic_add_fetch(&armed_total, 1u, __ATOMIC_RELEASE);
     }
     s->armed = want;
     return 0;
@@ -1368,7 +1477,7 @@ void tt_ws2::close_sock_fd(int fd, bool may_block)
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     }
-    if (!may_block || on_reactor_thread) {
+    if (!may_block || is_reactor_thread()) {
         linger lg = {}; socklen_t l = sizeof lg;
         if (!getsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, &l) && lg.l_onoff && lg.l_linger) {
             lg = {};
@@ -1497,7 +1606,7 @@ int tt_ws2::attempt_xmit(tt_sock *s, sock_op *op, DWORD *st)
 {
     int fd = s->o->u.file.fd;
     if (s->snd_buf && !drain_snd_buf_locked(s, fd)) return 0;
-    const size_t max_sf = on_reactor_thread ? (64u << 10) : (1u << 20);
+    const size_t max_sf = is_reactor_thread() ? (64u << 10) : (1u << 20);
     size_t sf_sent = 0;
     while (op->seg < op->segs.size()) {
         xmit_seg &x = op->segs[op->seg];
@@ -2319,27 +2428,39 @@ static void release_op_acc(sock_op *op)
     if (lo) tt_object_release(lo);
     tt_object_release(acc);
 }
-static pthread_mutex_t g_sock_issuer_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<uint64_t, std::unordered_map<tt_object *, uint32_t>> g_sock_issuer_ops;
-static uint32_t g_sock_issuer_total;
+struct issuer_entry { uint64_t issuer; tt_object *owner; uint32_t count; };
+struct alignas(64) issuer_shard {
+    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<issuer_entry> entries;
+    uint32_t total = 0;
+};
+static issuer_shard g_issuer_shards[64];
 static void sock_issuer_inc(uint64_t issuer, tt_object *owner)
 {
     if (!issuer || !owner) return;
-    tt::ScopedLock l(g_sock_issuer_lock);
-    g_sock_issuer_ops[issuer][owner]++;
-    __atomic_add_fetch(&g_sock_issuer_total, 1u, __ATOMIC_RELEASE);
+    issuer_shard &sh = g_issuer_shards[issuer & 63u];
+    tt::ScopedLock l(sh.m);
+    for (issuer_entry &e : sh.entries) {
+        if (e.issuer == issuer && e.owner == owner) { e.count++; __atomic_add_fetch(&sh.total, 1u, __ATOMIC_RELEASE); return; }
+    }
+    sh.entries.push_back({ issuer, owner, 1u });
+    __atomic_add_fetch(&sh.total, 1u, __ATOMIC_RELEASE);
 }
 static void sock_issuer_dec(uint64_t issuer, tt_object *owner)
 {
     if (!issuer || !owner) return;
-    tt::ScopedLock l(g_sock_issuer_lock);
-    auto it = g_sock_issuer_ops.find(issuer);
-    if (it != g_sock_issuer_ops.end()) {
-        auto oit = it->second.find(owner);
-        if (oit != it->second.end() && --oit->second == 0) it->second.erase(oit);
-        if (it->second.empty()) g_sock_issuer_ops.erase(it);
+    issuer_shard &sh = g_issuer_shards[issuer & 63u];
+    tt::ScopedLock l(sh.m);
+    for (size_t i = 0; i < sh.entries.size(); i++) {
+        if (sh.entries[i].issuer == issuer && sh.entries[i].owner == owner) {
+            if (--sh.entries[i].count == 0) {
+                sh.entries[i] = sh.entries.back();
+                sh.entries.pop_back();
+            }
+            break;
+        }
     }
-    __atomic_sub_fetch(&g_sock_issuer_total, 1u, __ATOMIC_RELEASE);
+    __atomic_sub_fetch(&sh.total, 1u, __ATOMIC_RELEASE);
 }
 void tt_ws2::discard(sock_op *op)
 {
@@ -3039,15 +3160,14 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
 bool tt_sock_synchronous(tt_object *o) { return o->u.file.sock->sync_io; }
 void tt_sock_cancel_thread(tt_thread *t)
 {
-    if (!t || !t->serial || !__atomic_load_n(&g_sock_issuer_total, __ATOMIC_ACQUIRE)) return;
+    if (!t || !t->serial) return;
+    issuer_shard &sh = g_issuer_shards[t->serial & 63u];
+    if (!__atomic_load_n(&sh.total, __ATOMIC_ACQUIRE)) return;
     std::vector<tt_object *> snap;
     {
-        tt::ScopedLock l(g_sock_issuer_lock);
-        auto it = g_sock_issuer_ops.find(t->serial);
-        if (it == g_sock_issuer_ops.end()) return;
-        snap.reserve(it->second.size());
-        for (const auto &kv : it->second)
-            if (tt_object_try_ref(kv.first)) snap.push_back(kv.first);
+        tt::ScopedLock l(sh.m);
+        for (const issuer_entry &e : sh.entries)
+            if (e.issuer == t->serial && tt_object_try_ref(e.owner)) snap.push_back(e.owner);
     }
     for (tt_object *o : snap) {
         /* Win11 (Vista+): overlapped I/O on an IOCP-bound socket survives thread exit (only non-IOCP I/O cancels). */

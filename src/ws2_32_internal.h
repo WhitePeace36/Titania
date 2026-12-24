@@ -190,6 +190,8 @@ struct alignas(64) tt_sock {
     bool quiet = false;                        /* the last event changed nothing: wait for the app */
     bool closed = false;
     bool in_epoll = false;                     /* registered in ep_fd (holds an object reference until DEL on teardown/reuse) */
+    bool rx_busy = false;                      /* a reactor thread is inside process/finish for this socket (m) */
+    uint32_t rx_pending = 0;                   /* epoll events deferred while rx_busy was set, preserving per-socket FIFO (m) */
     bool in_ev_et = false;                     /* registered in et_fd (EPOLLET) for WSAEventSelect FD_ACCEPT/FD_READ re-fire */
     uint32_t ev_last_in = 0;                   /* last observed listen backlog / FIONREAD for et_fd growth check (m) */
     bool fd_swapped = false;                   /* fd replaced while in epoll: discard any stale event from the old fd (m) */
