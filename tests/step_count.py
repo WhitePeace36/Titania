@@ -5,12 +5,15 @@
 # F0, or xchg with memory): how every lock, reader counter and reference count is taken. "int3; jmp +4; 'SAME'" with a
 # number in ecx: eax = the addresses that each of the last ecx parts wrote so, whatever thread they ran on: what threads
 # doing this at the same time would fight for. STEP_LOG=1 prints the instructions and their addresses.
+# STEP_NO_VDSO=1: the vDSO's functions run at full speed and are not counted: how long they are depends on the PC's clock source, and
+# those of kvm-clock never end when they are stepped (they begin again whenever the kernel has updated its clock meanwhile).
 # The exit code is CMD's. Used by test_readers_1440.
 import ctypes, os, signal, struct, sys
 
-TRACEME, CONT, SINGLESTEP, GETREGS, SETREGS, SETOPTIONS = 0, 7, 9, 12, 13, 0x4200
+TRACEME, CONT, SINGLESTEP, GETREGS, SETREGS, SETOPTIONS, POKEUSER = 0, 7, 9, 12, 13, 0x4200, 6
+DEBUGREG = 848   # u_debugreg in struct user
 OPTS = 0x2 | 0x4 | 0x8 | 0x10   # follow fork, vfork, clone and exec
-RAX, RCX, RDX, RIP, CS = 10, 11, 12, 16, 17   # places in user_regs_struct, for 32-bit programs too
+RAX, RCX, RDX, RIP, CS, RSP = 10, 11, 12, 16, 17, 19   # places in user_regs_struct, for 32-bit programs too
 NUMBERED = [10, 11, 12, 5, 19, 4, 13, 14, 9, 8, 7, 6, 3, 2, 1, 0]   # the registers as instructions number them
 WALL = 0x40000000
 libc = ctypes.CDLL(None, use_errno=True)
@@ -37,11 +40,32 @@ def operand(r, b, after):   # the memory address of instruction b (without prefi
     elif mod == 2 or base == 5 and mod == 0: at += struct.unpack_from("<i", b, i)[0]
     return at & (0xffffffffffffffff if r[CS] == 0x33 else 0xffffffff)
 
+def vdso(tid):   # its addresses
+    if not os.environ.get("STEP_NO_VDSO"): return range(0)
+    with open("/proc/%d/maps" % tid) as f:
+        return next((range(*(int(x, 16) for x in l.split()[0].split("-"))) for l in f if l.endswith("[vdso]\n")), range(0))
+
+def run_to_return(tid, mem):   # tid has just entered a function; False: it ended meanwhile
+    size = 8 if regs[CS] == 0x33 else 4
+    back = int.from_bytes(os.pread(mem, size, regs[RSP]), "little")
+    sig = 0
+    libc.ptrace(POKEUSER, tid, DEBUGREG, back)       # a debug register: other threads pass there too
+    libc.ptrace(POKEUSER, tid, DEBUGREG + 7 * 8, 1)
+    while True:
+        libc.ptrace(CONT, tid, None, sig)
+        _, st = os.waitpid(tid, WALL)
+        if not os.WIFSTOPPED(st): return False
+        libc.ptrace(GETREGS, tid, None, regs)
+        if os.WSTOPSIG(st) == signal.SIGTRAP and regs[RIP] == back: break
+        sig = os.WSTOPSIG(st)
+    libc.ptrace(POKEUSER, tid, DEBUGREG + 7 * 8, 0)
+    return True
+
 parts = []
 def count(tid):   # tid stands behind the first mark: steps until the second one, then answers in eax and edx
     steps = locked = sig = 0
     wrote, last = set(), None
-    mem = os.open("/proc/%d/mem" % tid, os.O_RDONLY)
+    mem, fast = os.open("/proc/%d/mem" % tid, os.O_RDONLY), vdso(tid)
     while True:
         libc.ptrace(SINGLESTEP, tid, None, sig)
         _, st = os.waitpid(tid, WALL)
@@ -49,6 +73,7 @@ def count(tid):   # tid stands behind the first mark: steps until the second one
         sig = 0 if os.WSTOPSIG(st) == signal.SIGTRAP else os.WSTOPSIG(st)
         if sig: continue
         libc.ptrace(GETREGS, tid, None, regs)
+        if regs[RIP] in fast and not run_to_return(tid, mem): os.close(mem); return 0
         pc = regs[RIP]
         if last:
             wrote.add(operand(*last, pc))

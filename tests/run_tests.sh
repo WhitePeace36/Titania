@@ -4833,6 +4833,8 @@ run "test_env_start_1440 names (ENV-15: a Linux user name that ends in dots or b
 if bwrap --dev-bind / / true 2>/dev/null; then
     run "test_env_start_1440 home (ENV-8: without HOME the prefix is in the home folder of the user database, never in /tmp; without that a message and exit code 2)" "ENV START 1440 OK" sh ../../tests/env_start_1440.sh ../titania home
 else skip "test_env_start_1440 home" "bwrap is missing or cannot make a namespace here"; fi
+run "test_hot_calls_1440 clock (HOT-7: QueryPerformanceCounter, GetTickCount, timeGetTime and the precise system time without the time stamp counter: Titania's own instructions counted, not the vDSO's)" "HOT CALLS clock OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 STEP_NO_VDSO=1 TITANIA_TEST_SUSPEND_OFFSET_MS=1 python3 -I ../../tests/step_count.py ../titania test_hot_calls_1440.exe clock
+run "muldiv64 (src/util/muldiv64.h: the products and divisions of the clock on the time stamp counter, in parts on i386: the same to the last bit)" "MULDIV64 OK" ./muldiv64
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

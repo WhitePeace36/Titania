@@ -10533,3 +10533,10 @@ src/winmm_wave.cpp             ^test_sound_lost_1440 (waveout|record)\b
 src/mfsinks.cpp                ^test_sound_lost_1440 mf\b
 src/audio.cpp                  ^test_sound_lost_1440\b
 tests/test_sound_lost_1440.c   ^test_sound_lost_1440\b
+src/kernel32.cpp               ^test_hot_calls_1440 clock\b
+src/process.cpp                ^test_hot_calls_1440 clock\b
+src/util/host_clock.h          ^(test_hot_calls_1440 clock|test_clocks_1440)\b
+src/util/muldiv64.h            ^muldiv64\b
+tests/muldiv64_unix.cpp        ^muldiv64\b
+tests/test_hot_calls_1440.c    ^test_hot_calls_1440\b
+tests/step_count.py            ^test_hot_calls_1440 (clock|walk|memory)\b

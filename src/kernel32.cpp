@@ -9,6 +9,7 @@
 #include "console_session.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
+#include "util/host_clock.h"
 #include "util/muldiv64.h"
 #include "util/wow64_mirror.h"
 #include "nt_internal.h"
@@ -152,12 +153,13 @@ DWORD tt_set_last_nt_error(NTSTATUS s)
 
 typedef struct { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; } SYSTEMTIME;
 
-static uint64_t now_filetime(void) { return tt_now_ft100(); }
 extern uint64_t tt_qpc_tsc_mono0_ns;   /* kuser.cpp */
 #define TT_K32_NOSP __attribute__((no_stack_protector))
 #define TT_K32_AI inline __attribute__((always_inline))
-static WINAPI __attribute__((noinline, cold)) uint64_t ms_qpc_100ns_slow(void) { return tt_boottime_100ns(); }
-static WINAPI __attribute__((noinline, cold)) uint64_t ms_awake_100ns_slow(void) { return tt_monotonic_100ns(); }
+/* The kernel's clock, for each reading where the counter cannot be used (kvm-clock). Not cold: that is compiled for size, with a
+ * division for each reading */
+static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64_t ms_qpc_100ns_slow(void) { return tt_host_boottime_100ns(); }
+static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64_t ms_awake_100ns_slow(void) { return tt_host_monotonic_100ns(); }
 /* The updater writes: until it has. It can be interrupted there (bug: given up after 256 pauses). At most some 10 ms: a forked
  * process has no updater */
 static WINAPI __attribute__((noinline, cold)) bool ms_qpc_updated(void)
@@ -169,7 +171,11 @@ static WINAPI __attribute__((noinline, cold)) bool ms_qpc_updated(void)
     }
     return false;
 }
-static WINAPI __attribute__((noinline, cold)) uint64_t ms_now_filetime_slow(void) { return now_filetime(); }
+static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64_t ms_now_filetime_slow(void)
+{
+    tt_host_time t = tt_host_clock(CLOCK_REALTIME);
+    return tt_unix_sec_to_ft100(t.sec) + t.nsec / 100;
+}
 
 /* Per-thread monotonic QPC floor: guarantees zero single-thread regressions across fast/slow
  * fallback transitions or inter-core TSC skew at zero cross-core cache-line cost. Read and written in one piece, also on
