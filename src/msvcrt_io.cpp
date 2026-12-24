@@ -1594,7 +1594,7 @@ static CDECL size_t tt__fread_nolock(void *p, size_t size, size_t n, void *fp)
         got += k; left -= k; d += k;
     } else if (!(f.flag() & f.fl_read())) {
         if (f.flag() & f.fl_rw()) f.flag() |= f.fl_read();
-        else return 0;
+        else { f.flag() |= f.fl_err(); return 0; }   /* (Win11 26100, sweep341 none.*) */
     }
     if (left && !buffered(f)) alloc_buffer(f);
     while (left) {
