@@ -223,7 +223,10 @@ static void gcvt_close_up(char *buf, int len)
     while (tail < end) *p++ = *tail++;
     *p = 0;
 }
-static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits)
+extern "C" void tt_crt_invalid_or_end(void);   /* msvcrt.cpp */
+/* no_room: what a text too long for buf does beside ERANGE; ucrtbase.dll ends a program without a handler (Win11 26100, sweep241 gcvt.*,
+ * sweep280 _gcvt_in_locale) */
+static int gcvt_s(char *buf, size_t size, double number, int digits, void (*no_room)(void))
 {
     if (!buf || size == 0) {
         tt_crt_invalid_parameter();
@@ -232,7 +235,7 @@ static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits)
     }
     if (digits < 0 || (size_t)digits >= size) {
         buf[0] = 0;
-        tt_crt_invalid_parameter();
+        if (digits < 0) tt_crt_invalid_parameter(); else no_room();
         errno = ERANGE;
         return ERANGE;
     }
@@ -242,13 +245,15 @@ static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits)
     gcvt_close_up(text.data(), (int)text.size());
     if (need >= size || strlen(text.c_str()) >= size) {
         buf[0] = 0;
-        tt_crt_invalid_parameter();
+        no_room();
         errno = ERANGE;
         return ERANGE;
     }
     memcpy(buf, text.c_str(), text.size() < size ? text.size() + 1 : size);   /* (Windows writes one byte behind that size 7) */
     return 0;
 }
+static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits) { return gcvt_s(buf, size, number, digits, tt_crt_invalid_parameter); }
+static CDECL int ucrt__gcvt_s(char *buf, size_t size, double number, int digits) { return gcvt_s(buf, size, number, digits, tt_crt_invalid_or_end); }
 static CDECL char *tt__gcvt(double number, int digits, char *buf)
 {
     if (!buf) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
@@ -712,6 +717,7 @@ static CDECL WCHAR *tt_cgetws_fwd(WCHAR *s)
 }
 
 TT_EXPORTS("ucrtbase", ucrt_conio_ext,
+    { "_gcvt_s", (void *)ucrt__gcvt_s },
     { "_o__cgets_s", (void *)tt__cgets_s },
     { "_o__cgetws", (void *)tt_cgetws_fwd },
     { "_o__cgetws_s", (void *)tt__cgetws_s })

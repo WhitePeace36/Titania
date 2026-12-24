@@ -920,6 +920,7 @@ static CDECL int tt__wcslwr_s_l(WCHAR *s, size_t n, void *l) { return wcs_case(s
 /* ================================================================== numbers */
 
 extern "C" void tt_crt_invalid_parameter(void);
+extern "C" void tt_crt_invalid_or_end(void);   /* msvcrt.cpp */
 namespace {
 /* a result's errno as the CRT reports it: ERANGE for an overflow (+-HUGE_VAL) and for a value that
  * underflows to zero; a denormal result is no error (the host parser says ERANGE for it). An overflow is infinity in every
@@ -1027,7 +1028,13 @@ template <class C> size_t c99_span(const C *s, const C *dp, size_t dl, size_t &a
  * locale's decimal point (bug: a copy of up to 4096 characters of whatever followed, and no digit beyond them) */
 template <class T, bool keep_errno = false, class C> T c99_strto(const C *s, std::type_identity_t<C> **end, void *loc)
 {
-    if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; if (end) *end = nullptr; return 0; }
+    if (!s) {
+        /* a program without a handler ends here (Win11 26100, sweep241 errno.*); strtof, and _strtod_l with a locale: not recorded */
+        if (sizeof(T) == 8 && (keep_errno || !loc)) tt_crt_invalid_or_end(); else tt_crt_invalid_parameter();
+        errno = EINVAL;
+        if (end) *end = nullptr;
+        return 0;
+    }
     const C *dp;
     if constexpr (sizeof(C) == 1) dp = crt_decimal_point(loc); else dp = crt_decimal_point_w(loc);
     char small[128], *t = small, *te;

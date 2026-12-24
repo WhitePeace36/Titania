@@ -21,6 +21,8 @@
 #include <inttypes.h>
 #include <errno.h>
 
+namespace tt_crt { int crt_einval(int e = EINVAL); }   /* msvcrt.cpp: the invalid-parameter handler, then errno */
+using tt_crt::crt_einval;
 namespace {
 template <class F> F crt(const char *n) { return (F)tt_builtin_lookup("msvcrt", n); }
 int *crt_errno() { static auto f = crt<int *(CDECL *)(void)>("_errno"); return f(); }
@@ -158,7 +160,7 @@ static CDECL __attribute__((no_stack_protector)) int tt_wmemcpy_s(WCHAR *d, size
 /* ------------------------------------------------------------------ errors and time as text */
 static CDECL int tt__wcserror_s(WCHAR *buf, size_t n, int e)
 {
-    if (!buf || !n) return fail(EINVAL_);
+    if (!buf || !n) return crt_einval();
     const WCHAR *m = crt<WCHAR *(CDECL *)(int)>("_wcserror")(e);
     size_t l = tt_wcslen(m);
     if (l >= n) l = n - 1;                                   /* truncates, as strerror_s does */
@@ -168,7 +170,7 @@ static CDECL int tt__wcserror_s(WCHAR *buf, size_t n, int e)
 /* __wcserror_s: "prefix: message\n" (the user's text first, as _wperror prints it) */
 static CDECL int tt___wcserror_s(WCHAR *buf, size_t n, const WCHAR *prefix)
 {
-    if (!buf || !n) return fail(EINVAL_);
+    if (!buf || !n) return crt_einval();
     const WCHAR *m = crt<WCHAR *(CDECL *)(int)>("_wcserror")(*crt_errno());
     size_t o = 0;
     auto put = [&](const WCHAR *s) { for (; s && *s && o + 1 < n; s++) buf[o++] = *s; };
@@ -204,7 +206,7 @@ static inline void *aligned_meta_base(const void *p) { void *b; memcpy(&b, (cons
 static inline size_t aligned_meta_size(const void *p) { size_t n; memcpy(&n, (const uint8_t *)p - 2 * sizeof(void *), sizeof n); return n; }
 static CDECL void *tt__aligned_offset_malloc(size_t n, size_t al, size_t off)
 {
-    if (bad_align(al) || (off && off >= n)) { fail(EINVAL_); return nullptr; }
+    if (bad_align(al) || (off && off >= n)) { crt_einval(); return nullptr; }
     if (al < sizeof(void *)) al = sizeof(void *);
     size_t hdr = 2 * sizeof(void *);
     if (n > (size_t)-1 - al - hdr - sizeof(void *) || al > (size_t)-1 - hdr - sizeof(void *)) { fail(12 /* ENOMEM */); return nullptr; }   /* size math would wrap */
@@ -245,7 +247,7 @@ static CDECL void *tt__aligned_recalloc(void *p, size_t cnt, size_t sz, size_t a
 static CDECL size_t tt__aligned_msize(void *p, size_t al, size_t off)
 {
     (void)off;
-    if (!p || bad_align(al)) { fail(EINVAL_); return (size_t)-1; }
+    if (!p || bad_align(al)) { crt_einval(); return (size_t)-1; }
     return aligned_meta_size(p);
 }
 /* _heapmin: give free memory back to the system */
@@ -334,7 +336,7 @@ static CDECL int tt__getche(void) { int c = tt__getch_conio(); if (c >= 0) tt__p
 static CDECL unsigned short tt__getwche(void) { unsigned short c = tt__getwch(); if (c != 0xFFFF) tt__putwch(c); return c; }
 static CDECL int tt__cputs(const char *s)
 {
-    if (!s) { fail(EINVAL_); return -1; }
+    if (!s) { crt_einval(); return -1; }
     size_t n = strlen(s), off = 0;
     int fd = con_out();
     while (off < n) {
@@ -347,13 +349,13 @@ static CDECL int tt__cputs(const char *s)
 }
 static CDECL int tt__cputws(const WCHAR *s)
 {
-    if (!s) { fail(EINVAL_); return -1; }
+    if (!s) { crt_einval(); return -1; }
     for (; *s; s++) put_utf8(*s);
     return 0;
 }
 static CDECL char *tt__cgets(char *str)
 {
-    if (!str || (unsigned char)str[0] == 0) { fail(EINVAL_); return nullptr; }
+    if (!str || (unsigned char)str[0] == 0) { crt_einval(); return nullptr; }
     unsigned max_len = (unsigned char)str[0];
     char *buf = str + 2;
     unsigned len = 0;

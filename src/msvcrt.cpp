@@ -384,6 +384,13 @@ static CDECL void tt__invoke_watson(const WCHAR *a, const WCHAR *b, const WCHAR 
     if (tt_debug) tt_trace_exit("_invoke_watson", __builtin_return_address(0), NULL, 0xC0000409u);
     tt_exit_process(0xC0000409);
 }
+/* ucrtbase.dll: the handler, and without one the end of the program. For the calls that Windows was recorded to end at
+ * (win-26100-q1440, sweep241); the others still go on after tt_crt_invalid_parameter */
+extern "C" void tt_crt_invalid_or_end(void)
+{
+    if (tt_crt_tl_ip_handler() || __atomic_load_n(&crt_ip_handler, __ATOMIC_ACQUIRE)) tt_crt_invalid_parameter();
+    else tt__invoke_watson(NULL, NULL, NULL, 0, 0);
+}
 static CDECL int tt__crt_debugger_hook(int x) { return x; }
 static CDECL int tt__fpclass(double x) { switch (fpclassify(x)) { case FP_NAN: return 2; case FP_INFINITE: return signbit(x) ? 4 : 0x200; case FP_ZERO: return signbit(x) ? 0x20 : 0x40; case FP_SUBNORMAL: return signbit(x) ? 0x10 : 0x80; default: return signbit(x) ? 8 : 0x100; } }
 static CDECL int tt__isnan(double x) { return isnan(x); }
@@ -1766,21 +1773,38 @@ static void find_fill(void *out, find_layout L, bool wide, const crt_wfd &w)
     f.name = w.cFileName;
     find_store(out, L, wide, f);
 }
+/* the errno Microsoft documents for them (bug: ENOENT for everything); one that finds leaves it alone */
+static int find_failed(void)
+{
+    switch (tt_get_last_error()) {
+    case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: case ERROR_NO_MORE_FILES: errno = ENOENT; break;
+    case ERROR_NOT_ENOUGH_MEMORY: errno = ENOMEM; break;
+    default: errno = EINVAL;
+    }
+    return -1;
+}
 static intptr_t find_first(const WCHAR *spec, void *out, find_layout L, bool wide)
 {
+    if (!spec || !out) { crt_einval(); return -1; }
+    int saved = errno;
     static FindFirstFileW_fn ff = (FindFirstFileW_fn)tt_builtin_lookup("kernel32", "FindFirstFileW");
     crt_wfd w;
     HANDLE h = ff(spec, &w);
-    if (h == (HANDLE)(LONG_PTR)-1) { errno = ENOENT; return -1; }
+    if (h == (HANDLE)(LONG_PTR)-1) return find_failed();
     find_fill(out, L, wide, w);
+    errno = saved;
     return (intptr_t)h;
 }
 static int find_next(intptr_t h, void *out, find_layout L, bool wide)
 {
+    if (!out) { crt_einval(); return -1; }
+    int saved = errno;
     static FindNextFileW_fn fn = (FindNextFileW_fn)tt_builtin_lookup("kernel32", "FindNextFileW");
     crt_wfd w;
-    if (h == -1 || !fn((HANDLE)h, &w)) { errno = ENOENT; return -1; }
+    if (h == -1) { errno = ENOENT; return -1; }
+    if (!fn((HANDLE)h, &w)) return find_failed();
     find_fill(out, L, wide, w);
+    errno = saved;
     return 0;
 }
 static CDECL int tt__findclose(intptr_t h)
