@@ -3,6 +3,7 @@
 #include "process_internal.h"
 #include "console_session.h"
 #include "util/lock_for.h"
+#include "util/nosuspend.h"
 #include "util/rwlock.h"
 #include "util/sig_entry.h"
 #include "util/str_conv.h"
@@ -1440,9 +1441,11 @@ static void term_release_wait(tt_thread *t, uint64_t start)
 }
 /* t was stopped for good: if it was in ExitProcess and had not stopped the others yet, the next one there ends the process. (Bug: that
  * one waited for the ended thread, 5 s until the watchdog.) */
-static bool stopped_for_good(tt_thread *t, DWORD code)
+extern bool tt_thread_terminated_later(tt_thread *t, DWORD code);   /* sync.cpp */
+extern void tt_thread_told(tt_thread *t);
+static bool stopped_for_good(tt_thread *t, DWORD code, bool later = false)
 {
-    const bool own = tt_thread_terminated_at_exit(t, code);
+    const bool own = later ? tt_thread_terminated_later(t, code) : tt_thread_terminated_at_exit(t, code);
     pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
     if (tid) __atomic_compare_exchange_n(&shutdown_tid, &tid, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     return own;
@@ -1577,6 +1580,7 @@ static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
 /* everything but the drop from the live threads (no TEB needed) */
 static void terminate_thread(tt_thread *t, DWORD code)
 {
+    tt::NoSuspend whole;   /* (ended in the middle we would leave a handle that is never signalled) */
     pthread_mutex_lock(&suspend_lock);
     if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&suspend_lock); return; }
     bool killed = false;
@@ -1610,7 +1614,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
             term_release(t);
             term_release_wait(t, tt_monotonic_100ns());
             if (t == main_thread) { tt_thread_end_stamp(t, nullptr); tt_spawn_main_ending(t, code); }
-            teardown = !stopped_for_good(t, code);
+            teardown = !stopped_for_good(t, code, true);
         }
     }
     pthread_mutex_unlock(&suspend_lock);
@@ -1621,6 +1625,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
     }
     if (teardown) { extern void tt_stopped_stack_free(tt_thread *); tt_stopped_stack_free(t); }
     if (killed_running && t->tid) { extern void tt_user_attach_thread_exit(DWORD); tt_user_attach_thread_exit((DWORD)t->tid); }
+    if (teardown) tt_thread_told(t);
     if (t == main_thread) tt_spawn_main_ended(t->exit_code);   /* the parent's handle of it (its own code if it ended first) */
 }
 

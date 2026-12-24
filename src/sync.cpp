@@ -2106,7 +2106,7 @@ static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
         return m->owner == 0 || m->owner == tid;
     }
     case TT_OBJ_SEMAPHORE: return tt_sms(o)->count > 0;
-    case TT_OBJ_THREAD: return o->u.thread.t ? o->u.thread.t->finished : ms_rthread_ended(o);   /* (a child's primary thread: no tt_thread) */
+    case TT_OBJ_THREAD: return o->u.thread.t ? o->u.thread.t->finished == 1 : ms_rthread_ended(o);   /* (a child's primary thread: no tt_thread; 2: tt_thread_told) */
     case TT_OBJ_PROCESS: return o->u.process.exited;
     case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_SEQ_CST) != 0;   /* a wait does not take the packet (Dekker pair with iocp.cpp) */
     case TT_OBJ_FILE: {
@@ -2140,7 +2140,7 @@ static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_TIMER: return __atomic_load_n(&tt_tms(o)->signaled, __ATOMIC_RELAXED);
     case TT_OBJ_MUTEX: { pid_t ow = __atomic_load_n(&tt_mxs(o)->owner, __ATOMIC_RELAXED); return ow == 0 || ow == tid || o->sh; }
     case TT_OBJ_SEMAPHORE: return __atomic_load_n(&tt_sms(o)->count, __ATOMIC_RELAXED) > 0;
-    case TT_OBJ_THREAD: return o->u.thread.t ? __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_RELAXED) : ms_rthread_ended(o);
+    case TT_OBJ_THREAD: return o->u.thread.t ? __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_RELAXED) == 1 : ms_rthread_ended(o);
     case TT_OBJ_PROCESS: return __atomic_load_n(&o->u.process.exited, __ATOMIC_RELAXED);
     case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_RELAXED) != 0;
     case TT_OBJ_FILE: {
@@ -3898,7 +3898,7 @@ void tt_thread_told(tt_thread *t)
     if (o->wait_head) wake_locked(o);
     ounlock(o);
 }
-bool tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
+static bool thread_terminated(tt_thread *t, DWORD code, bool later)
 {
     /* A thread the suspender gave up waiting for (250 ms inside a no-suspend region, susp_in 2 or 4) still runs
      * Titania's code until it leaves the region: its wait blocks and its mutex list are its own until then, and it
@@ -3928,9 +3928,14 @@ bool tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
     if (tt_thread_end_of(t)->cpu) code = t->exit_code;
     tt_thread_end_stamp(t, nullptr);
     t->exit_code = code;
-    tt_thread_told(t);
+    if (later && !own) __atomic_store_n(&t->finished, 2, __ATOMIC_RELEASE);
+    else tt_thread_told(t);
     return own;
 }
+bool tt_thread_terminated_at_exit(tt_thread *t, DWORD code) { return thread_terminated(t, code, false); }
+/* TerminateThread: finished stays 2, "ended, its handle is not signalled yet", unless t ends itself (true); the caller calls
+ * tt_thread_told once nothing of t is left. As Windows (RUN28 JY 3): whoever waits for the handle finds its I/O cancelled and its stack free */
+bool tt_thread_terminated_later(tt_thread *t, DWORD code) { return thread_terminated(t, code, true); }
 
 /* ------------------------------------------------------------------ events / mutexes / semaphores */
 
