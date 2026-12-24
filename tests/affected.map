@@ -11250,3 +11250,11 @@ src/xwindow.cpp                 ^test_window_geom_1440\b
 src/hbroker.cpp                 ^test_window_geom_1440\b
 tests/test_window_geom_1440.c   ^test_window_geom_1440\b
 src/user32_geom.cpp             ^test_dinput_replug_1440 force\b
+# test_no_gpu_1440: no usable Vulkan driver; test_vk_submit_1440: keyed mutex releases, device groups
+src/amd_gpu.cpp               ^test_no_gpu_1440\b
+src/loader.cpp                ^test_no_gpu_1440\b
+src/vulkan.cpp                ^test_(no_gpu|vk_submit)_1440\b
+src/d3dkmt.cpp                ^test_vk_submit_1440\b
+tests/test_no_gpu_1440.c      ^test_no_gpu_1440\b
+tests/test_vk_submit_1440.c   ^test_vk_submit_1440\b
+tests/env_gpu_icd.c           ^test_(no_gpu|vk_submit)_1440\b

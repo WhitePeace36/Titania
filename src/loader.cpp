@@ -6305,6 +6305,7 @@ static bool lacks_load_config(tt_module *m)
     return !config.VirtualAddress && !config.Size && !pe_dir(m->base, 14)->VirtualAddress;
 }
 
+static void d3d_without_device(tt_module *m);   /* below, at steam_redirect */
 tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency)
 {
     DWORD dummy; if (!err) err = &dummy;
@@ -6631,6 +6632,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             /* Win11 26100 keeps LoadReason == LoadReasonDynamicLoad (4) for DONT_RESOLVE_DLL_REFERENCES. */
             if (sxs_redirect && m->ldr) __atomic_fetch_or(&m->ldr->Flags, LDRP_REDIRECTED, __ATOMIC_RELEASE);
             bool skip_imports = m->exe_as_library || steam_redirect(m, path);   /* Proton's lsteamclient bridge for the Windows Steam client */
+            if (!skip_imports) d3d_without_device(m);
             DWORD ierr = ERROR_MOD_NOT_FOUND, pre = 0;
             /* the TLS directory only where it will be used (review 116 F5): a program loaded as a library and the
              * redirected Steam client never register theirs, and Windows does not look at it for them either */
@@ -8244,6 +8246,43 @@ __attribute__((noinline, cold)) void tt_trace_exit(const char *what, const void 
     if (dump_diag) { extern void tt_diag_dump_open_files(const char *reason); tt_diag_dump_open_files(what); }
 }
 
+/* makes the function at `at` (12 bytes) another one, before the module's pages get their protection */
+static void jump_to(uint8_t *at, void *to)
+{
+#ifdef __x86_64__
+    at[0] = 0x48; at[1] = 0xB8; memcpy(at + 2, &to, 8); at[10] = 0xFF; at[11] = 0xE0;   /* movabs rax, to; jmp rax */
+#else
+    at[0] = 0xB8; memcpy(at + 1, &to, 4); at[5] = 0xFF; at[6] = 0xE0;                   /* mov eax, to; jmp eax */
+#endif
+}
+
+/* Without a Vulkan device DXVK ends the program in Direct3DCreate9 and faults in the second CreateDXGIFactory1, which D3D11CreateDevice
+ * and D3D12CreateDevice call too. Then, and only then, these functions fail before DXVK begins. */
+bool tt_vk_has_device(void);   /* amd_gpu.cpp: asks a child process, once (about 30 ms) */
+static WINAPI void *no_d3d(UINT) { return nullptr; }
+static WINAPI LONG no_d3d9ex(UINT, void **out) { if (out) *out = nullptr; return (LONG)0x8876086A; }   /* D3DERR_NOTAVAILABLE */
+static WINAPI LONG no_dxgi(const void */*riid*/, void **out) { if (out) *out = nullptr; return (LONG)0x80004005; }   /* what DXVK's first call says */
+static WINAPI LONG no_dxgi2(UINT, const void */*riid*/, void **out) { if (out) *out = nullptr; return (LONG)0x80004005; }
+static void d3d_without_device(tt_module *m)
+{
+    /* needs: DXVK goes to Vulkan, its d3d8.dll to d3d9.dll. A DLL without that text (SwiftShader) can do without a card */
+    static const struct { const char *dll, *name; void *fn; const char *needs; } entry[] = {
+        { "d3d8.dll", "Direct3DCreate8", (void *)no_d3d, "Direct3DCreate9" },
+        { "d3d9.dll", "Direct3DCreate9", (void *)no_d3d, "winevulkan.dll" }, { "d3d9.dll", "Direct3DCreate9Ex", (void *)no_d3d9ex, "winevulkan.dll" },
+        { "dxgi.dll", "CreateDXGIFactory", (void *)no_dxgi, "winevulkan.dll" }, { "dxgi.dll", "CreateDXGIFactory1", (void *)no_dxgi, "winevulkan.dll" },
+        { "dxgi.dll", "CreateDXGIFactory2", (void *)no_dxgi2, "winevulkan.dll" },
+    };
+    for (const auto &e : entry) {
+        if (strcmp(m->name, e.dll)) continue;
+        if (!memmem(m->base, m->size, e.needs, strlen(e.needs)) || tt_vk_has_device()) return;
+        static int said;
+        if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+            tt_log("Direct3D is not available: the %s-bit Vulkan driver of your graphics card is missing or finds no card\n", TT_64 ? "64" : "32");
+        uint8_t *at = (uint8_t *)find_export(m, e.name, 0, 0);
+        if (at && rva_in(m->size, (uint64_t)(at - m->base), 12)) jump_to(at, e.fn);
+    }
+}
+
 /* Proton's Steam integration: a Windows steamclient(64).dll or gameoverlayrenderer(64).dll gets a jump
  * at every export lsteamclient.dll also has (and at its entry point), so games talk to the Linux Steam
  * client through lsteamclient (src/unixlib.cpp hosts its Linux half). 64-bit: DllMain is not run;
@@ -8286,13 +8325,6 @@ bool tt_loader::steam_redirect(tt_module *m, const char *path)
         m->fwd_deps[m->nfwd_deps++] = ls;
     }
     const IMAGE_DATA_DIRECTORY *dd = pe_dir(m->base, DIR_EXPORT);
-    auto jump = [](uint8_t *at, void *to) {
-#ifdef __x86_64__
-        at[0] = 0x48; at[1] = 0xB8; memcpy(at + 2, &to, 8); at[10] = 0xFF; at[11] = 0xE0;   /* movabs rax, to; jmp rax */
-#else
-        at[0] = 0xB8; memcpy(at + 1, &to, 4); at[5] = 0xFF; at[6] = 0xE0;                   /* mov eax, to; jmp eax */
-#endif
-    };
     int n = 0;
     if (dd->Size && export_dir_ok(m->base, m->size, dd)) {
         IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)rva(m, dd->VirtualAddress);
@@ -8304,11 +8336,11 @@ bool tt_loader::steam_redirect(tt_module *m, const char *path)
             if (f >= dd->VirtualAddress && f < dd->VirtualAddress + dd->Size) continue;      /* a forwarder, not code */
             if (!rva_in(m->size, f, 12)) continue;
             void *to = find_export(ls, (const char *)rva(m, names[i]), 0, 0);
-            if (to) { jump(m->base + f, to); n++; }
+            if (to) { jump_to(m->base + f, to); n++; }
         }
     }
     void *m_ep = tt_module_entry(m), *ls_ep = tt_module_entry(ls);
-    if (m_ep && ls_ep) jump((uint8_t *)m_ep, ls_ep);
+    if (m_ep && ls_ep) jump_to((uint8_t *)m_ep, ls_ep);
     m->entry = NULL;                                       /* DllMain is not run */
     if (m->ldr) __atomic_store_n(&m->ldr->EntryPoint, (PVOID)NULL, __ATOMIC_RELEASE);
     m->steam_redirected = true;
