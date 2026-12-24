@@ -6140,6 +6140,7 @@ fi
 run "test_vm_hbroker_p2p3_1440 nonlaa (W11-3g: non-LAA VirtualAlloc2 LowestStartingAddress stays below 2 GiB and boundary 0x7FFF0000)" "TEST_VM_HBROKER_P2P3_1440 NONLAA OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vm_hbroker_p2p3_1440.exe nonlaa
 run "test_vm_hbroker_p2p3_1440 vqbatch (ANTI-13: batched cross-process VirtualQueryEx coherence and RPC speedup)" "TEST_VM_HBROKER_P2P3_1440 VQBATCH OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vm_hbroker_p2p3_1440.exe vqbatch
 run "test_vm_hbroker_p2p3_1440 turn (LPF-9: hbroker turn_enter/turn_leave waiter-gated condvar stress)" "TEST_VM_HBROKER_P2P3_1440 TURN OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vm_hbroker_p2p3_1440.exe turn
+run "test_win11_ordinals_1440 (WIN11-ORD-1: Win11 26100 pinned ordinals across 11 DLLs + SetMaxTouchpadSensitivity BOOL parity)" "TEST_WIN11_ORDINALS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_win11_ordinals_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

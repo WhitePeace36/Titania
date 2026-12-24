@@ -242,8 +242,8 @@ static void test_d2_ole_comctl_dwm_apiset(void *ro, void *noacc)
     HRESULT (WINAPI *pRegTh)(HWND, HWND, HANDLE *) = (void *)GetProcAddress(mdwm, "DwmRegisterThumbnail");
     HRESULT (WINAPI *pUnregTh)(HANDLE) = (void *)GetProcAddress(mdwm, "DwmUnregisterThumbnail");
     HRESULT (WINAPI *pQTh)(HANDLE, DWORD *) = (void *)GetProcAddress(mdwm, MAKEINTRESOURCEA(114));
-    HRESULT (WINAPI *pGetAs)(DWORD *) = (void *)GetProcAddress(mdwm, MAKEINTRESOURCEA(118));
-    HRESULT (WINAPI *pGetAsU)(DWORD *) = (void *)GetProcAddress(mdwm, MAKEINTRESOURCEA(119));
+    HRESULT (WINAPI *pGetAs)(DWORD *) = (void *)GetProcAddress(mdwm, "DwmpGetAssessment");
+    HRESULT (WINAPI *pGetAsU)(DWORD *) = (void *)GetProcAddress(mdwm, "DwmpGetAssessmentUsage");
     CHECK_AV(pAllocSD(0, NULL), "DwmpAllocateSecurityDescriptor(NULL) -> AV");
     MIL_MAT_T m = { 1, 0, 0, 1, 0, 0 };
     CHECK(pSetXf(0, NULL) == (HRESULT)0x80263001 && pSetXf(0, &m) == (HRESULT)0x80263001 && pGetXf(0, &m) == (HRESULT)0x80263001,

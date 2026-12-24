@@ -12121,3 +12121,10 @@ src/ntdll_vm.cpp                     ^test_vm_hbroker_p2p3_1440\b
 src/process.cpp                      ^test_vm_hbroker_p2p3_1440\b
 src/util/runtime_exe.h               ^test_vm_hbroker_p2p3_1440\b
 tests/test_vm_hbroker_p2p3_1440.c    ^test_vm_hbroker_p2p3_1440\b
+# test_win11_ordinals_1440: WIN11-ORD-1
+gen/gen_ordinals.py                  ^test_win11_ordinals_1440\b
+src/ordinals.inc                     ^test_win11_ordinals_1440\b
+src/user32_ui_ext.cpp                ^test_win11_ordinals_1440\b
+src/win32u_ext.cpp                   ^test_win11_ordinals_1440\b
+src/eat_grouped_sat.cpp              ^test_win11_ordinals_1440\b
+tests/test_win11_ordinals_1440.c     ^test_win11_ordinals_1440\b

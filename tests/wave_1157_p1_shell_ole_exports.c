@@ -496,9 +496,9 @@ static void test_dwmapi(void)
     HRESULT (WINAPI *pRegThumb)(HWND, HWND, HANDLE *) = (void *)GetProcAddress(m, "DwmRegisterThumbnail");
     HRESULT (WINAPI *pUnregThumb)(HANDLE) = (void *)GetProcAddress(m, "DwmUnregisterThumbnail");
     HRESULT (WINAPI *pQueryThumbType)(HANDLE, DWORD *) = (void *)GetProcAddress(m, MAKEINTRESOURCEA(114));
-    HRESULT (WINAPI *pGetAssess)(DWORD *) = (void *)GetProcAddress(m, MAKEINTRESOURCEA(118));
-    HRESULT (WINAPI *pGetAssessUse)(DWORD *) = (void *)GetProcAddress(m, MAKEINTRESOURCEA(119));
-    HRESULT (WINAPI *pSetAssessUse)(DWORD) = (void *)GetProcAddress(m, MAKEINTRESOURCEA(120));
+    HRESULT (WINAPI *pGetAssess)(DWORD *) = (void *)GetProcAddress(m, "DwmpGetAssessment");
+    HRESULT (WINAPI *pGetAssessUse)(DWORD *) = (void *)GetProcAddress(m, "DwmpGetAssessmentUsage");
+    HRESULT (WINAPI *pSetAssessUse)(DWORD) = (void *)GetProcAddress(m, "DwmpSetAssessmentUsage");
 
     CHECK(pAllocSD && pFreeSD && pSetXform && pGetXform && pRegThumb && pUnregThumb && pQueryThumbType);
     CHECK(pGetAssess && pGetAssessUse && pSetAssessUse);

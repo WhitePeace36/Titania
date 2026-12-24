@@ -60,22 +60,88 @@ EXTRA = {
                 (133, 'StrongNameTokenFromAssemblyEx'), (134, 'StrongNameTokenFromPublicKey'),
                 (135, 'TranslateSecurityAttributes'), (136, '_CorDllMain'), (139, '_CorImageUnloading'),
                 (140, '_CorValidateImage')],
+    # Win11 26100 recorded overrides & missing pinned ordinals (None drops stale Wine spec entries)
+    'dwmapi': [(115, 'DllGetClassObject'), (118, 'DwmDetachMilContent'), (119, 'DwmEnableBlurBehindWindow'),
+               (120, 'DwmEnableMMCSS'), (121, 'DwmExtendFrameIntoClientArea'), (125, 'DwmGetCompositionTimingInfo'),
+               (126, 'DwmGetGraphicsStreamClient'), (129, 'DwmGetGraphicsStreamTransformHint'),
+               (130, 'DwmGetTransportAttributes'), (133, 'DwmGetUnmetTabRequirements'),
+               (134, 'DwmGetWindowAttribute'), (183, 'DwmpUpdateProxyWindowForCapture')],
+    'msftedit': [(8, 'DisableOleinitCheck'), (9, 'RichEditANSIWndProc'), (10, 'RichEdit10ANSIWndProc')],
+    'oleaut32': [(o, None) for o in range(382, 400)] + [
+                 (444, 'OaEnablePerUserTLibRegistration'), (500, 'OACleanup')],
+    'oledlg': [(13, 'OleUIAddVerbMenuW'), (14, 'OleUIBusyW'), (15, 'OleUIChangeIconW'), (16, 'OleUIChangeSourceW'),
+               (17, 'OleUIConvertW'), (18, 'OleUIEditLinksW'), (19, 'OleUIInsertObjectW'),
+               (20, 'OleUIObjectPropertiesW'), (21, 'OleUIPasteSpecialW'), (22, 'OleUIPromptUserW')],
+    'shdocvw': [(106, 'AddUrlToFavorites'), (107, 'DllCanUnloadNow'), (108, 'DllGetClassObject'),
+                (109, 'DllGetVersion'), (132, 'HlinkFindFrame'), (157, 'SetShellOfflineState'),
+                (163, 'SHAddSubscribeFavorite')],
+    'shell32': [(14, 'SHStartNetConnectionDialogW'), (22, 'DAD_DragEnterEx2'), (80, 'SHOpenPropSheetW'),
+                (81, 'OpenAs_RunDLL'), (125, 'OpenAs_RunDLLA'), (133, 'OpenAs_RunDLLW'),
+                (135, 'PrepareDiscForBurnRunDllW'), (138, 'PrintersGetCommand_RunDLL'),
+                (139, 'PrintersGetCommand_RunDLLA'), (150, 'PrintersGetCommand_RunDLLW'),
+                (199, 'RealShellExecuteA'), (207, 'RealShellExecuteExA'), (208, 'RealShellExecuteExW'),
+                (226, 'RealShellExecuteW'), (228, 'SHHelpShortcuts_RunDLL'), (229, 'SHHelpShortcuts_RunDLLA'),
+                (231, 'SHSetFolderPathA'), (232, 'SHSetFolderPathW'), (238, 'SHHelpShortcuts_RunDLLW'),
+                (239, 'PathIsSlowW'), (240, 'PathIsSlowA'), (245, 'SHTestTokenMembership'),
+                (505, 'SHGetFolderPathEx'), (506, 'SHGetFolderPathW'), (507, 'SHGetIDListFromObject'),
+                (508, 'SHGetIconOverlayIndexA'), (509, 'SHGetIconOverlayIndexW'), (510, 'SHGetInstanceExplorer'),
+                (511, 'SHGetItemFromDataObject'), (512, 'SHGetItemFromObject'), (647, None),
+                (682, 'StgMakeUniqueName'), (750, 'SHGetAttributesFromDataObject'), (846, 'ILLoadFromStreamEx'),
+                (919, 'GetSystemPersistedStorageItemList'),
+                (920, 'CreateStorageItemFromPath_PartialTrustCaller'),
+                (921, 'CreateStorageItemFromShellItem_FullTrustCaller'),
+                (925, 'CreateStorageItemFromShellItem_FullTrustCaller_ForPackage'),
+                (929, 'CreateStorageItemFromShellItem_FullTrustCaller_ForPackage_WithProcessHandle'),
+                (931, 'CreateStorageItemFromShellItem_FullTrustCaller_UseImplicitFlagsAndPackage'),
+                (935, 'CreateStorageItemFromPath_FullTrustCaller'),
+                (936, 'CreateStorageItemFromPath_FullTrustCaller_ForPackage'),
+                (937, 'CStorageItem_GetValidatedStorageItemObject'),
+                (941, 'IsProcessAnExplorer'), (942, 'IsDesktopExplorerProcess'), (1217, None)],
     'shfolder': [(1, 'SHGetFolderPathA'), (2, 'SHGetFolderPathW')],
-    'uxtheme': [(139, 'IsDarkModeAllowedForApp')],
+    'shlwapi': [(553, 'IsInternetESCEnabled'), (567, 'SHPropertyBag_ReadStrAlloc'), (569, 'DelayLoadFailureHook'),
+                (570, 'SHPropertyBag_WriteBSTR'), (629, 'SHRegGetValueFromHKCUHKLM'),
+                (630, 'SHRegGetBoolValueFromHKCUHKLM')],
+    'user32': [(1795, 'GetAppCompatFlags2'), (2079, 'SetThreadCursorCreationScaling'),
+               (2675, 'ConvertToInterceptWindow'), (2676, 'IsInterceptWindow'),
+               (2683, 'GetCurrentMonitorTopologyId'), (2686, 'EnterMoveSizeLoop'),
+               (2688, 'RegisterTouchpadCapableThread'), (2689, 'RegisterTouchpadCapableWindow'),
+               (2690, 'CreateSyntheticPointerDevice2'), (2806, 'SetMaxTouchpadSensitivity')],
+    'uxtheme': [(120, 'GetUserColorPreference'), (121, 'GetColorFromPreference'), (139, 'IsDarkModeAllowedForApp')],
+    'ws2_32': [(100, 'WSASetEvent')],
     'wsock32': [(1000, 'WSApSetPostRoutine'), (1102, 'rcmd'), (1103, 'rexec'), (1104, 'rresvport'), (1105, 'sethostname'),
                 (1106, 'dn_expand'), (1115, 'GetNameByTypeA'), (1116, 'GetNameByTypeW'), (1130, 'NPLoadNameSpaces')],
     'xinput1_1': [(2, 'XInputGetState'), (3, 'XInputSetState'), (4, 'XInputGetCapabilities'),
                   (5, 'XInputEnable'), (6, 'XInputGetDSoundAudioDeviceGuids')],
     'xinput1_2': [(2, 'XInputGetState'), (3, 'XInputSetState'), (4, 'XInputGetCapabilities'),
                   (5, 'XInputEnable'), (6, 'XInputGetDSoundAudioDeviceGuids')],
-    'xinput9_1_0': [(2, 'XInputGetState'), (3, 'XInputSetState'), (4, 'XInputGetCapabilities'),
-                    (5, 'XInputGetDSoundAudioDeviceGuids')],
+    'xinput9_1_0': [(2, 'XInputGetCapabilities'), (3, 'XInputGetDSoundAudioDeviceGuids'),
+                    (4, 'XInputGetState'), (5, 'XInputSetState')],
 }
 # Arch-specific Win11 ordinals where x86-64 and i386 differ: dll -> (x64_rows, x86_rows)
 EXTRA_ARCH = {
     'mscoree': (
         [(137, '_CorExeMain'), (138, '_CorExeMain2')],
         [(137, '_CorExeMain2'), (138, '_CorExeMain')],
+    ),
+    'oleaut32': (
+        [(144, 'BSTR_UserFree64'), (301, 'DllCanUnloadNow'), (352, 'OACreateTypeLib2'),
+         (380, 'VARIANT_UserSize64'), (381, 'VARIANT_UserUnmarshal64')],
+        [(144, 'DllCanUnloadNow'), (301, 'OACreateTypeLib2')],
+    ),
+    'shell32': (
+        [(366, 'SHELL32_CDBurn_IsBlankDisc'), (367, 'SHELL32_CDBurn_IsBlankDisc2'),
+         (424, 'SHELL32_GetThumbnailAdornerFromFactory'), (425, 'SHELL32_GetThumbnailAdornerFromFactory2')],
+        [(366, 'SHELL32_CDBurn_IsBlankDisc2'), (367, 'SHELL32_CDBurn_IsBlankDisc'),
+         (424, 'SHELL32_GetThumbnailAdornerFromFactory2'), (425, 'SHELL32_GetThumbnailAdornerFromFactory')],
+    ),
+    'shlwapi': (
+        [],
+        [(500, 'AssocCreate'), (501, 'AssocGetPerceivedType'), (502, 'AssocIsDangerous'),
+         (503, 'AssocQueryKeyA'), (504, 'AssocQueryKeyW')],
+    ),
+    'user32': (
+        [(1504, 'ActivateKeyboardLayout')],
+        [(1504, 'Wow64Transition')],
     ),
 }
 for spec in sorted(sys.argv[2:]):
@@ -110,7 +176,10 @@ for spec in sorted(sys.argv[2:]):
         for o, n in spec_rows:
             combined.setdefault(o, n)
         for o, n in EXTRA.get(dll, ()):
-            combined.setdefault(o, n)
+            if n is None:
+                combined.pop(o, None)
+            else:
+                combined[o] = n
         arch = EXTRA_ARCH.get(dll)
         if arch:
             x64_rows, x86_rows = arch
@@ -135,13 +204,24 @@ with open(out, 'w') as f:
     for dll, ordinal, name in rows:
         if ordinal is None:
             x64_rows, x86_rows = name
-            f.write('#ifdef __x86_64__\n')
-            for o, n in x64_rows:
-                f.write(f'{{ "{dll}", {o}, "{n}" }},\n')
-            f.write('#else\n')
-            for o, n in x86_rows:
-                f.write(f'{{ "{dll}", {o}, "{n}" }},\n')
-            f.write('#endif\n')
+            if x64_rows and x86_rows:
+                f.write('#ifdef __x86_64__\n')
+                for o, n in x64_rows:
+                    f.write(f'{{ "{dll}", {o}, "{n}" }},\n')
+                f.write('#else\n')
+                for o, n in x86_rows:
+                    f.write(f'{{ "{dll}", {o}, "{n}" }},\n')
+                f.write('#endif\n')
+            elif x64_rows:
+                f.write('#ifdef __x86_64__\n')
+                for o, n in x64_rows:
+                    f.write(f'{{ "{dll}", {o}, "{n}" }},\n')
+                f.write('#endif\n')
+            elif x86_rows:
+                f.write('#ifndef __x86_64__\n')
+                for o, n in x86_rows:
+                    f.write(f'{{ "{dll}", {o}, "{n}" }},\n')
+                f.write('#endif\n')
             n_out += max(len(x64_rows), len(x86_rows))
         else:
             f.write(f'{{ "{dll}", {ordinal}, "{name}" }},\n')
