@@ -1002,15 +1002,19 @@ bool tt_share_image_can_map(const char *path)
     release(e);
     return ok;
 }
-const void *tt_share_image_by_inode(const char *path)
+const void *tt_share_image_by_stat(const struct stat &st)
 {
-    struct stat st;
-    if (!path || stat(path, &st) || !S_ISREG(st.st_mode)) return nullptr;
+    if (!S_ISREG(st.st_mode)) return nullptr;
     tt::ScopedLock il(images_mu);
     for (const auto &h : images) {
         if (h.e && h.e->dev == st.st_dev && h.e->ino == st.st_ino) return h.key;
     }
     return nullptr;
+}
+const void *tt_share_image_by_inode(const char *path)
+{
+    struct stat st;
+    return path && !stat(path, &st) ? tt_share_image_by_stat(st) : nullptr;
 }
 void tt_share_image_add(const void *key, const char *path)
 {

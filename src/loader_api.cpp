@@ -5,6 +5,7 @@
 #include "proclist.h"
 #include "fingerprint.h"
 #include "util/pe_view.h"
+#include "util/pe_image.h"
 #include "util/traced.h"
 #include <new>
 
@@ -310,9 +311,9 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     if (pe_ok) {
         IMAGE_FILE_HEADER *fh = (IMAGE_FILE_HEADER *)(file + pe + 4);
         uint8_t *opt = (uint8_t *)(fh + 1);
-        DWORD size_image = 0, size_headers = 0;
+        DWORD size_image = 0, size_headers = 0, align = 0;
         bool opt_in = (uint64_t)pe + 24 + 64 <= fsize;
-        if (opt_in) { memcpy(&size_image, opt + 56, 4); memcpy(&size_headers, opt + 60, 4); }
+        if (opt_in) { memcpy(&align, opt + 32, 4); memcpy(&size_image, opt + 56, 4); memcpy(&size_headers, opt + 60, 4); }
         IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(opt + fh->SizeOfOptionalHeader);
         /* the section table inside the file, the optional header (up to its data directories) inside the image,
          * where the resource lookups read it (review R1) */
@@ -322,11 +323,9 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
         uint8_t *img = size_image && hdr_ok ? (uint8_t *)tt_vm_mmap_user(size_image, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : (uint8_t *)MAP_FAILED;
         if (img != MAP_FAILED) {
             for (int i = 0; i < fh->NumberOfSections; i++) {
-                DWORD n = sec[i].SizeOfRawData;
-                if (sec[i].VirtualAddress >= size_image || (uint64_t)sec[i].PointerToRawData >= fsize) continue;
-                if (n > size_image - sec[i].VirtualAddress) n = size_image - sec[i].VirtualAddress;
-                if ((uint64_t)sec[i].PointerToRawData + n > fsize) n = (DWORD)(fsize - sec[i].PointerToRawData);
-                if (n) memcpy(img + sec[i].VirtualAddress, file + sec[i].PointerToRawData, n);
+                size_t off, n = tt_pe_section_bytes(align, sec[i].VirtualSize, sec[i].VirtualAddress, sec[i].SizeOfRawData, sec[i].PointerToRawData,
+                                                    size_image, fsize, &off);
+                if (n) memcpy(img + sec[i].VirtualAddress, file + off, n);
             }
             /* the headers last, as map_pe: a section at VA 0 cannot rewrite e_lfanew or SizeOfImage, which the
              * resource lookups read back (review 116 F1) */

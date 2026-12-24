@@ -3,6 +3,7 @@
 #include "module_lookup.h"
 #include "util/sa_copy.h"
 #include "util/pe_view.h"
+#include "util/pe_image.h"
 #include "util/rwlock.h"
 #include "util/fd_io.h"
 #include "nt_internal.h"
@@ -28,6 +29,7 @@ void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);   /* kernel3
 void tt_vm_unmap(void *addr, size_t size);
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down);   /* kernel32_vm.cpp */
 int tt_builtin_image_view_fill(uint8_t *base, size_t size);   /* loader.cpp */
+const void *tt_share_image_by_stat(const struct stat &st);   /* share.cpp */
 void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags);   /* kernel32_vm.cpp */
 #ifndef MFD_NOEXEC_SEAL
 #define MFD_NOEXEC_SEAL 0x0008U
@@ -160,12 +162,20 @@ bool apply_image_relocations(uint8_t *dst, size_t img_size, uint32_t pe, uint16_
     return true;
 }
 
-/* Where a view of a built-in DLL's file in the system folder, or of its \KnownDlls section (a memfd with the DLL's name:
- * open_known_dll_section), has its module, 0: another image or not loaded. Windows' memory manager keeps one relocated
- * copy of a system DLL, so every view has the header and the code of the loaded one, wherever it lies (sweep274). */
-static uint64_t loaded_builtin_base(int fd, const pe_layout &l, const std::vector<uint8_t> &hdr, size_t img_size)
+/* Where the module of the image file fd lies, 0: not loaded, or not relocated by the memory manager. Windows keeps one
+ * relocated copy of a DYNAMIC_BASE image, so every view has the header and the code of the loaded one, wherever it lies:
+ * the program and its DLLs (probe_images, *.section.*), found by the file itself, not its name; a built-in DLL's file in
+ * the system folder, or its \KnownDlls section (sweep274; a memfd with the DLL's name: open_known_dll_section). */
+static uint64_t loaded_module_base(int fd, const pe_layout &l, const std::vector<uint8_t> &hdr, size_t img_size)
 {
-    if (l.pe64 != (bool)TT_64 || !tt_builtin_image_nt_off(hdr.data(), hdr.size())) return 0;
+    if (l.pe64 != (bool)TT_64) return 0;
+    struct stat st;
+    if (tt_pe_kernel_relocates(l.file_chars, l.dll_chars, l.align, l.has_cor) && !fstat(fd, &st))
+        if (const void *b = tt_share_image_by_stat(st))
+            return tt::with_module_by_addr(b, [&](tt_module *m) {
+                return m && m->base == b && m->size == img_size ? (uint64_t)(uintptr_t)b : 0;
+            });
+    if (!tt_builtin_image_nt_off(hdr.data(), hdr.size())) return 0;
     std::string path;
     if (tt_fd_path(fd, &path)) {
         if (!tt_loader::in_system_dir(path.c_str())) return 0;
@@ -191,9 +201,7 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
     if (req_len > SIZE_MAX - 0xFFF) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     size_t view_sz = req_len ? std::min(avail, (((size_t)req_len + 0xFFF) & ~(size_t)0xFFF)) : avail;
     if (!view_sz) { *err = ERROR_INVALID_PARAMETER; return NULL; }
-    const bool dyn_reloc = !no_exec && (l.dll_chars & 0x0040u /* IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE */) &&
-                           !(l.file_chars & 0x0001u /* IMAGE_FILE_RELOCS_STRIPPED */) &&
-                           l.align >= 0x1000 && !(l.align % 0x1000) && !l.has_cor;
+    const bool dyn_reloc = !no_exec && tt_pe_kernel_relocates(l.file_chars, l.dll_chars, l.align, l.has_cor);
     uint64_t pref_base = l.image_base;
     bool have_sec_base = false;
     if (dyn_reloc && sec_obj && __atomic_load_n(&sec_reloc_base_count, __ATOMIC_ACQUIRE)) {
@@ -205,7 +213,7 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
      * else the next free place on the allocation granularity, honoring hi_limit (zero_bits) if set */
     uint8_t *base = NULL;
     uintptr_t cap = (hi_limit && hi_limit < tt_vm_place_top()) ? hi_limit : tt_vm_place_top();
-    const uint64_t loaded_base = loaded_builtin_base(fd, l, hdr, img_size);
+    const uint64_t loaded_base = loaded_module_base(fd, l, hdr, img_size);
     bool already_loaded = loaded_base != 0;
     if (want) {
         if ((uintptr_t)want & 0xFFFF) { *err = 1132 /* ERROR_MAPPED_ALIGNMENT */; return NULL; }
@@ -295,16 +303,15 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
         for (uint16_t i = 0; i < nsec; i++, sh += 40) {
             uint32_t vsize, va, rsize, rptr;
             memcpy(&vsize, sh + 8, 4); memcpy(&va, sh + 12, 4); memcpy(&rsize, sh + 16, 4); memcpy(&rptr, sh + 20, 4);
-            uint32_t n = vsize ? std::min(vsize, rsize) : rsize;
-            if (!rptr || !n || va >= img_size) continue;
-            if (n > img_size - va) n = (uint32_t)(img_size - va);
-            if (tt_pread_some(fd, dst + va, n, rptr) < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
+            size_t foff, n = rptr ? tt_pe_section_bytes(l.align, vsize, va, rsize, rptr, img_size, SIZE_MAX, &foff) : 0;
+            if (!n) continue;
+            if (tt_pread_some(fd, dst + va, n, (off_t)foff) < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
         }
         if (tt_builtin_image_view_fill(dst, img_size) < 0) { *err = 193 /* ERROR_BAD_EXE_FORMAT */; return false; }
         /* Win11 26100: DYNAMIC_BASE SEC_IMAGE sections relocated away from preferred ImageBase get in-kernel
          * .reloc fixups + updated OptionalHeader.ImageBase (so NtMapViewOfSection returns STATUS_SUCCESS);
          * non-DYNAMIC_BASE or already-loaded images stay unrelocated and return STATUS_IMAGE_NOT_AT_BASE, but for a
-         * view of a loaded built-in DLL (SEC_IMAGE_NO_EXECUTE too): fixed up for where the module lies. */
+         * view of a loaded module (SEC_IMAGE_NO_EXECUTE too): fixed up for where the module lies. */
         if ((dyn_reloc || loaded_base) && reloc_target != l.image_base && (l.pe64 || reloc_target <= 0xFFFFFFFFull)) {
             int64_t delta = (int64_t)(reloc_target - l.image_base);
             if (apply_image_relocations(dst, img_size, pe, ohsize, nsec, l.headers, l.reloc_rva, l.reloc_size, delta)) {
@@ -408,6 +415,12 @@ bool image_view_take(const void *p, bool exact_base, void **base_out, size_t *si
     return true;
 }
 } // namespace
+
+uint64_t tt_section_module_base(int fd)
+{
+    pe_layout l; std::vector<uint8_t> hdr;
+    return pe_layout_of(fd, &l, hdr) ? loaded_module_base(fd, l, hdr, ((size_t)l.image_size + 0xFFF) & ~(size_t)0xFFF) : 0;
+}
 
 /* named sections: one object per process and name (a second Create or an Open in the process gets it), shared with
  * other processes through the namespace (shobj.cpp), pagefile- and file-backed alike, with the creator's size and

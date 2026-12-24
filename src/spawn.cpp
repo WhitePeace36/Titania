@@ -5306,6 +5306,7 @@ static WINAPI NTSTATUS tt_NtTerminateJobObject(HANDLE jh, NTSTATUS code) { retur
 
 /* ------------------------------------------------------------------ NtCreateUserProcess */
 
+NTSTATUS tt_section_image_info(int fd, void *out, uint64_t *file_base);   /* ntdll.cpp */
 namespace {
 constexpr NTSTATUS UP_SUCCESS = 0,
     UP_UNSUCCESSFUL = (NTSTATUS)0xC0000001u,
@@ -5732,37 +5733,14 @@ NTSTATUS read_pe_image_info(const std::string &unix_path, SECTION_IMAGE_INFORMAT
         fail_state = PsCreateFailExeFormat;
         return UP_INVALID_IMAGE_FORMAT;
     }
+    uint64_t base = 0;
+    const NTSTATUS info = tt_section_image_info(fd, &sii, &base);
     close(fd);
 
-    uint16_t magic = 0;
+    uint16_t magic = 0, dll_chars = 0;
     memcpy(&magic, opt, 2);
-    uint32_t size_of_code = 0, entry_rva = 0, checksum = 0, loader_flags = 0;
-    uint16_t os_maj = 0, os_min = 0, sub_maj = 0, sub_min = 0, subsys = 0, dll_chars = 0;
-    uint64_t image_base = 0, stk_res = 0, stk_com = 0;
-    memcpy(&size_of_code, opt + 4, 4);
-    memcpy(&entry_rva, opt + 16, 4);
-    memcpy(&os_maj, opt + 40, 2);
-    memcpy(&os_min, opt + 42, 2);
-    memcpy(&sub_maj, opt + 48, 2);
-    memcpy(&sub_min, opt + 50, 2);
-    memcpy(&checksum, opt + 64, 4);
-    memcpy(&subsys, opt + 68, 2);
     memcpy(&dll_chars, opt + 70, 2);
-    if (magic == 0x010Bu) {
-        if (machine != 0x014Cu || want_opt < 96) { fail_state = PsCreateFailExeFormat; return UP_INVALID_IMAGE_FORMAT; }
-        uint32_t b32 = 0, r32 = 0, c32 = 0;
-        memcpy(&b32, opt + 28, 4);
-        memcpy(&r32, opt + 72, 4);
-        memcpy(&c32, opt + 76, 4);
-        memcpy(&loader_flags, opt + 88, 4);
-        image_base = b32; stk_res = r32; stk_com = c32;
-    } else if (magic == 0x020Bu) {
-        if (machine != 0x8664u || want_opt < 112) { fail_state = PsCreateFailExeFormat; return UP_INVALID_IMAGE_FORMAT; }
-        memcpy(&image_base, opt + 24, 8);
-        memcpy(&stk_res, opt + 72, 8);
-        memcpy(&stk_com, opt + 80, 8);
-        memcpy(&loader_flags, opt + 104, 4);
-    } else {
+    if (info || machine != (magic == 0x010Bu ? 0x014Cu : 0x8664u)) {
         fail_state = PsCreateFailExeFormat;
         return UP_INVALID_IMAGE_FORMAT;
     }
@@ -5777,35 +5755,6 @@ NTSTATUS read_pe_image_info(const std::string &unix_path, SECTION_IMAGE_INFORMAT
         return UP_INVALID_IMAGE_FORMAT;
     }
 
-#if TT_64
-    sii.TransferAddress = (PVOID)(uintptr_t)(image_base + entry_rva);
-    sii.MaximumStackSize = (SIZE_T)stk_res;
-    sii.CommittedStackSize = (SIZE_T)stk_com;
-#else
-    if (machine == 0x8664u) {
-        sii.TransferAddress = (PVOID)(uintptr_t)0x81231234u;
-        sii.MaximumStackSize = 0x100000u;
-        sii.CommittedStackSize = 0x10000u;
-    } else {
-        sii.TransferAddress = (PVOID)(uintptr_t)(image_base + entry_rva);
-        sii.MaximumStackSize = (SIZE_T)stk_res;
-        sii.CommittedStackSize = (SIZE_T)stk_com;
-    }
-#endif
-    sii.ZeroBits = 0;
-    sii.SubSystemType = subsys;
-    sii.MinorSubsystemVersion = sub_min;
-    sii.MajorSubsystemVersion = sub_maj;
-    sii.MajorOperatingSystemVersion = os_maj;
-    sii.MinorOperatingSystemVersion = os_min;
-    sii.ImageCharacteristics = chars;
-    sii.DllCharacteristics = dll_chars;
-    sii.Machine = machine;
-    sii.ImageContainsCode = (size_of_code || entry_rva) ? 1 : 0;
-    sii.ImageFlags = image_base < 0x100000000ull ? 0x10u /* BaseBelow4gb */ : 0;
-    sii.LoaderFlags = loader_flags;
-    sii.ImageFileSize = st.st_size > 0xFFFFFFFFll ? 0xFFFFFFFFu : (ULONG)st.st_size;
-    sii.CheckSum = checksum;
     return UP_SUCCESS;
 }
 

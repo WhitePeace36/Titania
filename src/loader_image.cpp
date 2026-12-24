@@ -3,6 +3,7 @@
 #include "util/fd_io.h"
 #include "util/fnv1a.h"
 #include "util/pe_view.h"
+#include "util/pe_image.h"
 
 extern WCHAR *tt_ldr_dup_win_path(const char *utf8);
 
@@ -141,11 +142,9 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
     if (!base) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     memcpy(base, file, dos->e_lfanew + 24);                     /* DOS header, stub, signature, file header */
     for (int i = 0; i < fh->NumberOfSections; i++) {
-        size_t raw_sz = sec[i].SizeOfRawData;
-        if (sec[i].VirtualSize && raw_sz > sec[i].VirtualSize) raw_sz = sec[i].VirtualSize;
-        if (raw_sz && (size_t)sec[i].PointerToRawData <= fsize && raw_sz <= fsize - (size_t)sec[i].PointerToRawData &&
-            (size_t)sec[i].VirtualAddress <= size && raw_sz <= size - (size_t)sec[i].VirtualAddress)
-            memcpy(base + sec[i].VirtualAddress, file + sec[i].PointerToRawData, raw_sz);
+        size_t off, len = tt_pe_section_bytes(oh->SectionAlignment, sec[i].VirtualSize, sec[i].VirtualAddress, sec[i].SizeOfRawData,
+                                              sec[i].PointerToRawData, size, fsize, &off);
+        if (len) memcpy(base + sec[i].VirtualAddress, file + off, len);
     }
     IMAGE_NT_HEADERS_N *nt = (IMAGE_NT_HEADERS_N *)(base + dos->e_lfanew);
     nt->FileHeader.Machine = 0x8664;
@@ -289,7 +288,7 @@ static bool image_cache_map(const char *path, const struct stat *st, const uint8
     if (!realpath(path, real)) snprintf(real, sizeof real, "%s", path);
     uint64_t h = TT_FNV1A_64_OFFSET;
     auto mix = [&h](const void *p, size_t n) { h = tt_fnv1a_64_update(h, p, n); };
-    static const char layout[] = "titania-image-v1";
+    static const char layout[] = "titania-image-v2";
     mix(layout, sizeof layout); mix(real, strlen(real));
     mix(&st->st_dev, sizeof st->st_dev); mix(&st->st_ino, sizeof st->st_ino); mix(&st->st_size, sizeof st->st_size);
     mix(&st->st_mtim, sizeof st->st_mtim); mix(&size, sizeof size);
@@ -613,19 +612,9 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
     IMAGE_SECTION_HEADER *sec = ((IMAGE_SECTION_HEADER*)(void *)((uint8_t *)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader));
     std::vector<img_sec> secs;
     for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
-        size_t raw_sz = sec[i].SizeOfRawData;
-        if (oh->SectionAlignment >= 0x1000 && raw_sz && (sec[i].PointerToRawData & 0x1FFu)) {
-            /* Windows rounds unaligned PointerToRawData down to 512 bytes when SectionAlignment >= 4 KiB
-             * and keeps the trailing bytes through the file/section alignment boundary uncleared. */
-            size_t raw_off = (size_t)sec[i].PointerToRawData & ~(size_t)0x1FFu;
-            size_t vs = sec[i].VirtualSize ? sec[i].VirtualSize : raw_sz;
-            size_t page_cap = (vs + 0xFFFu) & ~(size_t)0xFFFu;
-            size_t copy_len = std::min<size_t>((size_t)st.st_size - raw_off, std::min<size_t>(size - sec[i].VirtualAddress, page_cap));
-            if (copy_len) secs.push_back({ sec[i].VirtualAddress, (uint32_t)raw_off, copy_len });
-            continue;
-        }
-        if (sec[i].VirtualSize && raw_sz > sec[i].VirtualSize) raw_sz = sec[i].VirtualSize;
-        if (raw_sz && (uint64_t)sec[i].PointerToRawData + raw_sz <= (uint64_t)st.st_size) secs.push_back({ sec[i].VirtualAddress, sec[i].PointerToRawData, raw_sz });
+        size_t off, len = tt_pe_section_bytes(oh->SectionAlignment, sec[i].VirtualSize, sec[i].VirtualAddress, sec[i].SizeOfRawData,
+                                              sec[i].PointerToRawData, size, (size_t)st.st_size, &off);
+        if (len) secs.push_back({ sec[i].VirtualAddress, off, len });
     }
     size_t hdr_len = std::min<size_t>(oh->SizeOfHeaders, (size_t)st.st_size);   /* the rest of SizeOfHeaders: zeros */
     if (!image_cache_map(path, &st, file, base, size, hdr_len, secs.data(), (int)secs.size())) {
@@ -674,6 +663,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
     return m;
 }
 
+void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags);   /* kernel32_vm.cpp */
 void tt_loader::protect_sections(tt_module *m)
 {
     if (!m->size) return;
@@ -697,6 +687,11 @@ void tt_loader::protect_sections(tt_module *m)
         if (ch & SCN_MEM_EXECUTE) mask |= 0x04u;
         for (size_t p = p0; p < p1; p++) pp[p] |= mask;
     }
+    /* bit4=read-only page the loader has bound imports in: the process's own copy, no longer the file's (probe_images, *.iat.ws) */
+    const IMAGE_DATA_DIRECTORY *iat = pe_dir(m->base, 12 /* IMAGE_DIRECTORY_ENTRY_IAT */);
+    if (!m->exe_as_library && pe_dir(m->base, DIR_IMPORT)->Size && iat->Size && rva_in(m->size, iat->VirtualAddress, iat->Size))
+        for (size_t p = iat->VirtualAddress >> 12; p <= ((size_t)iat->VirtualAddress + iat->Size - 1) >> 12; p++)
+            if ((pp[p] & 0x0Au) == 0x08u) pp[p] |= 0x10u;
     tt_memory_register(m->base, m->size, 0x02, 0x1000000 /* MEM_IMAGE */, m->base);
     for (size_t p = 0; p < npages; ) {
         uint8_t mask = pp[p];
@@ -720,7 +715,7 @@ void tt_loader::protect_sections(tt_module *m)
                 wp = 0x02;
             }
             mprotect(start, len, lp ? lp : PROT_NONE);
-            tt_memory_register(start, len, wp, 0x1000000, m->base);
+            tt_memory_register_flags(start, len, wp, 0x1000000, m->base, mask & 0x10u ? 64 /* written */ : 0);
         }
         p = q;
     }
