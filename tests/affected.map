@@ -10875,3 +10875,7 @@ src/proclist.cpp               ^test_exit_twice_1440\b
 src/seh.cpp                    ^test_exit_twice_1440 (crash|order|others)\b
 src/seh32.cpp                  ^test_exit_twice_1440 (crash|order|others)\b
 tests/test_exit_twice_1440.c   ^test_exit_twice_1440\b
+# Wave 1440 GL-A (wglCreateContext and other threads, wglChoosePixelFormatARB)
+src/opengl.cpp                 ^test_gl_current_1440\b
+tests/test_gl_current_1440.c   ^test_gl_current_1440\b
+tests/gl_watch.c               ^test_gl_current_1440\b

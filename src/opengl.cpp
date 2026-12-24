@@ -266,6 +266,8 @@ static void build_formats()
 
 struct gl_share_group {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    int creating = 0;   /* threads in eglCreateContext with a context of the group (gl_lock) */
+    std::vector<std::pair<EGLDisplay, EGLContext>> late;   /* contexts to destroy when they are done (gl_lock) */
     bool has_objects = false;
     uintptr_t next_sync = 1;
     GLuint next_core_legacy_id = 1;
@@ -1127,6 +1129,25 @@ static __attribute__((noinline)) void gl_log_capped(unsigned *cnt, const char *f
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     tt_log("OpenGL: %s\n", buf);
+}
+
+/* gl_lock not held; e belongs to no glctx any more */
+static void destroy_ectx(gl_share_group *g, EGLDisplay d, EGLContext e)
+{
+    pthread_mutex_lock(&gl_lock);
+    bool later = g->creating != 0;
+    if (later) g->late.push_back({ d, e });
+    pthread_mutex_unlock(&gl_lock);
+    if (!later) h_eglDestroyContext(d, e);
+}
+/* gl_lock not held: the eglCreateContext that raised g->creating is over */
+static void creation_done(gl_share_group *g)
+{
+    std::vector<std::pair<EGLDisplay, EGLContext>> late;
+    pthread_mutex_lock(&gl_lock);
+    if (!--g->creating) late.swap(g->late);
+    pthread_mutex_unlock(&gl_lock);
+    for (auto [d, e] : late) h_eglDestroyContext(d, e);
 }
 
 /* gl_lock held */
@@ -2563,7 +2584,7 @@ static void drop_current(void)
             edpy = pbuf_dpy; ectx = pc; dsurf = rsurf = ps;
             need_interval = false;
             pthread_mutex_unlock(&gl_lock);
-            h_eglDestroyContext(old_edpy, old_ctx);
+            destroy_ectx(c->group.get(), old_edpy, old_ctx);
             h_eglBindAPI(api);
             ok = h_eglMakeCurrent(edpy, dsurf, rsurf, ectx) != 0;
             if (ok) became_peer = true;
@@ -3249,11 +3270,12 @@ static WINAPI BOOL tt_wglChoosePixelFormatARB(HDC dc, const int *ia, const float
             if (!attrib_value(fi, a, &have)) continue;   /* unknown attributes do not restrict */
             switch (a) {   /* exact matches; everything else is a minimum */
             case WGL_DRAW_TO_WINDOW_ARB: case WGL_DRAW_TO_BITMAP_ARB: case WGL_SUPPORT_OPENGL_ARB: case WGL_SUPPORT_GDI_ARB:
-            case WGL_DOUBLE_BUFFER_ARB: case WGL_STEREO_ARB: case WGL_PIXEL_TYPE_ARB: case WGL_ACCELERATION_ARB:
+            case WGL_DOUBLE_BUFFER_ARB: case WGL_STEREO_ARB: case WGL_ACCELERATION_ARB:
             case WGL_DRAW_TO_PBUFFER_ARB: case WGL_NEED_PALETTE_ARB: case WGL_TRANSPARENT_ARB:
                 if (a == WGL_ACCELERATION_ARB && v != WGL_FULL_ACCELERATION_ARB) fits = false;
                 else if (a != WGL_ACCELERATION_ARB && (have != 0) != (v != 0)) fits = false;
                 break;
+            case WGL_PIXEL_TYPE_ARB: if (have != v) fits = false; break;
             case WGL_SWAP_METHOD_ARB: if (v != WGL_SWAP_UNDEFINED_ARB && have != v) fits = false; break;
             case WGL_COLORSPACE_EXT: break;
             case WGL_FRAMEBUFFER_SRGB_CAPABLE_ARB: if (v && !have) fits = false; break;
@@ -3300,26 +3322,31 @@ static glctx *create_ctx(void *share_h, std::vector<EGLint> attrs, EGLenum api, 
         }
         share = it->second;
     }
+    std::shared_ptr<gl_share_group> group = share ? share->group : std::make_shared<gl_share_group>();
+    EGLContext share_ectx = share ? share->ctx : EGL_NO_CONTEXT;
     EGLDisplay edpy = share ? share->edpy : (use_pbuf_dpy && pbuf_dpy != EGL_NO_DISPLAY ? pbuf_dpy : dpy);
+    if (share) group->creating++;
+    pthread_mutex_unlock(&gl_lock);   /* (bug: the driver takes milliseconds, SwapBuffers of the other threads waited for it) */
     bool no_cfg = (edpy == pbuf_dpy) ? pbuf_has_no_config : has_no_config;
     EGLenum prev_api = h_eglQueryAPI ? h_eglQueryAPI() : (cur_ctx ? cur_ctx->api : EGL_OPENGL_API);
     if (prev_api != api) h_eglBindAPI(api);
     const pixfmt &pf = fmts[(fmt > 0 && (size_t)fmt <= fmts.size()) ? fmt - 1 : 0];
     EGLConfig cfg = no_cfg ? EGL_NO_CONFIG_KHR : (edpy == pbuf_dpy && pf.sl_cfg ? pf.sl_cfg : pf.cfg);
-    EGLContext e = h_eglCreateContext(edpy, cfg, share ? share->ctx : EGL_NO_CONTEXT, attrs.data());
+    EGLContext e = h_eglCreateContext(edpy, cfg, share_ectx, attrs.data());
     EGLint err = e == EGL_NO_CONTEXT ? h_eglGetError() : EGL_SUCCESS;
     if (prev_api != api && prev_api != EGL_NONE) h_eglBindAPI(prev_api);
+    if (share) creation_done(group.get());
     if (e == EGL_NO_CONTEXT) {
-        pthread_mutex_unlock(&gl_lock);
         static unsigned nlog;
         if (__builtin_expect(tt_debug, 0)) gl_log_capped(&nlog, "eglCreateContext(api=%#x, share=%p) failed: %#x", (unsigned)api, share_h, err);
         return nullptr;
     }
     glctx *c = new (std::nothrow) glctx();
-    if (!c) { h_eglDestroyContext(edpy, e); pthread_mutex_unlock(&gl_lock); return nullptr; }
+    if (!c) { h_eglDestroyContext(edpy, e); return nullptr; }
     c->magic = CTX_MAGIC; c->edpy = edpy; c->ctx = e; c->attrs = std::move(attrs); c->api = api; c->fmt = fmt; c->share = share;
-    c->group = share ? share->group : std::make_shared<gl_share_group>();
+    c->group = std::move(group);
     c->dbg_id = alloc_dbg_id();
+    pthread_mutex_lock(&gl_lock);
     contexts[c] = c;
     pthread_mutex_unlock(&gl_lock);
     return c;
@@ -3462,7 +3489,7 @@ static WINAPI BOOL tt_wglDeleteContext(void *h)
     pthread_mutex_unlock(&gl_lock);
     if (bsurf != EGL_NO_SURFACE) h_eglDestroySurface(edpy, bsurf);
     if (psurf != EGL_NO_SURFACE) h_eglDestroySurface(edpy, psurf);
-    h_eglDestroyContext(edpy, ectx);
+    destroy_ectx(c->group.get(), edpy, ectx);
     tt::kill_magic(c->magic);
     delete c;
     return TRUE;
@@ -3585,12 +3612,25 @@ static WINAPI BOOL tt_wglShareLists(void *ha, void *hb)
     }
     EGLDisplay edpy = a->edpy;
     EGLContext a_ectx = a->ctx;
+    std::shared_ptr<gl_share_group> a_group = a->group, b_group = b->group;
+    uintptr_t b_id = b->dbg_id;
+    a_group->creating++;
+    pthread_mutex_unlock(&gl_lock);
     bool no_cfg = (edpy == pbuf_dpy) ? pbuf_has_no_config : has_no_config;
     EGLenum prev_api = h_eglQueryAPI ? h_eglQueryAPI() : (cur_ctx ? cur_ctx->api : EGL_OPENGL_API);
     if (prev_api != b_api) h_eglBindAPI(b_api);
     EGLConfig cfg = no_cfg ? EGL_NO_CONFIG_KHR : (edpy == pbuf_dpy && fmts[0].sl_cfg ? fmts[0].sl_cfg : fmts[0].cfg);
     EGLContext nc = h_eglCreateContext(edpy, cfg, a_ectx, b_attrs.data());
     if (prev_api != b_api && prev_api != EGL_NONE) h_eglBindAPI(prev_api);
+    creation_done(a_group.get());
+    pthread_mutex_lock(&gl_lock);
+    itb = contexts.find(hb);
+    if (itb == contexts.end() || itb->second->dbg_id != b_id || b->group != b_group || b->used != b_used || (b->owner && b->owner != me)) {
+        /* another thread deleted, shared or used b meanwhile: as if it had come first */
+        pthread_mutex_unlock(&gl_lock);
+        if (nc != EGL_NO_CONTEXT) h_eglDestroyContext(edpy, nc);
+        return tt_wglShareLists(ha, hb);
+    }
     if (nc == EGL_NO_CONTEXT) {
         b->owner = b_prev_owner;
         pthread_mutex_unlock(&gl_lock);
@@ -3603,7 +3643,7 @@ static WINAPI BOOL tt_wglShareLists(void *ha, void *hb)
     b->ctx = nc;
     b->gen_fbos.clear();
     b->share = a;
-    b->group = a->group;
+    b->group = a_group;
     b->owner = b_prev_owner;
     if (have_st && !b_cur) { b->pending_state = saved_st; b->has_pending_state = true; }
     EGLSurface cur_ds = b_cur ? ctx_cur_surf(b, cur_draw) : EGL_NO_SURFACE;
@@ -3616,7 +3656,7 @@ static WINAPI BOOL tt_wglShareLists(void *ha, void *hb)
         h_eglMakeCurrent(edpy, cur_ds, cur_rs, nc);
         if (have_st) apply_gl_state(saved_st, b_core || b_api == EGL_OPENGL_ES_API, b_api == EGL_OPENGL_ES_API);
     }
-    h_eglDestroyContext(old_edpy, old);
+    destroy_ectx(b_group.get(), old_edpy, old);
     return TRUE;
 }
 static WINAPI BOOL tt_wglCopyContext(void *ha, void *hb, UINT mask)

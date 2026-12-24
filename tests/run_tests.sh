@@ -1695,6 +1695,7 @@ wayland_tests() {  # compositor-label
     run "test_frame_trace_1440 glwait on Wayland (SwapBuffers waits for the compositor: present, not other waits)" "FRAME TRACE CHECKED" ${NO_VK:+skip="FRAME_TRACE SKIP"} env TITANIA_STRICT=1 TITANIA_FRAME_TRACE=1 sh ../../tests/frame_trace_check.sh glwait
     run "test_gl_picture_1440 interval (SwapBuffers with swap interval 2, 3, -3, 4, 8 takes that many refreshes)" "GL PICTURE OK" env TITANIA_STRICT=1 ../titania test_gl_picture_1440.exe interval
     run "test_picture_1440 minimized (SwapBuffers with swap interval 1 without frame callbacks: one refresh a frame)" "^PICTURE OK" env TITANIA_STRICT=1 ../titania test_picture_1440.exe minimized
+    run "test_gl_current_1440 create on Wayland (window surfaces)" "GL CURRENT create OK" env TITANIA_STRICT=1 LD_PRELOAD="$PWD/$T/gl_watch.so" ../titania test_gl_current_1440.exe create
     # Titania's own tearing hint stays on its own presenters (EGL has none of its own)
     run "opengl on Wayland with TITANIA_ALLOW_TEARING=1" "OPENGL OK" env TITANIA_ALLOW_TEARING=1 TITANIA_WINE_DLLS="$PWD/$T" ../titania opengl.exe
     if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "OpenGL pixels on screen (wglSwapBuffers -> wl_egl_window)"; then
@@ -5089,6 +5090,8 @@ run "test_loader_3_1440 calls (LOAD-7: DisableThreadLibraryCalls has no effect o
 run "test_loader_3_1440 delay (W19-154: ResolveDelayLoadedAPI with a missing DLL, name and ordinal, with and without hooks, as recorded)" "LOADER 3 delay OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_3_1440.exe delay
 run "test_loader_3_1440 path (NCD-3: GetModuleHandle with the full path of a loaded DLL)" "LOADER 3 path OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_3_1440.exe path
 run "test_loader_3_1440 names (LOAD-11, LOAD-13: which file a relative name, a name without extension and C:x.dll lead to for LoadLibrary and for data files, as recorded)" "LOADER 3 names OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_3_1440.exe names
+run "test_gl_current_1440 create (GFX-5: SwapBuffers, wglDeleteContext and wglShareLists do not wait for another thread's wglCreateContext or wglShareLists; the shared context deleted meanwhile)" "GL CURRENT create OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 LD_PRELOAD="$PWD/$T/gl_watch.so" ../titania test_gl_current_1440.exe create
+run "test_gl_current_1440 type (GFX-11: wglChoosePixelFormatARB has no formats for float and colour index)" "GL CURRENT type OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 LD_PRELOAD="$PWD/$T/gl_watch.so" ../titania test_gl_current_1440.exe type
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
