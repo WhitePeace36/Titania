@@ -1005,8 +1005,20 @@ static void exit_by_signal(void)   /* async-signal-safe (the shutdown watchdog) 
 }
 static void shutdown_watchdog_arm(UINT code, bool detach);
 static pid_t shutdown_tid;
-static bool exit_stall_test;   /* the test hook: the step after the streams never finishes */
-void tt_exit_stall_for_test(void) { exit_stall_test = true; }
+/* The test hooks (TitaniaRegionTest 16, 18, 19): an end of the process waits at a place: 1 a crash is about to be reported, 2 the
+ * streams are flushed (ms -1: for good), 3 ExitProcess is about to stop the others. The places reached so far as bits; 4: a thread
+ * ends the process, 5: one is in ExitProcess. */
+static int exit_hold_ms[4], exit_held;
+void tt_exit_hold_for_test(unsigned place, int ms) { if (place < 4) exit_hold_ms[place] = ms; }
+static __attribute__((noinline, cold)) void exit_hold_slow(int place)
+{
+    const int ms = exit_hold_ms[place];
+    __atomic_fetch_or(&exit_held, 1 << place, __ATOMIC_SEQ_CST);
+    if (ms < 0) for (;;) pause();
+    struct timespec ts = { ms / 1000, ms % 1000 * 1000000L };
+    while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {}
+}
+static inline void exit_hold(int place) { if (__builtin_expect(exit_hold_ms[place] != 0, 0)) exit_hold_slow(place); }
 /* The owner of a lock that will not let go of it: a thread that is terminated or gone, or (suspended_too)
  * suspended (tid: the Linux thread id; 0: no owner known). A thread that is not in the list counts as gone:
  * that is also a native thread of a host library that holds the lock, which is not waited for. */
@@ -1038,6 +1050,10 @@ extern "C" volatile int tt_process_exiting;
 volatile int tt_process_exiting;
 static pid_t exit_tid;
 static int exit_code_claimed;
+int tt_exit_held_for_test(void) { return __atomic_load_n(&exit_held, __ATOMIC_SEQ_CST) | (__atomic_load_n(&exit_tid, __ATOMIC_SEQ_CST) ? 16 : 0) | (__atomic_load_n(&shutdown_tid, __ATOMIC_SEQ_CST) ? 32 : 0); }
+/* The end of the process is decided, a crash is reported first: from here on nobody stops the thread. (Bug: ExitProcess of another
+ * thread stopped it in the report, and the crash ended as a success.) */
+void tt_exit_decided(void) { tt_nosuspend_enter(); exit_hold(1); }
 [[noreturn, gnu::noipa, gnu::no_sanitize_address]] static void exit_teardown(int code);
 /* The teardown runs on a stack of its own: the caller's may be anything the program made (a small heap block it
  * pivoted to, a fiber, an overflowed stack), and the registry save, CRT flush and logging need more than that. (Bug:
@@ -1057,6 +1073,9 @@ static int exit_code_claimed;
 void tt_exit_process(int code)
 {
     pid_t me = (pid_t)syscall(SYS_gettid), prev = 0;
+    /* Who ends the process is not stopped any more, from before the claim on. (Bug: ExitProcess of another thread stopped it in the
+     * teardown and then waited for it below: only the watchdog ended the process, after 5 s and with the later code.) */
+    tt_nosuspend_enter();
     if (!__atomic_compare_exchange_n(&exit_tid, &prev, me, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         if (prev == me) {
             /* re-entered on the exiting thread (e.g. fault during teardown): keep original claimed code */
@@ -1066,6 +1085,7 @@ void tt_exit_process(int code)
             exit_by_signal();
             _exit(c);
         }
+        tt_nosuspend_leave();
         for (;;) pause();   /* another thread already owns process exit */
     }
     __atomic_store_n(&exit_code_claimed, code, __ATOMIC_RELEASE);
@@ -1083,7 +1103,7 @@ static void exit_teardown(int code)
         if (ftrylockfile(f) == 0) { fflush_unlocked(f); funlockfile(f); }
     extern void tt_crt_flush_all_exit(int mode);
     tt_crt_flush_all_exit(__atomic_load_n(&shutdown_tid, __ATOMIC_ACQUIRE) == (pid_t)syscall(SYS_gettid) ? 2 : 1);   /* 2: ExitProcess stopped the others */
-    if (exit_stall_test) for (;;) pause();
+    exit_hold(2);
     { extern void tt_anticheat_process_exit(void); tt_anticheat_process_exit(); }
     { extern void tt_orpc_exit(void); tt_orpc_exit(); }
     { extern void tt_relay_counts_dump(void); tt_relay_counts_dump(); }
@@ -1110,7 +1130,8 @@ volatile int tt_process::shutdown_in_progress;   /* RtlDllShutdownInProgress */
 static bool shutdown_in_detach;
 static void shutdown_watchdog(int, siginfo_t *, void *)
 {
-    tt_own_exit_claim(shutdown_code);
+    const int code = __atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) ? exit_code_claimed : (int)shutdown_code;   /* (the first end's) */
+    tt_own_exit_claim((uint32_t)code);
     /* the message must not block the exit: TITANIA_LOG (a file) or stderr when it is a file, else a
      * non-blocking reopen of stderr (a pipe nobody reads, a stopped terminal: the line is dropped) */
     static const char msg_detach[] = "titania: ExitProcess: DLL_PROCESS_DETACH did not finish within 5 s, ending the process\n";
@@ -1122,7 +1143,7 @@ static void shutdown_watchdog(int, siginfo_t *, void *)
     if (fd < 0 && fstat(2, &st) == 0) fd = S_ISREG(st.st_mode) ? 2 : open("/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
     if (fd >= 0 && write(fd, msg, len) < 0) { /* dropped */ }
     exit_by_signal();
-    syscall(SYS_exit_group, (int)shutdown_code);
+    syscall(SYS_exit_group, code);
 }
 /* armed once: by ExitProcess before the DLLs are detached (detach), else by the exit itself; the first one's
  * 5 s and exit code count */
@@ -1142,7 +1163,9 @@ static void shutdown_watchdog_arm(UINT code, bool detach)
     alarm(5);
     (void)tt_log_fd();   /* opened now: the handler only reads it */
 }
-static void terminate_other_threads(UINT code, bool teardown);
+static bool terminate_other_threads(UINT code, bool teardown);
+/* another thread ends the process (tt_exit_process): its code counts, nothing of the program runs any more */
+static void exit_wait_other(void) { if (__atomic_load_n(&exit_tid, __ATOMIC_ACQUIRE)) for (;;) pause(); }
 /* If a terminated Windows thread was holding tt_loader_lock (e.g. via LdrLockLoaderLock), reclaim it
  * now that every other Windows thread has been stopped so the surviving caller never deadlocks. */
 static void reclaim_abandoned_loader_lock(void)
@@ -1199,9 +1222,14 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
     __atomic_store_n(&shutdown_in_progress, 1, __ATOMIC_RELEASE);   /* LdrShutdownProcess: DXVK skips its waits on threads then */
     { extern void tt_loader_mark_shutdown(void); tt_loader_mark_shutdown(); }
     shutdown_watchdog_arm(code, true);   /* first: nothing that could block comes before it */
+    exit_wait_other();
+    exit_hold(3);
     tt_unwind_locks_end();   /* called back out of a call of the runtime that will not go on */
     bool locked = (pthread_mutex_trylock(&tt_loader_lock) == 0);
-    terminate_other_threads(code, false);   /* the process ends: no per-thread rundown */
+    if (!terminate_other_threads(code, false)) {   /* the process ends: no per-thread rundown */
+        if (locked) pthread_mutex_unlock(&tt_loader_lock);
+        exit_wait_other();
+    }
     __atomic_store_n(&shutdown_threads_dead, 1, __ATOMIC_RELEASE);
     /* Win11 26100 (kernel32:loader Phase 5): ExitProcess acquires FastPebLock directly and
      * intentionally deadlocks (never running DLL_PROCESS_DETACH) if a terminated thread held it. */
@@ -1224,9 +1252,10 @@ void tt_terminate_other_threads(UINT code)
 {
     __atomic_store_n(&process_terminating, 1, __ATOMIC_RELEASE);
     bool locked = (pthread_mutex_trylock(&tt_loader_lock) == 0);
-    terminate_other_threads(code, true);   /* the caller goes on: the threads' subsystem state goes now */
+    const bool done = terminate_other_threads(code, true);   /* the caller goes on: the threads' subsystem state goes now */
     if (locked) pthread_mutex_unlock(&tt_loader_lock);
-    else reclaim_abandoned_loader_lock();
+    else if (done) reclaim_abandoned_loader_lock();
+    if (!done) exit_wait_other();
     /* they no longer keep the process alive: it ends when the caller does */
     tt::ScopedRdLock rlk(tt_threads_lock);
     tt_thread *self = tt_current();
@@ -1397,7 +1426,17 @@ static void term_release_wait(tt_thread *t, uint64_t start)
         futex_op(&t->term_deferred, FUTEX_WAIT_PRIVATE, 2, &ts);
     }
 }
-static void terminate_other_threads(UINT code, bool teardown)
+/* t was stopped for good: if it was in ExitProcess and had not stopped the others yet, the next one there ends the process. (Bug: that
+ * one waited for the ended thread, 5 s until the watchdog.) */
+static bool stopped_for_good(tt_thread *t, DWORD code)
+{
+    const bool own = tt_thread_terminated_at_exit(t, code);
+    pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+    if (tid) __atomic_compare_exchange_n(&shutdown_tid, &tid, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    return own;
+}
+/* false: one of them ends the process itself (tt_exit_process) and was not stopped; none of them counts as ended here */
+static bool terminate_other_threads(UINT code, bool teardown)
 {
     tt_thread *self = tt_current();
     struct pending_stop { tt_thread *t; uint32_t gen; };
@@ -1441,14 +1480,16 @@ static void terminate_other_threads(UINT code, bool teardown)
         suspend_wait(stops[i].t, stops[i].gen, signalled, signalled);
         tt_thread_unref(stops[i].t);
     }
-    for (size_t i = 0; i < ntargets; i++) term_release(targets[i].t);
+    /* (after the wait: whoever is stopped by now claims nothing any more) */
+    const bool done = !__atomic_load_n(&exit_tid, __ATOMIC_ACQUIRE);
+    for (size_t i = 0; done && i < ntargets; i++) term_release(targets[i].t);
     uint64_t released = tt_monotonic_100ns();
-    for (size_t i = 0; i < ntargets; i++) term_release_wait(targets[i].t, released);
+    for (size_t i = 0; done && i < ntargets; i++) term_release_wait(targets[i].t, released);
     /* the stopped threads are terminated as far as the program can tell: their handles are
      * signalled with the exit code, their mutexes abandoned (outside tt_threads_lock!) */
-    for (size_t i = 0; i < ntargets; i++)
+    for (size_t i = 0; done && i < ntargets; i++)
         if (!__atomic_load_n(&targets[i].t->finished, __ATOMIC_ACQUIRE))
-            targets[i].rundown = !tt_thread_terminated_at_exit(targets[i].t, code) && teardown;   /* (deferred: it tears down itself) */
+            targets[i].rundown = !stopped_for_good(targets[i].t, code) && teardown;   /* (deferred: it tears down itself) */
     pthread_mutex_unlock(&suspend_lock);
     /* their sockets, I/O, registry watches, timer APCs and impersonation tokens: these take their own locks, so never
      * under suspend_lock (as TerminateThread) */
@@ -1460,6 +1501,7 @@ static void terminate_other_threads(UINT code, bool teardown)
     }
     if (stops != stack_stops) free(stops);
     if (targets != stack_targets) free(targets);
+    return done;
 }
 void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code);   /* loader.cpp (TITANIA_DEBUG=1) */
 static WINAPI void tt_ExitProcess(UINT code)
@@ -1555,7 +1597,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
             term_release(t);
             term_release_wait(t, tt_monotonic_100ns());
             if (t == main_thread) { tt_thread_end_stamp(t, nullptr); tt_spawn_main_ending(t, code); }
-            teardown = !tt_thread_terminated_at_exit(t, code);
+            teardown = !stopped_for_good(t, code);
         }
     }
     pthread_mutex_unlock(&suspend_lock);

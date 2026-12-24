@@ -2554,6 +2554,7 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
             }
         }
     }   /* EXCEPTION_CONTINUE_EXECUTION / AeDebug attach */
+    { extern void tt_exit_decided(void); tt_exit_decided(); }
     tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
     char by[128]; raise_caller(rec, ctx, by, sizeof by);
     const char *cname = tt_seh_code_name(rec->ExceptionCode);

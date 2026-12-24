@@ -878,6 +878,7 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
         }   /* EXCEPTION_CONTINUE_EXECUTION */
         else if (tf == 0 && tt_dbg_aedebug_launch() && tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); } }
     }
+    { extern void tt_exit_decided(void); tt_exit_decided(); }   /* (seh.cpp) */
     tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
     struct dl_find_object ho;   /* a fault of the runtime's own code (fault_handler) names the host object */
     if (!loc.found && (uintptr_t)rec->ExceptionAddress >= 0x10000 && _dl_find_object(rec->ExceptionAddress, &ho) == 0 && ho.dlfo_link_map) {
