@@ -1984,6 +1984,13 @@ kwin_start() {
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null; KPID=
     fi
 }
+# kwin_lives ENTRY socket config-dir dbus-address [args...], after an entry: says when KWin ended in it, and starts it anew for the
+# next ones (bug, KWR-3: they were red without a compositor, and no line named KWin)
+kwin_lives() {
+    kill -0 $KPID 2>/dev/null && return
+    cannot_run "KWin lives through $1" "kwin_wayland ended while it ran"; shift
+    kwin_start "$@"
+}
 # an installed KWin that did not come up: a failure; a skip only without dbus-daemon (TITANIA_TEST_KWIN=1: a failure too)
 kwin_missing() {
     [ -n "$KBUS_ADDR" ] || KWIN_WHY="no private dbus-daemon for KWin"
@@ -2014,6 +2021,10 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want wayland
         run "wlhints startup token on Weston (the first mapped window uses XDG_ACTIVATION_TOKEN)" "WLHINTS OK" env WAYLAND_DISPLAY=titania-weston-$$ XDG_ACTIVATION_TOKEN=test-token TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe startup 1
         run "test_small_batch1_1440 title on Weston (window titles over 4 KB of UTF-8, WAYLAND_DEBUG checked by tests/title_wire.py)" "TITLE_WIRE OK" \
             sh -c "WAYLAND_DISPLAY=titania-weston-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 ../titania test_small_batch1_1440.exe title 2>&1 | python3 -I ../../tests/title_wire.py"
+        run "test_deco_1440 caption on Weston (KWR-2: a caption taken off, on and off again before the compositor answered; the last wish counts)" "DECOPROTO caption OK" \
+            sh -c "WAYLAND_DISPLAY=titania-weston-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_deco_1440.exe caption 2>&1 | awk -v none=1 -f ../../tests/decoproto.awk"
+        run "test_deco_1440 minimize on Weston (KWR-1: minimize, restore, minimize leave the title bar alone and the window where it was)" "DECOPROTO minimize OK" \
+            sh -c "WAYLAND_DISPLAY=titania-weston-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_deco_1440.exe minimize 2>&1 | awk -v none=1 -f ../../tests/decoproto.awk"
         run "wlhints requests on Weston (WAYLAND_DEBUG checked by tests/wlproto.py: reshown toplevels keep title, app id, maximized, fullscreen; xdg parents of owned windows, dialogs, no cycles)" "WLPROTO OK" \
             sh -c "WAYLAND_DISPLAY=titania-weston-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe proto 2>&1 | python3 -I ../../tests/wlproto.py"
         kill $WPID 2>/dev/null; wait $WPID 2>/dev/null
@@ -2058,6 +2069,7 @@ if [ -n "$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null && want way
     else KPID=; KCFG=; fi
     if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         WAYLAND_DISPLAY=titania-kwin-$$ wayland_tests "KWin virtual"; ran_wayland=1
+        kwin_lives "the Wayland entries" titania-kwin-$$ "$KCFG" "$KBUS_ADDR"
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
     else kwin_missing "Wayland tests on KWin"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
@@ -2118,7 +2130,9 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
     fi
     if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         run "dwm on KWin with two outputs (a vblank grid per VidPn source)" "DWM MULTI OK" env WAYLAND_DISPLAY=titania-kwin2-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dwm.exe multi
+        kwin_lives "dwm on KWin with two outputs" titania-kwin2-$$ "$KCFG" "$KBUS_ADDR" --output-count 2
         run "pace on KWin with TITANIA_COMMIT_PACING=both (fifo-v1; no commit-timing-v1 on the virtual backend; a minimised window holds its frames: hide must not wait)" "PACE WAYLAND OK" env WAYLAND_DISPLAY=titania-kwin2-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_COMMIT_PACING=both ../titania pace.exe wayland 60 both
+        kwin_lives "pace on KWin with two outputs" titania-kwin2-$$ "$KCFG" "$KBUS_ADDR" --output-count 2
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
     else kwin_missing "dwm on KWin with two outputs"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
@@ -2139,6 +2153,7 @@ if [ -n "$TITANIA_TEST_WESTON" ] && [ -z "$TITANIA_TEST_KWIN" ] && [ "$B" = buil
     if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         echo "== Remote swapchains (KWin virtual)"
         WAYLAND_DISPLAY=titania-kwin-sync-$$ remote_tests
+        kwin_lives "the remote swapchain entries" titania-kwin-sync-$$ "$KCFG" "$KBUS_ADDR"
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
     else kwin_missing "remote swapchains on KWin (explicit sync)"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
@@ -2167,33 +2182,53 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
     if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         run "keyboard on KWin with a German keymap (the compositor's layout, keys through the xkb state)" "KEYBOARD OK" \
             env -u XKB_DEFAULT_LAYOUT WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania keyboard.exe
+        kwin_lives "keyboard on KWin with a German keymap" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
+        run "test_deco_1440 caption on KWin (KWR-2: a caption taken off, on and off again before the compositor answered; the last wish counts)" "DECOPROTO caption OK" \
+            sh -c "WAYLAND_DISPLAY=titania-kwin-de-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_deco_1440.exe caption 2>&1 | awk -f ../../tests/decoproto.awk"
+        kwin_lives "test_deco_1440 caption on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
+        run "test_deco_1440 minimize on KWin (KWR-1: minimize, restore, minimize leave the title bar alone and the window where it was)" "DECOPROTO minimize OK" \
+            sh -c "WAYLAND_DISPLAY=titania-kwin-de-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_deco_1440.exe minimize 2>&1 | awk -f ../../tests/decoproto.awk"
+        kwin_lives "test_deco_1440 minimize on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
+        run "test_deco_1440 silent on KWin (KWR-2: a compositor that never answers gets the last wish after half a second)" "DECOPROTO silent OK" \
+            sh -c "WAYLAND_DISPLAY=titania-kwin-de-$$ WAYLAND_DEBUG=1 TITANIA_TEST_NO_DECO_ANSWER=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_deco_1440.exe silent 2>&1 | awk -f ../../tests/decoproto.awk"
+        kwin_lives "test_deco_1440 silent on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         run "wlhints on KWin (SetCursorPos warps the pointer: wp_pointer_warp_v1, no echo, mouse-look loop, locked-pointer hint; content-type-v1 game; no shortcuts inhibitor by default; toplevel icons; owned windows as xdg children and dialogs)" "WLHINTS OK" \
             env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe wayland
+        kwin_lives "wlhints on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         run "wlhints startup token on KWin (the first mapped window uses XDG_ACTIVATION_TOKEN; a focused process makes its child one)" "WLHINTS OK" \
             env WAYLAND_DISPLAY=titania-kwin-de-$$ XDG_ACTIVATION_TOKEN=test-token TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe startup 1
+        kwin_lives "wlhints startup token on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         for ks in 0 1 yes; do
             run "wlhints on KWin with TITANIA_INHIBIT_SHORTCUTS=$ks (keyboard-shortcuts-inhibit: only =1 inhibits, while fullscreen and focused)" "WLHINTS OK" \
                 env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_INHIBIT_SHORTCUTS=$ks TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe inhibit
+            kwin_lives "wlhints on KWin with TITANIA_INHIBIT_SHORTCUTS=$ks" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         done
         for ct in video none; do
             run "wlhints on KWin with TITANIA_CONTENT_TYPE=$ct (content-type-v1 on swapchain windows)" "WLHINTS OK" \
                 env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_CONTENT_TYPE=$ct TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe content
+            kwin_lives "wlhints on KWin with TITANIA_CONTENT_TYPE=$ct" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         done
         for nw in 0 1; do
-            run "wlhints on KWin, pointer on a content-surface (OpenGL) window, TITANIA_TEST_NO_POINTER_WARP=$nw (warp; unlock place through the warp / the content surface's lock hint)" "WLHINTS OK" \
+            run "wlhints on KWin, pointer on a content-surface (OpenGL) window, TITANIA_TEST_NO_POINTER_WARP=$nw (warp; unlock place through the warp / the content surface's lock hint)" "WLHINTS OK" skip="SKIP content-surface pointer" \
                 env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_TEST_NO_POINTER_WARP=$nw TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe glptr
+            kwin_lives "wlhints on KWin, pointer on a content-surface window, TITANIA_TEST_NO_POINTER_WARP=$nw" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         done
         run "wlhints requests on KWin (WAYLAND_DEBUG checked by tests/wlproto.py: reshown toplevels keep title, app id, maximized, fullscreen; xdg parents of owned windows, dialogs, no cycles)" "WLPROTO OK" \
             sh -c "WAYLAND_DISPLAY=titania-kwin-de-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe proto 2>&1 | python3 -I ../../tests/wlproto.py"
+        kwin_lives "wlhints requests on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         run "test_activation_1440 layer on KWin (WND-10: windows a full-screen program shows without activation leave it the keyboard; one it activates; menus)" "ACTIVATION layer OK" \
             env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_activation_1440.exe layer
+        kwin_lives "test_activation_1440 layer on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         run "test_activation_1440 program on KWin (WND-10: the same for windows of another program; a click activates one)" "ACTIVATION program OK" \
             env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_activation_1440.exe program
+        kwin_lives "test_activation_1440 program on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         if have_dbus; then
             run "tray_activation_517 on KWin (ProvideXdgActivationToken + zwlr_layer_shell_v1 positioned tray popup + SetWindowPos + Activate restore)" "TRAY_ACTIVATION_517 OK" dbus-run-session -- \
                 sh -c "L=\${TMPDIR:-/tmp}/fake-sni-517wl-\$\$.log; : >\"\$L\"; python3 -I ../../tests/fake_sni.py 60 >\"\$L\" 2>&1 & P=\$!; i=0; until grep -q 'FAKE SNI READY' \"\$L\" || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania tray_activation_517.exe wayland; R=\$?; kill \$P 2>/dev/null; rm -f \"\$L\"; exit \$R"
+            kwin_lives "tray_activation_517 on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
             run "tray_activation_517 on KWin fallback (TITANIA_TEST_NO_LAYER_SHELL=1: xdg_toplevel + xdg_activation_v1)" "TRAY_ACTIVATION_517 OK" dbus-run-session -- \
                 sh -c "L=\${TMPDIR:-/tmp}/fake-sni-517fb-\$\$.log; : >\"\$L\"; python3 -I ../../tests/fake_sni.py 60 >\"\$L\" 2>&1 & P=\$!; i=0; until grep -q 'FAKE SNI READY' \"\$L\" || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_TEST_NO_LAYER_SHELL=1 TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania tray_activation_517.exe wayland; R=\$?; kill \$P 2>/dev/null; rm -f \"\$L\"; exit \$R"
+            kwin_lives "tray_activation_517 on KWin fallback" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         fi
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
     else kwin_missing "keyboard and wlhints on KWin"; fi

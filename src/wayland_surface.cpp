@@ -1946,6 +1946,8 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     wl_surface_commit(ww->surface);
     bool mapped_now = !ww->configured;
     ww->configured = true;
+    if (ww->deco_answer) ww->deco_wait = ww->deco_answer = false;
+    deco_send(ww);   /* a title bar mode wanted since the last one was asked for */
     bool activated_now = false;
     if (mapped_now) { owner_mapped(ww); activated_now = activate_mapped(ww); }
     tt_window *w = ww->win;
@@ -1965,7 +1967,14 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
 }
 const struct xdg_surface_listener tt_wl::xdg_surface_listener = { xdg_configure };
 
-static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *dc, uint32_t mode) {}
+static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *dc, uint32_t mode)
+{
+    struct tt_wl_window *ww = (tt_wl_window *)d;
+    (void)mode;
+    tt_wl_lock();
+    if (ww->deco == dc && !wl.test_no_deco_answer) ww->deco_answer = true;
+    tt_wl_unlock();
+}
 static const struct zxdg_toplevel_decoration_v1_listener deco_listener = { deco_configure };
 
 /* cb_dispatch holds tt_wl_lock around fscale_preferred: queue DPI notifications and flush them
@@ -2066,6 +2075,8 @@ void tt_wl::create_roles(struct tt_wl_window *ww)
     if (wl.deco_mgr) {
         ww->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(wl.deco_mgr, ww->top);
         zxdg_toplevel_decoration_v1_add_listener(ww->deco, &deco_listener, ww);
+        ww->deco_sent = ww->decorated;
+        ww->deco_wait = ww->deco_answer = false; ww->deco_sync = 0; ww->deco_due_ns = 0;
         zxdg_toplevel_decoration_v1_set_mode(ww->deco, ww->decorated ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
     }
     if (ww->cached_title) xdg_toplevel_set_title(ww->top, ww->cached_title);

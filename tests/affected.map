@@ -11300,3 +11300,10 @@ src/kernel32_vm.cpp            ^test_huge_files_1440 own\b
 src/dirwatch.cpp               ^test_huge_files_1440 watch\b
 tests/test_huge_files_1440.c   ^test_huge_files_1440\b
 tests/huge_files_1440.sh       ^test_huge_files_1440\b
+src/user32.cpp                 ^test_deco_1440\b
+src/user32_events.cpp          ^test_deco_1440 minimize\b
+src/wayland.cpp                ^test_deco_1440 silent\b
+src/wayland_popup.cpp          ^test_deco_1440\b
+src/wayland_surface.cpp        ^test_deco_1440\b
+tests/test_deco_1440.c         ^test_deco_1440\b
+tests/decoproto.awk            ^test_deco_1440\b
