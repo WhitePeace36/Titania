@@ -10713,3 +10713,9 @@ src/process_thread.cpp         ^(cpu_topo|test_cpu_topology_1440)\b
 src/wmi.cpp                    ^(cpu_topo|test_cpu_topology_1440)\b
 tests/test_cpu_topology_1440.c ^(cpu_topo|test_cpu_topology_1440)\b
 tests/cpu_topology.sh          ^(cpu_topo|test_cpu_topology_1440)\b
+src/kernel32_vm.cpp            ^test_page_race_1440\b
+src/seh.cpp                    ^test_page_race_1440\b
+src/seh32.cpp                  ^test_page_race_1440\b
+tests/test_page_race_1440.c    ^test_page_race_1440\b
+src/kernel32_ext.cpp           ^test_page_race_1440 calls\b
+src/ws2_32.cpp                 ^test_page_race_1440 calls\b
