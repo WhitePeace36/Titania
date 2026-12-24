@@ -5,12 +5,12 @@
 #include <stdarg.h>
 typedef struct Rec { struct Rec *next; void *h; } Rec;
 static void say(const char *f, ...) { char b[300]; DWORD w; va_list a; int n; va_start(a, f); n = wvsprintfA(b, f, a); va_end(a); WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), b, n, &w, NULL); }
-volatile LONG hits; static int fix, limit; static BYTE *hp;
+volatile LONG hits; static int fix; static BYTE *hp;
 __asm__(".section .hcode,\"xr\"\n.balign 4096\n_hcode: incl _hits\nmovl $1,%eax\nret\n.fill 4090,1,0xCC\n.text");
 extern BYTE hcode[];
 __attribute__((aligned(4096))) static BYTE hdata[8192];
 static void body(BYTE *p) { p[0] = 0xFF; p[1] = 0x05; *(void **)(p + 2) = (void *)&hits; p[6] = 0xB8; *(DWORD *)(p + 7) = 1; p[11] = 0xC3; }
-static int __cdecl good(EXCEPTION_RECORD *r, void *f, CONTEXT *c, void *d) { (void)f; (void)c; (void)d; say(" good(%lX,%lX)", r->ExceptionCode, r->ExceptionFlags); return 1; }
+static int limit; static int __cdecl good(EXCEPTION_RECORD *r, void *f, CONTEXT *c, void *d) { (void)f; (void)c; (void)d; if (++limit > 6) ExitProcess(66); say(" good(%lX,%lX)", r->ExceptionCode, r->ExceptionFlags); return 1; }
 static int __cdecl plain(EXCEPTION_RECORD *r, void *f, CONTEXT *c, void *d) { (void)f; (void)c; (void)d; (void)r; hits++; return 1; }
 static LONG CALLBACK veh(EXCEPTION_POINTERS *p)
 {
@@ -31,8 +31,9 @@ int main(int argc, char **argv)
     case 'f': hp = (BYTE *)plain; break; case 'z': hp = NULL; break; case '9': hp = (BYTE *)0x9000; break; }
     fix = k[3] == 'x'; if (k[3] != '-') AddVectoredExceptionHandler(1, veh); SetUnhandledExceptionFilter(last);
     __asm__("movl %%fs:0,%0" : "=r"(o));
-    first.h = k[2] == '1' ? hp : (BYTE *)good; second.h = k[2] == '1' ? (BYTE *)good : hp; first.next = &second; second.next = (Rec *)-1;
-    if ((char *)&first > (char *)&second) { Rec *t; first.next = (Rec *)-1; second.next = &first; t = &second; second.h = k[2] == '1' ? hp : (BYTE *)good; first.h = k[2] == '1' ? (BYTE *)good : hp; __asm__ volatile("movl %0,%%fs:0" : : "r"(t) : "memory"); }
+    if (k[5] == 'e') o = (DWORD)-1;      /* the chain ends here: what the server edition says to it */
+    first.h = k[2] == '1' ? hp : (BYTE *)good; second.h = k[2] == '1' ? (BYTE *)good : hp; first.next = &second; second.next = (Rec *)o;
+    if ((char *)&first > (char *)&second) { Rec *t; first.next = (Rec *)o; second.next = &first; t = &second; second.h = k[2] == '1' ? hp : (BYTE *)good; first.h = k[2] == '1' ? (BYTE *)good : hp; __asm__ volatile("movl %0,%%fs:0" : : "r"(t) : "memory"); }
     else __asm__ volatile("movl %0,%%fs:0" : : "r"(&first) : "memory");
     if (k[1] == 'E') RaiseException(0xE0001440, 0, 0, NULL); else if (k[1] == 'A') *(volatile int *)0x1000 = 1; else __asm__ volatile("int3");
     __asm__ volatile("movl %0,%%fs:0" : : "r"(o) : "memory"); say(" went on"); return 7;
