@@ -115,20 +115,43 @@ def step3():
 def step4():
     unplug("event2")
 
-# Step 5: CTRL-1440-7 cleanup + PADS-2 — 4 pads fill slots 0..3
+# Step 5: CTRL-1440-7 review #107 #4 — IN_ATTRIB hotplug after trailing-slash VDF dir aliases xi.dir
 def step5():
-    unplug("event1")
+    path = os.path.join(d, "event3")
+    if os.path.exists(path): os.unlink(path)
+    os.mkfifo(path, 0o000)
+    os.chmod(path, 0o000)
+    time.sleep(0.04)
+    os.chmod(path, 0o600)
+    end = time.time() + 2.0
+    while True:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+            break
+        except OSError:
+            if time.time() > end: return
+            time.sleep(0.005)
+    os.set_blocking(fd, True)
+    dev["event3"] = fd
+    hdr = f"TITANIA-PAD 1\nname Attrib Pad\nid 1209 0099\nkey {' '.join(map(hex, XBOX))}\n"
+    hdr += "".join(f"abs {c} {lo} {hi}\n" for c, lo, hi in AX6) + "end\n"
+    os.write(fd, hdr.encode())
+    send("event3", *((ABS, a, 128) for a in (X, Y, RX, RY)))
+
+# Step 6: CTRL-1440-7 cleanup + PADS-2 — 4 pads fill slots 0..3
+def step6():
+    unplug("event1", "event3")
     for k in range(1, 5):
         plug(f"event{k}", f"Pad {k}", 0x1209, 0x0010 + k, XBOX, AX6,
              [(a, 128) for a in (X, Y, RX, RY)], ff=True)
 
-# Step 6: PADS-2 — Steam Virtual Gamepad displaces vibrating event1 out of slot 0 (all 4 taken)
-def step6():
+# Step 7: PADS-2 — Steam Virtual Gamepad displaces vibrating event1 out of slot 0 (all 4 taken)
+def step7():
     plug("event5", "Steam Virtual Gamepad", 0x28de, 0x11ff, XBOX, AX6,
          [(a, 128) for a in (X, Y, RX, RY)], ff=True)
 
-# Step 7: PADS-1 — DS4 on hid-generic vs DS4 on hid-playstation
-def step7():
+# Step 8: PADS-1 — DS4 on hid-generic vs DS4 on hid-playstation
+def step8():
     unplug("event1", "event2", "event3", "event4", "event5")
     h_gen = setup_hid_sysfs("hid_ds4_gen", "hid-generic")
     h_ps = setup_hid_sysfs("hid_ds4_sony", "playstation")
@@ -137,31 +160,31 @@ def step7():
     plug("event2", "Sony DS4 Pad", 0x054c, 0x09cc, XBOX, AX6,
          [(X, 128), (Y, 128), (RX, 128), (RY, 128), (Z, 0), (RZ, 0)], syspath=h_ps)
 
-# Step 8: PADS-1 — move right stick + triggers on both
-def step8():
+# Step 9: PADS-1 — move right stick + triggers on both
+def step9():
     send("event1", (ABS, Z, 255), (ABS, RZ, 0), (ABS, RX, 255), (ABS, RY, 128))
     send("event2", (ABS, RX, 255), (ABS, RY, 0), (ABS, RZ, 255))
 
-# Step 9: PADR-2 — 12-button contiguous HID pad and 8-button contiguous HID pad
-def step9():
+# Step 10: PADR-2 — 12-button contiguous HID pad and 8-button contiguous HID pad
+def step10():
     unplug("event1", "event2")
     plug("event1", "PS3/Switch 12-btn HID", 0x1209, 0x0402, list(range(A, START + 1)), AX4,
          [(a, 128) for a in (X, Y, Z, RZ)])
     plug("event2", "8-btn Dual-Stick HID", 0x1209, 0x0403, list(range(A, TR + 1)), AX4,
          [(a, 128) for a in (X, Y, Z, RZ)])
 
-# Step 10: PADR-2 — press face(C), shoulders(WEST/Z), triggers(TL/TR), back/start(TL2/TR2), thumbs(SELECT/START)
-def step10():
+# Step 11: PADR-2 — press face(C), shoulders(WEST/Z), triggers(TL/TR), back/start(TL2/TR2), thumbs(SELECT/START)
+def step11():
     send("event1", (KEY, C, 1), (KEY, WEST, 1), (KEY, BTN_Z, 1), (KEY, TL, 1), (KEY, TR, 1))
     send("event2", (KEY, TL, 1), (KEY, TR, 1), (ABS, Z, 255), (ABS, RZ, 0))
 
-# Step 11: PADR-2 — release triggers, press TL2/TR2 (Back/Start must NOT pull triggers!) + L3/R3
-def step11():
+# Step 12: PADR-2 — release triggers, press TL2/TR2 (Back/Start must NOT pull triggers!) + L3/R3
+def step12():
     send("event1", (KEY, C, 0), (KEY, WEST, 0), (KEY, BTN_Z, 0), (KEY, TL, 0), (KEY, TR, 0),
          (KEY, TL2, 1), (KEY, TR2, 1), (KEY, SELECT, 1), (KEY, START, 1))
 
-# Step 12: PADR-5 — BTN_SOUTH without ABS_X (dance mat, SNES pad, right Joy-Con) + 2 rejected non-controllers
-def step12():
+# Step 13: PADR-5 — BTN_SOUTH without ABS_X (dance mat, SNES pad, right Joy-Con) + 2 rejected non-controllers
+def step13():
     unplug("event1", "event2")
     capabilities("event11", [A, DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT], [])
     capabilities("event12", [A, B], [HAT0X, HAT0Y])
@@ -177,41 +200,41 @@ def step12():
     send("event12", (ABS, HAT0X, -1), (KEY, B, 1))
     send("event13", (ABS, RX, 255), (KEY, A, 1))
 
-# Step 13: CTL-104 + HPM-5 — clean Xbox pad for keystrokes
-def step13():
+# Step 14: CTL-104 + HPM-5 — clean Xbox pad for keystrokes
+def step14():
     unplug("event11", "event12", "event13", "event14", "event15")
     plug("event1", "Xbox Keystroke Pad", 0x045e, 0x028e, XBOX, AX6, [(a, 128) for a in (X, Y, RX, RY)])
 
-# Step 14: CTL-104 — stick directions: L UP -> L UPRIGHT -> neutral, R DOWNLEFT -> neutral
-def step14():
+# Step 15: CTL-104 — stick directions: L UP -> L UPRIGHT -> neutral, R DOWNLEFT -> neutral
+def step15():
     send("event1", (ABS, Y, 0))
     send("event1", (ABS, X, 255))
     send("event1", (ABS, X, 128), (ABS, Y, 128))
     send("event1", (ABS, RX, 0), (ABS, RY, 255))
     send("event1", (ABS, RX, 128), (ABS, RY, 128))
 
-# Step 15: CTL-104 — hold DPAD_DOWN for repeat test
-def step15():
+# Step 16: CTL-104 — hold DPAD_DOWN for repeat test
+def step16():
     send("event1", (ABS, HAT0Y, 1))
 
-# Step 16: CTL-104 — release DPAD_DOWN
-def step16():
+# Step 17: CTL-104 — release DPAD_DOWN
+def step17():
     send("event1", (ABS, HAT0Y, 0))
 
-# Step 17: HPM-5 — press/release A and B while XInputEnable(FALSE)
-def step17():
+# Step 18: HPM-5 — press/release A and B while XInputEnable(FALSE)
+def step18():
     send("event1", (KEY, A, 1))
     send("event1", (KEY, A, 0))
     send("event1", (KEY, B, 1))
     send("event1", (KEY, B, 0))
 
-# Step 18: HPM-5 — press/release X after XInputEnable(TRUE)
-def step18():
+# Step 19: HPM-5 — press/release X after XInputEnable(TRUE)
+def step19():
     send("event1", (KEY, NORTH, 1))
     send("event1", (KEY, NORTH, 0))
 
 steps = [step1, step2, step3, step4, step5, step6, step7, step8, step9,
-         step10, step11, step12, step13, step14, step15, step16, step17, step18]
+         step10, step11, step12, step13, step14, step15, step16, step17, step18, step19]
 end = time.time() + 30
 print("FAKE XINPUT BATCH READY", flush=True)
 n = 1

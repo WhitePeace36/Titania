@@ -32,6 +32,7 @@
 #include "joystick.h"
 #include "hid.h"
 #include "util/stdcall_takes.h"
+#include "util/fd_io.h"
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
 #include <linux/input.h>
@@ -324,7 +325,7 @@ bool hid_desc_z_rz_before_rx_ry(const uint8_t *d, size_t n)
             if (tag == 8 && (val & 2) && !(val & 1)) {   /* Input (Data, Variable) */
                 uint32_t cnt = std::min<uint32_t>(rcount, 256);
                 if (has_min && has_max && umax >= umin) {
-                    for (uint32_t k = 0; k < cnt; k++) record(umin + k <= umax ? umin + k : umax);
+                    for (uint32_t k = 0; k < cnt; k++) record(k <= umax - umin ? umin + k : umax);
                 } else if (!usages.empty()) {
                     for (uint32_t k = 0; k < cnt; k++) record(k < usages.size() ? usages[k] : usages.back());
                 }
@@ -357,14 +358,9 @@ bool hid_generic_ds_axes(const Pad &p)
     }
     uint8_t buf[4096];
     size_t n = 0;
-    while (n < sizeof buf) {
-        ssize_t r;
-        do { r = read(fd, buf + n, sizeof buf - n); } while (r < 0 && errno == EINTR);
-        if (r <= 0) break;
-        n += (size_t)r;
-    }
+    bool ok = tt_read_all_fd(fd, buf, sizeof buf, &n);
     close(fd);
-    return hid_desc_z_rz_before_rx_ry(buf, n);
+    return ok && hid_desc_z_rz_before_rx_ry(buf, n);
 }
 
 /* Which axes are the right stick and the triggers. The kernel's gamepad specification has the stick on RX/RY and the
@@ -1098,17 +1094,18 @@ void *input_thread(void *)
             std::string want_dir, want_base;
             size_t sl = cur_filter_file.rfind('/');
             if (sl != std::string::npos) { want_dir = sl ? cur_filter_file.substr(0, sl) : "/"; want_base = cur_filter_file.substr(sl + 1); }
+            bool armed = want_dir != filter_dir || want_base != filter_base;
             if (want_dir != filter_dir) {
                 if (filter_wd >= 0 && filter_wd != xi.dir_wd) inotify_rm_watch(xi.ino, filter_wd);
                 filter_wd = -1;
-                filter_dir = want_dir;
                 if (!want_dir.empty()) {
-                    uint32_t m = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE;
-                    filter_wd = (want_dir == xi.dir) ? inotify_add_watch(xi.ino, want_dir.c_str(), m | IN_MASK_ADD)
-                                                     : inotify_add_watch(xi.ino, want_dir.c_str(), m);
+                    uint32_t m = IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_CREATE | IN_DELETE | IN_MASK_ADD;
+                    filter_wd = inotify_add_watch(xi.ino, want_dir.c_str(), m);
                 }
+                if (want_dir.empty() || filter_wd >= 0) filter_dir = want_dir;
             }
             filter_base = want_base;
+            if (armed && filter_wd >= 0) { refresh_filter(true); wait_ms = 0; }
         }
         if (!rjobs.empty()) { if (!hand_to_motors(rjobs)) run_rumble_jobs(rjobs); wait_ms = 0; }   /* what is due next has changed */
         if (!resolve.empty()) { resolve_batteries(resolve); wait_ms = 0; }
@@ -1119,11 +1116,12 @@ void *input_thread(void *)
             if (!pf[i].revents) continue;
             if (pf[i].fd == xi.wake) { uint64_t v; (void)!read(xi.wake, &v, 8); continue; }
             if (!who[i]) {   /* inotify: new or changed nodes, or SteamVirtualGamepadInfo file changed */
-                char buf[4096];
-                ssize_t n = read(xi.ino, buf, sizeof buf);
+                alignas(struct inotify_event) char buf[4096];
+                ssize_t n = tt_read_some_fd(xi.ino, buf, sizeof buf);
                 bool filter_changed = false;
                 for (ssize_t off = 0; off < n;) {
                     auto *ev = (struct inotify_event *)(buf + off);
+                    if (ev->mask & IN_Q_OVERFLOW) filter_changed = true;
                     if (ev->wd == xi.dir_wd && ev->len && !strncmp(ev->name, "event", 5) && !strchr(ev->name, '.') && (ev->mask & (IN_CREATE | IN_ATTRIB | IN_MOVED_TO))) {
                         std::string path = xi.dir + "/" + ev->name;
                         /* the pad that had this node goes first (bug: its end was not read yet, so the pad that took its name,

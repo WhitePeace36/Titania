@@ -166,7 +166,41 @@ int main(int argc, char **argv)
     CHECK(wait_state(0, ERROR_DEVICE_NOT_CONNECTED, 0, 1000), "CTRL-1440-7: slot 0 empty while DualSense still hidden");
     put_file("vg.vdf", vdf_none);
     CHECK(wait_caps_vid(0, 0x054C, 0x0CE6, 1000), "CTRL-1440-7: DualSense returns after Steam VG leaves");
-    SetEnvironmentVariableA("SteamVirtualGamepadInfo", NULL);
+
+    /* Review #107 #3: MoveFileA (IN_MOVED_FROM) unhides pad; immediate post-env VDF edit closes watch-after-read race */
+    put_file("vg.vdf", vdf_ds);
+    CHECK(wait_state(0, ERROR_DEVICE_NOT_CONNECTED, 0, 800), "CTRL-1440-7: hidden before MoveFileA");
+    {
+        char src_z[MAX_PATH], dst_z[MAX_PATH], vdf2[MAX_PATH];
+        snprintf(src_z, sizeof src_z, "Z:%s/vg.vdf", dir);
+        snprintf(dst_z, sizeof dst_z, "Z:%s/vg_moved.vdf", dir);
+        CHECK(MoveFileA(src_z, dst_z), "CTRL-1440-7: MoveFileA vg.vdf");
+        CHECK(wait_caps_vid(0, 0x054C, 0x0CE6, 1000), "CTRL-1440-7: MoveFileA (IN_MOVED_FROM) unhides DualSense");
+        DeleteFileA(dst_z);
+
+        /* Immediate post-env VDF edit (0 ms sleep): must not miss edit between refresh_filter and inotify_add_watch */
+        put_file("vg2.vdf", vdf_ds);
+        snprintf(vdf2, sizeof vdf2, "%s/vg2.vdf", dir);
+        SetEnvironmentVariableA("SteamVirtualGamepadInfo", vdf2);
+        CHECK(pGetState(0, &st) == ERROR_DEVICE_NOT_CONNECTED, "CTRL-1440-7: vg2 hides immediately");
+        put_file("vg2.vdf", vdf_none);
+        CHECK(wait_caps_vid(0, 0x054C, 0x0CE6, 1000), "CTRL-1440-7: immediate post-env VDF edit unhides DualSense");
+    }
+
+    /* Review #107 #4: trailing-slash VDF dir aliasing xi.dir preserves IN_ATTRIB hotplug */
+    {
+        char vdf_in[MAX_PATH], vdf_in_z[MAX_PATH];
+        put_file("input/vg_in.vdf", vdf_none);
+        snprintf(vdf_in, sizeof vdf_in, "%s/input//vg_in.vdf", dir);
+        SetEnvironmentVariableA("SteamVirtualGamepadInfo", vdf_in);
+        CHECK(pGetState(0, &st) == 0, "CTRL-1440-7: trailing-slash VDF dir armed");
+        Sleep(30);
+        step(5);   /* creates event3 mode 0000, waits 40ms, then chmod 0600 (IN_ATTRIB only) */
+        CHECK(wait_caps_vid(1, 0x1209, 0x0099, 1000), "CTRL-1440-7: IN_ATTRIB hotplug preserved when VDF dir aliases xi.dir");
+        SetEnvironmentVariableA("SteamVirtualGamepadInfo", NULL);
+        snprintf(vdf_in_z, sizeof vdf_in_z, "Z:%s/input/vg_in.vdf", dir);
+        DeleteFileA(vdf_in_z);
+    }
 
     /* Env-var toggle (SDL_GAMECONTROLLER_IGNORE_DEVICES) reflected immediately in XInputGetState */
     SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES", "0x054C/0x0CE6");
@@ -175,39 +209,39 @@ int main(int argc, char **argv)
     CHECK(pGetState(0, &st) == 0, "CTRL-1440-7: env unhide restores XInput slot immediately");
 
     /* ---- 2. PADS-2: vibrating pad displaced from slot 0 with all 4 taken ---- */
-    step(5);   /* 4 pads fill slots 0..3 */
+    step(6);   /* 4 pads fill slots 0..3 */
     CHECK(wait_caps_vid(0, 0x1209, 0x0011, 1000) && wait_caps_vid(3, 0x1209, 0x0014, 1000), "PADS-2: 4 pads ready");
     XINPUT_VIBRATION vib2 = { 40000, 20000 };
     CHECK(pSetState(0, &vib2) == 0 && last_ff_is("event1", "rumble 40000 20000", 500), "PADS-2: slot 0 vibrating");
-    step(6);   /* Steam VG arrives, pushes event1 out (slot -1) */
+    step(7);   /* Steam VG arrives, pushes event1 out (slot -1) */
     CHECK(wait_caps_vid(0, 0x28DE, 0x11FF, 1000), "PADS-2: Steam VG took slot 0");
     CHECK(last_ff_is("event1", "rumble 0 0", 500), "PADS-2: displaced pad stops vibrating");
 
     /* ---- 3. PADS-1: DS4 on hid-generic vs hid-playstation (all 6 axes) ---- */
-    step(7);
+    step(8);
     CHECK(wait_caps_vid(0, 0x1209, 0x0401, 1000) && wait_caps_vid(1, 0x054C, 0x09CC, 1000), "PADS-1: both DS4 pads ready");
     STATE(0, "0000 0 0 128,-128 128,-128", "PADS-1: hid-generic DS4 at rest");
     STATE(1, "0000 0 0 128,-128 128,-128", "PADS-1: hid-playstation DS4 at rest");
-    step(8);
+    step(9);
     STATE(0, "0000 255 128 128,-128 32767,32767", "PADS-1: hid-generic DS4 Z/Rz stick + Rx/Ry triggers");
     STATE(1, "0000 0 255 128,-128 32767,32767", "PADS-1: hid-playstation DS4 Rx/Ry stick + Z/Rz triggers");
 
     /* ---- 4. PADR-2: contiguous generic HID buttons (12-btn and 8-btn) ---- */
-    step(9);
+    step(10);
     CHECK(wait_caps_vid(0, 0x1209, 0x0402, 1000) && wait_caps_vid(1, 0x1209, 0x0403, 1000), "PADR-2: contiguous pads ready");
     STATE(0, "0000 0 0 128,-128 128,-128", "PADR-2: 12-btn pad at rest");
     STATE(1, "0000 0 0 128,-128 128,-128", "PADR-2: 8-btn pad at rest (triggers NOT half-pressed)");
-    step(10);
+    step(11);
     /* 12-btn: C->X(4000), WEST->LB(0100), Z->RB(0200), TL->LT(255), TR->RT(255) => 0x4300 255 255 */
     STATE(0, "4300 255 255 128,-128 128,-128", "PADR-2: 12-btn face/shoulders/triggers");
     /* 8-btn: TL->BACK(0020), TR->START(0010), Z=255/RZ=0 -> RX=32767,RY=32767 */
     STATE(1, "0030 0 0 128,-128 32767,32767", "PADR-2: 8-btn back/start + right stick");
-    step(11);
+    step(12);
     /* 12-btn: TL2->BACK(0020), TR2->START(0010), SELECT->L3(0040), START->R3(0080) => 0x00f0, triggers 0 0! */
     STATE(0, "00f0 0 0 128,-128 128,-128", "PADR-2: 12-btn back/start/L3/R3 without pulling triggers");
 
     /* ---- 5. PADR-5: BTN_SOUTH without ABS_X (dance mat, SNES pad, right Joy-Con) ---- */
-    step(12);
+    step(13);
     CHECK(wait_caps_vid(0, 0x1209, 0x0501, 1000), "PADR-5: dance mat detected");
     CHECK(wait_caps_vid(1, 0x1209, 0x0502, 1000), "PADR-5: SNES pad detected");
     CHECK(wait_caps_vid(2, 0x1209, 0x0503, 1000), "PADR-5: right Joy-Con detected");
@@ -217,12 +251,12 @@ int main(int argc, char **argv)
     STATE(2, "1000 0 0 0,0 32767,-128", "PADR-5: right Joy-Con A + RX right");
 
     /* ---- 6. CTL-104: XInputGetKeystroke thumbsticks & held repeat ---- */
-    step(13);
+    step(14);
     CHECK(wait_caps_vid(0, 0x045E, 0x028E, 1000), "CTL-104: Xbox pad ready");
     XINPUT_KEYSTROKE ks;
     while (pGetKeystroke(0, 0, &ks) == 0) {}
 
-    step(14);   /* L UP -> L UPRIGHT -> neutral, R DOWNLEFT -> neutral */
+    step(15);   /* L UP -> L UPRIGHT -> neutral, R DOWNLEFT -> neutral */
     static const WORD want_vk[6] = {
         VK_PAD_LTHUMB_UP, VK_PAD_LTHUMB_UP,
         VK_PAD_LTHUMB_UPRIGHT, VK_PAD_LTHUMB_UPRIGHT,
@@ -247,7 +281,7 @@ int main(int argc, char **argv)
     }
 
     /* Held button repeat */
-    step(15);   /* hold DPAD_DOWN */
+    step(16);   /* hold DPAD_DOWN */
     int saw_down = 0, saw_rep = 0;
     DWORD t0 = GetTickCount();
     while (GetTickCount() - t0 < 650) {
@@ -259,7 +293,7 @@ int main(int argc, char **argv)
         Sleep(15);
     }
     CHECK(saw_down == 1 && saw_rep >= 1, "CTL-104: DPAD_DOWN down=%d repeat=%d", saw_down, saw_rep);
-    step(16);   /* release DPAD_DOWN */
+    step(17);   /* release DPAD_DOWN */
     int saw_up = 0;
     for (int i = 0; i < 50 && !saw_up; i++) {
         while (pGetKeystroke(0, 0, &ks) == 0)
@@ -271,14 +305,14 @@ int main(int argc, char **argv)
 
     /* ---- 7. HPM-5: no stale keystrokes queued during XInputEnable(FALSE) ---- */
     pEnable(FALSE);
-    step(17);   /* press/release A and B while disabled */
+    step(18);   /* press/release A and B while disabled */
     Sleep(80);
     CHECK(pGetKeystroke(0, 0, &ks) == ERROR_EMPTY, "HPM-5: empty while disabled");
     pEnable(TRUE);
     int stale = 0;
     while (pGetKeystroke(0, 0, &ks) == 0) stale++;
     CHECK(stale == 0, "HPM-5: %d stale keystrokes replayed after XInputEnable(TRUE)", stale);
-    step(18);   /* press/release X while enabled -> must arrive cleanly */
+    step(19);   /* press/release X while enabled -> must arrive cleanly */
     int x_down = 0, x_up = 0;
     for (int i = 0; i < 50 && (x_down < 1 || x_up < 1); i++) {
         while (pGetKeystroke(0, 0, &ks) == 0) {
