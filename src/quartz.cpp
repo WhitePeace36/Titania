@@ -1623,7 +1623,9 @@ public:
         fs->Release();
         if (hr < 0) {
             f->Release();
-            return hr;
+            /* a missing file, folder or drive and a bad name (sweep131 addsource.*) */
+            bool missing = hr == (HRESULT)0x80070002u || hr == (HRESULT)0x80070003u || hr == (HRESULT)0x8007007Bu;
+            return missing && fh == INVALID_HANDLE_VALUE ? VFW_E_NOT_FOUND : hr;
         }
         if ((hr = AddFilter(f, name ? name : file)) < 0) { f->Release(); return hr; }
         *filter = f;

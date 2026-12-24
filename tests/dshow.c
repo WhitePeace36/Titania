@@ -429,7 +429,11 @@ static void test_graph(void)
     CHECK_HR(IGraphBuilder_RenderFile(g, L"no such file.avi", NULL), VFW_E_NOT_FOUND);
     CHECK_HR(IGraphBuilder_RenderFile(g, NULL, NULL), E_POINTER);
     f = (IBaseFilter *)1;
-    CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"no such file.avi", L"src", &f), HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+    CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"no such file.avi", L"src", &f), VFW_E_NOT_FOUND);   /* (Win11 26100) */
+    CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"C:\\no such folder\\x.avi", L"src", &f), VFW_E_NOT_FOUND);
+    CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"C:\\bad|name.wav", L"src", &f), VFW_E_NOT_FOUND);
+    CHECK_HR(IGraphBuilder_RenderFile(g, L"C:\\bad|name.wav", NULL), VFW_E_NOT_FOUND);
+    CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"C:\\windows", L"src", &f), HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED));   /* a folder */
     CHECK(f == (IBaseFilter *)1);   /* left alone on failure (Windows) */
     CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"x", L"src", NULL), E_POINTER);
     CHECK_HR(IFilterGraph2_RenderEx(g2, NULL, 2, NULL), E_INVALIDARG);
