@@ -1067,6 +1067,7 @@ struct glctx {
     EGLSurface peer_surf = EGL_NO_SURFACE;
     int peer_w = 0, peer_h = 0;
     uint64_t seen_peer_gen = 0;
+    uint32_t peer_mark = 0;   /* the colour of what this peer has not drawn (it came when the picture was not saved), 0: none */
     bool has_pending_state = false;
     gl_state_snap pending_state = {};
     pid_t owner;   /* thread it is current on, 0: none */
@@ -1083,6 +1084,7 @@ struct glctx {
     std::unordered_map<GLuint, GLuint> ext_fbo_map;   /* implicit Core Profile glBindFramebufferEXT guest ID -> host FBO */
 };
 static const uint32_t CTX_MAGIC = 0x4c474c57;
+static std::unordered_map<void *, glctx *> contexts;   /* live HGLRCs (a stale handle never touches freed memory) */
 struct glsurf {   /* never freed: a pending frame callback may still increment frame_seq */
     HWND hwnd = nullptr; int fmt = 0;
     EGLDisplay edpy = EGL_NO_DISPLAY;
@@ -1117,6 +1119,10 @@ struct glsurf {   /* never freed: a pending frame callback may still increment f
     size_t peer_bytes = 0;
     int peer_w = 0, peer_h = 0;
     uint64_t peer_gen = 0;
+    uint32_t peer_mark = 0;        /* pixels of this colour in peer_px were not drawn by the peer (glctx::peer_mark) */
+    bool peer_skipped = false;     /* the picture was not saved, peer_px is older: there was no second context */
+    bool peer_waited = false;
+    int64_t peer_ns = 0;           /* the last wglMakeCurrent of the context that was current on it already (tt_vblank_now) */
 };
 static std::unordered_map<HWND, glsurf *> surfaces;
 
@@ -1896,7 +1902,11 @@ static bool gl_read_back_rgba(int w, int h, gl_rgba_buf *out)
     if (!is_es && get_iv && read_buf) {
         get_iv(GL_READ_BUFFER, &prev_rb);
         GLboolean drv_dbl = GL_FALSE;
+        GLint draw_fbo = 0;
+        get_iv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
+        if (draw_fbo && bind_fb) bind_fb(GL_DRAW_FRAMEBUFFER, 0);   /* (the answer is the drawn framebuffer's) */
         if (get_bv) get_bv(GL_DOUBLEBUFFER, &drv_dbl);
+        if (draw_fbo && bind_fb) bind_fb(GL_DRAW_FRAMEBUFFER, (GLuint)draw_fbo);
         want_rb = drv_dbl ? GL_BACK : GL_FRONT;
         if ((GLenum)prev_rb != want_rb) read_buf(want_rb);
     }
@@ -1927,6 +1937,18 @@ static bool gl_read_back_rgba(int w, int h, gl_rgba_buf *out)
     if (read_fbo && bind_fb) bind_fb(is_es2 ? GL_FRAMEBUFFER : GL_READ_FRAMEBUFFER, (GLuint)read_fbo);
     return true;
 }
+/* true: something in p is not of the colour mark; own: what is of that colour is taken from there */
+static bool gl_fill_marked(uint8_t *p, size_t n, uint32_t mark, const uint8_t *own)
+{
+    bool drawn = false;
+    for (size_t i = 0; i < n; i += 4) {
+        uint32_t v;
+        memcpy(&v, p + i, 4);
+        if ((v | 0xff000000u) != mark) drawn = true;
+        else if (own) memcpy(p + i, own + i, 4);
+    }
+    return drawn;
+}
 static void gl_flush_peer_to_surf()
 {
     if (!cur_ctx || !cur_ctx->is_peer || !cur_draw) return;
@@ -1934,6 +1956,7 @@ static void gl_flush_peer_to_surf()
     if (w <= 0 || h <= 0) return;
     gl_rgba_buf px;
     if (!gl_read_back_rgba(w, h, &px)) return;
+    if (cur_ctx->peer_mark && !gl_fill_marked(px.p, px.n, cur_ctx->peer_mark, nullptr)) return;
     uint8_t *old_px = nullptr;
     size_t n = 0;
     uint8_t *np = px.release(&n);
@@ -1943,17 +1966,27 @@ static void gl_flush_peer_to_surf()
     cur_draw->peer_bytes = n;
     cur_draw->peer_w = w;
     cur_draw->peer_h = h;
+    cur_draw->peer_mark = cur_ctx->peer_mark;
+    __atomic_store_n(&cur_draw->peer_skipped, false, __ATOMIC_RELAXED);
     __atomic_add_fetch(&cur_draw->peer_gen, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&gl_lock);
     free(old_px);
 }
-static void gl_snapshot_surf_for_peer()
+static void gl_snapshot_surf_for_peer(bool rebind = false)
 {
     if (!cur_ctx || cur_ctx->is_peer || cur_ctx->is_bitmap || !cur_draw) return;
     int w = 0, h = 0;
     pthread_mutex_lock(&gl_lock);
     w = cur_draw->w;
     h = cur_draw->h;
+    int64_t now = tt_vblank_now(), before = cur_draw->peer_ns;
+    if (rebind) cur_draw->peer_ns = now;
+    /* a loop of frames, and no other thread can come: the picture is saved when there is a second context (gl_save_skipped) */
+    if (contexts.size() == 1 && before && now - before < 100000000) {
+        __atomic_store_n(&cur_draw->peer_skipped, true, __ATOMIC_RELAXED);
+        cur_ctx->seen_peer_gen = cur_draw->peer_gen;
+        w = 0;
+    }
     pthread_mutex_unlock(&gl_lock);
     if (w <= 0 || h <= 0) return;
     gl_rgba_buf px;
@@ -1967,16 +2000,35 @@ static void gl_snapshot_surf_for_peer()
     cur_draw->peer_bytes = n;
     cur_draw->peer_w = w;
     cur_draw->peer_h = h;
+    cur_draw->peer_mark = 0;
+    __atomic_store_n(&cur_draw->peer_skipped, false, __ATOMIC_RELAXED);
+    cur_draw->peer_waited = false;
+    pthread_cond_broadcast(&gl_cond);
     pthread_mutex_unlock(&gl_lock);
     free(old_px);
 }
+static void gl_save_skipped() { if (cur_draw && __atomic_load_n(&cur_draw->peer_skipped, __ATOMIC_RELAXED)) gl_snapshot_surf_for_peer(); }
 static void gl_load_peer_from_surf()
 {
     if (!cur_ctx || !cur_ctx->is_peer || !cur_draw) return;
     gl_rgba_buf copy;
     int pw = 0, ph = 0;
     pthread_mutex_lock(&gl_lock);
-    if (cur_draw->peer_px && cur_draw->peer_bytes && cur_draw->peer_w == cur_ctx->peer_w && cur_draw->peer_h == cur_ctx->peer_h) {
+    if (cur_draw->peer_skipped && !cur_draw->peer_waited) {   /* a first thread that draws frames saves it with its next wglMakeCurrent; in vain: not again */
+        cur_draw->peer_waited = true;
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        ts.tv_nsec += 100000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        while (cur_draw->peer_skipped && pthread_cond_clockwait(&gl_cond, &gl_lock, CLOCK_MONOTONIC, &ts) != ETIMEDOUT) {}
+    }
+    /* shortcut: a loop of frames that stands still for over 100 ms just then: a new unshared context sees next to black, which counts if it
+     * blends or reads; it hands over only what it draws. One buffer per window (GFX-10) when a program needs more */
+    bool skipped = cur_draw->peer_skipped;
+    uint32_t mark = skipped ? 0xff020001u : cur_draw->peer_mark;
+    if (skipped && copy.alloc(cur_ctx->peer_w, cur_ctx->peer_h, true)) {
+        pw = cur_ctx->peer_w; ph = cur_ctx->peer_h;
+        for (size_t i = 0; i < copy.n; i += 4) { copy.p[i] = 1; copy.p[i + 2] = 2; }
+    } else if (!skipped && cur_draw->peer_px && cur_draw->peer_bytes && cur_draw->peer_w == cur_ctx->peer_w && cur_draw->peer_h == cur_ctx->peer_h) {
         if (copy.alloc(cur_draw->peer_w, cur_draw->peer_h, false) && copy.n == cur_draw->peer_bytes) {
             memcpy(copy.p, cur_draw->peer_px, copy.n);
             pw = cur_draw->peer_w;
@@ -1985,17 +2037,19 @@ static void gl_load_peer_from_surf()
     }
     pthread_mutex_unlock(&gl_lock);
     if (copy.p && pw > 0 && ph > 0) gl_upload_rgba_buffer(pw, ph, copy.p);
+    cur_ctx->peer_mark = mark;
 }
 static void gl_sync_peer_if_needed()
 {
     if (!cur_ctx || cur_ctx->is_peer || !cur_draw) return;
     uint64_t g = __atomic_load_n(&cur_draw->peer_gen, __ATOMIC_ACQUIRE);
     if (g == cur_ctx->seen_peer_gen) return;
-    gl_rgba_buf copy;
+    gl_rgba_buf copy, own;
     int pw = 0, ph = 0;
     pthread_mutex_lock(&gl_lock);
     g = __atomic_load_n(&cur_draw->peer_gen, __ATOMIC_ACQUIRE);
-    if (g != cur_ctx->seen_peer_gen && cur_draw->peer_px && cur_draw->peer_bytes) {
+    uint32_t mark = cur_draw->peer_mark;
+    if (g != cur_ctx->seen_peer_gen && !cur_draw->peer_skipped && cur_draw->peer_px && cur_draw->peer_bytes) {
         if (copy.alloc(cur_draw->peer_w, cur_draw->peer_h, false) && copy.n == cur_draw->peer_bytes) {
             memcpy(copy.p, cur_draw->peer_px, copy.n);
             pw = cur_draw->peer_w;
@@ -2003,7 +2057,8 @@ static void gl_sync_peer_if_needed()
         }
     }
     pthread_mutex_unlock(&gl_lock);
-    if (copy.p && pw > 0 && ph > 0) gl_upload_rgba_buffer(pw, ph, copy.p);
+    if (copy.p && mark && gl_read_back_rgba(pw, ph, &own)) gl_fill_marked(copy.p, copy.n, mark, own.p);
+    if (copy.p && pw > 0 && ph > 0 && (!mark || own.p)) gl_upload_rgba_buffer(pw, ph, copy.p);
     cur_ctx->seen_peer_gen = g;
 }
 static int gl_swrast_state = -1;
@@ -2183,7 +2238,6 @@ static void apply_gl_state(const gl_state_snap &st, bool no_compat, bool is_es)
     }
 }
 
-static std::unordered_map<void *, glctx *> contexts;   /* live HGLRCs (a stale handle never touches freed memory) */
 
 static tt_window *top_level(tt_window *w)
 {
@@ -2557,7 +2611,7 @@ static void drop_current(void)
         gl_flush_peer_to_surf();
     } else if (cur_ctx && cur_ctx == c && cur_draw && cur_draw == ds && !c->is_peer && !c->is_bitmap) {
         /* Same-context rebind on the window: snapshot backbuffer so a concurrent peer-thread context sees it. */
-        gl_snapshot_surf_for_peer();
+        gl_snapshot_surf_for_peer(true);
     }
     h_eglBindAPI(api);
     bool ok = h_eglMakeCurrent(edpy, dsurf, rsurf, ectx) != 0;
@@ -2618,7 +2672,7 @@ static void drop_current(void)
         if (apply_st) apply_gl_state(st, no_compat, is_es);
         gl_detect_swrast_once();
         if (became_peer) gl_load_peer_from_surf();
-        else gl_sync_peer_if_needed();
+        else { gl_sync_peer_if_needed(); gl_save_skipped(); }
         return true;
     }
     if (cur_ctx != c) c->owner = prev_owner;
@@ -3349,6 +3403,7 @@ static glctx *create_ctx(void *share_h, std::vector<EGLint> attrs, EGLenum api, 
     pthread_mutex_lock(&gl_lock);
     contexts[c] = c;
     pthread_mutex_unlock(&gl_lock);
+    gl_save_skipped();
     return c;
 }
 static bool valid_dc(HDC dc)
