@@ -74,8 +74,8 @@ extern pthread_mutex_t tt_env_lock;
 /* behind the tt_spawn_shared of the page: FILETIMEs and 100 ns, written by whoever knows them. The creation time is
  * taken once, right before the child starts: /proc has the start in clock ticks only, up to 10 ms early. */
 namespace {
-struct tt_spawn_times { uint64_t created, main_created, main_ended, main_kernel, main_user; };
-static_assert(sizeof(tt_spawn_times) == 40 && sizeof(tt_spawn_shared) % 8 == 0, "tt_spawn_times: one layout for both runtimes");
+struct tt_spawn_times { uint64_t created, main_created, main_ended, main_kernel, main_user, affinity /* the process mask it inherits, 0: all */; };
+static_assert(sizeof(tt_spawn_times) == 48 && sizeof(tt_spawn_shared) % 8 == 0, "tt_spawn_times: one layout for both runtimes");
 tt_spawn_times *spawn_times(tt_spawn_shared *sh)
 {
     return sh && sh->cmdline_off >= sizeof *sh + sizeof(tt_spawn_times) ? (tt_spawn_times *)(sh + 1) : nullptr;
@@ -1214,6 +1214,12 @@ void tt_spawn_child_init(void)
     if (need_crt_fds) {   /* CRT descriptors at their numbers, from the handles just installed */
         tt_crt_inherit_fds((const BYTE *)m + tt_spawn_info->reserved2_off, tt_spawn_info->reserved2_size);
     }
+}
+void tt_spawn_affinity_init(void)   /* main(), once the processors of the system are known */
+{
+    extern void tt_spawn_affinity_adopt(uint64_t m);
+    const tt_spawn_times *ts = spawn_times(tt_spawn_info);
+    if (ts && ts->affinity) tt_spawn_affinity_adopt(ts->affinity);
 }
 /* main(), before the setup: the id of the program's main thread for the parent, from the page at its descriptor
  * (tt_spawn_child_init checks and maps it later) */
@@ -2453,6 +2459,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     sh->ctrl_group = opt.new_group ? 0 : tt_console_ctrl_group();
     sh->parent_pid = (uint32_t)getpid();
     if (opt.attr_ppid) { sh->attr_ppid = opt.attr_ppid; sh->flags |= TT_SPAWN_PARENT_ATTR; }
+    { extern uint64_t tt_spawn_affinity(DWORD parent); spawn_times(sh)->affinity = tt_spawn_affinity(opt.attr_ppid); }
     if ((opt.new_group && !new_con_flag) || tt_ctrl_c_ignored()) sh->flags |= TT_SPAWN_CTRL_C_OFF;
     extern DWORD tt_spawn_priority_class(DWORD flags);
     sh->flags |= (uint32_t)__builtin_ctz(tt_spawn_priority_class(opt.creation_flags)) << SPAWN_CLASS_SHIFT;

@@ -4967,6 +4967,18 @@ run "test_page_race_1440 open (a page that VirtualProtect closed and opened agai
 run "test_page_race_1440 closed (a page that stays closed: exactly one access violation for each thread, with the right address and kind, also next to a busy VirtualAlloc)" "TEST_PAGE_RACE_1440 closed OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_page_race_1440.exe closed
 run "test_page_race_1440 guard (a guard page of memory and heap: one STATUS_GUARD_PAGE_VIOLATION for all threads together; copy-on-write pages and SEC_RESERVE views: none)" "TEST_PAGE_RACE_1440 guard OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_page_race_1440.exe guard
 run "test_page_race_1440 calls (ReadProcessMemory, WriteProcessMemory, NtWriteVirtualMemory and send of 2 and 4 threads with a page just opened again)" "TEST_PAGE_RACE_1440 calls OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_page_race_1440.exe calls
+run "test_affinity_1440 threads (CPU2-4, CPU2-5: timers, thread pool, sound, sockets, file watchers and new threads that a thread pinned to one processor needs first run on all processors)" "AFFINITY threads OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania test_affinity_1440.exe threads
+run "test_affinity_1440 programs (CPU2-3: a program started by a pinned thread or process sees all processors and gets only the process mask, of the process it is started for)" "AFFINITY programs OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_affinity_1440.exe programs
+run "test_affinity_1440 creator (AFR-1, AFR-2: CreateThread by a pinned thread leaves that one's processors alone; a thread whose creator another thread pins meanwhile runs on all)" "AFFINITY CREATOR OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 AFFINITY_CALLS=1 sh -c '
+    out=$(LD_PRELOAD=./affinity_faults.so ../titania test_affinity_1440.exe creator 2>&1 | tr -d "\r"); printf "%s\n" "$out" | grep -a "FAIL\|AFFINITY"
+    n() { printf "%s\n" "$out" | sed -n "/^$1/,/^$2/p" | grep -ac "OWN PROCESSORS"; }
+    a=$(n "TEN THREADS" "TEN DONE") b=$(n "TEN DONE" "TIMER DONE"); echo "a pinned thread set its own processors $a times in 10 CreateThread, $b times for a timer"
+    case $out in *"one processor"*) b=1 ;; esac
+    case $out in *"AFFINITY creator OK"*) [ "$a" = 0 ] && [ "$b" -ge 1 ] && echo AFFINITY CREATOR OK ;; esac'
+run "test_affinity_1440 refused (CPU2-18: Linux refuses a mask: threads start all the same, the log says so)" "AFFINITY REFUSED OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DEBUG=1 sh -c '
+    out=$(LD_PRELOAD=./affinity_faults.so ../titania test_affinity_1440.exe refused 2>&1); printf "%s\n" "$out" | grep -a "FAIL\|AFFINITY\|refuses"
+    case $out in *"Linux refuses"*"AFFINITY refused OK"*) echo AFFINITY REFUSED OK ;; esac'
+run "test_affinity_1440 spin (CPU2-19: a wait of a process on one processor does not spin; instructions counted)" "AFFINITY spin OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 python3 -I ../../tests/step_count.py ../titania test_affinity_1440.exe spin
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

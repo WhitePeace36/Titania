@@ -10721,3 +10721,12 @@ src/seh32.cpp                  ^test_page_race_1440\b
 tests/test_page_race_1440.c    ^test_page_race_1440\b
 src/kernel32_ext.cpp           ^test_page_race_1440 calls\b
 src/ws2_32.cpp                 ^test_page_race_1440 calls\b
+# test_affinity_1440: processor masks and Titania's own threads, new programs, waits
+src/process.cpp                ^test_affinity_1440\b
+src/process_thread.cpp         ^test_affinity_1440\b
+src/spawn.cpp                  ^test_affinity_1440 programs\b
+src/sync.cpp                   ^test_affinity_1440 spin\b
+src/iocp.cpp                   ^test_affinity_1440 spin\b
+src/kernel32_sysinfo.cpp       ^test_affinity_1440\b
+tests/test_affinity_1440.c     ^test_affinity_1440\b
+tests/affinity_faults.c        ^test_affinity_1440 (refused|creator)\b
