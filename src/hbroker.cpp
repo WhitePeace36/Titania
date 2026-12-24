@@ -1226,15 +1226,17 @@ bool recv_answer(int s, pid_t pid, uint64_t start, hb_msg *r, int *fd, void *ext
 bool recv_win(int s, int timeout_ms, pid_t pid, uint64_t start, hb_msg *r, int *fd, void *extra = NULL, size_t extra_len = 0, size_t *extra_got = NULL)
 {
     const uint64_t until = now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0);
+    int step_cap = 25;   /* catch a peer SIGSTOPped mid-connect in 25 ms instead of stalling 250 ms */
     for (;;) {
         const uint64_t now = now_ms();
         if (now >= until) { errno = EAGAIN; return false; }
         const uint64_t rem = until - now;
-        const int step = rem > (uint64_t)WAIT_STEP_MS ? WAIT_STEP_MS : (int)rem;
+        const int step = rem > (uint64_t)step_cap ? step_cap : (int)rem;
         const int k = tt_poll_fd_eintr(s, POLLIN, step);
         if (k < 0) return false;
         if (k > 0) break;
         if (now_ms() >= until || !peer_runs(pid, start)) { errno = EAGAIN; return false; }
+        step_cap = WAIT_STEP_MS;
     }
     errno = 0;
     if (recv_msg(s, r, fd, NULL, NULL, NULL, MSG_DONTWAIT, extra, extra_len, extra_got)) return true;
