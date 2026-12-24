@@ -290,7 +290,7 @@ static void test_wow64_i386(void)
         memcpy(&ssn, pClose + 1, 4);
         memcpy(&sc_va, pClose + 6, 4);
         memcpy(&pop, pClose + 13, 2);
-        CHECK(pClose[0] == 0xB8 && ssn == 0x0Fu && pClose[5] == 0xBA &&
+        CHECK(pClose[0] == 0xB8 && ssn == 0x0003000Fu /* recorded: RUN21 q1440.stub.bytes.NtClose */ && pClose[5] == 0xBA &&
               pClose[10] == 0xFF && pClose[11] == 0xD2 && pClose[12] == 0xC2 && pop == 4,
               "NtClose stub bytes unexpected: %02x %02x %02x %02x %02x ssn=%#lx pop=%u",
               pClose[0], pClose[5], pClose[10], pClose[11], pClose[12], (unsigned long)ssn, (unsigned)pop);

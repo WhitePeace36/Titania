@@ -5,7 +5,9 @@
  *            NtQueryInformationProcess out of the file works (ntdll:virtual; bug: the 32-bit one jumped to an address of the file)
  *   stack    a stack with one page left below its committed part has a guard page there (ntdll:virtual test_RtlCreateUserStack)
  *   names    native names of System32 in a 32-bit program (ntdll:directory test_redirection)
- *   handles  GetHandleInformation of the pseudo handles (q1440.close.plain.*), a folder's classes on a file (q1440.dir.a_file.*)
+ *   roots    where 16 operations by 16 kinds of names in System32 end, with WOW64 redirection on and off (q1440.root.*)
+ *   handles  GetHandleInformation of the pseudo handles (q1440.close.plain.*), a folder's classes on a file (q1440.dir.a_file.*,
+ *            q1440.query.link_to_*)
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -53,6 +55,7 @@ static void stub(void)
         { "NtWaitForSingleObject", 0x000D0004, 3 }, { "NtQueryPerformanceCounter", 0x00050031, 2 }, { "NtQueryInformationThread", 0x25, 5 },
         { "NtSetInformationProcess", 0x1C, 4 }, { "NtQuerySystemInformation", 0x36, 4 }, { "NtRaiseException", 0x174, 3 },
         { "NtCallbackReturn", 5, 3 }, { "NtMapViewOfSection", 0x28, 10 }, { "NtDeviceIoControlFile", 0x001B0007, 10 }, { "NtQueryInformationProcess", 0x19, 5 },
+        { "NtThawRegistry", 0x1D4, 0 },   /* (recorded behind NtTestAlert) */
     };
     WCHAR path[MAX_PATH]; HANDLE h;
     GetSystemDirectoryW(path, 200); wcscat(path, L"\\ntdll.dll");
@@ -184,6 +187,113 @@ static void names(void)
     for (int i = 0; i < 3; i++) DeleteFileW(p[i]);
 }
 
+/* The path of the handle with the name, and the state of the thread in the moment of the call, decide: for every operation alike.
+ * System32 has 3 bytes, SysWOW64 5, a new name 7 (or 0 when it was made). */
+static WCHAR in[2][MAX_PATH];
+static int size(int w) { WIN32_FILE_ATTRIBUTE_DATA d; return GetFileAttributesExW(in[w], GetFileExInfoStandard, &d) ? (int)d.nFileSizeLow : -1; }
+static void fill(const WCHAR *p, DWORD bytes)
+{
+    DWORD n; HANDLE h = CreateFileW(p, GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    OK(h != INVALID_HANDLE_VALUE && WriteFile(h, "1234567", bytes, &n, NULL)); CloseHandle(h);
+}
+static void gone(const WCHAR *p) { if (!DeleteFileW(p)) RemoveDirectoryW(p); }
+/* the new name of a file: class 10 FileRenameInformation, 11 FileLinkInformation */
+static LONG new_name(const WCHAR *path, int cls, HANDLE root, const WCHAR *name)
+{
+    LONG (WINAPI *set)(HANDLE, IOSB *, void *, ULONG, int) = NT("NtSetInformationFile");
+    struct { ULONG Flags; HANDLE Root; ULONG Length; WCHAR Name[90]; } r = { 1, root, (ULONG)(wcslen(name) * 2), { 0 } }; IOSB io; LONG st;
+    HANDLE h = CreateFileW(path, DELETE | SYNCHRONIZE, 7, NULL, OPEN_EXISTING, 0, NULL); OK(h != INVALID_HANDLE_VALUE);
+    wcscpy(r.Name, name); st = set(h, &io, &r, sizeof r, cls); CloseHandle(h);
+    return st;
+}
+static void roots(void)
+{
+    static const struct { const char *name; int kind, arg; } op[] = {
+        /* 0 NtCreateFile of a new file, 1 of one that is in both folders, 2 NtOpenFile */
+        { "FILE_CREATE", 0, 2 }, { "FILE_OPEN_IF", 0, 3 }, { "FILE_OVERWRITE_IF", 0, 5 }, { "FILE_SUPERSEDE", 0, 0 }, { "FILE_OPEN", 1, 1 }, { "FILE_OVERWRITE", 1, 4 },
+        { "NtOpenFile.read", 2, (int)FILE_GENERIC_READ }, { "NtOpenFile.write", 2, (int)FILE_GENERIC_WRITE }, { "NtOpenFile.DELETE", 2, DELETE | SYNCHRONIZE },
+        { "NtDeleteFile", 3, 0 }, { "NtQueryAttributesFile", 4, 0 }, { "NtQueryFullAttributesFile", 5, 0 }, { "rename_target", 6, 10 }, { "link_target", 6, 11 },
+        { "FILE_OPEN_IF.both_there", 1, 3 }, { "FILE_CREATE.folder", 7, 2 },
+    };
+    enum { N = 0, W = 1 };   /* System32, SysWOW64 */
+    static const struct { const WCHAR *root, *name; int open_off, on, off, sub; } t[] = {
+        { L"\\??\\C:\\Windows\\System32", L"", 0, W, W, 0 }, { L"\\??\\C:\\Windows\\sysnative", L"", 0, W, N, 0 },
+        { L"\\??\\C:\\Windows\\System32", L"", 1, W, N, 0 }, { L"\\DosDevices\\C:\\Windows\\System32", L"", 0, W, N, 0 },
+        { L"\\??\\C:\\Windows\\SysWOW64", L"", 0, W, W, 0 }, { L"\\??\\C:\\", L"Windows\\System32\\", 0, N, N, 0 },
+        { L"\\??\\C:\\Windows", L"System32\\", 0, W, N, 0 }, { L"\\??\\C:\\Windows", L"sysnative\\", 0, N, N, 0 },
+        { NULL, L"\\??\\C:\\Windows\\System32\\", 0, W, N, 0 }, { NULL, L"\\DosDevices\\C:\\Windows\\System32\\", 0, N, N, 0 },
+        { NULL, L"\\??\\C:\\Windows\\sysnative\\", 0, N, N, 0 },
+        /* one folder deeper */
+        { L"\\??\\C:\\Windows\\System32", L"tcb1440\\", 0, W, W, 1 }, { L"\\??\\C:\\Windows\\sysnative", L"tcb1440\\", 0, W, N, 1 },
+        { L"\\??\\C:\\Windows\\System32", L"tcb1440\\", 1, W, N, 1 }, { L"\\??\\C:\\Windows\\System32\\tcb1440", L"", 0, W, W, 1 },
+        { L"\\??\\C:\\Windows\\sysnative\\tcb1440", L"", 0, W, N, 1 },
+    };
+    LONG (WINAPI *create)(HANDLE *, DWORD, OA *, IOSB *, void *, ULONG, ULONG, ULONG, ULONG, void *, ULONG) = NT("NtCreateFile");
+    LONG (WINAPI *open)(HANDLE *, DWORD, OA *, IOSB *, ULONG, ULONG) = NT("NtOpenFile");
+    LONG (WINAPI *del)(OA *) = NT("NtDeleteFile"), (WINAPI *attrs)(OA *, void *) = NT("NtQueryAttributesFile"), (WINAPI *full)(OA *, void *) = NT("NtQueryFullAttributesFile");
+    const int wow = sizeof(void *) == 4;
+    const WCHAR *dir[2] = { wow ? L"C:\\Windows\\sysnative" : L"C:\\Windows\\System32", L"C:\\Windows\\SysWOW64" };
+    WCHAR deep[2][MAX_PATH], from[MAX_PATH], name[MAX_PATH]; void *old;
+    GetTempPathW(MAX_PATH - 40, from); wcscat(from, L"tcb1440src");
+    for (int w = 0; w < 2; w++) { _snwprintf(deep[w], MAX_PATH, L"%ls\\tcb1440", dir[w]); OK(CreateDirectoryW(deep[w], NULL)); }
+    for (int off = 0; off <= wow; off++) for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+        HANDLE root = NULL; const int want = wow ? off ? t[i].off : t[i].on : t[i].root && wcsstr(t[i].root, L"SysWOW64") ? W : N;
+        if (!wow && (wcsstr(t[i].name, L"sysnative") || (t[i].root && wcsstr(t[i].root, L"sysnative")))) continue;   /* (no such folder there) */
+        if (wow && t[i].open_off) OK(Wow64DisableWow64FsRedirection(&old));
+        if (t[i].root) IS(nt_open(&root, NULL, t[i].root, 1), 0);
+        if (wow && t[i].open_off) OK(Wow64RevertWow64FsRedirection(old));
+        _snwprintf(name, MAX_PATH, L"%lstcb1440r", t[i].name);
+        for (int w = 0; w < 2; w++) _snwprintf(in[w], MAX_PATH, L"%ls\\tcb1440r", t[i].sub ? deep[w] : dir[w]);
+        for (size_t o = 0; o < sizeof op / sizeof *op; o++) {
+            US u = { (USHORT)(wcslen(name) * 2), (USHORT)(wcslen(name) * 2), name }; OA oa = { sizeof oa, root, &u, 0x40, NULL, NULL };
+            const int k = op[o].kind, both = k == 1 || k == 2 || k == 3 || k == 5, was[2] = { both ? 3 : -1, both ? 5 : -1 };
+            int after = was[want], seen = -2, want_seen = -2; LONG st = 0; HANDLE h = NULL; IOSB io; LONGLONG info[8] = { 0 };
+            if (both) { fill(in[0], 3); fill(in[1], 5); }
+            if (k == 6) fill(from, 7);
+            if (k == 4) fill(in[!want], 3);   /* only in the other one, then only in this one */
+            if (off) OK(Wow64DisableWow64FsRedirection(&old));
+            if (k == 0 || k == 1 || k == 7) st = create(&h, k == 7 ? FILE_LIST_DIRECTORY | SYNCHRONIZE : GENERIC_WRITE | GENERIC_READ | SYNCHRONIZE, &oa, &io, NULL, 0, 7, op[o].arg, 0x20 | (k == 7), NULL, 0);
+            else if (k == 2) st = open(&h, op[o].arg, &oa, &io, 7, 0x20);
+            else if (k == 3) st = del(&oa);
+            else if (k == 4) { seen = attrs(&oa, info); want_seen = NOT_FOUND; }
+            else if (k == 5) { st = full(&oa, info); seen = (int)info[5]; want_seen = after; }
+            else st = new_name(from, op[o].arg, root, name);
+            if (off) OK(Wow64RevertWow64FsRedirection(old));
+            if (h) {   /* which of the two was opened */
+                LARGE_INTEGER n = { { 0 } };
+                if (k == 1 || k == 2) { OK(GetFileSizeEx(h, &n)); seen = (int)n.QuadPart; want_seen = op[o].arg == 4 && k == 1 ? 0 : after; }
+                CloseHandle(h);
+            }
+            if (k == 4 && seen == want_seen) {
+                gone(in[!want]); fill(in[want], 3);
+                if (off) OK(Wow64DisableWow64FsRedirection(&old));
+                st = attrs(&oa, info);
+                if (off) OK(Wow64RevertWow64FsRedirection(old));
+                gone(in[want]);
+            } else if (k == 4) gone(in[!want]);
+            if (k == 0 || k == 7 || (k == 1 && op[o].arg == 4)) after = 0;
+            if (k == 3) after = -1;
+            if (k == 6) after = 7;
+            if (st || seen != want_seen || size(want) != after || size(!want) != was[!want]) {
+                printf("FAIL: redirection %s, \"%ls\"%s + \"%ls\", %s: %lx, System32 %d, SysWOW64 %d, want %s; %x\n", off ? "off" : "on", t[i].root ? t[i].root : L"", t[i].open_off ? " (opened without)" : "",
+                       t[i].name, op[o].name, st, size(0), size(1), want ? "SysWOW64" : "System32", seen);
+                fails++;
+            }
+            gone(in[0]); gone(in[1]); DeleteFileW(from);
+        }
+        if (root) CloseHandle(root);
+    }
+    /* a bare new name without a root stays beside the file (not recorded: as it always was) */
+    for (int w = 0; w < 2; w++) for (int sub = 0; sub < 2; sub++) for (int cls = 10; cls < 12; cls++) {
+        for (int k = 0; k < 2; k++) _snwprintf(in[k], MAX_PATH, L"%ls\\tcb1440r", sub ? deep[k] : dir[k]);
+        _snwprintf(from, MAX_PATH, L"%ls\\tcb1440src", sub ? deep[w] : dir[w]);
+        fill(from, 7); fill(in[!w], 5);
+        IS(new_name(from, cls, NULL, L"tcb1440r"), 0); IS(size(w), 7); IS(size(!w), 5);
+        gone(in[0]); gone(in[1]); DeleteFileW(from);
+    }
+    for (int w = 0; w < 2; w++) OK(RemoveDirectoryW(deep[w]));
+}
+
 static void handles(void)
 {
     static const struct { int h; BOOL ok; } c[] = { { -1, 1 }, { -2, 1 }, { -3, 0 }, { -4, 0 }, { -5, 0 }, { -6, 0 }, { -7, 0 }, { 0, 0 } };
@@ -201,6 +311,31 @@ static void handles(void)
         for (int k = 0; k < 4; k++) { SetLastError(0); IS(GetFileInformationByHandleEx(h, classes[k], buf, sizeof buf), 0); IS(GetLastError(), f[i].err); }
         CloseHandle(h);
     }
+    {   /* neither a regular file nor a folder: 87 with every access (not recorded: as it always was) */
+        LONG (WINAPI *list)(HANDLE, HANDLE, void *, void *, IOSB *, void *, ULONG, int, BOOLEAN, US *, BOOLEAN) = NT("NtQueryDirectoryFile");
+        WCHAR dir[MAX_PATH], link[2][MAX_PATH]; IOSB io;
+        GetTempPathW(MAX_PATH - 40, dir);
+        _snwprintf(link[0], MAX_PATH, L"%lstcb1440.file", dir); _snwprintf(link[1], MAX_PATH, L"%lstcb1440.folder", dir);
+        OK(CreateSymbolicLinkW(link[0], path, 2)); OK(CreateSymbolicLinkW(link[1], dir, 3));
+        for (int what = 0; what < 3; what++) for (int i = 0; i < 2; i++) {
+            HANDLE h = CreateFileW(what ? link[what - 1] : L"NUL", f[i].access, 7, NULL, OPEN_EXISTING, what ? FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS : 0, NULL);
+            OK(h != INVALID_HANDLE_VALUE);
+            for (int k = 0; k < 4; k++) {
+                SetLastError(0);
+                BOOL r = GetFileInformationByHandleEx(h, classes[k], buf, sizeof buf); DWORD e = GetLastError();
+                if (r || e != 87) { printf("FAIL: %s, access %lx, class %d: %d/%lu\n", what == 0 ? "NUL" : what == 1 ? "file link" : "folder link", f[i].access, classes[k], r, e); fails++; }
+            }
+            CloseHandle(h);
+        }
+        /* a file, a file link as itself: C000000D every time, also with a restart; a folder link as itself: "." and "..", then the end */
+        for (int what = 0; what < 3; what++) {
+            HANDLE h = CreateFileW(what ? link[what - 1] : path, GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+            OK(h != INVALID_HANDLE_VALUE);
+            for (int k = 0; k < 7; k++) IS(list(h, NULL, NULL, NULL, &io, buf, sizeof buf, 1, FALSE, NULL, k == 5), what < 2 ? 0xC000000D : k == 0 || k == 5 ? 0 : 0x80000006);
+            CloseHandle(h);
+        }
+        DeleteFileW(link[0]); RemoveDirectoryW(link[1]);
+    }
     GetSystemDirectoryW(path, MAX_PATH);
     for (int i = 0; i < 2; i++) {   /* a folder answers, or 5 */
         HANDLE h = CreateFileW(path, i ? FILE_READ_ATTRIBUTES : FILE_LIST_DIRECTORY, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL); OK(h != INVALID_HANDLE_VALUE);
@@ -211,7 +346,7 @@ static void handles(void)
 
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*fn)(void); } parts[] = { { "stub", stub }, { "stack", stack }, { "names", names }, { "handles", handles } };
+    static const struct { const char *name; void (*fn)(void); } parts[] = { { "stub", stub }, { "stack", stack }, { "names", names }, { "roots", roots }, { "handles", handles } };
     nt = GetModuleHandleA("ntdll.dll");
     setvbuf(stdout, NULL, _IONBF, 0);
     for (size_t i = 0; argc > 1 && i < sizeof parts / sizeof *parts; i++) if (!strcmp(argv[1], parts[i].name)) {

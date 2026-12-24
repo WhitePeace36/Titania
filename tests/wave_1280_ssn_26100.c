@@ -74,16 +74,22 @@ int main(void)
     CHECK(nt != NULL, "GetModuleHandleA(ntdll.dll)");
     if (!nt) return 1;
 
+    /* WOW64's stubs have wow64cpu's number in the high half (RUN21 q1440.stub.bytes: NtClose B8 0F 00 03 00) */
+#ifdef _WIN64
+#define WOW_HIGH(n) 0
+#else
+#define WOW_HIGH(n) ((DWORD)(n) << 16)
+#endif
     static const struct { const char *base; DWORD ssn; } kWin26100[] = {
         /* Core syscalls <= 0x0065 */
         { "SetInformationThread",              0x000d },
-        { "Close",                             0x000f },
+        { "Close",                             WOW_HIGH(3) | 0x000f },
         { "AllocateVirtualMemory",             0x0018 },
         { "QueryInformationProcess",           0x0019 },
         { "QueryVirtualMemory",                0x0023 },
-        { "TerminateProcess",                  0x002c },
+        { "TerminateProcess",                  WOW_HIGH(7) | 0x002c },
         { "OpenFile",                          0x0033 },
-        { "DelayExecution",                    0x0034 },
+        { "DelayExecution",                    WOW_HIGH(6) | 0x0034 },
         { "QuerySystemInformation",            0x0036 },
         { "ProtectVirtualMemory",              0x0050 },
         { "CreateFile",                        0x0055 },

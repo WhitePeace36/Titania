@@ -1506,6 +1506,8 @@ static void *export_target(void *p)
     if (!memcmp(p, "\xCC\xC3", 2) || ((BYTE *)p)[0] == 0xC3) return p;
     if (((BYTE *)p)[0] == 0xB8 && ((BYTE *)p)[5] == 0xBA && ((BYTE *)p)[10] == 0xFF && ((BYTE *)p)[11] == 0xD2 &&
         (((BYTE *)p)[12] == 0xC2 || ((BYTE *)p)[12] == 0xC3)) return p;
+    /* NtQueryInformationProcess (RUN21 q1440.stub.bytes): mov eax, 19h; call +0; pop edx; cmp byte [edx + 14h], 4Bh; jne; call fs:[0C0h]; ret 14h */
+    if (!memcmp(p, "\xB8\x19\0\0\0\xE8\0\0\0\0\x5A\x80\x7A\x14\x4B\x75\x0E\x64\xFF\x15\xC0\0\0\0\xC2\x14\0", 27)) return p;
     if ((!memcmp(p, "\x8B\xFF\x8B\xC0\x8B\xC9", 6) || ((BYTE *)p)[0] == 0xB8) && ((BYTE *)p)[14] == 0xFF && ((BYTE *)p)[15] == 0x25) return p;
     /* In-image .data export (e.g. Wow64Transition, LdrSystemDllInitBlock, _fltused, generic DATA slots) */
     MEMORY_BASIC_INFORMATION mbi;

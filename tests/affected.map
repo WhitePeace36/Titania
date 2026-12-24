@@ -10632,3 +10632,10 @@ tests/test_messages_1440.c     ^test_messages_1440\b
 src/msvcrt_io.cpp              ^test_crt_files_1440\b
 src/msvcrt_scanf.cpp           ^test_crt_files_1440\b
 tests/test_crt_files_1440.c    ^test_crt_files_1440\b
+src/loader.cpp                 ^test_conf_b_1440 stub\b
+src/syscall.cpp                ^test_conf_b_1440 stub\b
+src/ntdll.cpp                  ^test_conf_b_1440 (names|roots|handles)\b
+src/process_env.cpp            ^test_conf_b_1440 (names|roots)\b
+src/file_path.cpp              ^test_conf_b_1440 roots\b
+src/sync.cpp                   ^test_conf_b_1440 handles\b
+src/file.cpp                   ^test_conf_b_1440 handles\b
