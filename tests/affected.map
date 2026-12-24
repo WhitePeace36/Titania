@@ -11459,3 +11459,14 @@ src/process.cpp                 ^test_late_library_1440\b
 src/nls.cpp                     ^test_late_library_1440\b
 tests/test_late_library_1440.c  ^test_late_library_1440\b
 tests/late_library_1440.sh      ^test_late_library_1440\b
+
+# stack overflows inside callbacks
+src/kernel32_vm.cpp           ^test_stack_room_1440\b
+src/seh.cpp                   ^test_stack_room_1440\b
+src/seh32.cpp                 ^test_stack_room_1440\b
+src/seh_host_unwind.cpp       ^test_stack_room_1440\b
+src/stack_room.h              ^test_stack_room_1440\b
+src/fiber.cpp                 ^test_stack_room_1440 (fiber|sizes|locked)\b
+src/user32_hooks.cpp           ^test_stack_room_1440 hook\b
+src/sync.cpp                  ^test_stack_room_1440 (fiber|apc)\b
+tests/test_stack_room_1440.c  ^test_stack_room_1440\b

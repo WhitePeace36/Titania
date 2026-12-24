@@ -8,6 +8,7 @@
  * CONDITION_VARIABLE, WaitOnAddress, InitOnce) are plain futex code on the caller's memory, as
  * on Windows.
  */
+#include "stack_room.h"
 #include "titania.h"
 #include "frame_trace.h"
 #include "nt_io.h"
@@ -3812,7 +3813,7 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
     uint8_t *teb = (uint8_t *)t->teb;
     if (!teb) return;
 #ifdef __x86_64__
-    uintptr_t lo = *(uintptr_t *)(teb + TEB_DeallocationStack), hi = *(uintptr_t *)(teb + TEB_StackBase);
+    uintptr_t lo = tt_low_in_room(*(uintptr_t *)(teb + TEB_DeallocationStack)), hi = *(uintptr_t *)(teb + TEB_StackBase);
     uintptr_t slo = 0, shi = 0, nlo = 0, nhi = 0;
     bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
     bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
@@ -3821,7 +3822,7 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
     bool on_guest = (!lo || !hi || (sp >= lo && sp <= hi));
     if (!on_sys && !on_ntb && !on_guest) return;   /* cross-stack target (another fiber/stack) */
 #else
-    uintptr_t lo = *(uintptr_t *)(teb + TEB_DeallocationStack), hi = *(uintptr_t *)(teb + TEB_StackBase);
+    uintptr_t lo = tt_low_in_room(*(uintptr_t *)(teb + TEB_DeallocationStack)), hi = *(uintptr_t *)(teb + TEB_StackBase);
     if (lo && hi && !(sp >= lo && sp <= hi)) return;   /* cross-stack target (another fiber/stack) */
 #endif
     void *p = __atomic_load_n(&t->wait_q, __ATOMIC_ACQUIRE);

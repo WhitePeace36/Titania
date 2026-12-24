@@ -48,6 +48,7 @@ struct tt_fiber {
 #endif
     void *stack_base, *stack_limit, *dealloc;   /* the TEB's, taken at each switch: the program may have changed them */
     uint8_t *mem;                 /* the stack CreateFiber made, alloc_size bytes */
+    uint8_t *room;                /* mem, if it has a room of TT_STACK_ROOM_LAST below it (stack_room.h) */
     void **so_slot, *so_ret, *so_addr;   /* while not running: its pending stack overflow (tt_thread) */
     ULONG guaranteed;             /* and its SetThreadStackGuarantee */
     DWORD flags;                  /* FIBER_FLAG_FLOAT_SWITCH (1) */
@@ -581,13 +582,15 @@ static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags,
     size = (size + TT_FIBER_GUARD + 0xFFFF) & ~(size_t)0xFFFF;   /* the end that is kept for an overflow, on top of what the program asked for */
     /* laid out and grown as a thread's, with guard pages (recorded: sweep441 q1440.fiber.*; bug, GPG-28A: all of it was committed, without any) */
     void *lo;
-    if (tt_vm_stack_alloc(&lo, size, first, 0, 0)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    const bool room = !tt_vm_stack_alloc(&lo, size, first, 0, TT_STACK_ROOM_LAST);
+    if (!room && tt_vm_stack_alloc(&lo, size, first, 0, 0)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     uint8_t *mem = (uint8_t *)lo;
     tt_fiber *f = fiber_alloc();
     if (!f || !(f->actctx = tt_actctx_fiber_new())) { fiber_free(f); tt_vm_stack_free(mem); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     f->param = param; f->proc = proc; f->flags = flags; f->magic = FIBER_MAGIC;
     fiber_init_fx(f->fx);
     f->dealloc = f->mem = mem; f->alloc_size = size;
+    f->room = room ? mem : NULL;
     f->stack_limit = mem + size - first; f->stack_base = mem + size;
     /* the initial frame tt_fiber_switch pops: after its ret the stack is 16-byte aligned, as the
      * call in the trampoline needs */
@@ -691,6 +694,8 @@ static WINAPI void tt_SwitchToFiber(void *target)
     t->stack_base = to->stack_base; t->stack_limit = to->stack_limit;
     from->so_slot = t->so_slot; from->so_ret = t->so_ret; from->so_addr = t->so_addr;
     t->so_ret = to->so_ret; t->so_addr = to->so_addr; t->so_slot = to->so_slot;
+    /* (the first touch below the stack may come under mem_lock, where nothing can be looked up: bug, SKV-3) */
+    tt_stack_room_of = (uintptr_t)to->room; tt_stack_room_floor = (uintptr_t)to->room - TT_STACK_ROOM_LAST;
     from->guaranteed = TEB_FIELD(ULONG, TEB_GuaranteedStackBytes);
     TEB_FIELD(ULONG, TEB_GuaranteedStackBytes) = to->guaranteed;
     TEB_FIELD(tt_fiber *, TEB_FiberData) = to;

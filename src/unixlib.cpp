@@ -27,6 +27,7 @@
  * loaded into it: dlopen refuses them and the call reports STATUS_DLL_NOT_FOUND, as do the WoW64
  * classes (1001, 1003), which have no meaning here.
  */
+#include "stack_room.h"
 #include "titania.h"
 #include "module_lookup.h"
 #include "util/unwind_undo.h"
@@ -232,7 +233,7 @@ extern "C" { __attribute__((visibility("hidden"))) __thread int tt_unix_call_dep
 static bool ucall_left_same_stack(uintptr_t fsp, uintptr_t sp)
 {
     if (tt_thread_has_teb()) {
-        uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
+        uintptr_t lo = tt_low_in_room(*(uintptr_t *)(tt_teb() + TEB_DeallocationStack)), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
         if (lo && hi && sp >= lo && sp <= hi) return fsp >= lo && fsp < hi && fsp <= sp;
     }
     return fsp <= sp && sp - fsp < (16u << 20);
