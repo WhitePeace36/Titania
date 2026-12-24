@@ -465,6 +465,7 @@ static void test_install(const char *dir)
     SetupCloseInfFile(h);
 }
 
+static UINT WINAPI shared_cb(void *ctx, UINT n, UINT_PTR p1, UINT_PTR p2);
 static int cab_files, cab_info;
 static char cab_target[MAX_PATH];
 static UINT WINAPI cab_cb(void *ctx, UINT n, UINT_PTR p1, UINT_PTR p2)
@@ -494,6 +495,29 @@ static void test_cabinet(void)
     /* ---- SetupIterateCabinet ---- */
     CHECK(SetupIterateCabinetA(T "\\it.cab", 0, cab_cb, NULL) && cab_files == 3 && cab_info == 1);
     CHECK(read_text(cab_target, b, sizeof b) && !strcmp(b, "bb") && !exists(T "\\a.txt"));
+    /* a second extraction of a hidden or system member writes over the first (FDR-1: error 5, and the old file stayed) */
+    static const WORD attribs[] = { FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE };
+    for (int i = 0; i < 6; i++) {
+        const char *text = i & 1 ? "22" : "11", *again[] = { "a", text, "ccc" };
+        size_t size = make_cab(cab, names, again, 3);
+        *(WORD *)(cab + 36 + 8 + (16 + 6) + 14) = attribs[i / 2];   /* of b.txt */
+        write_file(T "\\it.cab", cab, size);
+        SetLastError(0xdeadbeef);
+        CHECK(SetupIterateCabinetA(T "\\it.cab", 0, cab_cb, NULL));
+        CHECK(read_text(cab_target, b, sizeof b) && !strcmp(b, text));
+        CHECK(GetFileAttributesA(cab_target) == attribs[i / 2]);
+    }
+    SetFileAttributesA(cab_target, FILE_ATTRIBUTE_NORMAL);
+    {   /* a member that is longer than its cabinet: what is written of it is no hidden file */
+        const char *name = "cut.txt", *text = "abc";
+        size_t size = make_cab(cab, &name, &text, 1);
+        *(DWORD *)(cab + 36 + 8) = 30;
+        write_file(T "\\cut.cab", cab, size);
+        CHECK(!SetupIterateCabinetA(T "\\cut.cab", 0, shared_cb, NULL) && GetLastError() == ERROR_INVALID_DATA);
+        DWORD at = GetFileAttributesA(T "\\shared-cut.txt");
+        CHECK(at != INVALID_FILE_ATTRIBUTES && !(at & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)));
+    }
+    write_file(T "\\it.cab", cab, make_cab(cab, names, datas, 3));
     cab_files = 0; SetLastError(0xdeadbeef);
     CHECK(!SetupIterateCabinetA(T "\\it.cab", 0, cab_cb, (void *)1) && cab_files == 1 && GetLastError() == ERROR_ACCESS_DENIED);   /* abort */
     SetLastError(0xdeadbeef);
