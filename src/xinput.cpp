@@ -127,7 +127,9 @@ struct Pad {
     /* published */
     XINPUT_GAMEPAD cur = {};
     bool guide = false;
-    WORD ks_down = 0;                /* XInputGetKeystroke: buttons reported down (bits 10/11: LT/RT past the threshold) */
+    uint32_t ks_down = 0;            /* XInputGetKeystroke: bits 0..15 buttons/triggers, 16..23 L-stick, 24..31 R-stick */
+    int8_t ks_rep_bit = -1;          /* most recently pressed key bit for XINPUT_KEYSTROKE_REPEAT, -1 if none */
+    UINT64 ks_rep_at = 0;            /* CLOCK_MONOTONIC ms when next repeat fires */
     DWORD packet = 0;
     uint16_t bus = BUS_VIRTUAL;      /* EVIOCGID's bus type (synthetic devices: "bus N", else virtual) */
     /* XInputGetBatteryInformation: the power supply is found by the input thread (bat_resolve_at: when
@@ -168,7 +170,7 @@ struct {
 struct alignas(64) Snap { uint32_t seq; bool connected, guide; DWORD packet; XINPUT_GAMEPAD pad; };
 static_assert(alignof(Snap) == 64 && sizeof(Snap) == 64, "Snap cache-line padded");
 Snap snap[4];
-uint8_t xi_slot_mask, xi_keyq_mask;   /* bit s: slot connected / has queued keystroke (published under xi.lock) */
+uint8_t xi_slot_mask, xi_keyq_mask;   /* bit s: slot connected / has queued keystroke or held repeat (published under xi.lock) */
 void publish_key_masks()   /* xi.lock held */
 {
     uint8_t sm = 0, km = 0;
@@ -176,7 +178,7 @@ void publish_key_masks()   /* xi.lock held */
         for (int s = 0; s < 4; s++) {
             if (!xi.slot[s]) continue;
             sm |= (uint8_t)(1u << s);
-            if (xi.enabled && !xi.keyq[s].empty()) km |= (uint8_t)(1u << s);
+            if (xi.enabled && (!xi.keyq[s].empty() || xi.slot[s]->ks_rep_bit >= 0)) km |= (uint8_t)(1u << s);
         }
     }
     __atomic_store_n(&xi_slot_mask, sm, __ATOMIC_RELEASE);
@@ -289,8 +291,37 @@ void apply(Pad &p, int type, int code, int v)
     }
 }
 
-const WORD vk_for_bit[16] = { 0x5810, 0x5811, 0x5812, 0x5813, 0x5814, 0x5815, 0x5816, 0x5817,
-                              0x5805, 0x5804, 0x5806, 0x5807, 0x5800, 0x5801, 0x5802, 0x5803 };
+constexpr int THUMB_KS_THRESHOLD = 20000;
+constexpr UINT64 KS_REPEAT_DELAY_MS = 400;
+constexpr UINT64 KS_REPEAT_PERIOD_MS = 100;
+const WORD vk_for_bit[32] = {
+    0x5810, 0x5811, 0x5812, 0x5813, 0x5814, 0x5815, 0x5816, 0x5817,
+    0x5805, 0x5804, 0x5806, 0x5807, 0x5800, 0x5801, 0x5802, 0x5803,
+    0x5820, 0x5821, 0x5822, 0x5823, 0x5824, 0x5825, 0x5826, 0x5827,
+    0x5830, 0x5831, 0x5832, 0x5833, 0x5834, 0x5835, 0x5836, 0x5837,
+};
+
+uint32_t thumb_dir_bit(SHORT x, SHORT y, int shift)
+{
+    int dx = (x > THUMB_KS_THRESHOLD) - (x < -THUMB_KS_THRESHOLD);
+    int dy = (y > THUMB_KS_THRESHOLD) - (y < -THUMB_KS_THRESHOLD);
+    if (!dx && !dy) return 0;
+    int d;
+    if (!dx) d = dy > 0 ? 0 : 1;
+    else if (!dy) d = dx > 0 ? 2 : 3;
+    else if (dy > 0) d = dx < 0 ? 4 : 5;
+    else d = dx > 0 ? 6 : 7;
+    return 1u << (shift + d);
+}
+uint32_t pad_ks_bits(const XINPUT_GAMEPAD &g)
+{
+    uint32_t b = (uint32_t)(g.wButtons & ~0x0C00);
+    if (g.bLeftTrigger > TRIGGER_THRESHOLD) b |= 0x0400u;
+    if (g.bRightTrigger > TRIGGER_THRESHOLD) b |= 0x0800u;
+    b |= thumb_dir_bit(g.sThumbLX, g.sThumbLY, 16);
+    b |= thumb_dir_bit(g.sThumbRX, g.sThumbRY, 24);
+    return b;
+}
 
 void push_key(int slot, WORD vk, bool down)
 {
@@ -308,13 +339,37 @@ void commit(Pad &p, bool syn = true)
     if (p.hat_y < 0) n.wButtons |= DPAD_UP;
     if (p.hat_y > 0) n.wButtons |= DPAD_DOWN;
     if (memcmp(&n, &p.cur, sizeof n) || p.guide != p.guide_pend) {
-        if (p.slot >= 0) {   /* XInputGetKeystroke events; Steam overlay: presses go to it, releases of reported presses still come */
-            bool overlay = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & 1;
-            WORD now = (WORD)((n.wButtons & ~0x0C00) | (n.bLeftTrigger > TRIGGER_THRESHOLD ? 0x0400 : 0) | (n.bRightTrigger > TRIGGER_THRESHOLD ? 0x0800 : 0));
-            WORD diff = now ^ p.ks_down;
-            if (overlay) diff &= p.ks_down;
-            for (int b = 0; b < 16; b++)
-                if (diff & (1 << b)) { push_key(p.slot, vk_for_bit[b], now & (1 << b)); p.ks_down ^= (WORD)(1 << b); }
+        if (p.slot >= 0) {   /* XInputGetKeystroke events; disabled: do not queue; Steam overlay: releases only */
+            uint32_t now = pad_ks_bits(n);
+            if (!xi.enabled) {
+                p.ks_down = now;
+                p.ks_rep_bit = -1;
+            } else {
+                bool overlay = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & 1;
+                uint32_t diff = now ^ p.ks_down;
+                if (overlay) diff &= p.ks_down;
+                if (diff) {
+                    UINT64 t = 0;
+                    for (int b = 0; b < 32; b++) {
+                        uint32_t m = 1u << b;
+                        if ((diff & m) && !(now & m)) {
+                            push_key(p.slot, vk_for_bit[b], false);
+                            p.ks_down &= ~m;
+                            if (p.ks_rep_bit == b) p.ks_rep_bit = -1;
+                        }
+                    }
+                    for (int b = 0; b < 32; b++) {
+                        uint32_t m = 1u << b;
+                        if ((diff & m) && (now & m)) {
+                            push_key(p.slot, vk_for_bit[b], true);
+                            p.ks_down |= m;
+                            if (!t) t = now_ms();
+                            p.ks_rep_bit = (int8_t)b;
+                            p.ks_rep_at = t + KS_REPEAT_DELAY_MS;
+                        }
+                    }
+                }
+            }
         }
         p.cur = n;
         p.guide = p.guide_pend;
@@ -1245,10 +1300,12 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_keystroke_slow(DWORD i, 
     for (bool pop = false;; pop = true) {
         pad_locked(0);
         r = (i == 0xFF) ? ERROR_EMPTY : ERROR_DEVICE_NOT_CONNECTED;
+        bool overlay = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & 1;
         for (DWORD s = (i == 0xFF ? 0 : i); s < (i == 0xFF ? 4 : i + 1); s++) {
             if (xi.xinput_off || !xi.slot[s]) continue;   /* TITANIA_XINPUT=0: no pad here, as for XInputGetState */
             if (r == ERROR_DEVICE_NOT_CONNECTED) r = ERROR_EMPTY;
-            if (xi.enabled && !xi.keyq[s].empty()) {
+            if (!xi.enabled) continue;
+            if (!xi.keyq[s].empty()) {
                 ks = xi.keyq[s].front();
                 if (pop) {
                     xi.keyq[s].pop_front();
@@ -1256,6 +1313,16 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_keystroke_slow(DWORD i, 
                 }
                 r = 0;
                 break;
+            }
+            Pad *p = xi.slot[s];
+            if (!overlay && p->ks_rep_bit >= 0) {
+                UINT64 now = now_ms();
+                if (now >= p->ks_rep_at) {
+                    ks = { vk_for_bit[p->ks_rep_bit], 0, 5 /* KEYDOWN | REPEAT */, (BYTE)s, 0 };
+                    if (pop) p->ks_rep_at = now + KS_REPEAT_PERIOD_MS;
+                    r = 0;
+                    break;
+                }
             }
         }
         pthread_mutex_unlock(&xi.lock);
@@ -1288,7 +1355,22 @@ static WINAPI void tt_XInputEnable(BOOL e)
 {
     RumbleJobs rjobs;
     pad_locked(0);
-    xi.enabled = e;
+    bool prev = xi.enabled;
+    xi.enabled = e != 0;
+    if (!xi.enabled) {
+        for (int i = 0; i < 4; i++) {
+            xi.keyq[i].clear();
+            if (xi.slot[i]) xi.slot[i]->ks_rep_bit = -1;
+        }
+    } else if (!prev) {
+        for (int i = 0; i < 4; i++) {
+            xi.keyq[i].clear();
+            if (xi.slot[i]) {
+                xi.slot[i]->ks_down = pad_ks_bits(xi.slot[i]->cur);
+                xi.slot[i]->ks_rep_bit = -1;
+            }
+        }
+    }
     for (int i = 0; i < 4; i++) publish(i);
     for (Pad *p : xi.pads) rumble_locked(*p, rjobs);   /* disabling stops motors; enabling restores the last vibration */
     pthread_mutex_unlock(&xi.lock);
