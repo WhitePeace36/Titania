@@ -1,0 +1,238 @@
+#oracle v2 suite=q1440time ptr=8 groups=5
+q1440.queue.EXECUTEINTIMERTHREAD.two_timers_in_one_queue	OK	1	kept	threads=1 overlaps=no calls_in_600_ms=up_to_16 after_the_end=0
+q1440.queue.EXECUTEINTIMERTHREAD.two_queues	OK	1	kept	threads=1 overlaps=no calls_in_600_ms=up_to_16 after_the_end=0
+q1440.queue.EXECUTEDEFAULT.two_timers_in_one_queue	OK	5	kept	threads=more overlaps=yes calls_in_600_ms=more_than_32 after_the_end=0
+q1440.queue.EXECUTELONGFUNCTION.two_timers_in_one_queue	OK	7	kept	threads=more overlaps=yes calls_in_600_ms=more_than_32 after_the_end=0
+q1440.queue.end	INFO	-	-	starts=1
+q1440.periodic.SetThreadpoolTimer.period_10.callback_300_ms.one_thread	OK	0	kept	calls_in_430_ms=11 calls_after_the_stop=0
+q1440.periodic.SetThreadpoolTimer.period_10.callback_300_ms.one_thread.stopped_inside	OK	0	kept	calls_before=1 calls_after_the_stop=0
+q1440.periodic.timeSetEvent.period_5.first_callback_40_ms	OK	0	kept	calls_in_200_ms=40 calls_within_3_ms_after_the_long_one=8 threads=1 overlaps=no
+q1440.periodic.timeSetEvent.period_10.first_callback_40_ms	OK	0	kept	calls_in_200_ms=20 calls_within_3_ms_after_the_long_one=4 threads=1 overlaps=no
+q1440.periodic.end	INFO	-	-	starts=5
+q1440.tz.Vienna	INFO	-	-	is_set=1
+q1440.tz.Vienna.ucrtbase._mktime64.2026-10-25_0230.isdst_-1	OK	1792891800	kept	UTC_offset_used=+1.0_h then=02:30 isdst=0
+q1440.tz.Vienna.ucrtbase._mktime64.2026-10-25_0230.isdst_0	OK	1792891800	kept	UTC_offset_used=+1.0_h then=02:30 isdst=0
+q1440.tz.Vienna.ucrtbase._mktime64.2026-10-25_0230.isdst_1	OK	1792888200	kept	UTC_offset_used=+2.0_h then=02:30 isdst=1
+q1440.tz.Vienna.ucrtbase._mktime64.2026-11-01_0130.isdst_-1	OK	1793493000	kept	UTC_offset_used=+1.0_h then=01:30 isdst=0
+q1440.tz.Vienna.ucrtbase._mktime64.2026-11-01_0130.isdst_0	OK	1793493000	kept	UTC_offset_used=+1.0_h then=01:30 isdst=0
+q1440.tz.Vienna.ucrtbase._mktime64.2026-11-01_0130.isdst_1	OK	1793489400	kept	UTC_offset_used=-22.0_h then=00:30 isdst=0
+q1440.tz.Vienna.ucrtbase._mktime64.2026-03-29_0230.isdst_-1	OK	1774744200	kept	UTC_offset_used=+2.0_h then=01:30 isdst=0
+q1440.tz.Vienna.ucrtbase._mktime64.2026-03-29_0230.isdst_0	OK	1774747800	kept	UTC_offset_used=+1.0_h then=03:30 isdst=1
+q1440.tz.Vienna.ucrtbase._mktime64.2026-03-29_0230.isdst_1	OK	1774744200	kept	UTC_offset_used=+2.0_h then=01:30 isdst=0
+q1440.tz.Vienna.ucrtbase._mktime64.2026-03-08_0230.isdst_-1	OK	1772933400	kept	UTC_offset_used=+1.0_h then=02:30 isdst=0
+q1440.tz.Vienna.ucrtbase._mktime64.2026-03-08_0230.isdst_0	OK	1772933400	kept	UTC_offset_used=+1.0_h then=02:30 isdst=0
+q1440.tz.Vienna.ucrtbase._mktime64.2026-03-08_0230.isdst_1	OK	1772929800	kept	UTC_offset_used=+2.0_h then=01:30 isdst=0
+q1440.tz.Vienna.ucrtbase._mktime64.2026-07-01_1200.isdst_-1	OK	1782900000	kept	UTC_offset_used=+2.0_h then=12:00 isdst=1
+q1440.tz.Vienna.ucrtbase._mktime64.2026-07-01_1200.isdst_0	OK	1782903600	kept	UTC_offset_used=+1.0_h then=13:00 isdst=1
+q1440.tz.Vienna.ucrtbase._mktime64.2026-07-01_1200.isdst_1	OK	1782900000	kept	UTC_offset_used=+2.0_h then=12:00 isdst=1
+q1440.tz.Vienna.ucrtbase._mktime64.2026-01-15_1200.isdst_-1	OK	1768474800	kept	UTC_offset_used=+1.0_h then=12:00 isdst=0
+q1440.tz.Vienna.ucrtbase._mktime64.2026-01-15_1200.isdst_0	OK	1768474800	kept	UTC_offset_used=+1.0_h then=12:00 isdst=0
+q1440.tz.Vienna.ucrtbase._mktime64.2026-01-15_1200.isdst_1	OK	1768471200	kept	UTC_offset_used=+2.0_h then=11:00 isdst=0
+q1440.tz.Vienna.ucrtbase._mktime64.1975-07-01_1200.isdst_-1	OK	173440800	kept	UTC_offset_used=+2.0_h then=12:00 isdst=1
+q1440.tz.Vienna.ucrtbase._mktime64.1975-07-01_1200.isdst_0	OK	173444400	kept	UTC_offset_used=+1.0_h then=13:00 isdst=1
+q1440.tz.Vienna.ucrtbase._mktime64.1975-07-01_1200.isdst_1	OK	173440800	kept	UTC_offset_used=+2.0_h then=12:00 isdst=1
+q1440.tz.Vienna.ucrtbase._mktime64.2045-07-01_1200.isdst_-1	OK	2382516000	kept	UTC_offset_used=+2.0_h then=12:00 isdst=1
+q1440.tz.Vienna.ucrtbase._mktime64.2045-07-01_1200.isdst_0	OK	2382519600	kept	UTC_offset_used=+1.0_h then=13:00 isdst=1
+q1440.tz.Vienna.ucrtbase._mktime64.2045-07-01_1200.isdst_1	OK	2382516000	kept	UTC_offset_used=+2.0_h then=12:00 isdst=1
+q1440.tz.Vienna.ucrtbase._localtime64.1975-07-01_12_UTC	OK	14	kept	isdst=1
+q1440.tz.Vienna.ucrtbase._localtime64.2026-07-01_12_UTC	OK	14	kept	isdst=1
+q1440.tz.Vienna.ucrtbase._localtime64.2045-07-01_12_UTC	OK	14	kept	isdst=1
+q1440.tz.Vienna.ucrtbase._localtime64.1995-10-10_12_UTC	OK	14	kept	isdst=1
+q1440.tz.Vienna.msvcrt._mktime64.2026-10-25_0230.isdst_-1	OK	1792891800	kept	UTC_offset_used=+1.0_h then=02:30 isdst=0
+q1440.tz.Vienna.msvcrt._mktime64.2026-10-25_0230.isdst_0	OK	1792891800	kept	UTC_offset_used=+1.0_h then=02:30 isdst=0
+q1440.tz.Vienna.msvcrt._mktime64.2026-10-25_0230.isdst_1	OK	1792888200	kept	UTC_offset_used=+2.0_h then=02:30 isdst=1
+q1440.tz.Vienna.msvcrt._mktime64.2026-11-01_0130.isdst_-1	OK	1793493000	kept	UTC_offset_used=+1.0_h then=01:30 isdst=0
+q1440.tz.Vienna.msvcrt._mktime64.2026-11-01_0130.isdst_0	OK	1793493000	kept	UTC_offset_used=+1.0_h then=01:30 isdst=0
+q1440.tz.Vienna.msvcrt._mktime64.2026-11-01_0130.isdst_1	OK	1793489400	kept	UTC_offset_used=-22.0_h then=00:30 isdst=0
+q1440.tz.Vienna.msvcrt._mktime64.2026-03-29_0230.isdst_-1	OK	1774744200	kept	UTC_offset_used=+2.0_h then=01:30 isdst=0
+q1440.tz.Vienna.msvcrt._mktime64.2026-03-29_0230.isdst_0	OK	1774747800	kept	UTC_offset_used=+1.0_h then=03:30 isdst=1
+q1440.tz.Vienna.msvcrt._mktime64.2026-03-29_0230.isdst_1	OK	1774744200	kept	UTC_offset_used=+2.0_h then=01:30 isdst=0
+q1440.tz.Vienna.msvcrt._mktime64.2026-03-08_0230.isdst_-1	OK	1772933400	kept	UTC_offset_used=+1.0_h then=02:30 isdst=0
+q1440.tz.Vienna.msvcrt._mktime64.2026-03-08_0230.isdst_0	OK	1772933400	kept	UTC_offset_used=+1.0_h then=02:30 isdst=0
+q1440.tz.Vienna.msvcrt._mktime64.2026-03-08_0230.isdst_1	OK	1772929800	kept	UTC_offset_used=+2.0_h then=01:30 isdst=0
+q1440.tz.Vienna.msvcrt._mktime64.2026-07-01_1200.isdst_-1	OK	1782900000	kept	UTC_offset_used=+2.0_h then=12:00 isdst=1
+q1440.tz.Vienna.msvcrt._mktime64.2026-07-01_1200.isdst_0	OK	1782903600	kept	UTC_offset_used=+1.0_h then=13:00 isdst=1
+q1440.tz.Vienna.msvcrt._mktime64.2026-07-01_1200.isdst_1	OK	1782900000	kept	UTC_offset_used=+2.0_h then=12:00 isdst=1
+q1440.tz.Vienna.msvcrt._mktime64.2026-01-15_1200.isdst_-1	OK	1768474800	kept	UTC_offset_used=+1.0_h then=12:00 isdst=0
+q1440.tz.Vienna.msvcrt._mktime64.2026-01-15_1200.isdst_0	OK	1768474800	kept	UTC_offset_used=+1.0_h then=12:00 isdst=0
+q1440.tz.Vienna.msvcrt._mktime64.2026-01-15_1200.isdst_1	OK	1768471200	kept	UTC_offset_used=+2.0_h then=11:00 isdst=0
+q1440.tz.Vienna.msvcrt._mktime64.1975-07-01_1200.isdst_-1	OK	173440800	kept	UTC_offset_used=+2.0_h then=12:00 isdst=1
+q1440.tz.Vienna.msvcrt._mktime64.1975-07-01_1200.isdst_0	OK	173444400	kept	UTC_offset_used=+1.0_h then=13:00 isdst=1
+q1440.tz.Vienna.msvcrt._mktime64.1975-07-01_1200.isdst_1	OK	173440800	kept	UTC_offset_used=+2.0_h then=12:00 isdst=1
+q1440.tz.Vienna.msvcrt._mktime64.2045-07-01_1200.isdst_-1	OK	2382516000	kept	UTC_offset_used=+2.0_h then=12:00 isdst=1
+q1440.tz.Vienna.msvcrt._mktime64.2045-07-01_1200.isdst_0	OK	2382519600	kept	UTC_offset_used=+1.0_h then=13:00 isdst=1
+q1440.tz.Vienna.msvcrt._mktime64.2045-07-01_1200.isdst_1	OK	2382516000	kept	UTC_offset_used=+2.0_h then=12:00 isdst=1
+q1440.tz.Vienna.msvcrt._localtime64.1975-07-01_12_UTC	OK	14	kept	isdst=1
+q1440.tz.Vienna.msvcrt._localtime64.2026-07-01_12_UTC	OK	14	kept	isdst=1
+q1440.tz.Vienna.msvcrt._localtime64.2045-07-01_12_UTC	OK	14	kept	isdst=1
+q1440.tz.Vienna.msvcrt._localtime64.1995-10-10_12_UTC	OK	14	kept	isdst=1
+q1440.tz.Vienna.TzSpecificLocalTimeToSystemTime.2026-10-25_0230	OK	1	kept	UTC=2026-10-25_00:30
+q1440.tz.Vienna.TzSpecificLocalTimeToSystemTime.2026-11-01_0130	OK	1	kept	UTC=2026-11-01_00:30
+q1440.tz.Vienna.TzSpecificLocalTimeToSystemTime.2026-03-29_0230	OK	1	kept	UTC=2026-03-29_00:30
+q1440.tz.Vienna.TzSpecificLocalTimeToSystemTime.2026-03-08_0230	OK	1	kept	UTC=2026-03-08_01:30
+q1440.tz.Vienna.TzSpecificLocalTimeToSystemTime.2026-07-01_1200	OK	1	kept	UTC=2026-07-01_10:00
+q1440.tz.Vienna.TzSpecificLocalTimeToSystemTime.2026-01-15_1200	OK	1	kept	UTC=2026-01-15_11:00
+q1440.tz.Vienna.TzSpecificLocalTimeToSystemTime.1975-07-01_1200	OK	1	kept	UTC=1975-07-01_10:00
+q1440.tz.Vienna.TzSpecificLocalTimeToSystemTime.2045-07-01_1200	OK	1	kept	UTC=2045-07-01_10:00
+q1440.tz.Vienna.JScript_Date	OK	1	0	1975-7-1_12:0=2h_12 1995-10-10_12:0=2h_12 2026-7-1_12:0=2h_12 2026-1-15_12:0=1h_12 2045-7-1_12:0=2h_12 2026-10-25_2:30=1h_2 2026-11-1_1:30=1h_1 2026-3-29_2:30=1h_1 2026-3-8_2:30=1h_2 
+q1440.tz.New_York	INFO	-	-	is_set=1
+q1440.tz.New_York.ucrtbase._mktime64.2026-10-25_0230.isdst_-1	OK	1792909800	kept	UTC_offset_used=-4.0_h then=02:30 isdst=1
+q1440.tz.New_York.ucrtbase._mktime64.2026-10-25_0230.isdst_0	OK	1792913400	kept	UTC_offset_used=-5.0_h then=03:30 isdst=1
+q1440.tz.New_York.ucrtbase._mktime64.2026-10-25_0230.isdst_1	OK	1792909800	kept	UTC_offset_used=-4.0_h then=02:30 isdst=1
+q1440.tz.New_York.ucrtbase._mktime64.2026-11-01_0130.isdst_-1	OK	1793514600	kept	UTC_offset_used=-5.0_h then=01:30 isdst=0
+q1440.tz.New_York.ucrtbase._mktime64.2026-11-01_0130.isdst_0	OK	1793514600	kept	UTC_offset_used=-5.0_h then=01:30 isdst=0
+q1440.tz.New_York.ucrtbase._mktime64.2026-11-01_0130.isdst_1	OK	1793511000	kept	UTC_offset_used=-4.0_h then=01:30 isdst=1
+q1440.tz.New_York.ucrtbase._mktime64.2026-03-29_0230.isdst_-1	OK	1774765800	kept	UTC_offset_used=-4.0_h then=02:30 isdst=1
+q1440.tz.New_York.ucrtbase._mktime64.2026-03-29_0230.isdst_0	OK	1774769400	kept	UTC_offset_used=-5.0_h then=03:30 isdst=1
+q1440.tz.New_York.ucrtbase._mktime64.2026-03-29_0230.isdst_1	OK	1774765800	kept	UTC_offset_used=-4.0_h then=02:30 isdst=1
+q1440.tz.New_York.ucrtbase._mktime64.2026-03-08_0230.isdst_-1	OK	1772951400	kept	UTC_offset_used=-4.0_h then=01:30 isdst=0
+q1440.tz.New_York.ucrtbase._mktime64.2026-03-08_0230.isdst_0	OK	1772955000	kept	UTC_offset_used=-5.0_h then=03:30 isdst=1
+q1440.tz.New_York.ucrtbase._mktime64.2026-03-08_0230.isdst_1	OK	1772951400	kept	UTC_offset_used=-4.0_h then=01:30 isdst=0
+q1440.tz.New_York.ucrtbase._mktime64.2026-07-01_1200.isdst_-1	OK	1782921600	kept	UTC_offset_used=-4.0_h then=12:00 isdst=1
+q1440.tz.New_York.ucrtbase._mktime64.2026-07-01_1200.isdst_0	OK	1782925200	kept	UTC_offset_used=-5.0_h then=13:00 isdst=1
+q1440.tz.New_York.ucrtbase._mktime64.2026-07-01_1200.isdst_1	OK	1782921600	kept	UTC_offset_used=-4.0_h then=12:00 isdst=1
+q1440.tz.New_York.ucrtbase._mktime64.2026-01-15_1200.isdst_-1	OK	1768496400	kept	UTC_offset_used=-5.0_h then=12:00 isdst=0
+q1440.tz.New_York.ucrtbase._mktime64.2026-01-15_1200.isdst_0	OK	1768496400	kept	UTC_offset_used=-5.0_h then=12:00 isdst=0
+q1440.tz.New_York.ucrtbase._mktime64.2026-01-15_1200.isdst_1	OK	1768492800	kept	UTC_offset_used=-4.0_h then=11:00 isdst=0
+q1440.tz.New_York.ucrtbase._mktime64.1975-07-01_1200.isdst_-1	OK	173462400	kept	UTC_offset_used=-4.0_h then=12:00 isdst=1
+q1440.tz.New_York.ucrtbase._mktime64.1975-07-01_1200.isdst_0	OK	173466000	kept	UTC_offset_used=-5.0_h then=13:00 isdst=1
+q1440.tz.New_York.ucrtbase._mktime64.1975-07-01_1200.isdst_1	OK	173462400	kept	UTC_offset_used=-4.0_h then=12:00 isdst=1
+q1440.tz.New_York.ucrtbase._mktime64.2045-07-01_1200.isdst_-1	OK	2382537600	kept	UTC_offset_used=-4.0_h then=12:00 isdst=1
+q1440.tz.New_York.ucrtbase._mktime64.2045-07-01_1200.isdst_0	OK	2382541200	kept	UTC_offset_used=-5.0_h then=13:00 isdst=1
+q1440.tz.New_York.ucrtbase._mktime64.2045-07-01_1200.isdst_1	OK	2382537600	kept	UTC_offset_used=-4.0_h then=12:00 isdst=1
+q1440.tz.New_York.ucrtbase._localtime64.1975-07-01_12_UTC	OK	8	kept	isdst=1
+q1440.tz.New_York.ucrtbase._localtime64.2026-07-01_12_UTC	OK	8	kept	isdst=1
+q1440.tz.New_York.ucrtbase._localtime64.2045-07-01_12_UTC	OK	8	kept	isdst=1
+q1440.tz.New_York.ucrtbase._localtime64.1995-10-10_12_UTC	OK	8	kept	isdst=1
+q1440.tz.New_York.msvcrt._mktime64.2026-10-25_0230.isdst_-1	OK	1792909800	kept	UTC_offset_used=-4.0_h then=02:30 isdst=1
+q1440.tz.New_York.msvcrt._mktime64.2026-10-25_0230.isdst_0	OK	1792913400	kept	UTC_offset_used=-5.0_h then=03:30 isdst=1
+q1440.tz.New_York.msvcrt._mktime64.2026-10-25_0230.isdst_1	OK	1792909800	kept	UTC_offset_used=-4.0_h then=02:30 isdst=1
+q1440.tz.New_York.msvcrt._mktime64.2026-11-01_0130.isdst_-1	OK	1793514600	kept	UTC_offset_used=-5.0_h then=01:30 isdst=0
+q1440.tz.New_York.msvcrt._mktime64.2026-11-01_0130.isdst_0	OK	1793514600	kept	UTC_offset_used=-5.0_h then=01:30 isdst=0
+q1440.tz.New_York.msvcrt._mktime64.2026-11-01_0130.isdst_1	OK	1793511000	kept	UTC_offset_used=-4.0_h then=01:30 isdst=1
+q1440.tz.New_York.msvcrt._mktime64.2026-03-29_0230.isdst_-1	OK	1774765800	kept	UTC_offset_used=-4.0_h then=02:30 isdst=1
+q1440.tz.New_York.msvcrt._mktime64.2026-03-29_0230.isdst_0	OK	1774769400	kept	UTC_offset_used=-5.0_h then=03:30 isdst=1
+q1440.tz.New_York.msvcrt._mktime64.2026-03-29_0230.isdst_1	OK	1774765800	kept	UTC_offset_used=-4.0_h then=02:30 isdst=1
+q1440.tz.New_York.msvcrt._mktime64.2026-03-08_0230.isdst_-1	OK	1772951400	kept	UTC_offset_used=-4.0_h then=01:30 isdst=0
+q1440.tz.New_York.msvcrt._mktime64.2026-03-08_0230.isdst_0	OK	1772955000	kept	UTC_offset_used=-5.0_h then=03:30 isdst=1
+q1440.tz.New_York.msvcrt._mktime64.2026-03-08_0230.isdst_1	OK	1772951400	kept	UTC_offset_used=-4.0_h then=01:30 isdst=0
+q1440.tz.New_York.msvcrt._mktime64.2026-07-01_1200.isdst_-1	OK	1782921600	kept	UTC_offset_used=-4.0_h then=12:00 isdst=1
+q1440.tz.New_York.msvcrt._mktime64.2026-07-01_1200.isdst_0	OK	1782925200	kept	UTC_offset_used=-5.0_h then=13:00 isdst=1
+q1440.tz.New_York.msvcrt._mktime64.2026-07-01_1200.isdst_1	OK	1782921600	kept	UTC_offset_used=-4.0_h then=12:00 isdst=1
+q1440.tz.New_York.msvcrt._mktime64.2026-01-15_1200.isdst_-1	OK	1768496400	kept	UTC_offset_used=-5.0_h then=12:00 isdst=0
+q1440.tz.New_York.msvcrt._mktime64.2026-01-15_1200.isdst_0	OK	1768496400	kept	UTC_offset_used=-5.0_h then=12:00 isdst=0
+q1440.tz.New_York.msvcrt._mktime64.2026-01-15_1200.isdst_1	OK	1768492800	kept	UTC_offset_used=-4.0_h then=11:00 isdst=0
+q1440.tz.New_York.msvcrt._mktime64.1975-07-01_1200.isdst_-1	OK	173462400	kept	UTC_offset_used=-4.0_h then=12:00 isdst=1
+q1440.tz.New_York.msvcrt._mktime64.1975-07-01_1200.isdst_0	OK	173466000	kept	UTC_offset_used=-5.0_h then=13:00 isdst=1
+q1440.tz.New_York.msvcrt._mktime64.1975-07-01_1200.isdst_1	OK	173462400	kept	UTC_offset_used=-4.0_h then=12:00 isdst=1
+q1440.tz.New_York.msvcrt._mktime64.2045-07-01_1200.isdst_-1	OK	2382537600	kept	UTC_offset_used=-4.0_h then=12:00 isdst=1
+q1440.tz.New_York.msvcrt._mktime64.2045-07-01_1200.isdst_0	OK	2382541200	kept	UTC_offset_used=-5.0_h then=13:00 isdst=1
+q1440.tz.New_York.msvcrt._mktime64.2045-07-01_1200.isdst_1	OK	2382537600	kept	UTC_offset_used=-4.0_h then=12:00 isdst=1
+q1440.tz.New_York.msvcrt._localtime64.1975-07-01_12_UTC	OK	8	kept	isdst=1
+q1440.tz.New_York.msvcrt._localtime64.2026-07-01_12_UTC	OK	8	kept	isdst=1
+q1440.tz.New_York.msvcrt._localtime64.2045-07-01_12_UTC	OK	8	kept	isdst=1
+q1440.tz.New_York.msvcrt._localtime64.1995-10-10_12_UTC	OK	8	kept	isdst=1
+q1440.tz.New_York.TzSpecificLocalTimeToSystemTime.2026-10-25_0230	OK	1	kept	UTC=2026-10-25_06:30
+q1440.tz.New_York.TzSpecificLocalTimeToSystemTime.2026-11-01_0130	OK	1	kept	UTC=2026-11-01_05:30
+q1440.tz.New_York.TzSpecificLocalTimeToSystemTime.2026-03-29_0230	OK	1	kept	UTC=2026-03-29_06:30
+q1440.tz.New_York.TzSpecificLocalTimeToSystemTime.2026-03-08_0230	OK	1	kept	UTC=2026-03-08_06:30
+q1440.tz.New_York.TzSpecificLocalTimeToSystemTime.2026-07-01_1200	OK	1	kept	UTC=2026-07-01_16:00
+q1440.tz.New_York.TzSpecificLocalTimeToSystemTime.2026-01-15_1200	OK	1	kept	UTC=2026-01-15_17:00
+q1440.tz.New_York.TzSpecificLocalTimeToSystemTime.1975-07-01_1200	OK	1	kept	UTC=1975-07-01_16:00
+q1440.tz.New_York.TzSpecificLocalTimeToSystemTime.2045-07-01_1200	OK	1	kept	UTC=2045-07-01_16:00
+q1440.tz.New_York.JScript_Date	OK	1	0	1975-7-1_12:0=-4h_12 1995-10-10_12:0=-4h_12 2026-7-1_12:0=-4h_12 2026-1-15_12:0=-5h_12 2045-7-1_12:0=-4h_12 2026-10-25_2:30=-4h_2 2026-11-1_1:30=-5h_1 2026-3-29_2:30=-4h_2 2026-3-8_2:30=-5h_1 
+q1440.tz.Tokyo	INFO	-	-	is_set=1
+q1440.tz.Tokyo.ucrtbase._mktime64.2026-10-25_0230.isdst_-1	OK	1792863000	kept	UTC_offset_used=-15.0_h then=02:30 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2026-10-25_0230.isdst_0	OK	1792863000	kept	UTC_offset_used=-15.0_h then=02:30 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2026-10-25_0230.isdst_1	OK	1792863000	kept	UTC_offset_used=-15.0_h then=02:30 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2026-11-01_0130.isdst_-1	OK	1793464200	kept	UTC_offset_used=-15.0_h then=01:30 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2026-11-01_0130.isdst_0	OK	1793464200	kept	UTC_offset_used=-15.0_h then=01:30 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2026-11-01_0130.isdst_1	OK	1793464200	kept	UTC_offset_used=-15.0_h then=01:30 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2026-03-29_0230.isdst_-1	OK	1774719000	kept	UTC_offset_used=-15.0_h then=02:30 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2026-03-29_0230.isdst_0	OK	1774719000	kept	UTC_offset_used=-15.0_h then=02:30 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2026-03-29_0230.isdst_1	OK	1774719000	kept	UTC_offset_used=-15.0_h then=02:30 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2026-03-08_0230.isdst_-1	OK	1772904600	kept	UTC_offset_used=-15.0_h then=02:30 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2026-03-08_0230.isdst_0	OK	1772904600	kept	UTC_offset_used=-15.0_h then=02:30 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2026-03-08_0230.isdst_1	OK	1772904600	kept	UTC_offset_used=-15.0_h then=02:30 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2026-07-01_1200.isdst_-1	OK	1782874800	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2026-07-01_1200.isdst_0	OK	1782874800	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2026-07-01_1200.isdst_1	OK	1782874800	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2026-01-15_1200.isdst_-1	OK	1768446000	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2026-01-15_1200.isdst_0	OK	1768446000	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2026-01-15_1200.isdst_1	OK	1768446000	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.1975-07-01_1200.isdst_-1	OK	173415600	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.1975-07-01_1200.isdst_0	OK	173415600	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.1975-07-01_1200.isdst_1	OK	173415600	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2045-07-01_1200.isdst_-1	OK	2382490800	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2045-07-01_1200.isdst_0	OK	2382490800	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.ucrtbase._mktime64.2045-07-01_1200.isdst_1	OK	2382490800	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.ucrtbase._localtime64.1975-07-01_12_UTC	OK	21	kept	isdst=0
+q1440.tz.Tokyo.ucrtbase._localtime64.2026-07-01_12_UTC	OK	21	kept	isdst=0
+q1440.tz.Tokyo.ucrtbase._localtime64.2045-07-01_12_UTC	OK	21	kept	isdst=0
+q1440.tz.Tokyo.ucrtbase._localtime64.1995-10-10_12_UTC	OK	21	kept	isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2026-10-25_0230.isdst_-1	OK	1792863000	kept	UTC_offset_used=-15.0_h then=02:30 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2026-10-25_0230.isdst_0	OK	1792863000	kept	UTC_offset_used=-15.0_h then=02:30 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2026-10-25_0230.isdst_1	OK	1792863000	kept	UTC_offset_used=-15.0_h then=02:30 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2026-11-01_0130.isdst_-1	OK	1793464200	kept	UTC_offset_used=-15.0_h then=01:30 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2026-11-01_0130.isdst_0	OK	1793464200	kept	UTC_offset_used=-15.0_h then=01:30 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2026-11-01_0130.isdst_1	OK	1793464200	kept	UTC_offset_used=-15.0_h then=01:30 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2026-03-29_0230.isdst_-1	OK	1774719000	kept	UTC_offset_used=-15.0_h then=02:30 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2026-03-29_0230.isdst_0	OK	1774719000	kept	UTC_offset_used=-15.0_h then=02:30 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2026-03-29_0230.isdst_1	OK	1774719000	kept	UTC_offset_used=-15.0_h then=02:30 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2026-03-08_0230.isdst_-1	OK	1772904600	kept	UTC_offset_used=-15.0_h then=02:30 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2026-03-08_0230.isdst_0	OK	1772904600	kept	UTC_offset_used=-15.0_h then=02:30 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2026-03-08_0230.isdst_1	OK	1772904600	kept	UTC_offset_used=-15.0_h then=02:30 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2026-07-01_1200.isdst_-1	OK	1782874800	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2026-07-01_1200.isdst_0	OK	1782874800	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2026-07-01_1200.isdst_1	OK	1782874800	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2026-01-15_1200.isdst_-1	OK	1768446000	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2026-01-15_1200.isdst_0	OK	1768446000	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2026-01-15_1200.isdst_1	OK	1768446000	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.1975-07-01_1200.isdst_-1	OK	173415600	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.1975-07-01_1200.isdst_0	OK	173415600	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.1975-07-01_1200.isdst_1	OK	173415600	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2045-07-01_1200.isdst_-1	OK	2382490800	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2045-07-01_1200.isdst_0	OK	2382490800	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.msvcrt._mktime64.2045-07-01_1200.isdst_1	OK	2382490800	kept	UTC_offset_used=+9.0_h then=12:00 isdst=0
+q1440.tz.Tokyo.msvcrt._localtime64.1975-07-01_12_UTC	OK	21	kept	isdst=0
+q1440.tz.Tokyo.msvcrt._localtime64.2026-07-01_12_UTC	OK	21	kept	isdst=0
+q1440.tz.Tokyo.msvcrt._localtime64.2045-07-01_12_UTC	OK	21	kept	isdst=0
+q1440.tz.Tokyo.msvcrt._localtime64.1995-10-10_12_UTC	OK	21	kept	isdst=0
+q1440.tz.Tokyo.TzSpecificLocalTimeToSystemTime.2026-10-25_0230	OK	1	kept	UTC=2026-10-24_17:30
+q1440.tz.Tokyo.TzSpecificLocalTimeToSystemTime.2026-11-01_0130	OK	1	kept	UTC=2026-10-31_16:30
+q1440.tz.Tokyo.TzSpecificLocalTimeToSystemTime.2026-03-29_0230	OK	1	kept	UTC=2026-03-28_17:30
+q1440.tz.Tokyo.TzSpecificLocalTimeToSystemTime.2026-03-08_0230	OK	1	kept	UTC=2026-03-07_17:30
+q1440.tz.Tokyo.TzSpecificLocalTimeToSystemTime.2026-07-01_1200	OK	1	kept	UTC=2026-07-01_03:00
+q1440.tz.Tokyo.TzSpecificLocalTimeToSystemTime.2026-01-15_1200	OK	1	kept	UTC=2026-01-15_03:00
+q1440.tz.Tokyo.TzSpecificLocalTimeToSystemTime.1975-07-01_1200	OK	1	kept	UTC=1975-07-01_03:00
+q1440.tz.Tokyo.TzSpecificLocalTimeToSystemTime.2045-07-01_1200	OK	1	kept	UTC=2045-07-01_03:00
+q1440.tz.Tokyo.JScript_Date	OK	1	0	1975-7-1_12:0=9h_12 1995-10-10_12:0=9h_12 2026-7-1_12:0=9h_12 2026-1-15_12:0=9h_12 2045-7-1_12:0=9h_12 2026-10-25_2:30=9h_2 2026-11-1_1:30=9h_1 2026-3-29_2:30=9h_2 2026-3-8_2:30=9h_2 
+q1440.tz.end	INFO	-	-	starts=1
+q1440.absolute.SetWaitableTimer.absolute_3_ms.60_times	OK	0	kept	GetSystemTimeAsFileTime_before_the_due_time=0 precise_before_it=0
+q1440.absolute.SetThreadpoolTimer.absolute_3_ms.60_times	OK	0	kept	GetSystemTimeAsFileTime_before_the_due_time=0
+q1440.absolute.Sleep_3.QueryInterruptTime.60_times	OK	0	kept	less_than_3_ms=0
+q1440.absolute.NTFS_times.100_files	OK	0	kept	created_before_GetSystemTimeAsFileTime=0 created_before_the_precise_time=some written_before_the_precise_time=some later_than_the_precise_time_behind=0 created_equal_to_GetSystemTimeAsFileTime=most
+q1440.absolute.ucrtbase._time64.behind_the_precise_clock.3_seconds	OK	3	kept	boundaries_with_the_old_second=3 of 3 longest=1_to_10_ms
+q1440.absolute.msvcrt._time64.behind_the_precise_clock.3_seconds	OK	3	kept	boundaries_with_the_old_second=3 of 3 longest=1_to_10_ms
+q1440.absolute.end	INFO	-	-	starts=1
+q1440.settimer.SetTimer_1.idle.default_resolution	OK	0	kept	first=22.2_ms mean=17.97_ms after_a_pause: first=0.1_ms second=15.5_ms
+q1440.settimer.SetTimer_10.idle.default_resolution	OK	0	kept	first=15.3_ms mean=15.83_ms after_a_pause: first=0.0_ms second=16.1_ms
+q1440.settimer.SetTimer_16.idle.default_resolution	OK	0	kept	first=17.2_ms mean=26.06_ms after_a_pause: first=0.0_ms second=15.6_ms
+q1440.settimer.SetTimer_33.idle.default_resolution	OK	0	kept	first=47.1_ms mean=47.49_ms after_a_pause: first=0.0_ms second=23.7_ms
+q1440.settimer.SetTimer_100.idle.default_resolution	OK	0	kept	first=110.1_ms mean=107.58_ms after_a_pause: first=0.0_ms second=31.7_ms
+q1440.settimer.SetTimer_1.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=15.4_ms mean=15.86_ms after_a_pause: first=0.0_ms second=0.1_ms
+q1440.settimer.SetTimer_10.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=15.1_ms mean=17.90_ms after_a_pause: first=0.0_ms second=15.9_ms
+q1440.settimer.SetTimer_16.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=31.2_ms mean=26.83_ms after_a_pause: first=0.0_ms second=4.1_ms
+q1440.settimer.SetTimer_33.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=43.1_ms mean=46.82_ms after_a_pause: first=0.0_ms second=15.4_ms
+q1440.settimer.SetTimer_100.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=110.3_ms mean=113.83_ms after_a_pause: first=0.0_ms second=15.9_ms
+q1440.settimer.SetTimer_1.idle.timeBeginPeriod_1	OK	0	kept	first=6.1_ms mean=15.63_ms after_a_pause: first=0.0_ms second=4.0_ms
+q1440.settimer.SetTimer_10.idle.timeBeginPeriod_1	OK	0	kept	first=20.5_ms mean=15.33_ms after_a_pause: first=0.0_ms second=7.0_ms
+q1440.settimer.SetTimer_16.idle.timeBeginPeriod_1	OK	0	kept	first=13.5_ms mean=24.47_ms after_a_pause: first=0.0_ms second=22.0_ms
+q1440.settimer.SetTimer_33.idle.timeBeginPeriod_1	OK	0	kept	first=47.1_ms mean=46.90_ms after_a_pause: first=0.1_ms second=19.0_ms
+q1440.settimer.SetTimer_100.idle.timeBeginPeriod_1	OK	0	kept	first=112.4_ms mean=108.89_ms after_a_pause: first=0.0_ms second=27.0_ms
+q1440.settimer.SetTimer_1.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=20.1_ms mean=15.59_ms after_a_pause: first=0.0_ms second=17.0_ms
+q1440.settimer.SetTimer_10.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=9.5_ms mean=15.66_ms after_a_pause: first=0.0_ms second=20.0_ms
+q1440.settimer.SetTimer_16.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=14.1_ms mean=24.87_ms after_a_pause: first=0.0_ms second=3.0_ms
+q1440.settimer.SetTimer_33.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=44.5_ms mean=46.88_ms after_a_pause: first=0.0_ms second=15.0_ms
+q1440.settimer.SetTimer_100.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=108.9_ms mean=110.00_ms after_a_pause: first=0.0_ms second=23.0_ms
+q1440.settimer.end	INFO	-	-	starts=1

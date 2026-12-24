@@ -1,0 +1,3 @@
+1	q1440.nowait.RegCreateKeyExW.with_SYNCHRONIZE	OK	0x00000000	-	made=0 WaitForSingleObject=0 error=0
+2	q1440.nowait.RegCreateKeyExW.with_SYNCHRONIZE	OK	0x00000005	-	no handle: this is the error of making it
+3	q1440.nowait.RegCreateKeyExW.with_SYNCHRONIZE	OK	0x00000005	-	no handle: this is the error of making it

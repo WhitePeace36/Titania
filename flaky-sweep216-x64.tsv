@@ -1,0 +1,6 @@
+1	q1440.filesock.tcp.ReadFile.plain_socket.connected	OK	1	kept	elapsed=400_to_700_ms count=5 (the peer sends 5 after 700 ms) peer_recv=-1(10035)
+2	q1440.filesock.tcp.ReadFile.plain_socket.connected	OK	1	kept	elapsed=700_to_1000_ms count=5 (the peer sends 5 after 700 ms) peer_recv=-1(10035)
+3	q1440.filesock.tcp.ReadFile.plain_socket.connected	OK	1	kept	elapsed=700_to_1000_ms count=5 (the peer sends 5 after 700 ms) peer_recv=-1(10035)
+1	q1440.filesock.tcp.ReadFile.plain_socket.with_OVERLAPPED.after_SD_SEND	OK	1	kept	elapsed=700_to_1000_ms count=5 (the peer sends 5 after 700 ms) wait=0 result=1(0) bytes=5 peer_recv=0
+2	q1440.filesock.tcp.ReadFile.plain_socket.with_OVERLAPPED.after_SD_SEND	OK	1	kept	elapsed=400_to_700_ms count=5 (the peer sends 5 after 700 ms) wait=0 result=1(0) bytes=5 peer_recv=0
+3	q1440.filesock.tcp.ReadFile.plain_socket.with_OVERLAPPED.after_SD_SEND	OK	1	kept	elapsed=700_to_1000_ms count=5 (the peer sends 5 after 700 ms) wait=0 result=1(0) bytes=5 peer_recv=0

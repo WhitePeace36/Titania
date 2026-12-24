@@ -1,0 +1,117 @@
+#oracle v2 suite=q1440core4 ptr=4 groups=4
+q1440.susp.any.event_and_auto_event.0_then_1	OK	0x00000000	-	index=0; event not signaled auto_event signaled again not signaled
+q1440.susp.any.event_and_auto_event.1_then_0	OK	0x00000000	-	index=0; event not signaled auto_event signaled again not signaled
+q1440.susp.any.event_and_auto_event.only_1	OK	0x00000000	-	index=1; event not signaled auto_event not signaled again not signaled
+q1440.susp.any.event_and_auto_event.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=0; event not signaled auto_event signaled again not signaled
+q1440.susp.any.event_and_auto_event.0_while_stopped.1_after_the_resume	OK	0x00000000	-	index=0; event not signaled auto_event signaled again not signaled
+q1440.susp.any.event_and_auto_event.kind_first.event_then_kind	OK	0x00000000	-	index=0; event signaled auto_event not signaled again not signaled
+q1440.susp.any.event_and_auto_event.kind_first.kind_then_event	OK	0x00000000	-	index=0; event signaled auto_event not signaled again not signaled
+q1440.susp.any.event_and_manual_event.0_then_1	OK	0x00000000	-	index=0; event not signaled manual_event signaled again signaled
+q1440.susp.any.event_and_manual_event.1_then_0	OK	0x00000000	-	index=0; event not signaled manual_event signaled again signaled
+q1440.susp.any.event_and_manual_event.only_1	OK	0x00000000	-	index=1; event not signaled manual_event signaled again signaled
+q1440.susp.any.event_and_manual_event.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=0; event not signaled manual_event signaled again signaled
+q1440.susp.any.event_and_manual_event.0_while_stopped.1_after_the_resume	OK	0x00000000	-	index=0; event not signaled manual_event signaled again signaled
+q1440.susp.any.event_and_manual_event.kind_first.event_then_kind	OK	0x00000000	-	index=0; event signaled manual_event signaled again signaled
+q1440.susp.any.event_and_manual_event.kind_first.kind_then_event	OK	0x00000000	-	index=0; event signaled manual_event signaled again signaled
+q1440.susp.any.event_and_auto_timer.0_then_1	OK	0x00000000	-	index=0; event not signaled auto_timer signaled again not signaled
+q1440.susp.any.event_and_auto_timer.1_then_0	OK	0x00000000	-	index=0; event not signaled auto_timer signaled again not signaled
+q1440.susp.any.event_and_auto_timer.only_1	OK	0x00000000	-	index=1; event not signaled auto_timer not signaled again not signaled
+q1440.susp.any.event_and_auto_timer.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=0; event not signaled auto_timer signaled again not signaled
+q1440.susp.any.event_and_auto_timer.0_while_stopped.1_after_the_resume	OK	0x00000000	-	index=0; event not signaled auto_timer not signaled again not signaled
+q1440.susp.any.event_and_auto_timer.kind_first.event_then_kind	OK	0x00000000	-	index=0; event signaled auto_timer not signaled again not signaled
+q1440.susp.any.event_and_auto_timer.kind_first.kind_then_event	OK	0x00000000	-	index=0; event signaled auto_timer not signaled again not signaled
+q1440.susp.any.event_and_manual_timer.0_then_1	OK	0x00000000	-	index=0; event not signaled manual_timer signaled again signaled
+q1440.susp.any.event_and_manual_timer.1_then_0	OK	0x00000000	-	index=0; event not signaled manual_timer signaled again signaled
+q1440.susp.any.event_and_manual_timer.only_1	OK	0x00000000	-	index=1; event not signaled manual_timer signaled again signaled
+q1440.susp.any.event_and_manual_timer.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=0; event not signaled manual_timer signaled again signaled
+q1440.susp.any.event_and_manual_timer.0_while_stopped.1_after_the_resume	OK	0x00000000	-	index=0; event not signaled manual_timer not signaled again not signaled
+q1440.susp.any.event_and_manual_timer.kind_first.event_then_kind	OK	0x00000000	-	index=0; event signaled manual_timer signaled again signaled
+q1440.susp.any.event_and_manual_timer.kind_first.kind_then_event	OK	0x00000000	-	index=0; event signaled manual_timer signaled again signaled
+q1440.susp.any.event_and_semaphore.0_then_1	OK	0x00000000	-	index=0; event not signaled semaphore signaled again not signaled
+q1440.susp.any.event_and_semaphore.1_then_0	OK	0x00000000	-	index=0; event not signaled semaphore signaled again not signaled
+q1440.susp.any.event_and_semaphore.only_1	OK	0x00000000	-	index=1; event not signaled semaphore not signaled again not signaled
+q1440.susp.any.event_and_semaphore.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=0; event not signaled semaphore signaled again not signaled
+q1440.susp.any.event_and_semaphore.0_while_stopped.1_after_the_resume	OK	0x00000000	-	index=0; event not signaled semaphore signaled again not signaled
+q1440.susp.any.event_and_semaphore.kind_first.event_then_kind	OK	0x00000000	-	index=0; event signaled semaphore not signaled again not signaled
+q1440.susp.any.event_and_semaphore.kind_first.kind_then_event	OK	0x00000000	-	index=0; event signaled semaphore not signaled again not signaled
+q1440.susp.any.event_and_thread.0_then_1	OK	0x00000000	-	index=0; event not signaled thread signaled again signaled
+q1440.susp.any.event_and_thread.1_then_0	OK	0x00000000	-	index=0; event not signaled thread signaled again signaled
+q1440.susp.any.event_and_thread.only_1	OK	0x00000000	-	index=1; event not signaled thread signaled again signaled
+q1440.susp.any.event_and_thread.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=0; event not signaled thread signaled again signaled
+q1440.susp.any.event_and_thread.0_while_stopped.1_after_the_resume	OK	0x00000000	-	index=0; event not signaled thread not signaled again not signaled
+q1440.susp.any.event_and_thread.kind_first.event_then_kind	OK	0x00000000	-	index=0; event signaled thread signaled again signaled
+q1440.susp.any.event_and_thread.kind_first.kind_then_event	OK	0x00000000	-	index=0; event signaled thread signaled again signaled
+q1440.susp.any.event_and_process.0_then_1	OK	0x00000000	-	index=0; event not signaled process signaled again signaled
+q1440.susp.any.event_and_process.1_then_0	OK	0x00000000	-	index=0; event not signaled process signaled again signaled
+q1440.susp.any.event_and_process.only_1	OK	0x00000000	-	index=1; event not signaled process signaled again signaled
+q1440.susp.any.event_and_process.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=1; event signaled process signaled again signaled
+q1440.susp.any.event_and_process.0_while_stopped.1_after_the_resume	OK	0x00000000	-	index=0; event not signaled process not signaled again not signaled
+q1440.susp.any.event_and_process.kind_first.event_then_kind	OK	0x00000000	-	index=0; event signaled process signaled again signaled
+q1440.susp.any.event_and_process.kind_first.kind_then_event	OK	0x00000000	-	index=0; event signaled process signaled again signaled
+q1440.susp.any.event_and_completion_port.0_then_1	OK	0x00000000	-	index=0; event not signaled completion_port signaled again signaled
+q1440.susp.any.event_and_completion_port.1_then_0	OK	0x00000000	-	index=0; event not signaled completion_port signaled again signaled
+q1440.susp.any.event_and_completion_port.only_1	OK	0x00000000	-	index=1; event not signaled completion_port signaled again signaled
+q1440.susp.any.event_and_completion_port.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=0; event not signaled completion_port signaled again signaled
+q1440.susp.any.event_and_completion_port.0_while_stopped.1_after_the_resume	OK	0x00000000	-	index=0; event not signaled completion_port signaled again signaled
+q1440.susp.any.event_and_completion_port.kind_first.event_then_kind	OK	0x00000000	-	index=0; event signaled completion_port signaled again signaled
+q1440.susp.any.event_and_completion_port.kind_first.kind_then_event	OK	0x00000000	-	index=0; event signaled completion_port signaled again signaled
+q1440.susp.one.auto_event.signaled_and_taken_back	OK	0x00000000	-	ResetEvent=1 wait=258; auto_event not signaled
+q1440.susp.any.with_a_silent_event.auto_event.signaled_and_taken_back	OK	0x00000000	-	ResetEvent=1 wait=258; auto_event not signaled
+q1440.susp.all.with_a_signaled_manual_event.auto_event.signaled_and_taken_back	OK	0x00000000	-	ResetEvent=1 wait=258; auto_event not signaled
+q1440.susp.one.manual_event.signaled_and_taken_back	OK	0x00000000	-	ResetEvent=1 wait=258; manual_event not signaled
+q1440.susp.any.with_a_silent_event.manual_event.signaled_and_taken_back	OK	0x00000000	-	ResetEvent=1 wait=258; manual_event not signaled
+q1440.susp.all.with_a_signaled_manual_event.manual_event.signaled_and_taken_back	OK	0x00000000	-	ResetEvent=1 wait=258; manual_event not signaled
+q1440.susp.one.auto_timer.signaled_and_taken_back	OK	0x00000000	-	SetWaitableTimer(1 h)=1 wait=258; auto_timer not signaled
+q1440.susp.any.with_a_silent_event.auto_timer.signaled_and_taken_back	OK	0x00000000	-	SetWaitableTimer(1 h)=1 wait=258; auto_timer not signaled
+q1440.susp.all.with_a_signaled_manual_event.auto_timer.signaled_and_taken_back	OK	0x00000000	-	SetWaitableTimer(1 h)=1 wait=258; auto_timer not signaled
+q1440.susp.one.manual_timer.signaled_and_taken_back	OK	0x00000000	-	SetWaitableTimer(1 h)=1 wait=258; manual_timer not signaled
+q1440.susp.any.with_a_silent_event.manual_timer.signaled_and_taken_back	OK	0x00000000	-	SetWaitableTimer(1 h)=1 wait=258; manual_timer not signaled
+q1440.susp.all.with_a_signaled_manual_event.manual_timer.signaled_and_taken_back	OK	0x00000000	-	SetWaitableTimer(1 h)=1 wait=258; manual_timer not signaled
+q1440.susp.one.semaphore.signaled_and_taken_back	OK	0x00000000	-	taken=0 wait=258; semaphore not signaled
+q1440.susp.any.with_a_silent_event.semaphore.signaled_and_taken_back	OK	0x00000000	-	taken=0 wait=258; semaphore not signaled
+q1440.susp.all.with_a_signaled_manual_event.semaphore.signaled_and_taken_back	OK	0x00000000	-	taken=0 wait=258; semaphore not signaled
+q1440.susp.all.auto_event_and_manual_event.event_reset_before_the_resume	TIMEOUT	-	-	-
+q1440.susp.end	TIMEOUT	-	-	the group's time is over
+q1440.full.anonymous.4000_96_1	OK	0x00000000	-	 NOWAIT=yes write 4000=yes,4000 write 96=yes,96 write 1=yes,0 waiting=4096
+q1440.full.anonymous.4000_97_96	OK	0x00000000	-	 NOWAIT=yes write 4000=yes,4000 write 97=yes,0 write 96=yes,96 waiting=4096
+q1440.full.anonymous.4096_1_0	OK	0x00000000	-	 NOWAIT=yes write 4096=yes,4096 write 1=yes,0 waiting=4096
+q1440.full.anonymous.4097_4096_0	OK	0x00000000	-	 NOWAIT=yes write 4097=yes,0 write 4096=yes,4096 waiting=4096
+q1440.full.anonymous.5000_200_0	OK	0x00000000	-	 NOWAIT=yes write 5000=yes,0 write 200=yes,200 waiting=200
+q1440.full.anonymous.1_4096_4095	OK	0x00000000	-	 NOWAIT=yes write 1=yes,1 write 4096=yes,0 write 4095=yes,4095 waiting=4096
+q1440.full.anonymous.4095_2_1	OK	0x00000000	-	 NOWAIT=yes write 4095=yes,4095 write 2=yes,0 write 1=yes,1 waiting=4096
+q1440.full.byte_pipe.server_writes.4000_96_1	OK	0x00000000	-	 NOWAIT=yes write 4000=yes,4000 write 96=yes,96 write 1=yes,0 waiting=4096
+q1440.full.byte_pipe.server_writes.4000_97_96	OK	0x00000000	-	 NOWAIT=yes write 4000=yes,4000 write 97=yes,0 write 96=yes,96 waiting=4096
+q1440.full.byte_pipe.server_writes.4096_1_0	OK	0x00000000	-	 NOWAIT=yes write 4096=yes,4096 write 1=yes,0 waiting=4096
+q1440.full.byte_pipe.server_writes.4097_4096_0	OK	0x00000000	-	 NOWAIT=yes write 4097=yes,0 write 4096=yes,4096 waiting=4096
+q1440.full.byte_pipe.server_writes.5000_200_0	OK	0x00000000	-	 NOWAIT=yes write 5000=yes,0 write 200=yes,200 waiting=200
+q1440.full.byte_pipe.server_writes.1_4096_4095	OK	0x00000000	-	 NOWAIT=yes write 1=yes,1 write 4096=yes,0 write 4095=yes,4095 waiting=4096
+q1440.full.byte_pipe.server_writes.4095_2_1	OK	0x00000000	-	 NOWAIT=yes write 4095=yes,4095 write 2=yes,0 write 1=yes,1 waiting=4096
+q1440.full.byte_pipe.client_writes.4000_96_1	OK	0x00000000	-	 NOWAIT=yes write 4000=yes,4000 write 96=yes,96 write 1=yes,0 waiting=4096
+q1440.full.byte_pipe.client_writes.4000_97_96	OK	0x00000000	-	 NOWAIT=yes write 4000=yes,4000 write 97=yes,0 write 96=yes,96 waiting=4096
+q1440.full.byte_pipe.client_writes.4096_1_0	OK	0x00000000	-	 NOWAIT=yes write 4096=yes,4096 write 1=yes,0 waiting=4096
+q1440.full.byte_pipe.client_writes.4097_4096_0	OK	0x00000000	-	 NOWAIT=yes write 4097=yes,0 write 4096=yes,4096 waiting=4096
+q1440.full.byte_pipe.client_writes.5000_200_0	OK	0x00000000	-	 NOWAIT=yes write 5000=yes,0 write 200=yes,200 waiting=200
+q1440.full.byte_pipe.client_writes.1_4096_4095	OK	0x00000000	-	 NOWAIT=yes write 1=yes,1 write 4096=yes,0 write 4095=yes,4095 waiting=4096
+q1440.full.byte_pipe.client_writes.4095_2_1	OK	0x00000000	-	 NOWAIT=yes write 4095=yes,4095 write 2=yes,0 write 1=yes,1 waiting=4096
+q1440.full.message_pipe.client_writes.4000_96_1	OK	0x00000000	-	 NOWAIT=yes write 4000=yes,4000 write 96=yes,96 write 1=yes,0 waiting=4096
+q1440.full.message_pipe.client_writes.4000_97_96	OK	0x00000000	-	 NOWAIT=yes write 4000=yes,4000 write 97=yes,0 write 96=yes,96 waiting=4096
+q1440.full.message_pipe.client_writes.4096_1_0	OK	0x00000000	-	 NOWAIT=yes write 4096=yes,4096 write 1=yes,0 waiting=4096
+q1440.full.message_pipe.client_writes.4097_4096_0	OK	0x00000000	-	 NOWAIT=yes write 4097=yes,0 write 4096=yes,4096 waiting=4096
+q1440.full.message_pipe.client_writes.5000_200_0	OK	0x00000000	-	 NOWAIT=yes write 5000=yes,0 write 200=yes,200 waiting=200
+q1440.full.message_pipe.client_writes.1_4096_4095	OK	0x00000000	-	 NOWAIT=yes write 1=yes,1 write 4096=yes,0 write 4095=yes,4095 waiting=4096
+q1440.full.message_pipe.client_writes.4095_2_1	OK	0x00000000	-	 NOWAIT=yes write 4095=yes,4095 write 2=yes,0 write 1=yes,1 waiting=4096
+q1440.full.end	INFO	-	-	starts=1
+q1440.linger.one_handle	OK	0x00000000	-	full after more than 64 KB, 10035; closesocket=-1/10035 at once; send on it=-1/10035 closesocket again=0/0; peer: all bytes, end; then: 0 more than sent, end
+q1440.linger.DuplicateHandle	OK	0x00000000	-	full after more than 64 KB, 10035; closesocket=-1/10035 at once; send on it=-1/10035 closesocket again=0/0; peer: all bytes, still open; send on the second=2/0 closesocket(second)=0/0; then: 2 more than sent, end
+q1440.linger.WSADuplicateSocket	OK	0x00000000	-	full after more than 64 KB, 10035; closesocket=-1/10035 at once; send on it=-1/10035 closesocket again=0/0; peer: all bytes, still open; send on the second=2/0 closesocket(second)=0/0; then: 2 more than sent, end
+q1440.linger.inherited_by_a_child	OK	0x00000000	-	full after more than 64 KB, 10035; closesocket=-1/10035 at once; send on it=-1/10035 closesocket again=0/0; peer: all bytes, still open; child ended; then: 0 more than sent, reset
+q1440.linger.one_handle.blocking	OK	0x00000000	-	full after more than 64 KB, 10035; closesocket=0/0 after the peer has read; peer: all bytes, end; then: 0 more than sent, end
+q1440.linger.DuplicateHandle.no_linger	OK	0x00000000	-	full after more than 64 KB, 10035; closesocket=0/0 at once; peer: all bytes, still open; send on the second=2/0 closesocket(second)=0/0; then: 2 more than sent, end
+q1440.linger.DuplicateHandle.linger_0	OK	0x00000000	-	full after more than 64 KB, 10035; closesocket=0/0 at once; peer: a part, reset; error 10054; send on the second=-1/10053 closesocket(second)=0/0; then: -1 more than sent, reset
+q1440.linger.inherited_by_a_child.linger_0	OK	0x00000000	-	full after more than 64 KB, 10035; closesocket=0/0 at once; peer: a part, reset; error 10054; child ended; then: -1 more than sent, reset
+q1440.linger.end	INFO	-	-	starts=9
+q1440.msi.service_exists.package_fails	OK	0x00000000	-	 | before: ImagePath type 2 "%SystemRoot%\System32\q1440svq.exe" QueryServiceConfig "C:\Windows\System32\q1440svq.exe" start 3 type 10 name "before" | MsiInstallProduct=1603 the package had written it: yes | after: ImagePath type 2 "C:\Windows\System32\q1440svq.exe" QueryServiceConfig "C:\Windows\System32\q1440svq.exe" start 3 type 10 name "before"
+q1440.msi.service_exists.package_works	OK	0x00000000	-	 | before: ImagePath type 2 "%SystemRoot%\System32\q1440svq.exe" QueryServiceConfig "C:\Windows\System32\q1440svq.exe" start 3 type 10 name "before" | MsiInstallProduct=0 the package had written it: yes | after: ImagePath type 2 ""C:\Program Files (x86)\q1440svq\q1440svq.exe"" QueryServiceConfig ""C:\Program Files (x86)\q1440svq\q1440svq.exe"" start 4 type 10 name "of the package"
+q1440.msi.no_service.package_fails	OK	0x00000000	-	 | before: no service 1060 | MsiInstallProduct=1603 the package had written it: yes | after: no service 1060
+q1440.msi.service_exists_with_quotes_and_arguments.package_fails	OK	0x00000000	-	 | before: ImagePath type 2 ""%SystemRoot%\System32\q1440svq.exe" -k %TEMP%" QueryServiceConfig ""C:\Windows\System32\q1440svq.exe" -k C:\Windows\TEMP" start 3 type 10 name "before" | MsiInstallProduct=1603 the package had written it: yes | after: ImagePath type 2 ""C:\Windows\System32\q1440svq.exe" -k C:\Windows\TEMP" QueryServiceConfig ""C:\Windows\System32\q1440svq.exe" -k C:\Windows\TEMP" start 3 type 10 name "before"
+q1440.msi.end	INFO	-	-	starts=1

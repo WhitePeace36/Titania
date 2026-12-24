@@ -1,0 +1,207 @@
+#oracle v2 suite=q1440krn3 ptr=4 groups=9
+q1440.krn3_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.krn3_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.krn3_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.krn3_env.end	INFO	-	-	starts=1
+q1440.regwait.RegisterWaitForSingleObject.std_input(-10).null	OK	0	87	wait_handle=0 calls=0 timeouts=0
+q1440.regwait.RegisterWaitForSingleObject.std_input(-10).event_set	OK	1	kept	wait_handle=1 calls=1 timeouts=0
+q1440.regwait.RegisterWaitForSingleObject.std_input(-10).event_not_set	OK	1	kept	wait_handle=1 calls=1 timeouts=1
+q1440.regwait.RegisterWaitForSingleObject.std_input(-10).closed_handle	EXC:C000070A	-	-	wait_handle=1 calls=0 timeouts=0
+q1440.regwait.RegisterWaitForSingleObject.std_input(-10).registry_key	EXC:C000070A	-	-	wait_handle=1 calls=0 timeouts=0
+q1440.regwait.RegisterWaitForSingleObject.std_error(-12).null	OK	0	87	wait_handle=0 calls=0 timeouts=0
+q1440.regwait.RegisterWaitForSingleObject.std_error(-12).event_set	OK	1	kept	wait_handle=1 calls=1 timeouts=0
+q1440.regwait.RegisterWaitForSingleObject.std_error(-12).event_not_set	OK	1	kept	wait_handle=1 calls=1 timeouts=1
+q1440.regwait.RegisterWaitForSingleObject.std_error(-12).closed_handle	EXC:C000070A	-	-	wait_handle=1 calls=0 timeouts=0
+q1440.regwait.RegisterWaitForSingleObject.std_error(-12).registry_key	EXC:C000070A	-	-	wait_handle=1 calls=0 timeouts=0
+q1440.regwait.MFPutWaitingWorkItem.null	OK	0x80004003	-	key=not_written
+q1440.regwait.MFPutWaitingWorkItem.invalid(-1)	OK	0x80004003	-	key=not_written
+q1440.regwait.MFPutWaitingWorkItem.closed_handle	OK	0x80004003	-	key=not_written
+q1440.regwait.MFPutWaitingWorkItem.registry_key	OK	0x80004003	-	key=not_written
+q1440.regwait.MFPutWaitingWorkItem.std_input(-10)	OK	0x80004003	-	key=not_written
+q1440.regwait.MFPutWaitingWorkItem.null_result.good_event	OK	0x80004003	-	key=not_written
+q1440.regwait.SetThreadpoolWait.earlier_wait_then.null	OK	1	kept	exception=0 calls_before_the_first_event=0 after=0
+q1440.regwait.SetThreadpoolWait.earlier_wait_then.closed_handle	EXC:C000070A	-	-	exception=C000070A calls_before_the_first_event=0 after=0
+q1440.regwait.SetThreadpoolWait.earlier_wait_then.registry_key	EXC:C000070A	-	-	exception=C000070A calls_before_the_first_event=0 after=0
+q1440.regwait.end	INFO	-	-	starts=25
+q1440.slist.InterlockedPopEntrySList.guard	EXC:80000001	-	-	(0 null, 1 the page's entry, 2 the other) depth=2 protection_now=4
+q1440.slist.InterlockedPopEntrySList.noaccess	EXC:C0000005	-	-	(0 null, 1 the page's entry, 2 the other) depth=2 protection_now=1
+q1440.slist.InterlockedPopEntrySList.freed	EXC:C0000005	-	-	(0 null, 1 the page's entry, 2 the other) depth=2 protection_now=0
+q1440.slist.InterlockedPopEntrySList.guard.second_entry	OK	2	kept	(0 null, 1 the page's entry, 2 the other) depth=1 protection_now=104
+q1440.slist.end	INFO	-	-	starts=5
+q1440.view.UnmapViewOfFile2.own.flags_0	OK	1	kept	state_now=10000
+q1440.view.UnmapViewOfFile2.own.flags_1	OK	1	kept	state_now=10000
+q1440.view.UnmapViewOfFile2.own.flags_2	OK	0	487	state_now=1000
+q1440.view.UnmapViewOfFile2.own.flags_3	OK	0	487	state_now=1000
+q1440.view.UnmapViewOfFile2.own.flags_4	OK	0	87	state_now=1000
+q1440.view.UnmapViewOfFile2.own.flags_8	OK	0	87	state_now=1000
+q1440.view.UnmapViewOfFile2.own.flags_10	OK	0	87	state_now=1000
+q1440.view.UnmapViewOfFile2.own.flags_100	OK	0	87	state_now=1000
+q1440.view.UnmapViewOfFile2.own.flags_80000000	OK	0	87	state_now=1000
+q1440.view.UnmapViewOfFile2.another_process.flags_0	OK	1	kept	state_now=10000
+q1440.view.UnmapViewOfFile2.another_process.flags_1	OK	1	kept	state_now=10000
+q1440.view.UnmapViewOfFile2.another_process.flags_2	OK	0	487	state_now=1000
+q1440.view.UnmapViewOfFile2.another_process.flags_3	OK	0	487	state_now=1000
+q1440.view.UnmapViewOfFile2.another_process.flags_4	OK	0	87	state_now=1000
+q1440.view.UnmapViewOfFile2.another_process.flags_8	OK	0	87	state_now=1000
+q1440.view.UnmapViewOfFile2.another_process.flags_10	OK	0	87	state_now=1000
+q1440.view.UnmapViewOfFile2.another_process.flags_100	OK	0	87	state_now=1000
+q1440.view.UnmapViewOfFile2.another_process.flags_80000000	OK	0	87	state_now=1000
+q1440.view.NtUnmapViewOfSectionEx.own.flags_0	OK	0x00000000	-	state_now=10000
+q1440.view.NtUnmapViewOfSectionEx.own.flags_1	OK	0x00000000	-	state_now=10000
+q1440.view.NtUnmapViewOfSectionEx.own.flags_2	OK	0xC0000018	-	state_now=1000
+q1440.view.NtUnmapViewOfSectionEx.own.flags_3	OK	0xC0000018	-	state_now=1000
+q1440.view.NtUnmapViewOfSectionEx.own.flags_4	OK	0xC00000F1	-	state_now=1000
+q1440.view.NtUnmapViewOfSectionEx.own.flags_8	OK	0xC00000F1	-	state_now=1000
+q1440.view.NtUnmapViewOfSectionEx.own.flags_10	OK	0xC00000F1	-	state_now=1000
+q1440.view.NtUnmapViewOfSectionEx.own.flags_100	OK	0xC00000F1	-	state_now=1000
+q1440.view.NtUnmapViewOfSectionEx.own.flags_80000000	OK	0xC00000F1	-	state_now=1000
+q1440.view.NtUnmapViewOfSectionEx.another_process.flags_0	OK	0x00000000	-	state_now=10000
+q1440.view.NtUnmapViewOfSectionEx.another_process.flags_1	OK	0x00000000	-	state_now=10000
+q1440.view.NtUnmapViewOfSectionEx.another_process.flags_2	OK	0xC0000018	-	state_now=1000
+q1440.view.NtUnmapViewOfSectionEx.another_process.flags_3	OK	0xC0000018	-	state_now=1000
+q1440.view.NtUnmapViewOfSectionEx.another_process.flags_4	OK	0xC00000F1	-	state_now=1000
+q1440.view.NtUnmapViewOfSectionEx.another_process.flags_8	OK	0xC00000F1	-	state_now=1000
+q1440.view.NtUnmapViewOfSectionEx.another_process.flags_10	OK	0xC00000F1	-	state_now=1000
+q1440.view.NtUnmapViewOfSectionEx.another_process.flags_100	OK	0xC00000F1	-	state_now=1000
+q1440.view.NtUnmapViewOfSectionEx.another_process.flags_80000000	OK	0xC00000F1	-	state_now=1000
+q1440.view.end	INFO	-	-	starts=1
+q1440.slash.NtCreateFile.file_with_backslash.OPEN.options_20	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.file_with_backslash.OPEN.options_21	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.file_with_backslash.OPEN.options_60	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.file_with_backslash.OPEN.options_61	OK	0xC000000D	-	information=99
+q1440.slash.NtCreateFile.file_with_backslash.OPEN.options_200060	OK	0xC0000103	-	information=99
+q1440.slash.CreateFileW.file_with_backslash.flags_0	OK	0	267	-
+q1440.slash.CreateFileW.file_with_backslash.flags_BACKUP_SEMANTICS	OK	0	267	-
+q1440.slash.NtCreateFile.file_with_backslash.CREATE.options_20	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.file_with_backslash.CREATE.options_60	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.file_with_backslash.OPEN_IF.options_20	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.file_with_backslash.OPEN_IF.options_60	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.file_with_backslash.OVERWRITE_IF.options_20	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.file_with_backslash.OVERWRITE_IF.options_60	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.directory_with_backslash.OPEN.options_20	OK	0x00000000	-	information=1
+q1440.slash.NtCreateFile.directory_with_backslash.OPEN.options_21	OK	0x00000000	-	information=1
+q1440.slash.NtCreateFile.directory_with_backslash.OPEN.options_60	OK	0xC00000BA	-	information=99
+q1440.slash.NtCreateFile.directory_with_backslash.OPEN.options_61	OK	0xC000000D	-	information=99
+q1440.slash.NtCreateFile.directory_with_backslash.OPEN.options_200060	OK	0xC00000BA	-	information=99
+q1440.slash.CreateFileW.directory_with_backslash.flags_0	OK	0	3	-
+q1440.slash.CreateFileW.directory_with_backslash.flags_BACKUP_SEMANTICS	OK	1	0	-
+q1440.slash.NtCreateFile.missing_with_backslash.OPEN.options_20	OK	0xC0000034	-	information=99
+q1440.slash.NtCreateFile.missing_with_backslash.OPEN.options_21	OK	0xC0000034	-	information=99
+q1440.slash.NtCreateFile.missing_with_backslash.OPEN.options_60	OK	0xC0000034	-	information=99
+q1440.slash.NtCreateFile.missing_with_backslash.OPEN.options_61	OK	0xC000000D	-	information=99
+q1440.slash.NtCreateFile.missing_with_backslash.OPEN.options_200060	OK	0xC0000034	-	information=99
+q1440.slash.CreateFileW.missing_with_backslash.flags_0	OK	0	2	-
+q1440.slash.CreateFileW.missing_with_backslash.flags_BACKUP_SEMANTICS	OK	0	2	-
+q1440.slash.NtCreateFile.missing_with_backslash.CREATE.options_20	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.missing_with_backslash.CREATE.options_60	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.missing_with_backslash.OPEN_IF.options_20	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.missing_with_backslash.OPEN_IF.options_60	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.missing_with_backslash.OVERWRITE_IF.options_20	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.missing_with_backslash.OVERWRITE_IF.options_60	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.missing_below_a_file_with_backslash.OPEN.options_20	OK	0xC000003A	-	information=99
+q1440.slash.NtCreateFile.missing_below_a_file_with_backslash.OPEN.options_21	OK	0xC000003A	-	information=99
+q1440.slash.NtCreateFile.missing_below_a_file_with_backslash.OPEN.options_60	OK	0xC000003A	-	information=99
+q1440.slash.NtCreateFile.missing_below_a_file_with_backslash.OPEN.options_61	OK	0xC000000D	-	information=99
+q1440.slash.NtCreateFile.missing_below_a_file_with_backslash.OPEN.options_200060	OK	0xC000003A	-	information=99
+q1440.slash.CreateFileW.missing_below_a_file_with_backslash.flags_0	OK	0	3	-
+q1440.slash.CreateFileW.missing_below_a_file_with_backslash.flags_BACKUP_SEMANTICS	OK	0	3	-
+q1440.slash.NtCreateFile.link_to_file_with_backslash.OPEN.options_20	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.link_to_file_with_backslash.OPEN.options_21	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.link_to_file_with_backslash.OPEN.options_60	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.link_to_file_with_backslash.OPEN.options_61	OK	0xC000000D	-	information=99
+q1440.slash.NtCreateFile.link_to_file_with_backslash.OPEN.options_200060	OK	0xC0000103	-	information=99
+q1440.slash.CreateFileW.link_to_file_with_backslash.flags_0	OK	0	267	-
+q1440.slash.CreateFileW.link_to_file_with_backslash.flags_BACKUP_SEMANTICS	OK	0	267	-
+q1440.slash.NtCreateFile.link_to_directory_with_backslash.OPEN.options_20	OK	0x00000000	-	information=1
+q1440.slash.NtCreateFile.link_to_directory_with_backslash.OPEN.options_21	OK	0x00000000	-	information=1
+q1440.slash.NtCreateFile.link_to_directory_with_backslash.OPEN.options_60	OK	0xC00000BA	-	information=99
+q1440.slash.NtCreateFile.link_to_directory_with_backslash.OPEN.options_61	OK	0xC000000D	-	information=99
+q1440.slash.NtCreateFile.link_to_directory_with_backslash.OPEN.options_200060	OK	0xC00000BA	-	information=99
+q1440.slash.CreateFileW.link_to_directory_with_backslash.flags_0	OK	0	3	-
+q1440.slash.CreateFileW.link_to_directory_with_backslash.flags_BACKUP_SEMANTICS	OK	1	0	-
+q1440.slash.NtCreateFile.dangling_file_link_with_backslash.OPEN.options_20	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.dangling_file_link_with_backslash.OPEN.options_21	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.dangling_file_link_with_backslash.OPEN.options_60	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.dangling_file_link_with_backslash.OPEN.options_61	OK	0xC000000D	-	information=99
+q1440.slash.NtCreateFile.dangling_file_link_with_backslash.OPEN.options_200060	OK	0xC0000103	-	information=99
+q1440.slash.CreateFileW.dangling_file_link_with_backslash.flags_0	OK	0	267	-
+q1440.slash.CreateFileW.dangling_file_link_with_backslash.flags_BACKUP_SEMANTICS	OK	0	267	-
+q1440.slash.NtCreateFile.dangling_file_link_with_backslash.CREATE.options_20	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.dangling_file_link_with_backslash.CREATE.options_60	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.dangling_file_link_with_backslash.OPEN_IF.options_20	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.dangling_file_link_with_backslash.OPEN_IF.options_60	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.dangling_file_link_with_backslash.OVERWRITE_IF.options_20	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.dangling_file_link_with_backslash.OVERWRITE_IF.options_60	OK	0xC0000103	-	information=99
+q1440.slash.NtCreateFile.dangling_directory_link_with_backslash.OPEN.options_20	OK	0xC0000034	-	information=99
+q1440.slash.NtCreateFile.dangling_directory_link_with_backslash.OPEN.options_21	OK	0xC0000034	-	information=99
+q1440.slash.NtCreateFile.dangling_directory_link_with_backslash.OPEN.options_60	OK	0xC00000BA	-	information=99
+q1440.slash.NtCreateFile.dangling_directory_link_with_backslash.OPEN.options_61	OK	0xC000000D	-	information=99
+q1440.slash.NtCreateFile.dangling_directory_link_with_backslash.OPEN.options_200060	OK	0xC00000BA	-	information=99
+q1440.slash.CreateFileW.dangling_directory_link_with_backslash.flags_0	OK	0	3	-
+q1440.slash.CreateFileW.dangling_directory_link_with_backslash.flags_BACKUP_SEMANTICS	OK	0	2	-
+q1440.slash.NtCreateFile.dangling_directory_link_with_backslash.CREATE.options_20	OK	0x00000000	-	information=2
+q1440.slash.NtCreateFile.dangling_directory_link_with_backslash.CREATE.options_60	OK	0xC00000BA	-	information=99
+q1440.slash.NtCreateFile.dangling_directory_link_with_backslash.OPEN_IF.options_20	OK	0x00000000	-	information=2
+q1440.slash.NtCreateFile.dangling_directory_link_with_backslash.OPEN_IF.options_60	OK	0xC00000BA	-	information=99
+q1440.slash.NtCreateFile.dangling_directory_link_with_backslash.OVERWRITE_IF.options_20	OK	0xC0000033	-	information=99
+q1440.slash.NtCreateFile.dangling_directory_link_with_backslash.OVERWRITE_IF.options_60	OK	0xC00000BA	-	information=99
+q1440.slash.end	INFO	-	-	starts=1
+q1440.links.junction_to.directory	OK	1	kept	(junction set) listing: error=0 names=3; attributes=410/0; attributes_of_a_file_below=20/0
+q1440.links.junction_to.GLOBALROOT_volume	OK	1	kept	(junction set) listing: error=0 names=3; attributes=410/0; attributes_of_a_file_below=20/0
+q1440.links.junction_to.Device_HarddiskVolume	OK	1	kept	(junction set) listing: error=0 names=3; attributes=410/0; attributes_of_a_file_below=20/0
+q1440.links.junction_to.GLOBAL??	OK	1	kept	(junction set) listing: error=0 names=3; attributes=410/0; attributes_of_a_file_below=20/0
+q1440.links.junction_to.UNC_localhost_share	OK	1	kept	(junction set) listing: error=4392 names=0; attributes=410/0; attributes_of_a_file_below=FFFFFFFF/4392
+q1440.links.junction_to.UNC_alone	OK	1	kept	(junction set) listing: error=4392 names=0; attributes=410/0; attributes_of_a_file_below=FFFFFFFF/4392
+q1440.links.junction_to.missing_directory	OK	1	kept	(junction set) listing: error=3 names=0; attributes=410/0; attributes_of_a_file_below=FFFFFFFF/3
+q1440.links.junction_to.no_prefix	OK	1	kept	(junction set) listing: error=123 names=0; attributes=410/0; attributes_of_a_file_below=FFFFFFFF/123
+q1440.links.junction_to.file	OK	1	kept	(junction set) listing: error=267 names=0; attributes=410/0; attributes_of_a_file_below=FFFFFFFF/3
+q1440.links.DeleteVolumeMountPointW.junction	OK	0	123	attributes_afterwards=410
+q1440.links.DeleteVolumeMountPointW.junction.with_backslash	OK	0	87	attributes_afterwards=410
+q1440.links.DeleteVolumeMountPointW.directory_link.with_backslash	OK	0	0	attributes_afterwards=410
+q1440.links.DeleteVolumeMountPointW.directory.with_backslash	OK	0	4390	attributes_afterwards=10
+q1440.links.DeleteVolumeMountPointW.missing.with_backslash	OK	0	2	attributes_afterwards=FFFFFFFF
+q1440.links.DeleteVolumeMountPointW.file.with_backslash	OK	0	267	attributes_afterwards=20
+q1440.links.FileModeInformation.NUL	OK	0x00000000	-	opened=1 mode=20
+q1440.links.FileModeInformation.volume_C	OK	0x00000000	-	opened=1 mode=20
+q1440.links.FileModeInformation.file	OK	0x00000000	-	opened=1 mode=20
+q1440.links.FileModeInformation.directory	OK	0x00000000	-	opened=1 mode=20
+q1440.links.end	INFO	-	-	starts=1
+q1440.timer.NtCancelTimer.auto.once.not_fired	OK	0x00000000	-	CurrentState=0 signalled_now=0 remaining=negative wait=102
+q1440.timer.NtCancelTimer.auto.once.fired	OK	0x00000000	-	CurrentState=1 signalled_now=1 remaining=negative wait=0
+q1440.timer.NtCancelTimer.auto.periodic.not_fired	OK	0x00000000	-	CurrentState=0 signalled_now=0 remaining=negative wait=102
+q1440.timer.NtCancelTimer.auto.periodic.fired	OK	0x00000000	-	CurrentState=1 signalled_now=1 remaining=negative wait=0
+q1440.timer.NtCancelTimer.manual.once.not_fired	OK	0x00000000	-	CurrentState=0 signalled_now=0 remaining=negative wait=102
+q1440.timer.NtCancelTimer.manual.once.fired	OK	0x00000000	-	CurrentState=1 signalled_now=1 remaining=negative wait=0
+q1440.timer.NtCancelTimer.manual.periodic.not_fired	OK	0x00000000	-	CurrentState=0 signalled_now=0 remaining=negative wait=102
+q1440.timer.NtCancelTimer.manual.periodic.fired	OK	0x00000000	-	CurrentState=1 signalled_now=1 remaining=negative wait=0
+q1440.timer.end	INFO	-	-	starts=1
+q1440.child.suspended_child.class_0	OK	16384	kept	(class before) boost_disabled=0; set=1 now=1 thread=1; set_class=1 now=40; the child sees class_and_boost=41
+q1440.child.suspended_child.class_40	OK	64	kept	(class before) boost_disabled=0; set=1 now=1 thread=1; set_class=1 now=40; the child sees class_and_boost=41
+q1440.child.suspended_child.class_4000	OK	16384	kept	(class before) boost_disabled=0; set=1 now=1 thread=1; set_class=1 now=40; the child sees class_and_boost=41
+q1440.child.suspended_child.class_80	OK	128	kept	(class before) boost_disabled=0; set=1 now=1 thread=1; set_class=1 now=40; the child sees class_and_boost=41
+q1440.child.suspended_child.class_100	OK	256	kept	(class before) boost_disabled=0; set=1 now=1 thread=1; set_class=1 now=40; the child sees class_and_boost=41
+q1440.child.end	INFO	-	-	starts=1
+q1440.stack.access_violation.plain.50_KB_left	OK	0	kept	(wait) handler_code=C0000005 thread=C0000005
+q1440.stack.access_violation.plain.40_KB_left	OK	0	kept	(wait) handler_code=C0000005 thread=C0000005
+q1440.stack.access_violation.plain.30_KB_left	OK	0	kept	(wait) handler_code=C0000005 thread=C0000005
+q1440.stack.access_violation.plain.24_KB_left	OK	0	kept	(wait) handler_code=C0000005 thread=C0000005
+q1440.stack.access_violation.plain.20_KB_left	OK	0	kept	(wait) handler_code=C0000005 thread=C0000005
+q1440.stack.access_violation.plain.16_KB_left	OK	0	kept	(wait) handler_code=C0000005 thread=C0000005
+q1440.stack.access_violation.plain.14_KB_left	OK	0	kept	(wait) handler_code=C0000005 thread=C0000005
+q1440.stack.access_violation.plain.12_KB_left	OK	0	kept	(wait) handler_code=C00000FD thread=C00000FD
+q1440.stack.access_violation.plain.10_KB_left	OK	0	kept	(wait) handler_code=C00000FD thread=C00000FD
+q1440.stack.access_violation.plain.8_KB_left	OK	0	kept	(wait) handler_code=C00000FD thread=C00000FD
+q1440.stack.access_violation.guarantee_32K.50_KB_left	OK	0	kept	(wait) handler_code=C0000005 thread=C0000005
+q1440.stack.access_violation.guarantee_32K.40_KB_left	OK	0	kept	(wait) handler_code=C00000FD thread=C00000FD
+q1440.stack.access_violation.guarantee_32K.30_KB_left	OK	0	kept	(wait) handler_code=C00000FD thread=C00000FD
+q1440.stack.access_violation.guarantee_32K.24_KB_left	OK	0	kept	(wait) handler_code=C00000FD thread=C00000FD
+q1440.stack.access_violation.guarantee_32K.20_KB_left	OK	0	kept	(wait) handler_code=C00000FD thread=C00000FD
+q1440.stack.access_violation.guarantee_32K.16_KB_left	OK	0	kept	(wait) handler_code=C00000FD thread=C00000FD
+q1440.stack.access_violation.guarantee_32K.14_KB_left	OK	0	kept	(wait) handler_code=C00000FD thread=C00000FD
+q1440.stack.access_violation.guarantee_32K.12_KB_left	OK	0	kept	(wait) handler_code=C00000FD thread=C00000FD
+q1440.stack.access_violation.guarantee_32K.10_KB_left	OK	0	kept	(wait) handler_code=C00000FD thread=C00000FD
+q1440.stack.access_violation.guarantee_32K.8_KB_left	OK	0	kept	(wait) handler_code=C00000FD thread=C00000FD
+q1440.stack.nested_kernel_callbacks.CreateWindowExW_in_WM_CREATE	OK	0	kept	(wait) depth=31 first_failure_at=31 error=0
+q1440.stack.longjmp_out_of_a_sent_message.SendMessageW	CRASH:C000041D	-	-	-
+q1440.stack.longjmp_out_of_a_sent_message.SendMessageTimeoutW	CRASH:C000041D	-	-	-
+q1440.stack.end	INFO	-	-	starts=24

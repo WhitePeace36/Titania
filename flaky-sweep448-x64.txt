@@ -1,0 +1,4 @@
+q1440.null.no_job_of_mine
+q1440.sums.assigned_after_its_work
+q1440.sums.over_PROCESS_TIME_limit
+q1440.sums.two_members_one_after_the_other

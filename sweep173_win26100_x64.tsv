@@ -1,0 +1,782 @@
+#oracle v2 suite=q1440ctl ptr=8 groups=7
+q1440.wrap.v5.parent_width.image.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.parent_width.image.1_buttons	OK	0	kept	wide layout 0-23 ends=23; never breaks down to 120 less; button 23x22
+q1440.wrap.v5.parent_width.image.2_buttons	OK	0	kept	wide layout 0-23 23-46 ends=46; may hang over by 0; at 1 button 1 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.parent_width.image.6_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 69-92 ends=138; may hang over by 0; at 1 button 5 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.parent_width.image.SETBUTTONSIZE_60x40.3_buttons	OK	0	kept	wide layout 0-60 60-120 120-180 ends=180; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 60x40
+q1440.wrap.v5.parent_width.image.SETBUTTONSIZE_60x40.1_buttons	OK	0	kept	wide layout 0-60 ends=60; never breaks down to 120 less; button 60x40
+q1440.wrap.v5.parent_width.image.SETBUTTONSIZE_60x40.2_buttons	OK	0	kept	wide layout 0-60 60-120 ends=120; may hang over by 0; at 1 button 1 starts the next row; whole again at 0 narrower widths; button 60x40
+q1440.wrap.v5.parent_width.image.SETBUTTONSIZE_60x40.6_buttons	OK	0	kept	wide layout 0-60 60-120 120-180 180-240 ends=360; may hang over by 0; at 1 button 5 starts the next row; whole again at 0 narrower widths; button 60x40
+q1440.wrap.v5.parent_width.image.SETBUTTONSIZE_100x40.3_buttons	OK	0	kept	wide layout 0-100 100-200 200-300 ends=300; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 100x40
+q1440.wrap.v5.parent_width.image.SETBITMAPSIZE_32x32.3_buttons	OK	0	kept	wide layout 0-39 39-78 78-117 ends=117; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 39x38
+q1440.wrap.v5.parent_width.text.3_buttons	OK	0	kept	wide layout 0-72 72-144 144-216 ends=216; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v5.parent_width.text.1_buttons	OK	0	kept	wide layout 0-72 ends=72; never breaks down to 120 less; button 72x38
+q1440.wrap.v5.parent_width.text.2_buttons	OK	0	kept	wide layout 0-72 72-144 ends=144; may hang over by 0; at 1 button 1 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v5.parent_width.text.6_buttons	OK	0	kept	wide layout 0-72 72-144 144-216 216-288 ends=432; may hang over by 0; at 1 button 5 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v5.parent_width.text.last_is_shorter.3_buttons	OK	0	kept	wide layout 0-72 72-144 144-216 ends=216; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v5.parent_width.text.no_image.3_buttons	OK	0	kept	wide layout 0-72 72-144 144-216 ends=216; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v5.parent_width.text.SETBITMAPSIZE_0x0.3_buttons	OK	0	kept	wide layout 0-72 72-144 144-216 ends=216; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x23
+q1440.wrap.v5.parent_width.text.SETBUTTONWIDTH_100.3_buttons	OK	0	kept	wide layout 0-100 100-200 200-300 ends=300; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 100x38
+q1440.wrap.v5.parent_width.text.SETBUTTONSIZE_100x42.3_buttons	OK	0	kept	wide layout 0-100 100-200 200-300 ends=300; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 100x42
+q1440.wrap.v5.parent_width.text.SETBUTTONSIZE_30x42.3_buttons	OK	0	kept	wide layout 0-30 30-60 60-90 ends=90; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 30x42
+q1440.wrap.v5.parent_width.list.3_buttons	OK	0	kept	wide layout 0-92 92-184 184-276 ends=276; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v5.parent_width.list.1_buttons	OK	0	kept	wide layout 0-92 ends=92; never breaks down to 120 less; button 92x22
+q1440.wrap.v5.parent_width.list.2_buttons	OK	0	kept	wide layout 0-92 92-184 ends=184; may hang over by 0; at 1 button 1 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v5.parent_width.list.6_buttons	OK	0	kept	wide layout 0-92 92-184 184-276 276-368 ends=552; may hang over by 0; at 1 button 5 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v5.parent_width.list.last_is_shorter.3_buttons	OK	0	kept	wide layout 0-92 92-184 184-276 ends=276; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v5.parent_width.list.no_image.3_buttons	OK	0	kept	wide layout 0-92 92-184 184-276 ends=276; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v5.parent_width.list.SETBUTTONSIZE_100x42.3_buttons	OK	0	kept	wide layout 0-100 100-200 200-300 ends=300; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 100x42
+q1440.wrap.v5.parent_width.list.MIXEDBUTTONS_no_SHOWTEXT.3_buttons	OK	0	kept	wide layout 0-24 24-48 48-72 ends=72; never breaks down to 120 less; button 92x22
+q1440.wrap.v5.parent_width.list.MIXEDBUTTONS_SHOWTEXT.3_buttons	OK	0	kept	wide layout 0-96 96-192 192-288 ends=288; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v5.parent_width.AUTOSIZE.image.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.parent_width.AUTOSIZE.text.3_buttons	OK	0	kept	wide layout 0-76 76-152 152-228 ends=228; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v5.parent_width.AUTOSIZE.list.3_buttons	OK	0	kept	wide layout 0-96 96-192 192-288 ends=288; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v5.parent_width.AUTOSIZE.list.1_buttons	OK	0	kept	wide layout 0-96 ends=96; never breaks down to 120 less; button 92x22
+q1440.wrap.v5.parent_width.AUTOSIZE.list.2_buttons	OK	0	kept	wide layout 0-96 96-192 ends=192; may hang over by 0; at 1 button 1 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v5.parent_width.AUTOSIZE.list.6_buttons	OK	0	kept	wide layout 0-96 96-192 192-288 288-384 ends=576; may hang over by 0; at 1 button 5 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v5.parent_width.AUTOSIZE.list.no_image.3_buttons	OK	0	kept	wide layout 0-76 76-152 152-228 ends=228; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v5.parent_width.AUTOSIZE.list.last_is_shorter.3_buttons	OK	0	kept	wide layout 0-96 96-192 192-236 ends=236; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v5.parent_width.separator_second.3_buttons	OK	0	kept	wide layout 0-23 23-31 31-54 ends=54; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.parent_width.separator_last.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-54 ends=54; may hang over by 8; at 9 button 1 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.parent_width.separator_last_30_wide.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-76 ends=76; may hang over by 30; at 31 button 1 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.parent_width.separator_before_the_last.3_buttons	OK	0	kept	wide layout 0-23 23-31 31-54 ends=54; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.parent_width.separator_second.text.3_buttons	OK	0	kept	wide layout 0-72 72-80 80-152 ends=152; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v5.parent_width.DROPDOWN.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.parent_width.DROPDOWN.DRAWDDARROWS.3_buttons	OK	0	kept	wide layout 0-38 38-76 76-114 ends=114; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.parent_width.DROPDOWN.DRAWDDARROWS.text.3_buttons	OK	0	kept	wide layout 0-87 87-174 174-261 ends=261; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v5.parent_width.WHOLEDROPDOWN.3_buttons	OK	0	kept	wide layout 0-32 32-64 64-96 ends=96; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.parent_width.WHOLEDROPDOWN.DRAWDDARROWS.3_buttons	OK	0	kept	wide layout 0-32 32-64 64-96 ends=96; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.parent_width.TBIF_SIZE_70.3_buttons	OK	0	kept	wide layout 0-70 70-140 140-210 ends=210; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.parent_width.TBIF_SIZE_70.text.3_buttons	OK	0	kept	wide layout 0-70 70-140 140-210 ends=210; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v5.parent_width.padding_0.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.parent_width.padding_20.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.parent_width.padding_20.text.3_buttons	OK	0	kept	wide layout 0-85 85-170 170-255 ends=255; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 85x38
+q1440.wrap.v5.parent_width.padding_40.list.3_buttons	OK	0	kept	wide layout 0-125 125-250 250-375 ends=375; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 125x22
+q1440.wrap.v5.parent_width.indent_10.3_buttons	OK	0	kept	wide layout 10-33 33-56 56-79 ends=79; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.parent_width.last_is_hidden.3_buttons	OK	0	kept	wide layout 0-23 23-46 0-0 ends=46; may hang over by 0; at 1 button 1 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.parent_width.CHECKGROUP.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.parent_width.TRANSPARENT_FLAT.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.own_width.image.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.own_width.image.SETBUTTONSIZE_60x40.3_buttons	OK	0	kept	wide layout 0-60 60-120 120-180 ends=180; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 60x40
+q1440.wrap.v5.own_width.image.SETBUTTONSIZE_100x40.3_buttons	OK	0	kept	wide layout 0-100 100-200 200-300 ends=300; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 100x40
+q1440.wrap.v5.own_width.image.SETBITMAPSIZE_32x32.3_buttons	OK	0	kept	wide layout 0-39 39-78 78-117 ends=117; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 39x38
+q1440.wrap.v5.own_width.text.3_buttons	OK	0	kept	wide layout 0-72 72-144 144-216 ends=216; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v5.own_width.text.last_is_shorter.3_buttons	OK	0	kept	wide layout 0-72 72-144 144-216 ends=216; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v5.own_width.text.no_image.3_buttons	OK	0	kept	wide layout 0-72 72-144 144-216 ends=216; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v5.own_width.text.SETBITMAPSIZE_0x0.3_buttons	OK	0	kept	wide layout 0-72 72-144 144-216 ends=216; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x23
+q1440.wrap.v5.own_width.text.SETBUTTONWIDTH_100.3_buttons	OK	0	kept	wide layout 0-100 100-200 200-300 ends=300; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 100x38
+q1440.wrap.v5.own_width.text.SETBUTTONSIZE_100x42.3_buttons	OK	0	kept	wide layout 0-100 100-200 200-300 ends=300; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 100x42
+q1440.wrap.v5.own_width.text.SETBUTTONSIZE_30x42.3_buttons	OK	0	kept	wide layout 0-30 30-60 60-90 ends=90; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 30x42
+q1440.wrap.v5.own_width.list.3_buttons	OK	0	kept	wide layout 0-92 92-184 184-276 ends=276; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v5.own_width.list.last_is_shorter.3_buttons	OK	0	kept	wide layout 0-92 92-184 184-276 ends=276; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v5.own_width.list.no_image.3_buttons	OK	0	kept	wide layout 0-92 92-184 184-276 ends=276; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v5.own_width.list.SETBUTTONSIZE_100x42.3_buttons	OK	0	kept	wide layout 0-100 100-200 200-300 ends=300; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 100x42
+q1440.wrap.v5.own_width.list.MIXEDBUTTONS_no_SHOWTEXT.3_buttons	OK	0	kept	wide layout 0-24 24-48 48-72 ends=72; never breaks down to 120 less; button 92x22
+q1440.wrap.v5.own_width.list.MIXEDBUTTONS_SHOWTEXT.3_buttons	OK	0	kept	wide layout 0-96 96-192 192-288 ends=288; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v5.own_width.AUTOSIZE.image.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.own_width.AUTOSIZE.text.3_buttons	OK	0	kept	wide layout 0-76 76-152 152-228 ends=228; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v5.own_width.AUTOSIZE.list.3_buttons	OK	0	kept	wide layout 0-96 96-192 192-288 ends=288; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v5.own_width.AUTOSIZE.list.no_image.3_buttons	OK	0	kept	wide layout 0-76 76-152 152-228 ends=228; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v5.own_width.AUTOSIZE.list.last_is_shorter.3_buttons	OK	0	kept	wide layout 0-96 96-192 192-236 ends=236; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v5.own_width.separator_second.3_buttons	OK	0	kept	wide layout 0-23 23-31 31-54 ends=54; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.own_width.separator_last.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-54 ends=54; may hang over by 8; at 9 button 1 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.own_width.separator_last_30_wide.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-76 ends=76; may hang over by 30; at 31 button 1 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.own_width.separator_before_the_last.3_buttons	OK	0	kept	wide layout 0-23 23-31 31-54 ends=54; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.own_width.separator_second.text.3_buttons	OK	0	kept	wide layout 0-72 72-80 80-152 ends=152; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v5.own_width.DROPDOWN.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.own_width.DROPDOWN.DRAWDDARROWS.3_buttons	OK	0	kept	wide layout 0-38 38-76 76-114 ends=114; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.own_width.DROPDOWN.DRAWDDARROWS.text.3_buttons	OK	0	kept	wide layout 0-87 87-174 174-261 ends=261; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v5.own_width.WHOLEDROPDOWN.3_buttons	OK	0	kept	wide layout 0-32 32-64 64-96 ends=96; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.own_width.WHOLEDROPDOWN.DRAWDDARROWS.3_buttons	OK	0	kept	wide layout 0-32 32-64 64-96 ends=96; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.own_width.TBIF_SIZE_70.3_buttons	OK	0	kept	wide layout 0-70 70-140 140-210 ends=210; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.own_width.TBIF_SIZE_70.text.3_buttons	OK	0	kept	wide layout 0-70 70-140 140-210 ends=210; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v5.own_width.padding_0.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.own_width.padding_20.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.own_width.padding_20.text.3_buttons	OK	0	kept	wide layout 0-85 85-170 170-255 ends=255; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 85x38
+q1440.wrap.v5.own_width.padding_40.list.3_buttons	OK	0	kept	wide layout 0-125 125-250 250-375 ends=375; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 125x22
+q1440.wrap.v5.own_width.indent_10.3_buttons	OK	0	kept	wide layout 10-33 33-56 56-79 ends=79; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.own_width.last_is_hidden.3_buttons	OK	0	kept	wide layout 0-23 23-46 0-0 ends=46; may hang over by 0; at 1 button 1 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.own_width.CHECKGROUP.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v5.own_width.TRANSPARENT_FLAT.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.end	INFO	-	-	starts=1
+q1440.wrap.v6.parent_width.image.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.parent_width.image.1_buttons	OK	0	kept	wide layout 0-23 ends=23; never breaks down to 120 less; button 23x22
+q1440.wrap.v6.parent_width.image.2_buttons	OK	0	kept	wide layout 0-23 23-46 ends=46; may hang over by 0; at 1 button 1 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.parent_width.image.6_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 69-92 ends=138; may hang over by 0; at 1 button 5 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.parent_width.image.SETBUTTONSIZE_60x40.3_buttons	OK	0	kept	wide layout 0-60 60-120 120-180 ends=180; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 60x40
+q1440.wrap.v6.parent_width.image.SETBUTTONSIZE_60x40.1_buttons	OK	0	kept	wide layout 0-60 ends=60; never breaks down to 120 less; button 60x40
+q1440.wrap.v6.parent_width.image.SETBUTTONSIZE_60x40.2_buttons	OK	0	kept	wide layout 0-60 60-120 ends=120; may hang over by 0; at 1 button 1 starts the next row; whole again at 0 narrower widths; button 60x40
+q1440.wrap.v6.parent_width.image.SETBUTTONSIZE_60x40.6_buttons	OK	0	kept	wide layout 0-60 60-120 120-180 180-240 ends=360; may hang over by 0; at 1 button 5 starts the next row; whole again at 0 narrower widths; button 60x40
+q1440.wrap.v6.parent_width.image.SETBUTTONSIZE_100x40.3_buttons	OK	0	kept	wide layout 0-100 100-200 200-300 ends=300; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 100x40
+q1440.wrap.v6.parent_width.image.SETBITMAPSIZE_32x32.3_buttons	OK	0	kept	wide layout 0-39 39-78 78-117 ends=117; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 39x38
+q1440.wrap.v6.parent_width.text.3_buttons	OK	0	kept	wide layout 0-72 72-144 144-216 ends=216; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v6.parent_width.text.1_buttons	OK	0	kept	wide layout 0-72 ends=72; never breaks down to 120 less; button 72x38
+q1440.wrap.v6.parent_width.text.2_buttons	OK	0	kept	wide layout 0-72 72-144 ends=144; may hang over by 0; at 1 button 1 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v6.parent_width.text.6_buttons	OK	0	kept	wide layout 0-72 72-144 144-216 216-288 ends=432; may hang over by 0; at 1 button 5 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v6.parent_width.text.last_is_shorter.3_buttons	OK	0	kept	wide layout 0-72 72-144 144-216 ends=216; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v6.parent_width.text.no_image.3_buttons	OK	0	kept	wide layout 0-72 72-144 144-216 ends=216; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v6.parent_width.text.SETBITMAPSIZE_0x0.3_buttons	OK	0	kept	wide layout 0-72 72-144 144-216 ends=216; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x23
+q1440.wrap.v6.parent_width.text.SETBUTTONWIDTH_100.3_buttons	OK	0	kept	wide layout 0-100 100-200 200-300 ends=300; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 100x38
+q1440.wrap.v6.parent_width.text.SETBUTTONSIZE_100x42.3_buttons	OK	0	kept	wide layout 0-100 100-200 200-300 ends=300; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 100x42
+q1440.wrap.v6.parent_width.text.SETBUTTONSIZE_30x42.3_buttons	OK	0	kept	wide layout 0-30 30-60 60-90 ends=90; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 30x42
+q1440.wrap.v6.parent_width.list.3_buttons	OK	0	kept	wide layout 0-92 92-184 184-276 ends=276; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v6.parent_width.list.1_buttons	OK	0	kept	wide layout 0-92 ends=92; never breaks down to 120 less; button 92x22
+q1440.wrap.v6.parent_width.list.2_buttons	OK	0	kept	wide layout 0-92 92-184 ends=184; may hang over by 0; at 1 button 1 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v6.parent_width.list.6_buttons	OK	0	kept	wide layout 0-92 92-184 184-276 276-368 ends=552; may hang over by 0; at 1 button 5 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v6.parent_width.list.last_is_shorter.3_buttons	OK	0	kept	wide layout 0-92 92-184 184-276 ends=276; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v6.parent_width.list.no_image.3_buttons	OK	0	kept	wide layout 0-92 92-184 184-276 ends=276; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v6.parent_width.list.SETBUTTONSIZE_100x42.3_buttons	OK	0	kept	wide layout 0-100 100-200 200-300 ends=300; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 100x42
+q1440.wrap.v6.parent_width.list.MIXEDBUTTONS_no_SHOWTEXT.3_buttons	OK	0	kept	wide layout 0-24 24-48 48-72 ends=72; never breaks down to 120 less; button 92x22
+q1440.wrap.v6.parent_width.list.MIXEDBUTTONS_SHOWTEXT.3_buttons	OK	0	kept	wide layout 0-96 96-192 192-288 ends=288; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v6.parent_width.AUTOSIZE.image.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.parent_width.AUTOSIZE.text.3_buttons	OK	0	kept	wide layout 0-76 76-152 152-228 ends=228; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v6.parent_width.AUTOSIZE.list.3_buttons	OK	0	kept	wide layout 0-96 96-192 192-288 ends=288; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v6.parent_width.AUTOSIZE.list.1_buttons	OK	0	kept	wide layout 0-96 ends=96; never breaks down to 120 less; button 92x22
+q1440.wrap.v6.parent_width.AUTOSIZE.list.2_buttons	OK	0	kept	wide layout 0-96 96-192 ends=192; may hang over by 0; at 1 button 1 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v6.parent_width.AUTOSIZE.list.6_buttons	OK	0	kept	wide layout 0-96 96-192 192-288 288-384 ends=576; may hang over by 0; at 1 button 5 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v6.parent_width.AUTOSIZE.list.no_image.3_buttons	OK	0	kept	wide layout 0-76 76-152 152-228 ends=228; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v6.parent_width.AUTOSIZE.list.last_is_shorter.3_buttons	OK	0	kept	wide layout 0-96 96-192 192-236 ends=236; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v6.parent_width.separator_second.3_buttons	OK	0	kept	wide layout 0-23 23-31 31-54 ends=54; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.parent_width.separator_last.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-54 ends=54; may hang over by 8; at 9 button 1 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.parent_width.separator_last_30_wide.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-76 ends=76; may hang over by 30; at 31 button 1 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.parent_width.separator_before_the_last.3_buttons	OK	0	kept	wide layout 0-23 23-31 31-54 ends=54; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.parent_width.separator_second.text.3_buttons	OK	0	kept	wide layout 0-72 72-80 80-152 ends=152; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v6.parent_width.DROPDOWN.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.parent_width.DROPDOWN.DRAWDDARROWS.3_buttons	OK	0	kept	wide layout 0-38 38-76 76-114 ends=114; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.parent_width.DROPDOWN.DRAWDDARROWS.text.3_buttons	OK	0	kept	wide layout 0-93 93-186 186-279 ends=279; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 78x46
+q1440.wrap.v6.parent_width.WHOLEDROPDOWN.3_buttons	OK	0	kept	wide layout 0-32 32-64 64-96 ends=96; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.parent_width.WHOLEDROPDOWN.DRAWDDARROWS.3_buttons	OK	0	kept	wide layout 0-32 32-64 64-96 ends=96; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.parent_width.TBIF_SIZE_70.3_buttons	OK	0	kept	wide layout 0-70 70-140 140-210 ends=210; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.parent_width.TBIF_SIZE_70.text.3_buttons	OK	0	kept	wide layout 0-70 70-140 140-210 ends=210; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v6.parent_width.padding_0.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.parent_width.padding_20.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.parent_width.padding_20.text.3_buttons	OK	0	kept	wide layout 0-85 85-170 170-255 ends=255; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 85x38
+q1440.wrap.v6.parent_width.padding_40.list.3_buttons	OK	0	kept	wide layout 0-125 125-250 250-375 ends=375; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 125x22
+q1440.wrap.v6.parent_width.indent_10.3_buttons	OK	0	kept	wide layout 10-33 33-56 56-79 ends=79; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.parent_width.last_is_hidden.3_buttons	OK	0	kept	wide layout 0-23 23-46 0-0 ends=46; may hang over by 0; at 1 button 1 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.parent_width.CHECKGROUP.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.parent_width.TRANSPARENT_FLAT.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.own_width.image.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.own_width.image.SETBUTTONSIZE_60x40.3_buttons	OK	0	kept	wide layout 0-60 60-120 120-180 ends=180; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 60x40
+q1440.wrap.v6.own_width.image.SETBUTTONSIZE_100x40.3_buttons	OK	0	kept	wide layout 0-100 100-200 200-300 ends=300; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 100x40
+q1440.wrap.v6.own_width.image.SETBITMAPSIZE_32x32.3_buttons	OK	0	kept	wide layout 0-39 39-78 78-117 ends=117; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 39x38
+q1440.wrap.v6.own_width.text.3_buttons	OK	0	kept	wide layout 0-72 72-144 144-216 ends=216; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v6.own_width.text.last_is_shorter.3_buttons	OK	0	kept	wide layout 0-72 72-144 144-216 ends=216; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v6.own_width.text.no_image.3_buttons	OK	0	kept	wide layout 0-72 72-144 144-216 ends=216; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v6.own_width.text.SETBITMAPSIZE_0x0.3_buttons	OK	0	kept	wide layout 0-72 72-144 144-216 ends=216; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x23
+q1440.wrap.v6.own_width.text.SETBUTTONWIDTH_100.3_buttons	OK	0	kept	wide layout 0-100 100-200 200-300 ends=300; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 100x38
+q1440.wrap.v6.own_width.text.SETBUTTONSIZE_100x42.3_buttons	OK	0	kept	wide layout 0-100 100-200 200-300 ends=300; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 100x42
+q1440.wrap.v6.own_width.text.SETBUTTONSIZE_30x42.3_buttons	OK	0	kept	wide layout 0-30 30-60 60-90 ends=90; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 30x42
+q1440.wrap.v6.own_width.list.3_buttons	OK	0	kept	wide layout 0-92 92-184 184-276 ends=276; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v6.own_width.list.last_is_shorter.3_buttons	OK	0	kept	wide layout 0-92 92-184 184-276 ends=276; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v6.own_width.list.no_image.3_buttons	OK	0	kept	wide layout 0-92 92-184 184-276 ends=276; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v6.own_width.list.SETBUTTONSIZE_100x42.3_buttons	OK	0	kept	wide layout 0-100 100-200 200-300 ends=300; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 100x42
+q1440.wrap.v6.own_width.list.MIXEDBUTTONS_no_SHOWTEXT.3_buttons	OK	0	kept	wide layout 0-24 24-48 48-72 ends=72; never breaks down to 120 less; button 92x22
+q1440.wrap.v6.own_width.list.MIXEDBUTTONS_SHOWTEXT.3_buttons	OK	0	kept	wide layout 0-96 96-192 192-288 ends=288; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v6.own_width.AUTOSIZE.image.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.own_width.AUTOSIZE.text.3_buttons	OK	0	kept	wide layout 0-76 76-152 152-228 ends=228; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v6.own_width.AUTOSIZE.list.3_buttons	OK	0	kept	wide layout 0-96 96-192 192-288 ends=288; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v6.own_width.AUTOSIZE.list.no_image.3_buttons	OK	0	kept	wide layout 0-76 76-152 152-228 ends=228; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v6.own_width.AUTOSIZE.list.last_is_shorter.3_buttons	OK	0	kept	wide layout 0-96 96-192 192-236 ends=236; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 92x22
+q1440.wrap.v6.own_width.separator_second.3_buttons	OK	0	kept	wide layout 0-23 23-31 31-54 ends=54; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.own_width.separator_last.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-54 ends=54; may hang over by 8; at 9 button 1 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.own_width.separator_last_30_wide.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-76 ends=76; may hang over by 30; at 31 button 1 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.own_width.separator_before_the_last.3_buttons	OK	0	kept	wide layout 0-23 23-31 31-54 ends=54; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.own_width.separator_second.text.3_buttons	OK	0	kept	wide layout 0-72 72-80 80-152 ends=152; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v6.own_width.DROPDOWN.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.own_width.DROPDOWN.DRAWDDARROWS.3_buttons	OK	0	kept	wide layout 0-38 38-76 76-114 ends=114; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.own_width.DROPDOWN.DRAWDDARROWS.text.3_buttons	OK	0	kept	wide layout 0-93 93-186 186-279 ends=279; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 78x46
+q1440.wrap.v6.own_width.WHOLEDROPDOWN.3_buttons	OK	0	kept	wide layout 0-32 32-64 64-96 ends=96; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.own_width.WHOLEDROPDOWN.DRAWDDARROWS.3_buttons	OK	0	kept	wide layout 0-32 32-64 64-96 ends=96; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.own_width.TBIF_SIZE_70.3_buttons	OK	0	kept	wide layout 0-70 70-140 140-210 ends=210; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.own_width.TBIF_SIZE_70.text.3_buttons	OK	0	kept	wide layout 0-70 70-140 140-210 ends=210; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 72x38
+q1440.wrap.v6.own_width.padding_0.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.own_width.padding_20.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.own_width.padding_20.text.3_buttons	OK	0	kept	wide layout 0-85 85-170 170-255 ends=255; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 85x38
+q1440.wrap.v6.own_width.padding_40.list.3_buttons	OK	0	kept	wide layout 0-125 125-250 250-375 ends=375; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 125x22
+q1440.wrap.v6.own_width.indent_10.3_buttons	OK	0	kept	wide layout 10-33 33-56 56-79 ends=79; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.own_width.last_is_hidden.3_buttons	OK	0	kept	wide layout 0-23 23-46 0-0 ends=46; may hang over by 0; at 1 button 1 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.own_width.CHECKGROUP.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.v6.own_width.TRANSPARENT_FLAT.3_buttons	OK	0	kept	wide layout 0-23 23-46 46-69 ends=69; may hang over by 0; at 1 button 2 starts the next row; whole again at 0 narrower widths; button 23x22
+q1440.wrap.end	INFO	-	-	starts=1
+q1440.list.v5.LVM_DELETEITEM_1.nothing_in_LVN_DELETEITEM	OK	1	kept	count=3 1 3 4; notifications (index:lParam) 1:2
+q1440.list.v5.LVM_DELETEITEM_1.inserts_at_0_in_LVN_DELETEITEM	OK	1	kept	count=4 92 2 3 4; notifications (index:lParam) 1:2
+q1440.list.v5.LVM_DELETEITEM_1.inserts_at_the_end_in_LVN_DELETEITEM	OK	1	kept	count=4 1 3 4 92; notifications (index:lParam) 1:2
+q1440.list.v5.LVM_DELETEITEM_1.deletes_item_0_in_LVN_DELETEITEM	OK	1	kept	count=2 2 4; notifications (index:lParam) 1:2 0:1
+q1440.list.v5.LVM_DELETEALLITEMS.nothing_in_LVN_DELETEITEM	OK	1	kept	count=0; notifications (index:lParam) ALL 3:4 2:3 1:2 0:1
+q1440.list.v5.LVM_DELETEALLITEMS.nothing_in_LVN_DELETEITEM_and_LVN_DELETEALLITEMS_returns_TRUE	OK	1	kept	count=0; notifications (index:lParam) ALL
+q1440.list.v5.LVM_DELETEALLITEMS.nothing_in_LVN_DELETEALLITEMS	OK	1	kept	count=0; notifications (index:lParam) ALL 3:4 2:3 1:2 0:1
+q1440.list.v5.LVM_DELETEALLITEMS.nothing_in_LVN_DELETEALLITEMS_and_LVN_DELETEALLITEMS_returns_TRUE	OK	1	kept	count=0; notifications (index:lParam) ALL
+q1440.list.v5.LVM_DELETEALLITEMS.inserts_at_0_in_LVN_DELETEITEM	OK	1	kept	count=0; notifications (index:lParam) ALL 3:4 2:2 1:92 0:90
+q1440.list.v5.LVM_DELETEALLITEMS.inserts_at_0_in_LVN_DELETEITEM_and_LVN_DELETEALLITEMS_returns_TRUE	OK	1	kept	count=0; notifications (index:lParam) ALL
+q1440.list.v5.LVM_DELETEALLITEMS.inserts_at_0_in_LVN_DELETEALLITEMS	OK	1	kept	count=0; notifications (index:lParam) ALL 4:4 3:3 2:2 1:1 0:92
+q1440.list.v5.LVM_DELETEALLITEMS.inserts_at_0_in_LVN_DELETEALLITEMS_and_LVN_DELETEALLITEMS_returns_TRUE	OK	1	kept	count=0; notifications (index:lParam) ALL
+q1440.list.v5.LVM_DELETEALLITEMS.inserts_at_the_end_in_LVN_DELETEITEM	OK	1	kept	count=0; notifications (index:lParam) ALL 3:4 2:3 1:2 0:1
+q1440.list.v5.LVM_DELETEALLITEMS.inserts_at_the_end_in_LVN_DELETEITEM_and_LVN_DELETEALLITEMS_returns_TRUE	OK	1	kept	count=0; notifications (index:lParam) ALL
+q1440.list.v5.LVM_DELETEALLITEMS.inserts_at_the_end_in_LVN_DELETEALLITEMS	OK	1	kept	count=0; notifications (index:lParam) ALL 4:92 3:4 2:3 1:2 0:1
+q1440.list.v5.LVM_DELETEALLITEMS.inserts_at_the_end_in_LVN_DELETEALLITEMS_and_LVN_DELETEALLITEMS_returns_TRUE	OK	1	kept	count=0; notifications (index:lParam) ALL
+q1440.list.v5.LVM_DELETEALLITEMS.deletes_item_0_in_LVN_DELETEITEM	CRASH:C0000374	-	-	-
+q1440.list.v5.LVM_DELETEALLITEMS.deletes_item_0_in_LVN_DELETEALLITEMS	OK	1	kept	count=0; notifications (index:lParam) ALL 0:1 2:4 1:3 0:2
+q1440.list.v5.DestroyWindow.nothing_in_LVN_DELETEITEM	OK	1	kept	-; notifications (index:lParam) ALL 3:4 2:3 1:2 0:1
+q1440.list.v5.DestroyWindow.nothing_in_LVN_DELETEALLITEMS	OK	1	kept	-; notifications (index:lParam) ALL 3:4 2:3 1:2 0:1
+q1440.list.v5.DestroyWindow.inserts_at_0_in_LVN_DELETEITEM	OK	1	kept	-; notifications (index:lParam) ALL 3:4 2:2 1:92 0:90
+q1440.list.v5.DestroyWindow.inserts_at_0_in_LVN_DELETEALLITEMS	OK	1	kept	-; notifications (index:lParam) ALL 4:4 3:3 2:2 1:1 0:92
+q1440.list.v5.DestroyWindow.inserts_at_the_end_in_LVN_DELETEITEM	OK	1	kept	-; notifications (index:lParam) ALL 3:4 2:3 1:2 0:1
+q1440.list.v5.DestroyWindow.inserts_at_the_end_in_LVN_DELETEALLITEMS	OK	1	kept	-; notifications (index:lParam) ALL 4:92 3:4 2:3 1:2 0:1
+q1440.list.v5.DestroyWindow.deletes_item_0_in_LVN_DELETEITEM	CRASH:C0000374	-	-	-
+q1440.list.v5.DestroyWindow.deletes_item_0_in_LVN_DELETEALLITEMS	OK	1	kept	-; notifications (index:lParam) ALL 0:1 2:4 1:3 0:2
+q1440.list.v5.LVM_SETCOLUMNWIDTH_AUTOSIZE.callback_text.LVN_GETDISPINFO_answers	OK	1	kept	width 60 -> 119, header 60 -> 119, asked=yes
+q1440.list.v5.LVM_SETCOLUMNWIDTH_AUTOSIZE.callback_text.LVN_GETDISPINFO_raises	EXC:E0000001	-	-	width 60 -> 60, header 60 -> 60, asked=yes
+q1440.list.v5.LVM_SETCOLUMNWIDTH_AUTOSIZE_USEHEADER.callback_text.LVN_GETDISPINFO_answers	OK	1	kept	width 60 -> 119, header 60 -> 119, asked=yes
+q1440.list.v5.LVM_SETCOLUMNWIDTH_AUTOSIZE_USEHEADER.callback_text.LVN_GETDISPINFO_raises	EXC:E0000001	-	-	width 60 -> 60, header 60 -> 60, asked=yes
+q1440.list.v5.LVM_SETCOLUMNWIDTH_AUTOSIZE.OWNERDATA.LVN_GETDISPINFO_answers	OK	1	kept	width 60 -> 117, header 60 -> 117, asked=yes
+q1440.list.v5.LVM_SETCOLUMNWIDTH_AUTOSIZE.OWNERDATA.LVN_GETDISPINFO_raises	EXC:E0000001	-	-	width 60 -> 60, header 60 -> 60, asked=yes
+q1440.list.v5.LVM_SETCOLUMNWIDTH_AUTOSIZE_USEHEADER.OWNERDATA.LVN_GETDISPINFO_answers	OK	1	kept	width 60 -> 117, header 60 -> 117, asked=yes
+q1440.list.v5.LVM_SETCOLUMNWIDTH_AUTOSIZE_USEHEADER.OWNERDATA.LVN_GETDISPINFO_raises	EXC:E0000001	-	-	width 60 -> 60, header 60 -> 60, asked=yes
+q1440.list.v5.LVM_GETNEXTITEM_SELECTED.callback_mask.the_handler_deletes_the_item_when_asked_about_the_item_before	OK	-1	kept	count=5 1 2 3 4 5; the handler ran=0
+q1440.list.v5.LVM_GETNEXTITEM_SELECTED.callback_mask.the_handler_deletes_all_when_asked_about_the_item_before	OK	-1	kept	count=5 1 2 3 4 5; the handler ran=0
+q1440.list.v5.LVM_GETNEXTITEM_SELECTED.callback_mask.the_handler_inserts_at_0_when_asked_about_the_item_before	OK	-1	kept	count=5 1 2 3 4 5; the handler ran=0
+q1440.list.v5.LVM_GETNEXTITEM_SELECTED.callback_mask.the_handler_destroys_the_window_when_asked_about_the_item_before	OK	-1	kept	count=5 1 2 3 4 5; the handler ran=0
+q1440.list.v5.LVM_GETNEXTITEM_SELECTED.callback_mask.the_handler_deletes_the_item_when_asked_about_the_match	OK	-1	kept	count=5 1 2 3 4 5; the handler ran=0
+q1440.list.v5.LVM_GETNEXTITEM_SELECTED.callback_mask.the_handler_deletes_all_when_asked_about_the_match	OK	-1	kept	count=5 1 2 3 4 5; the handler ran=0
+q1440.list.v5.LVM_GETNEXTITEM_SELECTED.callback_mask.the_handler_inserts_at_0_when_asked_about_the_match	OK	-1	kept	count=5 1 2 3 4 5; the handler ran=0
+q1440.list.v5.LVM_GETNEXTITEM_SELECTED.callback_mask.the_handler_destroys_the_window_when_asked_about_the_match	OK	-1	kept	count=5 1 2 3 4 5; the handler ran=0
+q1440.list.v5.LVM_GETNEXTITEM_SELECTED.OWNERDATA.the_handler_deletes_all_when_asked_about_the_item_before	OK	-1	kept	count=5; the handler ran=0
+q1440.list.v5.LVM_GETNEXTITEM_SELECTED.OWNERDATA.the_handler_sets_the_count_to_1_when_asked_about_the_item_before	OK	-1	kept	count=5; the handler ran=0
+q1440.list.v5.LVM_GETNEXTITEM_SELECTED.OWNERDATA.the_handler_destroys_the_window_when_asked_about_the_item_before	OK	-1	kept	count=5; the handler ran=0
+q1440.list.v5.LVM_GETNEXTITEM_SELECTED.OWNERDATA.the_handler_deletes_all_when_asked_about_the_match	OK	-1	kept	count=5; the handler ran=0
+q1440.list.v5.LVM_GETNEXTITEM_SELECTED.OWNERDATA.the_handler_sets_the_count_to_1_when_asked_about_the_match	OK	-1	kept	count=5; the handler ran=0
+q1440.list.v5.LVM_GETNEXTITEM_SELECTED.OWNERDATA.the_handler_destroys_the_window_when_asked_about_the_match	OK	-1	kept	count=5; the handler ran=0
+q1440.list.v5.wParam_high_bits.LVM_GETITEMSTATE.plain	OK	2	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_GETITEMSTATE.bit_32	OK	2	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_GETITEMSTATE.high_half_ffffffff	OK	2	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_GETITEMSTATE.bit_63	OK	2	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETITEMSTATE.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=0 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETITEMSTATE.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=0 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETITEMSTATE.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=0 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETITEMSTATE.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=0 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_GETITEMRECT.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,35
+q1440.list.v5.wParam_high_bits.LVM_GETITEMRECT.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,35
+q1440.list.v5.wParam_high_bits.LVM_GETITEMRECT.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,35
+q1440.list.v5.wParam_high_bits.LVM_GETITEMRECT.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,35
+q1440.list.v5.wParam_high_bits.LVM_GETITEMPOSITION.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=2,35
+q1440.list.v5.wParam_high_bits.LVM_GETITEMPOSITION.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=2,35
+q1440.list.v5.wParam_high_bits.LVM_GETITEMPOSITION.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=2,35
+q1440.list.v5.wParam_high_bits.LVM_GETITEMPOSITION.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=2,35
+q1440.list.v5.wParam_high_bits.LVM_GETITEMTEXTW.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 text=right out=0,0
+q1440.list.v5.wParam_high_bits.LVM_GETITEMTEXTW.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 text=right out=0,0
+q1440.list.v5.wParam_high_bits.LVM_GETITEMTEXTW.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 text=right out=0,0
+q1440.list.v5.wParam_high_bits.LVM_GETITEMTEXTW.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 text=right out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETITEMTEXTW.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETITEMTEXTW.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETITEMTEXTW.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETITEMTEXTW.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_DELETEITEM.plain	OK	1	kept	count=2 1 3; widths 60 61 62 -1; item 1 selected=0 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_DELETEITEM.bit_32	OK	1	kept	count=2 1 3; widths 60 61 62 -1; item 1 selected=0 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_DELETEITEM.high_half_ffffffff	OK	1	kept	count=2 1 3; widths 60 61 62 -1; item 1 selected=0 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_DELETEITEM.bit_63	OK	1	kept	count=2 1 3; widths 60 61 62 -1; item 1 selected=0 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_ENSUREVISIBLE.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_ENSUREVISIBLE.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_ENSUREVISIBLE.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_ENSUREVISIBLE.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_GETCOLUMNW.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=61,0
+q1440.list.v5.wParam_high_bits.LVM_GETCOLUMNW.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=61,0
+q1440.list.v5.wParam_high_bits.LVM_GETCOLUMNW.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=61,0
+q1440.list.v5.wParam_high_bits.LVM_GETCOLUMNW.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=61,0
+q1440.list.v5.wParam_high_bits.LVM_SETCOLUMNW.plain	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETCOLUMNW.bit_32	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETCOLUMNW.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETCOLUMNW.bit_63	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_DELETECOLUMN.plain	OK	1	kept	count=3 1 2 3; widths 60 62 -1 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_DELETECOLUMN.bit_32	OK	1	kept	count=3 1 2 3; widths 60 62 -1 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_DELETECOLUMN.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 62 -1 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_DELETECOLUMN.bit_63	OK	1	kept	count=3 1 2 3; widths 60 62 -1 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_INSERTCOLUMNW.plain	OK	1	kept	count=3 1 2 3; widths 60 111 61 62; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_INSERTCOLUMNW.bit_32	OK	1	kept	count=3 1 2 3; widths 60 111 61 62; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_INSERTCOLUMNW.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 111 61 62; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_INSERTCOLUMNW.bit_63	OK	1	kept	count=3 1 2 3; widths 60 111 61 62; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_GETCOLUMNWIDTH.plain	OK	61	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_GETCOLUMNWIDTH.bit_32	OK	61	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_GETCOLUMNWIDTH.high_half_ffffffff	OK	61	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_GETCOLUMNWIDTH.bit_63	OK	61	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETCOLUMNWIDTH.plain	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETCOLUMNWIDTH.bit_32	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETCOLUMNWIDTH.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETCOLUMNWIDTH.bit_63	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_GETNEXTITEM.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_GETNEXTITEM.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_GETNEXTITEM.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_GETNEXTITEM.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_FINDITEMW.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_FINDITEMW.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_FINDITEMW.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_FINDITEMW.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_UPDATE.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_UPDATE.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_UPDATE.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_UPDATE.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_REDRAWITEMS.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_REDRAWITEMS.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_REDRAWITEMS.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_REDRAWITEMS.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETITEMCOUNT.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETITEMCOUNT.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETITEMCOUNT.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_SETITEMCOUNT.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_GETSUBITEMRECT.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=60,35
+q1440.list.v5.wParam_high_bits.LVM_GETSUBITEMRECT.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=60,35
+q1440.list.v5.wParam_high_bits.LVM_GETSUBITEMRECT.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=60,35
+q1440.list.v5.wParam_high_bits.LVM_GETSUBITEMRECT.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=60,35
+q1440.list.v5.wParam_high_bits.LVM_ISITEMVISIBLE.plain	OK	0	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_ISITEMVISIBLE.bit_32	OK	0	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_ISITEMVISIBLE.high_half_ffffffff	OK	0	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_ISITEMVISIBLE.bit_63	OK	0	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_MAPINDEXTOID.plain	OK	0	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_MAPINDEXTOID.bit_32	OK	0	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_MAPINDEXTOID.high_half_ffffffff	OK	0	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.LVM_MAPINDEXTOID.bit_63	OK	0	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.HDM_GETITEMW.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=61,0
+q1440.list.v5.wParam_high_bits.HDM_GETITEMW.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=61,0
+q1440.list.v5.wParam_high_bits.HDM_GETITEMW.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=61,0
+q1440.list.v5.wParam_high_bits.HDM_GETITEMW.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=61,0
+q1440.list.v5.wParam_high_bits.HDM_SETITEMW.plain	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.HDM_SETITEMW.bit_32	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.HDM_SETITEMW.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.HDM_SETITEMW.bit_63	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.HDM_DELETEITEM.plain	OK	1	kept	count=3 1 2 3; widths 60 62 -1 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.HDM_DELETEITEM.bit_32	OK	1	kept	count=3 1 2 3; widths 60 62 -1 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.HDM_DELETEITEM.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 62 -1 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.HDM_DELETEITEM.bit_63	OK	1	kept	count=3 1 2 3; widths 60 62 -1 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.HDM_GETITEMRECT.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=60,0
+q1440.list.v5.wParam_high_bits.HDM_GETITEMRECT.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=60,0
+q1440.list.v5.wParam_high_bits.HDM_GETITEMRECT.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=60,0
+q1440.list.v5.wParam_high_bits.HDM_GETITEMRECT.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=60,0
+q1440.list.v5.wParam_high_bits.HDM_INSERTITEMW.plain	OK	1	kept	count=3 1 2 3; widths 60 111 61 62; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.HDM_INSERTITEMW.bit_32	OK	1	kept	count=3 1 2 3; widths 60 111 61 62; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.HDM_INSERTITEMW.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 111 61 62; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.HDM_INSERTITEMW.bit_63	OK	1	kept	count=3 1 2 3; widths 60 111 61 62; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.HDM_ORDERTOINDEX.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.HDM_ORDERTOINDEX.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.HDM_ORDERTOINDEX.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v5.wParam_high_bits.HDM_ORDERTOINDEX.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.end	INFO	-	-	starts=3
+q1440.list.v6.LVM_DELETEITEM_1.nothing_in_LVN_DELETEITEM	OK	1	kept	count=3 1 3 4; notifications (index:lParam) 1:2
+q1440.list.v6.LVM_DELETEITEM_1.inserts_at_0_in_LVN_DELETEITEM	OK	1	kept	count=4 92 2 3 4; notifications (index:lParam) 1:2
+q1440.list.v6.LVM_DELETEITEM_1.inserts_at_the_end_in_LVN_DELETEITEM	OK	1	kept	count=4 1 3 4 92; notifications (index:lParam) 1:2
+q1440.list.v6.LVM_DELETEITEM_1.deletes_item_0_in_LVN_DELETEITEM	OK	1	kept	count=2 2 4; notifications (index:lParam) 1:2 0:1
+q1440.list.v6.LVM_DELETEALLITEMS.nothing_in_LVN_DELETEITEM	OK	1	kept	count=0; notifications (index:lParam) ALL 3:4 2:3 1:2 0:1
+q1440.list.v6.LVM_DELETEALLITEMS.nothing_in_LVN_DELETEITEM_and_LVN_DELETEALLITEMS_returns_TRUE	OK	1	kept	count=0; notifications (index:lParam) ALL
+q1440.list.v6.LVM_DELETEALLITEMS.nothing_in_LVN_DELETEALLITEMS	OK	1	kept	count=0; notifications (index:lParam) ALL 3:4 2:3 1:2 0:1
+q1440.list.v6.LVM_DELETEALLITEMS.nothing_in_LVN_DELETEALLITEMS_and_LVN_DELETEALLITEMS_returns_TRUE	OK	1	kept	count=0; notifications (index:lParam) ALL
+q1440.list.v6.LVM_DELETEALLITEMS.inserts_at_0_in_LVN_DELETEITEM	OK	1	kept	count=0; notifications (index:lParam) ALL 3:4 2:2 1:92 0:90
+q1440.list.v6.LVM_DELETEALLITEMS.inserts_at_0_in_LVN_DELETEITEM_and_LVN_DELETEALLITEMS_returns_TRUE	OK	1	kept	count=0; notifications (index:lParam) ALL
+q1440.list.v6.LVM_DELETEALLITEMS.inserts_at_0_in_LVN_DELETEALLITEMS	OK	1	kept	count=0; notifications (index:lParam) ALL 4:4 3:3 2:2 1:1 0:92
+q1440.list.v6.LVM_DELETEALLITEMS.inserts_at_0_in_LVN_DELETEALLITEMS_and_LVN_DELETEALLITEMS_returns_TRUE	OK	1	kept	count=0; notifications (index:lParam) ALL
+q1440.list.v6.LVM_DELETEALLITEMS.inserts_at_the_end_in_LVN_DELETEITEM	OK	1	kept	count=0; notifications (index:lParam) ALL 3:4 2:3 1:2 0:1
+q1440.list.v6.LVM_DELETEALLITEMS.inserts_at_the_end_in_LVN_DELETEITEM_and_LVN_DELETEALLITEMS_returns_TRUE	OK	1	kept	count=0; notifications (index:lParam) ALL
+q1440.list.v6.LVM_DELETEALLITEMS.inserts_at_the_end_in_LVN_DELETEALLITEMS	OK	1	kept	count=0; notifications (index:lParam) ALL 4:92 3:4 2:3 1:2 0:1
+q1440.list.v6.LVM_DELETEALLITEMS.inserts_at_the_end_in_LVN_DELETEALLITEMS_and_LVN_DELETEALLITEMS_returns_TRUE	OK	1	kept	count=0; notifications (index:lParam) ALL
+q1440.list.v6.LVM_DELETEALLITEMS.deletes_item_0_in_LVN_DELETEITEM	CRASH:C0000374	-	-	-
+q1440.list.v6.LVM_DELETEALLITEMS.deletes_item_0_in_LVN_DELETEALLITEMS	OK	1	kept	count=0; notifications (index:lParam) ALL 0:1 2:4 1:3 0:2
+q1440.list.v6.DestroyWindow.nothing_in_LVN_DELETEITEM	OK	1	kept	-; notifications (index:lParam) ALL 3:4 2:3 1:2 0:1
+q1440.list.v6.DestroyWindow.nothing_in_LVN_DELETEALLITEMS	OK	1	kept	-; notifications (index:lParam) ALL 3:4 2:3 1:2 0:1
+q1440.list.v6.DestroyWindow.inserts_at_0_in_LVN_DELETEITEM	OK	1	kept	-; notifications (index:lParam) ALL 3:4 2:2 1:92 0:90
+q1440.list.v6.DestroyWindow.inserts_at_0_in_LVN_DELETEALLITEMS	OK	1	kept	-; notifications (index:lParam) ALL 4:4 3:3 2:2 1:1 0:92
+q1440.list.v6.DestroyWindow.inserts_at_the_end_in_LVN_DELETEITEM	OK	1	kept	-; notifications (index:lParam) ALL 3:4 2:3 1:2 0:1
+q1440.list.v6.DestroyWindow.inserts_at_the_end_in_LVN_DELETEALLITEMS	OK	1	kept	-; notifications (index:lParam) ALL 4:92 3:4 2:3 1:2 0:1
+q1440.list.v6.DestroyWindow.deletes_item_0_in_LVN_DELETEITEM	CRASH:C0000374	-	-	-
+q1440.list.v6.DestroyWindow.deletes_item_0_in_LVN_DELETEALLITEMS	OK	1	kept	-; notifications (index:lParam) ALL 0:1 2:4 1:3 0:2
+q1440.list.v6.LVM_SETCOLUMNWIDTH_AUTOSIZE.callback_text.LVN_GETDISPINFO_answers	OK	1	kept	width 60 -> 119, header 60 -> 119, asked=yes
+q1440.list.v6.LVM_SETCOLUMNWIDTH_AUTOSIZE.callback_text.LVN_GETDISPINFO_raises	EXC:E0000001	-	-	width 60 -> 60, header 60 -> 60, asked=yes
+q1440.list.v6.LVM_SETCOLUMNWIDTH_AUTOSIZE_USEHEADER.callback_text.LVN_GETDISPINFO_answers	OK	1	kept	width 60 -> 119, header 60 -> 119, asked=yes
+q1440.list.v6.LVM_SETCOLUMNWIDTH_AUTOSIZE_USEHEADER.callback_text.LVN_GETDISPINFO_raises	EXC:E0000001	-	-	width 60 -> 60, header 60 -> 60, asked=yes
+q1440.list.v6.LVM_SETCOLUMNWIDTH_AUTOSIZE.OWNERDATA.LVN_GETDISPINFO_answers	OK	1	kept	width 60 -> 119, header 60 -> 119, asked=yes
+q1440.list.v6.LVM_SETCOLUMNWIDTH_AUTOSIZE.OWNERDATA.LVN_GETDISPINFO_raises	EXC:E0000001	-	-	width 60 -> 60, header 60 -> 60, asked=yes
+q1440.list.v6.LVM_SETCOLUMNWIDTH_AUTOSIZE_USEHEADER.OWNERDATA.LVN_GETDISPINFO_answers	OK	1	kept	width 60 -> 119, header 60 -> 119, asked=yes
+q1440.list.v6.LVM_SETCOLUMNWIDTH_AUTOSIZE_USEHEADER.OWNERDATA.LVN_GETDISPINFO_raises	EXC:E0000001	-	-	width 60 -> 60, header 60 -> 60, asked=yes
+q1440.list.v6.LVM_GETNEXTITEM_SELECTED.callback_mask.the_handler_deletes_the_item_when_asked_about_the_item_before	OK	-1	kept	count=5 1 2 3 4 5; the handler ran=0
+q1440.list.v6.LVM_GETNEXTITEM_SELECTED.callback_mask.the_handler_deletes_all_when_asked_about_the_item_before	OK	-1	kept	count=5 1 2 3 4 5; the handler ran=0
+q1440.list.v6.LVM_GETNEXTITEM_SELECTED.callback_mask.the_handler_inserts_at_0_when_asked_about_the_item_before	OK	-1	kept	count=5 1 2 3 4 5; the handler ran=0
+q1440.list.v6.LVM_GETNEXTITEM_SELECTED.callback_mask.the_handler_destroys_the_window_when_asked_about_the_item_before	OK	-1	kept	count=5 1 2 3 4 5; the handler ran=0
+q1440.list.v6.LVM_GETNEXTITEM_SELECTED.callback_mask.the_handler_deletes_the_item_when_asked_about_the_match	OK	-1	kept	count=5 1 2 3 4 5; the handler ran=0
+q1440.list.v6.LVM_GETNEXTITEM_SELECTED.callback_mask.the_handler_deletes_all_when_asked_about_the_match	OK	-1	kept	count=5 1 2 3 4 5; the handler ran=0
+q1440.list.v6.LVM_GETNEXTITEM_SELECTED.callback_mask.the_handler_inserts_at_0_when_asked_about_the_match	OK	-1	kept	count=5 1 2 3 4 5; the handler ran=0
+q1440.list.v6.LVM_GETNEXTITEM_SELECTED.callback_mask.the_handler_destroys_the_window_when_asked_about_the_match	OK	-1	kept	count=5 1 2 3 4 5; the handler ran=0
+q1440.list.v6.LVM_GETNEXTITEM_SELECTED.OWNERDATA.the_handler_deletes_all_when_asked_about_the_item_before	OK	-1	kept	count=5; the handler ran=0
+q1440.list.v6.LVM_GETNEXTITEM_SELECTED.OWNERDATA.the_handler_sets_the_count_to_1_when_asked_about_the_item_before	OK	-1	kept	count=5; the handler ran=0
+q1440.list.v6.LVM_GETNEXTITEM_SELECTED.OWNERDATA.the_handler_destroys_the_window_when_asked_about_the_item_before	OK	-1	kept	count=5; the handler ran=0
+q1440.list.v6.LVM_GETNEXTITEM_SELECTED.OWNERDATA.the_handler_deletes_all_when_asked_about_the_match	OK	-1	kept	count=5; the handler ran=0
+q1440.list.v6.LVM_GETNEXTITEM_SELECTED.OWNERDATA.the_handler_sets_the_count_to_1_when_asked_about_the_match	OK	-1	kept	count=5; the handler ran=0
+q1440.list.v6.LVM_GETNEXTITEM_SELECTED.OWNERDATA.the_handler_destroys_the_window_when_asked_about_the_match	OK	-1	kept	count=5; the handler ran=0
+q1440.list.v6.wParam_high_bits.LVM_GETITEMSTATE.plain	OK	2	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_GETITEMSTATE.bit_32	OK	2	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_GETITEMSTATE.high_half_ffffffff	OK	2	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_GETITEMSTATE.bit_63	OK	2	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETITEMSTATE.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=0 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETITEMSTATE.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=0 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETITEMSTATE.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=0 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETITEMSTATE.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=0 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_GETITEMRECT.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,43
+q1440.list.v6.wParam_high_bits.LVM_GETITEMRECT.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,43
+q1440.list.v6.wParam_high_bits.LVM_GETITEMRECT.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,43
+q1440.list.v6.wParam_high_bits.LVM_GETITEMRECT.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,43
+q1440.list.v6.wParam_high_bits.LVM_GETITEMPOSITION.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=4,43
+q1440.list.v6.wParam_high_bits.LVM_GETITEMPOSITION.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=4,43
+q1440.list.v6.wParam_high_bits.LVM_GETITEMPOSITION.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=4,43
+q1440.list.v6.wParam_high_bits.LVM_GETITEMPOSITION.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=4,43
+q1440.list.v6.wParam_high_bits.LVM_GETITEMTEXTW.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 text=right out=0,0
+q1440.list.v6.wParam_high_bits.LVM_GETITEMTEXTW.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 text=right out=0,0
+q1440.list.v6.wParam_high_bits.LVM_GETITEMTEXTW.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 text=right out=0,0
+q1440.list.v6.wParam_high_bits.LVM_GETITEMTEXTW.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 text=right out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETITEMTEXTW.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETITEMTEXTW.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETITEMTEXTW.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETITEMTEXTW.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_DELETEITEM.plain	OK	1	kept	count=2 1 3; widths 60 61 62 -1; item 1 selected=0 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_DELETEITEM.bit_32	OK	1	kept	count=2 1 3; widths 60 61 62 -1; item 1 selected=0 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_DELETEITEM.high_half_ffffffff	OK	1	kept	count=2 1 3; widths 60 61 62 -1; item 1 selected=0 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_DELETEITEM.bit_63	OK	1	kept	count=2 1 3; widths 60 61 62 -1; item 1 selected=0 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_ENSUREVISIBLE.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_ENSUREVISIBLE.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_ENSUREVISIBLE.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_ENSUREVISIBLE.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_GETCOLUMNW.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=61,0
+q1440.list.v6.wParam_high_bits.LVM_GETCOLUMNW.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=61,0
+q1440.list.v6.wParam_high_bits.LVM_GETCOLUMNW.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=61,0
+q1440.list.v6.wParam_high_bits.LVM_GETCOLUMNW.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=61,0
+q1440.list.v6.wParam_high_bits.LVM_SETCOLUMNW.plain	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETCOLUMNW.bit_32	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETCOLUMNW.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETCOLUMNW.bit_63	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_DELETECOLUMN.plain	OK	1	kept	count=3 1 2 3; widths 60 62 -1 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_DELETECOLUMN.bit_32	OK	1	kept	count=3 1 2 3; widths 60 62 -1 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_DELETECOLUMN.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 62 -1 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_DELETECOLUMN.bit_63	OK	1	kept	count=3 1 2 3; widths 60 62 -1 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_INSERTCOLUMNW.plain	OK	1	kept	count=3 1 2 3; widths 60 111 61 62; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_INSERTCOLUMNW.bit_32	OK	1	kept	count=3 1 2 3; widths 60 111 61 62; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_INSERTCOLUMNW.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 111 61 62; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_INSERTCOLUMNW.bit_63	OK	1	kept	count=3 1 2 3; widths 60 111 61 62; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_GETCOLUMNWIDTH.plain	OK	61	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_GETCOLUMNWIDTH.bit_32	OK	61	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_GETCOLUMNWIDTH.high_half_ffffffff	OK	61	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_GETCOLUMNWIDTH.bit_63	OK	61	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETCOLUMNWIDTH.plain	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETCOLUMNWIDTH.bit_32	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETCOLUMNWIDTH.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETCOLUMNWIDTH.bit_63	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_GETNEXTITEM.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_GETNEXTITEM.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_GETNEXTITEM.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_GETNEXTITEM.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_FINDITEMW.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_FINDITEMW.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_FINDITEMW.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_FINDITEMW.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_UPDATE.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_UPDATE.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_UPDATE.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_UPDATE.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_REDRAWITEMS.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_REDRAWITEMS.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_REDRAWITEMS.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_REDRAWITEMS.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETITEMCOUNT.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETITEMCOUNT.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETITEMCOUNT.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_SETITEMCOUNT.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_GETSUBITEMRECT.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=60,43
+q1440.list.v6.wParam_high_bits.LVM_GETSUBITEMRECT.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=60,43
+q1440.list.v6.wParam_high_bits.LVM_GETSUBITEMRECT.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=60,43
+q1440.list.v6.wParam_high_bits.LVM_GETSUBITEMRECT.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=60,43
+q1440.list.v6.wParam_high_bits.LVM_ISITEMVISIBLE.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_ISITEMVISIBLE.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_ISITEMVISIBLE.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_ISITEMVISIBLE.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_MAPINDEXTOID.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_MAPINDEXTOID.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_MAPINDEXTOID.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.LVM_MAPINDEXTOID.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.HDM_GETITEMW.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=61,0
+q1440.list.v6.wParam_high_bits.HDM_GETITEMW.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=61,0
+q1440.list.v6.wParam_high_bits.HDM_GETITEMW.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=61,0
+q1440.list.v6.wParam_high_bits.HDM_GETITEMW.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=61,0
+q1440.list.v6.wParam_high_bits.HDM_SETITEMW.plain	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.HDM_SETITEMW.bit_32	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.HDM_SETITEMW.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.HDM_SETITEMW.bit_63	OK	1	kept	count=3 1 2 3; widths 60 111 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.HDM_DELETEITEM.plain	OK	1	kept	count=3 1 2 3; widths 60 62 -1 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.HDM_DELETEITEM.bit_32	OK	1	kept	count=3 1 2 3; widths 60 62 -1 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.HDM_DELETEITEM.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 62 -1 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.HDM_DELETEITEM.bit_63	OK	1	kept	count=3 1 2 3; widths 60 62 -1 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.HDM_GETITEMRECT.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=60,0
+q1440.list.v6.wParam_high_bits.HDM_GETITEMRECT.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=60,0
+q1440.list.v6.wParam_high_bits.HDM_GETITEMRECT.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=60,0
+q1440.list.v6.wParam_high_bits.HDM_GETITEMRECT.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=60,0
+q1440.list.v6.wParam_high_bits.HDM_INSERTITEMW.plain	OK	1	kept	count=3 1 2 3; widths 60 111 61 62; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.HDM_INSERTITEMW.bit_32	OK	1	kept	count=3 1 2 3; widths 60 111 61 62; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.HDM_INSERTITEMW.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 111 61 62; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.HDM_INSERTITEMW.bit_63	OK	1	kept	count=3 1 2 3; widths 60 111 61 62; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.HDM_ORDERTOINDEX.plain	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.HDM_ORDERTOINDEX.bit_32	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.HDM_ORDERTOINDEX.high_half_ffffffff	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.v6.wParam_high_bits.HDM_ORDERTOINDEX.bit_63	OK	1	kept	count=3 1 2 3; widths 60 61 62 -1; item 1 selected=2 out=0,0
+q1440.list.end	INFO	-	-	starts=3
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_true	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 1 times, for the text 2 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_0	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_2	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 1 times, for the text 2 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_4_exact	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 1 times, for the text 2 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_100	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 1 times, for the text 2 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_4000	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 1 times, for the text 2 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_10000000	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 1 times, for the text 2 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_7fffffff	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 1 times, for the text 2 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_ffffffff	OK	-1	kept	written=0 bytes: -; the window was asked for the length 1 times, for the text 0 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_fffffffe	OK	-1	kept	written=0 bytes: -; the window was asked for the length 1 times, for the text 0 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_true.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_0.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_2.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_4_exact.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_100.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_true.writes_30_characters	OK	9	kept	written=9 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_0.writes_30_characters	OK	8	kept	written=8 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_2.writes_30_characters	OK	8	kept	written=8 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_4_exact.writes_30_characters	OK	9	kept	written=9 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_a_unicode_window.length_says_100.writes_30_characters	OK	30	kept	written=31 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_true	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_0	OK	4	kept	written=8 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_2	OK	4	kept	written=8 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_4_exact	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_100	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_4000	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_10000000	OK	-1	kept	written=0 bytes: -; the window was asked for the length 1 times, for the text 0 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_7fffffff	OK	-1	kept	written=0 bytes: -; the window was asked for the length 1 times, for the text 0 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_ffffffff	OK	-1	kept	written=0 bytes: -; the window was asked for the length 1 times, for the text 0 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_fffffffe	OK	-1	kept	written=0 bytes: -; the window was asked for the length 1 times, for the text 0 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_true.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_0.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_2.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_4_exact.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_100.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_true.writes_30_characters	OK	5	kept	written=10 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_0.writes_30_characters	OK	4	kept	written=8 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_2.writes_30_characters	OK	4	kept	written=8 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_4_exact.writes_30_characters	OK	5	kept	written=10 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_an_ansi_window.length_says_100.writes_30_characters	OK	30	kept	written=62 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_true	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_0	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_2	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_4_exact	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_100	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_4000	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_10000000	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_7fffffff	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_ffffffff	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_fffffffe	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_true.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_0.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_2.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_4_exact.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_100.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_true.writes_30_characters	OK	30	kept	written=62 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_0.writes_30_characters	OK	30	kept	written=62 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_2.writes_30_characters	OK	30	kept	written=62 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_4_exact.writes_30_characters	OK	30	kept	written=62 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageW_to_a_unicode_window.length_says_100.writes_30_characters	OK	30	kept	written=62 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_true	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_0	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_2	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_4_exact	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_100	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_4000	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_10000000	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_7fffffff	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_ffffffff	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_fffffffe	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_true.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_0.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_2.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_4_exact.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_100.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_true.writes_30_characters	OK	30	kept	written=31 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_0.writes_30_characters	OK	30	kept	written=31 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_2.writes_30_characters	OK	30	kept	written=31 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_4_exact.writes_30_characters	OK	30	kept	written=31 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 0 times, for the text 1 times
+q1440.text.LB_GETTEXT.SendMessageA_to_an_ansi_window.length_says_100.writes_30_characters	OK	30	kept	written=31 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_true	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_0	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_2	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_4_exact	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_100	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_4000	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_10000000	OK	-1	kept	written=0 bytes: -; the window was asked for the length 1 times, for the text 0 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_7fffffff	OK	-1	kept	written=0 bytes: -; the window was asked for the length 1 times, for the text 0 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_ffffffff	OK	-1	kept	written=0 bytes: -; the window was asked for the length 1 times, for the text 0 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_fffffffe	OK	-1	kept	written=0 bytes: -; the window was asked for the length 1 times, for the text 0 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_true.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_0.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_2.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_4_exact.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_100.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_true.writes_30_characters	OK	9	kept	written=9 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_0.writes_30_characters	OK	8	kept	written=8 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_2.writes_30_characters	OK	8	kept	written=8 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_4_exact.writes_30_characters	OK	9	kept	written=9 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.length_says_100.writes_30_characters	OK	30	kept	written=31 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_true	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_0	OK	4	kept	written=8 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_2	OK	4	kept	written=8 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_4_exact	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_100	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_4000	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_10000000	OK	-1	kept	written=0 bytes: -; the window was asked for the length 1 times, for the text 0 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_7fffffff	OK	-1	kept	written=0 bytes: -; the window was asked for the length 1 times, for the text 0 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_ffffffff	OK	-1	kept	written=0 bytes: -; the window was asked for the length 1 times, for the text 0 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_fffffffe	OK	-1	kept	written=0 bytes: -; the window was asked for the length 1 times, for the text 0 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_true.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_0.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_2.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_4_exact.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_100.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_true.writes_30_characters	OK	9	kept	written=18 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_0.writes_30_characters	OK	4	kept	written=8 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_2.writes_30_characters	OK	4	kept	written=8 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_4_exact.writes_30_characters	OK	5	kept	written=10 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_100.writes_30_characters	OK	30	kept	written=62 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 1 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_true	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_0	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_2	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_4_exact	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_100	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_4000	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_10000000	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_7fffffff	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_ffffffff	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_fffffffe	OK	4	kept	written=10 bytes: 61 00 62 00 63 00 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_true.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_0.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_2.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_4_exact.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_100.writes_3_characters	OK	3	kept	written=8 bytes: 7a 00 7a 00 7a 00 00 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_true.writes_30_characters	OK	30	kept	written=62 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_0.writes_30_characters	OK	30	kept	written=62 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_2.writes_30_characters	OK	30	kept	written=62 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_4_exact.writes_30_characters	OK	30	kept	written=62 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.length_says_100.writes_30_characters	OK	30	kept	written=62 bytes: 7a 00 7a 00 7a 00 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_true	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_0	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_2	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_4_exact	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_100	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_4000	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_10000000	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_7fffffff	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_ffffffff	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_fffffffe	OK	4	kept	written=5 bytes: 61 62 63 64 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_true.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_0.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_2.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_4_exact.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_100.writes_3_characters	OK	3	kept	written=4 bytes: 7a 7a 7a 00; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_true.writes_30_characters	OK	30	kept	written=31 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_0.writes_30_characters	OK	30	kept	written=31 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_2.writes_30_characters	OK	30	kept	written=31 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_4_exact.writes_30_characters	OK	30	kept	written=31 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 0 times, for the text 1 times
+q1440.text.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.length_says_100.writes_30_characters	OK	30	kept	written=31 bytes: 7a 7a 7a 7a 7a 7a 7a 7a; the window was asked for the length 0 times, for the text 1 times
+q1440.text.end	INFO	-	-	starts=1
+q1440.tool.v5.the_tooltip_window_does_nothing_during.TB_SETCMDID	OK	1	kept	count=3 (id:state) 55:4 11:4 12:4; messages to the tooltip window (WM_USER+) 35 33 32
+q1440.tool.v5.the_tooltip_window_deletes_button_0_during.TB_SETCMDID	OK	1	kept	count=2 (id:state) 11:4 12:4; messages to the tooltip window (WM_USER+) 35 33 33 32
+q1440.tool.v5.the_tooltip_window_deletes_all_during.TB_SETCMDID	OK	1	kept	count=0 (id:state); messages to the tooltip window (WM_USER+) 35 33 33 33 33 32
+q1440.tool.v5.the_tooltip_window_inserts_at_0_during.TB_SETCMDID	OK	1	kept	count=4 (id:state) 99:4 55:4 11:4 12:4; messages to the tooltip window (WM_USER+) 35 32 33 32
+q1440.tool.v5.the_tooltip_window_destroys_the_toolbar_during.TB_SETCMDID	OK	1	kept	no window; messages to the tooltip window (WM_USER+) 35
+q1440.tool.v5.the_tooltip_window_does_nothing_during.TB_ADDBUTTONSW	OK	1	kept	count=5 (id:state) 10:4 11:4 12:4 20:4 21:4; messages to the tooltip window (WM_USER+) 32 32
+q1440.tool.v5.the_tooltip_window_deletes_button_0_during.TB_ADDBUTTONSW	OK	1	kept	count=4 (id:state) 11:4 12:4 0:0 20:4; messages to the tooltip window (WM_USER+) 32 33 32
+q1440.tool.v5.the_tooltip_window_deletes_all_during.TB_ADDBUTTONSW	OK	1	kept	count=0 (id:state); messages to the tooltip window (WM_USER+) 32 33 33 33 33 33 32
+q1440.tool.v5.the_tooltip_window_inserts_at_0_during.TB_ADDBUTTONSW	OK	1	kept	count=6 (id:state) 99:4 10:4 11:4 20:4 0:0 21:4; messages to the tooltip window (WM_USER+) 32 32 32
+q1440.tool.v5.the_tooltip_window_destroys_the_toolbar_during.TB_ADDBUTTONSW	OK	1	kept	no window; messages to the tooltip window (WM_USER+) 32
+q1440.tool.v5.the_tooltip_window_does_nothing_during.TB_INSERTBUTTONW	OK	1	kept	count=4 (id:state) 10:4 20:4 11:4 12:4; messages to the tooltip window (WM_USER+) 32
+q1440.tool.v5.the_tooltip_window_deletes_button_0_during.TB_INSERTBUTTONW	OK	1	kept	count=3 (id:state) 20:4 11:4 12:4; messages to the tooltip window (WM_USER+) 32 33
+q1440.tool.v5.the_tooltip_window_deletes_all_during.TB_INSERTBUTTONW	OK	1	kept	count=0 (id:state); messages to the tooltip window (WM_USER+) 32 33 33 33 33
+q1440.tool.v5.the_tooltip_window_inserts_at_0_during.TB_INSERTBUTTONW	OK	1	kept	count=5 (id:state) 99:4 10:4 20:4 11:4 12:4; messages to the tooltip window (WM_USER+) 32 32
+q1440.tool.v5.the_tooltip_window_destroys_the_toolbar_during.TB_INSERTBUTTONW	OK	1	kept	no window; messages to the tooltip window (WM_USER+) 32
+q1440.tool.v5.the_tooltip_window_does_nothing_during.TB_DELETEBUTTON	OK	1	kept	count=2 (id:state) 10:4 12:4; messages to the tooltip window (WM_USER+) 33
+q1440.tool.v5.the_tooltip_window_deletes_button_0_during.TB_DELETEBUTTON	OK	1	kept	count=1 (id:state) 11:4; messages to the tooltip window (WM_USER+) 33 33
+q1440.tool.v5.the_tooltip_window_deletes_all_during.TB_DELETEBUTTON	OK	1	kept	count=0 (id:state); messages to the tooltip window (WM_USER+) 33 33 33 33
+q1440.tool.v5.the_tooltip_window_deletes_all_during.TB_DELETEBUTTON	CRASH:C0000374	-	-	-
+q1440.tool.v5.the_tooltip_window_inserts_at_0_during.TB_DELETEBUTTON	OK	1	kept	count=3 (id:state) 99:4 11:4 12:4; messages to the tooltip window (WM_USER+) 33 32
+q1440.tool.v5.the_tooltip_window_destroys_the_toolbar_during.TB_DELETEBUTTON	OK	1	kept	no window; messages to the tooltip window (WM_USER+) 33
+q1440.tool.v5.the_tooltip_window_does_nothing_during.TB_SETBUTTONINFOW_command	OK	1	kept	count=3 (id:state) 10:4 55:4 12:4; messages to the tooltip window (WM_USER+) 35 33 32
+q1440.tool.v5.the_tooltip_window_deletes_button_0_during.TB_SETBUTTONINFOW_command	OK	1	kept	count=2 (id:state) 55:4 12:4; messages to the tooltip window (WM_USER+) 35 33 33 32
+q1440.tool.v5.the_tooltip_window_deletes_all_during.TB_SETBUTTONINFOW_command	OK	1	kept	count=0 (id:state); messages to the tooltip window (WM_USER+) 35 33 33 33 33 32
+q1440.tool.v5.the_tooltip_window_inserts_at_0_during.TB_SETBUTTONINFOW_command	OK	1	kept	count=4 (id:state) 99:4 10:4 55:4 12:4; messages to the tooltip window (WM_USER+) 35 32 33 32
+q1440.tool.v5.the_tooltip_window_destroys_the_toolbar_during.TB_SETBUTTONINFOW_command	OK	1	kept	no window; messages to the tooltip window (WM_USER+) 35
+q1440.tool.v5.the_tooltip_window_does_nothing_during.TB_HIDEBUTTON	OK	1	kept	count=3 (id:state) 10:4 11:c 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v5.the_tooltip_window_deletes_button_0_during.TB_HIDEBUTTON	OK	1	kept	count=3 (id:state) 10:4 11:c 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v5.the_tooltip_window_deletes_all_during.TB_HIDEBUTTON	OK	1	kept	count=3 (id:state) 10:4 11:c 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v5.the_tooltip_window_inserts_at_0_during.TB_HIDEBUTTON	OK	1	kept	count=3 (id:state) 10:4 11:c 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v5.the_tooltip_window_destroys_the_toolbar_during.TB_HIDEBUTTON	OK	1	kept	count=3 (id:state) 10:4 11:c 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v5.the_tooltip_window_does_nothing_during.TB_AUTOSIZE	OK	0	kept	count=3 (id:state) 10:4 11:4 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v5.the_tooltip_window_deletes_button_0_during.TB_AUTOSIZE	OK	0	kept	count=3 (id:state) 10:4 11:4 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v5.the_tooltip_window_deletes_all_during.TB_AUTOSIZE	OK	0	kept	count=3 (id:state) 10:4 11:4 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v5.the_tooltip_window_inserts_at_0_during.TB_AUTOSIZE	OK	0	kept	count=3 (id:state) 10:4 11:4 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v5.the_tooltip_window_destroys_the_toolbar_during.TB_AUTOSIZE	OK	0	kept	count=3 (id:state) 10:4 11:4 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v5.button_1_is_pressed_then.nothing	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=4 (id:state) 10:4 11:6 12:4 13:4 hot=1 capture=1; released: count=4 (id:state) 10:4 11:4 12:4 13:4; click:11
+q1440.tool.v5.button_1_is_pressed_then.TB_INSERTBUTTON_0	OK	10	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=5 (id:state) 99:4 10:4 11:6 12:4 13:4 hot=2 capture=1; released: count=5 (id:state) 99:4 10:4 11:6 12:4 13:4; click:10
+q1440.tool.v5.button_1_is_pressed_then.TB_INSERTBUTTON_1	OK	99	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=5 (id:state) 10:4 99:4 11:6 12:4 13:4 hot=2 capture=1; released: count=5 (id:state) 10:4 99:4 11:6 12:4 13:4; click:99
+q1440.tool.v5.button_1_is_pressed_then.TB_INSERTBUTTON_2	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=5 (id:state) 10:4 11:6 99:4 12:4 13:4 hot=1 capture=1; released: count=5 (id:state) 10:4 11:4 99:4 12:4 13:4; click:11
+q1440.tool.v5.button_1_is_pressed_then.TB_DELETEBUTTON_0	OK	12	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=3 (id:state) 11:6 12:4 13:4 hot=0 capture=1; released: count=3 (id:state) 11:6 12:4 13:4; click:12
+q1440.tool.v5.button_1_is_pressed_then.TB_DELETEBUTTON_1	OK	0	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=3 (id:state) 10:4 12:4 13:4 hot=-1 capture=0; released: count=3 (id:state) 10:4 12:4 13:4; click:12
+q1440.tool.v5.button_1_is_pressed_then.TB_DELETEBUTTON_2	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=3 (id:state) 10:4 11:6 13:4 hot=1 capture=1; released: count=3 (id:state) 10:4 11:4 13:4; click:11
+q1440.tool.v5.button_1_is_pressed_then.TB_ADDBUTTONS	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=5 (id:state) 10:4 11:6 12:4 13:4 99:4 hot=1 capture=1; released: count=5 (id:state) 10:4 11:4 12:4 13:4 99:4; click:11
+q1440.tool.v5.button_1_is_pressed_then.TB_MOVEBUTTON_1_0	OK	0	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=4 (id:state) 11:6 10:4 12:4 13:4 hot=1 capture=1; released: count=4 (id:state) 11:6 10:4 12:4 13:4;
+q1440.tool.v5.button_1_is_pressed_then.TB_MOVEBUTTON_0_2	OK	0	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=4 (id:state) 11:6 12:4 10:4 13:4 hot=1 capture=1; released: count=4 (id:state) 11:6 12:4 10:4 13:4;
+q1440.tool.v5.button_1_is_pressed_then.TB_SETCMDID_1_55	OK	55	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=4 (id:state) 10:4 55:6 12:4 13:4 hot=1 capture=1; released: count=4 (id:state) 10:4 55:4 12:4 13:4; click:55
+q1440.tool.v5.button_1_is_pressed_then.TB_HIDEBUTTON_0	OK	0	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=4 (id:state) 10:c 11:6 12:4 13:4 hot=1 capture=1; released: count=4 (id:state) 10:c 11:6 12:4 13:4;
+q1440.tool.end	INFO	-	-	starts=2
+q1440.tool.v6.the_tooltip_window_does_nothing_during.TB_SETCMDID	OK	1	kept	count=3 (id:state) 55:4 11:4 12:4; messages to the tooltip window (WM_USER+) 35 33 32
+q1440.tool.v6.the_tooltip_window_deletes_button_0_during.TB_SETCMDID	OK	1	kept	count=2 (id:state) 11:4 12:4; messages to the tooltip window (WM_USER+) 35 33 33 32
+q1440.tool.v6.the_tooltip_window_deletes_all_during.TB_SETCMDID	OK	1	kept	count=0 (id:state); messages to the tooltip window (WM_USER+) 35 33 33 33 33 32
+q1440.tool.v6.the_tooltip_window_inserts_at_0_during.TB_SETCMDID	OK	1	kept	count=4 (id:state) 99:4 55:4 11:4 12:4; messages to the tooltip window (WM_USER+) 35 32 33 32
+q1440.tool.v6.the_tooltip_window_destroys_the_toolbar_during.TB_SETCMDID	OK	1	kept	no window; messages to the tooltip window (WM_USER+) 35
+q1440.tool.v6.the_tooltip_window_does_nothing_during.TB_ADDBUTTONSW	OK	1	kept	count=5 (id:state) 10:4 11:4 12:4 20:4 21:4; messages to the tooltip window (WM_USER+) 32 32
+q1440.tool.v6.the_tooltip_window_deletes_button_0_during.TB_ADDBUTTONSW	OK	1	kept	count=4 (id:state) 11:4 12:4 0:0 20:4; messages to the tooltip window (WM_USER+) 32 33 32
+q1440.tool.v6.the_tooltip_window_deletes_all_during.TB_ADDBUTTONSW	OK	1	kept	count=0 (id:state); messages to the tooltip window (WM_USER+) 32 33 33 33 33 33 32
+q1440.tool.v6.the_tooltip_window_inserts_at_0_during.TB_ADDBUTTONSW	OK	1	kept	count=6 (id:state) 99:4 10:4 11:4 12:4 0:0 21:4; messages to the tooltip window (WM_USER+) 32 32 32
+q1440.tool.v6.the_tooltip_window_destroys_the_toolbar_during.TB_ADDBUTTONSW	OK	1	kept	no window; messages to the tooltip window (WM_USER+) 32
+q1440.tool.v6.the_tooltip_window_does_nothing_during.TB_INSERTBUTTONW	OK	1	kept	count=4 (id:state) 10:4 20:4 11:4 12:4; messages to the tooltip window (WM_USER+) 32
+q1440.tool.v6.the_tooltip_window_deletes_button_0_during.TB_INSERTBUTTONW	OK	1	kept	count=3 (id:state) 20:4 11:4 12:4; messages to the tooltip window (WM_USER+) 32 33
+q1440.tool.v6.the_tooltip_window_deletes_all_during.TB_INSERTBUTTONW	OK	1	kept	count=0 (id:state); messages to the tooltip window (WM_USER+) 32 33 33 33 33
+q1440.tool.v6.the_tooltip_window_inserts_at_0_during.TB_INSERTBUTTONW	OK	1	kept	count=5 (id:state) 99:4 10:4 20:4 11:4 12:4; messages to the tooltip window (WM_USER+) 32 32
+q1440.tool.v6.the_tooltip_window_destroys_the_toolbar_during.TB_INSERTBUTTONW	OK	1	kept	no window; messages to the tooltip window (WM_USER+) 32
+q1440.tool.v6.the_tooltip_window_does_nothing_during.TB_DELETEBUTTON	OK	1	kept	count=2 (id:state) 10:4 12:4; messages to the tooltip window (WM_USER+) 33
+q1440.tool.v6.the_tooltip_window_deletes_button_0_during.TB_DELETEBUTTON	OK	1	kept	count=1 (id:state) 11:4; messages to the tooltip window (WM_USER+) 33 33
+q1440.tool.v6.the_tooltip_window_deletes_all_during.TB_DELETEBUTTON	EXC:C0000005	-	-	count=-1 (id:state); messages to the tooltip window (WM_USER+) 33 33 33 33
+q1440.tool.v6.the_tooltip_window_deletes_all_during.TB_DELETEBUTTON	CRASH:C0000374	-	-	-
+q1440.tool.v6.the_tooltip_window_inserts_at_0_during.TB_DELETEBUTTON	OK	1	kept	count=3 (id:state) 99:4 11:4 12:4; messages to the tooltip window (WM_USER+) 33 32
+q1440.tool.v6.the_tooltip_window_destroys_the_toolbar_during.TB_DELETEBUTTON	OK	1	kept	no window; messages to the tooltip window (WM_USER+) 33
+q1440.tool.v6.the_tooltip_window_does_nothing_during.TB_SETBUTTONINFOW_command	OK	1	kept	count=3 (id:state) 10:4 55:4 12:4; messages to the tooltip window (WM_USER+) 35 33 32
+q1440.tool.v6.the_tooltip_window_deletes_button_0_during.TB_SETBUTTONINFOW_command	OK	1	kept	count=2 (id:state) 55:4 12:4; messages to the tooltip window (WM_USER+) 35 33 33 32
+q1440.tool.v6.the_tooltip_window_deletes_all_during.TB_SETBUTTONINFOW_command	OK	1	kept	count=0 (id:state); messages to the tooltip window (WM_USER+) 35 33 33 33 33 32
+q1440.tool.v6.the_tooltip_window_inserts_at_0_during.TB_SETBUTTONINFOW_command	OK	1	kept	count=4 (id:state) 99:4 10:4 55:4 12:4; messages to the tooltip window (WM_USER+) 35 32 33 32
+q1440.tool.v6.the_tooltip_window_destroys_the_toolbar_during.TB_SETBUTTONINFOW_command	OK	1	kept	no window; messages to the tooltip window (WM_USER+) 35
+q1440.tool.v6.the_tooltip_window_does_nothing_during.TB_HIDEBUTTON	OK	1	kept	count=3 (id:state) 10:4 11:c 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v6.the_tooltip_window_deletes_button_0_during.TB_HIDEBUTTON	OK	1	kept	count=3 (id:state) 10:4 11:c 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v6.the_tooltip_window_deletes_all_during.TB_HIDEBUTTON	OK	1	kept	count=3 (id:state) 10:4 11:c 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v6.the_tooltip_window_inserts_at_0_during.TB_HIDEBUTTON	OK	1	kept	count=3 (id:state) 10:4 11:c 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v6.the_tooltip_window_destroys_the_toolbar_during.TB_HIDEBUTTON	OK	1	kept	count=3 (id:state) 10:4 11:c 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v6.the_tooltip_window_does_nothing_during.TB_AUTOSIZE	OK	0	kept	count=3 (id:state) 10:4 11:4 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v6.the_tooltip_window_deletes_button_0_during.TB_AUTOSIZE	OK	0	kept	count=3 (id:state) 10:4 11:4 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v6.the_tooltip_window_deletes_all_during.TB_AUTOSIZE	OK	0	kept	count=3 (id:state) 10:4 11:4 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v6.the_tooltip_window_inserts_at_0_during.TB_AUTOSIZE	OK	0	kept	count=3 (id:state) 10:4 11:4 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v6.the_tooltip_window_destroys_the_toolbar_during.TB_AUTOSIZE	OK	0	kept	count=3 (id:state) 10:4 11:4 12:4; messages to the tooltip window (WM_USER+)
+q1440.tool.v6.button_1_is_pressed_then.nothing	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=4 (id:state) 10:4 11:6 12:4 13:4 hot=1 capture=1; released: count=4 (id:state) 10:4 11:4 12:4 13:4; click:11
+q1440.tool.v6.button_1_is_pressed_then.TB_INSERTBUTTON_0	OK	10	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=5 (id:state) 99:4 10:4 11:6 12:4 13:4 hot=2 capture=1; released: count=5 (id:state) 99:4 10:4 11:6 12:4 13:4; click:10
+q1440.tool.v6.button_1_is_pressed_then.TB_INSERTBUTTON_1	OK	99	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=5 (id:state) 10:4 99:4 11:6 12:4 13:4 hot=2 capture=1; released: count=5 (id:state) 10:4 99:4 11:6 12:4 13:4; click:99
+q1440.tool.v6.button_1_is_pressed_then.TB_INSERTBUTTON_2	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=5 (id:state) 10:4 11:6 99:4 12:4 13:4 hot=1 capture=1; released: count=5 (id:state) 10:4 11:4 99:4 12:4 13:4; click:11
+q1440.tool.v6.button_1_is_pressed_then.TB_DELETEBUTTON_0	OK	12	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=3 (id:state) 11:6 12:4 13:4 hot=0 capture=1; released: count=3 (id:state) 11:6 12:4 13:4; click:12
+q1440.tool.v6.button_1_is_pressed_then.TB_DELETEBUTTON_1	OK	0	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=3 (id:state) 10:4 12:4 13:4 hot=-1 capture=0; released: count=3 (id:state) 10:4 12:4 13:4; click:12
+q1440.tool.v6.button_1_is_pressed_then.TB_DELETEBUTTON_2	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=3 (id:state) 10:4 11:6 13:4 hot=1 capture=1; released: count=3 (id:state) 10:4 11:4 13:4; click:11
+q1440.tool.v6.button_1_is_pressed_then.TB_ADDBUTTONS	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=5 (id:state) 10:4 11:6 12:4 13:4 99:4 hot=1 capture=1; released: count=5 (id:state) 10:4 11:4 12:4 13:4 99:4; click:11
+q1440.tool.v6.button_1_is_pressed_then.TB_MOVEBUTTON_1_0	OK	0	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=4 (id:state) 11:6 10:4 12:4 13:4 hot=1 capture=1; released: count=4 (id:state) 11:6 10:4 12:4 13:4;
+q1440.tool.v6.button_1_is_pressed_then.TB_MOVEBUTTON_0_2	OK	0	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=4 (id:state) 11:6 12:4 10:4 13:4 hot=1 capture=1; released: count=4 (id:state) 11:6 12:4 10:4 13:4;
+q1440.tool.v6.button_1_is_pressed_then.TB_SETCMDID_1_55	OK	55	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=4 (id:state) 10:4 55:6 12:4 13:4 hot=1 capture=1; released: count=4 (id:state) 10:4 55:4 12:4 13:4; click:55
+q1440.tool.v6.button_1_is_pressed_then.TB_HIDEBUTTON_0	OK	0	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; afterwards: count=4 (id:state) 10:c 11:6 12:4 13:4 hot=1 capture=1; released: count=4 (id:state) 10:c 11:6 12:4 13:4;
+q1440.tool.end	INFO	-	-	starts=2

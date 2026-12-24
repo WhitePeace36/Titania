@@ -1,0 +1,1 @@
+q1440.tool.v6.the_tooltip_window_deletes_all_during.TB_DELETEBUTTON

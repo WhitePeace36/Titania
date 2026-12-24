@@ -1,0 +1,140 @@
+#oracle v2 suite=q1440left ptr=4 groups=5
+q1440.back.SendMessageW.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.DispatchMessageW.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.SetWindowPos.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.CreateWindowExW.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.CallWindowProcW.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.SendMessage_from_another_thread.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.EnumThreadWindows.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.EnumWindows.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.EnumDisplayMonitors.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.msvcrt_qsort.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.ucrtbase_qsort.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.APC_in_SleepEx.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.APC_in_WaitForSingleObjectEx.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.SetTimer_TIMERPROC.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.WH_CALLWNDPROC_hook.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.LineDDA.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.EnumFontFamiliesExW.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.InitOnceExecuteOnce.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.EnumSystemLocalesEx.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.EnumResourceTypesW.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.vectored_handler.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.SwitchToFiber.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.SwitchToFiber.FLOAT_SWITCH.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.CreateThread.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.pool_callback.caller_normal	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.SendMessageW.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.DispatchMessageW.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.SetWindowPos.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.CreateWindowExW.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.CallWindowProcW.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.SendMessage_from_another_thread.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.EnumThreadWindows.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.EnumWindows.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.EnumDisplayMonitors.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.msvcrt_qsort.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.ucrtbase_qsort.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.APC_in_SleepEx.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.APC_in_WaitForSingleObjectEx.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.SetTimer_TIMERPROC.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.WH_CALLWNDPROC_hook.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.LineDDA.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.EnumFontFamiliesExW.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.InitOnceExecuteOnce.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.EnumSystemLocalesEx.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.EnumResourceTypesW.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.vectored_handler.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.SwitchToFiber.caller_changed_too	OK	1	kept	callback finds mxcsr=the_caller's x87=the_caller's; caller afterwards mxcsr=the_callback's x87=the_callback's
+q1440.back.SwitchToFiber.FLOAT_SWITCH.caller_changed_too	OK	1	kept	callback finds mxcsr=1F80 x87=027F; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.CreateThread.caller_changed_too	OK	1	kept	callback finds mxcsr=1F80 x87=027F; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.pool_callback.caller_changed_too	OK	1	kept	callback finds mxcsr=other x87=other; caller afterwards mxcsr=its_own x87=its_own
+q1440.back.end	INFO	-	-	starts=1
+q1440.ended.ClipCursor.thread_ends	OK	0	kept	clip=still_clipped
+q1440.ended.ClipCursor.TerminateThread	OK	0	kept	clip=still_clipped
+q1440.ended.LockWindowUpdate.thread_ends	OK	0	kept	clip=whole_screen LockWindowUpdate_by_another=1 unlock=1 again=1
+q1440.ended.LockWindowUpdate.TerminateThread	OK	0	kept	clip=whole_screen LockWindowUpdate_by_another=1 unlock=1 again=1
+q1440.ended.LockWindowUpdate.desktop.thread_ends	OK	0	kept	clip=whole_screen LockWindowUpdate_by_another=1 unlock=1 again=1
+q1440.ended.LockWindowUpdate.desktop.TerminateThread	OK	0	kept	clip=whole_screen LockWindowUpdate_by_another=1 unlock=1 again=1
+q1440.ended.ShowCursor_twice.thread_ends	OK	0	kept	clip=whole_screen ShowCursor(TRUE)=1
+q1440.ended.ShowCursor_twice.TerminateThread	OK	0	kept	clip=whole_screen ShowCursor(TRUE)=2
+q1440.ended.SetDoubleClickTime.thread_ends	OK	0	kept	clip=whole_screen
+q1440.ended.SetDoubleClickTime.TerminateThread	OK	0	kept	clip=whole_screen
+q1440.ended.OpenClipboard.window_of_another_thread.thread_ends	OK	0	kept	clip=whole_screen OpenClipboard=1 error=0 owner_window=the_window
+q1440.ended.OpenClipboard.window_of_another_thread.TerminateThread	OK	0	kept	clip=whole_screen OpenClipboard=1 error=0 owner_window=the_window
+q1440.ended.OpenClipboard.NULL.thread_ends	OK	0	kept	clip=whole_screen OpenClipboard=1 error=0 owner_window=the_window
+q1440.ended.OpenClipboard.NULL.TerminateThread	OK	0	kept	clip=whole_screen OpenClipboard=1 error=0 owner_window=the_window
+q1440.ended.BlockInput.thread_ends	OK	0	kept	clip=whole_screen BlockInput(FALSE)=0 error=0
+q1440.ended.BlockInput.TerminateThread	OK	0	kept	clip=whole_screen BlockInput(FALSE)=0 error=0
+q1440.ended.ClipCursor.with_a_window_of_its_own.thread_ends	OK	0	kept	clip=whole_screen
+q1440.ended.ClipCursor.with_a_window_of_its_own.TerminateThread	OK	0	kept	clip=whole_screen
+q1440.ended.SetTimer_on_a_window_of_another_thread.thread_ends	OK	0	kept	clip=whole_screen WM_TIMER=1
+q1440.ended.SetTimer_on_a_window_of_another_thread.TerminateThread	OK	0	kept	clip=whole_screen WM_TIMER=1
+q1440.ended.RegisterHotKey.thread_ends	OK	0	kept	clip=whole_screen RegisterHotKey_again=1 error=0
+q1440.ended.RegisterHotKey.TerminateThread	OK	0	kept	clip=whole_screen RegisterHotKey_again=1 error=0
+q1440.ended.AttachThreadInput.thread_ends	OK	0	kept	clip=whole_screen
+q1440.ended.AttachThreadInput.TerminateThread	OK	0	kept	clip=whole_screen
+q1440.ended.end	INFO	-	-	starts=1
+q1440.buffer.write_watch.store	OK	1	kept	bytes=0 protection afterwards=4 GetWriteWatch=0 pages=2
+q1440.buffer.write_watch.ReadFile	OK	1	kept	bytes=1800 protection afterwards=4 GetWriteWatch=0 pages=2,3
+q1440.buffer.write_watch.ReadFile.pipe	OK	1	kept	bytes=1800 protection afterwards=4 GetWriteWatch=0 pages=2,3
+q1440.buffer.write_watch.ReadFile.overlapped	OK	1	0	bytes=1800 protection afterwards=4 GetWriteWatch=0 pages=2,3
+q1440.buffer.write_watch.recv	OK	6144	0	bytes=0 protection afterwards=4 GetWriteWatch=0 pages=2,3
+q1440.buffer.write_watch.ReadProcessMemory	OK	1	kept	bytes=1800 protection afterwards=4 GetWriteWatch=0 pages=2,3
+q1440.buffer.write_watch.WriteProcessMemory	OK	1	kept	bytes=1800 protection afterwards=4 GetWriteWatch=0 pages=2,3
+q1440.buffer.write_watch.NtQuerySystemInformation	OK	0x00000000	-	bytes=0 protection afterwards=4 GetWriteWatch=0 pages=2
+q1440.buffer.write_watch.GetModuleFileNameW	OK	61	0	bytes=0 protection afterwards=4 GetWriteWatch=0 pages=2
+q1440.buffer.write_watch.GetSystemTime	OK	1	kept	bytes=0 protection afterwards=4 GetWriteWatch=0 pages=2
+q1440.buffer.write_watch.NtReadFile	OK	0x00000000	-	bytes=1800 protection afterwards=4 GetWriteWatch=0 pages=2,3
+q1440.buffer.guard_page.store	EXC:80000001	-	-	bytes=0 protection afterwards=4
+q1440.buffer.guard_page.ReadFile	OK	0	2147483649	bytes=0 protection afterwards=4
+q1440.buffer.guard_page.ReadFile.pipe	OK	0	2147483649	bytes=0 protection afterwards=4
+q1440.buffer.guard_page.ReadFile.overlapped	OK	0	2147483649	bytes=0 protection afterwards=4
+q1440.buffer.guard_page.recv	OK	-1	10053	bytes=0 protection afterwards=4
+q1440.buffer.guard_page.ReadProcessMemory	OK	0	299	bytes=0 protection afterwards=4
+q1440.buffer.guard_page.WriteProcessMemory	OK	0	299	bytes=0 protection afterwards=4
+q1440.buffer.guard_page.NtQuerySystemInformation	OK	0x80000001	-	bytes=0 protection afterwards=4
+q1440.buffer.guard_page.GetModuleFileNameW	EXC:80000001	-	-	bytes=0 protection afterwards=4
+q1440.buffer.guard_page.GetSystemTime	EXC:80000001	-	-	bytes=0 protection afterwards=4
+q1440.buffer.guard_page.NtReadFile	OK	0x80000001	-	bytes=0 protection afterwards=4
+q1440.buffer.stack_guard_page.store	OK	1	kept	bytes=0 protection afterwards=4 StackLimit lower
+q1440.buffer.stack_guard_page.ReadFile	OK	1	kept	bytes=800 protection afterwards=4 StackLimit lower
+q1440.buffer.stack_guard_page.ReadFile.pipe	OK	1	kept	bytes=800 protection afterwards=4 StackLimit lower
+q1440.buffer.stack_guard_page.ReadFile.overlapped	OK	1	0	bytes=800 protection afterwards=4 StackLimit lower
+q1440.buffer.stack_guard_page.recv	OK	2048	0	bytes=0 protection afterwards=4 StackLimit lower
+q1440.buffer.stack_guard_page.ReadProcessMemory	OK	0	299	bytes=0 protection afterwards=4 StackLimit as before
+q1440.buffer.stack_guard_page.WriteProcessMemory	OK	0	299	bytes=0 protection afterwards=4 StackLimit as before
+q1440.buffer.stack_guard_page.NtQuerySystemInformation	OK	0x00000000	-	bytes=0 protection afterwards=4 StackLimit lower
+q1440.buffer.stack_guard_page.GetModuleFileNameW	OK	61	0	bytes=0 protection afterwards=4 StackLimit lower
+q1440.buffer.stack_guard_page.GetSystemTime	OK	1	kept	bytes=0 protection afterwards=4 StackLimit lower
+q1440.buffer.stack_guard_page.NtReadFile	OK	0x00000000	-	bytes=800 protection afterwards=4 StackLimit lower
+q1440.buffer.end	INFO	-	-	starts=12
+q1440.nowait.RegCreateKeyExW.with_SYNCHRONIZE	OK	0x00000000	-	made=0 WaitForSingleObject=0 error=0
+q1440.nowait.RegOpenKeyExW.with_SYNCHRONIZE	OK	0x00000005	-	no handle: this is the error of making it
+q1440.nowait.NtOpenKey.with_SYNCHRONIZE	OK	0xC0000022	-	no handle: this is the error of making it
+q1440.nowait.token.with_SYNCHRONIZE	OK	0x00000005	-	no handle: this is the error of making it
+q1440.nowait.OpenProcessToken.with_SYNCHRONIZE	OK	0x00000005	-	no handle: this is the error of making it
+q1440.nowait.pseudo_token_-4	OK	0xC0000008	-	made=0 WaitForSingleObject=FFFFFFFF error=6
+q1440.nowait.directory_object	OK	0xC0000022	-	made=0 WaitForSingleObject=FFFFFFFF error=5
+q1440.nowait.symbolic_link_object	OK	0xC0000022	-	made=0 WaitForSingleObject=FFFFFFFF error=5
+q1440.nowait.NtCreateSection.with_SYNCHRONIZE	OK	0x00000000	-	made=0 WaitForSingleObject=0 error=0
+q1440.nowait.desktop	OK	0x00000005	-	no handle: this is the error of making it
+q1440.nowait.window_station	OK	0x00000005	-	no handle: this is the error of making it
+q1440.nowait.io_completion	OK	0x00000102	-	made=0 WaitForSingleObject=102 error=0
+q1440.nowait.wait_completion_packet	OK	0x00000000	-	made=0 WaitForSingleObject=0 error=0
+q1440.nowait.worker_factory	OK	0xC0000022	-	made=0 WaitForSingleObject=FFFFFFFF error=5
+q1440.nowait.keyed_event	OK	0x00000000	-	made=0 WaitForSingleObject=0 error=0
+q1440.nowait.end	INFO	-	-	starts=1
+q1440.hook.WH_KEYBOARD_LL.normal	OK	1	kept	calls: at_once at_once at_once at_once; hook calls=4; thread lives; UnhookWindowsHookEx is the result
+q1440.hook.WH_KEYBOARD_LL.ExitThread_in_the_hook	OK	0	1404	calls: at_once at_once at_once at_once; hook calls=1; thread ended; UnhookWindowsHookEx is the result
+q1440.hook.WH_KEYBOARD_LL.TerminateThread_in_the_hook	OK	0	1404	calls: at_once at_once at_once at_once; hook calls=1; thread ended; UnhookWindowsHookEx is the result
+q1440.hook.WH_KEYBOARD_LL.Sleep_3000_in_the_hook	OK	1	kept	calls: 260_to_450_ms 260_to_450_ms 260_to_450_ms 260_to_450_ms; hook calls=1; thread lives; UnhookWindowsHookEx is the result
+q1440.hook.WH_KEYBOARD_LL.thread_ended_before	OK	0	1404	calls: at_once at_once at_once at_once; hook calls=0; thread ended; UnhookWindowsHookEx is the result
+q1440.hook.WH_KEYBOARD_LL.terminated_while_idle	OK	0	1404	calls: at_once at_once at_once at_once; hook calls=0; thread ended; UnhookWindowsHookEx is the result
+q1440.hook.WH_MOUSE_LL.normal	OK	1	kept	calls: at_once at_once at_once at_once; hook calls=4; thread lives; UnhookWindowsHookEx is the result
+q1440.hook.WH_MOUSE_LL.ExitThread_in_the_hook	OK	0	1404	calls: at_once at_once at_once at_once; hook calls=1; thread ended; UnhookWindowsHookEx is the result
+q1440.hook.WH_MOUSE_LL.TerminateThread_in_the_hook	OK	0	1404	calls: at_once at_once at_once at_once; hook calls=1; thread ended; UnhookWindowsHookEx is the result
+q1440.hook.WH_MOUSE_LL.Sleep_3000_in_the_hook	OK	1	kept	calls: 260_to_450_ms 260_to_450_ms 260_to_450_ms 260_to_450_ms; hook calls=1; thread lives; UnhookWindowsHookEx is the result
+q1440.hook.WH_MOUSE_LL.thread_ended_before	OK	0	1404	calls: at_once at_once at_once at_once; hook calls=0; thread ended; UnhookWindowsHookEx is the result
+q1440.hook.WH_MOUSE_LL.terminated_while_idle	OK	0	1404	calls: at_once at_once at_once at_once; hook calls=0; thread ended; UnhookWindowsHookEx is the result
+q1440.hook.end	INFO	-	-	starts=13

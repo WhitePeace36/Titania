@@ -1,0 +1,36 @@
+1	q1440.timers.late.100_ms.first_asked_after_150	OK	5	kept	150 200 350 450 550 (in ms: 158 213 332 433 553)
+2	q1440.timers.late.100_ms.first_asked_after_150	OK	5	kept	150 200 300 450 550 (in ms: 163 211 322 430 540)
+3	q1440.timers.late.100_ms.first_asked_after_150	OK	5	kept	150 200 300 450 550 (in ms: 151 207 315 426 546)
+1	q1440.timers.late.100_ms.first_asked_after_950	OK	5	kept	950 1000 1100 1250 1350 (in ms: 959 997 1108 1229 1339)
+2	q1440.timers.late.100_ms.first_asked_after_950	OK	5	kept	950 1000 1100 1200 1350 (in ms: 951 996 1103 1218 1328)
+3	q1440.timers.late.100_ms.first_asked_after_950	OK	5	kept	950 1000 1100 1200 1300 (in ms: 951 979 1099 1201 1311)
+1	q1440.timers.late.300_ms.first_asked_after_0	OK	5	kept	300 600 950 1250 1550 (in ms: 316 617 933 1250 1554)
+2	q1440.timers.late.300_ms.first_asked_after_0	OK	5	kept	300 650 950 1250 1550 (in ms: 310 626 942 1246 1559)
+3	q1440.timers.late.300_ms.first_asked_after_0	OK	5	kept	300 600 950 1250 1550 (in ms: 310 614 926 1243 1559)
+1	q1440.timers.late.300_ms.first_asked_after_1000	OK	5	kept	1000 1250 1550 1850 2200 (in ms: 1006 1259 1574 1874 2191)
+2	q1440.timers.late.300_ms.first_asked_after_1000	OK	5	kept	1000 1250 1550 1900 2200 (in ms: 1005 1244 1559 1875 2181)
+3	q1440.timers.late.300_ms.first_asked_after_1000	OK	5	kept	1000 1250 1550 1850 2200 (in ms: 1000 1249 1554 1867 2183)
+1	q1440.timers.late.300_ms.first_asked_after_400	OK	5	kept	400 600 950 1250 1550 (in ms: 401 622 939 1243 1556)
+2	q1440.timers.late.300_ms.first_asked_after_400	OK	5	kept	400 650 950 1250 1550 (in ms: 405 627 943 1244 1560)
+3	q1440.timers.late.300_ms.first_asked_after_400	OK	5	kept	400 600 950 1250 1550 (in ms: 410 615 932 1249 1565)
+1	q1440.timers.late.300_ms.first_asked_after_550	OK	5	kept	550 650 950 1250 1550 (in ms: 551 632 948 1253 1565)
+2	q1440.timers.late.300_ms.first_asked_after_550	OK	5	kept	550 600 950 1250 1550 (in ms: 552 615 927 1244 1560)
+3	q1440.timers.late.300_ms.first_asked_after_550	OK	5	kept	550 650 950 1250 1550 (in ms: 563 626 942 1259 1559)
+1	q1440.timers.late.300_ms.first_asked_after_650	OK	5	kept	650 950 1250 1550 1900 (in ms: 663 937 1249 1565 1881)
+2	q1440.timers.late.300_ms.first_asked_after_650	OK	5	kept	650 950 1250 1600 1900 (in ms: 650 942 1259 1575 1875)
+3	q1440.timers.late.300_ms.first_asked_after_650	OK	5	kept	650 950 1250 1550 1900 (in ms: 663 949 1249 1566 1875)
+1	q1440.timers.order.1_200ms_due,2_100ms_due_just_now.taken_after_310	OK	0	kept	1,2 then_after_the_wait_again:1
+2	q1440.timers.order.1_200ms_due,2_100ms_due_just_now.taken_after_310	OK	0	kept	1,2 then_after_the_wait_again:1,2
+3	q1440.timers.order.1_200ms_due,2_100ms_due_just_now.taken_after_310	OK	0	kept	1,2 then_after_the_wait_again:1,2
+1	q1440.unread2.input_only.move_down_up_wheel_move	OK	0	kept	focused=1 order: 0200*1 0201*1 0202*1 020A*1 0200*1 0113*1
+2	q1440.unread2.input_only.move_down_up_wheel_move	OK	0	kept	focused=1 order: 0200*1 0201*1 0202*1 020A*1 0200*1 0113*1
+3	q1440.unread2.input_only.move_down_up_wheel_move	OK	0	kept	focused=1 order: 0200*1 0201*1 0202*1 020A*1 0200*1
+1	q1440.unread2.input_only.move_down_up_wheel_move.30_ms_between	OK	0	kept	focused=1 order: 0200*1 0201*1 0202*1 020A*1 0200*1 0113*1
+2	q1440.unread2.input_only.move_down_up_wheel_move.30_ms_between	OK	0	kept	focused=1 order: 0200*1 0201*1 0202*1 020A*1 0200*1
+3	q1440.unread2.input_only.move_down_up_wheel_move.30_ms_between	OK	0	kept	focused=1 order: 0200*1 0201*1 0202*1 020A*1 0200*1 0113*1
+1	q1440.unread2.input_only.wheel_move_wheel	OK	0	kept	focused=1 order: 020A*1 0200*1 0113*1
+2	q1440.unread2.input_only.wheel_move_wheel	OK	0	kept	focused=1 order: 020A*1 0200*1 0113*1
+3	q1440.unread2.input_only.wheel_move_wheel	OK	0	kept	focused=1 order: 020A*1 0200*1
+1	q1440.unread2.the_question.taken_in_order	OK	0	kept	focused=1 move=1 posts_taken=10000 move=1 down=1 up=1 wheel=1 post_10001=0/1816; order: 8000*10000 0200*1 0201*1 0202*1 020A*1 0113*1
+2	q1440.unread2.the_question.taken_in_order	OK	0	kept	focused=1 move=1 posts_taken=10000 move=1 down=1 up=1 wheel=1 post_10001=0/1816; order: 8000*10000 0200*1 0201*1 0202*1 020A*1 0113*2
+3	q1440.unread2.the_question.taken_in_order	OK	0	kept	focused=1 move=1 posts_taken=10000 move=1 down=1 up=1 wheel=1 post_10001=0/1816; order: 8000*10000 0200*1 0201*1 0202*1 020A*1 0113*1

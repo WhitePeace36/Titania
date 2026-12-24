@@ -1,0 +1,32 @@
+#oracle v2 suite=q1440left ptr=8 groups=2
+q1440.waits.RegisterWaitForSingleObject.INWAITTHREAD.ExitThread	OK	0xC000071C	-	raised=C000071C(worker),small 
+q1440.waits.RegisterWaitForSingleObject.INWAITTHREAD.TerminateThread_itself	OK	0xC000071C	-	raised=C000071C(worker),pointer 
+q1440.waits.RegisterWaitForSingleObject.INWAITTHREAD.TerminateThread_from_outside	OK	0xC000071C	-	raised=C000071C,small 
+q1440.waits.RegisterWaitForSingleObject.INWAITTHREAD.idle.TerminateThread	OK	0xC000071C	-	raised=C000071C,small 
+q1440.waits.RegisterWaitForSingleObject.INWAITTHREAD.idle.QueueUserAPC	OK	0xC000071C	-	QueueUserAPC=1 raised=C000071C(worker),small 
+q1440.waits.RegisterWaitForSingleObject.INWAITTHREAD.idle.QueueUserAPC2_special	OK	0xC000071C	-	QueueUserAPC2_special=1 raised=C000071C(worker),small 
+q1440.waits.RegisterWaitForSingleObject.DEFAULT.ExitThread	OK	0xC000071C	-	raised=C000071C(worker),small 
+q1440.waits.RegisterWaitForSingleObject.DEFAULT.TerminateThread_itself	OK	0xC000071C	-	raised=C000071C(worker),pointer 
+q1440.waits.RegisterWaitForSingleObject.DEFAULT.TerminateThread_from_outside	OK	0xC000071C	-	raised=C000071C,small 
+q1440.waits.CreateTimerQueueTimer.INTIMERTHREAD.ExitThread	OK	0xC000071C	-	raised=C000071C(worker),small 
+q1440.waits.CreateTimerQueueTimer.INTIMERTHREAD.TerminateThread_itself	OK	0xC000071C	-	raised=C000071C(worker),pointer 
+q1440.waits.CreateTimerQueueTimer.INTIMERTHREAD.TerminateThread_from_outside	OK	0xC000071C	-	raised=C000071C,small 
+q1440.waits.CreateTimerQueueTimer.INTIMERTHREAD.idle.TerminateThread	OK	0xC000071C	-	raised=C000071C,small 
+q1440.waits.CreateTimerQueueTimer.INTIMERTHREAD.idle.QueueUserAPC	OK	0xC000071C	-	QueueUserAPC=1 raised=C000071C(worker),small 
+q1440.waits.CreateTimerQueueTimer.INTIMERTHREAD.idle.QueueUserAPC2_special	OK	0xC000071C	-	QueueUserAPC2_special=1 raised=C000071C(worker),small 
+q1440.waits.CreateTimerQueueTimer.DEFAULT.ExitThread	OK	0xC000071C	-	raised=C000071C(worker),small 
+q1440.waits.CreateTimerQueueTimer.DEFAULT.TerminateThread_itself	OK	0xC000071C	-	raised=C000071C(worker),pointer 
+q1440.waits.end	INFO	-	-	starts=1
+q1440.mm.timeSetEvent.oneshot.ExitThread	OK	0x0000000B	-	thread ended with 7 periodic_timer=stopped timeSetEvent=id a_new_timer=never timeKillEvent_of_the_ended=returns (0) timeKillEvent_of_the_periodic=returns (0) after_the_kills=never end
+q1440.mm.timeSetEvent.oneshot.TerminateThread_itself	OK	0x0000000B	-	thread ended with 7 periodic_timer=stopped timeSetEvent=id a_new_timer=never timeKillEvent_of_the_ended=returns (0) timeKillEvent_of_the_periodic=returns (0) after_the_kills=never end
+q1440.mm.timeSetEvent.oneshot.TerminateThread_from_outside	OK	0x0000000B	-	TerminateThread=1 thread ended with 7 periodic_timer=stopped timeSetEvent=id a_new_timer=never timeKillEvent_of_the_ended=returns (0) timeKillEvent_of_the_periodic=returns (0) after_the_kills=never end
+q1440.mm.timeSetEvent.oneshot.idle.TerminateThread	OK	0x0000000B	-	TerminateThread_idle=1 thread ended with 7 periodic_timer=stopped timeSetEvent=id a_new_timer=never timeKillEvent_of_the_ended=returns (97) timeKillEvent_of_the_periodic=returns (0) after_the_kills=never end
+q1440.mm.timeSetEvent.periodic.ExitThread	OK	0x0000000B	-	thread ended with 7 periodic_timer=stopped timeSetEvent=id a_new_timer=never timeKillEvent_of_the_ended=returns (0) timeKillEvent_of_the_periodic=returns (0) after_the_kills=never end
+q1440.mm.timeSetEvent.periodic.TerminateThread_itself	OK	0x0000000B	-	thread ended with 7 periodic_timer=stopped timeSetEvent=id a_new_timer=never timeKillEvent_of_the_ended=returns (0) timeKillEvent_of_the_periodic=returns (0) after_the_kills=never end
+q1440.mm.timeSetEvent.oneshot.KILL_SYNCHRONOUS.ExitThread	OK	0x0000000B	-	thread ended with 7 periodic_timer=stopped timeSetEvent=id a_new_timer=never timeKillEvent_of_the_ended=hangs (-1) timeKillEvent_of_the_periodic=returns (0) after_the_kills=never end
+q1440.mm.timeSetEvent.oneshot.KILL_SYNCHRONOUS.TerminateThread_itself	OK	0x0000000B	-	thread ended with 7 periodic_timer=stopped timeSetEvent=id a_new_timer=never timeKillEvent_of_the_ended=hangs (-1) timeKillEvent_of_the_periodic=returns (0) after_the_kills=never end
+q1440.mm.timeSetEvent.oneshot.KILL_SYNCHRONOUS.TerminateThread_from_outside	OK	0x0000000B	-	TerminateThread=1 thread ended with 7 periodic_timer=stopped timeSetEvent=id a_new_timer=never timeKillEvent_of_the_ended=hangs (-1) timeKillEvent_of_the_periodic=returns (0) after_the_kills=never end
+q1440.mm.timeSetEvent.oneshot.KILL_SYNCHRONOUS.idle.TerminateThread	OK	0x0000000B	-	TerminateThread_idle=1 thread ended with 7 periodic_timer=stopped timeSetEvent=id a_new_timer=never timeKillEvent_of_the_ended=returns (97) timeKillEvent_of_the_periodic=returns (0) after_the_kills=never end
+q1440.mm.timeSetEvent.periodic.KILL_SYNCHRONOUS.ExitThread	OK	0x0000000B	-	thread ended with 7 periodic_timer=stopped timeSetEvent=id a_new_timer=never timeKillEvent_of_the_ended=hangs (-1) timeKillEvent_of_the_periodic=returns (0) after_the_kills=never end
+q1440.mm.timeSetEvent.periodic.KILL_SYNCHRONOUS.TerminateThread_itself	OK	0x0000000B	-	thread ended with 7 periodic_timer=stopped timeSetEvent=id a_new_timer=never timeKillEvent_of_the_ended=hangs (-1) timeKillEvent_of_the_periodic=returns (0) after_the_kills=never end
+q1440.mm.end	INFO	-	-	starts=1

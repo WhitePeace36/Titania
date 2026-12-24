@@ -1,0 +1,406 @@
+#oracle v2 suite=q1440gui4 ptr=8 groups=5
+q1440.metrics.start.v_old	INFO	-	-	version=5.2 CreateProcess_error=0 exit_code=0 values=120
+q1440.metrics.start.v5.1	INFO	-	-	version=5.1 CreateProcess_error=0 exit_code=0 values=120
+q1440.metrics.start.v6.0	INFO	-	-	version=6.0 CreateProcess_error=0 exit_code=0 values=120
+q1440.metrics.start.v10.0	INFO	-	-	version=10.0 CreateProcess_error=0 exit_code=0 values=120
+q1440.metrics.process	OK	0	kept	v5.2: PEB.ImageSubsystemVersion=5.2 GetVersionEx=6.2 | v5.1: PEB.ImageSubsystemVersion=5.1 GetVersionEx=6.2 | v6.0: PEB.ImageSubsystemVersion=6.0 GetVersionEx=6.2 | v10.0: PEB.ImageSubsystemVersion=10.0 GetVersionEx=10.0
+q1440.metrics.GetSystemMetrics.0	OK	1	kept	v5.2: 1024 | v5.1: 1024 | v6.0: 1024 | v10.0: 1024
+q1440.metrics.GetSystemMetrics.1	OK	1	kept	v5.2: 768 | v5.1: 768 | v6.0: 768 | v10.0: 768
+q1440.metrics.GetSystemMetrics.2	OK	1	kept	v5.2: 17 | v5.1: 17 | v6.0: 17 | v10.0: 17
+q1440.metrics.GetSystemMetrics.3	OK	1	kept	v5.2: 17 | v5.1: 17 | v6.0: 17 | v10.0: 17
+q1440.metrics.GetSystemMetrics.4	OK	1	kept	v5.2: 23 | v5.1: 23 | v6.0: 23 | v10.0: 23
+q1440.metrics.GetSystemMetrics.5	OK	1	kept	v5.2: 1 | v5.1: 1 | v6.0: 1 | v10.0: 1
+q1440.metrics.GetSystemMetrics.6	OK	1	kept	v5.2: 1 | v5.1: 1 | v6.0: 1 | v10.0: 1
+q1440.metrics.GetSystemMetrics.7	OK	1	kept	v5.2: 3 | v5.1: 3 | v6.0: 3 | v10.0: 3
+q1440.metrics.GetSystemMetrics.8	OK	1	kept	v5.2: 3 | v5.1: 3 | v6.0: 3 | v10.0: 3
+q1440.metrics.GetSystemMetrics.9	OK	1	kept	v5.2: 17 | v5.1: 17 | v6.0: 17 | v10.0: 17
+q1440.metrics.GetSystemMetrics.10	OK	1	kept	v5.2: 17 | v5.1: 17 | v6.0: 17 | v10.0: 17
+q1440.metrics.GetSystemMetrics.11	OK	1	kept	v5.2: 32 | v5.1: 32 | v6.0: 32 | v10.0: 32
+q1440.metrics.GetSystemMetrics.12	OK	1	kept	v5.2: 32 | v5.1: 32 | v6.0: 32 | v10.0: 32
+q1440.metrics.GetSystemMetrics.13	OK	1	kept	v5.2: 32 | v5.1: 32 | v6.0: 32 | v10.0: 32
+q1440.metrics.GetSystemMetrics.14	OK	1	kept	v5.2: 32 | v5.1: 32 | v6.0: 32 | v10.0: 32
+q1440.metrics.GetSystemMetrics.15	OK	1	kept	v5.2: 20 | v5.1: 20 | v6.0: 20 | v10.0: 20
+q1440.metrics.GetSystemMetrics.16	OK	1	kept	v5.2: 1024 | v5.1: 1024 | v6.0: 1024 | v10.0: 1024
+q1440.metrics.GetSystemMetrics.17	OK	1	kept	v5.2: 697 | v5.1: 697 | v6.0: 697 | v10.0: 697
+q1440.metrics.GetSystemMetrics.18	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.19	OK	1	kept	v5.2: 1 | v5.1: 1 | v6.0: 1 | v10.0: 1
+q1440.metrics.GetSystemMetrics.20	OK	1	kept	v5.2: 17 | v5.1: 17 | v6.0: 17 | v10.0: 17
+q1440.metrics.GetSystemMetrics.21	OK	1	kept	v5.2: 17 | v5.1: 17 | v6.0: 17 | v10.0: 17
+q1440.metrics.GetSystemMetrics.22	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.23	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.24	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.25	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.26	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.27	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.28	OK	1	kept	v5.2: 136 | v5.1: 136 | v6.0: 136 | v10.0: 136
+q1440.metrics.GetSystemMetrics.29	OK	1	kept	v5.2: 39 | v5.1: 39 | v6.0: 39 | v10.0: 39
+q1440.metrics.GetSystemMetrics.30	OK	1	kept	v5.2: 36 | v5.1: 36 | v6.0: 36 | v10.0: 36
+q1440.metrics.GetSystemMetrics.31	OK	1	kept	v5.2: 22 | v5.1: 22 | v6.0: 22 | v10.0: 22
+q1440.metrics.GetSystemMetrics.32	OK	0	kept	v5.2: 8 | v5.1: 8 | v6.0: 4 | v10.0: 4
+q1440.metrics.GetSystemMetrics.33	OK	0	kept	v5.2: 8 | v5.1: 8 | v6.0: 4 | v10.0: 4
+q1440.metrics.GetSystemMetrics.34	OK	1	kept	v5.2: 136 | v5.1: 136 | v6.0: 136 | v10.0: 136
+q1440.metrics.GetSystemMetrics.35	OK	1	kept	v5.2: 39 | v5.1: 39 | v6.0: 39 | v10.0: 39
+q1440.metrics.GetSystemMetrics.36	OK	1	kept	v5.2: 4 | v5.1: 4 | v6.0: 4 | v10.0: 4
+q1440.metrics.GetSystemMetrics.37	OK	1	kept	v5.2: 4 | v5.1: 4 | v6.0: 4 | v10.0: 4
+q1440.metrics.GetSystemMetrics.38	OK	1	kept	v5.2: 75 | v5.1: 75 | v6.0: 75 | v10.0: 75
+q1440.metrics.GetSystemMetrics.39	OK	1	kept	v5.2: 75 | v5.1: 75 | v6.0: 75 | v10.0: 75
+q1440.metrics.GetSystemMetrics.40	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.41	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.42	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.43	OK	1	kept	v5.2: 5 | v5.1: 5 | v6.0: 5 | v10.0: 5
+q1440.metrics.GetSystemMetrics.44	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.45	OK	1	kept	v5.2: 2 | v5.1: 2 | v6.0: 2 | v10.0: 2
+q1440.metrics.GetSystemMetrics.46	OK	1	kept	v5.2: 2 | v5.1: 2 | v6.0: 2 | v10.0: 2
+q1440.metrics.GetSystemMetrics.47	OK	1	kept	v5.2: 160 | v5.1: 160 | v6.0: 160 | v10.0: 160
+q1440.metrics.GetSystemMetrics.48	OK	1	kept	v5.2: 28 | v5.1: 28 | v6.0: 28 | v10.0: 28
+q1440.metrics.GetSystemMetrics.49	OK	1	kept	v5.2: 16 | v5.1: 16 | v6.0: 16 | v10.0: 16
+q1440.metrics.GetSystemMetrics.50	OK	1	kept	v5.2: 16 | v5.1: 16 | v6.0: 16 | v10.0: 16
+q1440.metrics.GetSystemMetrics.51	OK	1	kept	v5.2: 23 | v5.1: 23 | v6.0: 23 | v10.0: 23
+q1440.metrics.GetSystemMetrics.52	OK	1	kept	v5.2: 22 | v5.1: 22 | v6.0: 22 | v10.0: 22
+q1440.metrics.GetSystemMetrics.53	OK	1	kept	v5.2: 22 | v5.1: 22 | v6.0: 22 | v10.0: 22
+q1440.metrics.GetSystemMetrics.54	OK	1	kept	v5.2: 19 | v5.1: 19 | v6.0: 19 | v10.0: 19
+q1440.metrics.GetSystemMetrics.55	OK	1	kept	v5.2: 19 | v5.1: 19 | v6.0: 19 | v10.0: 19
+q1440.metrics.GetSystemMetrics.56	OK	1	kept	v5.2: 8 | v5.1: 8 | v6.0: 8 | v10.0: 8
+q1440.metrics.GetSystemMetrics.57	OK	1	kept	v5.2: 160 | v5.1: 160 | v6.0: 160 | v10.0: 160
+q1440.metrics.GetSystemMetrics.58	OK	1	kept	v5.2: 28 | v5.1: 28 | v6.0: 28 | v10.0: 28
+q1440.metrics.GetSystemMetrics.59	OK	1	kept	v5.2: 1044 | v5.1: 1044 | v6.0: 1044 | v10.0: 1044
+q1440.metrics.GetSystemMetrics.60	OK	1	kept	v5.2: 788 | v5.1: 788 | v6.0: 788 | v10.0: 788
+q1440.metrics.GetSystemMetrics.61	OK	1	kept	v5.2: 1040 | v5.1: 1040 | v6.0: 1040 | v10.0: 1040
+q1440.metrics.GetSystemMetrics.62	OK	1	kept	v5.2: 736 | v5.1: 736 | v6.0: 736 | v10.0: 736
+q1440.metrics.GetSystemMetrics.63	OK	1	kept	v5.2: 3 | v5.1: 3 | v6.0: 3 | v10.0: 3
+q1440.metrics.GetSystemMetrics.64	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.65	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.66	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.67	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.68	OK	1	kept	v5.2: 4 | v5.1: 4 | v6.0: 4 | v10.0: 4
+q1440.metrics.GetSystemMetrics.69	OK	1	kept	v5.2: 4 | v5.1: 4 | v6.0: 4 | v10.0: 4
+q1440.metrics.GetSystemMetrics.70	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.71	OK	1	kept	v5.2: 15 | v5.1: 15 | v6.0: 15 | v10.0: 15
+q1440.metrics.GetSystemMetrics.72	OK	1	kept	v5.2: 15 | v5.1: 15 | v6.0: 15 | v10.0: 15
+q1440.metrics.GetSystemMetrics.73	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.74	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.75	OK	1	kept	v5.2: 1 | v5.1: 1 | v6.0: 1 | v10.0: 1
+q1440.metrics.GetSystemMetrics.76	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.77	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.78	OK	1	kept	v5.2: 1024 | v5.1: 1024 | v6.0: 1024 | v10.0: 1024
+q1440.metrics.GetSystemMetrics.79	OK	1	kept	v5.2: 768 | v5.1: 768 | v6.0: 768 | v10.0: 768
+q1440.metrics.GetSystemMetrics.80	OK	1	kept	v5.2: 1 | v5.1: 1 | v6.0: 1 | v10.0: 1
+q1440.metrics.GetSystemMetrics.81	OK	1	kept	v5.2: 1 | v5.1: 1 | v6.0: 1 | v10.0: 1
+q1440.metrics.GetSystemMetrics.82	OK	1	kept	v5.2: 1 | v5.1: 1 | v6.0: 1 | v10.0: 1
+q1440.metrics.GetSystemMetrics.83	OK	1	kept	v5.2: 1 | v5.1: 1 | v6.0: 1 | v10.0: 1
+q1440.metrics.GetSystemMetrics.84	OK	1	kept	v5.2: 1 | v5.1: 1 | v6.0: 1 | v10.0: 1
+q1440.metrics.GetSystemMetrics.85	OK	1	kept	v5.2: 4 | v5.1: 4 | v6.0: 4 | v10.0: 4
+q1440.metrics.GetSystemMetrics.86	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.87	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.88	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.89	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.90	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.91	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.92	OK	0	kept	v5.2: 0 | v5.1: 0 | v6.0: 4 | v10.0: 4
+q1440.metrics.GetSystemMetrics.93	OK	1	kept	v5.2: 7244 | v5.1: 7244 | v6.0: 7244 | v10.0: 7244
+q1440.metrics.GetSystemMetrics.94	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.95	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.96	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.97	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.98	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.GetSystemMetrics.99	OK	1	kept	v5.2: 0 | v5.1: 0 | v6.0: 0 | v10.0: 0
+q1440.metrics.SPI_GETNONCLIENTMETRICS.500	OK	0	kept	v5.2: 1/-1 border=5 caption=36x22 smcaption=22x22 padded=-1 | v5.1: 1/-1 border=5 caption=36x22 smcaption=22x22 padded=-1 | v6.0: 1/-1 border=1 caption=36x22 smcaption=22x22 padded=-1 | v10.0: 1/-1 border=1 caption=36x22 smcaption=22x22 padded=-1
+q1440.metrics.SPI_GETNONCLIENTMETRICS.500.scroll_menu	OK	1	kept	v5.2: scroll=17x17 menu=19x19 | v5.1: scroll=17x17 menu=19x19 | v6.0: scroll=17x17 menu=19x19 | v10.0: scroll=17x17 menu=19x19
+q1440.metrics.GetTextMetricsW.lfCaptionFont.500	OK	1	kept	v5.2: ave=6 height=15 lfHeight=-12 lfWeight=400 face=Segoe UI | v5.1: ave=6 height=15 lfHeight=-12 lfWeight=400 face=Segoe UI | v6.0: ave=6 height=15 lfHeight=-12 lfWeight=400 face=Segoe UI | v10.0: ave=6 height=15 lfHeight=-12 lfWeight=400 face=Segoe UI
+q1440.metrics.SPI_GETNONCLIENTMETRICS.504	OK	0	kept	v5.2: 1/-1 border=5 caption=36x22 smcaption=22x22 padded=0 | v5.1: 1/-1 border=5 caption=36x22 smcaption=22x22 padded=0 | v6.0: 1/-1 border=1 caption=36x22 smcaption=22x22 padded=4 | v10.0: 1/-1 border=1 caption=36x22 smcaption=22x22 padded=4
+q1440.metrics.SPI_GETNONCLIENTMETRICS.504.scroll_menu	OK	1	kept	v5.2: scroll=17x17 menu=19x19 | v5.1: scroll=17x17 menu=19x19 | v6.0: scroll=17x17 menu=19x19 | v10.0: scroll=17x17 menu=19x19
+q1440.metrics.GetTextMetricsW.lfCaptionFont.504	OK	1	kept	v5.2: ave=6 height=15 lfHeight=-12 lfWeight=400 face=Segoe UI | v5.1: ave=6 height=15 lfHeight=-12 lfWeight=400 face=Segoe UI | v6.0: ave=6 height=15 lfHeight=-12 lfWeight=400 face=Segoe UI | v10.0: ave=6 height=15 lfHeight=-12 lfWeight=400 face=Segoe UI
+q1440.metrics.AdjustWindowRectEx.WS_OVERLAPPEDWINDOW	OK	1	kept	v5.2: -8,-31,8,8 | v5.1: -8,-31,8,8 | v6.0: -8,-31,8,8 | v10.0: -8,-31,8,8
+q1440.metrics.WM_GETMINMAXINFO.WS_OVERLAPPEDWINDOW	OK	1	kept	v5.2: min=136x39 max=1044x788 maxsize=1040x784 maxpos=-8,-8 | v5.1: min=136x39 max=1044x788 maxsize=1040x784 maxpos=-8,-8 | v6.0: min=136x39 max=1044x788 maxsize=1040x784 maxpos=-8,-8 | v10.0: min=136x39 max=1044x788 maxsize=1040x784 maxpos=-8,-8
+q1440.metrics.after_MoveWindow_1x1.WS_OVERLAPPEDWINDOW	OK	1	kept	v5.2: window=136x39 client=120x0 | v5.1: window=136x39 client=120x0 | v6.0: window=136x39 client=120x0 | v10.0: window=136x39 client=120x0
+q1440.metrics.AdjustWindowRectEx.WS_CAPTION	OK	0	kept	v5.2: -3,-26,3,3 | v5.1: -3,-26,3,3 | v6.0: -8,-31,8,8 | v10.0: -8,-31,8,8
+q1440.metrics.WM_GETMINMAXINFO.WS_CAPTION	OK	0	kept	v5.2: min=136x39 max=1044x788 maxsize=1030x774 maxpos=-3,-3 | v5.1: min=136x39 max=1044x788 maxsize=1030x774 maxpos=-3,-3 | v6.0: min=136x39 max=1044x788 maxsize=1040x784 maxpos=-8,-8 | v10.0: min=136x39 max=1044x788 maxsize=1040x784 maxpos=-8,-8
+q1440.metrics.after_MoveWindow_1x1.WS_CAPTION	OK	0	kept	v5.2: window=136x39 client=130x10 | v5.1: window=136x39 client=130x10 | v6.0: window=136x39 client=120x0 | v10.0: window=136x39 client=120x0
+q1440.metrics.AdjustWindowRectEx.WS_THICKFRAME	OK	1	kept	v5.2: -7,-7,7,7 | v5.1: -7,-7,7,7 | v6.0: -7,-7,7,7 | v10.0: -7,-7,7,7
+q1440.metrics.WM_GETMINMAXINFO.WS_THICKFRAME	OK	1	kept	v5.2: min=136x39 max=1044x788 maxsize=1040x784 maxpos=-8,-8 | v5.1: min=136x39 max=1044x788 maxsize=1040x784 maxpos=-8,-8 | v6.0: min=136x39 max=1044x788 maxsize=1040x784 maxpos=-8,-8 | v10.0: min=136x39 max=1044x788 maxsize=1040x784 maxpos=-8,-8
+q1440.metrics.after_MoveWindow_1x1.WS_THICKFRAME	OK	1	kept	v5.2: window=136x39 client=120x0 | v5.1: window=136x39 client=120x0 | v6.0: window=136x39 client=120x0 | v10.0: window=136x39 client=120x0
+q1440.metrics.AdjustWindowRectEx.WS_OVERLAPPEDWINDOW.WS_EX_TOOLWINDOW	OK	1	kept	v5.2: -8,-31,8,8 | v5.1: -8,-31,8,8 | v6.0: -8,-31,8,8 | v10.0: -8,-31,8,8
+q1440.metrics.WM_GETMINMAXINFO.WS_OVERLAPPEDWINDOW.WS_EX_TOOLWINDOW	OK	1	kept	v5.2: min=16x16 max=1044x788 maxsize=1040x784 maxpos=-8,-8 | v5.1: min=16x16 max=1044x788 maxsize=1040x784 maxpos=-8,-8 | v6.0: min=16x16 max=1044x788 maxsize=1040x784 maxpos=-8,-8 | v10.0: min=16x16 max=1044x788 maxsize=1040x784 maxpos=-8,-8
+q1440.metrics.after_MoveWindow_1x1.WS_OVERLAPPEDWINDOW.WS_EX_TOOLWIND	OK	1	kept	v5.2: window=42x39 client=26x0 | v5.1: window=42x39 client=26x0 | v6.0: window=42x39 client=26x0 | v10.0: window=42x39 client=26x0
+q1440.metrics.SPI_GETMINIMIZEDMETRICS	OK	1	kept	v5.2: 1 width=154 horz=0 vert=0 arrange=8 | v5.1: 1 width=154 horz=0 vert=0 arrange=8 | v6.0: 1 width=154 horz=0 vert=0 arrange=8 | v10.0: 1 width=154 horz=0 vert=0 arrange=8
+q1440.metrics.end	INFO	-	-	starts=1
+q1440.manifest.write	OK	1	kept	complete=1
+q1440.manifest.end	INFO	-	-	starts=1
+q1440.exstyle.aware.child.hidden.NRB_LAYERED_TRANSPARENT.set_0	OK	0	87	window=1/0 returned=0 style: before=280020 afterwards=200020
+q1440.exstyle.aware.child.hidden.NRB_LAYERED_TRANSPARENT.set_NRB_TRANSPARENT	OK	2621472	6	window=1/0 returned=280020 style: before=280020 afterwards=200020
+q1440.exstyle.aware.child.hidden.NRB_LAYERED_TRANSPARENT.set_NRB	OK	2621472	6	window=1/0 returned=280020 style: before=280020 afterwards=200000
+q1440.exstyle.aware.child.hidden.NRB_LAYERED_TRANSPARENT.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=280020 afterwards=200020
+q1440.exstyle.aware.child.hidden.NRB_LAYERED_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	2621472	6	window=1/0 returned=280020 style: before=280020 afterwards=280020
+q1440.exstyle.aware.child.hidden.NRB_TRANSPARENT.set_0	OK	0	87	window=1/0 returned=0 style: before=200020 afterwards=200020
+q1440.exstyle.aware.child.hidden.NRB_TRANSPARENT.set_NRB_TRANSPARENT	OK	2097184	6	window=1/0 returned=200020 style: before=200020 afterwards=200020
+q1440.exstyle.aware.child.hidden.NRB_TRANSPARENT.set_NRB	OK	2097184	6	window=1/0 returned=200020 style: before=200020 afterwards=200000
+q1440.exstyle.aware.child.hidden.NRB_TRANSPARENT.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=200020 afterwards=200020
+q1440.exstyle.aware.child.hidden.NRB_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	2097184	6	window=1/0 returned=200020 style: before=200020 afterwards=280020
+q1440.exstyle.aware.child.hidden.NRB_LAYERED.set_0	OK	0	87	window=1/0 returned=0 style: before=280000 afterwards=200000
+q1440.exstyle.aware.child.hidden.NRB_LAYERED.set_NRB_TRANSPARENT	OK	2621440	6	window=1/0 returned=280000 style: before=280000 afterwards=200020
+q1440.exstyle.aware.child.hidden.NRB_LAYERED.set_NRB	OK	2621440	6	window=1/0 returned=280000 style: before=280000 afterwards=200000
+q1440.exstyle.aware.child.hidden.NRB_LAYERED.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=280000 afterwards=200000
+q1440.exstyle.aware.child.hidden.NRB_LAYERED.set_NRB_LAYERED_TRANSPARENT	OK	2621440	6	window=1/0 returned=280000 style: before=280000 afterwards=280020
+q1440.exstyle.aware.child.hidden.NRB.set_0	OK	0	87	window=1/0 returned=0 style: before=200000 afterwards=200000
+q1440.exstyle.aware.child.hidden.NRB.set_NRB_TRANSPARENT	OK	2097152	6	window=1/0 returned=200000 style: before=200000 afterwards=200020
+q1440.exstyle.aware.child.hidden.NRB.set_NRB	OK	2097152	6	window=1/0 returned=200000 style: before=200000 afterwards=200000
+q1440.exstyle.aware.child.hidden.NRB.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=200000 afterwards=200000
+q1440.exstyle.aware.child.hidden.NRB.set_NRB_LAYERED_TRANSPARENT	OK	2097152	6	window=1/0 returned=200000 style: before=200000 afterwards=280020
+q1440.exstyle.aware.child.hidden.LAYERED_TRANSPARENT.set_0	OK	524320	6	window=1/0 returned=80020 style: before=80020 afterwards=0
+q1440.exstyle.aware.child.hidden.LAYERED_TRANSPARENT.set_NRB_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=80020 afterwards=20
+q1440.exstyle.aware.child.hidden.LAYERED_TRANSPARENT.set_NRB	OK	0	87	window=1/0 returned=0 style: before=80020 afterwards=20
+q1440.exstyle.aware.child.hidden.LAYERED_TRANSPARENT.set_TRANSPARENT	OK	524320	6	window=1/0 returned=80020 style: before=80020 afterwards=20
+q1440.exstyle.aware.child.hidden.LAYERED_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=80020 afterwards=80020
+q1440.exstyle.aware.child.hidden.none.set_0	OK	0	6	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.aware.child.hidden.none.set_NRB_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.aware.child.hidden.none.set_NRB	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.aware.child.hidden.none.set_TRANSPARENT	OK	0	6	window=1/0 returned=0 style: before=0 afterwards=20
+q1440.exstyle.aware.child.hidden.none.set_NRB_LAYERED_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=80000
+q1440.exstyle.aware.child.visible.NRB_LAYERED_TRANSPARENT.set_0	OK	0	87	window=1/0 returned=0 style: before=280020 afterwards=200020
+q1440.exstyle.aware.child.visible.NRB_LAYERED_TRANSPARENT.set_NRB_TRANSPARENT	OK	2621472	6	window=1/0 returned=280020 style: before=280020 afterwards=200020
+q1440.exstyle.aware.child.visible.NRB_LAYERED_TRANSPARENT.set_NRB	OK	2621472	6	window=1/0 returned=280020 style: before=280020 afterwards=200000
+q1440.exstyle.aware.child.visible.NRB_LAYERED_TRANSPARENT.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=280020 afterwards=200020
+q1440.exstyle.aware.child.visible.NRB_LAYERED_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	2621472	6	window=1/0 returned=280020 style: before=280020 afterwards=280020
+q1440.exstyle.aware.child.visible.NRB_TRANSPARENT.set_0	OK	0	87	window=1/0 returned=0 style: before=200020 afterwards=200020
+q1440.exstyle.aware.child.visible.NRB_TRANSPARENT.set_NRB_TRANSPARENT	OK	2097184	6	window=1/0 returned=200020 style: before=200020 afterwards=200020
+q1440.exstyle.aware.child.visible.NRB_TRANSPARENT.set_NRB	OK	2097184	6	window=1/0 returned=200020 style: before=200020 afterwards=200000
+q1440.exstyle.aware.child.visible.NRB_TRANSPARENT.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=200020 afterwards=200020
+q1440.exstyle.aware.child.visible.NRB_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	2097184	6	window=1/0 returned=200020 style: before=200020 afterwards=280020
+q1440.exstyle.aware.child.visible.NRB_LAYERED.set_0	OK	0	87	window=1/0 returned=0 style: before=280000 afterwards=200000
+q1440.exstyle.aware.child.visible.NRB_LAYERED.set_NRB_TRANSPARENT	OK	2621440	6	window=1/0 returned=280000 style: before=280000 afterwards=200020
+q1440.exstyle.aware.child.visible.NRB_LAYERED.set_NRB	OK	2621440	6	window=1/0 returned=280000 style: before=280000 afterwards=200000
+q1440.exstyle.aware.child.visible.NRB_LAYERED.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=280000 afterwards=200000
+q1440.exstyle.aware.child.visible.NRB_LAYERED.set_NRB_LAYERED_TRANSPARENT	OK	2621440	6	window=1/0 returned=280000 style: before=280000 afterwards=280020
+q1440.exstyle.aware.child.visible.NRB.set_0	OK	0	87	window=1/0 returned=0 style: before=200000 afterwards=200000
+q1440.exstyle.aware.child.visible.NRB.set_NRB_TRANSPARENT	OK	2097152	6	window=1/0 returned=200000 style: before=200000 afterwards=200020
+q1440.exstyle.aware.child.visible.NRB.set_NRB	OK	2097152	6	window=1/0 returned=200000 style: before=200000 afterwards=200000
+q1440.exstyle.aware.child.visible.NRB.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=200000 afterwards=200000
+q1440.exstyle.aware.child.visible.NRB.set_NRB_LAYERED_TRANSPARENT	OK	2097152	6	window=1/0 returned=200000 style: before=200000 afterwards=280020
+q1440.exstyle.aware.child.visible.LAYERED_TRANSPARENT.set_0	OK	524320	6	window=1/0 returned=80020 style: before=80020 afterwards=0
+q1440.exstyle.aware.child.visible.LAYERED_TRANSPARENT.set_NRB_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=80020 afterwards=20
+q1440.exstyle.aware.child.visible.LAYERED_TRANSPARENT.set_NRB	OK	0	87	window=1/0 returned=0 style: before=80020 afterwards=20
+q1440.exstyle.aware.child.visible.LAYERED_TRANSPARENT.set_TRANSPARENT	OK	524320	6	window=1/0 returned=80020 style: before=80020 afterwards=20
+q1440.exstyle.aware.child.visible.LAYERED_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=80020 afterwards=80020
+q1440.exstyle.aware.child.visible.none.set_0	OK	0	6	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.aware.child.visible.none.set_NRB_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.aware.child.visible.none.set_NRB	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.aware.child.visible.none.set_TRANSPARENT	OK	0	6	window=1/0 returned=0 style: before=0 afterwards=20
+q1440.exstyle.aware.child.visible.none.set_NRB_LAYERED_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=80000
+q1440.exstyle.aware.top_level.hidden.NRB_LAYERED_TRANSPARENT.set_0	OK	0	87	window=1/0 returned=0 style: before=280020 afterwards=200020
+q1440.exstyle.aware.top_level.hidden.NRB_LAYERED_TRANSPARENT.set_NRB_TRANSPARENT	OK	2621472	kept	window=1/0 returned=280020 style: before=280020 afterwards=200020
+q1440.exstyle.aware.top_level.hidden.NRB_LAYERED_TRANSPARENT.set_NRB	OK	2621472	kept	window=1/0 returned=280020 style: before=280020 afterwards=200000
+q1440.exstyle.aware.top_level.hidden.NRB_LAYERED_TRANSPARENT.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=280020 afterwards=200020
+q1440.exstyle.aware.top_level.hidden.NRB_LAYERED_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	2621472	kept	window=1/0 returned=280020 style: before=280020 afterwards=280020
+q1440.exstyle.aware.top_level.hidden.NRB_TRANSPARENT.set_0	OK	0	87	window=1/0 returned=0 style: before=200020 afterwards=200020
+q1440.exstyle.aware.top_level.hidden.NRB_TRANSPARENT.set_NRB_TRANSPARENT	OK	2097184	kept	window=1/0 returned=200020 style: before=200020 afterwards=200020
+q1440.exstyle.aware.top_level.hidden.NRB_TRANSPARENT.set_NRB	OK	2097184	kept	window=1/0 returned=200020 style: before=200020 afterwards=200000
+q1440.exstyle.aware.top_level.hidden.NRB_TRANSPARENT.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=200020 afterwards=200020
+q1440.exstyle.aware.top_level.hidden.NRB_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	2097184	kept	window=1/0 returned=200020 style: before=200020 afterwards=280020
+q1440.exstyle.aware.top_level.hidden.NRB_LAYERED.set_0	OK	0	87	window=1/0 returned=0 style: before=280000 afterwards=200000
+q1440.exstyle.aware.top_level.hidden.NRB_LAYERED.set_NRB_TRANSPARENT	OK	2621440	kept	window=1/0 returned=280000 style: before=280000 afterwards=200020
+q1440.exstyle.aware.top_level.hidden.NRB_LAYERED.set_NRB	OK	2621440	kept	window=1/0 returned=280000 style: before=280000 afterwards=200000
+q1440.exstyle.aware.top_level.hidden.NRB_LAYERED.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=280000 afterwards=200000
+q1440.exstyle.aware.top_level.hidden.NRB_LAYERED.set_NRB_LAYERED_TRANSPARENT	OK	2621440	kept	window=1/0 returned=280000 style: before=280000 afterwards=280020
+q1440.exstyle.aware.top_level.hidden.NRB.set_0	OK	0	87	window=1/0 returned=0 style: before=200000 afterwards=200000
+q1440.exstyle.aware.top_level.hidden.NRB.set_NRB_TRANSPARENT	OK	2097152	kept	window=1/0 returned=200000 style: before=200000 afterwards=200020
+q1440.exstyle.aware.top_level.hidden.NRB.set_NRB	OK	2097152	kept	window=1/0 returned=200000 style: before=200000 afterwards=200000
+q1440.exstyle.aware.top_level.hidden.NRB.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=200000 afterwards=200000
+q1440.exstyle.aware.top_level.hidden.NRB.set_NRB_LAYERED_TRANSPARENT	OK	2097152	kept	window=1/0 returned=200000 style: before=200000 afterwards=280020
+q1440.exstyle.aware.top_level.hidden.LAYERED_TRANSPARENT.set_0	OK	524320	kept	window=1/0 returned=80020 style: before=80020 afterwards=0
+q1440.exstyle.aware.top_level.hidden.LAYERED_TRANSPARENT.set_NRB_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=80020 afterwards=20
+q1440.exstyle.aware.top_level.hidden.LAYERED_TRANSPARENT.set_NRB	OK	0	87	window=1/0 returned=0 style: before=80020 afterwards=20
+q1440.exstyle.aware.top_level.hidden.LAYERED_TRANSPARENT.set_TRANSPARENT	OK	524320	kept	window=1/0 returned=80020 style: before=80020 afterwards=20
+q1440.exstyle.aware.top_level.hidden.LAYERED_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=80020 afterwards=80020
+q1440.exstyle.aware.top_level.hidden.none.set_0	OK	0	kept	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.aware.top_level.hidden.none.set_NRB_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.aware.top_level.hidden.none.set_NRB	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.aware.top_level.hidden.none.set_TRANSPARENT	OK	0	kept	window=1/0 returned=0 style: before=0 afterwards=20
+q1440.exstyle.aware.top_level.hidden.none.set_NRB_LAYERED_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=80000
+q1440.exstyle.aware.top_level.visible.NRB_LAYERED_TRANSPARENT.set_0	OK	0	87	window=1/0 returned=0 style: before=280020 afterwards=200020
+q1440.exstyle.aware.top_level.visible.NRB_LAYERED_TRANSPARENT.set_NRB_TRANSPARENT	OK	2621472	kept	window=1/0 returned=280020 style: before=280020 afterwards=200020
+q1440.exstyle.aware.top_level.visible.NRB_LAYERED_TRANSPARENT.set_NRB	OK	2621472	kept	window=1/0 returned=280020 style: before=280020 afterwards=200000
+q1440.exstyle.aware.top_level.visible.NRB_LAYERED_TRANSPARENT.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=280020 afterwards=200020
+q1440.exstyle.aware.top_level.visible.NRB_LAYERED_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	2621472	kept	window=1/0 returned=280020 style: before=280020 afterwards=280020
+q1440.exstyle.aware.top_level.visible.NRB_TRANSPARENT.set_0	OK	0	87	window=1/0 returned=0 style: before=200020 afterwards=200020
+q1440.exstyle.aware.top_level.visible.NRB_TRANSPARENT.set_NRB_TRANSPARENT	OK	2097184	kept	window=1/0 returned=200020 style: before=200020 afterwards=200020
+q1440.exstyle.aware.top_level.visible.NRB_TRANSPARENT.set_NRB	OK	2097184	kept	window=1/0 returned=200020 style: before=200020 afterwards=200000
+q1440.exstyle.aware.top_level.visible.NRB_TRANSPARENT.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=200020 afterwards=200020
+q1440.exstyle.aware.top_level.visible.NRB_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	2097184	kept	window=1/0 returned=200020 style: before=200020 afterwards=280020
+q1440.exstyle.aware.top_level.visible.NRB_LAYERED.set_0	OK	0	87	window=1/0 returned=0 style: before=280000 afterwards=200000
+q1440.exstyle.aware.top_level.visible.NRB_LAYERED.set_NRB_TRANSPARENT	OK	2621440	kept	window=1/0 returned=280000 style: before=280000 afterwards=200020
+q1440.exstyle.aware.top_level.visible.NRB_LAYERED.set_NRB	OK	2621440	kept	window=1/0 returned=280000 style: before=280000 afterwards=200000
+q1440.exstyle.aware.top_level.visible.NRB_LAYERED.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=280000 afterwards=200000
+q1440.exstyle.aware.top_level.visible.NRB_LAYERED.set_NRB_LAYERED_TRANSPARENT	OK	2621440	kept	window=1/0 returned=280000 style: before=280000 afterwards=280020
+q1440.exstyle.aware.top_level.visible.NRB.set_0	OK	0	87	window=1/0 returned=0 style: before=200000 afterwards=200000
+q1440.exstyle.aware.top_level.visible.NRB.set_NRB_TRANSPARENT	OK	2097152	kept	window=1/0 returned=200000 style: before=200000 afterwards=200020
+q1440.exstyle.aware.top_level.visible.NRB.set_NRB	OK	2097152	kept	window=1/0 returned=200000 style: before=200000 afterwards=200000
+q1440.exstyle.aware.top_level.visible.NRB.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=200000 afterwards=200000
+q1440.exstyle.aware.top_level.visible.NRB.set_NRB_LAYERED_TRANSPARENT	OK	2097152	kept	window=1/0 returned=200000 style: before=200000 afterwards=280020
+q1440.exstyle.aware.top_level.visible.LAYERED_TRANSPARENT.set_0	OK	524320	kept	window=1/0 returned=80020 style: before=80020 afterwards=0
+q1440.exstyle.aware.top_level.visible.LAYERED_TRANSPARENT.set_NRB_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=80020 afterwards=20
+q1440.exstyle.aware.top_level.visible.LAYERED_TRANSPARENT.set_NRB	OK	0	87	window=1/0 returned=0 style: before=80020 afterwards=20
+q1440.exstyle.aware.top_level.visible.LAYERED_TRANSPARENT.set_TRANSPARENT	OK	524320	kept	window=1/0 returned=80020 style: before=80020 afterwards=20
+q1440.exstyle.aware.top_level.visible.LAYERED_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=80020 afterwards=80020
+q1440.exstyle.aware.top_level.visible.none.set_0	OK	0	kept	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.aware.top_level.visible.none.set_NRB_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.aware.top_level.visible.none.set_NRB	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.aware.top_level.visible.none.set_TRANSPARENT	OK	0	kept	window=1/0 returned=0 style: before=0 afterwards=20
+q1440.exstyle.aware.top_level.visible.none.set_NRB_LAYERED_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=80000
+q1440.exstyle.aware.end	INFO	-	-	starts=1
+q1440.exstyle.unaware.child.hidden.NRB_LAYERED_TRANSPARENT.set_0	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.hidden.NRB_LAYERED_TRANSPARENT.set_NRB_TRANSPARENT	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.hidden.NRB_LAYERED_TRANSPARENT.set_NRB	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.hidden.NRB_LAYERED_TRANSPARENT.set_TRANSPARENT	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.hidden.NRB_LAYERED_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.hidden.NRB_TRANSPARENT.set_0	OK	0	87	window=1/0 returned=0 style: before=200020 afterwards=200020
+q1440.exstyle.unaware.child.hidden.NRB_TRANSPARENT.set_NRB_TRANSPARENT	OK	2097184	6	window=1/0 returned=200020 style: before=200020 afterwards=200020
+q1440.exstyle.unaware.child.hidden.NRB_TRANSPARENT.set_NRB	OK	2097184	6	window=1/0 returned=200020 style: before=200020 afterwards=200000
+q1440.exstyle.unaware.child.hidden.NRB_TRANSPARENT.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=200020 afterwards=200020
+q1440.exstyle.unaware.child.hidden.NRB_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	0	kept	window=1/0 returned=0 style: before=200020 afterwards=200020
+q1440.exstyle.unaware.child.hidden.NRB_LAYERED.set_0	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.hidden.NRB_LAYERED.set_NRB_TRANSPARENT	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.hidden.NRB_LAYERED.set_NRB	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.hidden.NRB_LAYERED.set_TRANSPARENT	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.hidden.NRB_LAYERED.set_NRB_LAYERED_TRANSPARENT	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.hidden.NRB.set_0	OK	0	87	window=1/0 returned=0 style: before=200000 afterwards=200000
+q1440.exstyle.unaware.child.hidden.NRB.set_NRB_TRANSPARENT	OK	2097152	6	window=1/0 returned=200000 style: before=200000 afterwards=200020
+q1440.exstyle.unaware.child.hidden.NRB.set_NRB	OK	2097152	6	window=1/0 returned=200000 style: before=200000 afterwards=200000
+q1440.exstyle.unaware.child.hidden.NRB.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=200000 afterwards=200000
+q1440.exstyle.unaware.child.hidden.NRB.set_NRB_LAYERED_TRANSPARENT	OK	0	kept	window=1/0 returned=0 style: before=200000 afterwards=200000
+q1440.exstyle.unaware.child.hidden.LAYERED_TRANSPARENT.set_0	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.hidden.LAYERED_TRANSPARENT.set_NRB_TRANSPARENT	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.hidden.LAYERED_TRANSPARENT.set_NRB	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.hidden.LAYERED_TRANSPARENT.set_TRANSPARENT	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.hidden.LAYERED_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.hidden.none.set_0	OK	0	6	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.hidden.none.set_NRB_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.hidden.none.set_NRB	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.hidden.none.set_TRANSPARENT	OK	0	6	window=1/0 returned=0 style: before=0 afterwards=20
+q1440.exstyle.unaware.child.hidden.none.set_NRB_LAYERED_TRANSPARENT	OK	0	kept	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.NRB_LAYERED_TRANSPARENT.set_0	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.NRB_LAYERED_TRANSPARENT.set_NRB_TRANSPARENT	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.NRB_LAYERED_TRANSPARENT.set_NRB	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.NRB_LAYERED_TRANSPARENT.set_TRANSPARENT	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.NRB_LAYERED_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.NRB_TRANSPARENT.set_0	OK	0	87	window=1/0 returned=0 style: before=200020 afterwards=200020
+q1440.exstyle.unaware.child.visible.NRB_TRANSPARENT.set_NRB_TRANSPARENT	OK	2097184	6	window=1/0 returned=200020 style: before=200020 afterwards=200020
+q1440.exstyle.unaware.child.visible.NRB_TRANSPARENT.set_NRB	OK	2097184	6	window=1/0 returned=200020 style: before=200020 afterwards=200000
+q1440.exstyle.unaware.child.visible.NRB_TRANSPARENT.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=200020 afterwards=200020
+q1440.exstyle.unaware.child.visible.NRB_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	0	kept	window=1/0 returned=0 style: before=200020 afterwards=200020
+q1440.exstyle.unaware.child.visible.NRB_LAYERED.set_0	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.NRB_LAYERED.set_NRB_TRANSPARENT	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.NRB_LAYERED.set_NRB	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.NRB_LAYERED.set_TRANSPARENT	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.NRB_LAYERED.set_NRB_LAYERED_TRANSPARENT	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.NRB.set_0	OK	0	87	window=1/0 returned=0 style: before=200000 afterwards=200000
+q1440.exstyle.unaware.child.visible.NRB.set_NRB_TRANSPARENT	OK	2097152	6	window=1/0 returned=200000 style: before=200000 afterwards=200020
+q1440.exstyle.unaware.child.visible.NRB.set_NRB	OK	2097152	6	window=1/0 returned=200000 style: before=200000 afterwards=200000
+q1440.exstyle.unaware.child.visible.NRB.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=200000 afterwards=200000
+q1440.exstyle.unaware.child.visible.NRB.set_NRB_LAYERED_TRANSPARENT	OK	0	kept	window=1/0 returned=0 style: before=200000 afterwards=200000
+q1440.exstyle.unaware.child.visible.LAYERED_TRANSPARENT.set_0	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.LAYERED_TRANSPARENT.set_NRB_TRANSPARENT	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.LAYERED_TRANSPARENT.set_NRB	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.LAYERED_TRANSPARENT.set_TRANSPARENT	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.LAYERED_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	0	1400	window=0/DEADBEEF returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.none.set_0	OK	0	6	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.none.set_NRB_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.none.set_NRB	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.child.visible.none.set_TRANSPARENT	OK	0	6	window=1/0 returned=0 style: before=0 afterwards=20
+q1440.exstyle.unaware.child.visible.none.set_NRB_LAYERED_TRANSPARENT	OK	0	kept	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.top_level.hidden.NRB_LAYERED_TRANSPARENT.set_0	OK	0	87	window=1/0 returned=0 style: before=280020 afterwards=200020
+q1440.exstyle.unaware.top_level.hidden.NRB_LAYERED_TRANSPARENT.set_NRB_TRANSPARENT	OK	2621472	kept	window=1/0 returned=280020 style: before=280020 afterwards=200020
+q1440.exstyle.unaware.top_level.hidden.NRB_LAYERED_TRANSPARENT.set_NRB	OK	2621472	kept	window=1/0 returned=280020 style: before=280020 afterwards=200000
+q1440.exstyle.unaware.top_level.hidden.NRB_LAYERED_TRANSPARENT.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=280020 afterwards=200020
+q1440.exstyle.unaware.top_level.hidden.NRB_LAYERED_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	2621472	kept	window=1/0 returned=280020 style: before=280020 afterwards=280020
+q1440.exstyle.unaware.top_level.hidden.NRB_TRANSPARENT.set_0	OK	0	87	window=1/0 returned=0 style: before=200020 afterwards=200020
+q1440.exstyle.unaware.top_level.hidden.NRB_TRANSPARENT.set_NRB_TRANSPARENT	OK	2097184	kept	window=1/0 returned=200020 style: before=200020 afterwards=200020
+q1440.exstyle.unaware.top_level.hidden.NRB_TRANSPARENT.set_NRB	OK	2097184	kept	window=1/0 returned=200020 style: before=200020 afterwards=200000
+q1440.exstyle.unaware.top_level.hidden.NRB_TRANSPARENT.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=200020 afterwards=200020
+q1440.exstyle.unaware.top_level.hidden.NRB_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	2097184	kept	window=1/0 returned=200020 style: before=200020 afterwards=280020
+q1440.exstyle.unaware.top_level.hidden.NRB_LAYERED.set_0	OK	0	87	window=1/0 returned=0 style: before=280000 afterwards=200000
+q1440.exstyle.unaware.top_level.hidden.NRB_LAYERED.set_NRB_TRANSPARENT	OK	2621440	kept	window=1/0 returned=280000 style: before=280000 afterwards=200020
+q1440.exstyle.unaware.top_level.hidden.NRB_LAYERED.set_NRB	OK	2621440	kept	window=1/0 returned=280000 style: before=280000 afterwards=200000
+q1440.exstyle.unaware.top_level.hidden.NRB_LAYERED.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=280000 afterwards=200000
+q1440.exstyle.unaware.top_level.hidden.NRB_LAYERED.set_NRB_LAYERED_TRANSPARENT	OK	2621440	kept	window=1/0 returned=280000 style: before=280000 afterwards=280020
+q1440.exstyle.unaware.top_level.hidden.NRB.set_0	OK	0	87	window=1/0 returned=0 style: before=200000 afterwards=200000
+q1440.exstyle.unaware.top_level.hidden.NRB.set_NRB_TRANSPARENT	OK	2097152	kept	window=1/0 returned=200000 style: before=200000 afterwards=200020
+q1440.exstyle.unaware.top_level.hidden.NRB.set_NRB	OK	2097152	kept	window=1/0 returned=200000 style: before=200000 afterwards=200000
+q1440.exstyle.unaware.top_level.hidden.NRB.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=200000 afterwards=200000
+q1440.exstyle.unaware.top_level.hidden.NRB.set_NRB_LAYERED_TRANSPARENT	OK	2097152	kept	window=1/0 returned=200000 style: before=200000 afterwards=280020
+q1440.exstyle.unaware.top_level.hidden.LAYERED_TRANSPARENT.set_0	OK	524320	kept	window=1/0 returned=80020 style: before=80020 afterwards=0
+q1440.exstyle.unaware.top_level.hidden.LAYERED_TRANSPARENT.set_NRB_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=80020 afterwards=20
+q1440.exstyle.unaware.top_level.hidden.LAYERED_TRANSPARENT.set_NRB	OK	0	87	window=1/0 returned=0 style: before=80020 afterwards=20
+q1440.exstyle.unaware.top_level.hidden.LAYERED_TRANSPARENT.set_TRANSPARENT	OK	524320	kept	window=1/0 returned=80020 style: before=80020 afterwards=20
+q1440.exstyle.unaware.top_level.hidden.LAYERED_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=80020 afterwards=80020
+q1440.exstyle.unaware.top_level.hidden.none.set_0	OK	0	kept	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.top_level.hidden.none.set_NRB_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.top_level.hidden.none.set_NRB	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.top_level.hidden.none.set_TRANSPARENT	OK	0	kept	window=1/0 returned=0 style: before=0 afterwards=20
+q1440.exstyle.unaware.top_level.hidden.none.set_NRB_LAYERED_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=80000
+q1440.exstyle.unaware.top_level.visible.NRB_LAYERED_TRANSPARENT.set_0	OK	0	87	window=1/0 returned=0 style: before=280020 afterwards=200020
+q1440.exstyle.unaware.top_level.visible.NRB_LAYERED_TRANSPARENT.set_NRB_TRANSPARENT	OK	2621472	kept	window=1/0 returned=280020 style: before=280020 afterwards=200020
+q1440.exstyle.unaware.top_level.visible.NRB_LAYERED_TRANSPARENT.set_NRB	OK	2621472	kept	window=1/0 returned=280020 style: before=280020 afterwards=200000
+q1440.exstyle.unaware.top_level.visible.NRB_LAYERED_TRANSPARENT.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=280020 afterwards=200020
+q1440.exstyle.unaware.top_level.visible.NRB_LAYERED_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	2621472	kept	window=1/0 returned=280020 style: before=280020 afterwards=280020
+q1440.exstyle.unaware.top_level.visible.NRB_TRANSPARENT.set_0	OK	0	87	window=1/0 returned=0 style: before=200020 afterwards=200020
+q1440.exstyle.unaware.top_level.visible.NRB_TRANSPARENT.set_NRB_TRANSPARENT	OK	2097184	kept	window=1/0 returned=200020 style: before=200020 afterwards=200020
+q1440.exstyle.unaware.top_level.visible.NRB_TRANSPARENT.set_NRB	OK	2097184	kept	window=1/0 returned=200020 style: before=200020 afterwards=200000
+q1440.exstyle.unaware.top_level.visible.NRB_TRANSPARENT.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=200020 afterwards=200020
+q1440.exstyle.unaware.top_level.visible.NRB_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	2097184	kept	window=1/0 returned=200020 style: before=200020 afterwards=280020
+q1440.exstyle.unaware.top_level.visible.NRB_LAYERED.set_0	OK	0	87	window=1/0 returned=0 style: before=280000 afterwards=200000
+q1440.exstyle.unaware.top_level.visible.NRB_LAYERED.set_NRB_TRANSPARENT	OK	2621440	kept	window=1/0 returned=280000 style: before=280000 afterwards=200020
+q1440.exstyle.unaware.top_level.visible.NRB_LAYERED.set_NRB	OK	2621440	kept	window=1/0 returned=280000 style: before=280000 afterwards=200000
+q1440.exstyle.unaware.top_level.visible.NRB_LAYERED.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=280000 afterwards=200000
+q1440.exstyle.unaware.top_level.visible.NRB_LAYERED.set_NRB_LAYERED_TRANSPARENT	OK	2621440	kept	window=1/0 returned=280000 style: before=280000 afterwards=280020
+q1440.exstyle.unaware.top_level.visible.NRB.set_0	OK	0	87	window=1/0 returned=0 style: before=200000 afterwards=200000
+q1440.exstyle.unaware.top_level.visible.NRB.set_NRB_TRANSPARENT	OK	2097152	kept	window=1/0 returned=200000 style: before=200000 afterwards=200020
+q1440.exstyle.unaware.top_level.visible.NRB.set_NRB	OK	2097152	kept	window=1/0 returned=200000 style: before=200000 afterwards=200000
+q1440.exstyle.unaware.top_level.visible.NRB.set_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=200000 afterwards=200000
+q1440.exstyle.unaware.top_level.visible.NRB.set_NRB_LAYERED_TRANSPARENT	OK	2097152	kept	window=1/0 returned=200000 style: before=200000 afterwards=280020
+q1440.exstyle.unaware.top_level.visible.LAYERED_TRANSPARENT.set_0	OK	524320	kept	window=1/0 returned=80020 style: before=80020 afterwards=0
+q1440.exstyle.unaware.top_level.visible.LAYERED_TRANSPARENT.set_NRB_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=80020 afterwards=20
+q1440.exstyle.unaware.top_level.visible.LAYERED_TRANSPARENT.set_NRB	OK	0	87	window=1/0 returned=0 style: before=80020 afterwards=20
+q1440.exstyle.unaware.top_level.visible.LAYERED_TRANSPARENT.set_TRANSPARENT	OK	524320	kept	window=1/0 returned=80020 style: before=80020 afterwards=20
+q1440.exstyle.unaware.top_level.visible.LAYERED_TRANSPARENT.set_NRB_LAYERED_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=80020 afterwards=80020
+q1440.exstyle.unaware.top_level.visible.none.set_0	OK	0	kept	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.top_level.visible.none.set_NRB_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.top_level.visible.none.set_NRB	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=0
+q1440.exstyle.unaware.top_level.visible.none.set_TRANSPARENT	OK	0	kept	window=1/0 returned=0 style: before=0 afterwards=20
+q1440.exstyle.unaware.top_level.visible.none.set_NRB_LAYERED_TRANSPARENT	OK	0	87	window=1/0 returned=0 style: before=0 afterwards=80000
+q1440.exstyle.unaware.end	INFO	-	-	starts=1
+q1440.child.unaware.setup	INFO	-	-	GetVersionEx=6.2 (10.0: this program has a manifest for Windows 10)
+q1440.child.unaware.same_process.parent_plain.plain	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=0; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=0; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.unaware.same_process.parent_plain.style	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=200000; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=200000; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.unaware.same_process.parent_plain.style_set_after_creation	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=0; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=0; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.unaware.same_process.parent_plain.style_cleared_after_creation	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=200000; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=200000; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.unaware.same_process.parent_plain.layered.attributes	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.same_process.parent_plain.layered_and_style.attributes	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.same_process.parent_plain.layered.UpdateLayeredWindow	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.same_process.parent_plain.layered_and_style.UpdateLayeredWindow	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.same_process.parent_plain.layered.no_attributes	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.same_process.parent_style.plain	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=0; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=0; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.same_process.parent_style.style	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=200000; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=200000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.same_process.parent_style.style_set_after_creation	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=0; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=0; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.same_process.parent_style.style_cleared_after_creation	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=200000; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=200000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.same_process.parent_style.layered.attributes	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.same_process.parent_style.layered_and_style.attributes	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.same_process.parent_style.layered.UpdateLayeredWindow	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.same_process.parent_style.layered_and_style.UpdateLayeredWindow	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.same_process.parent_style.layered.no_attributes	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.other_process.parent_plain.plain	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=0; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=0; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.unaware.other_process.parent_plain.style	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=200000; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=200000; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.unaware.other_process.parent_plain.style_set_after_creation	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=0; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=0; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.unaware.other_process.parent_plain.style_cleared_after_creation	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=200000; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=200000; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.unaware.other_process.parent_plain.layered.attributes	OK	0	kept	parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.other_process.parent_plain.layered_and_style.attributes	OK	0	kept	parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.other_process.parent_plain.layered.UpdateLayeredWindow	OK	0	kept	parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.other_process.parent_plain.layered_and_style.UpdateLayeredWindow	OK	0	kept	parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.other_process.parent_plain.layered.no_attributes	OK	0	kept	parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.other_process.parent_style.plain	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=0; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=0; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.other_process.parent_style.style	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=200000; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=200000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.other_process.parent_style.style_set_after_creation	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=0; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=0; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.other_process.parent_style.style_cleared_after_creation	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=200000; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=200000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.other_process.parent_style.layered.attributes	OK	0	kept	parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.other_process.parent_style.layered_and_style.attributes	OK	0	kept	parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.other_process.parent_style.layered.UpdateLayeredWindow	TIMEOUT	-	-	-
+q1440.child.unaware.end	TIMEOUT	-	-	the group's time is over

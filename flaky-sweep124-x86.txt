@@ -1,0 +1,17 @@
+q1440.age.InternetSetCookieA.expires=Thu, 01-Jan-1998 00:00:00 GMT; max-age=1000.new
+q1440.age.InternetSetCookieA.expires=Thu, 01-Jan-1998 00:00:00 GMT; max-age=1000.replaces
+q1440.age.InternetSetCookieA.max-age=-1; max-age=1000.new
+q1440.age.InternetSetCookieA.max-age=-1; max-age=1000.replaces
+q1440.age.InternetSetCookieA.max-age="-1".new
+q1440.age.InternetSetCookieA.max-age="-1".replaces
+q1440.age.InternetSetCookieA.max-age="0".new
+q1440.age.InternetSetCookieA.max-age="0".replaces
+q1440.age.InternetSetCookieA.max-age=1000; expires=Thu, 01-Jan-1998 00:00:00 GMT.new
+q1440.age.InternetSetCookieA.max-age=1000; expires=Thu, 01-Jan-1998 00:00:00 GMT.replaces
+q1440.age.InternetSetCookieA.max-age=1x.new
+q1440.age.InternetSetCookieA.max-age=1x.replaces
+q1440.import.no_dot.empty
+q1440.import.no_dot.false
+q1440.import.no_dot.FALSE
+q1440.import.no_dot.other_word
+q1440.import.no_dot.TRUE

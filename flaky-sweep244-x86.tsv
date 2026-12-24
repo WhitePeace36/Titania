@@ -1,0 +1,12 @@
+1	q1440.log.187	OK	0	kept	1 moved under the cursor       E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] | focus:parent
+2	q1440.log.187	OK	0	kept	1 moved under the cursor       E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] E:mouse57,47 | focus:parent
+3	q1440.log.187	OK	0	kept	1 moved under the cursor       E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] E:mouse57,47 | focus:parent
+1	q1440.log.188	OK	0	kept	FAIL D:\a\Titania\Titania\tools\win_probe\embedded_paint.inc:221: moved under the cursor, other process:
+2	q1440.log.188	OK	0	kept	FAIL D:\a\Titania\Titania\tools\win_probe\embedded_paint.inc:223: moved under the cursor: a child of another process differs from one of this process:
+3	q1440.log.188	OK	0	kept	FAIL D:\a\Titania\Titania\tools\win_probe\embedded_paint.inc:223: moved under the cursor: a child of another process differs from one of this process:
+1	q1440.log.189	OK	0	kept	   got  E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] 
+2	q1440.log.189	OK	0	kept	   got  E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] E:mouse57,47 
+3	q1440.log.189	OK	0	kept	   got  E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] E:mouse57,47 
+1	q1440.log.190	OK	0	kept	   want E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] E:mouse57,47  (error 0)
+2	q1440.log.190	OK	0	kept	   want E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0]  (error 0)
+3	q1440.log.190	OK	0	kept	   want E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0]  (error 0)

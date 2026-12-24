@@ -1,0 +1,208 @@
+#oracle v2 suite=q1440disk2 ptr=8 groups=5
+q1440.disk2_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.disk2_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.disk2_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.disk2_env.end	INFO	-	-	starts=1
+q1440.hives.setup	INFO	-	-	RegSaveKeyEx=0,0
+q1440.hives.load.first	OK	0	kept	first_load=0 value_there=100
+q1440.hives.load.loaded.other_name.same_process	OK	32	kept	first_load=0 value_there=-2
+q1440.hives.load.loaded.other_name.second_process	OK	32	0	first_load=0 value_there=-2
+q1440.hives.load.loaded.same_name.same_file	OK	0	kept	first_load=0 value_there=100
+q1440.hives.load.loaded.same_name.other_file	OK	5	kept	first_load=0 value_there=100
+q1440.hives.load.loaded.under_HKLM	OK	32	kept	first_load=0 value_there=-2
+q1440.hives.load.loaded.RegLoadAppKey	OK	32	kept	first_load=0 value_there=0
+q1440.hives.load.loaded.RegLoadAppKey.second_process	OK	32	0	first_load=0 value_there=0
+q1440.hives.load.app_loaded.RegLoadKey	OK	32	kept	first_load=0 value_there=-2
+q1440.hives.load.app_loaded.RegLoadKey.second_process	OK	32	0	first_load=0 value_there=-2
+q1440.hives.load.app_loaded.RegLoadAppKey.same_process	OK	0	kept	first_load=0 value_there=100
+q1440.hives.load.app_loaded.RegLoadAppKey.second_process	OK	0	0	first_load=0 value_there=0
+q1440.hives.load.app_loaded_exclusive.RegLoadAppKey.same_process	OK	32	kept	first_load=0 value_there=0
+q1440.hives.load.app_loaded_exclusive.RegLoadAppKey.second_process	OK	32	0	first_load=0 value_there=0
+q1440.hives.load.app_loaded.RegLoadAppKey_exclusive	OK	32	kept	first_load=0 value_there=0
+q1440.hives.load.missing_file	OK	0	kept	first_load=0 value_there=0
+q1440.hives.load.text_file	OK	1016	kept	first_load=0 value_there=0
+q1440.hives.load.empty_file	OK	0	kept	first_load=0 value_there=0
+q1440.hives.load.bad_name.backslash	OK	2	kept	first_load=0 value_there=0
+q1440.hives.load.root_is_a_subkey	OK	5	kept	first_load=0 value_there=0
+q1440.hives.file_of_a_loaded_hive.CreateFileW.read_share_all	OK	0	32	-
+q1440.hives.file_of_a_loaded_hive.CreateFileW.attributes_only	OK	1	0	-
+q1440.hives.file_of_a_loaded_hive.DeleteFileW	OK	0	32	-
+q1440.hives.file_of_a_loaded_hive.MoveFileW	OK	0	32	-
+q1440.hives.file_of_a_loaded_hive.CopyFileW.from	OK	0	32	-
+q1440.hives.file_of_a_loaded_hive.CopyFileW.onto	OK	0	32	-
+q1440.hives.unload.normal	OK	0	kept	hive_still_there=-2 holder_reads=0 own_handle_reads=0 unload_afterwards=87
+q1440.hives.unload.own_handle_to_root	OK	5	kept	hive_still_there=100 holder_reads=0 own_handle_reads=100 unload_afterwards=0
+q1440.hives.unload.own_handle_to_subkey	OK	5	kept	hive_still_there=100 holder_reads=0 own_handle_reads=100 unload_afterwards=0
+q1440.hives.unload.other_process_holds_root	OK	5	kept	hive_still_there=100 holder_reads=1064 own_handle_reads=0 unload_afterwards=0
+q1440.hives.unload.other_process_holds_subkey	OK	5	kept	hive_still_there=100 holder_reads=1064 own_handle_reads=0 unload_afterwards=0
+q1440.hives.unload.other_process_holds_subkey.NtUnloadKey2_force	OK	0x00000000	-	hive_still_there=-2 holder_reads=3FA own_handle_reads=0 unload_afterwards=87
+q1440.hives.unload.own_handle.NtUnloadKey2_force	OK	0x00000000	-	hive_still_there=-2 holder_reads=0 own_handle_reads=-1018 unload_afterwards=87
+q1440.hives.unload.missing	OK	87	kept	hive_still_there=-2 holder_reads=0 own_handle_reads=0 unload_afterwards=87
+q1440.hives.unload.a_subkey_of_it	OK	87	kept	hive_still_there=100 holder_reads=0 own_handle_reads=0 unload_afterwards=0
+q1440.hives.unload.from_a_second_process	OK	0	0	hive_still_there=-2 holder_reads=0 own_handle_reads=0 unload_afterwards=87
+q1440.hives.unload.twice	OK	87	kept	hive_still_there=-2 holder_reads=0 own_handle_reads=0 unload_afterwards=87
+q1440.hives.rename.root.by_parent_and_name	OK	5	kept	old_root_value=100 value_under_the_new_name=-2
+q1440.hives.rename.root.by_own_handle	OK	5	kept	old_root_value=100 value_under_the_new_name=-2
+q1440.hives.rename.subkey	OK	0	kept	old_root_value=100 value_under_the_new_name=100
+q1440.hives.rename.subkey.open_elsewhere	OK	0	kept	old_root_value=100 value_under_the_new_name=100
+q1440.hives.rename.subkey.name_exists	OK	5	kept	old_root_value=100 value_under_the_new_name=-2
+q1440.hives.rename.app_hive_root	OK	5	kept	old_root_value=-2 value_under_the_new_name=-2
+q1440.hives.rename.HKCU_Software_subkey	OK	0	kept	old_root_value=100 value_under_the_new_name=-2
+q1440.hives.rename.subkey.bad_name_backslash	OK	87	kept	old_root_value=100 value_under_the_new_name=-2
+q1440.hives.replace.sequence	OK	5	kept	first=0 value_after_first=100 value_after_second=100 files: n1=0 o1=1 n2=1 o2=0 hive=1 unload=0 load_again=32 value=-2 save,load=0,0
+q1440.hives.replace.subkey_NULL_with_root_handle	OK	87	kept	value_now=-2 old_file=0 unload=87
+q1440.hives.replace.not_the_root_of_a_hive	OK	2	kept	value_now=-2 old_file=0 unload=87
+q1440.hives.replace.new_file_missing	OK	87	kept	value_now=-2 old_file=0 unload=87
+q1440.hives.replace.new_file_no_hive	OK	87	kept	value_now=-2 old_file=0 unload=87
+q1440.hives.replace.old_file_exists	OK	87	kept	value_now=-2 old_file=1 unload=87
+q1440.hives.replace.new_file_is_loaded	OK	87	kept	value_now=-2 old_file=0 unload=87
+q1440.hives.replace.app_hive	OK	87	kept	value_now=-2 old_file=0 unload=87
+q1440.hives.end	INFO	-	-	starts=1
+q1440.sections.setup	INFO	-	-	diskpart=0 ntfs=1 free_kb=53460
+q1440.sections.normal_file.NtExtendSection.8K	OK	0x00000000	-	create=00000000 size_argument=2000 file_size_afterwards=2000 taken_kb=4
+q1440.sections.normal_file.NtCreateSection.8K	OK	0x00000000	-	create=00000000 size_argument=2000 file_size_afterwards=2000 taken_kb=4
+q1440.sections.normal_file.NtExtendSection.32M	OK	0x00000000	-	create=00000000 size_argument=2000000 file_size_afterwards=2000000 taken_kb=32764
+q1440.sections.normal_file.NtCreateSection.32M	OK	0x00000000	-	create=00000000 size_argument=2000000 file_size_afterwards=2000000 taken_kb=32764
+q1440.sections.normal_file.NtExtendSection.256M_beyond_the_free_space	OK	0xC000007F	-	create=00000000 size_argument=10000000 file_size_afterwards=1000 taken_kb=0
+q1440.sections.normal_file.NtCreateSection.256M_beyond_the_free_space	OK	0xC000007F	-	create=00000000 size_argument=10000000 file_size_afterwards=1000 taken_kb=0
+q1440.sections.normal_file.NtExtendSection.1T	OK	0xC000007F	-	create=00000000 size_argument=10000000000 file_size_afterwards=1000 taken_kb=0
+q1440.sections.normal_file.NtCreateSection.1T	OK	0xC000007F	-	create=00000000 size_argument=10000000000 file_size_afterwards=1000 taken_kb=0
+q1440.sections.sparse_file.NtExtendSection.8K	OK	0x00000000	-	create=00000000 size_argument=2000 file_size_afterwards=2000 taken_kb=0
+q1440.sections.sparse_file.NtCreateSection.8K	OK	0x00000000	-	create=00000000 size_argument=2000 file_size_afterwards=2000 taken_kb=0
+q1440.sections.sparse_file.NtExtendSection.32M	OK	0x00000000	-	create=00000000 size_argument=2000000 file_size_afterwards=2000000 taken_kb=0
+q1440.sections.sparse_file.NtCreateSection.32M	OK	0x00000000	-	create=00000000 size_argument=2000000 file_size_afterwards=2000000 taken_kb=0
+q1440.sections.sparse_file.NtExtendSection.256M_beyond_the_free_space	OK	0x00000000	-	create=00000000 size_argument=10000000 file_size_afterwards=10000000 taken_kb=0
+q1440.sections.sparse_file.NtCreateSection.256M_beyond_the_free_space	OK	0x00000000	-	create=00000000 size_argument=10000000 file_size_afterwards=10000000 taken_kb=0
+q1440.sections.sparse_file.NtExtendSection.1T	OK	0x00000000	-	create=00000000 size_argument=10000000000 file_size_afterwards=10000000000 taken_kb=0
+q1440.sections.sparse_file.NtCreateSection.1T	OK	0x00000000	-	create=00000000 size_argument=10000000000 file_size_afterwards=10000000000 taken_kb=0
+q1440.sections.full.start	INFO	-	-	create=00000000 extend=00000000 view=1 fill_error=112 free_kb=0
+q1440.sections.full.sparse_view.read_first_page	OK	0	kept	-
+q1440.sections.full.sparse_view.read_a_hole	EXC:C0000006	-	-	params=3 [0, addr=1, C000007F]
+q1440.sections.full.sparse_view.write_a_hole	EXC:C0000006	-	-	params=3 [1, addr=1, C000007F]
+q1440.sections.full.sparse_view.write_a_hole_again	EXC:C0000006	-	-	params=3 [1, addr=1, C000007F]
+q1440.sections.full.sparse_view.write_the_stored_page	OK	9	kept	-
+q1440.sections.full.sparse_view.FlushViewOfFile	OK	1	kept	-
+q1440.sections.full.sparse_view.write_a_hole_with_room_again	OK	9	kept	-
+q1440.sections.full.sparse_view.read_back	OK	9	kept	-
+q1440.sections.end	INFO	-	-	starts=1
+q1440.fullreg.loaded_hive.start	INFO	-	-	make=0 load=0 fill_error=112 free_kb=0 hive_file=8192
+q1440.fullreg.loaded_hive.RegSetValueEx.new_4_bytes	OK	0	kept	free_kb=0
+q1440.fullreg.loaded_hive.RegSetValueEx.same_size	OK	0	kept	free_kb=0
+q1440.fullreg.loaded_hive.RegSetValueEx.60000_bytes	OK	112	kept	free_kb=0
+q1440.fullreg.loaded_hive.RegCreateKeyEx	OK	0	kept	free_kb=0
+q1440.fullreg.loaded_hive.RegCreateKeyEx.volatile	OK	0	kept	free_kb=0
+q1440.fullreg.loaded_hive.RegSetValueEx.in_volatile_key	OK	0	kept	free_kb=0
+q1440.fullreg.loaded_hive.RegDeleteValue	OK	0	kept	free_kb=0
+q1440.fullreg.loaded_hive.RegDeleteKey	OK	0	kept	free_kb=0
+q1440.fullreg.loaded_hive.RegRenameKey	OK	0	kept	free_kb=0
+q1440.fullreg.loaded_hive.RegFlushKey	OK	0	kept	free_kb=0
+q1440.fullreg.loaded_hive.RegSetValueEx.until_it_fails	OK	112	kept	values_written=0 RegFlushKey=0
+q1440.fullreg.loaded_hive.after_that.RegSetValueEx.4_bytes	OK	0	kept	free_kb=0
+q1440.fullreg.loaded_hive.after_that.RegCreateKeyEx	OK	0	kept	free_kb=0
+q1440.fullreg.loaded_hive.after_that.RegCreateKeyEx.volatile	OK	0	kept	free_kb=0
+q1440.fullreg.loaded_hive.after_that.RegSetValueEx.in_volatile_key	OK	0	kept	free_kb=0
+q1440.fullreg.loaded_hive.after_that.RegDeleteValue	OK	2	kept	free_kb=0
+q1440.fullreg.loaded_hive.after_that.RegDeleteKey	OK	0	kept	free_kb=0
+q1440.fullreg.loaded_hive.after_that.RegRenameKey	OK	0	kept	free_kb=0
+q1440.fullreg.loaded_hive.after_that.RegFlushKey	OK	0	kept	free_kb=0
+q1440.fullreg.loaded_hive.after_that.RegSaveKeyEx_to_the_full_volume	OK	112	kept	free_kb=0
+q1440.fullreg.loaded_hive.after_that.RegReplaceKey	OK	0	kept	free_kb=0
+q1440.fullreg.loaded_hive.close	INFO	-	-	close=0 unload=5 hive_file=8192
+q1440.fullreg.loaded_hive.loaded_again_with_room	OK	32	kept	v=7 keys=14 values=2 values_written=0
+q1440.fullreg.app_hive.start	INFO	-	-	make=0 load=0 fill_error=112 free_kb=0 hive_file=8192
+q1440.fullreg.app_hive.RegSetValueEx.new_4_bytes	OK	0	kept	free_kb=0
+q1440.fullreg.app_hive.RegSetValueEx.same_size	OK	0	kept	free_kb=0
+q1440.fullreg.app_hive.RegSetValueEx.60000_bytes	OK	112	kept	free_kb=0
+q1440.fullreg.app_hive.RegCreateKeyEx	OK	0	kept	free_kb=0
+q1440.fullreg.app_hive.RegCreateKeyEx.volatile	OK	0	kept	free_kb=0
+q1440.fullreg.app_hive.RegSetValueEx.in_volatile_key	OK	0	kept	free_kb=0
+q1440.fullreg.app_hive.RegDeleteValue	OK	0	kept	free_kb=0
+q1440.fullreg.app_hive.RegDeleteKey	OK	0	kept	free_kb=0
+q1440.fullreg.app_hive.RegRenameKey	OK	0	kept	free_kb=0
+q1440.fullreg.app_hive.RegFlushKey	OK	0	kept	free_kb=0
+q1440.fullreg.app_hive.RegSetValueEx.until_it_fails	OK	112	kept	values_written=0 RegFlushKey=0
+q1440.fullreg.app_hive.after_that.RegSetValueEx.4_bytes	OK	0	kept	free_kb=0
+q1440.fullreg.app_hive.after_that.RegCreateKeyEx	OK	0	kept	free_kb=0
+q1440.fullreg.app_hive.after_that.RegCreateKeyEx.volatile	OK	0	kept	free_kb=0
+q1440.fullreg.app_hive.after_that.RegSetValueEx.in_volatile_key	OK	0	kept	free_kb=0
+q1440.fullreg.app_hive.after_that.RegDeleteValue	OK	2	kept	free_kb=0
+q1440.fullreg.app_hive.after_that.RegDeleteKey	OK	0	kept	free_kb=0
+q1440.fullreg.app_hive.after_that.RegRenameKey	OK	0	kept	free_kb=0
+q1440.fullreg.app_hive.after_that.RegFlushKey	OK	0	kept	free_kb=0
+q1440.fullreg.app_hive.after_that.RegSaveKeyEx_to_the_full_volume	OK	112	kept	free_kb=0
+q1440.fullreg.app_hive.after_that.RegReplaceKey	OK	87	kept	free_kb=0
+q1440.fullreg.app_hive.close	INFO	-	-	close=0 unload=0 hive_file=8192
+q1440.fullreg.app_hive.loaded_again_with_room	OK	0	kept	v=7 keys=14 values=2 values_written=0
+q1440.fullreg.certificate_store.add_then_COMMIT	OK	0	112	added=30 of 30 file_size: before=1482 after=3318 after_close=3318 CertCloseStore=1/DEADBEEF
+q1440.fullreg.certificate_store.add_then_close	OK	1	kept	added=30 of 30 file_size: before=1482 after=3318 after_close=3318 CertCloseStore=-1/0
+q1440.fullreg.certificate_store.add	OK	1	kept	added=30 of 30 file_size: before=1482 after=1482 after_close=3318 CertCloseStore=1/DEADBEEF
+q1440.fullreg.detach	INFO	-	-	0
+q1440.fullreg.end	INFO	-	-	starts=1
+q1440.con.start	INFO	-	-	each read: count:bytes; 'waits' means that only a line 'z' typed after 300 ms ended it
+q1440.con.utf8.mixed.line.ReadFile_1	OK	1	kept	reads=1:C3 1:A9 1:F0 1:9F 1:98 1:80 1:EF 1:BF 1:BD 1:E4 1:B8 1:AD 1:61 1:0D 1:0A waits,then_1:7A events_left=1
+q1440.con.utf8.mixed.line.ReadFile_2	OK	1	kept	reads=2:C3A9 2:F09F 2:9880 2:EFBF 2:BDE4 2:B8AD 2:610D 1:0A waits,then_2:7A0D events_left=1
+q1440.con.utf8.mixed.line.ReadFile_3	OK	1	kept	reads=3:C3A9F0 3:9F9880 3:EFBFBD 3:E4B8AD 3:610D0A waits,then_3:7A0D0A events_left=1
+q1440.con.utf8.mixed.line.ReadFile_4	OK	1	kept	reads=4:C3A9F09F 4:9880EFBF 4:BDE4B8AD 3:610D0A waits,then_3:7A0D0A events_left=1
+q1440.con.utf8.mixed.line.ReadFile_64	OK	1	kept	reads=12:C3A9F09F9880E4B8AD610D0A waits,then_3:7A0D0A events_left=1
+q1440.con.utf8.mixed.raw.ReadFile_1	OK	1	kept	reads=1:C3 1:A9 1:EF 1:BF 1:BD 1:EF 1:BF 1:BD 1:E4 1:B8 1:AD 1:61 1:0D waits,then_1:7A events_left=3
+q1440.con.utf8.mixed.raw.ReadFile_2	OK	1	kept	reads=2:C3A9 2:EFBF 2:BDEF 2:BFBD 2:E4B8 2:AD61 1:0D waits,then_1:7A events_left=2
+q1440.con.utf8.mixed.raw.ReadFile_64	OK	1	kept	reads=13:C3A9EFBFBDEFBFBDE4B8AD610D waits,then_1:7A events_left=2
+q1440.con.utf8.emoji_only.line.ReadFile_1	OK	1	kept	reads=1:F0 1:9F 1:98 1:80 1:EF 1:BF 1:BD 1:0D events_left=1
+q1440.con.utf8.emoji_only.line.ReadFile_3	OK	1	kept	reads=3:F09F98 3:80EFBF 3:BD0D0A waits,then_3:7A0D0A events_left=1
+q1440.con.utf8.chinese.line.ReadFile_1	OK	1	kept	reads=1:E4 1:B8 1:AD 1:0D 1:0A waits,then_1:7A events_left=1
+q1440.con.utf8.chinese.line.ReadFile_2	OK	1	kept	reads=2:E4B8 2:AD0D 1:0A waits,then_2:7A0D events_left=1
+q1440.con.cp437.mixed.line.ReadFile_1	OK	1	kept	reads=1:82 1:3F 1:3F 1:3F 1:3F 1:61 1:0D 1:0A waits,then_1:7A events_left=1
+q1440.con.mixed.line.ReadConsoleW_1	OK	1	kept	reads=1:00E9 1:D83D 1:DE00 1:4E2D 1:0061 1:000D 1:000A waits,then_1:007A events_left=1
+q1440.con.mixed.raw.ReadConsoleW_1	OK	1	kept	reads=1:00E9 1:D83D 1:DE00 1:4E2D 1:0061 1:000D waits,then_1:007A events_left=3
+q1440.con.ctrl_z.alone.ReadFile	OK	1	kept	reads=0: waits,then_3:7A0D0A events_left=1
+q1440.con.ctrl_z.first.ReadFile	OK	1	kept	reads=0: waits,then_3:7A0D0A events_left=1
+q1440.con.ctrl_z.first.ReadFile_2	OK	1	kept	reads=0: 2:6263 2:0D0A waits,then_2:7A0D events_left=1
+q1440.con.ctrl_z.later.ReadFile	OK	1	kept	reads=6:61621A630D0A waits,then_3:7A0D0A events_left=1
+q1440.con.ctrl_z.second_line.ReadFile	OK	1	kept	reads=4:61620D0A 0: 4:63640D0A waits,then_3:7A0D0A events_left=1
+q1440.con.ctrl_z.first.not_processed.ReadFile	OK	1	kept	reads=0: waits,then_2:7A0D events_left=1
+q1440.con.ctrl_z.first.raw.ReadFile	OK	1	kept	reads=0: waits,then_1:7A events_left=2
+q1440.con.ctrl_z.first.ReadConsoleW	OK	1	kept	reads=6:001A006100620063000D000A waits,then_3:007A000D000A events_left=1
+q1440.con.ctrl_z.first.utf8.ReadFile	OK	1	kept	reads=0: waits,then_3:7A0D0A events_left=1
+q1440.con.waiting_in_ReadConsoleW.line.WriteConsoleInputW.key_a_and_enter	OK	1	kept	written=4 write_waited=0 reader_woke=1 reader: 3:0061000D000A events_left=1
+q1440.con.waiting_in_ReadConsoleW.line.WriteConsoleInputW.key_a	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 4:0061007A000D000A events_left=1
+q1440.con.waiting_in_ReadConsoleW.line.WriteConsoleInputW.focus_event	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 3:007A000D000A events_left=1
+q1440.con.waiting_in_ReadConsoleW.line.WriteConsoleInputW.mouse_event	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 3:007A000D000A events_left=1
+q1440.con.waiting_in_ReadConsoleW.line.WriteConsoleInputW.shift_key	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 3:007A000D000A events_left=1
+q1440.con.waiting_in_ReadConsoleW.line.WriteConsoleInputW.key_up_only	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 3:007A000D000A events_left=1
+q1440.con.waiting_in_ReadFile.line.WriteConsoleInputW.key_a_and_enter	OK	1	kept	written=4 write_waited=0 reader_woke=1 reader: 3:610D0A events_left=1
+q1440.con.waiting_in_ReadFile.line.WriteConsoleInputW.key_a	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 4:617A0D0A events_left=1
+q1440.con.waiting_in_ReadFile.line.WriteConsoleInputW.focus_event	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 3:7A0D0A events_left=1
+q1440.con.waiting_in_ReadFile.line.WriteConsoleInputW.mouse_event	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 3:7A0D0A events_left=1
+q1440.con.waiting_in_ReadFile.line.WriteConsoleInputW.shift_key	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 3:7A0D0A events_left=1
+q1440.con.waiting_in_ReadFile.line.WriteConsoleInputW.key_up_only	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 3:7A0D0A events_left=1
+q1440.con.waiting_in_ReadConsoleW.raw.WriteConsoleInputW.key_a_and_enter	OK	1	kept	written=4 write_waited=0 reader_woke=1 reader: 2:0061000D events_left=0
+q1440.con.waiting_in_ReadConsoleW.raw.WriteConsoleInputW.key_a	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: 1:0061 events_left=0
+q1440.con.waiting_in_ReadConsoleW.raw.WriteConsoleInputW.focus_event	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 1:007A events_left=2
+q1440.con.waiting_in_ReadConsoleW.raw.WriteConsoleInputW.mouse_event	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 1:007A events_left=2
+q1440.con.waiting_in_ReadConsoleW.raw.WriteConsoleInputW.shift_key	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 1:007A events_left=2
+q1440.con.waiting_in_ReadConsoleW.raw.WriteConsoleInputW.key_up_only	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 1:007A events_left=2
+q1440.con.waiting_in_ReadFile.raw.WriteConsoleInputW.key_a_and_enter	OK	1	kept	written=4 write_waited=0 reader_woke=1 reader: 2:610D events_left=0
+q1440.con.waiting_in_ReadFile.raw.WriteConsoleInputW.key_a	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: 1:61 events_left=0
+q1440.con.waiting_in_ReadFile.raw.WriteConsoleInputW.focus_event	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 1:7A events_left=2
+q1440.con.waiting_in_ReadFile.raw.WriteConsoleInputW.mouse_event	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 1:7A events_left=2
+q1440.con.waiting_in_ReadFile.raw.WriteConsoleInputW.shift_key	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 1:7A events_left=2
+q1440.con.waiting_in_ReadFile.raw.WriteConsoleInputW.key_up_only	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 1:7A events_left=2
+q1440.con.waiting_in_ReadConsoleInputW.WriteConsoleInputW.key_a_and_enter	OK	1	kept	written=4 write_waited=0 reader_woke=1 reader: ret=1 records=4 type=1 char=61 down=1 events_left=0
+q1440.con.waiting_in_ReadConsoleInputW.WriteConsoleInputW.key_a	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=10 char=0 down=0 events_left=1
+q1440.con.waiting_in_ReadConsoleInputW.WriteConsoleInputW.focus_event	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=10 char=0 down=0 events_left=1
+q1440.con.waiting_in_ReadConsoleInputW.WriteConsoleInputW.mouse_event	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=2 char=0 down=0 events_left=0
+q1440.con.waiting_in_ReadConsoleInputW.WriteConsoleInputW.shift_key	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=10 char=0 down=0 events_left=1
+q1440.con.waiting_in_ReadConsoleInputW.WriteConsoleInputW.key_up_only	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=10 char=0 down=0 events_left=1
+q1440.con.waiting_in_ReadConsoleInputA.WriteConsoleInputW.key_a_and_enter	OK	1	kept	written=4 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=10 char=0 down=0 events_left=4
+q1440.con.waiting_in_ReadConsoleInputA.WriteConsoleInputW.key_a	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=1 char=61 down=1 events_left=0
+q1440.con.waiting_in_ReadConsoleInputA.WriteConsoleInputW.focus_event	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=10 char=0 down=0 events_left=0
+q1440.con.waiting_in_ReadConsoleInputA.WriteConsoleInputW.mouse_event	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=10 char=0 down=0 events_left=1
+q1440.con.waiting_in_ReadConsoleInputA.WriteConsoleInputW.shift_key	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=1 char=0 down=1 events_left=0
+q1440.con.waiting_in_ReadConsoleInputA.WriteConsoleInputW.key_up_only	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=10 char=0 down=0 events_left=1
+q1440.con.waiting_in_WaitForSingleObject.WriteConsoleInputW.key_a_and_enter	OK	1	kept	written=4 write_waited=0 reader_woke=1 reader: ret=1 records=0 type=0 char=0 down=0 events_left=5
+q1440.con.waiting_in_WaitForSingleObject.WriteConsoleInputW.key_a	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=0 type=0 char=0 down=0 events_left=2
+q1440.con.waiting_in_WaitForSingleObject.WriteConsoleInputW.focus_event	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=0 type=0 char=0 down=0 events_left=1
+q1440.con.waiting_in_WaitForSingleObject.WriteConsoleInputW.mouse_event	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=0 type=0 char=0 down=0 events_left=2
+q1440.con.waiting_in_WaitForSingleObject.WriteConsoleInputW.shift_key	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=0 type=0 char=0 down=0 events_left=2
+q1440.con.waiting_in_WaitForSingleObject.WriteConsoleInputW.key_up_only	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=0 type=0 char=0 down=0 events_left=2
+q1440.con.end	INFO	-	-	starts=67

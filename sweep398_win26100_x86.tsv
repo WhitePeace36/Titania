@@ -1,0 +1,19 @@
+#oracle v2 suite=q1440rt1 ptr=4 groups=1
+q1440.maxrt.0	OK	0x00000000	-	reads 0: -1/10060 after 21.0 s
+q1440.maxrt.1	OK	0x00000000	-	reads 1: -1/10060 after 1.0 s
+q1440.maxrt.2	OK	0x00000000	-	reads 2: -1/10060 after 2.0 s
+q1440.maxrt.4	OK	0x00000000	-	reads 4: -1/10060 after 4.0 s
+q1440.maxrt.10	OK	0x00000000	-	reads 10: -1/10060 after 10.0 s
+q1440.maxrt.20	OK	0x00000000	-	reads 20: -1/10060 after 20.0 s
+q1440.maxrt.21	OK	0x00000000	-	reads 21: -1/10060 after 21.0 s
+q1440.maxrt.not_set	OK	0x00000000	-	reads 0: -1/10060 after 21.0 s
+q1440.maxrt.22	OK	0x00000000	-	reads 22: -1/10060 after 22.0 s
+q1440.maxrt.30	OK	0x00000000	-	reads 30: -1/10060 after 30.0 s
+q1440.maxrt.45	OK	0x00000000	-	reads 45: -1/10060 after 45.0 s
+q1440.maxrt.60	OK	0x00000000	-	reads 60: -1/10060 after 60.1 s
+q1440.maxrt.100	OK	0x00000000	-	reads 100: longer than 76 s
+q1440.maxrt.-1	OK	0x00000000	-	reads -1: longer than 76 s
+q1440.maxrt.not_set.not_blocking	OK	0x00000000	-	reads 0: -1/10060 after 21.0 s
+q1440.maxrt.60.not_blocking	OK	0x00000000	-	reads 60: -1/10060 after 60.0 s
+q1440.maxrt.-1.not_blocking	OK	0x00000000	-	reads -1: longer than 76 s
+q1440.maxrt.end	INFO	-	-	starts=1

@@ -1,0 +1,109 @@
+#oracle v2 suite=q1440win2 ptr=4 groups=11
+q1440.win2_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.win2_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.win2_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.win2_env.end	INFO	-	-	starts=1
+q1440.dibits.GetDIBits.bottom_up_section.shift_1	OK	4	kept	a_copy_gives 0,1,64; right_pixels=1 of 256; place<-source (relative to the first row read): 0<-0 1<--256 2<--256 3<--256 4<--256 5<--256 16<--256 64<--256 112<--256 160<--256 208<--256
+q1440.dibits.GetDIBits.bottom_up_section.shift_4	OK	4	kept	a_copy_gives 0,1,64; right_pixels=4 of 256; place<-source (relative to the first row read): 0<-0 1<-1 2<-2 3<-3 4<--256 5<--256 16<--256 64<--256 112<--256 160<--256 208<--256
+q1440.dibits.GetDIBits.bottom_up_section.shift_16	OK	4	kept	a_copy_gives 0,1,64; right_pixels=16 of 256; place<-source (relative to the first row read): 0<-0 1<-1 2<-2 3<-3 4<-4 5<-5 16<--256 64<--256 112<--256 160<--256 208<--256
+q1440.dibits.GetDIBits.bottom_up_section.shift_-1	OK	4	kept	a_copy_gives 0,1,64; right_pixels=1 of 256; place<-source (relative to the first row read): 0<--256 1<--256 2<--256 3<--256 4<--256 5<--256 16<--256 64<--256 112<--256 160<--256 208<--256
+q1440.dibits.GetDIBits.bottom_up_section.shift_-4	OK	4	kept	a_copy_gives 0,1,64; right_pixels=4 of 256; place<-source (relative to the first row read): 0<--256 1<--256 2<--256 3<--256 4<--256 5<--256 16<--256 64<--256 112<--256 160<--256 208<--256
+q1440.dibits.GetDIBits.bottom_up_section.shift_-16	OK	4	kept	a_copy_gives 0,1,64; right_pixels=16 of 256; place<-source (relative to the first row read): 0<--256 1<--256 2<--256 3<--256 4<--256 5<--256 16<--256 64<--256 112<--256 160<--256 208<--256
+q1440.dibits.GetDIBits.bottom_up_section.shift_64	OK	4	kept	a_copy_gives 0,1,64; right_pixels=64 of 256; place<-source (relative to the first row read): 0<-0 1<-1 2<-2 3<-3 4<-4 5<-5 16<-16 64<--256 112<--256 160<--256 208<--256
+q1440.dibits.GetDIBits.bottom_up_section.shift_-64	OK	4	kept	a_copy_gives 0,1,64; right_pixels=64 of 256; place<-source (relative to the first row read): 0<-192 1<-193 2<-194 3<-195 4<-196 5<-197 16<-208 64<-192 112<-240 160<-224 208<-208
+q1440.dibits.GetDIBits.top_down_section.shift_1	OK	4	kept	a_copy_gives 0,1,64; right_pixels=1 of 256; place<-source (relative to the first row read): 0<-0 1<--512 2<--512 3<--512 4<--512 5<--512 16<--512 64<--512 112<--512 160<--512 208<--512
+q1440.dibits.GetDIBits.top_down_section.shift_4	OK	4	kept	a_copy_gives 0,1,64; right_pixels=4 of 256; place<-source (relative to the first row read): 0<-0 1<-1 2<-2 3<-3 4<--512 5<--512 16<--512 64<--512 112<--512 160<--512 208<--512
+q1440.dibits.GetDIBits.top_down_section.shift_16	OK	4	kept	a_copy_gives 0,1,64; right_pixels=16 of 256; place<-source (relative to the first row read): 0<-0 1<-1 2<-2 3<-3 4<-4 5<-5 16<--512 64<--512 112<--512 160<--512 208<--512
+q1440.dibits.GetDIBits.top_down_section.shift_-1	OK	4	kept	a_copy_gives 0,1,64; right_pixels=1 of 256; place<-source (relative to the first row read): 0<--512 1<--512 2<--512 3<--512 4<--512 5<--512 16<--512 64<--512 112<--512 160<--512 208<--512
+q1440.dibits.GetDIBits.top_down_section.shift_-4	OK	4	kept	a_copy_gives 0,1,64; right_pixels=4 of 256; place<-source (relative to the first row read): 0<--512 1<--512 2<--512 3<--512 4<--512 5<--512 16<--512 64<--512 112<--512 160<--512 208<--512
+q1440.dibits.GetDIBits.top_down_section.shift_-16	OK	4	kept	a_copy_gives 0,1,64; right_pixels=16 of 256; place<-source (relative to the first row read): 0<--512 1<--512 2<--512 3<--512 4<--512 5<--512 16<--512 64<--512 112<--512 160<--512 208<--512
+q1440.dibits.GetDIBits.top_down_section.shift_64	OK	4	kept	a_copy_gives 0,1,64; right_pixels=64 of 256; place<-source (relative to the first row read): 0<-0 1<-1 2<-2 3<-3 4<-4 5<-5 16<-16 64<-0 112<-48 160<-32 208<-16
+q1440.dibits.GetDIBits.top_down_section.shift_-64	OK	4	kept	a_copy_gives 0,1,64; right_pixels=64 of 256; place<-source (relative to the first row read): 0<--512 1<--512 2<--512 3<--512 4<--512 5<--512 16<--512 64<--512 112<--512 160<--512 208<-208
+q1440.dibits.end	INFO	-	-	starts=1
+q1440.paint.InvalidateRect.never_shown_window	OK	1	kept	update_rect: before=0 after=0 WM_PAINT_in_the_queue=0
+q1440.paint.InvalidateRect.shown_then_hidden	OK	1	kept	update_rect: before=0 after=0 WM_PAINT_in_the_queue=0
+q1440.paint.DispatchMessageW.WM_PAINT.procedure_that_does_not_validate	OK	0	kept	update_rect: before=1 after_PeekMessage=1 after_DispatchMessage=1; got=1 paints=1 another_WM_PAINT=1
+q1440.paint.UpdateWindow.visible_child.hidden_parent	OK	1	kept	IsWindowVisible=0 InvalidateRect=1 update_rect=0 paints=0 erases=0 update_rect_afterwards=0
+q1440.paint.UpdateWindow.visible_child.hidden_grandparent	OK	1	kept	IsWindowVisible=0 InvalidateRect=1 update_rect=0 paints=0 erases=0 update_rect_afterwards=0
+q1440.paint.UpdateWindow.visible_child.minimized_parent	OK	1	kept	IsWindowVisible=1 InvalidateRect=1 update_rect=0 paints=0 erases=0 update_rect_afterwards=0
+q1440.paint.UpdateWindow.visible_child.parent_behind_the_screen	OK	1	kept	IsWindowVisible=1 InvalidateRect=1 update_rect=1 paints=1 erases=0 update_rect_afterwards=0
+q1440.paint.GWL_EXSTYLE.add_WS_EX_CLIENTEDGE.SetWindowPos_same_size	OK	0	kept	client: before=100x100 after_SetWindowLong=100x100 after_SetWindowPos=100x100 WM_NCCALCSIZE_in_SetWindowPos=0 messages_of_SetWindowLong=2
+q1440.paint.GWL_EXSTYLE.add_WS_EX_CLIENTEDGE.SetWindowPos_FRAMECHANGED	OK	0	kept	client: before=100x100 after_SetWindowLong=100x100 after_SetWindowPos=96x96 WM_NCCALCSIZE_in_SetWindowPos=1 messages_of_SetWindowLong=2
+q1440.paint.GWL_EXSTYLE.add_WS_EX_CLIENTEDGE.SetWindowPos_other_size	OK	0	kept	client: before=100x100 after_SetWindowLong=100x100 after_SetWindowPos=116x96 WM_NCCALCSIZE_in_SetWindowPos=1 messages_of_SetWindowLong=2
+q1440.paint.frame.WS_CHILD_WS_THICKFRAME	OK	1	kept	client=86x86 of 100x100
+q1440.paint.end	INFO	-	-	starts=1
+q1440.layered.popup.never_set_up	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=0000FF child_bottom_right=0000FF (colours are BBGGRR)
+q1440.layered.popup.SetLayeredWindowAttributes_255	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=FF0000 child_bottom_right=FF0000 (colours are BBGGRR)
+q1440.layered.popup.SetLayeredWindowAttributes_128	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=80007F child_bottom_right=80007F (colours are BBGGRR)
+q1440.layered.popup.UpdateLayeredWindow.full	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=00FF00 child_bottom_right=00FF00 (colours are BBGGRR)
+q1440.layered.popup.UpdateLayeredWindow.first_with_a_dirty_quarter	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=00FF00 child_bottom_right=000000 (colours are BBGGRR)
+q1440.layered.popup.UpdateLayeredWindow.full_then_a_dirty_quarter	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=00FF00 child_bottom_right=00FFFF (colours are BBGGRR)
+q1440.layered.child.never_set_up	OK	1	kept	created=0/0 exstyle_layered=0 screen: parent=0000FF child_top_left=0000FF child_bottom_right=0000FF (colours are BBGGRR)
+q1440.layered.child.SetLayeredWindowAttributes_255	OK	0	1400	created=0/0 exstyle_layered=0 screen: parent=0000FF child_top_left=0000FF child_bottom_right=0000FF (colours are BBGGRR)
+q1440.layered.child.SetLayeredWindowAttributes_128	OK	0	1400	created=0/0 exstyle_layered=0 screen: parent=0000FF child_top_left=0000FF child_bottom_right=0000FF (colours are BBGGRR)
+q1440.layered.child.UpdateLayeredWindow.full	OK	0	1400	created=0/0 exstyle_layered=0 screen: parent=0000FF child_top_left=0000FF child_bottom_right=0000FF (colours are BBGGRR)
+q1440.layered.child.UpdateLayeredWindow.first_with_a_dirty_quarter	OK	0	1400	created=0/0 exstyle_layered=0 screen: parent=0000FF child_top_left=0000FF child_bottom_right=0000FF (colours are BBGGRR)
+q1440.layered.child.UpdateLayeredWindow.full_then_a_dirty_quarter	OK	0	1400	created=0/0 exstyle_layered=0 screen: parent=0000FF child_top_left=0000FF child_bottom_right=0000FF (colours are BBGGRR)
+q1440.layered.child.parent_CLIPCHILDREN.never_set_up	OK	1	kept	created=0/0 exstyle_layered=0 screen: parent=0000FF child_top_left=0000FF child_bottom_right=0000FF (colours are BBGGRR)
+q1440.layered.child.parent_CLIPCHILDREN.SetLayeredWindowAttributes_255	OK	0	1400	created=0/0 exstyle_layered=0 screen: parent=0000FF child_top_left=0000FF child_bottom_right=0000FF (colours are BBGGRR)
+q1440.layered.child.parent_CLIPCHILDREN.SetLayeredWindowAttributes_128	OK	0	1400	created=0/0 exstyle_layered=0 screen: parent=0000FF child_top_left=0000FF child_bottom_right=0000FF (colours are BBGGRR)
+q1440.layered.child.parent_CLIPCHILDREN.UpdateLayeredWindow.full	OK	0	1400	created=0/0 exstyle_layered=0 screen: parent=0000FF child_top_left=0000FF child_bottom_right=0000FF (colours are BBGGRR)
+q1440.layered.child.parent_CLIPCHILDREN.UpdateLayeredWindow.first_with_a_dirty_quarter	OK	0	1400	created=0/0 exstyle_layered=0 screen: parent=0000FF child_top_left=0000FF child_bottom_right=0000FF (colours are BBGGRR)
+q1440.layered.child.parent_CLIPCHILDREN.UpdateLayeredWindow.full_then_a_dirty_quarter	OK	0	1400	created=0/0 exstyle_layered=0 screen: parent=0000FF child_top_left=0000FF child_bottom_right=0000FF (colours are BBGGRR)
+q1440.layered.end	INFO	-	-	starts=1
+q1440.manifest.write	OK	1	kept	complete=1
+q1440.manifest.end	INFO	-	-	starts=1
+q1440.layered.manifest.popup.never_set_up	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=0000FF child_bottom_right=0000FF (colours are BBGGRR)
+q1440.layered.manifest.popup.SetLayeredWindowAttributes_255	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=FF0000 child_bottom_right=FF0000 (colours are BBGGRR)
+q1440.layered.manifest.popup.SetLayeredWindowAttributes_128	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=80007F child_bottom_right=80007F (colours are BBGGRR)
+q1440.layered.manifest.popup.UpdateLayeredWindow.full	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=00FF00 child_bottom_right=00FF00 (colours are BBGGRR)
+q1440.layered.manifest.popup.UpdateLayeredWindow.first_with_a_dirty_quarter	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=00FF00 child_bottom_right=000000 (colours are BBGGRR)
+q1440.layered.manifest.popup.UpdateLayeredWindow.full_then_a_dirty_quarter	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=00FF00 child_bottom_right=00FFFF (colours are BBGGRR)
+q1440.layered.manifest.child.never_set_up	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=0000FF child_bottom_right=0000FF (colours are BBGGRR)
+q1440.layered.manifest.child.SetLayeredWindowAttributes_255	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=FF0000 child_bottom_right=FF0000 (colours are BBGGRR)
+q1440.layered.manifest.child.SetLayeredWindowAttributes_128	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=80007F child_bottom_right=80007F (colours are BBGGRR)
+q1440.layered.manifest.child.UpdateLayeredWindow.full	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=00FF00 child_bottom_right=00FF00 (colours are BBGGRR)
+q1440.layered.manifest.child.UpdateLayeredWindow.first_with_a_dirty_quarter	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=00FF00 child_bottom_right=000000 (colours are BBGGRR)
+q1440.layered.manifest.child.UpdateLayeredWindow.full_then_a_dirty_quarter	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=00FF00 child_bottom_right=00FFFF (colours are BBGGRR)
+q1440.layered.manifest.child.parent_CLIPCHILDREN.never_set_up	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=0000FF child_bottom_right=0000FF (colours are BBGGRR)
+q1440.layered.manifest.child.parent_CLIPCHILDREN.SetLayeredWindowAttributes_255	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=FF0000 child_bottom_right=FF0000 (colours are BBGGRR)
+q1440.layered.manifest.child.parent_CLIPCHILDREN.SetLayeredWindowAttributes_128	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=80007F child_bottom_right=80007F (colours are BBGGRR)
+q1440.layered.manifest.child.parent_CLIPCHILDREN.UpdateLayeredWindow.full	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=00FF00 child_bottom_right=00FF00 (colours are BBGGRR)
+q1440.layered.manifest.child.parent_CLIPCHILDREN.UpdateLayeredWindow.first_with_a_dirty_quarter	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=00FF00 child_bottom_right=000000 (colours are BBGGRR)
+q1440.layered.manifest.child.parent_CLIPCHILDREN.UpdateLayeredWindow.full_then_a_dirty_quarter	OK	1	kept	created=1/0 exstyle_layered=1 screen: parent=0000FF child_top_left=00FF00 child_bottom_right=00FFFF (colours are BBGGRR)
+q1440.layered.manifest.end	INFO	-	-	starts=1
+q1440.keys.toggle.VK_SHIFT	OK	1	kept	GetKeyState: start=0000 down=FF81/FF81 up=0001/0001 down=FF80/FF80 up=0000/0000 down=FF81/FF81 up=0001/0001 after_a_focus_change=0001
+q1440.keys.toggle.VK_CONTROL	OK	1	kept	GetKeyState: start=0000 down=FF81/FF81 up=0001/0001 down=FF80/FF80 up=0000/0000 down=FF81/FF81 up=0001/0001 after_a_focus_change=0001
+q1440.keys.toggle.VK_F13	OK	1	kept	GetKeyState: start=0000 down=FF81 up=0001 down=FF80 up=0000 down=FF81 up=0001 after_a_focus_change=0001
+q1440.keys.toggle.VK_LBUTTON	OK	1	kept	GetKeyState: start=0000 down=FF81 up=0001 down=FF80 up=0000 down=FF81 up=0001 after_a_focus_change=0001
+q1440.keys.toggle.VK_MBUTTON	OK	1	kept	GetKeyState: start=0000 down=FF81 up=0001 down=FF80 up=0000 down=FF81 up=0001 after_a_focus_change=0001
+q1440.keys.toggle.VK_CAPITAL	OK	1	kept	GetKeyState: start=0000 down=FF81 up=0001 down=FF80 up=0000 down=FF81 up=0001 after_a_focus_change=0001
+q1440.keys.end	INFO	-	-	starts=7
+q1440.gone.window_of_a_thread_that_ends.child.TerminateThread	OK	0	kept	(IsWindow right after the end) screen_before=FF0000 screen_afterwards=0000FF IsWindow_later=0 children_left=0 parent: update_region_at_once=1 WM_PAINT=1 WM_PARENTNOTIFY=0
+q1440.gone.window_of_a_thread_that_ends.child.ExitThread	OK	0	kept	(IsWindow right after the end) screen_before=FF0000 screen_afterwards=0000FF IsWindow_later=0 children_left=0 parent: update_region_at_once=0 WM_PAINT=1 WM_PARENTNOTIFY=0
+q1440.gone.window_of_a_thread_that_ends.owned_popup.TerminateThread	OK	0	kept	(IsWindow right after the end) screen_before=FF0000 screen_afterwards=0000FF IsWindow_later=0 children_left=0 parent: update_region_at_once=0 WM_PAINT=0 WM_PARENTNOTIFY=0
+q1440.gone.end	INFO	-	-	starts=4
+q1440.hit.click_on.child.plain	OK	1	kept	WindowFromPoint=it click_went_to=it ChildWindowFromPointEx(SKIPTRANSPARENT)=it
+q1440.hit.click_on.child.TRANSPARENT	OK	1	kept	WindowFromPoint=it click_went_to=it ChildWindowFromPointEx(SKIPTRANSPARENT)=the_one_below
+q1440.hit.click_on.popup.TRANSPARENT	OK	1	kept	WindowFromPoint=the_one_below click_went_to=the_one_below ChildWindowFromPointEx(SKIPTRANSPARENT)=the_one_below
+q1440.hit.click_on.popup.TRANSPARENT_LAYERED	OK	1	kept	WindowFromPoint=the_one_below click_went_to=the_one_below ChildWindowFromPointEx(SKIPTRANSPARENT)=the_one_below
+q1440.hit.click_on.child.DISABLED	OK	1	kept	WindowFromPoint=the_one_below click_went_to=the_one_below ChildWindowFromPointEx(SKIPTRANSPARENT)=it
+q1440.hit.end	INFO	-	-	starts=1
+q1440.hit2.popup.TRANSPARENT.of_another_thread	OK	1	kept	(the popup exists) WindowFromPoint=it click_went_to=it
+q1440.hit2.popup_of_other_got_the_click	INFO	-	-	1
+q1440.hit2.popup.TRANSPARENT.of_another_process	OK	1	kept	(the popup exists) WindowFromPoint=it click_went_to=not_the_one_below
+q1440.hit2.popup_of_other_got_the_click	INFO	-	-	1
+q1440.hit2.end	INFO	-	-	starts=1
+q1440.metrics.SystemParametersInfoW.new_size	OK	1	0	iBorderWidth=1 iPaddedBorderWidth=4 iScrollWidth=17 iCaptionHeight=22 iMenuHeight=19
+q1440.metrics.SystemParametersInfoForDpi.96.new_size	OK	1	kept	iBorderWidth=1 iPaddedBorderWidth=4 iScrollWidth=17 iCaptionHeight=22 iMenuHeight=19
+q1440.metrics.SystemParametersInfoForDpi.120.new_size	OK	1	0	iBorderWidth=1 iPaddedBorderWidth=5 iScrollWidth=21 iCaptionHeight=28 iMenuHeight=24
+q1440.metrics.SystemParametersInfoForDpi.144.new_size	OK	1	0	iBorderWidth=2 iPaddedBorderWidth=6 iScrollWidth=26 iCaptionHeight=33 iMenuHeight=29
+q1440.metrics.SystemParametersInfoForDpi.192.new_size	OK	1	0	iBorderWidth=2 iPaddedBorderWidth=8 iScrollWidth=34 iCaptionHeight=44 iMenuHeight=38
+q1440.metrics.SystemParametersInfoForDpi.288.new_size	OK	1	0	iBorderWidth=3 iPaddedBorderWidth=12 iScrollWidth=51 iCaptionHeight=66 iMenuHeight=57
+q1440.metrics.SystemParametersInfoW.old_size	OK	1	kept	iBorderWidth=1 iPaddedBorderWidth=-572662307 iScrollWidth=17 iCaptionHeight=22 iMenuHeight=19
+q1440.metrics.SystemParametersInfoForDpi.96.old_size	OK	0	87	iBorderWidth=-572662307 iPaddedBorderWidth=-572662307 iScrollWidth=-572662307 iCaptionHeight=-572662307 iMenuHeight=-572662307
+q1440.metrics.SystemParametersInfoForDpi.120.old_size	OK	0	87	iBorderWidth=-572662307 iPaddedBorderWidth=-572662307 iScrollWidth=-572662307 iCaptionHeight=-572662307 iMenuHeight=-572662307
+q1440.metrics.SystemParametersInfoForDpi.144.old_size	OK	0	87	iBorderWidth=-572662307 iPaddedBorderWidth=-572662307 iScrollWidth=-572662307 iCaptionHeight=-572662307 iMenuHeight=-572662307
+q1440.metrics.SystemParametersInfoForDpi.192.old_size	OK	0	87	iBorderWidth=-572662307 iPaddedBorderWidth=-572662307 iScrollWidth=-572662307 iCaptionHeight=-572662307 iMenuHeight=-572662307
+q1440.metrics.SystemParametersInfoForDpi.288.old_size	OK	0	87	iBorderWidth=-572662307 iPaddedBorderWidth=-572662307 iScrollWidth=-572662307 iCaptionHeight=-572662307 iMenuHeight=-572662307
+q1440.metrics.end	INFO	-	-	starts=1

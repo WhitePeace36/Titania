@@ -1,0 +1,30 @@
+1	q1440.kinds.key.default	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+2	q1440.kinds.key.default	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+3	q1440.kinds.key.default	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+1	q1440.kinds.key.empty_DACL	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+2	q1440.kinds.key.empty_DACL	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+3	q1440.kinds.key.empty_DACL	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+1	q1440.kinds.key.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+2	q1440.kinds.key.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+3	q1440.kinds.key.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+1	q1440.kinds.key.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+2	q1440.kinds.key.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+3	q1440.kinds.key.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+1	q1440.kinds.key.Everyone_and_package.label_low	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+2	q1440.kinds.key.Everyone_and_package.label_low	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+3	q1440.kinds.key.Everyone_and_package.label_low	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+1	q1440.kinds.key.Everyone_and_package.label_medium	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+2	q1440.kinds.key.Everyone_and_package.label_medium	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+3	q1440.kinds.key.Everyone_and_package.label_medium	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+1	q1440.kinds.key.Everyone_package_refused	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+2	q1440.kinds.key.Everyone_package_refused	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+3	q1440.kinds.key.Everyone_package_refused	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+1	q1440.kinds.key.Everyone.label_low	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+2	q1440.kinds.key.Everyone.label_low	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+3	q1440.kinds.key.Everyone.label_low	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+1	q1440.kinds.key.no_DACL	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+2	q1440.kinds.key.no_DACL	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+3	q1440.kinds.key.no_DACL	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+1	q1440.kinds.key.no_DACL.label_low	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+2	q1440.kinds.key.no_DACL.label_low	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+3	q1440.kinds.key.no_DACL.label_low	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000

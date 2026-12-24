@@ -1,0 +1,69 @@
+#oracle v2 suite=q1440con ptr=8 groups=1
+q1440.con.start	INFO	-	-	each read: count:bytes; 'waits' means that only a line 'z' typed after 300 ms ended it
+q1440.con.utf8.mixed.line.ReadFile_1	OK	1	kept	reads=1:C3 1:A9 1:F0 1:9F 1:98 1:80 1:EF 1:BF 1:BD 1:E4 1:B8 1:AD 1:61 1:0D 1:0A waits,then_1:7A events_left=1
+q1440.con.utf8.mixed.line.ReadFile_2	OK	1	kept	reads=2:C3A9 2:F09F 2:9880 2:EFBF 2:BDE4 2:B8AD 2:610D 1:0A waits,then_2:7A0D events_left=1
+q1440.con.utf8.mixed.line.ReadFile_3	OK	1	kept	reads=3:C3A9F0 3:9F9880 3:EFBFBD 3:E4B8AD 3:610D0A waits,then_3:7A0D0A events_left=1
+q1440.con.utf8.mixed.line.ReadFile_4	OK	1	kept	reads=4:C3A9F09F 4:9880EFBF 4:BDE4B8AD 3:610D0A waits,then_3:7A0D0A events_left=1
+q1440.con.utf8.mixed.line.ReadFile_64	OK	1	kept	reads=12:C3A9F09F9880E4B8AD610D0A waits,then_3:7A0D0A events_left=1
+q1440.con.utf8.mixed.raw.ReadFile_1	OK	1	kept	reads=1:C3 1:A9 1:EF 1:BF 1:BD 1:EF 1:BF 1:BD 1:E4 1:B8 1:AD 1:61 1:0D waits,then_1:7A events_left=3
+q1440.con.utf8.mixed.raw.ReadFile_2	OK	1	kept	reads=2:C3A9 2:EFBF 2:BDEF 2:BFBD 2:E4B8 2:AD61 1:0D waits,then_1:7A events_left=2
+q1440.con.utf8.mixed.raw.ReadFile_64	OK	1	kept	reads=13:C3A9EFBFBDEFBFBDE4B8AD610D waits,then_1:7A events_left=2
+q1440.con.utf8.emoji_only.line.ReadFile_1	OK	1	kept	reads=1:F0 1:9F 1:98 1:80 1:EF 1:BF 1:BD 1:0D events_left=1
+q1440.con.utf8.emoji_only.line.ReadFile_3	OK	1	kept	reads=3:F09F98 3:80EFBF 3:BD0D0A waits,then_3:7A0D0A events_left=1
+q1440.con.utf8.chinese.line.ReadFile_1	OK	1	kept	reads=1:E4 1:B8 1:AD 1:0D 1:0A waits,then_1:7A events_left=1
+q1440.con.utf8.chinese.line.ReadFile_2	OK	1	kept	reads=2:E4B8 2:AD0D 1:0A waits,then_2:7A0D events_left=1
+q1440.con.cp437.mixed.line.ReadFile_1	OK	1	kept	reads=1:82 1:3F 1:3F 1:3F 1:3F 1:61 1:0D 1:0A waits,then_1:7A events_left=1
+q1440.con.mixed.line.ReadConsoleW_1	OK	1	kept	reads=1:00E9 1:D83D 1:DE00 1:4E2D 1:0061 1:000D 1:000A waits,then_1:007A events_left=1
+q1440.con.mixed.raw.ReadConsoleW_1	OK	1	kept	reads=1:00E9 1:D83D 1:DE00 1:4E2D 1:0061 1:000D waits,then_1:007A events_left=3
+q1440.con.ctrl_z.alone.ReadFile	OK	1	kept	reads=0: waits,then_3:7A0D0A events_left=1
+q1440.con.ctrl_z.first.ReadFile	OK	1	kept	reads=0: waits,then_3:7A0D0A events_left=1
+q1440.con.ctrl_z.first.ReadFile_2	OK	1	kept	reads=0: 2:6263 2:0D0A waits,then_2:7A0D events_left=1
+q1440.con.ctrl_z.later.ReadFile	OK	1	kept	reads=6:61621A630D0A waits,then_3:7A0D0A events_left=1
+q1440.con.ctrl_z.second_line.ReadFile	OK	1	kept	reads=4:61620D0A 0: 4:63640D0A waits,then_3:7A0D0A events_left=1
+q1440.con.ctrl_z.first.not_processed.ReadFile	OK	1	kept	reads=0: waits,then_2:7A0D events_left=1
+q1440.con.ctrl_z.first.raw.ReadFile	OK	1	kept	reads=0: waits,then_1:7A events_left=2
+q1440.con.ctrl_z.first.ReadConsoleW	OK	1	kept	reads=6:001A006100620063000D000A waits,then_3:007A000D000A events_left=1
+q1440.con.ctrl_z.first.utf8.ReadFile	OK	1	kept	reads=0: waits,then_3:7A0D0A events_left=1
+q1440.con.waiting_in_ReadConsoleW.line.WriteConsoleInputW.key_a_and_enter	OK	1	kept	written=4 write_waited=0 reader_woke=1 reader: 3:0061000D000A events_left=2
+q1440.con.waiting_in_ReadConsoleW.line.WriteConsoleInputW.key_a	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 4:0061007A000D000A events_left=1
+q1440.con.waiting_in_ReadConsoleW.line.WriteConsoleInputW.focus_event	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 3:007A000D000A events_left=1
+q1440.con.waiting_in_ReadConsoleW.line.WriteConsoleInputW.mouse_event	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 3:007A000D000A events_left=1
+q1440.con.waiting_in_ReadConsoleW.line.WriteConsoleInputW.shift_key	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 3:007A000D000A events_left=1
+q1440.con.waiting_in_ReadConsoleW.line.WriteConsoleInputW.key_up_only	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 3:007A000D000A events_left=1
+q1440.con.waiting_in_ReadFile.line.WriteConsoleInputW.key_a_and_enter	OK	1	kept	written=4 write_waited=0 reader_woke=1 reader: 3:610D0A events_left=1
+q1440.con.waiting_in_ReadFile.line.WriteConsoleInputW.key_a	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 4:617A0D0A events_left=1
+q1440.con.waiting_in_ReadFile.line.WriteConsoleInputW.focus_event	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 3:7A0D0A events_left=1
+q1440.con.waiting_in_ReadFile.line.WriteConsoleInputW.mouse_event	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 3:7A0D0A events_left=1
+q1440.con.waiting_in_ReadFile.line.WriteConsoleInputW.shift_key	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 3:7A0D0A events_left=1
+q1440.con.waiting_in_ReadFile.line.WriteConsoleInputW.key_up_only	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 3:7A0D0A events_left=1
+q1440.con.waiting_in_ReadConsoleW.raw.WriteConsoleInputW.key_a_and_enter	OK	1	kept	written=4 write_waited=0 reader_woke=1 reader: 2:0061000D events_left=0
+q1440.con.waiting_in_ReadConsoleW.raw.WriteConsoleInputW.key_a	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: 1:0061 events_left=0
+q1440.con.waiting_in_ReadConsoleW.raw.WriteConsoleInputW.focus_event	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 1:007A events_left=2
+q1440.con.waiting_in_ReadConsoleW.raw.WriteConsoleInputW.mouse_event	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 1:007A events_left=2
+q1440.con.waiting_in_ReadConsoleW.raw.WriteConsoleInputW.shift_key	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 1:007A events_left=2
+q1440.con.waiting_in_ReadConsoleW.raw.WriteConsoleInputW.key_up_only	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 1:007A events_left=2
+q1440.con.waiting_in_ReadFile.raw.WriteConsoleInputW.key_a_and_enter	OK	1	kept	written=4 write_waited=0 reader_woke=1 reader: 2:610D events_left=0
+q1440.con.waiting_in_ReadFile.raw.WriteConsoleInputW.key_a	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: 1:61 events_left=0
+q1440.con.waiting_in_ReadFile.raw.WriteConsoleInputW.focus_event	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 1:7A events_left=2
+q1440.con.waiting_in_ReadFile.raw.WriteConsoleInputW.mouse_event	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 1:7A events_left=2
+q1440.con.waiting_in_ReadFile.raw.WriteConsoleInputW.shift_key	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 1:7A events_left=2
+q1440.con.waiting_in_ReadFile.raw.WriteConsoleInputW.key_up_only	OK	1	kept	written=1 write_waited=0 reader_woke=0 reader: after_z: 1:7A events_left=2
+q1440.con.waiting_in_ReadConsoleInputW.WriteConsoleInputW.key_a_and_enter	OK	1	kept	written=4 write_waited=0 reader_woke=1 reader: ret=1 records=4 type=1 char=61 down=1 events_left=0
+q1440.con.waiting_in_ReadConsoleInputW.WriteConsoleInputW.key_a	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=1 char=61 down=1 events_left=0
+q1440.con.waiting_in_ReadConsoleInputW.WriteConsoleInputW.focus_event	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=10 char=0 down=0 events_left=0
+q1440.con.waiting_in_ReadConsoleInputW.WriteConsoleInputW.mouse_event	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=2 char=0 down=0 events_left=0
+q1440.con.waiting_in_ReadConsoleInputW.WriteConsoleInputW.shift_key	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=1 char=0 down=1 events_left=0
+q1440.con.waiting_in_ReadConsoleInputW.WriteConsoleInputW.key_up_only	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=1 char=61 down=0 events_left=0
+q1440.con.waiting_in_ReadConsoleInputA.WriteConsoleInputW.key_a_and_enter	OK	1	kept	written=4 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=10 char=0 down=0 events_left=4
+q1440.con.waiting_in_ReadConsoleInputA.WriteConsoleInputW.key_a	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=1 char=61 down=1 events_left=0
+q1440.con.waiting_in_ReadConsoleInputA.WriteConsoleInputW.focus_event	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=10 char=0 down=0 events_left=0
+q1440.con.waiting_in_ReadConsoleInputA.WriteConsoleInputW.mouse_event	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=10 char=0 down=0 events_left=1
+q1440.con.waiting_in_ReadConsoleInputA.WriteConsoleInputW.shift_key	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=1 char=0 down=1 events_left=0
+q1440.con.waiting_in_ReadConsoleInputA.WriteConsoleInputW.key_up_only	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=1 type=1 char=61 down=0 events_left=0
+q1440.con.waiting_in_WaitForSingleObject.WriteConsoleInputW.key_a_and_enter	OK	1	kept	written=4 write_waited=0 reader_woke=1 reader: ret=1 records=0 type=0 char=0 down=0 events_left=4
+q1440.con.waiting_in_WaitForSingleObject.WriteConsoleInputW.key_a	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=0 type=0 char=0 down=0 events_left=1
+q1440.con.waiting_in_WaitForSingleObject.WriteConsoleInputW.focus_event	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=0 type=0 char=0 down=0 events_left=1
+q1440.con.waiting_in_WaitForSingleObject.WriteConsoleInputW.mouse_event	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=0 type=0 char=0 down=0 events_left=1
+q1440.con.waiting_in_WaitForSingleObject.WriteConsoleInputW.shift_key	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=0 type=0 char=0 down=0 events_left=2
+q1440.con.waiting_in_WaitForSingleObject.WriteConsoleInputW.key_up_only	OK	1	kept	written=1 write_waited=0 reader_woke=1 reader: ret=1 records=0 type=0 char=0 down=0 events_left=1
+q1440.con.end	INFO	-	-	starts=67

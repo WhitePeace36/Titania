@@ -1,0 +1,147 @@
+#oracle v2 suite=q1440tests2 ptr=4 groups=2
+q1440.tests_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.tests_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.tests_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.tests_env.end	INFO	-	-	starts=1
+q1440.run.setup	INFO	-	-	programs=1
+q1440.run.user32_585.fail_01	OK	-	-	FAIL line 72: !(UnregisterClassW(L"t585thread", ((void *)0))) (error 57005) 
+q1440.run.user32_585.fail_02	OK	-	-	FAIL line 72: GetLastError() == (1412) (error 57005) 
+q1440.run.user32_585.fail_03	OK	-	-	FAIL line 73: !OpenClipboard(NULL) (error 57005) 
+q1440.run.user32_585.fail_04	OK	-	-	FAIL line 81: !IsWindow(mine) && child_destroys == 1 (error 0) 
+q1440.run.user32_585.fail_05	OK	-	-	FAIL line 83: UnregisterClassW(L"t585thread", NULL) (error 1411) 
+q1440.run.user32_585.fail_06	OK	-	-	FAIL line 259: h && SendMessageW(h, WM_APP, 0, 0) == 0 && DestroyWindow(h) (error 0) 
+q1440.run.user32_585.fail_07	OK	-	-	FAIL line 260: UnregisterClassW(L"BUTTON", dll) (error 1412) 
+q1440.run.user32_585.fail_08	OK	-	-	FAIL line 264: h && SendMessageW(h, WM_APP, 0, 0) == 0 && DestroyWindow(h) (error 1412) 
+q1440.run.user32_585.fail_09	OK	-	-	FAIL line 265: UnregisterClassW(L"ScrollBar", dll) (error 1412) 
+q1440.run.user32_585.fail_10	OK	-	-	FAIL line 266: UnregisterClassW(L"ScrollBar", dll) (error 1412) 
+q1440.run.user32_585.fail_11	OK	-	-	FAIL line 267: GetLastError() == (1411l) (error 1412) 
+q1440.run.user32_585.fail_12	OK	-	-	FAIL line 270: ga1 && ga1 == ga2 && ga3 && ga3 != ga1 (error 1412) 
+q1440.run.user32_585.fail_13	OK	-	-	FAIL line 273: a_sig && b_sig && a_sig == b_sig (error 1412) 
+q1440.run.user32_585.fail_14	OK	-	-	FAIL line 274: GetClassInfoW(exe, L"t585_\x03C3", &wc) && wc.lpfnWndProc == child_proc (error 1411) 
+q1440.run.user32_585.fail_15	OK	-	-	FAIL line 277: h && FindWindowExW(NULL, NULL, L"t585_\x03A3", L"title_\x03C3") == h (error 1407) 
+q1440.run.user32_585.fail_16	OK	-	-	FAIL line 279: SetPropW(h, L"prop_\x03A3", (HANDLE)(INT_PTR)42) (error 1400) 
+q1440.run.user32_585.fail_17	OK	-	-	FAIL line 280: GetPropW(h, L"prop_\x03C3") == (HANDLE)(INT_PTR)42 && GetPropW(h, L"prop_\x03C2") == NULL (error 1400) 
+q1440.run.user32_585.fail_18	OK	-	-	FAIL line 281: RemovePropW(h, L"prop_\x03C3") == (HANDLE)(INT_PTR)42 (error 2) 
+q1440.run.user32_585.fail_19	OK	-	-	FAIL line 282: DestroyWindow(h) && UnregisterClassW(L"t585_\x03C3", exe) && UnregisterClassW(L"t585_\x03A3", dll) (error 1400) 
+q1440.run.user32_585.fail_20	OK	-	-	FAIL line 283: reg(L"t585_\x03C3", child_proc, 0, exe, 0) == a_sig && UnregisterClassW(L"t585_\x03A3", exe) (error 1400) 
+q1440.run.user32_585	TIMEOUT	-	-	FAIL line 283: reg(L"t585_\x03C3", child_proc, 0, exe, 0) == a_sig && UnregisterClassW(L"t585_\x03A3", exe) (error 1400) 
+q1440.run.wave_1152_anticheat_wmi_net_input	OK	0xC0000005	-	fails=0 last=
+q1440.run.wave_1015_sweep69_70.fail_01	OK	-	-	FAIL tests/wave_1015_sweep69_70.c:211: next update reads a ContentInfo (gle=2148077569) 
+q1440.run.wave_1015_sweep69_70.fail_02	OK	-	-	FAIL tests/wave_1015_sweep69_70.c:213: data content (gle=13) 
+q1440.run.wave_1015_sweep69_70.fail_03	OK	-	-	FAIL tests/wave_1015_sweep69_70.c:274: VERIFY_HASH short digest: gle 80091007 (gle=2148077575) 
+q1440.run.wave_1015_sweep69_70.fail_04	OK	-	-	FAIL tests/wave_1015_sweep69_70.c:301: position 3 missing (gle=3772834016) 
+q1440.run.wave_1015_sweep69_70.fail_05	OK	-	-	FAIL tests/wave_1015_sweep69_70.c:309: by command, range past the items (gle=3772834016) 
+q1440.run.wave_1015_sweep69_70.fail_06	OK	-	-	WAVE_1015 FAILED (5) 
+q1440.run.wave_1015_sweep69_70	OK	0x00000001	-	fails=6 last=WAVE_1015 FAILED (5) 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_01	OK	-	-	FAIL line 586: SIB5B-5 MPEGLayer3Decoder failed hr=0x80040154 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_02	OK	-	-	FAIL line 646: SIB5B-5 CMpegVideoCodec failed hr=0x80040200 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_03	OK	-	-	FAIL line 690: SIB5B-14 RGB24->RGB32 hr=0x8000ffff len=-1 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_04	OK	-	-	FAIL line 717: SIB5B-14 RGB32->RGB24 hr=0x8000ffff len=-1 (expected 48) 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_05	OK	-	-	FAIL line 811: SIB5B-11 ARGB32->AYUV failed hr=0x80070057 len=0 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_06	OK	-	-	FAIL line 835: SIB5B-12 ARGB32->NV11 failed hr=0xc00d36b4 len=0 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_07	OK	-	-	FAIL line 835: SIB5B-12 ARGB32->P208 failed hr=0xc00d36b4 len=0 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_08	OK	-	-	FAIL line 835: SIB5B-12 ARGB32->Y216 failed hr=0xc00d36b4 len=0 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_09	OK	-	-	FAIL line 835: SIB5B-12 ARGB32->v410 failed hr=0xc00d36b4 len=0 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_10	OK	-	-	FAIL line 835: SIB5B-12 ARGB32->Y41P failed hr=0xc00d36b4 len=0 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_11	OK	-	-	FAIL line 835: SIB5B-12 ARGB32->Y41T failed hr=0xc00d36b4 len=0 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_12	OK	-	-	FAIL line 835: SIB5B-12 ARGB32->Y42T failed hr=0xc00d36b4 len=0 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_13	OK	-	-	FAIL line 852: SIB5B-12 420O->ARGB32 failed hr=0xc00d36b4 BGR=(2,0,0) 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_14	OK	-	-	FAIL line 871: Review #4 SetOutputType ARGB32 failed 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_15	OK	-	-	FAIL line 927: Review #6 v410 aperture setup failed 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_16	OK	-	-	FAIL line 939: Review #6 v410 aperture ProcessOutput failed hr=0xc00d6d60 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_17	OK	-	-	FAIL line 998: SIB5B-13 16bpp ICDecompress failed: -201 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_18	OK	-	-	FAIL line 1001: SIB5B-13 16bpp RGB555 expected red, got (0,0,0) 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_19	OK	-	-	FAIL line 1013: SIB5B-13 8bpp gray ICDecompress failed: r=-201 px=0 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_20	OK	-	-	FAIL line 1026: SIB5B-13 8bpp palettized expected index 2, got 0 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_21	OK	-	-	FAIL line 998: SIB5B-13 16bpp ICDecompress failed: -201 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_22	OK	-	-	FAIL line 1001: SIB5B-13 16bpp RGB555 expected red, got (0,0,0) 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_23	OK	-	-	FAIL line 1013: SIB5B-13 8bpp gray ICDecompress failed: r=-201 px=0 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_24	OK	-	-	FAIL line 1026: SIB5B-13 8bpp palettized expected index 2, got 0 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_25	OK	-	-	FAIL line 1069: SIB5D-9 no server cert with key 
+q1440.run.wave_1351_media_tls_p5_siblings.fail_26	OK	-	-	FAIL line 1288: SIB5A-15 IPAddr destroy test #3 fired=0 alive=1 
+q1440.run.wave_1351_media_tls_p5_siblings	OK	0xC0000005	-	fails=26 last=FAIL line 1288: SIB5A-15 IPAddr destroy test #3 fired=0 alive=1 
+q1440.run.wave_980	OK	0xC0000005	-	fails=0 last=
+q1440.run.wave_1404_h4_ui_gdi_0xmm.fail_01	OK	-	-	FAIL [tests/wave_1404_h4_ui_gdi_0xmm.c:63]: GetCurrentObject(wdc, OBJ_BITMAP) == NULL (le=0) 
+q1440.run.wave_1404_h4_ui_gdi_0xmm.fail_02	OK	-	-	FAIL [tests/wave_1404_h4_ui_gdi_0xmm.c:113]: GetObjectType after DeleteObject (le=0) 
+q1440.run.wave_1404_h4_ui_gdi_0xmm.fail_03	OK	-	-	FAIL [tests/wave_1404_h4_ui_gdi_0xmm.c:312]: GetMessageW hot (le=1400) 
+q1440.run.wave_1404_h4_ui_gdi_0xmm.fail_04	OK	-	-	FAIL [tests/wave_1404_h4_ui_gdi_0xmm.c:314]: GetMessageA WM_CHAR (le=1400) 
+q1440.run.wave_1404_h4_ui_gdi_0xmm.fail_05	OK	-	-	FAIL [tests/wave_1404_h4_ui_gdi_0xmm.c:316]: GetMessageW WM_QUIT (le=0) 
+q1440.run.wave_1404_h4_ui_gdi_0xmm	OK	0xC0000005	-	fails=5 last=FAIL [tests/wave_1404_h4_ui_gdi_0xmm.c:316]: GetMessageW WM_QUIT (le=0) 
+q1440.run.wave_982.fail_01	OK	-	-	FAIL tests/wave_982.c:200: IEnumDMO::Clone -> E_NOTIMPL 
+q1440.run.wave_982.fail_02	OK	-	-	FAIL tests/wave_982.c:258: GetEvent after SetDefaultSyncSource -> S_OK EC_CLOCK_CHANGED 
+q1440.run.wave_982.fail_03	OK	-	-	WAVE_982 FAILED (2) 
+q1440.run.wave_982	OK	0x00000001	-	fails=3 last=WAVE_982 FAILED (2) 
+q1440.run.wave_1383_p4_net_com_media.fail_01	OK	-	-	FAIL line 210: NullRenderer ReceiveMultiple(0x40000001) hr=0x80004005 
+q1440.run.wave_1383_p4_net_com_media.fail_02	OK	-	-	FAIL line 212: NullRenderer ReceiveMultiple(0x7FFFFFFF) hr=0x80004005 
+q1440.run.wave_1383_p4_net_com_media	OK	0xC0000005	-	fails=2 last=FAIL line 212: NullRenderer ReceiveMultiple(0x7FFFFFFF) hr=0x80004005 
+q1440.run.p1_closure_434	OK	0xC0000005	-	fails=0 last=
+q1440.run.wave_863	OK	0xC0000005	-	fails=0 last=
+q1440.run.wave_1245_sax_file_url	TIMEOUT	-	-	-
+q1440.run.wave_1410_h4_sibs_d2d_dshow_flush.fail_01	OK	-	-	FAIL tests/wave_1410_h4_sibs_d2d_dshow_flush.c:148: file store kept 9 of 48 certificates (a stale save cleared the dirty state) 
+q1440.run.wave_1410_h4_sibs_d2d_dshow_flush.fail_02	OK	-	-	FAIL tests/wave_1410_h4_sibs_d2d_dshow_flush.c:287: factory lock still held after Leave() 
+q1440.run.wave_1410_h4_sibs_d2d_dshow_flush.fail_03	OK	-	-	FAIL tests/wave_1410_h4_sibs_d2d_dshow_flush.c:406: EndDraw hr=0x80004002 
+q1440.run.wave_1410_h4_sibs_d2d_dshow_flush.fail_04	OK	-	-	FAIL tests/wave_1410_h4_sibs_d2d_dshow_flush.c:433: replay EndDraw hr=0x80004002 
+q1440.run.wave_1410_h4_sibs_d2d_dshow_flush.fail_05	OK	-	-	FAIL tests/wave_1410_h4_sibs_d2d_dshow_flush.c:434: the replay never emptied the glyph atlas 
+q1440.run.wave_1410_h4_sibs_d2d_dshow_flush	TIMEOUT	-	-	FAIL tests/wave_1410_h4_sibs_d2d_dshow_flush.c:434: the replay never emptied the glyph atlas 
+q1440.run.wave_1395_h3_deadlock_vk_leaks.fail_01	OK	-	-	FAIL tests/wave_1395_h3_deadlock_vk_leaks.c:1099: win32u.dll unexpectedly loaded before test_win32u_lazy_addr_index 
+q1440.run.wave_1395_h3_deadlock_vk_leaks.fail_02	OK	-	-	FAIL tests/wave_1395_h3_deadlock_vk_leaks.c:272: DirectSoundCreate8 failed: 0x88780078 
+q1440.run.wave_1395_h3_deadlock_vk_leaks.fail_03	OK	-	-	FAIL tests/wave_1395_h3_deadlock_vk_leaks.c:620: IDMOWrapperFilter::Init failed: 0x80040110 
+q1440.run.wave_1395_h3_deadlock_vk_leaks.fail_04	OK	-	-	FAIL tests/wave_1395_h3_deadlock_vk_leaks.c:638: DmoWrapperFilter pins missing 
+q1440.run.wave_1395_h3_deadlock_vk_leaks.fail_05	OK	-	-	FAIL tests/wave_1395_h3_deadlock_vk_leaks.c:883: Inherited friendly name missing after ADD_REPLACE_INHERIT 
+q1440.run.wave_1395_h3_deadlock_vk_leaks.fail_06	OK	-	-	FAIL tests/wave_1395_h3_deadlock_vk_leaks.c:892: Expected 1500 certs after ADD_REPLACE, got 1502 
+q1440.run.wave_1395_h3_deadlock_vk_leaks.fail_07	OK	-	-	FAIL tests/wave_1395_h3_deadlock_vk_leaks.c:905: ADD_NEW after custom SHA1 re-index failed: 0x80092005 
+q1440.run.wave_1395_h3_deadlock_vk_leaks.fail_08	OK	-	-	FAIL tests/wave_1395_h3_deadlock_vk_leaks.c:909: ADD_NEW after CertDeleteCertificateFromStore failed 
+q1440.run.wave_1395_h3_deadlock_vk_leaks.fail_09	OK	-	-	FAIL tests/wave_1395_h3_deadlock_vk_leaks.c:1020: Reg store ADD_NEW after custom-SHA1 add: ok=1 err=0x80092004 
+q1440.run.wave_1395_h3_deadlock_vk_leaks.fail_10	OK	-	-	FAIL tests/wave_1395_h3_deadlock_vk_leaks.c:1038: Reg store expected 1 cert after ADD_REPLACE_EXISTING, got 2 
+q1440.run.wave_1395_h3_deadlock_vk_leaks.fail_11	OK	-	-	FAIL tests/wave_1395_h3_deadlock_vk_leaks.c:1077: S2 ADD_USE_EXISTING with new_h should find link 
+q1440.run.wave_1395_h3_deadlock_vk_leaks.fail_12	OK	-	-	FAIL tests/wave_1395_h3_deadlock_vk_leaks.c:1129: AddJobA failed: err=50 needed=0 
+q1440.run.wave_1395_h3_deadlock_vk_leaks.fail_13	OK	-	-	WAVE_1395_H3_DEADLOCK_VK_LEAKS FAILED (76 pass, 12 fail) 
+q1440.run.wave_1395_h3_deadlock_vk_leaks	OK	0x00000001	-	fails=13 last=WAVE_1395_H3_DEADLOCK_VK_LEAKS FAILED (76 pass, 12 fail) 
+q1440.run.wave_1018_audit23_24	TIMEOUT	-	-	-
+q1440.run.wave_917	OK	0xC0000005	-	fails=0 last=
+q1440.run.wave_1132_sweep91_u32_gdi.fail_01	OK	-	-	FAIL line 134: IntersectClipRect emptying 1-rect clip below bottom ret=3 (want 1) 
+q1440.run.wave_1132_sweep91_u32_gdi	OK	0x00000001	-	fails=1 last=wave_1132_sweep91_u32_gdi: 71 checks, 1 failed 
+q1440.run.wave_1334_comctl32_quartz_user32_closure.fail_01	OK	-	-	FAIL [tests/wave_1334_comctl32_quartz_user32_closure.c:155]: CS_OWNDC ScrollWindow expected scaled right=10 got 5 
+q1440.run.wave_1334_comctl32_quartz_user32_closure	OK	0xC0000005	-	fails=1 last=FAIL [tests/wave_1334_comctl32_quartz_user32_closure.c:155]: CS_OWNDC ScrollWindow expected scaled right=10 got 5 
+q1440.run.test_missing_dlls_1433.fail_01	OK	-	-	FAIL [tests/test_missing_dlls_1433.c:110]: bogus clsid hr=0 out=00C23C50 
+q1440.run.test_missing_dlls_1433.fail_02	OK	-	-	FAIL [tests/test_missing_dlls_1433.c:197]: add_VisibilityChanged hr=0x80004021 
+q1440.run.test_missing_dlls_1433.fail_03	OK	-	-	FAIL [tests/test_missing_dlls_1433.c:208]: extra Release #1 != 1 
+q1440.run.test_missing_dlls_1433	OK	0xC0000005	-	fails=3 last=FAIL [tests/test_missing_dlls_1433.c:208]: extra Release #1 != 1 
+q1440.run.wave_1044_sweep83_84.fail_01	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:274: CreateStream('') (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_02	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:300: delete codepage (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_03	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:313: Delete(non-simple UserDefined) (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_04	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:315: deleted (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_05	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:394: add 1 (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_06	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:396: add 2 (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_07	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:401: the last tool moved into the hole (0) (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_08	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:408: lParam from the deleted slot 0 (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_09	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:443: metrics 0 0 0 (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_10	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:448: duplicate id (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_11	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:449: reserved ids (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_12	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:450: sort (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_13	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:455: insert into a missing group (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_14	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:459: SETITEM to a missing group (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_15	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:461: SETITEM to a group (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_16	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:466: hit flags 48 (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_17	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:471: remove all (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_18	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:473: an emptied (not freed) list sorts (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_19	OK	-	-	FAIL tests/wave_1044_sweep83_84.c:587: height 0 trimming n 2 (gle=0) 
+q1440.run.wave_1044_sweep83_84.fail_20	OK	-	-	WAVE_1044 FAILED (19) 
+q1440.run.wave_1044_sweep83_84	OK	0x00000001	-	fails=20 last=WAVE_1044 FAILED (19) 
+q1440.run.wave_1009_sweep59_60	OK	0xC0000005	-	fails=0 last=
+q1440.run.wave_946.fail_01	OK	-	-	FAIL line 163: no leaked global atom after DestroyWindow 
+q1440.run.wave_946.fail_02	OK	-	-	FAIL line 380: GetObjectA(font, 256) 
+q1440.run.wave_946.fail_03	OK	-	-	FAIL line 407: DeleteObject(memDC) 
+q1440.run.wave_946.fail_04	OK	-	-	FAIL line 413: GetStockObject(20) OBJ_COLORSPACE 
+q1440.run.wave_946.fail_05	OK	-	-	WAVE_946 FAIL (67 pass, 4 fail) 
+q1440.run.wave_946	OK	0x00000001	-	fails=5 last=WAVE_946 FAIL (67 pass, 4 fail) 
+q1440.run.wave_958	TIMEOUT	-	-	-
+q1440.run.wave_1384_p4_gfx_ole_ui2	OK	0xC0000409	-	fails=0 last=ERROR:             vkQueuePresentKHR: Invalid queue [VUID-vkQueuePresentKHR-queue-parameter] 
+q1440.run.wave_1323_richedit_conformance.fail_01	OK	-	-	FAIL [tests/wave_1323_richedit_conformance.c:257]: WS_EX_CLIENTEDGE clamp expected -1,-1, got 0,0 
+q1440.run.wave_1323_richedit_conformance.fail_02	OK	-	-	FAIL [tests/wave_1323_richedit_conformance.c:261]: EM_SETRECT(1) raw rect mismatch 
+q1440.run.wave_1323_richedit_conformance.fail_03	OK	-	-	FAIL [tests/wave_1323_richedit_conformance.c:264]: ECO_SELECTIONBAR should shift left by +8, got 17 
+q1440.run.wave_1323_richedit_conformance	OK	0xC0000005	-	fails=3 last=FAIL [tests/wave_1323_richedit_conformance.c:264]: ECO_SELECTIONBAR should shift left by +8, got 17 
+q1440.run.test_hunt6_dcomp_sync_com_perf_1438	OK	0xC0000005	-	fails=0 last=
+q1440.run.test_p2_com_mf_wmv_1440	OK	0xC0000005	-	fails=0 last=
+q1440.run.wave_908	OK	0xC0000005	-	fails=0 last=
+q1440.run.end	INFO	-	-	starts=1

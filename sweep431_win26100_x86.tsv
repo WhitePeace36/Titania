@@ -1,0 +1,70 @@
+#oracle v2 suite=q1440more27 ptr=4 groups=5
+q1440.guard.cases	OK	0x00000000	-	 exit=4D;start: own_call=7 SetProcessValidCallTargets=there policy=1,1; READWRITE: valid=0/998,1 invalid=0/998,0 offset_8=0/87,1 flags_4=0/5,4; READONLY: valid=0/998,1 invalid=0/998,0 offset_8=0/87,1 flags_4=0/5,4; EXECUTE_READWRITE: valid=1/0,3 invalid=1/0,2 offset_8=0/87,1 flags_4=0/5,4; EXECUTE_READ: valid=1/0,3 invalid=1/0,2 offset_8=0/87,1 flags_4=0/5,4; EXECUTE_READWRITE_TARGETS_INVALID: valid=1/0,3 invalid=1/0,2 offset_8=0/87,1 flags_4=0/5,4; EXECUTE_READ_TARGETS_INVALID: valid=1/0,3 invalid=1/0,2 offset_8=0/87,1 flags_4=0/5,4; NOACCESS: valid=1/0,3 invalid=1/0,2 offset_8=0/87,1 flags_4=0/5,4; end
+q1440.guard.checked_pointer	OK	0x00000000	-	 exit=C0000409;start: own_call=7 SetProcessValidCallTargets=there policy=1,1; checked_call:
+q1440.guard.call_of_an_invalid_target	OK	0x00000000	-	 exit=C0000409;start: own_call=7 SetProcessValidCallTargets=there policy=1,1; READWRITE: valid=0/998,1 invalid=0/998,0 offset_8=0/87,1 flags_4=0/5,4; READONLY: valid=0/998,1 invalid=0/998,0 offset_8=0/87,1 flags_4=0/5,4; EXECUTE_READWRITE: valid=1/0,3 invalid=1/0,2 offset_8=0/87,1 flags_4=0/5,4; EXECUTE_READ: valid=1/0,3 invalid=1/0,2 offset_8=0/87,1 flags_4=0/5,4; EXECUTE_READWRITE_TARGETS_INVALID: valid=1/0,3 invalid=1/0,2 offset_8=0/87,1 flags_4=0/5,4; EXECUTE_READ_TARGETS_INVALID: valid=1/0,3 invalid=1/0,2 offset_8=0/87,1 flags_4=0/5,4; NOACCESS: valid=1/0,3 invalid=1/0,2 offset_8=0/87,1 flags_4=0/5,4; call_of_an_invalid_target:
+q1440.guard.call_of_a_valid_target	OK	0x00000000	-	 exit=4D;start: own_call=7 SetProcessValidCallTargets=there policy=1,1; READWRITE: valid=0/998,1 invalid=0/998,0 offset_8=0/87,1 flags_4=0/5,4; READONLY: valid=0/998,1 invalid=0/998,0 offset_8=0/87,1 flags_4=0/5,4; EXECUTE_READWRITE: valid=1/0,3 invalid=1/0,2 offset_8=0/87,1 flags_4=0/5,4; EXECUTE_READ: valid=1/0,3 invalid=1/0,2 offset_8=0/87,1 flags_4=0/5,4; EXECUTE_READWRITE_TARGETS_INVALID: valid=1/0,3 invalid=1/0,2 offset_8=0/87,1 flags_4=0/5,4; EXECUTE_READ_TARGETS_INVALID: valid=1/0,3 invalid=1/0,2 offset_8=0/87,1 flags_4=0/5,4; NOACCESS: valid=0/998,1 invalid=0/998,0 offset_8=0/87,1 flags_4=0/5,4; set=1 call_of_a_valid_target: 9 end
+q1440.guard.end	INFO	-	-	starts=1
+q1440.flags.0	OK	0x00000000	-	 commit_data=yes/0,0 commit_execute=yes/0,0 reserve_data=yes/0,0 reserve_execute=yes/0,0
+q1440.flags.1	OK	0x00000000	-	 commit_data=no/50,C00000BB commit_execute=no/50,C00000BB reserve_data=no/50,C00000BB reserve_execute=no/50,C00000BB
+q1440.flags.2	OK	0x00000000	-	 commit_data=no/87,C000000D commit_execute=no/87,C000000D reserve_data=no/87,C000000D reserve_execute=no/87,C000000D
+q1440.flags.4	OK	0x00000000	-	 commit_data=no/87,C000000D commit_execute=no/87,C000000D reserve_data=no/87,C000000D reserve_execute=no/87,C000000D
+q1440.flags.8	OK	0x00000000	-	 commit_data=no/87,C000000D commit_execute=no/87,C000000D reserve_data=no/87,C000000D reserve_execute=no/87,C000000D
+q1440.flags.10	OK	0x00000000	-	 commit_data=no/87,C000000D commit_execute=no/87,C000000D reserve_data=no/87,C000000D reserve_execute=no/87,C000000D
+q1440.flags.20	OK	0x00000000	-	 commit_data=no/87,C000000D commit_execute=no/87,C000000D reserve_data=no/87,C000000D reserve_execute=no/87,C000000D
+q1440.flags.40	OK	0x00000000	-	 commit_data=no/87,C000000D commit_execute=no/87,C000000D reserve_data=no/87,C000000D reserve_execute=no/87,C000000D
+q1440.flags.80	OK	0x00000000	-	 commit_data=no/87,C000000D commit_execute=no/87,C000000D reserve_data=no/87,C000000D reserve_execute=no/87,C000000D
+q1440.flags.100	OK	0x00000000	-	 commit_data=no/87,C000000D commit_execute=no/87,C000000D reserve_data=no/87,C000000D reserve_execute=no/87,C000000D
+q1440.flags.1000	OK	0x00000000	-	 commit_data=no/87,C000000D commit_execute=no/87,C000000D reserve_data=no/87,C000000D reserve_execute=no/87,C000000D
+q1440.flags.80000000	OK	0x00000000	-	 commit_data=no/87,C000000D commit_execute=no/87,C000000D reserve_data=no/87,C000000D reserve_execute=no/87,C000000D
+q1440.flags.end	INFO	-	-	starts=1
+q1440.fresh.CopyFileW.source_80.new_file	OK	0x00000000	-	 ok=1 target=20
+q1440.fresh.CopyFileW.source_20.new_file	OK	0x00000000	-	 ok=1 target=20
+q1440.fresh.CopyFileW.source_1.new_file	OK	0x00000000	-	 ok=1 target=21
+q1440.fresh.CopyFileW.source_2.new_file	OK	0x00000000	-	 ok=1 target=22
+q1440.fresh.CopyFileW.source_4.new_file	OK	0x00000000	-	 ok=1 target=24
+q1440.fresh.CopyFileW.source_6.new_file	OK	0x00000000	-	 ok=1 target=26
+q1440.fresh.CopyFileW.source_100.new_file	OK	0x00000000	-	 ok=1 target=120
+q1440.fresh.CopyFileW.source_2000.new_file	OK	0x00000000	-	 ok=1 target=20
+q1440.fresh.FileSystemObject.source_80.new_file	OK	0x00000000	-	 result=0 target=20
+q1440.fresh.FileSystemObject.source_80.target_80	OK	0x00000000	-	 result=0 target=20
+q1440.fresh.FileSystemObject.source_80.target_20	OK	0x00000000	-	 result=0 target=20
+q1440.fresh.FileSystemObject.source_80.target_1	OK	0x00000000	-	 result=800A0046 target=1
+q1440.fresh.FileSystemObject.source_80.target_2	OK	0x00000000	-	 result=800A0046 target=2
+q1440.fresh.FileSystemObject.source_80.target_4	OK	0x00000000	-	 result=800A0046 target=4
+q1440.fresh.FileSystemObject.source_80.target_6	OK	0x00000000	-	 result=800A0046 target=6
+q1440.fresh.FileSystemObject.source_80.target_100	OK	0x00000000	-	 result=0 target=120
+q1440.fresh.FileSystemObject.source_80.target_2000	OK	0x00000000	-	 result=0 target=2020
+q1440.fresh.FileSystemObject.source_20.new_file	OK	0x00000000	-	 result=0 target=20
+q1440.fresh.FileSystemObject.source_20.target_80	OK	0x00000000	-	 result=0 target=20
+q1440.fresh.FileSystemObject.source_20.target_20	OK	0x00000000	-	 result=0 target=20
+q1440.fresh.FileSystemObject.source_20.target_1	OK	0x00000000	-	 result=800A0046 target=1
+q1440.fresh.FileSystemObject.source_20.target_2	OK	0x00000000	-	 result=800A0046 target=2
+q1440.fresh.FileSystemObject.source_20.target_4	OK	0x00000000	-	 result=800A0046 target=4
+q1440.fresh.FileSystemObject.source_20.target_6	OK	0x00000000	-	 result=800A0046 target=6
+q1440.fresh.FileSystemObject.source_20.target_100	OK	0x00000000	-	 result=0 target=120
+q1440.fresh.FileSystemObject.source_20.target_2000	OK	0x00000000	-	 result=0 target=2020
+q1440.fresh.FileSystemObject.source_1.new_file	OK	0x00000000	-	 result=0 target=21
+q1440.fresh.FileSystemObject.source_2.new_file	OK	0x00000000	-	 result=0 target=22
+q1440.fresh.FileSystemObject.source_4.new_file	OK	0x00000000	-	 result=0 target=24
+q1440.fresh.FileSystemObject.source_6.new_file	OK	0x00000000	-	 result=0 target=26
+q1440.fresh.FileSystemObject.source_100.new_file	OK	0x00000000	-	 result=0 target=120
+q1440.fresh.FileSystemObject.source_2000.new_file	OK	0x00000000	-	 result=0 target=20
+q1440.fresh.end	INFO	-	-	starts=1
+q1440.address.mswsock.dll.HOSTNAME.no_name	OK	0x00000000	-	 result=0
+q1440.address.mswsock.dll.HOSTNAME.empty_name	OK	0x00000000	-	 result=0
+q1440.address.mswsock.dll.HOSTNAME.localhost	OK	0x00000000	-	 result=0
+q1440.address.mswsock.dll.HOSTADDRBYNAME.no_name	OK	0x00000000	-	 result=0
+q1440.address.mswsock.dll.HOSTADDRBYNAME.empty_name	OK	0x00000000	-	 result=0
+q1440.address.mswsock.dll.HOSTADDRBYNAME.localhost	OK	0x00000000	-	 result=0
+q1440.address.wsock32.dll.HOSTNAME.no_name	OK	0x00000000	-	 result=0
+q1440.address.wsock32.dll.HOSTNAME.empty_name	OK	0x00000000	-	 result=0
+q1440.address.wsock32.dll.HOSTNAME.localhost	OK	0x00000000	-	 result=0
+q1440.address.wsock32.dll.HOSTADDRBYNAME.no_name	OK	0x00000000	-	 result=0
+q1440.address.wsock32.dll.HOSTADDRBYNAME.empty_name	OK	0x00000000	-	 result=0
+q1440.address.wsock32.dll.HOSTADDRBYNAME.localhost	OK	0x00000000	-	 result=0
+q1440.address.end	INFO	-	-	starts=1
+q1440.later.after_22_s	OK	0x00000000	-	 starts_another_and_ends:second_program=0,registered=0,CoCreateInstance=0/0_in_1_s; starts_another_that_waits_2500_ms_and_ends:second_program=0,registered=0,CoCreateInstance=0/0_in_3_s; starts_another_and_stays:second_program=0,registered=0,CoCreateInstance=0/0_in_0_s; ends_with_1:ended,waits; stays_and_registers_nothing:stays,waits;
+q1440.later.after_44_s	OK	0x00000000	-	 starts_another_and_ends:second_program=0,registered=0,CoCreateInstance=0/0_in_1_s; starts_another_that_waits_2500_ms_and_ends:second_program=0,registered=0,CoCreateInstance=0/0_in_3_s; starts_another_and_stays:second_program=0,registered=0,CoCreateInstance=0/0_in_0_s; ends_with_1:ended,CoCreateInstance=80080005/0_in_30_s; stays_and_registers_nothing:stays,waits;
+q1440.later.after_66_s	OK	0x00000000	-	 starts_another_and_ends:second_program=0,registered=0,CoCreateInstance=0/0_in_1_s; starts_another_that_waits_2500_ms_and_ends:second_program=0,registered=0,CoCreateInstance=0/0_in_3_s; starts_another_and_stays:second_program=0,registered=0,CoCreateInstance=0/0_in_0_s; ends_with_1:ended,CoCreateInstance=80080005/0_in_30_s; stays_and_registers_nothing:stays,waits;
+q1440.later.after_88_s	TIMEOUT	-	-	-
+q1440.later.end	TIMEOUT	-	-	the group's time is over

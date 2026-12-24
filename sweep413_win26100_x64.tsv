@@ -1,0 +1,217 @@
+#oracle v2 suite=q1440brk ptr=8 groups=7
+q1440.make.plain	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.no_identity	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.schemaLocation	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.copyright_without_namespace	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.copyright_v1	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.copyright_v3	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.copyright_v3.assembly_v3	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.unknown_attribute	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.unknown_attribute_foreign_namespace	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.unknown_attribute_v2	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.unknown_attribute_v3	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.unknown_child_v1	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.unknown_child_v2	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.unknown_child_v3	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.unknown_child_foreign_namespace	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.unknown_child_no_namespace	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.unknown_child_v1_with_children	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.text_in_assembly	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.comment	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.description	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.description_unknown_attribute	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.description_v2_attributes	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.identity_unknown_attribute	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.file_unknown_attribute	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.file_unknown_child	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.file_unknown_child_v2	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.dependency_optional_yes_missing	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.dependency_missing	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.dependency_unknown_child	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.dependency_empty	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.dependency_common_controls	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.trustInfo_unknown_child	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.trustInfo_unknown_attribute	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.trustInfo_bad_level	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.application_windowsSettings_unknown	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.compatibility_unknown_child	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.compatibility_unknown_id	OK	0x00000000	-	CreateActCtxW=yes
+q1440.make.manifestVersion_missing	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.manifestVersion_2.0	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.no_namespace	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.not_well_formed	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.empty_file	OK	0x00000000	-	CreateActCtxW=no/1006
+q1440.make.after_the_end	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.two_identities	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.make.end	INFO	-	-	starts=1
+q1440.start.no_manifest	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.plain	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.no_identity	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.schemaLocation	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.copyright_without_namespace	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.copyright_v1	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.copyright_v3	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.copyright_v3.assembly_v3	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.unknown_attribute	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.unknown_attribute_foreign_namespace	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.unknown_attribute_v2	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.unknown_attribute_v3	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.unknown_child_v1	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.unknown_child_v2	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.unknown_child_v3	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.unknown_child_foreign_namespace	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.unknown_child_no_namespace	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.unknown_child_v1_with_children	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.text_in_assembly	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.comment	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.description	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.description_unknown_attribute	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.description_v2_attributes	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.identity_unknown_attribute	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.file_unknown_attribute	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.file_unknown_child	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.file_unknown_child_v2	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.dependency_optional_yes_missing	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.dependency_missing	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.dependency_unknown_child	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.dependency_empty	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.dependency_common_controls	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.trustInfo_unknown_child	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.trustInfo_unknown_attribute	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.trustInfo_bad_level	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.application_windowsSettings_unknown	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.compatibility_unknown_child	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.compatibility_unknown_id	OK	0x00000000	-	CreateProcessW=yes exit code=77
+q1440.start.manifestVersion_missing	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.manifestVersion_2.0	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.no_namespace	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.not_well_formed	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.empty_file	OK	0x00000000	-	CreateProcessW=no/1006
+q1440.start.after_the_end	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.two_identities	OK	0x00000000	-	CreateProcessW=no/14001
+q1440.start.end	INFO	-	-	starts=1
+q1440.length.CreateProcessW.command_line_only.8000_characters	OK	0x00000000	-	CreateProcessW=yes exit code=1F40
+q1440.length.CreateProcessW.command_line_only.32000_characters	OK	0x00000000	-	CreateProcessW=yes exit code=7D00
+q1440.length.CreateProcessW.command_line_only.32764_characters	OK	0x00000000	-	CreateProcessW=yes exit code=7FFC
+q1440.length.CreateProcessW.command_line_only.32765_characters	OK	0x00000000	-	CreateProcessW=yes exit code=7FFD
+q1440.length.CreateProcessW.command_line_only.32766_characters	OK	0x00000000	-	CreateProcessW=yes exit code=7FFE
+q1440.length.CreateProcessW.command_line_only.32767_characters	OK	0x00000000	-	CreateProcessW=no/206
+q1440.length.CreateProcessW.command_line_only.32768_characters	OK	0x00000000	-	CreateProcessW=no/206
+q1440.length.CreateProcessW.command_line_only.32769_characters	OK	0x00000000	-	CreateProcessW=no/206
+q1440.length.CreateProcessW.command_line_only.40000_characters	OK	0x00000000	-	CreateProcessW=no/206
+q1440.length.CreateProcessW.command_line_only.65535_characters	OK	0x00000000	-	CreateProcessW=no/206
+q1440.length.CreateProcessW.command_line_only.70000_characters	OK	0x00000000	-	CreateProcessW=no/206
+q1440.length.CreateProcessA.command_line_only.8000_characters	OK	0x00000000	-	CreateProcessA=yes exit code=1F40
+q1440.length.CreateProcessA.command_line_only.32000_characters	OK	0x00000000	-	CreateProcessA=yes exit code=7D00
+q1440.length.CreateProcessA.command_line_only.32764_characters	OK	0x00000000	-	CreateProcessA=yes exit code=7FFC
+q1440.length.CreateProcessA.command_line_only.32765_characters	OK	0x00000000	-	CreateProcessA=yes exit code=7FFD
+q1440.length.CreateProcessA.command_line_only.32766_characters	OK	0x00000000	-	CreateProcessA=yes exit code=7FFE
+q1440.length.CreateProcessA.command_line_only.32767_characters	OK	0x00000000	-	CreateProcessA=no/87
+q1440.length.CreateProcessA.command_line_only.32768_characters	OK	0x00000000	-	CreateProcessA=no/87
+q1440.length.CreateProcessA.command_line_only.32769_characters	OK	0x00000000	-	CreateProcessA=no/87
+q1440.length.CreateProcessA.command_line_only.40000_characters	OK	0x00000000	-	CreateProcessA=no/87
+q1440.length.CreateProcessA.command_line_only.65535_characters	OK	0x00000000	-	CreateProcessA=no/206
+q1440.length.CreateProcessA.command_line_only.70000_characters	OK	0x00000000	-	CreateProcessA=no/206
+q1440.length.CreateProcessW.with_application_name.8000_characters	OK	0x00000000	-	CreateProcessW=yes exit code=1F40
+q1440.length.CreateProcessW.with_application_name.32000_characters	OK	0x00000000	-	CreateProcessW=yes exit code=7D00
+q1440.length.CreateProcessW.with_application_name.32764_characters	OK	0x00000000	-	CreateProcessW=yes exit code=7FFC
+q1440.length.CreateProcessW.with_application_name.32765_characters	OK	0x00000000	-	CreateProcessW=yes exit code=7FFD
+q1440.length.CreateProcessW.with_application_name.32766_characters	OK	0x00000000	-	CreateProcessW=yes exit code=7FFE
+q1440.length.CreateProcessW.with_application_name.32767_characters	OK	0x00000000	-	CreateProcessW=no/206
+q1440.length.CreateProcessW.with_application_name.32768_characters	OK	0x00000000	-	CreateProcessW=no/206
+q1440.length.CreateProcessW.with_application_name.32769_characters	OK	0x00000000	-	CreateProcessW=no/206
+q1440.length.CreateProcessW.with_application_name.40000_characters	OK	0x00000000	-	CreateProcessW=no/206
+q1440.length.CreateProcessW.with_application_name.65535_characters	OK	0x00000000	-	CreateProcessW=no/206
+q1440.length.CreateProcessW.with_application_name.70000_characters	OK	0x00000000	-	CreateProcessW=no/206
+q1440.length.CreateProcessA.with_application_name.8000_characters	OK	0x00000000	-	CreateProcessA=yes exit code=1F40
+q1440.length.CreateProcessA.with_application_name.32000_characters	OK	0x00000000	-	CreateProcessA=yes exit code=7D00
+q1440.length.CreateProcessA.with_application_name.32764_characters	OK	0x00000000	-	CreateProcessA=yes exit code=7FFC
+q1440.length.CreateProcessA.with_application_name.32765_characters	OK	0x00000000	-	CreateProcessA=yes exit code=7FFD
+q1440.length.CreateProcessA.with_application_name.32766_characters	OK	0x00000000	-	CreateProcessA=yes exit code=7FFE
+q1440.length.CreateProcessA.with_application_name.32767_characters	OK	0x00000000	-	CreateProcessA=no/87
+q1440.length.CreateProcessA.with_application_name.32768_characters	OK	0x00000000	-	CreateProcessA=no/87
+q1440.length.CreateProcessA.with_application_name.32769_characters	OK	0x00000000	-	CreateProcessA=no/87
+q1440.length.CreateProcessA.with_application_name.40000_characters	OK	0x00000000	-	CreateProcessA=no/87
+q1440.length.CreateProcessA.with_application_name.65535_characters	OK	0x00000000	-	CreateProcessA=no/206
+q1440.length.CreateProcessA.with_application_name.70000_characters	OK	0x00000000	-	CreateProcessA=no/206
+q1440.length.end	INFO	-	-	starts=1
+q1440.where.QueueUserWorkItem.active_at_both	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.TrySubmitThreadpoolCallback.active_at_both	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.TrySubmitThreadpoolCallback.in_the_environment	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.TrySubmitThreadpoolCallback.active.environment_without_a_context	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.TrySubmitThreadpoolCallback.active.environment_context_-1	OK	0x00000000	-	 the callback: none; the next one in the same worker: none;
+q1440.where.TrySubmitThreadpoolCallback.active.environment_context_NULL	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.TrySubmitThreadpoolCallback.in_the_environment_and_another_active	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.TrySubmitThreadpoolCallback.active_at_both.own_pool_of_one_thread	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolWork.active_at_both	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolWork.active_only_when_made	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolWork.active_only_when_set	OK	0x00000000	-	 the callback: none; the next one in the same worker: none;
+q1440.where.ThreadpoolWork.in_the_environment	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolWork.active.environment_without_a_context	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolWork.active.environment_context_-1	OK	0x00000000	-	 the callback: none; the next one in the same worker: none;
+q1440.where.ThreadpoolWork.active.environment_context_NULL	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolWork.in_the_environment_and_another_active	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolWork.active_at_both.own_pool_of_one_thread	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolTimer.active_at_both	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolTimer.active_only_when_made	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolTimer.active_only_when_set	OK	0x00000000	-	 the callback: none; the next one in the same worker: none;
+q1440.where.ThreadpoolTimer.in_the_environment	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolTimer.active.environment_without_a_context	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolTimer.active.environment_context_-1	OK	0x00000000	-	 the callback: none; the next one in the same worker: none;
+q1440.where.ThreadpoolTimer.active.environment_context_NULL	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolTimer.in_the_environment_and_another_active	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolTimer.active_at_both.own_pool_of_one_thread	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolWait.active_at_both	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolWait.active_only_when_made	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolWait.active_only_when_set	OK	0x00000000	-	 the callback: none; the next one in the same worker: none;
+q1440.where.ThreadpoolWait.in_the_environment	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolWait.active.environment_without_a_context	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolWait.active.environment_context_-1	OK	0x00000000	-	 the callback: none; the next one in the same worker: none;
+q1440.where.ThreadpoolWait.active.environment_context_NULL	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolWait.in_the_environment_and_another_active	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.ThreadpoolWait.active_at_both.own_pool_of_one_thread	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.CreateTimerQueueTimer.active_at_both	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.RegisterWaitForSingleObject.active_at_both	OK	0x00000000	-	 the callback: A; the next one in the same worker: none;
+q1440.where.QueueUserAPC.active_at_both	OK	0x00000000	-	 the callback: A;
+q1440.where.CreateThread.active_at_both	OK	0x00000000	-	 the callback: A;
+q1440.where.left_active_by_a_callback.QueueUserWorkItem	OK	0x00000000	-	 the callback, on entry: none; the next one in the same worker: none;
+q1440.where.left_active_by_a_callback.TrySubmitThreadpoolCallback	OK	0x00000000	-	 the callback, on entry: none; the next one in the same worker: A;
+q1440.where.left_active_by_a_callback.own_pool_of_one_thread	OK	0x00000000	-	 the callback, on entry: none; the next one in the same worker: A;
+q1440.where.left_active_by_a_callback.ThreadpoolWork	OK	0x00000000	-	 the callback, on entry: none; the next one in the same worker: A;
+q1440.where.end	INFO	-	-	starts=44
+q1440.group.FreeLibrary_before_the_close.cancel	OK	0x00000000	-	 ATTACH submit FreeLibrary DETACH back close cancel callback closed; loaded=0
+q1440.group.DLL_stays_loaded.cancel	OK	0x00000000	-	 ATTACH submit close cancel callback closed; loaded=1
+q1440.group.FreeLibrary_after_the_close.cancel	OK	0x00000000	-	 ATTACH submit close cancel callback closed FreeLibrary DETACH; loaded=0
+q1440.group.FreeLibrary_before_the_close.no_cancel	OK	0x00000000	-	 ATTACH submit FreeLibrary DETACH back close closed; loaded=0
+q1440.group.DLL_stays_loaded.no_cancel	OK	0x00000000	-	 ATTACH submit close the item runs closed; loaded=1
+q1440.group.FreeLibrary_after_the_close.no_cancel	OK	0x00000000	-	 ATTACH submit close the item runs closed FreeLibrary DETACH; loaded=0
+q1440.group.end	INFO	-	-	starts=7
+q1440.parent.with_a_handle_list.only_in_the_caller	OK	0x00000000	-	CreateProcessW=no/87
+q1440.parent.with_a_handle_list.only_in_the_parent	OK	0x00000000	-	CreateProcessW=yes; the value there: the parent's event
+q1440.parent.with_a_handle_list.in_both	OK	0x00000000	-	CreateProcessW=yes; the value there: the parent's event
+q1440.parent.with_a_handle_list.in_none	OK	0x00000000	-	CreateProcessW=no/87
+q1440.parent.with_a_handle_list.in_both.not_inheritable_in_the_parent	OK	0x00000000	-	CreateProcessW=no/87
+q1440.parent.with_a_handle_list.in_both.not_inheritable_in_the_caller	OK	0x00000000	-	CreateProcessW=yes; the value there: the parent's event
+q1440.parent.all_inherited.only_in_the_caller	OK	0x00000000	-	CreateProcessW=yes; the value there: no handle
+q1440.parent.all_inherited.only_in_the_parent	OK	0x00000000	-	CreateProcessW=yes; the value there: the parent's event
+q1440.parent.all_inherited.in_both	OK	0x00000000	-	CreateProcessW=yes; the value there: the parent's event
+q1440.parent.all_inherited.in_none	OK	0x00000000	-	CreateProcessW=yes; the value there: no handle
+q1440.parent.all_inherited.in_both.not_inheritable_in_the_parent	OK	0x00000000	-	CreateProcessW=yes; the value there: no handle
+q1440.parent.all_inherited.in_both.not_inheritable_in_the_caller	OK	0x00000000	-	CreateProcessW=yes; the value there: the parent's event
+q1440.parent.handle_list_and_bInheritHandles_FALSE.only_in_the_caller	OK	0x00000000	-	CreateProcessW=no/87
+q1440.parent.handle_list_and_bInheritHandles_FALSE.only_in_the_parent	OK	0x00000000	-	CreateProcessW=no/87
+q1440.parent.handle_list_and_bInheritHandles_FALSE.in_both	OK	0x00000000	-	CreateProcessW=no/87
+q1440.parent.handle_list_and_bInheritHandles_FALSE.in_none	OK	0x00000000	-	CreateProcessW=no/87
+q1440.parent.handle_list_and_bInheritHandles_FALSE.in_both.not_inheritable_in_the_parent	OK	0x00000000	-	CreateProcessW=no/87
+q1440.parent.handle_list_and_bInheritHandles_FALSE.in_both.not_inheritable_in_the_caller	OK	0x00000000	-	CreateProcessW=no/87
+q1440.parent.end	INFO	-	-	starts=19
+q1440.zombie.ActivateActCtx	OK	0x00000000	-	context=yes  zombify=yes  activate=yes  deactivate=yes released
+q1440.zombie.QueryActCtxW	OK	0x00000000	-	context=yes  zombify=yes  query=yes released
+q1440.zombie.GetCurrentActCtx_of_an_active_one	OK	0x00000000	-	context=yes  activate=yes  zombify=yes  current=yes the same=1  deactivate=yes released
+q1440.zombie.FindActCtxSectionStringW_while_active	OK	0x00000000	-	context=yes  activate=yes  zombify=yes  find=yes  deactivate=yes released
+q1440.zombie.AddRefActCtx_ReleaseActCtx	OK	0x00000000	-	context=yes  zombify=yes both came back released
+q1440.zombie.ZombifyActCtx_again	OK	0x00000000	-	context=yes  zombify=yes  again=yes released
+q1440.zombie.LoadLibrary_while_active	OK	0x00000000	-	context=yes  activate=yes  zombify=yes comctl32=WinSxS  deactivate=yes released
+q1440.zombie.ZombifyActCtx(NULL)	OK	0x00000000	-	context=yes  zombify=no/87
+q1440.zombie.ZombifyActCtx(INVALID)	OK	0x00000000	-	context=yes  zombify=no/87
+q1440.zombie.end	INFO	-	-	starts=10

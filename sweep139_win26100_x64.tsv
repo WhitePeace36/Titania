@@ -1,0 +1,35 @@
+#oracle v2 suite=q1440exp ptr=8 groups=2
+q1440.export_dump.files	OK	429	kept	not_on_this_machine=89 rows=45002
+q1440.export_dump.end	INFO	-	-	starts=1
+q1440.sets.kernel.appcore.dll.api-ms-win-appmodel-advertisingid-l1-1-0	OK	1	kept	loaded=c:\windows\system32\kernel.appcore.dll names=266 found=266 differ_from_host=0 outside_host=0
+q1440.sets.kernel.appcore.dll.api-ms-win-appmodel-identity-l1-2-0	OK	1	kept	loaded=c:\windows\system32\kernel.appcore.dll names=266 found=266 differ_from_host=0 outside_host=0
+q1440.sets.kernel.appcore.dll.api-ms-win-appmodel-runtime-internal-l1-1-11	OK	1	kept	loaded=c:\windows\system32\kernel.appcore.dll names=266 found=266 differ_from_host=0 outside_host=0
+q1440.sets.kernel.appcore.dll.api-ms-win-appmodel-runtime-l1-1-7	OK	1	kept	loaded=c:\windows\system32\kernel.appcore.dll names=266 found=266 differ_from_host=0 outside_host=0
+q1440.sets.kernel.appcore.dll.api-ms-win-appmodel-state-l1-1-2	OK	1	kept	loaded=c:\windows\system32\kernel.appcore.dll names=266 found=266 differ_from_host=0 outside_host=0
+q1440.sets.kernel.appcore.dll.api-ms-win-appmodel-state-l1-2-0	OK	1	kept	loaded=c:\windows\system32\kernel.appcore.dll names=266 found=266 differ_from_host=0 outside_host=0
+q1440.sets.kernel.appcore.dll.api-ms-win-appmodel-unlock-l1-1-0	OK	1	kept	loaded=c:\windows\system32\kernel.appcore.dll names=266 found=266 differ_from_host=0 outside_host=0
+q1440.sets.clipc.dll.api-ms-win-core-slapi-l1-1-0	OK	1	2	loaded=c:\windows\system32\clipc.dll names=24 found=24 differ_from_host=0 outside_host=0
+q1440.sets.firewallapi.dll.api-ms-win-net-isolation-l1-1-1	OK	1	kept	loaded=c:\windows\system32\firewallapi.dll names=247 found=247 differ_from_host=0 outside_host=0
+q1440.sets.kernel.appcore.dll.ext-ms-win-appmodel-restrictedappcontainer-internal-l1-1-0	OK	1	kept	loaded=c:\windows\system32\kernel.appcore.dll names=266 found=266 differ_from_host=0 outside_host=0
+q1440.sets.kernel.appcore.dll.ext-ms-win-appmodel-state-ext-l1-2-0	OK	1	kept	loaded=c:\windows\system32\kernel.appcore.dll names=266 found=266 differ_from_host=0 outside_host=0
+q1440.sets.kernel.appcore.dll.ext-ms-win-com-psmregister-l1-1-0	OK	1	kept	loaded=c:\windows\system32\kernel.appcore.dll names=266 found=266 differ_from_host=0 outside_host=0
+q1440.sets.kernel.appcore.dll.ext-ms-win-com-psmregister-l1-2-2	OK	1	kept	loaded=c:\windows\system32\kernel.appcore.dll names=266 found=266 differ_from_host=0 outside_host=0
+q1440.sets.kernel.appcore.dll.ext-ms-win-com-psmregister-l1-3-1	OK	1	kept	loaded=c:\windows\system32\kernel.appcore.dll names=266 found=266 differ_from_host=0 outside_host=0
+q1440.sets.ism.dll.ext-ms-win-compositor-hosting-l1-1-1	OK	1	0	loaded=c:\windows\system32\ism.dll names=10 found=10 differ_from_host=0 outside_host=0
+q1440.sets.ism.dll.ext-ms-win-compositor-hosting-l1-2-1	OK	1	kept	loaded=c:\windows\system32\ism.dll names=10 found=10 differ_from_host=0 outside_host=0
+q1440.sets.ism.dll.ext-ms-win-compositor-hosting-l1-3-0	OK	1	kept	loaded=c:\windows\system32\ism.dll names=10 found=10 differ_from_host=0 outside_host=0
+q1440.sets.firewallapi.dll.ext-ms-win-firewallapi-webproxy-l1-1-1	OK	1	kept	loaded=c:\windows\system32\firewallapi.dll names=247 found=247 differ_from_host=0 outside_host=0
+q1440.sets.kernel.appcore.dll.ext-ms-win-kernel32-package-current-l1-1-0	OK	1	kept	loaded=c:\windows\system32\kernel.appcore.dll names=266 found=266 differ_from_host=0 outside_host=0
+q1440.sets.kernel.appcore.dll.ext-ms-win-kernel32-package-l1-1-2	OK	1	kept	loaded=c:\windows\system32\kernel.appcore.dll names=266 found=266 differ_from_host=0 outside_host=0
+q1440.sets.ism.dll.ext-ms-win-mininput-systeminputhost-l1-1-0	OK	1	kept	loaded=c:\windows\system32\ism.dll names=10 found=10 differ_from_host=0 outside_host=0
+q1440.sets.ism.dll.ext-ms-win-mininput-systeminputhost-l1-2-0	OK	1	kept	loaded=c:\windows\system32\ism.dll names=10 found=10 differ_from_host=0 outside_host=0
+q1440.sets.firewallapi.dll.ext-ms-win-net-isoext-l1-1-0	OK	1	kept	loaded=c:\windows\system32\firewallapi.dll names=247 found=247 differ_from_host=0 outside_host=0
+q1440.sets.dsrole.dll.itself	OK	1	kept	loaded=c:\windows\system32\dsrole.dll names=2 found=2 differ_from_host=0 outside_host=0
+q1440.sets.dxva2.dll.itself	OK	1	126	loaded=c:\windows\system32\dxva2.dll names=39 found=39 differ_from_host=0 outside_host=0
+q1440.sets.security.dll.itself	OK	1	kept	loaded=c:\windows\system32\security.dll names=36 found=36 differ_from_host=0 outside_host=36
+q1440.sets.icmp.dll.itself	OK	1	kept	loaded=c:\windows\system32\icmp.dll names=8 found=8 differ_from_host=0 outside_host=8
+q1440.sets.kernel.appcore.dll.itself	OK	1	kept	loaded=c:\windows\system32\kernel.appcore.dll names=266 found=266 differ_from_host=0 outside_host=0
+q1440.sets.clipc.dll.itself	OK	1	kept	loaded=c:\windows\system32\clipc.dll names=24 found=24 differ_from_host=0 outside_host=0
+q1440.sets.firewallapi.dll.itself	OK	1	kept	loaded=c:\windows\system32\firewallapi.dll names=247 found=247 differ_from_host=0 outside_host=0
+q1440.sets.ism.dll.itself	OK	1	kept	loaded=c:\windows\system32\ism.dll names=10 found=10 differ_from_host=0 outside_host=0
+q1440.sets.end	INFO	-	-	starts=1

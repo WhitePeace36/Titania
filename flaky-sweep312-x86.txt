@@ -1,0 +1,2 @@
+q1440.text.GetCharacterPlacementA.no_results
+q1440.text.GetCharacterPlacementW.no_results

@@ -1,0 +1,210 @@
+#oracle v2 suite=q1440core3 ptr=4 groups=7
+q1440.busy.anonymous.PeekNamedPipe	OK	0x00000000	-	 read 10=WAITS PeekNamedPipe=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 PeekNamedPipe=yes,0
+q1440.busy.anonymous.GetNamedPipeHandleState	OK	0x00000000	-	 read 10=WAITS GetNamedPipeHandleState=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 GetNamedPipeHandleState=yes,0
+q1440.busy.anonymous.GetNamedPipeInfo	OK	0x00000000	-	 read 10=WAITS GetNamedPipeInfo=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 GetNamedPipeInfo=yes,1
+q1440.busy.anonymous.NtQueryInformationFile_24	OK	0x00000000	-	 read 10=WAITS NtQueryInformationFile_24=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 NtQueryInformationFile_24=yes
+q1440.busy.anonymous.GetFileType	OK	0x00000000	-	 read 10=WAITS GetFileType=yes ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 GetFileType=yes
+q1440.busy.anonymous.SetNamedPipeHandleState	OK	0x00000000	-	 read 10=WAITS SetNamedPipeHandleState=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 SetNamedPipeHandleState=yes
+q1440.busy.anonymous.FlushFileBuffers	OK	0x00000000	-	 read 10=WAITS FlushFileBuffers=no/5 ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 FlushFileBuffers=no/5
+q1440.busy.anonymous.CloseHandle	OK	0x00000000	-	 read 10=WAITS CloseHandle=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 CloseHandle=yes
+q1440.busy.anonymous.NtQueryObject	OK	0x00000000	-	 read 10=WAITS NtQueryObject=yes ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 NtQueryObject=yes
+q1440.busy.anonymous.DuplicateHandle	OK	0x00000000	-	 read 10=WAITS DuplicateHandle=yes ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 DuplicateHandle=yes
+q1440.busy.byte_pipe.WriteFile	OK	0x00000000	-	 read 10=WAITS WriteFile=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 WriteFile=yes,4
+q1440.busy.byte_pipe.PeekNamedPipe	OK	0x00000000	-	 read 10=WAITS PeekNamedPipe=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 PeekNamedPipe=yes,0
+q1440.busy.byte_pipe.GetNamedPipeHandleState	OK	0x00000000	-	 read 10=WAITS GetNamedPipeHandleState=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 GetNamedPipeHandleState=yes,0
+q1440.busy.byte_pipe.GetNamedPipeInfo	OK	0x00000000	-	 read 10=WAITS GetNamedPipeInfo=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 GetNamedPipeInfo=yes,1
+q1440.busy.byte_pipe.NtQueryInformationFile_24	OK	0x00000000	-	 read 10=WAITS NtQueryInformationFile_24=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 NtQueryInformationFile_24=yes
+q1440.busy.byte_pipe.GetFileType	OK	0x00000000	-	 read 10=WAITS GetFileType=yes ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 GetFileType=yes
+q1440.busy.byte_pipe.SetNamedPipeHandleState	OK	0x00000000	-	 read 10=WAITS SetNamedPipeHandleState=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 SetNamedPipeHandleState=yes
+q1440.busy.byte_pipe.FlushFileBuffers	OK	0x00000000	-	 read 10=WAITS FlushFileBuffers=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 FlushFileBuffers=yes
+q1440.busy.byte_pipe.DisconnectNamedPipe	OK	0x00000000	-	 read 10=WAITS DisconnectNamedPipe=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 DisconnectNamedPipe=yes
+q1440.busy.byte_pipe.CloseHandle	OK	0x00000000	-	 read 10=WAITS CloseHandle=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 CloseHandle=yes
+q1440.busy.byte_pipe.ConnectNamedPipe	OK	0x00000000	-	 read 10=WAITS ConnectNamedPipe=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 ConnectNamedPipe=no/535
+q1440.busy.byte_pipe.NtQueryObject	OK	0x00000000	-	 read 10=WAITS NtQueryObject=yes ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 NtQueryObject=yes
+q1440.busy.byte_pipe.DuplicateHandle	OK	0x00000000	-	 read 10=WAITS DuplicateHandle=yes ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 DuplicateHandle=yes
+q1440.busy.message_pipe.WriteFile	OK	0x00000000	-	 read 10=WAITS WriteFile=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 WriteFile=yes,4
+q1440.busy.message_pipe.PeekNamedPipe	OK	0x00000000	-	 read 10=WAITS PeekNamedPipe=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 PeekNamedPipe=yes,0
+q1440.busy.message_pipe.GetNamedPipeHandleState	OK	0x00000000	-	 read 10=WAITS GetNamedPipeHandleState=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 GetNamedPipeHandleState=yes,2
+q1440.busy.message_pipe.GetNamedPipeInfo	OK	0x00000000	-	 read 10=WAITS GetNamedPipeInfo=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 GetNamedPipeInfo=yes,1
+q1440.busy.message_pipe.NtQueryInformationFile_24	OK	0x00000000	-	 read 10=WAITS NtQueryInformationFile_24=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 NtQueryInformationFile_24=yes
+q1440.busy.message_pipe.GetFileType	OK	0x00000000	-	 read 10=WAITS GetFileType=yes ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 GetFileType=yes
+q1440.busy.message_pipe.SetNamedPipeHandleState	OK	0x00000000	-	 read 10=WAITS SetNamedPipeHandleState=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 SetNamedPipeHandleState=yes
+q1440.busy.message_pipe.FlushFileBuffers	OK	0x00000000	-	 read 10=WAITS FlushFileBuffers=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 FlushFileBuffers=yes
+q1440.busy.message_pipe.DisconnectNamedPipe	OK	0x00000000	-	 read 10=WAITS DisconnectNamedPipe=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 DisconnectNamedPipe=yes
+q1440.busy.message_pipe.CloseHandle	OK	0x00000000	-	 read 10=WAITS CloseHandle=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 CloseHandle=yes
+q1440.busy.message_pipe.ConnectNamedPipe	OK	0x00000000	-	 read 10=WAITS ConnectNamedPipe=WAITS ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 ConnectNamedPipe=no/535
+q1440.busy.message_pipe.NtQueryObject	OK	0x00000000	-	 read 10=WAITS NtQueryObject=yes ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 NtQueryObject=yes
+q1440.busy.message_pipe.DuplicateHandle	OK	0x00000000	-	 read 10=WAITS DuplicateHandle=yes ; the read then=WAITS ; write 3 to the other end=yes,3 the read then=yes,3 DuplicateHandle=yes
+q1440.busy.message_pipe.overlapped_handle.WriteFile	OK	0x00000000	-	 WriteFile=yes,4 the read is pending
+q1440.busy.message_pipe.overlapped_handle.PeekNamedPipe	OK	0x00000000	-	 PeekNamedPipe=yes,0 the read is pending
+q1440.busy.message_pipe.overlapped_handle.GetNamedPipeHandleState	OK	0x00000000	-	 GetNamedPipeHandleState=yes,2 the read is pending
+q1440.busy.end	INFO	-	-	starts=40
+q1440.zero2.anonymous.write_0_with_a_waiting_reader	OK	0x00000000	-	 read 10=WAITS ; write 0=yes,0 the read then=WAITS ; write 0=yes,0 the read then=WAITS ; write 3=yes,3 the read then=yes,3
+q1440.zero2.byte_pipe.write_0_with_a_waiting_reader	OK	0x00000000	-	 read 10=WAITS ; write 0=yes,0 the read then=WAITS ; write 0=yes,0 the read then=WAITS ; write 3=yes,3 the read then=yes,3
+q1440.zero2.message_pipe.write_0_with_a_waiting_reader	OK	0x00000000	-	 read 10=WAITS ; write 0=yes,0 the read then=yes,0 ; read 10=WAITS ; write 0=yes,0 the read then=yes,0 ; write 3=yes,3 the read then=yes,0
+q1440.zero2.anonymous.reader_of_0_waits.write_0_then_3	OK	0x00000000	-	 read 0=WAITS ; write 0=yes,0 the read then=WAITS ; write 3=yes,3 the read then=yes,0 ; read 10=yes,3
+q1440.zero2.byte_pipe.reader_of_0_waits.write_0_then_3	OK	0x00000000	-	 read 0=WAITS ; write 0=yes,0 the read then=WAITS ; write 3=yes,3 the read then=yes,0 ; read 10=yes,3
+q1440.zero2.message_pipe.reader_of_0_waits.write_0_then_3	OK	0x00000000	-	 read 0=WAITS ; write 0=yes,0 the read then=yes,0 ; write 3=yes,3 the read then=yes,0 ; read 10=yes,3
+q1440.zero2.message_pipe.read_0_with_data	OK	0x00000000	-	 write 5=yes,5 read 0=no/234,0 read 0=no/234,0 read 3=no/234,3 read 0=no/234,0 read 10=yes,2 read 0=WAITS
+q1440.zero2.message_pipe.write_0_without_a_reader	OK	0x00000000	-	 write 0=yes,0 write 0=yes,0 peek=yes,0 write 4=yes,4 peek=yes,4 ; read 10=yes,0 read 10=yes,0 read 10=yes,4 read 10=WAITS
+q1440.zero2.message_pipe.read_0_of_a_message_of_0	OK	0x00000000	-	 write 0=yes,0 write 2=yes,2 read 0=yes,0 read 0=no/234,0 read 10=yes,2 read 10=WAITS
+q1440.zero2.anonymous.NOWAIT_and_back	OK	0x00000000	-	 Set(NOWAIT)=yes read 10=no/232,0 Set(WAIT)=yes read 10=WAITS
+q1440.zero2.end	INFO	-	-	starts=11
+q1440.wait2.client_leaves_Disconnect_Connect	OK	0x00000000	-	status=00000103 client closed: waits DisconnectNamedPipe=yes waits ConnectNamedPipe: done status 00000000
+q1440.wait2.only_the_client_leaves	OK	0x00000000	-	status=00000103 client closed: waits status 55555555
+q1440.wait2.client_leaves_Disconnect_without_a_new_Connect	OK	0x00000000	-	status=00000103 client closed: waits DisconnectNamedPipe=yes waits status 55555555
+q1440.wait2.end	INFO	-	-	starts=4
+q1440.short.last_part.prefix.[a longer name with point.]	OK	0x00000000	-	 short="..S\ALONGE~1" back="...\a longer name with point." long="...\a longer name with point."
+q1440.short.last_part.prefix.[a longer name with blank ]	OK	0x00000000	-	 short="..S\ALONGE~2" back="...\a longer name with blank " long="...\a longer name with blank "
+q1440.short.last_part.prefix.[a longer name.with ext.]	OK	0x00000000	-	 short="..S\ALONGE~3" back="...\a longer name.with ext." long="...\a longer name.with ext."
+q1440.short.last_part.prefix.[a longer name.txt ]	OK	0x00000000	-	 short="..S\ALONGE~1.TXT" back="...\a longer name.txt " long="...\a longer name.txt "
+q1440.short.last_part.prefix.[short.]	OK	0x00000000	-	 short="..S\short." back="...\short." long="...\short."
+q1440.short.last_part.prefix.[short ]	OK	0x00000000	-	 short="..S\SHORT~2" back="...\short " long="...\short "
+q1440.short.last_part.prefix.[two points at end..]	OK	0x00000000	-	 short="..S\TWOPOI~1" back="...\two points at end.." long="...\two points at end.."
+q1440.short.last_part.prefix.[ordinary longer name.text]	OK	0x00000000	-	 short="..S\ORDINA~1.TEX" back="...\ordinary longer name.text" long="...\ordinary longer name.text"
+q1440.short.last_part.no_prefix.[a longer name with point.]	OK	0x00000000	-	 short=no/2 long=no/2
+q1440.short.last_part.no_prefix.[a longer name with blank ]	OK	0x00000000	-	 short=no/2 long=no/2
+q1440.short.last_part.no_prefix.[a longer name.with ext.]	OK	0x00000000	-	 short=no/2 long=no/2
+q1440.short.last_part.no_prefix.[a longer name.txt ]	OK	0x00000000	-	 short=no/2 long=no/2
+q1440.short.last_part.no_prefix.[short.]	OK	0x00000000	-	 short=no/2 long=no/2
+q1440.short.last_part.no_prefix.[short ]	OK	0x00000000	-	 short=no/2 long=no/2
+q1440.short.last_part.no_prefix.[two points at end..]	OK	0x00000000	-	 short=no/2 long=no/2
+q1440.short.last_part.no_prefix.[ordinary longer name.text]	OK	0x00000000	-	 short="..S\ORDINA~1.TEX" back="...\ordinary longer name.text" long="...\ordinary longer name.text"
+q1440.short.middle_part.prefix.[a longer name with point.]	OK	0x00000000	-	 short="..S\DIRALO~1\ALONGE~1.TEX" back="...\dir a longer name with point.\a longer file name.text" long="...\dir a longer name with point.\a longer file name.text"
+q1440.short.middle_part.prefix.[a longer name with blank ]	OK	0x00000000	-	 short="..S\DIRALO~2\ALONGE~1.TEX" back="...\dir a longer name with blank \a longer file name.text" long="...\dir a longer name with blank \a longer file name.text"
+q1440.short.middle_part.prefix.[a longer name.with ext.]	OK	0x00000000	-	 short="..S\DIRALO~3\ALONGE~1.TEX" back="...\dir a longer name.with ext.\a longer file name.text" long="...\dir a longer name.with ext.\a longer file name.text"
+q1440.short.middle_part.prefix.[a longer name.txt ]	OK	0x00000000	-	 short="..S\DIRALO~1.TXT\ALONGE~1.TEX" back="...\dir a longer name.txt \a longer file name.text" long="...\dir a longer name.txt \a longer file name.text"
+q1440.short.middle_part.prefix.[short.]	OK	0x00000000	-	 short="..S\DIRSHO~1\ALONGE~1.TEX" back="...\dir short.\a longer file name.text" long="...\dir short.\a longer file name.text"
+q1440.short.middle_part.prefix.[short ]	OK	0x00000000	-	 short="..S\DIRSHO~2\ALONGE~1.TEX" back="...\dir short \a longer file name.text" long="...\dir short \a longer file name.text"
+q1440.short.middle_part.prefix.[two points at end..]	OK	0x00000000	-	 short="..S\DIRTWO~1\ALONGE~1.TEX" back="...\dir two points at end..\a longer file name.text" long="...\dir two points at end..\a longer file name.text"
+q1440.short.middle_part.prefix.[ordinary longer name.text]	OK	0x00000000	-	 short="..S\DIRORD~1.TEX\ALONGE~1.TEX" back="...\dir ordinary longer name.text\a longer file name.text" long="...\dir ordinary longer name.text\a longer file name.text"
+q1440.short.middle_part.no_prefix.[a longer name with point.]	OK	0x00000000	-	 short=no/3 long=no/3
+q1440.short.middle_part.no_prefix.[a longer name with blank ]	OK	0x00000000	-	 short=no/2 long="...\dir a longer name with blank \a longer file name.text"
+q1440.short.middle_part.no_prefix.[a longer name.with ext.]	OK	0x00000000	-	 short=no/3 long=no/3
+q1440.short.middle_part.no_prefix.[a longer name.txt ]	OK	0x00000000	-	 short=no/2 long="...\dir a longer name.txt \a longer file name.text"
+q1440.short.middle_part.no_prefix.[short.]	OK	0x00000000	-	 short=no/3 long=no/3
+q1440.short.middle_part.no_prefix.[short ]	OK	0x00000000	-	 short=no/2 long="...\dir short \a longer file name.text"
+q1440.short.middle_part.no_prefix.[two points at end..]	OK	0x00000000	-	 short=no/2 long="...\dir two points at end..\a longer file name.text"
+q1440.short.middle_part.no_prefix.[ordinary longer name.text]	OK	0x00000000	-	 short="..S\DIRORD~1.TEX\ALONGE~1.TEX" back="...\dir ordinary longer name.text\a longer file name.text" long="...\dir ordinary longer name.text\a longer file name.text"
+q1440.short.GLOBALROOT\PROGRA~1	OK	0x00000000	-	 short=no/123 long=no/123
+q1440.short.GLOBALROOT\WINDOWS	OK	0x00000000	-	 short=no/123 long=no/123
+q1440.short.GLOBALROOT\Program Files	OK	0x00000000	-	 short=no/123 long=no/123
+q1440.short.GLOBALROOT\PROGRA~1\COMMON~1	OK	0x00000000	-	 short=no/123 long=no/123
+q1440.short.GLOBALROOT\PROGRA~1\	OK	0x00000000	-	 short=no/123 long=no/123
+q1440.short.GLOBALROOT\PROGRA~1\not_there	OK	0x00000000	-	 short=no/2 long=no/2
+q1440.short.drive_with_prefix\PROGRA~1	OK	0x00000000	-	 short="\\?\C:\PROGRA~1" back="\\?\C:\Program Files" long="\\?\C:\Program Files"
+q1440.short.drive_with_prefix\WINDOWS	OK	0x00000000	-	 short="\\?\C:\WINDOWS" back="\\?\C:\Windows" long="\\?\C:\Windows"
+q1440.short.drive_with_prefix\Program Files	OK	0x00000000	-	 short="\\?\C:\PROGRA~1" back="\\?\C:\Program Files" long="\\?\C:\Program Files"
+q1440.short.drive_with_prefix\PROGRA~1\COMMON~1	OK	0x00000000	-	 short="\\?\C:\PROGRA~1\COMMON~1" back="\\?\C:\Program Files\Common Files" long="\\?\C:\Program Files\Common Files"
+q1440.short.drive_with_prefix\PROGRA~1\	OK	0x00000000	-	 short="\\?\C:\PROGRA~1\" back="\\?\C:\Program Files\" long="\\?\C:\Program Files\"
+q1440.short.drive_with_prefix\PROGRA~1\not_there	OK	0x00000000	-	 short=no/2 long=no/2
+q1440.short.drive\PROGRA~1	OK	0x00000000	-	 short="C:\PROGRA~1" back="C:\Program Files" long="C:\Program Files"
+q1440.short.drive\WINDOWS	OK	0x00000000	-	 short="C:\WINDOWS" back="C:\Windows" long="C:\Windows"
+q1440.short.drive\Program Files	OK	0x00000000	-	 short="C:\PROGRA~1" back="C:\Program Files" long="C:\Program Files"
+q1440.short.drive\PROGRA~1\COMMON~1	OK	0x00000000	-	 short="C:\PROGRA~1\COMMON~1" back="C:\Program Files\Common Files" long="C:\Program Files\Common Files"
+q1440.short.drive\PROGRA~1\	OK	0x00000000	-	 short="C:\PROGRA~1\" back="C:\Program Files\" long="C:\Program Files\"
+q1440.short.drive\PROGRA~1\not_there	OK	0x00000000	-	 short=no/2 long=no/2
+q1440.short.Volume_guid\PROGRA~1	OK	0x00000000	-	 short="\\?\Volume{G}\PROGRA~1" back="\\?\Volume{G}\Program Files" long="\\?\Volume{G}\Program Files"
+q1440.short.Volume_guid\WINDOWS	OK	0x00000000	-	 short="\\?\Volume{G}\WINDOWS" back="\\?\Volume{G}\Windows" long="\\?\Volume{G}\Windows"
+q1440.short.Volume_guid\Program Files	OK	0x00000000	-	 short="\\?\Volume{G}\PROGRA~1" back="\\?\Volume{G}\Program Files" long="\\?\Volume{G}\Program Files"
+q1440.short.Volume_guid\PROGRA~1\COMMON~1	OK	0x00000000	-	 short="\\?\Volume{G}\PROGRA~1\COMMON~1" back="\\?\Volume{G}\Program Files\Common Files" long="\\?\Volume{G}\Program Files\Common Files"
+q1440.short.Volume_guid\PROGRA~1\	OK	0x00000000	-	 short="\\?\Volume{G}\PROGRA~1\" back="\\?\Volume{G}\Program Files\" long="\\?\Volume{G}\Program Files\"
+q1440.short.Volume_guid\PROGRA~1\not_there	OK	0x00000000	-	 short=no/2 long=no/2
+q1440.short.end	INFO	-	-	starts=1
+q1440.remote.whole	OK	0x00000000	-	CreateRemoteThread: ended 4D stack 100000 committed 1000 | reservation 20000h: ended 4D stack 20000 committed 1000 | NtCreateThreadEx: ended 4D stack 100000 committed 1000 | RtlCreateUserThread: ended 4D stack 100000 committed 1000
+q1440.remote.stack_reserve_2_MB_written	OK	0x00000000	-	CreateRemoteThread: ended 4D stack 200000 committed 1000 | reservation 20000h: ended 4D stack 20000 committed 1000 | NtCreateThreadEx: ended 4D stack 200000 committed 1000 | RtlCreateUserThread: ended 4D stack 200000 committed 1000
+q1440.remote.closed	OK	0x00000000	-	CreateRemoteThread: NULL/998 | reservation 20000h: NULL/998 | NtCreateThreadEx: C0000005 | RtlCreateUserThread: C0000005
+q1440.remote.guarded	OK	0x00000000	-	CreateRemoteThread: NULL/998 | reservation 20000h: NULL/998 | NtCreateThreadEx: C0000005 | RtlCreateUserThread: C0000005
+q1440.remote.zeroed	OK	0x00000000	-	CreateRemoteThread: NULL/193 | reservation 20000h: NULL/193 | NtCreateThreadEx: C000007B | RtlCreateUserThread: C000007B
+q1440.remote.only_MZ_wiped	OK	0x00000000	-	CreateRemoteThread: NULL/193 | reservation 20000h: NULL/193 | NtCreateThreadEx: C000007B | RtlCreateUserThread: C000007B
+q1440.remote.only_the_PE_signature_wiped	OK	0x00000000	-	CreateRemoteThread: NULL/193 | reservation 20000h: NULL/193 | NtCreateThreadEx: C000007B | RtlCreateUserThread: C000007B
+q1440.remote.only_the_magic_wiped	OK	0x00000000	-	CreateRemoteThread: ended 4D stack 100000 committed 1000 | reservation 20000h: ended 4D stack 20000 committed 1000 | NtCreateThreadEx: ended 4D stack 100000 committed 1000 | RtlCreateUserThread: ended 4D stack 100000 committed 2000
+q1440.remote.e_lfanew_beyond_the_page	OK	0x00000000	-	CreateRemoteThread: NULL/998 | reservation 20000h: NULL/998 | NtCreateThreadEx: C0000005 | RtlCreateUserThread: C0000005
+q1440.remote.SizeOfOptionalHeader_0	OK	0x00000000	-	CreateRemoteThread: ended 4D stack 100000 committed 1000 | reservation 20000h: ended 4D stack 20000 committed 1000 | NtCreateThreadEx: ended 4D stack 100000 committed 1000 | RtlCreateUserThread: ended 4D stack 100000 committed 1000
+q1440.remote.Machine_0	OK	0x00000000	-	CreateRemoteThread: ended 4D stack 100000 committed 1000 | reservation 20000h: ended 4D stack 20000 committed 1000 | NtCreateThreadEx: ended 4D stack 100000 committed 1000 | RtlCreateUserThread: ended 4D stack 100000 committed 1000
+q1440.remote.end	INFO	-	-	starts=1
+q1440.rel.program_folder_image.sub_x.dll.flags_0	OK	0x00000000	-	before: NULL/126; load: program folder; GetModuleHandle: program folder; Ex: program folder; again: program folder; LoadLibrary: program folder
+q1440.rel.program_folder_image.sub_x.dll.flags_8	OK	0x00000000	-	before: NULL/126; load: current folder; GetModuleHandle: NULL/126; Ex: NULL/126; again: current folder; LoadLibrary: NULL/487
+q1440.rel.program_folder_image.sub_x.dll.flags_2	OK	0x00000000	-	before: NULL/126; load: data file of the program folder; GetModuleHandle: NULL/126; Ex: NULL/126; again: data file of the program folder; LoadLibrary: program folder
+q1440.rel.program_folder_image.sub_x.dll.flags_20	OK	0x00000000	-	before: NULL/126; load: data file of the program folder; GetModuleHandle: NULL/126; Ex: NULL/126; again: data file of the program folder; LoadLibrary: program folder
+q1440.rel.program_folder_image.sub_x.dll.flags_200	OK	0x00000000	-	before: NULL/126; load: program folder; GetModuleHandle: program folder; Ex: program folder; again: program folder; LoadLibrary: program folder
+q1440.rel.program_folder_image.sub_x.dll.flags_100	OK	0x00000000	-	before: NULL/126; load: NULL/87; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/87; LoadLibrary: program folder
+q1440.rel.program_folder_image.sub_x.dll.flags_1000	OK	0x00000000	-	before: NULL/126; load: program folder; GetModuleHandle: program folder; Ex: program folder; again: program folder; LoadLibrary: program folder
+q1440.rel.program_folder_image.sub_x.dll.flags_800	OK	0x00000000	-	before: NULL/126; load: NULL/126; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/126; LoadLibrary: program folder
+q1440.rel.program_folder_image.x.dll.flags_0	OK	0x00000000	-	before: NULL/126; load: program folder; GetModuleHandle: program folder; Ex: program folder; again: program folder; LoadLibrary: program folder
+q1440.rel.program_folder_image.x.dll.flags_8	OK	0x00000000	-	before: NULL/126; load: program folder; GetModuleHandle: program folder; Ex: program folder; again: program folder; LoadLibrary: program folder
+q1440.rel.program_folder_image.x.dll.flags_2	OK	0x00000000	-	before: NULL/126; load: data file of the program folder; GetModuleHandle: NULL/126; Ex: NULL/126; again: data file of the program folder; LoadLibrary: program folder
+q1440.rel.program_folder_image.x.dll.flags_20	OK	0x00000000	-	before: NULL/126; load: data file of the program folder; GetModuleHandle: NULL/126; Ex: NULL/126; again: data file of the program folder; LoadLibrary: program folder
+q1440.rel.program_folder_image.x.dll.flags_200	OK	0x00000000	-	before: NULL/126; load: program folder; GetModuleHandle: program folder; Ex: program folder; again: program folder; LoadLibrary: program folder
+q1440.rel.program_folder_image.x.dll.flags_100	OK	0x00000000	-	before: NULL/126; load: NULL/87; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/87; LoadLibrary: program folder
+q1440.rel.program_folder_image.x.dll.flags_1000	OK	0x00000000	-	before: NULL/126; load: program folder; GetModuleHandle: program folder; Ex: program folder; again: program folder; LoadLibrary: program folder
+q1440.rel.program_folder_image.x.dll.flags_800	OK	0x00000000	-	before: NULL/126; load: NULL/126; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/126; LoadLibrary: program folder
+q1440.rel.program_folder_image.sub_noext.flags_0	OK	0x00000000	-	before: NULL/126; load: NULL/126; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/126; LoadLibrary: NULL/126
+q1440.rel.program_folder_image.sub_noext.flags_2	OK	0x00000000	-	before: NULL/126; load: NULL/2; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/2; LoadLibrary: NULL/126
+q1440.rel.program_folder_image.sub_noext.flags_20	OK	0x00000000	-	before: NULL/126; load: NULL/2; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/2; LoadLibrary: NULL/126
+q1440.rel.program_folder_image.dot_sub_x.dll.flags_0	OK	0x00000000	-	before: NULL/126; load: program folder; GetModuleHandle: program folder; Ex: program folder; again: program folder; LoadLibrary: program folder
+q1440.rel.program_folder_image.dot_sub_x.dll.flags_8	OK	0x00000000	-	before: NULL/126; load: current folder; GetModuleHandle: NULL/126; Ex: NULL/126; again: current folder; LoadLibrary: NULL/487
+q1440.rel.program_folder_image.sub_slash_x.dll.flags_0	OK	0x00000000	-	before: NULL/126; load: program folder; GetModuleHandle: program folder; Ex: program folder; again: program folder; LoadLibrary: program folder
+q1440.rel.program_folder_image.sub_slash_x.dll.flags_8	OK	0x00000000	-	before: NULL/126; load: program folder; GetModuleHandle: program folder; Ex: program folder; again: program folder; LoadLibrary: program folder
+q1440.rel.program_folder_text.sub_x.dll.flags_0	OK	0x00000000	-	before: NULL/193; load: NULL/193; GetModuleHandle: NULL/193; Ex: NULL/193; again: NULL/193; LoadLibrary: NULL/193
+q1440.rel.program_folder_text.sub_x.dll.flags_8	OK	0x00000000	-	before: NULL/193; load: current folder; GetModuleHandle: NULL/193; Ex: NULL/193; again: current folder; LoadLibrary: NULL/193
+q1440.rel.program_folder_text.sub_x.dll.flags_2	OK	0x00000000	-	before: NULL/193; load: NULL/193; GetModuleHandle: NULL/193; Ex: NULL/193; again: NULL/193; LoadLibrary: NULL/193
+q1440.rel.program_folder_text.sub_x.dll.flags_20	OK	0x00000000	-	before: NULL/193; load: NULL/193; GetModuleHandle: NULL/193; Ex: NULL/193; again: NULL/193; LoadLibrary: NULL/193
+q1440.rel.program_folder_text.sub_x.dll.flags_200	OK	0x00000000	-	before: NULL/193; load: NULL/193; GetModuleHandle: NULL/193; Ex: NULL/193; again: NULL/193; LoadLibrary: NULL/193
+q1440.rel.program_folder_text.sub_x.dll.flags_100	OK	0x00000000	-	before: NULL/193; load: NULL/87; GetModuleHandle: NULL/193; Ex: NULL/193; again: NULL/87; LoadLibrary: NULL/193
+q1440.rel.program_folder_text.sub_x.dll.flags_1000	OK	0x00000000	-	before: NULL/193; load: NULL/193; GetModuleHandle: NULL/193; Ex: NULL/193; again: NULL/193; LoadLibrary: NULL/193
+q1440.rel.program_folder_text.sub_x.dll.flags_800	OK	0x00000000	-	before: NULL/193; load: NULL/126; GetModuleHandle: NULL/193; Ex: NULL/193; again: NULL/126; LoadLibrary: NULL/193
+q1440.rel.program_folder_text.x.dll.flags_0	OK	0x00000000	-	before: NULL/126; load: NULL/193; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/193; LoadLibrary: NULL/193
+q1440.rel.program_folder_text.x.dll.flags_8	OK	0x00000000	-	before: NULL/126; load: NULL/193; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/193; LoadLibrary: NULL/193
+q1440.rel.program_folder_text.sub_noext.flags_0	OK	0x00000000	-	before: NULL/126; load: NULL/126; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/126; LoadLibrary: NULL/126
+q1440.rel.program_folder_text.sub_noext.flags_2	OK	0x00000000	-	before: NULL/126; load: NULL/2; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/2; LoadLibrary: NULL/126
+q1440.rel.program_folder_text.sub_noext.flags_20	OK	0x00000000	-	before: NULL/126; load: NULL/2; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/2; LoadLibrary: NULL/126
+q1440.rel.program_folder_text.dot_sub_x.dll.flags_0	OK	0x00000000	-	before: NULL/193; load: NULL/193; GetModuleHandle: NULL/193; Ex: NULL/193; again: NULL/193; LoadLibrary: NULL/193
+q1440.rel.program_folder_text.dot_sub_x.dll.flags_8	OK	0x00000000	-	before: NULL/193; load: current folder; GetModuleHandle: NULL/193; Ex: NULL/193; again: current folder; LoadLibrary: NULL/193
+q1440.rel.program_folder_text.sub_slash_x.dll.flags_0	OK	0x00000000	-	before: NULL/193; load: NULL/193; GetModuleHandle: NULL/193; Ex: NULL/193; again: NULL/193; LoadLibrary: NULL/193
+q1440.rel.program_folder_text.sub_slash_x.dll.flags_8	OK	0x00000000	-	before: NULL/193; load: NULL/193; GetModuleHandle: NULL/193; Ex: NULL/193; again: NULL/193; LoadLibrary: NULL/193
+q1440.rel.program_folder_other_architecture.sub_x.dll.flags_0	OK	0x00000000	-	before: NULL/126; load: current folder; GetModuleHandle: NULL/126; Ex: NULL/126; again: current folder; LoadLibrary: current folder
+q1440.rel.program_folder_other_architecture.sub_x.dll.flags_8	OK	0x00000000	-	before: NULL/126; load: current folder; GetModuleHandle: NULL/126; Ex: NULL/126; again: current folder; LoadLibrary: current folder
+q1440.rel.program_folder_other_architecture.sub_x.dll.flags_2	OK	0x00000000	-	before: NULL/126; load: data file of the program folder; GetModuleHandle: NULL/126; Ex: NULL/126; again: data file of the program folder; LoadLibrary: current folder
+q1440.rel.program_folder_other_architecture.sub_x.dll.flags_20	OK	0x00000000	-	before: NULL/126; load: data file of the program folder; GetModuleHandle: NULL/126; Ex: NULL/126; again: data file of the program folder; LoadLibrary: current folder
+q1440.rel.program_folder_other_architecture.sub_x.dll.flags_200	OK	0x00000000	-	before: NULL/126; load: NULL/193; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/193; LoadLibrary: current folder
+q1440.rel.program_folder_other_architecture.sub_x.dll.flags_100	OK	0x00000000	-	before: NULL/126; load: NULL/87; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/87; LoadLibrary: current folder
+q1440.rel.program_folder_other_architecture.sub_x.dll.flags_1000	OK	0x00000000	-	before: NULL/126; load: NULL/193; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/193; LoadLibrary: current folder
+q1440.rel.program_folder_other_architecture.sub_x.dll.flags_800	OK	0x00000000	-	before: NULL/126; load: NULL/126; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/126; LoadLibrary: current folder
+q1440.rel.program_folder_other_architecture.x.dll.flags_0	OK	0x00000000	-	before: NULL/126; load: current folder; GetModuleHandle: current folder; Ex: current folder; again: current folder; LoadLibrary: current folder
+q1440.rel.program_folder_other_architecture.x.dll.flags_8	OK	0x00000000	-	before: NULL/126; load: current folder; GetModuleHandle: current folder; Ex: current folder; again: current folder; LoadLibrary: current folder
+q1440.rel.program_folder_other_architecture.sub_noext.flags_0	OK	0x00000000	-	before: NULL/126; load: NULL/126; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/126; LoadLibrary: NULL/126
+q1440.rel.program_folder_other_architecture.sub_noext.flags_2	OK	0x00000000	-	before: NULL/126; load: NULL/2; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/2; LoadLibrary: NULL/126
+q1440.rel.program_folder_other_architecture.sub_noext.flags_20	OK	0x00000000	-	before: NULL/126; load: NULL/2; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/2; LoadLibrary: NULL/126
+q1440.rel.program_folder_other_architecture.dot_sub_x.dll.flags_0	OK	0x00000000	-	before: NULL/126; load: current folder; GetModuleHandle: NULL/126; Ex: NULL/126; again: current folder; LoadLibrary: current folder
+q1440.rel.program_folder_other_architecture.dot_sub_x.dll.flags_8	OK	0x00000000	-	before: NULL/126; load: current folder; GetModuleHandle: NULL/126; Ex: NULL/126; again: current folder; LoadLibrary: current folder
+q1440.rel.program_folder_other_architecture.sub_slash_x.dll.flags_0	OK	0x00000000	-	before: NULL/126; load: current folder; GetModuleHandle: NULL/126; Ex: NULL/126; again: current folder; LoadLibrary: current folder
+q1440.rel.program_folder_other_architecture.sub_slash_x.dll.flags_8	OK	0x00000000	-	before: NULL/126; load: current folder; GetModuleHandle: NULL/126; Ex: NULL/126; again: current folder; LoadLibrary: current folder
+q1440.rel.program_folder_missing.sub_x.dll.flags_0	OK	0x00000000	-	before: NULL/126; load: current folder; GetModuleHandle: current folder; Ex: current folder; again: current folder; LoadLibrary: current folder
+q1440.rel.program_folder_missing.sub_x.dll.flags_8	OK	0x00000000	-	before: NULL/126; load: current folder; GetModuleHandle: current folder; Ex: current folder; again: current folder; LoadLibrary: current folder
+q1440.rel.program_folder_missing.sub_x.dll.flags_2	OK	0x00000000	-	before: NULL/126; load: data file of the current folder; GetModuleHandle: NULL/126; Ex: NULL/126; again: data file of the current folder; LoadLibrary: current folder
+q1440.rel.program_folder_missing.sub_x.dll.flags_20	OK	0x00000000	-	before: NULL/126; load: data file of the current folder; GetModuleHandle: NULL/126; Ex: NULL/126; again: data file of the current folder; LoadLibrary: current folder
+q1440.rel.program_folder_missing.sub_x.dll.flags_200	OK	0x00000000	-	before: NULL/126; load: NULL/126; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/126; LoadLibrary: current folder
+q1440.rel.program_folder_missing.sub_x.dll.flags_100	OK	0x00000000	-	before: NULL/126; load: NULL/87; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/87; LoadLibrary: current folder
+q1440.rel.program_folder_missing.sub_x.dll.flags_1000	OK	0x00000000	-	before: NULL/126; load: NULL/126; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/126; LoadLibrary: current folder
+q1440.rel.program_folder_missing.sub_x.dll.flags_800	OK	0x00000000	-	before: NULL/126; load: NULL/126; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/126; LoadLibrary: current folder
+q1440.rel.program_folder_missing.x.dll.flags_0	OK	0x00000000	-	before: NULL/126; load: current folder; GetModuleHandle: current folder; Ex: current folder; again: current folder; LoadLibrary: current folder
+q1440.rel.program_folder_missing.x.dll.flags_8	OK	0x00000000	-	before: NULL/126; load: current folder; GetModuleHandle: current folder; Ex: current folder; again: current folder; LoadLibrary: current folder
+q1440.rel.program_folder_missing.sub_noext.flags_0	OK	0x00000000	-	before: NULL/126; load: NULL/126; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/126; LoadLibrary: NULL/126
+q1440.rel.program_folder_missing.sub_noext.flags_2	OK	0x00000000	-	before: NULL/126; load: NULL/2; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/2; LoadLibrary: NULL/126
+q1440.rel.program_folder_missing.sub_noext.flags_20	OK	0x00000000	-	before: NULL/126; load: NULL/2; GetModuleHandle: NULL/126; Ex: NULL/126; again: NULL/2; LoadLibrary: NULL/126
+q1440.rel.program_folder_missing.dot_sub_x.dll.flags_0	OK	0x00000000	-	before: NULL/126; load: current folder; GetModuleHandle: current folder; Ex: current folder; again: current folder; LoadLibrary: current folder
+q1440.rel.program_folder_missing.dot_sub_x.dll.flags_8	OK	0x00000000	-	before: NULL/126; load: current folder; GetModuleHandle: current folder; Ex: current folder; again: current folder; LoadLibrary: current folder
+q1440.rel.program_folder_missing.sub_slash_x.dll.flags_0	OK	0x00000000	-	before: NULL/126; load: current folder; GetModuleHandle: current folder; Ex: current folder; again: current folder; LoadLibrary: current folder
+q1440.rel.program_folder_missing.sub_slash_x.dll.flags_8	OK	0x00000000	-	before: NULL/126; load: current folder; GetModuleHandle: current folder; Ex: current folder; again: current folder; LoadLibrary: current folder
+q1440.rel.end	INFO	-	-	starts=1
+q1440.pool.DETACH_waits_for_its_timer_callback	OK	0x00000000	-	 callback begins(pool) FreeLibrary(main) yes(main) loaded=1 callback ends(pool) DETACH begins(pool) DETACH ends(pool) after 500 ms: loaded=0
+q1440.pool.DETACH_waits_for_its_timer_callback.cancel	OK	0x00000000	-	 callback begins(pool) FreeLibrary(main) yes(main) loaded=1 callback ends(pool) DETACH begins(pool) DETACH ends(pool) after 500 ms: loaded=0
+q1440.pool.DETACH_waits_for_the_callback_that_holds_the_last_reference	OK	0x00000000	-	 callback begins(pool) FreeLibrary(main) yes(main) loaded=1 callback ends(pool) DETACH begins(pool) DETACH ends(pool) after 500 ms: loaded=0 work again: runs=0 WaitForThreadpoolWorkCallbacks(main) closed(main) loaded=0
+q1440.pool.DETACH_submits_work_and_waits	OK	0x00000000	-	 callback begins(pool) FreeLibrary(main) yes(main) loaded=1 callback ends(pool) DETACH begins(pool) CreateThreadpoolWork(pool) -- STANDS STILL here
+q1440.pool.ExitThread_in_the_callback	CRASH:C000071C	-	-	-
+q1440.pool.ExitThread_in_the_callback.without_the_DLL_in_the_environment	CRASH:C000071C	-	-	-
+q1440.pool.FreeLibraryAndExitThread_in_the_callback.without_the_DLL_in_the_environment	CRASH:C000071C	-	-	-
+q1440.pool.nothing_runs	OK	0x00000000	-	 FreeLibrary(main) DETACH begins(main) DETACH ends(main) yes(main) loaded=0 after 500 ms: loaded=0 WaitForThreadpoolWorkCallbacks(main) closed(main) loaded=0
+q1440.pool.DETACH_submits_work_that_names_the_DLL	OK	0x00000000	-	 callback begins(pool) FreeLibrary(main) yes(main) loaded=1 callback ends(pool) DETACH begins(pool) CreateThreadpoolWork(pool) DETACH ends(pool) after 500 ms: loaded=0 work again: runs=0 WaitForThreadpoolWorkCallbacks(main) closed(main) loaded=0
+q1440.pool.end	INFO	-	-	starts=10

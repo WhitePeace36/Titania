@@ -1,0 +1,86 @@
+#oracle v2 suite=q1440keys ptr=8 groups=1
+q1440.nul.RegDeleteTreeW.handle_and_NULL.ordinary_names	OK	0	kept	before: P(a,z(c)); after: P
+q1440.nul.RegDeleteTreeW.name.ordinary_names	OK	0	kept	before: P(a,z(c)); after: 
+q1440.nul.SHDeleteKeyW.ordinary_names	OK	0	kept	before: P(a,z(c)); after: 
+q1440.nul.RegDeleteKeyW.ordinary_names	OK	5	kept	before: P(a,z(c)); after: P(a,z(c))
+q1440.nul.SHCopyKeyW.ordinary_names	OK	0	kept	before: P(a,z(c)); after: D(a,z(c)),P(a,z(c))
+q1440.nul.RegCopyTreeW.ordinary_names	OK	0	kept	before: P(a,z(c)); after: D(a,z(c)),P(a,z(c))
+q1440.nul.reg_query_s.ordinary_names	OK	0	0	before: P(a,z(c)); after: P(a,z(c)); output:   HKEY_CURRENT_USER\Software\q1440n\P      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\a      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\z      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\z\c      v    REG_DWORD    0x7    
+q1440.nul.reg_copy_s.ordinary_names	OK	0	0	before: P(a,z(c)); after: D(a,z(c)),P(a,z(c)); output: The operation completed successfully.   
+q1440.nul.reg_delete_f.ordinary_names	OK	0	0	before: P(a,z(c)); after: ; output: The operation completed successfully.   
+q1440.nul.regedit_e.ordinary_names	OK	0	0	before: P(a,z(c)); after: P(a,z(c)); output: file:  [HKEY_CURRENT_USER\Software\q1440n\P]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\a]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\z]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\z\c]  "v"=dword:00000007    
+q1440.nul.reg_export.ordinary_names	OK	0	0	before: P(a,z(c)); after: P(a,z(c)); output: file:  [HKEY_CURRENT_USER\Software\q1440n\P]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\a]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\z]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\z\c]  "v"=dword:00000007    
+q1440.nul.RegEnumKeyExW.ordinary_names	OK	259	kept	before: P(a,z(c)); after: P(a,z(c)); output: 1 characters a,1 characters z
+q1440.nul.RegDeleteTreeW.handle_and_NULL.NUL_first	OK	8	kept	before: P(<0>x); after: P(<0>x)
+q1440.nul.RegDeleteTreeW.name.NUL_first	OK	8	kept	before: P(<0>x); after: P(<0>x)
+q1440.nul.SHDeleteKeyW.NUL_first	EXC:C00000FD	-	-	before: P(<0>x); after: P(<0>x)
+q1440.nul.RegDeleteKeyW.NUL_first	OK	5	kept	before: P(<0>x); after: P(<0>x)
+q1440.nul.SHCopyKeyW.NUL_first	EXC:C00000FD	-	-	before: P(<0>x); after: D,P(<0>x)
+q1440.nul.RegCopyTreeW.NUL_first	OK	8	kept	before: P(<0>x); after: D,P(<0>x)
+q1440.nul.reg_query_s.NUL_first	OK	3221225725	0	before: P(<0>x); after: P(<0>x); output:   HKEY_CURRENT_USER\Software\q1440n\P      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\\      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\\\      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\\\\      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\\\\\      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\\\\\\      v    REG_DWORD    0x7    HKEY_CURRENT_US
+q1440.nul.reg_copy_s.NUL_first	OK	3221225725	0	before: P(<0>x); after: D,P(<0>x)
+q1440.nul.reg_delete_f.NUL_first	OK	3221225725	0	before: P(<0>x); after: P(<0>x)
+q1440.nul.regedit_e.NUL_first	OK	3221225725	0	before: P(<0>x); after: P(<0>x); output: file: 
+q1440.nul.reg_export.NUL_first	OK	3221225725	0	before: P(<0>x); after: P(<0>x); output: no file
+q1440.nul.RegEnumKeyExW.NUL_first	OK	259	kept	before: P(<0>x); after: P(<0>x); output: 2 characters <0>x
+q1440.nul.RegDeleteTreeW.handle_and_NULL.NUL_in_the_middle	OK	2	kept	before: P(a<0>b); after: P(a<0>b)
+q1440.nul.RegDeleteTreeW.name.NUL_in_the_middle	OK	2	kept	before: P(a<0>b); after: P(a<0>b)
+q1440.nul.SHDeleteKeyW.NUL_in_the_middle	OK	5	kept	before: P(a<0>b); after: P(a<0>b)
+q1440.nul.RegDeleteKeyW.NUL_in_the_middle	OK	5	kept	before: P(a<0>b); after: P(a<0>b)
+q1440.nul.SHCopyKeyW.NUL_in_the_middle	OK	2	kept	before: P(a<0>b); after: D(a),P(a<0>b)
+q1440.nul.RegCopyTreeW.NUL_in_the_middle	OK	2	kept	before: P(a<0>b); after: D,P(a<0>b)
+q1440.nul.reg_query_s.NUL_in_the_middle	OK	0	0	before: P(a<0>b); after: P(a<0>b); output:   HKEY_CURRENT_USER\Software\q1440n\P      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\a  
+q1440.nul.reg_copy_s.NUL_in_the_middle	OK	1	0	before: P(a<0>b); after: D,P(a<0>b); output: ERROR: The system was unable to find the specified registry key or value.  
+q1440.nul.reg_delete_f.NUL_in_the_middle	OK	1	0	before: P(a<0>b); after: P(a<0>b); output: ERROR: The system was unable to find the specified registry key or value.  
+q1440.nul.regedit_e.NUL_in_the_middle	OK	0	0	before: P(a<0>b); after: P(a<0>b); output: file:  [HKEY_CURRENT_USER\Software\q1440n\P]  "v"=dword:00000007    
+q1440.nul.reg_export.NUL_in_the_middle	OK	0	0	before: P(a<0>b); after: P(a<0>b); output: file:  [HKEY_CURRENT_USER\Software\q1440n\P]  "v"=dword:00000007    
+q1440.nul.RegEnumKeyExW.NUL_in_the_middle	OK	259	kept	before: P(a<0>b); after: P(a<0>b); output: 3 characters a<0>b
+q1440.nul.RegDeleteTreeW.handle_and_NULL.NUL_in_the_middle.with_a_subkey	OK	2	kept	before: P(a<0>b(c)); after: P(a<0>b(c))
+q1440.nul.RegDeleteTreeW.name.NUL_in_the_middle.with_a_subkey	OK	2	kept	before: P(a<0>b(c)); after: P(a<0>b(c))
+q1440.nul.SHDeleteKeyW.NUL_in_the_middle.with_a_subkey	OK	5	kept	before: P(a<0>b(c)); after: P(a<0>b(c))
+q1440.nul.RegDeleteKeyW.NUL_in_the_middle.with_a_subkey	OK	5	kept	before: P(a<0>b(c)); after: P(a<0>b(c))
+q1440.nul.SHCopyKeyW.NUL_in_the_middle.with_a_subkey	OK	2	kept	before: P(a<0>b(c)); after: D(a),P(a<0>b(c))
+q1440.nul.RegCopyTreeW.NUL_in_the_middle.with_a_subkey	OK	2	kept	before: P(a<0>b(c)); after: D,P(a<0>b(c))
+q1440.nul.reg_query_s.NUL_in_the_middle.with_a_subkey	OK	0	0	before: P(a<0>b(c)); after: P(a<0>b(c)); output:   HKEY_CURRENT_USER\Software\q1440n\P      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\a  
+q1440.nul.reg_copy_s.NUL_in_the_middle.with_a_subkey	OK	1	0	before: P(a<0>b(c)); after: D,P(a<0>b(c)); output: ERROR: The system was unable to find the specified registry key or value.  
+q1440.nul.reg_delete_f.NUL_in_the_middle.with_a_subkey	OK	1	0	before: P(a<0>b(c)); after: P(a<0>b(c)); output: ERROR: The system was unable to find the specified registry key or value.  
+q1440.nul.regedit_e.NUL_in_the_middle.with_a_subkey	OK	0	0	before: P(a<0>b(c)); after: P(a<0>b(c)); output: file:  [HKEY_CURRENT_USER\Software\q1440n\P]  "v"=dword:00000007    
+q1440.nul.reg_export.NUL_in_the_middle.with_a_subkey	OK	0	0	before: P(a<0>b(c)); after: P(a<0>b(c)); output: file:  [HKEY_CURRENT_USER\Software\q1440n\P]  "v"=dword:00000007    
+q1440.nul.RegEnumKeyExW.NUL_in_the_middle.with_a_subkey	OK	259	kept	before: P(a<0>b(c)); after: P(a<0>b(c)); output: 3 characters a<0>b
+q1440.nul.RegDeleteTreeW.handle_and_NULL.NUL_in_the_middle.beside_the_short_name	OK	2	kept	before: P(a,a<0>b); after: P(a<0>b)
+q1440.nul.RegDeleteTreeW.name.NUL_in_the_middle.beside_the_short_name	OK	2	kept	before: P(a,a<0>b); after: P(a<0>b)
+q1440.nul.SHDeleteKeyW.NUL_in_the_middle.beside_the_short_name	OK	5	kept	before: P(a,a<0>b); after: P(a<0>b)
+q1440.nul.RegDeleteKeyW.NUL_in_the_middle.beside_the_short_name	OK	5	kept	before: P(a,a<0>b); after: P(a,a<0>b)
+q1440.nul.SHCopyKeyW.NUL_in_the_middle.beside_the_short_name	OK	0	kept	before: P(a,a<0>b); after: D(a),P(a,a<0>b)
+q1440.nul.RegCopyTreeW.NUL_in_the_middle.beside_the_short_name	OK	0	kept	before: P(a,a<0>b); after: D(a),P(a,a<0>b)
+q1440.nul.reg_query_s.NUL_in_the_middle.beside_the_short_name	OK	0	0	before: P(a,a<0>b); after: P(a,a<0>b); output:   HKEY_CURRENT_USER\Software\q1440n\P      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\a      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\a      v    REG_DWORD    0x7    
+q1440.nul.reg_copy_s.NUL_in_the_middle.beside_the_short_name	OK	0	0	before: P(a,a<0>b); after: D(a),P(a,a<0>b); output: The operation completed successfully.   
+q1440.nul.reg_delete_f.NUL_in_the_middle.beside_the_short_name	OK	1	0	before: P(a,a<0>b); after: P(a<0>b); output: ERROR: Delete request is partially completed.  
+q1440.nul.regedit_e.NUL_in_the_middle.beside_the_short_name	OK	0	0	before: P(a,a<0>b); after: P(a,a<0>b); output: file:  [HKEY_CURRENT_USER\Software\q1440n\P]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\a]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\a]  "v"=dword:00000007    
+q1440.nul.reg_export.NUL_in_the_middle.beside_the_short_name	OK	0	0	before: P(a,a<0>b); after: P(a,a<0>b); output: file:  [HKEY_CURRENT_USER\Software\q1440n\P]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\a]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\a]  "v"=dword:00000007    
+q1440.nul.RegEnumKeyExW.NUL_in_the_middle.beside_the_short_name	OK	259	kept	before: P(a,a<0>b); after: P(a,a<0>b); output: 1 characters a,3 characters a<0>b
+q1440.nul.RegDeleteTreeW.handle_and_NULL.NUL_first.between_others	OK	8	kept	before: P(<0>x,?,0,z); after: P(<0>x,?,0,z)
+q1440.nul.RegDeleteTreeW.name.NUL_first.between_others	OK	8	kept	before: P(<0>x,?,0,z); after: P(<0>x,?,0,z)
+q1440.nul.SHDeleteKeyW.NUL_first.between_others	EXC:C00000FD	-	-	before: P(<0>x,?,0,z); after: P(<0>x)
+q1440.nul.RegDeleteKeyW.NUL_first.between_others	OK	5	kept	before: P(<0>x,?,0,z); after: P(<0>x,?,0,z)
+q1440.nul.SHCopyKeyW.NUL_first.between_others	EXC:C00000FD	-	-	before: P(<0>x,?,0,z); after: D,P(<0>x,?,0,z)
+q1440.nul.RegCopyTreeW.NUL_first.between_others	OK	8	kept	before: P(<0>x,?,0,z); after: D,P(<0>x,?,0,z)
+q1440.nul.reg_query_s.NUL_first.between_others	OK	3221225725	0	before: P(<0>x,?,0,z); after: P(<0>x,?,0,z); output:   HKEY_CURRENT_USER\Software\q1440n\P      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\\      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\\\      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\\\\      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\\\\\      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\\\\\\      v    REG_DWORD    0x7    HKEY_CURRENT_US
+q1440.nul.reg_copy_s.NUL_first.between_others	OK	3221225725	0	before: P(<0>x,?,0,z); after: D,P(<0>x,?,0,z)
+q1440.nul.reg_delete_f.NUL_first.between_others	OK	3221225725	0	before: P(<0>x,?,0,z); after: P(<0>x,?,0,z)
+q1440.nul.regedit_e.NUL_first.between_others	OK	0	0	before: P(<0>x,?,0,z); after: P(<0>x,?,0,z); output: file:  [HKEY_CURRENT_USER\Software\q1440n\P]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\\]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\\\]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\\\\]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\\\\\]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\\\\\\]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\\\\\\\] 
+q1440.nul.reg_export.NUL_first.between_others	OK	3221225725	0	before: P(<0>x,?,0,z); after: P(<0>x,?,0,z); output: no file
+q1440.nul.RegEnumKeyExW.NUL_first.between_others	OK	259	kept	before: P(<0>x,?,0,z); after: P(<0>x,?,0,z); output: 2 characters <0>x,1 characters ,1 characters 0,1 characters z
+q1440.nul.RegDeleteTreeW.handle_and_NULL.NUL_last.beside_the_short_name	OK	2	kept	before: P(a,a<0>); after: P(a<0>)
+q1440.nul.RegDeleteTreeW.name.NUL_last.beside_the_short_name	OK	2	kept	before: P(a,a<0>); after: P(a<0>)
+q1440.nul.SHDeleteKeyW.NUL_last.beside_the_short_name	OK	5	kept	before: P(a,a<0>); after: P(a<0>)
+q1440.nul.RegDeleteKeyW.NUL_last.beside_the_short_name	OK	5	kept	before: P(a,a<0>); after: P(a,a<0>)
+q1440.nul.SHCopyKeyW.NUL_last.beside_the_short_name	OK	0	kept	before: P(a,a<0>); after: D(a),P(a,a<0>)
+q1440.nul.RegCopyTreeW.NUL_last.beside_the_short_name	OK	0	kept	before: P(a,a<0>); after: D(a),P(a,a<0>)
+q1440.nul.reg_query_s.NUL_last.beside_the_short_name	OK	0	0	before: P(a,a<0>); after: P(a,a<0>); output:   HKEY_CURRENT_USER\Software\q1440n\P      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\a      v    REG_DWORD    0x7    HKEY_CURRENT_USER\Software\q1440n\P\a      v    REG_DWORD    0x7    
+q1440.nul.reg_copy_s.NUL_last.beside_the_short_name	OK	0	0	before: P(a,a<0>); after: D(a),P(a,a<0>); output: The operation completed successfully.   
+q1440.nul.reg_delete_f.NUL_last.beside_the_short_name	OK	1	0	before: P(a,a<0>); after: P(a<0>); output: ERROR: Delete request is partially completed.  
+q1440.nul.regedit_e.NUL_last.beside_the_short_name	OK	0	0	before: P(a,a<0>); after: P(a,a<0>); output: file:  [HKEY_CURRENT_USER\Software\q1440n\P]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\a]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\a]  "v"=dword:00000007    
+q1440.nul.reg_export.NUL_last.beside_the_short_name	OK	0	0	before: P(a,a<0>); after: P(a,a<0>); output: file:  [HKEY_CURRENT_USER\Software\q1440n\P]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\a]  "v"=dword:00000007    [HKEY_CURRENT_USER\Software\q1440n\P\a]  "v"=dword:00000007    
+q1440.nul.RegEnumKeyExW.NUL_last.beside_the_short_name	OK	259	kept	before: P(a,a<0>); after: P(a,a<0>); output: 1 characters a,2 characters a<0>
+q1440.nul.end	INFO	-	-	starts=1

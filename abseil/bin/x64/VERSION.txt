@@ -1,0 +1,432 @@
+Abseil 20260817.0 (2065f4ded0558c6f89fee67c8e5228feb4eb960e) + GoogleTest v1.15.2 (b514bdc898e2951020cbdca1304b75f5950d1f59), CMake Release, MSVC /MT, C++17, -A x64, static Abseil and gtest/gmock
+=== absl_mutex_test
+
+Dump of file out\abseil\bin\x64\absl_mutex_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    dbghelp.dll
+    bcrypt.dll
+
+  Summary
+
+        B000 .data
+        1000 .fptable
+        9000 .pdata
+       39000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       D1000 .text
+=== absl_notification_test
+
+Dump of file out\abseil\bin\x64\absl_notification_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+
+  Summary
+
+        8000 .data
+        1000 .fptable
+        8000 .pdata
+       28000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       B1000 .text
+=== absl_barrier_test
+
+Dump of file out\abseil\bin\x64\absl_barrier_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+
+  Summary
+
+        7000 .data
+        1000 .fptable
+        7000 .pdata
+       26000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       A2000 .text
+=== absl_blocking_counter_test
+
+Dump of file out\abseil\bin\x64\absl_blocking_counter_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+
+  Summary
+
+        8000 .data
+        1000 .fptable
+        7000 .pdata
+       27000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       A5000 .text
+=== absl_per_thread_sem_test
+
+Dump of file out\abseil\bin\x64\absl_per_thread_sem_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+
+  Summary
+
+        6000 .data
+        1000 .fptable
+        8000 .pdata
+       2C000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       AE000 .text
+=== absl_waiter_test
+
+Dump of file out\abseil\bin\x64\absl_waiter_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+
+  Summary
+
+        8000 .data
+        1000 .fptable
+        8000 .pdata
+       29000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       C1000 .text
+=== absl_time_test
+
+Dump of file out\abseil\bin\x64\absl_time_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    bcrypt.dll
+
+  Summary
+
+        C000 .data
+        1000 .fptable
+        B000 .pdata
+       68000 .rdata
+        3000 .reloc
+        1000 .rsrc
+      1E8000 .text
+=== absl_stacktrace_test
+
+Dump of file out\abseil\bin\x64\absl_stacktrace_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+
+  Summary
+
+        5000 .data
+        1000 .fptable
+        7000 .pdata
+       24000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       9B000 .text
+=== absl_symbolize_test
+
+Dump of file out\abseil\bin\x64\absl_symbolize_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    dbghelp.dll
+    ADVAPI32.dll
+
+  Summary
+
+        A000 .data
+        1000 .fptable
+       1A000 .pdata
+      A52000 .rdata
+        2000 .reloc
+        1000 .rsrc
+      1DB000 .text
+=== absl_failure_signal_handler_test
+
+Dump of file out\abseil\bin\x64\absl_failure_signal_handler_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    dbghelp.dll
+
+  Summary
+
+        8000 .data
+        1000 .fptable
+        9000 .pdata
+       30000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       CB000 .text
+=== absl_spinlock_test
+
+Dump of file out\abseil\bin\x64\absl_spinlock_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+
+  Summary
+
+        8000 .data
+        1000 .fptable
+        7000 .pdata
+       27000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       A7000 .text
+=== absl_call_once_test
+
+Dump of file out\abseil\bin\x64\absl_call_once_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+
+  Summary
+
+        7000 .data
+        1000 .fptable
+        7000 .pdata
+       26000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       A2000 .text
+=== absl_sysinfo_test
+
+Dump of file out\abseil\bin\x64\absl_sysinfo_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+
+  Summary
+
+        7000 .data
+        1000 .fptable
+        7000 .pdata
+       26000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       A3000 .text
+=== absl_thread_identity_test
+
+Dump of file out\abseil\bin\x64\absl_thread_identity_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+
+  Summary
+
+        8000 .data
+        1000 .fptable
+        7000 .pdata
+       26000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       A3000 .text
+=== absl_scoped_set_env_test
+
+Dump of file out\abseil\bin\x64\absl_scoped_set_env_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+
+  Summary
+
+        5000 .data
+        1000 .fptable
+        7000 .pdata
+       24000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       9E000 .text
+=== absl_throw_delegate_test
+
+Dump of file out\abseil\bin\x64\absl_throw_delegate_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+
+  Summary
+
+        6000 .data
+        1000 .fptable
+        7000 .pdata
+       26000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       A0000 .text
+=== absl_random_internal_seed_material_test
+
+Dump of file out\abseil\bin\x64\absl_random_internal_seed_material_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    bcrypt.dll
+
+  Summary
+
+        6000 .data
+        1000 .fptable
+        8000 .pdata
+       28000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       B6000 .text
+=== absl_random_seed_sequences_test
+
+Dump of file out\abseil\bin\x64\absl_random_seed_sequences_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    bcrypt.dll
+
+  Summary
+
+        5000 .data
+        1000 .fptable
+        7000 .pdata
+       28000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       A5000 .text
+=== absl_random_internal_entropy_pool_test
+
+Dump of file out\abseil\bin\x64\absl_random_internal_entropy_pool_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    bcrypt.dll
+
+  Summary
+
+        7000 .data
+        1000 .fptable
+        7000 .pdata
+       29000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       AA000 .text
+=== absl_log_basic_test
+
+Dump of file out\abseil\bin\x64\absl_log_basic_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    dbghelp.dll
+
+  Summary
+
+        C000 .data
+        1000 .fptable
+        A000 .pdata
+       3E000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       F6000 .text
+=== absl_check_test
+
+Dump of file out\abseil\bin\x64\absl_check_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    dbghelp.dll
+
+  Summary
+
+        B000 .data
+        1000 .fptable
+        A000 .pdata
+       41000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       D5000 .text
+=== absl_log_internal_stderr_log_sink_test
+
+Dump of file out\abseil\bin\x64\absl_log_internal_stderr_log_sink_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    dbghelp.dll
+
+  Summary
+
+        8000 .data
+        1000 .fptable
+        8000 .pdata
+       2F000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       BB000 .text
+

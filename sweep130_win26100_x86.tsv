@@ -1,0 +1,1463 @@
+#oracle v2 suite=q1440kern ptr=4 groups=17
+q1440.kern_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.kern_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.kern_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.kern_env.end	INFO	-	-	starts=1
+q1440.procnum.RtlGetCurrentProcessorNumberEx.good	OK	1	kept	group=0 reserved=0 access=99 address=0
+q1440.procnum.RtlGetCurrentProcessorNumberEx.null	OK	1	kept	group=FFFF reserved=FF access=99 address=0
+q1440.procnum.RtlGetCurrentProcessorNumberEx.100	OK	1	kept	group=FFFF reserved=FF access=99 address=0
+q1440.procnum.GetCurrentProcessorNumberEx.good	OK	1	kept	group=0 reserved=0 access=99 address=0
+q1440.procnum.GetCurrentProcessorNumberEx.null	OK	1	kept	group=FFFF reserved=FF access=99 address=0
+q1440.procnum.GetCurrentProcessorNumberEx.100	OK	1	kept	group=FFFF reserved=FF access=99 address=0
+q1440.procnum.end	INFO	-	-	starts=1
+q1440.ntcontinue.type_99.flags_0.address_mod8_0	OK	0x80000002	-	context=zero
+q1440.ntcontinue.type_99.flags_0.address_mod8_1	OK	0x80000002	-	context=zero
+q1440.ntcontinue.type_99.flags_0.address_mod8_2	OK	0x80000002	-	context=zero
+q1440.ntcontinue.type_99.flags_0.address_mod8_4	OK	0x80000002	-	context=zero
+q1440.ntcontinue.type_99.flags_FF.address_mod8_0	OK	0x80000002	-	context=zero
+q1440.ntcontinue.type_99.flags_FF.address_mod8_1	OK	0x80000002	-	context=zero
+q1440.ntcontinue.type_99.flags_FF.address_mod8_2	OK	0x80000002	-	context=zero
+q1440.ntcontinue.type_99.flags_FF.address_mod8_4	OK	0x80000002	-	context=zero
+q1440.ntcontinue.end	INFO	-	-	starts=1
+q1440.pbi.1_start	OK	0x00000000	-	set=00000000 process_BasePriority: buffer_filled_with_A5=-1515870811 buffer_zeroed=0 thread_priority=5 thread_base=-2 class=4000
+q1440.pbi.2_after_ThreadPriority_12	OK	0x00000000	-	set=00000000 process_BasePriority: buffer_filled_with_A5=-1515870811 buffer_zeroed=0 thread_priority=12 thread_base=-2 class=4000
+q1440.pbi.3_after_SetPriorityClass_below_normal	OK	0x00000000	-	set=00000000 process_BasePriority: buffer_filled_with_A5=-1515870811 buffer_zeroed=0 thread_priority=12 thread_base=-2 class=4000
+q1440.pbi.4_after_ProcessBasePriority_5	OK	0x00000000	-	set=00000000 process_BasePriority: buffer_filled_with_A5=-1515870811 buffer_zeroed=0 thread_priority=3 thread_base=-2 class=4000
+q1440.pbi.5_after_SetPriorityClass_high	OK	0x00000000	-	set=00000000 process_BasePriority: buffer_filled_with_A5=-1515870811 buffer_zeroed=0 thread_priority=11 thread_base=-2 class=80
+q1440.pbi.6_after_SetPriorityClass_idle	OK	0x00000000	-	set=00000000 process_BasePriority: buffer_filled_with_A5=-1515870811 buffer_zeroed=0 thread_priority=2 thread_base=-2 class=40
+q1440.pbi.end	INFO	-	-	starts=1
+q1440.heap.kernelext_2411	OK	1	kept	a_mod16=8 b_mod16=0 c_mod16=8 heaps_mod64k=0,0
+q1440.heap.kernelext_2507	OK	1	kept	s2-s1=24 s3-s2=24
+q1440.heap.new_heap.1	OK	1	kept	aligned_8=20 aligned_16=not_all distance=16,16,16
+q1440.heap.new_heap.8	OK	1	kept	aligned_8=20 aligned_16=all distance=112,16,-144
+q1440.heap.new_heap.16	OK	1	kept	aligned_8=20 aligned_16=not_all distance=24,24,24
+q1440.heap.new_heap.24	OK	1	kept	aligned_8=20 aligned_16=not_all distance=32,32,32
+q1440.heap.new_heap.32	OK	1	kept	aligned_8=20 aligned_16=not_all distance=40,40,40
+q1440.heap.new_heap.48	OK	1	kept	aligned_8=20 aligned_16=not_all distance=56,56,56
+q1440.heap.new_heap.300	OK	1	kept	aligned_8=20 aligned_16=not_all distance=312,312,312
+q1440.heap.new_heap.5000	OK	1	kept	aligned_8=20 aligned_16=not_all distance=5008,5008,5008
+q1440.heap.process_heap.1	OK	1	kept	aligned_8=20
+q1440.heap.process_heap.8	OK	1	kept	aligned_8=20
+q1440.heap.process_heap.16	OK	1	kept	aligned_8=20
+q1440.heap.process_heap.24	OK	1	kept	aligned_8=20
+q1440.heap.process_heap.32	OK	1	kept	aligned_8=20
+q1440.heap.process_heap.48	OK	1	kept	aligned_8=20
+q1440.heap.process_heap.300	OK	1	kept	aligned_8=20
+q1440.heap.process_heap.5000	OK	1	kept	aligned_8=20
+q1440.heap.fixed_heap.1	OK	1	kept	aligned_8=20 aligned_16=all distance=16,16,16
+q1440.heap.fixed_heap.8	OK	1	kept	aligned_8=20 aligned_16=all distance=16,16,16
+q1440.heap.fixed_heap.16	OK	1	kept	aligned_8=20 aligned_16=not_all distance=24,24,24
+q1440.heap.fixed_heap.24	OK	1	kept	aligned_8=20 aligned_16=all distance=32,32,32
+q1440.heap.fixed_heap.32	OK	1	kept	aligned_8=20 aligned_16=not_all distance=40,40,40
+q1440.heap.fixed_heap.48	OK	1	kept	aligned_8=20 aligned_16=not_all distance=56,56,56
+q1440.heap.fixed_heap.300	OK	1	kept	aligned_8=20 aligned_16=not_all distance=312,312,312
+q1440.heap.fixed_heap.5000	OK	1	kept	aligned_8=20 aligned_16=all distance=5008,5008,5008
+q1440.heap.no_serialize.1	OK	1	kept	aligned_8=20 aligned_16=not_all distance=16,16,16
+q1440.heap.no_serialize.8	OK	1	kept	aligned_8=20 aligned_16=not_all distance=16,16,16
+q1440.heap.no_serialize.16	OK	1	kept	aligned_8=20 aligned_16=not_all distance=24,24,24
+q1440.heap.no_serialize.24	OK	1	kept	aligned_8=20 aligned_16=not_all distance=32,32,32
+q1440.heap.no_serialize.32	OK	1	kept	aligned_8=20 aligned_16=not_all distance=40,40,40
+q1440.heap.no_serialize.48	OK	1	kept	aligned_8=20 aligned_16=not_all distance=56,56,56
+q1440.heap.no_serialize.300	OK	1	kept	aligned_8=20 aligned_16=not_all distance=312,312,312
+q1440.heap.no_serialize.5000	OK	1	kept	aligned_8=20 aligned_16=not_all distance=5008,5008,5008
+q1440.heap.end	INFO	-	-	starts=1
+q1440.fls.never_allocated.0.1_get	OK	0	87	-
+q1440.fls.never_allocated.0.2_set	OK	0	87	-
+q1440.fls.never_allocated.0.3_get_again	OK	0	87	-
+q1440.fls.never_allocated.0.4_free	OK	0	87	-
+q1440.fls.never_allocated.1234.1_get	OK	0	0	-
+q1440.fls.never_allocated.1234.2_set	OK	1	kept	-
+q1440.fls.never_allocated.1234.3_get_again	OK	4660	0	-
+q1440.fls.never_allocated.1234.4_free	OK	0	87	-
+q1440.fls.never_allocated.2047.1_get	OK	0	0	-
+q1440.fls.never_allocated.2047.2_set	OK	1	kept	-
+q1440.fls.never_allocated.2047.3_get_again	OK	4660	0	-
+q1440.fls.never_allocated.2047.4_free	OK	0	87	-
+q1440.fls.never_allocated.4079.1_get	OK	0	0	-
+q1440.fls.never_allocated.4079.2_set	OK	1	kept	-
+q1440.fls.never_allocated.4079.3_get_again	OK	4660	0	-
+q1440.fls.never_allocated.4079.4_free	OK	0	87	-
+q1440.fls.never_allocated.4080.1_get	OK	0	87	-
+q1440.fls.never_allocated.4080.2_set	OK	0	87	-
+q1440.fls.never_allocated.4080.3_get_again	OK	0	87	-
+q1440.fls.never_allocated.4080.4_free	OK	0	87	-
+q1440.fls.never_allocated.4095.1_get	OK	0	87	-
+q1440.fls.never_allocated.4095.2_set	OK	0	87	-
+q1440.fls.never_allocated.4095.3_get_again	OK	0	87	-
+q1440.fls.never_allocated.4095.4_free	OK	0	87	-
+q1440.fls.never_allocated.4096.1_get	OK	0	87	-
+q1440.fls.never_allocated.4096.2_set	OK	0	87	-
+q1440.fls.never_allocated.4096.3_get_again	OK	0	87	-
+q1440.fls.never_allocated.4096.4_free	OK	0	87	-
+q1440.fls.never_allocated.4294967295.1_get	OK	0	87	-
+q1440.fls.never_allocated.4294967295.2_set	OK	0	87	-
+q1440.fls.never_allocated.4294967295.3_get_again	OK	0	87	-
+q1440.fls.never_allocated.4294967295.4_free	OK	0	87	-
+q1440.fls.freed.set	OK	1	kept	-
+q1440.fls.freed.get	OK	0	0	-
+q1440.fls.freed.set_then_alloc_get	OK	22136	0	set=1 same_index=1
+q1440.fls.freed.free_twice	OK	0	87	-
+q1440.fls.fresh_fiber.get_of_allocated	OK	0	87	-
+q1440.fls.callback_sets_other_slot.other_slot_lower.return	OK	0	kept	first_callback=1 second_callback=0 other_slot_is_higher=0
+q1440.fls.callback_sets_other_slot.other_slot_higher.return	OK	0	kept	first_callback=1 second_callback=1 other_slot_is_higher=1
+q1440.fls.callback_sets_other_slot.other_slot_lower.ExitThread	OK	0	kept	first_callback=1 second_callback=0 other_slot_is_higher=0
+q1440.fls.callback_sets_other_slot.other_slot_higher.ExitThread	OK	0	kept	first_callback=1 second_callback=1 other_slot_is_higher=1
+q1440.fls.end	INFO	-	-	starts=1
+q1440.mount.SetVolumeMountPointA.unknown_guid	OK	0	87	attributes_of_the_folder=10 FindFirstVolumeMountPoint(temp folder)=0/3 DeleteVolumeMountPoint=0/4390
+q1440.mount.SetVolumeMountPointA.drive_C	OK	1	0	attributes_of_the_folder=410 FindFirstVolumeMountPoint(temp folder)=0/3 DeleteVolumeMountPoint=1/0
+q1440.mount.SetVolumeMountPointA.unknown_guid.no_backslash	OK	0	123	attributes_of_the_folder=10 FindFirstVolumeMountPoint(temp folder)=0/3 DeleteVolumeMountPoint=0/4390
+q1440.mount.SetVolumeMountPointA.not_a_volume_name	OK	0	87	attributes_of_the_folder=10 FindFirstVolumeMountPoint(temp folder)=0/3 DeleteVolumeMountPoint=0/4390
+q1440.mount.SetVolumeMountPointA.drive_letter	OK	0	87	attributes_of_the_folder=10 FindFirstVolumeMountPoint(temp folder)=0/3 DeleteVolumeMountPoint=0/4390
+q1440.mount.FindFirstVolumeMountPointA.C_root	OK	0	18	-
+q1440.mount.end	INFO	-	-	starts=1
+q1440.iocp.NtQueryIoCompletion.current_process.info_good.length_4.returned_good	OK	0xC0000024	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_good.length_4.returned_null	OK	0xC0000024	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_good.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_good.length_4.returned_1001	OK	0xC0000024	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_good.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_good.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_good.length_4.returned_guard	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_null.length_4.returned_good	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_null.length_4.returned_null	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_null.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_null.length_4.returned_1001	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_null.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_null.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_null.length_4.returned_guard	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_9.length_4.returned_good	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_9.length_4.returned_null	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_9.length_4.returned_9	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_9.length_4.returned_1001	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_9.length_4.returned_10	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_9.length_4.returned_readonly	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_9.length_4.returned_guard	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_1001.length_4.returned_good	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_1001.length_4.returned_null	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_1001.length_4.returned_9	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_1001.length_4.returned_1001	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_1001.length_4.returned_10	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_1001.length_4.returned_readonly	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_1001.length_4.returned_guard	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_10.length_4.returned_good	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_10.length_4.returned_null	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_10.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_10.length_4.returned_1001	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_10.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_10.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_10.length_4.returned_guard	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_readonly.length_4.returned_good	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_readonly.length_4.returned_null	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_readonly.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_readonly.length_4.returned_1001	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_readonly.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_readonly.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_readonly.length_4.returned_guard	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_guard.length_4.returned_good	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_guard.length_4.returned_null	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_guard.length_4.returned_9	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_guard.length_4.returned_1001	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_guard.length_4.returned_10	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_guard.length_4.returned_readonly	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.info_guard.length_4.returned_guard	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_good.length_4.returned_good	OK	0xC0000024	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_good.length_4.returned_null	OK	0xC0000024	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_good.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_good.length_4.returned_1001	OK	0xC0000024	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_good.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_good.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_good.length_4.returned_guard	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_null.length_4.returned_good	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_null.length_4.returned_null	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_null.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_null.length_4.returned_1001	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_null.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_null.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_null.length_4.returned_guard	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_9.length_4.returned_good	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_9.length_4.returned_null	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_9.length_4.returned_9	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_9.length_4.returned_1001	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_9.length_4.returned_10	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_9.length_4.returned_readonly	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_9.length_4.returned_guard	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_1001.length_4.returned_good	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_1001.length_4.returned_null	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_1001.length_4.returned_9	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_1001.length_4.returned_1001	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_1001.length_4.returned_10	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_1001.length_4.returned_readonly	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_1001.length_4.returned_guard	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_10.length_4.returned_good	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_10.length_4.returned_null	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_10.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_10.length_4.returned_1001	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_10.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_10.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_10.length_4.returned_guard	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_readonly.length_4.returned_good	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_readonly.length_4.returned_null	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_readonly.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_readonly.length_4.returned_1001	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_readonly.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_readonly.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_readonly.length_4.returned_guard	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_guard.length_4.returned_good	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_guard.length_4.returned_null	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_guard.length_4.returned_9	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_guard.length_4.returned_1001	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_guard.length_4.returned_10	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_guard.length_4.returned_readonly	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.event.info_guard.length_4.returned_guard	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_4.returned_good	OK	0xC0000008	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_0.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_8.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_4.returned_null	OK	0xC0000008	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_0.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_8.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_0.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_8.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_4.returned_1001	OK	0xC0000008	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_0.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_8.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_0.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_8.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_0.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_8.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_4.returned_guard	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_0.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_good.length_8.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_4.returned_good	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_0.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_8.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_4.returned_null	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_0.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_8.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_0.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_8.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_4.returned_1001	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_0.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_8.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_0.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_8.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_0.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_8.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_4.returned_guard	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_0.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_null.length_8.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_4.returned_good	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_0.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_8.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_4.returned_null	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_0.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_8.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_4.returned_9	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_0.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_8.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_4.returned_1001	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_0.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_8.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_4.returned_10	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_0.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_8.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_4.returned_readonly	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_0.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_8.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_4.returned_guard	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_0.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_9.length_8.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_4.returned_good	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_0.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_8.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_4.returned_null	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_0.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_8.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_4.returned_9	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_0.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_8.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_4.returned_1001	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_0.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_8.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_4.returned_10	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_0.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_8.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_4.returned_readonly	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_0.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_8.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_4.returned_guard	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_0.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_1001.length_8.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_4.returned_good	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_0.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_8.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_4.returned_null	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_0.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_8.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_0.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_8.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_4.returned_1001	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_0.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_8.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_0.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_8.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_0.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_8.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_4.returned_guard	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_0.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_10.length_8.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_4.returned_good	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_0.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_8.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_4.returned_null	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_0.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_8.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_0.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_8.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_4.returned_1001	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_0.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_8.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_0.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_8.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_0.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_8.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_4.returned_guard	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_0.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_readonly.length_8.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_4.returned_good	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_0.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_8.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_4.returned_null	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_0.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_8.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_4.returned_9	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_0.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_8.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_4.returned_1001	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_0.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_8.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_4.returned_10	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_0.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_8.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_4.returned_readonly	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_0.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_8.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_4.returned_guard	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_0.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.bad_handle.info_guard.length_8.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_4.returned_good	OK	0x00000000	-	info=0 returned=4
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_0.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_8.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_4.returned_null	OK	0x00000000	-	info=0 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_0.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_8.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_0.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_8.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_4.returned_1001	OK	0x00000000	-	info=0 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_0.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_8.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_0.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_8.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_0.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_8.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_4.returned_guard	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_0.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_good.length_8.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_4.returned_good	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_0.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_8.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_4.returned_null	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_0.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_8.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_0.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_8.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_4.returned_1001	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_0.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_8.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_0.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_8.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_0.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_8.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_4.returned_guard	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_0.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_null.length_8.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_4.returned_good	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_0.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_8.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_4.returned_null	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_0.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_8.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_4.returned_9	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_0.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_8.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_4.returned_1001	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_0.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_8.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_4.returned_10	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_0.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_8.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_4.returned_readonly	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_0.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_8.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_4.returned_guard	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_0.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_9.length_8.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_4.returned_good	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_0.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_8.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_4.returned_null	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_0.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_8.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_4.returned_9	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_0.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_8.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_4.returned_1001	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_0.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_8.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_4.returned_10	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_0.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_8.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_4.returned_readonly	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_0.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_8.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_4.returned_guard	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_0.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_1001.length_8.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_4.returned_good	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_0.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_8.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_4.returned_null	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_0.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_8.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_0.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_8.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_4.returned_1001	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_0.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_8.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_0.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_8.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_0.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_8.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_4.returned_guard	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_0.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_10.length_8.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_4.returned_good	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_0.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_8.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_4.returned_null	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_0.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_8.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_0.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_8.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_4.returned_1001	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_0.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_8.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_0.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_8.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_0.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_8.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_4.returned_guard	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_0.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_readonly.length_8.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_4.returned_good	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_0.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_8.returned_good	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_4.returned_null	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_0.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_8.returned_null	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_4.returned_9	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_0.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_8.returned_9	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_4.returned_1001	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_0.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_8.returned_1001	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_4.returned_10	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_0.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_8.returned_10	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_4.returned_readonly	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_0.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_8.returned_readonly	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_4.returned_guard	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_0.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port.info_guard.length_8.returned_guard	OK	0xC0000004	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_good.length_4.returned_good	OK	0xC0000022	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_good.length_4.returned_null	OK	0xC0000022	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_good.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_good.length_4.returned_1001	OK	0xC0000022	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_good.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_good.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_good.length_4.returned_guard	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_null.length_4.returned_good	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_null.length_4.returned_null	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_null.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_null.length_4.returned_1001	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_null.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_null.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_null.length_4.returned_guard	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_9.length_4.returned_good	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_9.length_4.returned_null	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_9.length_4.returned_9	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_9.length_4.returned_1001	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_9.length_4.returned_10	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_9.length_4.returned_readonly	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_9.length_4.returned_guard	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_1001.length_4.returned_good	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_1001.length_4.returned_null	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_1001.length_4.returned_9	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_1001.length_4.returned_1001	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_1001.length_4.returned_10	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_1001.length_4.returned_readonly	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_1001.length_4.returned_guard	OK	0x80000002	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_10.length_4.returned_good	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_10.length_4.returned_null	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_10.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_10.length_4.returned_1001	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_10.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_10.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_10.length_4.returned_guard	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_readonly.length_4.returned_good	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_readonly.length_4.returned_null	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_readonly.length_4.returned_9	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_readonly.length_4.returned_1001	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_readonly.length_4.returned_10	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_readonly.length_4.returned_readonly	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_readonly.length_4.returned_guard	OK	0xC0000005	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_guard.length_4.returned_good	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_guard.length_4.returned_null	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_guard.length_4.returned_9	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_guard.length_4.returned_1001	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_guard.length_4.returned_10	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_guard.length_4.returned_readonly	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.port_without_rights.info_guard.length_4.returned_guard	OK	0x80000001	-	info=5555 returned=5555
+q1440.iocp.NtQueryIoCompletion.current_process.class_99	OK	0xC0000003	-	-
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_good.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_good.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_good.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_good.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_good.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_null.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_null.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_null.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_null.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_null.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_9.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_9.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_9.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_9.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_9.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_1001.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_1001.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_1001.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_1001.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_1001.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_10.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_10.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_10.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_10.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.entries_10.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_good.removed_good	OK	0xC0000024	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_good.removed_null	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_good.removed_9	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_good.removed_1001	OK	0xC0000024	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_good.removed_10	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_null.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_null.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_null.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_null.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_null.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_9.removed_good	OK	0xC0000024	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_9.removed_null	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_9.removed_9	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_9.removed_1001	OK	0xC0000024	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_9.removed_10	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_1001.removed_good	OK	0xC0000024	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_1001.removed_null	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_1001.removed_9	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_1001.removed_1001	OK	0xC0000024	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_1001.removed_10	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_10.removed_good	OK	0xC0000024	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_10.removed_null	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_10.removed_9	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_10.removed_1001	OK	0xC0000024	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.entries_10.removed_10	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_good.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_good.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_good.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_good.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_good.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_null.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_null.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_null.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_null.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_null.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_9.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_9.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_9.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_9.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_9.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_1001.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_1001.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_1001.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_1001.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_1001.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_10.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_10.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_10.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_10.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_0.entries_10.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_good.removed_good	OK	0xC0000024	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_good.removed_null	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_good.removed_9	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_good.removed_1001	OK	0xC0000024	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_good.removed_10	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_null.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_null.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_null.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_null.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_null.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_9.removed_good	OK	0xC0000024	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_9.removed_null	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_9.removed_9	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_9.removed_1001	OK	0xC0000024	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_9.removed_10	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_1001.removed_good	OK	0xC0000024	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_1001.removed_null	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_1001.removed_9	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_1001.removed_1001	OK	0xC0000024	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_1001.removed_10	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_10.removed_good	OK	0xC0000024	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_10.removed_null	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_10.removed_9	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_10.removed_1001	OK	0xC0000024	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.event.count_1.entries_10.removed_10	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_good.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_good.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_good.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_good.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_good.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_null.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_null.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_null.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_null.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_null.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_9.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_9.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_9.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_9.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_9.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_1001.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_1001.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_1001.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_1001.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_1001.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_10.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_10.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_10.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_10.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.entries_10.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_good.removed_good	OK	0xC0000008	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_good.removed_null	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_good.removed_9	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_good.removed_1001	OK	0xC0000008	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_good.removed_10	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_null.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_null.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_null.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_null.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_null.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_9.removed_good	OK	0xC0000008	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_9.removed_null	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_9.removed_9	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_9.removed_1001	OK	0xC0000008	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_9.removed_10	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_1001.removed_good	OK	0xC0000008	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_1001.removed_null	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_1001.removed_9	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_1001.removed_1001	OK	0xC0000008	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_1001.removed_10	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_10.removed_good	OK	0xC0000008	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_10.removed_null	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_10.removed_9	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_10.removed_1001	OK	0xC0000008	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.entries_10.removed_10	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_good.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_good.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_good.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_good.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_good.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_null.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_null.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_null.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_null.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_null.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_9.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_9.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_9.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_9.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_9.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_1001.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_1001.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_1001.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_1001.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_1001.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_10.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_10.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_10.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_10.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.entries_10.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_good.removed_good	OK	0x00000000	-	packets_left=0
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_good.removed_null	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_good.removed_9	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_good.removed_1001	OK	0x00000000	-	packets_left=0
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_good.removed_10	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_null.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_null.removed_null	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_null.removed_9	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_null.removed_1001	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_null.removed_10	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_9.removed_good	OK	0xC0000005	-	packets_left=0
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_9.removed_null	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_9.removed_9	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_9.removed_1001	OK	0xC0000005	-	packets_left=0
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_9.removed_10	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_1001.removed_good	OK	0x00000000	-	packets_left=0
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_1001.removed_null	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_1001.removed_9	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_1001.removed_1001	OK	0x00000000	-	packets_left=0
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_1001.removed_10	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_10.removed_good	OK	0xC0000005	-	packets_left=0
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_10.removed_null	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_10.removed_9	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_10.removed_1001	OK	0xC0000005	-	packets_left=0
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.entries_10.removed_10	OK	0xC0000005	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port_without_rights.count_0.entries_good.removed_good	OK	0xC000000D	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.port_without_rights.count_1.entries_good.removed_good	OK	0xC0000022	-	packets_left=1
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.timeout_zero	OK	0xC000000D	-	-
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.timeout_zero	OK	0xC0000024	-	-
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.timeout_null	OK	0xC000000D	-	-
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.timeout_null	OK	0xC0000024	-	-
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.timeout_9	OK	0xC000000D	-	-
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.timeout_9	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.timeout_1001	OK	0xC000000D	-	-
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.timeout_1001	OK	0xC0000024	-	-
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_0.timeout_10	OK	0xC000000D	-	-
+q1440.iocp.NtRemoveIoCompletionEx.current_process.count_1.timeout_10	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.timeout_zero	OK	0xC000000D	-	-
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.timeout_zero	OK	0xC0000008	-	-
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.timeout_null	OK	0xC000000D	-	-
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.timeout_null	OK	0xC0000008	-	-
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.timeout_9	OK	0xC000000D	-	-
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.timeout_9	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.timeout_1001	OK	0xC000000D	-	-
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.timeout_1001	OK	0xC0000008	-	-
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_0.timeout_10	OK	0xC000000D	-	-
+q1440.iocp.NtRemoveIoCompletionEx.bad_handle.count_1.timeout_10	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.timeout_zero	OK	0xC000000D	-	-
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.timeout_zero	OK	0x00000102	-	-
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.timeout_null	SKIP:waits	-	-	-
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.timeout_null	SKIP:waits	-	-	-
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.timeout_9	OK	0xC000000D	-	-
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.timeout_9	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.timeout_1001	OK	0xC000000D	-	-
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.timeout_1001	OK	0x00000102	-	-
+q1440.iocp.NtRemoveIoCompletionEx.port.count_0.timeout_10	OK	0xC000000D	-	-
+q1440.iocp.NtRemoveIoCompletionEx.port.count_1.timeout_10	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.current_process.key_good	OK	0xC0000024	-	-
+q1440.iocp.NtRemoveIoCompletion.current_process.apc_good	OK	0xC0000024	-	-
+q1440.iocp.NtRemoveIoCompletion.current_process.iosb_good	OK	0xC0000024	-	-
+q1440.iocp.NtRemoveIoCompletion.current_process.key_null	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.current_process.apc_null	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.current_process.iosb_null	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.current_process.key_9	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.current_process.apc_9	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.current_process.iosb_9	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.current_process.key_1001	OK	0xC0000024	-	-
+q1440.iocp.NtRemoveIoCompletion.current_process.apc_1001	OK	0xC0000024	-	-
+q1440.iocp.NtRemoveIoCompletion.current_process.iosb_1001	OK	0xC0000024	-	-
+q1440.iocp.NtRemoveIoCompletion.current_process.key_10	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.current_process.apc_10	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.current_process.iosb_10	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.event.key_good	OK	0xC0000024	-	-
+q1440.iocp.NtRemoveIoCompletion.event.apc_good	OK	0xC0000024	-	-
+q1440.iocp.NtRemoveIoCompletion.event.iosb_good	OK	0xC0000024	-	-
+q1440.iocp.NtRemoveIoCompletion.event.key_null	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.event.apc_null	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.event.iosb_null	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.event.key_9	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.event.apc_9	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.event.iosb_9	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.event.key_1001	OK	0xC0000024	-	-
+q1440.iocp.NtRemoveIoCompletion.event.apc_1001	OK	0xC0000024	-	-
+q1440.iocp.NtRemoveIoCompletion.event.iosb_1001	OK	0xC0000024	-	-
+q1440.iocp.NtRemoveIoCompletion.event.key_10	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.event.apc_10	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.event.iosb_10	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.bad_handle.key_good	OK	0xC0000008	-	-
+q1440.iocp.NtRemoveIoCompletion.bad_handle.apc_good	OK	0xC0000008	-	-
+q1440.iocp.NtRemoveIoCompletion.bad_handle.iosb_good	OK	0xC0000008	-	-
+q1440.iocp.NtRemoveIoCompletion.bad_handle.key_null	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.bad_handle.apc_null	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.bad_handle.iosb_null	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.bad_handle.key_9	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.bad_handle.apc_9	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.bad_handle.iosb_9	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.bad_handle.key_1001	OK	0xC0000008	-	-
+q1440.iocp.NtRemoveIoCompletion.bad_handle.apc_1001	OK	0xC0000008	-	-
+q1440.iocp.NtRemoveIoCompletion.bad_handle.iosb_1001	OK	0xC0000008	-	-
+q1440.iocp.NtRemoveIoCompletion.bad_handle.key_10	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.bad_handle.apc_10	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.bad_handle.iosb_10	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.port.key_good	OK	0x00000102	-	-
+q1440.iocp.NtRemoveIoCompletion.port.apc_good	OK	0x00000102	-	-
+q1440.iocp.NtRemoveIoCompletion.port.iosb_good	OK	0x00000102	-	-
+q1440.iocp.NtRemoveIoCompletion.port.key_null	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.port.apc_null	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.port.iosb_null	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.port.key_9	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.port.apc_9	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.port.iosb_9	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.port.key_1001	OK	0x00000102	-	-
+q1440.iocp.NtRemoveIoCompletion.port.apc_1001	OK	0x00000102	-	-
+q1440.iocp.NtRemoveIoCompletion.port.iosb_1001	OK	0x00000102	-	-
+q1440.iocp.NtRemoveIoCompletion.port.key_10	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.port.apc_10	OK	0xC0000005	-	-
+q1440.iocp.NtRemoveIoCompletion.port.iosb_10	OK	0xC0000005	-	-
+q1440.iocp.NtFlushBuffersFile.file.iosb_good	OK	0x00000000	-	-
+q1440.iocp.NtFlushBuffersFile.file.iosb_null	OK	0xC000000D	-	-
+q1440.iocp.NtFlushBuffersFile.file.iosb_9	OK	0xC0000005	-	-
+q1440.iocp.NtFlushBuffersFile.file.iosb_1001	OK	0x00000000	-	-
+q1440.iocp.NtFlushBuffersFile.file.iosb_10	OK	0xC0000005	-	-
+q1440.iocp.NtFlushBuffersFile.file.iosb_readonly	OK	0xC0000005	-	-
+q1440.iocp.NtFlushBuffersFile.file.iosb_guard	OK	0x80000001	-	-
+q1440.iocp.NtFlushBuffersFile.bad_handle.iosb_good	OK	0xC0000008	-	-
+q1440.iocp.NtFlushBuffersFile.bad_handle.iosb_null	OK	0xC0000008	-	-
+q1440.iocp.NtFlushBuffersFile.bad_handle.iosb_9	OK	0xC0000008	-	-
+q1440.iocp.NtFlushBuffersFile.bad_handle.iosb_1001	OK	0xC0000008	-	-
+q1440.iocp.NtFlushBuffersFile.bad_handle.iosb_10	OK	0xC0000008	-	-
+q1440.iocp.NtFlushBuffersFile.bad_handle.iosb_readonly	OK	0xC0000008	-	-
+q1440.iocp.NtFlushBuffersFile.bad_handle.iosb_guard	OK	0xC0000008	-	-
+q1440.iocp.NtFlushBuffersFile.file.iosb_mod8_4	OK	0x00000000	-	-
+q1440.iocp.NtFlushBuffersFile.file.iosb_mod4_2	OK	0x00000000	-	-
+q1440.iocp.end	INFO	-	-	starts=1
+q1440.qip.class_0.null_handle.buffer_null.returned_good	OK	0xC0000008	-	length=24 returned=5555
+q1440.qip.class_0.null_handle.buffer_null.returned_null	OK	0xC0000008	-	length=24 returned=5555
+q1440.qip.class_0.null_handle.buffer_null.returned_100	OK	0xC0000005	-	length=24 returned=5555
+q1440.qip.class_0.null_handle.buffer_100.returned_good	OK	0xC0000008	-	length=24 returned=5555
+q1440.qip.class_0.null_handle.buffer_100.returned_null	OK	0xC0000008	-	length=24 returned=5555
+q1440.qip.class_0.null_handle.buffer_100.returned_100	OK	0xC0000005	-	length=24 returned=5555
+q1440.qip.class_0.null_handle.buffer_good.returned_good	OK	0xC0000008	-	length=24 returned=5555
+q1440.qip.class_0.null_handle.buffer_good.returned_null	OK	0xC0000008	-	length=24 returned=5555
+q1440.qip.class_0.null_handle.buffer_good.returned_100	OK	0xC0000005	-	length=24 returned=5555
+q1440.qip.class_0.bad_handle.buffer_null.returned_good	OK	0xC0000008	-	length=24 returned=5555
+q1440.qip.class_0.bad_handle.buffer_null.returned_null	OK	0xC0000008	-	length=24 returned=5555
+q1440.qip.class_0.bad_handle.buffer_null.returned_100	OK	0xC0000005	-	length=24 returned=5555
+q1440.qip.class_0.bad_handle.buffer_100.returned_good	OK	0xC0000008	-	length=24 returned=5555
+q1440.qip.class_0.bad_handle.buffer_100.returned_null	OK	0xC0000008	-	length=24 returned=5555
+q1440.qip.class_0.bad_handle.buffer_100.returned_100	OK	0xC0000005	-	length=24 returned=5555
+q1440.qip.class_0.bad_handle.buffer_good.returned_good	OK	0xC0000008	-	length=24 returned=5555
+q1440.qip.class_0.bad_handle.buffer_good.returned_null	OK	0xC0000008	-	length=24 returned=5555
+q1440.qip.class_0.bad_handle.buffer_good.returned_100	OK	0xC0000005	-	length=24 returned=5555
+q1440.qip.class_0.current_process.buffer_null.returned_good	OK	0xC0000005	-	length=24 returned=18
+q1440.qip.class_0.current_process.buffer_null.returned_null	OK	0xC0000005	-	length=24 returned=5555
+q1440.qip.class_0.current_process.buffer_null.returned_100	OK	0xC0000005	-	length=24 returned=5555
+q1440.qip.class_0.current_process.buffer_100.returned_good	OK	0xC0000005	-	length=24 returned=18
+q1440.qip.class_0.current_process.buffer_100.returned_null	OK	0xC0000005	-	length=24 returned=5555
+q1440.qip.class_0.current_process.buffer_100.returned_100	OK	0xC0000005	-	length=24 returned=5555
+q1440.qip.class_0.current_process.buffer_good.returned_good	OK	0x00000000	-	length=24 returned=18
+q1440.qip.class_0.current_process.buffer_good.returned_null	OK	0x00000000	-	length=24 returned=5555
+q1440.qip.class_0.current_process.buffer_good.returned_100	OK	0xC0000005	-	length=24 returned=5555
+q1440.qip.class_0.event.buffer_null.returned_good	OK	0xC0000024	-	length=24 returned=5555
+q1440.qip.class_0.event.buffer_null.returned_null	OK	0xC0000024	-	length=24 returned=5555
+q1440.qip.class_0.event.buffer_null.returned_100	OK	0xC0000005	-	length=24 returned=5555
+q1440.qip.class_0.event.buffer_100.returned_good	OK	0xC0000024	-	length=24 returned=5555
+q1440.qip.class_0.event.buffer_100.returned_null	OK	0xC0000024	-	length=24 returned=5555
+q1440.qip.class_0.event.buffer_100.returned_100	OK	0xC0000005	-	length=24 returned=5555
+q1440.qip.class_0.event.buffer_good.returned_good	OK	0xC0000024	-	length=24 returned=5555
+q1440.qip.class_0.event.buffer_good.returned_null	OK	0xC0000024	-	length=24 returned=5555
+q1440.qip.class_0.event.buffer_good.returned_100	OK	0xC0000005	-	length=24 returned=5555
+q1440.qip.class_7.null_handle.buffer_null.returned_good	OK	0xC0000008	-	length=4 returned=FFFFFFFC
+q1440.qip.class_7.null_handle.buffer_null.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_7.null_handle.buffer_null.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_7.null_handle.buffer_100.returned_good	OK	0xC0000008	-	length=4 returned=FFFFFFFC
+q1440.qip.class_7.null_handle.buffer_100.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_7.null_handle.buffer_100.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_7.null_handle.buffer_good.returned_good	OK	0xC0000008	-	length=4 returned=FFFFFFFC
+q1440.qip.class_7.null_handle.buffer_good.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_7.null_handle.buffer_good.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_7.bad_handle.buffer_null.returned_good	OK	0xC0000008	-	length=4 returned=FFFFFFFC
+q1440.qip.class_7.bad_handle.buffer_null.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_7.bad_handle.buffer_null.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_7.bad_handle.buffer_100.returned_good	OK	0xC0000008	-	length=4 returned=FFFFFFFC
+q1440.qip.class_7.bad_handle.buffer_100.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_7.bad_handle.buffer_100.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_7.bad_handle.buffer_good.returned_good	OK	0xC0000008	-	length=4 returned=FFFFFFFC
+q1440.qip.class_7.bad_handle.buffer_good.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_7.bad_handle.buffer_good.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_7.current_process.buffer_null.returned_good	OK	0xC0000005	-	length=4 returned=FFFFFFFC
+q1440.qip.class_7.current_process.buffer_null.returned_null	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_7.current_process.buffer_null.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_7.current_process.buffer_100.returned_good	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_7.current_process.buffer_100.returned_null	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_7.current_process.buffer_100.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_7.current_process.buffer_good.returned_good	OK	0x00000000	-	length=4 returned=4
+q1440.qip.class_7.current_process.buffer_good.returned_null	OK	0x00000000	-	length=4 returned=5555
+q1440.qip.class_7.current_process.buffer_good.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_7.event.buffer_null.returned_good	OK	0xC0000024	-	length=4 returned=FFFFFFFC
+q1440.qip.class_7.event.buffer_null.returned_null	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_7.event.buffer_null.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_7.event.buffer_100.returned_good	OK	0xC0000024	-	length=4 returned=FFFFFFFC
+q1440.qip.class_7.event.buffer_100.returned_null	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_7.event.buffer_100.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_7.event.buffer_good.returned_good	OK	0xC0000024	-	length=4 returned=FFFFFFFC
+q1440.qip.class_7.event.buffer_good.returned_null	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_7.event.buffer_good.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_30.null_handle.buffer_null.returned_good	OK	0xC0000008	-	length=4 returned=FFFFFFFC
+q1440.qip.class_30.null_handle.buffer_null.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_30.null_handle.buffer_null.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_30.null_handle.buffer_100.returned_good	OK	0xC0000008	-	length=4 returned=FFFFFFFC
+q1440.qip.class_30.null_handle.buffer_100.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_30.null_handle.buffer_100.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_30.null_handle.buffer_good.returned_good	OK	0xC0000008	-	length=4 returned=FFFFFFFC
+q1440.qip.class_30.null_handle.buffer_good.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_30.null_handle.buffer_good.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_30.bad_handle.buffer_null.returned_good	OK	0xC0000008	-	length=4 returned=FFFFFFFC
+q1440.qip.class_30.bad_handle.buffer_null.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_30.bad_handle.buffer_null.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_30.bad_handle.buffer_100.returned_good	OK	0xC0000008	-	length=4 returned=FFFFFFFC
+q1440.qip.class_30.bad_handle.buffer_100.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_30.bad_handle.buffer_100.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_30.bad_handle.buffer_good.returned_good	OK	0xC0000008	-	length=4 returned=FFFFFFFC
+q1440.qip.class_30.bad_handle.buffer_good.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_30.bad_handle.buffer_good.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_30.current_process.buffer_null.returned_good	OK	0xC0000005	-	length=4 returned=FFFFFFFC
+q1440.qip.class_30.current_process.buffer_null.returned_null	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_30.current_process.buffer_null.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_30.current_process.buffer_100.returned_good	OK	0xC0000353	-	length=4 returned=4
+q1440.qip.class_30.current_process.buffer_100.returned_null	OK	0xC0000353	-	length=4 returned=5555
+q1440.qip.class_30.current_process.buffer_100.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_30.current_process.buffer_good.returned_good	OK	0xC0000353	-	length=4 returned=4
+q1440.qip.class_30.current_process.buffer_good.returned_null	OK	0xC0000353	-	length=4 returned=5555
+q1440.qip.class_30.current_process.buffer_good.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_30.event.buffer_null.returned_good	OK	0xC0000024	-	length=4 returned=FFFFFFFC
+q1440.qip.class_30.event.buffer_null.returned_null	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_30.event.buffer_null.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_30.event.buffer_100.returned_good	OK	0xC0000024	-	length=4 returned=FFFFFFFC
+q1440.qip.class_30.event.buffer_100.returned_null	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_30.event.buffer_100.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_30.event.buffer_good.returned_good	OK	0xC0000024	-	length=4 returned=FFFFFFFC
+q1440.qip.class_30.event.buffer_good.returned_null	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_30.event.buffer_good.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_31.null_handle.buffer_null.returned_good	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.null_handle.buffer_null.returned_null	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.null_handle.buffer_null.returned_100	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.null_handle.buffer_100.returned_good	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.null_handle.buffer_100.returned_null	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.null_handle.buffer_100.returned_100	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.null_handle.buffer_good.returned_good	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.null_handle.buffer_good.returned_null	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.null_handle.buffer_good.returned_100	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.bad_handle.buffer_null.returned_good	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.bad_handle.buffer_null.returned_null	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.bad_handle.buffer_null.returned_100	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.bad_handle.buffer_100.returned_good	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.bad_handle.buffer_100.returned_null	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.bad_handle.buffer_100.returned_100	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.bad_handle.buffer_good.returned_good	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.bad_handle.buffer_good.returned_null	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.bad_handle.buffer_good.returned_100	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.current_process.buffer_null.returned_good	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_31.current_process.buffer_null.returned_null	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_31.current_process.buffer_null.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_31.current_process.buffer_100.returned_good	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_31.current_process.buffer_100.returned_null	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_31.current_process.buffer_100.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_31.current_process.buffer_good.returned_good	OK	0x00000000	-	length=4 returned=4
+q1440.qip.class_31.current_process.buffer_good.returned_null	OK	0x00000000	-	length=4 returned=5555
+q1440.qip.class_31.current_process.buffer_good.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_31.event.buffer_null.returned_good	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.event.buffer_null.returned_null	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.event.buffer_null.returned_100	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.event.buffer_100.returned_good	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.event.buffer_100.returned_null	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.event.buffer_100.returned_100	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.event.buffer_good.returned_good	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.event.buffer_good.returned_null	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_31.event.buffer_good.returned_100	OK	0xC0000003	-	length=4 returned=5555
+q1440.qip.class_26.null_handle.buffer_null.returned_good	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_26.null_handle.buffer_null.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_26.null_handle.buffer_null.returned_100	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_26.null_handle.buffer_100.returned_good	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_26.null_handle.buffer_100.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_26.null_handle.buffer_100.returned_100	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_26.null_handle.buffer_good.returned_good	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_26.null_handle.buffer_good.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_26.null_handle.buffer_good.returned_100	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_26.bad_handle.buffer_null.returned_good	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_26.bad_handle.buffer_null.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_26.bad_handle.buffer_null.returned_100	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_26.bad_handle.buffer_100.returned_good	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_26.bad_handle.buffer_100.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_26.bad_handle.buffer_100.returned_100	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_26.bad_handle.buffer_good.returned_good	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_26.bad_handle.buffer_good.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_26.bad_handle.buffer_good.returned_100	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_26.current_process.buffer_null.returned_good	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_26.current_process.buffer_null.returned_null	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_26.current_process.buffer_null.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_26.current_process.buffer_100.returned_good	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_26.current_process.buffer_100.returned_null	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_26.current_process.buffer_100.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_26.current_process.buffer_good.returned_good	OK	0x00000000	-	length=4 returned=4
+q1440.qip.class_26.current_process.buffer_good.returned_null	OK	0x00000000	-	length=4 returned=5555
+q1440.qip.class_26.current_process.buffer_good.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_26.event.buffer_null.returned_good	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_26.event.buffer_null.returned_null	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_26.event.buffer_null.returned_100	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_26.event.buffer_100.returned_good	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_26.event.buffer_100.returned_null	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_26.event.buffer_100.returned_100	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_26.event.buffer_good.returned_good	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_26.event.buffer_good.returned_null	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_26.event.buffer_good.returned_100	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_29.null_handle.buffer_null.returned_good	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_29.null_handle.buffer_null.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_29.null_handle.buffer_null.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_29.null_handle.buffer_100.returned_good	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_29.null_handle.buffer_100.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_29.null_handle.buffer_100.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_29.null_handle.buffer_good.returned_good	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_29.null_handle.buffer_good.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_29.null_handle.buffer_good.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_29.bad_handle.buffer_null.returned_good	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_29.bad_handle.buffer_null.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_29.bad_handle.buffer_null.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_29.bad_handle.buffer_100.returned_good	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_29.bad_handle.buffer_100.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_29.bad_handle.buffer_100.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_29.bad_handle.buffer_good.returned_good	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_29.bad_handle.buffer_good.returned_null	OK	0xC0000008	-	length=4 returned=5555
+q1440.qip.class_29.bad_handle.buffer_good.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_29.current_process.buffer_null.returned_good	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_29.current_process.buffer_null.returned_null	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_29.current_process.buffer_null.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_29.current_process.buffer_100.returned_good	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_29.current_process.buffer_100.returned_null	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_29.current_process.buffer_100.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_29.current_process.buffer_good.returned_good	OK	0x00000000	-	length=4 returned=4
+q1440.qip.class_29.current_process.buffer_good.returned_null	OK	0x00000000	-	length=4 returned=5555
+q1440.qip.class_29.current_process.buffer_good.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_29.event.buffer_null.returned_good	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_29.event.buffer_null.returned_null	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_29.event.buffer_null.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_29.event.buffer_100.returned_good	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_29.event.buffer_100.returned_null	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_29.event.buffer_100.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_29.event.buffer_good.returned_good	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_29.event.buffer_good.returned_null	OK	0xC0000024	-	length=4 returned=5555
+q1440.qip.class_29.event.buffer_good.returned_100	OK	0xC0000005	-	length=4 returned=5555
+q1440.qip.class_27.null_handle.buffer_null.returned_good	OK	0xC0000008	-	length=256 returned=554D
+q1440.qip.class_27.null_handle.buffer_null.returned_null	OK	0xC0000008	-	length=256 returned=5555
+q1440.qip.class_27.null_handle.buffer_null.returned_100	OK	0xC0000005	-	length=256 returned=5555
+q1440.qip.class_27.null_handle.buffer_100.returned_good	OK	0xC0000008	-	length=256 returned=554D
+q1440.qip.class_27.null_handle.buffer_100.returned_null	OK	0xC0000008	-	length=256 returned=5555
+q1440.qip.class_27.null_handle.buffer_100.returned_100	OK	0xC0000005	-	length=256 returned=5555
+q1440.qip.class_27.null_handle.buffer_good.returned_good	OK	0xC0000008	-	length=256 returned=554D
+q1440.qip.class_27.null_handle.buffer_good.returned_null	OK	0xC0000008	-	length=256 returned=5555
+q1440.qip.class_27.null_handle.buffer_good.returned_100	OK	0xC0000005	-	length=256 returned=5555
+q1440.qip.class_27.bad_handle.buffer_null.returned_good	OK	0xC0000008	-	length=256 returned=554D
+q1440.qip.class_27.bad_handle.buffer_null.returned_null	OK	0xC0000008	-	length=256 returned=5555
+q1440.qip.class_27.bad_handle.buffer_null.returned_100	OK	0xC0000005	-	length=256 returned=5555
+q1440.qip.class_27.bad_handle.buffer_100.returned_good	OK	0xC0000008	-	length=256 returned=554D
+q1440.qip.class_27.bad_handle.buffer_100.returned_null	OK	0xC0000008	-	length=256 returned=5555
+q1440.qip.class_27.bad_handle.buffer_100.returned_100	OK	0xC0000005	-	length=256 returned=5555
+q1440.qip.class_27.bad_handle.buffer_good.returned_good	OK	0xC0000008	-	length=256 returned=554D
+q1440.qip.class_27.bad_handle.buffer_good.returned_null	OK	0xC0000008	-	length=256 returned=5555
+q1440.qip.class_27.bad_handle.buffer_good.returned_100	OK	0xC0000005	-	length=256 returned=5555
+q1440.qip.class_27.current_process.buffer_null.returned_good	OK	0xC000000D	-	length=256 returned=AE
+q1440.qip.class_27.current_process.buffer_null.returned_null	OK	0xC000000D	-	length=256 returned=5555
+q1440.qip.class_27.current_process.buffer_null.returned_100	OK	0xC0000005	-	length=256 returned=5555
+q1440.qip.class_27.current_process.buffer_100.returned_good	OK	0xC0000005	-	length=256 returned=AE
+q1440.qip.class_27.current_process.buffer_100.returned_null	OK	0xC0000005	-	length=256 returned=5555
+q1440.qip.class_27.current_process.buffer_100.returned_100	OK	0xC0000005	-	length=256 returned=5555
+q1440.qip.class_27.current_process.buffer_good.returned_good	OK	0x00000000	-	length=256 returned=AE
+q1440.qip.class_27.current_process.buffer_good.returned_null	OK	0x00000000	-	length=256 returned=5555
+q1440.qip.class_27.current_process.buffer_good.returned_100	OK	0xC0000005	-	length=256 returned=5555
+q1440.qip.class_27.event.buffer_null.returned_good	OK	0xC0000024	-	length=256 returned=554D
+q1440.qip.class_27.event.buffer_null.returned_null	OK	0xC0000024	-	length=256 returned=5555
+q1440.qip.class_27.event.buffer_null.returned_100	OK	0xC0000005	-	length=256 returned=5555
+q1440.qip.class_27.event.buffer_100.returned_good	OK	0xC0000024	-	length=256 returned=554D
+q1440.qip.class_27.event.buffer_100.returned_null	OK	0xC0000024	-	length=256 returned=5555
+q1440.qip.class_27.event.buffer_100.returned_100	OK	0xC0000005	-	length=256 returned=5555
+q1440.qip.class_27.event.buffer_good.returned_good	OK	0xC0000024	-	length=256 returned=554D
+q1440.qip.class_27.event.buffer_good.returned_null	OK	0xC0000024	-	length=256 returned=5555
+q1440.qip.class_27.event.buffer_good.returned_100	OK	0xC0000005	-	length=256 returned=5555
+q1440.qip.end	INFO	-	-	starts=1
+q1440.gqcs.GetQueuedCompletionStatus.broken_pipe	OK	0	109	marker_set=1 LastStatusValue_afterwards=C000014B
+q1440.gqcs.GetQueuedCompletionStatus.timeout	OK	0	258	marker_set=1 LastStatusValue_afterwards=C00000BB
+q1440.gqcs.GetQueuedCompletionStatusEx.broken_pipe	OK	1	kept	marker_set=1 LastStatusValue_afterwards=C00000BB
+q1440.gqcs.GetQueuedCompletionStatusEx.timeout	OK	0	258	marker_set=1 LastStatusValue_afterwards=C00000BB
+q1440.gqcs.GetOverlappedResult.broken_pipe	OK	0	996	marker_set=1 LastStatusValue_afterwards=C00000BB
+q1440.gqcs.GetQueuedCompletionStatus.success	OK	1	kept	marker_set=1 LastStatusValue_afterwards=C00000BB
+q1440.gqcs.GetQueuedCompletionStatus.bad_handle	OK	0	6	marker_set=1 LastStatusValue_afterwards=C0000008
+q1440.gqcs.end	INFO	-	-	starts=1
+q1440.pipedir.wave_911.NtCreateFile.good	OK	1	kept	open_error=0 attributes=10 links=1 size=0 volume=0
+q1440.pipedir.wave_911.NtCreateFile.null	EXC:C0000005	-	-	open_error=0 attributes=CCCCCCCC links=CCCCCCCC size=CCCCCCCC volume=CCCCCCCC
+q1440.pipedir.wave_911.NtCreateFile.readonly	EXC:C0000005	-	-	open_error=0 attributes=CCCCCCCC links=CCCCCCCC size=CCCCCCCC volume=CCCCCCCC
+q1440.pipedir.wave_1150.CreateFileW.trailing_backslash.good	OK	1	kept	open_error=0 attributes=10 links=1 size=0 volume=0
+q1440.pipedir.wave_1150.CreateFileW.trailing_backslash.null	EXC:C0000005	-	-	open_error=0 attributes=CCCCCCCC links=CCCCCCCC size=CCCCCCCC volume=CCCCCCCC
+q1440.pipedir.wave_1150.CreateFileW.trailing_backslash.readonly	EXC:C0000005	-	-	open_error=0 attributes=CCCCCCCC links=CCCCCCCC size=CCCCCCCC volume=CCCCCCCC
+q1440.pipedir.CreateFileW.no_backslash.good	OK	0	87	open_error=0 attributes=CCCCCCCC links=CCCCCCCC size=CCCCCCCC volume=CCCCCCCC
+q1440.pipedir.CreateFileW.no_backslash.null	OK	0	87	open_error=0 attributes=CCCCCCCC links=CCCCCCCC size=CCCCCCCC volume=CCCCCCCC
+q1440.pipedir.CreateFileW.no_backslash.readonly	OK	0	87	open_error=0 attributes=CCCCCCCC links=CCCCCCCC size=CCCCCCCC volume=CCCCCCCC
+q1440.pipedir.end	INFO	-	-	starts=1
+q1440.reparse.dangling_file_link.wave_1150_309.plain	OK	1	0	link_exists=1
+q1440.reparse.dangling_file_link.wave_1150_309.backslash	OK	0	267	link_exists=1
+q1440.reparse.dangling_file_link.no_OPEN_REPARSE_POINT.plain	OK	0	2	link_exists=1
+q1440.reparse.dangling_file_link.no_OPEN_REPARSE_POINT.backslash	OK	0	267	link_exists=1
+q1440.reparse.dangling_file_link.OPEN_REPARSE_POINT_only.plain	OK	1	0	link_exists=1
+q1440.reparse.dangling_file_link.OPEN_REPARSE_POINT_only.backslash	OK	0	267	link_exists=1
+q1440.reparse.dangling_file_link.access_read.plain	OK	1	0	link_exists=1
+q1440.reparse.dangling_file_link.access_read.backslash	OK	0	267	link_exists=1
+q1440.reparse.file_link.wave_1150_309.plain	OK	1	0	link_exists=1
+q1440.reparse.file_link.wave_1150_309.backslash	OK	0	267	link_exists=1
+q1440.reparse.file_link.no_OPEN_REPARSE_POINT.plain	OK	1	0	link_exists=1
+q1440.reparse.file_link.no_OPEN_REPARSE_POINT.backslash	OK	0	267	link_exists=1
+q1440.reparse.file_link.OPEN_REPARSE_POINT_only.plain	OK	1	0	link_exists=1
+q1440.reparse.file_link.OPEN_REPARSE_POINT_only.backslash	OK	0	267	link_exists=1
+q1440.reparse.file_link.access_read.plain	OK	1	0	link_exists=1
+q1440.reparse.file_link.access_read.backslash	OK	0	267	link_exists=1
+q1440.reparse.folder_link.wave_1150_309.plain	OK	1	0	link_exists=1
+q1440.reparse.folder_link.wave_1150_309.backslash	OK	1	0	link_exists=1
+q1440.reparse.folder_link.no_OPEN_REPARSE_POINT.plain	OK	1	0	link_exists=1
+q1440.reparse.folder_link.no_OPEN_REPARSE_POINT.backslash	OK	1	0	link_exists=1
+q1440.reparse.folder_link.OPEN_REPARSE_POINT_only.plain	OK	0	5	link_exists=1
+q1440.reparse.folder_link.OPEN_REPARSE_POINT_only.backslash	OK	0	3	link_exists=1
+q1440.reparse.folder_link.access_read.plain	OK	1	0	link_exists=1
+q1440.reparse.folder_link.access_read.backslash	OK	1	0	link_exists=1
+q1440.reparse.junction_to_missing.wave_1150_309.plain	OK	1	0	link_exists=1
+q1440.reparse.junction_to_missing.wave_1150_309.backslash	OK	1	0	link_exists=1
+q1440.reparse.junction_to_missing.no_OPEN_REPARSE_POINT.plain	OK	0	2	link_exists=1
+q1440.reparse.junction_to_missing.no_OPEN_REPARSE_POINT.backslash	OK	0	2	link_exists=1
+q1440.reparse.junction_to_missing.OPEN_REPARSE_POINT_only.plain	OK	0	5	link_exists=1
+q1440.reparse.junction_to_missing.OPEN_REPARSE_POINT_only.backslash	OK	0	3	link_exists=1
+q1440.reparse.junction_to_missing.access_read.plain	OK	1	0	link_exists=1
+q1440.reparse.junction_to_missing.access_read.backslash	OK	1	0	link_exists=1
+q1440.reparse.file.wave_1150_309.plain	OK	1	0	link_exists=1
+q1440.reparse.file.wave_1150_309.backslash	OK	0	267	link_exists=1
+q1440.reparse.file.no_OPEN_REPARSE_POINT.plain	OK	1	0	link_exists=1
+q1440.reparse.file.no_OPEN_REPARSE_POINT.backslash	OK	0	267	link_exists=1
+q1440.reparse.file.OPEN_REPARSE_POINT_only.plain	OK	1	0	link_exists=1
+q1440.reparse.file.OPEN_REPARSE_POINT_only.backslash	OK	0	267	link_exists=1
+q1440.reparse.file.access_read.plain	OK	1	0	link_exists=1
+q1440.reparse.file.access_read.backslash	OK	0	267	link_exists=1
+q1440.reparse.missing.wave_1150_309.plain	OK	0	2	link_exists=0
+q1440.reparse.missing.wave_1150_309.backslash	OK	0	2	link_exists=0
+q1440.reparse.missing.no_OPEN_REPARSE_POINT.plain	OK	0	2	link_exists=0
+q1440.reparse.missing.no_OPEN_REPARSE_POINT.backslash	OK	0	2	link_exists=0
+q1440.reparse.missing.OPEN_REPARSE_POINT_only.plain	OK	0	2	link_exists=0
+q1440.reparse.missing.OPEN_REPARSE_POINT_only.backslash	OK	0	2	link_exists=0
+q1440.reparse.missing.access_read.plain	OK	0	2	link_exists=0
+q1440.reparse.missing.access_read.backslash	OK	0	2	link_exists=0
+q1440.reparse.junction_target.nt_prefix.C_root	OK	1	kept	attributes=410 listing_works=1/0
+q1440.reparse.junction_target.nt_prefix.C_Windows	OK	1	kept	attributes=410 listing_works=1/0
+q1440.reparse.junction_target.win32_prefix.C_root	OK	1	kept	attributes=410 listing_works=0/123
+q1440.reparse.junction_target.win32_prefix.C_Windows	OK	1	kept	attributes=410 listing_works=0/123
+q1440.reparse.junction_target.device_prefix.C_root	OK	1	kept	attributes=410 listing_works=0/123
+q1440.reparse.junction_target.device_prefix.C_Windows	OK	1	kept	attributes=410 listing_works=0/123
+q1440.reparse.junction_target.no_prefix.C_root	OK	1	kept	attributes=410 listing_works=0/123
+q1440.reparse.junction_target.no_prefix.C_Windows	OK	1	kept	attributes=410 listing_works=0/123
+q1440.reparse.junction_target.DosDevices.C_root	OK	1	kept	attributes=410 listing_works=1/0
+q1440.reparse.junction_target.DosDevices.C_Windows	OK	1	kept	attributes=410 listing_works=1/0
+q1440.reparse.end	INFO	-	-	starts=1
+q1440.slashes.plain.single.GetFileAttributesW	OK	32	kept	-
+q1440.slashes.plain.single.CreateFileW	OK	1	0	-
+q1440.slashes.plain.double_before_file.GetFileAttributesW	OK	32	kept	-
+q1440.slashes.plain.double_before_file.CreateFileW	OK	1	0	-
+q1440.slashes.plain.double_in_path.GetFileAttributesW	OK	32	kept	-
+q1440.slashes.plain.double_in_path.CreateFileW	OK	1	0	-
+q1440.slashes.plain.forward.GetFileAttributesW	OK	32	kept	-
+q1440.slashes.plain.forward.CreateFileW	OK	1	0	-
+q1440.slashes.nt_prefix.single.GetFileAttributesW	OK	32	kept	-
+q1440.slashes.nt_prefix.single.CreateFileW	OK	1	0	-
+q1440.slashes.nt_prefix.double_before_file.GetFileAttributesW	OK	-1	123	-
+q1440.slashes.nt_prefix.double_before_file.CreateFileW	OK	0	123	-
+q1440.slashes.nt_prefix.double_in_path.GetFileAttributesW	OK	32	kept	-
+q1440.slashes.nt_prefix.double_in_path.CreateFileW	OK	1	0	-
+q1440.slashes.nt_prefix.forward.GetFileAttributesW	OK	-1	2	-
+q1440.slashes.nt_prefix.forward.CreateFileW	OK	0	2	-
+q1440.slashes.GLOBALROOT.single.GetFileAttributesW	OK	32	kept	-
+q1440.slashes.GLOBALROOT.single.CreateFileW	OK	1	0	-
+q1440.slashes.GLOBALROOT.double_before_file.GetFileAttributesW	OK	-1	123	-
+q1440.slashes.GLOBALROOT.double_before_file.CreateFileW	OK	0	123	-
+q1440.slashes.GLOBALROOT.double_in_path.GetFileAttributesW	OK	32	kept	-
+q1440.slashes.GLOBALROOT.double_in_path.CreateFileW	OK	1	0	-
+q1440.slashes.GLOBALROOT.forward.GetFileAttributesW	OK	-1	2	-
+q1440.slashes.GLOBALROOT.forward.CreateFileW	OK	0	2	-
+q1440.slashes.win32_verbatim.single.GetFileAttributesW	OK	32	kept	-
+q1440.slashes.win32_verbatim.single.CreateFileW	OK	1	0	-
+q1440.slashes.win32_verbatim.double_before_file.GetFileAttributesW	OK	-1	123	-
+q1440.slashes.win32_verbatim.double_before_file.CreateFileW	OK	0	123	-
+q1440.slashes.win32_verbatim.double_in_path.GetFileAttributesW	OK	32	kept	-
+q1440.slashes.win32_verbatim.double_in_path.CreateFileW	OK	1	0	-
+q1440.slashes.win32_verbatim.forward.GetFileAttributesW	OK	-1	2	-
+q1440.slashes.win32_verbatim.forward.CreateFileW	OK	0	2	-
+q1440.slashes.device_prefix.single.GetFileAttributesW	OK	32	kept	-
+q1440.slashes.device_prefix.single.CreateFileW	OK	1	0	-
+q1440.slashes.device_prefix.double_before_file.GetFileAttributesW	OK	32	kept	-
+q1440.slashes.device_prefix.double_before_file.CreateFileW	OK	1	0	-
+q1440.slashes.device_prefix.double_in_path.GetFileAttributesW	OK	32	kept	-
+q1440.slashes.device_prefix.double_in_path.CreateFileW	OK	1	0	-
+q1440.slashes.device_prefix.forward.GetFileAttributesW	OK	32	kept	-
+q1440.slashes.device_prefix.forward.CreateFileW	OK	1	0	-
+q1440.slashes.wave_851.plain.GetFileAttributesW	OK	32	kept	temp_path_ends_with_backslash=1
+q1440.slashes.wave_851.plain.CreateFileW	OK	1	0	-
+q1440.slashes.wave_851.nt_prefix.GetFileAttributesW	OK	-1	123	temp_path_ends_with_backslash=1
+q1440.slashes.wave_851.nt_prefix.CreateFileW	OK	0	123	-
+q1440.slashes.wave_851.GLOBALROOT.GetFileAttributesW	OK	-1	123	temp_path_ends_with_backslash=1
+q1440.slashes.wave_851.GLOBALROOT.CreateFileW	OK	0	123	-
+q1440.slashes.wave_851.win32_verbatim.GetFileAttributesW	OK	-1	123	temp_path_ends_with_backslash=1
+q1440.slashes.wave_851.win32_verbatim.CreateFileW	OK	0	123	-
+q1440.slashes.wave_851.device_prefix.GetFileAttributesW	OK	32	kept	temp_path_ends_with_backslash=1
+q1440.slashes.wave_851.device_prefix.CreateFileW	OK	1	0	-
+q1440.slashes.end	INFO	-	-	starts=1
+q1440.env2.twice.heap.A,B=first,B=second,C.delete	OK	0x00000000	-	block=A=1;B=second;C=3;
+q1440.env2.twice.VirtualAlloc.A,B=first,B=second,C.delete	OK	0x00000000	-	block=A=1;B=second;C=3;
+q1440.env2.twice.heap.A,B=first,B=second,C.delete_twice	OK	0x00000000	-	block=A=1;C=3;
+q1440.env2.twice.VirtualAlloc.A,B=first,B=second,C.delete_twice	OK	0x00000000	-	block=A=1;C=3;
+q1440.env2.twice.heap.A,B=first,B=second,C.set_same_length	OK	0x00000000	-	block=A=1;B=third;B=second;C=3;
+q1440.env2.twice.VirtualAlloc.A,B=first,B=second,C.set_same_length	OK	0x00000000	-	block=A=1;B=third;B=second;C=3;
+q1440.env2.twice.heap.A,B=first,B=second,C.set_longer	OK	0x00000000	-	block=A=1;B=a much longer value than bef;B=second;C=3;
+q1440.env2.twice.VirtualAlloc.A,B=first,B=second,C.set_longer	EXC:C0000005	-	-	block=A=1;B=first;B=second;C=3;
+q1440.env2.twice.heap.A,B=first,B=second,C.set_shorter	OK	0x00000000	-	block=A=1;B=x;B=second;C=3;
+q1440.env2.twice.heap.A,B=first,B=second,C.delete_lower_case	OK	0x00000000	-	block=A=1;B=second;C=3;
+q1440.env2.twice.heap.A,B=first,B=second,C.set_new_name_AA	OK	0x00000000	-	block=A=1;AA=third;B=first;B=second;C=3;
+q1440.env2.twice.heap.A,B=first,B=second,C.delete_missing	OK	0x00000000	-	block=A=1;B=first;B=second;C=3;
+q1440.env2.twice.heap.A,B=first,C,B=second,D.delete	OK	0x00000000	-	block=A=1;C=3;B=second;D=4;
+q1440.env2.twice.VirtualAlloc.A,B=first,C,B=second,D.delete	OK	0x00000000	-	block=A=1;C=3;B=second;D=4;
+q1440.env2.twice.heap.A,B=first,C,B=second,D.delete_twice	OK	0x00000000	-	block=A=1;C=3;D=4;
+q1440.env2.twice.VirtualAlloc.A,B=first,C,B=second,D.delete_twice	OK	0x00000000	-	block=A=1;C=3;D=4;
+q1440.env2.twice.heap.A,B=first,C,B=second,D.set_same_length	OK	0x00000000	-	block=A=1;B=third;C=3;B=second;D=4;
+q1440.env2.twice.VirtualAlloc.A,B=first,C,B=second,D.set_same_length	OK	0x00000000	-	block=A=1;B=third;C=3;B=second;D=4;
+q1440.env2.twice.heap.A,B=first,C,B=second,D.set_longer	OK	0x00000000	-	block=A=1;B=a much longer value than bef;C=3;B=second;D=4;
+q1440.env2.twice.VirtualAlloc.A,B=first,C,B=second,D.set_longer	EXC:C0000005	-	-	block=A=1;B=first;C=3;B=second;D=4;
+q1440.env2.twice.heap.A,B=first,C,B=second,D.set_shorter	OK	0x00000000	-	block=A=1;B=x;C=3;B=second;D=4;
+q1440.env2.twice.heap.A,B=first,C,B=second,D.delete_lower_case	OK	0x00000000	-	block=A=1;C=3;B=second;D=4;
+q1440.env2.twice.heap.A,B=first,C,B=second,D.set_new_name_AA	OK	0x00000000	-	block=A=1;AA=third;B=first;C=3;B=second;D=4;
+q1440.env2.twice.heap.A,B=first,C,B=second,D.delete_missing	OK	0x00000000	-	block=A=1;B=first;C=3;B=second;D=4;
+q1440.env2.twice.heap.B=1,B=2,B=3.delete	OK	0x00000000	-	block=B=2;B=3;
+q1440.env2.twice.VirtualAlloc.B=1,B=2,B=3.delete	OK	0x00000000	-	block=B=2;B=3;
+q1440.env2.twice.heap.B=1,B=2,B=3.delete_twice	OK	0x00000000	-	block=B=3;
+q1440.env2.twice.VirtualAlloc.B=1,B=2,B=3.delete_twice	OK	0x00000000	-	block=B=3;
+q1440.env2.twice.heap.B=1,B=2,B=3.set_same_length	OK	0x00000000	-	block=B=9;B=2;B=3;
+q1440.env2.twice.VirtualAlloc.B=1,B=2,B=3.set_same_length	OK	0x00000000	-	block=B=9;B=2;B=3;
+q1440.env2.twice.heap.B=1,B=2,B=3.set_longer	OK	0x00000000	-	block=B=a much longer value than bef;B=2;B=3;
+q1440.env2.twice.VirtualAlloc.B=1,B=2,B=3.set_longer	EXC:C0000005	-	-	block=B=1;B=2;B=3;
+q1440.env2.twice.heap.B=1,B=2,B=3.set_shorter	OK	0x00000000	-	block=B=x;B=2;B=3;
+q1440.env2.twice.heap.B=1,B=2,B=3.delete_lower_case	OK	0x00000000	-	block=B=2;B=3;
+q1440.env2.twice.heap.B=1,B=2,B=3.set_new_name_AA	OK	0x00000000	-	block=AA=9;B=1;B=2;B=3;
+q1440.env2.twice.heap.B=1,B=2,B=3.delete_missing	OK	0x00000000	-	block=B=1;B=2;B=3;
+q1440.env2.twice.heap.A,b=first,B=second,C.delete	OK	0x00000000	-	block=A=1;B=second;C=3;
+q1440.env2.twice.VirtualAlloc.A,b=first,B=second,C.delete	OK	0x00000000	-	block=A=1;B=second;C=3;
+q1440.env2.twice.heap.A,b=first,B=second,C.delete_twice	OK	0x00000000	-	block=A=1;C=3;
+q1440.env2.twice.VirtualAlloc.A,b=first,B=second,C.delete_twice	OK	0x00000000	-	block=A=1;C=3;
+q1440.env2.twice.heap.A,b=first,B=second,C.set_same_length	OK	0x00000000	-	block=A=1;b=third;B=second;C=3;
+q1440.env2.twice.VirtualAlloc.A,b=first,B=second,C.set_same_length	OK	0x00000000	-	block=A=1;b=third;B=second;C=3;
+q1440.env2.twice.heap.A,b=first,B=second,C.set_longer	OK	0x00000000	-	block=A=1;b=a much longer value than bef;B=second;C=3;
+q1440.env2.twice.VirtualAlloc.A,b=first,B=second,C.set_longer	EXC:C0000005	-	-	block=A=1;b=first;B=second;C=3;
+q1440.env2.twice.heap.A,b=first,B=second,C.set_shorter	OK	0x00000000	-	block=A=1;b=x;B=second;C=3;
+q1440.env2.twice.heap.A,b=first,B=second,C.delete_lower_case	OK	0x00000000	-	block=A=1;B=second;C=3;
+q1440.env2.twice.heap.A,b=first,B=second,C.set_new_name_AA	OK	0x00000000	-	block=A=1;AA=third;b=first;B=second;C=3;
+q1440.env2.twice.heap.A,b=first,B=second,C.delete_missing	OK	0x00000000	-	block=A=1;b=first;B=second;C=3;
+q1440.env2.conf583.moved	OK	0x00000000	-	lines_160_to_165: status=00000000,00000000 old_is_a=1 value_in_old=TT583=two; then status=00000000 old_is_orig=1 block_moved=1 old_is_null=0 old_is_a_the_freed_address=1 old_is_moved=0 HeapSize_of_old_fails=0
+q1440.env2.conf583.set_the_same	OK	0x00000000	-	old_is_the_block=1 heap_block_alive=1
+q1440.env2.conf583.old_null	CRASH:C0000374	-	-	-
+q1440.env2.RtlSetCurrentEnvironment.params_readonly	EXC:C0000005	-	-	current_is_new=0 current_unchanged=1 old_set=0 value=Q1440P=one another_thread_sets=HANGS
+q1440.env2.RtlSetCurrentEnvironment.params_readonly.old_null	EXC:C0000005	-	-	current_is_new=0 current_unchanged=1 old_set=0 value=Q1440P=one another_thread_sets=HANGS
+q1440.env2.RtlSetCurrentEnvironment.old_unreadable	EXC:C0000005	-	-	current_is_new=1 current_unchanged=0 old_set=0 value=Q1440P=one another_thread_sets=1
+q1440.env2.RtlSetCurrentEnvironment.old_readonly	EXC:C0000005	-	-	current_is_new=1 current_unchanged=0 old_set=0 value=Q1440P=one another_thread_sets=1
+q1440.env2.RtlSetEnvironmentVariable.params_readonly.same_length	OK	0x00000000	-	current_is_new=0 current_unchanged=1 old_set=0 value=Q1440P=two another_thread_sets=1
+q1440.env2.RtlSetEnvironmentVariable.params_readonly.longer	EXC:C0000005	-	-	current_is_new=0 current_unchanged=1 old_set=0 value=Q1440P=one another_thread_sets=1
+q1440.env2.end	INFO	-	-	starts=10
+q1440.regsam.RegCreateKeyExW.new.sam_0	OK	0	kept	handle=1 disposition=1 RegSetValueEx_through_it=5 key_exists_afterwards=0
+q1440.regsam.RegCreateKeyExW.new.sam_0.no_disposition	OK	0	kept	handle=1 disposition=DEADBEEF RegSetValueEx_through_it=5 key_exists_afterwards=0
+q1440.regsam.RegCreateKeyExW.new.volatile.sam_0	OK	0	kept	handle=1 disposition=1 RegSetValueEx_through_it=5 key_exists_afterwards=0
+q1440.regsam.RegCreateKeyExW.existing.sam_0	OK	5	kept	handle=0 disposition=DEADBEEF RegSetValueEx_through_it=-1 key_exists_afterwards=0
+q1440.regsam.RegCreateKeyExW.new.sam_MAXIMUM_ALLOWED	OK	0	kept	handle=1 disposition=1 RegSetValueEx_through_it=0 key_exists_afterwards=0
+q1440.regsam.RegCreateKeyExW.new.sam_ACCESS_SYSTEM_SECURITY	OK	5	kept	handle=0 disposition=DEADBEEF RegSetValueEx_through_it=-1 key_exists_afterwards=0
+q1440.regsam.RegCreateKeyExW.new.sam_WOW64_only	OK	0	kept	handle=1 disposition=1 RegSetValueEx_through_it=5 key_exists_afterwards=0
+q1440.regsam.RegCreateKeyExW.new.sam_bad_bits	OK	0	kept	handle=1 disposition=1 RegSetValueEx_through_it=5 key_exists_afterwards=0
+q1440.regsam.RegCreateKeyExW.new.two_levels.sam_0	OK	0	kept	handle=1 disposition=1 RegSetValueEx_through_it=5 key_exists_afterwards=0
+q1440.regsam.RegCreateKeyExW.HKCU_itself.empty_name.sam_0	OK	5	kept	handle=0 disposition=DEADBEEF RegSetValueEx_through_it=-1 key_exists_afterwards=2
+q1440.regsam.RegOpenKeyExW.sam_0	OK	5	kept	handle=0
+q1440.regsam.RegOpenKeyExW.sam_ACCESS_SYSTEM_SECURITY	OK	5	kept	handle=0
+q1440.regsam.end	INFO	-	-	starts=1
+q1440.fsctl.wave_1274.port.skip_on_success.length_16.event_and_context	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=yes GetQueuedCompletionStatus=0/234 bytes=16 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_16.event	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_16.context	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=yes GetQueuedCompletionStatus=0/234 bytes=16 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_16.nothing	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_16.after_DeviceIoControl	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=yes GetQueuedCompletionStatus=0/234 bytes=16 apcs=0 first_range=1 DeviceIoControl_before=997
+q1440.fsctl.wave_1274.port.skip_on_success.length_64.event_and_context	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_64.event	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_64.context	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_64.nothing	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_64.after_DeviceIoControl	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_32.event_and_context	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_32.event	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_32.context	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_32.nothing	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_32.after_DeviceIoControl	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_24.event_and_context	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=yes GetQueuedCompletionStatus=0/234 bytes=16 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_24.event	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_24.context	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=yes GetQueuedCompletionStatus=0/234 bytes=16 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_24.nothing	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_24.after_DeviceIoControl	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=yes GetQueuedCompletionStatus=0/234 bytes=16 apcs=0 first_range=1 DeviceIoControl_before=997
+q1440.fsctl.wave_1274.port.skip_on_success.length_8.event_and_context	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_8.event	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_8.context	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_8.nothing	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_8.after_DeviceIoControl	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=122
+q1440.fsctl.wave_1274.port.skip_on_success.length_0.event_and_context	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_0.event	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_0.context	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_0.nothing	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.wave_1274.port.skip_on_success.length_0.after_DeviceIoControl	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=122
+q1440.fsctl.port.length_16.event_and_context	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=yes GetQueuedCompletionStatus=0/234 bytes=16 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.port.length_16.event	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.port.length_16.context	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=yes GetQueuedCompletionStatus=0/234 bytes=16 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.port.length_16.nothing	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.port.length_16.after_DeviceIoControl	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=yes GetQueuedCompletionStatus=0/234 bytes=16 apcs=0 first_range=1 DeviceIoControl_before=997
+q1440.fsctl.port.length_64.event_and_context	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=yes GetQueuedCompletionStatus=1/0 bytes=32 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.port.length_64.event	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.port.length_64.context	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=yes GetQueuedCompletionStatus=1/0 bytes=32 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.port.length_64.nothing	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.port.length_64.after_DeviceIoControl	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=yes GetQueuedCompletionStatus=1/0 bytes=32 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.port.length_32.event_and_context	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=yes GetQueuedCompletionStatus=1/0 bytes=32 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.port.length_32.event	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.port.length_32.context	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=yes GetQueuedCompletionStatus=1/0 bytes=32 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.port.length_32.nothing	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.port.length_32.after_DeviceIoControl	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=yes GetQueuedCompletionStatus=1/0 bytes=32 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.port.length_24.event_and_context	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=yes GetQueuedCompletionStatus=0/234 bytes=16 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.port.length_24.event	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.port.length_24.context	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=yes GetQueuedCompletionStatus=0/234 bytes=16 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.port.length_24.nothing	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.port.length_24.after_DeviceIoControl	OK	0x00000103	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=yes GetQueuedCompletionStatus=0/234 bytes=16 apcs=0 first_range=1 DeviceIoControl_before=997
+q1440.fsctl.port.length_8.event_and_context	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.port.length_8.event	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.port.length_8.context	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.port.length_8.nothing	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.port.length_8.after_DeviceIoControl	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=122
+q1440.fsctl.port.length_0.event_and_context	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.port.length_0.event	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.port.length_0.context	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.port.length_0.nothing	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.port.length_0.after_DeviceIoControl	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=no GetQueuedCompletionStatus=0/258 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=122
+q1440.fsctl.no_port.length_16.event_and_context	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_16.event	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_16.context	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_16.nothing	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_16.apc	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=1 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_16.after_DeviceIoControl	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=234
+q1440.fsctl.no_port.length_64.event_and_context	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_64.event	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_64.context	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_64.nothing	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_64.apc	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=1 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_64.after_DeviceIoControl	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_32.event_and_context	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_32.event	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_32.context	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_32.nothing	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_32.apc	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=1 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_32.after_DeviceIoControl	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_24.event_and_context	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_24.event	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_24.context	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_24.nothing	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_24.apc	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=1 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_24.after_DeviceIoControl	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=234
+q1440.fsctl.no_port.length_8.event_and_context	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_8.event	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_8.context	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_8.nothing	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_8.apc	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_8.after_DeviceIoControl	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=122
+q1440.fsctl.no_port.length_0.event_and_context	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_0.event	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_0.context	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_0.nothing	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_0.apc	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.no_port.length_0.after_DeviceIoControl	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=122
+q1440.fsctl.synchronous.length_16.event_and_context	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_16.event	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_16.context	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_16.nothing	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_16.apc	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=1 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_16.after_DeviceIoControl	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=234
+q1440.fsctl.synchronous.length_64.event_and_context	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_64.event	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_64.context	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_64.nothing	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_64.apc	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=1 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_64.after_DeviceIoControl	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_32.event_and_context	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_32.event	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_32.context	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_32.nothing	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_32.apc	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=1 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_32.after_DeviceIoControl	OK	0x00000000	-	iosb=00000000 information=20 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_24.event_and_context	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_24.event	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_24.context	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_24.nothing	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_24.apc	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=1 first_range=1 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_24.after_DeviceIoControl	OK	0x80000005	-	iosb=80000005 information=10 pending_at_first=0 event=1 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=1 DeviceIoControl_before=234
+q1440.fsctl.synchronous.length_8.event_and_context	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_8.event	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_8.context	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_8.nothing	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_8.apc	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_8.after_DeviceIoControl	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=122
+q1440.fsctl.synchronous.length_0.event_and_context	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_0.event	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_0.context	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_0.nothing	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_0.apc	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=0
+q1440.fsctl.synchronous.length_0.after_DeviceIoControl	OK	0xC0000023	-	iosb=55555555 information=55555555 pending_at_first=0 event=0 packet=- GetQueuedCompletionStatus=0/0 bytes=0 apcs=0 first_range=0 DeviceIoControl_before=122
+q1440.fsctl.end	INFO	-	-	starts=1
+q1440.service.setup	INFO	-	-	created=1 started=1 error=0
+q1440.service.START_PENDING.7	OK	1	kept	state=2 accepted=0 exit=0,0 checkpoint=7 hint=3000 Ex: checkpoint=7 hint=3000
+q1440.service.START_PENDING.5	OK	1	kept	state=2 accepted=0 exit=0,0 checkpoint=5 hint=3000 Ex: checkpoint=5 hint=3000
+q1440.service.RUNNING.1419	OK	1	kept	state=4 accepted=1 exit=0,0 checkpoint=0 hint=0 Ex: checkpoint=0 hint=0
+q1440.service.RUNNING.1420.hint_777	OK	1	kept	state=4 accepted=1 exit=0,0 checkpoint=0 hint=0 Ex: checkpoint=0 hint=0
+q1440.service.PAUSED.1421	OK	1	kept	state=7 accepted=1 exit=0,0 checkpoint=0 hint=0 Ex: checkpoint=0 hint=0
+q1440.service.STOP_PENDING.9	OK	1	kept	state=3 accepted=0 exit=0,0 checkpoint=9 hint=1000 Ex: checkpoint=9 hint=1000
+q1440.service.STOPPED.11	OK	1	kept	state=1 accepted=0 exit=0,0 checkpoint=0 hint=0 Ex: checkpoint=0 hint=0
+q1440.service.CreateServiceW.display_name_of_another_service	OK	1	0	first_service=1
+q1440.service.CreateServiceW.display_name_of_another_service.other_case	OK	1	0	first_service=1
+q1440.service.CreateServiceW.display_name_is_a_service_name	OK	0	1078	first_service=1
+q1440.service.CreateServiceW.service_name_is_a_display_name	OK	1	0	first_service=1
+q1440.service.CreateServiceW.same_service_name	OK	0	1073	first_service=1
+q1440.service.CreateServiceW.ChangeServiceConfig.display_name_of_another	OK	1	kept	first_service=1
+q1440.service.end	INFO	-	-	starts=1

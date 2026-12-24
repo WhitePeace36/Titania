@@ -1,0 +1,79 @@
+#oracle v2 suite=q1440sock7 ptr=4 groups=2
+q1440.kind.tcp.blocking	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}; size 16, filter at 8, result at 12
+q1440.kind.tcp.nonblocking	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.kind.tcp.WSASocket_overlapped	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.kind.tcp.WSASocket_not_overlapped	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.kind.tcp.not_connected	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.kind.tcp.listening	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.kind.tcp.IPv6_not_connected	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.kind.udp.bound	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.kind.tcp.port_has_the_socket	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.kind.tcp.port_with_1_thread	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.kind.tcp.oneshot_only	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.kind.tcp.edge_only	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.kind.tcp.level_oneshot	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.kind.tcp.edge_oneshot	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.kind.tcp.edge_persistent	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.kind.tcp.two_registrations	OK	0x00000000	-	0, registrationResult 10022 10022; then dequeue 258,0{0 key 0}
+q1440.kind.layout.key_of_8_bytes	OK	0x00000000	-	0, registrationResult 2004318071; then dequeue 258,0{0 key 0}
+q1440.kind.layout.socket_and_key_of_8_bytes	OK	0x00000000	-	0, registrationResult 2004318071; then dequeue 258,0{0 key 0}
+q1440.kind.layout.result_first	OK	0x00000000	-	10038, registrationResult 2004318071; then dequeue 258,0{0 key 0}
+q1440.kind.end	INFO	-	-	starts=1
+q1440.life.edge_persistent.hangup.closesocket	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.hangup.REMOVE	OK	0x00000000	-	register 0/10022; before:258,0 call 0/0 the waiting thread: 0,1{80 key 1440} at once; then:258,0
+q1440.life.edge_persistent.hangup.DISABLE	OK	0x00000000	-	register 0/10022; before:258,0 call 0/0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.hangup.peer_closes	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.hangup.peer_resets	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.hangup.shutdown_of_the_peer	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.hangup.own_shutdown	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.hangup.a_byte	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.hangup.two_bytes_one_after_the_other_unread	OK	0x00000000	-	register 0/10022; before:258,0 first_byte:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.in.closesocket	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.in.REMOVE	OK	0x00000000	-	register 0/10022; before:258,0 call 0/0 the waiting thread: 0,1{80 key 1440} at once; then:258,0
+q1440.life.edge_persistent.in.DISABLE	OK	0x00000000	-	register 0/10022; before:258,0 call 0/0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.in.peer_closes	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.in.peer_resets	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.in.shutdown_of_the_peer	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.in.own_shutdown	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.in.a_byte	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.in.two_bytes_one_after_the_other_unread	OK	0x00000000	-	register 0/10022; before:258,0 first_byte:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.in_out_hangup.closesocket	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.in_out_hangup.REMOVE	OK	0x00000000	-	register 0/10022; before:258,0 call 0/0 the waiting thread: 0,1{80 key 1440} at once; then:258,0
+q1440.life.edge_persistent.in_out_hangup.DISABLE	OK	0x00000000	-	register 0/10022; before:258,0 call 0/0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.in_out_hangup.peer_closes	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.in_out_hangup.peer_resets	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.in_out_hangup.shutdown_of_the_peer	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.in_out_hangup.own_shutdown	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.in_out_hangup.a_byte	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.edge_persistent.in_out_hangup.two_bytes_one_after_the_other_unread	OK	0x00000000	-	register 0/10022; before:258,0 first_byte:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.hangup.closesocket	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.hangup.REMOVE	OK	0x00000000	-	register 0/10022; before:258,0 call 0/0 the waiting thread: 0,1{80 key 1440} at once; then:258,0
+q1440.life.level_oneshot.hangup.DISABLE	OK	0x00000000	-	register 0/10022; before:258,0 call 0/0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.hangup.peer_closes	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.hangup.peer_resets	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.hangup.shutdown_of_the_peer	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.hangup.own_shutdown	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.hangup.a_byte	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.hangup.two_bytes_one_after_the_other_unread	OK	0x00000000	-	register 0/10022; before:258,0 first_byte:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.in.closesocket	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.in.REMOVE	OK	0x00000000	-	register 0/10022; before:258,0 call 0/0 the waiting thread: 0,1{80 key 1440} at once; then:258,0
+q1440.life.level_oneshot.in.DISABLE	OK	0x00000000	-	register 0/10022; before:258,0 call 0/0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.in.peer_closes	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.in.peer_resets	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.in.shutdown_of_the_peer	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.in.own_shutdown	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.in.a_byte	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.in.two_bytes_one_after_the_other_unread	OK	0x00000000	-	register 0/10022; before:258,0 first_byte:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.in_out_hangup.closesocket	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.in_out_hangup.REMOVE	OK	0x00000000	-	register 0/10022; before:258,0 call 0/0 the waiting thread: 0,1{80 key 1440} at once; then:258,0
+q1440.life.level_oneshot.in_out_hangup.DISABLE	OK	0x00000000	-	register 0/10022; before:258,0 call 0/0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.in_out_hangup.peer_closes	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.in_out_hangup.peer_resets	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.in_out_hangup.shutdown_of_the_peer	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.in_out_hangup.own_shutdown	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.in_out_hangup.a_byte	OK	0x00000000	-	register 0/10022; before:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.level_oneshot.in_out_hangup.two_bytes_one_after_the_other_unread	OK	0x00000000	-	register 0/10022; before:258,0 first_byte:258,0 the waiting thread: 258,0{0 key 0} after the whole time; then:258,0
+q1440.life.connect.refused	OK	0x00000000	-	register 0/10022; before:258,0 connect=-1 2.6 s: 258,0{0 key 0} after the whole time; next 2.6 s: 258,0{0 key 0} after the whole time;
+q1440.life.connect.accepted	OK	0x00000000	-	register 0/10022; before:258,0 connect=-1 2.6 s: 258,0{0 key 0} after the whole time; next 2.6 s: 258,0{0 key 0} after the whole time;
+q1440.life.connect.never_started	OK	0x00000000	-	register 0/10022; before:258,0 connect=0 2.6 s: 258,0{0 key 0} after the whole time; next 2.6 s: 258,0{0 key 0} after the whole time;
+q1440.life.end	INFO	-	-	starts=1

@@ -1,0 +1,5 @@
+compobj.41_posted_QUIT_thread_posts.at_once
+compobj.42_posted_QUIT_thread_sends.at_once
+quit.Peek_REMOVE.NULL.0_0.PostQuit_and_paint
+quit.Peek_REMOVE.NULL.0_0.PostQuit_and_timer
+quit.Peek_REMOVE.NULL.DDE_FIRST_only.PostQuit_and_paint

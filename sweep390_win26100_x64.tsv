@@ -1,0 +1,83 @@
+#oracle v2 suite=q1440svc8 ptr=8 groups=5
+q1440.wow.files	INFO	-	-	this program wow64=0; marks set 1 in System32 (file 1), 1 in SysWOW64 (file 2)
+q1440.wow.%SystemRoot%\system32.started_by_this_program	OK	0x00000000	-	 WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName config=C:\Windows\system32\q1440w.exe StartService=1/0 state=4 says [file 1, wow64=0, module path C:\Windows\system32\q1440w.exe, command line C:\Windows\system32\q1440w.exe] WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName
+q1440.wow.C:\Windows\system32.started_by_this_program	OK	0x00000000	-	 WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName config=C:\Windows\system32\q1440w.exe StartService=1/0 state=4 says [file 1, wow64=0, module path C:\Windows\system32\q1440w.exe, command line C:\Windows\system32\q1440w.exe] WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName
+q1440.wow.C:\Windows\SysWOW64.started_by_this_program	OK	0x00000000	-	 WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName config=C:\Windows\SysWOW64\q1440w.exe StartService=1/0 state=4 says [file 2, wow64=0, module path C:\Windows\SysWOW64\q1440w.exe, command line C:\Windows\SysWOW64\q1440w.exe] WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName
+q1440.wow.system32_relative.started_by_this_program	OK	0x00000000	-	 WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName config=system32\q1440w.exe StartService=1/0 state=4 says [file 1, wow64=0, module path C:\Windows\system32\q1440w.exe, command line (elsewhere)] WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName
+q1440.wow.outside_of_Windows.started_by_this_program	OK	0x00000000	-	 WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName StartService=1/0 state=4 says [file 3, wow64=0, module path elsewhere, command line (elsewhere)] WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName
+q1440.wow.ChangeServiceConfig_to_system32.started_by_this_program	OK	0x00000000	-	 ChangeServiceConfig=1/0 WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName config=C:\Windows\system32\q1440w.exe StartService=1/0 state=4 says [file 1, wow64=0, module path C:\Windows\system32\q1440w.exe, command line C:\Windows\system32\q1440w.exe] WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName
+q1440.wow.%SystemRoot%\system32.started_by_the_64_bit_sc.exe	OK	0x00000000	-	 WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName config=C:\Windows\system32\q1440w.exe sc start=0 state=4 says [file 1, wow64=0, module path C:\Windows\system32\q1440w.exe, command line C:\Windows\system32\q1440w.exe] WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName
+q1440.wow.C:\Windows\system32.started_by_the_64_bit_sc.exe	OK	0x00000000	-	 WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName config=C:\Windows\system32\q1440w.exe sc start=0 state=4 says [file 1, wow64=0, module path C:\Windows\system32\q1440w.exe, command line C:\Windows\system32\q1440w.exe] WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName
+q1440.wow.C:\Windows\SysWOW64.started_by_the_64_bit_sc.exe	OK	0x00000000	-	 WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName config=C:\Windows\SysWOW64\q1440w.exe sc start=0 state=4 says [file 2, wow64=0, module path C:\Windows\SysWOW64\q1440w.exe, command line C:\Windows\SysWOW64\q1440w.exe] WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName
+q1440.wow.system32_relative.started_by_the_64_bit_sc.exe	OK	0x00000000	-	 WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName config=system32\q1440w.exe sc start=0 state=4 says [file 1, wow64=0, module path C:\Windows\system32\q1440w.exe, command line (elsewhere)] WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName
+q1440.wow.outside_of_Windows.started_by_the_64_bit_sc.exe	OK	0x00000000	-	 WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName sc start=0 state=4 says [file 3, wow64=0, module path elsewhere, command line (elsewhere)] WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName
+q1440.wow.ChangeServiceConfig_to_system32.started_by_the_64_bit_sc.exe	OK	0x00000000	-	 ChangeServiceConfig=1/0 WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName config=C:\Windows\system32\q1440w.exe sc start=0 state=4 says [file 1, wow64=0, module path C:\Windows\system32\q1440w.exe, command line C:\Windows\system32\q1440w.exe] WOW64: none (2) values: Type Start ErrorControl ImagePath DisplayName ObjectName
+q1440.wow.end	INFO	-	-	starts=1
+q1440.fail.full_path	OK	0x00000000	-	 Config2=1/0 stored as given registry type 1 killed=1 the command ran: [x] state=1 exit=1067
+q1440.fail.%SystemRoot%	OK	0x00000000	-	 Config2=1/0 stored as given registry type 1 killed=1 the command did NOT run state=1 exit=1067
+q1440.fail.name_only	OK	0x00000000	-	 Config2=1/0 stored as given registry type 1 killed=1 the command ran: [x] state=1 exit=1067
+q1440.fail.\SystemRoot\	OK	0x00000000	-	 Config2=1/0 stored as given registry type 1 killed=1 the command did NOT run state=1 exit=1067
+q1440.fail.\??\	OK	0x00000000	-	 Config2=1/0 stored as given registry type 1 killed=1 the command did NOT run state=1 exit=1067
+q1440.fail.variables_in_the_arguments	OK	0x00000000	-	 Config2=1/0 stored as given registry type 1 killed=1 the command ran: [C:\Windows 1 %2%] state=1 exit=1067
+q1440.fail.end	INFO	-	-	starts=1
+q1440.gone.stopped.SetServiceObjectSecurity	OK	0x00000000	-	 Set=1/0 ; DeleteService=1/0 Set=0/1072
+q1440.gone.stopped.ChangeServiceConfig	OK	0x00000000	-	 Change=1/0 ; DeleteService=1/0 Change=0/1072
+q1440.gone.stopped.ChangeServiceConfig2.description	OK	0x00000000	-	 Change2=1/0 ; DeleteService=1/0 Change2=0/1072
+q1440.gone.stopped.ChangeServiceConfig2.failure_actions	OK	0x00000000	-	 Change2=1/0 ; DeleteService=1/0 Change2=0/1072
+q1440.gone.stopped.ChangeServiceConfig2.preshutdown	OK	0x00000000	-	 Change2=1/0 ; DeleteService=1/0 Change2=0/1072
+q1440.gone.stopped.ChangeServiceConfig2.sid	OK	0x00000000	-	 Change2=1/0 ; DeleteService=1/0 Change2=0/1072
+q1440.gone.stopped.StartService	OK	0x00000000	-	 Start=1/0 ; DeleteService=1/0 Start=0/1058
+q1440.gone.running.SetServiceObjectSecurity	OK	0x00000000	-	 Set=1/0 ; DeleteService=1/0 Set=0/1072
+q1440.gone.running.ChangeServiceConfig	OK	0x00000000	-	 Change=1/0 ; DeleteService=1/0 Change=0/1072
+q1440.gone.running.ChangeServiceConfig2.description	OK	0x00000000	-	 Change2=1/0 ; DeleteService=1/0 Change2=0/1072
+q1440.gone.running.ChangeServiceConfig2.failure_actions	OK	0x00000000	-	 Change2=1/0 ; DeleteService=1/0 Change2=0/1072
+q1440.gone.running.ChangeServiceConfig2.preshutdown	OK	0x00000000	-	 Change2=1/0 ; DeleteService=1/0 Change2=0/1072
+q1440.gone.running.ChangeServiceConfig2.sid	OK	0x00000000	-	 Change2=1/0 ; DeleteService=1/0 Change2=0/1072
+q1440.gone.running.StartService	OK	0x00000000	-	 ; DeleteService=1/0 Start=0/1058
+q1440.gone.end	INFO	-	-	starts=1
+q1440.again.no_other_instance	OK	0x00000000	-	 Start=1/0 state=1 [state 1 no process] [state 1 no process] [state 1 no process] [state 1 no process] [state 1 no process] the old process: SetServiceStatus(4)=0/6 SetServiceStatus(7)=0/6 SetServiceStatus(3)=0/6 SetServiceStatus(1)=0/6
+q1440.again.another_instance_was_started_since	OK	0x00000000	-	 Start=1/0 state=1 Start_2=1/0 state=4 [state 4 second process] [state 4 second process] [state 4 second process] [state 4 second process] [state 4 second process] the old process: SetServiceStatus(4)=0/6 SetServiceStatus(7)=0/6 SetServiceStatus(3)=0/6 SetServiceStatus(1)=0/6
+q1440.again.end	INFO	-	-	starts=1
+q1440.sent.MTA_server.another_program.SendMessage	OK	0x00000000	-	handled=1 sender got 5; InSendMessageEx=1 call=8001010D n=0 CoCreateInstance=8001010D; afterwards call=00000000
+q1440.sent.MTA_server.another_program.SendNotifyMessage	OK	0x00000000	-	handled=1 sender got 1; InSendMessageEx=2 call=00000000 n=1440 CoCreateInstance=00000000; afterwards call=00000000
+q1440.sent.MTA_server.another_program.SendMessageTimeout	OK	0x00000000	-	handled=1 sender got 5; InSendMessageEx=1 call=8001010D n=0 CoCreateInstance=8001010D; afterwards call=00000000
+q1440.sent.MTA_server.another_program.SendMessageCallback	OK	0x00000000	-	handled=1 sender got 1; InSendMessageEx=2 call=00000000 n=1440 CoCreateInstance=00000000; afterwards call=00000000
+q1440.sent.MTA_server.another_program.PostMessage	OK	0x00000000	-	handled=1 sender got 1; InSendMessageEx=0 call=00000000 n=1440 CoCreateInstance=00000000; afterwards call=00000000
+q1440.sent.MTA_server.another_program.SendMessage(WM_COPYDATA)	OK	0x00000000	-	handled=1 sender got 5; InSendMessageEx=1 call=8001010D n=0 CoCreateInstance=8001010D; afterwards call=00000000
+q1440.sent.MTA_server.another_program.SendMessage.ReplyMessage	OK	0x00000000	-	handled=1 sender got 7; InSendMessageEx=1 call=8001010D n=0 CoCreateInstance=8001010D after ReplyMessage: InSendMessageEx=9 call=00000000; afterwards call=00000000
+q1440.sent.MTA_server.another_thread.SendMessage	OK	0x00000000	-	handled=1 sender got 5; InSendMessageEx=1 call=8001010D n=0 CoCreateInstance=8001010D; afterwards call=00000000
+q1440.sent.MTA_server.another_thread.SendNotifyMessage	OK	0x00000000	-	handled=1 sender got 1; InSendMessageEx=2 call=00000000 n=1440 CoCreateInstance=00000000; afterwards call=00000000
+q1440.sent.MTA_server.another_thread.SendMessageTimeout	OK	0x00000000	-	handled=1 sender got 5; InSendMessageEx=1 call=8001010D n=0 CoCreateInstance=8001010D; afterwards call=00000000
+q1440.sent.MTA_server.another_thread.SendMessageCallback	OK	0x00000000	-	handled=1 sender got 1; InSendMessageEx=2 call=00000000 n=1440 CoCreateInstance=00000000; afterwards call=00000000
+q1440.sent.MTA_server.another_thread.PostMessage	OK	0x00000000	-	handled=1 sender got 1; InSendMessageEx=0 call=00000000 n=1440 CoCreateInstance=00000000; afterwards call=00000000
+q1440.sent.MTA_server.another_thread.SendMessage(WM_COPYDATA)	OK	0x00000000	-	handled=1 sender got 5; InSendMessageEx=1 call=8001010D n=0 CoCreateInstance=8001010D; afterwards call=00000000
+q1440.sent.MTA_server.another_thread.SendMessage.ReplyMessage	OK	0x00000000	-	handled=1 sender got 7; InSendMessageEx=1 call=8001010D n=0 CoCreateInstance=8001010D after ReplyMessage: InSendMessageEx=A call=00000000; afterwards call=00000000
+q1440.sent.MTA_server.the_same_thread.SendMessage	OK	0x00000000	-	handled=1 sender got 5; InSendMessageEx=0 call=00000000 n=1440 CoCreateInstance=00000000; afterwards call=00000000
+q1440.sent.MTA_server.the_same_thread.SendNotifyMessage	OK	0x00000000	-	handled=1 sender got 1; InSendMessageEx=0 call=00000000 n=1440 CoCreateInstance=00000000; afterwards call=00000000
+q1440.sent.MTA_server.the_same_thread.SendMessageTimeout	OK	0x00000000	-	handled=1 sender got 5; InSendMessageEx=0 call=00000000 n=1440 CoCreateInstance=00000000; afterwards call=00000000
+q1440.sent.MTA_server.the_same_thread.SendMessageCallback	OK	0x00000000	-	handled=1 sender got 1; InSendMessageEx=0 call=00000000 n=1440 CoCreateInstance=00000000; afterwards call=00000000
+q1440.sent.MTA_server.the_same_thread.PostMessage	OK	0x00000000	-	handled=1 sender got 1; InSendMessageEx=0 call=00000000 n=1440 CoCreateInstance=00000000; afterwards call=00000000
+q1440.sent.MTA_server.the_same_thread.SendMessage(WM_COPYDATA)	OK	0x00000000	-	handled=1 sender got 5; InSendMessageEx=0 call=00000000 n=1440 CoCreateInstance=00000000; afterwards call=00000000
+q1440.sent.MTA_server.the_same_thread.SendMessage.ReplyMessage	OK	0x00000000	-	handled=1 sender got 5; InSendMessageEx=0 call=00000000 n=1440 CoCreateInstance=00000000 after ReplyMessage: InSendMessageEx=0 call=00000000; afterwards call=00000000
+q1440.sent.STA_server.another_program.SendMessage	OK	0x00000000	-	handled=1 sender got 5; InSendMessageEx=1 call=8001010D n=0 CoCreateInstance=8001010D; afterwards call=00000000
+q1440.sent.STA_server.another_program.SendNotifyMessage	OK	0x00000000	-	handled=1 sender got 1; InSendMessageEx=2 call=00000000 n=1440 CoCreateInstance=00000000; afterwards call=00000000
+q1440.sent.STA_server.another_program.SendMessageTimeout	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.STA_server.another_program.SendMessageCallback	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.STA_server.another_program.PostMessage	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.STA_server.another_program.SendMessage(WM_COPYDATA)	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.STA_server.another_program.SendMessage.ReplyMessage	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.STA_server.another_thread.SendMessage	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.STA_server.another_thread.SendNotifyMessage	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.STA_server.another_thread.SendMessageTimeout	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.STA_server.another_thread.SendMessageCallback	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.STA_server.another_thread.PostMessage	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.STA_server.another_thread.SendMessage(WM_COPYDATA)	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.STA_server.another_thread.SendMessage.ReplyMessage	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.STA_server.the_same_thread.SendMessage	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.STA_server.the_same_thread.SendNotifyMessage	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.STA_server.the_same_thread.SendMessageTimeout	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.STA_server.the_same_thread.SendMessageCallback	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.STA_server.the_same_thread.PostMessage	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.STA_server.the_same_thread.SendMessage(WM_COPYDATA)	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.STA_server.the_same_thread.SendMessage.ReplyMessage	SKIP:asked_with_the_MTA_server	-	-	-
+q1440.sent.end	INFO	-	-	starts=24

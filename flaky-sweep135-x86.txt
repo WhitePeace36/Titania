@@ -1,0 +1,7 @@
+q1440.con.waiting_in_ReadConsoleInputA.WriteConsoleInputW.key_a_and_enter
+q1440.con.waiting_in_ReadConsoleInputA.WriteConsoleInputW.mouse_event
+q1440.con.waiting_in_ReadConsoleInputW.WriteConsoleInputW.focus_event
+q1440.con.waiting_in_ReadConsoleInputW.WriteConsoleInputW.key_a
+q1440.con.waiting_in_ReadConsoleInputW.WriteConsoleInputW.key_up_only
+q1440.con.waiting_in_WaitForSingleObject.WriteConsoleInputW.key_a_and_enter
+q1440.con.waiting_in_WaitForSingleObject.WriteConsoleInputW.mouse_event

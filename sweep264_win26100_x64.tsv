@@ -1,0 +1,234 @@
+#oracle v2 suite=q1440core4 ptr=8 groups=4
+q1440.teb.main_thread.VirtualQuery.teb-0h	OK	0x00000000	-	result=1 BaseAddress=teb+0 AllocationBase=teb-753664 RegionSize=2000 State=1000 Protect=4 AllocationProtect=4 Type=20000
+q1440.teb.main_thread.VirtualQuery.teb-1000h	OK	0x00000000	-	result=1 BaseAddress=teb-4096 AllocationBase=teb-753664 RegionSize=3000 State=1000 Protect=4 AllocationProtect=4 Type=20000
+q1440.teb.main_thread.VirtualQuery.teb-2000h	OK	0x00000000	-	result=1 BaseAddress=teb-8192 AllocationBase=teb-753664 RegionSize=1000 State=2000 Protect=0 AllocationProtect=4 Type=20000
+q1440.teb.main_thread.VirtualQuery.teb-3000h	OK	0x00000000	-	result=1 BaseAddress=teb-12288 AllocationBase=teb-753664 RegionSize=2000 State=2000 Protect=0 AllocationProtect=4 Type=20000
+q1440.teb.main_thread.VirtualQuery.teb-10000h	OK	0x00000000	-	result=1 BaseAddress=teb-65536 AllocationBase=teb-753664 RegionSize=F000 State=2000 Protect=0 AllocationProtect=4 Type=20000
+q1440.teb.main_thread.VirtualQuery.teb+1000h	OK	0x00000000	-	result=1 BaseAddress=teb+4096 AllocationBase=teb-753664 RegionSize=1000 State=1000 Protect=4 AllocationProtect=4 Type=20000
+q1440.teb.main_thread.VirtualQuery.teb+2000h	OK	0x00000000	-	result=1 BaseAddress=teb+8192 AllocationBase=teb-753664 RegionSize=146000 State=2000 Protect=0 AllocationProtect=4 Type=20000
+q1440.teb.main_thread.VirtualProtect(READWRITE).teb-0h	OK	0x00000000	-	result=1 error=0 old=4
+q1440.teb.main_thread.VirtualProtect(READWRITE).teb-1000h	OK	0x00000000	-	result=1 error=0 old=4
+q1440.teb.main_thread.VirtualProtect(READWRITE).teb-2000h	OK	0x00000000	-	result=0 error=487 old=1
+q1440.teb.main_thread.VirtualProtect(READWRITE).teb-3000h	OK	0x00000000	-	result=0 error=487 old=1
+q1440.teb.thread.VirtualQuery.teb-0h	OK	0x00000000	-	result=1 BaseAddress=teb+0 AllocationBase=teb-761856 RegionSize=2000 State=1000 Protect=4 AllocationProtect=4 Type=20000
+q1440.teb.thread.VirtualQuery.teb-1000h	OK	0x00000000	-	result=1 BaseAddress=teb-4096 AllocationBase=teb-761856 RegionSize=3000 State=1000 Protect=4 AllocationProtect=4 Type=20000
+q1440.teb.thread.VirtualQuery.teb-2000h	OK	0x00000000	-	result=1 BaseAddress=teb-8192 AllocationBase=teb-761856 RegionSize=4000 State=1000 Protect=4 AllocationProtect=4 Type=20000
+q1440.teb.thread.VirtualQuery.teb-3000h	OK	0x00000000	-	result=1 BaseAddress=teb-12288 AllocationBase=teb-761856 RegionSize=5000 State=1000 Protect=4 AllocationProtect=4 Type=20000
+q1440.teb.thread.VirtualQuery.teb-10000h	OK	0x00000000	-	result=1 BaseAddress=teb-65536 AllocationBase=teb-761856 RegionSize=D000 State=2000 Protect=0 AllocationProtect=4 Type=20000
+q1440.teb.thread.VirtualQuery.teb+1000h	OK	0x00000000	-	result=1 BaseAddress=teb+4096 AllocationBase=teb-761856 RegionSize=1000 State=1000 Protect=4 AllocationProtect=4 Type=20000
+q1440.teb.thread.VirtualQuery.teb+2000h	OK	0x00000000	-	result=1 BaseAddress=teb+8192 AllocationBase=teb-761856 RegionSize=144000 State=2000 Protect=0 AllocationProtect=4 Type=20000
+q1440.teb.thread.VirtualProtect(READWRITE).teb-0h	OK	0x00000000	-	result=1 error=0 old=4
+q1440.teb.thread.VirtualProtect(READWRITE).teb-1000h	OK	0x00000000	-	result=1 error=0 old=4
+q1440.teb.thread.VirtualProtect(READWRITE).teb-2000h	OK	0x00000000	-	result=1 error=0 old=4
+q1440.teb.thread.VirtualProtect(READWRITE).teb-3000h	OK	0x00000000	-	result=1 error=0 old=4
+q1440.teb.end	INFO	-	-	starts=1
+q1440.out.NtCreateEvent.free_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateEvent.name_exists	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=kept
+q1440.out.NtCreateEvent.name_exists.OPENIF	OK	0x40000000	-	the_first=00000000 status=40000000 handle=a_handle
+q1440.out.NtCreateEvent.name_of_another_type	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=kept
+q1440.out.NtCreateEvent.name_of_another_type.OPENIF	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=kept
+q1440.out.NtCreateEvent.directory_not_there	OK	0xC000003A	-	status=C000003A handle=kept
+q1440.out.NtCreateEvent.denied.name_exists_with_an_empty_DACL	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=kept
+q1440.out.NtCreateEvent.denied.name_exists_with_an_empty_DACL.OPENIF	OK	0xC0000022	-	the_first=00000000 status=C0000022 handle=kept
+q1440.out.NtCreateEvent.denied.in_a_directory_with_an_empty_DACL	OK	0xC0000022	-	the_directory=00000000 status=C0000022 handle=kept
+q1440.out.NtCreateEvent.no_backslash_in_front	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out.NtCreateEvent.Length_0	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateEvent.Length_too_long	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateEvent.empty_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateEvent.Attributes_80000000	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateEvent.name_is_a_directory	OK	0xC0000024	-	status=C0000024 handle=kept
+q1440.out.NtCreateMutant.free_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateMutant.name_exists	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=kept
+q1440.out.NtCreateMutant.name_exists.OPENIF	OK	0x40000000	-	the_first=00000000 status=40000000 handle=a_handle
+q1440.out.NtCreateMutant.name_of_another_type	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=kept
+q1440.out.NtCreateMutant.name_of_another_type.OPENIF	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=kept
+q1440.out.NtCreateMutant.directory_not_there	OK	0xC000003A	-	status=C000003A handle=kept
+q1440.out.NtCreateMutant.denied.name_exists_with_an_empty_DACL	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=kept
+q1440.out.NtCreateMutant.denied.name_exists_with_an_empty_DACL.OPENIF	OK	0xC0000022	-	the_first=00000000 status=C0000022 handle=kept
+q1440.out.NtCreateMutant.denied.in_a_directory_with_an_empty_DACL	OK	0xC0000022	-	the_directory=00000000 status=C0000022 handle=kept
+q1440.out.NtCreateMutant.no_backslash_in_front	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out.NtCreateMutant.Length_0	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateMutant.Length_too_long	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateMutant.empty_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateMutant.Attributes_80000000	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateMutant.name_is_a_directory	OK	0xC0000024	-	status=C0000024 handle=kept
+q1440.out.NtCreateSemaphore.free_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateSemaphore.name_exists	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=kept
+q1440.out.NtCreateSemaphore.name_exists.OPENIF	OK	0x40000000	-	the_first=00000000 status=40000000 handle=a_handle
+q1440.out.NtCreateSemaphore.name_of_another_type	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=kept
+q1440.out.NtCreateSemaphore.name_of_another_type.OPENIF	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=kept
+q1440.out.NtCreateSemaphore.directory_not_there	OK	0xC000003A	-	status=C000003A handle=kept
+q1440.out.NtCreateSemaphore.denied.name_exists_with_an_empty_DACL	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=kept
+q1440.out.NtCreateSemaphore.denied.name_exists_with_an_empty_DACL.OPENIF	OK	0xC0000022	-	the_first=00000000 status=C0000022 handle=kept
+q1440.out.NtCreateSemaphore.denied.in_a_directory_with_an_empty_DACL	OK	0xC0000022	-	the_directory=00000000 status=C0000022 handle=kept
+q1440.out.NtCreateSemaphore.no_backslash_in_front	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out.NtCreateSemaphore.Length_0	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateSemaphore.Length_too_long	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateSemaphore.empty_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateSemaphore.Attributes_80000000	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateSemaphore.name_is_a_directory	OK	0xC0000024	-	status=C0000024 handle=kept
+q1440.out.NtCreateTimer.free_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateTimer.name_exists	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=kept
+q1440.out.NtCreateTimer.name_exists.OPENIF	OK	0x40000000	-	the_first=00000000 status=40000000 handle=a_handle
+q1440.out.NtCreateTimer.name_of_another_type	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=kept
+q1440.out.NtCreateTimer.name_of_another_type.OPENIF	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=kept
+q1440.out.NtCreateTimer.directory_not_there	OK	0xC000003A	-	status=C000003A handle=kept
+q1440.out.NtCreateTimer.denied.name_exists_with_an_empty_DACL	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=kept
+q1440.out.NtCreateTimer.denied.name_exists_with_an_empty_DACL.OPENIF	OK	0xC0000022	-	the_first=00000000 status=C0000022 handle=kept
+q1440.out.NtCreateTimer.denied.in_a_directory_with_an_empty_DACL	OK	0xC0000022	-	the_directory=00000000 status=C0000022 handle=kept
+q1440.out.NtCreateTimer.no_backslash_in_front	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out.NtCreateTimer.Length_0	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateTimer.Length_too_long	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateTimer.empty_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateTimer.Attributes_80000000	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateTimer.name_is_a_directory	OK	0xC0000024	-	status=C0000024 handle=kept
+q1440.out.NtCreateDirectoryObject.free_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateDirectoryObject.name_exists	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=zero
+q1440.out.NtCreateDirectoryObject.name_exists.OPENIF	OK	0x40000000	-	the_first=00000000 status=40000000 handle=a_handle
+q1440.out.NtCreateDirectoryObject.name_of_another_type	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=zero
+q1440.out.NtCreateDirectoryObject.name_of_another_type.OPENIF	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=zero
+q1440.out.NtCreateDirectoryObject.directory_not_there	OK	0xC000003A	-	status=C000003A handle=zero
+q1440.out.NtCreateDirectoryObject.denied.name_exists_with_an_empty_DACL	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=zero
+q1440.out.NtCreateDirectoryObject.denied.name_exists_with_an_empty_DACL.OPENIF	OK	0xC0000022	-	the_first=00000000 status=C0000022 handle=zero
+q1440.out.NtCreateDirectoryObject.denied.in_a_directory_with_an_empty_DACL	OK	0xC0000022	-	the_directory=00000000 status=C0000022 handle=zero
+q1440.out.NtCreateDirectoryObject.no_backslash_in_front	OK	0xC000003B	-	status=C000003B handle=zero
+q1440.out.NtCreateDirectoryObject.Length_0	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateDirectoryObject.Length_too_long	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateDirectoryObject.empty_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateDirectoryObject.Attributes_80000000	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateDirectoryObject.name_is_a_directory	OK	0xC0000035	-	status=C0000035 handle=zero
+q1440.out.NtCreateSymbolicLinkObject.free_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateSymbolicLinkObject.name_exists	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=kept
+q1440.out.NtCreateSymbolicLinkObject.name_exists.OPENIF	OK	0x00000000	-	the_first=00000000 status=00000000 handle=a_handle
+q1440.out.NtCreateSymbolicLinkObject.name_of_another_type	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=kept
+q1440.out.NtCreateSymbolicLinkObject.name_of_another_type.OPENIF	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=kept
+q1440.out.NtCreateSymbolicLinkObject.directory_not_there	OK	0xC000003A	-	status=C000003A handle=kept
+q1440.out.NtCreateSymbolicLinkObject.denied.name_exists_with_an_empty_DACL	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=kept
+q1440.out.NtCreateSymbolicLinkObject.denied.name_exists_with_an_empty_DACL.OPENIF	OK	0xC0000022	-	the_first=00000000 status=C0000022 handle=kept
+q1440.out.NtCreateSymbolicLinkObject.denied.in_a_directory_with_an_empty_DACL	OK	0xC0000022	-	the_directory=00000000 status=C0000022 handle=kept
+q1440.out.NtCreateSymbolicLinkObject.no_backslash_in_front	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out.NtCreateSymbolicLinkObject.Length_0	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateSymbolicLinkObject.Length_too_long	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateSymbolicLinkObject.empty_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateSymbolicLinkObject.Attributes_80000000	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateSymbolicLinkObject.name_is_a_directory	OK	0xC0000024	-	status=C0000024 handle=kept
+q1440.out.NtCreateSection.free_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateSection.name_exists	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=kept
+q1440.out.NtCreateSection.name_exists.OPENIF	OK	0x40000000	-	the_first=00000000 status=40000000 handle=a_handle
+q1440.out.NtCreateSection.name_of_another_type	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=kept
+q1440.out.NtCreateSection.name_of_another_type.OPENIF	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=kept
+q1440.out.NtCreateSection.directory_not_there	OK	0xC000003A	-	status=C000003A handle=kept
+q1440.out.NtCreateSection.denied.name_exists_with_an_empty_DACL	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=kept
+q1440.out.NtCreateSection.denied.name_exists_with_an_empty_DACL.OPENIF	OK	0xC0000022	-	the_first=00000000 status=C0000022 handle=kept
+q1440.out.NtCreateSection.denied.in_a_directory_with_an_empty_DACL	OK	0xC0000022	-	the_directory=00000000 status=C0000022 handle=kept
+q1440.out.NtCreateSection.no_backslash_in_front	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out.NtCreateSection.Length_0	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateSection.Length_too_long	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateSection.empty_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateSection.Attributes_80000000	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateSection.name_is_a_directory	OK	0xC0000024	-	status=C0000024 handle=kept
+q1440.out.NtCreateSection(file).free_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateSection(file).name_exists	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=kept
+q1440.out.NtCreateSection(file).name_exists.OPENIF	OK	0x40000000	-	the_first=00000000 status=40000000 handle=a_handle
+q1440.out.NtCreateSection(file).name_of_another_type	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=kept
+q1440.out.NtCreateSection(file).name_of_another_type.OPENIF	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=kept
+q1440.out.NtCreateSection(file).directory_not_there	OK	0xC000003A	-	status=C000003A handle=kept
+q1440.out.NtCreateSection(file).denied.name_exists_with_an_empty_DACL	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=kept
+q1440.out.NtCreateSection(file).denied.name_exists_with_an_empty_DACL.OPENIF	OK	0xC0000022	-	the_first=00000000 status=C0000022 handle=kept
+q1440.out.NtCreateSection(file).denied.in_a_directory_with_an_empty_DACL	OK	0xC0000022	-	the_directory=00000000 status=C0000022 handle=kept
+q1440.out.NtCreateSection(file).no_backslash_in_front	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out.NtCreateSection(file).Length_0	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateSection(file).Length_too_long	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateSection(file).empty_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateSection(file).Attributes_80000000	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateSection(file).name_is_a_directory	OK	0xC0000024	-	status=C0000024 handle=kept
+q1440.out.NtCreateKeyedEvent.free_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateKeyedEvent.name_exists	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=zero
+q1440.out.NtCreateKeyedEvent.name_exists.OPENIF	OK	0x40000000	-	the_first=00000000 status=40000000 handle=a_handle
+q1440.out.NtCreateKeyedEvent.name_of_another_type	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=zero
+q1440.out.NtCreateKeyedEvent.name_of_another_type.OPENIF	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=zero
+q1440.out.NtCreateKeyedEvent.directory_not_there	OK	0xC000003A	-	status=C000003A handle=zero
+q1440.out.NtCreateKeyedEvent.denied.name_exists_with_an_empty_DACL	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=zero
+q1440.out.NtCreateKeyedEvent.denied.name_exists_with_an_empty_DACL.OPENIF	OK	0xC0000022	-	the_first=00000000 status=C0000022 handle=zero
+q1440.out.NtCreateKeyedEvent.denied.in_a_directory_with_an_empty_DACL	OK	0xC0000022	-	the_directory=00000000 status=C0000022 handle=zero
+q1440.out.NtCreateKeyedEvent.no_backslash_in_front	OK	0xC000003B	-	status=C000003B handle=zero
+q1440.out.NtCreateKeyedEvent.Length_0	OK	0xC000000D	-	status=C000000D handle=zero
+q1440.out.NtCreateKeyedEvent.Length_too_long	OK	0xC000000D	-	status=C000000D handle=zero
+q1440.out.NtCreateKeyedEvent.empty_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateKeyedEvent.Attributes_80000000	OK	0xC000000D	-	status=C000000D handle=zero
+q1440.out.NtCreateKeyedEvent.name_is_a_directory	OK	0xC0000024	-	status=C0000024 handle=zero
+q1440.out.NtCreateIoCompletion.free_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateIoCompletion.name_exists	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=kept
+q1440.out.NtCreateIoCompletion.name_exists.OPENIF	OK	0x40000000	-	the_first=00000000 status=40000000 handle=a_handle
+q1440.out.NtCreateIoCompletion.name_of_another_type	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=kept
+q1440.out.NtCreateIoCompletion.name_of_another_type.OPENIF	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=kept
+q1440.out.NtCreateIoCompletion.directory_not_there	OK	0xC000003A	-	status=C000003A handle=kept
+q1440.out.NtCreateIoCompletion.denied.name_exists_with_an_empty_DACL	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=kept
+q1440.out.NtCreateIoCompletion.denied.name_exists_with_an_empty_DACL.OPENIF	OK	0xC0000022	-	the_first=00000000 status=C0000022 handle=kept
+q1440.out.NtCreateIoCompletion.denied.in_a_directory_with_an_empty_DACL	OK	0xC0000022	-	the_directory=00000000 status=C0000022 handle=kept
+q1440.out.NtCreateIoCompletion.no_backslash_in_front	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out.NtCreateIoCompletion.Length_0	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateIoCompletion.Length_too_long	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateIoCompletion.empty_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateIoCompletion.Attributes_80000000	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateIoCompletion.name_is_a_directory	OK	0xC0000024	-	status=C0000024 handle=kept
+q1440.out.NtCreateJobObject.free_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateJobObject.name_exists	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=zero
+q1440.out.NtCreateJobObject.name_exists.OPENIF	OK	0x40000000	-	the_first=00000000 status=40000000 handle=a_handle
+q1440.out.NtCreateJobObject.name_of_another_type	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=zero
+q1440.out.NtCreateJobObject.name_of_another_type.OPENIF	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=zero
+q1440.out.NtCreateJobObject.directory_not_there	OK	0xC000003A	-	status=C000003A handle=zero
+q1440.out.NtCreateJobObject.denied.name_exists_with_an_empty_DACL	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=zero
+q1440.out.NtCreateJobObject.denied.name_exists_with_an_empty_DACL.OPENIF	OK	0xC0000022	-	the_first=00000000 status=C0000022 handle=zero
+q1440.out.NtCreateJobObject.denied.in_a_directory_with_an_empty_DACL	OK	0xC0000022	-	the_directory=00000000 status=C0000022 handle=zero
+q1440.out.NtCreateJobObject.no_backslash_in_front	OK	0xC000003B	-	status=C000003B handle=zero
+q1440.out.NtCreateJobObject.Length_0	OK	0xC000000D	-	status=C000000D handle=zero
+q1440.out.NtCreateJobObject.Length_too_long	OK	0xC000000D	-	status=C000000D handle=zero
+q1440.out.NtCreateJobObject.empty_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateJobObject.Attributes_80000000	OK	0xC000000D	-	status=C000000D handle=zero
+q1440.out.NtCreateJobObject.name_is_a_directory	OK	0xC0000024	-	status=C0000024 handle=zero
+q1440.out.NtCreateDebugObject.free_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateDebugObject.name_exists	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=zero
+q1440.out.NtCreateDebugObject.name_exists.OPENIF	OK	0x40000000	-	the_first=00000000 status=40000000 handle=a_handle
+q1440.out.NtCreateDebugObject.name_of_another_type	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=zero
+q1440.out.NtCreateDebugObject.name_of_another_type.OPENIF	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=zero
+q1440.out.NtCreateDebugObject.directory_not_there	OK	0xC000003A	-	status=C000003A handle=zero
+q1440.out.NtCreateDebugObject.denied.name_exists_with_an_empty_DACL	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=zero
+q1440.out.NtCreateDebugObject.denied.name_exists_with_an_empty_DACL.OPENIF	OK	0xC0000022	-	the_first=00000000 status=C0000022 handle=zero
+q1440.out.NtCreateDebugObject.denied.in_a_directory_with_an_empty_DACL	OK	0xC0000022	-	the_directory=00000000 status=C0000022 handle=zero
+q1440.out.NtCreateDebugObject.no_backslash_in_front	OK	0xC000003B	-	status=C000003B handle=zero
+q1440.out.NtCreateDebugObject.Length_0	OK	0xC000000D	-	status=C000000D handle=zero
+q1440.out.NtCreateDebugObject.Length_too_long	OK	0xC000000D	-	status=C000000D handle=zero
+q1440.out.NtCreateDebugObject.empty_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateDebugObject.Attributes_80000000	OK	0xC000000D	-	status=C000000D handle=zero
+q1440.out.NtCreateDebugObject.name_is_a_directory	OK	0xC0000024	-	status=C0000024 handle=zero
+q1440.out.NtCreateWaitCompletionPacket.free_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateWaitCompletionPacket.name_exists	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=kept
+q1440.out.NtCreateWaitCompletionPacket.name_exists.OPENIF	OK	0x40000000	-	the_first=00000000 status=40000000 handle=a_handle
+q1440.out.NtCreateWaitCompletionPacket.name_of_another_type	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=kept
+q1440.out.NtCreateWaitCompletionPacket.name_of_another_type.OPENIF	OK	0xC0000024	-	the_other_object=00000000 status=C0000024 handle=kept
+q1440.out.NtCreateWaitCompletionPacket.directory_not_there	OK	0xC000003A	-	status=C000003A handle=kept
+q1440.out.NtCreateWaitCompletionPacket.denied.name_exists_with_an_empty_DACL	OK	0xC0000035	-	the_first=00000000 status=C0000035 handle=kept
+q1440.out.NtCreateWaitCompletionPacket.denied.name_exists_with_an_empty_DACL.OPENIF	OK	0xC0000022	-	the_first=00000000 status=C0000022 handle=kept
+q1440.out.NtCreateWaitCompletionPacket.denied.in_a_directory_with_an_empty_DACL	OK	0xC0000022	-	the_directory=00000000 status=C0000022 handle=kept
+q1440.out.NtCreateWaitCompletionPacket.no_backslash_in_front	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out.NtCreateWaitCompletionPacket.Length_0	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateWaitCompletionPacket.Length_too_long	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateWaitCompletionPacket.empty_name	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out.NtCreateWaitCompletionPacket.Attributes_80000000	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out.NtCreateWaitCompletionPacket.name_is_a_directory	OK	0xC0000024	-	status=C0000024 handle=kept
+q1440.out.end	INFO	-	-	starts=1
+q1440.phys.NtAllocateVirtualMemoryEx.RESERVE_REPLACE_PLACEHOLDER_PHYSICAL.over_a_placeholder	OK	0x00000000	-	placeholder=00000000 status=00000000 address=kept size=20000 | VirtualQuery: State=2000 Protect=0 AllocationProtect=4 Type=20000 RegionSize=20000
+q1440.phys.NtAllocateVirtualMemoryEx.RESERVE_REPLACE_PLACEHOLDER.over_a_placeholder	OK	0x00000000	-	placeholder=00000000 status=00000000 address=kept size=20000 | VirtualQuery: State=2000 Protect=0 AllocationProtect=4 Type=20000 RegionSize=20000
+q1440.phys.NtAllocateVirtualMemoryEx.RESERVE_COMMIT_REPLACE_PLACEHOLDER_PHYSICAL.over_a_placeholder	OK	0xC000000D	-	placeholder=00000000 status=C000000D address=kept size=20000 | VirtualQuery: State=2000 Protect=0 AllocationProtect=1 Type=20000 RegionSize=20000
+q1440.phys.NtAllocateVirtualMemoryEx.RESERVE_REPLACE_PLACEHOLDER_PHYSICAL.no_placeholder	OK	0xC0000018	-	status=C0000018 address=kept size=20000
+q1440.phys.NtAllocateVirtualMemoryEx.RESERVE_PHYSICAL.free_memory	OK	0x00000000	-	status=00000000 address=set size=20000 | VirtualQuery: State=2000 Protect=0 AllocationProtect=4 Type=20000 RegionSize=20000
+q1440.phys.NtAllocateVirtualMemoryEx.RESERVE_RESERVE_PLACEHOLDER_PHYSICAL.free_memory	OK	0xC000000D	-	status=C000000D address=kept size=20000
+q1440.phys.end	INFO	-	-	starts=7
+q1440.raise.NtRaiseException.flags_as_captured	OK	0x00000000	-	captured_flags=10000F flags_given=10000F | went_on_where_the_context_says handler_calls=1 ContextFlags_in_the_handler=10005F(40h_set) the_handler_got_the_same_CONTEXT=0
+q1440.raise.NtRaiseException.with_40h.CC_behind_the_CONTEXT	OK	0x00000000	-	captured_flags=10000F flags_given=10004F | the_call_came_back_with=C000000D handler_calls=0 ContextFlags_in_the_handler=0 the_handler_got_the_same_CONTEXT=0
+q1440.raise.NtRaiseException.with_40h.zeros_behind_the_CONTEXT	OK	0x00000000	-	captured_flags=10000F flags_given=10004F | the_call_came_back_with=C000000D handler_calls=0 ContextFlags_in_the_handler=0 the_handler_got_the_same_CONTEXT=0
+q1440.raise.NtRaiseException.with_40h.made_by_InitializeContext	OK	0x00000000	-	InitializeContext=1 captured_flags=10000F flags_given=10004F | went_on_where_the_context_says handler_calls=1 ContextFlags_in_the_handler=10005F(40h_set) the_handler_got_the_same_CONTEXT=0
+q1440.raise.RaiseException	OK	0x00000000	-	the_call_came_back handler_calls=1 ContextFlags_in_the_handler=10004F(40h_set) the_handler_got_the_same_CONTEXT=0
+q1440.raise.access_violation	OK	0x00000000	-	 handler_calls=1 ContextFlags_in_the_handler=10005F(40h_set) the_handler_got_the_same_CONTEXT=0
+q1440.raise.end	INFO	-	-	starts=7

@@ -1,0 +1,62 @@
+#oracle v2 suite=q1440exc2 ptr=4 groups=4
+q1440.unwind.x64_only	SKIP:x64 only	-	-	-
+q1440.unwind.end	INFO	-	-	starts=1
+q1440.walk.x64_only	SKIP:x64 only	-	-	-
+q1440.walk.end	INFO	-	-	starts=1
+q1440.insn.processor	OK	0x00000000	-	AVX2=1 AVX512F=0 enabled features=807
+q1440.insn.denormal.mulss.all_unmasked	OK	0x00000000	-	(code at +36) code=C00002B5 flags=0 parameters=2 0 2 address=+44 ip=+44 mxcsr=2
+q1440.insn.denormal.mulss.only_denormal_unmasked	OK	0x00000000	-	(code at +36) code=C00002B5 flags=0 parameters=2 0 1E82 address=+44 ip=+44 mxcsr=1E82
+q1440.insn.denormal.mulsd.all_unmasked	OK	0x00000000	-	(code at +36) code=C00002B5 flags=0 parameters=2 0 2 address=+44 ip=+44 mxcsr=2
+q1440.insn.denormal.fmul.all_unmasked	OK	0x00000000	-	(code at +36) code=C0000090 flags=0 parameters=1 0 address=+45 ip=+45 x87 status=B882 control=340
+q1440.insn.denormal.fmul.only_denormal_unmasked	OK	0x00000000	-	(code at +36) code=C0000090 flags=0 parameters=1 0 address=+45 ip=+45 x87 status=B882 control=37D
+q1440.insn.denormal.fld	OK	0x00000000	-	(code at +36) code=C0000090 flags=0 parameters=1 0 address=+42 ip=+42 x87 status=B882 control=340
+q1440.insn.zero_divide.divss	OK	0x00000000	-	(code at +36) code=C00002B5 flags=0 parameters=2 0 4 address=+47 ip=+47 mxcsr=4
+q1440.insn.zero_divide.fdiv_fwait	OK	0x00000000	-	(code at +36) code=C000008E flags=0 parameters=1 0 address=+45 ip=+45 x87 status=B884 control=340
+q1440.insn.zero_divide.fdiv_nop_nop_fwait	OK	0x00000000	-	(code at +36) code=C000008E flags=0 parameters=1 0 address=+47 ip=+47 x87 status=B884 control=340
+q1440.insn.zero_divide.fdiv_nop_fld1	OK	0x00000000	-	(code at +36) code=C000008E flags=0 parameters=1 0 address=+46 ip=+46 x87 status=B884 control=340
+q1440.insn.invalid.fldz_fdiv_fwait	OK	0x00000000	-	(code at +36) code=C0000090 flags=0 parameters=1 0 address=+44 ip=+44 x87 status=B881 control=340
+q1440.insn.lock_ud2	OK	0x00000000	-	(code at +36) code=C000001D flags=0 parameters=0 address=+36 ip=+36
+q1440.insn.lock_nop	OK	0x00000000	-	(code at +36) code=C000001D flags=0 parameters=0 address=+36 ip=+36
+q1440.insn.lock_mov_eax_eax	OK	0x00000000	-	(code at +36) code=C000001D flags=0 parameters=0 address=+36 ip=+36
+q1440.insn.lock_add_eax_eax	OK	0x00000000	-	(code at +36) code=C000001D flags=0 parameters=0 address=+36 ip=+36
+q1440.insn.lock_pause	OK	0x00000000	-	(code at +36) code=C000001D flags=0 parameters=0 address=+36 ip=+36
+q1440.insn.int_3_two_bytes	OK	0x00000000	-	(code at +36) code=80000003 flags=0 parameters=1 0 address=+37 ip=+37
+q1440.insn.int3_one_byte	OK	0x00000000	-	(code at +36) code=80000003 flags=0 parameters=1 0 address=+36 ip=+36
+q1440.insn.ud2	OK	0x00000000	-	(code at +36) code=C000001D flags=0 parameters=0 address=+36 ip=+36
+q1440.insn.rdpmc	OK	0x00000000	-	(code at +36) code=C0000096 flags=0 parameters=0 address=+38 ip=+38
+q1440.insn.xgetbv_5	OK	0x00000000	-	(code at +36) code=C0000005 flags=0 parameters=2 0 FFFFFFFF address=+41 ip=+41
+q1440.insn.xgetbv_1	OK	0x00000000	-	(code at +36) no exception
+q1440.insn.xsetbv_0	OK	0x00000000	-	(code at +36) code=C0000005 flags=0 parameters=2 0 FFFFFFFF address=+42 ip=+42
+q1440.insn.int_80h	OK	0x00000000	-	(code at +36) code=C0000005 flags=0 parameters=2 0 FFFFFFFF address=+36 ip=+36
+q1440.insn.int_21h	OK	0x00000000	-	(code at +36) code=C0000005 flags=0 parameters=2 0 FFFFFFFF address=+36 ip=+36
+q1440.insn.read_FFFFF78000001000	SKIP:the other architecture	-	-	-
+q1440.insn.read_FFFFF78000000000	SKIP:the other architecture	-	-	-
+q1440.insn.read_FFFF800000000000	SKIP:the other architecture	-	-	-
+q1440.insn.read_not_canonical	SKIP:the other architecture	-	-	-
+q1440.insn.write_FFFFF78000001000	SKIP:the other architecture	-	-	-
+q1440.insn.read_7FFE1000	OK	0x00000000	-	(code at +36) code=C0000005 flags=0 parameters=2 0 7FFE1000 address=+36 ip=+36
+q1440.insn.read_C0000000	OK	0x00000000	-	(code at +36) code=C0000005 flags=0 parameters=2 0 C0000000 address=+36 ip=+36
+q1440.insn.context.upper_halves_empty	OK	0x00000000	-	(code at +36) code=C000001D flags=0 parameters=0 address=+39 ip=+39 ContextFlags=1007F CONTEXT_EX all=-716/1124 legacy=-716/716 xstate=88/320 mask=0 compaction=8000000000000004
+q1440.insn.context.ymm0	OK	0x00000000	-	(code at +36) code=C000001D flags=0 parameters=0 address=+40 ip=+40 ContextFlags=1007F CONTEXT_EX all=-716/1072 legacy=-716/716 xstate=36/320 mask=4 compaction=8000000000000004 afterwards=FFFFFFFF
+q1440.insn.context.zmm3	SKIP:the processor has no AVX-512	-	-	-
+q1440.insn.context.zmm16_and_k1	SKIP:x64 only	-	-	-
+q1440.insn.end	INFO	-	-	starts=30
+q1440.exit.RaiseFailFastException.NULL_NULL_0	OK	0x00000000	-	exit code=C0000602
+q1440.exit.RaiseFailFastException.record_E0001234	OK	0x00000000	-	exit code=E0001234
+q1440.exit.RaiseFailFastException.record_E0001234.flag_1	OK	0x00000000	-	exit code=E0001234
+q1440.exit.RaiseFailFastException.NULL_NULL_1	OK	0x00000000	-	exit code=C0000602
+q1440.exit.RaiseFailFastException.context_only	OK	0x00000000	-	exit code=C0000602
+q1440.exit.RaiseFailFastException.record_and_context	OK	0x00000000	-	exit code=E0001234
+q1440.exit.RaiseFailFastException.record_with_code_0	OK	0x00000000	-	exit code=00000000
+q1440.exit.RaiseFailFastException.record_C0000005_noncontinuable	OK	0x00000000	-	exit code=C0000005
+q1440.exit.vectored_handler_always_faults.access_violation	OK	0x00000000	-	exit code=C0000005
+q1440.exit.vectored_handler_always_faults.RaiseException	OK	0x00000000	-	exit code=C00000FD
+q1440.exit.stack_pointer_0.ud2	OK	0x00000000	-	exit code=C000001D
+q1440.exit.stack_pointer_0.int3	OK	0x00000000	-	exit code=4000001F
+q1440.exit.stack_pointer_0.push	OK	0x00000000	-	exit code=C0000005
+q1440.exit.stack_pointer_0.read_of_0	OK	0x00000000	-	exit code=C0000005
+q1440.exit.control.TerminateProcess_C0000602	OK	0x00000000	-	exit code=C0000602
+q1440.exit.control.access_violation	OK	0x00000000	-	exit code=C0000005
+q1440.exit.RaiseFailFastException.record_1234h_not_readable	OK	0x00000000	-	exit code=C0000005
+q1440.exit.RaiseFailFastException.record_C06D007F	OK	0x00000000	-	exit code=C06D007F
+q1440.exit.end	INFO	-	-	starts=1

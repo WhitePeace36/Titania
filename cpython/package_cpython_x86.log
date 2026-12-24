@@ -1,0 +1,24 @@
+D:\a\Titania\Titania\out\cpython\bin\x86: 158 files, 13.7 MB
+
+=== dumpbin /dependents ===
+=== _asyncio.pyd: python313.dll VCRUNTIME140.dll api-ms-win-crt-runtime-l1-1-0.dll KERNEL32.dll
+=== _ctypes_test.pyd: OLEAUT32.dll python313.dll VCRUNTIME140.dll api-ms-win-crt-string-l1-1-0.dll api-ms-win-crt-stdio-l1-1-0.dll api-ms-win-crt-utility-l1-1-0.dll api-ms-win-crt-heap-l1-1-0.dll api-ms-win-crt-runtime-l1-1-0.dll KERNEL32.dll api-ms-win-crt-math-l1-1-0.dll
+=== _ctypes.pyd: libffi-8.dll ole32.dll OLEAUT32.dll KERNEL32.dll python313.dll VCRUNTIME140.dll api-ms-win-crt-stdio-l1-1-0.dll api-ms-win-crt-runtime-l1-1-0.dll api-ms-win-crt-string-l1-1-0.dll
+=== _multiprocessing.pyd: WS2_32.dll KERNEL32.dll python313.dll VCRUNTIME140.dll api-ms-win-crt-runtime-l1-1-0.dll
+=== _overlapped.pyd: WS2_32.dll KERNEL32.dll python313.dll VCRUNTIME140.dll api-ms-win-crt-string-l1-1-0.dll api-ms-win-crt-runtime-l1-1-0.dll
+=== _queue.pyd: python313.dll VCRUNTIME140.dll api-ms-win-crt-runtime-l1-1-0.dll KERNEL32.dll
+=== _socket.pyd: WS2_32.dll IPHLPAPI.DLL RPCRT4.dll KERNEL32.dll python313.dll VCRUNTIME140.dll api-ms-win-crt-runtime-l1-1-0.dll api-ms-win-crt-stdio-l1-1-0.dll
+=== _testbuffer.pyd: python313.dll VCRUNTIME140.dll api-ms-win-crt-runtime-l1-1-0.dll KERNEL32.dll
+=== _testcapi.pyd: python313.dll VCRUNTIME140.dll api-ms-win-crt-stdio-l1-1-0.dll api-ms-win-crt-runtime-l1-1-0.dll KERNEL32.dll
+=== _testinternalcapi.pyd: KERNEL32.dll python313.dll VCRUNTIME140.dll api-ms-win-crt-runtime-l1-1-0.dll
+=== _testlimitedcapi.pyd: python313.dll VCRUNTIME140.dll api-ms-win-crt-runtime-l1-1-0.dll api-ms-win-crt-heap-l1-1-0.dll api-ms-win-crt-string-l1-1-0.dll KERNEL32.dll
+=== _wmi.pyd: PROPSYS.dll OLEAUT32.dll KERNEL32.dll python313.dll VCRUNTIME140.dll api-ms-win-crt-string-l1-1-0.dll api-ms-win-crt-heap-l1-1-0.dll api-ms-win-crt-runtime-l1-1-0.dll ole32.dll
+=== libffi-8.dll: KERNEL32.dll VCRUNTIME140.dll api-ms-win-crt-runtime-l1-1-0.dll
+=== python.exe: python313.dll VCRUNTIME140.dll api-ms-win-crt-runtime-l1-1-0.dll api-ms-win-crt-math-l1-1-0.dll api-ms-win-crt-stdio-l1-1-0.dll api-ms-win-crt-locale-l1-1-0.dll api-ms-win-crt-heap-l1-1-0.dll KERNEL32.dll
+=== python3.dll: 
+=== python313.dll: VERSION.dll WS2_32.dll api-ms-win-core-path-l1-1-0.dll bcrypt.dll ADVAPI32.dll KERNEL32.dll VCRUNTIME140.dll api-ms-win-crt-stdio-l1-1-0.dll api-ms-win-crt-environment-l1-1-0.dll api-ms-win-crt-string-l1-1-0.dll api-ms-win-crt-heap-l1-1-0.dll api-ms-win-crt-runtime-l1-1-0.dll api-ms-win-crt-locale-l1-1-0.dll api-ms-win-crt-convert-l1-1-0.dll api-ms-win-crt-math-l1-1-0.dll api-ms-win-crt-time-l1-1-0.dll api-ms-win-crt-process-l1-1-0.dll api-ms-win-crt-conio-l1-1-0.dll api-ms-win-crt-filesystem-l1-1-0.dll
+=== select.pyd: WS2_32.dll python313.dll VCRUNTIME140.dll api-ms-win-crt-runtime-l1-1-0.dll KERNEL32.dll
+=== unicodedata.pyd: python313.dll VCRUNTIME140.dll api-ms-win-crt-stdio-l1-1-0.dll api-ms-win-crt-runtime-l1-1-0.dll api-ms-win-crt-string-l1-1-0.dll KERNEL32.dll
+=== vcruntime140.dll: api-ms-win-crt-runtime-l1-1-0.dll api-ms-win-crt-heap-l1-1-0.dll api-ms-win-crt-string-l1-1-0.dll api-ms-win-crt-stdio-l1-1-0.dll api-ms-win-crt-convert-l1-1-0.dll KERNEL32.dll
+
+bin/x86: 13.1 MB

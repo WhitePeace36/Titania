@@ -1,0 +1,47 @@
+#oracle v2 suite=q1440ldap ptr=4 groups=6
+q1440.ldap_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.ldap_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.ldap_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.ldap_env.end	INFO	-	-	starts=1
+q1440.timeout.ldap_search_stW.1_s.answer_comes.compare_at_once	OK	0	kept	bind=0 after_about_0.0_s then compare=6/6 (6 is true) first_took_about_0_s connections=1 server_saw: c1:bind c1:search c1:compare c1:compare
+q1440.timeout.ldap_search_stW.1_s.answer_comes.compare_after_1_s	OK	0	kept	bind=0 after_about_0.0_s then compare=6/6 (6 is true) first_took_about_0_s connections=1 server_saw: c1:bind c1:search c1:compare c1:compare
+q1440.timeout.ldap_search_stW.1_s.no_answer.compare_at_once	OK	85	kept	bind=0 after_about_1.0_s then compare=6/6 (6 is true) first_took_about_0_s connections=1 server_saw: c1:bind c1:search c1:abandon c1:compare c1:compare
+q1440.timeout.ldap_search_stW.1_s.no_answer.compare_after_1_s	OK	85	kept	bind=0 after_about_1.0_s then compare=6/6 (6 is true) first_took_about_0_s connections=1 server_saw: c1:bind c1:search c1:abandon c1:compare c1:compare
+q1440.timeout.ldap_search_stW.1_s.6_bytes_rest_after_1.8_s.compare_at_once	OK	85	kept	bind=0 after_about_1.0_s then compare=6/6 (6 is true) first_took_about_1_s connections=1 server_saw: c1:bind c1:search c1:abandon c1:compare c1:compare
+q1440.timeout.ldap_search_stW.1_s.6_bytes_rest_after_1.8_s.compare_after_1_s	OK	85	kept	bind=0 after_about_1.0_s then compare=6/6 (6 is true) first_took_about_0_s connections=1 server_saw: c1:bind c1:search c1:abandon c1:compare c1:compare
+q1440.timeout.ldap_search_stW.1_s.2_bytes_every_0.5_s.compare_at_once	OK	85	kept	bind=0 after_about_1.0_s then compare=6/6 (6 is true) first_took_about_2_s connections=1 server_saw: c1:bind c1:search c1:abandon c1:compare c1:compare
+q1440.timeout.ldap_search_stW.1_s.2_bytes_every_0.5_s.compare_after_1_s	OK	85	kept	bind=0 after_about_1.0_s then compare=6/6 (6 is true) first_took_about_1_s connections=1 server_saw: c1:bind c1:search c1:abandon c1:compare c1:compare
+q1440.timeout.ldap_search_stW.1_s.6_bytes_then_nothing.compare_at_once	TIMEOUT	-	-	-
+q1440.timeout.ldap_search_stW.1_s.6_bytes_then_nothing.compare_after_1_s	TIMEOUT	-	-	-
+q1440.timeout.end	INFO	-	-	starts=11
+q1440.tls.ldap_start_tls_sW.refused_by_the_server	OK	80	kept	bind=0 id=0 server_code=2 result=0 connections=1 then compare=6/6 connections=1 server_saw: c1:bind c1:extended c1:compare c1:compare
+q1440.tls.ldap_start_tls_sW.garbage_for_the_hello	OK	82	kept	bind=0 id=0 server_code=0 result=0 connections=1 then compare=81/81 connections=1 server_saw: c1:bind c1:extended c1:hello_yes
+q1440.tls.ldap_start_tls_sW.closed_after_the_hello	OK	82	kept	bind=0 id=0 server_code=0 result=0 connections=1 then compare=81/81 connections=1 server_saw: c1:bind c1:extended c1:hello_yes c1:end
+q1440.tls.ldap_start_tls_sW.bytes_behind_the_answer	OK	82	kept	bind=0 id=0 server_code=0 result=0 connections=1 then compare=81/81 connections=1 server_saw: c1:bind c1:extended c1:hello_yes
+q1440.tls.ldap_start_tls_sW.a_search_outstanding	OK	53	kept	bind=0 id=1 server_code=0 result=0 connections=1 then compare=6/6 connections=1 server_saw: c1:bind c1:search c1:compare c1:compare
+q1440.tls.ldap_start_tls_sW.a_search_outstanding.server_agrees	OK	53	kept	bind=0 id=1 server_code=0 result=0 connections=1 then compare=6/6 connections=1 server_saw: c1:bind c1:search c1:compare c1:compare
+q1440.tls.ldap_start_tls_sW.a_finished_search_not_fetched	OK	53	kept	bind=0 id=1 server_code=0 result=0 connections=1 then compare=6/6 connections=1 server_saw: c1:bind c1:search c1:compare c1:compare
+q1440.tls.end	INFO	-	-	starts=8
+q1440.udp.cldap.search.empty_datagram	OK	81	kept	(-1: cldap_openW failed, -2: not back after 12 s) after_about_0_s server_saw: udp:1_bytes
+q1440.udp.cldap.search.right_answer	OK	0	kept	(-1: cldap_openW failed, -2: not back after 12 s) after_about_0_s server_saw: udp:1_bytes
+q1440.udp.cldap.search.empty_datagram_then_right_answer	OK	81	kept	(-1: cldap_openW failed, -2: not back after 12 s) after_about_0_s server_saw: udp:1_bytes
+q1440.udp.cldap.search.three_wrong_bytes	OK	85	kept	(-1: cldap_openW failed, -2: not back after 12 s) after_about_10_s server_saw: udp:1_bytes udp:1_bytes udp:1_bytes udp:1_bytes udp:1_bytes
+q1440.udp.end	INFO	-	-	starts=5
+q1440.ws.ws.WsWriteMessageStart.second_message	OK	0x00000000	-	first=00000000 second=803D0003 End(first)=00000000 second_now=803D0003 End(second)=80070057 state_afterwards=3
+q1440.ws.ws.WsWriteMessageStart.same_message_twice	OK	0x00000000	-	first=00000000 again=803D0003 End=00000000 state_afterwards=3
+q1440.ws.ws.WsReadMessageStart.second_message.nothing_there	OK	0x00000000	-	first=waits second=803D0003 peer_sends=00000000 first_now=00000000 second_now=803D0003 state_afterwards=3
+q1440.ws.ws.WsReadMessageStart.second_message.first_is_read	OK	0x00000000	-	peer_sends=00000000,00000000 first=00000000 second=803D0003 End(first)=803D0000 second_now=803D0003 state_afterwards=3
+q1440.ws.ws.WsWriteMessageEnd.on_another_channel	OK	0x00000000	-	Start(channel_1)=00000000 End(channel_2)=80070057 End(channel_1)=00000000 state_afterwards=3
+q1440.ws.ws.WsReadMessageEnd.on_another_channel	OK	0x00000000	-	peer_sends=00000000 Start(channel_1)=00000000 End(channel_2)=80070057 End(channel_1)=803D0000 state_afterwards=3
+q1440.ws.ws.WsSendMessage.during_a_bare_write	OK	0x00000000	-	Start=00000000 WsSendMessage=803D0003 WsAbandonMessage=00000000 WsSendMessage_now=803D0003 state_afterwards=3
+q1440.ws.ws.WsReceiveMessage.receive_timeout_500	OK	0x00000000	-	receive=803D0006 result=803D0006 after_about_0_s state=4 a_second_receive=803D0001 send=803D0001 state_afterwards=4
+q1440.ws.ws.WsWriteMessageStart.during_a_waiting_read	OK	0x00000000	-	read_start=waits write_start=00000000 write_end=00000000 state_afterwards=3
+q1440.ws.ws.WsSendMessage.two_threads	OK	0x00000000	-	threads_done=1 some_sent=1 some_refused=1 last_error=803D0003 everything_sent_arrived=1 state_afterwards=3
+q1440.ws.ws.timeout_1000.open.peer_silent	OK	0x803D0006	-	(WsOpenChannel) after_about_1_s WsReadMessageStart=7FFFFFFF after_about_0_s state=0
+q1440.ws.ws.timeout_1000.receive.nothing_comes	OK	0x00000000	-	(WsOpenChannel) after_about_0_s WsReadMessageStart=803D0006 after_about_1_s state=4
+q1440.ws.ws.timeout_1000.receive.2_bytes_every_0.4_s	OK	0x00000000	-	(WsOpenChannel) after_about_0_s WsReadMessageStart=803D0006 after_about_1_s state=4
+q1440.ws.ws.timeout_1000.receive.stops_in_the_message	OK	0x00000000	-	(WsOpenChannel) after_about_0_s WsReadMessageStart=803D0006 after_about_1_s state=4
+q1440.ws.end	INFO	-	-	starts=15
+q1440.unbind.ldap_unbind.while_ldap_search_s_waits	OK	0	kept	(-1: not back after 6 s) bind=0 back_after_about_0_ms the_waiting_call=88
+q1440.unbind.ldap_unbind.while_ldap_result_waits	TIMEOUT	-	-	-
+q1440.unbind.end	TIMEOUT	-	-	the group's time is over

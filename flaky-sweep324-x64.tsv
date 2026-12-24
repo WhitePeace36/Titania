@@ -1,0 +1,21 @@
+1	q1440.bare.msvcrt.strtol base1	OK	0x00000000	-	0 e22 h0 "" 2:<e4><b2><cc>B<f6><7f>$$
+2	q1440.bare.msvcrt.strtol base1	OK	0x00000000	-	0 e22 h0 "" 2:<e4><b2><f9><11><f6><7f>$$
+3	q1440.bare.msvcrt.strtol base1	OK	0x00000000	-	0 e22 h0 "" 2:<e4><b2>V*<f7><7f>$$
+1	q1440.bare.msvcrt.wcstol base1	OK	0x00000000	-	0 e22 h0 "" 2:<b2ea><42cc><7ff6>$
+2	q1440.bare.msvcrt.wcstol base1	OK	0x00000000	-	0 e22 h0 "" 2:<b2ea><11f9><7ff6>$
+3	q1440.bare.msvcrt.wcstol base1	OK	0x00000000	-	0 e22 h0 "" 2:<b2ea><2a56><7ff7>$
+1	q1440.p3._mktemp_s ok	OK	0x00000000	-	m 0 e-1 h0 "aa08416$" | u 0 e-1 h0 "aa08416$"
+2	q1440.p3._mktemp_s ok	OK	0x00000000	-	m 0 e-1 h0 "aa01496$" | u 0 e-1 h0 "aa01496$"
+3	q1440.p3._mktemp_s ok	OK	0x00000000	-	m 0 e-1 h0 "aa04836$" | u 0 e-1 h0 "aa04836$"
+1	q1440.p3.strtok_s ok	OK	0x00000000	-	m 0 e-1 h0 "a$b$" 2:<c2><d2><c5>/<f6><7f>$$ | u 0 e-1 h0 "a$b$" 2:<c2><d3><c5>/<f6><7f>$$
+2	q1440.p3.strtok_s ok	OK	0x00000000	-	m 0 e-1 h0 "a$b$" 2:<c2><d2><86><c3><f6><7f>$$ | u 0 e-1 h0 "a$b$" 2:<c2><d3><86><c3><f6><7f>$$
+3	q1440.p3.strtok_s ok	OK	0x00000000	-	m 0 e-1 h0 "a$b$" 2:<c2><d2>P<3><f7><7f>$$ | u 0 e-1 h0 "a$b$" 2:<c2><d3>P<3><f7><7f>$$
+1	q1440.p3.strtol base1	OK	0x00000000	-	m 0 e22 h0 "" 2:<e4><b2><c4>/<f6><7f>$$ | u 0 e22 h1 "" 2:<e4><b2><c4>/<f6><7f>$$
+2	q1440.p3.strtol base1	OK	0x00000000	-	m 0 e22 h0 "" 2:<e4><b2><85><c3><f6><7f>$$ | u 0 e22 h1 "" 2:<e4><b2><85><c3><f6><7f>$$
+3	q1440.p3.strtol base1	OK	0x00000000	-	m 0 e22 h0 "" 2:<e4><b2>O<3><f7><7f>$$ | u 0 e22 h1 "" 2:<e4><b2>O<3><f7><7f>$$
+1	q1440.p3.wcstok_s ok	OK	0x00000000	-	m 0 e-1 h0 "a$b$" 2:<d2c4><2fc5><7ff6>$ | u 0 e-1 h0 "a$b$" 2:<d3c4><2fc5><7ff6>$
+2	q1440.p3.wcstok_s ok	OK	0x00000000	-	m 0 e-1 h0 "a$b$" 2:<d2c4><c386><7ff6>$ | u 0 e-1 h0 "a$b$" 2:<d3c4><c386><7ff6>$
+3	q1440.p3.wcstok_s ok	OK	0x00000000	-	m 0 e-1 h0 "a$b$" 2:<d2c4><350><7ff7>$ | u 0 e-1 h0 "a$b$" 2:<d3c4><350><7ff7>$
+1	q1440.p3.wcstol base1	OK	0x00000000	-	m 0 e22 h0 "" 2:<b2ea><2fc4><7ff6>$ | u 0 e22 h1 "" 2:<b2ea><2fc4><7ff6>$
+2	q1440.p3.wcstol base1	OK	0x00000000	-	m 0 e22 h0 "" 2:<b2ea><c385><7ff6>$ | u 0 e22 h1 "" 2:<b2ea><c385><7ff6>$
+3	q1440.p3.wcstol base1	OK	0x00000000	-	m 0 e22 h0 "" 2:<b2ea><34f><7ff7>$ | u 0 e22 h1 "" 2:<b2ea><34f><7ff7>$

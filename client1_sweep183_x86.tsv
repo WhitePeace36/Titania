@@ -1,0 +1,996 @@
+#oracle v2 suite=q1440set ptr=4 groups=8
+q1440.open.nodir\x\.no_option.SUPERSEDE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x\.no_option.OPEN	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x\.no_option.CREATE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x\.no_option.OPEN_IF	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x\.no_option.OVERWRITE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x\.no_option.OVERWRITE_IF	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x\.DIRECTORY_FILE.SUPERSEDE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x\.DIRECTORY_FILE.OPEN	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x\.DIRECTORY_FILE.CREATE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x\.DIRECTORY_FILE.OPEN_IF	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x\.DIRECTORY_FILE.OVERWRITE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x\.DIRECTORY_FILE.OVERWRITE_IF	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x\.NON_DIRECTORY_FILE.SUPERSEDE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x\.NON_DIRECTORY_FILE.OPEN	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x\.NON_DIRECTORY_FILE.CREATE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x\.NON_DIRECTORY_FILE.OPEN_IF	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x\.NON_DIRECTORY_FILE.OVERWRITE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x\.NON_DIRECTORY_FILE.OVERWRITE_IF	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x.no_option.SUPERSEDE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x.no_option.OPEN	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x.no_option.CREATE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x.no_option.OPEN_IF	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x.no_option.OVERWRITE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x.no_option.OVERWRITE_IF	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x.DIRECTORY_FILE.SUPERSEDE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x.DIRECTORY_FILE.OPEN	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x.DIRECTORY_FILE.CREATE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x.DIRECTORY_FILE.OPEN_IF	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x.DIRECTORY_FILE.OVERWRITE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x.DIRECTORY_FILE.OVERWRITE_IF	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x.NON_DIRECTORY_FILE.SUPERSEDE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x.NON_DIRECTORY_FILE.OPEN	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x.NON_DIRECTORY_FILE.CREATE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x.NON_DIRECTORY_FILE.OPEN_IF	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x.NON_DIRECTORY_FILE.OVERWRITE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nodir\x.NON_DIRECTORY_FILE.OVERWRITE_IF	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nothing\.no_option.SUPERSEDE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nothing\.no_option.OPEN	OK	0xC0000034	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nothing\.no_option.CREATE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nothing\.no_option.OPEN_IF	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nothing\.no_option.OVERWRITE	OK	0xC0000034	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nothing\.no_option.OVERWRITE_IF	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nothing\.DIRECTORY_FILE.SUPERSEDE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nothing\.DIRECTORY_FILE.OPEN	OK	0xC0000034	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nothing\.DIRECTORY_FILE.CREATE	OK	0x00000000	-	status block 00000000/2; target made=0
+q1440.open.nothing\.DIRECTORY_FILE.OPEN_IF	OK	0x00000000	-	status block 00000000/2; target made=0
+q1440.open.nothing\.DIRECTORY_FILE.OVERWRITE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nothing\.DIRECTORY_FILE.OVERWRITE_IF	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nothing\.NON_DIRECTORY_FILE.SUPERSEDE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nothing\.NON_DIRECTORY_FILE.OPEN	OK	0xC0000034	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nothing\.NON_DIRECTORY_FILE.CREATE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nothing\.NON_DIRECTORY_FILE.OPEN_IF	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nothing\.NON_DIRECTORY_FILE.OVERWRITE	OK	0xC0000034	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.nothing\.NON_DIRECTORY_FILE.OVERWRITE_IF	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\.no_option.SUPERSEDE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\.no_option.OPEN	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\.no_option.CREATE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\.no_option.OPEN_IF	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\.no_option.OVERWRITE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\.no_option.OVERWRITE_IF	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\.DIRECTORY_FILE.SUPERSEDE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\.DIRECTORY_FILE.OPEN	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\.DIRECTORY_FILE.CREATE	OK	0xC0000035	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\.DIRECTORY_FILE.OPEN_IF	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\.DIRECTORY_FILE.OVERWRITE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\.DIRECTORY_FILE.OVERWRITE_IF	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\.NON_DIRECTORY_FILE.SUPERSEDE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\.NON_DIRECTORY_FILE.OPEN	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\.NON_DIRECTORY_FILE.CREATE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\.NON_DIRECTORY_FILE.OPEN_IF	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\.NON_DIRECTORY_FILE.OVERWRITE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\.NON_DIRECTORY_FILE.OVERWRITE_IF	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\.no_option.SUPERSEDE	OK	0xC0000035	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\.no_option.OPEN	OK	0x00000000	-	status block 00000000/1; target made=0
+q1440.open.dir\.no_option.CREATE	OK	0xC0000035	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\.no_option.OPEN_IF	OK	0x00000000	-	status block 00000000/1; target made=0
+q1440.open.dir\.no_option.OVERWRITE	OK	0xC0000035	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\.no_option.OVERWRITE_IF	OK	0xC0000035	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\.DIRECTORY_FILE.SUPERSEDE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\.DIRECTORY_FILE.OPEN	OK	0x00000000	-	status block 00000000/1; target made=0
+q1440.open.dir\.DIRECTORY_FILE.CREATE	OK	0xC0000035	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\.DIRECTORY_FILE.OPEN_IF	OK	0x00000000	-	status block 00000000/1; target made=0
+q1440.open.dir\.DIRECTORY_FILE.OVERWRITE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\.DIRECTORY_FILE.OVERWRITE_IF	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\.NON_DIRECTORY_FILE.SUPERSEDE	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\.NON_DIRECTORY_FILE.OPEN	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\.NON_DIRECTORY_FILE.CREATE	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\.NON_DIRECTORY_FILE.OPEN_IF	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\.NON_DIRECTORY_FILE.OVERWRITE	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\.NON_DIRECTORY_FILE.OVERWRITE_IF	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dirlink\.no_option.SUPERSEDE	OK	0xC0000035	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dirlink\.no_option.OPEN	OK	0x00000000	-	status block 00000000/1; target made=0
+q1440.open.dirlink\.no_option.CREATE	OK	0xC0000035	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dirlink\.no_option.OPEN_IF	OK	0x00000000	-	status block 00000000/1; target made=0
+q1440.open.dirlink\.no_option.OVERWRITE	OK	0xC0000035	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dirlink\.no_option.OVERWRITE_IF	OK	0xC0000035	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dirlink\.DIRECTORY_FILE.SUPERSEDE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dirlink\.DIRECTORY_FILE.OPEN	OK	0x00000000	-	status block 00000000/1; target made=0
+q1440.open.dirlink\.DIRECTORY_FILE.CREATE	OK	0xC0000035	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dirlink\.DIRECTORY_FILE.OPEN_IF	OK	0x00000000	-	status block 00000000/1; target made=0
+q1440.open.dirlink\.DIRECTORY_FILE.OVERWRITE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dirlink\.DIRECTORY_FILE.OVERWRITE_IF	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dirlink\.NON_DIRECTORY_FILE.SUPERSEDE	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dirlink\.NON_DIRECTORY_FILE.OPEN	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dirlink\.NON_DIRECTORY_FILE.CREATE	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dirlink\.NON_DIRECTORY_FILE.OPEN_IF	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dirlink\.NON_DIRECTORY_FILE.OVERWRITE	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dirlink\.NON_DIRECTORY_FILE.OVERWRITE_IF	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.filelink\.no_option.SUPERSEDE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.filelink\.no_option.OPEN	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.filelink\.no_option.CREATE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.filelink\.no_option.OPEN_IF	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.filelink\.no_option.OVERWRITE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.filelink\.no_option.OVERWRITE_IF	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.filelink\.DIRECTORY_FILE.SUPERSEDE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.filelink\.DIRECTORY_FILE.OPEN	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.filelink\.DIRECTORY_FILE.CREATE	OK	0xC0000035	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.filelink\.DIRECTORY_FILE.OPEN_IF	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.filelink\.DIRECTORY_FILE.OVERWRITE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.filelink\.DIRECTORY_FILE.OVERWRITE_IF	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.filelink\.NON_DIRECTORY_FILE.SUPERSEDE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.filelink\.NON_DIRECTORY_FILE.OPEN	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.filelink\.NON_DIRECTORY_FILE.CREATE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.filelink\.NON_DIRECTORY_FILE.OPEN_IF	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.filelink\.NON_DIRECTORY_FILE.OVERWRITE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.filelink\.NON_DIRECTORY_FILE.OVERWRITE_IF	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop\.no_option.SUPERSEDE	OK	0xC0000280	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop\.no_option.OPEN	OK	0xC0000280	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop\.no_option.CREATE	OK	0xC0000280	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop\.no_option.OPEN_IF	OK	0xC0000280	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop\.no_option.OVERWRITE	OK	0xC0000280	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop\.no_option.OVERWRITE_IF	OK	0xC0000280	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop\.DIRECTORY_FILE.SUPERSEDE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop\.DIRECTORY_FILE.OPEN	OK	0xC0000280	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop\.DIRECTORY_FILE.CREATE	OK	0xC0000280	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop\.DIRECTORY_FILE.OPEN_IF	OK	0xC0000280	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop\.DIRECTORY_FILE.OVERWRITE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop\.DIRECTORY_FILE.OVERWRITE_IF	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop\.NON_DIRECTORY_FILE.SUPERSEDE	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop\.NON_DIRECTORY_FILE.OPEN	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop\.NON_DIRECTORY_FILE.CREATE	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop\.NON_DIRECTORY_FILE.OPEN_IF	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop\.NON_DIRECTORY_FILE.OVERWRITE	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop\.NON_DIRECTORY_FILE.OVERWRITE_IF	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop.no_option.SUPERSEDE	OK	0xC0000280	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop.no_option.OPEN	OK	0xC0000280	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop.no_option.CREATE	OK	0xC0000280	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop.no_option.OPEN_IF	OK	0xC0000280	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop.no_option.OVERWRITE	OK	0xC0000280	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop.no_option.OVERWRITE_IF	OK	0xC0000280	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop.DIRECTORY_FILE.SUPERSEDE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop.DIRECTORY_FILE.OPEN	OK	0xC0000280	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop.DIRECTORY_FILE.CREATE	OK	0xC0000280	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop.DIRECTORY_FILE.OPEN_IF	OK	0xC0000280	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop.DIRECTORY_FILE.OVERWRITE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop.DIRECTORY_FILE.OVERWRITE_IF	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop.NON_DIRECTORY_FILE.SUPERSEDE	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop.NON_DIRECTORY_FILE.OPEN	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop.NON_DIRECTORY_FILE.CREATE	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop.NON_DIRECTORY_FILE.OPEN_IF	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop.NON_DIRECTORY_FILE.OVERWRITE	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.loop.NON_DIRECTORY_FILE.OVERWRITE_IF	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling\.no_option.SUPERSEDE	OK	0x00000000	-	status block 00000000/2; target made=1
+q1440.open.dangling\.no_option.OPEN	OK	0xC0000034	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling\.no_option.CREATE	OK	0x00000000	-	status block 00000000/2; target made=1
+q1440.open.dangling\.no_option.OPEN_IF	OK	0x00000000	-	status block 00000000/2; target made=1
+q1440.open.dangling\.no_option.OVERWRITE	OK	0xC0000034	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling\.no_option.OVERWRITE_IF	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling\.DIRECTORY_FILE.SUPERSEDE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling\.DIRECTORY_FILE.OPEN	OK	0xC0000034	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling\.DIRECTORY_FILE.CREATE	OK	0x00000000	-	status block 00000000/2; target made=1
+q1440.open.dangling\.DIRECTORY_FILE.OPEN_IF	OK	0x00000000	-	status block 00000000/2; target made=1
+q1440.open.dangling\.DIRECTORY_FILE.OVERWRITE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling\.DIRECTORY_FILE.OVERWRITE_IF	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling\.NON_DIRECTORY_FILE.SUPERSEDE	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling\.NON_DIRECTORY_FILE.OPEN	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling\.NON_DIRECTORY_FILE.CREATE	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling\.NON_DIRECTORY_FILE.OPEN_IF	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling\.NON_DIRECTORY_FILE.OVERWRITE	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling\.NON_DIRECTORY_FILE.OVERWRITE_IF	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling.no_option.SUPERSEDE	OK	0x00000000	-	status block 00000000/2; target made=1
+q1440.open.dangling.no_option.OPEN	OK	0xC0000034	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling.no_option.CREATE	OK	0x00000000	-	status block 00000000/2; target made=1
+q1440.open.dangling.no_option.OPEN_IF	OK	0x00000000	-	status block 00000000/2; target made=1
+q1440.open.dangling.no_option.OVERWRITE	OK	0xC0000034	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling.no_option.OVERWRITE_IF	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling.DIRECTORY_FILE.SUPERSEDE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling.DIRECTORY_FILE.OPEN	OK	0xC0000034	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling.DIRECTORY_FILE.CREATE	OK	0x00000000	-	status block 00000000/2; target made=1
+q1440.open.dangling.DIRECTORY_FILE.OPEN_IF	OK	0x00000000	-	status block 00000000/2; target made=1
+q1440.open.dangling.DIRECTORY_FILE.OVERWRITE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling.DIRECTORY_FILE.OVERWRITE_IF	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling.NON_DIRECTORY_FILE.SUPERSEDE	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling.NON_DIRECTORY_FILE.OPEN	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling.NON_DIRECTORY_FILE.CREATE	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling.NON_DIRECTORY_FILE.OPEN_IF	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling.NON_DIRECTORY_FILE.OVERWRITE	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dangling.NON_DIRECTORY_FILE.OVERWRITE_IF	OK	0xC00000BA	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\x\.no_option.SUPERSEDE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\x\.no_option.OPEN	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\x\.no_option.CREATE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\x\.no_option.OPEN_IF	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\x\.no_option.OVERWRITE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\x\.no_option.OVERWRITE_IF	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\x\.DIRECTORY_FILE.SUPERSEDE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\x\.DIRECTORY_FILE.OPEN	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\x\.DIRECTORY_FILE.CREATE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\x\.DIRECTORY_FILE.OPEN_IF	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\x\.DIRECTORY_FILE.OVERWRITE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\x\.DIRECTORY_FILE.OVERWRITE_IF	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\x\.NON_DIRECTORY_FILE.SUPERSEDE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\x\.NON_DIRECTORY_FILE.OPEN	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\x\.NON_DIRECTORY_FILE.CREATE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\x\.NON_DIRECTORY_FILE.OPEN_IF	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\x\.NON_DIRECTORY_FILE.OVERWRITE	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.file\x\.NON_DIRECTORY_FILE.OVERWRITE_IF	OK	0xC000003A	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\new\.no_option.SUPERSEDE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\new\.no_option.OPEN	OK	0xC0000034	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\new\.no_option.CREATE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\new\.no_option.OPEN_IF	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\new\.no_option.OVERWRITE	OK	0xC0000034	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\new\.no_option.OVERWRITE_IF	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\new\.DIRECTORY_FILE.SUPERSEDE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\new\.DIRECTORY_FILE.OPEN	OK	0xC0000034	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\new\.DIRECTORY_FILE.CREATE	OK	0x00000000	-	status block 00000000/2; target made=0
+q1440.open.dir\new\.DIRECTORY_FILE.OPEN_IF	OK	0x00000000	-	status block 00000000/2; target made=0
+q1440.open.dir\new\.DIRECTORY_FILE.OVERWRITE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\new\.DIRECTORY_FILE.OVERWRITE_IF	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\new\.NON_DIRECTORY_FILE.SUPERSEDE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\new\.NON_DIRECTORY_FILE.OPEN	OK	0xC0000034	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\new\.NON_DIRECTORY_FILE.CREATE	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\new\.NON_DIRECTORY_FILE.OPEN_IF	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\new\.NON_DIRECTORY_FILE.OVERWRITE	OK	0xC0000034	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\new\.NON_DIRECTORY_FILE.OVERWRITE_IF	OK	0xC0000103	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\\.no_option.SUPERSEDE	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\\.no_option.OPEN	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\\.no_option.CREATE	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\\.no_option.OPEN_IF	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\\.no_option.OVERWRITE	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\\.no_option.OVERWRITE_IF	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\\.DIRECTORY_FILE.SUPERSEDE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\\.DIRECTORY_FILE.OPEN	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\\.DIRECTORY_FILE.CREATE	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\\.DIRECTORY_FILE.OPEN_IF	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\\.DIRECTORY_FILE.OVERWRITE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\\.DIRECTORY_FILE.OVERWRITE_IF	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\\.NON_DIRECTORY_FILE.SUPERSEDE	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\\.NON_DIRECTORY_FILE.OPEN	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\\.NON_DIRECTORY_FILE.CREATE	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\\.NON_DIRECTORY_FILE.OPEN_IF	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\\.NON_DIRECTORY_FILE.OVERWRITE	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.dir\\.NON_DIRECTORY_FILE.OVERWRITE_IF	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.bad*name.no_option.SUPERSEDE	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.bad*name.no_option.OPEN	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.bad*name.no_option.CREATE	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.bad*name.no_option.OPEN_IF	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.bad*name.no_option.OVERWRITE	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.bad*name.no_option.OVERWRITE_IF	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.bad*name.DIRECTORY_FILE.SUPERSEDE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.bad*name.DIRECTORY_FILE.OPEN	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.bad*name.DIRECTORY_FILE.CREATE	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.bad*name.DIRECTORY_FILE.OPEN_IF	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.bad*name.DIRECTORY_FILE.OVERWRITE	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.bad*name.DIRECTORY_FILE.OVERWRITE_IF	OK	0xC000000D	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.bad*name.NON_DIRECTORY_FILE.SUPERSEDE	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.bad*name.NON_DIRECTORY_FILE.OPEN	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.bad*name.NON_DIRECTORY_FILE.CREATE	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.bad*name.NON_DIRECTORY_FILE.OPEN_IF	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.bad*name.NON_DIRECTORY_FILE.OVERWRITE	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.bad*name.NON_DIRECTORY_FILE.OVERWRITE_IF	OK	0xC0000033	-	status block untouched 00000000/untouched 0; target made=0
+q1440.open.end	INFO	-	-	starts=1
+q1440.front.InternetExplorer.INPROC_SERVER.STA	OK	0x80040154	-	(CoCreateInstance)
+q1440.front.InternetExplorer.LOCAL_SERVER.STA	OK	0x00000000	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.InternetExplorer.ALL.STA	OK	0x00000000	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.InternetExplorer.LOCAL_SERVER.ENABLE_CLOAKING.STA	OK	0x00000000	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.ShellBrowserWindow.INPROC_SERVER.STA	OK	0x80040154	-	(CoCreateInstance)
+q1440.front.ShellBrowserWindow.LOCAL_SERVER.STA	OK	0x80004005	-	(CoCreateInstance)
+q1440.front.ShellBrowserWindow.ALL.STA	OK	0x80004005	-	(CoCreateInstance)
+q1440.front.ShellBrowserWindow.LOCAL_SERVER.ENABLE_CLOAKING.STA	OK	0x80004005	-	(CoCreateInstance)
+q1440.front.ShellWindows.INPROC_SERVER.STA	OK	0x80040154	-	(CoCreateInstance)
+q1440.front.ShellWindows.LOCAL_SERVER.STA	OK	0x00000000	-	CoCreateInstance=00000000 IClientSecurity=1; with a reserved pointer=80070057
+q1440.front.ShellWindows.ALL.STA	OK	0x00000000	-	CoCreateInstance=00000000 IClientSecurity=1; with a reserved pointer=80070057
+q1440.front.ShellWindows.LOCAL_SERVER.ENABLE_CLOAKING.STA	OK	0x00000000	-	CoCreateInstance=00000000 IClientSecurity=1; with a reserved pointer=80070057
+q1440.front.BackgroundCopyManager.INPROC_SERVER.STA	OK	0x80040154	-	(CoCreateInstance)
+q1440.front.BackgroundCopyManager.LOCAL_SERVER.STA	OK	0x80070057	-	CoCreateInstance=00000000 IClientSecurity=1; with a reserved pointer=80070057
+q1440.front.BackgroundCopyManager.ALL.STA	OK	0x80070057	-	CoCreateInstance=00000000 IClientSecurity=1; with a reserved pointer=80070057
+q1440.front.BackgroundCopyManager.LOCAL_SERVER.ENABLE_CLOAKING.STA	OK	0x80070057	-	CoCreateInstance=00000000 IClientSecurity=1; with a reserved pointer=80070057
+q1440.front.WiaDevMgr2.INPROC_SERVER.STA	OK	0x80040154	-	(CoCreateInstance)
+q1440.front.WiaDevMgr2.LOCAL_SERVER.STA	OK	0x80070057	-	CoCreateInstance=00000000 IClientSecurity=1; with a reserved pointer=80070057
+q1440.front.WiaDevMgr2.ALL.STA	OK	0x80070057	-	CoCreateInstance=00000000 IClientSecurity=1; with a reserved pointer=80070057
+q1440.front.WiaDevMgr2.LOCAL_SERVER.ENABLE_CLOAKING.STA	OK	0x80070057	-	CoCreateInstance=00000000 IClientSecurity=1; with a reserved pointer=80070057
+q1440.front.ApplicationActivationManager.INPROC_SERVER.STA	OK	0x80004002	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.ApplicationActivationManager.LOCAL_SERVER.STA	OK	0x00000000	-	CoCreateInstance=00000000 IClientSecurity=1; with a reserved pointer=80070057
+q1440.front.ApplicationActivationManager.ALL.STA	OK	0x80004002	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.ApplicationActivationManager.LOCAL_SERVER.ENABLE_CLOAKING.STA	OK	0x00000000	-	CoCreateInstance=00000000 IClientSecurity=1; with a reserved pointer=80070057
+q1440.front.TaskScheduler.INPROC_SERVER.STA	OK	0x80004002	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.TaskScheduler.LOCAL_SERVER.STA	OK	0x80040154	-	(CoCreateInstance)
+q1440.front.TaskScheduler.ALL.STA	OK	0x80004002	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.TaskScheduler.LOCAL_SERVER.ENABLE_CLOAKING.STA	OK	0x80040154	-	(CoCreateInstance)
+q1440.front.ShellLink.INPROC_SERVER.STA	OK	0x80004002	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.ShellLink.LOCAL_SERVER.STA	OK	0x80004002	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.ShellLink.ALL.STA	OK	0x80004002	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.ShellLink.LOCAL_SERVER.ENABLE_CLOAKING.STA	OK	0x80004002	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.FileOperation.INPROC_SERVER.STA	OK	0x80004002	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.FileOperation.LOCAL_SERVER.STA	OK	0x00000000	-	CoCreateInstance=00000000 IClientSecurity=1; with a reserved pointer=80070057
+q1440.front.FileOperation.ALL.STA	OK	0x80004002	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.FileOperation.LOCAL_SERVER.ENABLE_CLOAKING.STA	OK	0x00000000	-	CoCreateInstance=00000000 IClientSecurity=1; with a reserved pointer=80070057
+q1440.front.WebBrowser.INPROC_SERVER.STA	OK	0x80004002	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.WebBrowser.LOCAL_SERVER.STA	OK	0x80040154	-	(CoCreateInstance)
+q1440.front.WebBrowser.ALL.STA	OK	0x80004002	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.WebBrowser.LOCAL_SERVER.ENABLE_CLOAKING.STA	OK	0x80040154	-	(CoCreateInstance)
+q1440.front.VirtualDesktopManager.INPROC_SERVER.STA	OK	0x80004002	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.VirtualDesktopManager.LOCAL_SERVER.STA	OK	0x80040154	-	(CoCreateInstance)
+q1440.front.VirtualDesktopManager.ALL.STA	OK	0x80004002	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.VirtualDesktopManager.LOCAL_SERVER.ENABLE_CLOAKING.STA	OK	0x80040154	-	(CoCreateInstance)
+q1440.front.InternetExplorer.LOCAL_SERVER.MTA	OK	0x00000000	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.ShellBrowserWindow.LOCAL_SERVER.MTA	OK	0x80004005	-	(CoCreateInstance)
+q1440.front.ShellWindows.LOCAL_SERVER.MTA	OK	0x00000000	-	CoCreateInstance=00000000 IClientSecurity=1; with a reserved pointer=80070057
+q1440.front.BackgroundCopyManager.LOCAL_SERVER.MTA	OK	0x80070057	-	CoCreateInstance=00000000 IClientSecurity=1; with a reserved pointer=80070057
+q1440.front.WiaDevMgr2.LOCAL_SERVER.MTA	OK	0x80070057	-	CoCreateInstance=00000000 IClientSecurity=1; with a reserved pointer=80070057
+q1440.front.ApplicationActivationManager.LOCAL_SERVER.MTA	OK	0x00000000	-	CoCreateInstance=00000000 IClientSecurity=1; with a reserved pointer=80070057
+q1440.front.TaskScheduler.LOCAL_SERVER.MTA	OK	0x80040154	-	(CoCreateInstance)
+q1440.front.ShellLink.LOCAL_SERVER.MTA	OK	0x80004002	-	CoCreateInstance=00000000 IClientSecurity=0; with a reserved pointer=80070057
+q1440.front.FileOperation.LOCAL_SERVER.MTA	OK	0x00000000	-	CoCreateInstance=00000000 IClientSecurity=1; with a reserved pointer=80070057
+q1440.front.WebBrowser.LOCAL_SERVER.MTA	OK	0x80040154	-	(CoCreateInstance)
+q1440.front.VirtualDesktopManager.LOCAL_SERVER.MTA	OK	0x80040154	-	(CoCreateInstance)
+q1440.front.moniker_new.InternetExplorer	OK	0x00000000	-	CoGetObject=00000000 IClientSecurity=0
+q1440.front.moniker_Elevation_Administrator.InternetExplorer	OK	0x80080017	-	(CoGetObject)
+q1440.front.moniker_new.ShellBrowserWindow	OK	0x80004005	-	(CoGetObject)
+q1440.front.moniker_Elevation_Administrator.ShellBrowserWindow	OK	0x80080017	-	(CoGetObject)
+q1440.front.moniker_new.ShellWindows	OK	0x00000000	-	CoGetObject=00000000 IClientSecurity=1
+q1440.front.moniker_Elevation_Administrator.ShellWindows	OK	0x80080017	-	(CoGetObject)
+q1440.front.moniker_new.BackgroundCopyManager	OK	0x80070057	-	CoGetObject=00000000 IClientSecurity=1
+q1440.front.moniker_Elevation_Administrator.BackgroundCopyManager	OK	0x80080017	-	(CoGetObject)
+q1440.front.moniker_new.WiaDevMgr2	OK	0x80070057	-	CoGetObject=00000000 IClientSecurity=1
+q1440.front.moniker_Elevation_Administrator.WiaDevMgr2	OK	0x80080017	-	(CoGetObject)
+q1440.front.moniker_new.ApplicationActivationManager	OK	0x80004002	-	CoGetObject=00000000 IClientSecurity=0
+q1440.front.moniker_Elevation_Administrator.ApplicationActivationManager	OK	0x80080017	-	(CoGetObject)
+q1440.front.moniker_new.TaskScheduler	OK	0x80004002	-	CoGetObject=00000000 IClientSecurity=0
+q1440.front.moniker_Elevation_Administrator.TaskScheduler	OK	0x80080017	-	(CoGetObject)
+q1440.front.moniker_new.ShellLink	OK	0x80004002	-	CoGetObject=00000000 IClientSecurity=0
+q1440.front.moniker_Elevation_Administrator.ShellLink	OK	0x80080017	-	(CoGetObject)
+q1440.front.moniker_new.FileOperation	OK	0x80004002	-	CoGetObject=00000000 IClientSecurity=0
+q1440.front.moniker_Elevation_Administrator.FileOperation	OK	0x80080017	-	(CoGetObject)
+q1440.front.moniker_new.WebBrowser	OK	0x80004002	-	CoGetObject=00000000 IClientSecurity=0
+q1440.front.moniker_Elevation_Administrator.WebBrowser	OK	0x80080017	-	(CoGetObject)
+q1440.front.moniker_new.VirtualDesktopManager	OK	0x80004002	-	CoGetObject=00000000 IClientSecurity=0
+q1440.front.moniker_Elevation_Administrator.VirtualDesktopManager	OK	0x80080017	-	(CoGetObject)
+q1440.front.end	INFO	-	-	starts=78
+q1440.array.VT_UNKNOWN.SafeArrayDestroyData.Release_looks	OK	0x00000000	-	in Release: pvData=same cLocks=0 bounds=4 own cell=still me next cell=object 1; refs=0,0,0,0
+q1440.array.VT_UNKNOWN.SafeArrayDestroyData.Release_AccessData	OK	0x00000000	-	in Release: AccessData=00000000 pointer=same cLocks=1; refs=0,0,0,0
+q1440.array.VT_UNKNOWN.SafeArrayDestroyData.Release_GetElement	OK	0x00000000	-	in Release: GetElement(1)=00000000 got=object 1; refs=0,1,0,0
+q1440.array.VT_UNKNOWN.SafeArrayDestroyData.Release_Lock	OK	0x00000000	-	in Release: Lock=00000000 cLocks=1 Unlock=00000000; refs=0,0,0,0
+q1440.array.VT_UNKNOWN.SafeArrayDestroyData.Release_Destroy	OK	0x00000000	-	in Release: Destroy=00000000; refs=-1,-1,-1,-1
+q1440.array.VT_UNKNOWN.SafeArrayDestroyData.Release_DestroyData	OK	0x00000000	-	in Release: DestroyData=00000000 pvData=NULL; refs=-1,-1,-1,-1
+q1440.array.VT_UNKNOWN.SafeArrayDestroyData.Release_Redim	OK	0x00000000	-	in Release: Redim=00000000 pvData=other; refs=0,0,-1,-1
+q1440.array.VT_UNKNOWN.SafeArrayDestroyData.Release_raises	OK	0x00000000	-	in Release: raised; refs=0,1,1,1 second Destroy=E0001234 refs=-1,0,0,0
+q1440.array.VT_UNKNOWN.SafeArrayDestroyData.Release_PutElement	OK	0x00000000	-	in Release: PutElement(0,empty)=00000000; refs=-1,0,0,0
+q1440.array.VT_UNKNOWN.SafeArrayDestroy.Release_looks	OK	0x00000000	-	in Release: pvData=same cLocks=0 bounds=4 own cell=still me next cell=object 1; refs=0,0,0,0
+q1440.array.VT_UNKNOWN.SafeArrayDestroy.Release_AccessData	OK	0x00000000	-	in Release: AccessData=00000000 pointer=same cLocks=1; refs=0,0,0,0
+q1440.array.VT_UNKNOWN.SafeArrayDestroy.Release_GetElement	OK	0x00000000	-	in Release: GetElement(1)=00000000 got=object 1; refs=0,1,0,0
+q1440.array.VT_UNKNOWN.SafeArrayDestroy.Release_Lock	OK	0x00000000	-	in Release: Lock=00000000 cLocks=1 Unlock=00000000; refs=0,0,0,0
+q1440.array.VT_UNKNOWN.SafeArrayDestroy.Release_Destroy	CRASH:C0000374	-	-	-
+q1440.array.VT_UNKNOWN.SafeArrayDestroy.Release_DestroyData	OK	0x00000000	-	in Release: DestroyData=00000000 pvData=NULL; refs=-1,-1,-1,-1
+q1440.array.VT_UNKNOWN.SafeArrayDestroy.Release_Redim	OK	0x00000000	-	in Release: Redim=00000000 pvData=other; refs=0,0,-1,-1
+q1440.array.VT_UNKNOWN.SafeArrayDestroy.Release_raises	OK	0x00000000	-	in Release: raised; refs=0,1,1,1 second Destroy=E0001234 refs=-1,0,0,0
+q1440.array.VT_UNKNOWN.SafeArrayDestroy.Release_PutElement	OK	0x00000000	-	in Release: PutElement(0,empty)=00000000; refs=-1,0,0,0
+q1440.array.VT_UNKNOWN.SafeArrayRedim_to_0.Release_looks	OK	0x00000000	-	in Release: pvData=other cLocks=0 bounds=0; refs=0,0,0,0
+q1440.array.VT_UNKNOWN.SafeArrayRedim_to_0.Release_AccessData	OK	0x00000000	-	in Release: AccessData=00000000 pointer=other cLocks=1; refs=0,0,0,0
+q1440.array.VT_UNKNOWN.SafeArrayRedim_to_0.Release_GetElement	OK	0x00000000	-	in Release: GetElement(1)=8002000B got=untouched; refs=0,0,0,0
+q1440.array.VT_UNKNOWN.SafeArrayRedim_to_0.Release_Lock	OK	0x00000000	-	in Release: Lock=00000000 cLocks=1 Unlock=00000000; refs=0,0,0,0
+q1440.array.VT_UNKNOWN.SafeArrayRedim_to_0.Release_Destroy	OK	0x00000000	-	in Release: Destroy=00000000; refs=0,0,0,0
+q1440.array.VT_UNKNOWN.SafeArrayRedim_to_0.Release_DestroyData	OK	0x00000000	-	in Release: DestroyData=00000000 pvData=NULL; refs=0,0,0,0
+q1440.array.VT_UNKNOWN.SafeArrayRedim_to_0.Release_Redim	OK	0x00000000	-	in Release: Redim=00000000 pvData=other; refs=0,0,0,0
+q1440.array.VT_UNKNOWN.SafeArrayRedim_to_0.Release_raises	OK	0x00000000	-	in Release: raised; refs=0,1,1,1 second Destroy=E0001234 refs=0,1,1,1
+q1440.array.VT_UNKNOWN.SafeArrayRedim_to_0.Release_PutElement	OK	0x00000000	-	in Release: PutElement(0,empty)=8002000B; refs=0,0,0,0
+q1440.array.VT_UNKNOWN.VariantClear.Release_looks	OK	0x00000000	-	in Release: pvData=same cLocks=0 bounds=4 own cell=still me next cell=object 1; refs=0,0,0,0
+q1440.array.VT_UNKNOWN.VariantClear.Release_AccessData	OK	0x00000000	-	in Release: AccessData=00000000 pointer=same cLocks=1; refs=0,0,0,0
+q1440.array.VT_UNKNOWN.VariantClear.Release_GetElement	OK	0x00000000	-	in Release: GetElement(1)=00000000 got=object 1; refs=0,1,0,0
+q1440.array.VT_UNKNOWN.VariantClear.Release_Lock	OK	0x00000000	-	in Release: Lock=00000000 cLocks=1 Unlock=00000000; refs=0,0,0,0
+q1440.array.VT_UNKNOWN.VariantClear.Release_Destroy	CRASH:C0000374	-	-	-
+q1440.array.VT_UNKNOWN.VariantClear.Release_DestroyData	OK	0x00000000	-	in Release: DestroyData=00000000 pvData=NULL; refs=-1,-1,-1,-1
+q1440.array.VT_UNKNOWN.VariantClear.Release_Redim	OK	0x00000000	-	in Release: Redim=00000000 pvData=other; refs=0,0,-1,-1
+q1440.array.VT_UNKNOWN.VariantClear.Release_raises	OK	0x00000000	-	in Release: raised; refs=0,1,1,1 second Destroy=E0001234 refs=-1,0,0,0
+q1440.array.VT_UNKNOWN.VariantClear.Release_PutElement	OK	0x00000000	-	in Release: PutElement(0,empty)=00000000; refs=-1,0,0,0
+q1440.array.VT_UNKNOWN.SafeArrayPutElement.Release_looks	OK	0x00000000	-	in Release: pvData=same cLocks=1 bounds=4 own cell=still me next cell=object 1; refs=0,1,1,1
+q1440.array.VT_UNKNOWN.SafeArrayPutElement.Release_AccessData	OK	0x00000000	-	in Release: AccessData=00000000 pointer=same cLocks=2; refs=0,1,1,1
+q1440.array.VT_UNKNOWN.SafeArrayPutElement.Release_GetElement	OK	0x00000000	-	in Release: GetElement(1)=00000000 got=object 1; refs=0,2,1,1
+q1440.array.VT_UNKNOWN.SafeArrayPutElement.Release_Lock	OK	0x00000000	-	in Release: Lock=00000000 cLocks=2 Unlock=00000000; refs=0,1,1,1
+q1440.array.VT_UNKNOWN.SafeArrayPutElement.Release_Destroy	OK	0x00000000	-	in Release: Destroy=8002000D; refs=0,1,1,1
+q1440.array.VT_UNKNOWN.SafeArrayPutElement.Release_DestroyData	OK	0x00000000	-	in Release: DestroyData=8002000D pvData=same; refs=0,1,1,1
+q1440.array.VT_UNKNOWN.SafeArrayPutElement.Release_Redim	OK	0x00000000	-	in Release: Redim=8002000D pvData=same; refs=0,1,1,1
+q1440.array.VT_UNKNOWN.SafeArrayPutElement.Release_raises	OK	0x00000000	-	in Release: raised; refs=0,1,1,1
+q1440.array.VT_UNKNOWN.SafeArrayPutElement.Release_PutElement	OK	0x00000000	-	in Release: PutElement(0,empty)=00000000; refs=-1,1,1,1
+q1440.array.VT_VARIANT.SafeArrayDestroyData.Release_looks	OK	0x00000000	-	in Release: pvData=same cLocks=0 bounds=4 own cell=empty next cell=object 1; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayDestroyData.Release_AccessData	OK	0x00000000	-	in Release: AccessData=00000000 pointer=same cLocks=1; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayDestroyData.Release_GetElement	OK	0x00000000	-	in Release: GetElement(1)=00000000 got=object 1; refs=0,1,0,0
+q1440.array.VT_VARIANT.SafeArrayDestroyData.Release_Lock	OK	0x00000000	-	in Release: Lock=00000000 cLocks=1 Unlock=00000000; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayDestroyData.Release_Destroy	OK	0x00000000	-	in Release: Destroy=00000000; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayDestroyData.Release_DestroyData	OK	0x00000000	-	in Release: DestroyData=00000000 pvData=NULL; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayDestroyData.Release_Redim	OK	0x00000000	-	in Release: Redim=00000000 pvData=other; refs=0,0,-1,-1
+q1440.array.VT_VARIANT.SafeArrayDestroyData.Release_raises	OK	0x00000000	-	in Release: raised; refs=0,1,1,1 second Destroy=E0001234 refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayDestroyData.Release_PutElement	OK	0x00000000	-	in Release: PutElement(0,empty)=00000000; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayDestroy.Release_looks	OK	0x00000000	-	in Release: pvData=same cLocks=0 bounds=4 own cell=empty next cell=object 1; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayDestroy.Release_AccessData	OK	0x00000000	-	in Release: AccessData=00000000 pointer=same cLocks=1; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayDestroy.Release_GetElement	OK	0x00000000	-	in Release: GetElement(1)=00000000 got=object 1; refs=0,1,0,0
+q1440.array.VT_VARIANT.SafeArrayDestroy.Release_Lock	OK	0x00000000	-	in Release: Lock=00000000 cLocks=1 Unlock=00000000; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayDestroy.Release_Destroy	CRASH:C0000374	-	-	-
+q1440.array.VT_VARIANT.SafeArrayDestroy.Release_DestroyData	OK	0x00000000	-	in Release: DestroyData=00000000 pvData=NULL; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayDestroy.Release_Redim	OK	0x00000000	-	in Release: Redim=00000000 pvData=other; refs=0,0,-1,-1
+q1440.array.VT_VARIANT.SafeArrayDestroy.Release_raises	OK	0x00000000	-	in Release: raised; refs=0,1,1,1 second Destroy=E0001234 refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayDestroy.Release_PutElement	OK	0x00000000	-	in Release: PutElement(0,empty)=00000000; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayRedim_to_0.Release_looks	OK	0x00000000	-	in Release: pvData=other cLocks=0 bounds=0; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayRedim_to_0.Release_AccessData	OK	0x00000000	-	in Release: AccessData=00000000 pointer=other cLocks=1; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayRedim_to_0.Release_GetElement	OK	0x00000000	-	in Release: GetElement(1)=8002000B got=empty; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayRedim_to_0.Release_Lock	OK	0x00000000	-	in Release: Lock=00000000 cLocks=1 Unlock=00000000; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayRedim_to_0.Release_Destroy	OK	0x00000000	-	in Release: Destroy=00000000; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayRedim_to_0.Release_DestroyData	OK	0x00000000	-	in Release: DestroyData=00000000 pvData=NULL; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayRedim_to_0.Release_Redim	OK	0x00000000	-	in Release: Redim=00000000 pvData=other; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayRedim_to_0.Release_raises	OK	0x00000000	-	in Release: raised; refs=0,1,1,1 second Destroy=E0001234 refs=0,1,1,1
+q1440.array.VT_VARIANT.SafeArrayRedim_to_0.Release_PutElement	OK	0x00000000	-	in Release: PutElement(0,empty)=8002000B; refs=0,0,0,0
+q1440.array.VT_VARIANT.VariantClear.Release_looks	OK	0x00000000	-	in Release: pvData=same cLocks=0 bounds=4 own cell=empty next cell=object 1; refs=0,0,0,0
+q1440.array.VT_VARIANT.VariantClear.Release_AccessData	OK	0x00000000	-	in Release: AccessData=00000000 pointer=same cLocks=1; refs=0,0,0,0
+q1440.array.VT_VARIANT.VariantClear.Release_GetElement	OK	0x00000000	-	in Release: GetElement(1)=00000000 got=object 1; refs=0,1,0,0
+q1440.array.VT_VARIANT.VariantClear.Release_Lock	OK	0x00000000	-	in Release: Lock=00000000 cLocks=1 Unlock=00000000; refs=0,0,0,0
+q1440.array.VT_VARIANT.VariantClear.Release_Destroy	CRASH:C0000374	-	-	-
+q1440.array.VT_VARIANT.VariantClear.Release_DestroyData	OK	0x00000000	-	in Release: DestroyData=00000000 pvData=NULL; refs=0,0,0,0
+q1440.array.VT_VARIANT.VariantClear.Release_Redim	OK	0x00000000	-	in Release: Redim=00000000 pvData=other; refs=0,0,-1,-1
+q1440.array.VT_VARIANT.VariantClear.Release_raises	OK	0x00000000	-	in Release: raised; refs=0,1,1,1 second Destroy=E0001234 refs=0,0,0,0
+q1440.array.VT_VARIANT.VariantClear.Release_PutElement	OK	0x00000000	-	in Release: PutElement(0,empty)=00000000; refs=0,0,0,0
+q1440.array.VT_VARIANT.SafeArrayPutElement.Release_looks	OK	0x00000000	-	in Release: pvData=same cLocks=1 bounds=4 own cell=empty next cell=object 1; refs=0,1,1,1
+q1440.array.VT_VARIANT.SafeArrayPutElement.Release_AccessData	OK	0x00000000	-	in Release: AccessData=00000000 pointer=same cLocks=2; refs=0,1,1,1
+q1440.array.VT_VARIANT.SafeArrayPutElement.Release_GetElement	OK	0x00000000	-	in Release: GetElement(1)=00000000 got=object 1; refs=0,2,1,1
+q1440.array.VT_VARIANT.SafeArrayPutElement.Release_Lock	OK	0x00000000	-	in Release: Lock=00000000 cLocks=2 Unlock=00000000; refs=0,1,1,1
+q1440.array.VT_VARIANT.SafeArrayPutElement.Release_Destroy	OK	0x00000000	-	in Release: Destroy=8002000D; refs=0,1,1,1
+q1440.array.VT_VARIANT.SafeArrayPutElement.Release_DestroyData	OK	0x00000000	-	in Release: DestroyData=8002000D pvData=same; refs=0,1,1,1
+q1440.array.VT_VARIANT.SafeArrayPutElement.Release_Redim	OK	0x00000000	-	in Release: Redim=8002000D pvData=same; refs=0,1,1,1
+q1440.array.VT_VARIANT.SafeArrayPutElement.Release_raises	OK	0x00000000	-	in Release: raised; refs=0,1,1,1
+q1440.array.VT_VARIANT.SafeArrayPutElement.Release_PutElement	OK	0x00000000	-	in Release: PutElement(0,empty)=00000000; refs=0,1,1,1
+q1440.array.cLocks_FFFF.VT_I4.SafeArrayLock	OK	0x8000FFFF	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_I4.SafeArrayUnlock	OK	0x00000000	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_I4.SafeArrayAccessData	OK	0x8000FFFF	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_I4.SafeArrayRedim	OK	0x8002000D	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_I4.SafeArrayDestroyData	OK	0x8002000D	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_I4.SafeArrayDestroy	OK	0x8002000D	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_I4.SafeArrayCopy	OK	0x8000FFFF	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_I4.SafeArrayPutElement	OK	0x8000FFFF	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_I4.SafeArrayGetElement	OK	0x8000FFFF	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_I4.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_BSTR.SafeArrayLock	OK	0x8000FFFF	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_BSTR.SafeArrayUnlock	OK	0x00000000	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_BSTR.SafeArrayAccessData	OK	0x8000FFFF	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_BSTR.SafeArrayRedim	OK	0x8002000D	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_BSTR.SafeArrayDestroyData	OK	0x8002000D	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_BSTR.SafeArrayDestroy	OK	0x8002000D	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_BSTR.SafeArrayCopy	OK	0x8000FFFF	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_BSTR.SafeArrayPutElement	OK	0x8000FFFF	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_BSTR.SafeArrayGetElement	OK	0x8000FFFF	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_BSTR.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_VARIANT.SafeArrayLock	OK	0x8000FFFF	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_VARIANT.SafeArrayUnlock	OK	0x00000000	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_VARIANT.SafeArrayAccessData	OK	0x8000FFFF	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_VARIANT.SafeArrayRedim	OK	0x8002000D	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_VARIANT.SafeArrayDestroyData	OK	0x8002000D	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_VARIANT.SafeArrayDestroy	OK	0x8002000D	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_VARIANT.SafeArrayCopy	OK	0x8000FFFF	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_VARIANT.SafeArrayPutElement	OK	0x8000FFFF	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_VARIANT.SafeArrayGetElement	OK	0x8000FFFF	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFF.VT_VARIANT.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_I4.SafeArrayLock	OK	0x00000000	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_I4.SafeArrayUnlock	OK	0x00000000	-	cLocks=FFFD features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_I4.SafeArrayAccessData	OK	0x00000000	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_I4.SafeArrayRedim	OK	0x8002000D	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_I4.SafeArrayDestroyData	OK	0x8002000D	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_I4.SafeArrayDestroy	OK	0x8002000D	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_I4.SafeArrayCopy	OK	0x00000000	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_I4.SafeArrayPutElement	OK	0x00000000	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_I4.SafeArrayGetElement	OK	0x00000000	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_I4.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_BSTR.SafeArrayLock	OK	0x00000000	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_BSTR.SafeArrayUnlock	OK	0x00000000	-	cLocks=FFFD features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_BSTR.SafeArrayAccessData	OK	0x00000000	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_BSTR.SafeArrayRedim	OK	0x8002000D	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_BSTR.SafeArrayDestroyData	OK	0x8002000D	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_BSTR.SafeArrayDestroy	OK	0x8002000D	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_BSTR.SafeArrayCopy	OK	0x00000000	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_BSTR.SafeArrayPutElement	OK	0x00000000	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_BSTR.SafeArrayGetElement	OK	0x00000000	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_BSTR.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_VARIANT.SafeArrayLock	OK	0x00000000	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_VARIANT.SafeArrayUnlock	OK	0x00000000	-	cLocks=FFFD features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_VARIANT.SafeArrayAccessData	OK	0x00000000	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_VARIANT.SafeArrayRedim	OK	0x8002000D	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_VARIANT.SafeArrayDestroyData	OK	0x8002000D	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_VARIANT.SafeArrayDestroy	OK	0x8002000D	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_VARIANT.SafeArrayCopy	OK	0x00000000	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_VARIANT.SafeArrayPutElement	OK	0x00000000	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_VARIANT.SafeArrayGetElement	OK	0x00000000	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFE.VT_VARIANT.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=FFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_I4.SafeArrayLock	OK	0x8000FFFF	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_I4.SafeArrayUnlock	OK	0x00000000	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_I4.SafeArrayAccessData	OK	0x8000FFFF	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_I4.SafeArrayRedim	OK	0x8002000D	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_I4.SafeArrayDestroyData	OK	0x8002000D	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_I4.SafeArrayDestroy	OK	0x8002000D	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_I4.SafeArrayCopy	OK	0x8000FFFF	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_I4.SafeArrayPutElement	OK	0x8000FFFF	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_I4.SafeArrayGetElement	OK	0x8000FFFF	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_I4.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_BSTR.SafeArrayLock	OK	0x8000FFFF	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_BSTR.SafeArrayUnlock	OK	0x00000000	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_BSTR.SafeArrayAccessData	OK	0x8000FFFF	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_BSTR.SafeArrayRedim	OK	0x8002000D	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_BSTR.SafeArrayDestroyData	OK	0x8002000D	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_BSTR.SafeArrayDestroy	OK	0x8002000D	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_BSTR.SafeArrayCopy	OK	0x8000FFFF	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_BSTR.SafeArrayPutElement	OK	0x8000FFFF	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_BSTR.SafeArrayGetElement	OK	0x8000FFFF	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_BSTR.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_VARIANT.SafeArrayLock	OK	0x8000FFFF	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_VARIANT.SafeArrayUnlock	OK	0x00000000	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_VARIANT.SafeArrayAccessData	OK	0x8000FFFF	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_VARIANT.SafeArrayRedim	OK	0x8002000D	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_VARIANT.SafeArrayDestroyData	OK	0x8002000D	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_VARIANT.SafeArrayDestroy	OK	0x8002000D	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_VARIANT.SafeArrayCopy	OK	0x8000FFFF	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_VARIANT.SafeArrayPutElement	OK	0x8000FFFF	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_VARIANT.SafeArrayGetElement	OK	0x8000FFFF	-	cLocks=FFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_10000.VT_VARIANT.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=10000 features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_I4.SafeArrayLock	OK	0x8000FFFF	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_I4.SafeArrayUnlock	OK	0x00000000	-	cLocks=FFFFFFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_I4.SafeArrayAccessData	OK	0x8000FFFF	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_I4.SafeArrayRedim	OK	0x8002000D	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_I4.SafeArrayDestroyData	OK	0x8002000D	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_I4.SafeArrayDestroy	OK	0x8002000D	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_I4.SafeArrayCopy	OK	0x8000FFFF	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_I4.SafeArrayPutElement	OK	0x8000FFFF	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_I4.SafeArrayGetElement	OK	0x8000FFFF	-	cLocks=FFFFFFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_I4.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_BSTR.SafeArrayLock	OK	0x8000FFFF	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_BSTR.SafeArrayUnlock	OK	0x00000000	-	cLocks=FFFFFFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_BSTR.SafeArrayAccessData	OK	0x8000FFFF	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_BSTR.SafeArrayRedim	OK	0x8002000D	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_BSTR.SafeArrayDestroyData	OK	0x8002000D	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_BSTR.SafeArrayDestroy	OK	0x8002000D	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_BSTR.SafeArrayCopy	OK	0x8000FFFF	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_BSTR.SafeArrayPutElement	OK	0x8000FFFF	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_BSTR.SafeArrayGetElement	OK	0x8000FFFF	-	cLocks=FFFFFFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_BSTR.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_VARIANT.SafeArrayLock	OK	0x8000FFFF	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_VARIANT.SafeArrayUnlock	OK	0x00000000	-	cLocks=FFFFFFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_VARIANT.SafeArrayAccessData	OK	0x8000FFFF	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_VARIANT.SafeArrayRedim	OK	0x8002000D	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_VARIANT.SafeArrayDestroyData	OK	0x8002000D	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_VARIANT.SafeArrayDestroy	OK	0x8002000D	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_VARIANT.SafeArrayCopy	OK	0x8000FFFF	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_VARIANT.SafeArrayPutElement	OK	0x8000FFFF	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_VARIANT.SafeArrayGetElement	OK	0x8000FFFF	-	cLocks=FFFFFFFE features=0 elements=4 pvData=same
+q1440.array.cLocks_FFFFFFFF.VT_VARIANT.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=FFFFFFFF features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_I4.SafeArrayLock	OK	0x00000000	-	cLocks=1 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_I4.SafeArrayUnlock	OK	0x8000FFFF	-	cLocks=0 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_I4.SafeArrayAccessData	OK	0x00000000	-	cLocks=1 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_I4.SafeArrayRedim	OK	0x00000000	-	cLocks=0 features=0 elements=6 pvData=other
+q1440.array.cLocks_0.VT_I4.SafeArrayDestroyData	OK	0x00000000	-	cLocks=0 features=0 elements=4 pvData=NULL
+q1440.array.cLocks_0.VT_I4.SafeArrayDestroy	OK	0x00000000	-	-
+q1440.array.cLocks_0.VT_I4.SafeArrayCopy	OK	0x00000000	-	cLocks=0 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_I4.SafeArrayPutElement	OK	0x00000000	-	cLocks=0 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_I4.SafeArrayGetElement	OK	0x00000000	-	cLocks=0 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_I4.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=0 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_BSTR.SafeArrayLock	OK	0x00000000	-	cLocks=1 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_BSTR.SafeArrayUnlock	OK	0x8000FFFF	-	cLocks=0 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_BSTR.SafeArrayAccessData	OK	0x00000000	-	cLocks=1 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_BSTR.SafeArrayRedim	OK	0x00000000	-	cLocks=0 features=0 elements=6 pvData=other
+q1440.array.cLocks_0.VT_BSTR.SafeArrayDestroyData	OK	0x00000000	-	cLocks=0 features=0 elements=4 pvData=NULL
+q1440.array.cLocks_0.VT_BSTR.SafeArrayDestroy	OK	0x00000000	-	-
+q1440.array.cLocks_0.VT_BSTR.SafeArrayCopy	OK	0x00000000	-	cLocks=0 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_BSTR.SafeArrayPutElement	OK	0x00000000	-	cLocks=0 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_BSTR.SafeArrayGetElement	OK	0x00000000	-	cLocks=0 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_BSTR.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=0 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_VARIANT.SafeArrayLock	OK	0x00000000	-	cLocks=1 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_VARIANT.SafeArrayUnlock	OK	0x8000FFFF	-	cLocks=0 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_VARIANT.SafeArrayAccessData	OK	0x00000000	-	cLocks=1 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_VARIANT.SafeArrayRedim	OK	0x00000000	-	cLocks=0 features=0 elements=6 pvData=other
+q1440.array.cLocks_0.VT_VARIANT.SafeArrayDestroyData	OK	0x00000000	-	cLocks=0 features=0 elements=4 pvData=NULL
+q1440.array.cLocks_0.VT_VARIANT.SafeArrayDestroy	OK	0x00000000	-	-
+q1440.array.cLocks_0.VT_VARIANT.SafeArrayCopy	OK	0x00000000	-	cLocks=0 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_VARIANT.SafeArrayPutElement	OK	0x00000000	-	cLocks=0 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_VARIANT.SafeArrayGetElement	OK	0x00000000	-	cLocks=0 features=0 elements=4 pvData=same
+q1440.array.cLocks_0.VT_VARIANT.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=0 features=0 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_I4.SafeArrayLock	OK	0x00000000	-	cLocks=1 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_I4.SafeArrayUnlock	OK	0x8000FFFF	-	cLocks=0 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_I4.SafeArrayAccessData	OK	0x00000000	-	cLocks=1 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_I4.SafeArrayRedim	OK	0x00000000	-	cLocks=0 features=1 elements=6 pvData=other
+q1440.array.FADF_AUTO.VT_I4.SafeArrayDestroyData	OK	0x00000000	-	cLocks=0 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_I4.SafeArrayDestroy	OK	0x00000000	-	-
+q1440.array.FADF_AUTO.VT_I4.SafeArrayCopy	OK	0x00000000	-	cLocks=0 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_I4.SafeArrayPutElement	OK	0x00000000	-	cLocks=0 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_I4.SafeArrayGetElement	OK	0x00000000	-	cLocks=0 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_I4.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=0 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_BSTR.SafeArrayLock	OK	0x00000000	-	cLocks=1 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_BSTR.SafeArrayUnlock	OK	0x8000FFFF	-	cLocks=0 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_BSTR.SafeArrayAccessData	OK	0x00000000	-	cLocks=1 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_BSTR.SafeArrayRedim	OK	0x00000000	-	cLocks=0 features=1 elements=6 pvData=other
+q1440.array.FADF_AUTO.VT_BSTR.SafeArrayDestroyData	OK	0x00000000	-	cLocks=0 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_BSTR.SafeArrayDestroy	OK	0x00000000	-	-
+q1440.array.FADF_AUTO.VT_BSTR.SafeArrayCopy	OK	0x00000000	-	cLocks=0 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_BSTR.SafeArrayPutElement	OK	0x00000000	-	cLocks=0 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_BSTR.SafeArrayGetElement	OK	0x00000000	-	cLocks=0 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_BSTR.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=0 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_VARIANT.SafeArrayLock	OK	0x00000000	-	cLocks=1 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_VARIANT.SafeArrayUnlock	OK	0x8000FFFF	-	cLocks=0 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_VARIANT.SafeArrayAccessData	OK	0x00000000	-	cLocks=1 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_VARIANT.SafeArrayRedim	OK	0x00000000	-	cLocks=0 features=1 elements=6 pvData=other
+q1440.array.FADF_AUTO.VT_VARIANT.SafeArrayDestroyData	OK	0x00000000	-	cLocks=0 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_VARIANT.SafeArrayDestroy	OK	0x00000000	-	-
+q1440.array.FADF_AUTO.VT_VARIANT.SafeArrayCopy	OK	0x00000000	-	cLocks=0 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_VARIANT.SafeArrayPutElement	OK	0x00000000	-	cLocks=0 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_VARIANT.SafeArrayGetElement	OK	0x00000000	-	cLocks=0 features=1 elements=4 pvData=same
+q1440.array.FADF_AUTO.VT_VARIANT.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=0 features=1 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_I4.SafeArrayLock	OK	0x00000000	-	cLocks=1 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_I4.SafeArrayUnlock	OK	0x8000FFFF	-	cLocks=0 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_I4.SafeArrayAccessData	OK	0x00000000	-	cLocks=1 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_I4.SafeArrayRedim	OK	0x00000000	-	cLocks=0 features=2 elements=6 pvData=other
+q1440.array.FADF_STATIC.VT_I4.SafeArrayDestroyData	OK	0x00000000	-	cLocks=0 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_I4.SafeArrayDestroy	OK	0x00000000	-	-
+q1440.array.FADF_STATIC.VT_I4.SafeArrayCopy	OK	0x00000000	-	cLocks=0 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_I4.SafeArrayPutElement	OK	0x00000000	-	cLocks=0 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_I4.SafeArrayGetElement	OK	0x00000000	-	cLocks=0 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_I4.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=0 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_BSTR.SafeArrayLock	OK	0x00000000	-	cLocks=1 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_BSTR.SafeArrayUnlock	OK	0x8000FFFF	-	cLocks=0 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_BSTR.SafeArrayAccessData	OK	0x00000000	-	cLocks=1 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_BSTR.SafeArrayRedim	OK	0x00000000	-	cLocks=0 features=2 elements=6 pvData=other
+q1440.array.FADF_STATIC.VT_BSTR.SafeArrayDestroyData	OK	0x00000000	-	cLocks=0 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_BSTR.SafeArrayDestroy	OK	0x00000000	-	-
+q1440.array.FADF_STATIC.VT_BSTR.SafeArrayCopy	OK	0x00000000	-	cLocks=0 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_BSTR.SafeArrayPutElement	OK	0x00000000	-	cLocks=0 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_BSTR.SafeArrayGetElement	OK	0x00000000	-	cLocks=0 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_BSTR.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=0 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_VARIANT.SafeArrayLock	OK	0x00000000	-	cLocks=1 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_VARIANT.SafeArrayUnlock	OK	0x8000FFFF	-	cLocks=0 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_VARIANT.SafeArrayAccessData	OK	0x00000000	-	cLocks=1 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_VARIANT.SafeArrayRedim	OK	0x00000000	-	cLocks=0 features=2 elements=6 pvData=other
+q1440.array.FADF_STATIC.VT_VARIANT.SafeArrayDestroyData	OK	0x00000000	-	cLocks=0 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_VARIANT.SafeArrayDestroy	OK	0x00000000	-	-
+q1440.array.FADF_STATIC.VT_VARIANT.SafeArrayCopy	OK	0x00000000	-	cLocks=0 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_VARIANT.SafeArrayPutElement	OK	0x00000000	-	cLocks=0 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_VARIANT.SafeArrayGetElement	OK	0x00000000	-	cLocks=0 features=2 elements=4 pvData=same
+q1440.array.FADF_STATIC.VT_VARIANT.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=0 features=2 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_I4.SafeArrayLock	OK	0x00000000	-	cLocks=1 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_I4.SafeArrayUnlock	OK	0x8000FFFF	-	cLocks=0 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_I4.SafeArrayAccessData	OK	0x00000000	-	cLocks=1 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_I4.SafeArrayRedim	OK	0x00000000	-	cLocks=0 features=4 elements=6 pvData=other
+q1440.array.FADF_EMBEDDED.VT_I4.SafeArrayDestroyData	OK	0x00000000	-	cLocks=0 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_I4.SafeArrayDestroy	OK	0x00000000	-	-
+q1440.array.FADF_EMBEDDED.VT_I4.SafeArrayCopy	OK	0x00000000	-	cLocks=0 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_I4.SafeArrayPutElement	OK	0x00000000	-	cLocks=0 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_I4.SafeArrayGetElement	OK	0x00000000	-	cLocks=0 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_I4.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=0 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_BSTR.SafeArrayLock	OK	0x00000000	-	cLocks=1 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_BSTR.SafeArrayUnlock	OK	0x8000FFFF	-	cLocks=0 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_BSTR.SafeArrayAccessData	OK	0x00000000	-	cLocks=1 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_BSTR.SafeArrayRedim	OK	0x00000000	-	cLocks=0 features=4 elements=6 pvData=other
+q1440.array.FADF_EMBEDDED.VT_BSTR.SafeArrayDestroyData	OK	0x00000000	-	cLocks=0 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_BSTR.SafeArrayDestroy	OK	0x00000000	-	-
+q1440.array.FADF_EMBEDDED.VT_BSTR.SafeArrayCopy	OK	0x00000000	-	cLocks=0 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_BSTR.SafeArrayPutElement	OK	0x00000000	-	cLocks=0 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_BSTR.SafeArrayGetElement	OK	0x00000000	-	cLocks=0 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_BSTR.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=0 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_VARIANT.SafeArrayLock	OK	0x00000000	-	cLocks=1 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_VARIANT.SafeArrayUnlock	OK	0x8000FFFF	-	cLocks=0 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_VARIANT.SafeArrayAccessData	OK	0x00000000	-	cLocks=1 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_VARIANT.SafeArrayRedim	OK	0x00000000	-	cLocks=0 features=4 elements=6 pvData=other
+q1440.array.FADF_EMBEDDED.VT_VARIANT.SafeArrayDestroyData	OK	0x00000000	-	cLocks=0 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_VARIANT.SafeArrayDestroy	OK	0x00000000	-	-
+q1440.array.FADF_EMBEDDED.VT_VARIANT.SafeArrayCopy	OK	0x00000000	-	cLocks=0 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_VARIANT.SafeArrayPutElement	OK	0x00000000	-	cLocks=0 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_VARIANT.SafeArrayGetElement	OK	0x00000000	-	cLocks=0 features=4 elements=4 pvData=same
+q1440.array.FADF_EMBEDDED.VT_VARIANT.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=0 features=4 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_I4.SafeArrayLock	OK	0x00000000	-	cLocks=1 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_I4.SafeArrayUnlock	OK	0x8000FFFF	-	cLocks=0 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_I4.SafeArrayAccessData	OK	0x00000000	-	cLocks=1 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_I4.SafeArrayRedim	OK	0x8002000D	-	cLocks=0 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_I4.SafeArrayDestroyData	OK	0x00000000	-	cLocks=0 features=10 elements=4 pvData=NULL
+q1440.array.FADF_FIXEDSIZE.VT_I4.SafeArrayDestroy	OK	0x00000000	-	-
+q1440.array.FADF_FIXEDSIZE.VT_I4.SafeArrayCopy	OK	0x00000000	-	cLocks=0 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_I4.SafeArrayPutElement	OK	0x00000000	-	cLocks=0 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_I4.SafeArrayGetElement	OK	0x00000000	-	cLocks=0 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_I4.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=0 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_BSTR.SafeArrayLock	OK	0x00000000	-	cLocks=1 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_BSTR.SafeArrayUnlock	OK	0x8000FFFF	-	cLocks=0 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_BSTR.SafeArrayAccessData	OK	0x00000000	-	cLocks=1 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_BSTR.SafeArrayRedim	OK	0x8002000D	-	cLocks=0 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_BSTR.SafeArrayDestroyData	OK	0x00000000	-	cLocks=0 features=10 elements=4 pvData=NULL
+q1440.array.FADF_FIXEDSIZE.VT_BSTR.SafeArrayDestroy	OK	0x00000000	-	-
+q1440.array.FADF_FIXEDSIZE.VT_BSTR.SafeArrayCopy	OK	0x00000000	-	cLocks=0 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_BSTR.SafeArrayPutElement	OK	0x00000000	-	cLocks=0 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_BSTR.SafeArrayGetElement	OK	0x00000000	-	cLocks=0 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_BSTR.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=0 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_VARIANT.SafeArrayLock	OK	0x00000000	-	cLocks=1 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_VARIANT.SafeArrayUnlock	OK	0x8000FFFF	-	cLocks=0 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_VARIANT.SafeArrayAccessData	OK	0x00000000	-	cLocks=1 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_VARIANT.SafeArrayRedim	OK	0x8002000D	-	cLocks=0 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_VARIANT.SafeArrayDestroyData	OK	0x00000000	-	cLocks=0 features=10 elements=4 pvData=NULL
+q1440.array.FADF_FIXEDSIZE.VT_VARIANT.SafeArrayDestroy	OK	0x00000000	-	-
+q1440.array.FADF_FIXEDSIZE.VT_VARIANT.SafeArrayCopy	OK	0x00000000	-	cLocks=0 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_VARIANT.SafeArrayPutElement	OK	0x00000000	-	cLocks=0 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_VARIANT.SafeArrayGetElement	OK	0x00000000	-	cLocks=0 features=10 elements=4 pvData=same
+q1440.array.FADF_FIXEDSIZE.VT_VARIANT.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=0 features=10 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_I4.SafeArrayLock	OK	0x00000000	-	cLocks=1 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_I4.SafeArrayUnlock	OK	0x8000FFFF	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_I4.SafeArrayAccessData	OK	0x00000000	-	cLocks=1 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_I4.SafeArrayRedim	OK	0x8002000D	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_I4.SafeArrayDestroyData	OK	0x00000000	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_I4.SafeArrayDestroy	OK	0x00000000	-	-
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_I4.SafeArrayCopy	OK	0x00000000	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_I4.SafeArrayPutElement	OK	0x00000000	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_I4.SafeArrayGetElement	OK	0x00000000	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_I4.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_BSTR.SafeArrayLock	OK	0x00000000	-	cLocks=1 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_BSTR.SafeArrayUnlock	OK	0x8000FFFF	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_BSTR.SafeArrayAccessData	OK	0x00000000	-	cLocks=1 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_BSTR.SafeArrayRedim	OK	0x8002000D	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_BSTR.SafeArrayDestroyData	OK	0x00000000	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_BSTR.SafeArrayDestroy	OK	0x00000000	-	-
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_BSTR.SafeArrayCopy	OK	0x00000000	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_BSTR.SafeArrayPutElement	OK	0x00000000	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_BSTR.SafeArrayGetElement	OK	0x00000000	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_BSTR.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_VARIANT.SafeArrayLock	OK	0x00000000	-	cLocks=1 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_VARIANT.SafeArrayUnlock	OK	0x8000FFFF	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_VARIANT.SafeArrayAccessData	OK	0x00000000	-	cLocks=1 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_VARIANT.SafeArrayRedim	OK	0x8002000D	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_VARIANT.SafeArrayDestroyData	OK	0x00000000	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_VARIANT.SafeArrayDestroy	OK	0x00000000	-	-
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_VARIANT.SafeArrayCopy	OK	0x00000000	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_VARIANT.SafeArrayPutElement	OK	0x00000000	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_VARIANT.SafeArrayGetElement	OK	0x00000000	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.FADF_STATIC_FIXEDSIZE.VT_VARIANT.SafeArrayPtrOfIndex	OK	0x00000000	-	cLocks=0 features=12 elements=4 pvData=same
+q1440.array.end	INFO	-	-	starts=391
+q1440.result.Invoke.Dictionary.Exists.result_apart	OK	0x00000000	-	result type=11 0; argument 0 type=8
+q1440.result.Invoke.Dictionary.Exists.result_is_argument_0	OK	0x00000000	-	result type=11 0; argument 0 type=11
+q1440.result.Invoke.Dictionary.Item.result_apart	OK	0x00000000	-	result type=0 ; argument 0 type=8
+q1440.result.Invoke.Dictionary.Item.result_is_argument_0	OK	0x00000000	-	result type=0 ; argument 0 type=0
+q1440.result.Invoke.Dictionary.HashVal.result_apart	OK	0x00000000	-	result type=3 ; argument 0 type=8
+q1440.result.Invoke.Dictionary.HashVal.result_is_argument_0	OK	0x00000000	-	result type=3 ; argument 0 type=3
+q1440.result.Invoke.FileSystemObject.GetBaseName.result_apart	OK	0x00000000	-	result type=8 abc; argument 0 type=8
+q1440.result.Invoke.FileSystemObject.GetBaseName.result_is_argument_0	OK	0x00000000	-	result type=8 abc; argument 0 type=8
+q1440.result.Invoke.FileSystemObject.FileExists.result_apart	OK	0x00000000	-	result type=11 0; argument 0 type=8
+q1440.result.Invoke.FileSystemObject.FileExists.result_is_argument_0	OK	0x00000000	-	result type=11 0; argument 0 type=11
+q1440.result.Invoke.Shell.ExpandEnvironmentStrings.result_apart	OK	0x00000000	-	result type=8 C:\abc.txt; argument 0 type=8
+q1440.result.Invoke.Shell.ExpandEnvironmentStrings.result_is_argument_0	OK	0x00000000	-	result type=8 C:\abc.txt; argument 0 type=8
+q1440.result.Invoke.Shell.Application.NameSpace.result_apart	OK	0x00000000	-	result type=9 ; argument 0 type=8
+q1440.result.Invoke.Shell.Application.NameSpace.result_is_argument_0	OK	0x00000000	-	result type=9 ; argument 0 type=9
+q1440.result.Invoke.DOMDocument.createElement.result_apart	OK	0x80004005	-	result type=9 ; argument 0 type=8
+q1440.result.Invoke.DOMDocument.createElement.result_is_argument_0	OK	0x80004005	-	result type=9 ; argument 0 type=9
+q1440.result.Invoke.FileSystemObject.BuildPath.result_apart	OK	0x00000000	-	result type=8 C:\x\C:\abc.txt; argument 0 type=8
+q1440.result.Invoke.FileSystemObject.BuildPath.result_is_argument_0	OK	0x00000000	-	result type=8 C:\x\C:\abc.txt; argument 0 type=8
+q1440.result.Invoke.FileSystemObject.BuildPath.result_is_argument_1	OK	0x00000000	-	result type=8 C:\x\C:\abc.txt; argument 0 type=8
+q1440.result.VarAdd.result_apart	OK	0x00000000	-	result type=8 123
+q1440.result.VarAdd.result_is_the_argument	OK	0x00000000	-	result type=8 123
+q1440.result.VarCat.result_apart	OK	0x00000000	-	result type=8 123
+q1440.result.VarCat.result_is_the_argument	OK	0x00000000	-	result type=8 123
+q1440.result.VarAnd.result_apart	OK	0x00000000	-	result type=3 0
+q1440.result.VarAnd.result_is_the_argument	OK	0x00000000	-	result type=3 0
+q1440.result.VariantChangeType.BSTR_to_I4.result_apart	OK	0x00000000	-	result type=3 12
+q1440.result.VariantChangeType.BSTR_to_I4.result_is_the_argument	OK	0x00000000	-	result type=3 12
+q1440.result.VariantCopy.result_apart	OK	0x00000000	-	result type=8 12
+q1440.result.VariantCopy.result_is_the_argument	OK	0x00000000	-	result type=8 12
+q1440.result.VariantCopyInd.result_apart	OK	0x00000000	-	result type=8 12
+q1440.result.VariantCopyInd.result_is_the_argument	OK	0x00000000	-	result type=8 12
+q1440.result.end	INFO	-	-	starts=1
+q1440.names.child_running.Get	OK	0x10000000	-	name set before=10000000; at once; read=10000000 name=first
+q1440.names.child_running.Set	OK	0x10000000	-	name set before=10000000; at once; read=10000000 name=second
+q1440.names.child_suspended_at_creation.Get	OK	0x10000000	-	name set before=10000000; at once; read=10000000 name=first
+q1440.names.child_suspended_at_creation.Set	OK	0x10000000	-	name set before=10000000; at once; read=10000000 name=second
+q1440.names.child_stopped_by_NtSuspendProcess.Get	OK	0x10000000	-	name set before=10000000; at once; read=10000000 name=first
+q1440.names.child_stopped_by_NtSuspendProcess.Set	OK	0x10000000	-	name set before=10000000; at once; read=10000000 name=second
+q1440.names.child_ended.Get	OK	0x10000000	-	name set before=10000000; at once; read=10000000 name=first
+q1440.names.child_ended.Set	OK	0x10000000	-	name set before=10000000; at once; read=10000000 name=second
+q1440.names.own_thread_ended.Get	OK	0x10000000	-	name set before=10000000; at once; read=10000000 name=first
+q1440.names.own_thread_ended.Set	OK	0x10000000	-	name set before=10000000; at once; read=10000000 name=second
+q1440.names.own_thread_ended.closed_and_opened_by_id.Get	OK	0x10000000	-	name set before=10000000; at once; read=10000000 name=first
+q1440.names.own_thread_ended.closed_and_opened_by_id.Set	OK	0x10000000	-	name set before=10000000; at once; read=10000000 name=second
+q1440.names.rights.own.QUERY_LIMITED.Get	OK	0x10000000	-	opened=1 name=first
+q1440.names.rights.own.QUERY_LIMITED.Set	OK	0xD0000022	-	opened=1 name=-
+q1440.names.rights.child.QUERY_LIMITED.Get	OK	0x10000000	-	opened=1 name=first
+q1440.names.rights.child.QUERY_LIMITED.Set	OK	0xD0000022	-	opened=1 name=-
+q1440.names.rights.own.SET_LIMITED.Get	OK	0xD0000022	-	opened=1 name=-
+q1440.names.rights.own.SET_LIMITED.Set	OK	0x10000000	-	opened=1 name=-
+q1440.names.rights.child.SET_LIMITED.Get	OK	0xD0000022	-	opened=1 name=-
+q1440.names.rights.child.SET_LIMITED.Set	OK	0x10000000	-	opened=1 name=-
+q1440.names.rights.own.QUERY.Get	OK	0x10000000	-	opened=1 name=first
+q1440.names.rights.own.QUERY.Set	OK	0xD0000022	-	opened=1 name=-
+q1440.names.rights.child.QUERY.Get	OK	0x10000000	-	opened=1 name=first
+q1440.names.rights.child.QUERY.Set	OK	0xD0000022	-	opened=1 name=-
+q1440.names.rights.own.SET.Get	OK	0xD0000022	-	opened=1 name=-
+q1440.names.rights.own.SET.Set	OK	0x10000000	-	opened=1 name=-
+q1440.names.rights.child.SET.Get	OK	0xD0000022	-	opened=1 name=-
+q1440.names.rights.child.SET.Set	OK	0x10000000	-	opened=1 name=-
+q1440.names.rights.own.SYNCHRONIZE.Get	OK	0xD0000022	-	opened=1 name=-
+q1440.names.rights.own.SYNCHRONIZE.Set	OK	0xD0000022	-	opened=1 name=-
+q1440.names.rights.child.SYNCHRONIZE.Get	OK	0xD0000022	-	opened=1 name=-
+q1440.names.rights.child.SYNCHRONIZE.Set	OK	0xD0000022	-	opened=1 name=-
+q1440.names.rights.own.ALL.Get	OK	0x10000000	-	opened=1 name=first
+q1440.names.rights.own.ALL.Set	OK	0x10000000	-	opened=1 name=-
+q1440.names.rights.child.ALL.Get	OK	0x10000000	-	opened=1 name=first
+q1440.names.rights.child.ALL.Set	OK	0x10000000	-	opened=1 name=-
+q1440.names.size.0	OK	0x10000000	-	SetThreadDescription=10000000 length=0 LocalSize=138 flags=0
+q1440.names.size.1	OK	0x10000000	-	SetThreadDescription=10000000 length=1 LocalSize=138 flags=0
+q1440.names.size.2	OK	0x10000000	-	SetThreadDescription=10000000 length=2 LocalSize=138 flags=0
+q1440.names.size.7	OK	0x10000000	-	SetThreadDescription=10000000 length=7 LocalSize=138 flags=0
+q1440.names.size.8	OK	0x10000000	-	SetThreadDescription=10000000 length=8 LocalSize=138 flags=0
+q1440.names.size.15	OK	0x10000000	-	SetThreadDescription=10000000 length=15 LocalSize=138 flags=0
+q1440.names.size.100	OK	0x10000000	-	SetThreadDescription=10000000 length=100 LocalSize=210 flags=0
+q1440.names.size.1000	OK	0x10000000	-	SetThreadDescription=10000000 length=1000 LocalSize=2010 flags=0
+q1440.names.size.32766	OK	0x10000000	-	SetThreadDescription=10000000 length=32766 LocalSize=65542 flags=0
+q1440.names.size.32767	OK	0x10000000	-	SetThreadDescription=D0000106 length=0 LocalSize=138 flags=0
+q1440.names.size.32768	OK	0x10000000	-	SetThreadDescription=D0000106 length=0 LocalSize=138 flags=0
+q1440.names.size.40000	OK	0x10000000	-	SetThreadDescription=D0000106 length=0 LocalSize=138 flags=0
+q1440.names.end	INFO	-	-	starts=1
+q1440.boost.SetThreadPriorityBoost.own_thread.1	OK	1	kept	before=0; get=1 value=1; with limited rights=77; process=0
+q1440.boost.SetThreadPriorityBoost.own_thread.0	OK	1	kept	before=0; get=1 value=0; with limited rights=77; process=0
+q1440.boost.SetThreadPriorityBoost.own_thread.2	OK	1	kept	before=0; get=1 value=1; with limited rights=77; process=0
+q1440.boost.SetThreadPriorityBoost.own_thread.-1	OK	1	kept	before=0; get=1 value=1; with limited rights=77; process=0
+q1440.boost.SetThreadPriorityBoost.own_thread.256	OK	1	kept	before=0; get=1 value=1; with limited rights=77; process=0
+q1440.boost.SetThreadPriorityBoost.child_suspended.1	OK	1	kept	before=0; get=1 value=1; with limited rights=1; process=0
+q1440.boost.SetThreadPriorityBoost.child_suspended.0	OK	1	kept	before=0; get=1 value=0; with limited rights=0; process=0
+q1440.boost.SetThreadPriorityBoost.child_suspended.2	OK	1	kept	before=0; get=1 value=1; with limited rights=1; process=0
+q1440.boost.SetThreadPriorityBoost.child_suspended.-1	OK	1	kept	before=0; get=1 value=1; with limited rights=1; process=0
+q1440.boost.SetThreadPriorityBoost.child_suspended.256	OK	1	kept	before=0; get=1 value=1; with limited rights=1; process=0
+q1440.boost.SetThreadPriorityBoost.child_running.1	OK	1	kept	before=0; get=1 value=1; with limited rights=1; process=0
+q1440.boost.SetThreadPriorityBoost.child_running.0	OK	1	kept	before=0; get=1 value=0; with limited rights=0; process=0
+q1440.boost.SetThreadPriorityBoost.child_running.2	OK	1	kept	before=0; get=1 value=1; with limited rights=1; process=0
+q1440.boost.SetThreadPriorityBoost.child_running.-1	OK	1	kept	before=0; get=1 value=1; with limited rights=1; process=0
+q1440.boost.SetThreadPriorityBoost.child_running.256	OK	1	kept	before=0; get=1 value=1; with limited rights=1; process=0
+q1440.boost.SetProcessPriorityBoost.own_thread.1	OK	1	kept	process=1 its first thread=1 a new thread=1
+q1440.boost.SetProcessPriorityBoost.own_thread.0	OK	1	kept	process=0 its first thread=0 a new thread=0
+q1440.boost.SetProcessPriorityBoost.child_suspended.1	OK	1	kept	process=1 its first thread=1 a new thread=77
+q1440.boost.SetProcessPriorityBoost.child_suspended.0	OK	1	kept	process=0 its first thread=0 a new thread=77
+q1440.boost.SetProcessPriorityBoost.child_running.1	OK	1	kept	process=1 its first thread=1 a new thread=77
+q1440.boost.SetProcessPriorityBoost.child_running.0	OK	1	kept	process=0 its first thread=0 a new thread=77
+q1440.boost.end	INFO	-	-	starts=1
+q1440.segments.not_started.none_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.ds_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=0 es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.ds_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=1234 es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.ds_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.ds_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=2B es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.ds_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=33 es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.ds_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=53 es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.ds_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=3 es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.es_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=0 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.es_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=1234 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.es_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.es_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=2B fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.es_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=33 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.es_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=53 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.es_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=3 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.fs_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=0 gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.fs_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=1234 gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.fs_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=23 gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.fs_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=2B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.fs_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=33 gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.fs_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=53 gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.fs_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3 gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.gs_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=0 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.gs_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=1234 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.gs_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.gs_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=2B ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.gs_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=33 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.gs_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=53 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.gs_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=3 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.ds_es_fs_gs_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=0 es=0 fs=0 gs=0 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.ds_es_fs_gs_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=1234 es=1234 fs=1234 gs=1234 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.ds_es_fs_gs_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=23 gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.ds_es_fs_gs_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=2B es=2B fs=2B gs=2B ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.ds_es_fs_gs_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=33 es=33 fs=33 gs=33 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.ds_es_fs_gs_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=53 es=53 fs=53 gs=53 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.ds_es_fs_gs_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=3 es=3 fs=3 gs=3 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.not_started.cs_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=0 ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.not_started.cs_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1234 ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.not_started.cs_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=23 ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.not_started.cs_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=2B ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.not_started.cs_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=33 ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.not_started.cs_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=53 ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.not_started.cs_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=3 ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.not_started.ss_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=0; the thread sees: - exit=0
+q1440.segments.not_started.ss_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=1234; the thread sees: - exit=0
+q1440.segments.not_started.ss_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.not_started.ss_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=2B; the thread sees: - exit=0
+q1440.segments.not_started.ss_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=33; the thread sees: - exit=0
+q1440.segments.not_started.ss_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=53; the thread sees: - exit=0
+q1440.segments.not_started.ss_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=3; the thread sees: - exit=0
+q1440.segments.waiting.none_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.ds_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=0 es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.ds_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=1234 es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.ds_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.ds_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=2B es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.ds_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=33 es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.ds_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=53 es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.ds_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=3 es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.es_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=0 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.es_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=1234 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.es_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.es_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=2B fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.es_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=33 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.es_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=53 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.es_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=3 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.fs_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=0 gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.fs_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=1234 gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.fs_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=23 gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.fs_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=2B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.fs_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=33 gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.fs_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=53 gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.fs_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3 gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.gs_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=0 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.gs_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=1234 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.gs_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.gs_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=2B ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.gs_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=33 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.gs_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=53 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.gs_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=3 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.ds_es_fs_gs_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=0 es=0 fs=0 gs=0 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.ds_es_fs_gs_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=1234 es=1234 fs=1234 gs=1234 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.ds_es_fs_gs_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=23 gs=23 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.ds_es_fs_gs_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=2B es=2B fs=2B gs=2B ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.ds_es_fs_gs_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=33 es=33 fs=33 gs=33 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.ds_es_fs_gs_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=53 es=53 fs=53 gs=53 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.ds_es_fs_gs_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=3 es=3 fs=3 gs=3 ss=23; the thread sees: cs=1B ds=23 es=23 fs=3B gs=23 ss=23 exit=0
+q1440.segments.waiting.cs_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=0 ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.waiting.cs_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1234 ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.waiting.cs_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=23 ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.waiting.cs_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=2B ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.waiting.cs_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=33 ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.waiting.cs_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=53 ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.waiting.cs_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=3 ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.waiting.ss_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=0; the thread sees: - exit=0
+q1440.segments.waiting.ss_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=1234; the thread sees: - exit=0
+q1440.segments.waiting.ss_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.waiting.ss_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=2B; the thread sees: - exit=0
+q1440.segments.waiting.ss_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=33; the thread sees: - exit=0
+q1440.segments.waiting.ss_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=53; the thread sees: - exit=0
+q1440.segments.waiting.ss_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=3; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.none_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ds_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=0 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ds_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=1234 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ds_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ds_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=2B es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ds_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=33 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ds_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=53 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ds_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=3 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.es_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=0 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.es_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=1234 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.es_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.es_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=2B fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.es_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=33 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.es_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=53 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.es_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=3 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.fs_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=0 gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.fs_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=1234 gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.fs_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=23 gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.fs_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=2B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.fs_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=33 gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.fs_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=53 gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.fs_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3 gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.gs_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=0 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.gs_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=1234 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.gs_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.gs_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=2B ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.gs_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=33 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.gs_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=53 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.gs_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=3 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ds_es_fs_gs_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=0 es=0 fs=0 gs=0 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ds_es_fs_gs_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=1234 es=1234 fs=1234 gs=1234 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ds_es_fs_gs_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=23 gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ds_es_fs_gs_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=2B es=2B fs=2B gs=2B ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ds_es_fs_gs_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=33 es=33 fs=33 gs=33 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ds_es_fs_gs_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=53 es=53 fs=53 gs=53 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ds_es_fs_gs_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=3 es=3 fs=3 gs=3 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.cs_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=0 ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.cs_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1234 ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.cs_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=23 ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.cs_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=2B ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.cs_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=33 ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.cs_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=53 ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.cs_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=3 ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ss_0	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=0; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ss_1234	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=1234; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ss_23	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ss_2B	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=2B; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ss_33	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=33; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ss_53	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=53; the thread sees: - exit=0
+q1440.segments.at_the_first_debug_event.ss_3	OK	1	kept	get=1 before: cs=1B ds=23 es=23 fs=3B gs=23 ss=23; read back: cs=1B ds=23 es=23 fs=3B gs=23 ss=3; the thread sees: - exit=0
+q1440.segments.end	INFO	-	-	starts=1
+q1440.dates.end	TIMEOUT	-	-	no case started

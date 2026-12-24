@@ -1,0 +1,370 @@
+#oracle v2 suite=q1440kern27 ptr=4 groups=7
+q1440.write.VM_WRITE.WriteProcessMemory.READWRITE	OK	0x00000000	-	 write=no/5 n=99 Nt=0 n=4
+q1440.write.VM_WRITE.WriteProcessMemory.READONLY	OK	0x00000000	-	 write=no/5 n=99 Nt=8000000D n=0
+q1440.write.VM_WRITE.WriteProcessMemory.EXECUTE_READ	OK	0x00000000	-	 write=no/5 n=99 Nt=8000000D n=0
+q1440.write.VM_WRITE.WriteProcessMemory.NOACCESS	OK	0x00000000	-	 write=no/5 n=99 Nt=8000000D n=0
+q1440.write.VM_WRITE.others	OK	0x00000000	-	 ReadProcessMemory=no/5 IsWow64Process=no/5 IsWow64Process2=no/5 VirtualQueryEx=no/5 GetExitCodeProcess=no/5 GetProcessId=no/5 GetPriorityClass=no/5 VirtualProtectEx=no/5 FlushInstructionCache=yes VirtualAllocEx=no/5
+q1440.write.VM_OPERATION.WriteProcessMemory.READWRITE	OK	0x00000000	-	 write=no/5 n=99 Nt=C0000022 n=0
+q1440.write.VM_OPERATION.WriteProcessMemory.READONLY	OK	0x00000000	-	 write=no/5 n=99 Nt=C0000022 n=0
+q1440.write.VM_OPERATION.WriteProcessMemory.EXECUTE_READ	OK	0x00000000	-	 write=no/5 n=99 Nt=C0000022 n=0
+q1440.write.VM_OPERATION.WriteProcessMemory.NOACCESS	OK	0x00000000	-	 write=no/5 n=99 Nt=C0000022 n=0
+q1440.write.VM_OPERATION.others	OK	0x00000000	-	 ReadProcessMemory=no/5 IsWow64Process=no/5 IsWow64Process2=no/5 VirtualQueryEx=no/5 GetExitCodeProcess=no/5 GetProcessId=no/5 GetPriorityClass=no/5 VirtualProtectEx=yes FlushInstructionCache=yes VirtualAllocEx=yes
+q1440.write.VM_READ.WriteProcessMemory.READWRITE	OK	0x00000000	-	 write=no/5 n=99 Nt=C0000022 n=0
+q1440.write.VM_READ.WriteProcessMemory.READONLY	OK	0x00000000	-	 write=no/5 n=99 Nt=C0000022 n=0
+q1440.write.VM_READ.WriteProcessMemory.EXECUTE_READ	OK	0x00000000	-	 write=no/5 n=99 Nt=C0000022 n=0
+q1440.write.VM_READ.WriteProcessMemory.NOACCESS	OK	0x00000000	-	 write=no/5 n=99 Nt=C0000022 n=0
+q1440.write.VM_READ.others	OK	0x00000000	-	 ReadProcessMemory=yes IsWow64Process=no/5 IsWow64Process2=no/5 VirtualQueryEx=no/5 GetExitCodeProcess=no/5 GetProcessId=no/5 GetPriorityClass=no/5 VirtualProtectEx=no/5 FlushInstructionCache=yes VirtualAllocEx=no/5
+q1440.write.VM_WRITE_OPERATION.WriteProcessMemory.READWRITE	OK	0x00000000	-	 write=yes n=4 Nt=0 n=4
+q1440.write.VM_WRITE_OPERATION.WriteProcessMemory.READONLY	OK	0x00000000	-	 write=no/998 n=99 Nt=8000000D n=0
+q1440.write.VM_WRITE_OPERATION.WriteProcessMemory.EXECUTE_READ	OK	0x00000000	-	 write=yes n=4 Nt=8000000D n=0
+q1440.write.VM_WRITE_OPERATION.WriteProcessMemory.NOACCESS	OK	0x00000000	-	 write=no/998 n=99 Nt=8000000D n=0
+q1440.write.VM_WRITE_OPERATION.others	OK	0x00000000	-	 ReadProcessMemory=no/5 IsWow64Process=yes IsWow64Process2=yes VirtualQueryEx=yes GetExitCodeProcess=yes GetProcessId=yes GetPriorityClass=yes VirtualProtectEx=yes FlushInstructionCache=yes VirtualAllocEx=yes
+q1440.write.VM_READ_WRITE.WriteProcessMemory.READWRITE	OK	0x00000000	-	 write=no/5 n=99 Nt=0 n=4
+q1440.write.VM_READ_WRITE.WriteProcessMemory.READONLY	OK	0x00000000	-	 write=no/5 n=99 Nt=8000000D n=0
+q1440.write.VM_READ_WRITE.WriteProcessMemory.EXECUTE_READ	OK	0x00000000	-	 write=no/5 n=99 Nt=8000000D n=0
+q1440.write.VM_READ_WRITE.WriteProcessMemory.NOACCESS	OK	0x00000000	-	 write=no/5 n=99 Nt=8000000D n=0
+q1440.write.VM_READ_WRITE.others	OK	0x00000000	-	 ReadProcessMemory=yes IsWow64Process=no/5 IsWow64Process2=no/5 VirtualQueryEx=no/5 GetExitCodeProcess=no/5 GetProcessId=no/5 GetPriorityClass=no/5 VirtualProtectEx=no/5 FlushInstructionCache=yes VirtualAllocEx=no/5
+q1440.write.SYNCHRONIZE.WriteProcessMemory.READWRITE	OK	0x00000000	-	 write=no/5 n=99 Nt=C0000022 n=0
+q1440.write.SYNCHRONIZE.WriteProcessMemory.READONLY	OK	0x00000000	-	 write=no/5 n=99 Nt=C0000022 n=0
+q1440.write.SYNCHRONIZE.WriteProcessMemory.EXECUTE_READ	OK	0x00000000	-	 write=no/5 n=99 Nt=C0000022 n=0
+q1440.write.SYNCHRONIZE.WriteProcessMemory.NOACCESS	OK	0x00000000	-	 write=no/5 n=99 Nt=C0000022 n=0
+q1440.write.SYNCHRONIZE.others	OK	0x00000000	-	 ReadProcessMemory=no/5 IsWow64Process=no/5 IsWow64Process2=no/5 VirtualQueryEx=no/5 GetExitCodeProcess=no/5 GetProcessId=no/5 GetPriorityClass=no/5 VirtualProtectEx=no/5 FlushInstructionCache=yes VirtualAllocEx=no/5
+q1440.write.QUERY_LIMITED.WriteProcessMemory.READWRITE	OK	0x00000000	-	 write=no/5 n=0 Nt=C0000022 n=0
+q1440.write.QUERY_LIMITED.WriteProcessMemory.READONLY	OK	0x00000000	-	 write=no/998 n=99 Nt=C0000022 n=0
+q1440.write.QUERY_LIMITED.WriteProcessMemory.EXECUTE_READ	OK	0x00000000	-	 write=no/5 n=99 Nt=C0000022 n=0
+q1440.write.QUERY_LIMITED.WriteProcessMemory.NOACCESS	OK	0x00000000	-	 write=no/998 n=99 Nt=C0000022 n=0
+q1440.write.QUERY_LIMITED.others	OK	0x00000000	-	 ReadProcessMemory=no/5 IsWow64Process=yes IsWow64Process2=yes VirtualQueryEx=yes GetExitCodeProcess=yes GetProcessId=yes GetPriorityClass=yes VirtualProtectEx=no/5 FlushInstructionCache=yes VirtualAllocEx=no/5
+q1440.write.QUERY.WriteProcessMemory.READWRITE	OK	0x00000000	-	 write=no/5 n=0 Nt=C0000022 n=0
+q1440.write.QUERY.WriteProcessMemory.READONLY	OK	0x00000000	-	 write=no/998 n=99 Nt=C0000022 n=0
+q1440.write.QUERY.WriteProcessMemory.EXECUTE_READ	OK	0x00000000	-	 write=no/5 n=99 Nt=C0000022 n=0
+q1440.write.QUERY.WriteProcessMemory.NOACCESS	OK	0x00000000	-	 write=no/998 n=99 Nt=C0000022 n=0
+q1440.write.QUERY.others	OK	0x00000000	-	 ReadProcessMemory=no/5 IsWow64Process=yes IsWow64Process2=yes VirtualQueryEx=yes GetExitCodeProcess=yes GetProcessId=yes GetPriorityClass=yes VirtualProtectEx=no/5 FlushInstructionCache=yes VirtualAllocEx=no/5
+q1440.write.ALL.WriteProcessMemory.READWRITE	OK	0x00000000	-	 write=yes n=4 Nt=0 n=4
+q1440.write.ALL.WriteProcessMemory.READONLY	OK	0x00000000	-	 write=no/998 n=99 Nt=8000000D n=0
+q1440.write.ALL.WriteProcessMemory.EXECUTE_READ	OK	0x00000000	-	 write=yes n=4 Nt=8000000D n=0
+q1440.write.ALL.WriteProcessMemory.NOACCESS	OK	0x00000000	-	 write=no/998 n=99 Nt=8000000D n=0
+q1440.write.ALL.others	OK	0x00000000	-	 ReadProcessMemory=yes IsWow64Process=yes IsWow64Process2=yes VirtualQueryEx=yes GetExitCodeProcess=yes GetProcessId=yes GetPriorityClass=yes VirtualProtectEx=yes FlushInstructionCache=yes VirtualAllocEx=yes
+q1440.write.end	INFO	-	-	starts=1
+q1440.keep.NtCreateEvent.the_name_is_taken	OK	0x00000000	-	 C0000035 handle=zero
+q1440.keep.NtCreateEvent.another_kind_has_the_name	OK	0x00000000	-	 C0000024 handle=zero
+q1440.keep.NtCreateEvent.the_folder_is_missing	OK	0x00000000	-	 C000003A handle=zero
+q1440.keep.NtCreateEvent.bad_Length	OK	0x00000000	-	 C000000D handle=kept
+q1440.keep.NtCreateEvent.bad_attributes	OK	0x00000000	-	 C000000D handle=zero
+q1440.keep.NtCreateEvent.unreadable_attributes	OK	0x00000000	-	 C0000005 handle=kept
+q1440.keep.NtCreateEvent.the_name_is_taken.OPENIF	OK	0x00000000	-	 40000000 handle=set
+q1440.keep.NtCreateMutant.the_name_is_taken	OK	0x00000000	-	 C0000035 handle=zero
+q1440.keep.NtCreateMutant.another_kind_has_the_name	OK	0x00000000	-	 C0000024 handle=zero
+q1440.keep.NtCreateMutant.the_folder_is_missing	OK	0x00000000	-	 C000003A handle=zero
+q1440.keep.NtCreateMutant.bad_Length	OK	0x00000000	-	 C000000D handle=kept
+q1440.keep.NtCreateMutant.bad_attributes	OK	0x00000000	-	 C000000D handle=zero
+q1440.keep.NtCreateMutant.unreadable_attributes	OK	0x00000000	-	 C0000005 handle=kept
+q1440.keep.NtCreateMutant.the_name_is_taken.OPENIF	OK	0x00000000	-	 40000000 handle=set
+q1440.keep.NtCreateSemaphore.the_name_is_taken	OK	0x00000000	-	 C0000035 handle=zero
+q1440.keep.NtCreateSemaphore.another_kind_has_the_name	OK	0x00000000	-	 C0000024 handle=zero
+q1440.keep.NtCreateSemaphore.the_folder_is_missing	OK	0x00000000	-	 C000003A handle=zero
+q1440.keep.NtCreateSemaphore.bad_Length	OK	0x00000000	-	 C000000D handle=kept
+q1440.keep.NtCreateSemaphore.bad_attributes	OK	0x00000000	-	 C000000D handle=zero
+q1440.keep.NtCreateSemaphore.unreadable_attributes	OK	0x00000000	-	 C0000005 handle=kept
+q1440.keep.NtCreateSemaphore.the_name_is_taken.OPENIF	OK	0x00000000	-	 40000000 handle=set
+q1440.keep.NtCreateTimer.the_name_is_taken	OK	0x00000000	-	 C0000035 handle=zero
+q1440.keep.NtCreateTimer.another_kind_has_the_name	OK	0x00000000	-	 C0000024 handle=zero
+q1440.keep.NtCreateTimer.the_folder_is_missing	OK	0x00000000	-	 C000003A handle=zero
+q1440.keep.NtCreateTimer.bad_Length	OK	0x00000000	-	 C000000D handle=kept
+q1440.keep.NtCreateTimer.bad_attributes	OK	0x00000000	-	 C000000D handle=zero
+q1440.keep.NtCreateTimer.unreadable_attributes	OK	0x00000000	-	 C0000005 handle=kept
+q1440.keep.NtCreateTimer.the_name_is_taken.OPENIF	OK	0x00000000	-	 40000000 handle=set
+q1440.keep.NtCreateSection.the_name_is_taken	OK	0x00000000	-	 C0000035 handle=zero
+q1440.keep.NtCreateSection.another_kind_has_the_name	OK	0x00000000	-	 C0000024 handle=zero
+q1440.keep.NtCreateSection.the_folder_is_missing	OK	0x00000000	-	 C000003A handle=zero
+q1440.keep.NtCreateSection.bad_Length	OK	0x00000000	-	 C000000D handle=kept
+q1440.keep.NtCreateSection.bad_attributes	OK	0x00000000	-	 C000000D handle=zero
+q1440.keep.NtCreateSection.unreadable_attributes	OK	0x00000000	-	 C0000005 handle=kept
+q1440.keep.NtCreateSection.the_name_is_taken.OPENIF	OK	0x00000000	-	 40000000 handle=set
+q1440.keep.NtCreateKeyedEvent.the_name_is_taken	OK	0x00000000	-	 C0000035 handle=zero
+q1440.keep.NtCreateKeyedEvent.another_kind_has_the_name	OK	0x00000000	-	 C0000024 handle=zero
+q1440.keep.NtCreateKeyedEvent.the_folder_is_missing	OK	0x00000000	-	 C000003A handle=zero
+q1440.keep.NtCreateKeyedEvent.bad_Length	OK	0x00000000	-	 C000000D handle=kept
+q1440.keep.NtCreateKeyedEvent.bad_attributes	OK	0x00000000	-	 C000000D handle=zero
+q1440.keep.NtCreateKeyedEvent.unreadable_attributes	OK	0x00000000	-	 C0000005 handle=kept
+q1440.keep.NtCreateKeyedEvent.the_name_is_taken.OPENIF	OK	0x00000000	-	 40000000 handle=set
+q1440.keep.NtCreateIoCompletion.the_name_is_taken	OK	0x00000000	-	 C0000035 handle=zero
+q1440.keep.NtCreateIoCompletion.another_kind_has_the_name	OK	0x00000000	-	 C0000024 handle=zero
+q1440.keep.NtCreateIoCompletion.the_folder_is_missing	OK	0x00000000	-	 C000003A handle=zero
+q1440.keep.NtCreateIoCompletion.bad_Length	OK	0x00000000	-	 C000000D handle=kept
+q1440.keep.NtCreateIoCompletion.bad_attributes	OK	0x00000000	-	 C000000D handle=zero
+q1440.keep.NtCreateIoCompletion.unreadable_attributes	OK	0x00000000	-	 C0000005 handle=kept
+q1440.keep.NtCreateIoCompletion.the_name_is_taken.OPENIF	OK	0x00000000	-	 40000000 handle=set
+q1440.keep.NtCreateJobObject.the_name_is_taken	OK	0x00000000	-	 C0000035 handle=zero
+q1440.keep.NtCreateJobObject.another_kind_has_the_name	OK	0x00000000	-	 C0000024 handle=zero
+q1440.keep.NtCreateJobObject.the_folder_is_missing	OK	0x00000000	-	 C000003A handle=zero
+q1440.keep.NtCreateJobObject.bad_Length	OK	0x00000000	-	 C000000D handle=kept
+q1440.keep.NtCreateJobObject.bad_attributes	OK	0x00000000	-	 C000000D handle=zero
+q1440.keep.NtCreateJobObject.unreadable_attributes	OK	0x00000000	-	 C0000005 handle=kept
+q1440.keep.NtCreateJobObject.the_name_is_taken.OPENIF	OK	0x00000000	-	 40000000 handle=set
+q1440.keep.NtCreateDebugObject.the_name_is_taken	OK	0x00000000	-	 C0000035 handle=zero
+q1440.keep.NtCreateDebugObject.another_kind_has_the_name	OK	0x00000000	-	 C0000024 handle=zero
+q1440.keep.NtCreateDebugObject.the_folder_is_missing	OK	0x00000000	-	 C000003A handle=zero
+q1440.keep.NtCreateDebugObject.bad_Length	OK	0x00000000	-	 C000000D handle=kept
+q1440.keep.NtCreateDebugObject.bad_attributes	OK	0x00000000	-	 C000000D handle=zero
+q1440.keep.NtCreateDebugObject.unreadable_attributes	OK	0x00000000	-	 C0000005 handle=kept
+q1440.keep.NtCreateDebugObject.the_name_is_taken.OPENIF	OK	0x00000000	-	 40000000 handle=set
+q1440.keep.NtCreateWaitCompletionPacket.the_name_is_taken	OK	0x00000000	-	 C0000035 handle=zero
+q1440.keep.NtCreateWaitCompletionPacket.another_kind_has_the_name	OK	0x00000000	-	 C0000024 handle=zero
+q1440.keep.NtCreateWaitCompletionPacket.the_folder_is_missing	OK	0x00000000	-	 C000003A handle=zero
+q1440.keep.NtCreateWaitCompletionPacket.bad_Length	OK	0x00000000	-	 C000000D handle=kept
+q1440.keep.NtCreateWaitCompletionPacket.bad_attributes	OK	0x00000000	-	 C000000D handle=zero
+q1440.keep.NtCreateWaitCompletionPacket.unreadable_attributes	OK	0x00000000	-	 C0000005 handle=kept
+q1440.keep.NtCreateWaitCompletionPacket.the_name_is_taken.OPENIF	OK	0x00000000	-	 40000000 handle=set
+q1440.keep.NtCreateDirectoryObject.the_name_is_taken	OK	0x00000000	-	 C0000035 handle=zero
+q1440.keep.NtCreateDirectoryObject.another_kind_has_the_name	OK	0x00000000	-	 C0000024 handle=zero
+q1440.keep.NtCreateDirectoryObject.the_folder_is_missing	OK	0x00000000	-	 C000003A handle=zero
+q1440.keep.NtCreateDirectoryObject.bad_Length	OK	0x00000000	-	 C000000D handle=kept
+q1440.keep.NtCreateDirectoryObject.bad_attributes	OK	0x00000000	-	 C000000D handle=zero
+q1440.keep.NtCreateDirectoryObject.unreadable_attributes	OK	0x00000000	-	 C0000005 handle=kept
+q1440.keep.NtCreateDirectoryObject.the_name_is_taken.OPENIF	OK	0x00000000	-	 40000000 handle=set
+q1440.keep.NtCreateSymbolicLinkObject.the_name_is_taken	OK	0x00000000	-	 C0000035 handle=zero
+q1440.keep.NtCreateSymbolicLinkObject.another_kind_has_the_name	OK	0x00000000	-	 C0000024 handle=zero
+q1440.keep.NtCreateSymbolicLinkObject.the_folder_is_missing	OK	0x00000000	-	 C000003A handle=zero
+q1440.keep.NtCreateSymbolicLinkObject.bad_Length	OK	0x00000000	-	 C000000D handle=kept
+q1440.keep.NtCreateSymbolicLinkObject.bad_attributes	OK	0x00000000	-	 C000000D handle=zero
+q1440.keep.NtCreateSymbolicLinkObject.unreadable_attributes	OK	0x00000000	-	 C0000005 handle=kept
+q1440.keep.NtCreateSymbolicLinkObject.the_name_is_taken.OPENIF	OK	0x00000000	-	 0 handle=set
+q1440.keep.end	INFO	-	-	starts=1
+q1440.timer.notification.never_set	OK	0x00000000	-	 query=0 length=16 state=0 left=negative_as_the_time_since_the_start
+q1440.timer.notification.set_2_s	OK	0x00000000	-	 query=0 length=16 state=0 left=up_to_2_s
+q1440.timer.notification.set_2_s.cancelled	OK	0x00000000	-	 cancel=0,0 query=0 length=16 state=0 left=negative_as_the_time_since_the_start
+q1440.timer.notification.set_30_ms.fired	OK	0x00000000	-	 query=0 length=16 state=1 left=negative_as_the_time_since_the_start
+q1440.timer.notification.set_30_ms.fired.cancelled	OK	0x00000000	-	 cancel=0,1 query=0 length=16 state=1 left=negative_as_the_time_since_the_start
+q1440.timer.notification.fired.set_2_s.cancelled	OK	0x00000000	-	 cancel=0,0 query=0 length=16 state=0 left=negative_as_the_time_since_the_start
+q1440.timer.notification.period_30_ms.fired.cancelled	OK	0x00000000	-	 cancel=0,1 query=0 length=16 state=1 left=negative_as_the_time_since_the_start
+q1440.timer.notification.set_2_s.cancelled.cancelled	OK	0x00000000	-	 cancel=0,0 cancel=0,0 query=0 length=16 state=0 left=negative_as_the_time_since_the_start
+q1440.timer.notification.set_2_s.cancelled.50_ms_later	OK	0x00000000	-	 cancel=0,0 query=0 length=16 state=0 left=negative_as_the_time_since_the_start
+q1440.timer.notification.set_in_the_past.cancelled	OK	0x00000000	-	 cancel=0,1 query=0 length=16 state=1 left=negative_as_the_time_since_the_start
+q1440.timer.synchronization.never_set	OK	0x00000000	-	 query=0 length=16 state=0 left=negative_as_the_time_since_the_start
+q1440.timer.synchronization.set_2_s	OK	0x00000000	-	 query=0 length=16 state=0 left=up_to_2_s
+q1440.timer.synchronization.set_2_s.cancelled	OK	0x00000000	-	 cancel=0,0 query=0 length=16 state=0 left=negative_as_the_time_since_the_start
+q1440.timer.synchronization.set_30_ms.fired	OK	0x00000000	-	 query=0 length=16 state=1 left=negative_as_the_time_since_the_start
+q1440.timer.synchronization.set_30_ms.fired.cancelled	OK	0x00000000	-	 cancel=0,1 query=0 length=16 state=1 left=negative_as_the_time_since_the_start
+q1440.timer.synchronization.fired.set_2_s.cancelled	OK	0x00000000	-	 cancel=0,0 query=0 length=16 state=0 left=negative_as_the_time_since_the_start
+q1440.timer.synchronization.period_30_ms.fired.cancelled	OK	0x00000000	-	 cancel=0,1 query=0 length=16 state=1 left=negative_as_the_time_since_the_start
+q1440.timer.synchronization.set_2_s.cancelled.cancelled	OK	0x00000000	-	 cancel=0,0 cancel=0,0 query=0 length=16 state=0 left=negative_as_the_time_since_the_start
+q1440.timer.synchronization.set_2_s.cancelled.50_ms_later	OK	0x00000000	-	 cancel=0,0 query=0 length=16 state=0 left=negative_as_the_time_since_the_start
+q1440.timer.synchronization.set_in_the_past.cancelled	OK	0x00000000	-	 cancel=0,1 query=0 length=16 state=1 left=negative_as_the_time_since_the_start
+q1440.timer.end	INFO	-	-	starts=1
+q1440.taken.NtCreateEvent.new.no_descriptor	OK	0x00000000	-	 0 handle=set
+q1440.taken.NtCreateEvent.new.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateEvent.new.SACL_empty	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateEvent.new.foreign_owner	OK	0x00000000	-	 C000005A handle=zero
+q1440.taken.NtCreateEvent.taken.no_descriptor	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateEvent.taken.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateEvent.taken.SACL_empty	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateEvent.taken.foreign_owner	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateEvent.taken_OPENIF.no_descriptor	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateEvent.taken_OPENIF.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateEvent.taken_OPENIF.SACL_empty	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateEvent.taken_OPENIF.foreign_owner	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateMutant.new.no_descriptor	OK	0x00000000	-	 0 handle=set
+q1440.taken.NtCreateMutant.new.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateMutant.new.SACL_empty	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateMutant.new.foreign_owner	OK	0x00000000	-	 C000005A handle=zero
+q1440.taken.NtCreateMutant.taken.no_descriptor	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateMutant.taken.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateMutant.taken.SACL_empty	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateMutant.taken.foreign_owner	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateMutant.taken_OPENIF.no_descriptor	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateMutant.taken_OPENIF.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateMutant.taken_OPENIF.SACL_empty	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateMutant.taken_OPENIF.foreign_owner	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateSemaphore.new.no_descriptor	OK	0x00000000	-	 0 handle=set
+q1440.taken.NtCreateSemaphore.new.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateSemaphore.new.SACL_empty	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateSemaphore.new.foreign_owner	OK	0x00000000	-	 C000005A handle=zero
+q1440.taken.NtCreateSemaphore.taken.no_descriptor	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateSemaphore.taken.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateSemaphore.taken.SACL_empty	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateSemaphore.taken.foreign_owner	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateSemaphore.taken_OPENIF.no_descriptor	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateSemaphore.taken_OPENIF.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateSemaphore.taken_OPENIF.SACL_empty	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateSemaphore.taken_OPENIF.foreign_owner	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateTimer.new.no_descriptor	OK	0x00000000	-	 0 handle=set
+q1440.taken.NtCreateTimer.new.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateTimer.new.SACL_empty	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateTimer.new.foreign_owner	OK	0x00000000	-	 C000005A handle=zero
+q1440.taken.NtCreateTimer.taken.no_descriptor	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateTimer.taken.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateTimer.taken.SACL_empty	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateTimer.taken.foreign_owner	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateTimer.taken_OPENIF.no_descriptor	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateTimer.taken_OPENIF.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateTimer.taken_OPENIF.SACL_empty	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateTimer.taken_OPENIF.foreign_owner	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateSection.new.no_descriptor	OK	0x00000000	-	 0 handle=set
+q1440.taken.NtCreateSection.new.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateSection.new.SACL_empty	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateSection.new.foreign_owner	OK	0x00000000	-	 C000005A handle=zero
+q1440.taken.NtCreateSection.taken.no_descriptor	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateSection.taken.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateSection.taken.SACL_empty	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateSection.taken.foreign_owner	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateSection.taken_OPENIF.no_descriptor	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateSection.taken_OPENIF.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateSection.taken_OPENIF.SACL_empty	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateSection.taken_OPENIF.foreign_owner	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateKeyedEvent.new.no_descriptor	OK	0x00000000	-	 0 handle=set
+q1440.taken.NtCreateKeyedEvent.new.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateKeyedEvent.new.SACL_empty	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateKeyedEvent.new.foreign_owner	OK	0x00000000	-	 C000005A handle=zero
+q1440.taken.NtCreateKeyedEvent.taken.no_descriptor	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateKeyedEvent.taken.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateKeyedEvent.taken.SACL_empty	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateKeyedEvent.taken.foreign_owner	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateKeyedEvent.taken_OPENIF.no_descriptor	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateKeyedEvent.taken_OPENIF.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateKeyedEvent.taken_OPENIF.SACL_empty	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateKeyedEvent.taken_OPENIF.foreign_owner	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateIoCompletion.new.no_descriptor	OK	0x00000000	-	 0 handle=set
+q1440.taken.NtCreateIoCompletion.new.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateIoCompletion.new.SACL_empty	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateIoCompletion.new.foreign_owner	OK	0x00000000	-	 C000005A handle=zero
+q1440.taken.NtCreateIoCompletion.taken.no_descriptor	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateIoCompletion.taken.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateIoCompletion.taken.SACL_empty	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateIoCompletion.taken.foreign_owner	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateIoCompletion.taken_OPENIF.no_descriptor	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateIoCompletion.taken_OPENIF.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateIoCompletion.taken_OPENIF.SACL_empty	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateIoCompletion.taken_OPENIF.foreign_owner	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateJobObject.new.no_descriptor	OK	0x00000000	-	 0 handle=set
+q1440.taken.NtCreateJobObject.new.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateJobObject.new.SACL_empty	OK	0x00000000	-	 0 handle=set
+q1440.taken.NtCreateJobObject.new.foreign_owner	OK	0x00000000	-	 C000005A handle=zero
+q1440.taken.NtCreateJobObject.taken.no_descriptor	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateJobObject.taken.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateJobObject.taken.SACL_empty	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateJobObject.taken.foreign_owner	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateJobObject.taken_OPENIF.no_descriptor	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateJobObject.taken_OPENIF.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateJobObject.taken_OPENIF.SACL_empty	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateJobObject.taken_OPENIF.foreign_owner	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateDebugObject.new.no_descriptor	OK	0x00000000	-	 0 handle=set
+q1440.taken.NtCreateDebugObject.new.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateDebugObject.new.SACL_empty	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateDebugObject.new.foreign_owner	OK	0x00000000	-	 C000005A handle=zero
+q1440.taken.NtCreateDebugObject.taken.no_descriptor	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateDebugObject.taken.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateDebugObject.taken.SACL_empty	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateDebugObject.taken.foreign_owner	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateDebugObject.taken_OPENIF.no_descriptor	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateDebugObject.taken_OPENIF.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateDebugObject.taken_OPENIF.SACL_empty	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateDebugObject.taken_OPENIF.foreign_owner	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateWaitCompletionPacket.new.no_descriptor	OK	0x00000000	-	 0 handle=set
+q1440.taken.NtCreateWaitCompletionPacket.new.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateWaitCompletionPacket.new.SACL_empty	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateWaitCompletionPacket.new.foreign_owner	OK	0x00000000	-	 C000005A handle=zero
+q1440.taken.NtCreateWaitCompletionPacket.taken.no_descriptor	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateWaitCompletionPacket.taken.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateWaitCompletionPacket.taken.SACL_empty	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateWaitCompletionPacket.taken.foreign_owner	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateWaitCompletionPacket.taken_OPENIF.no_descriptor	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateWaitCompletionPacket.taken_OPENIF.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateWaitCompletionPacket.taken_OPENIF.SACL_empty	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateWaitCompletionPacket.taken_OPENIF.foreign_owner	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateDirectoryObject.new.no_descriptor	OK	0x00000000	-	 0 handle=set
+q1440.taken.NtCreateDirectoryObject.new.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateDirectoryObject.new.SACL_empty	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateDirectoryObject.new.foreign_owner	OK	0x00000000	-	 C000005A handle=zero
+q1440.taken.NtCreateDirectoryObject.taken.no_descriptor	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateDirectoryObject.taken.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateDirectoryObject.taken.SACL_empty	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateDirectoryObject.taken.foreign_owner	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateDirectoryObject.taken_OPENIF.no_descriptor	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateDirectoryObject.taken_OPENIF.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateDirectoryObject.taken_OPENIF.SACL_empty	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateDirectoryObject.taken_OPENIF.foreign_owner	OK	0x00000000	-	 40000000 handle=set
+q1440.taken.NtCreateSymbolicLinkObject.new.no_descriptor	OK	0x00000000	-	 0 handle=set
+q1440.taken.NtCreateSymbolicLinkObject.new.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateSymbolicLinkObject.new.SACL_empty	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateSymbolicLinkObject.new.foreign_owner	OK	0x00000000	-	 C000005A handle=zero
+q1440.taken.NtCreateSymbolicLinkObject.taken.no_descriptor	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateSymbolicLinkObject.taken.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateSymbolicLinkObject.taken.SACL_empty	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateSymbolicLinkObject.taken.foreign_owner	OK	0x00000000	-	 C0000035 handle=zero
+q1440.taken.NtCreateSymbolicLinkObject.taken_OPENIF.no_descriptor	OK	0x00000000	-	 0 handle=set
+q1440.taken.NtCreateSymbolicLinkObject.taken_OPENIF.SACL_NULL	OK	0x00000000	-	 C0000061 handle=zero
+q1440.taken.NtCreateSymbolicLinkObject.taken_OPENIF.SACL_empty	OK	0x00000000	-	 0 handle=set
+q1440.taken.NtCreateSymbolicLinkObject.taken_OPENIF.foreign_owner	OK	0x00000000	-	 0 handle=set
+q1440.taken.CreateMailslot.new.no_descriptor	OK	0x00000000	-	 yes/0
+q1440.taken.CreatePrivateNamespace.new.no_descriptor	OK	0x00000000	-	 yes/0
+q1440.taken.CreateWindowStation.new.no_descriptor	OK	0x00000000	-	 yes/0
+q1440.taken.CreateDesktop.new.no_descriptor	OK	0x00000000	-	 yes/0
+q1440.taken.CreateFile_on_a_pipe.missing.no_descriptor	OK	0x00000000	-	 no/2
+q1440.taken.CreateMailslot.new.SACL_NULL	OK	0x00000000	-	 no/1314
+q1440.taken.CreatePrivateNamespace.new.SACL_NULL	OK	0x00000000	-	 no/1314
+q1440.taken.CreateWindowStation.new.SACL_NULL	OK	0x00000000	-	 no/1314
+q1440.taken.CreateDesktop.new.SACL_NULL	OK	0x00000000	-	 no/1314
+q1440.taken.CreateFile_on_a_pipe.missing.SACL_NULL	OK	0x00000000	-	 no/2
+q1440.taken.CreateMailslot.new.SACL_empty	OK	0x00000000	-	 no/1314
+q1440.taken.CreatePrivateNamespace.new.SACL_empty	OK	0x00000000	-	 no/1314
+q1440.taken.CreateWindowStation.new.SACL_empty	OK	0x00000000	-	 no/1314
+q1440.taken.CreateDesktop.new.SACL_empty	OK	0x00000000	-	 no/1314
+q1440.taken.CreateFile_on_a_pipe.missing.SACL_empty	OK	0x00000000	-	 no/2
+q1440.taken.CreateMailslot.new.foreign_owner	OK	0x00000000	-	 no/1307
+q1440.taken.CreatePrivateNamespace.new.foreign_owner	OK	0x00000000	-	 no/1307
+q1440.taken.CreateWindowStation.new.foreign_owner	OK	0x00000000	-	 no/1307
+q1440.taken.CreateDesktop.new.foreign_owner	OK	0x00000000	-	 no/1307
+q1440.taken.CreateFile_on_a_pipe.missing.foreign_owner	OK	0x00000000	-	 no/2
+q1440.taken.CreateMailslot.taken.no_descriptor	OK	0x00000000	-	 no/183
+q1440.taken.CreatePrivateNamespace.taken.no_descriptor	OK	0x00000000	-	 no/183
+q1440.taken.CreateWindowStation.taken.no_descriptor	OK	0x00000000	-	 yes/0
+q1440.taken.CreateDesktop.taken.no_descriptor	OK	0x00000000	-	 yes/0
+q1440.taken.CreateFile_on_a_pipe.there.no_descriptor	OK	0x00000000	-	 yes/0
+q1440.taken.CreateMailslot.taken.SACL_NULL	OK	0x00000000	-	 no/183
+q1440.taken.CreatePrivateNamespace.taken.SACL_NULL	OK	0x00000000	-	 no/183
+q1440.taken.CreateWindowStation.taken.SACL_NULL	OK	0x00000000	-	 no/1314
+q1440.taken.CreateDesktop.taken.SACL_NULL	OK	0x00000000	-	 no/1314
+q1440.taken.CreateFile_on_a_pipe.there.SACL_NULL	OK	0x00000000	-	 no/1314
+q1440.taken.CreateMailslot.taken.SACL_empty	OK	0x00000000	-	 no/183
+q1440.taken.CreatePrivateNamespace.taken.SACL_empty	OK	0x00000000	-	 no/183
+q1440.taken.CreateWindowStation.taken.SACL_empty	OK	0x00000000	-	 yes/0
+q1440.taken.CreateDesktop.taken.SACL_empty	OK	0x00000000	-	 yes/0
+q1440.taken.CreateFile_on_a_pipe.there.SACL_empty	OK	0x00000000	-	 yes/0
+q1440.taken.CreateMailslot.taken.foreign_owner	OK	0x00000000	-	 no/183
+q1440.taken.CreatePrivateNamespace.taken.foreign_owner	OK	0x00000000	-	 no/183
+q1440.taken.CreateWindowStation.taken.foreign_owner	OK	0x00000000	-	 yes/0
+q1440.taken.CreateDesktop.taken.foreign_owner	OK	0x00000000	-	 yes/0
+q1440.taken.CreateFile_on_a_pipe.there.foreign_owner	OK	0x00000000	-	 yes/0
+q1440.taken.end	INFO	-	-	starts=1
+q1440.order.SetEvent.the_other_process_waits_first	OK	0x00000000	-	 woken: the_other_process
+q1440.order.SetEvent.the_own_thread_waits_first	OK	0x00000000	-	 woken: the_own_thread 
+q1440.order.PulseEvent.the_other_process_waits_first	OK	0x00000000	-	 woken: the_other_process
+q1440.order.PulseEvent.the_own_thread_waits_first	OK	0x00000000	-	 woken: the_own_thread 
+q1440.order.ReleaseSemaphore.the_other_process_waits_first	OK	0x00000000	-	 woken: the_other_process
+q1440.order.ReleaseSemaphore.the_own_thread_waits_first	OK	0x00000000	-	 woken: the_own_thread 
+q1440.order.end	INFO	-	-	starts=1
+q1440.user.CreateProcessAsUserA.command_line_only.700_characters	OK	0x00000000	-	 made=yes exit=51
+q1440.user.CreateProcessAsUserA.command_line_only.32766_characters	OK	0x00000000	-	 made=yes exit=51
+q1440.user.CreateProcessAsUserA.command_line_only.32767_characters	OK	0x00000000	-	 made=no/87
+q1440.user.CreateProcessAsUserA.command_line_only.40000_characters	OK	0x00000000	-	 made=no/87
+q1440.user.CreateProcessAsUserA.command_line_only.65534_characters	OK	0x00000000	-	 made=no/87
+q1440.user.CreateProcessAsUserA.command_line_only.65535_characters	OK	0x00000000	-	 made=no/206
+q1440.user.CreateProcessAsUserA.command_line_only.70000_characters	OK	0x00000000	-	 made=no/206
+q1440.user.CreateProcessAsUserA.with_application_name.700_characters	OK	0x00000000	-	 made=yes exit=51
+q1440.user.CreateProcessAsUserA.with_application_name.32766_characters	OK	0x00000000	-	 made=yes exit=51
+q1440.user.CreateProcessAsUserA.with_application_name.32767_characters	OK	0x00000000	-	 made=no/87
+q1440.user.CreateProcessAsUserA.with_application_name.40000_characters	OK	0x00000000	-	 made=no/87
+q1440.user.CreateProcessAsUserA.with_application_name.65534_characters	OK	0x00000000	-	 made=no/87
+q1440.user.CreateProcessAsUserA.with_application_name.65535_characters	OK	0x00000000	-	 made=no/206
+q1440.user.CreateProcessAsUserA.with_application_name.70000_characters	OK	0x00000000	-	 made=no/206
+q1440.user.end	INFO	-	-	starts=1
+q1440.memory.until_100_percent_are_free	OK	0x00000000	-	 total_GB=16 free_percent=82 free_MB=13400 old:low=0,high=1,wait_low=102,wait_high=0 new:low=0,high=1
+q1440.memory.until_60_percent_are_free	OK	0x00000000	-	 not asked here
+q1440.memory.until_45_percent_are_free	OK	0x00000000	-	 not asked here
+q1440.memory.until_30_percent_are_free	OK	0x00000000	-	 not asked here
+q1440.memory.until_20_percent_are_free	OK	0x00000000	-	 not asked here
+q1440.memory.until_12_percent_are_free	OK	0x00000000	-	 not asked here
+q1440.memory.until_8_percent_are_free	OK	0x00000000	-	 not asked here
+q1440.memory.until_5_percent_are_free	OK	0x00000000	-	 not asked here
+q1440.memory.bad_arguments	OK	0x00000000	-	 an_event=yes NULL_handle=no/87 no_result=no/87 kept=0 type_2=no/87
+q1440.memory.end	INFO	-	-	starts=1

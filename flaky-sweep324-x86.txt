@@ -1,0 +1,7 @@
+q1440.bare.msvcrt.strtol base1
+q1440.bare.msvcrt.wcstol base1
+q1440.p3._mktemp_s ok
+q1440.p3.strtok_s ok
+q1440.p3.strtol base1
+q1440.p3.wcstok_s ok
+q1440.p3.wcstol base1

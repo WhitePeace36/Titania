@@ -1,0 +1,191 @@
+#oracle v2 suite=q1440dllcontext30 ptr=8 groups=7
+q1440.left.nothing.DLL_without.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=- after_LoadLibrary=- older_thread=- thread=- back=0 after_it=- after_FreeLibrary=-
+q1440.left.nothing.DLL_without.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=K* older_thread=- thread=K* back=0 after_it=K* own_given_back=1/4711 then=- after_FreeLibrary=-
+q1440.left.nothing.DLL_without.caller_gives_his_back_first	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=K* older_thread=- thread=K* own_given_back=1/4711 then=- back=0 after_it=- after_FreeLibrary=-
+q1440.left.nothing.DLL_with_manifest_2.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=A* after_LoadLibrary=- older_thread=- thread=- back=0 after_it=- after_FreeLibrary=-
+q1440.left.nothing.DLL_with_manifest_2.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=A* after_LoadLibrary=K* older_thread=- thread=K* back=0 after_it=K* own_given_back=1/4711 then=- after_FreeLibrary=-
+q1440.left.nothing.DLL_with_manifest_2.caller_gives_his_back_first	OK	0x00000000	-	 exit=0; before=K* a.attach=A* after_LoadLibrary=K* older_thread=- thread=K* own_given_back=1/4711 then=- back=0 after_it=- after_FreeLibrary=-
+q1440.left.ATTACH.DLL_without.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=- after_LoadLibrary=C* older_thread=- thread=C* back=1 after_it=- after_FreeLibrary=-
+q1440.left.ATTACH.DLL_without.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=C* older_thread=- thread=C* back=1 after_it=K* own_given_back=1/4711 then=- after_FreeLibrary=-
+q1440.left.ATTACH.DLL_without.caller_gives_his_back_first	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=C* older_thread=- thread=C* raised_C015000F then=C* back=1 after_it=K* after_FreeLibrary=K*
+q1440.left.ATTACH.DLL_with_manifest_2.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=A* LoadLibrary=1114 after_LoadLibrary=C*
+q1440.left.ATTACH.DLL_with_manifest_2.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=A* LoadLibrary=1114 after_LoadLibrary=C*
+q1440.left.ATTACH.DLL_with_manifest_2.caller_gives_his_back_first	OK	0x00000000	-	 exit=0; before=K* a.attach=A* LoadLibrary=1114 after_LoadLibrary=C*
+q1440.left.ATTACH_two.DLL_without.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=- after_LoadLibrary=D* older_thread=- thread=D* back=2 after_it=- after_FreeLibrary=-
+q1440.left.ATTACH_two.DLL_without.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=D* older_thread=- thread=D* back=2 after_it=K* own_given_back=1/4711 then=- after_FreeLibrary=-
+q1440.left.ATTACH_two.DLL_without.caller_gives_his_back_first	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=D* older_thread=- thread=D* raised_C015000F then=D* back=2 after_it=K* after_FreeLibrary=K*
+q1440.left.ATTACH_two.DLL_with_manifest_2.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=A* LoadLibrary=1114 after_LoadLibrary=D*
+q1440.left.ATTACH_two.DLL_with_manifest_2.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=A* LoadLibrary=1114 after_LoadLibrary=D*
+q1440.left.ATTACH_two.DLL_with_manifest_2.caller_gives_his_back_first	OK	0x00000000	-	 exit=0; before=K* a.attach=A* LoadLibrary=1114 after_LoadLibrary=D*
+q1440.left.THREAD_ATTACH.DLL_without.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=- after_LoadLibrary=- thread=C* back=1 after_it=- older_thread=- after_FreeLibrary=-
+q1440.left.THREAD_ATTACH.DLL_without.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=K* thread=C* back=1 after_it=K* older_thread=- after_FreeLibrary=K*
+q1440.left.THREAD_ATTACH.DLL_with_manifest_2.caller_without	OK	0x00000000	-	 exit=C0150010; before=- a.attach=A* after_LoadLibrary=-
+q1440.left.THREAD_ATTACH.DLL_with_manifest_2.caller_with_a_context	OK	0x00000000	-	 exit=C015000F; before=K* a.attach=A* after_LoadLibrary=K*
+q1440.left.TLS_callback.DLL_without.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=C* after_LoadLibrary=C* older_thread=- thread=C* back=1 after_it=- after_FreeLibrary=-
+q1440.left.TLS_callback.DLL_without.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=C* after_LoadLibrary=C* older_thread=- thread=C* back=1 after_it=K* own_given_back=1/4711 then=- after_FreeLibrary=-
+q1440.left.TLS_callback.DLL_without.caller_gives_his_back_first	OK	0x00000000	-	 exit=0; before=K* a.attach=C* after_LoadLibrary=C* older_thread=- thread=C* raised_C015000F then=C* back=1 after_it=K* after_FreeLibrary=K*
+q1440.left.TLS_callback.DLL_with_manifest_2.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=C* LoadLibrary=1114 after_LoadLibrary=C*
+q1440.left.TLS_callback.DLL_with_manifest_2.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=C* LoadLibrary=1114 after_LoadLibrary=C*
+q1440.left.TLS_callback.DLL_with_manifest_2.caller_gives_his_back_first	OK	0x00000000	-	 exit=0; before=K* a.attach=C* LoadLibrary=1114 after_LoadLibrary=C*
+q1440.left.end	INFO	-	-	starts=1
+q1440.exit.ExitProcess_in_ATTACH.caller_without	OK	0x00000000	-	 exit=9; b.attach=- m.attach=M* before=- e.attach=E* m.detach=M* b.detach=-
+q1440.exit.ExitProcess_in_ATTACH.caller_with_a_context	OK	0x00000000	-	 exit=9; b.attach=- m.attach=M* before=K* e.attach=E* m.detach=M* b.detach=-
+q1440.exit.loaded_and_ExitProcess_later.caller_without	OK	0x00000000	-	 exit=8; b.attach=- m.attach=M* before=- e.attach=E* after_LoadLibrary=- e.detach=E* m.detach=M* b.detach=-
+q1440.exit.loaded_and_ExitProcess_later.caller_with_a_context	OK	0x00000000	-	 exit=8; b.attach=- m.attach=M* before=K* e.attach=E* after_LoadLibrary=K* e.detach=E* m.detach=M* b.detach=-
+q1440.exit.not_loaded.caller_without	OK	0x00000000	-	 exit=8; b.attach=- m.attach=M* before=- after_LoadLibrary=- m.detach=M* b.detach=-
+q1440.exit.not_loaded.caller_with_a_context	OK	0x00000000	-	 exit=8; b.attach=- m.attach=M* before=K* after_LoadLibrary=K* m.detach=M* b.detach=-
+q1440.exit.end	INFO	-	-	starts=1
+q1440.bad.not_XML.resource_1.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=- after_LoadLibrary=- a.detach=-
+q1440.bad.not_XML.resource_1.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=K* a.detach=K*
+q1440.bad.not_XML.resource_2.caller_without	OK	0x00000000	-	 exit=0; before=- LoadLibrary=14001 after_LoadLibrary=-
+q1440.bad.not_XML.resource_2.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* LoadLibrary=14001 after_LoadLibrary=K*
+q1440.bad.not_XML.resource_3.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=- after_LoadLibrary=- a.detach=-
+q1440.bad.not_XML.resource_3.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=K* a.detach=K*
+q1440.bad.cut_off.resource_1.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=- after_LoadLibrary=- a.detach=-
+q1440.bad.cut_off.resource_1.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=K* a.detach=K*
+q1440.bad.cut_off.resource_2.caller_without	OK	0x00000000	-	 exit=0; before=- LoadLibrary=14001 after_LoadLibrary=-
+q1440.bad.cut_off.resource_2.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* LoadLibrary=14001 after_LoadLibrary=K*
+q1440.bad.cut_off.resource_3.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=- after_LoadLibrary=- a.detach=-
+q1440.bad.cut_off.resource_3.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=K* a.detach=K*
+q1440.bad.unknown_element.resource_1.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=- after_LoadLibrary=- a.detach=-
+q1440.bad.unknown_element.resource_1.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=K* a.detach=K*
+q1440.bad.unknown_element.resource_2.caller_without	OK	0x00000000	-	 exit=0; before=- LoadLibrary=14001 after_LoadLibrary=-
+q1440.bad.unknown_element.resource_2.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* LoadLibrary=14001 after_LoadLibrary=K*
+q1440.bad.unknown_element.resource_3.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=- after_LoadLibrary=- a.detach=-
+q1440.bad.unknown_element.resource_3.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=K* a.detach=K*
+q1440.bad.missing_assembly.resource_1.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=- after_LoadLibrary=- a.detach=-
+q1440.bad.missing_assembly.resource_1.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=K* a.detach=K*
+q1440.bad.missing_assembly.resource_2.caller_without	OK	0x00000000	-	 exit=0; before=- LoadLibrary=14001 after_LoadLibrary=-
+q1440.bad.missing_assembly.resource_2.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* LoadLibrary=14001 after_LoadLibrary=K*
+q1440.bad.missing_assembly.resource_3.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=- after_LoadLibrary=- a.detach=-
+q1440.bad.missing_assembly.resource_3.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=K* a.detach=K*
+q1440.bad.the_same_file_twice.resource_1.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=- after_LoadLibrary=- a.detach=-
+q1440.bad.the_same_file_twice.resource_1.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=K* a.detach=K*
+q1440.bad.the_same_file_twice.resource_2.caller_without	OK	0x00000000	-	 exit=0; before=- LoadLibrary=14001 after_LoadLibrary=-
+q1440.bad.the_same_file_twice.resource_2.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* LoadLibrary=14001 after_LoadLibrary=K*
+q1440.bad.the_same_file_twice.resource_3.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=- after_LoadLibrary=- a.detach=-
+q1440.bad.the_same_file_twice.resource_3.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=K* a.detach=K*
+q1440.bad.good.resource_1.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=- after_LoadLibrary=- a.detach=-
+q1440.bad.good.resource_1.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=K* a.detach=K*
+q1440.bad.good.resource_2.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=A* after_LoadLibrary=- a.detach=A*
+q1440.bad.good.resource_2.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=A* after_LoadLibrary=K* a.detach=A*
+q1440.bad.good.resource_3.caller_without	OK	0x00000000	-	 exit=0; before=- a.attach=- after_LoadLibrary=- a.detach=-
+q1440.bad.good.resource_3.caller_with_a_context	OK	0x00000000	-	 exit=0; before=K* a.attach=K* after_LoadLibrary=K* a.detach=K*
+q1440.bad.end	INFO	-	-	starts=1
+q1440.names.0	OK	0x00000000	-	 exit=0;[kernel32.dll] GetModuleHandle=found/0 LoadLibrary=loaded/0 as_data_file=loaded/0 SEARCH_SYSTEM32=loaded/0
+q1440.names.1	OK	0x00000000	-	 exit=0;[kernel32.dll  ] GetModuleHandle=NULL/126 LoadLibrary=loaded/0 as_data_file=loaded/0 SEARCH_SYSTEM32=loaded/0
+q1440.names.2	OK	0x00000000	-	 exit=0;[kernel32.dll ] GetModuleHandle=NULL/126 LoadLibrary=loaded/0 as_data_file=loaded/0 SEARCH_SYSTEM32=loaded/0
+q1440.names.3	OK	0x00000000	-	 exit=0;[kernel32  ] GetModuleHandle=NULL/126 LoadLibrary=loaded/0 as_data_file=loaded/0 SEARCH_SYSTEM32=loaded/0
+q1440.names.4	OK	0x00000000	-	 exit=0;[kernel32. ] GetModuleHandle=NULL/126 LoadLibrary=NULL/126 as_data_file=NULL/2 SEARCH_SYSTEM32=NULL/126
+q1440.names.5	OK	0x00000000	-	 exit=0;[kernel32.dll.] GetModuleHandle=found/0 LoadLibrary=loaded/0 as_data_file=loaded/0 SEARCH_SYSTEM32=loaded/0
+q1440.names.6	OK	0x00000000	-	 exit=0;[kernel32.dll. ] GetModuleHandle=NULL/126 LoadLibrary=loaded/0 as_data_file=loaded/0 SEARCH_SYSTEM32=loaded/0
+q1440.names.7	OK	0x00000000	-	 exit=0;[ kernel32.dll] GetModuleHandle=NULL/126 LoadLibrary=NULL/126 as_data_file=NULL/2 SEARCH_SYSTEM32=NULL/126
+q1440.names.8	OK	0x00000000	-	 exit=0;[kernel32.dll ] GetModuleHandle=NULL/126 LoadLibrary=NULL/126 as_data_file=NULL/2 SEARCH_SYSTEM32=NULL/126
+q1440.names.9	OK	0x00000000	-	 exit=0;[.] GetModuleHandle=NULL/126 LoadLibrary=NULL/6 as_data_file=NULL/5 SEARCH_SYSTEM32=NULL/6
+q1440.names.10	OK	0x00000000	-	 exit=0;[..] GetModuleHandle=NULL/126 LoadLibrary=NULL/6 as_data_file=NULL/5 SEARCH_SYSTEM32=NULL/6
+q1440.names.11	OK	0x00000000	-	 exit=0;[] GetModuleHandle=NULL/126 LoadLibrary=NULL/87 as_data_file=NULL/87 SEARCH_SYSTEM32=NULL/87
+q1440.names.12	OK	0x00000000	-	 exit=0;[ ] GetModuleHandle=NULL/126 LoadLibrary=NULL/87 as_data_file=NULL/87 SEARCH_SYSTEM32=NULL/87
+q1440.names.13	OK	0x00000000	-	 exit=0;[a1.dll ] GetModuleHandle=NULL/126 LoadLibrary=loaded/0 as_data_file=loaded/0 SEARCH_SYSTEM32=loaded/0
+q1440.names.14	OK	0x00000000	-	 exit=0;[a1.dll] GetModuleHandle=found/0 LoadLibrary=loaded/0 as_data_file=loaded/0 SEARCH_SYSTEM32=loaded/0
+q1440.names.15	OK	0x00000000	-	 exit=0;[a1.dll  ] GetModuleHandle=NULL/126 LoadLibrary=loaded/0 as_data_file=loaded/0 SEARCH_SYSTEM32=loaded/0
+q1440.names.16	OK	0x00000000	-	 exit=0;[b1.dll ] GetModuleHandle=NULL/126 LoadLibrary=loaded/0 as_data_file=loaded/0 SEARCH_SYSTEM32=loaded/0
+q1440.names.17	OK	0x00000000	-	 exit=0;[...] GetModuleHandle=NULL/126 LoadLibrary=NULL/6 as_data_file=NULL/5 SEARCH_SYSTEM32=NULL/6
+q1440.names.18	OK	0x00000000	-	 exit=0;[\] GetModuleHandle=NULL/126 LoadLibrary=NULL/126 as_data_file=NULL/5 SEARCH_SYSTEM32=NULL/126
+q1440.names.19	OK	0x00000000	-	 exit=0;[/] GetModuleHandle=NULL/126 LoadLibrary=NULL/126 as_data_file=NULL/5 SEARCH_SYSTEM32=NULL/126
+q1440.names.20	OK	0x00000000	-	 exit=0;[C:] GetModuleHandle=NULL/126 LoadLibrary=NULL/126 as_data_file=NULL/5 SEARCH_SYSTEM32=NULL/126
+q1440.names.21	OK	0x00000000	-	 exit=0;[a1] GetModuleHandle=found/0 LoadLibrary=loaded/0 as_data_file=loaded/0 SEARCH_SYSTEM32=loaded/0
+q1440.names.22	OK	0x00000000	-	 exit=0;[a1.] GetModuleHandle=NULL/126 LoadLibrary=NULL/126 as_data_file=NULL/2 SEARCH_SYSTEM32=NULL/126
+q1440.names.23	OK	0x00000000	-	 exit=0;[kernel32.] GetModuleHandle=NULL/126 LoadLibrary=NULL/126 as_data_file=NULL/2 SEARCH_SYSTEM32=NULL/126
+q1440.names.end	INFO	-	-	starts=1
+q1440.pool.ATTACH_succeeds	OK	0x00000000	-	 exit=0; a.attach=- queued pool_callback_called still_there=1
+q1440.pool.ATTACH_succeeds.FreeLibrary_at_once	OK	0x00000000	-	 exit=0; a.attach=- queued freed still_there=0
+q1440.pool.ATTACH_fails	OK	0x00000000	-	 exit=0; a.attach=- queued LoadLibrary=1114 still_there=0
+q1440.pool.end	INFO	-	-	starts=1
+q1440.place.q1440z.dll.nowhere.not_loaded.HMODULE_and_2	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.q1440z.dll.nowhere.not_loaded.manifest_file	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.q1440z.dll.beside_the_program.not_loaded.HMODULE_and_2	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.q1440z.dll.beside_the_program.not_loaded.manifest_file	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.q1440z.dll.beside_the_program.loaded_before.HMODULE_and_2	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=found
+q1440.place.q1440z.dll.beside_the_program.loaded_before.manifest_file	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=found
+q1440.place.q1440z.dll.System32.not_loaded.HMODULE_and_2	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL removed=1
+q1440.place.q1440z.dll.System32.not_loaded.manifest_file	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL removed=1
+q1440.place.q1440z.dll.System32.loaded_before.HMODULE_and_2	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=found removed=1
+q1440.place.q1440z.dll.System32.loaded_before.manifest_file	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=found removed=1
+q1440.place.q1440z.dll.AddDllDirectory.not_loaded.HMODULE_and_2	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.q1440z.dll.AddDllDirectory.not_loaded.manifest_file	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.q1440z.dll.AddDllDirectory.loaded_before.HMODULE_and_2	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=found
+q1440.place.q1440z.dll.AddDllDirectory.loaded_before.manifest_file	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=found
+q1440.place.q1440z.dll.AddDllDirectory_and_SetDefaultDllDirectories.not_loaded.HMODULE_and_2	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.q1440z.dll.AddDllDirectory_and_SetDefaultDllDirectories.not_loaded.manifest_file	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.q1440z.dll.PATH.not_loaded.HMODULE_and_2	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.q1440z.dll.PATH.not_loaded.manifest_file	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.q1440z.dll.PATH.loaded_before.HMODULE_and_2	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=found
+q1440.place.q1440z.dll.PATH.loaded_before.manifest_file	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=found
+q1440.place.comctl32.dll.nowhere.not_loaded.HMODULE_and_2	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.comctl32.dll.nowhere.not_loaded.manifest_file	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.comctl32.dll.nowhere.loaded_before.HMODULE_and_2	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=found
+q1440.place.comctl32.dll.nowhere.loaded_before.manifest_file	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=found
+q1440.place.comctl32.dll.beside_the_program.not_loaded.HMODULE_and_2	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.comctl32.dll.beside_the_program.not_loaded.manifest_file	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.comctl32.dll.beside_the_program.loaded_before.HMODULE_and_2	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.comctl32.dll.beside_the_program.loaded_before.manifest_file	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.comctl32.dll.AddDllDirectory.not_loaded.HMODULE_and_2	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.comctl32.dll.AddDllDirectory.not_loaded.manifest_file	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.comctl32.dll.AddDllDirectory.loaded_before.HMODULE_and_2	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.comctl32.dll.AddDllDirectory.loaded_before.manifest_file	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.version.dll.nowhere.not_loaded.HMODULE_and_2	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.version.dll.nowhere.not_loaded.manifest_file	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.version.dll.nowhere.loaded_before.HMODULE_and_2	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=found
+q1440.place.version.dll.nowhere.loaded_before.manifest_file	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=found
+q1440.place.version.dll.beside_the_program.not_loaded.HMODULE_and_2	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.version.dll.beside_the_program.not_loaded.manifest_file	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.version.dll.beside_the_program.loaded_before.HMODULE_and_2	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=found
+q1440.place.version.dll.beside_the_program.loaded_before.manifest_file	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=found
+q1440.place.version.dll.AddDllDirectory.not_loaded.HMODULE_and_2	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.version.dll.AddDllDirectory.not_loaded.manifest_file	OK	0x00000000	-	 exit=0; GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=NULL
+q1440.place.version.dll.AddDllDirectory.loaded_before.HMODULE_and_2	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=found
+q1440.place.version.dll.AddDllDirectory.loaded_before.manifest_file	OK	0x00000000	-	 exit=0; first=loaded GetModuleHandle=NULL/126 LoadLibrary=NULL/126 without_the_context=found
+q1440.place.end	INFO	-	-	starts=1
+q1440.reset.1_pages.READWRITE.never_written	OK	0x00000000	-	NULL/170
+q1440.reset.1_pages.READWRITE.written	OK	0x00000000	-	NULL/170
+q1440.reset.1_pages.READWRITE.MEM_RESET_before	OK	0x00000000	-	the_address/0
+q1440.reset.1_pages.READWRITE.MEM_RESET_after_the_protection	OK	0x00000000	-	the_address/0
+q1440.reset.1_pages.NOACCESS.never_written	OK	0x00000000	-	NULL/170
+q1440.reset.1_pages.NOACCESS.written	OK	0x00000000	-	NULL/170
+q1440.reset.1_pages.NOACCESS.MEM_RESET_before	OK	0x00000000	-	the_address/0
+q1440.reset.1_pages.NOACCESS.MEM_RESET_after_the_protection	OK	0x00000000	-	the_address/0
+q1440.reset.1_pages.READONLY.never_written	OK	0x00000000	-	NULL/170
+q1440.reset.1_pages.READONLY.written	OK	0x00000000	-	NULL/170
+q1440.reset.1_pages.READONLY.MEM_RESET_before	OK	0x00000000	-	the_address/0
+q1440.reset.1_pages.READONLY.MEM_RESET_after_the_protection	OK	0x00000000	-	the_address/0
+q1440.reset.1_pages.GUARD.never_written	OK	0x00000000	-	NULL/170
+q1440.reset.1_pages.GUARD.written	OK	0x00000000	-	NULL/170
+q1440.reset.1_pages.GUARD.MEM_RESET_before	OK	0x00000000	-	the_address/0
+q1440.reset.1_pages.GUARD.MEM_RESET_after_the_protection	OK	0x00000000	-	the_address/0
+q1440.reset.1_pages.reserved.never_written	OK	0x00000000	-	NULL/170
+q1440.reset.1_pages.decommitted.never_written	OK	0x00000000	-	NULL/170
+q1440.reset.1_pages.decommitted.written	OK	0x00000000	-	NULL/170
+q1440.reset.1_pages.decommitted.MEM_RESET_before	OK	0x00000000	-	NULL/170
+q1440.reset.1_pages.decommitted.MEM_RESET_after_the_protection	OK	0x00000000	-	the_address/0
+q1440.reset.4_pages.READWRITE.never_written	OK	0x00000000	-	NULL/170
+q1440.reset.4_pages.READWRITE.written	OK	0x00000000	-	NULL/170
+q1440.reset.4_pages.READWRITE.MEM_RESET_before	OK	0x00000000	-	the_address/0
+q1440.reset.4_pages.READWRITE.MEM_RESET_after_the_protection	OK	0x00000000	-	the_address/0
+q1440.reset.4_pages.NOACCESS.never_written	OK	0x00000000	-	NULL/170
+q1440.reset.4_pages.NOACCESS.written	OK	0x00000000	-	NULL/170
+q1440.reset.4_pages.NOACCESS.MEM_RESET_before	OK	0x00000000	-	the_address/0
+q1440.reset.4_pages.NOACCESS.MEM_RESET_after_the_protection	OK	0x00000000	-	the_address/0
+q1440.reset.4_pages.READONLY.never_written	OK	0x00000000	-	NULL/170
+q1440.reset.4_pages.READONLY.written	OK	0x00000000	-	NULL/170
+q1440.reset.4_pages.READONLY.MEM_RESET_before	OK	0x00000000	-	the_address/0
+q1440.reset.4_pages.READONLY.MEM_RESET_after_the_protection	OK	0x00000000	-	the_address/0
+q1440.reset.4_pages.GUARD.never_written	OK	0x00000000	-	NULL/170
+q1440.reset.4_pages.GUARD.written	OK	0x00000000	-	NULL/170
+q1440.reset.4_pages.GUARD.MEM_RESET_before	OK	0x00000000	-	the_address/0
+q1440.reset.4_pages.GUARD.MEM_RESET_after_the_protection	OK	0x00000000	-	the_address/0
+q1440.reset.4_pages.reserved.never_written	OK	0x00000000	-	NULL/170
+q1440.reset.4_pages.decommitted.never_written	OK	0x00000000	-	NULL/170
+q1440.reset.4_pages.decommitted.written	OK	0x00000000	-	NULL/170
+q1440.reset.4_pages.decommitted.MEM_RESET_before	OK	0x00000000	-	NULL/170
+q1440.reset.4_pages.decommitted.MEM_RESET_after_the_protection	OK	0x00000000	-	the_address/0
+q1440.reset.end	INFO	-	-	starts=1

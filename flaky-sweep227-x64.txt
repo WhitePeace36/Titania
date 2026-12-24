@@ -1,0 +1,12 @@
+q1440.timers.late.100_ms.first_asked_after_150
+q1440.timers.late.100_ms.first_asked_after_950
+q1440.timers.late.300_ms.first_asked_after_0
+q1440.timers.late.300_ms.first_asked_after_1000
+q1440.timers.late.300_ms.first_asked_after_400
+q1440.timers.late.300_ms.first_asked_after_550
+q1440.timers.late.300_ms.first_asked_after_650
+q1440.timers.order.1_200ms_due,2_100ms_due_just_now.taken_after_310
+q1440.unread2.input_only.move_down_up_wheel_move
+q1440.unread2.input_only.move_down_up_wheel_move.30_ms_between
+q1440.unread2.input_only.wheel_move_wheel
+q1440.unread2.the_question.taken_in_order

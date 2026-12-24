@@ -1,0 +1,125 @@
+#oracle v2 suite=q1440proxy ptr=8 groups=4
+q1440.inet.InternetOpen.bypass_[NULL]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[<local>]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=proxy q1440x=12007 | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[<-loopback>]	OK	0x00000000	-	 127.0.0.1=proxy localhost=proxy q1440.test=proxy | asked: proxy:{GET http://127.0.0.1:A/x HTTP/1.1} proxy:{GET http://localhost:A/x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[<local>;<-loopback>]	OK	0x00000000	-	 127.0.0.1=proxy localhost=proxy q1440.test=proxy | asked: proxy:{GET http://127.0.0.1:A/x HTTP/1.1} proxy:{GET http://localhost:A/x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[127.*]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[127.0.0.1]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[localhost]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[*.test]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=12007 q1440x=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440x/x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[q1440.test]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=12007 q1440x=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440x/x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[q1440.*]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=12007 q1440x=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440x/x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[*1440.test]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=12007 q1440x=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440x/x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[http://127.0.0.1]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[<-loopback>;127.0.0.1]	OK	0x00000000	-	 127.0.0.1=origin localhost=proxy q1440.test=proxy | asked: origin:{GET /x HTTP/1.1} proxy:{GET http://localhost:A/x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[*]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=12007 q1440x=12007 | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[<-loopback>;*]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=12007 | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[ 127.0.0.1]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[localhost 127.0.0.1]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[localhost,127.0.0.1]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[Q1440.TEST]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=12007 q1440x=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440x/x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[q1440.test:80]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=12007 q1440x=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440x/x HTTP/1.1}
+q1440.inet.InternetOpen.bypass_[q1440.test:81]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=proxy q1440x=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1} proxy:{GET http://q1440x/x HTTP/1.1}
+q1440.inet.option_38_session.bypass_[NULL]	OK	0x00000000	-	 set=1 127.0.0.1=origin localhost=origin q1440.test=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.inet.option_38_session.bypass_[<local>]	OK	0x00000000	-	 set=1 127.0.0.1=origin localhost=origin q1440.test=proxy q1440x=12007 | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.inet.option_38_session.bypass_[<-loopback>]	OK	0x00000000	-	 set=1 127.0.0.1=proxy localhost=proxy q1440.test=proxy | asked: proxy:{GET http://127.0.0.1:A/x HTTP/1.1} proxy:{GET http://localhost:A/x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.inet.option_38_session.bypass_[<local>;<-loopback>]	OK	0x00000000	-	 set=1 127.0.0.1=proxy localhost=proxy q1440.test=proxy | asked: proxy:{GET http://127.0.0.1:A/x HTTP/1.1} proxy:{GET http://localhost:A/x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.inet.option_38_session.bypass_[127.*]	OK	0x00000000	-	 set=1 127.0.0.1=origin localhost=origin q1440.test=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.inet.option_38_session.bypass_[127.0.0.1]	OK	0x00000000	-	 set=1 127.0.0.1=origin localhost=origin q1440.test=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.inet.option_75_session.bypass_[NULL]	OK	0x00000000	-	 set=1 127.0.0.1=origin localhost=origin q1440.test=12007 | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1}
+q1440.inet.option_75_session.bypass_[<local>]	OK	0x00000000	-	 set=1 127.0.0.1=origin localhost=origin q1440.test=12007 q1440x=12007 | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1}
+q1440.inet.option_75_session.bypass_[<-loopback>]	OK	0x00000000	-	 set=1 127.0.0.1=origin localhost=origin q1440.test=12007 | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1}
+q1440.inet.option_75_session.bypass_[<local>;<-loopback>]	OK	0x00000000	-	 set=1 127.0.0.1=origin localhost=origin q1440.test=12007 | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1}
+q1440.inet.option_75_session.bypass_[127.*]	OK	0x00000000	-	 set=1 127.0.0.1=origin localhost=origin q1440.test=12007 | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1}
+q1440.inet.option_75_session.bypass_[127.0.0.1]	OK	0x00000000	-	 set=1 127.0.0.1=origin localhost=origin q1440.test=12007 | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1}
+q1440.inet.option_38_on_the_request	OK	0x00000000	-	 set=0/12018 this request=origin a new one of the connection=origin a new connection=origin a new session (PRECONFIG)=origin query 38 of the request=12018 query 38 of the connection=12018 query 38 of the session: type=1 no proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /y HTTP/1.1} origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1}
+q1440.inet.option_75_on_the_request	TIMEOUT	-	-	-
+q1440.inet.end	TIMEOUT	-	-	the group's time is over
+q1440.winhttp.WinHttpOpen.bypass_[NULL]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.winhttp.WinHttpOpen.bypass_[<local>]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=proxy q1440x=12007 | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.winhttp.WinHttpOpen.bypass_[<-loopback>]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.winhttp.WinHttpOpen.bypass_[<local>;<-loopback>]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.winhttp.WinHttpOpen.bypass_[127.*]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.winhttp.WinHttpOpen.bypass_[127.0.0.1]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+q1440.winhttp.WinHttpOpen.bypass_[localhost]	TIMEOUT	-	-	-
+q1440.winhttp.end	TIMEOUT	-	-	the group's time is over
+q1440.verbs.HttpOpenRequestW.[GET]	OK	0x00000000	-	open=yes/0 send=origin | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.HttpOpenRequestW.[get]	OK	0x00000000	-	open=yes/0 send=origin | asked: origin:{get /x HTTP/1.1}
+q1440.verbs.HttpOpenRequestW.[]	OK	0x00000000	-	open=yes/0 send=origin | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.HttpOpenRequestW.[NULL]	OK	0x00000000	-	open=yes/0 send=origin | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.HttpOpenRequestW.[GET<20>]	OK	0x00000000	-	open=yes/0 send=origin | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.HttpOpenRequestW.[<20>GET]	OK	0x00000000	-	open=yes/0 send=origin | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.HttpOpenRequestW.[G<20>ET]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.HttpOpenRequestW.[GET<0A>]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.HttpOpenRequestW.[GET<0D><0A>]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.HttpOpenRequestW.[<0A>GET]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.HttpOpenRequestW.[GET<0D><0A>X:<20>y]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.HttpOpenRequestW.[GET<0A>X:<20>y]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.HttpOpenRequestW.[GET<09>]	OK	0x00000000	-	open=yes/0 send=origin | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.HttpOpenRequestW.[G<C4>T]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.HttpOpenRequestW.[G:T]	OK	0x00000000	-	open=yes/0 send=origin | asked: origin:{G:T /x HTTP/1.1}
+q1440.verbs.HttpOpenRequestW.[GET<20>/z<20>HTTP/1.1]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.HttpOpenRequestW.[AVERYLONGVERBAVERYLONGVERBAVERYLONGVERB]	OK	0x00000000	-	open=yes/0 send=origin | asked: origin:{AVERYLONGVERBAVERYLONGVERBAVERYLONGVERB /x HTTP/1.1}
+q1440.verbs.HttpOpenRequestW.[GET<0D>]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.HttpOpenRequestA.[GET]	OK	0x00000000	-	open=yes/0 send=origin | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.HttpOpenRequestA.[get]	OK	0x00000000	-	open=yes/0 send=origin | asked: origin:{get /x HTTP/1.1}
+q1440.verbs.HttpOpenRequestA.[]	OK	0x00000000	-	open=yes/0 send=origin | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.HttpOpenRequestA.[NULL]	OK	0x00000000	-	open=yes/0 send=origin | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.HttpOpenRequestA.[GET<20>]	OK	0x00000000	-	open=yes/0 send=origin | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.HttpOpenRequestA.[<20>GET]	OK	0x00000000	-	open=yes/0 send=origin | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.HttpOpenRequestA.[G<20>ET]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.HttpOpenRequestA.[GET<0A>]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.HttpOpenRequestA.[GET<0D><0A>]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.HttpOpenRequestA.[<0A>GET]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.HttpOpenRequestA.[GET<0D><0A>X:<20>y]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.HttpOpenRequestA.[GET<0A>X:<20>y]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.HttpOpenRequestA.[GET<09>]	OK	0x00000000	-	open=yes/0 send=origin | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.HttpOpenRequestA.[G<C4>T]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.HttpOpenRequestA.[G:T]	OK	0x00000000	-	open=yes/0 send=origin | asked: origin:{G:T /x HTTP/1.1}
+q1440.verbs.HttpOpenRequestA.[GET<20>/z<20>HTTP/1.1]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.HttpOpenRequestA.[AVERYLONGVERBAVERYLONGVERBAVERYLONGVERB]	OK	0x00000000	-	open=yes/0 send=origin | asked: origin:{AVERYLONGVERBAVERYLONGVERBAVERYLONGVERB /x HTTP/1.1}
+q1440.verbs.HttpOpenRequestA.[GET<0D>]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.WinHttpOpenRequest.[GET]	OK	0x00000000	-	open=yes/0 send=1/0 receive=1/0 | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.WinHttpOpenRequest.[get]	OK	0x00000000	-	open=yes/0 send=1/0 receive=1/0 | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.WinHttpOpenRequest.[]	OK	0x00000000	-	open=yes/0 send=1/0 receive=1/0 | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.WinHttpOpenRequest.[NULL]	OK	0x00000000	-	open=yes/0 send=1/0 receive=1/0 | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.WinHttpOpenRequest.[GET<20>]	OK	0x00000000	-	open=yes/0 send=1/0 receive=1/0 | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.WinHttpOpenRequest.[<20>GET]	OK	0x00000000	-	open=yes/0 send=1/0 receive=1/0 | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.WinHttpOpenRequest.[G<20>ET]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.WinHttpOpenRequest.[GET<0A>]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.WinHttpOpenRequest.[GET<0D><0A>]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.WinHttpOpenRequest.[<0A>GET]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.WinHttpOpenRequest.[GET<0D><0A>X:<20>y]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.WinHttpOpenRequest.[GET<0A>X:<20>y]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.WinHttpOpenRequest.[GET<09>]	OK	0x00000000	-	open=yes/0 send=1/0 receive=1/0 | asked: origin:{GET /x HTTP/1.1}
+q1440.verbs.WinHttpOpenRequest.[G<C4>T]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.WinHttpOpenRequest.[G:T]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.WinHttpOpenRequest.[GET<20>/z<20>HTTP/1.1]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.WinHttpOpenRequest.[AVERYLONGVERBAVERYLONGVERBAVERYLONGVERB]	OK	0x00000000	-	open=yes/0 send=1/0 receive=1/0 | asked: origin:{AVERYLONGVERBAVERYLONGVERBAVERYLONGVERB /x HTTP/1.1}
+q1440.verbs.WinHttpOpenRequest.[GET<0D>]	OK	0x00000000	-	open=no/87 | asked: nobody
+q1440.verbs.InternetQueryOption.28.session	OK	0x00000000	-	before: 0/12018 length=0 [zzzzzzzzzzzz] set=0/12018 A: 0/12018 length=0 [zzzzzzzzzzzz] W: 0/12018 length=80 [] short: 0/12018 length=0
+q1440.verbs.InternetQueryOption.29.session	OK	0x00000000	-	before: 0/12018 length=0 [zzzzzzzzzzzz] set=0/12018 A: 0/12018 length=0 [zzzzzzzzzzzz] W: 0/12018 length=80 [] short: 0/12018 length=0
+q1440.verbs.InternetQueryOption.43.session	OK	0x00000000	-	before: 0/12018 length=0 [zzzzzzzzzzzz] set=0/12018 A: 0/12018 length=0 [zzzzzzzzzzzz] W: 0/12018 length=80 [] short: 0/12018 length=0
+q1440.verbs.InternetQueryOption.44.session	OK	0x00000000	-	before: 0/12018 length=0 [zzzzzzzzzzzz] set=0/12018 A: 0/12018 length=0 [zzzzzzzzzzzz] W: 0/12018 length=80 [] short: 0/12018 length=0
+q1440.verbs.InternetQueryOption.28.connection	OK	0x00000000	-	before: 1/0 length=0 [] set=1/0 A: 1/0 length=6 [secret] W: 1/0 length=6 [secret] short: 0/122 length=7
+q1440.verbs.InternetQueryOption.29.connection	OK	0x00000000	-	before: 1/0 length=0 [] set=1/0 A: 1/0 length=6 [secret] W: 1/0 length=6 [secret] short: 0/122 length=7
+q1440.verbs.InternetQueryOption.43.connection	OK	0x00000000	-	before: 1/0 length=0 [] set=1/0 A: 1/0 length=6 [secret] W: 1/0 length=6 [secret] short: 0/122 length=7
+q1440.verbs.InternetQueryOption.44.connection	OK	0x00000000	-	before: 1/0 length=0 [] set=1/0 A: 1/0 length=6 [secret] W: 1/0 length=6 [secret] short: 0/122 length=7
+q1440.verbs.InternetQueryOption.28.request	OK	0x00000000	-	before: 1/0 length=0 [] set=1/0 A: 1/0 length=6 [secret] W: 1/0 length=6 [secret] short: 0/122 length=7
+q1440.verbs.InternetQueryOption.29.request	OK	0x00000000	-	before: 1/0 length=0 [] set=1/0 A: 1/0 length=6 [secret] W: 1/0 length=6 [secret] short: 0/122 length=7
+q1440.verbs.InternetQueryOption.43.request	OK	0x00000000	-	before: 1/0 length=0 [] set=1/0 A: 1/0 length=6 [secret] W: 1/0 length=6 [secret] short: 0/122 length=7
+q1440.verbs.InternetQueryOption.44.request	OK	0x00000000	-	before: 1/0 length=0 [] set=1/0 A: 1/0 length=6 [secret] W: 1/0 length=6 [secret] short: 0/122 length=7
+q1440.verbs.end	INFO	-	-	starts=1
+q1440.bits.plain	OK	0x00000000	-	 Resume=00000000 state=TRANSFERRED Complete=00000000 state=ACKNOWLEDGED file=10 bytes | asked: origin:{HEAD /x HTTP/1.1} origin:{GET /x HTTP/1.1}
+q1440.bits.credentials.redirect_to_a_server_that_asks	OK	0x00000000	-	SetCredentials=00000000 Resume=00000000 state=TRANSFERRED Complete=00000000 state=ACKNOWLEDGED file=10 bytes | asked: origin:{HEAD /to HTTP/1.1} other:{HEAD /auth HTTP/1.1} other:{HEAD /auth HTTP/1.1 auth=Basic am9iOnB3} origin:{GET /to HTTP/1.1} other:{GET /auth HTTP/1.1} other:{GET /auth HTTP/1.1 auth=Basic am9iOnB3}
+q1440.bits.credentials.the_first_server_asks	OK	0x00000000	-	SetCredentials=00000000 Resume=00000000 state=TRANSFERRED Complete=00000000 state=ACKNOWLEDGED file=10 bytes | asked: origin:{HEAD /auth HTTP/1.1} origin:{HEAD /auth HTTP/1.1 auth=Basic am9iOnB3} origin:{GET /auth HTTP/1.1} origin:{GET /auth HTTP/1.1 auth=Basic am9iOnB3}
+q1440.bits.credentials.redirect_to_one_that_does_not_ask	OK	0x00000000	-	SetCredentials=00000000 Resume=00000000 state=TRANSFERRED Complete=00000000 state=ACKNOWLEDGED file=10 bytes | asked: origin:{HEAD /to HTTP/1.1} other:{HEAD /x HTTP/1.1} origin:{GET /to HTTP/1.1} other:{GET /x HTTP/1.1}
+q1440.bits.no_credentials.name_and_password_in_the_redirect_address.asks	OK	0x00000000	-	 Resume=00000000 error=80190191 context=5 state=ERROR | asked: origin:{HEAD /to HTTP/1.1} other:{HEAD /auth HTTP/1.1}
+q1440.bits.no_credentials.name_and_password_in_the_redirect_address.does_not_ask	OK	0x00000000	-	 Resume=00000000 state=TRANSFERRED Complete=00000000 state=ACKNOWLEDGED file=10 bytes | asked: origin:{HEAD /to HTTP/1.1} other:{HEAD /x HTTP/1.1} origin:{GET /to HTTP/1.1} other:{GET /x HTTP/1.1}
+q1440.bits.Complete.target_open_without_sharing	OK	0x00000000	-	 Resume=00000000 state=TRANSFERRED opened=1 Complete=80070005 state=TRANSFERRED closed, Complete again=00000000 state=ACKNOWLEDGED file=10 bytes | asked: origin:{HEAD /x HTTP/1.1} origin:{GET /x HTTP/1.1}
+q1440.bits.Complete.target_open_with_sharing	OK	0x00000000	-	 Resume=00000000 state=TRANSFERRED opened=1 Complete=80070005 state=TRANSFERRED closed, Complete again=00000000 state=ACKNOWLEDGED file=10 bytes | asked: origin:{HEAD /x HTTP/1.1} origin:{GET /x HTTP/1.1}
+q1440.bits.Complete.target_open_with_DELETE_sharing	OK	0x00000000	-	 Resume=00000000 state=TRANSFERRED opened=1 Complete=80070005 state=TRANSFERRED closed, Complete again=00000000 state=ACKNOWLEDGED file=10 bytes | asked: origin:{HEAD /x HTTP/1.1} origin:{GET /x HTTP/1.1}
+q1440.bits.SetMaximumDownloadTime	OK	0x00000000	-	at first 7776000 set 0=00000000 then 0; set 1=00000000 then 1; set 4294967295=00000000 then 4294967295; set 7776000=00000000 then 7776000; set 0=00000000 Resume=00000000 error=80200054 context=2 state=ERROR | asked: origin:{HEAD /x HTTP/1.1}
+q1440.bits.SetNotifyCmdLine.folder	OK	0x00000000	-	SetNotifyCmdLine=00000000 Resume=00000000 state=TRANSFERRED its folder: the system folder, 4 arguments Complete=00000000 state=ACKNOWLEDGED file=10 bytes | asked: origin:{HEAD /x HTTP/1.1} origin:{GET /x HTTP/1.1}
+q1440.bits.callback.AddFile_and_Resume_inside_JobTransferred	OK	0x00000000	-	SetNotifyInterface=00000000 Resume=00000000 state=TRANSFERRED callbacks: JobTransferred(1 inside)[AddFile=00000000 Resume=00000000][leaves] JobTransferred(1 inside) most at once=1 state then=TRANSFERRED Complete=00000000 state=ACKNOWLEDGED file=10 bytes | asked: origin:{HEAD /x HTTP/1.1} origin:{GET /x HTTP/1.1} origin:{HEAD /two HTTP/1.1} origin:{GET /two HTTP/1.1}
+q1440.bits.end	INFO	-	-	starts=13

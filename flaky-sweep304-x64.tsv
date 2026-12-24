@@ -1,0 +1,30 @@
+1	q1440.flash.FlashWindowEx.active_window.ALL_TIMER.count_0.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 13:0 15:1 17:0
+2	q1440.flash.FlashWindowEx.active_window.ALL_TIMER.count_0.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 12:0 14:1 16:0
+3	q1440.flash.FlashWindowEx.active_window.ALL_TIMER.count_0.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 12:0 14:1 16:0
+1	q1440.flash.FlashWindowEx.active_window.ALL_TIMER.count_3.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 11:1 13:1
+2	q1440.flash.FlashWindowEx.active_window.ALL_TIMER.count_3.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 13:1
+3	q1440.flash.FlashWindowEx.active_window.ALL_TIMER.count_3.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 12:1
+1	q1440.flash.FlashWindowEx.active_window.ALL.count_3.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 12:1
+2	q1440.flash.FlashWindowEx.active_window.ALL.count_3.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 12:1
+3	q1440.flash.FlashWindowEx.active_window.ALL.count_3.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 13:1
+1	q1440.flash.FlashWindowEx.active_window.ALL.count_4.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 13:0 15:1 17:1
+2	q1440.flash.FlashWindowEx.active_window.ALL.count_4.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 12:0 14:1 16:1
+3	q1440.flash.FlashWindowEx.active_window.ALL.count_4.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 12:0 14:1 16:1
+1	q1440.flash.FlashWindowEx.inactive_window.ALL_TIMER.count_0.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 12:0 14:1 16:0
+2	q1440.flash.FlashWindowEx.inactive_window.ALL_TIMER.count_0.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 13:0 15:1 17:0
+3	q1440.flash.FlashWindowEx.inactive_window.ALL_TIMER.count_0.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 13:0 15:1 17:0
+1	q1440.flash.FlashWindowEx.inactive_window.ALL_TIMER.count_0.FlashWindow_TRUE_after_1_s	OK	32768	kept	foreground as wanted=1 second=0 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 || 10:1 10:0
+2	q1440.flash.FlashWindowEx.inactive_window.ALL_TIMER.count_0.FlashWindow_TRUE_after_1_s	OK	32768	kept	foreground as wanted=1 second=0 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 || 10:1 10:0
+3	q1440.flash.FlashWindowEx.inactive_window.ALL_TIMER.count_0.FlashWindow_TRUE_after_1_s	OK	32768	kept	foreground as wanted=1 second=0 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 || 10:1 11:0
+1	q1440.flash.FlashWindowEx.inactive_window.ALL_TIMER.count_3.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 12:0
+2	q1440.flash.FlashWindowEx.inactive_window.ALL_TIMER.count_3.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 13:0
+3	q1440.flash.FlashWindowEx.inactive_window.ALL_TIMER.count_3.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 12:0
+1	q1440.flash.FlashWindowEx.inactive_window.ALL_TIMER.count_3.timeout_0	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 5:1 11:0 16:1 21:0
+2	q1440.flash.FlashWindowEx.inactive_window.ALL_TIMER.count_3.timeout_0	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 5:1 11:0 16:1 22:0
+3	q1440.flash.FlashWindowEx.inactive_window.ALL_TIMER.count_3.timeout_0	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 5:1 11:0 16:1 22:0
+1	q1440.flash.FlashWindowEx.inactive_window.ALL.count_3.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 12:0
+2	q1440.flash.FlashWindowEx.inactive_window.ALL.count_3.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 13:0
+3	q1440.flash.FlashWindowEx.inactive_window.ALL.count_3.200_ms	OK	32768	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 0:0 2:1 4:0 6:1 8:0 10:1 12:0
+1	q1440.flash.FlashWindowEx.inactive_window.TRAY_TIMER.count_3.200_ms	OK	0	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 12:0
+2	q1440.flash.FlashWindowEx.inactive_window.TRAY_TIMER.count_3.200_ms	OK	0	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 13:0
+3	q1440.flash.FlashWindowEx.inactive_window.TRAY_TIMER.count_3.200_ms	OK	0	kept	foreground as wanted=1 second=-1 WM_NCACTIVATE at 100 ms steps: 13:0

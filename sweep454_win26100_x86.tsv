@@ -1,0 +1,17 @@
+cmd.break.program_handles_it_ends_130.io.after_the_event	runs	ready|handled|Terminate batch job (Y/N)?|
+cmd.break.program_handles_it_ends_130.io.after_the_answer	3	ready|handled|Terminate batch job (Y/N)? n|[after] [130]||
+cmd.c.program_handles_it_own_redirection.n.io.after_the_event	runs	Terminate batch job (Y/N)?|
+cmd.c.program_handles_it_own_redirection.n.io.after_the_answer	3	Terminate batch job (Y/N)? n|[after] [130]||
+cmd.c.output_file_error_console.n.io.after_the_event	runs	^C|
+cmd.c.output_file_error_console.n.io.after_the_event.output	text	TTL~|Terminate batch job (Y/N)? 
+cmd.c.output_file_error_console.n.io.after_the_answer	3	^Cn||
+cmd.c.output_file_error_console.n.io.after_the_answer.output	text	TTL~|Terminate batch job (Y/N)? [after] [-1073741510]~|
+cmd.c.output_file.input_NUL.io.after_the_event	3	|
+cmd.c.output_file.input_NUL.io.after_the_event.output	text	TTL~|^CTerminate batch job (Y/N)? ~|[after] [-1073741510]~|
+cmd.c.input_pipe_empty_then_y.io.after_the_event	runs	TTL|^CTerminate batch job (Y/N)?|
+cmd.c.input_pipe_empty_then_y.io.after_the_answer	FF	TTL|^CTerminate batch job (Y/N)? y||
+cmd.c.input_file_y.io.after_the_event	FF	TTL|^CTerminate batch job (Y/N)? y||
+cmd.break.for_l.y.io.after_the_event	runs	ready|^CTerminate batch job (Y/N)?|
+cmd.break.for_l.y.io.after_the_answer	FF	ready|^CTerminate batch job (Y/N)? y||
+cmd.c.call_of_another_batch.y.io.after_the_event	runs	TTL|^C^CTerminate batch job (Y/N)?|
+cmd.c.call_of_another_batch.y.io.after_the_answer	FF	TTL|^C^CTerminate batch job (Y/N)? y||

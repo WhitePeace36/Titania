@@ -1,0 +1,21 @@
+cmd.break.prompt.text_typed.x.ended_within_1_s	no
+cmd.break.prompt.text_typed.x.1_s_after_the_event	runs	Microsoft Windows [Version 10.0.26100.34034]|(c) Microsoft Corporation. All rights reserved.||C:\>echo lost|
+cmd.break.prompt.text_typed.x.after_exit_5	5	Microsoft Windows [Version 10.0.26100.34034]|(c) Microsoft Corporation. All rights reserved.||C:\>echo lostecho [%errorlevel%]|lostecho [0]||C:\>exit 5||
+cmd.break.batch.input_is_NUL.x.ended_within_1_s	at once
+cmd.break.batch.input_is_NUL.x.1_s_after_the_event	3	TTL|^CTerminate batch job (Y/N)?|[after] [-1073741510]||
+cmd.c.commands_from_a_pipe.x.ended_within_1_s	at once
+cmd.c.commands_from_a_pipe.x.1_s_after_the_event	5	Microsoft Windows [Version 10.0.26100.34034]|(c) Microsoft Corporation. All rights reserved.||C:\>"D:\a\Titania\Titania\out\bin\sweep456\x86\sweep456_oracle.exe" wait 1|TTL|^C|C:\>echo after|after||C:\>exit 5||
+cmd.c.cmd_c.program_handles_it_ends_7_after_2_s.x.ended_within_1_s	no
+cmd.c.cmd_c.program_handles_it_ends_7_after_2_s.x.1_s_after_the_event	runs	ready||
+cmd.c.cmd_c.program_handles_it_ends_7_after_2_s.x.end	7	ready|handled||
+cmd.break.cmd_c.program_handles_it_ends_7_after_2_s.x.ended_within_1_s	no
+cmd.break.cmd_c.program_handles_it_ends_7_after_2_s.x.1_s_after_the_event	runs	ready||
+cmd.break.cmd_c.program_handles_it_ends_7_after_2_s.x.end	7	ready|handled||
+cmd.no_event.batch.program_ends_C000013A.input_is_NUL.x.ended_within_1_s	at once
+cmd.no_event.batch.program_ends_C000013A.input_is_NUL.x.1_s_after_the_event	3	^CTerminate batch job (Y/N)?|[after] [-1073741510]||
+cmd.c.prompt.program_handles_it_and_echo.x.ended_within_1_s	no
+cmd.c.prompt.program_handles_it_and_echo.x.1_s_after_the_event	runs	Microsoft Windows [Version 10.0.26100.34034]|(c) Microsoft Corporation. All rights reserved.||C:\>"D:\a\Titania\Titania\out\bin\sweep456\x86\sweep456_oracle.exe" own2 7 & echo second|ready||
+cmd.c.prompt.program_handles_it_and_echo.x.after_exit_5	5	Microsoft Windows [Version 10.0.26100.34034]|(c) Microsoft Corporation. All rights reserved.||C:\>"D:\a\Titania\Titania\out\bin\sweep456\x86\sweep456_oracle.exe" own2 7 & echo second|ready|handled|second||C:\>echo [%errorlevel%]|[7]||C:\>exit 5||
+cmd.c.cmd_c.program_handles_it_and_echo.x.ended_within_1_s	no
+cmd.c.cmd_c.program_handles_it_and_echo.x.1_s_after_the_event	runs	ready||
+cmd.c.cmd_c.program_handles_it_and_echo.x.end	0	ready|handled|second||

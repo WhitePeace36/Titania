@@ -1,0 +1,191 @@
+#oracle v2 suite=q1440glass30 ptr=8 groups=4
+q1440.margins.setup	INFO	-	-	composition=1 screen=1024x768 control, only the window behind: BEHIND
+q1440.margins.popup.left1_right1_top1_bottom1	OK	0x00000000	-	00000000 corner=RED,800000,BLACK,800000 middle=RED,800000,BLACK,800000 left_edge=o>RED,o>RED,z>BEHIND,z>BEHIND top_edge=o>RED,h>806400,o>RED,h>806400 right_edge=h>806400,h>806400,c>80C800,c>80C800 bottom_edge=z>BEHIND,c>80C800,z>BEHIND,c>80C800
+q1440.margins.popup.left0_right0_top1_bottom0	OK	0x00000000	-	00000000 corner=RED,800000,BLACK,800000 middle=RED,800000,BLACK,800000 left_edge=o>RED,o>RED,z>BLACK,z>BLACK top_edge=o>RED,h>806400,o>RED,h>806400 right_edge=h>800000,h>800000,c>800000,c>800000 bottom_edge=z>BLACK,c>800000,z>BLACK,c>800000
+q1440.margins.popup.left0_right0_top0_bottom1	OK	0x00000000	-	00000000 corner=RED,800000,BLACK,800000 middle=RED,800000,BLACK,800000 left_edge=o>RED,o>RED,z>BLACK,z>BLACK top_edge=o>RED,h>800000,o>RED,h>800000 right_edge=h>800000,h>800000,c>800000,c>800000 bottom_edge=z>BEHIND,c>80C800,z>BEHIND,c>80C800
+q1440.margins.popup.left1_right0_top0_bottom0	OK	0x00000000	-	00000000 corner=RED,800000,BLACK,800000 middle=RED,800000,BLACK,800000 left_edge=o>RED,o>RED,z>BEHIND,z>BEHIND top_edge=o>RED,h>800000,o>RED,h>800000 right_edge=h>800000,h>800000,c>800000,c>800000 bottom_edge=z>BLACK,c>800000,z>BLACK,c>800000
+q1440.margins.popup.left50_right50_top50_bottom50	OK	0x00000000	-	00000000 corner=RED,806400,BEHIND,80C800 middle=RED,800000,BLACK,800000 left_edge=o>RED,o>RED,z>BEHIND,z>BEHIND top_edge=o>RED,h>806400,o>RED,h>806400 right_edge=h>806400,h>806400,c>80C800,c>80C800 bottom_edge=z>BEHIND,c>80C800,z>BEHIND,c>80C800
+q1440.margins.popup.left8192_right8192_top8192_bottom8192	OK	0x00000000	-	00000000 corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800 left_edge=o>RED,o>RED,z>BEHIND,z>BEHIND top_edge=o>RED,h>806400,o>RED,h>806400 right_edge=h>806400,h>806400,c>80C800,c>80C800 bottom_edge=z>BEHIND,c>80C800,z>BEHIND,c>80C800
+q1440.margins.popup.left-1_right0_top0_bottom0	OK	0x00000000	-	00000000 corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800 left_edge=o>RED,o>RED,z>BEHIND,z>BEHIND top_edge=o>RED,h>806400,o>RED,h>806400 right_edge=h>806400,h>806400,c>80C800,c>80C800 bottom_edge=z>BEHIND,c>80C800,z>BEHIND,c>80C800
+q1440.margins.popup.left0_right-1_top0_bottom0	OK	0x00000000	-	00000000 corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800 left_edge=o>RED,o>RED,z>BEHIND,z>BEHIND top_edge=o>RED,h>806400,o>RED,h>806400 right_edge=h>806400,h>806400,c>80C800,c>80C800 bottom_edge=z>BEHIND,c>80C800,z>BEHIND,c>80C800
+q1440.margins.popup.left0_right0_top-1_bottom0	OK	0x00000000	-	00000000 corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800 left_edge=o>RED,o>RED,z>BEHIND,z>BEHIND top_edge=o>RED,h>806400,o>RED,h>806400 right_edge=h>806400,h>806400,c>80C800,c>80C800 bottom_edge=z>BEHIND,c>80C800,z>BEHIND,c>80C800
+q1440.margins.popup.left0_right0_top0_bottom-1	OK	0x00000000	-	00000000 corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800 left_edge=o>RED,o>RED,z>BEHIND,z>BEHIND top_edge=o>RED,h>806400,o>RED,h>806400 right_edge=h>806400,h>806400,c>80C800,c>80C800 bottom_edge=z>BEHIND,c>80C800,z>BEHIND,c>80C800
+q1440.margins.popup.left-1_right-1_top-1_bottom-1	OK	0x00000000	-	00000000 corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800 left_edge=o>RED,o>RED,z>BEHIND,z>BEHIND top_edge=o>RED,h>806400,o>RED,h>806400 right_edge=h>806400,h>806400,c>80C800,c>80C800 bottom_edge=z>BEHIND,c>80C800,z>BEHIND,c>80C800
+q1440.margins.popup.left-2_right0_top0_bottom0	OK	0x00000000	-	00000000 corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800 left_edge=o>RED,o>RED,z>BEHIND,z>BEHIND top_edge=o>RED,h>806400,o>RED,h>806400 right_edge=h>806400,h>806400,c>80C800,c>80C800 bottom_edge=z>BEHIND,c>80C800,z>BEHIND,c>80C800
+q1440.margins.popup.left0_right0_top0_bottom0	OK	0x00000000	-	00000000 corner=RED,800000,BLACK,800000 middle=RED,800000,BLACK,800000 left_edge=o>RED,o>RED,z>BLACK,z>BLACK top_edge=o>RED,h>800000,o>RED,h>800000 right_edge=h>800000,h>800000,c>800000,c>800000 bottom_edge=z>BLACK,c>800000,z>BLACK,c>800000
+q1440.margins.popup_with_frame.left1_right1_top1_bottom1	OK	0x00000000	-	00000000 corner=RED,800000,BLACK,800000 middle=RED,800000,BLACK,800000 left_edge=o>RED,o>RED,z>WHITE,z>WHITE top_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F right_edge=h>FF7F7F,h>FF7F7F,c>WHITE,c>WHITE bottom_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F
+q1440.margins.popup_with_frame.left0_right0_top1_bottom0	OK	0x00000000	-	00000000 corner=RED,800000,BLACK,800000 middle=RED,800000,BLACK,800000 left_edge=o>RED,o>RED,z>BLACK,z>BLACK top_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F right_edge=h>800000,h>800000,c>800000,c>800000 bottom_edge=o>RED,h>800000,o>RED,h>800000
+q1440.margins.popup_with_frame.left0_right0_top0_bottom1	OK	0x00000000	-	00000000 corner=RED,800000,BLACK,800000 middle=RED,800000,BLACK,800000 left_edge=o>RED,o>RED,z>BLACK,z>BLACK top_edge=o>RED,h>800000,o>RED,h>800000 right_edge=h>800000,h>800000,c>800000,c>800000 bottom_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F
+q1440.margins.popup_with_frame.left1_right0_top0_bottom0	OK	0x00000000	-	00000000 corner=RED,800000,BLACK,800000 middle=RED,800000,BLACK,800000 left_edge=o>RED,o>RED,z>WHITE,z>WHITE top_edge=o>RED,h>800000,o>RED,h>800000 right_edge=h>800000,h>800000,c>800000,c>800000 bottom_edge=o>RED,h>800000,o>RED,h>800000
+q1440.margins.popup_with_frame.left50_right50_top50_bottom50	OK	0x00000000	-	00000000 corner=RED,FF7F7F,WHITE,WHITE middle=RED,800000,BLACK,800000 left_edge=o>RED,o>RED,z>WHITE,z>WHITE top_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F right_edge=h>FF7F7F,h>FF7F7F,c>WHITE,c>WHITE bottom_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F
+q1440.margins.popup_with_frame.left8192_right8192_top8192_bottom8192	OK	0x00000000	-	00000000 corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE left_edge=o>RED,o>RED,z>WHITE,z>WHITE top_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F right_edge=h>FF7F7F,h>FF7F7F,c>WHITE,c>WHITE bottom_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F
+q1440.margins.popup_with_frame.left-1_right0_top0_bottom0	OK	0x00000000	-	00000000 corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE left_edge=o>RED,o>RED,z>WHITE,z>WHITE top_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F right_edge=h>FF7F7F,h>FF7F7F,c>WHITE,c>WHITE bottom_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F
+q1440.margins.popup_with_frame.left0_right-1_top0_bottom0	OK	0x00000000	-	00000000 corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE left_edge=o>RED,o>RED,z>WHITE,z>WHITE top_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F right_edge=h>FF7F7F,h>FF7F7F,c>WHITE,c>WHITE bottom_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F
+q1440.margins.popup_with_frame.left0_right0_top-1_bottom0	OK	0x00000000	-	00000000 corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE left_edge=o>RED,o>RED,z>WHITE,z>WHITE top_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F right_edge=h>FF7F7F,h>FF7F7F,c>WHITE,c>WHITE bottom_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F
+q1440.margins.popup_with_frame.left0_right0_top0_bottom-1	OK	0x00000000	-	00000000 corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE left_edge=o>RED,o>RED,z>WHITE,z>WHITE top_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F right_edge=h>FF7F7F,h>FF7F7F,c>WHITE,c>WHITE bottom_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F
+q1440.margins.popup_with_frame.left-1_right-1_top-1_bottom-1	OK	0x00000000	-	00000000 corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE left_edge=o>RED,o>RED,z>WHITE,z>WHITE top_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F right_edge=h>FF7F7F,h>FF7F7F,c>WHITE,c>WHITE bottom_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F
+q1440.margins.popup_with_frame.left-2_right0_top0_bottom0	OK	0x00000000	-	00000000 corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE left_edge=o>RED,o>RED,z>WHITE,z>WHITE top_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F right_edge=h>FF7F7F,h>FF7F7F,c>WHITE,c>WHITE bottom_edge=o>RED,h>FF7F7F,o>RED,h>FF7F7F
+q1440.margins.popup_with_frame.left0_right0_top0_bottom0	OK	0x00000000	-	00000000 corner=RED,800000,BLACK,800000 middle=RED,800000,BLACK,800000 left_edge=o>RED,o>RED,z>BLACK,z>BLACK top_edge=o>RED,h>800000,o>RED,h>800000 right_edge=h>800000,h>800000,c>800000,c>800000 bottom_edge=o>RED,h>800000,o>RED,h>800000
+q1440.margins.end	INFO	-	-	starts=1
+q1440.frames.setup	INFO	-	-	composition=1 screen=1024x768 control, only the window behind: BEHIND
+q1440.frames.popup	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=1 client=0,0,320x280 of 320x280; corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800
+q1440.frames.BORDER	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=1 client=1,1,318x278 of 320x280; corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800
+q1440.frames.DLGFRAME	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=1 client=3,3,314x274 of 320x280; corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800
+q1440.frames.THICKFRAME	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=1 client=7,7,306x266 of 320x280; corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE
+q1440.frames.CAPTION	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=1 client=8,31,304x241 of 320x280; corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE caption=WHITE scroll_bar=WHITE,WHITE
+q1440.frames.CAPTION_THICKFRAME	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=1 client=8,31,304x241 of 320x280; corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE caption=WHITE
+q1440.frames.OVERLAPPEDWINDOW	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=1 client=8,31,304x241 of 320x280; corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE caption=WHITE
+q1440.frames.CAPTION_THICKFRAME.nothing_called	OK	0x00000000	-	active=1 extend=1 blur=1 attribute=1 client=8,31,304x241 of 320x280; corner=RED,800000,BLACK,800000 middle=RED,800000,BLACK,800000 caption=F3F3F3
+q1440.frames.CAPTION_THICKFRAME.NCCALCSIZE_0	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=1 client=0,0,320x280 of 320x280; corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE
+q1440.frames.CAPTION_THICKFRAME.NCCALCSIZE_0.nothing_called	OK	0x00000000	-	active=1 extend=1 blur=1 attribute=1 client=0,0,320x280 of 320x280; corner=RED,800000,BLACK,800000 middle=RED,800000,BLACK,800000
+q1440.frames.CAPTION_THICKFRAME.no_caption_by_NCCALCSIZE	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=1 client=8,0,304x272 of 320x280; corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE
+q1440.frames.OVERLAPPEDWINDOW.NCCALCSIZE_0	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=1 client=0,0,320x280 of 320x280; corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE
+q1440.frames.OVERLAPPEDWINDOW.NCCALCSIZE_0.maximized	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=1 client=0,0,1040x784 of 1040x784; corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE
+q1440.frames.OVERLAPPEDWINDOW.no_caption_by_NCCALCSIZE.maximized	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=1 client=8,0,1024x776 of 1040x784; corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE
+q1440.frames.OVERLAPPEDWINDOW.maximized	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=1 client=8,31,1024x745 of 1040x784; corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE caption=WHITE
+q1440.frames.popup.as_large_as_the_screen	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=1 client=0,0,1024x768 of 1024x768; corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800
+q1440.frames.popup.as_large_as_the_screen.blur	OK	0x00000000	-	active=1 extend=1 blur=0 attribute=1 client=0,0,1024x768 of 1024x768; corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800
+q1440.frames.CAPTION_THICKFRAME.dark_mode	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=0 client=8,31,304x241 of 320x280; corner=RED,800000,BLACK,800000 middle=RED,800000,BLACK,800000 caption=BLACK
+q1440.frames.CAPTION_THICKFRAME.caption_color	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=0 client=8,31,304x241 of 320x280; corner=RED,902040,204080,A04080 middle=RED,902040,204080,A04080 caption=204080
+q1440.frames.CAPTION_THICKFRAME.backdrop_1	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=0 client=8,31,304x241 of 320x280; corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE caption=WHITE
+q1440.frames.CAPTION_THICKFRAME.backdrop_2	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=0 client=8,31,304x241 of 320x280; corner=RED,F97979,F3F3F3,FFF3F3 middle=RED,F97979,F3F3F3,FFF3F3 caption=F3F3F3
+q1440.frames.CAPTION_THICKFRAME.backdrop_3	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=0 client=8,31,304x241 of 320x280; corner=RED,E96969,D3D3D3,FFD3D3 middle=RED,E96969,D3D3D3,FFD3D3 caption=D3D3D3
+q1440.frames.CAPTION_THICKFRAME.backdrop_4	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=0 client=8,31,304x241 of 320x280; corner=RED,F47474,E8E8E8,FFE8E8 middle=RED,F47474,E8E8E8,FFE8E8 caption=E8E8E8
+q1440.frames.CAPTION_THICKFRAME.NCRENDERING_disabled	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=0 client=8,31,304x241 of 320x280; corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800 caption=A6BFDB
+q1440.frames.popup.NCRENDERING_enabled	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=0 client=0,0,320x280 of 320x280; corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE
+q1440.frames.popup.dark_mode	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=0 client=0,0,320x280 of 320x280; corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800
+q1440.frames.popup.backdrop_2	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=0 client=0,0,320x280 of 320x280; corner=RED,F97979,F3F3F3,FFF3F3 middle=RED,F97979,F3F3F3,FFF3F3
+q1440.frames.popup.backdrop_3	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=0 client=0,0,320x280 of 320x280; corner=RED,E96969,D3D3D3,FFD3D3 middle=RED,E96969,D3D3D3,FFD3D3
+q1440.frames.CAPTION_THICKFRAME.inactive	OK	0x00000000	-	active=0 extend=0 blur=1 attribute=1 client=8,31,304x241 of 320x280; corner=RED,FF7F7F,WHITE,WHITE middle=RED,FF7F7F,WHITE,WHITE caption=WHITE
+q1440.frames.popup.inactive	OK	0x00000000	-	active=0 extend=0 blur=1 attribute=1 client=0,0,320x280 of 320x280; corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800
+q1440.frames.CAPTION_THICKFRAME.and_blur	OK	0x00000000	-	active=1 extend=0 blur=0 attribute=1 client=8,31,304x241 of 320x280; corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800 caption=BEHIND
+q1440.frames.CAPTION_THICKFRAME.blur	OK	0x00000000	-	active=1 extend=1 blur=0 attribute=1 client=8,31,304x241 of 320x280; corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800 caption=F3F3F3
+q1440.frames.CAPTION_THICKFRAME.NCCALCSIZE_0.blur	OK	0x00000000	-	active=1 extend=1 blur=0 attribute=1 client=0,0,320x280 of 320x280; corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800
+q1440.frames.CAPTION_THICKFRAME.NCCALCSIZE_0.and_blur	OK	0x00000000	-	active=1 extend=0 blur=0 attribute=1 client=0,0,320x280 of 320x280; corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800
+q1440.frames.popup.and_blur	OK	0x00000000	-	active=1 extend=0 blur=0 attribute=1 client=0,0,320x280 of 320x280; corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800
+q1440.frames.popup.VSCROLL	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=1 client=0,0,303x280 of 320x280; corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800 scroll_bar=F0F0F0,F0F0F0
+q1440.frames.popup.VSCROLL.blur	OK	0x00000000	-	active=1 extend=1 blur=0 attribute=1 client=0,0,303x280 of 320x280; corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800 scroll_bar=F0F0F0,F0F0F0
+q1440.frames.popup.VSCROLL.and_blur	OK	0x00000000	-	active=1 extend=0 blur=0 attribute=1 client=0,0,303x280 of 320x280; corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800 scroll_bar=F0F0F0,F0F0F0
+q1440.frames.popup.WINDOWEDGE	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=1 client=0,0,320x280 of 320x280; corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800
+q1440.frames.popup.CLIENTEDGE	OK	0x00000000	-	active=1 extend=0 blur=1 attribute=1 client=2,2,316x276 of 320x280; corner=RED,806400,BEHIND,80C800 middle=RED,806400,BEHIND,80C800
+q1440.frames.end	INFO	-	-	starts=1
+q1440.layered.setup	INFO	-	-	composition=1 screen=1024x768 control, only the window behind: BEHIND
+q1440.layered.top_level.nothing.not_layered.popup	OK	0x00000000	-	set=1 extend=1 blur=1 middle=RED,800000,BLACK,800000
+q1440.layered.top_level.nothing.not_layered.popup_with_frame	OK	0x00000000	-	set=1 extend=1 blur=1 middle=RED,800000,BLACK,800000
+q1440.layered.top_level.nothing.ALPHA_255.popup	OK	0x00000000	-	set=1 extend=1 blur=1 middle=RED,800000,BLACK,800000
+q1440.layered.top_level.nothing.ALPHA_255.popup_with_frame	OK	0x00000000	-	set=1 extend=1 blur=1 middle=RED,800000,BLACK,800000
+q1440.layered.top_level.nothing.ALPHA_128.popup	OK	0x00000000	-	set=1 extend=1 blur=1 middle=806400,406400,006400,406400
+q1440.layered.top_level.nothing.ALPHA_128.popup_with_frame	OK	0x00000000	-	set=1 extend=1 blur=1 middle=806400,406400,006400,406400
+q1440.layered.top_level.nothing.COLORKEY_red.popup	OK	0x00000000	-	set=1 extend=1 blur=1 middle=BEHIND,800000,BLACK,800000
+q1440.layered.top_level.nothing.COLORKEY_red.popup_with_frame	OK	0x00000000	-	set=1 extend=1 blur=1 middle=BEHIND,800000,BLACK,800000
+q1440.layered.top_level.nothing.COLORKEY_black.popup	OK	0x00000000	-	set=1 extend=1 blur=1 middle=RED,800000,BEHIND,800000
+q1440.layered.top_level.nothing.COLORKEY_black.popup_with_frame	OK	0x00000000	-	set=1 extend=1 blur=1 middle=RED,800000,BEHIND,800000
+q1440.layered.top_level.nothing.ALPHA_255_COLORKEY_other.popup	OK	0x00000000	-	set=1 extend=1 blur=1 middle=RED,800000,BLACK,800000
+q1440.layered.top_level.nothing.ALPHA_255_COLORKEY_other.popup_with_frame	OK	0x00000000	-	set=1 extend=1 blur=1 middle=RED,800000,BLACK,800000
+q1440.layered.top_level.nothing.layered_nothing_set.popup	OK	0x00000000	-	set=1 extend=1 blur=1 middle=BEHIND,BEHIND,BEHIND,BEHIND
+q1440.layered.top_level.nothing.layered_nothing_set.popup_with_frame	OK	0x00000000	-	set=1 extend=1 blur=1 middle=BEHIND,BEHIND,BEHIND,BEHIND
+q1440.layered.top_level.ExtendFrame_-1.not_layered.popup	OK	0x00000000	-	set=1 extend=0 blur=1 middle=RED,806400,BEHIND,80C800
+q1440.layered.top_level.ExtendFrame_-1.not_layered.popup_with_frame	OK	0x00000000	-	set=1 extend=0 blur=1 middle=RED,FF7F7F,WHITE,WHITE
+q1440.layered.top_level.ExtendFrame_-1.ALPHA_255.popup	OK	0x00000000	-	set=1 extend=0 blur=1 middle=RED,806400,BEHIND,80C800
+q1440.layered.top_level.ExtendFrame_-1.ALPHA_255.popup_with_frame	OK	0x00000000	-	set=1 extend=0 blur=1 middle=RED,FF7F7F,WHITE,WHITE
+q1440.layered.top_level.ExtendFrame_-1.ALPHA_128.popup	OK	0x00000000	-	set=1 extend=0 blur=1 middle=806400,409600,BEHIND,40C800
+q1440.layered.top_level.ExtendFrame_-1.ALPHA_128.popup_with_frame	OK	0x00000000	-	set=1 extend=0 blur=1 middle=806400,80A440,80E480,80E480
+q1440.layered.top_level.ExtendFrame_-1.COLORKEY_red.popup	OK	0x00000000	-	set=1 extend=0 blur=1 middle=BEHIND,800000,BLACK,800000
+q1440.layered.top_level.ExtendFrame_-1.COLORKEY_red.popup_with_frame	OK	0x00000000	-	set=1 extend=0 blur=1 middle=WHITE,800000,BLACK,800000
+q1440.layered.top_level.ExtendFrame_-1.COLORKEY_black.popup	OK	0x00000000	-	set=1 extend=0 blur=1 middle=RED,800000,BEHIND,800000
+q1440.layered.top_level.ExtendFrame_-1.COLORKEY_black.popup_with_frame	OK	0x00000000	-	set=1 extend=0 blur=1 middle=RED,800000,WHITE,800000
+q1440.layered.top_level.ExtendFrame_-1.ALPHA_255_COLORKEY_other.popup	OK	0x00000000	-	set=1 extend=0 blur=1 middle=RED,800000,BLACK,800000
+q1440.layered.top_level.ExtendFrame_-1.ALPHA_255_COLORKEY_other.popup_with_frame	OK	0x00000000	-	set=1 extend=0 blur=1 middle=RED,800000,BLACK,800000
+q1440.layered.top_level.ExtendFrame_-1.layered_nothing_set.popup	OK	0x00000000	-	set=1 extend=0 blur=1 middle=BEHIND,BEHIND,BEHIND,BEHIND
+q1440.layered.top_level.ExtendFrame_-1.layered_nothing_set.popup_with_frame	OK	0x00000000	-	set=1 extend=0 blur=1 middle=BEHIND,BEHIND,BEHIND,BEHIND
+q1440.layered.top_level.blur.not_layered.popup	OK	0x00000000	-	set=1 extend=1 blur=0 middle=RED,806400,BEHIND,80C800
+q1440.layered.top_level.blur.not_layered.popup_with_frame	OK	0x00000000	-	set=1 extend=1 blur=0 middle=RED,806400,BEHIND,80C800
+q1440.layered.top_level.blur.ALPHA_255.popup	OK	0x00000000	-	set=1 extend=1 blur=0 middle=RED,806400,BEHIND,80C800
+q1440.layered.top_level.blur.ALPHA_255.popup_with_frame	OK	0x00000000	-	set=1 extend=1 blur=0 middle=RED,806400,BEHIND,80C800
+q1440.layered.top_level.blur.ALPHA_128.popup	OK	0x00000000	-	set=1 extend=1 blur=0 middle=806400,409600,BEHIND,40C800
+q1440.layered.top_level.blur.ALPHA_128.popup_with_frame	OK	0x00000000	-	set=1 extend=1 blur=0 middle=806400,409600,BEHIND,40C800
+q1440.layered.top_level.blur.COLORKEY_red.popup	OK	0x00000000	-	set=1 extend=1 blur=0 middle=BEHIND,800000,BLACK,800000
+q1440.layered.top_level.blur.COLORKEY_red.popup_with_frame	OK	0x00000000	-	set=1 extend=1 blur=0 middle=BEHIND,800000,BLACK,800000
+q1440.layered.top_level.blur.COLORKEY_black.popup	OK	0x00000000	-	set=1 extend=1 blur=0 middle=RED,800000,BEHIND,800000
+q1440.layered.top_level.blur.COLORKEY_black.popup_with_frame	OK	0x00000000	-	set=1 extend=1 blur=0 middle=RED,800000,BEHIND,800000
+q1440.layered.top_level.blur.ALPHA_255_COLORKEY_other.popup	OK	0x00000000	-	set=1 extend=1 blur=0 middle=RED,800000,BLACK,800000
+q1440.layered.top_level.blur.ALPHA_255_COLORKEY_other.popup_with_frame	OK	0x00000000	-	set=1 extend=1 blur=0 middle=RED,800000,BLACK,800000
+q1440.layered.top_level.blur.layered_nothing_set.popup	OK	0x00000000	-	set=1 extend=1 blur=0 middle=BEHIND,BEHIND,BEHIND,BEHIND
+q1440.layered.top_level.blur.layered_nothing_set.popup_with_frame	OK	0x00000000	-	set=1 extend=1 blur=0 middle=BEHIND,BEHIND,BEHIND,BEHIND
+q1440.layered.top_level.both.not_layered.popup	OK	0x00000000	-	set=1 extend=0 blur=0 middle=RED,806400,BEHIND,80C800
+q1440.layered.top_level.both.ALPHA_255.popup	OK	0x00000000	-	set=1 extend=0 blur=0 middle=RED,806400,BEHIND,80C800
+q1440.layered.top_level.both.ALPHA_128.popup	OK	0x00000000	-	set=1 extend=0 blur=0 middle=806400,409600,BEHIND,40C800
+q1440.layered.top_level.both.COLORKEY_red.popup	OK	0x00000000	-	set=1 extend=0 blur=0 middle=BEHIND,800000,BLACK,800000
+q1440.layered.top_level.both.COLORKEY_black.popup	OK	0x00000000	-	set=1 extend=0 blur=0 middle=RED,800000,BEHIND,800000
+q1440.layered.top_level.both.ALPHA_255_COLORKEY_other.popup	OK	0x00000000	-	set=1 extend=0 blur=0 middle=RED,800000,BLACK,800000
+q1440.layered.top_level.both.layered_nothing_set.popup	OK	0x00000000	-	set=1 extend=0 blur=0 middle=BEHIND,BEHIND,BEHIND,BEHIND
+q1440.layered.child.nothing_of_the_parent.not_layered	OK	0x00000000	-	set=1 parent=RED,800000,BLACK,800000 child=RED,800000,BLACK,800000
+q1440.layered.child.nothing_of_the_parent.ALPHA_255	OK	0x00000000	-	set=0 parent=800000,BLACK,800000,RED child=RED,800000,BLACK,800000
+q1440.layered.child.nothing_of_the_parent.ALPHA_128	OK	0x00000000	-	set=0 parent=RED,800000,BLACK,800000 child=RED,800000,BLACK,800000
+q1440.layered.child.nothing_of_the_parent.COLORKEY_red	OK	0x00000000	-	set=0 parent=RED,800000,BLACK,800000 child=RED,800000,BLACK,800000
+q1440.layered.child.ExtendFrame_-1_of_the_parent.not_layered	OK	0x00000000	-	set=1 parent=RED,806400,BEHIND,80C800 child=RED,806400,BEHIND,80C800
+q1440.layered.child.ExtendFrame_-1_of_the_parent.ALPHA_255	OK	0x00000000	-	set=0 parent=800000,BLACK,800000,RED child=RED,800000,BLACK,800000
+q1440.layered.child.ExtendFrame_-1_of_the_parent.ALPHA_128	OK	0x00000000	-	set=0 parent=800000,BLACK,800000,RED child=RED,800000,BLACK,800000
+q1440.layered.child.ExtendFrame_-1_of_the_parent.COLORKEY_red	OK	0x00000000	-	set=0 parent=800000,BLACK,800000,RED child=RED,800000,BLACK,800000
+q1440.layered.child.blur_of_the_parent.not_layered	OK	0x00000000	-	set=1 parent=RED,806400,BEHIND,80C800 child=RED,806400,BEHIND,80C800
+q1440.layered.child.blur_of_the_parent.ALPHA_255	OK	0x00000000	-	set=0 parent=800000,BLACK,800000,RED child=RED,800000,BLACK,800000
+q1440.layered.child.blur_of_the_parent.ALPHA_128	OK	0x00000000	-	set=0 parent=800000,BLACK,800000,RED child=RED,800000,BLACK,800000
+q1440.layered.child.blur_of_the_parent.COLORKEY_red	OK	0x00000000	-	set=0 parent=800000,BLACK,800000,RED child=RED,800000,BLACK,800000
+q1440.layered.never_paints.nothing.popup	OK	0x00000000	-	 middle=BEHIND,BEHIND,BEHIND,BEHIND
+q1440.layered.never_paints.nothing.popup.layered_255	OK	0x00000000	-	 middle=BEHIND,BEHIND,BEHIND,BEHIND
+q1440.layered.never_paints.nothing.popup_with_frame	OK	0x00000000	-	 middle=WHITE,WHITE,WHITE,WHITE
+q1440.layered.never_paints.nothing.popup_with_frame.layered_255	OK	0x00000000	-	 middle=WHITE,WHITE,WHITE,WHITE
+q1440.layered.never_paints.ExtendFrame_-1.popup	OK	0x00000000	-	 middle=BEHIND,BEHIND,BEHIND,BEHIND
+q1440.layered.never_paints.ExtendFrame_-1.popup.layered_255	OK	0x00000000	-	 middle=BEHIND,BEHIND,BEHIND,BEHIND
+q1440.layered.never_paints.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	 middle=WHITE,WHITE,WHITE,WHITE
+q1440.layered.never_paints.ExtendFrame_-1.popup_with_frame.layered_255	OK	0x00000000	-	 middle=WHITE,WHITE,WHITE,WHITE
+q1440.layered.never_paints.blur.popup	OK	0x00000000	-	 middle=BEHIND,BEHIND,BEHIND,BEHIND
+q1440.layered.never_paints.blur.popup.layered_255	OK	0x00000000	-	 middle=BEHIND,BEHIND,BEHIND,BEHIND
+q1440.layered.never_paints.blur.popup_with_frame	OK	0x00000000	-	 middle=WHITE,WHITE,WHITE,WHITE
+q1440.layered.never_paints.blur.popup_with_frame.layered_255	OK	0x00000000	-	 middle=WHITE,WHITE,WHITE,WHITE
+q1440.layered.never_paints.both.popup	OK	0x00000000	-	 middle=BEHIND,BEHIND,BEHIND,BEHIND
+q1440.layered.never_paints.both.popup.layered_255	OK	0x00000000	-	 middle=BEHIND,BEHIND,BEHIND,BEHIND
+q1440.layered.never_paints.both.popup_with_frame	OK	0x00000000	-	 middle=WHITE,WHITE,WHITE,WHITE
+q1440.layered.never_paints.both.popup_with_frame.layered_255	OK	0x00000000	-	 middle=WHITE,WHITE,WHITE,WHITE
+q1440.layered.end	INFO	-	-	starts=1
+q1440.calls.setup	INFO	-	-	composition=1 screen=1024x768 control, only the window behind: BEHIND
+q1440.calls.FillRect	OK	0x00000000	-	result=1 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.FillRect_black	OK	0x00000000	-	result=1 read_back=00000000 on_the_screen=BEHIND beside=BEHIND
+q1440.calls.ExtTextOut_ETO_OPAQUE	OK	0x00000000	-	result=1 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.PatBlt_WHITENESS	OK	0x00000000	-	result=1 read_back=FFFFFFFF on_the_screen=WHITE beside=BEHIND
+q1440.calls.PatBlt_BLACKNESS	OK	0x00000000	-	result=1 read_back=00000000 on_the_screen=BEHIND beside=BEHIND
+q1440.calls.PatBlt_PATCOPY	OK	0x00000000	-	result=1 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.PatBlt_DSTINVERT	OK	0x00000000	-	result=1 read_back=FFFFFFFF on_the_screen=WHITE beside=BEHIND
+q1440.calls.InvertRect	OK	0x00000000	-	result=1 read_back=FFFFFFFF on_the_screen=WHITE beside=BEHIND
+q1440.calls.SetPixel	OK	0x00000000	-	result=1 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.SetPixelV	OK	0x00000000	-	result=1 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.LineTo_pen_40	OK	0x00000000	-	result=1 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.Rectangle	OK	0x00000000	-	result=1 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.Polygon	OK	0x00000000	-	result=1 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.TextOut_opaque_background	OK	0x00000000	-	result=1 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.TextOut_glyph	OK	0x00000000	-	result=1 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.DrawText_ClearType_glyph	OK	0x00000000	-	result=200 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.BitBlt_from_DDB	OK	0x00000000	-	result=1 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.BitBlt_from_DIB24	OK	0x00000000	-	result=1 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.BitBlt_from_DIB32_alpha_0	OK	0x00000000	-	result=1 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.BitBlt_from_DIB32_alpha_FF	OK	0x00000000	-	result=1 read_back=FF000050 on_the_screen=000050 beside=BEHIND
+q1440.calls.StretchBlt_from_DIB32_alpha_FF	OK	0x00000000	-	result=1 read_back=FF000050 on_the_screen=000050 beside=BEHIND
+q1440.calls.StretchDIBits_24	OK	0x00000000	-	result=40 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.StretchDIBits_32_alpha_0	OK	0x00000000	-	result=40 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.StretchDIBits_32_alpha_FF	OK	0x00000000	-	result=40 read_back=FF000050 on_the_screen=000050 beside=BEHIND
+q1440.calls.SetDIBitsToDevice_32_alpha_FF	OK	0x00000000	-	result=40 read_back=FF000050 on_the_screen=000050 beside=BEHIND
+q1440.calls.AlphaBlend_255_no_AC_SRC_ALPHA	OK	0x00000000	-	result=1 read_back=FF000050 on_the_screen=000050 beside=BEHIND
+q1440.calls.AlphaBlend_AC_SRC_ALPHA_alpha_FF	OK	0x00000000	-	result=1 read_back=FF000050 on_the_screen=000050 beside=BEHIND
+q1440.calls.TransparentBlt_from_DIB32_alpha_0	OK	0x00000000	-	result=1 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.GradientFill_alpha_0	OK	0x00000000	-	result=1 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.GradientFill_alpha_FF00	OK	0x00000000	-	result=1 read_back=FF000050 on_the_screen=000050 beside=BEHIND
+q1440.calls.DrawIconEx	OK	0x00000000	-	result=1 read_back=FFCDCDCD on_the_screen=CDCDCD beside=BEHIND
+q1440.calls.DrawEdge_soft	OK	0x00000000	-	result=1 read_back=00F0F0F0 on_the_screen=F0FFF0 beside=BEHIND
+q1440.calls.DrawFrameControl	OK	0x00000000	-	result=1 read_back=00F0F0F0 on_the_screen=F0FFF0 beside=BEHIND
+q1440.calls.GDI+_FillRectangle	OK	0x00000000	-	result=0 read_back=00000050 on_the_screen=00C850 beside=BEHIND
+q1440.calls.GDI+_FillRectangle_half	OK	0x00000000	-	result=0 read_back=80000028 on_the_screen=006428 beside=BEHIND
+q1440.calls.GDI+_Clear	OK	0x00000000	-	result=0 read_back=00000050 on_the_screen=00C850 beside=00C850
+q1440.calls.GDI+_Clear_transparent	OK	0x00000000	-	result=0 read_back=00000000 on_the_screen=BEHIND beside=BEHIND
+q1440.calls.GDI+_DrawImage_32bpp	OK	0x00000000	-	result=0 read_back=FF000050 on_the_screen=000050 beside=BEHIND
+q1440.calls.BeginPaint_erase	OK	0x00000000	-	result=1 read_back=00C8C800 on_the_screen=C8FF00 beside=C8FF00
+q1440.calls.end	INFO	-	-	starts=1

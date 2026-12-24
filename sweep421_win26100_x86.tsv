@@ -1,0 +1,295 @@
+#oracle v2 suite=q1440vm27 ptr=4 groups=7
+q1440.awe.the_privilege	OK	0x00000000	-	enabled=0
+q1440.awe.own_process.count_1.list	OK	0x00000000	-	 NtAllocate=C0000061 Allocate=no/1314 NtFree=C00000EF Free=no/87 count_after=0
+q1440.awe.own_process.count_1.list_NULL	OK	0x00000000	-	 NtAllocate=C0000061 Allocate=no/1314 NtFree=C00000EF Free=no/87 count_after=0
+q1440.awe.own_process.count_1.list_1000	OK	0x00000000	-	 NtAllocate=C0000061 Allocate=no/1314 NtFree=C00000EF Free=no/87 count_after=0
+q1440.awe.own_process.count_1.list_read_only	OK	0x00000000	-	 NtAllocate=C0000061 Allocate=no/1314 NtFree=C00000EF Free=no/87 count_after=0
+q1440.awe.own_process.count_0.list	OK	0x00000000	-	 NtAllocate=0 Allocate=yes NtFree=C00000F0 Free=no/87 count_after=0
+q1440.awe.own_process.count_0.list_NULL	OK	0x00000000	-	 NtAllocate=0 Allocate=yes NtFree=C00000F0 Free=no/87 count_after=0
+q1440.awe.own_process.count_0.list_1000	OK	0x00000000	-	 NtAllocate=0 Allocate=yes NtFree=C00000F0 Free=no/87 count_after=0
+q1440.awe.own_process.count_0.list_read_only	OK	0x00000000	-	 NtAllocate=0 Allocate=yes NtFree=C00000F0 Free=no/87 count_after=0
+q1440.awe.own_process.count_pointer_NULL.list	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.own_process.count_pointer_NULL.list_NULL	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.own_process.count_pointer_NULL.list_1000	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.own_process.count_pointer_NULL.list_read_only	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.own_process.count_pointer_1000.list	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.own_process.count_pointer_1000.list_NULL	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.own_process.count_pointer_1000.list_1000	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.own_process.count_pointer_1000.list_read_only	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.own_process.count_read_only.list	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998 count_after=0
+q1440.awe.own_process.count_read_only.list_NULL	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998 count_after=0
+q1440.awe.own_process.count_read_only.list_1000	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998 count_after=0
+q1440.awe.own_process.count_read_only.list_read_only	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998 count_after=0
+q1440.awe.own_process.count_FFFFFFFF.list	OK	0x00000000	-	 NtAllocate=C0000017 Allocate=no/8 NtFree=C00000EF Free=no/87 count_after=0
+q1440.awe.own_process.count_FFFFFFFF.list_NULL	OK	0x00000000	-	 NtAllocate=C0000017 Allocate=no/8 NtFree=C00000EF Free=no/87 count_after=0
+q1440.awe.own_process.count_FFFFFFFF.list_1000	OK	0x00000000	-	 NtAllocate=C0000017 Allocate=no/8 NtFree=C00000EF Free=no/87 count_after=0
+q1440.awe.own_process.count_FFFFFFFF.list_read_only	OK	0x00000000	-	 NtAllocate=C0000017 Allocate=no/8 NtFree=C00000EF Free=no/87 count_after=0
+q1440.awe.handle_1234.count_1.list	OK	0x00000000	-	 NtAllocate=C0000008 Allocate=no/6 NtFree=C0000008 Free=no/6 count_after=0
+q1440.awe.handle_1234.count_1.list_NULL	OK	0x00000000	-	 NtAllocate=C0000008 Allocate=no/6 NtFree=C0000008 Free=no/6 count_after=0
+q1440.awe.handle_1234.count_1.list_1000	OK	0x00000000	-	 NtAllocate=C0000008 Allocate=no/6 NtFree=C0000008 Free=no/6 count_after=0
+q1440.awe.handle_1234.count_1.list_read_only	OK	0x00000000	-	 NtAllocate=C0000008 Allocate=no/6 NtFree=C0000008 Free=no/6 count_after=0
+q1440.awe.handle_1234.count_0.list	OK	0x00000000	-	 NtAllocate=0 Allocate=yes NtFree=C00000F0 Free=no/87 count_after=0
+q1440.awe.handle_1234.count_0.list_NULL	OK	0x00000000	-	 NtAllocate=0 Allocate=yes NtFree=C00000F0 Free=no/87 count_after=0
+q1440.awe.handle_1234.count_0.list_1000	OK	0x00000000	-	 NtAllocate=0 Allocate=yes NtFree=C00000F0 Free=no/87 count_after=0
+q1440.awe.handle_1234.count_0.list_read_only	OK	0x00000000	-	 NtAllocate=0 Allocate=yes NtFree=C00000F0 Free=no/87 count_after=0
+q1440.awe.handle_1234.count_pointer_NULL.list	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.handle_1234.count_pointer_NULL.list_NULL	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.handle_1234.count_pointer_NULL.list_1000	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.handle_1234.count_pointer_NULL.list_read_only	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.handle_1234.count_pointer_1000.list	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.handle_1234.count_pointer_1000.list_NULL	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.handle_1234.count_pointer_1000.list_1000	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.handle_1234.count_pointer_1000.list_read_only	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.handle_1234.count_read_only.list	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998 count_after=0
+q1440.awe.handle_1234.count_read_only.list_NULL	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998 count_after=0
+q1440.awe.handle_1234.count_read_only.list_1000	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998 count_after=0
+q1440.awe.handle_1234.count_read_only.list_read_only	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998 count_after=0
+q1440.awe.handle_1234.count_FFFFFFFF.list	OK	0x00000000	-	 NtAllocate=C0000017 Allocate=no/8 NtFree=C0000008 Free=no/6 count_after=0
+q1440.awe.handle_1234.count_FFFFFFFF.list_NULL	OK	0x00000000	-	 NtAllocate=C0000017 Allocate=no/8 NtFree=C0000008 Free=no/6 count_after=0
+q1440.awe.handle_1234.count_FFFFFFFF.list_1000	OK	0x00000000	-	 NtAllocate=C0000017 Allocate=no/8 NtFree=C0000008 Free=no/6 count_after=0
+q1440.awe.handle_1234.count_FFFFFFFF.list_read_only	OK	0x00000000	-	 NtAllocate=C0000017 Allocate=no/8 NtFree=C0000008 Free=no/6 count_after=0
+q1440.awe.an_event.count_1.list	OK	0x00000000	-	 NtAllocate=C0000024 Allocate=no/6 NtFree=C0000024 Free=no/6 count_after=0
+q1440.awe.an_event.count_1.list_NULL	OK	0x00000000	-	 NtAllocate=C0000024 Allocate=no/6 NtFree=C0000024 Free=no/6 count_after=0
+q1440.awe.an_event.count_1.list_1000	OK	0x00000000	-	 NtAllocate=C0000024 Allocate=no/6 NtFree=C0000024 Free=no/6 count_after=0
+q1440.awe.an_event.count_1.list_read_only	OK	0x00000000	-	 NtAllocate=C0000024 Allocate=no/6 NtFree=C0000024 Free=no/6 count_after=0
+q1440.awe.an_event.count_0.list	OK	0x00000000	-	 NtAllocate=0 Allocate=yes NtFree=C00000F0 Free=no/87 count_after=0
+q1440.awe.an_event.count_0.list_NULL	OK	0x00000000	-	 NtAllocate=0 Allocate=yes NtFree=C00000F0 Free=no/87 count_after=0
+q1440.awe.an_event.count_0.list_1000	OK	0x00000000	-	 NtAllocate=0 Allocate=yes NtFree=C00000F0 Free=no/87 count_after=0
+q1440.awe.an_event.count_0.list_read_only	OK	0x00000000	-	 NtAllocate=0 Allocate=yes NtFree=C00000F0 Free=no/87 count_after=0
+q1440.awe.an_event.count_pointer_NULL.list	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.an_event.count_pointer_NULL.list_NULL	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.an_event.count_pointer_NULL.list_1000	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.an_event.count_pointer_NULL.list_read_only	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.an_event.count_pointer_1000.list	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.an_event.count_pointer_1000.list_NULL	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.an_event.count_pointer_1000.list_1000	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.an_event.count_pointer_1000.list_read_only	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998
+q1440.awe.an_event.count_read_only.list	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998 count_after=0
+q1440.awe.an_event.count_read_only.list_NULL	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998 count_after=0
+q1440.awe.an_event.count_read_only.list_1000	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998 count_after=0
+q1440.awe.an_event.count_read_only.list_read_only	OK	0x00000000	-	 NtAllocate=C0000005 Allocate=no/998 NtFree=C0000005 Free=no/998 count_after=0
+q1440.awe.an_event.count_FFFFFFFF.list	OK	0x00000000	-	 NtAllocate=C0000017 Allocate=no/8 NtFree=C0000024 Free=no/6 count_after=0
+q1440.awe.an_event.count_FFFFFFFF.list_NULL	OK	0x00000000	-	 NtAllocate=C0000017 Allocate=no/8 NtFree=C0000024 Free=no/6 count_after=0
+q1440.awe.an_event.count_FFFFFFFF.list_1000	OK	0x00000000	-	 NtAllocate=C0000017 Allocate=no/8 NtFree=C0000024 Free=no/6 count_after=0
+q1440.awe.an_event.count_FFFFFFFF.list_read_only	OK	0x00000000	-	 NtAllocate=C0000017 Allocate=no/8 NtFree=C0000024 Free=no/6 count_after=0
+q1440.awe.MapUserPhysicalPages.AWE_memory.list_NULL	OK	0x00000000	-	memory=yes Map=yes NtMap=0
+q1440.awe.MapUserPhysicalPages.AWE_memory.list	OK	0x00000000	-	memory=yes Map=no/487 NtMap=C0000018
+q1440.awe.MapUserPhysicalPages.ordinary_memory.list_NULL	OK	0x00000000	-	memory=yes Map=no/87 NtMap=C00000EF
+q1440.awe.MapUserPhysicalPages.address_NULL.list_NULL	OK	0x00000000	-	memory=yes Map=no/87 NtMap=C00000EF
+q1440.awe.MapUserPhysicalPages.count_0	OK	0x00000000	-	memory=yes Map=no/87 NtMap=C00000F0
+q1440.awe.MapUserPhysicalPages.AWE_memory.list_1000	OK	0x00000000	-	memory=yes Map=no/998 NtMap=C0000005
+q1440.awe.MapUserPhysicalPages.address_unaligned.list_NULL	OK	0x00000000	-	memory=yes Map=yes NtMap=0
+q1440.awe.MapUserPhysicalPages.count_too_large.list_NULL	OK	0x00000000	-	memory=yes Map=no/87 NtMap=C00000EF
+q1440.awe.end	INFO	-	-	starts=1
+q1440.prefetch.good	OK	0x00000000	-	 Prefetch=yes NtSetInformation=0 length_0=C00000F4 length_8=C00000F4 info_NULL=C00000F3 info_1000=C0000005 info_NULL_4=C00000F3 class_99=C00000F0
+q1440.prefetch.list_1000	OK	0x00000000	-	 Prefetch=no/998 NtSetInformation=C0000005
+q1440.prefetch.list_NULL	OK	0x00000000	-	 Prefetch=no/998 NtSetInformation=C0000005
+q1440.prefetch.count_0	OK	0x00000000	-	 Prefetch=no/87 NtSetInformation=C00000F1
+q1440.prefetch.count_0.list_1000	OK	0x00000000	-	 Prefetch=no/87 NtSetInformation=C00000F1
+q1440.prefetch.flags_1	OK	0x00000000	-	 Prefetch=yes NtSetInformation=0
+q1440.prefetch.flags_80000000	OK	0x00000000	-	 Prefetch=no/87 NtSetInformation=C00000F3
+q1440.prefetch.entry_of_0_bytes	OK	0x00000000	-	 Prefetch=no/87 NtSetInformation=C00000F2
+q1440.prefetch.entry_over_free_memory	OK	0x00000000	-	 Prefetch=yes NtSetInformation=0
+q1440.prefetch.entry_over_reserved_memory	OK	0x00000000	-	 Prefetch=yes NtSetInformation=0
+q1440.prefetch.address_1000	OK	0x00000000	-	 Prefetch=yes NtSetInformation=0
+q1440.prefetch.kernel_address	OK	0x00000000	-	 Prefetch=yes NtSetInformation=0
+q1440.prefetch.size_wraps	OK	0x00000000	-	 Prefetch=yes NtSetInformation=0
+q1440.prefetch.good_and_0_bytes	OK	0x00000000	-	 Prefetch=no/87 NtSetInformation=C00000F2
+q1440.prefetch.list_read_only	OK	0x00000000	-	 Prefetch=yes NtSetInformation=0
+q1440.prefetch.list_across_a_bad_page	OK	0x00000000	-	 Prefetch=no/998 NtSetInformation=C0000005
+q1440.prefetch.handle_1234	OK	0x00000000	-	 Prefetch=no/6 NtSetInformation=C0000008
+q1440.prefetch.handle_an_event	OK	0x00000000	-	 Prefetch=no/6 NtSetInformation=C0000024
+q1440.prefetch.unaligned_address	OK	0x00000000	-	 Prefetch=yes NtSetInformation=0
+q1440.prefetch.count_huge	OK	0x00000000	-	 Prefetch=no/8 NtSetInformation=C0000017
+q1440.prefetch.flags_1.list_1000	OK	0x00000000	-	 Prefetch=no/998 NtSetInformation=C0000005
+q1440.prefetch.NOACCESS_memory	OK	0x00000000	-	 Prefetch=yes NtSetInformation=0
+q1440.prefetch.end	INFO	-	-	starts=1
+q1440.cfg.without.READWRITE.valid	OK	0x00000000	-	memory=yes Set=no/87 flags_after=1,1
+q1440.cfg.without.READWRITE.invalid	OK	0x00000000	-	memory=yes Set=no/87 flags_after=0,1
+q1440.cfg.without.READWRITE.offset_8	OK	0x00000000	-	memory=yes Set=no/87 flags_after=1,1
+q1440.cfg.without.READWRITE.offset_behind_the_region	OK	0x00000000	-	memory=yes Set=no/87 flags_after=1,1
+q1440.cfg.without.READWRITE.flags_4	OK	0x00000000	-	memory=yes Set=no/5 flags_after=4,1
+q1440.cfg.without.READWRITE.count_0	OK	0x00000000	-	memory=yes Set=no/87 flags_after=1,1
+q1440.cfg.without.READWRITE.list_1000	OK	0x00000000	-	memory=yes Set=no/998 flags_after=1,1
+q1440.cfg.without.READWRITE.two_entries_second_bad	OK	0x00000000	-	memory=yes Set=no/87 flags_after=1,1
+q1440.cfg.without.READWRITE.size_0	OK	0x00000000	-	memory=yes Set=no/87 flags_after=1,1
+q1440.cfg.without.READONLY.valid	OK	0x00000000	-	memory=yes Set=no/87 flags_after=1,1
+q1440.cfg.without.READONLY.invalid	OK	0x00000000	-	memory=yes Set=no/87 flags_after=0,1
+q1440.cfg.without.EXECUTE_READWRITE.valid	OK	0x00000000	-	memory=yes Set=no/87 flags_after=1,1
+q1440.cfg.without.EXECUTE_READWRITE.invalid	OK	0x00000000	-	memory=yes Set=no/87 flags_after=0,1
+q1440.cfg.without.EXECUTE_READWRITE.offset_8	OK	0x00000000	-	memory=yes Set=no/87 flags_after=1,1
+q1440.cfg.without.EXECUTE_READWRITE.offset_behind_the_region	OK	0x00000000	-	memory=yes Set=no/87 flags_after=1,1
+q1440.cfg.without.EXECUTE_READWRITE.flags_4	OK	0x00000000	-	memory=yes Set=no/5 flags_after=4,1
+q1440.cfg.without.EXECUTE_READWRITE.count_0	OK	0x00000000	-	memory=yes Set=no/87 flags_after=1,1
+q1440.cfg.without.EXECUTE_READWRITE.list_1000	OK	0x00000000	-	memory=yes Set=no/998 flags_after=1,1
+q1440.cfg.without.EXECUTE_READWRITE.two_entries_second_bad	OK	0x00000000	-	memory=yes Set=no/87 flags_after=1,1
+q1440.cfg.without.EXECUTE_READWRITE.size_0	OK	0x00000000	-	memory=yes Set=no/87 flags_after=1,1
+q1440.cfg.without.EXECUTE_READ.valid	OK	0x00000000	-	memory=yes Set=no/87 flags_after=1,1
+q1440.cfg.without.EXECUTE_READ.invalid	OK	0x00000000	-	memory=yes Set=no/87 flags_after=0,1
+q1440.cfg.without.EXECUTE_READWRITE_TARGETS_INVALID.valid	OK	0x00000000	-	memory=yes Set=no/87 flags_after=1,1
+q1440.cfg.without.EXECUTE_READWRITE_TARGETS_INVALID.invalid	OK	0x00000000	-	memory=yes Set=no/87 flags_after=0,1
+q1440.cfg.without.EXECUTE_READ_TARGETS_INVALID.valid	OK	0x00000000	-	memory=yes Set=no/87 flags_after=1,1
+q1440.cfg.without.EXECUTE_READ_TARGETS_INVALID.invalid	OK	0x00000000	-	memory=yes Set=no/87 flags_after=0,1
+q1440.cfg.without.NOACCESS.valid	OK	0x00000000	-	memory=yes Set=no/87 flags_after=1,1
+q1440.cfg.without.NOACCESS.invalid	OK	0x00000000	-	memory=yes Set=no/87 flags_after=0,1
+q1440.cfg.without.reserved.valid	OK	0x00000000	-	memory=yes Set=no/87 flags_after=1,1
+q1440.cfg.without.reserved.invalid	OK	0x00000000	-	memory=yes Set=no/87 flags_after=0,1
+q1440.cfg.without.policy	OK	0x00000000	-	 GetProcessMitigationPolicy(CFG)=yes flags=0 protect_to_X_NO_UPDATE=yes protect_to_RW_NO_UPDATE=no/87
+q1440.cfg.with_guard_cf.run	OK	0xC0000409	-	lines=0
+q1440.cfg.end	INFO	-	-	starts=1
+q1440.watch.ordinary.NtFreeVirtualMemory.first_64K	OK	0x00000000	-	 free=0 now: free | commit,20000 | commit,10000
+q1440.watch.ordinary.NtFreeVirtualMemory.middle_64K	OK	0x00000000	-	 free=0 now: commit,10000 | free | commit,10000
+q1440.watch.ordinary.NtFreeVirtualMemory.last_64K	OK	0x00000000	-	 free=0 now: commit,20000 | commit,10000 | free
+q1440.watch.ordinary.NtFreeVirtualMemory.all_with_its_size	OK	0x00000000	-	 free=0 now: free | free | free
+q1440.watch.ordinary.NtFreeVirtualMemory.all_with_size_0	OK	0x00000000	-	 free=0 now: free | free | free
+q1440.watch.ordinary.NtFreeVirtualMemory.first_4K	OK	0x00000000	-	 free=0 now: free | commit,20000 | commit,10000
+q1440.watch.ordinary.NtFreeVirtualMemory.too_much	OK	0x00000000	-	 free=C000001A now: commit,30000 | commit,20000 | commit,10000
+q1440.watch.ordinary.NtFreeVirtualMemory.decommit_first_64K	OK	0x00000000	-	 free=0 now: reserve,10000 | commit,20000 | commit,10000
+q1440.watch.ordinary.VirtualFree.first_64K	OK	0x00000000	-	 free=no/87 now: commit,30000 | commit,20000 | commit,10000
+q1440.watch.ordinary.VirtualFree.middle_64K	OK	0x00000000	-	 free=no/87 now: commit,30000 | commit,20000 | commit,10000
+q1440.watch.ordinary.VirtualFree.last_64K	OK	0x00000000	-	 free=no/87 now: commit,30000 | commit,20000 | commit,10000
+q1440.watch.ordinary.VirtualFree.all_with_its_size	OK	0x00000000	-	 free=no/87 now: commit,30000 | commit,20000 | commit,10000
+q1440.watch.ordinary.VirtualFree.all_with_size_0	OK	0x00000000	-	 free=yes now: free | free | free
+q1440.watch.ordinary.VirtualFree.first_4K	OK	0x00000000	-	 free=no/87 now: commit,30000 | commit,20000 | commit,10000
+q1440.watch.ordinary.VirtualFree.too_much	OK	0x00000000	-	 free=no/87 now: commit,30000 | commit,20000 | commit,10000
+q1440.watch.ordinary.VirtualFree.decommit_first_64K	OK	0x00000000	-	 free=yes now: reserve,10000 | commit,20000 | commit,10000
+q1440.watch.WRITE_WATCH.NtFreeVirtualMemory.first_64K	OK	0x00000000	-	 free=C000009F now: commit,30000 | commit,20000 | commit,10000  GetWriteWatch=yes
+q1440.watch.WRITE_WATCH.NtFreeVirtualMemory.middle_64K	OK	0x00000000	-	 free=C000009F now: commit,30000 | commit,20000 | commit,10000  GetWriteWatch=yes
+q1440.watch.WRITE_WATCH.NtFreeVirtualMemory.last_64K	OK	0x00000000	-	 free=C000009F now: commit,30000 | commit,20000 | commit,10000  GetWriteWatch=yes
+q1440.watch.WRITE_WATCH.NtFreeVirtualMemory.all_with_its_size	OK	0x00000000	-	 free=0 now: free | free | free
+q1440.watch.WRITE_WATCH.NtFreeVirtualMemory.all_with_size_0	OK	0x00000000	-	 free=0 now: free | free | free
+q1440.watch.WRITE_WATCH.NtFreeVirtualMemory.first_4K	OK	0x00000000	-	 free=C000009F now: commit,30000 | commit,20000 | commit,10000
+q1440.watch.WRITE_WATCH.NtFreeVirtualMemory.too_much	OK	0x00000000	-	 free=C000001A now: commit,30000 | commit,20000 | commit,10000
+q1440.watch.WRITE_WATCH.NtFreeVirtualMemory.decommit_first_64K	OK	0x00000000	-	 free=0 now: reserve,10000 | commit,20000 | commit,10000
+q1440.watch.WRITE_WATCH.VirtualFree.first_64K	OK	0x00000000	-	 free=no/87 now: commit,30000 | commit,20000 | commit,10000  GetWriteWatch=yes
+q1440.watch.WRITE_WATCH.VirtualFree.middle_64K	OK	0x00000000	-	 free=no/87 now: commit,30000 | commit,20000 | commit,10000  GetWriteWatch=yes
+q1440.watch.WRITE_WATCH.VirtualFree.last_64K	OK	0x00000000	-	 free=no/87 now: commit,30000 | commit,20000 | commit,10000  GetWriteWatch=yes
+q1440.watch.WRITE_WATCH.VirtualFree.all_with_its_size	OK	0x00000000	-	 free=no/87 now: commit,30000 | commit,20000 | commit,10000
+q1440.watch.WRITE_WATCH.VirtualFree.all_with_size_0	OK	0x00000000	-	 free=yes now: free | free | free
+q1440.watch.WRITE_WATCH.VirtualFree.first_4K	OK	0x00000000	-	 free=no/87 now: commit,30000 | commit,20000 | commit,10000
+q1440.watch.WRITE_WATCH.VirtualFree.too_much	OK	0x00000000	-	 free=no/87 now: commit,30000 | commit,20000 | commit,10000
+q1440.watch.WRITE_WATCH.VirtualFree.decommit_first_64K	OK	0x00000000	-	 free=yes now: reserve,10000 | commit,20000 | commit,10000
+q1440.watch.end	INFO	-	-	starts=1
+q1440.placeholder.committed.first_64K	OK	0x00000000	-	placeholder=yes replaced=yes free=yes status=0 now: reserve,10000 | commit,30000 | commit,20000 | commit,10000
+q1440.placeholder.committed.middle_64K	OK	0x00000000	-	placeholder=yes replaced=yes free=yes status=0 now: commit,10000 | reserve,10000 | commit,20000 | commit,10000
+q1440.placeholder.committed.last_64K	OK	0x00000000	-	placeholder=yes replaced=yes free=yes status=0 now: commit,30000 | commit,20000 | commit,10000 | reserve,10000
+q1440.placeholder.committed.whole_with_size	OK	0x00000000	-	placeholder=yes replaced=yes free=yes status=0 now: reserve,40000 | reserve,30000 | reserve,20000 | reserve,10000
+q1440.placeholder.committed.size_0	OK	0x00000000	-	placeholder=yes replaced=yes free=no/87 status=C00000F1 now: commit,40000 | commit,30000 | commit,20000 | commit,10000
+q1440.placeholder.committed.two_allocations_whole	OK	0x00000000	-	placeholder=yes split=yes first=yes second=yes free=no/87 status=C000001A now: commit,20000 | commit,10000 | commit,20000 | commit,10000
+q1440.placeholder.committed.part_over_two_allocations	OK	0x00000000	-	placeholder=yes split=yes first=yes second=yes free=no/87 status=C000001A now: commit,20000 | commit,10000 | commit,20000 | commit,10000
+q1440.placeholder.committed.allocation_and_placeholder	OK	0x00000000	-	placeholder=yes split=yes first=yes free=no/87 status=C000001A now: commit,20000 | commit,10000 | reserve,20000 | reserve,10000
+q1440.placeholder.committed.first_4K	OK	0x00000000	-	placeholder=yes replaced=yes free=yes status=C000001A now: reserve,1000 | commit,30000 | commit,20000 | commit,10000
+q1440.placeholder.committed.too_much	OK	0x00000000	-	placeholder=yes replaced=yes free=no/87 status=C000001A now: commit,40000 | commit,30000 | commit,20000 | commit,10000
+q1440.placeholder.reserved.first_64K	OK	0x00000000	-	placeholder=yes replaced=yes free=yes status=C000001A now: reserve,10000 | reserve,30000 | reserve,20000 | reserve,10000
+q1440.placeholder.reserved.middle_64K	OK	0x00000000	-	placeholder=yes replaced=yes free=yes status=C000001A now: reserve,10000 | reserve,10000 | reserve,20000 | reserve,10000
+q1440.placeholder.reserved.last_64K	OK	0x00000000	-	placeholder=yes replaced=yes free=yes status=C000001A now: reserve,30000 | reserve,20000 | reserve,10000 | reserve,10000
+q1440.placeholder.reserved.whole_with_size	OK	0x00000000	-	placeholder=yes replaced=yes free=yes status=C000001A now: reserve,40000 | reserve,30000 | reserve,20000 | reserve,10000
+q1440.placeholder.reserved.size_0	OK	0x00000000	-	placeholder=yes replaced=yes free=no/87 status=C00000F1 now: reserve,40000 | reserve,30000 | reserve,20000 | reserve,10000
+q1440.placeholder.reserved.two_allocations_whole	OK	0x00000000	-	placeholder=yes split=yes first=yes second=yes free=no/87 status=C000001A now: reserve,20000 | reserve,10000 | reserve,20000 | reserve,10000
+q1440.placeholder.reserved.part_over_two_allocations	OK	0x00000000	-	placeholder=yes split=yes first=yes second=yes free=no/87 status=C000001A now: reserve,20000 | reserve,10000 | reserve,20000 | reserve,10000
+q1440.placeholder.reserved.allocation_and_placeholder	OK	0x00000000	-	placeholder=yes split=yes first=yes free=no/87 status=C000001A now: reserve,20000 | reserve,10000 | reserve,20000 | reserve,10000
+q1440.placeholder.reserved.first_4K	OK	0x00000000	-	placeholder=yes replaced=yes free=yes status=C000001A now: reserve,1000 | reserve,30000 | reserve,20000 | reserve,10000
+q1440.placeholder.reserved.too_much	OK	0x00000000	-	placeholder=yes replaced=yes free=no/87 status=C000001A now: reserve,40000 | reserve,30000 | reserve,20000 | reserve,10000
+q1440.placeholder.without_PRESERVE_PLACEHOLDER.first_64K	OK	0x00000000	-	placeholder=yes replaced=yes free=no/87 status=C000000D now: commit,40000 | commit,30000 | commit,20000 | commit,10000
+q1440.placeholder.without_PRESERVE_PLACEHOLDER.middle_64K	OK	0x00000000	-	placeholder=yes replaced=yes free=no/87 status=C000000D now: commit,40000 | commit,30000 | commit,20000 | commit,10000
+q1440.placeholder.without_PRESERVE_PLACEHOLDER.last_64K	OK	0x00000000	-	placeholder=yes replaced=yes free=no/87 status=C000000D now: commit,40000 | commit,30000 | commit,20000 | commit,10000
+q1440.placeholder.without_PRESERVE_PLACEHOLDER.whole_with_size	OK	0x00000000	-	placeholder=yes replaced=yes free=no/87 status=C000000D now: commit,40000 | commit,30000 | commit,20000 | commit,10000
+q1440.placeholder.without_PRESERVE_PLACEHOLDER.size_0	OK	0x00000000	-	placeholder=yes replaced=yes free=yes status=C000000D now: free | free | free | free
+q1440.placeholder.without_PRESERVE_PLACEHOLDER.two_allocations_whole	OK	0x00000000	-	placeholder=yes split=yes first=yes second=yes free=no/87 status=C000000D now: commit,20000 | commit,10000 | commit,20000 | commit,10000
+q1440.placeholder.without_PRESERVE_PLACEHOLDER.part_over_two_allocations	OK	0x00000000	-	placeholder=yes split=yes first=yes second=yes free=no/87 status=C000000D now: commit,20000 | commit,10000 | commit,20000 | commit,10000
+q1440.placeholder.without_PRESERVE_PLACEHOLDER.allocation_and_placeholder	OK	0x00000000	-	placeholder=yes split=yes first=yes free=no/87 status=C000000D now: commit,20000 | commit,10000 | reserve,20000 | reserve,10000
+q1440.placeholder.without_PRESERVE_PLACEHOLDER.first_4K	OK	0x00000000	-	placeholder=yes replaced=yes free=no/87 status=C000000D now: commit,40000 | commit,30000 | commit,20000 | commit,10000
+q1440.placeholder.without_PRESERVE_PLACEHOLDER.too_much	OK	0x00000000	-	placeholder=yes replaced=yes free=no/87 status=C000000D now: commit,40000 | commit,30000 | commit,20000 | commit,10000
+q1440.placeholder.end	INFO	-	-	starts=1
+q1440.attribute.RESERVE_COMMIT.flags_0	OK	0x00000000	-	yes commit,10000
+q1440.attribute.RESERVE_COMMIT.flags_1	OK	0x00000000	-	no/50 status=C00000BB
+q1440.attribute.RESERVE_COMMIT.flags_2	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE_COMMIT.flags_4	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE_COMMIT.flags_8	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE_COMMIT.flags_10	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE_COMMIT.flags_20	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE_COMMIT.flags_40	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE_COMMIT.flags_80	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE_COMMIT.flags_100	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE_COMMIT.flags_24	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE_COMMIT.flags_100000000	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE.flags_0	OK	0x00000000	-	yes reserve,10000
+q1440.attribute.RESERVE.flags_1	OK	0x00000000	-	no/50 status=C00000BB
+q1440.attribute.RESERVE.flags_2	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE.flags_4	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE.flags_8	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE.flags_10	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE.flags_20	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE.flags_40	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE.flags_80	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE.flags_100	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE.flags_24	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE.flags_100000000	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE_COMMIT_LARGE_PAGES.flags_0	OK	0x00000000	-	no/1314 status=C0000061
+q1440.attribute.RESERVE_COMMIT_LARGE_PAGES.flags_1	OK	0x00000000	-	no/1314 status=C0000061
+q1440.attribute.RESERVE_COMMIT_LARGE_PAGES.flags_2	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE_COMMIT_LARGE_PAGES.flags_4	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE_COMMIT_LARGE_PAGES.flags_8	OK	0x00000000	-	no/1314 status=C0000061
+q1440.attribute.RESERVE_COMMIT_LARGE_PAGES.flags_10	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE_COMMIT_LARGE_PAGES.flags_20	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE_COMMIT_LARGE_PAGES.flags_40	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE_COMMIT_LARGE_PAGES.flags_80	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE_COMMIT_LARGE_PAGES.flags_100	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE_COMMIT_LARGE_PAGES.flags_24	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.RESERVE_COMMIT_LARGE_PAGES.flags_100000000	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.COMMIT_EXECUTE.flags_0	OK	0x00000000	-	yes commit,10000
+q1440.attribute.COMMIT_EXECUTE.flags_1	OK	0x00000000	-	no/50 status=C00000BB
+q1440.attribute.COMMIT_EXECUTE.flags_2	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.COMMIT_EXECUTE.flags_4	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.COMMIT_EXECUTE.flags_8	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.COMMIT_EXECUTE.flags_10	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.COMMIT_EXECUTE.flags_20	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.COMMIT_EXECUTE.flags_40	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.COMMIT_EXECUTE.flags_80	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.COMMIT_EXECUTE.flags_100	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.COMMIT_EXECUTE.flags_24	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.COMMIT_EXECUTE.flags_100000000	OK	0x00000000	-	no/87 status=C000000D
+q1440.attribute.end	INFO	-	-	starts=1
+q1440.range.MapViewOfFile3.no_flag.low_and_high	OK	0x00000000	-	 at_the_lowest
+q1440.range.MapViewOfFile3.no_flag.low_and_high.alignment_1M	OK	0x00000000	-	 no/87
+q1440.range.MapViewOfFile3.no_flag.only_high	OK	0x00000000	-	 inside(12F0000_above_the_lowest)
+q1440.range.MapViewOfFile3.no_flag.only_low	OK	0x00000000	-	 inside(EF0000_above_the_lowest)
+q1440.range.MapViewOfFile3.no_flag.low_and_high.twice	OK	0x00000000	-	 at_the_lowest inside(20000_above_the_lowest) inside(40000_above_the_lowest)
+q1440.range.MapViewOfFile3.no_flag.nothing	OK	0x00000000	-	 in_the_lower_part
+q1440.range.MapViewOfFile3.no_flag.range_smaller_than_the_view	OK	0x00000000	-	 no/8
+q1440.range.MapViewOfFile3.TOP_DOWN.low_and_high	OK	0x00000000	-	 at_the_highest
+q1440.range.MapViewOfFile3.TOP_DOWN.low_and_high.alignment_1M	OK	0x00000000	-	 no/87
+q1440.range.MapViewOfFile3.TOP_DOWN.only_high	OK	0x00000000	-	 at_the_highest
+q1440.range.MapViewOfFile3.TOP_DOWN.only_low	OK	0x00000000	-	 inside(4F290000_above_the_lowest)
+q1440.range.MapViewOfFile3.TOP_DOWN.low_and_high.twice	OK	0x00000000	-	 at_the_highest inside(7C0000_above_the_lowest) inside(7A0000_above_the_lowest)
+q1440.range.MapViewOfFile3.TOP_DOWN.nothing	OK	0x00000000	-	 in_the_upper_part
+q1440.range.MapViewOfFile3.TOP_DOWN.range_smaller_than_the_view	OK	0x00000000	-	 no/8
+q1440.range.NtMapViewOfSectionEx.no_flag.low_and_high	OK	0x00000000	-	 at_the_lowest
+q1440.range.NtMapViewOfSectionEx.no_flag.low_and_high.alignment_1M	OK	0x00000000	-	 status=C000000D no/3735928559
+q1440.range.NtMapViewOfSectionEx.no_flag.only_high	OK	0x00000000	-	 inside(1310000_above_the_lowest)
+q1440.range.NtMapViewOfSectionEx.no_flag.only_low	OK	0x00000000	-	 inside(AF0000_above_the_lowest)
+q1440.range.NtMapViewOfSectionEx.no_flag.low_and_high.twice	OK	0x00000000	-	 at_the_lowest inside(20000_above_the_lowest) inside(40000_above_the_lowest)
+q1440.range.NtMapViewOfSectionEx.no_flag.nothing	OK	0x00000000	-	 in_the_lower_part
+q1440.range.NtMapViewOfSectionEx.no_flag.range_smaller_than_the_view	OK	0x00000000	-	 status=C0000017 no/3735928559
+q1440.range.NtMapViewOfSectionEx.TOP_DOWN.low_and_high	OK	0x00000000	-	 at_the_highest
+q1440.range.NtMapViewOfSectionEx.TOP_DOWN.low_and_high.alignment_1M	OK	0x00000000	-	 status=C000000D no/3735928559
+q1440.range.NtMapViewOfSectionEx.TOP_DOWN.only_high	OK	0x00000000	-	 at_the_highest
+q1440.range.NtMapViewOfSectionEx.TOP_DOWN.only_low	OK	0x00000000	-	 inside(4F930000_above_the_lowest)
+q1440.range.NtMapViewOfSectionEx.TOP_DOWN.low_and_high.twice	OK	0x00000000	-	 at_the_highest inside(7C0000_above_the_lowest) inside(7A0000_above_the_lowest)
+q1440.range.NtMapViewOfSectionEx.TOP_DOWN.nothing	OK	0x00000000	-	 in_the_upper_part
+q1440.range.NtMapViewOfSectionEx.TOP_DOWN.range_smaller_than_the_view	OK	0x00000000	-	 status=C0000017 no/3735928559
+q1440.range.VirtualAlloc2.no_flag.low_and_high	OK	0x00000000	-	 at_the_lowest
+q1440.range.VirtualAlloc2.no_flag.low_and_high.alignment_1M	OK	0x00000000	-	 at_the_lowest
+q1440.range.VirtualAlloc2.no_flag.only_high	OK	0x00000000	-	 inside(C40000_above_the_lowest)
+q1440.range.VirtualAlloc2.no_flag.only_low	OK	0x00000000	-	 inside(1510000_above_the_lowest)
+q1440.range.VirtualAlloc2.no_flag.low_and_high.twice	OK	0x00000000	-	 at_the_lowest inside(20000_above_the_lowest) inside(40000_above_the_lowest)
+q1440.range.VirtualAlloc2.no_flag.nothing	OK	0x00000000	-	 in_the_lower_part
+q1440.range.VirtualAlloc2.no_flag.range_smaller_than_the_view	OK	0x00000000	-	 no/87
+q1440.range.VirtualAlloc2.TOP_DOWN.low_and_high	OK	0x00000000	-	 at_the_highest
+q1440.range.VirtualAlloc2.TOP_DOWN.low_and_high.alignment_1M	OK	0x00000000	-	 inside(700000_above_the_lowest)
+q1440.range.VirtualAlloc2.TOP_DOWN.only_high	OK	0x00000000	-	 at_the_highest
+q1440.range.VirtualAlloc2.TOP_DOWN.only_low	OK	0x00000000	-	 inside(4FCE0000_above_the_lowest)
+q1440.range.VirtualAlloc2.TOP_DOWN.low_and_high.twice	OK	0x00000000	-	 at_the_highest inside(7C0000_above_the_lowest) inside(7A0000_above_the_lowest)
+q1440.range.VirtualAlloc2.TOP_DOWN.nothing	OK	0x00000000	-	 in_the_upper_part
+q1440.range.VirtualAlloc2.TOP_DOWN.range_smaller_than_the_view	OK	0x00000000	-	 no/87
+q1440.range.end	INFO	-	-	starts=43

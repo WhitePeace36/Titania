@@ -1,0 +1,24 @@
+1	q1440.env583.test_env.after_line_179	CRASH:C0000374	-	-	-
+2	q1440.env583.test_env.after_line_179	CRASH:C0000374	-	-	-
+3	
+1	
+2	
+3	q1440.env583.test_env.after_line_190	CRASH:C0000005	-	-	-
+1	
+2	
+3	q1440.env583.test_env.line_182	EXC:C0000005	-	-	WRONG: pRtlSetCurrentEnvironment(moved, &x) == 0 && x && x != moved && HeapSize(GetProcessHeap(), 0, x) != (SIZE_T)-1
+1	
+2	
+3	q1440.env583.test_env.line_185	OK	1	-	holds: sizeof(void *) == 8 || (ULONG_PTR)x == was
+1	
+2	
+3	q1440.env583.test_env.line_186	EXC:C0000005	-	-	WRONG: pRtlDestroyEnvironment(x) == 0 && HeapSize(GetProcessHeap(), 0, moved) != (SIZE_T)-1
+1	
+2	
+3	q1440.env583.test_env.line_187	OK	1	-	holds: pRtlSetCurrentEnvironment(moved, &x) == 0 && x == moved
+1	
+2	
+3	q1440.env583.test_env.line_188	EXC:C0000005	-	-	WRONG: pRtlSetCurrentEnvironment(moved, NULL) == 0 && HeapSize(GetProcessHeap(), 0, moved) != (SIZE_T)-1
+1	
+2	
+3	q1440.env583.test_env.line_190	OK	0	-	WRONG: GetEnvironmentVariableW(L"TT583", NULL, 0) == 4 && HeapValidate(GetProcessHeap(), 0, NULL)

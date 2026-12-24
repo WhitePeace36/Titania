@@ -1,0 +1,579 @@
+#oracle v2 suite=abi arch=x86 flavor=md os=10.0.26100 product=3 wow64=1 seed=0
+eh.int	OK	42	-	-
+eh.int_cref	OK	43	-	-
+eh.class_val	OK	5	-	err
+eh.class_ref	OK	6	-	err
+eh.base_ref	OK	7	-	err
+eh.base_val_slice	OK	8	-	base
+eh.order_first_match	OK	1	-	base
+eh.ptr_to_base	OK	12	-	same
+eh.ptr_void	OK	1	-	-
+eh.ptr_const	OK	14	-	-
+eh.nullptr_as_ptr	OK	0	-	ellipsis
+eh.cstr	OK	1	-	abc
+eh.ellipsis	OK	1	-	-
+eh.no_int_to_long	OK	1	-	int
+eh.rethrow_ref	OK	6	-	-
+eh.rethrow_copy	OK	5	-	-
+eh.nested_try_in_catch	OK	12	-	-
+eh.rethrow_after_inner	OK	4	-	-
+eh.throw_new_in_catch	OK	3	-	-
+eh.dtor_unwind	OK	1	-	baC
+eh.dtor_frames	OK	1	-	3213
+eh.array_ctor_throw	OK	1	-	21C
+eh.member_ctor_throw	OK	1	-	a7
+eh.new_ctor_throw	OK	1	-	dC
+eh.func_try_ctor	OK	1	-	h7
+eh.catch_in_dtor	OK	1	-	i
+eh.deep_200	OK	200	-	dtors=201
+eh.loop_1000	OK	499500	-	-
+eh.exception_ptr	OK	9	-	nonnull
+eh.exception_ptr_none	OK	1	-	-
+eh.make_exception_ptr	OK	1	-	rt
+eh.nested_exception	OK	31	-	outer
+eh.uncaught_none	OK	0	-	-
+eh.uncaught_in_dtor	OK	1	-	in_catch=0
+eh.bad_alloc	OK	1	-	bad allocation
+eh.bad_array_new_length	OK	1	-	bad array new length
+eh.bad_cast	OK	1	-	Bad dynamic_cast!
+eh.bad_typeid	OK	1	-	Attempted a typeid of nullptr pointer!
+eh.vector_at	OK	1	-	invalid vector subscript
+eh.string_at	OK	1	-	invalid string position
+eh.stoi_invalid	OK	1	-	invalid stoi argument
+eh.stoi_range	OK	1	-	stoi argument out of range
+eh.system_error	OK	2	-	what=op: The system cannot find the file specified. ec=2 cat=system msg=The system cannot find the file specified.
+eh.system_msg_access	OK	5	-	ec=5 cat=system msg=Access is denied.
+eh.system_msg_unknown	OK	2147422772	-	ec=2147422772 cat=system msg=unknown error
+eh.generic_msg	OK	13	-	ec=13 cat=generic msg=permission denied
+eh.system_to_generic	OK	13	-	generic
+eh.cross_dll_int	OK	7	-	-
+eh.cross_dll_obj_base	OK	9	-	err
+eh.cross_dll_obj_exact	OK	10	-	err
+eh.cross_dll_std	OK	1	-	dll
+eh.cross_dll_catch_exe_throw	OK	21	-	-
+eh.cross_dll_rethrow	OK	21	-	R
+eh.through_qsort	OK	11	-	-
+eh.thread_promise	OK	17	-	-
+eh.async	OK	4	-	-
+seh.longjmp_dtor	OK	3	-	l
+seh.finally_return	OK	1	-	A
+seh.av_write	OK	0xc0000005	-	np=2 rw=1 addr=0x10
+seh.int_div0	OK	0xc0000094	-	-
+seh.except_continue	OK	11	-	filter_calls=0
+seh.noncontinuable	OK	0xc0000025	-	-
+seh.filter_finally_order	OK	1	-	Ffh
+seh.cpp_as_seh	OK	0xe06d7363	-	np=3 magic=0x19930520
+seh.raise_20_params	OK	0xe0ab0004	-	np=15 p0=7 p1=8 flags=0
+crt.security_cookie	OK	1	-	hi16zero=1
+crt.magic_static_exe	OK	1	-	all_same=1 ctors=1
+crt.magic_static_dll	OK	1	-	all_same=1
+crt.tls_dtor_order	OK	1	-	ctTe
+crt.printf.a_1	OK	20	0	0x1.0000000000000p+0
+crt.printf.a_0.1	OK	20	0	0x1.999999999999ap-4
+crt.printf.a_neg0	OK	21	0	-0x0.0000000000000p+0
+crt.printf.a_denorm	OK	23	0	0x0.0000000000001p-1022
+crt.printf.A_255.5	OK	20	0	0X1.FF00000000000P+7
+crt.printf.a_prec3	OK	10	0	0x1.555p-2
+crt.printf.a_dblmax	OK	23	0	0x1.fffffffffffffp+1023
+crt.printf.g_1e-5	OK	5	0	1e-05
+crt.printf.g_1e-4	OK	6	0	0.0001
+crt.printf.g_123456789	OK	11	0	1.23457e+08
+crt.printf.g_100000	OK	6	0	100000
+crt.printf.g_1e6	OK	5	0	1e+06
+crt.printf.G_1e-10	OK	5	0	1E-10
+crt.printf.#g_1	OK	7	0	1.00000
+crt.printf.17g_0.1	OK	19	0	0.10000000000000001
+crt.printf.17g_dblmax	OK	23	0	1.7976931348623157e+308
+crt.printf.17g_denorm	OK	23	0	4.9406564584124654e-324
+crt.printf.e_0	OK	12	0	0.000000e+00
+crt.printf.E_1.5e300	OK	13	0	1.500000E+300
+crt.printf.0e_1e100	OK	6	0	1e+100
+crt.printf.f_1e300	OK	308	0	1000000000000000052504760255204420248704468581108159154915854115511802457988908195786371375080447864043704443832883878176942523235360430575644792184786706982848387200926575803737830233794788090059368953234970799945081119038967640880074652742780142494579258788820056842838115669472196386865459400540160.000000
+crt.printf.0f_0.5	OK	1	0	0
+crt.printf.0f_1.5	OK	1	0	2
+crt.printf.0f_2.5	OK	1	0	2
+crt.printf.2f_2.675	OK	4	0	2.67
+crt.printf.#0f_1	OK	2	0	1.
+crt.printf.f_qnan	OK	3	0	nan
+crt.printf.f_neg_ind	OK	9	0	-nan(ind)
+crt.printf.f_snan	OK	9	0	nan(snan)
+crt.printf.F_inf	OK	3	0	INF
+crt.printf.e_neg_inf	OK	4	0	-inf
+crt.printf.g_nan_payload	OK	3	0	nan
+crt.printf.010.4e	OK	11	0	-1.5000e+00
+crt.printf.08.3f	OK	8	0	-003.142
+crt.printf.flags	OK	32	0	+5| 5|010|0xff|0XFF|42   |   ab|
+crt.printf.star_neg_width	OK	6	0	42   |
+crt.printf.star_neg_prec	OK	8	0	1.250000
+crt.printf.lld_min	OK	20	0	-9223372036854775808
+crt.printf.llu_max	OK	20	0	18446744073709551615
+crt.printf.I64x	OK	15	0	123456789abcdef
+crt.printf.zu_td_jd	OK	6	0	7 -8 9
+crt.printf.hhd_hd	OK	7	0	44 4464
+crt.printf.p	OK	8	0	00001234
+crt.printf.c_lc	OK	3	0	AB%
+crt.printf.ls	OK	4	0	wide
+crt.printf.S	OK	4	0	wide
+crt.printf.ls_nonascii_C	OK	1	0	\xe4
+crt.printf.n_disabled	OK	-1	22	-
+crt.snprintf_trunc	OK	11	-	hell
+crt._snprintf_trunc	OK	-1	-	68656c6c6f7e
+crt.sprintf_s_overflow	OK	-1	-	b0=0 errno=34
+crt._scprintf	OK	5	-	-
+crt.strncpy_s_truncate	OK	80	-	hel
+crt.swprintf_s_is_wide	OK	4	-	610062007c003300
+crt.strtod.hex_1.8p1	OK	0x4008000000000000	0	end=8
+crt.strtod.hex_dot8p1	OK	0x3ff0000000000000	0	end=6
+crt.strtod.hex_min_denorm	OK	0x0000000000000001	0	end=9
+crt.strtod.hex_round_overflow	OK	0x7ff0000000000000	34	end=23
+crt.strtod.hex_bare	OK	0x0000000000000000	0	end=1
+crt.strtod.denorm_min	OK	0x0000000000000001	0	end=23
+crt.strtod.half_denorm_min	OK	0x0000000000000001	0	end=23
+crt.strtod.dbl_min	OK	0x0010000000000000	0	end=23
+crt.strtod.below_dbl_min	OK	0x000fffffffffffff	0	end=23
+crt.strtod.1e-310	OK	0x000012688b70e62b	0	end=6
+crt.strtod.1e-400	OK	0x0000000000000000	34	end=6
+crt.strtod.1e400	OK	0x7ff0000000000000	34	end=5
+crt.strtod.dbl_max	OK	0x7fefffffffffffff	0	end=22
+crt.strtod.above_dbl_max	OK	0x7ff0000000000000	34	end=22
+crt.strtod.2p53_plus1	OK	0x4340000000000000	0	end=16
+crt.strtod.30_digits	OK	0x45f8ee90ff6c373e	0	end=30
+crt.strtod.0.1	OK	0x3fb999999999999a	0	end=3
+crt.strtod.neg0	OK	0x8000000000000000	0	end=2
+crt.strtod.nan	OK	0x7fffffffffffffff	0	end=3
+crt.strtod.nan_payload	OK	0x7fffffffffffffff	0	end=8
+crt.strtod.nan_ind	OK	0xfff8000000000000	0	end=9
+crt.strtod.neg_nan	OK	0xffffffffffffffff	0	end=4
+crt.strtod.inf	OK	0x7ff0000000000000	0	end=3
+crt.strtod.infinity	OK	0x7ff0000000000000	0	end=8
+crt.strtod.infin	OK	0x7ff0000000000000	0	end=3
+crt.strtod.ws_sign_tail	OK	0x4097700000000000	0	end=9
+crt.strtod.e_no_digits	OK	0x3ff0000000000000	0	end=1
+crt.strtod.dot	OK	0x0000000000000000	0	end=0
+crt.strtod.dot5	OK	0x3fe0000000000000	0	end=2
+crt.strtod.empty	OK	0x0000000000000000	0	end=0
+crt.wcstod	OK	0xbf647ae147ae147b	-	end=9
+crt.strtof_underflow	OK	0x0	-	errno=34
+crt.strtof_overflow	OK	0x7f800000	-	errno=34
+crt.strtol_base0_hex	OK	26	-	errno=0
+crt.strtoul_neg1	OK	0xffffffff	-	errno=0
+crt.strtoll_overflow	OK	9223372036854775807	-	errno=34
+crt._itoa_neg_hex	OK	1	-	ffffff01
+crt._ui64toa_b36	OK	1	-	zz
+crt.controlfp.default	OK	0x9001f	-	r=0
+crt.controlfp.rc_down	OK	0x100	-	r=0 fegetround=0x100 rint=2,-3
+crt.fesetround.upward	OK	0x200	-	r=0 nearbyint=2
+crt.controlfp.pc24	OK	0x0	-	cw=0xa001f
+crt.controlfp.after_restore	OK	0x9001f	-	-
+crt.statusfp.inexact	OK	0x1	-	-
+crt.fetestexcept.divbyzero	OK	0x8	-	-
+crt._fpclass.neg0	OK	0x20	-	-
+crt._fpclass.denorm	OK	0x80	-	-
+crt._fpclass.qnan	OK	0x2	-	-
+crt.math.sqrt_neg1	OK	0xfff8000000000000	33	-
+crt.math.log_0	OK	0xfff0000000000000	34	-
+crt.math.exp_1000	OK	0x7ff0000000000000	34	-
+crt.math.pow_0_neg1	OK	0x7ff0000000000000	34	-
+crt.math.pow_2_0.5	OK	0x3ff6a09e667f3bcd	0	-
+crt.math.exp_1	OK	0x4005bf0a8b145769	0	-
+crt.math.log_10	OK	0x40026bb1bbb55516	0	-
+crt.math.sin_1e22	OK	0x3fda608e92bf3f80	0	-
+crt.math.cos_0.5	OK	0x3fec1528065b7d50	0	-
+crt.math.atan2_0_neg0	OK	0x400921fb54442d18	0	-
+crt.math.fmod_5.5_2	OK	0x3ff8000000000000	0	-
+crt.math.cbrt_27	OK	0x4008000000000000	0	-
+crt.math.tan_1	OK	0x3ff8eb245cbee3a6	0	-
+crt.math.log10_1000	OK	0x4008000000000000	0	-
+crt.setlocale_utf8	OK	1	-	utf8=1 mb_cur_max=4 cp=65001
+crt.mbstowcs_utf8	OK	5	-	6100e400ac203dd800de
+crt.wcstombs_utf8	OK	10	-	roundtrip
+crt.mbstowcs_invalid	OK	4294967295	-	errno=42
+crt.mblen_euro	OK	3	-	-
+crt.towupper_a_uml	OK	0xc4	-	-
+crt.printf_ls_utf8	OK	5	-	c3a4e282ac
+crt.setlocale_C	OK	1	-	C
+crt.setlocale_bogus	OK	0	-	-
+crt.localeconv_point	OK	1	-	.
+crt._get_osfhandle_stdout	OK	1	-	-
+crt._get_osfhandle_bad	OK	-1	-	errno=9 doserrno=0
+crt._open_missing	OK	-1	-	errno=2 doserrno=2
+crt._write_badfd	OK	-1	-	errno=9
+crt.fopen_null	OK	0	-	errno=22
+crt.fopen_bad_mode	OK	0	-	errno=22
+crt._fileno_stdin	OK	0	-	-
+crt._open_osfhandle	OK	1	-	same=1
+crt._write_lseek	OK	5	-	pos=5
+crt._close	OK	0	-	-
+crt.fopen_rw_cycle	OK	4	-	fputs_nonneg=1 tell=4 eof=1 close=0
+crt._waccess_tmp	OK	0	-	-
+crt._wstat64_tmp	OK	0	-	isdir=1
+crt._wrmdir_missing	OK	-1	-	errno=2
+crt.rand_seed1	OK	41	-	18467,6334
+crt._msize	OK	13	-	-
+crt.realloc_zero	OK	0	-	errno=0
+crt.calloc_overflow	OK	0	-	errno=12
+crt.malloc_0	OK	1	-	-
+crt._aligned_malloc_64	OK	1	-	-
+crt._aligned_malloc_bad_align	OK	0	-	errno=22
+crt._putenv_s	OK	0	-	getenv=42
+crt._putenv_s_win32_visible	OK	2	-	42
+crt._putenv_s_remove	OK	0	-	-
+crt.strftime_C	OK	82	-	1999-12-31 23:59:58 Fri Dec 365 52 5|Fri Dec 31 23:59:58 1999|12/31/99|23:59:58|PM
+crt._mkgmtime	OK	946684798	-	-
+crt.gmtime_s_epoch	OK	0	-	70-0-1 wday=4 yday=0
+crt._splitpath_s	OK	0	-	C:|\a\|b|.txt
+crt._stricmp	OK	0	-	wcsicmp=0
+crt._getpid	OK	1	-	-
+crt._beginthreadex_endthreadex	OK	77	-	-
+crt.signal_raise	OK	0	-	old_dfl=1 handled=2
+stl.thread.join	OK	42	-	-
+stl.thread.detach	OK	0	-	-
+stl.thread.hardware_concurrency	OK	1	-	eq_sysinfo=1
+stl.thread.id_distinct	OK	1	-	-
+stl.mutex.contended	OK	80000	-	-
+stl.mutex.try_lock_held	OK	0	-	-
+stl.recursive_mutex	OK	1	-	-
+stl.timed_mutex.try_lock_for	OK	0	-	-
+stl.shared_mutex.readers	OK	1	-	writer_blocked=1
+stl.shared_mutex.writer_excl	OK	0	-	-
+stl.cv.wait_for_timeout	OK	1	-	-
+stl.cv.wait_for_pred_false	OK	0	-	-
+stl.cv.notify	OK	1	-	-
+stl.cv_any.wait_for_timeout	OK	1	-	-
+stl.call_once	OK	1	-	-
+stl.atomic_wait	OK	1	-	-
+stl.jthread_stop	OK	1	-	-
+stl.semaphore	OK	0	-	after_release=1
+stl.latch	OK	1	-	-
+stl.barrier	OK	2	-	-
+stl.async_get	OK	7	-	-
+stl.future_wait_for_timeout	OK	1	-	-
+stl.sleep_for_1ms	OK	1	-	-
+stl.fs.create_directories	OK	1	-	again=0 ec=0 cat=system msg=The operation completed successfully.
+stl.fs.is_directory	OK	1	-	type=3
+stl.fs.status_missing	OK	1	-	ec=2 cat=system msg=The system cannot find the file specified.
+stl.fs.canonical	OK	1	-	ec=0 cat=system msg=The operation completed successfully.
+stl.fs.canonical_missing	OK	1	-	ec=3 cat=system msg=The system cannot find the path specified.
+stl.fs.fstream_roundtrip	OK	9	-	hello stl
+stl.fs.create_directories_on_file	OK	0	-	ec=183 cat=system msg=Cannot create a file when that file already exists.
+stl.fs.permissions_readonly	OK	0x16d	-	ec=0 cat=system msg=The operation completed successfully.
+stl.fs.permissions_writable	OK	0x1ff	-	ec=0 cat=system msg=The operation completed successfully.
+stl.fs.resize_file	OK	4096	-	ec=0 cat=system msg=The operation completed successfully.
+stl.fs.last_write_time	OK	1	-	ec=0 cat=system msg=The operation completed successfully.
+stl.fs.copy_file	OK	1	-	ec=0 cat=system msg=The operation completed successfully.
+stl.fs.copy_file_exists	OK	0	-	ec=80 cat=system msg=The file exists.
+stl.fs.rename_over	OK	0	-	ec=0 cat=system msg=The operation completed successfully.
+stl.fs.directory_iterator	OK	5	-	a,file.txt,x,y,\u00e4\u00f6\u20ac.txt
+stl.fs.nonascii_exists	OK	1	-	-
+stl.fs.space	OK	1	-	ec=0 cat=system msg=The operation completed successfully.
+stl.fs.temp_directory_path	OK	1	-	ec=0 cat=system msg=The operation completed successfully.
+stl.fs.remove_missing	OK	0	-	ec=0 cat=system msg=The operation completed successfully.
+stl.fs.remove_all	OK	3	-	ec=0 cat=system msg=The operation completed successfully.
+stl.chrono.file_clock_epoch	OK	-11644473600	-	-
+stl.chrono.file_clock_now	OK	1	-	-
+stl.chrono.steady_period	OK	1000000000	-	num=1
+stl.chrono.system_period	OK	10000000	-	num=1
+stl.chrono.steady_monotonic	OK	1	-	-
+stl.to_chars.0.1	OK	0	-	0.1
+stl.to_chars.1e23	OK	0	-	1e+23
+stl.to_chars.denorm	OK	0	-	5e-324
+stl.to_chars.dblmax	OK	0	-	1.7976931348623157e+308
+stl.to_chars.neg0	OK	0	-	-0
+stl.to_chars.123456	OK	0	-	123456
+stl.to_chars.3denorm	OK	0	-	1.5e-323
+stl.to_chars.third_fixed20	OK	0	-	0.33333333333333331483
+stl.to_chars.base36	OK	0	-	zz
+stl.to_chars.too_small	OK	132	-	-
+stl.from_chars.1e-400	OK	34	-	bits=0x0000000000000000 end=6
+stl.from_chars.1e400	OK	34	-	bits=0x7ff0000000000000 end=5
+stl.from_chars.inf	OK	0	-	bits=0x7ff0000000000000 end=3
+stl.from_chars.1.5e	OK	0	-	bits=0x3ff8000000000000 end=3
+stl.from_chars.0x10	OK	0	-	bits=0x0000000000000000 end=1
+stl.from_chars.nan(1)	OK	0	-	bits=0x7ff8000000000000 end=6
+stl.from_chars.hex	OK	0x4008000000000000	-	ec=0
+stl.from_chars.int_overflow	OK	34	-	v=0
+stl.format	OK	1	-	   3.142|ff|s|5.000000e-01
+stl.ostringstream	OK	1	-	1.5 1e+300 ff
+stl.istringstream	OK	325	-	good=1
+stl.random_device	OK	32	-	call_ok=1
+stl.locale_classic	OK	1	-	C
+regs.Sleep.0	OK	0x0	UNCH	ret=*
+regs.Sleep.1	OK	0x0	UNCH	ret=*
+regs.SleepEx.alertable	OK	0x0	UNCH	ret=0x0
+regs.SwitchToThread	OK	0x0	UNCH	ret=*
+regs.QueryPerformanceCounter	OK	0x0	UNCH	ret=0x1
+regs.QueryPerformanceFrequency	OK	0x0	UNCH	ret=0x1
+regs.GetTickCount	OK	0x0	UNCH	ret=*
+regs.GetTickCount64	OK	0x0	UNCH	ret=*
+regs.GetSystemTimeAsFileTime	OK	0x0	UNCH	ret=*
+regs.GetSystemTimePreciseAsFileTime	OK	0x0	UNCH	ret=*
+regs.GetLocalTime	OK	0x0	UNCH	ret=*
+regs.FileTimeToSystemTime	OK	0x0	UNCH	ret=0x1
+regs.GetProcessTimes	OK	0x0	UNCH	ret=0x1
+regs.NtDelayExecution.ok	OK	0x0	UNCH	ret=0x0
+regs.NtDelayExecution.badptr	OK	0x0	UNCH	ret=0xc0000005
+regs.NtYieldExecution	OK	0x0	UNCH	ret=*
+regs.NtQueryPerformanceCounter	OK	0x0	UNCH	ret=0x0
+regs.NtQueryPerformanceCounter.badptr	OK	0x0	UNCH	ret=0xc0000005
+regs.RtlQueryPerformanceCounter	OK	0x0	UNCH	ret=0x1
+regs.NtQuerySystemTime	OK	0x0	UNCH	ret=0x0
+regs.NtQueryTimerResolution	OK	0x0	UNCH	ret=0x0
+regs.NtGetTickCount	OK	0x0	UNCH	ret=*
+regs.HeapAlloc.ok	OK	0x0	UNCH	ret=nonnull
+regs.HeapSize	OK	0x0	UNCH	ret=0x40
+regs.HeapReAlloc	OK	0x0	UNCH	ret=nonnull
+regs.HeapValidate	OK	0x0	UNCH	ret=1
+regs.HeapFree.ok	OK	0x0	UNCH	ret=0x1
+regs.HeapFree.null	OK	0x0	UNCH	ret=0x1
+regs.HeapAlloc.huge	OK	0x0	8	ret=null
+regs.HeapCreate	OK	0x0	UNCH	ret=nonnull
+regs.HeapAlloc.zero_private	OK	0x0	UNCH	ret=nonnull
+regs.HeapDestroy	OK	0x0	UNCH	ret=0x1
+regs.RtlAllocateHeap	OK	0x0	UNCH	ret=nonnull
+regs.RtlSizeHeap	OK	0x0	UNCH	ret=0x20
+regs.RtlFreeHeap	OK	0x0	UNCH	ret=1
+regs.VirtualAlloc.ok	OK	0x0	UNCH	ret=nonnull
+regs.VirtualQuery.ok	OK	0x0	UNCH	ret=0x1c
+regs.VirtualQuery.short	OK	0x0	24	ret=0x0
+regs.VirtualProtect.ok	OK	0x0	UNCH	ret=0x1
+regs.VirtualFree.ok	OK	0x0	UNCH	ret=0x1
+regs.VirtualAlloc.zero_size	OK	0x0	87	ret=null
+regs.VirtualFree.bad	OK	0x0	487	ret=0x0
+regs.VirtualProtect.null	OK	0x0	487	ret=0x0
+regs.NtAllocateVirtualMemory	OK	0x0	UNCH	ret=0x0
+regs.NtQueryVirtualMemory.ok	OK	0x0	UNCH	ret=0x0
+regs.NtQueryVirtualMemory.badclass	OK	0x0	UNCH	ret=0xc0000003
+regs.NtProtectVirtualMemory	OK	0x0	UNCH	ret=0x0
+regs.NtFreeVirtualMemory.ok	OK	0x0	UNCH	ret=0x0
+regs.NtFreeVirtualMemory.bad	OK	0x0	UNCH	ret=0xc00000a0
+regs.CreateFileMappingW	OK	0x0	0	ret=nonnull
+regs.MapViewOfFile	OK	0x0	UNCH	ret=nonnull
+regs.UnmapViewOfFile	OK	0x0	UNCH	ret=0x1
+regs.MapViewOfFile.null	OK	0x0	6	ret=null
+regs.CloseHandle.mapping	OK	0x0	UNCH	ret=0x1
+regs.GetModuleHandleW.k32	OK	0x0	UNCH	ret=nonnull
+regs.GetModuleHandleW.null	OK	0x0	UNCH	ret=nonnull
+regs.GetModuleHandleW.missing	OK	0x0	126	ret=null
+regs.GetProcAddress.ok	OK	0x0	UNCH	ret=nonnull
+regs.GetProcAddress.missing	OK	0x0	127	ret=null
+regs.GetProcAddress.ordinal_bad	OK	0x0	182	ret=null
+regs.LoadLibraryW.k32	OK	0x0	UNCH	ret=nonnull
+regs.FreeLibrary	OK	0x0	UNCH	ret=0x1
+regs.LoadLibraryW.missing	OK	0x0	126	ret=null
+regs.GetModuleFileNameW.ok	OK	0x0	0	ret=1
+regs.GetModuleFileNameW.short	OK	0x0	122	ret=0x4
+regs.TlsAlloc	OK	0x0	UNCH	ret=*
+regs.TlsSetValue.ok	OK	0x0	UNCH	ret=0x1
+regs.TlsGetValue.ok	OK	0x0	0	ret=0x1234
+regs.TlsFree.ok	OK	0x0	UNCH	ret=0x1
+regs.TlsGetValue.bad	OK	0x0	87	ret=0x0
+regs.TlsFree.bad	OK	0x0	87	ret=0x0
+regs.FlsAlloc	OK	0x0	UNCH	ret=*
+regs.FlsSetValue	OK	0x0	UNCH	ret=0x1
+regs.FlsGetValue	OK	0x0	0	ret=0x99
+regs.FlsFree	OK	0x0	UNCH	ret=0x1
+regs.InitializeCriticalSection	OK	0x0	UNCH	ret=*
+regs.EnterCriticalSection	OK	0x0	UNCH	ret=*
+regs.TryEnterCriticalSection.recursive	OK	0x0	UNCH	ret=0x1
+regs.LeaveCriticalSection.1	OK	0x0	UNCH	ret=*
+regs.LeaveCriticalSection.2	OK	0x0	UNCH	ret=*
+regs.RtlEnterCriticalSection	OK	0x0	UNCH	ret=0x0
+regs.RtlLeaveCriticalSection	OK	0x0	UNCH	ret=0x0
+regs.DeleteCriticalSection	OK	0x0	UNCH	ret=*
+regs.InitializeCriticalSectionAndSpinCount	OK	0x0	UNCH	ret=0x1
+regs.DeleteCriticalSection.2	OK	0x0	UNCH	ret=*
+regs.InitializeSRWLock	OK	0x0	UNCH	ret=*
+regs.AcquireSRWLockExclusive	OK	0x0	UNCH	ret=*
+regs.TryAcquireSRWLockExclusive.held	OK	0x0	UNCH	ret=0x0
+regs.InitializeConditionVariable	OK	0x0	UNCH	ret=*
+regs.SleepConditionVariableSRW.timeout	OK	0x0	1460	ret=0x0
+regs.ReleaseSRWLockExclusive	OK	0x0	UNCH	ret=*
+regs.AcquireSRWLockShared	OK	0x0	UNCH	ret=*
+regs.TryAcquireSRWLockShared.shared	OK	0x0	UNCH	ret=0x1
+regs.ReleaseSRWLockShared.1	OK	0x0	UNCH	ret=*
+regs.ReleaseSRWLockShared.2	OK	0x0	UNCH	ret=*
+regs.TryAcquireSRWLockExclusive.free	OK	0x0	UNCH	ret=0x1
+regs.ReleaseSRWLockExclusive.2	OK	0x0	UNCH	ret=*
+regs.WakeConditionVariable	OK	0x0	UNCH	ret=*
+regs.WakeAllConditionVariable	OK	0x0	UNCH	ret=*
+regs.WaitOnAddress.timeout	OK	0x0	1460	ret=0x0
+regs.WakeByAddressSingle	OK	0x0	UNCH	ret=*
+regs.InitializeSListHead	OK	0x0	UNCH	ret=*
+regs.InterlockedPushEntrySList.1	OK	0x0	UNCH	ret=null
+regs.InterlockedPushEntrySList.2	OK	0x0	UNCH	ret=nonnull
+regs.QueryDepthSList	OK	0x0	UNCH	ret=0x2
+regs.InterlockedPopEntrySList	OK	0x0	UNCH	ret=nonnull
+regs.InterlockedFlushSList	OK	0x0	UNCH	ret=nonnull
+regs.CreateEventW	OK	0x0	0	ret=nonnull
+regs.WaitForSingleObject.timeout	OK	0x0	UNCH	ret=0x102
+regs.SetEvent	OK	0x0	UNCH	ret=0x1
+regs.WaitForSingleObject.signaled	OK	0x0	UNCH	ret=0x0
+regs.WaitForSingleObjectEx.alertable	OK	0x0	UNCH	ret=0x0
+regs.WaitForMultipleObjects	OK	0x0	UNCH	ret=0x0
+regs.ResetEvent	OK	0x0	UNCH	ret=0x1
+regs.DuplicateHandle	OK	0x0	UNCH	ret=0x1
+regs.CloseHandle.dup	OK	0x0	UNCH	ret=0x1
+regs.CloseHandle.event	OK	0x0	UNCH	ret=0x1
+regs.WaitForSingleObject.badhandle	OK	0x0	6	ret=0xffffffff
+regs.SetEvent.null	OK	0x0	6	ret=0x0
+regs.CreateMutexW	OK	0x0	0	ret=nonnull
+regs.ReleaseMutex.ok	OK	0x0	UNCH	ret=0x1
+regs.ReleaseMutex.not_owner	OK	0x0	288	ret=0x0
+regs.CloseHandle.mutex	OK	0x0	UNCH	ret=0x1
+regs.CreateSemaphoreW	OK	0x0	0	ret=nonnull
+regs.ReleaseSemaphore.ok	OK	0x0	UNCH	ret=0x1
+regs.ReleaseSemaphore.too_many	OK	0x0	298	ret=0x0
+regs.CloseHandle.semaphore	OK	0x0	UNCH	ret=0x1
+regs.NtCreateEvent	OK	0x0	UNCH	ret=0x0
+regs.NtWaitForSingleObject.timeout	OK	0x0	UNCH	ret=0x102
+regs.NtSetEvent	OK	0x0	UNCH	ret=0x0
+regs.NtWaitForMultipleObjects	OK	0x0	UNCH	ret=0x0
+regs.NtResetEvent	OK	0x0	UNCH	ret=0x0
+regs.NtClose.ok	OK	0x0	UNCH	ret=0x0
+regs.NtClose.bad	OK	0x0	UNCH	ret=0xc0000008
+regs.NtTestAlert	OK	0x0	UNCH	ret=0x0
+regs.CreateIoCompletionPort	OK	0x0	UNCH	ret=nonnull
+regs.PostQueuedCompletionStatus	OK	0x0	UNCH	ret=0x1
+regs.GetQueuedCompletionStatus.ok	OK	0x0	UNCH	ret=0x1
+regs.GetQueuedCompletionStatus.timeout	OK	0x0	258	ret=0x0
+regs.CloseHandle.port	OK	0x0	UNCH	ret=0x1
+regs.CreateFileW.ok	OK	0x0	0	ret=nonnull
+regs.WriteFile.ok	OK	0x0	UNCH	ret=0x1
+regs.FlushFileBuffers	OK	0x0	UNCH	ret=0x1
+regs.SetFilePointer	OK	0x0	UNCH	ret=0x0
+regs.ReadFile.ok	OK	0x0	UNCH	ret=0x1
+regs.ReadFile.eof	OK	0x0	UNCH	ret=0x1
+regs.GetFileSize	OK	0x0	UNCH	ret=0x10
+regs.GetFileSizeEx	OK	0x0	UNCH	ret=0x1
+regs.GetFileType	OK	0x0	UNCH	ret=0x1
+regs.GetFileInformationByHandle	OK	0x0	UNCH	ret=0x1
+regs.NtQueryInformationFile	OK	0x0	UNCH	ret=0x0
+regs.NtReadFile	OK	0x0	UNCH	ret=0x0
+regs.NtWriteFile	OK	0x0	UNCH	ret=0x0
+regs.NtFlushBuffersFile	OK	0x0	UNCH	ret=0x0
+regs.SetEndOfFile	OK	0x0	UNCH	ret=0x1
+regs.CloseHandle.file	OK	0x0	UNCH	ret=0x1
+regs.CreateFileW.missing_dir	OK	0x0	3	ret=-1
+regs.CreateFileW.missing_file	OK	0x0	2	ret=-1
+regs.ReadFile.badhandle	OK	0x0	6	ret=0x0
+regs.WriteFile.null	OK	0x0	6	ret=0x0
+regs.GetFileAttributesW.dir	OK	0x0	UNCH	ret=*
+regs.GetFileAttributesW.missing	OK	0x0	3	ret=0xffffffff
+regs.CreateDirectoryW.ok	OK	0x0	UNCH	ret=0x1
+regs.CreateDirectoryW.exists	OK	0x0	183	ret=0x0
+regs.FindFirstFileW	OK	0x0	UNCH	ret=nonnull
+regs.FindNextFileW	OK	0x0	UNCH	ret=0x1
+regs.FindClose	OK	0x0	UNCH	ret=0x1
+regs.FindFirstFileW.missing	OK	0x0	3	ret=-1
+regs.RemoveDirectoryW.ok	OK	0x0	UNCH	ret=0x1
+regs.RemoveDirectoryW.missing	OK	0x0	2	ret=0x0
+regs.DeleteFileW.missing	OK	0x0	2	ret=0x0
+regs.GetTempPathW	OK	0x0	UNCH	ret=*
+regs.GetSystemDirectoryW	OK	0x0	UNCH	ret=1
+regs.GetStdHandle	OK	0x0	UNCH	ret=nonnull
+regs.GetLastError	OK	0x0	UNCH	ret=0x2badc0de
+regs.SetLastError	OK	0x0	4660	ret=*
+regs.RtlGetLastWin32Error	OK	0x0	UNCH	ret=0x2badc0de
+regs.RtlSetLastWin32Error	OK	0x0	17185	ret=*
+regs.GetCurrentProcessId	OK	0x0	UNCH	ret=*
+regs.GetCurrentThreadId	OK	0x0	UNCH	ret=*
+regs.GetCurrentProcess	OK	0x0	UNCH	ret=0xffffffff
+regs.GetCurrentThread	OK	0x0	UNCH	ret=0xfffffffe
+regs.GetCurrentProcessorNumber	OK	0x0	UNCH	ret=*
+regs.GetSystemInfo	OK	0x0	UNCH	ret=*
+regs.GetNativeSystemInfo	OK	0x0	UNCH	ret=*
+regs.IsProcessorFeaturePresent.sse2	OK	0x0	UNCH	ret=0x1
+regs.IsDebuggerPresent	OK	0x0	UNCH	ret=0x0
+regs.GetPriorityClass	OK	0x0	UNCH	ret=0x4000
+regs.GetThreadPriority	OK	0x0	UNCH	ret=0x0
+regs.SetThreadPriority.normal	OK	0x0	UNCH	ret=0x1
+regs.GetExitCodeThread	OK	0x0	UNCH	ret=0x1
+regs.OpenProcess.self	OK	0x0	UNCH	ret=nonnull
+regs.CloseHandle.process	OK	0x0	UNCH	ret=0x1
+regs.OpenProcess.pid0	OK	0x0	87	ret=null
+regs.GetCommandLineW	OK	0x0	UNCH	ret=nonnull
+regs.GetEnvironmentVariableW.path	OK	0x0	UNCH	ret=1
+regs.GetEnvironmentVariableW.missing	OK	0x0	203	ret=0x0
+regs.SetEnvironmentVariableW	OK	0x0	UNCH	ret=0x1
+regs.MultiByteToWideChar.utf8	OK	0x0	UNCH	ret=0x4
+regs.MultiByteToWideChar.badflags	OK	0x0	UNCH	ret=0x4
+regs.WideCharToMultiByte.utf8	OK	0x0	UNCH	ret=0x4
+regs.lstrlenW	OK	0x0	UNCH	ret=0x5
+regs.CompareStringOrdinal	OK	0x0	UNCH	ret=0x2
+regs.FormatMessageW.file_not_found	OK	0x0	UNCH	ret=0x2c
+regs.OutputDebugStringA	OK	0x0	UNCH	ret=*
+regs.RtlGetVersion	OK	0x0	UNCH	ret=0x0
+regs.RtlNtStatusToDosError	OK	0x0	UNCH	ret=0x2
+regs.RtlCaptureStackBackTrace	OK	0x0	UNCH	ret=0x1
+regs.RtlInitUnicodeString	OK	0x0	UNCH	ret=*
+regs.RtlCompareMemory	OK	0x0	UNCH	ret=0x4
+regs.NtQuerySystemInformation.basic	OK	0x0	UNCH	ret=0x0
+regs.NtQuerySystemInformation.short	OK	0x0	UNCH	ret=0xc0000004
+regs.NtQueryInformationProcess.basic	OK	0x0	UNCH	ret=0x0
+regs.NtQueryInformationProcess.short	OK	0x0	UNCH	ret=0xc0000004
+regs.NtQueryInformationThread.basic	OK	0x0	UNCH	ret=0x0
+regs.NtDuplicateObject	OK	0x0	UNCH	ret=0x0
+regs.NtClose.dup	OK	0x0	UNCH	ret=0x0
+regs.RegOpenKeyExW.ok	OK	0x0	UNCH	ret=0x0
+regs.RegQueryValueExW	OK	0x0	UNCH	ret=0x0
+regs.RegCloseKey	OK	0x0	UNCH	ret=0x0
+regs.RegOpenKeyExW.missing	OK	0x0	UNCH	ret=0x2
+regs.PeekMessageW.empty	OK	0x0	UNCH	ret=0x0
+regs.PostThreadMessageW	OK	0x0	UNCH	ret=0x1
+regs.GetQueueStatus	OK	0x0	UNCH	ret=*
+regs.PeekMessageW.posted	OK	0x0	UNCH	ret=0x1
+regs.MsgWaitForMultipleObjectsEx.timeout	OK	0x0	UNCH	ret=0x102
+regs.GetDesktopWindow	OK	0x0	UNCH	ret=nonnull
+regs.GetSystemMetrics	OK	0x0	0	ret=*
+regs.GetKeyState	OK	0x0	UNCH	ret=*
+regs.GetAsyncKeyState	OK	0x0	UNCH	ret=*
+regs.IsWindow.null	OK	0x0	UNCH	ret=0x0
+regs.EnumWindows	OK	0x0	UNCH	ret=0x1
+cb.EnumWindows	OK	1	-	ran=1 align4=1
+cb.qsort	OK	1	-	ran=1 align4=1
+regs.QueueUserAPC	OK	0x0	UNCH	ret=1
+regs.SleepEx.apc	OK	0x0	UNCH	ret=0xc0
+cb.QueueUserAPC	OK	1	-	ran=1 align4=1
+regs.AddVectoredExceptionHandler	OK	0x0	UNCH	ret=nonnull
+regs.RaiseException.veh_continue	OK	0x0	UNCH	ret=*
+regs.RemoveVectoredExceptionHandler	OK	0x0	UNCH	ret=0x1
+cb.VectoredExceptionHandler	OK	1	-	ran=1 align4=1
+regs.FlsAlloc.callback	OK	0x0	UNCH	ret=*
+regs.FlsFree.callback	OK	0x0	UNCH	ret=0x1
+cb.FlsAlloc	OK	1	-	ran=1 align4=1
+regs.CreateThreadpoolWork	OK	0x0	UNCH	ret=nonnull
+regs.SubmitThreadpoolWork	OK	0x0	UNCH	ret=*
+regs.WaitForThreadpoolWorkCallbacks	OK	0x0	UNCH	ret=*
+regs.CloseThreadpoolWork	OK	0x0	UNCH	ret=*
+cb.SubmitThreadpoolWork	OK	1	-	ran=1 align4=1
+regs.TrySubmitThreadpoolCallback	OK	0x0	UNCH	ret=0x1
+cb.TrySubmitThreadpoolCallback	OK	1	-	ran=1 align4=1
+regs.RegisterWaitForSingleObject	OK	0x0	UNCH	ret=0x1
+regs.UnregisterWaitEx.blocking	OK	0x0	UNCH	ret=0x1
+cb.RegisterWaitForSingleObject	OK	1	-	ran=1 align4=1
+regs.CreateThread	OK	0x0	UNCH	ret=nonnull
+regs.WaitForSingleObject.thread	OK	0x0	UNCH	ret=0x0
+regs.GetExitCodeThread.done	OK	0x0	UNCH	ret=0x1
+regs.CloseHandle.thread	OK	0x0	UNCH	ret=0x1
+cb.CreateThread	OK	1	-	ran=1 align4=1
+cb._beginthreadex	OK	1	-	ran=1 align4=1
+regs.InitOnceExecuteOnce	OK	0x0	UNCH	ret=0x1
+cb.InitOnceExecuteOnce	OK	1	-	ran=1 align4=1
+regs.RegisterClassExW	OK	0x0	UNCH	ret=1
+regs.CreateWindowExW.message_only	OK	0x0	6	ret=nonnull
+regs.SendMessageW	OK	0x0	UNCH	ret=0x55
+regs.DestroyWindow	OK	0x0	UNCH	ret=0x1
+regs.UnregisterClassW	OK	0x0	UNCH	ret=0x1
+cb.WNDPROC	OK	1	-	ran=1 align4=1
+eh.child.noexcept_term	OK	0xc0000409	-	-
+eh.child.empty_rethrow	OK	0xc0000409	-	-
+eh.child.uncaught	OK	0xc0000409	-	-
+crt.child.abort	OK	0xc0000409	-	-
+crt.child.gs_smash	OK	0xc0000409	-	-
+crt.child.invparam	OK	0xc0000409	-	-
+crt.child.atexit_order	OK	0x00000000	-	MecSbatPzyx
+crt.child.quick_exit	OK	0x00000007	-	MrqtPzyxe
+seh.child.stack_overflow	OK	0xc00000fd	-	-
+seh.child.av_unhandled	OK	0xc0000005	-	-
+crt.child.unknown_case	OK	0x00000063	-	-
+#end

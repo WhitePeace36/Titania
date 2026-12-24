@@ -1,0 +1,137 @@
+#oracle v2 suite=q1440wshost ptr=4 groups=5
+q1440.wslisten.listener.http_address.HTTP_binding.NULL_description	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 a_client_connects answer_to_a_plain_GET(stays_open)=[] WsCloseListener=00000000 
+q1440.wslisten.listener.https_address.HTTP_binding.NULL_description	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=80070057 
+q1440.wslisten.listener.http_address.HTTP_binding.SSL	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=80070057 
+q1440.wslisten.listener.https_address.HTTP_binding.SSL	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 a_client_connects answer_to_a_plain_GET(then_a_reset)=[] WsCloseListener=00000000 
+q1440.wslisten.listener.http_address.HTTP_binding.HEADER_AUTH	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.wslisten.listener.https_address.HTTP_binding.HEADER_AUTH	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.wslisten.listener.https_address.HTTP_binding.SSL_and_HEADER_AUTH	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.wslisten.listener.http_address.HTTP_binding.USERNAME	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.wslisten.listener.https_address.HTTP_binding.SSL_and_USERNAME	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.wslisten.listener.http_address.HTTP_binding.level_ENCRYPT_alone	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.wslisten.listener.http_address.HTTP_binding.SSPI	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.wslisten.listener.net.tcp_address.TCP_binding.NULL_description	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 a_client_connects WsCloseListener=00000000 
+q1440.wslisten.listener.net.tcp_address.TCP_binding.SSPI	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 a_client_connects WsCloseListener=00000000 
+q1440.wslisten.listener.net.tcp_address.TCP_binding.SSPI.level_ENCRYPT	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 a_client_connects WsCloseListener=00000000 
+q1440.wslisten.listener.net.tcp_address.TCP_binding.level_ENCRYPT_alone	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.wslisten.listener.net.tcp_address.TCP_binding.SSL	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.wslisten.listener.net.tcp_address.TCP_binding.NAMEDPIPE_SSPI	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.wslisten.listener.net.pipe_address.NAMEDPIPE_binding.NULL_description	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 WsCloseListener=00000000 
+q1440.wslisten.listener.net.pipe_address.NAMEDPIPE_binding.NAMEDPIPE_SSPI	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 WsCloseListener=00000000 
+q1440.wslisten.listener.net.pipe_address.NAMEDPIPE_binding.SSPI	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.wslisten.listener.http_address.TCP_binding.NULL_description	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=803D0020 
+q1440.wslisten.listener.net.tcp_address.HTTP_binding.NULL_description	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=80070057 
+q1440.wslisten.listener.net.pipe_address.TCP_binding.NULL_description	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=803D0020 
+q1440.wslisten.listener.net.tcp_address.NAMEDPIPE_binding.NULL_description	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 nobody_listens_at_the_port WsCloseListener=00000000 
+q1440.wslisten.listener.http_address.NAMEDPIPE_binding.NULL_description	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 nobody_listens_at_the_port WsCloseListener=00000000 
+q1440.wslisten.host.http_address.HTTP_binding.NULL_description	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 a_client_connects answer_to_a_plain_GET(then_the_end)=[HTTP/1.1 405 Method Not Allowed|Content-Length: 258|Content-Type: text/xml; charset=utf-8|Server: Microsoft-HTTPAPI/2.0|Date: DATE|Connection: close||<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode>s:Client</faultcode><...] WsCloseServiceHost=WAITS 
+q1440.wslisten.host.https_address.HTTP_binding.NULL_description	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=80070057 
+q1440.wslisten.host.http_address.HTTP_binding.SSL	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=80070057 
+q1440.wslisten.host.https_address.HTTP_binding.SSL	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 a_client_connects answer_to_a_plain_GET(then_a_reset)=[] WsCloseServiceHost=00000000 
+q1440.wslisten.host.http_address.HTTP_binding.HEADER_AUTH	OK	0x00000000	-	WsCreateServiceHost=80070057 
+q1440.wslisten.host.https_address.HTTP_binding.HEADER_AUTH	OK	0x00000000	-	WsCreateServiceHost=80070057 
+q1440.wslisten.host.https_address.HTTP_binding.SSL_and_HEADER_AUTH	OK	0x00000000	-	WsCreateServiceHost=80070057 
+q1440.wslisten.host.http_address.HTTP_binding.USERNAME	OK	0x00000000	-	WsCreateServiceHost=80070057 
+q1440.wslisten.host.https_address.HTTP_binding.SSL_and_USERNAME	OK	0x00000000	-	WsCreateServiceHost=80070057 
+q1440.wslisten.host.http_address.HTTP_binding.level_ENCRYPT_alone	OK	0x00000000	-	WsCreateServiceHost=80070057 
+q1440.wslisten.host.http_address.HTTP_binding.SSPI	OK	0x00000000	-	WsCreateServiceHost=80070057 
+q1440.wslisten.host.net.tcp_address.TCP_binding.NULL_description	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 a_client_connects WsCloseServiceHost=00000000 
+q1440.wslisten.host.net.tcp_address.TCP_binding.SSPI	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 a_client_connects WsCloseServiceHost=00000000 
+q1440.wslisten.host.net.tcp_address.TCP_binding.SSPI.level_ENCRYPT	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 a_client_connects WsCloseServiceHost=00000000 
+q1440.wslisten.host.net.tcp_address.TCP_binding.level_ENCRYPT_alone	OK	0x00000000	-	WsCreateServiceHost=80070057 
+q1440.wslisten.host.net.tcp_address.TCP_binding.SSL	OK	0x00000000	-	WsCreateServiceHost=80070057 
+q1440.wslisten.host.net.tcp_address.TCP_binding.NAMEDPIPE_SSPI	OK	0x00000000	-	WsCreateServiceHost=80070057 
+q1440.wslisten.host.net.pipe_address.NAMEDPIPE_binding.NULL_description	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsCloseServiceHost=00000000 
+q1440.wslisten.host.net.pipe_address.NAMEDPIPE_binding.NAMEDPIPE_SSPI	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsCloseServiceHost=00000000 
+q1440.wslisten.host.net.pipe_address.NAMEDPIPE_binding.SSPI	OK	0x00000000	-	WsCreateServiceHost=80070057 
+q1440.wslisten.host.http_address.TCP_binding.NULL_description	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=803D0020 
+q1440.wslisten.host.net.tcp_address.HTTP_binding.NULL_description	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=80070057 
+q1440.wslisten.host.net.pipe_address.TCP_binding.NULL_description	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=803D0020 
+q1440.wslisten.host.net.tcp_address.NAMEDPIPE_binding.NULL_description	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 nobody_listens_at_the_port WsCloseServiceHost=00000000 
+q1440.wslisten.host.http_address.NAMEDPIPE_binding.NULL_description	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 nobody_listens_at_the_port WsCloseServiceHost=00000000 
+q1440.wslisten.end	INFO	-	-	starts=2
+q1440.tmpl.proxy.template_0.REQUEST	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=8_8 other_sizes_taken=0(1_of_2601) again=00000000 WsOpenServiceProxy=00000000 WsCall=803D0000 the_server:connections=1 [POST /q HTTP/1.1|Cache-Control: no-cache|Connection: Keep-Alive|Pragma: no-cache|Content-Type: application/soap+xml; charset=utf-8|User-Agent: MS-WebServices/1.0|Content-Length: 376|Host: 127.0.0.1:PORT||<s:Envelope xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Header><a:Action s:mustUnderstand="1">urn:q:a</a:Action><a:MessageID>urn:uuid:ID</a:MessageID><a:To s:mustUnderstand="1">http://127.0.0.1:PORT/q</a:To></s:Header><s:Body><req xmlns="urn:q"><val>5</val...] 
+q1440.tmpl.proxy.template_0.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) the_server:connections=0 [] 
+q1440.tmpl.proxy.template_1.REQUEST	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=28_24 other_sizes_taken=0(1_of_2601) again=00000000 WsOpenServiceProxy=00000000 WsCall=800B0109 the_server:connections=1 tls_fails [] 
+q1440.tmpl.proxy.template_1.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) the_server:connections=0 [] 
+q1440.tmpl.proxy.template_2.REQUEST	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=28_24 other_sizes_taken=0(1_of_2601) again=00000000 WsOpenServiceProxy=00000000 WsCall=80070057 the_server:connections=0 [] 
+q1440.tmpl.proxy.template_2.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) the_server:connections=0 [] 
+q1440.tmpl.proxy.template_3.REQUEST	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=40_32 other_sizes_taken=0(1_of_2601) again=00000000 WsOpenServiceProxy=00000000 WsCall=80070057 the_server:connections=0 [] 
+q1440.tmpl.proxy.template_3.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) the_server:connections=0 [] 
+q1440.tmpl.proxy.template_4.REQUEST	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=48_36 other_sizes_taken=0(1_of_2601) again=00000000 WsOpenServiceProxy=00000000 WsCall=80070057 the_server:connections=0 [] 
+q1440.tmpl.proxy.template_4.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) the_server:connections=0 [] 
+q1440.tmpl.proxy.template_5.REQUEST	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=40_36 other_sizes_taken=0(1_of_2601) again=00000000 WsOpenServiceProxy=00000000 WsCall=80070057 the_server:connections=0 [] 
+q1440.tmpl.proxy.template_5.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) the_server:connections=0 [] 
+q1440.tmpl.proxy.template_6.REQUEST	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=8_8 other_sizes_taken=0(1_of_2601) again=00000000 WsOpenServiceProxy=00000000 WsCall=80070057 the_server:connections=0 [] 
+q1440.tmpl.proxy.template_6.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=8_8 other_sizes_taken=0(1_of_2601) again=00000000 WsOpenServiceProxy=00000000 WsCall=WAITS the_server:connections=1 [\00\01\00\01\02\02\1bnet.tcp://127.0.0.1:PORT/q\03\08\0c\06i\00V\02\0b\01a\06\0b\01s\04V\08D\0c\1e\00\82\99\1bnet.tcp://127.0.0.1:PORT/qD\0a\1e\00\82\99\07urn:q:aD\1a\ad(ID)\01V\0e@\03req\08\05urn:q@\03val\89\05\01\01\01] 
+q1440.tmpl.proxy.template_7.REQUEST	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=28_24 other_sizes_taken=0(1_of_2601) again=00000000 WsOpenServiceProxy=00000000 WsCall=80070057 the_server:connections=0 [] 
+q1440.tmpl.proxy.template_7.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) the_server:connections=0 [] 
+q1440.tmpl.proxy.template_8.REQUEST	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=48_36 other_sizes_taken=0(1_of_2601) again=00000000 WsOpenServiceProxy=00000000 WsCall=80070057 the_server:connections=0 [] 
+q1440.tmpl.proxy.template_8.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) the_server:connections=0 [] 
+q1440.tmpl.proxy.template_9.REQUEST	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=40_36 other_sizes_taken=0(1_of_2601) again=00000000 WsOpenServiceProxy=00000000 WsCall=80070057 the_server:connections=0 [] 
+q1440.tmpl.proxy.template_9.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) the_server:connections=0 [] 
+q1440.tmpl.proxy.template_10.REQUEST	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=64_56 other_sizes_taken=0(1_of_2601) again=00000000 WsOpenServiceProxy=00000000 WsCall=80070057 the_server:connections=0 [] 
+q1440.tmpl.proxy.template_10.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) the_server:connections=0 [] 
+q1440.tmpl.proxy.template_11.REQUEST	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=56_56 other_sizes_taken=0(1_of_2601) again=00000000 WsOpenServiceProxy=00000000 WsCall=80070057 the_server:connections=0 [] 
+q1440.tmpl.proxy.template_11.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) the_server:connections=0 [] 
+q1440.tmpl.proxy.template_12.REQUEST	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=64_56 other_sizes_taken=0(1_of_2601) again=00000000 WsOpenServiceProxy=00000000 WsCall=80070057 the_server:connections=0 [] 
+q1440.tmpl.proxy.template_12.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) the_server:connections=0 [] 
+q1440.tmpl.proxy.template_13.REQUEST	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=56_56 other_sizes_taken=0(1_of_2601) again=00000000 WsOpenServiceProxy=00000000 WsCall=80070057 the_server:connections=0 [] 
+q1440.tmpl.proxy.template_13.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) the_server:connections=0 [] 
+q1440.tmpl.proxy.template_14.REQUEST	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) the_server:connections=0 [] 
+q1440.tmpl.proxy.template_14.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) the_server:connections=0 [] 
+q1440.tmpl.proxy.template_99.REQUEST	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) the_server:connections=0 [] 
+q1440.tmpl.proxy.template_99.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) the_server:connections=0 [] 
+q1440.tmpl.end	INFO	-	-	starts=2
+q1440.tmpl2.endpoint.template_0.REPLY	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=8_8 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsCloseServiceHost=00000000 
+q1440.tmpl2.endpoint.template_0.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=8_8 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_1.REPLY	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=28_24 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsCloseServiceHost=00000000 
+q1440.tmpl2.endpoint.template_1.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=28_24 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_2.REPLY	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=28_24 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_2.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=28_24 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_3.REPLY	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=40_32 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsCloseServiceHost=00000000 
+q1440.tmpl2.endpoint.template_3.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=40_32 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_4.REPLY	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=48_36 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_4.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=48_36 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_5.REPLY	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=40_36 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_5.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=40_36 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_6.REPLY	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=8_8 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_6.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=8_8 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsCloseServiceHost=00000000 
+q1440.tmpl2.endpoint.template_7.REPLY	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=28_24 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_7.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=28_24 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsCloseServiceHost=00000000 
+q1440.tmpl2.endpoint.template_8.REPLY	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=48_36 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_8.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=48_36 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_9.REPLY	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=40_36 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_9.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=40_36 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_10.REPLY	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=64_56 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_10.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=64_56 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_11.REPLY	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=56_56 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_11.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=56_56 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_12.REPLY	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=64_56 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_12.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=64_56 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_13.REPLY	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=56_56 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_13.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=56_56 other_sizes_taken=0(1_of_2601) again=00000000 WsCreateServiceHost=80070057 
+q1440.tmpl2.endpoint.template_14.REPLY	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) 
+q1440.tmpl2.endpoint.template_14.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) 
+q1440.tmpl2.endpoint.template_99.REPLY	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) 
+q1440.tmpl2.endpoint.template_99.DUPLEX_SESSION	OK	0x00000000	-	sizes_0_0=80070057 sizes_200_200=80070057 first_taken=-1_-1 other_sizes_taken=0(0_of_2601) 
+q1440.tmpl2.end	INFO	-	-	starts=1
+q1440.accept.WsCreateChannelForListener	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 WsCreateChannelForListener=00000000 WsAcceptChannel=00000000 its_level=1 WsReceiveMessage=00000000 value=7 WsCloseChannel=00000000 the_client_hears(stays_open)=[HTTP/1.1 202 |Server: Microsoft-HTTPAPI/2.0|Date: DATE|Content-Length: 0||] 
+q1440.accept.NULL_description	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 WsCreateChannel=80070057 
+q1440.accept.empty_description	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 WsCreateChannel=80070057 
+q1440.accept.SSL	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 WsCreateChannel=80070057 
+q1440.accept.HEADER_AUTH	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 WsCreateChannel=80070057 
+q1440.accept.level_NONE_alone	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 WsCreateChannel=80070057 
+q1440.accept.level_ENCRYPT_alone	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 WsCreateChannel=80070057 
+q1440.accept.USERNAME	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 WsCreateChannel=80070057 
+q1440.accept.SSPI	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 WsCreateChannel=80070057 
+q1440.accept.end	INFO	-	-	starts=1
+q1440.auth.http.WsCall_twice.S_OK_and_FALSE	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsOpenServiceProxy=00000000 WsCall=803D0013 WsCall=803D0013 asked=2 method=0 order:asked asked WsCloseServiceProxy=00000000 WsCloseServiceHost=00000000 
+q1440.auth.http.WsCall_twice.S_OK_and_TRUE	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsOpenServiceProxy=00000000 WsCall=00000000 out=0 WsCall=00000000 out=0 asked=2 method=2 order:asked method asked method WsCloseServiceProxy=00000000 WsCloseServiceHost=00000000 
+q1440.auth.http.WsCall_twice.E_FAIL	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsOpenServiceProxy=00000000 WsCall=803D0013 WsCall=803D0013 asked=2 method=0 order:asked asked WsCloseServiceProxy=00000000 WsCloseServiceHost=00000000 
+q1440.auth.http.WsCall_twice.E_FAIL_and_TRUE	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsOpenServiceProxy=00000000 WsCall=803D0013 WsCall=803D0013 asked=2 method=0 order:asked asked WsCloseServiceProxy=00000000 WsCloseServiceHost=00000000 
+q1440.auth.http.WsCall_twice.S_FALSE_and_FALSE	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsOpenServiceProxy=00000000 WsCall=803D0013 WsCall=803D0013 asked=2 method=0 order:asked asked WsCloseServiceProxy=00000000 WsCloseServiceHost=00000000 
+q1440.auth.http.WsCall_twice.no_callback	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsOpenServiceProxy=00000000 WsCall=00000000 out=0 WsCall=00000000 out=0 asked=0 method=2 order:method method WsCloseServiceProxy=00000000 WsCloseServiceHost=00000000 
+q1440.auth.http.WsCall_twice.S_OK_untouched	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsOpenServiceProxy=00000000 WsCall=803D0013 WsCall=803D0013 asked=2 method=0 order:asked asked WsCloseServiceProxy=00000000 WsCloseServiceHost=00000000 
+q1440.auth.http.raw_client.S_OK_and_FALSE	TIMEOUT	-	-	-
+q1440.auth.end	TIMEOUT	-	-	the group's time is over

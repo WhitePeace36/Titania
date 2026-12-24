@@ -1,0 +1,71 @@
+#oracle v2 suite=q1440known ptr=8 groups=3
+q1440.own.v1	OK	0x00000000	-	 ctx=yes start=yes
+q1440.own.root_v3	OK	0x00000000	-	 ctx=yes start=yes
+q1440.own.root_v2	OK	0x00000000	-	 ctx=yes start=yes
+q1440.own.root_v3_company_displayName	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.root_v3_with_v3_registryKeys	OK	0x00000000	-	 ctx=yes start=yes
+q1440.own.root_v3_with_v3_zebra	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.root_v2_with_v2_zebra	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.root_foreign	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.root_other_name_v1	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.root_v2_name_asmv1	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.clickonce_application	OK	0x00000000	-	 ctx=yes start=yes
+q1440.own.registryKeys_filled	OK	0x00000000	-	 ctx=yes start=yes
+q1440.own.instrumentation_filled	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.file_with_securityDescriptor	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.file_v3_with_securityDescriptor	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.file_v1_file_in_v3	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.manifestVersion_1.1	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.identity_wrong_version	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.identity_no_version	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.identity_no_name	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.identity_no_type	OK	0x00000000	-	 ctx=yes start=yes
+q1440.own.identity_empty	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.identity_last	OK	0x00000000	-	 ctx=yes start=yes
+q1440.own.file_no_name	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.file_twice	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.trustInfo_twice	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.level_twice	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.level_missing	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.uiAccess_missing	OK	0x00000000	-	 ctx=yes start=yes
+q1440.own.uiAccess_other	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.trustInfo_v1	OK	0x00000000	-	 ctx=yes start=yes
+q1440.own.dpiAware_value_other	OK	0x00000000	-	 ctx=yes start=yes
+q1440.own.dpiAware_twice	OK	0x00000000	-	 ctx=14001 start=14001
+q1440.own.end	INFO	-	-	starts=1
+q1440.unknown_element.assembly	OK	0x00000000	-	 {v1 all 7: ctx=14001 start=14001} | {v2 all 7: ctx=14001 start=14001} | {v3 all 7: ctx=14001 start=14001} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=yes start=yes}
+q1440.unknown_element.file	OK	0x00000000	-	 {v1 all 7: ctx=14001 start=14001} | {v2 all 7: ctx=14001 start=14001} | {v3 all 7: ctx=14001 start=14001} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=yes start=yes}
+q1440.unknown_element.dependency	OK	0x00000000	-	 {v1 all 7: ctx=14001 start=14001} | {v2 all 7: ctx=14001 start=14001} | {v3 all 7: ctx=14001 start=14001} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=yes start=yes}
+q1440.unknown_element.dependentAssembly	OK	0x00000000	-	 {v1 all 7: ctx=14001 start=14001} | {v2 all 7: ctx=14001 start=14001} | {v3 all 7: ctx=14001 start=14001} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=yes start=yes}
+q1440.unknown_element.trustInfo	OK	0x00000000	-	 {v1 all 7: ctx=14001 start=14001} | {v2 all 7: ctx=14001 start=14001} | {v3 all 7: ctx=14001 start=14001} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=yes start=yes}
+q1440.unknown_element.security	OK	0x00000000	-	 {v1 all 7: ctx=14001 start=14001} | {v2 all 7: ctx=14001 start=14001} | {v3 all 7: ctx=14001 start=14001} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=yes start=yes}
+q1440.unknown_element.requestedPrivileges	OK	0x00000000	-	 {v1 all 7: ctx=14001 start=14001} | {v2 all 7: ctx=14001 start=14001} | {v3 all 7: ctx=14001 start=14001} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=yes start=yes}
+q1440.unknown_element.requestedExecutionLevel	OK	0x00000000	-	 {v1 all 7: ctx=14001 start=14001} | {v2 all 7: ctx=14001 start=14001} | {v3 all 7: ctx=14001 start=14001} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=yes start=yes}
+q1440.unknown_element.application	OK	0x00000000	-	 {v1 all 7: ctx=14001 start=14001} | {v2 all 7: ctx=14001 start=14001} | {v3 all 7: ctx=14001 start=14001} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=yes start=yes}
+q1440.unknown_element.windowsSettings	OK	0x00000000	-	 {v1 all 7: ctx=14001 start=14001} | {v2 all 7: ctx=14001 start=14001} | {v3 all 7: ctx=14001 start=14001} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=yes start=yes} | {SMI2005 all 7: ctx=14001 start=14001} | {SMI2016 all 7: ctx=14001 start=14001}
+q1440.unknown_element.compatibility	OK	0x00000000	-	 {v1 all 7: ctx=yes start=yes} | {v2 all 7: ctx=yes start=yes} | {v3 all 7: ctx=yes start=yes} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=yes start=yes} | {SMI2005 all 7: ctx=yes start=yes} | {SMI2016 all 7: ctx=yes start=yes} | {compatibility.v1 all 7: ctx=yes start=yes}
+q1440.unknown_element.description	OK	0x00000000	-	 {v1 all 7: ctx=14001 start=14001} | {v2 all 7: ctx=14001 start=14001} | {v3 all 7: ctx=14001 start=14001} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=yes start=yes}
+q1440.unknown_element.dependency_in_v2	OK	0x00000000	-	 {v1 all 7: ctx=14001 start=14001} | {v2 all 7: ctx=14001 start=14001} | {v3 all 7: ctx=14001 start=14001} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=yes start=yes}
+q1440.unknown_element.file_in_v2	OK	0x00000000	-	 {v1 all 7: ctx=14001 start=14001} | {v2 all 7: ctx=14001 start=14001} | {v3 all 7: ctx=14001 start=14001} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=yes start=yes}
+q1440.unknown_element.application_in_v1	OK	0x00000000	-	 {v1 all 7: ctx=14001 start=14001} | {v2 all 7: ctx=14001 start=14001} | {v3 all 7: ctx=14001 start=14001} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=yes start=yes}
+q1440.unknown_element.trustInfo_in_v2	OK	0x00000000	-	 {v1 all 7: ctx=14001 start=14001} | {v2 all 7: ctx=14001 start=14001} | {v3 all 7: ctx=14001 start=14001} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=yes start=yes}
+q1440.unknown_element.end	INFO	-	-	starts=1
+q1440.unknown_attribute.assembly	OK	0x00000000	-	 {v1 all 7: ctx=yes start=yes} | {v2 all 7: ctx=yes start=yes} | {v3 all 7: ctx=yes start=yes} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=14001 start=14001}
+q1440.unknown_attribute.assemblyIdentity	OK	0x00000000	-	 {v1 all 7: ctx=14001 start=14001} | {v2 all 7: ctx=14001 start=14001} | {v3 all 7: ctx=14001 start=14001} | {foreign all 7: ctx=14001 start=14001} | {none all 7: ctx=14001 start=14001}
+q1440.unknown_attribute.file	OK	0x00000000	-	 {v1 all 7: ctx=yes start=yes} | {v2 all 7: ctx=yes start=yes} | {v3 all 7: ctx=yes start=yes} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=14001 start=14001}
+q1440.unknown_attribute.description	OK	0x00000000	-	 {v1 all 7: ctx=yes start=yes} | {v2 all 7: ctx=yes start=yes} | {v3 all 7: ctx=yes start=yes} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=14001 start=14001}
+q1440.unknown_attribute.dependency	OK	0x00000000	-	 {v1 all 7: ctx=yes start=yes} | {v2 all 7: ctx=yes start=yes} | {v3 all 7: ctx=yes start=yes} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=14001 start=14001}
+q1440.unknown_attribute.dependentAssembly	OK	0x00000000	-	 {v1 all 7: ctx=yes start=yes} | {v2 all 7: ctx=yes start=yes} | {v3 all 7: ctx=yes start=yes} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=14001 start=14001}
+q1440.unknown_attribute.the_dependencys_identity	OK	0x00000000	-	 {v1 all 7: ctx=14001 start=14001} | {v2 all 7: ctx=14001 start=14001} | {v3 all 7: ctx=14001 start=14001} | {foreign all 7: ctx=14001 start=14001} | {none all 7: ctx=14001 start=14001}
+q1440.unknown_attribute.trustInfo	OK	0x00000000	-	 {v1 all 7: ctx=yes start=yes} | {v2 all 7: ctx=yes start=yes} | {v3 all 7: ctx=yes start=yes} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=14001 start=14001}
+q1440.unknown_attribute.security	OK	0x00000000	-	 {v1 all 7: ctx=yes start=yes} | {v2 all 7: ctx=yes start=yes} | {v3 all 7: ctx=yes start=yes} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=14001 start=14001}
+q1440.unknown_attribute.requestedPrivileges	OK	0x00000000	-	 {v1 all 7: ctx=yes start=yes} | {v2 all 7: ctx=yes start=yes} | {v3 all 7: ctx=yes start=yes} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=14001 start=14001}
+q1440.unknown_attribute.requestedExecutionLevel	OK	0x00000000	-	 {v1 all 7: ctx=yes start=yes} | {v2 all 7: ctx=yes start=yes} | {v3 all 7: ctx=yes start=yes} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=14001 start=14001}
+q1440.unknown_attribute.application	OK	0x00000000	-	 {v1 all 7: ctx=yes start=yes} | {v2 all 7: ctx=yes start=yes} | {v3 all 7: ctx=yes start=yes} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=14001 start=14001}
+q1440.unknown_attribute.windowsSettings	OK	0x00000000	-	 {v1 all 7: ctx=yes start=yes} | {v2 all 7: ctx=yes start=yes} | {v3 all 7: ctx=yes start=yes} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=14001 start=14001}
+q1440.unknown_attribute.dpiAware	OK	0x00000000	-	 {v1 all 7: ctx=yes start=yes} | {v2 all 7: ctx=yes start=yes} | {v3 all 7: ctx=yes start=yes} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=yes start=yes}
+q1440.unknown_attribute.compatibility	OK	0x00000000	-	 {v1 all 7: ctx=yes start=yes} | {v2 all 7: ctx=yes start=yes} | {v3 all 7: ctx=yes start=yes} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=yes start=yes}
+q1440.unknown_attribute.file_in_v2	OK	0x00000000	-	 {v1 all 7: ctx=yes start=yes} | {v2 all 7: ctx=yes start=yes} | {v3 all 7: ctx=yes start=yes} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=14001 start=14001}
+q1440.unknown_attribute.assembly_in_v3	OK	0x00000000	-	 {v1 all 7: ctx=yes start=yes} | {v2 all 7: ctx=yes start=yes} | {v3 all 7: ctx=yes start=yes} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=14001 start=14001}
+q1440.unknown_attribute.assembly_in_v2	OK	0x00000000	-	 {v1 all 7: ctx=yes start=yes} | {v2 all 7: ctx=yes start=yes} | {v3 all 7: ctx=yes start=yes} | {foreign all 7: ctx=yes start=yes} | {none all 7: ctx=14001 start=14001}
+q1440.unknown_attribute.end	INFO	-	-	starts=1

@@ -1,0 +1,193 @@
+#oracle v2 suite=q1440clock ptr=4 groups=5
+q1440.clock.page	INFO	-	-	TickCountMultiplier=0FA00000 frequency=10000000
+q1440.clock.steps.default.InterruptTime	OK	0x00000000	-	steps=59 value min=5141 median=20082 max=20293; apart (100 ns) min=5202 median=20078 max=20293; whole change=997572; resolution=156250
+q1440.clock.steps.default.SystemTime	OK	0x00000000	-	steps=78 value min=3637 median=12384 max=20117; apart (100 ns) min=3684 median=12440 max=20134; whole change=1008351; resolution=156250
+q1440.clock.steps.default.TickCountQuad	OK	0x00000000	-	steps=5 value min=1 median=1 max=1; apart (100 ns) min=158101 median=158137 max=158159; whole change=6; resolution=156250
+q1440.clock.steps.default.GetTickCount64	OK	0x00000000	-	steps=6 value min=15 median=16 max=16; apart (100 ns) min=138159 median=158103 max=158253; whole change=110; resolution=156250
+q1440.clock.together.default	OK	0x00000000	-	moved: InterruptTime=75 SystemTime=75 TickCountQuad=6; InterruptTime or SystemTime alone=0
+q1440.clock.after_Sleep_200.default.0	OK	0x00000000	-	QueryPerformanceCounter=2108398 InterruptTime=2114188 SystemTime=2114186 TickCountQuad=14 GetTickCount64=218 precise time=2108395 precise interrupt time=2108336; behind the precise clock afterwards: SystemTime=274 InterruptTime=280
+q1440.clock.after_Sleep_200.default.1	OK	0x00000000	-	QueryPerformanceCounter=2060536 InterruptTime=2063929 SystemTime=2063928 TickCountQuad=13 GetTickCount64=203 precise time=2060539 precise interrupt time=2060544; behind the precise clock afterwards: SystemTime=1480 InterruptTime=1487
+q1440.clock.after_Sleep_200.default.2	OK	0x00000000	-	QueryPerformanceCounter=2007476 InterruptTime=2011030 SystemTime=2011029 TickCountQuad=13 GetTickCount64=204 precise time=2007477 precise interrupt time=2007482; behind the precise clock afterwards: SystemTime=1386 InterruptTime=1394
+q1440.clock.steps.timeBeginPeriod_1.InterruptTime	OK	0x00000000	-	steps=199 value min=3998 median=5902 max=5977; apart (100 ns) min=3927 median=5909 max=6098; whole change=999995; resolution=10000
+q1440.clock.steps.timeBeginPeriod_1.SystemTime	OK	0x00000000	-	steps=199 value min=4003 median=4125 max=6066; apart (100 ns) min=3973 median=4126 max=6067; whole change=999933; resolution=10000
+q1440.clock.steps.timeBeginPeriod_1.TickCountQuad	OK	0x00000000	-	steps=5 value min=1 median=1 max=1; apart (100 ns) min=154064 median=155930 max=160001; whole change=6; resolution=10000
+q1440.clock.steps.timeBeginPeriod_1.GetTickCount64	OK	0x00000000	-	steps=6 value min=15 median=16 max=16; apart (100 ns) min=154044 median=156013 max=160005; whole change=109; resolution=10000
+q1440.clock.together.timeBeginPeriod_1	OK	0x00000000	-	moved: InterruptTime=151 SystemTime=151 TickCountQuad=6; InterruptTime or SystemTime alone=0
+q1440.clock.after_Sleep_200.timeBeginPeriod_1.0	OK	0x00000000	-	QueryPerformanceCounter=2010056 InterruptTime=2010243 SystemTime=2010241 TickCountQuad=13 GetTickCount64=203 precise time=2010057 precise interrupt time=2010057; behind the precise clock afterwards: SystemTime=303 InterruptTime=310
+q1440.clock.after_Sleep_200.timeBeginPeriod_1.1	OK	0x00000000	-	QueryPerformanceCounter=2003038 InterruptTime=2006972 SystemTime=2006971 TickCountQuad=13 GetTickCount64=203 precise time=2003044 precise interrupt time=2003047; behind the precise clock afterwards: SystemTime=332 InterruptTime=339
+q1440.clock.after_Sleep_200.timeBeginPeriod_1.2	OK	0x00000000	-	QueryPerformanceCounter=2006422 InterruptTime=2010798 SystemTime=2010797 TickCountQuad=13 GetTickCount64=203 precise time=2006426 precise interrupt time=2006430; behind the precise clock afterwards: SystemTime=336 InterruptTime=342
+q1440.clock.steps.after_timeEndPeriod.InterruptTime	OK	0x00000000	-	steps=55 value min=7668 median=20101 max=20158; apart (100 ns) min=7754 median=20101 max=20158; whole change=990163; resolution=156250
+q1440.clock.steps.after_timeEndPeriod.SystemTime	OK	0x00000000	-	steps=69 value min=3069 median=16945 max=20171; apart (100 ns) min=3069 median=16945 max=20186; whole change=1011486; resolution=156250
+q1440.clock.steps.after_timeEndPeriod.TickCountQuad	OK	0x00000000	-	steps=5 value min=1 median=1 max=1; apart (100 ns) min=144070 median=158617 max=159340; whole change=6; resolution=156250
+q1440.clock.steps.after_timeEndPeriod.GetTickCount64	OK	0x00000000	-	steps=5 value min=15 median=16 max=16; apart (100 ns) min=138171 median=158332 max=160748; whole change=94; resolution=156250
+q1440.clock.together.after_timeEndPeriod	OK	0x00000000	-	moved: InterruptTime=53 SystemTime=53 TickCountQuad=7; InterruptTime or SystemTime alone=0
+q1440.clock.after_Sleep_200.after_timeEndPeriod.0	OK	0x00000000	-	QueryPerformanceCounter=2088848 InterruptTime=2096421 SystemTime=2096420 TickCountQuad=13 GetTickCount64=204 precise time=2088848 precise interrupt time=2088849; behind the precise clock afterwards: SystemTime=314 InterruptTime=320
+q1440.clock.after_Sleep_200.after_timeEndPeriod.1	OK	0x00000000	-	QueryPerformanceCounter=2053567 InterruptTime=2056594 SystemTime=2056592 TickCountQuad=13 GetTickCount64=203 precise time=2053567 precise interrupt time=2053570; behind the precise clock afterwards: SystemTime=1371 InterruptTime=1377
+q1440.clock.after_Sleep_200.after_timeEndPeriod.2	OK	0x00000000	-	QueryPerformanceCounter=2015758 InterruptTime=2020088 SystemTime=2020087 TickCountQuad=13 GetTickCount64=203 precise time=2015762 precise interrupt time=2015771; behind the precise clock afterwards: SystemTime=1327 InterruptTime=1339
+q1440.clock.steps.NtSetTimerResolution_5000.InterruptTime	OK	0x00000000	-	steps=200 value min=3070 median=5000 max=5076; apart (100 ns) min=3069 median=5000 max=5076; whole change=1000022; resolution=5000
+q1440.clock.steps.NtSetTimerResolution_5000.SystemTime	OK	0x00000000	-	steps=199 value min=4931 median=5000 max=5037; apart (100 ns) min=4931 median=5000 max=5038; whole change=999976; resolution=5000
+q1440.clock.steps.NtSetTimerResolution_5000.TickCountQuad	OK	0x00000000	-	steps=6 value min=1 median=1 max=1; apart (100 ns) min=154997 median=155004 max=160000; whole change=7; resolution=5000
+q1440.clock.steps.NtSetTimerResolution_5000.GetTickCount64	OK	0x00000000	-	steps=5 value min=15 median=16 max=16; apart (100 ns) min=154998 median=155000 max=160002; whole change=93; resolution=5000
+q1440.clock.together.NtSetTimerResolution_5000	OK	0x00000000	-	moved: InterruptTime=200 SystemTime=200 TickCountQuad=6; InterruptTime or SystemTime alone=0
+q1440.clock.after_Sleep_200.NtSetTimerResolution_5000.0	OK	0x00000000	-	QueryPerformanceCounter=2000554 InterruptTime=2004985 SystemTime=2004984 TickCountQuad=13 GetTickCount64=203 precise time=2000551 precise interrupt time=2000551; behind the precise clock afterwards: SystemTime=413 InterruptTime=420
+q1440.clock.after_Sleep_200.NtSetTimerResolution_5000.1	OK	0x00000000	-	QueryPerformanceCounter=2001395 InterruptTime=2004999 SystemTime=2004998 TickCountQuad=13 GetTickCount64=203 precise time=2001399 precise interrupt time=2001402; behind the precise clock afterwards: SystemTime=428 InterruptTime=434
+q1440.clock.after_Sleep_200.NtSetTimerResolution_5000.2	OK	0x00000000	-	QueryPerformanceCounter=2001420 InterruptTime=2005008 SystemTime=2005007 TickCountQuad=13 GetTickCount64=203 precise time=2001421 precise interrupt time=2001424; behind the precise clock afterwards: SystemTime=416 InterruptTime=422
+q1440.clock.steps.after_NtSetTimerResolution_off.InterruptTime	OK	0x00000000	-	steps=71 value min=3132 median=16865 max=21008; apart (100 ns) min=3132 median=16865 max=21008; whole change=994641; resolution=156250
+q1440.clock.steps.after_NtSetTimerResolution_off.SystemTime	OK	0x00000000	-	steps=50 value min=17546 median=20108 max=20137; apart (100 ns) min=17546 median=20107 max=20137; whole change=1010076; resolution=156250
+q1440.clock.steps.after_NtSetTimerResolution_off.TickCountQuad	OK	0x00000000	-	steps=5 value min=1 median=1 max=1; apart (100 ns) min=138168 median=158292 max=158628; whole change=6; resolution=156250
+q1440.clock.steps.after_NtSetTimerResolution_off.GetTickCount64	OK	0x00000000	-	steps=6 value min=15 median=16 max=16; apart (100 ns) min=158096 median=158118 max=158472; whole change=109; resolution=156250
+q1440.clock.together.after_NtSetTimerResolution_off	OK	0x00000000	-	moved: InterruptTime=67 SystemTime=67 TickCountQuad=6; InterruptTime or SystemTime alone=0
+q1440.clock.after_Sleep_200.after_NtSetTimerResolution_off.0	OK	0x00000000	-	QueryPerformanceCounter=2015428 InterruptTime=2023525 SystemTime=2023524 TickCountQuad=13 GetTickCount64=203 precise time=2015428 precise interrupt time=2015428; behind the precise clock afterwards: SystemTime=2121 InterruptTime=2127
+q1440.clock.after_Sleep_200.after_NtSetTimerResolution_off.1	OK	0x00000000	-	QueryPerformanceCounter=2013406 InterruptTime=2018383 SystemTime=2018382 TickCountQuad=13 GetTickCount64=203 precise time=2013410 precise interrupt time=2013417; behind the precise clock afterwards: SystemTime=1719 InterruptTime=1728
+q1440.clock.after_Sleep_200.after_NtSetTimerResolution_off.2	OK	0x00000000	-	QueryPerformanceCounter=2009176 InterruptTime=2014385 SystemTime=2014384 TickCountQuad=13 GetTickCount64=203 precise time=2009178 precise interrupt time=2009209; behind the precise clock afterwards: SystemTime=958 InterruptTime=992
+q1440.clock.end	INFO	-	-	starts=1
+q1440.rename.FileRenameInfo.full_path.length_exact	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfo.full_path.length_with_the_NUL	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfo.full_path.length_shorter	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfo.full_path.length_count_of_characters	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfo.full_path.length_0	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfo.full_path.length_FFFFFFFE	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfo.full_path.length_longer_than_the_buffer	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfo.full_path.length_exact.size_ends_before_the_NUL	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfo.full_path.length_exact.size_of_the_struct_alone	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfo.full_path.length_exact.size_with_the_text_behind	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfo.full_path.length_size_and_length_0	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfo.bare_name.length_exact	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfo.bare_name.length_with_the_NUL	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfo.bare_name.length_shorter	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfo.bare_name.length_count_of_characters	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfo.bare_name.length_0	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfo.bare_name.root_handle.length_exact	OK	0	87	the file's directory: old; the current directory:
+q1440.rename.FileRenameInfo.bare_name.root_handle.length_with_the_NUL	OK	0	87	the file's directory: old; the current directory:
+q1440.rename.FileRenameInfo.bare_name.root_handle.length_shorter	OK	0	87	the file's directory: old; the current directory:
+q1440.rename.FileRenameInfo.bare_name.root_handle.length_count_of_characters	OK	0	87	the file's directory: old; the current directory:
+q1440.rename.FileRenameInfo.bare_name.root_handle.length_0	OK	0	87	the file's directory: old; the current directory:
+q1440.rename.FileRenameInfo.dot_slash.length_exact	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfo.dot_slash.length_with_the_NUL	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfo.dot_slash.length_shorter	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfo.dot_slash.length_count_of_characters	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfo.dot_slash.length_0	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfo.nt_path.length_exact	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfo.nt_path.length_with_the_NUL	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfo.nt_path.length_shorter	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfo.nt_path.length_count_of_characters	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfo.nt_path.length_0	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfoEx.full_path.length_exact	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfoEx.full_path.length_with_the_NUL	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfoEx.full_path.length_shorter	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfoEx.full_path.length_count_of_characters	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfoEx.full_path.length_0	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfoEx.full_path.length_FFFFFFFE	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfoEx.full_path.length_longer_than_the_buffer	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfoEx.full_path.length_exact.size_ends_before_the_NUL	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfoEx.full_path.length_exact.size_of_the_struct_alone	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfoEx.full_path.length_exact.size_with_the_text_behind	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfoEx.full_path.length_size_and_length_0	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfoEx.bare_name.length_exact	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfoEx.bare_name.length_with_the_NUL	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfoEx.bare_name.length_shorter	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfoEx.bare_name.length_count_of_characters	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfoEx.bare_name.length_0	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfoEx.bare_name.root_handle.length_exact	OK	0	87	the file's directory: old; the current directory:
+q1440.rename.FileRenameInfoEx.bare_name.root_handle.length_with_the_NUL	OK	0	87	the file's directory: old; the current directory:
+q1440.rename.FileRenameInfoEx.bare_name.root_handle.length_shorter	OK	0	87	the file's directory: old; the current directory:
+q1440.rename.FileRenameInfoEx.bare_name.root_handle.length_count_of_characters	OK	0	87	the file's directory: old; the current directory:
+q1440.rename.FileRenameInfoEx.bare_name.root_handle.length_0	OK	0	87	the file's directory: old; the current directory:
+q1440.rename.FileRenameInfoEx.dot_slash.length_exact	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfoEx.dot_slash.length_with_the_NUL	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfoEx.dot_slash.length_shorter	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfoEx.dot_slash.length_count_of_characters	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfoEx.dot_slash.length_0	OK	1	kept	the file's directory:; the current directory: newname
+q1440.rename.FileRenameInfoEx.nt_path.length_exact	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfoEx.nt_path.length_with_the_NUL	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfoEx.nt_path.length_shorter	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfoEx.nt_path.length_count_of_characters	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.FileRenameInfoEx.nt_path.length_0	OK	1	kept	the file's directory: newname; the current directory:
+q1440.rename.end	INFO	-	-	starts=1
+q1440.locale.CreateTextFormat.abcdefgh-abcdefgh	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.abcdefgh-abcdefgh-abcdefgh	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.abcdefgh-abcdefgh-abcdefgh-abcd	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.abcdefgh-abcdefgh-abcdefgh-abcdefgh	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.en--us	OK	0x80070057	-	-
+q1440.locale.CreateTextFormat.-en	OK	0x80070057	-	-
+q1440.locale.CreateTextFormat.en-	OK	0x80070057	-	-
+q1440.locale.CreateTextFormat.en-1	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.1	OK	0x80070057	-	-
+q1440.locale.CreateTextFormat.a1	OK	0x80070057	-	-
+q1440.locale.CreateTextFormat.1a	OK	0x80070057	-	-
+q1440.locale.CreateTextFormat.12	OK	0x80070057	-	-
+q1440.locale.CreateTextFormat.e.n	OK	0x80070057	-	-
+q1440.locale.CreateTextFormat.en/us	OK	0x80070057	-	-
+q1440.locale.CreateTextFormat.en.us	OK	0x80070057	-	-
+q1440.locale.CreateTextFormat._en	OK	0x80070057	-	-
+q1440.locale.CreateTextFormat.en_	OK	0x80070057	-	-
+q1440.locale.CreateTextFormat.en@x	OK	0x80070057	-	-
+q1440.locale.CreateTextFormat.zh-Hans-CN	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.zh-hans-cn-pinyin	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.i-klingon	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.de-DE_phoneb	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.en-abcdefghi	OK	0x80070057	-	-
+q1440.locale.CreateTextFormat.abcdefghi-en	OK	0x80070057	-	-
+q1440.locale.CreateTextFormat.en-us-	OK	0x80070057	-	-
+q1440.locale.CreateTextFormat.en-us 	OK	0x80070057	-	-
+q1440.locale.CreateTextFormat.a-b-c-d-e-f-g-h	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.en-1234567	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.en-12345678	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.en-123456789	OK	0x80070057	-	-
+q1440.locale.CreateTextFormat.abcd	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.abcde	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.en-us-us-us	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.6_parts_of_8.53_characters	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.9_parts_of_8.80_characters	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.10_parts_of_8.89_characters	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.11_parts_of_8.98_characters	OK	0x00000000	-	-
+q1440.locale.CreateTextFormat.20_parts_of_8.179_characters	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.abcdefgh-abcdefgh	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.abcdefgh-abcdefgh-abcdefgh	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.abcdefgh-abcdefgh-abcdefgh-abcd	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.abcdefgh-abcdefgh-abcdefgh-abcdefgh	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.en--us	OK	0x80070057	-	-
+q1440.locale.SetLocaleName.-en	OK	0x80070057	-	-
+q1440.locale.SetLocaleName.en-	OK	0x80070057	-	-
+q1440.locale.SetLocaleName.en-1	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.1	OK	0x80070057	-	-
+q1440.locale.SetLocaleName.a1	OK	0x80070057	-	-
+q1440.locale.SetLocaleName.1a	OK	0x80070057	-	-
+q1440.locale.SetLocaleName.12	OK	0x80070057	-	-
+q1440.locale.SetLocaleName.e.n	OK	0x80070057	-	-
+q1440.locale.SetLocaleName.en/us	OK	0x80070057	-	-
+q1440.locale.SetLocaleName.en.us	OK	0x80070057	-	-
+q1440.locale.SetLocaleName._en	OK	0x80070057	-	-
+q1440.locale.SetLocaleName.en_	OK	0x80070057	-	-
+q1440.locale.SetLocaleName.en@x	OK	0x80070057	-	-
+q1440.locale.SetLocaleName.zh-Hans-CN	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.zh-hans-cn-pinyin	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.i-klingon	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.de-DE_phoneb	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.en-abcdefghi	OK	0x80070057	-	-
+q1440.locale.SetLocaleName.abcdefghi-en	OK	0x80070057	-	-
+q1440.locale.SetLocaleName.en-us-	OK	0x80070057	-	-
+q1440.locale.SetLocaleName.en-us 	OK	0x80070057	-	-
+q1440.locale.SetLocaleName.a-b-c-d-e-f-g-h	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.en-1234567	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.en-12345678	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.en-123456789	OK	0x80070057	-	-
+q1440.locale.SetLocaleName.abcd	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.abcde	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.en-us-us-us	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.6_parts_of_8.53_characters	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.9_parts_of_8.80_characters	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.10_parts_of_8.89_characters	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.11_parts_of_8.98_characters	OK	0x00000000	-	-
+q1440.locale.SetLocaleName.20_parts_of_8.179_characters	OK	0x00000000	-	-
+q1440.locale.end	INFO	-	-	starts=1
+q1440.lastrel.Draw.nobody_releases	OK	0x00000000	-	DrawGlyphRun calls=7 inline calls=1, the last Release returned 0; references of object=1 effect=1
+q1440.lastrel.Draw.DrawGlyphRun_releases	EXC:C0000005	-	-	DrawGlyphRun calls=1 inline calls=0, the last Release returned 0; references of object=1 effect=1
+q1440.lastrel.Draw.the_inline_object_releases	EXC:C0000005	-	-	DrawGlyphRun calls=7 inline calls=1, the last Release returned 0; references of object=1 effect=1
+q1440.lastrel.Draw.nobody_releases.with_an_effect	OK	0x00000000	-	DrawGlyphRun calls=7 inline calls=1, the last Release returned 0; references of object=1 effect=1
+q1440.lastrel.Draw.DrawGlyphRun_releases.with_an_effect	EXC:C0000005	-	-	DrawGlyphRun calls=1 inline calls=0, the last Release returned 0; references of object=1 effect=1
+q1440.lastrel.Draw.the_inline_object_releases.with_an_effect	EXC:C0000005	-	-	DrawGlyphRun calls=7 inline calls=1, the last Release returned 0; references of object=1 effect=1
+q1440.lastrel.end	INFO	-	-	starts=7
+q1440.draw.Draw.FindFamilyName.SetFontSize_40	OK	0x00000000	-	calls=2 nested=00000000; result same either way; asked again 00000000 same either way
+q1440.draw.Draw.FindFamilyName.GetMetrics	OK	0x00000000	-	calls=2 nested=00000000; result same either way; asked again 00000000 same either way
+q1440.draw.end	INFO	-	-	starts=1

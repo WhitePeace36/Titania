@@ -1,0 +1,209 @@
+#oracle v2 suite=q1440emb ptr=8 groups=1
+q1440.log.run	OK	1	kept	the exit code; it came back
+q1440.log.001	OK	0	kept	0 create visible               E:create E:size100,80 E:move11,21 E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80 | notify1,5 focus:top
+q1440.log.002	OK	0	kept	0 hide                         E:show0,0 E:changing97 E:changed1897 [visible0 update0:0,0-0,0] | focus:top
+q1440.log.003	OK	0	kept	0 show                         E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80 | focus:top
+q1440.log.004	OK	0	kept	0 resize                       E:changing16 E:changed1016 E:size120,90 [visible1 update1:0,0-120,90] E:ncpaint E:erase E:paint0,0-120,90 | focus:top
+q1440.log.005	OK	0	kept	0 move                         E:changing15 E:changed815 E:move31,41 [visible1 update0:0,0-0,0] | focus:top
+q1440.log.006	OK	0	kept	0 maximise                     E:changing8020 E:changed8024 E:move0,0 E:size300,200 [visible1 update1:0,0-300,200] E:ncpaint E:erase E:paint0,0-300,200 | focus:top
+q1440.log.007	OK	0	kept	0 restore from maximised       E:changing8020 E:changed8024 E:move31,41 E:size120,90 [visible1 update1:0,0-120,90] E:ncpaint E:paint0,0-0,0 | focus:top
+q1440.log.008	OK	0	kept	0 minimise                     E:changing8174 E:changed8134 E:move0,172 E:size0,0 [visible1 update1:0,0-0,0] E:ncpaint E:paint0,0-0,0 | focus:top
+q1440.log.009	OK	0	kept	0 restore from minimised       E:changing8120 E:changed8124 E:move31,41 E:size120,90 E:focus [visible1 update1:0,0-120,90] E:ncpaint E:erase E:paint0,0-120,90 | focus:child
+q1440.log.010	OK	0	kept	0 focus                        E:unfocus E:focus [visible1 update0:0,0-0,0] | focus:child
+q1440.log.011	OK	0	kept	0 hide with the focus          E:show0,0 E:changing97 E:changed1897 E:unfocus(parent) [visible0 update0:0,0-0,0] | focus:parent
+q1440.log.012	OK	0	kept	0 show again                   E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-120,90] E:ncpaint E:erase E:paint0,0-120,90 | focus:parent
+q1440.log.013	OK	0	kept	0 focus again                  E:focus [visible1 update0:0,0-0,0] | focus:child
+q1440.log.014	OK	0	kept	0 minimise with the focus      E:unfocus(parent) E:changing8174 E:changed8134 E:move0,172 E:size0,0 [visible1 update1:0,0-0,0] E:ncpaint E:paint0,0-0,0 | focus:parent
+q1440.log.015	OK	0	kept	0 restore again                E:changing8120 E:changed8124 E:move31,41 E:size120,90 E:focus [visible1 update1:0,0-120,90] E:ncpaint E:erase E:paint0,0-120,90 | focus:child
+q1440.log.016	OK	0	kept	0 grandchild                   G:create G:size40,30 G:move5,6 G:show1,0 G:changing57 E:erase G:ncpaint G:erase G:changed1857 [visible1 update1:5,6-45,36 G visible1 update1] E:paint0,0-0,0 G:paint0,0-40,30 | focus:child
+q1440.log.017	OK	0	kept	0 parent hidden                [visible0 update0:0,0-0,0 G visible0 update0] | focus:child
+q1440.log.018	OK	0	kept	0 invalidated, parent hidden   [visible0 update0:0,0-0,0 G visible0 update0] | focus:child
+q1440.log.019	OK	0	kept	0 hide, parent hidden          E:show0,0 E:unfocus(parent) [visible0 update0:0,0-0,0 G visible0 update0] | focus:parent
+q1440.log.020	OK	0	kept	0 show, parent hidden          E:show1,0 [visible0 update0:0,0-0,0 G visible0 update0] | focus:parent
+q1440.log.021	OK	0	kept	0 parent shown                 E:ncpaint E:erase E:paint0,0-120,90 G:ncpaint G:erase G:paint0,0-40,30 [visible1 update0:0,0-0,0 G visible1 update0] | focus:parent
+q1440.log.022	OK	0	kept	0 top-level hidden             [visible0 update0:0,0-0,0 G visible0 update0] | focus:none
+q1440.log.023	OK	0	kept	0 top-level shown              E:ncpaint E:erase E:paint0,0-120,90 G:ncpaint G:erase G:paint0,0-40,30 [visible1 update0:0,0-0,0 G visible1 update0] | focus:top
+q1440.log.024	OK	0	kept	0 minimised                    [visible1 update0:0,0-0,0 G visible1 update0] | focus:none
+q1440.log.025	OK	0	kept	0 restored                     E:ncpaint E:erase E:paint0,0-120,90 G:ncpaint G:erase G:paint0,0-40,30 [visible1 update0:0,0-0,0 G visible1 update0] | focus:top
+q1440.log.026	OK	0	kept	0 parent moved                 [visible1 update0:0,0-0,0 G visible1 update0] | focus:top
+q1440.log.027	OK	0	kept	0 parent resized               [visible1 update0:0,0-0,0 G visible1 update0] | focus:top
+q1440.log.028	OK	0	kept	0 click                        E:down60,50 [visible1 update0:0,0-0,0 G visible1 update0] | parent:notify201,91,91 top:notify201,101,106 focus:top
+q1440.log.029	OK	0	kept	0 focus before destroy         E:focus [visible1 update0:0,0-0,0 G visible1 update0] | focus:child
+q1440.log.030	OK	0	kept	0 destroy                      E:show0,0 E:changing97 E:changed1897 E:unfocus(parent) E:destroy G:destroy | notify2,5 focus:parent
+q1440.log.031	OK	0	kept	0 create hidden                E:create E:size100,80 E:move11,21 [visible0 update0:0,0-0,0] | notify1,5 focus:parent
+q1440.log.032	OK	0	kept	0 SetWindowPos shows it        E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80 | focus:parent
+q1440.log.033	OK	0	kept	0 cursor over it               [visible1 update0:0,0-0,0] | focus:parent
+q1440.log.034	OK	0	kept	0 moved under the cursor       E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] | focus:parent
+q1440.log.035	OK	0	kept	FAIL D:\a\Titania\Titania\tools\win_probe\embedded_paint.inc:221: moved under the cursor, other thread:
+q1440.log.036	OK	0	kept	   got  E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] 
+q1440.log.037	OK	0	kept	   want E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] E:mouse57,47  (error 0)
+q1440.log.038	OK	0	kept	0 destroy                      E:show0,0 E:changing97 E:changed1897 E:destroy | notify2,5 focus:parent
+q1440.log.039	OK	0	kept	0 top-level window             [visible1 update0:0,0-0,0] | focus:parent
+q1440.log.040	OK	0	kept	0 SetParent                    E:show0,0 E:changing97 E:changed20001897 E:changing5 E:changed80d E:move10,20 E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80 | focus:parent
+q1440.log.041	OK	0	kept	0 destroy                      E:show0,0 E:changing97 E:changed1897 E:destroy | notify2,0 focus:parent
+q1440.log.042	OK	0	kept	0 top-level window 2           [visible1 update0:0,0-0,0] | focus:top
+q1440.log.043	OK	0	kept	0 SetParent, parent hidden     E:show0,0 E:changing97 E:changed20001897 E:changing5 E:changed80d E:move10,20 E:show1,0 [visible0 update0:0,0-0,0] | focus:top
+q1440.log.044	OK	0	kept	0 parent shown 2               E:ncpaint E:erase E:paint0,0-100,80 [visible1 update0:0,0-0,0] | focus:top
+q1440.log.045	OK	0	kept	0 parent destroyed             E:destroy | focus:top
+q1440.log.046	OK	0	kept	0 create visible               E:create E:size100,80 E:move11,21 E:show1,0 E:changing57 E:ncpaint E:erase E:changed1857 [visible1 update1:0,0-100,80] E:paint0,0-100,80 | notify1,5 focus:top
+q1440.log.047	OK	0	kept	FAIL D:\a\Titania\Titania\tools\win_probe\embedded_paint.inc:221: create visible, other thread:
+q1440.log.048	OK	0	kept	   got  E:create E:size100,80 E:move11,21 E:show1,0 E:changing57 E:ncpaint E:erase E:changed1857 [visible1 update1:0,0-100,80] E:paint0,0-100,80 
+q1440.log.049	OK	0	kept	   want E:create E:size100,80 E:move11,21 E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80  (error 0)
+q1440.log.050	OK	0	kept	0 hide                         E:show0,0 E:changing97 E:changed1897 [visible0 update0:0,0-0,0] | focus:top
+q1440.log.051	OK	0	kept	0 show                         E:show1,0 E:changing57 E:ncpaint E:erase E:changed1857 [visible1 update1:0,0-100,80] E:paint0,0-100,80 | focus:top
+q1440.log.052	OK	0	kept	FAIL D:\a\Titania\Titania\tools\win_probe\embedded_paint.inc:221: show, other thread:
+q1440.log.053	OK	0	kept	   got  E:show1,0 E:changing57 E:ncpaint E:erase E:changed1857 [visible1 update1:0,0-100,80] E:paint0,0-100,80 
+q1440.log.054	OK	0	kept	   want E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80  (error 0)
+q1440.log.055	OK	0	kept	0 resize                       E:changing16 E:ncpaint E:erase E:changed1016 E:size120,90 [visible1 update1:0,0-120,90] E:paint0,0-120,90 | focus:top
+q1440.log.056	OK	0	kept	FAIL D:\a\Titania\Titania\tools\win_probe\embedded_paint.inc:221: resize, other thread:
+q1440.log.057	OK	0	kept	   got  E:changing16 E:ncpaint E:erase E:changed1016 E:size120,90 [visible1 update1:0,0-120,90] E:paint0,0-120,90 
+q1440.log.058	OK	0	kept	   want E:changing16 E:changed1016 E:size120,90 [visible1 update1:0,0-120,90] E:ncpaint E:erase E:paint0,0-120,90  (error 0)
+q1440.log.059	OK	0	kept	0 move                         E:changing15 E:changed815 E:move31,41 [visible1 update0:0,0-0,0] | focus:top
+q1440.log.060	OK	0	kept	0 maximise                     E:changing8020 E:ncpaint E:erase E:changed8024 E:move0,0 E:size300,200 [visible1 update1:0,0-300,200] E:paint0,0-300,200 | focus:top
+q1440.log.061	OK	0	kept	0 restore from maximised       E:changing8020 E:ncpaint E:erase E:changed8024 E:move31,41 E:size120,90 [visible1 update0:0,0-0,0] | focus:top
+q1440.log.062	OK	0	kept	0 minimise                     E:changing8174 E:ncpaint E:changed8134 E:move0,172 E:size0,0 [visible1 update1:0,0-0,0] E:paint0,0-0,0 | focus:top
+q1440.log.063	OK	0	kept	0 restore from minimised       E:changing8120 E:ncpaint E:erase E:changed8124 E:move31,41 E:size120,90 E:focus [visible1 update1:0,0-120,90] E:paint0,0-120,90 | focus:child
+q1440.log.064	OK	0	kept	0 focus                        E:unfocus E:focus [visible1 update0:0,0-0,0] | focus:child
+q1440.log.065	OK	0	kept	0 hide with the focus          E:show0,0 E:changing97 E:changed1897 E:unfocus(parent) [visible0 update0:0,0-0,0] | focus:parent
+q1440.log.066	OK	0	kept	0 show again                   E:show1,0 E:changing57 E:ncpaint E:erase E:changed1857 [visible1 update1:0,0-120,90] E:paint0,0-120,90 | focus:parent
+q1440.log.067	OK	0	kept	0 focus again                  E:focus [visible1 update0:0,0-0,0] | focus:child
+q1440.log.068	OK	0	kept	0 minimise with the focus      E:unfocus(parent) E:changing8174 E:ncpaint E:changed8134 E:move0,172 E:size0,0 [visible1 update1:0,0-0,0] E:paint0,0-0,0 | focus:parent
+q1440.log.069	OK	0	kept	0 restore again                E:changing8120 E:ncpaint E:erase E:changed8124 E:move31,41 E:size120,90 E:focus [visible1 update1:0,0-120,90] E:paint0,0-120,90 | focus:child
+q1440.log.070	OK	0	kept	0 grandchild                   G:create G:size40,30 G:move5,6 G:show1,0 G:changing57 E:erase G:ncpaint G:erase G:changed1857 [visible1 update1:5,6-45,36 G visible1 update1] E:paint0,0-0,0 G:paint0,0-40,30 | focus:child
+q1440.log.071	OK	0	kept	0 parent hidden                [visible0 update0:0,0-0,0 G visible0 update0] | focus:child
+q1440.log.072	OK	0	kept	0 invalidated, parent hidden   [visible0 update0:0,0-0,0 G visible0 update0] | focus:child
+q1440.log.073	OK	0	kept	0 hide, parent hidden          E:show0,0 E:unfocus(parent) [visible0 update0:0,0-0,0 G visible0 update0] | focus:parent
+q1440.log.074	OK	0	kept	0 show, parent hidden          E:show1,0 [visible0 update0:0,0-0,0 G visible0 update0] | focus:parent
+q1440.log.075	OK	0	kept	0 parent shown                 E:ncpaint E:erase E:paint0,0-120,90 G:ncpaint G:erase G:paint0,0-40,30 [visible1 update0:0,0-0,0 G visible1 update0] | focus:parent
+q1440.log.076	OK	0	kept	0 top-level hidden             [visible0 update0:0,0-0,0 G visible0 update0] | focus:none
+q1440.log.077	OK	0	kept	0 top-level shown              E:ncpaint E:erase E:paint0,0-120,90 G:ncpaint G:erase G:paint0,0-40,30 [visible1 update0:0,0-0,0 G visible1 update0] | focus:top
+q1440.log.078	OK	0	kept	0 minimised                    [visible1 update0:0,0-0,0 G visible1 update0] | focus:none
+q1440.log.079	OK	0	kept	0 restored                     E:ncpaint E:erase E:paint0,0-120,90 G:ncpaint G:erase G:paint0,0-40,30 [visible1 update0:0,0-0,0 G visible1 update0] | focus:top
+q1440.log.080	OK	0	kept	0 parent moved                 [visible1 update0:0,0-0,0 G visible1 update0] | focus:top
+q1440.log.081	OK	0	kept	0 parent resized               [visible1 update0:0,0-0,0 G visible1 update0] | focus:top
+q1440.log.082	OK	0	kept	0 click                        E:down60,50 [visible1 update0:0,0-0,0 G visible1 update0] | parent:notify201,91,91 top:notify201,101,106 focus:top
+q1440.log.083	OK	0	kept	0 focus before destroy         E:focus [visible1 update0:0,0-0,0 G visible1 update0] | focus:child
+q1440.log.084	OK	0	kept	0 destroy                      E:show0,0 E:changing97 E:changed1897 E:unfocus(parent) E:destroy G:destroy | notify2,5 focus:parent
+q1440.log.085	OK	0	kept	0 create hidden                E:create E:size100,80 E:move11,21 [visible0 update0:0,0-0,0] | notify1,5 focus:parent
+q1440.log.086	OK	0	kept	0 SetWindowPos shows it        E:changing57 E:ncpaint E:erase E:changed1857 [visible1 update1:0,0-100,80] E:paint0,0-100,80 | focus:parent
+q1440.log.087	OK	0	kept	0 cursor over it               [visible1 update0:0,0-0,0] | focus:parent
+q1440.log.088	OK	0	kept	0 moved under the cursor       E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] | focus:parent
+q1440.log.089	OK	0	kept	FAIL D:\a\Titania\Titania\tools\win_probe\embedded_paint.inc:221: moved under the cursor, other thread:
+q1440.log.090	OK	0	kept	   got  E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] 
+q1440.log.091	OK	0	kept	   want E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] E:mouse57,47  (error 0)
+q1440.log.092	OK	0	kept	0 destroy                      E:show0,0 E:changing97 E:changed1897 E:destroy | notify2,5 focus:parent
+q1440.log.093	OK	0	kept	0 top-level window             [visible1 update0:0,0-0,0] | focus:parent
+q1440.log.094	OK	0	kept	0 SetParent                    E:show0,0 E:changing97 E:changed20001897 E:changing5 E:changed80d E:move10,20 E:show1,0 E:changing57 E:ncpaint E:erase E:changed1857 [visible1 update1:0,0-100,80] E:paint0,0-100,80 | focus:parent
+q1440.log.095	OK	0	kept	0 destroy                      E:show0,0 E:changing97 E:changed1897 E:destroy | notify2,0 focus:parent
+q1440.log.096	OK	0	kept	0 top-level window 2           [visible1 update0:0,0-0,0] | focus:top
+q1440.log.097	OK	0	kept	0 SetParent, parent hidden     E:show0,0 E:changing97 E:changed20001897 E:changing5 E:changed80d E:move10,20 E:show1,0 [visible0 update0:0,0-0,0] | focus:top
+q1440.log.098	OK	0	kept	0 parent shown 2               E:ncpaint E:erase E:paint0,0-100,80 [visible1 update0:0,0-0,0] | focus:top
+q1440.log.099	OK	0	kept	0 parent destroyed             E:destroy | focus:top
+q1440.log.100	OK	0	kept	1 create visible               E:create E:size100,80 E:move11,21 E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80 | notify1,5 focus:top
+q1440.log.101	OK	0	kept	1 hide                         E:show0,0 E:changing97 E:changed1897 [visible0 update0:0,0-0,0] | focus:top
+q1440.log.102	OK	0	kept	1 show                         E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80 | focus:top
+q1440.log.103	OK	0	kept	1 resize                       E:changing16 E:changed1016 E:size120,90 [visible1 update1:0,0-120,90] E:ncpaint E:erase E:paint0,0-120,90 | focus:top
+q1440.log.104	OK	0	kept	1 move                         E:changing15 E:changed815 E:move31,41 [visible1 update0:0,0-0,0] | focus:top
+q1440.log.105	OK	0	kept	1 maximise                     E:changing8020 E:changed8024 E:move0,0 E:size300,200 [visible1 update1:0,0-300,200] E:ncpaint E:erase E:paint0,0-300,200 | focus:top
+q1440.log.106	OK	0	kept	1 restore from maximised       E:changing8020 E:changed8024 E:move31,41 E:size120,90 [visible1 update1:0,0-120,90] E:ncpaint E:paint0,0-0,0 | focus:top
+q1440.log.107	OK	0	kept	1 minimise                     E:changing8174 E:changed8134 E:move0,172 E:size0,0 [visible1 update1:0,0-0,0] E:ncpaint E:paint0,0-0,0 | focus:top
+q1440.log.108	OK	0	kept	1 restore from minimised       E:changing8120 E:changed8124 E:move31,41 E:size120,90 E:focus [visible1 update1:0,0-120,90] E:ncpaint E:erase E:paint0,0-120,90 | focus:child
+q1440.log.109	OK	0	kept	1 focus                        E:unfocus E:focus [visible1 update0:0,0-0,0] | focus:child
+q1440.log.110	OK	0	kept	1 hide with the focus          E:show0,0 E:changing97 E:changed1897 E:unfocus(parent) [visible0 update0:0,0-0,0] | focus:parent
+q1440.log.111	OK	0	kept	1 show again                   E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-120,90] E:ncpaint E:erase E:paint0,0-120,90 | focus:parent
+q1440.log.112	OK	0	kept	1 focus again                  E:focus [visible1 update0:0,0-0,0] | focus:child
+q1440.log.113	OK	0	kept	1 minimise with the focus      E:unfocus(parent) E:changing8174 E:changed8134 E:move0,172 E:size0,0 [visible1 update1:0,0-0,0] E:ncpaint E:paint0,0-0,0 | focus:parent
+q1440.log.114	OK	0	kept	1 restore again                E:changing8120 E:changed8124 E:move31,41 E:size120,90 E:focus [visible1 update1:0,0-120,90] E:ncpaint E:erase E:paint0,0-120,90 | focus:child
+q1440.log.115	OK	0	kept	1 grandchild                   G:create G:size40,30 G:move5,6 G:show1,0 G:changing57 E:erase G:ncpaint G:erase G:changed1857 [visible1 update1:5,6-45,36 G visible1 update1] E:paint0,0-0,0 G:paint0,0-40,30 | focus:child
+q1440.log.116	OK	0	kept	1 parent hidden                [visible0 update0:0,0-0,0 G visible0 update0] | focus:child
+q1440.log.117	OK	0	kept	1 invalidated, parent hidden   [visible0 update0:0,0-0,0 G visible0 update0] | focus:child
+q1440.log.118	OK	0	kept	1 hide, parent hidden          E:show0,0 E:unfocus(parent) [visible0 update0:0,0-0,0 G visible0 update0] | focus:parent
+q1440.log.119	OK	0	kept	1 show, parent hidden          E:show1,0 [visible0 update0:0,0-0,0 G visible0 update0] | focus:parent
+q1440.log.120	OK	0	kept	1 parent shown                 E:ncpaint E:erase E:paint0,0-120,90 G:ncpaint G:erase G:paint0,0-40,30 [visible1 update0:0,0-0,0 G visible1 update0] | focus:parent
+q1440.log.121	OK	0	kept	1 top-level hidden             [visible0 update0:0,0-0,0 G visible0 update0] | focus:none
+q1440.log.122	OK	0	kept	1 top-level shown              E:ncpaint E:erase E:paint0,0-120,90 G:ncpaint G:erase G:paint0,0-40,30 [visible1 update0:0,0-0,0 G visible1 update0] | focus:top
+q1440.log.123	OK	0	kept	1 minimised                    [visible1 update0:0,0-0,0 G visible1 update0] | focus:none
+q1440.log.124	OK	0	kept	1 restored                     E:ncpaint E:erase E:paint0,0-120,90 G:ncpaint G:erase G:paint0,0-40,30 [visible1 update0:0,0-0,0 G visible1 update0] | focus:top
+q1440.log.125	OK	0	kept	1 parent moved                 [visible1 update0:0,0-0,0 G visible1 update0] | focus:top
+q1440.log.126	OK	0	kept	1 parent resized               [visible1 update0:0,0-0,0 G visible1 update0] | focus:top
+q1440.log.127	OK	0	kept	1 click                        E:down60,50 [visible1 update0:0,0-0,0 G visible1 update0] | parent:notify201,91,91 top:notify201,101,106 focus:top
+q1440.log.128	OK	0	kept	1 focus before destroy         E:focus [visible1 update0:0,0-0,0 G visible1 update0] | focus:child
+q1440.log.129	OK	0	kept	1 destroy                      E:show0,0 E:changing97 E:changed1897 E:unfocus(parent) E:destroy G:destroy | notify2,5 focus:parent
+q1440.log.130	OK	0	kept	1 create hidden                E:create E:size100,80 E:move11,21 [visible0 update0:0,0-0,0] | notify1,5 focus:parent
+q1440.log.131	OK	0	kept	1 SetWindowPos shows it        E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80 | focus:parent
+q1440.log.132	OK	0	kept	1 cursor over it               [visible1 update0:0,0-0,0] | focus:parent
+q1440.log.133	OK	0	kept	1 moved under the cursor       E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] E:mouse57,47 | focus:parent
+q1440.log.134	OK	0	kept	FAIL D:\a\Titania\Titania\tools\win_probe\embedded_paint.inc:223: moved under the cursor: a child of another process differs from one of this process:
+q1440.log.135	OK	0	kept	   got  E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] E:mouse57,47 
+q1440.log.136	OK	0	kept	   want E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0]  (error 0)
+q1440.log.137	OK	0	kept	1 destroy                      E:show0,0 E:changing97 E:changed1897 E:destroy | notify2,5 focus:parent
+q1440.log.138	OK	0	kept	1 top-level window             [visible1 update0:0,0-0,0] | focus:parent
+q1440.log.139	OK	0	kept	1 SetParent                    E:show0,0 E:changing97 E:changed20001897 E:changing5 E:changed80d E:move10,20 E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80 | focus:parent
+q1440.log.140	OK	0	kept	1 destroy                      E:show0,0 E:changing97 E:changed1897 E:destroy | notify2,0 focus:parent
+q1440.log.141	OK	0	kept	1 top-level window 2           [visible1 update0:0,0-0,0] | focus:top
+q1440.log.142	OK	0	kept	1 SetParent, parent hidden     E:show0,0 E:changing97 E:changed20001897 E:changing5 E:changed80d E:move10,20 E:show1,0 [visible0 update0:0,0-0,0] | focus:top
+q1440.log.143	OK	0	kept	1 parent shown 2               E:ncpaint E:erase E:paint0,0-100,80 [visible1 update0:0,0-0,0] | focus:top
+q1440.log.144	OK	0	kept	1 parent destroyed             E:destroy | focus:top
+q1440.log.145	OK	0	kept	1 create visible               E:create E:size100,80 E:move11,21 E:show1,0 E:changing57 E:ncpaint E:erase E:changed1857 [visible1 update1:0,0-100,80] E:paint0,0-100,80 | notify1,5 focus:top
+q1440.log.146	OK	0	kept	FAIL D:\a\Titania\Titania\tools\win_probe\embedded_paint.inc:221: create visible, other process:
+q1440.log.147	OK	0	kept	   got  E:create E:size100,80 E:move11,21 E:show1,0 E:changing57 E:ncpaint E:erase E:changed1857 [visible1 update1:0,0-100,80] E:paint0,0-100,80 
+q1440.log.148	OK	0	kept	   want E:create E:size100,80 E:move11,21 E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80  (error 0)
+q1440.log.149	OK	0	kept	1 hide                         E:show0,0 E:changing97 E:changed1897 [visible0 update0:0,0-0,0] | focus:top
+q1440.log.150	OK	0	kept	1 show                         E:show1,0 E:changing57 E:ncpaint E:erase E:changed1857 [visible1 update1:0,0-100,80] E:paint0,0-100,80 | focus:top
+q1440.log.151	OK	0	kept	FAIL D:\a\Titania\Titania\tools\win_probe\embedded_paint.inc:221: show, other process:
+q1440.log.152	OK	0	kept	   got  E:show1,0 E:changing57 E:ncpaint E:erase E:changed1857 [visible1 update1:0,0-100,80] E:paint0,0-100,80 
+q1440.log.153	OK	0	kept	   want E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80  (error 0)
+q1440.log.154	OK	0	kept	1 resize                       E:changing16 E:ncpaint E:erase E:changed1016 E:size120,90 [visible1 update1:0,0-120,90] E:paint0,0-120,90 | focus:top
+q1440.log.155	OK	0	kept	FAIL D:\a\Titania\Titania\tools\win_probe\embedded_paint.inc:221: resize, other process:
+q1440.log.156	OK	0	kept	   got  E:changing16 E:ncpaint E:erase E:changed1016 E:size120,90 [visible1 update1:0,0-120,90] E:paint0,0-120,90 
+q1440.log.157	OK	0	kept	   want E:changing16 E:changed1016 E:size120,90 [visible1 update1:0,0-120,90] E:ncpaint E:erase E:paint0,0-120,90  (error 0)
+q1440.log.158	OK	0	kept	1 move                         E:changing15 E:changed815 E:move31,41 [visible1 update0:0,0-0,0] | focus:top
+q1440.log.159	OK	0	kept	1 maximise                     E:changing8020 E:ncpaint E:erase E:changed8024 E:move0,0 E:size300,200 [visible1 update1:0,0-300,200] E:paint0,0-300,200 | focus:top
+q1440.log.160	OK	0	kept	1 restore from maximised       E:changing8020 E:ncpaint E:erase E:changed8024 E:move31,41 E:size120,90 [visible1 update0:0,0-0,0] | focus:top
+q1440.log.161	OK	0	kept	1 minimise                     E:changing8174 E:ncpaint E:changed8134 E:move0,172 E:size0,0 [visible1 update1:0,0-0,0] E:paint0,0-0,0 | focus:top
+q1440.log.162	OK	0	kept	1 restore from minimised       E:changing8120 E:ncpaint E:erase E:changed8124 E:move31,41 E:size120,90 E:focus [visible1 update1:0,0-120,90] E:paint0,0-120,90 | focus:child
+q1440.log.163	OK	0	kept	1 focus                        E:unfocus E:focus [visible1 update0:0,0-0,0] | focus:child
+q1440.log.164	OK	0	kept	1 hide with the focus          E:show0,0 E:changing97 E:changed1897 E:unfocus(parent) [visible0 update0:0,0-0,0] | focus:parent
+q1440.log.165	OK	0	kept	1 show again                   E:show1,0 E:changing57 E:ncpaint E:erase E:changed1857 [visible1 update1:0,0-120,90] E:paint0,0-120,90 | focus:parent
+q1440.log.166	OK	0	kept	1 focus again                  E:focus [visible1 update0:0,0-0,0] | focus:child
+q1440.log.167	OK	0	kept	1 minimise with the focus      E:unfocus(parent) E:changing8174 E:ncpaint E:changed8134 E:move0,172 E:size0,0 [visible1 update1:0,0-0,0] E:paint0,0-0,0 | focus:parent
+q1440.log.168	OK	0	kept	1 restore again                E:changing8120 E:ncpaint E:erase E:changed8124 E:move31,41 E:size120,90 E:focus [visible1 update1:0,0-120,90] E:paint0,0-120,90 | focus:child
+q1440.log.169	OK	0	kept	1 grandchild                   G:create G:size40,30 G:move5,6 G:show1,0 G:changing57 E:erase G:ncpaint G:erase G:changed1857 [visible1 update1:5,6-45,36 G visible1 update1] E:paint0,0-0,0 G:paint0,0-40,30 | focus:child
+q1440.log.170	OK	0	kept	1 parent hidden                [visible0 update0:0,0-0,0 G visible0 update0] | focus:child
+q1440.log.171	OK	0	kept	1 invalidated, parent hidden   [visible0 update0:0,0-0,0 G visible0 update0] | focus:child
+q1440.log.172	OK	0	kept	1 hide, parent hidden          E:show0,0 E:unfocus(parent) [visible0 update0:0,0-0,0 G visible0 update0] | focus:parent
+q1440.log.173	OK	0	kept	1 show, parent hidden          E:show1,0 [visible0 update0:0,0-0,0 G visible0 update0] | focus:parent
+q1440.log.174	OK	0	kept	1 parent shown                 E:ncpaint E:erase E:paint0,0-120,90 G:ncpaint G:erase G:paint0,0-40,30 [visible1 update0:0,0-0,0 G visible1 update0] | focus:parent
+q1440.log.175	OK	0	kept	1 top-level hidden             [visible0 update0:0,0-0,0 G visible0 update0] | focus:none
+q1440.log.176	OK	0	kept	1 top-level shown              E:ncpaint E:erase E:paint0,0-120,90 G:ncpaint G:erase G:paint0,0-40,30 [visible1 update0:0,0-0,0 G visible1 update0] | focus:top
+q1440.log.177	OK	0	kept	1 minimised                    [visible1 update0:0,0-0,0 G visible1 update0] | focus:none
+q1440.log.178	OK	0	kept	1 restored                     E:ncpaint E:erase E:paint0,0-120,90 G:ncpaint G:erase G:paint0,0-40,30 [visible1 update0:0,0-0,0 G visible1 update0] | focus:top
+q1440.log.179	OK	0	kept	1 parent moved                 [visible1 update0:0,0-0,0 G visible1 update0] | focus:top
+q1440.log.180	OK	0	kept	1 parent resized               [visible1 update0:0,0-0,0 G visible1 update0] | focus:top
+q1440.log.181	OK	0	kept	1 click                        E:down60,50 [visible1 update0:0,0-0,0 G visible1 update0] | parent:notify201,91,91 top:notify201,101,106 focus:top
+q1440.log.182	OK	0	kept	1 focus before destroy         E:focus [visible1 update0:0,0-0,0 G visible1 update0] | focus:child
+q1440.log.183	OK	0	kept	1 destroy                      E:show0,0 E:changing97 E:changed1897 E:unfocus(parent) E:destroy G:destroy | notify2,5 focus:parent
+q1440.log.184	OK	0	kept	1 create hidden                E:create E:size100,80 E:move11,21 [visible0 update0:0,0-0,0] | notify1,5 focus:parent
+q1440.log.185	OK	0	kept	1 SetWindowPos shows it        E:changing57 E:ncpaint E:erase E:changed1857 [visible1 update1:0,0-100,80] E:paint0,0-100,80 | focus:parent
+q1440.log.186	OK	0	kept	1 cursor over it               [visible1 update0:0,0-0,0] | focus:parent
+q1440.log.187	OK	0	kept	1 moved under the cursor       E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] E:mouse57,47 | focus:parent
+q1440.log.188	OK	0	kept	FAIL D:\a\Titania\Titania\tools\win_probe\embedded_paint.inc:223: moved under the cursor: a child of another process differs from one of this process:
+q1440.log.189	OK	0	kept	   got  E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] E:mouse57,47 
+q1440.log.190	OK	0	kept	   want E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0]  (error 0)
+q1440.log.191	OK	0	kept	1 destroy                      E:show0,0 E:changing97 E:changed1897 E:destroy | notify2,5 focus:parent
+q1440.log.192	OK	0	kept	1 top-level window             [visible1 update0:0,0-0,0] | focus:parent
+q1440.log.193	OK	0	kept	1 SetParent                    E:show0,0 E:changing97 E:changed20001897 E:changing5 E:changed80d E:move10,20 E:show1,0 E:changing57 E:ncpaint E:erase E:changed1857 [visible1 update1:0,0-100,80] E:paint0,0-100,80 | focus:parent
+q1440.log.194	OK	0	kept	1 destroy                      E:show0,0 E:changing97 E:changed1897 E:destroy | notify2,0 focus:parent
+q1440.log.195	OK	0	kept	1 top-level window 2           [visible1 update0:0,0-0,0] | focus:top
+q1440.log.196	OK	0	kept	1 SetParent, parent hidden     E:show0,0 E:changing97 E:changed20001897 E:changing5 E:changed80d E:move10,20 E:show1,0 [visible0 update0:0,0-0,0] | focus:top
+q1440.log.197	OK	0	kept	1 parent shown 2               E:ncpaint E:erase E:paint0,0-100,80 [visible1 update0:0,0-0,0] | focus:top
+q1440.log.198	OK	0	kept	1 parent destroyed             E:destroy | focus:top
+q1440.log.199	OK	0	kept	3 create                       G:create G:size40,30 G:move5,6 G:show1,0 G:changing57 G:ncpaint G:erase G:changed1857 G:paint0,0-40,30 
+q1440.log.200	OK	0	kept	3 parent hidden                
+q1440.log.201	OK	0	kept	3 parent shown                 G:ncpaint G:erase G:paint0,0-40,30 
+q1440.log.202	OK	0	kept	3 top-level hidden             
+q1440.log.203	OK	0	kept	3 top-level shown              G:ncpaint G:erase G:paint0,0-40,30 
+q1440.log.204	OK	0	kept	3 child hidden                 
+q1440.log.205	OK	0	kept	3 child shown                  G:ncpaint G:erase G:paint0,0-40,30 
+q1440.log.206	OK	0	kept	10 failures
+q1440.log.end	INFO	-	-	starts=1

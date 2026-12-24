@@ -1,0 +1,56 @@
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x86'
+sweep429_oracle.c
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x86'
+
+D:\a\Titania\Titania>rem x86 x64 or x86, out\bin\sweep429\x86 the folder of the oracle: the programs made here before, and the same source with cl 
+
+D:\a\Titania\Titania>set R=tools\win_probe\run27 
+
+D:\a\Titania\Titania>set B=64 
+
+D:\a\Titania\Titania>if "x86" == "x86" set B=32 
+
+D:\a\Titania\Titania>set O=out\bin\sweep429\x86\x27_32 
+
+D:\a\Titania\Titania>mkdir out\bin\sweep429\x86\x27_32 
+
+D:\a\Titania\Titania>copy /y tools\win_probe\run27\x27_32\clang_*.exe out\bin\sweep429\x86\x27_32 
+tools\win_probe\run27\x27_32\clang_a_msvcrt.exe
+tools\win_probe\run27\x27_32\clang_a_vcruntime.exe
+tools\win_probe\run27\x27_32\clang_sc_msvcrt.exe
+tools\win_probe\run27\x27_32\clang_sc_vcruntime.exe
+        4 file(s) copied.
+
+D:\a\Titania\Titania>set C=cl /nologo /O2 /GS- /std:c++17 /DREALCL tools\win_probe\run27\eh27.cpp 
+
+D:\a\Titania\Titania>set L=/link /nodefaultlib /entry:start /subsystem:console kernel32.lib user32.lib tools\win_probe\run27\msvcrt32.lib 
+
+D:\a\Titania\Titania>if "32" == "32" goto x86 
+
+D:\a\Titania\Titania>set L=/link /nodefaultlib /entry:start /subsystem:console kernel32.lib user32.lib tools\win_probe\run27\msvcrt32.lib /safeseh:no "/alternatename:??_7type_info@@6B@=_tivt" 
+
+D:\a\Titania\Titania>cl /nologo /O2 /GS- /std:c++17 /DREALCL tools\win_probe\run27\eh27.cpp /EHsc /MD /Fe:out\bin\sweep429\x86\x27_32\cl_sc_vcruntime.exe user32.lib 
+eh27.cpp
+D:\a\Titania\Titania\tools\win_probe\run27\eh27.cpp(40) : warning C4722: 'DThrow::~DThrow': destructor never returns, potential memory leak
+
+D:\a\Titania\Titania>cl /nologo /O2 /GS- /std:c++17 /DREALCL tools\win_probe\run27\eh27.cpp /EHa /MD /Fe:out\bin\sweep429\x86\x27_32\cl_a_vcruntime.exe user32.lib 
+eh27.cpp
+D:\a\Titania\Titania\tools\win_probe\run27\eh27.cpp(40) : warning C4722: 'DThrow::~DThrow': destructor never returns, potential memory leak
+
+D:\a\Titania\Titania>cl /nologo /O2 /GS- /std:c++17 /DREALCL tools\win_probe\run27\eh27.cpp /EHsc /DMSVCRT_DLL /Fe:out\bin\sweep429\x86\x27_32\cl_sc_msvcrt.exe /link /nodefaultlib /entry:start /subsystem:console kernel32.lib user32.lib tools\win_probe\run27\msvcrt32.lib /safeseh:no "/alternatename:??_7type_info@@6B@=_tivt" 
+eh27.cpp
+D:\a\Titania\Titania\tools\win_probe\run27\eh27.cpp(40) : warning C4722: 'DThrow::~DThrow': destructor never returns, potential memory leak
+
+D:\a\Titania\Titania>cl /nologo /O2 /GS- /std:c++17 /DREALCL tools\win_probe\run27\eh27.cpp /EHa /DMSVCRT_DLL /Fe:out\bin\sweep429\x86\x27_32\cl_a_msvcrt.exe /link /nodefaultlib /entry:start /subsystem:console kernel32.lib user32.lib tools\win_probe\run27\msvcrt32.lib /safeseh:no "/alternatename:??_7type_info@@6B@=_tivt" 
+eh27.cpp
+D:\a\Titania\Titania\tools\win_probe\run27\eh27.cpp(40) : warning C4722: 'DThrow::~DThrow': destructor never returns, potential memory leak
+
+D:\a\Titania\Titania>exit /b 0 

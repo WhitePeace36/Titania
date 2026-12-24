@@ -1,0 +1,5 @@
+q1440.locale.msvcrt.LC_NUMERIC_and_LC_TIME
+q1440.locale.msvcrt.the_same_category
+q1440.locale.ucrtbase.the_same_category
+q1440.recalloc.realloc.NULL.4x8
+q1440.recalloc.realloc.p.100x1000

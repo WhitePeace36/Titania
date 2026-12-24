@@ -1,0 +1,162 @@
+#oracle v2 suite=q1440tests3 ptr=4 groups=2
+q1440.tests_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.tests_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.tests_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.tests_env.end	INFO	-	-	starts=1
+q1440.run.setup	INFO	-	-	programs=1
+q1440.run.iocp	TIMEOUT	-	-	-
+q1440.run.syscall	OK	0xC0000005	-	fails=0 last=
+q1440.run.threads	OK	0xC0000005	-	fails=0 last=
+q1440.run.ntdll.fail_01	OK	-	-	FAIL line 1377: family == 3 
+q1440.run.ntdll.fail_02	OK	-	-	FAIL line 1384: family == 3 
+q1440.run.ntdll.fail_03	OK	-	-	NTDLL FAIL 
+q1440.run.ntdll	OK	0x00000001	-	fails=3 last=NTDLL FAIL 
+q1440.run.process	OK	0xC0000005	-	fails=0 last=
+q1440.run.files	OK	0xC0000005	-	fails=0 last=
+q1440.run.dirwatch.fail_01	OK	-	-	FAIL line 121: !GetQueuedCompletionStatus(port, &n, &key, &got, 2000) && got == &ov2 && GetLastError() == ERROR_OPERATION_ABORTED 
+q1440.run.dirwatch	OK	0x00000001	-	fails=1 last=FAIL line 121: !GetQueuedCompletionStatus(port, &n, &key, &got, 2000) && got == &ov2 && GetLastError() == ERROR_OPERATION_ABORTED 
+q1440.run.console	TIMEOUT	-	-	-
+q1440.run.avrt	OK	0xC0000005	-	fails=0 last=
+q1440.run.addrspace.fail_01	OK	-	-	FAIL line 69: dll is NULL 
+q1440.run.addrspace.fail_02	OK	-	-	FAIL line 130: VirtualAlloc((void *)(max_addr + 1), 0x10000, MEM_RESERVE, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_03	OK	-	-	FAIL line 135: VirtualAlloc((void *)a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_04	OK	-	-	FAIL line 135: VirtualAlloc((void *)a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_05	OK	-	-	FAIL line 135: VirtualAlloc((void *)a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_06	OK	-	-	FAIL line 135: VirtualAlloc((void *)a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_07	OK	-	-	FAIL line 135: VirtualAlloc((void *)a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_08	OK	-	-	FAIL line 135: VirtualAlloc((void *)a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_09	OK	-	-	FAIL line 135: VirtualAlloc((void *)a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_10	OK	-	-	FAIL line 135: VirtualAlloc((void *)a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_11	OK	-	-	FAIL line 135: VirtualAlloc((void *)a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_12	OK	-	-	FAIL line 135: VirtualAlloc((void *)a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_13	OK	-	-	FAIL line 135: VirtualAlloc((void *)a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_14	OK	-	-	FAIL line 135: VirtualAlloc((void *)a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_15	OK	-	-	FAIL line 135: VirtualAlloc((void *)a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_16	OK	-	-	FAIL line 135: VirtualAlloc((void *)a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_17	OK	-	-	FAIL line 141: VirtualAlloc((void *)(max_addr + 1 - 0x10000), 0x20000, MEM_RESERVE, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_18	OK	-	-	FAIL line 150: pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC00000F0 
+q1440.run.addrspace.fail_19	OK	-	-	FAIL line 152: pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC00000F0 && b == beyond 
+q1440.run.addrspace.fail_20	OK	-	-	FAIL line 154: pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC00000F2 
+q1440.run.addrspace.fail_21	OK	-	-	FAIL line 158: VirtualAlloc(NULL, max_addr, MEM_RESERVE, PAGE_NOACCESS) == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY 
+q1440.run.addrspace.fail_22	OK	-	-	FAIL line 187: MapViewOfFileEx(sec, FILE_MAP_WRITE, 0, 0, 0, (void *)(max_addr + 1 - 0x10000)) == NULL && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_23	OK	-	-	FAIL line 192: pNtMapViewOfSection(sec, self, &b, 0, 0, NULL, &n, 1, 0, PAGE_READWRITE) == (NTSTATUS)0xC00000F1 && b == beyond 
+q1440.run.addrspace.fail_24	OK	-	-	FAIL line 200: VirtualQuery((void *)(max_addr + 1), &mi, sizeof mi) == sizeof mi && mi.BaseAddress == (void *)(max_addr + 1) && mi.RegionSize == 0x10000 && mi.State == MEM_RESERVE && mi.Protect == 0 && mi.AllocationProtect == PAGE_NOACCESS && mi.Type == MEM_PRIVATE && mi.AllocationBase == mi.BaseAddress 
+q1440.run.addrspace.fail_25	OK	-	-	FAIL line 202: VirtualQuery((void *)(max_addr + 0x8000), &mi, sizeof mi) == sizeof mi && mi.BaseAddress == (void *)((max_addr + 0x8000) & ~(ULONG_PTR)0xFFF) && mi.RegionSize == 0x10000 - 0x8000 + 0x1000 && mi.AllocationBase == (void *)(max_addr + 1) 
+q1440.run.addrspace.fail_26	OK	-	-	FAIL line 206: VirtualQuery(beyond, &mi, sizeof mi) == 0 && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_27	OK	-	-	FAIL line 208: VirtualQuery(beyond + 0x10000000, &mi, sizeof mi) == 0 && GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.addrspace.fail_28	OK	-	-	FAIL line 69: dll is NULL 
+q1440.run.addrspace.fail_29	OK	-	-	ADDRSPACE FAIL (28) 
+q1440.run.addrspace	OK	0x00000001	-	fails=29 last=ADDRSPACE FAIL (28) 
+q1440.run.oleaut32	OK	0xC0000005	-	fails=0 last=
+q1440.run.shlwapi	OK	0xC0000005	-	fails=0 last=
+q1440.run.p4_win32u_458	OK	0xC0000005	-	fails=0 last=
+q1440.run.guardrail_burndown_608	OK	0xC0000005	-	fails=0 last=
+q1440.run.audit_vm_seh.fail_01	OK	-	-	FAIL tests/audit_vm_seh.c:243: NtExtendSection(1 PiB): STATUS_DISK_FULL 0xc000000d (gle=0) 
+q1440.run.audit_vm_seh.fail_02	OK	-	-	FAIL tests/audit_vm_seh.c:251: NtExtendSection(smaller): 4096 (gle=0) 
+q1440.run.audit_vm_seh.fail_03	OK	-	-	FAIL tests/audit_vm_seh.c:271: CreateFileMapping(1 PiB): ERROR_DISK_FULL (gle=87) 
+q1440.run.audit_vm_seh	OK	0x00000001	-	fails=3 last=3 failures 
+q1440.run.wave_834	OK	0x00000000	-	fails=0 last=WAVE_834 OK 
+q1440.run.wave_841.fail_01	OK	-	-	FAIL line 88: getsockopt(t, SOL_SOCKET, SO_ERROR, (char *)&got, &sz) == 0 && got == 0 (gle=0 wsa=0) 
+q1440.run.wave_841	TIMEOUT	-	-	FAIL line 88: getsockopt(t, SOL_SOCKET, SO_ERROR, (char *)&got, &sz) == 0 && got == 0 (gle=0 wsa=0) 
+q1440.run.wave_887	OK	0xC0000005	-	fails=0 last=
+q1440.run.wave_905	OK	0x00000505	-	fails=0 last=
+q1440.run.wave_949	TIMEOUT	-	-	-
+q1440.run.wave_965	OK	0xC0000005	-	fails=0 last=
+q1440.run.wave_969	OK	0xC0000005	-	fails=0 last=
+q1440.run.wave_1354_arc_imm_apc_final.fail_01	OK	-	-	FAIL line 456: GetLastError() == ERROR_INVALID_HANDLE -- ImmUnlockClientImc on destroyed IMC sets ERROR_INVALID_HANDLE gle=0 
+q1440.run.wave_1354_arc_imm_apc_final.fail_02	OK	-	-	FAIL line 722: g_dd_other_thread_ok == 1 -- SIB5B-15 g_lock was NOT held during Flip's surf_release 
+q1440.run.wave_1354_arc_imm_apc_final	OK	0xC0000005	-	fails=2 last=FAIL line 722: g_dd_other_thread_ok == 1 -- SIB5B-15 g_lock was NOT held during Flip's surf_release 
+q1440.run.wave_1396_sib_recmutex_fl	TIMEOUT	-	-	-
+q1440.run.wave_1298_wait_monotonic.fail_01	OK	-	-	  FAIL NtRemoveIoCompletion(20) iter 1: st=0x102 dt=16 dqpc=255642 
+q1440.run.wave_1298_wait_monotonic.fail_02	OK	-	-	  FAIL GetOverlappedResultEx(15, TRUE) iter 0: ok=1 gle=997 dt=0 dqpc=38 
+q1440.run.wave_1298_wait_monotonic.fail_03	OK	-	-	WAVE_1298_WAIT_MONOTONIC FAIL (2) 
+q1440.run.wave_1298_wait_monotonic	OK	0x00000001	-	fails=3 last=WAVE_1298_WAIT_MONOTONIC FAIL (2) 
+q1440.run.wave_1028_audit29_31.fail_01	OK	-	-	FAIL line 199: wglGetCurrentContext() == NULL 
+q1440.run.wave_1028_audit29_31.fail_02	OK	-	-	FAIL line 202: wglMakeCurrent(NULL, NULL) 
+q1440.run.wave_1028_audit29_31	TIMEOUT	-	-	FAIL line 202: wglMakeCurrent(NULL, NULL) 
+q1440.run.wave_1040_sweep81_82.fail_01	OK	-	-	FAIL tests/wave_1040_sweep81_82.c:65: MEM_RESET_UNDO of a reserved page (gle=170) 
+q1440.run.wave_1040_sweep81_82.fail_02	OK	-	-	FAIL tests/wave_1040_sweep81_82.c:71: MEM_RESET_UNDO takes any protection (gle=170) 
+q1440.run.wave_1040_sweep81_82.fail_03	OK	-	-	FAIL tests/wave_1040_sweep81_82.c:74: MEM_RESET_UNDO of a PAGE_NOACCESS page (gle=170) 
+q1440.run.wave_1040_sweep81_82.fail_04	OK	-	-	FAIL tests/wave_1040_sweep81_82.c:281: {2, 100, 3, 0} (gle=14007) 
+q1440.run.wave_1040_sweep81_82.fail_05	OK	-	-	FAIL tests/wave_1040_sweep81_82.c:327: a singular matrix (gle=0) 
+q1440.run.wave_1040_sweep81_82.fail_06	OK	-	-	WAVE_1040 FAILED (5) 
+q1440.run.wave_1040_sweep81_82	OK	0x00000001	-	fails=6 last=WAVE_1040 FAILED (5) 
+q1440.run.wave_1063_wine_conf_http_wic.fail_01	OK	-	-	FAIL line 102: !legal(L"gmail.com", L"gmail.co.uk") && GetLastError() == ERROR_INVALID_PARAMETER (error 3735928559) 
+q1440.run.wave_1063_wine_conf_http_wic.fail_02	OK	-	-	FAIL line 184: qdw(req, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == ~0u (error 0) 
+q1440.run.wave_1063_wine_conf_http_wic.fail_03	OK	-	-	FAIL line 185: qdw(con, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == ~0u (error 0) 
+q1440.run.wave_1063_wine_conf_http_wic.fail_04	OK	-	-	FAIL line 186: qdw(ses, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == ~0u (error 0) 
+q1440.run.wave_1063_wine_conf_http_wic.fail_05	OK	-	-	FAIL line 190: qdw(con, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == ~0u (error 0) 
+q1440.run.wave_1063_wine_conf_http_wic.fail_06	OK	-	-	FAIL line 192: qdw(ses, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == 48880 (error 0) 
+q1440.run.wave_1063_wine_conf_http_wic.fail_07	OK	-	-	FAIL line 268: !bad (error 0) 
+q1440.run.wave_1063_wine_conf_http_wic.fail_08	OK	-	-	FAIL line 308: WinHttpQueryHeaders(req, WINHTTP_QUERY_RAW_HEADERS_CRLF, NULL, buf, &sz, NULL) && !wcscmp(buf, L"HTTP/1.1 200 OK\r\nServer: t\r\nSpaceAfterHdr: bad\r\nTight: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") (error 0) 
+q1440.run.wave_1063_wine_conf_http_wic.fail_09	OK	-	-	WAVE_1063 FAILED (8) 
+q1440.run.wave_1063_wine_conf_http_wic	OK	0x00000001	-	fails=9 last=WAVE_1063 FAILED (8) 
+q1440.run.wave_1066_sweep85_86_core.fail_01	OK	-	-	FAIL line 66: allocated after freeing two units 262144 
+q1440.run.wave_1066_sweep85_86_core.fail_02	OK	-	-	FAIL line 97: by path, 2 chars 24 
+q1440.run.wave_1066_sweep85_86_core.fail_03	OK	-	-	FAIL line 179: file index stream 267 
+q1440.run.wave_1066_sweep85_86_core.fail_04	OK	-	-	FAIL line 246: TMP="": 1 
+q1440.run.wave_1066_sweep85_86_core.fail_05	OK	-	-	FAIL line 247: TMP="", no buffer 
+q1440.run.wave_1066_sweep85_86_core.fail_06	OK	-	-	FAIL line 329: WerGetFlags(self) 
+q1440.run.wave_1066_sweep85_86_core.fail_07	OK	-	-	WAVE_1066 FAILED (6) 
+q1440.run.wave_1066_sweep85_86_core	OK	0x00000001	-	fails=7 last=WAVE_1066 FAILED (6) 
+q1440.run.wave_1167_wayland_u32_gdi_clip_repeat.fail_01	OK	-	-	FAIL tests/wave_1167_wayland_u32_gdi_clip_repeat.c:361: GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.wave_1167_wayland_u32_gdi_clip_repeat.fail_02	OK	-	-	FAIL tests/wave_1167_wayland_u32_gdi_clip_repeat.c:364: GetLastError() == ERROR_INVALID_PARAMETER 
+q1440.run.wave_1167_wayland_u32_gdi_clip_repeat.fail_03	OK	-	-	FAIL tests/wave_1167_wayland_u32_gdi_clip_repeat.c:379: !ExtTextOutW(hdc, 0, 0, 0, (const RECT *)bad, L"hi", 2, NULL) 
+q1440.run.wave_1167_wayland_u32_gdi_clip_repeat	OK	0xC0000005	-	fails=3 last=FAIL tests/wave_1167_wayland_u32_gdi_clip_repeat.c:379: !ExtTextOutW(hdc, 0, 0, 0, (const RECT *)bad, L"hi", 2, NULL) 
+q1440.run.wave_1223_wineism_ui_com	OK	0xC0000005	-	fails=0 last=
+q1440.run.wave_1274_ioctl_steam_sibs.fail_01	OK	-	-	FAIL line 135 (g_apc_hits == 1 && g_apc_ctx == (void *)(ULONG_PTR)0x1111 && g_apc_iosb == &io && g_apc_st == (NTSTATUS)0x80000005 && g_apc_info == 20): PIPE_PEEK overflow APC hits=1 ctx=00001111 st=0x80000005 info=0 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_02	OK	-	-	FAIL line 162 (g_apc_hits == 1 && g_apc_ctx == (void *)(ULONG_PTR)0x2222 && g_apc_st == (NTSTATUS)0x80000005 && g_apc_info == 4): PIPE_TRANSCEIVE overflow APC hits=1 ctx=00002222 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_03	OK	-	-	FAIL line 176 (WaitForSingleObject(ev, 0) == WAIT_TIMEOUT): NT_ERROR left Event signaled 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_04	OK	-	-	FAIL line 178 (g_apc_hits == 0 && io.Information == 0x777): NT_ERROR APC=0 info=0 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_05	OK	-	-	FAIL line 207 (st == (NTSTATUS)0x80000005 && io.Status == (NTSTATUS)0x80000005 && io.Information == 4): diskdev NT overflow st=0x80000005 info=2 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_06	OK	-	-	FAIL line 282 (st == (NTSTATUS)0x80000005 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0): diskdev skip-on-success NT overflow 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_07	OK	-	-	FAIL line 285 (!gq && GetLastError() == ERROR_MORE_DATA && key == (ULONG_PTR)0xCAFE && pov == (OVERLAPPED *)(ULONG_PTR)0x4203 && bytes == 4): diskdev NT overflow GQCS ok=0 err=234 key=cafe pov=00004203 bytes=2 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_08	OK	-	-	FAIL line 298 (!ok && GetLastError() == ERROR_MORE_DATA && got == 4): diskdev Win32 overflow ok=0 err=997 got=2 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_09	OK	-	-	FAIL line 300 ((DWORD)ov.Internal == 0x80000005u && ov.InternalHigh == 4 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0): diskdev Win32 overflow ov Internal=0x80000005 High=2 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_10	OK	-	-	FAIL line 304 (!gq && GetLastError() == ERROR_MORE_DATA && key == (ULONG_PTR)0xCAFE && pov == &ov && bytes == 4): diskdev Win32 overflow GQCS ok=0 err=234 pov=005FF980 bytes=2 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_11	OK	-	-	FAIL line 349 (st == 0 && io.Status == 0 && io.Information == sizeof nout && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0): NSI NT IOCP st=0xc0000002 info=0 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_12	OK	-	-	FAIL line 352 (GetQueuedCompletionStatus(iocp, &bytes, &key, &pov, 0) && key == (ULONG_PTR)0xBEEF && pov == (OVERLAPPED *)(ULONG_PTR)0x5101 && bytes == sizeof nout): NSI GQCS key=0 pov=00000000 bytes=0 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_13	OK	-	-	FAIL line 365 (st == (NTSTATUS)0x80000005 && io.Status == (NTSTATUS)0x80000005 && io.Information == 4 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0): NSI NT overflow st=0xc0000002 info=0 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_14	OK	-	-	FAIL line 370 (!gq && GetLastError() == ERROR_MORE_DATA && key == (ULONG_PTR)0xBEEF && pov == (OVERLAPPED *)(ULONG_PTR)0x5103 && bytes == 4): NSI overflow GQCS ok=0 err=258 key=0 pov=00000000 bytes=0 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_15	OK	-	-	FAIL line 462 (!q1 && GetLastError() == ERROR_MORE_DATA && got == sizeof out1): QUERY_ALLOCATED_RANGES overflow ok=0 err=997 got=16 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_16	OK	-	-	FAIL line 481 (st == (NTSTATUS)0x80000005 && io.Status == (NTSTATUS)0x80000005 && io.Information == sizeof out1 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0): NtFsControlFile(QUERY_ALLOCATED_RANGES) st=0x00000103 info=16 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_17	OK	-	-	FAIL line 546 (!ok && GetLastError() == ERROR_MORE_DATA && got == 24): GET_REPARSE_POINT overflow ok=0 err=122 got=0 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_18	OK	-	-	FAIL line 548 ((DWORD)ov.Internal == 0x80000005u && ov.InternalHigh == 24 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0): GET_REPARSE_POINT ov Internal=0x103 High=0 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_19	OK	-	-	FAIL line 555 (!gq && GetLastError() == ERROR_MORE_DATA && key == (ULONG_PTR)0x7E9A && pov == &ov && bytes == 24): GET_REPARSE_POINT overflow GQCS ok=0 err=258 pov=00000000 bytes=0 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_20	OK	-	-	FAIL line 573 (st == (NTSTATUS)0x80000005 && io.Status == (NTSTATUS)0x80000005 && io.Information == 24 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0): NtFsControlFile(GET_REPARSE_POINT) st=0xc0000023 info=2000045088 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_21	OK	-	-	FAIL line 579 (!gq && GetLastError() == ERROR_MORE_DATA && key == (ULONG_PTR)0x7E9A && pov == (OVERLAPPED *)(ULONG_PTR)0x7101 && bytes == 24): NtFsControlFile(GET_REPARSE_POINT) GQCS ok=0 err=258 
+q1440.run.wave_1274_ioctl_steam_sibs.fail_22	OK	-	-	WAVE_1274_IOCTL_STEAM_SIBS FAIL (21) 
+q1440.run.wave_1274_ioctl_steam_sibs	OK	0x00000001	-	fails=22 last=WAVE_1274_IOCTL_STEAM_SIBS FAIL (21) 
+q1440.run.wave_1335_track4_pass4_opengl32	OK	0xC0000005	-	fails=0 last=
+q1440.run.wave_1392_h3e_core_scale.fail_01	OK	-	-	FAIL [tests/wave_1392_h3e_core_scale.c:554]: dirwatch deque drained all 60 ADDED events across small buffers (got=1) 
+q1440.run.wave_1392_h3e_core_scale.fail_02	OK	-	-	FAIL [tests/wave_1392_h3e_core_scale.c:706]: 600 local + 600 global atoms added 
+q1440.run.wave_1392_h3e_core_scale.fail_03	OK	-	-	FAIL [tests/wave_1392_h3e_core_scale.c:715]: case-insensitive O(1) FindAtom/GlobalFindAtom exact 
+q1440.run.wave_1392_h3e_core_scale.fail_04	OK	-	-	FAIL [tests/wave_1392_h3e_core_scale.c:716]: integer atoms preserved 
+q1440.run.wave_1392_h3e_core_scale.fail_05	OK	-	-	FAIL [tests/wave_1392_h3e_core_scale.c:734]: delete + free-slot reuse exact for local & global atoms 
+q1440.run.wave_1392_h3e_core_scale.fail_06	OK	-	-	FAIL [tests/wave_1392_h3e_core_scale.c:952]: initial default=100 index order [1,2,3] (got [2,1,3]) 
+q1440.run.wave_1392_h3e_core_scale.fail_07	OK	-	-	FAIL [tests/wave_1392_h3e_core_scale.c:955]: tx set default=300 
+q1440.run.wave_1392_h3e_core_scale.fail_08	OK	-	-	FAIL [tests/wave_1392_h3e_core_scale.c:958]: post-SetDefault=300 index order [1,3,2] (got [2,1,3]) 
+q1440.run.wave_1392_h3e_core_scale.fail_09	OK	-	-	FAIL [tests/wave_1392_h3e_core_scale.c:964]: post-rollback COL_DEFAULT index order [1,2,3] (got [2,1,3]) 
+q1440.run.wave_1392_h3e_core_scale	OK	0x00000001	-	fails=9 last=Checks: 80 passed, 9 failed 
+q1440.run.test_user32_win_msg_1434.fail_01	OK	-	-	FAIL tests/test_user32_win_msg_1434.c:286: clearing WPF_SETMINPOSITION did not move minimized child back 
+q1440.run.test_user32_win_msg_1434.fail_02	OK	-	-	FAIL tests/test_user32_win_msg_1434.c:299: SetWindowLong(GWL_STYLE) dropped WS_MINIMIZE 
+q1440.run.test_user32_win_msg_1434.fail_03	OK	-	-	FAIL tests/test_user32_win_msg_1434.c:354: ReleaseCapture should post WM_MOUSEMOVE 
+q1440.run.test_user32_win_msg_1434.fail_04	OK	-	-	FAIL tests/test_user32_win_msg_1434.c:361: FlashWindow state mismatch: 32768,0,0 
+q1440.run.test_user32_win_msg_1434.fail_05	OK	-	-	FAIL tests/test_user32_win_msg_1434.c:384: FindWindowEx(NULL, after, ...) missed message-only window 
+q1440.run.test_user32_win_msg_1434.fail_06	OK	-	-	FAIL tests/test_user32_win_msg_1434.c:415: HWND_BROADCAST SendMessageCallback should not dispatch synchronously 
+q1440.run.test_user32_win_msg_1434.fail_07	OK	-	-	FAIL tests/test_user32_win_msg_1434.c:416: QS_SENDMESSAGE not set 
+q1440.run.test_user32_win_msg_1434.fail_08	OK	-	-	FAIL tests/test_user32_win_msg_1434.c:482: BeginPaint(NULL) err=998 
+q1440.run.test_user32_win_msg_1434.fail_09	OK	-	-	FAIL tests/test_user32_win_msg_1434.c:515: DCX_LOCKWINDOWUPDATE pixel overwritten: 0xffffffff 
+q1440.run.test_user32_win_msg_1434.fail_10	OK	-	-	FAIL tests/test_user32_win_msg_1434.c:755: expected WM_LBUTTONDOWN on PM_NOREMOVE 
+q1440.run.test_user32_win_msg_1434.fail_11	OK	-	-	FAIL tests/test_user32_win_msg_1434.c:756: PM_NOREMOVE mutated VK_LBUTTON key state 
+q1440.run.test_user32_win_msg_1434.fail_12	OK	-	-	FAIL tests/test_user32_win_msg_1434.c:758: PM_REMOVE should set VK_LBUTTON key state 
+q1440.run.test_user32_win_msg_1434.fail_13	OK	-	-	TEST_USER32_WIN_MSG_1434 FAILED (12) 
+q1440.run.test_user32_win_msg_1434	OK	0x00000001	-	fails=13 last=TEST_USER32_WIN_MSG_1434 FAILED (12) 
+q1440.run.test_wave_z_k32_preexist_1439.fail_01	OK	-	-	FAIL [tests/test_wave_z_k32_preexist_1439.c:273]: resumed child verify failed ec=12 
+q1440.run.test_wave_z_k32_preexist_1439.fail_02	OK	-	-	FAIL [tests/test_wave_z_k32_preexist_1439.c:387]: inject helper failed ec=33 (33=late, 22/23/24=PEB zeroed under live thread) 
+q1440.run.test_wave_z_k32_preexist_1439.fail_03	OK	-	-	FAIL [tests/test_wave_z_k32_preexist_1439.c:399]: early-rt PEB zeroed after TT_MAIN_READY ldr=00000000 heap=00000000 
+q1440.run.test_wave_z_k32_preexist_1439.fail_04	OK	-	-	FAIL [tests/test_wave_z_k32_preexist_1439.c:438]: custom-lcid child failed ec=11 (custom write clobbered?) 
+q1440.run.test_wave_z_k32_preexist_1439.fail_05	OK	-	-	FAIL [tests/test_wave_z_k32_preexist_1439.c:486]: CreateActCtxA failed err=14001 
+q1440.run.test_wave_z_k32_preexist_1439.fail_06	OK	-	-	WAVE_Z_K32_PREEXIST_1439 FAILED (5 failures) 
+q1440.run.test_wave_z_k32_preexist_1439	OK	0x00000001	-	fails=6 last=WAVE_Z_K32_PREEXIST_1439 FAILED (5 failures) 
+q1440.run.end	INFO	-	-	starts=1

@@ -1,0 +1,182 @@
+#oracle v2 suite=q1440consts ptr=8 groups=6
+q1440.nt.NtStartProfile.SeSystemProfilePrivilege	OK	0x00000000	-	privilege=1 NtCreateProfile=00000000 stop_before_start=C00000B7 start=00000000 start_again=C00000B8 stop=00000000 stop_again=C00000B7 start_third=00000000 NtClose=00000000 event_handle:start=C0000024 
+q1440.nt.NtStartProfile.without_the_privilege	OK	0x00000000	-	NtCreateProfile=00000000 stop_before_start=C00000B7 start=00000000 start_again=C00000B8 stop=00000000 stop_again=C00000B7 start_third=00000000 NtClose=00000000 event_handle:start=C0000024 
+q1440.nt.NtTraceControl.query.logger_63	OK	0x00000000	-	size_B0=C0000296 size_1B0=C0000296 
+q1440.nt.NtTraceControl.query.logger_FFF0	OK	0x00000000	-	size_B0=C0000008 size_1B0=C0000008 
+q1440.nt.NtTraceControl.query.logger_FFFF	OK	0x00000000	-	size_B0=C0000296 size_1B0=C0000296 
+q1440.nt.NtTraceControl.query.logger_64	OK	0x00000000	-	size_B0=C0000296 size_1B0=C0000296 
+q1440.nt.NtTraceControl.query.logger_name_only	OK	0x00000000	-	size_B0=C0000296 size_1B0=C0000296 
+q1440.nt.NtTraceControl.query.logger_63_short_buffer	OK	0x00000000	-	size_28=C0000206 size_28=C0000206 
+q1440.nt.ControlTrace.stop_of_an_unknown_name	OK	0x00000000	-	error=4201 
+q1440.nt.ControlTrace.update_of_an_unknown_name	OK	0x00000000	-	error=4201 
+q1440.nt.ControlTrace.flush_of_an_unknown_name	OK	0x00000000	-	error=4201 
+q1440.nt.end	INFO	-	-	starts=1
+q1440.security.RtlMapSecurityErrorToNtStatus.80090000	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090008	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090010	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090018	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090020	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090028	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090030	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090038	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090300	OK	0x00000000	-	C000009A C0000008 C00000BB C00000BE C00000E5 C00000FE C0000061 C00000FE 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090308	OK	0x00000000	-	C000000D C000000D C00000BB C000010D C000006D C000005F C000005F C0000022 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090310	OK	0x00000000	-	C0000022 C000005E = = = = C00000FE = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090318	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090320	OK	0x00000000	-	= = = = C0000133 = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090328	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090330	OK	0x00000000	-	= C00000BB = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090338	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090340	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090348	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090350	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090358	OK	0x00000000	-	= = = = = C000000D = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090360	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090368	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090370	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80090378	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80091000	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80091008	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80092000	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80092008	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80092010	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80092018	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80092020	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80093000	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80096000	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80096008	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80096010	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80096018	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.800B0100	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.800B0108	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.800B0110	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80100000	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80100008	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80100010	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80100018	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80100020	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80100028	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80100030	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.00090300	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.00090308	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.00090310	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.00090318	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.00090320	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.00090328	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.00090330	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.00090338	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80070000	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.80070008	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.C0000000	OK	0x00000000	-	= = = = = = = = 
+q1440.security.RtlMapSecurityErrorToNtStatus.00000000	OK	0x00000000	-	= = = = = = = = 
+q1440.security.end	INFO	-	-	starts=1
+q1440.console.WTSVirtualChannelOpen	OK	0x00000000	-	own_session_is_the_console,remote=0 handle=0 error=1 
+q1440.console.WTSVirtualChannelOpenEx.flags_0	OK	0x00000000	-	own_session_is_the_console,remote=0 handle=0 error=1 
+q1440.console.WTSVirtualChannelOpenEx.flags_1(dynamic)	OK	0x00000000	-	own_session_is_the_console,remote=0 handle=0 error=1 
+q1440.console.WTSVirtualChannelOpen.session_0	OK	0x00000000	-	own_session_is_the_console,remote=0 handle=0 error=1 
+q1440.console.WTSVirtualChannelOpen.session_9999	OK	0x00000000	-	own_session_is_the_console,remote=0 handle=0 error=2 
+q1440.console.WTSVirtualChannelOpen.no_name	OK	0x00000000	-	own_session_is_the_console,remote=0 handle=0 error=87 
+q1440.console.WTSVirtualChannelOpen.name_of_8_characters	OK	0x00000000	-	own_session_is_the_console,remote=0 handle=0 error=87 
+q1440.console.SetupDiGetClassDevs.flags_0	OK	0x00000000	-	handle=0 error=00000057 
+q1440.console.SetupDiGetClassDevs.flags_1	OK	0x00000000	-	handle=0 error=00000057 
+q1440.console.SetupDiGetClassDevs.flags_2	OK	0x00000000	-	handle=0 error=00000057 
+q1440.console.SetupDiGetClassDevs.flags_4	OK	0x00000000	-	handle=1 error=00000000 
+q1440.console.SetupDiGetClassDevs.flags_6	OK	0x00000000	-	handle=1 error=00000000 
+q1440.console.SetupDiGetClassDevs.flags_10	OK	0x00000000	-	handle=0 error=00000057 
+q1440.console.SetupDiGetClassDevs.flags_14	OK	0x00000000	-	handle=1 error=00000000 
+q1440.console.SetupDiGetClassDevs.flags_20	OK	0x00000000	-	handle=0 error=00000057 
+q1440.console.SetupDiGetClassDevs.flags_24	OK	0x00000000	-	handle=1 error=00000000 
+q1440.console.SetupDiGetClassDevs.flags_40	OK	0x00000000	-	handle=0 error=00000057 
+q1440.console.SetupDiGetClassDevs.flags_44	OK	0x00000000	-	handle=1 error=00000000 
+q1440.console.SetupDiGetClassDevs.flags_100	OK	0x00000000	-	handle=0 error=00000057 
+q1440.console.SetupDiGetClassDevs.flags_104	OK	0x00000000	-	handle=1 error=00000000 
+q1440.console.SetupDiGetClassDevs.flags_1000	OK	0x00000000	-	handle=0 error=00000057 
+q1440.console.SetupDiGetClassDevs.flags_10004	OK	0x00000000	-	handle=1 error=00000000 
+q1440.console.SetupDiGetClassDevs.flags_80000004	OK	0x00000000	-	handle=1 error=00000000 
+q1440.console.SetupDiGetClassDevs.flags_FFFFFFFF	OK	0x00000000	-	handle=0 error=E000021A 
+q1440.console.end	INFO	-	-	starts=1
+q1440.media.IXAudio2.CreateSourceVoice.999_Hz	OK	0x00000000	-	XAudio2Create=00000000 CreateSourceVoice=88960001 voice=0 
+q1440.media.IXAudio2.CreateSourceVoice.1000_Hz	OK	0x00000000	-	XAudio2Create=00000000 CreateSourceVoice=88960001 voice=0 
+q1440.media.IXAudio2.CreateSourceVoice.44100_Hz	OK	0x00000000	-	XAudio2Create=00000000 CreateSourceVoice=88960001 voice=0 
+q1440.media.IXAudio2.CreateSourceVoice.192000_Hz	OK	0x00000000	-	XAudio2Create=00000000 CreateSourceVoice=88960001 voice=0 
+q1440.media.IXAudio2.CreateSourceVoice.200000_Hz	OK	0x00000000	-	XAudio2Create=00000000 CreateSourceVoice=88960001 voice=0 
+q1440.media.IXAudio2.CreateSourceVoice.200001_Hz	OK	0x00000000	-	XAudio2Create=00000000 CreateSourceVoice=88960001 voice=0 
+q1440.media.IXAudio2.CreateSourceVoice.352800_Hz	OK	0x00000000	-	XAudio2Create=00000000 CreateSourceVoice=88960001 voice=0 
+q1440.media.IXAudio2.CreateSourceVoice.384000_Hz	OK	0x00000000	-	XAudio2Create=00000000 CreateSourceVoice=88960001 voice=0 
+q1440.media.IXAudio2.CreateSourceVoice.384001_Hz	OK	0x00000000	-	XAudio2Create=00000000 CreateSourceVoice=88960001 voice=0 
+q1440.media.IXAudio2.CreateSourceVoice.768000_Hz	OK	0x00000000	-	XAudio2Create=00000000 CreateSourceVoice=88960001 voice=0 
+q1440.media.WinHttpSetOption.200	OK	0x00000000	-	session:set=12009 set_1_byte=12009 query=12018 connection:set=12009 set_1_byte=12009 query=12018 request:set=12009 set_1_byte=12009 query=12019 
+q1440.media.WinHttpSetOption.201	OK	0x00000000	-	session:set=12019 set_1_byte=122 query=87 connection:set=12018 set_1_byte=12018 query=87 request:set=12018 set_1_byte=12018 query=87 
+q1440.media.WinHttpSetOption.202	OK	0x00000000	-	session:set=12009 set_1_byte=12009 query=12018 connection:set=12009 set_1_byte=12009 query=12018 request:set=12009 set_1_byte=12009 query=12019 
+q1440.media.WinHttpSetOption.203	OK	0x00000000	-	session:set=12019 set_1_byte=122 query=87 connection:set=12018 set_1_byte=12018 query=87 request:set=12018 set_1_byte=12018 query=87 
+q1440.media.WinHttpSetOption.204	OK	0x00000000	-	session:set=12018 set_1_byte=12018 query=87 connection:set=12018 set_1_byte=12018 query=87 request:set=87 set_1_byte=87 query=87 
+q1440.media.WinHttpSetOption.205	OK	0x00000000	-	session:set=0 set_1_byte=122 query=87 connection:set=0 set_1_byte=122 query=87 request:set=0 set_1_byte=122 query=87 
+q1440.media.WinHttpSetOption.206	OK	0x00000000	-	session:set=12009 set_1_byte=12009 query=12018 connection:set=12009 set_1_byte=12009 query=12018 request:set=12009 set_1_byte=12009 query=12019 
+q1440.media.WinHttpSetOption.207	OK	0x00000000	-	session:set=12018 set_1_byte=12018 query=87 connection:set=12018 set_1_byte=12018 query=87 request:set=87 set_1_byte=87 query=87 
+q1440.media.WinHttpSetOption.208	OK	0x00000000	-	session:set=12009 set_1_byte=12009 query=12018 connection:set=12009 set_1_byte=12009 query=12018 request:set=12009 set_1_byte=12009 query=12019 
+q1440.media.WinHttpSetOption.209	OK	0x00000000	-	session:set=12009 set_1_byte=12009 query=12018 connection:set=12009 set_1_byte=12009 query=12018 request:set=12009 set_1_byte=12009 query=12019 
+q1440.media.WinHttpSetOption.210	OK	0x00000000	-	session:set=87 set_1_byte=0 query=87 connection:set=87 set_1_byte=0 query=87 request:set=87 set_1_byte=0 query=87 
+q1440.media.WinHttpSetOption.211	OK	0x00000000	-	session:set=0 set_1_byte=87 query=87 connection:set=0 set_1_byte=87 query=87 request:set=0 set_1_byte=87 query=87 
+q1440.media.WinHttpSetOption.212	OK	0x00000000	-	session:set=12009 set_1_byte=12009 query=87 connection:set=12009 set_1_byte=12009 query=87 request:set=12009 set_1_byte=12009 query=87 
+q1440.media.WinHttpSetOption.213	OK	0x00000000	-	session:set=12009 set_1_byte=12009 query=87 connection:set=12009 set_1_byte=12009 query=87 request:set=12009 set_1_byte=12009 query=87 
+q1440.media.WinHttpSetOption.214	OK	0x00000000	-	session:set=12009 set_1_byte=12009 query=87 connection:set=12009 set_1_byte=12009 query=87 request:set=12009 set_1_byte=12009 query=87 
+q1440.media.WinHttpSetOption.215	OK	0x00000000	-	session:set=12009 set_1_byte=12009 query=87 connection:set=12009 set_1_byte=12009 query=87 request:set=12009 set_1_byte=12009 query=87 
+q1440.media.wmvcore.WMCreateReader.rights_0	OK	0x00000000	-	result=00000000 object=1 
+q1440.media.wmvcore.WMCreateReader.rights_1(playback)	OK	0x00000000	-	result=00000000 object=1 
+q1440.media.wmvcore.WMCreateSyncReader.rights_1	OK	0x00000000	-	result=00000000 object=1 
+q1440.media.wmvcore.WMCreateBackupRestorer.no_callback	OK	0x00000000	-	result=C00D271D object=0 
+q1440.media.wmvcore.WMCreateEditor	OK	0x00000000	-	result=00000000 object=1 
+q1440.media.end	INFO	-	-	starts=16
+q1440.gui.CreateMappedBitmap.NULL,1	OK	0x00000000	-	handle=0 error=1812 
+q1440.gui.CreateMappedBitmap.NULL,1,flags_2	OK	0x00000000	-	handle=0 error=1812 
+q1440.gui.CreateMappedBitmap.own_module,1	OK	0x00000000	-	handle=0 error=1812 
+q1440.gui.CreateMappedBitmap.NULL,1440	OK	0x00000000	-	handle=0 error=1812 
+q1440.gui.CreateMappedBitmap.bad_module,1	OK	0x00000000	-	handle=0 error=1812 
+q1440.gui.TranslateBitmapBits.2_to_2	OK	0x00000000	-	ok=1 error=0 
+q1440.gui.TranslateBitmapBits.0_to_2	OK	0x00000000	-	ok=1 error=0 
+q1440.gui.TranslateBitmapBits.2_to_0	OK	0x00000000	-	ok=1 error=0 
+q1440.gui.TranslateBitmapBits.20_to_2	OK	0x00000000	-	ok=0 error=2021 
+q1440.gui.TranslateBitmapBits.2_to_20	OK	0x00000000	-	ok=0 error=2021 
+q1440.gui.TranslateBitmapBits.9_to_2	OK	0x00000000	-	ok=1 error=0 
+q1440.gui.TranslateBitmapBits.2_to_9	OK	0x00000000	-	ok=1 error=0 
+q1440.gui.TranslateBitmapBits.63_to_2	OK	0x00000000	-	ok=0 error=87 
+q1440.gui.TranslateBitmapBits.2_to_63	OK	0x00000000	-	ok=0 error=87 
+q1440.gui.TranslateBitmapBits.601_to_2	OK	0x00000000	-	ok=0 error=50 
+q1440.gui.TranslateBitmapBits.8_to_2	OK	0x00000000	-	ok=1 error=0 
+q1440.gui.TranslateBitmapBits.FFFFFFFF_to_2	OK	0x00000000	-	ok=0 error=87 
+q1440.gui.GetUILanguageInfo.en-US	OK	0x00000000	-	ok=1 error=0 attributes=61 fallback="" system_language=409 
+q1440.gui.GetUILanguageInfo.de-DE	OK	0x00000000	-	ok=0 error=2 attributes=1440 fallback="" system_language=409 
+q1440.gui.GetUILanguageInfo.fr-FR	OK	0x00000000	-	ok=0 error=2 attributes=1440 fallback="" system_language=409 
+q1440.gui.GetUILanguageInfo.zz-ZZ	OK	0x00000000	-	ok=0 error=87 attributes=1440 fallback="" system_language=409 
+q1440.gui.GetUILanguageInfo.en	OK	0x00000000	-	ok=0 error=2 attributes=1440 fallback="" system_language=409 
+q1440.gui.GetUILanguageInfo.0409	OK	0x00000000	-	ok=1 error=0 attributes=61 fallback="" system_language=409 
+q1440.gui.GetIpInterfaceEntry.IPv4.loopback	OK	0x00000000	-	GetIpInterfaceTable=0 GetIpInterfaceEntry=0 type=24 LinkLocalAddressBehavior=1 LinkLocalAddressTimeout=6500 RouterDiscoveryBehavior=2 DadTransmits=0 BaseReachableTime=30000 RetransmitTime=1000 NlMtu=4294967295 Metric_auto=1 
+q1440.gui.GetIpInterfaceEntry.IPv6.loopback	OK	0x00000000	-	GetIpInterfaceTable=0 GetIpInterfaceEntry=0 type=24 LinkLocalAddressBehavior=2 LinkLocalAddressTimeout=0 RouterDiscoveryBehavior=1 DadTransmits=0 BaseReachableTime=30000 RetransmitTime=1000 NlMtu=4294967295 Metric_auto=1 
+q1440.gui.GetIpInterfaceEntry.IPv4.not_loopback	OK	0x00000000	-	GetIpInterfaceTable=0 GetIpInterfaceEntry=0 type=6 LinkLocalAddressBehavior=1 LinkLocalAddressTimeout=6500 RouterDiscoveryBehavior=2 DadTransmits=3 BaseReachableTime=30000 RetransmitTime=1000 NlMtu=1500 Metric_auto=1 
+q1440.gui.GetIpInterfaceEntry.IPv6.not_loopback	OK	0x00000000	-	GetIpInterfaceTable=0 GetIpInterfaceEntry=0 type=6 LinkLocalAddressBehavior=2 LinkLocalAddressTimeout=0 RouterDiscoveryBehavior=1 DadTransmits=1 BaseReachableTime=30000 RetransmitTime=1000 NlMtu=1500 Metric_auto=1 
+q1440.gui.MsiSetInternalUI	OK	0x00000000	-	set_0=1 set_2=1 set_0=2 set_3=2 set_4=3 set_5=4 set_6=0 set_1=5 set_0=1 set_102=1 set_0=102 set_63=2 set_0=63 window=NULL 
+q1440.gui.SymGetLineFromAddrW.SizeOfStruct_0	OK	0x00000000	-	SymInitialize=1 ok=0 error=87 
+q1440.gui.SymGetLineFromAddrW.SizeOfStruct_16	OK	0x00000000	-	SymInitialize=1 ok=0 error=87 
+q1440.gui.SymGetLineFromAddrW.SizeOfStruct_20	OK	0x00000000	-	SymInitialize=1 ok=0 error=87 
+q1440.gui.SymGetLineFromAddrW.SizeOfStruct_24	OK	0x00000000	-	SymInitialize=1 ok=0 error=87 
+q1440.gui.SymGetLineFromAddrW.SizeOfStruct_32	OK	0x00000000	-	SymInitialize=1 ok=0 error=87 
+q1440.gui.SymGetLineFromAddrW.SizeOfStruct_40	OK	0x00000000	-	SymInitialize=1 ok=0 error=487 
+q1440.gui.SymGetLineFromAddrW.SizeOfStruct_48	OK	0x00000000	-	SymInitialize=1 ok=0 error=87 
+q1440.gui.end	INFO	-	-	starts=1
+q1440.com.InternalIrotNoteChangeTime.without_COM	EXC:C0000005	-	-	result
+q1440.com.InternalIrotRevoke.without_COM	EXC:C0000005	-	-	result
+q1440.com.InternalIrotGetTimeOfLastChange.without_COM	OK	0x80004001	-	result
+q1440.com.InternalIrotIsRunning.without_COM	OK	0x80004001	-	result
+q1440.com.InternalIrotGetObject.without_COM	OK	0x80004001	-	result
+q1440.com.InternalIrotEnumRunning.without_COM	OK	0x80004001	-	result
+q1440.com.InternalIrotNoteChangeTime.with_COM	EXC:C0000005	-	-	result
+q1440.com.InternalIrotRevoke.with_COM	EXC:C0000005	-	-	result
+q1440.com.InternalIrotGetTimeOfLastChange.with_COM	OK	0x80004001	-	result
+q1440.com.InternalIrotIsRunning.with_COM	OK	0x80004001	-	result
+q1440.com.InternalIrotGetObject.with_COM	OK	0x80004001	-	result
+q1440.com.InternalIrotEnumRunning.with_COM	OK	0x80004001	-	result
+q1440.com.comsvcs.MTSCreateActivity	OK	0x00000000	-	IUnknown=00000000 IMTSActivity_51372AEB=80004002 IMTSActivity_51372AF0=00000000 
+q1440.com.PropertySetSerializer	OK	0x00000000	-	RoActivateInstance=80040154 
+q1440.com.WiaLog	OK	0x00000000	-	CoCreateInstance=80040154 
+q1440.com.DirectML	OK	0x00000000	-	EnumWarpAdapter=00000000 D3D12CreateDevice=00000000 DMLCreateDevice=00000000 CreateOperator(IUnknown)=00000000 IDMLOperator_26CAAE7A=80004002 (695D:)IDMLOperator_26CAAE7A=00000000 IDMLDeviceChild_27E82BD2=80004002 IDMLDeviceChild_27E83142=00000000 IDMLObject_C8263AAC=00000000 
+q1440.com.end	INFO	-	-	starts=13

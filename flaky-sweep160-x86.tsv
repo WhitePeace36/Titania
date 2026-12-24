@@ -1,0 +1,90 @@
+1	q1440.fs.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0 after:sel=53 after:reaches=teb END
+2	q1440.fs.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0 after:sel=53 after:reaches=teb END
+3	q1440.fs.mov_0.spin40ms	OK	0xC0000005	-	w=ok at_once:sel=0 after:sel=0
+1	q1440.fs.mov_23.spin40ms	OK	0x00000000	-	w=ok at_once:sel=23 after:sel=23 after:reaches=flat END
+2	q1440.fs.mov_23.spin40ms	OK	0x00000000	-	w=ok at_once:sel=23 after:sel=53 after:reaches=teb END
+3	q1440.fs.mov_23.spin40ms	OK	0x00000000	-	w=ok at_once:sel=23 after:sel=23 after:reaches=flat END
+1	q1440.fs.mov_3.spin40ms	OK	0x00000000	-	w=ok at_once:sel=3 after:sel=53 after:reaches=teb END
+2	q1440.fs.mov_3.spin40ms	OK	0x00000000	-	w=ok at_once:sel=3 after:sel=53 after:reaches=teb END
+3	q1440.fs.mov_3.spin40ms	OK	0xC0000005	-	w=ok at_once:sel=3 after:sel=0
+1	q1440.fs.mov_33.try_av	OK	0xC0000005	-	w=ok at_once:sel=33
+2	q1440.fs.mov_33.try_av	OK	0xC0000005	-	w=ok at_once:sel=33
+3	q1440.fs.mov_33.try_av	OK	0x00000000	-	w=ok at_once:sel=33 caught=c0000005 info0=0 info1=ffffffff after:sel=53 after:reaches=teb END
+1	q1440.fs.nothing.NtContinue.0	OK	0x00000000	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=53 after:reaches=teb END
+2	q1440.fs.nothing.NtContinue.0	OK	0xC0000005	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+3	q1440.fs.nothing.NtContinue.0	OK	0x00000000	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=53 after:reaches=teb END
+1	q1440.fs.nothing.NtContinue.2b	OK	0x00000000	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=53 after:reaches=teb END
+2	q1440.fs.nothing.NtContinue.2b	OK	0xC0000005	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+3	q1440.fs.nothing.NtContinue.2b	OK	0x00000000	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=53 after:reaches=teb END
+1	q1440.fs.nothing.NtContinue.3	OK	0xC0000005	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+2	q1440.fs.nothing.NtContinue.3	OK	0x00000000	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=53 after:reaches=teb END
+3	q1440.fs.nothing.NtContinue.3	OK	0xC0000005	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+1	q1440.fs.nothing.RtlRestoreContext.0	OK	0xC0000005	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+2	q1440.fs.nothing.RtlRestoreContext.0	OK	0xC0000005	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+3	q1440.fs.nothing.RtlRestoreContext.0	OK	0x00000000	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=53 after:reaches=teb END
+1	q1440.fs.nothing.RtlRestoreContext.1234	OK	0x00000000	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=53 after:reaches=teb END
+2	q1440.fs.nothing.RtlRestoreContext.1234	OK	0x00000000	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=53 after:reaches=teb END
+3	q1440.fs.nothing.RtlRestoreContext.1234	OK	0xC0000005	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+1	q1440.fs.nothing.RtlRestoreContext.2b	OK	0xC0000005	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+2	q1440.fs.nothing.RtlRestoreContext.2b	OK	0xC0000005	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+3	q1440.fs.nothing.RtlRestoreContext.2b	OK	0x00000000	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=53 after:reaches=teb END
+1	q1440.fs.nothing.RtlRestoreContext.3	OK	0xC0000005	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+2	q1440.fs.nothing.RtlRestoreContext.3	OK	0xC0000005	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+3	q1440.fs.nothing.RtlRestoreContext.3	OK	0x00000000	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=53 after:reaches=teb END
+1	q1440.fs.nothing.RtlRestoreContext.33	OK	0xC0000005	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+2	q1440.fs.nothing.RtlRestoreContext.33	OK	0x00000000	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=53 after:reaches=teb END
+3	q1440.fs.nothing.RtlRestoreContext.33	OK	0xC0000005	-	w=ok at_once:sel=53 captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+1	q1440.gs.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0 after:sel=2b after:reaches=other END
+2	q1440.gs.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0 after:sel=0 after:reaches=other END
+3	q1440.gs.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0 after:sel=0 after:reaches=other END
+1	q1440.gs.mov_23.spin40ms	OK	0x00000000	-	w=ok at_once:sel=23 after:sel=2b after:reaches=other END
+2	q1440.gs.mov_23.spin40ms	OK	0x00000000	-	w=ok at_once:sel=23 after:sel=23 after:reaches=flat END
+3	q1440.gs.mov_23.spin40ms	OK	0x00000000	-	w=ok at_once:sel=23 after:sel=2b after:reaches=other END
+1	q1440.gs.mov_3.spin40ms	OK	0x00000000	-	w=ok at_once:sel=3 after:sel=2b after:reaches=other END
+2	q1440.gs.mov_3.spin40ms	OK	0x00000000	-	w=ok at_once:sel=3 after:sel=2b after:reaches=other END
+3	q1440.gs.mov_3.spin40ms	OK	0x00000000	-	w=ok at_once:sel=3 after:sel=0 after:reaches=other END
+1	q1440.gs.mov_53.spin40ms	OK	0xC0000005	-	w=ok at_once:sel=53 after:sel=53
+2	q1440.gs.mov_53.spin40ms	OK	0xC0000005	-	w=ok at_once:sel=53 after:sel=53
+3	q1440.gs.mov_53.spin40ms	OK	0x00000000	-	w=ok at_once:sel=53 after:sel=2b after:reaches=other END
+1	q1440.gs.nothing.NtContinue.1234	OK	0xC0000005	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+2	q1440.gs.nothing.NtContinue.1234	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=2b after:reaches=other END
+3	q1440.gs.nothing.NtContinue.1234	OK	0xC0000005	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+1	q1440.gs.nothing.NtContinue.3	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=2b after:reaches=other END
+2	q1440.gs.nothing.NtContinue.3	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=2b after:reaches=other END
+3	q1440.gs.nothing.NtContinue.3	OK	0xC0000005	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+1	q1440.gs.nothing.NtContinue.33	OK	0xC0000005	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+2	q1440.gs.nothing.NtContinue.33	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=2b after:reaches=other END
+3	q1440.gs.nothing.NtContinue.33	OK	0xC0000005	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+1	q1440.gs.nothing.NtContinue.53	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=2b after:reaches=other END
+2	q1440.gs.nothing.NtContinue.53	OK	0xC0000005	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+3	q1440.gs.nothing.NtContinue.53	OK	0xC0000005	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+1	q1440.gs.nothing.RtlRestoreContext.0	OK	0xC0000005	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+2	q1440.gs.nothing.RtlRestoreContext.0	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=2b after:reaches=other END
+3	q1440.gs.nothing.RtlRestoreContext.0	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=2b after:reaches=other END
+1	q1440.gs.nothing.RtlRestoreContext.2b	OK	0xC0000005	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+2	q1440.gs.nothing.RtlRestoreContext.2b	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=2b after:reaches=other END
+3	q1440.gs.nothing.RtlRestoreContext.2b	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=2b after:reaches=other END
+1	q1440.gs.nothing.RtlRestoreContext.3	OK	0xC0000005	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+2	q1440.gs.nothing.RtlRestoreContext.3	OK	0xC0000005	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+3	q1440.gs.nothing.RtlRestoreContext.3	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=2b after:reaches=other END
+1	q1440.gs.nothing.RtlRestoreContext.33	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=2b after:reaches=other END
+2	q1440.gs.nothing.RtlRestoreContext.33	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=2b after:reaches=other END
+3	q1440.gs.nothing.RtlRestoreContext.33	OK	0xC0000005	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+1	q1440.gs.nothing.RtlRestoreContext.53	OK	0xC0000005	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+2	q1440.gs.nothing.RtlRestoreContext.53	OK	0xC0000005	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b
+3	q1440.gs.nothing.RtlRestoreContext.53	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,23,2b now[fs gs ds es cs ss]=53,2b,2b,2b,23,2b after:sel=2b after:reaches=other END
+1	q1440.gs.push_pop.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b after:sel=2b after:reaches=other END
+2	q1440.gs.push_pop.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b after:sel=2b after:reaches=other END
+3	q1440.gs.push_pop.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b after:sel=2b after:reaches=flat END
+1	q1440.handles.class64.debug_privilege	OK	0x00000000	-	processes_in_answer=about_equal_to_class5 handles=equal_to_the_sum_of_HandleCount class16=00000000(equal) System_has_handles=1 own_handle_found=1 object_pointers=all sorted_by_pid=0 length=exact
+2	q1440.handles.class64.debug_privilege	OK	0x00000000	-	processes_in_answer=about_equal_to_class5 handles=about_equal_to_the_sum_of_HandleCount class16=00000000(equal) System_has_handles=1 own_handle_found=1 object_pointers=all sorted_by_pid=0 length=exact
+3	q1440.handles.class64.debug_privilege	OK	0x00000000	-	processes_in_answer=about_equal_to_class5 handles=equal_to_the_sum_of_HandleCount class16=00000000(equal) System_has_handles=1 own_handle_found=1 object_pointers=all sorted_by_pid=0 length=exact
+1	q1440.handles.class64.debug_privilege.numbers	INFO	-	-	handles=52594 processes=149 of 152, own=98, System=2948
+2	q1440.handles.class64.debug_privilege.numbers	INFO	-	-	handles=51994 processes=149 of 152, own=98, System=2885
+3	q1440.handles.class64.debug_privilege.numbers	INFO	-	-	handles=51326 processes=146 of 149, own=98, System=2831
+1	q1440.handles.class64.no_debug_privilege.numbers	INFO	-	-	handles=52595 processes=149 of 152, own=98, System=2948
+2	q1440.handles.class64.no_debug_privilege.numbers	INFO	-	-	handles=51994 processes=149 of 152, own=98, System=2885
+3	q1440.handles.class64.no_debug_privilege.numbers	INFO	-	-	handles=51326 processes=146 of 149, own=98, System=2831
+1	q1440.handles.class64.restricted_token.numbers	INFO	-	-	handles=52597 processes=149 of 152, own=101, System=2948
+2	q1440.handles.class64.restricted_token.numbers	INFO	-	-	handles=51998 processes=149 of 152, own=101, System=2885
+3	q1440.handles.class64.restricted_token.numbers	INFO	-	-	handles=51329 processes=146 of 149, own=101, System=2831

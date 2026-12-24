@@ -1,0 +1,166 @@
+#oracle v2 suite=q1440save ptr=8 groups=5
+q1440.save_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.save_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.save_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.save_env.end	INFO	-	-	starts=1
+q1440.msi.open_READONLY.just_opened	OK	0	kept	new=0 table=0 commit=0; CreateFileW: read/share_all=0 read/share_read=0 read/share_0=32 write/share_all=32 MsiOpenDatabase_again=0 CopyFile=0 copy_has_Old=1 MoveFile=32 DeleteFile=32 size_same_as_before=1
+q1440.msi.open_TRANSACT.just_opened	OK	0	kept	new=0 table=0 commit=0; CreateFileW: read/share_all=0 read/share_read=32 read/share_0=32 write/share_all=32 MsiOpenDatabase_again=110 CopyFile=0 copy_has_Old=1 MoveFile=32 DeleteFile=32 size_same_as_before=1
+q1440.msi.open_TRANSACT.after_a_table	OK	0	kept	new=0 table=0 commit=0; CreateFileW: read/share_all=0 read/share_read=32 read/share_0=32 write/share_all=32 MsiOpenDatabase_again=110 CopyFile=0 copy_has_Old=1 MoveFile=32 DeleteFile=32 size_same_as_before=1
+q1440.msi.open_TRANSACT.after_a_commit	OK	0	kept	new=0 table=0 commit=0; CreateFileW: read/share_all=0 read/share_read=32 read/share_0=32 write/share_all=32 MsiOpenDatabase_again=110 CopyFile=0 copy_has_Old=1 MoveFile=32 DeleteFile=32 size_same_as_before=0
+q1440.msi.open_DIRECT.just_opened	OK	0	kept	new=0 table=0 commit=0; CreateFileW: read/share_all=0 read/share_read=32 read/share_0=32 write/share_all=32 MsiOpenDatabase_again=110 CopyFile=0 copy_has_Old=1 MoveFile=32 DeleteFile=32 size_same_as_before=1
+q1440.msi.open_DIRECT.after_a_table	OK	0	kept	new=0 table=0 commit=0; CreateFileW: read/share_all=0 read/share_read=32 read/share_0=32 write/share_all=32 MsiOpenDatabase_again=110 CopyFile=0 copy_has_Old=1 MoveFile=32 DeleteFile=32 size_same_as_before=1
+q1440.msi.open_DIRECT.after_a_commit	OK	0	kept	new=0 table=0 commit=0; CreateFileW: read/share_all=0 read/share_read=32 read/share_0=32 write/share_all=32 MsiOpenDatabase_again=110 CopyFile=0 copy_has_Old=1 MoveFile=32 DeleteFile=32 size_same_as_before=0
+q1440.msi.open_CREATE.just_opened	OK	0	kept	new=0 table=0 commit=0; CreateFileW: read/share_all=0 read/share_read=32 read/share_0=32 write/share_all=32 MsiOpenDatabase_again=110 CopyFile=0 copy_has_Old=1 MoveFile=32 DeleteFile=32 size_same_as_before=1
+q1440.msi.open_CREATE.after_a_table	OK	0	kept	new=0 table=0 commit=0; CreateFileW: read/share_all=0 read/share_read=32 read/share_0=32 write/share_all=32 MsiOpenDatabase_again=110 CopyFile=0 copy_has_Old=1 MoveFile=32 DeleteFile=32 size_same_as_before=1
+q1440.msi.open_CREATE.after_a_commit	OK	0	kept	new=0 table=0 commit=0; CreateFileW: read/share_all=0 read/share_read=32 read/share_0=32 write/share_all=32 MsiOpenDatabase_again=110 CopyFile=0 copy_has_Old=0 MoveFile=32 DeleteFile=32 size_same_as_before=0
+q1440.msi.open_CREATEDIRECT.just_opened	OK	0	kept	new=0 table=0 commit=0; CreateFileW: read/share_all=0 read/share_read=32 read/share_0=32 write/share_all=32 MsiOpenDatabase_again=110 CopyFile=0 copy_has_Old=-1 MoveFile=32 DeleteFile=32 size_same_as_before=0
+q1440.msi.open_CREATEDIRECT.after_a_table	OK	0	kept	new=0 table=0 commit=0; CreateFileW: read/share_all=0 read/share_read=32 read/share_0=32 write/share_all=32 MsiOpenDatabase_again=110 CopyFile=0 copy_has_Old=-1 MoveFile=32 DeleteFile=32 size_same_as_before=0
+q1440.msi.open_CREATEDIRECT.after_a_commit	OK	0	kept	new=0 table=0 commit=0; CreateFileW: read/share_all=0 read/share_read=32 read/share_0=32 write/share_all=32 MsiOpenDatabase_again=110 CopyFile=0 copy_has_Old=0 MoveFile=32 DeleteFile=32 size_same_as_before=0
+q1440.msi.existing_file.TRANSACT.nothing_done.MsiCloseHandle	OK	0	kept	table=0 commit=0 size_while_open=20480 afterwards: bytes_as_before=1 has_Old=1 has_New=0
+q1440.msi.existing_file.TRANSACT.table.MsiCloseHandle	OK	0	kept	table=0 commit=0 size_while_open=20480 afterwards: bytes_as_before=1 has_Old=1 has_New=0
+q1440.msi.existing_file.TRANSACT.table_and_commit.MsiCloseHandle	OK	0	kept	table=0 commit=0 size_while_open=20480 afterwards: bytes_as_before=0 has_Old=1 has_New=1
+q1440.msi.existing_file.DIRECT.nothing_done.MsiCloseHandle	OK	0	kept	table=0 commit=0 size_while_open=20480 afterwards: bytes_as_before=1 has_Old=1 has_New=0
+q1440.msi.existing_file.DIRECT.table.MsiCloseHandle	OK	0	kept	table=0 commit=0 size_while_open=20480 afterwards: bytes_as_before=1 has_Old=1 has_New=0
+q1440.msi.existing_file.DIRECT.table_and_commit.MsiCloseHandle	OK	0	kept	table=0 commit=0 size_while_open=20480 afterwards: bytes_as_before=0 has_Old=1 has_New=1
+q1440.msi.existing_file.CREATE.nothing_done.MsiCloseHandle	OK	0	kept	table=0 commit=0 size_while_open=20480 afterwards: bytes_as_before=0 has_Old=-1 has_New=-1
+q1440.msi.existing_file.CREATE.table.MsiCloseHandle	OK	0	kept	table=0 commit=0 size_while_open=20480 afterwards: bytes_as_before=0 has_Old=-1 has_New=-1
+q1440.msi.existing_file.CREATE.table_and_commit.MsiCloseHandle	OK	0	kept	table=0 commit=0 size_while_open=20480 afterwards: bytes_as_before=0 has_Old=0 has_New=1
+q1440.msi.existing_file.CREATEDIRECT.nothing_done.MsiCloseHandle	OK	0	kept	table=0 commit=0 size_while_open=20480 afterwards: bytes_as_before=0 has_Old=-1 has_New=-1
+q1440.msi.existing_file.CREATEDIRECT.table.MsiCloseHandle	OK	0	kept	table=0 commit=0 size_while_open=20480 afterwards: bytes_as_before=0 has_Old=-1 has_New=-1
+q1440.msi.existing_file.CREATEDIRECT.table_and_commit.MsiCloseHandle	OK	0	kept	table=0 commit=0 size_while_open=20480 afterwards: bytes_as_before=0 has_Old=0 has_New=1
+q1440.msi.commit.TRANSACT.held_share_all	OK	0	kept	open=0 table=0 holder's_open=0 afterwards: has_Old=1 has_New=1
+q1440.msi.commit.TRANSACT.held_share_read	OK	0	kept	open=0 table=0 holder's_open=32 afterwards: has_Old=1 has_New=1
+q1440.msi.commit.TRANSACT.held_share_0	OK	0	kept	open=0 table=0 holder's_open=32 afterwards: has_Old=1 has_New=1
+q1440.msi.commit.TRANSACT.read_only_file	OK	0	kept	open=0 table=0 holder's_open=0 afterwards: has_Old=1 has_New=1
+q1440.msi.commit.TRANSACT.held_since_before_the_open	OK	0	kept	open=0 table=0 holder's_open=0 afterwards: has_Old=1 has_New=1
+q1440.msi.commit.DIRECT.held_share_all	OK	0	kept	open=0 table=0 holder's_open=0 afterwards: has_Old=1 has_New=1
+q1440.msi.commit.DIRECT.held_share_read	OK	0	kept	open=0 table=0 holder's_open=32 afterwards: has_Old=1 has_New=1
+q1440.msi.commit.DIRECT.held_share_0	OK	0	kept	open=0 table=0 holder's_open=32 afterwards: has_Old=1 has_New=1
+q1440.msi.commit.DIRECT.read_only_file	OK	0	kept	open=0 table=0 holder's_open=0 afterwards: has_Old=1 has_New=1
+q1440.msi.commit.DIRECT.held_since_before_the_open	OK	0	kept	open=0 table=0 holder's_open=0 afterwards: has_Old=1 has_New=1
+q1440.msi.commit.CREATE.held_share_all	OK	0	kept	open=0 table=0 holder's_open=0 afterwards: has_Old=0 has_New=1
+q1440.msi.commit.CREATE.read_only_file	OK	0	kept	open=0 table=0 holder's_open=0 afterwards: has_Old=0 has_New=1
+q1440.msi.commit.CREATE.held_since_before_the_open	OK	0	kept	open=0 table=0 holder's_open=0 afterwards: has_Old=0 has_New=1
+q1440.msi.MsiOpenDatabaseW.READONLY.held_share_all	OK	0	kept	-
+q1440.msi.MsiOpenDatabaseW.READONLY.held_share_read	OK	0	kept	-
+q1440.msi.MsiOpenDatabaseW.READONLY.held_share_0	OK	110	kept	-
+q1440.msi.MsiOpenDatabaseW.READONLY.read_only_file	OK	0	kept	-
+q1440.msi.MsiOpenDatabaseW.TRANSACT.held_share_all	OK	0	kept	-
+q1440.msi.MsiOpenDatabaseW.TRANSACT.held_share_read	OK	110	kept	-
+q1440.msi.MsiOpenDatabaseW.TRANSACT.held_share_0	OK	110	kept	-
+q1440.msi.MsiOpenDatabaseW.TRANSACT.read_only_file	OK	110	kept	-
+q1440.msi.MsiOpenDatabaseW.DIRECT.held_share_all	OK	0	kept	-
+q1440.msi.MsiOpenDatabaseW.DIRECT.held_share_read	OK	110	kept	-
+q1440.msi.MsiOpenDatabaseW.DIRECT.held_share_0	OK	110	kept	-
+q1440.msi.MsiOpenDatabaseW.DIRECT.read_only_file	OK	110	kept	-
+q1440.msi.MsiOpenDatabaseW.CREATE.held_share_all	OK	0	kept	-
+q1440.msi.MsiOpenDatabaseW.CREATE.held_share_read	OK	1631	kept	-
+q1440.msi.MsiOpenDatabaseW.CREATE.held_share_0	OK	1631	kept	-
+q1440.msi.MsiOpenDatabaseW.CREATE.read_only_file	OK	1631	kept	-
+q1440.msi.MsiOpenDatabaseW.CREATEDIRECT.held_share_all	OK	0	kept	-
+q1440.msi.MsiOpenDatabaseW.CREATEDIRECT.held_share_read	OK	1631	kept	-
+q1440.msi.MsiOpenDatabaseW.CREATEDIRECT.held_share_0	OK	1631	kept	-
+q1440.msi.MsiOpenDatabaseW.CREATEDIRECT.read_only_file	OK	1631	kept	-
+q1440.msi.end	INFO	-	-	starts=1
+q1440.font.IPersistStream.Save.Arial.plain	OK	0x00000000	-	bytes=01010000900140E2010005417269616C length=16 GetSizeMax=00000000/43 IsDirty=00000000 class=0BE35203
+q1440.font.IPersistStream.Save.one_letter	OK	0x00000000	-	bytes=01010000900140E201000141 length=12 GetSizeMax=00000000/43 IsDirty=00000000 class=0BE35203
+q1440.font.IPersistStream.Save.not_ASCII	OK	0x00000000	-	bytes=01010000900140E20100034DE93F length=14 GetSizeMax=00000000/43 IsDirty=00000000 class=0BE35203
+q1440.font.IPersistStream.Save.empty_name	OK	0x00000000	-	bytes=01010000900140E2010000 length=11 GetSizeMax=00000000/43 IsDirty=00000000 class=0BE35203
+q1440.font.IPersistStream.Save.Arial.plain.bold_italic_underline_strikeout	OK	0x00000000	-	bytes=0101000EBC0240E2010005417269616C length=16 GetSizeMax=00000000/43 IsDirty=00000000 class=0BE35203
+q1440.font.IPersistStream.Save.one_letter.bold_italic_underline_strikeout	OK	0x00000000	-	bytes=0101000EBC0240E201000141 length=12 GetSizeMax=00000000/43 IsDirty=00000000 class=0BE35203
+q1440.font.IPersistStream.Save.not_ASCII.bold_italic_underline_strikeout	OK	0x00000000	-	bytes=0101000EBC0240E20100034DE93F length=14 GetSizeMax=00000000/43 IsDirty=00000000 class=0BE35203
+q1440.font.IPersistStream.Save.empty_name.bold_italic_underline_strikeout	OK	0x00000000	-	bytes=0101000EBC0240E2010000 length=11 GetSizeMax=00000000/43 IsDirty=00000000 class=0BE35203
+q1440.font.IPersistStream.Load.version_1	OK	0x00000000	-	read=16 of 16 name=Arial size=120000 weight=400 charset=0 italic=0 underline=0 strikeout=0
+q1440.font.IPersistStream.Load.version_2	OK	0x80004005	-	read=1 of 16 name=MS Sans Serif size=82500 weight=400 charset=0 italic=0 underline=0 strikeout=0
+q1440.font.IPersistStream.Load.version_0	OK	0x00000000	-	read=10 of 16 name=Arial size=0 weight=0 charset=0 italic=0 underline=0 strikeout=0
+q1440.font.IPersistStream.Load.italic_700	OK	0x00000000	-	read=16 of 16 name=Arial size=120000 weight=700 charset=0 italic=1 underline=0 strikeout=0
+q1440.font.IPersistStream.Load.all_flags	OK	0x00000000	-	read=16 of 16 name=Arial size=120000 weight=400 charset=0 italic=1 underline=1 strikeout=1
+q1440.font.IPersistStream.Load.name_cut	OK	0x80004005	-	read=13 of 13 name=MS Sans Serif size=82500 weight=400 charset=0 italic=0 underline=0 strikeout=0
+q1440.font.IPersistStream.Load.head_cut	OK	0x80004005	-	read=5 of 5 name=MS Sans Serif size=82500 weight=400 charset=0 italic=0 underline=0 strikeout=0
+q1440.font.IPersistStream.Load.empty_stream	OK	0x80004005	-	read=0 of 0 name=MS Sans Serif size=82500 weight=400 charset=0 italic=0 underline=0 strikeout=0
+q1440.font.IPersistPropertyBag.Save	OK	0x00000000	-	bag: write(Name,vt=8,Arial) write(Size,vt=6,120000) write(Charset,vt=2,0) write(Weight,vt=2,700) write(Underline,vt=11,-1) write(Italic,vt=11,-1) write(Strikethrough,vt=11,-1)
+q1440.font.IPersistPropertyBag.Save.only_changed	OK	0x00000000	-	bag: write(Name,vt=8,Arial) write(Size,vt=6,120000) write(Charset,vt=2,0) write(Weight,vt=2,700) write(Underline,vt=11,-1) write(Italic,vt=11,-1) write(Strikethrough,vt=11,-1)
+q1440.font.IPersistPropertyBag.Load	OK	0x00000000	-	bag: read(Name,vt=8,log=0) read(Size,vt=6,log=0) read(Charset,vt=2,log=0) read(Weight,vt=2,log=0) read(Underline,vt=11,log=0) read(Italic,vt=11,log=0) read(Strikethrough,vt=11,log=0)
+q1440.font.IPersistPropertyBag.InitNew	OK	0x00000000	-	bag:
+q1440.font.end	INFO	-	-	starts=1
+q1440.save_to.IXMLDOMDocument.save.msxml3.new_file	OK	0x00000000	-	file_afterwards=written
+q1440.save_to.IXMLDOMDocument.save.msxml6.new_file	OK	0x00000000	-	file_afterwards=written
+q1440.save_to.OleSavePictureFile.new_file	OK	0x00000000	-	file_afterwards=written
+q1440.save_to.SaveAllChanges.new_file	OK	0x00000000	-	file_afterwards=written
+q1440.save_to.IShellLink.IPersistFile.Save.new_file	OK	0x00000000	-	file_afterwards=written
+q1440.save_to.StgCreateDocfile.new_file	OK	0x00000000	-	file_afterwards=written
+q1440.save_to.IXMLDOMDocument.save.msxml3.over_a_file	OK	0x00000000	-	file_afterwards=written
+q1440.save_to.IXMLDOMDocument.save.msxml6.over_a_file	OK	0x00000000	-	file_afterwards=written
+q1440.save_to.OleSavePictureFile.over_a_file	OK	0x00000000	-	file_afterwards=written
+q1440.save_to.SaveAllChanges.over_a_file	OK	0x00000000	-	file_afterwards=written
+q1440.save_to.IShellLink.IPersistFile.Save.over_a_file	OK	0x00000000	-	file_afterwards=written
+q1440.save_to.StgCreateDocfile.over_a_file	OK	0x00000000	-	file_afterwards=written
+q1440.save_to.IXMLDOMDocument.save.msxml3.missing_folder	OK	0x80070003	-	file_afterwards=none
+q1440.save_to.IXMLDOMDocument.save.msxml6.missing_folder	OK	0x80070003	-	file_afterwards=none
+q1440.save_to.OleSavePictureFile.missing_folder	OK	0x800A004C	-	file_afterwards=none
+q1440.save_to.SaveAllChanges.missing_folder	OK	0x80030003	-	file_afterwards=none
+q1440.save_to.IShellLink.IPersistFile.Save.missing_folder	OK	0x80070003	-	file_afterwards=none
+q1440.save_to.StgCreateDocfile.missing_folder	OK	0x80030003	-	file_afterwards=none
+q1440.save_to.IXMLDOMDocument.save.msxml3.read_only_file	OK	0x80070005	-	file_afterwards=the_old_one
+q1440.save_to.IXMLDOMDocument.save.msxml6.read_only_file	OK	0x80070005	-	file_afterwards=the_old_one
+q1440.save_to.OleSavePictureFile.read_only_file	OK	0x800A004B	-	file_afterwards=the_old_one
+q1440.save_to.SaveAllChanges.read_only_file	OK	0x80070005	-	file_afterwards=the_old_one
+q1440.save_to.IShellLink.IPersistFile.Save.read_only_file	OK	0x80070005	-	file_afterwards=the_old_one
+q1440.save_to.StgCreateDocfile.read_only_file	OK	0x80030005	-	file_afterwards=the_old_one
+q1440.save_to.IXMLDOMDocument.save.msxml3.held_share_0	OK	0x80070020	-	file_afterwards=the_old_one
+q1440.save_to.IXMLDOMDocument.save.msxml6.held_share_0	OK	0x80070020	-	file_afterwards=the_old_one
+q1440.save_to.OleSavePictureFile.held_share_0	OK	0x800A0046	-	file_afterwards=the_old_one
+q1440.save_to.SaveAllChanges.held_share_0	OK	0x80070005	-	file_afterwards=the_old_one
+q1440.save_to.IShellLink.IPersistFile.Save.held_share_0	OK	0x80070020	-	file_afterwards=the_old_one
+q1440.save_to.StgCreateDocfile.held_share_0	OK	0x80030020	-	file_afterwards=the_old_one
+q1440.save_to.IXMLDOMDocument.save.msxml3.held_share_read	OK	0x80070020	-	file_afterwards=the_old_one
+q1440.save_to.IXMLDOMDocument.save.msxml6.held_share_read	OK	0x80070020	-	file_afterwards=the_old_one
+q1440.save_to.OleSavePictureFile.held_share_read	OK	0x800A0046	-	file_afterwards=the_old_one
+q1440.save_to.SaveAllChanges.held_share_read	OK	0x80070005	-	file_afterwards=the_old_one
+q1440.save_to.IShellLink.IPersistFile.Save.held_share_read	OK	0x80070020	-	file_afterwards=the_old_one
+q1440.save_to.StgCreateDocfile.held_share_read	OK	0x80030020	-	file_afterwards=the_old_one
+q1440.save_to.IXMLDOMDocument.save.msxml3.a_folder	OK	0x80070005	-	file_afterwards=empty
+q1440.save_to.IXMLDOMDocument.save.msxml6.a_folder	OK	0x80070005	-	file_afterwards=empty
+q1440.save_to.OleSavePictureFile.a_folder	OK	0x800A004B	-	file_afterwards=empty
+q1440.save_to.SaveAllChanges.a_folder	OK	0x80070005	-	file_afterwards=empty
+q1440.save_to.IShellLink.IPersistFile.Save.a_folder	OK	0x80070005	-	file_afterwards=empty
+q1440.save_to.StgCreateDocfile.a_folder	OK	0x80030005	-	file_afterwards=empty
+q1440.save_to.IXMLDOMDocument.save.msxml3.empty_name	OK	0x80070057	-	file_afterwards=none
+q1440.save_to.IXMLDOMDocument.save.msxml6.empty_name	OK	0x80070057	-	file_afterwards=none
+q1440.save_to.OleSavePictureFile.empty_name	OK	0x800A0035	-	file_afterwards=none
+q1440.save_to.SaveAllChanges.empty_name	OK	0x80030003	-	file_afterwards=none
+q1440.save_to.IShellLink.IPersistFile.Save.empty_name	OK	0x80070003	-	file_afterwards=none
+q1440.save_to.StgCreateDocfile.empty_name	OK	0x80030003	-	file_afterwards=none
+q1440.save_to.setup	INFO	-	-	diskpart=0 ntfs=1 free_kb=53460
+q1440.save_to.IXMLDOMDocument.save.msxml3.full_volume	OK	0x80070070	-	file_afterwards=empty
+q1440.save_to.IXMLDOMDocument.save.msxml6.full_volume	OK	0x80070070	-	file_afterwards=empty
+q1440.save_to.OleSavePictureFile.full_volume	OK	0x800A003D	-	file_afterwards=written
+q1440.save_to.SaveAllChanges.full_volume	OK	0x00000000	-	file_afterwards=none
+q1440.save_to.IShellLink.IPersistFile.Save.full_volume	OK	0x80030070	-	file_afterwards=empty
+q1440.save_to.StgCreateDocfile.full_volume	OK	0x80030070	-	file_afterwards=none
+q1440.save_to.IXMLDOMDocument.save.msxml3.missing_drive	OK	0x80070003	-	file_afterwards=none
+q1440.save_to.IXMLDOMDocument.save.msxml6.missing_drive	OK	0x80070003	-	file_afterwards=none
+q1440.save_to.OleSavePictureFile.missing_drive	OK	0x800A004C	-	file_afterwards=none
+q1440.save_to.SaveAllChanges.missing_drive	OK	0x80030003	-	file_afterwards=none
+q1440.save_to.IShellLink.IPersistFile.Save.missing_drive	OK	0x80070003	-	file_afterwards=none
+q1440.save_to.StgCreateDocfile.missing_drive	OK	0x80030003	-	file_afterwards=none
+q1440.save_to.end	INFO	-	-	starts=1
+q1440.misc.WritePrivateProfileStringW.another_handle.whole_file	OK	1	kept	waits_until_the_lock_is_gone; value_afterwards=a_new_value size=20
+q1440.misc.WritePrivateProfileStringW.another_handle.first_byte	OK	1	kept	waits_until_the_lock_is_gone; value_afterwards=a_new_value size=20
+q1440.misc.WritePrivateProfileStringW.another_handle.beyond_the_end	OK	1	kept	waits_until_the_lock_is_gone; value_afterwards=a_new_value size=20
+q1440.misc.WritePrivateProfileStringW.another_handle.none_share_0	OK	0	32	at_once; value_afterwards=old size=12
+q1440.misc.WritePrivateProfileStringW.another_handle.none_share_read	OK	0	32	at_once; value_afterwards=old size=12
+q1440.misc.OpenColorProfileW.OPEN_ALWAYS.5_bytes.READWRITE	OK	0	2011	valid=9 CloseColorProfile=9/0 size_afterwards=5
+q1440.misc.OpenColorProfileW.OPEN_ALWAYS.5_bytes.READ	OK	0	2011	valid=9 CloseColorProfile=9/0 size_afterwards=5
+q1440.misc.OpenColorProfileW.OPEN_EXISTING.5_bytes.READWRITE	OK	0	2011	valid=9 CloseColorProfile=9/0 size_afterwards=5
+q1440.misc.OpenColorProfileW.OPEN_EXISTING.empty.READWRITE	OK	0	2011	valid=9 CloseColorProfile=9/0 size_afterwards=0
+q1440.misc.OpenColorProfileW.OPEN_ALWAYS.empty.READWRITE	OK	0	2011	valid=9 CloseColorProfile=9/0 size_afterwards=0
+q1440.misc.OpenColorProfileW.CREATE_ALWAYS.5_bytes.READWRITE	OK	1	2012	valid=0 CloseColorProfile=1/DEADBEEF size_afterwards=132
+q1440.misc.OpenColorProfileW.OPEN_ALWAYS.no_file.READWRITE	OK	1	2012	valid=0 CloseColorProfile=1/DEADBEEF size_afterwards=132
+q1440.misc.OpenColorProfileW.TRUNCATE_EXISTING.5_bytes.READWRITE	OK	1	2012	valid=0 CloseColorProfile=1/DEADBEEF size_afterwards=132
+q1440.misc.OpenColorProfileW.OPEN_EXISTING.no_file.READ	OK	0	2	valid=9 CloseColorProfile=9/0 size_afterwards=-1
+q1440.misc.BackupEventLogW.full_volume	OK	0	112	file_afterwards=empty
+q1440.misc.CopyFileW.full_volume	OK	0	112	file_afterwards=none
+q1440.misc.CloseColorProfile.full_volume	OK	1	kept	copied=1 open=1 element=3/0
+q1440.misc.detach	INFO	-	-	0
+q1440.misc.end	INFO	-	-	starts=1

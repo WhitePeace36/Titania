@@ -1,0 +1,27 @@
+#oracle v2 suite=q1440sock5 ptr=8 groups=2
+q1440.rest.reader_stands_still_9s.closesocket.ExitProcess	OK	0x00000000	-	arrived=all end=clean/0 sender is gone when reading began; sender: first send=8388608/0 taken=8388608 closesocket=0/0 at once
+q1440.rest.reader_stands_still_9s.closesocket.TerminateProcess	OK	0x00000000	-	arrived=all end=clean/0 sender is gone when reading began; sender: first send=8388608/0 taken=8388608 closesocket=0/0 at once
+q1440.rest.reader_stands_still_9s.ExitProcess_alone	OK	0x00000000	-	arrived=nothing end=error/10054 sender is gone when reading began; sender: first send=8388608/0 taken=8388608 closesocket=9/0 at once
+q1440.rest.reader_stands_still_9s.shutdown.closesocket.ExitProcess	OK	0x00000000	-	arrived=all end=clean/0 sender is gone when reading began; sender: first send=8388608/0 taken=8388608 closesocket=0/0 at once
+q1440.rest.end	INFO	-	-	starts=1
+q1440.dead.connect	OK	0x00000000	-	 {192.0.2.1 TCP_MAXRT 0: -1/10060 after 21.0 s} {192.0.2.1 TCP_MAXRT 5: -1/10060 after 5.0 s} {198.51.100.77 TCP_MAXRT 0: -1/10060 after 21.0 s} {192.0.2.1 TCP_MAXRT 40: still waiting after 23.5 s} {10.255.255.1 TCP_MAXRT 0: -1/10060 after 21.0 s}
+q1440.dead.options	OK	0x00000000	-	 5:0 6:-256 7:-256 8:-256 9:-256 10:-256 11:error 12:0 13:-256 14:0 15:-256 16:10 17:1 18:-256
+q1440.dead.netsh_global.line	OK	-	-	Querying active state...
+q1440.dead.netsh_global.line#2	OK	-	-	TCP Global Parameters
+q1440.dead.netsh_global.line#3	OK	-	-	----------------------------------------------
+q1440.dead.netsh_global.line#4	OK	-	-	Receive-Side Scaling State          : enabled 
+q1440.dead.netsh_global.line#5	OK	-	-	Receive Window Auto-Tuning Level    : normal 
+q1440.dead.netsh_global.line#6	OK	-	-	Add-On Congestion Control Provider  : default 
+q1440.dead.netsh_global.line#7	OK	-	-	ECN Capability                      : enabled 
+q1440.dead.netsh_global.line#8	OK	-	-	RFC 1323 Timestamps                 : allowed 
+q1440.dead.netsh_global.line#9	OK	-	-	Initial RTO                         : 1000 
+q1440.dead.netsh_global.line#10	OK	-	-	Receive Segment Coalescing State    : enabled 
+q1440.dead.netsh_global.line#11	OK	-	-	Non Sack Rtt Resiliency             : disabled 
+q1440.dead.netsh_global.line#12	OK	-	-	Max SYN Retransmissions             : 4 
+q1440.dead.netsh_global.line#13	OK	-	-	Fast Open                           : disabled 
+q1440.dead.netsh_global.line#14	OK	-	-	Fast Open Fallback                  : enabled 
+q1440.dead.netsh_global.line#15	OK	-	-	HyStart                             : enabled 
+q1440.dead.netsh_global.line#16	OK	-	-	Proportional Rate Reduction         : enabled 
+q1440.dead.netsh_global.line#17	OK	-	-	Pacing Profile                      : off 
+q1440.dead.netsh_global.run	OK	0x00000000	-	lines=17
+q1440.dead.end	INFO	-	-	starts=1

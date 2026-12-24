@@ -1,0 +1,24 @@
+1	q1440.walk.end	INFO	-	-	starts=5
+2	q1440.walk.end	INFO	-	-	starts=5
+3	q1440.walk.end	TIMEOUT	-	-	the group's time is over
+1	q1440.walk.msvcrt._heapwalk.beside_two_threads_64_blocks_first	OK	0x00000000	-	ends with _HEAPEND: sometimes; _HEAPBADNODE: seen; _HEAPBADPTR: never; _HEAPBADBEGIN: never; _HEAPEMPTY: never; no end after 200000 blocks: never; _heapchk not _HEAPOK: never
+2	q1440.walk.msvcrt._heapwalk.beside_two_threads_64_blocks_first	CRASH:80000001	-	-	-
+3	q1440.walk.msvcrt._heapwalk.beside_two_threads_64_blocks_first	TIMEOUT	-	-	-
+1	q1440.walk.numbers.msvcrt.0	INFO	-	-	walks=214231 end=214231 badnode=0 badptr=0 badbegin=0 blocks per walk=11
+2	q1440.walk.numbers.msvcrt.0	INFO	-	-	walks=203493 end=203493 badnode=0 badptr=0 badbegin=0 blocks per walk=11
+3	q1440.walk.numbers.msvcrt.0	INFO	-	-	walks=219250 end=219250 badnode=0 badptr=0 badbegin=0 blocks per walk=11
+1	q1440.walk.numbers.msvcrt.2	INFO	-	-	walks=430 end=190 badnode=240 badptr=0 badbegin=0 blocks per walk=725
+2	
+3	
+1	
+2	q1440.walk.numbers.ucrtbase.0	INFO	-	-	walks=2845 end=2845 badnode=0 badptr=0 badbegin=0 blocks per walk=618
+3	q1440.walk.numbers.ucrtbase.0	INFO	-	-	walks=2862 end=2862 badnode=0 badptr=0 badbegin=0 blocks per walk=618
+1	
+2	q1440.walk.ucrtbase._heapwalk.alone	OK	0x00000000	-	ends with _HEAPEND: always; _HEAPBADNODE: never; _HEAPBADPTR: never; _HEAPBADBEGIN: never; _HEAPEMPTY: never; no end after 200000 blocks: never; _heapchk not _HEAPOK: never
+3	q1440.walk.ucrtbase._heapwalk.alone	OK	0x00000000	-	ends with _HEAPEND: always; _HEAPBADNODE: never; _HEAPBADPTR: never; _HEAPBADBEGIN: never; _HEAPEMPTY: never; no end after 200000 blocks: never; _heapchk not _HEAPOK: never
+1	q1440.walk.ucrtbase._heapwalk.beside_two_threads	CRASH:C0000094	-	-	-
+2	
+3	
+1	q1440.walk.ucrtbase._heapwalk.beside_two_threads_64_blocks_first	TIMEOUT	-	-	-
+2	q1440.walk.ucrtbase._heapwalk.beside_two_threads_64_blocks_first	CRASH:C0000094	-	-	-
+3	q1440.walk.ucrtbase._heapwalk.beside_two_threads_64_blocks_first	TIMEOUT	-	-	-

@@ -1,0 +1,15 @@
+1	q1440.kinds_medium_no_container.key.default	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=F003F
+2	q1440.kinds_medium_no_container.key.default	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+3	q1440.kinds_medium_no_container.key.default	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+1	q1440.kinds_medium_no_container.key.empty_DACL	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+2	q1440.kinds_medium_no_container.key.empty_DACL	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+3	q1440.kinds_medium_no_container.key.empty_DACL	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=60000
+1	q1440.kinds_medium_no_container.key.Everyone_package_refused	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=F003F
+2	q1440.kinds_medium_no_container.key.Everyone_package_refused	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+3	q1440.kinds_medium_no_container.key.Everyone_package_refused	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+1	q1440.kinds_medium_no_container.key.no_DACL	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+2	q1440.kinds_medium_no_container.key.no_DACL	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+3	q1440.kinds_medium_no_container.key.no_DACL	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=F003F
+1	q1440.kinds_medium_no_container.key.no_DACL.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=F003F
+2	q1440.kinds_medium_no_container.key.no_DACL.label_low	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000
+3	q1440.kinds_medium_no_container.key.no_DACL.label_low	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=60000

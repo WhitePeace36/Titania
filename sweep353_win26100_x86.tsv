@@ -1,0 +1,363 @@
+#oracle v2 suite=q1440load2 ptr=4 groups=8
+q1440.missing.function_there.LoadLibrary	OK	0x00000000	-	loaded error=0; the imported DLL afterwards=loaded; LdrLoadDll=00000000
+q1440.missing.function_there.LoadLibrary.ALTERED_SEARCH_PATH	OK	0x00000000	-	loaded error=0; the imported DLL afterwards=loaded
+q1440.missing.function_there.DONT_RESOLVE_DLL_REFERENCES	OK	0x00000000	-	loaded error=0; the imported DLL afterwards=not loaded
+q1440.missing.function_there.program_start	OK	0x00000000	-	; exit code=0
+q1440.missing.function_not_exported.LoadLibrary	OK	0x00000000	-	NULL error=127; the imported DLL afterwards=not loaded; LdrLoadDll=C0000139
+q1440.missing.function_not_exported.LoadLibrary.ALTERED_SEARCH_PATH	OK	0x00000000	-	NULL error=127; the imported DLL afterwards=not loaded
+q1440.missing.function_not_exported.DONT_RESOLVE_DLL_REFERENCES	OK	0x00000000	-	loaded error=0; the imported DLL afterwards=not loaded
+q1440.missing.function_not_exported.program_start	OK	0x00000000	-	; exit code=C0000139
+q1440.missing.dll_missing.LoadLibrary	OK	0x00000000	-	NULL error=126; the imported DLL afterwards=not loaded; LdrLoadDll=C0000135
+q1440.missing.dll_missing.LoadLibrary.ALTERED_SEARCH_PATH	OK	0x00000000	-	NULL error=126; the imported DLL afterwards=not loaded
+q1440.missing.dll_missing.DONT_RESOLVE_DLL_REFERENCES	OK	0x00000000	-	loaded error=0; the imported DLL afterwards=not loaded
+q1440.missing.dll_missing.program_start	OK	0x00000000	-	; exit code=C0000135
+q1440.missing.function_not_in_kernel32.LoadLibrary	OK	0x00000000	-	NULL error=127; the imported DLL afterwards=loaded; LdrLoadDll=C0000139
+q1440.missing.function_not_in_kernel32.LoadLibrary.ALTERED_SEARCH_PATH	OK	0x00000000	-	NULL error=127; the imported DLL afterwards=loaded
+q1440.missing.function_not_in_kernel32.DONT_RESOLVE_DLL_REFERENCES	OK	0x00000000	-	loaded error=0; the imported DLL afterwards=loaded
+q1440.missing.function_not_in_kernel32.program_start	OK	0x00000000	-	; exit code=C0000139
+q1440.missing.dll_without_exports.LoadLibrary	OK	0x00000000	-	NULL error=193; the imported DLL afterwards=not loaded; LdrLoadDll=C000007B
+q1440.missing.dll_without_exports.LoadLibrary.ALTERED_SEARCH_PATH	OK	0x00000000	-	NULL error=193; the imported DLL afterwards=not loaded
+q1440.missing.dll_without_exports.DONT_RESOLVE_DLL_REFERENCES	OK	0x00000000	-	loaded error=0; the imported DLL afterwards=not loaded
+q1440.missing.dll_without_exports.program_start	OK	0x00000000	-	; exit code=C000007B
+q1440.missing.end	INFO	-	-	starts=21
+q1440.race.library.callback_runs	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | dll.callback.thread_attach dll.DllMain.thread_attach work_begins FreeLibrary=1 [then: loaded] work_ends dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) [800 ms later: gone] [object closed: gone] | 
+q1440.race.library.callback_is_queued	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | dll.callback.thread_attach dll.DllMain.thread_attach work_begins FreeLibrary=1 [then: loaded] work_ends dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) [800 ms later: gone] [object closed: gone] | 
+q1440.race.library.object_only	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) FreeLibrary=1 [then: gone] [800 ms later: gone] [object closed: gone] | 
+q1440.race.library.timer_set_for_300_ms	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) FreeLibrary=1 [then: gone] [800 ms later: gone] [object closed: gone] | 
+q1440.race.library.TrySubmitThreadpoolCallback_runs	CRASH:C0000005	-	-	-
+q1440.race.library.callback_runs.without_the_library_set	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | dll.callback.thread_attach dll.DllMain.thread_attach work_begins dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) FreeLibrary=1 [then: gone] work_ends [800 ms later: gone] [object closed: gone] | 
+q1440.race.library.wait_object_set	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) FreeLibrary=1 [then: gone] [800 ms later: gone] [object closed: gone] | 
+q1440.race.library.object_only.closed_before_FreeLibrary	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) FreeLibrary=1 [then: gone] [800 ms later: gone] [object closed: gone] | 
+q1440.race.order.finalization_in_the_program	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | dll.callback.thread_attach dll.DllMain.thread_attach work dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) [event set: gone] finalization_in_the_program(dll gone, event set) [at the end: gone] | 
+q1440.race.order.finalization_in_the_DLL.reference_held	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | dll.callback.thread_attach dll.DllMain.thread_attach work [event set: loaded] finalization_in_the_dll(event set) [at the end: loaded] | 
+q1440.race.order.finalization_in_the_program.library_set_too	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | dll.callback.thread_attach dll.DllMain.thread_attach work dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) [event set: gone] finalization_in_the_program(dll gone, event set) [at the end: gone] | 
+q1440.race.order.finalization_in_the_program.library_set_too.TrySubmit	CRASH:C0000005	-	-	-
+q1440.race.order.no_finalization	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | dll.callback.thread_attach dll.DllMain.thread_attach work dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) [event set: gone] [at the end: gone] | 
+q1440.race.end	INFO	-	-	starts=14
+q1440.fls.while_the_callback_runs.FlsFree	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | dll.callback.thread_attach dll.DllMain.thread_attach fls_begins fls_ends FlsFree=1 after waiting dll.callback.thread_detach dll.DllMain.thread_detach the thread has ended | 
+q1440.fls.while_the_callback_runs.FlsFree.callback_in_a_DLL	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | dll.callback.thread_attach dll.DllMain.thread_attach fls_begins fls_ends dll.callback.thread_detach dll.DllMain.thread_detach FlsFree=1 after waiting the thread has ended | 
+q1440.fls.while_the_callback_runs.FreeLibrary	CRASH:C0000005	-	-	-
+q1440.fls.while_the_callback_runs.FlsFree_then_FreeLibrary	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | dll.callback.thread_attach dll.DllMain.thread_attach fls_begins fls_ends dll.callback.thread_detach dll.DllMain.thread_detach FlsFree=1 after waiting dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) FreeLibrary=1 at once [then: gone] the thread has ended | 
+q1440.fls.while_the_callback_runs.FlsAlloc_gives_the_index_again	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | dll.callback.thread_attach dll.DllMain.thread_attach fls_begins fls_ends FlsAlloc gives the same index after waiting dll.callback.thread_detach dll.DllMain.thread_detach the thread has ended | 
+q1440.fls.while_the_callback_runs.FlsSetValue_by_another_thread	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | dll.callback.thread_attach dll.DllMain.thread_attach fls_begins FlsSetValue=1 at once fls_ends dll.callback.thread_detach dll.DllMain.thread_detach the thread has ended | 
+q1440.fls.end	INFO	-	-	starts=7
+q1440.exit.DLL_by_LoadLibrary_only.ExitProcess	OK	0x00000000	-	exe.callback.process_attach | main | dll.callback.process_attach dll.DllMain.process_attach | thread | dll.callback.thread_attach dll.DllMain.thread_attach exe.callback.thread_attach dll.callback.thread_detach dll.DllMain.thread_detach exe.callback.thread_detach | end | dll.callback.process_detach dll.DllMain.process_detach (at the end of the process) exe.callback.process_detach ; exit code=3
+q1440.exit.DLL_by_LoadLibrary_only.FreeLibrary_then_ExitProcess	OK	0x00000000	-	exe.callback.process_attach | main | dll.callback.process_attach dll.DllMain.process_attach | thread | dll.callback.thread_attach dll.DllMain.thread_attach exe.callback.thread_attach dll.callback.thread_detach dll.DllMain.thread_detach exe.callback.thread_detach | FreeLibrary | dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) | end | exe.callback.process_detach ; exit code=3
+q1440.exit.DLL_by_LoadLibrary_only.return_from_the_entry_point	OK	0x00000000	-	exe.callback.process_attach | main | dll.callback.process_attach dll.DllMain.process_attach | thread | dll.callback.thread_attach dll.DllMain.thread_attach exe.callback.thread_attach dll.callback.thread_detach dll.DllMain.thread_detach exe.callback.thread_detach | end | dll.callback.thread_detach dll.DllMain.thread_detach exe.callback.thread_detach dll.DllMain.process_detach (at the end of the process) ; exit code=1
+q1440.exit.DLL_by_LoadLibrary_only.TerminateProcess	OK	0x00000000	-	exe.callback.process_attach | main | dll.callback.process_attach dll.DllMain.process_attach | thread | dll.callback.thread_attach dll.DllMain.thread_attach exe.callback.thread_attach dll.callback.thread_detach dll.DllMain.thread_detach exe.callback.thread_detach | end | ; exit code=3
+q1440.exit.DLL_imported.ExitProcess	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach exe.callback.process_attach | main | dll.callback.process_attach dll.DllMain.process_attach | thread | dll.callback.thread_attach dll.DllMain.thread_attach dll.callback.thread_attach dll.DllMain.thread_attach exe.callback.thread_attach dll.callback.thread_detach dll.DllMain.thread_detach dll.callback.thread_detach dll.DllMain.thread_detach exe.callback.thread_detach | end | dll.callback.process_detach dll.DllMain.process_detach (at the end of the process) dll.callback.process_detach dll.DllMain.process_detach (at the end of the process) exe.callback.process_detach ; exit code=3
+q1440.exit.DLL_imported.FreeLibrary_then_ExitProcess	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach exe.callback.process_attach | main | dll.callback.process_attach dll.DllMain.process_attach | thread | dll.callback.thread_attach dll.DllMain.thread_attach dll.callback.thread_attach dll.DllMain.thread_attach exe.callback.thread_attach dll.callback.thread_detach dll.DllMain.thread_detach dll.callback.thread_detach dll.DllMain.thread_detach exe.callback.thread_detach | FreeLibrary | dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) | end | dll.callback.process_detach dll.DllMain.process_detach (at the end of the process) exe.callback.process_detach ; exit code=3
+q1440.exit.DLL_imported.return_from_the_entry_point	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach exe.callback.process_attach | main | dll.callback.process_attach dll.DllMain.process_attach | thread | dll.callback.thread_attach dll.DllMain.thread_attach dll.callback.thread_attach dll.DllMain.thread_attach exe.callback.thread_attach dll.callback.thread_detach dll.DllMain.thread_detach dll.callback.thread_detach dll.DllMain.thread_detach exe.callback.thread_detach | end | dll.callback.thread_detach dll.DllMain.thread_detach dll.callback.thread_detach dll.DllMain.thread_detach exe.callback.thread_detach dll.DllMain.process_detach (at the end of the process) dll.DllMain.process_detach (at the end of the process) ; exit code=1
+q1440.exit.DLL_imported.TerminateProcess	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach exe.callback.process_attach | main | dll.callback.process_attach dll.DllMain.process_attach | thread | dll.callback.thread_attach dll.DllMain.thread_attach dll.callback.thread_attach dll.DllMain.thread_attach exe.callback.thread_attach dll.callback.thread_detach dll.DllMain.thread_detach dll.callback.thread_detach dll.DllMain.thread_detach exe.callback.thread_detach | end | ; exit code=3
+q1440.exit.end	INFO	-	-	starts=1
+q1440.delay.all_there.no_hook	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.all_there.hook_gives_NULL	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.all_there.hook_gives_a_function	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.all_there.system_hook_of_kernel32	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.all_there.own_hook_as_system_hook_too	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing.no_hook	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing.hook_gives_NULL	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing.hook_gives_a_function	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing.system_hook_of_kernel32	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing.own_hook_as_system_hook_too	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.function_missing.no_hook	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.function_missing.hook_gives_NULL	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.function_missing.hook_gives_a_function	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.function_missing.system_hook_of_kernel32	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.function_missing.own_hook_as_system_hook_too	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.ordinal_missing.no_hook	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.ordinal_missing.hook_gives_NULL	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.ordinal_missing.hook_gives_a_function	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.ordinal_missing.system_hook_of_kernel32	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.ordinal_missing.own_hook_as_system_hook_too	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing_by_ordinal.no_hook	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing_by_ordinal.hook_gives_NULL	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing_by_ordinal.hook_gives_a_function	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing_by_ordinal.system_hook_of_kernel32	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing_by_ordinal.own_hook_as_system_hook_too	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_is_not_an_image.no_hook	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_is_not_an_image.hook_gives_NULL	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_is_not_an_image.hook_gives_a_function	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_is_not_an_image.system_hook_of_kernel32	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_is_not_an_image.own_hook_as_system_hook_too	OK	0x00000000	-	 result=a function error=77 table entry=untouched module=NULL; result=a function error=77 table entry=untouched module=NULL;
+q1440.delay.end	INFO	-	-	starts=31
+q1440.dtl.TLS_data_and_callbacks.not_called	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | dll.callback.thread_attach dll.DllMain.thread_attach dll.callback.thread_detach dll.DllMain.thread_detach | FreeLibrary | dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) 
+q1440.dtl.TLS_data_and_callbacks.DisableThreadLibraryCalls	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | result=1/0 | dll.callback.thread_attach dll.DllMain.thread_attach dll.callback.thread_detach dll.DllMain.thread_detach | FreeLibrary | dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) 
+q1440.dtl.TLS_data_and_callbacks.LdrDisableThreadCalloutsForDll	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | status=00000000 | dll.callback.thread_attach dll.DllMain.thread_attach dll.callback.thread_detach dll.DllMain.thread_detach | FreeLibrary | dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) 
+q1440.dtl.TLS_callbacks_only.not_called	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | dll.callback.thread_attach dll.DllMain.thread_attach dll.callback.thread_detach dll.DllMain.thread_detach | FreeLibrary | dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) 
+q1440.dtl.TLS_callbacks_only.DisableThreadLibraryCalls	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | result=1/0 | dll.callback.thread_attach dll.DllMain.thread_attach dll.callback.thread_detach dll.DllMain.thread_detach | FreeLibrary | dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) 
+q1440.dtl.TLS_callbacks_only.LdrDisableThreadCalloutsForDll	OK	0x00000000	-	dll.callback.process_attach dll.DllMain.process_attach | status=00000000 | dll.callback.thread_attach dll.DllMain.thread_attach dll.callback.thread_detach dll.DllMain.thread_detach | FreeLibrary | dll.callback.process_detach dll.DllMain.process_detach (FreeLibrary) 
+q1440.dtl.TLS_data_only.not_called	OK	0x00000000	-	dll.DllMain.process_attach | dll.DllMain.thread_attach dll.DllMain.thread_detach | FreeLibrary | dll.DllMain.process_detach (FreeLibrary) 
+q1440.dtl.TLS_data_only.DisableThreadLibraryCalls	OK	0x00000000	-	dll.DllMain.process_attach | result=1/0 | dll.DllMain.thread_attach dll.DllMain.thread_detach | FreeLibrary | dll.DllMain.process_detach (FreeLibrary) 
+q1440.dtl.TLS_data_only.LdrDisableThreadCalloutsForDll	OK	0x00000000	-	dll.DllMain.process_attach | status=00000000 | dll.DllMain.thread_attach dll.DllMain.thread_detach | FreeLibrary | dll.DllMain.process_detach (FreeLibrary) 
+q1440.dtl.TLS_directory_without_data_and_callbacks.not_called	OK	0x00000000	-	dll.DllMain.process_attach | dll.DllMain.thread_attach dll.DllMain.thread_detach | FreeLibrary | dll.DllMain.process_detach (FreeLibrary) 
+q1440.dtl.TLS_directory_without_data_and_callbacks.DisableThreadLibraryCalls	OK	0x00000000	-	dll.DllMain.process_attach | result=1/0 | dll.DllMain.thread_attach dll.DllMain.thread_detach | FreeLibrary | dll.DllMain.process_detach (FreeLibrary) 
+q1440.dtl.TLS_directory_without_data_and_callbacks.LdrDisableThreadCalloutsForDll	OK	0x00000000	-	dll.DllMain.process_attach | status=00000000 | dll.DllMain.thread_attach dll.DllMain.thread_detach | FreeLibrary | dll.DllMain.process_detach (FreeLibrary) 
+q1440.dtl.no_TLS_directory.not_called	OK	0x00000000	-	dll.DllMain.process_attach | dll.DllMain.thread_attach dll.DllMain.thread_detach | FreeLibrary | dll.DllMain.process_detach (FreeLibrary) 
+q1440.dtl.no_TLS_directory.DisableThreadLibraryCalls	OK	0x00000000	-	dll.DllMain.process_attach | result=1/0 | | FreeLibrary | dll.DllMain.process_detach (FreeLibrary) 
+q1440.dtl.no_TLS_directory.LdrDisableThreadCalloutsForDll	OK	0x00000000	-	dll.DllMain.process_attach | status=00000000 | | FreeLibrary | dll.DllMain.process_detach (FreeLibrary) 
+q1440.dtl.MinGW_default.not_called	OK	0x00000000	-	| dll.DllMain.thread_attach dll.DllMain.thread_detach | FreeLibrary | 
+q1440.dtl.MinGW_default.DisableThreadLibraryCalls	OK	0x00000000	-	| result=1/0 | dll.DllMain.thread_attach dll.DllMain.thread_detach | FreeLibrary | 
+q1440.dtl.MinGW_default.LdrDisableThreadCalloutsForDll	OK	0x00000000	-	| status=00000000 | dll.DllMain.thread_attach dll.DllMain.thread_detach | FreeLibrary | 
+q1440.dtl.end	INFO	-	-	starts=19
+q1440.tls.dll.characteristics_000000.data_16	OK	0x00000000	-	load=1/0 aligned to 1: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_000000.data_100	OK	0x00000000	-	load=1/0 aligned to 1: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=0 data=right
+q1440.tls.dll.characteristics_000000.data_4096	OK	0x00000000	-	load=1/0 aligned to 1: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=0 data=right
+q1440.tls.dll.characteristics_100000.data_16	OK	0x00000000	-	load=1/0 aligned to 1: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_100000.data_100	OK	0x00000000	-	load=1/0 aligned to 1: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=0 data=right
+q1440.tls.dll.characteristics_100000.data_4096	OK	0x00000000	-	load=1/0 aligned to 1: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=0 data=right
+q1440.tls.dll.characteristics_200000.data_16	OK	0x00000000	-	load=1/0 aligned to 2: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_200000.data_100	OK	0x00000000	-	load=1/0 aligned to 2: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=0 data=right
+q1440.tls.dll.characteristics_200000.data_4096	OK	0x00000000	-	load=1/0 aligned to 2: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=0 data=right
+q1440.tls.dll.characteristics_400000.data_16	OK	0x00000000	-	load=1/0 aligned to 8: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_400000.data_100	OK	0x00000000	-	load=1/0 aligned to 8: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_400000.data_4096	OK	0x00000000	-	load=1/0 aligned to 8: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=0 data=right
+q1440.tls.dll.characteristics_500000.data_16	OK	0x00000000	-	load=1/0 aligned to 16: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_500000.data_100	OK	0x00000000	-	load=1/0 aligned to 16: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_500000.data_4096	OK	0x00000000	-	load=1/0 aligned to 16: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_600000.data_16	OK	0x00000000	-	load=1/0 aligned to 32: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_600000.data_100	OK	0x00000000	-	load=1/0 aligned to 32: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_600000.data_4096	OK	0x00000000	-	load=1/0 aligned to 32: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_700000.data_16	OK	0x00000000	-	load=1/0 aligned to 64: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_700000.data_100	OK	0x00000000	-	load=1/0 aligned to 64: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_700000.data_4096	OK	0x00000000	-	load=1/0 aligned to 64: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_800000.data_16	OK	0x00000000	-	load=1/0 aligned to 128: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_800000.data_100	OK	0x00000000	-	load=1/0 aligned to 128: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_800000.data_4096	OK	0x00000000	-	load=1/0 aligned to 128: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_900000.data_16	OK	0x00000000	-	load=1/0 aligned to 256: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_900000.data_100	OK	0x00000000	-	load=1/0 aligned to 256: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_900000.data_4096	OK	0x00000000	-	load=1/0 aligned to 256: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_D00000.data_16	OK	0x00000000	-	load=1/0 aligned to 4096: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_D00000.data_100	OK	0x00000000	-	load=1/0 aligned to 4096: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_D00000.data_4096	OK	0x00000000	-	load=1/0 aligned to 4096: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_E00000.data_16	OK	0x00000000	-	load=1/0 aligned to 8192: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_E00000.data_100	OK	0x00000000	-	load=1/0 aligned to 8192: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_E00000.data_4096	OK	0x00000000	-	load=1/0 aligned to 8192: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_F00000.data_16	OK	0x00000000	-	load=1/0 aligned to 16384: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_F00000.data_100	OK	0x00000000	-	load=1/0 aligned to 16384: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.dll.characteristics_F00000.data_4096	OK	0x00000000	-	load=1/0 aligned to 16384: this thread=1 the earlier thread=1 of 8 later ones=8; of the later ones aligned to 8=8 to 16=8 data=right
+q1440.tls.program.characteristics_000000	OK	0x00000000	-	first thread yes, of 9 threads aligned: 9 data right ; exit code=0
+q1440.tls.program.characteristics_100000	OK	0x00000000	-	first thread yes, of 9 threads aligned: 9 data right ; exit code=0
+q1440.tls.program.characteristics_200000	OK	0x00000000	-	first thread yes, of 9 threads aligned: 9 data right ; exit code=0
+q1440.tls.program.characteristics_400000	OK	0x00000000	-	first thread yes, of 9 threads aligned: 9 data right ; exit code=0
+q1440.tls.program.characteristics_500000	OK	0x00000000	-	first thread yes, of 9 threads aligned: 9 data right ; exit code=0
+q1440.tls.program.characteristics_600000	OK	0x00000000	-	first thread yes, of 9 threads aligned: 9 data right ; exit code=0
+q1440.tls.program.characteristics_700000	OK	0x00000000	-	first thread yes, of 9 threads aligned: 9 data right ; exit code=0
+q1440.tls.program.characteristics_800000	OK	0x00000000	-	first thread yes, of 9 threads aligned: 9 data right ; exit code=0
+q1440.tls.program.characteristics_900000	OK	0x00000000	-	first thread yes, of 9 threads aligned: 9 data right ; exit code=0
+q1440.tls.program.characteristics_D00000	OK	0x00000000	-	first thread yes, of 9 threads aligned: 9 data right ; exit code=0
+q1440.tls.program.characteristics_E00000	OK	0x00000000	-	first thread yes, of 9 threads aligned: 9 data right ; exit code=0
+q1440.tls.program.characteristics_F00000	OK	0x00000000	-	first thread yes, of 9 threads aligned: 9 data right ; exit code=0
+q1440.tls.end	INFO	-	-	starts=37
+q1440.names.run	OK	0x00000000	-	exit code=0
+q1440.names.sub\x.dll.LoadLibrary	OK	0x00000000	-	prog\sub\x.dll
+q1440.names.sub\x.dll.AS_DATAFILE	OK	0x00000000	-	prog\sub\x.dll
+q1440.names.sub\x.dll.AS_IMAGE_RESOURCE	OK	0x00000000	-	prog\sub\x.dll
+q1440.names.sub\x.dll.ALTERED_SEARCH_PATH	OK	0x00000000	-	cur\sub\x.dll
+q1440.names.sub\x.dll.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	prog\sub\x.dll
+q1440.names.sub\x.dll.SearchPath	OK	0x00000000	-	prog\sub\x.dll
+q1440.names.sub\x.LoadLibrary	OK	0x00000000	-	prog\sub\x.dll
+q1440.names.sub\x.AS_DATAFILE	OK	0x00000000	-	prog\sub\x.dll
+q1440.names.sub\x.AS_IMAGE_RESOURCE	OK	0x00000000	-	prog\sub\x.dll
+q1440.names.sub\x.ALTERED_SEARCH_PATH	OK	0x00000000	-	cur\sub\x.dll
+q1440.names.sub\x.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	prog\sub\x.dll
+q1440.names.sub\x.SearchPath	OK	0x00000000	-	prog\sub\x.dll
+q1440.names.sub\onlyp.dll.LoadLibrary	OK	0x00000000	-	prog\sub\onlyp.dll
+q1440.names.sub\onlyp.dll.AS_DATAFILE	OK	0x00000000	-	prog\sub\onlyp.dll
+q1440.names.sub\onlyp.dll.AS_IMAGE_RESOURCE	OK	0x00000000	-	prog\sub\onlyp.dll
+q1440.names.sub\onlyp.dll.ALTERED_SEARCH_PATH	OK	0x00000000	-	error 126
+q1440.names.sub\onlyp.dll.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	prog\sub\onlyp.dll
+q1440.names.sub\onlyp.dll.SearchPath	OK	0x00000000	-	prog\sub\onlyp.dll
+q1440.names.sub\onlyp.LoadLibrary	OK	0x00000000	-	prog\sub\onlyp.dll
+q1440.names.sub\onlyp.AS_DATAFILE	OK	0x00000000	-	prog\sub\onlyp.dll
+q1440.names.sub\onlyp.AS_IMAGE_RESOURCE	OK	0x00000000	-	prog\sub\onlyp.dll
+q1440.names.sub\onlyp.ALTERED_SEARCH_PATH	OK	0x00000000	-	error 126
+q1440.names.sub\onlyp.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	prog\sub\onlyp.dll
+q1440.names.sub\onlyp.SearchPath	OK	0x00000000	-	prog\sub\onlyp.dll
+q1440.names.sub/x.dll.LoadLibrary	OK	0x00000000	-	prog\sub\x.dll
+q1440.names.sub/x.dll.AS_DATAFILE	OK	0x00000000	-	prog\sub\x.dll
+q1440.names.sub/x.dll.AS_IMAGE_RESOURCE	OK	0x00000000	-	prog\sub\x.dll
+q1440.names.sub/x.dll.ALTERED_SEARCH_PATH	OK	0x00000000	-	prog\sub\x.dll
+q1440.names.sub/x.dll.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	prog\sub\x.dll
+q1440.names.sub/x.dll.SearchPath	OK	0x00000000	-	prog\sub\x.dll
+q1440.names.C:x.dll.LoadLibrary	OK	0x00000000	-	error 126
+q1440.names.C:x.dll.AS_DATAFILE	OK	0x00000000	-	cur\x.dll
+q1440.names.C:x.dll.AS_IMAGE_RESOURCE	OK	0x00000000	-	cur\x.dll
+q1440.names.C:x.dll.ALTERED_SEARCH_PATH	OK	0x00000000	-	error 126
+q1440.names.C:x.dll.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	error 126
+q1440.names.C:x.dll.SearchPath	OK	0x00000000	-	cur\x.dll
+q1440.names.C:onlyp.dll.LoadLibrary	OK	0x00000000	-	error 126
+q1440.names.C:onlyp.dll.AS_DATAFILE	OK	0x00000000	-	error 2
+q1440.names.C:onlyp.dll.AS_IMAGE_RESOURCE	OK	0x00000000	-	error 2
+q1440.names.C:onlyp.dll.ALTERED_SEARCH_PATH	OK	0x00000000	-	error 126
+q1440.names.C:onlyp.dll.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	error 126
+q1440.names.C:onlyp.dll.SearchPath	OK	0x00000000	-	error 2
+q1440.names.C:sub\x.dll.LoadLibrary	OK	0x00000000	-	cur\sub\x.dll
+q1440.names.C:sub\x.dll.AS_DATAFILE	OK	0x00000000	-	cur\sub\x.dll
+q1440.names.C:sub\x.dll.AS_IMAGE_RESOURCE	OK	0x00000000	-	cur\sub\x.dll
+q1440.names.C:sub\x.dll.ALTERED_SEARCH_PATH	OK	0x00000000	-	cur\sub\x.dll
+q1440.names.C:sub\x.dll.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	cur\sub\x.dll
+q1440.names.C:sub\x.dll.SearchPath	OK	0x00000000	-	cur\sub\x.dll
+q1440.names.x..LoadLibrary	OK	0x00000000	-	error 126
+q1440.names.x..AS_DATAFILE	OK	0x00000000	-	error 2
+q1440.names.x..AS_IMAGE_RESOURCE	OK	0x00000000	-	error 2
+q1440.names.x..ALTERED_SEARCH_PATH	OK	0x00000000	-	error 126
+q1440.names.x..SEARCH_DEFAULT_DIRS	OK	0x00000000	-	error 126
+q1440.names.x..SearchPath	OK	0x00000000	-	error 2
+q1440.names.x.LoadLibrary	OK	0x00000000	-	prog\x.dll
+q1440.names.x.AS_DATAFILE	OK	0x00000000	-	prog\x.dll
+q1440.names.x.AS_IMAGE_RESOURCE	OK	0x00000000	-	prog\x.dll
+q1440.names.x.ALTERED_SEARCH_PATH	OK	0x00000000	-	prog\x.dll
+q1440.names.x.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	prog\x.dll
+q1440.names.x.SearchPath	OK	0x00000000	-	prog\x.dll
+q1440.names.noext..LoadLibrary	OK	0x00000000	-	prog\noext
+q1440.names.noext..AS_DATAFILE	OK	0x00000000	-	prog\noext
+q1440.names.noext..AS_IMAGE_RESOURCE	OK	0x00000000	-	prog\noext
+q1440.names.noext..ALTERED_SEARCH_PATH	OK	0x00000000	-	prog\noext
+q1440.names.noext..SEARCH_DEFAULT_DIRS	OK	0x00000000	-	prog\noext
+q1440.names.noext..SearchPath	OK	0x00000000	-	prog\noext
+q1440.names.noext.LoadLibrary	OK	0x00000000	-	error 126
+q1440.names.noext.AS_DATAFILE	OK	0x00000000	-	error 2
+q1440.names.noext.AS_IMAGE_RESOURCE	OK	0x00000000	-	error 2
+q1440.names.noext.ALTERED_SEARCH_PATH	OK	0x00000000	-	error 126
+q1440.names.noext.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	error 126
+q1440.names.noext.SearchPath	OK	0x00000000	-	error 2
+q1440.names.dot.dll..LoadLibrary	OK	0x00000000	-	cur\dot.dll
+q1440.names.dot.dll..AS_DATAFILE	OK	0x00000000	-	cur\dot.dll
+q1440.names.dot.dll..AS_IMAGE_RESOURCE	OK	0x00000000	-	cur\dot.dll
+q1440.names.dot.dll..ALTERED_SEARCH_PATH	OK	0x00000000	-	cur\dot.dll
+q1440.names.dot.dll..SEARCH_DEFAULT_DIRS	OK	0x00000000	-	error 126
+q1440.names.dot.dll..SearchPath	OK	0x00000000	-	cur\dot.dll
+q1440.names..\x.dll.LoadLibrary	OK	0x00000000	-	prog\x.dll
+q1440.names..\x.dll.AS_DATAFILE	OK	0x00000000	-	cur\x.dll
+q1440.names..\x.dll.AS_IMAGE_RESOURCE	OK	0x00000000	-	cur\x.dll
+q1440.names..\x.dll.ALTERED_SEARCH_PATH	OK	0x00000000	-	cur\x.dll
+q1440.names..\x.dll.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	prog\x.dll
+q1440.names..\x.dll.SearchPath	OK	0x00000000	-	cur\x.dll
+q1440.names..\x.LoadLibrary	OK	0x00000000	-	prog\x.dll
+q1440.names..\x.AS_DATAFILE	OK	0x00000000	-	cur\x.dll
+q1440.names..\x.AS_IMAGE_RESOURCE	OK	0x00000000	-	cur\x.dll
+q1440.names..\x.ALTERED_SEARCH_PATH	OK	0x00000000	-	cur\x.dll
+q1440.names..\x.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	prog\x.dll
+q1440.names..\x.SearchPath	OK	0x00000000	-	cur\x.dll
+q1440.names..\onlyp.dll.LoadLibrary	OK	0x00000000	-	prog\onlyp.dll
+q1440.names..\onlyp.dll.AS_DATAFILE	OK	0x00000000	-	error 2
+q1440.names..\onlyp.dll.AS_IMAGE_RESOURCE	OK	0x00000000	-	error 2
+q1440.names..\onlyp.dll.ALTERED_SEARCH_PATH	OK	0x00000000	-	error 126
+q1440.names..\onlyp.dll.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	prog\onlyp.dll
+q1440.names..\onlyp.dll.SearchPath	OK	0x00000000	-	error 2
+q1440.names...\cur\x.dll.LoadLibrary	OK	0x00000000	-	cur\x.dll
+q1440.names...\cur\x.dll.AS_DATAFILE	OK	0x00000000	-	cur\x.dll
+q1440.names...\cur\x.dll.AS_IMAGE_RESOURCE	OK	0x00000000	-	cur\x.dll
+q1440.names...\cur\x.dll.ALTERED_SEARCH_PATH	OK	0x00000000	-	cur\x.dll
+q1440.names...\cur\x.dll.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	cur\x.dll
+q1440.names...\cur\x.dll.SearchPath	OK	0x00000000	-	cur\x.dll
+q1440.names.x.dll.LoadLibrary	OK	0x00000000	-	prog\x.dll
+q1440.names.x.dll.AS_DATAFILE	OK	0x00000000	-	prog\x.dll
+q1440.names.x.dll.AS_IMAGE_RESOURCE	OK	0x00000000	-	prog\x.dll
+q1440.names.x.dll.ALTERED_SEARCH_PATH	OK	0x00000000	-	prog\x.dll
+q1440.names.x.dll.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	prog\x.dll
+q1440.names.x.dll.SearchPath	OK	0x00000000	-	prog\x.dll
+q1440.names.onlyp.dll.LoadLibrary	OK	0x00000000	-	prog\onlyp.dll
+q1440.names.onlyp.dll.AS_DATAFILE	OK	0x00000000	-	prog\onlyp.dll
+q1440.names.onlyp.dll.AS_IMAGE_RESOURCE	OK	0x00000000	-	prog\onlyp.dll
+q1440.names.onlyp.dll.ALTERED_SEARCH_PATH	OK	0x00000000	-	prog\onlyp.dll
+q1440.names.onlyp.dll.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	prog\onlyp.dll
+q1440.names.onlyp.dll.SearchPath	OK	0x00000000	-	prog\onlyp.dll
+q1440.names.onlyp.LoadLibrary	OK	0x00000000	-	prog\onlyp.dll
+q1440.names.onlyp.AS_DATAFILE	OK	0x00000000	-	prog\onlyp.dll
+q1440.names.onlyp.AS_IMAGE_RESOURCE	OK	0x00000000	-	prog\onlyp.dll
+q1440.names.onlyp.ALTERED_SEARCH_PATH	OK	0x00000000	-	prog\onlyp.dll
+q1440.names.onlyp.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	prog\onlyp.dll
+q1440.names.onlyp.SearchPath	OK	0x00000000	-	prog\onlyp.dll
+q1440.names.onlyc.dll.LoadLibrary	OK	0x00000000	-	cur\onlyc.dll
+q1440.names.onlyc.dll.AS_DATAFILE	OK	0x00000000	-	cur\onlyc.dll
+q1440.names.onlyc.dll.AS_IMAGE_RESOURCE	OK	0x00000000	-	cur\onlyc.dll
+q1440.names.onlyc.dll.ALTERED_SEARCH_PATH	OK	0x00000000	-	cur\onlyc.dll
+q1440.names.onlyc.dll.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	error 126
+q1440.names.onlyc.dll.SearchPath	OK	0x00000000	-	cur\onlyc.dll
+q1440.names.onlyc.LoadLibrary	OK	0x00000000	-	cur\onlyc.dll
+q1440.names.onlyc.AS_DATAFILE	OK	0x00000000	-	cur\onlyc.dll
+q1440.names.onlyc.AS_IMAGE_RESOURCE	OK	0x00000000	-	cur\onlyc.dll
+q1440.names.onlyc.ALTERED_SEARCH_PATH	OK	0x00000000	-	cur\onlyc.dll
+q1440.names.onlyc.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	error 126
+q1440.names.onlyc.SearchPath	OK	0x00000000	-	cur\onlyc.dll
+q1440.names.*cur\x.LoadLibrary	OK	0x00000000	-	cur\x.dll
+q1440.names.*cur\x.AS_DATAFILE	OK	0x00000000	-	cur\x.dll
+q1440.names.*cur\x.AS_IMAGE_RESOURCE	OK	0x00000000	-	cur\x.dll
+q1440.names.*cur\x.ALTERED_SEARCH_PATH	OK	0x00000000	-	cur\x.dll
+q1440.names.*cur\x.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	cur\x.dll
+q1440.names.*cur\x.SearchPath	OK	0x00000000	-	cur\x.dll
+q1440.names.*cur\x..LoadLibrary	OK	0x00000000	-	error 126
+q1440.names.*cur\x..AS_DATAFILE	OK	0x00000000	-	error 2
+q1440.names.*cur\x..AS_IMAGE_RESOURCE	OK	0x00000000	-	error 2
+q1440.names.*cur\x..ALTERED_SEARCH_PATH	OK	0x00000000	-	error 126
+q1440.names.*cur\x..SEARCH_DEFAULT_DIRS	OK	0x00000000	-	error 126
+q1440.names.*cur\x..SearchPath	OK	0x00000000	-	error 2
+q1440.names.*cur\noext.LoadLibrary	OK	0x00000000	-	error 126
+q1440.names.*cur\noext.AS_DATAFILE	OK	0x00000000	-	cur\noext
+q1440.names.*cur\noext.AS_IMAGE_RESOURCE	OK	0x00000000	-	cur\noext
+q1440.names.*cur\noext.ALTERED_SEARCH_PATH	OK	0x00000000	-	error 126
+q1440.names.*cur\noext.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	error 126
+q1440.names.*cur\noext.SearchPath	OK	0x00000000	-	cur\noext
+q1440.names.*cur\noext..LoadLibrary	OK	0x00000000	-	cur\noext
+q1440.names.*cur\noext..AS_DATAFILE	OK	0x00000000	-	cur\noext
+q1440.names.*cur\noext..AS_IMAGE_RESOURCE	OK	0x00000000	-	cur\noext
+q1440.names.*cur\noext..ALTERED_SEARCH_PATH	OK	0x00000000	-	cur\noext
+q1440.names.*cur\noext..SEARCH_DEFAULT_DIRS	OK	0x00000000	-	cur\noext
+q1440.names.*cur\noext..SearchPath	OK	0x00000000	-	cur\noext
+q1440.names.*cur\x.dll.LoadLibrary	OK	0x00000000	-	cur\x.dll
+q1440.names.*cur\x.dll.AS_DATAFILE	OK	0x00000000	-	cur\x.dll
+q1440.names.*cur\x.dll.AS_IMAGE_RESOURCE	OK	0x00000000	-	cur\x.dll
+q1440.names.*cur\x.dll.ALTERED_SEARCH_PATH	OK	0x00000000	-	cur\x.dll
+q1440.names.*cur\x.dll.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	cur\x.dll
+q1440.names.*cur\x.dll.SearchPath	OK	0x00000000	-	cur\x.dll
+q1440.names.\??\*cur\x.dll.LoadLibrary	OK	0x00000000	-	error 126
+q1440.names.\??\*cur\x.dll.AS_DATAFILE	OK	0x00000000	-	error 123
+q1440.names.\??\*cur\x.dll.AS_IMAGE_RESOURCE	OK	0x00000000	-	error 123
+q1440.names.\??\*cur\x.dll.ALTERED_SEARCH_PATH	OK	0x00000000	-	error 126
+q1440.names.\??\*cur\x.dll.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	error 126
+q1440.names.\??\*cur\x.dll.SearchPath	OK	0x00000000	-	cur\x.dll
+q1440.names.\\?\*cur\x.dll.LoadLibrary	OK	0x00000000	-	cur\x.dll
+q1440.names.\\?\*cur\x.dll.AS_DATAFILE	OK	0x00000000	-	cur\x.dll
+q1440.names.\\?\*cur\x.dll.AS_IMAGE_RESOURCE	OK	0x00000000	-	cur\x.dll
+q1440.names.\\?\*cur\x.dll.ALTERED_SEARCH_PATH	OK	0x00000000	-	cur\x.dll
+q1440.names.\\?\*cur\x.dll.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	cur\x.dll
+q1440.names.\\?\*cur\x.dll.SearchPath	OK	0x00000000	-	cur\x.dll
+q1440.names.\\?\*cur\x.LoadLibrary	OK	0x00000000	-	cur\x.dll
+q1440.names.\\?\*cur\x.AS_DATAFILE	OK	0x00000000	-	cur\x.dll
+q1440.names.\\?\*cur\x.AS_IMAGE_RESOURCE	OK	0x00000000	-	cur\x.dll
+q1440.names.\\?\*cur\x.ALTERED_SEARCH_PATH	OK	0x00000000	-	cur\x.dll
+q1440.names.\\?\*cur\x.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	cur\x.dll
+q1440.names.\\?\*cur\x.SearchPath	OK	0x00000000	-	cur\x.dll
+q1440.names.x.dll .LoadLibrary	OK	0x00000000	-	prog\x.dll
+q1440.names.x.dll .AS_DATAFILE	OK	0x00000000	-	prog\x.dll
+q1440.names.x.dll .AS_IMAGE_RESOURCE	OK	0x00000000	-	prog\x.dll
+q1440.names.x.dll .ALTERED_SEARCH_PATH	OK	0x00000000	-	prog\x.dll
+q1440.names.x.dll .SEARCH_DEFAULT_DIRS	OK	0x00000000	-	prog\x.dll
+q1440.names.x.dll .SearchPath	OK	0x00000000	-	prog\x.dll
+q1440.names. x.dll.LoadLibrary	OK	0x00000000	-	error 126
+q1440.names. x.dll.AS_DATAFILE	OK	0x00000000	-	error 2
+q1440.names. x.dll.AS_IMAGE_RESOURCE	OK	0x00000000	-	error 2
+q1440.names. x.dll.ALTERED_SEARCH_PATH	OK	0x00000000	-	error 126
+q1440.names. x.dll.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	error 126
+q1440.names. x.dll.SearchPath	OK	0x00000000	-	error 2
+q1440.names.(empty).LoadLibrary	OK	0x00000000	-	error 87
+q1440.names.(empty).AS_DATAFILE	OK	0x00000000	-	error 87
+q1440.names.(empty).AS_IMAGE_RESOURCE	OK	0x00000000	-	error 87
+q1440.names.(empty).ALTERED_SEARCH_PATH	OK	0x00000000	-	error 87
+q1440.names.(empty).SEARCH_DEFAULT_DIRS	OK	0x00000000	-	error 87
+q1440.names.(empty).SearchPath	OK	0x00000000	-	error 87
+q1440.names...LoadLibrary	OK	0x00000000	-	error 6
+q1440.names...AS_DATAFILE	OK	0x00000000	-	error 5
+q1440.names...AS_IMAGE_RESOURCE	OK	0x00000000	-	error 5
+q1440.names...ALTERED_SEARCH_PATH	OK	0x00000000	-	error 6
+q1440.names...SEARCH_DEFAULT_DIRS	OK	0x00000000	-	error 6
+q1440.names...SearchPath	OK	0x00000000	-	prog
+q1440.names.sub.LoadLibrary	OK	0x00000000	-	error 126
+q1440.names.sub.AS_DATAFILE	OK	0x00000000	-	error 2
+q1440.names.sub.AS_IMAGE_RESOURCE	OK	0x00000000	-	error 2
+q1440.names.sub.ALTERED_SEARCH_PATH	OK	0x00000000	-	error 126
+q1440.names.sub.SEARCH_DEFAULT_DIRS	OK	0x00000000	-	error 126
+q1440.names.sub.SearchPath	OK	0x00000000	-	error 2
+q1440.names.end	INFO	-	-	starts=1

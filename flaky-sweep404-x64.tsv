@@ -1,0 +1,24 @@
+1	q1440.cancel.numbers.both_cancel.one_shot	INFO	-	-	both=0 none=0 first=99980 second=20 still set=0 again=0
+2	q1440.cancel.numbers.both_cancel.one_shot	INFO	-	-	both=0 none=0 first=99910 second=90 still set=0 again=0
+3	q1440.cancel.numbers.both_cancel.one_shot	INFO	-	-	both=0 none=0 first=99921 second=79 still set=0 again=0
+1	q1440.cancel.numbers.both_cancel.periodic	INFO	-	-	both=0 none=0 first=99860 second=140 still set=0 again=0
+2	q1440.cancel.numbers.both_cancel.periodic	INFO	-	-	both=0 none=0 first=99683 second=317 still set=0 again=0
+3	q1440.cancel.numbers.both_cancel.periodic	INFO	-	-	both=0 none=0 first=99905 second=95 still set=0 again=0
+1	q1440.cancel.numbers.one_cancels_one_sets_anew.one_shot	INFO	-	-	both=11 none=0 first=99989 second=0 still set=99989 again=99989
+2	q1440.cancel.numbers.one_cancels_one_sets_anew.one_shot	INFO	-	-	both=5 none=0 first=99995 second=0 still set=99995 again=99995
+3	q1440.cancel.numbers.one_cancels_one_sets_anew.one_shot	INFO	-	-	both=5 none=0 first=99995 second=0 still set=99995 again=99995
+1	q1440.cancel.numbers.one_cancels_one_sets_anew.periodic	INFO	-	-	both=23 none=0 first=99977 second=0 still set=99977 again=99977
+2	q1440.cancel.numbers.one_cancels_one_sets_anew.periodic	INFO	-	-	both=15 none=0 first=99985 second=0 still set=99985 again=99985
+3	q1440.cancel.numbers.one_cancels_one_sets_anew.periodic	INFO	-	-	both=6 none=0 first=99994 second=0 still set=99994 again=99994
+1	q1440.race.numbers.0	INFO	-	-	n=2850 TRUE+run=0 FALSE+none=0 TRUE+none=2687 FALSE+run=163
+2	q1440.race.numbers.0	INFO	-	-	n=2859 TRUE+run=0 FALSE+none=0 TRUE+none=2701 FALSE+run=158
+3	q1440.race.numbers.0	INFO	-	-	n=2856 TRUE+run=0 FALSE+none=0 TRUE+none=2700 FALSE+run=156
+1	q1440.race.numbers.1	INFO	-	-	n=123127 TRUE+run=0 FALSE+none=3 TRUE+none=122944 FALSE+run=180
+2	q1440.race.numbers.1	INFO	-	-	n=121665 TRUE+run=0 FALSE+none=2 TRUE+none=121482 FALSE+run=181
+3	q1440.race.numbers.1	INFO	-	-	n=121475 TRUE+run=0 FALSE+none=1 TRUE+none=121291 FALSE+run=183
+1	q1440.race.numbers.2	INFO	-	-	n=2862 TRUE+run=0 FALSE+none=3 TRUE+none=2699 FALSE+run=160
+2	q1440.race.numbers.2	INFO	-	-	n=2861 TRUE+run=0 FALSE+none=0 TRUE+none=2695 FALSE+run=166
+3	q1440.race.numbers.2	INFO	-	-	n=2860 TRUE+run=0 FALSE+none=1 TRUE+none=2695 FALSE+run=164
+1	q1440.race.one_shot_1_ms.Wait_with_cancel_after.cancelled_when_due	OK	0x00000000	-	TRUE and the callback ran: never; FALSE and no callback: seen; TRUE without a callback: seen; FALSE with a callback: seen
+2	q1440.race.one_shot_1_ms.Wait_with_cancel_after.cancelled_when_due	OK	0x00000000	-	TRUE and the callback ran: never; FALSE and no callback: never; TRUE without a callback: seen; FALSE with a callback: seen
+3	q1440.race.one_shot_1_ms.Wait_with_cancel_after.cancelled_when_due	OK	0x00000000	-	TRUE and the callback ran: never; FALSE and no callback: seen; TRUE without a callback: seen; FALSE with a callback: seen

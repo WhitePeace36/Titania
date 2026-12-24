@@ -1,0 +1,473 @@
+#oracle v2 suite=q1440cells ptr=8 groups=6
+q1440.cell.SafeArrayDestroyData.VT_UNKNOWN	OK	0x00000000	-	Release(0): cells=[0 1 2 3] bounds=4 cLocks=0; Release(1): cells=[0 1 2 3] bounds=4 cLocks=0; Release(2): cells=[0 1 2 3] bounds=4 cLocks=0; Release(3): cells=[0 1 2 3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.SafeArrayDestroy.VT_UNKNOWN	OK	0x00000000	-	Release(0): cells=[0 1 2 3] bounds=4 cLocks=0; Release(1): cells=[0 1 2 3] bounds=4 cLocks=0; Release(2): cells=[0 1 2 3] bounds=4 cLocks=0; Release(3): cells=[0 1 2 3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.VariantClear.VT_UNKNOWN	OK	0x00000000	-	Release(0): cells=[0 1 2 3] bounds=4 cLocks=0; Release(1): cells=[0 1 2 3] bounds=4 cLocks=0; Release(2): cells=[0 1 2 3] bounds=4 cLocks=0; Release(3): cells=[0 1 2 3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.SafeArrayRedim_to_2.VT_UNKNOWN	OK	0x00000000	-	Release(2): cells=[0 1 2 3] pvData=new:[0 1] bounds=2 cLocks=0; Release(3): cells=[0 1 2 3] pvData=new:[0 1] bounds=2 cLocks=0; refs=1,1,0,0
+q1440.cell.SafeArrayRedim_to_0.VT_UNKNOWN	OK	0x00000000	-	Release(0): cells=[0 1 2 3] pvData=new:[] bounds=0 cLocks=0; Release(1): cells=[0 1 2 3] pvData=new:[] bounds=0 cLocks=0; Release(2): cells=[0 1 2 3] pvData=new:[] bounds=0 cLocks=0; Release(3): cells=[0 1 2 3] pvData=new:[] bounds=0 cLocks=0; refs=0,0,0,0
+q1440.cell.SafeArrayRedim_to_6.VT_UNKNOWN	OK	0x00000000	-	refs=1,1,1,1
+q1440.cell.SafeArrayRedim_lower_bound_1.VT_UNKNOWN	OK	0x00000000	-	refs=1,1,1,1
+q1440.cell.SafeArrayPutElement(1).VT_UNKNOWN	OK	0x00000000	-	Release(1): cells=[0 1 2 3] bounds=4 cLocks=1; refs=1,0,1,1,2,1,1,1
+q1440.cell.SafeArrayPutElement(1).empty.VT_UNKNOWN	OK	0x00000000	-	Release(1): cells=[0 1 2 3] bounds=4 cLocks=1; refs=1,0,1,1
+q1440.cell.SafeArrayCopyData_over_it.VT_UNKNOWN	OK	0x00000000	-	Release(0): cells=[0 1 2 3] bounds=4 cLocks=1; Release(1): cells=[4 1 2 3] bounds=4 cLocks=1; Release(2): cells=[4 5 2 3] bounds=4 cLocks=1; Release(3): cells=[4 5 6 3] bounds=4 cLocks=1; refs=0,0,0,0,2,2,2,2
+q1440.cell.VariantCopy_over_it.VT_UNKNOWN	OK	0x00000000	-	Release(0): cells=[0 1 2 3] bounds=4 cLocks=0; Release(1): cells=[0 1 2 3] bounds=4 cLocks=0; Release(2): cells=[0 1 2 3] bounds=4 cLocks=0; Release(3): cells=[0 1 2 3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.VariantChangeType_over_it.VT_UNKNOWN	OK	0x00000000	-	Release(0): cells=[0 1 2 3] bounds=4 cLocks=0; Release(1): cells=[0 1 2 3] bounds=4 cLocks=0; Release(2): cells=[0 1 2 3] bounds=4 cLocks=0; Release(3): cells=[0 1 2 3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.SafeArrayDestroyData.VT_DISPATCH	OK	0x00000000	-	Release(0): cells=[0 1 2 3] bounds=4 cLocks=0; Release(1): cells=[0 1 2 3] bounds=4 cLocks=0; Release(2): cells=[0 1 2 3] bounds=4 cLocks=0; Release(3): cells=[0 1 2 3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.SafeArrayDestroy.VT_DISPATCH	OK	0x00000000	-	Release(0): cells=[0 1 2 3] bounds=4 cLocks=0; Release(1): cells=[0 1 2 3] bounds=4 cLocks=0; Release(2): cells=[0 1 2 3] bounds=4 cLocks=0; Release(3): cells=[0 1 2 3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.VariantClear.VT_DISPATCH	OK	0x00000000	-	Release(0): cells=[0 1 2 3] bounds=4 cLocks=0; Release(1): cells=[0 1 2 3] bounds=4 cLocks=0; Release(2): cells=[0 1 2 3] bounds=4 cLocks=0; Release(3): cells=[0 1 2 3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.SafeArrayRedim_to_2.VT_DISPATCH	OK	0x00000000	-	Release(2): cells=[0 1 2 3] pvData=new:[0 1] bounds=2 cLocks=0; Release(3): cells=[0 1 2 3] pvData=new:[0 1] bounds=2 cLocks=0; refs=1,1,0,0
+q1440.cell.SafeArrayRedim_to_0.VT_DISPATCH	OK	0x00000000	-	Release(0): cells=[0 1 2 3] pvData=new:[] bounds=0 cLocks=0; Release(1): cells=[0 1 2 3] pvData=new:[] bounds=0 cLocks=0; Release(2): cells=[0 1 2 3] pvData=new:[] bounds=0 cLocks=0; Release(3): cells=[0 1 2 3] pvData=new:[] bounds=0 cLocks=0; refs=0,0,0,0
+q1440.cell.SafeArrayRedim_to_6.VT_DISPATCH	OK	0x00000000	-	refs=1,1,1,1
+q1440.cell.SafeArrayRedim_lower_bound_1.VT_DISPATCH	OK	0x00000000	-	refs=1,1,1,1
+q1440.cell.SafeArrayPutElement(1).VT_DISPATCH	OK	0x00000000	-	Release(1): cells=[0 1 2 3] bounds=4 cLocks=1; refs=1,0,1,1,2,1,1,1
+q1440.cell.SafeArrayPutElement(1).empty.VT_DISPATCH	OK	0x00000000	-	Release(1): cells=[0 1 2 3] bounds=4 cLocks=1; refs=1,0,1,1
+q1440.cell.SafeArrayCopyData_over_it.VT_DISPATCH	OK	0x00000000	-	Release(0): cells=[0 1 2 3] bounds=4 cLocks=1; Release(1): cells=[4 1 2 3] bounds=4 cLocks=1; Release(2): cells=[4 5 2 3] bounds=4 cLocks=1; Release(3): cells=[4 5 6 3] bounds=4 cLocks=1; refs=0,0,0,0,2,2,2,2
+q1440.cell.VariantCopy_over_it.VT_DISPATCH	OK	0x00000000	-	Release(0): cells=[0 1 2 3] bounds=4 cLocks=0; Release(1): cells=[0 1 2 3] bounds=4 cLocks=0; Release(2): cells=[0 1 2 3] bounds=4 cLocks=0; Release(3): cells=[0 1 2 3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.VariantChangeType_over_it.VT_DISPATCH	OK	0x00000000	-	Release(0): cells=[0 1 2 3] bounds=4 cLocks=0; Release(1): cells=[0 1 2 3] bounds=4 cLocks=0; Release(2): cells=[0 1 2 3] bounds=4 cLocks=0; Release(3): cells=[0 1 2 3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.SafeArrayDestroyData.VT_VARIANT.of_VT_UNKNOWN	OK	0x00000000	-	Release(0): cells=[vt0:0 vt13:1 vt13:2 vt13:3] bounds=4 cLocks=0; Release(1): cells=[vt0:0 vt0:1 vt13:2 vt13:3] bounds=4 cLocks=0; Release(2): cells=[vt0:0 vt0:1 vt0:2 vt13:3] bounds=4 cLocks=0; Release(3): cells=[vt0:0 vt0:1 vt0:2 vt0:3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.SafeArrayDestroy.VT_VARIANT.of_VT_UNKNOWN	OK	0x00000000	-	Release(0): cells=[vt0:0 vt13:1 vt13:2 vt13:3] bounds=4 cLocks=0; Release(1): cells=[vt0:0 vt0:1 vt13:2 vt13:3] bounds=4 cLocks=0; Release(2): cells=[vt0:0 vt0:1 vt0:2 vt13:3] bounds=4 cLocks=0; Release(3): cells=[vt0:0 vt0:1 vt0:2 vt0:3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.VariantClear.VT_VARIANT.of_VT_UNKNOWN	OK	0x00000000	-	Release(0): cells=[vt0:0 vt13:1 vt13:2 vt13:3] bounds=4 cLocks=0; Release(1): cells=[vt0:0 vt0:1 vt13:2 vt13:3] bounds=4 cLocks=0; Release(2): cells=[vt0:0 vt0:1 vt0:2 vt13:3] bounds=4 cLocks=0; Release(3): cells=[vt0:0 vt0:1 vt0:2 vt0:3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.SafeArrayRedim_to_2.VT_VARIANT.of_VT_UNKNOWN	OK	0x00000000	-	Release(2): cells=[vt13:0 vt13:1 vt13:2 vt13:3] pvData=new:[vt13:0 vt13:1] bounds=2 cLocks=0; Release(3): cells=[vt13:0 vt13:1 vt13:2 vt13:3] pvData=new:[vt13:0 vt13:1] bounds=2 cLocks=0; refs=1,1,0,0
+q1440.cell.SafeArrayRedim_to_0.VT_VARIANT.of_VT_UNKNOWN	OK	0x00000000	-	Release(0): cells=[vt13:0 vt13:1 vt13:2 vt13:3] pvData=new:[] bounds=0 cLocks=0; Release(1): cells=[vt13:0 vt13:1 vt13:2 vt13:3] pvData=new:[] bounds=0 cLocks=0; Release(2): cells=[vt13:0 vt13:1 vt13:2 vt13:3] pvData=new:[] bounds=0 cLocks=0; Release(3): cells=[vt13:0 vt13:1 vt13:2 vt13:3] pvData=new:[] bounds=0 cLocks=0; refs=0,0,0,0
+q1440.cell.SafeArrayRedim_to_6.VT_VARIANT.of_VT_UNKNOWN	OK	0x00000000	-	refs=1,1,1,1
+q1440.cell.SafeArrayRedim_lower_bound_1.VT_VARIANT.of_VT_UNKNOWN	OK	0x00000000	-	refs=1,1,1,1
+q1440.cell.SafeArrayPutElement(1).VT_VARIANT.of_VT_UNKNOWN	OK	0x00000000	-	Release(1): cells=[vt13:0 vt0:1 vt13:2 vt13:3] bounds=4 cLocks=1; refs=1,0,1,1,2,1,1,1
+q1440.cell.SafeArrayPutElement(1).empty.VT_VARIANT.of_VT_UNKNOWN	OK	0x00000000	-	Release(1): cells=[vt13:0 vt0:1 vt13:2 vt13:3] bounds=4 cLocks=1; refs=1,0,1,1
+q1440.cell.SafeArrayCopyData_over_it.VT_VARIANT.of_VT_UNKNOWN	OK	0x00000000	-	Release(0): cells=[vt0:0 vt13:1 vt13:2 vt13:3] bounds=4 cLocks=1; Release(1): cells=[vt13:4 vt0:1 vt13:2 vt13:3] bounds=4 cLocks=1; Release(2): cells=[vt13:4 vt13:5 vt0:2 vt13:3] bounds=4 cLocks=1; Release(3): cells=[vt13:4 vt13:5 vt13:6 vt0:3] bounds=4 cLocks=1; refs=0,0,0,0,2,2,2,2
+q1440.cell.VariantCopy_over_it.VT_VARIANT.of_VT_UNKNOWN	OK	0x00000000	-	Release(0): cells=[vt0:0 vt13:1 vt13:2 vt13:3] bounds=4 cLocks=0; Release(1): cells=[vt0:0 vt0:1 vt13:2 vt13:3] bounds=4 cLocks=0; Release(2): cells=[vt0:0 vt0:1 vt0:2 vt13:3] bounds=4 cLocks=0; Release(3): cells=[vt0:0 vt0:1 vt0:2 vt0:3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.VariantChangeType_over_it.VT_VARIANT.of_VT_UNKNOWN	OK	0x00000000	-	Release(0): cells=[vt0:0 vt13:1 vt13:2 vt13:3] bounds=4 cLocks=0; Release(1): cells=[vt0:0 vt0:1 vt13:2 vt13:3] bounds=4 cLocks=0; Release(2): cells=[vt0:0 vt0:1 vt0:2 vt13:3] bounds=4 cLocks=0; Release(3): cells=[vt0:0 vt0:1 vt0:2 vt0:3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.SafeArrayDestroyData.VT_VARIANT.of_VT_DISPATCH	OK	0x00000000	-	Release(0): cells=[vt0:0 vt9:1 vt9:2 vt9:3] bounds=4 cLocks=0; Release(1): cells=[vt0:0 vt0:1 vt9:2 vt9:3] bounds=4 cLocks=0; Release(2): cells=[vt0:0 vt0:1 vt0:2 vt9:3] bounds=4 cLocks=0; Release(3): cells=[vt0:0 vt0:1 vt0:2 vt0:3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.SafeArrayDestroy.VT_VARIANT.of_VT_DISPATCH	OK	0x00000000	-	Release(0): cells=[vt0:0 vt9:1 vt9:2 vt9:3] bounds=4 cLocks=0; Release(1): cells=[vt0:0 vt0:1 vt9:2 vt9:3] bounds=4 cLocks=0; Release(2): cells=[vt0:0 vt0:1 vt0:2 vt9:3] bounds=4 cLocks=0; Release(3): cells=[vt0:0 vt0:1 vt0:2 vt0:3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.VariantClear.VT_VARIANT.of_VT_DISPATCH	OK	0x00000000	-	Release(0): cells=[vt0:0 vt9:1 vt9:2 vt9:3] bounds=4 cLocks=0; Release(1): cells=[vt0:0 vt0:1 vt9:2 vt9:3] bounds=4 cLocks=0; Release(2): cells=[vt0:0 vt0:1 vt0:2 vt9:3] bounds=4 cLocks=0; Release(3): cells=[vt0:0 vt0:1 vt0:2 vt0:3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.SafeArrayRedim_to_2.VT_VARIANT.of_VT_DISPATCH	OK	0x00000000	-	Release(2): cells=[vt9:0 vt9:1 vt9:2 vt9:3] pvData=new:[vt9:0 vt9:1] bounds=2 cLocks=0; Release(3): cells=[vt9:0 vt9:1 vt9:2 vt9:3] pvData=new:[vt9:0 vt9:1] bounds=2 cLocks=0; refs=1,1,0,0
+q1440.cell.SafeArrayRedim_to_0.VT_VARIANT.of_VT_DISPATCH	OK	0x00000000	-	Release(0): cells=[vt9:0 vt9:1 vt9:2 vt9:3] pvData=new:[] bounds=0 cLocks=0; Release(1): cells=[vt9:0 vt9:1 vt9:2 vt9:3] pvData=new:[] bounds=0 cLocks=0; Release(2): cells=[vt9:0 vt9:1 vt9:2 vt9:3] pvData=new:[] bounds=0 cLocks=0; Release(3): cells=[vt9:0 vt9:1 vt9:2 vt9:3] pvData=new:[] bounds=0 cLocks=0; refs=0,0,0,0
+q1440.cell.SafeArrayRedim_to_6.VT_VARIANT.of_VT_DISPATCH	OK	0x00000000	-	refs=1,1,1,1
+q1440.cell.SafeArrayRedim_lower_bound_1.VT_VARIANT.of_VT_DISPATCH	OK	0x00000000	-	refs=1,1,1,1
+q1440.cell.SafeArrayPutElement(1).VT_VARIANT.of_VT_DISPATCH	OK	0x00000000	-	Release(1): cells=[vt9:0 vt0:1 vt9:2 vt9:3] bounds=4 cLocks=1; refs=1,0,1,1,2,1,1,1
+q1440.cell.SafeArrayPutElement(1).empty.VT_VARIANT.of_VT_DISPATCH	OK	0x00000000	-	Release(1): cells=[vt9:0 vt0:1 vt9:2 vt9:3] bounds=4 cLocks=1; refs=1,0,1,1
+q1440.cell.SafeArrayCopyData_over_it.VT_VARIANT.of_VT_DISPATCH	OK	0x00000000	-	Release(0): cells=[vt0:0 vt9:1 vt9:2 vt9:3] bounds=4 cLocks=1; Release(1): cells=[vt9:4 vt0:1 vt9:2 vt9:3] bounds=4 cLocks=1; Release(2): cells=[vt9:4 vt9:5 vt0:2 vt9:3] bounds=4 cLocks=1; Release(3): cells=[vt9:4 vt9:5 vt9:6 vt0:3] bounds=4 cLocks=1; refs=0,0,0,0,2,2,2,2
+q1440.cell.VariantCopy_over_it.VT_VARIANT.of_VT_DISPATCH	OK	0x00000000	-	Release(0): cells=[vt0:0 vt9:1 vt9:2 vt9:3] bounds=4 cLocks=0; Release(1): cells=[vt0:0 vt0:1 vt9:2 vt9:3] bounds=4 cLocks=0; Release(2): cells=[vt0:0 vt0:1 vt0:2 vt9:3] bounds=4 cLocks=0; Release(3): cells=[vt0:0 vt0:1 vt0:2 vt0:3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.VariantChangeType_over_it.VT_VARIANT.of_VT_DISPATCH	OK	0x00000000	-	Release(0): cells=[vt0:0 vt9:1 vt9:2 vt9:3] bounds=4 cLocks=0; Release(1): cells=[vt0:0 vt0:1 vt9:2 vt9:3] bounds=4 cLocks=0; Release(2): cells=[vt0:0 vt0:1 vt0:2 vt9:3] bounds=4 cLocks=0; Release(3): cells=[vt0:0 vt0:1 vt0:2 vt0:3] bounds=4 cLocks=0; refs=0,0,0,0
+q1440.cell.end	INFO	-	-	starts=49
+q1440.begin.BeginUpdateResourceW.a_file	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceW.read_only	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.hidden	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.held_read.share_0	OK	0	32	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.held_read.share_read	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceW.held_read.share_read_write	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceW.held_read.share_all	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceW.held_write.share_all	OK	0	32	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.held_attributes_only.share_0	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceW.loaded	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceW.loaded_as_datafile	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceW.mapped	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceW.missing	OK	0	2	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.missing_folder	OK	0	3	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.a_folder	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.empty_name	OK	0	87	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.NULL_name	OK	0	87	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.text_file	OK	0	193	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.empty_file	OK	0	1006	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.drive_root	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.bad_character	OK	0	123	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.NUL	OK	0	2	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.already_begun	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceW.read_only_and_held.share_0	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.a_file.delete_existing	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceW.read_only.delete_existing	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.hidden.delete_existing	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.held_read.share_0.delete_existing	OK	0	32	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.held_read.share_read.delete_existing	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceW.held_read.share_read_write.delete_existing	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceW.held_read.share_all.delete_existing	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceW.held_write.share_all.delete_existing	OK	0	32	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.held_attributes_only.share_0.delete_existing	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceW.loaded.delete_existing	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceW.loaded_as_datafile.delete_existing	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceW.mapped.delete_existing	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceW.missing.delete_existing	OK	0	2	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.missing_folder.delete_existing	OK	0	3	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.a_folder.delete_existing	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.empty_name.delete_existing	OK	0	87	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.NULL_name.delete_existing	OK	0	87	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.text_file.delete_existing	OK	0	193	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.empty_file.delete_existing	OK	0	1006	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.drive_root.delete_existing	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.bad_character.delete_existing	OK	0	123	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.NUL.delete_existing	OK	0	2	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceW.already_begun.delete_existing	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceW.read_only_and_held.share_0.delete_existing	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.a_file	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceA.read_only	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.hidden	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.held_read.share_0	OK	0	32	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.held_read.share_read	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceA.held_read.share_read_write	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceA.held_read.share_all	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceA.held_write.share_all	OK	0	32	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.held_attributes_only.share_0	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceA.loaded	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceA.loaded_as_datafile	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceA.mapped	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceA.missing	OK	0	2	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.missing_folder	OK	0	3	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.a_folder	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.empty_name	OK	0	87	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.NULL_name	OK	0	87	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.text_file	OK	0	193	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.empty_file	OK	0	1006	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.drive_root	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.bad_character	OK	0	123	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.NUL	OK	0	2	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.already_begun	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceA.read_only_and_held.share_0	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.a_file.delete_existing	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceA.read_only.delete_existing	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.hidden.delete_existing	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.held_read.share_0.delete_existing	OK	0	32	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.held_read.share_read.delete_existing	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceA.held_read.share_read_write.delete_existing	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceA.held_read.share_all.delete_existing	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceA.held_write.share_all.delete_existing	OK	0	32	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.held_attributes_only.share_0.delete_existing	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceA.loaded.delete_existing	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceA.loaded_as_datafile.delete_existing	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceA.mapped.delete_existing	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceA.missing.delete_existing	OK	0	2	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.missing_folder.delete_existing	OK	0	3	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.a_folder.delete_existing	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.empty_name.delete_existing	OK	0	87	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.NULL_name.delete_existing	OK	0	87	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.text_file.delete_existing	OK	0	193	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.empty_file.delete_existing	OK	0	1006	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.drive_root.delete_existing	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.bad_character.delete_existing	OK	0	123	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.NUL.delete_existing	OK	0	2	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.BeginUpdateResourceA.already_begun.delete_existing	OK	1	0	EndUpdateResource(discard)=1,0 file unchanged
+q1440.begin.BeginUpdateResourceA.read_only_and_held.share_0.delete_existing	OK	0	19	EndUpdateResource(discard)=-1,-1 file unchanged
+q1440.begin.end	INFO	-	-	starts=1
+q1440.patch.setup	INFO	-	-	mspatcha=1 mspatchc=1 patch of 57 bytes
+q1440.patch.ApplyPatchToFileW.good.new_file_is.missing	OK	1	0	the new file afterwards: 12345678 attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.good.new_file_is.there	OK	1	0	the new file afterwards: 12345678 attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.good.new_file_is.read_only	OK	0	5	the new file afterwards: before attributes=1; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.good.new_file_is.held_read_share_read	OK	0	32	the new file afterwards: before attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.good.new_file_is.the_old_file	OK	0	32	the new file afterwards: (empty) attributes=20; the old file: (empty)
+q1440.patch.ApplyPatchToFileW.garbage.new_file_is.missing	OK	0	3222159618	the new file afterwards: (cannot be opened, 2) attributes=FFFFFFFF; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.garbage.new_file_is.there	OK	0	3222159618	the new file afterwards: (cannot be opened, 2) attributes=FFFFFFFF; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.garbage.new_file_is.read_only	OK	0	5	the new file afterwards: before attributes=1; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.garbage.new_file_is.held_read_share_read	OK	0	32	the new file afterwards: before attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.garbage.new_file_is.the_old_file	OK	0	32	the new file afterwards: (empty) attributes=20; the old file: (empty)
+q1440.patch.ApplyPatchToFileW.empty.new_file_is.missing	OK	0	487	the new file afterwards: (cannot be opened, 2) attributes=FFFFFFFF; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.empty.new_file_is.there	OK	0	487	the new file afterwards: (cannot be opened, 2) attributes=FFFFFFFF; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.empty.new_file_is.read_only	OK	0	5	the new file afterwards: before attributes=1; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.empty.new_file_is.held_read_share_read	OK	0	32	the new file afterwards: before attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.empty.new_file_is.the_old_file	OK	0	32	the new file afterwards: (empty) attributes=20; the old file: (empty)
+q1440.patch.ApplyPatchToFileW.only_the_mark.new_file_is.missing	OK	0	3222159618	the new file afterwards: (cannot be opened, 2) attributes=FFFFFFFF; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.only_the_mark.new_file_is.there	OK	0	3222159618	the new file afterwards: (cannot be opened, 2) attributes=FFFFFFFF; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.only_the_mark.new_file_is.read_only	OK	0	5	the new file afterwards: before attributes=1; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.only_the_mark.new_file_is.held_read_share_read	OK	0	32	the new file afterwards: before attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.only_the_mark.new_file_is.the_old_file	OK	0	32	the new file afterwards: (empty) attributes=20; the old file: (empty)
+q1440.patch.ApplyPatchToFileW.half.new_file_is.missing	OK	0	3222159618	the new file afterwards: (cannot be opened, 2) attributes=FFFFFFFF; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.half.new_file_is.there	OK	0	3222159618	the new file afterwards: (cannot be opened, 2) attributes=FFFFFFFF; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.half.new_file_is.read_only	OK	0	5	the new file afterwards: before attributes=1; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.half.new_file_is.held_read_share_read	OK	0	32	the new file afterwards: before attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.half.new_file_is.the_old_file	OK	0	32	the new file afterwards: (empty) attributes=20; the old file: (empty)
+q1440.patch.ApplyPatchToFileW.last_byte_changed.new_file_is.missing	OK	0	3222159618	the new file afterwards: (cannot be opened, 2) attributes=FFFFFFFF; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.last_byte_changed.new_file_is.there	OK	0	3222159618	the new file afterwards: (cannot be opened, 2) attributes=FFFFFFFF; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.last_byte_changed.new_file_is.read_only	OK	0	5	the new file afterwards: before attributes=1; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.last_byte_changed.new_file_is.held_read_share_read	OK	0	32	the new file afterwards: before attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.last_byte_changed.new_file_is.the_old_file	OK	0	32	the new file afterwards: (empty) attributes=20; the old file: (empty)
+q1440.patch.ApplyPatchToFileW.middle_byte_changed.new_file_is.missing	OK	0	3222159618	the new file afterwards: (cannot be opened, 2) attributes=FFFFFFFF; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.middle_byte_changed.new_file_is.there	OK	0	3222159618	the new file afterwards: (cannot be opened, 2) attributes=FFFFFFFF; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.middle_byte_changed.new_file_is.read_only	OK	0	5	the new file afterwards: before attributes=1; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.middle_byte_changed.new_file_is.held_read_share_read	OK	0	32	the new file afterwards: before attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.middle_byte_changed.new_file_is.the_old_file	OK	0	32	the new file afterwards: (empty) attributes=20; the old file: (empty)
+q1440.patch.ApplyPatchToFileW.byte_12_changed.new_file_is.missing	OK	0	3222159618	the new file afterwards: (cannot be opened, 2) attributes=FFFFFFFF; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.byte_12_changed.new_file_is.there	OK	0	3222159618	the new file afterwards: (cannot be opened, 2) attributes=FFFFFFFF; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.byte_12_changed.new_file_is.read_only	OK	0	5	the new file afterwards: before attributes=1; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.byte_12_changed.new_file_is.held_read_share_read	OK	0	32	the new file afterwards: before attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.byte_12_changed.new_file_is.the_old_file	OK	0	32	the new file afterwards: (empty) attributes=20; the old file: (empty)
+q1440.patch.ApplyPatchToFileW.missing.new_file_is.missing	OK	0	2	the new file afterwards: (cannot be opened, 2) attributes=FFFFFFFF; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.missing.new_file_is.there	OK	0	2	the new file afterwards: before attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.missing.new_file_is.read_only	OK	0	2	the new file afterwards: before attributes=1; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.missing.new_file_is.held_read_share_read	OK	0	2	the new file afterwards: before attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.missing.new_file_is.the_old_file	OK	0	2	the new file afterwards: ABCDEFGH attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.a_folder.new_file_is.missing	OK	0	5	the new file afterwards: (cannot be opened, 2) attributes=FFFFFFFF; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.a_folder.new_file_is.there	OK	0	5	the new file afterwards: before attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.a_folder.new_file_is.read_only	OK	0	5	the new file afterwards: before attributes=1; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.a_folder.new_file_is.held_read_share_read	OK	0	5	the new file afterwards: before attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.a_folder.new_file_is.the_old_file	OK	0	5	the new file afterwards: ABCDEFGH attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.NULL.new_file_is.missing	OK	0	3	the new file afterwards: (cannot be opened, 2) attributes=FFFFFFFF; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.NULL.new_file_is.there	OK	0	3	the new file afterwards: before attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.NULL.new_file_is.read_only	OK	0	3	the new file afterwards: before attributes=1; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.NULL.new_file_is.held_read_share_read	OK	0	3	the new file afterwards: before attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.NULL.new_file_is.the_old_file	OK	0	3	the new file afterwards: ABCDEFGH attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.held_share_0.new_file_is.missing	OK	0	32	the new file afterwards: (cannot be opened, 2) attributes=FFFFFFFF; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.held_share_0.new_file_is.there	OK	0	32	the new file afterwards: before attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.held_share_0.new_file_is.read_only	OK	0	32	the new file afterwards: before attributes=1; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.held_share_0.new_file_is.held_read_share_read	OK	0	32	the new file afterwards: before attributes=20; the old file: ABCDEFGH
+q1440.patch.ApplyPatchToFileW.held_share_0.new_file_is.the_old_file	OK	0	32	the new file afterwards: ABCDEFGH attributes=20; the old file: ABCDEFGH
+q1440.patch.end	INFO	-	-	starts=1
+q1440.front.plain_object.STA	OK	0x80004002	-	AllowForegroundTransfer calls=0 reserved=-; asked for 00000145; refs=1,1
+q1440.front.plain_object.reserved_1.STA	OK	0x80070057	-	AllowForegroundTransfer calls=0 reserved=-; asked for nothing; refs=1,1
+q1440.front.with_IForegroundTransfer.S_OK.STA	OK	0x00000000	-	AllowForegroundTransfer calls=1 reserved=NULL; asked for 00000145; refs=1,1
+q1440.front.with_IForegroundTransfer.S_OK.reserved_1.STA	OK	0x80070057	-	AllowForegroundTransfer calls=0 reserved=-; asked for nothing; refs=1,1
+q1440.front.with_IForegroundTransfer.S_FALSE.STA	OK	0x00000001	-	AllowForegroundTransfer calls=1 reserved=NULL; asked for 00000145; refs=1,1
+q1440.front.with_IForegroundTransfer.S_FALSE.reserved_1.STA	OK	0x80070057	-	AllowForegroundTransfer calls=0 reserved=-; asked for nothing; refs=1,1
+q1440.front.with_IForegroundTransfer.E_ACCESSDENIED.STA	OK	0x80070005	-	AllowForegroundTransfer calls=1 reserved=NULL; asked for 00000145; refs=1,1
+q1440.front.with_IForegroundTransfer.E_ACCESSDENIED.reserved_1.STA	OK	0x80070057	-	AllowForegroundTransfer calls=0 reserved=-; asked for nothing; refs=1,1
+q1440.front.proxy_to_a_plain_object_of_this_process.STA	OK	0x00000000	-	GetInterfaceFromGlobal=00000000 is_proxy=1 AllowForegroundTransfer calls=0
+q1440.front.proxy_to_a_plain_object_of_this_process.reserved_1.STA	OK	0x80070057	-	GetInterfaceFromGlobal=00000000 is_proxy=1 AllowForegroundTransfer calls=0
+q1440.front.proxy_to_an_object_of_this_process_with_IForegroundTransfer.STA	OK	0x00000000	-	GetInterfaceFromGlobal=00000000 is_proxy=1 AllowForegroundTransfer calls=0
+q1440.front.proxy_to_an_object_of_this_process_with_IForegroundTransfer.reserved_1.STA	OK	0x80070057	-	GetInterfaceFromGlobal=00000000 is_proxy=1 AllowForegroundTransfer calls=0
+q1440.front.NULL.STA	OK	0x80070057	-	AllowForegroundTransfer calls=0 reserved=-; asked for nothing; refs=1,1
+q1440.front.NULL.reserved_1.STA	OK	0x80070057	-	AllowForegroundTransfer calls=0 reserved=-; asked for nothing; refs=1,1
+q1440.front.plain_object.MTA	OK	0x80004002	-	AllowForegroundTransfer calls=0 reserved=-; asked for 00000145; refs=1,1
+q1440.front.plain_object.reserved_1.MTA	OK	0x80070057	-	AllowForegroundTransfer calls=0 reserved=-; asked for nothing; refs=1,1
+q1440.front.with_IForegroundTransfer.S_OK.MTA	OK	0x00000000	-	AllowForegroundTransfer calls=1 reserved=NULL; asked for 00000145; refs=1,1
+q1440.front.with_IForegroundTransfer.S_OK.reserved_1.MTA	OK	0x80070057	-	AllowForegroundTransfer calls=0 reserved=-; asked for nothing; refs=1,1
+q1440.front.with_IForegroundTransfer.S_FALSE.MTA	OK	0x00000001	-	AllowForegroundTransfer calls=1 reserved=NULL; asked for 00000145; refs=1,1
+q1440.front.with_IForegroundTransfer.S_FALSE.reserved_1.MTA	OK	0x80070057	-	AllowForegroundTransfer calls=0 reserved=-; asked for nothing; refs=1,1
+q1440.front.with_IForegroundTransfer.E_ACCESSDENIED.MTA	OK	0x80070005	-	AllowForegroundTransfer calls=1 reserved=NULL; asked for 00000145; refs=1,1
+q1440.front.with_IForegroundTransfer.E_ACCESSDENIED.reserved_1.MTA	OK	0x80070057	-	AllowForegroundTransfer calls=0 reserved=-; asked for nothing; refs=1,1
+q1440.front.proxy_to_a_plain_object_of_this_process.MTA	OK	0x00000000	-	GetInterfaceFromGlobal=00000000 is_proxy=1 AllowForegroundTransfer calls=0
+q1440.front.proxy_to_a_plain_object_of_this_process.reserved_1.MTA	OK	0x80070057	-	GetInterfaceFromGlobal=00000000 is_proxy=1 AllowForegroundTransfer calls=0
+q1440.front.proxy_to_an_object_of_this_process_with_IForegroundTransfer.MTA	OK	0x00000000	-	GetInterfaceFromGlobal=00000000 is_proxy=1 AllowForegroundTransfer calls=0
+q1440.front.proxy_to_an_object_of_this_process_with_IForegroundTransfer.reserved_1.MTA	OK	0x80070057	-	GetInterfaceFromGlobal=00000000 is_proxy=1 AllowForegroundTransfer calls=0
+q1440.front.NULL.MTA	OK	0x80070057	-	AllowForegroundTransfer calls=0 reserved=-; asked for nothing; refs=1,1
+q1440.front.NULL.reserved_1.MTA	OK	0x80070057	-	AllowForegroundTransfer calls=0 reserved=-; asked for nothing; refs=1,1
+q1440.front.plain_object.no_apartment	OK	0x80004002	-	AllowForegroundTransfer calls=0 reserved=-; asked for 00000145; refs=1,1
+q1440.front.plain_object.reserved_1.no_apartment	OK	0x80070057	-	AllowForegroundTransfer calls=0 reserved=-; asked for nothing; refs=1,1
+q1440.front.with_IForegroundTransfer.S_OK.no_apartment	OK	0x00000000	-	AllowForegroundTransfer calls=1 reserved=NULL; asked for 00000145; refs=1,1
+q1440.front.with_IForegroundTransfer.S_OK.reserved_1.no_apartment	OK	0x80070057	-	AllowForegroundTransfer calls=0 reserved=-; asked for nothing; refs=1,1
+q1440.front.with_IForegroundTransfer.S_FALSE.no_apartment	OK	0x00000001	-	AllowForegroundTransfer calls=1 reserved=NULL; asked for 00000145; refs=1,1
+q1440.front.with_IForegroundTransfer.S_FALSE.reserved_1.no_apartment	OK	0x80070057	-	AllowForegroundTransfer calls=0 reserved=-; asked for nothing; refs=1,1
+q1440.front.with_IForegroundTransfer.E_ACCESSDENIED.no_apartment	OK	0x80070005	-	AllowForegroundTransfer calls=1 reserved=NULL; asked for 00000145; refs=1,1
+q1440.front.with_IForegroundTransfer.E_ACCESSDENIED.reserved_1.no_apartment	OK	0x80070057	-	AllowForegroundTransfer calls=0 reserved=-; asked for nothing; refs=1,1
+q1440.front.NULL.no_apartment	OK	0x80070057	-	AllowForegroundTransfer calls=0 reserved=-; asked for nothing; refs=1,1
+q1440.front.NULL.reserved_1.no_apartment	OK	0x80070057	-	AllowForegroundTransfer calls=0 reserved=-; asked for nothing; refs=1,1
+q1440.front.end	INFO	-	-	starts=39
+q1440.import.reg_import.key	OK	0x00000000	-	output=The operation completed successfully.   ; there: a after a<NUL>b
+q1440.import.reg_import.key_denies_DELETE	OK	0x00000000	-	output=The operation completed successfully.   ; there: den a after a<NUL>b
+q1440.import.reg_import.child_denies_DELETE	OK	0x00000000	-	output=The operation completed successfully.   ; there: den den\two a after a<NUL>b
+q1440.import.reg_import.key_denies_KEY_ALL_ACCESS	OK	0x00000000	-	output=The operation completed successfully.   ; there: den den\one den\two den\two\deep a after a<NUL>b
+q1440.import.reg_import.child_denies_KEY_ALL_ACCESS	OK	0x00000000	-	output=The operation completed successfully.   ; there: den den\two den\two\deep a after a<NUL>b
+q1440.import.reg_import.missing_key	OK	0x00000000	-	output=The operation completed successfully.   ; there: a after a<NUL>b
+q1440.import.reg_import.NUL_in_the_name.minus	OK	0x00000000	-	output=The operation completed successfully.   ; there: den den\one den\two den\two\deep after a<NUL>b
+q1440.import.reg_import.NUL_in_the_name.key	OK	0x00000000	-	output=The operation completed successfully.   ; there: den den\one den\two den\two\deep a after a<NUL>b; values of a: name_of_1_characters(type 4, 4 bytes) name_of_1_characters(type 4, 4 bytes)
+q1440.import.reg_import.NUL_in_the_name.minus.only_a_and_a_NUL_b_there	OK	0x00000000	-	output=The operation completed successfully.   ; there: den den\one den\two den\two\deep after a<NUL>b
+q1440.import.reg_import.NUL_in_a_value_name	OK	0x00000000	-	output=The operation completed successfully.   ; there: den den\one den\two den\two\deep a after a<NUL>b; values of a: name_of_1_characters(type 4, 4 bytes) name_of_1_characters(type 4, 4 bytes)
+q1440.import.reg_import.NUL_in_a_string	OK	0x00000000	-	output=The operation completed successfully.   ; there: den den\one den\two den\two\deep a after a<NUL>b; values of a: name_of_1_characters(type 4, 4 bytes) name_of_1_characters(type 1, 8 bytes)
+q1440.import.reg_import.NUL_between_the_lines	OK	0x00000000	-	output=The operation completed successfully.   ; there: den den\one den\two den\two\deep a after a<NUL>b; values of a: name_of_1_characters(type 4, 4 bytes) name_of_1_characters(type 1, 4 bytes)
+q1440.import.regedit_s.key	OK	0x00000000	-	there: a after a<NUL>b
+q1440.import.regedit_s.key_denies_DELETE	OK	0x00000000	-	there: den a after a<NUL>b
+q1440.import.regedit_s.child_denies_DELETE	OK	0x00000000	-	there: den den\two a after a<NUL>b
+q1440.import.regedit_s.key_denies_KEY_ALL_ACCESS	OK	0x00000000	-	there: den den\one den\two den\two\deep a after a<NUL>b
+q1440.import.regedit_s.child_denies_KEY_ALL_ACCESS	OK	0x00000000	-	there: den den\two den\two\deep a after a<NUL>b
+q1440.import.regedit_s.missing_key	OK	0x00000000	-	there: a after a<NUL>b
+q1440.import.regedit_s.NUL_in_the_name.minus	OK	0x00000000	-	there: den den\one den\two den\two\deep after a<NUL>b
+q1440.import.regedit_s.NUL_in_the_name.key	OK	0x00000000	-	there: den den\one den\two den\two\deep a after a<NUL>b; values of a: name_of_1_characters(type 4, 4 bytes) name_of_1_characters(type 4, 4 bytes)
+q1440.import.regedit_s.NUL_in_the_name.minus.only_a_and_a_NUL_b_there	OK	0x00000000	-	there: den den\one den\two den\two\deep after a<NUL>b
+q1440.import.regedit_s.NUL_in_a_value_name	OK	0x00000000	-	there: den den\one den\two den\two\deep a after a<NUL>b; values of a: name_of_1_characters(type 4, 4 bytes) name_of_1_characters(type 4, 4 bytes)
+q1440.import.regedit_s.NUL_in_a_string	OK	0x00000000	-	there: den den\one den\two den\two\deep a after a<NUL>b; values of a: name_of_1_characters(type 4, 4 bytes) name_of_1_characters(type 1, 8 bytes)
+q1440.import.regedit_s.NUL_between_the_lines	OK	0x00000000	-	there: den den\one den\two den\two\deep a after a<NUL>b; values of a: name_of_1_characters(type 4, 4 bytes) name_of_1_characters(type 1, 4 bytes)
+q1440.import.reg_delete_f.key	OK	0x00000000	-	output=The operation completed successfully.   ; there: a a<NUL>b
+q1440.import.reg_delete_f.key_denies_DELETE	OK	0x00000001	-	output=ERROR: Access is denied.   ; there: den den\one den\two den\two\deep a a<NUL>b
+q1440.import.reg_delete_f.child_denies_DELETE	OK	0x00000001	-	output=ERROR: Delete request is partially completed.  ; there: den den\two den\two\deep a a<NUL>b
+q1440.import.reg_delete_f.key_denies_KEY_ALL_ACCESS	OK	0x00000001	-	output=ERROR: Access is denied.   ; there: den den\one den\two den\two\deep a a<NUL>b
+q1440.import.reg_delete_f.child_denies_KEY_ALL_ACCESS	OK	0x00000001	-	output=ERROR: Delete request is partially completed.  ; there: den den\two den\two\deep a a<NUL>b
+q1440.import.RegDeleteTreeW.key	OK	0x00000000	-	there: a a<NUL>b
+q1440.import.RegDeleteTreeW.key_denies_DELETE	OK	0x00000005	-	there: den a a<NUL>b
+q1440.import.RegDeleteTreeW.child_denies_DELETE	OK	0x00000005	-	there: den den\two a a<NUL>b
+q1440.import.RegDeleteTreeW.key_denies_KEY_ALL_ACCESS	OK	0x00000005	-	there: den den\one den\two den\two\deep a a<NUL>b
+q1440.import.RegDeleteTreeW.child_denies_KEY_ALL_ACCESS	OK	0x00000005	-	there: den den\two den\two\deep a a<NUL>b
+q1440.import.end	INFO	-	-	starts=1
+q1440.root.setup	INFO	-	-	templates=0
+q1440.root.RegDeleteTreeW.root_and_name.HKU.keys_and_values	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.root_and_name.HKU.keys_and_values.32KEY	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.root_and_name.HKU.keys_and_values.64KEY	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.handle_and_NULL.HKU.keys_and_values	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_NULL.HKU.keys_and_values.32KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_NULL.HKU.keys_and_values.64KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_empty_name.HKU.keys_and_values	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_empty_name.HKU.keys_and_values.32KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_empty_name.HKU.keys_and_values.64KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteKeyExW.HKU.keys_and_values	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.HKU.keys_and_values.32KEY	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.HKU.keys_and_values.64KEY	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyW.HKU.keys_and_values	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.NtDeleteKey.HKU.keys_and_values	OK	0xC0000121	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.NtDeleteKey.HKU.keys_and_values.32KEY	OK	0xC0000121	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.NtDeleteKey.HKU.keys_and_values.64KEY	OK	0xC0000121	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.SHDeleteKeyW.HKU.keys_and_values	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_f.HKU.keys_and_values	OK	0x00000001	-	output=ERROR: Access is denied.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_f.HKU.keys_and_values.32KEY	OK	0x00000001	-	output=ERROR: Access is denied.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_f.HKU.keys_and_values.64KEY	OK	0x00000001	-	output=ERROR: Access is denied.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_va_f.HKU.keys_and_values	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=3 values=0; unload=0 file=8192; loaded again: keys=3 values=0;
+q1440.root.reg_delete_va_f.HKU.keys_and_values.32KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=3 values=0; unload=0 file=8192; loaded again: keys=3 values=0;
+q1440.root.reg_delete_va_f.HKU.keys_and_values.64KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=3 values=0; unload=0 file=8192; loaded again: keys=3 values=0;
+q1440.root.reg_import_minus_key.HKU.keys_and_values	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_import_minus_key.HKU.keys_and_values.32KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_import_minus_key.HKU.keys_and_values.64KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_import_minus_key_then_key.HKU.keys_and_values	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=2; unload=0 file=8192; loaded again: keys=0 values=2;
+q1440.root.reg_import_minus_key_then_key.HKU.keys_and_values.32KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=2; unload=0 file=8192; loaded again: keys=0 values=2;
+q1440.root.reg_import_minus_key_then_key.HKU.keys_and_values.64KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=2; unload=0 file=8192; loaded again: keys=0 values=2;
+q1440.root.regedit_s_minus_key.HKU.keys_and_values	OK	0x00000000	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.regedit_s_minus_key_then_key.HKU.keys_and_values	OK	0x00000000	-	then: keys=0 values=2; unload=0 file=8192; loaded again: keys=0 values=2;
+q1440.root.RegDeleteKeyExW.handle_and_empty_name.HKU.keys_and_values	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.handle_and_empty_name.HKU.keys_and_values.32KEY	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.handle_and_empty_name.HKU.keys_and_values.64KEY	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteTreeW.root_and_name.HKU_like_a_SID.keys_and_values	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.root_and_name.HKU_like_a_SID.keys_and_values.32KEY	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.root_and_name.HKU_like_a_SID.keys_and_values.64KEY	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.handle_and_NULL.HKU_like_a_SID.keys_and_values	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_NULL.HKU_like_a_SID.keys_and_values.32KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_NULL.HKU_like_a_SID.keys_and_values.64KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_empty_name.HKU_like_a_SID.keys_and_values	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_empty_name.HKU_like_a_SID.keys_and_values.32KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_empty_name.HKU_like_a_SID.keys_and_values.64KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteKeyExW.HKU_like_a_SID.keys_and_values	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.HKU_like_a_SID.keys_and_values.32KEY	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.HKU_like_a_SID.keys_and_values.64KEY	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyW.HKU_like_a_SID.keys_and_values	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.NtDeleteKey.HKU_like_a_SID.keys_and_values	OK	0xC0000121	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.NtDeleteKey.HKU_like_a_SID.keys_and_values.32KEY	OK	0xC0000121	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.NtDeleteKey.HKU_like_a_SID.keys_and_values.64KEY	OK	0xC0000121	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.SHDeleteKeyW.HKU_like_a_SID.keys_and_values	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_f.HKU_like_a_SID.keys_and_values	OK	0x00000001	-	output=ERROR: Access is denied.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_f.HKU_like_a_SID.keys_and_values.32KEY	OK	0x00000001	-	output=ERROR: Access is denied.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_f.HKU_like_a_SID.keys_and_values.64KEY	OK	0x00000001	-	output=ERROR: Access is denied.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_va_f.HKU_like_a_SID.keys_and_values	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=3 values=0; unload=0 file=8192; loaded again: keys=3 values=0;
+q1440.root.reg_delete_va_f.HKU_like_a_SID.keys_and_values.32KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=3 values=0; unload=0 file=8192; loaded again: keys=3 values=0;
+q1440.root.reg_delete_va_f.HKU_like_a_SID.keys_and_values.64KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=3 values=0; unload=0 file=8192; loaded again: keys=3 values=0;
+q1440.root.reg_import_minus_key.HKU_like_a_SID.keys_and_values	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_import_minus_key.HKU_like_a_SID.keys_and_values.32KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_import_minus_key.HKU_like_a_SID.keys_and_values.64KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_import_minus_key_then_key.HKU_like_a_SID.keys_and_values	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=2; unload=0 file=8192; loaded again: keys=0 values=2;
+q1440.root.reg_import_minus_key_then_key.HKU_like_a_SID.keys_and_values.32KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=2; unload=0 file=8192; loaded again: keys=0 values=2;
+q1440.root.reg_import_minus_key_then_key.HKU_like_a_SID.keys_and_values.64KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=2; unload=0 file=8192; loaded again: keys=0 values=2;
+q1440.root.regedit_s_minus_key.HKU_like_a_SID.keys_and_values	OK	0x00000000	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.regedit_s_minus_key_then_key.HKU_like_a_SID.keys_and_values	OK	0x00000000	-	then: keys=0 values=2; unload=0 file=8192; loaded again: keys=0 values=2;
+q1440.root.RegDeleteKeyExW.handle_and_empty_name.HKU_like_a_SID.keys_and_values	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.handle_and_empty_name.HKU_like_a_SID.keys_and_values.32KEY	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.handle_and_empty_name.HKU_like_a_SID.keys_and_values.64KEY	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteTreeW.root_and_name.HKU_like_a_SID_Classes.keys_and_values	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.root_and_name.HKU_like_a_SID_Classes.keys_and_values.32KEY	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.root_and_name.HKU_like_a_SID_Classes.keys_and_values.64KEY	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.handle_and_NULL.HKU_like_a_SID_Classes.keys_and_values	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_NULL.HKU_like_a_SID_Classes.keys_and_values.32KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_NULL.HKU_like_a_SID_Classes.keys_and_values.64KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_empty_name.HKU_like_a_SID_Classes.keys_and_values	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_empty_name.HKU_like_a_SID_Classes.keys_and_values.32KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_empty_name.HKU_like_a_SID_Classes.keys_and_values.64KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteKeyExW.HKU_like_a_SID_Classes.keys_and_values	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.HKU_like_a_SID_Classes.keys_and_values.32KEY	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.HKU_like_a_SID_Classes.keys_and_values.64KEY	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyW.HKU_like_a_SID_Classes.keys_and_values	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.NtDeleteKey.HKU_like_a_SID_Classes.keys_and_values	OK	0xC0000121	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.NtDeleteKey.HKU_like_a_SID_Classes.keys_and_values.32KEY	OK	0xC0000121	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.NtDeleteKey.HKU_like_a_SID_Classes.keys_and_values.64KEY	OK	0xC0000121	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.SHDeleteKeyW.HKU_like_a_SID_Classes.keys_and_values	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_f.HKU_like_a_SID_Classes.keys_and_values	OK	0x00000001	-	output=ERROR: Access is denied.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_f.HKU_like_a_SID_Classes.keys_and_values.32KEY	OK	0x00000001	-	output=ERROR: Access is denied.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_f.HKU_like_a_SID_Classes.keys_and_values.64KEY	OK	0x00000001	-	output=ERROR: Access is denied.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_va_f.HKU_like_a_SID_Classes.keys_and_values	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=3 values=0; unload=0 file=8192; loaded again: keys=3 values=0;
+q1440.root.reg_delete_va_f.HKU_like_a_SID_Classes.keys_and_values.32KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=3 values=0; unload=0 file=8192; loaded again: keys=3 values=0;
+q1440.root.reg_delete_va_f.HKU_like_a_SID_Classes.keys_and_values.64KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=3 values=0; unload=0 file=8192; loaded again: keys=3 values=0;
+q1440.root.reg_import_minus_key.HKU_like_a_SID_Classes.keys_and_values	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_import_minus_key.HKU_like_a_SID_Classes.keys_and_values.32KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_import_minus_key.HKU_like_a_SID_Classes.keys_and_values.64KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_import_minus_key_then_key.HKU_like_a_SID_Classes.keys_and_values	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=2; unload=0 file=8192; loaded again: keys=0 values=2;
+q1440.root.reg_import_minus_key_then_key.HKU_like_a_SID_Classes.keys_and_values.32KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=2; unload=0 file=8192; loaded again: keys=0 values=2;
+q1440.root.reg_import_minus_key_then_key.HKU_like_a_SID_Classes.keys_and_values.64KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=2; unload=0 file=8192; loaded again: keys=0 values=2;
+q1440.root.regedit_s_minus_key.HKU_like_a_SID_Classes.keys_and_values	OK	0x00000000	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.regedit_s_minus_key_then_key.HKU_like_a_SID_Classes.keys_and_values	OK	0x00000000	-	then: keys=0 values=2; unload=0 file=8192; loaded again: keys=0 values=2;
+q1440.root.RegDeleteKeyExW.handle_and_empty_name.HKU_like_a_SID_Classes.keys_and_values	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.handle_and_empty_name.HKU_like_a_SID_Classes.keys_and_values.32KEY	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.handle_and_empty_name.HKU_like_a_SID_Classes.keys_and_values.64KEY	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteTreeW.root_and_name.HKLM.keys_and_values	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.root_and_name.HKLM.keys_and_values.32KEY	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.root_and_name.HKLM.keys_and_values.64KEY	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.handle_and_NULL.HKLM.keys_and_values	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_NULL.HKLM.keys_and_values.32KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_NULL.HKLM.keys_and_values.64KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_empty_name.HKLM.keys_and_values	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_empty_name.HKLM.keys_and_values.32KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_empty_name.HKLM.keys_and_values.64KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteKeyExW.HKLM.keys_and_values	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.HKLM.keys_and_values.32KEY	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.HKLM.keys_and_values.64KEY	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyW.HKLM.keys_and_values	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.NtDeleteKey.HKLM.keys_and_values	OK	0xC0000121	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.NtDeleteKey.HKLM.keys_and_values.32KEY	OK	0xC0000121	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.NtDeleteKey.HKLM.keys_and_values.64KEY	OK	0xC0000121	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.SHDeleteKeyW.HKLM.keys_and_values	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_f.HKLM.keys_and_values	OK	0x00000001	-	output=ERROR: Access is denied.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_f.HKLM.keys_and_values.32KEY	OK	0x00000001	-	output=ERROR: Access is denied.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_f.HKLM.keys_and_values.64KEY	OK	0x00000001	-	output=ERROR: Access is denied.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_va_f.HKLM.keys_and_values	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=3 values=0; unload=0 file=8192; loaded again: keys=3 values=0;
+q1440.root.reg_delete_va_f.HKLM.keys_and_values.32KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=3 values=0; unload=0 file=8192; loaded again: keys=3 values=0;
+q1440.root.reg_delete_va_f.HKLM.keys_and_values.64KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=3 values=0; unload=0 file=8192; loaded again: keys=3 values=0;
+q1440.root.reg_import_minus_key.HKLM.keys_and_values	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_import_minus_key.HKLM.keys_and_values.32KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_import_minus_key.HKLM.keys_and_values.64KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_import_minus_key_then_key.HKLM.keys_and_values	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=2; unload=0 file=8192; loaded again: keys=0 values=2;
+q1440.root.reg_import_minus_key_then_key.HKLM.keys_and_values.32KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=2; unload=0 file=8192; loaded again: keys=0 values=2;
+q1440.root.reg_import_minus_key_then_key.HKLM.keys_and_values.64KEY	OK	0x00000000	-	output=The operation completed successfully.   ; then: keys=0 values=2; unload=0 file=8192; loaded again: keys=0 values=2;
+q1440.root.regedit_s_minus_key.HKLM.keys_and_values	OK	0x00000000	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.regedit_s_minus_key_then_key.HKLM.keys_and_values	OK	0x00000000	-	then: keys=0 values=2; unload=0 file=8192; loaded again: keys=0 values=2;
+q1440.root.RegDeleteKeyExW.handle_and_empty_name.HKLM.keys_and_values	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.handle_and_empty_name.HKLM.keys_and_values.32KEY	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.handle_and_empty_name.HKLM.keys_and_values.64KEY	OK	0x00000005	-	then: keys=3 values=1; unload=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteTreeW.handle_and_NULL.RegLoadAppKey.keys_and_values	OK	0x00000000	-	then: keys=0 values=0; close=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_NULL.RegLoadAppKey.keys_and_values.32KEY	OK	0x00000000	-	then: keys=0 values=0; close=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_NULL.RegLoadAppKey.keys_and_values.64KEY	OK	0x00000000	-	then: keys=0 values=0; close=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_empty_name.RegLoadAppKey.keys_and_values	OK	0x00000000	-	then: keys=0 values=0; close=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_empty_name.RegLoadAppKey.keys_and_values.32KEY	OK	0x00000000	-	then: keys=0 values=0; close=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_empty_name.RegLoadAppKey.keys_and_values.64KEY	OK	0x00000000	-	then: keys=0 values=0; close=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.NtDeleteKey.RegLoadAppKey.keys_and_values	OK	0xC0000121	-	then: keys=3 values=1; close=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.NtDeleteKey.RegLoadAppKey.keys_and_values.32KEY	OK	0xC0000121	-	then: keys=3 values=1; close=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.NtDeleteKey.RegLoadAppKey.keys_and_values.64KEY	OK	0xC0000121	-	then: keys=3 values=1; close=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.handle_and_empty_name.RegLoadAppKey.keys_and_values	OK	0x00000005	-	then: keys=3 values=1; close=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.handle_and_empty_name.RegLoadAppKey.keys_and_values.32KEY	OK	0x00000005	-	then: keys=3 values=1; close=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteKeyExW.handle_and_empty_name.RegLoadAppKey.keys_and_values.64KEY	OK	0x00000005	-	then: keys=3 values=1; close=0 file=8192; loaded again: keys=3 values=1;
+q1440.root.RegDeleteTreeW.root_and_name.HKU.only_a_value	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.root_and_name.HKU.only_a_value.32KEY	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.root_and_name.HKU.only_a_value.64KEY	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.handle_and_NULL.HKU.only_a_value	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_NULL.HKU.only_a_value.32KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_NULL.HKU.only_a_value.64KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteKeyExW.HKU.only_a_value	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteKeyExW.HKU.only_a_value.32KEY	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteKeyExW.HKU.only_a_value.64KEY	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteKeyW.HKU.only_a_value	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.NtDeleteKey.HKU.only_a_value	OK	0xC0000121	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.NtDeleteKey.HKU.only_a_value.32KEY	OK	0xC0000121	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.NtDeleteKey.HKU.only_a_value.64KEY	OK	0xC0000121	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.SHDeleteKeyW.HKU.only_a_value	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_f.HKU.only_a_value	OK	0x00000001	-	output=ERROR: Access is denied.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_f.HKU.only_a_value.32KEY	OK	0x00000001	-	output=ERROR: Access is denied.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_f.HKU.only_a_value.64KEY	OK	0x00000001	-	output=ERROR: Access is denied.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.root_and_name.HKLM.only_a_value	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.root_and_name.HKLM.only_a_value.32KEY	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.root_and_name.HKLM.only_a_value.64KEY	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.handle_and_NULL.HKLM.only_a_value	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_NULL.HKLM.only_a_value.32KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_NULL.HKLM.only_a_value.64KEY	OK	0x00000000	-	then: keys=0 values=0; unload=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteKeyExW.HKLM.only_a_value	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteKeyExW.HKLM.only_a_value.32KEY	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteKeyExW.HKLM.only_a_value.64KEY	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteKeyW.HKLM.only_a_value	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.NtDeleteKey.HKLM.only_a_value	OK	0xC0000121	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.NtDeleteKey.HKLM.only_a_value.32KEY	OK	0xC0000121	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.NtDeleteKey.HKLM.only_a_value.64KEY	OK	0xC0000121	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.SHDeleteKeyW.HKLM.only_a_value	OK	0x00000005	-	then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_f.HKLM.only_a_value	OK	0x00000001	-	output=ERROR: Access is denied.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_f.HKLM.only_a_value.32KEY	OK	0x00000001	-	output=ERROR: Access is denied.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.reg_delete_f.HKLM.only_a_value.64KEY	OK	0x00000001	-	output=ERROR: Access is denied.   ; then: keys=0 values=1; unload=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.RegDeleteTreeW.handle_and_NULL.RegLoadAppKey.only_a_value	OK	0x00000000	-	then: keys=0 values=0; close=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_NULL.RegLoadAppKey.only_a_value.32KEY	OK	0x00000000	-	then: keys=0 values=0; close=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.RegDeleteTreeW.handle_and_NULL.RegLoadAppKey.only_a_value.64KEY	OK	0x00000000	-	then: keys=0 values=0; close=0 file=8192; loaded again: keys=0 values=0;
+q1440.root.NtDeleteKey.RegLoadAppKey.only_a_value	OK	0xC0000121	-	then: keys=0 values=1; close=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.NtDeleteKey.RegLoadAppKey.only_a_value.32KEY	OK	0xC0000121	-	then: keys=0 values=1; close=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.NtDeleteKey.RegLoadAppKey.only_a_value.64KEY	OK	0xC0000121	-	then: keys=0 values=1; close=0 file=8192; loaded again: keys=0 values=1;
+q1440.root.end	INFO	-	-	starts=1

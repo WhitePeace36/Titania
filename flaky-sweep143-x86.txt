@@ -1,0 +1,2 @@
+q1440.cb2.GetClipboardData.WM_RENDERFORMAT.access_violation.try
+q1440.cb2.GetClipboardData.WM_RENDERFORMAT.raise.try

@@ -1,0 +1,6 @@
+1	q1440.never.begin	OK	0x00000000	-	started=1
+2	q1440.never.begin	OK	0x00000000	-	runs already
+3	q1440.never.begin	OK	0x00000000	-	runs already
+1	q1440.never.what_it_wrote	OK	0x00000000	-	begun;
+2	q1440.never.what_it_wrote	OK	0x00000000	-	begun; StartService=0/1053 after 100 s; state=1 exit=0 no process; state=1 exit=0 no process; state=1 exit=0 no process; state=1 exit=0 no process; process cannot be opened; STOP=0/1062
+3	q1440.never.what_it_wrote	OK	0x00000000	-	begun; StartService=0/1053 after 100 s; state=1 exit=0 no process; state=1 exit=0 no process; state=1 exit=0 no process; state=1 exit=0 no process; process cannot be opened; STOP=0/1062; second StartService=0/1053 after 100 s; state=1 END

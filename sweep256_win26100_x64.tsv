@@ -1,0 +1,134 @@
+#oracle v2 suite=q1440copies2 ptr=8 groups=3
+q1440.inside.direct.nothing_excluded.into_the_child_itself	OK	0x80030005	-	 child:class=1440 A:class=1440 calls=few A{child{in=inner} s=text}
+q1440.inside.direct.nothing_excluded.into_a_wrapper_of_the_child	OK	0x80030005	-	 child:class=1440 A:class=1440 calls=few A{child{in=inner} s=text}
+q1440.inside.direct.nothing_excluded.into_a_wrapper_of_the_child_with_its_own_Stat	OK	0x80030005	-	 child:class=1440 A:class=1440 calls=few A{child{in=inner} s=text}
+q1440.inside.direct.nothing_excluded.into_itself	OK	0x80030005	-	 A:class=1440 calls=few A{child{in=inner} s=text}
+q1440.inside.direct.nothing_excluded.into_a_wrapper_of_itself	OK	0x80030005	-	 A:class=1440 calls=few A{child{in=inner} s=text}
+q1440.inside.direct.nothing_excluded.into_a_wrapper_of_itself_with_its_own_Stat	OK	0x80030005	-	 A:class=1440 calls=few A{child{in=inner} s=text}
+q1440.inside.direct.without_storages.into_the_child_itself	OK	0x80030005	-	 child:class=1440 A:class=1440 calls=few A{child{in=inner} s=text}
+q1440.inside.direct.without_storages.into_a_wrapper_of_the_child	OK	0x80030005	-	 child:class=1440 A:class=1440 calls=few A{child{in=inner} s=text}
+q1440.inside.direct.without_storages.into_a_wrapper_of_the_child_with_its_own_Stat	OK	0x80030005	-	 child:class=1440 A:class=1440 calls=few A{child{in=inner} s=text}
+q1440.inside.direct.without_storages.into_itself	OK	0x80030005	-	 A:class=1440 calls=few A{child{in=inner} s=text}
+q1440.inside.direct.without_storages.into_a_wrapper_of_itself	OK	0x80030005	-	 A:class=1440 calls=few A{child{in=inner} s=text}
+q1440.inside.direct.without_storages.into_a_wrapper_of_itself_with_its_own_Stat	OK	0x80030005	-	 A:class=1440 calls=few A{child{in=inner} s=text}
+q1440.inside.direct.without_streams.into_the_child_itself	OK	0x80030005	-	 child:class=1440 A:class=1440 calls=few A{child{in=inner} s=text}
+q1440.inside.direct.without_streams.into_a_wrapper_of_the_child	OK	0x80030005	-	 child:class=1440 A:class=1440 calls=few A{child{in=inner} s=text}
+q1440.inside.direct.without_streams.into_a_wrapper_of_the_child_with_its_own_Stat	OK	0x80030005	-	 child:class=1440 A:class=1440 calls=few A{child{in=inner} s=text}
+q1440.inside.direct.without_streams.into_itself	OK	0x80030005	-	 A:class=1440 calls=few A{child{in=inner} s=text}
+q1440.inside.direct.without_streams.into_a_wrapper_of_itself	OK	0x80030005	-	 A:class=1440 calls=few A{child{in=inner} s=text}
+q1440.inside.direct.without_streams.into_a_wrapper_of_itself_with_its_own_Stat	OK	0x80030005	-	 A:class=1440 calls=few A{child{in=inner} s=text}
+q1440.inside.transacted.nothing_excluded.into_the_child_itself	OK	0x80030005	-	 child:class=1440 A:class=1440 calls=few A{child{in=inner} s=text} commit=00000000
+q1440.inside.transacted.nothing_excluded.into_a_wrapper_of_the_child	OK	0x80030005	-	 child:class=1440 A:class=1440 calls=few A{child{in=inner} s=text} commit=00000000
+q1440.inside.transacted.nothing_excluded.into_a_wrapper_of_the_child_with_its_own_Stat	OK	0x80030005	-	 child:class=1440 A:class=1440 calls=few A{child{in=inner} s=text} commit=00000000
+q1440.inside.transacted.nothing_excluded.into_itself	OK	0x80030005	-	 A:class=1440 calls=few A{child{in=inner} s=text} commit=00000000
+q1440.inside.transacted.nothing_excluded.into_a_wrapper_of_itself	OK	0x80030005	-	 A:class=1440 calls=few A{child{in=inner} s=text} commit=00000000
+q1440.inside.transacted.nothing_excluded.into_a_wrapper_of_itself_with_its_own_Stat	OK	0x80030005	-	 A:class=1440 calls=few A{child{in=inner} s=text} commit=00000000
+q1440.inside.transacted.without_storages.into_the_child_itself	OK	0x80030005	-	 child:class=1440 A:class=1440 calls=few A{child{in=inner} s=text} commit=00000000
+q1440.inside.transacted.without_storages.into_a_wrapper_of_the_child	OK	0x80030005	-	 child:class=1440 A:class=1440 calls=few A{child{in=inner} s=text} commit=00000000
+q1440.inside.transacted.without_storages.into_a_wrapper_of_the_child_with_its_own_Stat	OK	0x80030005	-	 child:class=1440 A:class=1440 calls=few A{child{in=inner} s=text} commit=00000000
+q1440.inside.transacted.without_storages.into_itself	OK	0x80030005	-	 A:class=1440 calls=few A{child{in=inner} s=text} commit=00000000
+q1440.inside.transacted.without_storages.into_a_wrapper_of_itself	OK	0x80030005	-	 A:class=1440 calls=few A{child{in=inner} s=text} commit=00000000
+q1440.inside.transacted.without_storages.into_a_wrapper_of_itself_with_its_own_Stat	OK	0x80030005	-	 A:class=1440 calls=few A{child{in=inner} s=text} commit=00000000
+q1440.inside.transacted.without_streams.into_the_child_itself	OK	0x80030005	-	 child:class=1440 A:class=1440 calls=few A{child{in=inner} s=text} commit=00000000
+q1440.inside.transacted.without_streams.into_a_wrapper_of_the_child	OK	0x80030005	-	 child:class=1440 A:class=1440 calls=few A{child{in=inner} s=text} commit=00000000
+q1440.inside.transacted.without_streams.into_a_wrapper_of_the_child_with_its_own_Stat	OK	0x80030005	-	 child:class=1440 A:class=1440 calls=few A{child{in=inner} s=text} commit=00000000
+q1440.inside.transacted.without_streams.into_itself	OK	0x80030005	-	 A:class=1440 calls=few A{child{in=inner} s=text} commit=00000000
+q1440.inside.transacted.without_streams.into_a_wrapper_of_itself	OK	0x80030005	-	 A:class=1440 calls=few A{child{in=inner} s=text} commit=00000000
+q1440.inside.transacted.without_streams.into_a_wrapper_of_itself_with_its_own_Stat	OK	0x80030005	-	 A:class=1440 calls=few A{child{in=inner} s=text} commit=00000000
+q1440.inside.end	INFO	-	-	starts=1
+q1440.during.direct.the_copy_waits_in_CreateStream.CreateStream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} new=new s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_CreateStream.CreateStorage	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} newstorage{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_CreateStream.SetClass	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=1440 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_CreateStream.DestroyElement_of_a_later_stream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_CreateStream.DestroyElement_of_the_stream_being_copied	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_CreateStream.OpenStream_and_Read	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_CreateStream.Read_of_an_open_stream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} open=error_80030005 s1=first s2=second s3=third} target{c{} open=opened s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_CreateStream.Stat	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_CreateStream.Commit	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_CreateStream.RenameElement	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s9=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_CreateStream.SetElementTimes	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_CreateStream.parent.DestroyElement(source)	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:no_Stat source{enum_80030102} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_CreateStream.parent.CreateStream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_CreateStream.Release_of_an_open_stream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} open=opened s1=first s2=second s3=third} target{c{} open=opened s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_Write.CreateStream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} new=new s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_Write.CreateStorage	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} newstorage{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_Write.SetClass	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=1440 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_Write.DestroyElement_of_a_later_stream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_Write.DestroyElement_of_the_stream_being_copied	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_Write.OpenStream_and_Read	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_Write.Read_of_an_open_stream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} open=error_80030005 s1=first s2=second s3=third} target{c{} open=opened s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_Write.Stat	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_Write.Commit	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_Write.RenameElement	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s9=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_Write.SetElementTimes	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_Write.parent.DestroyElement(source)	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:no_Stat source{enum_80030102} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_Write.parent.CreateStream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.direct.the_copy_waits_in_Write.Release_of_an_open_stream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} open=opened s1=first s2=second s3=third} target{c{} open=opened s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_CreateStream.CreateStream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} new=new s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_CreateStream.CreateStorage	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} newstorage{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_CreateStream.SetClass	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=1440 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_CreateStream.DestroyElement_of_a_later_stream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_CreateStream.DestroyElement_of_the_stream_being_copied	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_CreateStream.OpenStream_and_Read	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_CreateStream.Read_of_an_open_stream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} open=error_80030005 s1=first s2=second s3=third} target{c{} open=opened s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_CreateStream.Stat	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_CreateStream.Commit	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_CreateStream.RenameElement	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s9=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_CreateStream.SetElementTimes	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_CreateStream.parent.DestroyElement(source)	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:no_Stat source{enum_80030102} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_CreateStream.parent.CreateStream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_CreateStream.Release_of_an_open_stream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} open=opened s1=first s2=second s3=third} target{c{} open=opened s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_Write.CreateStream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} new=new s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_Write.CreateStorage	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} newstorage{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_Write.SetClass	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=1440 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_Write.DestroyElement_of_a_later_stream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_Write.DestroyElement_of_the_stream_being_copied	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_Write.OpenStream_and_Read	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_Write.Read_of_an_open_stream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} open=error_80030005 s1=first s2=second s3=third} target{c{} open=opened s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_Write.Stat	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_Write.Commit	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_Write.RenameElement	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s9=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_Write.SetElementTimes	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_Write.parent.DestroyElement(source)	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:no_Stat source{enum_80030102} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_Write.parent.CreateStream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} s1=first s2=second s3=third} target{c{} s1=first s2=second s3=third}
+q1440.during.transacted.the_copy_waits_in_Write.Release_of_an_open_stream	OK	0x00000000	-	waits_for_the_copy result=00000000 CopyTo=00000000 source:class=0 source{c{} open=opened s1=first s2=second s3=third} target{c{} open=opened s1=first s2=second s3=third}
+q1440.during.end	INFO	-	-	starts=57
+q1440.ended.direct.ended_in_CreateStream.CreateStream	OK	0xDEAD1440	-	never_ends
+q1440.ended.direct.ended_in_CreateStream.CreateStorage	OK	0xDEAD1440	-	never_ends
+q1440.ended.direct.ended_in_CreateStream.SetClass	OK	0xDEAD1440	-	never_ends
+q1440.ended.direct.ended_in_CreateStream.DestroyElement_of_a_later_stream	OK	0xDEAD1440	-	never_ends
+q1440.ended.direct.ended_in_CreateStream.DestroyElement_of_the_stream_being_copied	OK	0xDEAD1440	-	never_ends
+q1440.ended.direct.ended_in_CreateStream.OpenStream_and_Read	OK	0xDEAD1440	-	never_ends
+q1440.ended.direct.ended_in_CreateStream.Read_of_an_open_stream	OK	0xDEAD1440	-	never_ends
+q1440.ended.direct.ended_in_CreateStream.Stat	OK	0xDEAD1440	-	never_ends
+q1440.ended.direct.ended_in_CreateStream.Commit	OK	0xDEAD1440	-	never_ends
+q1440.ended.direct.ended_in_CreateStream.RenameElement	OK	0xDEAD1440	-	never_ends
+q1440.ended.direct.ended_in_CreateStream.SetElementTimes	OK	0xDEAD1440	-	never_ends
+q1440.ended.direct.ended_in_CreateStream.parent.DestroyElement(source)	OK	0xDEAD1440	-	never_ends
+q1440.ended.direct.ended_in_CreateStream.parent.CreateStream	OK	0xDEAD1440	-	never_ends
+q1440.ended.direct.ended_in_CreateStream.Release_of_an_open_stream	OK	0xDEAD1440	-	never_ends
+q1440.ended.direct.ended_in_Write.CreateStream	OK	0xDEAD1440	-	never_ends
+q1440.ended.direct.ended_in_Write.CreateStorage	OK	0xDEAD1440	-	never_ends
+q1440.ended.direct.ended_in_Write.SetClass	OK	0xDEAD1440	-	never_ends
+q1440.ended.direct.ended_in_Write.DestroyElement_of_a_later_stream	OK	0xDEAD1440	-	never_ends
+q1440.ended.direct.ended_in_Write.DestroyElement_of_the_stream_being_copied	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_CreateStream.CreateStream	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_CreateStream.CreateStorage	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_CreateStream.SetClass	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_CreateStream.DestroyElement_of_a_later_stream	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_CreateStream.DestroyElement_of_the_stream_being_copied	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_CreateStream.OpenStream_and_Read	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_CreateStream.Read_of_an_open_stream	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_CreateStream.Stat	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_CreateStream.Commit	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_CreateStream.RenameElement	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_CreateStream.SetElementTimes	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_CreateStream.parent.DestroyElement(source)	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_CreateStream.parent.CreateStream	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_CreateStream.Release_of_an_open_stream	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_Write.CreateStream	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_Write.CreateStorage	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_Write.SetClass	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_Write.DestroyElement_of_a_later_stream	OK	0xDEAD1440	-	never_ends
+q1440.ended.transacted.ended_in_Write.DestroyElement_of_the_stream_being_copied	OK	0xDEAD1440	-	never_ends
+q1440.ended.end	INFO	-	-	starts=39

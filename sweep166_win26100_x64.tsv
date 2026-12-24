@@ -1,0 +1,527 @@
+#oracle v2 suite=q1440ole ptr=8 groups=9
+q1440.sec.SetKernelObjectSecurity.event_made_without_a_descriptor.DACL	OK	0	1350	afterwards=[]
+q1440.sec.SetKernelObjectSecurity.event_made_without_a_descriptor.DACL_NULL_descriptor	OK	0	998	afterwards=[]
+q1440.sec.SetKernelObjectSecurity.event_made_without_a_descriptor.LABEL_low	OK	0	1350	afterwards=[]
+q1440.sec.SetKernelObjectSecurity.event_made_without_a_descriptor.LABEL_absent	OK	0	1350	afterwards=[]
+q1440.sec.SetKernelObjectSecurity.event_made_without_a_descriptor.OWNER	OK	0	1350	afterwards=[-]
+q1440.sec.SetKernelObjectSecurity.event_made_without_a_descriptor.DACL_and_OWNER	OK	0	1350	afterwards=[]
+q1440.sec.SetKernelObjectSecurity.event_made_with_a_descriptor.DACL	OK	1	kept	afterwards=[D:(A;;0x1f0003;;;WD)]
+q1440.sec.SetKernelObjectSecurity.event_made_with_a_descriptor.DACL_NULL_descriptor	OK	0	998	afterwards=[D:(A;;0x1f0003;;;WD)]
+q1440.sec.SetKernelObjectSecurity.event_made_with_a_descriptor.LABEL_low	OK	1	kept	afterwards=[S:(ML;;NW;;;LW)]
+q1440.sec.SetKernelObjectSecurity.event_made_with_a_descriptor.LABEL_absent	OK	1	kept	afterwards=[S:NO_ACCESS_CONTROL]
+q1440.sec.SetKernelObjectSecurity.event_made_with_a_descriptor.OWNER	OK	1	kept	afterwards=[-]
+q1440.sec.SetKernelObjectSecurity.event_made_with_a_descriptor.DACL_and_OWNER	OK	1	kept	afterwards=[D:(A;;0x1f0003;;;WD)]
+q1440.sec.SetKernelObjectSecurity.named_event_made_without_a_descriptor.DACL	OK	1	kept	afterwards=[D:(A;;0x1f0003;;;WD)]
+q1440.sec.SetKernelObjectSecurity.named_event_made_without_a_descriptor.DACL_NULL_descriptor	OK	0	998	afterwards=[D:(A;;0x1f0003;;;SY)(A;;0x1f0003;;;BA)(A;;0x1f0003;;;S-1-5-5-0-761090)]
+q1440.sec.SetKernelObjectSecurity.named_event_made_without_a_descriptor.LABEL_low	OK	1	kept	afterwards=[S:(ML;;NW;;;LW)]
+q1440.sec.SetKernelObjectSecurity.named_event_made_without_a_descriptor.LABEL_absent	OK	1	kept	afterwards=[S:NO_ACCESS_CONTROL]
+q1440.sec.SetKernelObjectSecurity.named_event_made_without_a_descriptor.OWNER	OK	1	kept	afterwards=[-]
+q1440.sec.SetKernelObjectSecurity.named_event_made_without_a_descriptor.DACL_and_OWNER	OK	1	kept	afterwards=[D:(A;;0x1f0003;;;WD)]
+q1440.sec.SetKernelObjectSecurity.own_process.DACL	OK	1	kept	afterwards=[-]
+q1440.sec.SetKernelObjectSecurity.own_process.DACL_NULL_descriptor	OK	0	998	afterwards=[-]
+q1440.sec.SetKernelObjectSecurity.own_process.LABEL_low	OK	1	kept	afterwards=[-]
+q1440.sec.SetKernelObjectSecurity.own_process.LABEL_absent	OK	1	kept	afterwards=[-]
+q1440.sec.SetKernelObjectSecurity.own_process.OWNER	OK	1	kept	afterwards=[-]
+q1440.sec.SetKernelObjectSecurity.own_process.DACL_and_OWNER	OK	1	kept	afterwards=[-]
+q1440.sec.SetKernelObjectSecurity.own_thread.DACL	OK	1	kept	afterwards=[-]
+q1440.sec.SetKernelObjectSecurity.own_thread.DACL_NULL_descriptor	OK	0	998	afterwards=[-]
+q1440.sec.SetKernelObjectSecurity.own_thread.LABEL_low	OK	1	kept	afterwards=[-]
+q1440.sec.SetKernelObjectSecurity.own_thread.LABEL_absent	OK	1	kept	afterwards=[-]
+q1440.sec.SetKernelObjectSecurity.own_thread.OWNER	OK	1	kept	afterwards=[-]
+q1440.sec.SetKernelObjectSecurity.own_thread.DACL_and_OWNER	OK	1	kept	afterwards=[-]
+q1440.sec.SetKernelObjectSecurity.file.DACL	OK	1	kept	afterwards=[D:(A;;FA;;;WD)]
+q1440.sec.SetKernelObjectSecurity.file.DACL_NULL_descriptor	OK	0	998	afterwards=[D:(A;;FA;;;WD)]
+q1440.sec.SetKernelObjectSecurity.file.LABEL_low	OK	1	kept	afterwards=[S:(ML;;NW;;;LW)]
+q1440.sec.SetKernelObjectSecurity.file.LABEL_absent	OK	1	kept	afterwards=[S:NO_ACCESS_CONTROL]
+q1440.sec.SetKernelObjectSecurity.file.OWNER	OK	1	kept	afterwards=[-]
+q1440.sec.SetKernelObjectSecurity.file.DACL_and_OWNER	OK	1	kept	afterwards=[D:(A;;FA;;;WD)]
+q1440.sec.end	INFO	-	-	starts=1
+q1440.safearray.SafeArrayCopy.interfaces.watch.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 AddRef(a):cLocks=1 AddRef(a):cLocks=1
+q1440.safearray.SafeArrayCopy.interfaces.watch.cLocks_1	OK	0x00000000	-	cLocks_afterwards=1 AddRef(a):cLocks=2 AddRef(a):cLocks=2
+q1440.safearray.SafeArrayCopy.interfaces.watch.cLocks_7fff	OK	0x00000000	-	cLocks_afterwards=7fff AddRef(a):cLocks=32768 AddRef(a):cLocks=32768
+q1440.safearray.SafeArrayCopy.interfaces.watch.cLocks_fffe	OK	0x00000000	-	cLocks_afterwards=fffe AddRef(a):cLocks=65535 AddRef(a):cLocks=65535
+q1440.safearray.SafeArrayCopy.interfaces.watch.cLocks_ffff	OK	0x8000FFFF	-	cLocks_afterwards=ffff
+q1440.safearray.SafeArrayCopy.interfaces.Lock_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 AddRef(a):cLocks=1,Lock=00000000 AddRef(a):cLocks=1
+q1440.safearray.SafeArrayCopy.interfaces.Redim_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 AddRef(a):cLocks=1,Redim=8002000d AddRef(a):cLocks=1
+q1440.safearray.SafeArrayCopy.interfaces.DestroyData_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 AddRef(a):cLocks=1,DestroyData=8002000d AddRef(a):cLocks=1
+q1440.safearray.SafeArrayCopyData.interfaces.watch.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 AddRef(a):cLocks=1 Release(a):cLocks=1 AddRef(a):cLocks=1 Release(a):cLocks=1
+q1440.safearray.SafeArrayCopyData.interfaces.watch.cLocks_1	OK	0x00000000	-	cLocks_afterwards=1 AddRef(a):cLocks=2 Release(a):cLocks=2 AddRef(a):cLocks=2 Release(a):cLocks=2
+q1440.safearray.SafeArrayCopyData.interfaces.watch.cLocks_7fff	OK	0x00000000	-	cLocks_afterwards=7fff AddRef(a):cLocks=32768 Release(a):cLocks=32768 AddRef(a):cLocks=32768 Release(a):cLocks=32768
+q1440.safearray.SafeArrayCopyData.interfaces.watch.cLocks_fffe	OK	0x00000000	-	cLocks_afterwards=fffe AddRef(a):cLocks=65535 Release(a):cLocks=65535 AddRef(a):cLocks=65535 Release(a):cLocks=65535
+q1440.safearray.SafeArrayCopyData.interfaces.watch.cLocks_ffff	OK	0x8000FFFF	-	cLocks_afterwards=ffff
+q1440.safearray.SafeArrayCopyData.interfaces.Lock_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 AddRef(a):cLocks=1,Lock=00000000 Release(a):cLocks=1 AddRef(a):cLocks=1 Release(a):cLocks=1
+q1440.safearray.SafeArrayCopyData.interfaces.Redim_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 AddRef(a):cLocks=1,Redim=8002000d Release(a):cLocks=1 AddRef(a):cLocks=1 Release(a):cLocks=1
+q1440.safearray.SafeArrayCopyData.interfaces.DestroyData_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 AddRef(a):cLocks=1,DestroyData=8002000d Release(a):cLocks=1 AddRef(a):cLocks=1 Release(a):cLocks=1
+q1440.safearray.SafeArrayRedim_smaller.interfaces.watch.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 Release(a):cLocks=0
+q1440.safearray.SafeArrayRedim_smaller.interfaces.watch.cLocks_1	OK	0x8002000D	-	cLocks_afterwards=1
+q1440.safearray.SafeArrayRedim_smaller.interfaces.watch.cLocks_7fff	OK	0x8002000D	-	cLocks_afterwards=7fff
+q1440.safearray.SafeArrayRedim_smaller.interfaces.watch.cLocks_fffe	OK	0x8002000D	-	cLocks_afterwards=fffe
+q1440.safearray.SafeArrayRedim_smaller.interfaces.watch.cLocks_ffff	OK	0x8002000D	-	cLocks_afterwards=ffff
+q1440.safearray.SafeArrayRedim_smaller.interfaces.Lock_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 Release(a):cLocks=0,Lock=00000000
+q1440.safearray.SafeArrayRedim_smaller.interfaces.Redim_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 Release(a):cLocks=0,Redim=00000000
+q1440.safearray.SafeArrayRedim_smaller.interfaces.DestroyData_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 Release(a):cLocks=0,DestroyData=00000000
+q1440.safearray.SafeArrayRedim_larger.interfaces.watch.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0
+q1440.safearray.SafeArrayRedim_larger.interfaces.watch.cLocks_1	OK	0x8002000D	-	cLocks_afterwards=1
+q1440.safearray.SafeArrayRedim_larger.interfaces.watch.cLocks_7fff	OK	0x8002000D	-	cLocks_afterwards=7fff
+q1440.safearray.SafeArrayRedim_larger.interfaces.watch.cLocks_fffe	OK	0x8002000D	-	cLocks_afterwards=fffe
+q1440.safearray.SafeArrayRedim_larger.interfaces.watch.cLocks_ffff	OK	0x8002000D	-	cLocks_afterwards=ffff
+q1440.safearray.SafeArrayRedim_larger.interfaces.Lock_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0
+q1440.safearray.SafeArrayRedim_larger.interfaces.Redim_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0
+q1440.safearray.SafeArrayRedim_larger.interfaces.DestroyData_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0
+q1440.safearray.SafeArrayDestroyData.interfaces.watch.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 Release(a):cLocks=0 Release(a):cLocks=0
+q1440.safearray.SafeArrayDestroyData.interfaces.watch.cLocks_1	OK	0x8002000D	-	cLocks_afterwards=1
+q1440.safearray.SafeArrayDestroyData.interfaces.watch.cLocks_7fff	OK	0x8002000D	-	cLocks_afterwards=7fff
+q1440.safearray.SafeArrayDestroyData.interfaces.watch.cLocks_fffe	OK	0x8002000D	-	cLocks_afterwards=fffe
+q1440.safearray.SafeArrayDestroyData.interfaces.watch.cLocks_ffff	OK	0x8002000D	-	cLocks_afterwards=ffff
+q1440.safearray.SafeArrayDestroyData.interfaces.Lock_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 Release(a):cLocks=0,Lock=00000000 Release(a):cLocks=0
+q1440.safearray.SafeArrayDestroyData.interfaces.Redim_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 Release(a):cLocks=0,Redim=00000000 Release(a):cLocks=0
+q1440.safearray.SafeArrayDestroyData.interfaces.DestroyData_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 Release(a):cLocks=0,DestroyData=00000000 Release(a):cLocks=0
+q1440.safearray.SafeArrayPutElement.interfaces.watch.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 Release(a):cLocks=1,element=old AddRef(b):cLocks=1,element=new
+q1440.safearray.SafeArrayPutElement.interfaces.watch.cLocks_1	OK	0x00000000	-	cLocks_afterwards=1 Release(a):cLocks=2,element=old AddRef(b):cLocks=2,element=new
+q1440.safearray.SafeArrayPutElement.interfaces.watch.cLocks_7fff	OK	0x00000000	-	cLocks_afterwards=7fff Release(a):cLocks=32768,element=old AddRef(b):cLocks=32768,element=new
+q1440.safearray.SafeArrayPutElement.interfaces.watch.cLocks_fffe	OK	0x00000000	-	cLocks_afterwards=fffe Release(a):cLocks=65535,element=old AddRef(b):cLocks=65535,element=new
+q1440.safearray.SafeArrayPutElement.interfaces.watch.cLocks_ffff	OK	0x8000FFFF	-	cLocks_afterwards=ffff
+q1440.safearray.SafeArrayPutElement.interfaces.Lock_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 Release(a):cLocks=1,element=old,Lock=00000000 AddRef(b):cLocks=1,element=new
+q1440.safearray.SafeArrayPutElement.interfaces.Redim_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 Release(a):cLocks=1,element=old,Redim=8002000d AddRef(b):cLocks=1,element=new
+q1440.safearray.SafeArrayPutElement.interfaces.DestroyData_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 Release(a):cLocks=1,element=old,DestroyData=8002000d AddRef(b):cLocks=1,element=new
+q1440.safearray.SafeArrayGetElement.interfaces.watch.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 AddRef(a):cLocks=1
+q1440.safearray.SafeArrayGetElement.interfaces.watch.cLocks_1	OK	0x00000000	-	cLocks_afterwards=1 AddRef(a):cLocks=2
+q1440.safearray.SafeArrayGetElement.interfaces.watch.cLocks_7fff	OK	0x00000000	-	cLocks_afterwards=7fff AddRef(a):cLocks=32768
+q1440.safearray.SafeArrayGetElement.interfaces.watch.cLocks_fffe	OK	0x00000000	-	cLocks_afterwards=fffe AddRef(a):cLocks=65535
+q1440.safearray.SafeArrayGetElement.interfaces.watch.cLocks_ffff	OK	0x8000FFFF	-	cLocks_afterwards=fffe
+q1440.safearray.SafeArrayGetElement.interfaces.Lock_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 AddRef(a):cLocks=1,Lock=00000000
+q1440.safearray.SafeArrayGetElement.interfaces.Redim_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 AddRef(a):cLocks=1,Redim=8002000d
+q1440.safearray.SafeArrayGetElement.interfaces.DestroyData_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 AddRef(a):cLocks=1,DestroyData=8002000d
+q1440.safearray.SafeArraySetRecordInfo.interfaces.watch.cLocks_0	OK	0x80070057	-	cLocks_afterwards=0
+q1440.safearray.SafeArraySetRecordInfo.interfaces.watch.cLocks_1	OK	0x80070057	-	cLocks_afterwards=1
+q1440.safearray.SafeArraySetRecordInfo.interfaces.watch.cLocks_7fff	OK	0x80070057	-	cLocks_afterwards=7fff
+q1440.safearray.SafeArraySetRecordInfo.interfaces.watch.cLocks_fffe	OK	0x80070057	-	cLocks_afterwards=fffe
+q1440.safearray.SafeArraySetRecordInfo.interfaces.watch.cLocks_ffff	OK	0x80070057	-	cLocks_afterwards=ffff
+q1440.safearray.SafeArraySetRecordInfo.interfaces.Lock_inside.cLocks_0	OK	0x80070057	-	cLocks_afterwards=0
+q1440.safearray.SafeArraySetRecordInfo.interfaces.Redim_inside.cLocks_0	OK	0x80070057	-	cLocks_afterwards=0
+q1440.safearray.SafeArraySetRecordInfo.interfaces.DestroyData_inside.cLocks_0	OK	0x80070057	-	cLocks_afterwards=0
+q1440.safearray.SafeArrayDestroy.interfaces.watch.cLocks_0	OK	0x00000000	-	 Release(a):cLocks=0 Release(a):cLocks=0
+q1440.safearray.SafeArrayDestroy.interfaces.watch.cLocks_1	OK	0x8002000D	-	cLocks_afterwards=1
+q1440.safearray.SafeArrayDestroy.interfaces.watch.cLocks_7fff	OK	0x8002000D	-	cLocks_afterwards=7fff
+q1440.safearray.SafeArrayDestroy.interfaces.watch.cLocks_fffe	OK	0x8002000D	-	cLocks_afterwards=fffe
+q1440.safearray.SafeArrayDestroy.interfaces.watch.cLocks_ffff	OK	0x8002000D	-	cLocks_afterwards=ffff
+q1440.safearray.SafeArrayDestroy.interfaces.Lock_inside.cLocks_0	OK	0x00000000	-	 Release(a):cLocks=0,Lock=00000000 Release(a):cLocks=0
+q1440.safearray.SafeArrayDestroy.interfaces.Redim_inside.cLocks_0	OK	0x00000000	-	 Release(a):cLocks=0,Redim=00000000 Release(a):cLocks=0
+q1440.safearray.SafeArrayDestroy.interfaces.DestroyData_inside.cLocks_0	OK	0x00000000	-	 Release(a):cLocks=0,DestroyData=00000000 Release(a):cLocks=0
+q1440.safearray.SafeArrayCopy.records.watch.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordInfo.AddRef:cLocks=0 RecordCopy:cLocks=1 RecordCopy:cLocks=1 RecordCopy:cLocks=1
+q1440.safearray.SafeArrayCopy.records.watch.cLocks_1	OK	0x00000000	-	cLocks_afterwards=1 RecordInfo.AddRef:cLocks=1 RecordCopy:cLocks=2 RecordCopy:cLocks=2 RecordCopy:cLocks=2
+q1440.safearray.SafeArrayCopy.records.watch.cLocks_7fff	OK	0x00000000	-	cLocks_afterwards=7fff RecordInfo.AddRef:cLocks=32767 RecordCopy:cLocks=32768 RecordCopy:cLocks=32768 RecordCopy:cLocks=32768
+q1440.safearray.SafeArrayCopy.records.watch.cLocks_fffe	OK	0x00000000	-	cLocks_afterwards=fffe RecordInfo.AddRef:cLocks=65534 RecordCopy:cLocks=65535 RecordCopy:cLocks=65535 RecordCopy:cLocks=65535
+q1440.safearray.SafeArrayCopy.records.watch.cLocks_ffff	OK	0x8000FFFF	-	cLocks_afterwards=ffff RecordInfo.AddRef:cLocks=65535 RecordClear:cLocks=65535 RecordClear:cLocks=65535 RecordClear:cLocks=65535 RecordInfo.Release:cLocks=65535
+q1440.safearray.SafeArrayCopy.records.Lock_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordInfo.AddRef:cLocks=0,Lock=00000000 RecordCopy:cLocks=1 RecordCopy:cLocks=1 RecordCopy:cLocks=1
+q1440.safearray.SafeArrayCopy.records.Redim_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordInfo.AddRef:cLocks=0,Redim=00000000 RecordCopy:cLocks=1
+q1440.safearray.SafeArrayCopy.records.DestroyData_inside.cLocks_0	EXC:C0000005	-	-	cLocks_afterwards=1 RecordInfo.AddRef:cLocks=0,DestroyData=00000000
+q1440.safearray.SafeArrayCopyData.records.watch.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordCopy:cLocks=1 RecordCopy:cLocks=1 RecordCopy:cLocks=1
+q1440.safearray.SafeArrayCopyData.records.watch.cLocks_1	OK	0x00000000	-	cLocks_afterwards=1 RecordCopy:cLocks=2 RecordCopy:cLocks=2 RecordCopy:cLocks=2
+q1440.safearray.SafeArrayCopyData.records.watch.cLocks_7fff	OK	0x00000000	-	cLocks_afterwards=7fff RecordCopy:cLocks=32768 RecordCopy:cLocks=32768 RecordCopy:cLocks=32768
+q1440.safearray.SafeArrayCopyData.records.watch.cLocks_fffe	OK	0x00000000	-	cLocks_afterwards=fffe RecordCopy:cLocks=65535 RecordCopy:cLocks=65535 RecordCopy:cLocks=65535
+q1440.safearray.SafeArrayCopyData.records.watch.cLocks_ffff	OK	0x8000FFFF	-	cLocks_afterwards=ffff
+q1440.safearray.SafeArrayCopyData.records.Lock_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordCopy:cLocks=1,Lock=00000000 RecordCopy:cLocks=1 RecordCopy:cLocks=1
+q1440.safearray.SafeArrayCopyData.records.Redim_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordCopy:cLocks=1,Redim=8002000d RecordCopy:cLocks=1 RecordCopy:cLocks=1
+q1440.safearray.SafeArrayCopyData.records.DestroyData_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordCopy:cLocks=1,DestroyData=8002000d RecordCopy:cLocks=1 RecordCopy:cLocks=1
+q1440.safearray.SafeArrayRedim_smaller.records.watch.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordClear:cLocks=0 RecordClear:cLocks=0
+q1440.safearray.SafeArrayRedim_smaller.records.watch.cLocks_1	OK	0x8002000D	-	cLocks_afterwards=1
+q1440.safearray.SafeArrayRedim_smaller.records.watch.cLocks_7fff	OK	0x8002000D	-	cLocks_afterwards=7fff
+q1440.safearray.SafeArrayRedim_smaller.records.watch.cLocks_fffe	OK	0x8002000D	-	cLocks_afterwards=fffe
+q1440.safearray.SafeArrayRedim_smaller.records.watch.cLocks_ffff	OK	0x8002000D	-	cLocks_afterwards=ffff
+q1440.safearray.SafeArrayRedim_smaller.records.Lock_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordClear:cLocks=0,Lock=00000000 RecordClear:cLocks=0
+q1440.safearray.SafeArrayRedim_smaller.records.Redim_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordClear:cLocks=0,Redim=00000000 RecordClear:cLocks=0
+q1440.safearray.SafeArrayRedim_smaller.records.DestroyData_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordClear:cLocks=0,DestroyData=00000000 RecordClear:cLocks=0
+q1440.safearray.SafeArrayRedim_larger.records.watch.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0
+q1440.safearray.SafeArrayRedim_larger.records.watch.cLocks_1	OK	0x8002000D	-	cLocks_afterwards=1
+q1440.safearray.SafeArrayRedim_larger.records.watch.cLocks_7fff	OK	0x8002000D	-	cLocks_afterwards=7fff
+q1440.safearray.SafeArrayRedim_larger.records.watch.cLocks_fffe	OK	0x8002000D	-	cLocks_afterwards=fffe
+q1440.safearray.SafeArrayRedim_larger.records.watch.cLocks_ffff	OK	0x8002000D	-	cLocks_afterwards=ffff
+q1440.safearray.SafeArrayRedim_larger.records.Lock_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0
+q1440.safearray.SafeArrayRedim_larger.records.Redim_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0
+q1440.safearray.SafeArrayRedim_larger.records.DestroyData_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0
+q1440.safearray.SafeArrayDestroyData.records.watch.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordClear:cLocks=0 RecordClear:cLocks=0 RecordClear:cLocks=0
+q1440.safearray.SafeArrayDestroyData.records.watch.cLocks_1	OK	0x8002000D	-	cLocks_afterwards=1
+q1440.safearray.SafeArrayDestroyData.records.watch.cLocks_7fff	OK	0x8002000D	-	cLocks_afterwards=7fff
+q1440.safearray.SafeArrayDestroyData.records.watch.cLocks_fffe	OK	0x8002000D	-	cLocks_afterwards=fffe
+q1440.safearray.SafeArrayDestroyData.records.watch.cLocks_ffff	OK	0x8002000D	-	cLocks_afterwards=ffff
+q1440.safearray.SafeArrayDestroyData.records.Lock_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordClear:cLocks=0,Lock=00000000 RecordClear:cLocks=0 RecordClear:cLocks=0
+q1440.safearray.SafeArrayDestroyData.records.Redim_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordClear:cLocks=0,Redim=00000000 RecordClear:cLocks=0 RecordClear:cLocks=0
+q1440.safearray.SafeArrayDestroyData.records.DestroyData_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordClear:cLocks=0,DestroyData=00000000 RecordClear:cLocks=0 RecordClear:cLocks=0
+q1440.safearray.SafeArrayPutElement.records.watch.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordInfo.AddRef:cLocks=1 RecordCopy:cLocks=1 RecordInfo.Release:cLocks=1
+q1440.safearray.SafeArrayPutElement.records.watch.cLocks_1	OK	0x00000000	-	cLocks_afterwards=1 RecordInfo.AddRef:cLocks=2 RecordCopy:cLocks=2 RecordInfo.Release:cLocks=2
+q1440.safearray.SafeArrayPutElement.records.watch.cLocks_7fff	OK	0x00000000	-	cLocks_afterwards=7fff RecordInfo.AddRef:cLocks=32768 RecordCopy:cLocks=32768 RecordInfo.Release:cLocks=32768
+q1440.safearray.SafeArrayPutElement.records.watch.cLocks_fffe	OK	0x00000000	-	cLocks_afterwards=fffe RecordInfo.AddRef:cLocks=65535 RecordCopy:cLocks=65535 RecordInfo.Release:cLocks=65535
+q1440.safearray.SafeArrayPutElement.records.watch.cLocks_ffff	OK	0x8000FFFF	-	cLocks_afterwards=ffff
+q1440.safearray.SafeArrayPutElement.records.Lock_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordInfo.AddRef:cLocks=1,Lock=00000000 RecordCopy:cLocks=1 RecordInfo.Release:cLocks=1
+q1440.safearray.SafeArrayPutElement.records.Redim_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordInfo.AddRef:cLocks=1,Redim=8002000d RecordCopy:cLocks=1 RecordInfo.Release:cLocks=1
+q1440.safearray.SafeArrayPutElement.records.DestroyData_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordInfo.AddRef:cLocks=1,DestroyData=8002000d RecordCopy:cLocks=1 RecordInfo.Release:cLocks=1
+q1440.safearray.SafeArrayGetElement.records.watch.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordInfo.AddRef:cLocks=1 RecordCopy:cLocks=1 RecordInfo.Release:cLocks=1
+q1440.safearray.SafeArrayGetElement.records.watch.cLocks_1	OK	0x00000000	-	cLocks_afterwards=1 RecordInfo.AddRef:cLocks=2 RecordCopy:cLocks=2 RecordInfo.Release:cLocks=2
+q1440.safearray.SafeArrayGetElement.records.watch.cLocks_7fff	OK	0x00000000	-	cLocks_afterwards=7fff RecordInfo.AddRef:cLocks=32768 RecordCopy:cLocks=32768 RecordInfo.Release:cLocks=32768
+q1440.safearray.SafeArrayGetElement.records.watch.cLocks_fffe	OK	0x00000000	-	cLocks_afterwards=fffe RecordInfo.AddRef:cLocks=65535 RecordCopy:cLocks=65535 RecordInfo.Release:cLocks=65535
+q1440.safearray.SafeArrayGetElement.records.watch.cLocks_ffff	OK	0x8000FFFF	-	cLocks_afterwards=fffe
+q1440.safearray.SafeArrayGetElement.records.Lock_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordInfo.AddRef:cLocks=1,Lock=00000000 RecordCopy:cLocks=1 RecordInfo.Release:cLocks=1
+q1440.safearray.SafeArrayGetElement.records.Redim_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordInfo.AddRef:cLocks=1,Redim=8002000d RecordCopy:cLocks=1 RecordInfo.Release:cLocks=1
+q1440.safearray.SafeArrayGetElement.records.DestroyData_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordInfo.AddRef:cLocks=1,DestroyData=8002000d RecordCopy:cLocks=1 RecordInfo.Release:cLocks=1
+q1440.safearray.SafeArraySetRecordInfo.records.watch.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordInfo.Release:cLocks=0 RecordInfo.AddRef:cLocks=0
+q1440.safearray.SafeArraySetRecordInfo.records.watch.cLocks_1	OK	0x00000000	-	cLocks_afterwards=1 RecordInfo.Release:cLocks=1 RecordInfo.AddRef:cLocks=1
+q1440.safearray.SafeArraySetRecordInfo.records.watch.cLocks_7fff	OK	0x00000000	-	cLocks_afterwards=7fff RecordInfo.Release:cLocks=32767 RecordInfo.AddRef:cLocks=32767
+q1440.safearray.SafeArraySetRecordInfo.records.watch.cLocks_fffe	OK	0x00000000	-	cLocks_afterwards=fffe RecordInfo.Release:cLocks=65534 RecordInfo.AddRef:cLocks=65534
+q1440.safearray.SafeArraySetRecordInfo.records.watch.cLocks_ffff	OK	0x00000000	-	cLocks_afterwards=ffff RecordInfo.Release:cLocks=65535 RecordInfo.AddRef:cLocks=65535
+q1440.safearray.SafeArraySetRecordInfo.records.Lock_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordInfo.Release:cLocks=0,Lock=00000000 RecordInfo.AddRef:cLocks=0
+q1440.safearray.SafeArraySetRecordInfo.records.Redim_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordInfo.Release:cLocks=0,Redim=00000000 RecordInfo.AddRef:cLocks=0
+q1440.safearray.SafeArraySetRecordInfo.records.DestroyData_inside.cLocks_0	OK	0x00000000	-	cLocks_afterwards=0 RecordInfo.Release:cLocks=0,DestroyData=00000000 RecordInfo.AddRef:cLocks=0
+q1440.safearray.SafeArrayDestroy.records.watch.cLocks_0	OK	0x00000000	-	 RecordClear:cLocks=0 RecordClear:cLocks=0 RecordClear:cLocks=0 RecordInfo.Release:cLocks=0
+q1440.safearray.SafeArrayDestroy.records.watch.cLocks_1	OK	0x8002000D	-	cLocks_afterwards=1
+q1440.safearray.SafeArrayDestroy.records.watch.cLocks_7fff	OK	0x8002000D	-	cLocks_afterwards=7fff
+q1440.safearray.SafeArrayDestroy.records.watch.cLocks_fffe	OK	0x8002000D	-	cLocks_afterwards=fffe
+q1440.safearray.SafeArrayDestroy.records.watch.cLocks_ffff	OK	0x8002000D	-	cLocks_afterwards=ffff
+q1440.safearray.SafeArrayDestroy.records.Lock_inside.cLocks_0	OK	0x00000000	-	 RecordClear:cLocks=0,Lock=00000000 RecordClear:cLocks=0 RecordClear:cLocks=0 RecordInfo.Release:cLocks=0
+q1440.safearray.SafeArrayDestroy.records.Redim_inside.cLocks_0	OK	0x00000000	-	 RecordClear:cLocks=0,Redim=00000000 RecordClear:cLocks=0 RecordClear:cLocks=0 RecordInfo.Release:cLocks=0
+q1440.safearray.SafeArrayDestroy.records.DestroyData_inside.cLocks_0	OK	0x00000000	-	 RecordClear:cLocks=0,DestroyData=00000000 RecordClear:cLocks=0 RecordClear:cLocks=0 RecordInfo.Release:cLocks=0
+q1440.safearray.end	INFO	-	-	starts=127
+q1440.spy.registered	INFO	-	-	00000000 again=800401fc
+q1440.spy.CoTaskMemRealloc.block_from_before.PreRealloc_gives_0	OK	0	kept	 PreRealloc(64,spied=0)
+q1440.spy.CoTaskMemRealloc.spied_block.PreRealloc_gives_0	OK	0	kept	 PreRealloc(64,spied=1); then CoRevokeMallocSpy=80070005; CoTaskMemFree of the old block: PreFree(spied=1) PostFree(1)
+q1440.spy.CoTaskMemRealloc.spied_block.normal	OK	1	kept	 PreRealloc(64,spied=1) PostRealloc(p,1)
+q1440.spy.CoTaskMemRealloc.spied_block.size_0	OK	0	kept	 PreFree(spied=1) PostFree(1)
+q1440.spy.CoTaskMemRealloc.NULL_16	OK	1	kept	 PreAlloc(16) PostAlloc(p)
+q1440.spy.CoTaskMemRealloc.NULL_0	OK	1	kept	 PreAlloc(0) PostAlloc(p)
+q1440.spy.CoTaskMemAlloc.PreAlloc_gives_0	OK	0	kept	 PreAlloc(16)
+q1440.spy.CoTaskMemFree.block_from_before	OK	0	kept	 PreFree(spied=0) PostFree(0)
+q1440.spy.CoRevokeMallocSpy.with_a_live_block	OK	0x80070005	-	again=80070005 register=800401fc after_the_block_is_free=80070005; alloc in between and free: PreAlloc(8) PostAlloc(p) PreFree(spied=1) PostFree(1)
+q1440.spy.end	INFO	-	-	starts=1
+q1440.storage.CreateStream.empty	OK	0x00000000	-	elements=[] Commit=00000000 StgOpenStorage=00000000 elements=[] OpenStream=00000000
+q1440.storage.CreateStorage.empty	OK	0x00000000	-	elements=[] Commit=00000000 StgOpenStorage=00000000 elements=[] OpenStream=80030002
+q1440.storage.RenameElement_to_it.empty	OK	0x00000000	-	elements=[] Commit=00000000 StgOpenStorage=00000000 elements=[] OpenStream=00000000
+q1440.storage.MoveElementTo_with_it.empty	OK	0x00000000	-	elements=[] Commit=00000000 StgOpenStorage=00000000 elements=[old] OpenStream=80030002
+q1440.storage.CreateStream.31_characters	OK	0x00000000	-	elements=[1234567890123456789012345678901] Commit=00000000 StgOpenStorage=00000000 elements=[1234567890123456789012345678901] OpenStream=00000000
+q1440.storage.CreateStorage.31_characters	OK	0x00000000	-	elements=[1234567890123456789012345678901] Commit=00000000 StgOpenStorage=00000000 elements=[1234567890123456789012345678901] OpenStream=80030002
+q1440.storage.RenameElement_to_it.31_characters	OK	0x00000000	-	elements=[1234567890123456789012345678901] Commit=00000000 StgOpenStorage=00000000 elements=[1234567890123456789012345678901] OpenStream=00000000
+q1440.storage.MoveElementTo_with_it.31_characters	OK	0x00000000	-	elements=[1234567890123456789012345678901] Commit=00000000 StgOpenStorage=00000000 elements=[old] OpenStream=80030002
+q1440.storage.CreateStream.32_characters	OK	0x800300FC	-	elements= Commit=00000000 StgOpenStorage=00000000 elements= OpenStream=800300fc
+q1440.storage.CreateStorage.32_characters	OK	0x800300FC	-	elements= Commit=00000000 StgOpenStorage=00000000 elements= OpenStream=800300fc
+q1440.storage.RenameElement_to_it.32_characters	OK	0x800300FC	-	elements=[old] Commit=00000000 StgOpenStorage=00000000 elements=[old] OpenStream=800300fc
+q1440.storage.MoveElementTo_with_it.32_characters	OK	0x800300FC	-	elements= Commit=00000000 StgOpenStorage=00000000 elements=[old] OpenStream=800300fc
+q1440.storage.CreateStream.slash	OK	0x800300FC	-	elements= Commit=00000000 StgOpenStorage=00000000 elements= OpenStream=800300fc
+q1440.storage.CreateStorage.slash	OK	0x800300FC	-	elements= Commit=00000000 StgOpenStorage=00000000 elements= OpenStream=800300fc
+q1440.storage.RenameElement_to_it.slash	OK	0x800300FC	-	elements=[old] Commit=00000000 StgOpenStorage=00000000 elements=[old] OpenStream=800300fc
+q1440.storage.MoveElementTo_with_it.slash	OK	0x800300FC	-	elements= Commit=00000000 StgOpenStorage=00000000 elements=[old] OpenStream=800300fc
+q1440.storage.CreateStream.backslash	OK	0x800300FC	-	elements= Commit=00000000 StgOpenStorage=00000000 elements= OpenStream=800300fc
+q1440.storage.CreateStorage.backslash	OK	0x800300FC	-	elements= Commit=00000000 StgOpenStorage=00000000 elements= OpenStream=800300fc
+q1440.storage.RenameElement_to_it.backslash	OK	0x800300FC	-	elements=[old] Commit=00000000 StgOpenStorage=00000000 elements=[old] OpenStream=800300fc
+q1440.storage.MoveElementTo_with_it.backslash	OK	0x800300FC	-	elements= Commit=00000000 StgOpenStorage=00000000 elements=[old] OpenStream=800300fc
+q1440.storage.CreateStream.colon	OK	0x800300FC	-	elements= Commit=00000000 StgOpenStorage=00000000 elements= OpenStream=800300fc
+q1440.storage.CreateStorage.colon	OK	0x800300FC	-	elements= Commit=00000000 StgOpenStorage=00000000 elements= OpenStream=800300fc
+q1440.storage.RenameElement_to_it.colon	OK	0x800300FC	-	elements=[old] Commit=00000000 StgOpenStorage=00000000 elements=[old] OpenStream=800300fc
+q1440.storage.MoveElementTo_with_it.colon	OK	0x800300FC	-	elements= Commit=00000000 StgOpenStorage=00000000 elements=[old] OpenStream=800300fc
+q1440.storage.CreateStream.exclamation	OK	0x800300FC	-	elements= Commit=00000000 StgOpenStorage=00000000 elements= OpenStream=800300fc
+q1440.storage.CreateStorage.exclamation	OK	0x800300FC	-	elements= Commit=00000000 StgOpenStorage=00000000 elements= OpenStream=800300fc
+q1440.storage.RenameElement_to_it.exclamation	OK	0x800300FC	-	elements=[old] Commit=00000000 StgOpenStorage=00000000 elements=[old] OpenStream=800300fc
+q1440.storage.MoveElementTo_with_it.exclamation	OK	0x800300FC	-	elements= Commit=00000000 StgOpenStorage=00000000 elements=[old] OpenStream=800300fc
+q1440.storage.CreateStream.char_5	OK	0x00000000	-	elements=[^x] Commit=00000000 StgOpenStorage=00000000 elements=[^x] OpenStream=00000000
+q1440.storage.CreateStorage.char_5	OK	0x00000000	-	elements=[^x] Commit=00000000 StgOpenStorage=00000000 elements=[^x] OpenStream=80030002
+q1440.storage.RenameElement_to_it.char_5	OK	0x00000000	-	elements=[^x] Commit=00000000 StgOpenStorage=00000000 elements=[^x] OpenStream=00000000
+q1440.storage.MoveElementTo_with_it.char_5	OK	0x00000000	-	elements=[^x] Commit=00000000 StgOpenStorage=00000000 elements=[old] OpenStream=80030002
+q1440.storage.CreateStream.blank	OK	0x00000000	-	elements=[ ] Commit=00000000 StgOpenStorage=00000000 elements=[ ] OpenStream=00000000
+q1440.storage.CreateStorage.blank	OK	0x00000000	-	elements=[ ] Commit=00000000 StgOpenStorage=00000000 elements=[ ] OpenStream=80030002
+q1440.storage.RenameElement_to_it.blank	OK	0x00000000	-	elements=[ ] Commit=00000000 StgOpenStorage=00000000 elements=[ ] OpenStream=00000000
+q1440.storage.MoveElementTo_with_it.blank	OK	0x00000000	-	elements=[ ] Commit=00000000 StgOpenStorage=00000000 elements=[old] OpenStream=80030002
+q1440.storage.CreateStream.dot	OK	0x00000000	-	elements=[.] Commit=00000000 StgOpenStorage=00000000 elements=[.] OpenStream=00000000
+q1440.storage.CreateStorage.dot	OK	0x00000000	-	elements=[.] Commit=00000000 StgOpenStorage=00000000 elements=[.] OpenStream=80030002
+q1440.storage.RenameElement_to_it.dot	OK	0x00000000	-	elements=[.] Commit=00000000 StgOpenStorage=00000000 elements=[.] OpenStream=00000000
+q1440.storage.MoveElementTo_with_it.dot	OK	0x00000000	-	elements=[.] Commit=00000000 StgOpenStorage=00000000 elements=[old] OpenStream=80030002
+q1440.storage.CreateStream.normal	OK	0x00000000	-	elements=[s] Commit=00000000 StgOpenStorage=00000000 elements=[s] OpenStream=00000000
+q1440.storage.CreateStorage.normal	OK	0x00000000	-	elements=[s] Commit=00000000 StgOpenStorage=00000000 elements=[s] OpenStream=80030002
+q1440.storage.RenameElement_to_it.normal	OK	0x00000000	-	elements=[s] Commit=00000000 StgOpenStorage=00000000 elements=[s] OpenStream=00000000
+q1440.storage.MoveElementTo_with_it.normal	OK	0x00000000	-	elements=[s] Commit=00000000 StgOpenStorage=00000000 elements=[old] OpenStream=80030002
+q1440.storage.StgGetIFillLockBytesOnFile.new_file	OK	0x800300FE	-	output=untouched ILockBytes=ffffffff IFillLockBytes=ffffffff file_exists=0
+q1440.storage.StgGetIFillLockBytesOnFile.existing_storage_file	OK	0x800300FE	-	output=untouched ILockBytes=ffffffff IFillLockBytes=ffffffff file_exists=1
+q1440.storage.StgGetIFillLockBytesOnFile.existing_text_file	OK	0x800300FE	-	output=untouched ILockBytes=ffffffff IFillLockBytes=ffffffff file_exists=1
+q1440.storage.StgGetIFillLockBytesOnFile.NULL_name	OK	0x800300FE	-	output=untouched ILockBytes=ffffffff IFillLockBytes=ffffffff file_exists=0
+q1440.storage.StgGetIFillLockBytesOnFile.NULL_output	OK	0x800300FE	-	output=untouched ILockBytes=ffffffff IFillLockBytes=ffffffff file_exists=0
+q1440.storage.StgGetIFillLockBytesOnFile.directory	OK	0x800300FE	-	output=untouched ILockBytes=ffffffff IFillLockBytes=ffffffff file_exists=1
+q1440.storage.StgGetIFillLockBytesOnFile.missing_directory	OK	0x800300FE	-	output=untouched ILockBytes=ffffffff IFillLockBytes=ffffffff file_exists=0
+q1440.storage.StgGetIFillLockBytesOnFile.read_only_file	OK	0x800300FE	-	output=untouched ILockBytes=ffffffff IFillLockBytes=ffffffff file_exists=1
+q1440.storage.StgGetIFillLockBytesOnFile.empty_name	OK	0x800300FE	-	output=untouched ILockBytes=ffffffff IFillLockBytes=ffffffff file_exists=0
+q1440.storage.StgOpenStorage_READ_SHARE_EXCLUSIVE.beside_CreateFile_read_share_1	OK	0x80030020	-	the other order: StgOpenStorage=00000000 CreateFile=ok/0
+q1440.storage.StgOpenStorage_READ_SHARE_EXCLUSIVE.beside_CreateFile_read_share_3	OK	0x80030020	-	the other order: StgOpenStorage=00000000 CreateFile=ok/0
+q1440.storage.StgOpenStorage_READ_SHARE_EXCLUSIVE.beside_CreateFile_read_share_7	OK	0x80030020	-	the other order: StgOpenStorage=00000000 CreateFile=ok/0
+q1440.storage.StgOpenStorage_READ_SHARE_EXCLUSIVE.beside_CreateFile_read_share_0	OK	0x80030020	-	the other order: StgOpenStorage=00000000 CreateFile=-1/32
+q1440.storage.StgOpenStorage_READ_SHARE_EXCLUSIVE.beside_CreateFile_read_write_share_1	OK	0x80030020	-	the other order: StgOpenStorage=00000000 CreateFile=-1/32
+q1440.storage.StgOpenStorage_READ_SHARE_EXCLUSIVE.beside_CreateFile_read_write_share_3	OK	0x80030020	-	the other order: StgOpenStorage=00000000 CreateFile=-1/32
+q1440.storage.StgOpenStorage_READ_SHARE_EXCLUSIVE.beside_CreateFile_read_write_share_7	OK	0x80030020	-	the other order: StgOpenStorage=00000000 CreateFile=-1/32
+q1440.storage.StgOpenStorage_READ_SHARE_EXCLUSIVE.beside_CreateFile_read_write_share_0	OK	0x80030020	-	the other order: StgOpenStorage=00000000 CreateFile=-1/32
+q1440.storage.StgOpenStorage_READ_SHARE_EXCLUSIVE.beside_CreateFile_no_access_share_1	OK	0x00000000	-	the other order: StgOpenStorage=00000000 CreateFile=ok/0
+q1440.storage.StgOpenStorage_READ_SHARE_EXCLUSIVE.beside_CreateFile_no_access_share_3	OK	0x00000000	-	the other order: StgOpenStorage=00000000 CreateFile=ok/0
+q1440.storage.StgOpenStorage_READ_SHARE_EXCLUSIVE.beside_CreateFile_no_access_share_7	OK	0x00000000	-	the other order: StgOpenStorage=00000000 CreateFile=ok/0
+q1440.storage.StgOpenStorage_READ_SHARE_EXCLUSIVE.beside_CreateFile_no_access_share_0	OK	0x00000000	-	the other order: StgOpenStorage=00000000 CreateFile=ok/0
+q1440.storage.StgOpenStorage_READ_SHARE_EXCLUSIVE.beside_CreateFile_write_share_1	OK	0x80030020	-	the other order: StgOpenStorage=00000000 CreateFile=-1/32
+q1440.storage.StgOpenStorage_READ_SHARE_EXCLUSIVE.beside_CreateFile_write_share_3	OK	0x80030020	-	the other order: StgOpenStorage=00000000 CreateFile=-1/32
+q1440.storage.StgOpenStorage_READ_SHARE_EXCLUSIVE.beside_CreateFile_write_share_7	OK	0x80030020	-	the other order: StgOpenStorage=00000000 CreateFile=-1/32
+q1440.storage.StgOpenStorage_READ_SHARE_EXCLUSIVE.beside_CreateFile_write_share_0	OK	0x80030020	-	the other order: StgOpenStorage=00000000 CreateFile=-1/32
+q1440.storage.end	INFO	-	-	starts=1
+q1440.olestream.OleConvertOLESTREAMToIStorage.empty_stream.all_outputs	OK	0x800401C0	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 0
+q1440.olestream.OleConvertOLESTREAMToIStorage.embedded_no_presentation.all_outputs	OK	0x00000000	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements=[^Ole][^CompObj][^Ole10Native][^Ole10ItemName] read=61 of 61
+q1440.olestream.OleConvertOLESTREAMToIStorage.embedded_cut_off.all_outputs	OK	0x800401C0	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=41 of 41
+q1440.olestream.OleConvertOLESTREAMToIStorage.embedded_with_METAFILEPICT.all_outputs	OK	0x00000000	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements=[^Ole][^CompObj][^OlePres000][^Ole10Native][^Ole10ItemName] read=122 of 122
+q1440.olestream.OleConvertOLESTREAMToIStorage.embedded_unknown_class_with_METAFILEPICT.all_outputs	OK	0x00000000	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements=[^Ole][^CompObj][^OlePres000][^Ole10Native][^Ole10ItemName] read=129 of 129
+q1440.olestream.OleConvertOLESTREAMToIStorage.only_METAFILEPICT.all_outputs	OK	0x800401C2	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=8 of 69
+q1440.olestream.OleConvertOLESTREAMToIStorage.format_id_9.all_outputs	OK	0x800401C2	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=8 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorage.version_777.all_outputs	OK	0x800401C0	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=8 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.empty_stream.all_outputs	OK	0x80040069	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 0
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.empty_stream.all_outputs_NULL	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 0
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.empty_stream.no_cfFormat	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 0
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.empty_stream.no_width	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 0
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.empty_stream.no_medium	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 0
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_no_presentation.all_outputs	OK	0x80040069	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 61
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_no_presentation.all_outputs_NULL	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 61
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_no_presentation.no_cfFormat	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 61
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_no_presentation.no_width	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 61
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_no_presentation.no_medium	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 61
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_cut_off.all_outputs	OK	0x80040069	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 41
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_cut_off.all_outputs_NULL	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 41
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_cut_off.no_cfFormat	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 41
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_cut_off.no_width	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 41
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_cut_off.no_medium	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 41
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_with_METAFILEPICT.all_outputs	OK	0x80040069	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 122
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_with_METAFILEPICT.all_outputs_NULL	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 122
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_with_METAFILEPICT.no_cfFormat	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 122
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_with_METAFILEPICT.no_width	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 122
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_with_METAFILEPICT.no_medium	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 122
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_unknown_class_with_METAFILEPICT.all_outputs	OK	0x80040069	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 129
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_unknown_class_with_METAFILEPICT.all_outputs_NULL	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 129
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_unknown_class_with_METAFILEPICT.no_cfFormat	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 129
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_unknown_class_with_METAFILEPICT.no_width	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 129
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.embedded_unknown_class_with_METAFILEPICT.no_medium	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 129
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.only_METAFILEPICT.all_outputs	OK	0x80040069	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 69
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.only_METAFILEPICT.all_outputs_NULL	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 69
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.only_METAFILEPICT.no_cfFormat	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 69
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.only_METAFILEPICT.no_width	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 69
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.only_METAFILEPICT.no_medium	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 69
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.format_id_9.all_outputs	OK	0x80040069	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.format_id_9.all_outputs_NULL	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.format_id_9.no_cfFormat	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.format_id_9.no_width	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.format_id_9.no_medium	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.version_777.all_outputs	OK	0x80040069	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.version_777.all_outputs_NULL	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.version_777.no_cfFormat	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.version_777.no_width	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx.version_777.no_medium	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.empty_stream.all_outputs	OK	0x80040069	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 0
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.empty_stream.all_outputs_NULL	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 0
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.empty_stream.no_cfFormat	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 0
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.empty_stream.no_width	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 0
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.empty_stream.no_medium	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 0
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_no_presentation.all_outputs	OK	0x80040069	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 61
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_no_presentation.all_outputs_NULL	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 61
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_no_presentation.no_cfFormat	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 61
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_no_presentation.no_width	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 61
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_no_presentation.no_medium	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 61
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_cut_off.all_outputs	OK	0x80040069	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 41
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_cut_off.all_outputs_NULL	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 41
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_cut_off.no_cfFormat	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 41
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_cut_off.no_width	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 41
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_cut_off.no_medium	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 41
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_with_METAFILEPICT.all_outputs	OK	0x80040069	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 122
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_with_METAFILEPICT.all_outputs_NULL	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 122
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_with_METAFILEPICT.no_cfFormat	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 122
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_with_METAFILEPICT.no_width	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 122
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_with_METAFILEPICT.no_medium	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 122
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_unknown_class_with_METAFILEPICT.all_outputs	OK	0x80040069	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 129
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_unknown_class_with_METAFILEPICT.all_outputs_NULL	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 129
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_unknown_class_with_METAFILEPICT.no_cfFormat	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 129
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_unknown_class_with_METAFILEPICT.no_width	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 129
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.embedded_unknown_class_with_METAFILEPICT.no_medium	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 129
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.only_METAFILEPICT.all_outputs	OK	0x80040069	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 69
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.only_METAFILEPICT.all_outputs_NULL	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 69
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.only_METAFILEPICT.no_cfFormat	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 69
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.only_METAFILEPICT.no_width	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 69
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.only_METAFILEPICT.no_medium	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 69
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.format_id_9.all_outputs	OK	0x80040069	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.format_id_9.all_outputs_NULL	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.format_id_9.no_cfFormat	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.format_id_9.no_width	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.format_id_9.no_medium	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.version_777.all_outputs	OK	0x80040069	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.version_777.all_outputs_NULL	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.version_777.no_cfFormat	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.version_777.no_width	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=55555555 elements= read=0 of 8
+q1440.olestream.OleConvertOLESTREAMToIStorageEx2.version_777.no_medium	OK	0x80070057	-	cf=5555 width=85 height=85 size=85 medium=0 elements= read=0 of 8
+q1440.olestream.end	INFO	-	-	starts=1
+q1440.small.LHashValOfNameSys.lcid_419.ascii	OK	0x00305561	-	SYS_WIN32=00305561 A_with_1251_bytes=00305561
+q1440.small.LHashValOfNameSys.lcid_419.cyrillic	OK	0x00305C2F	-	SYS_WIN32=00305c2f A_with_1251_bytes=00306fb6
+q1440.small.LHashValOfNameSys.lcid_419.latin	OK	0x0030895F	-	SYS_WIN32=0030895f A_with_1251_bytes=0030723f
+q1440.small.LHashValOfNameSys.lcid_409.ascii	OK	0x00105561	-	SYS_WIN32=00105561 A_with_1251_bytes=00105561
+q1440.small.LHashValOfNameSys.lcid_409.cyrillic	OK	0x00105C2F	-	SYS_WIN32=00105c2f A_with_1251_bytes=00105c7d
+q1440.small.LHashValOfNameSys.lcid_409.latin	OK	0x0010895F	-	SYS_WIN32=0010895f A_with_1251_bytes=0010723f
+q1440.small.LHashValOfNameSys.lcid_407.ascii	OK	0x00105561	-	SYS_WIN32=00105561 A_with_1251_bytes=00105561
+q1440.small.LHashValOfNameSys.lcid_407.cyrillic	OK	0x00105C2F	-	SYS_WIN32=00105c2f A_with_1251_bytes=00105c7d
+q1440.small.LHashValOfNameSys.lcid_407.latin	OK	0x0010895F	-	SYS_WIN32=0010895f A_with_1251_bytes=0010723f
+q1440.small.LHashValOfNameSys.lcid_408.ascii	OK	0x00805561	-	SYS_WIN32=00805561 A_with_1251_bytes=00805561
+q1440.small.LHashValOfNameSys.lcid_408.cyrillic	OK	0x00805C2F	-	SYS_WIN32=00805c2f A_with_1251_bytes=0080702c
+q1440.small.LHashValOfNameSys.lcid_408.latin	OK	0x00804049	-	SYS_WIN32=00804049 A_with_1251_bytes=0080723f
+q1440.small.LHashValOfNameSys.lcid_411.ascii	OK	0x00405561	-	SYS_WIN32=00405561 A_with_1251_bytes=00405561
+q1440.small.LHashValOfNameSys.lcid_411.cyrillic	OK	0x00405C2F	-	SYS_WIN32=00405c2f A_with_1251_bytes=00401058
+q1440.small.LHashValOfNameSys.lcid_411.latin	OK	0x00405D19	-	SYS_WIN32=00405d19 A_with_1251_bytes=0040723f
+q1440.small.LHashValOfNameSys.lcid_412.ascii	OK	0x00505561	-	SYS_WIN32=00505561 A_with_1251_bytes=00505561
+q1440.small.LHashValOfNameSys.lcid_412.cyrillic	OK	0x00505C2F	-	SYS_WIN32=00505c2f A_with_1251_bytes=00505c7d
+q1440.small.LHashValOfNameSys.lcid_412.latin	OK	0x00505D19	-	SYS_WIN32=00505d19 A_with_1251_bytes=0050723f
+q1440.small.LHashValOfNameSys.lcid_804.ascii	OK	0x00605561	-	SYS_WIN32=00605561 A_with_1251_bytes=00605561
+q1440.small.LHashValOfNameSys.lcid_804.cyrillic	OK	0x00605C2F	-	SYS_WIN32=00605c2f A_with_1251_bytes=00605c7d
+q1440.small.LHashValOfNameSys.lcid_804.latin	OK	0x00605D19	-	SYS_WIN32=00605d19 A_with_1251_bytes=0060723f
+q1440.small.LHashValOfNameSys.lcid_404.ascii	OK	0x00705561	-	SYS_WIN32=00705561 A_with_1251_bytes=00705561
+q1440.small.LHashValOfNameSys.lcid_404.cyrillic	OK	0x00705C2F	-	SYS_WIN32=00705c2f A_with_1251_bytes=00705c7d
+q1440.small.LHashValOfNameSys.lcid_404.latin	OK	0x00705D19	-	SYS_WIN32=00705d19 A_with_1251_bytes=0070723f
+q1440.small.LHashValOfNameSys.lcid_41f.ascii	OK	0x00A05561	-	SYS_WIN32=00a05561 A_with_1251_bytes=00a05561
+q1440.small.LHashValOfNameSys.lcid_41f.cyrillic	OK	0x00A05C2F	-	SYS_WIN32=00a05c2f A_with_1251_bytes=00a0703a
+q1440.small.LHashValOfNameSys.lcid_41f.latin	OK	0x00A0895F	-	SYS_WIN32=00a0895f A_with_1251_bytes=00a0723f
+q1440.small.LHashValOfNameSys.lcid_405.ascii	OK	0x00205561	-	SYS_WIN32=00205561 A_with_1251_bytes=00205561
+q1440.small.LHashValOfNameSys.lcid_405.cyrillic	OK	0x00205C2F	-	SYS_WIN32=00205c2f A_with_1251_bytes=00205cc7
+q1440.small.LHashValOfNameSys.lcid_405.latin	OK	0x0020895F	-	SYS_WIN32=0020895f A_with_1251_bytes=0020723f
+q1440.small.LHashValOfNameSys.lcid_40d.ascii	OK	0x00E05561	-	SYS_WIN32=00e05561 A_with_1251_bytes=00e05561
+q1440.small.LHashValOfNameSys.lcid_40d.cyrillic	OK	0x00E05C2F	-	SYS_WIN32=00e05c2f A_with_1251_bytes=00e0705a
+q1440.small.LHashValOfNameSys.lcid_40d.latin	OK	0x00E0F0F1	-	SYS_WIN32=00e0f0f1 A_with_1251_bytes=00e0723f
+q1440.small.LHashValOfNameSys.lcid_401.ascii	OK	0x00D05561	-	SYS_WIN32=00d05561 A_with_1251_bytes=00d05561
+q1440.small.LHashValOfNameSys.lcid_401.cyrillic	OK	0x00D05C2F	-	SYS_WIN32=00d05c2f A_with_1251_bytes=00d06efd
+q1440.small.LHashValOfNameSys.lcid_401.latin	OK	0x00D0F04D	-	SYS_WIN32=00d0f04d A_with_1251_bytes=00d0723f
+q1440.small.LHashValOfNameSys.lcid_41e.ascii	OK	0x00105561	-	SYS_WIN32=00105561 A_with_1251_bytes=00105561
+q1440.small.LHashValOfNameSys.lcid_41e.cyrillic	OK	0x00105C2F	-	SYS_WIN32=00105c2f A_with_1251_bytes=00105c7d
+q1440.small.LHashValOfNameSys.lcid_41e.latin	OK	0x0010895F	-	SYS_WIN32=0010895f A_with_1251_bytes=0010723f
+q1440.small.LHashValOfNameSys.lcid_0.ascii	OK	0x00105561	-	SYS_WIN32=00105561 A_with_1251_bytes=00105561
+q1440.small.LHashValOfNameSys.lcid_0.cyrillic	OK	0x00105C2F	-	SYS_WIN32=00105c2f A_with_1251_bytes=00105c7d
+q1440.small.LHashValOfNameSys.lcid_0.latin	OK	0x0010895F	-	SYS_WIN32=0010895f A_with_1251_bytes=0010723f
+q1440.small.PropStgNameToFmtId.00_[^SummaryInformation]	OK	0x00000000	-	F29F85E0-4FF9-1068-AB91
+q1440.small.PropStgNameToFmtId.01_[^DocumentSummaryInformation]	OK	0x00000000	-	D5CDD502-2E9C-101B-9397
+q1440.small.PropStgNameToFmtId.02_[^]	OK	0x00000000	-	00000000-0000-0000-0000
+q1440.small.PropStgNameToFmtId.03_[^abc]	OK	0x00000000	-	00000000-0000-0000-0000
+q1440.small.PropStgNameToFmtId.04_[]	OK	0x00000000	-	00000000-0000-0000-0000
+q1440.small.PropStgNameToFmtId.05_[abc]	OK	0x00000000	-	00000000-0000-0000-0000
+q1440.small.PropStgNameToFmtId.06_[^bagaaymaaaaaaaaaaaaaaaaaaaa]	OK	0x00000000	-	00000000-0000-0000-0000
+q1440.small.PropStgNameToFmtId.07_[^bagaaymaaaaaaaaaaaaaaaaaaaaa]	OK	0x00000000	-	00000000-0000-0000-0000
+q1440.small.PropStgNameToFmtId.08_[^SummaryInformationx]	OK	0x00000000	-	00000000-0000-0000-0000
+q1440.small.PropStgNameToFmtId.09_[^summaryinformation]	OK	0x00000000	-	F29F85E0-4FF9-1068-AB91
+q1440.small.PropStgNameToFmtId.10_[^Bagaaymaaaaaaaaaaaaaaaaaaaa]	OK	0x00000000	-	00000000-0000-0000-0000
+q1440.small.PropStgNameToFmtId.11_[^0agaaymaaaaaaaaaaaaaaaaaaaa]	OK	0x00000000	-	00000000-0000-0000-0000
+q1440.small.PropStgNameToFmtId.12_[CONTENTS]	OK	0x00000000	-	00000000-0000-0000-0000
+q1440.small.PropStgNameToFmtId.13_[^CompObj]	OK	0x00000000	-	00000000-0000-0000-0000
+q1440.small.PropStgNameToFmtId.14_[^SummaryInformation]	OK	0x00000000	-	00000000-0000-0000-0000
+q1440.small.PropStgNameToFmtId.NULL_name	OK	0x800300FC	-	-
+q1440.small.PropStgNameToFmtId.NULL_output	OK	0x80070057	-	-
+q1440.small.VarNumFromParseNum.last_decimal_digit_0	OK	0x00000000	-	vt=3 value=10
+q1440.small.VarNumFromParseNum.first_decimal_digit_0	OK	0x00000000	-	vt=3 value=1
+q1440.small.VarNumFromParseNum.last_hex_digit_0	OK	0x00000000	-	vt=3 value=16
+q1440.small.VarNumFromParseNum.last_decimal_digit_1	OK	0x00000000	-	vt=3 value=11
+q1440.small.VarNumFromParseNum.first_decimal_digit_1	OK	0x00000000	-	vt=3 value=11
+q1440.small.VarNumFromParseNum.last_hex_digit_1	OK	0x00000000	-	vt=3 value=17
+q1440.small.VarNumFromParseNum.last_decimal_digit_2	OK	0x00000000	-	vt=3 value=12
+q1440.small.VarNumFromParseNum.first_decimal_digit_2	OK	0x00000000	-	vt=3 value=21
+q1440.small.VarNumFromParseNum.last_hex_digit_2	OK	0x00000000	-	vt=3 value=18
+q1440.small.VarNumFromParseNum.last_decimal_digit_3	OK	0x00000000	-	vt=3 value=13
+q1440.small.VarNumFromParseNum.first_decimal_digit_3	OK	0x00000000	-	vt=3 value=31
+q1440.small.VarNumFromParseNum.last_hex_digit_3	OK	0x00000000	-	vt=3 value=19
+q1440.small.VarNumFromParseNum.last_decimal_digit_4	OK	0x00000000	-	vt=3 value=14
+q1440.small.VarNumFromParseNum.first_decimal_digit_4	OK	0x00000000	-	vt=3 value=41
+q1440.small.VarNumFromParseNum.last_hex_digit_4	OK	0x00000000	-	vt=3 value=20
+q1440.small.VarNumFromParseNum.last_decimal_digit_5	OK	0x00000000	-	vt=3 value=15
+q1440.small.VarNumFromParseNum.first_decimal_digit_5	OK	0x00000000	-	vt=3 value=51
+q1440.small.VarNumFromParseNum.last_hex_digit_5	OK	0x00000000	-	vt=3 value=21
+q1440.small.VarNumFromParseNum.last_decimal_digit_6	OK	0x00000000	-	vt=3 value=16
+q1440.small.VarNumFromParseNum.first_decimal_digit_6	OK	0x00000000	-	vt=3 value=61
+q1440.small.VarNumFromParseNum.last_hex_digit_6	OK	0x00000000	-	vt=3 value=22
+q1440.small.VarNumFromParseNum.last_decimal_digit_7	OK	0x00000000	-	vt=3 value=17
+q1440.small.VarNumFromParseNum.first_decimal_digit_7	OK	0x00000000	-	vt=3 value=71
+q1440.small.VarNumFromParseNum.last_hex_digit_7	OK	0x00000000	-	vt=3 value=23
+q1440.small.VarNumFromParseNum.last_decimal_digit_8	OK	0x00000000	-	vt=3 value=18
+q1440.small.VarNumFromParseNum.first_decimal_digit_8	OK	0x00000000	-	vt=3 value=81
+q1440.small.VarNumFromParseNum.last_hex_digit_8	OK	0x00000000	-	vt=3 value=24
+q1440.small.VarNumFromParseNum.last_decimal_digit_9	OK	0x00000000	-	vt=3 value=19
+q1440.small.VarNumFromParseNum.first_decimal_digit_9	OK	0x00000000	-	vt=3 value=91
+q1440.small.VarNumFromParseNum.last_hex_digit_9	OK	0x00000000	-	vt=3 value=25
+q1440.small.VarNumFromParseNum.last_decimal_digit_10	OK	0x00000000	-	vt=3 value=20
+q1440.small.VarNumFromParseNum.first_decimal_digit_10	OK	0x00000000	-	vt=3 value=101
+q1440.small.VarNumFromParseNum.last_hex_digit_10	OK	0x00000000	-	vt=3 value=26
+q1440.small.VarNumFromParseNum.last_decimal_digit_11	OK	0x00000000	-	vt=3 value=21
+q1440.small.VarNumFromParseNum.first_decimal_digit_11	OK	0x00000000	-	vt=3 value=111
+q1440.small.VarNumFromParseNum.last_hex_digit_11	OK	0x00000000	-	vt=3 value=27
+q1440.small.VarNumFromParseNum.last_decimal_digit_12	OK	0x00000000	-	vt=3 value=22
+q1440.small.VarNumFromParseNum.first_decimal_digit_12	OK	0x00000000	-	vt=3 value=121
+q1440.small.VarNumFromParseNum.last_hex_digit_12	OK	0x00000000	-	vt=3 value=28
+q1440.small.VarNumFromParseNum.last_decimal_digit_13	OK	0x00000000	-	vt=3 value=23
+q1440.small.VarNumFromParseNum.first_decimal_digit_13	OK	0x00000000	-	vt=3 value=131
+q1440.small.VarNumFromParseNum.last_hex_digit_13	OK	0x00000000	-	vt=3 value=29
+q1440.small.VarNumFromParseNum.last_decimal_digit_14	OK	0x00000000	-	vt=3 value=24
+q1440.small.VarNumFromParseNum.first_decimal_digit_14	OK	0x00000000	-	vt=3 value=141
+q1440.small.VarNumFromParseNum.last_hex_digit_14	OK	0x00000000	-	vt=3 value=30
+q1440.small.VarNumFromParseNum.last_decimal_digit_15	OK	0x00000000	-	vt=3 value=25
+q1440.small.VarNumFromParseNum.first_decimal_digit_15	OK	0x00000000	-	vt=3 value=151
+q1440.small.VarNumFromParseNum.last_hex_digit_15	OK	0x00000000	-	vt=3 value=31
+q1440.small.VarNumFromParseNum.last_decimal_digit_16	OK	0x00000000	-	vt=3 value=26
+q1440.small.VarNumFromParseNum.first_decimal_digit_16	OK	0x00000000	-	vt=3 value=161
+q1440.small.VarNumFromParseNum.last_hex_digit_16	OK	0x00000000	-	vt=3 value=32
+q1440.small.VarNumFromParseNum.last_decimal_digit_17	OK	0x00000000	-	vt=3 value=27
+q1440.small.VarNumFromParseNum.first_decimal_digit_17	OK	0x00000000	-	vt=3 value=171
+q1440.small.VarNumFromParseNum.last_hex_digit_17	OK	0x00000000	-	vt=3 value=33
+q1440.small.VarNumFromParseNum.last_decimal_digit_18	OK	0x00000000	-	vt=3 value=28
+q1440.small.VarNumFromParseNum.first_decimal_digit_18	OK	0x00000000	-	vt=3 value=181
+q1440.small.VarNumFromParseNum.last_hex_digit_18	OK	0x00000000	-	vt=3 value=34
+q1440.small.VarNumFromParseNum.last_decimal_digit_19	OK	0x00000000	-	vt=3 value=29
+q1440.small.VarNumFromParseNum.first_decimal_digit_19	OK	0x00000000	-	vt=3 value=191
+q1440.small.VarNumFromParseNum.last_hex_digit_19	OK	0x00000000	-	vt=3 value=35
+q1440.small.CoRevokeClassObject.0	OK	0x800401FB	-	-
+q1440.small.CoRevokeClassObject.1	OK	0x800401FB	-	-
+q1440.small.CoRevokeClassObject.dead	OK	0x800401FB	-	-
+q1440.small.CoRevokeClassObject.ffffffff	OK	0x800401FB	-	-
+q1440.small.CoRevokeClassObject.twice	OK	0x00000000	-	first=00000000 cookie_is_0=0
+q1440.small.CoAllowSetForegroundWindow.ShellWindows	OK	0x00000000	-	-
+q1440.small.CoAllowSetForegroundWindow.ApplicationActivationManager	OK	0x80004002	-	-
+q1440.small.CoAllowSetForegroundWindow.ShellLink	OK	0x80004002	-	-
+q1440.small.CoAllowSetForegroundWindow.StdGlobalInterfaceTable	OK	0x80004002	-	-
+q1440.small.CoAllowSetForegroundWindow.own_object	EXC:C0000005	-	-	-
+q1440.small.CoAllowSetForegroundWindow.NULL	OK	0x80070057	-	-
+q1440.small.CoAllowSetForegroundWindow.reserved_not_NULL	OK	0x80070057	-	-
+q1440.small.end	INFO	-	-	starts=1
+q1440.msxml.SelectionNamespaces.msxml6.after_a_good_one_[xmlns:b]	OK	0x00000000	-	good=00000000 this=80004005 then_getProperty=00000000 [xmlns:b]
+q1440.msxml.SelectionNamespaces.msxml6.after_a_good_one_[xmlns:b='u2' garbage]	OK	0x00000000	-	good=00000000 this=80004005 then_getProperty=00000000 [xmlns:b='u2' garbage]
+q1440.msxml.SelectionNamespaces.msxml6.after_a_good_one_[b='u2']	OK	0x00000000	-	good=00000000 this=80004005 then_getProperty=00000000 [b='u2']
+q1440.msxml.SelectionNamespaces.msxml6.after_a_good_one_[xmlns:b='u2' xmlns:b='u3']	OK	0x00000000	-	good=00000000 this=80004005 then_getProperty=00000000 [xmlns:b='u2' xmlns:b='u3']
+q1440.msxml.SelectionNamespaces.msxml6.after_a_good_one_[xmlns:b=u2]	OK	0x00000000	-	good=00000000 this=80004005 then_getProperty=00000000 [xmlns:b=u2]
+q1440.msxml.SelectionNamespaces.msxml6.after_a_good_one_[]	OK	0x00000000	-	good=00000000 this=00000000 then_getProperty=00000000 []
+q1440.msxml.SelectionNamespaces.msxml6.after_a_good_one_[xmlns:c='u2' xmlns:d]	OK	0x00000000	-	good=00000000 this=80004005 then_getProperty=00000000 [xmlns:c='u2' xmlns:d]
+q1440.msxml.SelectionNamespaces.msxml6.after_a_good_one_[xmlns:b='u2']	OK	0x00000000	-	good=00000000 this=00000000 then_getProperty=00000000 [xmlns:b='u2']
+q1440.msxml.SelectionNamespaces.msxml3.after_a_good_one_[xmlns:b]	OK	0x00000000	-	good=00000000 this=80004005 then_getProperty=00000000 [xmlns:b]
+q1440.msxml.SelectionNamespaces.msxml3.after_a_good_one_[xmlns:b='u2' garbage]	OK	0x00000000	-	good=00000000 this=80004005 then_getProperty=00000000 [xmlns:b='u2' garbage]
+q1440.msxml.SelectionNamespaces.msxml3.after_a_good_one_[b='u2']	OK	0x00000000	-	good=00000000 this=80004005 then_getProperty=00000000 [b='u2']
+q1440.msxml.SelectionNamespaces.msxml3.after_a_good_one_[xmlns:b='u2' xmlns:b='u3']	OK	0x00000000	-	good=00000000 this=80004005 then_getProperty=00000000 [xmlns:b='u2' xmlns:b='u3']
+q1440.msxml.SelectionNamespaces.msxml3.after_a_good_one_[xmlns:b=u2]	OK	0x00000000	-	good=00000000 this=80004005 then_getProperty=00000000 [xmlns:b=u2]
+q1440.msxml.SelectionNamespaces.msxml3.after_a_good_one_[]	OK	0x00000000	-	good=00000000 this=00000000 then_getProperty=00000000 []
+q1440.msxml.SelectionNamespaces.msxml3.after_a_good_one_[xmlns:c='u2' xmlns:d]	OK	0x00000000	-	good=00000000 this=80004005 then_getProperty=00000000 [xmlns:c='u2' xmlns:d]
+q1440.msxml.SelectionNamespaces.msxml3.after_a_good_one_[xmlns:b='u2']	OK	0x00000000	-	good=00000000 this=00000000 then_getProperty=00000000 [xmlns:b='u2']
+q1440.msxml.end	INFO	-	-	starts=1
+q1440.shell.SHFileOperationA.COPY.no_mapping	OK	0	kept	aborted=0 mapping=NULL
+q1440.shell.SHFileOperationA.COPY.WANTMAPPINGHANDLE	OK	0	kept	aborted=0 mapping=count=1 cchOld-length=5 cchNew-length=10 Unicode new=x - Copy.txt
+q1440.shell.SHFileOperationA.MOVE.no_mapping	OK	0	kept	aborted=0 mapping=NULL
+q1440.shell.SHFileOperationA.MOVE.WANTMAPPINGHANDLE	OK	0	kept	aborted=0 mapping=count=1 cchOld-length=5 cchNew-length=10 Unicode new=x - Copy.txt
+q1440.shell.SHFileOperationA.RENAME.no_mapping	OK	0	kept	aborted=0 mapping=NULL
+q1440.shell.SHFileOperationA.RENAME.WANTMAPPINGHANDLE	OK	0	kept	aborted=0 mapping=count=1 cchOld-length=3 cchNew-length=7 Unicode new=y (2).txt
+q1440.shell.SHFileOperationW.COPY.no_mapping	OK	0	kept	aborted=0 mapping=NULL
+q1440.shell.SHFileOperationW.COPY.WANTMAPPINGHANDLE	OK	0	kept	aborted=0 mapping=count=1 cchOld-length=5 cchNew-length=10 Unicode new=x - Copy.txt
+q1440.shell.SHFileOperationW.MOVE.no_mapping	OK	0	kept	aborted=0 mapping=NULL
+q1440.shell.SHFileOperationW.MOVE.WANTMAPPINGHANDLE	OK	0	kept	aborted=0 mapping=count=1 cchOld-length=5 cchNew-length=10 Unicode new=x - Copy.txt
+q1440.shell.SHFileOperationW.RENAME.no_mapping	OK	0	kept	aborted=0 mapping=NULL
+q1440.shell.SHFileOperationW.RENAME.WANTMAPPINGHANDLE	OK	0	kept	aborted=0 mapping=count=1 cchOld-length=3 cchNew-length=7 Unicode new=y (2).txt
+q1440.shell.end	INFO	-	-	starts=1
+q1440.inf.opened	INFO	-	-	1
+q1440.inf.context	INFO	-	-	Section=1 Line=0
+q1440.inf.SetupFindNextLine.Section_1_Line_0	OK	1	0	Section=1 Line=1 value=[2]
+q1440.inf.SetupFindNextLine.Section_2_Line_0	OK	0	3758096642	Section=0 Line=0 value=[?]
+q1440.inf.SetupFindNextLine.Section_3_Line_0	OK	0	3758096642	Section=0 Line=0 value=[?]
+q1440.inf.SetupFindNextLine.Section_4_Line_0	OK	1	0	Section=4 Line=1 value=[?]
+q1440.inf.SetupFindNextLine.Section_64_Line_0	OK	0	3758096642	Section=0 Line=0 value=[?]
+q1440.inf.SetupFindNextLine.Section_7fffffff_Line_0	OK	0	87	Section=0 Line=0 value=[?]
+q1440.inf.SetupFindNextLine.Section_ffffffff_Line_0	OK	0	87	Section=0 Line=0 value=[?]
+q1440.inf.SetupFindNextLine.Section_1_Line_5	OK	0	3758096642	Section=0 Line=0 value=[?]
+q1440.inf.SetupFindNextLine.Section_1_Line_ffffffff	OK	1	0	Section=1 Line=0 value=[1]
+q1440.inf.end	INFO	-	-	starts=1

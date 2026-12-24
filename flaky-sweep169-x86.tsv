@@ -1,0 +1,3 @@
+1	q1440.acm.acmDriverRemove.inside_the_procedure.in_DISABLE	OK	0	0	(acmDriverAdd) remove_inside=0 details=0 open=0 close=0 remove_afterwards=5 again=5; messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE( CLOSE DISABLE FREE) LOAD ENABLE OPEN |again
+2	q1440.acm.acmDriverRemove.inside_the_procedure.in_DISABLE	OK	0	0	(acmDriverAdd) remove_inside=0 details=0 open=0 close=0 remove_afterwards=5 again=5; messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE( CLOSE DISABLE FREE) LOAD ENABLE OPEN |again
+3	q1440.acm.acmDriverRemove.inside_the_procedure.in_DISABLE	CRASH:C0000374	-	-	-

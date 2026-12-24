@@ -1,0 +1,216 @@
+#oracle v2 suite=q1440cookielimit ptr=8 groups=6
+q1440.limit_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.limit_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.limit_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.limit_env.end	INFO	-	-	starts=1
+q1440.port.GET_REPARSE_POINT.4096.no_port.event	OK	1	kept	bytes=110 internal=00000000 high=110 event=1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=1/0 bytes=110
+q1440.port.GET_REPARSE_POINT.4096.no_port.event_set	OK	1	kept	bytes=110 internal=00000000 high=110 event=1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=1/0 bytes=110
+q1440.port.GET_REPARSE_POINT.4096.no_port.no_event	OK	1	kept	bytes=110 internal=00000000 high=110 event=-1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=1/0 bytes=110
+q1440.port.GET_REPARSE_POINT.4096.port.event	OK	1	kept	bytes=110 internal=00000000 high=110 event=1 packet=1/0 ours=1 packet_bytes=110 GetOverlappedResult=1/0 bytes=110
+q1440.port.GET_REPARSE_POINT.4096.port.event_set	OK	1	kept	bytes=110 internal=00000000 high=110 event=1 packet=1/0 ours=1 packet_bytes=110 GetOverlappedResult=1/0 bytes=110
+q1440.port.GET_REPARSE_POINT.4096.port.no_event	OK	1	kept	bytes=110 internal=00000000 high=110 event=-1 packet=1/0 ours=1 packet_bytes=110 GetOverlappedResult=1/0 bytes=110
+q1440.port.GET_REPARSE_POINT.4096.port.skip_on_success.event	OK	1	kept	bytes=110 internal=00000000 high=110 event=1 packet=0/258 ours=0 packet_bytes=5555 GetOverlappedResult=1/0 bytes=110
+q1440.port.GET_REPARSE_POINT.28.no_port.event	OK	0	234	bytes=1C internal=80000005 high=1C event=1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/234 bytes=1C
+q1440.port.GET_REPARSE_POINT.28.no_port.event_set	OK	0	234	bytes=1C internal=80000005 high=1C event=1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/234 bytes=1C
+q1440.port.GET_REPARSE_POINT.28.no_port.no_event	OK	0	234	bytes=1C internal=80000005 high=1C event=-1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/234 bytes=1C
+q1440.port.GET_REPARSE_POINT.28.port.event	OK	0	997	bytes=1C internal=80000005 high=1C event=1 packet=0/234 ours=1 packet_bytes=1C GetOverlappedResult=0/234 bytes=1C
+q1440.port.GET_REPARSE_POINT.28.port.event_set	OK	0	997	bytes=1C internal=80000005 high=1C event=1 packet=0/234 ours=1 packet_bytes=1C GetOverlappedResult=0/234 bytes=1C
+q1440.port.GET_REPARSE_POINT.28.port.no_event	OK	0	997	bytes=1C internal=80000005 high=1C event=-1 packet=0/234 ours=1 packet_bytes=1C GetOverlappedResult=0/234 bytes=1C
+q1440.port.GET_REPARSE_POINT.28.port.skip_on_success.event	OK	0	997	bytes=1C internal=80000005 high=1C event=1 packet=0/234 ours=1 packet_bytes=1C GetOverlappedResult=0/234 bytes=1C
+q1440.port.GET_REPARSE_POINT.27.no_port.event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.GET_REPARSE_POINT.27.no_port.event_set	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.GET_REPARSE_POINT.27.no_port.no_event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=-1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.GET_REPARSE_POINT.27.port.event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=0/258 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.GET_REPARSE_POINT.27.port.event_set	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=0/258 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.GET_REPARSE_POINT.27.port.no_event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=-1 packet=0/258 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.GET_REPARSE_POINT.27.port.skip_on_success.event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=0/258 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.GET_REPARSE_POINT.24.no_port.event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.GET_REPARSE_POINT.24.no_port.event_set	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.GET_REPARSE_POINT.24.no_port.no_event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=-1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.GET_REPARSE_POINT.24.port.event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=0/258 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.GET_REPARSE_POINT.24.port.event_set	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=0/258 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.GET_REPARSE_POINT.24.port.no_event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=-1 packet=0/258 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.GET_REPARSE_POINT.24.port.skip_on_success.event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=0/258 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.QUERY_ALLOCATED_RANGES.4096.no_port.event	OK	1	kept	bytes=30 internal=00000000 high=30 event=1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=1/0 bytes=30
+q1440.port.QUERY_ALLOCATED_RANGES.4096.no_port.event_set	OK	1	kept	bytes=30 internal=00000000 high=30 event=1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=1/0 bytes=30
+q1440.port.QUERY_ALLOCATED_RANGES.4096.no_port.no_event	OK	1	kept	bytes=30 internal=00000000 high=30 event=-1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=1/0 bytes=30
+q1440.port.QUERY_ALLOCATED_RANGES.4096.port.event	OK	1	kept	bytes=30 internal=00000000 high=30 event=1 packet=1/0 ours=1 packet_bytes=30 GetOverlappedResult=1/0 bytes=30
+q1440.port.QUERY_ALLOCATED_RANGES.4096.port.event_set	OK	1	kept	bytes=30 internal=00000000 high=30 event=1 packet=1/0 ours=1 packet_bytes=30 GetOverlappedResult=1/0 bytes=30
+q1440.port.QUERY_ALLOCATED_RANGES.4096.port.no_event	OK	1	kept	bytes=30 internal=00000000 high=30 event=-1 packet=1/0 ours=1 packet_bytes=30 GetOverlappedResult=1/0 bytes=30
+q1440.port.QUERY_ALLOCATED_RANGES.4096.port.skip_on_success.event	OK	1	kept	bytes=30 internal=00000000 high=30 event=1 packet=0/258 ours=0 packet_bytes=5555 GetOverlappedResult=1/0 bytes=30
+q1440.port.QUERY_ALLOCATED_RANGES.32_room_for_2_of_3.no_port.event	OK	0	234	bytes=20 internal=80000005 high=20 event=1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/234 bytes=20
+q1440.port.QUERY_ALLOCATED_RANGES.32_room_for_2_of_3.no_port.event_set	OK	0	234	bytes=20 internal=80000005 high=20 event=1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/234 bytes=20
+q1440.port.QUERY_ALLOCATED_RANGES.32_room_for_2_of_3.no_port.no_event	OK	0	234	bytes=20 internal=80000005 high=20 event=-1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/234 bytes=20
+q1440.port.QUERY_ALLOCATED_RANGES.32_room_for_2_of_3.port.event	OK	0	997	bytes=20 internal=80000005 high=20 event=1 packet=0/234 ours=1 packet_bytes=20 GetOverlappedResult=0/234 bytes=20
+q1440.port.QUERY_ALLOCATED_RANGES.32_room_for_2_of_3.port.event_set	OK	0	997	bytes=20 internal=80000005 high=20 event=1 packet=0/234 ours=1 packet_bytes=20 GetOverlappedResult=0/234 bytes=20
+q1440.port.QUERY_ALLOCATED_RANGES.32_room_for_2_of_3.port.no_event	OK	0	997	bytes=20 internal=80000005 high=20 event=-1 packet=0/234 ours=1 packet_bytes=20 GetOverlappedResult=0/234 bytes=20
+q1440.port.QUERY_ALLOCATED_RANGES.32_room_for_2_of_3.port.skip_on_success.event	OK	0	997	bytes=20 internal=80000005 high=20 event=1 packet=0/234 ours=1 packet_bytes=20 GetOverlappedResult=0/234 bytes=20
+q1440.port.QUERY_ALLOCATED_RANGES.24.no_port.event	OK	0	234	bytes=10 internal=80000005 high=10 event=1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/234 bytes=10
+q1440.port.QUERY_ALLOCATED_RANGES.24.no_port.event_set	OK	0	234	bytes=10 internal=80000005 high=10 event=1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/234 bytes=10
+q1440.port.QUERY_ALLOCATED_RANGES.24.no_port.no_event	OK	0	234	bytes=10 internal=80000005 high=10 event=-1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/234 bytes=10
+q1440.port.QUERY_ALLOCATED_RANGES.24.port.event	OK	0	997	bytes=10 internal=80000005 high=10 event=1 packet=0/234 ours=1 packet_bytes=10 GetOverlappedResult=0/234 bytes=10
+q1440.port.QUERY_ALLOCATED_RANGES.24.port.event_set	OK	0	997	bytes=10 internal=80000005 high=10 event=1 packet=0/234 ours=1 packet_bytes=10 GetOverlappedResult=0/234 bytes=10
+q1440.port.QUERY_ALLOCATED_RANGES.24.port.no_event	OK	0	997	bytes=10 internal=80000005 high=10 event=-1 packet=0/234 ours=1 packet_bytes=10 GetOverlappedResult=0/234 bytes=10
+q1440.port.QUERY_ALLOCATED_RANGES.24.port.skip_on_success.event	OK	0	997	bytes=10 internal=80000005 high=10 event=1 packet=0/234 ours=1 packet_bytes=10 GetOverlappedResult=0/234 bytes=10
+q1440.port.QUERY_ALLOCATED_RANGES.16_room_for_1.no_port.event	OK	0	234	bytes=10 internal=80000005 high=10 event=1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/234 bytes=10
+q1440.port.QUERY_ALLOCATED_RANGES.16_room_for_1.no_port.event_set	OK	0	234	bytes=10 internal=80000005 high=10 event=1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/234 bytes=10
+q1440.port.QUERY_ALLOCATED_RANGES.16_room_for_1.no_port.no_event	OK	0	234	bytes=10 internal=80000005 high=10 event=-1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/234 bytes=10
+q1440.port.QUERY_ALLOCATED_RANGES.16_room_for_1.port.event	OK	0	997	bytes=10 internal=80000005 high=10 event=1 packet=0/234 ours=1 packet_bytes=10 GetOverlappedResult=0/234 bytes=10
+q1440.port.QUERY_ALLOCATED_RANGES.16_room_for_1.port.event_set	OK	0	997	bytes=10 internal=80000005 high=10 event=1 packet=0/234 ours=1 packet_bytes=10 GetOverlappedResult=0/234 bytes=10
+q1440.port.QUERY_ALLOCATED_RANGES.16_room_for_1.port.no_event	OK	0	997	bytes=10 internal=80000005 high=10 event=-1 packet=0/234 ours=1 packet_bytes=10 GetOverlappedResult=0/234 bytes=10
+q1440.port.QUERY_ALLOCATED_RANGES.16_room_for_1.port.skip_on_success.event	OK	0	997	bytes=10 internal=80000005 high=10 event=1 packet=0/234 ours=1 packet_bytes=10 GetOverlappedResult=0/234 bytes=10
+q1440.port.QUERY_ALLOCATED_RANGES.8.no_port.event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.QUERY_ALLOCATED_RANGES.8.no_port.event_set	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.QUERY_ALLOCATED_RANGES.8.no_port.no_event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=-1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.QUERY_ALLOCATED_RANGES.8.port.event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=0/258 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.QUERY_ALLOCATED_RANGES.8.port.event_set	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=0/258 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.QUERY_ALLOCATED_RANGES.8.port.no_event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=-1 packet=0/258 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.QUERY_ALLOCATED_RANGES.8.port.skip_on_success.event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=0/258 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.QUERY_ALLOCATED_RANGES.0.no_port.event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.QUERY_ALLOCATED_RANGES.0.no_port.event_set	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.QUERY_ALLOCATED_RANGES.0.no_port.no_event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=-1 packet=-1/0 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.QUERY_ALLOCATED_RANGES.0.port.event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=0/258 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.QUERY_ALLOCATED_RANGES.0.port.event_set	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=0/258 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.QUERY_ALLOCATED_RANGES.0.port.no_event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=-1 packet=0/258 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.QUERY_ALLOCATED_RANGES.0.port.skip_on_success.event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 packet=0/258 ours=0 packet_bytes=5555 GetOverlappedResult=0/996 bytes=5555
+q1440.port.end	INFO	-	-	starts=1
+q1440.length.WinINet.long_value.1000	OK	1	kept	requests_ok=11 SENT bytes=1000
+q1440.length.WinINet.long_value.2048	OK	1	kept	requests_ok=11 SENT bytes=2048
+q1440.length.WinINet.long_value.4000	OK	1	kept	requests_ok=11 SENT bytes=4000
+q1440.length.WinINet.long_value.4094	OK	1	kept	requests_ok=11 SENT bytes=4094
+q1440.length.WinINet.long_value.4095	OK	1	kept	requests_ok=11 SENT bytes=4095
+q1440.length.WinINet.long_value.4096	OK	1	kept	requests_ok=11 SENT bytes=4096
+q1440.length.WinINet.long_value.4097	OK	1	kept	requests_ok=11 SENT bytes=4097
+q1440.length.WinINet.long_value.4098	OK	1	kept	requests_ok=11 SENT bytes=4098
+q1440.length.WinINet.long_value.4100	OK	1	kept	requests_ok=11 SENT bytes=4100
+q1440.length.WinINet.long_value.5000	OK	1	kept	requests_ok=11 SENT bytes=5000
+q1440.length.WinINet.long_value.5117	OK	1	kept	requests_ok=11 SENT bytes=5117
+q1440.length.WinINet.long_value.5118	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinINet.long_value.5119	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinINet.long_value.5120	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinINet.long_value.5121	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinINet.long_value.8192	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinINet.long_value.10000	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinINet.long_value.16384	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinINet.long_value.32768	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinINet.long_value.60000	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinINet.long_value.65536	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinINet.long_name.4096	OK	1	kept	requests_ok=11 SENT bytes=4096
+q1440.length.WinINet.long_name.4097	OK	1	kept	requests_ok=11 SENT bytes=4097
+q1440.length.WinINet.long_name.10000	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinINet.long_attribute.4096	OK	1	kept	requests_ok=11 SENT bytes=4
+q1440.length.WinINet.long_attribute.4097	OK	1	kept	requests_ok=11 SENT bytes=4
+q1440.length.WinINet.long_attribute.10000	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinHTTP.long_value.1000	OK	1	kept	requests_ok=11 SENT bytes=1000
+q1440.length.WinHTTP.long_value.2048	OK	1	kept	requests_ok=11 SENT bytes=2048
+q1440.length.WinHTTP.long_value.4000	OK	1	kept	requests_ok=11 SENT bytes=4000
+q1440.length.WinHTTP.long_value.4094	OK	1	kept	requests_ok=11 SENT bytes=4094
+q1440.length.WinHTTP.long_value.4095	OK	1	kept	requests_ok=11 SENT bytes=4095
+q1440.length.WinHTTP.long_value.4096	OK	1	kept	requests_ok=11 SENT bytes=4096
+q1440.length.WinHTTP.long_value.4097	OK	1	kept	requests_ok=11 SENT bytes=4097
+q1440.length.WinHTTP.long_value.4098	OK	1	kept	requests_ok=11 SENT bytes=4098
+q1440.length.WinHTTP.long_value.4100	OK	1	kept	requests_ok=11 SENT bytes=4100
+q1440.length.WinHTTP.long_value.5000	OK	1	kept	requests_ok=11 SENT bytes=5000
+q1440.length.WinHTTP.long_value.5117	OK	1	kept	requests_ok=11 SENT bytes=5112
+q1440.length.WinHTTP.long_value.5118	OK	1	kept	requests_ok=11 SENT bytes=5112
+q1440.length.WinHTTP.long_value.5119	OK	1	kept	requests_ok=11 SENT bytes=5112
+q1440.length.WinHTTP.long_value.5120	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinHTTP.long_value.5121	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinHTTP.long_value.8192	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinHTTP.long_value.10000	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinHTTP.long_value.16384	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinHTTP.long_value.32768	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinHTTP.long_value.60000	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinHTTP.long_value.65536	OK	0	kept	requests_ok=01 not_sent bytes=0
+q1440.length.WinHTTP.long_name.4096	OK	1	kept	requests_ok=11 SENT bytes=4096
+q1440.length.WinHTTP.long_name.4097	OK	1	kept	requests_ok=11 SENT bytes=4097
+q1440.length.WinHTTP.long_name.10000	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.WinHTTP.long_attribute.4096	OK	1	kept	requests_ok=11 SENT bytes=4
+q1440.length.WinHTTP.long_attribute.4097	OK	1	kept	requests_ok=11 SENT bytes=4
+q1440.length.WinHTTP.long_attribute.10000	OK	1	kept	requests_ok=11 not_sent bytes=0
+q1440.length.InternetSetCookieA.long_value.1000	OK	1	0	requests_ok=11 SENT bytes=1000
+q1440.length.InternetSetCookieA.long_value.2048	OK	1	0	requests_ok=11 SENT bytes=2048
+q1440.length.InternetSetCookieA.long_value.4000	OK	1	0	requests_ok=11 SENT bytes=4000
+q1440.length.InternetSetCookieA.long_value.4094	OK	1	0	requests_ok=11 SENT bytes=4094
+q1440.length.InternetSetCookieA.long_value.4095	OK	1	0	requests_ok=11 SENT bytes=4095
+q1440.length.InternetSetCookieA.long_value.4096	OK	1	0	requests_ok=11 SENT bytes=4096
+q1440.length.InternetSetCookieA.long_value.4097	OK	1	0	requests_ok=11 SENT bytes=4097
+q1440.length.InternetSetCookieA.long_value.4098	OK	1	0	requests_ok=11 SENT bytes=4098
+q1440.length.InternetSetCookieA.long_value.4100	OK	1	0	requests_ok=11 SENT bytes=4100
+q1440.length.InternetSetCookieA.long_value.5000	OK	1	0	requests_ok=11 SENT bytes=5000
+q1440.length.InternetSetCookieA.long_value.5117	OK	0	122	requests_ok=11 not_sent bytes=0
+q1440.length.InternetSetCookieA.long_value.5118	OK	0	122	requests_ok=11 not_sent bytes=0
+q1440.length.InternetSetCookieA.long_value.5119	OK	0	122	requests_ok=11 not_sent bytes=0
+q1440.length.InternetSetCookieA.long_value.5120	OK	0	122	requests_ok=11 not_sent bytes=0
+q1440.length.InternetSetCookieA.long_value.5121	OK	0	122	requests_ok=11 not_sent bytes=0
+q1440.length.InternetSetCookieA.long_value.8192	OK	0	122	requests_ok=11 not_sent bytes=0
+q1440.length.InternetSetCookieA.long_value.10000	OK	0	122	requests_ok=11 not_sent bytes=0
+q1440.length.InternetSetCookieA.long_value.16384	OK	0	122	requests_ok=11 not_sent bytes=0
+q1440.length.InternetSetCookieA.long_value.32768	OK	0	122	requests_ok=11 not_sent bytes=0
+q1440.length.InternetSetCookieA.long_value.60000	OK	0	122	requests_ok=11 not_sent bytes=0
+q1440.length.InternetSetCookieA.long_value.65536	OK	0	122	requests_ok=11 not_sent bytes=0
+q1440.length.InternetSetCookieA.long_name.4096	OK	1	0	requests_ok=11 SENT bytes=4096
+q1440.length.InternetSetCookieA.long_name.4097	OK	1	0	requests_ok=11 SENT bytes=4097
+q1440.length.InternetSetCookieA.long_name.10000	OK	0	122	requests_ok=11 not_sent bytes=0
+q1440.length.InternetSetCookieA.long_attribute.4096	OK	1	0	requests_ok=11 SENT bytes=4
+q1440.length.InternetSetCookieA.long_attribute.4097	OK	1	0	requests_ok=11 SENT bytes=4
+q1440.length.InternetSetCookieA.long_attribute.10000	OK	0	122	requests_ok=11 not_sent bytes=0
+q1440.length.end	INFO	-	-	starts=1
+q1440.lines.WinINet.20_lines_in_one_answer	OK	1	kept	20 of 20: 0-19
+q1440.lines.WinINet.49_lines_in_one_answer	OK	1	kept	49 of 49: 0-48
+q1440.lines.WinINet.50_lines_in_one_answer	OK	1	kept	50 of 50: 0-49
+q1440.lines.WinINet.51_lines_in_one_answer	OK	1	kept	51 of 51: 0-50
+q1440.lines.WinINet.60_lines_in_one_answer	OK	1	kept	60 of 60: 0-59
+q1440.lines.WinINet.180_lines_in_one_answer	OK	1	kept	180 of 180: 0-179
+q1440.lines.WinINet.181_lines_in_one_answer	OK	1	kept	180 of 181: 1-180
+q1440.lines.WinINet.200_lines_in_one_answer	OK	1	kept	180 of 200: 20-199
+q1440.lines.WinINet.400_lines_in_one_answer	OK	1	kept	180 of 400: 220-399
+q1440.lines.WinHTTP.20_lines_in_one_answer	OK	1	kept	20 of 20: 0-19
+q1440.lines.WinHTTP.49_lines_in_one_answer	OK	1	kept	49 of 49: 0-48
+q1440.lines.WinHTTP.50_lines_in_one_answer	OK	1	kept	50 of 50: 0-49
+q1440.lines.WinHTTP.51_lines_in_one_answer	OK	1	kept	50 of 51: 1-50
+q1440.lines.WinHTTP.60_lines_in_one_answer	OK	1	kept	50 of 60: 10-59
+q1440.lines.WinHTTP.180_lines_in_one_answer	OK	1	kept	50 of 180: 130-179
+q1440.lines.WinHTTP.181_lines_in_one_answer	OK	1	kept	50 of 181: 131-180
+q1440.lines.WinHTTP.200_lines_in_one_answer	OK	1	kept	50 of 200: 150-199
+q1440.lines.WinHTTP.400_lines_in_one_answer	OK	1	kept	50 of 400: 350-399
+q1440.lines.end	INFO	-	-	starts=1
+q1440.perhost.WinINet.session.60	OK	1	kept	60 of 60: 0-59; one more (kept): 60 of 60: 0-59
+q1440.perhost.WinINet.session.200	OK	1	kept	180 of 200: 20-199; one more (kept): 179 of 200: 21-199
+q1440.perhost.WinINet.session.400	OK	1	kept	180 of 400: 220-399; one more (kept): 179 of 400: 221-399
+q1440.perhost.WinINet.with_expiry.60	OK	1	kept	60 of 60: 0-59; one more (kept): 60 of 60: 0-59
+q1440.perhost.WinINet.with_expiry.200	OK	1	kept	180 of 200: 20-199; one more (kept): 179 of 200: 21-199
+q1440.perhost.WinINet.with_expiry.400	OK	1	kept	180 of 400: 220-399; one more (kept): 179 of 400: 221-399
+q1440.perhost.WinINet.one_used_in_between.60	OK	1	kept	60 of 60: 0-59; one more (kept): 60 of 60: 0-59
+q1440.perhost.WinINet.one_used_in_between.200	OK	1	kept	180 of 200: 20-199; one more (kept): 179 of 200: 21-199
+q1440.perhost.WinINet.one_used_in_between.400	OK	1	kept	180 of 400: 220-399; one more (kept): 179 of 400: 221-399
+q1440.perhost.WinINet.same_domain_two_hosts.60	OK	1	kept	60 of 60: 0-59; one more (kept): 60 of 60: 0-59
+q1440.perhost.WinINet.same_domain_two_hosts.200	OK	1	kept	180 of 200: 20-199; one more (kept): 180 of 200: 20-199
+q1440.perhost.WinINet.same_domain_two_hosts.400	OK	1	kept	180 of 400: 220-399; one more (kept): 180 of 400: 220-399
+q1440.perhost.WinINet.InternetSetCookieA.60	OK	1	kept	60 of 60: 0-59; one more (kept): 60 of 60: 0-59
+q1440.perhost.WinINet.InternetSetCookieA.200	OK	1	kept	180 of 200: 20-199; one more (kept): 179 of 200: 21-199
+q1440.perhost.WinINet.InternetSetCookieA.400	OK	1	kept	180 of 400: 220-399; one more (kept): 179 of 400: 221-399
+q1440.perhost.WinHTTP.session.60	OK	1	kept	50 of 60: 10-59; one more (kept): 49 of 60: 11-59
+q1440.perhost.WinHTTP.session.200	OK	1	kept	50 of 200: 150-199; one more (kept): 49 of 200: 151-199
+q1440.perhost.WinHTTP.session.400	OK	1	kept	50 of 400: 350-399; one more (kept): 49 of 400: 351-399
+q1440.perhost.WinHTTP.with_expiry.60	OK	1	kept	50 of 60: 10-59; one more (kept): 49 of 60: 11-59
+q1440.perhost.WinHTTP.with_expiry.200	OK	1	kept	50 of 200: 150-199; one more (kept): 49 of 200: 151-199
+q1440.perhost.WinHTTP.with_expiry.400	OK	1	kept	50 of 400: 350-399; one more (kept): 49 of 400: 351-399
+q1440.perhost.WinHTTP.one_used_in_between.60	OK	1	kept	50 of 60: 0-0,11-59; one more (kept): 49 of 60: 0-0,12-59
+q1440.perhost.WinHTTP.one_used_in_between.200	OK	1	kept	50 of 200: 150-199; one more (kept): 49 of 200: 151-199
+q1440.perhost.WinHTTP.one_used_in_between.400	OK	1	kept	50 of 400: 350-399; one more (kept): 49 of 400: 351-399
+q1440.perhost.WinHTTP.same_domain_two_hosts.60	OK	1	kept	50 of 60: 10-59; one more (kept): 50 of 60: 10-59
+q1440.perhost.WinHTTP.same_domain_two_hosts.200	OK	1	kept	50 of 200: 150-199; one more (kept): 50 of 200: 150-199
+q1440.perhost.WinHTTP.same_domain_two_hosts.400	OK	1	kept	50 of 400: 350-399; one more (kept): 50 of 400: 350-399
+q1440.perhost.end	INFO	-	-	starts=1
+q1440.secure.header.same_name	OK	1	kept	first_set=1 for_https=[s=plain] sent_over_http=[s=plain]
+q1440.secure.header.same_name.other_path	OK	1	kept	first_set=1 for_https=[s=safe] sent_over_http=[s=plain]
+q1440.secure.header.same_name.domain	OK	1	kept	first_set=1 for_https=[s=safe; s=plain] sent_over_http=[s=plain]
+q1440.secure.header.delete	OK	1	kept	first_set=1 for_https=[] sent_over_http=[]
+q1440.secure.header.same_name.Secure_too	OK	1	kept	first_set=1 for_https=[s=plain] sent_over_http=[]
+q1440.secure.InternetSetCookieA.same_name	OK	1	0	first_set=1 for_https=[s=plain] sent_over_http=[s=plain]
+q1440.secure.InternetSetCookieA.same_name.other_path	OK	1	0	first_set=1 for_https=[s=safe] sent_over_http=[s=plain]
+q1440.secure.InternetSetCookieA.same_name.domain	OK	1	0	first_set=1 for_https=[s=safe; s=plain] sent_over_http=[s=plain]
+q1440.secure.InternetSetCookieA.delete	OK	1	0	first_set=1 for_https=[] sent_over_http=[]
+q1440.secure.InternetSetCookieA.same_name.Secure_too	OK	1	0	first_set=1 for_https=[s=plain] sent_over_http=[]
+q1440.secure.end	INFO	-	-	starts=1

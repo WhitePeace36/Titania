@@ -1,0 +1,65 @@
+q1440.full.exfat_small.copy @C\*.bin .
+q1440.full.exfat_small.copy /b @C\big.bin+@C\big.bin new
+q1440.full.exfat_small.robocopy @C . big.bin /r:0 /w:0 /njh /njs /ndl /np
+q1440.full.ntfs_small.copy @C\*.bin .
+q1440.full.ntfs_small.copy /b @C\big.bin+@C\big.bin new
+q1440.full.ntfs_small.dir /s %windir%\Logs %windir%\Fonts %windir%\INF>new
+q1440.full.ntfs_small.robocopy @C . big.bin /r:0 /w:0 /njh /njs /ndl /np
+q1440.full.ntfs_small.type big.bin>new
+q1440.ops.case_sensitive_folder.exfat_128K
+q1440.ops.case_sensitive_folder.exfat_4K
+q1440.ops.case_sensitive_folder.fat32_4K
+q1440.ops.case_sensitive_folder.fat32_64K
+q1440.ops.case_sensitive_folder.ntfs_C
+q1440.ops.CopyFile_with_stream_to.exfat_128K
+q1440.ops.CopyFile_with_stream_to.exfat_4K
+q1440.ops.CopyFile_with_stream_to.fat32_4K
+q1440.ops.CopyFile_with_stream_to.fat32_64K
+q1440.ops.CopyFile_with_stream_to.ntfs_C
+q1440.ops.delete_open_file.exfat_128K
+q1440.ops.delete_open_file.exfat_4K
+q1440.ops.delete_open_file.fat32_4K
+q1440.ops.delete_open_file.fat32_64K
+q1440.ops.delete_open_file.ntfs_C
+q1440.ops.EA.exfat_128K
+q1440.ops.EA.exfat_4K
+q1440.ops.EA.fat32_4K
+q1440.ops.EA.fat32_64K
+q1440.ops.EA.ntfs_C
+q1440.ops.end
+q1440.ops.FindFirstStream.exfat_128K
+q1440.ops.FindFirstStream.exfat_4K
+q1440.ops.FindFirstStream.fat32_4K
+q1440.ops.FindFirstStream.fat32_64K
+q1440.ops.FindFirstStream.ntfs_C
+q1440.ops.ids.exfat_128K
+q1440.ops.ids.exfat_4K
+q1440.ops.ids.fat32_4K
+q1440.ops.ids.fat32_64K
+q1440.ops.ids.ntfs_C
+q1440.ops.MoveFileEx.exfat_128K
+q1440.ops.MoveFileEx.exfat_4K
+q1440.ops.MoveFileEx.fat32_4K
+q1440.ops.MoveFileEx.fat32_64K
+q1440.ops.MoveFileEx.ntfs_C
+q1440.ops.POSIX_delete.exfat_128K
+q1440.ops.POSIX_delete.exfat_4K
+q1440.ops.POSIX_delete.fat32_4K
+q1440.ops.POSIX_delete.fat32_64K
+q1440.ops.POSIX_delete.ntfs_C
+q1440.ops.rename_over_open_file.exfat_128K
+q1440.ops.rename_over_open_file.exfat_4K
+q1440.ops.rename_over_open_file.fat32_4K
+q1440.ops.rename_over_open_file.fat32_64K
+q1440.ops.rename_over_open_file.ntfs_C
+q1440.ops.ReplaceFile.exfat_128K
+q1440.ops.ReplaceFile.exfat_4K
+q1440.ops.ReplaceFile.fat32_4K
+q1440.ops.ReplaceFile.fat32_64K
+q1440.ops.ReplaceFile.ntfs_C
+q1440.ops.volume_label_name.exfat_128K
+q1440.ops.volume_label_name.exfat_4K
+q1440.ops.volume_label_name.fat32_4K
+q1440.ops.volume_label_name.fat32_64K
+q1440.ops.volume_label_name.ntfs_C
+q1440.setup.setup

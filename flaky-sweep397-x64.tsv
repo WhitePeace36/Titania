@@ -1,0 +1,3 @@
+1	q1440.susp.any.event_and_semaphore.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=1; event signaled semaphore not signaled again not signaled
+2	q1440.susp.any.event_and_semaphore.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=0; event not signaled semaphore signaled again not signaled
+3	q1440.susp.any.event_and_semaphore.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=0; event not signaled semaphore signaled again not signaled

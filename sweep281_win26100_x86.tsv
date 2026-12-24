@@ -1,0 +1,115 @@
+#oracle v2 suite=q1440rest ptr=4 groups=5
+q1440.arrays.SetRecordInfo.B_and_C_in_the_Release_of_A	OK	0x00000000	-	 [A AddRef]A=00000000 | [A Release slot=A [A Release] [C AddRef] inner=00000000 slot=C] [B AddRef] result=00000000 exception=00000000 slot=B | references A=0 B=2 C=2
+q1440.arrays.SetRecordInfo.NULL_and_C_in_the_Release_of_A	OK	0x00000000	-	 [A AddRef]A=00000000 | [A Release slot=A [A Release] [C AddRef] inner=00000000 slot=C] result=00000000 exception=00000000 slot=0 | references A=0 B=1 C=2
+q1440.arrays.SetRecordInfo.B_and_A_again_in_its_Release	OK	0x00000000	-	 [A AddRef]A=00000000 | [A Release [A Release] [A AddRef] inner=00000000 slot=A] [B AddRef] result=00000000 exception=00000000 slot=B | references A=1 B=2 C=1
+q1440.arrays.CopyData.objects.the_Release_looks	OK	0x00000000	-	 [A AddRef] [B AddRef] | [B AddRef] [A Release cell=A] result=00000000 exception=00000000 cell=B | references A=1 B=3 C=1 | [B Release] Destroy=00000000 | references A=1 B=2 C=1
+q1440.arrays.CopyData.objects.the_Release_puts_C	OK	0x00000000	-	 [A AddRef] [B AddRef] | [B AddRef] [A Release cell=A [A Release] [C AddRef] PutElement=00000000 cell=C] result=00000000 exception=00000000 cell=B | references A=0 B=3 C=2 | [B Release] Destroy=00000000 | references A=0 B=2 C=2
+q1440.arrays.CopyData.objects.the_Release_raises	OK	0x00000000	-	 [A AddRef] [B AddRef] | [B AddRef] [A Release result=00000000 exception=E0001440 cell=A | references A=1 B=3 C=1 | Destroy=8002000D | references A=1 B=3 C=1
+q1440.arrays.CopyData.VARIANTs_over_a_locked_array	OK	0x00000000	-	result=8002000D exception=00000000 cells: 3:new 2003:the_array 3:old 3:old locks=1 exception=00000000
+q1440.arrays.CopyData.VARIANTs_over_vt_5A5A	OK	0x00000000	-	result=80020008 exception=00000000 cells: 3:new 5A5A:- 3:old 3:old
+q1440.arrays.CopyData.VARIANTs_over_strings	OK	0x00000000	-	result=00000000 exception=00000000 cells: 3:new 3:new 3:new 3:new
+q1440.arrays.CopyData.BSTR_over_AllocDescriptorEx	OK	0x00000000	-	AllocData=00000000 fFeatures=80 result=00000000 exception=00000000 cell new, copied=1, the old string is still there or its memory is kept cell new, copied=1, the old string is freed fFeatures=80
+q1440.arrays.CopyData.BSTR_over_fFeatures_0	OK	0x00000000	-	fFeatures=0 result=00000000 exception=00000000 cell new, copied=1, the old string is still there or its memory is kept cell new, copied=1, the old string is freed fFeatures=0
+q1440.arrays.CopyData.objects_over_integers	OK	0x00000000	-	 [B AddRef] fFeatures=2080 | [B AddRef] [A Release] result=00000000 exception=00000000 cell=B fFeatures=2080 | references A=0 B=3 C=1
+q1440.arrays.PropVariantClear.the_Release_looks	OK	0x00000000	-	 [A Release vt=0 pointer=A] result=00000000 exception=00000000 vt=0 | references A=1 B=1 C=1
+q1440.arrays.PropVariantClear.the_Release_clears_too	OK	0x00000000	-	 [A Release vt=0 inner=00000000 vt=0] result=00000000 exception=00000000 vt=0 | references A=1 B=1 C=1
+q1440.arrays.VariantClear.locked_array	OK	0x00000000	-	result=8002000D exception=00000000 vt=2003
+q1440.arrays.VariantCopy.over_a_locked_array	OK	0x00000000	-	result=8002000D exception=00000000 vt=2003
+q1440.arrays.PutElement.over_a_locked_array	OK	0x00000000	-	result=8002000D exception=00000000 vt=2003
+q1440.arrays.Destroy.VARIANTs_with_a_locked_array	OK	0x00000000	-	result=00000000 exception=00000000 cells are there: vt=2003 locks=1 exception=00000000
+q1440.arrays.end	INFO	-	-	starts=19
+q1440.files.class_10.name_length_FFFFFFF0	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_10.name_length_FFFFFFF4	CRASH:C0000409	-	-	-
+q1440.files.class_10.name_length_FFFFFFF8	CRASH:C0000409	-	-	-
+q1440.files.class_10.name_length_FFFFFFFC	CRASH:C0000409	-	-	-
+q1440.files.class_10.name_length_FFFFFFFE	CRASH:C0000409	-	-	-
+q1440.files.class_10.name_length_FFFFFFFF	CRASH:C0000409	-	-	-
+q1440.files.class_10.name_length_80000000	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_10.name_length_7FFFFFFE	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_10.name_length_00000100	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_10.name_length_00000005	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_10.name_length_00000000	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_65.name_length_FFFFFFF0	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_65.name_length_FFFFFFF4	CRASH:C0000409	-	-	-
+q1440.files.class_65.name_length_FFFFFFF8	CRASH:C0000409	-	-	-
+q1440.files.class_65.name_length_FFFFFFFC	CRASH:C0000409	-	-	-
+q1440.files.class_65.name_length_FFFFFFFE	CRASH:C0000409	-	-	-
+q1440.files.class_65.name_length_FFFFFFFF	CRASH:C0000409	-	-	-
+q1440.files.class_65.name_length_80000000	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_65.name_length_7FFFFFFE	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_65.name_length_00000100	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_65.name_length_00000005	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_65.name_length_00000000	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_11.name_length_FFFFFFF0	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_11.name_length_FFFFFFF4	CRASH:C0000409	-	-	-
+q1440.files.class_11.name_length_FFFFFFF8	CRASH:C0000409	-	-	-
+q1440.files.class_11.name_length_FFFFFFFC	CRASH:C0000409	-	-	-
+q1440.files.class_11.name_length_FFFFFFFE	CRASH:C0000409	-	-	-
+q1440.files.class_11.name_length_FFFFFFFF	CRASH:C0000409	-	-	-
+q1440.files.class_11.name_length_80000000	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_11.name_length_7FFFFFFE	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_11.name_length_00000100	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_11.name_length_00000005	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_11.name_length_00000000	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_72.name_length_FFFFFFF0	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_72.name_length_FFFFFFF4	CRASH:C0000409	-	-	-
+q1440.files.class_72.name_length_FFFFFFF8	CRASH:C0000409	-	-	-
+q1440.files.class_72.name_length_FFFFFFFC	CRASH:C0000409	-	-	-
+q1440.files.class_72.name_length_FFFFFFFE	CRASH:C0000409	-	-	-
+q1440.files.class_72.name_length_FFFFFFFF	CRASH:C0000409	-	-	-
+q1440.files.class_72.name_length_80000000	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_72.name_length_7FFFFFFE	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_72.name_length_00000100	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_72.name_length_00000005	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.class_72.name_length_00000000	OK	0xC000000D	-	open=1 IoStatus=00001440
+q1440.files.end	INFO	-	-	starts=21
+q1440.kernel.NtAssociateWaitCompletionPacket.event	OK	0x00000000	-	packet=00000000 handle=1 associate=00000000 already_signaled=0 (WaitForSingleObject=102) port: 0/258 key=0
+q1440.kernel.NtAssociateWaitCompletionPacket.event_signaled	OK	0x00000000	-	packet=00000000 handle=1 associate=00000000 already_signaled=1 (WaitForSingleObject=0) port: 1/0 key=1
+q1440.kernel.NtAssociateWaitCompletionPacket.mutex_free	OK	0x00000000	-	packet=00000000 handle=1 associate=C00000F1 already_signaled=9 (WaitForSingleObject=0)
+q1440.kernel.NtAssociateWaitCompletionPacket.mutex_owned	OK	0x00000000	-	packet=00000000 handle=1 associate=C00000F1 already_signaled=9 (WaitForSingleObject=0)
+q1440.kernel.NtAssociateWaitCompletionPacket.semaphore	OK	0x00000000	-	packet=00000000 handle=1 associate=00000000 already_signaled=1 (WaitForSingleObject=102) port: 1/0 key=1
+q1440.kernel.NtAssociateWaitCompletionPacket.timer	OK	0x00000000	-	packet=00000000 handle=1 associate=00000000 already_signaled=0 (WaitForSingleObject=102) port: 0/258 key=0
+q1440.kernel.NtAssociateWaitCompletionPacket.thread	OK	0x00000000	-	packet=00000000 handle=1 associate=00000000 already_signaled=0 (WaitForSingleObject=102) port: 0/258 key=0
+q1440.kernel.NtAssociateWaitCompletionPacket.process	OK	0x00000000	-	packet=00000000 handle=1 associate=00000000 already_signaled=0 (WaitForSingleObject=102) port: 0/258 key=0
+q1440.kernel.NtAssociateWaitCompletionPacket.file	OK	0x00000000	-	packet=00000000 handle=1 associate=00000000 already_signaled=1 (WaitForSingleObject=0) port: 1/0 key=1
+q1440.kernel.NtAssociateWaitCompletionPacket.file_overlapped	OK	0x00000000	-	packet=00000000 handle=1 associate=00000000 already_signaled=0 (WaitForSingleObject=102) port: 0/258 key=0
+q1440.kernel.NtAssociateWaitCompletionPacket.section	OK	0x00000000	-	packet=00000000 handle=1 associate=C00000F1 already_signaled=9 (WaitForSingleObject=0)
+q1440.kernel.NtAssociateWaitCompletionPacket.job	OK	0x00000000	-	packet=00000000 handle=1 associate=00000000 already_signaled=0 (WaitForSingleObject=102) port: 0/258 key=0
+q1440.kernel.NtAssociateWaitCompletionPacket.completion_port	OK	0x00000000	-	packet=00000000 handle=1 associate=C00000F1 already_signaled=9 (WaitForSingleObject=102)
+q1440.kernel.NtAssociateWaitCompletionPacket.token	OK	0x00000000	-	packet=00000000 handle=1 associate=C0000022 already_signaled=9 (WaitForSingleObject=FFFFFFFF)
+q1440.kernel.NtAssociateWaitCompletionPacket.key	OK	0x00000000	-	packet=00000000 handle=0 associate=C0000008 already_signaled=9 (WaitForSingleObject=9)
+q1440.kernel.NtAssociateWaitCompletionPacket.event_without_SYNCHRONIZE	OK	0x00000000	-	packet=00000000 handle=1 associate=C0000022 already_signaled=9 (WaitForSingleObject=FFFFFFFF)
+q1440.kernel.NtAssociateWaitCompletionPacket.pseudo_handle_of_the_process	OK	0x00000000	-	packet=00000000 handle=0 associate=00000000 already_signaled=0 (WaitForSingleObject=9) port: 0/258 key=0
+q1440.kernel.NtAssociateWaitCompletionPacket.named_pipe	OK	0x00000000	-	packet=00000000 handle=1 associate=00000000 already_signaled=0 (WaitForSingleObject=102) port: 0/258 key=0
+q1440.kernel.NtAssociateWaitCompletionPacket.directory_object	OK	0x00000000	-	packet=00000000 handle=1 associate=C0000022 already_signaled=9 (WaitForSingleObject=FFFFFFFF)
+q1440.kernel.NtAssociateWaitCompletionPacket.wait_completion_packet	OK	0x00000000	-	packet=00000000 handle=1 associate=C00000F1 already_signaled=9 (WaitForSingleObject=0)
+q1440.kernel.NtAssociateWaitCompletionPacket.console_input	OK	0x00000000	-	packet=00000000 handle=1 associate=00000000 already_signaled=0 (WaitForSingleObject=102) port: 0/258 key=0
+q1440.kernel.NtAssociateWaitCompletionPacket.handle_0	OK	0x00000000	-	packet=00000000 handle=0 associate=C0000008 already_signaled=9 (WaitForSingleObject=9)
+q1440.kernel.HeapReAlloc_in_place.1_MB	OK	0x00000000	-	offset_in_page=small; +1:grown +10:grown +64:grown +F00:grown +1000:no +2000:no +8000:no +F000:no +10000:no +20000:no +100000:no
+q1440.kernel.HeapReAlloc_in_place.1_MB_grown_by_100000_before	OK	0x00000000	-	offset_in_page=small; +1:grown +10:grown +64:grown +F00:no +1000:no +2000:no +8000:no +F000:no +10000:no +20000:no +100000:no
+q1440.kernel.HeapReAlloc_in_place.1_MB_minus_100	OK	0x00000000	-	offset_in_page=small; +1:grown +10:grown +64:no +F00:no +1000:no +2000:no +8000:no +F000:no +10000:no +20000:no +100000:no
+q1440.kernel.HeapReAlloc_in_place.own_heap.1_MB	OK	0x00000000	-	offset_in_page=small; +1:grown +10:grown +64:grown +F00:grown +1000:no +2000:no +8000:no +F000:no +10000:no +20000:no +100000:no
+q1440.kernel.HeapReAlloc_in_place.100_bytes	OK	0x00000000	-	offset_in_page=other; +1:grown +10:grown +64:no +F00:no +1000:no +2000:no +8000:no +F000:no +10000:no +20000:no +100000:no
+q1440.kernel.HeapReAlloc_in_place.600000_bytes	OK	0x00000000	-	offset_in_page=small; +1:grown +10:grown +64:grown +F00:no +1000:no +2000:no +8000:no +F000:no +10000:no +20000:no +100000:no
+q1440.kernel.end	INFO	-	-	starts=29
+q1440.devices.SetupDiGetClassDevsW.flags_15	OK	-1	3758096922	E000021A
+q1440.devices.SetupDiGetClassDevsW.flags_17	OK	-1	3758096922	E000021A
+q1440.devices.SetupDiGetClassDevsW.flags_1D	OK	-1	3758096922	E000021A
+q1440.devices.SetupDiGetClassDevsW.flags_1F	OK	-1	3758096922	E000021A
+q1440.devices.SetupDiGetClassDevsW.flags_11	OK	-1	87	00000057
+q1440.devices.SetupDiGetClassDevsW.flags_14	OK	1	0	00000000
+q1440.devices.SetupDiGetClassDevsW.flags_05	OK	-1	1004	000003EC
+q1440.devices.SetupDiGetClassDevsW.flags_01	OK	-1	87	00000057
+q1440.devices.SetupDiGetClassDevsW.flags_04	OK	1	0	00000000
+q1440.devices.SetupDiGetClassDevsW.flags_06	OK	1	0	00000000
+q1440.devices.SetupDiGetClassDevsW.flags_16	OK	1	0	00000000
+q1440.devices.SetupDiGetClassDevsW.flags_10	OK	-1	87	00000057
+q1440.devices.WinHttpRequest.Options.new	OK	0x00000000	-	create=00000000 0=text 1=80072F44 2=3:FDE9 3=11:0 4=3:0 5=80070057 6=11:FFFF 7=11:0 8=11:FFFF 9=80070057 10=11:0 11=11:FFFF 12=11:0 13=11:0 14=3:A 15=3:10000 16=3:FA000 17=11:FFFF 18=11:0 19=11:0
+q1440.devices.WinHttpRequest.Options.after_Open	OK	0x00000000	-	create=00000000 Open=00000000 0=text 1=8:0 2=3:FDE9 3=11:0 4=3:0 5=80070057 6=11:FFFF 7=11:0 8=11:FFFF 9=80070057 10=11:0 11=11:FFFF 12=11:0 13=11:0 14=3:A 15=3:10000 16=3:FA000 17=11:FFFF 18=11:0 19=11:0
+q1440.devices.end	INFO	-	-	starts=1
+q1440.x86.exception_list	OK	0x00000000	-	 | thread: ntdll.dll ntdll.dll end | converted: ntdll.dll ntdll.dll end | fiber: KERNELBASE.dll ntdll.dll end | back: ntdll.dll ntdll.dll end || a thread that ends on a fiber
+q1440.x86.SetThreadContext.CONTEXT_EXTENDED_REGISTERS_alone	OK	0x00000000	-	in the extended registers: 027F result=1 control word before=027F, afterwards=0F7F (0F7F: extended, 0B7F: FloatSave)
+q1440.x86.NtContinue.CONTEXT_EXTENDED_REGISTERS_alone	OK	0x00000000	-	in the extended registers: 027F result=9 control word before=027F, afterwards=0F7F (0F7F: extended, 0B7F: FloatSave)
+q1440.x86.SetThreadContext.CONTEXT_FLOATING_POINT_alone	OK	0x00000000	-	in the extended registers: 027F result=1 control word before=027F, afterwards=027F (0F7F: extended, 0B7F: FloatSave)
+q1440.x86.SetThreadContext.both_with_different_values	OK	0x00000000	-	in the extended registers: 027F result=1 control word before=027F, afterwards=0F7F (0F7F: extended, 0B7F: FloatSave)
+q1440.x86.end	INFO	-	-	starts=5

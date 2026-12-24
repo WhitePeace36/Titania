@@ -1,0 +1,67 @@
+#oracle v2 suite=q1440life ptr=8 groups=4
+q1440.life_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.life_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.life_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.life_env.end	INFO	-	-	starts=1
+q1440.fill2.mode_FFFF0000.object_with_ILockBytes.output_1_before	OK	0x800300FE	-	output=untouched QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.mode_FFFF0000.object_with_ILockBytes.output_NULL_before	OK	0x800300FE	-	output=NULL QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.mode_FFFF0000.NULL_object.output_1_before	OK	0x800300FE	-	output=untouched QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.mode_FFFF0000.NULL_object.output_NULL_before	OK	0x800300FE	-	output=NULL QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.mode_0.object_with_ILockBytes.output_1_before	OK	0x800300FE	-	output=untouched QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.mode_0.object_with_ILockBytes.output_NULL_before	OK	0x800300FE	-	output=NULL QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.mode_0.NULL_object.output_1_before	OK	0x800300FE	-	output=untouched QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.mode_0.NULL_object.output_NULL_before	OK	0x800300FE	-	output=NULL QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.mode_FFFFFFFF.object_with_ILockBytes.output_1_before	OK	0x800300FE	-	output=untouched QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.mode_FFFFFFFF.object_with_ILockBytes.output_NULL_before	OK	0x800300FE	-	output=NULL QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.mode_FFFFFFFF.NULL_object.output_1_before	OK	0x800300FE	-	output=untouched QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.mode_FFFFFFFF.NULL_object.output_NULL_before	OK	0x800300FE	-	output=NULL QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.READ_SHARE_EXCLUSIVE.flags_1.object_with_ILockBytes.output_1_before	OK	0x800300FE	-	output=untouched QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.READ_SHARE_EXCLUSIVE.flags_1.object_with_ILockBytes.output_NULL_before	OK	0x800300FE	-	output=NULL QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.READ_SHARE_EXCLUSIVE.flags_1.NULL_object.output_1_before	OK	0x800300FE	-	output=untouched QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.READ_SHARE_EXCLUSIVE.flags_1.NULL_object.output_NULL_before	OK	0x800300FE	-	output=NULL QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.READ_SHARE_EXCLUSIVE.flags_FFFFFFFF.object_with_ILockBytes.output_1_before	OK	0x800300FE	-	output=untouched QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.READ_SHARE_EXCLUSIVE.flags_FFFFFFFF.object_with_ILockBytes.output_NULL_before	OK	0x800300FE	-	output=NULL QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.READ_SHARE_EXCLUSIVE.flags_FFFFFFFF.NULL_object.output_1_before	OK	0x800300FE	-	output=untouched QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.READ_SHARE_EXCLUSIVE.flags_FFFFFFFF.NULL_object.output_NULL_before	OK	0x800300FE	-	output=NULL QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.READ_SHARE_EXCLUSIVE.flags_0.object_with_ILockBytes.output_1_before	OK	0x800300FE	-	output=untouched QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.READ_SHARE_EXCLUSIVE.flags_0.object_with_ILockBytes.output_NULL_before	OK	0x800300FE	-	output=NULL QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.READ_SHARE_EXCLUSIVE.flags_0.NULL_object.output_1_before	OK	0x800300FE	-	output=untouched QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.READ_SHARE_EXCLUSIVE.flags_0.NULL_object.output_NULL_before	OK	0x800300FE	-	output=NULL QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill2.end	INFO	-	-	starts=1
+q1440.rpc2.RpcMgmtSetServerStackSize.after.LoadLibrary_pdh_only	OK	0	kept	the_call=0 windows_closed=-1 
+q1440.rpc2.RpcMgmtSetServerStackSize.after.PdhVbCreateCounterPathList	OK	1764	kept	the_call=0 windows_closed=1 
+q1440.rpc2.RpcMgmtSetServerStackSize.after.PdhVbGetCounterPathFromList	OK	0	kept	the_call=0 windows_closed=-1 
+q1440.rpc2.RpcMgmtSetServerStackSize.after.PdhVbGetCounterPathElements.buffers_of_blanks	OK	0	kept	the_call=C0000BBD windows_closed=-1 
+q1440.rpc2.RpcMgmtSetServerStackSize.after.PdhVbGetCounterPathElements.zeroed_buffers	OK	0	kept	the_call=C0000BBD windows_closed=-1 
+q1440.rpc2.RpcMgmtSetServerStackSize.after.PdhOpenQueryW	OK	0	kept	the_call=0 windows_closed=-1 
+q1440.rpc2.RpcMgmtSetServerStackSize.after.PdhOpenQueryW_AddEnglishCounterW_CollectQueryData	OK	1764	kept	the_call=0 windows_closed=-1 PdhAddEnglishCounterW=0 PdhCollectQueryData=0 
+q1440.rpc2.RpcMgmtSetServerStackSize.after.PdhEnumObjectsW	OK	1764	kept	the_call=800007D2 windows_closed=-1 
+q1440.rpc2.RpcMgmtSetServerStackSize.after.PdhBrowseCountersW	OK	1764	kept	the_call=800007D9 windows_closed=1 
+q1440.rpc2.RpcMgmtSetServerStackSize.after.LoadLibrary_esent_only	OK	0	kept	the_call=0 windows_closed=-1 
+q1440.rpc2.RpcMgmtSetServerStackSize.after.JetCreateInstanceW	OK	0	kept	the_call=0 windows_closed=-1 
+q1440.rpc2.RpcMgmtSetServerStackSize.after.JetInit.instance_0	OK	1764	kept	the_call=0 windows_closed=-1 
+q1440.rpc2.RpcMgmtSetServerStackSize.after.JetInit.unknown_instance	OK	1764	kept	the_call=0 windows_closed=-1 
+q1440.rpc2.RpcMgmtSetServerStackSize.after.JetOSSnapshotPrepare	OK	0	kept	the_call=FFFFFBFB windows_closed=-1 
+q1440.rpc2.end	INFO	-	-	starts=15
+q1440.life.clock.MFCreateMPEG4MediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 SetPresentationClock=0 events:[ ] Start=0 events:[ RequestSample RequestSample Started ] PlaceMarker=0 events:[ Marker ] Flush=0 Pause=0 events:[ Paused ] Stop=0 events:[ Stopped ] Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.clock.MFCreateFMPEG4MediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 SetPresentationClock=0 events:[ ] Start=0 events:[ RequestSample RequestSample Started ] PlaceMarker=0 events:[ Marker ] Flush=0 Pause=0 events:[ Paused ] Stop=0 events:[ Stopped ] Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.clock.MFCreate3GPMediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 SetPresentationClock=0 events:[ ] Start=0 events:[ RequestSample RequestSample Started ] PlaceMarker=0 events:[ Marker ] Flush=0 Pause=0 events:[ Paused ] Stop=0 events:[ Stopped ] Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.clock_then_BeginFinalize.MFCreateMPEG4MediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 SetPresentationClock=0 events:[ ] Start=0 events:[ RequestSample RequestSample Started ] PlaceMarker=0 events:[ Marker ] Flush=0 Pause=0 events:[ Paused ] Stop=0 events:[ Stopped ] BeginFinalize(callback)=0 called_back=1 status=C00D4A44 EndFinalize=C00D4A44 BeginFinalize_again=0 called_back=1 events:[ ] Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.clock_then_BeginFinalize.MFCreateFMPEG4MediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 SetPresentationClock=0 events:[ ] Start=0 events:[ RequestSample RequestSample Started ] PlaceMarker=0 events:[ Marker ] Flush=0 Pause=0 events:[ Paused ] Stop=0 events:[ Stopped ] BeginFinalize(callback)=0 called_back=1 status=C00D4A44 EndFinalize=C00D4A44 BeginFinalize_again=0 called_back=1 events:[ ] Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.clock_then_BeginFinalize.MFCreate3GPMediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 SetPresentationClock=0 events:[ ] Start=0 events:[ RequestSample RequestSample Started ] PlaceMarker=0 events:[ Marker ] Flush=0 Pause=0 events:[ Paused ] Stop=0 events:[ Stopped ] BeginFinalize(callback)=0 called_back=1 status=C00D4A44 EndFinalize=C00D4A44 BeginFinalize_again=0 called_back=1 events:[ ] Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.BeginFinalize.MFCreateMPEG4MediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 BeginFinalize(callback)=0 called_back=1 status=C00D4A44 EndFinalize=C00D4A44 BeginFinalize_again=0 called_back=1 events:[ ] Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.BeginFinalize.MFCreateFMPEG4MediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 BeginFinalize(callback)=0 called_back=1 status=C00D4A44 EndFinalize=C00D4A44 BeginFinalize_again=0 called_back=1 events:[ ] Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.BeginFinalize.MFCreate3GPMediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 BeginFinalize(callback)=0 called_back=1 status=C00D4A44 EndFinalize=C00D4A44 BeginFinalize_again=0 called_back=1 events:[ ] Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.BeginFinalize_NULL_then_again.MFCreateMPEG4MediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 BeginFinalize(NULL)=0 BeginFinalize(callback)=0 called_back=1 status=C00D4A44 EndFinalize=C00D4A44 BeginFinalize_again=0 called_back=1 events:[ ] Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.BeginFinalize_NULL_then_again.MFCreateFMPEG4MediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 BeginFinalize(NULL)=0 BeginFinalize(callback)=0 called_back=1 status=C00D4A44 EndFinalize=C00D4A44 BeginFinalize_again=0 called_back=1 events:[ ] Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.BeginFinalize_NULL_then_again.MFCreate3GPMediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 BeginFinalize(NULL)=0 BeginFinalize(callback)=0 called_back=1 status=C00D4A44 EndFinalize=C00D4A44 BeginFinalize_again=0 called_back=1 events:[ ] Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.EndFinalize_NULL.MFCreateMPEG4MediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 EndFinalize(NULL)=80070057 BeginFinalize(callback)=0 called_back=1 status=C00D4A44 EndFinalize=C00D4A44 BeginFinalize_again=0 called_back=1 events:[ ] Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.EndFinalize_NULL.MFCreateFMPEG4MediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 EndFinalize(NULL)=80070057 BeginFinalize(callback)=0 called_back=1 status=C00D4A44 EndFinalize=C00D4A44 BeginFinalize_again=0 called_back=1 events:[ ] Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.EndFinalize_NULL.MFCreate3GPMediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 EndFinalize(NULL)=80070057 BeginFinalize(callback)=0 called_back=1 status=C00D4A44 EndFinalize=C00D4A44 BeginFinalize_again=0 called_back=1 events:[ ] Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.BeginFinalize_twice_at_once.MFCreateMPEG4MediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 BeginFinalize(callback)=0 BeginFinalize(callback_2)=0 called_back=1 called_back_2=1 status=C00D4A44 EndFinalize=C00D4A44 events:[ ] Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.BeginFinalize_twice_at_once.MFCreateFMPEG4MediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 BeginFinalize(callback)=0 BeginFinalize(callback_2)=0 called_back=1 called_back_2=1 status=C00D4A44 EndFinalize=C00D4A44 events:[ ] Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.BeginFinalize_twice_at_once.MFCreate3GPMediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 BeginFinalize(callback)=0 BeginFinalize(callback_2)=0 called_back=1 called_back_2=1 status=C00D4A44 EndFinalize=C00D4A44 events:[ ] Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.streams.MFCreateMPEG4MediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 RemoveStreamSink(1)=0 count=1 AddStreamSink(9,H264)=0 output=object count=2 RemoveStreamSink(77)=C00D36B3 RemoveStreamSink(2)=0 count=1 AddStreamSink(9,NULL)=C00D4A3C output=NULL Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.streams.MFCreateFMPEG4MediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 RemoveStreamSink(1)=0 count=0 AddStreamSink(9,H264)=0 output=object count=1 RemoveStreamSink(77)=C00D36B3 RemoveStreamSink(2)=C00D36B3 count=1 AddStreamSink(9,NULL)=C00D4A3C output=NULL Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.streams.MFCreate3GPMediaSink	OK	0x00000000	-	GetCharacteristics=0 characteristics=4 RemoveStreamSink(1)=0 count=1 AddStreamSink(9,H264)=0 output=object count=2 RemoveStreamSink(77)=C00D36B3 RemoveStreamSink(2)=0 count=1 AddStreamSink(9,NULL)=C00D4A3C output=NULL Shutdown=0 Shutdown_again=C00D3E85 GetStreamSinkCount=C00D3E85 
+q1440.life.end	INFO	-	-	starts=22

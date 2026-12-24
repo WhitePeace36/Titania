@@ -1,0 +1,1 @@
+q1440.nowait.RegCreateKeyExW.with_SYNCHRONIZE

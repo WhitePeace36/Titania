@@ -1,0 +1,2 @@
+toolhelp snaps=2536 least=26 most=27 twice=0
+udp tables=17020 miss=0 dup=0

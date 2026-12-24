@@ -1,0 +1,63 @@
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x86'
+sweep428_oracle.c
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x86'
+
+D:\a\Titania\Titania>set B=64 
+
+D:\a\Titania\Titania>if "x86" == "x86" set B=32 
+
+D:\a\Titania\Titania>set O=out\bin\sweep428\x86\x27_32 
+
+D:\a\Titania\Titania>mkdir out\bin\sweep428\x86\x27_32 
+
+D:\a\Titania\Titania>for %f in (dbg27.exe plain27.exe a27.dll b27.dll com27.dll) do copy /y tools\win_probe\run27\x27_32\%f out\bin\sweep428\x86\x27_32 
+
+D:\a\Titania\Titania>copy /y tools\win_probe\run27\x27_32\dbg27.exe out\bin\sweep428\x86\x27_32 
+        1 file(s) copied.
+
+D:\a\Titania\Titania>copy /y tools\win_probe\run27\x27_32\plain27.exe out\bin\sweep428\x86\x27_32 
+        1 file(s) copied.
+
+D:\a\Titania\Titania>copy /y tools\win_probe\run27\x27_32\a27.dll out\bin\sweep428\x86\x27_32 
+        1 file(s) copied.
+
+D:\a\Titania\Titania>copy /y tools\win_probe\run27\x27_32\b27.dll out\bin\sweep428\x86\x27_32 
+        1 file(s) copied.
+
+D:\a\Titania\Titania>copy /y tools\win_probe\run27\x27_32\com27.dll out\bin\sweep428\x86\x27_32 
+        1 file(s) copied.
+
+D:\a\Titania\Titania>cl /nologo /O2 /guard:cf /Fo:cfg28.obj /Fe:out\bin\sweep428\x86\x27_32\cfg28.exe tools\win_probe\run27\cfg28.c /link /guard:cf 
+cfg28.c
+
+D:\a\Titania\Titania>cl /nologo /O1 /GS- /Fo:stk28.obj /Fe:out\bin\sweep428\x86\x27_32\stk28.exe tools\win_probe\run27\stk28.c 
+stk28.c
+D:\a\Titania\Titania\tools\win_probe\run27\stk28.c(9) : warning C4717: 'deep': recursive on all control paths, function will cause runtime stack overflow
+
+D:\a\Titania\Titania>cl /nologo /O1 /GS- /Fo:stk28.obj /Fe:out\bin\sweep428\x86\x27_32\stk28_1M.exe tools\win_probe\run27\stk28.c /link /stack:1048576,1048576 
+stk28.c
+D:\a\Titania\Titania\tools\win_probe\run27\stk28.c(9) : warning C4717: 'deep': recursive on all control paths, function will cause runtime stack overflow
+
+D:\a\Titania\Titania>set F=C:\Windows\Microsoft.NET\Framework\v4.0.30319 
+
+D:\a\Titania\Titania>if "32" == "64" set F=C:\Windows\Microsoft.NET\Framework64\v4.0.30319 
+
+D:\a\Titania\Titania>for %v in (4.00 6.02 6.03 10.00) do C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe /nologo /subsystemversion:%v /out:out\bin\sweep428\x86\x27_32\il_%v.exe tools\win_probe\run27\il28.cs 
+
+D:\a\Titania\Titania>C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe /nologo /subsystemversion:4.00 /out:out\bin\sweep428\x86\x27_32\il_4.00.exe tools\win_probe\run27\il28.cs 
+
+D:\a\Titania\Titania>C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe /nologo /subsystemversion:6.02 /out:out\bin\sweep428\x86\x27_32\il_6.02.exe tools\win_probe\run27\il28.cs 
+
+D:\a\Titania\Titania>C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe /nologo /subsystemversion:6.03 /out:out\bin\sweep428\x86\x27_32\il_6.03.exe tools\win_probe\run27\il28.cs 
+
+D:\a\Titania\Titania>C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe /nologo /subsystemversion:10.00 /out:out\bin\sweep428\x86\x27_32\il_10.00.exe tools\win_probe\run27\il28.cs 
+
+D:\a\Titania\Titania>exit /b 0 

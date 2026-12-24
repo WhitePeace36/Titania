@@ -1,0 +1,6 @@
+1	q1440.winhttp.WinHttpOpen.bypass_[127.0.0.1]	OK	0x00000000	-	 127.0.0.1=origin localhost=origin q1440.test=proxy | asked: origin:{GET /x HTTP/1.1} origin:{GET /x HTTP/1.1} proxy:{GET http://q1440.test/x HTTP/1.1}
+2	q1440.winhttp.WinHttpOpen.bypass_[127.0.0.1]	TIMEOUT	-	-	-
+3	q1440.winhttp.WinHttpOpen.bypass_[127.0.0.1]	TIMEOUT	-	-	-
+1	q1440.winhttp.WinHttpOpen.bypass_[localhost]	TIMEOUT	-	-	-
+2	
+3	

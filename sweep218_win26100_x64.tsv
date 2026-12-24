@@ -1,0 +1,51 @@
+#oracle v2 suite=q1440copies ptr=8 groups=1
+q1440.stream3.over_CreateRandomAccessStreamOnFile.itself.at_0.200000_bytes	OK	0x00000000	-	read=131072 written=131072 source_at=262144 target_at=262144 size=262144 content=DIFFERENT as_if_all_was_read_first_would_be=400000_bytes right=200000 first_wrong=200000 hash=BE917DC5
+q1440.stream3.over_CreateRandomAccessStreamOnFile.itself.at_1000.30000_bytes	OK	0x00000000	-	read=30000 written=30000 source_at=61000 target_at=61000 size=200000 content=as_if_all_was_read_first
+q1440.stream3.over_CreateRandomAccessStreamOnFile.itself.at_1000.200000_bytes	OK	0x00000000	-	read=131072 written=131072 source_at=263144 target_at=263144 size=263144 content=DIFFERENT as_if_all_was_read_first_would_be=399000_bytes right=200000 first_wrong=200000 hash=D5702335
+q1440.stream3.over_CreateRandomAccessStreamOnFile.itself.at_the_end_minus_10.100_bytes	OK	0x00000000	-	read=10 written=10 source_at=200010 target_at=200010 size=200010 content=as_if_all_was_read_first
+q1440.stream3.over_CreateRandomAccessStreamOnFile.clone.1000_ahead.200000_bytes	SKIP:Clone_80004001	-	-	-
+q1440.stream3.over_CreateRandomAccessStreamOnFile.clone.1000_behind.200000_bytes	SKIP:Clone_80004001	-	-	-
+q1440.stream3.over_CreateRandomAccessStreamOnFile.clone.1000_ahead.30000_bytes	SKIP:Clone_80004001	-	-	-
+q1440.stream3.over_CreateRandomAccessStreamOnFile.clone.the_same_place.200000_bytes	SKIP:Clone_80004001	-	-	-
+q1440.stream3.over_CreateRandomAccessStreamOnFile.second_stream_over_the_data.the_same_place.200000_bytes	OK	0x00000000	-	read=200000 written=200000 source_at=200000 target_at=200000 size=200000 content=as_if_all_was_read_first
+q1440.stream3.over_CreateRandomAccessStreamOnFile.second_stream_over_the_data.1000_ahead.200000_bytes	OK	0x00000000	-	read=200000 written=200000 source_at=200000 target_at=201000 size=201000 content=DIFFERENT as_if_all_was_read_first_would_be=201000_bytes right=198000 first_wrong=66536 hash=ADD12515
+q1440.stream3.over_CreateRandomAccessStreamOnFile.second_stream_over_the_data.1000_behind.200000_bytes	OK	0x00000000	-	read=199000 written=199000 source_at=200000 target_at=199000 size=200000 content=as_if_all_was_read_first
+q1440.stream3.over_CreateRandomAccessStreamOnFile.another_stream.200000_bytes	OK	0x00000000	-	read=200000 written=200000 source_at=200000 target_at=200000 size=200000 content=as_if_all_was_read_first
+q1440.stream3.over_CreateRandomAccessStreamOverStream(SHCreateStreamOnFileEx).itself.at_0.200000_bytes	OK	0x00000000	-	read=131072 written=131072 source_at=262144 target_at=262144 size=262144 content=DIFFERENT as_if_all_was_read_first_would_be=400000_bytes right=200000 first_wrong=200000 hash=BE917DC5
+q1440.stream3.over_CreateRandomAccessStreamOverStream(SHCreateStreamOnFileEx).itself.at_1000.30000_bytes	OK	0x00000000	-	read=30000 written=30000 source_at=61000 target_at=61000 size=200000 content=as_if_all_was_read_first
+q1440.stream3.over_CreateRandomAccessStreamOverStream(SHCreateStreamOnFileEx).itself.at_1000.200000_bytes	OK	0x00000000	-	read=131072 written=131072 source_at=263144 target_at=263144 size=263144 content=DIFFERENT as_if_all_was_read_first_would_be=399000_bytes right=200000 first_wrong=200000 hash=D5702335
+q1440.stream3.over_CreateRandomAccessStreamOverStream(SHCreateStreamOnFileEx).itself.at_the_end_minus_10.100_bytes	OK	0x00000000	-	read=10 written=10 source_at=200010 target_at=200010 size=200010 content=as_if_all_was_read_first
+q1440.stream3.over_CreateRandomAccessStreamOverStream(SHCreateStreamOnFileEx).clone.1000_ahead.200000_bytes	SKIP:Clone_80004001	-	-	-
+q1440.stream3.over_CreateRandomAccessStreamOverStream(SHCreateStreamOnFileEx).clone.1000_behind.200000_bytes	SKIP:Clone_80004001	-	-	-
+q1440.stream3.over_CreateRandomAccessStreamOverStream(SHCreateStreamOnFileEx).clone.1000_ahead.30000_bytes	SKIP:Clone_80004001	-	-	-
+q1440.stream3.over_CreateRandomAccessStreamOverStream(SHCreateStreamOnFileEx).clone.the_same_place.200000_bytes	SKIP:Clone_80004001	-	-	-
+q1440.stream3.over_CreateRandomAccessStreamOverStream(SHCreateStreamOnFileEx).second_stream_over_the_data.the_same_place.200000_bytes	OK	0x00000000	-	read=131072 written=131072 source_at=262144 target_at=262144 size=262144 content=DIFFERENT as_if_all_was_read_first_would_be=200000_bytes right=200000 first_wrong=200000 hash=BE917DC5
+q1440.stream3.over_CreateRandomAccessStreamOverStream(SHCreateStreamOnFileEx).second_stream_over_the_data.1000_ahead.200000_bytes	OK	0x00000000	-	read=131072 written=131072 source_at=262144 target_at=262144 size=262144 content=DIFFERENT as_if_all_was_read_first_would_be=201000_bytes right=1000 first_wrong=1000 hash=BE917DC5
+q1440.stream3.over_CreateRandomAccessStreamOverStream(SHCreateStreamOnFileEx).second_stream_over_the_data.1000_behind.200000_bytes	OK	0x00000000	-	read=131072 written=131072 source_at=263144 target_at=263144 size=263144 content=DIFFERENT as_if_all_was_read_first_would_be=200000_bytes right=1000 first_wrong=0 hash=D5702335
+q1440.stream3.over_CreateRandomAccessStreamOverStream(SHCreateStreamOnFileEx).another_stream.200000_bytes	OK	0x00000000	-	read=200000 written=200000 source_at=200000 target_at=200000 size=200000 content=as_if_all_was_read_first
+q1440.stream3.CreateStreamOverRandomAccessStream.itself.at_0.200000_bytes	OK	0x00000000	-	read=200000 written=200000 source_at=400000 target_at=400000 size=200000 content=DIFFERENT as_if_all_was_read_first_would_be=400000_bytes right=200000 first_wrong=200000 hash=7D61C7C5
+q1440.stream3.CreateStreamOverRandomAccessStream.itself.at_1000.30000_bytes	OK	0x00000000	-	read=30000 written=30000 source_at=61000 target_at=61000 size=200000 content=DIFFERENT as_if_all_was_read_first_would_be=200000_bytes right=170000 first_wrong=31000 hash=7D61C7C5
+q1440.stream3.CreateStreamOverRandomAccessStream.itself.at_1000.200000_bytes	OK	0x00000000	-	read=199000 written=199000 source_at=399000 target_at=399000 size=200000 content=DIFFERENT as_if_all_was_read_first_would_be=399000_bytes right=200000 first_wrong=200000 hash=7D61C7C5
+q1440.stream3.CreateStreamOverRandomAccessStream.itself.at_the_end_minus_10.100_bytes	OK	0x00000000	-	read=10 written=10 source_at=200010 target_at=200010 size=200000 content=DIFFERENT as_if_all_was_read_first_would_be=200010_bytes right=200000 first_wrong=200000 hash=7D61C7C5
+q1440.stream3.CreateStreamOverRandomAccessStream.clone.1000_ahead.200000_bytes	OK	0x00000000	-	read=200000 written=200000 source_at=200000 target_at=201000 size=201000 content=as_if_all_was_read_first
+q1440.stream3.CreateStreamOverRandomAccessStream.clone.1000_behind.200000_bytes	OK	0x00000000	-	read=199000 written=199000 source_at=200000 target_at=199000 size=200000 content=as_if_all_was_read_first
+q1440.stream3.CreateStreamOverRandomAccessStream.clone.1000_ahead.30000_bytes	OK	0x00000000	-	read=30000 written=30000 source_at=31000 target_at=32000 size=200000 content=as_if_all_was_read_first
+q1440.stream3.CreateStreamOverRandomAccessStream.clone.the_same_place.200000_bytes	OK	0x00000000	-	read=200000 written=200000 source_at=200000 target_at=200000 size=200000 content=as_if_all_was_read_first
+q1440.stream3.CreateStreamOverRandomAccessStream.second_stream_over_the_data.the_same_place.200000_bytes	OK	0x00000000	-	read=200000 written=200000 source_at=400000 target_at=400000 size=200000 content=as_if_all_was_read_first
+q1440.stream3.CreateStreamOverRandomAccessStream.second_stream_over_the_data.1000_ahead.200000_bytes	OK	0x00000000	-	read=200000 written=200000 source_at=400000 target_at=400000 size=200000 content=DIFFERENT as_if_all_was_read_first_would_be=201000_bytes right=1000 first_wrong=1000 hash=7D61C7C5
+q1440.stream3.CreateStreamOverRandomAccessStream.second_stream_over_the_data.1000_behind.200000_bytes	OK	0x00000000	-	read=199000 written=199000 source_at=399000 target_at=399000 size=200000 content=DIFFERENT as_if_all_was_read_first_would_be=200000_bytes right=1000 first_wrong=0 hash=7D61C7C5
+q1440.stream3.CreateStreamOverRandomAccessStream.another_stream.200000_bytes	OK	0x00000000	-	read=200000 written=200000 source_at=200000 target_at=200000 size=200000 content=as_if_all_was_read_first
+q1440.stream3.SHCreateStreamOnFileEx.itself.at_0.200000_bytes	OK	0x00000000	-	read=131072 written=131072 source_at=262144 target_at=262144 size=262144 content=DIFFERENT as_if_all_was_read_first_would_be=400000_bytes right=200000 first_wrong=200000 hash=BE917DC5
+q1440.stream3.SHCreateStreamOnFileEx.itself.at_1000.30000_bytes	OK	0x00000000	-	read=30000 written=30000 source_at=61000 target_at=61000 size=200000 content=as_if_all_was_read_first
+q1440.stream3.SHCreateStreamOnFileEx.itself.at_1000.200000_bytes	OK	0x00000000	-	read=131072 written=131072 source_at=263144 target_at=263144 size=263144 content=DIFFERENT as_if_all_was_read_first_would_be=399000_bytes right=200000 first_wrong=200000 hash=D5702335
+q1440.stream3.SHCreateStreamOnFileEx.itself.at_the_end_minus_10.100_bytes	OK	0x00000000	-	read=10 written=10 source_at=200010 target_at=200010 size=200010 content=as_if_all_was_read_first
+q1440.stream3.SHCreateStreamOnFileEx.clone.1000_ahead.200000_bytes	SKIP:Clone_80004001	-	-	-
+q1440.stream3.SHCreateStreamOnFileEx.clone.1000_behind.200000_bytes	SKIP:Clone_80004001	-	-	-
+q1440.stream3.SHCreateStreamOnFileEx.clone.1000_ahead.30000_bytes	SKIP:Clone_80004001	-	-	-
+q1440.stream3.SHCreateStreamOnFileEx.clone.the_same_place.200000_bytes	SKIP:Clone_80004001	-	-	-
+q1440.stream3.SHCreateStreamOnFileEx.second_stream_over_the_data.the_same_place.200000_bytes	SKIP:no_second_stream_80004001	-	-	-
+q1440.stream3.SHCreateStreamOnFileEx.second_stream_over_the_data.1000_ahead.200000_bytes	SKIP:no_second_stream_80004001	-	-	-
+q1440.stream3.SHCreateStreamOnFileEx.second_stream_over_the_data.1000_behind.200000_bytes	SKIP:no_second_stream_80004001	-	-	-
+q1440.stream3.SHCreateStreamOnFileEx.another_stream.200000_bytes	OK	0x00000000	-	read=200000 written=200000 source_at=200000 target_at=200000 size=200000 content=as_if_all_was_read_first
+q1440.stream3.OpenStreamOnFile.another_stream.200000_bytes	TIMEOUT	-	-	-
+q1440.stream3.end	INFO	-	-	starts=2

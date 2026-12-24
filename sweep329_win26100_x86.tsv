@@ -1,0 +1,160 @@
+#oracle v2 suite=q1440wow ptr=4 groups=6
+q1440.subsys.as_built.os_6.0.subsystem_6.0	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 6.2.9200 PEB 10.0.26100 subsystem 6.0
+q1440.subsys.as_built.os_6.0.subsystem_6.1	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 6.2.9200 PEB 10.0.26100 subsystem 6.1
+q1440.subsys.as_built.os_6.0.subsystem_6.2	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 6.2.9200 PEB 10.0.26100 subsystem 6.2
+q1440.subsys.as_built.os_6.0.subsystem_6.3	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 6.3.9600 PEB 10.0.26100 subsystem 6.3
+q1440.subsys.as_built.os_6.0.subsystem_10.0	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 10.0.26100 PEB 10.0.26100 subsystem 10.0
+q1440.subsys.as_built.os_6.3.subsystem_6.3	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 6.3.9600 PEB 10.0.26100 subsystem 6.3
+q1440.subsys.as_built.os_10.0.subsystem_10.0	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 10.0.26100 PEB 10.0.26100 subsystem 10.0
+q1440.subsys.as_built.os_10.0.subsystem_6.0	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 10.0.26100 PEB 10.0.26100 subsystem 6.0
+q1440.subsys.as_built.os_6.0.subsystem_10.0.manifest_without_compatibility	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 10.0.26100 PEB 10.0.26100 subsystem 10.0
+q1440.subsys.as_built.os_10.0.subsystem_10.0.manifest_without_compatibility	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 10.0.26100 PEB 10.0.26100 subsystem 10.0
+q1440.subsys.as_built.os_10.0.subsystem_6.0.manifest_without_compatibility	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 10.0.26100 PEB 10.0.26100 subsystem 6.0
+q1440.subsys.as_built.os_6.3.subsystem_6.0.manifest_without_compatibility	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 6.3.9600 PEB 10.0.26100 subsystem 6.0
+q1440.subsys.as_built.os_6.0.subsystem_10.0.manifest_8.1	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 10.0.26100 PEB 10.0.26100 subsystem 10.0
+q1440.subsys.as_built.os_10.0.subsystem_10.0.manifest_8.1	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 10.0.26100 PEB 10.0.26100 subsystem 10.0
+q1440.subsys.as_built.os_10.0.subsystem_10.1	OK	0x00000000	-	load configuration in the file: 1; not started
+q1440.subsys.as_built.os_6.2.subsystem_6.0	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 6.2.9200 PEB 10.0.26100 subsystem 6.0
+q1440.subsys.as_built.os_6.1.subsystem_6.0	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 6.2.9200 PEB 10.0.26100 subsystem 6.0
+q1440.subsys.as_built.os_11.0.subsystem_6.0	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 10.0.26100 PEB 10.0.26100 subsystem 6.0
+q1440.subsys.as_built.os_6.0.subsystem_6.10	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 6.3.9600 PEB 10.0.26100 subsystem 6.10
+q1440.subsys.no_load_configuration.os_6.0.subsystem_6.0	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 6.2.9200 PEB 10.0.26100 subsystem 6.0
+q1440.subsys.no_load_configuration.os_6.0.subsystem_6.1	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 6.2.9200 PEB 10.0.26100 subsystem 6.1
+q1440.subsys.no_load_configuration.os_6.0.subsystem_6.2	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 6.2.9200 PEB 10.0.26100 subsystem 6.2
+q1440.subsys.no_load_configuration.os_6.0.subsystem_6.3	OK	0x00000000	-	load configuration in the file: 1; exit code=C000007B 
+q1440.subsys.no_load_configuration.os_6.0.subsystem_10.0	OK	0x00000000	-	load configuration in the file: 1; exit code=C000007B 
+q1440.subsys.no_load_configuration.os_6.3.subsystem_6.3	OK	0x00000000	-	load configuration in the file: 1; exit code=C000007B 
+q1440.subsys.no_load_configuration.os_10.0.subsystem_10.0	OK	0x00000000	-	load configuration in the file: 1; exit code=C000007B 
+q1440.subsys.no_load_configuration.os_10.0.subsystem_6.0	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 10.0.26100 PEB 10.0.26100 subsystem 6.0
+q1440.subsys.no_load_configuration.os_6.0.subsystem_10.0.manifest_without_compatibility	OK	0x00000000	-	load configuration in the file: 1; exit code=C000007B 
+q1440.subsys.no_load_configuration.os_10.0.subsystem_10.0.manifest_without_compatibility	OK	0x00000000	-	load configuration in the file: 1; exit code=C000007B 
+q1440.subsys.no_load_configuration.os_10.0.subsystem_6.0.manifest_without_compatibility	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 10.0.26100 PEB 10.0.26100 subsystem 6.0
+q1440.subsys.no_load_configuration.os_6.3.subsystem_6.0.manifest_without_compatibility	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 6.3.9600 PEB 10.0.26100 subsystem 6.0
+q1440.subsys.no_load_configuration.os_6.0.subsystem_10.0.manifest_8.1	OK	0x00000000	-	load configuration in the file: 1; exit code=C000007B 
+q1440.subsys.no_load_configuration.os_10.0.subsystem_10.0.manifest_8.1	OK	0x00000000	-	load configuration in the file: 1; exit code=C000007B 
+q1440.subsys.no_load_configuration.os_10.0.subsystem_10.1	OK	0x00000000	-	load configuration in the file: 1; not started
+q1440.subsys.no_load_configuration.os_6.2.subsystem_6.0	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 6.2.9200 PEB 10.0.26100 subsystem 6.0
+q1440.subsys.no_load_configuration.os_6.1.subsystem_6.0	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 6.2.9200 PEB 10.0.26100 subsystem 6.0
+q1440.subsys.no_load_configuration.os_11.0.subsystem_6.0	OK	0x00000000	-	load configuration in the file: 1; exit code=0 GetVersionEx 10.0.26100 PEB 10.0.26100 subsystem 6.0
+q1440.subsys.no_load_configuration.os_6.0.subsystem_6.10	OK	0x00000000	-	load configuration in the file: 1; exit code=C000007B 
+q1440.subsys.end	INFO	-	-	starts=1
+q1440.regedit.machine.0_regedit.exe	OK	0x00000000	-	C:\Windows\regedit.exe machine=14C final=\\?\C:\Windows\SysWOW64\regedit.exe
+q1440.regedit.machine.0_regedit.exe.redirection_off	OK	0x00000000	-	C:\Windows\regedit.exe machine=8664 final=\\?\C:\Windows\regedit.exe
+q1440.regedit.machine.1_regedit.exe	OK	0x00000000	-	C:\Windows\SysWOW64\regedit.exe machine=14C final=\\?\C:\Windows\SysWOW64\regedit.exe
+q1440.regedit.machine.1_regedit.exe.redirection_off	OK	0x00000000	-	C:\Windows\SysWOW64\regedit.exe machine=14C final=\\?\C:\Windows\SysWOW64\regedit.exe
+q1440.regedit.machine.2_reg.exe	OK	0x00000000	-	C:\Windows\system32\reg.exe machine=14C final=\\?\C:\Windows\SysWOW64\reg.exe
+q1440.regedit.machine.2_reg.exe.redirection_off	OK	0x00000000	-	C:\Windows\system32\reg.exe machine=8664 final=\\?\C:\Windows\System32\reg.exe
+q1440.regedit.machine.3_notepad.exe	OK	0x00000000	-	C:\Windows\notepad.exe machine=8664 final=\\?\C:\Windows\notepad.exe
+q1440.regedit.machine.3_notepad.exe.redirection_off	OK	0x00000000	-	C:\Windows\notepad.exe machine=8664 final=\\?\C:\Windows\notepad.exe
+q1440.regedit.machine.4_explorer.exe	OK	0x00000000	-	C:\Windows\explorer.exe machine=8664 final=\\?\C:\Windows\explorer.exe
+q1440.regedit.machine.4_explorer.exe.redirection_off	OK	0x00000000	-	C:\Windows\explorer.exe machine=8664 final=\\?\C:\Windows\explorer.exe
+q1440.regedit.machine.5_REGEDIT.EXE	OK	0x00000000	-	C:\Windows\REGEDIT.EXE machine=14C final=\\?\C:\Windows\SysWOW64\regedit.exe
+q1440.regedit.machine.5_REGEDIT.EXE.redirection_off	OK	0x00000000	-	C:\Windows\REGEDIT.EXE machine=8664 final=\\?\C:\Windows\regedit.exe
+q1440.regedit.machine.6_regedit.exe	OK	0x00000000	-	C:\Windows\.\regedit.exe machine=14C final=\\?\C:\Windows\SysWOW64\regedit.exe
+q1440.regedit.machine.6_regedit.exe.redirection_off	OK	0x00000000	-	C:\Windows\.\regedit.exe machine=8664 final=\\?\C:\Windows\regedit.exe
+q1440.regedit.machine.7_regedit.exe	OK	0x00000000	-	C:\Windows\system32\..\regedit.exe machine=14C final=\\?\C:\Windows\SysWOW64\regedit.exe
+q1440.regedit.machine.7_regedit.exe.redirection_off	OK	0x00000000	-	C:\Windows\system32\..\regedit.exe machine=8664 final=\\?\C:\Windows\regedit.exe
+q1440.regedit.import_by.regedit_full_path	OK	0x00000000	-	exit code=0/0 IsWow64Process=1 64-bit view=no 32-bit view=written
+q1440.regedit.import_by.SysWOW64_regedit	OK	0x00000000	-	exit code=0/0 IsWow64Process=1 64-bit view=no 32-bit view=written
+q1440.regedit.import_by.regedit_name_only	OK	0x00000000	-	exit code=0/0 IsWow64Process=1 64-bit view=no 32-bit view=written
+q1440.regedit.import_by.regedit_application_name	OK	0x00000000	-	exit code=0/0 IsWow64Process=1 64-bit view=no 32-bit view=written
+q1440.regedit.end	INFO	-	-	starts=1
+q1440.regtext.HKCU_Software.RegSetValueExW.REG_SZ	OK	0x00000000	-	 [%ProgramFiles%\x -> %ProgramFiles(x86)%\x, 44 bytes] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x, 56 bytes] [%ProgramFiles% -> %ProgramFiles(x86)%, 40 bytes]; a 64-bit program reads (0): [%ProgramFiles%\x -> %ProgramFiles(x86)%\x] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x] [%ProgramFiles% -> %ProgramFiles(x86)%]
+q1440.regtext.HKCU_Software.RegSetValueExW.REG_EXPAND_SZ	OK	0x00000000	-	 [%ProgramFiles%\x -> %ProgramFiles(x86)%\x, 44 bytes] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x, 56 bytes] [%ProgramFiles% -> %ProgramFiles(x86)%, 40 bytes]; a 64-bit program reads (0): [%ProgramFiles%\x -> %ProgramFiles(x86)%\x] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x] [%ProgramFiles% -> %ProgramFiles(x86)%]
+q1440.regtext.HKCU_Software.RegSetValueExW.REG_MULTI_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKCU_Software.NtSetValueKey.REG_SZ	OK	0x00000000	-	 [%ProgramFiles%\x -> %ProgramFiles(x86)%\x, 44 bytes] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x, 56 bytes] [%ProgramFiles% -> %ProgramFiles(x86)%, 40 bytes]; a 64-bit program reads (0): [%ProgramFiles%\x -> %ProgramFiles(x86)%\x] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x] [%ProgramFiles% -> %ProgramFiles(x86)%]
+q1440.regtext.HKCU_Software.NtSetValueKey.REG_EXPAND_SZ	OK	0x00000000	-	 [%ProgramFiles%\x -> %ProgramFiles(x86)%\x, 44 bytes] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x, 56 bytes] [%ProgramFiles% -> %ProgramFiles(x86)%, 40 bytes]; a 64-bit program reads (0): [%ProgramFiles%\x -> %ProgramFiles(x86)%\x] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x] [%ProgramFiles% -> %ProgramFiles(x86)%]
+q1440.regtext.HKCU_Software.NtSetValueKey.REG_MULTI_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKCU_Software.RegSetValueExW.KEY_WOW64_64KEY.REG_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKCU_Software.RegSetValueExW.KEY_WOW64_64KEY.REG_EXPAND_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKCU_Software.RegSetValueExW.KEY_WOW64_64KEY.REG_MULTI_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKCU_Software.NtSetValueKey.KEY_WOW64_64KEY.REG_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKCU_Software.NtSetValueKey.KEY_WOW64_64KEY.REG_EXPAND_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKCU_Software.NtSetValueKey.KEY_WOW64_64KEY.REG_MULTI_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_Software.RegSetValueExW.REG_SZ	OK	0x00000000	-	 [%ProgramFiles%\x -> %ProgramFiles(x86)%\x, 44 bytes] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x, 56 bytes] [%ProgramFiles% -> %ProgramFiles(x86)%, 40 bytes]; a 64-bit program reads (0): [%ProgramFiles%\x -> %ProgramFiles(x86)%\x] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x] [%ProgramFiles% -> %ProgramFiles(x86)%]
+q1440.regtext.HKLM_Software.RegSetValueExW.REG_EXPAND_SZ	OK	0x00000000	-	 [%ProgramFiles%\x -> %ProgramFiles(x86)%\x, 44 bytes] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x, 56 bytes] [%ProgramFiles% -> %ProgramFiles(x86)%, 40 bytes]; a 64-bit program reads (0): [%ProgramFiles%\x -> %ProgramFiles(x86)%\x] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x] [%ProgramFiles% -> %ProgramFiles(x86)%]
+q1440.regtext.HKLM_Software.RegSetValueExW.REG_MULTI_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_Software.NtSetValueKey.REG_SZ	OK	0x00000000	-	 [%ProgramFiles%\x -> %ProgramFiles(x86)%\x, 44 bytes] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x, 56 bytes] [%ProgramFiles% -> %ProgramFiles(x86)%, 40 bytes]; a 64-bit program reads (0): [%ProgramFiles%\x -> %ProgramFiles(x86)%\x] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x] [%ProgramFiles% -> %ProgramFiles(x86)%]
+q1440.regtext.HKLM_Software.NtSetValueKey.REG_EXPAND_SZ	OK	0x00000000	-	 [%ProgramFiles%\x -> %ProgramFiles(x86)%\x, 44 bytes] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x, 56 bytes] [%ProgramFiles% -> %ProgramFiles(x86)%, 40 bytes]; a 64-bit program reads (0): [%ProgramFiles%\x -> %ProgramFiles(x86)%\x] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x] [%ProgramFiles% -> %ProgramFiles(x86)%]
+q1440.regtext.HKLM_Software.NtSetValueKey.REG_MULTI_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_Software.RegSetValueExW.KEY_WOW64_64KEY.REG_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_Software.RegSetValueExW.KEY_WOW64_64KEY.REG_EXPAND_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_Software.RegSetValueExW.KEY_WOW64_64KEY.REG_MULTI_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_Software.NtSetValueKey.KEY_WOW64_64KEY.REG_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_Software.NtSetValueKey.KEY_WOW64_64KEY.REG_EXPAND_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_Software.NtSetValueKey.KEY_WOW64_64KEY.REG_MULTI_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKCU_Classes.RegSetValueExW.REG_SZ	OK	0x00000000	-	 [%ProgramFiles%\x -> %ProgramFiles(x86)%\x, 44 bytes] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x, 56 bytes] [C:\Windows\system32\x.dll -> C:\Windows\SysWow64\x.dll, 52 bytes] [%SystemRoot%\system32\x.dll -> %SystemRoot%\SysWow64\x.dll, 56 bytes] [%ProgramFiles% -> %ProgramFiles(x86)%, 40 bytes]; a 64-bit program reads (0): [%ProgramFiles%\x -> %ProgramFiles(x86)%\x] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x] [C:\Windows\system32\x.dll -> C:\Windows\SysWow64\x.dll] [%SystemRoot%\system32\x.dll -> %SystemRoot%\SysWow64\x.dll] [%ProgramFiles% -> %ProgramFiles(x86)%]
+q1440.regtext.HKCU_Classes.RegSetValueExW.REG_EXPAND_SZ	OK	0x00000000	-	 [%ProgramFiles%\x -> %ProgramFiles(x86)%\x, 44 bytes] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x, 56 bytes] [C:\Windows\system32\x.dll -> C:\Windows\SysWow64\x.dll, 52 bytes] [%SystemRoot%\system32\x.dll -> %SystemRoot%\SysWow64\x.dll, 56 bytes] [%ProgramFiles% -> %ProgramFiles(x86)%, 40 bytes]; a 64-bit program reads (0): [%ProgramFiles%\x -> %ProgramFiles(x86)%\x] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x] [C:\Windows\system32\x.dll -> C:\Windows\SysWow64\x.dll] [%SystemRoot%\system32\x.dll -> %SystemRoot%\SysWow64\x.dll] [%ProgramFiles% -> %ProgramFiles(x86)%]
+q1440.regtext.HKCU_Classes.RegSetValueExW.REG_MULTI_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKCU_Classes.RegSetValueExW.KEY_WOW64_64KEY.REG_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKCU_Classes.RegSetValueExW.KEY_WOW64_64KEY.REG_EXPAND_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKCU_Classes.RegSetValueExW.KEY_WOW64_64KEY.REG_MULTI_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_Classes_CLSID_InprocServer32.RegSetValueExW.REG_SZ	OK	0x00000000	-	 [%ProgramFiles%\x -> %ProgramFiles(x86)%\x, 44 bytes] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x, 56 bytes] [C:\Windows\system32\x.dll -> C:\Windows\SysWow64\x.dll, 52 bytes] [%SystemRoot%\system32\x.dll -> %SystemRoot%\SysWow64\x.dll, 56 bytes] [%ProgramFiles% -> %ProgramFiles(x86)%, 40 bytes]; a 64-bit program reads (0): [%ProgramFiles%\x -> %ProgramFiles(x86)%\x] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x] [C:\Windows\system32\x.dll -> C:\Windows\SysWow64\x.dll] [%SystemRoot%\system32\x.dll -> %SystemRoot%\SysWow64\x.dll] [%ProgramFiles% -> %ProgramFiles(x86)%]
+q1440.regtext.HKLM_Classes_CLSID_InprocServer32.RegSetValueExW.REG_EXPAND_SZ	OK	0x00000000	-	 [%ProgramFiles%\x -> %ProgramFiles(x86)%\x, 44 bytes] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x, 56 bytes] [C:\Windows\system32\x.dll -> C:\Windows\SysWow64\x.dll, 52 bytes] [%SystemRoot%\system32\x.dll -> %SystemRoot%\SysWow64\x.dll, 56 bytes] [%ProgramFiles% -> %ProgramFiles(x86)%, 40 bytes]; a 64-bit program reads (0): [%ProgramFiles%\x -> %ProgramFiles(x86)%\x] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x] [C:\Windows\system32\x.dll -> C:\Windows\SysWow64\x.dll] [%SystemRoot%\system32\x.dll -> %SystemRoot%\SysWow64\x.dll] [%ProgramFiles% -> %ProgramFiles(x86)%]
+q1440.regtext.HKLM_Classes_CLSID_InprocServer32.RegSetValueExW.REG_MULTI_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_Classes_CLSID_InprocServer32.RegSetValueExW.KEY_WOW64_64KEY.REG_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_Classes_CLSID_InprocServer32.RegSetValueExW.KEY_WOW64_64KEY.REG_EXPAND_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_Classes_CLSID_InprocServer32.RegSetValueExW.KEY_WOW64_64KEY.REG_MULTI_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_App_Paths.RegSetValueExW.REG_SZ	OK	0x00000000	-	 [%ProgramFiles%\x -> %ProgramFiles(x86)%\x, 44 bytes] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x, 56 bytes] [%ProgramFiles% -> %ProgramFiles(x86)%, 40 bytes]; a 64-bit program reads (0): [%ProgramFiles%\x -> %ProgramFiles(x86)%\x] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x] [%ProgramFiles% -> %ProgramFiles(x86)%]
+q1440.regtext.HKLM_App_Paths.RegSetValueExW.REG_EXPAND_SZ	OK	0x00000000	-	 [%ProgramFiles%\x -> %ProgramFiles(x86)%\x, 44 bytes] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x, 56 bytes] [%ProgramFiles% -> %ProgramFiles(x86)%, 40 bytes]; a 64-bit program reads (0): [%ProgramFiles%\x -> %ProgramFiles(x86)%\x] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x] [%ProgramFiles% -> %ProgramFiles(x86)%]
+q1440.regtext.HKLM_App_Paths.RegSetValueExW.REG_MULTI_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_App_Paths.RegSetValueExW.KEY_WOW64_64KEY.REG_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_App_Paths.RegSetValueExW.KEY_WOW64_64KEY.REG_EXPAND_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_App_Paths.RegSetValueExW.KEY_WOW64_64KEY.REG_MULTI_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_Uninstall.RegSetValueExW.REG_SZ	OK	0x00000000	-	 [%ProgramFiles%\x -> %ProgramFiles(x86)%\x, 44 bytes] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x, 56 bytes] [%ProgramFiles% -> %ProgramFiles(x86)%, 40 bytes]; a 64-bit program reads (0): [%ProgramFiles%\x -> %ProgramFiles(x86)%\x] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x] [%ProgramFiles% -> %ProgramFiles(x86)%]
+q1440.regtext.HKLM_Uninstall.RegSetValueExW.REG_EXPAND_SZ	OK	0x00000000	-	 [%ProgramFiles%\x -> %ProgramFiles(x86)%\x, 44 bytes] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x, 56 bytes] [%ProgramFiles% -> %ProgramFiles(x86)%, 40 bytes]; a 64-bit program reads (0): [%ProgramFiles%\x -> %ProgramFiles(x86)%\x] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x] [%ProgramFiles% -> %ProgramFiles(x86)%]
+q1440.regtext.HKLM_Uninstall.RegSetValueExW.REG_MULTI_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_Uninstall.RegSetValueExW.KEY_WOW64_64KEY.REG_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_Uninstall.RegSetValueExW.KEY_WOW64_64KEY.REG_EXPAND_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_Uninstall.RegSetValueExW.KEY_WOW64_64KEY.REG_MULTI_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_SYSTEM.RegSetValueExW.REG_SZ	OK	0x00000000	-	 [%ProgramFiles%\x -> %ProgramFiles(x86)%\x, 44 bytes] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x, 56 bytes] [%ProgramFiles% -> %ProgramFiles(x86)%, 40 bytes]; a 64-bit program reads (0): [%ProgramFiles%\x -> %ProgramFiles(x86)%\x] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x] [%ProgramFiles% -> %ProgramFiles(x86)%]
+q1440.regtext.HKLM_SYSTEM.RegSetValueExW.REG_EXPAND_SZ	OK	0x00000000	-	 [%ProgramFiles%\x -> %ProgramFiles(x86)%\x, 44 bytes] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x, 56 bytes] [%ProgramFiles% -> %ProgramFiles(x86)%, 40 bytes]; a 64-bit program reads (0): [%ProgramFiles%\x -> %ProgramFiles(x86)%\x] [%commonprogramfiles%\x -> %commonprogramfiles(x86)%\x] [%ProgramFiles% -> %ProgramFiles(x86)%]
+q1440.regtext.HKLM_SYSTEM.RegSetValueExW.REG_MULTI_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_SYSTEM.RegSetValueExW.KEY_WOW64_64KEY.REG_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_SYSTEM.RegSetValueExW.KEY_WOW64_64KEY.REG_EXPAND_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.HKLM_SYSTEM.RegSetValueExW.KEY_WOW64_64KEY.REG_MULTI_SZ	OK	0x00000000	-	read here: nothing changed; a 64-bit program reads (0): nothing changed
+q1440.regtext.end	INFO	-	-	starts=1
+q1440.data.size_100000.DATAFILE	OK	0x00000000	-	LoadLibraryEx=loaded/0 CreateFileMapping=ok/0 MapViewOfFile(whole)=ok/0
+q1440.data.size_100000.IMAGE_RESOURCE	OK	0x00000000	-	LoadLibraryEx=loaded/0 CreateFileMapping=ok/0 MapViewOfFile(whole)=ok/0
+q1440.data.size_100000.none	OK	0x00000000	-	LoadLibraryEx=loaded/0 CreateFileMapping=ok/0 MapViewOfFile(whole)=ok/0
+q1440.data.size_100000.DATAFILE_EXCLUSIVE	OK	0x00000000	-	LoadLibraryEx=loaded/0 CreateFileMapping=ok/0 MapViewOfFile(whole)=ok/0
+q1440.data.size_7FFF0000.DATAFILE	OK	0x00000000	-	LoadLibraryEx=NULL/8 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_7FFF0000.IMAGE_RESOURCE	OK	0x00000000	-	LoadLibraryEx=loaded/0 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_7FFF0000.none	OK	0x00000000	-	LoadLibraryEx=loaded/0 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_7FFF0000.DATAFILE_EXCLUSIVE	OK	0x00000000	-	LoadLibraryEx=NULL/8 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_C0000000.DATAFILE	OK	0x00000000	-	LoadLibraryEx=NULL/8 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_C0000000.IMAGE_RESOURCE	OK	0x00000000	-	LoadLibraryEx=loaded/0 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_C0000000.none	OK	0x00000000	-	LoadLibraryEx=loaded/0 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_C0000000.DATAFILE_EXCLUSIVE	OK	0x00000000	-	LoadLibraryEx=NULL/8 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_FFFF0000.DATAFILE	OK	0x00000000	-	LoadLibraryEx=NULL/8 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_FFFF0000.IMAGE_RESOURCE	OK	0x00000000	-	LoadLibraryEx=loaded/0 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_FFFF0000.none	OK	0x00000000	-	LoadLibraryEx=loaded/0 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_FFFF0000.DATAFILE_EXCLUSIVE	OK	0x00000000	-	LoadLibraryEx=NULL/8 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_100000000.DATAFILE	OK	0x00000000	-	LoadLibraryEx=NULL/8 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_100000000.IMAGE_RESOURCE	OK	0x00000000	-	LoadLibraryEx=NULL/193 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_100000000.none	OK	0x00000000	-	LoadLibraryEx=NULL/193 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_100000000.DATAFILE_EXCLUSIVE	OK	0x00000000	-	LoadLibraryEx=NULL/8 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_100010000.DATAFILE	OK	0x00000000	-	LoadLibraryEx=NULL/8 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_100010000.IMAGE_RESOURCE	OK	0x00000000	-	LoadLibraryEx=NULL/193 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_100010000.none	OK	0x00000000	-	LoadLibraryEx=NULL/193 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.size_100010000.DATAFILE_EXCLUSIVE	OK	0x00000000	-	LoadLibraryEx=NULL/8 CreateFileMapping=ok/0 MapViewOfFile(whole)=NULL/8
+q1440.data.end	INFO	-	-	starts=1
+q1440.r8.control_word_53_bits	OK	0x00000000	-	 7^250.3=00000000 6BD9A6A0BDEC5F5A 10^300=00000000 7E37E43C8800759C 1.05^30=00000000 401149AB4311DFEE 2^0.5=00000000 3FF6A09E667F3BCD 10^-5=00000000 3EE4F8B588E368F1 1^1e+07=00000000 4005BF0A790CE6F2 0.1^3=00000000 3F50624DD2F1A9FD dec11=4028B0FCD32F666F dec12=3FF3C0CA428C51F2 dec13=3FBF9ADD3746E984 dec14=3F8948B0F905879C dec15=3F543A272D9E0617 dec16=3F202E85BE1804DF dec17=3EE9E40930266E32 dec18=3EB4B66DC01EBE8E dec19=3E8091F1667EFED8 dec20=3E4A831BD73197C0 dec21=3E1535AFDF5ADFCD dec22=3DE0F7BFE5E24CA4 dec23=3DAB25FFD636E107 dec24=3D75B7FFDE924D9F dec25=3D415FFFE541D7B2 dec26=3D0BCCCCA202F2B6 dec27=3CD63D70819BF55F dec28=3CA1CAC067AFF77F
+q1440.r8.control_word_24_bits	OK	0x00000000	-	 7^250.3=00000000 6BD9A6A0BDEC5F5A 10^300=00000000 7E37E43C8800759C 1.05^30=00000000 401149AB4311DFEE 2^0.5=00000000 3FF6A09E667F3BCD 10^-5=00000000 3EE4F8B588E368F1 1^1e+07=00000000 4005BF0A790CE6F2 0.1^3=00000000 3F50624DD2F1A9FD dec11=4028B0FCD32F666F dec12=3FF3C0CA428C51F2 dec13=3FBF9ADD3746E984 dec14=3F8948B0F905879C dec15=3F543A272D9E0617 dec16=3F202E85BE1804DF dec17=3EE9E40930266E32 dec18=3EB4B66DC01EBE8E dec19=3E8091F1667EFED8 dec20=3E4A831BD73197C0 dec21=3E1535AFDF5ADFCD dec22=3DE0F7BFE5E24CA4 dec23=3DAB25FFD636E107 dec24=3D75B7FFDE924D9F dec25=3D415FFFE541D7B2 dec26=3D0BCCCCA202F2B6 dec27=3CD63D70819BF55F dec28=3CA1CAC067AFF77F
+q1440.r8.control_word_64_bits	OK	0x00000000	-	 7^250.3=00000000 6BD9A6A0BDEC5F5A 10^300=00000000 7E37E43C8800759C 1.05^30=00000000 401149AB4311DFEE 2^0.5=00000000 3FF6A09E667F3BCD 10^-5=00000000 3EE4F8B588E368F1 1^1e+07=00000000 4005BF0A790CE6F2 0.1^3=00000000 3F50624DD2F1A9FD dec11=4028B0FCD32F666F dec12=3FF3C0CA428C51F2 dec13=3FBF9ADD3746E984 dec14=3F8948B0F905879C dec15=3F543A272D9E0617 dec16=3F202E85BE1804DF dec17=3EE9E40930266E32 dec18=3EB4B66DC01EBE8E dec19=3E8091F1667EFED8 dec20=3E4A831BD73197C0 dec21=3E1535AFDF5ADFCD dec22=3DE0F7BFE5E24CA4 dec23=3DAB25FFD636E107 dec24=3D75B7FFDE924D9F dec25=3D415FFFE541D7B2 dec26=3D0BCCCCA202F2B6 dec27=3CD63D70819BF55F dec28=3CA1CAC067AFF77F
+q1440.r8.end	INFO	-	-	starts=1
+q1440.full.RegSetValueEx_96_MB.room	OK	0x00000000	-	0
+q1440.full.RegSetValueEx_96_MB.no_room	OK	0x00000000	-	0
+q1440.full.CreateDIBPatternBrushPt_100_MB.room	OK	0x00000000	-	NULL/0
+q1440.full.CreateDIBPatternBrushPt_100_MB.no_room	OK	0x00000000	-	NULL/0
+q1440.full.SetWindowTextA_96_MB.EDIT.room	OK	0x00000000	-	 SetWindowTextA=yes length afterwards=100663295
+q1440.full.SetWindowTextA_96_MB.EDIT.no_room	OK	0x00000000	-	 SetWindowTextA=yes length afterwards=0
+q1440.full.SetWindowTextA_96_MB.STATIC.room	OK	0x00000000	-	 SetWindowTextA=yes length afterwards=0
+q1440.full.SetWindowTextA_96_MB.STATIC.no_room	OK	0x00000000	-	 SetWindowTextA=yes length afterwards=0
+q1440.full.SetEnvironmentVariableA_96_MB.room	OK	0x00000000	-	 SetEnvironmentVariableA=no/206 length afterwards=0
+q1440.full.SetEnvironmentVariableA_96_MB.no_room	OK	0x00000000	-	 SetEnvironmentVariableA=no/206 length afterwards=0
+q1440.full.SetEnvironmentVariableW_96_MB.room	OK	0x00000000	-	 SetEnvironmentVariableW(48M characters)=yes length afterwards=50331648
+q1440.full.LoadLibraryA_winmm.no_room	OK	0x00000000	-	NULL/8
+q1440.full.LoadLibraryA_winmm.no_room_datafile	OK	0x00000000	-	NULL/8
+q1440.full.LoadLibraryA_three_dlls.4_MB_pieces_left	OK	0x00000000	-	 winmm.dll=loaded/0 setupapi.dll=NULL/8 mfplat.dll=loaded/0
+q1440.full.end	INFO	-	-	starts=15

@@ -1,0 +1,11 @@
+q1440.run.wave_1150_go_afunix_acceptex.fail_02
+q1440.run.wave_1150_go_afunix_acceptex.fail_03
+q1440.run.wave_1150_go_afunix_acceptex.fail_04
+q1440.run.wave_1307_ntdll_conformance
+q1440.run.wave_1307_ntdll_conformance.fail_04
+q1440.run.wave_1307_ntdll_conformance.fail_05
+q1440.run.wave_1307_ntdll_conformance.fail_06
+q1440.run.wave_1307_ntdll_conformance.fail_07
+q1440.run.wave_1345_winstack_livegame_regressions.fail_02
+q1440.run.wave_1345_winstack_livegame_regressions.fail_03
+q1440.run.wave_1345_winstack_livegame_regressions.fail_05

@@ -1,0 +1,919 @@
+#oracle v2 suite=q1440crt8 ptr=8 groups=12
+q1440.open.none.msvcrt.fopen.W	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt.fopen.A	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt.fopen.R	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt.fopen.rnn	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt.fopen.rnc	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt.fopen.rSS	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt.fopen.rRR	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt.fopen.rU	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt.fopen.ww	OK	0x00000000	-	opened errno=77 size=0 fread=0 [] errno=77 handler=0
+q1440.open.none.msvcrt.fopen.rbt	OK	0x00000000	-	opened errno=77 size=12 fread=12 [616263640D0A6566] errno=77 handler=0
+q1440.open.none.msvcrt.fopen.rtb	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt.fopen.rcn	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt.fopen.r	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfopen.W	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._wfopen.A	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._wfopen.R	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._wfopen.rnn	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfopen.rnc	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfopen.rSS	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfopen.rRR	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfopen.rU	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._wfopen.ww	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._wfopen.rbt	OK	0x00000000	-	opened errno=77 size=12 fread=12 [616263640D0A6566] errno=77 handler=0
+q1440.open.none.msvcrt._wfopen.rtb	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfopen.rcn	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfopen.r	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt.fopen_s.W	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt.fopen_s.A	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt.fopen_s.R	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt.fopen_s.rnn	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt.fopen_s.rnc	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt.fopen_s.rSS	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt.fopen_s.rRR	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt.fopen_s.rU	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt.fopen_s.ww	OK	0x00000000	-	opened result=0 errno=77 size=0 fread=0 [] errno=77 handler=0
+q1440.open.none.msvcrt.fopen_s.rbt	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=12 [616263640D0A6566] errno=77 handler=0
+q1440.open.none.msvcrt.fopen_s.rtb	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt.fopen_s.rcn	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt.fopen_s.r	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfopen_s.W	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._wfopen_s.A	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._wfopen_s.R	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._wfopen_s.rnn	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfopen_s.rnc	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfopen_s.rSS	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfopen_s.rRR	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfopen_s.rU	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._wfopen_s.ww	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._wfopen_s.rbt	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=12 [616263640D0A6566] errno=77 handler=0
+q1440.open.none.msvcrt._wfopen_s.rtb	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfopen_s.rcn	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfopen_s.r	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._fsopen.W	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._fsopen.A	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._fsopen.R	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._fsopen.rnn	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._fsopen.rnc	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._fsopen.rSS	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._fsopen.rRR	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._fsopen.rU	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._fsopen.ww	OK	0x00000000	-	opened errno=77 size=0 fread=0 [] errno=77 handler=0
+q1440.open.none.msvcrt._fsopen.rbt	OK	0x00000000	-	opened errno=77 size=12 fread=12 [616263640D0A6566] errno=77 handler=0
+q1440.open.none.msvcrt._fsopen.rtb	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._fsopen.rcn	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._fsopen.r	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfsopen.W	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._wfsopen.A	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._wfsopen.R	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._wfsopen.rnn	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfsopen.rnc	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfsopen.rSS	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfsopen.rRR	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfsopen.rU	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._wfsopen.ww	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=0
+q1440.open.none.msvcrt._wfsopen.rbt	OK	0x00000000	-	opened errno=77 size=12 fread=12 [616263640D0A6566] errno=77 handler=0
+q1440.open.none.msvcrt._wfsopen.rtb	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfsopen.rcn	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt._wfsopen.r	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.msvcrt.end	INFO	-	-	starts=1
+q1440.open.handler.ucrtbase.fopen.W	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen.A	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen.R	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen.rnn	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen.rnc	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen.rSS	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen.rRR	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen.rU	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen.ww	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen.rbt	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen.rtb	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen.rcn	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen.r	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.handler.ucrtbase._wfopen.W	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen.A	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen.R	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen.rnn	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen.rnc	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen.rSS	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen.rRR	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen.rU	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen.ww	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen.rbt	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen.rtb	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen.rcn	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen.r	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.handler.ucrtbase.fopen_s.W	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen_s.A	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen_s.R	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen_s.rnn	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen_s.rnc	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen_s.rSS	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen_s.rRR	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen_s.rU	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen_s.ww	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen_s.rbt	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen_s.rtb	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen_s.rcn	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase.fopen_s.r	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.handler.ucrtbase._wfopen_s.W	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen_s.A	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen_s.R	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen_s.rnn	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen_s.rnc	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen_s.rSS	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen_s.rRR	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen_s.rU	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen_s.ww	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen_s.rbt	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen_s.rtb	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen_s.rcn	OK	0x00000000	-	NULL result=22 errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfopen_s.r	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.handler.ucrtbase._fsopen.W	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._fsopen.A	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._fsopen.R	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._fsopen.rnn	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._fsopen.rnc	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._fsopen.rSS	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._fsopen.rRR	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._fsopen.rU	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._fsopen.ww	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._fsopen.rbt	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._fsopen.rtb	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._fsopen.rcn	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._fsopen.r	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.handler.ucrtbase._wfsopen.W	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfsopen.A	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfsopen.R	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfsopen.rnn	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfsopen.rnc	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfsopen.rSS	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfsopen.rRR	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfsopen.rU	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfsopen.ww	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfsopen.rbt	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfsopen.rtb	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfsopen.rcn	OK	0x00000000	-	NULL errno=22 size=12 errno=77 handler=1
+q1440.open.handler.ucrtbase._wfsopen.r	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.handler.ucrtbase.end	INFO	-	-	starts=1
+q1440.open.none.ucrtbase.fopen.W	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen.A	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen.R	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen.rnn	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen.rnc	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen.rSS	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen.rRR	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen.rU	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen.ww	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen.rbt	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen.rtb	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen.rcn	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen.r	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.ucrtbase._wfopen.W	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen.A	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen.R	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen.rnn	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen.rnc	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen.rSS	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen.rRR	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen.rU	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen.ww	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen.rbt	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen.rtb	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen.rcn	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen.r	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.ucrtbase.fopen_s.W	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen_s.A	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen_s.R	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen_s.rnn	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen_s.rnc	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen_s.rSS	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen_s.rRR	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen_s.rU	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen_s.ww	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen_s.rbt	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen_s.rtb	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen_s.rcn	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase.fopen_s.r	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.ucrtbase._wfopen_s.W	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen_s.A	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen_s.R	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen_s.rnn	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen_s.rnc	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen_s.rSS	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen_s.rRR	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen_s.rU	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen_s.ww	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen_s.rbt	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen_s.rtb	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen_s.rcn	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfopen_s.r	OK	0x00000000	-	opened result=0 errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.ucrtbase._fsopen.W	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._fsopen.A	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._fsopen.R	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._fsopen.rnn	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._fsopen.rnc	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._fsopen.rSS	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._fsopen.rRR	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._fsopen.rU	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._fsopen.ww	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._fsopen.rbt	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._fsopen.rtb	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._fsopen.rcn	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._fsopen.r	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.ucrtbase._wfsopen.W	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfsopen.A	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfsopen.R	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfsopen.rnn	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfsopen.rnc	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfsopen.rSS	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfsopen.rRR	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfsopen.rU	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfsopen.ww	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfsopen.rbt	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfsopen.rtb	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfsopen.rcn	CRASH:C0000409	-	-	-
+q1440.open.none.ucrtbase._wfsopen.r	OK	0x00000000	-	opened errno=77 size=12 fread=10 [616263640A656667] errno=77 handler=0
+q1440.open.none.ucrtbase.end	INFO	-	-	starts=73
+q1440.wide.none.msvcrt.stream.U16TEXT.fgetc	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U16TEXT.fgetwc	OK	0x00000000	-	_setmode=4000; 25185 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U16TEXT.fgets	OK	0x00000000	-	_setmode=4000; NULL [55555555555555555555] errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U16TEXT.fgetws	OK	0x00000000	-	_setmode=4000; yes [616263640D0A656667680D0A00005555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U16TEXT.fread	OK	0x00000000	-	_setmode=4000; 6 [616263640D0A5555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U16TEXT.ungetc	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U16TEXT.fputs	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U16TEXT.fputws	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U16TEXT.fputc	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U16TEXT.fputwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U16TEXT.fwrite	OK	0x00000000	-	_setmode=4000; 4 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U16TEXT.fread_odd	OK	0x00000000	-	_setmode=4000; 5 [616263640D555555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U16TEXT.fwrite_odd	OK	0x00000000	-	_setmode=4000; 3 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.descriptor.U16TEXT	OK	0x00000000	-	 _setmode=4000 _setmode=10000 _read(6)=6 [616263640D0A5555] _write(4)=4 errno=77 _setmode(TEXT)=10000 _setmode(BINARY)=4000 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.descriptor.U16TEXT._read_odd	OK	0x00000000	-	 _read(5)=-1 [5555555555555555] errno=22 handler=0
+q1440.wide.none.msvcrt.descriptor.U16TEXT._write_odd	OK	0x00000000	-	 _write(3)=-1 errno=22 handler=0
+q1440.wide.none.msvcrt.stream.U8TEXT.fgetc	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U8TEXT.fgetwc	OK	0x00000000	-	_setmode=4000; 97 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U8TEXT.fgets	OK	0x00000000	-	_setmode=4000; NULL [55555555555555555555] errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U8TEXT.fgetws	OK	0x00000000	-	_setmode=4000; yes [61006200630064000A00000055555555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U8TEXT.fread	OK	0x00000000	-	_setmode=4000; 6 [6100620063005555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U8TEXT.ungetc	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U8TEXT.fputs	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U8TEXT.fputws	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U8TEXT.fputc	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U8TEXT.fputwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U8TEXT.fwrite	OK	0x00000000	-	_setmode=4000; 4 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U8TEXT.fread_odd	OK	0x00000000	-	_setmode=4000; 5 [7800000079555555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.U8TEXT.fwrite_odd	OK	0x00000000	-	_setmode=4000; 3 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.descriptor.U8TEXT	OK	0x00000000	-	 _setmode=4000 _setmode=10000 _read(6)=-1 [7800000079005555] _write(4)=4 errno=22 _setmode(TEXT)=10000 _setmode(BINARY)=4000 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.descriptor.U8TEXT._read_odd	OK	0x00000000	-	 _read(5)=-1 [5555555555555555] errno=22 handler=0
+q1440.wide.none.msvcrt.descriptor.U8TEXT._write_odd	OK	0x00000000	-	 _write(3)=-1 errno=22 handler=0
+q1440.wide.none.msvcrt.stream.WTEXT.fgetc	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.WTEXT.fgetwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.WTEXT.fgets	OK	0x00000000	-	_setmode=4000; NULL [55555555555555555555] errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.WTEXT.fgetws	OK	0x00000000	-	_setmode=4000; yes [780079007879006667680D0A00005555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.WTEXT.fread	OK	0x00000000	-	_setmode=4000; 6 [7800790078795555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.WTEXT.ungetc	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.WTEXT.fputs	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.WTEXT.fputws	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.WTEXT.fputc	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.WTEXT.fputwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.WTEXT.fwrite	OK	0x00000000	-	_setmode=4000; 4 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.WTEXT.fread_odd	OK	0x00000000	-	_setmode=4000; 5 [780079000D555555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.WTEXT.fwrite_odd	OK	0x00000000	-	_setmode=4000; 3 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.descriptor.WTEXT	OK	0x00000000	-	 _setmode=4000 _setmode=10000 _read(6)=6 [780079000D0A5555] _write(4)=4 errno=77 _setmode(TEXT)=10000 _setmode(BINARY)=4000 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.descriptor.WTEXT._read_odd	OK	0x00000000	-	 _read(5)=-1 [5555555555555555] errno=22 handler=0
+q1440.wide.none.msvcrt.descriptor.WTEXT._write_odd	OK	0x00000000	-	 _write(3)=-1 errno=22 handler=0
+q1440.wide.none.msvcrt.stream.TEXT.fgetc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.TEXT.fgetwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.TEXT.fgets	OK	0x00000000	-	_setmode=4000; yes [780079000A0055555555] errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.TEXT.fgetws	OK	0x00000000	-	_setmode=4000; yes [78000000790000000A00000055555555] errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.TEXT.fread	OK	0x00000000	-	_setmode=4000; 6 [780079000A785555] errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.TEXT.ungetc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.TEXT.fputs	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.TEXT.fputws	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.TEXT.fputc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.TEXT.fputwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.TEXT.fwrite	OK	0x00000000	-	_setmode=4000; 4 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.TEXT.fread_odd	OK	0x00000000	-	_setmode=4000; 5 [780079000A555555] errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.TEXT.fwrite_odd	OK	0x00000000	-	_setmode=4000; 3 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.descriptor.TEXT	OK	0x00000000	-	 _setmode=4000 _setmode=4000 _read(6)=5 [780079000A0A5555] _write(4)=4 errno=77 _setmode(TEXT)=4000 _setmode(BINARY)=4000 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.descriptor.TEXT._read_odd	OK	0x00000000	-	 _read(5)=4 [780079000D555555] errno=77 handler=0
+q1440.wide.none.msvcrt.descriptor.TEXT._write_odd	OK	0x00000000	-	 _write(3)=3 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.BINARY.fgetc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.BINARY.fgetwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.BINARY.fgets	OK	0x00000000	-	_setmode=4000; yes [780079000D0A00555555] errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.BINARY.fgetws	OK	0x00000000	-	_setmode=4000; yes [780079000D0A780079000D0A00005555] errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.BINARY.fread	OK	0x00000000	-	_setmode=4000; 6 [780079000D0A5555] errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.BINARY.ungetc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.BINARY.fputs	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.BINARY.fputws	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.BINARY.fputc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.BINARY.fputwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.BINARY.fwrite	OK	0x00000000	-	_setmode=4000; 4 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.BINARY.fread_odd	OK	0x00000000	-	_setmode=4000; 5 [780079000D555555] errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.stream.BINARY.fwrite_odd	OK	0x00000000	-	_setmode=4000; 3 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.descriptor.BINARY	OK	0x00000000	-	 _setmode=4000 _setmode=8000 _read(6)=6 [780079000D0A5555] _write(4)=4 errno=77 _setmode(TEXT)=8000 _setmode(BINARY)=4000 size=12 errno=77 handler=0
+q1440.wide.none.msvcrt.descriptor.BINARY._read_odd	OK	0x00000000	-	 _read(5)=5 [780079000D555555] errno=77 handler=0
+q1440.wide.none.msvcrt.descriptor.BINARY._write_odd	OK	0x00000000	-	 _write(3)=3 errno=77 handler=0
+q1440.wide.none.msvcrt._open_with_4000	OK	0x00000000	-	fd=yes _setmode(BINARY)=4000 errno=77 handler=0
+q1440.wide.none.msvcrt._open_with_8000	OK	0x00000000	-	fd=yes _setmode(BINARY)=8000 errno=77 handler=0
+q1440.wide.none.msvcrt._open_with_10000	OK	0x00000000	-	fd=yes _setmode(BINARY)=4000 errno=77 handler=0
+q1440.wide.none.msvcrt._open_with_20000	OK	0x00000000	-	fd=yes _setmode(BINARY)=10000 errno=77 handler=0
+q1440.wide.none.msvcrt._open_with_40000	OK	0x00000000	-	fd=yes _setmode(BINARY)=10000 errno=77 handler=0
+q1440.wide.none.msvcrt.end	INFO	-	-	starts=1
+q1440.wide.handler.ucrtbase.stream.U16TEXT.fgetc	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=1
+q1440.wide.handler.ucrtbase.stream.U16TEXT.fgetwc	OK	0x00000000	-	_setmode=4000; 25185 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.U16TEXT.fgets	OK	0x00000000	-	_setmode=4000; NULL [55555555555555555555] errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=1
+q1440.wide.handler.ucrtbase.stream.U16TEXT.fgetws	OK	0x00000000	-	_setmode=4000; yes [616263640D0A656667680D0A00005555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.U16TEXT.fread	OK	0x00000000	-	_setmode=4000; 6 [616263640D0A5555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.U16TEXT.ungetc	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=1
+q1440.wide.handler.ucrtbase.stream.U16TEXT.fputs	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=1
+q1440.wide.handler.ucrtbase.stream.U16TEXT.fputws	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.U16TEXT.fputc	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=1
+q1440.wide.handler.ucrtbase.stream.U16TEXT.fputwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.U16TEXT.fwrite	OK	0x00000000	-	_setmode=4000; 4 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.U16TEXT.fread_odd	OK	0x00000000	-	_setmode=4000; 5 [616263640D555555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.U16TEXT.fwrite_odd	OK	0x00000000	-	_setmode=4000; 3 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.descriptor.U16TEXT	OK	0x00000000	-	 _setmode=4000 _setmode=10000 _read(6)=6 [616263640D0A5555] _write(4)=4 errno=77 _setmode(TEXT)=10000 _setmode(BINARY)=4000 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.descriptor.U16TEXT._read_odd	OK	0x00000000	-	 _read(5)=-1 [5555555555555555] errno=22 handler=1
+q1440.wide.handler.ucrtbase.descriptor.U16TEXT._write_odd	OK	0x00000000	-	 _write(3)=-1 errno=22 handler=1
+q1440.wide.handler.ucrtbase.stream.U8TEXT.fgetc	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=1
+q1440.wide.handler.ucrtbase.stream.U8TEXT.fgetwc	OK	0x00000000	-	_setmode=4000; 97 errno=77 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.U8TEXT.fgets	OK	0x00000000	-	_setmode=4000; NULL [55555555555555555555] errno=22 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=1
+q1440.wide.handler.ucrtbase.stream.U8TEXT.fgetws	OK	0x00000000	-	_setmode=4000; yes [61006200630064000A00000055555555] errno=77 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.U8TEXT.fread	OK	0x00000000	-	_setmode=4000; 6 [6100620063005555] errno=77 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.U8TEXT.ungetc	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=1
+q1440.wide.handler.ucrtbase.stream.U8TEXT.fputs	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=1
+q1440.wide.handler.ucrtbase.stream.U8TEXT.fputws	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.U8TEXT.fputc	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=1
+q1440.wide.handler.ucrtbase.stream.U8TEXT.fputwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.U8TEXT.fwrite	OK	0x00000000	-	_setmode=4000; 4 errno=77 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.U8TEXT.fread_odd	OK	0x00000000	-	_setmode=4000; 5 [7800000079555555] errno=77 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.U8TEXT.fwrite_odd	OK	0x00000000	-	_setmode=4000; 3 errno=77 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.descriptor.U8TEXT	OK	0x00000000	-	 _setmode=4000 _setmode=40000 _read(6)=-1 [7800000079005555] _write(4)=4 errno=22 _setmode(TEXT)=40000 _setmode(BINARY)=4000 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.descriptor.U8TEXT._read_odd	OK	0x00000000	-	 _read(5)=-1 [5555555555555555] errno=22 handler=1
+q1440.wide.handler.ucrtbase.descriptor.U8TEXT._write_odd	OK	0x00000000	-	 _write(3)=-1 errno=22 handler=1
+q1440.wide.handler.ucrtbase.stream.WTEXT.fgetc	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=1
+q1440.wide.handler.ucrtbase.stream.WTEXT.fgetwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.WTEXT.fgets	OK	0x00000000	-	_setmode=4000; NULL [55555555555555555555] errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=1
+q1440.wide.handler.ucrtbase.stream.WTEXT.fgetws	OK	0x00000000	-	_setmode=4000; yes [780079007879006667680D0A00005555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.WTEXT.fread	OK	0x00000000	-	_setmode=4000; 6 [7800790078795555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.WTEXT.ungetc	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=1
+q1440.wide.handler.ucrtbase.stream.WTEXT.fputs	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=1
+q1440.wide.handler.ucrtbase.stream.WTEXT.fputws	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.WTEXT.fputc	OK	0x00000000	-	_setmode=4000; -1 errno=22 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=1
+q1440.wide.handler.ucrtbase.stream.WTEXT.fputwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.WTEXT.fwrite	OK	0x00000000	-	_setmode=4000; 4 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.WTEXT.fread_odd	OK	0x00000000	-	_setmode=4000; 5 [780079000D555555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.WTEXT.fwrite_odd	OK	0x00000000	-	_setmode=4000; 3 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.descriptor.WTEXT	OK	0x00000000	-	 _setmode=4000 _setmode=10000 _read(6)=6 [780079000D0A5555] _write(4)=4 errno=77 _setmode(TEXT)=10000 _setmode(BINARY)=4000 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.descriptor.WTEXT._read_odd	OK	0x00000000	-	 _read(5)=-1 [5555555555555555] errno=22 handler=1
+q1440.wide.handler.ucrtbase.descriptor.WTEXT._write_odd	OK	0x00000000	-	 _write(3)=-1 errno=22 handler=1
+q1440.wide.handler.ucrtbase.stream.TEXT.fgetc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.TEXT.fgetwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.TEXT.fgets	OK	0x00000000	-	_setmode=4000; yes [780079000A0055555555] errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.TEXT.fgetws	OK	0x00000000	-	_setmode=4000; yes [78000000790000000A00000055555555] errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.TEXT.fread	OK	0x00000000	-	_setmode=4000; 6 [780079000A785555] errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.TEXT.ungetc	OK	0x00000000	-	_setmode=4000; -1 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.TEXT.fputs	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.TEXT.fputws	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.TEXT.fputc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.TEXT.fputwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.TEXT.fwrite	OK	0x00000000	-	_setmode=4000; 4 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.TEXT.fread_odd	OK	0x00000000	-	_setmode=4000; 5 [780079000A555555] errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.TEXT.fwrite_odd	OK	0x00000000	-	_setmode=4000; 3 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.descriptor.TEXT	OK	0x00000000	-	 _setmode=4000 _setmode=4000 _read(6)=5 [780079000A0A5555] _write(4)=4 errno=77 _setmode(TEXT)=4000 _setmode(BINARY)=4000 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.descriptor.TEXT._read_odd	OK	0x00000000	-	 _read(5)=4 [780079000D555555] errno=77 handler=0
+q1440.wide.handler.ucrtbase.descriptor.TEXT._write_odd	OK	0x00000000	-	 _write(3)=3 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.BINARY.fgetc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.BINARY.fgetwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.BINARY.fgets	OK	0x00000000	-	_setmode=4000; yes [780079000D0A00555555] errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.BINARY.fgetws	OK	0x00000000	-	_setmode=4000; yes [780079000D0A780079000D0A00005555] errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.BINARY.fread	OK	0x00000000	-	_setmode=4000; 6 [780079000D0A5555] errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.BINARY.ungetc	OK	0x00000000	-	_setmode=4000; -1 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.BINARY.fputs	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.BINARY.fputws	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.BINARY.fputc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.BINARY.fputwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.BINARY.fwrite	OK	0x00000000	-	_setmode=4000; 4 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.BINARY.fread_odd	OK	0x00000000	-	_setmode=4000; 5 [780079000D555555] errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.stream.BINARY.fwrite_odd	OK	0x00000000	-	_setmode=4000; 3 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.descriptor.BINARY	OK	0x00000000	-	 _setmode=4000 _setmode=8000 _read(6)=6 [780079000D0A5555] _write(4)=4 errno=77 _setmode(TEXT)=8000 _setmode(BINARY)=4000 size=12 errno=77 handler=0
+q1440.wide.handler.ucrtbase.descriptor.BINARY._read_odd	OK	0x00000000	-	 _read(5)=5 [780079000D555555] errno=77 handler=0
+q1440.wide.handler.ucrtbase.descriptor.BINARY._write_odd	OK	0x00000000	-	 _write(3)=3 errno=77 handler=0
+q1440.wide.handler.ucrtbase._open_with_4000	OK	0x00000000	-	fd=yes _setmode(BINARY)=4000 errno=77 handler=0
+q1440.wide.handler.ucrtbase._open_with_8000	OK	0x00000000	-	fd=yes _setmode(BINARY)=8000 errno=77 handler=0
+q1440.wide.handler.ucrtbase._open_with_10000	OK	0x00000000	-	fd=yes _setmode(BINARY)=4000 errno=77 handler=0
+q1440.wide.handler.ucrtbase._open_with_20000	OK	0x00000000	-	fd=yes _setmode(BINARY)=10000 errno=77 handler=0
+q1440.wide.handler.ucrtbase._open_with_40000	OK	0x00000000	-	fd=yes _setmode(BINARY)=40000 errno=77 handler=0
+q1440.wide.handler.ucrtbase.end	INFO	-	-	starts=1
+q1440.wide.none.ucrtbase.stream.U16TEXT.fgetc	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.stream.U16TEXT.fgetwc	OK	0x00000000	-	_setmode=4000; 25185 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.U16TEXT.fgets	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.stream.U16TEXT.fgetws	OK	0x00000000	-	_setmode=4000; yes [616263640D0A656667680D0A00005555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.U16TEXT.fread	OK	0x00000000	-	_setmode=4000; 6 [616263640D0A5555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.U16TEXT.ungetc	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.stream.U16TEXT.fputs	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.stream.U16TEXT.fputws	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.U16TEXT.fputc	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.stream.U16TEXT.fputwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.U16TEXT.fwrite	OK	0x00000000	-	_setmode=4000; 4 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.U16TEXT.fread_odd	OK	0x00000000	-	_setmode=4000; 5 [616263640D555555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.U16TEXT.fwrite_odd	OK	0x00000000	-	_setmode=4000; 3 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.descriptor.U16TEXT	OK	0x00000000	-	 _setmode=4000 _setmode=10000 _read(6)=6 [616263640D0A5555] _write(4)=4 errno=77 _setmode(TEXT)=10000 _setmode(BINARY)=4000 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.descriptor.U16TEXT._read_odd	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.descriptor.U16TEXT._write_odd	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.stream.U8TEXT.fgetc	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.stream.U8TEXT.fgetwc	OK	0x00000000	-	_setmode=4000; 97 errno=77 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.U8TEXT.fgets	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.stream.U8TEXT.fgetws	OK	0x00000000	-	_setmode=4000; yes [61006200630064000A00000055555555] errno=77 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.U8TEXT.fread	OK	0x00000000	-	_setmode=4000; 6 [6100620063005555] errno=77 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.U8TEXT.ungetc	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.stream.U8TEXT.fputs	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.stream.U8TEXT.fputws	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.U8TEXT.fputc	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.stream.U8TEXT.fputwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.U8TEXT.fwrite	OK	0x00000000	-	_setmode=4000; 4 errno=77 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.U8TEXT.fread_odd	OK	0x00000000	-	_setmode=4000; 5 [6100620063555555] errno=77 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.U8TEXT.fwrite_odd	OK	0x00000000	-	_setmode=4000; 3 errno=77 ferror=0 _setmode(TEXT)=40000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.descriptor.U8TEXT	OK	0x00000000	-	 _setmode=4000 _setmode=40000 _read(6)=-1 [6100620063005555] _write(4)=4 errno=22 _setmode(TEXT)=40000 _setmode(BINARY)=4000 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.descriptor.U8TEXT._read_odd	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.descriptor.U8TEXT._write_odd	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.stream.WTEXT.fgetc	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.stream.WTEXT.fgetwc	OK	0x00000000	-	_setmode=4000; 25185 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.WTEXT.fgets	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.stream.WTEXT.fgetws	OK	0x00000000	-	_setmode=4000; yes [616263640D0A656667680D0A00005555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.WTEXT.fread	OK	0x00000000	-	_setmode=4000; 6 [616263640D0A5555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.WTEXT.ungetc	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.stream.WTEXT.fputs	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.stream.WTEXT.fputws	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.WTEXT.fputc	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.stream.WTEXT.fputwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.WTEXT.fwrite	OK	0x00000000	-	_setmode=4000; 4 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.WTEXT.fread_odd	OK	0x00000000	-	_setmode=4000; 5 [616263640D555555] errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.WTEXT.fwrite_odd	OK	0x00000000	-	_setmode=4000; 3 errno=77 ferror=0 _setmode(TEXT)=10000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.descriptor.WTEXT	OK	0x00000000	-	 _setmode=4000 _setmode=10000 _read(6)=6 [616263640D0A5555] _write(4)=4 errno=77 _setmode(TEXT)=10000 _setmode(BINARY)=4000 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.descriptor.WTEXT._read_odd	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.descriptor.WTEXT._write_odd	CRASH:C0000409	-	-	-
+q1440.wide.none.ucrtbase.stream.TEXT.fgetc	OK	0x00000000	-	_setmode=4000; 97 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.TEXT.fgetwc	OK	0x00000000	-	_setmode=4000; 97 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.TEXT.fgets	OK	0x00000000	-	_setmode=4000; yes [616263640A0055555555] errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.TEXT.fgetws	OK	0x00000000	-	_setmode=4000; yes [61006200630064000A00000055555555] errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.TEXT.fread	OK	0x00000000	-	_setmode=4000; 6 [616263640A655555] errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.TEXT.ungetc	OK	0x00000000	-	_setmode=4000; -1 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.TEXT.fputs	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.TEXT.fputws	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.TEXT.fputc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.TEXT.fputwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.TEXT.fwrite	OK	0x00000000	-	_setmode=4000; 4 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.TEXT.fread_odd	OK	0x00000000	-	_setmode=4000; 5 [616263640A555555] errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.TEXT.fwrite_odd	OK	0x00000000	-	_setmode=4000; 3 errno=77 ferror=0 _setmode(TEXT)=4000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.descriptor.TEXT	OK	0x00000000	-	 _setmode=4000 _setmode=4000 _read(6)=5 [616263640A0A5555] _write(4)=4 errno=77 _setmode(TEXT)=4000 _setmode(BINARY)=4000 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.descriptor.TEXT._read_odd	OK	0x00000000	-	 _read(5)=4 [616263640D555555] errno=77 handler=0
+q1440.wide.none.ucrtbase.descriptor.TEXT._write_odd	OK	0x00000000	-	 _write(3)=3 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.BINARY.fgetc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.BINARY.fgetwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.BINARY.fgets	OK	0x00000000	-	_setmode=4000; yes [780079640D0A00555555] errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.BINARY.fgetws	OK	0x00000000	-	_setmode=4000; yes [780079640D0A656667680D0A00005555] errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.BINARY.fread	OK	0x00000000	-	_setmode=4000; 6 [780079640D0A5555] errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.BINARY.ungetc	OK	0x00000000	-	_setmode=4000; -1 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.BINARY.fputs	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.BINARY.fputws	OK	0x00000000	-	_setmode=4000; 0 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.BINARY.fputc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.BINARY.fputwc	OK	0x00000000	-	_setmode=4000; 120 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.BINARY.fwrite	OK	0x00000000	-	_setmode=4000; 4 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.BINARY.fread_odd	OK	0x00000000	-	_setmode=4000; 5 [780079000D555555] errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.stream.BINARY.fwrite_odd	OK	0x00000000	-	_setmode=4000; 3 errno=77 ferror=0 _setmode(TEXT)=8000 fclose=0 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.descriptor.BINARY	OK	0x00000000	-	 _setmode=4000 _setmode=8000 _read(6)=6 [780079000D0A5555] _write(4)=4 errno=77 _setmode(TEXT)=8000 _setmode(BINARY)=4000 size=12 errno=77 handler=0
+q1440.wide.none.ucrtbase.descriptor.BINARY._read_odd	OK	0x00000000	-	 _read(5)=5 [780079000D555555] errno=77 handler=0
+q1440.wide.none.ucrtbase.descriptor.BINARY._write_odd	OK	0x00000000	-	 _write(3)=3 errno=77 handler=0
+q1440.wide.none.ucrtbase._open_with_4000	OK	0x00000000	-	fd=yes _setmode(BINARY)=4000 errno=77 handler=0
+q1440.wide.none.ucrtbase._open_with_8000	OK	0x00000000	-	fd=yes _setmode(BINARY)=8000 errno=77 handler=0
+q1440.wide.none.ucrtbase._open_with_10000	OK	0x00000000	-	fd=yes _setmode(BINARY)=4000 errno=77 handler=0
+q1440.wide.none.ucrtbase._open_with_20000	OK	0x00000000	-	fd=yes _setmode(BINARY)=10000 errno=77 handler=0
+q1440.wide.none.ucrtbase._open_with_40000	OK	0x00000000	-	fd=yes _setmode(BINARY)=40000 errno=77 handler=0
+q1440.wide.none.ucrtbase.end	INFO	-	-	starts=22
+q1440.misc.none.msvcrt._access(file,1)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.none.msvcrt._waccess(file,1)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.none.msvcrt._access_s(file,1)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.none.msvcrt._waccess_s(file,1)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.none.msvcrt._access(missing,1)	OK	0x00000000	-	-1 [616200] errno=2 handler=0
+q1440.misc.none.msvcrt._access(folder,1)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.none.msvcrt._access(file,3)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.none.msvcrt._access(file,5)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.none.msvcrt._access(file,7)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.none.msvcrt._waccess(file,8)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.none.msvcrt._access_s(file,8)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.none.msvcrt._waccess_s(file,8)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.none.msvcrt.getenv_s(&r,b,0,name)	OK	0x00000000	-	22 [616200] errno=22 handler=0
+q1440.misc.none.msvcrt.getenv_s(&r,b,2,name)	OK	0x00000000	-	34 [006200] errno=77 handler=0
+q1440.misc.none.msvcrt.getenv_s(&r,NULL,5,name)	OK	0x00000000	-	22 [616200] errno=22 handler=0
+q1440.misc.none.msvcrt.getenv_s(&r,NULL,0,name)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.none.msvcrt.getenv_s(NULL,b,10,name)	OK	0x00000000	-	22 [616200] errno=22 handler=0
+q1440.misc.none.msvcrt.getenv_s(&r,b,10,NULL)	OK	0x00000000	-	0 [006200] errno=77 handler=0
+q1440.misc.none.msvcrt._wgetenv_s(&r,b,0,name)	OK	0x00000000	-	22 [616200] errno=22 handler=0
+q1440.misc.none.msvcrt._wgetenv_s(&r,b,2,name)	OK	0x00000000	-	34 [616200] errno=77 handler=0
+q1440.misc.none.msvcrt._wgetenv_s(&r,NULL,5,name)	OK	0x00000000	-	22 [616200] errno=22 handler=0
+q1440.misc.none.msvcrt._wgetenv_s(&r,NULL,0,name)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.none.msvcrt._wgetenv_s(NULL,b,10,name)	OK	0x00000000	-	22 [616200] errno=22 handler=0
+q1440.misc.none.msvcrt._wgetenv_s(&r,b,10,NULL)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.none.msvcrt._getdcwd(0,NULL,-1)	OK	0x00000000	-	set [616200] errno=77 handler=0
+q1440.misc.none.msvcrt._wgetdcwd(0,NULL,-1)	OK	0x00000000	-	set [616200] errno=77 handler=0
+q1440.misc.none.msvcrt._getdcwd(3,NULL,-1)	OK	0x00000000	-	set [616200] errno=77 handler=0
+q1440.misc.none.msvcrt._wgetcwd(NULL,-1)	OK	0x00000000	-	set [616200] errno=77 handler=0
+q1440.misc.none.msvcrt._chdrive(0)	OK	0x00000000	-	-1 [616200] errno=13 handler=0
+q1440.misc.none.msvcrt._chdrive(27)	OK	0x00000000	-	-1 [616200] errno=13 handler=0
+q1440.misc.none.msvcrt._chdrive(26)	OK	0x00000000	-	-1 [616200] errno=2 handler=0
+q1440.misc.none.msvcrt.end	INFO	-	-	starts=1
+q1440.misc.handler.ucrtbase._access(file,1)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase._waccess(file,1)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase._access_s(file,1)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase._waccess_s(file,1)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase._access(missing,1)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase._access(folder,1)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase._access(file,3)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase._access(file,5)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase._access(file,7)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase._waccess(file,8)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase._access_s(file,8)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase._waccess_s(file,8)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase.getenv_s(&r,b,0,name)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase.getenv_s(&r,b,2,name)	OK	0x00000000	-	34 [006200] errno=77 handler=0
+q1440.misc.handler.ucrtbase.getenv_s(&r,NULL,5,name)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase.getenv_s(&r,NULL,0,name)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.handler.ucrtbase.getenv_s(NULL,b,10,name)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase.getenv_s(&r,b,10,NULL)	OK	0x00000000	-	0 [006200] errno=77 handler=0
+q1440.misc.handler.ucrtbase._wgetenv_s(&r,b,0,name)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase._wgetenv_s(&r,b,2,name)	OK	0x00000000	-	34 [616200] errno=77 handler=0
+q1440.misc.handler.ucrtbase._wgetenv_s(&r,NULL,5,name)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase._wgetenv_s(&r,NULL,0,name)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.handler.ucrtbase._wgetenv_s(NULL,b,10,name)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase._wgetenv_s(&r,b,10,NULL)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.handler.ucrtbase._getdcwd(0,NULL,-1)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase._wgetdcwd(0,NULL,-1)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase._getdcwd(3,NULL,-1)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase._wgetcwd(NULL,-1)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.misc.handler.ucrtbase._chdrive(0)	OK	0x00000000	-	-1 [616200] errno=13 handler=1
+q1440.misc.handler.ucrtbase._chdrive(27)	OK	0x00000000	-	-1 [616200] errno=13 handler=1
+q1440.misc.handler.ucrtbase._chdrive(26)	OK	0x00000000	-	-1 [616200] errno=2 handler=0
+q1440.misc.handler.ucrtbase.end	INFO	-	-	starts=1
+q1440.misc.none.ucrtbase._access(file,1)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._waccess(file,1)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._access_s(file,1)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._waccess_s(file,1)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._access(missing,1)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._access(folder,1)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._access(file,3)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._access(file,5)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._access(file,7)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._waccess(file,8)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._access_s(file,8)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._waccess_s(file,8)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase.getenv_s(&r,b,0,name)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase.getenv_s(&r,b,2,name)	OK	0x00000000	-	34 [006200] errno=77 handler=0
+q1440.misc.none.ucrtbase.getenv_s(&r,NULL,5,name)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase.getenv_s(&r,NULL,0,name)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.none.ucrtbase.getenv_s(NULL,b,10,name)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase.getenv_s(&r,b,10,NULL)	OK	0x00000000	-	0 [006200] errno=77 handler=0
+q1440.misc.none.ucrtbase._wgetenv_s(&r,b,0,name)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._wgetenv_s(&r,b,2,name)	OK	0x00000000	-	34 [616200] errno=77 handler=0
+q1440.misc.none.ucrtbase._wgetenv_s(&r,NULL,5,name)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._wgetenv_s(&r,NULL,0,name)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.none.ucrtbase._wgetenv_s(NULL,b,10,name)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._wgetenv_s(&r,b,10,NULL)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.misc.none.ucrtbase._getdcwd(0,NULL,-1)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._wgetdcwd(0,NULL,-1)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._getdcwd(3,NULL,-1)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._wgetcwd(NULL,-1)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._chdrive(0)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._chdrive(27)	CRASH:C0000409	-	-	-
+q1440.misc.none.ucrtbase._chdrive(26)	OK	0x00000000	-	-1 [616200] errno=2 handler=0
+q1440.misc.none.ucrtbase.end	INFO	-	-	starts=25
+q1440.time.none.msvcrt.strftime.%a.wday=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%a.wday=0	OK	0x00000000	-	3 "Sun" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%a.wday=6	OK	0x00000000	-	3 "Sat" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%a.wday=7	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%a.wday=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%a.wday=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%A.wday=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%A.wday=0	OK	0x00000000	-	6 "Sunday" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%A.wday=6	OK	0x00000000	-	8 "Saturday" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%A.wday=7	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%A.wday=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%A.wday=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%w.wday=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%w.wday=0	OK	0x00000000	-	1 "0" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%w.wday=6	OK	0x00000000	-	1 "6" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%w.wday=7	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%w.wday=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%w.wday=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%b.mon=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%b.mon=0	OK	0x00000000	-	3 "Jan" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%b.mon=11	OK	0x00000000	-	3 "Dec" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%b.mon=12	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%b.mon=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%b.mon=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%B.mon=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%B.mon=0	OK	0x00000000	-	7 "January" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%B.mon=11	OK	0x00000000	-	8 "December" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%B.mon=12	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%B.mon=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%B.mon=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%m.mon=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%m.mon=0	OK	0x00000000	-	2 "01" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%m.mon=11	OK	0x00000000	-	2 "12" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%m.mon=12	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%m.mon=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%m.mon=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%H.hour=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%H.hour=0	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%H.hour=23	OK	0x00000000	-	2 "23" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%H.hour=24	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%H.hour=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%H.hour=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%I.hour=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%I.hour=0	OK	0x00000000	-	2 "12" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%I.hour=23	OK	0x00000000	-	2 "11" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%I.hour=24	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%I.hour=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%I.hour=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%p.hour=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%p.hour=0	OK	0x00000000	-	2 "AM" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%p.hour=23	OK	0x00000000	-	2 "PM" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%p.hour=24	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%p.hour=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%p.hour=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%M.min=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%M.min=0	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%M.min=59	OK	0x00000000	-	2 "59" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%M.min=60	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%M.min=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%M.min=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%S.sec=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%S.sec=60	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%S.sec=61	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%S.sec=59	OK	0x00000000	-	2 "59" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%S.sec=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%S.sec=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%d.mday=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%d.mday=0	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%d.mday=31	OK	0x00000000	-	2 "31" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%d.mday=32	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%d.mday=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%d.mday=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%j.yday=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%j.yday=0	OK	0x00000000	-	3 "001" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%j.yday=365	OK	0x00000000	-	3 "366" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%j.yday=366	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%j.yday=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%j.yday=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%U.yday=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%U.yday=0	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%U.yday=365	OK	0x00000000	-	2 "52" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%U.yday=366	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%U.yday=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%U.yday=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%U.wday=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%U.wday=0	OK	0x00000000	-	2 "01" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%U.wday=6	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%U.wday=7	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%U.wday=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%U.wday=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%W.yday=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%W.yday=0	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%W.yday=365	OK	0x00000000	-	2 "52" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%W.yday=366	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%W.yday=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%W.yday=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%Y.year=-1900	OK	0x00000000	-	4 "0000" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%Y.year=-1901	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%Y.year=8099	OK	0x00000000	-	4 "9999" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%Y.year=8100	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%Y.year=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%Y.year=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=0
+q1440.time.none.msvcrt.strftime.%y.year=-1900	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%y.year=-1901	OK	0x00000000	-	2 "0/" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%y.year=8099	OK	0x00000000	-	2 "99" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%y.year=8100	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%y.year=-2147483648	OK	0x00000000	-	2 ",(" errno=77 handler=0
+q1440.time.none.msvcrt.strftime.%y.year=2147483647	OK	0x00000000	-	2 "47" errno=77 handler=0
+q1440.time.none.msvcrt.end	INFO	-	-	starts=1
+q1440.time.handler.ucrtbase.strftime.%a.wday=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%a.wday=0	OK	0x00000000	-	3 "Sun" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%a.wday=6	OK	0x00000000	-	3 "Sat" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%a.wday=7	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%a.wday=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%a.wday=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%A.wday=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%A.wday=0	OK	0x00000000	-	6 "Sunday" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%A.wday=6	OK	0x00000000	-	8 "Saturday" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%A.wday=7	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%A.wday=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%A.wday=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%w.wday=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%w.wday=0	OK	0x00000000	-	1 "0" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%w.wday=6	OK	0x00000000	-	1 "6" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%w.wday=7	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%w.wday=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%w.wday=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%b.mon=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%b.mon=0	OK	0x00000000	-	3 "Jan" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%b.mon=11	OK	0x00000000	-	3 "Dec" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%b.mon=12	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%b.mon=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%b.mon=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%B.mon=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%B.mon=0	OK	0x00000000	-	7 "January" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%B.mon=11	OK	0x00000000	-	8 "December" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%B.mon=12	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%B.mon=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%B.mon=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%m.mon=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%m.mon=0	OK	0x00000000	-	2 "01" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%m.mon=11	OK	0x00000000	-	2 "12" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%m.mon=12	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%m.mon=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%m.mon=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%H.hour=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%H.hour=0	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%H.hour=23	OK	0x00000000	-	2 "23" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%H.hour=24	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%H.hour=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%H.hour=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%I.hour=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%I.hour=0	OK	0x00000000	-	2 "12" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%I.hour=23	OK	0x00000000	-	2 "11" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%I.hour=24	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%I.hour=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%I.hour=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%p.hour=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%p.hour=0	OK	0x00000000	-	2 "AM" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%p.hour=23	OK	0x00000000	-	2 "PM" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%p.hour=24	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%p.hour=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%p.hour=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%M.min=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%M.min=0	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%M.min=59	OK	0x00000000	-	2 "59" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%M.min=60	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%M.min=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%M.min=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%S.sec=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%S.sec=60	OK	0x00000000	-	2 "60" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%S.sec=61	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%S.sec=59	OK	0x00000000	-	2 "59" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%S.sec=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%S.sec=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%d.mday=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%d.mday=0	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%d.mday=31	OK	0x00000000	-	2 "31" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%d.mday=32	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%d.mday=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%d.mday=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%j.yday=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%j.yday=0	OK	0x00000000	-	3 "001" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%j.yday=365	OK	0x00000000	-	3 "366" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%j.yday=366	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%j.yday=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%j.yday=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%U.yday=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%U.yday=0	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%U.yday=365	OK	0x00000000	-	2 "52" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%U.yday=366	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%U.yday=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%U.yday=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%U.wday=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%U.wday=0	OK	0x00000000	-	2 "01" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%U.wday=6	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%U.wday=7	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%U.wday=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%U.wday=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%W.yday=-1	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%W.yday=0	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%W.yday=365	OK	0x00000000	-	2 "52" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%W.yday=366	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%W.yday=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%W.yday=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%Y.year=-1900	OK	0x00000000	-	4 "0000" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%Y.year=-1901	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%Y.year=8099	OK	0x00000000	-	4 "9999" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%Y.year=8100	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%Y.year=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%Y.year=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%y.year=-1900	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%y.year=-1901	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%y.year=8099	OK	0x00000000	-	2 "99" errno=77 handler=0
+q1440.time.handler.ucrtbase.strftime.%y.year=8100	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%y.year=-2147483648	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.strftime.%y.year=2147483647	OK	0x00000000	-	0 "" [0055] errno=22 handler=2
+q1440.time.handler.ucrtbase.end	INFO	-	-	starts=1
+q1440.time.none.ucrtbase.strftime.%a.wday=-1	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%a.wday=0	OK	0x00000000	-	3 "Sun" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%a.wday=6	OK	0x00000000	-	3 "Sat" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%a.wday=7	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%a.wday=-2147483648	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%a.wday=2147483647	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%A.wday=-1	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%A.wday=0	OK	0x00000000	-	6 "Sunday" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%A.wday=6	OK	0x00000000	-	8 "Saturday" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%A.wday=7	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%A.wday=-2147483648	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%A.wday=2147483647	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%w.wday=-1	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%w.wday=0	OK	0x00000000	-	1 "0" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%w.wday=6	OK	0x00000000	-	1 "6" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%w.wday=7	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%w.wday=-2147483648	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%w.wday=2147483647	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%b.mon=-1	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%b.mon=0	OK	0x00000000	-	3 "Jan" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%b.mon=11	OK	0x00000000	-	3 "Dec" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%b.mon=12	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%b.mon=-2147483648	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%b.mon=2147483647	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%B.mon=-1	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%B.mon=0	OK	0x00000000	-	7 "January" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%B.mon=11	OK	0x00000000	-	8 "December" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%B.mon=12	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%B.mon=-2147483648	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%B.mon=2147483647	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%m.mon=-1	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%m.mon=0	OK	0x00000000	-	2 "01" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%m.mon=11	OK	0x00000000	-	2 "12" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%m.mon=12	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%m.mon=-2147483648	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%m.mon=2147483647	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%H.hour=-1	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%H.hour=0	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%H.hour=23	OK	0x00000000	-	2 "23" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%H.hour=24	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%H.hour=-2147483648	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%H.hour=2147483647	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%I.hour=-1	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%I.hour=0	OK	0x00000000	-	2 "12" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%I.hour=23	OK	0x00000000	-	2 "11" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%I.hour=24	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%I.hour=-2147483648	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%I.hour=2147483647	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%p.hour=-1	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%p.hour=0	OK	0x00000000	-	2 "AM" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%p.hour=23	OK	0x00000000	-	2 "PM" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%p.hour=24	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%p.hour=-2147483648	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%p.hour=2147483647	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%M.min=-1	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%M.min=0	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%M.min=59	OK	0x00000000	-	2 "59" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%M.min=60	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%M.min=-2147483648	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%M.min=2147483647	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%S.sec=-1	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%S.sec=60	OK	0x00000000	-	2 "60" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%S.sec=61	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%S.sec=59	OK	0x00000000	-	2 "59" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%S.sec=-2147483648	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%S.sec=2147483647	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%d.mday=-1	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%d.mday=0	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%d.mday=31	OK	0x00000000	-	2 "31" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%d.mday=32	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%d.mday=-2147483648	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%d.mday=2147483647	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%j.yday=-1	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%j.yday=0	OK	0x00000000	-	3 "001" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%j.yday=365	OK	0x00000000	-	3 "366" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%j.yday=366	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%j.yday=-2147483648	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%j.yday=2147483647	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%U.yday=-1	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%U.yday=0	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%U.yday=365	OK	0x00000000	-	2 "52" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%U.yday=366	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%U.yday=-2147483648	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%U.yday=2147483647	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%U.wday=-1	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%U.wday=0	OK	0x00000000	-	2 "01" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%U.wday=6	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%U.wday=7	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%U.wday=-2147483648	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%U.wday=2147483647	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%W.yday=-1	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%W.yday=0	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%W.yday=365	OK	0x00000000	-	2 "52" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%W.yday=366	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%W.yday=-2147483648	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%W.yday=2147483647	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%Y.year=-1900	OK	0x00000000	-	4 "0000" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%Y.year=-1901	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%Y.year=8099	OK	0x00000000	-	4 "9999" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%Y.year=8100	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%Y.year=-2147483648	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%Y.year=2147483647	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%y.year=-1900	OK	0x00000000	-	2 "00" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%y.year=-1901	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%y.year=8099	OK	0x00000000	-	2 "99" errno=77 handler=0
+q1440.time.none.ucrtbase.strftime.%y.year=8100	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%y.year=-2147483648	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.strftime.%y.year=2147483647	CRASH:C0000409	-	-	-
+q1440.time.none.ucrtbase.end	INFO	-	-	starts=74

@@ -1,0 +1,18 @@
+1	q1440.crt.ucrtbase.filter.C0000005	OK	-	-	returns -1, handler called 1 times, second argument DA7A31D0, handler afterwards default
+2	q1440.crt.ucrtbase.filter.C0000005	OK	-	-	returns -1, handler called 1 times, second argument 83D32DB0, handler afterwards default
+3	q1440.crt.ucrtbase.filter.C0000005	OK	-	-	returns -1, handler called 1 times, second argument F20635E0, handler afterwards default
+1	q1440.crt.ucrtbase.filter.C000001D	OK	-	-	returns -1, handler called 1 times, second argument DA7A31D0, handler afterwards default
+2	q1440.crt.ucrtbase.filter.C000001D	OK	-	-	returns -1, handler called 1 times, second argument 83D32DB0, handler afterwards default
+3	q1440.crt.ucrtbase.filter.C000001D	OK	-	-	returns -1, handler called 1 times, second argument F20635E0, handler afterwards default
+1	q1440.crt.ucrtbase.filter.C0000096	OK	-	-	returns -1, handler called 1 times, second argument DA7A31D0, handler afterwards the one of main
+2	q1440.crt.ucrtbase.filter.C0000096	OK	-	-	returns -1, handler called 1 times, second argument 83D32DB0, handler afterwards the one of main
+3	q1440.crt.ucrtbase.filter.C0000096	OK	-	-	returns -1, handler called 1 times, second argument F20635E0, handler afterwards the one of main
+1	q1440.fiber.linked_with_1MB.CreateThread(reservation 40001)	OK	-	-	reserve 50000 commit 2000
+2	q1440.fiber.linked_with_1MB.CreateThread(reservation 40001)	OK	-	-	reserve 50000 commit 1000
+3	q1440.fiber.linked_with_1MB.CreateThread(reservation 40001)	OK	-	-	reserve 50000 commit 2000
+1	q1440.fiber.linked_with_8MB.CreateThread(reservation 10000)	OK	-	-	reserve 10000 commit 2000
+2	q1440.fiber.linked_with_8MB.CreateThread(reservation 10000)	OK	-	-	reserve 10000 commit 2000
+3	q1440.fiber.linked_with_8MB.CreateThread(reservation 10000)	OK	-	-	reserve 10000 commit 1000
+1	q1440.fiber.linked_with_8MB.CreateThread(reservation 20000)	OK	-	-	reserve 20000 commit 2000
+2	q1440.fiber.linked_with_8MB.CreateThread(reservation 20000)	OK	-	-	reserve 20000 commit 1000
+3	q1440.fiber.linked_with_8MB.CreateThread(reservation 20000)	OK	-	-	reserve 20000 commit 1000

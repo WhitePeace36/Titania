@@ -1,0 +1,32 @@
+q1440.expires.WinINet.00_[Fri, 01 Jan 2038 00:00:00 GMT]
+q1440.expires.WinINet.01_["Fri, 01 Jan 2038 00:00:00 GMT"]
+q1440.expires.WinINet.03_[Fri, 01-Jan-2038 00:00:00 GMT]
+q1440.expires.WinINet.04_[Friday, 01-Jan-38 00:00:00 GMT]
+q1440.expires.WinINet.05_[Fri, 01 Jan 38 00:00:00 GMT]
+q1440.expires.WinINet.06_[Fri Jan  1 00:00:00 2038]
+q1440.expires.WinINet.09_[Fri, 01 Jan 2038 00:00:00]
+q1440.expires.WinINet.11_[Fri, 1 Jan 2038 0:0:0 GMT]
+q1440.expires.WinINet.12_[Mon, 01 Jan 2038 00:00:00 GMT]
+q1440.expires.WinINet.13_[Fri, 01 Jan 2038 00:00:00 UTC]
+q1440.expires.WinINet.14_[Fri, 01 Jan 2038 00:00:00 +0200]
+q1440.expires.WinINet.15_[Fri, 01 January 2038 00:00:00 GMT]
+q1440.expires.WinINet.16_[fri, 01 jan 2038 00:00:00 gmt]
+q1440.expires.WinINet.21_[Fri, 01 Jan 2039 00:00:00 GMT]
+q1440.expires.WinINet.22_[Fri, 01 Jan 2500 00:00:00 GMT]
+q1440.expires.WinINet.23_[Fri, 01 Jan 9999 23:59:59 GMT]
+q1440.expires.WinINet.29_[Fri, 01 Jan 69 00:00:00 GMT]
+q1440.expires.WinINet.30_[Fri, 01 Jan 70 00:00:00 GMT]
+q1440.expires.WinINet.37_[Thu, 01 Jan 1998 00:00:00 GMT; expires=Fri, 01 Jan 2038 00:00:00 GMT]
+q1440.expires.WinINet.38_[Thu, 01 Jan 1998 00:00:00 GMT; max-age=1000]
+q1440.expires.WinINet.40_[ Fri, 01 Jan 2038 00:00:00 GMT ]
+q1440.import.bad_good
+q1440.import.comment_good
+q1440.import.good_bad
+q1440.import.good_bad_good
+q1440.import.long_4096_good
+q1440.import.long_5000_good
+q1440.import.no_newline_at_the_end
+q1440.import.one_good
+q1440.import.public_suffix.co.uk
+q1440.import.single_label
+q1440.import.six_columns_good

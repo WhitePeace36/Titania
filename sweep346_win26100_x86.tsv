@@ -1,0 +1,124 @@
+#oracle v2 suite=q1440secview ptr=4 groups=5
+q1440.other.VirtualQueryEx.walk	OK	0x00000000	-	ended with return=0 error=87 at FFFF0000 regions=less than 5 |  size=1000 state=1000 protect=2 type=20000 |  size=1000 state=1000 protect=2 type=20000 | last: size=big 0 state=10000 protect=1 type=0 base=7FFE2000 size=8000E000
+q1440.other.NtQueryVirtualMemory.addresses	OK	0x00000000	-	 0: 0 state=10000 10000: 0 state=10000 7FFE0000: 0 state=1000 7FFF0000: 0 state=10000 80000000: 0 state=10000 FFFE0000: 0 state=10000 FFFF0000: C000000D FFFFF000: C000000D
+q1440.other.NtQueryInformationProcess.0	OK	0x00000000	-	0 length=24 PebBaseAddress 0 exit status=103 priority=1431655765 class 26: 0 0
+q1440.other.NtQueryInformationThread	OK	0x00000000	-	class 9: 0 below 2 GB class 0: 0 TEB 0
+q1440.other.ReadProcessMemory	OK	0x00000000	-	7FFE0000: 1/0
+q1440.other.GetThreadContext	OK	0x00000000	-	0/87 cs=0 ip 0
+q1440.other.debug_events	OK	0x00000000	-	 not started 50
+q1440.other.end	INFO	-	-	starts=1
+q1440.back.EnumSystemLocalesEx	OK	0x00000000	-	KERNELBASE.dll (type 1000000 protect 20)
+q1440.back.qsort.ucrtbase	OK	0x00000000	-	ucrtbase.dll (type 1000000 protect 20)
+q1440.back.qsort.msvcrt	OK	0x00000000	-	msvcrt.dll (type 1000000 protect 20)
+q1440.back.QueueUserAPC	OK	0x00000000	-	ntdll.dll (type 1000000 protect 20)
+q1440.back.threadpool.work	OK	0x00000000	-	ntdll.dll (type 1000000 protect 20)
+q1440.back.threadpool.simple	OK	0x00000000	-	ntdll.dll (type 1000000 protect 20)
+q1440.back.threadpool.timer	OK	0x00000000	-	ntdll.dll (type 1000000 protect 20)
+q1440.back.QueueUserWorkItem	OK	0x00000000	-	ntdll.dll (type 1000000 protect 20)
+q1440.back.FlsFree	OK	0x00000000	-	ntdll.dll (type 1000000 protect 20)
+q1440.back.InitOnceExecuteOnce	OK	0x00000000	-	KERNELBASE.dll (type 1000000 protect 20)
+q1440.back.window_procedure.SendMessage	OK	0x00000000	-	USER32.dll (type 1000000 protect 20)
+q1440.back.window_procedure.DispatchMessage	OK	0x00000000	-	USER32.dll (type 1000000 protect 20)
+q1440.back.window_procedure.CallWindowProc	OK	0x00000000	-	USER32.dll (type 1000000 protect 20)
+q1440.back.EnumDisplayMonitors	OK	0x00000000	-	USER32.dll (type 1000000 protect 20)
+q1440.back.EnumWindows	OK	0x00000000	-	USER32.dll (type 1000000 protect 20)
+q1440.back.SetTimer	OK	0x00000000	-	USER32.dll (type 1000000 protect 20)
+q1440.back.thread	OK	0x00000000	-	KERNEL32.DLL (type 1000000 protect 20)
+q1440.back.vectored_handler	OK	0x00000000	-	ntdll.dll (type 1000000 protect 20)
+q1440.back.end	INFO	-	-	starts=1
+q1440.wait.WaitForSingleObject	OK	0x00000000	-	state=5 reason=6 switches 1 to 19 switches unchanged context: cs=23 ip in ntdll.dll (type 1000000 protect 20)
+q1440.wait.WaitForMultipleObjects	OK	0x00000000	-	state=5 reason=6 switches 1 to 19 switches unchanged context: cs=23 ip in ntdll.dll (type 1000000 protect 20)
+q1440.wait.Sleep	OK	0x00000000	-	state=5 reason=4 switches 1 to 19 switches unchanged context: cs=23 ip in ntdll.dll (type 1000000 protect 20)
+q1440.wait.GetMessage	OK	0x00000000	-	state=5 reason=13 switches 1 to 19 switches unchanged context: cs=23 ip in win32u.dll (type 1000000 protect 20)
+q1440.wait.critical_section	OK	0x00000000	-	state=5 reason=37 switches 1 to 19 switches unchanged context: cs=23 ip in ntdll.dll (type 1000000 protect 20)
+q1440.wait.SRW_lock	OK	0x00000000	-	state=5 reason=37 switches 1 to 19 switches unchanged context: cs=23 ip in ntdll.dll (type 1000000 protect 20)
+q1440.wait.ReadFile_of_a_pipe	OK	0x00000000	-	state=5 reason=0 switches 1 to 19 switches unchanged context: cs=23 ip in ntdll.dll (type 1000000 protect 20)
+q1440.wait.completion_port	OK	0x00000000	-	state=5 reason=15 switches 1 to 19 switches unchanged context: cs=23 ip in ntdll.dll (type 1000000 protect 20)
+q1440.wait.created_suspended	OK	0x00000000	-	state=5 reason=5 switches 1 to 19 switches unchanged context: cs=23 ip in ntdll.dll (type 1000000 protect 20)
+q1440.wait.suspended_while_waiting	OK	0x00000000	-	state=5 reason=5 switches 1 to 19 switches unchanged context: cs=23 ip in ntdll.dll (type 1000000 protect 20)
+q1440.wait.suspended_while_running	OK	0x00000000	-	state=5 reason=5 switches 1 to 19 switches unchanged context: cs=23 ip in this program (type 1000000 protect 20)
+q1440.wait.suspended_in_Sleep	OK	0x00000000	-	state=5 reason=5 switches 1 to 19 switches unchanged context: cs=23 ip in ntdll.dll (type 1000000 protect 20)
+q1440.wait.running	OK	0x00000000	-	state=2 reason=31 switches 1 to 19 switches rise context: cs=23 ip in this program (type 1000000 protect 20)
+q1440.wait.RtlExitUserThread.thread_function_returns	OK	0x00000000	-	VirtualProtect=1 wait=0 run 1 times, exit code=5
+q1440.wait.RtlExitUserThread.ExitThread	OK	0x00000000	-	VirtualProtect=1 wait=0 run 1 times, exit code=6
+q1440.wait.ended_process.class_88	OK	0x00000000	-	alive: 0 length=56 end 0 flags=0 | ended: 0 end set flags=200 | ended: 0 end set flags=200 QueryInterruptTime about 300 ms more; QueryUnbiasedTime about 300 ms more; EndInterruptTime unchanged; TimeSinceCreation unchanged; Uptime unchanged; SuspendedTime unchanged; Uptime == TimeSinceCreation
+q1440.wait.CreateTime.self	OK	0x00000000	-	class 64: 0 HeaderSize=96 CreateTime == GetProcessTimes class 5: ==
+q1440.wait.CreateTime.child	OK	0x00000000	-	class 64: 0 HeaderSize=96 CreateTime == GetProcessTimes class 5: ==
+q1440.wait.CreateTime.ended_child	OK	0x00000000	-	class 64: 0 HeaderSize=96 CreateTime == GetProcessTimes class 5: not in the list
+q1440.wait.QueryWorkingSetEx	OK	0x00000000	-	1 | KUSER_SHARED_DATA: Valid=1 ShareCount=7 Win32Protection=2 Shared=1 Node=0 Locked=0 LargePage=0 Priority=5 rest=8 | touched private page: Valid=1 ShareCount=0 Win32Protection=4 Shared=0 Node=0 Locked=0 LargePage=0 Priority=2 rest=0 | never touched: Valid=0 ShareCount=0 Win32Protection=0 Shared=0 Node=0 Locked=0 LargePage=0 Priority=0 rest=0 | ntdll code: Valid=1 ShareCount=5 Win32Protection=20 Shared=1 Node=0 Locked=0 LargePage=0 Priority=2 rest=8 | stack: Valid=1 ShareCount=0 Win32Protection=4 Shared=0 Node=0 Locked=0 LargePage=0 Priority=2 rest=0
+q1440.wait.bitmaps_of_the_PEB	OK	0x00000000	-	 | TlsBitmap: ntdll.dll (type 1000000 protect 4) size=64 buffer: no module (type 20000 state 1000 protect 4) = the field of the PEB | TlsExpansionBitmap: ntdll.dll (type 1000000 protect 4) size=1024 buffer: no module (type 20000 state 1000 protect 4) | FlsBitmap: NULL | FastPebLock: ntdll.dll (type 1000000 protect 4) | Ldr: ntdll.dll (type 1000000 protect 4) | PEB: no module (type 20000 state 1000 protect 4)
+q1440.wait.end	INFO	-	-	starts=1
+q1440.rights.administrator.start	OK	0x00000000	-	started=1/0
+q1440.rights.administrator.directory.Driver	OK	0x00000000	-	open for query=0 list=0: fvevol nvstor iaStorV b06bdrv vdrvroot NetBT UrsChipidea acpiex Wdf01000 mlx5 mpsdrv storahci percsas3i pciide MMCSS lltdio RegistryHiveCacheDriver bam Psched BasicRender disk ql2300i amdxata sdbus HTTP stornvme storvsp WscVReg qlfcoei stexstor monitor ahcache GenPass iorate UASPStor usbehci elxfcoe isapnp pcw WinNat AmdPPM hvsocketcontrol USBXHCI VmsProxy HpSAMD 3ware partmgr Ucx01000 P9Rdr PEAUTH MsLldp Vid VMSNPXY amdsbs ACPI_HAL LSI_SAS3i spaceport vwififlt USBSTOR storflt qeois ebdrv condrv KtlLogger scmbus DXGKrnl PnpManager RDPDR Null intelpep PRM EhStorTcgDrv AppleSSD vpci SoftwareDevice vmgid Serenum CLFS ADP80XX pvscsi pcmcia WindowsTrustedRTProxy netvsc CDD Serial NdisCap KSecDD mpi3drvi megasas2i volmgr DeviceApi umbus CNG Win32k npsvctrig bxfcoe volume KSecPkg SiSRaid2 amdwps mouclass pmem bttflt arcsas bxois qefcoe msisadrv IntelPMT LeasLayr kbdclass hvservice vmbus mouhid VMBusHID sdstor volsnap dmvsc vmbusr nsiproxy DTrace UrsCx01000 WMIxWDM tdx cht4iscsi iaStorAVC WindowsTrustedRT hyperkbd BasicDisplay qebdrv rdpbus storufs VSTXRAID percsas2i MsSecCore WinHvr nvdimm mvumis ebdrv0 pdc rspndr VMSP bfadfcoei mssmbios nvmedisk storvsc volmgrx pci sacdrv KslD NdisVirtualBus kdnic cdrom NDIS elxstor amdsata MQAC swenum vpcivsp bfadi vsmraid megasr megasas35i WFPLWFS Tcpip usbhub ItSas35i WinHv gencounter fse USBHUB3 ql40xx2i atapi LSI_SAS2i nvraid lxss AFD usbccgp mountmgr intelide tcpipreg afunix sbp2port SiSRaid4 HyperVideo CompositeBus VfpExt EhStorClass SmartSAMD LSI_SAS ACPI count=190
+q1440.rights.administrator.directory.FileSystem	OK	0x00000000	-	open for query=0 list=0: mrxsmb mrxsmb20 storqosflt bindflt luafv CimFS Wof UnionFS rdbss CdfsRecognizer UdfsDiskRecognizer Fs_Rec PrjFlt Msfs Dfsc srvnet wcifs Filters bowser FltMgr FatCdRomRecognizer Ntfs CldFlt Npfs Mup RAW ReFSRecognizer WdFilter bfs fastfat FatDiskRecognizer ReFSv1Recognizer srv2 NetBIOS FileCrypt ExFatRecognizer UdfsCdRomRecognizer count=37
+q1440.rights.administrator.directory.KernelObjects	OK	0x00000000	-	open for query=0 list=0: MemoryErrors LowNonPagedPoolCondition CpuPartitions SuperfetchScenarioNotify SuperfetchParametersChanged PhysicalMemoryChange HvlWithdrawAllowed HighCommitCondition Session2 BcdSyncMutant HighMemoryCondition HighNonPagedPoolCondition MemoryPartition0 CritSecOutOfMemoryEvent SystemErrorPortReady MaximumCommitCondition LowCommitCondition HighPagedPoolCondition LowMemoryCondition Session0 LowPagedPoolCondition PrefetchTracesReady count=22
+q1440.rights.administrator.directory.Device	OK	0x00000000	-	open for query=0 list=0: count=209
+q1440.rights.administrator.directory.Security	OK	0x00000000	-	open for query=0 list=0: TRKWKS_PORT TRKWKS_EVENT LSA_AUTHENTICATION_INITIALIZED count=3
+q1440.rights.administrator.directory.Callback	OK	0x00000000	-	open for query=0 list=0: LLTDCallbackRspndr0006008006000000 EnlightenmentState SeImageVerificationBlockInfo WddDeviceNotifcationsCallback SetSystemState LicensingData TcpConnectionCallbackTemp SetSystemTime NdisBindUnbind ProcessorAdd PowerState TcpTimerStarvationCallbackTemp LLTDCallbackMapper0006008003000000 SeImageVerificationDriverInfo AfdTdxCallback LLTDCallbackMapper0006008005000000 VidPhu Phase1InitComplete LLTDCallbackMapper0006008006000000 IoSessionNotifications LLTDCallbackRspndr0006008003000000 WdNriNotificationCallback IoExternalDmaUnblock LLTDCallbackRspndr0006008005000000 WdProcessNotificationCallback 542875F90F9B47F497B64BA219CACF69 count=26
+q1440.rights.administrator.NtOpenSection.PhysicalMemory.access_4	OK	0x00000000	-	C0000022
+q1440.rights.administrator.NtOpenSection.PhysicalMemory.access_1	OK	0x00000000	-	C0000022
+q1440.rights.administrator.NtOpenSection.PhysicalMemory.access_2	OK	0x00000000	-	C0000022
+q1440.rights.administrator.NtOpenSection.PhysicalMemory.access_20000	OK	0x00000000	-	C0000022
+q1440.rights.administrator.CreateFile.HarddiskVolume1	OK	0x00000000	-	 access 0: yes/0 access 80000000: yes/0 access 80: yes/0
+q1440.rights.administrator.CreateFile.HarddiskVolume2	OK	0x00000000	-	 access 0: yes/0 access 80000000: yes/0 access 80: yes/0
+q1440.rights.administrator.CreateFile.C:	OK	0x00000000	-	 access 0: yes/0 access 80000000: yes/0 access 80: yes/0
+q1440.rights.administrator.CreateFile.PhysicalDrive0	OK	0x00000000	-	 access 0: yes/0 access 80000000: yes/0 access 80: yes/0
+q1440.rights.administrator.CreateFile.GLOBALROOT\Device\HarddiskVolume1	OK	0x00000000	-	 access 0: yes/0 access 80000000: yes/0 access 80: yes/0
+q1440.rights.administrator.CreateFile.HarddiskVolume99	OK	0x00000000	-	 access 0: no/2 access 80000000: no/2 access 80: no/2
+q1440.rights.administrator.OpenService.RpcSs	OK	0x00000000	-	manager=1 4: yes/0 10: yes/0 20: yes/0 2: no/5 10000: no/5 F01FF: no/5
+q1440.rights.administrator.OpenService.Winmgmt	OK	0x00000000	-	manager=1 4: yes/0 10: yes/0 20: yes/0 2: yes/0 10000: yes/0 F01FF: yes/0
+q1440.rights.administrator.OpenService.EventLog	OK	0x00000000	-	manager=1 4: yes/0 10: yes/0 20: yes/0 2: yes/0 10000: yes/0 F01FF: yes/0
+q1440.rights.administrator.OpenService.Spooler	OK	0x00000000	-	manager=1 4: yes/0 10: yes/0 20: yes/0 2: yes/0 10000: yes/0 F01FF: yes/0
+q1440.rights.administrator.EnumDeviceDrivers.without_SeDebugPrivilege	OK	0x00000000	-	privilege change=1 EnumDeviceDrivers=1 drivers many addresses not 0 name of NULL=0/6  name of the first=12/0 ntoskrnl.exe
+q1440.rights.administrator.EnumDeviceDrivers.with_SeDebugPrivilege	OK	0x00000000	-	privilege change=1 EnumDeviceDrivers=1 drivers many addresses not 0 name of NULL=0/6  name of the first=12/0 ntoskrnl.exe
+q1440.rights.administrator.NtQueryObject.class_0	OK	0x00000000	-	 | named event: 0 NameInfoSize= TypeInfoSize=116 SecurityDescriptorSize=144 PagedPool=0 NonPagedPool=112 CreationTime 0 name=100 | unnamed event: 0 NameInfoSize= TypeInfoSize=116 SecurityDescriptorSize=0 PagedPool=0 NonPagedPool=112 CreationTime 0 name=0 | file: 0 NameInfoSize=0 TypeInfoSize=114 SecurityDescriptorSize=0 PagedPool=1024 NonPagedPool=384 CreationTime 0 | process: 0 NameInfoSize= TypeInfoSize=120 SecurityDescriptorSize=152 PagedPool=4096 NonPagedPool=2792 CreationTime 0 name=0 | thread: 0 NameInfoSize= TypeInfoSize=118 SecurityDescriptorSize=152 PagedPool=0 NonPagedPool=3240 CreationTime 0 name=0 | key: 0 NameInfoSize= TypeInfoSize=112 SecurityDescriptorSize=0 PagedPool=200 NonPagedPool=0 CreationTime 0 name=0 | section named: 0 NameInfoSize= TypeInfoSize=120 SecurityDescriptorSize=144 PagedPool=72 NonPagedPool=184 CreationTime 0 name=98 | token: 0 NameInfoSize= TypeInfoSize=116 SecurityDescriptorSize=0 PagedPool=4096 NonPagedPool=1644 CreationTime 0 name=0
+q1440.rights.normal_user.start	OK	0x00000000	-	started=1/0
+q1440.rights.normal_user.directory.Driver	OK	0x00000000	-	open for query=C0000022
+q1440.rights.normal_user.directory.FileSystem	OK	0x00000000	-	open for query=C0000022
+q1440.rights.normal_user.directory.KernelObjects	OK	0x00000000	-	open for query=0 list=0: MemoryErrors LowNonPagedPoolCondition CpuPartitions SuperfetchScenarioNotify SuperfetchParametersChanged PhysicalMemoryChange HvlWithdrawAllowed HighCommitCondition Session2 BcdSyncMutant HighMemoryCondition HighNonPagedPoolCondition MemoryPartition0 CritSecOutOfMemoryEvent SystemErrorPortReady MaximumCommitCondition LowCommitCondition HighPagedPoolCondition LowMemoryCondition Session0 LowPagedPoolCondition PrefetchTracesReady count=22
+q1440.rights.normal_user.directory.Device	OK	0x00000000	-	open for query=0 list=0: count=209
+q1440.rights.normal_user.directory.Security	OK	0x00000000	-	open for query=C0000022
+q1440.rights.normal_user.directory.Callback	OK	0x00000000	-	open for query=0 list=0: LLTDCallbackRspndr0006008006000000 EnlightenmentState SeImageVerificationBlockInfo WddDeviceNotifcationsCallback SetSystemState LicensingData TcpConnectionCallbackTemp SetSystemTime NdisBindUnbind ProcessorAdd PowerState TcpTimerStarvationCallbackTemp LLTDCallbackMapper0006008003000000 SeImageVerificationDriverInfo AfdTdxCallback LLTDCallbackMapper0006008005000000 VidPhu Phase1InitComplete LLTDCallbackMapper0006008006000000 IoSessionNotifications LLTDCallbackRspndr0006008003000000 WdNriNotificationCallback IoExternalDmaUnblock LLTDCallbackRspndr0006008005000000 WdProcessNotificationCallback 542875F90F9B47F497B64BA219CACF69 count=26
+q1440.rights.normal_user.NtOpenSection.PhysicalMemory.access_4	OK	0x00000000	-	C0000022
+q1440.rights.normal_user.NtOpenSection.PhysicalMemory.access_1	OK	0x00000000	-	C0000022
+q1440.rights.normal_user.NtOpenSection.PhysicalMemory.access_2	OK	0x00000000	-	C0000022
+q1440.rights.normal_user.NtOpenSection.PhysicalMemory.access_20000	OK	0x00000000	-	C0000022
+q1440.rights.normal_user.CreateFile.HarddiskVolume1	OK	0x00000000	-	 access 0: yes/0 access 80000000: no/5 access 80: yes/0
+q1440.rights.normal_user.CreateFile.HarddiskVolume2	OK	0x00000000	-	 access 0: yes/0 access 80000000: no/5 access 80: yes/0
+q1440.rights.normal_user.CreateFile.C:	OK	0x00000000	-	 access 0: yes/0 access 80000000: no/5 access 80: yes/0
+q1440.rights.normal_user.CreateFile.PhysicalDrive0	OK	0x00000000	-	 access 0: yes/0 access 80000000: no/5 access 80: yes/0
+q1440.rights.normal_user.CreateFile.GLOBALROOT\Device\HarddiskVolume1	OK	0x00000000	-	 access 0: yes/0 access 80000000: no/5 access 80: yes/0
+q1440.rights.normal_user.CreateFile.HarddiskVolume99	OK	0x00000000	-	 access 0: no/2 access 80000000: no/2 access 80: no/2
+q1440.rights.normal_user.OpenService.RpcSs	OK	0x00000000	-	manager=1 4: yes/0 10: no/5 20: no/5 2: no/5 10000: no/5 F01FF: no/5
+q1440.rights.normal_user.OpenService.Winmgmt	OK	0x00000000	-	manager=1 4: yes/0 10: no/5 20: no/5 2: no/5 10000: no/5 F01FF: no/5
+q1440.rights.normal_user.OpenService.EventLog	OK	0x00000000	-	manager=1 4: yes/0 10: no/5 20: no/5 2: no/5 10000: no/5 F01FF: no/5
+q1440.rights.normal_user.OpenService.Spooler	OK	0x00000000	-	manager=1 4: yes/0 10: no/5 20: no/5 2: no/5 10000: no/5 F01FF: no/5
+q1440.rights.normal_user.EnumDeviceDrivers.without_SeDebugPrivilege	OK	0x00000000	-	privilege change=0 EnumDeviceDrivers=1 drivers many addresses all 0 name of NULL=12/0 ntoskrnl.exe name of the first=12/0 ntoskrnl.exe
+q1440.rights.normal_user.EnumDeviceDrivers.with_SeDebugPrivilege	OK	0x00000000	-	privilege change=0 EnumDeviceDrivers=1 drivers many addresses all 0 name of NULL=12/0 ntoskrnl.exe name of the first=12/0 ntoskrnl.exe
+q1440.rights.normal_user.NtQueryObject.class_0	OK	0x00000000	-	 | named event: 0 NameInfoSize= TypeInfoSize=116 SecurityDescriptorSize=168 PagedPool=0 NonPagedPool=112 CreationTime 0 name=100 | unnamed event: 0 NameInfoSize= TypeInfoSize=116 SecurityDescriptorSize=0 PagedPool=0 NonPagedPool=112 CreationTime 0 name=0 | file: 0 NameInfoSize=0 TypeInfoSize=114 SecurityDescriptorSize=0 PagedPool=1024 NonPagedPool=384 CreationTime 0 | process: 0 NameInfoSize= TypeInfoSize=120 SecurityDescriptorSize=684 PagedPool=4096 NonPagedPool=2792 CreationTime 0 name=0 | thread: 0 NameInfoSize= TypeInfoSize=118 SecurityDescriptorSize=684 PagedPool=0 NonPagedPool=3240 CreationTime 0 name=0 | key: 0 NameInfoSize= TypeInfoSize=112 SecurityDescriptorSize=0 PagedPool=200 NonPagedPool=0 CreationTime 0 name=0 | section named: 0 NameInfoSize= TypeInfoSize=120 SecurityDescriptorSize=168 PagedPool=72 NonPagedPool=184 CreationTime 0 name=98 | token: 0 NameInfoSize= TypeInfoSize=116 SecurityDescriptorSize=0 PagedPool=4096 NonPagedPool=1648 CreationTime 0 name=0
+q1440.rights.end	INFO	-	-	starts=1
+q1440.close.NtClose.4	OK	0x00000000	-	policy=1 result=0
+q1440.close.NtClose.1	OK	0x00000000	-	policy=1 result=C0000008
+q1440.close.NtClose.7FFFFFFC	OK	0x00000000	-	policy=1 result=C0000008
+q1440.close.NtClose.DEADBEEF	OK	0x00000000	-	policy=1 result=C0000008
+q1440.close.NtClose.FFFFFFFFDEADBEEF	OK	0x00000000	-	policy=1 result=C0000008
+q1440.close.NtClose.FFF0	OK	0x00000000	-	policy=1 result=C0000008
+q1440.close.NtClose.closed_before	OK	0x00000000	-	policy=1 result=C0000008
+q1440.close.NtClose.protected	OK	0x00000000	-	policy=1 result=C0000235
+q1440.close.CloseHandle.4	OK	0x00000000	-	policy=1 result=1
+q1440.close.CloseHandle.1	OK	0x00000000	-	policy=1 result=0
+q1440.close.CloseHandle.7FFFFFFC	OK	0x00000000	-	policy=1 result=0
+q1440.close.CloseHandle.DEADBEEF	OK	0x00000000	-	policy=1 result=0
+q1440.close.CloseHandle.FFFFFFFFDEADBEEF	OK	0x00000000	-	policy=1 result=0
+q1440.close.CloseHandle.FFF0	OK	0x00000000	-	policy=1 result=0
+q1440.close.CloseHandle.closed_before	OK	0x00000000	-	policy=1 result=0
+q1440.close.CloseHandle.protected	OK	0x00000000	-	policy=1 result=0
+q1440.close.NtClose_three_times.4	OK	0x00000000	-	policy=1 result=0 result=C0000008 result=C0000008
+q1440.close.NtClose_three_times.1	OK	0x00000000	-	policy=1 result=C0000008 result=C0000008 result=C0000008
+q1440.close.NtClose_three_times.7FFFFFFC	OK	0x00000000	-	policy=1 result=C0000008 result=C0000008 result=C0000008
+q1440.close.NtClose_three_times.DEADBEEF	OK	0x00000000	-	policy=1 result=C0000008 result=C0000008 result=C0000008
+q1440.close.NtClose_three_times.FFFFFFFFDEADBEEF	OK	0x00000000	-	policy=1 result=C0000008 result=C0000008 result=C0000008
+q1440.close.NtClose_three_times.FFF0	OK	0x00000000	-	policy=1 result=C0000008 result=C0000008 result=C0000008
+q1440.close.NtClose_three_times.closed_before	OK	0x00000000	-	policy=1 result=C0000008 result=C0000008 result=C0000008
+q1440.close.NtClose_three_times.protected	OK	0x00000000	-	policy=1 result=C0000235 result=C0000235 result=C0000235
+q1440.close.end	INFO	-	-	starts=25

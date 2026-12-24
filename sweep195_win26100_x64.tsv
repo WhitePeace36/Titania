@@ -1,0 +1,152 @@
+#oracle v2 suite=q1440gone ptr=8 groups=4
+q1440.cert.CertUnregisterSystemStore.q1440a	OK	1	0	there: SystemCertificates My My\Certificates q1440b\Certificates; stores one fewer
+q1440.cert.CertUnregisterSystemStore.q1440a-	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertUnregisterSystemStore.-q1440a	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertUnregisterSystemStore.q1440a-sub	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertUnregisterSystemStore.q1440a--sub	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertUnregisterSystemStore.missing	OK	0	2	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertUnregisterSystemStore.My-	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertUnregisterSystemStore.dot	OK	0	2	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertUnregisterSystemStore.slash	OK	0	2	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertUnregisterSystemStore.NULL	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertUnregisterSystemStore.empty	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertUnregisterSystemStore.-	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertUnregisterSystemStore.--	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_W.q1440a	OK	0	0	there: SystemCertificates My My\Certificates q1440b\Certificates; stores one fewer
+q1440.cert.CertOpenStore.SYSTEM_W.q1440a-	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_W.-q1440a	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_W.q1440a-sub	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_W.q1440a--sub	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_W.missing	OK	0	2	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_W.My-	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_W.dot	OK	0	2	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_W.slash	OK	0	2	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_W.NULL	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_W.empty	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_W.-	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_W.--	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_REGISTRY_W.q1440a	OK	0	0	there: SystemCertificates My My\Certificates q1440a q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_REGISTRY_W.q1440a-	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_REGISTRY_W.-q1440a	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_REGISTRY_W.q1440a-sub	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_REGISTRY_W.q1440a--sub	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_REGISTRY_W.missing	OK	0	0	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores more
+q1440.cert.CertOpenStore.SYSTEM_REGISTRY_W.My-	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_REGISTRY_W.dot	OK	0	0	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores more
+q1440.cert.CertOpenStore.SYSTEM_REGISTRY_W.slash	OK	0	0	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores more
+q1440.cert.CertOpenStore.SYSTEM_REGISTRY_W.NULL	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_REGISTRY_W.empty	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_REGISTRY_W.-	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.CertOpenStore.SYSTEM_REGISTRY_W.--	OK	0	2147942487	there: SystemCertificates My My\Certificates q1440a q1440a\Certificates q1440a\sub q1440a\sub\deep q1440b\Certificates; stores as before
+q1440.cert.end	INFO	-	-	starts=1
+q1440.msi.RemoveRegistry.ordinary	OK	0	kept	installed: HKCU:old,(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:gone q1440x:(1) keypath:(0) subkeys of HKCU as before; log:RegOpenKey(Root=-2147483647,Key=Software\q1440x,,BinaryType=0,,) / RegRemoveKey() / RegAddValue(Name=k,Value=1,) / ; uninstall=0: HKCU:old,(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:gone q1440x:(1) keypath:gone subkeys of HKCU as before
+q1440.msi.RemoveRegistry.value.NOPROP	OK	0	kept	installed: HKCU:(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:(0) subkeys of HKCU as before; log:RegOpenKey(Root=-2147483647,,,BinaryType=0,,) / RegRemoveValue(Name=old,,) / RegAddValue(Name=k,Value=1,) / ; uninstall=0: HKCU:(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:gone subkeys of HKCU as before
+q1440.msi.RemoveRegistry.value.Software-NOPROP	OK	0	kept	installed: HKCU:old,(9) Software:(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:(0) subkeys of HKCU as before; log:RegOpenKey(Root=-2147483647,Key=Software\,,BinaryType=0,,) / RegRemoveValue(Name=old,,) / RegAddValue(Name=k,Value=1,) / ; uninstall=0: HKCU:old,(9) Software:(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:gone subkeys of HKCU as before
+q1440.msi.Registry.NOPROP	OK	0	kept	installed: HKCU:old,new(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:(0) subkeys of HKCU as before; log:RegAddValue(Name=k,Value=1,) / RegOpenKey(Root=-2147483647,,,BinaryType=0,,) / RegAddValue(Name=new,Value=text,) / ; uninstall=0: HKCU:old,(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:gone subkeys of HKCU as before
+q1440.msi.Registry.Software-NOPROP	OK	0	kept	installed: HKCU:old,(9) Software:old,new(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:(0) subkeys of HKCU as before; log:RegAddValue(Name=k,Value=1,) / RegOpenKey(Root=-2147483647,Key=Software\,,BinaryType=0,,) / RegAddValue(Name=new,Value=text,) / ; uninstall=0: HKCU:old,(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:gone subkeys of HKCU as before
+q1440.msi.Registry.Software-Other-NUL-zz	OK	0	kept	installed: HKCU:old,(9) Software:old,(9) Other:old,new(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:(0) subkeys of HKCU as before; log:RegAddValue(Name=k,Value=1,) / RegOpenKey(Root=-2147483647,Key=Software\Other[~]zz,,BinaryType=0,,) / RegAddValue(Name=new,Value=text,) / ; uninstall=0: HKCU:old,(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:gone subkeys of HKCU as before
+q1440.msi.Registry.NOPROP.plus	OK	0	kept	installed: HKCU:old,(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:(0) subkeys of HKCU as before; log:RegAddValue(Name=k,Value=1,) / RegOpenKey(Root=-2147483647,,,BinaryType=0,,) / ; uninstall=0: HKCU:old,(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:gone subkeys of HKCU as before
+q1440.msi.RemoveRegistry.backslash_at_the_end	OK	0	kept	installed: HKCU:old,(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:gone q1440x:(1) keypath:(0) subkeys of HKCU as before; log:RegOpenKey(Root=-2147483647,Key=Software\q1440x\,,BinaryType=0,,) / RegRemoveKey() / RegAddValue(Name=k,Value=1,) / ; uninstall=0: HKCU:old,(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:gone q1440x:(1) keypath:gone subkeys of HKCU as before
+q1440.msi.RemoveRegistry.Software-Other-NUL-zz	OK	0	kept	installed: HKCU:old,(9) Software:old,(9) Other:gone Other\zz:gone Software\q1440x:(1) q1440x:(1) keypath:(0) subkeys of HKCU as before; log:RegOpenKey(Root=-2147483647,Key=Software\Other[~]zz,,BinaryType=0,,) / RegRemoveKey() / RegAddValue(Name=k,Value=1,) / ; uninstall=0: HKCU:old,(9) Software:old,(9) Other:gone Other\zz:gone Software\q1440x:(1) q1440x:(1) keypath:gone subkeys of HKCU as before
+q1440.msi.RemoveRegistry.Software-NOPROP	OK	1603	kept	installed: HKCU:old,(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:gone subkeys of HKCU as before; log:RegOpenKey(Root=-2147483647,Key=Software\,,BinaryType=0,,) / RegRemoveKey() / Error 1404. Could not delete key \Software\.  System error .  Verify that you have sufficient access to that k / Error 1404. Could not delete key \Software\.  System error .  Verify that you have sufficient access to that k / RegOpenKey(Root=-2147483647,Key=Software\,SecurityDescriptor=BinaryData,BinaryType=0,,) / RegAddValue(Name=old,Value=o,) / RegAddValue(Name=v,Value=m,) / RegOpenKey(Root=-2147483647,Key=Software\\Classes,SecurityDescriptor=BinaryData,BinaryType=0,,) / RegOpenKey(Root=-2147483647,Key=Software\\Classes\windowsdefender,SecurityDescriptor=BinaryData,BinaryType=0,, / ; uninstall=1605: HKCU:old,(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:gone subkeys of HKCU as before
+q1440.msi.RemoveRegistry.NOPROP	OK	1603	kept	installed: HKCU:old,(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:gone subkeys of HKCU as before; log:RegOpenKey(Root=-2147483647,,,BinaryType=0,,) / RegRemoveKey() / Error 1404. Could not delete key \.  System error .  Verify that you have sufficient access to that key, or co / RegOpenKey(Root=-2147483647,,SecurityDescriptor=BinaryData,BinaryType=0,,) / RegAddValue(Name=old,Value=o,) / RegOpenKey(Root=-2147483647,Key=Volatile Environment,SecurityDescriptor=BinaryData,BinaryType=0,,) / RegAddValue(Name=USERDOMAIN_ROAMINGPROFILE,Value=runnervm8z2it,) / RegAddValue(Name=LOCALAPPDATA,Value=C:\Users\runneradmin\AppData\Local,) / RegAddValue(Name=APPDATA,Value=C:\Users\runneradmin\AppData\Roaming,) / ; uninstall=1605: HKCU:old,(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:gone subkeys of HKCU as before
+q1440.msi.Registry.NOPROP.star	OK	0	kept	installed: HKCU:old,(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:(0) subkeys of HKCU as before; log:RegAddValue(Name=k,Value=1,) / RegOpenKey(Root=-2147483647,,,BinaryType=0,,) / ; uninstall=1603: HKCU:old,(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:(0) subkeys of HKCU as before
+q1440.msi.Registry.NOPROP.minus	OK	0	kept	installed: HKCU:old,(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:(0) subkeys of HKCU as before; log:; uninstall=1603: HKCU:old,(9) Software:old,(9) Other:old,(1) Other\zz:old,(0) Software\q1440x:(1) q1440x:(1) keypath:(0) subkeys of HKCU as before
+q1440.msi.end	INFO	-	-	starts=1
+q1440.atl.setup	INFO	-	-	atl.dll=1
+q1440.atl.StringRegister.ForceRemove.name	OK	0x00000000	-	there: q1440x Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.atl.StringUnregister.ForceRemove.name	OK	0x00000000	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.atl.StringRegister.NoRemove.name	OK	0x00000000	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.atl.StringUnregister.NoRemove.name	OK	0x00000000	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.atl.StringRegister.Delete.name	OK	0x00000000	-	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.atl.StringUnregister.Delete.name	OK	0x80020009	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.atl.StringRegister.ForceRemove.name_backslash	OK	0x80020009	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.atl.StringUnregister.ForceRemove.name_backslash	OK	0x80020009	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.atl.StringRegister.ForceRemove.path	OK	0x80020009	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.atl.StringUnregister.ForceRemove.path	OK	0x80020009	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.atl.StringRegister.ForceRemove.Software	OK	0x00000000	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.atl.StringUnregister.ForceRemove.Software	OK	0x00000000	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.atl.StringRegister.NoRemove.P_empty	OK	0x00000000	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.atl.StringUnregister.NoRemove.P_empty	OK	0x00000000	-	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.atl.StringRegister.Delete.P_empty	OK	0x00000000	-	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.atl.StringUnregister.Delete.P_empty	OK	0x80020009	-	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.atl.StringRegister.ForceRemove.backslash	OK	0x80020009	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.atl.StringUnregister.ForceRemove.backslash	OK	0x80020009	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.atl.StringRegister.ForceRemove.P_empty	OK	0x00000000	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.atl.StringUnregister.ForceRemove.P_empty	OK	0x00000000	-	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.atl.StringRegister.ForceRemove.P_empty.no_braces	OK	0x00000000	-	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.atl.StringUnregister.ForceRemove.P_empty.no_braces	OK	0x80020009	-	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.atl.end	INFO	-	-	starts=1
+q1440.names.RegOpenKeyExW.Software--q1440x	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.Software--q1440x	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.Software--q1440x	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.Software--q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.Software--q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.Software--q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.Software-q1440x-	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.Software-q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.Software-q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.Software-q1440x-	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.Software-q1440x-	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.Software-q1440x-	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.Software-q1440x--	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.Software-q1440x--	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.Software-q1440x--	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.Software-q1440x--	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.Software-q1440x--	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.Software-q1440x--	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.q1440x-	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.q1440x-	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.RegDeleteTreeA.q1440x-	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.SHDeleteKeyW.q1440x-	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.RegOpenKeyExW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.empty	OK	0	kept	opened: the_root_handle_itself the_root; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.empty	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.empty	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.empty	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.RegDeleteTreeA.empty	OK	5	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.SHDeleteKeyW.empty	OK	5	kept	there: Software; subkeys of the root: fewer
+q1440.names.RegOpenKeyExW.NULL	OK	0	kept	opened: the_root_handle_itself the_root; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.NULL	OK	87	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.NULL	OK	87	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.NULL	OK	5	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.RegDeleteTreeA.NULL	OK	5	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.SHDeleteKeyW.NULL	OK	0	kept	there: Software; subkeys of the root: fewer
+q1440.names.end	INFO	-	-	starts=1

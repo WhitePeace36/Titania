@@ -1,0 +1,14 @@
+q1440.teb.main_thread.VirtualQuery.teb-0h
+q1440.teb.main_thread.VirtualQuery.teb-10000h
+q1440.teb.main_thread.VirtualQuery.teb-1000h
+q1440.teb.main_thread.VirtualQuery.teb-2000h
+q1440.teb.main_thread.VirtualQuery.teb-3000h
+q1440.teb.main_thread.VirtualQuery.teb+1000h
+q1440.teb.main_thread.VirtualQuery.teb+2000h
+q1440.teb.thread.VirtualQuery.teb-0h
+q1440.teb.thread.VirtualQuery.teb-10000h
+q1440.teb.thread.VirtualQuery.teb-1000h
+q1440.teb.thread.VirtualQuery.teb-2000h
+q1440.teb.thread.VirtualQuery.teb-3000h
+q1440.teb.thread.VirtualQuery.teb+1000h
+q1440.teb.thread.VirtualQuery.teb+2000h

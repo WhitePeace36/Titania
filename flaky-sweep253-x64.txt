@@ -1,0 +1,2 @@
+q1440.ldap_d.heard.compare.first_loss.AUTO_RECONNECT_default
+q1440.ldap_d.second_loss.behind_a_new_bind.AUTO_RECONNECT_off

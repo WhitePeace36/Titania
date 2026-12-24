@@ -1,0 +1,6 @@
+1	q1440.job_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+2	q1440.job_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=23
+3	q1440.job_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=20
+1	q1440.schtasks.create.ru_rp_highest	OK	9998	kept	(exit code) LogonType=Password RunLevel=HighestAvailable UserId=1 GroupId=0 -
+2	q1440.schtasks.create.ru_rp_highest	OK	0	kept	(exit code) LogonType=Password RunLevel=HighestAvailable UserId=1 GroupId=0 run=0; no_answer; job: -
+3	q1440.schtasks.create.ru_rp_highest	OK	0	kept	(exit code) LogonType=Password RunLevel=HighestAvailable UserId=1 GroupId=0 run=0; no_answer; job: -

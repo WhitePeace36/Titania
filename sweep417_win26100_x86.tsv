@@ -1,0 +1,162 @@
+#oracle v2 suite=q1440bks27 ptr=4 groups=3
+q1440.chain.data_page_of_the_image.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1;
+q1440.chain.data_page_of_the_image.E0001440.first_record.vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440)
+q1440.chain.data_page_of_the_image.E0001440.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440)
+q1440.chain.data_page_of_the_image.E0001440.second_record.no_vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; good(E0001440,0)
+q1440.chain.data_page_of_the_image.E0001440.second_record.vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440) good(E0001440,0)
+q1440.chain.data_page_of_the_image.E0001440.second_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440) good(E0001440,0)
+q1440.chain.data_page_of_the_image.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1;
+q1440.chain.data_page_of_the_image.access_violation.first_record.vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1; veh(C0000005,1,other)
+q1440.chain.data_page_of_the_image.access_violation.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=C0000005; dep=3,1; veh(C0000005,1,other)
+q1440.chain.data_page_of_the_image.int3.first_record.no_vectored_handler	OK	0x00000000	-	 exit=4000001F; dep=3,1;
+q1440.chain.data_page_of_the_image.int3.first_record.vectored_handler	OK	0x00000000	-	 exit=4000001F; dep=3,1; veh(80000003)
+q1440.chain.data_page_of_the_image.int3.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=4000001F; dep=3,1; veh(80000003)
+q1440.chain.code_page_NOACCESS.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1;
+q1440.chain.code_page_NOACCESS.E0001440.first_record.vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440)
+q1440.chain.code_page_NOACCESS.E0001440.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440)
+q1440.chain.code_page_NOACCESS.E0001440.second_record.no_vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; good(E0001440,0)
+q1440.chain.code_page_NOACCESS.E0001440.second_record.vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440) good(E0001440,0)
+q1440.chain.code_page_NOACCESS.E0001440.second_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440) good(E0001440,0)
+q1440.chain.code_page_NOACCESS.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1;
+q1440.chain.code_page_NOACCESS.access_violation.first_record.vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1; veh(C0000005,1,other)
+q1440.chain.code_page_NOACCESS.access_violation.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=C0000005; dep=3,1; veh(C0000005,1,other)
+q1440.chain.code_page_NOACCESS.int3.first_record.no_vectored_handler	OK	0x00000000	-	 exit=4000001F; dep=3,1;
+q1440.chain.code_page_NOACCESS.int3.first_record.vectored_handler	OK	0x00000000	-	 exit=4000001F; dep=3,1; veh(80000003)
+q1440.chain.code_page_NOACCESS.int3.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=4000001F; dep=3,1; veh(80000003)
+q1440.chain.code_page_READONLY.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1;
+q1440.chain.code_page_READONLY.E0001440.first_record.vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440)
+q1440.chain.code_page_READONLY.E0001440.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440)
+q1440.chain.code_page_READONLY.E0001440.second_record.no_vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; good(E0001440,0)
+q1440.chain.code_page_READONLY.E0001440.second_record.vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440) good(E0001440,0)
+q1440.chain.code_page_READONLY.E0001440.second_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440) good(E0001440,0)
+q1440.chain.code_page_READONLY.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1;
+q1440.chain.code_page_READONLY.access_violation.first_record.vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1; veh(C0000005,1,other)
+q1440.chain.code_page_READONLY.access_violation.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=C0000005; dep=3,1; veh(C0000005,1,other)
+q1440.chain.code_page_READONLY.int3.first_record.no_vectored_handler	OK	0x00000000	-	 exit=4000001F; dep=3,1;
+q1440.chain.code_page_READONLY.int3.first_record.vectored_handler	OK	0x00000000	-	 exit=4000001F; dep=3,1; veh(80000003)
+q1440.chain.code_page_READONLY.int3.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=4000001F; dep=3,1; veh(80000003)
+q1440.chain.VirtualAlloc_READWRITE.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1;
+q1440.chain.VirtualAlloc_READWRITE.E0001440.first_record.vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440)
+q1440.chain.VirtualAlloc_READWRITE.E0001440.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440)
+q1440.chain.VirtualAlloc_READWRITE.E0001440.second_record.no_vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; good(E0001440,0)
+q1440.chain.VirtualAlloc_READWRITE.E0001440.second_record.vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440) good(E0001440,0)
+q1440.chain.VirtualAlloc_READWRITE.E0001440.second_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440) good(E0001440,0)
+q1440.chain.VirtualAlloc_READWRITE.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1;
+q1440.chain.VirtualAlloc_READWRITE.access_violation.first_record.vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1; veh(C0000005,1,other)
+q1440.chain.VirtualAlloc_READWRITE.access_violation.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=C0000005; dep=3,1; veh(C0000005,1,other)
+q1440.chain.VirtualAlloc_READWRITE.int3.first_record.no_vectored_handler	OK	0x00000000	-	 exit=4000001F; dep=3,1;
+q1440.chain.VirtualAlloc_READWRITE.int3.first_record.vectored_handler	OK	0x00000000	-	 exit=4000001F; dep=3,1; veh(80000003)
+q1440.chain.VirtualAlloc_READWRITE.int3.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=4000001F; dep=3,1; veh(80000003)
+q1440.chain.VirtualAlloc_EXECUTE_READWRITE.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1;
+q1440.chain.VirtualAlloc_EXECUTE_READWRITE.E0001440.first_record.vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440)
+q1440.chain.VirtualAlloc_EXECUTE_READWRITE.E0001440.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440)
+q1440.chain.VirtualAlloc_EXECUTE_READWRITE.E0001440.second_record.no_vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; good(E0001440,0)
+q1440.chain.VirtualAlloc_EXECUTE_READWRITE.E0001440.second_record.vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440) good(E0001440,0)
+q1440.chain.VirtualAlloc_EXECUTE_READWRITE.E0001440.second_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440) good(E0001440,0)
+q1440.chain.VirtualAlloc_EXECUTE_READWRITE.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1;
+q1440.chain.VirtualAlloc_EXECUTE_READWRITE.access_violation.first_record.vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1; veh(C0000005,1,other)
+q1440.chain.VirtualAlloc_EXECUTE_READWRITE.access_violation.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=C0000005; dep=3,1; veh(C0000005,1,other)
+q1440.chain.VirtualAlloc_EXECUTE_READWRITE.int3.first_record.no_vectored_handler	OK	0x00000000	-	 exit=4000001F; dep=3,1;
+q1440.chain.VirtualAlloc_EXECUTE_READWRITE.int3.first_record.vectored_handler	OK	0x00000000	-	 exit=4000001F; dep=3,1; veh(80000003)
+q1440.chain.VirtualAlloc_EXECUTE_READWRITE.int3.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=4000001F; dep=3,1; veh(80000003)
+q1440.chain.VirtualAlloc_NOACCESS.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1;
+q1440.chain.VirtualAlloc_NOACCESS.E0001440.first_record.vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440)
+q1440.chain.VirtualAlloc_NOACCESS.E0001440.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440)
+q1440.chain.VirtualAlloc_NOACCESS.E0001440.second_record.no_vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; good(E0001440,0)
+q1440.chain.VirtualAlloc_NOACCESS.E0001440.second_record.vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440) good(E0001440,0)
+q1440.chain.VirtualAlloc_NOACCESS.E0001440.second_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440) good(E0001440,0)
+q1440.chain.VirtualAlloc_NOACCESS.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1;
+q1440.chain.VirtualAlloc_NOACCESS.access_violation.first_record.vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1; veh(C0000005,1,other)
+q1440.chain.VirtualAlloc_NOACCESS.access_violation.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=C0000005; dep=3,1; veh(C0000005,1,other)
+q1440.chain.VirtualAlloc_NOACCESS.int3.first_record.no_vectored_handler	OK	0x00000000	-	 exit=4000001F; dep=3,1;
+q1440.chain.VirtualAlloc_NOACCESS.int3.first_record.vectored_handler	OK	0x00000000	-	 exit=4000001F; dep=3,1; veh(80000003)
+q1440.chain.VirtualAlloc_NOACCESS.int3.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=4000001F; dep=3,1; veh(80000003)
+q1440.chain.a_function.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=5; dep=3,1; good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain.a_function.E0001440.first_record.vectored_handler	OK	0x00000000	-	 exit=5; dep=3,1; veh(E0001440) good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain.a_function.E0001440.second_record.no_vectored_handler	OK	0x00000000	-	 exit=5; dep=3,1; good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain.a_function.E0001440.second_record.vectored_handler	OK	0x00000000	-	 exit=5; dep=3,1; veh(E0001440) good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain.a_function.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=5; dep=3,1; good(C0000005,0) filter(C0000005,0) hits=1
+q1440.chain.a_function.access_violation.first_record.vectored_handler	OK	0x00000000	-	 exit=5; dep=3,1; veh(C0000005,1,other) good(C0000005,0) filter(C0000005,0) hits=1
+q1440.chain.a_function.int3.first_record.no_vectored_handler	OK	0x00000000	-	 exit=5; dep=3,1; good(80000003,0) filter(80000003,0) hits=1
+q1440.chain.a_function.int3.first_record.vectored_handler	OK	0x00000000	-	 exit=5; dep=3,1; veh(80000003) good(80000003,0) filter(80000003,0) hits=1
+q1440.chain.NULL.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1;
+q1440.chain.NULL.E0001440.first_record.vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440)
+q1440.chain.NULL.E0001440.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440)
+q1440.chain.NULL.E0001440.second_record.no_vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; good(E0001440,0)
+q1440.chain.NULL.E0001440.second_record.vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440) good(E0001440,0)
+q1440.chain.NULL.E0001440.second_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440) good(E0001440,0)
+q1440.chain.NULL.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1;
+q1440.chain.NULL.access_violation.first_record.vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1; veh(C0000005,1,other)
+q1440.chain.NULL.access_violation.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=C0000005; dep=3,1; veh(C0000005,1,other)
+q1440.chain.NULL.int3.first_record.no_vectored_handler	OK	0x00000000	-	 exit=4000001F; dep=3,1;
+q1440.chain.NULL.int3.first_record.vectored_handler	OK	0x00000000	-	 exit=4000001F; dep=3,1; veh(80000003)
+q1440.chain.NULL.int3.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=4000001F; dep=3,1; veh(80000003)
+q1440.chain.address_9000.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1;
+q1440.chain.address_9000.E0001440.first_record.vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440)
+q1440.chain.address_9000.E0001440.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440)
+q1440.chain.address_9000.E0001440.second_record.no_vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; good(E0001440,0)
+q1440.chain.address_9000.E0001440.second_record.vectored_handler	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440) good(E0001440,0)
+q1440.chain.address_9000.E0001440.second_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440) good(E0001440,0)
+q1440.chain.address_9000.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1;
+q1440.chain.address_9000.access_violation.first_record.vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1; veh(C0000005,1,other)
+q1440.chain.address_9000.access_violation.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=C0000005; dep=3,1; veh(C0000005,1,other)
+q1440.chain.address_9000.int3.first_record.no_vectored_handler	OK	0x00000000	-	 exit=4000001F; dep=3,1;
+q1440.chain.address_9000.int3.first_record.vectored_handler	OK	0x00000000	-	 exit=4000001F; dep=3,1; veh(80000003)
+q1440.chain.address_9000.int3.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=4000001F; dep=3,1; veh(80000003)
+q1440.chain.end	INFO	-	-	starts=1
+q1440.chain_without_DEP.data_page_of_the_image.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain_without_DEP.data_page_of_the_image.E0001440.first_record.vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(E0001440) good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain_without_DEP.data_page_of_the_image.E0001440.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(E0001440) good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain_without_DEP.data_page_of_the_image.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; good(C0000005,0) filter(C0000005,0) hits=1
+q1440.chain_without_DEP.data_page_of_the_image.access_violation.first_record.vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(C0000005,1,other) good(C0000005,0) filter(C0000005,0) hits=1
+q1440.chain_without_DEP.data_page_of_the_image.access_violation.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(C0000005,1,other) good(C0000005,0) filter(C0000005,0) hits=1
+q1440.chain_without_DEP.code_page_NOACCESS.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; SetProcessDEPPolicy(0)=1 dep=0,0;
+q1440.chain_without_DEP.code_page_NOACCESS.E0001440.first_record.vectored_handler	OK	0x00000000	-	 exit=42; SetProcessDEPPolicy(0)=1 dep=0,0; veh(E0001440) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler)
+q1440.chain_without_DEP.code_page_NOACCESS.E0001440.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(E0001440) veh(C0000005,0,the_handler) good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain_without_DEP.code_page_NOACCESS.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; SetProcessDEPPolicy(0)=1 dep=0,0;
+q1440.chain_without_DEP.code_page_NOACCESS.access_violation.first_record.vectored_handler	OK	0x00000000	-	 exit=42; SetProcessDEPPolicy(0)=1 dep=0,0; veh(C0000005,1,other) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler)
+q1440.chain_without_DEP.code_page_NOACCESS.access_violation.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(C0000005,1,other) veh(C0000005,0,the_handler) good(C0000005,0) filter(C0000005,0) hits=1
+q1440.chain_without_DEP.code_page_READONLY.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain_without_DEP.code_page_READONLY.E0001440.first_record.vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(E0001440) good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain_without_DEP.code_page_READONLY.E0001440.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(E0001440) good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain_without_DEP.code_page_READONLY.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; good(C0000005,0) filter(C0000005,0) hits=1
+q1440.chain_without_DEP.code_page_READONLY.access_violation.first_record.vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(C0000005,1,other) good(C0000005,0) filter(C0000005,0) hits=1
+q1440.chain_without_DEP.code_page_READONLY.access_violation.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(C0000005,1,other) good(C0000005,0) filter(C0000005,0) hits=1
+q1440.chain_without_DEP.VirtualAlloc_READWRITE.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain_without_DEP.VirtualAlloc_READWRITE.E0001440.first_record.vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(E0001440) good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain_without_DEP.VirtualAlloc_READWRITE.E0001440.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(E0001440) good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain_without_DEP.VirtualAlloc_READWRITE.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; good(C0000005,0) filter(C0000005,0) hits=1
+q1440.chain_without_DEP.VirtualAlloc_READWRITE.access_violation.first_record.vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(C0000005,1,other) good(C0000005,0) filter(C0000005,0) hits=1
+q1440.chain_without_DEP.VirtualAlloc_READWRITE.access_violation.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(C0000005,1,other) good(C0000005,0) filter(C0000005,0) hits=1
+q1440.chain_without_DEP.VirtualAlloc_EXECUTE_READWRITE.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain_without_DEP.VirtualAlloc_EXECUTE_READWRITE.E0001440.first_record.vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(E0001440) good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain_without_DEP.VirtualAlloc_EXECUTE_READWRITE.E0001440.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(E0001440) good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain_without_DEP.VirtualAlloc_EXECUTE_READWRITE.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; good(C0000005,0) filter(C0000005,0) hits=1
+q1440.chain_without_DEP.VirtualAlloc_EXECUTE_READWRITE.access_violation.first_record.vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(C0000005,1,other) good(C0000005,0) filter(C0000005,0) hits=1
+q1440.chain_without_DEP.VirtualAlloc_EXECUTE_READWRITE.access_violation.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(C0000005,1,other) good(C0000005,0) filter(C0000005,0) hits=1
+q1440.chain_without_DEP.VirtualAlloc_NOACCESS.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; SetProcessDEPPolicy(0)=1 dep=0,0;
+q1440.chain_without_DEP.VirtualAlloc_NOACCESS.E0001440.first_record.vectored_handler	OK	0x00000000	-	 exit=42; SetProcessDEPPolicy(0)=1 dep=0,0; veh(E0001440) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler)
+q1440.chain_without_DEP.VirtualAlloc_NOACCESS.E0001440.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(E0001440) veh(C0000005,0,the_handler) good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain_without_DEP.VirtualAlloc_NOACCESS.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; SetProcessDEPPolicy(0)=1 dep=0,0;
+q1440.chain_without_DEP.VirtualAlloc_NOACCESS.access_violation.first_record.vectored_handler	OK	0x00000000	-	 exit=42; SetProcessDEPPolicy(0)=1 dep=0,0; veh(C0000005,1,other) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler)
+q1440.chain_without_DEP.VirtualAlloc_NOACCESS.access_violation.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(C0000005,1,other) veh(C0000005,0,the_handler) good(C0000005,0) filter(C0000005,0) hits=1
+q1440.chain_without_DEP.a_function.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain_without_DEP.a_function.E0001440.first_record.vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(E0001440) good(E0001440,0) filter(E0001440,0) hits=1
+q1440.chain_without_DEP.a_function.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; good(C0000005,0) filter(C0000005,0) hits=1
+q1440.chain_without_DEP.a_function.access_violation.first_record.vectored_handler	OK	0x00000000	-	 exit=5; SetProcessDEPPolicy(0)=1 dep=0,0; veh(C0000005,1,other) good(C0000005,0) filter(C0000005,0) hits=1
+q1440.chain_without_DEP.NULL.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; SetProcessDEPPolicy(0)=1 dep=0,0;
+q1440.chain_without_DEP.NULL.E0001440.first_record.vectored_handler	OK	0x00000000	-	 exit=42; SetProcessDEPPolicy(0)=1 dep=0,0; veh(E0001440) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler)
+q1440.chain_without_DEP.NULL.E0001440.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=42; SetProcessDEPPolicy(0)=1 dep=0,0; veh(E0001440) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler)
+q1440.chain_without_DEP.NULL.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; SetProcessDEPPolicy(0)=1 dep=0,0;
+q1440.chain_without_DEP.NULL.access_violation.first_record.vectored_handler	OK	0x00000000	-	 exit=42; SetProcessDEPPolicy(0)=1 dep=0,0; veh(C0000005,1,other) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler)
+q1440.chain_without_DEP.NULL.access_violation.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=42; SetProcessDEPPolicy(0)=1 dep=0,0; veh(C0000005,1,other) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler)
+q1440.chain_without_DEP.address_9000.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; SetProcessDEPPolicy(0)=1 dep=0,0;
+q1440.chain_without_DEP.address_9000.E0001440.first_record.vectored_handler	OK	0x00000000	-	 exit=42; SetProcessDEPPolicy(0)=1 dep=0,0; veh(E0001440) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler)
+q1440.chain_without_DEP.address_9000.E0001440.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=42; SetProcessDEPPolicy(0)=1 dep=0,0; veh(E0001440) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler)
+q1440.chain_without_DEP.address_9000.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; SetProcessDEPPolicy(0)=1 dep=0,0;
+q1440.chain_without_DEP.address_9000.access_violation.first_record.vectored_handler	OK	0x00000000	-	 exit=42; SetProcessDEPPolicy(0)=1 dep=0,0; veh(C0000005,1,other) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler)
+q1440.chain_without_DEP.address_9000.access_violation.first_record.vectored_handler_makes_it_executable	OK	0x00000000	-	 exit=42; SetProcessDEPPolicy(0)=1 dep=0,0; veh(C0000005,1,other) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler) veh(C0000005,0,the_handler)
+q1440.chain_without_DEP.end	INFO	-	-	starts=1
+q1440.end.the_chain_ends_at_the_programs_record.a_function	OK	0x00000000	-	 exit=E0001440; dep=3,1; veh(E0001440)
+q1440.end.the_chain_goes_on.a_function	OK	0x00000000	-	 exit=5; dep=3,1; veh(E0001440) good(E0001440,0) filter(E0001440,0) hits=1
+q1440.end.end	INFO	-	-	starts=1

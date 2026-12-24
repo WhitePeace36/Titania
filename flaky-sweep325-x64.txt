@@ -1,0 +1,15 @@
+q1440.p6.a.line#27
+q1440.p6.a.line#35
+q1440.p6.a.line#36
+q1440.p6.a.line#40
+q1440.p6.a.line#42
+q1440.p6.a.line#43
+q1440.p6.a.line#46
+q1440.p6.a.line#47
+q1440.p6.a.line#50
+q1440.p6.a.line#52
+q1440.p6.a.line#65
+q1440.p6.a.line#68
+q1440.p6.a.line#84
+q1440.p6.a.line#85
+q1440.p7.a.ok   RegQueryInfoKey

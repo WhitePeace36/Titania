@@ -1,0 +1,5 @@
+q1440.assert.ucrtbase.app_type_2_gui.handler.gui_program
+q1440.assert.ucrtbase.app_type_not_set.handler.gui_program
+q1440.exit.msvcrt.exit(3)_and__exit(7)
+q1440.exit.msvcrt.exit(3)_and_exit(7)
+q1440.exit.ucrtbase.exit(3)_and_quick_exit(7)

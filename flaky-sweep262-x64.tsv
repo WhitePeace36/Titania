@@ -1,0 +1,18 @@
+1	q1440.heap.subsystem_5.1.HeapCreate(EXECUTE)_and_free_of_a_foreign_block	OK	0x00000000	-	the_program_ends:C0000374 
+2	q1440.heap.subsystem_5.1.HeapCreate(EXECUTE)_and_free_of_a_foreign_block	OK	0x00000000	-	the_program_ends:C0000374 
+3	q1440.heap.subsystem_5.1.HeapCreate(EXECUTE)_and_free_of_a_foreign_block	OK	0x00000000	-	the_program_ends:C0000005 
+1	q1440.heap.subsystem_5.2.HeapCreate(EXECUTE)_and_free_of_a_foreign_block	OK	0x00000000	-	the_program_ends:C0000374 
+2	q1440.heap.subsystem_5.2.HeapCreate(EXECUTE)_and_free_of_a_foreign_block	OK	0x00000000	-	the_program_ends:C0000005 
+3	q1440.heap.subsystem_5.2.HeapCreate(EXECUTE)_and_free_of_a_foreign_block	OK	0x00000000	-	the_program_ends:C0000005 
+1	q1440.heap.subsystem_6.0.HeapCreate(EXECUTE)_and_free_of_a_foreign_block	OK	0x00000000	-	the_program_ends:C0000374 
+2	q1440.heap.subsystem_6.0.HeapCreate(EXECUTE)_and_free_of_a_foreign_block	OK	0x00000000	-	the_program_ends:C0000374 
+3	q1440.heap.subsystem_6.0.HeapCreate(EXECUTE)_and_free_of_a_foreign_block	OK	0x00000000	-	the_program_ends:C0000005 
+1	q1440.heap.subsystem_6.0.HeapFree_after_8_bytes_before_the_block	OK	0x00000000	-	the_program_ends:C0000005 
+2	q1440.heap.subsystem_6.0.HeapFree_after_8_bytes_before_the_block	OK	0x00000000	-	the_program_ends:C0000374 
+3	q1440.heap.subsystem_6.0.HeapFree_after_8_bytes_before_the_block	OK	0x00000000	-	the_program_ends:C0000374 
+1	
+2	
+3	q1440.shot.another_process.affinity_10	TIMEOUT	-	-	-
+1	q1440.shot.another_process.affinity_2	TIMEOUT	-	-	-
+2	q1440.shot.another_process.affinity_2	TIMEOUT	-	-	-
+3	q1440.shot.another_process.affinity_2	SKIP:no_window	-	-	-

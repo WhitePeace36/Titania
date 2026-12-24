@@ -1,0 +1,18 @@
+order.return_from_main n=25 PT process=25 thread=0 other_late=2 TP process=25 thread=0 other_late=2 259=0
+order.ExitProcess n=25 PT process=22 thread=3 other_late=4 TP process=22 thread=3 other_late=3 259=0
+order.ExitProcess_on_another_thread n=25 PT process=0 thread=25 other_late=25 TP process=0 thread=25 other_late=25 259=0
+order.crash n=25 PT process=0 thread=25 other_late=25 TP process=0 thread=25 other_late=25 259=0
+order.ExitThread_of_the_last_thread n=25 PT process=25 thread=0 other_late=0 TP process=25 thread=0 other_late=0 259=0
+order.TerminateProcess_of_itself n=25 PT process=0 thread=25 other_late=25 TP process=0 thread=25 other_late=25 259=0
+order.TerminateProcess_from_outside n=25 PT process=9 thread=16 other_late=17 TP process=9 thread=16 other_late=16 259=0
+poll.return_from_main n=25 both=3 process_only=22 (259: 18) thread_only=0 (259: 0)
+poll.ExitProcess n=25 both=3 process_only=22 (259: 19) thread_only=0 (259: 0)
+poll.ExitProcess_on_another_thread n=25 both=0 process_only=0 (259: 0) thread_only=25 (259: 0)
+poll.crash n=25 both=0 process_only=0 (259: 0) thread_only=25 (259: 0)
+poll.ExitThread_of_the_last_thread n=25 both=3 process_only=22 (259: 20) thread_only=0 (259: 0)
+poll.TerminateProcess_of_itself n=25 both=0 process_only=0 (259: 0) thread_only=25 (259: 0)
+poll.TerminateProcess_from_outside n=25 both=0 process_only=11 (259: 11) thread_only=14 (259: 0)
+terminate.never_ran made=2000 ended=2000 freed=0 lost_kib=0
+terminate.sleeping made=2000 ended=2000 freed=2000 lost_kib=7168
+terminate.in_a_wait_with_64_KiB_stack_reserve made=2000 ended=2000 freed=2000 lost_kib=7168
+terminate.ExitThread_for_comparison made=2000 ended=2000 freed=0 lost_kib=0

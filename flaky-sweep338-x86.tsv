@@ -1,0 +1,33 @@
+1	q1440.order.ReleaseSemaphore_1.in_a_row	OK	0x00000000	-	 1234 1243 1243 1234 1234 1243 1243 1234 1243 1243
+2	q1440.order.ReleaseSemaphore_1.in_a_row	OK	0x00000000	-	 1234 1234 1243 1243 1243 1234 1243 1243 2143 1234
+3	q1440.order.ReleaseSemaphore_1.in_a_row	OK	0x00000000	-	 1243 1243 2134 1243 1432 1243 1243 1243 1243 1234
+1	q1440.order.SetEvent.auto_reset.in_a_row	OK	0x00000000	-	 1243 1324 1432 1243 1243 1234 1243 2134 1243 1243
+2	q1440.order.SetEvent.auto_reset.in_a_row	OK	0x00000000	-	 1243 1243 1243 1243 1243 1234 1243 1234 1243 1234
+3	q1440.order.SetEvent.auto_reset.in_a_row	OK	0x00000000	-	 1423 1234 1234 1234 2134 1243 1243 1324 1243 1243
+1	q1440.order.SetEvent.auto_reset.WaitForMultipleObjects.in_a_row	OK	0x00000000	-	 1243 2431 1243 1243 2134 1243 1243 1243 2143 1324
+2	q1440.order.SetEvent.auto_reset.WaitForMultipleObjects.in_a_row	OK	0x00000000	-	 1243 1234 1324 1324 1234 1243 1243 1324 1243 1234
+3	q1440.order.SetEvent.auto_reset.WaitForMultipleObjects.in_a_row	OK	0x00000000	-	 1324 1234 1243 2134 1234 1243 1243 1324 1243 1234
+1	q1440.order.WakeByAddressSingle.in_a_row	OK	0x00000000	-	 1243 1243 2134 1243 1243 1324 1243 1243 1243 1234
+2	q1440.order.WakeByAddressSingle.in_a_row	OK	0x00000000	-	 1243 1243 1243 1234 1234 1234 1243 1243 1243 1432
+3	q1440.order.WakeByAddressSingle.in_a_row	OK	0x00000000	-	 1234 1243 1243 1243 1234 1243 1324 1243 1234 1243
+1	q1440.order.WakeConditionVariable.CS.in_a_row	OK	0x00000000	-	 1324 1234 1243 1234 1243 1243 1324 1324 1243 1234
+2	q1440.order.WakeConditionVariable.CS.in_a_row	OK	0x00000000	-	 1243 1243 1234 1234 1243 1243 2134 1243 1243 1234
+3	q1440.order.WakeConditionVariable.CS.in_a_row	OK	0x00000000	-	 1234 1243 1234 1243 1243 1234 1324 1243 2431 1234
+1	q1440.order.WakeConditionVariable.SRW_shared.in_a_row	OK	0x00000000	-	 1243 1234 1243 1243 1243 1243 1234 1324 1243 1243
+2	q1440.order.WakeConditionVariable.SRW_shared.in_a_row	OK	0x00000000	-	 1324 1243 1243 1243 1432 1432 1243 1342 1234 1234
+3	q1440.order.WakeConditionVariable.SRW_shared.in_a_row	OK	0x00000000	-	 1243 1243 1243 1324 1243 1243 1243 1324 1234 1234
+1	q1440.order.WakeConditionVariable.SRW.in_a_row	OK	0x00000000	-	 1234 1243 1243 1243 1234 1234 1243 1243 1234 1243
+2	q1440.order.WakeConditionVariable.SRW.in_a_row	OK	0x00000000	-	 1234 2134 1234 1243 1243 1243 1324 1234 1243 1432
+3	q1440.order.WakeConditionVariable.SRW.in_a_row	OK	0x00000000	-	 1234 1243 1324 1243 1243 1243 1234 1243 1243 1243
+1	q1440.suspended.critical_section.spin_4000.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_exclusive=the waiter was quicker acquire_exclusive=waits(still after the release)
+2	q1440.suspended.critical_section.spin_4000.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_exclusive=the waiter was quicker acquire_exclusive=the waiter was quicker(still after the release)
+3	q1440.suspended.critical_section.spin_4000.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_exclusive=yes acquire_exclusive=yes
+1	q1440.suspended.SRW.held_exclusive.reader_waits.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_shared=the waiter was quicker try_exclusive=yes acquire_shared=yes acquire_exclusive=the waiter was quicker(still after the release)
+2	q1440.suspended.SRW.held_exclusive.reader_waits.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_shared=yes try_exclusive=yes acquire_shared=yes acquire_exclusive=yes
+3	q1440.suspended.SRW.held_exclusive.reader_waits.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_shared=yes try_exclusive=the waiter was quicker acquire_shared=the waiter was quicker acquire_exclusive=the waiter was quicker(still after the release)
+1	q1440.suspended.SRW.held_exclusive.writer_waits.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_shared=yes try_exclusive=yes acquire_shared=yes acquire_exclusive=the waiter was quicker(still after the release)
+2	q1440.suspended.SRW.held_exclusive.writer_waits.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_shared=yes try_exclusive=yes acquire_shared=the waiter was quicker(still after the release) acquire_exclusive=yes
+3	q1440.suspended.SRW.held_exclusive.writer_waits.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_shared=the waiter was quicker try_exclusive=the waiter was quicker acquire_shared=the waiter was quicker(still after the release) acquire_exclusive=yes
+1	q1440.suspended.SRW.held_shared.writer_waits.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_shared=the waiter was quicker try_exclusive=the waiter was quicker acquire_shared=yes acquire_exclusive=the waiter was quicker(still after the release)
+2	q1440.suspended.SRW.held_shared.writer_waits.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_shared=the waiter was quicker try_exclusive=the waiter was quicker acquire_shared=the waiter was quicker(still after the release) acquire_exclusive=yes
+3	q1440.suspended.SRW.held_shared.writer_waits.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_shared=yes try_exclusive=the waiter was quicker acquire_shared=yes acquire_exclusive=the waiter was quicker(still after the release)

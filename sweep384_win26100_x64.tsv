@@ -1,0 +1,581 @@
+#oracle v2 suite=q1440stream ptr=8 groups=4
+q1440.write.msvcrt.r+b.r8w8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+b.r8w4088ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,4088)=4088 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+b.r8w4096ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,4096)=4088 [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+b.r8w5000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,5000)=4088 [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+b.r8w20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=16376 [error=1 eof=0] fclose=0 || file 16384 bytes: W 4096+12288
+q1440.write.msvcrt.r+b.r8cex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+b.r8sex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputs=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+b.r8pex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fprintf=3 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+b.r8uex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputwc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+b.r8w20000ew8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=16376 [error=1 eof=0] fwrite(1,8)=0 [error=1 eof=0] fclose=0 || file 16384 bytes: W 4096+12288
+q1440.write.msvcrt.r+b.r8cecex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+b.r8w20000er8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=16376 [error=1 eof=0] fread(1,8)=0 [error=1 eof=1] fclose=0 || file 16384 bytes: W 4096+12288
+q1440.write.msvcrt.r+b.r8zw20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 20008 bytes: W 8+20000
+q1440.write.msvcrt.r+b.r8zw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes: W 8+8
+q1440.write.msvcrt.r+b.r8zcex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes: W 8+1
+q1440.write.msvcrt.r+b.r8Fw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fflush=0 fwrite(1,8)=0 [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+b.r8Fcex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fflush=0 fputc=-1 [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+b.r8192w20000ex	OK	0x00000000	-	 fread(1,8192)=8192"abcdefgh" fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 28192 bytes: W 8192+20000
+q1440.write.msvcrt.r+b.r8192cex	OK	0x00000000	-	 fread(1,8192)=8192"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8193 bytes: W 8192+1
+q1440.write.msvcrt.r+b.r8193w8ex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8200 bytes: W 8192+8
+q1440.write.msvcrt.r+b.r8193w20000ex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 28192 bytes: W 8192+20000
+q1440.write.msvcrt.r+b.r8193cex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8193 bytes: W 8192+1
+q1440.write.msvcrt.r+b.r4096w20000ex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 24096 bytes: W 4096+20000
+q1440.write.msvcrt.r+b.r4096w8ex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes: W 4096+8
+q1440.write.msvcrt.r+b.r4096cex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes: W 4096+1
+q1440.write.msvcrt.r+b.r5000w8ex	OK	0x00000000	-	 fread(1,5000)=5000"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+b.gw20000ex	OK	0x00000000	-	 fgetc=97 fwrite(1,20000)=16383 [error=1 eof=0] fclose=0 || file 16384 bytes: W 4096+12288
+q1440.write.msvcrt.r+b.gcex	OK	0x00000000	-	 fgetc=97 fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+b.lw8ex	OK	0x00000000	-	 fgets(100)=99"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+b.r8Uw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" ungetc=85 fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+b.r8w0ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,0)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+b.w8r0w8ex	OK	0x00000000	-	 fwrite(1,8)=8 fread(1,0)=0 fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+16
+q1440.write.msvcrt.a+b.r8w8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.a+b.r8w4088ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,4088)=4088 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.a+b.r8w4096ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,4096)=4088 [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.a+b.r8w5000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,5000)=4088 [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.a+b.r8w20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=16376 [error=1 eof=0] fclose=0 || file 20480 bytes: W 8192+12288
+q1440.write.msvcrt.a+b.r8cex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.a+b.r8sex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputs=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.a+b.r8pex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fprintf=3 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.a+b.r8uex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputwc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.a+b.r8w20000ew8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=16376 [error=1 eof=0] fwrite(1,8)=0 [error=1 eof=0] fclose=0 || file 20480 bytes: W 8192+12288
+q1440.write.msvcrt.a+b.r8cecex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.a+b.r8w20000er8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=16376 [error=1 eof=0] fread(1,8)=0 [error=1 eof=1] fclose=0 || file 20480 bytes: W 8192+12288
+q1440.write.msvcrt.a+b.r8zw20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 28192 bytes: W 8192+20000
+q1440.write.msvcrt.a+b.r8zw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8200 bytes: W 8192+8
+q1440.write.msvcrt.a+b.r8zcex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fputc=87 [error=0 eof=0] fclose=0 || file 8193 bytes: W 8192+1
+q1440.write.msvcrt.a+b.r8Fw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fflush=0 fwrite(1,8)=0 [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.a+b.r8Fcex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fflush=0 fputc=-1 [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.a+b.r8192w20000ex	OK	0x00000000	-	 fread(1,8192)=8192"abcdefgh" fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 28192 bytes: W 8192+20000
+q1440.write.msvcrt.a+b.r8192cex	OK	0x00000000	-	 fread(1,8192)=8192"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8193 bytes: W 8192+1
+q1440.write.msvcrt.a+b.r8193w8ex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8200 bytes: W 8192+8
+q1440.write.msvcrt.a+b.r8193w20000ex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 28192 bytes: W 8192+20000
+q1440.write.msvcrt.a+b.r8193cex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8193 bytes: W 8192+1
+q1440.write.msvcrt.a+b.r4096w20000ex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 28192 bytes: W 8192+20000
+q1440.write.msvcrt.a+b.r4096w8ex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8200 bytes: W 8192+8
+q1440.write.msvcrt.a+b.r4096cex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8193 bytes: W 8192+1
+q1440.write.msvcrt.a+b.r5000w8ex	OK	0x00000000	-	 fread(1,5000)=5000"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.a+b.gw20000ex	OK	0x00000000	-	 fgetc=97 fwrite(1,20000)=16383 [error=1 eof=0] fclose=0 || file 20480 bytes: W 8192+12288
+q1440.write.msvcrt.a+b.gcex	OK	0x00000000	-	 fgetc=97 fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.a+b.lw8ex	OK	0x00000000	-	 fgets(100)=99"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.a+b.r8Uw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" ungetc=85 fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.a+b.r8w0ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,0)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.a+b.w8r0w8ex	OK	0x00000000	-	 fwrite(1,8)=8 fread(1,0)=0 fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8208 bytes: W 8192+16
+q1440.write.msvcrt.rb.r8w8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8w4088ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,4088)=4088 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8w4096ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,4096)=4088(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8w5000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,5000)=4088(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8w20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=4088(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8cex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8sex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputs=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8pex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fprintf=3 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8uex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputwc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8w20000ew8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=4088(errno 9) [error=1 eof=0] fwrite(1,8)=0(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8cecex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8w20000er8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=4088(errno 9) [error=1 eof=0] fread(1,8)=8"opqrstuv" [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8zw20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fwrite(1,20000)=0(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8zw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fwrite(1,8)=0(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8zcex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fputc=-1(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8Fw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fflush=0 fwrite(1,8)=0(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8Fcex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fflush=0 fputc=-1(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8192w20000ex	OK	0x00000000	-	 fread(1,8192)=8192"abcdefgh" fwrite(1,20000)=0(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8192cex	OK	0x00000000	-	 fread(1,8192)=8192"abcdefgh" fputc=-1(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8193w8ex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fwrite(1,8)=0(errno 9) [error=1 eof=1] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8193w20000ex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fwrite(1,20000)=0(errno 9) [error=1 eof=1] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8193cex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fputc=-1(errno 9) [error=1 eof=1] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r4096w20000ex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fwrite(1,20000)=0(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r4096w8ex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fwrite(1,8)=0(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r4096cex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fputc=-1(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r5000w8ex	OK	0x00000000	-	 fread(1,5000)=5000"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.gw20000ex	OK	0x00000000	-	 fgetc=97 fwrite(1,20000)=4095(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.gcex	OK	0x00000000	-	 fgetc=97 fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.lw8ex	OK	0x00000000	-	 fgets(100)=99"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8Uw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" ungetc=85 fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.r8w0ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,0)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.rb.w8r0w8ex	OK	0x00000000	-	 fwrite(1,8)=0(errno 9) fread(1,0)=0 fwrite(1,8)=0(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+.r8w8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+.r8w4088ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,4088)=4088 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+.r8w4096ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,4096)=4088 [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+.r8w5000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,5000)=4088 [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+.r8w20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=16376 [error=1 eof=0] fclose=0 || file 16384 bytes: W 4096+12288
+q1440.write.msvcrt.r+.r8cex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+.r8sex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputs=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+.r8pex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fprintf=3 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+.r8uex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputwc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+.r8w20000ew8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=16376 [error=1 eof=0] fwrite(1,8)=0 [error=1 eof=0] fclose=0 || file 16384 bytes: W 4096+12288
+q1440.write.msvcrt.r+.r8cecex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+.r8w20000er8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=16376 [error=1 eof=0] fread(1,8)=0 [error=1 eof=1] fclose=0 || file 16384 bytes: W 4096+12288
+q1440.write.msvcrt.r+.r8zw20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 20008 bytes: W 8+20000
+q1440.write.msvcrt.r+.r8zw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes: W 8+8
+q1440.write.msvcrt.r+.r8zcex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes: W 8+1
+q1440.write.msvcrt.r+.r8Fw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fflush=0 fwrite(1,8)=0 [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+.r8Fcex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fflush=0 fputc=-1 [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+.r8192w20000ex	OK	0x00000000	-	 fread(1,8192)=8192"abcdefgh" fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 28192 bytes: W 8192+20000
+q1440.write.msvcrt.r+.r8192cex	OK	0x00000000	-	 fread(1,8192)=8192"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8193 bytes: W 8192+1
+q1440.write.msvcrt.r+.r8193w8ex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8200 bytes: W 8192+8
+q1440.write.msvcrt.r+.r8193w20000ex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 28192 bytes: W 8192+20000
+q1440.write.msvcrt.r+.r8193cex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8193 bytes: W 8192+1
+q1440.write.msvcrt.r+.r4096w20000ex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 24096 bytes: W 4096+20000
+q1440.write.msvcrt.r+.r4096w8ex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes: W 4096+8
+q1440.write.msvcrt.r+.r4096cex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes: W 4096+1
+q1440.write.msvcrt.r+.r5000w8ex	OK	0x00000000	-	 fread(1,5000)=5000"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+.gw20000ex	OK	0x00000000	-	 fgetc=97 fwrite(1,20000)=16383 [error=1 eof=0] fclose=0 || file 16384 bytes: W 4096+12288
+q1440.write.msvcrt.r+.gcex	OK	0x00000000	-	 fgetc=97 fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+.lw8ex	OK	0x00000000	-	 fgets(100)=99"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+.r8Uw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" ungetc=85 fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+.r8w0ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,0)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.msvcrt.r+.w8r0w8ex	OK	0x00000000	-	 fwrite(1,8)=8 fread(1,0)=0 fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+16
+q1440.write.ucrtbase.r+b.r8w8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.r8w4088ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,4088)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.r8w4096ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,4096)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.r8w5000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,5000)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.r8w20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.r8cex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.r8sex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputs=-1 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.r8pex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fprintf=3 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.r8uex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputwc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.r8w20000ew8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=0 [error=0 eof=0] fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.r8cecex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.r8w20000er8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=0 [error=0 eof=0] fread(1,8)=8"ijklmnop" [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.r8zw20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 20008 bytes: W 8+20000
+q1440.write.ucrtbase.r+b.r8zw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes: W 8+8
+q1440.write.ucrtbase.r+b.r8zcex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes: W 8+1
+q1440.write.ucrtbase.r+b.r8Fw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fflush=0 fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.r8Fcex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fflush=0 fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.r8192w20000ex	OK	0x00000000	-	 fread(1,8192)=8192"abcdefgh" fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 28192 bytes: W 8192+20000
+q1440.write.ucrtbase.r+b.r8192cex	OK	0x00000000	-	 fread(1,8192)=8192"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8193 bytes: W 8192+1
+q1440.write.ucrtbase.r+b.r8193w8ex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8200 bytes: W 8192+8
+q1440.write.ucrtbase.r+b.r8193w20000ex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 28192 bytes: W 8192+20000
+q1440.write.ucrtbase.r+b.r8193cex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8193 bytes: W 8192+1
+q1440.write.ucrtbase.r+b.r4096w20000ex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 24096 bytes: W 4096+20000
+q1440.write.ucrtbase.r+b.r4096w8ex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes: W 4096+8
+q1440.write.ucrtbase.r+b.r4096cex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes: W 4096+1
+q1440.write.ucrtbase.r+b.r5000w8ex	OK	0x00000000	-	 fread(1,5000)=5000"abcdefgh" fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.gw20000ex	OK	0x00000000	-	 fgetc=97 fwrite(1,20000)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.gcex	OK	0x00000000	-	 fgetc=97 fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.lw8ex	OK	0x00000000	-	 fgets(100)=99"abcdefgh" fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.r8Uw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" ungetc=85 fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.r8w0ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,0)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+b.w8r0w8ex	OK	0x00000000	-	 fwrite(1,8)=8 fread(1,0)=0 fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+16
+q1440.write.ucrtbase.a+b.r8w8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.r8w4088ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,4088)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.r8w4096ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,4096)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.r8w5000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,5000)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.r8w20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.r8cex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.r8sex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputs=-1 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.r8pex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fprintf=3 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.r8uex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputwc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.r8w20000ew8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=0 [error=0 eof=0] fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.r8cecex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.r8w20000er8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=0 [error=0 eof=0] fread(1,8)=8"ijklmnop" [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.r8zw20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 28192 bytes: W 8192+20000
+q1440.write.ucrtbase.a+b.r8zw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8200 bytes: W 8192+8
+q1440.write.ucrtbase.a+b.r8zcex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fputc=87 [error=0 eof=0] fclose=0 || file 8193 bytes: W 8192+1
+q1440.write.ucrtbase.a+b.r8Fw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fflush=0 fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.r8Fcex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fflush=0 fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.r8192w20000ex	OK	0x00000000	-	 fread(1,8192)=8192"abcdefgh" fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 28192 bytes: W 8192+20000
+q1440.write.ucrtbase.a+b.r8192cex	OK	0x00000000	-	 fread(1,8192)=8192"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8193 bytes: W 8192+1
+q1440.write.ucrtbase.a+b.r8193w8ex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8200 bytes: W 8192+8
+q1440.write.ucrtbase.a+b.r8193w20000ex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 28192 bytes: W 8192+20000
+q1440.write.ucrtbase.a+b.r8193cex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8193 bytes: W 8192+1
+q1440.write.ucrtbase.a+b.r4096w20000ex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 28192 bytes: W 8192+20000
+q1440.write.ucrtbase.a+b.r4096w8ex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8200 bytes: W 8192+8
+q1440.write.ucrtbase.a+b.r4096cex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8193 bytes: W 8192+1
+q1440.write.ucrtbase.a+b.r5000w8ex	OK	0x00000000	-	 fread(1,5000)=5000"abcdefgh" fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.gw20000ex	OK	0x00000000	-	 fgetc=97 fwrite(1,20000)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.gcex	OK	0x00000000	-	 fgetc=97 fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.lw8ex	OK	0x00000000	-	 fgets(100)=99"abcdefgh" fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.r8Uw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" ungetc=85 fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.r8w0ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,0)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.a+b.w8r0w8ex	OK	0x00000000	-	 fwrite(1,8)=8 fread(1,0)=0 fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8208 bytes: W 8192+16
+q1440.write.ucrtbase.rb.r8w8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8w4088ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,4088)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8w4096ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,4096)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8w5000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,5000)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8w20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8cex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8sex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputs=-1 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8pex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fprintf=3 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8uex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputwc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8w20000ew8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=0 [error=0 eof=0] fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8cecex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8w20000er8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=0 [error=0 eof=0] fread(1,8)=8"ijklmnop" [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8zw20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fwrite(1,20000)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8zw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8zcex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8Fw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fflush=0 fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8Fcex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fflush=0 fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8192w20000ex	OK	0x00000000	-	 fread(1,8192)=8192"abcdefgh" fwrite(1,20000)=0(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8192cex	OK	0x00000000	-	 fread(1,8192)=8192"abcdefgh" fputc=-1(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8193w8ex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fwrite(1,8)=0(errno 9) [error=1 eof=1] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8193w20000ex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fwrite(1,20000)=0(errno 9) [error=1 eof=1] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8193cex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fputc=-1(errno 9) [error=1 eof=1] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r4096w20000ex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fwrite(1,20000)=0(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r4096w8ex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fwrite(1,8)=0(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r4096cex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fputc=-1(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r5000w8ex	OK	0x00000000	-	 fread(1,5000)=5000"abcdefgh" fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.gw20000ex	OK	0x00000000	-	 fgetc=97 fwrite(1,20000)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.gcex	OK	0x00000000	-	 fgetc=97 fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.lw8ex	OK	0x00000000	-	 fgets(100)=99"abcdefgh" fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8Uw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" ungetc=85 fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.r8w0ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,0)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.rb.w8r0w8ex	OK	0x00000000	-	 fwrite(1,8)=0(errno 9) fread(1,0)=0 fwrite(1,8)=0(errno 9) [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.r8w8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.r8w4088ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,4088)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.r8w4096ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,4096)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.r8w5000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,5000)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.r8w20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.r8cex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.r8sex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputs=-1 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.r8pex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fprintf=3 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.r8uex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputwc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.r8w20000ew8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=0 [error=0 eof=0] fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.r8cecex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.r8w20000er8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=0 [error=0 eof=0] fread(1,8)=8"ijklmnop" [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.r8zw20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 20008 bytes: W 8+20000
+q1440.write.ucrtbase.r+.r8zw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes: W 8+8
+q1440.write.ucrtbase.r+.r8zcex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fseek(0,CUR)=0 fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes: W 8+1
+q1440.write.ucrtbase.r+.r8Fw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fflush=0 fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.r8Fcex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fflush=0 fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.r8192w20000ex	OK	0x00000000	-	 fread(1,8192)=8192"abcdefgh" fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 28192 bytes: W 8192+20000
+q1440.write.ucrtbase.r+.r8192cex	OK	0x00000000	-	 fread(1,8192)=8192"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8193 bytes: W 8192+1
+q1440.write.ucrtbase.r+.r8193w8ex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8200 bytes: W 8192+8
+q1440.write.ucrtbase.r+.r8193w20000ex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 28192 bytes: W 8192+20000
+q1440.write.ucrtbase.r+.r8193cex	OK	0x00000000	-	 fread(1,8193)=8192"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8193 bytes: W 8192+1
+q1440.write.ucrtbase.r+.r4096w20000ex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 24096 bytes: W 4096+20000
+q1440.write.ucrtbase.r+.r4096w8ex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes: W 4096+8
+q1440.write.ucrtbase.r+.r4096cex	OK	0x00000000	-	 fread(1,4096)=4096"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes: W 4096+1
+q1440.write.ucrtbase.r+.r5000w8ex	OK	0x00000000	-	 fread(1,5000)=5000"abcdefgh" fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.gw20000ex	OK	0x00000000	-	 fgetc=97 fwrite(1,20000)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.gcex	OK	0x00000000	-	 fgetc=97 fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.lw8ex	OK	0x00000000	-	 fgets(100)=99"abcdefgh" fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.r8Uw8ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" ungetc=85 fwrite(1,8)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.r8w0ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,0)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.write.ucrtbase.r+.w8r0w8ex	OK	0x00000000	-	 fwrite(1,8)=8 fread(1,0)=0 fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+16
+q1440.write.end	INFO	-	-	starts=1
+q1440.read.msvcrt.w+b.X512r8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.w+b.X511r8ex	OK	0x00000000	-	 511 x fwrite(1,8)=4088 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 4096 bytes: W 0+4088 other 8
+q1440.read.msvcrt.w+b.X513r8ex	OK	0x00000000	-	 513 x fwrite(1,8)=4104 fread(1,8)=8"WWWWWWWW" [error=0 eof=0] fclose=0 || file 4112 bytes: W 0+4112
+q1440.read.msvcrt.w+b.X1r8ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 16 bytes: W 0+8 other 8
+q1440.read.msvcrt.w+b.X500r200ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,200)=96"" [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4000 other 96
+q1440.read.msvcrt.w+b.X500r96ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,96)=96"" [error=0 eof=0] fclose=0 || file 4096 bytes: W 0+4000 other 96
+q1440.read.msvcrt.w+b.X512gex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fgetc=-1 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.w+b.X1gex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fgetc=0 [error=0 eof=0] fclose=0 || file 9 bytes: W 0+8 other 1
+q1440.read.msvcrt.w+b.X1lex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fgets(100)=0"" [error=0 eof=0] fclose=0 || file 107 bytes: W 0+8 other 99
+q1440.read.msvcrt.w+b.X512f8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(8,1)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.w+b.X512r8er8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fread(1,8)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.w+b.X512r8eX1ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] 1 x fwrite(1,8)=8 [error=1 eof=0] fclose=0 || file 4104 bytes: W 0+4104
+q1440.read.msvcrt.w+b.X1r8eX1ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] 1 x fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 24 bytes: W 0+8 W 16+8 other 8
+q1440.read.msvcrt.w+b.X512r5000ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,5000)=0 [error=0 eof=1] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.w+b.X1r5000ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,5000)=4088"" [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+8 other 4088
+q1440.read.msvcrt.w+b.X512Fr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fflush=0 fread(1,8)=0 [error=0 eof=1] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.w+b.X512zr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fseek(0,CUR)=0 fread(1,8)=0 [error=0 eof=1] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.w+b.X512Zr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 rewind fread(1,8)=8"WWWWWWWW" [error=0 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.w+b.X512r8eZr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] rewind fread(1,8)=8"WWWWWWWW" [error=0 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.w+b.X512r8tex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 ftell=4096 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.w+b.X512r8eFex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fflush=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.w+b.w5000r8ex	OK	0x00000000	-	 fwrite(1,5000)=5000 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 5008 bytes: W 0+5000 other 8
+q1440.read.msvcrt.w+b.w20000r8ex	OK	0x00000000	-	 fwrite(1,20000)=20000 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 20008 bytes: W 0+20000 other 8
+q1440.read.msvcrt.w+b.X1024r8ex	OK	0x00000000	-	 1024 x fwrite(1,8)=8192 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+8192
+q1440.read.msvcrt.w+b.X512x	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.w+b.cgex	OK	0x00000000	-	 fputc=87 fgetc=0 [error=0 eof=0] fclose=0 || file 2 bytes: W 0+1 other 1
+q1440.read.msvcrt.w+b.cr8ex	OK	0x00000000	-	 fputc=87 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 9 bytes: W 0+1 other 8
+q1440.read.msvcrt.w+b.sr8ex	OK	0x00000000	-	 fputs=0 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 11 bytes: W 0+3 other 8
+q1440.read.msvcrt.w+b.X512Uex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 ungetc=-1 [error=0 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.w+b.X1r0X1ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,0)=0 1 x fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 16 bytes: W 0+16
+q1440.read.msvcrt.r+b.X512r8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.msvcrt.r+b.X511r8ex	OK	0x00000000	-	 511 x fwrite(1,8)=4088 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+4088 other 8
+q1440.read.msvcrt.r+b.X513r8ex	OK	0x00000000	-	 513 x fwrite(1,8)=4104 fread(1,8)=8"WWWWWWWW" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+4112
+q1440.read.msvcrt.r+b.X1r8ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+8 other 8
+q1440.read.msvcrt.r+b.X500r200ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,200)=96"" [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4000 other 96
+q1440.read.msvcrt.r+b.X500r96ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,96)=96"" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+4000 other 96
+q1440.read.msvcrt.r+b.X512gex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fgetc=-1 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.msvcrt.r+b.X1gex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fgetc=0 [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+8 other 1
+q1440.read.msvcrt.r+b.X1lex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fgets(100)=0"" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+8 other 99
+q1440.read.msvcrt.r+b.X512f8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(8,1)=0 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.msvcrt.r+b.X512r8er8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fread(1,8)=0 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.msvcrt.r+b.X512r8eX1ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] 1 x fwrite(1,8)=8 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4104
+q1440.read.msvcrt.r+b.X1r8eX1ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] 1 x fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+8 W 16+8 other 8
+q1440.read.msvcrt.r+b.X512r5000ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,5000)=4096"abcdefgh" [error=1 eof=0] fclose=0 || file 8192 bytes: W 4096+4096
+q1440.read.msvcrt.r+b.X1r5000ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,5000)=4088"" [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+8 other 4088
+q1440.read.msvcrt.r+b.X512Fr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fflush=0 fread(1,8)=8"opqrstuv" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.msvcrt.r+b.X512zr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fseek(0,CUR)=0 fread(1,8)=8"opqrstuv" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.msvcrt.r+b.X512Zr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 rewind fread(1,8)=8"WWWWWWWW" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.msvcrt.r+b.X512r8eZr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] rewind fread(1,8)=8"WWWWWWWW" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.msvcrt.r+b.X512r8tex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 ftell=4096 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.msvcrt.r+b.X512r8eFex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fflush=0 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.msvcrt.r+b.w5000r8ex	OK	0x00000000	-	 fwrite(1,5000)=5000 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+5000 other 8
+q1440.read.msvcrt.r+b.w20000r8ex	OK	0x00000000	-	 fwrite(1,20000)=20000 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 20008 bytes: W 0+20000 other 8
+q1440.read.msvcrt.r+b.X1024r8ex	OK	0x00000000	-	 1024 x fwrite(1,8)=8192 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+8192
+q1440.read.msvcrt.r+b.X512x	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.msvcrt.r+b.cgex	OK	0x00000000	-	 fputc=87 fgetc=0 [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+1 other 1
+q1440.read.msvcrt.r+b.cr8ex	OK	0x00000000	-	 fputc=87 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+1 other 8
+q1440.read.msvcrt.r+b.sr8ex	OK	0x00000000	-	 fputs=0 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+3 other 8
+q1440.read.msvcrt.r+b.X512Uex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 ungetc=-1 [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.msvcrt.r+b.X1r0X1ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,0)=0 1 x fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+16
+q1440.read.msvcrt.a+b.X512r8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.msvcrt.a+b.X511r8ex	OK	0x00000000	-	 511 x fwrite(1,8)=4088 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 12288 bytes: W 8192+4088 other 8
+q1440.read.msvcrt.a+b.X513r8ex	OK	0x00000000	-	 513 x fwrite(1,8)=4104 fread(1,8)=8"WWWWWWWW" [error=0 eof=0] fclose=0 || file 12304 bytes: W 8192+4112
+q1440.read.msvcrt.a+b.X1r8ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8208 bytes: W 8192+8 other 8
+q1440.read.msvcrt.a+b.X500r200ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,200)=96"" [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4000 other 96
+q1440.read.msvcrt.a+b.X500r96ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,96)=96"" [error=0 eof=0] fclose=0 || file 12288 bytes: W 8192+4000 other 96
+q1440.read.msvcrt.a+b.X512gex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fgetc=-1 [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.msvcrt.a+b.X1gex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fgetc=0 [error=0 eof=0] fclose=0 || file 8201 bytes: W 8192+8 other 1
+q1440.read.msvcrt.a+b.X1lex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fgets(100)=0"" [error=0 eof=0] fclose=0 || file 8299 bytes: W 8192+8 other 99
+q1440.read.msvcrt.a+b.X512f8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(8,1)=0 [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.msvcrt.a+b.X512r8er8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fread(1,8)=0 [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.msvcrt.a+b.X512r8eX1ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] 1 x fwrite(1,8)=8 [error=1 eof=0] fclose=0 || file 12296 bytes: W 8192+4104
+q1440.read.msvcrt.a+b.X1r8eX1ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] 1 x fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8216 bytes: W 8192+8 W 8208+8 other 8
+q1440.read.msvcrt.a+b.X512r5000ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,5000)=0 [error=0 eof=1] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.msvcrt.a+b.X1r5000ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,5000)=4088"" [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+8 other 4088
+q1440.read.msvcrt.a+b.X512Fr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fflush=0 fread(1,8)=0 [error=0 eof=1] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.msvcrt.a+b.X512zr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fseek(0,CUR)=0 fread(1,8)=0 [error=0 eof=1] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.msvcrt.a+b.X512Zr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 rewind fread(1,8)=8"abcdefgh" [error=0 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.msvcrt.a+b.X512r8eZr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] rewind fread(1,8)=8"abcdefgh" [error=0 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.msvcrt.a+b.X512r8tex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 ftell=12288 [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.msvcrt.a+b.X512r8eFex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fflush=0 [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.msvcrt.a+b.w5000r8ex	OK	0x00000000	-	 fwrite(1,5000)=5000 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 13200 bytes: W 8192+5000 other 8
+q1440.read.msvcrt.a+b.w20000r8ex	OK	0x00000000	-	 fwrite(1,20000)=20000 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 28200 bytes: W 8192+20000 other 8
+q1440.read.msvcrt.a+b.X1024r8ex	OK	0x00000000	-	 1024 x fwrite(1,8)=8192 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 16384 bytes: W 8192+8192
+q1440.read.msvcrt.a+b.X512x	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.msvcrt.a+b.cgex	OK	0x00000000	-	 fputc=87 fgetc=0 [error=0 eof=0] fclose=0 || file 8194 bytes: W 8192+1 other 1
+q1440.read.msvcrt.a+b.cr8ex	OK	0x00000000	-	 fputc=87 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8201 bytes: W 8192+1 other 8
+q1440.read.msvcrt.a+b.sr8ex	OK	0x00000000	-	 fputs=0 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8203 bytes: W 8192+3 other 8
+q1440.read.msvcrt.a+b.X512Uex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 ungetc=-1 [error=0 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.msvcrt.a+b.X1r0X1ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,0)=0 1 x fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8208 bytes: W 8192+16
+q1440.read.msvcrt.wb.X512r8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.wb.X511r8ex	OK	0x00000000	-	 511 x fwrite(1,8)=4088 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 4096 bytes: W 0+4088 other 8
+q1440.read.msvcrt.wb.X513r8ex	OK	0x00000000	-	 513 x fwrite(1,8)=4104 fread(1,8)=8"WWWWWWWW" [error=0 eof=0] fclose=0 || file 4112 bytes: W 0+4112
+q1440.read.msvcrt.wb.X1r8ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 16 bytes: W 0+8 other 8
+q1440.read.msvcrt.wb.X500r200ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,200)=96"" [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4000 other 96
+q1440.read.msvcrt.wb.X500r96ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,96)=96"" [error=0 eof=0] fclose=0 || file 4096 bytes: W 0+4000 other 96
+q1440.read.msvcrt.wb.X512gex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fgetc=-1 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.wb.X1gex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fgetc=0 [error=0 eof=0] fclose=0 || file 9 bytes: W 0+8 other 1
+q1440.read.msvcrt.wb.X1lex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fgets(100)=0"" [error=0 eof=0] fclose=0 || file 107 bytes: W 0+8 other 99
+q1440.read.msvcrt.wb.X512f8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(8,1)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.wb.X512r8er8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fread(1,8)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.wb.X512r8eX1ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] 1 x fwrite(1,8)=8 [error=1 eof=0] fclose=0 || file 4104 bytes: W 0+4104
+q1440.read.msvcrt.wb.X1r8eX1ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] 1 x fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 24 bytes: W 0+8 W 16+8 other 8
+q1440.read.msvcrt.wb.X512r5000ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,5000)=0(errno 9) [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.wb.X1r5000ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,5000)=4088"" [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+8 other 4088
+q1440.read.msvcrt.wb.X512Fr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fflush=0 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.wb.X512zr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fseek(0,CUR)=0 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.wb.X512Zr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 rewind fread(1,8)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.wb.X512r8eZr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] rewind fread(1,8)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.wb.X512r8tex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 ftell=4096 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.wb.X512r8eFex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fflush=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.wb.w5000r8ex	OK	0x00000000	-	 fwrite(1,5000)=5000 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 5008 bytes: W 0+5000 other 8
+q1440.read.msvcrt.wb.w20000r8ex	OK	0x00000000	-	 fwrite(1,20000)=20000 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 20008 bytes: W 0+20000 other 8
+q1440.read.msvcrt.wb.X1024r8ex	OK	0x00000000	-	 1024 x fwrite(1,8)=8192 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+8192
+q1440.read.msvcrt.wb.X512x	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.wb.cgex	OK	0x00000000	-	 fputc=87 fgetc=0 [error=0 eof=0] fclose=0 || file 2 bytes: W 0+1 other 1
+q1440.read.msvcrt.wb.cr8ex	OK	0x00000000	-	 fputc=87 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 9 bytes: W 0+1 other 8
+q1440.read.msvcrt.wb.sr8ex	OK	0x00000000	-	 fputs=0 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 11 bytes: W 0+3 other 8
+q1440.read.msvcrt.wb.X512Uex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 ungetc=-1 [error=0 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.msvcrt.wb.X1r0X1ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,0)=0 1 x fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 16 bytes: W 0+16
+q1440.read.ucrtbase.w+b.X512r8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.w+b.X511r8ex	OK	0x00000000	-	 511 x fwrite(1,8)=4088 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 4096 bytes: W 0+4088 other 8
+q1440.read.ucrtbase.w+b.X513r8ex	OK	0x00000000	-	 513 x fwrite(1,8)=4104 fread(1,8)=8"WWWWWWWW" [error=0 eof=0] fclose=0 || file 4112 bytes: W 0+4112
+q1440.read.ucrtbase.w+b.X1r8ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 16 bytes: W 0+8 other 8
+q1440.read.ucrtbase.w+b.X500r200ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,200)=96"" [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4000 other 96
+q1440.read.ucrtbase.w+b.X500r96ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,96)=96"" [error=0 eof=0] fclose=0 || file 4096 bytes: W 0+4000 other 96
+q1440.read.ucrtbase.w+b.X512gex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fgetc=-1 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.w+b.X1gex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fgetc=0 [error=0 eof=0] fclose=0 || file 9 bytes: W 0+8 other 1
+q1440.read.ucrtbase.w+b.X1lex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fgets(100)=0"" [error=0 eof=0] fclose=0 || file 107 bytes: W 0+8 other 99
+q1440.read.ucrtbase.w+b.X512f8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(8,1)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.w+b.X512r8er8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fread(1,8)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.w+b.X512r8eX1ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] 1 x fwrite(1,8)=8 [error=1 eof=0] fclose=0 || file 4104 bytes: W 0+4104
+q1440.read.ucrtbase.w+b.X1r8eX1ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] 1 x fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 24 bytes: W 0+8 W 16+8 other 8
+q1440.read.ucrtbase.w+b.X512r5000ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,5000)=0 [error=0 eof=1] fclose=0 || file 0 bytes:
+q1440.read.ucrtbase.w+b.X1r5000ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,5000)=4088"" [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+8 other 4088
+q1440.read.ucrtbase.w+b.X512Fr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fflush=0 fread(1,8)=0 [error=0 eof=1] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.w+b.X512zr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fseek(0,CUR)=0 fread(1,8)=0 [error=0 eof=1] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.w+b.X512Zr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 rewind fread(1,8)=8"WWWWWWWW" [error=0 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.w+b.X512r8eZr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] rewind fread(1,8)=8"WWWWWWWW" [error=0 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.w+b.X512r8tex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 ftell=4096 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.w+b.X512r8eFex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fflush=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.w+b.w5000r8ex	OK	0x00000000	-	 fwrite(1,5000)=5000 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 5008 bytes: W 0+5000 other 8
+q1440.read.ucrtbase.w+b.w20000r8ex	OK	0x00000000	-	 fwrite(1,20000)=20000 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 20008 bytes: W 0+20000 other 8
+q1440.read.ucrtbase.w+b.X1024r8ex	OK	0x00000000	-	 1024 x fwrite(1,8)=8192 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+8192
+q1440.read.ucrtbase.w+b.X512x	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.w+b.cgex	OK	0x00000000	-	 fputc=87 fgetc=0 [error=0 eof=0] fclose=0 || file 2 bytes: W 0+1 other 1
+q1440.read.ucrtbase.w+b.cr8ex	OK	0x00000000	-	 fputc=87 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 9 bytes: W 0+1 other 8
+q1440.read.ucrtbase.w+b.sr8ex	OK	0x00000000	-	 fputs=0 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 11 bytes: W 0+3 other 8
+q1440.read.ucrtbase.w+b.X512Uex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 ungetc=85 [error=0 eof=0] fclose=0 || file 0 bytes:
+q1440.read.ucrtbase.w+b.X1r0X1ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,0)=0 1 x fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 16 bytes: W 0+16
+q1440.read.ucrtbase.r+b.X512r8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.ucrtbase.r+b.X511r8ex	OK	0x00000000	-	 511 x fwrite(1,8)=4088 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+4088 other 8
+q1440.read.ucrtbase.r+b.X513r8ex	OK	0x00000000	-	 513 x fwrite(1,8)=4104 fread(1,8)=8"WWWWWWWW" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+4112
+q1440.read.ucrtbase.r+b.X1r8ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+8 other 8
+q1440.read.ucrtbase.r+b.X500r200ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,200)=96"" [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4000 other 96
+q1440.read.ucrtbase.r+b.X500r96ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,96)=96"" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+4000 other 96
+q1440.read.ucrtbase.r+b.X512gex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fgetc=-1 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.ucrtbase.r+b.X1gex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fgetc=0 [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+8 other 1
+q1440.read.ucrtbase.r+b.X1lex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fgets(100)=0"" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+8 other 99
+q1440.read.ucrtbase.r+b.X512f8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(8,1)=0 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.ucrtbase.r+b.X512r8er8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fread(1,8)=0 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.ucrtbase.r+b.X512r8eX1ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] 1 x fwrite(1,8)=8 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4104
+q1440.read.ucrtbase.r+b.X1r8eX1ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] 1 x fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+8 W 16+8 other 8
+q1440.read.ucrtbase.r+b.X512r5000ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,5000)=4096"abcdefgh" [error=1 eof=0] fclose=0 || file 8192 bytes:
+q1440.read.ucrtbase.r+b.X1r5000ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,5000)=4088"" [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+8 other 4088
+q1440.read.ucrtbase.r+b.X512Fr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fflush=0 fread(1,8)=8"opqrstuv" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.ucrtbase.r+b.X512zr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fseek(0,CUR)=0 fread(1,8)=8"opqrstuv" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.ucrtbase.r+b.X512Zr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 rewind fread(1,8)=8"WWWWWWWW" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.ucrtbase.r+b.X512r8eZr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] rewind fread(1,8)=8"WWWWWWWW" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.ucrtbase.r+b.X512r8tex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 ftell=4096 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.ucrtbase.r+b.X512r8eFex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fflush=0 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.ucrtbase.r+b.w5000r8ex	OK	0x00000000	-	 fwrite(1,5000)=5000 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+5000 other 8
+q1440.read.ucrtbase.r+b.w20000r8ex	OK	0x00000000	-	 fwrite(1,20000)=20000 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 20008 bytes: W 0+20000 other 8
+q1440.read.ucrtbase.r+b.X1024r8ex	OK	0x00000000	-	 1024 x fwrite(1,8)=8192 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+8192
+q1440.read.ucrtbase.r+b.X512x	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fclose=0 || file 8192 bytes: W 0+4096
+q1440.read.ucrtbase.r+b.cgex	OK	0x00000000	-	 fputc=87 fgetc=0 [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+1 other 1
+q1440.read.ucrtbase.r+b.cr8ex	OK	0x00000000	-	 fputc=87 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+1 other 8
+q1440.read.ucrtbase.r+b.sr8ex	OK	0x00000000	-	 fputs=0 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+3 other 8
+q1440.read.ucrtbase.r+b.X512Uex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 ungetc=85 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.read.ucrtbase.r+b.X1r0X1ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,0)=0 1 x fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+16
+q1440.read.ucrtbase.a+b.X512r8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.ucrtbase.a+b.X511r8ex	OK	0x00000000	-	 511 x fwrite(1,8)=4088 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 12288 bytes: W 8192+4088 other 8
+q1440.read.ucrtbase.a+b.X513r8ex	OK	0x00000000	-	 513 x fwrite(1,8)=4104 fread(1,8)=8"WWWWWWWW" [error=0 eof=0] fclose=0 || file 12304 bytes: W 8192+4112
+q1440.read.ucrtbase.a+b.X1r8ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8208 bytes: W 8192+8 other 8
+q1440.read.ucrtbase.a+b.X500r200ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,200)=96"" [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4000 other 96
+q1440.read.ucrtbase.a+b.X500r96ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,96)=96"" [error=0 eof=0] fclose=0 || file 12288 bytes: W 8192+4000 other 96
+q1440.read.ucrtbase.a+b.X512gex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fgetc=-1 [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.ucrtbase.a+b.X1gex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fgetc=0 [error=0 eof=0] fclose=0 || file 8201 bytes: W 8192+8 other 1
+q1440.read.ucrtbase.a+b.X1lex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fgets(100)=0"" [error=0 eof=0] fclose=0 || file 8299 bytes: W 8192+8 other 99
+q1440.read.ucrtbase.a+b.X512f8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(8,1)=0 [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.ucrtbase.a+b.X512r8er8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fread(1,8)=0 [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.ucrtbase.a+b.X512r8eX1ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] 1 x fwrite(1,8)=8 [error=1 eof=0] fclose=0 || file 12296 bytes: W 8192+4104
+q1440.read.ucrtbase.a+b.X1r8eX1ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] 1 x fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8216 bytes: W 8192+8 W 8208+8 other 8
+q1440.read.ucrtbase.a+b.X512r5000ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,5000)=0 [error=0 eof=1] fclose=0 || file 8192 bytes:
+q1440.read.ucrtbase.a+b.X1r5000ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,5000)=4088"" [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+8 other 4088
+q1440.read.ucrtbase.a+b.X512Fr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fflush=0 fread(1,8)=0 [error=0 eof=1] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.ucrtbase.a+b.X512zr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fseek(0,CUR)=0 fread(1,8)=0 [error=0 eof=1] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.ucrtbase.a+b.X512Zr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 rewind fread(1,8)=8"abcdefgh" [error=0 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.ucrtbase.a+b.X512r8eZr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] rewind fread(1,8)=8"abcdefgh" [error=0 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.ucrtbase.a+b.X512r8tex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 ftell=12288 [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.ucrtbase.a+b.X512r8eFex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fflush=0 [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.ucrtbase.a+b.w5000r8ex	OK	0x00000000	-	 fwrite(1,5000)=5000 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 13200 bytes: W 8192+5000 other 8
+q1440.read.ucrtbase.a+b.w20000r8ex	OK	0x00000000	-	 fwrite(1,20000)=20000 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 28200 bytes: W 8192+20000 other 8
+q1440.read.ucrtbase.a+b.X1024r8ex	OK	0x00000000	-	 1024 x fwrite(1,8)=8192 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 16384 bytes: W 8192+8192
+q1440.read.ucrtbase.a+b.X512x	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fclose=0 || file 12288 bytes: W 8192+4096
+q1440.read.ucrtbase.a+b.cgex	OK	0x00000000	-	 fputc=87 fgetc=0 [error=0 eof=0] fclose=0 || file 8194 bytes: W 8192+1 other 1
+q1440.read.ucrtbase.a+b.cr8ex	OK	0x00000000	-	 fputc=87 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8201 bytes: W 8192+1 other 8
+q1440.read.ucrtbase.a+b.sr8ex	OK	0x00000000	-	 fputs=0 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8203 bytes: W 8192+3 other 8
+q1440.read.ucrtbase.a+b.X512Uex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 ungetc=85 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.read.ucrtbase.a+b.X1r0X1ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,0)=0 1 x fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 8208 bytes: W 8192+16
+q1440.read.ucrtbase.wb.X512r8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.wb.X511r8ex	OK	0x00000000	-	 511 x fwrite(1,8)=4088 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 4096 bytes: W 0+4088 other 8
+q1440.read.ucrtbase.wb.X513r8ex	OK	0x00000000	-	 513 x fwrite(1,8)=4104 fread(1,8)=8"WWWWWWWW" [error=0 eof=0] fclose=0 || file 4112 bytes: W 0+4112
+q1440.read.ucrtbase.wb.X1r8ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 16 bytes: W 0+8 other 8
+q1440.read.ucrtbase.wb.X500r200ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,200)=96"" [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4000 other 96
+q1440.read.ucrtbase.wb.X500r96ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,96)=96"" [error=0 eof=0] fclose=0 || file 4096 bytes: W 0+4000 other 96
+q1440.read.ucrtbase.wb.X512gex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fgetc=-1 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.wb.X1gex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fgetc=0 [error=0 eof=0] fclose=0 || file 9 bytes: W 0+8 other 1
+q1440.read.ucrtbase.wb.X1lex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fgets(100)=0"" [error=0 eof=0] fclose=0 || file 107 bytes: W 0+8 other 99
+q1440.read.ucrtbase.wb.X512f8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(8,1)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.wb.X512r8er8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fread(1,8)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.wb.X512r8eX1ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] 1 x fwrite(1,8)=8 [error=1 eof=0] fclose=0 || file 4104 bytes: W 0+4104
+q1440.read.ucrtbase.wb.X1r8eX1ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] 1 x fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 24 bytes: W 0+8 W 16+8 other 8
+q1440.read.ucrtbase.wb.X512r5000ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,5000)=0(errno 9) [error=1 eof=0] fclose=0 || file 0 bytes:
+q1440.read.ucrtbase.wb.X1r5000ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,5000)=4088"" [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+8 other 4088
+q1440.read.ucrtbase.wb.X512Fr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fflush=0 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.wb.X512zr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fseek(0,CUR)=0 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.wb.X512Zr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 rewind fread(1,8)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.wb.X512r8eZr8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] rewind fread(1,8)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.wb.X512r8tex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 ftell=4096 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.wb.X512r8eFex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fflush=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.wb.w5000r8ex	OK	0x00000000	-	 fwrite(1,5000)=5000 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 5008 bytes: W 0+5000 other 8
+q1440.read.ucrtbase.wb.w20000r8ex	OK	0x00000000	-	 fwrite(1,20000)=20000 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 20008 bytes: W 0+20000 other 8
+q1440.read.ucrtbase.wb.X1024r8ex	OK	0x00000000	-	 1024 x fwrite(1,8)=8192 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+8192
+q1440.read.ucrtbase.wb.X512x	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.wb.cgex	OK	0x00000000	-	 fputc=87 fgetc=0 [error=0 eof=0] fclose=0 || file 2 bytes: W 0+1 other 1
+q1440.read.ucrtbase.wb.cr8ex	OK	0x00000000	-	 fputc=87 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 9 bytes: W 0+1 other 8
+q1440.read.ucrtbase.wb.sr8ex	OK	0x00000000	-	 fputs=0 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 11 bytes: W 0+3 other 8
+q1440.read.ucrtbase.wb.X512Uex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 ungetc=-1 [error=0 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.read.ucrtbase.wb.X1r0X1ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,0)=0 1 x fwrite(1,8)=8 [error=0 eof=0] fclose=0 || file 16 bytes: W 0+16
+q1440.read.end	INFO	-	-	starts=1
+q1440.text.msvcrt.w+.X512r8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.text.msvcrt.w+.X1r8ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 16 bytes: W 0+8 other 8
+q1440.text.msvcrt.w+.X500r200ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,200)=96"" [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4000 other 96
+q1440.text.msvcrt.w+.X512gex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fgetc=-1 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.text.msvcrt.w+.r8w20000ex	OK	0x00000000	-	 fread(1,8)=0 fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 20000 bytes: W 0+20000
+q1440.text.msvcrt.w+.r8cex	OK	0x00000000	-	 fread(1,8)=0 fputc=87 [error=0 eof=0] fclose=0 || file 1 bytes: W 0+1
+q1440.text.msvcrt.w+.r8uex	OK	0x00000000	-	 fread(1,8)=0 fputwc=87 [error=0 eof=0] fclose=0 || file 1 bytes: W 0+1
+q1440.text.msvcrt.a+.X512r8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.text.msvcrt.a+.X1r8ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8208 bytes: W 8192+8 other 8
+q1440.text.msvcrt.a+.X500r200ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,200)=96"" [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4000 other 96
+q1440.text.msvcrt.a+.X512gex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fgetc=-1 [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.text.msvcrt.a+.r8w20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=16376 [error=1 eof=0] fclose=0 || file 20480 bytes: W 8192+12288
+q1440.text.msvcrt.a+.r8cex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.text.msvcrt.a+.r8uex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputwc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.text.msvcrt.r+.X512r8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.text.msvcrt.r+.X1r8ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+8 other 8
+q1440.text.msvcrt.r+.X500r200ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,200)=96"" [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4000 other 96
+q1440.text.msvcrt.r+.X512gex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fgetc=-1 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.text.msvcrt.r+.r8w20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=16376 [error=1 eof=0] fclose=0 || file 16384 bytes: W 4096+12288
+q1440.text.msvcrt.r+.r8cex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.text.msvcrt.r+.r8uex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputwc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.text.ucrtbase.w+.X512r8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.text.ucrtbase.w+.X1r8ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 16 bytes: W 0+8 other 8
+q1440.text.ucrtbase.w+.X500r200ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,200)=96"" [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4000 other 96
+q1440.text.ucrtbase.w+.X512gex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fgetc=-1 [error=1 eof=0] fclose=0 || file 4096 bytes: W 0+4096
+q1440.text.ucrtbase.w+.r8w20000ex	OK	0x00000000	-	 fread(1,8)=0 fwrite(1,20000)=20000 [error=0 eof=0] fclose=0 || file 20000 bytes: W 0+20000
+q1440.text.ucrtbase.w+.r8cex	OK	0x00000000	-	 fread(1,8)=0 fputc=87 [error=0 eof=0] fclose=0 || file 1 bytes: W 0+1
+q1440.text.ucrtbase.w+.r8uex	OK	0x00000000	-	 fread(1,8)=0 fputwc=87 [error=0 eof=0] fclose=0 || file 1 bytes: W 0+1
+q1440.text.ucrtbase.a+.X512r8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.text.ucrtbase.a+.X1r8ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8208 bytes: W 8192+8 other 8
+q1440.text.ucrtbase.a+.X500r200ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,200)=96"" [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4000 other 96
+q1440.text.ucrtbase.a+.X512gex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fgetc=-1 [error=1 eof=0] fclose=0 || file 12288 bytes: W 8192+4096
+q1440.text.ucrtbase.a+.r8w20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.text.ucrtbase.a+.r8cex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.text.ucrtbase.a+.r8uex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputwc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.text.ucrtbase.r+.X512r8ex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fread(1,8)=0 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.text.ucrtbase.r+.X1r8ex	OK	0x00000000	-	 1 x fwrite(1,8)=8 fread(1,8)=8"" [error=0 eof=0] fclose=0 || file 8192 bytes: W 0+8 other 8
+q1440.text.ucrtbase.r+.X500r200ex	OK	0x00000000	-	 500 x fwrite(1,8)=4000 fread(1,200)=96"" [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4000 other 96
+q1440.text.ucrtbase.r+.X512gex	OK	0x00000000	-	 512 x fwrite(1,8)=4096 fgetc=-1 [error=1 eof=0] fclose=0 || file 8192 bytes: W 0+4096
+q1440.text.ucrtbase.r+.r8w20000ex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fwrite(1,20000)=0 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.text.ucrtbase.r+.r8cex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.text.ucrtbase.r+.r8uex	OK	0x00000000	-	 fread(1,8)=8"abcdefgh" fputwc=87 [error=0 eof=0] fclose=0 || file 8192 bytes:
+q1440.text.end	INFO	-	-	starts=1
+q1440.spawn.msvcrt._spawnve.A=1	OK	0x00000000	-	exit=0 says=[A SystemRoot (2) result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.msvcrt._spawnve.environment_NULL	OK	0x00000000	-	exit=0 says=[a full environment result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.msvcrt._spawnve.own_SystemRoot	OK	0x00000000	-	exit=0 says=[A SystemRoot (2) result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.msvcrt._spawnve.empty_list	OK	0x00000000	-	exit=0 says=[SystemRoot (1) result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.msvcrt._spawnve.without_initialize	OK	0x00000000	-	exit=0 says=[A SystemRoot (2) result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.msvcrt._spawnve.without_FLS	OK	0x00000000	-	exit=0 says=[A SystemRoot (2) result=44 errno=77 exception=00000000 there=1]
+q1440.spawn.msvcrt._execve.A=1	OK	0x00000000	-	exit=0 says=[FLS-callback A SystemRoot (2)]
+q1440.spawn.msvcrt._execve.environment_NULL	OK	0x00000000	-	exit=0 says=[FLS-callback a full environment]
+q1440.spawn.msvcrt._execve.own_SystemRoot	OK	0x00000000	-	exit=0 says=[FLS-callback A SystemRoot (2)]
+q1440.spawn.msvcrt._execve.empty_list	OK	0x00000000	-	exit=0 says=[FLS-callback SystemRoot (1)]
+q1440.spawn.msvcrt._execve.without_initialize	OK	0x00000000	-	exit=0 says=[FLS-callback A SystemRoot (2)]
+q1440.spawn.msvcrt._execve.without_FLS	OK	0x00000000	-	exit=0 says=[A SystemRoot (2)]
+q1440.spawn.msvcrt._spawnv.A=1	OK	0x00000000	-	exit=0 says=[a full environment result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.msvcrt._spawnvpe.A=1	OK	0x00000000	-	exit=0 says=[A SystemRoot (2) result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.msvcrt._spawnvpe.environment_NULL	OK	0x00000000	-	exit=0 says=[a full environment result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.msvcrt._spawnvpe.own_SystemRoot	OK	0x00000000	-	exit=0 says=[A SystemRoot (2) result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.msvcrt._spawnvpe.empty_list	OK	0x00000000	-	exit=0 says=[SystemRoot (1) result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.msvcrt._spawnvpe.without_initialize	OK	0x00000000	-	exit=0 says=[A SystemRoot (2) result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.msvcrt._spawnvpe.without_FLS	OK	0x00000000	-	exit=0 says=[A SystemRoot (2) result=44 errno=77 exception=00000000 there=1]
+q1440.spawn.ucrtbase._spawnve.A=1	OK	0x00000000	-	exit=0 says=[init=0 A SystemRoot (2) result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.ucrtbase._spawnve.environment_NULL	OK	0x00000000	-	exit=0 says=[init=0 a full environment result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.ucrtbase._spawnve.own_SystemRoot	OK	0x00000000	-	exit=0 says=[init=0 A SystemRoot (2) result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.ucrtbase._spawnve.empty_list	OK	0x00000000	-	exit=0 says=[init=0 SystemRoot (1) result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.ucrtbase._spawnve.without_initialize	OK	0x00000000	-	exit=0 says=[A SystemRoot (2) result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.ucrtbase._spawnve.without_FLS	OK	0x00000000	-	exit=0 says=[init=0 A SystemRoot (2) result=44 errno=77 exception=00000000 there=1]
+q1440.spawn.ucrtbase._execve.A=1	OK	0x00000000	-	exit=0 says=[init=0 FLS-callback A SystemRoot (2)]
+q1440.spawn.ucrtbase._execve.environment_NULL	OK	0x00000000	-	exit=0 says=[init=0 FLS-callback a full environment]
+q1440.spawn.ucrtbase._execve.own_SystemRoot	OK	0x00000000	-	exit=0 says=[init=0 FLS-callback A SystemRoot (2)]
+q1440.spawn.ucrtbase._execve.empty_list	OK	0x00000000	-	exit=0 says=[init=0 FLS-callback SystemRoot (1)]
+q1440.spawn.ucrtbase._execve.without_initialize	OK	0x00000000	-	exit=0 says=[FLS-callback A SystemRoot (2)]
+q1440.spawn.ucrtbase._execve.without_FLS	OK	0x00000000	-	exit=0 says=[init=0 A SystemRoot (2)]
+q1440.spawn.ucrtbase._spawnv.A=1	OK	0x00000000	-	exit=0 says=[init=0 a full environment result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.ucrtbase._spawnvpe.A=1	OK	0x00000000	-	exit=0 says=[init=0 A SystemRoot (2) result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.ucrtbase._spawnvpe.environment_NULL	OK	0x00000000	-	exit=0 says=[init=0 a full environment result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.ucrtbase._spawnvpe.own_SystemRoot	OK	0x00000000	-	exit=0 says=[init=0 A SystemRoot (2) result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.ucrtbase._spawnvpe.empty_list	OK	0x00000000	-	exit=0 says=[init=0 SystemRoot (1) result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.ucrtbase._spawnvpe.without_initialize	OK	0x00000000	-	exit=0 says=[A SystemRoot (2) result=44 errno=77 exception=00000000 there=1FLS-callback ]
+q1440.spawn.ucrtbase._spawnvpe.without_FLS	OK	0x00000000	-	exit=0 says=[init=0 A SystemRoot (2) result=44 errno=77 exception=00000000 there=1]
+q1440.spawn.end	INFO	-	-	starts=1

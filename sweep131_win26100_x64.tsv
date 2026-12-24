@@ -1,0 +1,438 @@
+#oracle v2 suite=q1440gui3 ptr=8 groups=14
+q1440.gui_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.gui_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.gui_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.gui_env.end	INFO	-	-	starts=1
+q1440.parent.user32_585.child_of_top	OK	0	kept	windows_of_the_thread_alive=0 mine_alive_at_once=0; mine_alive_after_pump=0 parent=-; messages: 
+q1440.parent.visible_child	TIMEOUT	-	-	-
+q1440.parent.end	TIMEOUT	-	-	the group's time is over
+q1440.kbstate.wave_1152.no_window	OK	1	kept	SetKeyboardState=1 foreground=0 J_down: GetAsyncKeyState=1 GetKeyState=-1 GetKeyboardState at_once=00 after_50ms=00 after_messages=00; after_key_up: GetAsyncKeyState=0 GetKeyboardState at_once=00
+q1440.kbstate.own_foreground_window	OK	1	kept	SetKeyboardState=1 foreground=1 J_down: GetAsyncKeyState=1 GetKeyState=-1 GetKeyboardState at_once=00 after_50ms=00 after_messages=81; after_key_up: GetAsyncKeyState=0 GetKeyboardState at_once=81
+q1440.kbstate.SendInput.own_foreground_window	OK	1	kept	SetKeyboardState=1 foreground=1 J_down: GetAsyncKeyState=1 GetKeyState=-1 GetKeyboardState at_once=00 after_50ms=00 after_messages=81; after_key_up: GetAsyncKeyState=0 GetKeyboardState at_once=81
+q1440.kbstate.GetKeyState_first.no_window	OK	1	kept	SetKeyboardState=1 foreground=0 J_down: GetAsyncKeyState=1 GetKeyState=1 GetKeyboardState at_once=80 after_50ms=80 after_messages=80; after_key_up: GetAsyncKeyState=0 GetKeyboardState at_once=80
+q1440.kbstate.end	INFO	-	-	starts=5
+q1440.menu.InsertMenuItem.no_text.type_0	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuItem.no_text.type_200	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuItem.no_text.type_4000	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuItem.no_text.type_4200	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuItem.no_text.type_800	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuItem.no_text.type_4800	OK	1	kept	made=1 fType=4800 fState=3 GetMenuState=4803
+q1440.menu.InsertMenuItem.no_text.type_2000	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuItem.no_text.type_20	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuItem.no_text.type_40	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuItem.no_text.type_100	OK	1	kept	made=1 fType=100 fState=0 GetMenuState=100
+q1440.menu.InsertMenuItem.text.type_0	OK	1	kept	made=1 fType=0 fState=0 GetMenuState=0
+q1440.menu.InsertMenuItem.text.type_200	OK	1	kept	made=1 fType=200 fState=0 GetMenuState=200
+q1440.menu.InsertMenuItem.text.type_4000	OK	1	kept	made=1 fType=4000 fState=0 GetMenuState=4000
+q1440.menu.InsertMenuItem.text.type_4200	OK	1	kept	made=1 fType=4200 fState=0 GetMenuState=4200
+q1440.menu.InsertMenuItem.text.type_800	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuItem.text.type_4800	OK	1	kept	made=1 fType=4800 fState=3 GetMenuState=4803
+q1440.menu.InsertMenuItem.text.type_2000	OK	1	kept	made=1 fType=6000 fState=0 GetMenuState=6000
+q1440.menu.InsertMenuItem.text.type_20	OK	1	kept	made=1 fType=20 fState=0 GetMenuState=20
+q1440.menu.InsertMenuItem.text.type_40	OK	1	kept	made=1 fType=40 fState=0 GetMenuState=40
+q1440.menu.InsertMenuItem.text.type_100	OK	1	kept	made=1 fType=100 fState=0 GetMenuState=100
+q1440.menu.InsertMenuItem.string_null.type_0	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuItem.string_null.type_200	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuItem.string_null.type_4000	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuItem.string_null.type_4200	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuItem.string_null.type_800	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuItem.string_null.type_4800	OK	1	kept	made=1 fType=4800 fState=3 GetMenuState=4803
+q1440.menu.InsertMenuItem.string_null.type_2000	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuItem.string_null.type_20	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuItem.string_null.type_40	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuItem.string_null.type_100	OK	1	kept	made=1 fType=100 fState=0 GetMenuState=100
+q1440.menu.SetMenuItemInfo.on_a_text_item.type_0	OK	1	kept	made=1 fType=0 fState=0 GetMenuState=0
+q1440.menu.SetMenuItemInfo.on_a_text_item.type_200	OK	1	kept	made=1 fType=200 fState=0 GetMenuState=200
+q1440.menu.SetMenuItemInfo.on_a_text_item.type_4000	OK	1	kept	made=1 fType=4000 fState=0 GetMenuState=4000
+q1440.menu.SetMenuItemInfo.on_a_text_item.type_4200	OK	1	kept	made=1 fType=4200 fState=0 GetMenuState=4200
+q1440.menu.SetMenuItemInfo.on_a_text_item.type_800	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.SetMenuItemInfo.on_a_text_item.type_4800	OK	1	kept	made=1 fType=4800 fState=3 GetMenuState=4803
+q1440.menu.SetMenuItemInfo.on_a_text_item.type_2000	OK	1	kept	made=1 fType=2000 fState=0 GetMenuState=2000
+q1440.menu.SetMenuItemInfo.on_a_text_item.type_20	OK	1	kept	made=1 fType=20 fState=0 GetMenuState=20
+q1440.menu.SetMenuItemInfo.on_a_text_item.type_40	OK	1	kept	made=1 fType=40 fState=0 GetMenuState=40
+q1440.menu.SetMenuItemInfo.on_a_text_item.type_100	OK	1	kept	made=1 fType=100 fState=0 GetMenuState=100
+q1440.menu.InsertMenuW.null_text.type_0	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuW.null_text.type_200	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuW.null_text.type_4000	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuW.null_text.type_4200	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuW.null_text.type_800	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuW.null_text.type_4800	OK	1	kept	made=1 fType=4800 fState=3 GetMenuState=4803
+q1440.menu.InsertMenuW.null_text.type_2000	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuW.null_text.type_20	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuW.null_text.type_40	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.InsertMenuW.null_text.type_100	OK	1	kept	made=1 fType=100 fState=0 GetMenuState=100
+q1440.menu.bar.InsertMenuItem.no_text.type_0	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.bar.InsertMenuItem.no_text.type_200	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.bar.InsertMenuItem.no_text.type_4000	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.bar.InsertMenuItem.no_text.type_4200	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.bar.InsertMenuItem.no_text.type_800	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.bar.InsertMenuItem.no_text.type_4800	OK	1	kept	made=1 fType=4800 fState=3 GetMenuState=4803
+q1440.menu.bar.InsertMenuItem.no_text.type_2000	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.bar.InsertMenuItem.no_text.type_20	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.bar.InsertMenuItem.no_text.type_40	OK	1	kept	made=1 fType=800 fState=3 GetMenuState=803
+q1440.menu.bar.InsertMenuItem.no_text.type_100	OK	1	kept	made=1 fType=100 fState=0 GetMenuState=100
+q1440.menu.end	INFO	-	-	starts=1
+q1440.dtp.DTM_SETFORMATW.out_of_context	OK	1	0	hook=1 value_changes: when_SendMessage_returns=0 after_PeekMessage=0 after_100ms=0 all_events=1 alive: at_once=1 later=1
+q1440.dtp.DTM_SETFORMATW.in_context	OK	1	0	hook=1 value_changes: when_SendMessage_returns=0 after_PeekMessage=0 after_100ms=0 all_events=1 alive: at_once=1 later=1
+q1440.dtp.DTM_SETFORMATW.out_of_context.destroys	OK	1	0	hook=1 value_changes: when_SendMessage_returns=0 after_PeekMessage=0 after_100ms=0 all_events=1 alive: at_once=1 later=1
+q1440.dtp.DTM_SETSYSTEMTIME.out_of_context	OK	1	kept	hook=1 value_changes: when_SendMessage_returns=0 after_PeekMessage=0 after_100ms=0 all_events=0 alive: at_once=1 later=1
+q1440.dtp.DTM_SETSYSTEMTIME.in_context	OK	1	kept	hook=1 value_changes: when_SendMessage_returns=0 after_PeekMessage=0 after_100ms=0 all_events=0 alive: at_once=1 later=1
+q1440.dtp.DTM_SETSYSTEMTIME.out_of_context.destroys	OK	1	kept	hook=1 value_changes: when_SendMessage_returns=0 after_PeekMessage=0 after_100ms=0 all_events=0 alive: at_once=1 later=1
+q1440.dtp.WM_SETTEXT.out_of_context	OK	-1	kept	hook=1 value_changes: when_SendMessage_returns=0 after_PeekMessage=0 after_100ms=0 all_events=0 alive: at_once=1 later=1
+q1440.dtp.WM_SETTEXT.in_context	OK	-1	kept	hook=1 value_changes: when_SendMessage_returns=0 after_PeekMessage=0 after_100ms=0 all_events=0 alive: at_once=1 later=1
+q1440.dtp.WM_SETTEXT.out_of_context.destroys	OK	-1	kept	hook=1 value_changes: when_SendMessage_returns=0 after_PeekMessage=0 after_100ms=0 all_events=0 alive: at_once=1 later=1
+q1440.dtp.WM_CHAR.out_of_context	OK	0	kept	hook=1 value_changes: when_SendMessage_returns=0 after_PeekMessage=0 after_100ms=0 all_events=0 alive: at_once=1 later=1
+q1440.dtp.WM_CHAR.in_context	OK	0	kept	hook=1 value_changes: when_SendMessage_returns=0 after_PeekMessage=0 after_100ms=0 all_events=0 alive: at_once=1 later=1
+q1440.dtp.WM_CHAR.out_of_context.destroys	OK	0	kept	hook=1 value_changes: when_SendMessage_returns=0 after_PeekMessage=0 after_100ms=0 all_events=0 alive: at_once=1 later=1
+q1440.dtp.end	INFO	-	-	starts=1
+q1440.setdibits.SetDIBitsToDevice.wave_980.unreadable_page_behind	OK	100000	kept	source_line_in_rows_0_to_7=........ ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.wave_980.all_readable	OK	100000	kept	source_line_in_rows_0_to_7=........ ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.8.unreadable_page_behind	OK	8	kept	source_line_in_rows_0_to_7=12345678 ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.8.all_readable	OK	8	kept	source_line_in_rows_0_to_7=12345678 ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.9.unreadable_page_behind	OK	9	kept	source_line_in_rows_0_to_7=2345678. ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.9.all_readable	OK	9	kept	source_line_in_rows_0_to_7=2345678. ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.4.unreadable_page_behind	OK	4	kept	source_line_in_rows_0_to_7=....1234 ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.4.all_readable	OK	4	kept	source_line_in_rows_0_to_7=....1234 ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.start4.lines100000.unreadable_page_behind	OK	100000	kept	source_line_in_rows_0_to_7=........ ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.start4.lines100000.all_readable	OK	100000	kept	source_line_in_rows_0_to_7=........ ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.start4.lines4.unreadable_page_behind	OK	4	kept	source_line_in_rows_0_to_7=1234.... ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.start4.lines4.all_readable	OK	4	kept	source_line_in_rows_0_to_7=1234.... ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.7FFFFFFF.unreadable_page_behind	OK	0	kept	source_line_in_rows_0_to_7=........ ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.7FFFFFFF.all_readable	OK	0	kept	source_line_in_rows_0_to_7=........ ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.FFFFFFFF.unreadable_page_behind	OK	0	534	source_line_in_rows_0_to_7=........ ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.FFFFFFFF.all_readable	OK	0	534	source_line_in_rows_0_to_7=........ ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.bottom_up.8.unreadable_page_behind	OK	8	kept	source_line_in_rows_0_to_7=87654321 ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.bottom_up.8.all_readable	OK	8	kept	source_line_in_rows_0_to_7=87654321 ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.bottom_up.9.unreadable_page_behind	OK	8	kept	source_line_in_rows_0_to_7=87654321 ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.bottom_up.9.all_readable	OK	8	kept	source_line_in_rows_0_to_7=87654321 ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.bottom_up.100000.unreadable_page_behind	OK	8	kept	source_line_in_rows_0_to_7=87654321 ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.bottom_up.100000.all_readable	OK	8	kept	source_line_in_rows_0_to_7=87654321 ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.bottom_up.start4.lines100000.unreadable_page_behind	OK	4	kept	source_line_in_rows_0_to_7=4321.... ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.bottom_up.start4.lines100000.all_readable	OK	4	kept	source_line_in_rows_0_to_7=4321.... ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.100000.height4.unreadable_page_behind	OK	100000	kept	source_line_in_rows_0_to_7=........ ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.100000.height4.all_readable	OK	100000	kept	source_line_in_rows_0_to_7=........ ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.100000.ysrc2.unreadable_page_behind	OK	100000	kept	source_line_in_rows_0_to_7=........ ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.100000.ysrc2.all_readable	OK	100000	kept	source_line_in_rows_0_to_7=........ ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.0.unreadable_page_behind	OK	0	kept	source_line_in_rows_0_to_7=........ ExtFloodFill=1,332211
+q1440.setdibits.SetDIBitsToDevice.top_down.0.all_readable	OK	0	kept	source_line_in_rows_0_to_7=........ ExtFloodFill=1,332211
+q1440.setdibits.end	INFO	-	-	starts=1
+q1440.curobj.wave_1404.window_dc	OK	1	kept	dc=1 type=7 GetObject=0 size=0 bpp=0 can_be_selected_elsewhere=0
+q1440.curobj.window_dc.visible	OK	1	kept	dc=1 type=7 GetObject=32 size=other bpp=32 can_be_selected_elsewhere=0
+q1440.curobj.GetWindowDC	OK	1	kept	dc=1 type=7 GetObject=0 size=0 bpp=0 can_be_selected_elsewhere=0
+q1440.curobj.screen_dc	OK	1	kept	dc=1 type=7 GetObject=32 size=screen bpp=32 can_be_selected_elsewhere=0
+q1440.curobj.GetDCEx_cache	OK	1	kept	dc=1 type=7 GetObject=0 size=0 bpp=0 can_be_selected_elsewhere=0
+q1440.curobj.CreateDC_DISPLAY	OK	1	kept	dc=1 type=7 GetObject=32 size=screen bpp=32 can_be_selected_elsewhere=0
+q1440.curobj.memory_dc	OK	1	kept	dc=1 type=7 GetObject=32 size=1 bpp=1 can_be_selected_elsewhere=1
+q1440.curobj.memory_dc.selected	OK	1	kept	dc=1 type=7 GetObject=32 size=20 bpp=32 can_be_selected_elsewhere=0
+q1440.curobj.BeginPaint	OK	1	kept	dc=1 type=7 GetObject=32 size=other bpp=32 can_be_selected_elsewhere=0
+q1440.curobj.class_CS_OWNDC	OK	1	kept	dc=1 type=7 GetObject=0 size=0 bpp=0 can_be_selected_elsewhere=0
+q1440.curobj.information_context	OK	1	kept	dc=1 type=7 GetObject=32 size=1 bpp=1 can_be_selected_elsewhere=1
+q1440.curobj.metafile_dc	OK	0	kept	dc=1 type=0 GetObject=0 size=0 bpp=0 can_be_selected_elsewhere=0
+q1440.curobj.end	INFO	-	-	starts=1
+q1440.addsource.setup	INFO	-	-	graph=00000000
+q1440.addsource.AddSourceFilter.missing_folder	OK	0x80040216	-	filter=untouched
+q1440.addsource.RenderFile.missing_folder	OK	0x80040216	-	filter=-
+q1440.addsource.AddSourceFilter.missing_file	OK	0x80040216	-	filter=untouched
+q1440.addsource.RenderFile.missing_file	OK	0x80040216	-	filter=-
+q1440.addsource.AddSourceFilter.a_folder	OK	0x80070005	-	filter=untouched
+q1440.addsource.RenderFile.a_folder	OK	0x80070005	-	filter=-
+q1440.addsource.AddSourceFilter.text_file	OK	0x00000000	-	filter=set
+q1440.addsource.RenderFile.text_file	OK	0x80040265	-	filter=-
+q1440.addsource.AddSourceFilter.empty	OK	0x80040216	-	filter=untouched
+q1440.addsource.RenderFile.empty	OK	0x80040216	-	filter=-
+q1440.addsource.AddSourceFilter.missing_drive	OK	0x80040216	-	filter=untouched
+q1440.addsource.RenderFile.missing_drive	OK	0x80040216	-	filter=-
+q1440.addsource.AddSourceFilter.bad_name	OK	0x80040216	-	filter=untouched
+q1440.addsource.RenderFile.bad_name	OK	0x80040216	-	filter=-
+q1440.addsource.AddSourceFilter.verbatim_missing	OK	0x80040216	-	filter=untouched
+q1440.addsource.RenderFile.verbatim_missing	OK	0x80040216	-	filter=-
+q1440.addsource.end	INFO	-	-	starts=1
+q1440.rotype.iid_readonly	EXC:C0000005	-	-	iid=untouched extra=untouched
+q1440.rotype.extra_readonly	EXC:C0000005	-	-	iid=zero extra=untouched
+q1440.rotype.n_0	OK	0x8000FFFF	-	iid=zero extra=set
+q1440.rotype.n_0.extra_null	OK	0x8000FFFF	-	iid=zero extra=untouched
+q1440.rotype.iid_null	EXC:C0000005	-	-	iid=untouched extra=untouched
+q1440.rotype.extra_null	OK	0x00000000	-	iid=changed extra=untouched
+q1440.rotype.n_1	OK	0x00000000	-	iid=changed extra=set
+q1440.rotype.elements_null	EXC:C0000005	-	-	iid=zero extra=set
+q1440.rotype.iid_unreadable	EXC:C0000005	-	-	iid=untouched extra=untouched
+q1440.rotype.n_0.locator_set	OK	0x8000FFFF	-	iid=zero extra=set
+q1440.rotype.n_2_of_1	OK	0x80070057	-	iid=zero extra=set
+q1440.rotype.end	INFO	-	-	starts=1
+q1440.dpvoice.CheckAudioSetup	OK	0	126	dpvoice.dll is not installed
+q1440.dpvoice.end	INFO	-	-	starts=1
+q1440.httpquery.HttpQueryInfoW.wave_863.first_wininet_call	OK	0	12172	size=8
+q1440.httpquery.HttpQueryInfoW.after_InternetCloseHandle	OK	0	6	size=8
+q1440.httpquery.HttpQueryInfoW.after_InternetOpen	OK	0	6	size=8
+q1440.httpquery.HttpQueryInfoW.null_handle	OK	0	12172	size=8
+q1440.httpquery.HttpQueryInfoW.session_handle	OK	0	12018	size=8
+q1440.httpquery.HttpQueryInfoW.A.first_call	OK	0	12172	size=8
+q1440.httpquery.HttpQueryInfoW.size_null	OK	0	87	size=8
+q1440.httpquery.HttpQueryInfoW.level_unknown	OK	0	12172	size=8
+q1440.httpquery.end	INFO	-	-	starts=9
+q1440.sax.msxml3.utf16le_bom.says_utf-16.parseURL	OK	0x00000000	-	encoding=00000000/vt8/- in_startElement=00000000/vt8/utf-16 version=00000000/vt8/- standalone=00000000/vt8/-
+q1440.sax.msxml3.utf16le_bom.says_utf-16.parse_BSTR	OK	0x00000000	-	encoding=00000000/vt8/- in_startElement=00000000/vt8/utf-16 version=00000000/vt8/- standalone=00000000/vt8/-
+q1440.sax.msxml3.utf16le_bom.says_UTF-16.parseURL	OK	0x00000000	-	encoding=00000000/vt8/- in_startElement=00000000/vt8/UTF-16 version=00000000/vt8/- standalone=00000000/vt8/-
+q1440.sax.msxml3.utf16le_bom.says_UTF-16.parse_BSTR	OK	0x00000000	-	encoding=00000000/vt8/- in_startElement=00000000/vt8/UTF-16 version=00000000/vt8/- standalone=00000000/vt8/-
+q1440.sax.msxml3.utf16le_bom.no_encoding.parseURL	OK	0x00000000	-	encoding=00000000/vt8/- in_startElement=00000000/vt8/- version=00000000/vt8/- standalone=00000000/vt8/-
+q1440.sax.msxml3.utf16le_bom.no_encoding.parse_BSTR	OK	0x00000000	-	encoding=00000000/vt8/- in_startElement=00000000/vt8/- version=00000000/vt8/- standalone=00000000/vt8/-
+q1440.sax.msxml3.utf16le_bom.no_declaration.parseURL	OK	0x00000000	-	encoding=00000000/vt8/- in_startElement=00000000/vt8/- version=00000000/vt8/- standalone=00000000/vt8/-
+q1440.sax.msxml3.utf16le_bom.no_declaration.parse_BSTR	OK	0x00000000	-	encoding=00000000/vt8/- in_startElement=00000000/vt8/- version=00000000/vt8/- standalone=00000000/vt8/-
+q1440.sax.msxml3.utf8.says_utf-8.parseURL	OK	0x00000000	-	encoding=00000000/vt8/- in_startElement=00000000/vt8/utf-8 version=00000000/vt8/- standalone=00000000/vt8/-
+q1440.sax.msxml3.windows1252.parseURL	OK	0x00000000	-	encoding=00000000/vt8/- in_startElement=00000000/vt8/Windows-1252 version=00000000/vt8/- standalone=00000000/vt8/-
+q1440.sax.msxml3.utf16be_bom.says_utf-16.parseURL	OK	0x00000000	-	encoding=00000000/vt8/- in_startElement=00000000/vt8/utf-16 version=00000000/vt8/- standalone=00000000/vt8/-
+q1440.sax.msxml3.utf16be_bom.says_utf-16.parse_BSTR	OK	0x00000000	-	encoding=00000000/vt8/- in_startElement=00000000/vt8/utf-16 version=00000000/vt8/- standalone=00000000/vt8/-
+q1440.sax.msxml3.utf8.no_encoding.parseURL	OK	0x00000000	-	encoding=00000000/vt8/- in_startElement=00000000/vt8/- version=00000000/vt8/- standalone=00000000/vt8/-
+q1440.sax.msxml6.utf16le_bom.says_utf-16.parseURL	OK	0x00000000	-	encoding=00000000/vt8/utf-16 in_startElement=00000000/vt8/utf-16 version=00000000/vt8/1.0 standalone=00000000/vt8/-
+q1440.sax.msxml6.utf16le_bom.says_utf-16.parse_BSTR	OK	0x00000000	-	encoding=00000000/vt8/utf-16 in_startElement=00000000/vt8/utf-16 version=00000000/vt8/1.0 standalone=00000000/vt8/-
+q1440.sax.msxml6.utf16le_bom.says_UTF-16.parseURL	OK	0x00000000	-	encoding=00000000/vt8/UTF-16 in_startElement=00000000/vt8/UTF-16 version=00000000/vt8/1.0 standalone=00000000/vt8/-
+q1440.sax.msxml6.utf16le_bom.says_UTF-16.parse_BSTR	OK	0x00000000	-	encoding=00000000/vt8/UTF-16 in_startElement=00000000/vt8/UTF-16 version=00000000/vt8/1.0 standalone=00000000/vt8/-
+q1440.sax.msxml6.utf16le_bom.no_encoding.parseURL	OK	0x00000000	-	encoding=00000000/vt8/- in_startElement=00000000/vt8/- version=00000000/vt8/1.0 standalone=00000000/vt8/-
+q1440.sax.msxml6.utf16le_bom.no_encoding.parse_BSTR	OK	0x00000000	-	encoding=00000000/vt8/- in_startElement=00000000/vt8/- version=00000000/vt8/1.0 standalone=00000000/vt8/-
+q1440.sax.msxml6.utf16le_bom.no_declaration.parseURL	OK	0x00000000	-	encoding=00000000/vt8/- in_startElement=00000000/vt8/- version=00000000/vt8/- standalone=00000000/vt8/-
+q1440.sax.msxml6.utf16le_bom.no_declaration.parse_BSTR	OK	0x00000000	-	encoding=00000000/vt8/- in_startElement=00000000/vt8/- version=00000000/vt8/- standalone=00000000/vt8/-
+q1440.sax.msxml6.utf8.says_utf-8.parseURL	OK	0x00000000	-	encoding=00000000/vt8/utf-8 in_startElement=00000000/vt8/utf-8 version=00000000/vt8/1.0 standalone=00000000/vt8/yes
+q1440.sax.msxml6.windows1252.parseURL	OK	0x00000000	-	encoding=00000000/vt8/Windows-1252 in_startElement=00000000/vt8/Windows-1252 version=00000000/vt8/1.0 standalone=00000000/vt8/-
+q1440.sax.msxml6.utf16be_bom.says_utf-16.parseURL	OK	0x00000000	-	encoding=00000000/vt8/utf-16 in_startElement=00000000/vt8/utf-16 version=00000000/vt8/1.0 standalone=00000000/vt8/-
+q1440.sax.msxml6.utf16be_bom.says_utf-16.parse_BSTR	OK	0x00000000	-	encoding=00000000/vt8/utf-16 in_startElement=00000000/vt8/utf-16 version=00000000/vt8/1.0 standalone=00000000/vt8/-
+q1440.sax.msxml6.utf8.no_encoding.parseURL	OK	0x00000000	-	encoding=00000000/vt8/- in_startElement=00000000/vt8/- version=00000000/vt8/1.0 standalone=00000000/vt8/-
+q1440.sax.end	INFO	-	-	starts=1
+q1440.msi.setup	INFO	-	-	msi=1
+q1440.msi.first_readonly_0.second_readonly_0	OK	0	0	first_open=0 CREATE_TABLE=0,0 commit=0,0
+q1440.msi.first_readonly_0.second_transact_1	OK	110	0	first_open=0 CREATE_TABLE=0,0 commit=0,0
+q1440.msi.first_readonly_0.second_direct_2	OK	110	0	first_open=0 CREATE_TABLE=0,0 commit=0,0
+q1440.msi.first_transact_1.second_readonly_0	OK	110	0	first_open=0 CREATE_TABLE=0,0 commit=0,0
+q1440.msi.first_transact_1.second_transact_1	OK	110	0	first_open=0 CREATE_TABLE=0,0 commit=0,0
+q1440.msi.first_transact_1.second_direct_2	OK	110	0	first_open=0 CREATE_TABLE=0,0 commit=0,0
+q1440.msi.first_direct_2.second_readonly_0	OK	110	0	first_open=0 CREATE_TABLE=0,0 commit=0,0
+q1440.msi.first_direct_2.second_transact_1	OK	110	0	first_open=0 CREATE_TABLE=0,0 commit=0,0
+q1440.msi.first_direct_2.second_direct_2	OK	110	0	first_open=0 CREATE_TABLE=0,0 commit=0,0
+q1440.msi.wave_1410.two_threads.round_0	OK	0	kept	thread0: open=0 failed_tables=0 failed_commits=0 error=0; thread1: open=110 failed_tables=0 failed_commits=0 error=0; 
+q1440.msi.wave_1410.two_threads.round_1	OK	0	kept	thread0: open=0 failed_tables=0 failed_commits=0 error=0; thread1: open=110 failed_tables=0 failed_commits=0 error=0; 
+q1440.msi.wave_1410.two_threads.round_2	OK	0	kept	thread0: open=0 failed_tables=0 failed_commits=0 error=0; thread1: open=110 failed_tables=0 failed_commits=0 error=0; 
+q1440.msi.end	INFO	-	-	starts=1
+q1440.dibprot.private.readwrite_all.ExtTextOutW	OK	1	0	VirtualProtect=1 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readwrite_all.ExtTextOutW.opaque	OK	1	0	VirtualProtect=1 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readwrite_all.SetPixel	OK	16777215	kept	VirtualProtect=1 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readwrite_all.GetPixel	OK	0	kept	VirtualProtect=1 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readwrite_all.BitBlt.onto	OK	1	kept	VirtualProtect=1 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readwrite_all.BitBlt.from	OK	1	kept	VirtualProtect=1 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readwrite_all.FillRect	OK	1	kept	VirtualProtect=1 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readwrite_all.GetDIBits	OK	8	kept	VirtualProtect=1 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readonly_all.ExtTextOutW	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readonly_all.ExtTextOutW.opaque	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readonly_all.SetPixel	OK	16777215	kept	VirtualProtect=0 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readonly_all.GetPixel	OK	0	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readonly_all.BitBlt.onto	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readonly_all.BitBlt.from	OK	1	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readonly_all.FillRect	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readonly_all.GetDIBits	OK	8	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readonly_row_4.ExtTextOutW	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readonly_row_4.ExtTextOutW.opaque	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readonly_row_4.SetPixel	OK	16777215	kept	VirtualProtect=0 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readonly_row_4.GetPixel	OK	0	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readonly_row_4.BitBlt.onto	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readonly_row_4.BitBlt.from	OK	1	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readonly_row_4.FillRect	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.readonly_row_4.GetDIBits	OK	8	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.noaccess_all.ExtTextOutW	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.noaccess_all.ExtTextOutW.opaque	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.noaccess_all.SetPixel	OK	16777215	kept	VirtualProtect=0 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.noaccess_all.GetPixel	OK	0	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.noaccess_all.BitBlt.onto	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.noaccess_all.BitBlt.from	OK	1	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.noaccess_all.FillRect	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.noaccess_all.GetDIBits	OK	8	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.noaccess_row_4.ExtTextOutW	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.noaccess_row_4.ExtTextOutW.opaque	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.noaccess_row_4.SetPixel	OK	16777215	kept	VirtualProtect=0 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.noaccess_row_4.GetPixel	OK	0	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.noaccess_row_4.BitBlt.onto	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.noaccess_row_4.BitBlt.from	OK	1	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.noaccess_row_4.FillRect	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.noaccess_row_4.GetDIBits	OK	8	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.guard_all.ExtTextOutW	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.guard_all.ExtTextOutW.opaque	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.guard_all.SetPixel	OK	16777215	kept	VirtualProtect=0 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.guard_all.GetPixel	OK	0	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.guard_all.BitBlt.onto	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.guard_all.BitBlt.from	OK	1	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.guard_all.FillRect	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.guard_all.GetDIBits	OK	8	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.guard_row_4.ExtTextOutW	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.guard_row_4.ExtTextOutW.opaque	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.guard_row_4.SetPixel	OK	16777215	kept	VirtualProtect=0 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.guard_row_4.GetPixel	OK	0	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.guard_row_4.BitBlt.onto	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.guard_row_4.BitBlt.from	OK	1	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.guard_row_4.FillRect	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.private.guard_row_4.GetDIBits	OK	8	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readwrite_all.ExtTextOutW	OK	1	0	VirtualProtect=1 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readwrite_all.ExtTextOutW.opaque	OK	1	0	VirtualProtect=1 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readwrite_all.SetPixel	OK	16777215	kept	VirtualProtect=1 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readwrite_all.GetPixel	OK	0	kept	VirtualProtect=1 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readwrite_all.BitBlt.onto	OK	1	kept	VirtualProtect=1 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readwrite_all.BitBlt.from	OK	1	kept	VirtualProtect=1 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readwrite_all.FillRect	OK	1	kept	VirtualProtect=1 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readwrite_all.GetDIBits	OK	8	kept	VirtualProtect=1 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readonly_all.ExtTextOutW	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readonly_all.ExtTextOutW.opaque	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readonly_all.SetPixel	OK	16777215	kept	VirtualProtect=0 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readonly_all.GetPixel	OK	0	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readonly_all.BitBlt.onto	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readonly_all.BitBlt.from	OK	1	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readonly_all.FillRect	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readonly_all.GetDIBits	OK	8	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readonly_row_4.ExtTextOutW	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readonly_row_4.ExtTextOutW.opaque	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readonly_row_4.SetPixel	OK	16777215	kept	VirtualProtect=0 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readonly_row_4.GetPixel	OK	0	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readonly_row_4.BitBlt.onto	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readonly_row_4.BitBlt.from	OK	1	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readonly_row_4.FillRect	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.readonly_row_4.GetDIBits	OK	8	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.noaccess_all.ExtTextOutW	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.noaccess_all.ExtTextOutW.opaque	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.noaccess_all.SetPixel	OK	16777215	kept	VirtualProtect=0 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.noaccess_all.GetPixel	OK	0	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.noaccess_all.BitBlt.onto	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.noaccess_all.BitBlt.from	OK	1	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.noaccess_all.FillRect	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.noaccess_all.GetDIBits	OK	8	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.noaccess_row_4.ExtTextOutW	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.noaccess_row_4.ExtTextOutW.opaque	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.noaccess_row_4.SetPixel	OK	16777215	kept	VirtualProtect=0 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.noaccess_row_4.GetPixel	OK	0	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.noaccess_row_4.BitBlt.onto	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.noaccess_row_4.BitBlt.from	OK	1	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.noaccess_row_4.FillRect	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.noaccess_row_4.GetDIBits	OK	8	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.guard_all.ExtTextOutW	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.guard_all.ExtTextOutW.opaque	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.guard_all.SetPixel	OK	16777215	kept	VirtualProtect=0 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.guard_all.GetPixel	OK	0	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.guard_all.BitBlt.onto	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.guard_all.BitBlt.from	OK	1	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.guard_all.FillRect	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.guard_all.GetDIBits	OK	8	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.guard_row_4.ExtTextOutW	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.guard_row_4.ExtTextOutW.opaque	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.guard_row_4.SetPixel	OK	16777215	kept	VirtualProtect=0 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.guard_row_4.GetPixel	OK	0	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.guard_row_4.BitBlt.onto	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.guard_row_4.BitBlt.from	OK	1	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.guard_row_4.FillRect	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.pagefile_mapping.guard_row_4.GetDIBits	OK	8	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readwrite_all.ExtTextOutW	OK	1	0	VirtualProtect=1 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readwrite_all.ExtTextOutW.opaque	OK	1	0	VirtualProtect=1 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readwrite_all.SetPixel	OK	16777215	kept	VirtualProtect=1 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readwrite_all.GetPixel	OK	0	kept	VirtualProtect=1 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readwrite_all.BitBlt.onto	OK	1	kept	VirtualProtect=1 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readwrite_all.BitBlt.from	OK	1	kept	VirtualProtect=1 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readwrite_all.FillRect	OK	1	kept	VirtualProtect=1 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readwrite_all.GetDIBits	OK	8	kept	VirtualProtect=1 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readonly_all.ExtTextOutW	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readonly_all.ExtTextOutW.opaque	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readonly_all.SetPixel	OK	16777215	kept	VirtualProtect=0 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readonly_all.GetPixel	OK	0	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readonly_all.BitBlt.onto	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readonly_all.BitBlt.from	OK	1	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readonly_all.FillRect	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readonly_all.GetDIBits	OK	8	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readonly_row_4.ExtTextOutW	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readonly_row_4.ExtTextOutW.opaque	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readonly_row_4.SetPixel	OK	16777215	kept	VirtualProtect=0 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readonly_row_4.GetPixel	OK	0	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readonly_row_4.BitBlt.onto	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readonly_row_4.BitBlt.from	OK	1	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readonly_row_4.FillRect	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.readonly_row_4.GetDIBits	OK	8	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.noaccess_all.ExtTextOutW	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.noaccess_all.ExtTextOutW.opaque	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.noaccess_all.SetPixel	OK	16777215	kept	VirtualProtect=0 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.noaccess_all.GetPixel	OK	0	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.noaccess_all.BitBlt.onto	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.noaccess_all.BitBlt.from	OK	1	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.noaccess_all.FillRect	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.noaccess_all.GetDIBits	OK	8	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.noaccess_row_4.ExtTextOutW	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.noaccess_row_4.ExtTextOutW.opaque	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.noaccess_row_4.SetPixel	OK	16777215	kept	VirtualProtect=0 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.noaccess_row_4.GetPixel	OK	0	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.noaccess_row_4.BitBlt.onto	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.noaccess_row_4.BitBlt.from	OK	1	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.noaccess_row_4.FillRect	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.noaccess_row_4.GetDIBits	OK	8	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.guard_all.ExtTextOutW	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.guard_all.ExtTextOutW.opaque	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.guard_all.SetPixel	OK	16777215	kept	VirtualProtect=0 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.guard_all.GetPixel	OK	0	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.guard_all.BitBlt.onto	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.guard_all.BitBlt.from	OK	1	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.guard_all.FillRect	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.guard_all.GetDIBits	OK	8	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.guard_row_4.ExtTextOutW	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.guard_row_4.ExtTextOutW.opaque	OK	1	0	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.guard_row_4.SetPixel	OK	16777215	kept	VirtualProtect=0 drawn_rows=....x... read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.guard_row_4.GetPixel	OK	0	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.guard_row_4.BitBlt.onto	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.guard_row_4.BitBlt.from	OK	1	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.guard_row_4.FillRect	OK	1	kept	VirtualProtect=0 drawn_rows=xxxxxxxx read_reached_target=0 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.file_mapping.guard_row_4.GetDIBits	OK	8	kept	VirtualProtect=0 drawn_rows=........ read_reached_target=1 flush=1/-1/00000000 protection_afterwards: row_0=rw row_4=rw
+q1440.dibprot.readonly_mapping.readwrite_all.ExtTextOutW	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readwrite_all.ExtTextOutW.opaque	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readwrite_all.SetPixel	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readwrite_all.GetPixel	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readwrite_all.BitBlt.onto	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readwrite_all.BitBlt.from	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readwrite_all.FillRect	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readwrite_all.GetDIBits	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readonly_all.ExtTextOutW	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readonly_all.ExtTextOutW.opaque	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readonly_all.SetPixel	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readonly_all.GetPixel	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readonly_all.BitBlt.onto	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readonly_all.BitBlt.from	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readonly_all.FillRect	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readonly_all.GetDIBits	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readonly_row_4.ExtTextOutW	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readonly_row_4.ExtTextOutW.opaque	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readonly_row_4.SetPixel	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readonly_row_4.GetPixel	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readonly_row_4.BitBlt.onto	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readonly_row_4.BitBlt.from	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readonly_row_4.FillRect	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.readonly_row_4.GetDIBits	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.noaccess_all.ExtTextOutW	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.noaccess_all.ExtTextOutW.opaque	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.noaccess_all.SetPixel	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.noaccess_all.GetPixel	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.noaccess_all.BitBlt.onto	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.noaccess_all.BitBlt.from	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.noaccess_all.FillRect	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.noaccess_all.GetDIBits	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.noaccess_row_4.ExtTextOutW	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.noaccess_row_4.ExtTextOutW.opaque	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.noaccess_row_4.SetPixel	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.noaccess_row_4.GetPixel	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.noaccess_row_4.BitBlt.onto	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.noaccess_row_4.BitBlt.from	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.noaccess_row_4.FillRect	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.noaccess_row_4.GetDIBits	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.guard_all.ExtTextOutW	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.guard_all.ExtTextOutW.opaque	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.guard_all.SetPixel	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.guard_all.GetPixel	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.guard_all.BitBlt.onto	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.guard_all.BitBlt.from	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.guard_all.FillRect	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.guard_all.GetDIBits	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.guard_row_4.ExtTextOutW	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.guard_row_4.ExtTextOutW.opaque	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.guard_row_4.SetPixel	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.guard_row_4.GetPixel	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.guard_row_4.BitBlt.onto	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.guard_row_4.BitBlt.from	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.guard_row_4.FillRect	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.readonly_mapping.guard_row_4.GetDIBits	OK	0	87	CreateDIBSection failed, section=1
+q1440.dibprot.end	INFO	-	-	starts=1

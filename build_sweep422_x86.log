@@ -1,0 +1,20 @@
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x86'
+sweep422_oracle.c
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x86'
+
+D:\a\Titania\Titania>set B=64 
+
+D:\a\Titania\Titania>if "x86" == "x86" set B=32 
+
+D:\a\Titania\Titania>mkdir out\bin\sweep422\x86\x27_32 
+
+D:\a\Titania\Titania>copy /y tools\win_probe\run27\x27_32\act27.dll out\bin\sweep422\x86\x27_32 
+        1 file(s) copied.

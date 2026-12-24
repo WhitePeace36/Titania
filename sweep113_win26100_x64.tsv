@@ -1,0 +1,381 @@
+#oracle v2 suite=q1440vol ptr=8 groups=7
+q1440.vol_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.vol_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.vol_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.vol_env.end	INFO	-	-	starts=1
+q1440.rename.MoveFileEx.0.missing_source	OK	0	2	source=0 target=1
+q1440.rename.MoveFileEx.REPLACE.missing_source	OK	0	2	source=0 target=1
+q1440.rename.MoveFileEx.REPLACE_COPY.missing_source	OK	0	2	source=0 target=1
+q1440.rename.FileRenameInfo.replace.missing_source	OK	0	2	source=0 target=1
+q1440.rename.FileRenameInfoEx.posix_replace.missing_source	OK	0	2	source=0 target=1
+q1440.rename.MoveFileEx.0.missing_parent	OK	0	3	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE.missing_parent	OK	0	3	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE_COPY.missing_parent	OK	0	3	source=1 target=0
+q1440.rename.FileRenameInfo.replace.missing_parent	OK	0	3	source=1 target=0
+q1440.rename.FileRenameInfoEx.posix_replace.missing_parent	OK	0	3	source=1 target=0
+q1440.rename.MoveFileEx.0.source_parent_is_a_file	OK	0	3	source=0 target=1
+q1440.rename.MoveFileEx.REPLACE.source_parent_is_a_file	OK	0	3	source=0 target=1
+q1440.rename.MoveFileEx.REPLACE_COPY.source_parent_is_a_file	OK	0	3	source=0 target=1
+q1440.rename.FileRenameInfo.replace.source_parent_is_a_file	OK	0	3	source=0 target=1
+q1440.rename.FileRenameInfoEx.posix_replace.source_parent_is_a_file	OK	0	3	source=0 target=1
+q1440.rename.MoveFileEx.0.target_parent_is_a_file	OK	0	87	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE.target_parent_is_a_file	OK	0	87	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE_COPY.target_parent_is_a_file	OK	0	87	source=1 target=0
+q1440.rename.FileRenameInfo.replace.target_parent_is_a_file	OK	0	87	source=1 target=0
+q1440.rename.FileRenameInfoEx.posix_replace.target_parent_is_a_file	OK	0	87	source=1 target=0
+q1440.rename.MoveFileEx.0.directory_into_itself	OK	0	87	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE.directory_into_itself	OK	0	87	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE_COPY.directory_into_itself	OK	0	87	source=1 target=0
+q1440.rename.FileRenameInfo.replace.directory_into_itself	OK	0	87	source=1 target=0
+q1440.rename.FileRenameInfoEx.posix_replace.directory_into_itself	OK	0	87	source=1 target=0
+q1440.rename.MoveFileEx.0.directory_into_its_child	OK	0	5	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE.directory_into_its_child	OK	0	5	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE_COPY.directory_into_its_child	OK	0	5	source=1 target=0
+q1440.rename.FileRenameInfo.replace.directory_into_its_child	OK	0	5	source=1 target=0
+q1440.rename.FileRenameInfoEx.posix_replace.directory_into_its_child	OK	0	5	source=1 target=0
+q1440.rename.MoveFileEx.0.target_open_no_sharing	OK	0	183	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE.target_open_no_sharing	OK	0	5	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE_COPY.target_open_no_sharing	OK	0	5	source=1 target=1
+q1440.rename.FileRenameInfo.replace.target_open_no_sharing	OK	0	5	source=1 target=1
+q1440.rename.FileRenameInfoEx.posix_replace.target_open_no_sharing	OK	0	32	source=1 target=1
+q1440.rename.MoveFileEx.0.target_open_no_delete_sharing	OK	0	183	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE.target_open_no_delete_sharing	OK	0	5	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE_COPY.target_open_no_delete_sharing	OK	0	5	source=1 target=1
+q1440.rename.FileRenameInfo.replace.target_open_no_delete_sharing	OK	0	5	source=1 target=1
+q1440.rename.FileRenameInfoEx.posix_replace.target_open_no_delete_sharing	OK	0	32	source=1 target=1
+q1440.rename.MoveFileEx.0.target_open_full_sharing	OK	0	183	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE.target_open_full_sharing	OK	0	5	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE_COPY.target_open_full_sharing	OK	0	5	source=1 target=1
+q1440.rename.FileRenameInfo.replace.target_open_full_sharing	OK	0	5	source=1 target=1
+q1440.rename.FileRenameInfoEx.posix_replace.target_open_full_sharing	OK	1	0	source=0 target=1
+q1440.rename.MoveFileEx.0.target_readonly	OK	0	183	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE.target_readonly	OK	0	5	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE_COPY.target_readonly	OK	0	5	source=1 target=1
+q1440.rename.FileRenameInfo.replace.target_readonly	OK	0	5	source=1 target=1
+q1440.rename.FileRenameInfoEx.posix_replace.target_readonly	OK	0	5	source=1 target=1
+q1440.rename.MoveFileEx.0.target_is_directory	OK	0	183	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE.target_is_directory	OK	0	5	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE_COPY.target_is_directory	OK	0	5	source=1 target=1
+q1440.rename.FileRenameInfo.replace.target_is_directory	OK	0	5	source=1 target=1
+q1440.rename.FileRenameInfoEx.posix_replace.target_is_directory	OK	0	5	source=1 target=1
+q1440.rename.MoveFileEx.0.directory_over_file	OK	0	183	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE.directory_over_file	OK	1	kept	source=0 target=1
+q1440.rename.MoveFileEx.REPLACE_COPY.directory_over_file	OK	1	kept	source=0 target=1
+q1440.rename.FileRenameInfo.replace.directory_over_file	OK	1	0	source=0 target=1
+q1440.rename.FileRenameInfoEx.posix_replace.directory_over_file	OK	0	267	source=1 target=1
+q1440.rename.MoveFileEx.0.directory_over_empty_directory	OK	0	183	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE.directory_over_empty_directory	OK	0	5	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE_COPY.directory_over_empty_directory	OK	0	5	source=1 target=1
+q1440.rename.FileRenameInfo.replace.directory_over_empty_directory	OK	0	5	source=1 target=1
+q1440.rename.FileRenameInfoEx.posix_replace.directory_over_empty_directory	OK	1	0	source=0 target=1
+q1440.rename.MoveFileEx.0.directory_over_full_directory	OK	0	183	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE.directory_over_full_directory	OK	0	5	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE_COPY.directory_over_full_directory	OK	0	5	source=1 target=1
+q1440.rename.FileRenameInfo.replace.directory_over_full_directory	OK	0	5	source=1 target=1
+q1440.rename.FileRenameInfoEx.posix_replace.directory_over_full_directory	OK	0	145	source=1 target=1
+q1440.rename.MoveFileEx.0.source_open_no_sharing	OK	0	32	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE.source_open_no_sharing	OK	0	32	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE_COPY.source_open_no_sharing	OK	0	32	source=1 target=1
+q1440.rename.FileRenameInfo.replace.source_open_no_sharing	OK	0	32	source=1 target=1
+q1440.rename.FileRenameInfoEx.posix_replace.source_open_no_sharing	OK	0	32	source=1 target=1
+q1440.rename.MoveFileEx.0.source_readonly	OK	0	183	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE.source_readonly	OK	1	kept	source=0 target=1
+q1440.rename.MoveFileEx.REPLACE_COPY.source_readonly	OK	1	kept	source=0 target=1
+q1440.rename.FileRenameInfo.replace.source_readonly	OK	1	0	source=0 target=1
+q1440.rename.FileRenameInfoEx.posix_replace.source_readonly	OK	1	0	source=0 target=1
+q1440.rename.MoveFileEx.0.name_256	OK	0	3	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE.name_256	OK	0	3	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE_COPY.name_256	OK	0	3	source=1 target=0
+q1440.rename.FileRenameInfo.replace.name_256	OK	0	206	source=1 target=0
+q1440.rename.FileRenameInfoEx.posix_replace.name_256	OK	0	206	source=1 target=0
+q1440.rename.MoveFileEx.0.name_255	OK	0	3	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE.name_255	OK	0	3	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE_COPY.name_255	OK	0	3	source=1 target=0
+q1440.rename.FileRenameInfo.replace.name_255	OK	0	206	source=1 target=0
+q1440.rename.FileRenameInfoEx.posix_replace.name_255	OK	0	206	source=1 target=0
+q1440.rename.MoveFileEx.0.empty_target	OK	0	3	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE.empty_target	OK	0	3	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE_COPY.empty_target	OK	0	3	source=1 target=0
+q1440.rename.FileRenameInfo.replace.empty_target	OK	0	123	source=1 target=0
+q1440.rename.FileRenameInfoEx.posix_replace.empty_target	OK	0	123	source=1 target=0
+q1440.rename.MoveFileEx.0.trailing_slash	OK	1	kept	source=0 target=0
+q1440.rename.MoveFileEx.REPLACE.trailing_slash	OK	1	kept	source=0 target=0
+q1440.rename.MoveFileEx.REPLACE_COPY.trailing_slash	OK	1	kept	source=0 target=0
+q1440.rename.FileRenameInfo.replace.trailing_slash	OK	1	0	source=0 target=0
+q1440.rename.FileRenameInfoEx.posix_replace.trailing_slash	OK	1	0	source=0 target=0
+q1440.rename.MoveFileEx.0.bad_character	OK	0	123	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE.bad_character	OK	0	123	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE_COPY.bad_character	OK	0	123	source=1 target=0
+q1440.rename.FileRenameInfo.replace.bad_character	OK	0	123	source=1 target=0
+q1440.rename.FileRenameInfoEx.posix_replace.bad_character	OK	0	123	source=1 target=0
+q1440.rename.MoveFileEx.0.target_mapped	OK	0	183	source=1 target=1
+q1440.rename.MoveFileEx.REPLACE.target_mapped	OK	1	kept	source=0 target=1
+q1440.rename.MoveFileEx.REPLACE_COPY.target_mapped	OK	1	kept	source=0 target=1
+q1440.rename.FileRenameInfo.replace.target_mapped	OK	1	0	source=0 target=1
+q1440.rename.FileRenameInfoEx.posix_replace.target_mapped	OK	1	0	source=0 target=1
+q1440.rename.MoveFileEx.0.directory_with_open_file	OK	0	5	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE.directory_with_open_file	OK	0	5	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE_COPY.directory_with_open_file	OK	0	5	source=1 target=0
+q1440.rename.FileRenameInfo.replace.directory_with_open_file	OK	0	5	source=1 target=0
+q1440.rename.FileRenameInfoEx.posix_replace.directory_with_open_file	OK	0	5	source=1 target=0
+q1440.rename.MoveFileEx.0.parent_has_no_access	OK	0	5	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE.parent_has_no_access	OK	0	5	source=1 target=0
+q1440.rename.MoveFileEx.REPLACE_COPY.parent_has_no_access	OK	0	5	source=1 target=0
+q1440.rename.FileRenameInfo.replace.parent_has_no_access	OK	0	5	source=1 target=0
+q1440.rename.FileRenameInfoEx.posix_replace.parent_has_no_access	OK	0	5	source=1 target=0
+q1440.rename.end	INFO	-	-	starts=1
+q1440.link.CreateHardLink.missing_source	OK	0	2	-
+q1440.link.CreateHardLink.missing_parent	OK	0	3	-
+q1440.link.CreateHardLink.existing_target	OK	0	183	-
+q1440.link.CreateHardLink.existing_directory	OK	0	183	-
+q1440.link.CreateHardLink.source_directory	OK	0	5	-
+q1440.link.CreateHardLink.same_name	OK	0	183	-
+q1440.link.CreateHardLink.source_open_no_sharing	OK	1	kept	-
+q1440.link.CreateHardLink.name_256	OK	0	3	-
+q1440.link.CreateHardLink.until_the_limit	OK	0	1142	links=1024
+q1440.link.ReplaceFile.plain	OK	1	0	replaced_size=4 replacement_size=-1 backup_size=-2
+q1440.link.ReplaceFile.backup	OK	1	203	replaced_size=4 replacement_size=-1 backup_size=3
+q1440.link.ReplaceFile.replaced_missing	OK	0	2	replaced_size=-1 replacement_size=4 backup_size=-2
+q1440.link.ReplaceFile.replacement_missing	OK	0	2	replaced_size=3 replacement_size=-1 backup_size=-2
+q1440.link.ReplaceFile.both_missing	OK	0	2	replaced_size=-1 replacement_size=-1 backup_size=-2
+q1440.link.ReplaceFile.replaced_parent_missing	OK	0	3	replaced_size=-1 replacement_size=4 backup_size=-2
+q1440.link.ReplaceFile.backup_parent_missing	OK	0	1175	replaced_size=3 replacement_size=4 backup_size=-1
+q1440.link.ReplaceFile.backup_exists	OK	1	203	replaced_size=4 replacement_size=-1 backup_size=3
+q1440.link.ReplaceFile.backup_open	OK	0	1175	replaced_size=3 replacement_size=4 backup_size=9
+q1440.link.ReplaceFile.replaced_open_no_delete	OK	0	32	replaced_size=3 replacement_size=4 backup_size=-2
+q1440.link.ReplaceFile.replaced_open_no_delete.backup	OK	0	32	replaced_size=3 replacement_size=4 backup_size=-1
+q1440.link.ReplaceFile.replaced_open_no_sharing	OK	0	32	replaced_size=3 replacement_size=4 backup_size=-2
+q1440.link.ReplaceFile.replacement_open_no_delete	OK	0	32	replaced_size=3 replacement_size=4 backup_size=-2
+q1440.link.ReplaceFile.replacement_open_no_delete.backup	OK	0	32	replaced_size=3 replacement_size=4 backup_size=-1
+q1440.link.ReplaceFile.replacement_open_no_sharing	OK	0	32	replaced_size=3 replacement_size=4 backup_size=-2
+q1440.link.ReplaceFile.replaced_readonly	OK	0	5	replaced_size=3 replacement_size=4 backup_size=-2
+q1440.link.ReplaceFile.replacement_readonly	OK	0	5	replaced_size=3 replacement_size=4 backup_size=-2
+q1440.link.ReplaceFile.same_file	OK	0	32	replaced_size=3 replacement_size=3 backup_size=-2
+q1440.link.ReplaceFile.replaced_is_directory	OK	0	5	replaced_size=0 replacement_size=4 backup_size=-2
+q1440.link.ReplaceFile.replacement_is_directory	OK	0	5	replaced_size=3 replacement_size=0 backup_size=-2
+q1440.link.ReplaceFile.replaced_mapped	OK	1	0	replaced_size=4 replacement_size=-1 backup_size=-2
+q1440.link.ReplaceFile.backup_is_directory	OK	0	1175	replaced_size=3 replacement_size=4 backup_size=0
+q1440.link.ReplaceFile.backup_same_as_replaced	OK	0	1176	replaced_size=3 replacement_size=4 backup_size=3
+q1440.link.ReplaceFile.replaced_open_no_delete.IGNORE_MERGE	OK	0	32	replaced_size=3 replacement_size=4 backup_size=-2
+q1440.link.end	INFO	-	-	starts=1
+q1440.names.CreateFile.new.last.255	OK	1	0	-
+q1440.names.CreateFile.existing.last.255	OK	0	2	-
+q1440.names.GetFileAttributes.last.255	OK	0	2	-
+q1440.names.CreateDirectory.last.255	OK	1	kept	-
+q1440.names.DeleteFile.last.255	OK	0	2	-
+q1440.names.RemoveDirectory.last.255	OK	0	2	-
+q1440.names.FindFirstFile.last.255	OK	0	2	-
+q1440.names.CopyFile.last.255	OK	1	0	-
+q1440.names.MoveFile.last.255	OK	1	kept	-
+q1440.names.LoadLibrary.last.255	OK	0	126	-
+q1440.names.CreateFile.without_prefix.last.255	OK	0	3	-
+q1440.names.NtCreateFile.existing.last.255	OK	0xC0000034	-	-
+q1440.names.NtCreateFile.new.last.255	OK	0x00000000	-	-
+q1440.names.CreateFile.new.last.256	OK	0	123	-
+q1440.names.CreateFile.existing.last.256	OK	0	123	-
+q1440.names.GetFileAttributes.last.256	OK	0	123	-
+q1440.names.CreateDirectory.last.256	OK	0	123	-
+q1440.names.DeleteFile.last.256	OK	0	123	-
+q1440.names.RemoveDirectory.last.256	OK	0	123	-
+q1440.names.FindFirstFile.last.256	OK	0	87	-
+q1440.names.CopyFile.last.256	OK	0	123	-
+q1440.names.MoveFile.last.256	OK	0	123	-
+q1440.names.LoadLibrary.last.256	OK	0	126	-
+q1440.names.CreateFile.without_prefix.last.256	OK	0	3	-
+q1440.names.NtCreateFile.existing.last.256	OK	0xC0000033	-	-
+q1440.names.NtCreateFile.new.last.256	OK	0xC0000033	-	-
+q1440.names.CreateFile.new.folder.255	OK	0	3	-
+q1440.names.CreateFile.existing.folder.255	OK	0	3	-
+q1440.names.GetFileAttributes.folder.255	OK	0	3	-
+q1440.names.CreateDirectory.folder.255	OK	0	3	-
+q1440.names.DeleteFile.folder.255	OK	0	3	-
+q1440.names.RemoveDirectory.folder.255	OK	0	3	-
+q1440.names.FindFirstFile.folder.255	OK	0	3	-
+q1440.names.CopyFile.folder.255	OK	0	3	-
+q1440.names.MoveFile.folder.255	OK	0	3	-
+q1440.names.LoadLibrary.folder.255	OK	0	126	-
+q1440.names.CreateFile.without_prefix.folder.255	OK	0	3	-
+q1440.names.NtCreateFile.existing.folder.255	OK	0xC000003A	-	-
+q1440.names.NtCreateFile.new.folder.255	OK	0xC000003A	-	-
+q1440.names.CreateFile.new.folder.256	OK	0	3	-
+q1440.names.CreateFile.existing.folder.256	OK	0	3	-
+q1440.names.GetFileAttributes.folder.256	OK	0	3	-
+q1440.names.CreateDirectory.folder.256	OK	0	3	-
+q1440.names.DeleteFile.folder.256	OK	0	3	-
+q1440.names.RemoveDirectory.folder.256	OK	0	3	-
+q1440.names.FindFirstFile.folder.256	OK	0	123	-
+q1440.names.CopyFile.folder.256	OK	0	3	-
+q1440.names.MoveFile.folder.256	OK	0	123	-
+q1440.names.LoadLibrary.folder.256	OK	0	126	-
+q1440.names.CreateFile.without_prefix.folder.256	OK	0	3	-
+q1440.names.NtCreateFile.existing.folder.256	OK	0xC000003A	-	-
+q1440.names.NtCreateFile.new.folder.256	OK	0xC000003A	-	-
+q1440.names.past_largest_file.normal.FFFFFFF0000	OK	0	87	pointer=1 size=0
+q1440.names.past_largest_file.sparse.FFFFFFF0000	OK	0	87	pointer=1 size=0
+q1440.names.past_largest_file.normal.FFFFFFEFFFF	OK	0	112	pointer=1 size=0
+q1440.names.past_largest_file.sparse.FFFFFFEFFFF	OK	1	kept	pointer=1 size=17592185978880
+q1440.names.past_largest_file.normal.100000000000	OK	0	87	pointer=1 size=0
+q1440.names.past_largest_file.sparse.100000000000	OK	0	87	pointer=1 size=0
+q1440.names.past_largest_file.normal.7FFFFFFFFFFFFFF0	OK	0	87	pointer=1 size=0
+q1440.names.past_largest_file.sparse.7FFFFFFFFFFFFFF0	OK	0	87	pointer=1 size=0
+q1440.names.end	INFO	-	-	starts=1
+q1440.load.LoadLibrary.unreadable	OK	0	5	-
+q1440.load.LoadLibraryEx.datafile.unreadable	OK	0	5	-
+q1440.load.LoadLibraryEx.image_resource.unreadable	OK	0	5	-
+q1440.load.LoadLibraryEx.datafile_exclusive.unreadable	OK	0	5	-
+q1440.load.CreateProcess.application.unreadable	OK	0	5	-
+q1440.load.CreateProcess.command_line.unreadable	OK	0	5	-
+q1440.load.LoadLibrary.text	OK	0	193	-
+q1440.load.LoadLibraryEx.datafile.text	OK	0	193	-
+q1440.load.LoadLibraryEx.image_resource.text	OK	0	193	-
+q1440.load.LoadLibraryEx.datafile_exclusive.text	OK	0	193	-
+q1440.load.CreateProcess.application.text	OK	0	193	-
+q1440.load.CreateProcess.command_line.text	OK	0	193	-
+q1440.load.LoadLibrary.empty	OK	0	193	-
+q1440.load.LoadLibraryEx.datafile.empty	OK	0	1006	-
+q1440.load.LoadLibraryEx.image_resource.empty	OK	0	193	-
+q1440.load.LoadLibraryEx.datafile_exclusive.empty	OK	0	1006	-
+q1440.load.CreateProcess.application.empty	OK	0	193	-
+q1440.load.CreateProcess.command_line.empty	OK	0	193	-
+q1440.load.LoadLibrary.headers_only	OK	0	193	-
+q1440.load.LoadLibraryEx.datafile.headers_only	OK	1	0	-
+q1440.load.LoadLibraryEx.image_resource.headers_only	OK	0	193	-
+q1440.load.LoadLibraryEx.datafile_exclusive.headers_only	OK	1	0	-
+q1440.load.CreateProcess.application.headers_only	OK	0	193	-
+q1440.load.CreateProcess.command_line.headers_only	OK	0	193	-
+q1440.load.LoadLibrary.directory	OK	0	5	-
+q1440.load.LoadLibraryEx.datafile.directory	OK	0	5	-
+q1440.load.LoadLibraryEx.image_resource.directory	OK	0	5	-
+q1440.load.LoadLibraryEx.datafile_exclusive.directory	OK	0	5	-
+q1440.load.CreateProcess.application.directory	OK	0	5	-
+q1440.load.CreateProcess.command_line.directory	OK	0	5	-
+q1440.load.LoadLibrary.missing	OK	0	126	-
+q1440.load.LoadLibraryEx.datafile.missing	OK	0	2	-
+q1440.load.LoadLibraryEx.image_resource.missing	OK	0	2	-
+q1440.load.LoadLibraryEx.datafile_exclusive.missing	OK	0	2	-
+q1440.load.CreateProcess.application.missing	OK	0	2	-
+q1440.load.CreateProcess.command_line.missing	OK	0	2	-
+q1440.load.LoadLibrary.missing_folder	OK	0	126	-
+q1440.load.LoadLibraryEx.datafile.missing_folder	OK	0	2	-
+q1440.load.LoadLibraryEx.image_resource.missing_folder	OK	0	2	-
+q1440.load.LoadLibraryEx.datafile_exclusive.missing_folder	OK	0	2	-
+q1440.load.CreateProcess.application.missing_folder	OK	0	3	-
+q1440.load.CreateProcess.command_line.missing_folder	OK	0	2	-
+q1440.load.LoadLibrary.other_machine	OK	0	193	-
+q1440.load.LoadLibraryEx.datafile.other_machine	OK	1	0	-
+q1440.load.LoadLibraryEx.image_resource.other_machine	OK	0	193	-
+q1440.load.LoadLibraryEx.datafile_exclusive.other_machine	OK	1	0	-
+q1440.load.CreateProcess.application.other_machine	OK	0	193	-
+q1440.load.CreateProcess.command_line.other_machine	OK	0	193	-
+q1440.load.LoadLibrary.open_no_sharing	OK	0	32	-
+q1440.load.LoadLibraryEx.datafile.open_no_sharing	OK	0	32	-
+q1440.load.LoadLibraryEx.image_resource.open_no_sharing	OK	0	32	-
+q1440.load.LoadLibraryEx.datafile_exclusive.open_no_sharing	OK	0	32	-
+q1440.load.CreateProcess.application.open_no_sharing	OK	0	32	-
+q1440.load.CreateProcess.command_line.open_no_sharing	OK	0	32	-
+q1440.load.end	INFO	-	-	starts=1
+q1440.commit.section.CreateFileMapping.commit	OK	0	1455	-
+q1440.commit.section.NtCreateSection.commit	OK	0xC000012D	-	-
+q1440.commit.VirtualAlloc.reserve_commit	OK	0	1455	-
+q1440.commit.VirtualAlloc.commit	OK	0	1455	-
+q1440.commit.NtAllocateVirtualMemory.commit	OK	0xC000012D	-	-
+q1440.commit.HeapAlloc	OK	0	8	-
+q1440.commit.end	INFO	-	-	starts=1
+q1440.volume.setup	INFO	-	-	diskpart=0 ntfs=1 fat32=1
+q1440.volume.reserve.SetEndOfFile.half_of_free	OK	1	kept	asked_kb=26726 free_before_kb=53452 taken_kb=26720
+q1440.volume.reserve.SetEndOfFile.more_than_free	OK	0	112	asked_kb=54476 free_before_kb=53452 taken_kb=0
+q1440.volume.reserve.FileEndOfFileInfo.half_of_free	OK	1	kept	asked_kb=26726 free_before_kb=53452 taken_kb=26720
+q1440.volume.reserve.FileEndOfFileInfo.more_than_free	OK	0	112	asked_kb=54476 free_before_kb=53452 taken_kb=0
+q1440.volume.reserve.FileAllocationInfo.half_of_free	OK	1	kept	asked_kb=26726 free_before_kb=53452 taken_kb=26720
+q1440.volume.reserve.FileAllocationInfo.more_than_free	OK	0	112	asked_kb=54476 free_before_kb=53452 taken_kb=0
+q1440.volume.reserve.then_fill	OK	1	kept	fill_error=112 written=65536
+q1440.volume.partial_write	OK	0	112	written=0 file_size=0
+q1440.volume.full.start	INFO	-	-	app_hive=0 fill_error=112 free_kb=0
+q1440.volume.full.WriteFile.append.1048576	OK	0	112	written=0 size=20000
+q1440.volume.full.WriteFile.append.65536	OK	0	112	written=0 size=20000
+q1440.volume.full.WriteFile.append.1	OK	0	112	written=0 size=20000
+q1440.volume.full.WriteFile.overwrite	OK	1	kept	written=4096
+q1440.volume.full.NtWriteFile.append	OK	0xC000007F	-	iosb=00005555 info=5555
+q1440.volume.full.WriteFile.overlapped	OK	0	112	result=-1/0 internal=00000103
+q1440.volume.full.SetEndOfFile	OK	0	112	size=20000
+q1440.volume.full.FileEndOfFileInfo	OK	0	112	size=20000
+q1440.volume.full.FileAllocationInfo	OK	0	112	size=20000
+q1440.volume.full.NtSetInformationFile.19	OK	0xC000007F	-	-
+q1440.volume.full.NtSetInformationFile.20	OK	0xC000007F	-	-
+q1440.volume.full.CreateFileMapping.extend	OK	0	112	size=20000
+q1440.volume.full.NtCreateSection.extend	OK	0xC000007F	-	-
+q1440.volume.full.sparse.SetEndOfFile	OK	1	kept	-
+q1440.volume.full.sparse.WriteFile	OK	0	112	written=0
+q1440.volume.full.sparse.view.read_hole	EXC:C0000006	-	-	params=3 [0, addr=1, C000007F]
+q1440.volume.full.sparse.view.write_hole	EXC:C0000006	-	-	params=3 [1, addr=1, C000007F]
+q1440.volume.full.sparse.FlushViewOfFile	OK	1	kept	-
+q1440.volume.full.sparse.FlushFileBuffers	OK	1	kept	-
+q1440.volume.full.CreateFile.new	OK	1	0	-
+q1440.volume.full.CopyFile	OK	0	112	target_size=-1
+q1440.volume.full.CopyFile.over_existing	OK	0	112	target_size=-1
+q1440.volume.full.MoveFileEx.from_other_volume	OK	0	112	source=1 target_size=-1
+q1440.volume.full.ReplaceFile.plain	OK	1	0	replaced_size=0
+q1440.volume.full.ReplaceFile.backup	OK	1	203	replaced_size=0
+q1440.volume.full.WritePrivateProfileString	OK	0	112	size=0
+q1440.volume.full.RegSaveKeyEx	OK	112	kept	target_size=0
+q1440.volume.full.RegSetValueEx	OK	112	kept	-
+q1440.volume.full.RegFlushKey	OK	0	kept	-
+q1440.volume.full.CreateDirectory.until_it_fails	OK	0	112	failed=1
+q1440.volume.full.CreateHardLink.until_it_fails	OK	0	112	failed=1
+q1440.volume.cross.MoveFileEx.0	OK	0	17	-
+q1440.volume.cross.MoveFileEx.COPY_ALLOWED	OK	1	203	source=0 target=1
+q1440.volume.cross.MoveFileEx.COPY_ALLOWED.target_exists	OK	0	80	-
+q1440.volume.cross.MoveFileEx.COPY_ALLOWED.missing_parent	OK	0	3	-
+q1440.volume.cross.MoveFileEx.COPY_ALLOWED.source_open_no_delete_sharing	OK	0	32	source=1 target=0
+q1440.volume.cross.MoveFileEx.COPY_ALLOWED.source_readonly	OK	1	5	source=0 target=1
+q1440.volume.cross.MoveFileEx.COPY_ALLOWED.source_open_no_sharing	OK	0	32	source=1 target=0
+q1440.volume.cross.MoveFileEx.directory.0	OK	0	17	-
+q1440.volume.cross.MoveFileEx.directory.COPY_ALLOWED	OK	0	5	-
+q1440.volume.cross.FileRenameInfo	OK	0	17	-
+q1440.volume.cross.FileRenameInfoEx	OK	0	17	-
+q1440.volume.cross.CreateHardLink	OK	0	17	-
+q1440.volume.cross.ReplaceFile	OK	0	1176	source=1 target=1
+q1440.volume.cross.ReplaceFile.backup	OK	0	1175	-
+q1440.volume.fat32.CreateHardLink	OK	0	1	-
+q1440.volume.fat32.WriteFile.at.FFFFFFFF	OK	0	112	-
+q1440.volume.fat32.WriteFile.at.100000000	OK	0	112	-
+q1440.volume.fat32.SetEndOfFile.100000000	OK	0	112	-
+q1440.volume.fat32.WriteFile.at.10000000000	OK	0	112	-
+q1440.volume.fat32.SetEndOfFile.10000000000	OK	0	112	-
+q1440.volume.fat32.WriteFile.at.7FFFFFFFFFFFFFFE	OK	0	112	-
+q1440.volume.fat32.SetEndOfFile.7FFFFFFFFFFFFFFE	OK	0	112	-
+q1440.volume.fat32.ReplaceFile.backup	OK	1	203	-
+q1440.volume.gone.dismount.before	OK	0	kept	-
+q1440.volume.gone.dismount.call	OK	1	kept	-
+q1440.volume.gone.dismount.read_page	EXC:C0000006	-	-	params=3 [0, addr=1, C000026E]
+q1440.volume.gone.dismount.write_page	EXC:C0000006	-	-	params=3 [1, addr=1, C000026E]
+q1440.volume.gone.dismount.read_page_again	EXC:C0000006	-	-	params=3 [0, addr=1, C000026E]
+q1440.volume.gone.dismount.ReadProcessMemory	OK	0	299	read=0
+q1440.volume.gone.dismount.WriteFile_from_view	OK	0	999	-
+q1440.volume.gone.dismount.ReadFile	OK	0	21	-
+q1440.volume.gone.dismount.WriteFile	OK	0	21	-
+q1440.volume.gone.dismount.FlushViewOfFile	OK	1	kept	-
+q1440.volume.gone.dismount.CreateFile	OK	1	0	-
+q1440.volume.gone.detach.before	OK	0	kept	-
+q1440.volume.gone.detach.call	INFO	-	-	error=0 still_there=0
+q1440.volume.gone.detach.read_page	EXC:C0000006	-	-	params=3 [0, addr=1, C000026E]
+q1440.volume.gone.detach.write_page	EXC:C0000006	-	-	params=3 [1, addr=1, C000026E]
+q1440.volume.gone.detach.read_page_again	EXC:C0000006	-	-	params=3 [0, addr=1, C000026E]
+q1440.volume.gone.detach.ReadProcessMemory	OK	0	299	read=0
+q1440.volume.gone.detach.WriteFile_from_view	OK	0	999	-
+q1440.volume.gone.detach.ReadFile	OK	0	21	-
+q1440.volume.gone.detach.WriteFile	OK	0	21	-
+q1440.volume.gone.detach.FlushViewOfFile	OK	1	kept	-
+q1440.volume.gone.detach.CreateFile	OK	0	3	-
+q1440.volume.readonly.setup	INFO	-	-	error=0 there=1
+q1440.volume.readonly.CreateFile.new	OK	0	19	-
+q1440.volume.readonly.CreateFile.write	OK	1	0	-
+q1440.volume.readonly.DeleteFile	OK	0	19	-
+q1440.volume.readonly.CreateDirectory	OK	0	19	-
+q1440.volume.readonly.RemoveDirectory	OK	0	19	-
+q1440.volume.readonly.MoveFile	OK	0	19	-
+q1440.volume.readonly.CopyFile	OK	0	19	-
+q1440.volume.readonly.CreateHardLink	OK	0	19	-
+q1440.volume.readonly.SetFileAttributes	OK	0	19	-
+q1440.volume.remove	INFO	-	-	error=0 file_deleted=1
+q1440.volume.end	INFO	-	-	starts=1

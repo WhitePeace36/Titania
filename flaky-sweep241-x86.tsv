@@ -1,0 +1,3 @@
+1	q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.E282AC78.%lc	OK	1	kept	setlocale=ok n=2 errno=42 units:FFE2 
+2	q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.E282AC78.%lc	OK	1	kept	setlocale=ok n=2 errno=42 units:FFE2 
+3	q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.E282AC78.%lc	OK	1	kept	setlocale=ok n=2 errno=0 units:FFE2 

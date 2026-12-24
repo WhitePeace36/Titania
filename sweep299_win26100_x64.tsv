@@ -1,0 +1,278 @@
+#oracle v2 suite=q1440misc7 ptr=8 groups=5
+q1440.flags.NtContinue.own_arch_10_and_EXCEPTION_REQUEST.Dr7_armed	OK	0x00000000	-	came back 00000000 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.own_arch_10_and_EXCEPTION_ACTIVE.Dr7_armed	OK	0x00000000	-	came back 00000000 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.own_arch_10_and_SERVICE_ACTIVE.Dr7_armed	OK	0x00000000	-	came back 00000000 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.own_arch_10_and_REPORTING.Dr7_armed	OK	0x00000000	-	came back 00000000 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.other_arch_10_and_EXCEPTION_REQUEST.Dr7_armed	OK	0x00000000	-	came back 00000000 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.other_arch_10_and_REPORTING.Dr7_armed	OK	0x00000000	-	came back 00000000 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.10_and_EXCEPTION_REQUEST.Dr7_armed	OK	0x00000000	-	came back 00000000 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.10_and_REPORTING.Dr7_armed	OK	0x00000000	-	came back 00000000 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.10_alone.Dr7_armed	OK	0x00000000	-	came back 00000000 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.own_arch_10.Dr7_armed	OK	0x00000000	-	came back 00000000 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.own_arch_alone.Dr7_armed	OK	0x00000000	-	came back 00000000 | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.other_arch_alone.Dr7_armed	OK	0x00000000	-	came back 00000000 | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.0.Dr7_armed	OK	0x00000000	-	came back 00000000 | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.own_arch_1.Dr7_armed	OK	0x00000000	-	 | went to the new address | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.1_alone.Dr7_armed	OK	0x00000000	-	 | went to the new address | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.other_arch_1.Dr7_armed	OK	0x00000000	-	 | went to the new address | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.both_archs_1F.Dr7_armed	OK	0x00000000	-	 | went to the new address | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.own_arch_10_and_EXCEPTION_REQUEST.Dr7_armed	OK	0x00000000	-	returned 1/0 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.own_arch_10_and_EXCEPTION_ACTIVE.Dr7_armed	OK	0x00000000	-	returned 1/0 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.own_arch_10_and_SERVICE_ACTIVE.Dr7_armed	OK	0x00000000	-	returned 1/0 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.own_arch_10_and_REPORTING.Dr7_armed	OK	0x00000000	-	returned 1/0 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.other_arch_10_and_EXCEPTION_REQUEST.Dr7_armed	OK	0x00000000	-	returned 1/0 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.other_arch_10_and_REPORTING.Dr7_armed	OK	0x00000000	-	returned 1/0 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.10_and_EXCEPTION_REQUEST.Dr7_armed	OK	0x00000000	-	returned 1/0 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.10_and_REPORTING.Dr7_armed	OK	0x00000000	-	returned 1/0 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.10_alone.Dr7_armed	OK	0x00000000	-	returned 1/0 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.own_arch_10.Dr7_armed	OK	0x00000000	-	returned 1/0 | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.own_arch_alone.Dr7_armed	OK	0x00000000	-	returned 1/0 | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.other_arch_alone.Dr7_armed	OK	0x00000000	-	returned 1/0 | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.0.Dr7_armed	OK	0x00000000	-	returned 1/0 | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.own_arch_1.Dr7_armed	OK	0x00000000	-	 | went to the new address | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.1_alone.Dr7_armed	OK	0x00000000	-	 | went to the new address | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.other_arch_1.Dr7_armed	OK	0x00000000	-	 | went to the new address | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.both_archs_1F.Dr7_armed	OK	0x00000000	-	 | went to the new address | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.own_arch_10_and_EXCEPTION_REQUEST.Dr7_armed	OK	0x00000000	-	came back | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.own_arch_10_and_EXCEPTION_ACTIVE.Dr7_armed	OK	0x00000000	-	came back | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.own_arch_10_and_SERVICE_ACTIVE.Dr7_armed	OK	0x00000000	-	came back | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.own_arch_10_and_REPORTING.Dr7_armed	OK	0x00000000	-	came back | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.other_arch_10_and_EXCEPTION_REQUEST.Dr7_armed	OK	0x00000000	-	came back | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.other_arch_10_and_REPORTING.Dr7_armed	OK	0x00000000	-	came back | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.10_and_EXCEPTION_REQUEST.Dr7_armed	OK	0x00000000	-	came back | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.10_and_REPORTING.Dr7_armed	OK	0x00000000	-	came back | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.10_alone.Dr7_armed	OK	0x00000000	-	came back | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.own_arch_10.Dr7_armed	OK	0x00000000	-	came back | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.own_arch_alone.Dr7_armed	OK	0x00000000	-	came back | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.other_arch_alone.Dr7_armed	OK	0x00000000	-	came back | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.0.Dr7_armed	OK	0x00000000	-	came back | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.own_arch_1.Dr7_armed	OK	0x00000000	-	 | went to the new address | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.1_alone.Dr7_armed	OK	0x00000000	-	 | went to the new address | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.other_arch_1.Dr7_armed	OK	0x00000000	-	 | went to the new address | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.both_archs_1F.Dr7_armed	OK	0x00000000	-	 | went to the new address | get: flags=100010 A,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.own_arch_10_and_EXCEPTION_REQUEST.Dr7_0	OK	0x00000000	-	came back 00000000 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.own_arch_10_and_EXCEPTION_ACTIVE.Dr7_0	OK	0x00000000	-	came back 00000000 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.own_arch_10_and_SERVICE_ACTIVE.Dr7_0	OK	0x00000000	-	came back 00000000 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.own_arch_10_and_REPORTING.Dr7_0	OK	0x00000000	-	came back 00000000 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.other_arch_10_and_EXCEPTION_REQUEST.Dr7_0	OK	0x00000000	-	came back 00000000 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.other_arch_10_and_REPORTING.Dr7_0	OK	0x00000000	-	came back 00000000 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.10_and_EXCEPTION_REQUEST.Dr7_0	OK	0x00000000	-	came back 00000000 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.10_and_REPORTING.Dr7_0	OK	0x00000000	-	came back 00000000 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.10_alone.Dr7_0	OK	0x00000000	-	came back 00000000 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.own_arch_10.Dr7_0	OK	0x00000000	-	came back 00000000 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.own_arch_alone.Dr7_0	OK	0x00000000	-	came back 00000000 | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.other_arch_alone.Dr7_0	OK	0x00000000	-	came back 00000000 | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.0.Dr7_0	OK	0x00000000	-	came back 00000000 | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.own_arch_1.Dr7_0	OK	0x00000000	-	 | went to the new address | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.1_alone.Dr7_0	OK	0x00000000	-	 | went to the new address | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.other_arch_1.Dr7_0	OK	0x00000000	-	 | went to the new address | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.NtContinue.both_archs_1F.Dr7_0	OK	0x00000000	-	 | went to the new address | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.own_arch_10_and_EXCEPTION_REQUEST.Dr7_0	OK	0x00000000	-	returned 1/0 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.own_arch_10_and_EXCEPTION_ACTIVE.Dr7_0	OK	0x00000000	-	returned 1/0 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.own_arch_10_and_SERVICE_ACTIVE.Dr7_0	OK	0x00000000	-	returned 1/0 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.own_arch_10_and_REPORTING.Dr7_0	OK	0x00000000	-	returned 1/0 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.other_arch_10_and_EXCEPTION_REQUEST.Dr7_0	OK	0x00000000	-	returned 1/0 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.other_arch_10_and_REPORTING.Dr7_0	OK	0x00000000	-	returned 1/0 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.10_and_EXCEPTION_REQUEST.Dr7_0	OK	0x00000000	-	returned 1/0 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.10_and_REPORTING.Dr7_0	OK	0x00000000	-	returned 1/0 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.10_alone.Dr7_0	OK	0x00000000	-	returned 1/0 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.own_arch_10.Dr7_0	OK	0x00000000	-	returned 1/0 | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.own_arch_alone.Dr7_0	OK	0x00000000	-	returned 1/0 | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.other_arch_alone.Dr7_0	OK	0x00000000	-	returned 1/0 | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.0.Dr7_0	OK	0x00000000	-	returned 1/0 | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.own_arch_1.Dr7_0	OK	0x00000000	-	 | went to the new address | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.1_alone.Dr7_0	OK	0x00000000	-	 | went to the new address | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.other_arch_1.Dr7_0	OK	0x00000000	-	 | went to the new address | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.SetThreadContext.both_archs_1F.Dr7_0	OK	0x00000000	-	 | went to the new address | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.own_arch_10_and_EXCEPTION_REQUEST.Dr7_0	OK	0x00000000	-	came back | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.own_arch_10_and_EXCEPTION_ACTIVE.Dr7_0	OK	0x00000000	-	came back | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.own_arch_10_and_SERVICE_ACTIVE.Dr7_0	OK	0x00000000	-	came back | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.own_arch_10_and_REPORTING.Dr7_0	OK	0x00000000	-	came back | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.other_arch_10_and_EXCEPTION_REQUEST.Dr7_0	OK	0x00000000	-	came back | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.other_arch_10_and_REPORTING.Dr7_0	OK	0x00000000	-	came back | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.10_and_EXCEPTION_REQUEST.Dr7_0	OK	0x00000000	-	came back | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.10_and_REPORTING.Dr7_0	OK	0x00000000	-	came back | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.10_alone.Dr7_0	OK	0x00000000	-	came back | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.own_arch_10.Dr7_0	OK	0x00000000	-	came back | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.own_arch_alone.Dr7_0	OK	0x00000000	-	came back | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.other_arch_alone.Dr7_0	OK	0x00000000	-	came back | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.0.Dr7_0	OK	0x00000000	-	came back | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.own_arch_1.Dr7_0	OK	0x00000000	-	 | went to the new address | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.1_alone.Dr7_0	OK	0x00000000	-	 | went to the new address | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.other_arch_1.Dr7_0	OK	0x00000000	-	 | went to the new address | get: flags=100010 B,0,0,0 Dr6=FFFF0FF0 Dr7=D0401 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.RtlRestoreContext.both_archs_1F.Dr7_0	OK	0x00000000	-	 | went to the new address | get: flags=100010 0,0,0,0 Dr6=0 Dr7=0 DebugControl=CCCCCCCCCCCCCCCC
+q1440.flags.end	INFO	-	-	starts=103
+q1440.fibers.FLS.ExitThread_on_the_fiber	OK	1	kept	exit code 3 | fiber: on the current stack, GetCurrentFiber=the fiber | FLS callback(2): on the current stack, GetCurrentFiber=the fiber
+q1440.fibers.FLS.the_fiber_returns	OK	1	kept	exit code 0 | fiber: on the current stack, GetCurrentFiber=the fiber | FLS callback(2): on the current stack, GetCurrentFiber=the fiber
+q1440.fibers.FLS.back_and_DeleteFiber	OK	1	kept	exit code 4 | fiber: on the current stack, GetCurrentFiber=the fiber | back: on the current stack, GetCurrentFiber=the thread's own | FLS callback(2): on the current stack, GetCurrentFiber=the thread's own | FLS callback(1): on the current stack, GetCurrentFiber=the thread's own
+q1440.fibers.msvcrt.dll._set_se_translator	OK	1	kept	set(A) gives 0; new fiber: set(B) gives 0; back: set(A) gives A; fiber again: set(B) gives A; back: set(A) gives A
+q1440.fibers.msvcrt.dll.set_terminate	OK	1	kept	set(A) gives 0; new fiber: set(B) gives 0; back: set(A) gives A; fiber again: set(B) gives A; back: set(A) gives A
+q1440.fibers.msvcrt.dll.set_unexpected	OK	1	kept	set(A) gives 0; new fiber: set(B) gives 0; back: set(A) gives A; fiber again: set(B) gives A; back: set(A) gives A
+q1440.fibers.ucrtbase.dll._set_se_translator	OK	1	kept	set(A) gives 0; new fiber: set(B) gives 0; back: set(A) gives A; fiber again: set(B) gives A; back: set(A) gives A
+q1440.fibers.ucrtbase.dll.set_terminate	OK	1	kept	set(A) gives its own; new fiber: set(B) gives its own; back: set(A) gives A; fiber again: set(B) gives A; back: set(A) gives A
+q1440.fibers.ucrtbase.dll.set_unexpected	OK	1	kept	set(A) gives its own; new fiber: set(B) gives its own; back: set(A) gives A; fiber again: set(B) gives A; back: set(A) gives A
+q1440.fibers.vcruntime140.dll._set_se_translator	OK	1	kept	set(A) gives 0; new fiber: set(B) gives 0; back: set(A) gives A; fiber again: set(B) gives A; back: set(A) gives A
+q1440.fibers.vcruntime140.dll.set_terminate	SKIP:no_function	-	-	-
+q1440.fibers.vcruntime140.dll.set_unexpected	OK	1	kept	set(A) gives its own; new fiber: set(B) gives its own; back: set(A) gives A; fiber again: set(B) gives A; back: set(A) gives A
+q1440.fibers.end	INFO	-	-	starts=12
+q1440.transparent.child_same_thread_HTTRANSPARENT.click	OK	2	kept	WindowFromPoint=parent; parent:SETCURSOR [parent's thread retrieves DOWN for the parent] parent:DOWN(100,100) parent:SETCURSOR parent:UP
+q1440.transparent.child_same_thread_HTTRANSPARENT.wheel	OK	1	kept	WindowFromPoint=parent; [parent's thread retrieves WHEEL for the parent] parent:WHEEL(200,200)
+q1440.transparent.child_of_another_thread_HTTRANSPARENT.click	OK	2	kept	WindowFromPoint=child;
+q1440.transparent.child_of_another_thread_HTTRANSPARENT.wheel	OK	1	kept	WindowFromPoint=child;
+q1440.transparent.top_window_of_another_thread_HTTRANSPARENT_over_ours.click	OK	2	kept	WindowFromPoint=parent; parent:SETCURSOR [parent's thread retrieves DOWN for the parent] parent:DOWN(100,100) parent:SETCURSOR parent:UP
+q1440.transparent.top_window_of_another_thread_HTTRANSPARENT_over_ours.wheel	OK	1	kept	WindowFromPoint=parent; [parent's thread retrieves WHEEL for the parent] parent:WHEEL(200,200)
+q1440.transparent.child_of_another_thread_HTCLIENT.click	OK	2	kept	WindowFromPoint=child; parent:PARENTNOTIFY child:MOUSEACTIVATE parent:MOUSEACTIVATE child:SETCURSOR parent:SETCURSOR [child's thread retrieves DOWN for the child] child:DOWN(50,50) child:SETCURSOR parent:SETCURSOR child:UP
+q1440.transparent.child_of_another_thread_HTCLIENT.wheel	OK	1	kept	WindowFromPoint=child; [child's thread retrieves WHEEL for the child] child:WHEEL(200,200)
+q1440.transparent.STATIC_child_of_another_thread.click	OK	2	kept	WindowFromPoint=parent; parent:SETCURSOR [parent's thread retrieves DOWN for the parent] parent:DOWN(100,100) parent:SETCURSOR parent:UP
+q1440.transparent.STATIC_child_of_another_thread.wheel	OK	1	kept	WindowFromPoint=parent; [parent's thread retrieves WHEEL for the parent] parent:WHEEL(200,200)
+q1440.transparent.top_window_same_thread_HTTRANSPARENT_over_ours.click	OK	2	kept	WindowFromPoint=parent; parent:SETCURSOR [parent's thread retrieves DOWN for the parent] parent:DOWN(100,100) parent:SETCURSOR parent:UP
+q1440.transparent.top_window_same_thread_HTTRANSPARENT_over_ours.wheel	OK	1	kept	WindowFromPoint=parent; [parent's thread retrieves WHEEL for the parent] parent:WHEEL(200,200)
+q1440.transparent.end	INFO	-	-	starts=13
+q1440.hid.device_0	OK	1	kept	usage 01/02 report lengths in 8 out 0; button cap type 0: page 09 report id 0 range=1 ReportCount=1 bytes 16-19 01000000 usages 1-5; value cap type 0: page 01 range=0 BitSize=16 ReportCount=1; value cap type 0: page 01 range=0 BitSize=16 ReportCount=1; value cap type 0: page 01 range=0 BitSize=16 ReportCount=1;
+q1440.hid.device_1	OK	0	kept	no more devices
+q1440.hid.device_2	OK	0	kept	no more devices
+q1440.hid.device_3	OK	0	kept	no more devices
+q1440.hid.device_4	OK	0	kept	no more devices
+q1440.hid.device_5	OK	0	kept	no more devices
+q1440.hid.device_6	OK	0	kept	no more devices
+q1440.hid.device_7	OK	0	kept	no more devices
+q1440.hid.waveOutSetVolume.device_0	OK	2	259	devices=0 volume=12345678
+q1440.hid.waveOutSetVolume.WAVE_MAPPER	OK	2	kept	devices=0 volume=12345678
+q1440.hid.waveOutSetVolume.device_7	OK	2	kept	devices=0 volume=12345678
+q1440.hid.waveOutGetVolume.device_0	OK	2	kept	devices=0 volume=12345678
+q1440.hid.waveOutGetVolume.WAVE_MAPPER	OK	2	kept	devices=0 volume=12345678
+q1440.hid.waveOutGetVolume.no_pointer	OK	11	kept	devices=0 volume=12345678
+q1440.hid.end	INFO	-	-	starts=1
+q1440.crt.ucrtbase.fopen_w.C.ED_A0_80	OK	1	kept	locale=set errno=0 name 0071 00ED 00A0 20AC
+q1440.crt.ucrtbase._open_creat.C.ED_A0_80	OK	1	kept	locale=set errno=0 name 0071 00ED 00A0 20AC
+q1440.crt.ucrtbase._mkdir.C.ED_A0_80	OK	0	kept	locale=set errno=0 name 0071 00ED 00A0 20AC
+q1440.crt.ucrtbase._access.C.ED_A0_80	OK	-1	kept	locale=set errno=2
+q1440.crt.ucrtbase.fopen_w.C.FF	OK	1	kept	locale=set errno=0 name 0071 00FF
+q1440.crt.ucrtbase._open_creat.C.FF	OK	1	kept	locale=set errno=0 name 0071 00FF
+q1440.crt.ucrtbase._mkdir.C.FF	OK	0	kept	locale=set errno=0 name 0071 00FF
+q1440.crt.ucrtbase._access.C.FF	OK	-1	kept	locale=set errno=2
+q1440.crt.ucrtbase.fopen_w.C.C3_at_the_end	OK	1	kept	locale=set errno=0 name 0071 00C3
+q1440.crt.ucrtbase._open_creat.C.C3_at_the_end	OK	1	kept	locale=set errno=0 name 0071 00C3
+q1440.crt.ucrtbase._mkdir.C.C3_at_the_end	OK	0	kept	locale=set errno=0 name 0071 00C3
+q1440.crt.ucrtbase._access.C.C3_at_the_end	OK	-1	kept	locale=set errno=2
+q1440.crt.ucrtbase.fopen_w.C.valid_C3_A4	OK	1	kept	locale=set errno=0 name 0071 00C3 00A4
+q1440.crt.ucrtbase._open_creat.C.valid_C3_A4	OK	1	kept	locale=set errno=0 name 0071 00C3 00A4
+q1440.crt.ucrtbase._mkdir.C.valid_C3_A4	OK	0	kept	locale=set errno=0 name 0071 00C3 00A4
+q1440.crt.ucrtbase._access.C.valid_C3_A4	OK	-1	kept	locale=set errno=2
+q1440.crt.ucrtbase.fopen_w.C.ED_A0_80_ED_B0_80	OK	1	kept	locale=set errno=0 name 0071 00ED 00A0 20AC 00ED 00B0 20AC
+q1440.crt.ucrtbase._open_creat.C.ED_A0_80_ED_B0_80	OK	1	kept	locale=set errno=0 name 0071 00ED 00A0 20AC 00ED 00B0 20AC
+q1440.crt.ucrtbase._mkdir.C.ED_A0_80_ED_B0_80	OK	0	kept	locale=set errno=0 name 0071 00ED 00A0 20AC 00ED 00B0 20AC
+q1440.crt.ucrtbase._access.C.ED_A0_80_ED_B0_80	OK	-1	kept	locale=set errno=2
+q1440.crt.ucrtbase.fopen_w..UTF8.ED_A0_80	OK	0	kept	locale=set errno=42
+q1440.crt.ucrtbase._open_creat..UTF8.ED_A0_80	OK	-1	kept	locale=set errno=-1
+q1440.crt.ucrtbase._mkdir..UTF8.ED_A0_80	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase._access..UTF8.ED_A0_80	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase.fopen_w..UTF8.FF	OK	0	kept	locale=set errno=42
+q1440.crt.ucrtbase._open_creat..UTF8.FF	OK	-1	kept	locale=set errno=-1
+q1440.crt.ucrtbase._mkdir..UTF8.FF	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase._access..UTF8.FF	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase.fopen_w..UTF8.C3_at_the_end	OK	0	kept	locale=set errno=42
+q1440.crt.ucrtbase._open_creat..UTF8.C3_at_the_end	OK	-1	kept	locale=set errno=-1
+q1440.crt.ucrtbase._mkdir..UTF8.C3_at_the_end	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase._access..UTF8.C3_at_the_end	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase.fopen_w..UTF8.valid_C3_A4	OK	1	kept	locale=set errno=0 name 0071 00E4
+q1440.crt.ucrtbase._open_creat..UTF8.valid_C3_A4	OK	1	kept	locale=set errno=0 name 0071 00E4
+q1440.crt.ucrtbase._mkdir..UTF8.valid_C3_A4	OK	0	kept	locale=set errno=0 name 0071 00E4
+q1440.crt.ucrtbase._access..UTF8.valid_C3_A4	OK	-1	kept	locale=set errno=2
+q1440.crt.ucrtbase.fopen_w..UTF8.ED_A0_80_ED_B0_80	OK	0	kept	locale=set errno=42
+q1440.crt.ucrtbase._open_creat..UTF8.ED_A0_80_ED_B0_80	OK	-1	kept	locale=set errno=-1
+q1440.crt.ucrtbase._mkdir..UTF8.ED_A0_80_ED_B0_80	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase._access..UTF8.ED_A0_80_ED_B0_80	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase.fopen_w.en-US.UTF-8.ED_A0_80	OK	0	kept	locale=set errno=42
+q1440.crt.ucrtbase._open_creat.en-US.UTF-8.ED_A0_80	OK	-1	kept	locale=set errno=-1
+q1440.crt.ucrtbase._mkdir.en-US.UTF-8.ED_A0_80	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase._access.en-US.UTF-8.ED_A0_80	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase.fopen_w.en-US.UTF-8.FF	OK	0	kept	locale=set errno=42
+q1440.crt.ucrtbase._open_creat.en-US.UTF-8.FF	OK	-1	kept	locale=set errno=-1
+q1440.crt.ucrtbase._mkdir.en-US.UTF-8.FF	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase._access.en-US.UTF-8.FF	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase.fopen_w.en-US.UTF-8.C3_at_the_end	OK	0	kept	locale=set errno=42
+q1440.crt.ucrtbase._open_creat.en-US.UTF-8.C3_at_the_end	OK	-1	kept	locale=set errno=-1
+q1440.crt.ucrtbase._mkdir.en-US.UTF-8.C3_at_the_end	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase._access.en-US.UTF-8.C3_at_the_end	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase.fopen_w.en-US.UTF-8.valid_C3_A4	OK	1	kept	locale=set errno=0 name 0071 00E4
+q1440.crt.ucrtbase._open_creat.en-US.UTF-8.valid_C3_A4	OK	1	kept	locale=set errno=0 name 0071 00E4
+q1440.crt.ucrtbase._mkdir.en-US.UTF-8.valid_C3_A4	OK	0	kept	locale=set errno=0 name 0071 00E4
+q1440.crt.ucrtbase._access.en-US.UTF-8.valid_C3_A4	OK	-1	kept	locale=set errno=2
+q1440.crt.ucrtbase.fopen_w.en-US.UTF-8.ED_A0_80_ED_B0_80	OK	0	kept	locale=set errno=42
+q1440.crt.ucrtbase._open_creat.en-US.UTF-8.ED_A0_80_ED_B0_80	OK	-1	kept	locale=set errno=-1
+q1440.crt.ucrtbase._mkdir.en-US.UTF-8.ED_A0_80_ED_B0_80	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase._access.en-US.UTF-8.ED_A0_80_ED_B0_80	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase.fopen_w.fa-IR.UTF-8.ED_A0_80	OK	0	kept	locale=set errno=42
+q1440.crt.ucrtbase._open_creat.fa-IR.UTF-8.ED_A0_80	OK	-1	kept	locale=set errno=-1
+q1440.crt.ucrtbase._mkdir.fa-IR.UTF-8.ED_A0_80	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase._access.fa-IR.UTF-8.ED_A0_80	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase.fopen_w.fa-IR.UTF-8.FF	OK	0	kept	locale=set errno=42
+q1440.crt.ucrtbase._open_creat.fa-IR.UTF-8.FF	OK	-1	kept	locale=set errno=-1
+q1440.crt.ucrtbase._mkdir.fa-IR.UTF-8.FF	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase._access.fa-IR.UTF-8.FF	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase.fopen_w.fa-IR.UTF-8.C3_at_the_end	OK	0	kept	locale=set errno=42
+q1440.crt.ucrtbase._open_creat.fa-IR.UTF-8.C3_at_the_end	OK	-1	kept	locale=set errno=-1
+q1440.crt.ucrtbase._mkdir.fa-IR.UTF-8.C3_at_the_end	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase._access.fa-IR.UTF-8.C3_at_the_end	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase.fopen_w.fa-IR.UTF-8.valid_C3_A4	OK	1	kept	locale=set errno=0 name 0071 00E4
+q1440.crt.ucrtbase._open_creat.fa-IR.UTF-8.valid_C3_A4	OK	1	kept	locale=set errno=0 name 0071 00E4
+q1440.crt.ucrtbase._mkdir.fa-IR.UTF-8.valid_C3_A4	OK	0	kept	locale=set errno=0 name 0071 00E4
+q1440.crt.ucrtbase._access.fa-IR.UTF-8.valid_C3_A4	OK	-1	kept	locale=set errno=2
+q1440.crt.ucrtbase.fopen_w.fa-IR.UTF-8.ED_A0_80_ED_B0_80	OK	0	kept	locale=set errno=42
+q1440.crt.ucrtbase._open_creat.fa-IR.UTF-8.ED_A0_80_ED_B0_80	OK	-1	kept	locale=set errno=-1
+q1440.crt.ucrtbase._mkdir.fa-IR.UTF-8.ED_A0_80_ED_B0_80	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase._access.fa-IR.UTF-8.ED_A0_80_ED_B0_80	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase.fopen_w.ps-AF.UTF-8.ED_A0_80	OK	0	kept	locale=set errno=42
+q1440.crt.ucrtbase._open_creat.ps-AF.UTF-8.ED_A0_80	OK	-1	kept	locale=set errno=-1
+q1440.crt.ucrtbase._mkdir.ps-AF.UTF-8.ED_A0_80	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase._access.ps-AF.UTF-8.ED_A0_80	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase.fopen_w.ps-AF.UTF-8.FF	OK	0	kept	locale=set errno=42
+q1440.crt.ucrtbase._open_creat.ps-AF.UTF-8.FF	OK	-1	kept	locale=set errno=-1
+q1440.crt.ucrtbase._mkdir.ps-AF.UTF-8.FF	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase._access.ps-AF.UTF-8.FF	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase.fopen_w.ps-AF.UTF-8.C3_at_the_end	OK	0	kept	locale=set errno=42
+q1440.crt.ucrtbase._open_creat.ps-AF.UTF-8.C3_at_the_end	OK	-1	kept	locale=set errno=-1
+q1440.crt.ucrtbase._mkdir.ps-AF.UTF-8.C3_at_the_end	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase._access.ps-AF.UTF-8.C3_at_the_end	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase.fopen_w.ps-AF.UTF-8.valid_C3_A4	OK	1	kept	locale=set errno=0 name 0071 00E4
+q1440.crt.ucrtbase._open_creat.ps-AF.UTF-8.valid_C3_A4	OK	1	kept	locale=set errno=0 name 0071 00E4
+q1440.crt.ucrtbase._mkdir.ps-AF.UTF-8.valid_C3_A4	OK	0	kept	locale=set errno=0 name 0071 00E4
+q1440.crt.ucrtbase._access.ps-AF.UTF-8.valid_C3_A4	OK	-1	kept	locale=set errno=2
+q1440.crt.ucrtbase.fopen_w.ps-AF.UTF-8.ED_A0_80_ED_B0_80	OK	0	kept	locale=set errno=42
+q1440.crt.ucrtbase._open_creat.ps-AF.UTF-8.ED_A0_80_ED_B0_80	OK	-1	kept	locale=set errno=-1
+q1440.crt.ucrtbase._mkdir.ps-AF.UTF-8.ED_A0_80_ED_B0_80	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase._access.ps-AF.UTF-8.ED_A0_80_ED_B0_80	OK	-1	kept	locale=set errno=42
+q1440.crt.ucrtbase.fopen_w.German_Germany.1252.ED_A0_80	OK	1	kept	locale=set errno=0 name 0071 00ED 00A0 20AC
+q1440.crt.ucrtbase._open_creat.German_Germany.1252.ED_A0_80	OK	1	kept	locale=set errno=0 name 0071 00ED 00A0 20AC
+q1440.crt.ucrtbase._mkdir.German_Germany.1252.ED_A0_80	OK	0	kept	locale=set errno=0 name 0071 00ED 00A0 20AC
+q1440.crt.ucrtbase._access.German_Germany.1252.ED_A0_80	OK	-1	kept	locale=set errno=2
+q1440.crt.ucrtbase.fopen_w.German_Germany.1252.FF	OK	1	kept	locale=set errno=0 name 0071 00FF
+q1440.crt.ucrtbase._open_creat.German_Germany.1252.FF	OK	1	kept	locale=set errno=0 name 0071 00FF
+q1440.crt.ucrtbase._mkdir.German_Germany.1252.FF	OK	0	kept	locale=set errno=0 name 0071 00FF
+q1440.crt.ucrtbase._access.German_Germany.1252.FF	OK	-1	kept	locale=set errno=2
+q1440.crt.ucrtbase.fopen_w.German_Germany.1252.C3_at_the_end	OK	1	kept	locale=set errno=0 name 0071 00C3
+q1440.crt.ucrtbase._open_creat.German_Germany.1252.C3_at_the_end	OK	1	kept	locale=set errno=0 name 0071 00C3
+q1440.crt.ucrtbase._mkdir.German_Germany.1252.C3_at_the_end	OK	0	kept	locale=set errno=0 name 0071 00C3
+q1440.crt.ucrtbase._access.German_Germany.1252.C3_at_the_end	OK	-1	kept	locale=set errno=2
+q1440.crt.ucrtbase.fopen_w.German_Germany.1252.valid_C3_A4	OK	1	kept	locale=set errno=0 name 0071 00C3 00A4
+q1440.crt.ucrtbase._open_creat.German_Germany.1252.valid_C3_A4	OK	1	kept	locale=set errno=0 name 0071 00C3 00A4
+q1440.crt.ucrtbase._mkdir.German_Germany.1252.valid_C3_A4	OK	0	kept	locale=set errno=0 name 0071 00C3 00A4
+q1440.crt.ucrtbase._access.German_Germany.1252.valid_C3_A4	OK	-1	kept	locale=set errno=2
+q1440.crt.ucrtbase.fopen_w.German_Germany.1252.ED_A0_80_ED_B0_80	OK	1	kept	locale=set errno=0 name 0071 00ED 00A0 20AC 00ED 00B0 20AC
+q1440.crt.ucrtbase._open_creat.German_Germany.1252.ED_A0_80_ED_B0_80	OK	1	kept	locale=set errno=0 name 0071 00ED 00A0 20AC 00ED 00B0 20AC
+q1440.crt.ucrtbase._mkdir.German_Germany.1252.ED_A0_80_ED_B0_80	OK	0	kept	locale=set errno=0 name 0071 00ED 00A0 20AC 00ED 00B0 20AC
+q1440.crt.ucrtbase._access.German_Germany.1252.ED_A0_80_ED_B0_80	OK	-1	kept	locale=set errno=2
+q1440.crt.ucrtbase.dll._gcvt.C	OK	1	kept	locale=set decimal point 2e 312e35 312e652b303330 2d312e652d303033 352e
+q1440.crt.ucrtbase.dll._gcvt..UTF8	OK	1	kept	locale=set decimal point 2e 312e35 312e652b303330 2d312e652d303033 352e
+q1440.crt.ucrtbase.dll._gcvt.en-US.UTF-8	OK	1	kept	locale=set decimal point 2e 312e35 312e652b303330 2d312e652d303033 352e
+q1440.crt.ucrtbase.dll._gcvt.fa-IR.UTF-8	OK	1	kept	locale=set decimal point 2f 312f35 312f652b303330 2d312f652d303033 352f
+q1440.crt.ucrtbase.dll._gcvt.ps-AF.UTF-8	OK	1	kept	locale=set decimal point 2c 312c35 312c652b303330 2d312c652d303033 352c
+q1440.crt.ucrtbase.dll._gcvt.German_Germany.1252	OK	1	kept	locale=set decimal point 2c 312c35 312c652b303330 2d312c652d303033 352c
+q1440.crt.msvcrt.dll._gcvt.C	OK	1	kept	locale=set decimal point 2e 312e35 312e652b303330 2d312e652d303033 352e
+q1440.crt.msvcrt.dll._gcvt..UTF8	OK	1	kept	locale=refused decimal point 2e 312e35 312e652b303330 2d312e652d303033 352e
+q1440.crt.msvcrt.dll._gcvt.en-US.UTF-8	OK	1	kept	locale=refused decimal point 2e 312e35 312e652b303330 2d312e652d303033 352e
+q1440.crt.msvcrt.dll._gcvt.fa-IR.UTF-8	OK	1	kept	locale=refused decimal point 2e 312e35 312e652b303330 2d312e652d303033 352e
+q1440.crt.msvcrt.dll._gcvt.ps-AF.UTF-8	OK	1	kept	locale=refused decimal point 2e 312e35 312e652b303330 2d312e652d303033 352e
+q1440.crt.msvcrt.dll._gcvt.German_Germany.1252	OK	1	kept	locale=set decimal point 2c 312c35 312c652b303330 2d312c652d303033 352c
+q1440.crt.end	INFO	-	-	starts=1

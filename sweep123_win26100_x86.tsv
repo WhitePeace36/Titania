@@ -1,0 +1,146 @@
+#oracle v2 suite=q1440media2 ptr=4 groups=6
+q1440.media_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.media_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.media_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.media_env.end	INFO	-	-	starts=1
+q1440.slots.setup	INFO	-	-	MFStartup=00000000
+q1440.slots.350.IVideoWindow.put_FullScreenMode	OK	0x80004001	-	create=00000000 interface=00000000 value=5555
+q1440.slots.351.IVideoWindow.get_FullScreenMode	OK	0x80040209	-	create=00000000 interface=00000000 value=5555
+q1440.slots.573.IMpegAudioDecoder.get_FrequencyDivider	OK	0x00000000	-	create=00000000 interface=00000000 value=1
+q1440.slots.574.IMpegAudioDecoder.get_DualMode	CRASH:C0000005	-	-	-
+q1440.slots.IMpegAudioDecoder.slot_5	OK	0x00000000	-	create=00000000 interface=00000000 value=0
+q1440.slots.IMpegAudioDecoder.slot_7	OK	0x00000000	-	create=00000000 interface=00000000 value=2
+q1440.slots.IMpegAudioDecoder.slot_9	OK	0x00000000	-	create=00000000 interface=00000000 value=10
+q1440.slots.IMpegAudioDecoder.slot_11	OK	0x00000000	-	create=00000000 interface=00000000 value=0
+q1440.slots.590.IQualProp.get_FramesDroppedInRenderer	OK	0x00000000	-	create=00000000 interface=00000000 value=0
+q1440.slots.591.IQualProp.get_DevSyncOffset	OK	0x00000000	-	create=00000000 interface=00000000 value=0
+q1440.slots.IQualProp.slot_4	OK	0x00000000	-	create=00000000 interface=00000000 value=0
+q1440.slots.IQualProp.slot_5	OK	0x00000000	-	create=00000000 interface=00000000 value=0
+q1440.slots.601.IDirectDrawVideo.GetSwitches	OK	0x00000000	-	create=00000000 interface=00000000 value=FF
+q1440.slots.602.IDirectDrawVideo.SetDefault	EXC:C0000005	-	-	create=00000000 interface=00000000 value=5555
+q1440.slots.617.IDirectSound3DBuffer.SetPosition	OK	0xFFFFFFFF	-	create=80040256 interface=80004005 value=5555
+q1440.slots.end	INFO	-	-	starts=16
+q1440.engine.setup	INFO	-	-	MFStartup=00000000
+q1440.engine.audio_only.new.Shutdown	OK	0x00000000	-	create=00000000 SetSource=00000000 refs: created=3 before=3 Shutdown_returned=1 500ms_later=1 engine_released(0)=1 events=no after_Shutdown=0 event_running: before=0 after=0 second_Shutdown=00005555
+q1440.engine.audio_only.new.Release_only	OK	0x00000000	-	create=00000000 SetSource=00000000 refs: created=3 before=3 Shutdown_returned=3 500ms_later=3 engine_released(13)=3 events=no after_Shutdown=0 event_running: before=0 after=0 second_Shutdown=00005555
+q1440.engine.audio_only.source.Shutdown	OK	0x00000000	-	create=00000000 SetSource=00000000 refs: created=3 before=3 Shutdown_returned=1 500ms_later=1 engine_released(1)=1 events=yes after_Shutdown=0 event_running: before=0 after=0 second_Shutdown=00005555
+q1440.engine.audio_only.source.Release_only	OK	0x00000000	-	create=00000000 SetSource=00000000 refs: created=3 before=3 Shutdown_returned=3 500ms_later=3 engine_released(16)=3 events=yes after_Shutdown=0 event_running: before=0 after=0 second_Shutdown=00005555
+q1440.engine.audio_only.source.event_running.Shutdown	OK	0x00000000	-	create=00000000 SetSource=00000000 refs: created=3 before=3 Shutdown_returned=1 500ms_later=1 engine_released(0)=1 events=yes after_Shutdown=0 event_running: before=0 after=0 second_Shutdown=00005555
+q1440.engine.audio_only.missing_source.Shutdown	OK	0x00000000	-	create=00000000 SetSource=00000000 refs: created=3 before=3 Shutdown_returned=1 500ms_later=1 engine_released(0)=1 events=yes after_Shutdown=0 event_running: before=0 after=0 second_Shutdown=00005555
+q1440.engine.audio_only.source.Shutdown_twice	OK	0x00000000	-	create=00000000 SetSource=00000000 refs: created=3 before=3 Shutdown_returned=1 500ms_later=1 engine_released(0)=1 events=yes after_Shutdown=0 event_running: before=0 after=0 second_Shutdown=C00D3E85
+q1440.engine.audio_only.source.playing.Shutdown	OK	0x00000000	-	create=00000000 SetSource=00000000 refs: created=3 before=3 Shutdown_returned=1 500ms_later=1 engine_released(0)=1 events=yes after_Shutdown=0 event_running: before=0 after=0 second_Shutdown=00005555
+q1440.engine.frame_server.new.Shutdown	OK	0x00000000	-	create=00000000 SetSource=00000000 refs: created=3 before=3 Shutdown_returned=1 500ms_later=1 engine_released(0)=1 events=no after_Shutdown=0 event_running: before=0 after=0 second_Shutdown=00005555
+q1440.engine.frame_server.new.Release_only	OK	0x00000000	-	create=00000000 SetSource=00000000 refs: created=3 before=3 Shutdown_returned=3 500ms_later=3 engine_released(13)=3 events=no after_Shutdown=0 event_running: before=0 after=0 second_Shutdown=00005555
+q1440.engine.frame_server.source.Shutdown	OK	0x00000000	-	create=00000000 SetSource=00000000 refs: created=3 before=3 Shutdown_returned=1 500ms_later=1 engine_released(0)=1 events=yes after_Shutdown=0 event_running: before=0 after=0 second_Shutdown=00005555
+q1440.engine.frame_server.source.Release_only	OK	0x00000000	-	create=00000000 SetSource=00000000 refs: created=3 before=3 Shutdown_returned=3 500ms_later=3 engine_released(16)=3 events=yes after_Shutdown=0 event_running: before=0 after=0 second_Shutdown=00005555
+q1440.engine.frame_server.source.event_running.Shutdown	OK	0x00000000	-	create=00000000 SetSource=00000000 refs: created=3 before=3 Shutdown_returned=1 500ms_later=1 engine_released(0)=1 events=yes after_Shutdown=0 event_running: before=0 after=0 second_Shutdown=00005555
+q1440.engine.frame_server.missing_source.Shutdown	OK	0x00000000	-	create=00000000 SetSource=00000000 refs: created=3 before=3 Shutdown_returned=1 500ms_later=1 engine_released(0)=1 events=yes after_Shutdown=0 event_running: before=0 after=0 second_Shutdown=00005555
+q1440.engine.frame_server.source.Shutdown_twice	OK	0x00000000	-	create=00000000 SetSource=00000000 refs: created=3 before=3 Shutdown_returned=1 500ms_later=1 engine_released(0)=1 events=yes after_Shutdown=0 event_running: before=0 after=0 second_Shutdown=C00D3E85
+q1440.engine.frame_server.source.playing.Shutdown	OK	0x00000000	-	create=00000000 SetSource=00000000 refs: created=3 before=3 Shutdown_returned=1 500ms_later=1 engine_released(0)=1 events=yes after_Shutdown=0 event_running: before=0 after=0 second_Shutdown=00005555
+q1440.engine.end	INFO	-	-	starts=17
+q1440.mft.setup	INFO	-	-	MFStartup=00000000
+q1440.mft.VideoProcessor.NV12.good	OK	0x00000000	-	setup=00000000 ProcessOutput=00000000 then: flush=00000000,input=00000000
+q1440.mft.VideoProcessor.NV12.unreadable_buffer	CRASH:C0000005	-	-	-
+q1440.mft.VideoProcessor.NV12.raising_Lock	OK	0x00000000	-	setup=00000000 ProcessOutput=exception:C0000005 then: HANGS
+q1440.mft.ColorConvert.NV12.good	OK	0x00000000	-	setup=00000000 ProcessOutput=00000000 then: flush=00000000,input=00000000
+q1440.mft.ColorConvert.NV12.unreadable_buffer	CRASH:C0000005	-	-	-
+q1440.mft.ColorConvert.NV12.raising_Lock	EXC:C0000005	-	-	setup=00000000 ProcessOutput=C00D6D72 then: HANGS
+q1440.mft.H264_decoder.good	OK	0x00000000	-	setup=00000000 ProcessOutput=C00D6D72 then: flush=00000000,input=00000000
+q1440.mft.H264_decoder.unreadable_buffer	CRASH:C0000005	-	-	-
+q1440.mft.H264_decoder.raising_Lock	CRASH:C0000005	-	-	-
+q1440.mft.Resampler.PCM.good	OK	0x00000000	-	setup=00000000 ProcessOutput=00000000 then: flush=00000000,input=00000000
+q1440.mft.Resampler.PCM.unreadable_buffer	OK	0x00000000	-	setup=00000000 ProcessOutput=exception:C0000005 then: HANGS
+q1440.mft.Resampler.PCM.raising_Lock	EXC:C0000005	-	-	setup=00000000 ProcessOutput=C00D6D72 then: HANGS
+q1440.mft.MP3_decoder.good	OK	0x00000000	-	setup=00000000 ProcessOutput=C00D6D72 then: flush=00000000,input=00000000
+q1440.mft.MP3_decoder.unreadable_buffer	OK	0x00000000	-	setup=00000000 ProcessOutput=exception:C0000005 then: HANGS
+q1440.mft.MP3_decoder.raising_Lock	EXC:C0000005	-	-	setup=00000000 ProcessOutput=C00D6D72 then: HANGS
+q1440.mft.WMA_decoder.good	OK	0x00000000	-	setup=00000000 ProcessOutput=C00D6D72 then: flush=00000000,input=00000000
+q1440.mft.WMA_decoder.unreadable_buffer	EXC:C0000005	-	-	setup=00000000 ProcessOutput=C00D6D72 then: HANGS
+q1440.mft.WMA_decoder.raising_Lock	EXC:C0000005	-	-	setup=00000000 ProcessOutput=C00D6D72 then: HANGS
+q1440.mft.VideoProcessor.NV12.ProcessInput.null	OK	0x80004003	-	setup=00000000 then: flush=00000000,input=00000000
+q1440.mft.VideoProcessor.NV12.ProcessInput.noaccess	EXC:C0000005	-	-	setup=00000000 then: HANGS
+q1440.mft.VideoProcessor.NV12.ProcessOutput.buffers_null	OK	0x80004003	-	setup=00000000 then: flush=00000000,input=00000000
+q1440.mft.VideoProcessor.NV12.ProcessOutput.buffers_noaccess	EXC:C0000005	-	-	setup=00000000 then: HANGS
+q1440.mft.VideoProcessor.NV12.ProcessOutput.status_null	OK	0x80004003	-	setup=00000000 then: flush=00000000,input=00000000
+q1440.mft.VideoProcessor.NV12.ProcessOutput.status_noaccess	EXC:C0000005	-	-	setup=00000000 then: HANGS
+q1440.mft.VideoProcessor.NV12.ProcessOutput.sample_noaccess	EXC:C0000005	-	-	setup=00000000 then: HANGS
+q1440.mft.VideoProcessor.NV12.ProcessOutput.unwritable_buffer	CRASH:C0000005	-	-	-
+q1440.mft.VideoProcessor.NV12.GetOutputStreamInfo.noaccess	EXC:C0000005	-	-	setup=00000000 then: HANGS
+q1440.mft.VideoProcessor.NV12.GetInputStatus.noaccess	EXC:C0000005	-	-	setup=00000000 then: HANGS
+q1440.mft.VideoProcessor.NV12.SetInputType.noaccess	TIMEOUT	-	-	-
+q1440.mft.end	TIMEOUT	-	-	the group's time is over
+q1440.writer.setup	INFO	-	-	MFStartup=00000000
+q1440.writer.NV12.good	OK	0x00000000	-	Finalize=00000000 received=1 encoded=0 processed=0
+q1440.writer.NV12.unreadable_frame	CRASH:C0000005	-	-	-
+q1440.writer.NV12.raising_Lock	CRASH:C0000005	-	-	-
+q1440.writer.NV12.good_then_unreadable	CRASH:C0000005	-	-	-
+q1440.writer.NV12.WriteSample.null	OK	0x80070057	-	Finalize=C00D4A44 received=0 encoded=0 processed=0
+q1440.writer.NV12.WriteSample.noaccess	TIMEOUT	-	-	-
+q1440.writer.NV12.GetStatistics.noaccess	TIMEOUT	-	-	-
+q1440.writer.end	TIMEOUT	-	-	the group's time is over
+q1440.mci.setup	INFO	-	-	MFStartup=00000000
+q1440.mci.sequencer.MCI_STATUS.length.good	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_STATUS.length.null	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_STATUS.length.noaccess	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_STATUS.length.readonly	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_GETDEVCAPS.type.good	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_GETDEVCAPS.type.null	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_GETDEVCAPS.type.noaccess	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_GETDEVCAPS.type.readonly	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_INFO.product.good	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_INFO.product.null	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_INFO.product.noaccess	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_INFO.product.readonly	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_SEEK.to.good	OK	0	0	opened=0 status_afterwards=0:seeking
+q1440.mci.sequencer.MCI_SEEK.to.null	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_SEEK.to.noaccess	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_SEEK.to.readonly	OK	0	0	opened=0 status_afterwards=0:seeking
+q1440.mci.sequencer.MCI_SET.time_format.good	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_SET.time_format.null	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_SET.time_format.noaccess	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_SET.time_format.readonly	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_PLAY.from.good	OK	343	127	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_PLAY.from.null	OK	343	127	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_PLAY.from.noaccess	OK	343	127	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_PLAY.from.readonly	OK	343	127	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_STOP.good	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_STOP.null	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_STOP.noaccess	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_STOP.readonly	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.sequencer.MCI_CLOSE.good	OK	0	0	opened=0 status_afterwards=263:
+q1440.mci.sequencer.MCI_CLOSE.null	OK	0	0	opened=0 status_afterwards=263:
+q1440.mci.sequencer.MCI_CLOSE.noaccess	OK	0	0	opened=0 status_afterwards=263:
+q1440.mci.sequencer.MCI_CLOSE.readonly	OK	0	0	opened=0 status_afterwards=263:
+q1440.mci.avivideo.MCI_STATUS.length.good	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_STATUS.length.null	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_STATUS.length.noaccess	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_STATUS.length.readonly	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_GETDEVCAPS.type.good	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_GETDEVCAPS.type.null	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_GETDEVCAPS.type.noaccess	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_GETDEVCAPS.type.readonly	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_INFO.product.good	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_INFO.product.null	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_INFO.product.noaccess	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_INFO.product.readonly	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_SEEK.to.good	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_SEEK.to.null	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_SEEK.to.noaccess	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_SEEK.to.readonly	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_SET.time_format.good	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_SET.time_format.null	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_SET.time_format.noaccess	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_SET.time_format.readonly	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_PLAY.from.good	OK	320	0	opened=0 status_afterwards=0:playing
+q1440.mci.avivideo.MCI_PLAY.from.null	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_PLAY.from.noaccess	EXC:C0000005	-	-	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_PLAY.from.readonly	OK	320	0	opened=0 status_afterwards=0:playing
+q1440.mci.avivideo.MCI_STOP.good	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_STOP.null	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_STOP.noaccess	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_STOP.readonly	OK	0	0	opened=0 status_afterwards=0:stopped
+q1440.mci.avivideo.MCI_CLOSE.good	OK	0	0	opened=0 status_afterwards=263:
+q1440.mci.avivideo.MCI_CLOSE.null	OK	0	0	opened=0 status_afterwards=263:
+q1440.mci.avivideo.MCI_CLOSE.noaccess	OK	0	0	opened=0 status_afterwards=263:
+q1440.mci.avivideo.MCI_CLOSE.readonly	OK	0	0	opened=0 status_afterwards=263:
+q1440.mci.end	INFO	-	-	starts=65

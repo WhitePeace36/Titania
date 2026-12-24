@@ -1,0 +1,466 @@
+#oracle v2 suite=q1440msg3 ptr=8 groups=8
+q1440.turns.peek_keys.WaitMessage.nothing	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns.peek_keys.WaitMessage.timer_10_ms_not_taken	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_keys.WaitMessage.paint_pending	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_keys.WaitMessage.posted_WM_USER	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns.peek_keys.WaitMessage.thread_WM_USER	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns.peek_keys.WaitMessage.PostQuitMessage	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns.peek_keys.WaitMessage.posted_WM_QUIT	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns.peek_keys.WaitMessage.timer_and_paint	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_PM_QS_INPUT.WaitMessage.nothing	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns.peek_PM_QS_INPUT.WaitMessage.timer_10_ms_not_taken	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_PM_QS_INPUT.WaitMessage.paint_pending	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_PM_QS_INPUT.WaitMessage.posted_WM_USER	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_PM_QS_INPUT.WaitMessage.thread_WM_USER	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_PM_QS_INPUT.WaitMessage.PostQuitMessage	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_PM_QS_INPUT.WaitMessage.posted_WM_QUIT	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_PM_QS_INPUT.WaitMessage.timer_and_paint	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.WaitMessage_only.nothing	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns.WaitMessage_only.timer_10_ms_not_taken	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.WaitMessage_only.paint_pending	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.WaitMessage_only.posted_WM_USER	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.WaitMessage_only.thread_WM_USER	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.WaitMessage_only.PostQuitMessage	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.WaitMessage_only.posted_WM_QUIT	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.WaitMessage_only.timer_and_paint	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.MsgWaitEx(INPUTAVAILABLE)_only.nothing	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns.MsgWaitEx(INPUTAVAILABLE)_only.timer_10_ms_not_taken	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.MsgWaitEx(INPUTAVAILABLE)_only.paint_pending	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.MsgWaitEx(INPUTAVAILABLE)_only.posted_WM_USER	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.MsgWaitEx(INPUTAVAILABLE)_only.thread_WM_USER	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.MsgWaitEx(INPUTAVAILABLE)_only.PostQuitMessage	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.MsgWaitEx(INPUTAVAILABLE)_only.posted_WM_QUIT	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.MsgWaitEx(INPUTAVAILABLE)_only.timer_and_paint	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_keys.MsgWaitEx(INPUTAVAILABLE).nothing	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns.peek_keys.MsgWaitEx(INPUTAVAILABLE).timer_10_ms_not_taken	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_keys.MsgWaitEx(INPUTAVAILABLE).paint_pending	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_keys.MsgWaitEx(INPUTAVAILABLE).posted_WM_USER	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_keys.MsgWaitEx(INPUTAVAILABLE).thread_WM_USER	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_keys.MsgWaitEx(INPUTAVAILABLE).PostQuitMessage	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns.peek_keys.MsgWaitEx(INPUTAVAILABLE).posted_WM_QUIT	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_keys.MsgWaitEx(INPUTAVAILABLE).timer_and_paint	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_all_REMOVE_dispatch.RedrawWindow.peek_WM_INPUT.MsgWait_5.nothing	OK	0x00000000	-	7 to 60 turns: with the time or the timer
+q1440.turns.RedrawWindow.peek_WM_INPUT.MsgWait_5.nothing	OK	0x00000000	-	7 to 60 turns: with the time or the timer
+q1440.turns.peek_window_only.WaitMessage.nothing	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns.peek_window_only.WaitMessage.timer_10_ms_not_taken	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_window_only.WaitMessage.paint_pending	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_window_only.WaitMessage.posted_WM_USER	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_window_only.WaitMessage.thread_WM_USER	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns.peek_window_only.WaitMessage.PostQuitMessage	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_window_only.WaitMessage.posted_WM_QUIT	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.peek_window_only.WaitMessage.timer_and_paint	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns.end	INFO	-	-	starts=1
+q1440.turns2.peek_keys.MsgWait(QS_ALLINPUT).nothing	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_keys.MsgWait(QS_ALLINPUT).timer_10_ms_not_taken	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns2.peek_keys.MsgWait(QS_ALLINPUT).paint_pending	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns2.peek_keys.MsgWait(QS_ALLINPUT).posted_WM_USER	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_keys.MsgWait(QS_ALLINPUT).thread_WM_USER	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_keys.MsgWait(QS_ALLINPUT).PostQuitMessage	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_keys.MsgWait(QS_ALLINPUT).posted_WM_QUIT	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_keys.MsgWait(QS_ALLINPUT).timer_and_paint	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns2.peek_PM_QS_INPUT.MsgWait.nothing	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_PM_QS_INPUT.MsgWait.timer_10_ms_not_taken	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns2.peek_PM_QS_INPUT.MsgWait.paint_pending	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns2.peek_PM_QS_INPUT.MsgWait.posted_WM_USER	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns2.peek_PM_QS_INPUT.MsgWait.thread_WM_USER	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns2.peek_PM_QS_INPUT.MsgWait.PostQuitMessage	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns2.peek_PM_QS_INPUT.MsgWait.posted_WM_QUIT	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns2.peek_PM_QS_INPUT.MsgWait.timer_and_paint	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns2.MsgWait_only.nothing	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.MsgWait_only.timer_10_ms_not_taken	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns2.MsgWait_only.paint_pending	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns2.MsgWait_only.posted_WM_USER	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns2.MsgWait_only.thread_WM_USER	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns2.MsgWait_only.PostQuitMessage	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns2.MsgWait_only.posted_WM_QUIT	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns2.MsgWait_only.timer_and_paint	OK	0x00000000	-	over 2000 turns: it does not sleep
+q1440.turns2.peek_all_NOREMOVE.WaitMessage.nothing	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_all_NOREMOVE.WaitMessage.timer_10_ms_not_taken	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_all_NOREMOVE.WaitMessage.paint_pending	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_all_NOREMOVE.WaitMessage.posted_WM_USER	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_all_NOREMOVE.WaitMessage.thread_WM_USER	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_all_NOREMOVE.WaitMessage.PostQuitMessage	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_all_NOREMOVE.WaitMessage.posted_WM_QUIT	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_all_NOREMOVE.WaitMessage.timer_and_paint	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.GetQueueStatus.WaitMessage.nothing	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.GetQueueStatus.WaitMessage.timer_10_ms_not_taken	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.GetQueueStatus.WaitMessage.paint_pending	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.GetQueueStatus.WaitMessage.posted_WM_USER	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.GetQueueStatus.WaitMessage.thread_WM_USER	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.GetQueueStatus.WaitMessage.PostQuitMessage	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.GetQueueStatus.WaitMessage.posted_WM_QUIT	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.GetQueueStatus.WaitMessage.timer_and_paint	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_all_REMOVE_dispatch.RedrawWindow.peek_WM_INPUT.WaitMessage.nothing	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_all.InvalidateRect.peek_WM_INPUT.MsgWait_5.nothing	OK	0x00000000	-	7 to 60 turns: with the time or the timer
+q1440.turns2.peek_PM_NOYIELD_keys.MsgWait(QS_KEY).nothing	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_PM_NOYIELD_keys.MsgWait(QS_KEY).timer_10_ms_not_taken	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_PM_NOYIELD_keys.MsgWait(QS_KEY).paint_pending	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_PM_NOYIELD_keys.MsgWait(QS_KEY).posted_WM_USER	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_PM_NOYIELD_keys.MsgWait(QS_KEY).thread_WM_USER	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_PM_NOYIELD_keys.MsgWait(QS_KEY).PostQuitMessage	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_PM_NOYIELD_keys.MsgWait(QS_KEY).posted_WM_QUIT	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.peek_PM_NOYIELD_keys.MsgWait(QS_KEY).timer_and_paint	OK	0x00000000	-	1 or 2 turns: it sleeps
+q1440.turns2.end	INFO	-	-	starts=1
+q1440.state.InvalidateRect_UpdateWindow	OK	0x00000000	-	 empty: MsgWait(0)=258; then: MsgWait(0)=258 GetQueueStatus=00000000; again: MsgWait(0)=258 GetQueueStatus=00000000;
+q1440.state.InvalidateRect_UpdateWindow.then_peek_keys	OK	0x00000000	-	 empty: MsgWait(0)=258; Peek(100,109,1)=0; then: MsgWait(0)=258 GetQueueStatus=00000000; again: MsgWait(0)=258 GetQueueStatus=00000000;
+q1440.state.InvalidateRect.looked_at.InvalidateRect_again	OK	0x00000000	-	 empty: MsgWait(0)=258; dirty: MsgWait(0)=0 GetQueueStatus=00200020; Peek(0,0,0)=1(F); looked at: MsgWait(0)=258; dirty again: MsgWait(0)=258 GetQueueStatus=00200000; again: MsgWait(0)=258 GetQueueStatus=00200000;
+q1440.state.InvalidateRect.looked_at.InvalidateRect_again.then_peek_keys	OK	0x00000000	-	 empty: MsgWait(0)=258; dirty: MsgWait(0)=0 GetQueueStatus=00200020; Peek(0,0,0)=1(F); looked at: MsgWait(0)=258; Peek(100,109,1)=0; dirty again: MsgWait(0)=258 GetQueueStatus=00200000; again: MsgWait(0)=258 GetQueueStatus=00200000;
+q1440.state.timer_due.KillTimer	OK	0x00000000	-	 empty: MsgWait(0)=258; killed: MsgWait(0)=0 GetQueueStatus=00000010; Peek(0,0,0)=0; then: MsgWait(0)=258 GetQueueStatus=00000000;
+q1440.state.timer_due.looked_at.KillTimer	OK	0x00000000	-	 empty: MsgWait(0)=258; Peek(0,0,0)=1(113); looked at: MsgWait(0)=258; killed: MsgWait(0)=258 GetQueueStatus=00080000; Peek(0,0,0)=1(113); then: MsgWait(0)=258 GetQueueStatus=00080000;
+q1440.state.WaitMessage.timer	OK	0x00000000	-	 empty: MsgWait(0)=258; WaitMessage=back; then: MsgWait(0)=0; GetQueueStatus=00100010; a second WaitMessage=sleeps; then: MsgWait(0)=0 GetQueueStatus=00100010;
+q1440.state.WaitMessage.paint	OK	0x00000000	-	 empty: MsgWait(0)=258; WaitMessage=back; then: MsgWait(0)=0 GetQueueStatus=00200020; a second WaitMessage=back;
+q1440.state.WaitMessage.posted	OK	0x00000000	-	 empty: MsgWait(0)=258; WaitMessage=back; then: MsgWait(0)=0 GetQueueStatus=00080008; a second WaitMessage=sleeps;
+q1440.state.WaitMessage.posted.second_window_message	OK	0x00000000	-	 empty: MsgWait(0)=258; WaitMessage=back; then: MsgWait(0)=0 GetQueueStatus=00080008; a second WaitMessage=sleeps;
+q1440.state.InvalidateRect.ValidateRect	OK	0x00000000	-	 empty: MsgWait(0)=258; valid: MsgWait(0)=258 GetQueueStatus=00000000;
+q1440.state.posted.PeekMessage_of_it	OK	0x00000000	-	 empty: MsgWait(0)=258; Peek(400,400,1)=1(400); taken: MsgWait(0)=258 GetQueueStatus=00000000;
+q1440.state.timer_due.peek_keys.peek_all	OK	0x00000000	-	 empty: MsgWait(0)=258; Peek(100,109,1)=0; after the keys: MsgWait(0)=0 GetQueueStatus=00100010; Peek(0,0,0)=1(113); after all: MsgWait(0)=258 GetQueueStatus=00080000;
+q1440.state.paint.peek_keys.peek_all	OK	0x00000000	-	 empty: MsgWait(0)=258; Peek(100,109,1)=0; after the keys: MsgWait(0)=0 GetQueueStatus=00200020; Peek(0,0,0)=1(F); after all: MsgWait(0)=258 GetQueueStatus=00200000;
+q1440.state.posted.GetQueueStatus.GetQueueStatus	OK	0x00000000	-	 empty: MsgWait(0)=258; first: MsgWait(0)=0 GetQueueStatus=00080008; second: MsgWait(0)=258 GetQueueStatus=00080000;
+q1440.state.two_posted.take_one	OK	0x00000000	-	 empty: MsgWait(0)=258; Peek(400,400,1)=1(400); one taken: MsgWait(0)=258 GetQueueStatus=00080000;
+q1440.state.PostQuitMessage	OK	0x00000000	-	 empty: MsgWait(0)=258; posted: MsgWait(0)=0 GetQueueStatus=00080008; again: MsgWait(0)=258 GetQueueStatus=00080000; Peek(0,0,0)=1(12); looked at: MsgWait(0)=258 GetQueueStatus=00080000; Peek(0,0,1)=1(12); taken: MsgWait(0)=258 GetQueueStatus=00080000;
+q1440.state.PostQuitMessage.peek_keys	OK	0x00000000	-	 empty: MsgWait(0)=258; Peek(100,109,1)=1(12); after the keys: MsgWait(0)=258 GetQueueStatus=00080000; Peek(400,400,1)=0; after WM_USER: MsgWait(0)=258 GetQueueStatus=00000000;
+q1440.state.child_dirty.parent_clean.peek_child_paint	OK	0x00000000	-	 empty: MsgWait(0)=258; child filter=1(child); parent filter=1(child); no window=1(child); update region of the child=1
+q1440.state.hidden_dirty_child.WS_VISIBLE_set.peek_paint	OK	0x00000000	-	 empty: MsgWait(0)=258; child filter=0(-); parent filter=0(-); no window=0(-); update region of the child=0
+q1440.state.send_from_another_thread_pending	OK	0x00000000	-	 empty: MsgWait(0)=258; sent: MsgWait(0)=0 GetQueueStatus=00400040; again: MsgWait(0)=258; Peek(100,109,1)=0; after a peek: MsgWait(0)=258 GetQueueStatus=00000000;
+q1440.state.end	INFO	-	-	starts=1
+q1440.quit.no_flag.PostQuitMessage	OK	0x00000000	-	 1(12,7) 0 0; without flags: 0 0 0
+q1440.quit.no_flag.posted_WM_QUIT	OK	0x00000000	-	 1(12,7) 0 0; without flags: 0 0 0
+q1440.quit.no_flag.PostQuitMessage_and_posted_WM_USER	OK	0x00000000	-	 1(400,0) 1(12,7) 0; without flags: 0 0 0
+q1440.quit.no_flag.PostQuitMessage_and_timer	OK	0x00000000	-	 1(12,7) 1(113,1) 0; without flags: 0 0 0
+q1440.quit.no_flag.thread_WM_QUIT	OK	0x00000000	-	 1(12,7) 0 0; without flags: 0 0 0
+q1440.quit.PM_QS_INPUT.PostQuitMessage	OK	0x00000000	-	 0 0 0; without flags: 1(12,7) 0 0
+q1440.quit.PM_QS_INPUT.posted_WM_QUIT	OK	0x00000000	-	 0 0 0; without flags: 1(12,7) 0 0
+q1440.quit.PM_QS_INPUT.PostQuitMessage_and_posted_WM_USER	OK	0x00000000	-	 0 0 0; without flags: 1(400,0) 1(12,7) 0
+q1440.quit.PM_QS_INPUT.PostQuitMessage_and_timer	OK	0x00000000	-	 0 0 0; without flags: 1(12,7) 1(113,1) 0
+q1440.quit.PM_QS_INPUT.thread_WM_QUIT	OK	0x00000000	-	 0 0 0; without flags: 1(12,7) 0 0
+q1440.quit.PM_QS_PAINT.PostQuitMessage	OK	0x00000000	-	 0 0 0; without flags: 1(12,7) 0 0
+q1440.quit.PM_QS_PAINT.posted_WM_QUIT	OK	0x00000000	-	 0 0 0; without flags: 1(12,7) 0 0
+q1440.quit.PM_QS_PAINT.PostQuitMessage_and_posted_WM_USER	OK	0x00000000	-	 0 0 0; without flags: 1(400,0) 1(12,7) 0
+q1440.quit.PM_QS_PAINT.PostQuitMessage_and_timer	OK	0x00000000	-	 0 0 0; without flags: 1(12,7) 1(113,1) 0
+q1440.quit.PM_QS_PAINT.thread_WM_QUIT	OK	0x00000000	-	 0 0 0; without flags: 1(12,7) 0 0
+q1440.quit.PM_QS_POSTMESSAGE.PostQuitMessage	OK	0x00000000	-	 1(12,7) 0 0; without flags: 0 0 0
+q1440.quit.PM_QS_POSTMESSAGE.posted_WM_QUIT	OK	0x00000000	-	 1(12,7) 0 0; without flags: 0 0 0
+q1440.quit.PM_QS_POSTMESSAGE.PostQuitMessage_and_posted_WM_USER	OK	0x00000000	-	 1(400,0) 1(12,7) 0; without flags: 0 0 0
+q1440.quit.PM_QS_POSTMESSAGE.PostQuitMessage_and_timer	OK	0x00000000	-	 1(12,7) 1(113,1) 0; without flags: 0 0 0
+q1440.quit.PM_QS_POSTMESSAGE.thread_WM_QUIT	OK	0x00000000	-	 1(12,7) 0 0; without flags: 0 0 0
+q1440.quit.PM_QS_SENDMESSAGE.PostQuitMessage	OK	0x00000000	-	 0 0 0; without flags: 1(12,7) 0 0
+q1440.quit.PM_QS_SENDMESSAGE.posted_WM_QUIT	OK	0x00000000	-	 0 0 0; without flags: 1(12,7) 0 0
+q1440.quit.PM_QS_SENDMESSAGE.PostQuitMessage_and_posted_WM_USER	OK	0x00000000	-	 0 0 0; without flags: 1(400,0) 1(12,7) 0
+q1440.quit.PM_QS_SENDMESSAGE.PostQuitMessage_and_timer	OK	0x00000000	-	 0 0 0; without flags: 1(12,7) 1(113,1) 0
+q1440.quit.PM_QS_SENDMESSAGE.thread_WM_QUIT	OK	0x00000000	-	 0 0 0; without flags: 1(12,7) 0 0
+q1440.quit.INPUT_and_PAINT.PostQuitMessage	OK	0x00000000	-	 0 0 0; without flags: 1(12,7) 0 0
+q1440.quit.INPUT_and_PAINT.posted_WM_QUIT	OK	0x00000000	-	 0 0 0; without flags: 1(12,7) 0 0
+q1440.quit.INPUT_and_PAINT.PostQuitMessage_and_posted_WM_USER	OK	0x00000000	-	 0 0 0; without flags: 1(400,0) 1(12,7) 0
+q1440.quit.INPUT_and_PAINT.PostQuitMessage_and_timer	OK	0x00000000	-	 0 0 0; without flags: 1(12,7) 1(113,1) 0
+q1440.quit.INPUT_and_PAINT.thread_WM_QUIT	OK	0x00000000	-	 0 0 0; without flags: 1(12,7) 0 0
+q1440.quit.INPUT_and_POSTMESSAGE.PostQuitMessage	OK	0x00000000	-	 1(12,7) 0 0; without flags: 0 0 0
+q1440.quit.INPUT_and_POSTMESSAGE.posted_WM_QUIT	OK	0x00000000	-	 1(12,7) 0 0; without flags: 0 0 0
+q1440.quit.INPUT_and_POSTMESSAGE.PostQuitMessage_and_posted_WM_USER	OK	0x00000000	-	 1(400,0) 1(12,7) 0; without flags: 0 0 0
+q1440.quit.INPUT_and_POSTMESSAGE.PostQuitMessage_and_timer	OK	0x00000000	-	 1(12,7) 1(113,1) 0; without flags: 0 0 0
+q1440.quit.INPUT_and_POSTMESSAGE.thread_WM_QUIT	OK	0x00000000	-	 1(12,7) 0 0; without flags: 0 0 0
+q1440.quit.end	INFO	-	-	starts=1
+q1440.input.key.peek_WM_USER_9	OK	0x00000000	-	focus=1; Peek=0; MsgWait(0)=0 GetQueueStatus=00110001
+q1440.input.key.peek_keys	OK	0x00000000	-	focus=1; Peek=1(100); MsgWait(0)=258 GetQueueStatus=00010000
+q1440.input.key.peek_mouse	OK	0x00000000	-	focus=1; Peek=0; MsgWait(0)=0 GetQueueStatus=00110001
+q1440.input.key.peek_paint	OK	0x00000000	-	focus=1; Peek=0; MsgWait(0)=0 GetQueueStatus=00110001
+q1440.input.key.peek_PM_QS_POSTMESSAGE	OK	0x00000000	-	focus=1; Peek=0; MsgWait(0)=0 GetQueueStatus=00010001
+q1440.input.key.peek_all	OK	0x00000000	-	focus=1; Peek=1(100); MsgWait(0)=258 GetQueueStatus=00010000
+q1440.input.mouse_move.peek_WM_USER_9	OK	0x00000000	-	focus=1; Peek=0; MsgWait(0)=0 GetQueueStatus=00020002
+q1440.input.mouse_move.peek_keys	OK	0x00000000	-	focus=1; Peek=0; MsgWait(0)=0 GetQueueStatus=00020002
+q1440.input.mouse_move.peek_mouse	OK	0x00000000	-	focus=1; Peek=1(200); MsgWait(0)=0 GetQueueStatus=00120002
+q1440.input.mouse_move.peek_paint	OK	0x00000000	-	focus=1; Peek=0; MsgWait(0)=0 GetQueueStatus=00020002
+q1440.input.mouse_move.peek_PM_QS_POSTMESSAGE	OK	0x00000000	-	focus=1; Peek=0; MsgWait(0)=0 GetQueueStatus=00020002
+q1440.input.mouse_move.peek_all	OK	0x00000000	-	focus=1; Peek=1(200); MsgWait(0)=0 GetQueueStatus=00020002
+q1440.input.mouse_button.peek_WM_USER_9	OK	0x00000000	-	focus=1; Peek=0; MsgWait(0)=0 GetQueueStatus=00040004
+q1440.input.mouse_button.peek_keys	OK	0x00000000	-	focus=1; Peek=0; MsgWait(0)=0 GetQueueStatus=00140004
+q1440.input.mouse_button.peek_mouse	OK	0x00000000	-	focus=1; Peek=1(201); MsgWait(0)=258 GetQueueStatus=00040000
+q1440.input.mouse_button.peek_paint	OK	0x00000000	-	focus=1; Peek=0; MsgWait(0)=0 GetQueueStatus=00040004
+q1440.input.mouse_button.peek_PM_QS_POSTMESSAGE	OK	0x00000000	-	focus=1; Peek=0; MsgWait(0)=0 GetQueueStatus=00040004
+q1440.input.mouse_button.peek_all	OK	0x00000000	-	focus=1; Peek=1(201); MsgWait(0)=258 GetQueueStatus=00040000
+q1440.input.hot_key.peek_WM_USER_9	OK	0x00000000	-	focus=1; Peek=0; MsgWait(0)=0 GetQueueStatus=00890001
+q1440.input.hot_key.peek_keys	OK	0x00000000	-	focus=1; Peek=1(101); MsgWait(0)=258 GetQueueStatus=00990000
+q1440.input.hot_key.peek_mouse	OK	0x00000000	-	focus=1; Peek=0; MsgWait(0)=0 GetQueueStatus=00990011
+q1440.input.hot_key.peek_paint	OK	0x00000000	-	focus=1; Peek=0; MsgWait(0)=0 GetQueueStatus=00990001
+q1440.input.hot_key.peek_PM_QS_POSTMESSAGE	OK	0x00000000	-	focus=1; Peek=1(312); MsgWait(0)=0 GetQueueStatus=00890001
+q1440.input.hot_key.peek_all	OK	0x00000000	-	focus=1; Peek=1(312); MsgWait(0)=258 GetQueueStatus=00890000
+q1440.input.key_move_and_posted.peek_WM_USER_9	OK	0x00000000	-	focus=1; Peek=0; MsgWait(0)=0 GetQueueStatus=000B0003
+q1440.input.key_move_and_posted.peek_keys	OK	0x00000000	-	focus=1; Peek=1(100); MsgWait(0)=0 GetQueueStatus=000B0002
+q1440.input.key_move_and_posted.peek_mouse	OK	0x00000000	-	focus=1; Peek=1(200); MsgWait(0)=0 GetQueueStatus=000B0003
+q1440.input.key_move_and_posted.peek_paint	OK	0x00000000	-	focus=1; Peek=0; MsgWait(0)=0 GetQueueStatus=000B0003
+q1440.input.key_move_and_posted.peek_PM_QS_POSTMESSAGE	OK	0x00000000	-	focus=1; Peek=1(400); MsgWait(0)=0 GetQueueStatus=001B0003
+q1440.input.key_move_and_posted.peek_all	OK	0x00000000	-	focus=1; Peek=1(400); MsgWait(0)=258 GetQueueStatus=000B0000
+q1440.input.10_keys.key_up_state	OK	0x00000000	-	focus=1; all key messages of 22, WM_KEYUP of W: 1; GetKeyboardState(W)=01 GetKeyState=0001 GetAsyncKeyState=0000 (n=22)
+q1440.input.12000_keys_not_taken.key_up_state	OK	0x00000000	-	focus=1; about 10000 key messages of 24002, WM_KEYUP of W: 0; GetKeyboardState(W)=81 GetKeyState=FF81 GetAsyncKeyState=0000 (n=10000)
+q1440.input.end	INFO	-	-	starts=1
+q1440.dpi.SendMessage.returns.window_-1.thread_-1	OK	0x00000000	-	 before=-1 call=5 after=-1 (the procedure had set -2)
+q1440.dpi.SendMessage.returns.window_-1.thread_-4	OK	0x00000000	-	 before=-4 call=5 after=-4 (the procedure had set -2)
+q1440.dpi.SendMessage.returns.window_-4.thread_-1	OK	0x00000000	-	 before=-1 call=5 after=-1 (the procedure had set -2)
+q1440.dpi.SendMessage.returns.window_-4.thread_-4	OK	0x00000000	-	 before=-4 call=5 after=-4 (the procedure had set -2)
+q1440.dpi.SendMessage.exception.window_-1.thread_-1	OK	0x00000000	-	 before=-1 call=EXC:E0001441 after=-1 (the procedure had set -2)
+q1440.dpi.SendMessage.exception.window_-1.thread_-4	OK	0x00000000	-	 before=-4 call=EXC:E0001441 after=-4 (the procedure had set -2)
+q1440.dpi.SendMessage.exception.window_-4.thread_-1	OK	0x00000000	-	 before=-1 call=EXC:E0001441 after=-1 (the procedure had set -2)
+q1440.dpi.SendMessage.exception.window_-4.thread_-4	OK	0x00000000	-	 before=-4 call=EXC:E0001441 after=-4 (the procedure had set -2)
+q1440.dpi.SendMessage.longjmp.window_-1.thread_-1	OK	0x00000000	-	 before=-1 left by longjmp after=-1 (the procedure had set -2)
+q1440.dpi.SendMessage.longjmp.window_-1.thread_-4	OK	0x00000000	-	 before=-4 left by longjmp after=-4 (the procedure had set -2)
+q1440.dpi.SendMessage.longjmp.window_-4.thread_-1	OK	0x00000000	-	 before=-1 left by longjmp after=-1 (the procedure had set -2)
+q1440.dpi.SendMessage.longjmp.window_-4.thread_-4	OK	0x00000000	-	 before=-4 left by longjmp after=-4 (the procedure had set -2)
+q1440.dpi.DispatchMessage.returns.window_-1.thread_-1	OK	0x00000000	-	 before=-1 call=5 after=-1 (the procedure had set -2)
+q1440.dpi.DispatchMessage.returns.window_-1.thread_-4	OK	0x00000000	-	 before=-4 call=5 after=-4 (the procedure had set -2)
+q1440.dpi.DispatchMessage.returns.window_-4.thread_-1	OK	0x00000000	-	 before=-1 call=5 after=-1 (the procedure had set -2)
+q1440.dpi.DispatchMessage.returns.window_-4.thread_-4	OK	0x00000000	-	 before=-4 call=5 after=-4 (the procedure had set -2)
+q1440.dpi.DispatchMessage.exception.window_-1.thread_-1	OK	0x00000000	-	 before=-1 call=EXC:E0001441 after=-1 (the procedure had set -2)
+q1440.dpi.DispatchMessage.exception.window_-1.thread_-4	OK	0x00000000	-	 before=-4 call=EXC:E0001441 after=-4 (the procedure had set -2)
+q1440.dpi.DispatchMessage.exception.window_-4.thread_-1	OK	0x00000000	-	 before=-1 call=EXC:E0001441 after=-1 (the procedure had set -2)
+q1440.dpi.DispatchMessage.exception.window_-4.thread_-4	OK	0x00000000	-	 before=-4 call=EXC:E0001441 after=-4 (the procedure had set -2)
+q1440.dpi.DispatchMessage.longjmp.window_-1.thread_-1	OK	0x00000000	-	 before=-1 left by longjmp after=-1 (the procedure had set -2)
+q1440.dpi.DispatchMessage.longjmp.window_-1.thread_-4	OK	0x00000000	-	 before=-4 left by longjmp after=-4 (the procedure had set -2)
+q1440.dpi.DispatchMessage.longjmp.window_-4.thread_-1	OK	0x00000000	-	 before=-1 left by longjmp after=-1 (the procedure had set -2)
+q1440.dpi.DispatchMessage.longjmp.window_-4.thread_-4	OK	0x00000000	-	 before=-4 left by longjmp after=-4 (the procedure had set -2)
+q1440.dpi.CallWindowProc.returns.window_-1.thread_-1	OK	0x00000000	-	 before=-1 call=5 after=-1 (the procedure had set -2)
+q1440.dpi.CallWindowProc.returns.window_-1.thread_-4	OK	0x00000000	-	 before=-4 call=5 after=-4 (the procedure had set -2)
+q1440.dpi.CallWindowProc.returns.window_-4.thread_-1	OK	0x00000000	-	 before=-1 call=5 after=-1 (the procedure had set -2)
+q1440.dpi.CallWindowProc.returns.window_-4.thread_-4	OK	0x00000000	-	 before=-4 call=5 after=-4 (the procedure had set -2)
+q1440.dpi.CallWindowProc.exception.window_-1.thread_-1	OK	0x00000000	-	 before=-1 call=EXC:E0001441 after=-1 (the procedure had set -2)
+q1440.dpi.CallWindowProc.exception.window_-1.thread_-4	OK	0x00000000	-	 before=-4 call=EXC:E0001441 after=-4 (the procedure had set -2)
+q1440.dpi.CallWindowProc.exception.window_-4.thread_-1	OK	0x00000000	-	 before=-1 call=EXC:E0001441 after=-1 (the procedure had set -2)
+q1440.dpi.CallWindowProc.exception.window_-4.thread_-4	OK	0x00000000	-	 before=-4 call=EXC:E0001441 after=-4 (the procedure had set -2)
+q1440.dpi.CallWindowProc.longjmp.window_-1.thread_-1	OK	0x00000000	-	 before=-1 left by longjmp after=-1 (the procedure had set -2)
+q1440.dpi.CallWindowProc.longjmp.window_-1.thread_-4	OK	0x00000000	-	 before=-4 left by longjmp after=-4 (the procedure had set -2)
+q1440.dpi.CallWindowProc.longjmp.window_-4.thread_-1	OK	0x00000000	-	 before=-1 left by longjmp after=-1 (the procedure had set -2)
+q1440.dpi.CallWindowProc.longjmp.window_-4.thread_-4	OK	0x00000000	-	 before=-4 left by longjmp after=-4 (the procedure had set -2)
+q1440.dpi.end	INFO	-	-	starts=37
+q1440.wrap.MS Gothic.6F22x3_3002.WORDBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [6F22 3002]
+q1440.wrap.MS Gothic.6F22x3_3002.WORDBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [6F22 3002]
+q1440.wrap.MS Gothic.6F22x3_3002.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [6F22 3002]
+q1440.wrap.MS Gothic.6F22x3_3002.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [6F22 3002]
+q1440.wrap.MS Gothic.6F22x3_3002.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [6F22 6F22 6F22 3002]
+q1440.wrap.MS Gothic.6F22x3_3002.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [6F22 6F22 6F22 3002]
+q1440.wrap.MS Gothic.6F22x2_300C_6F22.WORDBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=4; drawn: [0020] [6F22 6F22 300C] [0020] [6F22]
+q1440.wrap.MS Gothic.6F22x2_300C_6F22.WORDBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [300C 6F22]
+q1440.wrap.MS Gothic.6F22x2_300C_6F22.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=4; drawn: [0020] [6F22 6F22 300C] [0020] [6F22]
+q1440.wrap.MS Gothic.6F22x2_300C_6F22.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [300C 6F22]
+q1440.wrap.MS Gothic.6F22x2_300C_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [6F22 6F22 300C 6F22]
+q1440.wrap.MS Gothic.6F22x2_300C_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [6F22 6F22 300C 6F22]
+q1440.wrap.MS Gothic.6F22x2_30FC_6F22.WORDBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=4; drawn: [0020] [6F22 6F22 30FC] [0020] [6F22]
+q1440.wrap.MS Gothic.6F22x2_30FC_6F22.WORDBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [30FC 6F22]
+q1440.wrap.MS Gothic.6F22x2_30FC_6F22.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=4; drawn: [0020] [6F22 6F22 30FC] [0020] [6F22]
+q1440.wrap.MS Gothic.6F22x2_30FC_6F22.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [30FC 6F22]
+q1440.wrap.MS Gothic.6F22x2_30FC_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [6F22 6F22 30FC 6F22]
+q1440.wrap.MS Gothic.6F22x2_30FC_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [6F22 6F22 30FC 6F22]
+q1440.wrap.MS Gothic.AC00x4.WORDBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=60 length drawn=4; drawn: [0020] [AC00 AC00 AC00 AC00]
+q1440.wrap.MS Gothic.AC00x4.WORDBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=30 length drawn=4; drawn: [0020] [AC00 AC00] [0020] [AC00 AC00]
+q1440.wrap.MS Gothic.AC00x4.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=60 length drawn=4; drawn: [0020] [AC00 AC00 AC00 AC00]
+q1440.wrap.MS Gothic.AC00x4.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=30 length drawn=4; drawn: [0020] [AC00 AC00] [0020] [AC00 AC00]
+q1440.wrap.MS Gothic.AC00x4.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=60 length drawn=4; drawn: [0020] [AC00 AC00 AC00 AC00]
+q1440.wrap.MS Gothic.AC00x4.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=60 length drawn=4; drawn: [0020] [AC00 AC00 AC00 AC00]
+q1440.wrap.MS Gothic.FF21x4.WORDBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [FF21 FF21 FF21 FF21]
+q1440.wrap.MS Gothic.FF21x4.WORDBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [FF21 FF21 FF21 FF21]
+q1440.wrap.MS Gothic.FF21x4.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=4; drawn: [0020] [FF21 FF21 FF21] [0020] [FF21]
+q1440.wrap.MS Gothic.FF21x4.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [FF21 FF21] [0020] [FF21 FF21]
+q1440.wrap.MS Gothic.FF21x4.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [FF21 FF21 FF21 FF21]
+q1440.wrap.MS Gothic.FF21x4.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [FF21 FF21 FF21 FF21]
+q1440.wrap.MS Gothic.20BB7x3.WORDBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=60 length drawn=6; drawn: [0020] [D842 DFB7 D842 DFB7 D842 DFB7]
+q1440.wrap.MS Gothic.20BB7x3.WORDBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=6; drawn: [0020] [D842 DFB7 D842 DFB7] [0020] [D842 DFB7]
+q1440.wrap.MS Gothic.20BB7x3.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=60 length drawn=6; drawn: [0020] [D842 DFB7 D842 DFB7 D842 DFB7]
+q1440.wrap.MS Gothic.20BB7x3.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=6; drawn: [0020] [D842 DFB7 D842 DFB7] [0020] [D842 DFB7]
+q1440.wrap.MS Gothic.20BB7x3.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=60 length drawn=6; drawn: [0020] [D842 DFB7 D842 DFB7 D842 DFB7]
+q1440.wrap.MS Gothic.20BB7x3.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=6; drawn: [0020] [D842 DFB7 D842 DFB7] [0020] [D842 DFB7]
+q1440.wrap.MS Gothic.6F22x3_3002_6F22.WORDBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 3002 6F22]
+q1440.wrap.MS Gothic.6F22x3_3002_6F22.WORDBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=60 (3 lines) right=40 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 3002] [0020] [6F22]
+q1440.wrap.MS Gothic.6F22x3_3002_6F22.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 3002 6F22]
+q1440.wrap.MS Gothic.6F22x3_3002_6F22.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=60 (3 lines) right=40 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 3002] [0020] [6F22]
+q1440.wrap.MS Gothic.6F22x3_3002_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=100 length drawn=5; drawn: [0020] [6F22 6F22 6F22 3002 6F22]
+q1440.wrap.MS Gothic.6F22x3_3002_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=100 length drawn=5; drawn: [0020] [6F22 6F22 6F22 3002 6F22]
+q1440.wrap.MS Gothic.6F22x2_300C_6F22x3.WORDBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=6; drawn: [0020] [6F22 6F22 300C] [0020] [6F22 6F22 6F22]
+q1440.wrap.MS Gothic.6F22x2_300C_6F22x3.WORDBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=60 (3 lines) right=40 length drawn=6; drawn: [0020] [6F22 6F22] [0020] [300C 6F22] [0020] [6F22 6F22]
+q1440.wrap.MS Gothic.6F22x2_300C_6F22x3.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=6; drawn: [0020] [6F22 6F22 300C] [0020] [6F22 6F22 6F22]
+q1440.wrap.MS Gothic.6F22x2_300C_6F22x3.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=60 (3 lines) right=40 length drawn=6; drawn: [0020] [6F22 6F22] [0020] [300C 6F22] [0020] [6F22 6F22]
+q1440.wrap.MS Gothic.6F22x2_300C_6F22x3.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=120 length drawn=6; drawn: [0020] [6F22 6F22 300C 6F22 6F22 6F22]
+q1440.wrap.MS Gothic.6F22x2_300C_6F22x3.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=120 length drawn=6; drawn: [0020] [6F22 6F22 300C 6F22 6F22 6F22]
+q1440.wrap.MS Gothic.6F22x3_3002_300D.WORDBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 3002 300D]
+q1440.wrap.MS Gothic.6F22x3_3002_300D.WORDBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=60 (3 lines) right=40 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 3002] [0020] [300D]
+q1440.wrap.MS Gothic.6F22x3_3002_300D.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 3002 300D]
+q1440.wrap.MS Gothic.6F22x3_3002_300D.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=60 (3 lines) right=40 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 3002] [0020] [300D]
+q1440.wrap.MS Gothic.6F22x3_3002_300D.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=100 length drawn=5; drawn: [0020] [6F22 6F22 6F22 3002 300D]
+q1440.wrap.MS Gothic.6F22x3_3002_300D.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=100 length drawn=5; drawn: [0020] [6F22 6F22 6F22 3002 300D]
+q1440.wrap.MS Gothic.6F22x3_3063.WORDBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=4; drawn: [0020] [6F22 6F22 6F22] [0020] [3063]
+q1440.wrap.MS Gothic.6F22x3_3063.WORDBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [6F22 3063]
+q1440.wrap.MS Gothic.6F22x3_3063.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=4; drawn: [0020] [6F22 6F22 6F22] [0020] [3063]
+q1440.wrap.MS Gothic.6F22x3_3063.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [6F22 3063]
+q1440.wrap.MS Gothic.6F22x3_3063.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [6F22 6F22 6F22 3063]
+q1440.wrap.MS Gothic.6F22x3_3063.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [6F22 6F22 6F22 3063]
+q1440.wrap.MS Gothic.6F22x3_0021.WORDBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=70 length drawn=4; drawn: [0020] [6F22 6F22 6F22 0021]
+q1440.wrap.MS Gothic.6F22x3_0021.WORDBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [6F22 0021]
+q1440.wrap.MS Gothic.6F22x3_0021.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=70 length drawn=4; drawn: [0020] [6F22 6F22 6F22 0021]
+q1440.wrap.MS Gothic.6F22x3_0021.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [6F22 0021]
+q1440.wrap.MS Gothic.6F22x3_0021.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=70 length drawn=4; drawn: [0020] [6F22 6F22 6F22 0021]
+q1440.wrap.MS Gothic.6F22x3_0021.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=70 length drawn=4; drawn: [0020] [6F22 6F22 6F22 0021]
+q1440.wrap.MS Gothic.6F22_latin_6F22.WORDBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=70 length drawn=6; drawn: [0020] [6F22 6F22 0061 0062 0063] [0020] [6F22]
+q1440.wrap.MS Gothic.6F22_latin_6F22.WORDBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=60 (3 lines) right=40 length drawn=6; drawn: [0020] [6F22 6F22] [0020] [0061 0062 0063] [0020] [6F22]
+q1440.wrap.MS Gothic.6F22_latin_6F22.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=70 length drawn=6; drawn: [0020] [6F22 6F22 0061 0062 0063] [0020] [6F22]
+q1440.wrap.MS Gothic.6F22_latin_6F22.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=60 (3 lines) right=40 length drawn=6; drawn: [0020] [6F22 6F22] [0020] [0061 0062 0063] [0020] [6F22]
+q1440.wrap.MS Gothic.6F22_latin_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=90 length drawn=6; drawn: [0020] [6F22 6F22 0061 0062 0063 6F22]
+q1440.wrap.MS Gothic.6F22_latin_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=90 length drawn=6; drawn: [0020] [6F22 6F22 0061 0062 0063 6F22]
+q1440.wrap.MS Gothic.latin_6F22x3.WORDBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=70 length drawn=6; drawn: [0020] [0061 0062 0020 6F22 6F22] [0020] [6F22]
+q1440.wrap.MS Gothic.latin_6F22x3.WORDBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=60 (3 lines) right=40 length drawn=6; drawn: [0020] [0061 0062 0020] [0020] [6F22 6F22] [0020] [6F22]
+q1440.wrap.MS Gothic.latin_6F22x3.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=70 length drawn=6; drawn: [0020] [0061 0062 0020 6F22 6F22] [0020] [6F22]
+q1440.wrap.MS Gothic.latin_6F22x3.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=60 (3 lines) right=40 length drawn=6; drawn: [0020] [0061 0062 0020] [0020] [6F22 6F22] [0020] [6F22]
+q1440.wrap.MS Gothic.latin_6F22x3.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=6; drawn: [0020] [0061 0062 0020] [0020] [6F22 6F22 6F22]
+q1440.wrap.MS Gothic.latin_6F22x3.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=6; drawn: [0020] [0061 0062 0020] [0020] [6F22 6F22 6F22]
+q1440.wrap.MS Gothic.6F22x3_space_6F22.WORDBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=70 length drawn=5; drawn: [0020] [6F22 6F22 6F22 0020] [0020] [6F22]
+q1440.wrap.MS Gothic.6F22x3_space_6F22.WORDBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=60 (3 lines) right=40 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 0020] [0020] [6F22]
+q1440.wrap.MS Gothic.6F22x3_space_6F22.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=70 length drawn=5; drawn: [0020] [6F22 6F22 6F22 0020] [0020] [6F22]
+q1440.wrap.MS Gothic.6F22x3_space_6F22.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=60 (3 lines) right=40 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 0020] [0020] [6F22]
+q1440.wrap.MS Gothic.6F22x3_space_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=70 length drawn=5; drawn: [0020] [6F22 6F22 6F22 0020] [0020] [6F22]
+q1440.wrap.MS Gothic.6F22x3_space_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22 6F22 6F22] [0020] [6F22]
+q1440.wrap.MS Gothic.3042x4_no_marks.WORDBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=4; drawn: [0020] [3042 3042 3042] [0020] [3042]
+q1440.wrap.MS Gothic.3042x4_no_marks.WORDBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [3042 3042] [0020] [3042 3042]
+q1440.wrap.MS Gothic.3042x4_no_marks.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=4; drawn: [0020] [3042 3042 3042] [0020] [3042]
+q1440.wrap.MS Gothic.3042x4_no_marks.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [3042 3042] [0020] [3042 3042]
+q1440.wrap.MS Gothic.3042x4_no_marks.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [3042 3042 3042 3042]
+q1440.wrap.MS Gothic.3042x4_no_marks.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [3042 3042 3042 3042]
+q1440.wrap.MS Gothic.6F22_300C300C_6F22.WORDBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22 300C 300C] [0020] [6F22 6F22]
+q1440.wrap.MS Gothic.6F22_300C300C_6F22.WORDBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=60 (3 lines) right=40 length drawn=5; drawn: [0020] [6F22] [0020] [300C 300C] [0020] [6F22 6F22]
+q1440.wrap.MS Gothic.6F22_300C300C_6F22.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22 300C 300C] [0020] [6F22 6F22]
+q1440.wrap.MS Gothic.6F22_300C300C_6F22.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=60 (3 lines) right=40 length drawn=5; drawn: [0020] [6F22] [0020] [300C 300C] [0020] [6F22 6F22]
+q1440.wrap.MS Gothic.6F22_300C300C_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=100 length drawn=5; drawn: [0020] [6F22 300C 300C 6F22 6F22]
+q1440.wrap.MS Gothic.6F22_300C300C_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=100 length drawn=5; drawn: [0020] [6F22 300C 300C 6F22 6F22]
+q1440.wrap.MS Gothic.digits.WORDBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22 6F22 0031 0032] [0020] [6F22]
+q1440.wrap.MS Gothic.digits.WORDBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [0031 0032 6F22]
+q1440.wrap.MS Gothic.digits.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22 6F22 0031 0032] [0020] [6F22]
+q1440.wrap.MS Gothic.digits.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=40 (2 lines) right=40 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [0031 0032 6F22]
+q1440.wrap.MS Gothic.digits.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=80 length drawn=5; drawn: [0020] [6F22 6F22 0031 0032 6F22]
+q1440.wrap.MS Gothic.digits.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=MS Gothic line=20; height=20 (1 lines) right=80 length drawn=5; drawn: [0020] [6F22 6F22 0031 0032 6F22]
+q1440.wrap.SimSun.6F22x3_3002.WORDBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [6F22 3002]
+q1440.wrap.SimSun.6F22x3_3002.WORDBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [6F22 3002]
+q1440.wrap.SimSun.6F22x3_3002.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [6F22 3002]
+q1440.wrap.SimSun.6F22x3_3002.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [6F22 3002]
+q1440.wrap.SimSun.6F22x3_3002.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [6F22 6F22 6F22 3002]
+q1440.wrap.SimSun.6F22x3_3002.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [6F22 6F22 6F22 3002]
+q1440.wrap.SimSun.6F22x2_300C_6F22.WORDBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=4; drawn: [0020] [6F22 6F22 300C] [0020] [6F22]
+q1440.wrap.SimSun.6F22x2_300C_6F22.WORDBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [300C 6F22]
+q1440.wrap.SimSun.6F22x2_300C_6F22.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=4; drawn: [0020] [6F22 6F22 300C] [0020] [6F22]
+q1440.wrap.SimSun.6F22x2_300C_6F22.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [300C 6F22]
+q1440.wrap.SimSun.6F22x2_300C_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [6F22 6F22 300C 6F22]
+q1440.wrap.SimSun.6F22x2_300C_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [6F22 6F22 300C 6F22]
+q1440.wrap.SimSun.6F22x2_30FC_6F22.WORDBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=4; drawn: [0020] [6F22 6F22] [30FC] [0020] [6F22]
+q1440.wrap.SimSun.6F22x2_30FC_6F22.WORDBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [30FC] [6F22]
+q1440.wrap.SimSun.6F22x2_30FC_6F22.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=4; drawn: [0020] [6F22 6F22] [30FC] [0020] [6F22]
+q1440.wrap.SimSun.6F22x2_30FC_6F22.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [30FC] [6F22]
+q1440.wrap.SimSun.6F22x2_30FC_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [6F22 6F22] [30FC] [6F22]
+q1440.wrap.SimSun.6F22x2_30FC_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [6F22 6F22] [30FC] [6F22]
+q1440.wrap.SimSun.AC00x4.WORDBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=60 length drawn=4; drawn: [0020] [AC00 AC00 AC00 AC00]
+q1440.wrap.SimSun.AC00x4.WORDBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=30 length drawn=4; drawn: [0020] [AC00 AC00] [0020] [AC00 AC00]
+q1440.wrap.SimSun.AC00x4.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=60 length drawn=4; drawn: [0020] [AC00 AC00 AC00 AC00]
+q1440.wrap.SimSun.AC00x4.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=30 length drawn=4; drawn: [0020] [AC00 AC00] [0020] [AC00 AC00]
+q1440.wrap.SimSun.AC00x4.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=60 length drawn=4; drawn: [0020] [AC00 AC00 AC00 AC00]
+q1440.wrap.SimSun.AC00x4.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=60 length drawn=4; drawn: [0020] [AC00 AC00 AC00 AC00]
+q1440.wrap.SimSun.FF21x4.WORDBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [FF21 FF21 FF21 FF21]
+q1440.wrap.SimSun.FF21x4.WORDBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [FF21 FF21 FF21 FF21]
+q1440.wrap.SimSun.FF21x4.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=4; drawn: [0020] [FF21 FF21 FF21] [0020] [FF21]
+q1440.wrap.SimSun.FF21x4.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [FF21 FF21] [0020] [FF21 FF21]
+q1440.wrap.SimSun.FF21x4.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [FF21 FF21 FF21 FF21]
+q1440.wrap.SimSun.FF21x4.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [FF21 FF21 FF21 FF21]
+q1440.wrap.SimSun.20BB7x3.WORDBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=60 length drawn=6; drawn: [0020] [D842 DFB7 D842 DFB7 D842 DFB7]
+q1440.wrap.SimSun.20BB7x3.WORDBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=6; drawn: [0020] [D842 DFB7 D842 DFB7] [0020] [D842 DFB7]
+q1440.wrap.SimSun.20BB7x3.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=60 length drawn=6; drawn: [0020] [D842 DFB7 D842 DFB7 D842 DFB7]
+q1440.wrap.SimSun.20BB7x3.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=6; drawn: [0020] [D842 DFB7 D842 DFB7] [0020] [D842 DFB7]
+q1440.wrap.SimSun.20BB7x3.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=60 length drawn=6; drawn: [0020] [D842 DFB7 D842 DFB7 D842 DFB7]
+q1440.wrap.SimSun.20BB7x3.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=6; drawn: [0020] [D842 DFB7 D842 DFB7] [0020] [D842 DFB7]
+q1440.wrap.SimSun.6F22x3_3002_6F22.WORDBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 3002 6F22]
+q1440.wrap.SimSun.6F22x3_3002_6F22.WORDBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=60 (3 lines) right=40 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 3002] [0020] [6F22]
+q1440.wrap.SimSun.6F22x3_3002_6F22.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 3002 6F22]
+q1440.wrap.SimSun.6F22x3_3002_6F22.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=60 (3 lines) right=40 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 3002] [0020] [6F22]
+q1440.wrap.SimSun.6F22x3_3002_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=100 length drawn=5; drawn: [0020] [6F22 6F22 6F22 3002 6F22]
+q1440.wrap.SimSun.6F22x3_3002_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=100 length drawn=5; drawn: [0020] [6F22 6F22 6F22 3002 6F22]
+q1440.wrap.SimSun.6F22x2_300C_6F22x3.WORDBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=6; drawn: [0020] [6F22 6F22 300C] [0020] [6F22 6F22 6F22]
+q1440.wrap.SimSun.6F22x2_300C_6F22x3.WORDBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=60 (3 lines) right=40 length drawn=6; drawn: [0020] [6F22 6F22] [0020] [300C 6F22] [0020] [6F22 6F22]
+q1440.wrap.SimSun.6F22x2_300C_6F22x3.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=6; drawn: [0020] [6F22 6F22 300C] [0020] [6F22 6F22 6F22]
+q1440.wrap.SimSun.6F22x2_300C_6F22x3.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=60 (3 lines) right=40 length drawn=6; drawn: [0020] [6F22 6F22] [0020] [300C 6F22] [0020] [6F22 6F22]
+q1440.wrap.SimSun.6F22x2_300C_6F22x3.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=120 length drawn=6; drawn: [0020] [6F22 6F22 300C 6F22 6F22 6F22]
+q1440.wrap.SimSun.6F22x2_300C_6F22x3.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=120 length drawn=6; drawn: [0020] [6F22 6F22 300C 6F22 6F22 6F22]
+q1440.wrap.SimSun.6F22x3_3002_300D.WORDBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 3002 300D]
+q1440.wrap.SimSun.6F22x3_3002_300D.WORDBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=60 (3 lines) right=40 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 3002] [0020] [300D]
+q1440.wrap.SimSun.6F22x3_3002_300D.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 3002 300D]
+q1440.wrap.SimSun.6F22x3_3002_300D.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=60 (3 lines) right=40 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 3002] [0020] [300D]
+q1440.wrap.SimSun.6F22x3_3002_300D.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=100 length drawn=5; drawn: [0020] [6F22 6F22 6F22 3002 300D]
+q1440.wrap.SimSun.6F22x3_3002_300D.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=100 length drawn=5; drawn: [0020] [6F22 6F22 6F22 3002 300D]
+q1440.wrap.SimSun.6F22x3_3063.WORDBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=4; drawn: [0020] [6F22 6F22 6F22] [0020] [3063]
+q1440.wrap.SimSun.6F22x3_3063.WORDBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [6F22] [3063]
+q1440.wrap.SimSun.6F22x3_3063.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=4; drawn: [0020] [6F22 6F22 6F22] [0020] [3063]
+q1440.wrap.SimSun.6F22x3_3063.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [6F22] [3063]
+q1440.wrap.SimSun.6F22x3_3063.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [6F22 6F22 6F22] [3063]
+q1440.wrap.SimSun.6F22x3_3063.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [6F22 6F22 6F22] [3063]
+q1440.wrap.SimSun.6F22x3_0021.WORDBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=70 length drawn=4; drawn: [0020] [6F22 6F22 6F22 0021]
+q1440.wrap.SimSun.6F22x3_0021.WORDBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [6F22 0021]
+q1440.wrap.SimSun.6F22x3_0021.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=70 length drawn=4; drawn: [0020] [6F22 6F22 6F22 0021]
+q1440.wrap.SimSun.6F22x3_0021.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [6F22 0021]
+q1440.wrap.SimSun.6F22x3_0021.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=70 length drawn=4; drawn: [0020] [6F22 6F22 6F22 0021]
+q1440.wrap.SimSun.6F22x3_0021.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=70 length drawn=4; drawn: [0020] [6F22 6F22 6F22 0021]
+q1440.wrap.SimSun.6F22_latin_6F22.WORDBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=70 length drawn=6; drawn: [0020] [6F22 6F22 0061 0062 0063] [0020] [6F22]
+q1440.wrap.SimSun.6F22_latin_6F22.WORDBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=60 (3 lines) right=40 length drawn=6; drawn: [0020] [6F22 6F22] [0020] [0061 0062 0063] [0020] [6F22]
+q1440.wrap.SimSun.6F22_latin_6F22.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=70 length drawn=6; drawn: [0020] [6F22 6F22 0061 0062 0063] [0020] [6F22]
+q1440.wrap.SimSun.6F22_latin_6F22.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=60 (3 lines) right=40 length drawn=6; drawn: [0020] [6F22 6F22] [0020] [0061 0062 0063] [0020] [6F22]
+q1440.wrap.SimSun.6F22_latin_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=90 length drawn=6; drawn: [0020] [6F22 6F22 0061 0062 0063 6F22]
+q1440.wrap.SimSun.6F22_latin_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=90 length drawn=6; drawn: [0020] [6F22 6F22 0061 0062 0063 6F22]
+q1440.wrap.SimSun.latin_6F22x3.WORDBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=70 length drawn=6; drawn: [0020] [0061 0062 0020 6F22 6F22] [0020] [6F22]
+q1440.wrap.SimSun.latin_6F22x3.WORDBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=60 (3 lines) right=40 length drawn=6; drawn: [0020] [0061 0062 0020] [0020] [6F22 6F22] [0020] [6F22]
+q1440.wrap.SimSun.latin_6F22x3.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=70 length drawn=6; drawn: [0020] [0061 0062 0020 6F22 6F22] [0020] [6F22]
+q1440.wrap.SimSun.latin_6F22x3.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=60 (3 lines) right=40 length drawn=6; drawn: [0020] [0061 0062 0020] [0020] [6F22 6F22] [0020] [6F22]
+q1440.wrap.SimSun.latin_6F22x3.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=6; drawn: [0020] [0061 0062 0020] [0020] [6F22 6F22 6F22]
+q1440.wrap.SimSun.latin_6F22x3.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=6; drawn: [0020] [0061 0062 0020] [0020] [6F22 6F22 6F22]
+q1440.wrap.SimSun.6F22x3_space_6F22.WORDBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=70 length drawn=5; drawn: [0020] [6F22 6F22 6F22 0020] [0020] [6F22]
+q1440.wrap.SimSun.6F22x3_space_6F22.WORDBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=60 (3 lines) right=40 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 0020] [0020] [6F22]
+q1440.wrap.SimSun.6F22x3_space_6F22.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=70 length drawn=5; drawn: [0020] [6F22 6F22 6F22 0020] [0020] [6F22]
+q1440.wrap.SimSun.6F22x3_space_6F22.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=60 (3 lines) right=40 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22 0020] [0020] [6F22]
+q1440.wrap.SimSun.6F22x3_space_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=70 length drawn=5; drawn: [0020] [6F22 6F22 6F22 0020] [0020] [6F22]
+q1440.wrap.SimSun.6F22x3_space_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22 6F22 6F22] [0020] [6F22]
+q1440.wrap.SimSun.3042x4_no_marks.WORDBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=4; drawn: [0020] [3042 3042 3042] [0020] [3042]
+q1440.wrap.SimSun.3042x4_no_marks.WORDBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [3042 3042] [0020] [3042 3042]
+q1440.wrap.SimSun.3042x4_no_marks.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=4; drawn: [0020] [3042 3042 3042] [0020] [3042]
+q1440.wrap.SimSun.3042x4_no_marks.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=4; drawn: [0020] [3042 3042] [0020] [3042 3042]
+q1440.wrap.SimSun.3042x4_no_marks.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [3042 3042 3042 3042]
+q1440.wrap.SimSun.3042x4_no_marks.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=80 length drawn=4; drawn: [0020] [3042 3042 3042 3042]
+q1440.wrap.SimSun.6F22_300C300C_6F22.WORDBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22 300C 300C] [0020] [6F22 6F22]
+q1440.wrap.SimSun.6F22_300C300C_6F22.WORDBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=60 (3 lines) right=40 length drawn=5; drawn: [0020] [6F22] [0020] [300C 300C] [0020] [6F22 6F22]
+q1440.wrap.SimSun.6F22_300C300C_6F22.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22 300C 300C] [0020] [6F22 6F22]
+q1440.wrap.SimSun.6F22_300C300C_6F22.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=60 (3 lines) right=40 length drawn=5; drawn: [0020] [6F22] [0020] [300C 300C] [0020] [6F22 6F22]
+q1440.wrap.SimSun.6F22_300C300C_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=100 length drawn=5; drawn: [0020] [6F22 300C 300C 6F22 6F22]
+q1440.wrap.SimSun.6F22_300C300C_6F22.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=100 length drawn=5; drawn: [0020] [6F22 300C 300C 6F22 6F22]
+q1440.wrap.SimSun.digits.WORDBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22 6F22 0031 0032] [0020] [6F22]
+q1440.wrap.SimSun.digits.WORDBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [0031 0032 6F22]
+q1440.wrap.SimSun.digits.WORDBREAK_EDITCONTROL.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22 6F22 0031 0032] [0020] [6F22]
+q1440.wrap.SimSun.digits.WORDBREAK_EDITCONTROL.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=40 (2 lines) right=40 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [0031 0032 6F22]
+q1440.wrap.SimSun.digits.WORDBREAK_NOFULLWIDTHCHARBREAK.3.5_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=80 length drawn=5; drawn: [0020] [6F22 6F22 0031 0032 6F22]
+q1440.wrap.SimSun.digits.WORDBREAK_NOFULLWIDTHCHARBREAK.2.2_characters	OK	0x00000000	-	face=SimSun line=20; height=20 (1 lines) right=80 length drawn=5; drawn: [0020] [6F22 6F22 0031 0032 6F22]
+q1440.wrap.Segoe UI.6F22x3_3002.WORDBREAK.3.5_characters	OK	0x00000000	-	face=Segoe UI line=28; height=56 (2 lines) right=40 length drawn=4; drawn: [0020] [6F22 6F22] [0020] [6F22] [3002]
+q1440.wrap.Segoe UI.6F22x2_300C_6F22.WORDBREAK.3.5_characters	OK	0x00000000	-	face=Segoe UI line=28; height=28 (1 lines) right=70 length drawn=4; drawn: [0020] [6F22 6F22] [300C] [6F22]
+q1440.wrap.Segoe UI.6F22x2_30FC_6F22.WORDBREAK.3.5_characters	OK	0x00000000	-	face=Segoe UI line=28; height=56 (2 lines) right=56 length drawn=4; drawn: [0020] [6F22 6F22] [30FC] [0020] [6F22]
+q1440.wrap.Segoe UI.AC00x4.WORDBREAK.3.5_characters	OK	0x00000000	-	face=Segoe UI line=28; height=56 (2 lines) right=60 length drawn=4; drawn: [0020] [AC00 AC00 AC00] [0020] [AC00]
+q1440.wrap.Segoe UI.FF21x4.WORDBREAK.3.5_characters	OK	0x00000000	-	face=Segoe UI line=28; height=28 (1 lines) right=56 length drawn=4; drawn: [0020] [FF21 FF21 FF21 FF21]
+q1440.wrap.Segoe UI.20BB7x3.WORDBREAK.3.5_characters	OK	0x00000000	-	face=Segoe UI line=28; height=56 (2 lines) right=52 length drawn=6; drawn: [0020] [D842 DFB7 D842 DFB7] [0020] [D842 DFB7]
+q1440.wrap.Segoe UI.6F22x3_3002_6F22.WORDBREAK.3.5_characters	OK	0x00000000	-	face=Segoe UI line=28; height=56 (2 lines) right=53 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22] [3002] [6F22]
+q1440.wrap.Segoe UI.6F22x2_300C_6F22x3.WORDBREAK.3.5_characters	OK	0x00000000	-	face=Segoe UI line=28; height=56 (2 lines) right=70 length drawn=6; drawn: [0020] [6F22 6F22] [300C] [6F22] [0020] [6F22 6F22]
+q1440.wrap.Segoe UI.6F22x3_3002_300D.WORDBREAK.3.5_characters	OK	0x00000000	-	face=Segoe UI line=28; height=56 (2 lines) right=43 length drawn=5; drawn: [0020] [6F22 6F22] [0020] [6F22] [3002 300D]
+q1440.wrap.Segoe UI.6F22x3_3063.WORDBREAK.3.5_characters	OK	0x00000000	-	face=Segoe UI line=28; height=56 (2 lines) right=60 length drawn=4; drawn: [0020] [6F22 6F22 6F22] [0020] [3063]
+q1440.wrap.Segoe UI.6F22x3_0021.WORDBREAK.3.5_characters	OK	0x00000000	-	face=Segoe UI line=28; height=28 (1 lines) right=66 length drawn=4; drawn: [0020] [6F22 6F22 6F22] [0021]
+q1440.wrap.Segoe UI.6F22_latin_6F22.WORDBREAK.3.5_characters	OK	0x00000000	-	face=Segoe UI line=28; height=56 (2 lines) right=51 length drawn=6; drawn: [0020] [6F22 6F22] [0020] [0061 0062 0063] [6F22]
+q1440.wrap.Segoe UI.latin_6F22x3.WORDBREAK.3.5_characters	OK	0x00000000	-	face=Segoe UI line=28; height=56 (2 lines) right=67 length drawn=6; drawn: [0020] [0061 0062 0020] [6F22 6F22] [0020] [6F22]
+q1440.wrap.Segoe UI.6F22x3_space_6F22.WORDBREAK.3.5_characters	OK	0x00000000	-	face=Segoe UI line=28; height=56 (2 lines) right=65 length drawn=5; drawn: [0020] [6F22 6F22 6F22] [0020] [0020] [6F22]
+q1440.wrap.Segoe UI.3042x4_no_marks.WORDBREAK.3.5_characters	OK	0x00000000	-	face=Segoe UI line=28; height=28 (1 lines) right=64 length drawn=4; drawn: [0020] [3042 3042 3042 3042]
+q1440.wrap.Segoe UI.6F22_300C300C_6F22.WORDBREAK.3.5_characters	OK	0x00000000	-	face=Segoe UI line=28; height=56 (2 lines) right=60 length drawn=5; drawn: [0020] [6F22] [300C 300C] [6F22] [0020] [6F22]
+q1440.wrap.Segoe UI.digits.WORDBREAK.3.5_characters	OK	0x00000000	-	face=Segoe UI line=28; height=56 (2 lines) right=62 length drawn=5; drawn: [0020] [6F22 6F22] [0031 0032] [0020] [6F22]
+q1440.wrap.end	INFO	-	-	starts=1
+q1440.accel.OleTranslateAccelerator.frame_1000h.no_match	OK	0x00000000	-	 result=1
+q1440.accel.OleTranslateAccelerator.frame_NULL.no_match	OK	0x00000000	-	 result=80070057
+q1440.accel.OleTranslateAccelerator.info_NULL.no_match	OK	0x00000000	-	 result=EXC:C0000005
+q1440.accel.OleTranslateAccelerator.msg_NULL.no_match	OK	0x00000000	-	 result=EXC:C0000005
+q1440.accel.OleTranslateAccelerator.message_is_no_key.no_match	OK	0x00000000	-	 result=1
+q1440.accel.OleTranslateAccelerator.accelerators_NULL_count_0.no_match	OK	0x00000000	-	 result=1
+q1440.accel.OleTranslateAccelerator.frame_1000h.the_key_matches	OK	0x00000000	-	 result=EXC:C0000005
+q1440.accel.OleTranslateAccelerator.frame_NULL.the_key_matches	OK	0x00000000	-	 result=80070057
+q1440.accel.OleTranslateAccelerator.info_NULL.the_key_matches	OK	0x00000000	-	 result=EXC:C0000005
+q1440.accel.OleTranslateAccelerator.msg_NULL.the_key_matches	OK	0x00000000	-	 result=EXC:C0000005
+q1440.accel.OleTranslateAccelerator.message_is_no_key.the_key_matches	OK	0x00000000	-	 result=1
+q1440.accel.OleTranslateAccelerator.accelerators_NULL_count_0.the_key_matches	OK	0x00000000	-	 result=1
+q1440.accel.end	INFO	-	-	starts=13

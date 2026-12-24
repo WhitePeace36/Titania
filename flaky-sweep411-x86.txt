@@ -1,0 +1,9 @@
+q1440.pulse.end
+q1440.pulse.inherited.auto_reset.NtPulseEvent.1_waiter.WaitForSingleObject
+q1440.pulse.inherited.auto_reset.NtPulseEvent.3_waiters.WaitForSingleObject
+q1440.pulse.inherited.auto_reset.PulseEvent.1_waiter.WaitForSingleObject
+q1440.pulse.inherited.auto_reset.PulseEvent.3_waiters.WaitForSingleObject
+q1440.pulse.inherited.manual.NtPulseEvent.1_waiter.WaitForSingleObject
+q1440.pulse.inherited.manual.NtPulseEvent.3_waiters.WaitForSingleObject
+q1440.pulse.inherited.manual.PulseEvent.1_waiter.WaitForSingleObject
+q1440.pulse.inherited.manual.PulseEvent.3_waiters.WaitForSingleObject

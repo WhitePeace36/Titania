@@ -1,0 +1,27 @@
+#oracle v2 suite=q1440jobs2 ptr=4 groups=1
+q1440.start.CreateProcess.last_handle_closed	OK	0x00000000	-	[start=1 error=0] child runs as the user, in the caller's job=1, in the list=1; afterwards the child has ended, exit code=0, the member has ended
+q1440.start.CreateProcess.BREAKAWAY_FROM_JOB.last_handle_closed	OK	0x00000000	-	[start=0 error=5] no child
+q1440.start.ShellExecuteEx.open.last_handle_closed	OK	0x00000000	-	[process handle=given start=1 error=0] child runs as the user, in the caller's job=1, in the list=1; afterwards the child has ended, exit code=0, the member has ended
+q1440.start.ShellExecuteEx.runas.last_handle_closed	OK	0x00000000	-	[process handle=given start=1 error=0] child runs as the user, in the caller's job=1, in the list=1; afterwards the child has ended, exit code=0, the member has ended
+q1440.start.ShellExecuteEx.runas.NOASYNC_NO_CONSOLE.last_handle_closed	OK	0x00000000	-	[process handle=given start=1 error=0] child runs as the user, in the caller's job=1, in the list=1; afterwards the child has ended, exit code=0, the member has ended
+q1440.start.CreateProcessWithLogonW.NETCREDENTIALS_ONLY.last_handle_closed	OK	0x00000000	-	[start=1 error=0] child runs as the user, in the caller's job=1, in the list=1; afterwards the child has ended, exit code=0, the member has ended
+q1440.start.CreateProcessWithTokenW.last_handle_closed	OK	0x00000000	-	[start=0 error=1314] no child
+q1440.start.CreateProcessAsUserW.last_handle_closed	OK	0x00000000	-	[start=1 error=0] child runs as the user, in the caller's job=1, in the list=1; afterwards the child has ended, exit code=0, the member has ended
+q1440.start.MSI.immediate.last_handle_closed	OK	0x00000000	-	[MsiInstallProduct=0 start=1 error=0] child runs as the user, in the caller's job=0, in the list=0; afterwards the child lives, the member has ended
+q1440.start.MSI.deferred.last_handle_closed	OK	0x00000000	-	[MsiInstallProduct=0 start=1 error=0] child runs as the user, in the caller's job=0, in the list=0; afterwards the child lives, the member has ended
+q1440.start.MSI.deferred_NoImpersonate.last_handle_closed	OK	0x00000000	-	[MsiInstallProduct=0 start=1 error=0] child runs as the user, in the caller's job=0, in the list=0; afterwards the child lives, the member has ended
+q1440.start.CreateProcess.TerminateJobObject	OK	0x00000000	-	[start=1 error=0] child runs as the user, in the caller's job=1, in the list=1; afterwards the child has ended, exit code=9, the member has ended
+q1440.start.CreateProcess.BREAKAWAY_FROM_JOB.TerminateJobObject	OK	0x00000000	-	[start=0 error=5] no child
+q1440.start.ShellExecuteEx.open.TerminateJobObject	OK	0x00000000	-	[process handle=given start=1 error=0] child runs as the user, in the caller's job=1, in the list=1; afterwards the child has ended, exit code=9, the member has ended
+q1440.start.ShellExecuteEx.runas.TerminateJobObject	OK	0x00000000	-	[process handle=given start=1 error=0] child runs as the user, in the caller's job=1, in the list=1; afterwards the child has ended, exit code=9, the member has ended
+q1440.start.ShellExecuteEx.runas.NOASYNC_NO_CONSOLE.TerminateJobObject	OK	0x00000000	-	[process handle=given start=1 error=0] child runs as the user, in the caller's job=1, in the list=1; afterwards the child has ended, exit code=9, the member has ended
+q1440.start.CreateProcessWithLogonW.NETCREDENTIALS_ONLY.TerminateJobObject	OK	0x00000000	-	[start=1 error=0] child runs as the user, in the caller's job=1, in the list=1; afterwards the child has ended, exit code=9, the member has ended
+q1440.start.CreateProcessWithTokenW.TerminateJobObject	OK	0x00000000	-	[start=0 error=1314] no child
+q1440.start.CreateProcessAsUserW.TerminateJobObject	OK	0x00000000	-	[start=1 error=0] child runs as the user, in the caller's job=1, in the list=1; afterwards the child has ended, exit code=9, the member has ended
+q1440.start.MSI.immediate.TerminateJobObject	OK	0x00000000	-	[MsiInstallProduct=0 start=1 error=0] child runs as the user, in the caller's job=0, in the list=0; afterwards the child lives, the member has ended
+q1440.start.MSI.deferred.TerminateJobObject	OK	0x00000000	-	[MsiInstallProduct=0 start=1 error=0] child runs as the user, in the caller's job=0, in the list=0; afterwards the child lives, the member has ended
+q1440.start.MSI.deferred_NoImpersonate.TerminateJobObject	OK	0x00000000	-	[MsiInstallProduct=0 start=1 error=0] child runs as the user, in the caller's job=0, in the list=0; afterwards the child lives, the member has ended
+q1440.start.CreateProcess.job_allows_BREAKAWAY.last_handle_closed	OK	0x00000000	-	[start=1 error=0] child runs as the user, in the caller's job=1, in the list=1; afterwards the child has ended, exit code=0, the member has ended
+q1440.start.CreateProcess.BREAKAWAY_FROM_JOB.job_allows_BREAKAWAY.last_handle_closed	OK	0x00000000	-	[start=1 error=0] child runs as the user, in the caller's job=0, in the list=0; afterwards the child lives, the member has ended
+q1440.start.ShellExecuteEx.runas.job_allows_BREAKAWAY.last_handle_closed	OK	0x00000000	-	[process handle=given start=1 error=0] child runs as the user, in the caller's job=1, in the list=1; afterwards the child has ended, exit code=0, the member has ended
+q1440.start.end	INFO	-	-	starts=1

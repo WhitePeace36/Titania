@@ -1,0 +1,391 @@
+#oracle v2 suite=q1440ova ptr=4 groups=6
+q1440.pipe.synchronous.byte.client_Read_without_the_right	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.synchronous.byte.client_Write_without_the_right	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.synchronous.byte.client_Read_the_server_has_closed	OK	0x00000000	-	0/109 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.synchronous.byte.client_Write_the_server_has_closed	OK	0x00000000	-	0/232 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.synchronous.byte.client_Read_disconnected	OK	0x00000000	-	0/233 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.synchronous.byte.client_Write_disconnected	OK	0x00000000	-	0/233 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.synchronous.byte.client_Read_bad_buffer.data_there	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.synchronous.byte.client_Write_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.synchronous.byte.client_Read.data_there	OK	0x00000000	-	1/0 n=12 I=00000000 H=12 ev=1 | GOR=1/0 m=12
+q1440.pipe.synchronous.byte.client_Read.buffer_too_small	OK	0x00000000	-	1/0 n=4 I=00000000 H=4 ev=1 | GOR=1/0 m=4
+q1440.pipe.synchronous.byte.client_Write	OK	0x00000000	-	1/0 n=16 I=00000000 H=16 ev=1 | GOR=1/0 m=16
+q1440.pipe.synchronous.byte.client_Read_0_bytes.data_there	OK	0x00000000	-	1/0 n=0 I=00000000 H=0 ev=1 | GOR=1/0 m=0
+q1440.pipe.synchronous.byte.server_Read_never_connected	OK	0x00000000	-	0/536 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.synchronous.byte.server_Write_never_connected	OK	0x00000000	-	0/536 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.synchronous.byte.server_Read_the_client_has_closed	OK	0x00000000	-	0/109 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.synchronous.byte.server_Write_the_client_has_closed	OK	0x00000000	-	0/232 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.synchronous.byte.server_Read_without_the_right	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.synchronous.byte.client_Read_waits_and_the_server_closes	OK	0x00000000	-	0/109 n=0 I=C000014B H=0 ev=1 | GOR=0/109 m=0
+q1440.pipe.synchronous.byte.client_Read_waits_and_data_comes	OK	0x00000000	-	1/0 n=12 I=00000000 H=12 ev=1 | GOR=1/0 m=12
+q1440.pipe.synchronous.byte.client_Read_waits_and_too_much_comes	OK	0x00000000	-	1/0 n=4 I=00000000 H=4 ev=1 | GOR=1/0 m=4
+q1440.pipe.synchronous.byte.client_Write_waits_and_the_server_closes	OK	0x00000000	-	0/109 n=0 I=C000014B H=0 ev=1 | GOR=0/109 m=0
+q1440.pipe.synchronous.byte.client_Read_bad_handle	OK	0x00000000	-	0/6 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.synchronous.message.client_Read_without_the_right	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.synchronous.message.client_Write_without_the_right	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.synchronous.message.client_Read_the_server_has_closed	OK	0x00000000	-	0/109 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.synchronous.message.client_Write_the_server_has_closed	OK	0x00000000	-	0/232 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.synchronous.message.client_Read_disconnected	OK	0x00000000	-	0/233 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.synchronous.message.client_Write_disconnected	OK	0x00000000	-	0/233 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.synchronous.message.client_Read_bad_buffer.data_there	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.synchronous.message.client_Write_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.synchronous.message.client_Read.data_there	OK	0x00000000	-	1/0 n=12 I=00000000 H=12 ev=1 | GOR=1/0 m=12
+q1440.pipe.synchronous.message.client_Read.buffer_too_small	OK	0x00000000	-	0/234 n=0 I=80000005 H=4 ev=1 | GOR=0/234 m=4
+q1440.pipe.synchronous.message.client_Write	OK	0x00000000	-	1/0 n=16 I=00000000 H=16 ev=1 | GOR=1/0 m=16
+q1440.pipe.synchronous.message.client_Read_0_bytes.data_there	OK	0x00000000	-	0/234 n=0 I=80000005 H=0 ev=1 | GOR=0/234 m=0
+q1440.pipe.synchronous.message.server_Read_never_connected	OK	0x00000000	-	0/536 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.synchronous.message.server_Write_never_connected	OK	0x00000000	-	0/536 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.synchronous.message.server_Read_the_client_has_closed	OK	0x00000000	-	0/109 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.synchronous.message.server_Write_the_client_has_closed	OK	0x00000000	-	0/232 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.synchronous.message.server_Read_without_the_right	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.synchronous.message.client_Read_waits_and_the_server_closes	OK	0x00000000	-	0/109 n=0 I=C000014B H=0 ev=1 | GOR=0/109 m=0
+q1440.pipe.synchronous.message.client_Read_waits_and_data_comes	OK	0x00000000	-	1/0 n=12 I=00000000 H=12 ev=1 | GOR=1/0 m=12
+q1440.pipe.synchronous.message.client_Read_waits_and_too_much_comes	OK	0x00000000	-	0/234 n=0 I=80000005 H=4 ev=1 | GOR=0/234 m=4
+q1440.pipe.synchronous.message.client_Write_waits_and_the_server_closes	OK	0x00000000	-	0/109 n=0 I=C000014B H=0 ev=1 | GOR=0/109 m=0
+q1440.pipe.synchronous.message.client_Read_bad_handle	OK	0x00000000	-	0/6 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.overlapped.byte.client_Read_without_the_right	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.overlapped.byte.client_Write_without_the_right	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.overlapped.byte.client_Read_the_server_has_closed	OK	0x00000000	-	0/109 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.overlapped.byte.client_Write_the_server_has_closed	OK	0x00000000	-	0/232 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.overlapped.byte.client_Read_disconnected	OK	0x00000000	-	0/233 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.overlapped.byte.client_Write_disconnected	OK	0x00000000	-	0/233 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.overlapped.byte.client_Read_bad_buffer.data_there	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.overlapped.byte.client_Write_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.overlapped.byte.client_Read.data_there	OK	0x00000000	-	1/0 n=12 I=00000000 H=12 ev=1 | GOR=1/0 m=12
+q1440.pipe.overlapped.byte.client_Read.buffer_too_small	OK	0x00000000	-	1/0 n=4 I=00000000 H=4 ev=1 | GOR=1/0 m=4
+q1440.pipe.overlapped.byte.client_Write	OK	0x00000000	-	1/0 n=16 I=00000000 H=16 ev=1 | GOR=1/0 m=16
+q1440.pipe.overlapped.byte.client_Read_0_bytes.data_there	OK	0x00000000	-	1/0 n=0 I=00000000 H=0 ev=1 | GOR=1/0 m=0
+q1440.pipe.overlapped.byte.server_Read_never_connected	OK	0x00000000	-	0/536 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.overlapped.byte.server_Write_never_connected	OK	0x00000000	-	0/536 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.overlapped.byte.server_Read_the_client_has_closed	OK	0x00000000	-	0/109 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.overlapped.byte.server_Write_the_client_has_closed	OK	0x00000000	-	0/232 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.overlapped.byte.server_Read_without_the_right	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.overlapped.byte.client_Read_waits_and_the_server_closes	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=C000014B H=0 ev=1 | GOR=0/109 m=0
+q1440.pipe.overlapped.byte.client_Read_waits_and_data_comes	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=00000000 H=12 ev=1 | GOR=1/0 m=12
+q1440.pipe.overlapped.byte.client_Read_waits_and_too_much_comes	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=00000000 H=4 ev=1 | GOR=1/0 m=4
+q1440.pipe.overlapped.byte.client_Write_waits_and_the_server_closes	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=C000014B H=0 ev=1 | GOR=0/109 m=0
+q1440.pipe.overlapped.byte.client_Read_bad_handle	OK	0x00000000	-	0/6 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.overlapped.message.client_Read_without_the_right	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.overlapped.message.client_Write_without_the_right	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.overlapped.message.client_Read_the_server_has_closed	OK	0x00000000	-	0/109 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.overlapped.message.client_Write_the_server_has_closed	OK	0x00000000	-	0/232 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.overlapped.message.client_Read_disconnected	OK	0x00000000	-	0/233 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.overlapped.message.client_Write_disconnected	OK	0x00000000	-	0/233 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.overlapped.message.client_Read_bad_buffer.data_there	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.overlapped.message.client_Write_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.overlapped.message.client_Read.data_there	OK	0x00000000	-	1/0 n=12 I=00000000 H=12 ev=1 | GOR=1/0 m=12
+q1440.pipe.overlapped.message.client_Read.buffer_too_small	OK	0x00000000	-	0/234 n=0 I=80000005 H=4 ev=1 | GOR=0/234 m=4
+q1440.pipe.overlapped.message.client_Write	OK	0x00000000	-	1/0 n=16 I=00000000 H=16 ev=1 | GOR=1/0 m=16
+q1440.pipe.overlapped.message.client_Read_0_bytes.data_there	OK	0x00000000	-	0/234 n=0 I=80000005 H=0 ev=1 | GOR=0/234 m=0
+q1440.pipe.overlapped.message.server_Read_never_connected	OK	0x00000000	-	0/536 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.overlapped.message.server_Write_never_connected	OK	0x00000000	-	0/536 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.overlapped.message.server_Read_the_client_has_closed	OK	0x00000000	-	0/109 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.overlapped.message.server_Write_the_client_has_closed	OK	0x00000000	-	0/232 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.pipe.overlapped.message.server_Read_without_the_right	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.overlapped.message.client_Read_waits_and_the_server_closes	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=C000014B H=0 ev=1 | GOR=0/109 m=0
+q1440.pipe.overlapped.message.client_Read_waits_and_data_comes	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=00000000 H=12 ev=1 | GOR=1/0 m=12
+q1440.pipe.overlapped.message.client_Read_waits_and_too_much_comes	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=80000005 H=4 ev=1 | GOR=0/234 m=4
+q1440.pipe.overlapped.message.client_Write_waits_and_the_server_closes	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=C000014B H=0 ev=1 | GOR=0/109 m=0
+q1440.pipe.overlapped.message.client_Read_bad_handle	OK	0x00000000	-	0/6 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.pipe.end	INFO	-	-	starts=1
+q1440.anon.Write_reader_closed	OK	0x00000000	-	0/232 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.anon.Write_1_MB_waits_and_the_reader_closes	OK	0x00000000	-	0/109 n=0 I=C000014B H=0 ev=1 | GOR=0/109 m=0
+q1440.anon.Read_of_the_writing_end	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.anon.Write_of_the_reading_end	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.anon.Read_writer_closed	OK	0x00000000	-	0/109 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.anon.Read_writer_closed_data_left	OK	0x00000000	-	1/0 n=3 I=00000000 H=3 ev=1 | GOR=1/0 m=3
+q1440.anon.Read_waits_and_the_writer_closes	OK	0x00000000	-	0/109 n=0 I=C000014B H=0 ev=1 | GOR=0/109 m=0
+q1440.anon.Read_waits_and_data_comes	OK	0x00000000	-	1/0 n=12 I=00000000 H=12 ev=1 | GOR=1/0 m=12
+q1440.anon.Read_bad_buffer.data_there	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.anon.Write_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.anon.Read.data_there	OK	0x00000000	-	1/0 n=3 I=00000000 H=3 ev=1 | GOR=1/0 m=3
+q1440.anon.Write	OK	0x00000000	-	1/0 n=1 I=00000000 H=1 ev=1 | GOR=1/0 m=1
+q1440.anon.Write_0_bytes.reader_closed	OK	0x00000000	-	0/232 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.anon.Read_0_bytes.writer_closed	OK	0x00000000	-	0/109 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.anon.Write_reader_closed.no_count	OK	0x00000000	-	0/232 n=99 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.anon.Read_twice.data_then_closed	OK	0x00000000	-	1/0 n=3 I=00000000 H=3 ev=1 | GOR=1/0 m=3 || again: 0/109 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.anon.end	INFO	-	-	starts=1
+q1440.slot.limit_0.Read_message_longer_than_the_buffer	OK	0x00000000	-	0/122 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_0.Read_of_the_writing_end	OK	0x00000000	-	0/87 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_0.Read_of_the_writing_end.client_overlapped	OK	0x00000000	-	0/87 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_0.Write_on_the_servers_handle	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.slot.limit_0.Write_longer_than_the_maximum	OK	0x00000000	-	0/87 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_0.Write_longer_than_the_maximum.client_overlapped	OK	0x00000000	-	0/87 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_0.Write_the_server_has_closed	OK	0x00000000	-	0/38 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_0.Write_the_server_has_closed.client_overlapped	OK	0x00000000	-	0/38 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_0.Read_empty	OK	0x00000000	-	0/121 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_0.Read_a_message_comes_after_100_ms	OK	0x00000000	-	0/121 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_0.Read_a_message_longer_than_the_buffer_comes_after_100_ms	OK	0x00000000	-	0/121 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_0.Read_bad_buffer.message_there	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.slot.limit_0.Write_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_0.Write_bad_buffer.client_overlapped	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_0.Read.message_there	OK	0x00000000	-	1/0 n=12 I=00000000 H=12 ev=1 | GOR=1/0 m=12
+q1440.slot.limit_0.Write	OK	0x00000000	-	1/0 n=16 I=00000000 H=16 ev=1 | GOR=1/0 m=16
+q1440.slot.limit_0.Write.client_overlapped	OK	0x00000000	-	1/0 n=16 I=00000000 H=16 ev=1 | GOR=1/0 m=16
+q1440.slot.limit_0.Read_0_bytes.message_there	OK	0x00000000	-	0/122 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_0.Read_the_handle_closes_after_100_ms	OK	0x00000000	-	0/121 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_0.Read_empty_without_OVERLAPPED	OK	0x00000000	-	 ReadFile=no/121 n=0 waited=no
+q1440.slot.limit_0.Read_too_small_without_OVERLAPPED	OK	0x00000000	-	 ReadFile=no/122 n=0
+q1440.slot.limit_200.Read_message_longer_than_the_buffer	OK	0x00000000	-	0/122 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_200.Read_empty	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=C00000B5 H=0 ev=1 | GOR=0/121 m=0
+q1440.slot.limit_200.Read_a_message_comes_after_100_ms	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=00000000 H=12 ev=1 | GOR=1/0 m=12
+q1440.slot.limit_200.Read_a_message_longer_than_the_buffer_comes_after_100_ms	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=C0000023 H=0 ev=1 | GOR=0/122 m=0
+q1440.slot.limit_200.Read_bad_buffer.message_there	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.slot.limit_200.Read.message_there	OK	0x00000000	-	1/0 n=12 I=00000000 H=12 ev=1 | GOR=1/0 m=12
+q1440.slot.limit_200.Read_0_bytes.message_there	OK	0x00000000	-	0/122 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_200.Read_the_handle_closes_after_100_ms	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=C00000B6 H=0 ev=1 | GOR=0/38 m=0
+q1440.slot.limit_200.Read_empty_without_OVERLAPPED	OK	0x00000000	-	 ReadFile=no/121 n=0 waited=yes
+q1440.slot.limit_200.Read_too_small_without_OVERLAPPED	OK	0x00000000	-	 ReadFile=no/122 n=0
+q1440.slot.limit_-1.Read_message_longer_than_the_buffer	OK	0x00000000	-	0/122 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_-1.Read_empty	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: not ended after 600 ms n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_-1.Read_a_message_comes_after_100_ms	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=00000000 H=12 ev=1 | GOR=1/0 m=12
+q1440.slot.limit_-1.Read_a_message_longer_than_the_buffer_comes_after_100_ms	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=C0000023 H=0 ev=1 | GOR=0/122 m=0
+q1440.slot.limit_-1.Read_bad_buffer.message_there	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.slot.limit_-1.Read.message_there	OK	0x00000000	-	1/0 n=12 I=00000000 H=12 ev=1 | GOR=1/0 m=12
+q1440.slot.limit_-1.Read_0_bytes.message_there	OK	0x00000000	-	0/122 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.slot.limit_-1.Read_the_handle_closes_after_100_ms	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=C00000B6 H=0 ev=1 | GOR=0/38 m=0
+q1440.slot.limit_-1.Read_too_small_without_OVERLAPPED	OK	0x00000000	-	 ReadFile=no/122 n=0
+q1440.slot.end	INFO	-	-	starts=1
+q1440.dev.HID_devices	INFO	-	-	result=0 count=1
+q1440.dev.NUL.synchronous.Read_16	OK	0x00000000	-	0/38 n=0 I=C0000011 H=0 ev=1 | GOR=0/38 m=0
+q1440.dev.NUL.synchronous.Write_16	OK	0x00000000	-	1/0 n=16 I=00000000 H=16 ev=1 | GOR=1/0 m=16
+q1440.dev.NUL.synchronous.Read_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.NUL.synchronous.Write_bad_buffer	OK	0x00000000	-	1/0 n=16 I=00000000 H=16 ev=1 | GOR=1/0 m=16
+q1440.dev.NUL.synchronous.Read_1	OK	0x00000000	-	0/38 n=0 I=C0000011 H=0 ev=1 | GOR=0/38 m=0
+q1440.dev.NUL.synchronous.Read_0	OK	0x00000000	-	0/38 n=0 I=C0000011 H=0 ev=1 | GOR=0/38 m=0
+q1440.dev.NUL.overlapped.Read_16	OK	0x00000000	-	0/38 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.dev.NUL.overlapped.Write_16	OK	0x00000000	-	1/0 n=16 I=00000000 H=16 ev=1 | GOR=1/0 m=16
+q1440.dev.NUL.overlapped.Read_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.NUL.overlapped.Write_bad_buffer	OK	0x00000000	-	1/0 n=16 I=00000000 H=16 ev=1 | GOR=1/0 m=16
+q1440.dev.NUL.overlapped.Read_1	OK	0x00000000	-	0/38 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.dev.NUL.overlapped.Read_0	OK	0x00000000	-	0/38 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.dev.NUL_for_reading.synchronous.Read_16	OK	0x00000000	-	0/38 n=0 I=C0000011 H=0 ev=1 | GOR=0/38 m=0
+q1440.dev.NUL_for_reading.synchronous.Write_16	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.NUL_for_reading.synchronous.Read_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.NUL_for_reading.synchronous.Write_bad_buffer	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.NUL_for_reading.synchronous.Read_1	OK	0x00000000	-	0/38 n=0 I=C0000011 H=0 ev=1 | GOR=0/38 m=0
+q1440.dev.NUL_for_reading.synchronous.Read_0	OK	0x00000000	-	0/38 n=0 I=C0000011 H=0 ev=1 | GOR=0/38 m=0
+q1440.dev.NUL_for_reading.overlapped.Read_16	OK	0x00000000	-	0/38 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.dev.NUL_for_reading.overlapped.Write_16	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.NUL_for_reading.overlapped.Read_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.NUL_for_reading.overlapped.Write_bad_buffer	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.NUL_for_reading.overlapped.Read_1	OK	0x00000000	-	0/38 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.dev.NUL_for_reading.overlapped.Read_0	OK	0x00000000	-	0/38 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.dev.NUL_for_writing.synchronous.Read_16	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.NUL_for_writing.synchronous.Write_16	OK	0x00000000	-	1/0 n=16 I=00000000 H=16 ev=1 | GOR=1/0 m=16
+q1440.dev.NUL_for_writing.synchronous.Read_bad_buffer	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.NUL_for_writing.synchronous.Write_bad_buffer	OK	0x00000000	-	1/0 n=16 I=00000000 H=16 ev=1 | GOR=1/0 m=16
+q1440.dev.NUL_for_writing.synchronous.Read_1	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.NUL_for_writing.synchronous.Read_0	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.NUL_for_writing.overlapped.Read_16	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.NUL_for_writing.overlapped.Write_16	OK	0x00000000	-	1/0 n=16 I=00000000 H=16 ev=1 | GOR=1/0 m=16
+q1440.dev.NUL_for_writing.overlapped.Read_bad_buffer	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.NUL_for_writing.overlapped.Write_bad_buffer	OK	0x00000000	-	1/0 n=16 I=00000000 H=16 ev=1 | GOR=1/0 m=16
+q1440.dev.NUL_for_writing.overlapped.Read_1	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.NUL_for_writing.overlapped.Read_0	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.CONIN$_for_reading.synchronous.Write_16	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.CONIN$_for_reading.synchronous.Read_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.CONIN$_for_reading.synchronous.Write_bad_buffer	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.CONIN$_for_reading.synchronous.Read_0	OK	0x00000000	-	0/35 n=0 I=C0070023 H=0 ev=1 | GOR=0/35 m=0
+q1440.dev.CONIN$_for_reading.overlapped.Write_16	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.CONIN$_for_reading.overlapped.Read_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.CONIN$_for_reading.overlapped.Write_bad_buffer	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.CONIN$_for_reading.overlapped.Read_0	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=C0070023 H=0 ev=1 | GOR=0/35 m=0
+q1440.dev.CONOUT$_for_writing.synchronous.Read_16	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.CONOUT$_for_writing.synchronous.Write_16	OK	0x00000000	-	1/0 n=16 I=00000000 H=16 ev=1 | GOR=1/0 m=16
+q1440.dev.CONOUT$_for_writing.synchronous.Read_bad_buffer	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.CONOUT$_for_writing.synchronous.Write_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.dev.CONOUT$_for_writing.synchronous.Read_1	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.CONOUT$_for_writing.synchronous.Read_0	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.CONOUT$_for_writing.overlapped.Read_16	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.CONOUT$_for_writing.overlapped.Write_16	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=00000000 H=16 ev=1 | GOR=1/0 m=16
+q1440.dev.CONOUT$_for_writing.overlapped.Read_bad_buffer	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.CONOUT$_for_writing.overlapped.Write_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.dev.CONOUT$_for_writing.overlapped.Read_1	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.CONOUT$_for_writing.overlapped.Read_0	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.COM1.synchronous.Read_16	OK	0x00000000	-	open/2
+q1440.dev.COM1.synchronous.Write_16	OK	0x00000000	-	open/2
+q1440.dev.COM1.synchronous.Read_bad_buffer	OK	0x00000000	-	open/2
+q1440.dev.COM1.synchronous.Write_bad_buffer	OK	0x00000000	-	open/2
+q1440.dev.COM1.synchronous.Read_1	OK	0x00000000	-	open/2
+q1440.dev.COM1.synchronous.Read_0	OK	0x00000000	-	open/2
+q1440.dev.COM1.overlapped.Read_16	OK	0x00000000	-	open/2
+q1440.dev.COM1.overlapped.Write_16	OK	0x00000000	-	open/2
+q1440.dev.COM1.overlapped.Read_bad_buffer	OK	0x00000000	-	open/2
+q1440.dev.COM1.overlapped.Write_bad_buffer	OK	0x00000000	-	open/2
+q1440.dev.COM1.overlapped.Read_1	OK	0x00000000	-	open/2
+q1440.dev.COM1.overlapped.Read_0	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_reading.synchronous.Read_16	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_reading.synchronous.Write_16	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_reading.synchronous.Read_bad_buffer	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_reading.synchronous.Write_bad_buffer	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_reading.synchronous.Read_1	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_reading.synchronous.Read_0	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_reading.overlapped.Read_16	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_reading.overlapped.Write_16	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_reading.overlapped.Read_bad_buffer	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_reading.overlapped.Write_bad_buffer	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_reading.overlapped.Read_1	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_reading.overlapped.Read_0	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_writing.synchronous.Read_16	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_writing.synchronous.Write_16	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_writing.synchronous.Read_bad_buffer	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_writing.synchronous.Write_bad_buffer	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_writing.synchronous.Read_1	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_writing.synchronous.Read_0	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_writing.overlapped.Read_16	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_writing.overlapped.Write_16	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_writing.overlapped.Read_bad_buffer	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_writing.overlapped.Write_bad_buffer	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_writing.overlapped.Read_1	OK	0x00000000	-	open/2
+q1440.dev.COM1_for_writing.overlapped.Read_0	OK	0x00000000	-	open/2
+q1440.dev.COM2.synchronous.Read_16	OK	0x00000000	-	1/0 n=0 I=00000102 H=0 ev=1 | GOR=1/1460 m=0
+q1440.dev.COM2.synchronous.Write_16	OK	0x00000000	-	1/0 n=16 I=00000000 H=16 ev=1 | GOR=1/0 m=16
+q1440.dev.COM2.synchronous.Read_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.COM2.synchronous.Write_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.dev.COM2.synchronous.Read_1	OK	0x00000000	-	1/0 n=0 I=00000102 H=0 ev=1 | GOR=1/1460 m=0
+q1440.dev.COM2.synchronous.Read_0	OK	0x00000000	-	1/0 n=0 I=00000000 H=0 ev=1 | GOR=1/0 m=0
+q1440.dev.COM2.overlapped.Read_16	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=00000102 H=0 ev=1 | GOR=1/1460 m=0
+q1440.dev.COM2.overlapped.Write_16	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=00000000 H=16 ev=1 | GOR=1/0 m=16
+q1440.dev.COM2.overlapped.Read_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.COM2.overlapped.Write_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.dev.COM2.overlapped.Read_1	OK	0x00000000	-	0/997 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55 | later: ended n=0 I=00000102 H=0 ev=1 | GOR=1/1460 m=0
+q1440.dev.COM2.overlapped.Read_0	OK	0x00000000	-	1/0 n=0 I=00000000 H=0 ev=1 | GOR=1/0 m=0
+q1440.dev.volume_C.synchronous.Read_16	OK	0x00000000	-	0/87 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.volume_C.synchronous.Write_16	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.volume_C.synchronous.Read_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.volume_C.synchronous.Write_bad_buffer	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.volume_C.synchronous.Read_1	OK	0x00000000	-	0/87 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.volume_C.synchronous.Read_0	OK	0x00000000	-	1/0 n=0 I=00000000 H=0 ev=1 | GOR=1/0 m=0
+q1440.dev.volume_C.overlapped.Read_16	OK	0x00000000	-	0/87 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.volume_C.overlapped.Write_16	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.volume_C.overlapped.Read_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.volume_C.overlapped.Write_bad_buffer	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.volume_C.overlapped.Read_1	OK	0x00000000	-	0/87 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.volume_C.overlapped.Read_0	OK	0x00000000	-	0/997 n=0 I=00000000 H=0 ev=1 | GOR=1/0 m=0 | later: ended n=0 I=00000000 H=0 ev=1 | GOR=1/0 m=0
+q1440.dev.HID.synchronous.Read_16	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.HID.synchronous.Write_16	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.HID.synchronous.Read_bad_buffer	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.HID.synchronous.Write_bad_buffer	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.HID.synchronous.Read_1	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.HID.synchronous.Read_0	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.HID.overlapped.Read_16	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.HID.overlapped.Write_16	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.HID.overlapped.Read_bad_buffer	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.HID.overlapped.Write_bad_buffer	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.HID.overlapped.Read_1	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.HID.overlapped.Read_0	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.HID_for_reading.synchronous.Read_16	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading.synchronous.Write_16	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading.synchronous.Read_bad_buffer	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading.synchronous.Write_bad_buffer	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading.synchronous.Read_1	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading.synchronous.Read_0	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading.overlapped.Read_16	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading.overlapped.Write_16	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading.overlapped.Read_bad_buffer	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading.overlapped.Write_bad_buffer	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading.overlapped.Read_1	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading.overlapped.Read_0	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading_and_writing.synchronous.Read_16	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading_and_writing.synchronous.Write_16	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading_and_writing.synchronous.Read_bad_buffer	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading_and_writing.synchronous.Write_bad_buffer	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading_and_writing.synchronous.Read_1	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading_and_writing.synchronous.Read_0	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading_and_writing.overlapped.Read_16	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading_and_writing.overlapped.Write_16	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading_and_writing.overlapped.Read_bad_buffer	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading_and_writing.overlapped.Write_bad_buffer	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading_and_writing.overlapped.Read_1	OK	0x00000000	-	open/5
+q1440.dev.HID_for_reading_and_writing.overlapped.Read_0	OK	0x00000000	-	open/5
+q1440.dev.file.synchronous.Read_without_the_right	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.file.synchronous.Write_without_the_right	OK	0x00000000	-	0/5 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.file.synchronous.Read_bad_buffer	OK	0x00000000	-	0/998 n=0 I=00000103 H=77 ev=1 | GOR=0/996 m=55
+q1440.dev.file.synchronous.Write_bad_buffer	OK	0x00000000	-	0/1784 n=0 I=00000103 H=77 ev=0 | GOR=0/996 m=55
+q1440.dev.file.synchronous.Read_behind_the_end	OK	0x00000000	-	0/38 n=0 I=C0000011 H=0 ev=1 | GOR=0/38 m=0
+q1440.dev.end	INFO	-	-	starts=1
+q1440.ro.READONLY.synchronous.ReadFile	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.READONLY.synchronous.WriteFile	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.READONLY.synchronous.ReadFileScatter	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.READONLY.synchronous.WriteFileGather	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.READONLY.synchronous.ReadFileEx	OK	0x00000000	-	 r=0/998 count=99
+q1440.ro.READONLY.synchronous.WriteFileEx	OK	0x00000000	-	 r=0/998 count=99
+q1440.ro.READONLY.synchronous.LockFileEx	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.READONLY.synchronous.UnlockFileEx	OK	0x00000000	-	 r=0/998 count=99
+q1440.ro.READONLY.synchronous.DeviceIoControl	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.READONLY.synchronous.ReadDirectoryChangesW	OK	0x00000000	-	not asked: it would wait count=99
+q1440.ro.READONLY.synchronous.ConnectNamedPipe	OK	0x00000000	-	not asked: it would wait count=99
+q1440.ro.READONLY.synchronous.ReadFile.pipe	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.READONLY.synchronous.WriteFile.pipe	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.READONLY.synchronous.ReadFile.no_right	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.READONLY.synchronous.GetOverlappedResult.Internal_0	OK	0x00000000	-	 r=1/0 count=0
+q1440.ro.READONLY.synchronous.CancelIoEx	OK	0x00000000	-	 r=0/1168 count=99
+q1440.ro.READONLY.overlapped.ReadFile	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.READONLY.overlapped.WriteFile	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.READONLY.overlapped.ReadFileScatter	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.READONLY.overlapped.WriteFileGather	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.READONLY.overlapped.ReadFileEx	OK	0x00000000	-	 r=0/998 count=99
+q1440.ro.READONLY.overlapped.WriteFileEx	OK	0x00000000	-	 r=0/998 count=99
+q1440.ro.READONLY.overlapped.LockFileEx	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.READONLY.overlapped.UnlockFileEx	OK	0x00000000	-	 r=0/998 count=99
+q1440.ro.READONLY.overlapped.DeviceIoControl	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.READONLY.overlapped.ReadDirectoryChangesW	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.READONLY.overlapped.ConnectNamedPipe	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.READONLY.overlapped.ReadFile.pipe	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.READONLY.overlapped.WriteFile.pipe	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.READONLY.overlapped.ReadFile.no_right	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.READONLY.overlapped.GetOverlappedResult.Internal_0	OK	0x00000000	-	 r=1/0 count=0
+q1440.ro.READONLY.overlapped.CancelIoEx	OK	0x00000000	-	 r=0/1168 count=99
+q1440.ro.NOACCESS.synchronous.ReadFile	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.NOACCESS.synchronous.WriteFile	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.NOACCESS.synchronous.ReadFileScatter	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.NOACCESS.synchronous.WriteFileGather	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.NOACCESS.synchronous.ReadFileEx	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.NOACCESS.synchronous.WriteFileEx	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.NOACCESS.synchronous.LockFileEx	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.NOACCESS.synchronous.UnlockFileEx	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.NOACCESS.synchronous.DeviceIoControl	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.NOACCESS.synchronous.ReadDirectoryChangesW	OK	0x00000000	-	not asked: it would wait count=99
+q1440.ro.NOACCESS.synchronous.ConnectNamedPipe	OK	0x00000000	-	not asked: it would wait count=99
+q1440.ro.NOACCESS.synchronous.ReadFile.pipe	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.NOACCESS.synchronous.WriteFile.pipe	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.NOACCESS.synchronous.ReadFile.no_right	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.NOACCESS.synchronous.GetOverlappedResult.Internal_0	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.NOACCESS.synchronous.CancelIoEx	OK	0x00000000	-	 r=0/1168 count=99
+q1440.ro.NOACCESS.overlapped.ReadFile	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.NOACCESS.overlapped.WriteFile	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.NOACCESS.overlapped.ReadFileScatter	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.NOACCESS.overlapped.WriteFileGather	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.NOACCESS.overlapped.ReadFileEx	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.NOACCESS.overlapped.WriteFileEx	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.NOACCESS.overlapped.LockFileEx	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.NOACCESS.overlapped.UnlockFileEx	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.NOACCESS.overlapped.DeviceIoControl	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.NOACCESS.overlapped.ReadDirectoryChangesW	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.NOACCESS.overlapped.ConnectNamedPipe	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.NOACCESS.overlapped.ReadFile.pipe	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.NOACCESS.overlapped.WriteFile.pipe	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.NOACCESS.overlapped.ReadFile.no_right	OK	0x00000000	-	 r=EXC:C0000005 count=0
+q1440.ro.NOACCESS.overlapped.GetOverlappedResult.Internal_0	OK	0x00000000	-	 r=EXC:C0000005 count=99
+q1440.ro.NOACCESS.overlapped.CancelIoEx	OK	0x00000000	-	 r=0/1168 count=99
+q1440.ro.end	INFO	-	-	starts=65
+q1440.udp.ReadFileEx.12_bytes_there_before	OK	0x00000000	-	 r=1 routine_calls=1 error=0(0) bytes=4 Internal=80000005 n=99 I=80000005 H=4 ev=1 | GOR=0/234 m=4 | WSAGOR=0/10040 m=4 flags=0 data=abcd
+q1440.udp.ReadFileEx.12_bytes_come_later	OK	0x00000000	-	 r=1 routine_calls=1 error=0(0) bytes=4 Internal=80000005 n=99 I=80000005 H=4 ev=1 | GOR=0/234 m=4 | WSAGOR=0/10040 m=4 flags=0 data=abcd
+q1440.udp.ReadFileEx.4_bytes_there_before	OK	0x00000000	-	 r=1 routine_calls=1 error=0(0) bytes=4 Internal=00000000 n=99 I=00000000 H=4 ev=1 | GOR=1/0 m=4 | WSAGOR=1/0 m=4 flags=0 data=abcd
+q1440.udp.ReadFile.12_bytes_there_before	OK	0x00000000	-	 r=0/997 n=0 I=80000005 H=4 ev=1 | GOR=0/234 m=4 | WSAGOR=0/10040 m=4 flags=0 data=abcd
+q1440.udp.ReadFile.12_bytes_come_later	OK	0x00000000	-	 r=0/997 n=0 I=80000005 H=4 ev=1 | GOR=0/234 m=4 | WSAGOR=0/10040 m=4 flags=0 data=abcd
+q1440.udp.ReadFile.4_bytes_there_before	OK	0x00000000	-	 r=1 n=4 I=00000000 H=4 ev=1 | GOR=1/0 m=4 | WSAGOR=1/0 m=4 flags=0 data=abcd
+q1440.udp.WSARecv_with_a_routine.12_bytes_there_before	OK	0x00000000	-	 r=FFFFFFFF/997 flags_there=0 routine_calls=1 error=10040(2738) bytes=4 Internal=80000005 n=99 I=80000005 H=4 ev=1 | GOR=0/234 m=4 | WSAGOR=0/10040 m=4 flags=0 data=abcd
+q1440.udp.WSARecv_with_a_routine.12_bytes_come_later	OK	0x00000000	-	 r=FFFFFFFF/997 flags_there=0 routine_calls=1 error=10040(2738) bytes=4 Internal=80000005 n=99 I=80000005 H=4 ev=1 | GOR=0/234 m=4 | WSAGOR=0/10040 m=4 flags=0 data=abcd
+q1440.udp.WSARecv_with_a_routine.4_bytes_there_before	OK	0x00000000	-	 r=0/0 flags_there=0 routine_calls=1 error=0(0) bytes=4 Internal=00000000 n=4 I=00000000 H=4 ev=1 | GOR=1/0 m=4 | WSAGOR=1/0 m=4 flags=0 data=abcd
+q1440.udp.WSARecv_with_an_event.12_bytes_there_before	OK	0x00000000	-	 r=FFFFFFFF/997 n=99 I=80000005 H=4 ev=1 | GOR=0/234 m=4 | WSAGOR=0/10040 m=4 flags=0 data=abcd
+q1440.udp.WSARecv_with_an_event.12_bytes_come_later	OK	0x00000000	-	 r=FFFFFFFF/997 n=99 I=80000005 H=4 ev=1 | GOR=0/234 m=4 | WSAGOR=0/10040 m=4 flags=0 data=abcd
+q1440.udp.WSARecv_with_an_event.4_bytes_there_before	OK	0x00000000	-	 r=0/0 n=4 I=00000000 H=4 ev=1 | GOR=1/0 m=4 | WSAGOR=1/0 m=4 flags=0 data=abcd
+q1440.udp.WSARecvFrom_with_a_routine.12_bytes_there_before	OK	0x00000000	-	 r=FFFFFFFF/997 flags_there=0 routine_calls=1 error=10040(2738) bytes=4 Internal=80000005 n=99 I=80000005 H=4 ev=1 | GOR=0/234 m=4 | WSAGOR=0/10040 m=4 flags=0 data=abcd
+q1440.udp.WSARecvFrom_with_a_routine.12_bytes_come_later	OK	0x00000000	-	 r=FFFFFFFF/997 flags_there=0 routine_calls=1 error=10040(2738) bytes=4 Internal=80000005 n=99 I=80000005 H=4 ev=1 | GOR=0/234 m=4 | WSAGOR=0/10040 m=4 flags=0 data=abcd
+q1440.udp.WSARecvFrom_with_a_routine.4_bytes_there_before	OK	0x00000000	-	 r=0/0 flags_there=0 routine_calls=1 error=0(0) bytes=4 Internal=00000000 n=4 I=00000000 H=4 ev=1 | GOR=1/0 m=4 | WSAGOR=1/0 m=4 flags=0 data=abcd
+q1440.udp.recv.12_bytes_there_before	OK	0x00000000	-	 r=FFFFFFFF/10040 data=abcd
+q1440.udp.recv.12_bytes_come_later	OK	0x00000000	-	not asked
+q1440.udp.recv.4_bytes_there_before	OK	0x00000000	-	 r=4/0 data=abcd
+q1440.udp.end	INFO	-	-	starts=1

@@ -1,0 +1,16 @@
+q1440.file.no_period.high_resolution_timer
+q1440.file.no_period.timer
+q1440.tick.no_period
+q1440.tick.timeBeginPeriod(1)
+q1440.wait.no_period.high_resolution_timer.absolute
+q1440.wait.no_period.high_resolution_timer.relative
+q1440.wait.no_period.NtDelayExecution.absolute
+q1440.wait.no_period.NtDelayExecution.relative
+q1440.wait.no_period.timer.absolute
+q1440.wait.no_period.timer.relative
+q1440.wait.timeBeginPeriod(1).high_resolution_timer.absolute
+q1440.wait.timeBeginPeriod(1).high_resolution_timer.relative
+q1440.wait.timeBeginPeriod(1).NtDelayExecution.absolute
+q1440.wait.timeBeginPeriod(1).NtDelayExecution.relative
+q1440.wait.timeBeginPeriod(1).timer.absolute
+q1440.wait.timeBeginPeriod(1).timer.relative

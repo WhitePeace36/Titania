@@ -1,0 +1,124 @@
+#oracle v2 suite=q1440gfx5 ptr=4 groups=5
+q1440.peer.double.first_released.rebound_0_times.second_reads	OK	0x00000000	-	format of the second DC same; first reads FF0000; second: current=yes reads FF0000 FF0000; first again: FF0000 FF0000; SwapBuffers=yes window FF0000 FF0000
+q1440.peer.double.first_released.rebound_0_times.second_draws_the_left_half	OK	0x00000000	-	format of the second DC same; first reads FF0000; second: current=yes reads FF0000 FF0000 draws, reads FFFFFF FF0000; first again: FFFFFF FF0000; SwapBuffers=yes window FFFFFF FF0000
+q1440.peer.double.first_released.rebound_0_times.second_draws_all	OK	0x00000000	-	format of the second DC same; first reads FF0000; second: current=yes reads FF0000 FF0000 draws, reads FFFFFF FFFFFF; first again: FFFFFF FFFFFF; SwapBuffers=yes window FFFFFF FFFFFF
+q1440.peer.double.first_released.rebound_0_times.second_draws_the_left_half_glFinish	OK	0x00000000	-	format of the second DC same; first reads FF0000; second: current=yes reads FF0000 FF0000 draws, reads FFFFFF FF0000; first again: FFFFFF FF0000; SwapBuffers=yes window FFFFFF FF0000
+q1440.peer.double.first_released.rebound_1_times.second_reads	OK	0x00000000	-	format of the second DC same; first reads 00FF00; second: current=yes reads 00FF00 00FF00; first again: 00FF00 00FF00; SwapBuffers=yes window 00FF00 00FF00
+q1440.peer.double.first_released.rebound_1_times.second_draws_the_left_half	OK	0x00000000	-	format of the second DC same; first reads 00FF00; second: current=yes reads 00FF00 00FF00 draws, reads FFFFFF 00FF00; first again: FFFFFF 00FF00; SwapBuffers=yes window FFFFFF 00FF00
+q1440.peer.double.first_released.rebound_1_times.second_draws_all	OK	0x00000000	-	format of the second DC same; first reads 00FF00; second: current=yes reads 00FF00 00FF00 draws, reads FFFFFF FFFFFF; first again: FFFFFF FFFFFF; SwapBuffers=yes window FFFFFF FFFFFF
+q1440.peer.double.first_released.rebound_1_times.second_draws_the_left_half_glFinish	OK	0x00000000	-	format of the second DC same; first reads 00FF00; second: current=yes reads 00FF00 00FF00 draws, reads FFFFFF 00FF00; first again: FFFFFF 00FF00; SwapBuffers=yes window FFFFFF 00FF00
+q1440.peer.double.first_released.rebound_2_times.second_reads	OK	0x00000000	-	format of the second DC same; first reads 0000FF; second: current=yes reads 0000FF 0000FF; first again: 0000FF 0000FF; SwapBuffers=yes window 0000FF 0000FF
+q1440.peer.double.first_released.rebound_2_times.second_draws_the_left_half	OK	0x00000000	-	format of the second DC same; first reads 0000FF; second: current=yes reads 0000FF 0000FF draws, reads FFFFFF 0000FF; first again: FFFFFF 0000FF; SwapBuffers=yes window FFFFFF 0000FF
+q1440.peer.double.first_released.rebound_2_times.second_draws_all	OK	0x00000000	-	format of the second DC same; first reads 0000FF; second: current=yes reads 0000FF 0000FF draws, reads FFFFFF FFFFFF; first again: FFFFFF FFFFFF; SwapBuffers=yes window FFFFFF FFFFFF
+q1440.peer.double.first_released.rebound_2_times.second_draws_the_left_half_glFinish	OK	0x00000000	-	format of the second DC same; first reads 0000FF; second: current=yes reads 0000FF 0000FF draws, reads FFFFFF 0000FF; first again: FFFFFF 0000FF; SwapBuffers=yes window FFFFFF 0000FF
+q1440.peer.double.first_released.rebound_3_times.second_reads	OK	0x00000000	-	format of the second DC same; first reads FFFF00; second: current=yes reads FFFF00 FFFF00; first again: FFFF00 FFFF00; SwapBuffers=yes window FFFF00 FFFF00
+q1440.peer.double.first_released.rebound_3_times.second_draws_the_left_half	OK	0x00000000	-	format of the second DC same; first reads FFFF00; second: current=yes reads FFFF00 FFFF00 draws, reads FFFFFF FFFF00; first again: FFFFFF FFFF00; SwapBuffers=yes window FFFFFF FFFF00
+q1440.peer.double.first_released.rebound_3_times.second_draws_all	OK	0x00000000	-	format of the second DC same; first reads FFFF00; second: current=yes reads FFFF00 FFFF00 draws, reads FFFFFF FFFFFF; first again: FFFFFF FFFFFF; SwapBuffers=yes window FFFFFF FFFFFF
+q1440.peer.double.first_released.rebound_3_times.second_draws_the_left_half_glFinish	OK	0x00000000	-	format of the second DC same; first reads FFFF00; second: current=yes reads FFFF00 FFFF00 draws, reads FFFFFF FFFF00; first again: FFFFFF FFFF00; SwapBuffers=yes window FFFFFF FFFF00
+q1440.peer.double.first_still_current.rebound_0_times.second_reads	OK	0x00000000	-	format of the second DC same; first reads FF0000; second: current=yes reads FF0000 FF0000; first again: FF0000 FF0000; SwapBuffers=yes window FF0000 FF0000
+q1440.peer.double.first_still_current.rebound_0_times.second_draws_the_left_half	OK	0x00000000	-	format of the second DC same; first reads FF0000; second: current=yes reads FF0000 FF0000 draws, reads FFFFFF FF0000; first again: FFFFFF FF0000; SwapBuffers=yes window FFFFFF FF0000
+q1440.peer.double.first_still_current.rebound_0_times.second_draws_all	OK	0x00000000	-	format of the second DC same; first reads FF0000; second: current=yes reads FF0000 FF0000 draws, reads FFFFFF FFFFFF; first again: FFFFFF FFFFFF; SwapBuffers=yes window FFFFFF FFFFFF
+q1440.peer.double.first_still_current.rebound_0_times.second_draws_the_left_half_glFinish	OK	0x00000000	-	format of the second DC same; first reads FF0000; second: current=yes reads FF0000 FF0000 draws, reads FFFFFF FF0000; first again: FFFFFF FF0000; SwapBuffers=yes window FFFFFF FF0000
+q1440.peer.double.first_still_current.rebound_1_times.second_reads	OK	0x00000000	-	format of the second DC same; first reads 00FF00; second: current=yes reads 00FF00 00FF00; first again: 00FF00 00FF00; SwapBuffers=yes window 00FF00 00FF00
+q1440.peer.double.first_still_current.rebound_1_times.second_draws_the_left_half	OK	0x00000000	-	format of the second DC same; first reads 00FF00; second: current=yes reads 00FF00 00FF00 draws, reads FFFFFF 00FF00; first again: FFFFFF 00FF00; SwapBuffers=yes window FFFFFF 00FF00
+q1440.peer.double.first_still_current.rebound_1_times.second_draws_all	OK	0x00000000	-	format of the second DC same; first reads 00FF00; second: current=yes reads 00FF00 00FF00 draws, reads FFFFFF FFFFFF; first again: FFFFFF FFFFFF; SwapBuffers=yes window FFFFFF FFFFFF
+q1440.peer.double.first_still_current.rebound_1_times.second_draws_the_left_half_glFinish	OK	0x00000000	-	format of the second DC same; first reads 00FF00; second: current=yes reads 00FF00 00FF00 draws, reads FFFFFF 00FF00; first again: FFFFFF 00FF00; SwapBuffers=yes window FFFFFF 00FF00
+q1440.peer.double.first_still_current.rebound_2_times.second_reads	OK	0x00000000	-	format of the second DC same; first reads 0000FF; second: current=yes reads 0000FF 0000FF; first again: 0000FF 0000FF; SwapBuffers=yes window 0000FF 0000FF
+q1440.peer.double.first_still_current.rebound_2_times.second_draws_the_left_half	OK	0x00000000	-	format of the second DC same; first reads 0000FF; second: current=yes reads 0000FF 0000FF draws, reads FFFFFF 0000FF; first again: FFFFFF 0000FF; SwapBuffers=yes window FFFFFF 0000FF
+q1440.peer.double.first_still_current.rebound_2_times.second_draws_all	OK	0x00000000	-	format of the second DC same; first reads 0000FF; second: current=yes reads 0000FF 0000FF draws, reads FFFFFF FFFFFF; first again: FFFFFF FFFFFF; SwapBuffers=yes window FFFFFF FFFFFF
+q1440.peer.double.first_still_current.rebound_2_times.second_draws_the_left_half_glFinish	OK	0x00000000	-	format of the second DC same; first reads 0000FF; second: current=yes reads 0000FF 0000FF draws, reads FFFFFF 0000FF; first again: FFFFFF 0000FF; SwapBuffers=yes window FFFFFF 0000FF
+q1440.peer.double.first_still_current.rebound_3_times.second_reads	OK	0x00000000	-	format of the second DC same; first reads FFFF00; second: current=yes reads FFFF00 FFFF00; first again: FFFF00 FFFF00; SwapBuffers=yes window FFFF00 FFFF00
+q1440.peer.double.first_still_current.rebound_3_times.second_draws_the_left_half	OK	0x00000000	-	format of the second DC same; first reads FFFF00; second: current=yes reads FFFF00 FFFF00 draws, reads FFFFFF FFFF00; first again: FFFFFF FFFF00; SwapBuffers=yes window FFFFFF FFFF00
+q1440.peer.double.first_still_current.rebound_3_times.second_draws_all	OK	0x00000000	-	format of the second DC same; first reads FFFF00; second: current=yes reads FFFF00 FFFF00 draws, reads FFFFFF FFFFFF; first again: FFFFFF FFFFFF; SwapBuffers=yes window FFFFFF FFFFFF
+q1440.peer.double.first_still_current.rebound_3_times.second_draws_the_left_half_glFinish	OK	0x00000000	-	format of the second DC same; first reads FFFF00; second: current=yes reads FFFF00 FFFF00 draws, reads FFFFFF FFFF00; first again: FFFFFF FFFF00; SwapBuffers=yes window FFFFFF FFFF00
+q1440.peer.single.first_released.rebound_0_times.second_reads	OK	0x00000000	-	format of the second DC same; first reads FF0000; second: current=yes reads FF0000 FF0000; first again: FF0000 FF0000; window FF0000 FF0000
+q1440.peer.single.first_released.rebound_0_times.second_draws_the_left_half	OK	0x00000000	-	format of the second DC same; first reads FF0000; second: current=yes reads FF0000 FF0000 draws, reads FFFFFF FF0000; first again: FFFFFF FF0000; window FFFFFF FF0000
+q1440.peer.single.first_released.rebound_0_times.second_draws_all	OK	0x00000000	-	format of the second DC same; first reads FF0000; second: current=yes reads FF0000 FF0000 draws, reads FFFFFF FFFFFF; first again: FFFFFF FFFFFF; window FFFFFF FFFFFF
+q1440.peer.single.first_released.rebound_0_times.second_draws_the_left_half_glFinish	OK	0x00000000	-	format of the second DC same; first reads FF0000; second: current=yes reads FF0000 FF0000 draws, reads FFFFFF FF0000; first again: FFFFFF FF0000; window FFFFFF FF0000
+q1440.peer.single.first_released.rebound_1_times.second_reads	OK	0x00000000	-	format of the second DC same; first reads 00FF00; second: current=yes reads 00FF00 00FF00; first again: 00FF00 00FF00; window 00FF00 00FF00
+q1440.peer.single.first_released.rebound_1_times.second_draws_the_left_half	OK	0x00000000	-	format of the second DC same; first reads 00FF00; second: current=yes reads 00FF00 00FF00 draws, reads FFFFFF 00FF00; first again: FFFFFF 00FF00; window FFFFFF 00FF00
+q1440.peer.single.first_released.rebound_1_times.second_draws_all	OK	0x00000000	-	format of the second DC same; first reads 00FF00; second: current=yes reads 00FF00 00FF00 draws, reads FFFFFF FFFFFF; first again: FFFFFF FFFFFF; window FFFFFF FFFFFF
+q1440.peer.single.first_released.rebound_1_times.second_draws_the_left_half_glFinish	OK	0x00000000	-	format of the second DC same; first reads 00FF00; second: current=yes reads 00FF00 00FF00 draws, reads FFFFFF 00FF00; first again: FFFFFF 00FF00; window FFFFFF 00FF00
+q1440.peer.single.first_released.rebound_2_times.second_reads	OK	0x00000000	-	format of the second DC same; first reads 0000FF; second: current=yes reads 0000FF 0000FF; first again: 0000FF 0000FF; window 0000FF 0000FF
+q1440.peer.single.first_released.rebound_2_times.second_draws_the_left_half	OK	0x00000000	-	format of the second DC same; first reads 0000FF; second: current=yes reads 0000FF 0000FF draws, reads FFFFFF 0000FF; first again: FFFFFF 0000FF; window FFFFFF 0000FF
+q1440.peer.single.first_released.rebound_2_times.second_draws_all	OK	0x00000000	-	format of the second DC same; first reads 0000FF; second: current=yes reads 0000FF 0000FF draws, reads FFFFFF FFFFFF; first again: FFFFFF FFFFFF; window FFFFFF FFFFFF
+q1440.peer.single.first_released.rebound_2_times.second_draws_the_left_half_glFinish	OK	0x00000000	-	format of the second DC same; first reads 0000FF; second: current=yes reads 0000FF 0000FF draws, reads FFFFFF 0000FF; first again: FFFFFF 0000FF; window FFFFFF 0000FF
+q1440.peer.single.first_released.rebound_3_times.second_reads	OK	0x00000000	-	format of the second DC same; first reads FFFF00; second: current=yes reads FFFF00 FFFF00; first again: FFFF00 FFFF00; window FFFF00 FFFF00
+q1440.peer.single.first_released.rebound_3_times.second_draws_the_left_half	OK	0x00000000	-	format of the second DC same; first reads FFFF00; second: current=yes reads FFFF00 FFFF00 draws, reads FFFFFF FFFF00; first again: FFFFFF FFFF00; window FFFFFF FFFF00
+q1440.peer.single.first_released.rebound_3_times.second_draws_all	OK	0x00000000	-	format of the second DC same; first reads FFFF00; second: current=yes reads FFFF00 FFFF00 draws, reads FFFFFF FFFFFF; first again: FFFFFF FFFFFF; window FFFFFF FFFFFF
+q1440.peer.single.first_released.rebound_3_times.second_draws_the_left_half_glFinish	OK	0x00000000	-	format of the second DC same; first reads FFFF00; second: current=yes reads FFFF00 FFFF00 draws, reads FFFFFF FFFF00; first again: FFFFFF FFFF00; window FFFFFF FFFF00
+q1440.peer.single.first_still_current.rebound_0_times.second_reads	OK	0x00000000	-	format of the second DC same; first reads FF0000; second: current=yes reads FF0000 FF0000; first again: FF0000 FF0000; window FF0000 FF0000
+q1440.peer.single.first_still_current.rebound_0_times.second_draws_the_left_half	OK	0x00000000	-	format of the second DC same; first reads FF0000; second: current=yes reads FF0000 FF0000 draws, reads FFFFFF FF0000; first again: FFFFFF FF0000; window FFFFFF FF0000
+q1440.peer.single.first_still_current.rebound_0_times.second_draws_all	OK	0x00000000	-	format of the second DC same; first reads FF0000; second: current=yes reads FF0000 FF0000 draws, reads FFFFFF FFFFFF; first again: FFFFFF FFFFFF; window FFFFFF FFFFFF
+q1440.peer.single.first_still_current.rebound_0_times.second_draws_the_left_half_glFinish	OK	0x00000000	-	format of the second DC same; first reads FF0000; second: current=yes reads FF0000 FF0000 draws, reads FFFFFF FF0000; first again: FFFFFF FF0000; window FFFFFF FF0000
+q1440.peer.single.first_still_current.rebound_1_times.second_reads	OK	0x00000000	-	format of the second DC same; first reads 00FF00; second: current=yes reads 00FF00 00FF00; first again: 00FF00 00FF00; window 00FF00 00FF00
+q1440.peer.single.first_still_current.rebound_1_times.second_draws_the_left_half	OK	0x00000000	-	format of the second DC same; first reads 00FF00; second: current=yes reads 00FF00 00FF00 draws, reads FFFFFF 00FF00; first again: FFFFFF 00FF00; window FFFFFF 00FF00
+q1440.peer.single.first_still_current.rebound_1_times.second_draws_all	OK	0x00000000	-	format of the second DC same; first reads 00FF00; second: current=yes reads 00FF00 00FF00 draws, reads FFFFFF FFFFFF; first again: FFFFFF FFFFFF; window FFFFFF FFFFFF
+q1440.peer.single.first_still_current.rebound_1_times.second_draws_the_left_half_glFinish	OK	0x00000000	-	format of the second DC same; first reads 00FF00; second: current=yes reads 00FF00 00FF00 draws, reads FFFFFF 00FF00; first again: FFFFFF 00FF00; window FFFFFF 00FF00
+q1440.peer.single.first_still_current.rebound_2_times.second_reads	OK	0x00000000	-	format of the second DC same; first reads 0000FF; second: current=yes reads 0000FF 0000FF; first again: 0000FF 0000FF; window 0000FF 0000FF
+q1440.peer.single.first_still_current.rebound_2_times.second_draws_the_left_half	OK	0x00000000	-	format of the second DC same; first reads 0000FF; second: current=yes reads 0000FF 0000FF draws, reads FFFFFF 0000FF; first again: FFFFFF 0000FF; window FFFFFF 0000FF
+q1440.peer.single.first_still_current.rebound_2_times.second_draws_all	OK	0x00000000	-	format of the second DC same; first reads 0000FF; second: current=yes reads 0000FF 0000FF draws, reads FFFFFF FFFFFF; first again: FFFFFF FFFFFF; window FFFFFF FFFFFF
+q1440.peer.single.first_still_current.rebound_2_times.second_draws_the_left_half_glFinish	OK	0x00000000	-	format of the second DC same; first reads 0000FF; second: current=yes reads 0000FF 0000FF draws, reads FFFFFF 0000FF; first again: FFFFFF 0000FF; window FFFFFF 0000FF
+q1440.peer.single.first_still_current.rebound_3_times.second_reads	OK	0x00000000	-	format of the second DC same; first reads FFFF00; second: current=yes reads FFFF00 FFFF00; first again: FFFF00 FFFF00; window FFFF00 FFFF00
+q1440.peer.single.first_still_current.rebound_3_times.second_draws_the_left_half	OK	0x00000000	-	format of the second DC same; first reads FFFF00; second: current=yes reads FFFF00 FFFF00 draws, reads FFFFFF FFFF00; first again: FFFFFF FFFF00; window FFFFFF FFFF00
+q1440.peer.single.first_still_current.rebound_3_times.second_draws_all	OK	0x00000000	-	format of the second DC same; first reads FFFF00; second: current=yes reads FFFF00 FFFF00 draws, reads FFFFFF FFFFFF; first again: FFFFFF FFFFFF; window FFFFFF FFFFFF
+q1440.peer.single.first_still_current.rebound_3_times.second_draws_the_left_half_glFinish	OK	0x00000000	-	format of the second DC same; first reads FFFF00; second: current=yes reads FFFF00 FFFF00 draws, reads FFFFFF FFFF00; first again: FFFFFF FFFF00; window FFFFFF FFFF00
+q1440.peer.second_context_made_before_the_first_draws	OK	0x00000000	-	 second: current=yes reads 000000 000000; second: current=yes reads FF0000 FF0000; second: current=yes reads FF0000 FF0000; first again: 00FF00 rebound: 00FF00
+q1440.peer.both_current_drawing_in_turn	OK	0x00000000	-	 second: current=yes reads 000000 000000 draws, reads FFFFFF 000000; first while the second is current: FF0000 FF0000 rebound: FF0000 FF0000 after its release, rebound: FF0000 FF0000
+q1440.peer.end	INFO	-	-	starts=1
+q1440.swap.same_DC	OK	0x00000000	-	 swap=1 window FF0000, back buffer FF0000; swap=1 window 0000FF, back buffer 0000FF;
+q1440.swap.another_DC_of_the_window	OK	0x00000000	-	 swap=1 window FF0000, back buffer FF0000; swap=1 window 0000FF, back buffer 0000FF;
+q1440.swap.same_DC.first_released	OK	0x00000000	-	 swap=1 window FF0000, back buffer FF0000; swap=1 window 0000FF, back buffer 0000FF;
+q1440.swap.same_DC.drawn_without_glFlush	OK	0x00000000	-	 swap=1 window 91B9D3, back buffer FF0000; swap=1 window FF0000, back buffer 0000FF;
+q1440.swap.own_thread	OK	0x00000000	-	 swap=1 window FF0000, back buffer FF0000; swap=1 window 0000FF, back buffer 0000FF;
+q1440.swap.end	INFO	-	-	starts=1
+q1440.names.dxgi.0	OK	0x00000000	-	"Microsoft Basic Render Driver" 1414:008C flags 0 dedicated 0 MB, system 0 MB, shared more than 0, outputs 1
+q1440.names.dxgi.1	OK	0x00000000	-	"Microsoft Basic Render Driver" 1414:008C flags 2 dedicated 0 MB, system 0 MB, shared more than 0, outputs 0
+q1440.names.EnumDisplayDevices.0	OK	0x00000000	-	\\.\DISPLAY1 "Microsoft Hyper-V Video" flags 5
+q1440.names.D3DKMTEnumAdapters2	OK	0x00000000	-	00000000 count 34 | C000000D "" "" "" "" sources 0 | C000000D "" "" "" "" sources 0 | C000000D "" "" "" "" sources 0 | C000000D "" "" "" "" sources 0 | C000000D "" "" "" "" sources 0 | C000000D "" "" "" "" sources 0 | C000000D "" "" "" "" sources 0 | C000000D "" "" "" "" sources 0 | C000000D "" "" "" "" sources 0 | C000000D "" "" "" "" sources 0 | C000000D "" "" "" "" sources 0 | C000000D "" "" "" "" sources 0 | C000000D "" "" "" "" sources 0 | C000000D "" "" "" "" sources 0 | C000000D "" "" "" "" sources 0 | C000000D "" "" "" "" sources 0
+q1440.names.registry	OK	0x00000000	-	 0000 "Microsoft Hyper-V Video"
+q1440.names.end	INFO	-	-	starts=1
+q1440.kmt.D3DKMTLock	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTLock2	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTUnlock	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTUnlock2	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTPresent	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTRender	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTQueryAllocationResidency	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTGetSharedPrimaryHandle	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTGetPresentHistory	OK	0x00000000	-	 zeros=C0000002 unknown_first=C0000002 unknown_first_two=C0000002 NULL=C0000002
+q1440.kmt.D3DKMTGetPresentQueueEvent	OK	0x00000000	-	 zeros=C0000005 unknown_first=C0000005 unknown_first_two=C0000005 NULL=C0000005
+q1440.kmt.D3DKMTGetDeviceState	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTGetContextSchedulingPriority	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTGetScanLine	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTWaitForVerticalBlankEvent	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTGetDisplayModeList	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTCheckOcclusion	OK	0x00000000	-	 zeros=C000000D unknown_first=C01E0006 unknown_first_two=C01E0006 NULL=C000000D
+q1440.kmt.D3DKMTCheckMonitorPowerState	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTGetMultisampleMethodList	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTCreateDevice	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTDestroyDevice	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTCreateContext	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTDestroyContext	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTDestroyAllocation	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTDestroyAllocation2	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTCreateAllocation	CRASH:C0000409	-	-	-
+q1440.kmt.D3DKMTOpenResource	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTEvict	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTMakeResident	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTReclaimAllocations	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTOfferAllocations	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTWaitForIdle	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTFlushHeapTransitions	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTCloseAdapter	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTQueryVideoMemoryInfo	OK	0x00000000	-	 zeros=C000000D unknown_first=C0000008 unknown_first_two=C0000008 NULL=C000000D
+q1440.kmt.D3DKMTQueryAdapterInfo	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTSubmitCommand	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTMapGpuVirtualAddress	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.D3DKMTGetResourcePresentPrivateDriverData	OK	0x00000000	-	 zeros=C000000D unknown_first=C000000D unknown_first_two=C000000D NULL=C000000D
+q1440.kmt.end	INFO	-	-	starts=2
+q1440.decoder.HAL.H264	OK	0x00000000	-	CreateDevice=00000000 service=00000000 guids=80004005,0 targets=80004005,85,NULL configurations=80004005,85,NULL CreateSurface=00000000 CreateVideoDecoder=80004005,NULL
+q1440.decoder.HAL.unknown_GUID	OK	0x00000000	-	CreateDevice=00000000 service=00000000 guids=80004005,0 targets=80004005,85,NULL configurations=80004005,85,NULL CreateSurface=00000000 CreateVideoDecoder=80004005,NULL
+q1440.decoder.NULLREF.H264	OK	0x00000000	-	CreateDevice=00000000 service=00000000 guids=80004005,0 targets=80004005,85,NULL configurations=80004005,85,NULL CreateSurface=8876086C plain surface=00000000 CreateVideoDecoder=80004005,NULL
+q1440.decoder.NULLREF.unknown_GUID	OK	0x00000000	-	CreateDevice=00000000 service=00000000 guids=80004005,0 targets=80004005,85,NULL configurations=80004005,85,NULL CreateSurface=8876086C plain surface=00000000 CreateVideoDecoder=80004005,NULL
+q1440.decoder.end	INFO	-	-	starts=5

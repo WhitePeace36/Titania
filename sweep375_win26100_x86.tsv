@@ -1,0 +1,239 @@
+#oracle v2 suite=q1440vol ptr=4 groups=4
+q1440.setup.setup	OK	0x00000000	-	diskpart=0 exfat_4K=1 exfat_128K=1 fat32_4K=1 fat32_64K=1 ntfs_small=1 exfat_small=1
+q1440.setup.end	INFO	-	-	starts=1
+q1440.info.ntfs_C	OK	0x00000000	-	 GetVolumeInformation=yes name=NTFS flags=3E72EFF longest=255 GetDiskFreeSpace=yes sectors=8 bytes=512 GetDriveType=3 class_3=00000000,8,200 class_4=00000000,7,20020 class_5=00000000,3E72EFF,FF,8 class_7=00000000,8,200 class_11=00000000,200,1000,1000,1000,B,0,0 alignment=yes logical=512 physical=4096
+q1440.info.exfat_4K	OK	0x00000000	-	 GetVolumeInformation=yes name=exFAT flags=20206 longest=255 GetDiskFreeSpace=yes sectors=8 bytes=512 GetDriveType=3 class_3=00000000,8,200 class_4=00000000,7,20120 class_5=00000000,20206,FF,A class_7=00000000,8,200 class_11=00000000,200,1000,1000,200,B,0,0 alignment=yes logical=512 physical=4096
+q1440.info.exfat_128K	OK	0x00000000	-	 GetVolumeInformation=yes name=exFAT flags=20206 longest=255 GetDiskFreeSpace=yes sectors=256 bytes=512 GetDriveType=3 class_3=00000000,100,200 class_4=00000000,7,20120 class_5=00000000,20206,FF,A class_7=00000000,100,200 class_11=00000000,200,1000,1000,200,B,0,0 alignment=yes logical=512 physical=4096
+q1440.info.fat32_4K	OK	0x00000000	-	 GetVolumeInformation=yes name=FAT32 flags=20206 longest=255 GetDiskFreeSpace=yes sectors=8 bytes=512 GetDriveType=3 class_3=00000000,8,200 class_4=00000000,7,20120 class_5=00000000,20206,FF,A class_7=00000000,8,200 class_11=00000000,200,1000,1000,200,B,0,0 alignment=yes logical=512 physical=4096
+q1440.info.fat32_64K	OK	0x00000000	-	 GetVolumeInformation=yes name=FAT32 flags=20206 longest=255 GetDiskFreeSpace=yes sectors=128 bytes=512 GetDriveType=3 class_3=00000000,80,200 class_4=00000000,7,20120 class_5=00000000,20206,FF,A class_7=00000000,80,200 class_11=00000000,200,1000,1000,200,B,0,0 alignment=yes logical=512 physical=4096
+q1440.info.ntfs_small	OK	0x00000000	-	 GetVolumeInformation=yes name=NTFS flags=3E72EFF longest=255 GetDiskFreeSpace=yes sectors=8 bytes=512 GetDriveType=3 class_3=00000000,8,200 class_4=00000000,7,20120 class_5=00000000,3E72EFF,FF,8 class_7=00000000,8,200 class_11=00000000,200,1000,1000,1000,B,0,0 alignment=yes logical=512 physical=4096
+q1440.info.exfat_small	OK	0x00000000	-	 GetVolumeInformation=yes name=exFAT flags=20206 longest=255 GetDiskFreeSpace=yes sectors=8 bytes=512 GetDriveType=3 class_3=00000000,8,200 class_4=00000000,7,20120 class_5=00000000,20206,FF,A class_7=00000000,8,200 class_11=00000000,200,1000,1000,200,B,0,0 alignment=yes logical=512 physical=4096
+q1440.info.end	INFO	-	-	starts=1
+q1440.ops.CreateHardLink.ntfs_C	OK	0x00000000	-	 CreateHardLink=yes Nt=00000000
+q1440.ops.CreateHardLink.exfat_4K	OK	0x00000000	-	 CreateHardLink=no/1 Nt=C0000010
+q1440.ops.CreateHardLink.exfat_128K	OK	0x00000000	-	 CreateHardLink=no/1 Nt=C0000010
+q1440.ops.CreateHardLink.fat32_4K	OK	0x00000000	-	 CreateHardLink=no/1 Nt=C0000010
+q1440.ops.CreateHardLink.fat32_64K	OK	0x00000000	-	 CreateHardLink=no/1 Nt=C0000010
+q1440.ops.CreateSymbolicLink.file.ntfs_C	OK	0x00000000	-	 CreateSymbolicLink=yes open=yes/0
+q1440.ops.CreateSymbolicLink.file.exfat_4K	OK	0x00000000	-	 CreateSymbolicLink=no/1 open=no/2
+q1440.ops.CreateSymbolicLink.file.exfat_128K	OK	0x00000000	-	 CreateSymbolicLink=no/1 open=no/2
+q1440.ops.CreateSymbolicLink.file.fat32_4K	OK	0x00000000	-	 CreateSymbolicLink=no/1 open=no/2
+q1440.ops.CreateSymbolicLink.file.fat32_64K	OK	0x00000000	-	 CreateSymbolicLink=no/1 open=no/2
+q1440.ops.CreateSymbolicLink.folder.ntfs_C	OK	0x00000000	-	 CreateSymbolicLink=yes attributes=410
+q1440.ops.CreateSymbolicLink.folder.exfat_4K	OK	0x00000000	-	 CreateSymbolicLink=no/1 attributes=FFFFFFFF
+q1440.ops.CreateSymbolicLink.folder.exfat_128K	OK	0x00000000	-	 CreateSymbolicLink=no/1 attributes=FFFFFFFF
+q1440.ops.CreateSymbolicLink.folder.fat32_4K	OK	0x00000000	-	 CreateSymbolicLink=no/1 attributes=FFFFFFFF
+q1440.ops.CreateSymbolicLink.folder.fat32_64K	OK	0x00000000	-	 CreateSymbolicLink=no/1 attributes=FFFFFFFF
+q1440.ops.CreateSymbolicLink.unprivileged_flag.ntfs_C	OK	0x00000000	-	 CreateSymbolicLink=yes
+q1440.ops.CreateSymbolicLink.unprivileged_flag.exfat_4K	OK	0x00000000	-	 CreateSymbolicLink=no/1
+q1440.ops.CreateSymbolicLink.unprivileged_flag.exfat_128K	OK	0x00000000	-	 CreateSymbolicLink=no/1
+q1440.ops.CreateSymbolicLink.unprivileged_flag.fat32_4K	OK	0x00000000	-	 CreateSymbolicLink=no/1
+q1440.ops.CreateSymbolicLink.unprivileged_flag.fat32_64K	OK	0x00000000	-	 CreateSymbolicLink=no/1
+q1440.ops.stream.ntfs_C	OK	0x00000000	-	 f:s.CREATE_ALWAYS=yes/0 CREATE_NEW=yes/0 OPEN_ALWAYS=yes/0 OPEN_EXISTING=no/2 f::$DATA=yes/0 Zone.Identifier=yes/0 GetFileAttributes(f:s)=yes DeleteFile(f:s)=yes
+q1440.ops.stream.exfat_4K	OK	0x00000000	-	 f:s.CREATE_ALWAYS=no/123 CREATE_NEW=no/123 OPEN_ALWAYS=no/123 OPEN_EXISTING=no/123 f::$DATA=no/123 Zone.Identifier=no/123 GetFileAttributes(f:s)=no/123 DeleteFile(f:s)=no/123
+q1440.ops.stream.exfat_128K	OK	0x00000000	-	 f:s.CREATE_ALWAYS=no/123 CREATE_NEW=no/123 OPEN_ALWAYS=no/123 OPEN_EXISTING=no/123 f::$DATA=no/123 Zone.Identifier=no/123 GetFileAttributes(f:s)=no/123 DeleteFile(f:s)=no/123
+q1440.ops.stream.fat32_4K	OK	0x00000000	-	 f:s.CREATE_ALWAYS=no/123 CREATE_NEW=no/123 OPEN_ALWAYS=no/123 OPEN_EXISTING=no/123 f::$DATA=no/123 Zone.Identifier=no/123 GetFileAttributes(f:s)=no/123 DeleteFile(f:s)=no/123
+q1440.ops.stream.fat32_64K	OK	0x00000000	-	 f:s.CREATE_ALWAYS=no/123 CREATE_NEW=no/123 OPEN_ALWAYS=no/123 OPEN_EXISTING=no/123 f::$DATA=no/123 Zone.Identifier=no/123 GetFileAttributes(f:s)=no/123 DeleteFile(f:s)=no/123
+q1440.ops.DACL.ntfs_C	OK	0x00000000	-	 SetFileSecurity(DACL)=yes SetFileSecurity(OWNER)=no/1307 GetFileSecurity(DACL)=yes bytes=few control=8004 DACL there GetFileSecurity(OWNER)=yes CreateFile_with_DACL=1 GetEffective: read=1
+q1440.ops.DACL.exfat_4K	OK	0x00000000	-	 SetFileSecurity(DACL)=yes SetFileSecurity(OWNER)=yes GetFileSecurity(DACL)=yes bytes=few control=8004 DACL NULL GetFileSecurity(OWNER)=yes CreateFile_with_DACL=1 GetEffective: read=1
+q1440.ops.DACL.exfat_128K	OK	0x00000000	-	 SetFileSecurity(DACL)=yes SetFileSecurity(OWNER)=yes GetFileSecurity(DACL)=yes bytes=few control=8004 DACL NULL GetFileSecurity(OWNER)=yes CreateFile_with_DACL=1 GetEffective: read=1
+q1440.ops.DACL.fat32_4K	OK	0x00000000	-	 SetFileSecurity(DACL)=yes SetFileSecurity(OWNER)=yes GetFileSecurity(DACL)=yes bytes=few control=8004 DACL NULL GetFileSecurity(OWNER)=yes CreateFile_with_DACL=1 GetEffective: read=1
+q1440.ops.DACL.fat32_64K	OK	0x00000000	-	 SetFileSecurity(DACL)=yes SetFileSecurity(OWNER)=yes GetFileSecurity(DACL)=yes bytes=few control=8004 DACL NULL GetFileSecurity(OWNER)=yes CreateFile_with_DACL=1 GetEffective: read=1
+q1440.ops.sparse.ntfs_C	OK	0x00000000	-	 SET_SPARSE=yes QUERY_ALLOCATED_RANGES=yes attributes=220
+q1440.ops.sparse.exfat_4K	OK	0x00000000	-	 SET_SPARSE=no/1 QUERY_ALLOCATED_RANGES=no/1 attributes=20
+q1440.ops.sparse.exfat_128K	OK	0x00000000	-	 SET_SPARSE=no/1 QUERY_ALLOCATED_RANGES=no/1 attributes=20
+q1440.ops.sparse.fat32_4K	OK	0x00000000	-	 SET_SPARSE=no/1 QUERY_ALLOCATED_RANGES=no/1 attributes=20
+q1440.ops.sparse.fat32_64K	OK	0x00000000	-	 SET_SPARSE=no/1 QUERY_ALLOCATED_RANGES=no/1 attributes=20
+q1440.ops.compression.ntfs_C	OK	0x00000000	-	 SET_COMPRESSION=yes GET_COMPRESSION=yes GetCompressedFileSize=yes
+q1440.ops.compression.exfat_4K	OK	0x00000000	-	 SET_COMPRESSION=no/1 GET_COMPRESSION=no/1 GetCompressedFileSize=yes
+q1440.ops.compression.exfat_128K	OK	0x00000000	-	 SET_COMPRESSION=no/1 GET_COMPRESSION=no/1 GetCompressedFileSize=yes
+q1440.ops.compression.fat32_4K	OK	0x00000000	-	 SET_COMPRESSION=no/1 GET_COMPRESSION=no/1 GetCompressedFileSize=yes
+q1440.ops.compression.fat32_64K	OK	0x00000000	-	 SET_COMPRESSION=no/1 GET_COMPRESSION=no/1 GetCompressedFileSize=yes
+q1440.ops.reparse_point.ntfs_C	OK	0x00000000	-	 GET_REPARSE_POINT=no/4390 SET_REPARSE_POINT=yes GET_NTFS_VOLUME_DATA=yes READ_FILE_USN_DATA=yes CREATE_OR_GET_OBJECT_ID=yes REQUEST_OPLOCK=no/300
+q1440.ops.reparse_point.exfat_4K	OK	0x00000000	-	 GET_REPARSE_POINT=no/1 SET_REPARSE_POINT=no/1 GET_NTFS_VOLUME_DATA=no/1 READ_FILE_USN_DATA=no/1 CREATE_OR_GET_OBJECT_ID=no/1 REQUEST_OPLOCK=no/300
+q1440.ops.reparse_point.exfat_128K	OK	0x00000000	-	 GET_REPARSE_POINT=no/1 SET_REPARSE_POINT=no/1 GET_NTFS_VOLUME_DATA=no/1 READ_FILE_USN_DATA=no/1 CREATE_OR_GET_OBJECT_ID=no/1 REQUEST_OPLOCK=no/300
+q1440.ops.reparse_point.fat32_4K	OK	0x00000000	-	 GET_REPARSE_POINT=no/1 SET_REPARSE_POINT=no/1 GET_NTFS_VOLUME_DATA=no/1 READ_FILE_USN_DATA=no/1 CREATE_OR_GET_OBJECT_ID=no/1 REQUEST_OPLOCK=no/300
+q1440.ops.reparse_point.fat32_64K	OK	0x00000000	-	 GET_REPARSE_POINT=no/1 SET_REPARSE_POINT=no/1 GET_NTFS_VOLUME_DATA=no/1 READ_FILE_USN_DATA=no/1 CREATE_OR_GET_OBJECT_ID=no/1 REQUEST_OPLOCK=no/300
+q1440.ops.zero_data.ntfs_C	OK	0x00000000	-	 SET_ZERO_DATA=yes read=10 31000036
+q1440.ops.zero_data.exfat_4K	OK	0x00000000	-	 SET_ZERO_DATA=no/1 read=10 31323536
+q1440.ops.zero_data.exfat_128K	OK	0x00000000	-	 SET_ZERO_DATA=no/1 read=10 31323536
+q1440.ops.zero_data.fat32_4K	OK	0x00000000	-	 SET_ZERO_DATA=no/1 read=10 31323536
+q1440.ops.zero_data.fat32_64K	OK	0x00000000	-	 SET_ZERO_DATA=no/1 read=10 31323536
+q1440.ops.valid_data.ntfs_C	OK	0x00000000	-	 SetEndOfFile=yes SetFileValidData=no/1314 read=10 00
+q1440.ops.valid_data.exfat_4K	OK	0x00000000	-	 SetEndOfFile=yes SetFileValidData=no/87 read=10 00
+q1440.ops.valid_data.exfat_128K	OK	0x00000000	-	 SetEndOfFile=yes SetFileValidData=no/87 read=10 00
+q1440.ops.valid_data.fat32_4K	OK	0x00000000	-	 SetEndOfFile=yes SetFileValidData=no/87 read=10 00
+q1440.ops.valid_data.fat32_64K	OK	0x00000000	-	 SetEndOfFile=yes SetFileValidData=no/87 read=10 00
+q1440.ops.EncryptFile.ntfs_C	OK	0x00000000	-	 EncryptFile=yes FileEncryptionStatus=yes status=1
+q1440.ops.EncryptFile.exfat_4K	OK	0x00000000	-	 EncryptFile=yes FileEncryptionStatus=yes status=1
+q1440.ops.EncryptFile.exfat_128K	OK	0x00000000	-	 EncryptFile=yes FileEncryptionStatus=yes status=1
+q1440.ops.EncryptFile.fat32_4K	OK	0x00000000	-	 EncryptFile=yes FileEncryptionStatus=yes status=1
+q1440.ops.EncryptFile.fat32_64K	OK	0x00000000	-	 EncryptFile=yes FileEncryptionStatus=yes status=1
+q1440.ops.attributes.ntfs_C	OK	0x00000000	-	 new=20 1:1/0=1 2:1/0=2 4:1/0=4 20:1/0=20 80:1/0=80 100:1/0=100 800:1/0=80 1000:1/0=1000 2000:1/0=2000 4000:1/0=80 200:1/0=80 80000:1/0=80000 100000:1/0=100000 folder=13
+q1440.ops.attributes.exfat_4K	OK	0x00000000	-	 new=20 1:1/0=1 2:1/0=2 4:1/0=4 20:1/0=20 80:1/0=80 100:1/0=100 800:1/0=80 1000:1/0=80 2000:1/0=80 4000:1/0=80 200:1/0=80 80000:1/0=80 100000:1/0=80 folder=13
+q1440.ops.attributes.exfat_128K	OK	0x00000000	-	 new=20 1:1/0=1 2:1/0=2 4:1/0=4 20:1/0=20 80:1/0=80 100:1/0=100 800:1/0=80 1000:1/0=80 2000:1/0=80 4000:1/0=80 200:1/0=80 80000:1/0=80 100000:1/0=80 folder=13
+q1440.ops.attributes.fat32_4K	OK	0x00000000	-	 new=20 1:1/0=1 2:1/0=2 4:1/0=4 20:1/0=20 80:1/0=80 100:1/0=100 800:1/0=80 1000:1/0=80 2000:1/0=80 4000:1/0=80 200:1/0=80 80000:1/0=80 100000:1/0=80 folder=13
+q1440.ops.attributes.fat32_64K	OK	0x00000000	-	 new=20 1:1/0=1 2:1/0=2 4:1/0=4 20:1/0=20 80:1/0=80 100:1/0=100 800:1/0=80 1000:1/0=80 2000:1/0=80 4000:1/0=80 200:1/0=80 80000:1/0=80 100000:1/0=80 folder=13
+q1440.ops.times.ntfs_C	OK	0x00000000	-	 SetFileTime=yes difference created=0 read=0 written=0 opened again created=0 read=0 written=0 SetFileTime(1601)=yes written=5F5E100
+q1440.ops.times.exfat_4K	OK	0x00000000	-	 SetFileTime=yes difference created=-34567 read=18765433 written=18765433 opened again created=-34567 read=18765433 written=18765433 SetFileTime(1601)=no/87 written=1DA498AEEB4ED00
+q1440.ops.times.exfat_128K	OK	0x00000000	-	 SetFileTime=yes difference created=-34567 read=18765433 written=18765433 opened again created=-34567 read=18765433 written=18765433 SetFileTime(1601)=no/87 written=1DA498AEEB4ED00
+q1440.ops.times.fat32_4K	OK	0x00000000	-	 SetFileTime=yes difference created=-34567 read=-768001234567 written=18765433 opened again created=-34567 read=-768001234567 written=18765433 SetFileTime(1601)=no/87 written=1DA498AEEB4ED00
+q1440.ops.times.fat32_64K	OK	0x00000000	-	 SetFileTime=yes difference created=-34567 read=-768001234567 written=18765433 opened again created=-34567 read=-768001234567 written=18765433 SetFileTime(1601)=no/87 written=1DA498AEEB4ED00
+q1440.ops.case.ntfs_C	OK	0x00000000	-	 MoveFile(FILE.TXT)=yes name=FILE.TXT CREATE_ALWAYS(File.Txt)=yes/183 name=FILE.TXT short= short=ALONGN~1.TEX by_short=1
+q1440.ops.case.exfat_4K	OK	0x00000000	-	 MoveFile(FILE.TXT)=yes name=file.txt CREATE_ALWAYS(File.Txt)=yes/183 name=file.txt short= short= by_short=0
+q1440.ops.case.exfat_128K	OK	0x00000000	-	 MoveFile(FILE.TXT)=yes name=file.txt CREATE_ALWAYS(File.Txt)=yes/183 name=file.txt short= short= by_short=0
+q1440.ops.case.fat32_4K	OK	0x00000000	-	 MoveFile(FILE.TXT)=yes name=file.txt CREATE_ALWAYS(File.Txt)=yes/183 name=file.txt short= short=ALONGN~1.TEX by_short=1
+q1440.ops.case.fat32_64K	OK	0x00000000	-	 MoveFile(FILE.TXT)=yes name=file.txt CREATE_ALWAYS(File.Txt)=yes/183 name=file.txt short= short=ALONGN~1.TEX by_short=1
+q1440.ops.names.ntfs_C	OK	0x00000000	-	 0:1 1:1 2:1 3:1 4:1 5:1 6:1 254_characters:1/0 255_characters:1/0 256_characters:1/0
+q1440.ops.names.exfat_4K	OK	0x00000000	-	 0:1 1:1 2:1 3:1 4:1 5:1 6:1 254_characters:1/0 255_characters:1/0 256_characters:0/123
+q1440.ops.names.exfat_128K	OK	0x00000000	-	 0:1 1:1 2:1 3:1 4:1 5:1 6:1 254_characters:1/0 255_characters:1/0 256_characters:0/123
+q1440.ops.names.fat32_4K	OK	0x00000000	-	 0:1 1:1 2:1 3:1 4:1 5:1 6:1 254_characters:1/0 255_characters:1/0 256_characters:0/123
+q1440.ops.names.fat32_64K	OK	0x00000000	-	 0:1 1:1 2:1 3:1 4:1 5:1 6:1 254_characters:1/0 255_characters:1/0 256_characters:0/123
+q1440.ops.4_GiB.ntfs_C	TIMEOUT	-	-	-
+q1440.ops.4_GiB.exfat_4K	OK	0x00000000	-	 pointer_4G-1=yes pointer_4G=yes SetEndOfFile_4G=no/112 WriteFile_at_4G=no/112 class_20_4G-1=C000007F class_20_4G=C000007F class_19_4G=C000007F
+q1440.ops.4_GiB.exfat_128K	OK	0x00000000	-	 pointer_4G-1=yes pointer_4G=yes SetEndOfFile_4G=no/112 WriteFile_at_4G=no/112 class_20_4G-1=C000007F class_20_4G=C000007F class_19_4G=C000007F
+q1440.ops.4_GiB.fat32_4K	OK	0x00000000	-	 pointer_4G-1=yes pointer_4G=yes SetEndOfFile_4G=no/112 WriteFile_at_4G=no/112 class_20_4G-1=C000007F class_20_4G=C000007F class_19_4G=C000007F
+q1440.ops.4_GiB.fat32_64K	OK	0x00000000	-	 pointer_4G-1=yes SetEndOfFile_4G-1=yes pointer_4G=yes SetEndOfFile_4G=no/112 WriteFile_at_4G=no/112 class_20_4G-1=00000000 class_20_4G=C000007F class_19_4G=C000007F
+q1440.ops.ids.ntfs_C	OK	0x00000000	-	 GetFileInformationByHandle=yes links=1 index=given FileIdInfo=yes id=given after_rename the same OpenFileById=1/0
+q1440.ops.ids.exfat_4K	OK	0x00000000	-	 GetFileInformationByHandle=yes links=1 index=given FileIdInfo=no/87 id=0 after_rename the same OpenFileById=0/1
+q1440.ops.ids.exfat_128K	OK	0x00000000	-	 GetFileInformationByHandle=yes links=1 index=given FileIdInfo=no/87 id=0 after_rename the same OpenFileById=0/1
+q1440.ops.ids.fat32_4K	OK	0x00000000	-	 GetFileInformationByHandle=yes links=1 index=given FileIdInfo=no/87 id=0 after_rename the same OpenFileById=0/1
+q1440.ops.ids.fat32_64K	OK	0x00000000	-	 GetFileInformationByHandle=yes links=1 index=given FileIdInfo=no/87 id=0 after_rename the same OpenFileById=0/1
+q1440.ops.ReplaceFile.ntfs_C	OK	0x00000000	-	 ReplaceFile=yes
+q1440.ops.ReplaceFile.exfat_4K	OK	0x00000000	-	 ReplaceFile=yes
+q1440.ops.ReplaceFile.exfat_128K	OK	0x00000000	-	 ReplaceFile=yes
+q1440.ops.ReplaceFile.fat32_4K	OK	0x00000000	-	 ReplaceFile=yes
+q1440.ops.ReplaceFile.fat32_64K	OK	0x00000000	-	 ReplaceFile=yes
+q1440.ops.case_sensitive_folder.ntfs_C	OK	0x00000000	-	 open=1 class_71=00000000
+q1440.ops.case_sensitive_folder.exfat_4K	OK	0x00000000	-	 open=1 class_71=C000000D
+q1440.ops.case_sensitive_folder.exfat_128K	OK	0x00000000	-	 open=1 class_71=C000000D
+q1440.ops.case_sensitive_folder.fat32_4K	OK	0x00000000	-	 open=1 class_71=C000000D
+q1440.ops.case_sensitive_folder.fat32_64K	OK	0x00000000	-	 open=1 class_71=C000000D
+q1440.ops.POSIX_delete.ntfs_C	OK	0x00000000	-	 class_64=00000000 afterwards attributes=FFFFFFFF/0
+q1440.ops.POSIX_delete.exfat_4K	OK	0x00000000	-	 class_64=C000000D afterwards attributes=20/0
+q1440.ops.POSIX_delete.exfat_128K	OK	0x00000000	-	 class_64=C000000D afterwards attributes=20/0
+q1440.ops.POSIX_delete.fat32_4K	OK	0x00000000	-	 class_64=C000000D afterwards attributes=20/0
+q1440.ops.POSIX_delete.fat32_64K	OK	0x00000000	-	 class_64=C000000D afterwards attributes=20/0
+q1440.ops.delete_open_file.ntfs_C	OK	0x00000000	-	 DeleteFile=yes afterwards attributes=FFFFFFFF/0 CREATE_NEW=yes/0
+q1440.ops.delete_open_file.exfat_4K	OK	0x00000000	-	 DeleteFile=yes afterwards attributes=FFFFFFFF/0 CREATE_NEW=no/5
+q1440.ops.delete_open_file.exfat_128K	OK	0x00000000	-	 DeleteFile=yes afterwards attributes=FFFFFFFF/0 CREATE_NEW=no/5
+q1440.ops.delete_open_file.fat32_4K	OK	0x00000000	-	 DeleteFile=yes afterwards attributes=FFFFFFFF/0 CREATE_NEW=no/5
+q1440.ops.delete_open_file.fat32_64K	OK	0x00000000	-	 DeleteFile=yes afterwards attributes=FFFFFFFF/0 CREATE_NEW=no/5
+q1440.ops.rename_over_open_file.ntfs_C	OK	0x00000000	-	 MoveFileEx(REPLACE)=no/5
+q1440.ops.rename_over_open_file.exfat_4K	OK	0x00000000	-	 MoveFileEx(REPLACE)=no/5
+q1440.ops.rename_over_open_file.exfat_128K	OK	0x00000000	-	 MoveFileEx(REPLACE)=no/5
+q1440.ops.rename_over_open_file.fat32_4K	OK	0x00000000	-	 MoveFileEx(REPLACE)=no/5
+q1440.ops.rename_over_open_file.fat32_64K	OK	0x00000000	-	 MoveFileEx(REPLACE)=no/5
+q1440.ops.EA.ntfs_C	OK	0x00000000	-	 NtQueryEaFile=C0000052 NtSetEaFile=00000000
+q1440.ops.EA.exfat_4K	OK	0x00000000	-	 NtQueryEaFile=C0000010 NtSetEaFile=C0000010
+q1440.ops.EA.exfat_128K	OK	0x00000000	-	 NtQueryEaFile=C0000010 NtSetEaFile=C0000010
+q1440.ops.EA.fat32_4K	OK	0x00000000	-	 NtQueryEaFile=C0000010 NtSetEaFile=C0000010
+q1440.ops.EA.fat32_64K	OK	0x00000000	-	 NtQueryEaFile=C0000010 NtSetEaFile=C0000010
+q1440.ops.MoveFileEx.ntfs_C	OK	0x00000000	-	 WRITE_THROUGH=yes from_C=yes folder_from_C.COPY_ALLOWED=yes
+q1440.ops.MoveFileEx.exfat_4K	OK	0x00000000	-	 WRITE_THROUGH=yes from_C=no/17 from_C.COPY_ALLOWED=yes folder_from_C.COPY_ALLOWED=no/5
+q1440.ops.MoveFileEx.exfat_128K	OK	0x00000000	-	 WRITE_THROUGH=yes from_C=no/17 from_C.COPY_ALLOWED=yes folder_from_C.COPY_ALLOWED=no/5
+q1440.ops.MoveFileEx.fat32_4K	OK	0x00000000	-	 WRITE_THROUGH=yes from_C=no/17 from_C.COPY_ALLOWED=yes folder_from_C.COPY_ALLOWED=no/5
+q1440.ops.MoveFileEx.fat32_64K	OK	0x00000000	-	 WRITE_THROUGH=yes from_C=no/17 from_C.COPY_ALLOWED=yes folder_from_C.COPY_ALLOWED=no/5
+q1440.ops.volume_label_name.ntfs_C	OK	0x00000000	-	 GetVolumePathName=yes - final=1 GetVolumeNameForVolumeMountPoint=yes FlushFileBuffers(read_only)=no/5
+q1440.ops.volume_label_name.exfat_4K	OK	0x00000000	-	 GetVolumePathName=yes Q:\ final=1 GetVolumeNameForVolumeMountPoint=yes FlushFileBuffers(read_only)=no/5
+q1440.ops.volume_label_name.exfat_128K	OK	0x00000000	-	 GetVolumePathName=yes R:\ final=1 GetVolumeNameForVolumeMountPoint=yes FlushFileBuffers(read_only)=no/5
+q1440.ops.volume_label_name.fat32_4K	OK	0x00000000	-	 GetVolumePathName=yes S:\ final=1 GetVolumeNameForVolumeMountPoint=yes FlushFileBuffers(read_only)=no/5
+q1440.ops.volume_label_name.fat32_64K	OK	0x00000000	-	 GetVolumePathName=yes T:\ final=1 GetVolumeNameForVolumeMountPoint=yes FlushFileBuffers(read_only)=no/5
+q1440.ops.FindFirstStream.ntfs_C	OK	0x00000000	-	 FindFirstStream=1/0 ::$DATA
+q1440.ops.FindFirstStream.exfat_4K	OK	0x00000000	-	 FindFirstStream=0/87 
+q1440.ops.FindFirstStream.exfat_128K	OK	0x00000000	-	 FindFirstStream=0/87 
+q1440.ops.FindFirstStream.fat32_4K	OK	0x00000000	-	 FindFirstStream=0/87 
+q1440.ops.FindFirstStream.fat32_64K	OK	0x00000000	-	 FindFirstStream=0/87 
+q1440.ops.CopyFile_with_stream_to.ntfs_C	OK	0x00000000	-	 CopyFile=yes CopyFileEx=yes stream_there=yes/0
+q1440.ops.CopyFile_with_stream_to.exfat_4K	OK	0x00000000	-	 CopyFile=yes CopyFileEx=yes stream_there=no/123
+q1440.ops.CopyFile_with_stream_to.exfat_128K	OK	0x00000000	-	 CopyFile=yes CopyFileEx=yes stream_there=no/123
+q1440.ops.CopyFile_with_stream_to.fat32_4K	OK	0x00000000	-	 CopyFile=yes CopyFileEx=yes stream_there=no/123
+q1440.ops.CopyFile_with_stream_to.fat32_64K	OK	0x00000000	-	 CopyFile=yes CopyFileEx=yes stream_there=no/123
+q1440.ops.end	INFO	-	-	starts=2
+q1440.full.ntfs_small.echo x>new	OK	0x00000000	-	[nothing free] exit=0 prints:  files: big.bin=60000 new=3 old.txt=3
+q1440.full.ntfs_small.echo x>>old.txt	OK	0x00000000	-	[nothing free] exit=0 prints:  files: big.bin=60000 old.txt=6
+q1440.full.ntfs_small.for /l %i in (1,1,3000) do @echo a line of some length for the full disk>>new	OK	0x00000000	-	[a few KB free] exit=0 prints: There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough  files: big.bin=60000 new=16359 old.txt=3
+q1440.full.ntfs_small.type big.bin>new	OK	0x00000000	-	[a few KB free] exit=1 prints: There is not enough space on the disk.<CR><LF> files: big.bin=60000 new=16384 old.txt=3
+q1440.full.ntfs_small.type big.bin>>old.txt	OK	0x00000000	-	[a few KB free] exit=1 prints: There is not enough space on the disk.<CR><LF> files: big.bin=60000 old.txt=16355
+q1440.full.ntfs_small.dir /s %windir%\Logs %windir%\Fonts %windir%\INF>new	OK	0x00000000	-	[a few KB free] exit=255 prints: There is not enough space on the disk.<CR><LF> files: big.bin=60000 new=16338 old.txt=3
+q1440.full.ntfs_small.set>new	OK	0x00000000	-	[a few KB free] exit=0 prints:  files: big.bin=60000 new=9258 old.txt=3
+q1440.full.ntfs_small.copy /b big.bin new	OK	0x00000000	-	[a few KB free] exit=1 prints: There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: big.bin=60000 old.txt=3
+q1440.full.ntfs_small.copy /b big.bin old.txt	OK	0x00000000	-	[a few KB free] exit=1 prints: There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: big.bin=60000
+q1440.full.ntfs_small.copy /y /b big.bin old.txt	OK	0x00000000	-	[a few KB free] exit=1 prints: There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: big.bin=60000
+q1440.full.ntfs_small.copy /b big.bin+big.bin new	OK	0x00000000	-	[a few KB free] exit=1 prints: big.bin<CR><LF>There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: big.bin=60000 old.txt=3
+q1440.full.ntfs_small.copy /b old.txt+big.bin new	OK	0x00000000	-	[a few KB free] exit=1 prints: old.txt<CR><LF>big.bin<CR><LF>There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: big.bin=60000 old.txt=3
+q1440.full.ntfs_small.copy /y /b old.txt+big.bin	OK	0x00000000	-	[a few KB free] exit=1 prints: old.txt<CR><LF>big.bin<CR><LF>There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: big.bin=60000
+q1440.full.ntfs_small.copy /a big.bin new	OK	0x00000000	-	[a few KB free] exit=1 prints: There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: big.bin=60000 old.txt=3
+q1440.full.ntfs_small.copy /b *.bin new	OK	0x00000000	-	[a few KB free] exit=1 prints: big.bin<CR><LF>There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: big.bin=60000 old.txt=3
+q1440.full.ntfs_small.move big.bin new	OK	0x00000000	-	[a few KB free] exit=0 prints:         1 file(s) moved.<CR><LF> files: new=60000 old.txt=3
+q1440.full.ntfs_small.move @C\big.bin .	OK	0x00000000	-	[a few KB free] exit=1 prints: There is not enough space on the disk.<CR><LF>        0 file(s) moved.<CR><LF> files: old.txt=3
+q1440.full.ntfs_small.copy /b @C\big.bin new	OK	0x00000000	-	[a few KB free] exit=1 prints: There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: old.txt=3
+q1440.full.ntfs_small.copy /b @C\big.bin+@C\big.bin new	OK	0x00000000	-	[a few KB free] exit=1 prints: C:\Users\RUNNER~1\AppData\Local\Temp\q1440_8012_176609\v0\big.bin<CR><LF>There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: old.txt=3
+q1440.full.ntfs_small.copy @C\*.bin .	OK	0x00000000	-	[a few KB free] exit=1 prints: C:\Users\RUNNER~1\AppData\Local\Temp\q1440_8012_176609\v0\big.bin<CR><LF>There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: old.txt=3
+q1440.full.ntfs_small.xcopy /y /q @C\big.bin .\x\	OK	0x00000000	-	[a few KB free] exit=4 prints: Insufficient disk space<CR><LF>0 File(s) copied<CR><LF> files: old.txt=3
+q1440.full.ntfs_small.md sub	OK	0x00000000	-	[nothing free] exit=0 prints:  files: old.txt=3
+q1440.full.ntfs_small.ren old.txt ren.txt	OK	0x00000000	-	[a few KB free] exit=0 prints:  files: ren.txt=3
+q1440.full.ntfs_small.echo x>new && echo went on	OK	0x00000000	-	[nothing free] exit=0 prints: went on<CR><LF> files: new=4 old.txt=3
+q1440.full.ntfs_small.echo x>new || echo failed	OK	0x00000000	-	[nothing free] exit=0 prints:  files: new=4 old.txt=3
+q1440.full.ntfs_small.copy /b @C\big.bin new || echo failed	OK	0x00000000	-	[a few KB free] exit=0 prints: There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF>failed<CR><LF> files: old.txt=3
+q1440.full.ntfs_small.robocopy @C . big.bin /r:0 /w:0 /njh /njs /ndl /np	OK	0x00000000	-	[a few KB free] exit=8 prints: <CR><LF>	    New File  		   60000	C:\Users\RUNNER~1\AppData\Local\Temp\q1440_8012_176609\v0\big.bin<CR><LF>2026/12/24 04:11:02 ERROR 112 (0x00000070) Copying File C:\Users\RUNNER~1\AppData\Local\Temp\q1440_8012_176609\v0\big.bin<CR><LF>There is not enough space on the disk.<CR><CR><LF><CR><LF> files: old.txt=3
+q1440.full.ntfs_small.CopyFile.new	OK	0x00000000	-	[a few KB free]  CopyFile=no/112 files: old.txt=3
+q1440.full.ntfs_small.CopyFile.over_old	OK	0x00000000	-	[a few KB free]  CopyFile=no/112 files:
+q1440.full.ntfs_small.CopyFileEx.new	OK	0x00000000	-	[a few KB free]  CopyFileEx=no/112 files: old.txt=3
+q1440.full.ntfs_small.MoveFileEx.COPY_ALLOWED	OK	0x00000000	-	[a few KB free]  MoveFileEx=no/112 files: old.txt=3 source there
+q1440.full.ntfs_small.MoveFileEx.COPY_ALLOWED.over_old	OK	0x00000000	-	[a few KB free]  MoveFileEx=no/112 files: source there
+q1440.full.ntfs_small.WriteFile.60000_at_once	OK	0x00000000	-	[a few KB free]  write 1: 0/112 bytes=0 FlushFileBuffers=yes CloseHandle=yes files: new=0 old.txt=3
+q1440.full.ntfs_small.WriteFile.4096_each	OK	0x00000000	-	[a few KB free]  write 1: 1/0 bytes=4096 write 5: 0/112 bytes=0 FlushFileBuffers=yes CloseHandle=yes files: new=16384 old.txt=3
+q1440.full.ntfs_small.WriteFile.old+60000	OK	0x00000000	-	[a few KB free]  write 1: 0/112 bytes=0 FlushFileBuffers=yes CloseHandle=yes files: old.txt=3
+q1440.full.ntfs_small.SetEndOfFile	OK	0x00000000	-	[a few KB free]  SetEndOfFile=no/112 files: new=0 old.txt=3
+q1440.full.ntfs_small.FILE_ALLOCATION	OK	0x00000000	-	[a few KB free]  FileAllocationInfo=no/112 files: new=0 old.txt=3
+q1440.full.ntfs_small.CopyFile.new.700_bytes	OK	0x00000000	-	[a few KB free]  CopyFile=yes files: new=700 old.txt=3
+q1440.full.ntfs_small.WriteFile.10_bytes	OK	0x00000000	-	[nothing free]  write 1: 1/0 bytes=10 FlushFileBuffers=yes CloseHandle=yes files: new=10 old.txt=3
+q1440.full.ntfs_small.WritePrivateProfileString	OK	0x00000000	-	[a few KB free]  WritePrivateProfileString=no/112 files: new=0 old.txt=3
+q1440.full.ntfs_small.CreateDirectory	OK	0x00000000	-	[nothing free]  CreateDirectory=yes files: old.txt=3
+q1440.full.ntfs_small.ReplaceFile	OK	0x00000000	-	[a few KB free]  ReplaceFile=yes files: old.txt=3
+q1440.full.ntfs_small.memory_map_60000	OK	0x00000000	-	[a few KB free]  CreateFileMapping=no/112 files: new=0 old.txt=3
+q1440.full.exfat_small.echo x>new	OK	0x00000000	-	[nothing free] exit=0 prints: There is not enough space on the disk.<CR><LF> files: old.txt=3 big.bin=60000 new=0
+q1440.full.exfat_small.echo x>>old.txt	OK	0x00000000	-	[nothing free] exit=0 prints:  files: old.txt=6 big.bin=60000
+q1440.full.exfat_small.for /l %i in (1,1,3000) do @echo a line of some length for the full disk>>new	OK	0x00000000	-	[a few KB free] exit=0 prints: There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough space on the disk.<CR><LF>There is not enough  files: old.txt=3 big.bin=60000 new=16359
+q1440.full.exfat_small.type big.bin>new	OK	0x00000000	-	[a few KB free] exit=1 prints: There is not enough space on the disk.<CR><LF> files: old.txt=3 big.bin=60000 new=16384
+q1440.full.exfat_small.type big.bin>>old.txt	OK	0x00000000	-	[a few KB free] exit=1 prints: There is not enough space on the disk.<CR><LF> files: old.txt=20451 big.bin=60000
+q1440.full.exfat_small.dir /s %windir%\Logs %windir%\Fonts %windir%\INF>new	OK	0x00000000	-	[a few KB free] exit=255 prints: There is not enough space on the disk.<CR><LF> files: old.txt=3 big.bin=60000 new=16338
+q1440.full.exfat_small.set>new	OK	0x00000000	-	[a few KB free] exit=0 prints:  files: old.txt=3 big.bin=60000 new=9258
+q1440.full.exfat_small.copy /b big.bin new	OK	0x00000000	-	[a few KB free] exit=1 prints: There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: old.txt=3 big.bin=60000
+q1440.full.exfat_small.copy /b big.bin old.txt	OK	0x00000000	-	[a few KB free] exit=1 prints: There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: big.bin=60000
+q1440.full.exfat_small.copy /y /b big.bin old.txt	OK	0x00000000	-	[a few KB free] exit=1 prints: There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: big.bin=60000
+q1440.full.exfat_small.copy /b big.bin+big.bin new	OK	0x00000000	-	[a few KB free] exit=1 prints: big.bin<CR><LF>There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: old.txt=3 big.bin=60000
+q1440.full.exfat_small.copy /b old.txt+big.bin new	OK	0x00000000	-	[a few KB free] exit=1 prints: old.txt<CR><LF>big.bin<CR><LF>There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: old.txt=3 big.bin=60000
+q1440.full.exfat_small.copy /y /b old.txt+big.bin	OK	0x00000000	-	[a few KB free] exit=1 prints: old.txt<CR><LF>big.bin<CR><LF>There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: big.bin=60000
+q1440.full.exfat_small.copy /a big.bin new	OK	0x00000000	-	[a few KB free] exit=1 prints: There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: old.txt=3 big.bin=60000
+q1440.full.exfat_small.copy /b *.bin new	OK	0x00000000	-	[a few KB free] exit=1 prints: big.bin<CR><LF>There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: old.txt=3 big.bin=60000
+q1440.full.exfat_small.move big.bin new	OK	0x00000000	-	[a few KB free] exit=0 prints:         1 file(s) moved.<CR><LF> files: old.txt=3 new=60000
+q1440.full.exfat_small.move @C\big.bin .	OK	0x00000000	-	[a few KB free] exit=1 prints: There is not enough space on the disk.<CR><LF>        0 file(s) moved.<CR><LF> files: old.txt=3
+q1440.full.exfat_small.copy /b @C\big.bin new	OK	0x00000000	-	[a few KB free] exit=1 prints: There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: old.txt=3
+q1440.full.exfat_small.copy /b @C\big.bin+@C\big.bin new	OK	0x00000000	-	[a few KB free] exit=1 prints: C:\Users\RUNNER~1\AppData\Local\Temp\q1440_8012_176609\v0\big.bin<CR><LF>There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: old.txt=3
+q1440.full.exfat_small.copy @C\*.bin .	OK	0x00000000	-	[a few KB free] exit=1 prints: C:\Users\RUNNER~1\AppData\Local\Temp\q1440_8012_176609\v0\big.bin<CR><LF>There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF> files: old.txt=3
+q1440.full.exfat_small.xcopy /y /q @C\big.bin .\x\	OK	0x00000000	-	[a few KB free] exit=4 prints: Insufficient disk space<CR><LF>0 File(s) copied<CR><LF> files: old.txt=3
+q1440.full.exfat_small.md sub	OK	0x00000000	-	[nothing free] exit=1 prints: There is not enough space on the disk.<CR><LF> files: old.txt=3
+q1440.full.exfat_small.ren old.txt ren.txt	OK	0x00000000	-	[a few KB free] exit=0 prints:  files: ren.txt=3
+q1440.full.exfat_small.echo x>new && echo went on	OK	0x00000000	-	[nothing free] exit=0 prints: There is not enough space on the disk.<CR><LF>went on<CR><LF> files: old.txt=3 new=0
+q1440.full.exfat_small.echo x>new || echo failed	OK	0x00000000	-	[nothing free] exit=0 prints: There is not enough space on the disk.<CR><LF> files: old.txt=3 new=0
+q1440.full.exfat_small.copy /b @C\big.bin new || echo failed	OK	0x00000000	-	[a few KB free] exit=0 prints: There is not enough space on the disk.<CR><LF>        0 file(s) copied.<CR><LF>failed<CR><LF> files: old.txt=3
+q1440.full.exfat_small.robocopy @C . big.bin /r:0 /w:0 /njh /njs /ndl /np	OK	0x00000000	-	[a few KB free] exit=8 prints: <CR><LF>	    New File  		   60000	C:\Users\RUNNER~1\AppData\Local\Temp\q1440_8012_176609\v0\big.bin<CR><LF>2026/12/24 04:11:06 ERROR 112 (0x00000070) Copying File C:\Users\RUNNER~1\AppData\Local\Temp\q1440_8012_176609\v0\big.bin<CR><LF>There is not enough space on the disk.<CR><CR><LF><CR><LF> files: old.txt=3
+q1440.full.exfat_small.CopyFile.new	OK	0x00000000	-	[a few KB free]  CopyFile=no/112 files: old.txt=3
+q1440.full.exfat_small.CopyFile.over_old	OK	0x00000000	-	[a few KB free]  CopyFile=no/112 files:
+q1440.full.exfat_small.CopyFileEx.new	OK	0x00000000	-	[a few KB free]  CopyFileEx=no/112 files: old.txt=3
+q1440.full.exfat_small.MoveFileEx.COPY_ALLOWED	OK	0x00000000	-	[a few KB free]  MoveFileEx=no/112 files: old.txt=3 source there
+q1440.full.exfat_small.MoveFileEx.COPY_ALLOWED.over_old	OK	0x00000000	-	[a few KB free]  MoveFileEx=no/112 files: source there
+q1440.full.exfat_small.WriteFile.60000_at_once	OK	0x00000000	-	[a few KB free]  write 1: 0/112 bytes=0 FlushFileBuffers=yes CloseHandle=yes files: old.txt=3 new=0
+q1440.full.exfat_small.WriteFile.4096_each	OK	0x00000000	-	[a few KB free]  write 1: 1/0 bytes=4096 write 5: 0/112 bytes=0 FlushFileBuffers=yes CloseHandle=yes files: old.txt=3 new=16384
+q1440.full.exfat_small.WriteFile.old+60000	OK	0x00000000	-	[a few KB free]  write 1: 0/112 bytes=0 FlushFileBuffers=yes CloseHandle=yes files: old.txt=3
+q1440.full.exfat_small.SetEndOfFile	OK	0x00000000	-	[a few KB free]  SetEndOfFile=no/112 files: old.txt=3 new=0
+q1440.full.exfat_small.FILE_ALLOCATION	OK	0x00000000	-	[a few KB free]  FileAllocationInfo=no/112 files: old.txt=3 new=0
+q1440.full.exfat_small.CopyFile.new.700_bytes	OK	0x00000000	-	[a few KB free]  CopyFile=yes files: old.txt=3 new=700
+q1440.full.exfat_small.WriteFile.10_bytes	OK	0x00000000	-	[nothing free]  write 1: 0/112 bytes=0 FlushFileBuffers=yes CloseHandle=yes files: old.txt=3 new=0
+q1440.full.exfat_small.WritePrivateProfileString	OK	0x00000000	-	[a few KB free]  WritePrivateProfileString=no/112 files: old.txt=3 new=0
+q1440.full.exfat_small.CreateDirectory	OK	0x00000000	-	[nothing free]  CreateDirectory=no/112 files: old.txt=3
+q1440.full.exfat_small.ReplaceFile	OK	0x00000000	-	[a few KB free]  ReplaceFile=yes files: old.txt=3
+q1440.full.exfat_small.memory_map_60000	OK	0x00000000	-	[a few KB free]  CreateFileMapping=no/112 files: old.txt=3 new=0
+q1440.full.end	INFO	-	-	starts=1

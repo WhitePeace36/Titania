@@ -1,0 +1,141 @@
+#oracle v2 suite=q1440locks ptr=4 groups=5
+q1440.locks_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.locks_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.locks_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.locks_env.end	INFO	-	-	starts=1
+q1440.lockend.BCryptEncrypt.control	OK	3	kept	returns use=0/kept:0 close=0/kept:0 worker_was_inside=0 fault=0 exit_code=8
+q1440.lockend.BCryptEncrypt.TerminateThread	OK	3	kept	returns use=0/kept:0 close=0/kept:0 worker_was_inside=1 fault=0 exit_code=8
+q1440.lockend.BCryptEncrypt.ExitProcess_and_detach_uses_it	OK	3	kept	returns use=0/kept:0 close=0/kept:0 worker_was_inside=1 fault=0 exit_code=9
+q1440.lockend.BCryptEncrypt.ExitThread_from_vectored_handler	OK	3	kept	returns use=0/kept:0 close=0/kept:0 worker_was_inside=1 fault=1 exit_code=8
+q1440.lockend.BCryptEncrypt.SuspendThread	OK	3	kept	returns use=0/kept:0 close=0/kept:0 worker_was_inside=1 fault=0 exit_code=8
+q1440.lockend.BCryptDecrypt.control	OK	3	kept	returns use=0/kept:0 close=0/kept:0 worker_was_inside=0 fault=0 exit_code=8
+q1440.lockend.BCryptDecrypt.TerminateThread	OK	3	kept	returns use=0/kept:0 close=0/kept:0 worker_was_inside=1 fault=0 exit_code=8
+q1440.lockend.BCryptDecrypt.ExitProcess_and_detach_uses_it	OK	3	kept	returns use=0/kept:0 close=0/kept:0 worker_was_inside=1 fault=0 exit_code=9
+q1440.lockend.BCryptDecrypt.ExitThread_from_vectored_handler	OK	3	kept	returns use=0/kept:0 close=0/kept:0 worker_was_inside=1 fault=1 exit_code=8
+q1440.lockend.BCryptDecrypt.SuspendThread	OK	3	kept	returns use=0/kept:0 close=0/kept:0 worker_was_inside=1 fault=0 exit_code=8
+q1440.lockend.BCryptHashData.control	OK	3	kept	returns use=0/kept:0 close=0/kept:0 worker_was_inside=0 fault=0 exit_code=8
+q1440.lockend.BCryptHashData.TerminateThread	OK	3	kept	returns use=0/kept:0 close=0/kept:0 worker_was_inside=1 fault=0 exit_code=8
+q1440.lockend.BCryptHashData.ExitProcess_and_detach_uses_it	OK	3	kept	returns use=0/kept:0 close=0/kept:0 worker_was_inside=1 fault=0 exit_code=9
+q1440.lockend.BCryptHashData.ExitThread_from_vectored_handler	OK	3	kept	returns use=0/kept:0 close=0/kept:0 worker_was_inside=1 fault=1 exit_code=8
+q1440.lockend.BCryptHashData.SuspendThread	OK	3	kept	returns use=0/kept:0 close=0/kept:0 worker_was_inside=1 fault=0 exit_code=8
+q1440.lockend.CryptHashData.control	OK	3	kept	returns use=1/kept:0 close=1/kept:0 worker_was_inside=0 fault=0 exit_code=8
+q1440.lockend.CryptHashData.TerminateThread	OK	3	kept	returns use=1/kept:0 close=0/AA worker_was_inside=1 fault=0 exit_code=8
+q1440.lockend.CryptHashData.ExitProcess_and_detach_uses_it	OK	3	kept	returns use=1/kept:0 close=0/AA worker_was_inside=1 fault=0 exit_code=9
+q1440.lockend.CryptHashData.ExitThread_from_vectored_handler	OK	3	kept	returns use=1/kept:0 close=0/AA worker_was_inside=1 fault=1 exit_code=8
+q1440.lockend.CryptHashData.SuspendThread	OK	3	kept	returns use=1/kept:0 close=0/AA worker_was_inside=1 fault=0 exit_code=8
+q1440.lockend.CryptEncrypt.control	OK	3	kept	returns use=1/kept:0 close=1/kept:0 worker_was_inside=0 fault=0 exit_code=8
+q1440.lockend.CryptEncrypt.TerminateThread	OK	3	kept	returns use=1/kept:0 close=0/AA worker_was_inside=1 fault=0 exit_code=8
+q1440.lockend.CryptEncrypt.ExitProcess_and_detach_uses_it	OK	3	kept	returns use=1/kept:0 close=0/AA worker_was_inside=1 fault=0 exit_code=9
+q1440.lockend.CryptEncrypt.ExitThread_from_vectored_handler	OK	3	kept	returns use=1/kept:0 close=0/AA worker_was_inside=1 fault=1 exit_code=8
+q1440.lockend.CryptEncrypt.SuspendThread	OK	3	kept	returns use=1/kept:0 close=0/AA worker_was_inside=1 fault=0 exit_code=8
+q1440.lockend.StretchBlt.control	OK	3	kept	returns use=30201/kept:0 close=1/kept:0 worker_was_inside=0 fault=0 exit_code=8
+q1440.lockend.StretchBlt.TerminateThread	OK	3	kept	returns use=30201/kept:0 close=1/kept:0 worker_was_inside=1 fault=0 exit_code=8
+q1440.lockend.StretchBlt.ExitProcess_and_detach_uses_it	OK	1	kept	PROCESS_ENDS_IN_THE_USE use=- close=- worker_was_inside=1 fault=0 exit_code=9
+q1440.lockend.StretchBlt.ExitThread_from_vectored_handler	OK	3	kept	returns use=30201/kept:0 close=1/kept:0 worker_was_inside=0 fault=0 exit_code=8
+q1440.lockend.StretchBlt.SuspendThread	OK	3	kept	returns use=FFFFFFFF/kept:0 close=0/kept:0 worker_was_inside=1 fault=0 exit_code=8
+q1440.lockend.fwrite.msvcrt.control	OK	3	kept	returns use=10/kept:0 close=0/kept:0 worker_was_inside=0 fault=0 exit_code=8
+q1440.lockend.fwrite.msvcrt.TerminateThread	OK	1	kept	USE_HANGS use=- close=- worker_was_inside=1 fault=0 exit_code=8
+q1440.lockend.fwrite.msvcrt.ExitProcess_and_detach_uses_it	OK	0	kept	not_reached use=- close=- worker_was_inside=1 fault=0 exit_code=9
+q1440.lockend.fwrite.msvcrt.ExitThread_from_vectored_handler	OK	1	kept	USE_HANGS use=- close=- worker_was_inside=1 fault=1 exit_code=8
+q1440.lockend.fwrite.msvcrt.SuspendThread	OK	1	kept	USE_HANGS use=- close=- worker_was_inside=1 fault=0 exit_code=8
+q1440.lockend.fwrite.ucrtbase.control	OK	3	kept	returns use=10/kept:0 close=0/kept:0 worker_was_inside=0 fault=0 exit_code=8
+q1440.lockend.fwrite.ucrtbase.TerminateThread	OK	1	kept	USE_HANGS use=- close=- worker_was_inside=1 fault=0 exit_code=8
+q1440.lockend.fwrite.ucrtbase.ExitProcess_and_detach_uses_it	OK	1	kept	PROCESS_ENDS_IN_THE_USE use=- close=- worker_was_inside=1 fault=0 exit_code=9
+q1440.lockend.fwrite.ucrtbase.ExitThread_from_vectored_handler	OK	1	kept	USE_HANGS use=- close=- worker_was_inside=1 fault=1 exit_code=8
+q1440.lockend.fwrite.ucrtbase.SuspendThread	OK	1	kept	USE_HANGS use=- close=- worker_was_inside=1 fault=0 exit_code=8
+q1440.lockend.HeapValidate.control	OK	3	kept	returns use=1/kept:0 close=1/kept:0 worker_was_inside=0 fault=0 exit_code=8
+q1440.lockend.HeapValidate.TerminateThread	OK	1	kept	USE_HANGS use=- close=- worker_was_inside=1 fault=0 exit_code=8
+q1440.lockend.HeapValidate.ExitProcess_and_detach_uses_it	OK	3	kept	returns use=0/8 close=1/kept:0 worker_was_inside=1 fault=0 exit_code=9
+q1440.lockend.HeapValidate.ExitThread_from_vectored_handler	OK	3	kept	returns use=1/kept:0 close=1/kept:0 worker_was_inside=1 fault=1 exit_code=8
+q1440.lockend.HeapValidate.SuspendThread	OK	1	kept	USE_HANGS use=- close=- worker_was_inside=1 fault=0 exit_code=8
+q1440.lockend.end	INFO	-	-	starts=1
+q1440.schannel.setup	INFO	-	-	certificate=1 error=0
+q1440.schannel.default_version.EncryptMessage.good	OK	0x00000000	-	buffers=7:13,1:8192,6:16,0:0 next_message: EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.schannel.default_version.EncryptMessage.data_noaccess	EXC:C0000005	-	-	buffers=7:13,1:8192,6:16,0:0 next_message: EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.schannel.default_version.EncryptMessage.data_readonly	EXC:C0000005	-	-	buffers=7:13,1:8192,6:16,0:0 next_message: EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.schannel.default_version.EncryptMessage.data_ends_in_noaccess	EXC:C0000005	-	-	buffers=7:13,1:8192,6:16,0:0 next_message: EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.schannel.default_version.EncryptMessage.header_noaccess	EXC:C0000005	-	-	buffers=7:13,1:8192,6:16,0:0 next_message: EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.schannel.default_version.EncryptMessage.header_readonly	EXC:C0000005	-	-	buffers=7:13,1:8192,6:16,0:0 next_message: EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.schannel.default_version.EncryptMessage.trailer_noaccess	EXC:C0000005	-	-	buffers=7:13,1:8192,6:16,0:0 next_message: EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.schannel.default_version.EncryptMessage.data_null	EXC:C0000005	-	-	buffers=7:13,1:8192,6:16,0:0 next_message: EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.schannel.default_version.DecryptMessage.good	OK	0x00000000	-	buffers=7:13,1:8192,6:16,0:0 next_message: EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.schannel.default_version.DecryptMessage.data_noaccess	EXC:C0000005	-	-	buffers=1:8221,0:0,0:0,0:0 next_message: EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.schannel.default_version.DecryptMessage.data_readonly	EXC:C0000005	-	-	buffers=1:8221,0:0,0:0,0:0 next_message: EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.schannel.default_version.DecryptMessage.data_ends_in_noaccess	EXC:C0000005	-	-	buffers=1:8221,0:0,0:0,0:0 next_message: EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.schannel.default_version.DecryptMessage.data_null	OK	0x80090308	-	buffers=1:8221,0:0,0:0,0:0 next_message: EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.schannel.default_version.EncryptMessage.descriptor_noaccess	EXC:C0000005	-	-	buffers=- next_message: EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.schannel.default_version.DecryptMessage.descriptor_noaccess	EXC:C0000005	-	-	buffers=- next_message: EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.schannel.TLS12.EncryptMessage.good	OK	0x00000000	-	buffers=7:13,1:8192,6:16,0:0 next_message: EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.schannel.TLS12.EncryptMessage.data_noaccess	EXC:C0000005	-	-	buffers=7:13,1:8192,6:16,0:0 next_message: EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.schannel.TLS12.EncryptMessage.data_readonly	EXC:C0000005	-	-	buffers=7:13,1:8192,6:16,0:0 next_message: EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.schannel.TLS12.EncryptMessage.data_ends_in_noaccess	EXC:C0000005	-	-	buffers=7:13,1:8192,6:16,0:0 next_message: EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.schannel.TLS12.EncryptMessage.header_noaccess	EXC:C0000005	-	-	buffers=7:13,1:8192,6:16,0:0 next_message: EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.schannel.TLS12.EncryptMessage.header_readonly	EXC:C0000005	-	-	buffers=7:13,1:8192,6:16,0:0 next_message: EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.schannel.TLS12.EncryptMessage.trailer_noaccess	EXC:C0000005	-	-	buffers=7:13,1:8192,6:16,0:0 next_message: EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.schannel.TLS12.EncryptMessage.data_null	EXC:C0000005	-	-	buffers=7:13,1:8192,6:16,0:0 next_message: EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.schannel.TLS12.DecryptMessage.good	OK	0x00000000	-	buffers=7:13,1:8192,6:16,0:0 next_message: EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.schannel.TLS12.DecryptMessage.data_noaccess	EXC:C0000005	-	-	buffers=1:8221,0:0,0:0,0:0 next_message: EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.schannel.TLS12.DecryptMessage.data_readonly	EXC:C0000005	-	-	buffers=1:8221,0:0,0:0,0:0 next_message: EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.schannel.TLS12.DecryptMessage.data_ends_in_noaccess	EXC:C0000005	-	-	buffers=1:8221,0:0,0:0,0:0 next_message: EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.schannel.TLS12.DecryptMessage.data_null	OK	0x80090308	-	buffers=1:8221,0:0,0:0,0:0 next_message: EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.schannel.TLS12.EncryptMessage.descriptor_noaccess	EXC:C0000005	-	-	buffers=- next_message: EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.schannel.TLS12.DecryptMessage.descriptor_noaccess	EXC:C0000005	-	-	buffers=- next_message: EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.schannel.end	INFO	-	-	starts=1
+q1440.certstore.setup	INFO	-	-	certificates=2
+q1440.certstore.file.normal.add	OK	1	0	add=-1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.normal.delete	OK	1	kept	add=-1/0 certificates_in_store=0 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.normal.add_then_COMMIT	OK	0	120	add=1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.normal.add_then_COMMIT_FORCE	OK	0	120	add=1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.normal.add_then_COMMIT_CLEAR	OK	0	120	add=1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.normal.add_then_close	OK	1	kept	add=1/0 certificates_in_store=-1 CertCloseStore_afterwards=-1/-1 file_written=0
+q1440.certstore.file.normal.add_then_close_CHECK	OK	1	kept	add=1/0 certificates_in_store=-1 CertCloseStore_afterwards=-1/-1 file_written=0
+q1440.certstore.file.normal.COMMIT_without_change	OK	0	120	add=-1/0 certificates_in_store=1 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.readonly_attribute.add	OK	1	0	add=-1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.readonly_attribute.delete	OK	1	kept	add=-1/0 certificates_in_store=0 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.readonly_attribute.add_then_COMMIT	OK	0	120	add=1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.readonly_attribute.add_then_COMMIT_FORCE	OK	0	120	add=1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.readonly_attribute.add_then_COMMIT_CLEAR	OK	0	120	add=1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.readonly_attribute.add_then_close	OK	1	kept	add=1/0 certificates_in_store=-1 CertCloseStore_afterwards=-1/-1 file_written=0
+q1440.certstore.file.readonly_attribute.add_then_close_CHECK	OK	1	kept	add=1/0 certificates_in_store=-1 CertCloseStore_afterwards=-1/-1 file_written=0
+q1440.certstore.file.readonly_attribute.COMMIT_without_change	OK	0	120	add=-1/0 certificates_in_store=1 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.CERT_STORE_READONLY_FLAG.add	OK	1	0	add=-1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.CERT_STORE_READONLY_FLAG.delete	OK	1	kept	add=-1/0 certificates_in_store=0 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.CERT_STORE_READONLY_FLAG.add_then_COMMIT	OK	0	120	add=1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.CERT_STORE_READONLY_FLAG.add_then_COMMIT_FORCE	OK	0	120	add=1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.CERT_STORE_READONLY_FLAG.add_then_COMMIT_CLEAR	OK	0	120	add=1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.CERT_STORE_READONLY_FLAG.add_then_close	OK	1	kept	add=1/0 certificates_in_store=-1 CertCloseStore_afterwards=-1/-1 file_written=0
+q1440.certstore.file.CERT_STORE_READONLY_FLAG.add_then_close_CHECK	OK	1	kept	add=1/0 certificates_in_store=-1 CertCloseStore_afterwards=-1/-1 file_written=0
+q1440.certstore.file.CERT_STORE_READONLY_FLAG.COMMIT_without_change	OK	0	120	add=-1/0 certificates_in_store=1 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.commit_enable.add	OK	1	0	add=-1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=1
+q1440.certstore.file.commit_enable.delete	OK	1	kept	add=-1/0 certificates_in_store=0 CertCloseStore_afterwards=1/-1 file_written=1
+q1440.certstore.file.commit_enable.add_then_COMMIT	OK	1	2148081668	add=1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=1
+q1440.certstore.file.commit_enable.add_then_COMMIT_FORCE	OK	1	2148081668	add=1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=1
+q1440.certstore.file.commit_enable.add_then_COMMIT_CLEAR	OK	1	kept	add=1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.commit_enable.add_then_close	OK	1	kept	add=1/0 certificates_in_store=-1 CertCloseStore_afterwards=-1/-1 file_written=1
+q1440.certstore.file.commit_enable.add_then_close_CHECK	OK	1	kept	add=1/0 certificates_in_store=-1 CertCloseStore_afterwards=-1/-1 file_written=1
+q1440.certstore.file.commit_enable.COMMIT_without_change	OK	1	kept	add=-1/0 certificates_in_store=1 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.commit_enable.became_readonly.add	OK	1	0	add=-1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=1
+q1440.certstore.file.commit_enable.became_readonly.delete	OK	1	kept	add=-1/0 certificates_in_store=0 CertCloseStore_afterwards=1/-1 file_written=1
+q1440.certstore.file.commit_enable.became_readonly.add_then_COMMIT	OK	1	2148081668	add=1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=1
+q1440.certstore.file.commit_enable.became_readonly.add_then_COMMIT_FORCE	OK	1	2148081668	add=1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=1
+q1440.certstore.file.commit_enable.became_readonly.add_then_COMMIT_CLEAR	OK	1	kept	add=1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.commit_enable.became_readonly.add_then_close	OK	1	kept	add=1/0 certificates_in_store=-1 CertCloseStore_afterwards=-1/-1 file_written=1
+q1440.certstore.file.commit_enable.became_readonly.add_then_close_CHECK	OK	1	kept	add=1/0 certificates_in_store=-1 CertCloseStore_afterwards=-1/-1 file_written=1
+q1440.certstore.file.commit_enable.became_readonly.COMMIT_without_change	OK	1	kept	add=-1/0 certificates_in_store=1 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.commit_enable.became_locked.add	OK	1	0	add=-1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=1
+q1440.certstore.file.commit_enable.became_locked.delete	OK	1	kept	add=-1/0 certificates_in_store=0 CertCloseStore_afterwards=1/-1 file_written=1
+q1440.certstore.file.commit_enable.became_locked.add_then_COMMIT	OK	1	2148081668	add=1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=1
+q1440.certstore.file.commit_enable.became_locked.add_then_COMMIT_FORCE	OK	1	2148081668	add=1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=1
+q1440.certstore.file.commit_enable.became_locked.add_then_COMMIT_CLEAR	OK	1	kept	add=1/0 certificates_in_store=2 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.commit_enable.became_locked.add_then_close	OK	1	kept	add=1/0 certificates_in_store=-1 CertCloseStore_afterwards=-1/-1 file_written=1
+q1440.certstore.file.commit_enable.became_locked.add_then_close_CHECK	OK	1	kept	add=1/0 certificates_in_store=-1 CertCloseStore_afterwards=-1/-1 file_written=1
+q1440.certstore.file.commit_enable.became_locked.COMMIT_without_change	OK	1	kept	add=-1/0 certificates_in_store=1 CertCloseStore_afterwards=1/-1 file_written=0
+q1440.certstore.file.missing_folder.add	OK	0	3	CertOpenStore failed
+q1440.certstore.file.a_folder.add	OK	0	3	CertOpenStore failed
+q1440.certstore.end	INFO	-	-	starts=1
+q1440.cryptmsg.two_threads.encode_streamed.round_0	OK	1	kept	thread0: ok=500 failed=0/0 thread1: ok=500 failed=0/0 streamed_bytes_more_than_the_content=-4096000
+q1440.cryptmsg.two_threads.encode_streamed.round_1	OK	1	kept	thread0: ok=500 failed=0/0 thread1: ok=500 failed=0/0 streamed_bytes_more_than_the_content=-4096000
+q1440.cryptmsg.two_threads.encode_streamed.round_2	OK	1	kept	thread0: ok=500 failed=0/0 thread1: ok=500 failed=0/0 streamed_bytes_more_than_the_content=-4096000
+q1440.cryptmsg.two_threads.decode_whole_message	OK	60	kept	of_60: one_succeeds=60 both=0 none=0 error_of_the_loser=80091001 hash_verifies=60 message_bytes=1048664
+q1440.cryptmsg.one_thread.decode_twice	OK	0	2148077569	first=1
+q1440.cryptmsg.end	INFO	-	-	starts=1

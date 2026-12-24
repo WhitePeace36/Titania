@@ -1,0 +1,1516 @@
+#oracle v2 suite=q1440sspi ptr=8 groups=11
+q1440.sspi_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.sspi_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.sspi_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.sspi_env.end	INFO	-	-	starts=1
+q1440.sspi_setup.certificate	INFO	-	-	made=1
+q1440.sspi_setup.connection.TLS12	OK	0x00000000	-	ok=1 server=00000000 attributes=8801C,1001C
+q1440.sspi_setup.connection.TLS13	OK	0x00000000	-	ok=1 server=00000000 attributes=8801C,1001C
+q1440.sspi_setup.connection.DTLS12	OK	0x00000000	-	ok=1 server=00000000 attributes=8841C,1001C
+q1440.sspi_setup.connection.NTLM	OK	0x00000000	-	ok=1 server=00000000 attributes=1001C,2001C
+q1440.sspi_setup.connection.Negotiate	OK	0x00000000	-	ok=1 server=00000000 attributes=1001E,2001C
+q1440.sspi_setup.end	INFO	-	-	starts=1
+q1440.sspi_exact.wave_1356_675.PFXIsPFXBlob.80000010_bytes	OK	0	0	params=0:0,FFFFFFFF
+q1440.sspi_exact.wave_1356_680.PFXIsPFXBlob.over_64MiB	OK	0	0	params=0:0,FFFFFFFF
+q1440.sspi_exact.wave_1356_683.PFXIsPFXBlob.pbData_1000	EXC:C0000005	-	-	params=2:0,1000
+q1440.sspi_exact.wave_1356_684.PFXIsPFXBlob.blob_1000	EXC:C0000005	-	-	params=2:0,1000
+q1440.sspi_exact.wave_1356_703.CryptAcquireCertificatePrivateKey.cert_1000	EXC:C0000005	-	-	params=2:0,FC0
+q1440.sspi_exact.wave_1356_705.CryptAcquireCertificatePrivateKey.dummy_cert.key_out_1000	EXC:C0000005	-	-	params=2:0,10
+q1440.sspi_exact.wave_1356_707.CryptAcquireCertificatePrivateKey.dummy_cert.spec_out_1000	EXC:C0000005	-	-	params=2:0,10
+q1440.sspi_exact.wave_1356_709.CryptAcquireCertificatePrivateKey.dummy_cert.caller_free_1000	EXC:C0000005	-	-	params=2:0,10
+q1440.sspi_exact.wave_1363_677.CryptEncryptMessage.70000_certs	EXC:C0000005	-	-	params=2:0,18
+q1440.sspi_exact.wave_1363_679.CryptEncryptMessage.null_cert	EXC:C0000005	-	-	params=2:0,18
+q1440.sspi_exact.wave_1363_681.CryptEncryptMessage.para_1000	EXC:C0000005	-	-	params=2:0,1000
+q1440.sspi_exact.wave_1356_676.PFXVerifyPassword.80000010_bytes	OK	0	2148081666	params=2:0,FFFFFFFF
+q1440.sspi_exact.wave_1356_677.PFXImportCertStore.80000010_bytes	OK	0	2148081666	params=2:0,FFFFFFFF
+q1440.sspi_exact.good_cert.CryptAcquireCertificatePrivateKey.key_out_1000	EXC:C0000005	-	-	params=2:1,1000
+q1440.sspi_exact.good_cert.CryptAcquireCertificatePrivateKey.spec_out_1000	EXC:C0000005	-	-	params=2:1,1000
+q1440.sspi_exact.good_cert.CryptAcquireCertificatePrivateKey.caller_free_1000	EXC:C0000005	-	-	params=2:1,1000
+q1440.sspi_exact.CryptAcquireCertificatePrivateKey.cert_null	EXC:C0000005	-	-	params=2:0,10
+q1440.sspi_exact.end	INFO	-	-	starts=1
+q1440.sspi_small.ProcessPrng.buffer.null	EXC:C0000005	-	-	-
+q1440.sspi_small.ProcessPrng.buffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_small.ProcessPrng.buffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_small.ProcessPrng.buffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_small.ProcessPrng.buffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_small.ProcessPrng.buffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_small.ProcessPrng.null.0_bytes	OK	1	kept	-
+q1440.sspi_small.CertCompareIntegerBlob.4_null_with_4_null	EXC:C0000005	-	-	-
+q1440.sspi_small.CertCompareCertificateName.4_null_with_4_null	EXC:C0000005	-	-	-
+q1440.sspi_small.CertCompareIntegerBlob.4_null_with_good	EXC:C0000005	-	-	-
+q1440.sspi_small.CertCompareCertificateName.4_null_with_good	EXC:C0000005	-	-	-
+q1440.sspi_small.CertCompareIntegerBlob.good_with_4_null	EXC:C0000005	-	-	-
+q1440.sspi_small.CertCompareCertificateName.good_with_4_null	EXC:C0000005	-	-	-
+q1440.sspi_small.CertCompareIntegerBlob.0_null_with_4_null	EXC:C0000005	-	-	-
+q1440.sspi_small.CertCompareCertificateName.0_null_with_4_null	OK	0	kept	-
+q1440.sspi_small.CertCompareIntegerBlob.good_with_good	OK	1	kept	-
+q1440.sspi_small.CertCompareCertificateName.good_with_good	OK	1	kept	-
+q1440.sspi_small.CertCompareIntegerBlob.null_with_good	EXC:C0000005	-	-	-
+q1440.sspi_small.CertCompareCertificateName.null_with_good	EXC:C0000005	-	-	-
+q1440.sspi_small.CertComparePublicKeyInfo.first_null	EXC:C0000005	-	-	-
+q1440.sspi_small.CertComparePublicKeyInfo.second_null	EXC:C0000005	-	-	-
+q1440.sspi_small.CertComparePublicKeyInfo.first_key_bits_null	EXC:C0000005	-	-	-
+q1440.sspi_small.CertComparePublicKeyInfo.first_1000	EXC:C0000005	-	-	-
+q1440.sspi_small.CertComparePublicKeyInfo.second_1000	EXC:C0000005	-	-	-
+q1440.sspi_small.CertComparePublicKeyInfo.first_key_bits_1000	EXC:C0000005	-	-	-
+q1440.sspi_small.CertComparePublicKeyInfo.first_FFF4	EXC:C0000005	-	-	-
+q1440.sspi_small.CertComparePublicKeyInfo.second_FFF4	EXC:C0000005	-	-	-
+q1440.sspi_small.CertComparePublicKeyInfo.first_key_bits_FFF4	EXC:C0000005	-	-	-
+q1440.sspi_small.CertComparePublicKeyInfo.first_noaccess	EXC:C0000005	-	-	-
+q1440.sspi_small.CertComparePublicKeyInfo.second_noaccess	EXC:C0000005	-	-	-
+q1440.sspi_small.CertComparePublicKeyInfo.first_key_bits_noaccess	EXC:C0000005	-	-	-
+q1440.sspi_small.CertComparePublicKeyInfo.first_decommitted	EXC:C0000005	-	-	-
+q1440.sspi_small.CertComparePublicKeyInfo.second_decommitted	EXC:C0000005	-	-	-
+q1440.sspi_small.CertComparePublicKeyInfo.first_key_bits_decommitted	EXC:C0000005	-	-	-
+q1440.sspi_small.CertComparePublicKeyInfo.first_readonly	OK	1	kept	-
+q1440.sspi_small.CertComparePublicKeyInfo.second_readonly	OK	1	kept	-
+q1440.sspi_small.CertComparePublicKeyInfo.first_key_bits_readonly	OK	1	kept	-
+q1440.sspi_small.end	INFO	-	-	starts=1
+q1440.sspi_msg_tls12.EncryptMessage.header.null	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.EncryptMessage.header.1000	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.EncryptMessage.header.FFF4	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.EncryptMessage.header.noaccess	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.EncryptMessage.header.decommitted	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.EncryptMessage.header.readonly	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.EncryptMessage.data.null	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.data.1000	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.data.FFF4	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.data.noaccess	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.data.decommitted	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.data.readonly	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.EncryptMessage.trailer.null	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.EncryptMessage.trailer.1000	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.EncryptMessage.trailer.FFF4	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.EncryptMessage.trailer.noaccess	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.EncryptMessage.trailer.decommitted	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.EncryptMessage.trailer.readonly	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.EncryptMessage.descriptor.null	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.descriptor.1000	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.descriptor.FFF4	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.descriptor.noaccess	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.descriptor.decommitted	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.descriptor.readonly	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.EncryptMessage.pBuffers.null	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.pBuffers.1000	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.pBuffers.FFF4	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.pBuffers.noaccess	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.pBuffers.decommitted	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.pBuffers.readonly	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.EncryptMessage.context.null	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.context.1000	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.context.FFF4	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.context.noaccess	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.context.decommitted	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.EncryptMessage.context.readonly	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.data.null	OK	0x80090308	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.data.1000	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.data.FFF4	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.data.noaccess	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.data.decommitted	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.data.readonly	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.descriptor.null	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.descriptor.1000	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.descriptor.FFF4	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.descriptor.noaccess	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.descriptor.decommitted	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.descriptor.readonly	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.DecryptMessage.pBuffers.null	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.pBuffers.1000	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.pBuffers.FFF4	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.pBuffers.noaccess	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.pBuffers.decommitted	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.pBuffers.readonly	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.DecryptMessage.context.null	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.context.1000	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.context.FFF4	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.context.noaccess	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.context.decommitted	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls12.DecryptMessage.context.readonly	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.DecryptMessage.pfQOP.null	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.DecryptMessage.pfQOP.1000	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.DecryptMessage.pfQOP.FFF4	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.DecryptMessage.pfQOP.noaccess	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.DecryptMessage.pfQOP.decommitted	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.DecryptMessage.pfQOP.readonly	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls12.end	INFO	-	-	starts=1
+q1440.sspi_msg_tls13.EncryptMessage.header.null	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.EncryptMessage.header.1000	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.EncryptMessage.header.FFF4	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.EncryptMessage.header.noaccess	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.EncryptMessage.header.decommitted	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.EncryptMessage.header.readonly	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.EncryptMessage.data.null	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.data.1000	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.data.FFF4	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.data.noaccess	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.data.decommitted	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.data.readonly	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.EncryptMessage.trailer.null	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.EncryptMessage.trailer.1000	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.EncryptMessage.trailer.FFF4	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.EncryptMessage.trailer.noaccess	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.EncryptMessage.trailer.decommitted	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.EncryptMessage.trailer.readonly	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.EncryptMessage.descriptor.null	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.descriptor.1000	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.descriptor.FFF4	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.descriptor.noaccess	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.descriptor.decommitted	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.descriptor.readonly	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.EncryptMessage.pBuffers.null	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.pBuffers.1000	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.pBuffers.FFF4	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.pBuffers.noaccess	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.pBuffers.decommitted	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.pBuffers.readonly	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.EncryptMessage.context.null	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.context.1000	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.context.FFF4	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.context.noaccess	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.context.decommitted	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.EncryptMessage.context.readonly	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.data.null	OK	0x80090308	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.data.1000	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.data.FFF4	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.data.noaccess	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.data.decommitted	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.data.readonly	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.descriptor.null	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.descriptor.1000	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.descriptor.FFF4	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.descriptor.noaccess	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.descriptor.decommitted	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.descriptor.readonly	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.DecryptMessage.pBuffers.null	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.pBuffers.1000	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.pBuffers.FFF4	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.pBuffers.noaccess	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.pBuffers.decommitted	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.pBuffers.readonly	EXC:C0000005	-	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.DecryptMessage.context.null	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.context.1000	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.context.FFF4	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.context.noaccess	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.context.decommitted	OK	0x80090301	-	next message:  EncryptMessage=00000000 DecryptMessage=80090330 text_ok=0
+q1440.sspi_msg_tls13.DecryptMessage.context.readonly	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.DecryptMessage.pfQOP.null	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.DecryptMessage.pfQOP.1000	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.DecryptMessage.pfQOP.FFF4	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.DecryptMessage.pfQOP.noaccess	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.DecryptMessage.pfQOP.decommitted	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.DecryptMessage.pfQOP.readonly	OK	0x00000000	-	next message:  EncryptMessage=00000000 DecryptMessage=00000000 text_ok=1
+q1440.sspi_msg_tls13.end	INFO	-	-	starts=1
+q1440.sspi_sizes.STREAM_SIZES.TLS12	OK	0x00000000	-	handshake=1 client=00000000 server=00000000 protocol=800 header=13 trailer=16 max=16384 buffers=4 block=16
+q1440.sspi_sizes.EncryptMessage.TLS12.0_bytes	OK	0x00000000	-	buffers=7:13,1:0,6:16; first bytes 17 03 03; DecryptMessage=00000000 buffers=7:13,1:0,6:16,0:0
+q1440.sspi_sizes.EncryptMessage.TLS12.1_bytes	OK	0x00000000	-	buffers=7:13,1:1,6:16; first bytes 17 03 03; DecryptMessage=00000000 buffers=7:13,1:1,6:16,0:0
+q1440.sspi_sizes.EncryptMessage.TLS12.16384_bytes	OK	0x00000000	-	buffers=7:13,1:16384,6:16; first bytes 17 03 03; DecryptMessage=00000000 buffers=7:13,1:16384,6:16,0:0
+q1440.sspi_sizes.EncryptMessage.TLS12.16385_bytes	OK	0x80090329	-	buffers=7:13,1:16385,6:16; -
+q1440.sspi_sizes.STREAM_SIZES.TLS13	OK	0x00000000	-	handshake=1 client=00000000 server=00000000 protocol=2000 header=5 trailer=44 max=16384 buffers=4 block=16
+q1440.sspi_sizes.EncryptMessage.TLS13.0_bytes	OK	0x00000000	-	buffers=7:5,1:0,6:17; first bytes 17 03 03; DecryptMessage=00000000 buffers=7:5,1:0,6:17,0:0
+q1440.sspi_sizes.EncryptMessage.TLS13.1_bytes	OK	0x00000000	-	buffers=7:5,1:1,6:17; first bytes 17 03 03; DecryptMessage=00000000 buffers=7:5,1:1,6:17,0:0
+q1440.sspi_sizes.EncryptMessage.TLS13.16384_bytes	OK	0x00000000	-	buffers=7:5,1:16384,6:17; first bytes 17 03 03; DecryptMessage=00000000 buffers=7:5,1:16384,6:17,0:0
+q1440.sspi_sizes.EncryptMessage.TLS13.16385_bytes	OK	0x80090329	-	buffers=7:5,1:16385,6:44; -
+q1440.sspi_sizes.STREAM_SIZES.DTLS12	OK	0x00000000	-	handshake=1 client=00000000 server=00000000 protocol=80000 header=21 trailer=16 max=1096 buffers=4 block=16
+q1440.sspi_sizes.DecryptMessage.TLS12.record_version_0302	OK	0x00000000	-	buffers=7:13,1:256
+q1440.sspi_sizes.DecryptMessage.TLS12.record_version_0302.readonly	EXC:C0000005	-	-	buffers=1:285,0:0
+q1440.sspi_sizes.DecryptMessage.TLS13.record_version_0302	OK	0x80090330	-	buffers=1:278,0:0
+q1440.sspi_sizes.DecryptMessage.TLS13.record_version_0302.readonly	EXC:C0000005	-	-	buffers=1:278,0:0
+q1440.sspi_sizes.end	INFO	-	-	starts=1
+q1440.sspi_reneg.AcceptSecurityContext.TLS12.pInput_null	OK	0x00000000	-	token=33 bytes, first 16 03 03; client: DecryptMessage=00090321, EncryptMessage before the answer=00000000 (server reads it: 00000000), InitializeSecurityContext=00090312 token=1; server: AcceptSecurityContext=00090312
+q1440.sspi_reneg.AcceptSecurityContext.TLS12.pInput_with_an_empty_token	OK	0x00000000	-	token=33 bytes, first 16 03 03; client: DecryptMessage=00090321, EncryptMessage before the answer=00000000 (server reads it: 00000000), InitializeSecurityContext=00090312 token=1; server: AcceptSecurityContext=00090312
+q1440.sspi_reneg.AcceptSecurityContext.TLS13.pInput_null	OK	0x00090360	-	token=0 bytes, first 00 00 00; client: DecryptMessage=11111111, EncryptMessage before the answer=11111111 (server reads it: 11111111), InitializeSecurityContext=11111111 token=0; server: AcceptSecurityContext=11111111
+q1440.sspi_reneg.AcceptSecurityContext.TLS13.pInput_with_an_empty_token	OK	0x00090360	-	token=0 bytes, first 00 00 00; client: DecryptMessage=11111111, EncryptMessage before the answer=11111111 (server reads it: 11111111), InitializeSecurityContext=11111111 token=0; server: AcceptSecurityContext=11111111
+q1440.sspi_reneg.end	INFO	-	-	starts=1
+q1440.sspi_schannel.AcquireCredentialsHandleW.good	OK	0x00000000	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pszPrincipal.null	OK	0x00000000	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pszPrincipal.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pszPrincipal.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pszPrincipal.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pszPrincipal.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pszPrincipal.readonly	OK	0x00000000	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pszPackage.null	OK	0x80090305	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pszPackage.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pszPackage.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pszPackage.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pszPackage.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pszPackage.readonly	OK	0x80090305	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pvLogonId.null	OK	0x00000000	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pvLogonId.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pvLogonId.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pvLogonId.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pvLogonId.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pvLogonId.readonly	OK	0x00000000	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pAuthData.null	OK	0x00000000	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pAuthData.1000	OK	0x80090304	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pAuthData.FFF4	OK	0x80090304	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pAuthData.noaccess	OK	0x80090304	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pAuthData.decommitted	OK	0x80090304	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.pAuthData.readonly	OK	0x00000000	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.phCredential.null	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.phCredential.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.phCredential.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.phCredential.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.phCredential.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.phCredential.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.ptsExpiry.null	OK	0x00000000	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.ptsExpiry.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.ptsExpiry.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.ptsExpiry.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.ptsExpiry.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcquireCredentialsHandleW.ptsExpiry.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.good	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.phCredential.null	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.phCredential.1000	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.phCredential.FFF4	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.phCredential.noaccess	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.phCredential.decommitted	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.phCredential.readonly	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.phContext.null	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.phContext.readonly	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pszTargetName.null	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pszTargetName.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pszTargetName.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pszTargetName.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pszTargetName.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pszTargetName.readonly	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pInput.null	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pInput.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pInput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pInput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pInput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pInput.readonly	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.phNewContext.null	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.phNewContext.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.phNewContext.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.phNewContext.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.phNewContext.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.phNewContext.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pOutput.null	OK	0x80090308	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pOutput.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pOutput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pOutput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pOutput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pOutput.readonly	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pfContextAttr.null	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pfContextAttr.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pfContextAttr.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pfContextAttr.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pfContextAttr.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pfContextAttr.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.ptsExpiry.null	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.ptsExpiry.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.ptsExpiry.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.ptsExpiry.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.ptsExpiry.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.ptsExpiry.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pOutput.pBuffers.null	OK	0x80090308	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pOutput.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pOutput.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pOutput.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pOutput.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pOutput.pBuffers.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pOutput.pvBuffer.null	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pOutput.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pOutput.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pOutput.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pOutput.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.first.pOutput.pvBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.good	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.phCredential.null	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.phCredential.1000	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.phCredential.FFF4	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.phCredential.noaccess	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.phCredential.decommitted	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.phCredential.readonly	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.phContext.null	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.phContext.readonly	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pInput.null	OK	0x80090318	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pInput.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pInput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pInput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pInput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pInput.readonly	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.phNewContext.null	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.phNewContext.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.phNewContext.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.phNewContext.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.phNewContext.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.phNewContext.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pOutput.null	OK	0x80090308	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pOutput.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pOutput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pOutput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pOutput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pOutput.readonly	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pfContextAttr.null	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pfContextAttr.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pfContextAttr.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pfContextAttr.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pfContextAttr.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pfContextAttr.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pInput.pBuffers.null	OK	0x80090308	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pInput.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pInput.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pInput.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pInput.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pInput.pBuffers.readonly	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pInput.pvBuffer.null	OK	0x80090308	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pInput.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pInput.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pInput.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pInput.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pInput.pvBuffer.readonly	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pOutput.pBuffers.null	OK	0x80090308	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pOutput.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pOutput.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pOutput.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pOutput.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pOutput.pBuffers.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pOutput.pvBuffer.null	OK	0x00090312	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pOutput.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pOutput.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pOutput.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pOutput.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.InitializeSecurityContextW.second.pOutput.pvBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.good	OK	0x00090312	-	-
+q1440.sspi_schannel.AcceptSecurityContext.phCredential.null	OK	0x80090301	-	-
+q1440.sspi_schannel.AcceptSecurityContext.phCredential.1000	OK	0x80090301	-	-
+q1440.sspi_schannel.AcceptSecurityContext.phCredential.FFF4	OK	0x80090301	-	-
+q1440.sspi_schannel.AcceptSecurityContext.phCredential.noaccess	OK	0x80090301	-	-
+q1440.sspi_schannel.AcceptSecurityContext.phCredential.decommitted	OK	0x80090301	-	-
+q1440.sspi_schannel.AcceptSecurityContext.phCredential.readonly	OK	0x00090312	-	-
+q1440.sspi_schannel.AcceptSecurityContext.phContext.null	OK	0x00090312	-	-
+q1440.sspi_schannel.AcceptSecurityContext.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_schannel.AcceptSecurityContext.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_schannel.AcceptSecurityContext.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_schannel.AcceptSecurityContext.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_schannel.AcceptSecurityContext.phContext.readonly	OK	0x80090301	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pInput.null	OK	0x80090318	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pInput.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pInput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pInput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pInput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pInput.readonly	OK	0x00090312	-	-
+q1440.sspi_schannel.AcceptSecurityContext.phNewContext.null	OK	0x00090312	-	-
+q1440.sspi_schannel.AcceptSecurityContext.phNewContext.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.phNewContext.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.phNewContext.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.phNewContext.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.phNewContext.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pOutput.null	OK	0x80090308	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pOutput.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pOutput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pOutput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pOutput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pOutput.readonly	OK	0x00090312	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pfContextAttr.null	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pfContextAttr.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pfContextAttr.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pfContextAttr.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pfContextAttr.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pfContextAttr.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pInput.pBuffers.null	OK	0x80090308	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pInput.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pInput.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pInput.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pInput.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pInput.pBuffers.readonly	OK	0x00090312	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pInput.pvBuffer.null	OK	0x80090308	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pInput.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pInput.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pInput.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pInput.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pInput.pvBuffer.readonly	OK	0x00090312	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pOutput.pBuffers.null	OK	0x80090308	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pOutput.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pOutput.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pOutput.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pOutput.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pOutput.pBuffers.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pOutput.pvBuffer.null	OK	0x00090312	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pOutput.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pOutput.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pOutput.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pOutput.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.AcceptSecurityContext.pOutput.pvBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.SIZES.good	OK	0x00000000	-	-
+q1440.sspi_schannel.QueryContextAttributesW.SIZES.phContext.null	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.SIZES.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.SIZES.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.SIZES.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.SIZES.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.SIZES.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_schannel.QueryContextAttributesW.SIZES.pBuffer.null	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.SIZES.pBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.SIZES.pBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.SIZES.pBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.SIZES.pBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.SIZES.pBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.NAMES.good	OK	0x00000000	-	-
+q1440.sspi_schannel.QueryContextAttributesW.NAMES.phContext.null	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.NAMES.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.NAMES.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.NAMES.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.NAMES.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.NAMES.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_schannel.QueryContextAttributesW.NAMES.pBuffer.null	OK	0x8009035D	-	-
+q1440.sspi_schannel.QueryContextAttributesW.NAMES.pBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.NAMES.pBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.NAMES.pBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.NAMES.pBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.NAMES.pBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.STREAM_SIZES.good	OK	0x00000000	-	-
+q1440.sspi_schannel.QueryContextAttributesW.STREAM_SIZES.phContext.null	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.STREAM_SIZES.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.STREAM_SIZES.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.STREAM_SIZES.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.STREAM_SIZES.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.STREAM_SIZES.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_schannel.QueryContextAttributesW.STREAM_SIZES.pBuffer.null	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.STREAM_SIZES.pBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.STREAM_SIZES.pBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.STREAM_SIZES.pBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.STREAM_SIZES.pBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.STREAM_SIZES.pBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.PACKAGE_INFO.good	OK	0x00000000	-	-
+q1440.sspi_schannel.QueryContextAttributesW.PACKAGE_INFO.phContext.null	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.PACKAGE_INFO.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.PACKAGE_INFO.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.PACKAGE_INFO.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.PACKAGE_INFO.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryContextAttributesW.PACKAGE_INFO.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_schannel.QueryContextAttributesW.PACKAGE_INFO.pBuffer.null	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.PACKAGE_INFO.pBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.PACKAGE_INFO.pBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.PACKAGE_INFO.pBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.PACKAGE_INFO.pBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryContextAttributesW.PACKAGE_INFO.pBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_schannel.QueryCredentialsAttributesW.NAMES.good	OK	0x8009030E	-	-
+q1440.sspi_schannel.QueryCredentialsAttributesW.NAMES.phCredential.null	OK	0x80090301	-	the next good call=8009030E
+q1440.sspi_schannel.QueryCredentialsAttributesW.NAMES.phCredential.1000	OK	0x80090301	-	the next good call=8009030E
+q1440.sspi_schannel.QueryCredentialsAttributesW.NAMES.phCredential.FFF4	OK	0x80090301	-	the next good call=8009030E
+q1440.sspi_schannel.QueryCredentialsAttributesW.NAMES.phCredential.noaccess	OK	0x80090301	-	the next good call=8009030E
+q1440.sspi_schannel.QueryCredentialsAttributesW.NAMES.phCredential.decommitted	OK	0x80090301	-	the next good call=8009030E
+q1440.sspi_schannel.QueryCredentialsAttributesW.NAMES.phCredential.readonly	OK	0x8009030E	-	the next good call=8009030E
+q1440.sspi_schannel.QueryCredentialsAttributesW.NAMES.pBuffer.null	OK	0x80090304	-	the next good call=8009030E
+q1440.sspi_schannel.QueryCredentialsAttributesW.NAMES.pBuffer.1000	OK	0x80090308	-	the next good call=8009030E
+q1440.sspi_schannel.QueryCredentialsAttributesW.NAMES.pBuffer.FFF4	OK	0x80090308	-	the next good call=8009030E
+q1440.sspi_schannel.QueryCredentialsAttributesW.NAMES.pBuffer.noaccess	OK	0x80090308	-	the next good call=8009030E
+q1440.sspi_schannel.QueryCredentialsAttributesW.NAMES.pBuffer.decommitted	OK	0x80090308	-	the next good call=8009030E
+q1440.sspi_schannel.QueryCredentialsAttributesW.NAMES.pBuffer.readonly	OK	0x8009030E	-	the next good call=8009030E
+q1440.sspi_schannel.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.good	OK	0x00000000	-	-
+q1440.sspi_schannel.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.phCredential.null	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.phCredential.1000	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.phCredential.FFF4	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.phCredential.noaccess	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.phCredential.decommitted	OK	0x80090301	-	-
+q1440.sspi_schannel.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.phCredential.readonly	OK	0x00000000	-	-
+q1440.sspi_schannel.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.pBuffer.null	OK	0x80090304	-	-
+q1440.sspi_schannel.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.pBuffer.1000	OK	0x80090308	-	-
+q1440.sspi_schannel.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.pBuffer.FFF4	OK	0x80090308	-	-
+q1440.sspi_schannel.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.pBuffer.noaccess	OK	0x80090308	-	-
+q1440.sspi_schannel.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.pBuffer.decommitted	OK	0x80090308	-	-
+q1440.sspi_schannel.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.pBuffer.readonly	OK	0x80090308	-	-
+q1440.sspi_schannel.MakeSignature.good	OK	0x80090302	-	-
+q1440.sspi_schannel.MakeSignature.phContext.null	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.phContext.1000	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.phContext.FFF4	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.phContext.noaccess	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.phContext.decommitted	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.phContext.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.pMessage.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.pMessage.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.pMessage.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.pMessage.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.pMessage.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.pMessage.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.pMessage.pBuffers.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.pMessage.pBuffers.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.pMessage.pBuffers.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.pMessage.pBuffers.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.pMessage.pBuffers.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.pMessage.pBuffers.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.data.pvBuffer.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.data.pvBuffer.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.data.pvBuffer.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.data.pvBuffer.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.data.pvBuffer.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.data.pvBuffer.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.token.pvBuffer.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.token.pvBuffer.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.token.pvBuffer.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.token.pvBuffer.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.token.pvBuffer.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.MakeSignature.token.pvBuffer.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.good	OK	0x80090302	-	-
+q1440.sspi_schannel.VerifySignature.phContext.null	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.phContext.1000	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.phContext.FFF4	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.phContext.noaccess	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.phContext.decommitted	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.phContext.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.pMessage.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.pMessage.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.pMessage.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.pMessage.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.pMessage.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.pMessage.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.pfQOP.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.pfQOP.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.pfQOP.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.pfQOP.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.pfQOP.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.pfQOP.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.pMessage.pBuffers.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.pMessage.pBuffers.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.pMessage.pBuffers.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.pMessage.pBuffers.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.pMessage.pBuffers.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.pMessage.pBuffers.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.data.pvBuffer.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.data.pvBuffer.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.data.pvBuffer.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.data.pvBuffer.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.data.pvBuffer.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.data.pvBuffer.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.token.pvBuffer.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.token.pvBuffer.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.token.pvBuffer.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.token.pvBuffer.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.token.pvBuffer.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.VerifySignature.token.pvBuffer.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.good	OK	0x80090302	-	-
+q1440.sspi_schannel.CompleteAuthToken.phContext.null	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.phContext.1000	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.phContext.FFF4	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.phContext.noaccess	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.phContext.decommitted	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.phContext.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.pToken.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.pToken.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.pToken.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.pToken.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.pToken.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.pToken.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.pToken.pBuffers.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.pToken.pBuffers.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.pToken.pBuffers.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.pToken.pBuffers.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.pToken.pBuffers.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.pToken.pBuffers.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.pToken.pvBuffer.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.pToken.pvBuffer.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.pToken.pvBuffer.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.pToken.pvBuffer.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.pToken.pvBuffer.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.CompleteAuthToken.pToken.pvBuffer.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_schannel.ApplyControlToken.good	OK	0x00000000	-	-
+q1440.sspi_schannel.ApplyControlToken.phContext.null	OK	0x80090301	-	-
+q1440.sspi_schannel.ApplyControlToken.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_schannel.ApplyControlToken.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_schannel.ApplyControlToken.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_schannel.ApplyControlToken.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_schannel.ApplyControlToken.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_schannel.ApplyControlToken.pInput.null	OK	0x80090304	-	-
+q1440.sspi_schannel.ApplyControlToken.pInput.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.ApplyControlToken.pInput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.ApplyControlToken.pInput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.ApplyControlToken.pInput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.ApplyControlToken.pInput.readonly	OK	0x00000000	-	-
+q1440.sspi_schannel.ApplyControlToken.pInput.pBuffers.null	OK	0x80090308	-	-
+q1440.sspi_schannel.ApplyControlToken.pInput.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.ApplyControlToken.pInput.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.ApplyControlToken.pInput.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.ApplyControlToken.pInput.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.ApplyControlToken.pInput.pBuffers.readonly	OK	0x00000000	-	-
+q1440.sspi_schannel.ApplyControlToken.pInput.pvBuffer.null	OK	0x80090302	-	-
+q1440.sspi_schannel.ApplyControlToken.pInput.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.ApplyControlToken.pInput.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.ApplyControlToken.pInput.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.ApplyControlToken.pInput.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.ApplyControlToken.pInput.pvBuffer.readonly	OK	0x00000000	-	-
+q1440.sspi_schannel.DeleteSecurityContext.good	OK	0x00000000	-	-
+q1440.sspi_schannel.DeleteSecurityContext.phContext.null	OK	0x80090301	-	-
+q1440.sspi_schannel.DeleteSecurityContext.phContext.1000	EXC:C0000005	-	-	-
+q1440.sspi_schannel.DeleteSecurityContext.phContext.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_schannel.DeleteSecurityContext.phContext.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_schannel.DeleteSecurityContext.phContext.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_schannel.DeleteSecurityContext.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_schannel.FreeCredentialsHandle.good	OK	0x00000000	-	-
+q1440.sspi_schannel.FreeCredentialsHandle.phCredential.null	OK	0x80090301	-	-
+q1440.sspi_schannel.FreeCredentialsHandle.phCredential.1000	OK	0x80090301	-	-
+q1440.sspi_schannel.FreeCredentialsHandle.phCredential.FFF4	OK	0x80090301	-	-
+q1440.sspi_schannel.FreeCredentialsHandle.phCredential.noaccess	OK	0x80090301	-	-
+q1440.sspi_schannel.FreeCredentialsHandle.phCredential.decommitted	OK	0x80090301	-	-
+q1440.sspi_schannel.FreeCredentialsHandle.phCredential.readonly	OK	0x00000000	-	-
+q1440.sspi_schannel.end	INFO	-	-	starts=1
+q1440.sspi_ntlm.AcquireCredentialsHandleW.good	OK	0x00000000	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pszPrincipal.null	OK	0x00000000	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pszPrincipal.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pszPrincipal.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pszPrincipal.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pszPrincipal.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pszPrincipal.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pszPackage.null	OK	0x80090305	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pszPackage.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pszPackage.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pszPackage.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pszPackage.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pszPackage.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pvLogonId.null	OK	0x00000000	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pvLogonId.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pvLogonId.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pvLogonId.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pvLogonId.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pvLogonId.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pAuthData.null	OK	0x00000000	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pAuthData.1000	OK	0x80090308	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pAuthData.FFF4	OK	0x80090308	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pAuthData.noaccess	OK	0x80090308	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pAuthData.decommitted	OK	0x80090308	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.pAuthData.readonly	OK	0x80090308	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.phCredential.null	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.phCredential.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.phCredential.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.phCredential.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.phCredential.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.phCredential.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.ptsExpiry.null	OK	0x00000000	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.ptsExpiry.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.ptsExpiry.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.ptsExpiry.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.ptsExpiry.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcquireCredentialsHandleW.ptsExpiry.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.good	OK	0x00090312	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.phCredential.null	OK	0x80090301	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.phCredential.1000	OK	0x80090301	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.phCredential.FFF4	OK	0x80090301	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.phCredential.noaccess	OK	0x80090301	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.phCredential.decommitted	OK	0x80090301	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.phCredential.readonly	OK	0x00090312	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.phContext.null	OK	0x00090312	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.phContext.readonly	OK	0x80090301	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pszTargetName.null	OK	0x00090312	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pszTargetName.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pszTargetName.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pszTargetName.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pszTargetName.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pszTargetName.readonly	OK	0x00090312	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pInput.null	OK	0x00090312	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pInput.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pInput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pInput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pInput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pInput.readonly	OK	0x00090312	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.phNewContext.null	OK	0x00090312	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.phNewContext.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.phNewContext.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.phNewContext.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.phNewContext.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.phNewContext.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pOutput.null	OK	0x80090321	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pOutput.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pOutput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pOutput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pOutput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pOutput.readonly	OK	0x00090312	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pfContextAttr.null	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pfContextAttr.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pfContextAttr.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pfContextAttr.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pfContextAttr.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pfContextAttr.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.ptsExpiry.null	OK	0x00090312	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.ptsExpiry.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.ptsExpiry.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.ptsExpiry.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.ptsExpiry.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.ptsExpiry.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pOutput.pBuffers.null	OK	0x80090308	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pOutput.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pOutput.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pOutput.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pOutput.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pOutput.pBuffers.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pOutput.pvBuffer.null	OK	0x00090312	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pOutput.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pOutput.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pOutput.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pOutput.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.first.pOutput.pvBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.good	OK	0x00000000	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.phCredential.null	OK	0x00000000	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.phCredential.1000	OK	0x80090301	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.phCredential.FFF4	OK	0x80090301	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.phCredential.noaccess	OK	0x80090301	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.phCredential.decommitted	OK	0x80090301	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.phCredential.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.phContext.null	OK	0x80090302	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pInput.null	OK	0x80090308	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pInput.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pInput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pInput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pInput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pInput.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.phNewContext.null	OK	0x00000000	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.phNewContext.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.phNewContext.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.phNewContext.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.phNewContext.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.phNewContext.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pOutput.null	OK	0x80090321	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pOutput.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pOutput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pOutput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pOutput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pOutput.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pfContextAttr.null	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pfContextAttr.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pfContextAttr.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pfContextAttr.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pfContextAttr.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pfContextAttr.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pInput.pBuffers.null	OK	0x80090308	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pInput.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pInput.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pInput.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pInput.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pInput.pBuffers.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pInput.pvBuffer.null	OK	0x80090308	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pInput.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pInput.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pInput.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pInput.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pInput.pvBuffer.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pOutput.pBuffers.null	OK	0x80090308	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pOutput.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pOutput.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pOutput.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pOutput.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pOutput.pBuffers.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pOutput.pvBuffer.null	OK	0x00000000	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pOutput.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pOutput.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pOutput.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pOutput.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.InitializeSecurityContextW.second.pOutput.pvBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.good	OK	0x00090312	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.phCredential.null	OK	0x80090301	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.phCredential.1000	OK	0x80090301	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.phCredential.FFF4	OK	0x80090301	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.phCredential.noaccess	OK	0x80090301	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.phCredential.decommitted	OK	0x80090301	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.phCredential.readonly	OK	0x00090312	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.phContext.null	OK	0x00090312	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.phContext.readonly	OK	0x80090301	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pInput.null	OK	0x80090308	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pInput.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pInput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pInput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pInput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pInput.readonly	OK	0x00090312	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.phNewContext.null	OK	0x00090312	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.phNewContext.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.phNewContext.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.phNewContext.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.phNewContext.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.phNewContext.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pOutput.null	OK	0x80090321	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pOutput.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pOutput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pOutput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pOutput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pOutput.readonly	OK	0x00090312	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pfContextAttr.null	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pfContextAttr.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pfContextAttr.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pfContextAttr.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pfContextAttr.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pfContextAttr.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pInput.pBuffers.null	OK	0x80090308	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pInput.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pInput.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pInput.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pInput.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pInput.pBuffers.readonly	OK	0x00090312	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pInput.pvBuffer.null	OK	0x80090308	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pInput.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pInput.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pInput.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pInput.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pInput.pvBuffer.readonly	OK	0x00090312	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pOutput.pBuffers.null	OK	0x80090308	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pOutput.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pOutput.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pOutput.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pOutput.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pOutput.pBuffers.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pOutput.pvBuffer.null	OK	0x00090312	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pOutput.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pOutput.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pOutput.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pOutput.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.AcceptSecurityContext.pOutput.pvBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.SIZES.good	OK	0x00000000	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.SIZES.phContext.null	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.SIZES.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.SIZES.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.SIZES.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.SIZES.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.SIZES.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.SIZES.pBuffer.null	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.SIZES.pBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.SIZES.pBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.SIZES.pBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.SIZES.pBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.SIZES.pBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.NAMES.good	OK	0x00000000	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.NAMES.phContext.null	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.NAMES.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.NAMES.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.NAMES.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.NAMES.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.NAMES.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.NAMES.pBuffer.null	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.NAMES.pBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.NAMES.pBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.NAMES.pBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.NAMES.pBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.NAMES.pBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.STREAM_SIZES.good	OK	0x80090302	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.STREAM_SIZES.phContext.null	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_ntlm.QueryContextAttributesW.STREAM_SIZES.phContext.1000	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_ntlm.QueryContextAttributesW.STREAM_SIZES.phContext.FFF4	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_ntlm.QueryContextAttributesW.STREAM_SIZES.phContext.noaccess	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_ntlm.QueryContextAttributesW.STREAM_SIZES.phContext.decommitted	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_ntlm.QueryContextAttributesW.STREAM_SIZES.phContext.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.QueryContextAttributesW.STREAM_SIZES.pBuffer.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.QueryContextAttributesW.STREAM_SIZES.pBuffer.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.QueryContextAttributesW.STREAM_SIZES.pBuffer.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.QueryContextAttributesW.STREAM_SIZES.pBuffer.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.QueryContextAttributesW.STREAM_SIZES.pBuffer.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.QueryContextAttributesW.STREAM_SIZES.pBuffer.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.QueryContextAttributesW.PACKAGE_INFO.good	OK	0x00000000	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.PACKAGE_INFO.phContext.null	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.PACKAGE_INFO.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.PACKAGE_INFO.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.PACKAGE_INFO.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.PACKAGE_INFO.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.PACKAGE_INFO.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.PACKAGE_INFO.pBuffer.null	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.PACKAGE_INFO.pBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.PACKAGE_INFO.pBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.PACKAGE_INFO.pBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.PACKAGE_INFO.pBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryContextAttributesW.PACKAGE_INFO.pBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.QueryCredentialsAttributesW.NAMES.good	OK	0x00000000	-	-
+q1440.sspi_ntlm.QueryCredentialsAttributesW.NAMES.phCredential.null	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryCredentialsAttributesW.NAMES.phCredential.1000	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryCredentialsAttributesW.NAMES.phCredential.FFF4	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryCredentialsAttributesW.NAMES.phCredential.noaccess	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryCredentialsAttributesW.NAMES.phCredential.decommitted	OK	0x80090301	-	-
+q1440.sspi_ntlm.QueryCredentialsAttributesW.NAMES.phCredential.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.QueryCredentialsAttributesW.NAMES.pBuffer.null	OK	0x80090304	-	-
+q1440.sspi_ntlm.QueryCredentialsAttributesW.NAMES.pBuffer.1000	OK	0x80090308	-	-
+q1440.sspi_ntlm.QueryCredentialsAttributesW.NAMES.pBuffer.FFF4	OK	0x80090308	-	-
+q1440.sspi_ntlm.QueryCredentialsAttributesW.NAMES.pBuffer.noaccess	OK	0x80090308	-	-
+q1440.sspi_ntlm.QueryCredentialsAttributesW.NAMES.pBuffer.decommitted	OK	0x80090308	-	-
+q1440.sspi_ntlm.QueryCredentialsAttributesW.NAMES.pBuffer.readonly	OK	0x80090308	-	-
+q1440.sspi_ntlm.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.good	OK	0x80090308	-	-
+q1440.sspi_ntlm.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.phCredential.null	OK	0x80090301	-	the next good call=80090308
+q1440.sspi_ntlm.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.phCredential.1000	OK	0x80090301	-	the next good call=80090308
+q1440.sspi_ntlm.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.phCredential.FFF4	OK	0x80090301	-	the next good call=80090308
+q1440.sspi_ntlm.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.phCredential.noaccess	OK	0x80090301	-	the next good call=80090308
+q1440.sspi_ntlm.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.phCredential.decommitted	OK	0x80090301	-	the next good call=80090308
+q1440.sspi_ntlm.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.phCredential.readonly	OK	0x80090308	-	the next good call=80090308
+q1440.sspi_ntlm.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.pBuffer.null	OK	0x80090308	-	the next good call=80090308
+q1440.sspi_ntlm.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.pBuffer.1000	OK	0x80090308	-	the next good call=80090308
+q1440.sspi_ntlm.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.pBuffer.FFF4	OK	0x80090308	-	the next good call=80090308
+q1440.sspi_ntlm.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.pBuffer.noaccess	OK	0x80090308	-	the next good call=80090308
+q1440.sspi_ntlm.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.pBuffer.decommitted	OK	0x80090308	-	the next good call=80090308
+q1440.sspi_ntlm.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.pBuffer.readonly	OK	0x80090308	-	the next good call=80090308
+q1440.sspi_ntlm.MakeSignature.good	OK	0x00000000	-	-
+q1440.sspi_ntlm.MakeSignature.phContext.null	OK	0x80090301	-	-
+q1440.sspi_ntlm.MakeSignature.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_ntlm.MakeSignature.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_ntlm.MakeSignature.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_ntlm.MakeSignature.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_ntlm.MakeSignature.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.MakeSignature.pMessage.null	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.pMessage.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.pMessage.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.pMessage.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.pMessage.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.pMessage.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.MakeSignature.pMessage.pBuffers.null	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.pMessage.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.pMessage.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.pMessage.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.pMessage.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.pMessage.pBuffers.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.data.pvBuffer.null	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.data.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.data.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.data.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.data.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.data.pvBuffer.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.MakeSignature.token.pvBuffer.null	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.token.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.token.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.token.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.token.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.MakeSignature.token.pvBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.good	OK	0x00000000	-	-
+q1440.sspi_ntlm.VerifySignature.phContext.null	OK	0x80090301	-	-
+q1440.sspi_ntlm.VerifySignature.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_ntlm.VerifySignature.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_ntlm.VerifySignature.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_ntlm.VerifySignature.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_ntlm.VerifySignature.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.VerifySignature.pMessage.null	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.pMessage.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.pMessage.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.pMessage.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.pMessage.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.pMessage.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.VerifySignature.pfQOP.null	OK	0x00000000	-	-
+q1440.sspi_ntlm.VerifySignature.pfQOP.1000	OK	0x00000000	-	-
+q1440.sspi_ntlm.VerifySignature.pfQOP.FFF4	OK	0x00000000	-	-
+q1440.sspi_ntlm.VerifySignature.pfQOP.noaccess	OK	0x00000000	-	-
+q1440.sspi_ntlm.VerifySignature.pfQOP.decommitted	OK	0x00000000	-	-
+q1440.sspi_ntlm.VerifySignature.pfQOP.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.VerifySignature.pMessage.pBuffers.null	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.pMessage.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.pMessage.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.pMessage.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.pMessage.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.pMessage.pBuffers.readonly	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.data.pvBuffer.null	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.data.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.data.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.data.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.data.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.data.pvBuffer.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.VerifySignature.token.pvBuffer.null	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.token.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.token.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.token.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.token.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.VerifySignature.token.pvBuffer.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.CompleteAuthToken.good	OK	0x80090302	-	-
+q1440.sspi_ntlm.CompleteAuthToken.phContext.null	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.phContext.1000	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.phContext.FFF4	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.phContext.noaccess	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.phContext.decommitted	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.phContext.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.pToken.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.pToken.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.pToken.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.pToken.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.pToken.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.pToken.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.pToken.pBuffers.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.pToken.pBuffers.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.pToken.pBuffers.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.pToken.pBuffers.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.pToken.pBuffers.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.pToken.pBuffers.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.pToken.pvBuffer.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.pToken.pvBuffer.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.pToken.pvBuffer.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.pToken.pvBuffer.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.pToken.pvBuffer.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.CompleteAuthToken.pToken.pvBuffer.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.good	OK	0x80090302	-	-
+q1440.sspi_ntlm.ApplyControlToken.phContext.null	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.phContext.1000	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.phContext.FFF4	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.phContext.noaccess	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.phContext.decommitted	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.phContext.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.pInput.null	OK	0x80090304	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.pInput.1000	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.pInput.FFF4	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.pInput.noaccess	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.pInput.decommitted	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.pInput.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.pInput.pBuffers.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.pInput.pBuffers.1000	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.pInput.pBuffers.FFF4	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.pInput.pBuffers.noaccess	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.pInput.pBuffers.decommitted	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.pInput.pBuffers.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.pInput.pvBuffer.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.pInput.pvBuffer.1000	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.pInput.pvBuffer.FFF4	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.pInput.pvBuffer.noaccess	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.pInput.pvBuffer.decommitted	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_ntlm.ApplyControlToken.pInput.pvBuffer.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_ntlm.DeleteSecurityContext.good	OK	0x00000000	-	-
+q1440.sspi_ntlm.DeleteSecurityContext.phContext.null	OK	0x80090301	-	-
+q1440.sspi_ntlm.DeleteSecurityContext.phContext.1000	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.DeleteSecurityContext.phContext.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.DeleteSecurityContext.phContext.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.DeleteSecurityContext.phContext.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_ntlm.DeleteSecurityContext.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.FreeCredentialsHandle.good	OK	0x00000000	-	-
+q1440.sspi_ntlm.FreeCredentialsHandle.phCredential.null	OK	0x80090301	-	-
+q1440.sspi_ntlm.FreeCredentialsHandle.phCredential.1000	OK	0x80090301	-	-
+q1440.sspi_ntlm.FreeCredentialsHandle.phCredential.FFF4	OK	0x80090301	-	-
+q1440.sspi_ntlm.FreeCredentialsHandle.phCredential.noaccess	OK	0x80090301	-	-
+q1440.sspi_ntlm.FreeCredentialsHandle.phCredential.decommitted	OK	0x80090301	-	-
+q1440.sspi_ntlm.FreeCredentialsHandle.phCredential.readonly	OK	0x00000000	-	-
+q1440.sspi_ntlm.end	INFO	-	-	starts=1
+q1440.sspi_negotiate.AcquireCredentialsHandleW.good	OK	0x00000000	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pszPrincipal.null	OK	0x00000000	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pszPrincipal.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pszPrincipal.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pszPrincipal.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pszPrincipal.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pszPrincipal.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pszPackage.null	OK	0x80090305	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pszPackage.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pszPackage.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pszPackage.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pszPackage.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pszPackage.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pvLogonId.null	OK	0x00000000	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pvLogonId.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pvLogonId.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pvLogonId.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pvLogonId.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pvLogonId.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pAuthData.null	OK	0x00000000	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pAuthData.1000	OK	0x80090308	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pAuthData.FFF4	OK	0x80090308	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pAuthData.noaccess	OK	0x80090308	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pAuthData.decommitted	OK	0x80090308	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.pAuthData.readonly	OK	0x8009030E	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.phCredential.null	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.phCredential.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.phCredential.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.phCredential.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.phCredential.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.phCredential.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.ptsExpiry.null	OK	0x00000000	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.ptsExpiry.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.ptsExpiry.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.ptsExpiry.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.ptsExpiry.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcquireCredentialsHandleW.ptsExpiry.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.good	OK	0x00090312	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.phCredential.null	OK	0x80090301	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.phCredential.1000	OK	0x80090301	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.phCredential.FFF4	OK	0x80090301	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.phCredential.noaccess	OK	0x80090301	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.phCredential.decommitted	OK	0x80090301	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.phCredential.readonly	OK	0x00090312	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.phContext.null	OK	0x00090312	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.phContext.readonly	OK	0x80090301	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pszTargetName.null	OK	0x00090312	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pszTargetName.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pszTargetName.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pszTargetName.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pszTargetName.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pszTargetName.readonly	OK	0x00090312	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pInput.null	OK	0x00090312	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pInput.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pInput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pInput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pInput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pInput.readonly	OK	0x00090312	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.phNewContext.null	OK	0x00090312	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.phNewContext.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.phNewContext.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.phNewContext.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.phNewContext.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.phNewContext.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pOutput.null	OK	0x80090308	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pOutput.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pOutput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pOutput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pOutput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pOutput.readonly	OK	0x00090312	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pfContextAttr.null	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pfContextAttr.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pfContextAttr.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pfContextAttr.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pfContextAttr.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pfContextAttr.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.ptsExpiry.null	OK	0x00090312	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.ptsExpiry.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.ptsExpiry.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.ptsExpiry.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.ptsExpiry.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.ptsExpiry.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pOutput.pBuffers.null	OK	0x80090308	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pOutput.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pOutput.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pOutput.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pOutput.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pOutput.pBuffers.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pOutput.pvBuffer.null	OK	0x00090312	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pOutput.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pOutput.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pOutput.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pOutput.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.first.pOutput.pvBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.good	OK	0x00000000	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.phCredential.null	OK	0x00000000	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.phCredential.1000	OK	0x80090301	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.phCredential.FFF4	OK	0x80090301	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.phCredential.noaccess	OK	0x80090301	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.phCredential.decommitted	OK	0x80090301	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.phCredential.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.phContext.null	OK	0x80090302	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pInput.null	OK	0x80090308	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pInput.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pInput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pInput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pInput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pInput.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.phNewContext.null	OK	0x00000000	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.phNewContext.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.phNewContext.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.phNewContext.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.phNewContext.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.phNewContext.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pOutput.null	OK	0x80090321	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pOutput.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pOutput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pOutput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pOutput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pOutput.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pfContextAttr.null	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pfContextAttr.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pfContextAttr.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pfContextAttr.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pfContextAttr.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pfContextAttr.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pInput.pBuffers.null	OK	0x80090308	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pInput.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pInput.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pInput.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pInput.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pInput.pBuffers.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pInput.pvBuffer.null	OK	0x80090308	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pInput.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pInput.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pInput.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pInput.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pInput.pvBuffer.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pOutput.pBuffers.null	OK	0x80090308	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pOutput.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pOutput.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pOutput.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pOutput.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pOutput.pBuffers.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pOutput.pvBuffer.null	OK	0x00000000	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pOutput.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pOutput.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pOutput.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pOutput.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.InitializeSecurityContextW.second.pOutput.pvBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.good	OK	0x00090312	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.phCredential.null	OK	0x80090301	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.phCredential.1000	OK	0x80090301	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.phCredential.FFF4	OK	0x80090301	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.phCredential.noaccess	OK	0x80090301	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.phCredential.decommitted	OK	0x80090301	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.phCredential.readonly	OK	0x00090312	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.phContext.null	OK	0x00090312	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.phContext.readonly	OK	0x80090301	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pInput.null	OK	0x00090312	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pInput.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pInput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pInput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pInput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pInput.readonly	OK	0x00090312	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.phNewContext.null	OK	0x00090312	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.phNewContext.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.phNewContext.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.phNewContext.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.phNewContext.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.phNewContext.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pOutput.null	OK	0x80090321	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pOutput.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pOutput.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pOutput.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pOutput.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pOutput.readonly	OK	0x00090312	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pfContextAttr.null	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pfContextAttr.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pfContextAttr.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pfContextAttr.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pfContextAttr.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pfContextAttr.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pInput.pBuffers.null	OK	0x80090308	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pInput.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pInput.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pInput.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pInput.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pInput.pBuffers.readonly	OK	0x00090312	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pInput.pvBuffer.null	OK	0x80090308	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pInput.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pInput.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pInput.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pInput.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pInput.pvBuffer.readonly	OK	0x00090312	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pOutput.pBuffers.null	OK	0x80090308	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pOutput.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pOutput.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pOutput.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pOutput.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pOutput.pBuffers.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pOutput.pvBuffer.null	OK	0x00090312	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pOutput.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pOutput.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pOutput.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pOutput.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.AcceptSecurityContext.pOutput.pvBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.SIZES.good	OK	0x00000000	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.SIZES.phContext.null	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.SIZES.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.SIZES.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.SIZES.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.SIZES.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.SIZES.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.SIZES.pBuffer.null	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.SIZES.pBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.SIZES.pBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.SIZES.pBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.SIZES.pBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.SIZES.pBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.NAMES.good	OK	0x00000000	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.NAMES.phContext.null	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.NAMES.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.NAMES.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.NAMES.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.NAMES.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.NAMES.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.NAMES.pBuffer.null	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.NAMES.pBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.NAMES.pBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.NAMES.pBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.NAMES.pBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.NAMES.pBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.STREAM_SIZES.good	OK	0x80090302	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.STREAM_SIZES.phContext.null	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_negotiate.QueryContextAttributesW.STREAM_SIZES.phContext.1000	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_negotiate.QueryContextAttributesW.STREAM_SIZES.phContext.FFF4	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_negotiate.QueryContextAttributesW.STREAM_SIZES.phContext.noaccess	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_negotiate.QueryContextAttributesW.STREAM_SIZES.phContext.decommitted	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_negotiate.QueryContextAttributesW.STREAM_SIZES.phContext.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.QueryContextAttributesW.STREAM_SIZES.pBuffer.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.QueryContextAttributesW.STREAM_SIZES.pBuffer.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.QueryContextAttributesW.STREAM_SIZES.pBuffer.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.QueryContextAttributesW.STREAM_SIZES.pBuffer.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.QueryContextAttributesW.STREAM_SIZES.pBuffer.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.QueryContextAttributesW.STREAM_SIZES.pBuffer.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.QueryContextAttributesW.PACKAGE_INFO.good	OK	0x00000000	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.PACKAGE_INFO.phContext.null	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.PACKAGE_INFO.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.PACKAGE_INFO.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.PACKAGE_INFO.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.PACKAGE_INFO.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.PACKAGE_INFO.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.PACKAGE_INFO.pBuffer.null	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.PACKAGE_INFO.pBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.PACKAGE_INFO.pBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.PACKAGE_INFO.pBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.PACKAGE_INFO.pBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryContextAttributesW.PACKAGE_INFO.pBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.QueryCredentialsAttributesW.NAMES.good	OK	0x00000000	-	-
+q1440.sspi_negotiate.QueryCredentialsAttributesW.NAMES.phCredential.null	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryCredentialsAttributesW.NAMES.phCredential.1000	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryCredentialsAttributesW.NAMES.phCredential.FFF4	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryCredentialsAttributesW.NAMES.phCredential.noaccess	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryCredentialsAttributesW.NAMES.phCredential.decommitted	OK	0x80090301	-	-
+q1440.sspi_negotiate.QueryCredentialsAttributesW.NAMES.phCredential.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.QueryCredentialsAttributesW.NAMES.pBuffer.null	OK	0x80090304	-	-
+q1440.sspi_negotiate.QueryCredentialsAttributesW.NAMES.pBuffer.1000	OK	0x80090308	-	-
+q1440.sspi_negotiate.QueryCredentialsAttributesW.NAMES.pBuffer.FFF4	OK	0x80090308	-	-
+q1440.sspi_negotiate.QueryCredentialsAttributesW.NAMES.pBuffer.noaccess	OK	0x80090308	-	-
+q1440.sspi_negotiate.QueryCredentialsAttributesW.NAMES.pBuffer.decommitted	OK	0x80090308	-	-
+q1440.sspi_negotiate.QueryCredentialsAttributesW.NAMES.pBuffer.readonly	OK	0x80090308	-	-
+q1440.sspi_negotiate.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.good	OK	0x80090308	-	-
+q1440.sspi_negotiate.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.phCredential.null	OK	0x80090301	-	the next good call=80090308
+q1440.sspi_negotiate.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.phCredential.1000	OK	0x80090301	-	the next good call=80090308
+q1440.sspi_negotiate.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.phCredential.FFF4	OK	0x80090301	-	the next good call=80090308
+q1440.sspi_negotiate.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.phCredential.noaccess	OK	0x80090301	-	the next good call=80090308
+q1440.sspi_negotiate.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.phCredential.decommitted	OK	0x80090301	-	the next good call=80090308
+q1440.sspi_negotiate.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.phCredential.readonly	OK	0x80090308	-	the next good call=80090308
+q1440.sspi_negotiate.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.pBuffer.null	OK	0x80090308	-	the next good call=80090308
+q1440.sspi_negotiate.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.pBuffer.1000	OK	0x80090308	-	the next good call=80090308
+q1440.sspi_negotiate.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.pBuffer.FFF4	OK	0x80090308	-	the next good call=80090308
+q1440.sspi_negotiate.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.pBuffer.noaccess	OK	0x80090308	-	the next good call=80090308
+q1440.sspi_negotiate.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.pBuffer.decommitted	OK	0x80090308	-	the next good call=80090308
+q1440.sspi_negotiate.QueryCredentialsAttributesW.SUPPORTED_PROTOCOLS.pBuffer.readonly	OK	0x80090308	-	the next good call=80090308
+q1440.sspi_negotiate.MakeSignature.good	OK	0x00000000	-	-
+q1440.sspi_negotiate.MakeSignature.phContext.null	OK	0x80090301	-	-
+q1440.sspi_negotiate.MakeSignature.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_negotiate.MakeSignature.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_negotiate.MakeSignature.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_negotiate.MakeSignature.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_negotiate.MakeSignature.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.MakeSignature.pMessage.null	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.pMessage.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.pMessage.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.pMessage.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.pMessage.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.pMessage.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.MakeSignature.pMessage.pBuffers.null	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.pMessage.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.pMessage.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.pMessage.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.pMessage.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.pMessage.pBuffers.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.data.pvBuffer.null	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.data.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.data.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.data.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.data.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.data.pvBuffer.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.MakeSignature.token.pvBuffer.null	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.token.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.token.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.token.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.token.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.MakeSignature.token.pvBuffer.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.good	OK	0x00000000	-	-
+q1440.sspi_negotiate.VerifySignature.phContext.null	OK	0x80090301	-	-
+q1440.sspi_negotiate.VerifySignature.phContext.1000	OK	0x80090301	-	-
+q1440.sspi_negotiate.VerifySignature.phContext.FFF4	OK	0x80090301	-	-
+q1440.sspi_negotiate.VerifySignature.phContext.noaccess	OK	0x80090301	-	-
+q1440.sspi_negotiate.VerifySignature.phContext.decommitted	OK	0x80090301	-	-
+q1440.sspi_negotiate.VerifySignature.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.VerifySignature.pMessage.null	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.pMessage.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.pMessage.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.pMessage.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.pMessage.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.pMessage.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.VerifySignature.pfQOP.null	OK	0x00000000	-	-
+q1440.sspi_negotiate.VerifySignature.pfQOP.1000	OK	0x00000000	-	-
+q1440.sspi_negotiate.VerifySignature.pfQOP.FFF4	OK	0x00000000	-	-
+q1440.sspi_negotiate.VerifySignature.pfQOP.noaccess	OK	0x00000000	-	-
+q1440.sspi_negotiate.VerifySignature.pfQOP.decommitted	OK	0x00000000	-	-
+q1440.sspi_negotiate.VerifySignature.pfQOP.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.VerifySignature.pMessage.pBuffers.null	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.pMessage.pBuffers.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.pMessage.pBuffers.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.pMessage.pBuffers.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.pMessage.pBuffers.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.pMessage.pBuffers.readonly	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.data.pvBuffer.null	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.data.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.data.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.data.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.data.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.data.pvBuffer.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.VerifySignature.token.pvBuffer.null	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.token.pvBuffer.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.token.pvBuffer.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.token.pvBuffer.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.token.pvBuffer.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.VerifySignature.token.pvBuffer.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.CompleteAuthToken.good	OK	0x80090302	-	-
+q1440.sspi_negotiate.CompleteAuthToken.phContext.null	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.phContext.1000	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.phContext.FFF4	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.phContext.noaccess	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.phContext.decommitted	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.phContext.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.pToken.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.pToken.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.pToken.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.pToken.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.pToken.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.pToken.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.pToken.pBuffers.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.pToken.pBuffers.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.pToken.pBuffers.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.pToken.pBuffers.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.pToken.pBuffers.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.pToken.pBuffers.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.pToken.pvBuffer.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.pToken.pvBuffer.1000	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.pToken.pvBuffer.FFF4	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.pToken.pvBuffer.noaccess	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.pToken.pvBuffer.decommitted	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.CompleteAuthToken.pToken.pvBuffer.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.good	OK	0x80090302	-	-
+q1440.sspi_negotiate.ApplyControlToken.phContext.null	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.phContext.1000	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.phContext.FFF4	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.phContext.noaccess	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.phContext.decommitted	OK	0x80090301	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.phContext.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.pInput.null	OK	0x80090304	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.pInput.1000	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.pInput.FFF4	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.pInput.noaccess	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.pInput.decommitted	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.pInput.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.pInput.pBuffers.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.pInput.pBuffers.1000	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.pInput.pBuffers.FFF4	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.pInput.pBuffers.noaccess	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.pInput.pBuffers.decommitted	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.pInput.pBuffers.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.pInput.pvBuffer.null	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.pInput.pvBuffer.1000	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.pInput.pvBuffer.FFF4	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.pInput.pvBuffer.noaccess	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.pInput.pvBuffer.decommitted	EXC:C0000005	-	-	the next good call=80090302
+q1440.sspi_negotiate.ApplyControlToken.pInput.pvBuffer.readonly	OK	0x80090302	-	the next good call=80090302
+q1440.sspi_negotiate.DeleteSecurityContext.good	OK	0x00000000	-	-
+q1440.sspi_negotiate.DeleteSecurityContext.phContext.null	OK	0x80090301	-	-
+q1440.sspi_negotiate.DeleteSecurityContext.phContext.1000	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.DeleteSecurityContext.phContext.FFF4	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.DeleteSecurityContext.phContext.noaccess	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.DeleteSecurityContext.phContext.decommitted	EXC:C0000005	-	-	-
+q1440.sspi_negotiate.DeleteSecurityContext.phContext.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.FreeCredentialsHandle.good	OK	0x00000000	-	-
+q1440.sspi_negotiate.FreeCredentialsHandle.phCredential.null	OK	0x80090301	-	-
+q1440.sspi_negotiate.FreeCredentialsHandle.phCredential.1000	OK	0x80090301	-	-
+q1440.sspi_negotiate.FreeCredentialsHandle.phCredential.FFF4	OK	0x80090301	-	-
+q1440.sspi_negotiate.FreeCredentialsHandle.phCredential.noaccess	OK	0x80090301	-	-
+q1440.sspi_negotiate.FreeCredentialsHandle.phCredential.decommitted	OK	0x80090301	-	-
+q1440.sspi_negotiate.FreeCredentialsHandle.phCredential.readonly	OK	0x00000000	-	-
+q1440.sspi_negotiate.end	INFO	-	-	starts=1

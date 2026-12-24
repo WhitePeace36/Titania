@@ -1,0 +1,665 @@
+#oracle v2 suite=q1440ofm1 ptr=4 groups=2
+q1440.handler.strcat_s(NULL,10,a)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.strcat_s(b,0,a)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.strcat_s(b,10,NULL)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler.strcat_s(NULL,0,a)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.wcscat_s(NULL,10,a)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.strncat_s(NULL,10,a,1)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.strncat_s(b,0,a,1)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.strncat_s(NULL,0,a,0)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.handler.strncat_s(b,0,a,0)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.strncat_s(b,10,NULL,1)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler.strncat_s(b,10,NULL,0)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.handler.strncat_s(unterminated,2,a,0)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler.strncat_s(unterminated,2,a,1)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler.wcsncat_s(NULL,10,a,1)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._mbsnset_s(b,0,x,1)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._mbsnset_s(NULL,5,x,1)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._mbsnbset_s(b,0,x,1)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._mbsnbset_s(NULL,5,x,1)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._strnset_s(b,0,x,1)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._strnset_s(NULL,0,x,0)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.handler._wcsnset_s(u,0,x,1)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.strcoll(NULL,a)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler.strcoll(a,NULL)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._stricoll(NULL,a)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._stricoll(a,NULL)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._stricmp(NULL,a)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._stricmp(a,NULL)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler.wcscoll(NULL,a)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler.wcscoll(a,NULL)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._wcsicoll(NULL,a)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._wcsicoll(a,NULL)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._wcsicmp(NULL,a)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._wcsicmp(a,NULL)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._strncoll(NULL,a,1)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._strncoll(a,NULL,1)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._strncoll(NULL,NULL,0)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._strncoll(a,b,80000000)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._strnicoll(NULL,a,1)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._strnicoll(a,NULL,1)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._strnicoll(NULL,NULL,0)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._strnicoll(a,b,80000000)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._strnicmp(NULL,a,1)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._strnicmp(a,NULL,1)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._strnicmp(NULL,NULL,0)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._strnicmp(a,b,80000000)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._mbscmp(NULL,a)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._mbscmp(a,NULL)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._mbsicmp(NULL,a)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._mbsicmp(a,NULL)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._mbscoll(NULL,a)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler._mbscoll(a,NULL)	OK	0x00000000	-	2147483647 [616200] errno=22 handler=1
+q1440.handler.wcstombs_s(&r,b,0,ab,2)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.wcstombs_s(&r,NULL,5,ab,2)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.wcstombs_s(&r,NULL,0,ab,2)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.handler.wcstombs_s(&r,b,10,NULL,2)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler.wcstombs_s(NULL,b,10,ab,2)	OK	0x00000000	-	0 [610000] errno=77 handler=0
+q1440.handler.wcstombs_s(&r,b,1,ab,2)	OK	0x00000000	-	34 [006200] errno=34 handler=1
+q1440.handler.mbstowcs_s(&r,b,0,ab,2)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.mbstowcs_s(&r,NULL,5,ab,2)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.mbstowcs_s(&r,NULL,0,ab,2)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.handler.mbstowcs_s(&r,b,10,NULL,2)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.mbstowcs_s(NULL,b,10,ab,2)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.handler.mbstowcs_s(&r,b,1,ab,2)	OK	0x00000000	-	34 [616200] errno=34 handler=1
+q1440.handler.wcstombs(b,NULL,1)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler.mbstowcs(u,NULL,1)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler.mbsrtowcs(u,NULL,1,NULL)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler.wcsrtombs(b,NULL,1,NULL)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler.wctomb_s(&n,b,0,x)	OK	0x00000000	-	34 [616200] errno=34 handler=1
+q1440.handler.wctomb_s(&n,NULL,5,x)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.handler._mktemp(NULL)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler._mktemp(ab)	OK	0x00000000	-	NULL [006200] errno=22 handler=1
+q1440.handler._wmktemp(NULL)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler._mktemp_s(b,0)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._mktemp_s(NULL,10)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._mktemp_s(ab,3)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler._mktemp_s(ab,2)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler._wmktemp_s(NULL,10)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._wmktemp_s(u,0)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._getcwd(b,0)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler._getcwd(b,-1)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler._getcwd(NULL,-1)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler._getcwd(NULL,0)	OK	0x00000000	-	set [616200] errno=77 handler=0
+q1440.handler._getcwd(b,2)	OK	0x00000000	-	NULL [006200] errno=34 handler=0
+q1440.handler._wgetcwd(u,-1)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler._getdcwd(0,b,-1)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler._getdcwd(0,b,0)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler._getdcwd(0,NULL,0)	OK	0x00000000	-	set [616200] errno=77 handler=0
+q1440.handler._getdcwd(77,b,10)	OK	0x00000000	-	NULL [616200] errno=13 handler=2
+q1440.handler._getdcwd(-1,b,10)	OK	0x00000000	-	NULL [616200] errno=13 handler=2
+q1440.handler._getdcwd(17,b,300)	OK	0x00000000	-	NULL [616200] errno=13 handler=1
+q1440.handler._findfirst64(*,NULL)	OK	0x00000000	-	4294967295 errno=22 handler=1
+q1440.handler._findfirst64(NULL,p)	OK	0x00000000	-	4294967295 errno=22 handler=1
+q1440.handler._findnext64(-1,p)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler._findnext64(1,NULL)	OK	0x00000000	-	-1 [616200] errno=2 handler=0
+q1440.handler._findclose(-1)	OK	0x00000000	-	-1 [616200] errno=22 handler=0
+q1440.handler._stat64(x,NULL)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler._stat64(NULL,p)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler._stat64(missing,NULL)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler._wstat64(x,NULL)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler._fstat64(77,NULL)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler._fstat64(-1,p)	OK	0x00000000	-	-1 [616200] errno=9 handler=1
+q1440.handler.rename(ab,NULL)	OK	0x00000000	-	-1 [616200] errno=2 handler=0
+q1440.handler.rename(NULL,ab)	OK	0x00000000	-	-1 [616200] errno=2 handler=0
+q1440.handler.remove(NULL)	OK	0x00000000	-	-1 [616200] errno=2 handler=0
+q1440.handler._unlink(NULL)	OK	0x00000000	-	-1 [616200] errno=2 handler=0
+q1440.handler._access(NULL,0)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler._access(folder,8)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler._access(folder,-1)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler._chdir(NULL)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler._mkdir(NULL)	OK	0x00000000	-	-1 [616200] errno=2 handler=0
+q1440.handler._rmdir(NULL)	OK	0x00000000	-	-1 [616200] errno=2 handler=0
+q1440.handler._chmod(NULL,128)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler._chdrive(77)	OK	0x00000000	-	-1 [616200] errno=13 handler=1
+q1440.handler._chdrive(-1)	OK	0x00000000	-	-1 [616200] errno=13 handler=1
+q1440.handler.tmpfile_s(NULL)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._fdopen(-1,r)	OK	0x00000000	-	NULL [616200] errno=9 handler=1
+q1440.handler._fdopen(77,r)	OK	0x00000000	-	NULL [616200] errno=9 handler=1
+q1440.handler._fdopen(0,NULL)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler.freopen(x,r,NULL)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler.fopen(NULL,r)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler.fopen(empty,r)	OK	0x00000000	-	NULL [616200] errno=22 handler=0
+q1440.handler.fopen(x,NULL)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler.fopen_s(NULL,x,r)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._cputs(NULL)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler._cputws(NULL)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler._cgets(NULL)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler.fclose(NULL)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler.fputs(NULL,NULL)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler.puts(NULL)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler.fseek(NULL)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler.feof(NULL)	OK	0x00000000	-	0 [616200] errno=22 handler=1
+q1440.handler._fileno(NULL)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler.ungetc(a,NULL)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler._searchenv_s(x,PATH,b,0)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._searchenv_s(x,PATH,NULL,10)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._searchenv_s(NULL,PATH,b,10)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler._searchenv_s(empty,PATH,b,10)	OK	0x00000000	-	2 [006200] errno=2 handler=0
+q1440.handler._searchenv_s(cmd.exe,NULL,b,300)	CRASH:C0000409	-	-	-
+q1440.handler._searchenv_s(cmd.exe,PATH,b,3)	OK	0x00000000	-	34 [006200] errno=34 handler=0
+q1440.handler._makepath_s(b,3,C,x,y,z)	OK	0x00000000	-	34 [003A78] errno=34 handler=1
+q1440.handler._makepath_s(b,0,C,x,y,z)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._splitpath(NULL)	OK	0x00000000	-	returns [006200] errno=22 handler=1
+q1440.handler._splitpath_s(NULL)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler._splitpath_s(drive_NULL_with_size)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.getenv_s(&r,b,0,PATH)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.getenv_s(&r,NULL,0,PATH)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.handler.getenv_s(&r,NULL,5,PATH)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.getenv_s(&r,b,10,NULL)	OK	0x00000000	-	0 [006200] errno=77 handler=0
+q1440.handler.getenv_s(NULL,b,10,PATH)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.getenv(NULL)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler._dupenv_s(NULL,&r,PATH)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._dupenv_s(&p,&r,NULL)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._putenv(NULL)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler._putenv(no_equals)	OK	0x00000000	-	-1 [616200] errno=22 handler=0
+q1440.handler._putenv_s(a,NULL)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._putenv_s(NULL,a)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._putenv_s(empty,a)	OK	0x00000000	-	22 [616200] errno=22 handler=0
+q1440.handler._gmtime64_s(NULL,t0)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._gmtime64_s(&t,NULL)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._gmtime64_s(&t,-90000)	OK	0x00000000	-	22 [616200] errno=22 handler=0
+q1440.handler._localtime64_s(NULL,t0)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._localtime64_s(&t,NULL)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._localtime64_s(&t,-90000)	OK	0x00000000	-	22 [616200] errno=22 handler=0
+q1440.handler._gmtime64(NULL)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler.strftime(NULL,10,%Y,tm)	OK	0x00000000	-	0 [616200] errno=22 handler=1
+q1440.handler.wcsftime(NULL,10,%Y,tm)	OK	0x00000000	-	0 [616200] errno=22 handler=1
+q1440.handler.strftime(b,0,%Y,tm)	OK	0x00000000	-	0 [616200] errno=22 handler=1
+q1440.handler.wcsftime(b,0,%Y,tm)	OK	0x00000000	-	0 [616200] errno=22 handler=1
+q1440.handler.strftime(b,3,%Y,tm)	OK	0x00000000	-	0 [006200] errno=34 handler=0
+q1440.handler.wcsftime(b,3,%Y,tm)	OK	0x00000000	-	0 [616200] errno=34 handler=0
+q1440.handler.strftime(b,10,%Y,NULL)	OK	0x00000000	-	0 [006200] errno=22 handler=1
+q1440.handler.wcsftime(b,10,%Y,NULL)	OK	0x00000000	-	0 [616200] errno=22 handler=1
+q1440.handler.strftime(b,10,text,NULL)	OK	0x00000000	-	0 [006200] errno=22 handler=1
+q1440.handler.wcsftime(b,10,text,NULL)	OK	0x00000000	-	2 [616200] errno=77 handler=0
+q1440.handler.strftime(b,10,%Q,tm)	OK	0x00000000	-	0 [006200] errno=22 handler=1
+q1440.handler.wcsftime(b,10,%Q,tm)	OK	0x00000000	-	0 [616200] errno=22 handler=1
+q1440.handler.strftime(b,10,%,tm)	OK	0x00000000	-	0 [006200] errno=22 handler=1
+q1440.handler.wcsftime(b,10,%,tm)	OK	0x00000000	-	0 [616200] errno=22 handler=1
+q1440.handler.strftime(b,10,%#Q,tm)	OK	0x00000000	-	0 [006200] errno=22 handler=1
+q1440.handler.wcsftime(b,10,%#Q,tm)	OK	0x00000000	-	0 [616200] errno=22 handler=1
+q1440.handler.strftime(b,10,NULL,tm)	OK	0x00000000	-	0 [006200] errno=22 handler=1
+q1440.handler.wcsftime(b,10,NULL,tm)	OK	0x00000000	-	0 [616200] errno=22 handler=1
+q1440.handler.strftime(%m,tm_mon=12)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.strftime(%b,tm_mon=12)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.strftime(%B,tm_mon=12)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.strftime(%m,tm_mon=-1)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.strftime(%d,tm_mday=0)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.strftime(%d,tm_mday=32)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.strftime(%H,tm_hour=24)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.strftime(%I,tm_hour=24)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.strftime(%p,tm_hour=24)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.strftime(%M,tm_min=60)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.strftime(%S,tm_sec=60)	OK	0x00000000	-	2 '60' errno=77 handler=0
+q1440.handler.strftime(%S,tm_sec=61)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.strftime(%a,tm_wday=7)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.strftime(%w,tm_wday=7)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.strftime(%j,tm_yday=366)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.strftime(%U,tm_yday=-1)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.strftime(%Y,tm_year=-1901)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.strftime(%Y,tm_year=8100)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.strftime(%y,tm_year=8100)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.strftime(%c,tm_mon=12)	OK	0x00000000	-	0 '' errno=22 handler=2
+q1440.handler.asctime(tm_mday=0)	OK	0x00000000	-	NULL '' errno=22 handler=1
+q1440.handler.asctime_s(b,26,tm_mday=0)	OK	0x00000000	-	22 [00620055] errno=22 handler=1
+q1440.handler.asctime(tm_mday=32)	OK	0x00000000	-	NULL '' errno=22 handler=1
+q1440.handler.asctime_s(b,26,tm_mday=32)	OK	0x00000000	-	22 [00620055] errno=22 handler=1
+q1440.handler.asctime(tm_mday=31,February)	OK	0x00000000	-	set 'Fri Jan 31 03:04:05 1970' errno=77 handler=0
+q1440.handler.asctime_s(b,26,tm_mday=31,February)	OK	0x00000000	-	0 [46726920] errno=77 handler=0
+q1440.handler.asctime(tm_mon=12)	OK	0x00000000	-	NULL '' errno=22 handler=1
+q1440.handler.asctime_s(b,26,tm_mon=12)	OK	0x00000000	-	22 [00620055] errno=22 handler=1
+q1440.handler.asctime(tm_hour=24)	OK	0x00000000	-	NULL '' errno=22 handler=1
+q1440.handler.asctime_s(b,26,tm_hour=24)	OK	0x00000000	-	22 [00620055] errno=22 handler=1
+q1440.handler.asctime(tm_min=60)	OK	0x00000000	-	NULL '' errno=22 handler=1
+q1440.handler.asctime_s(b,26,tm_min=60)	OK	0x00000000	-	22 [00620055] errno=22 handler=1
+q1440.handler.asctime(tm_sec=59)	OK	0x00000000	-	set 'Fri Jan  2 03:04:59 1970' errno=77 handler=0
+q1440.handler.asctime_s(b,26,tm_sec=59)	OK	0x00000000	-	0 [46726920] errno=77 handler=0
+q1440.handler.asctime(tm_sec=60)	OK	0x00000000	-	set 'Fri Jan  2 03:04:60 1970' errno=77 handler=0
+q1440.handler.asctime_s(b,26,tm_sec=60)	OK	0x00000000	-	0 [46726920] errno=77 handler=0
+q1440.handler.asctime(tm_sec=61)	OK	0x00000000	-	NULL '' errno=22 handler=1
+q1440.handler.asctime_s(b,26,tm_sec=61)	OK	0x00000000	-	22 [00620055] errno=22 handler=1
+q1440.handler.asctime(tm_wday=7)	OK	0x00000000	-	NULL '' errno=22 handler=1
+q1440.handler.asctime_s(b,26,tm_wday=7)	OK	0x00000000	-	22 [00620055] errno=22 handler=1
+q1440.handler.asctime(tm_year=-1)	OK	0x00000000	-	NULL '' errno=22 handler=1
+q1440.handler.asctime_s(b,26,tm_year=-1)	OK	0x00000000	-	22 [00620055] errno=22 handler=1
+q1440.handler.asctime(tm_year=-1901)	OK	0x00000000	-	NULL '' errno=22 handler=1
+q1440.handler.asctime_s(b,26,tm_year=-1901)	OK	0x00000000	-	22 [00620055] errno=22 handler=1
+q1440.handler.asctime(tm_year=8099)	OK	0x00000000	-	set 'Fri Jan  2 03:04:05 9999' errno=77 handler=0
+q1440.handler.asctime_s(b,26,tm_year=8099)	OK	0x00000000	-	0 [46726920] errno=77 handler=0
+q1440.handler.asctime(tm_year=8100)	OK	0x00000000	-	set 'Fri Jan  2 03:04:05 :000' errno=77 handler=0
+q1440.handler.asctime_s(b,26,tm_year=8100)	OK	0x00000000	-	0 [46726920] errno=77 handler=0
+q1440.handler.asctime(NULL)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler.asctime_s(NULL,26,tm)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.asctime_s(b,25,tm)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler.asctime_s(b,0,tm)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.asctime_s(b,26,NULL)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler._wasctime(NULL)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler._wctime64(NULL)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler._wctime64(-90000)	OK	0x00000000	-	NULL [616200] errno=22 handler=0
+q1440.handler._ctime64_s(b,26,NULL)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler._ctime64_s(b,25,t)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler._ctime64_s(NULL,26,t)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._ctime64_s(b,26,-90000)	OK	0x00000000	-	22 [006200] errno=22 handler=0
+q1440.handler._get_tzname(&r,b,0,0)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._get_tzname(&r,NULL,0,0)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.handler._get_tzname(&r,NULL,5,0)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._get_tzname(&r,b,30,2)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler._get_tzname(NULL,b,30,0)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler._get_tzname(&r,b,2,0)	OK	0x00000000	-	34 [006200] errno=77 handler=0
+q1440.handler._get_timezone(NULL)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._get_daylight(NULL)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._get_dstbias(NULL)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._ecvt_s(NULL,10)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._ecvt_s(b,0)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._ecvt_s(b,10,dec_NULL)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler._ecvt_s(b,10,sign_NULL)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler._ecvt_s(b,3,count_5)	OK	0x00000000	-	34 [000000] errno=34 handler=1
+q1440.handler._ecvt_s(b,10,count_-1)	OK	0x00000000	-	0 [000000] errno=77 handler=0
+q1440.handler._fcvt_s(NULL,10)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._fcvt_s(b,0)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler._fcvt_s(b,10,dec_NULL)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler._fcvt_s(b,10,sign_NULL)	OK	0x00000000	-	22 [006200] errno=22 handler=1
+q1440.handler._fcvt_s(b,3,count_5)	OK	0x00000000	-	34 [006200] errno=34 handler=1
+q1440.handler._fcvt_s(b,10,count_-1)	OK	0x00000000	-	0 [000000] errno=77 handler=0
+q1440.handler.strtol(12,&e,37)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler.strtol(12,&e,-1)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler.strtol(12,&e,1)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler.strtol(NULL,&e,10)	OK	0x00000000	-	0 end NULL errno=22 handler=1
+q1440.handler.strtoul(12,&e,37)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler.strtoul(12,&e,-1)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler.strtoul(12,&e,1)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler.strtoul(NULL,&e,10)	OK	0x00000000	-	0 end NULL errno=22 handler=1
+q1440.handler._strtoi64(12,&e,37)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler._strtoi64(12,&e,-1)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler._strtoi64(12,&e,1)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler._strtoi64(NULL,&e,10)	OK	0x00000000	-	0 end NULL errno=22 handler=1
+q1440.handler._strtoui64(12,&e,37)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler._strtoui64(12,&e,-1)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler._strtoui64(12,&e,1)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler._strtoui64(NULL,&e,10)	OK	0x00000000	-	0 end NULL errno=22 handler=1
+q1440.handler.wcstol(12,&e,37)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler.wcstol(12,&e,-1)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler.wcstol(12,&e,1)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler.wcstol(NULL,&e,10)	OK	0x00000000	-	0 end NULL errno=22 handler=1
+q1440.handler.wcstoul(12,&e,37)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler.wcstoul(12,&e,-1)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler.wcstoul(12,&e,1)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler.wcstoul(NULL,&e,10)	OK	0x00000000	-	0 end NULL errno=22 handler=1
+q1440.handler._wcstoi64(12,&e,37)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler._wcstoi64(12,&e,-1)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler._wcstoi64(12,&e,1)	OK	0x00000000	-	0 end set errno=22 handler=1
+q1440.handler._wcstoi64(NULL,&e,10)	OK	0x00000000	-	0 end NULL errno=22 handler=1
+q1440.handler.strtod(NULL)	OK	0x00000000	-	0 end NULL errno=22 handler=1
+q1440.handler.qsort(p,3,0,compare)	OK	0x00000000	-	returns [616200] errno=22 handler=1
+q1440.handler.qsort(p,0,0,compare)	OK	0x00000000	-	returns [616200] errno=22 handler=1
+q1440.handler.qsort(p,1,0,compare)	OK	0x00000000	-	returns [616200] errno=22 handler=1
+q1440.handler.qsort(p,3,4,NULL)	OK	0x00000000	-	returns [616200] errno=22 handler=1
+q1440.handler.qsort(p,0,4,NULL)	OK	0x00000000	-	returns [616200] errno=22 handler=1
+q1440.handler.qsort(NULL,0,4,compare)	OK	0x00000000	-	returns [616200] errno=77 handler=0
+q1440.handler.qsort(NULL,3,4,compare)	OK	0x00000000	-	returns [616200] errno=22 handler=1
+q1440.handler.qsort(NULL,0,0,NULL)	OK	0x00000000	-	returns [616200] errno=22 handler=1
+q1440.handler.qsort_s(p,3,0,compare)	OK	0x00000000	-	returns [616200] errno=22 handler=1
+q1440.handler.qsort_s(p,0,0,compare)	OK	0x00000000	-	returns [616200] errno=22 handler=1
+q1440.handler.qsort_s(p,3,4,NULL)	OK	0x00000000	-	returns [616200] errno=22 handler=1
+q1440.handler.qsort_s(p,0,4,NULL)	OK	0x00000000	-	returns [616200] errno=22 handler=1
+q1440.handler.bsearch(k,p,3,4,NULL)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler.bsearch(k,p,0,4,NULL)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler.bsearch(k,p,3,0,compare)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler.bsearch(k,p,0,0,compare)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler.bsearch(k,NULL,0,4,compare)	OK	0x00000000	-	NULL [616200] errno=77 handler=0
+q1440.handler.bsearch(k,NULL,3,4,compare)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler.bsearch(NULL,p,0,4,compare)	OK	0x00000000	-	NULL [616200] errno=77 handler=0
+q1440.handler._lfind(k,p,&n,4,NULL)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler._lfind(k,p,NULL,4,compare)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler._aligned_msize(p,3,0)	OK	0x00000000	-	112 [616200] errno=77 handler=0
+q1440.handler._aligned_msize(p,16,0)	OK	0x00000000	-	100 [616200] errno=77 handler=0
+q1440.handler._aligned_msize(p,0,0)	OK	0x00000000	-	112 [616200] errno=77 handler=0
+q1440.handler._aligned_msize(NULL,16,0)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler._aligned_malloc(10,3)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler._aligned_malloc(10,0)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler._aligned_malloc(0,16)	OK	0x00000000	-	set [616200] errno=77 handler=0
+q1440.handler._aligned_malloc(-1,16)	OK	0x00000000	-	NULL [616200] errno=12 handler=0
+q1440.handler._aligned_realloc(p,200,3)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler._aligned_offset_malloc(10,16,11)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler._aligned_offset_malloc(10,3,1)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler._msize(NULL)	OK	0x00000000	-	-1 [616200] errno=22 handler=1
+q1440.handler._recalloc(NULL,-1,16)	OK	0x00000000	-	NULL [616200] errno=12 handler=0
+q1440.handler._expand(NULL,5)	OK	0x00000000	-	NULL [616200] errno=22 handler=1
+q1440.handler.memcpy_s(NULL,5,b,3)	OK	0x00000000	-	22 [616200] errno=22 handler=1
+q1440.handler.memcpy_s(b,2,a,3)	OK	0x00000000	-	34 [000000] errno=34 handler=1
+q1440.handler.memcpy_s(b,5,NULL,3)	OK	0x00000000	-	22 [000000] errno=22 handler=1
+q1440.handler.memcpy_s(NULL,0,NULL,0)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.handler.end	INFO	-	-	starts=2
+q1440.none.strcat_s(NULL,10,a)	CRASH:C0000409	-	-	-
+q1440.none.strcat_s(b,0,a)	CRASH:C0000409	-	-	-
+q1440.none.strcat_s(b,10,NULL)	CRASH:C0000409	-	-	-
+q1440.none.strcat_s(NULL,0,a)	CRASH:C0000409	-	-	-
+q1440.none.wcscat_s(NULL,10,a)	CRASH:C0000409	-	-	-
+q1440.none.strncat_s(NULL,10,a,1)	CRASH:C0000409	-	-	-
+q1440.none.strncat_s(b,0,a,1)	CRASH:C0000409	-	-	-
+q1440.none.strncat_s(NULL,0,a,0)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.none.strncat_s(b,0,a,0)	CRASH:C0000409	-	-	-
+q1440.none.strncat_s(b,10,NULL,1)	CRASH:C0000409	-	-	-
+q1440.none.strncat_s(b,10,NULL,0)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.none.strncat_s(unterminated,2,a,0)	CRASH:C0000409	-	-	-
+q1440.none.strncat_s(unterminated,2,a,1)	CRASH:C0000409	-	-	-
+q1440.none.wcsncat_s(NULL,10,a,1)	CRASH:C0000409	-	-	-
+q1440.none._mbsnset_s(b,0,x,1)	CRASH:C0000409	-	-	-
+q1440.none._mbsnset_s(NULL,5,x,1)	CRASH:C0000409	-	-	-
+q1440.none._mbsnbset_s(b,0,x,1)	CRASH:C0000409	-	-	-
+q1440.none._mbsnbset_s(NULL,5,x,1)	CRASH:C0000409	-	-	-
+q1440.none._strnset_s(b,0,x,1)	CRASH:C0000409	-	-	-
+q1440.none._strnset_s(NULL,0,x,0)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.none._wcsnset_s(u,0,x,1)	CRASH:C0000409	-	-	-
+q1440.none.strcoll(NULL,a)	CRASH:C0000409	-	-	-
+q1440.none.strcoll(a,NULL)	CRASH:C0000409	-	-	-
+q1440.none._stricoll(NULL,a)	CRASH:C0000409	-	-	-
+q1440.none._stricoll(a,NULL)	CRASH:C0000409	-	-	-
+q1440.none._stricmp(NULL,a)	CRASH:C0000409	-	-	-
+q1440.none._stricmp(a,NULL)	CRASH:C0000409	-	-	-
+q1440.none.wcscoll(NULL,a)	CRASH:C0000409	-	-	-
+q1440.none.wcscoll(a,NULL)	CRASH:C0000409	-	-	-
+q1440.none._wcsicoll(NULL,a)	CRASH:C0000409	-	-	-
+q1440.none._wcsicoll(a,NULL)	CRASH:C0000409	-	-	-
+q1440.none._wcsicmp(NULL,a)	CRASH:C0000409	-	-	-
+q1440.none._wcsicmp(a,NULL)	CRASH:C0000409	-	-	-
+q1440.none._strncoll(NULL,a,1)	CRASH:C0000409	-	-	-
+q1440.none._strncoll(a,NULL,1)	CRASH:C0000409	-	-	-
+q1440.none._strncoll(NULL,NULL,0)	CRASH:C0000409	-	-	-
+q1440.none._strncoll(a,b,80000000)	CRASH:C0000409	-	-	-
+q1440.none._strnicoll(NULL,a,1)	CRASH:C0000409	-	-	-
+q1440.none._strnicoll(a,NULL,1)	CRASH:C0000409	-	-	-
+q1440.none._strnicoll(NULL,NULL,0)	CRASH:C0000409	-	-	-
+q1440.none._strnicoll(a,b,80000000)	CRASH:C0000409	-	-	-
+q1440.none._strnicmp(NULL,a,1)	CRASH:C0000409	-	-	-
+q1440.none._strnicmp(a,NULL,1)	CRASH:C0000409	-	-	-
+q1440.none._strnicmp(NULL,NULL,0)	CRASH:C0000409	-	-	-
+q1440.none._strnicmp(a,b,80000000)	CRASH:C0000409	-	-	-
+q1440.none._mbscmp(NULL,a)	CRASH:C0000409	-	-	-
+q1440.none._mbscmp(a,NULL)	CRASH:C0000409	-	-	-
+q1440.none._mbsicmp(NULL,a)	CRASH:C0000409	-	-	-
+q1440.none._mbsicmp(a,NULL)	CRASH:C0000409	-	-	-
+q1440.none._mbscoll(NULL,a)	CRASH:C0000409	-	-	-
+q1440.none._mbscoll(a,NULL)	CRASH:C0000409	-	-	-
+q1440.none.wcstombs_s(&r,b,0,ab,2)	CRASH:C0000409	-	-	-
+q1440.none.wcstombs_s(&r,NULL,5,ab,2)	CRASH:C0000409	-	-	-
+q1440.none.wcstombs_s(&r,NULL,0,ab,2)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.none.wcstombs_s(&r,b,10,NULL,2)	CRASH:C0000409	-	-	-
+q1440.none.wcstombs_s(NULL,b,10,ab,2)	OK	0x00000000	-	0 [610000] errno=77 handler=0
+q1440.none.wcstombs_s(&r,b,1,ab,2)	CRASH:C0000409	-	-	-
+q1440.none.mbstowcs_s(&r,b,0,ab,2)	CRASH:C0000409	-	-	-
+q1440.none.mbstowcs_s(&r,NULL,5,ab,2)	CRASH:C0000409	-	-	-
+q1440.none.mbstowcs_s(&r,NULL,0,ab,2)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.none.mbstowcs_s(&r,b,10,NULL,2)	CRASH:C0000409	-	-	-
+q1440.none.mbstowcs_s(NULL,b,10,ab,2)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.none.mbstowcs_s(&r,b,1,ab,2)	CRASH:C0000409	-	-	-
+q1440.none.wcstombs(b,NULL,1)	CRASH:C0000409	-	-	-
+q1440.none.mbstowcs(u,NULL,1)	CRASH:C0000409	-	-	-
+q1440.none.mbsrtowcs(u,NULL,1,NULL)	CRASH:C0000409	-	-	-
+q1440.none.wcsrtombs(b,NULL,1,NULL)	CRASH:C0000409	-	-	-
+q1440.none.wctomb_s(&n,b,0,x)	CRASH:C0000409	-	-	-
+q1440.none.wctomb_s(&n,NULL,5,x)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.none._mktemp(NULL)	CRASH:C0000409	-	-	-
+q1440.none._mktemp(ab)	CRASH:C0000409	-	-	-
+q1440.none._wmktemp(NULL)	CRASH:C0000409	-	-	-
+q1440.none._mktemp_s(b,0)	CRASH:C0000409	-	-	-
+q1440.none._mktemp_s(NULL,10)	CRASH:C0000409	-	-	-
+q1440.none._mktemp_s(ab,3)	CRASH:C0000409	-	-	-
+q1440.none._mktemp_s(ab,2)	CRASH:C0000409	-	-	-
+q1440.none._wmktemp_s(NULL,10)	CRASH:C0000409	-	-	-
+q1440.none._wmktemp_s(u,0)	CRASH:C0000409	-	-	-
+q1440.none._getcwd(b,0)	CRASH:C0000409	-	-	-
+q1440.none._getcwd(b,-1)	CRASH:C0000409	-	-	-
+q1440.none._getcwd(NULL,-1)	CRASH:C0000409	-	-	-
+q1440.none._getcwd(NULL,0)	OK	0x00000000	-	set [616200] errno=77 handler=0
+q1440.none._getcwd(b,2)	OK	0x00000000	-	NULL [006200] errno=34 handler=0
+q1440.none._wgetcwd(u,-1)	CRASH:C0000409	-	-	-
+q1440.none._getdcwd(0,b,-1)	CRASH:C0000409	-	-	-
+q1440.none._getdcwd(0,b,0)	CRASH:C0000409	-	-	-
+q1440.none._getdcwd(0,NULL,0)	OK	0x00000000	-	set [616200] errno=77 handler=0
+q1440.none._getdcwd(77,b,10)	CRASH:C0000409	-	-	-
+q1440.none._getdcwd(-1,b,10)	CRASH:C0000409	-	-	-
+q1440.none._getdcwd(17,b,300)	CRASH:C0000409	-	-	-
+q1440.none._findfirst64(*,NULL)	CRASH:C0000409	-	-	-
+q1440.none._findfirst64(NULL,p)	CRASH:C0000409	-	-	-
+q1440.none._findnext64(-1,p)	CRASH:C0000409	-	-	-
+q1440.none._findnext64(1,NULL)	OK	0x00000000	-	-1 [616200] errno=2 handler=0
+q1440.none._findclose(-1)	OK	0x00000000	-	-1 [616200] errno=22 handler=0
+q1440.none._stat64(x,NULL)	CRASH:C0000409	-	-	-
+q1440.none._stat64(NULL,p)	CRASH:C0000409	-	-	-
+q1440.none._stat64(missing,NULL)	CRASH:C0000409	-	-	-
+q1440.none._wstat64(x,NULL)	CRASH:C0000409	-	-	-
+q1440.none._fstat64(77,NULL)	CRASH:C0000409	-	-	-
+q1440.none._fstat64(-1,p)	CRASH:C0000409	-	-	-
+q1440.none.rename(ab,NULL)	OK	0x00000000	-	-1 [616200] errno=2 handler=0
+q1440.none.rename(NULL,ab)	OK	0x00000000	-	-1 [616200] errno=2 handler=0
+q1440.none.remove(NULL)	OK	0x00000000	-	-1 [616200] errno=2 handler=0
+q1440.none._unlink(NULL)	OK	0x00000000	-	-1 [616200] errno=2 handler=0
+q1440.none._access(NULL,0)	CRASH:C0000409	-	-	-
+q1440.none._access(folder,8)	CRASH:C0000409	-	-	-
+q1440.none._access(folder,-1)	CRASH:C0000409	-	-	-
+q1440.none._chdir(NULL)	CRASH:C0000409	-	-	-
+q1440.none._mkdir(NULL)	OK	0x00000000	-	-1 [616200] errno=2 handler=0
+q1440.none._rmdir(NULL)	OK	0x00000000	-	-1 [616200] errno=2 handler=0
+q1440.none._chmod(NULL,128)	CRASH:C0000409	-	-	-
+q1440.none._chdrive(77)	CRASH:C0000409	-	-	-
+q1440.none._chdrive(-1)	CRASH:C0000409	-	-	-
+q1440.none.tmpfile_s(NULL)	CRASH:C0000409	-	-	-
+q1440.none._fdopen(-1,r)	CRASH:C0000409	-	-	-
+q1440.none._fdopen(77,r)	CRASH:C0000409	-	-	-
+q1440.none._fdopen(0,NULL)	CRASH:C0000409	-	-	-
+q1440.none.freopen(x,r,NULL)	CRASH:C0000409	-	-	-
+q1440.none.fopen(NULL,r)	CRASH:C0000409	-	-	-
+q1440.none.fopen(empty,r)	OK	0x00000000	-	NULL [616200] errno=22 handler=0
+q1440.none.fopen(x,NULL)	CRASH:C0000409	-	-	-
+q1440.none.fopen_s(NULL,x,r)	CRASH:C0000409	-	-	-
+q1440.none._cputs(NULL)	CRASH:C0000409	-	-	-
+q1440.none._cputws(NULL)	CRASH:C0000409	-	-	-
+q1440.none._cgets(NULL)	CRASH:C0000409	-	-	-
+q1440.none.fclose(NULL)	CRASH:C0000409	-	-	-
+q1440.none.fputs(NULL,NULL)	CRASH:C0000409	-	-	-
+q1440.none.puts(NULL)	CRASH:C0000409	-	-	-
+q1440.none.fseek(NULL)	CRASH:C0000409	-	-	-
+q1440.none.feof(NULL)	CRASH:C0000409	-	-	-
+q1440.none._fileno(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ungetc(a,NULL)	CRASH:C0000409	-	-	-
+q1440.none._searchenv_s(x,PATH,b,0)	CRASH:C0000409	-	-	-
+q1440.none._searchenv_s(x,PATH,NULL,10)	CRASH:C0000409	-	-	-
+q1440.none._searchenv_s(NULL,PATH,b,10)	CRASH:C0000409	-	-	-
+q1440.none._searchenv_s(empty,PATH,b,10)	OK	0x00000000	-	2 [006200] errno=2 handler=0
+q1440.none._searchenv_s(cmd.exe,NULL,b,300)	CRASH:C0000409	-	-	-
+q1440.none._searchenv_s(cmd.exe,PATH,b,3)	OK	0x00000000	-	34 [006200] errno=34 handler=0
+q1440.none._makepath_s(b,3,C,x,y,z)	CRASH:C0000409	-	-	-
+q1440.none._makepath_s(b,0,C,x,y,z)	CRASH:C0000409	-	-	-
+q1440.none._splitpath(NULL)	CRASH:C0000409	-	-	-
+q1440.none._splitpath_s(NULL)	CRASH:C0000409	-	-	-
+q1440.none._splitpath_s(drive_NULL_with_size)	CRASH:C0000409	-	-	-
+q1440.none.getenv_s(&r,b,0,PATH)	CRASH:C0000409	-	-	-
+q1440.none.getenv_s(&r,NULL,0,PATH)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.none.getenv_s(&r,NULL,5,PATH)	CRASH:C0000409	-	-	-
+q1440.none.getenv_s(&r,b,10,NULL)	OK	0x00000000	-	0 [006200] errno=77 handler=0
+q1440.none.getenv_s(NULL,b,10,PATH)	CRASH:C0000409	-	-	-
+q1440.none.getenv(NULL)	CRASH:C0000409	-	-	-
+q1440.none._dupenv_s(NULL,&r,PATH)	CRASH:C0000409	-	-	-
+q1440.none._dupenv_s(&p,&r,NULL)	CRASH:C0000409	-	-	-
+q1440.none._putenv(NULL)	CRASH:C0000409	-	-	-
+q1440.none._putenv(no_equals)	OK	0x00000000	-	-1 [616200] errno=22 handler=0
+q1440.none._putenv_s(a,NULL)	CRASH:C0000409	-	-	-
+q1440.none._putenv_s(NULL,a)	CRASH:C0000409	-	-	-
+q1440.none._putenv_s(empty,a)	OK	0x00000000	-	22 [616200] errno=22 handler=0
+q1440.none._gmtime64_s(NULL,t0)	CRASH:C0000409	-	-	-
+q1440.none._gmtime64_s(&t,NULL)	CRASH:C0000409	-	-	-
+q1440.none._gmtime64_s(&t,-90000)	OK	0x00000000	-	22 [616200] errno=22 handler=0
+q1440.none._localtime64_s(NULL,t0)	CRASH:C0000409	-	-	-
+q1440.none._localtime64_s(&t,NULL)	CRASH:C0000409	-	-	-
+q1440.none._localtime64_s(&t,-90000)	OK	0x00000000	-	22 [616200] errno=22 handler=0
+q1440.none._gmtime64(NULL)	CRASH:C0000409	-	-	-
+q1440.none.strftime(NULL,10,%Y,tm)	CRASH:C0000409	-	-	-
+q1440.none.wcsftime(NULL,10,%Y,tm)	CRASH:C0000409	-	-	-
+q1440.none.strftime(b,0,%Y,tm)	CRASH:C0000409	-	-	-
+q1440.none.wcsftime(b,0,%Y,tm)	CRASH:C0000409	-	-	-
+q1440.none.strftime(b,3,%Y,tm)	OK	0x00000000	-	0 [006200] errno=34 handler=0
+q1440.none.wcsftime(b,3,%Y,tm)	OK	0x00000000	-	0 [616200] errno=34 handler=0
+q1440.none.strftime(b,10,%Y,NULL)	CRASH:C0000409	-	-	-
+q1440.none.wcsftime(b,10,%Y,NULL)	CRASH:C0000409	-	-	-
+q1440.none.strftime(b,10,text,NULL)	CRASH:C0000409	-	-	-
+q1440.none.wcsftime(b,10,text,NULL)	OK	0x00000000	-	2 [616200] errno=77 handler=0
+q1440.none.strftime(b,10,%Q,tm)	CRASH:C0000409	-	-	-
+q1440.none.wcsftime(b,10,%Q,tm)	CRASH:C0000409	-	-	-
+q1440.none.strftime(b,10,%,tm)	CRASH:C0000409	-	-	-
+q1440.none.wcsftime(b,10,%,tm)	CRASH:C0000409	-	-	-
+q1440.none.strftime(b,10,%#Q,tm)	CRASH:C0000409	-	-	-
+q1440.none.wcsftime(b,10,%#Q,tm)	CRASH:C0000409	-	-	-
+q1440.none.strftime(b,10,NULL,tm)	CRASH:C0000409	-	-	-
+q1440.none.wcsftime(b,10,NULL,tm)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%m,tm_mon=12)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%b,tm_mon=12)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%B,tm_mon=12)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%m,tm_mon=-1)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%d,tm_mday=0)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%d,tm_mday=32)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%H,tm_hour=24)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%I,tm_hour=24)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%p,tm_hour=24)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%M,tm_min=60)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%S,tm_sec=60)	OK	0x00000000	-	2 '60' errno=77 handler=0
+q1440.none.strftime(%S,tm_sec=61)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%a,tm_wday=7)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%w,tm_wday=7)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%j,tm_yday=366)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%U,tm_yday=-1)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%Y,tm_year=-1901)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%Y,tm_year=8100)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%y,tm_year=8100)	CRASH:C0000409	-	-	-
+q1440.none.strftime(%c,tm_mon=12)	CRASH:C0000409	-	-	-
+q1440.none.asctime(tm_mday=0)	CRASH:C0000409	-	-	-
+q1440.none.asctime_s(b,26,tm_mday=0)	CRASH:C0000409	-	-	-
+q1440.none.asctime(tm_mday=32)	CRASH:C0000409	-	-	-
+q1440.none.asctime_s(b,26,tm_mday=32)	CRASH:C0000409	-	-	-
+q1440.none.asctime(tm_mday=31,February)	OK	0x00000000	-	set 'Fri Jan 31 03:04:05 1970' errno=77 handler=0
+q1440.none.asctime_s(b,26,tm_mday=31,February)	OK	0x00000000	-	0 [46726920] errno=77 handler=0
+q1440.none.asctime(tm_mon=12)	CRASH:C0000409	-	-	-
+q1440.none.asctime_s(b,26,tm_mon=12)	CRASH:C0000409	-	-	-
+q1440.none.asctime(tm_hour=24)	CRASH:C0000409	-	-	-
+q1440.none.asctime_s(b,26,tm_hour=24)	CRASH:C0000409	-	-	-
+q1440.none.asctime(tm_min=60)	CRASH:C0000409	-	-	-
+q1440.none.asctime_s(b,26,tm_min=60)	CRASH:C0000409	-	-	-
+q1440.none.asctime(tm_sec=59)	OK	0x00000000	-	set 'Fri Jan  2 03:04:59 1970' errno=77 handler=0
+q1440.none.asctime_s(b,26,tm_sec=59)	OK	0x00000000	-	0 [46726920] errno=77 handler=0
+q1440.none.asctime(tm_sec=60)	OK	0x00000000	-	set 'Fri Jan  2 03:04:60 1970' errno=77 handler=0
+q1440.none.asctime_s(b,26,tm_sec=60)	OK	0x00000000	-	0 [46726920] errno=77 handler=0
+q1440.none.asctime(tm_sec=61)	CRASH:C0000409	-	-	-
+q1440.none.asctime_s(b,26,tm_sec=61)	CRASH:C0000409	-	-	-
+q1440.none.asctime(tm_wday=7)	CRASH:C0000409	-	-	-
+q1440.none.asctime_s(b,26,tm_wday=7)	CRASH:C0000409	-	-	-
+q1440.none.asctime(tm_year=-1)	CRASH:C0000409	-	-	-
+q1440.none.asctime_s(b,26,tm_year=-1)	CRASH:C0000409	-	-	-
+q1440.none.asctime(tm_year=-1901)	CRASH:C0000409	-	-	-
+q1440.none.asctime_s(b,26,tm_year=-1901)	CRASH:C0000409	-	-	-
+q1440.none.asctime(tm_year=8099)	OK	0x00000000	-	set 'Fri Jan  2 03:04:05 9999' errno=77 handler=0
+q1440.none.asctime_s(b,26,tm_year=8099)	OK	0x00000000	-	0 [46726920] errno=77 handler=0
+q1440.none.asctime(tm_year=8100)	OK	0x00000000	-	set 'Fri Jan  2 03:04:05 :000' errno=77 handler=0
+q1440.none.asctime_s(b,26,tm_year=8100)	OK	0x00000000	-	0 [46726920] errno=77 handler=0
+q1440.none.asctime(NULL)	CRASH:C0000409	-	-	-
+q1440.none.asctime_s(NULL,26,tm)	CRASH:C0000409	-	-	-
+q1440.none.asctime_s(b,25,tm)	CRASH:C0000409	-	-	-
+q1440.none.asctime_s(b,0,tm)	CRASH:C0000409	-	-	-
+q1440.none.asctime_s(b,26,NULL)	CRASH:C0000409	-	-	-
+q1440.none._wasctime(NULL)	CRASH:C0000409	-	-	-
+q1440.none._wctime64(NULL)	CRASH:C0000409	-	-	-
+q1440.none._wctime64(-90000)	OK	0x00000000	-	NULL [616200] errno=22 handler=0
+q1440.none._ctime64_s(b,26,NULL)	CRASH:C0000409	-	-	-
+q1440.none._ctime64_s(b,25,t)	CRASH:C0000409	-	-	-
+q1440.none._ctime64_s(NULL,26,t)	CRASH:C0000409	-	-	-
+q1440.none._ctime64_s(b,26,-90000)	OK	0x00000000	-	22 [006200] errno=22 handler=0
+q1440.none._get_tzname(&r,b,0,0)	CRASH:C0000409	-	-	-
+q1440.none._get_tzname(&r,NULL,0,0)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.none._get_tzname(&r,NULL,5,0)	CRASH:C0000409	-	-	-
+q1440.none._get_tzname(&r,b,30,2)	CRASH:C0000409	-	-	-
+q1440.none._get_tzname(NULL,b,30,0)	CRASH:C0000409	-	-	-
+q1440.none._get_tzname(&r,b,2,0)	OK	0x00000000	-	34 [006200] errno=77 handler=0
+q1440.none._get_timezone(NULL)	CRASH:C0000409	-	-	-
+q1440.none._get_daylight(NULL)	CRASH:C0000409	-	-	-
+q1440.none._get_dstbias(NULL)	CRASH:C0000409	-	-	-
+q1440.none._ecvt_s(NULL,10)	CRASH:C0000409	-	-	-
+q1440.none._ecvt_s(b,0)	CRASH:C0000409	-	-	-
+q1440.none._ecvt_s(b,10,dec_NULL)	CRASH:C0000409	-	-	-
+q1440.none._ecvt_s(b,10,sign_NULL)	CRASH:C0000409	-	-	-
+q1440.none._ecvt_s(b,3,count_5)	CRASH:C0000409	-	-	-
+q1440.none._ecvt_s(b,10,count_-1)	OK	0x00000000	-	0 [000000] errno=77 handler=0
+q1440.none._fcvt_s(NULL,10)	CRASH:C0000409	-	-	-
+q1440.none._fcvt_s(b,0)	CRASH:C0000409	-	-	-
+q1440.none._fcvt_s(b,10,dec_NULL)	CRASH:C0000409	-	-	-
+q1440.none._fcvt_s(b,10,sign_NULL)	CRASH:C0000409	-	-	-
+q1440.none._fcvt_s(b,3,count_5)	CRASH:C0000409	-	-	-
+q1440.none._fcvt_s(b,10,count_-1)	OK	0x00000000	-	0 [000000] errno=77 handler=0
+q1440.none.strtol(12,&e,37)	CRASH:C0000409	-	-	-
+q1440.none.strtol(12,&e,-1)	CRASH:C0000409	-	-	-
+q1440.none.strtol(12,&e,1)	CRASH:C0000409	-	-	-
+q1440.none.strtol(NULL,&e,10)	CRASH:C0000409	-	-	-
+q1440.none.strtoul(12,&e,37)	CRASH:C0000409	-	-	-
+q1440.none.strtoul(12,&e,-1)	CRASH:C0000409	-	-	-
+q1440.none.strtoul(12,&e,1)	CRASH:C0000409	-	-	-
+q1440.none.strtoul(NULL,&e,10)	CRASH:C0000409	-	-	-
+q1440.none._strtoi64(12,&e,37)	CRASH:C0000409	-	-	-
+q1440.none._strtoi64(12,&e,-1)	CRASH:C0000409	-	-	-
+q1440.none._strtoi64(12,&e,1)	CRASH:C0000409	-	-	-
+q1440.none._strtoi64(NULL,&e,10)	CRASH:C0000409	-	-	-
+q1440.none._strtoui64(12,&e,37)	CRASH:C0000409	-	-	-
+q1440.none._strtoui64(12,&e,-1)	CRASH:C0000409	-	-	-
+q1440.none._strtoui64(12,&e,1)	CRASH:C0000409	-	-	-
+q1440.none._strtoui64(NULL,&e,10)	CRASH:C0000409	-	-	-
+q1440.none.wcstol(12,&e,37)	CRASH:C0000409	-	-	-
+q1440.none.wcstol(12,&e,-1)	CRASH:C0000409	-	-	-
+q1440.none.wcstol(12,&e,1)	CRASH:C0000409	-	-	-
+q1440.none.wcstol(NULL,&e,10)	CRASH:C0000409	-	-	-
+q1440.none.wcstoul(12,&e,37)	CRASH:C0000409	-	-	-
+q1440.none.wcstoul(12,&e,-1)	CRASH:C0000409	-	-	-
+q1440.none.wcstoul(12,&e,1)	CRASH:C0000409	-	-	-
+q1440.none.wcstoul(NULL,&e,10)	CRASH:C0000409	-	-	-
+q1440.none._wcstoi64(12,&e,37)	CRASH:C0000409	-	-	-
+q1440.none._wcstoi64(12,&e,-1)	CRASH:C0000409	-	-	-
+q1440.none._wcstoi64(12,&e,1)	CRASH:C0000409	-	-	-
+q1440.none._wcstoi64(NULL,&e,10)	CRASH:C0000409	-	-	-
+q1440.none.strtod(NULL)	CRASH:C0000409	-	-	-
+q1440.none.qsort(p,3,0,compare)	CRASH:C0000409	-	-	-
+q1440.none.qsort(p,0,0,compare)	CRASH:C0000409	-	-	-
+q1440.none.qsort(p,1,0,compare)	CRASH:C0000409	-	-	-
+q1440.none.qsort(p,3,4,NULL)	CRASH:C0000409	-	-	-
+q1440.none.qsort(p,0,4,NULL)	CRASH:C0000409	-	-	-
+q1440.none.qsort(NULL,0,4,compare)	OK	0x00000000	-	returns [616200] errno=77 handler=0
+q1440.none.qsort(NULL,3,4,compare)	CRASH:C0000409	-	-	-
+q1440.none.qsort(NULL,0,0,NULL)	CRASH:C0000409	-	-	-
+q1440.none.qsort_s(p,3,0,compare)	CRASH:C0000409	-	-	-
+q1440.none.qsort_s(p,0,0,compare)	CRASH:C0000409	-	-	-
+q1440.none.qsort_s(p,3,4,NULL)	CRASH:C0000409	-	-	-
+q1440.none.qsort_s(p,0,4,NULL)	CRASH:C0000409	-	-	-
+q1440.none.bsearch(k,p,3,4,NULL)	CRASH:C0000409	-	-	-
+q1440.none.bsearch(k,p,0,4,NULL)	CRASH:C0000409	-	-	-
+q1440.none.bsearch(k,p,3,0,compare)	CRASH:C0000409	-	-	-
+q1440.none.bsearch(k,p,0,0,compare)	CRASH:C0000409	-	-	-
+q1440.none.bsearch(k,NULL,0,4,compare)	OK	0x00000000	-	NULL [616200] errno=77 handler=0
+q1440.none.bsearch(k,NULL,3,4,compare)	CRASH:C0000409	-	-	-
+q1440.none.bsearch(NULL,p,0,4,compare)	OK	0x00000000	-	NULL [616200] errno=77 handler=0
+q1440.none._lfind(k,p,&n,4,NULL)	CRASH:C0000409	-	-	-
+q1440.none._lfind(k,p,NULL,4,compare)	CRASH:C0000409	-	-	-
+q1440.none._aligned_msize(p,3,0)	OK	0x00000000	-	112 [616200] errno=77 handler=0
+q1440.none._aligned_msize(p,16,0)	OK	0x00000000	-	100 [616200] errno=77 handler=0
+q1440.none._aligned_msize(p,0,0)	OK	0x00000000	-	112 [616200] errno=77 handler=0
+q1440.none._aligned_msize(NULL,16,0)	CRASH:C0000409	-	-	-
+q1440.none._aligned_malloc(10,3)	CRASH:C0000409	-	-	-
+q1440.none._aligned_malloc(10,0)	CRASH:C0000409	-	-	-
+q1440.none._aligned_malloc(0,16)	OK	0x00000000	-	set [616200] errno=77 handler=0
+q1440.none._aligned_malloc(-1,16)	OK	0x00000000	-	NULL [616200] errno=12 handler=0
+q1440.none._aligned_realloc(p,200,3)	CRASH:C0000409	-	-	-
+q1440.none._aligned_offset_malloc(10,16,11)	CRASH:C0000409	-	-	-
+q1440.none._aligned_offset_malloc(10,3,1)	CRASH:C0000409	-	-	-
+q1440.none._msize(NULL)	CRASH:C0000409	-	-	-
+q1440.none._recalloc(NULL,-1,16)	OK	0x00000000	-	NULL [616200] errno=12 handler=0
+q1440.none._expand(NULL,5)	CRASH:C0000409	-	-	-
+q1440.none.memcpy_s(NULL,5,b,3)	CRASH:C0000409	-	-	-
+q1440.none.memcpy_s(b,2,a,3)	CRASH:C0000409	-	-	-
+q1440.none.memcpy_s(b,5,NULL,3)	CRASH:C0000409	-	-	-
+q1440.none.memcpy_s(NULL,0,NULL,0)	OK	0x00000000	-	0 [616200] errno=77 handler=0
+q1440.none.end	INFO	-	-	starts=274

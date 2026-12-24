@@ -1,0 +1,8 @@
+q1440.null.no_job_of_mine
+q1440.sums.ends_with_an_access_violation
+q1440.sums.over_PROCESS_TIME_limit
+q1440.sums.refused_by_ACTIVE_PROCESS_limit
+q1440.sums.runs_then_ends_by_itself
+q1440.sums.runs_then_TerminateJobObject
+q1440.sums.runs_then_TerminateProcess
+q1440.sums.two_members_one_after_the_other

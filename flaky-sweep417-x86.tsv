@@ -1,0 +1,6 @@
+1	q1440.chain_without_DEP.NULL.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; SetProcessDEPPolicy(0)=1 dep=0,0;
+2	q1440.chain_without_DEP.NULL.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; SetProcessDEPPolicy(0)=1 dep=0,0;
+3	q1440.chain_without_DEP.NULL.E0001440.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C00000FD; SetProcessDEPPolicy(0)=1 dep=0,0;
+1	q1440.chain_without_DEP.VirtualAlloc_NOACCESS.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; SetProcessDEPPolicy(0)=1 dep=0,0;
+2	q1440.chain_without_DEP.VirtualAlloc_NOACCESS.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C00000FD; SetProcessDEPPolicy(0)=1 dep=0,0;
+3	q1440.chain_without_DEP.VirtualAlloc_NOACCESS.access_violation.first_record.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; SetProcessDEPPolicy(0)=1 dep=0,0;

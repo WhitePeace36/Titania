@@ -1,0 +1,110 @@
+#oracle v2 suite=q1440keys3 ptr=8 groups=2
+q1440.script4.StringRegister.guid.GUID_and_brace.ForceRemove	OK	0x80020009	-	{CLSID{InprocServer32{(default)=a.dll} {01234567-1440-1440-1440-0123456789AB}{{}} Software{}} before {Software{}}
+q1440.script4.StringUnregister.guid.GUID_and_brace.ForceRemove	OK	0x80020009	-	the_same_as before {CLSID{other{} {01234567-1440-1440-1440-0123456789AB}{InprocServer32{}}}}
+q1440.script4.StringRegister.guid.GUID_and_brace.plain	OK	0x80020009	-	{CLSID{InprocServer32{(default)=a.dll} {01234567-1440-1440-1440-0123456789AB}{{}} Software{}} before {Software{}}
+q1440.script4.StringUnregister.guid.GUID_and_brace.plain	OK	0x80020009	-	the_same_as before {CLSID{other{} {01234567-1440-1440-1440-0123456789AB}{InprocServer32{}}}}
+q1440.script4.StringRegister.guid.GUID_and_closing_brace	OK	0x80020009	-	the_same_as before {Software{}}
+q1440.script4.StringUnregister.guid.GUID_and_closing_brace	OK	0x80020009	-	the_same_as before {q1440a{{01234567-1440-1440-1440-0123456789AB}{}} Software{}}
+q1440.script4.StringRegister.guid.GUID_and_closing_brace.Delete	OK	0x80020009	-	{q1440a{} Software{}} before {Software{}}
+q1440.script4.StringUnregister.guid.GUID_and_closing_brace.Delete	OK	0x80020009	-	the_same_as before {q1440a{{01234567-1440-1440-1440-0123456789AB}{}} Software{}}
+q1440.script4.StringRegister.guid.GUID_and_equals_sign	OK	0x00000000	-	{q1440a{x{} {01234567-1440-1440-1440-0123456789AB}=s{}} Software{}} before {Software{}}
+q1440.script4.StringUnregister.guid.GUID_and_equals_sign	OK	0x00000000	-	the_same_as before {q1440a{{01234567-1440-1440-1440-0123456789AB}{}} Software{}}
+q1440.script4.StringRegister.guid.GUID_and_letters	OK	0x00000000	-	{q1440a{{01234567-1440-1440-1440-0123456789AB}ab{}} Software{}} before {Software{}}
+q1440.script4.StringUnregister.guid.GUID_and_letters	OK	0x00000000	-	the_same_as before {q1440a{{01234567-1440-1440-1440-0123456789AB}{}} Software{}}
+q1440.script4.StringRegister.guid.GUID_of_37_characters_and_brace	OK	0x80020009	-	{q1440a{b{} {01234567-1440-1440-1440-0123456789A}{{}} Software{}} before {Software{}}
+q1440.script4.StringUnregister.guid.GUID_of_37_characters_and_brace	OK	0x80020009	-	{Software{}} before {q1440a{} Software{}}
+q1440.script4.StringRegister.guid.GUID_of_39_characters_and_brace	OK	0x80020009	-	{q1440a{b{} {01234567-1440-1440-1440-0123456789ABC}{{}} Software{}} before {Software{}}
+q1440.script4.StringUnregister.guid.GUID_of_39_characters_and_brace	OK	0x80020009	-	{Software{}} before {q1440a{} Software{}}
+q1440.script4.StringRegister.guid.38_characters_that_are_no_GUID_and_brace	OK	0x80020009	-	{q1440a{b{} {012345678144081440814408012345678901AB}{}} Software{}} before {Software{}}
+q1440.script4.StringUnregister.guid.38_characters_that_are_no_GUID_and_brace	OK	0x80020009	-	{Software{}} before {q1440a{} Software{}}
+q1440.script4.StringRegister.guid.equals_sign_and_type_together	OK	0x80020009	-	the_same_as before {Software{}}
+q1440.script4.StringUnregister.guid.equals_sign_and_type_together	OK	0x80020009	-	{Software{} {q1440a}{}} before {q1440a{} Software{} {q1440a}{}}
+q1440.script4.StringRegister.guid.equals_sign_and_type_together.then_a_key	OK	0x80020009	-	the_same_as before {Software{}}
+q1440.script4.StringUnregister.guid.equals_sign_and_type_together.then_a_key	OK	0x00000000	-	{q1440b{} Software{} {q1440a}{}} before {q1440a{} q1440b{} Software{} {q1440a}{}}
+q1440.script4.StringRegister.guid.unknown_type_q	OK	0x80020009	-	the_same_as before {Software{}}
+q1440.script4.StringUnregister.guid.unknown_type_q	OK	0x00000000	-	{Software{} {q1440a}{}} before {q1440a{} Software{} {q1440a}{}}
+q1440.script4.StringRegister.guid.unknown_type_q.then_a_key	OK	0x80020009	-	the_same_as before {Software{}}
+q1440.script4.StringUnregister.guid.unknown_type_q.then_a_key	OK	0x00000000	-	{Software{} {q1440a}{}} before {q1440a{} q1440b{} Software{} {q1440a}{}}
+q1440.script4.StringRegister.guid.unknown_type_q.val	OK	0x80020009	-	the_same_as before {Software{}}
+q1440.script4.StringUnregister.guid.unknown_type_q.val	OK	0x80020009	-	{Software{} {q1440a}{}} before {q1440a{} Software{} {q1440a}{}}
+q1440.script4.StringRegister.guid.letters_behind_the_closing_brace	OK	0x00000000	-	{q1440a{b{}} Software{}} before {Software{}}
+q1440.script4.StringUnregister.guid.letters_behind_the_closing_brace	OK	0x00000000	-	{Software{}} before {q1440a{b{}} Software{}}
+q1440.script4.StringRegister.guid.letters_behind_the_closing_brace.then_a_key	OK	0x00000000	-	{q1440a{b{}} q1440c{} Software{}} before {Software{}}
+q1440.script4.StringUnregister.guid.letters_behind_the_closing_brace.then_a_key	OK	0x00000000	-	{Software{}} before {q1440a{b{}} q1440c{} Software{}}
+q1440.script4.StringRegister.guid.letters_behind_the_last_closing_brace	OK	0x00000000	-	{q1440a{b{}} Software{}} before {Software{}}
+q1440.script4.StringUnregister.guid.letters_behind_the_last_closing_brace	OK	0x00000000	-	{Software{}} before {q1440a{b{}} Software{}}
+q1440.script4.StringRegister.guid.letters_behind_the_opening_brace	OK	0x80020009	-	{q1440a{} Software{} {b{}} before {Software{}}
+q1440.script4.StringUnregister.guid.letters_behind_the_opening_brace	OK	0x00000000	-	the_same_as before {q1440a{b{}} Software{}}
+q1440.script4.end	INFO	-	-	starts=1
+q1440.replace.AddReplacement.quoted_value.plain	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=plain}}}
+q1440.replace.AddReplacement.quoted_value.it''s	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=it's}}}
+q1440.replace.AddReplacement.quoted_value.it's	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=it} s'{}}}
+q1440.replace.AddReplacement.quoted_value.two_words	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=two words}}}
+q1440.replace.AddReplacement.quoted_value.GUID	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)={01234567-1440-1440-}}}
+q1440.replace.AddReplacement.quoted_value.{_c_}	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)={ c }}}}
+q1440.replace.AddReplacement.quoted_value.nothing	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=}}}
+q1440.replace.AddReplacement.quoted_value.x'_y_=_s_'z	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=x} y{(default)=z}}}
+q1440.replace.AddReplacement.quoted_value.percent_inside	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=a%b}}}
+q1440.replace.AddReplacement.quoted_value.another_name	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=%L%}}}
+q1440.replace.AddReplacement.quoted_value.backslash	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=a\b}}}
+q1440.replace.AddReplacement.quoted_value.never_added	OK	0x80020009	-	Add=00000000 {Software{}}
+q1440.replace.AddReplacement.quoted_value.two_percent_signs	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=%}}}
+q1440.replace.AddReplacement.quoted_value.name_in_small_letters	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=plain}}}
+q1440.replace.AddReplacement.quoted_value.added_twice	OK	0x00000000	-	Add=00000000 the_second=00000000 {Software{q1440x{(default)=plain}}}
+q1440.replace.AddReplacement.quoted_value.added_and_cleared	OK	0x80020009	-	Add=00000000 Clear=00000000 {Software{}}
+q1440.replace.AddReplacement.quoted_value.text_around.plain	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=aplainb}}}
+q1440.replace.AddReplacement.quoted_value.text_around.it''s	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=ait'sb}}}
+q1440.replace.AddReplacement.quoted_value.text_around.it's	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=ait} sb'{}}}
+q1440.replace.AddReplacement.quoted_value.text_around.two_words	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=atwo wordsb}}}
+q1440.replace.AddReplacement.quoted_value.text_around.GUID	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=a{01234567-1440-1440}}}
+q1440.replace.AddReplacement.quoted_value.text_around.{_c_}	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=a{ c }b}}}
+q1440.replace.AddReplacement.quoted_value.text_around.nothing	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=ab}}}
+q1440.replace.AddReplacement.quoted_value.text_around.x'_y_=_s_'z	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=ax} y{(default)=zb}}}
+q1440.replace.AddReplacement.quoted_value.text_around.percent_inside	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=aa%bb}}}
+q1440.replace.AddReplacement.quoted_value.text_around.another_name	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=a%L%b}}}
+q1440.replace.AddReplacement.quoted_value.text_around.backslash	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=aa\bb}}}
+q1440.replace.AddReplacement.unquoted_value.plain	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=plain}}}
+q1440.replace.AddReplacement.unquoted_value.it''s	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=it''s}}}
+q1440.replace.AddReplacement.unquoted_value.it's	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=it's}}}
+q1440.replace.AddReplacement.unquoted_value.two_words	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=two} words{}}}
+q1440.replace.AddReplacement.unquoted_value.GUID	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)={01234567-1440-1440-}}}
+q1440.replace.AddReplacement.unquoted_value.{_c_}	OK	0x80020009	-	Add=00000000 {Software{c{} q1440x{(default)={}}}
+q1440.replace.AddReplacement.unquoted_value.nothing	OK	0x80020009	-	Add=00000000 {Software{}}
+q1440.replace.AddReplacement.unquoted_value.x'_y_=_s_'z	OK	0x80020009	-	Add=00000000 {Software{}}
+q1440.replace.AddReplacement.unquoted_value.percent_inside	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=a%b}}}
+q1440.replace.AddReplacement.unquoted_value.another_name	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=%L%}}}
+q1440.replace.AddReplacement.unquoted_value.backslash	OK	0x00000000	-	Add=00000000 {Software{q1440x{(default)=a\b}}}
+q1440.replace.AddReplacement.unquoted_name.plain	OK	0x00000000	-	Add=00000000 {Software{plain{q{}}}}
+q1440.replace.AddReplacement.unquoted_name.it''s	OK	0x00000000	-	Add=00000000 {Software{it''s{q{}}}}
+q1440.replace.AddReplacement.unquoted_name.it's	OK	0x00000000	-	Add=00000000 {Software{it's{q{}}}}
+q1440.replace.AddReplacement.unquoted_name.two_words	OK	0x00000000	-	Add=00000000 {Software{two{} words{q{}}}}
+q1440.replace.AddReplacement.unquoted_name.GUID	OK	0x00000000	-	Add=00000000 {Software{{01234567-1440-1440-1440-0123456789AB}{q{}}}}
+q1440.replace.AddReplacement.unquoted_name.{_c_}	OK	0x80020009	-	Add=00000000 {q{} Software{c{} {{}} {{}}
+q1440.replace.AddReplacement.unquoted_name.nothing	OK	0x80020009	-	Add=00000000 {Software{q{} {{}}}
+q1440.replace.AddReplacement.unquoted_name.x'_y_=_s_'z	OK	0x80020009	-	Add=00000000 {Software{}}
+q1440.replace.AddReplacement.unquoted_name.percent_inside	OK	0x00000000	-	Add=00000000 {Software{a%b{q{}}}}
+q1440.replace.AddReplacement.unquoted_name.another_name	OK	0x00000000	-	Add=00000000 {Software{%L%{q{}}}}
+q1440.replace.AddReplacement.unquoted_name.backslash	OK	0x80020009	-	Add=00000000 {Software{}}
+q1440.replace.AddReplacement.unquoted_name_and_brace.plain	OK	0x80020009	-	Add=00000000 {Software{plain{{} q{}}}
+q1440.replace.AddReplacement.unquoted_name_and_brace.it''s	OK	0x80020009	-	Add=00000000 {Software{it''s{{} q{}}}
+q1440.replace.AddReplacement.unquoted_name_and_brace.it's	OK	0x80020009	-	Add=00000000 {Software{it's{{} q{}}}
+q1440.replace.AddReplacement.unquoted_name_and_brace.two_words	OK	0x80020009	-	Add=00000000 {Software{q{} two{} words{{}}}
+q1440.replace.AddReplacement.unquoted_name_and_brace.GUID	OK	0x80020009	-	Add=00000000 {Software{q{} {01234567-1440-1440-1440-0123456789AB}{{}}}
+q1440.replace.AddReplacement.unquoted_name_and_brace.{_c_}	OK	0x80020009	-	Add=00000000 {q{} Software{c{} {{}}}
+q1440.replace.AddReplacement.unquoted_name_and_brace.nothing	OK	0x80020009	-	Add=00000000 {Software{q{} {{}}}
+q1440.replace.AddReplacement.unquoted_name_and_brace.x'_y_=_s_'z	OK	0x80020009	-	Add=00000000 {Software{}}
+q1440.replace.AddReplacement.unquoted_name_and_brace.percent_inside	OK	0x80020009	-	Add=00000000 {Software{a%b{{} q{}}}
+q1440.replace.AddReplacement.unquoted_name_and_brace.another_name	OK	0x80020009	-	Add=00000000 {Software{%L%{{} q{}}}
+q1440.replace.AddReplacement.unquoted_name_and_brace.backslash	OK	0x80020009	-	Add=00000000 {Software{}}
+q1440.replace.AddReplacement.quoted_name.plain	OK	0x00000000	-	Add=00000000 {Software{plain{q{}}}}
+q1440.replace.AddReplacement.quoted_name.it''s	OK	0x00000000	-	Add=00000000 {Software{it's{q{}}}}
+q1440.replace.AddReplacement.quoted_name.it's	OK	0x00000000	-	Add=00000000 {Software{it{} s'{q{}}}}
+q1440.replace.AddReplacement.quoted_name.two_words	OK	0x00000000	-	Add=00000000 {Software{two words{q{}}}}
+q1440.replace.AddReplacement.quoted_name.GUID	OK	0x00000000	-	Add=00000000 {Software{{01234567-1440-1440-1440-0123456789AB}{q{}}}}
+q1440.replace.AddReplacement.quoted_name.{_c_}	OK	0x00000000	-	Add=00000000 {Software{{ c }{q{}}}}
+q1440.replace.AddReplacement.quoted_name.nothing	OK	0x00000000	-	Add=00000000 {Software{q{}}}
+q1440.replace.AddReplacement.quoted_name.x'_y_=_s_'z	OK	0x00000000	-	Add=00000000 {Software{x{} y{(default)=z q{}}}}
+q1440.replace.AddReplacement.quoted_name.percent_inside	OK	0x00000000	-	Add=00000000 {Software{a%b{q{}}}}
+q1440.replace.AddReplacement.quoted_name.another_name	OK	0x00000000	-	Add=00000000 {Software{%L%{q{}}}}
+q1440.replace.AddReplacement.quoted_name.backslash	OK	0x80020009	-	Add=00000000 {Software{}}
+q1440.replace.end	INFO	-	-	starts=1

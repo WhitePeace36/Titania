@@ -1,0 +1,59 @@
+#oracle v2 suite=q1440job ptr=4 groups=4
+q1440.own.array.x_is_f(n-1)	OK	0x00000000	-	exit code=5; stdout=[it calls itself  ] stderr=[]
+q1440.own.array.x_is_f(n-1).with_an_end	OK	0x00000000	-	exit code=0; stdout=[1 Variant()  2 Variant()  3 Variant()  calls=4 Variant()  ] stderr=[]
+q1440.own.array.ReDim_Preserve	OK	0x00000000	-	exit code=0; stdout=[] stderr=[C~s3.vbs(5, 1) Microsoft VBScript runtime error: Illegal assignment: 'f'    ]
+q1440.own.array.from_a_local	OK	0x00000000	-	exit code=5; stdout=[it calls itself  ] stderr=[]
+q1440.own.array.assign_element	OK	0x00000000	-	exit code=0; stdout=[] stderr=[C~s5.vbs(5, 1) Microsoft VBScript runtime error: Type mismatch: 'f'    ]
+q1440.own.array.element_of_an_element	OK	0x00000000	-	exit code=5; stdout=[it calls itself  ] stderr=[]
+q1440.own.array.UBound_and_For_Each	OK	0x00000000	-	exit code=0; stdout=[4  5  1  ] stderr=[]
+q1440.own.array.On_Error_Resume_Next	OK	0x00000000	-	exit code=0; stdout=[501 Illegal assignment 1  ] stderr=[]
+q1440.own.ByRef.element	OK	0x00000000	-	exit code=5; stdout=[it calls itself  ] stderr=[]
+q1440.own.ByRef.element.with_an_end	OK	0x00000000	-	exit code=0; stdout=[0: 10 20  Variant()  1: 10 20  Variant()  2: 10 20  Variant()  3: 10 20  calls=4 Variant()  ] stderr=[]
+q1440.own.ByRef.element.Call	OK	0x00000000	-	exit code=0; stdout=[0: 10 20  Variant()  1: 10 20  Variant()  2: 10 20  Variant()  3: 10 20  calls=4 Variant()  ] stderr=[]
+q1440.own.ByRef.element.outside	OK	0x00000000	-	exit code=0; stdout=[99  ] stderr=[]
+q1440.own.chain	OK	0x00000000	-	exit code=0; stdout=[calls=4 Node  ] stderr=[]
+q1440.own.chain.member	OK	0x00000000	-	exit code=0; stdout=[calls=4 Node Node  ] stderr=[]
+q1440.own.chain.default_property	OK	0x00000000	-	exit code=0; stdout=[calls=4 Node  ] stderr=[]
+q1440.own.dictionary.x_is_dic(a)	OK	0x00000000	-	exit code=0; stdout=[] stderr=[C~s16.vbs(6, 15) Microsoft VBScript runtime error: Wrong number of arguments or invalid property assignment: 'x'    ]
+q1440.own.dictionary.Set_x_is_dic(a)	OK	0x00000000	-	exit code=0; stdout=[Dictionary  calls=2  ] stderr=[]
+q1440.own.dictionary.no_parameters	OK	0x00000000	-	exit code=0; stdout=[] stderr=[C~s18.vbs(6, 1) Microsoft VBScript runtime error: Wrong number of arguments or invalid property assignment: 'dic'    ]
+q1440.own.dictionary.assign_element.no_parameters	OK	0x00000000	-	exit code=0; stdout=[] stderr=[C~s19.vbs(5, 1) Microsoft VBScript runtime error: Type mismatch: 'dic'    ]
+q1440.own.dictionary.With	OK	0x00000000	-	exit code=0; stdout=[5 5 1  ] stderr=[]
+q1440.own.statement.f_1	OK	0x00000000	-	exit code=0; stdout=[calls=4 Variant()  ] stderr=[]
+q1440.own.statement.Call_f(1)	OK	0x00000000	-	exit code=0; stdout=[calls=4 Variant()  ] stderr=[]
+q1440.own.empty_result	OK	0x00000000	-	exit code=0; stdout=[Empty  Empty  Empty  calls=4 Empty  ] stderr=[]
+q1440.own.string_result	OK	0x00000000	-	exit code=0; stdout=[text  text  text  calls=4 String  ] stderr=[]
+q1440.own.Sub.own_name	OK	0x00000000	-	exit code=0; stdout=[] stderr=[C~s25.vbs(4, 1) Microsoft VBScript runtime error: Type mismatch: 's'    ]
+q1440.own.Sub.assign_own_name	OK	0x00000000	-	exit code=0; stdout=[] stderr=[C~s26.vbs(2, 1) Microsoft VBScript runtime error: Illegal assignment: 's'    ]
+q1440.own.Property_Get.assign_element	OK	0x00000000	-	exit code=0; stdout=[] stderr=[C~s27.vbs(4, 1) Microsoft VBScript runtime error: Type mismatch: 'f'    ]
+q1440.own.same_name_in_a_loop	OK	0x00000000	-	exit code=0; stdout=[Variant()Variant()  calls=3 Variant()  ] stderr=[]
+q1440.own.js	OK	0x00000000	-	exit code=0; stdout=[object  1  ] stderr=[]
+q1440.own.end	INFO	-	-	starts=1
+q1440.exit.holder_closes	OK	0x00000000	-	 before=lives member=ended with 0 holder=ended with 5
+q1440.exit.holder_exits_with_5	OK	0x00000000	-	 before=lives member=ended with 0 holder=ended with 5
+q1440.exit.holder_is_terminated_with_77	OK	0x00000000	-	 before=lives member=ended with 0 holder=ended with 77
+q1440.exit.holder_ends_by_an_exception	OK	0x00000000	-	 before=lives member=ended with 0 holder=ended with E0000001
+q1440.exit.holder_is_a_member.closes	OK	0x00000000	-	 before=lives member=ended with 0 holder=ended with 0
+q1440.exit.holder_is_a_member.closes.has_a_child	OK	0x00000000	-	 before=lives member=ended with 0 holder=ended with 0
+q1440.exit.holder_is_a_member.exits_with_5	OK	0x00000000	-	 before=lives member=ended with 0 holder=ended with 5
+q1440.exit.own_process_closes	OK	0x00000000	-	 member=ended with 0
+q1440.exit.own_process_closes.member_is_suspended	OK	0x00000000	-	 member=ended with 0
+q1440.exit.TerminateJobObject_9	OK	0x00000000	-	 member=ended with 9
+q1440.exit.nested.outer_closes	OK	0x00000000	-	 member=ended with 0
+q1440.exit.last_handle_closed_with_completion_port	OK	0x00000000	-	 member=ended with 0 message 6
+q1440.exit.end	INFO	-	-	starts=1
+q1440.second.clears_the_flag	OK	0x00000000	-	 second=ended with 0 flags=0 after the first holder closed: member=lives in a job=1 the name: error 2
+q1440.second.clears_the_flag.access_set_attributes_only	OK	0x00000000	-	 second=ended with 0 flags=0 after the first holder closed: member=lives in a job=1 the name: error 2
+q1440.second.clears_the_flag.access_query_only	OK	0x00000000	-	 second=ended with 5 flags=2000 after the first holder closed: member=ended with 0 in a job=1 the name: error 2
+q1440.second.clears_the_flag.access_assign_only	OK	0x00000000	-	 second=ended with 5 flags=2000 after the first holder closed: member=ended with 0 in a job=1 the name: error 2
+q1440.second.sets_the_flag	OK	0x00000000	-	 second=ended with 0 flags=2000 after the first holder closed: member=ended with 0 in a job=1 the name: error 2
+q1440.second.keeps_its_handle_1500_ms	OK	0x00000000	-	 flags=2000 after the first holder closed: member=lives in a job=1 the name opens, flags=2000 second=ended with 0 after the second ended: member=ended with 0
+q1440.second.keeps_its_handle_1500_ms.access_synchronize	OK	0x00000000	-	 flags=2000 after the first holder closed: member=lives in a job=1 the name opens, flags=2000 second=ended with 0 after the second ended: member=ended with 0
+q1440.second.clears_the_flag.keeps_its_handle_1500_ms	OK	0x00000000	-	 flags=0 after the first holder closed: member=lives in a job=1 the name opens, flags=0 second=ended with 0 after the second ended: member=lives
+q1440.second.clears_the_flag.first_holder_sets_it_again	OK	0x00000000	-	 second=ended with 0 flags=0 after the first holder closed: member=ended with 0 in a job=1 the name: error 2
+q1440.second.end	INFO	-	-	starts=1
+q1440.start.child	OK	0x00000000	-	 in the member's job=1 in any job=1 in the list=1 processes in the list=4 total=4; job closed: member=ended with 0 server=ended with 0
+q1440.start.com_server	OK	0x00000000	-	 in the member's job=0 in any job=0 in the list=0 processes in the list=2 total=2; job closed: member=ended with 0 server=lives
+q1440.start.service	OK	0x00000000	-	 in the member's job=0 in any job=0 in the list=0 processes in the list=2 total=2; job closed: member=ended with 0 server=lives
+q1440.start.Win32_Process.Create	OK	0x00000000	-	 in the member's job=0 in any job=0 in the list=0 processes in the list=2 total=2; job closed: member=ended with 0 server=lives
+q1440.start.end	INFO	-	-	starts=1

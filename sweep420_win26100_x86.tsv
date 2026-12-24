@@ -1,0 +1,384 @@
+#oracle v2 suite=q1440crt27 ptr=4 groups=3
+q1440.time.msvcrt.no_handler.strftime.[%k]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%s]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%l]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%P]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%f]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%i]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%q]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%v]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%E]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%O]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%Ey]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%Od]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%#k]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%#s]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[ab%k]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00b<38>]
+q1440.time.msvcrt.no_handler.strftime.[ab%kcd]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00b<38>]
+q1440.time.msvcrt.no_handler.strftime.[%]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%%]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=1 errno=77 handler_calls=0 [%\00<38>]
+q1440.time.msvcrt.no_handler.strftime.[%Ek]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%#]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%N]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%+]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%L]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%J]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%K]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%5d]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%-d]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%_d]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%0d]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.no_handler.strftime.[%Y]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=4 errno=77 handler_calls=0 [2026\00<35>]
+q1440.time.msvcrt.no_handler.wcsftime.[%k]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%s]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%l]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%P]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%f]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%i]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%q]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%v]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%E]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%O]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%Ey]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%Od]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%#k]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%#s]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[ab%k]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000b<38>]
+q1440.time.msvcrt.no_handler.wcsftime.[ab%kcd]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000b<38>]
+q1440.time.msvcrt.no_handler.wcsftime.[%]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%%]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=1 errno=77 handler_calls=0 [%\0000<38>]
+q1440.time.msvcrt.no_handler.wcsftime.[%Ek]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%#]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%N]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%+]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%L]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%J]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%K]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%5d]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%-d]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%_d]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%0d]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.no_handler.wcsftime.[%Y]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=4 errno=77 handler_calls=0 [2026\0000<35>]
+q1440.time.msvcrt.handler.strftime.[%k]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%s]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%l]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%P]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%f]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%i]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%q]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%v]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%E]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%O]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%Ey]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%Od]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%#k]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%#s]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[ab%k]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00b<38>]
+q1440.time.msvcrt.handler.strftime.[ab%kcd]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00b<38>]
+q1440.time.msvcrt.handler.strftime.[%]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%%]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=1 errno=77 handler_calls=0 [%\00<38>]
+q1440.time.msvcrt.handler.strftime.[%Ek]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%#]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%N]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%+]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%L]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%J]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%K]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%5d]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%-d]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%_d]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%0d]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\00<39>]
+q1440.time.msvcrt.handler.strftime.[%Y]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=4 errno=77 handler_calls=0 [2026\00<35>]
+q1440.time.msvcrt.handler.wcsftime.[%k]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%s]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%l]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%P]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%f]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%i]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%q]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%v]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%E]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%O]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%Ey]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%Od]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%#k]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%#s]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[ab%k]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000b<38>]
+q1440.time.msvcrt.handler.wcsftime.[ab%kcd]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000b<38>]
+q1440.time.msvcrt.handler.wcsftime.[%]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%%]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=1 errno=77 handler_calls=0 [%\0000<38>]
+q1440.time.msvcrt.handler.wcsftime.[%Ek]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%#]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%N]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%+]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%L]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%J]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%K]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%5d]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%-d]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%_d]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%0d]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 errno=22 handler_calls=0 [\0000<39>]
+q1440.time.msvcrt.handler.wcsftime.[%Y]	OK	0x00000000	-	 no _set_invalid_parameter_handler result=4 errno=77 handler_calls=0 [2026\0000<35>]
+q1440.time.ucrtbase.no_handler.strftime.[%k]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%s]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%l]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%P]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%f]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%i]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%q]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%v]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%E]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%O]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%Ey]	OK	0x00000000	-	 result=2 errno=77 _o__errno=0 handler_calls=0 [26\00<37>]
+q1440.time.ucrtbase.no_handler.strftime.[%Od]	OK	0x00000000	-	 result=2 errno=77 _o__errno=0 handler_calls=0 [24\00<37>]
+q1440.time.ucrtbase.no_handler.strftime.[%#k]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%#s]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[ab%k]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[ab%kcd]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%%]	OK	0x00000000	-	 result=1 errno=77 _o__errno=0 handler_calls=0 [%\00<38>]
+q1440.time.ucrtbase.no_handler.strftime.[%Ek]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%#]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%N]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%+]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%L]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%J]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%K]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%5d]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%-d]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%_d]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%0d]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.strftime.[%Y]	OK	0x00000000	-	 result=4 errno=77 _o__errno=0 handler_calls=0 [2026\00<35>]
+q1440.time.ucrtbase.no_handler.wcsftime.[%k]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%s]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%l]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%P]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%f]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%i]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%q]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%v]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%E]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%O]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%Ey]	OK	0x00000000	-	 result=2 errno=77 _o__errno=0 handler_calls=0 [26\0000<37>]
+q1440.time.ucrtbase.no_handler.wcsftime.[%Od]	OK	0x00000000	-	 result=2 errno=77 _o__errno=0 handler_calls=0 [24\0000<37>]
+q1440.time.ucrtbase.no_handler.wcsftime.[%#k]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%#s]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[ab%k]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[ab%kcd]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%%]	OK	0x00000000	-	 result=1 errno=77 _o__errno=0 handler_calls=0 [%\0000<38>]
+q1440.time.ucrtbase.no_handler.wcsftime.[%Ek]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%#]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%N]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%+]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%L]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%J]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%K]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%5d]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%-d]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%_d]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%0d]	CRASH:C0000409	-	-	-
+q1440.time.ucrtbase.no_handler.wcsftime.[%Y]	OK	0x00000000	-	 result=4 errno=77 _o__errno=0 handler_calls=0 [2026\0000<35>]
+q1440.time.ucrtbase.handler.strftime.[%k]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%s]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%l]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%P]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%f]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%i]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%q]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%v]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%E]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%O]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%Ey]	OK	0x00000000	-	 result=2 errno=77 _o__errno=0 handler_calls=0 [26\00<37>]
+q1440.time.ucrtbase.handler.strftime.[%Od]	OK	0x00000000	-	 result=2 errno=77 _o__errno=0 handler_calls=0 [24\00<37>]
+q1440.time.ucrtbase.handler.strftime.[%#k]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%#s]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[ab%k]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[ab%kcd]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%%]	OK	0x00000000	-	 result=1 errno=77 _o__errno=0 handler_calls=0 [%\00<38>]
+q1440.time.ucrtbase.handler.strftime.[%Ek]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%#]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%N]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%+]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%L]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%J]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%K]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%5d]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%-d]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%_d]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%0d]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\00<39>]
+q1440.time.ucrtbase.handler.strftime.[%Y]	OK	0x00000000	-	 result=4 errno=77 _o__errno=0 handler_calls=0 [2026\00<35>]
+q1440.time.ucrtbase.handler.wcsftime.[%k]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%s]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%l]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%P]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%f]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%i]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%q]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%v]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%E]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%O]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%Ey]	OK	0x00000000	-	 result=2 errno=77 _o__errno=0 handler_calls=0 [26\0000<37>]
+q1440.time.ucrtbase.handler.wcsftime.[%Od]	OK	0x00000000	-	 result=2 errno=77 _o__errno=0 handler_calls=0 [24\0000<37>]
+q1440.time.ucrtbase.handler.wcsftime.[%#k]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%#s]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[ab%k]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000b<38>]
+q1440.time.ucrtbase.handler.wcsftime.[ab%kcd]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000b<38>]
+q1440.time.ucrtbase.handler.wcsftime.[%]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%%]	OK	0x00000000	-	 result=1 errno=77 _o__errno=0 handler_calls=0 [%\0000<38>]
+q1440.time.ucrtbase.handler.wcsftime.[%Ek]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%#]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%N]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%+]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%L]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%J]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%K]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%5d]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%-d]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%_d]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%0d]	OK	0x00000000	-	 result=0 errno=22 _o__errno=0 handler_calls=1 [\0000<39>]
+q1440.time.ucrtbase.handler.wcsftime.[%Y]	OK	0x00000000	-	 result=4 errno=77 _o__errno=0 handler_calls=0 [2026\0000<35>]
+q1440.time.end	INFO	-	-	starts=53
+q1440.o.ucrtbase._o_strtold(NULL).nothing_set	OK	0x00000000	-	 value=0 end=NULL errno=77 _o__errno=22 handler_calls=0
+q1440.o.ucrtbase._o_strtold(NULL).plain_handler	OK	0x00000000	-	 value=0 end=NULL errno=77 _o__errno=22 handler_calls=0
+q1440.o.ucrtbase._o_strtold(NULL)._o__set_handler	OK	0x00000000	-	 value=0 end=NULL errno=77 _o__errno=22 handler_calls=1
+q1440.o.ucrtbase._o__write(-2,NULL,1).nothing_set	OK	0x00000000	-	 result=-1 errno=77 _o__errno=9 handler_calls=0
+q1440.o.ucrtbase._o__write(-2,NULL,1).plain_handler	OK	0x00000000	-	 result=-1 errno=77 _o__errno=9 handler_calls=0
+q1440.o.ucrtbase._o__write(-2,NULL,1)._o__set_handler	OK	0x00000000	-	 result=-1 errno=77 _o__errno=9 handler_calls=0
+q1440.o.ucrtbase._o__write(77,NULL,1).nothing_set	OK	0x00000000	-	 result=-1 errno=77 _o__errno=9 handler_calls=1
+q1440.o.ucrtbase._o__write(77,NULL,1).plain_handler	OK	0x00000000	-	 result=-1 errno=77 _o__errno=9 handler_calls=1
+q1440.o.ucrtbase._o__write(77,NULL,1)._o__set_handler	OK	0x00000000	-	 result=-1 errno=77 _o__errno=9 handler_calls=1
+q1440.o.ucrtbase._o__write(1,NULL,1).nothing_set	OK	0x00000000	-	 result=-1 errno=77 _o__errno=22 handler_calls=1
+q1440.o.ucrtbase._o__write(1,NULL,1).plain_handler	OK	0x00000000	-	 result=-1 errno=77 _o__errno=22 handler_calls=1
+q1440.o.ucrtbase._o__write(1,NULL,1)._o__set_handler	OK	0x00000000	-	 result=-1 errno=77 _o__errno=22 handler_calls=1
+q1440.o.ucrtbase._write(-2,NULL,1).nothing_set	OK	0x00000000	-	 result=-1 errno=9 _o__errno=22 handler_calls=0
+q1440.o.ucrtbase._write(-2,NULL,1).plain_handler	OK	0x00000000	-	 result=-1 errno=9 _o__errno=22 handler_calls=0
+q1440.o.ucrtbase._write(-2,NULL,1)._o__set_handler	OK	0x00000000	-	 result=-1 errno=9 _o__errno=22 handler_calls=0
+q1440.o.ucrtbase._write(77,NULL,1).nothing_set	CRASH:C0000409	-	-	-
+q1440.o.ucrtbase._write(77,NULL,1).plain_handler	OK	0x00000000	-	 result=-1 errno=9 _o__errno=0 handler_calls=1
+q1440.o.ucrtbase._write(77,NULL,1)._o__set_handler	CRASH:C0000409	-	-	-
+q1440.o.ucrtbase._write(1,NULL,1).nothing_set	CRASH:C0000409	-	-	-
+q1440.o.ucrtbase._write(1,NULL,1).plain_handler	OK	0x00000000	-	 result=-1 errno=22 _o__errno=0 handler_calls=1
+q1440.o.ucrtbase._write(1,NULL,1)._o__set_handler	CRASH:C0000409	-	-	-
+q1440.o.ucrtbase._o__fcvt_s.dec_NULL.nothing_set	OK	0x00000000	-	 result=22 dec=5555 sign=5555 [\00<39>] errno=77 _o__errno=22 handler_calls=0
+q1440.o.ucrtbase._o__fcvt_s.dec_NULL.plain_handler	OK	0x00000000	-	 result=22 dec=5555 sign=5555 [\00<39>] errno=77 _o__errno=22 handler_calls=0
+q1440.o.ucrtbase._o__fcvt_s.dec_NULL._o__set_handler	OK	0x00000000	-	 result=22 dec=5555 sign=5555 [\00<39>] errno=77 _o__errno=22 handler_calls=1
+q1440.o.ucrtbase._o__fcvt_s.sign_NULL.nothing_set	OK	0x00000000	-	 result=22 dec=5555 sign=5555 [\00<39>] errno=77 _o__errno=22 handler_calls=1
+q1440.o.ucrtbase._o__fcvt_s.sign_NULL.plain_handler	OK	0x00000000	-	 result=22 dec=5555 sign=5555 [\00<39>] errno=77 _o__errno=22 handler_calls=1
+q1440.o.ucrtbase._o__fcvt_s.sign_NULL._o__set_handler	OK	0x00000000	-	 result=22 dec=5555 sign=5555 [\00<39>] errno=77 _o__errno=22 handler_calls=1
+q1440.o.ucrtbase._o__fcvt_s.4_bytes_for_-123.456_at_3.nothing_set	OK	0x00000000	-	 result=34 dec=5555 sign=5555 [\00<39>] errno=77 _o__errno=34 handler_calls=1
+q1440.o.ucrtbase._o__fcvt_s.4_bytes_for_-123.456_at_3.plain_handler	OK	0x00000000	-	 result=34 dec=5555 sign=5555 [\00<39>] errno=77 _o__errno=34 handler_calls=1
+q1440.o.ucrtbase._o__fcvt_s.4_bytes_for_-123.456_at_3._o__set_handler	OK	0x00000000	-	 result=34 dec=5555 sign=5555 [\00<39>] errno=77 _o__errno=34 handler_calls=1
+q1440.o.ucrtbase._o__fcvt_s.-0.0001_at_3.nothing_set	OK	0x00000000	-	 result=0 dec=FFFFFFFD sign=1 [\00\00<38>] errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__fcvt_s.-0.0001_at_3.plain_handler	OK	0x00000000	-	 result=0 dec=FFFFFFFD sign=1 [\00\00<38>] errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__fcvt_s.-0.0001_at_3._o__set_handler	OK	0x00000000	-	 result=0 dec=FFFFFFFD sign=1 [\00\00<38>] errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__strerror_s(b,100,NULL).nothing_set	OK	0x00000000	-	 result=0 [Result\20too\20large\00<43>] errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__strerror_s(b,100,NULL).plain_handler	OK	0x00000000	-	 result=0 [Result\20too\20large\00<43>] errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__strerror_s(b,100,NULL)._o__set_handler	OK	0x00000000	-	 result=0 [Result\20too\20large\00<43>] errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__strerror_s(b,100,m).nothing_set	OK	0x00000000	-	 result=0 [m:\20Result\20too\20large\00<40>] errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__strerror_s(b,100,m).plain_handler	OK	0x00000000	-	 result=0 [m:\20Result\20too\20large\00<40>] errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__strerror_s(b,100,m)._o__set_handler	OK	0x00000000	-	 result=0 [m:\20Result\20too\20large\00<40>] errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o_wcstombs_s(b,3,abcdef,10).nothing_set	OK	0x00000000	-	 result=34 converted=0 [\00bc<17>] errno=77 _o__errno=34 handler_calls=1
+q1440.o.ucrtbase._o_wcstombs_s(b,3,abcdef,10).plain_handler	OK	0x00000000	-	 result=34 converted=0 [\00bc<17>] errno=77 _o__errno=34 handler_calls=1
+q1440.o.ucrtbase._o_wcstombs_s(b,3,abcdef,10)._o__set_handler	OK	0x00000000	-	 result=34 converted=0 [\00bc<17>] errno=77 _o__errno=34 handler_calls=1
+q1440.o.ucrtbase._o_mbstowcs_s(b,3,abcdef,10).nothing_set	OK	0x00000000	-	 result=34 converted=0 [\0000bc<17>] errno=77 _o__errno=34 handler_calls=1
+q1440.o.ucrtbase._o_mbstowcs_s(b,3,abcdef,10).plain_handler	OK	0x00000000	-	 result=34 converted=0 [\0000bc<17>] errno=77 _o__errno=34 handler_calls=1
+q1440.o.ucrtbase._o_mbstowcs_s(b,3,abcdef,10)._o__set_handler	OK	0x00000000	-	 result=34 converted=0 [\0000bc<17>] errno=77 _o__errno=34 handler_calls=1
+q1440.o.ucrtbase._o__splitpath_s.name_too_long.nothing_set	OK	0x00000000	-	 result=34 [\00:\00<2>] [\00dir\5C\00<14>] [\00<11>] [\00<9>] errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__splitpath_s.name_too_long.plain_handler	OK	0x00000000	-	 result=34 [\00:\00<2>] [\00dir\5C\00<14>] [\00<11>] [\00<9>] errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__splitpath_s.name_too_long._o__set_handler	OK	0x00000000	-	 result=34 [\00:\00<2>] [\00dir\5C\00<14>] [\00<11>] [\00<9>] errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__mktemp.nothing_set	OK	0x00000000	-	 result=the_buffer text=q27ba????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__mktemp.plain_handler	OK	0x00000000	-	 result=the_buffer text=q27ba????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__mktemp._o__set_handler	OK	0x00000000	-	 result=the_buffer text=q27ba????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__mktemp_s.nothing_set	OK	0x00000000	-	 result=0 text=q27ba????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__mktemp_s.plain_handler	OK	0x00000000	-	 result=0 text=q27ba????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__mktemp_s._o__set_handler	OK	0x00000000	-	 result=0 text=q27ba????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__wmktemp.nothing_set	OK	0x00000000	-	 result=the_buffer text=q27aa????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__wmktemp.plain_handler	OK	0x00000000	-	 result=the_buffer text=q27aa????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__wmktemp._o__set_handler	OK	0x00000000	-	 result=the_buffer text=q27aa????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__wmktemp_s.nothing_set	OK	0x00000000	-	 result=0 text=q27aa????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__wmktemp_s.plain_handler	OK	0x00000000	-	 result=0 text=q27aa????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._o__wmktemp_s._o__set_handler	OK	0x00000000	-	 result=0 text=q27aa????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._wmktemp.nothing_set	OK	0x00000000	-	 result=the_buffer text=q27aa????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._wmktemp.plain_handler	OK	0x00000000	-	 result=the_buffer text=q27aa????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._wmktemp._o__set_handler	OK	0x00000000	-	 result=the_buffer text=q27aa????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._wmktemp_s.nothing_set	OK	0x00000000	-	 result=0 text=q27aa????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._wmktemp_s.plain_handler	OK	0x00000000	-	 result=0 text=q27aa????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._wmktemp_s._o__set_handler	OK	0x00000000	-	 result=0 text=q27aa????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._mktemp.nothing_set	OK	0x00000000	-	 result=the_buffer text=q27ba????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._mktemp.plain_handler	OK	0x00000000	-	 result=the_buffer text=q27ba????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._mktemp._o__set_handler	OK	0x00000000	-	 result=the_buffer text=q27ba????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._mktemp_s.nothing_set	OK	0x00000000	-	 result=0 text=q27ba????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._mktemp_s.plain_handler	OK	0x00000000	-	 result=0 text=q27ba????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._mktemp_s._o__set_handler	OK	0x00000000	-	 result=0 text=q27ba????? errno=77 _o__errno=34 handler_calls=0
+q1440.o.ucrtbase._fstat64(-1).nothing_set	CRASH:C0000409	-	-	-
+q1440.o.ucrtbase._fstat64(-1).plain_handler	OK	0x00000000	-	 result=-1 [\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00] errno=9 _o__errno=0 handler_calls=1
+q1440.o.ucrtbase._fstat64(-1)._o__set_handler	CRASH:C0000409	-	-	-
+q1440.o.ucrtbase._o__fstat64(-1).nothing_set	OK	0x00000000	-	 result=-1 [\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00] errno=77 _o__errno=9 handler_calls=0
+q1440.o.ucrtbase._o__fstat64(-1).plain_handler	OK	0x00000000	-	 result=-1 [\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00] errno=77 _o__errno=9 handler_calls=0
+q1440.o.ucrtbase._o__fstat64(-1)._o__set_handler	OK	0x00000000	-	 result=-1 [\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00] errno=77 _o__errno=9 handler_calls=1
+q1440.o.ucrtbase._fcvt_s.dec_NULL.nothing_set	CRASH:C0000409	-	-	-
+q1440.o.ucrtbase._fcvt_s.dec_NULL.plain_handler	OK	0x00000000	-	 result=22 dec=5555 sign=5555 [\00<39>] errno=22 _o__errno=0 handler_calls=1
+q1440.o.ucrtbase._fcvt_s.dec_NULL._o__set_handler	CRASH:C0000409	-	-	-
+q1440.o.ucrtbase._fcvt_s.4_bytes_for_-123.456_at_3.nothing_set	CRASH:C0000409	-	-	-
+q1440.o.ucrtbase._fcvt_s.4_bytes_for_-123.456_at_3.plain_handler	OK	0x00000000	-	 result=34 dec=5555 sign=5555 [\00<39>] errno=34 _o__errno=0 handler_calls=1
+q1440.o.ucrtbase._fcvt_s.4_bytes_for_-123.456_at_3._o__set_handler	CRASH:C0000409	-	-	-
+q1440.o.ucrtbase._fcvt_s.-0.0001_at_3.nothing_set	OK	0x00000000	-	 result=0 dec=FFFFFFFD sign=1 [\00\00<38>] errno=77 _o__errno=0 handler_calls=0
+q1440.o.ucrtbase._fcvt_s.-0.0001_at_3.plain_handler	OK	0x00000000	-	 result=0 dec=FFFFFFFD sign=1 [\00\00<38>] errno=77 _o__errno=0 handler_calls=0
+q1440.o.ucrtbase._fcvt_s.-0.0001_at_3._o__set_handler	OK	0x00000000	-	 result=0 dec=FFFFFFFD sign=1 [\00\00<38>] errno=77 _o__errno=0 handler_calls=0
+q1440.o.ucrtbase._strerror_s(b,100,m).nothing_set	OK	0x00000000	-	 result=0 [m:\20Unknown\20error\00<43>] errno=77 _o__errno=0 handler_calls=0
+q1440.o.ucrtbase._strerror_s(b,100,m).plain_handler	OK	0x00000000	-	 result=0 [m:\20Unknown\20error\00<43>] errno=77 _o__errno=0 handler_calls=0
+q1440.o.ucrtbase._strerror_s(b,100,m)._o__set_handler	OK	0x00000000	-	 result=0 [m:\20Unknown\20error\00<43>] errno=77 _o__errno=0 handler_calls=0
+q1440.o.ucrtbase.wcstombs_s(b,3,abcdef,10).nothing_set	CRASH:C0000409	-	-	-
+q1440.o.ucrtbase.wcstombs_s(b,3,abcdef,10).plain_handler	OK	0x00000000	-	 result=34 converted=0 [\00bc<17>] errno=34 _o__errno=0 handler_calls=1
+q1440.o.ucrtbase.wcstombs_s(b,3,abcdef,10)._o__set_handler	CRASH:C0000409	-	-	-
+q1440.o.ucrtbase.mbstowcs_s(b,3,abcdef,10).nothing_set	CRASH:C0000409	-	-	-
+q1440.o.ucrtbase.mbstowcs_s(b,3,abcdef,10).plain_handler	OK	0x00000000	-	 result=34 converted=0 [\0000bc<17>] errno=34 _o__errno=0 handler_calls=1
+q1440.o.ucrtbase.mbstowcs_s(b,3,abcdef,10)._o__set_handler	CRASH:C0000409	-	-	-
+q1440.o.ucrtbase._splitpath_s.name_too_long.nothing_set	OK	0x00000000	-	 result=34 [\00:\00<2>] [\00dir\5C\00<14>] [\00<11>] [\00<9>] errno=34 _o__errno=0 handler_calls=0
+q1440.o.ucrtbase._splitpath_s.name_too_long.plain_handler	OK	0x00000000	-	 result=34 [\00:\00<2>] [\00dir\5C\00<14>] [\00<11>] [\00<9>] errno=34 _o__errno=0 handler_calls=0
+q1440.o.ucrtbase._splitpath_s.name_too_long._o__set_handler	OK	0x00000000	-	 result=34 [\00:\00<2>] [\00dir\5C\00<14>] [\00<11>] [\00<9>] errno=34 _o__errno=0 handler_calls=0
+q1440.o.ucrtbase._o__strerror_s(b,5,m).nothing_set	OK	0x00000000	-	 result=0 [m:\20N\00<55>] errno=77 _o__errno=0 handler_calls=0
+q1440.o.ucrtbase._o__strerror_s(b,5,m).plain_handler	OK	0x00000000	-	 result=0 [m:\20N\00<55>] errno=77 _o__errno=0 handler_calls=0
+q1440.o.ucrtbase._o__strerror_s(b,5,m)._o__set_handler	OK	0x00000000	-	 result=0 [m:\20N\00<55>] errno=77 _o__errno=0 handler_calls=0
+q1440.o.ucrtbase.strtold(NULL).nothing_set	CRASH:C0000409	-	-	-
+q1440.o.ucrtbase.strtold(NULL).plain_handler	OK	0x00000000	-	 value=0 end=NULL errno=22 _o__errno=0 handler_calls=1
+q1440.o.ucrtbase.strtold(NULL)._o__set_handler	CRASH:C0000409	-	-	-
+q1440.o.ucrtbase._o__write(1,NULL,0).nothing_set	OK	0x00000000	-	 result=0 errno=77 _o__errno=0 handler_calls=0
+q1440.o.ucrtbase._o__write(1,NULL,0).plain_handler	OK	0x00000000	-	 result=0 errno=77 _o__errno=0 handler_calls=0
+q1440.o.ucrtbase._o__write(1,NULL,0)._o__set_handler	OK	0x00000000	-	 result=0 errno=77 _o__errno=0 handler_calls=0
+q1440.o.end	INFO	-	-	starts=17
+q1440.old.msvcrt._write(-2,NULL,1).nothing_set	OK	0x00000000	-	 no _set_invalid_parameter_handler result=-1 errno=9 handler_calls=0
+q1440.old.msvcrt._write(-2,NULL,1).plain_handler	OK	0x00000000	-	 no _set_invalid_parameter_handler result=-1 errno=9 handler_calls=0
+q1440.old.msvcrt._write(77,NULL,1).nothing_set	OK	0x00000000	-	 no _set_invalid_parameter_handler result=-1 errno=9 handler_calls=0
+q1440.old.msvcrt._write(77,NULL,1).plain_handler	OK	0x00000000	-	 no _set_invalid_parameter_handler result=-1 errno=9 handler_calls=0
+q1440.old.msvcrt._write(1,NULL,1).nothing_set	OK	0x00000000	-	 no _set_invalid_parameter_handler result=-1 errno=22 handler_calls=0
+q1440.old.msvcrt._write(1,NULL,1).plain_handler	OK	0x00000000	-	 no _set_invalid_parameter_handler result=-1 errno=22 handler_calls=0
+q1440.old.msvcrt._wmktemp.nothing_set	OK	0x00000000	-	 no _set_invalid_parameter_handler result=the_buffer text=q27aa????? errno=77 handler_calls=0
+q1440.old.msvcrt._wmktemp.plain_handler	OK	0x00000000	-	 no _set_invalid_parameter_handler result=the_buffer text=q27aa????? errno=77 handler_calls=0
+q1440.old.msvcrt._wmktemp_s.nothing_set	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 text=q27aa????? errno=77 handler_calls=0
+q1440.old.msvcrt._wmktemp_s.plain_handler	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 text=q27aa????? errno=77 handler_calls=0
+q1440.old.msvcrt._mktemp.nothing_set	OK	0x00000000	-	 no _set_invalid_parameter_handler result=the_buffer text=q27ba????? errno=77 handler_calls=0
+q1440.old.msvcrt._mktemp.plain_handler	OK	0x00000000	-	 no _set_invalid_parameter_handler result=the_buffer text=q27ba????? errno=77 handler_calls=0
+q1440.old.msvcrt._mktemp_s.nothing_set	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 text=q27ba????? errno=77 handler_calls=0
+q1440.old.msvcrt._mktemp_s.plain_handler	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 text=q27ba????? errno=77 handler_calls=0
+q1440.old.msvcrt._fstat64(-1).nothing_set	OK	0x00000000	-	 no _set_invalid_parameter_handler result=-1 [\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00] errno=9 handler_calls=0
+q1440.old.msvcrt._fstat64(-1).plain_handler	OK	0x00000000	-	 no _set_invalid_parameter_handler result=-1 [\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00] errno=9 handler_calls=0
+q1440.old.msvcrt._fcvt_s.dec_NULL.nothing_set	OK	0x00000000	-	 no _set_invalid_parameter_handler result=22 dec=5555 sign=5555 [\00<39>] errno=22 handler_calls=0
+q1440.old.msvcrt._fcvt_s.dec_NULL.plain_handler	OK	0x00000000	-	 no _set_invalid_parameter_handler result=22 dec=5555 sign=5555 [\00<39>] errno=22 handler_calls=0
+q1440.old.msvcrt._fcvt_s.4_bytes_for_-123.456_at_3.nothing_set	OK	0x00000000	-	 no _set_invalid_parameter_handler result=34 dec=5555 sign=5555 [\00<39>] errno=34 handler_calls=0
+q1440.old.msvcrt._fcvt_s.4_bytes_for_-123.456_at_3.plain_handler	OK	0x00000000	-	 no _set_invalid_parameter_handler result=34 dec=5555 sign=5555 [\00<39>] errno=34 handler_calls=0
+q1440.old.msvcrt._fcvt_s.-0.0001_at_3.nothing_set	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 dec=FFFFFFFD sign=1 [\00\00<38>] errno=77 handler_calls=0
+q1440.old.msvcrt._fcvt_s.-0.0001_at_3.plain_handler	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 dec=FFFFFFFD sign=1 [\00\00<38>] errno=77 handler_calls=0
+q1440.old.msvcrt._strerror_s(b,100,m).nothing_set	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 [m:\20Unknown\20error\00<43>] errno=77 handler_calls=0
+q1440.old.msvcrt._strerror_s(b,100,m).plain_handler	OK	0x00000000	-	 no _set_invalid_parameter_handler result=0 [m:\20Unknown\20error\00<43>] errno=77 handler_calls=0
+q1440.old.msvcrt.wcstombs_s(b,3,abcdef,10).nothing_set	OK	0x00000000	-	 no _set_invalid_parameter_handler result=34 converted=0 [\00bc<17>] errno=34 handler_calls=0
+q1440.old.msvcrt.wcstombs_s(b,3,abcdef,10).plain_handler	OK	0x00000000	-	 no _set_invalid_parameter_handler result=34 converted=0 [\00bc<17>] errno=34 handler_calls=0
+q1440.old.msvcrt.mbstowcs_s(b,3,abcdef,10).nothing_set	OK	0x00000000	-	 no _set_invalid_parameter_handler result=34 converted=0 [\0000bc<17>] errno=34 handler_calls=0
+q1440.old.msvcrt.mbstowcs_s(b,3,abcdef,10).plain_handler	OK	0x00000000	-	 no _set_invalid_parameter_handler result=34 converted=0 [\0000bc<17>] errno=34 handler_calls=0
+q1440.old.msvcrt._splitpath_s.name_too_long.nothing_set	OK	0x00000000	-	 no _set_invalid_parameter_handler result=34 [\00:\00<2>] [\00dir\5C\00<14>] [\00<11>] [\00<9>] errno=34 handler_calls=0
+q1440.old.msvcrt._splitpath_s.name_too_long.plain_handler	OK	0x00000000	-	 no _set_invalid_parameter_handler result=34 [\00:\00<2>] [\00dir\5C\00<14>] [\00<11>] [\00<9>] errno=34 handler_calls=0
+q1440.old.msvcrt.strtold(NULL).nothing_set	OK	0x00000000	-	 no _set_invalid_parameter_handler not exported errno=77 handler_calls=0
+q1440.old.msvcrt.strtold(NULL).plain_handler	OK	0x00000000	-	 no _set_invalid_parameter_handler not exported errno=77 handler_calls=0
+q1440.old.end	INFO	-	-	starts=1

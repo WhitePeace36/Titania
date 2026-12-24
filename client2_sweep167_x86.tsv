@@ -1,0 +1,582 @@
+#oracle v2 suite=q1440misc ptr=4 groups=3
+q1440.setcookie.InternetSetCookieA.year_00_[Fri, 01 Jan 00 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_01_[Fri, 01 Jan 01 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_02_[Fri, 01 Jan 02 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_03_[Fri, 01 Jan 03 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_04_[Fri, 01 Jan 04 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_05_[Fri, 01 Jan 05 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_06_[Fri, 01 Jan 06 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_07_[Fri, 01 Jan 07 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_08_[Fri, 01 Jan 08 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_09_[Fri, 01 Jan 09 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_10_[Fri, 01 Jan 10 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_11_[Fri, 01 Jan 11 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_12_[Fri, 01 Jan 12 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_13_[Fri, 01 Jan 13 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_14_[Fri, 01 Jan 14 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_15_[Fri, 01 Jan 15 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_16_[Fri, 01 Jan 16 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_17_[Fri, 01 Jan 17 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_18_[Fri, 01 Jan 18 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_19_[Fri, 01 Jan 19 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_20_[Fri, 01 Jan 20 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_21_[Fri, 01 Jan 21 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_22_[Fri, 01 Jan 22 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_23_[Fri, 01 Jan 23 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_24_[Fri, 01 Jan 24 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_25_[Fri, 01 Jan 25 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_26_[Fri, 01 Jan 26 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_27_[Fri, 01 Jan 27 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2027-01-05
+q1440.setcookie.InternetSetCookieA.year_28_[Fri, 01 Jan 28 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2028-01-05
+q1440.setcookie.InternetSetCookieA.year_29_[Fri, 01 Jan 29 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2029-01-05
+q1440.setcookie.InternetSetCookieA.year_30_[Fri, 01 Jan 30 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2030-01-05
+q1440.setcookie.InternetSetCookieA.year_31_[Fri, 01 Jan 31 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2031-01-05
+q1440.setcookie.InternetSetCookieA.year_32_[Fri, 01 Jan 32 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2032-01-05
+q1440.setcookie.InternetSetCookieA.year_33_[Fri, 01 Jan 33 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2033-01-05
+q1440.setcookie.InternetSetCookieA.year_34_[Fri, 01 Jan 34 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2034-01-05
+q1440.setcookie.InternetSetCookieA.year_35_[Fri, 01 Jan 35 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2035-01-05
+q1440.setcookie.InternetSetCookieA.year_36_[Fri, 01 Jan 36 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2036-01-05
+q1440.setcookie.InternetSetCookieA.year_37_[Fri, 01 Jan 37 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2037-01-05
+q1440.setcookie.InternetSetCookieA.year_38_[Fri, 01 Jan 38 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2038-01-05
+q1440.setcookie.InternetSetCookieA.year_39_[Fri, 01 Jan 39 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2039-01-05
+q1440.setcookie.InternetSetCookieA.year_40_[Fri, 01 Jan 40 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2040-01-05
+q1440.setcookie.InternetSetCookieA.year_41_[Fri, 01 Jan 41 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2041-01-05
+q1440.setcookie.InternetSetCookieA.year_42_[Fri, 01 Jan 42 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2042-01-05
+q1440.setcookie.InternetSetCookieA.year_43_[Fri, 01 Jan 43 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2043-01-05
+q1440.setcookie.InternetSetCookieA.year_44_[Fri, 01 Jan 44 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2044-01-05
+q1440.setcookie.InternetSetCookieA.year_45_[Fri, 01 Jan 45 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2045-01-05
+q1440.setcookie.InternetSetCookieA.year_46_[Fri, 01 Jan 46 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2046-01-05
+q1440.setcookie.InternetSetCookieA.year_47_[Fri, 01 Jan 47 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2047-01-05
+q1440.setcookie.InternetSetCookieA.year_48_[Fri, 01 Jan 48 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2048-01-05
+q1440.setcookie.InternetSetCookieA.year_49_[Fri, 01 Jan 49 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2049-01-05
+q1440.setcookie.InternetSetCookieA.year_50_[Fri, 01 Jan 50 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2050-01-05
+q1440.setcookie.InternetSetCookieA.year_51_[Fri, 01 Jan 51 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2051-01-05
+q1440.setcookie.InternetSetCookieA.year_52_[Fri, 01 Jan 52 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2052-01-05
+q1440.setcookie.InternetSetCookieA.year_53_[Fri, 01 Jan 53 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2053-01-05
+q1440.setcookie.InternetSetCookieA.year_54_[Fri, 01 Jan 54 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2054-01-05
+q1440.setcookie.InternetSetCookieA.year_55_[Fri, 01 Jan 55 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2055-01-05
+q1440.setcookie.InternetSetCookieA.year_56_[Fri, 01 Jan 56 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2056-01-05
+q1440.setcookie.InternetSetCookieA.year_57_[Fri, 01 Jan 57 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2057-01-05
+q1440.setcookie.InternetSetCookieA.year_58_[Fri, 01 Jan 58 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2058-01-05
+q1440.setcookie.InternetSetCookieA.year_59_[Fri, 01 Jan 59 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2059-01-05
+q1440.setcookie.InternetSetCookieA.year_60_[Fri, 01 Jan 60 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2060-01-05
+q1440.setcookie.InternetSetCookieA.year_61_[Fri, 01 Jan 61 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2061-01-05
+q1440.setcookie.InternetSetCookieA.year_62_[Fri, 01 Jan 62 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2062-01-05
+q1440.setcookie.InternetSetCookieA.year_63_[Fri, 01 Jan 63 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2063-01-05
+q1440.setcookie.InternetSetCookieA.year_64_[Fri, 01 Jan 64 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2064-01-05
+q1440.setcookie.InternetSetCookieA.year_65_[Fri, 01 Jan 65 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2065-01-05
+q1440.setcookie.InternetSetCookieA.year_66_[Fri, 01 Jan 66 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2066-01-05
+q1440.setcookie.InternetSetCookieA.year_67_[Fri, 01 Jan 67 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2067-01-05
+q1440.setcookie.InternetSetCookieA.year_68_[Fri, 01 Jan 68 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2068-01-05
+q1440.setcookie.InternetSetCookieA.year_69_[Fri, 01 Jan 69 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2069-01-05
+q1440.setcookie.InternetSetCookieA.year_70_[Fri, 01 Jan 70 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2070-01-05
+q1440.setcookie.InternetSetCookieA.year_71_[Fri, 01 Jan 71 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2071-01-05
+q1440.setcookie.InternetSetCookieA.year_72_[Fri, 01 Jan 72 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2072-01-05
+q1440.setcookie.InternetSetCookieA.year_73_[Fri, 01 Jan 73 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2073-01-05
+q1440.setcookie.InternetSetCookieA.year_74_[Fri, 01 Jan 74 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2074-01-05
+q1440.setcookie.InternetSetCookieA.year_75_[Fri, 01 Jan 75 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2075-01-05
+q1440.setcookie.InternetSetCookieA.year_76_[Fri, 01 Jan 76 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2076-01-05
+q1440.setcookie.InternetSetCookieA.year_77_[Fri, 01 Jan 77 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2077-01-05
+q1440.setcookie.InternetSetCookieA.year_78_[Fri, 01 Jan 78 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2078-01-05
+q1440.setcookie.InternetSetCookieA.year_79_[Fri, 01 Jan 79 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2079-01-05
+q1440.setcookie.InternetSetCookieA.year_80_[Fri, 01 Jan 80 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_81_[Fri, 01 Jan 81 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_82_[Fri, 01 Jan 82 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_83_[Fri, 01 Jan 83 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_84_[Fri, 01 Jan 84 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_85_[Fri, 01 Jan 85 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_86_[Fri, 01 Jan 86 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_87_[Fri, 01 Jan 87 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_88_[Fri, 01 Jan 88 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_89_[Fri, 01 Jan 89 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_90_[Fri, 01 Jan 90 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_91_[Fri, 01 Jan 91 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_92_[Fri, 01 Jan 92 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_93_[Fri, 01 Jan 93 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_94_[Fri, 01 Jan 94 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_95_[Fri, 01 Jan 95 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_96_[Fri, 01 Jan 96 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_97_[Fri, 01 Jan 97 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_98_[Fri, 01 Jan 98 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_99_[Fri, 01 Jan 99 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_00_[Fri, 01-Jan-00 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_01_[Fri, 01-Jan-01 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_02_[Fri, 01-Jan-02 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_03_[Fri, 01-Jan-03 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_04_[Fri, 01-Jan-04 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_05_[Fri, 01-Jan-05 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_06_[Fri, 01-Jan-06 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_07_[Fri, 01-Jan-07 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_08_[Fri, 01-Jan-08 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_09_[Fri, 01-Jan-09 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_10_[Fri, 01-Jan-10 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_11_[Fri, 01-Jan-11 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_12_[Fri, 01-Jan-12 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_13_[Fri, 01-Jan-13 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_14_[Fri, 01-Jan-14 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_15_[Fri, 01-Jan-15 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_16_[Fri, 01-Jan-16 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_17_[Fri, 01-Jan-17 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_18_[Fri, 01-Jan-18 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_19_[Fri, 01-Jan-19 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_20_[Fri, 01-Jan-20 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_21_[Fri, 01-Jan-21 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_22_[Fri, 01-Jan-22 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_23_[Fri, 01-Jan-23 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_24_[Fri, 01-Jan-24 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_25_[Fri, 01-Jan-25 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_26_[Fri, 01-Jan-26 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_27_[Fri, 01-Jan-27 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2027-01-05
+q1440.setcookie.InternetSetCookieA.year_28_[Fri, 01-Jan-28 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2028-01-05
+q1440.setcookie.InternetSetCookieA.year_29_[Fri, 01-Jan-29 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2029-01-05
+q1440.setcookie.InternetSetCookieA.year_30_[Fri, 01-Jan-30 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2030-01-05
+q1440.setcookie.InternetSetCookieA.year_31_[Fri, 01-Jan-31 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2031-01-05
+q1440.setcookie.InternetSetCookieA.year_32_[Fri, 01-Jan-32 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2032-01-05
+q1440.setcookie.InternetSetCookieA.year_33_[Fri, 01-Jan-33 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2033-01-05
+q1440.setcookie.InternetSetCookieA.year_34_[Fri, 01-Jan-34 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2034-01-05
+q1440.setcookie.InternetSetCookieA.year_35_[Fri, 01-Jan-35 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2035-01-05
+q1440.setcookie.InternetSetCookieA.year_36_[Fri, 01-Jan-36 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2036-01-05
+q1440.setcookie.InternetSetCookieA.year_37_[Fri, 01-Jan-37 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2037-01-05
+q1440.setcookie.InternetSetCookieA.year_38_[Fri, 01-Jan-38 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2038-01-05
+q1440.setcookie.InternetSetCookieA.year_39_[Fri, 01-Jan-39 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2039-01-05
+q1440.setcookie.InternetSetCookieA.year_40_[Fri, 01-Jan-40 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2040-01-05
+q1440.setcookie.InternetSetCookieA.year_41_[Fri, 01-Jan-41 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2041-01-05
+q1440.setcookie.InternetSetCookieA.year_42_[Fri, 01-Jan-42 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2042-01-05
+q1440.setcookie.InternetSetCookieA.year_43_[Fri, 01-Jan-43 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2043-01-05
+q1440.setcookie.InternetSetCookieA.year_44_[Fri, 01-Jan-44 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2044-01-05
+q1440.setcookie.InternetSetCookieA.year_45_[Fri, 01-Jan-45 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2045-01-05
+q1440.setcookie.InternetSetCookieA.year_46_[Fri, 01-Jan-46 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2046-01-05
+q1440.setcookie.InternetSetCookieA.year_47_[Fri, 01-Jan-47 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2047-01-05
+q1440.setcookie.InternetSetCookieA.year_48_[Fri, 01-Jan-48 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2048-01-05
+q1440.setcookie.InternetSetCookieA.year_49_[Fri, 01-Jan-49 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2049-01-05
+q1440.setcookie.InternetSetCookieA.year_50_[Fri, 01-Jan-50 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2050-01-05
+q1440.setcookie.InternetSetCookieA.year_51_[Fri, 01-Jan-51 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2051-01-05
+q1440.setcookie.InternetSetCookieA.year_52_[Fri, 01-Jan-52 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2052-01-05
+q1440.setcookie.InternetSetCookieA.year_53_[Fri, 01-Jan-53 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2053-01-05
+q1440.setcookie.InternetSetCookieA.year_54_[Fri, 01-Jan-54 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2054-01-05
+q1440.setcookie.InternetSetCookieA.year_55_[Fri, 01-Jan-55 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2055-01-05
+q1440.setcookie.InternetSetCookieA.year_56_[Fri, 01-Jan-56 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2056-01-05
+q1440.setcookie.InternetSetCookieA.year_57_[Fri, 01-Jan-57 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2057-01-05
+q1440.setcookie.InternetSetCookieA.year_58_[Fri, 01-Jan-58 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2058-01-05
+q1440.setcookie.InternetSetCookieA.year_59_[Fri, 01-Jan-59 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2059-01-05
+q1440.setcookie.InternetSetCookieA.year_60_[Fri, 01-Jan-60 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2060-01-05
+q1440.setcookie.InternetSetCookieA.year_61_[Fri, 01-Jan-61 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2061-01-05
+q1440.setcookie.InternetSetCookieA.year_62_[Fri, 01-Jan-62 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2062-01-05
+q1440.setcookie.InternetSetCookieA.year_63_[Fri, 01-Jan-63 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2063-01-05
+q1440.setcookie.InternetSetCookieA.year_64_[Fri, 01-Jan-64 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2064-01-05
+q1440.setcookie.InternetSetCookieA.year_65_[Fri, 01-Jan-65 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2065-01-05
+q1440.setcookie.InternetSetCookieA.year_66_[Fri, 01-Jan-66 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2066-01-05
+q1440.setcookie.InternetSetCookieA.year_67_[Fri, 01-Jan-67 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2067-01-05
+q1440.setcookie.InternetSetCookieA.year_68_[Fri, 01-Jan-68 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2068-01-05
+q1440.setcookie.InternetSetCookieA.year_69_[Fri, 01-Jan-69 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2069-01-05
+q1440.setcookie.InternetSetCookieA.year_70_[Fri, 01-Jan-70 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2070-01-05
+q1440.setcookie.InternetSetCookieA.year_71_[Fri, 01-Jan-71 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2071-01-05
+q1440.setcookie.InternetSetCookieA.year_72_[Fri, 01-Jan-72 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2072-01-05
+q1440.setcookie.InternetSetCookieA.year_73_[Fri, 01-Jan-73 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2073-01-05
+q1440.setcookie.InternetSetCookieA.year_74_[Fri, 01-Jan-74 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2074-01-05
+q1440.setcookie.InternetSetCookieA.year_75_[Fri, 01-Jan-75 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2075-01-05
+q1440.setcookie.InternetSetCookieA.year_76_[Fri, 01-Jan-76 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2076-01-05
+q1440.setcookie.InternetSetCookieA.year_77_[Fri, 01-Jan-77 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2077-01-05
+q1440.setcookie.InternetSetCookieA.year_78_[Fri, 01-Jan-78 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2078-01-05
+q1440.setcookie.InternetSetCookieA.year_79_[Fri, 01-Jan-79 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2079-01-05
+q1440.setcookie.InternetSetCookieA.year_80_[Fri, 01-Jan-80 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_81_[Fri, 01-Jan-81 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_82_[Fri, 01-Jan-82 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_83_[Fri, 01-Jan-83 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_84_[Fri, 01-Jan-84 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_85_[Fri, 01-Jan-85 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_86_[Fri, 01-Jan-86 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_87_[Fri, 01-Jan-87 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_88_[Fri, 01-Jan-88 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_89_[Fri, 01-Jan-89 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_90_[Fri, 01-Jan-90 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_91_[Fri, 01-Jan-91 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_92_[Fri, 01-Jan-92 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_93_[Fri, 01-Jan-93 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_94_[Fri, 01-Jan-94 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_95_[Fri, 01-Jan-95 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_96_[Fri, 01-Jan-96 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_97_[Fri, 01-Jan-97 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_98_[Fri, 01-Jan-98 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.InternetSetCookieA.year_99_[Fri, 01-Jan-99 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie.end	INFO	-	-	starts=1
+q1440.setcookie_W.InternetSetCookieW.year_00_[Fri, 01 Jan 00 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_01_[Fri, 01 Jan 01 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_02_[Fri, 01 Jan 02 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_03_[Fri, 01 Jan 03 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_04_[Fri, 01 Jan 04 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_05_[Fri, 01 Jan 05 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_06_[Fri, 01 Jan 06 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_07_[Fri, 01 Jan 07 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_08_[Fri, 01 Jan 08 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_09_[Fri, 01 Jan 09 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_10_[Fri, 01 Jan 10 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_11_[Fri, 01 Jan 11 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_12_[Fri, 01 Jan 12 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_13_[Fri, 01 Jan 13 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_14_[Fri, 01 Jan 14 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_15_[Fri, 01 Jan 15 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_16_[Fri, 01 Jan 16 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_17_[Fri, 01 Jan 17 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_18_[Fri, 01 Jan 18 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_19_[Fri, 01 Jan 19 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_20_[Fri, 01 Jan 20 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_21_[Fri, 01 Jan 21 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_22_[Fri, 01 Jan 22 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_23_[Fri, 01 Jan 23 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_24_[Fri, 01 Jan 24 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_25_[Fri, 01 Jan 25 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_26_[Fri, 01 Jan 26 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_27_[Fri, 01 Jan 27 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2027-01-05
+q1440.setcookie_W.InternetSetCookieW.year_28_[Fri, 01 Jan 28 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2028-01-05
+q1440.setcookie_W.InternetSetCookieW.year_29_[Fri, 01 Jan 29 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2029-01-05
+q1440.setcookie_W.InternetSetCookieW.year_30_[Fri, 01 Jan 30 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2030-01-05
+q1440.setcookie_W.InternetSetCookieW.year_31_[Fri, 01 Jan 31 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2031-01-05
+q1440.setcookie_W.InternetSetCookieW.year_32_[Fri, 01 Jan 32 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2032-01-05
+q1440.setcookie_W.InternetSetCookieW.year_33_[Fri, 01 Jan 33 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2033-01-05
+q1440.setcookie_W.InternetSetCookieW.year_34_[Fri, 01 Jan 34 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2034-01-05
+q1440.setcookie_W.InternetSetCookieW.year_35_[Fri, 01 Jan 35 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2035-01-05
+q1440.setcookie_W.InternetSetCookieW.year_36_[Fri, 01 Jan 36 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2036-01-05
+q1440.setcookie_W.InternetSetCookieW.year_37_[Fri, 01 Jan 37 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2037-01-05
+q1440.setcookie_W.InternetSetCookieW.year_38_[Fri, 01 Jan 38 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2038-01-05
+q1440.setcookie_W.InternetSetCookieW.year_39_[Fri, 01 Jan 39 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2039-01-05
+q1440.setcookie_W.InternetSetCookieW.year_40_[Fri, 01 Jan 40 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2040-01-05
+q1440.setcookie_W.InternetSetCookieW.year_41_[Fri, 01 Jan 41 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2041-01-05
+q1440.setcookie_W.InternetSetCookieW.year_42_[Fri, 01 Jan 42 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2042-01-05
+q1440.setcookie_W.InternetSetCookieW.year_43_[Fri, 01 Jan 43 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2043-01-05
+q1440.setcookie_W.InternetSetCookieW.year_44_[Fri, 01 Jan 44 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2044-01-05
+q1440.setcookie_W.InternetSetCookieW.year_45_[Fri, 01 Jan 45 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2045-01-05
+q1440.setcookie_W.InternetSetCookieW.year_46_[Fri, 01 Jan 46 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2046-01-05
+q1440.setcookie_W.InternetSetCookieW.year_47_[Fri, 01 Jan 47 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2047-01-05
+q1440.setcookie_W.InternetSetCookieW.year_48_[Fri, 01 Jan 48 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2048-01-05
+q1440.setcookie_W.InternetSetCookieW.year_49_[Fri, 01 Jan 49 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2049-01-05
+q1440.setcookie_W.InternetSetCookieW.year_50_[Fri, 01 Jan 50 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2050-01-05
+q1440.setcookie_W.InternetSetCookieW.year_51_[Fri, 01 Jan 51 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2051-01-05
+q1440.setcookie_W.InternetSetCookieW.year_52_[Fri, 01 Jan 52 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2052-01-05
+q1440.setcookie_W.InternetSetCookieW.year_53_[Fri, 01 Jan 53 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2053-01-05
+q1440.setcookie_W.InternetSetCookieW.year_54_[Fri, 01 Jan 54 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2054-01-05
+q1440.setcookie_W.InternetSetCookieW.year_55_[Fri, 01 Jan 55 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2055-01-05
+q1440.setcookie_W.InternetSetCookieW.year_56_[Fri, 01 Jan 56 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2056-01-05
+q1440.setcookie_W.InternetSetCookieW.year_57_[Fri, 01 Jan 57 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2057-01-05
+q1440.setcookie_W.InternetSetCookieW.year_58_[Fri, 01 Jan 58 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2058-01-05
+q1440.setcookie_W.InternetSetCookieW.year_59_[Fri, 01 Jan 59 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2059-01-05
+q1440.setcookie_W.InternetSetCookieW.year_60_[Fri, 01 Jan 60 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2060-01-05
+q1440.setcookie_W.InternetSetCookieW.year_61_[Fri, 01 Jan 61 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2061-01-05
+q1440.setcookie_W.InternetSetCookieW.year_62_[Fri, 01 Jan 62 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2062-01-05
+q1440.setcookie_W.InternetSetCookieW.year_63_[Fri, 01 Jan 63 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2063-01-05
+q1440.setcookie_W.InternetSetCookieW.year_64_[Fri, 01 Jan 64 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2064-01-05
+q1440.setcookie_W.InternetSetCookieW.year_65_[Fri, 01 Jan 65 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2065-01-05
+q1440.setcookie_W.InternetSetCookieW.year_66_[Fri, 01 Jan 66 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2066-01-05
+q1440.setcookie_W.InternetSetCookieW.year_67_[Fri, 01 Jan 67 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2067-01-05
+q1440.setcookie_W.InternetSetCookieW.year_68_[Fri, 01 Jan 68 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2068-01-05
+q1440.setcookie_W.InternetSetCookieW.year_69_[Fri, 01 Jan 69 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2069-01-05
+q1440.setcookie_W.InternetSetCookieW.year_70_[Fri, 01 Jan 70 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2070-01-05
+q1440.setcookie_W.InternetSetCookieW.year_71_[Fri, 01 Jan 71 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2071-01-05
+q1440.setcookie_W.InternetSetCookieW.year_72_[Fri, 01 Jan 72 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2072-01-05
+q1440.setcookie_W.InternetSetCookieW.year_73_[Fri, 01 Jan 73 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2073-01-05
+q1440.setcookie_W.InternetSetCookieW.year_74_[Fri, 01 Jan 74 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2074-01-05
+q1440.setcookie_W.InternetSetCookieW.year_75_[Fri, 01 Jan 75 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2075-01-05
+q1440.setcookie_W.InternetSetCookieW.year_76_[Fri, 01 Jan 76 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2076-01-05
+q1440.setcookie_W.InternetSetCookieW.year_77_[Fri, 01 Jan 77 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2077-01-05
+q1440.setcookie_W.InternetSetCookieW.year_78_[Fri, 01 Jan 78 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2078-01-05
+q1440.setcookie_W.InternetSetCookieW.year_79_[Fri, 01 Jan 79 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2079-01-05
+q1440.setcookie_W.InternetSetCookieW.year_80_[Fri, 01 Jan 80 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_81_[Fri, 01 Jan 81 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_82_[Fri, 01 Jan 82 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_83_[Fri, 01 Jan 83 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_84_[Fri, 01 Jan 84 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_85_[Fri, 01 Jan 85 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_86_[Fri, 01 Jan 86 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_87_[Fri, 01 Jan 87 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_88_[Fri, 01 Jan 88 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_89_[Fri, 01 Jan 89 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_90_[Fri, 01 Jan 90 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_91_[Fri, 01 Jan 91 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_92_[Fri, 01 Jan 92 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_93_[Fri, 01 Jan 93 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_94_[Fri, 01 Jan 94 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_95_[Fri, 01 Jan 95 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_96_[Fri, 01 Jan 96 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_97_[Fri, 01 Jan 97 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_98_[Fri, 01 Jan 98 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_99_[Fri, 01 Jan 99 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_00_[Fri, 01-Jan-00 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_01_[Fri, 01-Jan-01 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_02_[Fri, 01-Jan-02 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_03_[Fri, 01-Jan-03 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_04_[Fri, 01-Jan-04 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_05_[Fri, 01-Jan-05 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_06_[Fri, 01-Jan-06 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_07_[Fri, 01-Jan-07 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_08_[Fri, 01-Jan-08 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_09_[Fri, 01-Jan-09 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_10_[Fri, 01-Jan-10 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_11_[Fri, 01-Jan-11 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_12_[Fri, 01-Jan-12 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_13_[Fri, 01-Jan-13 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_14_[Fri, 01-Jan-14 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_15_[Fri, 01-Jan-15 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_16_[Fri, 01-Jan-16 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_17_[Fri, 01-Jan-17 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_18_[Fri, 01-Jan-18 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_19_[Fri, 01-Jan-19 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_20_[Fri, 01-Jan-20 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_21_[Fri, 01-Jan-21 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_22_[Fri, 01-Jan-22 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_23_[Fri, 01-Jan-23 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_24_[Fri, 01-Jan-24 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_25_[Fri, 01-Jan-25 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_26_[Fri, 01-Jan-26 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_27_[Fri, 01-Jan-27 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2027-01-05
+q1440.setcookie_W.InternetSetCookieW.year_28_[Fri, 01-Jan-28 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2028-01-05
+q1440.setcookie_W.InternetSetCookieW.year_29_[Fri, 01-Jan-29 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2029-01-05
+q1440.setcookie_W.InternetSetCookieW.year_30_[Fri, 01-Jan-30 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2030-01-05
+q1440.setcookie_W.InternetSetCookieW.year_31_[Fri, 01-Jan-31 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2031-01-05
+q1440.setcookie_W.InternetSetCookieW.year_32_[Fri, 01-Jan-32 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2032-01-05
+q1440.setcookie_W.InternetSetCookieW.year_33_[Fri, 01-Jan-33 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2033-01-05
+q1440.setcookie_W.InternetSetCookieW.year_34_[Fri, 01-Jan-34 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2034-01-05
+q1440.setcookie_W.InternetSetCookieW.year_35_[Fri, 01-Jan-35 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2035-01-05
+q1440.setcookie_W.InternetSetCookieW.year_36_[Fri, 01-Jan-36 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2036-01-05
+q1440.setcookie_W.InternetSetCookieW.year_37_[Fri, 01-Jan-37 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2037-01-05
+q1440.setcookie_W.InternetSetCookieW.year_38_[Fri, 01-Jan-38 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2038-01-05
+q1440.setcookie_W.InternetSetCookieW.year_39_[Fri, 01-Jan-39 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2039-01-05
+q1440.setcookie_W.InternetSetCookieW.year_40_[Fri, 01-Jan-40 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2040-01-05
+q1440.setcookie_W.InternetSetCookieW.year_41_[Fri, 01-Jan-41 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2041-01-05
+q1440.setcookie_W.InternetSetCookieW.year_42_[Fri, 01-Jan-42 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2042-01-05
+q1440.setcookie_W.InternetSetCookieW.year_43_[Fri, 01-Jan-43 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2043-01-05
+q1440.setcookie_W.InternetSetCookieW.year_44_[Fri, 01-Jan-44 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2044-01-05
+q1440.setcookie_W.InternetSetCookieW.year_45_[Fri, 01-Jan-45 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2045-01-05
+q1440.setcookie_W.InternetSetCookieW.year_46_[Fri, 01-Jan-46 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2046-01-05
+q1440.setcookie_W.InternetSetCookieW.year_47_[Fri, 01-Jan-47 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2047-01-05
+q1440.setcookie_W.InternetSetCookieW.year_48_[Fri, 01-Jan-48 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2048-01-05
+q1440.setcookie_W.InternetSetCookieW.year_49_[Fri, 01-Jan-49 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2049-01-05
+q1440.setcookie_W.InternetSetCookieW.year_50_[Fri, 01-Jan-50 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2050-01-05
+q1440.setcookie_W.InternetSetCookieW.year_51_[Fri, 01-Jan-51 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2051-01-05
+q1440.setcookie_W.InternetSetCookieW.year_52_[Fri, 01-Jan-52 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2052-01-05
+q1440.setcookie_W.InternetSetCookieW.year_53_[Fri, 01-Jan-53 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2053-01-05
+q1440.setcookie_W.InternetSetCookieW.year_54_[Fri, 01-Jan-54 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2054-01-05
+q1440.setcookie_W.InternetSetCookieW.year_55_[Fri, 01-Jan-55 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2055-01-05
+q1440.setcookie_W.InternetSetCookieW.year_56_[Fri, 01-Jan-56 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2056-01-05
+q1440.setcookie_W.InternetSetCookieW.year_57_[Fri, 01-Jan-57 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2057-01-05
+q1440.setcookie_W.InternetSetCookieW.year_58_[Fri, 01-Jan-58 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2058-01-05
+q1440.setcookie_W.InternetSetCookieW.year_59_[Fri, 01-Jan-59 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2059-01-05
+q1440.setcookie_W.InternetSetCookieW.year_60_[Fri, 01-Jan-60 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2060-01-05
+q1440.setcookie_W.InternetSetCookieW.year_61_[Fri, 01-Jan-61 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2061-01-05
+q1440.setcookie_W.InternetSetCookieW.year_62_[Fri, 01-Jan-62 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2062-01-05
+q1440.setcookie_W.InternetSetCookieW.year_63_[Fri, 01-Jan-63 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2063-01-05
+q1440.setcookie_W.InternetSetCookieW.year_64_[Fri, 01-Jan-64 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2064-01-05
+q1440.setcookie_W.InternetSetCookieW.year_65_[Fri, 01-Jan-65 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2065-01-05
+q1440.setcookie_W.InternetSetCookieW.year_66_[Fri, 01-Jan-66 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2066-01-05
+q1440.setcookie_W.InternetSetCookieW.year_67_[Fri, 01-Jan-67 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2067-01-05
+q1440.setcookie_W.InternetSetCookieW.year_68_[Fri, 01-Jan-68 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2068-01-05
+q1440.setcookie_W.InternetSetCookieW.year_69_[Fri, 01-Jan-69 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2069-01-05
+q1440.setcookie_W.InternetSetCookieW.year_70_[Fri, 01-Jan-70 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2070-01-05
+q1440.setcookie_W.InternetSetCookieW.year_71_[Fri, 01-Jan-71 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2071-01-05
+q1440.setcookie_W.InternetSetCookieW.year_72_[Fri, 01-Jan-72 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2072-01-05
+q1440.setcookie_W.InternetSetCookieW.year_73_[Fri, 01-Jan-73 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2073-01-05
+q1440.setcookie_W.InternetSetCookieW.year_74_[Fri, 01-Jan-74 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2074-01-05
+q1440.setcookie_W.InternetSetCookieW.year_75_[Fri, 01-Jan-75 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2075-01-05
+q1440.setcookie_W.InternetSetCookieW.year_76_[Fri, 01-Jan-76 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2076-01-05
+q1440.setcookie_W.InternetSetCookieW.year_77_[Fri, 01-Jan-77 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2077-01-05
+q1440.setcookie_W.InternetSetCookieW.year_78_[Fri, 01-Jan-78 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2078-01-05
+q1440.setcookie_W.InternetSetCookieW.year_79_[Fri, 01-Jan-79 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2079-01-05
+q1440.setcookie_W.InternetSetCookieW.year_80_[Fri, 01-Jan-80 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_81_[Fri, 01-Jan-81 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_82_[Fri, 01-Jan-82 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_83_[Fri, 01-Jan-83 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_84_[Fri, 01-Jan-84 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_85_[Fri, 01-Jan-85 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_86_[Fri, 01-Jan-86 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_87_[Fri, 01-Jan-87 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_88_[Fri, 01-Jan-88 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_89_[Fri, 01-Jan-89 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_90_[Fri, 01-Jan-90 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_91_[Fri, 01-Jan-91 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_92_[Fri, 01-Jan-92 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_93_[Fri, 01-Jan-93 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_94_[Fri, 01-Jan-94 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_95_[Fri, 01-Jan-95 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_96_[Fri, 01-Jan-96 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_97_[Fri, 01-Jan-97 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_98_[Fri, 01-Jan-98 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.InternetSetCookieW.year_99_[Fri, 01-Jan-99 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.setcookie_W.end	INFO	-	-	starts=1
+q1440.gamma.screen	INFO	-	-	adapter=[Microsoft Hyper-V Video] flags=5 bits=32 COLORMGMTCAPS=0 GetDeviceGammaRamp=1/0 first: 1=101 128=8080 255=ffff
+q1440.gamma.Set_then_Get.screen.identity_257	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.screen.identity_shift_8	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.screen.gamma_1.2	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.screen.gamma_2.2	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.screen.gamma_4.4	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.screen.gamma_0.45	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.screen.all_0	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=0 got=101
+q1440.gamma.Set_then_Get.screen.all_FFFF	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=ffff got=0
+q1440.gamma.Set_then_Get.screen.falling	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=ffff got=0
+q1440.gamma.Set_then_Get.screen.one_step_back	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.screen.step_at_128	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.screen.colours_differ	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.screen.all_8000	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.screen.half_plus_4000	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.screen.half	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.screen.identity_plus_100	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Get.screen	OK	1	0	touched=1
+q1440.gamma.Get.screen.NULL_ramp	OK	0	87	-
+q1440.gamma.Set.screen.NULL_ramp	OK	0	87	-
+q1440.gamma.Get.screen.unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set.screen.unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set.screen.half_unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set_then_Get.CreateDC_DISPLAY.identity_257	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.CreateDC_DISPLAY.identity_shift_8	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.CreateDC_DISPLAY.gamma_1.2	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.CreateDC_DISPLAY.gamma_2.2	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.CreateDC_DISPLAY.gamma_4.4	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.CreateDC_DISPLAY.gamma_0.45	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.CreateDC_DISPLAY.all_0	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=0 got=101
+q1440.gamma.Set_then_Get.CreateDC_DISPLAY.all_FFFF	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=ffff got=0
+q1440.gamma.Set_then_Get.CreateDC_DISPLAY.falling	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=ffff got=0
+q1440.gamma.Set_then_Get.CreateDC_DISPLAY.one_step_back	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.CreateDC_DISPLAY.step_at_128	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.CreateDC_DISPLAY.colours_differ	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.CreateDC_DISPLAY.all_8000	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.CreateDC_DISPLAY.half_plus_4000	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.CreateDC_DISPLAY.half	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.CreateDC_DISPLAY.identity_plus_100	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Get.CreateDC_DISPLAY	OK	1	0	touched=1
+q1440.gamma.Get.CreateDC_DISPLAY.NULL_ramp	OK	0	87	-
+q1440.gamma.Set.CreateDC_DISPLAY.NULL_ramp	OK	0	87	-
+q1440.gamma.Get.CreateDC_DISPLAY.unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set.CreateDC_DISPLAY.unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set.CreateDC_DISPLAY.half_unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set_then_Get.window.identity_257	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.window.identity_shift_8	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.window.gamma_1.2	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.window.gamma_2.2	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.window.gamma_4.4	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.window.gamma_0.45	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.window.all_0	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=0 got=101
+q1440.gamma.Set_then_Get.window.all_FFFF	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=ffff got=0
+q1440.gamma.Set_then_Get.window.falling	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=ffff got=0
+q1440.gamma.Set_then_Get.window.one_step_back	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.window.step_at_128	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.window.colours_differ	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.window.all_8000	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.window.half_plus_4000	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.window.half	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.window.identity_plus_100	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Get.window	OK	1	0	touched=1
+q1440.gamma.Get.window.NULL_ramp	OK	0	87	-
+q1440.gamma.Set.window.NULL_ramp	OK	0	87	-
+q1440.gamma.Get.window.unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set.window.unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set.window.half_unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set_then_Get.memory.identity_257	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.memory.identity_shift_8	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.memory.gamma_1.2	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.memory.gamma_2.2	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.memory.gamma_4.4	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.memory.gamma_0.45	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.memory.all_0	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=0 got=101
+q1440.gamma.Set_then_Get.memory.all_FFFF	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=ffff got=0
+q1440.gamma.Set_then_Get.memory.falling	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=ffff got=0
+q1440.gamma.Set_then_Get.memory.one_step_back	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.memory.step_at_128	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.memory.colours_differ	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.memory.all_8000	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.memory.half_plus_4000	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.memory.half	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.memory.identity_plus_100	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Get.memory	OK	1	0	touched=1
+q1440.gamma.Get.memory.NULL_ramp	OK	0	87	-
+q1440.gamma.Set.memory.NULL_ramp	OK	0	87	-
+q1440.gamma.Get.memory.unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set.memory.unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set.memory.half_unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set_then_Get.released.identity_257	OK	0	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.released.identity_shift_8	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=100 got=101
+q1440.gamma.Set_then_Get.released.gamma_1.2	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=287 got=101
+q1440.gamma.Set_then_Get.released.gamma_2.2	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=149f got=101
+q1440.gamma.Set_then_Get.released.gamma_4.4	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=48a9 got=101
+q1440.gamma.Set_then_Get.released.gamma_0.45	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=0 got=101
+q1440.gamma.Set_then_Get.released.all_0	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=0 got=101
+q1440.gamma.Set_then_Get.released.all_FFFF	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=ffff got=0
+q1440.gamma.Set_then_Get.released.falling	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=ffff got=0
+q1440.gamma.Set_then_Get.released.one_step_back	OK	0	0	Get=1/0 is the ramp from the start first_difference=100: set=5a5a got=6464
+q1440.gamma.Set_then_Get.released.step_at_128	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=0 got=101
+q1440.gamma.Set_then_Get.released.colours_differ	OK	0	0	Get=1/0 is the ramp from the start first_difference=257: set=c8 got=101
+q1440.gamma.Set_then_Get.released.all_8000	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=8000 got=0
+q1440.gamma.Set_then_Get.released.half_plus_4000	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=4000 got=0
+q1440.gamma.Set_then_Get.released.half	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=80 got=101
+q1440.gamma.Set_then_Get.released.identity_plus_100	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=64 got=0
+q1440.gamma.Get.released	OK	0	0	touched=1
+q1440.gamma.Get.released.NULL_ramp	OK	0	87	-
+q1440.gamma.Set.released.NULL_ramp	OK	0	87	-
+q1440.gamma.Get.released.unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set.released.unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set.released.half_unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set_then_Get.deleted.identity_257	OK	0	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.deleted.identity_shift_8	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=100 got=101
+q1440.gamma.Set_then_Get.deleted.gamma_1.2	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=287 got=101
+q1440.gamma.Set_then_Get.deleted.gamma_2.2	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=149f got=101
+q1440.gamma.Set_then_Get.deleted.gamma_4.4	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=48a9 got=101
+q1440.gamma.Set_then_Get.deleted.gamma_0.45	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=0 got=101
+q1440.gamma.Set_then_Get.deleted.all_0	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=0 got=101
+q1440.gamma.Set_then_Get.deleted.all_FFFF	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=ffff got=0
+q1440.gamma.Set_then_Get.deleted.falling	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=ffff got=0
+q1440.gamma.Set_then_Get.deleted.one_step_back	OK	0	0	Get=1/0 is the ramp from the start first_difference=100: set=5a5a got=6464
+q1440.gamma.Set_then_Get.deleted.step_at_128	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=0 got=101
+q1440.gamma.Set_then_Get.deleted.colours_differ	OK	0	0	Get=1/0 is the ramp from the start first_difference=257: set=c8 got=101
+q1440.gamma.Set_then_Get.deleted.all_8000	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=8000 got=0
+q1440.gamma.Set_then_Get.deleted.half_plus_4000	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=4000 got=0
+q1440.gamma.Set_then_Get.deleted.half	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=80 got=101
+q1440.gamma.Set_then_Get.deleted.identity_plus_100	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=64 got=0
+q1440.gamma.Get.deleted	OK	0	0	touched=1
+q1440.gamma.Get.deleted.NULL_ramp	OK	0	87	-
+q1440.gamma.Set.deleted.NULL_ramp	OK	0	87	-
+q1440.gamma.Get.deleted.unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set.deleted.unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set.deleted.half_unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set_then_Get.NULL.identity_257	OK	0	kept	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.NULL.identity_shift_8	OK	0	kept	Get=1/0 is the ramp from the start first_difference=1: set=100 got=101
+q1440.gamma.Set_then_Get.NULL.gamma_1.2	OK	0	kept	Get=1/0 is the ramp from the start first_difference=1: set=287 got=101
+q1440.gamma.Set_then_Get.NULL.gamma_2.2	OK	0	kept	Get=1/0 is the ramp from the start first_difference=1: set=149f got=101
+q1440.gamma.Set_then_Get.NULL.gamma_4.4	OK	0	kept	Get=1/0 is the ramp from the start first_difference=1: set=48a9 got=101
+q1440.gamma.Set_then_Get.NULL.gamma_0.45	OK	0	kept	Get=1/0 is the ramp from the start first_difference=1: set=0 got=101
+q1440.gamma.Set_then_Get.NULL.all_0	OK	0	kept	Get=1/0 is the ramp from the start first_difference=1: set=0 got=101
+q1440.gamma.Set_then_Get.NULL.all_FFFF	OK	0	kept	Get=1/0 is the ramp from the start first_difference=0: set=ffff got=0
+q1440.gamma.Set_then_Get.NULL.falling	OK	0	kept	Get=1/0 is the ramp from the start first_difference=0: set=ffff got=0
+q1440.gamma.Set_then_Get.NULL.one_step_back	OK	0	kept	Get=1/0 is the ramp from the start first_difference=100: set=5a5a got=6464
+q1440.gamma.Set_then_Get.NULL.step_at_128	OK	0	kept	Get=1/0 is the ramp from the start first_difference=1: set=0 got=101
+q1440.gamma.Set_then_Get.NULL.colours_differ	OK	0	kept	Get=1/0 is the ramp from the start first_difference=257: set=c8 got=101
+q1440.gamma.Set_then_Get.NULL.all_8000	OK	0	kept	Get=1/0 is the ramp from the start first_difference=0: set=8000 got=0
+q1440.gamma.Set_then_Get.NULL.half_plus_4000	OK	0	kept	Get=1/0 is the ramp from the start first_difference=0: set=4000 got=0
+q1440.gamma.Set_then_Get.NULL.half	OK	0	kept	Get=1/0 is the ramp from the start first_difference=1: set=80 got=101
+q1440.gamma.Set_then_Get.NULL.identity_plus_100	OK	0	kept	Get=1/0 is the ramp from the start first_difference=0: set=64 got=0
+q1440.gamma.Get.NULL	OK	0	kept	touched=0
+q1440.gamma.Get.NULL.NULL_ramp	OK	0	87	-
+q1440.gamma.Set.NULL.NULL_ramp	OK	0	87	-
+q1440.gamma.Get.NULL.unreadable_ramp	OK	0	kept	-
+q1440.gamma.Set.NULL.unreadable_ramp	OK	0	kept	-
+q1440.gamma.Set.NULL.half_unreadable_ramp	OK	0	kept	-
+q1440.gamma.Set_then_Get.information_context.identity_257	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.information_context.identity_shift_8	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.information_context.gamma_1.2	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.information_context.gamma_2.2	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.information_context.gamma_4.4	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.information_context.gamma_0.45	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.information_context.all_0	OK	0	0	Get=1/0 is the ramp from the start first_difference=1: set=0 got=101
+q1440.gamma.Set_then_Get.information_context.all_FFFF	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=ffff got=0
+q1440.gamma.Set_then_Get.information_context.falling	OK	0	0	Get=1/0 is the ramp from the start first_difference=0: set=ffff got=0
+q1440.gamma.Set_then_Get.information_context.one_step_back	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.information_context.step_at_128	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.information_context.colours_differ	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.information_context.all_8000	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.information_context.half_plus_4000	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.information_context.half	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Set_then_Get.information_context.identity_plus_100	OK	1	0	Get=1/0 gives back what was set first_difference=768: set=0 got=0
+q1440.gamma.Get.information_context	OK	1	0	touched=1
+q1440.gamma.Get.information_context.NULL_ramp	OK	0	87	-
+q1440.gamma.Set.information_context.NULL_ramp	OK	0	87	-
+q1440.gamma.Get.information_context.unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set.information_context.unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.Set.information_context.half_unreadable_ramp	EXC:C0000005	-	-	-
+q1440.gamma.stays_after_ReleaseDC	OK	1	0	same=1
+q1440.gamma.end	INFO	-	-	starts=1

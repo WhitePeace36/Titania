@@ -1,0 +1,336 @@
+#oracle v2 suite=q1440core7 ptr=4 groups=8
+q1440.low.limits	OK	0x00000000	-	highest=7FFEFFFF VirtualAlloc below, TOP_DOWN below
+q1440.low.plain.lowest_0	OK	0x00000000	-	ok below 2 GiB
+q1440.low.plain.lowest_10000	OK	0x00000000	-	ok below 2 GiB
+q1440.low.plain.lowest_10000000	OK	0x00000000	-	ok below 2 GiB
+q1440.low.plain.lowest_7F000000	OK	0x00000000	-	ok below 2 GiB
+q1440.low.plain.lowest_7FFF0000	OK	0x00000000	-	NULL/87
+q1440.low.plain.lowest_80000000	OK	0x00000000	-	NULL/87
+q1440.low.plain.lowest_90000000	OK	0x00000000	-	NULL/87
+q1440.low.plain.lowest_0.align_1M	OK	0x00000000	-	ok below 2 GiB
+q1440.low.plain.lowest_10000.align_1M	OK	0x00000000	-	NULL/87
+q1440.low.plain.lowest_10000000.align_1M	OK	0x00000000	-	ok below 2 GiB
+q1440.low.plain.lowest_7F000000.align_1M	OK	0x00000000	-	ok below 2 GiB
+q1440.low.plain.lowest_7FFF0000.align_1M	OK	0x00000000	-	NULL/87
+q1440.low.plain.lowest_80000000.align_1M	OK	0x00000000	-	NULL/87
+q1440.low.plain.lowest_90000000.align_1M	OK	0x00000000	-	NULL/87
+q1440.low.plain.lowest_0.highest_too	OK	0x00000000	-	ok below 2 GiB
+q1440.low.plain.lowest_10000.highest_too	OK	0x00000000	-	ok below 2 GiB
+q1440.low.plain.lowest_10000000.highest_too	OK	0x00000000	-	ok below 2 GiB
+q1440.low.plain.lowest_7F000000.highest_too	OK	0x00000000	-	NULL/87
+q1440.low.plain.lowest_7FFF0000.highest_too	OK	0x00000000	-	NULL/87
+q1440.low.plain.lowest_80000000.highest_too	OK	0x00000000	-	NULL/87
+q1440.low.plain.lowest_90000000.highest_too	OK	0x00000000	-	NULL/87
+q1440.low.MEM_TOP_DOWN.lowest_0	OK	0x00000000	-	ok below 2 GiB
+q1440.low.MEM_TOP_DOWN.lowest_10000	OK	0x00000000	-	ok below 2 GiB
+q1440.low.MEM_TOP_DOWN.lowest_10000000	OK	0x00000000	-	ok below 2 GiB
+q1440.low.MEM_TOP_DOWN.lowest_7F000000	OK	0x00000000	-	ok below 2 GiB
+q1440.low.MEM_TOP_DOWN.lowest_7FFF0000	OK	0x00000000	-	NULL/87
+q1440.low.MEM_TOP_DOWN.lowest_80000000	OK	0x00000000	-	NULL/87
+q1440.low.MEM_TOP_DOWN.lowest_90000000	OK	0x00000000	-	NULL/87
+q1440.low.MEM_TOP_DOWN.lowest_0.align_1M	OK	0x00000000	-	ok below 2 GiB
+q1440.low.MEM_TOP_DOWN.lowest_10000.align_1M	OK	0x00000000	-	NULL/87
+q1440.low.MEM_TOP_DOWN.lowest_10000000.align_1M	OK	0x00000000	-	ok below 2 GiB
+q1440.low.MEM_TOP_DOWN.lowest_7F000000.align_1M	OK	0x00000000	-	ok below 2 GiB
+q1440.low.MEM_TOP_DOWN.lowest_7FFF0000.align_1M	OK	0x00000000	-	NULL/87
+q1440.low.MEM_TOP_DOWN.lowest_80000000.align_1M	OK	0x00000000	-	NULL/87
+q1440.low.MEM_TOP_DOWN.lowest_90000000.align_1M	OK	0x00000000	-	NULL/87
+q1440.low.MEM_TOP_DOWN.lowest_0.highest_too	OK	0x00000000	-	ok below 2 GiB
+q1440.low.MEM_TOP_DOWN.lowest_10000.highest_too	OK	0x00000000	-	ok below 2 GiB
+q1440.low.MEM_TOP_DOWN.lowest_10000000.highest_too	OK	0x00000000	-	ok below 2 GiB
+q1440.low.MEM_TOP_DOWN.lowest_7F000000.highest_too	OK	0x00000000	-	NULL/87
+q1440.low.MEM_TOP_DOWN.lowest_7FFF0000.highest_too	OK	0x00000000	-	NULL/87
+q1440.low.MEM_TOP_DOWN.lowest_80000000.highest_too	OK	0x00000000	-	NULL/87
+q1440.low.MEM_TOP_DOWN.lowest_90000000.highest_too	OK	0x00000000	-	NULL/87
+q1440.low.end	INFO	-	-	starts=1
+q1440.low_large_address_aware.limits	OK	0x00000000	-	highest=FFFEFFFF VirtualAlloc below, TOP_DOWN above 2 GiB
+q1440.low_large_address_aware.plain.lowest_0	OK	0x00000000	-	ok below 2 GiB
+q1440.low_large_address_aware.plain.lowest_10000	OK	0x00000000	-	ok below 2 GiB
+q1440.low_large_address_aware.plain.lowest_10000000	OK	0x00000000	-	ok below 2 GiB
+q1440.low_large_address_aware.plain.lowest_7F000000	OK	0x00000000	-	ok below 2 GiB
+q1440.low_large_address_aware.plain.lowest_7FFF0000	OK	0x00000000	-	ok below 2 GiB
+q1440.low_large_address_aware.plain.lowest_80000000	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.plain.lowest_90000000	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.plain.lowest_0.align_1M	OK	0x00000000	-	ok below 2 GiB
+q1440.low_large_address_aware.plain.lowest_10000.align_1M	OK	0x00000000	-	NULL/87
+q1440.low_large_address_aware.plain.lowest_10000000.align_1M	OK	0x00000000	-	ok below 2 GiB
+q1440.low_large_address_aware.plain.lowest_7F000000.align_1M	OK	0x00000000	-	ok below 2 GiB
+q1440.low_large_address_aware.plain.lowest_7FFF0000.align_1M	OK	0x00000000	-	NULL/87
+q1440.low_large_address_aware.plain.lowest_80000000.align_1M	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.plain.lowest_90000000.align_1M	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.plain.lowest_0.highest_too	OK	0x00000000	-	ok below 2 GiB
+q1440.low_large_address_aware.plain.lowest_10000.highest_too	OK	0x00000000	-	ok below 2 GiB
+q1440.low_large_address_aware.plain.lowest_10000000.highest_too	OK	0x00000000	-	ok below 2 GiB
+q1440.low_large_address_aware.plain.lowest_7F000000.highest_too	OK	0x00000000	-	ok below 2 GiB
+q1440.low_large_address_aware.plain.lowest_7FFF0000.highest_too	OK	0x00000000	-	ok below 2 GiB
+q1440.low_large_address_aware.plain.lowest_80000000.highest_too	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.plain.lowest_90000000.highest_too	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_0	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_10000	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_10000000	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_7F000000	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_7FFF0000	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_80000000	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_90000000	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_0.align_1M	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_10000.align_1M	OK	0x00000000	-	NULL/87
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_10000000.align_1M	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_7F000000.align_1M	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_7FFF0000.align_1M	OK	0x00000000	-	NULL/87
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_80000000.align_1M	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_90000000.align_1M	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_0.highest_too	OK	0x00000000	-	ok below 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_10000.highest_too	OK	0x00000000	-	ok below 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_10000000.highest_too	OK	0x00000000	-	ok below 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_7F000000.highest_too	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_7FFF0000.highest_too	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_80000000.highest_too	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.MEM_TOP_DOWN.lowest_90000000.highest_too	OK	0x00000000	-	ok ABOVE 2 GiB
+q1440.low_large_address_aware.end	INFO	-	-	starts=1
+q1440.stat.msvcrt.2040.all	OK	0x00000000	-	 _stat32=missing _wstat32=missing _fstat32=missing _stat32i64=missing _fstat32i64=missing _stat64=0/0 2219900890,2219900890,2219900890 _stat64i32=missing _findfirst32=missing _wfindfirst32=missing _findfirst32i64=missing _findfirst64=0/0 2219900890,2219900890,2219900890 _findfirst64i32=missing _stat=0/22 -1,-1,-1
+q1440.stat.msvcrt.2040.write	OK	0x00000000	-	 _stat32=missing _wstat32=missing _fstat32=missing _stat32i64=missing _fstat32i64=missing _stat64=0/0 1577836800,2219900890,1577836800 _stat64i32=missing _findfirst32=missing _wfindfirst32=missing _findfirst32i64=missing _findfirst64=0/0 1577836800,1577836800,2219900890 _findfirst64i32=missing _stat=0/22 1577836800,-1,1577836800
+q1440.stat.msvcrt.2040.create	OK	0x00000000	-	 _stat32=missing _wstat32=missing _fstat32=missing _stat32i64=missing _fstat32i64=missing _stat64=0/0 1577836800,1577836800,2219900890 _stat64i32=missing _findfirst32=missing _wfindfirst32=missing _findfirst32i64=missing _findfirst64=0/0 2219900890,1577836800,1577836800 _findfirst64i32=missing _stat=0/22 1577836800,1577836800,-1
+q1440.stat.msvcrt.2040.access	OK	0x00000000	-	 _stat32=missing _wstat32=missing _fstat32=missing _stat32i64=missing _fstat32i64=missing _stat64=0/0 2219900890,1577836800,1577836800 _stat64i32=missing _findfirst32=missing _wfindfirst32=missing _findfirst32i64=missing _findfirst64=0/0 1577836800,2219900890,1577836800 _findfirst64i32=missing _stat=0/22 -1,1577836800,1577836800
+q1440.stat.msvcrt.1890.all	OK	0x00000000	-	 _stat32=missing _wstat32=missing _fstat32=missing _stat32i64=missing _fstat32i64=missing _stat64=0/22 -1,-1,-1 _stat64i32=missing _findfirst32=missing _wfindfirst32=missing _findfirst32i64=missing _findfirst64=0/22 -1,-1,-1 _findfirst64i32=missing _stat=0/22 -1,-1,-1
+q1440.stat.msvcrt.1890.write	OK	0x00000000	-	 _stat32=missing _wstat32=missing _fstat32=missing _stat32i64=missing _fstat32i64=missing _stat64=0/22 1577836800,-1,1577836800 _stat64i32=missing _findfirst32=missing _wfindfirst32=missing _findfirst32i64=missing _findfirst64=0/22 1577836800,1577836800,-1 _findfirst64i32=missing _stat=0/22 1577836800,-1,1577836800
+q1440.stat.msvcrt.1890.create	OK	0x00000000	-	 _stat32=missing _wstat32=missing _fstat32=missing _stat32i64=missing _fstat32i64=missing _stat64=0/22 1577836800,1577836800,-1 _stat64i32=missing _findfirst32=missing _wfindfirst32=missing _findfirst32i64=missing _findfirst64=0/22 -1,1577836800,1577836800 _findfirst64i32=missing _stat=0/22 1577836800,1577836800,-1
+q1440.stat.msvcrt.1890.access	OK	0x00000000	-	 _stat32=missing _wstat32=missing _fstat32=missing _stat32i64=missing _fstat32i64=missing _stat64=0/22 -1,1577836800,1577836800 _stat64i32=missing _findfirst32=missing _wfindfirst32=missing _findfirst32i64=missing _findfirst64=0/22 1577836800,-1,1577836800 _findfirst64i32=missing _stat=0/22 -1,1577836800,1577836800
+q1440.stat.msvcrt.1969.all	OK	0x00000000	-	 _stat32=missing _wstat32=missing _fstat32=missing _stat32i64=missing _fstat32i64=missing _stat64=0/22 -1,-1,-1 _stat64i32=missing _findfirst32=missing _wfindfirst32=missing _findfirst32i64=missing _findfirst64=0/22 -1,-1,-1 _findfirst64i32=missing _stat=0/22 -1,-1,-1
+q1440.stat.msvcrt.2038_last_second.all	OK	0x00000000	-	 _stat32=missing _wstat32=missing _fstat32=missing _stat32i64=missing _fstat32i64=missing _stat64=0/0 2147483647,2147483647,2147483647 _stat64i32=missing _findfirst32=missing _wfindfirst32=missing _findfirst32i64=missing _findfirst64=0/0 2147483647,2147483647,2147483647 _findfirst64i32=missing _stat=0/0 2147483647,2147483647,2147483647
+q1440.stat.msvcrt.2038_next_second.all	OK	0x00000000	-	 _stat32=missing _wstat32=missing _fstat32=missing _stat32i64=missing _fstat32i64=missing _stat64=0/0 2147483648,2147483648,2147483648 _stat64i32=missing _findfirst32=missing _wfindfirst32=missing _findfirst32i64=missing _findfirst64=0/0 2147483648,2147483648,2147483648 _findfirst64i32=missing _stat=0/0 -2147483648,-2147483648,-2147483648
+q1440.stat.msvcrt.2110.all	OK	0x00000000	-	 _stat32=missing _wstat32=missing _fstat32=missing _stat32i64=missing _fstat32i64=missing _stat64=0/0 4417977600,4417977600,4417977600 _stat64i32=missing _findfirst32=missing _wfindfirst32=missing _findfirst32i64=missing _findfirst64=0/0 4417977600,4417977600,4417977600 _findfirst64i32=missing _stat=0/22 -1,-1,-1
+q1440.stat.msvcrt.3005.all	OK	0x00000000	-	 _stat32=missing _wstat32=missing _fstat32=missing _stat32i64=missing _fstat32i64=missing _stat64=0/22 -1,-1,-1 _stat64i32=missing _findfirst32=missing _wfindfirst32=missing _findfirst32i64=missing _findfirst64=0/22 -1,-1,-1 _findfirst64i32=missing _stat=0/22 -1,-1,-1
+q1440.stat.ucrtbase.2040.all	OK	0x00000000	-	 _stat32=0/22 -1,-1,-1 _wstat32=0/22 -1,-1,-1 _fstat32=0/22 -1,-1,-1 _stat32i64=0/22 -1,-1,-1 _fstat32i64=0/22 -1,-1,-1 _stat64=0/0 2219900890,2219900890,2219900890 _stat64i32=0/0 2219900890,2219900890,2219900890 _findfirst32=0/22 -1,-1,-1 _wfindfirst32=0/22 -1,-1,-1 _findfirst32i64=0/22 -1,-1,-1 _findfirst64=0/0 2219900890,2219900890,2219900890 _findfirst64i32=0/0 2219900890,2219900890,2219900890 _stat=missing
+q1440.stat.ucrtbase.2040.write	OK	0x00000000	-	 _stat32=0/22 1577836800,-1,1577836800 _wstat32=0/22 1577836800,-1,1577836800 _fstat32=0/22 1577836800,-1,1577836800 _stat32i64=0/22 1577836800,-1,1577836800 _fstat32i64=0/22 1577836800,-1,1577836800 _stat64=0/0 1577836800,2219900890,1577836800 _stat64i32=0/0 1577836800,2219900890,1577836800 _findfirst32=0/22 1577836800,1577836800,-1 _wfindfirst32=0/22 1577836800,1577836800,-1 _findfirst32i64=0/22 1577836800,1577836800,-1 _findfirst64=0/0 1577836800,1577836800,2219900890 _findfirst64i32=0/0 1577836800,1577836800,2219900890 _stat=missing
+q1440.stat.ucrtbase.2040.create	OK	0x00000000	-	 _stat32=0/22 1577836800,1577836800,-1 _wstat32=0/22 1577836800,1577836800,-1 _fstat32=0/22 1577836800,1577836800,-1 _stat32i64=0/22 1577836800,1577836800,-1 _fstat32i64=0/22 1577836800,1577836800,-1 _stat64=0/0 1577836800,1577836800,2219900890 _stat64i32=0/0 1577836800,1577836800,2219900890 _findfirst32=0/22 -1,1577836800,1577836800 _wfindfirst32=0/22 -1,1577836800,1577836800 _findfirst32i64=0/22 -1,1577836800,1577836800 _findfirst64=0/0 2219900890,1577836800,1577836800 _findfirst64i32=0/0 2219900890,1577836800,1577836800 _stat=missing
+q1440.stat.ucrtbase.2040.access	OK	0x00000000	-	 _stat32=0/22 -1,1577836800,1577836800 _wstat32=0/22 -1,1577836800,1577836800 _fstat32=0/22 -1,1577836800,1577836800 _stat32i64=0/22 -1,1577836800,1577836800 _fstat32i64=0/22 -1,1577836800,1577836800 _stat64=0/0 2219900890,1577836800,1577836800 _stat64i32=0/0 2219900890,1577836800,1577836800 _findfirst32=0/22 1577836800,-1,1577836800 _wfindfirst32=0/22 1577836800,-1,1577836800 _findfirst32i64=0/22 1577836800,-1,1577836800 _findfirst64=0/0 1577836800,2219900890,1577836800 _findfirst64i32=0/0 1577836800,2219900890,1577836800 _stat=missing
+q1440.stat.ucrtbase.1890.all	OK	0x00000000	-	 _stat32=0/22 -1,-1,-1 _wstat32=0/22 -1,-1,-1 _fstat32=0/22 -1,-1,-1 _stat32i64=0/22 -1,-1,-1 _fstat32i64=0/22 -1,-1,-1 _stat64=0/22 -1,-1,-1 _stat64i32=0/22 -1,-1,-1 _findfirst32=0/22 -1,-1,-1 _wfindfirst32=0/22 -1,-1,-1 _findfirst32i64=0/22 -1,-1,-1 _findfirst64=0/22 -1,-1,-1 _findfirst64i32=0/22 -1,-1,-1 _stat=missing
+q1440.stat.ucrtbase.1890.write	OK	0x00000000	-	 _stat32=0/22 1577836800,-1,1577836800 _wstat32=0/22 1577836800,-1,1577836800 _fstat32=0/22 1577836800,-1,1577836800 _stat32i64=0/22 1577836800,-1,1577836800 _fstat32i64=0/22 1577836800,-1,1577836800 _stat64=0/22 1577836800,-1,1577836800 _stat64i32=0/22 1577836800,-1,1577836800 _findfirst32=0/22 1577836800,1577836800,-1 _wfindfirst32=0/22 1577836800,1577836800,-1 _findfirst32i64=0/22 1577836800,1577836800,-1 _findfirst64=0/22 1577836800,1577836800,-1 _findfirst64i32=0/22 1577836800,1577836800,-1 _stat=missing
+q1440.stat.ucrtbase.1890.create	OK	0x00000000	-	 _stat32=0/22 1577836800,1577836800,-1 _wstat32=0/22 1577836800,1577836800,-1 _fstat32=0/22 1577836800,1577836800,-1 _stat32i64=0/22 1577836800,1577836800,-1 _fstat32i64=0/22 1577836800,1577836800,-1 _stat64=0/22 1577836800,1577836800,-1 _stat64i32=0/22 1577836800,1577836800,-1 _findfirst32=0/22 -1,1577836800,1577836800 _wfindfirst32=0/22 -1,1577836800,1577836800 _findfirst32i64=0/22 -1,1577836800,1577836800 _findfirst64=0/22 -1,1577836800,1577836800 _findfirst64i32=0/22 -1,1577836800,1577836800 _stat=missing
+q1440.stat.ucrtbase.1890.access	OK	0x00000000	-	 _stat32=0/22 -1,1577836800,1577836800 _wstat32=0/22 -1,1577836800,1577836800 _fstat32=0/22 -1,1577836800,1577836800 _stat32i64=0/22 -1,1577836800,1577836800 _fstat32i64=0/22 -1,1577836800,1577836800 _stat64=0/22 -1,1577836800,1577836800 _stat64i32=0/22 -1,1577836800,1577836800 _findfirst32=0/22 1577836800,-1,1577836800 _wfindfirst32=0/22 1577836800,-1,1577836800 _findfirst32i64=0/22 1577836800,-1,1577836800 _findfirst64=0/22 1577836800,-1,1577836800 _findfirst64i32=0/22 1577836800,-1,1577836800 _stat=missing
+q1440.stat.ucrtbase.1969.all	OK	0x00000000	-	 _stat32=0/22 -1,-1,-1 _wstat32=0/22 -1,-1,-1 _fstat32=0/22 -1,-1,-1 _stat32i64=0/22 -1,-1,-1 _fstat32i64=0/22 -1,-1,-1 _stat64=0/22 -1,-1,-1 _stat64i32=0/22 -1,-1,-1 _findfirst32=0/22 -1,-1,-1 _wfindfirst32=0/22 -1,-1,-1 _findfirst32i64=0/22 -1,-1,-1 _findfirst64=0/22 -1,-1,-1 _findfirst64i32=0/22 -1,-1,-1 _stat=missing
+q1440.stat.ucrtbase.2038_last_second.all	OK	0x00000000	-	 _stat32=0/0 2147483647,2147483647,2147483647 _wstat32=0/0 2147483647,2147483647,2147483647 _fstat32=0/0 2147483647,2147483647,2147483647 _stat32i64=0/0 2147483647,2147483647,2147483647 _fstat32i64=0/0 2147483647,2147483647,2147483647 _stat64=0/0 2147483647,2147483647,2147483647 _stat64i32=0/0 2147483647,2147483647,2147483647 _findfirst32=0/0 2147483647,2147483647,2147483647 _wfindfirst32=0/0 2147483647,2147483647,2147483647 _findfirst32i64=0/0 2147483647,2147483647,2147483647 _findfirst64=0/0 2147483647,2147483647,2147483647 _findfirst64i32=0/0 2147483647,2147483647,2147483647 _stat=missing
+q1440.stat.ucrtbase.2038_next_second.all	OK	0x00000000	-	 _stat32=0/0 -2147483648,-2147483648,-2147483648 _wstat32=0/0 -2147483648,-2147483648,-2147483648 _fstat32=0/0 -2147483648,-2147483648,-2147483648 _stat32i64=0/0 -2147483648,-2147483648,-2147483648 _fstat32i64=0/0 -2147483648,-2147483648,-2147483648 _stat64=0/0 2147483648,2147483648,2147483648 _stat64i32=0/0 2147483648,2147483648,2147483648 _findfirst32=0/0 -2147483648,-2147483648,-2147483648 _wfindfirst32=0/0 -2147483648,-2147483648,-2147483648 _findfirst32i64=0/0 -2147483648,-2147483648,-2147483648 _findfirst64=0/0 2147483648,2147483648,2147483648 _findfirst64i32=0/0 2147483648,2147483648,2147483648 _stat=missing
+q1440.stat.ucrtbase.2110.all	OK	0x00000000	-	 _stat32=0/22 -1,-1,-1 _wstat32=0/22 -1,-1,-1 _fstat32=0/22 -1,-1,-1 _stat32i64=0/22 -1,-1,-1 _fstat32i64=0/22 -1,-1,-1 _stat64=0/0 4417977600,4417977600,4417977600 _stat64i32=0/0 4417977600,4417977600,4417977600 _findfirst32=0/22 -1,-1,-1 _wfindfirst32=0/22 -1,-1,-1 _findfirst32i64=0/22 -1,-1,-1 _findfirst64=0/0 4417977600,4417977600,4417977600 _findfirst64i32=0/0 4417977600,4417977600,4417977600 _stat=missing
+q1440.stat.ucrtbase.3005.all	OK	0x00000000	-	 _stat32=0/22 -1,-1,-1 _wstat32=0/22 -1,-1,-1 _fstat32=0/22 -1,-1,-1 _stat32i64=0/22 -1,-1,-1 _fstat32i64=0/22 -1,-1,-1 _stat64=0/22 -1,-1,-1 _stat64i32=0/22 -1,-1,-1 _findfirst32=0/22 -1,-1,-1 _wfindfirst32=0/22 -1,-1,-1 _findfirst32i64=0/22 -1,-1,-1 _findfirst64=0/22 -1,-1,-1 _findfirst64i32=0/22 -1,-1,-1 _stat=missing
+q1440.stat.end	INFO	-	-	starts=1
+q1440.over.CreateFileW_CREATE_ALWAYS.normal	OK	0x00000000	-	ok/183 after: attributes=20 size=0 text=
+q1440.over.CreateFileW_CREATE_ALWAYS.hidden	OK	0x00000000	-	refused/5 after: attributes=2 size=27 text=the old cont
+q1440.over.CreateFileW_CREATE_ALWAYS.system	OK	0x00000000	-	refused/5 after: attributes=4 size=27 text=the old cont
+q1440.over.CreateFileW_CREATE_ALWAYS.readonly	OK	0x00000000	-	refused/5 after: attributes=1 size=27 text=the old cont
+q1440.over.CreateFileW_CREATE_ALWAYS.hidden_system	OK	0x00000000	-	refused/5 after: attributes=6 size=27 text=the old cont
+q1440.over.CreateFileW_CREATE_ALWAYS.archive_hidden	OK	0x00000000	-	refused/5 after: attributes=22 size=27 text=the old cont
+q1440.over.SetupIterateCabinet.normal	OK	0x00000000	-	 extracted(0) SetupIterateCabinet=1/0 after: attributes=20 size=16 text=from the cab
+q1440.over.SetupIterateCabinet.hidden	OK	0x00000000	-	 SetupIterateCabinet=0/5 after: attributes=2 size=27 text=the old cont
+q1440.over.SetupIterateCabinet.system	OK	0x00000000	-	 SetupIterateCabinet=0/5 after: attributes=4 size=27 text=the old cont
+q1440.over.SetupIterateCabinet.readonly	OK	0x00000000	-	 SetupIterateCabinet=0/5 after: attributes=1 size=27 text=the old cont
+q1440.over.SetupIterateCabinet.hidden_system	OK	0x00000000	-	 SetupIterateCabinet=0/5 after: attributes=6 size=27 text=the old cont
+q1440.over.SetupIterateCabinet.archive_hidden	OK	0x00000000	-	 SetupIterateCabinet=0/5 after: attributes=22 size=27 text=the old cont
+q1440.over.SetupInstallFile.normal	OK	0x00000000	-	 SetupInstallFile=0/3758096642 after: attributes=80 size=27 text=the old cont
+q1440.over.SetupInstallFile.hidden	OK	0x00000000	-	 SetupInstallFile=0/3758096642 after: attributes=2 size=27 text=the old cont
+q1440.over.SetupInstallFile.system	OK	0x00000000	-	 SetupInstallFile=0/3758096642 after: attributes=4 size=27 text=the old cont
+q1440.over.SetupInstallFile.readonly	OK	0x00000000	-	 SetupInstallFile=0/3758096642 after: attributes=1 size=27 text=the old cont
+q1440.over.SetupInstallFile.hidden_system	OK	0x00000000	-	 SetupInstallFile=0/3758096642 after: attributes=6 size=27 text=the old cont
+q1440.over.SetupInstallFile.archive_hidden	OK	0x00000000	-	 SetupInstallFile=0/3758096642 after: attributes=22 size=27 text=the old cont
+q1440.over.SetupDecompressOrCopyFile.normal	OK	0x00000000	-	 SetupDecompressOrCopyFile=0/0 after: attributes=20 size=8 text=new text
+q1440.over.SetupDecompressOrCopyFile.hidden	OK	0x00000000	-	 SetupDecompressOrCopyFile=0/0 after: attributes=20 size=8 text=new text
+q1440.over.SetupDecompressOrCopyFile.system	OK	0x00000000	-	 SetupDecompressOrCopyFile=0/0 after: attributes=20 size=8 text=new text
+q1440.over.SetupDecompressOrCopyFile.readonly	OK	0x00000000	-	 SetupDecompressOrCopyFile=0/0 after: attributes=20 size=8 text=new text
+q1440.over.SetupDecompressOrCopyFile.hidden_system	OK	0x00000000	-	 SetupDecompressOrCopyFile=0/0 after: attributes=20 size=8 text=new text
+q1440.over.SetupDecompressOrCopyFile.archive_hidden	OK	0x00000000	-	 SetupDecompressOrCopyFile=0/0 after: attributes=20 size=8 text=new text
+q1440.over.cmd_echo.normal	OK	0x00000000	-	exit code 0 after: attributes=20 size=4 text=hi..
+q1440.over.cmd_echo.hidden	OK	0x00000000	-	exit code 1 after: attributes=2 size=27 text=the old cont
+q1440.over.cmd_echo.system	OK	0x00000000	-	exit code 1 after: attributes=4 size=27 text=the old cont
+q1440.over.cmd_echo.readonly	OK	0x00000000	-	exit code 1 after: attributes=1 size=27 text=the old cont
+q1440.over.cmd_echo.hidden_system	OK	0x00000000	-	exit code 1 after: attributes=6 size=27 text=the old cont
+q1440.over.cmd_echo.archive_hidden	OK	0x00000000	-	exit code 1 after: attributes=22 size=27 text=the old cont
+q1440.over.cmd_echo_append.normal	OK	0x00000000	-	exit code 0 after: attributes=20 size=31 text=the old cont
+q1440.over.cmd_echo_append.hidden	OK	0x00000000	-	exit code 0 after: attributes=22 size=31 text=the old cont
+q1440.over.cmd_echo_append.system	OK	0x00000000	-	exit code 0 after: attributes=24 size=31 text=the old cont
+q1440.over.cmd_echo_append.readonly	OK	0x00000000	-	exit code 1 after: attributes=1 size=27 text=the old cont
+q1440.over.cmd_echo_append.hidden_system	OK	0x00000000	-	exit code 0 after: attributes=26 size=31 text=the old cont
+q1440.over.cmd_echo_append.archive_hidden	OK	0x00000000	-	exit code 0 after: attributes=22 size=31 text=the old cont
+q1440.over.cmd_copy.normal	OK	0x00000000	-	exit code 0 after: attributes=20 size=8 text=new text
+q1440.over.cmd_copy.hidden	OK	0x00000000	-	exit code 1 after: attributes=2 size=27 text=the old cont
+q1440.over.cmd_copy.system	OK	0x00000000	-	exit code 1 after: attributes=4 size=27 text=the old cont
+q1440.over.cmd_copy.readonly	OK	0x00000000	-	exit code 1 after: attributes=1 size=27 text=the old cont
+q1440.over.cmd_copy.hidden_system	OK	0x00000000	-	exit code 1 after: attributes=6 size=27 text=the old cont
+q1440.over.cmd_copy.archive_hidden	OK	0x00000000	-	exit code 1 after: attributes=22 size=27 text=the old cont
+q1440.over.MFCreateFile_DELETE_IF_EXIST.normal	OK	0x00000000	-	00000000 after: attributes=20 size=0 text=
+q1440.over.MFCreateFile_DELETE_IF_EXIST.hidden	OK	0x00000000	-	80070005 after: attributes=2 size=27 text=the old cont
+q1440.over.MFCreateFile_DELETE_IF_EXIST.system	OK	0x00000000	-	80070005 after: attributes=4 size=27 text=the old cont
+q1440.over.MFCreateFile_DELETE_IF_EXIST.readonly	OK	0x00000000	-	80070005 after: attributes=1 size=27 text=the old cont
+q1440.over.MFCreateFile_DELETE_IF_EXIST.hidden_system	OK	0x00000000	-	80070005 after: attributes=6 size=27 text=the old cont
+q1440.over.MFCreateFile_DELETE_IF_EXIST.archive_hidden	OK	0x00000000	-	80070005 after: attributes=22 size=27 text=the old cont
+q1440.over.MFCreateFile_RESET_IF_EXIST.normal	OK	0x00000000	-	00000000 after: attributes=20 size=0 text=
+q1440.over.MFCreateFile_RESET_IF_EXIST.hidden	OK	0x00000000	-	00000000 after: attributes=22 size=0 text=
+q1440.over.MFCreateFile_RESET_IF_EXIST.system	OK	0x00000000	-	00000000 after: attributes=24 size=0 text=
+q1440.over.MFCreateFile_RESET_IF_EXIST.readonly	OK	0x00000000	-	80070005 after: attributes=1 size=27 text=the old cont
+q1440.over.MFCreateFile_RESET_IF_EXIST.hidden_system	OK	0x00000000	-	00000000 after: attributes=26 size=0 text=
+q1440.over.MFCreateFile_RESET_IF_EXIST.archive_hidden	OK	0x00000000	-	00000000 after: attributes=22 size=0 text=
+q1440.over.MFCreateFile_APPEND.normal	OK	0x00000000	-	00000000 after: attributes=80 size=27 text=the old cont
+q1440.over.MFCreateFile_APPEND.hidden	OK	0x00000000	-	00000000 after: attributes=2 size=27 text=the old cont
+q1440.over.MFCreateFile_APPEND.system	OK	0x00000000	-	00000000 after: attributes=4 size=27 text=the old cont
+q1440.over.MFCreateFile_APPEND.readonly	OK	0x00000000	-	80070005 after: attributes=1 size=27 text=the old cont
+q1440.over.MFCreateFile_APPEND.hidden_system	OK	0x00000000	-	00000000 after: attributes=6 size=27 text=the old cont
+q1440.over.MFCreateFile_APPEND.archive_hidden	OK	0x00000000	-	00000000 after: attributes=22 size=27 text=the old cont
+q1440.over.AVIFileOpen_CREATE.normal	OK	0x00000000	-	00000000 after: attributes=80 size=27 text=the old cont
+q1440.over.AVIFileOpen_CREATE.hidden	OK	0x00000000	-	00000000 after: attributes=2 size=27 text=the old cont
+q1440.over.AVIFileOpen_CREATE.system	OK	0x00000000	-	00000000 after: attributes=4 size=27 text=the old cont
+q1440.over.AVIFileOpen_CREATE.readonly	OK	0x00000000	-	8004406F after: attributes=1 size=27 text=the old cont
+q1440.over.AVIFileOpen_CREATE.hidden_system	OK	0x00000000	-	00000000 after: attributes=6 size=27 text=the old cont
+q1440.over.AVIFileOpen_CREATE.archive_hidden	OK	0x00000000	-	00000000 after: attributes=22 size=27 text=the old cont
+q1440.over.ADODB_SaveToFile_2.normal	OK	0x00000000	-	WriteText=00000000 SaveToFile=00000000 after: attributes=20 size=8 text=..x.y.z.
+q1440.over.ADODB_SaveToFile_2.hidden	OK	0x00000000	-	WriteText=00000000 SaveToFile=80020009 after: attributes=2 size=27 text=the old cont
+q1440.over.ADODB_SaveToFile_2.system	OK	0x00000000	-	WriteText=00000000 SaveToFile=80020009 after: attributes=4 size=27 text=the old cont
+q1440.over.ADODB_SaveToFile_2.readonly	OK	0x00000000	-	WriteText=00000000 SaveToFile=80020009 after: attributes=1 size=27 text=the old cont
+q1440.over.ADODB_SaveToFile_2.hidden_system	OK	0x00000000	-	WriteText=00000000 SaveToFile=80020009 after: attributes=6 size=27 text=the old cont
+q1440.over.ADODB_SaveToFile_2.archive_hidden	OK	0x00000000	-	WriteText=00000000 SaveToFile=80020009 after: attributes=22 size=27 text=the old cont
+q1440.over.ShellLink_Save.normal	OK	0x00000000	-	Save=00000000 after: attributes=20 size=1236 text=L...........
+q1440.over.ShellLink_Save.hidden	OK	0x00000000	-	Save=00000000 after: attributes=22 size=1236 text=L...........
+q1440.over.ShellLink_Save.system	OK	0x00000000	-	Save=00000000 after: attributes=24 size=1236 text=L...........
+q1440.over.ShellLink_Save.readonly	OK	0x00000000	-	Save=80070005 after: attributes=1 size=27 text=the old cont
+q1440.over.ShellLink_Save.hidden_system	OK	0x00000000	-	Save=00000000 after: attributes=26 size=1236 text=L...........
+q1440.over.ShellLink_Save.archive_hidden	OK	0x00000000	-	Save=00000000 after: attributes=22 size=1236 text=L...........
+q1440.over.ucrtbase_fopen_w.normal	OK	0x00000000	-	ok errno 0 after: attributes=20 size=0 text=
+q1440.over.ucrtbase_fopen_w.hidden	OK	0x00000000	-	NULL errno 13 after: attributes=2 size=27 text=the old cont
+q1440.over.ucrtbase_fopen_w.system	OK	0x00000000	-	NULL errno 13 after: attributes=4 size=27 text=the old cont
+q1440.over.ucrtbase_fopen_w.readonly	OK	0x00000000	-	NULL errno 13 after: attributes=1 size=27 text=the old cont
+q1440.over.ucrtbase_fopen_w.hidden_system	OK	0x00000000	-	NULL errno 13 after: attributes=6 size=27 text=the old cont
+q1440.over.ucrtbase_fopen_w.archive_hidden	OK	0x00000000	-	NULL errno 13 after: attributes=22 size=27 text=the old cont
+q1440.over.msvcrt_fopen_w.normal	OK	0x00000000	-	ok errno 0 after: attributes=20 size=0 text=
+q1440.over.msvcrt_fopen_w.hidden	OK	0x00000000	-	NULL errno 13 after: attributes=2 size=27 text=the old cont
+q1440.over.msvcrt_fopen_w.system	OK	0x00000000	-	NULL errno 13 after: attributes=4 size=27 text=the old cont
+q1440.over.msvcrt_fopen_w.readonly	OK	0x00000000	-	NULL errno 13 after: attributes=1 size=27 text=the old cont
+q1440.over.msvcrt_fopen_w.hidden_system	OK	0x00000000	-	NULL errno 13 after: attributes=6 size=27 text=the old cont
+q1440.over.msvcrt_fopen_w.archive_hidden	OK	0x00000000	-	NULL errno 13 after: attributes=22 size=27 text=the old cont
+q1440.over.WritePrivateProfileString.normal	OK	0x00000000	-	 WritePrivateProfileString=1 after: attributes=20 size=39 text=the old cont
+q1440.over.WritePrivateProfileString.hidden	OK	0x00000000	-	 WritePrivateProfileString=1 after: attributes=22 size=39 text=the old cont
+q1440.over.WritePrivateProfileString.system	OK	0x00000000	-	 WritePrivateProfileString=1 after: attributes=24 size=39 text=the old cont
+q1440.over.WritePrivateProfileString.readonly	OK	0x00000000	-	 WritePrivateProfileString=0/5 after: attributes=1 size=27 text=the old cont
+q1440.over.WritePrivateProfileString.hidden_system	OK	0x00000000	-	 WritePrivateProfileString=1 after: attributes=26 size=39 text=the old cont
+q1440.over.WritePrivateProfileString.archive_hidden	OK	0x00000000	-	 WritePrivateProfileString=1 after: attributes=22 size=39 text=the old cont
+q1440.over.CopyFile.normal	OK	0x00000000	-	 CopyFile=1/0 after: attributes=20 size=8 text=new text
+q1440.over.CopyFile.hidden	OK	0x00000000	-	 CopyFile=0/5 after: attributes=2 size=27 text=the old cont
+q1440.over.CopyFile.system	OK	0x00000000	-	 CopyFile=0/5 after: attributes=4 size=27 text=the old cont
+q1440.over.CopyFile.readonly	OK	0x00000000	-	 CopyFile=0/5 after: attributes=1 size=27 text=the old cont
+q1440.over.CopyFile.hidden_system	OK	0x00000000	-	 CopyFile=0/5 after: attributes=6 size=27 text=the old cont
+q1440.over.CopyFile.archive_hidden	OK	0x00000000	-	 CopyFile=0/5 after: attributes=22 size=27 text=the old cont
+q1440.over.RegSaveKey.normal	OK	0x00000000	-	183 after: attributes=80 size=27 text=the old cont
+q1440.over.RegSaveKey.hidden	OK	0x00000000	-	183 after: attributes=2 size=27 text=the old cont
+q1440.over.RegSaveKey.system	OK	0x00000000	-	183 after: attributes=4 size=27 text=the old cont
+q1440.over.RegSaveKey.readonly	OK	0x00000000	-	183 after: attributes=1 size=27 text=the old cont
+q1440.over.RegSaveKey.hidden_system	OK	0x00000000	-	183 after: attributes=6 size=27 text=the old cont
+q1440.over.RegSaveKey.archive_hidden	OK	0x00000000	-	183 after: attributes=22 size=27 text=the old cont
+q1440.over.StgCreateDocfile.normal	OK	0x00000000	-	00000000 after: attributes=20 size=1536 text=............
+q1440.over.StgCreateDocfile.hidden	OK	0x00000000	-	00000000 after: attributes=20 size=1536 text=............
+q1440.over.StgCreateDocfile.system	OK	0x00000000	-	00000000 after: attributes=20 size=1536 text=............
+q1440.over.StgCreateDocfile.readonly	OK	0x00000000	-	80030005 after: attributes=1 size=27 text=the old cont
+q1440.over.StgCreateDocfile.hidden_system	OK	0x00000000	-	00000000 after: attributes=20 size=1536 text=............
+q1440.over.StgCreateDocfile.archive_hidden	OK	0x00000000	-	00000000 after: attributes=20 size=1536 text=............
+q1440.over.SHCreateStreamOnFile_CREATE.normal	OK	0x00000000	-	00000000 after: attributes=20 size=0 text=
+q1440.over.SHCreateStreamOnFile_CREATE.hidden	OK	0x00000000	-	80070005 after: attributes=2 size=27 text=the old cont
+q1440.over.SHCreateStreamOnFile_CREATE.system	OK	0x00000000	-	80070005 after: attributes=4 size=27 text=the old cont
+q1440.over.SHCreateStreamOnFile_CREATE.readonly	OK	0x00000000	-	80070005 after: attributes=1 size=27 text=the old cont
+q1440.over.SHCreateStreamOnFile_CREATE.hidden_system	OK	0x00000000	-	80070005 after: attributes=6 size=27 text=the old cont
+q1440.over.SHCreateStreamOnFile_CREATE.archive_hidden	OK	0x00000000	-	80070005 after: attributes=22 size=27 text=the old cont
+q1440.over.end	INFO	-	-	starts=1
+q1440.heap.fresh.90000	OK	0x00000000	-	offset=20 in place grows by up to FD8: end at page offset FF8
+q1440.heap.fresh.8FFD0	OK	0x00000000	-	offset=20 in place grows by up to 8: end at page offset FF8
+q1440.heap.fresh.8FFC0	OK	0x00000000	-	offset=20 in place grows by up to 18: end at page offset FF8
+q1440.heap.fresh.8FFA0	OK	0x00000000	-	offset=20 in place grows by up to 38: end at page offset FF8
+q1440.heap.fresh.8FF38	OK	0x00000000	-	offset=20 in place grows by up to A0: end at page offset FF8
+q1440.heap.fresh.90010	OK	0x00000000	-	offset=20 in place grows by up to FC8: end at page offset FF8
+q1440.heap.fresh.90400	OK	0x00000000	-	offset=20 in place grows by up to BD8: end at page offset FF8
+q1440.heap.fresh.90F00	OK	0x00000000	-	offset=20 in place grows by up to D8: end at page offset FF8
+q1440.heap.fresh.90F90	OK	0x00000000	-	offset=20 in place grows by up to 48: end at page offset FF8
+q1440.heap.fresh.90FA0	OK	0x00000000	-	offset=20 in place grows by up to 38: end at page offset FF8
+q1440.heap.fresh.90FC0	OK	0x00000000	-	offset=20 in place grows by up to 18: end at page offset FF8
+q1440.heap.fresh.90FE0	OK	0x00000000	-	offset=20 in place grows by up to 0: end at page offset 0
+q1440.heap.fresh.90FF0	OK	0x00000000	-	offset=20 in place grows by up to FE8: end at page offset FF8
+q1440.heap.shrunk_from_2_MB.90000	OK	0x00000000	-	offset=20 in place grows by up to FD8: end at page offset FF8
+q1440.heap.shrunk_from_2_MB.8FFD0	OK	0x00000000	-	offset=20 in place grows by up to 8: end at page offset FF8
+q1440.heap.shrunk_from_2_MB.8FFC0	OK	0x00000000	-	offset=20 in place grows by up to 18: end at page offset FF8
+q1440.heap.shrunk_from_2_MB.8FFA0	OK	0x00000000	-	offset=20 in place grows by up to 38: end at page offset FF8
+q1440.heap.shrunk_from_2_MB.8FF38	OK	0x00000000	-	offset=20 in place grows by up to A0: end at page offset FF8
+q1440.heap.shrunk_from_2_MB.90010	OK	0x00000000	-	offset=20 in place grows by up to FC8: end at page offset FF8
+q1440.heap.shrunk_from_2_MB.90400	OK	0x00000000	-	offset=20 in place grows by up to BD8: end at page offset FF8
+q1440.heap.shrunk_from_2_MB.90F00	OK	0x00000000	-	offset=20 in place grows by up to D8: end at page offset FF8
+q1440.heap.shrunk_from_2_MB.90F90	OK	0x00000000	-	offset=20 in place grows by up to 48: end at page offset FF8
+q1440.heap.shrunk_from_2_MB.90FA0	OK	0x00000000	-	offset=20 in place grows by up to 38: end at page offset FF8
+q1440.heap.shrunk_from_2_MB.90FC0	OK	0x00000000	-	offset=20 in place grows by up to 18: end at page offset FF8
+q1440.heap.shrunk_from_2_MB.90FE0	OK	0x00000000	-	offset=20 in place grows by up to FF8: end at page offset FF8
+q1440.heap.shrunk_from_2_MB.90FF0	OK	0x00000000	-	offset=20 in place grows by up to FE8: end at page offset FF8
+q1440.heap.shrunk_in_place_only.90000	OK	0x00000000	-	offset=20 in place grows by up to FD8: end at page offset FF8
+q1440.heap.shrunk_in_place_only.8FFD0	OK	0x00000000	-	offset=20 in place grows by up to 8: end at page offset FF8
+q1440.heap.shrunk_in_place_only.8FFC0	OK	0x00000000	-	offset=20 in place grows by up to 18: end at page offset FF8
+q1440.heap.shrunk_in_place_only.8FFA0	OK	0x00000000	-	offset=20 in place grows by up to 38: end at page offset FF8
+q1440.heap.shrunk_in_place_only.8FF38	OK	0x00000000	-	offset=20 in place grows by up to A0: end at page offset FF8
+q1440.heap.shrunk_in_place_only.90010	OK	0x00000000	-	offset=20 in place grows by up to FC8: end at page offset FF8
+q1440.heap.shrunk_in_place_only.90400	OK	0x00000000	-	offset=20 in place grows by up to BD8: end at page offset FF8
+q1440.heap.shrunk_in_place_only.90F00	OK	0x00000000	-	offset=20 in place grows by up to D8: end at page offset FF8
+q1440.heap.shrunk_in_place_only.90F90	OK	0x00000000	-	offset=20 in place grows by up to 48: end at page offset FF8
+q1440.heap.shrunk_in_place_only.90FA0	OK	0x00000000	-	offset=20 in place grows by up to 38: end at page offset FF8
+q1440.heap.shrunk_in_place_only.90FC0	OK	0x00000000	-	offset=20 in place grows by up to 18: end at page offset FF8
+q1440.heap.shrunk_in_place_only.90FE0	OK	0x00000000	-	offset=20 in place grows by up to FF8: end at page offset FF8
+q1440.heap.shrunk_in_place_only.90FF0	OK	0x00000000	-	offset=20 in place grows by up to FE8: end at page offset FF8
+q1440.heap.own_heap.shrunk.90000	OK	0x00000000	-	offset=20 in place grows by up to FD8: end at page offset FF8
+q1440.heap.own_heap.shrunk.8FFD0	OK	0x00000000	-	offset=20 in place grows by up to 8: end at page offset FF8
+q1440.heap.own_heap.shrunk.8FFC0	OK	0x00000000	-	offset=20 in place grows by up to 18: end at page offset FF8
+q1440.heap.own_heap.shrunk.8FFA0	OK	0x00000000	-	offset=20 in place grows by up to 38: end at page offset FF8
+q1440.heap.own_heap.shrunk.8FF38	OK	0x00000000	-	offset=20 in place grows by up to A0: end at page offset FF8
+q1440.heap.own_heap.shrunk.90010	OK	0x00000000	-	offset=20 in place grows by up to FC8: end at page offset FF8
+q1440.heap.own_heap.shrunk.90400	OK	0x00000000	-	offset=20 in place grows by up to BD8: end at page offset FF8
+q1440.heap.own_heap.shrunk.90F00	OK	0x00000000	-	offset=20 in place grows by up to D8: end at page offset FF8
+q1440.heap.own_heap.shrunk.90F90	OK	0x00000000	-	offset=20 in place grows by up to 48: end at page offset FF8
+q1440.heap.own_heap.shrunk.90FA0	OK	0x00000000	-	offset=20 in place grows by up to 38: end at page offset FF8
+q1440.heap.own_heap.shrunk.90FC0	OK	0x00000000	-	offset=20 in place grows by up to 18: end at page offset FF8
+q1440.heap.own_heap.shrunk.90FE0	OK	0x00000000	-	offset=20 in place grows by up to FF8: end at page offset FF8
+q1440.heap.own_heap.shrunk.90FF0	OK	0x00000000	-	offset=20 in place grows by up to FE8: end at page offset FF8
+q1440.heap.shrunk_by_16.90000	OK	0x00000000	-	offset=20 in place grows by up to FD8: end at page offset FF8
+q1440.heap.shrunk_by_16.8FFD0	OK	0x00000000	-	offset=20 in place grows by up to 8: end at page offset FF8
+q1440.heap.shrunk_by_16.8FFC0	OK	0x00000000	-	offset=20 in place grows by up to 18: end at page offset FF8
+q1440.heap.shrunk_by_16.8FFA0	OK	0x00000000	-	offset=20 in place grows by up to 38: end at page offset FF8
+q1440.heap.shrunk_by_16.8FF38	OK	0x00000000	-	offset=20 in place grows by up to A0: end at page offset FF8
+q1440.heap.shrunk_by_16.90010	OK	0x00000000	-	offset=20 in place grows by up to FC8: end at page offset FF8
+q1440.heap.shrunk_by_16.90400	OK	0x00000000	-	offset=20 in place grows by up to BD8: end at page offset FF8
+q1440.heap.shrunk_by_16.90F00	OK	0x00000000	-	offset=20 in place grows by up to D8: end at page offset FF8
+q1440.heap.shrunk_by_16.90F90	OK	0x00000000	-	offset=20 in place grows by up to 48: end at page offset FF8
+q1440.heap.shrunk_by_16.90FA0	OK	0x00000000	-	offset=20 in place grows by up to 38: end at page offset FF8
+q1440.heap.shrunk_by_16.90FC0	OK	0x00000000	-	offset=20 in place grows by up to 18: end at page offset FF8
+q1440.heap.shrunk_by_16.90FE0	OK	0x00000000	-	offset=20 in place grows by up to FF8: end at page offset FF8
+q1440.heap.shrunk_by_16.90FF0	OK	0x00000000	-	offset=20 in place grows by up to FE8: end at page offset FF8
+q1440.heap.end	INFO	-	-	starts=1
+q1440.timer.synchronization_timer.special_apc.then_user_apc	OK	0x00000000	-	queue=C0000008 wait=0 busy=0 user_apcs=0 timer afterwards not signaled
+q1440.timer.synchronization_timer.special_apc.then_alert	OK	0x00000000	-	queue=C0000008 wait=0 busy=0 user_apcs=0 timer afterwards not signaled
+q1440.timer.synchronization_timer.special_apc.then_nothing	OK	0x00000000	-	queue=C0000008 wait=0 busy=0 user_apcs=0 timer afterwards not signaled
+q1440.timer.synchronization_timer.special_apc.user_apc_before_the_timer	OK	0x00000000	-	queue=C0000008 wait=C0 busy=0 user_apcs=1 timer afterwards not signaled
+q1440.timer.synchronization_timer.sent_message.QS_POSTMESSAGE.then_post	OK	0x00000000	-	queue=00000000 wait=0 busy=0 user_apcs=0 timer afterwards not signaled
+q1440.timer.synchronization_timer.sent_message.QS_POSTMESSAGE.then_user_apc	OK	0x00000000	-	queue=00000000 wait=0 busy=0 user_apcs=0 timer afterwards not signaled
+q1440.timer.synchronization_timer.sent_message.QS_POSTMESSAGE.then_nothing	OK	0x00000000	-	queue=00000000 wait=0 busy=0 user_apcs=0 timer afterwards not signaled
+q1440.timer.synchronization_timer.sent_message.QS_ALLINPUT.then_post	OK	0x00000000	-	queue=00000000 wait=1 busy=0 user_apcs=0 timer afterwards not signaled
+q1440.timer.notification_timer.special_apc.then_user_apc	OK	0x00000000	-	queue=C0000008 wait=0 busy=0 user_apcs=0 timer afterwards signaled
+q1440.timer.notification_timer.special_apc.then_alert	OK	0x00000000	-	queue=C0000008 wait=0 busy=0 user_apcs=0 timer afterwards signaled
+q1440.timer.notification_timer.special_apc.then_nothing	OK	0x00000000	-	queue=C0000008 wait=0 busy=0 user_apcs=0 timer afterwards signaled
+q1440.timer.notification_timer.special_apc.user_apc_before_the_timer	OK	0x00000000	-	queue=C0000008 wait=C0 busy=0 user_apcs=1 timer afterwards not signaled
+q1440.timer.notification_timer.sent_message.QS_POSTMESSAGE.then_post	OK	0x00000000	-	queue=00000000 wait=0 busy=0 user_apcs=0 timer afterwards signaled
+q1440.timer.notification_timer.sent_message.QS_POSTMESSAGE.then_user_apc	OK	0x00000000	-	queue=00000000 wait=0 busy=0 user_apcs=0 timer afterwards signaled
+q1440.timer.notification_timer.sent_message.QS_POSTMESSAGE.then_nothing	OK	0x00000000	-	queue=00000000 wait=0 busy=0 user_apcs=0 timer afterwards signaled
+q1440.timer.notification_timer.sent_message.QS_ALLINPUT.then_post	OK	0x00000000	-	queue=00000000 wait=1 busy=0 user_apcs=0 timer afterwards not signaled
+q1440.timer.end	INFO	-	-	starts=17
+q1440.notify.event	OK	0x00000000	-	call=00000103 block after the thread: 0000010B/0 event set, apcs 0, block after the change: 0000010B/0
+q1440.notify.agnostic.event	OK	0x00000000	-	call=00000103 block after the thread: 11111111/2222 event set, apcs 0, block after the change: 11111111/2222
+q1440.notify.apc	OK	0x00000000	-	call=00000103 block after the thread: 0000010B/0 event not set, apcs 0, block after the change: 0000010B/0
+q1440.notify.agnostic.apc	OK	0x00000000	-	call=C000000D block after the thread: 11111111/2222 event not set, apcs 0, block after the change: 11111111/2222
+q1440.notify.event.block_on_the_stack	OK	0x00000000	-	call=00000103 new memory there event set, apcs 0, bytes written into the new memory 0
+q1440.notify.agnostic.event.block_on_the_stack	OK	0x00000000	-	call=00000103 new memory there event set, apcs 0, bytes written into the new memory 0
+q1440.notify.apc.block_on_the_stack	OK	0x00000000	-	call=00000103 new memory there event not set, apcs 0, bytes written into the new memory 0
+q1440.notify.agnostic.apc.block_on_the_stack	OK	0x00000000	-	call=C000000D new memory there event not set, apcs 0, bytes written into the new memory 0
+q1440.notify.event.thread_alive	OK	0x00000000	-	call=00000103 block after the thread: 00000103/0 event set, apcs 0, block after the change: 0000010C/0
+q1440.notify.agnostic.event.thread_alive	OK	0x00000000	-	call=00000103 block after the thread: 11111111/2222 event set, apcs 0, block after the change: 11111111/2222
+q1440.notify.apc.thread_alive	OK	0x00000000	-	call=00000103 block after the thread: 00000103/0 event not set, apcs 1, block after the change: 0000010C/0
+q1440.notify.agnostic.apc.thread_alive	OK	0x00000000	-	call=C000000D block after the thread: 11111111/2222 event not set, apcs 0, block after the change: 11111111/2222
+q1440.notify.end	INFO	-	-	starts=13
+q1440.attach.TerminateThread_inside_DLL_THREAD_ATTACH	OK	0x00000000	-	ready=0 read=997 Internal=103 TerminateThread=1 thread=0 Internal=C0000120 event=0 WriteFile=1 afterwards: Internal=C0000120/0 buffer= waiting in the pipe=4
+q1440.attach.read_in_a_plain_thread_attach_not_terminated	OK	0x00000000	-	ready=0 read=997 Internal=103 Internal=103 event=102 WriteFile=1 afterwards: Internal=0/4 buffer=0123 waiting in the pipe=0
+q1440.attach.end	INFO	-	-	starts=3

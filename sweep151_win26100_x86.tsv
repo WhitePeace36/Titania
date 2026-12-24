@@ -1,0 +1,91 @@
+#oracle v2 suite=q1440media5 ptr=4 groups=6
+q1440.media5_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.media5_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.media5_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.media5_env.end	INFO	-	-	starts=1
+q1440.session.to_the_end	OK	0x00000000	-	in this order, [..] is a change of the clock's state: TopologySet(clock invalid 000 ms) [invalid, 000 ms, C00D9C41] NotifyTime(clock invalid 000 ms) [running, 000 ms, 00000000] Started(clock running 000 ms) EndOfPresentation(clock running 1600 ms) SessionEnded(clock stopped 000 ms) [stopped, 000 ms, 00000000]; 0.4 s later the clock reads 000 ms; went_back=0 samples_up_to=2000 ms
+q1440.session.to_the_end.ignore_clock	OK	0x00000000	-	in this order, [..] is a change of the clock's state: [invalid, 000 ms, C00D9C41] TopologySet(clock stopped 000 ms) NotifyTime(clock stopped 000 ms) Started(clock stopped 000 ms) EndOfPresentation(clock stopped 000 ms) SessionEnded(clock stopped 000 ms) [stopped, 000 ms, 00000000]; 0.4 s later the clock reads 000 ms; went_back=0 samples_up_to=2000 ms
+q1440.session.Stop_in_the_middle	OK	0x00000000	-	in this order, [..] is a change of the clock's state: [invalid, 000 ms, C00D9C41] TopologySet(clock running 000 ms) NotifyTime(clock running 000 ms) Started(clock running 000 ms) [running, 000 ms, 00000000] Stopped(clock stopped 000 ms) [stopped, 000 ms, 00000000]; 0.4 s later the clock reads 000 ms; went_back=0 samples_up_to=800 ms
+q1440.session.Pause_in_the_middle	OK	0x00000000	-	in this order, [..] is a change of the clock's state: [invalid, 000 ms, C00D9C41] TopologySet(clock running 000 ms) NotifyTime(clock running 000 ms) Started(clock running 000 ms) [running, 000 ms, 00000000] Paused(clock paused 700 ms) [paused, 700 ms, 00000000]; 0.4 s later the clock reads 700 ms; went_back=0 samples_up_to=800 ms
+q1440.session.rate_2_then_1	OK	0x00000000	-	in this order, [..] is a change of the clock's state: [invalid, 000 ms, C00D9C41] TopologySet(clock running 000 ms) NotifyTime(clock running 000 ms) Started(clock running 000 ms) [running, 000 ms, 00000000] SetRate(2)=00000000 RateChanged(clock running 700 ms) SetRate(1)=00000000 RateChanged(clock running 1300 ms) EndOfPresentation(clock running 1600 ms) [stopped, 000 ms, 00000000] SessionEnded(clock stopped 000 ms); 0.4 s later the clock reads 000 ms; went_back=0 samples_up_to=2000 ms
+q1440.session.Start_again_after_the_end	OK	0x00000000	-	in this order, [..] is a change of the clock's state: [invalid, 000 ms, C00D9C41] TopologySet(clock running 000 ms) NotifyTime(clock running 000 ms) Started(clock running 000 ms) [running, 000 ms, 00000000] EndOfPresentation(clock running 1600 ms) SessionEnded(clock stopped 000 ms) [stopped, 000 ms, 00000000] Started(clock running 000 ms) [running, 000 ms, 00000000] EndOfPresentation(clock running 1600 ms) SessionEnded(clock stopped 000 ms) [stopped, 000 ms, 00000000]; 0.4 s later the clock reads 000 ms; went_back=0 samples_up_to=2000 ms
+q1440.session.end	INFO	-	-	starts=7
+q1440.clock.system_time_source.rate_2_then_1	OK	0x00000000	-	results=00000000,00000000,00000001,00000001 clock_ms (to 50)=300,300,900,900,1200 state=1
+q1440.clock.system_time_source.Pause_SetRate_Start	OK	0x00000000	-	results=00000000,00000000,00000000,00000001 clock_ms (to 50)=300,300,300,300,900 state=1
+q1440.clock.system_time_source.Stop_reads	OK	0x00000000	-	results=00000000,00000000,00000001,00000001 clock_ms (to 50)=300,0,200,-1,-1 state=1
+q1440.clock.system_time_source.Pause_Pause	OK	0x00000000	-	results=00000000,C00D9C42,00000000,C00D36B2 clock_ms (to 50)=300,0,-1,-1,-1 state=2
+q1440.clock.system_time_source.Start_while_running	OK	0x00000000	-	results=00000000,00000000,00000001,00000001 clock_ms (to 50)=300,5000,5000,-1,-1 state=1
+q1440.clock.system_time_source.SetRate_0	OK	0x00000000	-	results=00000000,00000001,00000001,00000001 clock_ms (to 50)=300,500,-1,-1,-1 state=1
+q1440.clock.system_time_source.SetRate_minus_1	OK	0x00000000	-	results=00000000,00000001,00000001,00000001 clock_ms (to 50)=300,100,-1,-1,-1 state=1
+q1440.clock.end	INFO	-	-	starts=1
+q1440.answer.IMFMediaEventQueue_GetEvent.MTA	OK	0x00000000	-	message_answered_during_the_call=0 work_item_had_ended=0 the_call_took_about_900_ms
+q1440.answer.MFShutdown_while_a_work_item_runs.MTA	OK	0x00000000	-	message_answered_during_the_call=0 work_item_had_ended=0 the_call_took_about_300_ms
+q1440.answer.MFUnlockWorkQueue_while_a_work_item_runs.MTA	OK	0x00000000	-	message_answered_during_the_call=0 work_item_had_ended=0 the_call_took_about_0_ms
+q1440.answer.IMFMediaEventQueue_Shutdown.MTA	OK	0x00000000	-	message_answered_during_the_call=0 work_item_had_ended=0 the_call_took_about_0_ms
+q1440.answer.WaitForSingleObject.MTA	OK	0x00000102	-	message_answered_during_the_call=0 work_item_had_ended=0 the_call_took_about_1200_ms
+q1440.answer.IMFMediaEventQueue_GetEvent.STA	OK	0x00000000	-	message_answered_during_the_call=0 work_item_had_ended=0 the_call_took_about_900_ms
+q1440.answer.MFShutdown_while_a_work_item_runs.STA	OK	0x00000000	-	message_answered_during_the_call=1 work_item_had_ended=0 the_call_took_about_300_ms
+q1440.answer.MFUnlockWorkQueue_while_a_work_item_runs.STA	OK	0x00000000	-	message_answered_during_the_call=0 work_item_had_ended=0 the_call_took_about_0_ms
+q1440.answer.IMFMediaEventQueue_Shutdown.STA	OK	0x00000000	-	message_answered_during_the_call=0 work_item_had_ended=0 the_call_took_about_0_ms
+q1440.answer.WaitForSingleObject.STA	OK	0x00000102	-	message_answered_during_the_call=0 work_item_had_ended=0 the_call_took_about_1200_ms
+q1440.answer.end	INFO	-	-	starts=11
+q1440.mfplay.callback.MTA.no_option	OK	0x00000000	-	CreateMediaItemFromURL=00000000 without_a_message_loop: called=0 on_the_creating_thread=0; with_a_loop: called=1 on_the_creating_thread=1 events: 5:00000000
+q1440.mfplay.callback.MTA.FREE_THREADED_CALLBACK	OK	0x00000000	-	CreateMediaItemFromURL=00000000 without_a_message_loop: called=1 on_the_creating_thread=0; with_a_loop: called=0 on_the_creating_thread=0 events: 5:00000000
+q1440.mfplay.callback.STA.no_option	OK	0x00000000	-	CreateMediaItemFromURL=00000000 without_a_message_loop: called=0 on_the_creating_thread=0; with_a_loop: called=1 on_the_creating_thread=1 events: 5:00000000
+q1440.mfplay.callback.STA.FREE_THREADED_CALLBACK	OK	0x00000000	-	CreateMediaItemFromURL=00000000 without_a_message_loop: called=1 on_the_creating_thread=0; with_a_loop: called=0 on_the_creating_thread=0 events: 5:00000000
+q1440.mfplay.end	INFO	-	-	starts=5
+q1440.mp3.acmStreamConvert.no_flag.pieces_of_100	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:100->0 0:100->0 0:100->0 0:100->0
+q1440.mp3.acmStreamConvert.no_flag.pieces_of_417	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:417->0 0:417->4608 0:417->2304 0:417->2304
+q1440.mp3.acmStreamConvert.no_flag.pieces_of_418	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:418->0 0:418->0 0:418->0 0:418->0
+q1440.mp3.acmStreamConvert.no_flag.pieces_of_500	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:500->2304 0:500->2304 0:500->2304 0:500->2304
+q1440.mp3.acmStreamConvert.no_flag.pieces_of_834	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:834->4608 0:834->4608 0:834->4608 0:834->4608
+q1440.mp3.acmStreamConvert.no_flag.pieces_of_1000	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:1000->4608 0:1000->4608 0:1000->4608 0:1000->4608
+q1440.mp3.acmStreamConvert.no_flag.pieces_of_1251	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:1251->6912 0:1251->6912 0:1251->6912 0:1251->6912
+q1440.mp3.acmStreamConvert.no_flag.pieces_of_4170	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:4170->23040 0:4170->23040 0:4170->23040 0:4170->23040
+q1440.mp3.acmStreamConvert.no_flag.pieces_of_9000	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:9000->48384 0:9000->48384
+q1440.mp3.acmStreamConvert.START.pieces_of_100	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:100->0 0:100->0 0:100->0 0:100->0
+q1440.mp3.acmStreamConvert.START.pieces_of_417	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:417->0 0:417->4608 0:417->2304 0:417->2304
+q1440.mp3.acmStreamConvert.START.pieces_of_418	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:418->0 0:418->0 0:418->0 0:418->0
+q1440.mp3.acmStreamConvert.START.pieces_of_500	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:500->2304 0:500->2304 0:500->2304 0:500->2304
+q1440.mp3.acmStreamConvert.START.pieces_of_834	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:834->4608 0:834->4608 0:834->4608 0:834->4608
+q1440.mp3.acmStreamConvert.START.pieces_of_1000	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:1000->4608 0:1000->4608 0:1000->4608 0:1000->4608
+q1440.mp3.acmStreamConvert.START.pieces_of_1251	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:1251->6912 0:1251->6912 0:1251->6912 0:1251->6912
+q1440.mp3.acmStreamConvert.START.pieces_of_4170	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:4170->23040 0:4170->23040 0:4170->23040 0:4170->23040
+q1440.mp3.acmStreamConvert.START.pieces_of_9000	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:9000->48384 0:9000->48384
+q1440.mp3.acmStreamConvert.BLOCKALIGN.pieces_of_100	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:100->0 0:100->0 0:100->0 0:100->0
+q1440.mp3.acmStreamConvert.BLOCKALIGN.pieces_of_417	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:417->0 0:417->4608 0:417->2304 0:417->2304
+q1440.mp3.acmStreamConvert.BLOCKALIGN.pieces_of_418	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:418->0 0:418->0 0:418->0 0:418->0
+q1440.mp3.acmStreamConvert.BLOCKALIGN.pieces_of_500	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:500->2304 0:500->2304 0:500->2304 0:500->2304
+q1440.mp3.acmStreamConvert.BLOCKALIGN.pieces_of_834	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:834->4608 0:834->4608 0:834->4608 0:834->4608
+q1440.mp3.acmStreamConvert.BLOCKALIGN.pieces_of_1000	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:1000->4608 0:1000->4608 0:1000->4608 0:1000->4608
+q1440.mp3.acmStreamConvert.BLOCKALIGN.pieces_of_1251	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:1251->6912 0:1251->6912 0:1251->6912 0:1251->6912
+q1440.mp3.acmStreamConvert.BLOCKALIGN.pieces_of_4170	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:4170->23040 0:4170->23040 0:4170->23040 0:4170->23040
+q1440.mp3.acmStreamConvert.BLOCKALIGN.pieces_of_9000	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:9000->48384 0:9000->48384
+q1440.mp3.acmStreamConvert.START_BLOCKALIGN.pieces_of_100	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:100->0 0:100->0 0:100->0 0:100->0
+q1440.mp3.acmStreamConvert.START_BLOCKALIGN.pieces_of_417	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:417->0 0:417->4608 0:417->2304 0:417->2304
+q1440.mp3.acmStreamConvert.START_BLOCKALIGN.pieces_of_418	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:418->0 0:418->0 0:418->0 0:418->0
+q1440.mp3.acmStreamConvert.START_BLOCKALIGN.pieces_of_500	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:500->2304 0:500->2304 0:500->2304 0:500->2304
+q1440.mp3.acmStreamConvert.START_BLOCKALIGN.pieces_of_834	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:834->4608 0:834->4608 0:834->4608 0:834->4608
+q1440.mp3.acmStreamConvert.START_BLOCKALIGN.pieces_of_1000	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:1000->4608 0:1000->4608 0:1000->4608 0:1000->4608
+q1440.mp3.acmStreamConvert.START_BLOCKALIGN.pieces_of_1251	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:1251->6912 0:1251->6912 0:1251->6912 0:1251->6912
+q1440.mp3.acmStreamConvert.START_BLOCKALIGN.pieces_of_4170	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:4170->23040 0:4170->23040 0:4170->23040 0:4170->23040
+q1440.mp3.acmStreamConvert.START_BLOCKALIGN.pieces_of_9000	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:9000->48384 0:9000->48384
+q1440.mp3.acmStreamConvert.END.pieces_of_100	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:100->0 0:100->0 0:100->0 0:100->0
+q1440.mp3.acmStreamConvert.END.pieces_of_417	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:417->0 0:417->4608 0:417->2304 0:417->2304
+q1440.mp3.acmStreamConvert.END.pieces_of_418	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:418->0 0:418->0 0:418->0 0:418->0
+q1440.mp3.acmStreamConvert.END.pieces_of_500	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:500->2304 0:500->2304 0:500->2304 0:500->2304
+q1440.mp3.acmStreamConvert.END.pieces_of_834	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:834->4608 0:834->4608 0:834->4608 0:834->4608
+q1440.mp3.acmStreamConvert.END.pieces_of_1000	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:1000->4608 0:1000->4608 0:1000->4608 0:1000->4608
+q1440.mp3.acmStreamConvert.END.pieces_of_1251	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:1251->6912 0:1251->6912 0:1251->6912 0:1251->6912
+q1440.mp3.acmStreamConvert.END.pieces_of_4170	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:4170->23040 0:4170->23040 0:4170->23040 0:4170->23040
+q1440.mp3.acmStreamConvert.END.pieces_of_9000	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:9000->48384 0:9000->48384
+q1440.mp3.acmStreamConvert.BLOCKALIGN_END.pieces_of_100	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:100->0 0:100->0 0:100->0 0:100->0
+q1440.mp3.acmStreamConvert.BLOCKALIGN_END.pieces_of_417	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:417->0 0:417->4608 0:417->2304 0:417->2304
+q1440.mp3.acmStreamConvert.BLOCKALIGN_END.pieces_of_418	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:418->0 0:418->0 0:418->0 0:418->0
+q1440.mp3.acmStreamConvert.BLOCKALIGN_END.pieces_of_500	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:500->2304 0:500->2304 0:500->2304 0:500->2304
+q1440.mp3.acmStreamConvert.BLOCKALIGN_END.pieces_of_834	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:834->4608 0:834->4608 0:834->4608 0:834->4608
+q1440.mp3.acmStreamConvert.BLOCKALIGN_END.pieces_of_1000	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:1000->4608 0:1000->4608 0:1000->4608 0:1000->4608
+q1440.mp3.acmStreamConvert.BLOCKALIGN_END.pieces_of_1251	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:1251->6912 0:1251->6912 0:1251->6912 0:1251->6912
+q1440.mp3.acmStreamConvert.BLOCKALIGN_END.pieces_of_4170	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:4170->23040 0:4170->23040 0:4170->23040 0:4170->23040
+q1440.mp3.acmStreamConvert.BLOCKALIGN_END.pieces_of_9000	OK	0	kept	(acmStreamOpen) prepare=0; four times result:used->written: 0:9000->48384 0:9000->48384
+q1440.mp3.end	INFO	-	-	starts=1

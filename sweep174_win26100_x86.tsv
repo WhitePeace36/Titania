@@ -1,0 +1,768 @@
+#oracle v2 suite=q1440tls ptr=4 groups=7
+q1440.enc.EncryptMessage.default_version.exact_sizes.all_valid	OK	0x00000000	-	sizes of the connection=13/16; buffers=7:13,1:1000,6:16,0:0; the next message: made=yes DecryptMessage=80090330 buffers=1:329,0:0,0:0,0:0
+q1440.enc.EncryptMessage.default_version.exact_sizes.header_NULL	EXC:C0000005	-	-	sizes of the connection=13/16; buffers=7:13,1:1000,6:16,0:0; the next message: made=yes DecryptMessage=80090330 buffers=1:329,0:0,0:0,0:0
+q1440.enc.EncryptMessage.default_version.exact_sizes.trailer_NULL	EXC:C0000005	-	-	sizes of the connection=13/16; buffers=7:13,1:1000,6:16,0:0; the next message: made=yes DecryptMessage=80090330 buffers=1:329,0:0,0:0,0:0
+q1440.enc.EncryptMessage.default_version.exact_sizes.header_and_trailer_NULL	EXC:C0000005	-	-	sizes of the connection=13/16; buffers=7:13,1:1000,6:16,0:0; the next message: made=yes DecryptMessage=80090330 buffers=1:329,0:0,0:0,0:0
+q1440.enc.EncryptMessage.default_version.exact_sizes.data_NULL	EXC:C0000005	-	-	sizes of the connection=13/16; buffers=7:13,1:1000,6:16,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.exact_sizes.data_NULL_size_0	OK	0x00000000	-	sizes of the connection=13/16; buffers=7:13,1:0,6:16,0:0; the next message: made=yes DecryptMessage=80090330 buffers=1:329,0:0,0:0,0:0
+q1440.enc.EncryptMessage.default_version.64_bytes.all_valid	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:64,1:1000,6:64,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.64_bytes.header_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:64,1:1000,6:64,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.64_bytes.trailer_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:64,1:1000,6:64,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.64_bytes.header_and_trailer_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:64,1:1000,6:64,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.64_bytes.data_NULL	EXC:C0000005	-	-	sizes of the connection=13/16; buffers=7:64,1:1000,6:64,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.64_bytes.data_NULL_size_0	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:64,1:0,6:64,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.one_byte_more.all_valid	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:14,1:1000,6:17,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.one_byte_more.header_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:14,1:1000,6:17,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.one_byte_more.trailer_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:14,1:1000,6:17,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.one_byte_more.header_and_trailer_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:14,1:1000,6:17,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.one_byte_more.data_NULL	EXC:C0000005	-	-	sizes of the connection=13/16; buffers=7:14,1:1000,6:17,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.one_byte_more.data_NULL_size_0	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:14,1:0,6:17,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.one_byte_less.all_valid	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:12,1:1000,6:15,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.one_byte_less.header_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:12,1:1000,6:15,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.one_byte_less.trailer_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:12,1:1000,6:15,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.one_byte_less.header_and_trailer_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:12,1:1000,6:15,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.one_byte_less.data_NULL	EXC:C0000005	-	-	sizes of the connection=13/16; buffers=7:12,1:1000,6:15,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.one_byte_less.data_NULL_size_0	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:12,1:0,6:15,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.size_0.all_valid	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:0,1:1000,6:0,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.size_0.header_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:0,1:1000,6:0,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.size_0.trailer_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:0,1:1000,6:0,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.size_0.header_and_trailer_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:0,1:1000,6:0,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.size_0.data_NULL	EXC:C0000005	-	-	sizes of the connection=13/16; buffers=7:0,1:1000,6:0,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.default_version.size_0.data_NULL_size_0	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:0,1:0,6:0,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.exact_sizes.all_valid	OK	0x00000000	-	sizes of the connection=13/16; buffers=7:13,1:1000,6:16,0:0; the next message: made=yes DecryptMessage=80090330 buffers=1:329,0:0,0:0,0:0
+q1440.enc.EncryptMessage.TLS12.exact_sizes.header_NULL	EXC:C0000005	-	-	sizes of the connection=13/16; buffers=7:13,1:1000,6:16,0:0; the next message: made=yes DecryptMessage=80090330 buffers=1:329,0:0,0:0,0:0
+q1440.enc.EncryptMessage.TLS12.exact_sizes.trailer_NULL	EXC:C0000005	-	-	sizes of the connection=13/16; buffers=7:13,1:1000,6:16,0:0; the next message: made=yes DecryptMessage=80090330 buffers=1:329,0:0,0:0,0:0
+q1440.enc.EncryptMessage.TLS12.exact_sizes.header_and_trailer_NULL	EXC:C0000005	-	-	sizes of the connection=13/16; buffers=7:13,1:1000,6:16,0:0; the next message: made=yes DecryptMessage=80090330 buffers=1:329,0:0,0:0,0:0
+q1440.enc.EncryptMessage.TLS12.exact_sizes.data_NULL	EXC:C0000005	-	-	sizes of the connection=13/16; buffers=7:13,1:1000,6:16,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.exact_sizes.data_NULL_size_0	OK	0x00000000	-	sizes of the connection=13/16; buffers=7:13,1:0,6:16,0:0; the next message: made=yes DecryptMessage=80090330 buffers=1:329,0:0,0:0,0:0
+q1440.enc.EncryptMessage.TLS12.64_bytes.all_valid	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:64,1:1000,6:64,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.64_bytes.header_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:64,1:1000,6:64,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.64_bytes.trailer_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:64,1:1000,6:64,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.64_bytes.header_and_trailer_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:64,1:1000,6:64,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.64_bytes.data_NULL	EXC:C0000005	-	-	sizes of the connection=13/16; buffers=7:64,1:1000,6:64,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.64_bytes.data_NULL_size_0	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:64,1:0,6:64,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.one_byte_more.all_valid	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:14,1:1000,6:17,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.one_byte_more.header_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:14,1:1000,6:17,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.one_byte_more.trailer_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:14,1:1000,6:17,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.one_byte_more.header_and_trailer_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:14,1:1000,6:17,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.one_byte_more.data_NULL	EXC:C0000005	-	-	sizes of the connection=13/16; buffers=7:14,1:1000,6:17,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.one_byte_more.data_NULL_size_0	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:14,1:0,6:17,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.one_byte_less.all_valid	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:12,1:1000,6:15,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.one_byte_less.header_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:12,1:1000,6:15,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.one_byte_less.trailer_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:12,1:1000,6:15,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.one_byte_less.header_and_trailer_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:12,1:1000,6:15,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.one_byte_less.data_NULL	EXC:C0000005	-	-	sizes of the connection=13/16; buffers=7:12,1:1000,6:15,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.one_byte_less.data_NULL_size_0	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:12,1:0,6:15,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.size_0.all_valid	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:0,1:1000,6:0,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.size_0.header_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:0,1:1000,6:0,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.size_0.trailer_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:0,1:1000,6:0,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.size_0.header_and_trailer_NULL	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:0,1:1000,6:0,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.size_0.data_NULL	EXC:C0000005	-	-	sizes of the connection=13/16; buffers=7:0,1:1000,6:0,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.EncryptMessage.TLS12.size_0.data_NULL_size_0	OK	0x80090329	-	sizes of the connection=13/16; buffers=7:0,1:0,6:0,0:0; the next message: made=yes DecryptMessage=00000000 buffers=7:13,1:300,6:16,0:0
+q1440.enc.end	INFO	-	-	starts=1
+q1440.order.MakeSignature.TLS_client_unfinished	OK	0x80090302	-	buffers=1:100,2:100
+q1440.order.VerifySignature.TLS_client_unfinished	OK	0x80090302	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.TLS_client_unfinished	OK	0x80090301	-	buffers=7:13,1:100,6:100,0:0
+q1440.order.DecryptMessage.TLS_client_unfinished	OK	0x80090301	-	buffers=1:100,0:0,0:0,0:0
+q1440.order.EncryptMessage.no_descriptor.TLS_client_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.DecryptMessage.no_descriptor.TLS_client_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.no_descriptor.TLS_client_unfinished	OK	0x80090304	-	buffers=-
+q1440.order.ApplyControlToken.SHUTDOWN.TLS_client_unfinished	OK	0x00000000	-	buffers=-
+q1440.order.MakeSignature.no_descriptor.TLS_client_unfinished	OK	0x80090302	-	buffers=-
+q1440.order.VerifySignature.no_descriptor.TLS_client_unfinished	OK	0x80090302	-	buffers=-
+q1440.order.DeleteSecurityContext.TLS_client_unfinished	OK	0x00000000	-	buffers=-
+q1440.order.QueryContextAttributesW.SIZES.TLS_client_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.ImpersonateSecurityContext.TLS_client_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.CompleteAuthToken.no_descriptor.TLS_client_unfinished	OK	0x80090302	-	buffers=-
+q1440.order.MakeSignature.TLS_server_unfinished	OK	0x80090302	-	buffers=1:100,2:100
+q1440.order.VerifySignature.TLS_server_unfinished	OK	0x80090302	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.TLS_server_unfinished	OK	0x80090301	-	buffers=7:13,1:100,6:100,0:0
+q1440.order.DecryptMessage.TLS_server_unfinished	OK	0x80090301	-	buffers=1:100,0:0,0:0,0:0
+q1440.order.EncryptMessage.no_descriptor.TLS_server_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.DecryptMessage.no_descriptor.TLS_server_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.no_descriptor.TLS_server_unfinished	OK	0x80090304	-	buffers=-
+q1440.order.ApplyControlToken.SHUTDOWN.TLS_server_unfinished	OK	0x00000000	-	buffers=-
+q1440.order.MakeSignature.no_descriptor.TLS_server_unfinished	OK	0x80090302	-	buffers=-
+q1440.order.VerifySignature.no_descriptor.TLS_server_unfinished	OK	0x80090302	-	buffers=-
+q1440.order.DeleteSecurityContext.TLS_server_unfinished	OK	0x00000000	-	buffers=-
+q1440.order.QueryContextAttributesW.SIZES.TLS_server_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.ImpersonateSecurityContext.TLS_server_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.CompleteAuthToken.no_descriptor.TLS_server_unfinished	OK	0x80090302	-	buffers=-
+q1440.order.MakeSignature.TLS_client_finished	OK	0x80090302	-	buffers=1:100,2:100
+q1440.order.VerifySignature.TLS_client_finished	OK	0x80090302	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.TLS_client_finished	OK	0x00000000	-	buffers=7:13,1:100,6:16,0:0
+q1440.order.DecryptMessage.TLS_client_finished	OK	0x80090318	-	buffers=4:24834,4:24834,0:0,0:0
+q1440.order.EncryptMessage.no_descriptor.TLS_client_finished	EXC:C0000005	-	-	buffers=-
+q1440.order.DecryptMessage.no_descriptor.TLS_client_finished	EXC:C0000005	-	-	buffers=-
+q1440.order.ApplyControlToken.no_descriptor.TLS_client_finished	OK	0x80090304	-	buffers=-
+q1440.order.ApplyControlToken.SHUTDOWN.TLS_client_finished	OK	0x00000000	-	buffers=-
+q1440.order.MakeSignature.no_descriptor.TLS_client_finished	OK	0x80090302	-	buffers=-
+q1440.order.VerifySignature.no_descriptor.TLS_client_finished	OK	0x80090302	-	buffers=-
+q1440.order.DeleteSecurityContext.TLS_client_finished	OK	0x00000000	-	buffers=-
+q1440.order.QueryContextAttributesW.SIZES.TLS_client_finished	OK	0x00000000	-	buffers=-
+q1440.order.ImpersonateSecurityContext.TLS_client_finished	OK	0x8009030B	-	buffers=-
+q1440.order.CompleteAuthToken.no_descriptor.TLS_client_finished	OK	0x80090302	-	buffers=-
+q1440.order.MakeSignature.TLS_server_finished	OK	0x80090302	-	buffers=1:100,2:100
+q1440.order.VerifySignature.TLS_server_finished	OK	0x80090302	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.TLS_server_finished	OK	0x00000000	-	buffers=7:13,1:100,6:16,0:0
+q1440.order.DecryptMessage.TLS_server_finished	OK	0x80090318	-	buffers=4:24834,4:24834,0:0,0:0
+q1440.order.EncryptMessage.no_descriptor.TLS_server_finished	EXC:C0000005	-	-	buffers=-
+q1440.order.DecryptMessage.no_descriptor.TLS_server_finished	EXC:C0000005	-	-	buffers=-
+q1440.order.ApplyControlToken.no_descriptor.TLS_server_finished	OK	0x80090304	-	buffers=-
+q1440.order.ApplyControlToken.SHUTDOWN.TLS_server_finished	OK	0x00000000	-	buffers=-
+q1440.order.MakeSignature.no_descriptor.TLS_server_finished	OK	0x80090302	-	buffers=-
+q1440.order.VerifySignature.no_descriptor.TLS_server_finished	OK	0x80090302	-	buffers=-
+q1440.order.DeleteSecurityContext.TLS_server_finished	OK	0x00000000	-	buffers=-
+q1440.order.QueryContextAttributesW.SIZES.TLS_server_finished	OK	0x00000000	-	buffers=-
+q1440.order.ImpersonateSecurityContext.TLS_server_finished	OK	0x8009030B	-	buffers=-
+q1440.order.CompleteAuthToken.no_descriptor.TLS_server_finished	OK	0x80090302	-	buffers=-
+q1440.order.MakeSignature.TLS_deleted	OK	0x80090302	-	buffers=1:100,2:100
+q1440.order.VerifySignature.TLS_deleted	OK	0x80090302	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.TLS_deleted	OK	0x80090301	-	buffers=7:13,1:100,6:100,0:0
+q1440.order.DecryptMessage.TLS_deleted	OK	0x80090301	-	buffers=1:100,0:0,0:0,0:0
+q1440.order.EncryptMessage.no_descriptor.TLS_deleted	OK	0x80090301	-	buffers=-
+q1440.order.DecryptMessage.no_descriptor.TLS_deleted	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.no_descriptor.TLS_deleted	OK	0x80090304	-	buffers=-
+q1440.order.ApplyControlToken.SHUTDOWN.TLS_deleted	OK	0x80090301	-	buffers=-
+q1440.order.MakeSignature.no_descriptor.TLS_deleted	OK	0x80090302	-	buffers=-
+q1440.order.VerifySignature.no_descriptor.TLS_deleted	OK	0x80090302	-	buffers=-
+q1440.order.DeleteSecurityContext.TLS_deleted	OK	0x80090301	-	buffers=-
+q1440.order.QueryContextAttributesW.SIZES.TLS_deleted	OK	0x80090301	-	buffers=-
+q1440.order.ImpersonateSecurityContext.TLS_deleted	OK	0x80090301	-	buffers=-
+q1440.order.CompleteAuthToken.no_descriptor.TLS_deleted	OK	0x80090302	-	buffers=-
+q1440.order.MakeSignature.NTLM_client_unfinished	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.VerifySignature.NTLM_client_unfinished	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.NTLM_client_unfinished	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.DecryptMessage.NTLM_client_unfinished	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.no_descriptor.NTLM_client_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.DecryptMessage.no_descriptor.NTLM_client_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.no_descriptor.NTLM_client_unfinished	OK	0x80090304	-	buffers=-
+q1440.order.ApplyControlToken.SHUTDOWN.NTLM_client_unfinished	OK	0x80090302	-	buffers=-
+q1440.order.MakeSignature.no_descriptor.NTLM_client_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.VerifySignature.no_descriptor.NTLM_client_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.DeleteSecurityContext.NTLM_client_unfinished	OK	0x00000000	-	buffers=-
+q1440.order.QueryContextAttributesW.SIZES.NTLM_client_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.ImpersonateSecurityContext.NTLM_client_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.CompleteAuthToken.no_descriptor.NTLM_client_unfinished	OK	0x80090302	-	buffers=-
+q1440.order.MakeSignature.NTLM_server_unfinished	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.VerifySignature.NTLM_server_unfinished	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.NTLM_server_unfinished	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.DecryptMessage.NTLM_server_unfinished	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.no_descriptor.NTLM_server_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.DecryptMessage.no_descriptor.NTLM_server_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.no_descriptor.NTLM_server_unfinished	OK	0x80090304	-	buffers=-
+q1440.order.ApplyControlToken.SHUTDOWN.NTLM_server_unfinished	OK	0x80090302	-	buffers=-
+q1440.order.MakeSignature.no_descriptor.NTLM_server_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.VerifySignature.no_descriptor.NTLM_server_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.DeleteSecurityContext.NTLM_server_unfinished	OK	0x00000000	-	buffers=-
+q1440.order.QueryContextAttributesW.SIZES.NTLM_server_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.ImpersonateSecurityContext.NTLM_server_unfinished	OK	0x80090301	-	buffers=-
+q1440.order.CompleteAuthToken.no_descriptor.NTLM_server_unfinished	OK	0x80090302	-	buffers=-
+q1440.order.MakeSignature.NTLM_client_finished	OK	0x00000000	-	buffers=1:100,2:16
+q1440.order.VerifySignature.NTLM_client_finished	OK	0x8009030F	-	buffers=1:100,2:16
+q1440.order.EncryptMessage.NTLM_client_finished	OK	0x00000000	-	buffers=1:100,2:16
+q1440.order.DecryptMessage.NTLM_client_finished	OK	0x8009030F	-	buffers=1:100,2:16
+q1440.order.EncryptMessage.no_descriptor.NTLM_client_finished	EXC:C0000005	-	-	buffers=-
+q1440.order.DecryptMessage.no_descriptor.NTLM_client_finished	EXC:C0000005	-	-	buffers=-
+q1440.order.ApplyControlToken.no_descriptor.NTLM_client_finished	OK	0x80090304	-	buffers=-
+q1440.order.ApplyControlToken.SHUTDOWN.NTLM_client_finished	OK	0x80090302	-	buffers=-
+q1440.order.MakeSignature.no_descriptor.NTLM_client_finished	EXC:C0000005	-	-	buffers=-
+q1440.order.VerifySignature.no_descriptor.NTLM_client_finished	EXC:C0000005	-	-	buffers=-
+q1440.order.DeleteSecurityContext.NTLM_client_finished	OK	0x00000000	-	buffers=-
+q1440.order.QueryContextAttributesW.SIZES.NTLM_client_finished	OK	0x00000000	-	buffers=-
+q1440.order.ImpersonateSecurityContext.NTLM_client_finished	OK	0x80090301	-	buffers=-
+q1440.order.CompleteAuthToken.no_descriptor.NTLM_client_finished	OK	0x80090302	-	buffers=-
+q1440.order.MakeSignature.NTLM_deleted	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.VerifySignature.NTLM_deleted	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.NTLM_deleted	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.DecryptMessage.NTLM_deleted	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.no_descriptor.NTLM_deleted	OK	0x80090301	-	buffers=-
+q1440.order.DecryptMessage.no_descriptor.NTLM_deleted	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.no_descriptor.NTLM_deleted	OK	0x80090304	-	buffers=-
+q1440.order.ApplyControlToken.SHUTDOWN.NTLM_deleted	OK	0x80090301	-	buffers=-
+q1440.order.MakeSignature.no_descriptor.NTLM_deleted	OK	0x80090301	-	buffers=-
+q1440.order.VerifySignature.no_descriptor.NTLM_deleted	OK	0x80090301	-	buffers=-
+q1440.order.DeleteSecurityContext.NTLM_deleted	OK	0x80090301	-	buffers=-
+q1440.order.QueryContextAttributesW.SIZES.NTLM_deleted	OK	0x80090301	-	buffers=-
+q1440.order.ImpersonateSecurityContext.NTLM_deleted	OK	0x80090301	-	buffers=-
+q1440.order.CompleteAuthToken.no_descriptor.NTLM_deleted	OK	0x80090302	-	buffers=-
+q1440.order.MakeSignature.NULL_pointer	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.VerifySignature.NULL_pointer	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.NULL_pointer	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.DecryptMessage.NULL_pointer	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.no_descriptor.NULL_pointer	OK	0x80090301	-	buffers=-
+q1440.order.DecryptMessage.no_descriptor.NULL_pointer	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.no_descriptor.NULL_pointer	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.SHUTDOWN.NULL_pointer	OK	0x80090301	-	buffers=-
+q1440.order.MakeSignature.no_descriptor.NULL_pointer	OK	0x80090301	-	buffers=-
+q1440.order.VerifySignature.no_descriptor.NULL_pointer	OK	0x80090301	-	buffers=-
+q1440.order.DeleteSecurityContext.NULL_pointer	OK	0x80090301	-	buffers=-
+q1440.order.QueryContextAttributesW.SIZES.NULL_pointer	OK	0x80090301	-	buffers=-
+q1440.order.ImpersonateSecurityContext.NULL_pointer	OK	0x80090301	-	buffers=-
+q1440.order.CompleteAuthToken.no_descriptor.NULL_pointer	OK	0x80090301	-	buffers=-
+q1440.order.MakeSignature.zero_zero	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.VerifySignature.zero_zero	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.zero_zero	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.DecryptMessage.zero_zero	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.no_descriptor.zero_zero	OK	0x80090301	-	buffers=-
+q1440.order.DecryptMessage.no_descriptor.zero_zero	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.no_descriptor.zero_zero	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.SHUTDOWN.zero_zero	OK	0x80090301	-	buffers=-
+q1440.order.MakeSignature.no_descriptor.zero_zero	OK	0x80090301	-	buffers=-
+q1440.order.VerifySignature.no_descriptor.zero_zero	OK	0x80090301	-	buffers=-
+q1440.order.DeleteSecurityContext.zero_zero	OK	0x00000000	-	buffers=-
+q1440.order.QueryContextAttributesW.SIZES.zero_zero	OK	0x80090301	-	buffers=-
+q1440.order.ImpersonateSecurityContext.zero_zero	OK	0x80090301	-	buffers=-
+q1440.order.CompleteAuthToken.no_descriptor.zero_zero	OK	0x80090301	-	buffers=-
+q1440.order.MakeSignature.ffffffff_ffffffff	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.VerifySignature.ffffffff_ffffffff	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.ffffffff_ffffffff	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.DecryptMessage.ffffffff_ffffffff	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.no_descriptor.ffffffff_ffffffff	OK	0x80090301	-	buffers=-
+q1440.order.DecryptMessage.no_descriptor.ffffffff_ffffffff	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.no_descriptor.ffffffff_ffffffff	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.SHUTDOWN.ffffffff_ffffffff	OK	0x80090301	-	buffers=-
+q1440.order.MakeSignature.no_descriptor.ffffffff_ffffffff	OK	0x80090301	-	buffers=-
+q1440.order.VerifySignature.no_descriptor.ffffffff_ffffffff	OK	0x80090301	-	buffers=-
+q1440.order.DeleteSecurityContext.ffffffff_ffffffff	OK	0x80090301	-	buffers=-
+q1440.order.QueryContextAttributesW.SIZES.ffffffff_ffffffff	OK	0x80090301	-	buffers=-
+q1440.order.ImpersonateSecurityContext.ffffffff_ffffffff	OK	0x80090301	-	buffers=-
+q1440.order.CompleteAuthToken.no_descriptor.ffffffff_ffffffff	OK	0x80090301	-	buffers=-
+q1440.order.MakeSignature.x_zero	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.VerifySignature.x_zero	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.x_zero	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.DecryptMessage.x_zero	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.no_descriptor.x_zero	OK	0x80090301	-	buffers=-
+q1440.order.DecryptMessage.no_descriptor.x_zero	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.no_descriptor.x_zero	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.SHUTDOWN.x_zero	OK	0x80090301	-	buffers=-
+q1440.order.MakeSignature.no_descriptor.x_zero	OK	0x80090301	-	buffers=-
+q1440.order.VerifySignature.no_descriptor.x_zero	OK	0x80090301	-	buffers=-
+q1440.order.DeleteSecurityContext.x_zero	OK	0x80090301	-	buffers=-
+q1440.order.QueryContextAttributesW.SIZES.x_zero	OK	0x80090301	-	buffers=-
+q1440.order.ImpersonateSecurityContext.x_zero	OK	0x80090301	-	buffers=-
+q1440.order.CompleteAuthToken.no_descriptor.x_zero	OK	0x80090301	-	buffers=-
+q1440.order.MakeSignature.zero_x	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.VerifySignature.zero_x	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.zero_x	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.DecryptMessage.zero_x	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.no_descriptor.zero_x	OK	0x80090301	-	buffers=-
+q1440.order.DecryptMessage.no_descriptor.zero_x	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.no_descriptor.zero_x	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.SHUTDOWN.zero_x	OK	0x80090301	-	buffers=-
+q1440.order.MakeSignature.no_descriptor.zero_x	OK	0x80090301	-	buffers=-
+q1440.order.VerifySignature.no_descriptor.zero_x	OK	0x80090301	-	buffers=-
+q1440.order.DeleteSecurityContext.zero_x	OK	0x00000000	-	buffers=-
+q1440.order.QueryContextAttributesW.SIZES.zero_x	OK	0x80090301	-	buffers=-
+q1440.order.ImpersonateSecurityContext.zero_x	OK	0x80090301	-	buffers=-
+q1440.order.CompleteAuthToken.no_descriptor.zero_x	OK	0x80090301	-	buffers=-
+q1440.order.MakeSignature.x_x	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.VerifySignature.x_x	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.x_x	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.DecryptMessage.x_x	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.no_descriptor.x_x	OK	0x80090301	-	buffers=-
+q1440.order.DecryptMessage.no_descriptor.x_x	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.no_descriptor.x_x	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.SHUTDOWN.x_x	OK	0x80090301	-	buffers=-
+q1440.order.MakeSignature.no_descriptor.x_x	OK	0x80090301	-	buffers=-
+q1440.order.VerifySignature.no_descriptor.x_x	OK	0x80090301	-	buffers=-
+q1440.order.DeleteSecurityContext.x_x	OK	0x80090301	-	buffers=-
+q1440.order.QueryContextAttributesW.SIZES.x_x	OK	0x80090301	-	buffers=-
+q1440.order.ImpersonateSecurityContext.x_x	OK	0x80090301	-	buffers=-
+q1440.order.CompleteAuthToken.no_descriptor.x_x	OK	0x80090301	-	buffers=-
+q1440.order.MakeSignature.a_credential_handle	OK	0x80090302	-	buffers=1:100,2:100
+q1440.order.VerifySignature.a_credential_handle	OK	0x80090302	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.a_credential_handle	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.DecryptMessage.a_credential_handle	OK	0x80090301	-	buffers=1:100,2:100
+q1440.order.EncryptMessage.no_descriptor.a_credential_handle	OK	0x80090301	-	buffers=-
+q1440.order.DecryptMessage.no_descriptor.a_credential_handle	OK	0x80090301	-	buffers=-
+q1440.order.ApplyControlToken.no_descriptor.a_credential_handle	OK	0x80090304	-	buffers=-
+q1440.order.ApplyControlToken.SHUTDOWN.a_credential_handle	OK	0x80090301	-	buffers=-
+q1440.order.MakeSignature.no_descriptor.a_credential_handle	OK	0x80090302	-	buffers=-
+q1440.order.VerifySignature.no_descriptor.a_credential_handle	OK	0x80090302	-	buffers=-
+q1440.order.DeleteSecurityContext.a_credential_handle	OK	0x80090301	-	buffers=-
+q1440.order.QueryContextAttributesW.SIZES.a_credential_handle	OK	0x80090301	-	buffers=-
+q1440.order.ImpersonateSecurityContext.a_credential_handle	OK	0x80090301	-	buffers=-
+q1440.order.CompleteAuthToken.no_descriptor.a_credential_handle	OK	0x80090302	-	buffers=-
+q1440.order.end	INFO	-	-	starts=1
+q1440.feed.AcceptSecurityContext.default_version.finished.one_data_record	OK	0x00090312	-	before=00000000 record=1029 input afterwards=2:1029,0:0 output=0 bytes; the same bytes to DecryptMessage=80090317 buffers=1:1029,0:0,0:0,0:0; the next record=80090317 buffers=1:729,0:0,0:0,0:0
+q1440.feed.AcceptSecurityContext.default_version.finished.two_data_records	OK	0x00090312	-	before=00000000 record=1558 input afterwards=2:1558,0:0 output=0 bytes; the same bytes to DecryptMessage=80090317 buffers=1:1558,0:0,0:0,0:0; the next record=80090317 buffers=1:729,0:0,0:0,0:0
+q1440.feed.AcceptSecurityContext.default_version.finished.half_a_data_record	OK	0x80090318	-	before=00000000 record=514 input afterwards=2:514,4:515 output=0 bytes; the same bytes to DecryptMessage=80090317 buffers=1:514,0:0,0:0,0:0; the next record=80090317 buffers=1:729,0:0,0:0,0:0
+q1440.feed.AcceptSecurityContext.default_version.finished.5_bytes	OK	0x80090318	-	before=00000000 record=5 input afterwards=2:5,4:1024 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.default_version.finished.a_new_ClientHello	OK	0x80090330	-	before=00000000 record=144 input afterwards=2:144,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.default_version.finished.garbage	OK	0x80090308	-	before=00000000 record=300 input afterwards=2:300,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.default_version.finished.nothing	OK	0x00000000	-	before=00000000 record=0 input afterwards=2:0,0:0 output=33 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.default_version.after_its_own_close_notify.one_data_record	OK	0x00000000	-	before=00000000 record=1029 input afterwards=2:1029,0:0 output=0 bytes; the same bytes to DecryptMessage=80090330 buffers=1:1029,0:0,0:0,0:0; the next record=00000000 buffers=7:13,1:700,6:16,0:0
+q1440.feed.AcceptSecurityContext.default_version.after_its_own_close_notify.two_data_records	OK	0x00000000	-	before=00000000 record=1558 input afterwards=2:1558,5:529 output=0 bytes; the same bytes to DecryptMessage=80090330 buffers=1:1558,0:0,0:0,0:0; the next record=80090330 buffers=1:729,0:0,0:0,0:0
+q1440.feed.AcceptSecurityContext.default_version.after_its_own_close_notify.half_a_data_record	OK	0x80090318	-	before=00000000 record=514 input afterwards=2:514,4:515 output=0 bytes; the same bytes to DecryptMessage=80090317 buffers=1:514,0:0,0:0,0:0; the next record=80090317 buffers=1:729,0:0,0:0,0:0
+q1440.feed.AcceptSecurityContext.default_version.after_its_own_close_notify.5_bytes	OK	0x80090318	-	before=00000000 record=5 input afterwards=2:5,4:1024 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.default_version.after_its_own_close_notify.a_new_ClientHello	OK	0x00000000	-	before=00000000 record=144 input afterwards=2:144,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.default_version.after_its_own_close_notify.garbage	OK	0x80090308	-	before=00000000 record=300 input afterwards=2:300,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.default_version.after_its_own_close_notify.nothing	OK	0x80090318	-	before=00000000 record=0 input afterwards=2:0,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.default_version.after_the_peer's_close_notify.one_data_record	OK	0x00000000	-	before=00090317; the peer cannot make a record any more
+q1440.feed.AcceptSecurityContext.default_version.after_the_peer's_close_notify.two_data_records	OK	0x00000000	-	before=00090317; the peer cannot make a record any more
+q1440.feed.AcceptSecurityContext.default_version.after_the_peer's_close_notify.half_a_data_record	OK	0x00000000	-	before=00090317; the peer cannot make a record any more
+q1440.feed.AcceptSecurityContext.default_version.after_the_peer's_close_notify.5_bytes	OK	0x80090318	-	before=00090317 record=5 input afterwards=2:5,4:26 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.default_version.after_the_peer's_close_notify.a_new_ClientHello	OK	0x80090330	-	before=00090317 record=144 input afterwards=2:144,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.default_version.after_the_peer's_close_notify.garbage	OK	0x80090308	-	before=00090317 record=300 input afterwards=2:300,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.default_version.after_the_peer's_close_notify.nothing	OK	0x00000000	-	before=00090317 record=0 input afterwards=2:0,0:0 output=33 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.default_version.after_its_own_request_for_renegotiation.one_data_record	OK	0x00090312	-	before=00000000 record=1029 input afterwards=2:1029,0:0 output=0 bytes; the same bytes to DecryptMessage=80090317 buffers=1:1029,0:0,0:0,0:0; the next record=80090317 buffers=1:729,0:0,0:0,0:0
+q1440.feed.AcceptSecurityContext.default_version.after_its_own_request_for_renegotiation.two_data_records	OK	0x00090312	-	before=00000000 record=1558 input afterwards=2:1558,0:0 output=0 bytes; the same bytes to DecryptMessage=80090317 buffers=1:1558,0:0,0:0,0:0; the next record=80090317 buffers=1:729,0:0,0:0,0:0
+q1440.feed.AcceptSecurityContext.default_version.after_its_own_request_for_renegotiation.half_a_data_record	OK	0x80090318	-	before=00000000 record=514 input afterwards=2:514,4:515 output=0 bytes; the same bytes to DecryptMessage=80090317 buffers=1:514,0:0,0:0,0:0; the next record=80090317 buffers=1:729,0:0,0:0,0:0
+q1440.feed.AcceptSecurityContext.default_version.after_its_own_request_for_renegotiation.5_bytes	OK	0x80090318	-	before=00000000 record=5 input afterwards=2:5,4:1024 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.default_version.after_its_own_request_for_renegotiation.a_new_ClientHello	OK	0x80090330	-	before=00000000 record=144 input afterwards=2:144,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.default_version.after_its_own_request_for_renegotiation.garbage	OK	0x80090308	-	before=00000000 record=300 input afterwards=2:300,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.default_version.after_its_own_request_for_renegotiation.nothing	OK	0x00000000	-	before=00000000 record=0 input afterwards=2:0,0:0 output=33 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.default_version.finished.one_data_record	OK	0x00090312	-	before=00000000 record=1029 input afterwards=2:1029,0:0 output=180 bytes; the same bytes to DecryptMessage=00000000 buffers=7:13,1:1000,6:16,0:0; the next record=00000000 buffers=7:13,1:700,6:16,0:0
+q1440.feed.InitializeSecurityContext.default_version.finished.two_data_records	OK	0x00090312	-	before=00000000 record=1558 input afterwards=2:1558,0:0 output=180 bytes; the same bytes to DecryptMessage=00000000 buffers=7:13,1:1000,6:545,5:529; the next record=80090330 buffers=1:729,0:0,0:0,0:0
+q1440.feed.InitializeSecurityContext.default_version.finished.half_a_data_record	OK	0x00090312	-	before=00000000 record=514 input afterwards=2:514,0:0 output=180 bytes; the same bytes to DecryptMessage=80090318 buffers=4:515,4:515,0:0,0:0; the next record=80090330 buffers=1:729,0:0,0:0,0:0
+q1440.feed.InitializeSecurityContext.default_version.finished.5_bytes	OK	0x00090312	-	before=00000000 record=5 input afterwards=2:5,0:0 output=180 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.default_version.finished.a_new_ClientHello	OK	0x00090312	-	before=00000000 record=144 input afterwards=2:144,0:0 output=180 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.default_version.finished.garbage	OK	0x00090312	-	before=00000000 record=300 input afterwards=2:300,0:0 output=180 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.default_version.finished.nothing	OK	0x00090312	-	before=00000000 record=0 input afterwards=2:0,0:0 output=180 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.default_version.after_its_own_close_notify.one_data_record	OK	0x00000000	-	before=00000000 record=1029 input afterwards=2:1029,0:0 output=0 bytes; the same bytes to DecryptMessage=80090330 buffers=1:1029,0:0,0:0,0:0; the next record=00000000 buffers=7:13,1:700,6:16,0:0
+q1440.feed.InitializeSecurityContext.default_version.after_its_own_close_notify.two_data_records	OK	0x00000000	-	before=00000000 record=1558 input afterwards=2:1558,5:529 output=0 bytes; the same bytes to DecryptMessage=80090330 buffers=1:1558,0:0,0:0,0:0; the next record=80090330 buffers=1:729,0:0,0:0,0:0
+q1440.feed.InitializeSecurityContext.default_version.after_its_own_close_notify.half_a_data_record	OK	0x80090318	-	before=00000000 record=514 input afterwards=2:514,4:515 output=0 bytes; the same bytes to DecryptMessage=80090317 buffers=1:514,0:0,0:0,0:0; the next record=80090317 buffers=1:729,0:0,0:0,0:0
+q1440.feed.InitializeSecurityContext.default_version.after_its_own_close_notify.5_bytes	OK	0x80090318	-	before=00000000 record=5 input afterwards=2:5,4:1024 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.default_version.after_its_own_close_notify.a_new_ClientHello	OK	0x00000000	-	before=00000000 record=144 input afterwards=2:144,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.default_version.after_its_own_close_notify.garbage	OK	0x80090308	-	before=00000000 record=300 input afterwards=2:300,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.default_version.after_its_own_close_notify.nothing	OK	0x80090318	-	before=00000000 record=0 input afterwards=2:0,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.default_version.after_the_peer's_close_notify.one_data_record	OK	0x00000000	-	before=00090317; the peer cannot make a record any more
+q1440.feed.InitializeSecurityContext.default_version.after_the_peer's_close_notify.two_data_records	OK	0x00000000	-	before=00090317; the peer cannot make a record any more
+q1440.feed.InitializeSecurityContext.default_version.after_the_peer's_close_notify.half_a_data_record	OK	0x00000000	-	before=00090317; the peer cannot make a record any more
+q1440.feed.InitializeSecurityContext.default_version.after_the_peer's_close_notify.5_bytes	OK	0x00090312	-	before=00090317 record=5 input afterwards=2:5,0:0 output=180 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.default_version.after_the_peer's_close_notify.a_new_ClientHello	OK	0x00090312	-	before=00090317 record=144 input afterwards=2:144,0:0 output=180 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.default_version.after_the_peer's_close_notify.garbage	OK	0x00090312	-	before=00090317 record=300 input afterwards=2:300,0:0 output=180 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.default_version.after_the_peer's_close_notify.nothing	OK	0x00090312	-	before=00090317 record=0 input afterwards=2:0,0:0 output=180 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.TLS12.finished.one_data_record	OK	0x00090312	-	before=00000000 record=1029 input afterwards=2:1029,0:0 output=0 bytes; the same bytes to DecryptMessage=80090317 buffers=1:1029,0:0,0:0,0:0; the next record=80090317 buffers=1:729,0:0,0:0,0:0
+q1440.feed.AcceptSecurityContext.TLS12.finished.two_data_records	OK	0x00090312	-	before=00000000 record=1558 input afterwards=2:1558,0:0 output=0 bytes; the same bytes to DecryptMessage=80090317 buffers=1:1558,0:0,0:0,0:0; the next record=80090317 buffers=1:729,0:0,0:0,0:0
+q1440.feed.AcceptSecurityContext.TLS12.finished.half_a_data_record	OK	0x80090318	-	before=00000000 record=514 input afterwards=2:514,4:515 output=0 bytes; the same bytes to DecryptMessage=80090317 buffers=1:514,0:0,0:0,0:0; the next record=80090317 buffers=1:729,0:0,0:0,0:0
+q1440.feed.AcceptSecurityContext.TLS12.finished.5_bytes	OK	0x80090318	-	before=00000000 record=5 input afterwards=2:5,4:1024 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.TLS12.finished.a_new_ClientHello	OK	0x80090330	-	before=00000000 record=144 input afterwards=2:144,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.TLS12.finished.garbage	OK	0x80090308	-	before=00000000 record=300 input afterwards=2:300,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.TLS12.finished.nothing	OK	0x00000000	-	before=00000000 record=0 input afterwards=2:0,0:0 output=33 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.TLS12.after_its_own_close_notify.one_data_record	OK	0x00000000	-	before=00000000 record=1029 input afterwards=2:1029,0:0 output=0 bytes; the same bytes to DecryptMessage=80090330 buffers=1:1029,0:0,0:0,0:0; the next record=00000000 buffers=7:13,1:700,6:16,0:0
+q1440.feed.AcceptSecurityContext.TLS12.after_its_own_close_notify.two_data_records	OK	0x00000000	-	before=00000000 record=1558 input afterwards=2:1558,5:529 output=0 bytes; the same bytes to DecryptMessage=80090330 buffers=1:1558,0:0,0:0,0:0; the next record=80090330 buffers=1:729,0:0,0:0,0:0
+q1440.feed.AcceptSecurityContext.TLS12.after_its_own_close_notify.half_a_data_record	OK	0x80090318	-	before=00000000 record=514 input afterwards=2:514,4:515 output=0 bytes; the same bytes to DecryptMessage=80090317 buffers=1:514,0:0,0:0,0:0; the next record=80090317 buffers=1:729,0:0,0:0,0:0
+q1440.feed.AcceptSecurityContext.TLS12.after_its_own_close_notify.5_bytes	OK	0x80090318	-	before=00000000 record=5 input afterwards=2:5,4:1024 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.TLS12.after_its_own_close_notify.a_new_ClientHello	OK	0x00000000	-	before=00000000 record=144 input afterwards=2:144,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.TLS12.after_its_own_close_notify.garbage	OK	0x80090308	-	before=00000000 record=300 input afterwards=2:300,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.TLS12.after_its_own_close_notify.nothing	OK	0x80090318	-	before=00000000 record=0 input afterwards=2:0,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.TLS12.after_the_peer's_close_notify.one_data_record	OK	0x00000000	-	before=00090317; the peer cannot make a record any more
+q1440.feed.AcceptSecurityContext.TLS12.after_the_peer's_close_notify.two_data_records	OK	0x00000000	-	before=00090317; the peer cannot make a record any more
+q1440.feed.AcceptSecurityContext.TLS12.after_the_peer's_close_notify.half_a_data_record	OK	0x00000000	-	before=00090317; the peer cannot make a record any more
+q1440.feed.AcceptSecurityContext.TLS12.after_the_peer's_close_notify.5_bytes	OK	0x80090318	-	before=00090317 record=5 input afterwards=2:5,4:26 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.TLS12.after_the_peer's_close_notify.a_new_ClientHello	OK	0x80090330	-	before=00090317 record=144 input afterwards=2:144,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.TLS12.after_the_peer's_close_notify.garbage	OK	0x80090308	-	before=00090317 record=300 input afterwards=2:300,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.TLS12.after_the_peer's_close_notify.nothing	OK	0x00000000	-	before=00090317 record=0 input afterwards=2:0,0:0 output=33 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.TLS12.after_its_own_request_for_renegotiation.one_data_record	OK	0x00090312	-	before=00000000 record=1029 input afterwards=2:1029,0:0 output=0 bytes; the same bytes to DecryptMessage=80090317 buffers=1:1029,0:0,0:0,0:0; the next record=80090317 buffers=1:729,0:0,0:0,0:0
+q1440.feed.AcceptSecurityContext.TLS12.after_its_own_request_for_renegotiation.two_data_records	OK	0x00090312	-	before=00000000 record=1558 input afterwards=2:1558,0:0 output=0 bytes; the same bytes to DecryptMessage=80090317 buffers=1:1558,0:0,0:0,0:0; the next record=80090317 buffers=1:729,0:0,0:0,0:0
+q1440.feed.AcceptSecurityContext.TLS12.after_its_own_request_for_renegotiation.half_a_data_record	OK	0x80090318	-	before=00000000 record=514 input afterwards=2:514,4:515 output=0 bytes; the same bytes to DecryptMessage=80090317 buffers=1:514,0:0,0:0,0:0; the next record=80090317 buffers=1:729,0:0,0:0,0:0
+q1440.feed.AcceptSecurityContext.TLS12.after_its_own_request_for_renegotiation.5_bytes	OK	0x80090318	-	before=00000000 record=5 input afterwards=2:5,4:1024 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.TLS12.after_its_own_request_for_renegotiation.a_new_ClientHello	OK	0x80090330	-	before=00000000 record=144 input afterwards=2:144,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.TLS12.after_its_own_request_for_renegotiation.garbage	OK	0x80090308	-	before=00000000 record=300 input afterwards=2:300,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.AcceptSecurityContext.TLS12.after_its_own_request_for_renegotiation.nothing	OK	0x00000000	-	before=00000000 record=0 input afterwards=2:0,0:0 output=33 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.TLS12.finished.one_data_record	OK	0x00090312	-	before=00000000 record=1029 input afterwards=2:1029,0:0 output=180 bytes; the same bytes to DecryptMessage=00000000 buffers=7:13,1:1000,6:16,0:0; the next record=00000000 buffers=7:13,1:700,6:16,0:0
+q1440.feed.InitializeSecurityContext.TLS12.finished.two_data_records	OK	0x00090312	-	before=00000000 record=1558 input afterwards=2:1558,0:0 output=180 bytes; the same bytes to DecryptMessage=00000000 buffers=7:13,1:1000,6:545,5:529; the next record=80090330 buffers=1:729,0:0,0:0,0:0
+q1440.feed.InitializeSecurityContext.TLS12.finished.half_a_data_record	OK	0x00090312	-	before=00000000 record=514 input afterwards=2:514,0:0 output=180 bytes; the same bytes to DecryptMessage=80090318 buffers=4:515,4:515,0:0,0:0; the next record=80090330 buffers=1:729,0:0,0:0,0:0
+q1440.feed.InitializeSecurityContext.TLS12.finished.5_bytes	OK	0x00090312	-	before=00000000 record=5 input afterwards=2:5,0:0 output=180 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.TLS12.finished.a_new_ClientHello	OK	0x00090312	-	before=00000000 record=144 input afterwards=2:144,0:0 output=180 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.TLS12.finished.garbage	OK	0x00090312	-	before=00000000 record=300 input afterwards=2:300,0:0 output=180 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.TLS12.finished.nothing	OK	0x00090312	-	before=00000000 record=0 input afterwards=2:0,0:0 output=180 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.TLS12.after_its_own_close_notify.one_data_record	OK	0x00000000	-	before=00000000 record=1029 input afterwards=2:1029,0:0 output=0 bytes; the same bytes to DecryptMessage=80090330 buffers=1:1029,0:0,0:0,0:0; the next record=00000000 buffers=7:13,1:700,6:16,0:0
+q1440.feed.InitializeSecurityContext.TLS12.after_its_own_close_notify.two_data_records	OK	0x00000000	-	before=00000000 record=1558 input afterwards=2:1558,5:529 output=0 bytes; the same bytes to DecryptMessage=80090330 buffers=1:1558,0:0,0:0,0:0; the next record=80090330 buffers=1:729,0:0,0:0,0:0
+q1440.feed.InitializeSecurityContext.TLS12.after_its_own_close_notify.half_a_data_record	OK	0x80090318	-	before=00000000 record=514 input afterwards=2:514,4:515 output=0 bytes; the same bytes to DecryptMessage=80090317 buffers=1:514,0:0,0:0,0:0; the next record=80090317 buffers=1:729,0:0,0:0,0:0
+q1440.feed.InitializeSecurityContext.TLS12.after_its_own_close_notify.5_bytes	OK	0x80090318	-	before=00000000 record=5 input afterwards=2:5,4:1024 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.TLS12.after_its_own_close_notify.a_new_ClientHello	OK	0x00000000	-	before=00000000 record=144 input afterwards=2:144,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.TLS12.after_its_own_close_notify.garbage	OK	0x80090308	-	before=00000000 record=300 input afterwards=2:300,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.TLS12.after_its_own_close_notify.nothing	OK	0x80090318	-	before=00000000 record=0 input afterwards=2:0,0:0 output=0 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.TLS12.after_the_peer's_close_notify.one_data_record	OK	0x00000000	-	before=00090317; the peer cannot make a record any more
+q1440.feed.InitializeSecurityContext.TLS12.after_the_peer's_close_notify.two_data_records	OK	0x00000000	-	before=00090317; the peer cannot make a record any more
+q1440.feed.InitializeSecurityContext.TLS12.after_the_peer's_close_notify.half_a_data_record	OK	0x00000000	-	before=00090317; the peer cannot make a record any more
+q1440.feed.InitializeSecurityContext.TLS12.after_the_peer's_close_notify.5_bytes	OK	0x00090312	-	before=00090317 record=5 input afterwards=2:5,0:0 output=180 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.TLS12.after_the_peer's_close_notify.a_new_ClientHello	OK	0x00090312	-	before=00090317 record=144 input afterwards=2:144,0:0 output=180 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.TLS12.after_the_peer's_close_notify.garbage	OK	0x00090312	-	before=00090317 record=300 input afterwards=2:300,0:0 output=180 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.InitializeSecurityContext.TLS12.after_the_peer's_close_notify.nothing	OK	0x00090312	-	before=00090317 record=0 input afterwards=2:0,0:0 output=180 bytes; the same bytes to DecryptMessage=FFFFFFFF buffers=-; the next record=FFFFFFFF buffers=-
+q1440.feed.end	INFO	-	-	starts=1
+q1440.reneg.default_version.no_MUTUAL_AUTH.the_server_starts	OK	0x00000000	-	(the server's last answer) server: 00000000 33 bytes; client's DecryptMessage 00090321 7:13,1:0,6:20,0:0; client: 00090312 180 bytes; server's DecryptMessage 00090321 7:13,1:0,6:167,5:180; server: 00090312 1211; client: 00090312 206; server: 00000000 75; client: 00000000 0; client certificate at the server: 8009030E
+q1440.reneg.default_version.no_MUTUAL_AUTH.the_client_starts	OK	0x00000000	-	(the server's last answer); client: 00090312 180 bytes; server's DecryptMessage 00090321 7:13,1:0,6:167,5:180; server: 00090312 1211; client: 00090312 206; server: 00000000 75; client: 00000000 0; client certificate at the server: 8009030E
+q1440.reneg.default_version.MUTUAL_AUTH.the_server_starts	OK	0x00000000	-	(the server's last answer) server: 00000000 33 bytes; client's DecryptMessage 00090321 7:13,1:0,6:20,0:0; client: 00090312 180 bytes; server's DecryptMessage 00090321 7:13,1:0,6:167,5:180; server: 00090312 1247; client: 00090320 0; client again: 00090312 213; server: 00000000 75; client: 00000000 0; client certificate at the server: 8009030E
+q1440.reneg.default_version.MUTUAL_AUTH.the_client_starts	OK	0x00000000	-	(the server's last answer); client: 00090312 180 bytes; server's DecryptMessage 00090321 7:13,1:0,6:167,5:180; server: 00090312 1247; client: 00090320 0; client again: 00090312 213; server: 00000000 75; client: 00000000 0; client certificate at the server: 8009030E
+q1440.reneg.TLS12.no_MUTUAL_AUTH.the_server_starts	OK	0x00000000	-	(the server's last answer) server: 00000000 33 bytes; client's DecryptMessage 00090321 7:13,1:0,6:20,0:0; client: 00090312 180 bytes; server's DecryptMessage 00090321 7:13,1:0,6:167,5:180; server: 00090312 1211; client: 00090312 206; server: 00000000 75; client: 00000000 0; client certificate at the server: 8009030E
+q1440.reneg.TLS12.no_MUTUAL_AUTH.the_client_starts	OK	0x00000000	-	(the server's last answer); client: 00090312 180 bytes; server's DecryptMessage 00090321 7:13,1:0,6:167,5:180; server: 00090312 1211; client: 00090312 206; server: 00000000 75; client: 00000000 0; client certificate at the server: 8009030E
+q1440.reneg.TLS12.MUTUAL_AUTH.the_server_starts	OK	0x00000000	-	(the server's last answer) server: 00000000 33 bytes; client's DecryptMessage 00090321 7:13,1:0,6:20,0:0; client: 00090312 180 bytes; server's DecryptMessage 00090321 7:13,1:0,6:167,5:180; server: 00090312 1247; client: 00090320 0; client again: 00090312 213; server: 00000000 75; client: 00000000 0; client certificate at the server: 8009030E
+q1440.reneg.TLS12.MUTUAL_AUTH.the_client_starts	OK	0x00000000	-	(the server's last answer); client: 00090312 180 bytes; server's DecryptMessage 00090321 7:13,1:0,6:167,5:180; server: 00090312 1247; client: 00090320 0; client again: 00090312 213; server: 00000000 75; client: 00000000 0; client certificate at the server: 8009030E
+q1440.reneg.end	INFO	-	-	starts=1
+q1440.ident.Schannel.OUTBOUND.none	OK	0x00000000	-	NAMES=8009030E
+q1440.ident.Schannel.OUTBOUND.all_zero	OK	0x8009030D	-	-
+q1440.ident.Schannel.OUTBOUND.only_flag_UNICODE	OK	0x8009030D	-	-
+q1440.ident.Schannel.OUTBOUND.only_flag_ANSI	OK	0x8009030D	-	-
+q1440.ident.Schannel.OUTBOUND.only_flags_3	OK	0x8009030D	-	-
+q1440.ident.Schannel.OUTBOUND.domain_only	OK	0x8009030D	-	-
+q1440.ident.Schannel.OUTBOUND.user_only	OK	0x8009030D	-	-
+q1440.ident.Schannel.OUTBOUND.user_domain_password	OK	0x8009030D	-	-
+q1440.ident.Schannel.OUTBOUND.user_pointer_length_0	OK	0x8009030D	-	-
+q1440.ident.Schannel.OUTBOUND.user_length_5_pointer_NULL	OK	0x8009030D	-	-
+q1440.ident.Schannel.OUTBOUND.password_only	OK	0x8009030D	-	-
+q1440.ident.Schannel.INBOUND.none	OK	0x8009030E	-	-
+q1440.ident.Schannel.INBOUND.all_zero	OK	0x8009030D	-	-
+q1440.ident.Schannel.INBOUND.only_flag_UNICODE	OK	0x8009030D	-	-
+q1440.ident.Schannel.INBOUND.only_flag_ANSI	OK	0x8009030D	-	-
+q1440.ident.Schannel.INBOUND.only_flags_3	OK	0x8009030D	-	-
+q1440.ident.Schannel.INBOUND.domain_only	OK	0x8009030D	-	-
+q1440.ident.Schannel.INBOUND.user_only	OK	0x8009030D	-	-
+q1440.ident.Schannel.INBOUND.user_domain_password	OK	0x8009030D	-	-
+q1440.ident.Schannel.INBOUND.user_pointer_length_0	OK	0x8009030D	-	-
+q1440.ident.Schannel.INBOUND.user_length_5_pointer_NULL	OK	0x8009030D	-	-
+q1440.ident.Schannel.INBOUND.password_only	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.OUTBOUND.none	OK	0x00000000	-	NAMES=8009030E
+q1440.ident.UNISP_NAME.OUTBOUND.all_zero	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.OUTBOUND.only_flag_UNICODE	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.OUTBOUND.only_flag_ANSI	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.OUTBOUND.only_flags_3	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.OUTBOUND.domain_only	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.OUTBOUND.user_only	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.OUTBOUND.user_domain_password	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.OUTBOUND.user_pointer_length_0	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.OUTBOUND.user_length_5_pointer_NULL	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.OUTBOUND.password_only	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.INBOUND.none	OK	0x8009030E	-	-
+q1440.ident.UNISP_NAME.INBOUND.all_zero	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.INBOUND.only_flag_UNICODE	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.INBOUND.only_flag_ANSI	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.INBOUND.only_flags_3	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.INBOUND.domain_only	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.INBOUND.user_only	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.INBOUND.user_domain_password	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.INBOUND.user_pointer_length_0	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.INBOUND.user_length_5_pointer_NULL	OK	0x8009030D	-	-
+q1440.ident.UNISP_NAME.INBOUND.password_only	OK	0x8009030D	-	-
+q1440.ident.NTLM.OUTBOUND.none	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.NTLM.OUTBOUND.all_zero	OK	0x80090308	-	-
+q1440.ident.NTLM.OUTBOUND.only_flag_UNICODE	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.NTLM.OUTBOUND.only_flag_ANSI	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.NTLM.OUTBOUND.only_flags_3	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.NTLM.OUTBOUND.domain_only	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.NTLM.OUTBOUND.user_only	OK	0x00000000	-	NAMES=00000000 the given user
+q1440.ident.NTLM.OUTBOUND.user_domain_password	OK	0x00000000	-	NAMES=00000000 the given user
+q1440.ident.NTLM.OUTBOUND.user_pointer_length_0	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.NTLM.OUTBOUND.user_length_5_pointer_NULL	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.NTLM.OUTBOUND.password_only	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.NTLM.INBOUND.none	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.NTLM.INBOUND.all_zero	OK	0x80090308	-	-
+q1440.ident.NTLM.INBOUND.only_flag_UNICODE	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.NTLM.INBOUND.only_flag_ANSI	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.NTLM.INBOUND.only_flags_3	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.NTLM.INBOUND.domain_only	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.NTLM.INBOUND.user_only	OK	0x00000000	-	NAMES=00000000 the given user
+q1440.ident.NTLM.INBOUND.user_domain_password	OK	0x00000000	-	NAMES=00000000 the given user
+q1440.ident.NTLM.INBOUND.user_pointer_length_0	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.NTLM.INBOUND.user_length_5_pointer_NULL	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.NTLM.INBOUND.password_only	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.Negotiate.OUTBOUND.none	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.Negotiate.OUTBOUND.all_zero	OK	0x8009030E	-	-
+q1440.ident.Negotiate.OUTBOUND.only_flag_UNICODE	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.Negotiate.OUTBOUND.only_flag_ANSI	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.Negotiate.OUTBOUND.only_flags_3	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.Negotiate.OUTBOUND.domain_only	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.Negotiate.OUTBOUND.user_only	OK	0x00000000	-	NAMES=00000000 the given user
+q1440.ident.Negotiate.OUTBOUND.user_domain_password	OK	0x00000000	-	NAMES=00000000 the given user
+q1440.ident.Negotiate.OUTBOUND.user_pointer_length_0	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.Negotiate.OUTBOUND.user_length_5_pointer_NULL	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.Negotiate.OUTBOUND.password_only	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.Negotiate.INBOUND.none	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.Negotiate.INBOUND.all_zero	OK	0x8009030E	-	-
+q1440.ident.Negotiate.INBOUND.only_flag_UNICODE	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.Negotiate.INBOUND.only_flag_ANSI	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.Negotiate.INBOUND.only_flags_3	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.Negotiate.INBOUND.domain_only	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.Negotiate.INBOUND.user_only	OK	0x00000000	-	NAMES=00000000 the given user
+q1440.ident.Negotiate.INBOUND.user_domain_password	OK	0x00000000	-	NAMES=00000000 the given user
+q1440.ident.Negotiate.INBOUND.user_pointer_length_0	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.Negotiate.INBOUND.user_length_5_pointer_NULL	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.Negotiate.INBOUND.password_only	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.WDigest.OUTBOUND.none	OK	0x8009030E	-	-
+q1440.ident.WDigest.OUTBOUND.all_zero	OK	0x80090308	-	-
+q1440.ident.WDigest.OUTBOUND.only_flag_UNICODE	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.WDigest.OUTBOUND.only_flag_ANSI	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.WDigest.OUTBOUND.only_flags_3	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.WDigest.OUTBOUND.domain_only	OK	0x00000000	-	NAMES=00000000 a name
+q1440.ident.WDigest.OUTBOUND.user_only	OK	0x00000000	-	NAMES=00000000 the given user
+q1440.ident.WDigest.OUTBOUND.user_domain_password	OK	0x00000000	-	NAMES=00000000 the given user
+q1440.ident.WDigest.OUTBOUND.user_pointer_length_0	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.WDigest.OUTBOUND.user_length_5_pointer_NULL	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.WDigest.OUTBOUND.password_only	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.WDigest.INBOUND.none	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.WDigest.INBOUND.all_zero	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.WDigest.INBOUND.only_flag_UNICODE	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.WDigest.INBOUND.only_flag_ANSI	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.WDigest.INBOUND.only_flags_3	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.WDigest.INBOUND.domain_only	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.WDigest.INBOUND.user_only	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.WDigest.INBOUND.user_domain_password	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.WDigest.INBOUND.user_pointer_length_0	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.WDigest.INBOUND.user_length_5_pointer_NULL	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.WDigest.INBOUND.password_only	OK	0x00000000	-	NAMES=00000000 empty
+q1440.ident.end	INFO	-	-	starts=1
+q1440.late.InitializeSecurityContext.close_notify.default_version.credentials_still_there	OK	0x00000000	-	ApplyControlToken=00000000 output=31 bytes, first byte 15; the peer's DecryptMessage=00090317
+q1440.late.InitializeSecurityContext.close_notify.default_version.after_FreeCredentialsHandle	OK	0x80090301	-	ApplyControlToken=00000000 output=0 bytes, first byte 00; the peer's DecryptMessage=FFFFFFFF
+q1440.late.InitializeSecurityContext.close_notify.default_version.credentials_pointer_NULL	OK	0x80090301	-	ApplyControlToken=00000000 output=0 bytes, first byte 00; the peer's DecryptMessage=FFFFFFFF
+q1440.late.InitializeSecurityContext.close_notify.default_version.credentials_zero_zero	OK	0x80090301	-	ApplyControlToken=00000000 output=0 bytes, first byte 00; the peer's DecryptMessage=FFFFFFFF
+q1440.late.InitializeSecurityContext.close_notify.default_version.other_credentials	OK	0x00000000	-	ApplyControlToken=00000000 output=31 bytes, first byte 15; the peer's DecryptMessage=00090317
+q1440.late.AcceptSecurityContext.close_notify.default_version.credentials_still_there	OK	0x00000000	-	ApplyControlToken=00000000 output=31 bytes, first byte 15; the peer's DecryptMessage=00090317
+q1440.late.AcceptSecurityContext.close_notify.default_version.after_FreeCredentialsHandle	OK	0x80090301	-	ApplyControlToken=00000000 output=0 bytes, first byte 00; the peer's DecryptMessage=FFFFFFFF
+q1440.late.AcceptSecurityContext.close_notify.default_version.credentials_pointer_NULL	OK	0x80090301	-	ApplyControlToken=00000000 output=0 bytes, first byte 00; the peer's DecryptMessage=FFFFFFFF
+q1440.late.AcceptSecurityContext.close_notify.default_version.credentials_zero_zero	OK	0x80090301	-	ApplyControlToken=00000000 output=0 bytes, first byte 00; the peer's DecryptMessage=FFFFFFFF
+q1440.late.AcceptSecurityContext.close_notify.default_version.other_credentials	OK	0x80090301	-	ApplyControlToken=00000000 output=0 bytes, first byte 00; the peer's DecryptMessage=FFFFFFFF
+q1440.late.InitializeSecurityContext.close_notify.TLS12.credentials_still_there	OK	0x00000000	-	ApplyControlToken=00000000 output=31 bytes, first byte 15; the peer's DecryptMessage=00090317
+q1440.late.InitializeSecurityContext.close_notify.TLS12.after_FreeCredentialsHandle	OK	0x80090301	-	ApplyControlToken=00000000 output=0 bytes, first byte 00; the peer's DecryptMessage=FFFFFFFF
+q1440.late.InitializeSecurityContext.close_notify.TLS12.credentials_pointer_NULL	OK	0x80090301	-	ApplyControlToken=00000000 output=0 bytes, first byte 00; the peer's DecryptMessage=FFFFFFFF
+q1440.late.InitializeSecurityContext.close_notify.TLS12.credentials_zero_zero	OK	0x80090301	-	ApplyControlToken=00000000 output=0 bytes, first byte 00; the peer's DecryptMessage=FFFFFFFF
+q1440.late.InitializeSecurityContext.close_notify.TLS12.other_credentials	OK	0x00000000	-	ApplyControlToken=00000000 output=31 bytes, first byte 15; the peer's DecryptMessage=00090317
+q1440.late.AcceptSecurityContext.close_notify.TLS12.credentials_still_there	OK	0x00000000	-	ApplyControlToken=00000000 output=31 bytes, first byte 15; the peer's DecryptMessage=00090317
+q1440.late.AcceptSecurityContext.close_notify.TLS12.after_FreeCredentialsHandle	OK	0x80090301	-	ApplyControlToken=00000000 output=0 bytes, first byte 00; the peer's DecryptMessage=FFFFFFFF
+q1440.late.AcceptSecurityContext.close_notify.TLS12.credentials_pointer_NULL	OK	0x80090301	-	ApplyControlToken=00000000 output=0 bytes, first byte 00; the peer's DecryptMessage=FFFFFFFF
+q1440.late.AcceptSecurityContext.close_notify.TLS12.credentials_zero_zero	OK	0x80090301	-	ApplyControlToken=00000000 output=0 bytes, first byte 00; the peer's DecryptMessage=FFFFFFFF
+q1440.late.AcceptSecurityContext.close_notify.TLS12.other_credentials	OK	0x80090301	-	ApplyControlToken=00000000 output=0 bytes, first byte 00; the peer's DecryptMessage=FFFFFFFF
+q1440.late.end	INFO	-	-	starts=1
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.00	OK	0x00000000	-	QueryContextAttributesA=00000000 written=16 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.01	OK	0x00000000	-	QueryContextAttributesA=00000000 written=4 bytes name=CN=q1440.test
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.02	OK	0x00000000	-	QueryContextAttributesA=00000000 written=16 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.03	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.04	OK	0x00000000	-	QueryContextAttributesA=00000000 written=20 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.05	OK	0x00000000	-	QueryContextAttributesA=00000000 written=20 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.06	OK	0x00000000	-	QueryContextAttributesA=00000000 written=4 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.07	OK	0x00000000	-	QueryContextAttributesA=00000000 written=12 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.08	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.09	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.0a	OK	0x00000000	-	QueryContextAttributesA=00000000 written=4 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.0b	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.0c	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.0d	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.0e	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.0f	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.10	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.11	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.12	OK	0x8009030B	-	QueryContextAttributesA=8009030B written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.13	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.14	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.15	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.16	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.17	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.18	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.19	OK	0x00000000	-	QueryContextAttributesA=00000000 written=8 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.1a	OK	0x00000000	-	QueryContextAttributesA=00000000 written=8 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.1b	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.1c	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.1d	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.1e	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.1f	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.20	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.21	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.22	OK	0x80090304	-	QueryContextAttributesA=80090304 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.23	OK	0x00000000	-	QueryContextAttributesA=00000000 written=264 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.24	OK	0x00000000	-	QueryContextAttributesA=00000000 written=8 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.25	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.26	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_finished.27	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.00	OK	0x00000000	-	QueryContextAttributesA=00000000 written=16 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.01	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.02	OK	0x00000000	-	QueryContextAttributesA=00000000 written=16 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.03	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.04	OK	0x00000000	-	QueryContextAttributesA=00000000 written=20 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.05	OK	0x00000000	-	QueryContextAttributesA=00000000 written=20 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.06	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.07	OK	0x00000000	-	QueryContextAttributesA=00000000 written=12 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.08	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.09	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.0a	OK	0x00000000	-	QueryContextAttributesA=00000000 written=4 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.0b	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.0c	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.0d	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.0e	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.0f	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.10	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.11	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.12	OK	0x8009030B	-	QueryContextAttributesA=8009030B written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.13	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.14	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.15	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.16	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.17	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.18	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.19	OK	0x00000000	-	QueryContextAttributesA=00000000 written=8 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.1a	OK	0x00000000	-	QueryContextAttributesA=00000000 written=8 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.1b	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.1c	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.1d	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.1e	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.1f	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.20	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.21	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.22	OK	0x80090304	-	QueryContextAttributesA=80090304 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.23	OK	0x00000000	-	QueryContextAttributesA=00000000 written=264 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.24	OK	0x00000000	-	QueryContextAttributesA=00000000 written=8 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.25	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.26	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_finished.27	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.00	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.01	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.02	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.03	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.04	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.05	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.06	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.07	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.08	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.09	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.0a	OK	0x00000000	-	QueryContextAttributesA=00000000 written=4 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.0b	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.0c	OK	0x00000000	-	QueryContextAttributesA=00000000 written=8 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.0d	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.0e	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.0f	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.10	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.11	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.12	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.13	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.14	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.15	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.16	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.17	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.18	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.19	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.1a	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.1b	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.1c	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.1d	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.1e	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.1f	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.20	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.21	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.22	OK	0x80090304	-	QueryContextAttributesA=80090304 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.23	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.24	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.25	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.26	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.client_unfinished.27	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.00	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.01	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.02	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.03	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.04	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.05	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.06	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.07	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.08	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.09	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.0a	OK	0x00000000	-	QueryContextAttributesA=00000000 written=4 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.0b	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.0c	OK	0x00000000	-	QueryContextAttributesA=00000000 written=8 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.0d	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.0e	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.0f	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.10	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.11	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.12	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.13	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.14	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.15	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.16	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.17	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.18	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.19	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.1a	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.1b	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.1c	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.1d	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.1e	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.1f	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.20	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.21	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.22	OK	0x80090304	-	QueryContextAttributesA=80090304 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.23	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.24	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.25	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.26	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.TLS12.server_unfinished.27	OK	0x80090301	-	QueryContextAttributesA=80090301 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.00	OK	0x00000000	-	QueryContextAttributesA=00000000 written=16 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.01	OK	0x00000000	-	QueryContextAttributesA=00000000 written=4 bytes name=CN=q1440.test
+q1440.attr.QueryContextAttributesW.default_version.client_finished.02	OK	0x00000000	-	QueryContextAttributesA=00000000 written=16 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.03	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.04	OK	0x00000000	-	QueryContextAttributesA=00000000 written=20 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.05	OK	0x00000000	-	QueryContextAttributesA=00000000 written=20 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.06	OK	0x00000000	-	QueryContextAttributesA=00000000 written=4 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.07	OK	0x00000000	-	QueryContextAttributesA=00000000 written=12 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.08	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.09	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.0a	OK	0x00000000	-	QueryContextAttributesA=00000000 written=4 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.0b	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.0c	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.0d	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.0e	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.0f	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.10	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.11	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.12	OK	0x8009030B	-	QueryContextAttributesA=8009030B written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.13	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.14	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.15	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.16	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.17	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.18	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.19	OK	0x00000000	-	QueryContextAttributesA=00000000 written=8 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.1a	OK	0x00000000	-	QueryContextAttributesA=00000000 written=8 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.1b	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.1c	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.1d	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.1e	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.1f	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.20	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.21	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.22	OK	0x80090304	-	QueryContextAttributesA=80090304 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.23	OK	0x00000000	-	QueryContextAttributesA=00000000 written=264 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.24	OK	0x00000000	-	QueryContextAttributesA=00000000 written=8 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.25	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.26	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.client_finished.27	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.00	OK	0x00000000	-	QueryContextAttributesA=00000000 written=16 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.01	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.02	OK	0x00000000	-	QueryContextAttributesA=00000000 written=16 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.03	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.04	OK	0x00000000	-	QueryContextAttributesA=00000000 written=20 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.05	OK	0x00000000	-	QueryContextAttributesA=00000000 written=20 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.06	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.07	OK	0x00000000	-	QueryContextAttributesA=00000000 written=12 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.08	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.09	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.0a	OK	0x00000000	-	QueryContextAttributesA=00000000 written=4 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.0b	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.0c	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.0d	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.0e	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.0f	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.10	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.11	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.12	OK	0x8009030B	-	QueryContextAttributesA=8009030B written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.13	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.14	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.15	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.16	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.17	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.18	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.19	OK	0x00000000	-	QueryContextAttributesA=00000000 written=8 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.1a	OK	0x00000000	-	QueryContextAttributesA=00000000 written=8 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.1b	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.1c	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.1d	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.1e	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.1f	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.20	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.21	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.22	OK	0x80090304	-	QueryContextAttributesA=80090304 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.23	OK	0x00000000	-	QueryContextAttributesA=00000000 written=264 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.24	OK	0x00000000	-	QueryContextAttributesA=00000000 written=8 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.25	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.26	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.QueryContextAttributesW.default_version.server_finished.27	OK	0x80090302	-	QueryContextAttributesA=80090302 written=0 bytes
+q1440.attr.end	INFO	-	-	starts=1

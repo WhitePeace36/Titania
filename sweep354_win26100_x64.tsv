@@ -1,0 +1,250 @@
+#oracle v2 suite=q1440trunc2 ptr=8 groups=4
+q1440.trunc.CreateFileW.TRUNCATE_EXISTING.0	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileW.TRUNCATE_EXISTING.GENERIC_READ	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileW.TRUNCATE_EXISTING.FILE_READ_ATTRIBUTES	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileW.TRUNCATE_EXISTING.FILE_WRITE_DATA	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileW.TRUNCATE_EXISTING.FILE_APPEND_DATA	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileW.TRUNCATE_EXISTING.DELETE	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileW.TRUNCATE_EXISTING.GENERIC_ALL	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileW.TRUNCATE_EXISTING.MAXIMUM_ALLOWED	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileW.TRUNCATE_EXISTING.GENERIC_WRITE	OK	0x00000000	-	opened error=0 size=0
+q1440.trunc.CreateFileW.TRUNCATE_EXISTING.GENERIC_READ_and_WRITE	OK	0x00000000	-	opened error=0 size=0
+q1440.trunc.CreateFileA.TRUNCATE_EXISTING.0	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileA.TRUNCATE_EXISTING.GENERIC_READ	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileA.TRUNCATE_EXISTING.FILE_READ_ATTRIBUTES	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileA.TRUNCATE_EXISTING.FILE_WRITE_DATA	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileA.TRUNCATE_EXISTING.FILE_APPEND_DATA	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileA.TRUNCATE_EXISTING.DELETE	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileA.TRUNCATE_EXISTING.GENERIC_ALL	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileA.TRUNCATE_EXISTING.MAXIMUM_ALLOWED	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileA.TRUNCATE_EXISTING.GENERIC_WRITE	OK	0x00000000	-	opened error=0 size=0
+q1440.trunc.CreateFileA.TRUNCATE_EXISTING.GENERIC_READ_and_WRITE	OK	0x00000000	-	opened error=0 size=0
+q1440.trunc.CreateFile2.TRUNCATE_EXISTING.0	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFile2.TRUNCATE_EXISTING.GENERIC_READ	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFile2.TRUNCATE_EXISTING.FILE_READ_ATTRIBUTES	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFile2.TRUNCATE_EXISTING.FILE_WRITE_DATA	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFile2.TRUNCATE_EXISTING.FILE_APPEND_DATA	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFile2.TRUNCATE_EXISTING.DELETE	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFile2.TRUNCATE_EXISTING.GENERIC_ALL	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFile2.TRUNCATE_EXISTING.MAXIMUM_ALLOWED	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFile2.TRUNCATE_EXISTING.GENERIC_WRITE	OK	0x00000000	-	opened error=0 size=0
+q1440.trunc.CreateFile2.TRUNCATE_EXISTING.GENERIC_READ_and_WRITE	OK	0x00000000	-	opened error=0 size=0
+q1440.trunc.CreateFileFromAppW.TRUNCATE_EXISTING.0	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileFromAppW.TRUNCATE_EXISTING.GENERIC_READ	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileFromAppW.TRUNCATE_EXISTING.FILE_READ_ATTRIBUTES	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileFromAppW.TRUNCATE_EXISTING.FILE_WRITE_DATA	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileFromAppW.TRUNCATE_EXISTING.FILE_APPEND_DATA	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileFromAppW.TRUNCATE_EXISTING.DELETE	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileFromAppW.TRUNCATE_EXISTING.GENERIC_ALL	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileFromAppW.TRUNCATE_EXISTING.MAXIMUM_ALLOWED	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFileFromAppW.TRUNCATE_EXISTING.GENERIC_WRITE	OK	0x00000000	-	opened error=0 size=0
+q1440.trunc.CreateFileFromAppW.TRUNCATE_EXISTING.GENERIC_READ_and_WRITE	OK	0x00000000	-	opened error=0 size=0
+q1440.trunc.CreateFile2FromAppW.TRUNCATE_EXISTING.0	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFile2FromAppW.TRUNCATE_EXISTING.GENERIC_READ	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFile2FromAppW.TRUNCATE_EXISTING.FILE_READ_ATTRIBUTES	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFile2FromAppW.TRUNCATE_EXISTING.FILE_WRITE_DATA	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFile2FromAppW.TRUNCATE_EXISTING.FILE_APPEND_DATA	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFile2FromAppW.TRUNCATE_EXISTING.DELETE	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFile2FromAppW.TRUNCATE_EXISTING.GENERIC_ALL	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFile2FromAppW.TRUNCATE_EXISTING.MAXIMUM_ALLOWED	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.CreateFile2FromAppW.TRUNCATE_EXISTING.GENERIC_WRITE	OK	0x00000000	-	opened error=0 size=0
+q1440.trunc.CreateFile2FromAppW.TRUNCATE_EXISTING.GENERIC_READ_and_WRITE	OK	0x00000000	-	opened error=0 size=0
+q1440.trunc.LZCreateFileW.TRUNCATE_EXISTING.0	OK	0x00000000	-	result=-1 error=87 size=5
+q1440.trunc.LZCreateFileW.TRUNCATE_EXISTING.GENERIC_READ	OK	0x00000000	-	result=-1 error=87 size=5
+q1440.trunc.LZCreateFileW.TRUNCATE_EXISTING.FILE_READ_ATTRIBUTES	OK	0x00000000	-	result=-1 error=87 size=5
+q1440.trunc.LZCreateFileW.TRUNCATE_EXISTING.FILE_WRITE_DATA	OK	0x00000000	-	result=-1 error=87 size=5
+q1440.trunc.LZCreateFileW.TRUNCATE_EXISTING.FILE_APPEND_DATA	OK	0x00000000	-	result=-1 error=87 size=5
+q1440.trunc.LZCreateFileW.TRUNCATE_EXISTING.DELETE	OK	0x00000000	-	result=-1 error=87 size=5
+q1440.trunc.LZCreateFileW.TRUNCATE_EXISTING.GENERIC_ALL	OK	0x00000000	-	result=-1 error=87 size=5
+q1440.trunc.LZCreateFileW.TRUNCATE_EXISTING.MAXIMUM_ALLOWED	OK	0x00000000	-	result=-1 error=87 size=5
+q1440.trunc.LZCreateFileW.TRUNCATE_EXISTING.GENERIC_WRITE	OK	0x00000000	-	result=0 or more, 0 error=0 size=0
+q1440.trunc.LZCreateFileW.TRUNCATE_EXISTING.GENERIC_READ_and_WRITE	OK	0x00000000	-	result=0 or more, 0 error=0 size=0
+q1440.trunc.ucrtbase._open.O_TRUNC	OK	0x00000000	-	-1 errno=22 doserrno=87 size=5
+q1440.trunc.ucrtbase._open.O_TRUNC_RDONLY_BINARY	OK	0x00000000	-	-1 errno=22 doserrno=87 size=5
+q1440.trunc.ucrtbase._open.O_TRUNC_WRONLY	OK	0x00000000	-	opened errno=77 doserrno=77 size=0
+q1440.trunc.ucrtbase._open.O_TRUNC_RDWR	OK	0x00000000	-	opened errno=22 doserrno=131 size=0
+q1440.trunc.ucrtbase._open.O_TRUNC_APPEND	OK	0x00000000	-	-1 errno=22 doserrno=87 size=5
+q1440.trunc.ucrtbase._open.O_TRUNC_CREAT	OK	0x00000000	-	opened errno=77 doserrno=77 size=0
+q1440.trunc.ucrtbase._open.O_TRUNC_CREAT_EXCL	OK	0x00000000	-	-1 errno=17 doserrno=80 size=5
+q1440.trunc.ucrtbase._open.O_CREAT_EXCL	OK	0x00000000	-	-1 errno=17 doserrno=80 size=5
+q1440.trunc.ucrtbase._open.O_CREAT	OK	0x00000000	-	opened errno=77 doserrno=77 size=5
+q1440.trunc.ucrtbase._wopen.O_TRUNC	OK	0x00000000	-	-1 errno=22 doserrno=87 size=5
+q1440.trunc.ucrtbase._wopen.O_TRUNC_RDONLY_BINARY	OK	0x00000000	-	-1 errno=22 doserrno=87 size=5
+q1440.trunc.ucrtbase._wopen.O_TRUNC_WRONLY	OK	0x00000000	-	opened errno=77 doserrno=77 size=0
+q1440.trunc.ucrtbase._wopen.O_TRUNC_RDWR	OK	0x00000000	-	opened errno=22 doserrno=131 size=0
+q1440.trunc.ucrtbase._wopen.O_TRUNC_APPEND	OK	0x00000000	-	-1 errno=22 doserrno=87 size=5
+q1440.trunc.ucrtbase._wopen.O_TRUNC_CREAT	OK	0x00000000	-	opened errno=77 doserrno=77 size=0
+q1440.trunc.ucrtbase._wopen.O_TRUNC_CREAT_EXCL	OK	0x00000000	-	-1 errno=17 doserrno=80 size=5
+q1440.trunc.ucrtbase._wopen.O_CREAT_EXCL	OK	0x00000000	-	-1 errno=17 doserrno=80 size=5
+q1440.trunc.ucrtbase._wopen.O_CREAT	OK	0x00000000	-	opened errno=77 doserrno=77 size=5
+q1440.trunc.ucrtbase._sopen_s.O_TRUNC	OK	0x00000000	-	-1 errno=22 doserrno=87 result=22 size=5
+q1440.trunc.ucrtbase._sopen_s.O_TRUNC_RDONLY_BINARY	OK	0x00000000	-	-1 errno=22 doserrno=87 result=22 size=5
+q1440.trunc.ucrtbase._sopen_s.O_TRUNC_WRONLY	OK	0x00000000	-	opened errno=77 doserrno=77 result=0 size=0
+q1440.trunc.ucrtbase._sopen_s.O_TRUNC_RDWR	OK	0x00000000	-	opened errno=22 doserrno=131 result=0 size=0
+q1440.trunc.ucrtbase._sopen_s.O_TRUNC_APPEND	OK	0x00000000	-	-1 errno=22 doserrno=87 result=22 size=5
+q1440.trunc.ucrtbase._sopen_s.O_TRUNC_CREAT	OK	0x00000000	-	opened errno=77 doserrno=77 result=0 size=0
+q1440.trunc.ucrtbase._sopen_s.O_TRUNC_CREAT_EXCL	OK	0x00000000	-	-1 errno=17 doserrno=80 result=17 size=5
+q1440.trunc.ucrtbase._sopen_s.O_CREAT_EXCL	OK	0x00000000	-	-1 errno=17 doserrno=80 result=17 size=5
+q1440.trunc.ucrtbase._sopen_s.O_CREAT	OK	0x00000000	-	opened errno=77 doserrno=77 result=0 size=5
+q1440.trunc.ucrtbase._wsopen_s.O_TRUNC	OK	0x00000000	-	-1 errno=22 doserrno=87 result=22 size=5
+q1440.trunc.ucrtbase._wsopen_s.O_TRUNC_RDONLY_BINARY	OK	0x00000000	-	-1 errno=22 doserrno=87 result=22 size=5
+q1440.trunc.ucrtbase._wsopen_s.O_TRUNC_WRONLY	OK	0x00000000	-	opened errno=77 doserrno=77 result=0 size=0
+q1440.trunc.ucrtbase._wsopen_s.O_TRUNC_RDWR	OK	0x00000000	-	opened errno=22 doserrno=131 result=0 size=0
+q1440.trunc.ucrtbase._wsopen_s.O_TRUNC_APPEND	OK	0x00000000	-	-1 errno=22 doserrno=87 result=22 size=5
+q1440.trunc.ucrtbase._wsopen_s.O_TRUNC_CREAT	OK	0x00000000	-	opened errno=77 doserrno=77 result=0 size=0
+q1440.trunc.ucrtbase._wsopen_s.O_TRUNC_CREAT_EXCL	OK	0x00000000	-	-1 errno=17 doserrno=80 result=17 size=5
+q1440.trunc.ucrtbase._wsopen_s.O_CREAT_EXCL	OK	0x00000000	-	-1 errno=17 doserrno=80 result=17 size=5
+q1440.trunc.ucrtbase._wsopen_s.O_CREAT	OK	0x00000000	-	opened errno=77 doserrno=77 result=0 size=5
+q1440.trunc.msvcrt._open.O_TRUNC	OK	0x00000000	-	-1 errno=22 doserrno=87 size=5
+q1440.trunc.msvcrt._open.O_TRUNC_RDONLY_BINARY	OK	0x00000000	-	-1 errno=22 doserrno=87 size=5
+q1440.trunc.msvcrt._open.O_TRUNC_WRONLY	OK	0x00000000	-	opened errno=77 doserrno=77 size=0
+q1440.trunc.msvcrt._open.O_TRUNC_RDWR	OK	0x00000000	-	opened errno=22 doserrno=131 size=0
+q1440.trunc.msvcrt._open.O_TRUNC_APPEND	OK	0x00000000	-	-1 errno=22 doserrno=87 size=5
+q1440.trunc.msvcrt._open.O_TRUNC_CREAT	OK	0x00000000	-	opened errno=77 doserrno=77 size=0
+q1440.trunc.msvcrt._open.O_TRUNC_CREAT_EXCL	OK	0x00000000	-	-1 errno=17 doserrno=80 size=5
+q1440.trunc.msvcrt._open.O_CREAT_EXCL	OK	0x00000000	-	-1 errno=17 doserrno=80 size=5
+q1440.trunc.msvcrt._open.O_CREAT	OK	0x00000000	-	opened errno=77 doserrno=77 size=5
+q1440.trunc.msvcrt._wopen.O_TRUNC	OK	0x00000000	-	-1 errno=22 doserrno=87 size=5
+q1440.trunc.msvcrt._wopen.O_TRUNC_RDONLY_BINARY	OK	0x00000000	-	-1 errno=22 doserrno=87 size=5
+q1440.trunc.msvcrt._wopen.O_TRUNC_WRONLY	OK	0x00000000	-	opened errno=77 doserrno=77 size=0
+q1440.trunc.msvcrt._wopen.O_TRUNC_RDWR	OK	0x00000000	-	opened errno=22 doserrno=131 size=0
+q1440.trunc.msvcrt._wopen.O_TRUNC_APPEND	OK	0x00000000	-	-1 errno=22 doserrno=87 size=5
+q1440.trunc.msvcrt._wopen.O_TRUNC_CREAT	OK	0x00000000	-	opened errno=77 doserrno=77 size=0
+q1440.trunc.msvcrt._wopen.O_TRUNC_CREAT_EXCL	OK	0x00000000	-	-1 errno=17 doserrno=80 size=5
+q1440.trunc.msvcrt._wopen.O_CREAT_EXCL	OK	0x00000000	-	-1 errno=17 doserrno=80 size=5
+q1440.trunc.msvcrt._wopen.O_CREAT	OK	0x00000000	-	opened errno=77 doserrno=77 size=5
+q1440.trunc.msvcrt._sopen_s.O_TRUNC	OK	0x00000000	-	-1 errno=22 doserrno=87 result=22 size=5
+q1440.trunc.msvcrt._sopen_s.O_TRUNC_RDONLY_BINARY	OK	0x00000000	-	-1 errno=22 doserrno=87 result=22 size=5
+q1440.trunc.msvcrt._sopen_s.O_TRUNC_WRONLY	OK	0x00000000	-	opened errno=77 doserrno=77 result=0 size=0
+q1440.trunc.msvcrt._sopen_s.O_TRUNC_RDWR	OK	0x00000000	-	opened errno=22 doserrno=131 result=0 size=0
+q1440.trunc.msvcrt._sopen_s.O_TRUNC_APPEND	OK	0x00000000	-	-1 errno=22 doserrno=87 result=22 size=5
+q1440.trunc.msvcrt._sopen_s.O_TRUNC_CREAT	OK	0x00000000	-	opened errno=77 doserrno=77 result=0 size=0
+q1440.trunc.msvcrt._sopen_s.O_TRUNC_CREAT_EXCL	OK	0x00000000	-	-1 errno=17 doserrno=80 result=17 size=5
+q1440.trunc.msvcrt._sopen_s.O_CREAT_EXCL	OK	0x00000000	-	-1 errno=17 doserrno=80 result=17 size=5
+q1440.trunc.msvcrt._sopen_s.O_CREAT	OK	0x00000000	-	opened errno=77 doserrno=77 result=0 size=5
+q1440.trunc.msvcrt._wsopen_s.O_TRUNC	OK	0x00000000	-	-1 errno=22 doserrno=87 result=22 size=5
+q1440.trunc.msvcrt._wsopen_s.O_TRUNC_RDONLY_BINARY	OK	0x00000000	-	-1 errno=22 doserrno=87 result=22 size=5
+q1440.trunc.msvcrt._wsopen_s.O_TRUNC_WRONLY	OK	0x00000000	-	opened errno=77 doserrno=77 result=0 size=0
+q1440.trunc.msvcrt._wsopen_s.O_TRUNC_RDWR	OK	0x00000000	-	opened errno=22 doserrno=131 result=0 size=0
+q1440.trunc.msvcrt._wsopen_s.O_TRUNC_APPEND	OK	0x00000000	-	-1 errno=22 doserrno=87 result=22 size=5
+q1440.trunc.msvcrt._wsopen_s.O_TRUNC_CREAT	OK	0x00000000	-	opened errno=77 doserrno=77 result=0 size=0
+q1440.trunc.msvcrt._wsopen_s.O_TRUNC_CREAT_EXCL	OK	0x00000000	-	-1 errno=17 doserrno=80 result=17 size=5
+q1440.trunc.msvcrt._wsopen_s.O_CREAT_EXCL	OK	0x00000000	-	-1 errno=17 doserrno=80 result=17 size=5
+q1440.trunc.msvcrt._wsopen_s.O_CREAT	OK	0x00000000	-	opened errno=77 doserrno=77 result=0 size=5
+q1440.trunc.ITextDocument.Open.TruncateExisting	OK	0x00000000	-	result=00000000 size=0 text=[] after the window's end size=0
+q1440.trunc.ITextDocument.Open.TruncateExisting_ReadOnly	OK	0x00000000	-	result=80070057 size=5 text=[] after the window's end size=5
+q1440.trunc.ITextDocument.Open.TruncateExisting_ReadOnly_Text	OK	0x00000000	-	result=80070057 size=5 text=[] after the window's end size=5
+q1440.trunc.ITextDocument.Open.CreateAlways_ReadOnly	OK	0x00000000	-	result=00000000 size=0 text=[] after the window's end size=0
+q1440.trunc.ITextDocument.Open.CreateNew_ReadOnly	OK	0x00000000	-	result=80070050 size=5 text=[] after the window's end size=5
+q1440.trunc.ITextDocument.Open.OpenExisting_ReadOnly	OK	0x00000000	-	result=00000000 size=5 text=[12345] after the window's end size=5
+q1440.trunc.ITextDocument.Open.ReadOnly	OK	0x00000000	-	result=00000000 size=5 text=[12345] after the window's end size=5
+q1440.trunc.ITextDocument.Open.0	OK	0x00000000	-	result=00000000 size=5 text=[12345] after the window's end size=5
+q1440.trunc.read_only_attribute.CreateFileW.TRUNCATE_EXISTING.GENERIC_READ	OK	0x00000000	-	INVALID_HANDLE_VALUE error=87 size=5
+q1440.trunc.end	INFO	-	-	starts=1
+q1440.pend.TCP.WAITALL.overlapped.two_portions	OK	0x00000000	-	start=-1/997; after 3 bytes: wait=102; after 5 more: wait=0 result=1/0 bytes=8 flags=0 [abcdefgh]
+q1440.pend.TCP.WAITALL.overlapped.sender_closes	OK	0x00000000	-	start=-1/997; after 3 bytes: wait=102; sender closed: wait=0 result=1/0 bytes=3 flags=0 [abc]
+q1440.pend.TCP.WAITALL.overlapped.data_there_already	OK	0x00000000	-	start=-1/997; after 3 bytes: wait=102; after 5 more: wait=0 result=1/0 bytes=8 flags=0 [abcdefgh]
+q1440.pend.TCP.WAITALL.recv_in_a_thread.two_portions	OK	0x00000000	-	after 3 bytes: wait=102; after 5 more: wait=0 result=8 error=0 [abcdefgh]
+q1440.pend.UDP.WAITALL.overlapped.two_portions	OK	0x00000000	-	start=-1/10045; after 3 bytes: wait=102; after 5 more: wait=102 result=0/996 bytes=77 flags=7777 []
+q1440.pend.UDP.WAITALL.overlapped.sender_closes	OK	0x00000000	-	start=-1/10045; after 3 bytes: wait=102; sender closed: wait=102 result=0/996 bytes=77 flags=7777 []
+q1440.pend.UDP.WAITALL.overlapped.data_there_already	OK	0x00000000	-	start=-1/10045; after 3 bytes: wait=102; after 5 more: wait=102 result=0/996 bytes=77 flags=7777 []
+q1440.pend.UDP.WAITALL.recv_in_a_thread.two_portions	OK	0x00000000	-	after 3 bytes: wait=0; after 5 more: wait=0 result=-1 error=10045 []
+q1440.pend.AF_UNIX.WAITALL.overlapped.two_portions	OK	0x00000000	-	start=-1/997; after 3 bytes: wait=0; after 5 more: wait=0 result=1/0 bytes=3 flags=0 [abc]
+q1440.pend.AF_UNIX.WAITALL.overlapped.sender_closes	OK	0x00000000	-	no pair: 10048
+q1440.pend.AF_UNIX.WAITALL.overlapped.data_there_already	OK	0x00000000	-	no pair: 10048
+q1440.pend.AF_UNIX.WAITALL.recv_in_a_thread.two_portions	OK	0x00000000	-	no pair: 10048
+q1440.pend.TCP.buffer.overlapped.PAGE_NOACCESS_before_the_data	OK	0x00000000	-	start=-1/997; protect=1 after 8 bytes: wait=0 result=1/0 bytes=8 Internal=00000000 buffer=[abcdefgh] next receive=3[ijk]
+q1440.pend.TCP.buffer.recv_in_a_thread.PAGE_NOACCESS_before_the_data	OK	0x00000000	-	protect=1 after 8 bytes: wait=0 result=8 error=0 buffer=[abcdefgh] next receive=3[ijk]
+q1440.pend.TCP.buffer.overlapped.PAGE_READONLY_before_the_data	OK	0x00000000	-	start=-1/997; protect=1 after 8 bytes: wait=0 result=1/0 bytes=8 Internal=00000000 buffer=[abcdefgh] next receive=3[ijk]
+q1440.pend.TCP.buffer.recv_in_a_thread.PAGE_READONLY_before_the_data	OK	0x00000000	-	protect=1 after 8 bytes: wait=0 result=8 error=0 buffer=[abcdefgh] next receive=3[ijk]
+q1440.pend.TCP.buffer.overlapped.freed_before_the_data	OK	0x00000000	-	start=-1/997; free=1 after 8 bytes: wait=0 result=1/0 bytes=8 Internal=00000000 next receive=3[ijk]
+q1440.pend.TCP.buffer.recv_in_a_thread.freed_before_the_data	OK	0x00000000	-	free=1 after 8 bytes: wait=0 result=8 error=0 next receive=3[ijk]
+q1440.pend.TCP.buffer.overlapped.second_page_NOACCESS	OK	0x00000000	-	start=-1/997; protect=1 after 8 bytes: wait=0 result=1/0 bytes=8 Internal=00000000 buffer=[abcdefgh] next receive=3[ijk]
+q1440.pend.TCP.buffer.recv_in_a_thread.second_page_NOACCESS	OK	0x00000000	-	protect=1 after 8 bytes: wait=0 result=8 error=0 buffer=[abcdefgh] next receive=3[ijk]
+q1440.pend.UDP.buffer.overlapped.PAGE_NOACCESS_before_the_data	OK	0x00000000	-	start=-1/997; protect=1 after 8 bytes: wait=0 result=1/0 bytes=8 Internal=00000000 buffer=[abcdefgh] next receive=3[ijk]
+q1440.pend.UDP.buffer.recv_in_a_thread.PAGE_NOACCESS_before_the_data	OK	0x00000000	-	protect=1 after 8 bytes: wait=0 result=8 error=0 buffer=[abcdefgh] next receive=3[ijk]
+q1440.pend.UDP.buffer.overlapped.PAGE_READONLY_before_the_data	OK	0x00000000	-	start=-1/997; protect=1 after 8 bytes: wait=0 result=1/0 bytes=8 Internal=00000000 buffer=[abcdefgh] next receive=3[ijk]
+q1440.pend.UDP.buffer.recv_in_a_thread.PAGE_READONLY_before_the_data	OK	0x00000000	-	protect=1 after 8 bytes: wait=0 result=8 error=0 buffer=[abcdefgh] next receive=3[ijk]
+q1440.pend.UDP.buffer.overlapped.freed_before_the_data	OK	0x00000000	-	start=-1/997; free=1 after 8 bytes: wait=0 result=1/0 bytes=8 Internal=00000000 next receive=3[ijk]
+q1440.pend.UDP.buffer.recv_in_a_thread.freed_before_the_data	OK	0x00000000	-	free=1 after 8 bytes: wait=0 result=8 error=0 next receive=3[ijk]
+q1440.pend.UDP.buffer.overlapped.second_page_NOACCESS	OK	0x00000000	-	start=-1/997; protect=1 after 8 bytes: wait=0 result=1/0 bytes=8 Internal=00000000 buffer=[abcdefgh] next receive=3[ijk]
+q1440.pend.UDP.buffer.recv_in_a_thread.second_page_NOACCESS	OK	0x00000000	-	protect=1 after 8 bytes: wait=0 result=8 error=0 buffer=[abcdefgh] next receive=3[ijk]
+q1440.pend.AF_UNIX.buffer.overlapped.PAGE_NOACCESS_before_the_data	OK	0x00000000	-	start=-1/997; protect=1 after 8 bytes: wait=0 result=1/0 bytes=8 Internal=00000000 buffer=[abcdefgh] next receive=3[ijk]
+q1440.pend.AF_UNIX.buffer.recv_in_a_thread.PAGE_NOACCESS_before_the_data	OK	0x00000000	-	no pair: 10048
+q1440.pend.AF_UNIX.buffer.overlapped.PAGE_READONLY_before_the_data	OK	0x00000000	-	no pair: 10048
+q1440.pend.AF_UNIX.buffer.recv_in_a_thread.PAGE_READONLY_before_the_data	OK	0x00000000	-	protect=1 after 8 bytes: wait=0 result=8 error=0 buffer=[abcdefgh] next receive=3[ijk]
+q1440.pend.AF_UNIX.buffer.overlapped.freed_before_the_data	OK	0x00000000	-	start=-1/997; free=1 after 8 bytes: wait=0 result=1/0 bytes=8 Internal=00000000 next receive=3[ijk]
+q1440.pend.AF_UNIX.buffer.recv_in_a_thread.freed_before_the_data	OK	0x00000000	-	no pair: 10048
+q1440.pend.AF_UNIX.buffer.overlapped.second_page_NOACCESS	OK	0x00000000	-	no pair: 10048
+q1440.pend.AF_UNIX.buffer.recv_in_a_thread.second_page_NOACCESS	OK	0x00000000	-	no pair: 10048
+q1440.pend.end	INFO	-	-	starts=20
+q1440.verb.WinHTTP.get	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [GET /x HTTP/1.1]
+q1440.verb.WinHTTP.Get	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [GET /x HTTP/1.1]
+q1440.verb.WinHTTP.post	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [POST /x HTTP/1.1]
+q1440.verb.WinHTTP.Post	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [POST /x HTTP/1.1]
+q1440.verb.WinHTTP.put	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [PUT /x HTTP/1.1]
+q1440.verb.WinHTTP.head	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [HEAD /x HTTP/1.1]
+q1440.verb.WinHTTP.Head	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [HEAD /x HTTP/1.1]
+q1440.verb.WinHTTP.delete	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [DELETE /x HTTP/1.1]
+q1440.verb.WinHTTP.options	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [OPTIONS /x HTTP/1.1]
+q1440.verb.WinHTTP.patch	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [patch /x HTTP/1.1]
+q1440.verb.WinHTTP.connect	OK	0x00000000	-	send=0/12029; the server got nothing
+q1440.verb.WinHTTP.trace	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [TRACE /x HTTP/1.1]
+q1440.verb.WinHTTP.propfind	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [propfind /x HTTP/1.1]
+q1440.verb.WinHTTP.custom	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [custom /x HTTP/1.1]
+q1440.verb.WinHTTP.GET	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [GET /x HTTP/1.1]
+q1440.verb.WinHTTP.POST	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [POST /x HTTP/1.1]
+q1440.verb.WinHTTP.G(tab)ET	OK	0x00000000	-	OpenRequest error=87; the server got nothing
+q1440.verb.WinHTTP.(tab)GET	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [GET /x HTTP/1.1]
+q1440.verb.WinHTTP.GET(tab)	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [GET /x HTTP/1.1]
+q1440.verb.WinHTTP.cus(tab)tom	OK	0x00000000	-	OpenRequest error=87; the server got nothing
+q1440.verb.WinHTTP.G_ET	OK	0x00000000	-	OpenRequest error=87; the server got nothing
+q1440.verb.WinHTTP.get.with_a_body	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [GET /x HTTP/1.1]
+q1440.verb.WinHTTP.Get.with_a_body	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [GET /x HTTP/1.1]
+q1440.verb.WinHTTP.post.with_a_body	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [POST /x HTTP/1.1]
+q1440.verb.WinHTTP.Post.with_a_body	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [POST /x HTTP/1.1]
+q1440.verb.WinHTTP.put.with_a_body	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [PUT /x HTTP/1.1]
+q1440.verb.WinHTTP.head.with_a_body	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [HEAD /x HTTP/1.1]
+q1440.verb.WinHTTP.Head.with_a_body	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [HEAD /x HTTP/1.1]
+q1440.verb.WinHTTP.delete.with_a_body	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [DELETE /x HTTP/1.1]
+q1440.verb.WinHTTP.options.with_a_body	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [OPTIONS /x HTTP/1.1]
+q1440.verb.WinHTTP.patch.with_a_body	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [patch /x HTTP/1.1]
+q1440.verb.WinHTTP.connect.with_a_body	OK	0x00000000	-	send=0/12029; the server got nothing
+q1440.verb.WinHTTP.trace.with_a_body	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [TRACE /x HTTP/1.1]
+q1440.verb.WinHTTP.propfind.with_a_body	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [propfind /x HTTP/1.1]
+q1440.verb.WinHTTP.custom.with_a_body	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [custom /x HTTP/1.1]
+q1440.verb.WinHTTP.GET.with_a_body	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [GET /x HTTP/1.1]
+q1440.verb.WinHTTP.POST.with_a_body	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [POST /x HTTP/1.1]
+q1440.verb.WinHTTP.G(tab)ET.with_a_body	OK	0x00000000	-	OpenRequest error=87; the server got nothing
+q1440.verb.WinHTTP.(tab)GET.with_a_body	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [GET /x HTTP/1.1]
+q1440.verb.WinHTTP.GET(tab).with_a_body	OK	0x00000000	-	send=1/0 receive=1/0 status=200; the server got [GET /x HTTP/1.1]
+q1440.verb.WinHTTP.cus(tab)tom.with_a_body	OK	0x00000000	-	OpenRequest error=87; the server got nothing
+q1440.verb.WinHTTP.G_ET.with_a_body	OK	0x00000000	-	OpenRequest error=87; the server got nothing
+q1440.verb.WinINet.get	OK	0x00000000	-	send=1/0; the server got [get /x HTTP/1.1]
+q1440.verb.WinINet.Get	OK	0x00000000	-	send=1/0; the server got [Get /x HTTP/1.1]
+q1440.verb.WinINet.post	OK	0x00000000	-	send=1/0; the server got [post /x HTTP/1.1]
+q1440.verb.WinINet.Post	OK	0x00000000	-	send=1/0; the server got [Post /x HTTP/1.1]
+q1440.verb.WinINet.put	OK	0x00000000	-	send=1/0; the server got [put /x HTTP/1.1]
+q1440.verb.WinINet.head	OK	0x00000000	-	send=1/0; the server got [head /x HTTP/1.1]
+q1440.verb.WinINet.Head	OK	0x00000000	-	send=1/0; the server got [Head /x HTTP/1.1]
+q1440.verb.WinINet.delete	OK	0x00000000	-	send=1/0; the server got [delete /x HTTP/1.1]
+q1440.verb.WinINet.options	OK	0x00000000	-	send=1/0; the server got [options /x HTTP/1.1]
+q1440.verb.WinINet.patch	OK	0x00000000	-	send=1/0; the server got [patch /x HTTP/1.1]
+q1440.verb.WinINet.connect	OK	0x00000000	-	send=1/0; the server got [connect /x HTTP/1.1]
+q1440.verb.WinINet.trace	OK	0x00000000	-	OpenRequest error=12016; the server got nothing
+q1440.verb.WinINet.propfind	OK	0x00000000	-	send=1/0; the server got [propfind /x HTTP/1.1]
+q1440.verb.WinINet.custom	OK	0x00000000	-	send=1/0; the server got [custom /x HTTP/1.1]
+q1440.verb.WinINet.GET	OK	0x00000000	-	send=1/0; the server got [GET /x HTTP/1.1]
+q1440.verb.WinINet.POST	OK	0x00000000	-	send=1/0; the server got [POST /x HTTP/1.1]
+q1440.verb.WinINet.G(tab)ET	OK	0x00000000	-	OpenRequest error=87; the server got nothing
+q1440.verb.WinINet.(tab)GET	OK	0x00000000	-	send=1/0; the server got [GET /x HTTP/1.1]
+q1440.verb.WinINet.GET(tab)	OK	0x00000000	-	send=1/0; the server got [GET /x HTTP/1.1]
+q1440.verb.WinINet.cus(tab)tom	OK	0x00000000	-	OpenRequest error=87; the server got nothing
+q1440.verb.WinINet.G_ET	OK	0x00000000	-	OpenRequest error=87; the server got nothing
+q1440.verb.end	INFO	-	-	starts=1
+q1440.write.InternetWriteFile.asynchronous.second_while_the_first_waits	OK	0x00000000	-	HttpSendRequestEx=0/997 completed=1/0; write 1=1/0 n=16777216; write 2=0/997 n=0; write 3=0/997 n=0; completions before the server reads=1, after=3: 1/0 1/0 1/0
+q1440.write.InternetWriteFile.asynchronous.query_while_the_first_waits	OK	0x00000000	-	HttpSendRequestEx=0/997 completed=1/0; write 1=1/0 n=16777216; InternetQueryDataAvailable=0/12019; write 3=0/997 n=0; completions before the server reads=1, after=2: 1/0 1/0
+q1440.write.InternetWriteFile.asynchronous.second_after_the_first_is_done	OK	0x00000000	-	HttpSendRequestEx=0/997 completed=1/0; write 1=1/0 n=100; write 2=1/0 n=100; write 3=1/0 n=100; completions before the server reads=1, after=1: 1/0
+q1440.write.WinHttpWriteData.after_the_send_limit.twice	OK	0x00000000	-	send=1/0; a write failed=1 error=12002 n=77 after the limit=yes; write of 100 bytes=0/12002 n=77; write of 100 bytes=0/12002 n=77
+q1440.write.WinHttpWriteData.after_the_send_limit.then_ReceiveResponse	OK	0x00000000	-	send=1/0; a write failed=1 error=12002 n=77 after the limit=yes; receive=0/12002; receive=0/12017
+q1440.write.end	INFO	-	-	starts=6

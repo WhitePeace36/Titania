@@ -1,0 +1,839 @@
+#oracle v2 suite=q1440rpc ptr=4 groups=11
+q1440.rpc.this_program	INFO	-	-	stack_reserve=0x100000 stack_commit=0x1000
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x0	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x1	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x100	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0xfff	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x1000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x1001	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x2000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x4000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x8000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0xffff	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x10000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x10001	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x11000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x18000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x20000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x40000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x7ffff	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x80000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0xff000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0xfffff	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x100000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x100001	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x101000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x200000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x400000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x1000000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x10000000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x40000000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x7fffffff	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x80000000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0xfffff000	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0xffffffff	OK	0	5	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x0	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x1	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x100	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0xfff	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x1000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x1001	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x2000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x4000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x8000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0xffff	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x10000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x10001	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x11000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x18000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x20000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x40000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x7ffff	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x80000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0xff000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0xfffff	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x100000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x100001	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x101000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x200000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x400000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x1000000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x10000000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x40000000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x7fffffff	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0x80000000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0xfffff000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.server_listens.0xffffffff	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.in_one_process.10000_10000_10000_10000	OK	0	kept	the first three: 0 0 0
+q1440.rpc.RpcMgmtSetServerStackSize.in_one_process.100000_10000_200000_100000	OK	0	kept	the first three: 0 0 0
+q1440.rpc.RpcMgmtSetServerStackSize.in_one_process.200000_100000_200001_10000	OK	0	kept	the first three: 0 0 0
+q1440.rpc.RpcMgmtSetServerStackSize.in_one_process.0_10000_0_100000	OK	0	kept	the first three: 0 0 0
+q1440.rpc.RpcMgmtSetServerStackSize.in_one_process.40000_80000_100000_200000	OK	0	kept	the first three: 0 0 0
+q1440.rpc.RpcMgmtSetServerStackSize.after_RpcServerRegisterIf_and_UseProtseq_no_listen.0x20000	OK	1764	kept	(return value)
+q1440.rpc.RpcMgmtSetServerStackSize.after_UuidCreate.0x20000	OK	0	5	(return value)
+q1440.rpc.end	INFO	-	-	starts=72
+q1440.audit.task_as_SYSTEM	OK	0	kept	(schtasks /create) run=0 bytes_of_output=48137 finished=1
+q1440.as_system.privilege	INFO	-	-	SeAuditPrivilege_can_be_enabled=1
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.no_descriptor	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.valid	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.owner_Administrators	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.owner_SYSTEM	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.owner_foreign	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.owner_foreign.SeRestorePrivilege_on	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.group_foreign	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.SACL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.SACL.SeSecurityPrivilege_on	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.SACL_empty	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.SACL_NULL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.DACL_AceCount_2_with_1_ACE	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.DACL_AclSize_4	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.DACL_revision_9	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.DACL_AclSize_larger_than_its_ACEs	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.DACL_AceSize_0	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.DACL_ACE_with_bad_SID	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.DACL_empty	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.DACL_NULL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.no_DACL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.descriptor_revision_2	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.descriptor_revision_0	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.owner_SID_revision_0	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.owner_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.group_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.DACL_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.SACL_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.descriptor_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.descriptor_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.DACL_second_ACE_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.DACL_header_half_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.owner_half_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.DACL_unreadable_but_not_PRESENT	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.DACL_bad_but_not_PRESENT	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.self_relative	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.no_impersonation.self_relative_odd_offsets	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.no_descriptor	OK	0	1338	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.valid	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.owner_Administrators	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.owner_SYSTEM	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.owner_foreign	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.owner_foreign.SeRestorePrivilege_on	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.group_foreign	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.SACL	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.SACL.SeSecurityPrivilege_on	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.SACL_empty	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.SACL_NULL	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.DACL_AceCount_2_with_1_ACE	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.DACL_AclSize_4	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.DACL_revision_9	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.DACL_AclSize_larger_than_its_ACEs	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.DACL_AceSize_0	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.DACL_ACE_with_bad_SID	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.DACL_empty	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.DACL_NULL	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.no_DACL	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.descriptor_revision_2	OK	0	1305	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.descriptor_revision_0	OK	0	1305	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.owner_SID_revision_0	OK	0	1337	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.owner_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.group_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.DACL_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.SACL_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.descriptor_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.descriptor_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.DACL_second_ACE_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.DACL_header_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.owner_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.DACL_unreadable_but_not_PRESENT	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.DACL_bad_but_not_PRESENT	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.self_relative	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.impersonating.self_relative_odd_offsets	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.no_descriptor	OK	0	1338	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.valid	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.owner_Administrators	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.owner_SYSTEM	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.owner_foreign	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.owner_foreign.SeRestorePrivilege_on	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.group_foreign	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.SACL	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.SACL.SeSecurityPrivilege_on	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.SACL_empty	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.SACL_NULL	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.DACL_AceCount_2_with_1_ACE	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.DACL_AclSize_4	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.DACL_revision_9	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.DACL_AclSize_larger_than_its_ACEs	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.DACL_AceSize_0	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.DACL_ACE_with_bad_SID	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.DACL_empty	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.DACL_NULL	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.no_DACL	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.descriptor_revision_2	OK	0	1305	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.descriptor_revision_0	OK	0	1305	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.owner_SID_revision_0	OK	0	1337	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.owner_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.group_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.DACL_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.SACL_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.descriptor_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.descriptor_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.DACL_second_ACE_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.DACL_header_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.owner_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.DACL_unreadable_but_not_PRESENT	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.DACL_bad_but_not_PRESENT	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.self_relative	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmW.identification.self_relative_odd_offsets	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheck.no_impersonation.no_descriptor	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.valid	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.owner_Administrators	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.owner_SYSTEM	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.owner_foreign	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.owner_foreign.SeRestorePrivilege_on	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.group_foreign	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.SACL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.SACL.SeSecurityPrivilege_on	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.SACL_empty	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.SACL_NULL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.DACL_AceCount_2_with_1_ACE	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.DACL_AclSize_4	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.DACL_revision_9	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.DACL_AclSize_larger_than_its_ACEs	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.DACL_AceSize_0	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.DACL_ACE_with_bad_SID	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.DACL_empty	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.DACL_NULL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.no_DACL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.descriptor_revision_2	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.descriptor_revision_0	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.owner_SID_revision_0	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.owner_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.group_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.DACL_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.SACL_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.descriptor_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.descriptor_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.DACL_second_ACE_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.DACL_header_half_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.owner_half_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.DACL_unreadable_but_not_PRESENT	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.DACL_bad_but_not_PRESENT	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.self_relative	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.no_impersonation.self_relative_odd_offsets	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.no_descriptor	OK	0	1338	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.valid	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.owner_Administrators	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.owner_SYSTEM	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.owner_foreign	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.owner_foreign.SeRestorePrivilege_on	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.group_foreign	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.SACL	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.SACL.SeSecurityPrivilege_on	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.SACL_empty	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.SACL_NULL	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.DACL_AceCount_2_with_1_ACE	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.DACL_AclSize_4	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.DACL_revision_9	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.DACL_AclSize_larger_than_its_ACEs	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.DACL_AceSize_0	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.DACL_ACE_with_bad_SID	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.DACL_empty	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.DACL_NULL	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.no_DACL	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.descriptor_revision_2	OK	0	1305	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.descriptor_revision_0	OK	0	1305	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.owner_SID_revision_0	OK	0	1337	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.owner_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.group_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.DACL_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.SACL_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.descriptor_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.descriptor_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.DACL_second_ACE_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.DACL_header_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.owner_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.DACL_unreadable_but_not_PRESENT	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.DACL_bad_but_not_PRESENT	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.self_relative	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.impersonating.self_relative_odd_offsets	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.no_descriptor	OK	0	1338	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.valid	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.owner_Administrators	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.owner_SYSTEM	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.owner_foreign	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.owner_foreign.SeRestorePrivilege_on	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.group_foreign	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.SACL	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.SACL.SeSecurityPrivilege_on	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.SACL_empty	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.SACL_NULL	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.DACL_AceCount_2_with_1_ACE	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.DACL_AclSize_4	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.DACL_revision_9	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.DACL_AclSize_larger_than_its_ACEs	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.DACL_AceSize_0	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.DACL_ACE_with_bad_SID	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.DACL_empty	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.DACL_NULL	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.no_DACL	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.descriptor_revision_2	OK	0	1305	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.descriptor_revision_0	OK	0	1305	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.owner_SID_revision_0	OK	0	1337	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.owner_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.group_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.DACL_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.SACL_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.descriptor_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.descriptor_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.DACL_second_ACE_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.DACL_header_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.owner_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.DACL_unreadable_but_not_PRESENT	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.DACL_bad_but_not_PRESENT	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.self_relative	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.as_system.AccessCheck.identification.self_relative_odd_offsets	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.no_descriptor	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.valid	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.owner_Administrators	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.owner_SYSTEM	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.owner_foreign	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.owner_foreign.SeRestorePrivilege_on	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.group_foreign	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.SACL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.SACL.SeSecurityPrivilege_on	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.SACL_empty	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.SACL_NULL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.DACL_AceCount_2_with_1_ACE	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.DACL_AclSize_4	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.DACL_revision_9	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.DACL_AclSize_larger_than_its_ACEs	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.DACL_AceSize_0	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.DACL_ACE_with_bad_SID	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.DACL_empty	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.DACL_NULL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.no_DACL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.descriptor_revision_2	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.descriptor_revision_0	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.owner_SID_revision_0	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.owner_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.group_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.DACL_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.SACL_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.descriptor_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.descriptor_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.DACL_second_ACE_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.DACL_header_half_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.owner_half_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.DACL_unreadable_but_not_PRESENT	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.DACL_bad_but_not_PRESENT	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.self_relative	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.no_impersonation.self_relative_odd_offsets	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.no_descriptor	OK	0	1338	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.valid	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.owner_Administrators	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.owner_SYSTEM	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.owner_foreign	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.owner_foreign.SeRestorePrivilege_on	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.group_foreign	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.SACL	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.SACL.SeSecurityPrivilege_on	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.SACL_empty	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.SACL_NULL	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.DACL_AceCount_2_with_1_ACE	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.DACL_AclSize_4	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.DACL_revision_9	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.DACL_AclSize_larger_than_its_ACEs	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.DACL_AceSize_0	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.DACL_ACE_with_bad_SID	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.DACL_empty	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.DACL_NULL	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.no_DACL	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.descriptor_revision_2	OK	0	1305	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.descriptor_revision_0	OK	0	1305	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.owner_SID_revision_0	OK	0	1337	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.owner_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.group_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.DACL_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.SACL_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.descriptor_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.descriptor_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.DACL_second_ACE_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.DACL_header_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.owner_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.DACL_unreadable_but_not_PRESENT	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.DACL_bad_but_not_PRESENT	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.self_relative	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.impersonating.self_relative_odd_offsets	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.no_descriptor	OK	0	1338	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.valid	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.owner_Administrators	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.owner_SYSTEM	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.owner_foreign	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.owner_foreign.SeRestorePrivilege_on	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.group_foreign	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.SACL	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.SACL.SeSecurityPrivilege_on	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.SACL_empty	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.SACL_NULL	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.DACL_AceCount_2_with_1_ACE	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.DACL_AclSize_4	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.DACL_revision_9	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.DACL_AclSize_larger_than_its_ACEs	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.DACL_AceSize_0	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.DACL_ACE_with_bad_SID	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.DACL_empty	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.DACL_NULL	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.no_DACL	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.descriptor_revision_2	OK	0	1305	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.descriptor_revision_0	OK	0	1305	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.owner_SID_revision_0	OK	0	1337	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.owner_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.group_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.DACL_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.SACL_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.descriptor_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.descriptor_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.DACL_second_ACE_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.DACL_header_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.owner_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.DACL_unreadable_but_not_PRESENT	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.DACL_bad_but_not_PRESENT	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.self_relative	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=0
+q1440.as_system.AccessCheckAndAuditAlarmA.identification.self_relative_odd_offsets	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.as_system.end	INFO	-	-	starts=1
+q1440.audit.end	INFO	-	-	starts=1
+q1440.as_system.started_by_the_group_audit	INFO	-	-	this user is not SYSTEM
+q1440.as_system.end	INFO	-	-	starts=1
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.valid	OK	1	kept	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.owner_Administrators	OK	1	kept	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.owner_SYSTEM	OK	0	1307	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.owner_foreign	OK	0	1307	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.owner_foreign.SeRestorePrivilege_on	OK	1	kept	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.group_foreign	OK	1	kept	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.SACL	OK	0	5	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.SACL.SeSecurityPrivilege_on	OK	1	kept	handle_with_ACCESS_SYSTEM_SECURITY=1
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.SACL_empty	OK	0	5	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.SACL_NULL	OK	0	5	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.DACL_AceCount_2_with_1_ACE	OK	0	1336	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.DACL_AclSize_4	OK	0	1336	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.DACL_revision_9	OK	0	1336	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.DACL_AclSize_larger_than_its_ACEs	OK	1	kept	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.DACL_AceSize_0	OK	0	1336	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.DACL_ACE_with_bad_SID	OK	0	1336	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.DACL_empty	OK	1	kept	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.DACL_NULL	OK	1	kept	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.no_DACL	OK	1	kept	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.descriptor_revision_2	OK	0	1305	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.descriptor_revision_0	OK	0	1305	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.owner_SID_revision_0	OK	0	1337	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.owner_unreadable	OK	0	998	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.group_unreadable	OK	0	998	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.DACL_unreadable	OK	0	998	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.SACL_unreadable	OK	0	998	handle_with_ACCESS_SYSTEM_SECURITY=1
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.descriptor_unreadable	OK	0	998	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.descriptor_half_unreadable	OK	0	998	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.DACL_second_ACE_unreadable	OK	0	998	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.DACL_header_half_unreadable	OK	0	998	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.owner_half_unreadable	OK	0	998	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.DACL_unreadable_but_not_PRESENT	OK	1	kept	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.DACL_bad_but_not_PRESENT	OK	1	kept	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.self_relative	OK	1	kept	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.SetKernelObjectSecurity.event_created_with_a_descriptor.self_relative_odd_offsets	OK	0	998	handle_with_ACCESS_SYSTEM_SECURITY=0
+q1440.setk.end	INFO	-	-	starts=1
+q1440.odd.CreatePipe.self_relative_odd_offsets	OK	0	998	read_handle=untouched write_handle=untouched
+q1440.odd.CreateEventW.self_relative_odd_offsets	OK	0	998	-
+q1440.odd.CreateFileW.CREATE_ALWAYS.self_relative_odd_offsets	OK	-1	998	file_exists=0
+q1440.odd.CreateDirectoryW.self_relative_odd_offsets	OK	0	998	exists=0
+q1440.odd.CreateNamedPipeW.self_relative_odd_offsets	OK	-1	998	-
+q1440.odd.CreateFileMappingW.self_relative_odd_offsets	OK	0	998	-
+q1440.odd.RegCreateKeyExW.self_relative_odd_offsets	OK	87	kept	key=untouched disposition=77
+q1440.odd.CreateThread.self_relative_odd_offsets	OK	0	998	-
+q1440.odd.end	INFO	-	-	starts=1
+q1440.odd2.SetKernelObjectSecurity.event.self_relative_odd_offsets	OK	0	998	-
+q1440.odd2.SetFileSecurityW.self_relative_odd_offsets	OK	0	998	-
+q1440.odd2.RegSetKeySecurity.self_relative_odd_offsets	OK	87	kept	-
+q1440.odd2.SetPrivateObjectSecurity.self_relative_odd_offsets	OK	1	kept	-
+q1440.odd2.MakeSelfRelativeSD.self_relative_odd_offsets	OK	0	1361	length=4000
+q1440.odd2.RtlMakeSelfRelativeSD.self_relative_odd_offsets	OK	0x00000000	-	control=8004 dacl_offset=set length_without_SIDs=3944
+q1440.odd2.IsValidSecurityDescriptor.self_relative_odd_offsets	OK	0	1338	-
+q1440.odd2.RtlValidSecurityDescriptor.self_relative_odd_offsets	OK	0	kept	-
+q1440.odd2.GetSecurityDescriptorLength.self_relative_odd_offsets	OK	104	kept	-
+q1440.odd2.CreatePrivateObjectSecurity.self_relative_odd_offsets	OK	1	kept	result=1
+q1440.odd2.NtCreateEvent.self_relative_odd_offsets	OK	0x80000002	-	handle=NULL
+q1440.odd2.end	INFO	-	-	starts=1
+q1440.regcreate.RegCreateKeyExW.no_descriptor	OK	0	kept	key=set disposition=1
+q1440.regcreate.RegCreateKeyExW.valid	OK	0	kept	key=set disposition=1
+q1440.regcreate.RegCreateKeyExW.owner_Administrators	OK	0	kept	key=set disposition=1
+q1440.regcreate.RegCreateKeyExW.owner_SYSTEM	OK	1307	kept	key=NULL disposition=2
+q1440.regcreate.RegCreateKeyExW.owner_foreign	OK	1307	kept	key=NULL disposition=2
+q1440.regcreate.RegCreateKeyExW.owner_foreign.SeRestorePrivilege_on	OK	0	kept	key=set disposition=1
+q1440.regcreate.RegCreateKeyExW.group_foreign	OK	0	kept	key=set disposition=1
+q1440.regcreate.RegCreateKeyExW.SACL	OK	5	kept	key=NULL disposition=77
+q1440.regcreate.RegCreateKeyExW.SACL.SeSecurityPrivilege_on	OK	0	kept	key=set disposition=1
+q1440.regcreate.RegCreateKeyExW.SACL_empty	OK	1314	kept	key=NULL disposition=2
+q1440.regcreate.RegCreateKeyExW.SACL_NULL	OK	5	kept	key=NULL disposition=77
+q1440.regcreate.RegCreateKeyExW.DACL_AceCount_2_with_1_ACE	OK	87	kept	key=untouched disposition=77
+q1440.regcreate.RegCreateKeyExW.DACL_AclSize_4	OK	87	kept	key=untouched disposition=77
+q1440.regcreate.RegCreateKeyExW.DACL_revision_9	OK	87	kept	key=untouched disposition=77
+q1440.regcreate.RegCreateKeyExW.DACL_AclSize_larger_than_its_ACEs	OK	0	kept	key=set disposition=1
+q1440.regcreate.RegCreateKeyExW.DACL_AceSize_0	OK	87	kept	key=untouched disposition=77
+q1440.regcreate.RegCreateKeyExW.DACL_ACE_with_bad_SID	OK	87	kept	key=untouched disposition=77
+q1440.regcreate.RegCreateKeyExW.DACL_empty	OK	0	kept	key=set disposition=1
+q1440.regcreate.RegCreateKeyExW.DACL_NULL	OK	0	kept	key=set disposition=1
+q1440.regcreate.RegCreateKeyExW.no_DACL	OK	0	kept	key=set disposition=1
+q1440.regcreate.RegCreateKeyExW.descriptor_revision_2	OK	87	kept	key=untouched disposition=77
+q1440.regcreate.RegCreateKeyExW.descriptor_revision_0	OK	87	kept	key=untouched disposition=77
+q1440.regcreate.RegCreateKeyExW.owner_SID_revision_0	OK	87	kept	key=untouched disposition=77
+q1440.regcreate.RegCreateKeyExW.owner_unreadable	OK	87	kept	key=untouched disposition=77
+q1440.regcreate.RegCreateKeyExW.group_unreadable	OK	87	kept	key=untouched disposition=77
+q1440.regcreate.RegCreateKeyExW.DACL_unreadable	OK	87	kept	key=untouched disposition=77
+q1440.regcreate.RegCreateKeyExW.SACL_unreadable	OK	87	kept	key=untouched disposition=77
+q1440.regcreate.RegCreateKeyExW.descriptor_unreadable	OK	87	kept	key=untouched disposition=77
+q1440.regcreate.RegCreateKeyExW.descriptor_half_unreadable	OK	87	kept	key=untouched disposition=77
+q1440.regcreate.RegCreateKeyExW.DACL_second_ACE_unreadable	OK	87	kept	key=untouched disposition=77
+q1440.regcreate.RegCreateKeyExW.DACL_header_half_unreadable	OK	87	kept	key=untouched disposition=77
+q1440.regcreate.RegCreateKeyExW.owner_half_unreadable	OK	87	kept	key=untouched disposition=77
+q1440.regcreate.RegCreateKeyExW.DACL_unreadable_but_not_PRESENT	OK	0	kept	key=set disposition=1
+q1440.regcreate.RegCreateKeyExW.DACL_bad_but_not_PRESENT	OK	0	kept	key=set disposition=1
+q1440.regcreate.RegCreateKeyExW.self_relative	OK	0	kept	key=set disposition=1
+q1440.regcreate.RegCreateKeyExW.self_relative_odd_offsets	OK	87	kept	key=untouched disposition=77
+q1440.regcreate.end	INFO	-	-	starts=1
+q1440.regset.RegSetKeySecurity.valid	OK	0	kept	-
+q1440.regset.RegSetKeySecurity.owner_Administrators	OK	0	kept	-
+q1440.regset.RegSetKeySecurity.owner_SYSTEM	OK	1307	kept	-
+q1440.regset.RegSetKeySecurity.owner_foreign	OK	1307	kept	-
+q1440.regset.RegSetKeySecurity.owner_foreign.SeRestorePrivilege_on	OK	0	kept	-
+q1440.regset.RegSetKeySecurity.group_foreign	OK	0	kept	-
+q1440.regset.RegSetKeySecurity.SACL	OK	5	kept	-
+q1440.regset.RegSetKeySecurity.SACL.SeSecurityPrivilege_on	OK	5	kept	-
+q1440.regset.RegSetKeySecurity.SACL_empty	OK	5	kept	-
+q1440.regset.RegSetKeySecurity.SACL_NULL	OK	5	kept	-
+q1440.regset.RegSetKeySecurity.DACL_AceCount_2_with_1_ACE	OK	87	kept	-
+q1440.regset.RegSetKeySecurity.DACL_AclSize_4	OK	87	kept	-
+q1440.regset.RegSetKeySecurity.DACL_revision_9	OK	87	kept	-
+q1440.regset.RegSetKeySecurity.DACL_AclSize_larger_than_its_ACEs	OK	0	kept	-
+q1440.regset.RegSetKeySecurity.DACL_AceSize_0	OK	87	kept	-
+q1440.regset.RegSetKeySecurity.DACL_ACE_with_bad_SID	OK	87	kept	-
+q1440.regset.RegSetKeySecurity.DACL_empty	OK	0	kept	-
+q1440.regset.RegSetKeySecurity.DACL_NULL	OK	0	kept	-
+q1440.regset.RegSetKeySecurity.no_DACL	OK	0	kept	-
+q1440.regset.RegSetKeySecurity.descriptor_revision_2	OK	87	kept	-
+q1440.regset.RegSetKeySecurity.descriptor_revision_0	OK	87	kept	-
+q1440.regset.RegSetKeySecurity.owner_SID_revision_0	OK	87	kept	-
+q1440.regset.RegSetKeySecurity.owner_unreadable	OK	87	kept	-
+q1440.regset.RegSetKeySecurity.group_unreadable	OK	87	kept	-
+q1440.regset.RegSetKeySecurity.DACL_unreadable	OK	87	kept	-
+q1440.regset.RegSetKeySecurity.SACL_unreadable	OK	87	kept	-
+q1440.regset.RegSetKeySecurity.descriptor_unreadable	OK	87	kept	-
+q1440.regset.RegSetKeySecurity.descriptor_half_unreadable	OK	87	kept	-
+q1440.regset.RegSetKeySecurity.DACL_second_ACE_unreadable	OK	87	kept	-
+q1440.regset.RegSetKeySecurity.DACL_header_half_unreadable	OK	87	kept	-
+q1440.regset.RegSetKeySecurity.owner_half_unreadable	OK	87	kept	-
+q1440.regset.RegSetKeySecurity.DACL_unreadable_but_not_PRESENT	OK	0	kept	-
+q1440.regset.RegSetKeySecurity.DACL_bad_but_not_PRESENT	OK	0	kept	-
+q1440.regset.RegSetKeySecurity.self_relative	OK	0	kept	-
+q1440.regset.RegSetKeySecurity.self_relative_odd_offsets	OK	87	kept	-
+q1440.regset.end	INFO	-	-	starts=1
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioRead.then_nothing	OK	0	kept	first=exception e0000001; messages READ=1 WRITE=0 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioRead.then_mmioClose	OK	0	kept	first=exception e0000001; messages READ=1 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioRead.then_mmioClose_twice	OK	5	kept	first=exception e0000001; messages READ=1 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioRead.then_mmioClose_other_thread	OK	0	kept	first=exception e0000001; messages READ=1 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioRead.then_mmioRead	OK	8	kept	first=exception e0000001; messages READ=2 WRITE=0 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioRead.then_mmioRead_other_thread	OK	8	kept	first=exception e0000001; messages READ=2 WRITE=0 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioRead.then_mmioGetInfo	OK	0	kept	first=exception e0000001; messages READ=1 WRITE=0 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioRead.then_mmioOpen_of_another_file	OK	1	kept	first=exception e0000001; messages READ=1 WRITE=0 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioWrite.then_nothing	OK	0	kept	first=exception e0000001; messages READ=0 WRITE=1 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioWrite.then_mmioClose	OK	0	kept	first=exception e0000001; messages READ=0 WRITE=1 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioWrite.then_mmioClose_twice	OK	5	kept	first=exception e0000001; messages READ=0 WRITE=1 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioWrite.then_mmioClose_other_thread	OK	0	kept	first=exception e0000001; messages READ=0 WRITE=1 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioWrite.then_mmioRead	OK	8	kept	first=exception e0000001; messages READ=1 WRITE=1 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioWrite.then_mmioRead_other_thread	OK	8	kept	first=exception e0000001; messages READ=1 WRITE=1 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioWrite.then_mmioGetInfo	OK	0	kept	first=exception e0000001; messages READ=0 WRITE=1 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioWrite.then_mmioOpen_of_another_file	OK	1	kept	first=exception e0000001; messages READ=0 WRITE=1 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioSeek.then_nothing	OK	0	kept	first=4 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioSeek.then_mmioClose	OK	0	kept	first=4 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioSeek.then_mmioClose_twice	OK	5	kept	first=4 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioSeek.then_mmioClose_other_thread	OK	0	kept	first=4 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioSeek.then_mmioRead	OK	8	kept	first=4 (procedure not called); messages READ=1 WRITE=0 SEEK=1 FLUSH=0 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioSeek.then_mmioRead_other_thread	OK	8	kept	first=4 (procedure not called); messages READ=1 WRITE=0 SEEK=1 FLUSH=0 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioSeek.then_mmioGetInfo	OK	0	kept	first=4 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioSeek.then_mmioOpen_of_another_file	OK	1	kept	first=4 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioFlush.then_nothing	OK	0	kept	first=262 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=1 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioFlush.then_mmioClose	OK	262	kept	first=262 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=2 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioFlush.then_mmioClose_twice	OK	262	kept	first=262 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=3 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioFlush.then_mmioClose_other_thread	OK	262	kept	first=262 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=2 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioFlush.then_mmioRead	OK	-1	kept	first=262 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=2 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioFlush.then_mmioRead_other_thread	OK	-1	kept	first=262 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=2 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioFlush.then_mmioGetInfo	OK	0	kept	first=262 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=1 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioFlush.then_mmioOpen_of_another_file	OK	1	kept	first=262 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=1 CLOSE=0
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioClose.then_nothing	OK	0	kept	first=exception e0000001; messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioClose.then_mmioClose	OK	0	kept	first=exception e0000001; messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=2
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioClose.then_mmioClose_twice	OK	5	kept	first=exception e0000001; messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=2
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioClose.then_mmioClose_other_thread	OK	0	kept	first=exception e0000001; messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=2
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioClose.then_mmioRead	OK	8	kept	first=exception e0000001; messages READ=1 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioClose.then_mmioRead_other_thread	OK	8	kept	first=exception e0000001; messages READ=1 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioClose.then_mmioGetInfo	OK	0	kept	first=exception e0000001; messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioClose.then_mmioOpen_of_another_file	OK	1	kept	first=exception e0000001; messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioRead.then_nothing	OK	0	kept	first=jumped; messages READ=1 WRITE=0 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioRead.then_mmioClose	OK	0	kept	first=jumped; messages READ=1 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioRead.then_mmioClose_twice	OK	5	kept	first=jumped; messages READ=1 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioRead.then_mmioClose_other_thread	OK	0	kept	first=jumped; messages READ=1 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioRead.then_mmioRead	OK	8	kept	first=jumped; messages READ=2 WRITE=0 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioRead.then_mmioRead_other_thread	OK	8	kept	first=jumped; messages READ=2 WRITE=0 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioRead.then_mmioGetInfo	OK	0	kept	first=jumped; messages READ=1 WRITE=0 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioRead.then_mmioOpen_of_another_file	OK	1	kept	first=jumped; messages READ=1 WRITE=0 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioWrite.then_nothing	OK	0	kept	first=jumped; messages READ=0 WRITE=1 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioWrite.then_mmioClose	OK	0	kept	first=jumped; messages READ=0 WRITE=1 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioWrite.then_mmioClose_twice	OK	5	kept	first=jumped; messages READ=0 WRITE=1 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioWrite.then_mmioClose_other_thread	OK	0	kept	first=jumped; messages READ=0 WRITE=1 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioWrite.then_mmioRead	OK	8	kept	first=jumped; messages READ=1 WRITE=1 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioWrite.then_mmioRead_other_thread	OK	8	kept	first=jumped; messages READ=1 WRITE=1 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioWrite.then_mmioGetInfo	OK	0	kept	first=jumped; messages READ=0 WRITE=1 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioWrite.then_mmioOpen_of_another_file	OK	1	kept	first=jumped; messages READ=0 WRITE=1 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioSeek.then_nothing	OK	0	kept	first=4 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioSeek.then_mmioClose	OK	0	kept	first=4 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioSeek.then_mmioClose_twice	OK	5	kept	first=4 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioSeek.then_mmioClose_other_thread	OK	0	kept	first=4 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioSeek.then_mmioRead	OK	8	kept	first=4 (procedure not called); messages READ=1 WRITE=0 SEEK=1 FLUSH=0 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioSeek.then_mmioRead_other_thread	OK	8	kept	first=4 (procedure not called); messages READ=1 WRITE=0 SEEK=1 FLUSH=0 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioSeek.then_mmioGetInfo	OK	0	kept	first=4 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioSeek.then_mmioOpen_of_another_file	OK	1	kept	first=4 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioFlush.then_nothing	OK	0	kept	first=262 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=1 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioFlush.then_mmioClose	OK	262	kept	first=262 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=2 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioFlush.then_mmioClose_twice	OK	262	kept	first=262 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=3 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioFlush.then_mmioClose_other_thread	OK	262	kept	first=262 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=2 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioFlush.then_mmioRead	OK	-1	kept	first=262 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=2 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioFlush.then_mmioRead_other_thread	OK	-1	kept	first=262 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=2 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioFlush.then_mmioGetInfo	OK	0	kept	first=262 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=1 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioFlush.then_mmioOpen_of_another_file	OK	1	kept	first=262 (procedure not called); messages READ=0 WRITE=0 SEEK=0 FLUSH=1 CLOSE=0
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioClose.then_nothing	OK	0	kept	first=jumped; messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioClose.then_mmioClose	OK	0	kept	first=jumped; messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=2
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioClose.then_mmioClose_twice	OK	5	kept	first=jumped; messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=2
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioClose.then_mmioClose_other_thread	OK	0	kept	first=jumped; messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=2
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioClose.then_mmioRead	OK	8	kept	first=jumped; messages READ=1 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioClose.then_mmioRead_other_thread	OK	8	kept	first=jumped; messages READ=1 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioClose.then_mmioGetInfo	OK	0	kept	first=jumped; messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioClose.then_mmioOpen_of_another_file	OK	1	kept	first=jumped; messages READ=0 WRITE=0 SEEK=0 FLUSH=0 CLOSE=1
+q1440.mmio.exception_out_of_the_MMIOPROC.mmioOpen	EXC:E0000001	-	-	jumped=0; a second mmioOpen works=1
+q1440.mmio.longjmp_out_of_the_MMIOPROC.mmioOpen	OK	-77	kept	jumped=1; a second mmioOpen works=1
+q1440.mmio.end	INFO	-	-	starts=83
+q1440.acm.acmDriverRemove.inside_the_procedure.in_no_message	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.inside_the_procedure.in_LOAD	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.inside_the_procedure.in_ENABLE	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.inside_the_procedure.in_OPEN	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.inside_the_procedure.in_DETAILS	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.inside_the_procedure.in_FORMATTAG	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.inside_the_procedure.in_NOTIFY	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.inside_the_procedure.in_CLOSE	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.inside_the_procedure.in_DISABLE	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.inside_the_procedure.in_FREE	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_no_message	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_LOAD	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_ENABLE	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_OPEN	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_DETAILS	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_FORMATTAG	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_NOTIFY	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_CLOSE	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_DISABLE	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_FREE	CRASH:C0000374	-	-	-
+q1440.acm.acmDriverRemove.driver_is_open	CRASH:C0000374	-	-	-
+q1440.acm.end	INFO	-	-	starts=22
+q1440.console.new_console.first_records	OK	1	kept	events=1 mode=1f7 {type 16}
+q1440.console.line_read.typed_ahead.ReadConsoleW.no_echo.ab_CtrlD_cd_Enter	OK	1	kept	n=7: 61 62 04 63 64 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW.no_echo.CtrlD_Enter	OK	1	kept	n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW.no_echo.CtrlD_CtrlD_Enter	OK	1	kept	n=4: 04 04 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW.no_echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=4: 61 62 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW.no_echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW.no_echo.CtrlZ_Enter	OK	1	kept	n=3: 1a 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW.no_echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW.no_echo.CtrlD_only	OK	1	kept	waited for one more Enter; n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW.echo.ab_CtrlD_cd_Enter	OK	1	kept	n=7: 61 62 04 63 64 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW.echo.CtrlD_Enter	OK	1	kept	n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW.echo.CtrlD_CtrlD_Enter	OK	1	kept	n=4: 04 04 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW.echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=4: 61 62 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW.echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW.echo.CtrlZ_Enter	OK	1	kept	n=3: 1a 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW.echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW.echo.CtrlD_only	OK	1	kept	waited for one more Enter; n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleA.no_echo.ab_CtrlD_cd_Enter	OK	1	kept	n=7: 61 62 04 63 64 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleA.no_echo.CtrlD_Enter	OK	1	kept	n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleA.no_echo.CtrlD_CtrlD_Enter	OK	1	kept	n=4: 04 04 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleA.no_echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=4: 61 62 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleA.no_echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleA.no_echo.CtrlZ_Enter	OK	1	kept	n=3: 1a 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleA.no_echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleA.no_echo.CtrlD_only	OK	1	kept	waited for one more Enter; n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleA.echo.ab_CtrlD_cd_Enter	OK	1	kept	n=7: 61 62 04 63 64 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleA.echo.CtrlD_Enter	OK	1	kept	n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleA.echo.CtrlD_CtrlD_Enter	OK	1	kept	n=4: 04 04 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleA.echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=4: 61 62 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleA.echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleA.echo.CtrlZ_Enter	OK	1	kept	n=3: 1a 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleA.echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleA.echo.CtrlD_only	OK	1	kept	waited for one more Enter; n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead.ReadFile.no_echo.ab_CtrlD_cd_Enter	OK	1	kept	n=7: 61 62 04 63 64 0d 0a 
+q1440.console.line_read.typed_ahead.ReadFile.no_echo.CtrlD_Enter	OK	1	kept	n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead.ReadFile.no_echo.CtrlD_CtrlD_Enter	OK	1	kept	n=4: 04 04 0d 0a 
+q1440.console.line_read.typed_ahead.ReadFile.no_echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=4: 61 62 0d 0a 
+q1440.console.line_read.typed_ahead.ReadFile.no_echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_ahead.ReadFile.no_echo.CtrlZ_Enter	OK	1	kept	n=0: 
+q1440.console.line_read.typed_ahead.ReadFile.no_echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_ahead.ReadFile.no_echo.CtrlD_only	OK	1	kept	waited for one more Enter; n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead.ReadFile.echo.ab_CtrlD_cd_Enter	OK	1	kept	n=7: 61 62 04 63 64 0d 0a 
+q1440.console.line_read.typed_ahead.ReadFile.echo.CtrlD_Enter	OK	1	kept	n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead.ReadFile.echo.CtrlD_CtrlD_Enter	OK	1	kept	n=4: 04 04 0d 0a 
+q1440.console.line_read.typed_ahead.ReadFile.echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=4: 61 62 0d 0a 
+q1440.console.line_read.typed_ahead.ReadFile.echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_ahead.ReadFile.echo.CtrlZ_Enter	OK	1	kept	n=0: 
+q1440.console.line_read.typed_ahead.ReadFile.echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_ahead.ReadFile.echo.CtrlD_only	OK	1	kept	waited for one more Enter; n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW_wakeup_mask_CtrlD.no_echo.ab_CtrlD_cd_Enter	OK	1	kept	n=3: 61 62 04 
+q1440.console.line_read.typed_ahead.ReadConsoleW_wakeup_mask_CtrlD.no_echo.CtrlD_Enter	OK	1	kept	n=1: 04 
+q1440.console.line_read.typed_ahead.ReadConsoleW_wakeup_mask_CtrlD.no_echo.CtrlD_CtrlD_Enter	OK	1	kept	n=1: 04 
+q1440.console.line_read.typed_ahead.ReadConsoleW_wakeup_mask_CtrlD.no_echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=2: 61 04 
+q1440.console.line_read.typed_ahead.ReadConsoleW_wakeup_mask_CtrlD.no_echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW_wakeup_mask_CtrlD.no_echo.CtrlZ_Enter	OK	1	kept	n=3: 1a 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW_wakeup_mask_CtrlD.no_echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW_wakeup_mask_CtrlD.no_echo.CtrlD_only	OK	1	kept	n=1: 04 
+q1440.console.line_read.typed_ahead.ReadConsoleW_wakeup_mask_CtrlD.echo.ab_CtrlD_cd_Enter	OK	1	kept	n=3: 61 62 04 
+q1440.console.line_read.typed_ahead.ReadConsoleW_wakeup_mask_CtrlD.echo.CtrlD_Enter	OK	1	kept	n=1: 04 
+q1440.console.line_read.typed_ahead.ReadConsoleW_wakeup_mask_CtrlD.echo.CtrlD_CtrlD_Enter	OK	1	kept	n=1: 04 
+q1440.console.line_read.typed_ahead.ReadConsoleW_wakeup_mask_CtrlD.echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=2: 61 04 
+q1440.console.line_read.typed_ahead.ReadConsoleW_wakeup_mask_CtrlD.echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW_wakeup_mask_CtrlD.echo.CtrlZ_Enter	OK	1	kept	n=3: 1a 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW_wakeup_mask_CtrlD.echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_ahead.ReadConsoleW_wakeup_mask_CtrlD.echo.CtrlD_only	OK	1	kept	n=1: 04 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW.no_echo.ab_CtrlD_cd_Enter	OK	1	kept	n=7: 61 62 04 63 64 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW.no_echo.CtrlD_Enter	OK	1	kept	n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW.no_echo.CtrlD_CtrlD_Enter	OK	1	kept	n=4: 04 04 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW.no_echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=4: 61 62 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW.no_echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW.no_echo.CtrlZ_Enter	OK	1	kept	n=3: 1a 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW.no_echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW.no_echo.CtrlD_only	OK	1	kept	waited for one more Enter; n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW.echo.ab_CtrlD_cd_Enter	OK	1	kept	n=7: 61 62 04 63 64 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW.echo.CtrlD_Enter	OK	1	kept	n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW.echo.CtrlD_CtrlD_Enter	OK	1	kept	n=4: 04 04 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW.echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=4: 61 62 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW.echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW.echo.CtrlZ_Enter	OK	1	kept	n=3: 1a 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW.echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW.echo.CtrlD_only	OK	1	kept	waited for one more Enter; n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleA.no_echo.ab_CtrlD_cd_Enter	OK	1	kept	n=7: 61 62 04 63 64 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleA.no_echo.CtrlD_Enter	OK	1	kept	n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleA.no_echo.CtrlD_CtrlD_Enter	OK	1	kept	n=4: 04 04 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleA.no_echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=4: 61 62 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleA.no_echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleA.no_echo.CtrlZ_Enter	OK	1	kept	n=3: 1a 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleA.no_echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleA.no_echo.CtrlD_only	OK	1	kept	waited for one more Enter; n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleA.echo.ab_CtrlD_cd_Enter	OK	1	kept	n=7: 61 62 04 63 64 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleA.echo.CtrlD_Enter	OK	1	kept	n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleA.echo.CtrlD_CtrlD_Enter	OK	1	kept	n=4: 04 04 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleA.echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=4: 61 62 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleA.echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleA.echo.CtrlZ_Enter	OK	1	kept	n=3: 1a 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleA.echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleA.echo.CtrlD_only	OK	1	kept	waited for one more Enter; n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadFile.no_echo.ab_CtrlD_cd_Enter	OK	1	kept	n=7: 61 62 04 63 64 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadFile.no_echo.CtrlD_Enter	OK	1	kept	n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadFile.no_echo.CtrlD_CtrlD_Enter	OK	1	kept	n=4: 04 04 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadFile.no_echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=4: 61 62 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadFile.no_echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadFile.no_echo.CtrlZ_Enter	OK	1	kept	n=0: 
+q1440.console.line_read.typed_ahead_then_a_look.ReadFile.no_echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadFile.no_echo.CtrlD_only	OK	1	kept	waited for one more Enter; n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadFile.echo.ab_CtrlD_cd_Enter	OK	1	kept	n=7: 61 62 04 63 64 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadFile.echo.CtrlD_Enter	OK	1	kept	n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadFile.echo.CtrlD_CtrlD_Enter	OK	1	kept	n=4: 04 04 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadFile.echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=4: 61 62 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadFile.echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadFile.echo.CtrlZ_Enter	OK	1	kept	n=0: 
+q1440.console.line_read.typed_ahead_then_a_look.ReadFile.echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadFile.echo.CtrlD_only	OK	1	kept	waited for one more Enter; n=3: 04 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW_wakeup_mask_CtrlD.no_echo.ab_CtrlD_cd_Enter	OK	1	kept	n=3: 61 62 04 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW_wakeup_mask_CtrlD.no_echo.CtrlD_Enter	OK	1	kept	n=1: 04 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW_wakeup_mask_CtrlD.no_echo.CtrlD_CtrlD_Enter	OK	1	kept	n=1: 04 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW_wakeup_mask_CtrlD.no_echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=2: 61 04 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW_wakeup_mask_CtrlD.no_echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW_wakeup_mask_CtrlD.no_echo.CtrlZ_Enter	OK	1	kept	n=3: 1a 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW_wakeup_mask_CtrlD.no_echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW_wakeup_mask_CtrlD.no_echo.CtrlD_only	OK	1	kept	n=1: 04 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW_wakeup_mask_CtrlD.echo.ab_CtrlD_cd_Enter	OK	1	kept	n=3: 61 62 04 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW_wakeup_mask_CtrlD.echo.CtrlD_Enter	OK	1	kept	n=1: 04 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW_wakeup_mask_CtrlD.echo.CtrlD_CtrlD_Enter	OK	1	kept	n=1: 04 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW_wakeup_mask_CtrlD.echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=2: 61 04 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW_wakeup_mask_CtrlD.echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW_wakeup_mask_CtrlD.echo.CtrlZ_Enter	OK	1	kept	n=3: 1a 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW_wakeup_mask_CtrlD.echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_ahead_then_a_look.ReadConsoleW_wakeup_mask_CtrlD.echo.CtrlD_only	OK	1	kept	n=1: 04 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW.no_echo.ab_CtrlD_cd_Enter	OK	1	kept	n=7: 61 62 04 63 64 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW.no_echo.CtrlD_Enter	OK	1	kept	n=3: 04 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW.no_echo.CtrlD_CtrlD_Enter	OK	1	kept	n=4: 04 04 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW.no_echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=4: 61 62 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW.no_echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW.no_echo.CtrlZ_Enter	OK	1	kept	n=3: 1a 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW.no_echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW.no_echo.CtrlD_only	OK	1	kept	waited for one more Enter; n=3: 04 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW.echo.ab_CtrlD_cd_Enter	OK	1	kept	n=7: 61 62 04 63 64 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW.echo.CtrlD_Enter	OK	1	kept	n=3: 04 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW.echo.CtrlD_CtrlD_Enter	OK	1	kept	n=4: 04 04 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW.echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=4: 61 62 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW.echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW.echo.CtrlZ_Enter	OK	1	kept	n=3: 1a 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW.echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW.echo.CtrlD_only	OK	1	kept	waited for one more Enter; n=3: 04 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleA.no_echo.ab_CtrlD_cd_Enter	OK	1	kept	n=7: 61 62 04 63 64 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleA.no_echo.CtrlD_Enter	OK	1	kept	n=3: 04 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleA.no_echo.CtrlD_CtrlD_Enter	OK	1	kept	n=4: 04 04 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleA.no_echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=4: 61 62 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleA.no_echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleA.no_echo.CtrlZ_Enter	OK	1	kept	n=3: 1a 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleA.no_echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleA.no_echo.CtrlD_only	OK	1	kept	waited for one more Enter; n=3: 04 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleA.echo.ab_CtrlD_cd_Enter	OK	1	kept	n=7: 61 62 04 63 64 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleA.echo.CtrlD_Enter	OK	1	kept	n=3: 04 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleA.echo.CtrlD_CtrlD_Enter	OK	1	kept	n=4: 04 04 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleA.echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=4: 61 62 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleA.echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleA.echo.CtrlZ_Enter	OK	1	kept	n=3: 1a 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleA.echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleA.echo.CtrlD_only	OK	1	kept	waited for one more Enter; n=3: 04 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadFile.no_echo.ab_CtrlD_cd_Enter	OK	1	kept	n=7: 61 62 04 63 64 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadFile.no_echo.CtrlD_Enter	OK	1	kept	n=3: 04 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadFile.no_echo.CtrlD_CtrlD_Enter	OK	1	kept	n=4: 04 04 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadFile.no_echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=4: 61 62 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadFile.no_echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadFile.no_echo.CtrlZ_Enter	OK	1	kept	n=0: 
+q1440.console.line_read.typed_while_it_waits.ReadFile.no_echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadFile.no_echo.CtrlD_only	OK	1	kept	waited for one more Enter; n=3: 04 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadFile.echo.ab_CtrlD_cd_Enter	OK	1	kept	n=7: 61 62 04 63 64 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadFile.echo.CtrlD_Enter	OK	1	kept	n=3: 04 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadFile.echo.CtrlD_CtrlD_Enter	OK	1	kept	n=4: 04 04 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadFile.echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=4: 61 62 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadFile.echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadFile.echo.CtrlZ_Enter	OK	1	kept	n=0: 
+q1440.console.line_read.typed_while_it_waits.ReadFile.echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadFile.echo.CtrlD_only	OK	1	kept	waited for one more Enter; n=3: 04 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW_wakeup_mask_CtrlD.no_echo.ab_CtrlD_cd_Enter	OK	1	kept	n=3: 61 62 04 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW_wakeup_mask_CtrlD.no_echo.CtrlD_Enter	OK	1	kept	n=1: 04 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW_wakeup_mask_CtrlD.no_echo.CtrlD_CtrlD_Enter	OK	1	kept	n=1: 04 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW_wakeup_mask_CtrlD.no_echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=2: 61 04 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW_wakeup_mask_CtrlD.no_echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW_wakeup_mask_CtrlD.no_echo.CtrlZ_Enter	OK	1	kept	n=3: 1a 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW_wakeup_mask_CtrlD.no_echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW_wakeup_mask_CtrlD.no_echo.CtrlD_only	OK	1	kept	n=1: 04 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW_wakeup_mask_CtrlD.echo.ab_CtrlD_cd_Enter	OK	1	kept	n=3: 61 62 04 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW_wakeup_mask_CtrlD.echo.CtrlD_Enter	OK	1	kept	n=1: 04 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW_wakeup_mask_CtrlD.echo.CtrlD_CtrlD_Enter	OK	1	kept	n=1: 04 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW_wakeup_mask_CtrlD.echo.a_CtrlD_BS_b_Enter	OK	1	kept	n=2: 61 04 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW_wakeup_mask_CtrlD.echo.ab_CtrlZ_cd_Enter	OK	1	kept	n=7: 61 62 1a 63 64 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW_wakeup_mask_CtrlD.echo.CtrlZ_Enter	OK	1	kept	n=3: 1a 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW_wakeup_mask_CtrlD.echo.CtrlA_Enter	OK	1	kept	n=3: 01 0d 0a 
+q1440.console.line_read.typed_while_it_waits.ReadConsoleW_wakeup_mask_CtrlD.echo.CtrlD_only	OK	1	kept	n=1: 04 
+q1440.console.two_byte_character.Peek1_Read1_Read1	OK	1	kept	1: {key down=1 char=0082} 2: {key down=1 char=00a0} 3: {key down=1 char=0082} left=1
+q1440.console.two_byte_character.Read1_Read1	OK	1	kept	1: {key down=1 char=00a0} 2: {key down=1 char=0082} 3:  left=1
+q1440.console.two_byte_character.Peek2_Read2	OK	1	kept	1: {key down=1 char=00a0}{key down=1 char=0082} 2: {key down=1 char=00a0}{key down=1 char=00a0} 3:  left=2
+q1440.console.two_byte_character.Read2	OK	1	kept	1: {key down=1 char=0082}{key down=1 char=00a0} 2:  3:  left=1
+q1440.console.two_byte_character.Peek1_Peek1_Read2	OK	1	kept	1: {key down=1 char=0082} 2: {key down=1 char=00a0} 3: {key down=1 char=00a0}{key down=1 char=0082} left=1
+q1440.console.two_byte_character.Peek1_ReadW1_ReadW1	OK	1	kept	1: {key down=1 char=00a0} 2: {key down=1 char=3042} 3: {key down=1 char=0078} left=0
+q1440.console.end	INFO	-	-	starts=1

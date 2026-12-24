@@ -1,0 +1,5 @@
+q1440.ren40.exact_block
+q1440.ren40.exact_block.HEAP_ZERO_MEMORY
+q1440.ren40.exact_block.no_blocks_before
+q1440.ren40.sizeof_plus_name
+q1440.safearray.VARIANT_of_BSTR.GetElement_1_into_its_own_cell

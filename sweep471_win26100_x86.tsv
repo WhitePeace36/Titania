@@ -1,0 +1,233 @@
+#oracle v2 suite=q1440core48 ptr=4 groups=8
+q1440.answer.answer_7.continuable	OK	0x00000000	-	 exit=5; vectored(E0001440,flags=0,n=0,record=none) inner(E0001440,flags=0,n=0,record=none) vectored(C0000026,flags=1,n=0,record=E0001440) inner(C0000026,flags=1,n=0,record=E0001440) outer(C0000026,flags=1,n=0,record=E0001440) filter(C0000026,flags=1,n=0,record=E0001440)
+q1440.answer.answer_2.continuable	OK	0x00000000	-	 exit=E0001440; vectored(E0001440,flags=0,n=0,record=none) inner(E0001440,flags=0,n=0,record=none) outer(E0001440,flags=10,n=0,record=none)
+q1440.answer.answer_3.continuable	OK	0x00000000	-	 exit=5; vectored(E0001440,flags=0,n=0,record=none) inner(E0001440,flags=0,n=0,record=none) vectored(C0000026,flags=1,n=0,record=E0001440) inner(C0000026,flags=1,n=0,record=E0001440) outer(C0000026,flags=1,n=0,record=E0001440) filter(C0000026,flags=1,n=0,record=E0001440)
+q1440.answer.answer_4.continuable	OK	0x00000000	-	 exit=5; vectored(E0001440,flags=0,n=0,record=none) inner(E0001440,flags=0,n=0,record=none) vectored(C0000026,flags=1,n=0,record=E0001440) inner(C0000026,flags=1,n=0,record=E0001440) outer(C0000026,flags=1,n=0,record=E0001440) filter(C0000026,flags=1,n=0,record=E0001440)
+q1440.answer.answer_5.continuable	OK	0x00000000	-	 exit=5; vectored(E0001440,flags=0,n=0,record=none) inner(E0001440,flags=0,n=0,record=none) vectored(C0000026,flags=1,n=0,record=E0001440) inner(C0000026,flags=1,n=0,record=E0001440) outer(C0000026,flags=1,n=0,record=E0001440) filter(C0000026,flags=1,n=0,record=E0001440)
+q1440.answer.answer_100.continuable	OK	0x00000000	-	 exit=5; vectored(E0001440,flags=0,n=0,record=none) inner(E0001440,flags=0,n=0,record=none) vectored(C0000026,flags=1,n=0,record=E0001440) inner(C0000026,flags=1,n=0,record=E0001440) outer(C0000026,flags=1,n=0,record=E0001440) filter(C0000026,flags=1,n=0,record=E0001440)
+q1440.answer.answer_-1.continuable	OK	0x00000000	-	 exit=5; vectored(E0001440,flags=0,n=0,record=none) inner(E0001440,flags=0,n=0,record=none) vectored(C0000026,flags=1,n=0,record=E0001440) inner(C0000026,flags=1,n=0,record=E0001440) outer(C0000026,flags=1,n=0,record=E0001440) filter(C0000026,flags=1,n=0,record=E0001440)
+q1440.answer.answer_0.continuable	OK	0x00000000	-	 exit=7; vectored(E0001440,flags=0,n=0,record=none) inner(E0001440,flags=0,n=0,record=none) went_on returned
+q1440.answer.answer_1.continuable	OK	0x00000000	-	 exit=5; vectored(E0001440,flags=0,n=0,record=none) inner(E0001440,flags=0,n=0,record=none) outer(E0001440,flags=0,n=0,record=none) filter(E0001440,flags=0,n=0,record=none)
+q1440.answer.answer_7.noncontinuable	OK	0x00000000	-	 exit=5; vectored(E0001440,flags=1,n=0,record=none) inner(E0001440,flags=1,n=0,record=none) vectored(C0000026,flags=1,n=0,record=E0001440) inner(C0000026,flags=1,n=0,record=E0001440) outer(C0000026,flags=1,n=0,record=E0001440) filter(C0000026,flags=1,n=0,record=E0001440)
+q1440.answer.answer_2.noncontinuable	OK	0x00000000	-	 exit=E0001440; vectored(E0001440,flags=1,n=0,record=none) inner(E0001440,flags=1,n=0,record=none) outer(E0001440,flags=11,n=0,record=none)
+q1440.answer.answer_3.noncontinuable	OK	0x00000000	-	 exit=5; vectored(E0001440,flags=1,n=0,record=none) inner(E0001440,flags=1,n=0,record=none) vectored(C0000026,flags=1,n=0,record=E0001440) inner(C0000026,flags=1,n=0,record=E0001440) outer(C0000026,flags=1,n=0,record=E0001440) filter(C0000026,flags=1,n=0,record=E0001440)
+q1440.answer.answer_4.noncontinuable	OK	0x00000000	-	 exit=5; vectored(E0001440,flags=1,n=0,record=none) inner(E0001440,flags=1,n=0,record=none) vectored(C0000026,flags=1,n=0,record=E0001440) inner(C0000026,flags=1,n=0,record=E0001440) outer(C0000026,flags=1,n=0,record=E0001440) filter(C0000026,flags=1,n=0,record=E0001440)
+q1440.answer.answer_5.noncontinuable	OK	0x00000000	-	 exit=5; vectored(E0001440,flags=1,n=0,record=none) inner(E0001440,flags=1,n=0,record=none) vectored(C0000026,flags=1,n=0,record=E0001440) inner(C0000026,flags=1,n=0,record=E0001440) outer(C0000026,flags=1,n=0,record=E0001440) filter(C0000026,flags=1,n=0,record=E0001440)
+q1440.answer.answer_100.noncontinuable	OK	0x00000000	-	 exit=5; vectored(E0001440,flags=1,n=0,record=none) inner(E0001440,flags=1,n=0,record=none) vectored(C0000026,flags=1,n=0,record=E0001440) inner(C0000026,flags=1,n=0,record=E0001440) outer(C0000026,flags=1,n=0,record=E0001440) filter(C0000026,flags=1,n=0,record=E0001440)
+q1440.answer.answer_-1.noncontinuable	OK	0x00000000	-	 exit=5; vectored(E0001440,flags=1,n=0,record=none) inner(E0001440,flags=1,n=0,record=none) vectored(C0000026,flags=1,n=0,record=E0001440) inner(C0000026,flags=1,n=0,record=E0001440) outer(C0000026,flags=1,n=0,record=E0001440) filter(C0000026,flags=1,n=0,record=E0001440)
+q1440.answer.answer_0.noncontinuable	OK	0x00000000	-	 exit=5; vectored(E0001440,flags=1,n=0,record=none) inner(E0001440,flags=1,n=0,record=none) vectored(C0000025,flags=1,n=0,record=E0001440) inner(C0000025,flags=1,n=0,record=E0001440) outer(C0000025,flags=1,n=0,record=E0001440) filter(C0000025,flags=1,n=0,record=E0001440)
+q1440.answer.answer_1.noncontinuable	OK	0x00000000	-	 exit=5; vectored(E0001440,flags=1,n=0,record=none) inner(E0001440,flags=1,n=0,record=none) outer(E0001440,flags=1,n=0,record=none) filter(E0001440,flags=1,n=0,record=none)
+q1440.answer.answer_7.access_violation	OK	0x00000000	-	 exit=5; vectored(C0000005,flags=0,n=2,record=none) inner(C0000005,flags=0,n=2,record=none) vectored(C0000026,flags=1,n=0,record=C0000005) inner(C0000026,flags=1,n=0,record=C0000005) outer(C0000026,flags=1,n=0,record=C0000005) filter(C0000026,flags=1,n=0,record=C0000005)
+q1440.answer.answer_2.access_violation	OK	0x00000000	-	 exit=C0000005; vectored(C0000005,flags=0,n=2,record=none) inner(C0000005,flags=0,n=2,record=none) outer(C0000005,flags=10,n=2,record=none)
+q1440.answer.answer_3.access_violation	OK	0x00000000	-	 exit=5; vectored(C0000005,flags=0,n=2,record=none) inner(C0000005,flags=0,n=2,record=none) vectored(C0000026,flags=1,n=0,record=C0000005) inner(C0000026,flags=1,n=0,record=C0000005) outer(C0000026,flags=1,n=0,record=C0000005) filter(C0000026,flags=1,n=0,record=C0000005)
+q1440.answer.answer_4.access_violation	OK	0x00000000	-	 exit=5; vectored(C0000005,flags=0,n=2,record=none) inner(C0000005,flags=0,n=2,record=none) vectored(C0000026,flags=1,n=0,record=C0000005) inner(C0000026,flags=1,n=0,record=C0000005) outer(C0000026,flags=1,n=0,record=C0000005) filter(C0000026,flags=1,n=0,record=C0000005)
+q1440.answer.answer_5.access_violation	OK	0x00000000	-	 exit=5; vectored(C0000005,flags=0,n=2,record=none) inner(C0000005,flags=0,n=2,record=none) vectored(C0000026,flags=1,n=0,record=C0000005) inner(C0000026,flags=1,n=0,record=C0000005) outer(C0000026,flags=1,n=0,record=C0000005) filter(C0000026,flags=1,n=0,record=C0000005)
+q1440.answer.answer_100.access_violation	OK	0x00000000	-	 exit=5; vectored(C0000005,flags=0,n=2,record=none) inner(C0000005,flags=0,n=2,record=none) vectored(C0000026,flags=1,n=0,record=C0000005) inner(C0000026,flags=1,n=0,record=C0000005) outer(C0000026,flags=1,n=0,record=C0000005) filter(C0000026,flags=1,n=0,record=C0000005)
+q1440.answer.answer_-1.access_violation	OK	0x00000000	-	 exit=5; vectored(C0000005,flags=0,n=2,record=none) inner(C0000005,flags=0,n=2,record=none) vectored(C0000026,flags=1,n=0,record=C0000005) inner(C0000026,flags=1,n=0,record=C0000005) outer(C0000026,flags=1,n=0,record=C0000005) filter(C0000026,flags=1,n=0,record=C0000005)
+q1440.answer.answer_1.access_violation	OK	0x00000000	-	 exit=5; vectored(C0000005,flags=0,n=2,record=none) inner(C0000005,flags=0,n=2,record=none) outer(C0000005,flags=0,n=2,record=none) filter(C0000005,flags=0,n=2,record=none)
+q1440.answer.end	INFO	-	-	starts=1
+q1440.vectored.one_at_the_end	OK	0x00000000	-	first exception: adder old_last added_at_the_end filter continue_handler | second: adder old_last added_at_the_end filter continue_handler
+q1440.vectored.one_at_the_front	OK	0x00000000	-	first exception: adder old_last filter continue_handler | second: added_at_the_front adder old_last filter continue_handler
+q1440.vectored.both	OK	0x00000000	-	first exception: adder old_last added_at_the_end filter continue_handler | second: added_at_the_front adder old_last added_at_the_end filter continue_handler
+q1440.vectored.the_adder_is_the_last_one.one_at_the_end	OK	0x00000000	-	first exception: old_last adder added_at_the_end filter continue_handler | second: old_last adder added_at_the_end filter continue_handler
+q1440.vectored.old_last_removed_by_the_first	OK	0x00000000	-	first exception: adder filter continue_handler | second: adder filter continue_handler
+q1440.vectored.a_continue_handler_added	OK	0x00000000	-	first exception: adder old_last filter continue_handler added_at_the_end | second: adder old_last filter continue_handler added_at_the_end
+q1440.vectored.end	INFO	-	-	starts=2
+q1440.dep.NXCOMPAT.SetProcessDEPPolicy_not_called	OK	0x00000000	-	 exit=0; GetSystemDEPPolicy=3 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4
+q1440.dep.NXCOMPAT.SetProcessDEPPolicy_0	OK	0x00000000	-	 exit=0; GetSystemDEPPolicy=3 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(0)=0/5 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4
+q1440.dep.NXCOMPAT.SetProcessDEPPolicy_1	OK	0x00000000	-	 exit=0; GetSystemDEPPolicy=3 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(1)=0/5 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4
+q1440.dep.NXCOMPAT.SetProcessDEPPolicy_01	OK	0x00000000	-	 exit=0; GetSystemDEPPolicy=3 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(0)=0/5 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(1)=0/5 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4
+q1440.dep.NXCOMPAT.SetProcessDEPPolicy_010	OK	0x00000000	-	 exit=0; GetSystemDEPPolicy=3 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(0)=0/5 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(1)=0/5 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(0)=0/5 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4
+q1440.dep.NXCOMPAT.SetProcessDEPPolicy_2	OK	0x00000000	-	 exit=0; GetSystemDEPPolicy=3 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(2)=0/87 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4
+q1440.dep.NXCOMPAT.SetProcessDEPPolicy_3	OK	0x00000000	-	 exit=0; GetSystemDEPPolicy=3 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(3)=0/5 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4
+q1440.dep.NXCOMPAT.SetProcessDEPPolicy_02	OK	0x00000000	-	 exit=0; GetSystemDEPPolicy=3 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(0)=0/5 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(2)=0/87 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4
+q1440.dep.NXCOMPAT.SetProcessDEPPolicy_4	OK	0x00000000	-	 exit=0; GetSystemDEPPolicy=3 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(4)=0/87 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4
+q1440.dep.without_NXCOMPAT.SetProcessDEPPolicy_not_called	OK	0x00000000	-	 exit=0; GetSystemDEPPolicy=3 GetProcessDEPPolicy=1(1,0)/0 class34=0:0 heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4
+q1440.dep.without_NXCOMPAT.SetProcessDEPPolicy_0	OK	0x00000000	-	 exit=0; GetSystemDEPPolicy=3 GetProcessDEPPolicy=1(1,0)/0 class34=0:0 heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(0)=1/0 GetProcessDEPPolicy=1(0,0)/0 class34=0:32 heap=ran_42/4 stack=ran_42/4 data_of_the_image=ran_42/4 READWRITE=ran_42/4 READONLY=ran_42/2 view=ran_42/4
+q1440.dep.without_NXCOMPAT.SetProcessDEPPolicy_1	OK	0x00000000	-	 exit=0; GetSystemDEPPolicy=3 GetProcessDEPPolicy=1(1,0)/0 class34=0:0 heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(1)=1/0 GetProcessDEPPolicy=1(1,1)/0 class34=0:9 heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4
+q1440.dep.without_NXCOMPAT.SetProcessDEPPolicy_01	OK	0x00000000	-	 exit=0; GetSystemDEPPolicy=3 GetProcessDEPPolicy=1(1,0)/0 class34=0:0 heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(0)=1/0 GetProcessDEPPolicy=1(0,0)/0 class34=0:32 heap=ran_42/4 stack=ran_42/4 data_of_the_image=ran_42/4 READWRITE=ran_42/4 READONLY=ran_42/2 view=ran_42/4 | SetProcessDEPPolicy(1)=1/0 GetProcessDEPPolicy=1(1,1)/0 class34=0:39 heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4
+q1440.dep.without_NXCOMPAT.SetProcessDEPPolicy_010	OK	0x00000000	-	 exit=0; GetSystemDEPPolicy=3 GetProcessDEPPolicy=1(1,0)/0 class34=0:0 heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(0)=1/0 GetProcessDEPPolicy=1(0,0)/0 class34=0:32 heap=ran_42/4 stack=ran_42/4 data_of_the_image=ran_42/4 READWRITE=ran_42/4 READONLY=ran_42/2 view=ran_42/4 | SetProcessDEPPolicy(1)=1/0 GetProcessDEPPolicy=1(1,1)/0 class34=0:39 heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(0)=0/5 GetProcessDEPPolicy=1(1,1)/0 class34=0:39 heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4
+q1440.dep.without_NXCOMPAT.SetProcessDEPPolicy_2	OK	0x00000000	-	 exit=0; GetSystemDEPPolicy=3 GetProcessDEPPolicy=1(1,0)/0 class34=0:0 heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(2)=0/87 GetProcessDEPPolicy=1(1,0)/0 class34=0:0 heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4
+q1440.dep.without_NXCOMPAT.SetProcessDEPPolicy_3	OK	0x00000000	-	 exit=0; GetSystemDEPPolicy=3 GetProcessDEPPolicy=1(1,0)/0 class34=0:0 heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(3)=1/0 GetProcessDEPPolicy=1(3,1)/0 class34=0:D heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4
+q1440.dep.without_NXCOMPAT.SetProcessDEPPolicy_02	OK	0x00000000	-	 exit=0; GetSystemDEPPolicy=3 GetProcessDEPPolicy=1(1,0)/0 class34=0:0 heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(0)=1/0 GetProcessDEPPolicy=1(0,0)/0 class34=0:32 heap=ran_42/4 stack=ran_42/4 data_of_the_image=ran_42/4 READWRITE=ran_42/4 READONLY=ran_42/2 view=ran_42/4 | SetProcessDEPPolicy(2)=0/87 GetProcessDEPPolicy=1(0,0)/0 class34=0:32 heap=ran_42/4 stack=ran_42/4 data_of_the_image=ran_42/4 READWRITE=ran_42/4 READONLY=ran_42/2 view=ran_42/4
+q1440.dep.without_NXCOMPAT.SetProcessDEPPolicy_4	OK	0x00000000	-	 exit=0; GetSystemDEPPolicy=3 GetProcessDEPPolicy=1(1,0)/0 class34=0:0 heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4 | SetProcessDEPPolicy(4)=0/87 GetProcessDEPPolicy=1(1,0)/0 class34=0:0 heap=C0000005,8/4 stack=C0000005,8/4 data_of_the_image=C0000005,8/4 READWRITE=C0000005,8/4 READONLY=C0000005,8/2 view=C0000005,8/4
+q1440.dep.end	INFO	-	-	starts=1
+q1440.closed.page_NOACCESS.E0001440.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1; time=short
+q1440.closed.page_NOACCESS.E0001440.vectored_handler_counts	OK	0x00000000	-	 exit=C0000005; dep=3,1; calls=00340 code=C0000005 used_stack_KB=01017 time=short
+q1440.closed.page_NOACCESS.access_violation.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1; time=short
+q1440.closed.page_NOACCESS.access_violation.vectored_handler_counts	OK	0x00000000	-	 exit=C0000005; dep=3,1; calls=00340 code=C0000005 used_stack_KB=01017 time=short
+q1440.closed.page_NOACCESS.int3.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1; time=short
+q1440.closed.page_NOACCESS.int3.vectored_handler_counts	OK	0x00000000	-	 exit=C0000005; dep=3,1; calls=00340 code=C0000005 used_stack_KB=01017 time=short
+q1440.closed.page_READONLY.E0001440.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1; time=short
+q1440.closed.page_READONLY.E0001440.vectored_handler_counts	OK	0x00000000	-	 exit=C0000005; dep=3,1; calls=00340 code=C0000005 used_stack_KB=01017 time=short
+q1440.closed.page_READONLY.access_violation.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1; time=short
+q1440.closed.page_READONLY.access_violation.vectored_handler_counts	OK	0x00000000	-	 exit=C0000005; dep=3,1; calls=00340 code=C0000005 used_stack_KB=01017 time=short
+q1440.closed.page_READONLY.int3.no_vectored_handler	OK	0x00000000	-	 exit=C0000005; dep=3,1; time=short
+q1440.closed.page_READONLY.int3.vectored_handler_counts	OK	0x00000000	-	 exit=C0000005; dep=3,1; calls=00340 code=C0000005 used_stack_KB=01017 time=short
+q1440.closed.page_open.E0001440.no_vectored_handler	OK	0x00000000	-	 exit=5; dep=3,1; good(E0001440,0) filter(E0001440,0) hits=1 time=short
+q1440.closed.page_open.E0001440.vectored_handler_counts	OK	0x00000000	-	 exit=5; dep=3,1; calls=00001 code=E0001440 used_stack_KB=00003 good(E0001440,0) filter(E0001440,0) hits=1 time=short
+q1440.closed.page_open.access_violation.no_vectored_handler	OK	0x00000000	-	 exit=5; dep=3,1; good(C0000005,0) filter(C0000005,0) hits=1 time=short
+q1440.closed.page_open.access_violation.vectored_handler_counts	OK	0x00000000	-	 exit=5; dep=3,1; calls=00001 code=C0000005 used_stack_KB=00003 good(C0000005,0) filter(C0000005,0) hits=1 time=short
+q1440.closed.page_open.int3.no_vectored_handler	OK	0x00000000	-	 exit=5; dep=3,1; good(80000003,0) filter(80000003,0) hits=1 time=short
+q1440.closed.page_open.int3.vectored_handler_counts	OK	0x00000000	-	 exit=5; dep=3,1; calls=00001 code=80000003 used_stack_KB=00003 good(80000003,0) filter(80000003,0) hits=1 time=short
+q1440.closed.end	INFO	-	-	starts=1
+q1440.names.what_is_there	OK	0x00000000	-	 [.] [..] [a.b. ] [both] [both ] [both.] [d ] [dot.] [dots..] [e.] [sp ] [sp2  ] [sub]
+q1440.names.plain.[sp ]#0	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.plain.[sp]#1	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.plain.[dot.]#2	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.plain.[dot]#3	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.plain.[sp2  ]#4	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.plain.[sp2 ]#5	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.plain.[dots..]#6	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.plain.[dots.]#7	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.plain.[dots]#8	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.plain.[a.b. ]#9	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.plain.[a.b.]#10	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.plain.[a.b]#11	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.plain.[both]#12	OK	0x00000000	-	 FindFirstFileW=[both] GetFileAttributesW=ok CreateFileW=[both]
+q1440.names.plain.[both ]#13	OK	0x00000000	-	 FindFirstFileW=[both] GetFileAttributesW=ok CreateFileW=[both]
+q1440.names.plain.[both.]#14	OK	0x00000000	-	 FindFirstFileW=[both] GetFileAttributesW=ok CreateFileW=[both]
+q1440.names.plain.[both. ]#15	OK	0x00000000	-	 FindFirstFileW=[both] GetFileAttributesW=ok CreateFileW=[both]
+q1440.names.plain.[d ]#16	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.plain.[d ]#17	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.plain.[d \in]#18	OK	0x00000000	-	 FindFirstFileW=[in] GetFileAttributesW=ok CreateFileW=[in]
+q1440.names.plain.[e.\in]#19	OK	0x00000000	-	 FindFirstFileW=3 GetFileAttributesW=3 CreateFileW=3
+q1440.names.plain.[d \.]#20	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.plain.[e.\*]#21	OK	0x00000000	-	 FindFirstFileW=3 GetFileAttributesW=3 CreateFileW=3
+q1440.names.plain.[d \*]#22	OK	0x00000000	-	 FindFirstFileW=[.] GetFileAttributesW=123 CreateFileW=123
+q1440.names.plain.[sp*]#23	OK	0x00000000	-	 FindFirstFileW=[sp ] GetFileAttributesW=123 CreateFileW=123
+q1440.names.plain.[sp? ]#24	OK	0x00000000	-	 FindFirstFileW=[sp ] GetFileAttributesW=123 CreateFileW=123
+q1440.names.plain.[dot.*]#25	OK	0x00000000	-	 FindFirstFileW=[dot.] GetFileAttributesW=123 CreateFileW=123
+q1440.names.plain.[do*.]#26	OK	0x00000000	-	 FindFirstFileW=[dot.] GetFileAttributesW=123 CreateFileW=123
+q1440.names.plain.[*.]#27	OK	0x00000000	-	 FindFirstFileW=[.] GetFileAttributesW=123 CreateFileW=123
+q1440.names.plain.[* ]#28	OK	0x00000000	-	 FindFirstFileW=[.] GetFileAttributesW=123 CreateFileW=123
+q1440.names.plain.[sub\..]#29	OK	0x00000000	-	 FindFirstFileW=[n30] GetFileAttributesW=ok CreateFileW=[n30]
+q1440.names.plain.[sub\.]#30	OK	0x00000000	-	 FindFirstFileW=[sub] GetFileAttributesW=ok CreateFileW=[sub]
+q1440.names.plain.[sub/in]#31	OK	0x00000000	-	 FindFirstFileW=[in] GetFileAttributesW=ok CreateFileW=[in]
+q1440.names.plain.[sub\]#32	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=ok CreateFileW=[sub]
+q1440.names.plain.[.]#33	OK	0x00000000	-	 FindFirstFileW=[n30] GetFileAttributesW=ok CreateFileW=[n30]
+q1440.names.behind_\\?\.[sp ]#0	OK	0x00000000	-	 FindFirstFileW=[sp ] GetFileAttributesW=ok CreateFileW=[sp ]
+q1440.names.behind_\\?\.[sp]#1	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.behind_\\?\.[dot.]#2	OK	0x00000000	-	 FindFirstFileW=[dot.] GetFileAttributesW=ok CreateFileW=[dot.]
+q1440.names.behind_\\?\.[dot]#3	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.behind_\\?\.[sp2  ]#4	OK	0x00000000	-	 FindFirstFileW=[sp2  ] GetFileAttributesW=ok CreateFileW=[sp2  ]
+q1440.names.behind_\\?\.[sp2 ]#5	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.behind_\\?\.[dots..]#6	OK	0x00000000	-	 FindFirstFileW=[dots..] GetFileAttributesW=ok CreateFileW=[dots..]
+q1440.names.behind_\\?\.[dots.]#7	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.behind_\\?\.[dots]#8	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.behind_\\?\.[a.b. ]#9	OK	0x00000000	-	 FindFirstFileW=[a.b. ] GetFileAttributesW=ok CreateFileW=[a.b. ]
+q1440.names.behind_\\?\.[a.b.]#10	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.behind_\\?\.[a.b]#11	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.behind_\\?\.[both]#12	OK	0x00000000	-	 FindFirstFileW=[both] GetFileAttributesW=ok CreateFileW=[both]
+q1440.names.behind_\\?\.[both ]#13	OK	0x00000000	-	 FindFirstFileW=[both ] GetFileAttributesW=ok CreateFileW=[both ]
+q1440.names.behind_\\?\.[both.]#14	OK	0x00000000	-	 FindFirstFileW=[both.] GetFileAttributesW=ok CreateFileW=[both.]
+q1440.names.behind_\\?\.[both. ]#15	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=2 CreateFileW=2
+q1440.names.behind_\\?\.[d ]#16	OK	0x00000000	-	 FindFirstFileW=[d ] GetFileAttributesW=ok CreateFileW=[d ]
+q1440.names.behind_\\?\.[d ]#17	OK	0x00000000	-	 FindFirstFileW=[d ] GetFileAttributesW=ok CreateFileW=[d ]
+q1440.names.behind_\\?\.[d \in]#18	OK	0x00000000	-	 FindFirstFileW=[in] GetFileAttributesW=ok CreateFileW=[in]
+q1440.names.behind_\\?\.[e.\in]#19	OK	0x00000000	-	 FindFirstFileW=[in] GetFileAttributesW=ok CreateFileW=[in]
+q1440.names.behind_\\?\.[d \.]#20	OK	0x00000000	-	 FindFirstFileW=123 GetFileAttributesW=123 CreateFileW=123
+q1440.names.behind_\\?\.[e.\*]#21	OK	0x00000000	-	 FindFirstFileW=[.] GetFileAttributesW=123 CreateFileW=123
+q1440.names.behind_\\?\.[d \*]#22	OK	0x00000000	-	 FindFirstFileW=[.] GetFileAttributesW=123 CreateFileW=123
+q1440.names.behind_\\?\.[sp*]#23	OK	0x00000000	-	 FindFirstFileW=[sp ] GetFileAttributesW=123 CreateFileW=123
+q1440.names.behind_\\?\.[sp? ]#24	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=123 CreateFileW=123
+q1440.names.behind_\\?\.[dot.*]#25	OK	0x00000000	-	 FindFirstFileW=[dot.] GetFileAttributesW=123 CreateFileW=123
+q1440.names.behind_\\?\.[do*.]#26	OK	0x00000000	-	 FindFirstFileW=[dot.] GetFileAttributesW=123 CreateFileW=123
+q1440.names.behind_\\?\.[*.]#27	OK	0x00000000	-	 FindFirstFileW=[.] GetFileAttributesW=123 CreateFileW=123
+q1440.names.behind_\\?\.[* ]#28	OK	0x00000000	-	 FindFirstFileW=[a.b. ] GetFileAttributesW=123 CreateFileW=123
+q1440.names.behind_\\?\.[sub\..]#29	OK	0x00000000	-	 FindFirstFileW=123 GetFileAttributesW=123 CreateFileW=123
+q1440.names.behind_\\?\.[sub\.]#30	OK	0x00000000	-	 FindFirstFileW=123 GetFileAttributesW=123 CreateFileW=123
+q1440.names.behind_\\?\.[sub/in]#31	OK	0x00000000	-	 FindFirstFileW=123 GetFileAttributesW=123 CreateFileW=123
+q1440.names.behind_\\?\.[sub\]#32	OK	0x00000000	-	 FindFirstFileW=2 GetFileAttributesW=ok CreateFileW=[sub]
+q1440.names.behind_\\?\.[.]#33	OK	0x00000000	-	 FindFirstFileW=123 GetFileAttributesW=123 CreateFileW=123
+q1440.names.GetFullPathNameW_then.0	OK	0x00000000	-	[Titania]
+q1440.names.GetFullPathNameW_then.1	OK	0x00000000	-	[Titania]
+q1440.names.clean	OK	0x00000000	-	 1 1 1 1 1 1 1 1 1 1
+q1440.names.end	INFO	-	-	starts=1
+q1440.deep.the_last_length.parts_of_100	OK	0x00000000	-	length=32686 (the start 63) then error=3
+q1440.deep.the_last_length.parts_of_10	OK	0x00000000	-	length=32741 (the start 63) then error=123
+q1440.deep.the_last_length.parts_of_1	OK	0x00000000	-	length=32747 (the start 63) then error=123
+q1440.deep.CreateFileW_in_the_last	OK	0x00000000	-	 32748:error 123 32749:error 123 32750:error 123 32751:error 123 32752:error 123 32753:error 123 32754:error 123 32755:error 123 32756:error 123 32757:error 123 32758:error 123
+q1440.deep.length_5000.calls	OK	0x00000000	-	length=5012 FindFirstFileW=found GetFileAttributesW=10 CreateFileW=1 GetFinalPathNameByHandleW=another with_100=another SetCurrentDirectoryW=0/206 without_\\?\=0/206 GetShortPathNameW=1/0 GetFullPathNameW=the_same_length GetFileAttributesW_without_\\?\=FFFFFFFF/3 CreateFileW_without=0/3
+q1440.deep.removed	OK	0x00000000	-	1
+q1440.deep.end	INFO	-	-	starts=1
+q1440.full.[c:\...\a]	OK	0x00000000	-	8 [c:\...\a] file=[a] Rtl=16 [c:\...\a]
+q1440.full.[c:\a..\b]	OK	0x00000000	-	8 [c:\a..\b] file=[b] Rtl=16 [c:\a..\b]
+q1440.full.[c:\a.\b]	OK	0x00000000	-	6 [c:\a\b] file=[b] Rtl=12 [c:\a\b]
+q1440.full.[c:\....]	OK	0x00000000	-	3 [c:\] file=[NULL] Rtl=6 [c:\]
+q1440.full.[c:\...]	OK	0x00000000	-	3 [c:\] file=[NULL] Rtl=6 [c:\]
+q1440.full.[c:\a...]	OK	0x00000000	-	4 [c:\a] file=[a] Rtl=8 [c:\a]
+q1440.full.[c:\a. .]	OK	0x00000000	-	4 [c:\a] file=[a] Rtl=8 [c:\a]
+q1440.full.[c:\a .\b]	OK	0x00000000	-	7 [c:\a \b] file=[b] Rtl=14 [c:\a \b]
+q1440.full.[c:\a \b]	OK	0x00000000	-	7 [c:\a \b] file=[b] Rtl=14 [c:\a \b]
+q1440.full.[c:\ .\b]	OK	0x00000000	-	6 [c:\ \b] file=[b] Rtl=12 [c:\ \b]
+q1440.full.[c:\. \b]	OK	0x00000000	-	7 [c:\. \b] file=[b] Rtl=14 [c:\. \b]
+q1440.full.[c:\.. \b]	OK	0x00000000	-	8 [c:\.. \b] file=[b] Rtl=16 [c:\.. \b]
+q1440.full.[c:\x\.. \b]	OK	0x00000000	-	10 [c:\x\.. \b] file=[b] Rtl=20 [c:\x\.. \b]
+q1440.full.[c:\x\...\b]	OK	0x00000000	-	10 [c:\x\...\b] file=[b] Rtl=20 [c:\x\...\b]
+q1440.full.[c:\x\....\..\b]	OK	0x00000000	-	6 [c:\x\b] file=[b] Rtl=12 [c:\x\b]
+q1440.full.[c:\x\..a\b]	OK	0x00000000	-	10 [c:\x\..a\b] file=[b] Rtl=20 [c:\x\..a\b]
+q1440.full.[c:\x\.a.\b]	OK	0x00000000	-	9 [c:\x\.a\b] file=[b] Rtl=18 [c:\x\.a\b]
+q1440.full.[c:\a.\b.\c.]	OK	0x00000000	-	8 [c:\a\b\c] file=[c] Rtl=16 [c:\a\b\c]
+q1440.full.[c:\a.\]	OK	0x00000000	-	5 [c:\a\] file=[NULL] Rtl=10 [c:\a\]
+q1440.full.[c:\a..\]	OK	0x00000000	-	7 [c:\a..\] file=[NULL] Rtl=14 [c:\a..\]
+q1440.full.[\\s\h.\a.\b]	OK	0x00000000	-	10 [\\s\h.\a\b] file=[b] Rtl=20 [\\s\h.\a\b]
+q1440.full.[\\?\c:\a.\b.]	OK	0x00000000	-	10 [\\?\c:\a\b] file=[b] Rtl=20 [\\?\c:\a\b]
+q1440.full.[\\.\c:\a.\b.]	OK	0x00000000	-	10 [\\.\c:\a\b] file=[b] Rtl=20 [\\.\c:\a\b]
+q1440.full.[\\?\c:\x\..\b]	OK	0x00000000	-	8 [\\?\c:\b] file=[b] Rtl=16 [\\?\c:\b]
+q1440.full.[c:/a./b]	OK	0x00000000	-	6 [c:\a\b] file=[b] Rtl=12 [c:\a\b]
+q1440.full.[c:a.\b.]	OK	0x00000000	-	14 [C:\Windows\a\b] file=[b] Rtl=28 [C:\Windows\a\b]
+q1440.full.[c:\x\. ]	OK	0x00000000	-	5 [c:\x\] file=[NULL] Rtl=10 [c:\x\]
+q1440.full.[c:\x\.. ]	OK	0x00000000	-	5 [c:\x\] file=[NULL] Rtl=10 [c:\x\]
+q1440.full.[c:\a:b.\c]	OK	0x00000000	-	8 [c:\a:b\c] file=[c] Rtl=16 [c:\a:b\c]
+q1440.full.[c:\..]	OK	0x00000000	-	3 [c:\] file=[NULL] Rtl=6 [c:\]
+q1440.full.[c:\...\..]	OK	0x00000000	-	3 [c:\] file=[NULL] Rtl=6 [c:\]
+q1440.full.[c:\ \b]	OK	0x00000000	-	6 [c:\ \b] file=[b] Rtl=12 [c:\ \b]
+q1440.full.[c:\   ]	OK	0x00000000	-	3 [c:\] file=[NULL] Rtl=6 [c:\]
+q1440.full.[c:\x\ ]	OK	0x00000000	-	5 [c:\x\] file=[NULL] Rtl=10 [c:\x\]
+q1440.full.end	INFO	-	-	starts=1
+q1440.reset.reserved.type_80000	OK	0x00000000	-	the_address/kept afterwards state=2000 protect=0
+q1440.reset.reserved.type_1000000	OK	0x00000000	-	NULL/170 afterwards state=2000 protect=0
+q1440.reset.reserved.type_81000	OK	0x00000000	-	NULL/87 afterwards state=2000 protect=0
+q1440.reset.reserved.type_180000	OK	0x00000000	-	NULL/87 afterwards state=2000 protect=0
+q1440.reset.committed.type_80000	OK	0x00000000	-	the_address/kept afterwards state=1000 protect=4
+q1440.reset.committed.type_1000000	OK	0x00000000	-	NULL/170 afterwards state=1000 protect=4
+q1440.reset.committed.type_81000	OK	0x00000000	-	NULL/87 afterwards state=1000 protect=4
+q1440.reset.committed.type_180000	OK	0x00000000	-	NULL/87 afterwards state=1000 protect=4
+q1440.reset.half_committed.type_80000	OK	0x00000000	-	the_address/kept afterwards state=1000 protect=4
+q1440.reset.half_committed.type_1000000	OK	0x00000000	-	NULL/170 afterwards state=1000 protect=4
+q1440.reset.half_committed.type_81000	OK	0x00000000	-	NULL/87 afterwards state=1000 protect=4
+q1440.reset.half_committed.type_180000	OK	0x00000000	-	NULL/87 afterwards state=1000 protect=4
+q1440.reset.free.type_80000	OK	0x00000000	-	NULL/487 afterwards state=10000 protect=0
+q1440.reset.free.type_1000000	OK	0x00000000	-	NULL/487 afterwards state=10000 protect=0
+q1440.reset.free.type_81000	OK	0x00000000	-	NULL/87 afterwards state=10000 protect=0
+q1440.reset.free.type_180000	OK	0x00000000	-	NULL/87 afterwards state=10000 protect=0
+q1440.reset.a_size_beyond_the_block.type_80000	OK	0x00000000	-	NULL/487 afterwards state=1000 protect=4
+q1440.reset.a_size_beyond_the_block.type_1000000	OK	0x00000000	-	NULL/487 afterwards state=1000 protect=4
+q1440.reset.a_size_beyond_the_block.type_81000	OK	0x00000000	-	NULL/87 afterwards state=1000 protect=4
+q1440.reset.a_size_beyond_the_block.type_180000	OK	0x00000000	-	NULL/87 afterwards state=1000 protect=4
+q1440.reset.NOACCESS.type_80000	OK	0x00000000	-	the_address/kept afterwards state=1000 protect=1
+q1440.reset.NOACCESS.type_1000000	OK	0x00000000	-	NULL/170 afterwards state=1000 protect=1
+q1440.reset.NOACCESS.type_81000	OK	0x00000000	-	NULL/87 afterwards state=1000 protect=1
+q1440.reset.NOACCESS.type_180000	OK	0x00000000	-	NULL/87 afterwards state=1000 protect=1
+q1440.reset.READONLY.type_80000	OK	0x00000000	-	the_address/kept afterwards state=1000 protect=2
+q1440.reset.READONLY.type_1000000	OK	0x00000000	-	NULL/170 afterwards state=1000 protect=2
+q1440.reset.READONLY.type_81000	OK	0x00000000	-	NULL/87 afterwards state=1000 protect=2
+q1440.reset.READONLY.type_180000	OK	0x00000000	-	NULL/87 afterwards state=1000 protect=2
+q1440.reset.GUARD.type_80000	OK	0x00000000	-	the_address/kept afterwards state=1000 protect=104
+q1440.reset.GUARD.type_1000000	OK	0x00000000	-	NULL/170 afterwards state=1000 protect=104
+q1440.reset.GUARD.type_81000	OK	0x00000000	-	NULL/87 afterwards state=1000 protect=104
+q1440.reset.GUARD.type_180000	OK	0x00000000	-	NULL/87 afterwards state=1000 protect=104
+q1440.reset.image.type_80000	OK	0x00000000	-	NULL/1224 afterwards state=1000 protect=2
+q1440.reset.image.type_1000000	OK	0x00000000	-	NULL/1224 afterwards state=1000 protect=2
+q1440.reset.image.type_81000	OK	0x00000000	-	NULL/87 afterwards state=1000 protect=2
+q1440.reset.image.type_180000	OK	0x00000000	-	NULL/87 afterwards state=1000 protect=2
+q1440.reset.reserved.NtAllocateVirtualMemory.type_80000	OK	0x00000000	-	00000000 size=4000 afterwards state=2000 protect=0
+q1440.reset.reserved.NtAllocateVirtualMemory.type_1000000	OK	0x00000000	-	C0000434 size=4000 afterwards state=2000 protect=0
+q1440.reset.reserved.NtAllocateVirtualMemory.type_81000	OK	0x00000000	-	C000000D size=4000 afterwards state=2000 protect=0
+q1440.reset.reserved.NtAllocateVirtualMemory.type_180000	OK	0x00000000	-	C000000D size=4000 afterwards state=2000 protect=0
+q1440.reset.decommitted.type_80000	OK	0x00000000	-	the_address/kept afterwards state=2000 protect=0
+q1440.reset.decommitted.type_1000000	OK	0x00000000	-	NULL/170 afterwards state=2000 protect=0
+q1440.reset.decommitted.type_81000	OK	0x00000000	-	NULL/87 afterwards state=2000 protect=0
+q1440.reset.decommitted.type_180000	OK	0x00000000	-	NULL/87 afterwards state=2000 protect=0
+q1440.reset.end	INFO	-	-	starts=1

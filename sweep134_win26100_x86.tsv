@@ -1,0 +1,36 @@
+#oracle v2 suite=q1440media3 ptr=4 groups=2
+q1440.media3.setup	INFO	-	-	MFStartup=00000000
+q1440.media3.IMFTransform_SetInputType.noaccess.VideoProcessor.NV12	EXC:C0000005	-	-	returned next_call=HANGS FFFFFFFF
+q1440.media3.IMFTransform_SetInputType.noaccess.ColorConvert.NV12	EXC:C0000005	-	-	returned next_call=00000000
+q1440.media3.IMFTransform_SetInputType.noaccess.H264_decoder	EXC:C0000005	-	-	returned next_call=00000000
+q1440.media3.IMFTransform_SetInputType.noaccess.Resampler.PCM	EXC:C0000005	-	-	returned next_call=00000000
+q1440.media3.IMFTransform_SetInputType.noaccess.MP3_decoder	EXC:C0000005	-	-	returned next_call=C00D36B4
+q1440.media3.IMFTransform_SetInputType.null.VideoProcessor.NV12	OK	0x00000000	-	returned next_call=00000000
+q1440.media3.IMFTransform_SetInputType.null.ColorConvert.NV12	OK	0x00000000	-	returned next_call=00000000
+q1440.media3.IMFTransform_SetInputType.null.H264_decoder	OK	0x00000000	-	returned next_call=00000000
+q1440.media3.IMFTransform_SetInputType.null.Resampler.PCM	OK	0x00000000	-	returned next_call=00000000
+q1440.media3.IMFTransform_SetInputType.null.MP3_decoder	OK	0x00000000	-	returned next_call=C00D36B4
+q1440.media3.IMFTransform_SetOutputType.noaccess.VideoProcessor.NV12	EXC:C0000005	-	-	returned next_call=HANGS FFFFFFFF
+q1440.media3.IMFTransform_SetOutputType.noaccess.ColorConvert.NV12	EXC:C0000005	-	-	returned next_call=00000000
+q1440.media3.IMFTransform_SetOutputType.noaccess.H264_decoder	EXC:C0000005	-	-	returned next_call=HANGS FFFFFFFF
+q1440.media3.IMFTransform_SetOutputType.noaccess.Resampler.PCM	EXC:C0000005	-	-	returned next_call=00000000
+q1440.media3.IMFTransform_SetOutputType.noaccess.MP3_decoder	EXC:C0000005	-	-	returned next_call=C00D36B4
+q1440.media3.IMFSinkWriter_SetInputMediaType.noaccess	EXC:C0000005	-	-	returned next_call=HANGS FFFFFFFF
+q1440.media3.IMFSinkWriter_SetInputMediaType.null	OK	0x80070057	-	returned next_call=C00D36B2
+q1440.media3.IMFSinkWriter_WriteSample.noaccess	EXC:C0000005	-	-	returned next_call=HANGS FFFFFFFF
+q1440.media3.IMFSinkWriter_WriteSample.null	OK	0x80070057	-	returned next_call=00000000
+q1440.media3.IMFSinkWriter_GetStatistics.noaccess	EXC:C0000005	-	-	returned next_call=HANGS FFFFFFFF
+q1440.media3.IMFSinkWriter_GetStatistics.null	OK	0x80004003	-	returned next_call=00000000
+q1440.media3.end	INFO	-	-	starts=22
+q1440.avrt.AvSetMmMaxThreadCharacteristicsW.Pro_Audio_and_Games.index_0	OK	1	kept	first_handle=0 index_before=0 index_after=changed AvRevert=1/DEADBEEF
+q1440.avrt.AvSetMmMaxThreadCharacteristicsW.Pro_Audio_and_Games.valid_index_of_another_thread	OK	1	kept	first_handle=1 index_before=set index_after=same AvRevert=1/DEADBEEF
+q1440.avrt.AvSetMmMaxThreadCharacteristicsW.second_task_null	OK	1	kept	first_handle=0 index_before=0 index_after=changed AvRevert=1/DEADBEEF
+q1440.avrt.AvSetMmMaxThreadCharacteristicsW.second_task_unknown	OK	0	1550	first_handle=0 index_before=0 index_after=same AvRevert=-1/DEADBEEF
+q1440.avrt.AvSetMmMaxThreadCharacteristicsW.first_task_unknown	OK	0	1550	first_handle=0 index_before=0 index_after=same AvRevert=-1/DEADBEEF
+q1440.avrt.AvSetMmMaxThreadCharacteristicsW.both_unknown	OK	0	1550	first_handle=0 index_before=0 index_after=same AvRevert=-1/DEADBEEF
+q1440.avrt.AvSetMmMaxThreadCharacteristicsW.same_task_twice	OK	1	kept	first_handle=0 index_before=0 index_after=changed AvRevert=1/DEADBEEF
+q1440.avrt.AvSetMmMaxThreadCharacteristicsW.index_null	EXC:C0000005	-	-	first_handle=0 index_before=0 index_after=same AvRevert=0/6
+q1440.avrt.AvSetMmMaxThreadCharacteristicsW.after_AvSetMmThreadCharacteristics	OK	0	1551	first_handle=1 index_before=set index_after=same AvRevert=-1/DEADBEEF
+q1440.avrt.AvSetMmMaxThreadCharacteristicsW.twice	OK	0	1552	first_handle=1 index_before=set index_after=same AvRevert=-1/DEADBEEF
+q1440.avrt.AvSetMmMaxThreadCharacteristicsW.valid_index_after_revert	OK	0	1551	first_handle=1 index_before=set index_after=same AvRevert=-1/DEADBEEF
+q1440.avrt.end	INFO	-	-	starts=12

@@ -1,0 +1,9 @@
+q1440.full.exfat_small.copy @C\*.bin .
+q1440.full.exfat_small.copy /b @C\big.bin+@C\big.bin new
+q1440.full.exfat_small.robocopy @C . big.bin /r:0 /w:0 /njh /njs /ndl /np
+q1440.full.ntfs_small.copy @C\*.bin .
+q1440.full.ntfs_small.copy /b @C\big.bin+@C\big.bin new
+q1440.full.ntfs_small.dir /s %windir%\Logs %windir%\Fonts %windir%\INF>new
+q1440.full.ntfs_small.robocopy @C . big.bin /r:0 /w:0 /njh /njs /ndl /np
+q1440.full.ntfs_small.type big.bin>new
+q1440.setup.setup

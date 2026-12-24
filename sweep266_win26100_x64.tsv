@@ -1,0 +1,8 @@
+#oracle v2 suite=q1440cxx ptr=8 groups=1
+q1440.cxx.msvceh32	OK	0x00000001	-	exit_code=1 printed: FAIL eha line 215: code == 41 || (!builtin && code == 0xC0000409)/  translator-unhandled child exit code 3221226505/FAIL eha line 254: cu_dtors == 1/2 failures/
+q1440.cxx.cxxeh64_fh3	OK	0x00000001	-	exit_code=1 printed: FAIL eha line 63: col_b == 1 && col_a == 2 && col_mid == 1 && col_caught == 0/1 failures/
+q1440.cxx.cxxeh64_fh3.noexcept	OK	0xE06D7363	-	exit_code=3765269347 printed: UNHANDLED code=E06D7363 flags=1 last_check_begun=line_0 place=elsewhere+0/
+q1440.cxx.cxxeh64_fh3.dtorthrow	OK	0x00000003	-	exit_code=3 printed: CXXEH64 TERMINATE 1/
+q1440.cxx.cxxeh64_fh3.sehdtorthrow	OK	0x00000003	-	exit_code=3 printed: CXXEH64 TERMINATE 0/
+q1440.cxx.cxxeh64_fh3.nesteddtorthrow	OK	0x00000003	-	exit_code=3 printed: CXXEH64 TERMINATE 2/
+q1440.cxx.end	INFO	-	-	starts=1

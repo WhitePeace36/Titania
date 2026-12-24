@@ -1,0 +1,226 @@
+#oracle v2 suite=q1440parse ptr=4 groups=5
+q1440.acp.none	OK	0x00000000	-	GetACP=1252 GetOEMCP=437 CP_ACP=1/1252 CP_OEMCP=1/437 82A0C3A9=4:201A 00A0 00C3 00A9 3042 E9=2:3FE9
+q1440.acp.UTF-8	OK	0x00000000	-	GetACP=1252 GetOEMCP=437 CP_ACP=1/1252 CP_OEMCP=1/437 82A0C3A9=4:201A 00A0 00C3 00A9 3042 E9=2:3FE9
+q1440.acp.UTF-8.UTF-16_file	OK	0x00000000	-	GetACP=1252 GetOEMCP=437 CP_ACP=1/1252 CP_OEMCP=1/437 82A0C3A9=4:201A 00A0 00C3 00A9 3042 E9=2:3FE9
+q1440.acp.utf-8_small	OK	0x00000000	-	GetACP=1252 GetOEMCP=437 CP_ACP=1/1252 CP_OEMCP=1/437 82A0C3A9=4:201A 00A0 00C3 00A9 3042 E9=2:3FE9
+q1440.acp.UTF-8_with_blanks	OK	0x00000000	-	GetACP=1252 GetOEMCP=437 CP_ACP=1/1252 CP_OEMCP=1/437 82A0C3A9=4:201A 00A0 00C3 00A9 3042 E9=2:3FE9
+q1440.acp.UTF-8_in_a_comment	OK	0x00000000	-	GetACP=1252 GetOEMCP=437 CP_ACP=1/1252 CP_OEMCP=1/437 82A0C3A9=4:201A 00A0 00C3 00A9 3042 E9=2:3FE9
+q1440.acp.ja-JP	OK	0x00000000	-	GetACP=1252 GetOEMCP=437 CP_ACP=1/1252 CP_OEMCP=1/437 82A0C3A9=4:201A 00A0 00C3 00A9 3042 E9=2:3FE9
+q1440.acp.ja	OK	0x00000000	-	GetACP=1252 GetOEMCP=437 CP_ACP=1/1252 CP_OEMCP=1/437 82A0C3A9=4:201A 00A0 00C3 00A9 3042 E9=2:3FE9
+q1440.acp.de-DE	OK	0x00000000	-	GetACP=1252 GetOEMCP=437 CP_ACP=1/1252 CP_OEMCP=1/437 82A0C3A9=4:201A 00A0 00C3 00A9 3042 E9=2:3FE9
+q1440.acp.ru-RU	OK	0x00000000	-	GetACP=1252 GetOEMCP=437 CP_ACP=1/1252 CP_OEMCP=1/437 82A0C3A9=4:201A 00A0 00C3 00A9 3042 E9=2:3FE9
+q1440.acp.hi-IN	OK	0x00000000	-	GetACP=1252 GetOEMCP=437 CP_ACP=1/1252 CP_OEMCP=1/437 82A0C3A9=4:201A 00A0 00C3 00A9 3042 E9=2:3FE9
+q1440.acp.Legacy	OK	0x00000000	-	GetACP=1252 GetOEMCP=437 CP_ACP=1/1252 CP_OEMCP=1/437 82A0C3A9=4:201A 00A0 00C3 00A9 3042 E9=2:3FE9
+q1440.acp.xx-YY	OK	0x00000000	-	GetACP=1252 GetOEMCP=437 CP_ACP=1/1252 CP_OEMCP=1/437 82A0C3A9=4:201A 00A0 00C3 00A9 3042 E9=2:3FE9
+q1440.acp.1251	OK	0x00000000	-	GetACP=1252 GetOEMCP=437 CP_ACP=1/1252 CP_OEMCP=1/437 82A0C3A9=4:201A 00A0 00C3 00A9 3042 E9=2:3FE9
+q1440.acp.empty	OK	0x00000000	-	GetACP=1252 GetOEMCP=437 CP_ACP=1/1252 CP_OEMCP=1/437 82A0C3A9=4:201A 00A0 00C3 00A9 3042 E9=2:3FE9
+q1440.acp.namespace_2016	OK	0x00000000	-	GetACP=1252 GetOEMCP=437 CP_ACP=1/1252 CP_OEMCP=1/437 82A0C3A9=4:201A 00A0 00C3 00A9 3042 E9=2:3FE9
+q1440.acp.en-US	OK	0x00000000	-	GetACP=1252 GetOEMCP=437 CP_ACP=1/1252 CP_OEMCP=1/437 82A0C3A9=4:201A 00A0 00C3 00A9 3042 E9=2:3FE9
+q1440.acp.zh-TW	OK	0x00000000	-	GetACP=1252 GetOEMCP=437 CP_ACP=1/1252 CP_OEMCP=1/437 82A0C3A9=4:201A 00A0 00C3 00A9 3042 E9=2:3FE9
+q1440.acp.end	INFO	-	-	starts=1
+q1440.setup.policies	OK	0x00000000	-	EnableLUA=1 EnableInstallerDetection=1 ConsentPromptBehaviorAdmin=0 ConsentPromptBehaviorUser=3 PromptOnSecureDesktop=1 
+q1440.setup.normal_user.run	OK	0x00000000	-	exit code=0
+q1440.setup.normal_user.q_setup.exe.none	OK	0x00000000	-	error 740
+q1440.setup.normal_user.q_setup2.exe.without_a_level	OK	0x00000000	-	error 740
+q1440.setup.normal_user.q_setup3.exe.asInvoker	OK	0x00000000	-	started, elevated: 0
+q1440.setup.normal_user.q_setup4.exe.asInvoker.UTF-16	OK	0x00000000	-	started, elevated: 0
+q1440.setup.normal_user.q_setup5.exe.asInvoker_in_a_comment	OK	0x00000000	-	error 740
+q1440.setup.normal_user.plain1.exe.requireAdministrator	OK	0x00000000	-	error 740
+q1440.setup.normal_user.plain2.exe.requireAdministrator.UTF-16	OK	0x00000000	-	error 740
+q1440.setup.normal_user.plain3.exe.requireAdministrator_after_comments	OK	0x00000000	-	error 740
+q1440.setup.normal_user.plain4.exe.highestAvailable	OK	0x00000000	-	started, elevated: 0
+q1440.setup.normal_user.plain5.exe.none	OK	0x00000000	-	started, elevated: 0
+q1440.setup.normal_user.install12.exe.none	OK	0x00000000	-	error 740
+q1440.setup.normal_user.update13.exe.none	OK	0x00000000	-	error 740
+q1440.setup.normal_user.patch14.exe.none	OK	0x00000000	-	error 740
+q1440.setup.normal_user.plain6.exe.requireAdministrator_in_a_comment	OK	0x00000000	-	started, elevated: 0
+q1440.setup.normal_user.plain7.exe.level_unknown	OK	0x00000000	-	error 14001
+q1440.setup.normal_user.plain8.exe.asInvoker_uiAccess	OK	0x00000000	-	error 740
+q1440.setup.administrator.run	OK	0x00000000	-	exit code=0
+q1440.setup.administrator.q_setup.exe.none	OK	0x00000000	-	started, elevated: 1
+q1440.setup.administrator.q_setup2.exe.without_a_level	OK	0x00000000	-	started, elevated: 1
+q1440.setup.administrator.q_setup3.exe.asInvoker	OK	0x00000000	-	started, elevated: 1
+q1440.setup.administrator.q_setup4.exe.asInvoker.UTF-16	OK	0x00000000	-	started, elevated: 1
+q1440.setup.administrator.q_setup5.exe.asInvoker_in_a_comment	OK	0x00000000	-	started, elevated: 1
+q1440.setup.administrator.plain1.exe.requireAdministrator	OK	0x00000000	-	started, elevated: 1
+q1440.setup.administrator.plain2.exe.requireAdministrator.UTF-16	OK	0x00000000	-	started, elevated: 1
+q1440.setup.administrator.plain3.exe.requireAdministrator_after_comments	OK	0x00000000	-	started, elevated: 1
+q1440.setup.administrator.plain4.exe.highestAvailable	OK	0x00000000	-	started, elevated: 1
+q1440.setup.administrator.plain5.exe.none	OK	0x00000000	-	started, elevated: 1
+q1440.setup.administrator.install12.exe.none	OK	0x00000000	-	started, elevated: 1
+q1440.setup.administrator.update13.exe.none	OK	0x00000000	-	started, elevated: 1
+q1440.setup.administrator.patch14.exe.none	OK	0x00000000	-	started, elevated: 1
+q1440.setup.administrator.plain6.exe.requireAdministrator_in_a_comment	OK	0x00000000	-	started, elevated: 1
+q1440.setup.administrator.plain7.exe.level_unknown	OK	0x00000000	-	error 14001
+q1440.setup.administrator.plain8.exe.asInvoker_uiAccess	OK	0x00000000	-	error 740
+q1440.setup.end	INFO	-	-	starts=1
+q1440.font.fnt_version_3.AddFontResourceEx.PRIVATE	OK	0x00000000	-	1 error=77 {type=1 height=8 width=8 charset=0 pitch=30} -8: face=Q1440 Three height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 Three height=24 width=24 weight=400 AB=48x24 remove=1 again=0
+q1440.font.fnt_version_3.AddFontResourceEx.0	OK	0x00000000	-	1 error=122 {type=1 height=8 width=8 charset=0 pitch=30} -8: face=Q1440 Three height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 Three height=24 width=24 weight=400 AB=48x24 remove=1 again=0
+q1440.font.fnt_version_3.AddFontResourceEx.NOT_ENUM	OK	0x00000000	-	1 error=77 -8: face=Q1440 Three height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 Three height=24 width=24 weight=400 AB=48x24 remove=1 again=0
+q1440.font.fnt_version_3.AddFontResource	OK	0x00000000	-	1 error=77 {type=1 height=8 width=8 charset=0 pitch=30} -8: face=Q1440 Three height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 Three height=24 width=24 weight=400 AB=48x24 remove=1 again=0
+q1440.font.fnt_version_3.AddFontMemResourceEx	OK	0x00000000	-	handle=yes fonts=1 error=77 -8: face=Q1440 Three height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 Three height=24 width=24 weight=400 AB=48x24 remove=1
+q1440.font.fnt_version_2.AddFontResourceEx.PRIVATE	OK	0x00000000	-	1 error=77 {type=1 height=8 width=8 charset=0 pitch=30} -8: face=Q1440 Two height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 Two height=24 width=24 weight=400 AB=48x24 remove=1 again=0
+q1440.font.fnt_version_2.AddFontResourceEx.0	OK	0x00000000	-	1 error=77 {type=1 height=8 width=8 charset=0 pitch=30} -8: face=Q1440 Two height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 Two height=24 width=24 weight=400 AB=48x24 remove=1 again=0
+q1440.font.fnt_version_2.AddFontResourceEx.NOT_ENUM	OK	0x00000000	-	1 error=77 -8: face=Q1440 Two height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 Two height=24 width=24 weight=400 AB=48x24 remove=1 again=0
+q1440.font.fnt_version_2.AddFontResource	OK	0x00000000	-	1 error=77 {type=1 height=8 width=8 charset=0 pitch=30} -8: face=Q1440 Two height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 Two height=24 width=24 weight=400 AB=48x24 remove=1 again=0
+q1440.font.fnt_version_2.AddFontMemResourceEx	OK	0x00000000	-	handle=yes fonts=1 error=77 -8: face=Q1440 Two height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 Two height=24 width=24 weight=400 AB=48x24 remove=1
+q1440.font.fon_version_3.AddFontResourceEx.PRIVATE	OK	0x00000000	-	1 error=77 {type=1 height=8 width=8 charset=0 pitch=30} -8: face=Q1440 FonThree height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 FonThree height=24 width=24 weight=400 AB=48x24 remove=1 again=0
+q1440.font.fon_version_3.AddFontResourceEx.0	OK	0x00000000	-	1 error=77 {type=1 height=8 width=8 charset=0 pitch=30} -8: face=Q1440 FonThree height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 FonThree height=24 width=24 weight=400 AB=48x24 remove=1 again=0
+q1440.font.fon_version_3.AddFontResourceEx.NOT_ENUM	OK	0x00000000	-	1 error=77 -8: face=Q1440 FonThree height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 FonThree height=24 width=24 weight=400 AB=48x24 remove=1 again=0
+q1440.font.fon_version_3.AddFontResource	OK	0x00000000	-	1 error=77 {type=1 height=8 width=8 charset=0 pitch=30} -8: face=Q1440 FonThree height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 FonThree height=24 width=24 weight=400 AB=48x24 remove=1 again=0
+q1440.font.fon_version_3.AddFontMemResourceEx	OK	0x00000000	-	handle=yes fonts=1 error=77 -8: face=Q1440 FonThree height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 FonThree height=24 width=24 weight=400 AB=48x24 remove=1
+q1440.font.fon_version_2.AddFontResourceEx.PRIVATE	OK	0x00000000	-	1 error=77 {type=1 height=8 width=8 charset=0 pitch=30} -8: face=Q1440 FonTwo height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 FonTwo height=24 width=24 weight=400 AB=48x24 remove=1 again=0
+q1440.font.fon_version_2.AddFontResourceEx.0	OK	0x00000000	-	1 error=77 {type=1 height=8 width=8 charset=0 pitch=30} -8: face=Q1440 FonTwo height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 FonTwo height=24 width=24 weight=400 AB=48x24 remove=1 again=0
+q1440.font.fon_version_2.AddFontResourceEx.NOT_ENUM	OK	0x00000000	-	1 error=77 -8: face=Q1440 FonTwo height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 FonTwo height=24 width=24 weight=400 AB=48x24 remove=1 again=0
+q1440.font.fon_version_2.AddFontResource	OK	0x00000000	-	1 error=77 {type=1 height=8 width=8 charset=0 pitch=30} -8: face=Q1440 FonTwo height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 FonTwo height=24 width=24 weight=400 AB=48x24 remove=1 again=0
+q1440.font.fon_version_2.AddFontMemResourceEx	OK	0x00000000	-	handle=yes fonts=1 error=77 -8: face=Q1440 FonTwo height=8 width=8 weight=400 AB=16x8 -24: face=Q1440 FonTwo height=24 width=24 weight=400 AB=48x24 remove=1
+q1440.font.end	INFO	-	-	starts=1
+q1440.msi.made	OK	0x00000000	-	made=1 size=110592
+q1440.msi.cut_to_100_percent	OK	0x00000000	-	MsiOpenDatabase=0; _Tables: open=0 execute=0 rows=3 last=259; Property: open=0 execute=0 rows=5 last=259; T: open=0 execute=0 rows=3000 last=259; MsiOpenPackageEx=0 MsiVerifyPackage=0
+q1440.msi.cut_to_99_percent	OK	0x00000000	-	MsiOpenDatabase=0; _Tables: open=0 execute=0 rows=3 last=259; Property: open=0 execute=0 rows=5 last=259; T: open=0 execute=0 rows=3000 last=259; MsiOpenPackageEx=0 MsiVerifyPackage=0 MsiInstallProduct=0
+q1440.msi.cut_to_95_percent	OK	0x00000000	-	MsiOpenDatabase=0; _Tables: open=0 execute=0 rows=3 last=259; Property: open=0 execute=0 rows=5 last=259; T: open=1615 MsiOpenPackageEx=0 MsiVerifyPackage=0 MsiInstallProduct=0
+q1440.msi.cut_to_90_percent	OK	0x00000000	-	MsiOpenDatabase=0; _Tables: open=0 execute=0 rows=3 last=259; Property: open=0 execute=0 rows=5 last=259; T: open=1615 MsiOpenPackageEx=0 MsiVerifyPackage=0 MsiInstallProduct=0
+q1440.msi.cut_to_80_percent	OK	0x00000000	-	MsiOpenDatabase=0; _Tables: open=0 execute=0 rows=3 last=259; Property: open=0 execute=0 rows=5 last=259; T: open=1615 MsiOpenPackageEx=0 MsiVerifyPackage=0 MsiInstallProduct=0
+q1440.msi.cut_to_70_percent	OK	0x00000000	-	MsiOpenDatabase=110; MsiOpenPackageEx=1619 MsiVerifyPackage=1619 MsiInstallProduct=1620
+q1440.msi.cut_to_58_percent	OK	0x00000000	-	MsiOpenDatabase=110; MsiOpenPackageEx=1619 MsiVerifyPackage=1619 MsiInstallProduct=1620
+q1440.msi.cut_to_52_percent	OK	0x00000000	-	MsiOpenDatabase=110; MsiOpenPackageEx=1619 MsiVerifyPackage=1619 MsiInstallProduct=1620
+q1440.msi.cut_to_46_percent	OK	0x00000000	-	MsiOpenDatabase=110; MsiOpenPackageEx=1619 MsiVerifyPackage=1619 MsiInstallProduct=1620
+q1440.msi.cut_to_40_percent	OK	0x00000000	-	MsiOpenDatabase=110; MsiOpenPackageEx=1619 MsiVerifyPackage=1619 MsiInstallProduct=1620
+q1440.msi.cut_to_25_percent	OK	0x00000000	-	MsiOpenDatabase=110; MsiOpenPackageEx=1619 MsiVerifyPackage=1619 MsiInstallProduct=1620
+q1440.msi.cut_to_10_percent	OK	0x00000000	-	MsiOpenDatabase=110; MsiOpenPackageEx=1619 MsiVerifyPackage=1619 MsiInstallProduct=1620
+q1440.msi.cut_to_2_percent	OK	0x00000000	-	MsiOpenDatabase=110; MsiOpenPackageEx=1619 MsiVerifyPackage=1619 MsiInstallProduct=1620
+q1440.msi.cut_to_0_percent	OK	0x00000000	-	MsiOpenDatabase=110; MsiOpenPackageEx=1619 MsiVerifyPackage=1619 MsiInstallProduct=1620
+q1440.msi.end	INFO	-	-	starts=1
+q1440.trust.dotnet.the_certificate	OK	0x00000000	-	table=10024 signer=read valid now=yes
+q1440.trust.dotnet.unchanged	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.dotnet.unchanged.lifetime_signing	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.dotnet.digest_algorithm_first	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.dotnet.digest_algorithm_first.lifetime_signing	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.dotnet.digest_algorithm_second	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.dotnet.digest_algorithm_second.lifetime_signing	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.dotnet.digest_algorithm_last	OK	0x00000000	-	80091002 error=80091002
+q1440.trust.dotnet.digest_algorithm_last.lifetime_signing	OK	0x00000000	-	80091002 error=80091002
+q1440.trust.dotnet.content_type	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.dotnet.content_type.lifetime_signing	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.dotnet.serial_number_of_the_certificate_itself	OK	0x00000000	-	80096002 error=80096002
+q1440.trust.dotnet.serial_number_of_the_certificate_itself.lifetime_signing	OK	0x00000000	-	80096002 error=80096002
+q1440.trust.dotnet.serial_number_named_by_the_signer	OK	0x00000000	-	80096002 error=80096002
+q1440.trust.dotnet.serial_number_named_by_the_signer.lifetime_signing	OK	0x00000000	-	80096002 error=80096002
+q1440.trust.dotnet.signature_value	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.dotnet.signature_value.lifetime_signing	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.dotnet.messageDigest_attribute	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.dotnet.messageDigest_attribute.lifetime_signing	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.dotnet.time_stamp_attribute_name	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.dotnet.time_stamp_attribute_name.lifetime_signing	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.dotnet.last_byte_of_the_signature	OK	0x00000000	-	C000A000 error=C000A000
+q1440.trust.dotnet.last_byte_of_the_signature.lifetime_signing	OK	0x00000000	-	C000A000 error=C000A000
+q1440.trust.dotnet.first_byte_is_no_SEQUENCE	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.dotnet.first_byte_is_no_SEQUENCE.lifetime_signing	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.dotnet.a_byte_of_the_program	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.dotnet.a_byte_of_the_program.lifetime_signing	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.dotnet.checksum_field	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.dotnet.table_length_halved	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.dotnet.certificate_type_1	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.dotnet.revision_9	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.dotnet.table_named_only_in_part	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.dotnet.program_longer_by_8_bytes_of_zeros	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.pwsh.the_certificate	OK	0x00000000	-	table=10016 signer=read valid now=yes
+q1440.trust.pwsh.unchanged	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.pwsh.unchanged.lifetime_signing	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.pwsh.digest_algorithm_first	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.pwsh.digest_algorithm_first.lifetime_signing	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.pwsh.digest_algorithm_second	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.pwsh.digest_algorithm_second.lifetime_signing	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.pwsh.digest_algorithm_last	OK	0x00000000	-	80091002 error=80091002
+q1440.trust.pwsh.digest_algorithm_last.lifetime_signing	OK	0x00000000	-	80091002 error=80091002
+q1440.trust.pwsh.content_type	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.pwsh.content_type.lifetime_signing	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.pwsh.serial_number_of_the_certificate_itself	OK	0x00000000	-	80096002 error=80096002
+q1440.trust.pwsh.serial_number_of_the_certificate_itself.lifetime_signing	OK	0x00000000	-	80096002 error=80096002
+q1440.trust.pwsh.serial_number_named_by_the_signer	OK	0x00000000	-	80096002 error=80096002
+q1440.trust.pwsh.serial_number_named_by_the_signer.lifetime_signing	OK	0x00000000	-	80096002 error=80096002
+q1440.trust.pwsh.signature_value	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.pwsh.signature_value.lifetime_signing	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.pwsh.messageDigest_attribute	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.pwsh.messageDigest_attribute.lifetime_signing	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.pwsh.time_stamp_attribute_name	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.pwsh.time_stamp_attribute_name.lifetime_signing	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.pwsh.last_byte_of_the_signature	OK	0x00000000	-	C000A000 error=C000A000
+q1440.trust.pwsh.last_byte_of_the_signature.lifetime_signing	OK	0x00000000	-	C000A000 error=C000A000
+q1440.trust.pwsh.first_byte_is_no_SEQUENCE	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.pwsh.first_byte_is_no_SEQUENCE.lifetime_signing	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.pwsh.a_byte_of_the_program	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.pwsh.a_byte_of_the_program.lifetime_signing	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.pwsh.checksum_field	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.pwsh.table_length_halved	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.pwsh.certificate_type_1	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.pwsh.revision_9	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.pwsh.table_named_only_in_part	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.pwsh.program_longer_by_8_bytes_of_zeros	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.git.the_certificate	OK	0x00000000	-	table=14024 signer=read valid now=no, expired
+q1440.trust.git.unchanged	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.git.unchanged.lifetime_signing	OK	0x00000000	-	800B0101 error=800B0101
+q1440.trust.git.digest_algorithm_first	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.git.digest_algorithm_first.lifetime_signing	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.git.digest_algorithm_second	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.git.digest_algorithm_second.lifetime_signing	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.git.digest_algorithm_last	OK	0x00000000	-	80091002 error=80091002
+q1440.trust.git.digest_algorithm_last.lifetime_signing	OK	0x00000000	-	80091002 error=80091002
+q1440.trust.git.content_type	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.git.content_type.lifetime_signing	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.git.serial_number_of_the_certificate_itself	OK	0x00000000	-	80096002 error=80096002
+q1440.trust.git.serial_number_of_the_certificate_itself.lifetime_signing	OK	0x00000000	-	80096002 error=80096002
+q1440.trust.git.serial_number_named_by_the_signer	OK	0x00000000	-	80096002 error=80096002
+q1440.trust.git.serial_number_named_by_the_signer.lifetime_signing	OK	0x00000000	-	80096002 error=80096002
+q1440.trust.git.signature_value	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.git.signature_value.lifetime_signing	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.git.messageDigest_attribute	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.git.messageDigest_attribute.lifetime_signing	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.git.time_stamp_attribute_name	OK	0x00000000	-	800B0101 error=800B0101
+q1440.trust.git.time_stamp_attribute_name.lifetime_signing	OK	0x00000000	-	800B0101 error=800B0101
+q1440.trust.git.last_byte_of_the_signature	OK	0x00000000	-	C000A000 error=C000A000
+q1440.trust.git.last_byte_of_the_signature.lifetime_signing	OK	0x00000000	-	C000A000 error=C000A000
+q1440.trust.git.first_byte_is_no_SEQUENCE	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.git.first_byte_is_no_SEQUENCE.lifetime_signing	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.git.a_byte_of_the_program	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.git.a_byte_of_the_program.lifetime_signing	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.git.checksum_field	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.git.table_length_halved	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.git.certificate_type_1	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.git.revision_9	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.git.table_named_only_in_part	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.git.program_longer_by_8_bytes_of_zeros	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.msedge_proxy.the_certificate	OK	0x00000000	-	table=10056 signer=read valid now=yes
+q1440.trust.msedge_proxy.unchanged	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.msedge_proxy.unchanged.lifetime_signing	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.msedge_proxy.digest_algorithm_first	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.msedge_proxy.digest_algorithm_first.lifetime_signing	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.msedge_proxy.digest_algorithm_second	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.msedge_proxy.digest_algorithm_second.lifetime_signing	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.msedge_proxy.digest_algorithm_last	OK	0x00000000	-	80091002 error=80091002
+q1440.trust.msedge_proxy.digest_algorithm_last.lifetime_signing	OK	0x00000000	-	80091002 error=80091002
+q1440.trust.msedge_proxy.content_type	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.msedge_proxy.content_type.lifetime_signing	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.msedge_proxy.serial_number_of_the_certificate_itself	OK	0x00000000	-	80096002 error=80096002
+q1440.trust.msedge_proxy.serial_number_of_the_certificate_itself.lifetime_signing	OK	0x00000000	-	80096002 error=80096002
+q1440.trust.msedge_proxy.serial_number_named_by_the_signer	OK	0x00000000	-	80096002 error=80096002
+q1440.trust.msedge_proxy.serial_number_named_by_the_signer.lifetime_signing	OK	0x00000000	-	80096002 error=80096002
+q1440.trust.msedge_proxy.signature_value	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.msedge_proxy.signature_value.lifetime_signing	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.msedge_proxy.messageDigest_attribute	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.msedge_proxy.messageDigest_attribute.lifetime_signing	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.msedge_proxy.time_stamp_attribute_name	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.msedge_proxy.time_stamp_attribute_name.lifetime_signing	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.msedge_proxy.last_byte_of_the_signature	OK	0x00000000	-	C000A000 error=C000A000
+q1440.trust.msedge_proxy.last_byte_of_the_signature.lifetime_signing	OK	0x00000000	-	C000A000 error=C000A000
+q1440.trust.msedge_proxy.first_byte_is_no_SEQUENCE	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.msedge_proxy.first_byte_is_no_SEQUENCE.lifetime_signing	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.msedge_proxy.a_byte_of_the_program	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.msedge_proxy.a_byte_of_the_program.lifetime_signing	OK	0x00000000	-	80096010 error=80096010
+q1440.trust.msedge_proxy.checksum_field	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.msedge_proxy.table_length_halved	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.msedge_proxy.certificate_type_1	OK	0x00000000	-	8009200D error=8009200D
+q1440.trust.msedge_proxy.revision_9	OK	0x00000000	-	00000000 error=00000000
+q1440.trust.msedge_proxy.table_named_only_in_part	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.msedge_proxy.program_longer_by_8_bytes_of_zeros	OK	0x00000000	-	800B0100 error=800B0100
+q1440.trust.end	INFO	-	-	starts=1

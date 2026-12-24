@@ -1,0 +1,74 @@
+#oracle v2 suite=q1440sock4 ptr=8 groups=3
+q1440.fionread.not_connected.none	OK	0x00000000	-	sent=0 FIONREAD: 0 | recv error 10035: 0
+q1440.fionread.not_connected.0	OK	0x00000000	-	sent=1 FIONREAD: 1 | recv 0: 0 | recv error 10035: 0
+q1440.fionread.not_connected.0_3	OK	0x00000000	-	sent=2 FIONREAD: 3 | recv 0: 3 | recv 3: 0 | recv error 10035: 0
+q1440.fionread.not_connected.3_0	OK	0x00000000	-	sent=2 FIONREAD: 3 | recv 3: 1 | recv 0: 0 | recv error 10035: 0
+q1440.fionread.not_connected.0_0_5	OK	0x00000000	-	sent=3 FIONREAD: 5 | recv 0: 5 | recv 0: 5 | recv 5: 0 | recv error 10035: 0
+q1440.fionread.not_connected.3_5_7	OK	0x00000000	-	sent=3 FIONREAD: 15 | recv 3: 12 | recv 5: 7 | recv 7: 0 | recv error 10035: 0
+q1440.fionread.not_connected.7_5_3	OK	0x00000000	-	sent=3 FIONREAD: 15 | recv 7: 8 | recv 5: 3 | recv 3: 0 | recv error 10035: 0
+q1440.fionread.not_connected.1000_2000_1	OK	0x00000000	-	sent=3 FIONREAD: 3001 | recv 1000: 2001 | recv 2000: 1 | recv 1: 0 | recv error 10035: 0
+q1440.fionread.not_connected.20000_20000	OK	0x00000000	-	sent=2 FIONREAD: 40000 | recv 20000: 20000 | recv 20000: 0 | recv error 10035: 0
+q1440.fionread.not_connected.300_of_1_byte	OK	0x00000000	-	sent=300 FIONREAD: 300 | recv 1: 299 | recv 1: 298 | recv 1: 297 | recv 1: 296 | recv 1: 295
+q1440.fionread.not_connected.3_and_300_of_1_byte	OK	0x00000000	-	sent=301 FIONREAD: 303 | recv 3: 300 | recv 1: 299 | recv 1: 298 | recv 1: 297 | recv 1: 296
+q1440.fionread.connected.none	OK	0x00000000	-	sent=0 FIONREAD: 0 | recv error 10035: 0
+q1440.fionread.connected.0	OK	0x00000000	-	sent=1 FIONREAD: 1 | recv 0: 0 | recv error 10035: 0
+q1440.fionread.connected.0_3	OK	0x00000000	-	sent=2 FIONREAD: 3 | recv 0: 3 | recv 3: 0 | recv error 10035: 0
+q1440.fionread.connected.3_0	OK	0x00000000	-	sent=2 FIONREAD: 3 | recv 3: 1 | recv 0: 0 | recv error 10035: 0
+q1440.fionread.connected.0_0_5	OK	0x00000000	-	sent=3 FIONREAD: 5 | recv 0: 5 | recv 0: 5 | recv 5: 0 | recv error 10035: 0
+q1440.fionread.connected.3_5_7	OK	0x00000000	-	sent=3 FIONREAD: 15 | recv 3: 12 | recv 5: 7 | recv 7: 0 | recv error 10035: 0
+q1440.fionread.connected.7_5_3	OK	0x00000000	-	sent=3 FIONREAD: 15 | recv 7: 8 | recv 5: 3 | recv 3: 0 | recv error 10035: 0
+q1440.fionread.connected.1000_2000_1	OK	0x00000000	-	sent=3 FIONREAD: 3001 | recv 1000: 2001 | recv 2000: 1 | recv 1: 0 | recv error 10035: 0
+q1440.fionread.connected.20000_20000	OK	0x00000000	-	sent=2 FIONREAD: 40000 | recv 20000: 20000 | recv 20000: 0 | recv error 10035: 0
+q1440.fionread.connected.300_of_1_byte	OK	0x00000000	-	sent=300 FIONREAD: 300 | recv 1: 299 | recv 1: 298 | recv 1: 297 | recv 1: 296 | recv 1: 295
+q1440.fionread.connected.3_and_300_of_1_byte	OK	0x00000000	-	sent=301 FIONREAD: 303 | recv 3: 300 | recv 1: 299 | recv 1: 298 | recv 1: 297 | recv 1: 296
+q1440.fionread.end	INFO	-	-	starts=1
+q1440.close.SO_SNDBUF_default.alone.closesocket	OK	0x00000000	-	send_waits=0 | closesocket=0/0 | send=67108864/0
+q1440.close.SO_SNDBUF_default.alone.shutdown_SD_SEND	OK	0x00000000	-	send_waits=0 | shutdown_SD_SEND=0/0 | send=67108864/0
+q1440.close.SO_SNDBUF_default.alone.shutdown_SD_BOTH	OK	0x00000000	-	send_waits=0 | shutdown_SD_BOTH=0/0 | send=67108864/0
+q1440.close.SO_SNDBUF_default.alone.CancelIoEx_all	OK	0x00000000	-	send_waits=0 | CancelIoEx_all=0/1168 | send=67108864/0
+q1440.close.SO_SNDBUF_default.alone.peer_closes	OK	0x00000000	-	send_waits=0 | peer_closes=0/0 | send=67108864/0
+q1440.close.SO_SNDBUF_default.alone.peer_resets	OK	0x00000000	-	send_waits=0 | peer_resets=0/0 | send=67108864/0
+q1440.close.SO_SNDBUF_default.behind_an_overlapped_send.closesocket	OK	0x00000000	-	overlapped=0/0 send_waits=1 | closesocket=0/0 | send=-1/10053 overlapped: 00000000 all
+q1440.close.SO_SNDBUF_default.behind_an_overlapped_send.shutdown_SD_SEND	OK	0x00000000	-	overlapped=0/0 send_waits=1 | shutdown_SD_SEND=0/0 | send: still waits overlapped: 00000000 all
+q1440.close.SO_SNDBUF_default.behind_an_overlapped_send.shutdown_SD_BOTH	OK	0x00000000	-	overlapped=0/0 send_waits=1 | shutdown_SD_BOTH=0/0 | send: still waits overlapped: 00000000 all
+q1440.close.SO_SNDBUF_default.behind_an_overlapped_send.CancelIoEx_all	OK	0x00000000	-	overlapped=0/0 send_waits=1 | CancelIoEx_all=1/0 | send=-1/10004 overlapped: 00000000 all
+q1440.close.SO_SNDBUF_default.behind_an_overlapped_send.peer_closes	OK	0x00000000	-	overlapped=0/0 send_waits=1 | peer_closes=0/0 | send=-1/10054 overlapped: 00000000 all
+q1440.close.SO_SNDBUF_default.behind_an_overlapped_send.peer_resets	OK	0x00000000	-	overlapped=0/0 send_waits=1 | peer_resets=0/0 | send=-1/10054 overlapped: 00000000 all
+q1440.close.SO_SNDBUF_default.behind_a_blocking_send.closesocket	OK	0x00000000	-	first_waits=0 send_waits=1 | closesocket=0/0 | send=-1/10053 first=all/0
+q1440.close.SO_SNDBUF_default.behind_a_blocking_send.shutdown_SD_SEND	OK	0x00000000	-	first_waits=0 send_waits=1 | shutdown_SD_SEND=0/0 | send: still waits first=all/0
+q1440.close.SO_SNDBUF_default.behind_a_blocking_send.shutdown_SD_BOTH	OK	0x00000000	-	first_waits=0 send_waits=1 | shutdown_SD_BOTH=0/0 | send: still waits first=all/0
+q1440.close.SO_SNDBUF_default.behind_a_blocking_send.CancelIoEx_all	OK	0x00000000	-	first_waits=0 send_waits=1 | CancelIoEx_all=1/0 | send=-1/10004 first=all/0
+q1440.close.SO_SNDBUF_default.behind_a_blocking_send.peer_closes	OK	0x00000000	-	first_waits=0 send_waits=1 | peer_closes=0/0 | send=-1/10054 first=all/0
+q1440.close.SO_SNDBUF_default.behind_a_blocking_send.peer_resets	OK	0x00000000	-	first_waits=0 send_waits=1 | peer_resets=0/0 | send=-1/10054 first=all/0
+q1440.close.SO_SNDBUF_0.alone.closesocket	OK	0x00000000	-	send_waits=1 | closesocket=0/0 | send=-1/10053
+q1440.close.SO_SNDBUF_0.alone.shutdown_SD_SEND	OK	0x00000000	-	send_waits=1 | shutdown_SD_SEND=0/0 | send: still waits
+q1440.close.SO_SNDBUF_0.alone.shutdown_SD_BOTH	OK	0x00000000	-	send_waits=1 | shutdown_SD_BOTH=0/0 | send: still waits
+q1440.close.SO_SNDBUF_0.alone.CancelIoEx_all	OK	0x00000000	-	send_waits=1 | CancelIoEx_all=1/0 | send=-1/10004
+q1440.close.SO_SNDBUF_0.alone.peer_closes	OK	0x00000000	-	send_waits=1 | peer_closes=0/0 | send=-1/10054
+q1440.close.SO_SNDBUF_0.alone.peer_resets	OK	0x00000000	-	send_waits=1 | peer_resets=0/0 | send=-1/10054
+q1440.close.SO_SNDBUF_0.behind_an_overlapped_send.closesocket	OK	0x00000000	-	overlapped=-1/997 send_waits=1 | closesocket=0/0 | send=-1/10053 overlapped: C0000241 a part
+q1440.close.SO_SNDBUF_0.behind_an_overlapped_send.shutdown_SD_SEND	OK	0x00000000	-	overlapped=-1/997 send_waits=1 | shutdown_SD_SEND=0/0 | send: still waits overlapped: still waits
+q1440.close.SO_SNDBUF_0.behind_an_overlapped_send.shutdown_SD_BOTH	OK	0x00000000	-	overlapped=-1/997 send_waits=1 | shutdown_SD_BOTH=0/0 | send: still waits overlapped: still waits
+q1440.close.SO_SNDBUF_0.behind_an_overlapped_send.CancelIoEx_all	OK	0x00000000	-	overlapped=-1/997 send_waits=1 | CancelIoEx_all=1/0 | send=-1/10053 overlapped: C0000120 0 bytes
+q1440.close.SO_SNDBUF_0.behind_an_overlapped_send.peer_closes	OK	0x00000000	-	overlapped=-1/997 send_waits=1 | peer_closes=0/0 | send=-1/10054 overlapped: C000020D a part
+q1440.close.SO_SNDBUF_0.behind_an_overlapped_send.peer_resets	OK	0x00000000	-	overlapped=-1/997 send_waits=1 | peer_resets=0/0 | send=-1/10054 overlapped: C000020D a part
+q1440.close.SO_SNDBUF_0.behind_a_blocking_send.closesocket	OK	0x00000000	-	first_waits=1 send_waits=1 | closesocket=0/0 | send=-1/10053 first=-1/10053
+q1440.close.SO_SNDBUF_0.behind_a_blocking_send.shutdown_SD_SEND	OK	0x00000000	-	first_waits=1 send_waits=1 | shutdown_SD_SEND=0/0 | send: still waits first: still waits
+q1440.close.SO_SNDBUF_0.behind_a_blocking_send.shutdown_SD_BOTH	OK	0x00000000	-	first_waits=1 send_waits=1 | shutdown_SD_BOTH=0/0 | send: still waits first: still waits
+q1440.close.SO_SNDBUF_0.behind_a_blocking_send.CancelIoEx_all	OK	0x00000000	-	first_waits=1 send_waits=1 | CancelIoEx_all=1/0 | send=-1/10053 first=-1/10004
+q1440.close.SO_SNDBUF_0.behind_a_blocking_send.peer_closes	OK	0x00000000	-	first_waits=1 send_waits=1 | peer_closes=0/0 | send=-1/10054 first=-1/10054
+q1440.close.SO_SNDBUF_0.behind_a_blocking_send.peer_resets	OK	0x00000000	-	first_waits=1 send_waits=1 | peer_resets=0/0 | send=-1/10054 first=-1/10054
+q1440.close.end	INFO	-	-	starts=37
+q1440.soerror.blocking_connect.no_poll	OK	0x00000000	-	 | connect=-1/10061 | at_once: SO_ERROR=0 | then: SO_ERROR=0 | again: SO_ERROR=0 | after_100_ms: SO_ERROR=0
+q1440.soerror.blocking_connect.poll_CONNECT_and_CONNECT_ERR	OK	0x00000000	-	poll=00000103 | connect=-1/10061 | at_once: SO_ERROR=0 | poll: 00000000 count=1 flags=100 status=C0000236 | then: SO_ERROR=0 | again: SO_ERROR=0 | after_100_ms: SO_ERROR=0
+q1440.soerror.blocking_connect.poll_all_but_CLOSE	OK	0x00000000	-	poll=00000103 | connect=-1/10061 | at_once: SO_ERROR=0 | poll: 00000000 count=1 flags=100 status=C0000236 | then: SO_ERROR=0 | again: SO_ERROR=0 | after_100_ms: SO_ERROR=0
+q1440.soerror.blocking_connect.poll_READ	OK	0x00000000	-	poll=00000103 | connect=-1/10061 | at_once: SO_ERROR=0 | poll still waits | then: SO_ERROR=0 | again: SO_ERROR=0 | after_100_ms: SO_ERROR=0 | poll after closesocket: 00000000 count=1 flags=20
+q1440.soerror.nonblocking_connect.no_poll	OK	0x00000000	-	 | connect=-1/10035 | at_once: SO_ERROR=0 | select=1 writable=0 exception=1 | then: SO_ERROR=10061 | again: SO_ERROR=10061 | after_100_ms: SO_ERROR=10061
+q1440.soerror.nonblocking_connect.poll_CONNECT_and_CONNECT_ERR	OK	0x00000000	-	poll=00000103 | connect=-1/10035 | at_once: SO_ERROR=0 | poll: 00000000 count=1 flags=100 status=C0000236 | then: SO_ERROR=10061 | again: SO_ERROR=10061 | after_100_ms: SO_ERROR=10061
+q1440.soerror.nonblocking_connect.poll_all_but_CLOSE	OK	0x00000000	-	poll=00000103 | connect=-1/10035 | at_once: SO_ERROR=0 | poll: 00000000 count=1 flags=100 status=C0000236 | then: SO_ERROR=10061 | again: SO_ERROR=10061 | after_100_ms: SO_ERROR=10061
+q1440.soerror.nonblocking_connect.poll_READ	OK	0x00000000	-	poll=00000103 | connect=-1/10035 | at_once: SO_ERROR=0 | poll still waits | then: SO_ERROR=10061 | again: SO_ERROR=10061 | after_100_ms: SO_ERROR=10061 | poll after closesocket: 00000000 count=1 flags=20
+q1440.soerror.ConnectEx.no_poll	OK	0x00000000	-	 | ConnectEx=0/997 | at_once: SO_ERROR=0 | wait=0 status=C0000236 | then: SO_ERROR=0 | again: SO_ERROR=0 | after_100_ms: SO_ERROR=0 | SO_UPDATE_CONNECT_CONTEXT=-1/10057 | then: SO_ERROR=0
+q1440.soerror.ConnectEx.poll_CONNECT_and_CONNECT_ERR	OK	0x00000000	-	poll=00000103 | ConnectEx=0/997 | at_once: SO_ERROR=0 | wait=0 status=C0000236 | poll: 00000000 count=1 flags=100 status=C0000236 | then: SO_ERROR=0 | again: SO_ERROR=0 | after_100_ms: SO_ERROR=0 | SO_UPDATE_CONNECT_CONTEXT=-1/10057 | then: SO_ERROR=0
+q1440.soerror.ConnectEx.poll_all_but_CLOSE	OK	0x00000000	-	poll=00000103 | ConnectEx=0/997 | at_once: SO_ERROR=0 | wait=0 status=C0000236 | poll: 00000000 count=1 flags=100 status=C0000236 | then: SO_ERROR=0 | again: SO_ERROR=0 | after_100_ms: SO_ERROR=0 | SO_UPDATE_CONNECT_CONTEXT=-1/10057 | then: SO_ERROR=0
+q1440.soerror.ConnectEx.poll_READ	OK	0x00000000	-	poll=00000103 | ConnectEx=0/997 | at_once: SO_ERROR=0 | wait=0 status=C0000236 | poll still waits | then: SO_ERROR=0 | again: SO_ERROR=0 | after_100_ms: SO_ERROR=0 | SO_UPDATE_CONNECT_CONTEXT=-1/10057 | then: SO_ERROR=0 | poll after closesocket: 00000000 count=1 flags=20
+q1440.soerror.end	INFO	-	-	starts=13

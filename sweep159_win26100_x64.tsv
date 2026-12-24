@@ -1,0 +1,11 @@
+#oracle v2 suite=q1440reg3 ptr=8 groups=1
+q1440.whole.waited_11_s	OK	1	kept	-
+q1440.whole.waited_22_s	OK	1	kept	-
+q1440.whole.waited_33_s	OK	1	kept	-
+q1440.whole.waited_44_s	OK	1	kept	-
+q1440.whole.waited_55_s	OK	1	kept	-
+q1440.whole.waited_66_s	OK	1	kept	-
+q1440.whole.reg_export_HKLM	OK	0	kept	(exit code) output_bytes=few end_of_output=[The operation completed successfully.|] lines: SAM=0 SAM\SAM=0 SECURITY=0 below_SECURITY=0 SOFTWARE=0 SYSTEM=0 ERROR=0; file=large; in the file: SOFTWARE=1 SYSTEM=1 SAM=1 SAM\SAM=0 SECURITY=0
+q1440.whole.reg_query_HKLM_s	OK	9998	kept	(exit code) STOPPED output_bytes=many end_of_output=[] lines: SAM=1 SAM\SAM=1 SECURITY=1 below_SECURITY=0 SOFTWARE=1 SYSTEM=0 ERROR=0; file=none; in the file: SOFTWARE=-1 SYSTEM=-1 SAM=-1 SAM\SAM=-1 SECURITY=-1
+q1440.whole.reg_query_HKLM_s_k_f	OK	1	kept	(exit code) output_bytes=few end_of_output=[|End of search: 0 match(es) found.|] lines: SAM=0 SAM\SAM=0 SECURITY=0 below_SECURITY=0 SOFTWARE=0 SYSTEM=0 ERROR=0; file=none; in the file: SOFTWARE=-1 SYSTEM=-1 SAM=-1 SAM\SAM=-1 SECURITY=-1
+q1440.whole.end	INFO	-	-	starts=1

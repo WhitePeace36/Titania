@@ -1,0 +1,9 @@
+1	q1440.wait.RtlExitUserThread.ExitThread	OK	0x00000000	-	VirtualProtect=1 wait=0 run 1 times, exit code=6
+2	q1440.wait.RtlExitUserThread.ExitThread	OK	0x00000000	-	VirtualProtect=1 wait=0 run 1 times, exit code=6
+3	q1440.wait.RtlExitUserThread.ExitThread	OK	0x00000000	-	VirtualProtect=1 wait=102 run 0 times, exit code=103
+1	q1440.wait.RtlExitUserThread.thread_function_returns	OK	0x00000000	-	VirtualProtect=1 wait=0 run 1 times, exit code=5
+2	q1440.wait.RtlExitUserThread.thread_function_returns	OK	0x00000000	-	VirtualProtect=1 wait=0 run 1 times, exit code=5
+3	q1440.wait.RtlExitUserThread.thread_function_returns	OK	0x00000000	-	VirtualProtect=1 wait=102 run 0 times, exit code=103
+1	q1440.wait.running	OK	0x00000000	-	state=2 reason=31 switches 1 to 19 switches rise context: cs=23 ip in this program (type 1000000 protect 20)
+2	q1440.wait.running	OK	0x00000000	-	state=2 reason=31 switches 20 or more switches rise context: cs=23 ip in this program (type 1000000 protect 20)
+3	q1440.wait.running	OK	0x00000000	-	state=2 reason=31 switches 20 or more switches rise context: cs=23 ip in this program (type 1000000 protect 20)

@@ -1,0 +1,4 @@
+q1440.gone.window_of_a_thread_that_ends.child.TerminateThread
+q1440.keys.toggle.VK_CONTROL
+q1440.keys.toggle.VK_MBUTTON
+q1440.keys.toggle.VK_SHIFT

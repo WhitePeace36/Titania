@@ -1,0 +1,120 @@
+  test_sparse_basic.c
+  test_tar_filenames.c
+  test_tar_large.c
+  test_ustar_filename_encoding.c
+  test_ustar_filenames.c
+  test_warn_missing_hardlink_target.c
+  test_write_disk.c
+  test_write_disk_appledouble.c
+  test_write_disk_failures.c
+  test_write_disk_fixup.c
+  test_write_disk_hardlink.c
+  test_write_disk_hfs_compression.c
+  test_write_disk_lookup.c
+  test_write_disk_mac_metadata.c
+  Generating Code...
+  Compiling...
+  test_write_disk_no_hfs_compression.c
+  test_write_disk_perms.c
+  test_write_disk_secure.c
+  test_write_disk_secure_noabsolutepaths.c
+  test_write_disk_secure744.c
+  test_write_disk_secure745.c
+  test_write_disk_secure746.c
+  test_write_disk_sparse.c
+  test_write_disk_symlink.c
+  test_write_disk_times.c
+  test_write_filter_b64encode.c
+  test_write_filter_bzip2.c
+  test_write_filter_compress.c
+  test_write_filter_gzip.c
+  test_write_filter_gzip_timestamp.c
+  test_write_filter_lrzip.c
+  test_write_filter_lz4.c
+  test_write_filter_lzip.c
+  test_write_filter_lzma.c
+  test_write_filter_lzop.c
+  Generating Code...
+  Compiling...
+  test_write_filter_program.c
+  test_write_filter_uuencode.c
+  test_write_filter_xz.c
+  test_write_filter_zstd.c
+  test_write_format_7zip.c
+  test_write_format_7zip_empty.c
+  test_write_format_7zip_large.c
+  test_write_format_ar.c
+  test_write_format_cpio.c
+  test_write_format_cpio_empty.c
+  test_write_format_cpio_newc.c
+  test_write_format_cpio_odc.c
+  test_write_format_gnutar.c
+  test_write_format_gnutar_filenames.c
+  test_write_format_iso9660.c
+  test_write_format_iso9660_boot.c
+  test_write_format_iso9660_empty.c
+  test_write_format_iso9660_filename.c
+  test_write_format_iso9660_zisofs.c
+  test_write_format_mtree.c
+  Generating Code...
+  Compiling...
+  test_write_format_mtree_absolute_path.c
+  test_write_format_mtree_classic.c
+  test_write_format_mtree_classic_indent.c
+  test_write_format_mtree_fflags.c
+  test_write_format_mtree_no_separator.c
+  test_write_format_mtree_quoted_filename.c
+  test_write_format_pax.c
+  test_write_format_raw.c
+  test_write_format_raw_b64.c
+  test_write_format_shar_empty.c
+  test_write_format_tar.c
+  test_write_format_tar_empty.c
+  test_write_format_tar_sparse.c
+  test_write_format_tar_ustar.c
+  test_write_format_tar_v7tar.c
+  test_write_format_warc.c
+  test_write_format_warc_empty.c
+  test_write_format_xar.c
+  test_write_format_xar_empty.c
+  test_write_format_zip.c
+  Generating Code...
+  Compiling...
+  test_write_format_zip64_stream.c
+  test_write_format_zip_compression_store.c
+  test_write_format_zip_empty.c
+  test_write_format_zip_empty_zip64.c
+  test_write_format_zip_entry_size_unset.c
+  test_write_format_zip_file.c
+  test_write_format_zip_file_zip64.c
+  test_write_format_zip_large.c
+  test_write_format_zip_stream.c
+  test_write_format_zip_windows_path.c
+  test_write_format_zip_zip64.c
+  test_write_open_memory.c
+  test_write_read_format_zip.c
+  test_xattr_platform.c
+  test_zip_filename_encoding.c
+  Generating Code...
+  libarchive_test.vcxproj -> D:\a\Titania\Titania\lab\bin\Release\libarchive_test.exe
+
+=== dumpbin ===
+
+Dump of file out\bin\libarchive\x86\libarchive_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    bcrypt.dll
+    KERNEL32.dll
+
+  Summary
+
+     40BE000 .data
+        1000 .fptable
+       51000 .rdata
+       24000 .reloc
+        1000 .rsrc
+      194000 .text
+

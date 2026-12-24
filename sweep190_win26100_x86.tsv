@@ -1,0 +1,989 @@
+#oracle v2 suite=q1440sec3 ptr=4 groups=6
+q1440.exists.CreateEventW.no_descriptor	OK	1	183	-
+q1440.exists.CreateEventW.valid	OK	1	183	-
+q1440.exists.CreateEventW.SACL	OK	0	1314	-
+q1440.exists.CreateEventW.SACL_empty	OK	1	183	-
+q1440.exists.CreateEventW.SACL_NULL	OK	0	1314	-
+q1440.exists.CreateEventW.owner_foreign	OK	1	183	-
+q1440.exists.CreateEventW.descriptor_revision_2	OK	0	1305	-
+q1440.exists.CreateEventW.DACL_AceSize_0	OK	0	1336	-
+q1440.exists.CreateEventW.descriptor_unreadable	OK	0	998	-
+q1440.exists.CreateEventW.label_low	OK	1	183	-
+q1440.exists.CreateMutexW.no_descriptor	OK	1	183	-
+q1440.exists.CreateMutexW.valid	OK	1	183	-
+q1440.exists.CreateMutexW.SACL	OK	0	1314	-
+q1440.exists.CreateMutexW.SACL_empty	OK	1	183	-
+q1440.exists.CreateMutexW.SACL_NULL	OK	0	1314	-
+q1440.exists.CreateMutexW.owner_foreign	OK	1	183	-
+q1440.exists.CreateMutexW.descriptor_revision_2	OK	0	1305	-
+q1440.exists.CreateMutexW.DACL_AceSize_0	OK	0	1336	-
+q1440.exists.CreateMutexW.descriptor_unreadable	OK	0	998	-
+q1440.exists.CreateMutexW.label_low	OK	1	183	-
+q1440.exists.CreateSemaphoreW.no_descriptor	OK	1	183	-
+q1440.exists.CreateSemaphoreW.valid	OK	1	183	-
+q1440.exists.CreateSemaphoreW.SACL	OK	0	1314	-
+q1440.exists.CreateSemaphoreW.SACL_empty	OK	1	183	-
+q1440.exists.CreateSemaphoreW.SACL_NULL	OK	0	1314	-
+q1440.exists.CreateSemaphoreW.owner_foreign	OK	1	183	-
+q1440.exists.CreateSemaphoreW.descriptor_revision_2	OK	0	1305	-
+q1440.exists.CreateSemaphoreW.DACL_AceSize_0	OK	0	1336	-
+q1440.exists.CreateSemaphoreW.descriptor_unreadable	OK	0	998	-
+q1440.exists.CreateSemaphoreW.label_low	OK	1	183	-
+q1440.exists.CreateWaitableTimerW.no_descriptor	OK	1	183	-
+q1440.exists.CreateWaitableTimerW.valid	OK	1	183	-
+q1440.exists.CreateWaitableTimerW.SACL	OK	0	1314	-
+q1440.exists.CreateWaitableTimerW.SACL_empty	OK	1	183	-
+q1440.exists.CreateWaitableTimerW.SACL_NULL	OK	0	1314	-
+q1440.exists.CreateWaitableTimerW.owner_foreign	OK	1	183	-
+q1440.exists.CreateWaitableTimerW.descriptor_revision_2	OK	0	1305	-
+q1440.exists.CreateWaitableTimerW.DACL_AceSize_0	OK	0	1336	-
+q1440.exists.CreateWaitableTimerW.descriptor_unreadable	OK	0	998	-
+q1440.exists.CreateWaitableTimerW.label_low	OK	1	183	-
+q1440.exists.CreateFileMappingW.no_descriptor	OK	1	183	-
+q1440.exists.CreateFileMappingW.valid	OK	1	183	-
+q1440.exists.CreateFileMappingW.SACL	OK	0	1314	-
+q1440.exists.CreateFileMappingW.SACL_empty	OK	1	183	-
+q1440.exists.CreateFileMappingW.SACL_NULL	OK	0	1314	-
+q1440.exists.CreateFileMappingW.owner_foreign	OK	1	183	-
+q1440.exists.CreateFileMappingW.descriptor_revision_2	OK	0	1305	-
+q1440.exists.CreateFileMappingW.DACL_AceSize_0	OK	0	1336	-
+q1440.exists.CreateFileMappingW.descriptor_unreadable	OK	0	998	-
+q1440.exists.CreateFileMappingW.label_low	OK	1	183	-
+q1440.exists.CreateJobObjectW.no_descriptor	OK	1	183	-
+q1440.exists.CreateJobObjectW.valid	OK	1	183	-
+q1440.exists.CreateJobObjectW.SACL	OK	0	1314	-
+q1440.exists.CreateJobObjectW.SACL_empty	OK	1	183	-
+q1440.exists.CreateJobObjectW.SACL_NULL	OK	0	1314	-
+q1440.exists.CreateJobObjectW.owner_foreign	OK	1	183	-
+q1440.exists.CreateJobObjectW.descriptor_revision_2	OK	0	1305	-
+q1440.exists.CreateJobObjectW.DACL_AceSize_0	OK	0	1336	-
+q1440.exists.CreateJobObjectW.descriptor_unreadable	OK	0	998	-
+q1440.exists.CreateJobObjectW.label_low	OK	1	183	-
+q1440.exists.CreateFileW.OPEN_EXISTING.no_descriptor	OK	1	0	-
+q1440.exists.CreateFileW.OPEN_EXISTING.valid	OK	1	0	-
+q1440.exists.CreateFileW.OPEN_EXISTING.SACL	OK	0	1314	-
+q1440.exists.CreateFileW.OPEN_EXISTING.SACL_empty	OK	1	0	-
+q1440.exists.CreateFileW.OPEN_EXISTING.SACL_NULL	OK	0	1314	-
+q1440.exists.CreateFileW.OPEN_EXISTING.owner_foreign	OK	1	0	-
+q1440.exists.CreateFileW.OPEN_EXISTING.descriptor_revision_2	OK	0	1305	-
+q1440.exists.CreateFileW.OPEN_EXISTING.DACL_AceSize_0	OK	0	1336	-
+q1440.exists.CreateFileW.OPEN_EXISTING.descriptor_unreadable	OK	0	998	-
+q1440.exists.CreateFileW.OPEN_EXISTING.label_low	OK	1	0	-
+q1440.exists.CreateFileW.OPEN_ALWAYS.no_descriptor	OK	1	183	-
+q1440.exists.CreateFileW.OPEN_ALWAYS.valid	OK	1	183	-
+q1440.exists.CreateFileW.OPEN_ALWAYS.SACL	OK	0	1314	-
+q1440.exists.CreateFileW.OPEN_ALWAYS.SACL_empty	OK	1	183	-
+q1440.exists.CreateFileW.OPEN_ALWAYS.SACL_NULL	OK	0	1314	-
+q1440.exists.CreateFileW.OPEN_ALWAYS.owner_foreign	OK	1	183	-
+q1440.exists.CreateFileW.OPEN_ALWAYS.descriptor_revision_2	OK	0	1305	-
+q1440.exists.CreateFileW.OPEN_ALWAYS.DACL_AceSize_0	OK	0	1336	-
+q1440.exists.CreateFileW.OPEN_ALWAYS.descriptor_unreadable	OK	0	998	-
+q1440.exists.CreateFileW.OPEN_ALWAYS.label_low	OK	1	183	-
+q1440.exists.CreateFileW.CREATE_ALWAYS.no_descriptor	OK	1	183	-
+q1440.exists.CreateFileW.CREATE_ALWAYS.valid	OK	1	183	-
+q1440.exists.CreateFileW.CREATE_ALWAYS.SACL	OK	0	1314	-
+q1440.exists.CreateFileW.CREATE_ALWAYS.SACL_empty	OK	1	183	-
+q1440.exists.CreateFileW.CREATE_ALWAYS.SACL_NULL	OK	0	1314	-
+q1440.exists.CreateFileW.CREATE_ALWAYS.owner_foreign	OK	1	183	-
+q1440.exists.CreateFileW.CREATE_ALWAYS.descriptor_revision_2	OK	0	1305	-
+q1440.exists.CreateFileW.CREATE_ALWAYS.DACL_AceSize_0	OK	0	1336	-
+q1440.exists.CreateFileW.CREATE_ALWAYS.descriptor_unreadable	OK	0	998	-
+q1440.exists.CreateFileW.CREATE_ALWAYS.label_low	OK	1	183	-
+q1440.exists.CreateFileW.CREATE_NEW.no_descriptor	OK	0	80	-
+q1440.exists.CreateFileW.CREATE_NEW.valid	OK	0	80	-
+q1440.exists.CreateFileW.CREATE_NEW.SACL	OK	0	80	-
+q1440.exists.CreateFileW.CREATE_NEW.SACL_empty	OK	0	80	-
+q1440.exists.CreateFileW.CREATE_NEW.SACL_NULL	OK	0	80	-
+q1440.exists.CreateFileW.CREATE_NEW.owner_foreign	OK	0	80	-
+q1440.exists.CreateFileW.CREATE_NEW.descriptor_revision_2	OK	0	1305	-
+q1440.exists.CreateFileW.CREATE_NEW.DACL_AceSize_0	OK	0	1336	-
+q1440.exists.CreateFileW.CREATE_NEW.descriptor_unreadable	OK	0	998	-
+q1440.exists.CreateFileW.CREATE_NEW.label_low	OK	0	80	-
+q1440.exists.CreateFileW.TRUNCATE_EXISTING.no_descriptor	OK	1	0	-
+q1440.exists.CreateFileW.TRUNCATE_EXISTING.valid	OK	1	0	-
+q1440.exists.CreateFileW.TRUNCATE_EXISTING.SACL	OK	0	1314	-
+q1440.exists.CreateFileW.TRUNCATE_EXISTING.SACL_empty	OK	1	0	-
+q1440.exists.CreateFileW.TRUNCATE_EXISTING.SACL_NULL	OK	0	1314	-
+q1440.exists.CreateFileW.TRUNCATE_EXISTING.owner_foreign	OK	1	0	-
+q1440.exists.CreateFileW.TRUNCATE_EXISTING.descriptor_revision_2	OK	0	1305	-
+q1440.exists.CreateFileW.TRUNCATE_EXISTING.DACL_AceSize_0	OK	0	1336	-
+q1440.exists.CreateFileW.TRUNCATE_EXISTING.descriptor_unreadable	OK	0	998	-
+q1440.exists.CreateFileW.TRUNCATE_EXISTING.label_low	OK	1	0	-
+q1440.exists.CreateFileW.OPEN_EXISTING.missing_file.no_descriptor	OK	0	2	-
+q1440.exists.CreateFileW.OPEN_EXISTING.missing_file.valid	OK	0	2	-
+q1440.exists.CreateFileW.OPEN_EXISTING.missing_file.SACL	OK	0	2	-
+q1440.exists.CreateFileW.OPEN_EXISTING.missing_file.SACL_empty	OK	0	2	-
+q1440.exists.CreateFileW.OPEN_EXISTING.missing_file.SACL_NULL	OK	0	2	-
+q1440.exists.CreateFileW.OPEN_EXISTING.missing_file.owner_foreign	OK	0	2	-
+q1440.exists.CreateFileW.OPEN_EXISTING.missing_file.descriptor_revision_2	OK	0	1305	-
+q1440.exists.CreateFileW.OPEN_EXISTING.missing_file.DACL_AceSize_0	OK	0	1336	-
+q1440.exists.CreateFileW.OPEN_EXISTING.missing_file.descriptor_unreadable	OK	0	998	-
+q1440.exists.CreateFileW.OPEN_EXISTING.missing_file.label_low	OK	0	2	-
+q1440.exists.CreateFileW.NUL.no_descriptor	OK	1	0	-
+q1440.exists.CreateFileW.NUL.valid	OK	1	0	-
+q1440.exists.CreateFileW.NUL.SACL	OK	0	5	-
+q1440.exists.CreateFileW.NUL.SACL_empty	OK	1	0	-
+q1440.exists.CreateFileW.NUL.SACL_NULL	OK	0	5	-
+q1440.exists.CreateFileW.NUL.owner_foreign	OK	1	0	-
+q1440.exists.CreateFileW.NUL.descriptor_revision_2	OK	0	1305	-
+q1440.exists.CreateFileW.NUL.DACL_AceSize_0	OK	0	1336	-
+q1440.exists.CreateFileW.NUL.descriptor_unreadable	OK	0	998	-
+q1440.exists.CreateFileW.NUL.label_low	OK	1	0	-
+q1440.exists.CreateDirectoryW.no_descriptor	OK	0	183	-
+q1440.exists.CreateDirectoryW.valid	OK	0	183	-
+q1440.exists.CreateDirectoryW.SACL	OK	0	183	-
+q1440.exists.CreateDirectoryW.SACL_empty	OK	0	183	-
+q1440.exists.CreateDirectoryW.SACL_NULL	OK	0	183	-
+q1440.exists.CreateDirectoryW.owner_foreign	OK	0	183	-
+q1440.exists.CreateDirectoryW.descriptor_revision_2	OK	0	1305	-
+q1440.exists.CreateDirectoryW.DACL_AceSize_0	OK	0	1336	-
+q1440.exists.CreateDirectoryW.descriptor_unreadable	OK	0	998	-
+q1440.exists.CreateDirectoryW.label_low	OK	0	183	-
+q1440.exists.RegCreateKeyExW.no_descriptor	OK	0	kept	disposition=2 key=yes
+q1440.exists.RegCreateKeyExW.valid	OK	0	kept	disposition=2 key=yes
+q1440.exists.RegCreateKeyExW.SACL	OK	5	kept	disposition=77 key=no
+q1440.exists.RegCreateKeyExW.SACL_empty	OK	0	kept	disposition=2 key=yes
+q1440.exists.RegCreateKeyExW.SACL_NULL	OK	5	kept	disposition=77 key=no
+q1440.exists.RegCreateKeyExW.owner_foreign	OK	0	kept	disposition=2 key=yes
+q1440.exists.RegCreateKeyExW.descriptor_revision_2	OK	87	kept	disposition=77 key=no
+q1440.exists.RegCreateKeyExW.DACL_AceSize_0	OK	87	kept	disposition=77 key=no
+q1440.exists.RegCreateKeyExW.descriptor_unreadable	OK	87	kept	disposition=77 key=no
+q1440.exists.RegCreateKeyExW.label_low	OK	0	kept	disposition=2 key=yes
+q1440.exists.CreateNamedPipeW.second_instance.no_descriptor	OK	1	183	-
+q1440.exists.CreateNamedPipeW.second_instance.valid	OK	1	183	-
+q1440.exists.CreateNamedPipeW.second_instance.SACL	OK	0	1314	-
+q1440.exists.CreateNamedPipeW.second_instance.SACL_empty	OK	1	183	-
+q1440.exists.CreateNamedPipeW.second_instance.SACL_NULL	OK	0	1314	-
+q1440.exists.CreateNamedPipeW.second_instance.owner_foreign	OK	1	183	-
+q1440.exists.CreateNamedPipeW.second_instance.descriptor_revision_2	OK	0	1305	-
+q1440.exists.CreateNamedPipeW.second_instance.DACL_AceSize_0	OK	0	1336	-
+q1440.exists.CreateNamedPipeW.second_instance.descriptor_unreadable	OK	0	998	-
+q1440.exists.CreateNamedPipeW.second_instance.label_low	OK	1	183	-
+q1440.exists.NtCreateEvent.OPENIF.no_descriptor	OK	0x40000000	-	-
+q1440.exists.NtCreateEvent.OPENIF.valid	OK	0x40000000	-	-
+q1440.exists.NtCreateEvent.OPENIF.SACL	OK	0xC0000061	-	-
+q1440.exists.NtCreateEvent.OPENIF.SACL_empty	OK	0x40000000	-	-
+q1440.exists.NtCreateEvent.OPENIF.SACL_NULL	OK	0xC0000061	-	-
+q1440.exists.NtCreateEvent.OPENIF.owner_foreign	OK	0x40000000	-	-
+q1440.exists.NtCreateEvent.OPENIF.descriptor_revision_2	OK	0xC0000058	-	-
+q1440.exists.NtCreateEvent.OPENIF.DACL_AceSize_0	OK	0xC0000077	-	-
+q1440.exists.NtCreateEvent.OPENIF.descriptor_unreadable	OK	0xC0000005	-	-
+q1440.exists.NtCreateEvent.OPENIF.label_low	OK	0x40000000	-	-
+q1440.exists.NtCreateSection.OPENIF.no_descriptor	OK	0x40000000	-	-
+q1440.exists.NtCreateSection.OPENIF.valid	OK	0x40000000	-	-
+q1440.exists.NtCreateSection.OPENIF.SACL	OK	0xC0000061	-	-
+q1440.exists.NtCreateSection.OPENIF.SACL_empty	OK	0x40000000	-	-
+q1440.exists.NtCreateSection.OPENIF.SACL_NULL	OK	0xC0000061	-	-
+q1440.exists.NtCreateSection.OPENIF.owner_foreign	OK	0x40000000	-	-
+q1440.exists.NtCreateSection.OPENIF.descriptor_revision_2	OK	0xC0000058	-	-
+q1440.exists.NtCreateSection.OPENIF.DACL_AceSize_0	OK	0xC0000077	-	-
+q1440.exists.NtCreateSection.OPENIF.descriptor_unreadable	OK	0xC0000005	-	-
+q1440.exists.NtCreateSection.OPENIF.label_low	OK	0x40000000	-	-
+q1440.exists.NtCreateFile.OPEN.no_descriptor	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.OPEN.valid	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.OPEN.SACL	OK	0xC0000061	-	-
+q1440.exists.NtCreateFile.OPEN.SACL_empty	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.OPEN.SACL_NULL	OK	0xC0000061	-	-
+q1440.exists.NtCreateFile.OPEN.owner_foreign	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.OPEN.descriptor_revision_2	OK	0xC0000058	-	-
+q1440.exists.NtCreateFile.OPEN.DACL_AceSize_0	OK	0xC0000077	-	-
+q1440.exists.NtCreateFile.OPEN.descriptor_unreadable	OK	0xC0000005	-	-
+q1440.exists.NtCreateFile.OPEN.label_low	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.OPEN_IF.no_descriptor	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.OPEN_IF.valid	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.OPEN_IF.SACL	OK	0xC0000061	-	-
+q1440.exists.NtCreateFile.OPEN_IF.SACL_empty	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.OPEN_IF.SACL_NULL	OK	0xC0000061	-	-
+q1440.exists.NtCreateFile.OPEN_IF.owner_foreign	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.OPEN_IF.descriptor_revision_2	OK	0xC0000058	-	-
+q1440.exists.NtCreateFile.OPEN_IF.DACL_AceSize_0	OK	0xC0000077	-	-
+q1440.exists.NtCreateFile.OPEN_IF.descriptor_unreadable	OK	0xC0000005	-	-
+q1440.exists.NtCreateFile.OPEN_IF.label_low	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.directory.OPEN.no_descriptor	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.directory.OPEN.valid	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.directory.OPEN.SACL	OK	0xC0000061	-	-
+q1440.exists.NtCreateFile.directory.OPEN.SACL_empty	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.directory.OPEN.SACL_NULL	OK	0xC0000061	-	-
+q1440.exists.NtCreateFile.directory.OPEN.owner_foreign	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.directory.OPEN.descriptor_revision_2	OK	0xC0000058	-	-
+q1440.exists.NtCreateFile.directory.OPEN.DACL_AceSize_0	OK	0xC0000077	-	-
+q1440.exists.NtCreateFile.directory.OPEN.descriptor_unreadable	OK	0xC0000005	-	-
+q1440.exists.NtCreateFile.directory.OPEN.label_low	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.directory.OPEN_IF.no_descriptor	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.directory.OPEN_IF.valid	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.directory.OPEN_IF.SACL	OK	0xC0000061	-	-
+q1440.exists.NtCreateFile.directory.OPEN_IF.SACL_empty	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.directory.OPEN_IF.SACL_NULL	OK	0xC0000061	-	-
+q1440.exists.NtCreateFile.directory.OPEN_IF.owner_foreign	OK	0x00000000	-	-
+q1440.exists.NtCreateFile.directory.OPEN_IF.descriptor_revision_2	OK	0xC0000058	-	-
+q1440.exists.NtCreateFile.directory.OPEN_IF.DACL_AceSize_0	OK	0xC0000077	-	-
+q1440.exists.NtCreateFile.directory.OPEN_IF.descriptor_unreadable	OK	0xC0000005	-	-
+q1440.exists.NtCreateFile.directory.OPEN_IF.label_low	OK	0x00000000	-	-
+q1440.exists.NtCreateKey.no_descriptor	OK	0x00000000	-	disposition=2
+q1440.exists.NtCreateKey.valid	OK	0x00000000	-	disposition=2
+q1440.exists.NtCreateKey.SACL	OK	0xC0000022	-	disposition=77
+q1440.exists.NtCreateKey.SACL_empty	OK	0x00000000	-	disposition=2
+q1440.exists.NtCreateKey.SACL_NULL	OK	0xC0000022	-	disposition=77
+q1440.exists.NtCreateKey.owner_foreign	OK	0x00000000	-	disposition=2
+q1440.exists.NtCreateKey.descriptor_revision_2	OK	0xC0000058	-	disposition=77
+q1440.exists.NtCreateKey.DACL_AceSize_0	OK	0xC0000077	-	disposition=77
+q1440.exists.NtCreateKey.descriptor_unreadable	OK	0xC0000005	-	disposition=77
+q1440.exists.NtCreateKey.label_low	OK	0x00000000	-	disposition=2
+q1440.exists.end	INFO	-	-	starts=1
+q1440.ntmore.NtCreateDebugObject.without_the_privilege.no_descriptor	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateDebugObject.without_the_privilege.valid	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateDebugObject.without_the_privilege.SACL	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateDebugObject.without_the_privilege.SACL_empty	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateDebugObject.without_the_privilege.SACL_NULL	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateDebugObject.without_the_privilege.owner_foreign	OK	0xC000005A	-	handle=no
+q1440.ntmore.NtCreateDebugObject.without_the_privilege.descriptor_revision_2	OK	0xC0000058	-	handle=no
+q1440.ntmore.NtCreateDebugObject.without_the_privilege.DACL_AceSize_0	OK	0xC0000077	-	handle=no
+q1440.ntmore.NtCreateDebugObject.without_the_privilege.descriptor_unreadable	OK	0xC0000005	-	handle=no
+q1440.ntmore.NtCreateDebugObject.without_the_privilege.label_low	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateDebugObject.without_the_privilege.label_medium	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateDebugObject.without_the_privilege.label_high	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateDebugObject.without_the_privilege.label_system	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateDebugObject.without_the_privilege.label_low_and_audit	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateEventPair.without_the_privilege.no_descriptor	OK	0xC0000002	-	handle=no
+q1440.ntmore.NtCreateEventPair.without_the_privilege.valid	OK	0xC0000002	-	handle=no
+q1440.ntmore.NtCreateEventPair.without_the_privilege.SACL	OK	0xC0000002	-	handle=no
+q1440.ntmore.NtCreateEventPair.without_the_privilege.SACL_empty	OK	0xC0000002	-	handle=no
+q1440.ntmore.NtCreateEventPair.without_the_privilege.SACL_NULL	OK	0xC0000002	-	handle=no
+q1440.ntmore.NtCreateEventPair.without_the_privilege.owner_foreign	OK	0xC0000002	-	handle=no
+q1440.ntmore.NtCreateEventPair.without_the_privilege.descriptor_revision_2	OK	0xC0000002	-	handle=no
+q1440.ntmore.NtCreateEventPair.without_the_privilege.DACL_AceSize_0	OK	0xC0000002	-	handle=no
+q1440.ntmore.NtCreateEventPair.without_the_privilege.descriptor_unreadable	OK	0xC0000005	-	handle=no
+q1440.ntmore.NtCreateEventPair.without_the_privilege.label_low	OK	0xC0000002	-	handle=no
+q1440.ntmore.NtCreateEventPair.without_the_privilege.label_medium	OK	0xC0000002	-	handle=no
+q1440.ntmore.NtCreateEventPair.without_the_privilege.label_high	OK	0xC0000002	-	handle=no
+q1440.ntmore.NtCreateEventPair.without_the_privilege.label_system	OK	0xC0000002	-	handle=no
+q1440.ntmore.NtCreateEventPair.without_the_privilege.label_low_and_audit	OK	0xC0000002	-	handle=no
+q1440.ntmore.NtDuplicateToken.primary.without_the_privilege.no_descriptor	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtDuplicateToken.primary.without_the_privilege.valid	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtDuplicateToken.primary.without_the_privilege.SACL	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtDuplicateToken.primary.without_the_privilege.SACL_empty	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtDuplicateToken.primary.without_the_privilege.SACL_NULL	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtDuplicateToken.primary.without_the_privilege.owner_foreign	OK	0xC000005A	-	handle=no
+q1440.ntmore.NtDuplicateToken.primary.without_the_privilege.descriptor_revision_2	OK	0xC0000058	-	handle=no
+q1440.ntmore.NtDuplicateToken.primary.without_the_privilege.DACL_AceSize_0	OK	0xC0000077	-	handle=no
+q1440.ntmore.NtDuplicateToken.primary.without_the_privilege.descriptor_unreadable	OK	0xC0000005	-	handle=no
+q1440.ntmore.NtDuplicateToken.primary.without_the_privilege.label_low	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtDuplicateToken.primary.without_the_privilege.label_medium	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtDuplicateToken.primary.without_the_privilege.label_high	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtDuplicateToken.primary.without_the_privilege.label_system	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtDuplicateToken.primary.without_the_privilege.label_low_and_audit	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtDuplicateToken.impersonation.without_the_privilege.no_descriptor	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtDuplicateToken.impersonation.without_the_privilege.valid	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtDuplicateToken.impersonation.without_the_privilege.SACL	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtDuplicateToken.impersonation.without_the_privilege.SACL_empty	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtDuplicateToken.impersonation.without_the_privilege.SACL_NULL	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtDuplicateToken.impersonation.without_the_privilege.owner_foreign	OK	0xC000005A	-	handle=no
+q1440.ntmore.NtDuplicateToken.impersonation.without_the_privilege.descriptor_revision_2	OK	0xC0000058	-	handle=no
+q1440.ntmore.NtDuplicateToken.impersonation.without_the_privilege.DACL_AceSize_0	OK	0xC0000077	-	handle=no
+q1440.ntmore.NtDuplicateToken.impersonation.without_the_privilege.descriptor_unreadable	OK	0xC0000005	-	handle=no
+q1440.ntmore.NtDuplicateToken.impersonation.without_the_privilege.label_low	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtDuplicateToken.impersonation.without_the_privilege.label_medium	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtDuplicateToken.impersonation.without_the_privilege.label_high	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtDuplicateToken.impersonation.without_the_privilege.label_system	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtDuplicateToken.impersonation.without_the_privilege.label_low_and_audit	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateUserProcess.process.without_the_privilege.no_descriptor	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateUserProcess.process.without_the_privilege.valid	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateUserProcess.process.without_the_privilege.SACL	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateUserProcess.process.without_the_privilege.SACL_empty	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateUserProcess.process.without_the_privilege.SACL_NULL	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateUserProcess.process.without_the_privilege.owner_foreign	OK	0xC000005A	-	handle=no
+q1440.ntmore.NtCreateUserProcess.process.without_the_privilege.descriptor_revision_2	OK	0xC0000058	-	handle=no
+q1440.ntmore.NtCreateUserProcess.process.without_the_privilege.DACL_AceSize_0	OK	0xC0000077	-	handle=no
+q1440.ntmore.NtCreateUserProcess.process.without_the_privilege.descriptor_unreadable	OK	0xC0000005	-	handle=no
+q1440.ntmore.NtCreateUserProcess.process.without_the_privilege.label_low	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateUserProcess.process.without_the_privilege.label_medium	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateUserProcess.process.without_the_privilege.label_high	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateUserProcess.process.without_the_privilege.label_system	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateUserProcess.process.without_the_privilege.label_low_and_audit	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateUserProcess.thread.without_the_privilege.no_descriptor	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateUserProcess.thread.without_the_privilege.valid	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateUserProcess.thread.without_the_privilege.SACL	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateUserProcess.thread.without_the_privilege.SACL_empty	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateUserProcess.thread.without_the_privilege.SACL_NULL	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateUserProcess.thread.without_the_privilege.owner_foreign	OK	0xC000005A	-	handle=no
+q1440.ntmore.NtCreateUserProcess.thread.without_the_privilege.descriptor_revision_2	OK	0xC0000058	-	handle=no
+q1440.ntmore.NtCreateUserProcess.thread.without_the_privilege.DACL_AceSize_0	OK	0xC0000077	-	handle=no
+q1440.ntmore.NtCreateUserProcess.thread.without_the_privilege.descriptor_unreadable	OK	0xC0000005	-	handle=no
+q1440.ntmore.NtCreateUserProcess.thread.without_the_privilege.label_low	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateUserProcess.thread.without_the_privilege.label_medium	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateUserProcess.thread.without_the_privilege.label_high	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateUserProcess.thread.without_the_privilege.label_system	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateUserProcess.thread.without_the_privilege.label_low_and_audit	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateThreadEx.without_the_privilege.no_descriptor	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateThreadEx.without_the_privilege.valid	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateThreadEx.without_the_privilege.SACL	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateThreadEx.without_the_privilege.SACL_empty	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateThreadEx.without_the_privilege.SACL_NULL	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateThreadEx.without_the_privilege.owner_foreign	OK	0xC000005A	-	handle=no
+q1440.ntmore.NtCreateThreadEx.without_the_privilege.descriptor_revision_2	OK	0xC0000058	-	handle=no
+q1440.ntmore.NtCreateThreadEx.without_the_privilege.DACL_AceSize_0	OK	0xC0000077	-	handle=no
+q1440.ntmore.NtCreateThreadEx.without_the_privilege.descriptor_unreadable	OK	0xC0000005	-	handle=no
+q1440.ntmore.NtCreateThreadEx.without_the_privilege.label_low	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateThreadEx.without_the_privilege.label_medium	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateThreadEx.without_the_privilege.label_high	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateThreadEx.without_the_privilege.label_system	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateThreadEx.without_the_privilege.label_low_and_audit	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateProcessEx.without_the_privilege.no_descriptor	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateProcessEx.without_the_privilege.valid	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateProcessEx.without_the_privilege.SACL	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateProcessEx.without_the_privilege.SACL_empty	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateProcessEx.without_the_privilege.SACL_NULL	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateProcessEx.without_the_privilege.owner_foreign	OK	0xC000005A	-	handle=no
+q1440.ntmore.NtCreateProcessEx.without_the_privilege.descriptor_revision_2	OK	0xC0000058	-	handle=no
+q1440.ntmore.NtCreateProcessEx.without_the_privilege.DACL_AceSize_0	OK	0xC0000077	-	handle=no
+q1440.ntmore.NtCreateProcessEx.without_the_privilege.descriptor_unreadable	OK	0xC0000005	-	handle=no
+q1440.ntmore.NtCreateProcessEx.without_the_privilege.label_low	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateProcessEx.without_the_privilege.label_medium	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateProcessEx.without_the_privilege.label_high	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateProcessEx.without_the_privilege.label_system	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateProcessEx.without_the_privilege.label_low_and_audit	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateNamedPipeFile.without_the_privilege.no_descriptor	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateNamedPipeFile.without_the_privilege.valid	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateNamedPipeFile.without_the_privilege.SACL	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateNamedPipeFile.without_the_privilege.SACL_empty	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateNamedPipeFile.without_the_privilege.SACL_NULL	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateNamedPipeFile.without_the_privilege.owner_foreign	OK	0xC000005A	-	handle=no
+q1440.ntmore.NtCreateNamedPipeFile.without_the_privilege.descriptor_revision_2	OK	0xC0000058	-	handle=no
+q1440.ntmore.NtCreateNamedPipeFile.without_the_privilege.DACL_AceSize_0	OK	0xC0000077	-	handle=no
+q1440.ntmore.NtCreateNamedPipeFile.without_the_privilege.descriptor_unreadable	OK	0xC0000005	-	handle=no
+q1440.ntmore.NtCreateNamedPipeFile.without_the_privilege.label_low	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateNamedPipeFile.without_the_privilege.label_medium	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateNamedPipeFile.without_the_privilege.label_high	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateNamedPipeFile.without_the_privilege.label_system	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateNamedPipeFile.without_the_privilege.label_low_and_audit	OK	0xC0000061	-	handle=no
+q1440.ntmore.NtCreateDebugObject.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateDebugObject.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateDebugObject.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateEventPair.SeSecurityPrivilege_on.SACL	OK	0xC0000002	-	handle=no
+q1440.ntmore.NtCreateEventPair.SeSecurityPrivilege_on.SACL_empty	OK	0xC0000002	-	handle=no
+q1440.ntmore.NtCreateEventPair.SeSecurityPrivilege_on.SACL_NULL	OK	0xC0000002	-	handle=no
+q1440.ntmore.NtDuplicateToken.primary.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtDuplicateToken.primary.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtDuplicateToken.primary.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtDuplicateToken.impersonation.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtDuplicateToken.impersonation.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtDuplicateToken.impersonation.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateUserProcess.process.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateUserProcess.process.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateUserProcess.process.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateUserProcess.thread.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateUserProcess.thread.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateUserProcess.thread.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateThreadEx.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateThreadEx.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateThreadEx.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateProcessEx.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateProcessEx.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateProcessEx.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateNamedPipeFile.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateNamedPipeFile.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	handle=yes
+q1440.ntmore.NtCreateNamedPipeFile.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	handle=yes
+q1440.ntmore.end	INFO	-	-	starts=1
+q1440.labels.CreateMutexW.label_low	OK	1	0	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.CreateMutexW.label_medium	OK	1	0	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.CreateMutexW.label_high	OK	1	0	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.CreateMutexW.label_system	OK	0	1314	-; label=-
+q1440.labels.CreateMutexW.label_low_and_audit	OK	0	1314	-; label=-
+q1440.labels.CreateMutexW.named.label_low	OK	1	0	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.CreateMutexW.named.label_medium	OK	1	0	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.CreateMutexW.named.label_high	OK	1	0	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.CreateMutexW.named.label_system	OK	0	1314	-; label=-
+q1440.labels.CreateMutexW.named.label_low_and_audit	OK	0	1314	-; label=-
+q1440.labels.CreateSemaphoreW.label_low	OK	1	0	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.CreateSemaphoreW.label_medium	OK	1	0	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.CreateSemaphoreW.label_high	OK	1	0	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.CreateSemaphoreW.label_system	OK	0	1314	-; label=-
+q1440.labels.CreateSemaphoreW.label_low_and_audit	OK	0	1314	-; label=-
+q1440.labels.CreateWaitableTimerW.label_low	OK	1	0	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.CreateWaitableTimerW.label_medium	OK	1	0	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.CreateWaitableTimerW.label_high	OK	1	0	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.CreateWaitableTimerW.label_system	OK	0	1314	-; label=-
+q1440.labels.CreateWaitableTimerW.label_low_and_audit	OK	0	1314	-; label=-
+q1440.labels.CreateEventW.label_low	OK	1	0	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.CreateEventW.label_medium	OK	1	0	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.CreateEventW.label_high	OK	1	0	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.CreateEventW.label_system	OK	0	1314	-; label=-
+q1440.labels.CreateEventW.label_low_and_audit	OK	0	1314	-; label=-
+q1440.labels.CreateJobObjectW.label_low	OK	1	0	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.CreateJobObjectW.label_medium	OK	1	0	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.CreateJobObjectW.label_high	OK	1	0	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.CreateJobObjectW.label_system	OK	0	1314	-; label=-
+q1440.labels.CreateJobObjectW.label_low_and_audit	OK	0	1314	-; label=-
+q1440.labels.CreateJobObjectW.named.label_low	OK	1	0	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.CreateJobObjectW.named.label_medium	OK	1	0	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.CreateJobObjectW.named.label_high	OK	1	0	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.CreateJobObjectW.named.label_system	OK	0	1314	-; label=-
+q1440.labels.CreateJobObjectW.named.label_low_and_audit	OK	0	1314	-; label=-
+q1440.labels.CreateFileMappingW.label_low	OK	1	0	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.CreateFileMappingW.label_medium	OK	1	0	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.CreateFileMappingW.label_high	OK	1	0	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.CreateFileMappingW.label_system	OK	0	1314	-; label=-
+q1440.labels.CreateFileMappingW.label_low_and_audit	OK	0	1314	-; label=-
+q1440.labels.CreateFileMappingW.named.label_low	OK	1	0	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.CreateFileMappingW.named.label_medium	OK	1	0	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.CreateFileMappingW.named.label_high	OK	1	0	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.CreateFileMappingW.named.label_system	OK	0	1314	-; label=-
+q1440.labels.CreateFileMappingW.named.label_low_and_audit	OK	0	1314	-; label=-
+q1440.labels.CreateThread.label_low	OK	1	kept	-; label=S:AI(ML;;NWNR;;;LW)
+q1440.labels.CreateThread.label_medium	OK	1	kept	-; label=S:AI(ML;;NWNR;;;ME)
+q1440.labels.CreateThread.label_high	OK	1	kept	-; label=S:AI(ML;;NWNR;;;HI)
+q1440.labels.CreateThread.label_system	OK	0	1314	-; label=-
+q1440.labels.CreateThread.label_low_and_audit	OK	0	1314	-; label=-
+q1440.labels.CreateProcessW.label_low	OK	1	0	-; label=S:AI(ML;;NWNR;;;LW)
+q1440.labels.CreateProcessW.label_medium	OK	1	0	-; label=S:AI(ML;;NWNR;;;ME)
+q1440.labels.CreateProcessW.label_high	OK	1	0	-; label=S:AI(ML;;NWNR;;;HI)
+q1440.labels.CreateProcessW.label_system	OK	0	1314	-; label=-
+q1440.labels.CreateProcessW.label_low_and_audit	OK	0	1314	-; label=-
+q1440.labels.DuplicateTokenEx.label_low	OK	1	kept	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.DuplicateTokenEx.label_medium	OK	1	kept	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.DuplicateTokenEx.label_high	OK	1	kept	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.DuplicateTokenEx.label_system	OK	0	1314	-; label=-
+q1440.labels.DuplicateTokenEx.label_low_and_audit	OK	0	1314	-; label=-
+q1440.labels.CreateDesktopW.label_low	OK	1	kept	-; label=-
+q1440.labels.CreateDesktopW.label_medium	OK	1	kept	-; label=-
+q1440.labels.CreateDesktopW.label_high	OK	1	kept	-; label=-
+q1440.labels.CreateDesktopW.label_system	OK	0	1314	-; label=-
+q1440.labels.CreateDesktopW.label_low_and_audit	OK	0	1314	-; label=-
+q1440.labels.CreateWindowStationW.label_low	OK	1	0	-; label=-
+q1440.labels.CreateWindowStationW.label_medium	OK	1	0	-; label=-
+q1440.labels.CreateWindowStationW.label_high	OK	1	0	-; label=-
+q1440.labels.CreateWindowStationW.label_system	OK	0	1314	-; label=-
+q1440.labels.CreateWindowStationW.label_low_and_audit	OK	0	1314	-; label=-
+q1440.labels.RegCreateKeyExW.label_low	OK	0	kept	disposition=1 afterwards open=0; label=-
+q1440.labels.RegCreateKeyExW.label_medium	OK	0	kept	disposition=1 afterwards open=0; label=-
+q1440.labels.RegCreateKeyExW.label_high	OK	0	kept	disposition=1 afterwards open=0; label=-
+q1440.labels.RegCreateKeyExW.label_system	OK	1314	kept	disposition=2 afterwards open=2; label=-
+q1440.labels.RegCreateKeyExW.label_low_and_audit	OK	5	kept	disposition=77 afterwards open=2; label=-
+q1440.labels.CreateFileW.label_low	OK	1	0	exists afterwards=1; label=S:AI(ML;;NW;;;LW)
+q1440.labels.CreateFileW.label_medium	OK	1	0	exists afterwards=1; label=S:AI(ML;;NW;;;ME)
+q1440.labels.CreateFileW.label_high	OK	1	0	exists afterwards=1; label=S:AI(ML;;NW;;;HI)
+q1440.labels.CreateFileW.label_system	OK	0	1314	exists afterwards=0; label=-
+q1440.labels.CreateFileW.label_low_and_audit	OK	0	1314	exists afterwards=0; label=-
+q1440.labels.CreateDirectoryW.label_low	OK	1	kept	exists afterwards=1; label=-
+q1440.labels.CreateDirectoryW.label_medium	OK	1	kept	exists afterwards=1; label=-
+q1440.labels.CreateDirectoryW.label_high	OK	1	kept	exists afterwards=1; label=-
+q1440.labels.CreateDirectoryW.label_system	OK	0	1314	exists afterwards=0; label=-
+q1440.labels.CreateDirectoryW.label_low_and_audit	OK	0	1314	exists afterwards=0; label=-
+q1440.labels.CreateNamedPipeW.label_low	OK	1	0	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.CreateNamedPipeW.label_medium	OK	1	0	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.CreateNamedPipeW.label_high	OK	1	0	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.CreateNamedPipeW.label_system	OK	0	1314	-; label=-
+q1440.labels.CreateNamedPipeW.label_low_and_audit	OK	0	1314	-; label=-
+q1440.labels.CreateMailslotW.label_low	OK	1	kept	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.CreateMailslotW.label_medium	OK	1	kept	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.CreateMailslotW.label_high	OK	1	kept	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.CreateMailslotW.label_system	OK	0	1314	-; label=-
+q1440.labels.CreateMailslotW.label_low_and_audit	OK	0	1314	-; label=-
+q1440.labels.CreateConsoleScreenBuffer.label_low	OK	1	kept	-; label=-
+q1440.labels.CreateConsoleScreenBuffer.label_medium	OK	1	kept	-; label=-
+q1440.labels.CreateConsoleScreenBuffer.label_high	OK	1	kept	-; label=-
+q1440.labels.CreateConsoleScreenBuffer.label_system	OK	1	kept	-; label=-
+q1440.labels.CreateConsoleScreenBuffer.label_low_and_audit	OK	0	5	-; label=-
+q1440.labels.CreatePrivateNamespaceW.label_low	OK	1	kept	-; label=-
+q1440.labels.CreatePrivateNamespaceW.label_medium	OK	1	kept	-; label=-
+q1440.labels.CreatePrivateNamespaceW.label_high	OK	1	kept	-; label=-
+q1440.labels.CreatePrivateNamespaceW.label_system	OK	0	1314	-; label=-
+q1440.labels.CreatePrivateNamespaceW.label_low_and_audit	OK	0	1314	-; label=-
+q1440.labels.NtCreateFile.label_low	OK	0x00000000	-	exists afterwards=1; label=(error 5)
+q1440.labels.NtCreateFile.label_medium	OK	0x00000000	-	exists afterwards=1; label=(error 5)
+q1440.labels.NtCreateFile.label_high	OK	0x00000000	-	exists afterwards=1; label=(error 5)
+q1440.labels.NtCreateFile.label_system	OK	0xC0000061	-	exists afterwards=0; label=-
+q1440.labels.NtCreateFile.label_low_and_audit	OK	0xC0000061	-	exists afterwards=0; label=-
+q1440.labels.NtCreateFile.directory.label_low	OK	0x00000000	-	exists afterwards=1; label=(error 5)
+q1440.labels.NtCreateFile.directory.label_medium	OK	0x00000000	-	exists afterwards=1; label=(error 5)
+q1440.labels.NtCreateFile.directory.label_high	OK	0x00000000	-	exists afterwards=1; label=(error 5)
+q1440.labels.NtCreateFile.directory.label_system	OK	0xC0000061	-	exists afterwards=0; label=-
+q1440.labels.NtCreateFile.directory.label_low_and_audit	OK	0xC0000061	-	exists afterwards=0; label=-
+q1440.labels.NtCreateSection.label_low	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.NtCreateSection.label_medium	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.NtCreateSection.label_high	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.NtCreateSection.label_system	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateSection.label_low_and_audit	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateEvent.label_low	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.NtCreateEvent.label_medium	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.NtCreateEvent.label_high	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.NtCreateEvent.label_system	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateEvent.label_low_and_audit	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateMutant.label_low	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.NtCreateMutant.label_medium	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.NtCreateMutant.label_high	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.NtCreateMutant.label_system	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateMutant.label_low_and_audit	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateSemaphore.label_low	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.NtCreateSemaphore.label_medium	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.NtCreateSemaphore.label_high	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.NtCreateSemaphore.label_system	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateSemaphore.label_low_and_audit	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateTimer.label_low	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.NtCreateTimer.label_medium	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.NtCreateTimer.label_high	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.NtCreateTimer.label_system	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateTimer.label_low_and_audit	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateJobObject.label_low	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.NtCreateJobObject.label_medium	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.NtCreateJobObject.label_high	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.NtCreateJobObject.label_system	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateJobObject.label_low_and_audit	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateIoCompletion.label_low	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.NtCreateIoCompletion.label_medium	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.NtCreateIoCompletion.label_high	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.NtCreateIoCompletion.label_system	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateIoCompletion.label_low_and_audit	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateKeyedEvent.label_low	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.NtCreateKeyedEvent.label_medium	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.NtCreateKeyedEvent.label_high	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.NtCreateKeyedEvent.label_system	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateKeyedEvent.label_low_and_audit	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateDirectoryObject.label_low	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.NtCreateDirectoryObject.label_medium	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.NtCreateDirectoryObject.label_high	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.NtCreateDirectoryObject.label_system	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateDirectoryObject.label_low_and_audit	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateSymbolicLinkObject.label_low	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;LW)
+q1440.labels.NtCreateSymbolicLinkObject.label_medium	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;ME)
+q1440.labels.NtCreateSymbolicLinkObject.label_high	OK	0x00000000	-	-; label=S:AI(ML;;NW;;;HI)
+q1440.labels.NtCreateSymbolicLinkObject.label_system	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateSymbolicLinkObject.label_low_and_audit	OK	0xC0000061	-	-; label=-
+q1440.labels.NtCreateKey.label_low	OK	0x00000000	-	disposition=1; label=(error 1018)
+q1440.labels.NtCreateKey.label_medium	OK	0x00000000	-	disposition=1; label=(error 1018)
+q1440.labels.NtCreateKey.label_high	OK	0x00000000	-	disposition=1; label=(error 1018)
+q1440.labels.NtCreateKey.label_system	OK	0xC0000061	-	disposition=77; label=-
+q1440.labels.NtCreateKey.label_low_and_audit	OK	0xC0000061	-	disposition=77; label=-
+q1440.labels.RtlCreateUserThread.label_low	OK	0x00000000	-	-; label=S:AI(ML;;NWNR;;;LW)
+q1440.labels.RtlCreateUserThread.label_medium	OK	0x00000000	-	-; label=S:AI(ML;;NWNR;;;ME)
+q1440.labels.RtlCreateUserThread.label_high	OK	0x00000000	-	-; label=S:AI(ML;;NWNR;;;HI)
+q1440.labels.RtlCreateUserThread.label_system	OK	0xC0000061	-	-; label=-
+q1440.labels.RtlCreateUserThread.label_low_and_audit	OK	0xC0000061	-	-; label=-
+q1440.labels.end	INFO	-	-	starts=1
+q1440.sacls.AccessCheck.absolute.SACL_absent	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheck.absolute.SACL_NULL	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheck.absolute.SACL_AclSize_8	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheck.absolute.SACL_AclSize_0	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheck.absolute.SACL_AclSize_4	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheck.absolute.SACL_AclSize_7	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheck.absolute.SACL_AclSize_9	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheck.absolute.SACL_AclSize_64	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheck.absolute.SACL_AclSize_64.AceCount_5	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheck.absolute.SACL_AclSize_0.AceCount_1	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheck.absolute.SACL_revision_0	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheck.absolute.SACL_revision_9	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheck.absolute.SACL_one_audit_ACE	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheck.absolute.SACL_AceSize_0	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheck.absolute.SACL_AceSize_128	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheck.absolute.SACL_unreadable	OK	0	998	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.absolute.SACL_absent	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheckByType.absolute.SACL_NULL	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheckByType.absolute.SACL_AclSize_8	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheckByType.absolute.SACL_AclSize_0	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.absolute.SACL_AclSize_4	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.absolute.SACL_AclSize_7	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.absolute.SACL_AclSize_9	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheckByType.absolute.SACL_AclSize_64	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheckByType.absolute.SACL_AclSize_64.AceCount_5	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.absolute.SACL_AclSize_0.AceCount_1	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.absolute.SACL_revision_0	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.absolute.SACL_revision_9	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.absolute.SACL_one_audit_ACE	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheckByType.absolute.SACL_AceSize_0	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.absolute.SACL_AceSize_128	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.absolute.SACL_unreadable	OK	0	998	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.absolute.SACL_absent	OK	1	kept	GrantedAccess=0 AccessStatus=5
+q1440.sacls.AccessCheckByTypeResultList.absolute.SACL_NULL	OK	1	kept	GrantedAccess=0 AccessStatus=5
+q1440.sacls.AccessCheckByTypeResultList.absolute.SACL_AclSize_8	OK	1	kept	GrantedAccess=0 AccessStatus=5
+q1440.sacls.AccessCheckByTypeResultList.absolute.SACL_AclSize_0	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.absolute.SACL_AclSize_4	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.absolute.SACL_AclSize_7	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.absolute.SACL_AclSize_9	OK	1	kept	GrantedAccess=0 AccessStatus=5
+q1440.sacls.AccessCheckByTypeResultList.absolute.SACL_AclSize_64	OK	1	kept	GrantedAccess=0 AccessStatus=5
+q1440.sacls.AccessCheckByTypeResultList.absolute.SACL_AclSize_64.AceCount_5	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.absolute.SACL_AclSize_0.AceCount_1	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.absolute.SACL_revision_0	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.absolute.SACL_revision_9	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.absolute.SACL_one_audit_ACE	OK	1	kept	GrantedAccess=0 AccessStatus=5
+q1440.sacls.AccessCheckByTypeResultList.absolute.SACL_AceSize_0	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.absolute.SACL_AceSize_128	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.absolute.SACL_unreadable	OK	0	998	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.absolute.SACL_absent	OK	0x00000000	-	GrantedAccess=0 AccessStatus=C0000022
+q1440.sacls.NtAccessCheck.absolute.SACL_NULL	OK	0x00000000	-	GrantedAccess=0 AccessStatus=C0000022
+q1440.sacls.NtAccessCheck.absolute.SACL_AclSize_8	OK	0x00000000	-	GrantedAccess=0 AccessStatus=C0000022
+q1440.sacls.NtAccessCheck.absolute.SACL_AclSize_0	OK	0xC0000077	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.absolute.SACL_AclSize_4	OK	0xC0000077	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.absolute.SACL_AclSize_7	OK	0xC0000077	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.absolute.SACL_AclSize_9	OK	0x00000000	-	GrantedAccess=0 AccessStatus=C0000022
+q1440.sacls.NtAccessCheck.absolute.SACL_AclSize_64	OK	0x00000000	-	GrantedAccess=0 AccessStatus=C0000022
+q1440.sacls.NtAccessCheck.absolute.SACL_AclSize_64.AceCount_5	OK	0xC0000077	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.absolute.SACL_AclSize_0.AceCount_1	OK	0xC0000077	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.absolute.SACL_revision_0	OK	0xC0000077	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.absolute.SACL_revision_9	OK	0xC0000077	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.absolute.SACL_one_audit_ACE	OK	0x00000000	-	GrantedAccess=0 AccessStatus=C0000022
+q1440.sacls.NtAccessCheck.absolute.SACL_AceSize_0	OK	0xC0000077	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.absolute.SACL_AceSize_128	OK	0xC0000077	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.absolute.SACL_unreadable	OK	0xC0000005	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.IsValidSecurityDescriptor.absolute.SACL_absent	OK	1	kept	-
+q1440.sacls.IsValidSecurityDescriptor.absolute.SACL_NULL	OK	1	kept	-
+q1440.sacls.IsValidSecurityDescriptor.absolute.SACL_AclSize_8	OK	1	kept	-
+q1440.sacls.IsValidSecurityDescriptor.absolute.SACL_AclSize_0	OK	0	1338	-
+q1440.sacls.IsValidSecurityDescriptor.absolute.SACL_AclSize_4	OK	0	1338	-
+q1440.sacls.IsValidSecurityDescriptor.absolute.SACL_AclSize_7	OK	0	1338	-
+q1440.sacls.IsValidSecurityDescriptor.absolute.SACL_AclSize_9	OK	1	kept	-
+q1440.sacls.IsValidSecurityDescriptor.absolute.SACL_AclSize_64	OK	1	kept	-
+q1440.sacls.IsValidSecurityDescriptor.absolute.SACL_AclSize_64.AceCount_5	OK	0	1338	-
+q1440.sacls.IsValidSecurityDescriptor.absolute.SACL_AclSize_0.AceCount_1	OK	0	1338	-
+q1440.sacls.IsValidSecurityDescriptor.absolute.SACL_revision_0	OK	0	1338	-
+q1440.sacls.IsValidSecurityDescriptor.absolute.SACL_revision_9	OK	0	1338	-
+q1440.sacls.IsValidSecurityDescriptor.absolute.SACL_one_audit_ACE	OK	1	kept	-
+q1440.sacls.IsValidSecurityDescriptor.absolute.SACL_AceSize_0	OK	0	1338	-
+q1440.sacls.IsValidSecurityDescriptor.absolute.SACL_AceSize_128	OK	0	1338	-
+q1440.sacls.IsValidSecurityDescriptor.absolute.SACL_unreadable	OK	0	1338	-
+q1440.sacls.IsValidAcl.absolute.SACL_AclSize_8	OK	1	kept	-
+q1440.sacls.IsValidAcl.absolute.SACL_AclSize_0	OK	0	1336	-
+q1440.sacls.IsValidAcl.absolute.SACL_AclSize_4	OK	0	1336	-
+q1440.sacls.IsValidAcl.absolute.SACL_AclSize_7	OK	0	1336	-
+q1440.sacls.IsValidAcl.absolute.SACL_AclSize_9	OK	1	kept	-
+q1440.sacls.IsValidAcl.absolute.SACL_AclSize_64	OK	1	kept	-
+q1440.sacls.IsValidAcl.absolute.SACL_AclSize_64.AceCount_5	OK	0	1336	-
+q1440.sacls.IsValidAcl.absolute.SACL_AclSize_0.AceCount_1	OK	0	1336	-
+q1440.sacls.IsValidAcl.absolute.SACL_revision_0	OK	0	1336	-
+q1440.sacls.IsValidAcl.absolute.SACL_revision_9	OK	0	1336	-
+q1440.sacls.IsValidAcl.absolute.SACL_one_audit_ACE	OK	1	kept	-
+q1440.sacls.IsValidAcl.absolute.SACL_AceSize_0	OK	0	1336	-
+q1440.sacls.IsValidAcl.absolute.SACL_AceSize_128	OK	0	1336	-
+q1440.sacls.IsValidAcl.absolute.SACL_unreadable	OK	0	1336	-
+q1440.sacls.SetKernelObjectSecurity.SACL.absolute.SACL_absent	OK	1	kept	handle=1 SACL afterwards=S:NO_ACCESS_CONTROL
+q1440.sacls.SetKernelObjectSecurity.SACL.absolute.SACL_NULL	OK	1	kept	handle=1 SACL afterwards=S:NO_ACCESS_CONTROL
+q1440.sacls.SetKernelObjectSecurity.SACL.absolute.SACL_AclSize_8	OK	1	kept	handle=1 SACL afterwards=S:
+q1440.sacls.SetKernelObjectSecurity.SACL.absolute.SACL_AclSize_0	OK	0	1336	handle=1 SACL afterwards=(empty)
+q1440.sacls.SetKernelObjectSecurity.SACL.absolute.SACL_AclSize_4	OK	0	1336	handle=1 SACL afterwards=(empty)
+q1440.sacls.SetKernelObjectSecurity.SACL.absolute.SACL_AclSize_7	OK	0	1336	handle=1 SACL afterwards=(empty)
+q1440.sacls.SetKernelObjectSecurity.SACL.absolute.SACL_AclSize_9	OK	1	kept	handle=1 SACL afterwards=S:
+q1440.sacls.SetKernelObjectSecurity.SACL.absolute.SACL_AclSize_64	OK	1	kept	handle=1 SACL afterwards=S:
+q1440.sacls.SetKernelObjectSecurity.SACL.absolute.SACL_AclSize_64.AceCount_5	OK	0	1336	handle=1 SACL afterwards=(empty)
+q1440.sacls.SetKernelObjectSecurity.SACL.absolute.SACL_AclSize_0.AceCount_1	OK	0	1336	handle=1 SACL afterwards=(empty)
+q1440.sacls.SetKernelObjectSecurity.SACL.absolute.SACL_revision_0	OK	0	1336	handle=1 SACL afterwards=(empty)
+q1440.sacls.SetKernelObjectSecurity.SACL.absolute.SACL_revision_9	OK	0	1336	handle=1 SACL afterwards=(empty)
+q1440.sacls.SetKernelObjectSecurity.SACL.absolute.SACL_one_audit_ACE	OK	1	kept	handle=1 SACL afterwards=S:(AU;SAFA;CC;;;WD)
+q1440.sacls.SetKernelObjectSecurity.SACL.absolute.SACL_AceSize_0	OK	0	1336	handle=1 SACL afterwards=(empty)
+q1440.sacls.SetKernelObjectSecurity.SACL.absolute.SACL_AceSize_128	OK	0	1336	handle=1 SACL afterwards=(empty)
+q1440.sacls.SetKernelObjectSecurity.SACL.absolute.SACL_unreadable	OK	0	998	handle=1 SACL afterwards=(empty)
+q1440.sacls.AccessCheck.self_relative.SACL_absent	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheck.self_relative.SACL_NULL	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheck.self_relative.SACL_AclSize_8	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheck.self_relative.SACL_AclSize_0	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheck.self_relative.SACL_AclSize_4	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheck.self_relative.SACL_AclSize_7	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheck.self_relative.SACL_AclSize_9	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheck.self_relative.SACL_AclSize_64	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheck.self_relative.SACL_AclSize_64.AceCount_5	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheck.self_relative.SACL_AclSize_0.AceCount_1	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheck.self_relative.SACL_revision_0	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheck.self_relative.SACL_revision_9	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheck.self_relative.SACL_one_audit_ACE	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheck.self_relative.SACL_AceSize_0	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheck.self_relative.SACL_AceSize_128	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.self_relative.SACL_absent	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheckByType.self_relative.SACL_NULL	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheckByType.self_relative.SACL_AclSize_8	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheckByType.self_relative.SACL_AclSize_0	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.self_relative.SACL_AclSize_4	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.self_relative.SACL_AclSize_7	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.self_relative.SACL_AclSize_9	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheckByType.self_relative.SACL_AclSize_64	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheckByType.self_relative.SACL_AclSize_64.AceCount_5	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.self_relative.SACL_AclSize_0.AceCount_1	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.self_relative.SACL_revision_0	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.self_relative.SACL_revision_9	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.self_relative.SACL_one_audit_ACE	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.sacls.AccessCheckByType.self_relative.SACL_AceSize_0	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByType.self_relative.SACL_AceSize_128	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.self_relative.SACL_absent	OK	1	kept	GrantedAccess=0 AccessStatus=5
+q1440.sacls.AccessCheckByTypeResultList.self_relative.SACL_NULL	OK	1	kept	GrantedAccess=0 AccessStatus=5
+q1440.sacls.AccessCheckByTypeResultList.self_relative.SACL_AclSize_8	OK	1	kept	GrantedAccess=0 AccessStatus=5
+q1440.sacls.AccessCheckByTypeResultList.self_relative.SACL_AclSize_0	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.self_relative.SACL_AclSize_4	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.self_relative.SACL_AclSize_7	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.self_relative.SACL_AclSize_9	OK	1	kept	GrantedAccess=0 AccessStatus=5
+q1440.sacls.AccessCheckByTypeResultList.self_relative.SACL_AclSize_64	OK	1	kept	GrantedAccess=0 AccessStatus=5
+q1440.sacls.AccessCheckByTypeResultList.self_relative.SACL_AclSize_64.AceCount_5	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.self_relative.SACL_AclSize_0.AceCount_1	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.self_relative.SACL_revision_0	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.self_relative.SACL_revision_9	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.self_relative.SACL_one_audit_ACE	OK	1	kept	GrantedAccess=0 AccessStatus=5
+q1440.sacls.AccessCheckByTypeResultList.self_relative.SACL_AceSize_0	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.AccessCheckByTypeResultList.self_relative.SACL_AceSize_128	OK	0	1336	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.self_relative.SACL_absent	OK	0x00000000	-	GrantedAccess=0 AccessStatus=C0000022
+q1440.sacls.NtAccessCheck.self_relative.SACL_NULL	OK	0x00000000	-	GrantedAccess=0 AccessStatus=C0000022
+q1440.sacls.NtAccessCheck.self_relative.SACL_AclSize_8	OK	0x00000000	-	GrantedAccess=0 AccessStatus=C0000022
+q1440.sacls.NtAccessCheck.self_relative.SACL_AclSize_0	OK	0xC0000077	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.self_relative.SACL_AclSize_4	OK	0xC0000077	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.self_relative.SACL_AclSize_7	OK	0xC0000077	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.self_relative.SACL_AclSize_9	OK	0x00000000	-	GrantedAccess=0 AccessStatus=C0000022
+q1440.sacls.NtAccessCheck.self_relative.SACL_AclSize_64	OK	0x00000000	-	GrantedAccess=0 AccessStatus=C0000022
+q1440.sacls.NtAccessCheck.self_relative.SACL_AclSize_64.AceCount_5	OK	0xC0000077	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.self_relative.SACL_AclSize_0.AceCount_1	OK	0xC0000077	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.self_relative.SACL_revision_0	OK	0xC0000077	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.self_relative.SACL_revision_9	OK	0xC0000077	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.self_relative.SACL_one_audit_ACE	OK	0x00000000	-	GrantedAccess=0 AccessStatus=C0000022
+q1440.sacls.NtAccessCheck.self_relative.SACL_AceSize_0	OK	0xC0000077	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.NtAccessCheck.self_relative.SACL_AceSize_128	OK	0xC0000077	-	GrantedAccess=5A5A5A5A AccessStatus=5A
+q1440.sacls.IsValidSecurityDescriptor.self_relative.SACL_absent	OK	1	kept	-
+q1440.sacls.IsValidSecurityDescriptor.self_relative.SACL_NULL	OK	1	kept	-
+q1440.sacls.IsValidSecurityDescriptor.self_relative.SACL_AclSize_8	OK	1	kept	-
+q1440.sacls.IsValidSecurityDescriptor.self_relative.SACL_AclSize_0	OK	0	1338	-
+q1440.sacls.IsValidSecurityDescriptor.self_relative.SACL_AclSize_4	OK	0	1338	-
+q1440.sacls.IsValidSecurityDescriptor.self_relative.SACL_AclSize_7	OK	0	1338	-
+q1440.sacls.IsValidSecurityDescriptor.self_relative.SACL_AclSize_9	OK	1	kept	-
+q1440.sacls.IsValidSecurityDescriptor.self_relative.SACL_AclSize_64	OK	1	kept	-
+q1440.sacls.IsValidSecurityDescriptor.self_relative.SACL_AclSize_64.AceCount_5	OK	0	1338	-
+q1440.sacls.IsValidSecurityDescriptor.self_relative.SACL_AclSize_0.AceCount_1	OK	0	1338	-
+q1440.sacls.IsValidSecurityDescriptor.self_relative.SACL_revision_0	OK	0	1338	-
+q1440.sacls.IsValidSecurityDescriptor.self_relative.SACL_revision_9	OK	0	1338	-
+q1440.sacls.IsValidSecurityDescriptor.self_relative.SACL_one_audit_ACE	OK	1	kept	-
+q1440.sacls.IsValidSecurityDescriptor.self_relative.SACL_AceSize_0	OK	0	1338	-
+q1440.sacls.IsValidSecurityDescriptor.self_relative.SACL_AceSize_128	OK	0	1338	-
+q1440.sacls.SetKernelObjectSecurity.SACL.self_relative.SACL_absent	OK	1	kept	handle=1 SACL afterwards=S:NO_ACCESS_CONTROL
+q1440.sacls.SetKernelObjectSecurity.SACL.self_relative.SACL_NULL	OK	1	kept	handle=1 SACL afterwards=S:NO_ACCESS_CONTROL
+q1440.sacls.SetKernelObjectSecurity.SACL.self_relative.SACL_AclSize_8	OK	1	kept	handle=1 SACL afterwards=S:
+q1440.sacls.SetKernelObjectSecurity.SACL.self_relative.SACL_AclSize_0	OK	0	1336	handle=1 SACL afterwards=(empty)
+q1440.sacls.SetKernelObjectSecurity.SACL.self_relative.SACL_AclSize_4	OK	0	1336	handle=1 SACL afterwards=(empty)
+q1440.sacls.SetKernelObjectSecurity.SACL.self_relative.SACL_AclSize_7	OK	0	1336	handle=1 SACL afterwards=(empty)
+q1440.sacls.SetKernelObjectSecurity.SACL.self_relative.SACL_AclSize_9	OK	1	kept	handle=1 SACL afterwards=S:
+q1440.sacls.SetKernelObjectSecurity.SACL.self_relative.SACL_AclSize_64	OK	1	kept	handle=1 SACL afterwards=S:
+q1440.sacls.SetKernelObjectSecurity.SACL.self_relative.SACL_AclSize_64.AceCount_5	OK	0	1336	handle=1 SACL afterwards=(empty)
+q1440.sacls.SetKernelObjectSecurity.SACL.self_relative.SACL_AclSize_0.AceCount_1	OK	0	1336	handle=1 SACL afterwards=(empty)
+q1440.sacls.SetKernelObjectSecurity.SACL.self_relative.SACL_revision_0	OK	0	1336	handle=1 SACL afterwards=(empty)
+q1440.sacls.SetKernelObjectSecurity.SACL.self_relative.SACL_revision_9	OK	0	1336	handle=1 SACL afterwards=(empty)
+q1440.sacls.SetKernelObjectSecurity.SACL.self_relative.SACL_one_audit_ACE	OK	1	kept	handle=1 SACL afterwards=S:(AU;SAFA;CC;;;WD)
+q1440.sacls.SetKernelObjectSecurity.SACL.self_relative.SACL_AceSize_0	OK	0	1336	handle=1 SACL afterwards=(empty)
+q1440.sacls.SetKernelObjectSecurity.SACL.self_relative.SACL_AceSize_128	OK	0	1336	handle=1 SACL afterwards=(empty)
+q1440.sacls.end	INFO	-	-	starts=1
+q1440.kept.RegCreateKeyExW.one_key.without_the_privilege.no_descriptor	OK	0	kept	key=yes disposition=1; afterwards open=0 O:BAG:S-1-5-21-*-513D:(A;OICI;KA;;;LA)(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)(A;OICI;KR;;;RC) SACL=(empty); parent=-
+q1440.kept.RegCreateKeyExW.one_key.without_the_privilege.valid	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=(empty); parent=-
+q1440.kept.RegCreateKeyExW.one_key.without_the_privilege.SACL	OK	5	kept	key=NULL disposition=77; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.one_key.without_the_privilege.SACL_empty	OK	1314	kept	key=NULL disposition=2; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.one_key.without_the_privilege.SACL_NULL	OK	5	kept	key=NULL disposition=77; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=(empty); parent=-
+q1440.kept.RegCreateKeyExW.one_key.without_the_privilege.owner_foreign	OK	1307	kept	key=NULL disposition=2; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.one_key.without_the_privilege.descriptor_revision_2	OK	87	kept	key=kept disposition=77; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.one_key.without_the_privilege.DACL_AceSize_0	OK	87	kept	key=kept disposition=77; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.one_key.without_the_privilege.descriptor_unreadable	OK	87	kept	key=kept disposition=77; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.one_key.without_the_privilege.label_low	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=S:AI(ML;;NW;;;LW); parent=-
+q1440.kept.RegCreateKeyExW.one_key.without_the_privilege.label_medium	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=S:AI(ML;;NW;;;ME); parent=-
+q1440.kept.RegCreateKeyExW.one_key.without_the_privilege.label_high	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=S:AI(ML;;NW;;;HI); parent=-
+q1440.kept.RegCreateKeyExW.one_key.without_the_privilege.label_system	OK	1314	kept	key=NULL disposition=2; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.one_key.without_the_privilege.label_low_and_audit	OK	5	kept	key=NULL disposition=77; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.with_a_new_parent.without_the_privilege.no_descriptor	OK	0	kept	key=yes disposition=1; afterwards open=0 O:BAG:S-1-5-21-*-513D:(A;OICI;KA;;;LA)(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)(A;OICI;KR;;;RC) SACL=(empty); parent=O:BAG:S-1-5-21-*-513D:(A;OICI;KA;;;LA)(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)(A;OICI;KR;;;RC)
+q1440.kept.RegCreateKeyExW.with_a_new_parent.without_the_privilege.valid	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=(empty); parent=O:LAG:LAD:(A;;KA;;;WD)
+q1440.kept.RegCreateKeyExW.with_a_new_parent.without_the_privilege.SACL	OK	5	kept	key=NULL disposition=77; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.with_a_new_parent.without_the_privilege.SACL_empty	OK	1314	kept	key=NULL disposition=2; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.with_a_new_parent.without_the_privilege.SACL_NULL	OK	5	kept	key=NULL disposition=77; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.with_a_new_parent.without_the_privilege.owner_foreign	OK	1307	kept	key=NULL disposition=2; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.with_a_new_parent.without_the_privilege.descriptor_revision_2	OK	87	kept	key=kept disposition=77; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.with_a_new_parent.without_the_privilege.DACL_AceSize_0	OK	87	kept	key=kept disposition=77; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.with_a_new_parent.without_the_privilege.descriptor_unreadable	OK	87	kept	key=kept disposition=77; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.with_a_new_parent.without_the_privilege.label_low	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=S:AI(ML;;NW;;;LW); parent=O:LAG:LAD:(A;;KA;;;WD)
+q1440.kept.RegCreateKeyExW.with_a_new_parent.without_the_privilege.label_medium	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=S:AI(ML;;NW;;;ME); parent=O:LAG:LAD:(A;;KA;;;WD)
+q1440.kept.RegCreateKeyExW.with_a_new_parent.without_the_privilege.label_high	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=S:AI(ML;;NW;;;HI); parent=O:LAG:LAD:(A;;KA;;;WD)
+q1440.kept.RegCreateKeyExW.with_a_new_parent.without_the_privilege.label_system	OK	1314	kept	key=NULL disposition=2; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.with_a_new_parent.without_the_privilege.label_low_and_audit	OK	5	kept	key=NULL disposition=77; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.one_key.SeSecurityPrivilege_on.no_descriptor	OK	0	kept	key=yes disposition=1; afterwards open=0 O:BAG:S-1-5-21-*-513D:(A;OICI;KA;;;LA)(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)(A;OICI;KR;;;RC) SACL=(empty); parent=-
+q1440.kept.RegCreateKeyExW.one_key.SeSecurityPrivilege_on.valid	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=(empty); parent=-
+q1440.kept.RegCreateKeyExW.one_key.SeSecurityPrivilege_on.SACL	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=S:(AU;SAFA;KA;;;WD); parent=-
+q1440.kept.RegCreateKeyExW.one_key.SeSecurityPrivilege_on.SACL_empty	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=S:; parent=-
+q1440.kept.RegCreateKeyExW.one_key.SeSecurityPrivilege_on.SACL_NULL	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=(empty); parent=-
+q1440.kept.RegCreateKeyExW.one_key.SeSecurityPrivilege_on.owner_foreign	OK	1307	kept	key=NULL disposition=2; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.one_key.SeSecurityPrivilege_on.descriptor_revision_2	OK	87	kept	key=kept disposition=77; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.one_key.SeSecurityPrivilege_on.DACL_AceSize_0	OK	87	kept	key=kept disposition=77; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.one_key.SeSecurityPrivilege_on.descriptor_unreadable	OK	87	kept	key=kept disposition=77; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.one_key.SeSecurityPrivilege_on.label_low	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=S:AI(ML;;NW;;;LW); parent=-
+q1440.kept.RegCreateKeyExW.one_key.SeSecurityPrivilege_on.label_medium	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=S:AI(ML;;NW;;;ME); parent=-
+q1440.kept.RegCreateKeyExW.one_key.SeSecurityPrivilege_on.label_high	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=S:AI(ML;;NW;;;HI); parent=-
+q1440.kept.RegCreateKeyExW.one_key.SeSecurityPrivilege_on.label_system	OK	1314	kept	key=NULL disposition=2; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.one_key.SeSecurityPrivilege_on.label_low_and_audit	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=S:AI(AU;SAFA;KA;;;WD)(ML;;NW;;;LW); parent=-
+q1440.kept.RegCreateKeyExW.with_a_new_parent.SeSecurityPrivilege_on.no_descriptor	OK	0	kept	key=yes disposition=1; afterwards open=0 O:BAG:S-1-5-21-*-513D:(A;OICI;KA;;;LA)(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)(A;OICI;KR;;;RC) SACL=(empty); parent=O:BAG:S-1-5-21-*-513D:(A;OICI;KA;;;LA)(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)(A;OICI;KR;;;RC)
+q1440.kept.RegCreateKeyExW.with_a_new_parent.SeSecurityPrivilege_on.valid	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=(empty); parent=O:LAG:LAD:(A;;KA;;;WD)
+q1440.kept.RegCreateKeyExW.with_a_new_parent.SeSecurityPrivilege_on.SACL	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=S:(AU;SAFA;KA;;;WD); parent=O:LAG:LAD:(A;;KA;;;WD)
+q1440.kept.RegCreateKeyExW.with_a_new_parent.SeSecurityPrivilege_on.SACL_empty	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=S:; parent=O:LAG:LAD:(A;;KA;;;WD)
+q1440.kept.RegCreateKeyExW.with_a_new_parent.SeSecurityPrivilege_on.SACL_NULL	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=(empty); parent=O:LAG:LAD:(A;;KA;;;WD)
+q1440.kept.RegCreateKeyExW.with_a_new_parent.SeSecurityPrivilege_on.owner_foreign	OK	1307	kept	key=NULL disposition=2; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.with_a_new_parent.SeSecurityPrivilege_on.descriptor_revision_2	OK	87	kept	key=kept disposition=77; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.with_a_new_parent.SeSecurityPrivilege_on.DACL_AceSize_0	OK	87	kept	key=kept disposition=77; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.with_a_new_parent.SeSecurityPrivilege_on.descriptor_unreadable	OK	87	kept	key=kept disposition=77; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.with_a_new_parent.SeSecurityPrivilege_on.label_low	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=S:AI(ML;;NW;;;LW); parent=O:LAG:LAD:(A;;KA;;;WD)
+q1440.kept.RegCreateKeyExW.with_a_new_parent.SeSecurityPrivilege_on.label_medium	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=S:AI(ML;;NW;;;ME); parent=O:LAG:LAD:(A;;KA;;;WD)
+q1440.kept.RegCreateKeyExW.with_a_new_parent.SeSecurityPrivilege_on.label_high	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=S:AI(ML;;NW;;;HI); parent=O:LAG:LAD:(A;;KA;;;WD)
+q1440.kept.RegCreateKeyExW.with_a_new_parent.SeSecurityPrivilege_on.label_system	OK	1314	kept	key=NULL disposition=2; afterwards open=2 - SACL=-; parent=-
+q1440.kept.RegCreateKeyExW.with_a_new_parent.SeSecurityPrivilege_on.label_low_and_audit	OK	0	kept	key=yes disposition=1; afterwards open=0 O:LAG:LAD:(A;;KA;;;WD) SACL=S:AI(AU;SAFA;KA;;;WD)(ML;;NW;;;LW); parent=O:LAG:LAD:(A;;KA;;;WD)
+q1440.kept.end	INFO	-	-	starts=1
+q1440.console.SetKernelObjectSecurity.LABEL.CONOUT$.valid	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONOUT$.SACL	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONOUT$.SACL_empty	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONOUT$.SACL_NULL	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONOUT$.descriptor_revision_2	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONOUT$.DACL_AceSize_0	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONOUT$.descriptor_unreadable	OK	0	998	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONOUT$.label_low	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONOUT$.label_medium	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONOUT$.label_high	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONOUT$.label_system	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONOUT$.label_low_and_audit	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONOUT$.valid	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONOUT$.SACL	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONOUT$.SACL_empty	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONOUT$.SACL_NULL	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONOUT$.descriptor_revision_2	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONOUT$.DACL_AceSize_0	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONOUT$.descriptor_unreadable	OK	0	998	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONOUT$.label_low	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONOUT$.label_medium	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONOUT$.label_high	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONOUT$.label_system	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONOUT$.label_low_and_audit	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONOUT$.valid	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONOUT$.SACL	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONOUT$.SACL_empty	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONOUT$.SACL_NULL	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONOUT$.descriptor_revision_2	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONOUT$.DACL_AceSize_0	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONOUT$.descriptor_unreadable	OK	0	998	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONOUT$.label_low	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONOUT$.label_medium	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONOUT$.label_high	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONOUT$.label_system	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONOUT$.label_low_and_audit	OK	0	5	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONOUT$.valid	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONOUT$.SACL	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONOUT$.SACL_empty	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONOUT$.SACL_NULL	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONOUT$.descriptor_revision_2	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONOUT$.DACL_AceSize_0	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONOUT$.descriptor_unreadable	OK	0xC0000005	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONOUT$.label_low	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONOUT$.label_medium	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONOUT$.label_high	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONOUT$.label_system	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONOUT$.label_low_and_audit	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.CreateFileW.CONOUT$.valid	OK	1	0	afterwards=(error 50)
+q1440.console.CreateFileW.CONOUT$.SACL	OK	0	5	afterwards=(error 50)
+q1440.console.CreateFileW.CONOUT$.SACL_empty	OK	1	0	afterwards=(error 50)
+q1440.console.CreateFileW.CONOUT$.SACL_NULL	OK	0	5	afterwards=(error 50)
+q1440.console.CreateFileW.CONOUT$.descriptor_revision_2	OK	0	1305	afterwards=(error 50)
+q1440.console.CreateFileW.CONOUT$.DACL_AceSize_0	OK	0	1336	afterwards=(error 50)
+q1440.console.CreateFileW.CONOUT$.descriptor_unreadable	OK	0	998	afterwards=(error 50)
+q1440.console.CreateFileW.CONOUT$.label_low	OK	1	0	afterwards=(error 50)
+q1440.console.CreateFileW.CONOUT$.label_medium	OK	1	0	afterwards=(error 50)
+q1440.console.CreateFileW.CONOUT$.label_high	OK	1	0	afterwards=(error 50)
+q1440.console.CreateFileW.CONOUT$.label_system	OK	1	0	afterwards=(error 50)
+q1440.console.CreateFileW.CONOUT$.label_low_and_audit	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONIN$.valid	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONIN$.SACL	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONIN$.SACL_empty	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONIN$.SACL_NULL	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONIN$.descriptor_revision_2	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONIN$.DACL_AceSize_0	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONIN$.descriptor_unreadable	OK	0	998	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONIN$.label_low	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONIN$.label_medium	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONIN$.label_high	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONIN$.label_system	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.CONIN$.label_low_and_audit	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONIN$.valid	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONIN$.SACL	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONIN$.SACL_empty	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONIN$.SACL_NULL	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONIN$.descriptor_revision_2	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONIN$.DACL_AceSize_0	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONIN$.descriptor_unreadable	OK	0	998	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONIN$.label_low	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONIN$.label_medium	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONIN$.label_high	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONIN$.label_system	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.CONIN$.label_low_and_audit	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONIN$.valid	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONIN$.SACL	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONIN$.SACL_empty	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONIN$.SACL_NULL	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONIN$.descriptor_revision_2	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONIN$.DACL_AceSize_0	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONIN$.descriptor_unreadable	OK	0	998	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONIN$.label_low	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONIN$.label_medium	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONIN$.label_high	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONIN$.label_system	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.CONIN$.label_low_and_audit	OK	0	5	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONIN$.valid	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONIN$.SACL	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONIN$.SACL_empty	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONIN$.SACL_NULL	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONIN$.descriptor_revision_2	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONIN$.DACL_AceSize_0	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONIN$.descriptor_unreadable	OK	0xC0000005	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONIN$.label_low	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONIN$.label_medium	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONIN$.label_high	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONIN$.label_system	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.CONIN$.label_low_and_audit	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.CreateFileW.CONIN$.valid	OK	1	0	afterwards=(error 50)
+q1440.console.CreateFileW.CONIN$.SACL	OK	0	5	afterwards=(error 50)
+q1440.console.CreateFileW.CONIN$.SACL_empty	OK	1	0	afterwards=(error 50)
+q1440.console.CreateFileW.CONIN$.SACL_NULL	OK	0	5	afterwards=(error 50)
+q1440.console.CreateFileW.CONIN$.descriptor_revision_2	OK	0	1305	afterwards=(error 50)
+q1440.console.CreateFileW.CONIN$.DACL_AceSize_0	OK	0	1336	afterwards=(error 50)
+q1440.console.CreateFileW.CONIN$.descriptor_unreadable	OK	0	998	afterwards=(error 50)
+q1440.console.CreateFileW.CONIN$.label_low	OK	1	0	afterwards=(error 50)
+q1440.console.CreateFileW.CONIN$.label_medium	OK	1	0	afterwards=(error 50)
+q1440.console.CreateFileW.CONIN$.label_high	OK	1	0	afterwards=(error 50)
+q1440.console.CreateFileW.CONIN$.label_system	OK	1	0	afterwards=(error 50)
+q1440.console.CreateFileW.CONIN$.label_low_and_audit	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.a_new_screen_buffer.valid	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.a_new_screen_buffer.SACL	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.a_new_screen_buffer.SACL_empty	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.a_new_screen_buffer.SACL_NULL	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.a_new_screen_buffer.descriptor_revision_2	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.a_new_screen_buffer.DACL_AceSize_0	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.a_new_screen_buffer.descriptor_unreadable	OK	0	998	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.a_new_screen_buffer.label_low	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.a_new_screen_buffer.label_medium	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.a_new_screen_buffer.label_high	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.a_new_screen_buffer.label_system	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.LABEL.a_new_screen_buffer.label_low_and_audit	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.a_new_screen_buffer.valid	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.a_new_screen_buffer.SACL	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.a_new_screen_buffer.SACL_empty	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.a_new_screen_buffer.SACL_NULL	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.a_new_screen_buffer.descriptor_revision_2	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.a_new_screen_buffer.DACL_AceSize_0	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.a_new_screen_buffer.descriptor_unreadable	OK	0	998	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.a_new_screen_buffer.label_low	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.a_new_screen_buffer.label_medium	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.a_new_screen_buffer.label_high	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.a_new_screen_buffer.label_system	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.SACL.a_new_screen_buffer.label_low_and_audit	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.a_new_screen_buffer.valid	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.a_new_screen_buffer.SACL	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.a_new_screen_buffer.SACL_empty	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.a_new_screen_buffer.SACL_NULL	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.a_new_screen_buffer.descriptor_revision_2	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.a_new_screen_buffer.DACL_AceSize_0	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.a_new_screen_buffer.descriptor_unreadable	OK	0	998	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.a_new_screen_buffer.label_low	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.a_new_screen_buffer.label_medium	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.a_new_screen_buffer.label_high	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.a_new_screen_buffer.label_system	OK	0	5	afterwards=(error 50)
+q1440.console.SetKernelObjectSecurity.DACL.a_new_screen_buffer.label_low_and_audit	OK	0	5	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.a_new_screen_buffer.valid	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.a_new_screen_buffer.SACL	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.a_new_screen_buffer.SACL_empty	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.a_new_screen_buffer.SACL_NULL	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.a_new_screen_buffer.descriptor_revision_2	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.a_new_screen_buffer.DACL_AceSize_0	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.a_new_screen_buffer.descriptor_unreadable	OK	0xC0000005	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.a_new_screen_buffer.label_low	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.a_new_screen_buffer.label_medium	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.a_new_screen_buffer.label_high	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.a_new_screen_buffer.label_system	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.NtSetSecurityObject.LABEL.a_new_screen_buffer.label_low_and_audit	OK	0xC0000022	-	afterwards=(error 50)
+q1440.console.end	INFO	-	-	starts=1

@@ -1,0 +1,28 @@
+libuv v1.51.0 (5152db2cbfeb5582e9c27c5ea1dba2cd9e10759b), CMake Release, MSVC /MT, -A x64
+
+Dump of file out\bin\libuv\x64\uv_run_tests_a.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    WS2_32.dll
+    USER32.dll
+    ADVAPI32.dll
+    IPHLPAPI.DLL
+    USERENV.dll
+    dbghelp.dll
+    ole32.dll
+    SHELL32.dll
+    KERNEL32.dll
+
+  Summary
+
+      A31000 .data
+        1000 .fptable
+        B000 .pdata
+       31000 .rdata
+        2000 .reloc
+        1000 .rsrc
+      148000 .text
+

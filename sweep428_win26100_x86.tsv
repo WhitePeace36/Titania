@@ -1,0 +1,616 @@
+#oracle v2 suite=q1440file27 ptr=4 groups=7
+q1440.rights.all	OK	0x00000000	-	 CreateProcessW=yes exit=6B LoadLibrary=yes LoadLibrary_as_data=yes
+q1440.rights.read	OK	0x00000000	-	 CreateProcessW=no/5 LoadLibrary=no/5 LoadLibrary_as_data=yes
+q1440.rights.execute	OK	0x00000000	-	 CreateProcessW=yes exit=6B LoadLibrary=no/5 LoadLibrary_as_data=no/5
+q1440.rights.read_execute	OK	0x00000000	-	 CreateProcessW=yes exit=6B LoadLibrary=yes LoadLibrary_as_data=yes
+q1440.rights.read_write_delete	OK	0x00000000	-	 CreateProcessW=no/5 LoadLibrary=no/5 LoadLibrary_as_data=yes
+q1440.rights.READ_DATA_SYNCHRONIZE	OK	0x00000000	-	 CreateProcessW=no/5 LoadLibrary=no/5 LoadLibrary_as_data=no/5
+q1440.rights.EXECUTE_SYNCHRONIZE	OK	0x00000000	-	 CreateProcessW=yes exit=6B LoadLibrary=no/5 LoadLibrary_as_data=no/5
+q1440.rights.EXECUTE_only	OK	0x00000000	-	 CreateProcessW=no/5 LoadLibrary=no/5 LoadLibrary_as_data=no/5
+q1440.rights.attributes_only	OK	0x00000000	-	 CreateProcessW=no/5 LoadLibrary=no/5 LoadLibrary_as_data=no/5
+q1440.rights.nothing	OK	0x00000000	-	 CreateProcessW=no/5 LoadLibrary=no/5 LoadLibrary_as_data=no/5
+q1440.rights.execute_denied	OK	0x00000000	-	 CreateProcessW=no/5 LoadLibrary=no/5 LoadLibrary_as_data=yes
+q1440.rights.read_data_denied	OK	0x00000000	-	 CreateProcessW=yes exit=6B LoadLibrary=no/5 LoadLibrary_as_data=no/5
+q1440.rights.end	INFO	-	-	starts=1
+q1440.loadcfg.subsystem_4.0.C_program	OK	0x00000000	-	 CreateProcessW=yes exit=6B
+q1440.loadcfg.subsystem_4.0.DLL	OK	0x00000000	-	 LoadLibrary=yes LoadLibrary_as_data=yes
+q1440.loadcfg.subsystem_4.0.NET_program	OK	0x00000000	-	 CreateProcessW=yes exit=4D
+q1440.loadcfg.subsystem_6.2.C_program	OK	0x00000000	-	 CreateProcessW=yes exit=6B
+q1440.loadcfg.subsystem_6.2.DLL	OK	0x00000000	-	 LoadLibrary=yes LoadLibrary_as_data=yes
+q1440.loadcfg.subsystem_6.2.NET_program	OK	0x00000000	-	 CreateProcessW=yes exit=4D
+q1440.loadcfg.subsystem_6.3.C_program	OK	0x00000000	-	 CreateProcessW=yes exit=C000007B
+q1440.loadcfg.subsystem_6.3.DLL	OK	0x00000000	-	 LoadLibrary=no/193 LoadLibrary_as_data=yes
+q1440.loadcfg.subsystem_6.3.NET_program	OK	0x00000000	-	 CreateProcessW=yes exit=4D
+q1440.loadcfg.subsystem_10.0.C_program	OK	0x00000000	-	 CreateProcessW=yes exit=C000007B
+q1440.loadcfg.subsystem_10.0.DLL	OK	0x00000000	-	 LoadLibrary=no/193 LoadLibrary_as_data=yes
+q1440.loadcfg.subsystem_10.0.NET_program	OK	0x00000000	-	 CreateProcessW=yes exit=4D
+q1440.loadcfg.end	INFO	-	-	starts=1
+q1440.dos.32_bytes.exe	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.dos.63_bytes.exe	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.dos.64_bytes.offset_0.exe	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.dos.4096_bytes.offset_0.exe	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.dos.4096_bytes.offset_inside_no_signature.exe	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.dos.4096_bytes.offset_at_the_end.exe	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.dos.4096_bytes.offset_is_the_size.exe	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.dos.4096_bytes.offset_behind.exe	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.dos.4096_bytes.offset_7FFFFFF0.exe	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.dos.4096_bytes.offset_negative.exe	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.dos.4096_bytes.offset_odd.exe	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.dos.32_bytes.dll	OK	0x00000000	-	 LoadLibrary=no/193 LoadLibrary_as_data=no/193 LoadLibrary_as_data=no/193
+q1440.dos.63_bytes.dll	OK	0x00000000	-	 LoadLibrary=no/193 LoadLibrary_as_data=no/193 LoadLibrary_as_data=no/193
+q1440.dos.64_bytes.offset_0.dll	OK	0x00000000	-	 LoadLibrary=no/193 LoadLibrary_as_data=no/193 LoadLibrary_as_data=no/193
+q1440.dos.4096_bytes.offset_0.dll	OK	0x00000000	-	 LoadLibrary=no/193 LoadLibrary_as_data=no/193 LoadLibrary_as_data=no/193
+q1440.dos.4096_bytes.offset_inside_no_signature.dll	OK	0x00000000	-	 LoadLibrary=no/193 LoadLibrary_as_data=no/193 LoadLibrary_as_data=no/193
+q1440.dos.4096_bytes.offset_at_the_end.dll	OK	0x00000000	-	 LoadLibrary=no/193 LoadLibrary_as_data=no/193 LoadLibrary_as_data=no/193
+q1440.dos.4096_bytes.offset_is_the_size.dll	OK	0x00000000	-	 LoadLibrary=no/193 LoadLibrary_as_data=no/193 LoadLibrary_as_data=no/193
+q1440.dos.4096_bytes.offset_behind.dll	OK	0x00000000	-	 LoadLibrary=no/193 LoadLibrary_as_data=no/193 LoadLibrary_as_data=no/193
+q1440.dos.4096_bytes.offset_7FFFFFF0.dll	OK	0x00000000	-	 LoadLibrary=no/193 LoadLibrary_as_data=no/193 LoadLibrary_as_data=no/193
+q1440.dos.4096_bytes.offset_negative.dll	OK	0x00000000	-	 LoadLibrary=no/193 LoadLibrary_as_data=no/193 LoadLibrary_as_data=no/193
+q1440.dos.4096_bytes.offset_odd.dll	OK	0x00000000	-	 LoadLibrary=no/193 LoadLibrary_as_data=no/193 LoadLibrary_as_data=no/193
+q1440.dos.end	INFO	-	-	starts=1
+q1440.guard.cases	OK	0x00000000	-	 exit=C0000409;start: own_call=7 SetProcessValidCallTargets=there policy=1,1; READWRITE:
+q1440.guard.call	OK	0x00000000	-	 exit=C0000409;start: own_call=7 SetProcessValidCallTargets=there policy=1,1; READWRITE:
+q1440.guard.end	INFO	-	-	starts=1
+q1440.stack.4_KB_committed_in_the_header.CreateThread_0K.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:R1012K,G8K,C4K overflow_1=C00000FD,vectored=0 then:R4K,C1020K
+q1440.stack.4_KB_committed_in_the_header.CreateThread_0K.resetstkoflw	OK	0x00000000	-	 exit=4D; new:R1012K,G8K,C4K overflow_1=C00000FD,vectored=0 then:R4K,C1020K reset=1 overflow_2=C00000FD,vectored=0 then:R4K,C1020K reset=1 overflow_3=C00000FD,vectored=0 then:R4K,C1020K reset=1 end
+q1440.stack.4_KB_committed_in_the_header.CreateThread_0K.vectored_handler.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:R1012K,G8K,C4K overflow_1=C00000FD,vectored=1 then:R4K,C1020K
+q1440.stack.4_KB_committed_in_the_header.CreateThread_0K.vectored_handler.resetstkoflw	OK	0x00000000	-	 exit=4D; new:R1012K,G8K,C4K overflow_1=C00000FD,vectored=1 then:R4K,C1020K reset=1 overflow_2=C00000FD,vectored=1 then:R4K,C1020K reset=1 overflow_3=C00000FD,vectored=1 then:R4K,C1020K reset=1 end
+q1440.stack.4_KB_committed_in_the_header.CreateThread_64K.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:R952K,G8K,C64K overflow_1=C00000FD,vectored=0 then:R4K,C1020K
+q1440.stack.4_KB_committed_in_the_header.CreateThread_64K.resetstkoflw	OK	0x00000000	-	 exit=4D; new:R952K,G8K,C64K overflow_1=C00000FD,vectored=0 then:R4K,C1020K reset=1 overflow_2=C00000FD,vectored=0 then:R4K,C1020K reset=1 overflow_3=C00000FD,vectored=0 then:R4K,C1020K reset=1 end
+q1440.stack.4_KB_committed_in_the_header.CreateThread_64K.vectored_handler.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:R952K,G8K,C64K overflow_1=C00000FD,vectored=1 then:R4K,C1020K
+q1440.stack.4_KB_committed_in_the_header.CreateThread_64K.vectored_handler.resetstkoflw	OK	0x00000000	-	 exit=4D; new:R952K,G8K,C64K overflow_1=C00000FD,vectored=1 then:R4K,C1020K reset=1 overflow_2=C00000FD,vectored=1 then:R4K,C1020K reset=1 overflow_3=C00000FD,vectored=1 then:R4K,C1020K reset=1 end
+q1440.stack.4_KB_committed_in_the_header.CreateThread_1024K.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C1024K
+q1440.stack.4_KB_committed_in_the_header.CreateThread_1024K.resetstkoflw	OK	0x00000000	-	 exit=C0000028; new:C1024K
+q1440.stack.4_KB_committed_in_the_header.CreateThread_1024K.vectored_handler.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C1024K
+q1440.stack.4_KB_committed_in_the_header.CreateThread_1024K.vectored_handler.resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C1024K
+q1440.stack.4_KB_committed_in_the_header.CreateThread_2048K.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C2048K
+q1440.stack.4_KB_committed_in_the_header.CreateThread_2048K.resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C2048K
+q1440.stack.4_KB_committed_in_the_header.CreateThread_2048K.vectored_handler.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C2048K
+q1440.stack.4_KB_committed_in_the_header.CreateThread_2048K.vectored_handler.resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C2048K
+q1440.stack.1_MB_committed_in_the_header.CreateThread_0K.no_resetstkoflw	OK	0x00000000	-	 exit=C0000028; new:C1024K
+q1440.stack.1_MB_committed_in_the_header.CreateThread_0K.resetstkoflw	OK	0x00000000	-	 exit=C0000028; new:C1024K
+q1440.stack.1_MB_committed_in_the_header.CreateThread_0K.vectored_handler.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C1024K
+q1440.stack.1_MB_committed_in_the_header.CreateThread_0K.vectored_handler.resetstkoflw	OK	0x00000000	-	 exit=C0000028; new:C1024K
+q1440.stack.1_MB_committed_in_the_header.CreateThread_64K.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:R952K,G8K,C64K overflow_1=C00000FD,vectored=0 then:R4K,C1020K
+q1440.stack.1_MB_committed_in_the_header.CreateThread_64K.resetstkoflw	OK	0x00000000	-	 exit=4D; new:R952K,G8K,C64K overflow_1=C00000FD,vectored=0 then:R4K,C1020K reset=1 overflow_2=C00000FD,vectored=0 then:R4K,C1020K reset=1 overflow_3=C00000FD,vectored=0 then:R4K,C1020K reset=1 end
+q1440.stack.1_MB_committed_in_the_header.CreateThread_64K.vectored_handler.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:R952K,G8K,C64K overflow_1=C00000FD,vectored=1 then:R4K,C1020K
+q1440.stack.1_MB_committed_in_the_header.CreateThread_64K.vectored_handler.resetstkoflw	OK	0x00000000	-	 exit=4D; new:R952K,G8K,C64K overflow_1=C00000FD,vectored=1 then:R4K,C1020K reset=1 overflow_2=C00000FD,vectored=1 then:R4K,C1020K reset=1 overflow_3=C00000FD,vectored=1 then:R4K,C1020K reset=1 end
+q1440.stack.1_MB_committed_in_the_header.CreateThread_1024K.no_resetstkoflw	OK	0x00000000	-	 exit=C0000028; new:C1024K
+q1440.stack.1_MB_committed_in_the_header.CreateThread_1024K.resetstkoflw	OK	0x00000000	-	 exit=C0000028; new:C1024K
+q1440.stack.1_MB_committed_in_the_header.CreateThread_1024K.vectored_handler.no_resetstkoflw	OK	0x00000000	-	 exit=C0000028; new:C1024K
+q1440.stack.1_MB_committed_in_the_header.CreateThread_1024K.vectored_handler.resetstkoflw	OK	0x00000000	-	 exit=C0000028; new:C1024K
+q1440.stack.1_MB_committed_in_the_header.CreateThread_2048K.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C2048K
+q1440.stack.1_MB_committed_in_the_header.CreateThread_2048K.resetstkoflw	OK	0x00000000	-	 exit=C00000FD; new:C2048K
+q1440.stack.1_MB_committed_in_the_header.CreateThread_2048K.vectored_handler.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C2048K
+q1440.stack.1_MB_committed_in_the_header.CreateThread_2048K.vectored_handler.resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C2048K
+q1440.stack.end	INFO	-	-	starts=1
+q1440.copy.CopyFileW.source_80.target_0	OK	0x00000000	-	 ok=yes target=20
+q1440.copy.CopyFileW.source_80.target_80	OK	0x00000000	-	 ok=yes target=20
+q1440.copy.CopyFileW.source_80.target_20	OK	0x00000000	-	 ok=yes target=20
+q1440.copy.CopyFileW.source_80.target_1	OK	0x00000000	-	 ok=no/5 target=1
+q1440.copy.CopyFileW.source_80.target_2	OK	0x00000000	-	 ok=no/5 target=2
+q1440.copy.CopyFileW.source_80.target_4	OK	0x00000000	-	 ok=no/5 target=4
+q1440.copy.CopyFileW.source_80.target_6	OK	0x00000000	-	 ok=no/5 target=6
+q1440.copy.CopyFileW.source_80.target_100	OK	0x00000000	-	 ok=yes target=120
+q1440.copy.CopyFileW.source_80.target_2000	OK	0x00000000	-	 ok=yes target=2020
+q1440.copy.CopyFileW.source_20.target_0	OK	0x00000000	-	 ok=yes target=20
+q1440.copy.CopyFileW.source_20.target_80	OK	0x00000000	-	 ok=yes target=20
+q1440.copy.CopyFileW.source_20.target_20	OK	0x00000000	-	 ok=yes target=20
+q1440.copy.CopyFileW.source_20.target_1	OK	0x00000000	-	 ok=no/5 target=1
+q1440.copy.CopyFileW.source_20.target_2	OK	0x00000000	-	 ok=no/5 target=2
+q1440.copy.CopyFileW.source_20.target_4	OK	0x00000000	-	 ok=no/5 target=4
+q1440.copy.CopyFileW.source_20.target_6	OK	0x00000000	-	 ok=no/5 target=6
+q1440.copy.CopyFileW.source_20.target_100	OK	0x00000000	-	 ok=yes target=120
+q1440.copy.CopyFileW.source_20.target_2000	OK	0x00000000	-	 ok=yes target=2020
+q1440.copy.CopyFileW.source_1.target_0	OK	0x00000000	-	 ok=yes target=21
+q1440.copy.CopyFileW.source_1.target_80	OK	0x00000000	-	 ok=yes target=21
+q1440.copy.CopyFileW.source_1.target_20	OK	0x00000000	-	 ok=yes target=21
+q1440.copy.CopyFileW.source_1.target_1	OK	0x00000000	-	 ok=no/5 target=1
+q1440.copy.CopyFileW.source_1.target_2	OK	0x00000000	-	 ok=no/5 target=2
+q1440.copy.CopyFileW.source_1.target_4	OK	0x00000000	-	 ok=no/5 target=4
+q1440.copy.CopyFileW.source_1.target_6	OK	0x00000000	-	 ok=no/5 target=6
+q1440.copy.CopyFileW.source_1.target_100	OK	0x00000000	-	 ok=yes target=121
+q1440.copy.CopyFileW.source_1.target_2000	OK	0x00000000	-	 ok=yes target=2021
+q1440.copy.CopyFileW.source_2.target_0	OK	0x00000000	-	 ok=yes target=22
+q1440.copy.CopyFileW.source_2.target_80	OK	0x00000000	-	 ok=yes target=22
+q1440.copy.CopyFileW.source_2.target_20	OK	0x00000000	-	 ok=yes target=22
+q1440.copy.CopyFileW.source_2.target_1	OK	0x00000000	-	 ok=no/5 target=1
+q1440.copy.CopyFileW.source_2.target_2	OK	0x00000000	-	 ok=yes target=22
+q1440.copy.CopyFileW.source_2.target_4	OK	0x00000000	-	 ok=no/5 target=4
+q1440.copy.CopyFileW.source_2.target_6	OK	0x00000000	-	 ok=no/5 target=6
+q1440.copy.CopyFileW.source_2.target_100	OK	0x00000000	-	 ok=yes target=122
+q1440.copy.CopyFileW.source_2.target_2000	OK	0x00000000	-	 ok=yes target=2022
+q1440.copy.CopyFileW.source_4.target_0	OK	0x00000000	-	 ok=yes target=24
+q1440.copy.CopyFileW.source_4.target_80	OK	0x00000000	-	 ok=yes target=24
+q1440.copy.CopyFileW.source_4.target_20	OK	0x00000000	-	 ok=yes target=24
+q1440.copy.CopyFileW.source_4.target_1	OK	0x00000000	-	 ok=no/5 target=1
+q1440.copy.CopyFileW.source_4.target_2	OK	0x00000000	-	 ok=no/5 target=2
+q1440.copy.CopyFileW.source_4.target_4	OK	0x00000000	-	 ok=yes target=24
+q1440.copy.CopyFileW.source_4.target_6	OK	0x00000000	-	 ok=no/5 target=6
+q1440.copy.CopyFileW.source_4.target_100	OK	0x00000000	-	 ok=yes target=124
+q1440.copy.CopyFileW.source_4.target_2000	OK	0x00000000	-	 ok=yes target=2024
+q1440.copy.CopyFileW.source_6.target_0	OK	0x00000000	-	 ok=yes target=26
+q1440.copy.CopyFileW.source_6.target_80	OK	0x00000000	-	 ok=yes target=26
+q1440.copy.CopyFileW.source_6.target_20	OK	0x00000000	-	 ok=yes target=26
+q1440.copy.CopyFileW.source_6.target_1	OK	0x00000000	-	 ok=no/5 target=1
+q1440.copy.CopyFileW.source_6.target_2	OK	0x00000000	-	 ok=yes target=26
+q1440.copy.CopyFileW.source_6.target_4	OK	0x00000000	-	 ok=yes target=26
+q1440.copy.CopyFileW.source_6.target_6	OK	0x00000000	-	 ok=yes target=26
+q1440.copy.CopyFileW.source_6.target_100	OK	0x00000000	-	 ok=yes target=126
+q1440.copy.CopyFileW.source_6.target_2000	OK	0x00000000	-	 ok=yes target=2026
+q1440.copy.CopyFileW.source_100.target_0	OK	0x00000000	-	 ok=yes target=120
+q1440.copy.CopyFileW.source_100.target_80	OK	0x00000000	-	 ok=yes target=120
+q1440.copy.CopyFileW.source_100.target_20	OK	0x00000000	-	 ok=yes target=120
+q1440.copy.CopyFileW.source_100.target_1	OK	0x00000000	-	 ok=no/5 target=1
+q1440.copy.CopyFileW.source_100.target_2	OK	0x00000000	-	 ok=no/5 target=2
+q1440.copy.CopyFileW.source_100.target_4	OK	0x00000000	-	 ok=no/5 target=4
+q1440.copy.CopyFileW.source_100.target_6	OK	0x00000000	-	 ok=no/5 target=6
+q1440.copy.CopyFileW.source_100.target_100	OK	0x00000000	-	 ok=yes target=120
+q1440.copy.CopyFileW.source_100.target_2000	OK	0x00000000	-	 ok=yes target=2120
+q1440.copy.CopyFileW.source_2000.target_0	OK	0x00000000	-	 ok=yes target=20
+q1440.copy.CopyFileW.source_2000.target_80	OK	0x00000000	-	 ok=yes target=20
+q1440.copy.CopyFileW.source_2000.target_20	OK	0x00000000	-	 ok=yes target=20
+q1440.copy.CopyFileW.source_2000.target_1	OK	0x00000000	-	 ok=no/5 target=1
+q1440.copy.CopyFileW.source_2000.target_2	OK	0x00000000	-	 ok=no/5 target=2
+q1440.copy.CopyFileW.source_2000.target_4	OK	0x00000000	-	 ok=no/5 target=4
+q1440.copy.CopyFileW.source_2000.target_6	OK	0x00000000	-	 ok=no/5 target=6
+q1440.copy.CopyFileW.source_2000.target_100	OK	0x00000000	-	 ok=yes target=120
+q1440.copy.CopyFileW.source_2000.target_2000	OK	0x00000000	-	 ok=yes target=2020
+q1440.copy.CopyFileW.source_2001.target_0	OK	0x00000000	-	 ok=yes target=21
+q1440.copy.CopyFileW.source_2001.target_80	OK	0x00000000	-	 ok=yes target=21
+q1440.copy.CopyFileW.source_2001.target_20	OK	0x00000000	-	 ok=yes target=21
+q1440.copy.CopyFileW.source_2001.target_1	OK	0x00000000	-	 ok=no/5 target=1
+q1440.copy.CopyFileW.source_2001.target_2	OK	0x00000000	-	 ok=no/5 target=2
+q1440.copy.CopyFileW.source_2001.target_4	OK	0x00000000	-	 ok=no/5 target=4
+q1440.copy.CopyFileW.source_2001.target_6	OK	0x00000000	-	 ok=no/5 target=6
+q1440.copy.CopyFileW.source_2001.target_100	OK	0x00000000	-	 ok=yes target=121
+q1440.copy.CopyFileW.source_2001.target_2000	OK	0x00000000	-	 ok=yes target=2021
+q1440.copy.CopyFileW.source_21.target_0	OK	0x00000000	-	 ok=yes target=21
+q1440.copy.CopyFileW.source_21.target_80	OK	0x00000000	-	 ok=yes target=21
+q1440.copy.CopyFileW.source_21.target_20	OK	0x00000000	-	 ok=yes target=21
+q1440.copy.CopyFileW.source_21.target_1	OK	0x00000000	-	 ok=no/5 target=1
+q1440.copy.CopyFileW.source_21.target_2	OK	0x00000000	-	 ok=no/5 target=2
+q1440.copy.CopyFileW.source_21.target_4	OK	0x00000000	-	 ok=no/5 target=4
+q1440.copy.CopyFileW.source_21.target_6	OK	0x00000000	-	 ok=no/5 target=6
+q1440.copy.CopyFileW.source_21.target_100	OK	0x00000000	-	 ok=yes target=121
+q1440.copy.CopyFileW.source_21.target_2000	OK	0x00000000	-	 ok=yes target=2021
+q1440.copy.CopyFileW.source_1000.target_0	OK	0x00000000	-	 ok=yes target=20
+q1440.copy.CopyFileW.source_1000.target_80	OK	0x00000000	-	 ok=yes target=20
+q1440.copy.CopyFileW.source_1000.target_20	OK	0x00000000	-	 ok=yes target=20
+q1440.copy.CopyFileW.source_1000.target_1	OK	0x00000000	-	 ok=no/5 target=1
+q1440.copy.CopyFileW.source_1000.target_2	OK	0x00000000	-	 ok=no/5 target=2
+q1440.copy.CopyFileW.source_1000.target_4	OK	0x00000000	-	 ok=no/5 target=4
+q1440.copy.CopyFileW.source_1000.target_6	OK	0x00000000	-	 ok=no/5 target=6
+q1440.copy.CopyFileW.source_1000.target_100	OK	0x00000000	-	 ok=yes target=120
+q1440.copy.CopyFileW.source_1000.target_2000	OK	0x00000000	-	 ok=yes target=2020
+q1440.copy.MoveFileExW_replace.source_80.target_0	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_80.target_80	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_80.target_20	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_80.target_1	OK	0x00000000	-	 ok=no/5 target=1
+q1440.copy.MoveFileExW_replace.source_80.target_2	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_80.target_4	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_80.target_6	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_80.target_100	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_80.target_2000	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_20.target_0	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_20.target_80	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_20.target_20	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_20.target_1	OK	0x00000000	-	 ok=no/5 target=1
+q1440.copy.MoveFileExW_replace.source_20.target_2	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_20.target_4	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_20.target_6	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_20.target_100	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_20.target_2000	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_2001.target_0	OK	0x00000000	-	 ok=yes target=2021 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_2001.target_80	OK	0x00000000	-	 ok=yes target=2021 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_2001.target_20	OK	0x00000000	-	 ok=yes target=2021 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_2001.target_1	OK	0x00000000	-	 ok=no/5 target=1
+q1440.copy.MoveFileExW_replace.source_2001.target_2	OK	0x00000000	-	 ok=yes target=2021 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_2001.target_4	OK	0x00000000	-	 ok=yes target=2021 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_2001.target_6	OK	0x00000000	-	 ok=yes target=2021 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_2001.target_100	OK	0x00000000	-	 ok=yes target=2021 source=FFFFFFFF
+q1440.copy.MoveFileExW_replace.source_2001.target_2000	OK	0x00000000	-	 ok=yes target=2021 source=FFFFFFFF
+q1440.copy.SHFileOperationW.source_80.target_0	OK	0x00000000	-	 result=0 aborted=0 target=20
+q1440.copy.SHFileOperationW.source_80.target_80	OK	0x00000000	-	 result=0 aborted=0 target=20
+q1440.copy.SHFileOperationW.source_80.target_20	OK	0x00000000	-	 result=0 aborted=0 target=20
+q1440.copy.SHFileOperationW.source_80.target_1	OK	0x00000000	-	 result=0 aborted=0 target=20
+q1440.copy.SHFileOperationW.source_80.target_2	OK	0x00000000	-	 result=0 aborted=0 target=20
+q1440.copy.SHFileOperationW.source_80.target_4	OK	0x00000000	-	 result=0 aborted=0 target=20
+q1440.copy.SHFileOperationW.source_80.target_6	OK	0x00000000	-	 result=0 aborted=0 target=20
+q1440.copy.SHFileOperationW.source_80.target_100	OK	0x00000000	-	 result=0 aborted=0 target=120
+q1440.copy.SHFileOperationW.source_80.target_2000	OK	0x00000000	-	 result=0 aborted=0 target=2020
+q1440.copy.SHFileOperationW.source_20.target_0	OK	0x00000000	-	 result=0 aborted=0 target=20
+q1440.copy.SHFileOperationW.source_20.target_80	OK	0x00000000	-	 result=0 aborted=0 target=20
+q1440.copy.SHFileOperationW.source_20.target_20	OK	0x00000000	-	 result=0 aborted=0 target=20
+q1440.copy.SHFileOperationW.source_20.target_1	OK	0x00000000	-	 result=0 aborted=0 target=20
+q1440.copy.SHFileOperationW.source_20.target_2	OK	0x00000000	-	 result=0 aborted=0 target=20
+q1440.copy.SHFileOperationW.source_20.target_4	OK	0x00000000	-	 result=0 aborted=0 target=20
+q1440.copy.SHFileOperationW.source_20.target_6	OK	0x00000000	-	 result=0 aborted=0 target=20
+q1440.copy.SHFileOperationW.source_20.target_100	OK	0x00000000	-	 result=0 aborted=0 target=120
+q1440.copy.SHFileOperationW.source_20.target_2000	OK	0x00000000	-	 result=0 aborted=0 target=2020
+q1440.copy.SHFileOperationW.source_2001.target_0	OK	0x00000000	-	 result=0 aborted=0 target=21
+q1440.copy.SHFileOperationW.source_2001.target_80	OK	0x00000000	-	 result=0 aborted=0 target=21
+q1440.copy.SHFileOperationW.source_2001.target_20	OK	0x00000000	-	 result=0 aborted=0 target=21
+q1440.copy.SHFileOperationW.source_2001.target_1	OK	0x00000000	-	 result=0 aborted=0 target=21
+q1440.copy.SHFileOperationW.source_2001.target_2	OK	0x00000000	-	 result=0 aborted=0 target=21
+q1440.copy.SHFileOperationW.source_2001.target_4	OK	0x00000000	-	 result=0 aborted=0 target=21
+q1440.copy.SHFileOperationW.source_2001.target_6	OK	0x00000000	-	 result=0 aborted=0 target=21
+q1440.copy.SHFileOperationW.source_2001.target_100	OK	0x00000000	-	 result=0 aborted=0 target=121
+q1440.copy.SHFileOperationW.source_2001.target_2000	OK	0x00000000	-	 result=0 aborted=0 target=2021
+q1440.copy.ReplaceFileW.source_80.target_0	OK	0x00000000	-	 ok=no/2 target=FFFFFFFF
+q1440.copy.ReplaceFileW.source_80.target_80	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.ReplaceFileW.source_80.target_20	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.ReplaceFileW.source_80.target_1	OK	0x00000000	-	 ok=no/5 target=1
+q1440.copy.ReplaceFileW.source_80.target_2	OK	0x00000000	-	 ok=yes target=22 source=FFFFFFFF
+q1440.copy.ReplaceFileW.source_80.target_4	OK	0x00000000	-	 ok=yes target=24 source=FFFFFFFF
+q1440.copy.ReplaceFileW.source_80.target_6	OK	0x00000000	-	 ok=yes target=26 source=FFFFFFFF
+q1440.copy.ReplaceFileW.source_80.target_100	OK	0x00000000	-	 ok=yes target=120 source=FFFFFFFF
+q1440.copy.ReplaceFileW.source_80.target_2000	OK	0x00000000	-	 ok=yes target=2020 source=FFFFFFFF
+q1440.copy.ReplaceFileW.source_20.target_0	OK	0x00000000	-	 ok=no/2 target=FFFFFFFF
+q1440.copy.ReplaceFileW.source_20.target_80	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.ReplaceFileW.source_20.target_20	OK	0x00000000	-	 ok=yes target=20 source=FFFFFFFF
+q1440.copy.ReplaceFileW.source_20.target_1	OK	0x00000000	-	 ok=no/5 target=1
+q1440.copy.ReplaceFileW.source_20.target_2	OK	0x00000000	-	 ok=yes target=22 source=FFFFFFFF
+q1440.copy.ReplaceFileW.source_20.target_4	OK	0x00000000	-	 ok=yes target=24 source=FFFFFFFF
+q1440.copy.ReplaceFileW.source_20.target_6	OK	0x00000000	-	 ok=yes target=26 source=FFFFFFFF
+q1440.copy.ReplaceFileW.source_20.target_100	OK	0x00000000	-	 ok=yes target=120 source=FFFFFFFF
+q1440.copy.ReplaceFileW.source_20.target_2000	OK	0x00000000	-	 ok=yes target=2020 source=FFFFFFFF
+q1440.copy.ReplaceFileW.source_2001.target_0	OK	0x00000000	-	 ok=no/2 target=FFFFFFFF
+q1440.copy.ReplaceFileW.source_2001.target_80	OK	0x00000000	-	 ok=no/5 target=80
+q1440.copy.ReplaceFileW.source_2001.target_20	OK	0x00000000	-	 ok=no/5 target=20
+q1440.copy.ReplaceFileW.source_2001.target_1	OK	0x00000000	-	 ok=no/5 target=1
+q1440.copy.ReplaceFileW.source_2001.target_2	OK	0x00000000	-	 ok=no/5 target=2
+q1440.copy.ReplaceFileW.source_2001.target_4	OK	0x00000000	-	 ok=no/5 target=4
+q1440.copy.ReplaceFileW.source_2001.target_6	OK	0x00000000	-	 ok=no/5 target=6
+q1440.copy.ReplaceFileW.source_2001.target_100	OK	0x00000000	-	 ok=no/5 target=100
+q1440.copy.ReplaceFileW.source_2001.target_2000	OK	0x00000000	-	 ok=no/5 target=2000
+q1440.copy.end	INFO	-	-	starts=1
+q1440.junction.junction_to_missing.NtCreateFile.SUPERSEDE.no_option	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.junction_to_missing.NtCreateFile.SUPERSEDE.no_option.backslash	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.junction_to_missing.NtCreateFile.SUPERSEDE.DIRECTORY	OK	0x00000000	-	 C000000D target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.SUPERSEDE.DIRECTORY.backslash	OK	0x00000000	-	 C000000D target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.SUPERSEDE.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.SUPERSEDE.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.SUPERSEDE.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.SUPERSEDE.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OPEN.no_option	OK	0x00000000	-	 C0000034 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OPEN.no_option.backslash	OK	0x00000000	-	 C0000034 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OPEN.DIRECTORY	OK	0x00000000	-	 C0000034 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OPEN.DIRECTORY.backslash	OK	0x00000000	-	 C0000034 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OPEN.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OPEN.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OPEN.OPEN_REPARSE_POINT	OK	0x00000000	-	 0 info=1 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OPEN.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 0 info=1 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.CREATE.no_option	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.junction_to_missing.NtCreateFile.CREATE.no_option.backslash	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.junction_to_missing.NtCreateFile.CREATE.DIRECTORY	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.junction_to_missing.NtCreateFile.CREATE.DIRECTORY.backslash	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.junction_to_missing.NtCreateFile.CREATE.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.CREATE.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.CREATE.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.CREATE.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OPEN_IF.no_option	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.junction_to_missing.NtCreateFile.OPEN_IF.no_option.backslash	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.junction_to_missing.NtCreateFile.OPEN_IF.DIRECTORY	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.junction_to_missing.NtCreateFile.OPEN_IF.DIRECTORY.backslash	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.junction_to_missing.NtCreateFile.OPEN_IF.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OPEN_IF.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OPEN_IF.OPEN_REPARSE_POINT	OK	0x00000000	-	 0 info=1 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OPEN_IF.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 0 info=1 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OVERWRITE.no_option	OK	0x00000000	-	 C0000034 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OVERWRITE.no_option.backslash	OK	0x00000000	-	 C0000034 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OVERWRITE.DIRECTORY	OK	0x00000000	-	 C000000D target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OVERWRITE.DIRECTORY.backslash	OK	0x00000000	-	 C000000D target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OVERWRITE.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OVERWRITE.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OVERWRITE.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OVERWRITE.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OVERWRITE_IF.no_option	OK	0x00000000	-	 C0000033 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OVERWRITE_IF.no_option.backslash	OK	0x00000000	-	 C0000033 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OVERWRITE_IF.DIRECTORY	OK	0x00000000	-	 C000000D target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OVERWRITE_IF.DIRECTORY.backslash	OK	0x00000000	-	 C000000D target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OVERWRITE_IF.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OVERWRITE_IF.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OVERWRITE_IF.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.NtCreateFile.OVERWRITE_IF.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.CreateFileW_1	OK	0x00000000	-	 no/5 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.CreateFileW_1.BACKUP_SEMANTICS	OK	0x00000000	-	 yes/0 target=10 link=410
+q1440.junction.junction_to_missing.CreateFileW_2	OK	0x00000000	-	 no/5 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.CreateFileW_2.BACKUP_SEMANTICS	OK	0x00000000	-	 no/123 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.CreateFileW_3	OK	0x00000000	-	 no/5 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.CreateFileW_3.BACKUP_SEMANTICS	OK	0x00000000	-	 no/2 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.CreateFileW_4	OK	0x00000000	-	 no/5 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.CreateFileW_4.BACKUP_SEMANTICS	OK	0x00000000	-	 yes/0 target=10 link=410
+q1440.junction.junction_to_missing.CreateFileW_5	OK	0x00000000	-	 no/5 target=FFFFFFFF link=410
+q1440.junction.junction_to_missing.CreateFileW_5.BACKUP_SEMANTICS	OK	0x00000000	-	 no/2 target=FFFFFFFF link=410
+q1440.junction.junction_to_a_file.NtCreateFile.SUPERSEDE.no_option	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.SUPERSEDE.no_option.backslash	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.SUPERSEDE.DIRECTORY	OK	0x00000000	-	 C000000D target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.SUPERSEDE.DIRECTORY.backslash	OK	0x00000000	-	 C000000D target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.SUPERSEDE.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.SUPERSEDE.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.SUPERSEDE.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.SUPERSEDE.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OPEN.no_option	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OPEN.no_option.backslash	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OPEN.DIRECTORY	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OPEN.DIRECTORY.backslash	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OPEN.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OPEN.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OPEN.OPEN_REPARSE_POINT	OK	0x00000000	-	 0 info=1 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OPEN.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 0 info=1 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.CREATE.no_option	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.CREATE.no_option.backslash	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.CREATE.DIRECTORY	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.CREATE.DIRECTORY.backslash	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.CREATE.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.CREATE.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.CREATE.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.CREATE.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OPEN_IF.no_option	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OPEN_IF.no_option.backslash	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OPEN_IF.DIRECTORY	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OPEN_IF.DIRECTORY.backslash	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OPEN_IF.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OPEN_IF.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OPEN_IF.OPEN_REPARSE_POINT	OK	0x00000000	-	 0 info=1 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OPEN_IF.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 0 info=1 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OVERWRITE.no_option	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OVERWRITE.no_option.backslash	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OVERWRITE.DIRECTORY	OK	0x00000000	-	 C000000D target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OVERWRITE.DIRECTORY.backslash	OK	0x00000000	-	 C000000D target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OVERWRITE.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OVERWRITE.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OVERWRITE.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OVERWRITE.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OVERWRITE_IF.no_option	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OVERWRITE_IF.no_option.backslash	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OVERWRITE_IF.DIRECTORY	OK	0x00000000	-	 C000000D target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OVERWRITE_IF.DIRECTORY.backslash	OK	0x00000000	-	 C000000D target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OVERWRITE_IF.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OVERWRITE_IF.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OVERWRITE_IF.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.junction_to_a_file.NtCreateFile.OVERWRITE_IF.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.junction_to_a_file.CreateFileW_1	OK	0x00000000	-	 no/5 target=20 link=410
+q1440.junction.junction_to_a_file.CreateFileW_1.BACKUP_SEMANTICS	OK	0x00000000	-	 no/80 target=20 link=410
+q1440.junction.junction_to_a_file.CreateFileW_2	OK	0x00000000	-	 no/5 target=20 link=410
+q1440.junction.junction_to_a_file.CreateFileW_2.BACKUP_SEMANTICS	OK	0x00000000	-	 no/267 target=20 link=410
+q1440.junction.junction_to_a_file.CreateFileW_3	OK	0x00000000	-	 no/5 target=20 link=410
+q1440.junction.junction_to_a_file.CreateFileW_3.BACKUP_SEMANTICS	OK	0x00000000	-	 no/267 target=20 link=410
+q1440.junction.junction_to_a_file.CreateFileW_4	OK	0x00000000	-	 no/5 target=20 link=410
+q1440.junction.junction_to_a_file.CreateFileW_4.BACKUP_SEMANTICS	OK	0x00000000	-	 no/267 target=20 link=410
+q1440.junction.junction_to_a_file.CreateFileW_5	OK	0x00000000	-	 no/5 target=20 link=410
+q1440.junction.junction_to_a_file.CreateFileW_5.BACKUP_SEMANTICS	OK	0x00000000	-	 no/267 target=20 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.SUPERSEDE.no_option	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.SUPERSEDE.no_option.backslash	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.SUPERSEDE.DIRECTORY	OK	0x00000000	-	 C000000D target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.SUPERSEDE.DIRECTORY.backslash	OK	0x00000000	-	 C000000D target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.SUPERSEDE.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.SUPERSEDE.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.SUPERSEDE.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.SUPERSEDE.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OPEN.no_option	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OPEN.no_option.backslash	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OPEN.DIRECTORY	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OPEN.DIRECTORY.backslash	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OPEN.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OPEN.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OPEN.OPEN_REPARSE_POINT	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OPEN.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.CREATE.no_option	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.CREATE.no_option.backslash	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.CREATE.DIRECTORY	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.CREATE.DIRECTORY.backslash	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.CREATE.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.CREATE.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.CREATE.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.CREATE.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OPEN_IF.no_option	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OPEN_IF.no_option.backslash	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OPEN_IF.DIRECTORY	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OPEN_IF.DIRECTORY.backslash	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OPEN_IF.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OPEN_IF.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OPEN_IF.OPEN_REPARSE_POINT	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OPEN_IF.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OVERWRITE.no_option	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OVERWRITE.no_option.backslash	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OVERWRITE.DIRECTORY	OK	0x00000000	-	 C000000D target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OVERWRITE.DIRECTORY.backslash	OK	0x00000000	-	 C000000D target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OVERWRITE.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OVERWRITE.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OVERWRITE.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OVERWRITE.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OVERWRITE_IF.no_option	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OVERWRITE_IF.no_option.backslash	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OVERWRITE_IF.DIRECTORY	OK	0x00000000	-	 C000000D target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OVERWRITE_IF.DIRECTORY.backslash	OK	0x00000000	-	 C000000D target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OVERWRITE_IF.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OVERWRITE_IF.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OVERWRITE_IF.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.junction_to_a_folder.NtCreateFile.OVERWRITE_IF.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.junction_to_a_folder.CreateFileW_1	OK	0x00000000	-	 no/5 target=10 link=410
+q1440.junction.junction_to_a_folder.CreateFileW_1.BACKUP_SEMANTICS	OK	0x00000000	-	 no/80 target=10 link=410
+q1440.junction.junction_to_a_folder.CreateFileW_2	OK	0x00000000	-	 no/5 target=10 link=410
+q1440.junction.junction_to_a_folder.CreateFileW_2.BACKUP_SEMANTICS	OK	0x00000000	-	 no/80 target=10 link=410
+q1440.junction.junction_to_a_folder.CreateFileW_3	OK	0x00000000	-	 no/5 target=10 link=410
+q1440.junction.junction_to_a_folder.CreateFileW_3.BACKUP_SEMANTICS	OK	0x00000000	-	 yes/0 target=10 link=410
+q1440.junction.junction_to_a_folder.CreateFileW_4	OK	0x00000000	-	 no/5 target=10 link=410
+q1440.junction.junction_to_a_folder.CreateFileW_4.BACKUP_SEMANTICS	OK	0x00000000	-	 yes/183 target=10 link=410
+q1440.junction.junction_to_a_folder.CreateFileW_5	OK	0x00000000	-	 no/5 target=10 link=410
+q1440.junction.junction_to_a_folder.CreateFileW_5.BACKUP_SEMANTICS	OK	0x00000000	-	 no/87 target=10 link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.SUPERSEDE.no_option	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.SUPERSEDE.no_option.backslash	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.SUPERSEDE.DIRECTORY	OK	0x00000000	-	 C000000D target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.SUPERSEDE.DIRECTORY.backslash	OK	0x00000000	-	 C000000D target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.SUPERSEDE.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.SUPERSEDE.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.SUPERSEDE.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.SUPERSEDE.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OPEN.no_option	OK	0x00000000	-	 C0000034 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OPEN.no_option.backslash	OK	0x00000000	-	 C0000034 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OPEN.DIRECTORY	OK	0x00000000	-	 C0000034 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OPEN.DIRECTORY.backslash	OK	0x00000000	-	 C0000034 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OPEN.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OPEN.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OPEN.OPEN_REPARSE_POINT	OK	0x00000000	-	 0 info=1 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OPEN.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 0 info=1 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.CREATE.no_option	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.CREATE.no_option.backslash	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.CREATE.DIRECTORY	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.CREATE.DIRECTORY.backslash	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.CREATE.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.CREATE.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.CREATE.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.CREATE.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OPEN_IF.no_option	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OPEN_IF.no_option.backslash	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OPEN_IF.DIRECTORY	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OPEN_IF.DIRECTORY.backslash	OK	0x00000000	-	 0 info=2 target=10 link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OPEN_IF.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OPEN_IF.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OPEN_IF.OPEN_REPARSE_POINT	OK	0x00000000	-	 0 info=1 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OPEN_IF.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 0 info=1 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OVERWRITE.no_option	OK	0x00000000	-	 C0000034 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OVERWRITE.no_option.backslash	OK	0x00000000	-	 C0000034 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OVERWRITE.DIRECTORY	OK	0x00000000	-	 C000000D target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OVERWRITE.DIRECTORY.backslash	OK	0x00000000	-	 C000000D target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OVERWRITE.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OVERWRITE.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OVERWRITE.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OVERWRITE.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OVERWRITE_IF.no_option	OK	0x00000000	-	 C0000033 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OVERWRITE_IF.no_option.backslash	OK	0x00000000	-	 C0000033 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OVERWRITE_IF.DIRECTORY	OK	0x00000000	-	 C000000D target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OVERWRITE_IF.DIRECTORY.backslash	OK	0x00000000	-	 C000000D target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OVERWRITE_IF.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OVERWRITE_IF.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OVERWRITE_IF.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.NtCreateFile.OVERWRITE_IF.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.CreateFileW_1	OK	0x00000000	-	 no/5 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.CreateFileW_1.BACKUP_SEMANTICS	OK	0x00000000	-	 yes/0 target=10 link=410
+q1440.junction.directory_link_to_missing.CreateFileW_2	OK	0x00000000	-	 no/5 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.CreateFileW_2.BACKUP_SEMANTICS	OK	0x00000000	-	 no/123 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.CreateFileW_3	OK	0x00000000	-	 no/5 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.CreateFileW_3.BACKUP_SEMANTICS	OK	0x00000000	-	 no/2 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.CreateFileW_4	OK	0x00000000	-	 no/5 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.CreateFileW_4.BACKUP_SEMANTICS	OK	0x00000000	-	 yes/0 target=10 link=410
+q1440.junction.directory_link_to_missing.CreateFileW_5	OK	0x00000000	-	 no/5 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_missing.CreateFileW_5.BACKUP_SEMANTICS	OK	0x00000000	-	 no/2 target=FFFFFFFF link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.SUPERSEDE.no_option	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.SUPERSEDE.no_option.backslash	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.SUPERSEDE.DIRECTORY	OK	0x00000000	-	 C000000D target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.SUPERSEDE.DIRECTORY.backslash	OK	0x00000000	-	 C000000D target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.SUPERSEDE.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.SUPERSEDE.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.SUPERSEDE.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.SUPERSEDE.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OPEN.no_option	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OPEN.no_option.backslash	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OPEN.DIRECTORY	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OPEN.DIRECTORY.backslash	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OPEN.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OPEN.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OPEN.OPEN_REPARSE_POINT	OK	0x00000000	-	 0 info=1 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OPEN.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 0 info=1 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.CREATE.no_option	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.CREATE.no_option.backslash	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.CREATE.DIRECTORY	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.CREATE.DIRECTORY.backslash	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.CREATE.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.CREATE.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.CREATE.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.CREATE.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OPEN_IF.no_option	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OPEN_IF.no_option.backslash	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OPEN_IF.DIRECTORY	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OPEN_IF.DIRECTORY.backslash	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OPEN_IF.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OPEN_IF.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OPEN_IF.OPEN_REPARSE_POINT	OK	0x00000000	-	 0 info=1 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OPEN_IF.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 0 info=1 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OVERWRITE.no_option	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OVERWRITE.no_option.backslash	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OVERWRITE.DIRECTORY	OK	0x00000000	-	 C000000D target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OVERWRITE.DIRECTORY.backslash	OK	0x00000000	-	 C000000D target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OVERWRITE.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OVERWRITE.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OVERWRITE.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OVERWRITE.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OVERWRITE_IF.no_option	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OVERWRITE_IF.no_option.backslash	OK	0x00000000	-	 C0000103 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OVERWRITE_IF.DIRECTORY	OK	0x00000000	-	 C000000D target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OVERWRITE_IF.DIRECTORY.backslash	OK	0x00000000	-	 C000000D target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OVERWRITE_IF.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OVERWRITE_IF.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OVERWRITE_IF.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.directory_link_to_a_file.NtCreateFile.OVERWRITE_IF.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=20 link=410
+q1440.junction.directory_link_to_a_file.CreateFileW_1	OK	0x00000000	-	 no/5 target=20 link=410
+q1440.junction.directory_link_to_a_file.CreateFileW_1.BACKUP_SEMANTICS	OK	0x00000000	-	 no/80 target=20 link=410
+q1440.junction.directory_link_to_a_file.CreateFileW_2	OK	0x00000000	-	 no/5 target=20 link=410
+q1440.junction.directory_link_to_a_file.CreateFileW_2.BACKUP_SEMANTICS	OK	0x00000000	-	 no/267 target=20 link=410
+q1440.junction.directory_link_to_a_file.CreateFileW_3	OK	0x00000000	-	 no/5 target=20 link=410
+q1440.junction.directory_link_to_a_file.CreateFileW_3.BACKUP_SEMANTICS	OK	0x00000000	-	 no/267 target=20 link=410
+q1440.junction.directory_link_to_a_file.CreateFileW_4	OK	0x00000000	-	 no/5 target=20 link=410
+q1440.junction.directory_link_to_a_file.CreateFileW_4.BACKUP_SEMANTICS	OK	0x00000000	-	 no/267 target=20 link=410
+q1440.junction.directory_link_to_a_file.CreateFileW_5	OK	0x00000000	-	 no/5 target=20 link=410
+q1440.junction.directory_link_to_a_file.CreateFileW_5.BACKUP_SEMANTICS	OK	0x00000000	-	 no/267 target=20 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.SUPERSEDE.no_option	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.SUPERSEDE.no_option.backslash	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.SUPERSEDE.DIRECTORY	OK	0x00000000	-	 C000000D target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.SUPERSEDE.DIRECTORY.backslash	OK	0x00000000	-	 C000000D target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.SUPERSEDE.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.SUPERSEDE.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.SUPERSEDE.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.SUPERSEDE.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OPEN.no_option	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OPEN.no_option.backslash	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OPEN.DIRECTORY	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OPEN.DIRECTORY.backslash	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OPEN.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OPEN.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OPEN.OPEN_REPARSE_POINT	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OPEN.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.CREATE.no_option	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.CREATE.no_option.backslash	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.CREATE.DIRECTORY	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.CREATE.DIRECTORY.backslash	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.CREATE.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.CREATE.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.CREATE.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.CREATE.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OPEN_IF.no_option	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OPEN_IF.no_option.backslash	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OPEN_IF.DIRECTORY	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OPEN_IF.DIRECTORY.backslash	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OPEN_IF.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OPEN_IF.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OPEN_IF.OPEN_REPARSE_POINT	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OPEN_IF.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 0 info=1 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OVERWRITE.no_option	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OVERWRITE.no_option.backslash	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OVERWRITE.DIRECTORY	OK	0x00000000	-	 C000000D target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OVERWRITE.DIRECTORY.backslash	OK	0x00000000	-	 C000000D target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OVERWRITE.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OVERWRITE.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OVERWRITE.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OVERWRITE.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OVERWRITE_IF.no_option	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OVERWRITE_IF.no_option.backslash	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OVERWRITE_IF.DIRECTORY	OK	0x00000000	-	 C000000D target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OVERWRITE_IF.DIRECTORY.backslash	OK	0x00000000	-	 C000000D target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OVERWRITE_IF.NON_DIRECTORY	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OVERWRITE_IF.NON_DIRECTORY.backslash	OK	0x00000000	-	 C00000BA target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OVERWRITE_IF.OPEN_REPARSE_POINT	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.directory_link_to_a_folder.NtCreateFile.OVERWRITE_IF.OPEN_REPARSE_POINT.backslash	OK	0x00000000	-	 C0000035 target=10 link=410
+q1440.junction.directory_link_to_a_folder.CreateFileW_1	OK	0x00000000	-	 no/5 target=10 link=410
+q1440.junction.directory_link_to_a_folder.CreateFileW_1.BACKUP_SEMANTICS	OK	0x00000000	-	 no/80 target=10 link=410
+q1440.junction.directory_link_to_a_folder.CreateFileW_2	OK	0x00000000	-	 no/5 target=10 link=410
+q1440.junction.directory_link_to_a_folder.CreateFileW_2.BACKUP_SEMANTICS	OK	0x00000000	-	 no/80 target=10 link=410
+q1440.junction.directory_link_to_a_folder.CreateFileW_3	OK	0x00000000	-	 no/5 target=10 link=410
+q1440.junction.directory_link_to_a_folder.CreateFileW_3.BACKUP_SEMANTICS	OK	0x00000000	-	 yes/0 target=10 link=410
+q1440.junction.directory_link_to_a_folder.CreateFileW_4	OK	0x00000000	-	 no/5 target=10 link=410
+q1440.junction.directory_link_to_a_folder.CreateFileW_4.BACKUP_SEMANTICS	OK	0x00000000	-	 yes/183 target=10 link=410
+q1440.junction.directory_link_to_a_folder.CreateFileW_5	OK	0x00000000	-	 no/5 target=10 link=410
+q1440.junction.directory_link_to_a_folder.CreateFileW_5.BACKUP_SEMANTICS	OK	0x00000000	-	 no/87 target=10 link=410
+q1440.junction.end	INFO	-	-	starts=1

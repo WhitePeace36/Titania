@@ -1,0 +1,444 @@
+#oracle v2 suite=q1440p5b ptr=8 groups=6
+q1440.runs.folder	INFO	-	-	00000000
+q1440.runs.GetRunTimes.daily_since_2020.start_NULL.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.daily_since_2020.start_zero.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.daily_since_2020.start_NULL.end_2032.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.daily_since_2020.start_NULL.end_2021.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.daily_since_2020.start_NULL.end_2021.count_0	OK	0x00000000	-	count=366 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-12-31T12:00
+q1440.runs.GetRunTimes.daily_since_2020.start_2019.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.daily_since_2020.start_1601.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.daily_since_2020.start_2019.end_2045.count_0	OK	0x00000001	-	count=4062 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2031-02-13T12:00
+q1440.runs.GetRunTimes.daily_since_2020.start_2019.end_2045.count_5000	OK	0x00000001	-	count=5000 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2033-09-08T12:00
+q1440.runs.GetRunTimes.daily_since_2020.start_2019.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.daily_since_2020.start_zero.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.daily_since_2020.start_month_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.daily_since_2020.start_day_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.daily_since_2020.start_year_0.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.daily_since_2020.start_only_the_hour.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.daily_since_2020.start_2037.end_2039.count_0	OK	0x00000000	-	count=487 times=1 2037-09-01T12:00 2037-09-02T12:00 last 2038-12-31T12:00
+q1440.runs.NextRunTime.daily_since_2020	OK	0x00000000	-	 the_next_one_from_now
+q1440.runs.GetRunTimes.daily_from_2030.start_NULL.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2030-06-01T12:00 2030-06-02T12:00 last 2030-06-03T12:00
+q1440.runs.GetRunTimes.daily_from_2030.start_zero.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2030-06-01T12:00 2030-06-02T12:00 last 2030-06-03T12:00
+q1440.runs.GetRunTimes.daily_from_2030.start_NULL.end_2032.count_3	OK	0x00000001	-	count=3 times=1 2030-06-01T12:00 2030-06-02T12:00 last 2030-06-03T12:00
+q1440.runs.GetRunTimes.daily_from_2030.start_NULL.end_2021.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.daily_from_2030.start_NULL.end_2021.count_0	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.daily_from_2030.start_2019.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2030-06-01T12:00 2030-06-02T12:00 last 2030-06-03T12:00
+q1440.runs.GetRunTimes.daily_from_2030.start_1601.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2030-06-01T12:00 2030-06-02T12:00 last 2030-06-03T12:00
+q1440.runs.GetRunTimes.daily_from_2030.start_2019.end_2045.count_0	OK	0x00000001	-	count=4062 times=1 2030-06-01T12:00 2030-06-02T12:00 last 2041-07-14T12:00
+q1440.runs.GetRunTimes.daily_from_2030.start_2019.end_2045.count_5000	OK	0x00000001	-	count=5000 times=1 2030-06-01T12:00 2030-06-02T12:00 last 2044-02-07T12:00
+q1440.runs.GetRunTimes.daily_from_2030.start_2019.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.daily_from_2030.start_zero.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.daily_from_2030.start_month_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.daily_from_2030.start_day_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.daily_from_2030.start_year_0.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2030-06-01T12:00 2030-06-02T12:00 last 2030-06-03T12:00
+q1440.runs.GetRunTimes.daily_from_2030.start_only_the_hour.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2030-06-01T12:00 2030-06-02T12:00 last 2030-06-03T12:00
+q1440.runs.GetRunTimes.daily_from_2030.start_2037.end_2039.count_0	OK	0x00000000	-	count=487 times=1 2037-09-01T12:00 2037-09-02T12:00 last 2038-12-31T12:00
+q1440.runs.NextRunTime.daily_from_2030	OK	0x00000000	-	 2030-06-01T12:00
+q1440.runs.GetRunTimes.daily_since_1950.start_NULL.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 1950-01-01T12:00 1950-01-02T12:00 last 1950-01-03T12:00
+q1440.runs.GetRunTimes.daily_since_1950.start_zero.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 1950-01-01T12:00 1950-01-02T12:00 last 1950-01-03T12:00
+q1440.runs.GetRunTimes.daily_since_1950.start_NULL.end_2032.count_3	OK	0x00000001	-	count=3 times=1 1950-01-01T12:00 1950-01-02T12:00 last 1950-01-03T12:00
+q1440.runs.GetRunTimes.daily_since_1950.start_NULL.end_2021.count_3	OK	0x00000001	-	count=3 times=1 1950-01-01T12:00 1950-01-02T12:00 last 1950-01-03T12:00
+q1440.runs.GetRunTimes.daily_since_1950.start_NULL.end_2021.count_0	OK	0x00000001	-	count=4062 times=1 1950-01-01T12:00 1950-01-02T12:00 last 1961-02-13T12:00
+q1440.runs.GetRunTimes.daily_since_1950.start_2019.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2019-01-01T12:00 2019-01-02T12:00 last 2019-01-03T12:00
+q1440.runs.GetRunTimes.daily_since_1950.start_1601.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 1950-01-01T12:00 1950-01-02T12:00 last 1950-01-03T12:00
+q1440.runs.GetRunTimes.daily_since_1950.start_2019.end_2045.count_0	OK	0x00000001	-	count=4062 times=1 2019-01-01T12:00 2019-01-02T12:00 last 2030-02-13T12:00
+q1440.runs.GetRunTimes.daily_since_1950.start_2019.end_2045.count_5000	OK	0x00000001	-	count=5000 times=1 2019-01-01T12:00 2019-01-02T12:00 last 2032-09-08T12:00
+q1440.runs.GetRunTimes.daily_since_1950.start_2019.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.daily_since_1950.start_zero.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.daily_since_1950.start_month_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.daily_since_1950.start_day_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.daily_since_1950.start_year_0.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 1950-01-01T12:00 1950-01-02T12:00 last 1950-01-03T12:00
+q1440.runs.GetRunTimes.daily_since_1950.start_only_the_hour.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 1950-01-01T12:00 1950-01-02T12:00 last 1950-01-03T12:00
+q1440.runs.GetRunTimes.daily_since_1950.start_2037.end_2039.count_0	OK	0x00000000	-	count=487 times=1 2037-09-01T12:00 2037-09-02T12:00 last 2038-12-31T12:00
+q1440.runs.NextRunTime.daily_since_1950	OK	0x00000000	-	 the_next_one_from_now
+q1440.runs.GetRunTimes.once_in_2020.start_NULL.end_NULL.count_3	OK	0x00000000	-	count=1 times=1 2020-01-01T12:00
+q1440.runs.GetRunTimes.once_in_2020.start_zero.end_NULL.count_3	OK	0x00000000	-	count=1 times=1 2020-01-01T12:00
+q1440.runs.GetRunTimes.once_in_2020.start_NULL.end_2032.count_3	OK	0x00000000	-	count=1 times=1 2020-01-01T12:00
+q1440.runs.GetRunTimes.once_in_2020.start_NULL.end_2021.count_3	OK	0x00000000	-	count=1 times=1 2020-01-01T12:00
+q1440.runs.GetRunTimes.once_in_2020.start_NULL.end_2021.count_0	OK	0x00000000	-	count=1 times=1 2020-01-01T12:00
+q1440.runs.GetRunTimes.once_in_2020.start_2019.end_NULL.count_3	OK	0x00000000	-	count=1 times=1 2020-01-01T12:00
+q1440.runs.GetRunTimes.once_in_2020.start_1601.end_NULL.count_3	OK	0x00000000	-	count=1 times=1 2020-01-01T12:00
+q1440.runs.GetRunTimes.once_in_2020.start_2019.end_2045.count_0	OK	0x00000000	-	count=1 times=1 2020-01-01T12:00
+q1440.runs.GetRunTimes.once_in_2020.start_2019.end_2045.count_5000	OK	0x00000000	-	count=1 times=1 2020-01-01T12:00
+q1440.runs.GetRunTimes.once_in_2020.start_2019.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.once_in_2020.start_zero.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.once_in_2020.start_month_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.once_in_2020.start_day_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.once_in_2020.start_year_0.end_NULL.count_3	OK	0x00000000	-	count=1 times=1 2020-01-01T12:00
+q1440.runs.GetRunTimes.once_in_2020.start_only_the_hour.end_NULL.count_3	OK	0x00000000	-	count=1 times=1 2020-01-01T12:00
+q1440.runs.GetRunTimes.once_in_2020.start_2037.end_2039.count_0	OK	0x00041304	-	count=0 times=0
+q1440.runs.NextRunTime.once_in_2020	OK	0x00041304	-	 value 0.0
+q1440.runs.GetRunTimes.once_in_2030.start_NULL.end_NULL.count_3	OK	0x00000000	-	count=1 times=1 2030-06-01T12:00
+q1440.runs.GetRunTimes.once_in_2030.start_zero.end_NULL.count_3	OK	0x00000000	-	count=1 times=1 2030-06-01T12:00
+q1440.runs.GetRunTimes.once_in_2030.start_NULL.end_2032.count_3	OK	0x00000000	-	count=1 times=1 2030-06-01T12:00
+q1440.runs.GetRunTimes.once_in_2030.start_NULL.end_2021.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.once_in_2030.start_NULL.end_2021.count_0	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.once_in_2030.start_2019.end_NULL.count_3	OK	0x00000000	-	count=1 times=1 2030-06-01T12:00
+q1440.runs.GetRunTimes.once_in_2030.start_1601.end_NULL.count_3	OK	0x00000000	-	count=1 times=1 2030-06-01T12:00
+q1440.runs.GetRunTimes.once_in_2030.start_2019.end_2045.count_0	OK	0x00000000	-	count=1 times=1 2030-06-01T12:00
+q1440.runs.GetRunTimes.once_in_2030.start_2019.end_2045.count_5000	OK	0x00000000	-	count=1 times=1 2030-06-01T12:00
+q1440.runs.GetRunTimes.once_in_2030.start_2019.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.once_in_2030.start_zero.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.once_in_2030.start_month_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.once_in_2030.start_day_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.once_in_2030.start_year_0.end_NULL.count_3	OK	0x00000000	-	count=1 times=1 2030-06-01T12:00
+q1440.runs.GetRunTimes.once_in_2030.start_only_the_hour.end_NULL.count_3	OK	0x00000000	-	count=1 times=1 2030-06-01T12:00
+q1440.runs.GetRunTimes.once_in_2030.start_2037.end_2039.count_0	OK	0x00041304	-	count=0 times=0
+q1440.runs.NextRunTime.once_in_2030	OK	0x00000000	-	 2030-06-01T12:00
+q1440.runs.GetRunTimes.disabled_daily.start_NULL.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.disabled_daily.start_zero.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.disabled_daily.start_NULL.end_2032.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.disabled_daily.start_NULL.end_2021.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.disabled_daily.start_NULL.end_2021.count_0	OK	0x00000000	-	count=366 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-12-31T12:00
+q1440.runs.GetRunTimes.disabled_daily.start_2019.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.disabled_daily.start_1601.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.disabled_daily.start_2019.end_2045.count_0	OK	0x00000001	-	count=4062 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2031-02-13T12:00
+q1440.runs.GetRunTimes.disabled_daily.start_2019.end_2045.count_5000	OK	0x00000001	-	count=5000 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2033-09-08T12:00
+q1440.runs.GetRunTimes.disabled_daily.start_2019.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_daily.start_zero.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_daily.start_month_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_daily.start_day_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_daily.start_year_0.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.disabled_daily.start_only_the_hour.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.disabled_daily.start_2037.end_2039.count_0	OK	0x00000000	-	count=487 times=1 2037-09-01T12:00 2037-09-02T12:00 last 2038-12-31T12:00
+q1440.runs.NextRunTime.disabled_daily	OK	0x00000000	-	 the_next_one_from_now
+q1440.runs.GetRunTimes.disabled_daily_and_daily_from_2030.start_NULL.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.disabled_daily_and_daily_from_2030.start_zero.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.disabled_daily_and_daily_from_2030.start_NULL.end_2032.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.disabled_daily_and_daily_from_2030.start_NULL.end_2021.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.disabled_daily_and_daily_from_2030.start_NULL.end_2021.count_0	OK	0x00000000	-	count=366 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-12-31T12:00
+q1440.runs.GetRunTimes.disabled_daily_and_daily_from_2030.start_2019.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.disabled_daily_and_daily_from_2030.start_1601.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.disabled_daily_and_daily_from_2030.start_2019.end_2045.count_0	OK	0x00000001	-	count=4062 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2030-10-07T12:00
+q1440.runs.GetRunTimes.disabled_daily_and_daily_from_2030.start_2019.end_2045.count_5000	OK	0x00000001	-	count=5000 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2032-01-19T12:00
+q1440.runs.GetRunTimes.disabled_daily_and_daily_from_2030.start_2019.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_daily_and_daily_from_2030.start_zero.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_daily_and_daily_from_2030.start_month_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_daily_and_daily_from_2030.start_day_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_daily_and_daily_from_2030.start_year_0.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.disabled_daily_and_daily_from_2030.start_only_the_hour.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.disabled_daily_and_daily_from_2030.start_2037.end_2039.count_0	OK	0x00000000	-	count=974 times=1 2037-09-01T12:00 2037-09-01T12:00 last 2038-12-31T12:00
+q1440.runs.NextRunTime.disabled_daily_and_daily_from_2030	OK	0x00000000	-	 the_next_one_from_now
+q1440.runs.GetRunTimes.ended_daily.start_NULL.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.ended_daily.start_zero.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.ended_daily.start_NULL.end_2032.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.ended_daily.start_NULL.end_2021.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.ended_daily.start_NULL.end_2021.count_0	OK	0x00000000	-	count=4 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-04T12:00
+q1440.runs.GetRunTimes.ended_daily.start_2019.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.ended_daily.start_1601.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.ended_daily.start_2019.end_2045.count_0	OK	0x00000000	-	count=4 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-04T12:00
+q1440.runs.GetRunTimes.ended_daily.start_2019.end_2045.count_5000	OK	0x00000000	-	count=4 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-04T12:00
+q1440.runs.GetRunTimes.ended_daily.start_2019.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.ended_daily.start_zero.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.ended_daily.start_month_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.ended_daily.start_day_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.ended_daily.start_year_0.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.ended_daily.start_only_the_hour.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T12:00 2020-01-02T12:00 last 2020-01-03T12:00
+q1440.runs.GetRunTimes.ended_daily.start_2037.end_2039.count_0	OK	0x00041304	-	count=0 times=0
+q1440.runs.NextRunTime.ended_daily	OK	0x00041304	-	 value 0.0
+q1440.runs.GetRunTimes.logon.start_NULL.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.logon.start_zero.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.logon.start_NULL.end_2032.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.logon.start_NULL.end_2021.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.logon.start_NULL.end_2021.count_0	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.logon.start_2019.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.logon.start_1601.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.logon.start_2019.end_2045.count_0	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.logon.start_2019.end_2045.count_5000	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.logon.start_2019.end_zero.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.logon.start_zero.end_zero.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.logon.start_month_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.logon.start_day_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.logon.start_year_0.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.logon.start_only_the_hour.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.logon.start_2037.end_2039.count_0	OK	0x00041305	-	count=0 times=0
+q1440.runs.NextRunTime.logon	OK	0x00041305	-	 value 0.0
+q1440.runs.GetRunTimes.disabled_logon.start_NULL.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_logon.start_zero.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_logon.start_NULL.end_2032.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_logon.start_NULL.end_2021.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_logon.start_NULL.end_2021.count_0	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_logon.start_2019.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_logon.start_1601.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_logon.start_2019.end_2045.count_0	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_logon.start_2019.end_2045.count_5000	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_logon.start_2019.end_zero.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_logon.start_zero.end_zero.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_logon.start_month_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_logon.start_day_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_logon.start_year_0.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_logon.start_only_the_hour.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.disabled_logon.start_2037.end_2039.count_0	OK	0x00041305	-	count=0 times=0
+q1440.runs.NextRunTime.disabled_logon	OK	0x00041305	-	 value 0.0
+q1440.runs.GetRunTimes.boot.start_NULL.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.boot.start_zero.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.boot.start_NULL.end_2032.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.boot.start_NULL.end_2021.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.boot.start_NULL.end_2021.count_0	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.boot.start_2019.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.boot.start_1601.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.boot.start_2019.end_2045.count_0	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.boot.start_2019.end_2045.count_5000	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.boot.start_2019.end_zero.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.boot.start_zero.end_zero.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.boot.start_month_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.boot.start_day_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.boot.start_year_0.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.boot.start_only_the_hour.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.boot.start_2037.end_2039.count_0	OK	0x00041305	-	count=0 times=0
+q1440.runs.NextRunTime.boot	OK	0x00041305	-	 value 0.0
+q1440.runs.GetRunTimes.no_trigger.start_NULL.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.no_trigger.start_zero.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.no_trigger.start_NULL.end_2032.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.no_trigger.start_NULL.end_2021.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.no_trigger.start_NULL.end_2021.count_0	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.no_trigger.start_2019.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.no_trigger.start_1601.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.no_trigger.start_2019.end_2045.count_0	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.no_trigger.start_2019.end_2045.count_5000	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.no_trigger.start_2019.end_zero.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.no_trigger.start_zero.end_zero.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.no_trigger.start_month_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.no_trigger.start_day_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.no_trigger.start_year_0.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.no_trigger.start_only_the_hour.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.no_trigger.start_2037.end_2039.count_0	OK	0x00041305	-	count=0 times=0
+q1440.runs.NextRunTime.no_trigger	OK	0x00041305	-	 value 0.0
+q1440.runs.GetRunTimes.logon_and_daily_from_2030.start_NULL.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2030-06-01T12:00 2030-06-02T12:00 last 2030-06-03T12:00
+q1440.runs.GetRunTimes.logon_and_daily_from_2030.start_zero.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2030-06-01T12:00 2030-06-02T12:00 last 2030-06-03T12:00
+q1440.runs.GetRunTimes.logon_and_daily_from_2030.start_NULL.end_2032.count_3	OK	0x00000001	-	count=3 times=1 2030-06-01T12:00 2030-06-02T12:00 last 2030-06-03T12:00
+q1440.runs.GetRunTimes.logon_and_daily_from_2030.start_NULL.end_2021.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.logon_and_daily_from_2030.start_NULL.end_2021.count_0	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.logon_and_daily_from_2030.start_2019.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2030-06-01T12:00 2030-06-02T12:00 last 2030-06-03T12:00
+q1440.runs.GetRunTimes.logon_and_daily_from_2030.start_1601.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2030-06-01T12:00 2030-06-02T12:00 last 2030-06-03T12:00
+q1440.runs.GetRunTimes.logon_and_daily_from_2030.start_2019.end_2045.count_0	OK	0x00000001	-	count=4062 times=1 2030-06-01T12:00 2030-06-02T12:00 last 2041-07-14T12:00
+q1440.runs.GetRunTimes.logon_and_daily_from_2030.start_2019.end_2045.count_5000	OK	0x00000001	-	count=5000 times=1 2030-06-01T12:00 2030-06-02T12:00 last 2044-02-07T12:00
+q1440.runs.GetRunTimes.logon_and_daily_from_2030.start_2019.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.logon_and_daily_from_2030.start_zero.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.logon_and_daily_from_2030.start_month_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.logon_and_daily_from_2030.start_day_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.logon_and_daily_from_2030.start_year_0.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2030-06-01T12:00 2030-06-02T12:00 last 2030-06-03T12:00
+q1440.runs.GetRunTimes.logon_and_daily_from_2030.start_only_the_hour.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2030-06-01T12:00 2030-06-02T12:00 last 2030-06-03T12:00
+q1440.runs.GetRunTimes.logon_and_daily_from_2030.start_2037.end_2039.count_0	OK	0x00000000	-	count=487 times=1 2037-09-01T12:00 2037-09-02T12:00 last 2038-12-31T12:00
+q1440.runs.NextRunTime.logon_and_daily_from_2030	OK	0x00000000	-	 2030-06-01T12:00
+q1440.runs.GetRunTimes.every_5_minutes_since_2020.start_NULL.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T00:00 2020-01-01T00:05 last 2020-01-01T00:10
+q1440.runs.GetRunTimes.every_5_minutes_since_2020.start_zero.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T00:00 2020-01-01T00:05 last 2020-01-01T00:10
+q1440.runs.GetRunTimes.every_5_minutes_since_2020.start_NULL.end_2032.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T00:00 2020-01-01T00:05 last 2020-01-01T00:10
+q1440.runs.GetRunTimes.every_5_minutes_since_2020.start_NULL.end_2021.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T00:00 2020-01-01T00:05 last 2020-01-01T00:10
+q1440.runs.GetRunTimes.every_5_minutes_since_2020.start_NULL.end_2021.count_0	OK	0x00000001	-	count=4062 times=1 2020-01-01T00:00 2020-01-01T00:05 last 2020-01-15T02:25
+q1440.runs.GetRunTimes.every_5_minutes_since_2020.start_2019.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T00:00 2020-01-01T00:05 last 2020-01-01T00:10
+q1440.runs.GetRunTimes.every_5_minutes_since_2020.start_1601.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T00:00 2020-01-01T00:05 last 2020-01-01T00:10
+q1440.runs.GetRunTimes.every_5_minutes_since_2020.start_2019.end_2045.count_0	OK	0x00000001	-	count=4062 times=1 2020-01-01T00:00 2020-01-01T00:05 last 2020-01-15T02:25
+q1440.runs.GetRunTimes.every_5_minutes_since_2020.start_2019.end_2045.count_5000	OK	0x00000001	-	count=5000 times=1 2020-01-01T00:00 2020-01-01T00:05 last 2020-01-18T08:35
+q1440.runs.GetRunTimes.every_5_minutes_since_2020.start_2019.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.every_5_minutes_since_2020.start_zero.end_zero.count_3	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.every_5_minutes_since_2020.start_month_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.every_5_minutes_since_2020.start_day_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.every_5_minutes_since_2020.start_year_0.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T00:00 2020-01-01T00:05 last 2020-01-01T00:10
+q1440.runs.GetRunTimes.every_5_minutes_since_2020.start_only_the_hour.end_NULL.count_3	OK	0x00000001	-	count=3 times=1 2020-01-01T00:00 2020-01-01T00:05 last 2020-01-01T00:10
+q1440.runs.GetRunTimes.every_5_minutes_since_2020.start_2037.end_2039.count_0	OK	0x00000001	-	count=4062 times=1 2037-09-01T00:05 2037-09-01T00:10 last 2037-09-15T02:30
+q1440.runs.NextRunTime.every_5_minutes_since_2020	OK	0x00000000	-	 the_next_one_from_now
+q1440.runs.GetRunTimes.registration.start_NULL.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.registration.start_zero.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.registration.start_NULL.end_2032.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.registration.start_NULL.end_2021.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.registration.start_NULL.end_2021.count_0	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.registration.start_2019.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.registration.start_1601.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.registration.start_2019.end_2045.count_0	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.registration.start_2019.end_2045.count_5000	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.registration.start_2019.end_zero.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.registration.start_zero.end_zero.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.registration.start_month_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.registration.start_day_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.registration.start_year_0.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.registration.start_only_the_hour.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.registration.start_2037.end_2039.count_0	OK	0x00041305	-	count=0 times=0
+q1440.runs.NextRunTime.registration	OK	0x00041305	-	 value 0.0
+q1440.runs.GetRunTimes.idle.start_NULL.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.idle.start_zero.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.idle.start_NULL.end_2032.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.idle.start_NULL.end_2021.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.idle.start_NULL.end_2021.count_0	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.idle.start_2019.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.idle.start_1601.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.idle.start_2019.end_2045.count_0	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.idle.start_2019.end_2045.count_5000	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.idle.start_2019.end_zero.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.idle.start_zero.end_zero.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.idle.start_month_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.idle.start_day_0.end_NULL.count_3	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.idle.start_year_0.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.idle.start_only_the_hour.end_NULL.count_3	OK	0x00041305	-	count=0 times=0
+q1440.runs.GetRunTimes.idle.start_2037.end_2039.count_0	OK	0x00041305	-	count=0 times=0
+q1440.runs.NextRunTime.idle	OK	0x00041305	-	 value 0.0
+q1440.runs.end	INFO	-	-	starts=1
+q1440.mmio2.mmioClose_inside.during_mmioRead	OK	8	kept	(the first call) inside=0 (-77: not reached, -99: waits) mmioClose_afterwards=5 messages READ=1 WRITE=0 SEEK=0 CLOSE=1
+q1440.mmio2.mmioClose_inside.during_mmioWrite	OK	8	kept	(the first call) inside=0 (-77: not reached, -99: waits) mmioClose_afterwards=5 messages READ=0 WRITE=1 SEEK=0 CLOSE=1
+q1440.mmio2.mmioClose_inside.during_mmioSeek	OK	4	kept	(the first call) inside=-77 (-77: not reached, -99: waits) mmioClose_afterwards=0 messages READ=0 WRITE=0 SEEK=0 CLOSE=1
+q1440.mmio2.mmioClose_inside.during_mmioClose	OK	0	kept	(the first call) inside=0 (-77: not reached, -99: waits) mmioClose_afterwards=5 messages READ=0 WRITE=0 SEEK=0 CLOSE=2
+q1440.mmio2.mmioClose_in_another_fiber.during_mmioRead	OK	8	kept	(the first call) inside=0 (-77: not reached, -99: waits) mmioClose_afterwards=5 messages READ=1 WRITE=0 SEEK=0 CLOSE=1
+q1440.mmio2.mmioClose_in_another_fiber.during_mmioWrite	OK	8	kept	(the first call) inside=0 (-77: not reached, -99: waits) mmioClose_afterwards=5 messages READ=0 WRITE=1 SEEK=0 CLOSE=1
+q1440.mmio2.mmioClose_in_another_fiber.during_mmioSeek	OK	4	kept	(the first call) inside=-77 (-77: not reached, -99: waits) mmioClose_afterwards=0 messages READ=0 WRITE=0 SEEK=0 CLOSE=1
+q1440.mmio2.mmioClose_in_another_fiber.during_mmioClose	OK	0	kept	(the first call) inside=0 (-77: not reached, -99: waits) mmioClose_afterwards=5 messages READ=0 WRITE=0 SEEK=0 CLOSE=2
+q1440.mmio2.mmioClose_in_another_thread.during_mmioRead	OK	8	kept	(the first call) inside=0 (-77: not reached, -99: waits) mmioClose_afterwards=5 messages READ=1 WRITE=0 SEEK=0 CLOSE=1
+q1440.mmio2.mmioClose_in_another_thread.during_mmioWrite	OK	8	kept	(the first call) inside=0 (-77: not reached, -99: waits) mmioClose_afterwards=5 messages READ=0 WRITE=1 SEEK=0 CLOSE=1
+q1440.mmio2.mmioClose_in_another_thread.during_mmioSeek	OK	4	kept	(the first call) inside=-77 (-77: not reached, -99: waits) mmioClose_afterwards=0 messages READ=0 WRITE=0 SEEK=0 CLOSE=1
+q1440.mmio2.mmioClose_in_another_thread.during_mmioClose	OK	0	kept	(the first call) inside=0 (-77: not reached, -99: waits) mmioClose_afterwards=5 messages READ=0 WRITE=0 SEEK=0 CLOSE=2
+q1440.mmio2.ExitThread.during_mmioRead	OK	-77	kept	(the first call) inside=-77 (-77: not reached, -99: waits) mmioClose_afterwards=0 messages READ=1 WRITE=0 SEEK=0 CLOSE=1
+q1440.mmio2.ExitThread.during_mmioWrite	OK	-77	kept	(the first call) inside=-77 (-77: not reached, -99: waits) mmioClose_afterwards=0 messages READ=0 WRITE=1 SEEK=0 CLOSE=1
+q1440.mmio2.ExitThread.during_mmioSeek	OK	4	kept	(the first call) inside=-77 (-77: not reached, -99: waits) mmioClose_afterwards=0 messages READ=0 WRITE=0 SEEK=0 CLOSE=1
+q1440.mmio2.ExitThread.during_mmioClose	OK	-77	kept	(the first call) inside=-77 (-77: not reached, -99: waits) mmioClose_afterwards=0 messages READ=0 WRITE=0 SEEK=0 CLOSE=2
+q1440.mmio2.TerminateThread.during_mmioRead	OK	-77	kept	(the first call) inside=-77 (-77: not reached, -99: waits) mmioClose_afterwards=0 messages READ=1 WRITE=0 SEEK=0 CLOSE=1
+q1440.mmio2.TerminateThread.during_mmioWrite	OK	-77	kept	(the first call) inside=-77 (-77: not reached, -99: waits) mmioClose_afterwards=0 messages READ=0 WRITE=1 SEEK=0 CLOSE=1
+q1440.mmio2.TerminateThread.during_mmioSeek	OK	4	kept	(the first call) inside=-77 (-77: not reached, -99: waits) mmioClose_afterwards=0 messages READ=0 WRITE=0 SEEK=0 CLOSE=1
+q1440.mmio2.TerminateThread.during_mmioClose	OK	-77	kept	(the first call) inside=-77 (-77: not reached, -99: waits) mmioClose_afterwards=0 messages READ=0 WRITE=0 SEEK=0 CLOSE=2
+q1440.mmio2.fiber_left_in_the_procedure.during_mmioRead	OK	8	kept	(the first call) inside=0 (-77: not reached, -99: waits) mmioClose_afterwards=5 messages READ=1 WRITE=0 SEEK=0 CLOSE=1
+q1440.mmio2.fiber_left_in_the_procedure.during_mmioWrite	OK	8	kept	(the first call) inside=0 (-77: not reached, -99: waits) mmioClose_afterwards=5 messages READ=0 WRITE=1 SEEK=0 CLOSE=1
+q1440.mmio2.fiber_left_in_the_procedure.during_mmioSeek	OK	-98	kept	(-98: the program still waits after 1.5 s) inside=0 messages READ=0 WRITE=0 SEEK=0 CLOSE=1
+q1440.mmio2.fiber_left_in_the_procedure.during_mmioClose	OK	0	kept	(the first call) inside=0 (-77: not reached, -99: waits) mmioClose_afterwards=5 messages READ=0 WRITE=0 SEEK=0 CLOSE=2
+q1440.mmio2.mmioClose_twice_inside.during_mmioRead	OK	8	kept	(the first call) inside=5 (-77: not reached, -99: waits) mmioClose_afterwards=5 messages READ=1 WRITE=0 SEEK=0 CLOSE=1
+q1440.mmio2.mmioClose_twice_inside.during_mmioWrite	OK	8	kept	(the first call) inside=5 (-77: not reached, -99: waits) mmioClose_afterwards=5 messages READ=0 WRITE=1 SEEK=0 CLOSE=1
+q1440.mmio2.mmioClose_twice_inside.during_mmioSeek	OK	4	kept	(the first call) inside=-77 (-77: not reached, -99: waits) mmioClose_afterwards=0 messages READ=0 WRITE=0 SEEK=0 CLOSE=1
+q1440.mmio2.mmioClose_twice_inside.during_mmioClose	OK	0	kept	(the first call) inside=5 (-77: not reached, -99: waits) mmioClose_afterwards=5 messages READ=0 WRITE=0 SEEK=0 CLOSE=2
+q1440.mmio2.end	INFO	-	-	starts=29
+q1440.acm.acmDriverRemove.inside_the_procedure.in_no_message	OK	0	0	(acmDriverAdd) remove_inside=not called details=0 open=0 close=0 remove_afterwards=0 again=5; messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE FREE |again
+q1440.acm.acmDriverRemove.inside_the_procedure.in_LOAD	OK	0	0	(acmDriverAdd) remove_inside=5 details=0 open=0 close=0 remove_afterwards=0 again=5; messages: LOAD() ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE FREE |again
+q1440.acm.acmDriverRemove.inside_the_procedure.in_ENABLE	OK	0	0	(acmDriverAdd) remove_inside=5 details=0 open=0 close=0 remove_afterwards=0 again=5; messages: LOAD ENABLE() OPEN DETAILS[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE FREE |again
+q1440.acm.acmDriverRemove.inside_the_procedure.in_OPEN	OK	0	0	(acmDriverAdd) remove_inside=5 details=0 open=0 close=0 remove_afterwards=0 again=5; messages: LOAD ENABLE OPEN() DETAILS[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE FREE |again
+q1440.acm.acmDriverRemove.inside_the_procedure.in_DETAILS	OK	0	0	(acmDriverAdd) remove_inside=5 details=0 open=0 close=0 remove_afterwards=0 again=5; messages: LOAD ENABLE OPEN DETAILS()[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE FREE |again
+q1440.acm.acmDriverRemove.inside_the_procedure.in_FORMATTAG	OK	0	0	(acmDriverAdd) remove_inside=5 details=0 open=0 close=0 remove_afterwards=0 again=5; messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG() 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE FREE |again
+q1440.acm.acmDriverRemove.inside_the_procedure.in_NOTIFY	OK	0	0	(acmDriverAdd) remove_inside=not called details=0 open=0 close=0 remove_afterwards=0 again=5; messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE FREE |again
+q1440.acm.acmDriverRemove.inside_the_procedure.in_CLOSE	OK	0	0	(acmDriverAdd) remove_inside=4 details=0 open=0 close=0 remove_afterwards=0 again=5; messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE() |remove CLOSE DISABLE FREE |again
+q1440.acm.acmDriverRemove.inside_the_procedure.in_DISABLE	OK	0	0	(acmDriverAdd) remove_inside=0 details=0 open=0 close=0 remove_afterwards=5 again=5; messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE( CLOSE DISABLE FREE) LOAD ENABLE OPEN |again
+q1440.acm.acmDriverRemove.inside_the_procedure.in_FREE	OK	0	0	(acmDriverAdd) remove_inside=0 details=0 open=0 close=0 remove_afterwards=5 again=5; messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE FREE( CLOSE DISABLE FREE) |again
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_no_message	OK	0	0	(acmDriverAdd) remove_inside=not called details=0 open=0 close=0 remove_afterwards=0 again=5; messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE FREE |again
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_LOAD	OK	0	0	(acmDriverAdd) remove_inside=5 details=0 open=0 close=0 remove_afterwards=0 again=5; messages: LOAD() ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE FREE |again
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_ENABLE	OK	0	0	(acmDriverAdd) remove_inside=5 details=0 open=0 close=0 remove_afterwards=0 again=5; messages: LOAD ENABLE() OPEN DETAILS[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE FREE |again
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_OPEN	OK	0	0	(acmDriverAdd) remove_inside=5 details=0 open=0 close=0 remove_afterwards=0 again=5; messages: LOAD ENABLE OPEN() DETAILS[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE FREE |again
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_DETAILS	OK	0	0	(acmDriverAdd) remove_inside=5 details=0 open=0 close=0 remove_afterwards=0 again=5; messages: LOAD ENABLE OPEN DETAILS()[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE FREE |again
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_FORMATTAG	OK	0	0	(acmDriverAdd) remove_inside=5 details=0 open=0 close=0 remove_afterwards=0 again=5; messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG() 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE FREE |again
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_NOTIFY	OK	0	0	(acmDriverAdd) remove_inside=not called details=0 open=0 close=0 remove_afterwards=0 again=5; messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE FREE |again
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_CLOSE	OK	0	0	(acmDriverAdd) remove_inside=4 details=0 open=0 close=0 remove_afterwards=0 again=5; messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE() |remove CLOSE DISABLE FREE |again
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_DISABLE	OK	0	0	(acmDriverAdd) remove_inside=waits details=0 open=0 close=0 remove_afterwards=0 again=5; messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE() FREE |again
+q1440.acm.acmDriverRemove.other_thread_while_the_procedure_runs.in_FREE	OK	0	0	(acmDriverAdd) remove_inside=waits details=0 open=0 close=0 remove_afterwards=0 again=5; messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b |details DETAILS[cbStruct right] |open OPEN |close CLOSE |remove CLOSE DISABLE FREE() |again
+q1440.acm.steps.add	OK	0	0	(acmDriverAdd) details=7777 open=7777 close=7777 remove=7777 (7777: not called) heap_ok=1 messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b
+q1440.acm.steps.add_remove	OK	0	0	(acmDriverAdd) details=7777 open=7777 close=7777 remove=0 (7777: not called) heap_ok=1 messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b CLOSE DISABLE FREE
+q1440.acm.steps.add_details_remove	OK	0	0	(acmDriverAdd) details=0 open=7777 close=7777 remove=0 (7777: not called) heap_ok=1 messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b DETAILS[cbStruct right] CLOSE DISABLE FREE
+q1440.acm.steps.add_open_close_remove	OK	0	0	(acmDriverAdd) details=7777 open=0 close=0 remove=0 (7777: not called) heap_ok=1 messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b OPEN CLOSE CLOSE DISABLE FREE
+q1440.acm.acmDriverRemove.driver_is_open	OK	4	0	close=0 remove_afterwards=0 messages: LOAD ENABLE OPEN DETAILS[cbStruct right] FORMATTAG 8 600b OPEN CLOSE CLOSE DISABLE FREE
+q1440.acm.end	INFO	-	-	starts=26
+q1440.jump.exception.at_CONNECTING.WinHttpCloseHandle_in_this_thread	OK	1	0	(WinHttpCloseHandle of the request, -77: jumped out) first=exception_e0000001 inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4
+q1440.jump.exception.at_CONNECTING.WinHttpCloseHandle_in_another_thread	OK	1	kept	(WinHttpCloseHandle of the request, -77: jumped out) first=exception_e0000001 inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4
+q1440.jump.exception.at_SENDING_REQUEST.WinHttpCloseHandle_in_this_thread	OK	1	0	(WinHttpCloseHandle of the request, -77: jumped out) first=exception_e0000001 inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4 8 10
+q1440.jump.exception.at_SENDING_REQUEST.WinHttpCloseHandle_in_another_thread	OK	1	kept	(WinHttpCloseHandle of the request, -77: jumped out) first=exception_e0000001 inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4 8 10
+q1440.jump.exception.at_REQUEST_SENT.WinHttpCloseHandle_in_this_thread	OK	1	0	(WinHttpCloseHandle of the request, -77: jumped out) first=exception_e0000001 inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4 8 10 20
+q1440.jump.exception.at_REQUEST_SENT.WinHttpCloseHandle_in_another_thread	OK	1	kept	(WinHttpCloseHandle of the request, -77: jumped out) first=exception_e0000001 inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4 8 10 20
+q1440.jump.exception.at_RECEIVING_RESPONSE.WinHttpCloseHandle_in_this_thread	OK	1	0	(WinHttpCloseHandle of the request, -77: jumped out) first=exception_e0000001 inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4 8 10 20 40
+q1440.jump.exception.at_RECEIVING_RESPONSE.WinHttpCloseHandle_in_another_thread	OK	1	kept	(WinHttpCloseHandle of the request, -77: jumped out) first=exception_e0000001 inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4 8 10 20 40
+q1440.jump.exception.at_RESPONSE_RECEIVED.WinHttpCloseHandle_in_this_thread	OK	1	0	(WinHttpCloseHandle of the request, -77: jumped out) first=exception_e0000001 inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4 8 10 20 40 80
+q1440.jump.exception.at_RESPONSE_RECEIVED.WinHttpCloseHandle_in_another_thread	OK	1	kept	(WinHttpCloseHandle of the request, -77: jumped out) first=exception_e0000001 inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4 8 10 20 40 80
+q1440.jump.exception.at_HANDLE_CLOSING.WinHttpCloseHandle_in_this_thread	EXC:E0000001	-	-	(WinHttpCloseHandle of the request, -77: jumped out) first=1/0 inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=1 callbacks: 1 2 4 8 10 20 40 80 800
+q1440.jump.exception.at_HANDLE_CLOSING.WinHttpCloseHandle_in_another_thread	SKIP:the_jump_would_leave_the_other_thread	-	-	-
+q1440.jump.longjmp.at_CONNECTING.WinHttpCloseHandle_in_this_thread	OK	1	0	(WinHttpCloseHandle of the request, -77: jumped out) first=jumped inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4
+q1440.jump.longjmp.at_CONNECTING.WinHttpCloseHandle_in_another_thread	OK	1	kept	(WinHttpCloseHandle of the request, -77: jumped out) first=jumped inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4
+q1440.jump.longjmp.at_SENDING_REQUEST.WinHttpCloseHandle_in_this_thread	OK	1	0	(WinHttpCloseHandle of the request, -77: jumped out) first=jumped inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4 8 10
+q1440.jump.longjmp.at_SENDING_REQUEST.WinHttpCloseHandle_in_another_thread	OK	1	kept	(WinHttpCloseHandle of the request, -77: jumped out) first=jumped inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4 8 10
+q1440.jump.longjmp.at_REQUEST_SENT.WinHttpCloseHandle_in_this_thread	OK	1	0	(WinHttpCloseHandle of the request, -77: jumped out) first=jumped inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4 8 10 20
+q1440.jump.longjmp.at_REQUEST_SENT.WinHttpCloseHandle_in_another_thread	OK	1	kept	(WinHttpCloseHandle of the request, -77: jumped out) first=jumped inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4 8 10 20
+q1440.jump.longjmp.at_RECEIVING_RESPONSE.WinHttpCloseHandle_in_this_thread	OK	1	0	(WinHttpCloseHandle of the request, -77: jumped out) first=jumped inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4 8 10 20 40
+q1440.jump.longjmp.at_RECEIVING_RESPONSE.WinHttpCloseHandle_in_another_thread	OK	1	kept	(WinHttpCloseHandle of the request, -77: jumped out) first=jumped inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4 8 10 20 40
+q1440.jump.longjmp.at_RESPONSE_RECEIVED.WinHttpCloseHandle_in_this_thread	OK	1	0	(WinHttpCloseHandle of the request, -77: jumped out) first=jumped inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4 8 10 20 40 80
+q1440.jump.longjmp.at_RESPONSE_RECEIVED.WinHttpCloseHandle_in_another_thread	OK	1	kept	(WinHttpCloseHandle of the request, -77: jumped out) first=jumped inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4 8 10 20 40 80
+q1440.jump.longjmp.at_HANDLE_CLOSING.WinHttpCloseHandle_in_this_thread	OK	-77	kept	(WinHttpCloseHandle of the request, -77: jumped out) first=1/0 inside=-7777 again=0/6 connection=1 session=1 HANDLE_CLOSING=1 callbacks: 1 2 4 8 10 20 40 80 800
+q1440.jump.longjmp.at_HANDLE_CLOSING.WinHttpCloseHandle_in_another_thread	SKIP:the_jump_would_leave_the_other_thread	-	-	-
+q1440.jump.WinHttpCloseHandle_inside.at_CONNECTING.WinHttpCloseHandle_in_this_thread	OK	0	6	(WinHttpCloseHandle of the request, -77: jumped out) first=0/12017 inside=1 again=0/6 connection=1 session=1 HANDLE_CLOSING=0 callbacks: 1 2 4
+q1440.jump.WinHttpCloseHandle_inside.at_CONNECTING.WinHttpCloseHandle_in_another_thread	SKIP:same_as_in_this_thread	-	-	-
+q1440.jump.WinHttpCloseHandle_inside.at_SENDING_REQUEST.WinHttpCloseHandle_in_this_thread	OK	0	6	(WinHttpCloseHandle of the request, -77: jumped out) first=0/12017 inside=1 again=0/6 connection=1 session=1 HANDLE_CLOSING=1 callbacks: 1 2 4 8 10 800
+q1440.jump.WinHttpCloseHandle_inside.at_SENDING_REQUEST.WinHttpCloseHandle_in_another_thread	SKIP:same_as_in_this_thread	-	-	-
+q1440.jump.WinHttpCloseHandle_inside.at_REQUEST_SENT.WinHttpCloseHandle_in_this_thread	OK	0	6	(WinHttpCloseHandle of the request, -77: jumped out) first=0/12017 inside=1 again=0/6 connection=1 session=1 HANDLE_CLOSING=1 callbacks: 1 2 4 8 10 20 800
+q1440.jump.WinHttpCloseHandle_inside.at_REQUEST_SENT.WinHttpCloseHandle_in_another_thread	SKIP:same_as_in_this_thread	-	-	-
+q1440.jump.WinHttpCloseHandle_inside.at_RECEIVING_RESPONSE.WinHttpCloseHandle_in_this_thread	OK	0	6	(WinHttpCloseHandle of the request, -77: jumped out) first=0/12017 inside=1 again=0/6 connection=1 session=1 HANDLE_CLOSING=1 callbacks: 1 2 4 8 10 20 40 800
+q1440.jump.WinHttpCloseHandle_inside.at_RECEIVING_RESPONSE.WinHttpCloseHandle_in_another_thread	SKIP:same_as_in_this_thread	-	-	-
+q1440.jump.WinHttpCloseHandle_inside.at_RESPONSE_RECEIVED.WinHttpCloseHandle_in_this_thread	OK	0	6	(WinHttpCloseHandle of the request, -77: jumped out) first=1/0 inside=1 again=0/6 connection=1 session=1 HANDLE_CLOSING=1 callbacks: 1 2 4 8 10 20 40 80 800
+q1440.jump.WinHttpCloseHandle_inside.at_RESPONSE_RECEIVED.WinHttpCloseHandle_in_another_thread	SKIP:same_as_in_this_thread	-	-	-
+q1440.jump.WinHttpCloseHandle_inside.at_HANDLE_CLOSING.WinHttpCloseHandle_in_this_thread	OK	1	0	(WinHttpCloseHandle of the request, -77: jumped out) first=1/0 inside=-6 again=0/6 connection=1 session=1 HANDLE_CLOSING=1 callbacks: 1 2 4 8 10 20 40 80 800
+q1440.jump.WinHttpCloseHandle_inside.at_HANDLE_CLOSING.WinHttpCloseHandle_in_another_thread	SKIP:same_as_in_this_thread	-	-	-
+q1440.jump.end	INFO	-	-	starts=29
+q1440.rpc2.RpcMgmtSetServerStackSize.after_nothing	OK	0	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_RpcServerRegisterIf	OK	0	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_RpcServerListen	OK	0	kept	(second call, 256 KB) the state's call=1714 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_RegisterIf_and_Listen	OK	0	kept	(second call, 256 KB) the state's call=1714 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_UseProtseqW_ncalrpc	OK	1764	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=1764
+q1440.rpc2.RpcMgmtSetServerStackSize.after_UseProtseqW_ncacn_ip_tcp	OK	1764	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=1764
+q1440.rpc2.RpcMgmtSetServerStackSize.after_UseProtseqW_ncacn_np	OK	1764	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=1764
+q1440.rpc2.RpcMgmtSetServerStackSize.after_UseProtseqEpW_ncalrpc	OK	1764	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=1764
+q1440.rpc2.RpcMgmtSetServerStackSize.after_UseProtseqEpW_ncalrpc_bad_endpoint	OK	0	kept	(second call, 256 KB) the state's call=1706 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_UseProtseqW_bad_protocol	OK	0	kept	(second call, 256 KB) the state's call=1703 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_UseProtseqExW_ncalrpc	OK	1764	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=1764
+q1440.rpc2.RpcMgmtSetServerStackSize.after_UseAllProtseqs	OK	1764	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=1764
+q1440.rpc2.RpcMgmtSetServerStackSize.after_UseProtseqIfW_no_endpoint	OK	0	kept	(second call, 256 KB) the state's call=1703 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_Listen_then_StopServerListening	OK	0	kept	(second call, 256 KB) the state's call=17141715 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_UseProtseq_RegisterIf_UnregisterIf	OK	1764	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=1764
+q1440.rpc2.RpcMgmtSetServerStackSize.after_RpcServerRegisterAuthInfoW	OK	0	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_RpcServerInqBindings	OK	0	kept	(second call, 256 KB) the state's call=1718 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_RpcBindingFromStringBindingW_ncalrpc	OK	0	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_RpcServerInqDefaultPrincNameW	OK	0	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_RpcServerUseProtseqW_max_calls_0	OK	1764	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=1764
+q1440.rpc2.RpcMgmtSetServerStackSize.after_lineInitializeExW	OK	1764	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=1764
+q1440.rpc2.RpcMgmtSetServerStackSize.after_lineInitializeExW_and_lineShutdown	OK	1764	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=1764
+q1440.rpc2.RpcMgmtSetServerStackSize.after_phoneInitializeExW	OK	1764	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=1764
+q1440.rpc2.RpcMgmtSetServerStackSize.after_RasEnumConnectionsW	OK	0	kept	(second call, 256 KB) the state's call=632 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_RasEnumDevicesW	OK	1764	kept	(second call, 256 KB) the state's call=603 first call, 64 KB=1764
+q1440.rpc2.RpcMgmtSetServerStackSize.after_RasEnumEntriesW	OK	0	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_BluetoothFindFirstRadio	OK	0	kept	(second call, 256 KB) the state's call=259 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_BthpFindPnpInfo_NULL	OK	0	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_load_tapi32	OK	0	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_load_rasapi32	OK	0	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_CoInitialize_MTA	OK	0	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_CoMarshalInterface_MTA	OK	1764	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=1764
+q1440.rpc2.RpcMgmtSetServerStackSize.after_CoMarshalInterThreadInterfaceInStream_STA	OK	1764	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=1764
+q1440.rpc2.RpcMgmtSetServerStackSize.after_CoRegisterClassObject_LOCAL_SERVER	OK	1764	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=1764
+q1440.rpc2.RpcMgmtSetServerStackSize.after_OpenSCManagerW	OK	0	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_SQLAllocHandle_ENV	OK	0	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_GetAddrInfoW	OK	1764	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=1764
+q1440.rpc2.RpcMgmtSetServerStackSize.after_WSAStartup	OK	0	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=0
+q1440.rpc2.RpcMgmtSetServerStackSize.after_SHGetKnownFolderPath	OK	0	kept	(second call, 256 KB) the state's call=0 first call, 64 KB=0
+q1440.rpc2.end	INFO	-	-	starts=40
+q1440.com.CoAllowSetForegroundWindow.own_object	OK	0x80004002	-	made=00000000
+q1440.com.CoAllowSetForegroundWindow.proxy_in_this_process	OK	0x00000000	-	made=00000000
+q1440.com.CoAllowSetForegroundWindow.marshaler_of_the_standard	OK	0x80070057	-	made=00000000
+q1440.com.RenameElement.direct.stream_to_empty	OK	0x00000000	-	Commit=00000000 open_of_the_empty_name=00000000
+q1440.com.RenameElement.direct.storage_to_empty	OK	0x00000000	-	Commit=00000000 open_of_the_empty_name=00000000
+q1440.com.RenameElement.direct.empty_exists_already	OK	0x80030005	-	Commit=00000000 open_of_the_empty_name=00000000
+q1440.com.RenameElement.direct.commit_and_reopen	OK	0x00000000	-	Commit=00000000 open_of_the_empty_name=00000000
+q1440.com.RenameElement.transacted.stream_to_empty	OK	0x00000000	-	Commit=00000000 open_of_the_empty_name=00000000
+q1440.com.RenameElement.transacted.storage_to_empty	OK	0x00000000	-	Commit=00000000 open_of_the_empty_name=00000000
+q1440.com.RenameElement.transacted.empty_exists_already	OK	0x80030005	-	Commit=00000000 open_of_the_empty_name=00000000
+q1440.com.RenameElement.transacted.commit_and_reopen	OK	0x00000000	-	Commit=00000000 open_of_the_empty_name=00000000
+q1440.com.IStorage_CopyTo.10_levels.direct	OK	0x00000000	-	made=00000000 levels_in_the_copy=10
+q1440.com.IStorage_CopyTo.10_levels.transacted	OK	0x00000000	-	made=00000000 levels_in_the_copy=10
+q1440.com.IStorage_CopyTo.100_levels.direct	OK	0x00000000	-	made=00000000 levels_in_the_copy=100
+q1440.com.IStorage_CopyTo.100_levels.transacted	OK	0x00000000	-	made=00000000 levels_in_the_copy=100
+q1440.com.IStorage_CopyTo.250_levels.direct	OK	0x00000000	-	made=00000000 levels_in_the_copy=250
+q1440.com.IStorage_CopyTo.250_levels.transacted	OK	0x00000000	-	made=00000000 levels_in_the_copy=250
+q1440.com.IStorage_CopyTo.1000_levels.direct	OK	0x00000000	-	made=00000000 levels_in_the_copy=1000
+q1440.com.IStorage_CopyTo.1000_levels.transacted	OK	0x00000000	-	made=00000000 levels_in_the_copy=1000
+q1440.com.IStorage_CopyTo.4000_levels.direct	OK	0x00000000	-	made=00000000 levels_in_the_copy=4000
+q1440.com.IStorage_CopyTo.4000_levels.transacted	OK	0x00000000	-	made=00000000 levels_in_the_copy=4000
+q1440.com.CoWaitForMultipleHandles.flags_0.two_DDE_and_WM_QUIT	OK	0x80010115	-	index=99 after_the_time_limit handled_during_the_wait: 3e4 3e1 left_in_the_queue: WM_QUIT_left=1
+q1440.com.CoWaitForMultipleHandles.flags_0.two_DDE	OK	0x80010115	-	index=99 after_the_time_limit handled_during_the_wait: 3e4 3e1 left_in_the_queue: WM_QUIT_left=0
+q1440.com.CoWaitForMultipleHandles.flags_0.WM_QUIT_and_WM_USER	OK	0x80010115	-	index=99 after_the_time_limit handled_during_the_wait: left_in_the_queue: 401 WM_QUIT_left=1
+q1440.com.CoWaitForMultipleHandles.ALERTABLE.two_DDE_and_WM_QUIT	OK	0x80010115	-	index=99 after_the_time_limit handled_during_the_wait: 3e4 3e1 left_in_the_queue: WM_QUIT_left=1
+q1440.com.CoWaitForMultipleHandles.ALERTABLE.two_DDE	OK	0x80010115	-	index=99 after_the_time_limit handled_during_the_wait: 3e4 3e1 left_in_the_queue: WM_QUIT_left=0
+q1440.com.CoWaitForMultipleHandles.ALERTABLE.WM_QUIT_and_WM_USER	OK	0x80010115	-	index=99 after_the_time_limit handled_during_the_wait: left_in_the_queue: 401 WM_QUIT_left=1
+q1440.com.CoWaitForMultipleHandles.INPUTAVAILABLE.two_DDE_and_WM_QUIT	OK	0x80010115	-	index=99 after_the_time_limit handled_during_the_wait: 3e4 3e1 left_in_the_queue: WM_QUIT_left=1
+q1440.com.CoWaitForMultipleHandles.INPUTAVAILABLE.two_DDE	OK	0x80010115	-	index=99 after_the_time_limit handled_during_the_wait: 3e4 3e1 left_in_the_queue: WM_QUIT_left=0
+q1440.com.CoWaitForMultipleHandles.INPUTAVAILABLE.WM_QUIT_and_WM_USER	TIMEOUT	-	-	-
+q1440.com.CoWaitForMultipleHandles.DISPATCH_CALLS.two_DDE_and_WM_QUIT	OK	0x80010115	-	index=99 after_the_time_limit handled_during_the_wait: 3e4 3e1 left_in_the_queue: WM_QUIT_left=1
+q1440.com.CoWaitForMultipleHandles.DISPATCH_CALLS.two_DDE	OK	0x80010115	-	index=99 after_the_time_limit handled_during_the_wait: 3e4 3e1 left_in_the_queue: WM_QUIT_left=0
+q1440.com.CoWaitForMultipleHandles.DISPATCH_CALLS.WM_QUIT_and_WM_USER	OK	0x80010115	-	index=99 after_the_time_limit handled_during_the_wait: left_in_the_queue: 401 WM_QUIT_left=1
+q1440.com.CoWaitForMultipleHandles.DISPATCH_WINDOW_MESSAGES.two_DDE_and_WM_QUIT	OK	0x80004021	-	index=99 at_once handled_during_the_wait: left_in_the_queue: 3e4 3e1 WM_QUIT_left=1
+q1440.com.CoWaitForMultipleHandles.DISPATCH_WINDOW_MESSAGES.two_DDE	OK	0x80004021	-	index=99 at_once handled_during_the_wait: left_in_the_queue: 3e4 3e1 WM_QUIT_left=0
+q1440.com.CoWaitForMultipleHandles.DISPATCH_WINDOW_MESSAGES.WM_QUIT_and_WM_USER	OK	0x80004021	-	index=99 at_once handled_during_the_wait: left_in_the_queue: 401 WM_QUIT_left=1
+q1440.com.end	INFO	-	-	starts=37

@@ -1,0 +1,291 @@
+#oracle v2 suite=q1440ctl2 ptr=4 groups=7
+q1440.limit.LB_GETTEXT.SendMessageA_to_a_unicode_window.the_lengths_one_by_one	OK	0x00000000	-	 FA1=4 7FFE=4 7FFF=4 8000=4 FFFE=4 FFFF=4 10000=4 186A0=4 3FFFF=4 40000=4 7A120=4 F4240=4 1FFFFF=4 200000=4 4C4B40=4 989680=4
+q1440.limit.LB_GETTEXT.SendMessageA_to_a_unicode_window.the_largest_length_that_works	OK	0x7FFFFFFF	-	(hexadecimal)
+q1440.limit.LB_GETTEXT.SendMessageW_to_an_ansi_window.the_lengths_one_by_one	OK	0x00000000	-	 FA1=4 7FFE=4 7FFF=4 8000=4 FFFE=4 FFFF=4 10000=4 186A0=4 3FFFF=4 40000=4 7A120=4 F4240=4 1FFFFF=4 200000=4 4C4B40=4 989680=4
+q1440.limit.LB_GETTEXT.SendMessageW_to_an_ansi_window.the_largest_length_that_works	OK	0x01FFFFFF	-	(hexadecimal)
+q1440.limit.LB_GETTEXT.SendMessageW_to_a_unicode_window.the_lengths_one_by_one	OK	0x00000000	-	 FA1=4 7FFE=4 7FFF=4 8000=4 FFFE=4 FFFF=4 10000=4 186A0=4 3FFFF=4 40000=4 7A120=4 F4240=4 1FFFFF=4 200000=4 4C4B40=4 989680=4
+q1440.limit.LB_GETTEXT.SendMessageW_to_a_unicode_window.the_largest_length_that_works	OK	0x7FFFFFFF	-	(hexadecimal)
+q1440.limit.LB_GETTEXT.SendMessageA_to_an_ansi_window.the_lengths_one_by_one	OK	0x00000000	-	 FA1=4 7FFE=4 7FFF=4 8000=4 FFFE=4 FFFF=4 10000=4 186A0=4 3FFFF=4 40000=4 7A120=4 F4240=4 1FFFFF=4 200000=4 4C4B40=4 989680=4
+q1440.limit.LB_GETTEXT.SendMessageA_to_an_ansi_window.the_largest_length_that_works	OK	0x7FFFFFFF	-	(hexadecimal)
+q1440.limit.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.the_lengths_one_by_one	OK	0x00000000	-	 FA1=4 7FFE=4 7FFF=4 8000=4 FFFE=4 FFFF=4 10000=4 186A0=4 3FFFF=4 40000=4 7A120=4 F4240=4 1FFFFF=4 200000=4 4C4B40=4 989680=4
+q1440.limit.CB_GETLBTEXT.SendMessageA_to_a_unicode_window.the_largest_length_that_works	OK	0x01FFFFFF	-	(hexadecimal)
+q1440.limit.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.the_lengths_one_by_one	OK	0x00000000	-	 FA1=4 7FFE=4 7FFF=4 8000=4 FFFE=4 FFFF=4 10000=4 186A0=4 3FFFF=4 40000=4 7A120=4 F4240=4 1FFFFF=4 200000=4 4C4B40=4 989680=4
+q1440.limit.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.the_largest_length_that_works	OK	0x01FFFFFF	-	(hexadecimal)
+q1440.limit.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.the_lengths_one_by_one	OK	0x00000000	-	 FA1=4 7FFE=4 7FFF=4 8000=4 FFFE=4 FFFF=4 10000=4 186A0=4 3FFFF=4 40000=4 7A120=4 F4240=4 1FFFFF=4 200000=4 4C4B40=4 989680=4
+q1440.limit.CB_GETLBTEXT.SendMessageW_to_a_unicode_window.the_largest_length_that_works	OK	0x7FFFFFFF	-	(hexadecimal)
+q1440.limit.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.the_lengths_one_by_one	OK	0x00000000	-	 FA1=4 7FFE=4 7FFF=4 8000=4 FFFE=4 FFFF=4 10000=4 186A0=4 3FFFF=4 40000=4 7A120=4 F4240=4 1FFFFF=4 200000=4 4C4B40=4 989680=4
+q1440.limit.CB_GETLBTEXT.SendMessageA_to_an_ansi_window.the_largest_length_that_works	OK	0x7FFFFFFF	-	(hexadecimal)
+q1440.limit.end	INFO	-	-	starts=1
+q1440.press.v5.button_1_is_pressed_then.TB_HIDEBUTTON_FALSE_of_the_hidden_first	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:c 11:6 12:4 13:4; the message=1; afterwards: count=4 (id:state) 10:4 11:6 12:4 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:4 11:4 12:4 13:4; click:11
+q1440.press.v5.button_1_is_pressed_then.TB_HIDEBUTTON_FALSE_of_the_hidden_last	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:c; the message=1; afterwards: count=4 (id:state) 10:4 11:6 12:4 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:4 11:4 12:4 13:4; click:11
+q1440.press.v5.button_1_is_pressed_then.TB_HIDEBUTTON_FALSE_of_a_shown_one	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; the message=1; afterwards: count=4 (id:state) 10:4 11:6 12:4 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:4 11:4 12:4 13:4; click:11
+q1440.press.v5.button_1_is_pressed_then.TB_HIDEBUTTON_TRUE_of_the_hidden_first	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:c 11:6 12:4 13:4; the message=1; afterwards: count=4 (id:state) 10:c 11:6 12:4 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:c 11:4 12:4 13:4; click:11
+q1440.press.v5.button_1_is_pressed_then.TB_SETSTATE_shows_the_hidden_first	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:c 11:6 12:4 13:4; the message=1; afterwards: count=4 (id:state) 10:4 11:6 12:4 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:4 11:4 12:4 13:4; click:11
+q1440.press.v5.button_1_is_pressed_then.TB_SETSTATE_shows_the_hidden_last	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:c; the message=1; afterwards: count=4 (id:state) 10:4 11:6 12:4 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:4 11:4 12:4 13:4; click:11
+q1440.press.v5.button_1_is_pressed_then.TB_SETBUTTONINFO_shows_the_hidden_first	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:c 11:6 12:4 13:4; the message=1; afterwards: count=4 (id:state) 10:4 11:6 12:4 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:4 11:4 12:4 13:4; click:11
+q1440.press.v5.button_1_is_pressed_then.TB_HIDEBUTTON_FALSE_of_the_pressed_one	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; the message=1; afterwards: count=4 (id:state) 10:4 11:6 12:4 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:4 11:4 12:4 13:4; click:11
+q1440.press.v5.button_1_is_pressed_then.TB_HIDEBUTTON_TRUE_of_a_shown_one	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; the message=1; afterwards: count=4 (id:state) 10:4 11:6 12:c 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:4 11:4 12:c 13:4; click:11
+q1440.press.v5.button_1_is_pressed_then.TB_ENABLEBUTTON_FALSE_of_another	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; the message=1; afterwards: count=4 (id:state) 10:4 11:6 12:0 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:4 11:4 12:0 13:4; click:11
+q1440.press.end	INFO	-	-	starts=1
+q1440.press.v6.button_1_is_pressed_then.TB_HIDEBUTTON_FALSE_of_the_hidden_first	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:c 11:6 12:4 13:4; the message=1; afterwards: count=4 (id:state) 10:4 11:6 12:4 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:4 11:4 12:4 13:4; click:11
+q1440.press.v6.button_1_is_pressed_then.TB_HIDEBUTTON_FALSE_of_the_hidden_last	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:c; the message=1; afterwards: count=4 (id:state) 10:4 11:6 12:4 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:4 11:4 12:4 13:4; click:11
+q1440.press.v6.button_1_is_pressed_then.TB_HIDEBUTTON_FALSE_of_a_shown_one	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; the message=1; afterwards: count=4 (id:state) 10:4 11:6 12:4 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:4 11:4 12:4 13:4; click:11
+q1440.press.v6.button_1_is_pressed_then.TB_HIDEBUTTON_TRUE_of_the_hidden_first	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:c 11:6 12:4 13:4; the message=1; afterwards: count=4 (id:state) 10:c 11:6 12:4 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:c 11:4 12:4 13:4; click:11
+q1440.press.v6.button_1_is_pressed_then.TB_SETSTATE_shows_the_hidden_first	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:c 11:6 12:4 13:4; the message=1; afterwards: count=4 (id:state) 10:4 11:6 12:4 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:4 11:4 12:4 13:4; click:11
+q1440.press.v6.button_1_is_pressed_then.TB_SETSTATE_shows_the_hidden_last	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:c; the message=1; afterwards: count=4 (id:state) 10:4 11:6 12:4 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:4 11:4 12:4 13:4; click:11
+q1440.press.v6.button_1_is_pressed_then.TB_SETBUTTONINFO_shows_the_hidden_first	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:c 11:6 12:4 13:4; the message=1; afterwards: count=4 (id:state) 10:4 11:6 12:4 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:4 11:4 12:4 13:4; click:11
+q1440.press.v6.button_1_is_pressed_then.TB_HIDEBUTTON_FALSE_of_the_pressed_one	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; the message=1; afterwards: count=4 (id:state) 10:4 11:6 12:4 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:4 11:4 12:4 13:4; click:11
+q1440.press.v6.button_1_is_pressed_then.TB_HIDEBUTTON_TRUE_of_a_shown_one	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; the message=1; afterwards: count=4 (id:state) 10:4 11:6 12:c 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:4 11:4 12:c 13:4; click:11
+q1440.press.v6.button_1_is_pressed_then.TB_ENABLEBUTTON_FALSE_of_another	OK	11	kept	(command that is sent) pressed: count=4 (id:state) 10:4 11:6 12:4 13:4; the message=1; afterwards: count=4 (id:state) 10:4 11:6 12:0 13:4 hot=1 capture=1; released over button 1: count=4 (id:state) 10:4 11:4 12:0 13:4; click:11
+q1440.press.end	INFO	-	-	starts=1
+q1440.groups.v5.new_list.LVM_MAPINDEXTOID	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_MAPIDTOINDEX	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_ENABLEGROUPVIEW_TRUE	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_ENABLEGROUPVIEW_FALSE	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_ENABLEGROUPVIEW_TRUE_twice	OK	0	kept	first=0 | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_ISGROUPVIEWENABLED	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_INSERTGROUP	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_INSERTGROUP_same_id	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_INSERTGROUP_cbSize_0	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_INSERTGROUP_V5_SIZE	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_GETGROUPINFO	OK	0	kept	id=77 header=?| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_GETGROUPINFO_unknown_id	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_SETGROUPINFO	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_REMOVEGROUP	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_MOVEGROUP	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_GETGROUPCOUNT	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_GETGROUPINFOBYINDEX	OK	0	kept	id=77 | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_MOVEITEMTOGROUP	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_SETGROUPMETRICS	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_GETGROUPMETRICS	OK	0	kept	left=77 | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_INSERTGROUPSORTED	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_SORTGROUPS	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_REMOVEALLGROUPS	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_HASGROUP	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_GETGROUPSTATE	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_GETFOCUSEDGROUP	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_GETGROUPRECT	OK	0	kept	rect=0,1,0,0 | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_GETSELECTEDCOLUMN	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_SETVIEW_TILE	OK	0	kept	view=0 | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_GETVIEW	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_SETTILEVIEWINFO	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_SETINFOTIP	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.new_list.LVM_GETINSERTMARK	OK	0	kept	item=77 | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_MAPINDEXTOID	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_MAPIDTOINDEX	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_ENABLEGROUPVIEW_TRUE	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_ENABLEGROUPVIEW_FALSE	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_ENABLEGROUPVIEW_TRUE_twice	OK	0	kept	setup=0,0,0; first=0 | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_ISGROUPVIEWENABLED	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_INSERTGROUP	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_INSERTGROUP_same_id	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_INSERTGROUP_cbSize_0	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_INSERTGROUP_V5_SIZE	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_GETGROUPINFO	OK	0	kept	setup=0,0,0; id=77 header=?| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_GETGROUPINFO_unknown_id	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_SETGROUPINFO	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_REMOVEGROUP	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_MOVEGROUP	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_GETGROUPCOUNT	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_GETGROUPINFOBYINDEX	OK	0	kept	setup=0,0,0; id=77 | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_MOVEITEMTOGROUP	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_SETGROUPMETRICS	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_GETGROUPMETRICS	OK	0	kept	setup=0,0,0; left=77 | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_INSERTGROUPSORTED	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_SORTGROUPS	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_REMOVEALLGROUPS	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_HASGROUP	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_GETGROUPSTATE	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_GETFOCUSEDGROUP	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_GETGROUPRECT	OK	0	kept	setup=0,0,0; rect=0,1,0,0 | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_GETSELECTEDCOLUMN	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_SETVIEW_TILE	OK	0	kept	setup=0,0,0; view=0 | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_GETVIEW	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_SETTILEVIEWINFO	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_SETINFOTIP	OK	0	kept	setup=0,0,0; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v5.two_groups_and_the_view_on.LVM_GETINSERTMARK	OK	0	kept	setup=0,0,0; item=77 | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.end	INFO	-	-	starts=1
+q1440.groups.v6.new_list.LVM_MAPINDEXTOID	OK	1	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_MAPIDTOINDEX	OK	1	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_ENABLEGROUPVIEW_TRUE	OK	1	kept	| afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_ENABLEGROUPVIEW_FALSE	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_ENABLEGROUPVIEW_TRUE_twice	OK	0	kept	first=1 | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_ISGROUPVIEWENABLED	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_INSERTGROUP	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=1 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_INSERTGROUP_same_id	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=1 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.new_list.LVM_INSERTGROUP_cbSize_0	OK	-1	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_INSERTGROUP_V5_SIZE	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=1 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_GETGROUPINFO	OK	-1	kept	id=77 header=?| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_GETGROUPINFO_unknown_id	OK	-1	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_SETGROUPINFO	OK	-1	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_REMOVEGROUP	OK	-1	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_MOVEGROUP	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_GETGROUPCOUNT	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_GETGROUPINFOBYINDEX	OK	0	kept	id=77 | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_MOVEITEMTOGROUP	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_SETGROUPMETRICS	OK	1	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_GETGROUPMETRICS	OK	1	kept	left=0 | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_INSERTGROUPSORTED	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=1 HASGROUP(5)=0,(6)=1
+q1440.groups.v6.new_list.LVM_SORTGROUPS	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_REMOVEALLGROUPS	OK	1	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_HASGROUP	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_GETGROUPSTATE	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_GETFOCUSEDGROUP	OK	-1	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_GETGROUPRECT	OK	0	kept	rect=0,1,0,0 | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_GETSELECTEDCOLUMN	OK	-1	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_SETVIEW_TILE	OK	1	kept	view=4 | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_GETVIEW	OK	1	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_SETTILEVIEWINFO	OK	1	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_SETINFOTIP	OK	0	kept	| afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.new_list.LVM_GETINSERTMARK	OK	0	kept	item=-1 | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_MAPINDEXTOID	OK	1	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_MAPIDTOINDEX	OK	1	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_ENABLEGROUPVIEW_TRUE	OK	0	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_ENABLEGROUPVIEW_FALSE	OK	1	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=0 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_ENABLEGROUPVIEW_TRUE_twice	OK	0	kept	setup=1,0,1; first=0 | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_ISGROUPVIEWENABLED	OK	1	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_INSERTGROUP	OK	2	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=3 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_INSERTGROUP_same_id	OK	2	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=3 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_INSERTGROUP_cbSize_0	OK	-1	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_INSERTGROUP_V5_SIZE	OK	2	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=3 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_GETGROUPINFO	OK	5	kept	setup=1,0,1; id=5 header=five| afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_GETGROUPINFO_unknown_id	OK	-1	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_SETGROUPINFO	OK	5	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_REMOVEGROUP	OK	0	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=1 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_MOVEGROUP	OK	0	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_GETGROUPCOUNT	OK	2	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_GETGROUPINFOBYINDEX	OK	1	kept	setup=1,0,1; id=7 | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_MOVEITEMTOGROUP	OK	0	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_SETGROUPMETRICS	OK	1	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_GETGROUPMETRICS	OK	1	kept	setup=1,0,1; left=0 | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_INSERTGROUPSORTED	OK	1	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=3 HASGROUP(5)=1,(6)=1
+q1440.groups.v6.two_groups_and_the_view_on.LVM_SORTGROUPS	OK	1	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_REMOVEALLGROUPS	OK	1	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=0 HASGROUP(5)=0,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_HASGROUP	OK	1	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_GETGROUPSTATE	OK	0	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_GETFOCUSEDGROUP	OK	-1	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_GETGROUPRECT	OK	1	kept	setup=1,0,1; rect=0,0,0,21 | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_GETSELECTEDCOLUMN	OK	-1	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_SETVIEW_TILE	OK	1	kept	setup=1,0,1; view=4 | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_GETVIEW	OK	1	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_SETTILEVIEWINFO	OK	1	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_SETINFOTIP	OK	0	kept	setup=1,0,1; | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.v6.two_groups_and_the_view_on.LVM_GETINSERTMARK	OK	0	kept	setup=1,0,1; item=-1 | afterwards: ISGROUPVIEWENABLED=1 GETGROUPCOUNT=2 HASGROUP(5)=1,(6)=0
+q1440.groups.end	INFO	-	-	starts=1
+q1440.faces.EnumFontFamiliesExW.Microsoft_YaHei.own	OK	1	kept	(face|full name|style|weight x character sets) [Microsoft YaHei|Microsoft YaHei|Regular|400 x6] [Microsoft YaHei|Microsoft YaHei Bold|Bold|700 x6]
+q1440.faces.CreateFontW.Microsoft_YaHei.own.weight_400	OK	16	kept	GetTextFaceW=Microsoft YaHei family=Microsoft YaHei full=Microsoft YaHei Regular style=Regular weight=400
+q1440.faces.CreateFontW.Microsoft_YaHei.own.weight_300	OK	16	kept	GetTextFaceW=Microsoft YaHei family=Microsoft YaHei full=Microsoft YaHei Regular style=Regular weight=400
+q1440.faces.CreateFontW.Microsoft_YaHei.own.weight_700	OK	16	kept	GetTextFaceW=Microsoft YaHei family=Microsoft YaHei full=Microsoft YaHei-Bold style=Bold weight=700
+q1440.faces.EnumFontFamiliesExW.Microsoft_YaHei_Light.own	OK	1	kept	(face|full name|style|weight x character sets) [Microsoft YaHei Light|Microsoft YaHei Light|Regular|290 x6]
+q1440.faces.CreateFontW.Microsoft_YaHei_Light.own.weight_400	OK	22	kept	GetTextFaceW=Microsoft YaHei Light family=Microsoft YaHei Light full=Microsoft YaHei Light style=Regular weight=290
+q1440.faces.CreateFontW.Microsoft_YaHei_Light.own.weight_300	OK	22	kept	GetTextFaceW=Microsoft YaHei Light family=Microsoft YaHei Light full=Microsoft YaHei Light style=Regular weight=290
+q1440.faces.CreateFontW.Microsoft_YaHei_Light.own.weight_700	OK	22	kept	GetTextFaceW=Microsoft YaHei Light family=Microsoft YaHei Light full=Microsoft YaHei Light style=Regular weight=700
+q1440.faces.EnumFontFamiliesExW.Microsoft_YaHei	OK	1	kept	(face|full name|style|weight x character sets) [Microsoft YaHei|Microsoft YaHei|Regular|400 x6] [Microsoft YaHei|Microsoft YaHei Bold|Bold|700 x6]
+q1440.faces.CreateFontW.Microsoft_YaHei.weight_400	OK	16	kept	GetTextFaceW=Microsoft YaHei family=Microsoft YaHei full=Microsoft YaHei Regular style=Regular weight=400
+q1440.faces.CreateFontW.Microsoft_YaHei.weight_300	OK	16	kept	GetTextFaceW=Microsoft YaHei family=Microsoft YaHei full=Microsoft YaHei Regular style=Regular weight=400
+q1440.faces.CreateFontW.Microsoft_YaHei.weight_700	OK	16	kept	GetTextFaceW=Microsoft YaHei family=Microsoft YaHei full=Microsoft YaHei-Bold style=Bold weight=700
+q1440.faces.EnumFontFamiliesExW.Microsoft_YaHei_Light	OK	1	kept	(face|full name|style|weight x character sets) [Microsoft YaHei Light|Microsoft YaHei Light|Regular|290 x6]
+q1440.faces.CreateFontW.Microsoft_YaHei_Light.weight_400	OK	22	kept	GetTextFaceW=Microsoft YaHei Light family=Microsoft YaHei Light full=Microsoft YaHei Light style=Regular weight=290
+q1440.faces.CreateFontW.Microsoft_YaHei_Light.weight_300	OK	22	kept	GetTextFaceW=Microsoft YaHei Light family=Microsoft YaHei Light full=Microsoft YaHei Light style=Regular weight=290
+q1440.faces.CreateFontW.Microsoft_YaHei_Light.weight_700	OK	22	kept	GetTextFaceW=Microsoft YaHei Light family=Microsoft YaHei Light full=Microsoft YaHei Light style=Regular weight=700
+q1440.faces.EnumFontFamiliesExW.Microsoft_JhengHei.own	OK	1	kept	(face|full name|style|weight x character sets) [Microsoft JhengHei|Microsoft JhengHei|Regular|400 x3] [Microsoft JhengHei|Microsoft JhengHei Bold|Bold|700 x3]
+q1440.faces.CreateFontW.Microsoft_JhengHei.own.weight_400	OK	19	kept	GetTextFaceW=Microsoft JhengHei family=Microsoft JhengHei full=Microsoft JhengHei Regular style=Regular weight=400
+q1440.faces.CreateFontW.Microsoft_JhengHei.own.weight_300	OK	19	kept	GetTextFaceW=Microsoft JhengHei family=Microsoft JhengHei full=Microsoft JhengHei Regular style=Regular weight=400
+q1440.faces.CreateFontW.Microsoft_JhengHei.own.weight_700	OK	19	kept	GetTextFaceW=Microsoft JhengHei family=Microsoft JhengHei full=Microsoft JhengHei Bold style=Bold weight=700
+q1440.faces.EnumFontFamiliesExW.Microsoft_JhengHei_Light.own	OK	1	kept	(face|full name|style|weight x character sets) [Microsoft JhengHei Light|Microsoft JhengHei Light|Regular|290 x3]
+q1440.faces.CreateFontW.Microsoft_JhengHei_Light.own.weight_400	OK	25	kept	GetTextFaceW=Microsoft JhengHei Light family=Microsoft JhengHei Light full=Microsoft JhengHei Light style=Regular weight=290
+q1440.faces.CreateFontW.Microsoft_JhengHei_Light.own.weight_300	OK	25	kept	GetTextFaceW=Microsoft JhengHei Light family=Microsoft JhengHei Light full=Microsoft JhengHei Light style=Regular weight=290
+q1440.faces.CreateFontW.Microsoft_JhengHei_Light.own.weight_700	OK	25	kept	GetTextFaceW=Microsoft JhengHei Light family=Microsoft JhengHei Light full=Microsoft JhengHei Light style=Regular weight=700
+q1440.faces.EnumFontFamiliesExW.Microsoft_JhengHei_Light	OK	1	kept	(face|full name|style|weight x character sets) [Microsoft JhengHei Light|Microsoft JhengHei Light|Regular|290 x3]
+q1440.faces.CreateFontW.Microsoft_JhengHei_Light.weight_400	OK	25	kept	GetTextFaceW=Microsoft JhengHei Light family=Microsoft JhengHei Light full=Microsoft JhengHei Light style=Regular weight=290
+q1440.faces.CreateFontW.Microsoft_JhengHei_Light.weight_300	OK	25	kept	GetTextFaceW=Microsoft JhengHei Light family=Microsoft JhengHei Light full=Microsoft JhengHei Light style=Regular weight=290
+q1440.faces.CreateFontW.Microsoft_JhengHei_Light.weight_700	OK	25	kept	GetTextFaceW=Microsoft JhengHei Light family=Microsoft JhengHei Light full=Microsoft JhengHei Light style=Regular weight=700
+q1440.faces.EnumFontFamiliesExW.Malgun_Gothic.own	OK	1	kept	(face|full name|style|weight x character sets) [Malgun Gothic|Malgun Gothic|Regular|400 x2] [Malgun Gothic|Malgun Gothic Bold|Bold|700 x2]
+q1440.faces.CreateFontW.Malgun_Gothic.own.weight_400	OK	14	kept	GetTextFaceW=Malgun Gothic family=Malgun Gothic full=Malgun Gothic Regular style=Regular weight=400
+q1440.faces.CreateFontW.Malgun_Gothic.own.weight_300	OK	14	kept	GetTextFaceW=Malgun Gothic family=Malgun Gothic full=Malgun Gothic Regular style=Regular weight=400
+q1440.faces.CreateFontW.Malgun_Gothic.own.weight_700	OK	14	kept	GetTextFaceW=Malgun Gothic family=Malgun Gothic full=Malgun Gothic Bold style=Bold weight=700
+q1440.faces.EnumFontFamiliesExW.Malgun_Gothic_Semilight.own	OK	1	kept	(face|full name|style|weight x character sets) [Malgun Gothic Semilight|Malgun Gothic Semilight|Regular|300 x12]
+q1440.faces.CreateFontW.Malgun_Gothic_Semilight.own.weight_400	OK	24	kept	GetTextFaceW=Malgun Gothic Semilight family=Malgun Gothic Semilight full=Malgun Gothic Semilight style=Regular weight=300
+q1440.faces.CreateFontW.Malgun_Gothic_Semilight.own.weight_300	OK	24	kept	GetTextFaceW=Malgun Gothic Semilight family=Malgun Gothic Semilight full=Malgun Gothic Semilight style=Regular weight=300
+q1440.faces.CreateFontW.Malgun_Gothic_Semilight.own.weight_700	OK	24	kept	GetTextFaceW=Malgun Gothic Semilight family=Malgun Gothic Semilight full=Malgun Gothic Semilight style=Regular weight=700
+q1440.faces.EnumFontFamiliesExW.Malgun_Gothic_Semilight	OK	1	kept	(face|full name|style|weight x character sets) [Malgun Gothic Semilight|Malgun Gothic Semilight|Regular|300 x12]
+q1440.faces.CreateFontW.Malgun_Gothic_Semilight.weight_400	OK	24	kept	GetTextFaceW=Malgun Gothic Semilight family=Malgun Gothic Semilight full=Malgun Gothic Semilight style=Regular weight=300
+q1440.faces.CreateFontW.Malgun_Gothic_Semilight.weight_300	OK	24	kept	GetTextFaceW=Malgun Gothic Semilight family=Malgun Gothic Semilight full=Malgun Gothic Semilight style=Regular weight=300
+q1440.faces.CreateFontW.Malgun_Gothic_Semilight.weight_700	OK	24	kept	GetTextFaceW=Malgun Gothic Semilight family=Malgun Gothic Semilight full=Malgun Gothic Semilight style=Regular weight=700
+q1440.faces.EnumFontFamiliesExW.MS_Gothic.own	OK	1	kept	(face|full name|style|weight x character sets) [MS Gothic|MS Gothic|Regular|400 x7]
+q1440.faces.CreateFontW.MS_Gothic.own.weight_400	OK	10	kept	GetTextFaceW=MS Gothic family=MS Gothic full=Microsoft:MS Gothic style=Regular weight=400
+q1440.faces.CreateFontW.MS_Gothic.own.weight_300	OK	10	kept	GetTextFaceW=MS Gothic family=MS Gothic full=Microsoft:MS Gothic style=Regular weight=400
+q1440.faces.CreateFontW.MS_Gothic.own.weight_700	OK	10	kept	GetTextFaceW=MS Gothic family=MS Gothic full=Microsoft:MS Gothic style=Regular weight=700
+q1440.faces.EnumFontFamiliesExW.MS_Gothic	OK	1	kept	(face|full name|style|weight x character sets) [MS Gothic|MS Gothic|Regular|400 x7]
+q1440.faces.CreateFontW.MS_Gothic.weight_400	OK	10	kept	GetTextFaceW=MS Gothic family=MS Gothic full=Microsoft:MS Gothic style=Regular weight=400
+q1440.faces.CreateFontW.MS_Gothic.weight_300	OK	10	kept	GetTextFaceW=MS Gothic family=MS Gothic full=Microsoft:MS Gothic style=Regular weight=400
+q1440.faces.CreateFontW.MS_Gothic.weight_700	OK	10	kept	GetTextFaceW=MS Gothic family=MS Gothic full=Microsoft:MS Gothic style=Regular weight=700
+q1440.faces.EnumFontFamiliesExW.SimSun.own	OK	1	kept	(face|full name|style|weight x character sets) [SimSun|SimSun|Regular|400 x2]
+q1440.faces.CreateFontW.SimSun.own.weight_400	OK	7	kept	GetTextFaceW=SimSun family=SimSun full=SimSun style=Regular weight=400
+q1440.faces.CreateFontW.SimSun.own.weight_300	OK	7	kept	GetTextFaceW=SimSun family=SimSun full=SimSun style=Regular weight=400
+q1440.faces.CreateFontW.SimSun.own.weight_700	OK	7	kept	GetTextFaceW=SimSun family=SimSun full=SimSun style=Regular weight=700
+q1440.faces.EnumFontFamiliesExW.SimSun	OK	1	kept	(face|full name|style|weight x character sets) [SimSun|SimSun|Regular|400 x2]
+q1440.faces.CreateFontW.SimSun.weight_400	OK	7	kept	GetTextFaceW=SimSun family=SimSun full=SimSun style=Regular weight=400
+q1440.faces.CreateFontW.SimSun.weight_300	OK	7	kept	GetTextFaceW=SimSun family=SimSun full=SimSun style=Regular weight=400
+q1440.faces.CreateFontW.SimSun.weight_700	OK	7	kept	GetTextFaceW=SimSun family=SimSun full=SimSun style=Regular weight=700
+q1440.faces.EnumFontFamiliesExW.NSimSun.own	OK	1	kept	(face|full name|style|weight x character sets) [NSimSun|NSimSun|Regular|400 x2]
+q1440.faces.CreateFontW.NSimSun.own.weight_400	OK	8	kept	GetTextFaceW=NSimSun family=NSimSun full=NSimSun style=Regular weight=400
+q1440.faces.CreateFontW.NSimSun.own.weight_300	OK	8	kept	GetTextFaceW=NSimSun family=NSimSun full=NSimSun style=Regular weight=400
+q1440.faces.CreateFontW.NSimSun.own.weight_700	OK	8	kept	GetTextFaceW=NSimSun family=NSimSun full=NSimSun style=Regular weight=700
+q1440.faces.EnumFontFamiliesExW.Yu_Gothic.own	OK	1	kept	(face|full name|style|weight x character sets) [Yu Gothic|Yu Gothic Regular|Regular|400 x7] [Yu Gothic|Yu Gothic Bold|Bold|700 x7]
+q1440.faces.CreateFontW.Yu_Gothic.own.weight_400	OK	10	kept	GetTextFaceW=Yu Gothic family=Yu Gothic full=YuGothic-Regular style=Regular weight=400
+q1440.faces.CreateFontW.Yu_Gothic.own.weight_300	OK	10	kept	GetTextFaceW=Yu Gothic family=Yu Gothic full=YuGothic-Regular style=Regular weight=400
+q1440.faces.CreateFontW.Yu_Gothic.own.weight_700	OK	10	kept	GetTextFaceW=Yu Gothic family=Yu Gothic full=YuGothic-Bold style=Bold weight=700
+q1440.faces.EnumFontFamiliesExW.Yu_Gothic_Light.own	OK	1	kept	(face|full name|style|weight x character sets) [Yu Gothic Light|Yu Gothic Light|Regular|300 x7]
+q1440.faces.CreateFontW.Yu_Gothic_Light.own.weight_400	OK	16	kept	GetTextFaceW=Yu Gothic Light family=Yu Gothic Light full=YuGothic-Light style=Regular weight=300
+q1440.faces.CreateFontW.Yu_Gothic_Light.own.weight_300	OK	16	kept	GetTextFaceW=Yu Gothic Light family=Yu Gothic Light full=YuGothic-Light style=Regular weight=300
+q1440.faces.CreateFontW.Yu_Gothic_Light.own.weight_700	OK	16	kept	GetTextFaceW=Yu Gothic Light family=Yu Gothic Light full=YuGothic-Light style=Regular weight=700
+q1440.faces.EnumFontFamiliesExW.Segoe_UI_Light	OK	1	kept	(face|full name|style|weight x character sets) [Segoe UI Light|Segoe UI Light|Regular|300 x9] [Segoe UI Light|Segoe UI Light Italic|Italic|300 x7]
+q1440.faces.CreateFontW.Segoe_UI_Light.weight_400	OK	15	kept	GetTextFaceW=Segoe UI Light family=Segoe UI Light full=Segoe UI Light style=Regular weight=300
+q1440.faces.CreateFontW.Segoe_UI_Light.weight_300	OK	15	kept	GetTextFaceW=Segoe UI Light family=Segoe UI Light full=Segoe UI Light style=Regular weight=300
+q1440.faces.CreateFontW.Segoe_UI_Light.weight_700	OK	15	kept	GetTextFaceW=Segoe UI Light family=Segoe UI Light full=Segoe UI Light style=Regular weight=700
+q1440.faces.EnumFontFamiliesExW.Segoe_UI_Semibold	OK	1	kept	(face|full name|style|weight x character sets) [Segoe UI Semibold|Segoe UI Semibold|Regular|600 x9] [Segoe UI Semibold|Segoe UI Semibold Italic|Italic|600 x7]
+q1440.faces.CreateFontW.Segoe_UI_Semibold.weight_400	OK	18	kept	GetTextFaceW=Segoe UI Semibold family=Segoe UI Semibold full=Segoe UI Semibold style=Regular weight=600
+q1440.faces.CreateFontW.Segoe_UI_Semibold.weight_300	OK	18	kept	GetTextFaceW=Segoe UI Semibold family=Segoe UI Semibold full=Segoe UI Semibold style=Regular weight=600
+q1440.faces.CreateFontW.Segoe_UI_Semibold.weight_700	OK	18	kept	GetTextFaceW=Segoe UI Semibold family=Segoe UI Semibold full=Segoe UI Semibold style=Regular weight=600
+q1440.faces.EnumFontFamiliesExW.Segoe_UI	OK	1	kept	(face|full name|style|weight x character sets) [Segoe UI|Segoe UI|Regular|400 x9] [Segoe UI|Segoe UI Bold|Bold|700 x9] [Segoe UI|Segoe UI Bold Italic|Bold Italic|700 x7] [Segoe UI|Segoe UI Italic|Italic|400 x7]
+q1440.faces.CreateFontW.Segoe_UI.weight_400	OK	9	kept	GetTextFaceW=Segoe UI family=Segoe UI full=Segoe UI Regular style=Regular weight=400
+q1440.faces.CreateFontW.Segoe_UI.weight_300	OK	9	kept	GetTextFaceW=Segoe UI family=Segoe UI full=Segoe UI Regular style=Regular weight=400
+q1440.faces.CreateFontW.Segoe_UI.weight_700	OK	9	kept	GetTextFaceW=Segoe UI family=Segoe UI full=Segoe UI Bold style=Bold weight=700
+q1440.faces.EnumFontFamiliesExW.Arial_Black	OK	1	kept	(face|full name|style|weight x character sets) [Arial Black|Arial Black|Regular|900 x6]
+q1440.faces.CreateFontW.Arial_Black.weight_400	OK	12	kept	GetTextFaceW=Arial Black family=Arial Black full=Monotype - Arial Black Regular style=Regular weight=900
+q1440.faces.CreateFontW.Arial_Black.weight_300	OK	12	kept	GetTextFaceW=Arial Black family=Arial Black full=Monotype - Arial Black Regular style=Regular weight=900
+q1440.faces.CreateFontW.Arial_Black.weight_700	OK	12	kept	GetTextFaceW=Arial Black family=Arial Black full=Monotype - Arial Black Regular style=Regular weight=900
+q1440.faces.EnumFontFamiliesExW.Arial_Bold.full_name	OK	1	kept	(face|full name|style|weight x character sets) [Arial|Arial Bold|Bold|700 x9]
+q1440.faces.CreateFontW.Arial_Bold.full_name.weight_400	OK	11	kept	GetTextFaceW=Arial Bold family=Arial full=Monotype:Arial Bold (Microsoft) style=Bold weight=700
+q1440.faces.CreateFontW.Arial_Bold.full_name.weight_300	OK	11	kept	GetTextFaceW=Arial Bold family=Arial full=Monotype:Arial Bold (Microsoft) style=Bold weight=700
+q1440.faces.CreateFontW.Arial_Bold.full_name.weight_700	OK	11	kept	GetTextFaceW=Arial Bold family=Arial full=Monotype:Arial Bold (Microsoft) style=Bold weight=700
+q1440.faces.EnumFontFamiliesExW.Microsoft_YaHei_Bold.full_name	OK	1	kept	(face|full name|style|weight x character sets) [Microsoft YaHei|Microsoft YaHei Bold|Bold|700 x6]
+q1440.faces.CreateFontW.Microsoft_YaHei_Bold.full_name.weight_400	OK	21	kept	GetTextFaceW=Microsoft YaHei Bold family=Microsoft YaHei full=Microsoft YaHei-Bold style=Bold weight=700
+q1440.faces.CreateFontW.Microsoft_YaHei_Bold.full_name.weight_300	OK	21	kept	GetTextFaceW=Microsoft YaHei Bold family=Microsoft YaHei full=Microsoft YaHei-Bold style=Bold weight=700
+q1440.faces.CreateFontW.Microsoft_YaHei_Bold.full_name.weight_700	OK	21	kept	GetTextFaceW=Microsoft YaHei Bold family=Microsoft YaHei full=Microsoft YaHei-Bold style=Bold weight=700
+q1440.faces.end	INFO	-	-	starts=1
+q1440.gdiplus.GdipCreateFontFamilyFromName.Microsoft_YaHei.own	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=Microsoft YaHei 409=Microsoft YaHei 411=Microsoft YaHei 804={5FAE}{8F6F}{96C5}{9ED1} 404=Microsoft YaHei 412=Microsoft YaHei 407=Microsoft YaHei; GdipCreateFont=0 GdipGetLogFontW=0 Microsoft YaHei; GdipCreateFontFromLogfontW=0 family=the same pointer Microsoft YaHei
+q1440.gdiplus.GdipCreateFontFamilyFromName.Microsoft_YaHei_Light.own	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=Microsoft YaHei Light 409=Microsoft YaHei Light 411=Microsoft YaHei Light 804={5FAE}{8F6F}{96C5}{9ED1} Light 404=Microsoft YaHei Light 412=Microsoft YaHei Light 407=Microsoft YaHei Light; GdipCreateFont=0 GdipGetLogFontW=0 Microsoft YaHei Light; GdipCreateFontFromLogfontW=0 family=the same pointer Microsoft YaHei Light
+q1440.gdiplus.GdipCreateFontFamilyFromName.Microsoft_YaHei	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=Microsoft YaHei 409=Microsoft YaHei 411=Microsoft YaHei 804={5FAE}{8F6F}{96C5}{9ED1} 404=Microsoft YaHei 412=Microsoft YaHei 407=Microsoft YaHei; GdipCreateFont=0 GdipGetLogFontW=0 Microsoft YaHei; GdipCreateFontFromLogfontW=0 family=the same pointer Microsoft YaHei
+q1440.gdiplus.GdipCreateFontFamilyFromName.Microsoft_YaHei_Light	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=Microsoft YaHei Light 409=Microsoft YaHei Light 411=Microsoft YaHei Light 804={5FAE}{8F6F}{96C5}{9ED1} Light 404=Microsoft YaHei Light 412=Microsoft YaHei Light 407=Microsoft YaHei Light; GdipCreateFont=0 GdipGetLogFontW=0 Microsoft YaHei Light; GdipCreateFontFromLogfontW=0 family=the same pointer Microsoft YaHei Light
+q1440.gdiplus.GdipCreateFontFamilyFromName.Microsoft_JhengHei.own	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=Microsoft JhengHei 409=Microsoft JhengHei 411=Microsoft JhengHei 804=Microsoft JhengHei 404=Microsoft JhengHei 412=Microsoft JhengHei 407=Microsoft JhengHei; GdipCreateFont=0 GdipGetLogFontW=0 Microsoft JhengHei; GdipCreateFontFromLogfontW=0 family=the same pointer Microsoft JhengHei
+q1440.gdiplus.GdipCreateFontFamilyFromName.Microsoft_JhengHei_Light.own	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=Microsoft JhengHei Light 409=Microsoft JhengHei Light 411=Microsoft JhengHei Light 804=Microsoft JhengHei Light 404=Microsoft JhengHei Light 412=Microsoft JhengHei Light 407=Microsoft JhengHei Light; GdipCreateFont=0 GdipGetLogFontW=0 Microsoft JhengHei Light; GdipCreateFontFromLogfontW=0 family=the same pointer Microsoft JhengHei Light
+q1440.gdiplus.GdipCreateFontFamilyFromName.Microsoft_JhengHei_Light	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=Microsoft JhengHei Light 409=Microsoft JhengHei Light 411=Microsoft JhengHei Light 804=Microsoft JhengHei Light 404=Microsoft JhengHei Light 412=Microsoft JhengHei Light 407=Microsoft JhengHei Light; GdipCreateFont=0 GdipGetLogFontW=0 Microsoft JhengHei Light; GdipCreateFontFromLogfontW=0 family=the same pointer Microsoft JhengHei Light
+q1440.gdiplus.GdipCreateFontFamilyFromName.Malgun_Gothic.own	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=Malgun Gothic 409=Malgun Gothic 411=Malgun Gothic 804=Malgun Gothic 404=Malgun Gothic 412={B9D1}{C740} {ACE0}{B515} 407=Malgun Gothic; GdipCreateFont=0 GdipGetLogFontW=0 Malgun Gothic; GdipCreateFontFromLogfontW=0 family=the same pointer Malgun Gothic
+q1440.gdiplus.GdipCreateFontFamilyFromName.Malgun_Gothic_Semilight.own	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=Malgun Gothic Semilight 409=Malgun Gothic Semilight 411=Malgun Gothic Semilight 804=Malgun Gothic Semilight 404=Malgun Gothic Semilight 412={B9D1}{C740} {ACE0}{B515} Semilight 407=Malgun Gothic Semilight; GdipCreateFont=0 GdipGetLogFontW=0 Malgun Gothic Semilight; GdipCreateFontFromLogfontW=0 family=the same pointer Malgun Gothic Semilight
+q1440.gdiplus.GdipCreateFontFamilyFromName.Malgun_Gothic_Semilight	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=Malgun Gothic Semilight 409=Malgun Gothic Semilight 411=Malgun Gothic Semilight 804=Malgun Gothic Semilight 404=Malgun Gothic Semilight 412={B9D1}{C740} {ACE0}{B515} Semilight 407=Malgun Gothic Semilight; GdipCreateFont=0 GdipGetLogFontW=0 Malgun Gothic Semilight; GdipCreateFontFromLogfontW=0 family=the same pointer Malgun Gothic Semilight
+q1440.gdiplus.GdipCreateFontFamilyFromName.MS_Gothic.own	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=MS Gothic 409=MS Gothic 411={FF2D}{FF33} {30B4}{30B7}{30C3}{30AF} 804=MS Gothic 404=MS Gothic 412=MS Gothic 407=MS Gothic; GdipCreateFont=0 GdipGetLogFontW=0 MS Gothic; GdipCreateFontFromLogfontW=0 family=the same pointer MS Gothic
+q1440.gdiplus.GdipCreateFontFamilyFromName.MS_Gothic	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=MS Gothic 409=MS Gothic 411={FF2D}{FF33} {30B4}{30B7}{30C3}{30AF} 804=MS Gothic 404=MS Gothic 412=MS Gothic 407=MS Gothic; GdipCreateFont=0 GdipGetLogFontW=0 MS Gothic; GdipCreateFontFromLogfontW=0 family=the same pointer MS Gothic
+q1440.gdiplus.GdipCreateFontFamilyFromName.SimSun.own	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=SimSun 409=SimSun 411=SimSun 804={5B8B}{4F53} 404=SimSun 412=SimSun 407=SimSun; GdipCreateFont=0 GdipGetLogFontW=0 SimSun; GdipCreateFontFromLogfontW=0 family=the same pointer SimSun
+q1440.gdiplus.GdipCreateFontFamilyFromName.SimSun	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=SimSun 409=SimSun 411=SimSun 804={5B8B}{4F53} 404=SimSun 412=SimSun 407=SimSun; GdipCreateFont=0 GdipGetLogFontW=0 SimSun; GdipCreateFontFromLogfontW=0 family=the same pointer SimSun
+q1440.gdiplus.GdipCreateFontFamilyFromName.NSimSun.own	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=NSimSun 409=NSimSun 411=NSimSun 804={65B0}{5B8B}{4F53} 404=NSimSun 412=NSimSun 407=NSimSun; GdipCreateFont=0 GdipGetLogFontW=0 NSimSun; GdipCreateFontFromLogfontW=0 family=the same pointer NSimSun
+q1440.gdiplus.GdipCreateFontFamilyFromName.Yu_Gothic.own	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=Yu Gothic 409=Yu Gothic 411={6E38}{30B4}{30B7}{30C3}{30AF} 804=Yu Gothic 404=Yu Gothic 412=Yu Gothic 407=Yu Gothic; GdipCreateFont=0 GdipGetLogFontW=0 Yu Gothic; GdipCreateFontFromLogfontW=0 family=the same pointer Yu Gothic
+q1440.gdiplus.GdipCreateFontFamilyFromName.Yu_Gothic_Light.own	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=Yu Gothic Light 409=Yu Gothic Light 411={6E38}{30B4}{30B7}{30C3}{30AF} Light 804=Yu Gothic Light 404=Yu Gothic Light 412=Yu Gothic Light 407=Yu Gothic Light; GdipCreateFont=0 GdipGetLogFontW=0 Yu Gothic Light; GdipCreateFontFromLogfontW=0 family=the same pointer Yu Gothic Light
+q1440.gdiplus.GdipCreateFontFamilyFromName.Segoe_UI_Light	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=Segoe UI Light 409=Segoe UI Light 411=Segoe UI Light 804=Segoe UI Light 404=Segoe UI Light 412=Segoe UI Light 407=Segoe UI Light; GdipCreateFont=0 GdipGetLogFontW=0 Segoe UI Light; GdipCreateFontFromLogfontW=0 family=the same pointer Segoe UI Light
+q1440.gdiplus.GdipCreateFontFamilyFromName.Segoe_UI_Semibold	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=Segoe UI Semibold 409=Segoe UI Semibold 411=Segoe UI Semibold 804=Segoe UI Semibold 404=Segoe UI Semibold 412=Segoe UI Semibold 407=Segoe UI Semibold; GdipCreateFont=0 GdipGetLogFontW=0 Segoe UI Semibold; GdipCreateFontFromLogfontW=0 family=the same pointer Segoe UI Semibold
+q1440.gdiplus.GdipCreateFontFamilyFromName.Segoe_UI	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=Segoe UI 409=Segoe UI 411=Segoe UI 804=Segoe UI 404=Segoe UI 412=Segoe UI 407=Segoe UI; GdipCreateFont=0 GdipGetLogFontW=0 Segoe UI; GdipCreateFontFromLogfontW=0 family=the same pointer Segoe UI
+q1440.gdiplus.GdipCreateFontFamilyFromName.Arial_Black	OK	0	kept	same name again=the same pointer, by the English name=the same pointer, clone=the same pointer; GdipGetFamilyName 0=Arial Black 409=Arial Black 411=Arial Black 804=Arial Black 404=Arial Black 412=Arial Black 407=Arial Black; GdipCreateFont=0 GdipGetLogFontW=0 Arial Black; GdipCreateFontFromLogfontW=0 family=the same pointer Arial Black
+q1440.gdiplus.GdipCreateFontFamilyFromName.Arial_Bold.full_name	OK	14	kept	no family
+q1440.gdiplus.GdipCreateFontFamilyFromName.Microsoft_YaHei_Bold.full_name	OK	14	kept	no family
+q1440.gdiplus.end	INFO	-	-	starts=1

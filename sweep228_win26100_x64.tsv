@@ -1,0 +1,54 @@
+#oracle v2 suite=q1440return ptr=8 groups=4
+q1440.return_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.return_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.return_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.return_env.end	INFO	-	-	starts=1
+q1440.signs.LOCALE_SDECIMAL.002E	OK	510	kept	of_927 (too many to list)
+q1440.signs.LOCALE_SDECIMAL.002C	OK	415	kept	of_927 (too many to list)
+q1440.signs.LOCALE_SDECIMAL.002F	OK	2	kept	of_927 fa fa-IR 
+q1440.signs.LOCALE_STHOUSAND.002C	OK	468	kept	of_927 (too many to list)
+q1440.signs.LOCALE_STHOUSAND.00A0	OK	205	kept	of_927 (too many to list)
+q1440.signs.LOCALE_STHOUSAND.002E	OK	181	kept	of_927 (too many to list)
+q1440.signs.LOCALE_STHOUSAND.2019	OK	13	kept	of_927 de-CH de-LI en-CH gsw gsw-CH gsw-LI it-CH rm rm-CH wae wae-CH wal wal-ET 
+q1440.signs.LOCALE_STHOUSAND.2E41	OK	13	kept	of_927 ff-Adlm ff-Adlm-BF ff-Adlm-CM ff-Adlm-GH ff-Adlm-GM ff-Adlm-GN ff-Adlm-GW ff-Adlm-LR ff-Adlm-MR ff-Adlm-NE ff-Adlm-NG ff-Adlm-SL ff-Adlm-SN 
+q1440.signs.LOCALE_STHOUSAND.202F	OK	44	kept	of_927 fr fr-029 fr-BF fr-BI fr-BJ fr-BL fr-CD fr-CF fr-CG fr-CH fr-CI fr-CM fr-DJ fr-DZ fr-FR fr-GA fr-GF fr-GN fr-GP fr-GQ fr-HT fr-KM fr-MC fr-MF fr-MG fr-ML fr-MQ fr-MR fr-MU fr-NC fr-NE fr-PF fr-PM fr-RE fr-RW fr-SC fr-SN fr-SY fr-TD fr-TG fr-TN fr-VU fr-WF fr-YT 
+q1440.signs.LOCALE_STHOUSAND.060C	OK	3	kept	of_927 ks ks-Arab ks-Arab-IN 
+q1440.signs.LOCALE_SMONDECIMALSEP.002E	OK	509	kept	of_927 (too many to list)
+q1440.signs.LOCALE_SMONDECIMALSEP.002C	OK	411	kept	of_927 (too many to list)
+q1440.signs.LOCALE_SMONDECIMALSEP.002F	OK	2	kept	of_927 fa fa-IR 
+q1440.signs.LOCALE_SMONDECIMALSEP.0024	OK	3	kept	of_927 kea kea-CV pt-CV 
+q1440.signs.LOCALE_SMONDECIMALSEP.0060	OK	2	kept	of_927 mr mr-IN 
+q1440.signs.LOCALE_SMONTHOUSANDSEP.002C	OK	468	kept	of_927 (too many to list)
+q1440.signs.LOCALE_SMONTHOUSANDSEP.00A0	OK	199	kept	of_927 (too many to list)
+q1440.signs.LOCALE_SMONTHOUSANDSEP.002E	OK	187	kept	of_927 (too many to list)
+q1440.signs.LOCALE_SMONTHOUSANDSEP.2019	OK	13	kept	of_927 de-CH de-LI en-CH gsw gsw-CH gsw-LI it-CH rm rm-CH wae wae-CH wal wal-ET 
+q1440.signs.LOCALE_SMONTHOUSANDSEP.2E41	OK	13	kept	of_927 ff-Adlm ff-Adlm-BF ff-Adlm-CM ff-Adlm-GH ff-Adlm-GM ff-Adlm-GN ff-Adlm-GW ff-Adlm-LR ff-Adlm-MR ff-Adlm-NE ff-Adlm-NG ff-Adlm-SL ff-Adlm-SN 
+q1440.signs.LOCALE_SMONTHOUSANDSEP.202F	OK	44	kept	of_927 fr fr-029 fr-BF fr-BI fr-BJ fr-BL fr-CD fr-CF fr-CG fr-CH fr-CI fr-CM fr-DJ fr-DZ fr-FR fr-GA fr-GF fr-GN fr-GP fr-GQ fr-HT fr-KM fr-MC fr-MF fr-MG fr-ML fr-MQ fr-MR fr-MU fr-NC fr-NE fr-PF fr-PM fr-RE fr-RW fr-SC fr-SN fr-SY fr-TD fr-TG fr-TN fr-VU fr-WF fr-YT 
+q1440.signs.LOCALE_SMONTHOUSANDSEP.060C	OK	3	kept	of_927 ks ks-Arab ks-Arab-IN 
+q1440.signs.LOCALE_SNEGATIVESIGN.002D	OK	927	kept	of_927 (too many to list)
+q1440.signs.LOCALE_SLIST.003B	OK	709	kept	of_927 (too many to list)
+q1440.signs.LOCALE_SLIST.002C	OK	209	kept	of_927 (too many to list)
+q1440.signs.LOCALE_SLIST.060C	OK	4	kept	of_927 dv dv-MV nqo nqo-GN 
+q1440.signs.LOCALE_SLIST.061B	OK	5	kept	of_927 fa fa-IR ku ku-Arab ku-Arab-IQ 
+q1440.signs.LOCALE_SDATE.002F	OK	625	kept	of_927 (too many to list)
+q1440.signs.LOCALE_SDATE.002D	OK	157	kept	of_927 (too many to list)
+q1440.signs.LOCALE_SDATE.002E	OK	127	kept	of_927 az az-Cyrl az-Cyrl-AZ az-Latn az-Latn-AZ ba ba-RU be be-BY bg bg-BG bs-Cyrl bs-Cyrl-BA cs cs-CZ cu cu-RU cv cv-Cyrl cv-Cyrl-RU da-GL de de-AT de-BE de-CH de-DE de-DE_phoneb de-IT de-LI de-LU en-CH et et-EE fi fi-FI fo fo-DK fo-FO fr-CH gsw gsw-CH gsw-LI hr hr-HR hsb hsb-DE hy hy-AM is is-IS it-CH ka ka-GE ka-GE_modern kk kk-KZ lb lb-LU lv lv-LV mk mk-MK mn mn-Cyrl mn-MN nb nb-NO nb-SJ nds nds-DE nds-NL nn nn-NO no os os-GE os-RU pl pl-PL prg prg-001 ro ro-MD ro-RO ru ru-BY ru-KG ru-KZ ru-MD ru-RU ru-UA sah sah-RU se-FI sma-NO smj-NO smn smn-FI sms sms-FI sq sq-AL sq-MK sq-XK sr sr-Cyrl sr-Cyrl-BA sr-Cyrl-ME sr-Cyrl-RS sr-Cyrl-XK sr-Latn sr-Latn-BA sr-Latn-ME sr-Latn-RS sr-Latn-XK tg tg-Cyrl tg-Cyrl-TJ tk tk-TM tr tr-CY tr-TR tt tt-RU uk uk-UA 
+q1440.signs.LOCALE_SDATE.002E_0020	OK	16	kept	of_927 bs bs-Latn bs-Latn-BA dsb dsb-DE hr-BA hu hu-HU hu-HU_technl ko-KP ksh ksh-DE sk sk-SK sl sl-SI 
+q1440.signs.LOCALE_SDATE.0020	OK	2	kept	of_927 la la-VA 
+q1440.signs.LOCALE_STIME.003A	OK	903	kept	of_927 (too many to list)
+q1440.signs.LOCALE_STIME.002E	OK	22	kept	of_927 bn-IN da-GL en-DK en-FI fi fi-FI id id-ID jv jv-Latn jv-Latn-ID ms-ID nds nds-DE nds-NL pa-Arab pa-Arab-PK si si-LK su su-Latn su-Latn-ID 
+q1440.signs.LOCALE_STIME.0068	OK	2	kept	of_927 oc oc-FR 
+q1440.signs.end	INFO	-	-	starts=1
+q1440.peak.start	OK	1	kept	PrivateCommit=273_MB PeakPrivateCommit=341_MB PagefileUsage=1_MB PeakPagefileUsage=1_MB peak_is_below_the_present_value=0
+q1440.peak.64_MB_committed	OK	1	kept	PrivateCommit=337_MB PeakPrivateCommit=341_MB PagefileUsage=65_MB PeakPagefileUsage=65_MB peak_is_below_the_present_value=0
+q1440.peak.64_MB_touched	OK	1	kept	PrivateCommit=337_MB PeakPrivateCommit=341_MB PagefileUsage=65_MB PeakPagefileUsage=65_MB peak_is_below_the_present_value=0
+q1440.peak.released	OK	1	kept	PrivateCommit=273_MB PeakPrivateCommit=341_MB PagefileUsage=1_MB PeakPagefileUsage=65_MB peak_is_below_the_present_value=0
+q1440.peak.128_MB_committed	OK	1	kept	PrivateCommit=401_MB PeakPrivateCommit=401_MB PagefileUsage=130_MB PeakPagefileUsage=130_MB peak_is_below_the_present_value=0
+q1440.peak.released_again	OK	1	kept	PrivateCommit=273_MB PeakPrivateCommit=401_MB PagefileUsage=1_MB PeakPagefileUsage=130_MB peak_is_below_the_present_value=0
+q1440.peak.end	INFO	-	-	starts=1
+q1440.returns.entry_point_returns_42.at_once	OK	42	kept	exit_code=0000002A ended=under_4_s threads_after_3_s=0 went_through=none
+q1440.returns.entry_point_returns_42.at_once.wiped_above_the_return_address	OK	42	kept	exit_code=0000002A ended=under_4_s threads_after_3_s=0 went_through=none
+q1440.returns.entry_point_returns_42.after_calls	OK	42	kept	exit_code=0000002A ended=under_4_s threads_after_3_s=0 went_through=all_calls
+q1440.returns.entry_point_returns_42.after_calls.wiped_above_the_return_address	OK	42	kept	exit_code=0000002A ended=under_4_s threads_after_3_s=0 went_through=all_calls
+q1440.returns.entry_point_returns_42.at_once.reserve_8M	OK	42	kept	exit_code=0000002A ended=under_4_s threads_after_3_s=0 went_through=none
+q1440.returns.end	INFO	-	-	starts=1

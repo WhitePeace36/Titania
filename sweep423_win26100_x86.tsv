@@ -1,0 +1,184 @@
+#oracle v2 suite=q1440pool27 ptr=4 groups=3
+q1440.which.TrySubmitThreadpoolCallback.made_while_none.started_while_none	OK	0x00000000	-	 [T1]none
+q1440.which.TrySubmitThreadpoolCallback.made_while_A.started_while_none	OK	0x00000000	-	 [T1]none
+q1440.which.TrySubmitThreadpoolCallback.made_while_none.started_while_B	OK	0x00000000	-	 [T1]B(name_B)
+q1440.which.TrySubmitThreadpoolCallback.made_while_A.started_while_B	OK	0x00000000	-	 [T1]B(name_B)
+q1440.which.TrySubmitThreadpoolCallback.made_while_A.started_while_A	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolWork.made_while_none.started_while_none	OK	0x00000000	-	 [T1]none
+q1440.which.ThreadpoolWork.made_while_A.started_while_none	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolWork.made_while_none.started_while_B	OK	0x00000000	-	 [T1]none
+q1440.which.ThreadpoolWork.made_while_A.started_while_B	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolWork.made_while_A.started_while_A	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolTimer.made_while_none.started_while_none	OK	0x00000000	-	 [T1]none
+q1440.which.ThreadpoolTimer.made_while_A.started_while_none	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolTimer.made_while_none.started_while_B	OK	0x00000000	-	 [T1]none
+q1440.which.ThreadpoolTimer.made_while_A.started_while_B	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolTimer.made_while_A.started_while_A	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolWait.made_while_none.started_while_none	OK	0x00000000	-	 [T1]none
+q1440.which.ThreadpoolWait.made_while_A.started_while_none	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolWait.made_while_none.started_while_B	OK	0x00000000	-	 [T1]none
+q1440.which.ThreadpoolWait.made_while_A.started_while_B	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolWait.made_while_A.started_while_A	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolIo.made_while_none.started_while_none	OK	0x00000000	-	 [T1]none
+q1440.which.ThreadpoolIo.made_while_A.started_while_none	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolIo.made_while_none.started_while_B	OK	0x00000000	-	 [T1]none
+q1440.which.ThreadpoolIo.made_while_A.started_while_B	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolIo.made_while_A.started_while_A	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.CreateTimerQueueTimer.made_while_none.started_while_none	OK	0x00000000	-	 [T1]none
+q1440.which.CreateTimerQueueTimer.made_while_A.started_while_none	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.CreateTimerQueueTimer.made_while_none.started_while_B	OK	0x00000000	-	 [T1]none
+q1440.which.CreateTimerQueueTimer.made_while_A.started_while_B	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.CreateTimerQueueTimer.made_while_A.started_while_A	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.CreateTimerQueueTimer.EXECUTEINTIMERTHREAD.made_while_none.started_while_none	OK	0x00000000	-	 [T1]none
+q1440.which.CreateTimerQueueTimer.EXECUTEINTIMERTHREAD.made_while_A.started_while_none	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.CreateTimerQueueTimer.EXECUTEINTIMERTHREAD.made_while_none.started_while_B	OK	0x00000000	-	 [T1]none
+q1440.which.CreateTimerQueueTimer.EXECUTEINTIMERTHREAD.made_while_A.started_while_B	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.CreateTimerQueueTimer.EXECUTEINTIMERTHREAD.made_while_A.started_while_A	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.RegisterWait.made_while_none.started_while_none	OK	0x00000000	-	 [T1]none
+q1440.which.RegisterWait.made_while_A.started_while_none	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.RegisterWait.made_while_none.started_while_B	OK	0x00000000	-	 [T1]none
+q1440.which.RegisterWait.made_while_A.started_while_B	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.RegisterWait.made_while_A.started_while_A	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.RegisterWait.EXECUTEINWAITTHREAD.made_while_none.started_while_none	OK	0x00000000	-	 [T1]none
+q1440.which.RegisterWait.EXECUTEINWAITTHREAD.made_while_A.started_while_none	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.RegisterWait.EXECUTEINWAITTHREAD.made_while_none.started_while_B	OK	0x00000000	-	 [T1]none
+q1440.which.RegisterWait.EXECUTEINWAITTHREAD.made_while_A.started_while_B	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.RegisterWait.EXECUTEINWAITTHREAD.made_while_A.started_while_A	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.RegisterWait.EXECUTEINIOTHREAD.made_while_none.started_while_none	OK	0x00000000	-	 [T1]none
+q1440.which.RegisterWait.EXECUTEINIOTHREAD.made_while_A.started_while_none	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.RegisterWait.EXECUTEINIOTHREAD.made_while_none.started_while_B	OK	0x00000000	-	 [T1]none
+q1440.which.RegisterWait.EXECUTEINIOTHREAD.made_while_A.started_while_B	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.RegisterWait.EXECUTEINIOTHREAD.made_while_A.started_while_A	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.RegisterWait.EXECUTEINPERSISTENTTHREAD.made_while_none.started_while_none	OK	0x00000000	-	 [T1]none
+q1440.which.RegisterWait.EXECUTEINPERSISTENTTHREAD.made_while_A.started_while_none	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.RegisterWait.EXECUTEINPERSISTENTTHREAD.made_while_none.started_while_B	OK	0x00000000	-	 [T1]none
+q1440.which.RegisterWait.EXECUTEINPERSISTENTTHREAD.made_while_A.started_while_B	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.RegisterWait.EXECUTEINPERSISTENTTHREAD.made_while_A.started_while_A	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.RegisterWait.EXECUTELONGFUNCTION.made_while_none.started_while_none	OK	0x00000000	-	 [T1]none
+q1440.which.RegisterWait.EXECUTELONGFUNCTION.made_while_A.started_while_none	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.RegisterWait.EXECUTELONGFUNCTION.made_while_none.started_while_B	OK	0x00000000	-	 [T1]none
+q1440.which.RegisterWait.EXECUTELONGFUNCTION.made_while_A.started_while_B	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.RegisterWait.EXECUTELONGFUNCTION.made_while_A.started_while_A	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.QueueUserWorkItem.made_while_none.started_while_none	OK	0x00000000	-	 [T1]none
+q1440.which.QueueUserWorkItem.made_while_A.started_while_none	OK	0x00000000	-	 [T1]none
+q1440.which.QueueUserWorkItem.made_while_none.started_while_B	OK	0x00000000	-	 [T1]B(name_B)
+q1440.which.QueueUserWorkItem.made_while_A.started_while_B	OK	0x00000000	-	 [T1]B(name_B)
+q1440.which.QueueUserWorkItem.made_while_A.started_while_A	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.BindIoCompletionCallback.made_while_none.started_while_none	OK	0x00000000	-	 [T1]none
+q1440.which.BindIoCompletionCallback.made_while_A.started_while_none	OK	0x00000000	-	 [T1]none
+q1440.which.BindIoCompletionCallback.made_while_none.started_while_B	OK	0x00000000	-	 [T1]none
+q1440.which.BindIoCompletionCallback.made_while_A.started_while_B	OK	0x00000000	-	 [T1]none
+q1440.which.BindIoCompletionCallback.made_while_A.started_while_A	OK	0x00000000	-	 [T1]none
+q1440.which.TrySubmitThreadpoolCallback.made_while_none.started_while_none.own_pool_of_one_thread	OK	0x00000000	-	 [T1]none
+q1440.which.TrySubmitThreadpoolCallback.made_while_A.started_while_none.own_pool_of_one_thread	OK	0x00000000	-	 [T1]none
+q1440.which.TrySubmitThreadpoolCallback.made_while_none.started_while_B.own_pool_of_one_thread	OK	0x00000000	-	 [T1]B(name_B)
+q1440.which.TrySubmitThreadpoolCallback.made_while_A.started_while_B.own_pool_of_one_thread	OK	0x00000000	-	 [T1]B(name_B)
+q1440.which.TrySubmitThreadpoolCallback.made_while_A.started_while_A.own_pool_of_one_thread	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolWork.made_while_none.started_while_none.own_pool_of_one_thread	OK	0x00000000	-	 [T1]none
+q1440.which.ThreadpoolWork.made_while_A.started_while_none.own_pool_of_one_thread	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolWork.made_while_none.started_while_B.own_pool_of_one_thread	OK	0x00000000	-	 [T1]none
+q1440.which.ThreadpoolWork.made_while_A.started_while_B.own_pool_of_one_thread	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolWork.made_while_A.started_while_A.own_pool_of_one_thread	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolTimer.made_while_none.started_while_none.own_pool_of_one_thread	OK	0x00000000	-	 [T1]none
+q1440.which.ThreadpoolTimer.made_while_A.started_while_none.own_pool_of_one_thread	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolTimer.made_while_none.started_while_B.own_pool_of_one_thread	OK	0x00000000	-	 [T1]none
+q1440.which.ThreadpoolTimer.made_while_A.started_while_B.own_pool_of_one_thread	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolTimer.made_while_A.started_while_A.own_pool_of_one_thread	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolWait.made_while_none.started_while_none.own_pool_of_one_thread	OK	0x00000000	-	 [T1]none
+q1440.which.ThreadpoolWait.made_while_A.started_while_none.own_pool_of_one_thread	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolWait.made_while_none.started_while_B.own_pool_of_one_thread	OK	0x00000000	-	 [T1]none
+q1440.which.ThreadpoolWait.made_while_A.started_while_B.own_pool_of_one_thread	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolWait.made_while_A.started_while_A.own_pool_of_one_thread	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolIo.made_while_none.started_while_none.own_pool_of_one_thread	OK	0x00000000	-	 [T1]none
+q1440.which.ThreadpoolIo.made_while_A.started_while_none.own_pool_of_one_thread	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolIo.made_while_none.started_while_B.own_pool_of_one_thread	OK	0x00000000	-	 [T1]none
+q1440.which.ThreadpoolIo.made_while_A.started_while_B.own_pool_of_one_thread	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.ThreadpoolIo.made_while_A.started_while_A.own_pool_of_one_thread	OK	0x00000000	-	 [T1]A(name_A)
+q1440.which.end	INFO	-	-	starts=96
+q1440.environment.TrySubmitThreadpoolCallback.environment_A.B_active_at_both	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.TrySubmitThreadpoolCallback.environment_A.B_active_when_made	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.TrySubmitThreadpoolCallback.environment_A.B_active_when_started	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.TrySubmitThreadpoolCallback.environment_A.nothing_active	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.TrySubmitThreadpoolCallback.environment_without.B_active_at_both	OK	0x00000000	-	 [T1]B(name_B) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.TrySubmitThreadpoolCallback.environment_without.nothing_active	OK	0x00000000	-	 [T1]none [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.TrySubmitThreadpoolCallback.environment_A.A_active_at_both	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolWork.environment_A.B_active_at_both	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolWork.environment_A.B_active_when_made	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolWork.environment_A.B_active_when_started	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolWork.environment_A.nothing_active	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolWork.environment_without.B_active_at_both	OK	0x00000000	-	 [T1]B(name_B) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolWork.environment_without.nothing_active	OK	0x00000000	-	 [T1]none [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolWork.environment_A.A_active_at_both	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolTimer.environment_A.B_active_at_both	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolTimer.environment_A.B_active_when_made	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolTimer.environment_A.B_active_when_started	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolTimer.environment_A.nothing_active	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolTimer.environment_without.B_active_at_both	OK	0x00000000	-	 [T1]B(name_B) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolTimer.environment_without.nothing_active	OK	0x00000000	-	 [T1]none [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolTimer.environment_A.A_active_at_both	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolWait.environment_A.B_active_at_both	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolWait.environment_A.B_active_when_made	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolWait.environment_A.B_active_when_started	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolWait.environment_A.nothing_active	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolWait.environment_without.B_active_at_both	OK	0x00000000	-	 [T1]B(name_B) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolWait.environment_without.nothing_active	OK	0x00000000	-	 [T1]none [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolWait.environment_A.A_active_at_both	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolIo.environment_A.B_active_at_both	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolIo.environment_A.B_active_when_made	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolIo.environment_A.B_active_when_started	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolIo.environment_A.nothing_active	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolIo.environment_without.B_active_at_both	OK	0x00000000	-	 [T1]B(name_B) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolIo.environment_without.nothing_active	OK	0x00000000	-	 [T1]none [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.ThreadpoolIo.environment_A.A_active_at_both	OK	0x00000000	-	 [T1]A(name_A) [T1]none [T1]none | the_caller=none (the last two: a callback without a context in the same pool)
+q1440.environment.end	INFO	-	-	starts=36
+q1440.left.TrySubmitThreadpoolCallback.made_while_none.other_callbacks_afterwards	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C) [T1]C(name_C)
+q1440.left.ThreadpoolWork.made_while_none.other_callbacks_afterwards	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C) [T1]C(name_C)
+q1440.left.ThreadpoolTimer.made_while_none.other_callbacks_afterwards	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C) [T1]C(name_C)
+q1440.left.ThreadpoolWait.made_while_none.other_callbacks_afterwards	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C) [T1]C(name_C)
+q1440.left.ThreadpoolIo.made_while_none.other_callbacks_afterwards	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C) [T1]C(name_C)
+q1440.left.CreateTimerQueueTimer.made_while_none.other_callbacks_afterwards	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C)
+q1440.left.CreateTimerQueueTimer.EXECUTEINTIMERTHREAD.made_while_none.other_callbacks_afterwards	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C)
+q1440.left.RegisterWait.made_while_none.other_callbacks_afterwards	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C)
+q1440.left.RegisterWait.EXECUTEINWAITTHREAD.made_while_none.other_callbacks_afterwards	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C)
+q1440.left.RegisterWait.EXECUTEINIOTHREAD.made_while_none.other_callbacks_afterwards	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C)
+q1440.left.RegisterWait.EXECUTEINPERSISTENTTHREAD.made_while_none.other_callbacks_afterwards	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C)
+q1440.left.RegisterWait.EXECUTELONGFUNCTION.made_while_none.other_callbacks_afterwards	OK	0x00000000	-	 [T1]none the_thread_was_not_used_again
+q1440.left.QueueUserWorkItem.made_while_none.other_callbacks_afterwards	OK	0x00000000	-	 [T1]none [T1]none [T1]none
+q1440.left.BindIoCompletionCallback.made_while_none.other_callbacks_afterwards	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C)
+q1440.left.TrySubmitThreadpoolCallback.made_while_A.other_callbacks_afterwards	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C) [T1]C(name_C)
+q1440.left.ThreadpoolWork.made_while_A.other_callbacks_afterwards	CRASH:C0150010	-	-	-
+q1440.left.ThreadpoolTimer.made_while_A.other_callbacks_afterwards	CRASH:C0150010	-	-	-
+q1440.left.ThreadpoolWait.made_while_A.other_callbacks_afterwards	CRASH:C0150010	-	-	-
+q1440.left.ThreadpoolIo.made_while_A.other_callbacks_afterwards	CRASH:C0150010	-	-	-
+q1440.left.CreateTimerQueueTimer.made_while_A.other_callbacks_afterwards	CRASH:C0150010	-	-	-
+q1440.left.CreateTimerQueueTimer.EXECUTEINTIMERTHREAD.made_while_A.other_callbacks_afterwards	CRASH:C0150010	-	-	-
+q1440.left.RegisterWait.made_while_A.other_callbacks_afterwards	CRASH:C0150010	-	-	-
+q1440.left.RegisterWait.EXECUTEINWAITTHREAD.made_while_A.other_callbacks_afterwards	CRASH:C0150010	-	-	-
+q1440.left.RegisterWait.EXECUTEINIOTHREAD.made_while_A.other_callbacks_afterwards	CRASH:C0150010	-	-	-
+q1440.left.RegisterWait.EXECUTEINPERSISTENTTHREAD.made_while_A.other_callbacks_afterwards	CRASH:C0150010	-	-	-
+q1440.left.RegisterWait.EXECUTELONGFUNCTION.made_while_A.other_callbacks_afterwards	CRASH:C0150010	-	-	-
+q1440.left.QueueUserWorkItem.made_while_A.other_callbacks_afterwards	OK	0x00000000	-	 [T1]none [T1]none [T1]none
+q1440.left.BindIoCompletionCallback.made_while_A.other_callbacks_afterwards	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C)
+q1440.left.ThreadpoolWork.made_while_none.the_same_object_again	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C) [T1]C(name_C)
+q1440.left.ThreadpoolTimer.made_while_none.the_same_object_again	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C) [T1]C(name_C)
+q1440.left.ThreadpoolWait.made_while_none.the_same_object_again	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C) [T1]C(name_C)
+q1440.left.ThreadpoolIo.made_while_none.the_same_object_again	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C) [T1]C(name_C)
+q1440.left.CreateTimerQueueTimer.made_while_none.the_same_object_again	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C) [T1]C(name_C)
+q1440.left.CreateTimerQueueTimer.EXECUTEINTIMERTHREAD.made_while_none.the_same_object_again	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C) [T1]C(name_C)
+q1440.left.RegisterWait.made_while_none.the_same_object_again	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C) [T1]C(name_C)
+q1440.left.RegisterWait.EXECUTEINWAITTHREAD.made_while_none.the_same_object_again	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C) [T1]C(name_C)
+q1440.left.RegisterWait.EXECUTEINIOTHREAD.made_while_none.the_same_object_again	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C) [T1]C(name_C)
+q1440.left.RegisterWait.EXECUTEINPERSISTENTTHREAD.made_while_none.the_same_object_again	OK	0x00000000	-	 [T1]none [T1]C(name_C) [T1]C(name_C) [T1]C(name_C)
+q1440.left.RegisterWait.EXECUTELONGFUNCTION.made_while_none.the_same_object_again	OK	0x00000000	-	 [T1]none [T2]none [T2]none [T2]none
+q1440.left.ThreadpoolWork.made_while_A.the_same_object_again	CRASH:C0150010	-	-	-
+q1440.left.ThreadpoolTimer.made_while_A.the_same_object_again	CRASH:C0150010	-	-	-
+q1440.left.ThreadpoolWait.made_while_A.the_same_object_again	CRASH:C0150010	-	-	-
+q1440.left.ThreadpoolIo.made_while_A.the_same_object_again	CRASH:C0150010	-	-	-
+q1440.left.CreateTimerQueueTimer.made_while_A.the_same_object_again	CRASH:C0150010	-	-	-
+q1440.left.CreateTimerQueueTimer.EXECUTEINTIMERTHREAD.made_while_A.the_same_object_again	CRASH:C0150010	-	-	-
+q1440.left.RegisterWait.made_while_A.the_same_object_again	CRASH:C0150010	-	-	-
+q1440.left.RegisterWait.EXECUTEINWAITTHREAD.made_while_A.the_same_object_again	CRASH:C0150010	-	-	-
+q1440.left.RegisterWait.EXECUTEINIOTHREAD.made_while_A.the_same_object_again	CRASH:C0150010	-	-	-
+q1440.left.RegisterWait.EXECUTEINPERSISTENTTHREAD.made_while_A.the_same_object_again	CRASH:C0150010	-	-	-
+q1440.left.RegisterWait.EXECUTELONGFUNCTION.made_while_A.the_same_object_again	CRASH:C0150010	-	-	-
+q1440.left.end	INFO	-	-	starts=51

@@ -1,0 +1,45 @@
+1	q1440.p6.a.line#27	OK	-	-	ok   tick a2c a2c
+2	q1440.p6.a.line#27	OK	-	-	ok   tick a34 a34
+3	q1440.p6.a.line#27	OK	-	-	ok   tick a3a a3a
+1	q1440.p6.a.line#35	OK	-	-	ok   ptime create 1dd93435c00582d 1dd93435c00582d
+2	q1440.p6.a.line#35	OK	-	-	ok   ptime create 1dd93435c4f4937 1dd93435c4f4937
+3	q1440.p6.a.line#35	OK	-	-	ok   ptime create 1dd93435c8a2eaf 1dd93435c8a2eaf
+1	q1440.p6.a.line#36	OK	-	-	ok   spi create 1dd93435c00582d 1dd93435c00582d
+2	q1440.p6.a.line#36	OK	-	-	ok   spi create 1dd93435c4f4937 1dd93435c4f4937
+3	q1440.p6.a.line#36	OK	-	-	ok   spi create 1dd93435c8a2eaf 1dd93435c8a2eaf
+1	q1440.p6.a.line#40	OK	-	-	ok   th parent f58 f58
+2	q1440.p6.a.line#40	OK	-	-	ok   th parent 2038 2038
+3	q1440.p6.a.line#40	OK	-	-	ok   th parent 1a88 1a88
+1	q1440.p6.a.line#42	OK	-	-	ok   pbi peb 1d5931b000 1d5931b000
+2	q1440.p6.a.line#42	OK	-	-	ok   pbi peb 15c09fb000 15c09fb000
+3	q1440.p6.a.line#42	OK	-	-	ok   pbi peb db1c51a000 db1c51a000
+1	q1440.p6.a.line#43	OK	-	-	ok   pbi pid 107c 107c
+2	q1440.p6.a.line#43	OK	-	-	ok   pbi pid 1918 1918
+3	q1440.p6.a.line#43	OK	-	-	ok   pbi pid 1a84 1a84
+1	q1440.p6.a.line#46	OK	-	-	ok   image peb C:\Users\RUNNER~1\AppData\Local\Temp\q1440_5308_166093\p6.exe | C:\Users\RUNNER~1\AppData\Local\Temp\q1440_5308_166093\p6.exe
+2	q1440.p6.a.line#46	OK	-	-	ok   image peb C:\Users\RUNNER~1\AppData\Local\Temp\q1440_1444_166921\p6.exe | C:\Users\RUNNER~1\AppData\Local\Temp\q1440_1444_166921\p6.exe
+3	q1440.p6.a.line#46	OK	-	-	ok   image peb C:\Users\RUNNER~1\AppData\Local\Temp\q1440_1232_167328\p6.exe | C:\Users\RUNNER~1\AppData\Local\Temp\q1440_1232_167328\p6.exe
+1	q1440.p6.a.line#47	OK	-	-	ok   cmdline ptr 1879d31ccec 1879d31ccec
+2	q1440.p6.a.line#47	OK	-	-	ok   cmdline ptr 1ad62a1ccec 1ad62a1ccec
+3	q1440.p6.a.line#47	OK	-	-	ok   cmdline ptr 2ac7b9bccec 2ac7b9bccec
+1	q1440.p6.a.line#50	OK	-	-	     qfpin C:\Users\RUNNER~1\AppData\Local\Temp\q1440_5308_166093\p6.exe; native \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_5308_166093\p6.exe; gpifn \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_5308_166093\p6.exe; nt27 \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_5308_166093\p6.exe; nt43 C:\Users\RUNNER~1\AppData\Local\Temp\q1440_5308_166093\p6.exe; mapped \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_5308_166093\p6.exe
+2	q1440.p6.a.line#50	OK	-	-	     qfpin C:\Users\RUNNER~1\AppData\Local\Temp\q1440_1444_166921\p6.exe; native \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_1444_166921\p6.exe; gpifn \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_1444_166921\p6.exe; nt27 \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_1444_166921\p6.exe; nt43 C:\Users\RUNNER~1\AppData\Local\Temp\q1440_1444_166921\p6.exe; mapped \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_1444_166921\p6.exe
+3	q1440.p6.a.line#50	OK	-	-	     qfpin C:\Users\RUNNER~1\AppData\Local\Temp\q1440_1232_167328\p6.exe; native \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_1232_167328\p6.exe; gpifn \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_1232_167328\p6.exe; nt27 \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_1232_167328\p6.exe; nt43 C:\Users\RUNNER~1\AppData\Local\Temp\q1440_1232_167328\p6.exe; mapped \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_1232_167328\p6.exe
+1	q1440.p6.a.line#52	OK	-	-	ok   heap0 1879d310000 1879d310000
+2	q1440.p6.a.line#52	OK	-	-	ok   heap0 1ad62a10000 1ad62a10000
+3	q1440.p6.a.line#52	OK	-	-	ok   heap0 2ac7b9b0000 2ac7b9b0000
+1	q1440.p6.a.line#65	OK	-	-	ok   f nt change 1dd93435c02cfd2 1dd93435c02cfd2
+2	q1440.p6.a.line#65	OK	-	-	ok   f nt change 1dd93435c51cb91 1dd93435c51cb91
+3	q1440.p6.a.line#65	OK	-	-	ok   f nt change 1dd93435c8ccdbb 1dd93435c8ccdbb
+1	q1440.p6.a.line#68	OK	-	-	ok   f id 4000000009362 4000000009362
+2	q1440.p6.a.line#68	OK	-	-	ok   f id 8000000009362 8000000009362
+3	q1440.p6.a.line#68	OK	-	-	ok   f id c000000009362 c000000009362
+1	q1440.p6.a.line#84	OK	-	-	ok   dir id 4000000009362 4000000009362
+2	q1440.p6.a.line#84	OK	-	-	ok   dir id 8000000009362 8000000009362
+3	q1440.p6.a.line#84	OK	-	-	ok   dir id c000000009362 c000000009362
+1	q1440.p6.a.line#85	OK	-	-	ok   dir change 1dd93435c02cfd2 1dd93435c02cfd2
+2	q1440.p6.a.line#85	OK	-	-	ok   dir change 1dd93435c51cb91 1dd93435c51cb91
+3	q1440.p6.a.line#85	OK	-	-	ok   dir change 1dd93435c8ccdbb 1dd93435c8ccdbb
+1	q1440.p7.a.ok   RegQueryInfoKey	OK	-	-	A 0 0 0 5 2 10 | W 0 0 0 5 2 10
+2	q1440.p7.a.ok   RegQueryInfoKey	OK	-	-	A 0 1 1 5 2 10 | W 0 1 1 5 2 10
+3	q1440.p7.a.ok   RegQueryInfoKey	OK	-	-	A 0 1 1 5 2 10 | W 0 1 1 5 2 10

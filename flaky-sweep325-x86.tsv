@@ -1,0 +1,60 @@
+1	q1440.p5.a.[child:real	OK	-	-	GetPriorityClass=8000 PPC=0:0,6 base=0:916892194 aff=3 gam=3/f boost=1 nt=0:1 hem=0:5 dep=0:d io=0:1 page=0:2 gpi.mem=1:2 gpi.pt=1/87:1,1 ws=100000,800000,a quota=0:100000,800000 mit0=3 mit15=100 mit18=1 bot=0:0 hc=0
+2	q1440.p5.a.[child:real	OK	-	-	GetPriorityClass=8000 PPC=0:0,6 base=0:643814716 aff=3 gam=3/f boost=1 nt=0:1 hem=0:5 dep=0:d io=0:1 page=0:2 gpi.mem=1:2 gpi.pt=1/87:1,1 ws=100000,800000,a quota=0:100000,800000 mit0=3 mit15=100 mit18=1 bot=0:0 hc=0
+3	q1440.p5.a.[child:real	OK	-	-	GetPriorityClass=8000 PPC=0:0,6 base=0:-1923040012 aff=3 gam=3/f boost=1 nt=0:1 hem=0:5 dep=0:d io=0:1 page=0:2 gpi.mem=1:2 gpi.pt=1/87:1,1 ws=100000,800000,a quota=0:100000,800000 mit0=3 mit15=100 mit18=1 bot=0:0 hc=0
+1	q1440.p5.a.[child:self	OK	-	-	GetPriorityClass=8000 PPC=0:0,6 base=0:916892194 aff=3 gam=3/f boost=1 nt=0:1 hem=0:5 dep=0:d io=0:1 page=0:2 gpi.mem=1:2 gpi.pt=1/126:1,1 ws=100000,800000,a quota=0:100000,800000 shut=280,0 mit0=3 mit15=100 mit18=1 bot=0:0 hc=0
+2	q1440.p5.a.[child:self	OK	-	-	GetPriorityClass=8000 PPC=0:0,6 base=0:643814716 aff=3 gam=3/f boost=1 nt=0:1 hem=0:5 dep=0:d io=0:1 page=0:2 gpi.mem=1:2 gpi.pt=1/126:1,1 ws=100000,800000,a quota=0:100000,800000 shut=280,0 mit0=3 mit15=100 mit18=1 bot=0:0 hc=0
+3	q1440.p5.a.[child:self	OK	-	-	GetPriorityClass=8000 PPC=0:0,6 base=0:-1923040012 aff=3 gam=3/f boost=1 nt=0:1 hem=0:5 dep=0:d io=0:1 page=0:2 gpi.mem=1:2 gpi.pt=1/126:1,1 ws=100000,800000,a quota=0:100000,800000 shut=280,0 mit0=3 mit15=100 mit18=1 bot=0:0 hc=0
+1	q1440.p5.a.[par:created	OK	-	-	GetPriorityClass=80 PPC=0:0,3 base=0:14745600 aff=f gam=f/f boost=0 nt=0:0 hem=0:5 dep=0:0 io=0:1 page=0:2 gpi.mem=1:2 gpi.pt=1/1812:0,0 ws=32000,159000,a quota=0:32000,159000 mit0=1 mit15=100 mit18=1 bot=0:0 hc=0
+2	q1440.p5.a.[par:created	OK	-	-	GetPriorityClass=80 PPC=0:0,3 base=0:9961472 aff=f gam=f/f boost=0 nt=0:0 hem=0:5 dep=0:0 io=0:1 page=0:2 gpi.mem=1:2 gpi.pt=1/1812:0,0 ws=32000,159000,a quota=0:32000,159000 mit0=1 mit15=100 mit18=1 bot=0:0 hc=0
+3	q1440.p5.a.[par:created	OK	-	-	GetPriorityClass=80 PPC=0:0,3 base=0:23003136 aff=f gam=f/f boost=0 nt=0:0 hem=0:5 dep=0:0 io=0:1 page=0:2 gpi.mem=1:2 gpi.pt=1/1812:0,0 ws=32000,159000,a quota=0:32000,159000 mit0=1 mit15=100 mit18=1 bot=0:0 hc=0
+1	q1440.p5.a.[par:dead  	OK	-	-	GetPriorityClass=40 PPC=0:0,1 base=0:1843846902 aff=4 gam=4/f boost=0 nt=0:0 hem=0:4 dep=0:d io=0:1 page=0:1 gpi.mem=1:1 gpi.pt=1/57005:0,0 ws=200000,900000,a quota=0:200000,900000 mit0=3 mit15=100 mit18=1 bot=0:0 hc=0
+2	q1440.p5.a.[par:dead  	OK	-	-	GetPriorityClass=40 PPC=0:0,1 base=0:105148537 aff=4 gam=4/f boost=0 nt=0:0 hem=0:4 dep=0:d io=0:1 page=0:1 gpi.mem=1:1 gpi.pt=1/57005:0,0 ws=200000,900000,a quota=0:200000,900000 mit0=3 mit15=100 mit18=1 bot=0:0 hc=0
+3	q1440.p5.a.[par:dead  	OK	-	-	GetPriorityClass=40 PPC=0:0,1 base=0:305878518 aff=4 gam=4/f boost=0 nt=0:0 hem=0:4 dep=0:d io=0:1 page=0:1 gpi.mem=1:1 gpi.pt=1/57005:0,0 ws=200000,900000,a quota=0:200000,900000 mit0=3 mit15=100 mit18=1 bot=0:0 hc=0
+1	q1440.p6.a.line#15	OK	-	-	ok   avail ~ 34a 34a
+2	q1440.p6.a.line#15	OK	-	-	ok   avail ~ 349 349
+3	q1440.p6.a.line#15	OK	-	-	ok   avail ~ 349 349
+1	q1440.p6.a.line#27	OK	-	-	ok   tick be1 be1
+2	q1440.p6.a.line#27	OK	-	-	ok   tick bf2 bf2
+3	q1440.p6.a.line#27	OK	-	-	ok   tick bfd bfd
+1	q1440.p6.a.line#35	OK	-	-	ok   ptime create 1dd934366edad03 1dd934366edad03
+2	q1440.p6.a.line#35	OK	-	-	ok   ptime create 1dd9343678ee2df 1dd9343678ee2df
+3	q1440.p6.a.line#35	OK	-	-	ok   ptime create 1dd934367fb6f0d 1dd934367fb6f0d
+1	q1440.p6.a.line#36	OK	-	-	ok   spi create 1dd934366edad03 1dd934366edad03
+2	q1440.p6.a.line#36	OK	-	-	ok   spi create 1dd9343678ee2df 1dd9343678ee2df
+3	q1440.p6.a.line#36	OK	-	-	ok   spi create 1dd934367fb6f0d 1dd934367fb6f0d
+1	q1440.p6.a.line#40	OK	-	-	ok   th parent 1868 1868
+2	q1440.p6.a.line#40	OK	-	-	ok   th parent 1a64 1a64
+3	q1440.p6.a.line#40	OK	-	-	ok   th parent b80 b80
+1	q1440.p6.a.line#42	OK	-	-	ok   pbi peb d96000 d96000
+2	q1440.p6.a.line#42	OK	-	-	ok   pbi peb 830000 830000
+3	q1440.p6.a.line#42	OK	-	-	ok   pbi peb 14f5000 14f5000
+1	q1440.p6.a.line#43	OK	-	-	ok   pbi pid 4dc 4dc
+2	q1440.p6.a.line#43	OK	-	-	ok   pbi pid 1fd8 1fd8
+3	q1440.p6.a.line#43	OK	-	-	ok   pbi pid 151c 151c
+1	q1440.p6.a.line#46	OK	-	-	ok   image peb C:\Users\RUNNER~1\AppData\Local\Temp\q1440_6180_193421\p6.exe | C:\Users\RUNNER~1\AppData\Local\Temp\q1440_6180_193421\p6.exe
+2	q1440.p6.a.line#46	OK	-	-	ok   image peb C:\Users\RUNNER~1\AppData\Local\Temp\q1440_676_195296\p6.exe | C:\Users\RUNNER~1\AppData\Local\Temp\q1440_676_195296\p6.exe
+3	q1440.p6.a.line#46	OK	-	-	ok   image peb C:\Users\RUNNER~1\AppData\Local\Temp\q1440_1944_196000\p6.exe | C:\Users\RUNNER~1\AppData\Local\Temp\q1440_1944_196000\p6.exe
+1	q1440.p6.a.line#47	OK	-	-	ok   cmdline ptr 129b300 129b300
+2	q1440.p6.a.line#47	OK	-	-	ok   cmdline ptr edb2fe edb2fe
+3	q1440.p6.a.line#47	OK	-	-	ok   cmdline ptr 1abb300 1abb300
+1	q1440.p6.a.line#50	OK	-	-	     qfpin C:\Users\RUNNER~1\AppData\Local\Temp\q1440_6180_193421\p6.exe; native \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_6180_193421\p6.exe; gpifn \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_6180_193421\p6.exe; nt27 \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_6180_193421\p6.exe; nt43 C:\Users\RUNNER~1\AppData\Local\Temp\q1440_6180_193421\p6.exe; mapped \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_6180_193421\p6.exe
+2	q1440.p6.a.line#50	OK	-	-	     qfpin C:\Users\RUNNER~1\AppData\Local\Temp\q1440_676_195296\p6.exe; native \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_676_195296\p6.exe; gpifn \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_676_195296\p6.exe; nt27 \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_676_195296\p6.exe; nt43 C:\Users\RUNNER~1\AppData\Local\Temp\q1440_676_195296\p6.exe; mapped \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_676_195296\p6.exe
+3	q1440.p6.a.line#50	OK	-	-	     qfpin C:\Users\RUNNER~1\AppData\Local\Temp\q1440_1944_196000\p6.exe; native \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_1944_196000\p6.exe; gpifn \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_1944_196000\p6.exe; nt27 \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_1944_196000\p6.exe; nt43 C:\Users\RUNNER~1\AppData\Local\Temp\q1440_1944_196000\p6.exe; mapped \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_1944_196000\p6.exe
+1	q1440.p6.a.line#52	OK	-	-	ok   heap0 1290000 1290000
+2	q1440.p6.a.line#52	OK	-	-	ok   heap0 ed0000 ed0000
+3	q1440.p6.a.line#52	OK	-	-	ok   heap0 1ab0000 1ab0000
+1	q1440.p6.a.line#65	OK	-	-	ok   f nt change 1dd934366f21ffd 1dd934366f21ffd
+2	q1440.p6.a.line#65	OK	-	-	ok   f nt change 1dd93436793293c 1dd93436793293c
+3	q1440.p6.a.line#65	OK	-	-	ok   f nt change 1dd934367ff8841 1dd934367ff8841
+1	q1440.p6.a.line#68	OK	-	-	ok   f id 4000000009362 4000000009362
+2	q1440.p6.a.line#68	OK	-	-	ok   f id 8000000009362 8000000009362
+3	q1440.p6.a.line#68	OK	-	-	ok   f id c000000009362 c000000009362
+1	q1440.p6.a.line#84	OK	-	-	ok   dir id 4000000009362 4000000009362
+2	q1440.p6.a.line#84	OK	-	-	ok   dir id 8000000009362 8000000009362
+3	q1440.p6.a.line#84	OK	-	-	ok   dir id c000000009362 c000000009362
+1	q1440.p6.a.line#85	OK	-	-	ok   dir change 1dd934366f21ffd 1dd934366f21ffd
+2	q1440.p6.a.line#85	OK	-	-	ok   dir change 1dd93436793293c 1dd93436793293c
+3	q1440.p6.a.line#85	OK	-	-	ok   dir change 1dd934367ff8841 1dd934367ff8841
+1	q1440.p7.a.ok   RegQueryInfoKey	OK	-	-	A 0 0 0 5 2 10 | W 0 0 0 5 2 10
+2	q1440.p7.a.ok   RegQueryInfoKey	OK	-	-	A 0 1 1 5 2 10 | W 0 1 1 5 2 10
+3	q1440.p7.a.ok   RegQueryInfoKey	OK	-	-	A 0 1 1 5 2 10 | W 0 1 1 5 2 10

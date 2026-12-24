@@ -1,0 +1,14 @@
+#oracle v2 suite=q1440idle ptr=8 groups=2
+q1440.read.byte_pipe.0	OK	0x00000000	-	 state=5 reason=0 from creation until it waits=2 after 200 ms=2 1 s=2 3 s=2 | one write, reads done=1 then=3 1 s later=3
+q1440.read.byte_pipe.1	OK	0x00000000	-	 state=5 reason=0 from creation until it waits=2 after 200 ms=2 1 s=2 3 s=2 | one write, reads done=1 then=3 1 s later=3
+q1440.read.byte_pipe.2	OK	0x00000000	-	 state=5 reason=0 from creation until it waits=2 after 200 ms=2 1 s=2 3 s=2 | one write, reads done=1 then=3 1 s later=3
+q1440.read.message_pipe.0	OK	0x00000000	-	 state=5 reason=0 from creation until it waits=2 after 200 ms=2 1 s=2 3 s=2 | one write, reads done=1 then=3 1 s later=3
+q1440.read.message_pipe.1	OK	0x00000000	-	 state=5 reason=0 from creation until it waits=2 after 200 ms=2 1 s=2 3 s=2 | one write, reads done=1 then=3 1 s later=3
+q1440.read.message_pipe.2	OK	0x00000000	-	 state=5 reason=0 from creation until it waits=2 after 200 ms=2 1 s=2 3 s=2 | one write, reads done=1 then=3 1 s later=3
+q1440.read.anonymous_pipe.0	OK	0x00000000	-	 state=5 reason=0 from creation until it waits=2 after 200 ms=2 1 s=2 3 s=2 | one write, reads done=1 then=3 1 s later=3
+q1440.read.anonymous_pipe.1	OK	0x00000000	-	 state=5 reason=0 from creation until it waits=2 after 200 ms=2 1 s=2 3 s=2 | one write, reads done=1 then=3 1 s later=3
+q1440.read.anonymous_pipe.2	OK	0x00000000	-	 state=5 reason=0 from creation until it waits=2 after 200 ms=2 1 s=2 3 s=2 | one write, reads done=1 then=3 1 s later=3
+q1440.read.end	INFO	-	-	starts=1
+q1440.six.byte_pipes.0	OK	0x00000000	-	 state=5 reason=0 state=5 reason=0 state=5 reason=0 state=5 reason=0 state=5 reason=0 state=5 reason=0 | when all wait: n=2 n=3 n=4 n=3 n=2 n=3 | after 300 ms: n=2 n=3 n=4 n=3 n=2 n=3 | 1 s more: n=2 n=3 n=4 n=3 n=2 n=3
+q1440.six.byte_pipes.1	OK	0x00000000	-	 state=5 reason=0 state=5 reason=0 state=5 reason=0 state=5 reason=0 state=5 reason=0 state=5 reason=0 | when all wait: n=2 n=3 n=3 n=3 n=4 n=3 | after 300 ms: n=2 n=3 n=3 n=3 n=4 n=3 | 1 s more: n=2 n=3 n=3 n=3 n=4 n=3
+q1440.six.end	INFO	-	-	starts=1

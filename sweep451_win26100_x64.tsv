@@ -1,0 +1,161 @@
+#oracle v2 suite=q1440shx29 ptr=8 groups=3
+q1440.exec.good.ShellExecuteExW.NO_UI	OK	0x00000000	-	yes error=0 hInstApp=42 process=yes
+q1440.exec.good.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	yes error=0 hInstApp=42 process=yes
+q1440.exec.good.ShellExecuteExW	OK	0x00000000	-	yes error=0 hInstApp=42 process=yes
+q1440.exec.good.ShellExecuteW	OK	0x00000000	-	yes error=0 value=42 process=no
+q1440.exec.good.CreateProcessW	OK	0x00000000	-	yes error=0 process=yes
+q1440.exec.good.WinExec	OK	0x00000000	-	yes error=1471 value=>32 process=no
+q1440.exec.missing.ShellExecuteExW.NO_UI	OK	0x00000000	-	no error=2 hInstApp=2 process=no
+q1440.exec.missing.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	no error=2 hInstApp=2 process=no
+q1440.exec.missing.ShellExecuteExW	OK	0x00000000	-	no error=1223 hInstApp=2 process=no BOX [C:\Users\RUNNER~1\AppData\Local\Temp\q1440_5276_214906\p1_2.exe/OK/]
+q1440.exec.missing.ShellExecuteW	OK	0x00000000	-	no error=2 value=2 process=no
+q1440.exec.missing.CreateProcessW	OK	0x00000000	-	no error=2 process=no
+q1440.exec.missing.WinExec	OK	0x00000000	-	no error=2 value=2 process=no
+q1440.exec.missing_folder.ShellExecuteExW.NO_UI	OK	0x00000000	-	no error=2 hInstApp=2 process=no
+q1440.exec.missing_folder.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	no error=2 hInstApp=2 process=no
+q1440.exec.missing_folder.ShellExecuteExW	OK	0x00000000	-	no error=1223 hInstApp=2 process=no BOX [C:\Users\RUNNER~1\AppData\Local\Temp\q1440_5276_214906\nofolder\x.exe/OK/]
+q1440.exec.missing_folder.ShellExecuteW	OK	0x00000000	-	no error=2 value=2 process=no
+q1440.exec.missing_folder.CreateProcessW	OK	0x00000000	-	no error=3 process=no
+q1440.exec.missing_folder.WinExec	OK	0x00000000	-	no error=2 value=2 process=no
+q1440.exec.open_for_writing.ShellExecuteExW.NO_UI	OK	0x00000000	-	no error=32 hInstApp=26 process=no
+q1440.exec.open_for_writing.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	no error=32 hInstApp=26 process=no
+q1440.exec.open_for_writing.ShellExecuteExW	OK	0x00000000	-	no error=1223 hInstApp=26 process=no BOX [C:\Users\RUNNER~1\AppData\Local\Temp\q1440_5276_214906\p3_2.exe/OK/]
+q1440.exec.open_for_writing.ShellExecuteW	OK	0x00000000	-	no error=32 value=26 process=no
+q1440.exec.open_for_writing.CreateProcessW	OK	0x00000000	-	no error=32 process=no
+q1440.exec.open_for_writing.WinExec	OK	0x00000000	-	no error=32 value=0 process=no
+q1440.exec.open_without_sharing.ShellExecuteExW.NO_UI	OK	0x00000000	-	no error=32 hInstApp=26 process=no
+q1440.exec.open_without_sharing.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	no error=32 hInstApp=26 process=no
+q1440.exec.open_without_sharing.ShellExecuteExW	OK	0x00000000	-	no error=1223 hInstApp=26 process=no BOX [C:\Users\RUNNER~1\AppData\Local\Temp\q1440_5276_214906\p4_2.exe/OK/]
+q1440.exec.open_without_sharing.ShellExecuteW	OK	0x00000000	-	no error=32 value=26 process=no
+q1440.exec.open_without_sharing.CreateProcessW	OK	0x00000000	-	no error=32 process=no
+q1440.exec.open_without_sharing.WinExec	OK	0x00000000	-	no error=32 value=0 process=no
+q1440.exec.no_right_to_execute.ShellExecuteExW.NO_UI	OK	0x00000000	-	no error=5 hInstApp=5 process=no
+q1440.exec.no_right_to_execute.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	no error=5 hInstApp=5 process=no
+q1440.exec.no_right_to_execute.ShellExecuteExW	OK	0x00000000	-	no error=1223 hInstApp=5 process=no BOX [C:\Users\RUNNER~1\AppData\Local\Temp\q1440_5276_214906\p5_2.exe/OK/]
+q1440.exec.no_right_to_execute.ShellExecuteW	OK	0x00000000	-	no error=5 value=5 process=no
+q1440.exec.no_right_to_execute.CreateProcessW	OK	0x00000000	-	no error=5 process=no
+q1440.exec.no_right_to_execute.WinExec	OK	0x00000000	-	no error=5 value=0 process=no
+q1440.exec.DOS.ShellExecuteExW.NO_UI	OK	0x00000000	-	no error=216 hInstApp=5 process=no
+q1440.exec.DOS.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	no error=216 hInstApp=5 process=no
+q1440.exec.DOS.ShellExecuteExW	OK	0x00000000	-	does not come back in 6 s boxes=0 []
+q1440.exec.DOS.ShellExecuteW	OK	0x00000000	-	no error=216 value=5 process=no
+q1440.exec.DOS.CreateProcessW	OK	0x00000000	-	no error=216 process=no
+q1440.exec.DOS.WinExec	OK	0x00000000	-	no error=216 value=0 process=no
+q1440.exec.NE.ShellExecuteExW.NO_UI	OK	0x00000000	-	no error=216 hInstApp=5 process=no
+q1440.exec.NE.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	no error=216 hInstApp=5 process=no
+q1440.exec.NE.ShellExecuteExW	OK	0x00000000	-	does not come back in 6 s boxes=0 []
+q1440.exec.NE.ShellExecuteW	OK	0x00000000	-	no error=216 value=5 process=no
+q1440.exec.NE.CreateProcessW	OK	0x00000000	-	no error=216 process=no
+q1440.exec.NE.WinExec	OK	0x00000000	-	no error=216 value=0 process=no
+q1440.exec.ARM64.ShellExecuteExW.NO_UI	OK	0x00000000	-	no error=216 hInstApp=5 process=no
+q1440.exec.ARM64.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	no error=216 hInstApp=5 process=no
+q1440.exec.ARM64.ShellExecuteExW	OK	0x00000000	-	does not come back in 6 s boxes=0 []
+q1440.exec.ARM64.ShellExecuteW	OK	0x00000000	-	no error=216 value=5 process=no
+q1440.exec.ARM64.CreateProcessW	OK	0x00000000	-	no error=216 process=no
+q1440.exec.ARM64.WinExec	OK	0x00000000	-	no error=216 value=0 process=no
+q1440.exec.empty.ShellExecuteExW.NO_UI	OK	0x00000000	-	no error=193 hInstApp=5 process=no
+q1440.exec.empty.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	no error=193 hInstApp=5 process=no
+q1440.exec.empty.ShellExecuteExW	OK	0x00000000	-	does not come back in 6 s boxes=0 []
+q1440.exec.empty.ShellExecuteW	OK	0x00000000	-	no error=193 value=5 process=no
+q1440.exec.empty.CreateProcessW	OK	0x00000000	-	no error=193 process=no
+q1440.exec.empty.WinExec	OK	0x00000000	-	no error=193 value=11 process=no
+q1440.exec.zeros.ShellExecuteExW.NO_UI	OK	0x00000000	-	no error=1392 hInstApp=5 process=no
+q1440.exec.zeros.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	no error=1392 hInstApp=5 process=no
+q1440.exec.zeros.ShellExecuteExW	OK	0x00000000	-	no error=1223 hInstApp=5 process=no BOX [C:\Users\RUNNER~1\AppData\Local\Temp\q1440_5276_214906\p10_2.exe/OK/]
+q1440.exec.zeros.ShellExecuteW	OK	0x00000000	-	no error=1392 value=5 process=no
+q1440.exec.zeros.CreateProcessW	OK	0x00000000	-	no error=1392 process=no
+q1440.exec.zeros.WinExec	OK	0x00000000	-	no error=1392 value=0 process=no
+q1440.exec.text.ShellExecuteExW.NO_UI	OK	0x00000000	-	no error=216 hInstApp=5 process=no
+q1440.exec.text.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	no error=216 hInstApp=5 process=no
+q1440.exec.text.ShellExecuteExW	OK	0x00000000	-	does not come back in 6 s boxes=0 []
+q1440.exec.text.ShellExecuteW	OK	0x00000000	-	no error=216 value=5 process=no
+q1440.exec.text.CreateProcessW	OK	0x00000000	-	no error=216 process=no
+q1440.exec.text.WinExec	OK	0x00000000	-	no error=216 value=0 process=no
+q1440.exec.cut.ShellExecuteExW.NO_UI	OK	0x00000000	-	no error=193 hInstApp=5 process=no
+q1440.exec.cut.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	no error=193 hInstApp=5 process=no
+q1440.exec.cut.ShellExecuteExW	OK	0x00000000	-	does not come back in 6 s boxes=0 []
+q1440.exec.cut.ShellExecuteW	OK	0x00000000	-	no error=193 value=5 process=no
+q1440.exec.cut.CreateProcessW	OK	0x00000000	-	no error=193 process=no
+q1440.exec.cut.WinExec	OK	0x00000000	-	no error=193 value=11 process=no
+q1440.exec.unknown_subsystem.ShellExecuteExW.NO_UI	OK	0x00000000	-	no error=129 hInstApp=5 process=no
+q1440.exec.unknown_subsystem.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	no error=129 hInstApp=5 process=no
+q1440.exec.unknown_subsystem.ShellExecuteExW	OK	0x00000000	-	no error=1223 hInstApp=5 process=no BOX [C:\Users\RUNNER~1\AppData\Local\Temp\q1440_5276_214906\p13_2.exe/OK/]
+q1440.exec.unknown_subsystem.ShellExecuteW	OK	0x00000000	-	no error=129 value=5 process=no
+q1440.exec.unknown_subsystem.CreateProcessW	OK	0x00000000	-	no error=129 process=no
+q1440.exec.unknown_subsystem.WinExec	OK	0x00000000	-	no error=129 value=0 process=no
+q1440.exec.machine_0.ShellExecuteExW.NO_UI	OK	0x00000000	-	no error=193 hInstApp=5 process=no
+q1440.exec.machine_0.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	no error=193 hInstApp=5 process=no
+q1440.exec.machine_0.ShellExecuteExW	OK	0x00000000	-	does not come back in 6 s boxes=0 []
+q1440.exec.machine_0.ShellExecuteW	OK	0x00000000	-	no error=193 value=5 process=no
+q1440.exec.machine_0.CreateProcessW	OK	0x00000000	-	no error=193 process=no
+q1440.exec.machine_0.WinExec	OK	0x00000000	-	no error=193 value=11 process=no
+q1440.exec.a_folder.exe.ShellExecuteExW.NO_UI	OK	0x00000000	-	yes error=0 hInstApp=42 process=no
+q1440.exec.a_folder.exe.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	yes error=0 hInstApp=42 process=no
+q1440.exec.a_folder.exe.ShellExecuteExW	OK	0x00000000	-	yes error=0 hInstApp=42 process=no
+q1440.exec.a_folder.exe.ShellExecuteW	OK	0x00000000	-	yes error=0 value=42 process=no
+q1440.exec.a_folder.exe.CreateProcessW	OK	0x00000000	-	no error=5 process=no
+q1440.exec.a_folder.exe.WinExec	OK	0x00000000	-	no error=5 value=0 process=no
+q1440.exec.two_bytes_MZ.ShellExecuteExW.NO_UI	OK	0x00000000	-	no error=216 hInstApp=5 process=no
+q1440.exec.two_bytes_MZ.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	no error=216 hInstApp=5 process=no
+q1440.exec.two_bytes_MZ.ShellExecuteExW	OK	0x00000000	-	does not come back in 6 s boxes=0 []
+q1440.exec.two_bytes_MZ.ShellExecuteW	OK	0x00000000	-	no error=216 value=5 process=no
+q1440.exec.two_bytes_MZ.CreateProcessW	OK	0x00000000	-	no error=216 process=no
+q1440.exec.two_bytes_MZ.WinExec	OK	0x00000000	-	no error=216 value=0 process=no
+q1440.exec.com_file.ShellExecuteExW.NO_UI	OK	0x00000000	-	no error=216 hInstApp=5 process=no
+q1440.exec.com_file.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	no error=216 hInstApp=5 process=no
+q1440.exec.com_file.ShellExecuteExW	OK	0x00000000	-	does not come back in 6 s boxes=0 []
+q1440.exec.com_file.ShellExecuteW	OK	0x00000000	-	no error=216 value=5 process=no
+q1440.exec.com_file.CreateProcessW	OK	0x00000000	-	no error=216 process=no
+q1440.exec.com_file.WinExec	OK	0x00000000	-	no error=216 value=0 process=no
+q1440.exec.missing_text_file.ShellExecuteExW.NO_UI	OK	0x00000000	-	no error=2 hInstApp=2 process=no
+q1440.exec.missing_text_file.ShellExecuteExW.NO_UI.NOASYNC	OK	0x00000000	-	no error=2 hInstApp=2 process=no
+q1440.exec.missing_text_file.ShellExecuteExW	OK	0x00000000	-	no error=1223 hInstApp=2 process=no BOX [C:\Users\RUNNER~1\AppData\Local\Temp\q1440_5276_214906\p18_2.txt/OK/]
+q1440.exec.missing_text_file.ShellExecuteW	OK	0x00000000	-	no error=2 value=2 process=no
+q1440.exec.missing_text_file.CreateProcessW	OK	0x00000000	-	no error=2 process=no
+q1440.exec.missing_text_file.WinExec	OK	0x00000000	-	no error=2 value=2 process=no
+q1440.exec.no_program_for_the_type.ShellExecuteExW.NO_UI	TIMEOUT	-	-	-
+q1440.exec.end	TIMEOUT	-	-	the group's time is over
+q1440.del.del_p_star.y_y_n	OK	0x00000000	-	exit=0 [@\a.txt, Delete (Y/N)? y~|@\b.txt, Delete (Y/N)? y~|] there: sub(0) | sub there: c.txt(1) d.txt(1)
+q1440.del.del_p_star.n	OK	0x00000000	-	exit=0 [@\a.txt, Delete (Y/N)? n~|@\b.txt, Delete (Y/N)? ~|] there: a.txt(1) b.txt(1) sub(0) | sub there: c.txt(1) d.txt(1)
+q1440.del.del_p_star.y_y_y_y	OK	0x00000000	-	exit=0 [@\a.txt, Delete (Y/N)? y~|@\b.txt, Delete (Y/N)? y~|] there: sub(0) | sub there: c.txt(1) d.txt(1)
+q1440.del.del_p_star.nothing	OK	0x00000000	-	exit=0 [@\a.txt, Delete (Y/N)? ~|@\b.txt, Delete (Y/N)? ~|] there: a.txt(1) b.txt(1) sub(0) | sub there: c.txt(1) d.txt(1)
+q1440.del.del_p_folder.y_y_n	OK	0x00000000	-	exit=0 [@\sub\c.txt, Delete (Y/N)? y~|@\sub\d.txt, Delete (Y/N)? y~|] there: a.txt(1) b.txt(1) sub(0) | sub there:
+q1440.del.del_p_folder.n	OK	0x00000000	-	exit=0 [@\sub\c.txt, Delete (Y/N)? n~|@\sub\d.txt, Delete (Y/N)? ~|] there: a.txt(1) b.txt(1) sub(0) | sub there: c.txt(1) d.txt(1)
+q1440.del.del_p_folder.n_y_y	OK	0x00000000	-	exit=0 [@\sub\c.txt, Delete (Y/N)? n~|@\sub\d.txt, Delete (Y/N)? y~|] there: a.txt(1) b.txt(1) sub(0) | sub there: c.txt(1)
+q1440.del.del_p_txt_only.y_n	OK	0x00000000	-	exit=0 [@\a.txt, Delete (Y/N)? y~|@\b.txt, Delete (Y/N)? n~|] there: b.txt(1) sub(0) | sub there: c.txt(1) d.txt(1)
+q1440.del.del_p_q_star.y_n	OK	0x00000000	-	exit=0 [@\a.txt, Delete (Y/N)? y~|@\b.txt, Delete (Y/N)? n~|] there: b.txt(1) sub(0) | sub there: c.txt(1) d.txt(1)
+q1440.del.del_p_one.y	OK	0x00000000	-	exit=0 [@\a.txt, Delete (Y/N)? y~|] there: b.txt(1) sub(0) | sub there: c.txt(1) d.txt(1)
+q1440.del.del_p_one.other_then_y	OK	0x00000000	-	exit=0 [@\a.txt, Delete (Y/N)? x~|@\a.txt, Delete (Y/N)? y~|] there: b.txt(1) sub(0) | sub there: c.txt(1) d.txt(1)
+q1440.del.del_p_one.yes	OK	0x00000000	-	exit=0 [@\a.txt, Delete (Y/N)? yes~|] there: b.txt(1) sub(0) | sub there: c.txt(1) d.txt(1)
+q1440.del.del_star.n	OK	0x00000000	-	exit=1 [@\*.*, Are you sure (Y/N)? n~|] there: a.txt(1) b.txt(1) sub(0) | sub there: c.txt(1) d.txt(1)
+q1440.del.del_star.y	OK	0x00000000	-	exit=0 [@\*.*, Are you sure (Y/N)? y~|] there: sub(0) | sub there: c.txt(1) d.txt(1)
+q1440.del.del_star.other_then_y	OK	0x00000000	-	exit=0 [@\*.*, Are you sure (Y/N)? x~|@\*.*, Are you sure (Y/N)? y~|] there: sub(0) | sub there: c.txt(1) d.txt(1)
+q1440.del.del_folder.y	OK	0x00000000	-	exit=0 [@\sub\*, Are you sure (Y/N)? y~|] there: a.txt(1) b.txt(1) sub(0) | sub there:
+q1440.del.del_folder.n	OK	0x00000000	-	exit=1 [@\sub\*, Are you sure (Y/N)? n~|] there: a.txt(1) b.txt(1) sub(0) | sub there: c.txt(1) d.txt(1)
+q1440.del.del_p_s_star.y_x4	OK	0x00000000	-	exit=0 [@\a.txt, Delete (Y/N)? y~|Deleted file - @\a.txt~|@\b.txt, Delete (Y/N)? y~|Deleted file - @\b.txt~|@\sub\c.txt, Delete (Y/N)? y~|Deleted file - @\sub\c.txt~|@\sub\d.txt, Delete (Y/N)? y~|Deleted file - @\sub\d.txt~|] there: sub(0) | sub there:
+q1440.del.del_p_star_of_folder.y_n_y	OK	0x00000000	-	exit=0 [@\sub\c.txt, Delete (Y/N)? y~|@\sub\d.txt, Delete (Y/N)? n~|] there: a.txt(1) b.txt(1) sub(0) | sub there: d.txt(1)
+q1440.del.del_dot.y	OK	0x00000000	-	exit=0 [@\*, Are you sure (Y/N)? y~|] there: sub(0) | sub there: c.txt(1) d.txt(1)
+q1440.del.del_p_readonly.y	OK	0x00000000	-	exit=0 [@\r.txt, Delete (Y/N)? y~|@\r.txt~|Access is denied.~|] there: a.txt(1) b.txt(1) r.txt(1) sub(0) | sub there: c.txt(1) d.txt(1)
+q1440.del.del_p_f_readonly.y	OK	0x00000000	-	exit=0 [@\r.txt, Delete (Y/N)? y~|] there: a.txt(1) b.txt(1) sub(0) | sub there: c.txt(1) d.txt(1)
+q1440.del.end	INFO	-	-	starts=1
+q1440.newitem.over_a_file.NO_UI	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x (2).txt(0) x.txt(7) content=[content] attributes=20
+q1440.newitem.over_a_file.NO_UI.RENAMEONCOLLISION	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x (2).txt(0) x.txt(7) content=[content] attributes=20
+q1440.newitem.over_a_file.NO_UI.KEEPNEWERFILE	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x (2).txt(0) x.txt(7) content=[content] attributes=20
+q1440.newitem.over_a_file.SILENT.NOERRORUI.NOCONFIRMATION	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x (2).txt(0) x.txt(7) content=[content] attributes=20
+q1440.newitem.over_a_file.NO_UI.bit30	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x (2).txt(0) x.txt(7) content=[content] attributes=20
+q1440.newitem.over_a_hidden_file.NO_UI	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x (2).txt(0) x.txt(7) content=[content] attributes=2
+q1440.newitem.over_a_hidden_file.NO_UI.RENAMEONCOLLISION	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x (2).txt(0) x.txt(7) content=[content] attributes=2
+q1440.newitem.over_a_hidden_file.NO_UI.KEEPNEWERFILE	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x (2).txt(0) x.txt(7) content=[content] attributes=2
+q1440.newitem.over_a_hidden_file.SILENT.NOERRORUI.NOCONFIRMATION	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x (2).txt(0) x.txt(7) content=[content] attributes=2
+q1440.newitem.over_a_hidden_file.NO_UI.bit30	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x (2).txt(0) x.txt(7) content=[content] attributes=2
+q1440.newitem.a_folder_over_a_folder.NO_UI	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x (2).txt(0) x.txt(0)
+q1440.newitem.a_folder_over_a_folder.NO_UI.RENAMEONCOLLISION	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x (2).txt(0) x.txt(0)
+q1440.newitem.a_folder_over_a_folder.NO_UI.KEEPNEWERFILE	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x (2).txt(0) x.txt(0)
+q1440.newitem.a_folder_over_a_folder.SILENT.NOERRORUI.NOCONFIRMATION	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x (2).txt(0) x.txt(0)
+q1440.newitem.a_folder_over_a_folder.NO_UI.bit30	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x (2).txt(0) x.txt(0)
+q1440.newitem.nothing_there.NO_UI	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x.txt(0) content=[] attributes=20
+q1440.newitem.nothing_there.NO_UI.RENAMEONCOLLISION	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x.txt(0) content=[] attributes=20
+q1440.newitem.nothing_there.NO_UI.KEEPNEWERFILE	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x.txt(0) content=[] attributes=20
+q1440.newitem.nothing_there.SILENT.NOERRORUI.NOCONFIRMATION	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x.txt(0) content=[] attributes=20
+q1440.newitem.nothing_there.NO_UI.bit30	OK	0x00000000	-	flags=0 NewItem=0 Perform=0 aborted=0 there: x.txt(0) content=[] attributes=20
+q1440.newitem.end	INFO	-	-	starts=1

@@ -1,0 +1,438 @@
+#oracle v2 suite=q1440small ptr=8 groups=9
+q1440.notwait.CreateFileMappingW.NtWaitForSingleObject	OK	0xC0000022	-	-
+q1440.notwait.CreateFileMappingW.NtWaitForMultipleObjects.any.after_a_set_event	OK	0xC0000022	-	-
+q1440.notwait.CreateFileMappingW.NtWaitForMultipleObjects.any.before_a_set_event	OK	0xC0000022	-	-
+q1440.notwait.CreateFileMappingW.NtWaitForMultipleObjects.all	OK	0xC0000022	-	-
+q1440.notwait.CreateFileMappingW.NtSignalAndWaitForSingleObject	OK	0xC0000022	-	the first event was set=0
+q1440.notwait.CreateFileMappingW.WaitForSingleObject	OK	4294967295	5	-
+q1440.notwait.CreateFileMappingW.WaitForSingleObjectEx	OK	4294967295	5	-
+q1440.notwait.CreateFileMappingW.WaitForMultipleObjects.any	OK	4294967295	5	-
+q1440.notwait.CreateFileMappingW.WaitForMultipleObjects.all	OK	4294967295	5	-
+q1440.notwait.CreateFileMappingW.MsgWaitForMultipleObjects	OK	4294967295	5	-
+q1440.notwait.CreateFileMappingW.SignalObjectAndWait	OK	4294967295	5	the first event was set=0
+q1440.notwait.CreateFileMappingW.named.NtWaitForSingleObject	OK	0xC0000022	-	-
+q1440.notwait.CreateFileMappingW.named.NtWaitForMultipleObjects.any.after_a_set_event	OK	0xC0000022	-	-
+q1440.notwait.CreateFileMappingW.named.NtWaitForMultipleObjects.any.before_a_set_event	OK	0xC0000022	-	-
+q1440.notwait.CreateFileMappingW.named.NtWaitForMultipleObjects.all	OK	0xC0000022	-	-
+q1440.notwait.CreateFileMappingW.named.NtSignalAndWaitForSingleObject	OK	0xC0000022	-	the first event was set=0
+q1440.notwait.CreateFileMappingW.named.WaitForSingleObject	OK	4294967295	5	-
+q1440.notwait.CreateFileMappingW.named.WaitForSingleObjectEx	OK	4294967295	5	-
+q1440.notwait.CreateFileMappingW.named.WaitForMultipleObjects.any	OK	4294967295	5	-
+q1440.notwait.CreateFileMappingW.named.WaitForMultipleObjects.all	OK	4294967295	5	-
+q1440.notwait.CreateFileMappingW.named.MsgWaitForMultipleObjects	OK	4294967295	5	-
+q1440.notwait.CreateFileMappingW.named.SignalObjectAndWait	OK	4294967295	5	the first event was set=0
+q1440.notwait.section_with_SYNCHRONIZE.NtWaitForSingleObject	OK	0x00000000	-	-
+q1440.notwait.section_with_SYNCHRONIZE.NtWaitForMultipleObjects.any.after_a_set_event	OK	0x00000000	-	-
+q1440.notwait.section_with_SYNCHRONIZE.NtWaitForMultipleObjects.any.before_a_set_event	OK	0x00000000	-	-
+q1440.notwait.section_with_SYNCHRONIZE.NtWaitForMultipleObjects.all	OK	0x00000000	-	-
+q1440.notwait.section_with_SYNCHRONIZE.NtSignalAndWaitForSingleObject	OK	0x00000000	-	the first event was set=1
+q1440.notwait.section_with_SYNCHRONIZE.WaitForSingleObject	OK	0	kept	-
+q1440.notwait.section_with_SYNCHRONIZE.WaitForSingleObjectEx	OK	0	kept	-
+q1440.notwait.section_with_SYNCHRONIZE.WaitForMultipleObjects.any	OK	0	kept	-
+q1440.notwait.section_with_SYNCHRONIZE.WaitForMultipleObjects.all	OK	0	kept	-
+q1440.notwait.section_with_SYNCHRONIZE.MsgWaitForMultipleObjects	OK	0	kept	-
+q1440.notwait.section_with_SYNCHRONIZE.SignalObjectAndWait	OK	0	kept	the first event was set=1
+q1440.notwait.registry_key.NtWaitForSingleObject	OK	0xC0000022	-	-
+q1440.notwait.registry_key.NtWaitForMultipleObjects.any.after_a_set_event	OK	0xC0000022	-	-
+q1440.notwait.registry_key.NtWaitForMultipleObjects.any.before_a_set_event	OK	0xC0000022	-	-
+q1440.notwait.registry_key.NtWaitForMultipleObjects.all	OK	0xC0000022	-	-
+q1440.notwait.registry_key.NtSignalAndWaitForSingleObject	OK	0xC0000022	-	the first event was set=0
+q1440.notwait.registry_key.WaitForSingleObject	OK	4294967295	5	-
+q1440.notwait.registry_key.WaitForSingleObjectEx	OK	4294967295	5	-
+q1440.notwait.registry_key.WaitForMultipleObjects.any	OK	4294967295	5	-
+q1440.notwait.registry_key.WaitForMultipleObjects.all	OK	4294967295	5	-
+q1440.notwait.registry_key.MsgWaitForMultipleObjects	OK	4294967295	5	-
+q1440.notwait.registry_key.SignalObjectAndWait	OK	4294967295	5	the first event was set=0
+q1440.notwait.registry_key_with_SYNCHRONIZE.NtWaitForSingleObject	OK	0	5	the object could not be made
+q1440.notwait.registry_key_with_SYNCHRONIZE.NtWaitForMultipleObjects.any.after_a_set_event	OK	0	5	the object could not be made
+q1440.notwait.registry_key_with_SYNCHRONIZE.NtWaitForMultipleObjects.any.before_a_set_event	OK	0	5	the object could not be made
+q1440.notwait.registry_key_with_SYNCHRONIZE.NtWaitForMultipleObjects.all	OK	0	5	the object could not be made
+q1440.notwait.registry_key_with_SYNCHRONIZE.NtSignalAndWaitForSingleObject	OK	0	5	the object could not be made
+q1440.notwait.registry_key_with_SYNCHRONIZE.WaitForSingleObject	OK	0	5	the object could not be made
+q1440.notwait.registry_key_with_SYNCHRONIZE.WaitForSingleObjectEx	OK	0	5	the object could not be made
+q1440.notwait.registry_key_with_SYNCHRONIZE.WaitForMultipleObjects.any	OK	0	5	the object could not be made
+q1440.notwait.registry_key_with_SYNCHRONIZE.WaitForMultipleObjects.all	OK	0	5	the object could not be made
+q1440.notwait.registry_key_with_SYNCHRONIZE.MsgWaitForMultipleObjects	OK	0	5	the object could not be made
+q1440.notwait.registry_key_with_SYNCHRONIZE.SignalObjectAndWait	OK	0	5	the object could not be made
+q1440.notwait.token.NtWaitForSingleObject	OK	0xC0000022	-	-
+q1440.notwait.token.NtWaitForMultipleObjects.any.after_a_set_event	OK	0xC0000022	-	-
+q1440.notwait.token.NtWaitForMultipleObjects.any.before_a_set_event	OK	0xC0000022	-	-
+q1440.notwait.token.NtWaitForMultipleObjects.all	OK	0xC0000022	-	-
+q1440.notwait.token.NtSignalAndWaitForSingleObject	OK	0xC0000022	-	the first event was set=0
+q1440.notwait.token.WaitForSingleObject	OK	4294967295	5	-
+q1440.notwait.token.WaitForSingleObjectEx	OK	4294967295	5	-
+q1440.notwait.token.WaitForMultipleObjects.any	OK	4294967295	5	-
+q1440.notwait.token.WaitForMultipleObjects.all	OK	4294967295	5	-
+q1440.notwait.token.MsgWaitForMultipleObjects	OK	4294967295	5	-
+q1440.notwait.token.SignalObjectAndWait	OK	4294967295	5	the first event was set=0
+q1440.notwait.event_without_SYNCHRONIZE.NtWaitForSingleObject	OK	0xC0000022	-	-
+q1440.notwait.event_without_SYNCHRONIZE.NtWaitForMultipleObjects.any.after_a_set_event	OK	0xC0000022	-	-
+q1440.notwait.event_without_SYNCHRONIZE.NtWaitForMultipleObjects.any.before_a_set_event	OK	0xC0000022	-	-
+q1440.notwait.event_without_SYNCHRONIZE.NtWaitForMultipleObjects.all	OK	0xC0000022	-	-
+q1440.notwait.event_without_SYNCHRONIZE.NtSignalAndWaitForSingleObject	OK	0xC0000022	-	the first event was set=0
+q1440.notwait.event_without_SYNCHRONIZE.WaitForSingleObject	OK	4294967295	5	-
+q1440.notwait.event_without_SYNCHRONIZE.WaitForSingleObjectEx	OK	4294967295	5	-
+q1440.notwait.event_without_SYNCHRONIZE.WaitForMultipleObjects.any	OK	4294967295	5	-
+q1440.notwait.event_without_SYNCHRONIZE.WaitForMultipleObjects.all	OK	4294967295	5	-
+q1440.notwait.event_without_SYNCHRONIZE.MsgWaitForMultipleObjects	OK	4294967295	5	-
+q1440.notwait.event_without_SYNCHRONIZE.SignalObjectAndWait	OK	4294967295	5	the first event was set=0
+q1440.notwait.event.NtWaitForSingleObject	OK	0x00000000	-	-
+q1440.notwait.event.NtWaitForMultipleObjects.any.after_a_set_event	OK	0x00000000	-	-
+q1440.notwait.event.NtWaitForMultipleObjects.any.before_a_set_event	OK	0x00000000	-	-
+q1440.notwait.event.NtWaitForMultipleObjects.all	OK	0xC0000030	-	-
+q1440.notwait.event.NtSignalAndWaitForSingleObject	OK	0x00000000	-	the first event was set=1
+q1440.notwait.event.WaitForSingleObject	OK	0	kept	-
+q1440.notwait.event.WaitForSingleObjectEx	OK	0	kept	-
+q1440.notwait.event.WaitForMultipleObjects.any	OK	0	kept	-
+q1440.notwait.event.WaitForMultipleObjects.all	OK	4294967295	87	-
+q1440.notwait.event.MsgWaitForMultipleObjects	OK	0	kept	-
+q1440.notwait.event.SignalObjectAndWait	OK	0	kept	the first event was set=1
+q1440.notwait.end	INFO	-	-	starts=1
+q1440.token.NtOpenProcessToken.own_process	OK	0x00000000	-	handle=written
+q1440.token.NtOpenProcessToken.own_process.impossible_access	OK	0xC0000022	-	handle=untouched
+q1440.token.NtOpenProcessToken.own_thread	OK	0xC0000024	-	handle=untouched
+q1440.token.NtOpenProcessToken.real_process_handle	OK	0x00000000	-	handle=written
+q1440.token.NtOpenProcessToken.real_thread_handle	OK	0xC0000024	-	handle=untouched
+q1440.token.NtOpenProcessToken.event	OK	0xC0000024	-	handle=untouched
+q1440.token.NtOpenProcessToken.0x7770	OK	0xC0000008	-	handle=untouched
+q1440.token.NtOpenProcessToken.NULL	OK	0xC0000008	-	handle=untouched
+q1440.token.NtOpenProcessToken.process_handle_without_query	OK	0xC0000022	-	handle=untouched
+q1440.token.NtOpenProcessTokenEx.own_process	OK	0x00000000	-	handle=written
+q1440.token.NtOpenProcessTokenEx.own_process.impossible_access	OK	0xC0000022	-	handle=untouched
+q1440.token.NtOpenProcessTokenEx.own_thread	OK	0xC0000024	-	handle=untouched
+q1440.token.NtOpenProcessTokenEx.real_process_handle	OK	0x00000000	-	handle=written
+q1440.token.NtOpenProcessTokenEx.real_thread_handle	OK	0xC0000024	-	handle=untouched
+q1440.token.NtOpenProcessTokenEx.event	OK	0xC0000024	-	handle=untouched
+q1440.token.NtOpenProcessTokenEx.0x7770	OK	0xC0000008	-	handle=untouched
+q1440.token.NtOpenProcessTokenEx.NULL	OK	0xC0000008	-	handle=untouched
+q1440.token.NtOpenProcessTokenEx.process_handle_without_query	OK	0xC0000022	-	handle=untouched
+q1440.token.NtOpenThreadToken.own_process	OK	0xC0000024	-	handle=untouched
+q1440.token.NtOpenThreadToken.own_thread	OK	0xC000007C	-	handle=untouched
+q1440.token.NtOpenThreadToken.own_thread.impossible_access	OK	0xC000007C	-	handle=untouched
+q1440.token.NtOpenThreadToken.real_process_handle	OK	0xC0000024	-	handle=untouched
+q1440.token.NtOpenThreadToken.real_thread_handle	OK	0xC000007C	-	handle=untouched
+q1440.token.NtOpenThreadToken.event	OK	0xC0000024	-	handle=untouched
+q1440.token.NtOpenThreadToken.0x7770	OK	0xC0000008	-	handle=untouched
+q1440.token.NtOpenThreadToken.NULL	OK	0xC0000008	-	handle=untouched
+q1440.token.NtOpenThreadToken.process_handle_without_query	OK	0xC0000024	-	handle=untouched
+q1440.token.NtOpenThreadTokenEx.own_process	OK	0xC0000024	-	handle=untouched
+q1440.token.NtOpenThreadTokenEx.own_thread	OK	0xC000007C	-	handle=untouched
+q1440.token.NtOpenThreadTokenEx.own_thread.impossible_access	OK	0xC000007C	-	handle=untouched
+q1440.token.NtOpenThreadTokenEx.real_process_handle	OK	0xC0000024	-	handle=untouched
+q1440.token.NtOpenThreadTokenEx.real_thread_handle	OK	0xC000007C	-	handle=untouched
+q1440.token.NtOpenThreadTokenEx.event	OK	0xC0000024	-	handle=untouched
+q1440.token.NtOpenThreadTokenEx.0x7770	OK	0xC0000008	-	handle=untouched
+q1440.token.NtOpenThreadTokenEx.NULL	OK	0xC0000008	-	handle=untouched
+q1440.token.NtOpenThreadTokenEx.process_handle_without_query	OK	0xC0000024	-	handle=untouched
+q1440.token.OpenProcessToken.own_process	OK	1	kept	handle=written
+q1440.token.OpenProcessToken.own_process.impossible_access	OK	0	5	handle=untouched
+q1440.token.OpenProcessToken.own_thread	OK	0	6	handle=untouched
+q1440.token.OpenProcessToken.real_process_handle	OK	1	kept	handle=written
+q1440.token.OpenProcessToken.real_thread_handle	OK	0	6	handle=untouched
+q1440.token.OpenProcessToken.event	OK	0	6	handle=untouched
+q1440.token.OpenProcessToken.0x7770	OK	0	6	handle=untouched
+q1440.token.OpenProcessToken.NULL	OK	0	6	handle=untouched
+q1440.token.OpenProcessToken.process_handle_without_query	OK	0	5	handle=untouched
+q1440.token.OpenThreadToken.own_process	OK	0	6	handle=untouched
+q1440.token.OpenThreadToken.own_thread	OK	0	1008	handle=untouched
+q1440.token.OpenThreadToken.own_thread.impossible_access	OK	0	1008	handle=untouched
+q1440.token.OpenThreadToken.real_process_handle	OK	0	6	handle=untouched
+q1440.token.OpenThreadToken.real_thread_handle	OK	0	1008	handle=untouched
+q1440.token.OpenThreadToken.event	OK	0	6	handle=untouched
+q1440.token.OpenThreadToken.0x7770	OK	0	6	handle=untouched
+q1440.token.OpenThreadToken.NULL	OK	0	6	handle=untouched
+q1440.token.OpenThreadToken.process_handle_without_query	OK	0	6	handle=untouched
+q1440.token.end	INFO	-	-	starts=1
+q1440.stock.exports	INFO	-	-	NtGdiGetStockObject=0
+q1440.stock.GetStockObject.-1	OK	0	kept	-
+q1440.stock.GetStockObject.0	OK	1	kept	handle=00900010 the_same_again=1 type=2 GetObjectW(NULL)=16 GetObjectW=16 bytes=00000000FFFFFF000000000000000000 GetObjectA=16
+q1440.stock.GetStockObject.1	OK	1	kept	handle=00900014 the_same_again=1 type=2 GetObjectW(NULL)=16 GetObjectW=16 bytes=00000000C0C0C0000000000000000000 GetObjectA=16
+q1440.stock.GetStockObject.2	OK	1	kept	handle=00900012 the_same_again=1 type=2 GetObjectW(NULL)=16 GetObjectW=16 bytes=00000000808080000000000000000000 GetObjectA=16
+q1440.stock.GetStockObject.3	OK	1	kept	handle=00900013 the_same_again=1 type=2 GetObjectW(NULL)=16 GetObjectW=16 bytes=00000000404040000000000000000000 GetObjectA=16
+q1440.stock.GetStockObject.4	OK	1	kept	handle=00900011 the_same_again=1 type=2 GetObjectW(NULL)=16 GetObjectW=16 bytes=00000000000000000000000000000000 GetObjectA=16
+q1440.stock.GetStockObject.5	OK	1	kept	handle=00900015 the_same_again=1 type=2 GetObjectW(NULL)=16 GetObjectW=16 bytes=01000000000000000000000000000000 GetObjectA=16
+q1440.stock.GetStockObject.6	OK	1	kept	handle=00B00018 the_same_again=1 type=1 GetObjectW(NULL)=16 GetObjectW=16 bytes=000000000000000000000000FFFFFF00 GetObjectA=16
+q1440.stock.GetStockObject.7	OK	1	kept	handle=00B00017 the_same_again=1 type=1 GetObjectW(NULL)=16 GetObjectW=16 bytes=00000000000000000000000000000000 GetObjectA=16
+q1440.stock.GetStockObject.8	OK	1	kept	handle=00B00016 the_same_again=1 type=1 GetObjectW(NULL)=16 GetObjectW=16 bytes=05000000010000000000000000000000 GetObjectA=16
+q1440.stock.GetStockObject.9	OK	0	kept	-
+q1440.stock.GetStockObject.10	OK	1	kept	handle=018A06C4 the_same_again=1 type=6 GetObjectW(NULL)=92 GetObjectW=356 GetObjectA=260
+q1440.stock.GetStockObject.11	OK	1	kept	handle=008A0024 the_same_again=1 type=6 GetObjectW(NULL)=92 GetObjectW=356 GetObjectA=260
+q1440.stock.GetStockObject.12	OK	1	kept	handle=008A0023 the_same_again=1 type=6 GetObjectW(NULL)=92 GetObjectW=356 GetObjectA=260
+q1440.stock.GetStockObject.13	OK	1	kept	handle=008A06C7 the_same_again=1 type=6 GetObjectW(NULL)=92 GetObjectW=356 GetObjectA=260
+q1440.stock.GetStockObject.14	OK	1	kept	handle=008A0022 the_same_again=1 type=6 GetObjectW(NULL)=92 GetObjectW=356 GetObjectA=260
+q1440.stock.GetStockObject.15	OK	1	kept	handle=0088000B the_same_again=1 type=5 GetObjectW(NULL)=2 GetObjectW=2 bytes=1400 GetObjectA=2
+q1440.stock.GetStockObject.16	OK	1	kept	handle=018A06C5 the_same_again=1 type=6 GetObjectW(NULL)=92 GetObjectW=356 GetObjectA=260
+q1440.stock.GetStockObject.17	OK	1	kept	handle=018A06C3 the_same_again=1 type=6 GetObjectW(NULL)=92 GetObjectW=356 GetObjectA=260
+q1440.stock.GetStockObject.18	OK	1	kept	handle=0190001C the_same_again=1 type=2 GetObjectW(NULL)=16 GetObjectW=16 bytes=00000000FFFFFF000000000000000000 GetObjectA=16
+q1440.stock.GetStockObject.19	OK	1	kept	handle=00B00019 the_same_again=1 type=1 GetObjectW(NULL)=16 GetObjectW=16 bytes=00000000000000000000000000000000 GetObjectA=16
+q1440.stock.GetStockObject.20	OK	1	kept	handle=0089001F the_same_again=1 type=14 GetObjectW(NULL)=0 error=122 GetObjectW=0 error=122 GetObjectA=0 GetLogColorSpaceW=1 size=588 type=73524742 intent=4 SelectObject=the_same the_new_DC's_colour_space=GetStockObject(20) its_bitmap=GetStockObject(21) DeleteObject=1 type_afterwards=14
+q1440.stock.GetStockObject.21	OK	1	kept	handle=0085000F the_same_again=1 type=7 GetObjectW(NULL)=32 GetObjectW=32 bytes=0000000001000000010000000200000001000100000000000000000000000000 GetObjectA=32 GetLogColorSpaceW=0 size=1 type=2 intent=65537 SelectObject=the_same the_new_DC's_colour_space=GetStockObject(20) its_bitmap=GetStockObject(21) DeleteObject=1 type_afterwards=7
+q1440.stock.GetStockObject.22	OK	0	kept	-
+q1440.stock.GetStockObject.23	OK	0	kept	-
+q1440.stock.GetStockObject.24	OK	0	kept	-
+q1440.stock.GetStockObject.25	OK	0	kept	-
+q1440.stock.GetStockObject.26	OK	0	kept	-
+q1440.stock.GetStockObject.27	OK	0	kept	-
+q1440.stock.GetStockObject.28	OK	0	kept	-
+q1440.stock.GetStockObject.29	OK	0	kept	-
+q1440.stock.GetStockObject.30	OK	0	kept	-
+q1440.stock.GetStockObject.31	OK	0	kept	-
+q1440.stock.GetStockObject.32	OK	0	kept	-
+q1440.stock.end	INFO	-	-	starts=1
+q1440.msi.as_in_the_test.text_1.MsiQueryFeatureStateExA	OK	0	0	state=1
+q1440.msi.as_in_the_test.text_1.MsiQueryFeatureStateA	OK	-6	0	-
+q1440.msi.as_in_the_test.text_1.MsiUseFeatureExA	OK	-6	0	-
+q1440.msi.as_in_the_test.text_1.MsiUseFeatureExA.NODETECT	OK	-2	kept	-
+q1440.msi.as_in_the_test.text_1.MsiQueryProductStateA	OK	1	0	-
+q1440.msi.as_in_the_test.text_empty.MsiQueryFeatureStateExA	OK	0	kept	state=1
+q1440.msi.as_in_the_test.text_empty.MsiQueryFeatureStateA	OK	3	0	-
+q1440.msi.as_in_the_test.text_empty.MsiUseFeatureExA	OK	3	0	-
+q1440.msi.as_in_the_test.text_empty.MsiUseFeatureExA.NODETECT	OK	-2	kept	-
+q1440.msi.as_in_the_test.text_empty.MsiQueryProductStateA	OK	1	0	-
+q1440.msi.as_in_the_test.value_missing.MsiQueryFeatureStateExA	OK	0	kept	state=1
+q1440.msi.as_in_the_test.value_missing.MsiQueryFeatureStateA	OK	1	0	-
+q1440.msi.as_in_the_test.value_missing.MsiUseFeatureExA	OK	1	0	-
+q1440.msi.as_in_the_test.value_missing.MsiUseFeatureExA.NODETECT	OK	-2	kept	-
+q1440.msi.as_in_the_test.value_missing.MsiQueryProductStateA	OK	1	0	-
+q1440.msi.as_in_the_test.text_19_characters.MsiQueryFeatureStateExA	OK	0	kept	state=1
+q1440.msi.as_in_the_test.text_19_characters.MsiQueryFeatureStateA	OK	-6	0	-
+q1440.msi.as_in_the_test.text_19_characters.MsiUseFeatureExA	OK	-6	0	-
+q1440.msi.as_in_the_test.text_19_characters.MsiUseFeatureExA.NODETECT	OK	-2	kept	-
+q1440.msi.as_in_the_test.text_19_characters.MsiQueryProductStateA	OK	1	0	-
+q1440.msi.as_in_the_test.text_20_characters.MsiQueryFeatureStateExA	OK	0	kept	state=1
+q1440.msi.as_in_the_test.text_20_characters.MsiQueryFeatureStateA	OK	1	0	-
+q1440.msi.as_in_the_test.text_20_characters.MsiUseFeatureExA	OK	1	0	-
+q1440.msi.as_in_the_test.text_20_characters.MsiUseFeatureExA.NODETECT	OK	-2	kept	-
+q1440.msi.as_in_the_test.text_20_characters.MsiQueryProductStateA	OK	1	0	-
+q1440.msi.as_in_the_test.text_21_characters.MsiQueryFeatureStateExA	OK	0	kept	state=1
+q1440.msi.as_in_the_test.text_21_characters.MsiQueryFeatureStateA	OK	1	0	-
+q1440.msi.as_in_the_test.text_21_characters.MsiUseFeatureExA	OK	1	0	-
+q1440.msi.as_in_the_test.text_21_characters.MsiUseFeatureExA.NODETECT	OK	-2	kept	-
+q1440.msi.as_in_the_test.text_21_characters.MsiQueryProductStateA	OK	1	0	-
+q1440.msi.as_in_the_test.text_1.no_value_in_Classes.MsiQueryFeatureStateExA	OK	1606	kept	state=-1
+q1440.msi.as_in_the_test.text_1.no_value_in_Classes.MsiQueryFeatureStateA	OK	-1	0	-
+q1440.msi.as_in_the_test.text_1.no_value_in_Classes.MsiUseFeatureExA	OK	-1	0	-
+q1440.msi.as_in_the_test.text_1.no_value_in_Classes.MsiUseFeatureExA.NODETECT	OK	-2	kept	-
+q1440.msi.as_in_the_test.text_1.no_value_in_Classes.MsiQueryProductStateA	OK	1	0	-
+q1440.msi.WindowsInstaller_1.text_1.MsiQueryFeatureStateExA	OK	0	kept	state=1
+q1440.msi.WindowsInstaller_1.text_1.MsiQueryFeatureStateA	OK	-6	0	-
+q1440.msi.WindowsInstaller_1.text_1.MsiUseFeatureExA	OK	-6	0	-
+q1440.msi.WindowsInstaller_1.text_1.MsiUseFeatureExA.NODETECT	OK	-2	kept	-
+q1440.msi.WindowsInstaller_1.text_1.MsiQueryProductStateA	OK	5	0	-
+q1440.msi.WindowsInstaller_1.text_empty.MsiQueryFeatureStateExA	OK	0	kept	state=1
+q1440.msi.WindowsInstaller_1.text_empty.MsiQueryFeatureStateA	OK	3	0	-
+q1440.msi.WindowsInstaller_1.text_empty.MsiUseFeatureExA	OK	3	0	-
+q1440.msi.WindowsInstaller_1.text_empty.MsiUseFeatureExA.NODETECT	OK	-2	kept	-
+q1440.msi.WindowsInstaller_1.text_empty.MsiQueryProductStateA	OK	5	0	-
+q1440.msi.WindowsInstaller_1.value_missing.MsiQueryFeatureStateExA	OK	0	kept	state=1
+q1440.msi.WindowsInstaller_1.value_missing.MsiQueryFeatureStateA	OK	1	0	-
+q1440.msi.WindowsInstaller_1.value_missing.MsiUseFeatureExA	OK	1	0	-
+q1440.msi.WindowsInstaller_1.value_missing.MsiUseFeatureExA.NODETECT	OK	-2	kept	-
+q1440.msi.WindowsInstaller_1.value_missing.MsiQueryProductStateA	OK	5	0	-
+q1440.msi.WindowsInstaller_1.text_19_characters.MsiQueryFeatureStateExA	OK	0	kept	state=1
+q1440.msi.WindowsInstaller_1.text_19_characters.MsiQueryFeatureStateA	OK	-6	0	-
+q1440.msi.WindowsInstaller_1.text_19_characters.MsiUseFeatureExA	OK	-6	0	-
+q1440.msi.WindowsInstaller_1.text_19_characters.MsiUseFeatureExA.NODETECT	OK	-2	kept	-
+q1440.msi.WindowsInstaller_1.text_19_characters.MsiQueryProductStateA	OK	5	0	-
+q1440.msi.WindowsInstaller_1.text_20_characters.MsiQueryFeatureStateExA	OK	0	kept	state=1
+q1440.msi.WindowsInstaller_1.text_20_characters.MsiQueryFeatureStateA	OK	1	0	-
+q1440.msi.WindowsInstaller_1.text_20_characters.MsiUseFeatureExA	OK	1	0	-
+q1440.msi.WindowsInstaller_1.text_20_characters.MsiUseFeatureExA.NODETECT	OK	-2	kept	-
+q1440.msi.WindowsInstaller_1.text_20_characters.MsiQueryProductStateA	OK	5	0	-
+q1440.msi.WindowsInstaller_1.text_21_characters.MsiQueryFeatureStateExA	OK	0	kept	state=1
+q1440.msi.WindowsInstaller_1.text_21_characters.MsiQueryFeatureStateA	OK	1	0	-
+q1440.msi.WindowsInstaller_1.text_21_characters.MsiUseFeatureExA	OK	1	0	-
+q1440.msi.WindowsInstaller_1.text_21_characters.MsiUseFeatureExA.NODETECT	OK	-2	kept	-
+q1440.msi.WindowsInstaller_1.text_21_characters.MsiQueryProductStateA	OK	5	0	-
+q1440.msi.WindowsInstaller_1.text_1.no_value_in_Classes.MsiQueryFeatureStateExA	OK	1606	kept	state=-1
+q1440.msi.WindowsInstaller_1.text_1.no_value_in_Classes.MsiQueryFeatureStateA	OK	-1	0	-
+q1440.msi.WindowsInstaller_1.text_1.no_value_in_Classes.MsiUseFeatureExA	OK	-1	0	-
+q1440.msi.WindowsInstaller_1.text_1.no_value_in_Classes.MsiUseFeatureExA.NODETECT	OK	-2	kept	-
+q1440.msi.WindowsInstaller_1.text_1.no_value_in_Classes.MsiQueryProductStateA	OK	5	0	-
+q1440.msi.no_such_product.MsiQueryFeatureStateExA.context_1	OK	1605	0	state=-99
+q1440.msi.no_such_product.MsiQueryFeatureStateExA.context_2	OK	1605	0	state=-99
+q1440.msi.no_such_product.MsiQueryFeatureStateExA.context_4	OK	1605	kept	state=-99
+q1440.msi.end	INFO	-	-	starts=1
+q1440.bitmap.S1S1	OK	0	kept	Sleep flags_1{count=1 bitmap=10} Sleep flags_1{count=2 bitmap=10}
+q1440.bitmap.S11S1	OK	0	kept	Sleep flags_1{count=1 bitmap=10} flags_1{count=1 bitmap=0} Sleep flags_1{count=2 bitmap=10}
+q1440.bitmap.S0123	OK	0	kept	Sleep flags_0{count=untouched bitmap=0} flags_1{count=1 bitmap=10} flags_2{count=untouched bitmap=0} flags_3{count=1 bitmap=0}
+q1440.bitmap.S3210	OK	0	kept	Sleep flags_3{count=1 bitmap=10} flags_2{count=untouched bitmap=0} flags_1{count=1 bitmap=0} flags_0{count=untouched bitmap=0}
+q1440.bitmap.S2S1	OK	0	kept	Sleep flags_2{count=untouched bitmap=0} Sleep flags_1{count=2 bitmap=10}
+q1440.bitmap.S0S1	OK	0	kept	Sleep flags_0{count=untouched bitmap=0} Sleep flags_1{count=2 bitmap=10}
+q1440.bitmap.SS11	OK	0	kept	Sleep Sleep flags_1{count=2 bitmap=10} flags_1{count=2 bitmap=0}
+q1440.bitmap.Y11	OK	0	kept	SwitchToThread flags_1{count=0 bitmap=0} flags_1{count=0 bitmap=0}
+q1440.bitmap.11	OK	0	kept	flags_1{count=0 bitmap=0} flags_1{count=0 bitmap=0}
+q1440.bitmap.E1S1	OK	0	kept	wait_2_ms flags_1{count=1 bitmap=40} Sleep flags_1{count=2 bitmap=10}
+q1440.bitmap.end	INFO	-	-	starts=1
+q1440.proflines.Enable.output_NULL	EXC:C0000005	-	-	-
+q1440.proflines.Enable.output_1234h	EXC:C0000005	-	-	-
+q1440.proflines.Enable.process_handle	OK	6	kept	handle=NULL
+q1440.proflines.Enable.own_thread_handle_with_access_40	OK	5	kept	handle=NULL
+q1440.proflines.Enable.own_thread_handle_with_access_800	OK	5	kept	handle=NULL
+q1440.proflines.Enable.own_thread_handle_with_access_20	OK	0	kept	handle=written
+q1440.proflines.Enable.own_thread_handle_with_access_400	OK	5	kept	handle=NULL
+q1440.proflines.Enable.own_thread_handle_with_access_8	OK	5	kept	handle=NULL
+q1440.proflines.Enable.own_thread_handle_with_access_60	OK	0	kept	handle=written
+q1440.proflines.Query.output_NULL	OK	998	kept	-
+q1440.proflines.Query.output_1234h	OK	998	kept	-
+q1440.proflines.Query.handle_with_THREAD_QUERY_INFORMATION	OK	0	kept	value=1
+q1440.proflines.Read.version_2	OK	87	kept	CycleTime=0
+q1440.proflines.Read.version_0	OK	87	kept	CycleTime=0
+q1440.proflines.Read.size_16	OK	1784	kept	CycleTime=0
+q1440.proflines.Read.size_287	OK	1784	kept	CycleTime=0
+q1440.proflines.Read.size_289	OK	1784	kept	CycleTime=0
+q1440.proflines.Read.flags_8	OK	87	kept	CycleTime=0
+q1440.proflines.Read.flags_4	OK	87	kept	CycleTime=0
+q1440.proflines.Read.flags_FFFFFFFF	OK	87	kept	CycleTime=0
+q1440.proflines.Read.size_0.flags_8	OK	1784	kept	CycleTime=0
+q1440.proflines.Read.output_1234h	EXC:C0000005	-	-	CycleTime=0
+q1440.proflines.Read.after_Enable_with_flags_0_counters_1	OK	0	kept	CycleTime=more ContextSwitchCount=0 HwCountersCount=0 Hw0=0 Hw1=0 [again: CycleTime=more_than_before HwCountersCount=0]
+q1440.proflines.Read.after_Enable_with_flags_1_counters_5	OK	0	kept	CycleTime=more ContextSwitchCount=0 HwCountersCount=0 Hw0=0 Hw1=0 [again: CycleTime=more_than_before HwCountersCount=0]
+q1440.proflines.Disable.after_SetHandleInformation_PROTECT_FROM_CLOSE	OK	0	kept	SetHandleInformation=0 error=6 Query afterwards=0
+q1440.proflines.end	INFO	-	-	starts=24
+q1440.remote.CreateRemoteThread.ExitProcess_7.running	OK	12	kept	return=1 x12 last_error(0:kept)=0 x12 handle(0:NULL,1:untouched,2:written)=2 x12 thread's_process(1:the_target,0:none)=1 x12 thread_exit=00000007 x12 process_exit=00000007 x12
+q1440.remote.CreateRemoteThread.ExitProcess_7.created_suspended	OK	12	kept	return=1 x12 last_error(0:kept)=0 x12 handle(0:NULL,1:untouched,2:written)=2 x12 thread's_process(1:the_target,0:none)=1 x12 thread_exit=00000007 x12 process_exit=00000007 x12
+q1440.remote.CreateRemoteThread.TerminateProcess_-1.running	OK	12	kept	return=1 x12 last_error(0:kept)=0 x12 handle(0:NULL,1:untouched,2:written)=2 x12 thread's_process(1:the_target,0:none)=1 x12 thread_exit=B8CB26D0 x12 process_exit=B8CB26D0 x12
+q1440.remote.CreateRemoteThread.TerminateProcess_-1.created_suspended	OK	12	kept	return=1 x12 last_error(0:kept)=0 x12 handle(0:NULL,1:untouched,2:written)=2 x12 thread's_process(1:the_target,0:none)=1 x12 thread_exit=B8CB26D0 x12 process_exit=B8CB26D0 x12
+q1440.remote.CreateRemoteThread.ExitThread_7.running	OK	12	kept	return=1 x12 last_error(0:kept)=0 x12 handle(0:NULL,1:untouched,2:written)=2 x12 thread's_process(1:the_target,0:none)=1 x12 thread_exit=00000007 x12 process_wait_30_ms=00000102 x12
+q1440.remote.CreateRemoteThread.ExitThread_7.created_suspended	OK	12	kept	return=1 x12 last_error(0:kept)=0 x12 handle(0:NULL,1:untouched,2:written)=2 x12 thread's_process(1:the_target,0:none)=1 x12 thread_exit=00000007 x12 process_wait_30_ms=00000102 x12
+q1440.remote.RtlCreateUserThread.ExitProcess_7.running	OK	5	kept	return=00000000 x5 handle(0:NULL,1:untouched,2:written)=2 x5 thread's_process(1:the_target,0:none)=1 x5 thread_exit=00000007 x5 process_exit=00000007 x5
+q1440.remote.RtlCreateUserThread.ExitProcess_7.created_suspended	OK	5	kept	return=00000000 x5 handle(0:NULL,1:untouched,2:written)=2 x5 thread's_process(1:the_target,0:none)=1 x5 thread_exit=00000007 x5 process_exit=00000007 x5
+q1440.remote.RtlCreateUserThread.TerminateProcess_-1.running	OK	5	kept	return=00000000 x5 handle(0:NULL,1:untouched,2:written)=2 x5 thread's_process(1:the_target,0:none)=1 x5 thread_exit=B8CB26D0 x5 process_exit=B8CB26D0 x5
+q1440.remote.RtlCreateUserThread.TerminateProcess_-1.created_suspended	OK	5	kept	return=00000000 x5 handle(0:NULL,1:untouched,2:written)=2 x5 thread's_process(1:the_target,0:none)=1 x5 thread_exit=B8CB26D0 x5 process_exit=B8CB26D0 x5
+q1440.remote.NtCreateThreadEx.ExitProcess_7.running	OK	5	kept	return=00000000 x5 handle(0:NULL,1:untouched,2:written)=2 x5 thread's_process(1:the_target,0:none)=1 x5 thread_exit=00000007 x5 process_exit=00000007 x5
+q1440.remote.NtCreateThreadEx.ExitProcess_7.created_suspended	OK	5	kept	return=00000000 x5 handle(0:NULL,1:untouched,2:written)=2 x5 thread's_process(1:the_target,0:none)=1 x5 thread_exit=00000007 x5 process_exit=00000007 x5
+q1440.remote.NtCreateThreadEx.TerminateProcess_-1.running	OK	5	kept	return=00000000 x5 handle(0:NULL,1:untouched,2:written)=2 x5 thread's_process(1:the_target,0:none)=1 x5 thread_exit=B8CB26D0 x5 process_exit=B8CB26D0 x5
+q1440.remote.NtCreateThreadEx.TerminateProcess_-1.created_suspended	OK	5	kept	return=00000000 x5 handle(0:NULL,1:untouched,2:written)=2 x5 thread's_process(1:the_target,0:none)=1 x5 thread_exit=B8CB26D0 x5 process_exit=B8CB26D0 x5
+q1440.remote.end	INFO	-	-	starts=15
+q1440.resume.NtResumeProcess.ends_as_soon_as_it_runs	OK	12	kept	status=00000000 x12 process_exit=3 x12
+q1440.resume.NtSuspendProcess.ends_as_soon_as_it_runs	OK	1	kept	ResumeThread afterwards=2 status=00000000 x1
+q1440.resume.NtResumeProcess.has_ended	OK	1	kept	ResumeThread afterwards=0 status=C000010A x1
+q1440.resume.NtSuspendProcess.has_ended	OK	1	kept	ResumeThread afterwards=0 status=C000010A x1
+q1440.resume.NtResumeProcess.runs	OK	1	kept	ResumeThread afterwards=0 status=00000000 x1
+q1440.resume.NtSuspendProcess.runs	OK	1	kept	ResumeThread afterwards=1 status=00000000 x1
+q1440.resume.NtResumeProcess.suspended_twice	OK	1	kept	ResumeThread afterwards=1 status=00000000 x1
+q1440.resume.NtSuspendProcess.suspended_twice	OK	1	kept	ResumeThread afterwards=3 status=00000000 x1
+q1440.resume.NtResumeProcess.handle_without_SUSPEND_RESUME	OK	1	kept	ResumeThread afterwards=1 status=C0000022 x1
+q1440.resume.NtSuspendProcess.handle_without_SUSPEND_RESUME	OK	1	kept	ResumeThread afterwards=1 status=C0000022 x1
+q1440.resume.NtResumeProcess.bad_handle	OK	1	kept	ResumeThread afterwards=1 status=C0000008 x1
+q1440.resume.NtSuspendProcess.bad_handle	OK	1	kept	ResumeThread afterwards=1 status=C0000008 x1
+q1440.resume.end	INFO	-	-	starts=13
+q1440.rtlprofile.exports	INFO	-	-	1111 sizeof=288
+q1440.rtlprofile.own_thread.flags_0.counters_0	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_0.counters_0.disabled_twice	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0] disable_again=C0000302 [disabled again: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_0.counters_1	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_0.counters_1.disabled_twice	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0] disable_again=C0000302 [disabled again: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_0.counters_F	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_0.counters_FFFF	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_0.counters_10000	OK	0xC00000F1	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_0.counters_8000000000000000	OK	0xC00000F1	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_1.counters_0	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=1 WaitReasonBitMap=10 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=1 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_1.counters_0.disabled_twice	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=1 WaitReasonBitMap=10 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=1 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0] disable_again=C0000302 [disabled again: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_1.counters_1	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=1 WaitReasonBitMap=10 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=1 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_1.counters_1.disabled_twice	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=1 WaitReasonBitMap=10 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=1 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0] disable_again=C0000302 [disabled again: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_1.counters_F	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=1 WaitReasonBitMap=10 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=1 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_1.counters_FFFF	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=1 WaitReasonBitMap=10 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=1 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_1.counters_10000	OK	0xC00000F1	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_1.counters_8000000000000000	OK	0xC00000F1	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_2.counters_0	OK	0xC00000F0	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_2.counters_0.disabled_twice	OK	0xC00000F0	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.own_thread.flags_2.counters_1	OK	0xC00000F0	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_2.counters_1.disabled_twice	OK	0xC00000F0	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.own_thread.flags_2.counters_F	OK	0xC00000F0	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_2.counters_FFFF	OK	0xC00000F0	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_2.counters_10000	OK	0xC00000F0	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_2.counters_8000000000000000	OK	0xC00000F0	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_FFFFFFFF.counters_0	OK	0xC00000F0	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_FFFFFFFF.counters_0.disabled_twice	OK	0xC00000F0	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.own_thread.flags_FFFFFFFF.counters_1	OK	0xC00000F0	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_FFFFFFFF.counters_1.disabled_twice	OK	0xC00000F0	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.own_thread.flags_FFFFFFFF.counters_F	OK	0xC00000F0	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_FFFFFFFF.counters_FFFF	OK	0xC00000F0	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_FFFFFFFF.counters_10000	OK	0xC00000F0	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.own_thread.flags_FFFFFFFF.counters_8000000000000000	OK	0xC00000F0	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.own_thread.real_handle.flags_0.counters_0	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0]
+q1440.rtlprofile.own_thread.real_handle.flags_0.counters_0.disabled_twice	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0] disable_again=C0000302 [disabled again: query=00000000,0]
+q1440.rtlprofile.own_thread.real_handle.flags_0.counters_1	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0]
+q1440.rtlprofile.own_thread.real_handle.flags_0.counters_1.disabled_twice	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0] disable_again=C0000302 [disabled again: query=00000000,0]
+q1440.rtlprofile.own_thread.real_handle.flags_0.counters_F	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=0 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0]
+q1440.rtlprofile.own_thread.real_handle.flags_0.counters_10000	OK	0xC00000F1	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.own_thread.real_handle.flags_1.counters_0	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=1 WaitReasonBitMap=10 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=1 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0]
+q1440.rtlprofile.own_thread.real_handle.flags_1.counters_0.disabled_twice	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=1 WaitReasonBitMap=10 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=1 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0] disable_again=C0000302 [disabled again: query=00000000,0]
+q1440.rtlprofile.own_thread.real_handle.flags_1.counters_1	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=1 WaitReasonBitMap=10 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=1 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0]
+q1440.rtlprofile.own_thread.real_handle.flags_1.counters_1.disabled_twice	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=1 WaitReasonBitMap=10 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=1 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0] disable_again=C0000302 [disabled again: query=00000000,0]
+q1440.rtlprofile.own_thread.real_handle.flags_1.counters_F	OK	0x00000000	-	[before: query=00000000,0] handle=written; [enabled: query=00000000,1] {flags_0: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_1: read=00000000 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=1 WaitReasonBitMap=10 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_2: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3: read=00000000 Size=120 Version=1 HwCountersCount=0 ContextSwitchCount=1 WaitReasonBitMap=0 CycleTime=more RetryCount=0 Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=27} {flags_3,Size_and_Version_not_set: read=C0000206 untouched} enable_again=C0000303,handle=untouched disable=00000000 [disabled: query=00000000,0]
+q1440.rtlprofile.own_thread.real_handle.flags_1.counters_10000	OK	0xC00000F1	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.another_thread.flags_0.counters_0	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.another_thread.flags_0.counters_0.disabled_twice	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.another_thread.flags_0.counters_1	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.another_thread.flags_0.counters_1.disabled_twice	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.another_thread.flags_0.counters_F	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.another_thread.flags_0.counters_10000	OK	0xC00000F1	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.another_thread.flags_1.counters_0	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.another_thread.flags_1.counters_0.disabled_twice	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.another_thread.flags_1.counters_1	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.another_thread.flags_1.counters_1.disabled_twice	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.another_thread.flags_1.counters_F	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.another_thread.flags_1.counters_10000	OK	0xC00000F1	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.another_thread.suspended.flags_0.counters_0	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.another_thread.suspended.flags_0.counters_0.disabled_twice	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.another_thread.suspended.flags_0.counters_1	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.another_thread.suspended.flags_0.counters_1.disabled_twice	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.another_thread.suspended.flags_0.counters_F	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.another_thread.suspended.flags_0.counters_10000	OK	0xC00000F1	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.another_thread.suspended.flags_1.counters_0	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.another_thread.suspended.flags_1.counters_0.disabled_twice	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.another_thread.suspended.flags_1.counters_1	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.another_thread.suspended.flags_1.counters_1.disabled_twice	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.another_thread.suspended.flags_1.counters_F	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.another_thread.suspended.flags_1.counters_10000	OK	0xC00000F1	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.another_thread.QUERY_LIMITED_handle.flags_0.counters_0	OK	0xC0000022	-	[before: query=C0000022,CC] handle=untouched; [enabled: query=C0000022,CC]
+q1440.rtlprofile.another_thread.QUERY_LIMITED_handle.flags_0.counters_0.disabled_twice	OK	0xC0000022	-	[before: query=C0000022,CC] handle=untouched; [enabled: query=C0000022,CC] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.another_thread.QUERY_LIMITED_handle.flags_0.counters_1	OK	0xC0000022	-	[before: query=C0000022,CC] handle=untouched; [enabled: query=C0000022,CC]
+q1440.rtlprofile.another_thread.QUERY_LIMITED_handle.flags_0.counters_1.disabled_twice	OK	0xC0000022	-	[before: query=C0000022,CC] handle=untouched; [enabled: query=C0000022,CC] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.another_thread.QUERY_LIMITED_handle.flags_0.counters_F	OK	0xC0000022	-	[before: query=C0000022,CC] handle=untouched; [enabled: query=C0000022,CC]
+q1440.rtlprofile.another_thread.QUERY_LIMITED_handle.flags_0.counters_10000	OK	0xC00000F1	-	[before: query=C0000022,CC] handle=untouched; [enabled: query=C0000022,CC]
+q1440.rtlprofile.another_thread.QUERY_LIMITED_handle.flags_1.counters_0	OK	0xC0000022	-	[before: query=C0000022,CC] handle=untouched; [enabled: query=C0000022,CC]
+q1440.rtlprofile.another_thread.QUERY_LIMITED_handle.flags_1.counters_0.disabled_twice	OK	0xC0000022	-	[before: query=C0000022,CC] handle=untouched; [enabled: query=C0000022,CC] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.another_thread.QUERY_LIMITED_handle.flags_1.counters_1	OK	0xC0000022	-	[before: query=C0000022,CC] handle=untouched; [enabled: query=C0000022,CC]
+q1440.rtlprofile.another_thread.QUERY_LIMITED_handle.flags_1.counters_1.disabled_twice	OK	0xC0000022	-	[before: query=C0000022,CC] handle=untouched; [enabled: query=C0000022,CC] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.another_thread.QUERY_LIMITED_handle.flags_1.counters_F	OK	0xC0000022	-	[before: query=C0000022,CC] handle=untouched; [enabled: query=C0000022,CC]
+q1440.rtlprofile.another_thread.QUERY_LIMITED_handle.flags_1.counters_10000	OK	0xC00000F1	-	[before: query=C0000022,CC] handle=untouched; [enabled: query=C0000022,CC]
+q1440.rtlprofile.thread_of_another_process.flags_0.counters_0	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.thread_of_another_process.flags_0.counters_0.disabled_twice	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.thread_of_another_process.flags_0.counters_1	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.thread_of_another_process.flags_0.counters_1.disabled_twice	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.thread_of_another_process.flags_0.counters_F	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.thread_of_another_process.flags_0.counters_10000	OK	0xC00000F1	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.thread_of_another_process.flags_1.counters_0	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.thread_of_another_process.flags_1.counters_0.disabled_twice	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.thread_of_another_process.flags_1.counters_1	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.thread_of_another_process.flags_1.counters_1.disabled_twice	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.thread_of_another_process.flags_1.counters_F	OK	0xC00000BB	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.thread_of_another_process.flags_1.counters_10000	OK	0xC00000F1	-	[before: query=00000000,0] handle=untouched; [enabled: query=00000000,0]
+q1440.rtlprofile.NULL_thread.flags_0.counters_0	OK	0xC0000008	-	[before: query=C0000008,CC] handle=untouched; [enabled: query=C0000008,CC]
+q1440.rtlprofile.NULL_thread.flags_0.counters_0.disabled_twice	OK	0xC0000008	-	[before: query=C0000008,CC] handle=untouched; [enabled: query=C0000008,CC] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.NULL_thread.flags_0.counters_1	OK	0xC0000008	-	[before: query=C0000008,CC] handle=untouched; [enabled: query=C0000008,CC]
+q1440.rtlprofile.NULL_thread.flags_0.counters_1.disabled_twice	OK	0xC0000008	-	[before: query=C0000008,CC] handle=untouched; [enabled: query=C0000008,CC] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.NULL_thread.flags_0.counters_F	OK	0xC0000008	-	[before: query=C0000008,CC] handle=untouched; [enabled: query=C0000008,CC]
+q1440.rtlprofile.NULL_thread.flags_0.counters_10000	OK	0xC00000F1	-	[before: query=C0000008,CC] handle=untouched; [enabled: query=C0000008,CC]
+q1440.rtlprofile.NULL_thread.flags_1.counters_0	OK	0xC0000008	-	[before: query=C0000008,CC] handle=untouched; [enabled: query=C0000008,CC]
+q1440.rtlprofile.NULL_thread.flags_1.counters_0.disabled_twice	OK	0xC0000008	-	[before: query=C0000008,CC] handle=untouched; [enabled: query=C0000008,CC] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.NULL_thread.flags_1.counters_1	OK	0xC0000008	-	[before: query=C0000008,CC] handle=untouched; [enabled: query=C0000008,CC]
+q1440.rtlprofile.NULL_thread.flags_1.counters_1.disabled_twice	OK	0xC0000008	-	[before: query=C0000008,CC] handle=untouched; [enabled: query=C0000008,CC] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.NULL_thread.flags_1.counters_F	OK	0xC0000008	-	[before: query=C0000008,CC] handle=untouched; [enabled: query=C0000008,CC]
+q1440.rtlprofile.NULL_thread.flags_1.counters_10000	OK	0xC00000F1	-	[before: query=C0000008,CC] handle=untouched; [enabled: query=C0000008,CC]
+q1440.rtlprofile.event_as_thread.flags_0.counters_0	OK	0xC0000024	-	[before: query=C0000024,CC] handle=untouched; [enabled: query=C0000024,CC]
+q1440.rtlprofile.event_as_thread.flags_0.counters_0.disabled_twice	OK	0xC0000024	-	[before: query=C0000024,CC] handle=untouched; [enabled: query=C0000024,CC] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.event_as_thread.flags_0.counters_1	OK	0xC0000024	-	[before: query=C0000024,CC] handle=untouched; [enabled: query=C0000024,CC]
+q1440.rtlprofile.event_as_thread.flags_0.counters_1.disabled_twice	OK	0xC0000024	-	[before: query=C0000024,CC] handle=untouched; [enabled: query=C0000024,CC] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.event_as_thread.flags_0.counters_F	OK	0xC0000024	-	[before: query=C0000024,CC] handle=untouched; [enabled: query=C0000024,CC]
+q1440.rtlprofile.event_as_thread.flags_0.counters_10000	OK	0xC00000F1	-	[before: query=C0000024,CC] handle=untouched; [enabled: query=C0000024,CC]
+q1440.rtlprofile.event_as_thread.flags_1.counters_0	OK	0xC0000024	-	[before: query=C0000024,CC] handle=untouched; [enabled: query=C0000024,CC]
+q1440.rtlprofile.event_as_thread.flags_1.counters_0.disabled_twice	OK	0xC0000024	-	[before: query=C0000024,CC] handle=untouched; [enabled: query=C0000024,CC] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.event_as_thread.flags_1.counters_1	OK	0xC0000024	-	[before: query=C0000024,CC] handle=untouched; [enabled: query=C0000024,CC]
+q1440.rtlprofile.event_as_thread.flags_1.counters_1.disabled_twice	OK	0xC0000024	-	[before: query=C0000024,CC] handle=untouched; [enabled: query=C0000024,CC] disable_NULL=C0000005 {flags_1: read=EXC:C0000005 Size=120 Version=1 HwCountersCount=untouched ContextSwitchCount=untouched WaitReasonBitMap=0 CycleTime=untouched RetryCount=untouched Reserved=untouched Hw0.Type=untouched Hw0.Value=untouched last_byte_written=15}
+q1440.rtlprofile.event_as_thread.flags_1.counters_F	OK	0xC0000024	-	[before: query=C0000024,CC] handle=untouched; [enabled: query=C0000024,CC]
+q1440.rtlprofile.event_as_thread.flags_1.counters_10000	OK	0xC00000F1	-	[before: query=C0000024,CC] handle=untouched; [enabled: query=C0000024,CC]
+q1440.rtlprofile.end	INFO	-	-	starts=37

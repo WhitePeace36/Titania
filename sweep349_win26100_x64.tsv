@@ -1,0 +1,47 @@
+#oracle v2 suite=q1440redir ptr=8 groups=2
+q1440.query.empty_folder.class_1	OK	0x00000000	-	 00000000(. ..) 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.empty_folder.class_12_one_at_a_time	OK	0x00000000	-	 00000000(.) 00000000(..) 80000006 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)
+q1440.query.empty_folder.class_12_with_a_mask	OK	0x00000000	-	 00000000(. ..) 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_removed_before_the_first_call.class_1	OK	0x00000000	-	removed=1: 00000000(. ..) 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_removed_before_the_first_call.class_12_one_at_a_time	OK	0x00000000	-	removed=1: 00000000(.) 00000000(..) 80000006 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)
+q1440.query.folder_removed_before_the_first_call.class_12_with_a_mask	OK	0x00000000	-	removed=1: 00000000(. ..) 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_removed_after_the_first_call.class_1	OK	0x00000000	-	 00000000(. ..) {removed=1} 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_removed_after_the_first_call.class_12_one_at_a_time	OK	0x00000000	-	 00000000(.) {removed=1} 00000000(..) 80000006 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)
+q1440.query.folder_removed_after_the_first_call.class_12_with_a_mask	OK	0x00000000	-	 00000000(. ..) {removed=1} 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_removed_after_the_last_name.class_1	OK	0x00000000	-	 00000000(. ..) 80000006 {removed=1} 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_removed_after_the_last_name.class_12_one_at_a_time	OK	0x00000000	-	 00000000(.) 00000000(..) 80000006 {removed=1} 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)
+q1440.query.folder_removed_after_the_last_name.class_12_with_a_mask	OK	0x00000000	-	 00000000(. ..) 80000006 {removed=1} 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_deleted_without_POSIX_semantics.class_1	OK	0x00000000	-	 00000000(. ..) {deleted=00000000} 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_deleted_without_POSIX_semantics.class_12_one_at_a_time	OK	0x00000000	-	 00000000(.) {deleted=00000000} 00000000(..) 80000006 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)
+q1440.query.folder_deleted_without_POSIX_semantics.class_12_with_a_mask	OK	0x00000000	-	 00000000(. ..) {deleted=00000000} 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_with_files.removed_after_the_first_name.class_1	OK	0x00000000	-	 00000000(. .. f1 f2) {removed=1} 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_with_files.removed_after_the_first_name.class_12_one_at_a_time	OK	0x00000000	-	 00000000(.) {removed=1} 00000000(..) 80000006 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)
+q1440.query.folder_with_files.removed_after_the_first_name.class_12_with_a_mask	OK	0x00000000	-	 00000000(. .. f1 f2) {removed=1} 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_renamed_after_the_first_name.class_1	OK	0x00000000	-	 00000000(. .. f1 f2) {renamed=1} 80000006 80000006 80000006 80000006; restart: 00000000(. .. f1 f2) 80000006
+q1440.query.folder_renamed_after_the_first_name.class_12_one_at_a_time	OK	0x00000000	-	 00000000(.) {renamed=1} 00000000(..) 00000000(f1) 00000000(f2) 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)
+q1440.query.folder_renamed_after_the_first_name.class_12_with_a_mask	OK	0x00000000	-	 00000000(. .. f1 f2) {renamed=1} 80000006 80000006 80000006 80000006; restart: 00000000(. .. f1 f2) 80000006
+q1440.query.a_file.class_1	OK	0x00000000	-	 C000000D C000000D C000000D C000000D C000000D; restart: C000000D C000000D
+q1440.query.a_file.class_12_one_at_a_time	OK	0x00000000	-	 C000000D C000000D C000000D C000000D C000000D C000000D C000000D; restart: C000000D C000000D
+q1440.query.a_file.class_12_with_a_mask	OK	0x00000000	-	 C000000D C000000D C000000D C000000D C000000D; restart: C000000D C000000D
+q1440.query.link_to_a_file.opened_as_itself.class_1	OK	0x00000000	-	 C000000D C000000D C000000D C000000D C000000D; restart: C000000D C000000D
+q1440.query.link_to_a_file.opened_as_itself.class_12_one_at_a_time	OK	0x00000000	-	 C000000D C000000D C000000D C000000D C000000D C000000D C000000D; restart: C000000D C000000D
+q1440.query.link_to_a_file.opened_as_itself.class_12_with_a_mask	OK	0x00000000	-	 C000000D C000000D C000000D C000000D C000000D; restart: C000000D C000000D
+q1440.query.link_to_a_folder.opened_as_itself.class_1	OK	0x00000000	-	 00000000(. ..) 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.link_to_a_folder.opened_as_itself.class_12_one_at_a_time	OK	0x00000000	-	 00000000(.) 00000000(..) 80000006 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)
+q1440.query.link_to_a_folder.opened_as_itself.class_12_with_a_mask	OK	0x00000000	-	 00000000(. ..) 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.junction.opened_as_itself.class_1	OK	0x00000000	-	 00000000(. ..) 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.junction.opened_as_itself.class_12_one_at_a_time	OK	0x00000000	-	 00000000(.) 00000000(..) 80000006 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)
+q1440.query.junction.opened_as_itself.class_12_with_a_mask	OK	0x00000000	-	 00000000(. ..) 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.link_to_nothing.opened_as_itself.class_1	OK	0x00000000	-	 C000000D C000000D C000000D C000000D C000000D; restart: C000000D C000000D
+q1440.query.link_to_nothing.opened_as_itself.class_12_one_at_a_time	OK	0x00000000	-	 C000000D C000000D C000000D C000000D C000000D C000000D C000000D; restart: C000000D C000000D
+q1440.query.link_to_nothing.opened_as_itself.class_12_with_a_mask	OK	0x00000000	-	 C000000D C000000D C000000D C000000D C000000D; restart: C000000D C000000D
+q1440.query.folder_with_files.no_match.class_1	OK	0x00000000	-	 C000000F 80000006 80000006 80000006 80000006; restart: 80000006 80000006
+q1440.query.folder_with_files.no_match.class_12_one_at_a_time	OK	0x00000000	-	 C000000F 80000006 80000006 80000006 80000006 80000006 80000006; restart: 80000006 80000006
+q1440.query.folder_with_files.no_match.class_12_with_a_mask	OK	0x00000000	-	 C000000F 80000006 80000006 80000006 80000006; restart: 80000006 80000006
+q1440.query.folder_with_files.no_match_then_restart.class_1	OK	0x00000000	-	 C000000F 80000006 80000006 80000006 80000006; restart: 00000000(f1 f2) 80000006
+q1440.query.folder_with_files.no_match_then_restart.class_12_one_at_a_time	OK	0x00000000	-	 C000000F 80000006 80000006 80000006 80000006 80000006 80000006; restart: 00000000(f1) 00000000(f2)
+q1440.query.folder_with_files.no_match_then_restart.class_12_with_a_mask	OK	0x00000000	-	 C000000F 80000006 80000006 80000006 80000006; restart: 00000000(f1 f2) 80000006
+q1440.query.FindNextFile.folder_removed_after_the_first_name	OK	0x00000000	-	first=. removed=1 .. FALSE/18 FALSE/18 FALSE/18 FALSE/18
+q1440.query.FindNextFile.folder_removed_after_the_first_name.files_too	OK	0x00000000	-	first=. removed=1 .. FALSE/18 FALSE/18 FALSE/18 FALSE/18
+q1440.query.end	INFO	-	-	starts=1
+q1440.root.end	INFO	-	-	starts=1

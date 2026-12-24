@@ -1,0 +1,8 @@
+#oracle v2 suite=q1440cnt29 ptr=4 groups=1
+q1440.count.class2.Event	OK	0x00000000	-	status=0 more_than_my_own=yes | 300 of my own: objects+300 handles+300 | 900 of another process: objects+900 handles+900 | after its end: objects+0 handles+0
+q1440.count.class2.Mutant	OK	0x00000000	-	status=0 more_than_my_own=yes | 300 of my own: objects+300 handles+300 | 900 of another process: objects+900 handles+900 | after its end: objects+0 handles+0
+q1440.count.class2.Semaphore	OK	0x00000000	-	status=0 more_than_my_own=yes | 300 of my own: objects+300 handles+300 | 900 of another process: objects+900 handles+900 | after its end: objects+0 handles+0
+q1440.count.class3.Event	OK	0x00000000	-	status=0 more_than_my_own=yes | 300 of my own: objects+300 handles+300 | 900 of another process: objects+900 handles+900 | after its end: objects+0 handles+0
+q1440.count.class3.Mutant	OK	0x00000000	-	status=0 more_than_my_own=yes | 300 of my own: objects+300 handles+300 | 900 of another process: objects+900 handles+900 | after its end: objects+0 handles+0
+q1440.count.class3.Semaphore	OK	0x00000000	-	status=0 more_than_my_own=yes | 300 of my own: objects+300 handles+300 | 900 of another process: objects+900 handles+900 | after its end: objects+0 handles+0
+q1440.count.end	INFO	-	-	starts=1

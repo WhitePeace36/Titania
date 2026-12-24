@@ -1,0 +1,430 @@
+#oracle v2 suite=q1440num2 ptr=8 groups=8
+q1440.math.msvcrt.sqrt(-1,0)	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 sse=00
+q1440.math.msvcrt.sqrt(-1,0).__setusermatherr	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 matherr=1(type 1, sqrt) | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 matherr=1(type 1, sqrt) sse=00
+q1440.math.msvcrt.log(0,0)	OK	0x00000000	-	masked: no exception result=FFF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C000008E(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF0000000000000 errno=34 sse=00
+q1440.math.msvcrt.log(-1,0)	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 sse=00
+q1440.math.msvcrt.log(-1,0).__setusermatherr	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 matherr=1(type 1, log) | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 matherr=1(type 1, log) sse=00
+q1440.math.msvcrt.log10(0,0)	OK	0x00000000	-	masked: no exception result=FFF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C000008E(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF0000000000000 errno=34 sse=00
+q1440.math.msvcrt.exp(1000,0)	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C0000091(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 sse=00
+q1440.math.msvcrt.exp(1000,0).__setusermatherr	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 matherr=1(type 3, exp) | IE_ZE_OE_open: EXC:C0000091(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 matherr=1(type 3, exp) sse=00
+q1440.math.msvcrt.exp(-1000,0)	OK	0x00000000	-	masked: no exception result=0000000000000000 errno=77 | IE_ZE_OE_open: no exception result=0000000000000000 errno=77 sse=30
+q1440.math.msvcrt.acos(2,0)	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 sse=00
+q1440.math.msvcrt.acos(2,0).__setusermatherr	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 matherr=1(type 1, acos) | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 matherr=1(type 1, acos) sse=00
+q1440.math.msvcrt.asin(2,0)	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 sse=00
+q1440.math.msvcrt.sinh(1000,0)	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C0000091(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 sse=00
+q1440.math.msvcrt.sinh(1000,0).__setusermatherr	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 matherr=1(type 3, sinh) | IE_ZE_OE_open: EXC:C0000091(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 matherr=1(type 3, sinh) sse=00
+q1440.math.msvcrt.cosh(1000,0)	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C0000091(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 sse=00
+q1440.math.msvcrt.sin(inf,0)	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 sse=00
+q1440.math.msvcrt.sin(inf,0).__setusermatherr	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 matherr=1(type 1, sin) | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 matherr=1(type 1, sin) sse=00
+q1440.math.msvcrt.tan(inf,0)	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 sse=00
+q1440.math.msvcrt.pow(0,-1)	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C000008E(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 sse=00
+q1440.math.msvcrt.pow(0,-1).__setusermatherr	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 matherr=1(type 2, pow) | IE_ZE_OE_open: EXC:C000008E(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 matherr=1(type 2, pow) sse=00
+q1440.math.msvcrt.pow(10,400)	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C0000091(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 sse=00
+q1440.math.msvcrt.pow(-1,0.5)	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 sse=00
+q1440.math.msvcrt.pow(-1,0.5).__setusermatherr	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 matherr=1(type 1, pow) | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 matherr=1(type 1, pow) sse=00
+q1440.math.msvcrt.pow(10,-400)	OK	0x00000000	-	masked: no exception result=0000000000000000 errno=77 | IE_ZE_OE_open: no exception result=0000000000000000 errno=77 sse=30
+q1440.math.msvcrt.fmod(1,0)	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 sse=00
+q1440.math.msvcrt.fmod(1,0).__setusermatherr	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 matherr=1(type 1, fmod) | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 matherr=1(type 1, fmod) sse=00
+q1440.math.msvcrt.atan2(0,0)	OK	0x00000000	-	masked: no exception result=0000000000000000 errno=77 | IE_ZE_OE_open: no exception result=0000000000000000 errno=77 sse=00
+q1440.math.msvcrt.ldexp(1,5000)	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C0000091(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 sse=00
+q1440.math.msvcrt.ldexp(1,5000).__setusermatherr	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 matherr=1(type 3, ldexp) | IE_ZE_OE_open: EXC:C0000091(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 matherr=1(type 3, ldexp) sse=00
+q1440.math.msvcrt._scalb(1,5000)	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C0000091(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 sse=00
+q1440.math.msvcrt._hypot(1e308,1e+308)	OK	0x00000000	-	masked: no exception result=7FE92C80954C51F5 errno=77 | IE_ZE_OE_open: no exception result=7FE92C80954C51F5 errno=77 sse=20
+q1440.math.msvcrt._hypot(1e308,1e+308).__setusermatherr	OK	0x00000000	-	masked: no exception result=7FE92C80954C51F5 errno=77 matherr=0 | IE_ZE_OE_open: no exception result=7FE92C80954C51F5 errno=77 matherr=0 sse=20
+q1440.math.msvcrt.lround(NaN,0)	SKIP:not exported	-	-	-
+q1440.math.msvcrt.lround(1e300,0)	SKIP:not exported	-	-	-
+q1440.math.msvcrt.lround(1e300,0).__setusermatherr	SKIP:not exported	-	-	-
+q1440.math.msvcrt.llround(NaN,0)	SKIP:not exported	-	-	-
+q1440.math.msvcrt.lrint(NaN,0)	SKIP:not exported	-	-	-
+q1440.math.msvcrt.lrint(NaN,0).__setusermatherr	SKIP:not exported	-	-	-
+q1440.math.msvcrt.lrint(1e300,0)	SKIP:not exported	-	-	-
+q1440.math.msvcrt.floor(NaN,0)	OK	0x00000000	-	masked: no exception result=7FF8000000000000 errno=33 | IE_ZE_OE_open: no exception result=7FF8000000000000 errno=33 sse=00
+q1440.math.msvcrt.sqrt(NaN,0)	OK	0x00000000	-	masked: no exception result=7FF8000000000000 errno=33 | IE_ZE_OE_open: no exception result=7FF8000000000000 errno=33 sse=00
+q1440.math.msvcrt.exp2(5000,0)	SKIP:not exported	-	-	-
+q1440.math.msvcrt.tgamma(0,0)	SKIP:not exported	-	-	-
+q1440.math.msvcrt.log1p(-1,0)	SKIP:not exported	-	-	-
+q1440.math.msvcrt.atanh(1,0)	SKIP:not exported	-	-	-
+q1440.math.msvcrt.cbrt(2,0)	SKIP:not exported	-	-	-
+q1440.math.msvcrt.sqrt(2,0)	OK	0x00000000	-	masked: no exception result=3FF6A09E667F3BCD errno=77 | IE_ZE_OE_open: no exception result=3FF6A09E667F3BCD errno=77 sse=20
+q1440.math.msvcrt.exp(1,0)	OK	0x00000000	-	masked: no exception result=4005BF0A8B145769 errno=77 | IE_ZE_OE_open: no exception result=4005BF0A8B145769 errno=77 sse=20
+q1440.math.end	INFO	-	-	starts=1
+q1440.math2.ucrtbase.sqrt(-1,0)	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 sse=00
+q1440.math2.ucrtbase.sqrt(-1,0).__setusermatherr	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 matherr=1(type 1, sqrt) | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 matherr=1(type 1, sqrt) sse=00
+q1440.math2.ucrtbase.log(0,0)	OK	0x00000000	-	masked: no exception result=FFF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C000008E(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF0000000000000 errno=34 sse=00
+q1440.math2.ucrtbase.log(-1,0)	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 sse=00
+q1440.math2.ucrtbase.log(-1,0).__setusermatherr	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 matherr=1(type 1, log) | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 matherr=1(type 1, log) sse=00
+q1440.math2.ucrtbase.log10(0,0)	OK	0x00000000	-	masked: no exception result=FFF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C000008E(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF0000000000000 errno=34 sse=00
+q1440.math2.ucrtbase.exp(1000,0)	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C0000091(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 sse=00
+q1440.math2.ucrtbase.exp(1000,0).__setusermatherr	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 matherr=1(type 3, exp) | IE_ZE_OE_open: EXC:C0000091(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 matherr=1(type 3, exp) sse=00
+q1440.math2.ucrtbase.exp(-1000,0)	OK	0x00000000	-	masked: no exception result=0000000000000000 errno=77 | IE_ZE_OE_open: no exception result=0000000000000000 errno=77 sse=30
+q1440.math2.ucrtbase.acos(2,0)	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 sse=00
+q1440.math2.ucrtbase.acos(2,0).__setusermatherr	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 matherr=1(type 1, acos) | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 matherr=1(type 1, acos) sse=00
+q1440.math2.ucrtbase.asin(2,0)	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 sse=00
+q1440.math2.ucrtbase.sinh(1000,0)	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C0000091(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 sse=00
+q1440.math2.ucrtbase.sinh(1000,0).__setusermatherr	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 matherr=1(type 3, sinh) | IE_ZE_OE_open: EXC:C0000091(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 matherr=1(type 3, sinh) sse=00
+q1440.math2.ucrtbase.cosh(1000,0)	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C0000091(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 sse=00
+q1440.math2.ucrtbase.sin(inf,0)	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 sse=00
+q1440.math2.ucrtbase.sin(inf,0).__setusermatherr	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 matherr=1(type 1, sin) | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 matherr=1(type 1, sin) sse=00
+q1440.math2.ucrtbase.tan(inf,0)	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=FFF8000000000000 errno=33 sse=00
+q1440.math2.ucrtbase.pow(0,-1)	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C000008E(parameters=2 first=0 flags=0 in ucrtbase.dll) result=7FF0000000000000 errno=34 sse=04
+q1440.math2.ucrtbase.pow(0,-1).__setusermatherr	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 matherr=0 | IE_ZE_OE_open: EXC:C000008E(parameters=2 first=0 flags=0 in ucrtbase.dll) result=7FF0000000000000 errno=34 matherr=0 sse=04
+q1440.math2.ucrtbase.pow(10,400)	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C0000091(parameters=2 first=0 flags=0 in ucrtbase.dll) result=7FF0000000000000 errno=34 sse=28
+q1440.math2.ucrtbase.pow(-1,0.5)	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 | IE_ZE_OE_open: EXC:C0000090(parameters=2 first=0 flags=0 in ucrtbase.dll) result=FFF8000000000000 errno=33 sse=01
+q1440.math2.ucrtbase.pow(-1,0.5).__setusermatherr	OK	0x00000000	-	masked: no exception result=FFF8000000000000 errno=33 matherr=0 | IE_ZE_OE_open: EXC:C0000090(parameters=2 first=0 flags=0 in ucrtbase.dll) result=FFF8000000000000 errno=33 matherr=0 sse=01
+q1440.math2.ucrtbase.pow(10,-400)	OK	0x00000000	-	masked: no exception result=0000000000000000 errno=34 | IE_ZE_OE_open: no exception result=0000000000000000 errno=34 sse=30
+q1440.math2.ucrtbase.fmod(1,0)	OK	0x00000000	-	masked: no exception result=7FF8000000000000 errno=33 | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF8000000000000 errno=33 sse=00
+q1440.math2.ucrtbase.fmod(1,0).__setusermatherr	OK	0x00000000	-	masked: no exception result=7FF8000000000000 errno=33 matherr=1(type 1, fmod) | IE_ZE_OE_open: EXC:C0000090(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF8000000000000 errno=33 matherr=1(type 1, fmod) sse=00
+q1440.math2.ucrtbase.atan2(0,0)	OK	0x00000000	-	masked: no exception result=0000000000000000 errno=77 | IE_ZE_OE_open: no exception result=0000000000000000 errno=77 sse=00
+q1440.math2.ucrtbase.ldexp(1,5000)	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C0000091(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 sse=00
+q1440.math2.ucrtbase.ldexp(1,5000).__setusermatherr	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 matherr=1(type 3, ldexp) | IE_ZE_OE_open: EXC:C0000091(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 matherr=1(type 3, ldexp) sse=00
+q1440.math2.ucrtbase._scalb(1,5000)	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C0000091(parameters=1 first=pointer flags=80 in kernelbase.dll) result=7FF0000000000000 errno=34 sse=00
+q1440.math2.ucrtbase._hypot(1e308,1e+308)	OK	0x00000000	-	masked: no exception result=7FE92C80954C51F5 errno=77 | IE_ZE_OE_open: no exception result=7FE92C80954C51F5 errno=77 sse=20
+q1440.math2.ucrtbase._hypot(1e308,1e+308).__setusermatherr	OK	0x00000000	-	masked: no exception result=7FE92C80954C51F5 errno=77 matherr=0 | IE_ZE_OE_open: no exception result=7FE92C80954C51F5 errno=77 matherr=0 sse=20
+q1440.math2.ucrtbase.lround(NaN,0)	OK	0x00000000	-	masked: no exception result=0 errno=33 | IE_ZE_OE_open: no exception result=0 errno=33 sse=01
+q1440.math2.ucrtbase.lround(1e300,0)	OK	0x00000000	-	masked: no exception result=0 errno=33 | IE_ZE_OE_open: no exception result=0 errno=33 sse=01
+q1440.math2.ucrtbase.lround(1e300,0).__setusermatherr	OK	0x00000000	-	masked: no exception result=0 errno=33 matherr=0 | IE_ZE_OE_open: no exception result=0 errno=33 matherr=0 sse=01
+q1440.math2.ucrtbase.llround(NaN,0)	OK	0x00000000	-	masked: no exception result=0 errno=33 | IE_ZE_OE_open: no exception result=0 errno=33 sse=01
+q1440.math2.ucrtbase.lrint(NaN,0)	OK	0x00000000	-	masked: no exception result=0 errno=33 | IE_ZE_OE_open: no exception result=0 errno=33 sse=01
+q1440.math2.ucrtbase.lrint(NaN,0).__setusermatherr	OK	0x00000000	-	masked: no exception result=0 errno=33 matherr=0 | IE_ZE_OE_open: no exception result=0 errno=33 matherr=0 sse=01
+q1440.math2.ucrtbase.lrint(1e300,0)	OK	0x00000000	-	masked: no exception result=0 errno=33 | IE_ZE_OE_open: no exception result=0 errno=33 sse=01
+q1440.math2.ucrtbase.floor(NaN,0)	OK	0x00000000	-	masked: no exception result=7FF8000000000000 errno=77 | IE_ZE_OE_open: no exception result=7FF8000000000000 errno=77 sse=00
+q1440.math2.ucrtbase.sqrt(NaN,0)	OK	0x00000000	-	masked: no exception result=7FF8000000000000 errno=77 | IE_ZE_OE_open: no exception result=7FF8000000000000 errno=77 sse=00
+q1440.math2.ucrtbase.exp2(5000,0)	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 | IE_ZE_OE_open: EXC:C0000091(parameters=2 first=0 flags=0 in ucrtbase.dll) result=7FF0000000000000 errno=34 sse=28
+q1440.math2.ucrtbase.tgamma(0,0)	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 | IE_ZE_OE_open: no exception result=7FF0000000000000 errno=34 sse=04
+q1440.math2.ucrtbase.log1p(-1,0)	OK	0x00000000	-	masked: no exception result=FFF0000000000000 errno=34 | IE_ZE_OE_open: no exception result=FFF0000000000000 errno=34 sse=04
+q1440.math2.ucrtbase.atanh(1,0)	OK	0x00000000	-	masked: no exception result=7FF0000000000000 errno=34 | IE_ZE_OE_open: no exception result=7FF0000000000000 errno=34 sse=04
+q1440.math2.ucrtbase.cbrt(2,0)	OK	0x00000000	-	masked: no exception result=3FF428A2F98D728A errno=77 | IE_ZE_OE_open: no exception result=3FF428A2F98D728A errno=77 sse=20
+q1440.math2.ucrtbase.sqrt(2,0)	OK	0x00000000	-	masked: no exception result=3FF6A09E667F3BCD errno=77 | IE_ZE_OE_open: no exception result=3FF6A09E667F3BCD errno=77 sse=20
+q1440.math2.ucrtbase.exp(1,0)	OK	0x00000000	-	masked: no exception result=4005BF0A8B145769 errno=77 | IE_ZE_OE_open: no exception result=4005BF0A8B145769 errno=77 sse=20
+q1440.math2.end	INFO	-	-	starts=1
+q1440.ole.VarR8Pow(10,400)	OK	0x00000000	-	masked: 8002000A no exception result=0000000000000000 flags=28 | IE_ZE_OE_open: 8002000A EXC:C0000091(parameters=2 first=0 flags=0 in ucrtbase.dll) result=0000000000000000 flags=28
+q1440.ole.VarR8FromStr(1e400)	OK	0x00000000	-	masked: 8002000A no exception result=0000000000000000 flags=00 | IE_ZE_OE_open: 8002000A no exception result=0000000000000000 flags=00
+q1440.ole.VarR8FromStr(1e-400)	OK	0x00000000	-	masked: 00000000 no exception result=0000000000000000 flags=00 | IE_ZE_OE_open: 00000000 no exception result=0000000000000000 flags=00
+q1440.ole.VarR4FromR8(1e60)	OK	0x00000000	-	masked: 8002000A no exception result=00000000 flags=00 | IE_ZE_OE_open: 8002000A no exception result=00000000 flags=00
+q1440.ole.VarR4FromStr(1e60)	OK	0x00000000	-	masked: 8002000A no exception result=00000000 flags=20 | IE_ZE_OE_open: 8002000A no exception result=00000000 flags=20
+q1440.ole.VarMul(1e300,1e300)	OK	0x00000000	-	masked: 8002000A no exception vt=0 flags=00 | IE_ZE_OE_open: 8002000A EXC:C0000091(parameters=2 first=0 flags=0 in oleaut32.dll) vt=0 flags=00
+q1440.ole.VarPow(10,400)	OK	0x00000000	-	masked: 8002000A no exception vt=0 flags=28 | IE_ZE_OE_open: 8002000A EXC:C0000091(parameters=2 first=0 flags=0 in ucrtbase.dll) vt=0 flags=28
+q1440.ole.VarI4FromR8(1e300)	OK	0x00000000	-	masked: 8002000A no exception result=0 flags=00 | IE_ZE_OE_open: 8002000A no exception result=0 flags=00
+q1440.ole.VarI4FromR8(NaN)	OK	0x00000000	-	masked: 8002000A no exception result=0 flags=01 | IE_ZE_OE_open: 8002000A EXC:C0000090(parameters=2 first=0 flags=0 in oleaut32.dll) result=0 flags=01
+q1440.ole.VarDecFromR8(1e300)	OK	0x00000000	-	masked: 8002000A no exception flags=00 | IE_ZE_OE_open: 8002000A no exception flags=00
+q1440.ole.VarR8Pow(0,-1)	OK	0x00000000	-	masked: 80070057 no exception result=0000000000000000 flags=00 | IE_ZE_OE_open: 80070057 no exception result=0000000000000000 flags=00
+q1440.ole.VarDiv(1,0)	OK	0x00000000	-	masked: 80020012 no exception vt=0 flags=00 | IE_ZE_OE_open: 80020012 EXC:C000008E(parameters=2 first=0 flags=0 in oleaut32.dll) vt=0 flags=00
+q1440.ole.VarR8FromStr(0.1)	OK	0x00000000	-	masked: 00000000 no exception result=3FB999999999999A flags=20 | IE_ZE_OE_open: 00000000 no exception result=3FB999999999999A flags=20
+q1440.ole.VarBstrFromR8(inf)	OK	0x00000000	-	masked: 00000000 no exception text=inf flags=00 | IE_ZE_OE_open: 00000000 no exception text=inf flags=00
+q1440.ole.VarAdd(1.7e308,1.7e308)	OK	0x00000000	-	masked: 8002000A no exception vt=0 flags=00 | IE_ZE_OE_open: 8002000A EXC:C0000091(parameters=2 first=0 flags=0 in oleaut32.dll) vt=0 flags=00
+q1440.ole.VarR8Pow(-1,0.5)	OK	0x00000000	-	masked: 80070057 no exception result=0000000000000000 flags=00 | IE_ZE_OE_open: 80070057 no exception result=0000000000000000 flags=00
+q1440.ole.end	INFO	-	-	starts=1
+q1440.mem.msvcrt._expand(malloc(100),32)	OK	0x00000000	-	the same pointer errno=77 _msize=50 handler=0
+q1440.mem.msvcrt._expand(malloc(100),78)	OK	0x00000000	-	the same pointer errno=77 _msize=120 handler=0
+q1440.mem.msvcrt._expand(malloc(100),64)	OK	0x00000000	-	the same pointer errno=77 _msize=100 handler=0
+q1440.mem.msvcrt._expand(malloc(100),68)	OK	0x00000000	-	the same pointer errno=77 _msize=104 handler=0
+q1440.mem.msvcrt._expand(malloc(100),70)	OK	0x00000000	-	the same pointer errno=77 _msize=112 handler=0
+q1440.mem.msvcrt._expand(malloc(100),71)	OK	0x00000000	-	the same pointer errno=77 _msize=113 handler=0
+q1440.mem.msvcrt._expand(malloc(100),1)	OK	0x00000000	-	the same pointer errno=77 _msize=1 handler=0
+q1440.mem.msvcrt._expand(malloc(100),0)	OK	0x00000000	-	the same pointer errno=77 _msize=1 handler=0
+q1440.mem.msvcrt._expand(malloc(100),186A0)	OK	0x00000000	-	NULL errno=12 _msize=100 handler=0
+q1440.mem.msvcrt._expand(malloc(5000),64)	OK	0x00000000	-	the same pointer errno=77 _msize=100 handler=0
+q1440.mem.msvcrt._expand(malloc(5000),1770)	OK	0x00000000	-	the same pointer errno=77 _msize=6000 handler=0
+q1440.mem.msvcrt._expand(malloc(20000),64)	OK	0x00000000	-	the same pointer errno=77 _msize=100 handler=0
+q1440.mem.msvcrt._expand(malloc(1000000),A)	OK	0x00000000	-	the same pointer errno=77 _msize=10 handler=0
+q1440.mem.msvcrt._expand(malloc(1000000),1E8480)	OK	0x00000000	-	NULL errno=12 _msize=1000000 handler=0
+q1440.mem.msvcrt._expand(malloc(100),FFFFFFFFFFFFFFFF)	OK	0x00000000	-	NULL errno=12 _msize=100 handler=0
+q1440.mem.msvcrt._expand(malloc(100),FFFFFFFFFFFFFF38)	OK	0x00000000	-	NULL errno=12 _msize=100 handler=0
+q1440.mem.msvcrt._expand(NULL,10)	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.mem.msvcrt._msize(NULL)	OK	0x00000000	-	-1 errno=22 handler=0
+q1440.mem.ucrtbase._expand(malloc(100),32)	OK	0x00000000	-	the same pointer errno=77 _msize=100 handler=0
+q1440.mem.ucrtbase._expand(malloc(100),78)	OK	0x00000000	-	NULL errno=12 _msize=100 handler=0
+q1440.mem.ucrtbase._expand(malloc(100),64)	OK	0x00000000	-	the same pointer errno=77 _msize=100 handler=0
+q1440.mem.ucrtbase._expand(malloc(100),68)	OK	0x00000000	-	NULL errno=12 _msize=100 handler=0
+q1440.mem.ucrtbase._expand(malloc(100),70)	OK	0x00000000	-	NULL errno=12 _msize=100 handler=0
+q1440.mem.ucrtbase._expand(malloc(100),71)	OK	0x00000000	-	NULL errno=12 _msize=100 handler=0
+q1440.mem.ucrtbase._expand(malloc(100),1)	OK	0x00000000	-	the same pointer errno=77 _msize=100 handler=0
+q1440.mem.ucrtbase._expand(malloc(100),0)	OK	0x00000000	-	the same pointer errno=77 _msize=100 handler=0
+q1440.mem.ucrtbase._expand(malloc(100),186A0)	OK	0x00000000	-	NULL errno=12 _msize=100 handler=0
+q1440.mem.ucrtbase._expand(malloc(5000),64)	OK	0x00000000	-	the same pointer errno=77 _msize=100 handler=0
+q1440.mem.ucrtbase._expand(malloc(5000),1770)	OK	0x00000000	-	the same pointer errno=77 _msize=6000 handler=0
+q1440.mem.ucrtbase._expand(malloc(20000),64)	OK	0x00000000	-	the same pointer errno=77 _msize=100 handler=0
+q1440.mem.ucrtbase._expand(malloc(1000000),A)	OK	0x00000000	-	the same pointer errno=77 _msize=10 handler=0
+q1440.mem.ucrtbase._expand(malloc(1000000),1E8480)	OK	0x00000000	-	NULL errno=12 _msize=1000000 handler=0
+q1440.mem.ucrtbase._expand(malloc(100),FFFFFFFFFFFFFFFF)	OK	0x00000000	-	NULL errno=12 _msize=100 handler=0
+q1440.mem.ucrtbase._expand(malloc(100),FFFFFFFFFFFFFF38)	OK	0x00000000	-	NULL errno=12 _msize=100 handler=0
+q1440.mem.ucrtbase._expand(NULL,10)	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.mem.ucrtbase._msize(NULL)	OK	0x00000000	-	-1 errno=22 handler=1
+q1440.mem.end	INFO	-	-	starts=1
+q1440.walk.msvcrt._heapwalk.alone	OK	0x00000000	-	ends with _HEAPEND: always; _HEAPBADNODE: never; _HEAPBADPTR: never; _HEAPBADBEGIN: never; _HEAPEMPTY: never; no end after 200000 blocks: never; _heapchk not _HEAPOK: never
+q1440.walk.numbers.msvcrt.0	INFO	-	-	walks=178659 end=178659 badnode=0 badptr=0 badbegin=0 blocks per walk=11
+q1440.walk.msvcrt._heapwalk.beside_two_threads_64_blocks_first	TIMEOUT	-	-	-
+q1440.walk.ucrtbase._heapwalk.alone	OK	0x00000000	-	ends with _HEAPEND: always; _HEAPBADNODE: never; _HEAPBADPTR: never; _HEAPBADBEGIN: never; _HEAPEMPTY: never; no end after 200000 blocks: never; _heapchk not _HEAPOK: never
+q1440.walk.numbers.ucrtbase.0	INFO	-	-	walks=5680 end=5680 badnode=0 badptr=0 badbegin=0 blocks per walk=627
+q1440.walk.ucrtbase._heapwalk.beside_two_threads_64_blocks_first	CRASH:C0000094	-	-	-
+q1440.walk.end	INFO	-	-	starts=5
+q1440.locale.msvcrt.setlocale(LC_ALL,tr-TR.1254)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,tr-TR.1252)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,tr-TR.857)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,tr-TR)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,tr-TR.utf8)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,tr-TR.UTF-8)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,tr-TR.65001)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,tr-TR.ACP)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,tr-TR.OCP)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,tr_TR.1254)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,tr.1254)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,Turkish_Turkey.1254)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,Turkish.1254)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,turkish)	OK	0x00000000	-	Turkish_Türkiye.1254 errno=0 then=Turkish_Türkiye.1254 code page=1254 MB_CUR_MAX=1 LC_CTYPE=Turkish_Türkiye.1254
+q1440.locale.msvcrt.setlocale(LC_ALL,de-DE.1252)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,de-DE.850)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,de-DE.1254)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,ja-JP.932)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,ja-JP.1252)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,zh-Hans-CN.936)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,sr-Latn-RS.1250)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,hi-IN.0)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,hi-IN)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,.1254)	OK	0x00000000	-	English_United States.1254 errno=0 then=English_United States.1254 code page=1254 MB_CUR_MAX=1 LC_CTYPE=English_United States.1254
+q1440.locale.msvcrt.setlocale(LC_ALL,tr-TR.99999)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,tr-TR.)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.msvcrt.setlocale(LC_ALL,TR-tr.1254)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,tr-TR.1254)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,tr-TR.1252)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,tr-TR.857)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,tr-TR)	OK	0x00000000	-	tr-TR errno=77 then=tr-TR code page=1254 MB_CUR_MAX=1 LC_CTYPE=tr-TR
+q1440.locale.ucrtbase.setlocale(LC_ALL,tr-TR.utf8)	OK	0x00000000	-	tr-TR.utf8 errno=77 then=tr-TR.utf8 code page=65001 MB_CUR_MAX=4 LC_CTYPE=tr-TR.utf8
+q1440.locale.ucrtbase.setlocale(LC_ALL,tr-TR.UTF-8)	OK	0x00000000	-	tr-TR.UTF-8 errno=77 then=tr-TR.UTF-8 code page=65001 MB_CUR_MAX=4 LC_CTYPE=tr-TR.UTF-8
+q1440.locale.ucrtbase.setlocale(LC_ALL,tr-TR.65001)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,tr-TR.ACP)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,tr-TR.OCP)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,tr_TR.1254)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,tr.1254)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,Turkish_Turkey.1254)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,Turkish.1254)	OK	0x00000000	-	Turkish_Türkiye.1254 errno=77 then=Turkish_Türkiye.1254 code page=1254 MB_CUR_MAX=1 LC_CTYPE=Turkish_Türkiye.1254
+q1440.locale.ucrtbase.setlocale(LC_ALL,turkish)	OK	0x00000000	-	Turkish_Türkiye.1254 errno=77 then=Turkish_Türkiye.1254 code page=1254 MB_CUR_MAX=1 LC_CTYPE=Turkish_Türkiye.1254
+q1440.locale.ucrtbase.setlocale(LC_ALL,de-DE.1252)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,de-DE.850)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,de-DE.1254)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,ja-JP.932)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,ja-JP.1252)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,zh-Hans-CN.936)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,sr-Latn-RS.1250)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,hi-IN.0)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,hi-IN)	OK	0x00000000	-	hi-IN errno=77 then=hi-IN code page=65001 MB_CUR_MAX=4 LC_CTYPE=hi-IN
+q1440.locale.ucrtbase.setlocale(LC_ALL,.1254)	OK	0x00000000	-	English_United States.1254 errno=77 then=English_United States.1254 code page=1254 MB_CUR_MAX=1 LC_CTYPE=English_United States.1254
+q1440.locale.ucrtbase.setlocale(LC_ALL,tr-TR.99999)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.ucrtbase.setlocale(LC_ALL,tr-TR.)	OK	0x00000000	-	tr-TR. errno=77 then=tr-TR. code page=1254 MB_CUR_MAX=1 LC_CTYPE=tr-TR.
+q1440.locale.ucrtbase.setlocale(LC_ALL,TR-tr.1254)	OK	0x00000000	-	NULL errno=77 then=C code page=0 MB_CUR_MAX=1 LC_CTYPE=NULL
+q1440.locale.end	INFO	-	-	starts=1
+q1440.seek.msvcrt.rb.own_buffer_0.fseek_9000_then_fread_1	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 1; fread: _tell=9512; one more: _tell=9512; fseek -3 CUR: _tell=8999; fread again: _tell=9511 ftell=9000;
+q1440.seek.msvcrt.rb.own_buffer_0.fseek_9000_then_fread_511	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 511; fread: _tell=9512; one more: _tell=9512; fseek -3 CUR: _tell=9509; fread again: _tell=10021 ftell=10020;
+q1440.seek.msvcrt.rb.own_buffer_0.fseek_9000_then_fread_512	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 512; fread: _tell=9512; one more: _tell=10024; fseek -3 CUR: _tell=9510; fread again: _tell=10022 ftell=10022;
+q1440.seek.msvcrt.rb.own_buffer_0.fseek_9000_then_fread_513	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 513; fread: _tell=10024; one more: _tell=10024; fseek -3 CUR: _tell=9511; fread again: _tell=10535 ftell=10024;
+q1440.seek.msvcrt.rb.own_buffer_0.fseek_9000_then_fread_1000	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 1000; fread: _tell=10024; one more: _tell=10024; fseek -3 CUR: _tell=9998; fread again: _tell=11022 ftell=10998;
+q1440.seek.msvcrt.rb.own_buffer_0.fseek_9000_then_fread_2048	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 2048; fread: _tell=11048; one more: _tell=11560; fseek -3 CUR: _tell=11046; fread again: _tell=13094 ftell=13094;
+q1440.seek.msvcrt.rb.own_buffer_0.fseek_9000_then_fread_4095	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4095; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=13093; fread again: _tell=17189 ftell=17188;
+q1440.seek.msvcrt.rb.own_buffer_0.fseek_9000_then_fread_4096	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4096; fread: _tell=13096; one more: _tell=13608; fseek -3 CUR: _tell=13094; fread again: _tell=17190 ftell=17190;
+q1440.seek.msvcrt.rb.own_buffer_0.fseek_9000_then_fread_4097	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4097; fread: _tell=13608; one more: _tell=13608; fseek -3 CUR: _tell=13095; fread again: _tell=17703 ftell=17192;
+q1440.seek.msvcrt.rb.own_buffer_0.fseek_9000_then_fread_8192	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 8192; fread: _tell=17192; one more: _tell=17704; fseek -3 CUR: _tell=17190; fread again: _tell=20000 ftell=20000;
+q1440.seek.msvcrt.rb.own_buffer_0.fseek_9000_then_fread_10000	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 10000; fread: _tell=19240; one more: _tell=19240; fseek -3 CUR: _tell=18998; fread again: _tell=20000 ftell=20000;
+q1440.seek.msvcrt.rb.setvbuf_100.fseek_9000_then_fread_1	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 1; fread: _tell=9100; one more: _tell=9100; fseek -3 CUR: _tell=8999; fread again: _tell=9099 ftell=9000;
+q1440.seek.msvcrt.rb.setvbuf_100.fseek_9000_then_fread_511	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 511; fread: _tell=9600; one more: _tell=9600; fseek -3 CUR: _tell=9509; fread again: _tell=10109 ftell=10020;
+q1440.seek.msvcrt.rb.setvbuf_100.fseek_9000_then_fread_512	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 512; fread: _tell=9600; one more: _tell=9600; fseek -3 CUR: _tell=9510; fread again: _tell=10110 ftell=10022;
+q1440.seek.msvcrt.rb.setvbuf_100.fseek_9000_then_fread_513	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 513; fread: _tell=9600; one more: _tell=9600; fseek -3 CUR: _tell=9511; fread again: _tell=10111 ftell=10024;
+q1440.seek.msvcrt.rb.setvbuf_100.fseek_9000_then_fread_1000	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 1000; fread: _tell=10000; one more: _tell=10100; fseek -3 CUR: _tell=9998; fread again: _tell=10998 ftell=10998;
+q1440.seek.msvcrt.rb.setvbuf_100.fseek_9000_then_fread_2048	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 2048; fread: _tell=11100; one more: _tell=11100; fseek -3 CUR: _tell=11046; fread again: _tell=13146 ftell=13094;
+q1440.seek.msvcrt.rb.setvbuf_100.fseek_9000_then_fread_4095	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 4095; fread: _tell=13100; one more: _tell=13100; fseek -3 CUR: _tell=13093; fread again: _tell=17193 ftell=17188;
+q1440.seek.msvcrt.rb.setvbuf_100.fseek_9000_then_fread_4096	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 4096; fread: _tell=13100; one more: _tell=13100; fseek -3 CUR: _tell=13094; fread again: _tell=17194 ftell=17190;
+q1440.seek.msvcrt.rb.setvbuf_100.fseek_9000_then_fread_4097	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 4097; fread: _tell=13100; one more: _tell=13100; fseek -3 CUR: _tell=13095; fread again: _tell=17195 ftell=17192;
+q1440.seek.msvcrt.rb.setvbuf_100.fseek_9000_then_fread_8192	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 8192; fread: _tell=17200; one more: _tell=17200; fseek -3 CUR: _tell=17190; fread again: _tell=20000 ftell=20000;
+q1440.seek.msvcrt.rb.setvbuf_100.fseek_9000_then_fread_10000	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 10000; fread: _tell=19000; one more: _tell=19100; fseek -3 CUR: _tell=18998; fread again: _tell=20000 ftell=20000;
+q1440.seek.msvcrt.rb.setvbuf_512.fseek_9000_then_fread_1	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 1; fread: _tell=9512; one more: _tell=9512; fseek -3 CUR: _tell=8999; fread again: _tell=9511 ftell=9000;
+q1440.seek.msvcrt.rb.setvbuf_512.fseek_9000_then_fread_511	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 511; fread: _tell=9512; one more: _tell=9512; fseek -3 CUR: _tell=9509; fread again: _tell=10021 ftell=10020;
+q1440.seek.msvcrt.rb.setvbuf_512.fseek_9000_then_fread_512	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 512; fread: _tell=9512; one more: _tell=10024; fseek -3 CUR: _tell=9510; fread again: _tell=10022 ftell=10022;
+q1440.seek.msvcrt.rb.setvbuf_512.fseek_9000_then_fread_513	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 513; fread: _tell=10024; one more: _tell=10024; fseek -3 CUR: _tell=9511; fread again: _tell=10535 ftell=10024;
+q1440.seek.msvcrt.rb.setvbuf_512.fseek_9000_then_fread_1000	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 1000; fread: _tell=10024; one more: _tell=10024; fseek -3 CUR: _tell=9998; fread again: _tell=11022 ftell=10998;
+q1440.seek.msvcrt.rb.setvbuf_512.fseek_9000_then_fread_2048	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 2048; fread: _tell=11048; one more: _tell=11560; fseek -3 CUR: _tell=11046; fread again: _tell=13094 ftell=13094;
+q1440.seek.msvcrt.rb.setvbuf_512.fseek_9000_then_fread_4095	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 4095; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=13093; fread again: _tell=17189 ftell=17188;
+q1440.seek.msvcrt.rb.setvbuf_512.fseek_9000_then_fread_4096	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 4096; fread: _tell=13096; one more: _tell=13608; fseek -3 CUR: _tell=13094; fread again: _tell=17190 ftell=17190;
+q1440.seek.msvcrt.rb.setvbuf_512.fseek_9000_then_fread_4097	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 4097; fread: _tell=13608; one more: _tell=13608; fseek -3 CUR: _tell=13095; fread again: _tell=17703 ftell=17192;
+q1440.seek.msvcrt.rb.setvbuf_512.fseek_9000_then_fread_8192	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 8192; fread: _tell=17192; one more: _tell=17704; fseek -3 CUR: _tell=17190; fread again: _tell=20000 ftell=20000;
+q1440.seek.msvcrt.rb.setvbuf_512.fseek_9000_then_fread_10000	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 10000; fread: _tell=19240; one more: _tell=19240; fseek -3 CUR: _tell=18998; fread again: _tell=20000 ftell=20000;
+q1440.seek.msvcrt.rb.setvbuf_4096.fseek_9000_then_fread_1	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 1; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=8999; fread again: _tell=13095 ftell=9000;
+q1440.seek.msvcrt.rb.setvbuf_4096.fseek_9000_then_fread_511	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 511; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=9509; fread again: _tell=13605 ftell=10020;
+q1440.seek.msvcrt.rb.setvbuf_4096.fseek_9000_then_fread_512	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 512; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=9510; fread again: _tell=13606 ftell=10022;
+q1440.seek.msvcrt.rb.setvbuf_4096.fseek_9000_then_fread_513	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 513; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=9511; fread again: _tell=13607 ftell=10024;
+q1440.seek.msvcrt.rb.setvbuf_4096.fseek_9000_then_fread_1000	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 1000; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=9998; fread again: _tell=14094 ftell=10998;
+q1440.seek.msvcrt.rb.setvbuf_4096.fseek_9000_then_fread_2048	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 2048; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=11046; fread again: _tell=15142 ftell=13094;
+q1440.seek.msvcrt.rb.setvbuf_4096.fseek_9000_then_fread_4095	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4095; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=13093; fread again: _tell=17189 ftell=17188;
+q1440.seek.msvcrt.rb.setvbuf_4096.fseek_9000_then_fread_4096	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4096; fread: _tell=13096; one more: _tell=17192; fseek -3 CUR: _tell=13094; fread again: _tell=17190 ftell=17190;
+q1440.seek.msvcrt.rb.setvbuf_4096.fseek_9000_then_fread_4097	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4097; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=13095; fread again: _tell=20000 ftell=17192;
+q1440.seek.msvcrt.rb.setvbuf_4096.fseek_9000_then_fread_8192	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 8192; fread: _tell=17192; one more: _tell=20000; fseek -3 CUR: _tell=17190; fread again: _tell=20000 ftell=20000;
+q1440.seek.msvcrt.rb.setvbuf_4096.fseek_9000_then_fread_10000	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 10000; fread: _tell=20000; one more: _tell=20000; fseek -3 CUR: _tell=18998; fread again: _tell=20000 ftell=20000;
+q1440.seek.msvcrt.rb.setvbuf_8192.fseek_9000_then_fread_1	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 1; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=8999; fread again: _tell=17191 ftell=9000;
+q1440.seek.msvcrt.rb.setvbuf_8192.fseek_9000_then_fread_511	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 511; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=9509; fread again: _tell=17701 ftell=10020;
+q1440.seek.msvcrt.rb.setvbuf_8192.fseek_9000_then_fread_512	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 512; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=9510; fread again: _tell=17702 ftell=10022;
+q1440.seek.msvcrt.rb.setvbuf_8192.fseek_9000_then_fread_513	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 513; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=9511; fread again: _tell=17703 ftell=10024;
+q1440.seek.msvcrt.rb.setvbuf_8192.fseek_9000_then_fread_1000	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 1000; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=9998; fread again: _tell=18190 ftell=10998;
+q1440.seek.msvcrt.rb.setvbuf_8192.fseek_9000_then_fread_2048	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 2048; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=11046; fread again: _tell=19238 ftell=13094;
+q1440.seek.msvcrt.rb.setvbuf_8192.fseek_9000_then_fread_4095	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 4095; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=13093; fread again: _tell=20000 ftell=17188;
+q1440.seek.msvcrt.rb.setvbuf_8192.fseek_9000_then_fread_4096	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 4096; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=13094; fread again: _tell=20000 ftell=17190;
+q1440.seek.msvcrt.rb.setvbuf_8192.fseek_9000_then_fread_4097	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 4097; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=13095; fread again: _tell=20000 ftell=17192;
+q1440.seek.msvcrt.rb.setvbuf_8192.fseek_9000_then_fread_8192	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 8192; fread: _tell=17192; one more: _tell=20000; fseek -3 CUR: _tell=17190; fread again: _tell=20000 ftell=20000;
+q1440.seek.msvcrt.rb.setvbuf_8192.fseek_9000_then_fread_10000	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 10000; fread: _tell=20000; one more: _tell=20000; fseek -3 CUR: _tell=18998; fread again: _tell=20000 ftell=20000;
+q1440.seek.msvcrt.rb.no_buffer0.fseek_9000_then_fread_1	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 1; fread: _tell=9002; one more: _tell=9002; fseek -3 CUR: _tell=8999; fread again: _tell=9001 ftell=9000;
+q1440.seek.msvcrt.rb.no_buffer0.fseek_9000_then_fread_511	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 511; fread: _tell=9512; one more: _tell=9512; fseek -3 CUR: _tell=9509; fread again: _tell=10021 ftell=10020;
+q1440.seek.msvcrt.rb.no_buffer0.fseek_9000_then_fread_512	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 512; fread: _tell=9512; one more: _tell=9514; fseek -3 CUR: _tell=9510; fread again: _tell=10022 ftell=10022;
+q1440.seek.msvcrt.rb.no_buffer0.fseek_9000_then_fread_513	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 513; fread: _tell=9514; one more: _tell=9514; fseek -3 CUR: _tell=9511; fread again: _tell=10025 ftell=10024;
+q1440.seek.msvcrt.rb.no_buffer0.fseek_9000_then_fread_1000	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 1000; fread: _tell=10000; one more: _tell=10002; fseek -3 CUR: _tell=9998; fread again: _tell=10998 ftell=10998;
+q1440.seek.msvcrt.rb.no_buffer0.fseek_9000_then_fread_2048	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 2048; fread: _tell=11048; one more: _tell=11050; fseek -3 CUR: _tell=11046; fread again: _tell=13094 ftell=13094;
+q1440.seek.msvcrt.rb.no_buffer0.fseek_9000_then_fread_4095	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 4095; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=13093; fread again: _tell=17189 ftell=17188;
+q1440.seek.msvcrt.rb.no_buffer0.fseek_9000_then_fread_4096	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 4096; fread: _tell=13096; one more: _tell=13098; fseek -3 CUR: _tell=13094; fread again: _tell=17190 ftell=17190;
+q1440.seek.msvcrt.rb.no_buffer0.fseek_9000_then_fread_4097	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 4097; fread: _tell=13098; one more: _tell=13098; fseek -3 CUR: _tell=13095; fread again: _tell=17193 ftell=17192;
+q1440.seek.msvcrt.rb.no_buffer0.fseek_9000_then_fread_8192	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 8192; fread: _tell=17192; one more: _tell=17194; fseek -3 CUR: _tell=17190; fread again: _tell=20000 ftell=20000;
+q1440.seek.msvcrt.rb.no_buffer0.fseek_9000_then_fread_10000	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 10000; fread: _tell=19000; one more: _tell=19002; fseek -3 CUR: _tell=18998; fread again: _tell=20000 ftell=20000;
+q1440.seek.msvcrt.r+b.own_buffer_0.fseek_9000_then_fread_1	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 1; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=8999; fread again: _tell=13095 ftell=9000;
+q1440.seek.msvcrt.r+b.own_buffer_0.fseek_9000_then_fread_511	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 511; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=9509; fread again: _tell=13605 ftell=10020;
+q1440.seek.msvcrt.r+b.own_buffer_0.fseek_9000_then_fread_512	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 512; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=9510; fread again: _tell=13606 ftell=10022;
+q1440.seek.msvcrt.r+b.own_buffer_0.fseek_9000_then_fread_513	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 513; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=9511; fread again: _tell=13607 ftell=10024;
+q1440.seek.msvcrt.r+b.own_buffer_0.fseek_9000_then_fread_1000	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 1000; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=9998; fread again: _tell=14094 ftell=10998;
+q1440.seek.msvcrt.r+b.own_buffer_0.fseek_9000_then_fread_2048	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 2048; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=11046; fread again: _tell=15142 ftell=13094;
+q1440.seek.msvcrt.r+b.own_buffer_0.fseek_9000_then_fread_4095	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4095; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=13093; fread again: _tell=17189 ftell=17188;
+q1440.seek.msvcrt.r+b.own_buffer_0.fseek_9000_then_fread_4096	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4096; fread: _tell=13096; one more: _tell=17192; fseek -3 CUR: _tell=13094; fread again: _tell=17190 ftell=17190;
+q1440.seek.msvcrt.r+b.own_buffer_0.fseek_9000_then_fread_4097	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4097; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=13095; fread again: _tell=20000 ftell=17192;
+q1440.seek.msvcrt.r+b.own_buffer_0.fseek_9000_then_fread_8192	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 8192; fread: _tell=17192; one more: _tell=20000; fseek -3 CUR: _tell=17190; fread again: _tell=20000 ftell=20000;
+q1440.seek.msvcrt.r+b.own_buffer_0.fseek_9000_then_fread_10000	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 10000; fread: _tell=20000; one more: _tell=20000; fseek -3 CUR: _tell=18998; fread again: _tell=20000 ftell=20000;
+q1440.seek.msvcrt.r.own_buffer_0.fseek_9000_then_fread_1	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 1; fread: _tell=9512; one more: _tell=9512; fseek -3 CUR: _tell=8999; fread again: _tell=9511 ftell=9000;
+q1440.seek.msvcrt.r.own_buffer_0.fseek_9000_then_fread_513	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 513; fread: _tell=10024; one more: _tell=10024; fseek -3 CUR: _tell=9511; fread again: _tell=10535 ftell=10024;
+q1440.seek.msvcrt.r.own_buffer_0.fseek_9000_then_fread_4095	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4095; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=13093; fread again: _tell=17189 ftell=17188;
+q1440.seek.msvcrt.r.own_buffer_0.fseek_9000_then_fread_8192	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 8192; fread: _tell=17192; one more: _tell=17704; fseek -3 CUR: _tell=17190; fread again: _tell=20000 ftell=20000;
+q1440.seek.msvcrt.rb.whole_buffer_read.fseek_-1_CUR	OK	0x00000000	-	 before: _tell=4096 ftell=4096; fseek=0; fseek: _tell=4095; fgetc=122; fgetc: _tell=8191 ftell=4096; fread 600=600; fread: _tell=8191 ftell=4696;
+q1440.seek.msvcrt.rb.whole_buffer_read.fseek_0_SET	OK	0x00000000	-	 before: _tell=4096 ftell=4096; fseek=0; fseek: _tell=0; fgetc=122; fgetc: _tell=4096 ftell=1; fread 600=600; fread: _tell=4096 ftell=601;
+q1440.seek.msvcrt.rb.whole_buffer_read.fseek_4096_SET	OK	0x00000000	-	 before: _tell=4096 ftell=4096; fseek=0; fseek: _tell=4096; fgetc=122; fgetc: _tell=8192 ftell=4097; fread 600=600; fread: _tell=8192 ftell=4697;
+q1440.seek.msvcrt.rb.only_ungetc.fseek_0_CUR	OK	0x00000000	-	 ungetc=117; before: _tell=100 ftell=99; fseek=0; fseek: _tell=99; fgetc=122; fgetc: _tell=611 ftell=100; fread 600=600; fread: _tell=4707 ftell=700;
+q1440.seek.msvcrt.rb.only_ungetc.fseek_-1_CUR	OK	0x00000000	-	 ungetc=117; before: _tell=100 ftell=99; fseek=0; fseek: _tell=98; fgetc=122; fgetc: _tell=610 ftell=99; fread 600=600; fread: _tell=4706 ftell=699;
+q1440.seek.msvcrt.rb.ungetc_after_fread_8.fseek_0_CUR	OK	0x00000000	-	 before: _tell=4096 ftell=7; fseek=0; fseek: _tell=7; fgetc=122; fgetc: _tell=519 ftell=8; fread 600=600; fread: _tell=4615 ftell=608;
+q1440.seek.msvcrt.rb.fread_8.fseek_4096_SET	OK	0x00000000	-	 before: _tell=4096 ftell=8; fseek=0; fseek: _tell=4096; fgetc=122; fgetc: _tell=4608 ftell=4097; fread 600=600; fread: _tell=8704 ftell=4697;
+q1440.seek.msvcrt.rb.fread_8.fseek_0_END	OK	0x00000000	-	 before: _tell=4096 ftell=8; fseek=0; fseek: _tell=20000; fgetc=-1; fgetc: _tell=20000 ftell=20000; fread 600=0; fread: _tell=20000 ftell=20000;
+q1440.seek.msvcrt.r+b.whole_buffer_read.fseek_-1_CUR	OK	0x00000000	-	 before: _tell=4096 ftell=4096; fseek=0; fseek: _tell=4095; fgetc=122; fgetc: _tell=8191 ftell=4096; fread 600=600; fread: _tell=8191 ftell=4696;
+q1440.seek.msvcrt.r+b.whole_buffer_read.fseek_0_SET	OK	0x00000000	-	 before: _tell=4096 ftell=4096; fseek=0; fseek: _tell=0; fgetc=122; fgetc: _tell=4096 ftell=1; fread 600=600; fread: _tell=4096 ftell=601;
+q1440.seek.msvcrt.r+b.whole_buffer_read.fseek_4096_SET	OK	0x00000000	-	 before: _tell=4096 ftell=4096; fseek=0; fseek: _tell=4096; fgetc=122; fgetc: _tell=8192 ftell=4097; fread 600=600; fread: _tell=8192 ftell=4697;
+q1440.seek.msvcrt.r+b.only_ungetc.fseek_0_CUR	OK	0x00000000	-	 ungetc=117; before: _tell=100 ftell=99; fseek=0; fseek: _tell=99; fgetc=122; fgetc: _tell=4195 ftell=100; fread 600=600; fread: _tell=4195 ftell=700;
+q1440.seek.msvcrt.r+b.only_ungetc.fseek_-1_CUR	OK	0x00000000	-	 ungetc=117; before: _tell=100 ftell=99; fseek=0; fseek: _tell=98; fgetc=122; fgetc: _tell=4194 ftell=99; fread 600=600; fread: _tell=4194 ftell=699;
+q1440.seek.msvcrt.r+b.ungetc_after_fread_8.fseek_0_CUR	OK	0x00000000	-	 before: _tell=4096 ftell=7; fseek=0; fseek: _tell=7; fgetc=122; fgetc: _tell=4103 ftell=8; fread 600=600; fread: _tell=4103 ftell=608;
+q1440.seek.msvcrt.r+b.fread_8.fseek_4096_SET	OK	0x00000000	-	 before: _tell=4096 ftell=8; fseek=0; fseek: _tell=4096; fgetc=122; fgetc: _tell=8192 ftell=4097; fread 600=600; fread: _tell=8192 ftell=4697;
+q1440.seek.msvcrt.r+b.fread_8.fseek_0_END	OK	0x00000000	-	 before: _tell=4096 ftell=8; fseek=0; fseek: _tell=20000; fgetc=-1; fgetc: _tell=20000 ftell=20000; fread 600=0; fread: _tell=20000 ftell=20000;
+q1440.seek.ucrtbase.rb.own_buffer_0.fseek_9000_then_fread_1	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 1; fread: _tell=9512; one more: _tell=9512; fseek -3 CUR: _tell=8999; fread again: _tell=9511 ftell=9000;
+q1440.seek.ucrtbase.rb.own_buffer_0.fseek_9000_then_fread_511	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 511; fread: _tell=9512; one more: _tell=9512; fseek -3 CUR: _tell=9509; fread again: _tell=10021 ftell=10020;
+q1440.seek.ucrtbase.rb.own_buffer_0.fseek_9000_then_fread_512	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 512; fread: _tell=9512; one more: _tell=10024; fseek -3 CUR: _tell=9510; fread again: _tell=10022 ftell=10022;
+q1440.seek.ucrtbase.rb.own_buffer_0.fseek_9000_then_fread_513	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 513; fread: _tell=10024; one more: _tell=10024; fseek -3 CUR: _tell=9511; fread again: _tell=10535 ftell=10024;
+q1440.seek.ucrtbase.rb.own_buffer_0.fseek_9000_then_fread_1000	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 1000; fread: _tell=10024; one more: _tell=10024; fseek -3 CUR: _tell=10024; fread again: _tell=14120 ftell=10998;
+q1440.seek.ucrtbase.rb.own_buffer_0.fseek_9000_then_fread_2048	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 2048; fread: _tell=11048; one more: _tell=11560; fseek -3 CUR: _tell=11046; fread again: _tell=13094 ftell=13094;
+q1440.seek.ucrtbase.rb.own_buffer_0.fseek_9000_then_fread_4095	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4095; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=13093; fread again: _tell=17189 ftell=17188;
+q1440.seek.ucrtbase.rb.own_buffer_0.fseek_9000_then_fread_4096	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4096; fread: _tell=13096; one more: _tell=13608; fseek -3 CUR: _tell=13094; fread again: _tell=17190 ftell=17190;
+q1440.seek.ucrtbase.rb.own_buffer_0.fseek_9000_then_fread_4097	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4097; fread: _tell=13608; one more: _tell=13608; fseek -3 CUR: _tell=13095; fread again: _tell=17703 ftell=17192;
+q1440.seek.ucrtbase.rb.own_buffer_0.fseek_9000_then_fread_8192	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 8192; fread: _tell=17192; one more: _tell=17704; fseek -3 CUR: _tell=17190; fread again: _tell=20000 ftell=20000;
+q1440.seek.ucrtbase.rb.own_buffer_0.fseek_9000_then_fread_10000	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 10000; fread: _tell=19240; one more: _tell=19240; fseek -3 CUR: _tell=19240; fread again: _tell=20000 ftell=20000;
+q1440.seek.ucrtbase.rb.setvbuf_100.fseek_9000_then_fread_1	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 1; fread: _tell=9100; one more: _tell=9100; fseek -3 CUR: _tell=8999; fread again: _tell=9099 ftell=9000;
+q1440.seek.ucrtbase.rb.setvbuf_100.fseek_9000_then_fread_511	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 511; fread: _tell=9600; one more: _tell=9600; fseek -3 CUR: _tell=9600; fread again: _tell=10100 ftell=10020;
+q1440.seek.ucrtbase.rb.setvbuf_100.fseek_9000_then_fread_512	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 512; fread: _tell=9600; one more: _tell=9600; fseek -3 CUR: _tell=9600; fread again: _tell=10100 ftell=10022;
+q1440.seek.ucrtbase.rb.setvbuf_100.fseek_9000_then_fread_513	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 513; fread: _tell=9600; one more: _tell=9600; fseek -3 CUR: _tell=9600; fread again: _tell=10100 ftell=10024;
+q1440.seek.ucrtbase.rb.setvbuf_100.fseek_9000_then_fread_1000	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 1000; fread: _tell=10000; one more: _tell=10100; fseek -3 CUR: _tell=9998; fread again: _tell=10998 ftell=10998;
+q1440.seek.ucrtbase.rb.setvbuf_100.fseek_9000_then_fread_2048	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 2048; fread: _tell=11100; one more: _tell=11100; fseek -3 CUR: _tell=11100; fread again: _tell=13100 ftell=13094;
+q1440.seek.ucrtbase.rb.setvbuf_100.fseek_9000_then_fread_4095	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 4095; fread: _tell=13100; one more: _tell=13100; fseek -3 CUR: _tell=13100; fread again: _tell=17200 ftell=17188;
+q1440.seek.ucrtbase.rb.setvbuf_100.fseek_9000_then_fread_4096	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 4096; fread: _tell=13100; one more: _tell=13100; fseek -3 CUR: _tell=13100; fread again: _tell=17200 ftell=17190;
+q1440.seek.ucrtbase.rb.setvbuf_100.fseek_9000_then_fread_4097	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 4097; fread: _tell=13100; one more: _tell=13100; fseek -3 CUR: _tell=13100; fread again: _tell=17200 ftell=17192;
+q1440.seek.ucrtbase.rb.setvbuf_100.fseek_9000_then_fread_8192	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 8192; fread: _tell=17200; one more: _tell=17200; fseek -3 CUR: _tell=17200; fread again: _tell=20000 ftell=20000;
+q1440.seek.ucrtbase.rb.setvbuf_100.fseek_9000_then_fread_10000	OK	0x00000000	-	 read 8: _tell=100; fseek 9000: _tell=9000; got 10000; fread: _tell=19000; one more: _tell=19100; fseek -3 CUR: _tell=18998; fread again: _tell=20000 ftell=20000;
+q1440.seek.ucrtbase.rb.setvbuf_512.fseek_9000_then_fread_1	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 1; fread: _tell=9512; one more: _tell=9512; fseek -3 CUR: _tell=8999; fread again: _tell=9511 ftell=9000;
+q1440.seek.ucrtbase.rb.setvbuf_512.fseek_9000_then_fread_511	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 511; fread: _tell=9512; one more: _tell=9512; fseek -3 CUR: _tell=9509; fread again: _tell=10021 ftell=10020;
+q1440.seek.ucrtbase.rb.setvbuf_512.fseek_9000_then_fread_512	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 512; fread: _tell=9512; one more: _tell=10024; fseek -3 CUR: _tell=9510; fread again: _tell=10022 ftell=10022;
+q1440.seek.ucrtbase.rb.setvbuf_512.fseek_9000_then_fread_513	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 513; fread: _tell=10024; one more: _tell=10024; fseek -3 CUR: _tell=9511; fread again: _tell=10535 ftell=10024;
+q1440.seek.ucrtbase.rb.setvbuf_512.fseek_9000_then_fread_1000	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 1000; fread: _tell=10024; one more: _tell=10024; fseek -3 CUR: _tell=10024; fread again: _tell=11048 ftell=10998;
+q1440.seek.ucrtbase.rb.setvbuf_512.fseek_9000_then_fread_2048	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 2048; fread: _tell=11048; one more: _tell=11560; fseek -3 CUR: _tell=11046; fread again: _tell=13094 ftell=13094;
+q1440.seek.ucrtbase.rb.setvbuf_512.fseek_9000_then_fread_4095	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 4095; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=13093; fread again: _tell=17189 ftell=17188;
+q1440.seek.ucrtbase.rb.setvbuf_512.fseek_9000_then_fread_4096	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 4096; fread: _tell=13096; one more: _tell=13608; fseek -3 CUR: _tell=13094; fread again: _tell=17190 ftell=17190;
+q1440.seek.ucrtbase.rb.setvbuf_512.fseek_9000_then_fread_4097	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 4097; fread: _tell=13608; one more: _tell=13608; fseek -3 CUR: _tell=13095; fread again: _tell=17703 ftell=17192;
+q1440.seek.ucrtbase.rb.setvbuf_512.fseek_9000_then_fread_8192	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 8192; fread: _tell=17192; one more: _tell=17704; fseek -3 CUR: _tell=17190; fread again: _tell=20000 ftell=20000;
+q1440.seek.ucrtbase.rb.setvbuf_512.fseek_9000_then_fread_10000	OK	0x00000000	-	 read 8: _tell=512; fseek 9000: _tell=9000; got 10000; fread: _tell=19240; one more: _tell=19240; fseek -3 CUR: _tell=19240; fread again: _tell=20000 ftell=20000;
+q1440.seek.ucrtbase.rb.setvbuf_4096.fseek_9000_then_fread_1	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 1; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=8999; fread again: _tell=13095 ftell=9000;
+q1440.seek.ucrtbase.rb.setvbuf_4096.fseek_9000_then_fread_511	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 511; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=13096; fread again: _tell=13096 ftell=10020;
+q1440.seek.ucrtbase.rb.setvbuf_4096.fseek_9000_then_fread_512	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 512; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=13096; fread again: _tell=13096 ftell=10022;
+q1440.seek.ucrtbase.rb.setvbuf_4096.fseek_9000_then_fread_513	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 513; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=13096; fread again: _tell=13096 ftell=10024;
+q1440.seek.ucrtbase.rb.setvbuf_4096.fseek_9000_then_fread_1000	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 1000; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=13096; fread again: _tell=13096 ftell=10998;
+q1440.seek.ucrtbase.rb.setvbuf_4096.fseek_9000_then_fread_2048	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 2048; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=13096; fread again: _tell=13096 ftell=13094;
+q1440.seek.ucrtbase.rb.setvbuf_4096.fseek_9000_then_fread_4095	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4095; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=13093; fread again: _tell=17189 ftell=17188;
+q1440.seek.ucrtbase.rb.setvbuf_4096.fseek_9000_then_fread_4096	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4096; fread: _tell=13096; one more: _tell=17192; fseek -3 CUR: _tell=13094; fread again: _tell=17190 ftell=17190;
+q1440.seek.ucrtbase.rb.setvbuf_4096.fseek_9000_then_fread_4097	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4097; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=13095; fread again: _tell=20000 ftell=17192;
+q1440.seek.ucrtbase.rb.setvbuf_4096.fseek_9000_then_fread_8192	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 8192; fread: _tell=17192; one more: _tell=20000; fseek -3 CUR: _tell=17190; fread again: _tell=20000 ftell=20000;
+q1440.seek.ucrtbase.rb.setvbuf_4096.fseek_9000_then_fread_10000	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 10000; fread: _tell=20000; one more: _tell=20000; fseek -3 CUR: _tell=20000; fread again: _tell=20000 ftell=20000;
+q1440.seek.ucrtbase.rb.setvbuf_8192.fseek_9000_then_fread_1	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 1; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=8999; fread again: _tell=17191 ftell=9000;
+q1440.seek.ucrtbase.rb.setvbuf_8192.fseek_9000_then_fread_511	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 511; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=17192; fread again: _tell=17192 ftell=10020;
+q1440.seek.ucrtbase.rb.setvbuf_8192.fseek_9000_then_fread_512	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 512; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=17192; fread again: _tell=17192 ftell=10022;
+q1440.seek.ucrtbase.rb.setvbuf_8192.fseek_9000_then_fread_513	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 513; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=17192; fread again: _tell=17192 ftell=10024;
+q1440.seek.ucrtbase.rb.setvbuf_8192.fseek_9000_then_fread_1000	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 1000; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=17192; fread again: _tell=17192 ftell=10998;
+q1440.seek.ucrtbase.rb.setvbuf_8192.fseek_9000_then_fread_2048	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 2048; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=17192; fread again: _tell=17192 ftell=13094;
+q1440.seek.ucrtbase.rb.setvbuf_8192.fseek_9000_then_fread_4095	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 4095; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=17192; fread again: _tell=17192 ftell=17188;
+q1440.seek.ucrtbase.rb.setvbuf_8192.fseek_9000_then_fread_4096	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 4096; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=17192; fread again: _tell=17192 ftell=17190;
+q1440.seek.ucrtbase.rb.setvbuf_8192.fseek_9000_then_fread_4097	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 4097; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=17192; fread again: _tell=17192 ftell=17192;
+q1440.seek.ucrtbase.rb.setvbuf_8192.fseek_9000_then_fread_8192	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 8192; fread: _tell=17192; one more: _tell=20000; fseek -3 CUR: _tell=17190; fread again: _tell=20000 ftell=20000;
+q1440.seek.ucrtbase.rb.setvbuf_8192.fseek_9000_then_fread_10000	OK	0x00000000	-	 read 8: _tell=8192; fseek 9000: _tell=9000; got 10000; fread: _tell=20000; one more: _tell=20000; fseek -3 CUR: _tell=20000; fread again: _tell=20000 ftell=20000;
+q1440.seek.ucrtbase.rb.no_buffer0.fseek_9000_then_fread_1	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 1; fread: _tell=9002; one more: _tell=9002; fseek -3 CUR: _tell=8999; fread again: _tell=9001 ftell=9000;
+q1440.seek.ucrtbase.rb.no_buffer0.fseek_9000_then_fread_511	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 511; fread: _tell=9512; one more: _tell=9512; fseek -3 CUR: _tell=9509; fread again: _tell=10021 ftell=10020;
+q1440.seek.ucrtbase.rb.no_buffer0.fseek_9000_then_fread_512	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 512; fread: _tell=9512; one more: _tell=9514; fseek -3 CUR: _tell=9510; fread again: _tell=10022 ftell=10022;
+q1440.seek.ucrtbase.rb.no_buffer0.fseek_9000_then_fread_513	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 513; fread: _tell=9514; one more: _tell=9514; fseek -3 CUR: _tell=9511; fread again: _tell=10025 ftell=10024;
+q1440.seek.ucrtbase.rb.no_buffer0.fseek_9000_then_fread_1000	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 1000; fread: _tell=10000; one more: _tell=10002; fseek -3 CUR: _tell=9998; fread again: _tell=10998 ftell=10998;
+q1440.seek.ucrtbase.rb.no_buffer0.fseek_9000_then_fread_2048	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 2048; fread: _tell=11048; one more: _tell=11050; fseek -3 CUR: _tell=11046; fread again: _tell=13094 ftell=13094;
+q1440.seek.ucrtbase.rb.no_buffer0.fseek_9000_then_fread_4095	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 4095; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=13093; fread again: _tell=17189 ftell=17188;
+q1440.seek.ucrtbase.rb.no_buffer0.fseek_9000_then_fread_4096	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 4096; fread: _tell=13096; one more: _tell=13098; fseek -3 CUR: _tell=13094; fread again: _tell=17190 ftell=17190;
+q1440.seek.ucrtbase.rb.no_buffer0.fseek_9000_then_fread_4097	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 4097; fread: _tell=13098; one more: _tell=13098; fseek -3 CUR: _tell=13095; fread again: _tell=17193 ftell=17192;
+q1440.seek.ucrtbase.rb.no_buffer0.fseek_9000_then_fread_8192	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 8192; fread: _tell=17192; one more: _tell=17194; fseek -3 CUR: _tell=17190; fread again: _tell=20000 ftell=20000;
+q1440.seek.ucrtbase.rb.no_buffer0.fseek_9000_then_fread_10000	OK	0x00000000	-	 read 8: _tell=8; fseek 9000: _tell=9000; got 10000; fread: _tell=19000; one more: _tell=19002; fseek -3 CUR: _tell=18998; fread again: _tell=20000 ftell=20000;
+q1440.seek.ucrtbase.r+b.own_buffer_0.fseek_9000_then_fread_1	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 1; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=8999; fread again: _tell=13095 ftell=9000;
+q1440.seek.ucrtbase.r+b.own_buffer_0.fseek_9000_then_fread_511	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 511; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=9509; fread again: _tell=13605 ftell=10020;
+q1440.seek.ucrtbase.r+b.own_buffer_0.fseek_9000_then_fread_512	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 512; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=9510; fread again: _tell=13606 ftell=10022;
+q1440.seek.ucrtbase.r+b.own_buffer_0.fseek_9000_then_fread_513	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 513; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=9511; fread again: _tell=13607 ftell=10024;
+q1440.seek.ucrtbase.r+b.own_buffer_0.fseek_9000_then_fread_1000	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 1000; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=9998; fread again: _tell=14094 ftell=10998;
+q1440.seek.ucrtbase.r+b.own_buffer_0.fseek_9000_then_fread_2048	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 2048; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=11046; fread again: _tell=15142 ftell=13094;
+q1440.seek.ucrtbase.r+b.own_buffer_0.fseek_9000_then_fread_4095	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4095; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=13093; fread again: _tell=17189 ftell=17188;
+q1440.seek.ucrtbase.r+b.own_buffer_0.fseek_9000_then_fread_4096	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4096; fread: _tell=13096; one more: _tell=17192; fseek -3 CUR: _tell=13094; fread again: _tell=17190 ftell=17190;
+q1440.seek.ucrtbase.r+b.own_buffer_0.fseek_9000_then_fread_4097	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4097; fread: _tell=17192; one more: _tell=17192; fseek -3 CUR: _tell=13095; fread again: _tell=20000 ftell=17192;
+q1440.seek.ucrtbase.r+b.own_buffer_0.fseek_9000_then_fread_8192	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 8192; fread: _tell=17192; one more: _tell=20000; fseek -3 CUR: _tell=17190; fread again: _tell=20000 ftell=20000;
+q1440.seek.ucrtbase.r+b.own_buffer_0.fseek_9000_then_fread_10000	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 10000; fread: _tell=20000; one more: _tell=20000; fseek -3 CUR: _tell=18998; fread again: _tell=20000 ftell=20000;
+q1440.seek.ucrtbase.r.own_buffer_0.fseek_9000_then_fread_1	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 1; fread: _tell=9512; one more: _tell=9512; fseek -3 CUR: _tell=8999; fread again: _tell=9511 ftell=9000;
+q1440.seek.ucrtbase.r.own_buffer_0.fseek_9000_then_fread_513	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 513; fread: _tell=10024; one more: _tell=10024; fseek -3 CUR: _tell=9511; fread again: _tell=10535 ftell=10024;
+q1440.seek.ucrtbase.r.own_buffer_0.fseek_9000_then_fread_4095	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 4095; fread: _tell=13096; one more: _tell=13096; fseek -3 CUR: _tell=13093; fread again: _tell=17189 ftell=17188;
+q1440.seek.ucrtbase.r.own_buffer_0.fseek_9000_then_fread_8192	OK	0x00000000	-	 read 8: _tell=4096; fseek 9000: _tell=9000; got 8192; fread: _tell=17192; one more: _tell=17704; fseek -3 CUR: _tell=17190; fread again: _tell=20000 ftell=20000;
+q1440.seek.ucrtbase.rb.whole_buffer_read.fseek_-1_CUR	OK	0x00000000	-	 before: _tell=4096 ftell=4096; fseek=0; fseek: _tell=4095; fgetc=122; fgetc: _tell=8191 ftell=4096; fread 600=600; fread: _tell=8191 ftell=4696;
+q1440.seek.ucrtbase.rb.whole_buffer_read.fseek_0_SET	OK	0x00000000	-	 before: _tell=4096 ftell=4096; fseek=0; fseek: _tell=0; fgetc=122; fgetc: _tell=4096 ftell=1; fread 600=600; fread: _tell=4096 ftell=601;
+q1440.seek.ucrtbase.rb.whole_buffer_read.fseek_4096_SET	OK	0x00000000	-	 before: _tell=4096 ftell=4096; fseek=0; fseek: _tell=4096; fgetc=122; fgetc: _tell=8192 ftell=4097; fread 600=600; fread: _tell=8192 ftell=4697;
+q1440.seek.ucrtbase.rb.only_ungetc.fseek_0_CUR	OK	0x00000000	-	 ungetc=117; before: _tell=100 ftell=99; fseek=0; fseek: _tell=100; fgetc=117; fgetc: _tell=100 ftell=100; fread 600=600; fread: _tell=4196 ftell=700;
+q1440.seek.ucrtbase.rb.only_ungetc.fseek_-1_CUR	OK	0x00000000	-	 ungetc=117; before: _tell=100 ftell=99; fseek=0; fseek: _tell=98; fgetc=122; fgetc: _tell=610 ftell=99; fread 600=600; fread: _tell=4706 ftell=699;
+q1440.seek.ucrtbase.rb.ungetc_after_fread_8.fseek_0_CUR	OK	0x00000000	-	 before: _tell=4096 ftell=7; fseek=0; fseek: _tell=4096; fgetc=117; fgetc: _tell=4096 ftell=8; fread 600=600; fread: _tell=4096 ftell=608;
+q1440.seek.ucrtbase.rb.fread_8.fseek_4096_SET	OK	0x00000000	-	 before: _tell=4096 ftell=8; fseek=0; fseek: _tell=4096; fgetc=122; fgetc: _tell=8192 ftell=4097; fread 600=600; fread: _tell=8192 ftell=4697;
+q1440.seek.ucrtbase.rb.fread_8.fseek_0_END	OK	0x00000000	-	 before: _tell=4096 ftell=8; fseek=0; fseek: _tell=20000; fgetc=-1; fgetc: _tell=20000 ftell=20000; fread 600=0; fread: _tell=20000 ftell=20000;
+q1440.seek.ucrtbase.r+b.whole_buffer_read.fseek_-1_CUR	OK	0x00000000	-	 before: _tell=4096 ftell=4096; fseek=0; fseek: _tell=4095; fgetc=122; fgetc: _tell=8191 ftell=4096; fread 600=600; fread: _tell=8191 ftell=4696;
+q1440.seek.ucrtbase.r+b.whole_buffer_read.fseek_0_SET	OK	0x00000000	-	 before: _tell=4096 ftell=4096; fseek=0; fseek: _tell=0; fgetc=122; fgetc: _tell=4096 ftell=1; fread 600=600; fread: _tell=4096 ftell=601;
+q1440.seek.ucrtbase.r+b.whole_buffer_read.fseek_4096_SET	OK	0x00000000	-	 before: _tell=4096 ftell=4096; fseek=0; fseek: _tell=4096; fgetc=122; fgetc: _tell=8192 ftell=4097; fread 600=600; fread: _tell=8192 ftell=4697;
+q1440.seek.ucrtbase.r+b.only_ungetc.fseek_0_CUR	OK	0x00000000	-	 ungetc=-1; before: _tell=100 ftell=100; fseek=0; fseek: _tell=100; fgetc=122; fgetc: _tell=4196 ftell=101; fread 600=600; fread: _tell=4196 ftell=701;
+q1440.seek.ucrtbase.r+b.only_ungetc.fseek_-1_CUR	OK	0x00000000	-	 ungetc=-1; before: _tell=100 ftell=100; fseek=0; fseek: _tell=99; fgetc=122; fgetc: _tell=4195 ftell=100; fread 600=600; fread: _tell=4195 ftell=700;
+q1440.seek.ucrtbase.r+b.ungetc_after_fread_8.fseek_0_CUR	OK	0x00000000	-	 before: _tell=4096 ftell=7; fseek=0; fseek: _tell=7; fgetc=122; fgetc: _tell=4103 ftell=8; fread 600=600; fread: _tell=4103 ftell=608;
+q1440.seek.ucrtbase.r+b.fread_8.fseek_4096_SET	OK	0x00000000	-	 before: _tell=4096 ftell=8; fseek=0; fseek: _tell=4096; fgetc=122; fgetc: _tell=8192 ftell=4097; fread 600=600; fread: _tell=8192 ftell=4697;
+q1440.seek.ucrtbase.r+b.fread_8.fseek_0_END	OK	0x00000000	-	 before: _tell=4096 ftell=8; fseek=0; fseek: _tell=20000; fgetc=-1; fgetc: _tell=20000 ftell=20000; fread 600=0; fread: _tell=20000 ftell=20000;
+q1440.seek.end	INFO	-	-	starts=1
+q1440.expand.100%a %SystemRoot%	OK	0x00000000	-	ExpandEnvironmentStringsW=11 "100%a [SR]" RtlExpandEnvironmentStrings_U=00000000 length=20 needed=22 "100%a [SR]" A=11 "100%a [SR]"
+q1440.expand.%none% %SystemRoot%	OK	0x00000000	-	ExpandEnvironmentStringsW=12 "%none% [SR]" RtlExpandEnvironmentStrings_U=00000000 length=22 needed=24 "%none% [SR]" A=12 "%none% [SR]"
+q1440.expand.%none%SystemRoot%	OK	0x00000000	-	ExpandEnvironmentStringsW=10 "%none[SR]" RtlExpandEnvironmentStrings_U=00000000 length=18 needed=20 "%none[SR]" A=10 "%none[SR]"
+q1440.expand.%%SystemRoot%	OK	0x00000000	-	ExpandEnvironmentStringsW=6 "%[SR]" RtlExpandEnvironmentStrings_U=00000000 length=10 needed=12 "%[SR]" A=6 "%[SR]"
+q1440.expand.%%SystemRoot%%	OK	0x00000000	-	ExpandEnvironmentStringsW=7 "%[SR]%" RtlExpandEnvironmentStrings_U=00000000 length=12 needed=14 "%[SR]%" A=7 "%[SR]%"
+q1440.expand.%SystemRoot	OK	0x00000000	-	ExpandEnvironmentStringsW=12 "%SystemRoot" RtlExpandEnvironmentStrings_U=00000000 length=22 needed=24 "%SystemRoot" A=12 "%SystemRoot"
+q1440.expand.SystemRoot%	OK	0x00000000	-	ExpandEnvironmentStringsW=12 "SystemRoot%" RtlExpandEnvironmentStrings_U=00000000 length=22 needed=24 "SystemRoot%" A=12 "SystemRoot%"
+q1440.expand.100% of %SystemRoot%	OK	0x00000000	-	ExpandEnvironmentStringsW=13 "100% of [SR]" RtlExpandEnvironmentStrings_U=00000000 length=24 needed=26 "100% of [SR]" A=13 "100% of [SR]"
+q1440.expand.%a%b%SystemRoot%c%	OK	0x00000000	-	ExpandEnvironmentStringsW=11 "%a%b[SR]c%" RtlExpandEnvironmentStrings_U=00000000 length=20 needed=22 "%a%b[SR]c%" A=11 "%a%b[SR]c%"
+q1440.expand.%	OK	0x00000000	-	ExpandEnvironmentStringsW=2 "%" RtlExpandEnvironmentStrings_U=00000000 length=2 needed=4 "%" A=2 "%"
+q1440.expand.%%	OK	0x00000000	-	ExpandEnvironmentStringsW=3 "%%" RtlExpandEnvironmentStrings_U=00000000 length=4 needed=6 "%%" A=3 "%%"
+q1440.expand.%%%	OK	0x00000000	-	ExpandEnvironmentStringsW=4 "%%%" RtlExpandEnvironmentStrings_U=00000000 length=6 needed=8 "%%%" A=4 "%%%"
+q1440.expand.%=C:%	OK	0x00000000	-	ExpandEnvironmentStringsW=6 "%=C:%" RtlExpandEnvironmentStrings_U=00000000 length=10 needed=12 "%=C:%" A=6 "%=C:%"
+q1440.expand.% SystemRoot%	OK	0x00000000	-	ExpandEnvironmentStringsW=14 "% SystemRoot%" RtlExpandEnvironmentStrings_U=00000000 length=26 needed=28 "% SystemRoot%" A=14 "% SystemRoot%"
+q1440.expand.%SystemRoot %	OK	0x00000000	-	ExpandEnvironmentStringsW=14 "%SystemRoot %" RtlExpandEnvironmentStrings_U=00000000 length=26 needed=28 "%SystemRoot %" A=14 "%SystemRoot %"
+q1440.expand.%systemroot%	OK	0x00000000	-	ExpandEnvironmentStringsW=5 "[SR]" RtlExpandEnvironmentStrings_U=00000000 length=8 needed=10 "[SR]" A=5 "[SR]"
+q1440.expand.%Q1440E%	OK	0x00000000	-	ExpandEnvironmentStringsW=1 "" RtlExpandEnvironmentStrings_U=00000000 length=0 needed=2 "" A=1 ""
+q1440.expand.%Q1440P%	OK	0x00000000	-	ExpandEnvironmentStringsW=13 "%SystemRoot%" RtlExpandEnvironmentStrings_U=00000000 length=24 needed=26 "%SystemRoot%" A=13 "%SystemRoot%"
+q1440.expand.x%Q1440E%y	OK	0x00000000	-	ExpandEnvironmentStringsW=3 "xy" RtlExpandEnvironmentStrings_U=00000000 length=4 needed=6 "xy" A=3 "xy"
+q1440.expand.end	INFO	-	-	starts=1

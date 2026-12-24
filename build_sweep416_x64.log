@@ -1,0 +1,64 @@
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x64'
+sweep416_oracle.c
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x64'
+
+D:\a\Titania\Titania>rem x64 x64 or x86, out\bin\sweep416\x64 the folder of the oracle: the programs made here before, and the same source with cl 
+
+D:\a\Titania\Titania>set R=tools\win_probe\run27 
+
+D:\a\Titania\Titania>set B=64 
+
+D:\a\Titania\Titania>if "x64" == "x86" set B=32 
+
+D:\a\Titania\Titania>set O=out\bin\sweep416\x64\x27_64 
+
+D:\a\Titania\Titania>mkdir out\bin\sweep416\x64\x27_64 
+
+D:\a\Titania\Titania>copy /y tools\win_probe\run27\x27_64\clang_*.exe out\bin\sweep416\x64\x27_64 
+tools\win_probe\run27\x27_64\clang_a_msvcrt.exe
+tools\win_probe\run27\x27_64\clang_a_vcruntime.exe
+tools\win_probe\run27\x27_64\clang_sc_msvcrt.exe
+tools\win_probe\run27\x27_64\clang_sc_vcruntime.exe
+        4 file(s) copied.
+
+D:\a\Titania\Titania>set C=cl /nologo /O2 /GS- /std:c++17 /DREALCL tools\win_probe\run27\eh27.cpp 
+
+D:\a\Titania\Titania>set L=/link /nodefaultlib /entry:start /subsystem:console kernel32.lib user32.lib tools\win_probe\run27\msvcrt64.lib 
+
+D:\a\Titania\Titania>if "64" == "32" goto x86 
+
+D:\a\Titania\Titania>set L=/link /nodefaultlib /entry:start /subsystem:console kernel32.lib user32.lib tools\win_probe\run27\msvcrt64.lib "/alternatename:??_7type_info@@6B@=tivt" /alternatename:__intrinsic_setjmp=_setjmp /alternatename:__intrinsic_setjmpex=_setjmpex 
+
+D:\a\Titania\Titania>cl /nologo /O2 /GS- /std:c++17 /DREALCL tools\win_probe\run27\eh27.cpp /EHsc /d2FH4- /MD /Fe:out\bin\sweep416\x64\x27_64\cl_sc_fh3_vcruntime.exe user32.lib 
+eh27.cpp
+D:\a\Titania\Titania\tools\win_probe\run27\eh27.cpp(40) : warning C4722: 'DThrow::~DThrow': destructor never returns, potential memory leak
+
+D:\a\Titania\Titania>cl /nologo /O2 /GS- /std:c++17 /DREALCL tools\win_probe\run27\eh27.cpp /EHa /d2FH4- /MD /Fe:out\bin\sweep416\x64\x27_64\cl_a_fh3_vcruntime.exe user32.lib 
+eh27.cpp
+D:\a\Titania\Titania\tools\win_probe\run27\eh27.cpp(40) : warning C4722: 'DThrow::~DThrow': destructor never returns, potential memory leak
+
+D:\a\Titania\Titania>cl /nologo /O2 /GS- /std:c++17 /DREALCL tools\win_probe\run27\eh27.cpp /EHsc /MD /Fe:out\bin\sweep416\x64\x27_64\cl_sc_fh4_vcruntime.exe user32.lib 
+eh27.cpp
+D:\a\Titania\Titania\tools\win_probe\run27\eh27.cpp(40) : warning C4722: 'DThrow::~DThrow': destructor never returns, potential memory leak
+
+D:\a\Titania\Titania>cl /nologo /O2 /GS- /std:c++17 /DREALCL tools\win_probe\run27\eh27.cpp /EHa /MD /Fe:out\bin\sweep416\x64\x27_64\cl_a_fh4_vcruntime.exe user32.lib 
+eh27.cpp
+D:\a\Titania\Titania\tools\win_probe\run27\eh27.cpp(40) : warning C4722: 'DThrow::~DThrow': destructor never returns, potential memory leak
+
+D:\a\Titania\Titania>cl /nologo /O2 /GS- /std:c++17 /DREALCL tools\win_probe\run27\eh27.cpp /EHsc /d2FH4- /DMSVCRT_DLL /Fe:out\bin\sweep416\x64\x27_64\cl_sc_fh3_msvcrt.exe /link /nodefaultlib /entry:start /subsystem:console kernel32.lib user32.lib tools\win_probe\run27\msvcrt64.lib "/alternatename:??_7type_info@@6B@=tivt" /alternatename:__intrinsic_setjmp=_setjmp /alternatename:__intrinsic_setjmpex=_setjmpex 
+eh27.cpp
+D:\a\Titania\Titania\tools\win_probe\run27\eh27.cpp(40) : warning C4722: 'DThrow::~DThrow': destructor never returns, potential memory leak
+
+D:\a\Titania\Titania>cl /nologo /O2 /GS- /std:c++17 /DREALCL tools\win_probe\run27\eh27.cpp /EHa /d2FH4- /DMSVCRT_DLL /Fe:out\bin\sweep416\x64\x27_64\cl_a_fh3_msvcrt.exe /link /nodefaultlib /entry:start /subsystem:console kernel32.lib user32.lib tools\win_probe\run27\msvcrt64.lib "/alternatename:??_7type_info@@6B@=tivt" /alternatename:__intrinsic_setjmp=_setjmp /alternatename:__intrinsic_setjmpex=_setjmpex 
+eh27.cpp
+D:\a\Titania\Titania\tools\win_probe\run27\eh27.cpp(40) : warning C4722: 'DThrow::~DThrow': destructor never returns, potential memory leak
+
+D:\a\Titania\Titania>exit /b 0 

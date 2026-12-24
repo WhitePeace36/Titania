@@ -1,0 +1,581 @@
+#oracle v2 suite=q1440unload ptr=4 groups=5
+q1440.u.hdr.untouched.GetProcAddress.name.prepared	OK	-	-	yes
+q1440.u.hdr.untouched.GetProcAddress.name.GetProcAddress.name	OK	-	-	yes error kept
+q1440.u.hdr.untouched.GetProcAddress.name.exceptions	OK	-	-	0
+q1440.u.hdr.untouched.GetProcAddress.name.run	OK	0x00000000	-	lines=3
+q1440.u.hdr.untouched.GetProcAddress.ordinal.prepared	OK	-	-	yes
+q1440.u.hdr.untouched.GetProcAddress.ordinal.GetProcAddress.ordinal	OK	-	-	yes error kept
+q1440.u.hdr.untouched.GetProcAddress.ordinal.exceptions	OK	-	-	0
+q1440.u.hdr.untouched.GetProcAddress.ordinal.run	OK	0x00000000	-	lines=3
+q1440.u.hdr.untouched.GetProcAddress.missing.prepared	OK	-	-	yes
+q1440.u.hdr.untouched.GetProcAddress.missing.GetProcAddress.missing	OK	-	-	no error=127
+q1440.u.hdr.untouched.GetProcAddress.missing.exceptions	OK	-	-	0
+q1440.u.hdr.untouched.GetProcAddress.missing.run	OK	0x00000000	-	lines=3
+q1440.u.hdr.untouched.LoadLibrary.prepared	OK	-	-	yes
+q1440.u.hdr.untouched.LoadLibrary.LoadLibrary.importer	OK	-	-	yes error kept
+q1440.u.hdr.untouched.LoadLibrary.the_import_works	OK	-	-	1441
+q1440.u.hdr.untouched.LoadLibrary.exceptions	OK	-	-	0
+q1440.u.hdr.untouched.LoadLibrary.run	OK	0x00000000	-	lines=4
+q1440.u.hdr.closed.GetProcAddress.name.prepared	OK	-	-	yes
+q1440.u.hdr.closed.GetProcAddress.name.vectored_handler	OK	-	-	C0000005 in ntdll.dll reads a.dll+0
+q1440.u.hdr.closed.GetProcAddress.name.GetProcAddress.name	OK	-	-	no error=127
+q1440.u.hdr.closed.GetProcAddress.name.exceptions	OK	-	-	1
+q1440.u.hdr.closed.GetProcAddress.name.run	OK	0x00000000	-	lines=4
+q1440.u.hdr.closed.GetProcAddress.ordinal.prepared	OK	-	-	yes
+q1440.u.hdr.closed.GetProcAddress.ordinal.vectored_handler	OK	-	-	C0000005 in ntdll.dll reads a.dll+0
+q1440.u.hdr.closed.GetProcAddress.ordinal.GetProcAddress.ordinal	OK	-	-	no error=182
+q1440.u.hdr.closed.GetProcAddress.ordinal.exceptions	OK	-	-	1
+q1440.u.hdr.closed.GetProcAddress.ordinal.run	OK	0x00000000	-	lines=4
+q1440.u.hdr.closed.GetProcAddress.missing.prepared	OK	-	-	yes
+q1440.u.hdr.closed.GetProcAddress.missing.vectored_handler	OK	-	-	C0000005 in ntdll.dll reads a.dll+0
+q1440.u.hdr.closed.GetProcAddress.missing.GetProcAddress.missing	OK	-	-	no error=127
+q1440.u.hdr.closed.GetProcAddress.missing.exceptions	OK	-	-	1
+q1440.u.hdr.closed.GetProcAddress.missing.run	OK	0x00000000	-	lines=4
+q1440.u.hdr.closed.LoadLibrary.prepared	OK	-	-	yes
+q1440.u.hdr.closed.LoadLibrary.vectored_handler	OK	-	-	C0000005 in ntdll.dll reads a.dll+0
+q1440.u.hdr.closed.LoadLibrary.LoadLibrary.importer	OK	-	-	no error=193
+q1440.u.hdr.closed.LoadLibrary.exceptions	OK	-	-	1
+q1440.u.hdr.closed.LoadLibrary.run	OK	0x00000000	-	lines=4
+q1440.u.hdr.guard.GetProcAddress.name.prepared	OK	-	-	yes
+q1440.u.hdr.guard.GetProcAddress.name.vectored_handler	OK	-	-	80000001 in ntdll.dll reads a.dll+0
+q1440.u.hdr.guard.GetProcAddress.name.GetProcAddress.name	OK	-	-	no error=127
+q1440.u.hdr.guard.GetProcAddress.name.exceptions	OK	-	-	1
+q1440.u.hdr.guard.GetProcAddress.name.run	OK	0x00000000	-	lines=4
+q1440.u.hdr.guard.GetProcAddress.ordinal.prepared	OK	-	-	yes
+q1440.u.hdr.guard.GetProcAddress.ordinal.vectored_handler	OK	-	-	80000001 in ntdll.dll reads a.dll+0
+q1440.u.hdr.guard.GetProcAddress.ordinal.GetProcAddress.ordinal	OK	-	-	no error=182
+q1440.u.hdr.guard.GetProcAddress.ordinal.exceptions	OK	-	-	1
+q1440.u.hdr.guard.GetProcAddress.ordinal.run	OK	0x00000000	-	lines=4
+q1440.u.hdr.guard.GetProcAddress.missing.prepared	OK	-	-	yes
+q1440.u.hdr.guard.GetProcAddress.missing.vectored_handler	OK	-	-	80000001 in ntdll.dll reads a.dll+0
+q1440.u.hdr.guard.GetProcAddress.missing.GetProcAddress.missing	OK	-	-	no error=127
+q1440.u.hdr.guard.GetProcAddress.missing.exceptions	OK	-	-	1
+q1440.u.hdr.guard.GetProcAddress.missing.run	OK	0x00000000	-	lines=4
+q1440.u.hdr.guard.LoadLibrary.prepared	OK	-	-	yes
+q1440.u.hdr.guard.LoadLibrary.vectored_handler	OK	-	-	80000001 in ntdll.dll reads a.dll+0
+q1440.u.hdr.guard.LoadLibrary.LoadLibrary.importer	OK	-	-	no error=193
+q1440.u.hdr.guard.LoadLibrary.exceptions	OK	-	-	1
+q1440.u.hdr.guard.LoadLibrary.run	OK	0x00000000	-	lines=4
+q1440.u.hdr.exports_closed.GetProcAddress.name.prepared	OK	-	-	yes
+q1440.u.hdr.exports_closed.GetProcAddress.name.vectored_handler	OK	-	-	C0000005 in ntdll.dll reads a.dll+5024
+q1440.u.hdr.exports_closed.GetProcAddress.name.run	OK	0xC0000005	-	lines=2
+q1440.u.hdr.exports_closed.GetProcAddress.ordinal.prepared	OK	-	-	yes
+q1440.u.hdr.exports_closed.GetProcAddress.ordinal.vectored_handler	OK	-	-	C0000005 in ntdll.dll reads a.dll+5010
+q1440.u.hdr.exports_closed.GetProcAddress.ordinal.run	OK	0xC0000005	-	lines=2
+q1440.u.hdr.exports_closed.GetProcAddress.missing.prepared	OK	-	-	yes
+q1440.u.hdr.exports_closed.GetProcAddress.missing.vectored_handler	OK	-	-	C0000005 in ntdll.dll reads a.dll+5024
+q1440.u.hdr.exports_closed.GetProcAddress.missing.run	OK	0xC0000005	-	lines=2
+q1440.u.hdr.exports_closed.LoadLibrary.prepared	OK	-	-	yes
+q1440.u.hdr.exports_closed.LoadLibrary.vectored_handler	OK	-	-	C0000005 in ntdll.dll reads a.dll+501C
+q1440.u.hdr.exports_closed.LoadLibrary.run	OK	0xC0000005	-	lines=2
+q1440.u.hdr.exports_guard.GetProcAddress.name.prepared	OK	-	-	yes
+q1440.u.hdr.exports_guard.GetProcAddress.name.vectored_handler	OK	-	-	80000001 in ntdll.dll reads a.dll+5024
+q1440.u.hdr.exports_guard.GetProcAddress.name.run	OK	0x80000001	-	lines=2
+q1440.u.hdr.exports_guard.GetProcAddress.ordinal.prepared	OK	-	-	yes
+q1440.u.hdr.exports_guard.GetProcAddress.ordinal.vectored_handler	OK	-	-	80000001 in ntdll.dll reads a.dll+5010
+q1440.u.hdr.exports_guard.GetProcAddress.ordinal.run	OK	0x80000001	-	lines=2
+q1440.u.hdr.exports_guard.GetProcAddress.missing.prepared	OK	-	-	yes
+q1440.u.hdr.exports_guard.GetProcAddress.missing.vectored_handler	OK	-	-	80000001 in ntdll.dll reads a.dll+5024
+q1440.u.hdr.exports_guard.GetProcAddress.missing.run	OK	0x80000001	-	lines=2
+q1440.u.hdr.exports_guard.LoadLibrary.prepared	OK	-	-	yes
+q1440.u.hdr.exports_guard.LoadLibrary.vectored_handler	OK	-	-	80000001 in ntdll.dll reads a.dll+501C
+q1440.u.hdr.exports_guard.LoadLibrary.run	OK	0x80000001	-	lines=2
+q1440.u.hdr.e_lfanew.GetProcAddress.name.prepared	OK	-	-	yes
+q1440.u.hdr.e_lfanew.GetProcAddress.name.GetProcAddress.name	OK	-	-	no error=127
+q1440.u.hdr.e_lfanew.GetProcAddress.name.exceptions	OK	-	-	0
+q1440.u.hdr.e_lfanew.GetProcAddress.name.run	OK	0x00000000	-	lines=3
+q1440.u.hdr.e_lfanew.GetProcAddress.ordinal.prepared	OK	-	-	yes
+q1440.u.hdr.e_lfanew.GetProcAddress.ordinal.GetProcAddress.ordinal	OK	-	-	no error=182
+q1440.u.hdr.e_lfanew.GetProcAddress.ordinal.exceptions	OK	-	-	0
+q1440.u.hdr.e_lfanew.GetProcAddress.ordinal.run	OK	0x00000000	-	lines=3
+q1440.u.hdr.e_lfanew.GetProcAddress.missing.prepared	OK	-	-	yes
+q1440.u.hdr.e_lfanew.GetProcAddress.missing.GetProcAddress.missing	OK	-	-	no error=127
+q1440.u.hdr.e_lfanew.GetProcAddress.missing.exceptions	OK	-	-	0
+q1440.u.hdr.e_lfanew.GetProcAddress.missing.run	OK	0x00000000	-	lines=3
+q1440.u.hdr.e_lfanew.LoadLibrary.prepared	OK	-	-	yes
+q1440.u.hdr.e_lfanew.LoadLibrary.LoadLibrary.importer	OK	-	-	no error=193
+q1440.u.hdr.e_lfanew.LoadLibrary.exceptions	OK	-	-	0
+q1440.u.hdr.e_lfanew.LoadLibrary.run	OK	0x00000000	-	lines=3
+q1440.u.hdr.zeroed.GetProcAddress.name.prepared	OK	-	-	yes
+q1440.u.hdr.zeroed.GetProcAddress.name.GetProcAddress.name	OK	-	-	no error=127
+q1440.u.hdr.zeroed.GetProcAddress.name.exceptions	OK	-	-	0
+q1440.u.hdr.zeroed.GetProcAddress.name.run	OK	0x00000000	-	lines=3
+q1440.u.hdr.zeroed.GetProcAddress.ordinal.prepared	OK	-	-	yes
+q1440.u.hdr.zeroed.GetProcAddress.ordinal.GetProcAddress.ordinal	OK	-	-	no error=182
+q1440.u.hdr.zeroed.GetProcAddress.ordinal.exceptions	OK	-	-	0
+q1440.u.hdr.zeroed.GetProcAddress.ordinal.run	OK	0x00000000	-	lines=3
+q1440.u.hdr.zeroed.GetProcAddress.missing.prepared	OK	-	-	yes
+q1440.u.hdr.zeroed.GetProcAddress.missing.GetProcAddress.missing	OK	-	-	no error=127
+q1440.u.hdr.zeroed.GetProcAddress.missing.exceptions	OK	-	-	0
+q1440.u.hdr.zeroed.GetProcAddress.missing.run	OK	0x00000000	-	lines=3
+q1440.u.hdr.zeroed.LoadLibrary.prepared	OK	-	-	yes
+q1440.u.hdr.zeroed.LoadLibrary.LoadLibrary.importer	OK	-	-	no error=193
+q1440.u.hdr.zeroed.LoadLibrary.exceptions	OK	-	-	0
+q1440.u.hdr.zeroed.LoadLibrary.run	OK	0x00000000	-	lines=3
+q1440.u.hdr.filled_E7.GetProcAddress.name.prepared	OK	-	-	yes
+q1440.u.hdr.filled_E7.GetProcAddress.name.GetProcAddress.name	OK	-	-	no error=127
+q1440.u.hdr.filled_E7.GetProcAddress.name.exceptions	OK	-	-	0
+q1440.u.hdr.filled_E7.GetProcAddress.name.run	OK	0x00000000	-	lines=3
+q1440.u.hdr.filled_E7.GetProcAddress.ordinal.prepared	OK	-	-	yes
+q1440.u.hdr.filled_E7.GetProcAddress.ordinal.GetProcAddress.ordinal	OK	-	-	no error=182
+q1440.u.hdr.filled_E7.GetProcAddress.ordinal.exceptions	OK	-	-	0
+q1440.u.hdr.filled_E7.GetProcAddress.ordinal.run	OK	0x00000000	-	lines=3
+q1440.u.hdr.filled_E7.GetProcAddress.missing.prepared	OK	-	-	yes
+q1440.u.hdr.filled_E7.GetProcAddress.missing.GetProcAddress.missing	OK	-	-	no error=127
+q1440.u.hdr.filled_E7.GetProcAddress.missing.exceptions	OK	-	-	0
+q1440.u.hdr.filled_E7.GetProcAddress.missing.run	OK	0x00000000	-	lines=3
+q1440.u.hdr.filled_E7.LoadLibrary.prepared	OK	-	-	yes
+q1440.u.hdr.filled_E7.LoadLibrary.LoadLibrary.importer	OK	-	-	no error=193
+q1440.u.hdr.filled_E7.LoadLibrary.exceptions	OK	-	-	0
+q1440.u.hdr.filled_E7.LoadLibrary.run	OK	0x00000000	-	lines=3
+q1440.u.end	INFO	-	-	starts=1
+q1440.u.stack.untouched.CreateThread.prepared	OK	-	-	yes
+q1440.u.stack.untouched.CreateThread.result	OK	-	-	yes error kept
+q1440.u.stack.untouched.CreateThread.stack	OK	-	-	reserve 800000 commit 1000
+q1440.u.stack.untouched.CreateThread.run	OK	0x00000000	-	lines=3
+q1440.u.stack.untouched.CreateThread.commit_1MB.prepared	OK	-	-	yes
+q1440.u.stack.untouched.CreateThread.commit_1MB.result	OK	-	-	yes error kept
+q1440.u.stack.untouched.CreateThread.commit_1MB.stack	OK	-	-	reserve 800000 commit 100000
+q1440.u.stack.untouched.CreateThread.commit_1MB.run	OK	0x00000000	-	lines=3
+q1440.u.stack.untouched.CreateRemoteThread.prepared	OK	-	-	yes
+q1440.u.stack.untouched.CreateRemoteThread.result	OK	-	-	yes error kept
+q1440.u.stack.untouched.CreateRemoteThread.stack	OK	-	-	reserve 800000 commit 1000
+q1440.u.stack.untouched.CreateRemoteThread.run	OK	0x00000000	-	lines=3
+q1440.u.stack.untouched.NtCreateThreadEx.prepared	OK	-	-	yes
+q1440.u.stack.untouched.NtCreateThreadEx.result	OK	-	-	00000000
+q1440.u.stack.untouched.NtCreateThreadEx.stack	OK	-	-	reserve 800000 commit 1000
+q1440.u.stack.untouched.NtCreateThreadEx.run	OK	0x00000000	-	lines=3
+q1440.u.stack.untouched.RtlCreateUserThread.prepared	OK	-	-	yes
+q1440.u.stack.untouched.RtlCreateUserThread.result	OK	-	-	00000000
+q1440.u.stack.untouched.RtlCreateUserThread.stack	OK	-	-	reserve 800000 commit 1000
+q1440.u.stack.untouched.RtlCreateUserThread.run	OK	0x00000000	-	lines=3
+q1440.u.stack.untouched._beginthreadex.prepared	OK	-	-	yes
+q1440.u.stack.untouched._beginthreadex.result	OK	-	-	yes error kept
+q1440.u.stack.untouched._beginthreadex.stack	OK	-	-	reserve 800000 commit 2000
+q1440.u.stack.untouched._beginthreadex.run	OK	0x00000000	-	lines=3
+q1440.u.stack.untouched.QueueUserWorkItem.prepared	OK	-	-	yes
+q1440.u.stack.untouched.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000
+q1440.u.stack.untouched.QueueUserWorkItem.run	OK	0x00000000	-	lines=2
+q1440.u.stack.untouched.CreateThreadpool.prepared	OK	-	-	yes
+q1440.u.stack.untouched.CreateThreadpool.result	OK	-	-	yes error kept
+q1440.u.stack.untouched.CreateThreadpool.stack	OK	-	-	reserve 800000 commit 1000
+q1440.u.stack.untouched.CreateThreadpool.run	OK	0x00000000	-	lines=3
+q1440.u.stack.untouched.QueryThreadpoolStackInformation.prepared	OK	-	-	yes
+q1440.u.stack.untouched.QueryThreadpoolStackInformation.result	OK	-	-	yes error kept
+q1440.u.stack.untouched.QueryThreadpoolStackInformation.pool	OK	-	-	1 reserve 800000 commit 1000
+q1440.u.stack.untouched.QueryThreadpoolStackInformation.run	OK	0x00000000	-	lines=3
+q1440.u.stack.untouched.CreateTimerQueueTimer.prepared	OK	-	-	yes
+q1440.u.stack.untouched.CreateTimerQueueTimer.result	OK	-	-	yes error kept
+q1440.u.stack.untouched.CreateTimerQueueTimer.stack	OK	-	-	reserve 800000 commit 1000
+q1440.u.stack.untouched.CreateTimerQueueTimer.run	OK	0x00000000	-	lines=3
+q1440.u.stack.untouched.CreateFiber.prepared	OK	-	-	yes
+q1440.u.stack.untouched.CreateFiber.result	OK	-	-	yes error kept
+q1440.u.stack.untouched.CreateFiber.stack	OK	-	-	reserve 800000 commit 1000
+q1440.u.stack.untouched.CreateFiber.run	OK	0x00000000	-	lines=3
+q1440.u.stack.untouched.NtQueryInformationProcess.37.prepared	OK	-	-	yes
+q1440.u.stack.untouched.NtQueryInformationProcess.37.result	OK	-	-	00000000 reserve 800000 commit 1000
+q1440.u.stack.untouched.NtQueryInformationProcess.37.run	OK	0x00000000	-	lines=2
+q1440.u.stack.untouched.LoadLibrary.prepared	OK	-	-	yes
+q1440.u.stack.untouched.LoadLibrary.result	OK	-	-	yes error=203
+q1440.u.stack.untouched.LoadLibrary.GetModuleHandle	OK	-	-	yes error kept
+q1440.u.stack.untouched.LoadLibrary.FindResource	OK	-	-	no error=1812
+q1440.u.stack.untouched.LoadLibrary.run	OK	0x00000000	-	lines=4
+q1440.u.stack.closed.CreateThread.prepared	OK	-	-	yes
+q1440.u.stack.closed.CreateThread.result	OK	-	-	no error=998
+q1440.u.stack.closed.CreateThread.stack	OK	-	-	-
+q1440.u.stack.closed.CreateThread.vectored_handler	OK	-	-	C0000005 in ucrtbase.dll reads u8.exe
+q1440.u.stack.closed.CreateThread.run	OK	0xC0000005	-	lines=4
+q1440.u.stack.closed.CreateThread.commit_1MB.prepared	OK	-	-	yes
+q1440.u.stack.closed.CreateThread.commit_1MB.result	OK	-	-	no error=998
+q1440.u.stack.closed.CreateThread.commit_1MB.stack	OK	-	-	-
+q1440.u.stack.closed.CreateThread.commit_1MB.vectored_handler	OK	-	-	C0000005 in ucrtbase.dll reads u8.exe
+q1440.u.stack.closed.CreateThread.commit_1MB.run	OK	0xC0000005	-	lines=4
+q1440.u.stack.closed.CreateRemoteThread.prepared	OK	-	-	yes
+q1440.u.stack.closed.CreateRemoteThread.result	OK	-	-	no error=998
+q1440.u.stack.closed.CreateRemoteThread.stack	OK	-	-	-
+q1440.u.stack.closed.CreateRemoteThread.vectored_handler	OK	-	-	C0000005 in ucrtbase.dll reads u8.exe
+q1440.u.stack.closed.CreateRemoteThread.run	OK	0xC0000005	-	lines=4
+q1440.u.stack.closed.NtCreateThreadEx.prepared	OK	-	-	yes
+q1440.u.stack.closed.NtCreateThreadEx.result	OK	-	-	C0000005
+q1440.u.stack.closed.NtCreateThreadEx.stack	OK	-	-	-
+q1440.u.stack.closed.NtCreateThreadEx.vectored_handler	OK	-	-	C0000005 in ucrtbase.dll reads u8.exe
+q1440.u.stack.closed.NtCreateThreadEx.run	OK	0xC0000005	-	lines=4
+q1440.u.stack.closed.RtlCreateUserThread.prepared	OK	-	-	yes
+q1440.u.stack.closed.RtlCreateUserThread.result	OK	-	-	C0000005
+q1440.u.stack.closed.RtlCreateUserThread.stack	OK	-	-	-
+q1440.u.stack.closed.RtlCreateUserThread.vectored_handler	OK	-	-	C0000005 in ucrtbase.dll reads u8.exe
+q1440.u.stack.closed.RtlCreateUserThread.run	OK	0xC0000005	-	lines=4
+q1440.u.stack.closed._beginthreadex.prepared	OK	-	-	yes
+q1440.u.stack.closed._beginthreadex.result	OK	-	-	no error=998
+q1440.u.stack.closed._beginthreadex.stack	OK	-	-	-
+q1440.u.stack.closed._beginthreadex.vectored_handler	OK	-	-	C0000005 in ucrtbase.dll reads u8.exe
+q1440.u.stack.closed._beginthreadex.run	OK	0xC0000005	-	lines=4
+q1440.u.stack.closed.QueueUserWorkItem.prepared	OK	-	-	yes
+q1440.u.stack.closed.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000
+q1440.u.stack.closed.QueueUserWorkItem.vectored_handler	OK	-	-	C0000005 in ucrtbase.dll reads u8.exe
+q1440.u.stack.closed.QueueUserWorkItem.run	OK	0xC0000005	-	lines=3
+q1440.u.stack.closed.CreateThreadpool.prepared	OK	-	-	yes
+q1440.u.stack.closed.CreateThreadpool.vectored_handler	OK	-	-	C0000005 in ntdll.dll reads u8.exe
+q1440.u.stack.closed.CreateThreadpool.result	OK	-	-	no error=193
+q1440.u.stack.closed.CreateThreadpool.vectored_handler#2	OK	-	-	C0000005 in ucrtbase.dll reads u8.exe
+q1440.u.stack.closed.CreateThreadpool.run	OK	0xC0000005	-	lines=4
+q1440.u.stack.closed.QueryThreadpoolStackInformation.prepared	OK	-	-	yes
+q1440.u.stack.closed.QueryThreadpoolStackInformation.vectored_handler	OK	-	-	C0000005 in ntdll.dll reads u8.exe
+q1440.u.stack.closed.QueryThreadpoolStackInformation.result	OK	-	-	no error=193
+q1440.u.stack.closed.QueryThreadpoolStackInformation.vectored_handler#2	OK	-	-	C0000005 in ucrtbase.dll reads u8.exe
+q1440.u.stack.closed.QueryThreadpoolStackInformation.run	OK	0xC0000005	-	lines=4
+q1440.u.stack.closed.CreateTimerQueueTimer.prepared	OK	-	-	yes
+q1440.u.stack.closed.CreateTimerQueueTimer.result	OK	-	-	yes error kept
+q1440.u.stack.closed.CreateTimerQueueTimer.stack	OK	-	-	reserve 800000 commit 1000
+q1440.u.stack.closed.CreateTimerQueueTimer.vectored_handler	OK	-	-	C0000005 in ucrtbase.dll reads u8.exe
+q1440.u.stack.closed.CreateTimerQueueTimer.run	OK	0xC0000005	-	lines=4
+q1440.u.stack.closed.CreateFiber.prepared	OK	-	-	yes
+q1440.u.stack.closed.CreateFiber.vectored_handler	OK	-	-	C0000005 in ntdll.dll reads u8.exe
+q1440.u.stack.closed.CreateFiber.result	OK	-	-	no error=193
+q1440.u.stack.closed.CreateFiber.stack	OK	-	-	-
+q1440.u.stack.closed.CreateFiber.vectored_handler#2	OK	-	-	C0000005 in ucrtbase.dll reads u8.exe
+q1440.u.stack.closed.CreateFiber.run	OK	0xC0000005	-	lines=5
+q1440.u.stack.closed.NtQueryInformationProcess.37.prepared	OK	-	-	yes
+q1440.u.stack.closed.NtQueryInformationProcess.37.result	OK	-	-	00000000 reserve 800000 commit 1000
+q1440.u.stack.closed.NtQueryInformationProcess.37.vectored_handler	OK	-	-	C0000005 in ucrtbase.dll reads u8.exe
+q1440.u.stack.closed.NtQueryInformationProcess.37.run	OK	0xC0000005	-	lines=3
+q1440.u.stack.closed.LoadLibrary.prepared	OK	-	-	yes
+q1440.u.stack.closed.LoadLibrary.result	OK	-	-	yes error=203
+q1440.u.stack.closed.LoadLibrary.GetModuleHandle	OK	-	-	yes error kept
+q1440.u.stack.closed.LoadLibrary.vectored_handler	OK	-	-	C0000005 in ntdll.dll reads u8.exe
+q1440.u.stack.closed.LoadLibrary.FindResource	OK	-	-	no error=1812
+q1440.u.stack.closed.LoadLibrary.vectored_handler#2	OK	-	-	C0000005 in ucrtbase.dll reads u8.exe
+q1440.u.stack.closed.LoadLibrary.run	OK	0xC0000005	-	lines=6
+q1440.u.stack.guard.CreateThread.prepared	OK	-	-	yes
+q1440.u.stack.guard.CreateThread.result	OK	-	-	no error=2147483649
+q1440.u.stack.guard.CreateThread.stack	OK	-	-	-
+q1440.u.stack.guard.CreateThread.run	OK	0x00000000	-	lines=3
+q1440.u.stack.guard.CreateThread.commit_1MB.prepared	OK	-	-	yes
+q1440.u.stack.guard.CreateThread.commit_1MB.result	OK	-	-	no error=2147483649
+q1440.u.stack.guard.CreateThread.commit_1MB.stack	OK	-	-	-
+q1440.u.stack.guard.CreateThread.commit_1MB.run	OK	0x00000000	-	lines=3
+q1440.u.stack.guard.CreateRemoteThread.prepared	OK	-	-	yes
+q1440.u.stack.guard.CreateRemoteThread.result	OK	-	-	no error=2147483649
+q1440.u.stack.guard.CreateRemoteThread.stack	OK	-	-	-
+q1440.u.stack.guard.CreateRemoteThread.run	OK	0x00000000	-	lines=3
+q1440.u.stack.guard.NtCreateThreadEx.prepared	OK	-	-	yes
+q1440.u.stack.guard.NtCreateThreadEx.result	OK	-	-	80000001
+q1440.u.stack.guard.NtCreateThreadEx.stack	OK	-	-	-
+q1440.u.stack.guard.NtCreateThreadEx.run	OK	0x00000000	-	lines=3
+q1440.u.stack.guard.RtlCreateUserThread.prepared	OK	-	-	yes
+q1440.u.stack.guard.RtlCreateUserThread.result	OK	-	-	80000001
+q1440.u.stack.guard.RtlCreateUserThread.stack	OK	-	-	-
+q1440.u.stack.guard.RtlCreateUserThread.run	OK	0x00000000	-	lines=3
+q1440.u.stack.guard._beginthreadex.prepared	OK	-	-	yes
+q1440.u.stack.guard._beginthreadex.result	OK	-	-	no error=2147483649
+q1440.u.stack.guard._beginthreadex.stack	OK	-	-	-
+q1440.u.stack.guard._beginthreadex.run	OK	0x00000000	-	lines=3
+q1440.u.stack.guard.QueueUserWorkItem.prepared	OK	-	-	yes
+q1440.u.stack.guard.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000 ; reserve 800000 commit 2000
+q1440.u.stack.guard.QueueUserWorkItem.vectored_handler	OK	-	-	80000001 in ucrtbase.dll reads u8.exe
+q1440.u.stack.guard.QueueUserWorkItem.run	OK	0x80000001	-	lines=3
+q1440.u.stack.guard.CreateThreadpool.prepared	OK	-	-	yes
+q1440.u.stack.guard.CreateThreadpool.vectored_handler	OK	-	-	80000001 in ntdll.dll reads u8.exe
+q1440.u.stack.guard.CreateThreadpool.result	OK	-	-	no error=193
+q1440.u.stack.guard.CreateThreadpool.run	OK	0x00000000	-	lines=3
+q1440.u.stack.guard.QueryThreadpoolStackInformation.prepared	OK	-	-	yes
+q1440.u.stack.guard.QueryThreadpoolStackInformation.vectored_handler	OK	-	-	80000001 in ntdll.dll reads u8.exe
+q1440.u.stack.guard.QueryThreadpoolStackInformation.result	OK	-	-	no error=193
+q1440.u.stack.guard.QueryThreadpoolStackInformation.run	OK	0x00000000	-	lines=3
+q1440.u.stack.guard.CreateTimerQueueTimer.prepared	OK	-	-	yes
+q1440.u.stack.guard.CreateTimerQueueTimer.result	OK	-	-	yes error kept
+q1440.u.stack.guard.CreateTimerQueueTimer.stack	OK	-	-	reserve 800000 commit 1000
+q1440.u.stack.guard.CreateTimerQueueTimer.vectored_handler	OK	-	-	80000001 in ucrtbase.dll reads u8.exe
+q1440.u.stack.guard.CreateTimerQueueTimer.run	OK	0x80000001	-	lines=4
+q1440.u.stack.guard.CreateFiber.prepared	OK	-	-	yes
+q1440.u.stack.guard.CreateFiber.vectored_handler	OK	-	-	80000001 in ntdll.dll reads u8.exe
+q1440.u.stack.guard.CreateFiber.result	OK	-	-	no error=193
+q1440.u.stack.guard.CreateFiber.stack	OK	-	-	-
+q1440.u.stack.guard.CreateFiber.run	OK	0x00000000	-	lines=4
+q1440.u.stack.guard.NtQueryInformationProcess.37.prepared	OK	-	-	yes
+q1440.u.stack.guard.NtQueryInformationProcess.37.result	OK	-	-	00000000 reserve 800000 commit 1000
+q1440.u.stack.guard.NtQueryInformationProcess.37.vectored_handler	OK	-	-	80000001 in ucrtbase.dll reads u8.exe
+q1440.u.stack.guard.NtQueryInformationProcess.37.run	OK	0x80000001	-	lines=3
+q1440.u.stack.guard.LoadLibrary.prepared	OK	-	-	yes
+q1440.u.stack.guard.LoadLibrary.result	OK	-	-	yes error=203
+q1440.u.stack.guard.LoadLibrary.GetModuleHandle	OK	-	-	yes error kept
+q1440.u.stack.guard.LoadLibrary.vectored_handler	OK	-	-	80000001 in ntdll.dll reads u8.exe
+q1440.u.stack.guard.LoadLibrary.FindResource	OK	-	-	no error=1812
+q1440.u.stack.guard.LoadLibrary.run	OK	0x00000000	-	lines=5
+q1440.u.stack.zeroed.CreateThread.prepared	OK	-	-	yes
+q1440.u.stack.zeroed.CreateThread.result	OK	-	-	no error=193
+q1440.u.stack.zeroed.CreateThread.stack	OK	-	-	-
+q1440.u.stack.zeroed.CreateThread.run	OK	0x00000000	-	lines=3
+q1440.u.stack.zeroed.CreateThread.commit_1MB.prepared	OK	-	-	yes
+q1440.u.stack.zeroed.CreateThread.commit_1MB.result	OK	-	-	no error=193
+q1440.u.stack.zeroed.CreateThread.commit_1MB.stack	OK	-	-	-
+q1440.u.stack.zeroed.CreateThread.commit_1MB.run	OK	0x00000000	-	lines=3
+q1440.u.stack.zeroed.CreateRemoteThread.prepared	OK	-	-	yes
+q1440.u.stack.zeroed.CreateRemoteThread.result	OK	-	-	no error=193
+q1440.u.stack.zeroed.CreateRemoteThread.stack	OK	-	-	-
+q1440.u.stack.zeroed.CreateRemoteThread.run	OK	0x00000000	-	lines=3
+q1440.u.stack.zeroed.NtCreateThreadEx.prepared	OK	-	-	yes
+q1440.u.stack.zeroed.NtCreateThreadEx.result	OK	-	-	C000007B
+q1440.u.stack.zeroed.NtCreateThreadEx.stack	OK	-	-	-
+q1440.u.stack.zeroed.NtCreateThreadEx.run	OK	0x00000000	-	lines=3
+q1440.u.stack.zeroed.RtlCreateUserThread.prepared	OK	-	-	yes
+q1440.u.stack.zeroed.RtlCreateUserThread.result	OK	-	-	C000007B
+q1440.u.stack.zeroed.RtlCreateUserThread.stack	OK	-	-	-
+q1440.u.stack.zeroed.RtlCreateUserThread.run	OK	0x00000000	-	lines=3
+q1440.u.stack.zeroed._beginthreadex.prepared	OK	-	-	yes
+q1440.u.stack.zeroed._beginthreadex.result	OK	-	-	no error=193
+q1440.u.stack.zeroed._beginthreadex.stack	OK	-	-	-
+q1440.u.stack.zeroed._beginthreadex.run	OK	0x00000000	-	lines=3
+q1440.u.stack.zeroed.QueueUserWorkItem.prepared	OK	-	-	yes
+q1440.u.stack.zeroed.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000
+q1440.u.stack.zeroed.QueueUserWorkItem.run	OK	0x00000000	-	lines=2
+q1440.u.stack.zeroed.CreateThreadpool.prepared	OK	-	-	yes
+q1440.u.stack.zeroed.CreateThreadpool.result	OK	-	-	no error=193
+q1440.u.stack.zeroed.CreateThreadpool.run	OK	0x00000000	-	lines=2
+q1440.u.stack.zeroed.QueryThreadpoolStackInformation.prepared	OK	-	-	yes
+q1440.u.stack.zeroed.QueryThreadpoolStackInformation.result	OK	-	-	no error=193
+q1440.u.stack.zeroed.QueryThreadpoolStackInformation.run	OK	0x00000000	-	lines=2
+q1440.u.stack.zeroed.CreateTimerQueueTimer.prepared	OK	-	-	yes
+q1440.u.stack.zeroed.CreateTimerQueueTimer.result	OK	-	-	yes error kept
+q1440.u.stack.zeroed.CreateTimerQueueTimer.stack	OK	-	-	reserve 800000 commit 1000
+q1440.u.stack.zeroed.CreateTimerQueueTimer.run	OK	0x00000000	-	lines=3
+q1440.u.stack.zeroed.CreateFiber.prepared	OK	-	-	yes
+q1440.u.stack.zeroed.CreateFiber.result	OK	-	-	no error=193
+q1440.u.stack.zeroed.CreateFiber.stack	OK	-	-	-
+q1440.u.stack.zeroed.CreateFiber.run	OK	0x00000000	-	lines=3
+q1440.u.stack.zeroed.NtQueryInformationProcess.37.prepared	OK	-	-	yes
+q1440.u.stack.zeroed.NtQueryInformationProcess.37.result	OK	-	-	00000000 reserve 800000 commit 1000
+q1440.u.stack.zeroed.NtQueryInformationProcess.37.run	OK	0x00000000	-	lines=2
+q1440.u.stack.zeroed.LoadLibrary.prepared	OK	-	-	yes
+q1440.u.stack.zeroed.LoadLibrary.result	OK	-	-	yes error=203
+q1440.u.stack.zeroed.LoadLibrary.GetModuleHandle	OK	-	-	yes error kept
+q1440.u.stack.zeroed.LoadLibrary.FindResource	OK	-	-	no error=1812
+q1440.u.stack.zeroed.LoadLibrary.run	OK	0x00000000	-	lines=4
+q1440.u.stack.reserve_2MB.CreateThread.prepared	OK	-	-	yes
+q1440.u.stack.reserve_2MB.CreateThread.result	OK	-	-	yes error kept
+q1440.u.stack.reserve_2MB.CreateThread.stack	OK	-	-	reserve 200000 commit 2000
+q1440.u.stack.reserve_2MB.CreateThread.run	OK	0x00000000	-	lines=3
+q1440.u.stack.reserve_2MB.CreateThread.commit_1MB.prepared	OK	-	-	yes
+q1440.u.stack.reserve_2MB.CreateThread.commit_1MB.result	OK	-	-	yes error kept
+q1440.u.stack.reserve_2MB.CreateThread.commit_1MB.stack	OK	-	-	reserve 200000 commit 100000
+q1440.u.stack.reserve_2MB.CreateThread.commit_1MB.run	OK	0x00000000	-	lines=3
+q1440.u.stack.reserve_2MB.CreateRemoteThread.prepared	OK	-	-	yes
+q1440.u.stack.reserve_2MB.CreateRemoteThread.result	OK	-	-	yes error kept
+q1440.u.stack.reserve_2MB.CreateRemoteThread.stack	OK	-	-	reserve 200000 commit 1000
+q1440.u.stack.reserve_2MB.CreateRemoteThread.run	OK	0x00000000	-	lines=3
+q1440.u.stack.reserve_2MB.NtCreateThreadEx.prepared	OK	-	-	yes
+q1440.u.stack.reserve_2MB.NtCreateThreadEx.result	OK	-	-	00000000
+q1440.u.stack.reserve_2MB.NtCreateThreadEx.stack	OK	-	-	reserve 200000 commit 1000
+q1440.u.stack.reserve_2MB.NtCreateThreadEx.run	OK	0x00000000	-	lines=3
+q1440.u.stack.reserve_2MB.RtlCreateUserThread.prepared	OK	-	-	yes
+q1440.u.stack.reserve_2MB.RtlCreateUserThread.result	OK	-	-	00000000
+q1440.u.stack.reserve_2MB.RtlCreateUserThread.stack	OK	-	-	reserve 200000 commit 1000
+q1440.u.stack.reserve_2MB.RtlCreateUserThread.run	OK	0x00000000	-	lines=3
+q1440.u.stack.reserve_2MB._beginthreadex.prepared	OK	-	-	yes
+q1440.u.stack.reserve_2MB._beginthreadex.result	OK	-	-	yes error kept
+q1440.u.stack.reserve_2MB._beginthreadex.stack	OK	-	-	reserve 200000 commit 2000
+q1440.u.stack.reserve_2MB._beginthreadex.run	OK	0x00000000	-	lines=3
+q1440.u.stack.reserve_2MB.QueueUserWorkItem.prepared	OK	-	-	yes
+q1440.u.stack.reserve_2MB.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000 ; reserve 800000 commit 2000
+q1440.u.stack.reserve_2MB.QueueUserWorkItem.run	OK	0x00000000	-	lines=2
+q1440.u.stack.reserve_2MB.CreateThreadpool.prepared	OK	-	-	yes
+q1440.u.stack.reserve_2MB.CreateThreadpool.result	OK	-	-	yes error kept
+q1440.u.stack.reserve_2MB.CreateThreadpool.stack	OK	-	-	reserve 200000 commit 1000
+q1440.u.stack.reserve_2MB.CreateThreadpool.run	OK	0x00000000	-	lines=3
+q1440.u.stack.reserve_2MB.QueryThreadpoolStackInformation.prepared	OK	-	-	yes
+q1440.u.stack.reserve_2MB.QueryThreadpoolStackInformation.result	OK	-	-	yes error kept
+q1440.u.stack.reserve_2MB.QueryThreadpoolStackInformation.pool	OK	-	-	1 reserve 200000 commit 1000
+q1440.u.stack.reserve_2MB.QueryThreadpoolStackInformation.run	OK	0x00000000	-	lines=3
+q1440.u.stack.reserve_2MB.CreateTimerQueueTimer.prepared	OK	-	-	yes
+q1440.u.stack.reserve_2MB.CreateTimerQueueTimer.result	OK	-	-	yes error kept
+q1440.u.stack.reserve_2MB.CreateTimerQueueTimer.stack	OK	-	-	reserve 800000 commit 2000
+q1440.u.stack.reserve_2MB.CreateTimerQueueTimer.run	OK	0x00000000	-	lines=3
+q1440.u.stack.reserve_2MB.CreateFiber.prepared	OK	-	-	yes
+q1440.u.stack.reserve_2MB.CreateFiber.result	OK	-	-	yes error kept
+q1440.u.stack.reserve_2MB.CreateFiber.stack	OK	-	-	reserve 200000 commit 1000
+q1440.u.stack.reserve_2MB.CreateFiber.run	OK	0x00000000	-	lines=3
+q1440.u.stack.reserve_2MB.NtQueryInformationProcess.37.prepared	OK	-	-	yes
+q1440.u.stack.reserve_2MB.NtQueryInformationProcess.37.result	OK	-	-	00000000 reserve 800000 commit 1000
+q1440.u.stack.reserve_2MB.NtQueryInformationProcess.37.run	OK	0x00000000	-	lines=2
+q1440.u.stack.reserve_2MB.LoadLibrary.prepared	OK	-	-	yes
+q1440.u.stack.reserve_2MB.LoadLibrary.result	OK	-	-	yes error=203
+q1440.u.stack.reserve_2MB.LoadLibrary.GetModuleHandle	OK	-	-	yes error kept
+q1440.u.stack.reserve_2MB.LoadLibrary.FindResource	OK	-	-	no error=1812
+q1440.u.stack.reserve_2MB.LoadLibrary.run	OK	0x00000000	-	lines=4
+q1440.u.stack.commit_256KB.CreateThread.prepared	OK	-	-	yes
+q1440.u.stack.commit_256KB.CreateThread.result	OK	-	-	yes error kept
+q1440.u.stack.commit_256KB.CreateThread.stack	OK	-	-	reserve 800000 commit 40000
+q1440.u.stack.commit_256KB.CreateThread.run	OK	0x00000000	-	lines=3
+q1440.u.stack.commit_256KB.CreateThread.commit_1MB.prepared	OK	-	-	yes
+q1440.u.stack.commit_256KB.CreateThread.commit_1MB.result	OK	-	-	yes error kept
+q1440.u.stack.commit_256KB.CreateThread.commit_1MB.stack	OK	-	-	reserve 800000 commit 100000
+q1440.u.stack.commit_256KB.CreateThread.commit_1MB.run	OK	0x00000000	-	lines=3
+q1440.u.stack.commit_256KB.CreateRemoteThread.prepared	OK	-	-	yes
+q1440.u.stack.commit_256KB.CreateRemoteThread.result	OK	-	-	yes error kept
+q1440.u.stack.commit_256KB.CreateRemoteThread.stack	OK	-	-	reserve 800000 commit 40000
+q1440.u.stack.commit_256KB.CreateRemoteThread.run	OK	0x00000000	-	lines=3
+q1440.u.stack.commit_256KB.NtCreateThreadEx.prepared	OK	-	-	yes
+q1440.u.stack.commit_256KB.NtCreateThreadEx.result	OK	-	-	00000000
+q1440.u.stack.commit_256KB.NtCreateThreadEx.stack	OK	-	-	reserve 800000 commit 40000
+q1440.u.stack.commit_256KB.NtCreateThreadEx.run	OK	0x00000000	-	lines=3
+q1440.u.stack.commit_256KB.RtlCreateUserThread.prepared	OK	-	-	yes
+q1440.u.stack.commit_256KB.RtlCreateUserThread.result	OK	-	-	00000000
+q1440.u.stack.commit_256KB.RtlCreateUserThread.stack	OK	-	-	reserve 800000 commit 40000
+q1440.u.stack.commit_256KB.RtlCreateUserThread.run	OK	0x00000000	-	lines=3
+q1440.u.stack.commit_256KB._beginthreadex.prepared	OK	-	-	yes
+q1440.u.stack.commit_256KB._beginthreadex.result	OK	-	-	yes error kept
+q1440.u.stack.commit_256KB._beginthreadex.stack	OK	-	-	reserve 800000 commit 40000
+q1440.u.stack.commit_256KB._beginthreadex.run	OK	0x00000000	-	lines=3
+q1440.u.stack.commit_256KB.QueueUserWorkItem.prepared	OK	-	-	yes
+q1440.u.stack.commit_256KB.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000
+q1440.u.stack.commit_256KB.QueueUserWorkItem.run	OK	0x00000000	-	lines=2
+q1440.u.stack.commit_256KB.CreateThreadpool.prepared	OK	-	-	yes
+q1440.u.stack.commit_256KB.CreateThreadpool.result	OK	-	-	yes error kept
+q1440.u.stack.commit_256KB.CreateThreadpool.stack	OK	-	-	reserve 800000 commit 40000
+q1440.u.stack.commit_256KB.CreateThreadpool.run	OK	0x00000000	-	lines=3
+q1440.u.stack.commit_256KB.QueryThreadpoolStackInformation.prepared	OK	-	-	yes
+q1440.u.stack.commit_256KB.QueryThreadpoolStackInformation.result	OK	-	-	yes error kept
+q1440.u.stack.commit_256KB.QueryThreadpoolStackInformation.pool	OK	-	-	1 reserve 800000 commit 40000
+q1440.u.stack.commit_256KB.QueryThreadpoolStackInformation.run	OK	0x00000000	-	lines=3
+q1440.u.stack.commit_256KB.CreateTimerQueueTimer.prepared	OK	-	-	yes
+q1440.u.stack.commit_256KB.CreateTimerQueueTimer.result	OK	-	-	yes error kept
+q1440.u.stack.commit_256KB.CreateTimerQueueTimer.stack	OK	-	-	reserve 800000 commit 1000
+q1440.u.stack.commit_256KB.CreateTimerQueueTimer.run	OK	0x00000000	-	lines=3
+q1440.u.stack.commit_256KB.CreateFiber.prepared	OK	-	-	yes
+q1440.u.stack.commit_256KB.CreateFiber.result	OK	-	-	yes error kept
+q1440.u.stack.commit_256KB.CreateFiber.stack	OK	-	-	reserve 800000 commit 40000
+q1440.u.stack.commit_256KB.CreateFiber.run	OK	0x00000000	-	lines=3
+q1440.u.stack.commit_256KB.NtQueryInformationProcess.37.prepared	OK	-	-	yes
+q1440.u.stack.commit_256KB.NtQueryInformationProcess.37.result	OK	-	-	00000000 reserve 800000 commit 1000
+q1440.u.stack.commit_256KB.NtQueryInformationProcess.37.run	OK	0x00000000	-	lines=2
+q1440.u.stack.commit_256KB.LoadLibrary.prepared	OK	-	-	yes
+q1440.u.stack.commit_256KB.LoadLibrary.result	OK	-	-	yes error=203
+q1440.u.stack.commit_256KB.LoadLibrary.GetModuleHandle	OK	-	-	yes error kept
+q1440.u.stack.commit_256KB.LoadLibrary.FindResource	OK	-	-	no error=1812
+q1440.u.stack.commit_256KB.LoadLibrary.run	OK	0x00000000	-	lines=4
+q1440.u.end	INFO	-	-	starts=1
+q1440.u.dll.p.dll	OK	-	-	ATTACH
+q1440.u.dll.p.dll#2	OK	-	-	DETACH
+q1440.u.dll.p.FreeLibrary	OK	-	-	yes error kept
+q1440.u.dll.p.then.GetModuleHandle	OK	-	-	no error=126
+q1440.u.dll.p.dll#3	OK	-	-	ATTACH
+q1440.u.dll.p.then.LoadLibrary	OK	-	-	yes error kept
+q1440.u.dll.p.then.GetProcAddress	OK	-	-	yes error kept
+q1440.u.dll.p.then.fn	OK	-	-	1440
+q1440.u.dll.p.dll#4	OK	-	-	DETACH
+q1440.u.dll.p.then.FreeLibrary	OK	-	-	yes error kept
+q1440.u.dll.p.then.GetModuleHandle.2	OK	-	-	no error=126
+q1440.u.dll.p.then.LoadLibrary.version.dll	OK	-	-	yes error kept
+q1440.u.dll.p.then.all	OK	-	-	ends
+q1440.u.dll.p.end	OK	-	-	1
+q1440.u.dll.p.run	OK	0x00000000	-	lines=14
+q1440.u.dll.q.dll	OK	-	-	ATTACH
+q1440.u.dll.q.dll#2	OK	-	-	DETACH
+q1440.u.dll.q.in_DETACH.GetModuleHandle	OK	-	-	yes
+q1440.u.dll.q.in_DETACH.GetModuleHandleEx.FROM_ADDRESS.UNCHANGED	OK	-	-	yes
+q1440.u.dll.q.in_DETACH.GetModuleHandleEx.FROM_ADDRESS	OK	-	-	yes
+q1440.u.dll.q.in_DETACH.GetModuleFileName	OK	-	-	yes
+q1440.u.dll.q.in_DETACH.GetProcAddress	OK	-	-	yes
+q1440.u.dll.q.FreeLibrary	OK	-	-	yes error kept
+q1440.u.dll.q.then.GetModuleHandle	OK	-	-	no error=126
+q1440.u.dll.q.dll#3	OK	-	-	ATTACH
+q1440.u.dll.q.then.LoadLibrary	OK	-	-	yes error kept
+q1440.u.dll.q.then.GetProcAddress	OK	-	-	yes error kept
+q1440.u.dll.q.then.fn	OK	-	-	1440
+q1440.u.dll.q.dll#4	OK	-	-	DETACH
+q1440.u.dll.q.then.FreeLibrary	OK	-	-	yes error kept
+q1440.u.dll.q.then.GetModuleHandle.2	OK	-	-	no error=126
+q1440.u.dll.q.then.LoadLibrary.version.dll	OK	-	-	yes error kept
+q1440.u.dll.q.then.all	OK	-	-	ends
+q1440.u.dll.q.end	OK	-	-	1
+q1440.u.dll.q.run	OK	0x00000000	-	lines=19
+q1440.u.dll.ql.dll	OK	-	-	ATTACH
+q1440.u.dll.ql.dll#2	OK	-	-	DETACH
+q1440.u.dll.ql.in_DETACH.GetModuleHandle	OK	-	-	yes
+q1440.u.dll.ql.in_DETACH.GetModuleHandleEx.FROM_ADDRESS.UNCHANGED	OK	-	-	yes
+q1440.u.dll.ql.in_DETACH.GetModuleHandleEx.FROM_ADDRESS	OK	-	-	yes
+q1440.u.dll.ql.in_DETACH.GetModuleFileName	OK	-	-	yes
+q1440.u.dll.ql.in_DETACH.GetProcAddress	OK	-	-	yes
+q1440.u.dll.ql.in_DETACH.LoadLibrary	OK	-	-	no error=8
+q1440.u.dll.ql.in_DETACH.LoadLibrary.address	OK	-	-	another
+q1440.u.dll.ql.FreeLibrary	OK	-	-	yes error=8
+q1440.u.dll.ql.then.GetModuleHandle	OK	-	-	no error=126
+q1440.u.dll.ql.dll#3	OK	-	-	ATTACH
+q1440.u.dll.ql.then.LoadLibrary	OK	-	-	yes error kept
+q1440.u.dll.ql.then.GetProcAddress	OK	-	-	yes error kept
+q1440.u.dll.ql.then.fn	OK	-	-	1440
+q1440.u.dll.ql.dll#4	OK	-	-	DETACH
+q1440.u.dll.ql.then.FreeLibrary	OK	-	-	yes error kept
+q1440.u.dll.ql.then.GetModuleHandle.2	OK	-	-	no error=126
+q1440.u.dll.ql.then.LoadLibrary.version.dll	OK	-	-	yes error kept
+q1440.u.dll.ql.then.all	OK	-	-	ends
+q1440.u.dll.ql.end	OK	-	-	1
+q1440.u.dll.ql.run	OK	0x00000000	-	lines=21
+q1440.u.dll.free_in_attach.dll	OK	-	-	ATTACH
+q1440.u.dll.free_in_attach.FreeLibrary_in_ATTACH	OK	-	-	yes
+q1440.u.dll.free_in_attach.LoadLibrary	OK	-	-	yes error kept
+q1440.u.dll.free_in_attach.then.GetModuleHandle	OK	-	-	no error=126
+q1440.u.dll.free_in_attach.run	OK	0xC0000409	-	lines=4
+q1440.u.dll.free_in_notification.notification	OK	-	-	LOADED
+q1440.u.dll.free_in_notification.FreeLibrary_in_the_notification	OK	-	-	yes error kept
+q1440.u.dll.free_in_notification.dll	OK	-	-	ATTACH
+q1440.u.dll.free_in_notification.LoadLibrary	OK	-	-	yes error kept
+q1440.u.dll.free_in_notification.then.GetModuleHandle	OK	-	-	no error=126
+q1440.u.dll.free_in_notification.notification#2	OK	-	-	LOADED
+q1440.u.dll.free_in_notification.run	OK	0xC0000409	-	lines=6
+q1440.u.dll.exit_in_attach.dll	OK	-	-	ATTACH
+q1440.u.dll.exit_in_attach.thread	OK	-	-	ended
+q1440.u.dll.exit_in_attach.thread.code	OK	-	-	5
+q1440.u.dll.exit_in_attach.then.all	OK	-	-	stands still
+q1440.u.dll.exit_in_attach.end	OK	-	-	1
+q1440.u.dll.exit_in_attach.run	OK	0x0000DEAD	-	ended_by_force lines=5
+q1440.u.dll.exit_in_detach.dll	OK	-	-	ATTACH
+q1440.u.dll.exit_in_detach.dll#2	OK	-	-	DETACH
+q1440.u.dll.exit_in_detach.thread	OK	-	-	ended
+q1440.u.dll.exit_in_detach.thread.code	OK	-	-	6
+q1440.u.dll.exit_in_detach.then.all	OK	-	-	stands still
+q1440.u.dll.exit_in_detach.end	OK	-	-	1
+q1440.u.dll.exit_in_detach.run	OK	0x0000DEAD	-	ended_by_force lines=6
+q1440.u.end	INFO	-	-	starts=1
+q1440.u.hook.cbt.SetWindowsHookEx	OK	-	-	yes error=0
+q1440.u.hook.cbt.FreeLibrary	OK	-	-	yes error=203
+q1440.u.hook.cbt.GetModuleHandle	OK	-	-	no error=126
+q1440.u.hook.cbt.hook_called	OK	-	-	1
+q1440.u.hook.cbt.hook_called#2	OK	-	-	1
+q1440.u.hook.cbt.CreateWindow	OK	-	-	yes error=0
+q1440.u.hook.cbt.GetModuleHandle.behind_the_event	OK	-	-	yes error kept
+q1440.u.hook.cbt.FreeLibrary.2	OK	-	-	yes error=203
+q1440.u.hook.cbt.GetModuleHandle.2	OK	-	-	no error=126
+q1440.u.hook.cbt.UnhookWindowsHookEx	OK	-	-	yes error kept
+q1440.u.hook.cbt.GetModuleHandle.unhooked	OK	-	-	no error=126
+q1440.u.hook.cbt.end	OK	-	-	1
+q1440.u.hook.cbt.run	OK	0x00000000	-	lines=12
+q1440.u.hook.winevent.SetWinEventHook	OK	-	-	yes error=0
+q1440.u.hook.winevent.FreeLibrary	OK	-	-	yes error=203
+q1440.u.hook.winevent.GetModuleHandle	OK	-	-	no error=126
+q1440.u.hook.winevent.hook_called	OK	-	-	1
+q1440.u.hook.winevent.hook_called#2	OK	-	-	1
+q1440.u.hook.winevent.CreateWindow	OK	-	-	yes error=0
+q1440.u.hook.winevent.GetModuleHandle.behind_the_event	OK	-	-	yes error kept
+q1440.u.hook.winevent.UnhookWinEvent	OK	-	-	yes error kept
+q1440.u.hook.winevent.GetModuleHandle.unhooked	OK	-	-	yes error kept
+q1440.u.hook.winevent.end	OK	-	-	1
+q1440.u.hook.winevent.run	OK	0x00000000	-	lines=10
+q1440.u.end	INFO	-	-	starts=1
+q1440.u.large.privilege	OK	-	-	not in the token
+q1440.u.large.GetLargePageMinimum	OK	-	-	200000
+q1440.u.large.VirtualAlloc	OK	-	-	no error=1314
+q1440.u.large.CreateFileMapping.SEC_COMMIT	OK	-	-	no error=1314
+q1440.u.large.NtCreateSection.SEC_COMMIT	OK	-	-	C0000061
+q1440.u.large.CreateFileMapping.SEC_RESERVE	OK	-	-	no error=87
+q1440.u.large.NtCreateSection.SEC_RESERVE	OK	-	-	C00000F4
+q1440.u.large.CreateFileMapping.SEC_COMMIT.size_4096	OK	-	-	no error=1314
+q1440.u.large.CreateFileMapping.no_SEC_COMMIT	OK	-	-	no error=87
+q1440.u.large.CreateFileMapping.PAGE_READONLY	OK	-	-	no error=1314
+q1440.u.large.run	OK	0x00000000	-	lines=10
+q1440.u.heap.RtlCreateHeap	OK	-	-	at the memory
+q1440.u.heap.GetProcessHeaps	OK	-	-	+1, in the list 1
+q1440.u.heap.VirtualFree	OK	-	-	yes error kept
+q1440.u.heap.vectored_handler	OK	-	-	C0000005 in ntdll.dll reads no module
+q1440.u.heap.run	OK	0xC0000005	-	lines=4
+q1440.u.end	INFO	-	-	starts=1

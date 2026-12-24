@@ -1,0 +1,334 @@
+#oracle v2 suite=q1440cookie ptr=4 groups=5
+q1440.cookie_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.cookie_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.cookie_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.cookie_env.end	INFO	-	-	starts=1
+q1440.suffix.WinINet.header.from_user.github.io.domain=github.io	OK	1	kept	sent/InternetGetCookieEx: user.github.io=no/no other.github.io=no/no github.io=no/no 
+q1440.suffix.WinHTTP.header.from_user.github.io.domain=github.io	OK	1	kept	sent/InternetGetCookieEx: user.github.io=SENT other.github.io=SENT github.io=SENT 
+q1440.suffix.InternetSetCookieA.from_user.github.io.domain=github.io	OK	0	87	sent/InternetGetCookieEx: user.github.io=no/no other.github.io=no/no github.io=no/no 
+q1440.suffix.InternetSetCookieExA.from_user.github.io.domain=github.io	OK	0	87	sent/InternetGetCookieEx: user.github.io=no/no other.github.io=no/no github.io=no/no 
+q1440.suffix.WinINet.header.from_user.github.io.domain=.github.io	OK	1	kept	sent/InternetGetCookieEx: user.github.io=no/no other.github.io=no/no github.io=no/no 
+q1440.suffix.WinHTTP.header.from_user.github.io.domain=.github.io	OK	1	kept	sent/InternetGetCookieEx: user.github.io=SENT other.github.io=SENT github.io=SENT 
+q1440.suffix.InternetSetCookieA.from_user.github.io.domain=.github.io	OK	0	87	sent/InternetGetCookieEx: user.github.io=no/no other.github.io=no/no github.io=no/no 
+q1440.suffix.InternetSetCookieExA.from_user.github.io.domain=.github.io	OK	0	87	sent/InternetGetCookieEx: user.github.io=no/no other.github.io=no/no github.io=no/no 
+q1440.suffix.WinINet.header.from_user.github.io.no_domain	OK	1	kept	sent/InternetGetCookieEx: user.github.io=SENT/yes a.user.github.io=SENT/yes other.github.io=no/no github.io=no/no 
+q1440.suffix.WinHTTP.header.from_user.github.io.no_domain	OK	1	kept	sent/InternetGetCookieEx: user.github.io=SENT a.user.github.io=SENT other.github.io=no github.io=no 
+q1440.suffix.InternetSetCookieA.from_user.github.io.no_domain	OK	1	0	sent/InternetGetCookieEx: user.github.io=SENT/yes a.user.github.io=SENT/yes other.github.io=no/no github.io=no/no 
+q1440.suffix.InternetSetCookieExA.from_user.github.io.no_domain	OK	1	0	sent/InternetGetCookieEx: user.github.io=SENT/yes a.user.github.io=SENT/yes other.github.io=no/no github.io=no/no 
+q1440.suffix.WinINet.header.from_github.io.domain=github.io	OK	1	kept	sent/InternetGetCookieEx: github.io=no/no user.github.io=no/no 
+q1440.suffix.WinHTTP.header.from_github.io.domain=github.io	OK	1	kept	sent/InternetGetCookieEx: github.io=SENT user.github.io=SENT 
+q1440.suffix.InternetSetCookieA.from_github.io.domain=github.io	OK	0	87	sent/InternetGetCookieEx: github.io=no/no user.github.io=no/no 
+q1440.suffix.InternetSetCookieExA.from_github.io.domain=github.io	OK	0	87	sent/InternetGetCookieEx: github.io=no/no user.github.io=no/no 
+q1440.suffix.WinINet.header.from_github.io.no_domain	OK	1	kept	sent/InternetGetCookieEx: github.io=SENT/yes user.github.io=no/no 
+q1440.suffix.WinHTTP.header.from_github.io.no_domain	OK	1	kept	sent/InternetGetCookieEx: github.io=SENT user.github.io=SENT 
+q1440.suffix.InternetSetCookieA.from_github.io.no_domain	OK	1	0	sent/InternetGetCookieEx: github.io=SENT/yes user.github.io=no/no 
+q1440.suffix.InternetSetCookieExA.from_github.io.no_domain	OK	1	0	sent/InternetGetCookieEx: github.io=SENT/yes user.github.io=no/no 
+q1440.suffix.WinINet.header.from_www.example.co.uk.domain=co.uk	OK	1	kept	sent/InternetGetCookieEx: www.example.co.uk=no/no other.co.uk=no/no co.uk=no/no 
+q1440.suffix.WinHTTP.header.from_www.example.co.uk.domain=co.uk	OK	1	kept	sent/InternetGetCookieEx: www.example.co.uk=no other.co.uk=no co.uk=no 
+q1440.suffix.InternetSetCookieA.from_www.example.co.uk.domain=co.uk	OK	0	87	sent/InternetGetCookieEx: www.example.co.uk=no/no other.co.uk=no/no co.uk=no/no 
+q1440.suffix.InternetSetCookieExA.from_www.example.co.uk.domain=co.uk	OK	0	87	sent/InternetGetCookieEx: www.example.co.uk=no/no other.co.uk=no/no co.uk=no/no 
+q1440.suffix.WinINet.header.from_www.example.co.uk.domain=.co.uk	OK	1	kept	sent/InternetGetCookieEx: www.example.co.uk=no/no other.co.uk=no/no co.uk=no/no 
+q1440.suffix.WinHTTP.header.from_www.example.co.uk.domain=.co.uk	OK	1	kept	sent/InternetGetCookieEx: www.example.co.uk=no other.co.uk=no co.uk=no 
+q1440.suffix.InternetSetCookieA.from_www.example.co.uk.domain=.co.uk	OK	0	87	sent/InternetGetCookieEx: www.example.co.uk=no/no other.co.uk=no/no co.uk=no/no 
+q1440.suffix.InternetSetCookieExA.from_www.example.co.uk.domain=.co.uk	OK	0	87	sent/InternetGetCookieEx: www.example.co.uk=no/no other.co.uk=no/no co.uk=no/no 
+q1440.suffix.WinINet.header.from_www.example.co.uk.domain=example.co.uk	OK	1	kept	sent/InternetGetCookieEx: www.example.co.uk=SENT/yes a.example.co.uk=SENT/yes example.co.uk=SENT/yes other.co.uk=no/no 
+q1440.suffix.WinHTTP.header.from_www.example.co.uk.domain=example.co.uk	OK	1	kept	sent/InternetGetCookieEx: www.example.co.uk=SENT a.example.co.uk=SENT example.co.uk=SENT other.co.uk=no 
+q1440.suffix.InternetSetCookieA.from_www.example.co.uk.domain=example.co.uk	OK	1	0	sent/InternetGetCookieEx: www.example.co.uk=SENT/yes a.example.co.uk=SENT/yes example.co.uk=SENT/yes other.co.uk=no/no 
+q1440.suffix.InternetSetCookieExA.from_www.example.co.uk.domain=example.co.uk	OK	1	0	sent/InternetGetCookieEx: www.example.co.uk=SENT/yes a.example.co.uk=SENT/yes example.co.uk=SENT/yes other.co.uk=no/no 
+q1440.suffix.WinINet.header.from_co.uk.domain=co.uk	OK	1	kept	sent/InternetGetCookieEx: co.uk=no/no other.co.uk=no/no 
+q1440.suffix.WinHTTP.header.from_co.uk.domain=co.uk	OK	1	kept	sent/InternetGetCookieEx: co.uk=SENT other.co.uk=no 
+q1440.suffix.InternetSetCookieA.from_co.uk.domain=co.uk	OK	0	87	sent/InternetGetCookieEx: co.uk=no/no other.co.uk=no/no 
+q1440.suffix.InternetSetCookieExA.from_co.uk.domain=co.uk	OK	0	87	sent/InternetGetCookieEx: co.uk=no/no other.co.uk=no/no 
+q1440.suffix.WinINet.header.from_co.uk.no_domain	OK	1	kept	sent/InternetGetCookieEx: co.uk=SENT/yes other.co.uk=no/no 
+q1440.suffix.WinHTTP.header.from_co.uk.no_domain	OK	1	kept	sent/InternetGetCookieEx: co.uk=SENT other.co.uk=no 
+q1440.suffix.InternetSetCookieA.from_co.uk.no_domain	OK	1	0	sent/InternetGetCookieEx: co.uk=SENT/yes other.co.uk=no/no 
+q1440.suffix.InternetSetCookieExA.from_co.uk.no_domain	OK	1	0	sent/InternetGetCookieEx: co.uk=SENT/yes other.co.uk=no/no 
+q1440.suffix.WinINet.header.from_x.blogspot.com.domain=blogspot.com	OK	1	kept	sent/InternetGetCookieEx: x.blogspot.com=no/no y.blogspot.com=no/no blogspot.com=no/no 
+q1440.suffix.WinHTTP.header.from_x.blogspot.com.domain=blogspot.com	OK	1	kept	sent/InternetGetCookieEx: x.blogspot.com=SENT y.blogspot.com=SENT blogspot.com=SENT 
+q1440.suffix.InternetSetCookieA.from_x.blogspot.com.domain=blogspot.com	OK	0	87	sent/InternetGetCookieEx: x.blogspot.com=no/no y.blogspot.com=no/no blogspot.com=no/no 
+q1440.suffix.InternetSetCookieExA.from_x.blogspot.com.domain=blogspot.com	OK	0	87	sent/InternetGetCookieEx: x.blogspot.com=no/no y.blogspot.com=no/no blogspot.com=no/no 
+q1440.suffix.WinINet.header.from_x.appspot.com.domain=appspot.com	OK	1	kept	sent/InternetGetCookieEx: x.appspot.com=no/no y.appspot.com=no/no appspot.com=no/no 
+q1440.suffix.WinHTTP.header.from_x.appspot.com.domain=appspot.com	OK	1	kept	sent/InternetGetCookieEx: x.appspot.com=SENT y.appspot.com=SENT appspot.com=SENT 
+q1440.suffix.InternetSetCookieA.from_x.appspot.com.domain=appspot.com	OK	0	87	sent/InternetGetCookieEx: x.appspot.com=no/no y.appspot.com=no/no appspot.com=no/no 
+q1440.suffix.InternetSetCookieExA.from_x.appspot.com.domain=appspot.com	OK	0	87	sent/InternetGetCookieEx: x.appspot.com=no/no y.appspot.com=no/no appspot.com=no/no 
+q1440.suffix.WinINet.header.from_x.herokuapp.com.domain=herokuapp.com	OK	1	kept	sent/InternetGetCookieEx: x.herokuapp.com=no/no y.herokuapp.com=no/no herokuapp.com=no/no 
+q1440.suffix.WinHTTP.header.from_x.herokuapp.com.domain=herokuapp.com	OK	1	kept	sent/InternetGetCookieEx: x.herokuapp.com=SENT y.herokuapp.com=SENT herokuapp.com=SENT 
+q1440.suffix.InternetSetCookieA.from_x.herokuapp.com.domain=herokuapp.com	OK	0	87	sent/InternetGetCookieEx: x.herokuapp.com=no/no y.herokuapp.com=no/no herokuapp.com=no/no 
+q1440.suffix.InternetSetCookieExA.from_x.herokuapp.com.domain=herokuapp.com	OK	0	87	sent/InternetGetCookieEx: x.herokuapp.com=no/no y.herokuapp.com=no/no herokuapp.com=no/no 
+q1440.suffix.WinINet.header.from_x.s3.amazonaws.com.domain=s3.amazonaws.com	OK	1	kept	sent/InternetGetCookieEx: x.s3.amazonaws.com=no/no y.s3.amazonaws.com=no/no 
+q1440.suffix.WinHTTP.header.from_x.s3.amazonaws.com.domain=s3.amazonaws.com	OK	1	kept	sent/InternetGetCookieEx: x.s3.amazonaws.com=SENT y.s3.amazonaws.com=SENT 
+q1440.suffix.InternetSetCookieA.from_x.s3.amazonaws.com.domain=s3.amazonaws.com	OK	0	87	sent/InternetGetCookieEx: x.s3.amazonaws.com=no/no y.s3.amazonaws.com=no/no 
+q1440.suffix.InternetSetCookieExA.from_x.s3.amazonaws.com.domain=s3.amazonaws.com	OK	0	87	sent/InternetGetCookieEx: x.s3.amazonaws.com=no/no y.s3.amazonaws.com=no/no 
+q1440.suffix.WinINet.header.from_x.pages.dev.domain=pages.dev	OK	1	kept	sent/InternetGetCookieEx: x.pages.dev=no/no y.pages.dev=no/no 
+q1440.suffix.WinHTTP.header.from_x.pages.dev.domain=pages.dev	OK	1	kept	sent/InternetGetCookieEx: x.pages.dev=SENT y.pages.dev=SENT 
+q1440.suffix.InternetSetCookieA.from_x.pages.dev.domain=pages.dev	OK	0	87	sent/InternetGetCookieEx: x.pages.dev=no/no y.pages.dev=no/no 
+q1440.suffix.InternetSetCookieExA.from_x.pages.dev.domain=pages.dev	OK	0	87	sent/InternetGetCookieEx: x.pages.dev=no/no y.pages.dev=no/no 
+q1440.suffix.WinINet.header.from_www.example.com.au.domain=com.au	OK	1	kept	sent/InternetGetCookieEx: www.example.com.au=no/no other.com.au=no/no 
+q1440.suffix.WinHTTP.header.from_www.example.com.au.domain=com.au	OK	1	kept	sent/InternetGetCookieEx: www.example.com.au=no other.com.au=no 
+q1440.suffix.InternetSetCookieA.from_www.example.com.au.domain=com.au	OK	0	87	sent/InternetGetCookieEx: www.example.com.au=no/no other.com.au=no/no 
+q1440.suffix.InternetSetCookieExA.from_www.example.com.au.domain=com.au	OK	0	87	sent/InternetGetCookieEx: www.example.com.au=no/no other.com.au=no/no 
+q1440.suffix.WinINet.header.from_www.example.org.uk.domain=org.uk	OK	1	kept	sent/InternetGetCookieEx: www.example.org.uk=no/no other.org.uk=no/no 
+q1440.suffix.WinHTTP.header.from_www.example.org.uk.domain=org.uk	OK	1	kept	sent/InternetGetCookieEx: www.example.org.uk=no other.org.uk=no 
+q1440.suffix.InternetSetCookieA.from_www.example.org.uk.domain=org.uk	OK	0	87	sent/InternetGetCookieEx: www.example.org.uk=no/no other.org.uk=no/no 
+q1440.suffix.InternetSetCookieExA.from_www.example.org.uk.domain=org.uk	OK	0	87	sent/InternetGetCookieEx: www.example.org.uk=no/no other.org.uk=no/no 
+q1440.suffix.WinINet.header.from_www.example.com.domain=com	OK	1	kept	sent/InternetGetCookieEx: www.example.com=no/no other.com=no/no 
+q1440.suffix.WinHTTP.header.from_www.example.com.domain=com	OK	1	kept	sent/InternetGetCookieEx: www.example.com=no other.com=no 
+q1440.suffix.InternetSetCookieA.from_www.example.com.domain=com	OK	0	87	sent/InternetGetCookieEx: www.example.com=no/no other.com=no/no 
+q1440.suffix.InternetSetCookieExA.from_www.example.com.domain=com	OK	0	87	sent/InternetGetCookieEx: www.example.com=no/no other.com=no/no 
+q1440.suffix.WinINet.header.from_www.x.test.domain=test	OK	1	kept	sent/InternetGetCookieEx: www.x.test=no/no other.test=no/no 
+q1440.suffix.WinHTTP.header.from_www.x.test.domain=test	OK	1	kept	sent/InternetGetCookieEx: www.x.test=no other.test=no 
+q1440.suffix.InternetSetCookieA.from_www.x.test.domain=test	OK	0	87	sent/InternetGetCookieEx: www.x.test=no/no other.test=no/no 
+q1440.suffix.InternetSetCookieExA.from_www.x.test.domain=test	OK	0	87	sent/InternetGetCookieEx: www.x.test=no/no other.test=no/no 
+q1440.suffix.WinINet.header.from_a.b.kawasaki.jp.domain=b.kawasaki.jp	OK	1	kept	sent/InternetGetCookieEx: a.b.kawasaki.jp=no/no c.b.kawasaki.jp=no/no 
+q1440.suffix.WinHTTP.header.from_a.b.kawasaki.jp.domain=b.kawasaki.jp	OK	1	kept	sent/InternetGetCookieEx: a.b.kawasaki.jp=SENT c.b.kawasaki.jp=SENT 
+q1440.suffix.InternetSetCookieA.from_a.b.kawasaki.jp.domain=b.kawasaki.jp	OK	0	87	sent/InternetGetCookieEx: a.b.kawasaki.jp=no/no c.b.kawasaki.jp=no/no 
+q1440.suffix.InternetSetCookieExA.from_a.b.kawasaki.jp.domain=b.kawasaki.jp	OK	0	87	sent/InternetGetCookieEx: a.b.kawasaki.jp=no/no c.b.kawasaki.jp=no/no 
+q1440.suffix.WinINet.header.from_www.city.kawasaki.jp.domain=city.kawasaki.jp	OK	1	kept	sent/InternetGetCookieEx: www.city.kawasaki.jp=SENT/yes a.city.kawasaki.jp=SENT/yes 
+q1440.suffix.WinHTTP.header.from_www.city.kawasaki.jp.domain=city.kawasaki.jp	OK	1	kept	sent/InternetGetCookieEx: www.city.kawasaki.jp=SENT a.city.kawasaki.jp=SENT 
+q1440.suffix.InternetSetCookieA.from_www.city.kawasaki.jp.domain=city.kawasaki.jp	OK	1	0	sent/InternetGetCookieEx: www.city.kawasaki.jp=SENT/yes a.city.kawasaki.jp=SENT/yes 
+q1440.suffix.InternetSetCookieExA.from_www.city.kawasaki.jp.domain=city.kawasaki.jp	OK	1	0	sent/InternetGetCookieEx: www.city.kawasaki.jp=SENT/yes a.city.kawasaki.jp=SENT/yes 
+q1440.suffix.WinINet.header.from_a.b.ck.domain=b.ck	OK	1	kept	sent/InternetGetCookieEx: a.b.ck=no/no c.b.ck=no/no 
+q1440.suffix.WinHTTP.header.from_a.b.ck.domain=b.ck	OK	1	kept	sent/InternetGetCookieEx: a.b.ck=no c.b.ck=no 
+q1440.suffix.InternetSetCookieA.from_a.b.ck.domain=b.ck	OK	0	87	sent/InternetGetCookieEx: a.b.ck=no/no c.b.ck=no/no 
+q1440.suffix.InternetSetCookieExA.from_a.b.ck.domain=b.ck	OK	0	87	sent/InternetGetCookieEx: a.b.ck=no/no c.b.ck=no/no 
+q1440.suffix.WinINet.header.from_user.GitHub.IO.domain=GITHUB.io	OK	1	kept	sent/InternetGetCookieEx: user.github.io=no/no other.github.io=no/no 
+q1440.suffix.WinHTTP.header.from_user.GitHub.IO.domain=GITHUB.io	OK	1	kept	sent/InternetGetCookieEx: user.github.io=SENT other.github.io=SENT 
+q1440.suffix.InternetSetCookieA.from_user.GitHub.IO.domain=GITHUB.io	OK	0	87	sent/InternetGetCookieEx: user.github.io=no/no other.github.io=no/no 
+q1440.suffix.InternetSetCookieExA.from_user.GitHub.IO.domain=GITHUB.io	OK	0	87	sent/InternetGetCookieEx: user.github.io=no/no other.github.io=no/no 
+q1440.suffix.WinINet.header.from_a.user.github.io.domain=github.io	OK	1	kept	sent/InternetGetCookieEx: a.user.github.io=no/no user.github.io=no/no other.github.io=no/no 
+q1440.suffix.WinHTTP.header.from_a.user.github.io.domain=github.io	OK	1	kept	sent/InternetGetCookieEx: a.user.github.io=SENT user.github.io=SENT other.github.io=SENT 
+q1440.suffix.InternetSetCookieA.from_a.user.github.io.domain=github.io	OK	0	87	sent/InternetGetCookieEx: a.user.github.io=no/no user.github.io=no/no other.github.io=no/no 
+q1440.suffix.InternetSetCookieExA.from_a.user.github.io.domain=github.io	OK	0	87	sent/InternetGetCookieEx: a.user.github.io=no/no user.github.io=no/no other.github.io=no/no 
+q1440.suffix.end	INFO	-	-	starts=1
+q1440.age.WinINet.header.max-age=0.new	OK	1	kept	sent=-
+q1440.age.WinINet.header.max-age=0.replaces	OK	1	kept	sent=-
+q1440.age.WinINet.header.max-age=-1.new	OK	1	kept	sent=-
+q1440.age.WinINet.header.max-age=-1.replaces	OK	1	kept	sent=-
+q1440.age.WinINet.header.max-age=-100000.new	OK	1	kept	sent=-
+q1440.age.WinINet.header.max-age=-100000.replaces	OK	1	kept	sent=-
+q1440.age.WinINet.header.Max-Age=-1.new	OK	1	kept	sent=-
+q1440.age.WinINet.header.Max-Age=-1.replaces	OK	1	kept	sent=-
+q1440.age.WinINet.header.max-age=1000.new	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age=1000.replaces	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age=.new	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age=.replaces	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age.new	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age.replaces	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age=abc.new	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age=abc.replaces	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age=1x.new	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age=1x.replaces	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age="0".new	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age="0".replaces	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age="-1".new	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age="-1".replaces	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age= -1.new	OK	1	kept	sent=-
+q1440.age.WinINet.header.max-age= -1.replaces	OK	1	kept	sent=-
+q1440.age.WinINet.header.max-age=+0.new	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age=+0.replaces	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age=99999999999999999999.new	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age=99999999999999999999.replaces	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age=-99999999999999999999.new	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age=-99999999999999999999.replaces	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age=1000; expires=Thu, 01-Jan-1998 00:00:00 GMT.new	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age=1000; expires=Thu, 01-Jan-1998 00:00:00 GMT.replaces	OK	1	kept	sent=new
+q1440.age.WinINet.header.expires=Thu, 01-Jan-1998 00:00:00 GMT; max-age=1000.new	OK	1	kept	sent=new
+q1440.age.WinINet.header.expires=Thu, 01-Jan-1998 00:00:00 GMT; max-age=1000.replaces	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age=-1; expires=Fri, 01-Jan-2038 00:00:00 GMT.new	OK	1	kept	sent=-
+q1440.age.WinINet.header.max-age=-1; expires=Fri, 01-Jan-2038 00:00:00 GMT.replaces	OK	1	kept	sent=-
+q1440.age.WinINet.header.expires=Fri, 01-Jan-2038 00:00:00 GMT; max-age=-1.new	OK	1	kept	sent=-
+q1440.age.WinINet.header.expires=Fri, 01-Jan-2038 00:00:00 GMT; max-age=-1.replaces	OK	1	kept	sent=-
+q1440.age.WinINet.header.max-age=0; expires=Fri, 01-Jan-2038 00:00:00 GMT.new	OK	1	kept	sent=-
+q1440.age.WinINet.header.max-age=0; expires=Fri, 01-Jan-2038 00:00:00 GMT.replaces	OK	1	kept	sent=-
+q1440.age.WinINet.header.expires=Thu, 01-Jan-1998 00:00:00 GMT.new	OK	1	kept	sent=-
+q1440.age.WinINet.header.expires=Thu, 01-Jan-1998 00:00:00 GMT.replaces	OK	1	kept	sent=-
+q1440.age.WinINet.header.max-age=-1; max-age=1000.new	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age=-1; max-age=1000.replaces	OK	1	kept	sent=new
+q1440.age.WinINet.header.max-age=1000; max-age=-1.new	OK	1	kept	sent=-
+q1440.age.WinINet.header.max-age=1000; max-age=-1.replaces	OK	1	kept	sent=-
+q1440.age.WinHTTP.header.max-age=0.new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=0.replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=-1.new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=-1.replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=-100000.new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=-100000.replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.Max-Age=-1.new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.Max-Age=-1.replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=1000.new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=1000.replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=.new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=.replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age.new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age.replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=abc.new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=abc.replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=1x.new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=1x.replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age="0".new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age="0".replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age="-1".new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age="-1".replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age= -1.new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age= -1.replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=+0.new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=+0.replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=99999999999999999999.new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=99999999999999999999.replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=-99999999999999999999.new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=-99999999999999999999.replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=1000; expires=Thu, 01-Jan-1998 00:00:00 GMT.new	OK	1	kept	sent=-
+q1440.age.WinHTTP.header.max-age=1000; expires=Thu, 01-Jan-1998 00:00:00 GMT.replaces	OK	1	kept	sent=-
+q1440.age.WinHTTP.header.expires=Thu, 01-Jan-1998 00:00:00 GMT; max-age=1000.new	OK	1	kept	sent=-
+q1440.age.WinHTTP.header.expires=Thu, 01-Jan-1998 00:00:00 GMT; max-age=1000.replaces	OK	1	kept	sent=-
+q1440.age.WinHTTP.header.max-age=-1; expires=Fri, 01-Jan-2038 00:00:00 GMT.new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=-1; expires=Fri, 01-Jan-2038 00:00:00 GMT.replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.expires=Fri, 01-Jan-2038 00:00:00 GMT; max-age=-1.new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.expires=Fri, 01-Jan-2038 00:00:00 GMT; max-age=-1.replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=0; expires=Fri, 01-Jan-2038 00:00:00 GMT.new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=0; expires=Fri, 01-Jan-2038 00:00:00 GMT.replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.expires=Thu, 01-Jan-1998 00:00:00 GMT.new	OK	1	kept	sent=-
+q1440.age.WinHTTP.header.expires=Thu, 01-Jan-1998 00:00:00 GMT.replaces	OK	1	kept	sent=-
+q1440.age.WinHTTP.header.max-age=-1; max-age=1000.new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=-1; max-age=1000.replaces	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=1000; max-age=-1.new	OK	1	kept	sent=new
+q1440.age.WinHTTP.header.max-age=1000; max-age=-1.replaces	OK	1	kept	sent=new
+q1440.age.InternetSetCookieA.max-age=0.new	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=0.replaces	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=-1.new	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=-1.replaces	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=-100000.new	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=-100000.replaces	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.Max-Age=-1.new	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.Max-Age=-1.replaces	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=1000.new	OK	1	0	sent=new
+q1440.age.InternetSetCookieA.max-age=1000.replaces	OK	1	0	sent=new
+q1440.age.InternetSetCookieA.max-age=.new	OK	1	0	sent=new
+q1440.age.InternetSetCookieA.max-age=.replaces	OK	1	0	sent=new
+q1440.age.InternetSetCookieA.max-age.new	OK	1	0	sent=new
+q1440.age.InternetSetCookieA.max-age.replaces	OK	1	0	sent=new
+q1440.age.InternetSetCookieA.max-age=abc.new	OK	1	0	sent=new
+q1440.age.InternetSetCookieA.max-age=abc.replaces	OK	1	0	sent=new
+q1440.age.InternetSetCookieA.max-age=1x.new	OK	1	0	sent=new
+q1440.age.InternetSetCookieA.max-age=1x.replaces	OK	1	0	sent=new
+q1440.age.InternetSetCookieA.max-age="0".new	OK	1	0	sent=new
+q1440.age.InternetSetCookieA.max-age="0".replaces	OK	1	0	sent=new
+q1440.age.InternetSetCookieA.max-age="-1".new	OK	1	0	sent=new
+q1440.age.InternetSetCookieA.max-age="-1".replaces	OK	1	0	sent=new
+q1440.age.InternetSetCookieA.max-age= -1.new	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age= -1.replaces	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=+0.new	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=+0.replaces	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=99999999999999999999.new	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=99999999999999999999.replaces	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=-99999999999999999999.new	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=-99999999999999999999.replaces	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=1000; expires=Thu, 01-Jan-1998 00:00:00 GMT.new	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=1000; expires=Thu, 01-Jan-1998 00:00:00 GMT.replaces	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.expires=Thu, 01-Jan-1998 00:00:00 GMT; max-age=1000.new	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.expires=Thu, 01-Jan-1998 00:00:00 GMT; max-age=1000.replaces	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=-1; expires=Fri, 01-Jan-2038 00:00:00 GMT.new	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=-1; expires=Fri, 01-Jan-2038 00:00:00 GMT.replaces	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.expires=Fri, 01-Jan-2038 00:00:00 GMT; max-age=-1.new	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.expires=Fri, 01-Jan-2038 00:00:00 GMT; max-age=-1.replaces	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=0; expires=Fri, 01-Jan-2038 00:00:00 GMT.new	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=0; expires=Fri, 01-Jan-2038 00:00:00 GMT.replaces	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.expires=Thu, 01-Jan-1998 00:00:00 GMT.new	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.expires=Thu, 01-Jan-1998 00:00:00 GMT.replaces	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=-1; max-age=1000.new	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=-1; max-age=1000.replaces	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=1000; max-age=-1.new	OK	1	0	sent=-
+q1440.age.InternetSetCookieA.max-age=1000; max-age=-1.replaces	OK	1	0	sent=-
+q1440.age.end	INFO	-	-	starts=1
+q1440.secure.WinINet.header.Secure	OK	1	kept	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.WinINet.header.Secure.replaces_plain	OK	1	kept	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.WinINet.header.plain.replaces_Secure	OK	1	kept	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.WinINet.header.Secure.with_value	OK	1	kept	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.WinINet.header.__Host-.nothing	OK	1	kept	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.WinINet.header.__Host-.path	OK	1	kept	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.WinINet.header.__Host-.path_domain	OK	1	kept	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.WinINet.header.__Host-.Secure_path	OK	1	kept	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.WinINet.header.__Host-.Secure_only	OK	1	kept	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.WinINet.header.__Host-.Secure_path_domain	OK	1	kept	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.WinINet.header.__Host-.Secure_other_path	OK	1	kept	sent_over_http=- InternetGetCookieEx: http=no https=no
+q1440.secure.WinINet.header.__Secure-.nothing	OK	1	kept	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.WinINet.header.__Secure-.Secure	OK	1	kept	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.WinINet.header.__Secure-.domain	OK	1	kept	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.WinINet.header.__host-.nothing	OK	1	kept	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.WinINet.header.__secure-.nothing	OK	1	kept	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.WinINet.header.HttpOnly	OK	1	kept	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.WinINet.header.SameSite_None_not_Secure	OK	1	kept	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.WinINet.header.SameSite_Strict	OK	1	kept	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.WinINet.header.Partitioned	OK	1	kept	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.WinHTTP.header.Secure	OK	1	kept	sent_over_http=-
+q1440.secure.WinHTTP.header.Secure.replaces_plain	OK	1	kept	sent_over_http=-
+q1440.secure.WinHTTP.header.plain.replaces_Secure	OK	1	kept	sent_over_http=new
+q1440.secure.WinHTTP.header.Secure.with_value	OK	1	kept	sent_over_http=-
+q1440.secure.WinHTTP.header.__Host-.nothing	OK	1	kept	sent_over_http=new
+q1440.secure.WinHTTP.header.__Host-.path	OK	1	kept	sent_over_http=new
+q1440.secure.WinHTTP.header.__Host-.path_domain	OK	1	kept	sent_over_http=new
+q1440.secure.WinHTTP.header.__Host-.Secure_path	OK	1	kept	sent_over_http=-
+q1440.secure.WinHTTP.header.__Host-.Secure_only	OK	1	kept	sent_over_http=-
+q1440.secure.WinHTTP.header.__Host-.Secure_path_domain	OK	1	kept	sent_over_http=-
+q1440.secure.WinHTTP.header.__Host-.Secure_other_path	OK	1	kept	sent_over_http=-
+q1440.secure.WinHTTP.header.__Secure-.nothing	OK	1	kept	sent_over_http=new
+q1440.secure.WinHTTP.header.__Secure-.Secure	OK	1	kept	sent_over_http=-
+q1440.secure.WinHTTP.header.__Secure-.domain	OK	1	kept	sent_over_http=new
+q1440.secure.WinHTTP.header.__host-.nothing	OK	1	kept	sent_over_http=new
+q1440.secure.WinHTTP.header.__secure-.nothing	OK	1	kept	sent_over_http=new
+q1440.secure.WinHTTP.header.HttpOnly	OK	1	kept	sent_over_http=new
+q1440.secure.WinHTTP.header.SameSite_None_not_Secure	OK	1	kept	sent_over_http=new
+q1440.secure.WinHTTP.header.SameSite_Strict	OK	1	kept	sent_over_http=new
+q1440.secure.WinHTTP.header.Partitioned	OK	1	kept	sent_over_http=new
+q1440.secure.InternetSetCookieA.Secure	OK	1	0	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.InternetSetCookieA.Secure.replaces_plain	OK	1	0	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.InternetSetCookieA.plain.replaces_Secure	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieA.Secure.with_value	OK	1	0	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.InternetSetCookieA.__Host-.nothing	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieA.__Host-.path	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieA.__Host-.path_domain	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieA.__Host-.Secure_path	OK	1	0	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.InternetSetCookieA.__Host-.Secure_only	OK	1	0	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.InternetSetCookieA.__Host-.Secure_path_domain	OK	1	0	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.InternetSetCookieA.__Host-.Secure_other_path	OK	1	0	sent_over_http=- InternetGetCookieEx: http=no https=no
+q1440.secure.InternetSetCookieA.__Secure-.nothing	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieA.__Secure-.Secure	OK	1	0	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.InternetSetCookieA.__Secure-.domain	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieA.__host-.nothing	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieA.__secure-.nothing	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieA.HttpOnly	OK	0	4317	sent_over_http=- InternetGetCookieEx: http=no https=no
+q1440.secure.InternetSetCookieA.SameSite_None_not_Secure	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieA.SameSite_Strict	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieA.Partitioned	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieExA.Secure	OK	1	0	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.InternetSetCookieExA.Secure.replaces_plain	OK	1	0	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.InternetSetCookieExA.plain.replaces_Secure	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieExA.Secure.with_value	OK	1	0	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.InternetSetCookieExA.__Host-.nothing	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieExA.__Host-.path	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieExA.__Host-.path_domain	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieExA.__Host-.Secure_path	OK	1	0	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.InternetSetCookieExA.__Host-.Secure_only	OK	1	0	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.InternetSetCookieExA.__Host-.Secure_path_domain	OK	1	0	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.InternetSetCookieExA.__Host-.Secure_other_path	OK	1	0	sent_over_http=- InternetGetCookieEx: http=no https=no
+q1440.secure.InternetSetCookieExA.__Secure-.nothing	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieExA.__Secure-.Secure	OK	1	0	sent_over_http=- InternetGetCookieEx: http=no https=yes
+q1440.secure.InternetSetCookieExA.__Secure-.domain	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieExA.__host-.nothing	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieExA.__secure-.nothing	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieExA.HttpOnly	OK	5	4317	sent_over_http=- InternetGetCookieEx: http=no https=no
+q1440.secure.InternetSetCookieExA.SameSite_None_not_Secure	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieExA.SameSite_Strict	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.InternetSetCookieExA.Partitioned	OK	1	0	sent_over_http=new InternetGetCookieEx: http=yes https=yes
+q1440.secure.end	INFO	-	-	starts=1
+q1440.import.setup	INFO	-	-	import=1 export=1
+q1440.import.dot.TRUE	OK	1	123	sent/InternetGetCookieEx: imp0.test=no/no www.imp0.test=no/no a.www.imp0.test=no/no https=no exported=-
+q1440.import.dot.FALSE	OK	1	123	sent/InternetGetCookieEx: imp1.test=no/no www.imp1.test=no/no a.www.imp1.test=no/no https=no exported=-
+q1440.import.no_dot.TRUE	OK	1	0	sent/InternetGetCookieEx: imp2.test=SENT/yes www.imp2.test=SENT/yes a.www.imp2.test=SENT/yes https=yes exported=imp2.test|TRUE|/|FALSE|2145916800|i2|1
+q1440.import.no_dot.FALSE	OK	1	0	sent/InternetGetCookieEx: imp3.test=SENT/yes www.imp3.test=SENT/yes a.www.imp3.test=SENT/yes https=yes exported=imp3.test|TRUE|/|FALSE|2145916800|i3|1
+q1440.import.no_dot.false	OK	1	0	sent/InternetGetCookieEx: imp4.test=SENT/yes www.imp4.test=SENT/yes a.www.imp4.test=SENT/yes https=yes exported=imp4.test|TRUE|/|FALSE|2145916800|i4|1
+q1440.import.no_dot.other_word	OK	1	0	sent/InternetGetCookieEx: imp5.test=SENT/yes www.imp5.test=SENT/yes a.www.imp5.test=SENT/yes https=yes exported=imp5.test|TRUE|/|FALSE|2145916800|i5|1
+q1440.import.no_dot.empty	OK	1	0	sent/InternetGetCookieEx: imp6.test=SENT/yes www.imp6.test=SENT/yes a.www.imp6.test=SENT/yes https=yes exported=imp6.test|TRUE|/|FALSE|2145916800|i6|1
+q1440.import.Secure	OK	1	0	sent/InternetGetCookieEx: imp7.test=no/no www.imp7.test=no/no a.www.imp7.test=no/no https=yes exported=imp7.test|TRUE|/|TRUE|2145916800|i7|1
+q1440.import.expired	OK	1	0	sent/InternetGetCookieEx: imp8.test=no/no www.imp8.test=no/no a.www.imp8.test=no/no https=no exported=-
+q1440.import.expires_0	OK	1	0	sent/InternetGetCookieEx: imp9.test=no/no www.imp9.test=no/no a.www.imp9.test=no/no https=no exported=-
+q1440.import.end	INFO	-	-	starts=1

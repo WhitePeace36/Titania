@@ -1,0 +1,12 @@
+#oracle v2 suite=q1440send ptr=4 groups=1
+q1440.sendlimit2.WriteFile.slow_reader.SO_SNDTIMEO_200	OK	1	kept	count=all elapsed=at_once SO_ERROR=0 another_send=1 arrived=all_and_the_other_byte end=0 content=right_and_then_the_other_byte
+q1440.sendlimit2.WriteFile.slow_reader.SO_SNDTIMEO_200.numbers	INFO	-	-	returned=1 count=4194304 elapsed_ms=0 arrived=4194305
+q1440.sendlimit2.WriteFile.reader_starts_after_400_ms.SO_SNDTIMEO_200	OK	1	kept	count=all elapsed=at_once SO_ERROR=0 another_send=1 arrived=all_and_the_other_byte end=0 content=right_and_then_the_other_byte
+q1440.sendlimit2.WriteFile.reader_starts_after_400_ms.SO_SNDTIMEO_200.numbers	INFO	-	-	returned=1 count=4194304 elapsed_ms=0 arrived=4194305
+q1440.sendlimit2.WriteFile.very_slow_reader.SO_SNDTIMEO_200	OK	1	kept	count=all elapsed=at_once SO_ERROR=0 another_send=1 arrived=all_and_the_other_byte end=0 content=right_and_then_the_other_byte
+q1440.sendlimit2.WriteFile.very_slow_reader.SO_SNDTIMEO_200.numbers	INFO	-	-	returned=1 count=4194304 elapsed_ms=0 arrived=4194305
+q1440.sendlimit2.WriteFile.slow_reader.SO_SNDTIMEO_0	OK	1	kept	count=all elapsed=at_once SO_ERROR=0 another_send=1 arrived=all_and_the_other_byte end=0 content=right_and_then_the_other_byte
+q1440.sendlimit2.WriteFile.slow_reader.SO_SNDTIMEO_0.numbers	INFO	-	-	returned=1 count=4194304 elapsed_ms=0 arrived=4194305
+q1440.sendlimit2.WriteFile.reader_starts_after_400_ms.SO_SNDTIMEO_0	OK	1	kept	count=all elapsed=at_once SO_ERROR=0 another_send=1 arrived=all_and_the_other_byte end=0 content=right_and_then_the_other_byte
+q1440.sendlimit2.WriteFile.reader_starts_after_400_ms.SO_SNDTIMEO_0.numbers	INFO	-	-	returned=1 count=4194304 elapsed_ms=0 arrived=4194305
+q1440.sendlimit2.end	INFO	-	-	starts=1

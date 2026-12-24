@@ -1,0 +1,11 @@
+#oracle v2 suite=q1440svc9 ptr=4 groups=1
+q1440.never.limit	INFO	-	-	ServicesPipeTimeout=120000 WaitToKillServiceTimeout is a text
+q1440.never.begin	OK	0x00000000	-	started=1
+q1440.never.wait_0	OK	0x00000000	-	-
+q1440.never.wait_1	OK	0x00000000	-	-
+q1440.never.wait_2	OK	0x00000000	-	-
+q1440.never.wait_3	OK	0x00000000	-	-
+q1440.never.wait_4	OK	0x00000000	-	-
+q1440.never.wait_5	OK	0x00000000	-	-
+q1440.never.what_it_wrote	OK	0x00000000	-	begun;
+q1440.never.end	INFO	-	-	starts=1

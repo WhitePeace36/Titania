@@ -1,0 +1,4 @@
+RESTART_delay_0.reset_0 starts=64
+RESTART_delay_0.reset_60 starts=64
+RESTART_delay_0_then_NONE.reset_0 starts=64
+RESTART_delay_0_then_NONE.reset_60 starts=2

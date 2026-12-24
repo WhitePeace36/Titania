@@ -1,0 +1,15 @@
+1	q1440.ended.end	INFO	-	-	starts=39
+2	q1440.ended.end	TIMEOUT	-	-	the group's time is over
+3	q1440.ended.end	INFO	-	-	starts=39
+1	q1440.ended.transacted.ended_in_Write.CreateStorage	OK	0xDEAD1440	-	never_ends
+2	q1440.ended.transacted.ended_in_Write.CreateStorage	TIMEOUT	-	-	-
+3	q1440.ended.transacted.ended_in_Write.CreateStorage	OK	0xDEAD1440	-	never_ends
+1	q1440.ended.transacted.ended_in_Write.DestroyElement_of_a_later_stream	OK	0xDEAD1440	-	never_ends
+2	
+3	q1440.ended.transacted.ended_in_Write.DestroyElement_of_a_later_stream	OK	0xDEAD1440	-	never_ends
+1	q1440.ended.transacted.ended_in_Write.DestroyElement_of_the_stream_being_copied	OK	0xDEAD1440	-	never_ends
+2	
+3	q1440.ended.transacted.ended_in_Write.DestroyElement_of_the_stream_being_copied	OK	0xDEAD1440	-	never_ends
+1	q1440.ended.transacted.ended_in_Write.SetClass	OK	0xDEAD1440	-	never_ends
+2	
+3	q1440.ended.transacted.ended_in_Write.SetClass	OK	0xDEAD1440	-	never_ends

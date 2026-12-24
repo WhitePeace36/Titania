@@ -1,0 +1,9 @@
+q1440.cb.int3
+q1440.cb.new_thread
+q1440.cb.RaiseException
+q1440.cb.user_APC
+q1440.cb.window_procedure
+q1440.exact.as_started.{1 0 12345678 12}
+q1440.exact.SeDebugPrivilege_disabled.{12345678 0 0 8}
+q1440.exact.SeDebugPrivilege_disabled.{12345678 0 12345678 12}
+q1440.exact.SeDebugPrivilege_disabled.{12345678 0 12345678 8}

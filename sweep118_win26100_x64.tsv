@@ -1,0 +1,571 @@
+#oracle v2 suite=q1440net ptr=8 groups=10
+q1440.netmix_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.netmix_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.netmix_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.netmix_env.end	INFO	-	-	starts=1
+q1440.timeouts.a0.fresh.before_send	INFO	-	-	access=default_proxy request=1
+q1440.timeouts.a0.fresh.before_send.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a0.fresh.before_send.session.size_8	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a0.fresh.before_send.session.size_2	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.a0.fresh.before_send.session.size_0	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.a0.fresh.before_send.session.null_buffer	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.a0.fresh.before_send.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a0.fresh.before_send.connect.size_8	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a0.fresh.before_send.connect.size_2	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.a0.fresh.before_send.connect.size_0	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.a0.fresh.before_send.connect.null_buffer	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.a0.fresh.before_send.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a0.fresh.before_send.request.size_8	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a0.fresh.before_send.request.size_2	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.a0.fresh.before_send.request.size_0	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.a0.fresh.before_send.request.null_buffer	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.a0.fresh.after_send.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a0.fresh.after_send.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a0.fresh.after_send.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a0.fresh.after_receive.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a0.fresh.after_receive.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a0.fresh.after_receive.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a0.fresh.sent	INFO	-	-	send=1 receive=1
+q1440.timeouts.a0.fresh.request_closed.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a0.fresh.request_closed.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a1.SetTimeouts_session.before_send	INFO	-	-	access=default_proxy request=1
+q1440.timeouts.a1.SetTimeouts_session.before_send.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a1.SetTimeouts_session.before_send.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a1.SetTimeouts_session.before_send.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a1.SetTimeouts_session.after_send.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a1.SetTimeouts_session.after_send.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a1.SetTimeouts_session.after_send.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a1.SetTimeouts_session.after_receive.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a1.SetTimeouts_session.after_receive.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a1.SetTimeouts_session.after_receive.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a1.SetTimeouts_session.sent	INFO	-	-	send=1 receive=1
+q1440.timeouts.a1.SetTimeouts_session.request_closed.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a1.SetTimeouts_session.request_closed.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a2.SetTimeouts_request.before_send	INFO	-	-	access=default_proxy request=1
+q1440.timeouts.a2.SetTimeouts_request.before_send.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a2.SetTimeouts_request.before_send.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a2.SetTimeouts_request.before_send.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a2.SetTimeouts_request.after_send.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a2.SetTimeouts_request.after_send.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a2.SetTimeouts_request.after_send.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a2.SetTimeouts_request.after_receive.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a2.SetTimeouts_request.after_receive.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a2.SetTimeouts_request.after_receive.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a2.SetTimeouts_request.sent	INFO	-	-	send=1 receive=1
+q1440.timeouts.a2.SetTimeouts_request.request_closed.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a2.SetTimeouts_request.request_closed.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a3.SetTimeouts_all_0.before_send	INFO	-	-	access=default_proxy request=1
+q1440.timeouts.a3.SetTimeouts_all_0.before_send.session.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a3.SetTimeouts_all_0.before_send.connect.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a3.SetTimeouts_all_0.before_send.request.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a3.SetTimeouts_all_0.after_send.session.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a3.SetTimeouts_all_0.after_send.connect.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a3.SetTimeouts_all_0.after_send.request.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a3.SetTimeouts_all_0.after_receive.session.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a3.SetTimeouts_all_0.after_receive.connect.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a3.SetTimeouts_all_0.after_receive.request.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a3.SetTimeouts_all_0.sent	INFO	-	-	send=1 receive=1
+q1440.timeouts.a3.SetTimeouts_all_0.request_closed.session.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a3.SetTimeouts_all_0.request_closed.connect.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a4.SetTimeouts_all_-1.before_send	INFO	-	-	access=default_proxy request=1
+q1440.timeouts.a4.SetTimeouts_all_-1.before_send.session.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a4.SetTimeouts_all_-1.before_send.connect.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a4.SetTimeouts_all_-1.before_send.request.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a4.SetTimeouts_all_-1.after_send.session.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a4.SetTimeouts_all_-1.after_send.connect.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a4.SetTimeouts_all_-1.after_send.request.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a4.SetTimeouts_all_-1.after_receive.session.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a4.SetTimeouts_all_-1.after_receive.connect.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a4.SetTimeouts_all_-1.after_receive.request.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a4.SetTimeouts_all_-1.sent	INFO	-	-	send=1 receive=1
+q1440.timeouts.a4.SetTimeouts_all_-1.request_closed.session.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a4.SetTimeouts_all_-1.request_closed.connect.size_4	OK	1	0	value=-1 second=5555 size=4
+q1440.timeouts.a5.receive_set_on_session.before_send	INFO	-	-	access=default_proxy request=1
+q1440.timeouts.a5.receive_set_on_session.before_send.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a5.receive_set_on_session.before_send.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a5.receive_set_on_session.before_send.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a5.receive_set_on_session.after_send.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a5.receive_set_on_session.after_send.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a5.receive_set_on_session.after_send.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a5.receive_set_on_session.after_receive.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a5.receive_set_on_session.after_receive.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a5.receive_set_on_session.after_receive.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a5.receive_set_on_session.sent	INFO	-	-	send=1 receive=1
+q1440.timeouts.a5.receive_set_on_session.request_closed.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a5.receive_set_on_session.request_closed.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a6.async.before_send	INFO	-	-	access=default_proxy request=1
+q1440.timeouts.a6.async.before_send.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a6.async.before_send.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a6.async.before_send.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a6.async.after_send.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a6.async.after_send.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a6.async.after_send.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a6.async.after_receive.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a6.async.after_receive.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a6.async.after_receive.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a6.async.sent	INFO	-	-	send=1 receive=1
+q1440.timeouts.a6.async.request_closed.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.a6.async.request_closed.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.b0.fresh.before_send	INFO	-	-	access=no_proxy request=1
+q1440.timeouts.b0.fresh.before_send.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.b0.fresh.before_send.session.size_8	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.b0.fresh.before_send.session.size_2	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.b0.fresh.before_send.session.size_0	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.b0.fresh.before_send.session.null_buffer	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.b0.fresh.before_send.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.b0.fresh.before_send.connect.size_8	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.b0.fresh.before_send.connect.size_2	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.b0.fresh.before_send.connect.size_0	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.b0.fresh.before_send.connect.null_buffer	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.b0.fresh.before_send.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.b0.fresh.before_send.request.size_8	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.b0.fresh.before_send.request.size_2	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.b0.fresh.before_send.request.size_0	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.b0.fresh.before_send.request.null_buffer	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.b0.fresh.after_send.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.b0.fresh.after_send.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.b0.fresh.after_send.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.b0.fresh.after_receive.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.b0.fresh.after_receive.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.b0.fresh.after_receive.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.b0.fresh.sent	INFO	-	-	send=1 receive=1
+q1440.timeouts.b0.fresh.request_closed.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.b0.fresh.request_closed.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.c0.fresh.before_send	INFO	-	-	access=automatic_proxy request=1
+q1440.timeouts.c0.fresh.before_send.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.c0.fresh.before_send.session.size_8	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.c0.fresh.before_send.session.size_2	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.c0.fresh.before_send.session.size_0	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.c0.fresh.before_send.session.null_buffer	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.c0.fresh.before_send.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.c0.fresh.before_send.connect.size_8	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.c0.fresh.before_send.connect.size_2	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.c0.fresh.before_send.connect.size_0	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.c0.fresh.before_send.connect.null_buffer	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.c0.fresh.before_send.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.c0.fresh.before_send.request.size_8	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.c0.fresh.before_send.request.size_2	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.c0.fresh.before_send.request.size_0	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.c0.fresh.before_send.request.null_buffer	OK	0	122	value=21845 second=5555 size=4
+q1440.timeouts.c0.fresh.after_send.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.c0.fresh.after_send.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.c0.fresh.after_send.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.c0.fresh.after_receive.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.c0.fresh.after_receive.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.c0.fresh.after_receive.request.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.c0.fresh.sent	INFO	-	-	send=1 receive=1
+q1440.timeouts.c0.fresh.request_closed.session.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.c0.fresh.request_closed.connect.size_4	OK	1	0	value=90000 second=5555 size=4
+q1440.timeouts.end	INFO	-	-	starts=1
+q1440.cookies.domain.InternetSetCookie.data_only.no_attribute	OK	1	0	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/0/0/1 InternetGetCookie=1/1/0/0/1
+q1440.cookies.domain.InternetSetCookie.data_only.domain=www.x.test	OK	1	0	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/0/0/1 InternetGetCookie=1/1/0/0/1
+q1440.cookies.domain.InternetSetCookie.data_only.domain=.www.x.test	OK	1	0	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/0/0/1 InternetGetCookie=1/1/0/0/1
+q1440.cookies.domain.InternetSetCookie.data_only.domain=x.test	OK	1	0	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/1/1/1 InternetGetCookie=1/1/1/1/1
+q1440.cookies.domain.InternetSetCookie.data_only.domain=.x.test	OK	1	0	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/1/1/1 InternetGetCookie=1/1/1/1/1
+q1440.cookies.domain.InternetSetCookie.data_only.domain=a.www.x.test	OK	0	87	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=0/0/0/0/0 InternetGetCookie=0/0/0/0/0
+q1440.cookies.domain.InternetSetCookie.data_only.domain=	OK	0	87	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=0/0/0/0/0 InternetGetCookie=0/0/0/0/0
+q1440.cookies.domain.InternetSetCookie.data_only.path=/	OK	1	0	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/0/0/1 InternetGetCookie=1/1/0/0/1
+q1440.cookies.domain.InternetSetCookie.name.no_attribute	OK	1	0	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/0/0/1 InternetGetCookie=1/1/0/0/1
+q1440.cookies.domain.InternetSetCookie.name.domain=www.x.test	OK	1	0	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/0/0/1 InternetGetCookie=1/1/0/0/1
+q1440.cookies.domain.InternetSetCookie.name.domain=.www.x.test	OK	1	0	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/0/0/1 InternetGetCookie=1/1/0/0/1
+q1440.cookies.domain.InternetSetCookie.name.domain=x.test	OK	1	0	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/1/1/1 InternetGetCookie=1/1/1/1/1
+q1440.cookies.domain.InternetSetCookie.name.domain=.x.test	OK	1	0	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/1/1/1 InternetGetCookie=1/1/1/1/1
+q1440.cookies.domain.InternetSetCookie.name.domain=a.www.x.test	OK	0	87	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=0/0/0/0/0 InternetGetCookie=0/0/0/0/0
+q1440.cookies.domain.InternetSetCookie.name.domain=	OK	0	87	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=0/0/0/0/0 InternetGetCookie=0/0/0/0/0
+q1440.cookies.domain.InternetSetCookie.name.path=/	OK	1	0	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/0/0/1 InternetGetCookie=1/1/0/0/1
+q1440.cookies.domain.WinINet.header.no_attribute	OK	1	kept	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/0/0/1 InternetGetCookie=1/1/0/0/1
+q1440.cookies.domain.WinINet.header.domain=www.x.test	OK	1	kept	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/0/0/1 InternetGetCookie=1/1/0/0/1
+q1440.cookies.domain.WinINet.header.domain=.www.x.test	OK	1	kept	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/0/0/1 InternetGetCookie=1/1/0/0/1
+q1440.cookies.domain.WinINet.header.domain=x.test	OK	1	kept	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/1/1/1 InternetGetCookie=1/1/1/1/1
+q1440.cookies.domain.WinINet.header.domain=.x.test	OK	1	kept	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/1/1/1 InternetGetCookie=1/1/1/1/1
+q1440.cookies.domain.WinINet.header.domain=a.www.x.test	OK	1	kept	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=0/0/0/0/0 InternetGetCookie=0/0/0/0/0
+q1440.cookies.domain.WinINet.header.domain=	OK	1	kept	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=0/0/0/0/0 InternetGetCookie=0/0/0/0/0
+q1440.cookies.domain.WinINet.header.path=/	OK	1	kept	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/0/0/1 InternetGetCookie=1/1/0/0/1
+q1440.cookies.domain.WinHTTP.header.no_attribute	OK	1	kept	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/0/0/1 InternetGetCookie=-
+q1440.cookies.domain.WinHTTP.header.domain=www.x.test	OK	1	kept	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/0/0/1 InternetGetCookie=-
+q1440.cookies.domain.WinHTTP.header.domain=.www.x.test	OK	1	kept	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/0/0/1 InternetGetCookie=-
+q1440.cookies.domain.WinHTTP.header.domain=x.test	OK	1	kept	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/1/1/1 InternetGetCookie=-
+q1440.cookies.domain.WinHTTP.header.domain=.x.test	OK	1	kept	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/1/1/1 InternetGetCookie=-
+q1440.cookies.domain.WinHTTP.header.domain=a.www.x.test	OK	1	kept	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=0/0/0/0/0 InternetGetCookie=-
+q1440.cookies.domain.WinHTTP.header.domain=	OK	1	kept	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/0/0/1 InternetGetCookie=-
+q1440.cookies.domain.WinHTTP.header.path=/	OK	1	kept	requests_ok=5 sent_to(www,a.www,x,b.x,WWW)=1/1/0/0/1 InternetGetCookie=-
+q1440.cookies.parallel.WinINet.delete_late.set_early.expires.no_cookie_before	OK	1	kept	answers_ok=11 cookie_before=0 between_the_answers=1 after_both=0
+q1440.cookies.parallel.WinINet.delete_late.set_early.expires.cookie_before	OK	1	kept	answers_ok=11 cookie_before=1 between_the_answers=1 after_both=0
+q1440.cookies.parallel.WinINet.delete_late.set_early.max_age_0.no_cookie_before	OK	1	kept	answers_ok=11 cookie_before=0 between_the_answers=1 after_both=0
+q1440.cookies.parallel.WinINet.delete_late.set_early.max_age_0.cookie_before	OK	1	kept	answers_ok=11 cookie_before=1 between_the_answers=1 after_both=0
+q1440.cookies.parallel.WinINet.set_late.delete_early.expires.no_cookie_before	OK	1	kept	answers_ok=11 cookie_before=0 between_the_answers=0 after_both=1
+q1440.cookies.parallel.WinINet.set_late.delete_early.expires.cookie_before	OK	1	kept	answers_ok=11 cookie_before=1 between_the_answers=0 after_both=1
+q1440.cookies.parallel.WinINet.set_late.delete_early.max_age_0.no_cookie_before	OK	1	kept	answers_ok=11 cookie_before=0 between_the_answers=0 after_both=1
+q1440.cookies.parallel.WinINet.set_late.delete_early.max_age_0.cookie_before	OK	1	kept	answers_ok=11 cookie_before=1 between_the_answers=0 after_both=1
+q1440.cookies.parallel.WinHTTP.delete_late.set_early.expires.no_cookie_before	OK	1	kept	answers_ok=11 cookie_before=0 between_the_answers=1 after_both=0
+q1440.cookies.parallel.WinHTTP.delete_late.set_early.expires.cookie_before	OK	1	kept	answers_ok=11 cookie_before=1 between_the_answers=1 after_both=0
+q1440.cookies.parallel.WinHTTP.delete_late.set_early.max_age_0.no_cookie_before	OK	1	kept	answers_ok=11 cookie_before=0 between_the_answers=1 after_both=1
+q1440.cookies.parallel.WinHTTP.delete_late.set_early.max_age_0.cookie_before	OK	1	kept	answers_ok=11 cookie_before=1 between_the_answers=1 after_both=1
+q1440.cookies.parallel.WinHTTP.set_late.delete_early.expires.no_cookie_before	OK	1	kept	answers_ok=11 cookie_before=0 between_the_answers=0 after_both=1
+q1440.cookies.parallel.WinHTTP.set_late.delete_early.expires.cookie_before	OK	1	kept	answers_ok=11 cookie_before=1 between_the_answers=0 after_both=1
+q1440.cookies.parallel.WinHTTP.set_late.delete_early.max_age_0.no_cookie_before	OK	1	kept	answers_ok=11 cookie_before=0 between_the_answers=1 after_both=1
+q1440.cookies.parallel.WinHTTP.set_late.delete_early.max_age_0.cookie_before	OK	1	kept	answers_ok=11 cookie_before=1 between_the_answers=1 after_both=1
+q1440.cookies.end	INFO	-	-	starts=1
+q1440.owner.GetOwnerModuleFromTcpEntry.pid_99999999.no_buffer	OK	87	0	size_given=0
+q1440.owner.GetOwnerModuleFromTcpEntry.pid_99999999.small	OK	87	0	size_given=8
+q1440.owner.GetOwnerModuleFromTcpEntry.pid_99999999.large	OK	87	0	size_given=2000
+q1440.owner.GetOwnerModuleFromTcpEntry.pid_0.no_buffer	OK	1168	kept	size_given=0
+q1440.owner.GetOwnerModuleFromTcpEntry.pid_0.small	OK	1168	kept	size_given=8
+q1440.owner.GetOwnerModuleFromTcpEntry.pid_0.large	OK	1168	kept	size_given=2000
+q1440.owner.GetOwnerModuleFromTcpEntry.pid_4.no_buffer	OK	122	kept	size_given=0
+q1440.owner.GetOwnerModuleFromTcpEntry.pid_4.small	OK	122	kept	size_given=8
+q1440.owner.GetOwnerModuleFromTcpEntry.pid_4.large	OK	0	kept	size_given=2000
+q1440.owner.GetOwnerModuleFromTcpEntry.pid_1.no_buffer	OK	87	0	size_given=0
+q1440.owner.GetOwnerModuleFromTcpEntry.pid_1.small	OK	87	0	size_given=8
+q1440.owner.GetOwnerModuleFromTcpEntry.pid_1.large	OK	87	0	size_given=2000
+q1440.owner.GetOwnerModuleFromTcpEntry.pid_FFFFFFFF.no_buffer	OK	87	0	size_given=0
+q1440.owner.GetOwnerModuleFromTcpEntry.pid_FFFFFFFF.small	OK	87	0	size_given=8
+q1440.owner.GetOwnerModuleFromTcpEntry.pid_FFFFFFFF.large	OK	87	0	size_given=2000
+q1440.owner.GetOwnerModuleFromTcpEntry.pid_own.no_buffer	OK	122	0	size_given=0
+q1440.owner.GetOwnerModuleFromTcpEntry.pid_own.small	OK	122	0	size_given=8
+q1440.owner.GetOwnerModuleFromTcpEntry.pid_own.large	OK	0	0	size_given=2000
+q1440.owner.GetOwnerModuleFromTcp6Entry.pid_99999999.no_buffer	OK	87	0	size_given=0
+q1440.owner.GetOwnerModuleFromTcp6Entry.pid_99999999.small	OK	87	0	size_given=8
+q1440.owner.GetOwnerModuleFromTcp6Entry.pid_99999999.large	OK	87	0	size_given=2000
+q1440.owner.GetOwnerModuleFromTcp6Entry.pid_0.no_buffer	OK	1168	kept	size_given=0
+q1440.owner.GetOwnerModuleFromTcp6Entry.pid_0.small	OK	1168	kept	size_given=8
+q1440.owner.GetOwnerModuleFromTcp6Entry.pid_0.large	OK	1168	kept	size_given=2000
+q1440.owner.GetOwnerModuleFromTcp6Entry.pid_4.no_buffer	OK	122	kept	size_given=0
+q1440.owner.GetOwnerModuleFromTcp6Entry.pid_4.small	OK	122	kept	size_given=8
+q1440.owner.GetOwnerModuleFromTcp6Entry.pid_4.large	OK	0	kept	size_given=2000
+q1440.owner.GetOwnerModuleFromTcp6Entry.pid_1.no_buffer	OK	87	0	size_given=0
+q1440.owner.GetOwnerModuleFromTcp6Entry.pid_1.small	OK	87	0	size_given=8
+q1440.owner.GetOwnerModuleFromTcp6Entry.pid_1.large	OK	87	0	size_given=2000
+q1440.owner.GetOwnerModuleFromTcp6Entry.pid_FFFFFFFF.no_buffer	OK	87	0	size_given=0
+q1440.owner.GetOwnerModuleFromTcp6Entry.pid_FFFFFFFF.small	OK	87	0	size_given=8
+q1440.owner.GetOwnerModuleFromTcp6Entry.pid_FFFFFFFF.large	OK	87	0	size_given=2000
+q1440.owner.GetOwnerModuleFromTcp6Entry.pid_own.no_buffer	OK	122	0	size_given=0
+q1440.owner.GetOwnerModuleFromTcp6Entry.pid_own.small	OK	122	0	size_given=8
+q1440.owner.GetOwnerModuleFromTcp6Entry.pid_own.large	OK	0	0	size_given=2000
+q1440.owner.end	INFO	-	-	starts=1
+q1440.metafile.metafile_dc.none	OK	0	kept	type_before=4 type_after=4 type_error=-1 DeleteObject_after=0
+q1440.metafile.metafile_dc.DeleteObject	OK	0	kept	type_before=4 type_after=4 type_error=-1 DeleteObject_after=0
+q1440.metafile.metafile_dc.DeleteDC	OK	0	6	type_before=4 type_after=4 type_error=-1 DeleteObject_after=0
+q1440.metafile.metafile_dc.CloseMetaFile	OK	1	kept	type_before=4 type_after=4 type_error=-1 DeleteObject_after=0
+q1440.metafile.metafile_dc.ReleaseDC	OK	0	1425	type_before=4 type_after=4 type_error=-1 DeleteObject_after=0
+q1440.metafile.metafile_dc.CloseEnhMetaFile	OK	0	6	type_before=4 type_after=4 type_error=-1 DeleteObject_after=0
+q1440.metafile.metafile_dc.DeleteMetaFile	OK	0	6	type_before=4 type_after=4 type_error=-1 DeleteObject_after=0
+q1440.metafile.closed_metafile.none	OK	0	kept	type_before=9 type_after=9 type_error=-1 DeleteObject_after=0
+q1440.metafile.closed_metafile.DeleteObject	OK	0	kept	type_before=9 type_after=9 type_error=-1 DeleteObject_after=0
+q1440.metafile.closed_metafile.DeleteDC	OK	0	6	type_before=9 type_after=9 type_error=-1 DeleteObject_after=0
+q1440.metafile.closed_metafile.CloseMetaFile	OK	0	6	type_before=9 type_after=9 type_error=-1 DeleteObject_after=0
+q1440.metafile.closed_metafile.ReleaseDC	OK	0	1425	type_before=9 type_after=9 type_error=-1 DeleteObject_after=0
+q1440.metafile.closed_metafile.CloseEnhMetaFile	OK	0	6	type_before=9 type_after=9 type_error=-1 DeleteObject_after=0
+q1440.metafile.closed_metafile.DeleteMetaFile	OK	1	kept	type_before=9 type_after=9 type_error=-1 DeleteObject_after=0
+q1440.metafile.enh_metafile_dc.none	OK	0	kept	type_before=12 type_after=12 type_error=-1 DeleteObject_after=1
+q1440.metafile.enh_metafile_dc.DeleteObject	OK	1	kept	type_before=12 type_after=0 type_error=6 DeleteObject_after=0
+q1440.metafile.enh_metafile_dc.DeleteDC	OK	1	kept	type_before=12 type_after=0 type_error=6 DeleteObject_after=0
+q1440.metafile.enh_metafile_dc.CloseMetaFile	OK	0	6	type_before=12 type_after=12 type_error=-1 DeleteObject_after=1
+q1440.metafile.enh_metafile_dc.ReleaseDC	OK	0	1425	type_before=12 type_after=0 type_error=6 DeleteObject_after=0
+q1440.metafile.enh_metafile_dc.CloseEnhMetaFile	OK	1	kept	type_before=12 type_after=0 type_error=6 DeleteObject_after=0
+q1440.metafile.enh_metafile_dc.DeleteMetaFile	OK	0	6	type_before=12 type_after=12 type_error=-1 DeleteObject_after=1
+q1440.metafile.closed_enh_metafile.none	OK	0	kept	type_before=13 type_after=13 type_error=-1 DeleteObject_after=0
+q1440.metafile.closed_enh_metafile.DeleteObject	OK	0	kept	type_before=13 type_after=13 type_error=-1 DeleteObject_after=0
+q1440.metafile.closed_enh_metafile.DeleteDC	OK	0	6	type_before=13 type_after=13 type_error=-1 DeleteObject_after=0
+q1440.metafile.closed_enh_metafile.CloseMetaFile	OK	0	6	type_before=13 type_after=13 type_error=-1 DeleteObject_after=0
+q1440.metafile.closed_enh_metafile.ReleaseDC	OK	0	1425	type_before=13 type_after=13 type_error=-1 DeleteObject_after=0
+q1440.metafile.closed_enh_metafile.CloseEnhMetaFile	OK	0	6	type_before=13 type_after=13 type_error=-1 DeleteObject_after=0
+q1440.metafile.closed_enh_metafile.DeleteMetaFile	OK	0	6	type_before=13 type_after=13 type_error=-1 DeleteObject_after=0
+q1440.metafile.end	INFO	-	-	starts=1
+q1440.console.setup	INFO	-	-	allocated=0 input=1 output=1
+q1440.console.WriteConsoleInputW.null	OK	0	998	count=0 rect=0,0,0,0
+q1440.console.WriteConsoleInputW.null.count_0	OK	1	kept	count=0 rect=0,0,0,0
+q1440.console.WriteConsoleInputW.noaccess	OK	0	998	count=0 rect=0,0,0,0
+q1440.console.WriteConsoleInputW.good	OK	1	kept	count=1 rect=0,0,0,0
+q1440.console.WriteConsoleInputA.null	OK	0	998	count=0 rect=0,0,0,0
+q1440.console.WriteConsoleInputA.null.count_0	OK	1	kept	count=0 rect=0,0,0,0
+q1440.console.WriteConsoleInputA.noaccess	OK	0	998	count=0 rect=0,0,0,0
+q1440.console.WriteConsoleInputA.good	OK	1	kept	count=1 rect=0,0,0,0
+q1440.console.WriteConsoleOutputW.null	EXC:C0000005	-	-	count=5555 rect=0,0,0,0
+q1440.console.WriteConsoleOutputW.null.count_0	OK	0	87	count=5555 rect=0,0,0,0
+q1440.console.WriteConsoleOutputW.noaccess	EXC:C0000005	-	-	count=5555 rect=0,0,0,0
+q1440.console.WriteConsoleOutputW.good	OK	1	kept	count=5555 rect=0,0,0,0
+q1440.console.WriteConsoleOutputA.null	EXC:C0000005	-	-	count=5555 rect=0,0,0,0
+q1440.console.WriteConsoleOutputA.null.count_0	OK	0	87	count=5555 rect=0,0,0,0
+q1440.console.WriteConsoleOutputA.noaccess	EXC:C0000005	-	-	count=5555 rect=0,0,0,0
+q1440.console.WriteConsoleOutputA.good	OK	1	kept	count=5555 rect=0,0,0,0
+q1440.console.ReadConsoleOutputW.null	EXC:C0000005	-	-	count=5555 rect=0,0,0,0
+q1440.console.ReadConsoleOutputW.null.count_0	OK	0	1	count=5555 rect=0,0,-1,-1
+q1440.console.ReadConsoleOutputW.noaccess	EXC:C0000005	-	-	count=5555 rect=0,0,0,0
+q1440.console.ReadConsoleOutputW.good	OK	1	kept	count=5555 rect=0,0,0,0
+q1440.console.PeekConsoleInputW.null	OK	0	998	count=0 rect=0,0,0,0
+q1440.console.PeekConsoleInputW.null.count_0	OK	1	kept	count=0 rect=0,0,0,0
+q1440.console.PeekConsoleInputW.noaccess	OK	0	998	count=0 rect=0,0,0,0
+q1440.console.PeekConsoleInputW.good	OK	1	kept	count=1 rect=0,0,0,0
+q1440.console.ReadConsoleInputW.null	OK	0	998	count=0 rect=0,0,0,0
+q1440.console.ReadConsoleInputW.null.count_0	OK	1	kept	count=0 rect=0,0,0,0
+q1440.console.ReadConsoleInputW.noaccess	OK	0	998	count=0 rect=0,0,0,0
+q1440.console.ReadConsoleInputW.good	OK	1	kept	count=1 rect=0,0,0,0
+q1440.console.WriteConsoleW.null	OK	0	998	count=5555 rect=0,0,0,0
+q1440.console.WriteConsoleW.null.count_0	OK	1	kept	count=0 rect=0,0,0,0
+q1440.console.WriteConsoleW.noaccess	OK	0	998	count=5555 rect=0,0,0,0
+q1440.console.WriteConsoleW.good	OK	1	kept	count=1 rect=0,0,0,0
+q1440.console.WriteConsoleOutputCharacterW.null	OK	0	998	count=0 rect=0,0,0,0
+q1440.console.WriteConsoleOutputCharacterW.null.count_0	OK	1	kept	count=0 rect=0,0,0,0
+q1440.console.WriteConsoleOutputCharacterW.noaccess	OK	0	998	count=0 rect=0,0,0,0
+q1440.console.WriteConsoleOutputCharacterW.good	OK	1	kept	count=1 rect=0,0,0,0
+q1440.console.WriteConsoleOutputAttribute.null	OK	0	998	count=0 rect=0,0,0,0
+q1440.console.WriteConsoleOutputAttribute.null.count_0	OK	1	kept	count=0 rect=0,0,0,0
+q1440.console.WriteConsoleOutputAttribute.noaccess	OK	0	998	count=0 rect=0,0,0,0
+q1440.console.WriteConsoleOutputAttribute.good	OK	1	kept	count=1 rect=0,0,0,0
+q1440.console.end	INFO	-	-	starts=1
+q1440.fsctl.GET_REPARSE_POINT.enough.overlapped.event_reset	OK	1	kept	bytes=110 internal=00000000 high=110 event=1 GetOverlappedResult=1/0 bytes=110
+q1440.fsctl.GET_REPARSE_POINT.enough.overlapped.event_set	OK	1	kept	bytes=110 internal=00000000 high=110 event=1 GetOverlappedResult=1/0 bytes=110
+q1440.fsctl.GET_REPARSE_POINT.enough.overlapped.no_event	OK	1	kept	bytes=110 internal=00000000 high=110 event=-1 GetOverlappedResult=1/0 bytes=110
+q1440.fsctl.GET_REPARSE_POINT.enough.overlapped_handle.no_overlapped	OK	1	kept	bytes=110
+q1440.fsctl.GET_REPARSE_POINT.enough.plain_handle.no_overlapped	OK	1	kept	bytes=110
+q1440.fsctl.GET_REPARSE_POINT.enough.plain_handle.with_overlapped	OK	1	kept	bytes=110 internal=00000000 high=110 event=1 GetOverlappedResult=1/0 bytes=110
+q1440.fsctl.GET_REPARSE_POINT.small_24.overlapped.event_reset	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.small_24.overlapped.event_set	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.small_24.overlapped.no_event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=-1 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.small_24.overlapped_handle.no_overlapped	OK	0	122	bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.small_24.plain_handle.no_overlapped	OK	0	122	bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.small_24.plain_handle.with_overlapped	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.small_4.overlapped.event_reset	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.small_4.overlapped.event_set	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.small_4.overlapped.no_event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=-1 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.small_4.overlapped_handle.no_overlapped	OK	0	122	bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.small_4.plain_handle.no_overlapped	OK	0	122	bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.small_4.plain_handle.with_overlapped	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.no_buffer.overlapped.event_reset	OK	0	1784	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.no_buffer.overlapped.event_set	OK	0	1784	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.no_buffer.overlapped.no_event	OK	0	1784	bytes=5555 internal=00000103 high=7777 event=-1 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.no_buffer.overlapped_handle.no_overlapped	OK	0	1784	bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.no_buffer.plain_handle.no_overlapped	OK	0	1784	bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.no_buffer.plain_handle.with_overlapped	OK	0	1784	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.no_link.overlapped.event_reset	OK	0	4390	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.no_link.overlapped.event_set	OK	0	4390	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.no_link.overlapped.no_event	OK	0	4390	bytes=5555 internal=00000103 high=7777 event=-1 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.no_link.overlapped_handle.no_overlapped	OK	0	4390	bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.no_link.plain_handle.no_overlapped	OK	0	4390	bytes=5555
+q1440.fsctl.GET_REPARSE_POINT.no_link.plain_handle.with_overlapped	OK	0	4390	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.QUERY_ALLOCATED_RANGES.enough.overlapped.event_reset	OK	1	kept	bytes=30 internal=00000000 high=30 event=1 GetOverlappedResult=1/0 bytes=30
+q1440.fsctl.QUERY_ALLOCATED_RANGES.enough.overlapped.event_set	OK	1	kept	bytes=30 internal=00000000 high=30 event=1 GetOverlappedResult=1/0 bytes=30
+q1440.fsctl.QUERY_ALLOCATED_RANGES.enough.overlapped.no_event	OK	1	kept	bytes=30 internal=00000000 high=30 event=-1 GetOverlappedResult=1/0 bytes=30
+q1440.fsctl.QUERY_ALLOCATED_RANGES.enough.overlapped_handle.no_overlapped	OK	1	kept	bytes=30
+q1440.fsctl.QUERY_ALLOCATED_RANGES.enough.plain_handle.no_overlapped	OK	1	kept	bytes=30
+q1440.fsctl.QUERY_ALLOCATED_RANGES.enough.plain_handle.with_overlapped	OK	1	kept	bytes=30 internal=00000000 high=30 event=1 GetOverlappedResult=1/0 bytes=30
+q1440.fsctl.QUERY_ALLOCATED_RANGES.room_for_1.overlapped.event_reset	OK	0	234	bytes=10 internal=80000005 high=10 event=1 GetOverlappedResult=0/234 bytes=10
+q1440.fsctl.QUERY_ALLOCATED_RANGES.room_for_1.overlapped.event_set	OK	0	234	bytes=10 internal=80000005 high=10 event=1 GetOverlappedResult=0/234 bytes=10
+q1440.fsctl.QUERY_ALLOCATED_RANGES.room_for_1.overlapped.no_event	OK	0	234	bytes=10 internal=80000005 high=10 event=-1 GetOverlappedResult=0/234 bytes=10
+q1440.fsctl.QUERY_ALLOCATED_RANGES.room_for_1.overlapped_handle.no_overlapped	OK	0	234	bytes=10
+q1440.fsctl.QUERY_ALLOCATED_RANGES.room_for_1.plain_handle.no_overlapped	OK	0	234	bytes=10
+q1440.fsctl.QUERY_ALLOCATED_RANGES.room_for_1.plain_handle.with_overlapped	OK	0	234	bytes=10 internal=80000005 high=10 event=1 GetOverlappedResult=0/234 bytes=10
+q1440.fsctl.QUERY_ALLOCATED_RANGES.room_for_0.overlapped.event_reset	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.QUERY_ALLOCATED_RANGES.room_for_0.overlapped.event_set	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.QUERY_ALLOCATED_RANGES.room_for_0.overlapped.no_event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=-1 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.QUERY_ALLOCATED_RANGES.room_for_0.overlapped_handle.no_overlapped	OK	0	122	bytes=5555
+q1440.fsctl.QUERY_ALLOCATED_RANGES.room_for_0.plain_handle.no_overlapped	OK	0	122	bytes=5555
+q1440.fsctl.QUERY_ALLOCATED_RANGES.room_for_0.plain_handle.with_overlapped	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.QUERY_ALLOCATED_RANGES.no_buffer.overlapped.event_reset	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.QUERY_ALLOCATED_RANGES.no_buffer.overlapped.event_set	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.QUERY_ALLOCATED_RANGES.no_buffer.overlapped.no_event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=-1 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.QUERY_ALLOCATED_RANGES.no_buffer.overlapped_handle.no_overlapped	OK	0	122	bytes=5555
+q1440.fsctl.QUERY_ALLOCATED_RANGES.no_buffer.plain_handle.no_overlapped	OK	0	122	bytes=5555
+q1440.fsctl.QUERY_ALLOCATED_RANGES.no_buffer.plain_handle.with_overlapped	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.QUERY_ALLOCATED_RANGES.no_input.overlapped.event_reset	OK	0	87	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.QUERY_ALLOCATED_RANGES.no_input.overlapped.event_set	OK	0	87	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.QUERY_ALLOCATED_RANGES.no_input.overlapped.no_event	OK	0	87	bytes=5555 internal=00000103 high=7777 event=-1 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.QUERY_ALLOCATED_RANGES.no_input.overlapped_handle.no_overlapped	OK	0	87	bytes=5555
+q1440.fsctl.QUERY_ALLOCATED_RANGES.no_input.plain_handle.no_overlapped	OK	0	87	bytes=5555
+q1440.fsctl.QUERY_ALLOCATED_RANGES.no_input.plain_handle.with_overlapped	OK	0	87	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_RETRIEVAL_POINTERS.enough.overlapped.event_reset	OK	1	kept	bytes=60 internal=00000000 high=60 event=1 GetOverlappedResult=1/0 bytes=60
+q1440.fsctl.GET_RETRIEVAL_POINTERS.enough.overlapped.event_set	OK	1	kept	bytes=60 internal=00000000 high=60 event=1 GetOverlappedResult=1/0 bytes=60
+q1440.fsctl.GET_RETRIEVAL_POINTERS.enough.overlapped.no_event	OK	1	kept	bytes=60 internal=00000000 high=60 event=-1 GetOverlappedResult=1/0 bytes=60
+q1440.fsctl.GET_RETRIEVAL_POINTERS.enough.overlapped_handle.no_overlapped	OK	1	kept	bytes=60
+q1440.fsctl.GET_RETRIEVAL_POINTERS.enough.plain_handle.no_overlapped	OK	1	kept	bytes=60
+q1440.fsctl.GET_RETRIEVAL_POINTERS.enough.plain_handle.with_overlapped	OK	1	kept	bytes=60 internal=00000000 high=60 event=1 GetOverlappedResult=1/0 bytes=60
+q1440.fsctl.GET_RETRIEVAL_POINTERS.room_for_1.overlapped.event_reset	OK	0	234	bytes=20 internal=80000005 high=20 event=1 GetOverlappedResult=0/234 bytes=20
+q1440.fsctl.GET_RETRIEVAL_POINTERS.room_for_1.overlapped.event_set	OK	0	234	bytes=20 internal=80000005 high=20 event=1 GetOverlappedResult=0/234 bytes=20
+q1440.fsctl.GET_RETRIEVAL_POINTERS.room_for_1.overlapped.no_event	OK	0	234	bytes=20 internal=80000005 high=20 event=-1 GetOverlappedResult=0/234 bytes=20
+q1440.fsctl.GET_RETRIEVAL_POINTERS.room_for_1.overlapped_handle.no_overlapped	OK	0	234	bytes=20
+q1440.fsctl.GET_RETRIEVAL_POINTERS.room_for_1.plain_handle.no_overlapped	OK	0	234	bytes=20
+q1440.fsctl.GET_RETRIEVAL_POINTERS.room_for_1.plain_handle.with_overlapped	OK	0	234	bytes=20 internal=80000005 high=20 event=1 GetOverlappedResult=0/234 bytes=20
+q1440.fsctl.GET_RETRIEVAL_POINTERS.past_end.overlapped.event_reset	OK	0	38	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_RETRIEVAL_POINTERS.past_end.overlapped.event_set	OK	0	38	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_RETRIEVAL_POINTERS.past_end.overlapped.no_event	OK	0	38	bytes=5555 internal=00000103 high=7777 event=-1 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_RETRIEVAL_POINTERS.past_end.overlapped_handle.no_overlapped	OK	0	38	bytes=5555
+q1440.fsctl.GET_RETRIEVAL_POINTERS.past_end.plain_handle.no_overlapped	OK	0	38	bytes=5555
+q1440.fsctl.GET_RETRIEVAL_POINTERS.past_end.plain_handle.with_overlapped	OK	0	38	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.ENUM_USN_DATA.enough.overlapped.event_reset	OK	1	kept	bytes=FFF8 internal=00000000 high=FFF8 event=1 GetOverlappedResult=1/0 bytes=FFF8
+q1440.fsctl.ENUM_USN_DATA.enough.overlapped.event_set	OK	1	kept	bytes=FFF8 internal=00000000 high=FFF8 event=1 GetOverlappedResult=1/0 bytes=FFF8
+q1440.fsctl.ENUM_USN_DATA.enough.overlapped.no_event	OK	1	kept	bytes=FFF8 internal=00000000 high=FFF8 event=-1 GetOverlappedResult=1/0 bytes=FFF8
+q1440.fsctl.ENUM_USN_DATA.enough.overlapped_handle.no_overlapped	OK	1	kept	bytes=FFF8
+q1440.fsctl.ENUM_USN_DATA.enough.plain_handle.no_overlapped	OK	1	kept	bytes=FFF8
+q1440.fsctl.ENUM_USN_DATA.enough.plain_handle.with_overlapped	OK	1	kept	bytes=FFF8 internal=00000000 high=FFF8 event=1 GetOverlappedResult=1/0 bytes=FFF8
+q1440.fsctl.ENUM_USN_DATA.small.overlapped.event_reset	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.ENUM_USN_DATA.small.overlapped.event_set	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.ENUM_USN_DATA.small.overlapped.no_event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=-1 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.ENUM_USN_DATA.small.overlapped_handle.no_overlapped	OK	0	122	bytes=5555
+q1440.fsctl.ENUM_USN_DATA.small.plain_handle.no_overlapped	OK	0	122	bytes=5555
+q1440.fsctl.ENUM_USN_DATA.small.plain_handle.with_overlapped	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.ENUM_USN_DATA.room_for_no_record.overlapped.event_reset	OK	1	kept	bytes=8 internal=00000000 high=8 event=1 GetOverlappedResult=1/0 bytes=8
+q1440.fsctl.ENUM_USN_DATA.room_for_no_record.overlapped.event_set	OK	1	kept	bytes=8 internal=00000000 high=8 event=1 GetOverlappedResult=1/0 bytes=8
+q1440.fsctl.ENUM_USN_DATA.room_for_no_record.overlapped.no_event	OK	1	kept	bytes=8 internal=00000000 high=8 event=-1 GetOverlappedResult=1/0 bytes=8
+q1440.fsctl.ENUM_USN_DATA.room_for_no_record.overlapped_handle.no_overlapped	OK	1	kept	bytes=8
+q1440.fsctl.ENUM_USN_DATA.room_for_no_record.plain_handle.no_overlapped	OK	1	kept	bytes=8
+q1440.fsctl.ENUM_USN_DATA.room_for_no_record.plain_handle.with_overlapped	OK	1	kept	bytes=8 internal=00000000 high=8 event=1 GetOverlappedResult=1/0 bytes=8
+q1440.fsctl.ENUM_USN_DATA.past_end.overlapped.event_reset	OK	0	38	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.ENUM_USN_DATA.past_end.overlapped.event_set	OK	0	38	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.ENUM_USN_DATA.past_end.overlapped.no_event	OK	0	38	bytes=5555 internal=00000103 high=7777 event=-1 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.ENUM_USN_DATA.past_end.overlapped_handle.no_overlapped	OK	0	38	bytes=5555
+q1440.fsctl.ENUM_USN_DATA.past_end.plain_handle.no_overlapped	OK	0	38	bytes=5555
+q1440.fsctl.ENUM_USN_DATA.past_end.plain_handle.with_overlapped	OK	0	38	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.ENUM_USN_DATA.no_input.overlapped.event_reset	OK	0	87	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.ENUM_USN_DATA.no_input.overlapped.event_set	OK	0	87	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.ENUM_USN_DATA.no_input.overlapped.no_event	OK	0	87	bytes=5555 internal=00000103 high=7777 event=-1 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.ENUM_USN_DATA.no_input.overlapped_handle.no_overlapped	OK	0	87	bytes=5555
+q1440.fsctl.ENUM_USN_DATA.no_input.plain_handle.no_overlapped	OK	0	87	bytes=5555
+q1440.fsctl.ENUM_USN_DATA.no_input.plain_handle.with_overlapped	OK	0	87	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.ENUM_USN_DATA.on_a_file.overlapped.event_reset	OK	0	5	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.ENUM_USN_DATA.on_a_file.overlapped.event_set	OK	0	5	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.ENUM_USN_DATA.on_a_file.overlapped.no_event	OK	0	5	bytes=5555 internal=00000103 high=7777 event=-1 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.ENUM_USN_DATA.on_a_file.overlapped_handle.no_overlapped	OK	0	5	bytes=5555
+q1440.fsctl.ENUM_USN_DATA.on_a_file.plain_handle.no_overlapped	OK	0	5	bytes=5555
+q1440.fsctl.ENUM_USN_DATA.on_a_file.plain_handle.with_overlapped	OK	0	5	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.enough.overlapped.event_reset	OK	1	kept	bytes=1E0 internal=00000000 high=1E0 event=1 GetOverlappedResult=1/0 bytes=1E0
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.enough.overlapped.event_set	OK	1	kept	bytes=1E0 internal=00000000 high=1E0 event=1 GetOverlappedResult=1/0 bytes=1E0
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.enough.overlapped.no_event	OK	1	kept	bytes=1E0 internal=00000000 high=1E0 event=-1 GetOverlappedResult=1/0 bytes=1E0
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.enough.overlapped_handle.no_overlapped	OK	1	kept	bytes=1E0
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.enough.plain_handle.no_overlapped	OK	1	kept	bytes=1E0
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.enough.plain_handle.with_overlapped	OK	1	kept	bytes=1E0 internal=00000000 high=1E0 event=1 GetOverlappedResult=1/0 bytes=1E0
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.small.overlapped.event_reset	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.small.overlapped.event_set	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.small.overlapped.no_event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=-1 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.small.overlapped_handle.no_overlapped	OK	0	122	bytes=5555
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.small.plain_handle.no_overlapped	OK	0	122	bytes=5555
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.small.plain_handle.with_overlapped	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.no_buffer.overlapped.event_reset	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.no_buffer.overlapped.event_set	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.no_buffer.overlapped.no_event	OK	0	122	bytes=5555 internal=00000103 high=7777 event=-1 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.no_buffer.overlapped_handle.no_overlapped	OK	0	122	bytes=5555
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.no_buffer.plain_handle.no_overlapped	OK	0	122	bytes=5555
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.no_buffer.plain_handle.with_overlapped	OK	0	122	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.on_a_file.overlapped.event_reset	OK	0	87	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.on_a_file.overlapped.event_set	OK	0	87	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.on_a_file.overlapped.no_event	OK	0	87	bytes=5555 internal=00000103 high=7777 event=-1 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.on_a_file.overlapped_handle.no_overlapped	OK	0	87	bytes=5555
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.on_a_file.plain_handle.no_overlapped	OK	0	87	bytes=5555
+q1440.fsctl.GET_DRIVE_LAYOUT_EX.on_a_file.plain_handle.with_overlapped	OK	0	87	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.unknown_code.on_a_file.overlapped.event_reset	OK	0	5	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.unknown_code.on_a_file.overlapped.event_set	OK	0	5	bytes=5555 internal=00000103 high=7777 event=1 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.unknown_code.on_a_file.overlapped.no_event	OK	0	5	bytes=5555 internal=00000103 high=7777 event=-1 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.unknown_code.on_a_file.overlapped_handle.no_overlapped	OK	0	5	bytes=5555
+q1440.fsctl.unknown_code.on_a_file.plain_handle.no_overlapped	OK	0	5	bytes=5555
+q1440.fsctl.unknown_code.on_a_file.plain_handle.with_overlapped	OK	0	5	bytes=5555 internal=00000103 high=7777 event=0 GetOverlappedResult=0/996 bytes=5555
+q1440.fsctl.end	INFO	-	-	starts=1
+q1440.sockread.plain_socket.tcp_peer_closed.ReadFile.no_overlapped	OK	1	kept	ends=1 count=0 shutdown=0 wait=0 internal=00000000 callbacks=0/0
+q1440.sockread.plain_socket.tcp_peer_closed.ReadFile.overlapped	OK	1	0	ends=1 count=0 shutdown=0 wait=0 internal=00000000 callbacks=0/0
+q1440.sockread.plain_socket.tcp_peer_closed.ReadFileEx	OK	1	kept	ends=1 count=5555 shutdown=0 wait=C0 internal=00000000 callbacks=1/0
+q1440.sockread.plain_socket.tcp_peer_closed.recv	OK	0	0	ends=1 count=5555 shutdown=0 wait=0 internal=00000000 callbacks=0/0
+q1440.sockread.plain_socket.tcp_peer_closed.WSARecv.overlapped	OK	0	0	ends=1 count=0 shutdown=0 wait=0 internal=00000000 callbacks=0/0
+q1440.sockread.plain_socket.tcp_peer_closed.WriteFile.no_overlapped	OK	1	kept	ends=1 count=1 shutdown=0 wait=0 internal=00000000 callbacks=0/0
+q1440.sockread.plain_socket.udp_unbound.ReadFile.no_overlapped	OK	0	87	ends=1 count=0 shutdown=0 wait=0 internal=00000000 callbacks=0/0
+q1440.sockread.plain_socket.udp_unbound.ReadFile.overlapped	OK	0	87	ends=1 count=0 shutdown=0 wait=102 internal=00000103 callbacks=0/0
+q1440.sockread.plain_socket.udp_unbound.ReadFileEx	OK	0	87	ends=1 count=5555 shutdown=0 wait=0 internal=00000000 callbacks=0/0
+q1440.sockread.plain_socket.udp_unbound.recv	OK	-1	10022	ends=1 count=5555 shutdown=0 wait=0 internal=00000000 callbacks=0/0
+q1440.sockread.plain_socket.udp_unbound.WSARecv.overlapped	OK	-1	10022	ends=1 count=5555 shutdown=0 wait=102 internal=00000103 callbacks=0/0
+q1440.sockread.plain_socket.udp_unbound.WriteFile.no_overlapped	OK	0	59	ends=1 count=0 shutdown=0 wait=0 internal=00000000 callbacks=0/0
+q1440.sockread.plain_socket.udp_bound_shutdown_receive.ReadFile.no_overlapped	OK	0	233	ends=1 count=0 shutdown=0 wait=0 internal=00000000 callbacks=0/0
+q1440.sockread.plain_socket.udp_bound_shutdown_receive.ReadFile.overlapped	OK	0	233	ends=1 count=0 shutdown=0 wait=102 internal=00000103 callbacks=0/0
+q1440.sockread.plain_socket.udp_bound_shutdown_receive.ReadFileEx	OK	0	233	ends=1 count=5555 shutdown=0 wait=0 internal=00000000 callbacks=0/0
+q1440.sockread.plain_socket.udp_bound_shutdown_receive.recv	OK	-1	10058	ends=1 count=5555 shutdown=0 wait=0 internal=00000000 callbacks=0/0
+q1440.sockread.plain_socket.udp_bound_shutdown_receive.WSARecv.overlapped	OK	-1	10058	ends=1 count=5555 shutdown=0 wait=102 internal=00000103 callbacks=0/0
+q1440.sockread.plain_socket.udp_bound_shutdown_receive.WriteFile.no_overlapped	OK	0	59	ends=1 count=0 shutdown=0 wait=0 internal=00000000 callbacks=0/0
+q1440.sockread.plain_socket.udp_unbound_shutdown_receive.ReadFile.no_overlapped	OK	0	87	ends=1 count=0 shutdown=0 wait=0 internal=00000000 callbacks=0/0
+q1440.sockread.plain_socket.udp_unbound_shutdown_receive.ReadFile.overlapped	OK	0	87	ends=1 count=0 shutdown=0 wait=102 internal=00000103 callbacks=0/0
+q1440.sockread.plain_socket.udp_unbound_shutdown_receive.ReadFileEx	OK	0	87	ends=1 count=5555 shutdown=0 wait=0 internal=00000000 callbacks=0/0
+q1440.sockread.plain_socket.udp_unbound_shutdown_receive.recv	OK	-1	10022	ends=1 count=5555 shutdown=0 wait=0 internal=00000000 callbacks=0/0
+q1440.sockread.plain_socket.udp_unbound_shutdown_receive.WSARecv.overlapped	OK	-1	10022	ends=1 count=5555 shutdown=0 wait=102 internal=00000103 callbacks=0/0
+q1440.sockread.plain_socket.udp_unbound_shutdown_receive.WriteFile.no_overlapped	OK	0	59	ends=1 count=0 shutdown=0 wait=0 internal=00000000 callbacks=0/0
+q1440.sockread.end	INFO	-	-	starts=1
+q1440.draw.start	INFO	-	-	atl=1
+q1440.draw.host	INFO	-	-	browser=1 document=1 ready_state=4
+q1440.draw.setup	INFO	-	-	browser=1 document=1 ready_state=4 load=00000000
+q1440.draw.control.Draw.text.down	OK	0x00000000	-	drawn=0,0-99,99 first=FF0000 last=0000FF
+q1440.draw.control.OleDraw.text.down	OK	0x00000000	-	drawn=0,0-99,99 first=FF0000 last=0000FF
+q1440.draw.control.Draw.text.up	OK	0x00000000	-	nothing drawn
+q1440.draw.control.OleDraw.text.up	OK	0x00000000	-	nothing drawn
+q1440.draw.control.Draw.text.right_to_left	OK	0x00000000	-	nothing drawn
+q1440.draw.control.OleDraw.text.right_to_left	OK	0x00000000	-	nothing drawn
+q1440.draw.control.Draw.text.empty	OK	0x00000000	-	nothing drawn
+q1440.draw.control.OleDraw.text.empty	OK	0x00000000	-	nothing drawn
+q1440.draw.control.Draw.lometric.up	OK	0x00000000	-	nothing drawn
+q1440.draw.control.OleDraw.lometric.up	OK	0x00000000	-	nothing drawn
+q1440.draw.control.Draw.lometric.down	OK	0x00000000	-	drawn=0,1-75,76 first=000000 last=000000
+q1440.draw.control.OleDraw.lometric.down	OK	0x00000000	-	drawn=0,1-75,76 first=000000 last=000000
+q1440.draw.control.Draw.lometric.positive	OK	0x00000000	-	drawn=0,0-75,0 first=000000 last=000000
+q1440.draw.control.OleDraw.lometric.positive	OK	0x00000000	-	drawn=0,0-75,0 first=000000 last=000000
+q1440.draw.control.Draw.himetric.up	OK	0x00000000	-	nothing drawn
+q1440.draw.control.OleDraw.himetric.up	OK	0x00000000	-	nothing drawn
+q1440.draw.control.Draw.anisotropic.up	OK	0x00000000	-	nothing drawn
+q1440.draw.control.OleDraw.anisotropic.up	OK	0x00000000	-	nothing drawn
+q1440.draw.control.Draw.null_dc	OK	0x00000000	-	nothing drawn
+q1440.draw.control.OleDraw.null_dc	OK	0x00000000	-	nothing drawn
+q1440.draw.control.Draw.bad_dc	OK	0x00000000	-	nothing drawn
+q1440.draw.control.OleDraw.bad_dc	OK	0x00000000	-	nothing drawn
+q1440.draw.control.Draw.deleted_dc	OK	0x00000000	-	nothing drawn
+q1440.draw.control.OleDraw.deleted_dc	OK	0x00000000	-	nothing drawn
+q1440.draw.control.Draw.bitmap_as_dc	OK	0x00000000	-	nothing drawn
+q1440.draw.control.OleDraw.bitmap_as_dc	OK	0x00000000	-	nothing drawn
+q1440.draw.document.Draw.text.down	OK	0x00000000	-	drawn=0,0-99,99 first=FF0000 last=0000FF
+q1440.draw.document.OleDraw.text.down	OK	0x00000000	-	drawn=0,0-99,99 first=FF0000 last=0000FF
+q1440.draw.document.Draw.text.up	OK	0x00000000	-	nothing drawn
+q1440.draw.document.OleDraw.text.up	OK	0x00000000	-	nothing drawn
+q1440.draw.document.Draw.text.right_to_left	OK	0x00000000	-	nothing drawn
+q1440.draw.document.OleDraw.text.right_to_left	OK	0x00000000	-	nothing drawn
+q1440.draw.document.Draw.text.empty	OK	0x00000000	-	nothing drawn
+q1440.draw.document.OleDraw.text.empty	OK	0x00000000	-	nothing drawn
+q1440.draw.document.Draw.lometric.up	OK	0x00000000	-	nothing drawn
+q1440.draw.document.OleDraw.lometric.up	OK	0x00000000	-	nothing drawn
+q1440.draw.document.Draw.lometric.down	OK	0x00000000	-	drawn=0,1-75,76 first=000000 last=000000
+q1440.draw.document.OleDraw.lometric.down	OK	0x00000000	-	drawn=0,1-75,76 first=000000 last=000000
+q1440.draw.document.Draw.lometric.positive	OK	0x00000000	-	drawn=0,0-75,0 first=000000 last=000000
+q1440.draw.document.OleDraw.lometric.positive	OK	0x00000000	-	drawn=0,0-75,0 first=000000 last=000000
+q1440.draw.document.Draw.himetric.up	OK	0x00000000	-	nothing drawn
+q1440.draw.document.OleDraw.himetric.up	OK	0x00000000	-	nothing drawn
+q1440.draw.document.Draw.anisotropic.up	OK	0x00000000	-	nothing drawn
+q1440.draw.document.OleDraw.anisotropic.up	OK	0x00000000	-	nothing drawn
+q1440.draw.document.Draw.null_dc	OK	0x80070006	-	nothing drawn
+q1440.draw.document.OleDraw.null_dc	OK	0x80070006	-	nothing drawn
+q1440.draw.document.Draw.bad_dc	OK	0x80070006	-	nothing drawn
+q1440.draw.document.OleDraw.bad_dc	OK	0x80070006	-	nothing drawn
+q1440.draw.document.Draw.deleted_dc	OK	0xDEADBEEF	-	nothing drawn
+q1440.draw.document.OleDraw.deleted_dc	OK	0xDEADBEEF	-	nothing drawn
+q1440.draw.document.Draw.bitmap_as_dc	OK	0x80070006	-	nothing drawn
+q1440.draw.document.OleDraw.bitmap_as_dc	OK	0x80070006	-	nothing drawn
+q1440.draw.end	INFO	-	-	starts=1
+q1440.nosync.event_all.RegisterWaitForSingleObject	OK	1	kept	step=9 (9: all calls came back) callbacks=1 reason=1 unregister=1
+q1440.nosync.event_all.RegisterWaitForSingleObject.in_wait_thread	OK	1	kept	step=9 (9: all calls came back) callbacks=1 reason=1 unregister=1
+q1440.nosync.event_all.SetThreadpoolWait	OK	1	kept	step=9 (9: all calls came back) callbacks=1 reason=1 unregister=0
+q1440.nosync.event_all.SetThreadpoolWaitEx	OK	0	kept	step=9 (9: all calls came back) callbacks=1 reason=1 unregister=0
+q1440.nosync.event_modify_only.RegisterWaitForSingleObject	EXC:C000070A	-	-	step=3 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.event_modify_only.RegisterWaitForSingleObject.in_wait_thread	EXC:C000070A	-	-	step=3 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.event_modify_only.SetThreadpoolWait	EXC:C000070A	-	-	step=3 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.event_modify_only.SetThreadpoolWaitEx	EXC:C000070A	-	-	step=3 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.process_query_only.RegisterWaitForSingleObject	EXC:C000070A	-	-	step=3 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.process_query_only.RegisterWaitForSingleObject.in_wait_thread	EXC:C000070A	-	-	step=3 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.process_query_only.SetThreadpoolWait	EXC:C000070A	-	-	step=3 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.process_query_only.SetThreadpoolWaitEx	EXC:C000070A	-	-	step=3 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.file_without_synchronize.RegisterWaitForSingleObject	EXC:C000070A	-	-	step=3 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.file_without_synchronize.RegisterWaitForSingleObject.in_wait_thread	EXC:C000070A	-	-	step=3 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.file_without_synchronize.SetThreadpoolWait	EXC:C000070A	-	-	step=3 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.file_without_synchronize.SetThreadpoolWaitEx	EXC:C000070A	-	-	step=3 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.closed.RegisterWaitForSingleObject	EXC:C000070A	-	-	step=3 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.closed.RegisterWaitForSingleObject.in_wait_thread	EXC:C000070A	-	-	step=3 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.closed.SetThreadpoolWait	EXC:C000070A	-	-	step=3 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.closed.SetThreadpoolWaitEx	EXC:C000070A	-	-	step=3 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.null.RegisterWaitForSingleObject	OK	0	87	step=9 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.null.RegisterWaitForSingleObject.in_wait_thread	OK	0	87	step=9 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.null.SetThreadpoolWait	OK	1	kept	step=9 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.null.SetThreadpoolWaitEx	OK	0	kept	step=9 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.pseudo_process.RegisterWaitForSingleObject	OK	0	87	step=9 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.pseudo_process.RegisterWaitForSingleObject.in_wait_thread	OK	0	87	step=9 (9: all calls came back) callbacks=0 reason=0 unregister=0
+q1440.nosync.pseudo_process.SetThreadpoolWait	OK	1	kept	step=9 (9: all calls came back) callbacks=1 reason=259 unregister=0
+q1440.nosync.pseudo_process.SetThreadpoolWaitEx	OK	0	kept	step=9 (9: all calls came back) callbacks=1 reason=259 unregister=0
+q1440.nosync.end	INFO	-	-	starts=17

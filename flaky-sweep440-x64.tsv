@@ -1,0 +1,18 @@
+1	q1440.dll.in_a_callback.ExitThread	OK	0x00000000	-	 exit=C000071C; goes_on=0
+2	q1440.dll.in_a_callback.ExitThread	OK	0x00000000	-	 exit=C000071C;
+3	q1440.dll.in_a_callback.ExitThread	OK	0x00000000	-	 exit=C000071C;
+1	q1440.dll.library_and_finalization.FreeLibrary_while_the_callback_runs	OK	0x00000000	-	 ATTACH callback FreeLibrary callback_ends WaitForThreadpoolWorkCallbacks_returns DETACH finalization | loaded=no
+2	q1440.dll.library_and_finalization.FreeLibrary_while_the_callback_runs	OK	0x00000000	-	 ATTACH callback FreeLibrary callback_ends DETACH WaitForThreadpoolWorkCallbacks_returns finalization | loaded=no
+3	q1440.dll.library_and_finalization.FreeLibrary_while_the_callback_runs	OK	0x00000000	-	 ATTACH callback FreeLibrary callback_ends DETACH WaitForThreadpoolWorkCallbacks_returns finalization | loaded=no
+1	q1440.dll.library_only.FreeLibrary_while_the_callback_runs	OK	0x00000000	-	 ATTACH callback FreeLibrary callback_ends WaitForThreadpoolWorkCallbacks_returns DETACH | loaded=no
+2	q1440.dll.library_only.FreeLibrary_while_the_callback_runs	OK	0x00000000	-	 ATTACH callback FreeLibrary callback_ends WaitForThreadpoolWorkCallbacks_returns DETACH | loaded=no
+3	q1440.dll.library_only.FreeLibrary_while_the_callback_runs	OK	0x00000000	-	 ATTACH callback FreeLibrary callback_ends DETACH WaitForThreadpoolWorkCallbacks_returns | loaded=no
+1	q1440.timer.is_over.in_50_ms_periodic_50	OK	0x00000000	-	 result=no/kept set=yes callbacks: before=1 after=2
+2	q1440.timer.is_over.in_50_ms_periodic_50	OK	0x00000000	-	 result=no/kept set=yes callbacks: before=1 after=3 or more
+3	q1440.timer.is_over.in_50_ms_periodic_50	OK	0x00000000	-	 result=no/kept set=yes callbacks: before=1 after=3 or more
+1	q1440.timer.never_set.in_50_ms_periodic_50	OK	0x00000000	-	 result=no/kept set=yes callbacks: before=0 after=3 or more
+2	q1440.timer.never_set.in_50_ms_periodic_50	OK	0x00000000	-	 result=no/kept set=yes callbacks: before=0 after=2
+3	q1440.timer.never_set.in_50_ms_periodic_50	OK	0x00000000	-	 result=no/kept set=yes callbacks: before=0 after=3 or more
+1	q1440.timer.set_not_due.in_50_ms_periodic_50	OK	0x00000000	-	 result=yes set=yes callbacks: before=0 after=2
+2	q1440.timer.set_not_due.in_50_ms_periodic_50	OK	0x00000000	-	 result=yes set=yes callbacks: before=0 after=3 or more
+3	q1440.timer.set_not_due.in_50_ms_periodic_50	OK	0x00000000	-	 result=yes set=yes callbacks: before=0 after=3 or more

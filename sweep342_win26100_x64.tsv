@@ -1,0 +1,98 @@
+#oracle v2 suite=q1440engine ptr=8 groups=3
+q1440.display.class.count	OK	0x00000000	-	values=4 subkeys=3
+q1440.display.class.Class	OK	0x00000000	-	type=1 size=8 Display
+q1440.display.class.ClassDesc	OK	0x00000000	-	type=1 size=44 @c_display.inf,%ClassDesc%;Display adapters
+q1440.display.class.IconPath	OK	0x00000000	-	type=7 size=39 %SystemRoot%\system32\setupapi.dll,-1|
+q1440.display.class.LowerLogoVersion	OK	0x00000000	-	type=1 size=4 6.0
+q1440.display.class.subkey.0000	OK	0x00000000	-	yes
+q1440.display.class.subkey.Configuration	OK	0x00000000	-	yes
+q1440.display.class.subkey.Properties	OK	0x00000000	-	yes
+q1440.display.class.0000.count	OK	0x00000000	-	values=9 subkeys=1
+q1440.display.class.0000.DriverDesc	OK	0x00000000	-	type=1 size=24 Microsoft Hyper-V Video
+q1440.display.class.0000.ProviderName	OK	0x00000000	-	type=1 size=10 Microsoft
+q1440.display.class.0000.DriverDateData	OK	0x00000000	-	type=3 size=8 00808CA3C594C601
+q1440.display.class.0000.DriverDate	OK	0x00000000	-	type=1 size=10 6-21-2006
+q1440.display.class.0000.DriverVersion	OK	0x00000000	-	type=1 size=16 10.0.26100.1150
+q1440.display.class.0000.InfPath	OK	0x00000000	-	type=1 size=16 wvmbusvideo.inf
+q1440.display.class.0000.InfSection	OK	0x00000000	-	type=1 size=19 HyperVideo_Install
+q1440.display.class.0000.MatchingDeviceId	OK	0x00000000	-	type=1 size=45 VMBUS\{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}
+q1440.display.class.0000.FeatureScore	OK	0x00000000	-	type=4 size=4 DD000000
+q1440.display.class.0000.subkey.VolatileSettings	OK	0x00000000	-	yes
+q1440.display.adapter_0	OK	0x00000000	-	name=\\.\DISPLAY1 string=Microsoft Hyper-V Video flags=5 id=VMBUS\{da0a7802-e377-4aac-8e77-0558eb1073f8} key=\Registry\Machine\System\CurrentControlSet\Control\Video\{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}\0000
+q1440.display.adapter_0.link	OK	0x00000000	-	open=0 SymbolicLinkValue=0 type=6 \REGISTRY\MACHINE\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000
+q1440.display.adapter_0.key.count	OK	0x00000000	-	values=9 subkeys=1
+q1440.display.adapter_0.key.DriverDesc	OK	0x00000000	-	type=1 size=24 Microsoft Hyper-V Video
+q1440.display.adapter_0.key.ProviderName	OK	0x00000000	-	type=1 size=10 Microsoft
+q1440.display.adapter_0.key.DriverDateData	OK	0x00000000	-	type=3 size=8 00808CA3C594C601
+q1440.display.adapter_0.key.DriverDate	OK	0x00000000	-	type=1 size=10 6-21-2006
+q1440.display.adapter_0.key.DriverVersion	OK	0x00000000	-	type=1 size=16 10.0.26100.1150
+q1440.display.adapter_0.key.InfPath	OK	0x00000000	-	type=1 size=16 wvmbusvideo.inf
+q1440.display.adapter_0.key.InfSection	OK	0x00000000	-	type=1 size=19 HyperVideo_Install
+q1440.display.adapter_0.key.MatchingDeviceId	OK	0x00000000	-	type=1 size=45 VMBUS\{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}
+q1440.display.adapter_0.key.FeatureScore	OK	0x00000000	-	type=4 size=4 DD000000
+q1440.display.adapter_0.key.subkey.VolatileSettings	OK	0x00000000	-	yes
+q1440.display.end	INFO	-	-	starts=1
+q1440.power.CallNtPowerInformation	OK	0x00000000	-	status=0 processors=4 the same for all=1 number of the last=3 MaxMhz=2445 CurrentMhz=2445 MhzLimit=2445 MaxIdleState=1 CurrentIdleState=1
+q1440.power.CallNtPowerInformation.short	OK	0x00000000	-	 status=C0000023 first=55555555 status=C0000023 first=55555555 status=C000000D first=55555555
+q1440.power.registry	OK	0x00000000	-	 0: ~MHz=2445 AMD EPYC 7763 64-Core Processor                 1: ~MHz=2445 AMD EPYC 7763 64-Core Processor                
+q1440.power.Win32_Processor	OK	0x00000000	-	MaxClockSpeed=2445 CurrentClockSpeed=2445 ExtClock=100 cores=2 logical=4  
+q1440.power.end	INFO	-	-	starts=1
+q1440.dump.Normal	OK	0x00000000	-	error=0 flags=200000 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.Normal.sizes	INFO	-	-	file=35 KiB 3:148 4:1840 13:2844 5:340 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.WithDataSegs	OK	0x00000000	-	error=0 flags=200001 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.WithDataSegs.sizes	INFO	-	-	file=696 KiB 3:148 4:1840 13:2844 5:804 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.WithFullMemory	OK	0x00000000	-	error=0 flags=220002 streams: 3 4 13 9 7 15 21 22 0 0 0 0
+q1440.dump.WithFullMemory.sizes	INFO	-	-	file=25868 KiB 3:148 4:1840 13:2844 9:2528 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.WithHandleData	OK	0x00000000	-	error=0 flags=200004 streams: 3 4 13 5 7 15 12 21 22 0 0 0 0 0
+q1440.dump.WithHandleData.sizes	INFO	-	-	file=43 KiB 3:148 4:1840 13:2844 5:340 7:56 15:1364 12:4336 21:524 22:152 0:0 0:0 0:0 0:0 0:0
+q1440.dump.FilterMemory	OK	0x00000000	-	error=0 flags=200008 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.FilterMemory.sizes	INFO	-	-	file=35 KiB 3:148 4:1840 13:2844 5:340 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.ScanMemory	OK	0x00000000	-	error=0 flags=200010 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.ScanMemory.sizes	INFO	-	-	file=35 KiB 3:148 4:1840 13:2844 5:340 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.WithUnloadedModules	OK	0x00000000	-	error=0 flags=200020 streams: 3 4 14 13 5 7 15 21 22 0 0 0 0
+q1440.dump.WithUnloadedModules.sizes	INFO	-	-	file=36 KiB 3:148 4:1840 14:372 13:2844 5:340 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.WithIndirectlyReferencedMemory	OK	0x00000000	-	error=0 flags=200040 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.WithIndirectlyReferencedMemory.sizes	INFO	-	-	file=71 KiB 3:148 4:1840 13:2844 5:772 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.FilterModulePaths	OK	0x00000000	-	error=0 flags=200080 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.FilterModulePaths.sizes	INFO	-	-	file=34 KiB 3:148 4:1840 13:2844 5:340 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.WithProcessThreadData	OK	0x00000000	-	error=0 flags=200100 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.WithProcessThreadData.sizes	INFO	-	-	file=102 KiB 3:148 4:1840 13:2844 5:468 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.WithPrivateReadWriteMemory	OK	0x00000000	-	error=0 flags=200200 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.WithPrivateReadWriteMemory.sizes	INFO	-	-	file=677 KiB 3:148 4:1840 13:2844 5:500 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.WithoutOptionalData	OK	0x00000000	-	error=0 flags=200400 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.WithoutOptionalData.sizes	INFO	-	-	file=35 KiB 3:148 4:1840 13:2844 5:340 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.WithFullMemoryInfo	OK	0x00000000	-	error=0 flags=200800 streams: 3 4 13 5 16 7 15 21 22 0 0 0 0
+q1440.dump.WithFullMemoryInfo.sizes	INFO	-	-	file=46 KiB 3:148 4:1840 13:2844 5:340 16:11728 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.WithThreadInfo	OK	0x00000000	-	error=0 flags=201000 streams: 3 17 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.WithThreadInfo.sizes	INFO	-	-	file=35 KiB 3:148 17:204 4:1840 13:2844 5:340 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.WithCodeSegs	OK	0x00000000	-	error=0 flags=202000 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.WithCodeSegs.sizes	INFO	-	-	file=12910 KiB 3:148 4:1840 13:2844 5:948 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.WithoutAuxiliaryState	OK	0x00000000	-	error=0 flags=204000 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.WithoutAuxiliaryState.sizes	INFO	-	-	file=35 KiB 3:148 4:1840 13:2844 5:340 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.WithFullAuxiliaryState	OK	0x00000000	-	error=0 flags=208000 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.WithFullAuxiliaryState.sizes	INFO	-	-	file=35 KiB 3:148 4:1840 13:2844 5:340 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.WithPrivateWriteCopyMemory	OK	0x00000000	-	error=0 flags=210000 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.WithPrivateWriteCopyMemory.sizes	INFO	-	-	file=677 KiB 3:148 4:1840 13:2844 5:500 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.IgnoreInaccessibleMemory	OK	0x00000000	-	error=0 flags=220000 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.IgnoreInaccessibleMemory.sizes	INFO	-	-	file=35 KiB 3:148 4:1840 13:2844 5:340 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.WithTokenInformation	OK	0x00000000	-	error=0 flags=240000 streams: 3 4 13 19 5 7 15 21 22 0 0 0 0
+q1440.dump.WithTokenInformation.sizes	INFO	-	-	file=36 KiB 3:148 4:1840 13:2844 19:968 5:340 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.WithModuleHeaders	OK	0x00000000	-	error=0 flags=280000 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.WithModuleHeaders.sizes	INFO	-	-	file=2356 KiB 3:148 4:1840 13:2844 5:2692 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.FilterTriage	OK	0x00000000	-	error=0 flags=100080 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.FilterTriage.sizes	INFO	-	-	file=33 KiB 3:148 4:1840 13:2844 5:500 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.WithAvxXStateContext	OK	0x00000000	-	error=0 flags=200000 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.WithAvxXStateContext.sizes	INFO	-	-	file=35 KiB 3:148 4:1840 13:2844 5:340 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.WithIptTrace	OK	0x00000000	-	error=0 flags=600000 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.WithIptTrace.sizes	INFO	-	-	file=35 KiB 3:148 4:1840 13:2844 5:340 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.ScanInaccessiblePartialPages	OK	0x00000000	-	error=0 flags=A00000 streams: 3 4 13 5 7 15 21 22 0 0 0 0
+q1440.dump.ScanInaccessiblePartialPages.sizes	INFO	-	-	file=35 KiB 3:148 4:1840 13:2844 5:340 7:56 15:1364 21:524 22:152 0:0 0:0 0:0 0:0
+q1440.dump.bit_26	OK	0x00000000	-	error=80070057 flags=0 streams:
+q1440.dump.bit_26.sizes	INFO	-	-	file=0 KiB
+q1440.dump.bit_31	OK	0x00000000	-	error=80070057 flags=0 streams:
+q1440.dump.bit_31.sizes	INFO	-	-	file=0 KiB
+q1440.dump.full_memory_and_all_infos	OK	0x00000000	-	error=0 flags=221826 streams: 3 17 4 14 13 9 16 7 15 12 21 22 0 0 0 0 0
+q1440.dump.full_memory_and_all_infos.sizes	INFO	-	-	file=29783 KiB 3:148 17:204 4:1840 14:1284 13:2844 9:2816 16:12784 7:56 15:1364 12:4376 21:524 22:152 0:0 0:0 0:0 0:0 0:0
+q1440.dump.data_segs_handles_unloaded_thread_infos	OK	0x00000000	-	error=0 flags=201025 streams: 3 17 4 14 13 5 7 15 12 21 22 0 0 0 0 0
+q1440.dump.data_segs_handles_unloaded_thread_infos.sizes	INFO	-	-	file=707 KiB 3:148 17:204 4:1840 14:1356 13:2844 5:804 7:56 15:1364 12:4376 21:524 22:152 0:0 0:0 0:0 0:0 0:0
+q1440.dump.end	INFO	-	-	starts=1

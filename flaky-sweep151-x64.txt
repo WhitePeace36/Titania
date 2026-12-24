@@ -1,0 +1,5 @@
+q1440.answer.MFShutdown_while_a_work_item_runs.STA
+q1440.session.Pause_in_the_middle
+q1440.session.rate_2_then_1
+q1440.session.to_the_end
+q1440.session.to_the_end.ignore_clock

@@ -1,0 +1,12 @@
+#oracle v2 suite=q1440again29 ptr=4 groups=3
+q1440.race.TerminateJobObject_50_rounds	OK	0x00000000	-	 the member had made processes in 50 rounds, a process survived in 0 rounds, more than 30 ms in 0
+q1440.race.last_handle_closed_50_rounds	OK	0x00000000	-	 the member had made processes in 50 rounds, a process survived in 0 rounds, more than 30 ms in 0
+q1440.race.end	INFO	-	-	starts=1
+q1440.missing.remove	OK	0x00000000	-	begin=1 remove=0/87 end=0/1359 76=0 77=0
+q1440.missing.remove.and_add	OK	0x00000000	-	begin=1 add=1 remove=0/87 end=0/1359 76=0 77=0
+q1440.missing.remove_another_type	OK	0x00000000	-	begin=1 remove=0/87 end=0/1359 76=0 77=0
+q1440.missing.remove_all_of_an_empty_type	OK	0x00000000	-	begin=1 remove=0/87 end=0/1359 76=0 77=0
+q1440.missing.remove_twice	OK	0x00000000	-	begin=1 remove=0/87 remove=0/1359 end=0/1359 76=0 77=0
+q1440.missing.end	INFO	-	-	starts=1
+q1440.zero.named_byte.data_left.writer_closed	TIMEOUT	-	-	-
+q1440.zero.end	TIMEOUT	-	-	the group's time is over

@@ -1,0 +1,21 @@
+1	q1440.bin.allowed_again	OK	0x00000000	-	set=1 C:=00000000 size=1 items=1  all=00000000 size=1 items=1  own folder=00000000 size=1 items=1 
+2	q1440.bin.allowed_again	OK	0x00000000	-	set=1 C:=80004005 size=6148914691236517205 items=6148914691236517205  all=00000000 size=0 items=0  own folder=80004005 size=6148914691236517205 items=6148914691236517205 
+3	q1440.bin.allowed_again	OK	0x00000000	-	set=1 C:=80004005 size=6148914691236517205 items=6148914691236517205  all=00000000 size=0 items=0  own folder=80004005 size=6148914691236517205 items=6148914691236517205 
+1	q1440.bin.as_it_is	OK	0x00000000	-	C:=00000000 size=0 items=0  all=00000000 size=0 items=0  own folder=00000000 size=0 items=0 
+2	q1440.bin.as_it_is	OK	0x00000000	-	C:=80004005 size=6148914691236517205 items=6148914691236517205  all=00000000 size=0 items=0  own folder=80004005 size=6148914691236517205 items=6148914691236517205 
+3	q1440.bin.as_it_is	OK	0x00000000	-	C:=80004005 size=6148914691236517205 items=6148914691236517205  all=00000000 size=0 items=0  own folder=80004005 size=6148914691236517205 items=6148914691236517205 
+1	q1440.bin.bin_of_the_drive_not_listable	OK	0x00000000	-	set=1 C:=00000000 size=1 items=1  all=00000000 size=1 items=1  own folder=00000000 size=1 items=1 
+2	q1440.bin.bin_of_the_drive_not_listable	OK	0x00000000	-	set=1 C:=80004005 size=6148914691236517205 items=6148914691236517205  all=00000000 size=0 items=0  own folder=80004005 size=6148914691236517205 items=6148914691236517205 
+3	q1440.bin.bin_of_the_drive_not_listable	OK	0x00000000	-	set=1 C:=80004005 size=6148914691236517205 items=6148914691236517205  all=00000000 size=0 items=0  own folder=80004005 size=6148914691236517205 items=6148914691236517205 
+1	q1440.bin.own_bin_not_listable	OK	0x00000000	-	set=1 C:=00000000 size=0 items=0  all=00000000 size=0 items=0  own folder=00000000 size=0 items=0 
+2	q1440.bin.own_bin_not_listable	OK	0x00000000	-	set=1 C:=80004005 size=6148914691236517205 items=6148914691236517205  all=00000000 size=0 items=0  own folder=80004005 size=6148914691236517205 items=6148914691236517205 
+3	q1440.bin.own_bin_not_listable	OK	0x00000000	-	set=1 C:=80004005 size=6148914691236517205 items=6148914691236517205  all=00000000 size=0 items=0  own folder=80004005 size=6148914691236517205 items=6148914691236517205 
+1	q1440.bin.with_one_file_in_it	OK	0x00000000	-	deleted=0 C:=00000000 size=1 items=1  all=00000000 size=1 items=1  own folder=00000000 size=1 items=1 
+2	q1440.bin.with_one_file_in_it	OK	0x00000000	-	deleted=0 C:=80004005 size=6148914691236517205 items=6148914691236517205  all=00000000 size=0 items=0  own folder=80004005 size=6148914691236517205 items=6148914691236517205 
+3	q1440.bin.with_one_file_in_it	OK	0x00000000	-	deleted=0 C:=80004005 size=6148914691236517205 items=6148914691236517205  all=00000000 size=0 items=0  own folder=80004005 size=6148914691236517205 items=6148914691236517205 
+1	q1440.op.DELETE.nothing_denied	OK	0x00000000	-	0 aborted=0; source: gone
+2	q1440.op.DELETE.nothing_denied	TIMEOUT	-	-	-
+3	q1440.op.DELETE.nothing_denied	OK	0x00000000	-	0 aborted=0; source: gone
+1	q1440.op.end	INFO	-	-	starts=1
+2	q1440.op.end	INFO	-	-	starts=2
+3	q1440.op.end	INFO	-	-	starts=1

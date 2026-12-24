@@ -1,0 +1,2 @@
+q1440.shared_icon.LoadIconW.datafile
+q1440.shared_icon.LoadImageW_LR_SHARED.datafile

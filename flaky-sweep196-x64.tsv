@@ -1,0 +1,3 @@
+1	q1440.atl.StringRegister.ForceRemove.Software	OK	0x00000000	-	there: q1440x q1440x\c; subkeys of the root: as before; CLSID as before
+2	q1440.atl.StringRegister.ForceRemove.Software	OK	0x00000000	-	there: q1440x q1440x\c; subkeys of the root: fewer; CLSID as before
+3	q1440.atl.StringRegister.ForceRemove.Software	OK	0x00000000	-	there: q1440x q1440x\c; subkeys of the root: fewer; CLSID as before

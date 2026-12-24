@@ -1,0 +1,21 @@
+1	q1440.pend.AF_UNIX.buffer.overlapped.PAGE_READONLY_before_the_data	OK	0x00000000	-	no pair: 10048
+2	q1440.pend.AF_UNIX.buffer.overlapped.PAGE_READONLY_before_the_data	OK	0x00000000	-	start=-1/997; protect=1 after 8 bytes: wait=0 result=1/0 bytes=8 Internal=00000000 buffer=[abcdefgh] next receive=3[ijk]
+3	q1440.pend.AF_UNIX.buffer.overlapped.PAGE_READONLY_before_the_data	OK	0x00000000	-	no pair: 10048
+1	q1440.pend.AF_UNIX.buffer.overlapped.second_page_NOACCESS	OK	0x00000000	-	no pair: 10048
+2	q1440.pend.AF_UNIX.buffer.overlapped.second_page_NOACCESS	OK	0x00000000	-	start=-1/997; protect=1 after 8 bytes: wait=0 result=1/0 bytes=8 Internal=00000000 buffer=[abcdefgh] next receive=3[ijk]
+3	q1440.pend.AF_UNIX.buffer.overlapped.second_page_NOACCESS	OK	0x00000000	-	no pair: 10048
+1	q1440.pend.AF_UNIX.buffer.recv_in_a_thread.freed_before_the_data	OK	0x00000000	-	no pair: 10048
+2	q1440.pend.AF_UNIX.buffer.recv_in_a_thread.freed_before_the_data	OK	0x00000000	-	free=1 after 8 bytes: wait=0 result=8 error=0 next receive=3[ijk]
+3	q1440.pend.AF_UNIX.buffer.recv_in_a_thread.freed_before_the_data	OK	0x00000000	-	no pair: 10048
+1	q1440.pend.AF_UNIX.buffer.recv_in_a_thread.PAGE_NOACCESS_before_the_data	OK	0x00000000	-	no pair: 10048
+2	q1440.pend.AF_UNIX.buffer.recv_in_a_thread.PAGE_NOACCESS_before_the_data	OK	0x00000000	-	protect=1 after 8 bytes: wait=0 result=8 error=0 buffer=[abcdefgh] next receive=3[ijk]
+3	q1440.pend.AF_UNIX.buffer.recv_in_a_thread.PAGE_NOACCESS_before_the_data	OK	0x00000000	-	no pair: 10048
+1	q1440.pend.AF_UNIX.buffer.recv_in_a_thread.second_page_NOACCESS	OK	0x00000000	-	no pair: 10048
+2	q1440.pend.AF_UNIX.buffer.recv_in_a_thread.second_page_NOACCESS	OK	0x00000000	-	protect=1 after 8 bytes: wait=0 result=8 error=0 buffer=[abcdefgh] next receive=3[ijk]
+3	q1440.pend.AF_UNIX.buffer.recv_in_a_thread.second_page_NOACCESS	OK	0x00000000	-	no pair: 10048
+1	q1440.pend.AF_UNIX.WAITALL.overlapped.sender_closes	OK	0x00000000	-	no pair: 10048
+2	q1440.pend.AF_UNIX.WAITALL.overlapped.sender_closes	OK	0x00000000	-	no pair: 10048
+3	q1440.pend.AF_UNIX.WAITALL.overlapped.sender_closes	OK	0x00000000	-	start=-1/997; after 3 bytes: wait=0; sender closed: wait=0 result=1/0 bytes=3 flags=0 [abc]
+1	q1440.pend.end	INFO	-	-	starts=20
+2	q1440.pend.end	INFO	-	-	starts=25
+3	q1440.pend.end	INFO	-	-	starts=20

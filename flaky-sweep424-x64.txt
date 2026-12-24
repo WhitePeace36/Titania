@@ -1,0 +1,8 @@
+q1440.nt.another_parent.flags_0.in_both
+q1440.nt.another_parent.flags_0.no_list
+q1440.nt.another_parent.INHERIT_HANDLES.in_both
+q1440.nt.another_parent.INHERIT_HANDLES.no_list
+q1440.nt.another_parent.INHERIT_HANDLES.only_in_the_parent
+q1440.nt.no_parent_named.INHERIT_HANDLES.in_both
+q1440.nt.no_parent_named.INHERIT_HANDLES.no_list
+q1440.nt.no_parent_named.INHERIT_HANDLES.only_in_the_caller

@@ -1,0 +1,48 @@
+#oracle v2 suite=q1440srv27 ptr=4 groups=3
+q1440.server.the_program.registers	OK	0x00000000	-	 CoCreateInstance=0 less_than_1_s call=0
+q1440.server.the_program.registers_after_2500_ms	OK	0x00000000	-	 CoCreateInstance=0 1_to_4_s call=0
+q1440.server.the_program.starts_another_that_registers_and_ends	OK	0x00000000	-	 NOT_WITHIN_25_S
+q1440.server.the_program.starts_another_that_registers_after_2500_ms_and_ends	OK	0x00000000	-	 NOT_WITHIN_25_S
+q1440.server.the_program.ends_with_0	OK	0x00000000	-	 NOT_WITHIN_25_S
+q1440.server.the_program.ends_with_1	OK	0x00000000	-	 NOT_WITHIN_25_S
+q1440.server.the_program.stays_and_registers_nothing	OK	0x00000000	-	 NOT_WITHIN_25_S
+q1440.server.the_program.is_missing	OK	0x00000000	-	 CoCreateInstance=80040154 less_than_1_s
+q1440.server.end	INFO	-	-	starts=1
+q1440.unload.Both.from_MTA.CoFreeUnusedLibraries	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 after_CoUninitialize:gone
+q1440.unload.Both.from_MTA.Ex_0	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:GONE after_CoUninitialize:gone
+q1440.unload.Both.from_MTA.Ex_1000	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 1300_ms_later:GONE after_CoUninitialize:gone
+q1440.unload.Both.from_STA.CoFreeUnusedLibraries	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 after_CoUninitialize:gone
+q1440.unload.Both.from_STA.Ex_0	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:GONE after_CoUninitialize:gone
+q1440.unload.Both.from_STA.Ex_1000	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 1300_ms_later:GONE after_CoUninitialize:gone
+q1440.unload.Free.from_MTA.CoFreeUnusedLibraries	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 after_CoUninitialize:gone
+q1440.unload.Free.from_MTA.Ex_0	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:GONE after_CoUninitialize:gone
+q1440.unload.Free.from_MTA.Ex_1000	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 1300_ms_later:GONE after_CoUninitialize:gone
+q1440.unload.Free.from_STA.CoFreeUnusedLibraries	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 after_CoUninitialize:gone
+q1440.unload.Free.from_STA.Ex_0	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 after_CoUninitialize:gone
+q1440.unload.Free.from_STA.Ex_1000	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 1300_ms_later:stays,asked1 after_CoUninitialize:gone
+q1440.unload.Apartment.from_MTA.CoFreeUnusedLibraries	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 after_CoUninitialize:gone
+q1440.unload.Apartment.from_MTA.Ex_0	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 after_CoUninitialize:gone
+q1440.unload.Apartment.from_MTA.Ex_1000	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 1300_ms_later:stays,asked1 after_CoUninitialize:gone
+q1440.unload.Apartment.from_STA.CoFreeUnusedLibraries	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:GONE after_CoUninitialize:gone
+q1440.unload.Apartment.from_STA.Ex_0	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:GONE after_CoUninitialize:gone
+q1440.unload.Apartment.from_STA.Ex_1000	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:GONE after_CoUninitialize:gone
+q1440.unload.no_model.from_MTA.CoFreeUnusedLibraries	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 after_CoUninitialize:gone
+q1440.unload.no_model.from_MTA.Ex_0	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 after_CoUninitialize:gone
+q1440.unload.no_model.from_MTA.Ex_1000	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 1300_ms_later:stays,asked1 after_CoUninitialize:gone
+q1440.unload.no_model.from_STA.CoFreeUnusedLibraries	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:GONE after_CoUninitialize:gone
+q1440.unload.no_model.from_STA.Ex_0	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:GONE after_CoUninitialize:gone
+q1440.unload.no_model.from_STA.Ex_1000	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:GONE after_CoUninitialize:gone
+q1440.unload.Neutral.from_MTA.CoFreeUnusedLibraries	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 after_CoUninitialize:gone
+q1440.unload.Neutral.from_MTA.Ex_0	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:GONE after_CoUninitialize:gone
+q1440.unload.Neutral.from_MTA.Ex_1000	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 1300_ms_later:GONE after_CoUninitialize:gone
+q1440.unload.Neutral.from_STA.CoFreeUnusedLibraries	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 after_CoUninitialize:gone
+q1440.unload.Neutral.from_STA.Ex_0	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:GONE after_CoUninitialize:gone
+q1440.unload.Neutral.from_STA.Ex_1000	OK	0x00000000	-	 make=0 object_alive:stays,asked1 released:stays,asked1 again:stays,asked1 again:stays,asked1 1300_ms_later:GONE after_CoUninitialize:gone
+q1440.unload.end	INFO	-	-	starts=1
+q1440.view.only_in_the_32_bit_view.no_flag	OK	0x00000000	-	 key=0 CoCreateInstance=0 less_than_1_s
+q1440.view.only_in_the_32_bit_view.ACTIVATE_32_BIT_SERVER	OK	0x00000000	-	 key=0 CoCreateInstance=0 less_than_1_s
+q1440.view.only_in_the_32_bit_view.ACTIVATE_64_BIT_SERVER	OK	0x00000000	-	 key=0 CoCreateInstance=80040154 less_than_1_s
+q1440.view.only_in_the_64_bit_view.no_flag	OK	0x00000000	-	 key=0 CoCreateInstance=0 less_than_1_s
+q1440.view.only_in_the_64_bit_view.ACTIVATE_32_BIT_SERVER	OK	0x00000000	-	 key=0 CoCreateInstance=0 less_than_1_s
+q1440.view.only_in_the_64_bit_view.ACTIVATE_64_BIT_SERVER	OK	0x00000000	-	 key=0 CoCreateInstance=80040154 less_than_1_s
+q1440.view.end	INFO	-	-	starts=1

@@ -1,0 +1,349 @@
+#oracle v2 suite=q1440last ptr=8 groups=7
+q1440.last_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.last_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.last_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.last_env.end	INFO	-	-	starts=1
+q1440.protect.dib.private.READWRITE.all	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.dib.private.READWRITE.one_page	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.dib.private.READONLY.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.private.READONLY.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.private.NOACCESS.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.private.NOACCESS.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.private.READWRITE_GUARD.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.private.READWRITE_GUARD.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.private.EXECUTE_READ.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.private.EXECUTE_READ.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.private.EXECUTE_READWRITE.all	OK	1	kept	old=4 now=40 NtProtectVirtualMemory=00000000 old=4 now=40
+q1440.protect.dib.private.EXECUTE_READWRITE.one_page	OK	1	kept	old=4 now=40 NtProtectVirtualMemory=00000000 old=4 now=40
+q1440.protect.dib.private.WRITECOPY.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C00000F2 old=1 now=4
+q1440.protect.dib.private.WRITECOPY.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C00000F2 old=1 now=4
+q1440.protect.dib.private.READWRITE_NOCACHE.all	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.dib.private.READWRITE_NOCACHE.one_page	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.dib.private.0.all	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.dib.private.0.one_page	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.dib.private.READWRITE_READONLY.all	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.dib.private.READWRITE_READONLY.one_page	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.dib.pagefile_mapping.READWRITE.all	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.dib.pagefile_mapping.READWRITE.one_page	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.dib.pagefile_mapping.READONLY.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.pagefile_mapping.READONLY.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.pagefile_mapping.NOACCESS.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.pagefile_mapping.NOACCESS.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.pagefile_mapping.READWRITE_GUARD.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.pagefile_mapping.READWRITE_GUARD.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.pagefile_mapping.EXECUTE_READ.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.pagefile_mapping.EXECUTE_READ.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.pagefile_mapping.EXECUTE_READWRITE.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C000004E old=1 now=4
+q1440.protect.dib.pagefile_mapping.EXECUTE_READWRITE.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C000004E old=1 now=4
+q1440.protect.dib.pagefile_mapping.WRITECOPY.all	OK	1	kept	old=4 now=8 NtProtectVirtualMemory=00000000 old=4 now=8
+q1440.protect.dib.pagefile_mapping.WRITECOPY.one_page	OK	1	kept	old=4 now=8 NtProtectVirtualMemory=00000000 old=4 now=8
+q1440.protect.dib.pagefile_mapping.READWRITE_NOCACHE.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C00000F2 old=1 now=4
+q1440.protect.dib.pagefile_mapping.READWRITE_NOCACHE.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C00000F2 old=1 now=4
+q1440.protect.dib.pagefile_mapping.0.all	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.dib.pagefile_mapping.0.one_page	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.dib.pagefile_mapping.READWRITE_READONLY.all	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.dib.pagefile_mapping.READWRITE_READONLY.one_page	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.dib.file_mapping.READWRITE.all	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.dib.file_mapping.READWRITE.one_page	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.dib.file_mapping.READONLY.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.file_mapping.READONLY.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.file_mapping.NOACCESS.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.file_mapping.NOACCESS.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.file_mapping.READWRITE_GUARD.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.file_mapping.READWRITE_GUARD.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.file_mapping.EXECUTE_READ.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.file_mapping.EXECUTE_READ.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.file_mapping.EXECUTE_READWRITE.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C000004E old=1 now=4
+q1440.protect.dib.file_mapping.EXECUTE_READWRITE.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C000004E old=1 now=4
+q1440.protect.dib.file_mapping.WRITECOPY.all	OK	1	kept	old=4 now=8 NtProtectVirtualMemory=00000000 old=4 now=8
+q1440.protect.dib.file_mapping.WRITECOPY.one_page	OK	1	kept	old=4 now=8 NtProtectVirtualMemory=00000000 old=4 now=8
+q1440.protect.dib.file_mapping.READWRITE_NOCACHE.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C00000F2 old=1 now=4
+q1440.protect.dib.file_mapping.READWRITE_NOCACHE.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C00000F2 old=1 now=4
+q1440.protect.dib.file_mapping.0.all	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.dib.file_mapping.0.one_page	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.dib.file_mapping.READWRITE_READONLY.all	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.dib.file_mapping.READWRITE_READONLY.one_page	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.dib.pagefile_execute_mapping.READWRITE.all	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.dib.pagefile_execute_mapping.READWRITE.one_page	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.dib.pagefile_execute_mapping.READONLY.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.pagefile_execute_mapping.READONLY.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.pagefile_execute_mapping.NOACCESS.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.pagefile_execute_mapping.NOACCESS.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.pagefile_execute_mapping.READWRITE_GUARD.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.pagefile_execute_mapping.READWRITE_GUARD.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.pagefile_execute_mapping.EXECUTE_READ.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.pagefile_execute_mapping.EXECUTE_READ.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C0000045 old=1 now=4
+q1440.protect.dib.pagefile_execute_mapping.EXECUTE_READWRITE.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C000004E old=1 now=4
+q1440.protect.dib.pagefile_execute_mapping.EXECUTE_READWRITE.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C000004E old=1 now=4
+q1440.protect.dib.pagefile_execute_mapping.WRITECOPY.all	OK	1	kept	old=4 now=8 NtProtectVirtualMemory=00000000 old=4 now=8
+q1440.protect.dib.pagefile_execute_mapping.WRITECOPY.one_page	OK	1	kept	old=4 now=8 NtProtectVirtualMemory=00000000 old=4 now=8
+q1440.protect.dib.pagefile_execute_mapping.READWRITE_NOCACHE.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C00000F2 old=1 now=4
+q1440.protect.dib.pagefile_execute_mapping.READWRITE_NOCACHE.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C00000F2 old=1 now=4
+q1440.protect.dib.pagefile_execute_mapping.0.all	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.dib.pagefile_execute_mapping.0.one_page	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.dib.pagefile_execute_mapping.READWRITE_READONLY.all	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.dib.pagefile_execute_mapping.READWRITE_READONLY.one_page	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.own_view.pagefile_mapping.READWRITE.all	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.own_view.pagefile_mapping.READWRITE.one_page	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.own_view.pagefile_mapping.READONLY.all	OK	1	kept	old=4 now=2 NtProtectVirtualMemory=00000000 old=4 now=2
+q1440.protect.own_view.pagefile_mapping.READONLY.one_page	OK	1	kept	old=4 now=2 NtProtectVirtualMemory=00000000 old=4 now=2
+q1440.protect.own_view.pagefile_mapping.NOACCESS.all	OK	1	kept	old=4 now=1 NtProtectVirtualMemory=00000000 old=4 now=1
+q1440.protect.own_view.pagefile_mapping.NOACCESS.one_page	OK	1	kept	old=4 now=1 NtProtectVirtualMemory=00000000 old=4 now=1
+q1440.protect.own_view.pagefile_mapping.READWRITE_GUARD.all	OK	1	kept	old=4 now=104 NtProtectVirtualMemory=00000000 old=4 now=104
+q1440.protect.own_view.pagefile_mapping.READWRITE_GUARD.one_page	OK	1	kept	old=4 now=104 NtProtectVirtualMemory=00000000 old=4 now=104
+q1440.protect.own_view.pagefile_mapping.EXECUTE_READ.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C000004E old=1 now=4
+q1440.protect.own_view.pagefile_mapping.EXECUTE_READ.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C000004E old=1 now=4
+q1440.protect.own_view.pagefile_mapping.EXECUTE_READWRITE.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C000004E old=1 now=4
+q1440.protect.own_view.pagefile_mapping.EXECUTE_READWRITE.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C000004E old=1 now=4
+q1440.protect.own_view.pagefile_mapping.WRITECOPY.all	OK	1	kept	old=4 now=8 NtProtectVirtualMemory=00000000 old=4 now=8
+q1440.protect.own_view.pagefile_mapping.WRITECOPY.one_page	OK	1	kept	old=4 now=8 NtProtectVirtualMemory=00000000 old=4 now=8
+q1440.protect.own_view.pagefile_mapping.READWRITE_NOCACHE.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C00000F2 old=1 now=4
+q1440.protect.own_view.pagefile_mapping.READWRITE_NOCACHE.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C00000F2 old=1 now=4
+q1440.protect.own_view.pagefile_mapping.0.all	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.own_view.pagefile_mapping.0.one_page	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.own_view.pagefile_mapping.READWRITE_READONLY.all	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.own_view.pagefile_mapping.READWRITE_READONLY.one_page	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.own_view.file_mapping.READWRITE.all	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.own_view.file_mapping.READWRITE.one_page	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.own_view.file_mapping.READONLY.all	OK	1	kept	old=4 now=2 NtProtectVirtualMemory=00000000 old=4 now=2
+q1440.protect.own_view.file_mapping.READONLY.one_page	OK	1	kept	old=4 now=2 NtProtectVirtualMemory=00000000 old=4 now=2
+q1440.protect.own_view.file_mapping.NOACCESS.all	OK	1	kept	old=4 now=1 NtProtectVirtualMemory=00000000 old=4 now=1
+q1440.protect.own_view.file_mapping.NOACCESS.one_page	OK	1	kept	old=4 now=1 NtProtectVirtualMemory=00000000 old=4 now=1
+q1440.protect.own_view.file_mapping.READWRITE_GUARD.all	OK	1	kept	old=4 now=104 NtProtectVirtualMemory=00000000 old=4 now=104
+q1440.protect.own_view.file_mapping.READWRITE_GUARD.one_page	OK	1	kept	old=4 now=104 NtProtectVirtualMemory=00000000 old=4 now=104
+q1440.protect.own_view.file_mapping.EXECUTE_READ.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C000004E old=1 now=4
+q1440.protect.own_view.file_mapping.EXECUTE_READ.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C000004E old=1 now=4
+q1440.protect.own_view.file_mapping.EXECUTE_READWRITE.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C000004E old=1 now=4
+q1440.protect.own_view.file_mapping.EXECUTE_READWRITE.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C000004E old=1 now=4
+q1440.protect.own_view.file_mapping.WRITECOPY.all	OK	1	kept	old=4 now=8 NtProtectVirtualMemory=00000000 old=4 now=8
+q1440.protect.own_view.file_mapping.WRITECOPY.one_page	OK	1	kept	old=4 now=8 NtProtectVirtualMemory=00000000 old=4 now=8
+q1440.protect.own_view.file_mapping.READWRITE_NOCACHE.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C00000F2 old=1 now=4
+q1440.protect.own_view.file_mapping.READWRITE_NOCACHE.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C00000F2 old=1 now=4
+q1440.protect.own_view.file_mapping.0.all	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.own_view.file_mapping.0.one_page	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.own_view.file_mapping.READWRITE_READONLY.all	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.own_view.file_mapping.READWRITE_READONLY.one_page	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.own_view.pagefile_execute_mapping.READWRITE.all	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.own_view.pagefile_execute_mapping.READWRITE.one_page	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.own_view.pagefile_execute_mapping.READONLY.all	OK	1	kept	old=4 now=2 NtProtectVirtualMemory=00000000 old=4 now=2
+q1440.protect.own_view.pagefile_execute_mapping.READONLY.one_page	OK	1	kept	old=4 now=2 NtProtectVirtualMemory=00000000 old=4 now=2
+q1440.protect.own_view.pagefile_execute_mapping.NOACCESS.all	OK	1	kept	old=4 now=1 NtProtectVirtualMemory=00000000 old=4 now=1
+q1440.protect.own_view.pagefile_execute_mapping.NOACCESS.one_page	OK	1	kept	old=4 now=1 NtProtectVirtualMemory=00000000 old=4 now=1
+q1440.protect.own_view.pagefile_execute_mapping.READWRITE_GUARD.all	OK	1	kept	old=4 now=104 NtProtectVirtualMemory=00000000 old=4 now=104
+q1440.protect.own_view.pagefile_execute_mapping.READWRITE_GUARD.one_page	OK	1	kept	old=4 now=104 NtProtectVirtualMemory=00000000 old=4 now=104
+q1440.protect.own_view.pagefile_execute_mapping.EXECUTE_READ.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C000004E old=1 now=4
+q1440.protect.own_view.pagefile_execute_mapping.EXECUTE_READ.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C000004E old=1 now=4
+q1440.protect.own_view.pagefile_execute_mapping.EXECUTE_READWRITE.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C000004E old=1 now=4
+q1440.protect.own_view.pagefile_execute_mapping.EXECUTE_READWRITE.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C000004E old=1 now=4
+q1440.protect.own_view.pagefile_execute_mapping.WRITECOPY.all	OK	1	kept	old=4 now=8 NtProtectVirtualMemory=00000000 old=4 now=8
+q1440.protect.own_view.pagefile_execute_mapping.WRITECOPY.one_page	OK	1	kept	old=4 now=8 NtProtectVirtualMemory=00000000 old=4 now=8
+q1440.protect.own_view.pagefile_execute_mapping.READWRITE_NOCACHE.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C00000F2 old=1 now=4
+q1440.protect.own_view.pagefile_execute_mapping.READWRITE_NOCACHE.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C00000F2 old=1 now=4
+q1440.protect.own_view.pagefile_execute_mapping.0.all	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.own_view.pagefile_execute_mapping.0.one_page	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.own_view.pagefile_execute_mapping.READWRITE_READONLY.all	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.own_view.pagefile_execute_mapping.READWRITE_READONLY.one_page	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.VirtualAlloc.READWRITE.all	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.VirtualAlloc.READWRITE.one_page	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.VirtualAlloc.READONLY.all	OK	1	kept	old=4 now=2 NtProtectVirtualMemory=00000000 old=4 now=2
+q1440.protect.VirtualAlloc.READONLY.one_page	OK	1	kept	old=4 now=2 NtProtectVirtualMemory=00000000 old=4 now=2
+q1440.protect.VirtualAlloc.NOACCESS.all	OK	1	kept	old=4 now=1 NtProtectVirtualMemory=00000000 old=4 now=1
+q1440.protect.VirtualAlloc.NOACCESS.one_page	OK	1	kept	old=4 now=1 NtProtectVirtualMemory=00000000 old=4 now=1
+q1440.protect.VirtualAlloc.READWRITE_GUARD.all	OK	1	kept	old=4 now=104 NtProtectVirtualMemory=00000000 old=4 now=104
+q1440.protect.VirtualAlloc.READWRITE_GUARD.one_page	OK	1	kept	old=4 now=104 NtProtectVirtualMemory=00000000 old=4 now=104
+q1440.protect.VirtualAlloc.EXECUTE_READ.all	OK	1	kept	old=4 now=20 NtProtectVirtualMemory=00000000 old=4 now=20
+q1440.protect.VirtualAlloc.EXECUTE_READ.one_page	OK	1	kept	old=4 now=20 NtProtectVirtualMemory=00000000 old=4 now=20
+q1440.protect.VirtualAlloc.EXECUTE_READWRITE.all	OK	1	kept	old=4 now=40 NtProtectVirtualMemory=00000000 old=4 now=40
+q1440.protect.VirtualAlloc.EXECUTE_READWRITE.one_page	OK	1	kept	old=4 now=40 NtProtectVirtualMemory=00000000 old=4 now=40
+q1440.protect.VirtualAlloc.WRITECOPY.all	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C00000F2 old=1 now=4
+q1440.protect.VirtualAlloc.WRITECOPY.one_page	OK	0	87	old=1 now=4 NtProtectVirtualMemory=C00000F2 old=1 now=4
+q1440.protect.VirtualAlloc.READWRITE_NOCACHE.all	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.VirtualAlloc.READWRITE_NOCACHE.one_page	OK	1	kept	old=4 now=4 NtProtectVirtualMemory=00000000 old=4 now=4
+q1440.protect.VirtualAlloc.0.all	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.VirtualAlloc.0.one_page	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.VirtualAlloc.READWRITE_READONLY.all	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.VirtualAlloc.READWRITE_READONLY.one_page	OK	0	87	old=DEADBEEF now=4 NtProtectVirtualMemory=C0000045 old=DEADBEEF now=4
+q1440.protect.end	INFO	-	-	starts=1
+q1440.range.dib.private.page_before_and_first.READWRITE	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.private.page_before_and_first.READONLY	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.private.last_and_page_behind.READWRITE	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.private.last_and_page_behind.READONLY	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.private.all_and_page_behind.READWRITE	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.private.all_and_page_behind.READONLY	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.pagefile_mapping.page_before_and_first.READWRITE	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.pagefile_mapping.page_before_and_first.READONLY	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.pagefile_mapping.last_and_page_behind.READWRITE	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.pagefile_mapping.last_and_page_behind.READONLY	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.pagefile_mapping.all_and_page_behind.READWRITE	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.pagefile_mapping.all_and_page_behind.READONLY	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.file_mapping.page_before_and_first.READWRITE	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.file_mapping.page_before_and_first.READONLY	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.file_mapping.last_and_page_behind.READWRITE	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.file_mapping.last_and_page_behind.READONLY	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.file_mapping.all_and_page_behind.READWRITE	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.file_mapping.all_and_page_behind.READONLY	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.pagefile_execute_mapping.page_before_and_first.READWRITE	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.pagefile_execute_mapping.page_before_and_first.READONLY	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.pagefile_execute_mapping.last_and_page_behind.READWRITE	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.pagefile_execute_mapping.last_and_page_behind.READONLY	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.pagefile_execute_mapping.all_and_page_behind.READWRITE	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.dib.pagefile_execute_mapping.all_and_page_behind.READONLY	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.own_view.pagefile_mapping.page_before_and_first.READWRITE	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.own_view.pagefile_mapping.page_before_and_first.READONLY	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.own_view.pagefile_mapping.last_and_page_behind.READWRITE	OK	0	487	neighbour=1 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.own_view.pagefile_mapping.last_and_page_behind.READONLY	OK	0	487	neighbour=1 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.own_view.pagefile_mapping.all_and_page_behind.READWRITE	OK	0	487	neighbour=1 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.own_view.pagefile_mapping.all_and_page_behind.READONLY	OK	0	487	neighbour=1 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.own_view.file_mapping.page_before_and_first.READWRITE	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.own_view.file_mapping.page_before_and_first.READONLY	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.own_view.file_mapping.last_and_page_behind.READWRITE	OK	0	487	neighbour=1 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.own_view.file_mapping.last_and_page_behind.READONLY	OK	0	487	neighbour=1 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.own_view.file_mapping.all_and_page_behind.READWRITE	OK	0	487	neighbour=1 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.own_view.file_mapping.all_and_page_behind.READONLY	OK	0	487	neighbour=1 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.own_view.pagefile_execute_mapping.page_before_and_first.READWRITE	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.own_view.pagefile_execute_mapping.page_before_and_first.READONLY	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.own_view.pagefile_execute_mapping.last_and_page_behind.READWRITE	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.own_view.pagefile_execute_mapping.last_and_page_behind.READONLY	OK	0	487	neighbour=1 NtProtectVirtualMemory=C0000018 protections: before=0 first=4 last=4 behind=4
+q1440.range.own_view.pagefile_execute_mapping.all_and_page_behind.READWRITE	OK	0	487	neighbour=1 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.own_view.pagefile_execute_mapping.all_and_page_behind.READONLY	OK	0	487	neighbour=1 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.VirtualAlloc.page_before_and_first.READWRITE	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.VirtualAlloc.page_before_and_first.READONLY	OK	0	487	neighbour=0 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.VirtualAlloc.last_and_page_behind.READWRITE	OK	0	487	neighbour=1 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.VirtualAlloc.last_and_page_behind.READONLY	OK	0	487	neighbour=1 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.VirtualAlloc.all_and_page_behind.READWRITE	OK	0	487	neighbour=1 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.VirtualAlloc.all_and_page_behind.READONLY	OK	0	487	neighbour=1 NtProtectVirtualMemory=C0000018 protections: before=4 first=4 last=4 behind=4
+q1440.range.end	INFO	-	-	starts=1
+q1440.deleted.dib.private.not_selected.READWRITE	OK	0	487	DeleteObject=1 bits: before=commit,private after=free,- NtProtectVirtualMemory=C0000018
+q1440.deleted.dib.private.not_selected.READONLY	OK	0	487	DeleteObject=1 bits: before=commit,private after=free,- NtProtectVirtualMemory=C0000018
+q1440.deleted.dib.private.selected.READWRITE	OK	1	kept	DeleteObject=1 bits: before=commit,private after=commit,private NtProtectVirtualMemory=00000000
+q1440.deleted.dib.private.selected.READONLY	OK	0	87	DeleteObject=1 bits: before=commit,private after=commit,private NtProtectVirtualMemory=C0000045
+q1440.deleted.dib.pagefile_mapping.not_selected.READWRITE	OK	0	487	DeleteObject=1 bits: before=commit,mapped after=free,- NtProtectVirtualMemory=C0000018 own_view_READONLY=1/0
+q1440.deleted.dib.pagefile_mapping.not_selected.READONLY	OK	0	487	DeleteObject=1 bits: before=commit,mapped after=free,- NtProtectVirtualMemory=C0000018 own_view_READONLY=1/0
+q1440.deleted.dib.pagefile_mapping.selected.READWRITE	OK	1	kept	DeleteObject=1 bits: before=commit,mapped after=commit,mapped NtProtectVirtualMemory=00000000 own_view_READONLY=1/0
+q1440.deleted.dib.pagefile_mapping.selected.READONLY	OK	0	87	DeleteObject=1 bits: before=commit,mapped after=commit,mapped NtProtectVirtualMemory=C0000045 own_view_READONLY=1/0
+q1440.deleted.dib.file_mapping.not_selected.READWRITE	OK	0	487	DeleteObject=1 bits: before=commit,mapped after=free,- NtProtectVirtualMemory=C0000018 own_view_READONLY=1/0
+q1440.deleted.dib.file_mapping.not_selected.READONLY	OK	0	487	DeleteObject=1 bits: before=commit,mapped after=free,- NtProtectVirtualMemory=C0000018 own_view_READONLY=1/0
+q1440.deleted.dib.file_mapping.selected.READWRITE	OK	1	kept	DeleteObject=1 bits: before=commit,mapped after=commit,mapped NtProtectVirtualMemory=00000000 own_view_READONLY=1/0
+q1440.deleted.dib.file_mapping.selected.READONLY	OK	0	87	DeleteObject=1 bits: before=commit,mapped after=commit,mapped NtProtectVirtualMemory=C0000045 own_view_READONLY=1/0
+q1440.deleted.dib.pagefile_execute_mapping.not_selected.READWRITE	OK	0	487	DeleteObject=1 bits: before=commit,mapped after=free,- NtProtectVirtualMemory=C0000018 own_view_READONLY=1/0
+q1440.deleted.dib.pagefile_execute_mapping.not_selected.READONLY	OK	0	487	DeleteObject=1 bits: before=commit,mapped after=free,- NtProtectVirtualMemory=C0000018 own_view_READONLY=1/0
+q1440.deleted.dib.pagefile_execute_mapping.selected.READWRITE	OK	1	kept	DeleteObject=1 bits: before=commit,mapped after=commit,mapped NtProtectVirtualMemory=00000000 own_view_READONLY=1/0
+q1440.deleted.dib.pagefile_execute_mapping.selected.READONLY	OK	0	87	DeleteObject=1 bits: before=commit,mapped after=commit,mapped NtProtectVirtualMemory=C0000045 own_view_READONLY=1/0
+q1440.deleted.end	INFO	-	-	starts=1
+q1440.unmap.dib.private.VirtualFree_RELEASE.only_the_call	OK	0	87	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.private.VirtualFree_RELEASE.not_selected	OK	0	87	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.private.VirtualFree_RELEASE.selected.new_memory_at_the_same_address	OK	0	87	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.private.VirtualFree_RELEASE.selected	OK	0	87	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.private.VirtualFree_DECOMMIT_all.only_the_call	OK	0	87	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.private.VirtualFree_DECOMMIT_all.not_selected	OK	0	87	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.private.VirtualFree_DECOMMIT_all.selected.new_memory_at_the_same_address	OK	0	87	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.private.VirtualFree_DECOMMIT_all.selected	OK	0	87	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.private.VirtualFree_DECOMMIT_one_page.only_the_call	OK	0	87	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.private.VirtualFree_DECOMMIT_one_page.not_selected	OK	0	87	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.private.VirtualFree_DECOMMIT_one_page.selected.new_memory_at_the_same_address	OK	0	87	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.private.VirtualFree_DECOMMIT_one_page.selected	OK	0	87	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.private.UnmapViewOfFile.only_the_call	OK	0	487	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.private.UnmapViewOfFile.not_selected	OK	0	487	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.private.UnmapViewOfFile.selected.new_memory_at_the_same_address	OK	0	487	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.private.UnmapViewOfFile.selected	OK	0	487	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.private.NtUnmapViewOfSection.only_the_call	OK	3221225497	kept	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.private.NtUnmapViewOfSection.not_selected	OK	3221225497	kept	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.private.NtUnmapViewOfSection.selected.new_memory_at_the_same_address	OK	3221225497	kept	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.private.NtUnmapViewOfSection.selected	OK	3221225497	kept	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.private.nothing.only_the_call	OK	1	kept	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.private.nothing.not_selected	OK	1	kept	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.private.nothing.selected	OK	1	kept	bits: now=commit,private after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.VirtualFree_RELEASE.only_the_call	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.VirtualFree_RELEASE.not_selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.VirtualFree_RELEASE.selected.new_memory_at_the_same_address	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.VirtualFree_RELEASE.selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.VirtualFree_DECOMMIT_all.only_the_call	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.VirtualFree_DECOMMIT_all.not_selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.VirtualFree_DECOMMIT_all.selected.new_memory_at_the_same_address	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.VirtualFree_DECOMMIT_all.selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.VirtualFree_DECOMMIT_one_page.only_the_call	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.VirtualFree_DECOMMIT_one_page.not_selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.VirtualFree_DECOMMIT_one_page.selected.new_memory_at_the_same_address	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.VirtualFree_DECOMMIT_one_page.selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.UnmapViewOfFile.only_the_call	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.UnmapViewOfFile.not_selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.UnmapViewOfFile.selected.new_memory_at_the_same_address	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.UnmapViewOfFile.selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.NtUnmapViewOfSection.only_the_call	OK	3221225541	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.NtUnmapViewOfSection.not_selected	OK	3221225541	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.NtUnmapViewOfSection.selected.new_memory_at_the_same_address	OK	3221225541	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.NtUnmapViewOfSection.selected	OK	3221225541	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.nothing.only_the_call	OK	1	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.nothing.not_selected	OK	1	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_mapping.nothing.selected	OK	1	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.file_mapping.VirtualFree_RELEASE.only_the_call	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.file_mapping.VirtualFree_RELEASE.not_selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.file_mapping.VirtualFree_RELEASE.selected.new_memory_at_the_same_address	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.file_mapping.VirtualFree_RELEASE.selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.file_mapping.VirtualFree_DECOMMIT_all.only_the_call	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.file_mapping.VirtualFree_DECOMMIT_all.not_selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.file_mapping.VirtualFree_DECOMMIT_all.selected.new_memory_at_the_same_address	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.file_mapping.VirtualFree_DECOMMIT_all.selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.file_mapping.VirtualFree_DECOMMIT_one_page.only_the_call	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.file_mapping.VirtualFree_DECOMMIT_one_page.not_selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.file_mapping.VirtualFree_DECOMMIT_one_page.selected.new_memory_at_the_same_address	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.file_mapping.VirtualFree_DECOMMIT_one_page.selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.file_mapping.UnmapViewOfFile.only_the_call	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.file_mapping.UnmapViewOfFile.not_selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.file_mapping.UnmapViewOfFile.selected.new_memory_at_the_same_address	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.file_mapping.UnmapViewOfFile.selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.file_mapping.NtUnmapViewOfSection.only_the_call	OK	3221225541	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.file_mapping.NtUnmapViewOfSection.not_selected	OK	3221225541	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.file_mapping.NtUnmapViewOfSection.selected.new_memory_at_the_same_address	OK	3221225541	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.file_mapping.NtUnmapViewOfSection.selected	OK	3221225541	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.file_mapping.nothing.only_the_call	OK	1	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.file_mapping.nothing.not_selected	OK	1	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.file_mapping.nothing.selected	OK	1	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.VirtualFree_RELEASE.only_the_call	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.VirtualFree_RELEASE.not_selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.VirtualFree_RELEASE.selected.new_memory_at_the_same_address	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.VirtualFree_RELEASE.selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.VirtualFree_DECOMMIT_all.only_the_call	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.VirtualFree_DECOMMIT_all.not_selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.VirtualFree_DECOMMIT_all.selected.new_memory_at_the_same_address	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.VirtualFree_DECOMMIT_all.selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.VirtualFree_DECOMMIT_one_page.only_the_call	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.VirtualFree_DECOMMIT_one_page.not_selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.VirtualFree_DECOMMIT_one_page.selected.new_memory_at_the_same_address	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.VirtualFree_DECOMMIT_one_page.selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.UnmapViewOfFile.only_the_call	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.UnmapViewOfFile.not_selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.UnmapViewOfFile.selected.new_memory_at_the_same_address	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.UnmapViewOfFile.selected	OK	0	87	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.NtUnmapViewOfSection.only_the_call	OK	3221225541	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.NtUnmapViewOfSection.not_selected	OK	3221225541	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.NtUnmapViewOfSection.selected.new_memory_at_the_same_address	OK	3221225541	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; new_memory=0 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.NtUnmapViewOfSection.selected	OK	3221225541	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.nothing.only_the_call	OK	1	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.nothing.not_selected	OK	1	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SelectObject=1 SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.dib.pagefile_execute_mapping.nothing.selected	OK	1	kept	bits: now=commit,mapped after_DeleteObject=free,- after_that=free,-; SetPixel=16777215 GetPixel=16777215 BitBlt_onto=1 BitBlt_from=1 TextOut=1/0 GdiFlush=1 GetDIBits=32 GetObject=104 bmBits_same=1 DeleteObject=1
+q1440.unmap.end	INFO	-	-	starts=1
+q1440.cookie.localhost.domain_localhost	OK	0	87	cookie_at_the_url=none/259 at_sub.=none/259
+q1440.cookie.localhost.domain_dot_localhost	OK	0	87	cookie_at_the_url=none/259 at_sub.=none/259
+q1440.cookie.localhost.no_domain	OK	1	0	cookie_at_the_url=i=1 at_sub.=none/259
+q1440.cookie.localhost.domain_localhost.named	OK	0	87	cookie_at_the_url=i=1 at_sub.=none/259
+q1440.cookie.localhost.sub.domain_localhost	OK	0	87	cookie_at_the_url=none/259 at_sub.=none/259
+q1440.cookie.address.domain_same	OK	1	0	cookie_at_the_url=l=1 at_sub.=l=1
+q1440.cookie.single_label.domain_same	OK	0	87	cookie_at_the_url=none/259 at_sub.=none/259
+q1440.cookie.wave_1035.no_domain	OK	1	0	cookie_at_the_url=pc=v1 at_sub.=pc=v1 ExportCookieFileW=1 line=w1035.example|TRUE|/|FALSE|4102808343|pc|v1
+q1440.cookie.wave_1035.domain	OK	1	0	cookie_at_the_url=pd=v1 at_sub.=pd=v1 ExportCookieFileW=1 line=w1035d.example|TRUE|/|FALSE|4102808343|pd|v1
+q1440.cookie.wave_1035.sub_no_domain	OK	1	0	cookie_at_the_url=ps=v1 at_sub.=ps=v1 ExportCookieFileW=1 line=a.w1035s.example|TRUE|/|FALSE|4102808343|ps|v1
+q1440.cookie.wave_1035.sub_domain_with_dot	OK	1	0	cookie_at_the_url=pt=v1 at_sub.=pt=v1 ExportCookieFileW=1 line=w1035t.example|TRUE|/|FALSE|4102808343|pt|v1
+q1440.cookie.wave_1035.year_2030	OK	1	0	cookie_at_the_url=py=v1 at_sub.=py=v1 ExportCookieFileW=1 line=w1035y.example|TRUE|/|FALSE|1893819543|py|v1
+q1440.cookie.wave_1035.session	OK	1	0	cookie_at_the_url=pn=v1 at_sub.=pn=v1 ExportCookieFileW=1 line=-
+q1440.cookie.end	INFO	-	-	starts=1
+q1440.total.WinINet.cookies_of_100_bytes	OK	1	kept	longest=15298 after_150 failed_requests=0 first=0; after_20: request=1 length=2038 lines=1 cookies=20 (0-19); after_50: request=1 length=5098 lines=1 cookies=50 (0-49); after_150: request=1 length=15298 lines=1 cookies=150 (0-149)
+q1440.total.WinINet.cookies_of_1000_bytes	OK	1	kept	longest=150298 after_150 failed_requests=0 first=0; after_20: request=1 length=20038 lines=1 cookies=20 (0-19); after_50: request=1 length=50098 lines=1 cookies=50 (0-49); after_150: request=1 length=150298 lines=1 cookies=150 (0-149)
+q1440.total.WinINet.cookies_of_4900_bytes	OK	1	kept	longest=735298 after_150 failed_requests=0 first=0; after_20: request=1 length=98038 lines=1 cookies=20 (0-19); after_50: request=1 length=245098 lines=1 cookies=50 (0-49); after_150: request=1 length=735298 lines=1 cookies=150 (0-149)
+q1440.total.WinHTTP.cookies_of_100_bytes	OK	1	kept	longest=5098 after_50 failed_requests=0 first=0; after_20: request=1 length=2038 lines=1 cookies=20 (0-19); after_50: request=1 length=5098 lines=1 cookies=50 (0-49); after_51: request=1 length=5098 lines=1 cookies=50 (1-50); after_150: request=1 length=5098 lines=1 cookies=50 (100-149)
+q1440.total.WinHTTP.cookies_of_1000_bytes	OK	1	kept	longest=5008 after_5 failed_requests=0 first=0; after_6: request=1 length=0 lines=0 cookies=0 (); after_20: request=1 length=0 lines=0 cookies=0 (); after_50: request=1 length=0 lines=0 cookies=0 (); after_150: request=1 length=0 lines=0 cookies=0 ()
+q1440.total.WinHTTP.cookies_of_4900_bytes	OK	1	kept	longest=4900 after_1 failed_requests=0 first=0; after_2: request=1 length=0 lines=0 cookies=0 (); after_20: request=1 length=0 lines=0 cookies=0 (); after_50: request=1 length=0 lines=0 cookies=0 (); after_150: request=1 length=0 lines=0 cookies=0 ()
+q1440.total.InternetSetCookieA.cookies_of_100_bytes	OK	1	kept	longest=15298 after_150 failed_requests=0 first=0; after_20: request=1 length=2038 lines=1 cookies=20 (0-19); after_50: request=1 length=5098 lines=1 cookies=50 (0-49); after_150: request=1 length=15298 lines=1 cookies=150 (0-149)
+q1440.total.InternetSetCookieA.cookies_of_1000_bytes	OK	1	kept	longest=150298 after_150 failed_requests=0 first=0; after_20: request=1 length=20038 lines=1 cookies=20 (0-19); after_50: request=1 length=50098 lines=1 cookies=50 (0-49); after_150: request=1 length=150298 lines=1 cookies=150 (0-149)
+q1440.total.InternetSetCookieA.cookies_of_4900_bytes	OK	1	kept	longest=735298 after_150 failed_requests=0 first=0; after_20: request=1 length=98038 lines=1 cookies=20 (0-19); after_50: request=1 length=245098 lines=1 cookies=50 (0-49); after_150: request=1 length=735298 lines=1 cookies=150 (0-149)
+q1440.total.end	INFO	-	-	starts=1

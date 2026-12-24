@@ -1,0 +1,1558 @@
+windows-rs tag 73 (65c0c07b5b88ac031cf56acddd9f892efee1634a, sha256 cfcba6fce91907a4fbcfb009f606e0c6868ab8f88816b40c1d5f182e8b269493), i686-pc-windows-msvc, RUSTFLAGS=-C target-feature=+crt-static CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_LTO=thin CARGO_PROFILE_DEV_OPT_LEVEL=s CARGO_PROFILE_DEV_STRIP=symbols, cargo test --no-run
+rustc 1.99.1 (58cf8f9c3 2026-10-13)
+binary: rustc
+commit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67
+commit-date: 2026-10-13
+host: x86_64-pc-windows-msvc
+release: 1.99.1
+LLVM version: 23.1.1
+
+=== array_winrt
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\array_winrt.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    oleaut32.dll
+    combase.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       87000 .text
+=== calling_convention_win
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\calling_convention_win.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    wldap32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1A000 .rdata
+        7000 .reloc
+       86000 .text
+=== collections_stock_iterable
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\collections_stock_iterable.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    oleaut32.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       20000 .rdata
+        8000 .reloc
+       93000 .text
+=== collections_stock_map_view
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\collections_stock_map_view.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    oleaut32.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       20000 .rdata
+        8000 .reloc
+       94000 .text
+=== collections_stock_vector_view
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\collections_stock_vector_view.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    oleaut32.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1E000 .rdata
+        7000 .reloc
+       8C000 .text
+=== collections_string_map
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\collections_string_map.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    oleaut32.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       88000 .text
+=== core_array
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\core_array.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    combase.dll
+    kernel32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1B000 .rdata
+        7000 .reloc
+       86000 .text
+=== core_error
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\core_error.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    oleaut32.dll
+    api-ms-win-core-winrt-error-l1-1-0.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       88000 .text
+=== core_guid
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\core_guid.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    oleaut32.dll
+    rpcrt4.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1B000 .rdata
+        7000 .reloc
+       88000 .text
+=== core_unknown
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\core_unknown.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    oleaut32.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1B000 .rdata
+        7000 .reloc
+       88000 .text
+=== error_std
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\error_std.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    oleaut32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       88000 .text
+=== error_test
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\error_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    rpcrt4.dll
+    oleaut32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       88000 .text
+=== future_async_info
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\future_async_info.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    oleaut32.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       20000 .rdata
+        8000 .reloc
+       94000 .text
+=== future_completed_finished
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\future_completed_finished.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    oleaut32.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       22000 .rdata
+        8000 .reloc
+       99000 .text
+=== future_error
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\future_error.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    oleaut32.dll
+    combase.dll
+    api-ms-win-core-winrt-error-l1-1-0.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       21000 .rdata
+        8000 .reloc
+       95000 .text
+=== future_when
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\future_when.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    oleaut32.dll
+    combase.dll
+    api-ms-win-core-winrt-error-l1-1-0.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       21000 .rdata
+        8000 .reloc
+       98000 .text
+=== implement_agile
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\implement_agile.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    oleaut32.dll
+    kernel32.dll
+    ntdll.dll
+    userenv.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       89000 .text
+=== implement_buffer
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\implement_buffer.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    oleaut32.dll
+    kernel32.dll
+    ntdll.dll
+    userenv.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       89000 .text
+=== implement_class_factory
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\implement_class_factory.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    oleaut32.dll
+    kernel32.dll
+    ntdll.dll
+    userenv.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       89000 .text
+=== implement_com_chain
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\implement_com_chain.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    oleaut32.dll
+    kernel32.dll
+    ntdll.dll
+    userenv.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1B000 .rdata
+        7000 .reloc
+       88000 .text
+=== implement_com
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\implement_com.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    oleaut32.dll
+    kernel32.dll
+    ntdll.dll
+    userenv.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       88000 .text
+=== implement_identity
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\implement_identity.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    oleaut32.dll
+    kernel32.dll
+    ntdll.dll
+    userenv.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       89000 .text
+=== implement_query
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\implement_query.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    oleaut32.dll
+    kernel32.dll
+    ntdll.dll
+    userenv.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       8A000 .text
+=== implement_trust_level
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\implement_trust_level.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    userenv.dll
+    oleaut32.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       8A000 .text
+=== implement_vector
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\implement_vector.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    userenv.dll
+    oleaut32.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       20000 .rdata
+        8000 .reloc
+       92000 .text
+=== interface_com
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\interface_com.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    urlmon.dll
+    oleaut32.dll
+    kernel32.dll
+    ntdll.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       8A000 .text
+=== interface_result
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\interface_result.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    oleaut32.dll
+    kernel32.dll
+    ntdll.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       88000 .text
+=== interop_activate_instance
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\interop_activate_instance.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ole32.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    oleaut32.dll
+    kernel32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1B000 .rdata
+        7000 .reloc
+       87000 .text
+=== marshal_implement
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\marshal_implement.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    oleaut32.dll
+    combase.dll
+    ole32.dll
+    kernel32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       89000 .text
+=== result_error
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\result_error.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    oleaut32.dll
+    api-ms-win-core-winrt-error-l1-1-0.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    ntdll.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1B000 .rdata
+        7000 .reloc
+       87000 .text
+=== result_hresult
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\result_hresult.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    oleaut32.dll
+    api-ms-win-core-winrt-error-l1-1-0.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    ntdll.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       88000 .text
+=== result_ntstatus
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\result_ntstatus.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1A000 .rdata
+        7000 .reloc
+       86000 .text
+=== return_struct_win
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\return_struct_win.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    d2d1.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1A000 .rdata
+        7000 .reloc
+       86000 .text
+=== strings_bstr
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\strings_bstr.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    oleaut32.dll
+    kernel32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       89000 .text
+=== strings_hstring_builder
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\strings_hstring_builder.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    ntdll.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1B000 .rdata
+        7000 .reloc
+       87000 .text
+=== strings_hstring
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\strings_hstring.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    api-ms-win-core-winrt-string-l1-1-0.dll
+    kernel32.dll
+    ntdll.dll
+    oleaut32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1E000 .rdata
+        7000 .reloc
+       8D000 .text
+=== struct_size_struct_size
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\struct_size_struct_size.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1A000 .rdata
+        7000 .reloc
+       86000 .text
+=== structs_bstr
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\structs_bstr.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    oleaut32.dll
+    kernel32.dll
+    ntdll.dll
+    userenv.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1B000 .rdata
+        7000 .reloc
+       86000 .text
+=== structs_winrt
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\structs_winrt.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    userenv.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1B000 .rdata
+        7000 .reloc
+       86000 .text
+=== unions_win
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\unions_win.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1A000 .rdata
+        7000 .reloc
+       86000 .text
+=== variant_tests
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\variant_tests.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    ole32.dll
+    oleaut32.dll
+    combase.dll
+    propsys.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1E000 .rdata
+        7000 .reloc
+       8E000 .text
+=== weak_ref_count
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\weak_ref_count.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1A000 .rdata
+        7000 .reloc
+       86000 .text
+=== weak_weak
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\weak_weak.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    combase.dll
+    oleaut32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    ntdll.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       88000 .text
+=== win32_arrays_dxgi_adapter_desc1
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\win32_arrays_dxgi_adapter_desc1.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    userenv.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1A000 .rdata
+        7000 .reloc
+       86000 .text
+=== win32_arrays_xmllite
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\win32_arrays_xmllite.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    userenv.dll
+    oleaut32.dll
+    xmllite.dll
+    ole32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       89000 .text
+=== win32_win32
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\win32_win32.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    ntdll.dll
+    dxgi.dll
+    oleaut32.dll
+    api-ms-win-gaming-expandedresources-l1-1-0.dll
+    urlmon.dll
+    dbghelp.dll
+    d3dcompiler_47.dll
+    ole32.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1D000 .rdata
+        7000 .reloc
+       89000 .text
+=== win32_winsock
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\win32_winsock.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    ntdll.dll
+    ws2_32.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1B000 .rdata
+        7000 .reloc
+       86000 .text
+=== winrt_async
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\winrt_async.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    api-ms-win-core-winrt-l1-1-0.dll
+    combase.dll
+    oleaut32.dll
+    kernel32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       89000 .text
+=== winrt_cast
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\winrt_cast.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    oleaut32.dll
+    kernel32.dll
+    ntdll.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       88000 .text
+=== winrt_collections
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\winrt_collections.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    oleaut32.dll
+    kernel32.dll
+    ntdll.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1D000 .rdata
+        7000 .reloc
+       8B000 .text
+=== winrt_delegates
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\winrt_delegates.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    oleaut32.dll
+    kernel32.dll
+    ntdll.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1F000 .rdata
+        7000 .reloc
+       90000 .text
+=== winrt_error
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\winrt_error.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    oleaut32.dll
+    ntdll.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    combase.dll
+    api-ms-win-core-winrt-error-l1-1-0.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1D000 .rdata
+        7000 .reloc
+       89000 .text
+=== winrt_generic_guids
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\winrt_generic_guids.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    oleaut32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       89000 .text
+=== winrt_object
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\winrt_object.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    oleaut32.dll
+    kernel32.dll
+    ntdll.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       88000 .text
+=== winrt_send_sync
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\winrt_send_sync.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    combase.dll
+    oleaut32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1F000 .rdata
+        7000 .reloc
+       90000 .text
+=== winrt_uri
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\winrt_uri.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    oleaut32.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       89000 .text
+=== winrt_xml
+
+             14C machine (x86)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x86\winrt_xml.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    oleaut32.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+       88000 .text
+

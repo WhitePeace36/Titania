@@ -1,0 +1,40 @@
+#oracle v2 suite=q1440prc27b ptr=8 groups=2
+q1440.nt.another_parent.INHERIT_HANDLES.only_in_the_caller	OK	0x00000000	-	 in_the_caller=1 in_the_parent=0 NtCreateUserProcess=C000000D exit=0
+q1440.nt.another_parent.INHERIT_HANDLES.only_in_the_parent	OK	0x00000000	-	 in_the_caller=0 in_the_parent=1 NtCreateUserProcess=0 exit=6B
+q1440.nt.another_parent.INHERIT_HANDLES.in_both	OK	0x00000000	-	 in_the_caller=1 in_the_parent=1 NtCreateUserProcess=0 exit=6B
+q1440.nt.another_parent.INHERIT_HANDLES.in_none	OK	0x00000000	-	 in_the_caller=0 in_the_parent=0 NtCreateUserProcess=C000000D exit=0
+q1440.nt.another_parent.INHERIT_HANDLES.in_the_parent_not_inheritable	OK	0x00000000	-	 in_the_caller=0 in_the_parent=1 NtCreateUserProcess=C000000D exit=0
+q1440.nt.another_parent.INHERIT_HANDLES.no_list	OK	0x00000000	-	 NtCreateUserProcess=0 exit=6B
+q1440.nt.another_parent.flags_0.only_in_the_caller	OK	0x00000000	-	 in_the_caller=1 in_the_parent=0 NtCreateUserProcess=C000000D exit=0
+q1440.nt.another_parent.flags_0.only_in_the_parent	OK	0x00000000	-	 in_the_caller=0 in_the_parent=1 NtCreateUserProcess=C000000D exit=0
+q1440.nt.another_parent.flags_0.in_both	OK	0x00000000	-	 in_the_caller=0 in_the_parent=0 NtCreateUserProcess=C000000D exit=0
+q1440.nt.another_parent.flags_0.in_none	OK	0x00000000	-	 in_the_caller=0 in_the_parent=0 NtCreateUserProcess=C000000D exit=0
+q1440.nt.another_parent.flags_0.in_the_parent_not_inheritable	OK	0x00000000	-	 in_the_caller=0 in_the_parent=1 NtCreateUserProcess=C000000D exit=0
+q1440.nt.another_parent.flags_0.no_list	OK	0x00000000	-	 NtCreateUserProcess=0 exit=6B
+q1440.nt.no_parent_named.INHERIT_HANDLES.only_in_the_caller	OK	0x00000000	-	 in_the_caller=1 in_the_parent=0 NtCreateUserProcess=0 exit=6B
+q1440.nt.no_parent_named.INHERIT_HANDLES.only_in_the_parent	OK	0x00000000	-	 in_the_caller=0 in_the_parent=1 NtCreateUserProcess=C000000D exit=0
+q1440.nt.no_parent_named.INHERIT_HANDLES.in_both	OK	0x00000000	-	 in_the_caller=1 in_the_parent=1 NtCreateUserProcess=0 exit=6B
+q1440.nt.no_parent_named.INHERIT_HANDLES.in_none	OK	0x00000000	-	 in_the_caller=0 in_the_parent=0 NtCreateUserProcess=C000000D exit=0
+q1440.nt.no_parent_named.INHERIT_HANDLES.in_the_parent_not_inheritable	OK	0x00000000	-	 in_the_caller=0 in_the_parent=1 NtCreateUserProcess=C000000D exit=0
+q1440.nt.no_parent_named.INHERIT_HANDLES.no_list	OK	0x00000000	-	 NtCreateUserProcess=0 exit=6B
+q1440.nt.command_line_of_20_bytes	OK	0x00000000	-	 RtlCreateProcessParametersEx=0 NtCreateUserProcess=0 exit=6B
+q1440.nt.command_line_of_60000_bytes	OK	0x00000000	-	 RtlCreateProcessParametersEx=0 NtCreateUserProcess=0 exit=DEAD
+q1440.nt.command_line_of_65000_bytes	OK	0x00000000	-	 RtlCreateProcessParametersEx=0 NtCreateUserProcess=0 exit=DEAD
+q1440.nt.command_line_of_65530_bytes	OK	0x00000000	-	 RtlCreateProcessParametersEx=0 NtCreateUserProcess=0 exit=DEAD
+q1440.nt.command_line_of_65532_bytes	OK	0x00000000	-	 RtlCreateProcessParametersEx=0 NtCreateUserProcess=0 exit=DEAD
+q1440.nt.command_line_of_65534_bytes	OK	0x00000000	-	 RtlCreateProcessParametersEx=0 NtCreateUserProcess=C000000D exit=0
+q1440.nt.command_line_of_65533_bytes	OK	0x00000000	-	 RtlCreateProcessParametersEx=0 NtCreateUserProcess=C000000D exit=0
+q1440.nt.end	INFO	-	-	starts=1
+q1440.exit.terminated_in_DLL_THREAD_DETACH.ExitProcess	OK	0x00000000	-	 exit=DEAD BY FORCE; NOT_WITHIN_4_S
+q1440.exit.terminated_in_DLL_THREAD_DETACH.TerminateProcess	OK	0x00000000	-	 exit=52; at_once
+q1440.exit.terminated_in_DLL_THREAD_DETACH.FreeLibrary_and_return_from_main	OK	0x00000000	-	 exit=DEAD BY FORCE; NOT_WITHIN_4_S
+q1440.exit.terminated_in_DLL_THREAD_ATTACH.ExitProcess	OK	0x00000000	-	 exit=DEAD BY FORCE; NOT_WITHIN_4_S
+q1440.exit.terminated_in_DLL_THREAD_ATTACH.TerminateProcess	OK	0x00000000	-	 exit=52; at_once
+q1440.exit.terminated_in_DLL_THREAD_ATTACH.FreeLibrary_and_return_from_main	OK	0x00000000	-	 exit=DEAD BY FORCE; NOT_WITHIN_4_S
+q1440.exit.stays_in_DLL_THREAD_DETACH.ExitProcess	OK	0x00000000	-	 exit=DEAD BY FORCE; NOT_WITHIN_4_S
+q1440.exit.stays_in_DLL_THREAD_DETACH.TerminateProcess	OK	0x00000000	-	 exit=52; at_once
+q1440.exit.stays_in_DLL_THREAD_DETACH.FreeLibrary_and_return_from_main	OK	0x00000000	-	 exit=DEAD BY FORCE; NOT_WITHIN_4_S
+q1440.exit.stays_in_DLL_THREAD_ATTACH.ExitProcess	OK	0x00000000	-	 exit=DEAD BY FORCE; NOT_WITHIN_4_S
+q1440.exit.stays_in_DLL_THREAD_ATTACH.TerminateProcess	OK	0x00000000	-	 exit=52; at_once
+q1440.exit.stays_in_DLL_THREAD_ATTACH.FreeLibrary_and_return_from_main	OK	0x00000000	-	 exit=DEAD BY FORCE; NOT_WITHIN_4_S
+q1440.exit.end	INFO	-	-	starts=1

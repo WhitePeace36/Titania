@@ -1,0 +1,60 @@
+#oracle v2 suite=q1440ovl2 ptr=4 groups=1
+q1440.ovl.folder.WriteFile.event_set	OK	0x00000000	-	0/1 bytes=0 Internal=103 High=mark event=reset | GetOverlappedResult STANDS STILL Internal=103 event=reset
+q1440.ovl.number_1440h.ReadFile.no_event	OK	0x00000000	-	0/6 bytes=0 Internal=103 High=mark | GetOverlappedResult=0/6 bytes=5555 Internal=103
+q1440.ovl.number_1440h.ReadFile.event_reset	OK	0x00000000	-	0/6 bytes=0 Internal=103 High=mark event=reset | GetOverlappedResult STANDS STILL Internal=103 event=reset
+q1440.ovl.number_1440h.ReadFile.event_set	OK	0x00000000	-	0/6 bytes=0 Internal=103 High=mark event=set | GetOverlappedResult=1/0 bytes=12345679 Internal=103 event=set
+q1440.ovl.number_1440h.WriteFile.no_event	OK	0x00000000	-	0/6 bytes=0 Internal=103 High=mark | GetOverlappedResult=0/6 bytes=5555 Internal=103
+q1440.ovl.number_1440h.WriteFile.event_reset	OK	0x00000000	-	0/6 bytes=0 Internal=103 High=mark event=reset | GetOverlappedResult STANDS STILL Internal=103 event=reset
+q1440.ovl.number_1440h.WriteFile.event_set	OK	0x00000000	-	0/6 bytes=0 Internal=103 High=mark event=set | GetOverlappedResult=1/0 bytes=12345679 Internal=103 event=set
+q1440.ovl.number_1440h.ReadFileEx.no_event	OK	0x00000000	-	0/6 Internal=mark High=mark routine not called Internal then 12345678 | GetOverlappedResult=1/0 bytes=12345679 Internal=mark
+q1440.ovl.number_1440h.ReadFileEx.event_reset	OK	0x00000000	-	0/6 Internal=mark High=mark event=reset routine not called Internal then 12345678 | GetOverlappedResult=1/0 bytes=12345679 Internal=mark event=reset
+q1440.ovl.number_1440h.ReadFileEx.event_set	OK	0x00000000	-	0/6 Internal=mark High=mark event=set routine not called Internal then 12345678 | GetOverlappedResult=1/0 bytes=12345679 Internal=mark event=set
+q1440.ovl.event_handle.ReadFile.no_event	OK	0x00000000	-	0/6 bytes=0 Internal=103 High=mark | GetOverlappedResult STANDS STILL Internal=103
+q1440.ovl.event_handle.ReadFile.event_reset	OK	0x00000000	-	0/6 bytes=0 Internal=103 High=mark event=reset | GetOverlappedResult STANDS STILL Internal=103 event=reset
+q1440.ovl.event_handle.ReadFile.event_set	OK	0x00000000	-	0/6 bytes=0 Internal=103 High=mark event=set | GetOverlappedResult=1/0 bytes=12345679 Internal=103 event=set
+q1440.ovl.event_handle.WriteFile.no_event	OK	0x00000000	-	0/6 bytes=0 Internal=103 High=mark | GetOverlappedResult STANDS STILL Internal=103
+q1440.ovl.event_handle.WriteFile.event_reset	OK	0x00000000	-	0/6 bytes=0 Internal=103 High=mark event=reset | GetOverlappedResult STANDS STILL Internal=103 event=reset
+q1440.ovl.event_handle.WriteFile.event_set	OK	0x00000000	-	0/6 bytes=0 Internal=103 High=mark event=set | GetOverlappedResult=1/0 bytes=12345679 Internal=103 event=set
+q1440.ovl.event_handle.ReadFileEx.no_event	OK	0x00000000	-	0/6 Internal=mark High=mark routine not called Internal then 12345678 | GetOverlappedResult=1/0 bytes=12345679 Internal=mark
+q1440.ovl.event_handle.ReadFileEx.event_reset	OK	0x00000000	-	0/6 Internal=mark High=mark event=reset routine not called Internal then 12345678 | GetOverlappedResult=1/0 bytes=12345679 Internal=mark event=reset
+q1440.ovl.event_handle.ReadFileEx.event_set	OK	0x00000000	-	0/6 Internal=mark High=mark event=set routine not called Internal then 12345678 | GetOverlappedResult=1/0 bytes=12345679 Internal=mark event=set
+q1440.ovl.NULL.ReadFile.no_event	OK	0x00000000	-	0/6 bytes=0 Internal=103 High=mark | GetOverlappedResult=0/6 bytes=5555 Internal=103
+q1440.ovl.NULL.ReadFile.event_reset	OK	0x00000000	-	0/6 bytes=0 Internal=103 High=mark event=reset | GetOverlappedResult STANDS STILL Internal=103 event=reset
+q1440.ovl.NULL.ReadFile.event_set	OK	0x00000000	-	0/6 bytes=0 Internal=103 High=mark event=set | GetOverlappedResult=1/0 bytes=12345679 Internal=103 event=set
+q1440.ovl.minus_1.ReadFile.no_event	OK	0x00000000	-	0/6 bytes=0 Internal=103 High=mark | GetOverlappedResult STANDS STILL Internal=103
+q1440.ovl.minus_1.ReadFile.event_reset	OK	0x00000000	-	0/6 bytes=0 Internal=103 High=mark event=reset | GetOverlappedResult STANDS STILL Internal=103 event=reset
+q1440.ovl.minus_1.ReadFile.event_set	OK	0x00000000	-	0/6 bytes=0 Internal=103 High=mark event=set | GetOverlappedResult=1/0 bytes=12345679 Internal=103 event=set
+q1440.ovl.write_only.ReadFile.no_event	OK	0x00000000	-	0/5 bytes=0 Internal=103 High=mark | GetOverlappedResult=1/0 bytes=12345679 Internal=103
+q1440.ovl.write_only.ReadFile.event_reset	OK	0x00000000	-	0/5 bytes=0 Internal=103 High=mark event=reset | GetOverlappedResult STANDS STILL Internal=103 event=reset
+q1440.ovl.write_only.ReadFile.event_set	OK	0x00000000	-	0/5 bytes=0 Internal=103 High=mark event=set | GetOverlappedResult=1/0 bytes=12345679 Internal=103 event=set
+q1440.ovl.write_only.ReadFileEx.no_event	OK	0x00000000	-	0/5 Internal=mark High=mark routine not called Internal then 12345678 | GetOverlappedResult=1/0 bytes=12345679 Internal=mark
+q1440.ovl.write_only.ReadFileEx.event_reset	OK	0x00000000	-	0/5 Internal=mark High=mark event=reset routine not called Internal then 12345678 | GetOverlappedResult=1/0 bytes=12345679 Internal=mark event=reset
+q1440.ovl.write_only.ReadFileEx.event_set	OK	0x00000000	-	0/5 Internal=mark High=mark event=set routine not called Internal then 12345678 | GetOverlappedResult=1/0 bytes=12345679 Internal=mark event=set
+q1440.ovl.across_the_end.ReadFile.no_event	OK	0x00000000	-	0/997 bytes=0 (Internal not looked at) | GetOverlappedResult=1/0 bytes=A Internal=0
+q1440.ovl.across_the_end.ReadFile.event_reset	OK	0x00000000	-	0/997 bytes=0 (Internal not looked at) | GetOverlappedResult=1/0 bytes=A Internal=0 event=set
+q1440.ovl.across_the_end.ReadFile.event_set	OK	0x00000000	-	0/997 bytes=0 (Internal not looked at) | GetOverlappedResult=1/0 bytes=A Internal=0 event=set
+q1440.ovl.at_the_end.ReadFile.no_event	OK	0x00000000	-	0/997 bytes=0 (Internal not looked at) | GetOverlappedResult=0/38 bytes=0 Internal=C0000011
+q1440.ovl.at_the_end.ReadFile.event_reset	OK	0x00000000	-	0/997 bytes=0 (Internal not looked at) | GetOverlappedResult=0/38 bytes=0 Internal=C0000011 event=set
+q1440.ovl.at_the_end.ReadFile.event_set	OK	0x00000000	-	0/997 bytes=0 (Internal not looked at) | GetOverlappedResult=0/38 bytes=0 Internal=C0000011 event=set
+q1440.ovl.behind_the_end.ReadFile.no_event	OK	0x00000000	-	0/997 bytes=0 (Internal not looked at) | GetOverlappedResult=0/38 bytes=0 Internal=C0000011
+q1440.ovl.behind_the_end.ReadFile.event_reset	OK	0x00000000	-	0/997 bytes=0 (Internal not looked at) | GetOverlappedResult=0/38 bytes=0 Internal=C0000011 event=set
+q1440.ovl.behind_the_end.ReadFile.event_set	OK	0x00000000	-	0/997 bytes=0 (Internal not looked at) | GetOverlappedResult=0/38 bytes=0 Internal=C0000011 event=set
+q1440.ovl.across_the_end.ReadFileEx.no_event	OK	0x00000000	-	1/0 (Internal not looked at) routine 1 times: error 0 bytes 10 Internal then 0 | GetOverlappedResult=1/0 bytes=A Internal=0
+q1440.ovl.across_the_end.ReadFileEx.event_reset	OK	0x00000000	-	1/0 (Internal not looked at) routine 1 times: error 0 bytes 10 Internal then 0 | GetOverlappedResult=1/0 bytes=A Internal=0 event=reset
+q1440.ovl.across_the_end.ReadFileEx.event_set	OK	0x00000000	-	1/0 (Internal not looked at) routine 1 times: error 0 bytes 10 Internal then 0 | GetOverlappedResult=1/0 bytes=A Internal=0 event=set
+q1440.ovl.behind_the_end.ReadFileEx.no_event	OK	0x00000000	-	1/0 (Internal not looked at) routine 1 times: error 38 bytes 0 Internal then C0000011 | GetOverlappedResult=0/38 bytes=0 Internal=C0000011
+q1440.ovl.behind_the_end.ReadFileEx.event_reset	OK	0x00000000	-	1/0 (Internal not looked at) routine 1 times: error 38 bytes 0 Internal then C0000011 | GetOverlappedResult=0/38 bytes=0 Internal=C0000011 event=reset
+q1440.ovl.behind_the_end.ReadFileEx.event_set	OK	0x00000000	-	1/0 (Internal not looked at) routine 1 times: error 38 bytes 0 Internal then C0000011 | GetOverlappedResult=0/38 bytes=0 Internal=C0000011 event=set
+q1440.ovl.length_0.ReadFile.no_event	OK	0x00000000	-	0/997 bytes=0 (Internal not looked at) | GetOverlappedResult=1/0 bytes=0 Internal=0
+q1440.ovl.length_0.ReadFile.event_reset	OK	0x00000000	-	0/997 bytes=0 (Internal not looked at) | GetOverlappedResult=1/0 bytes=0 Internal=0 event=set
+q1440.ovl.length_0.ReadFile.event_set	OK	0x00000000	-	0/997 bytes=0 (Internal not looked at) | GetOverlappedResult=1/0 bytes=0 Internal=0 event=set
+q1440.ovl.length_0.behind_the_end.ReadFile.no_event	OK	0x00000000	-	0/997 bytes=0 (Internal not looked at) | GetOverlappedResult=1/0 bytes=0 Internal=0
+q1440.ovl.length_0.behind_the_end.ReadFile.event_reset	OK	0x00000000	-	0/997 bytes=0 (Internal not looked at) | GetOverlappedResult=1/0 bytes=0 Internal=0 event=set
+q1440.ovl.length_0.behind_the_end.ReadFile.event_set	OK	0x00000000	-	0/997 bytes=0 (Internal not looked at) | GetOverlappedResult=1/0 bytes=0 Internal=0 event=set
+q1440.ovl.closed_pipe.ReadFile.no_event	OK	0x00000000	-	0/109 bytes=0 Internal=103 High=mark | GetOverlappedResult STANDS STILL Internal=103
+q1440.ovl.closed_pipe.ReadFile.event_reset	OK	0x00000000	-	0/109 bytes=0 Internal=103 High=mark event=reset | GetOverlappedResult STANDS STILL Internal=103 event=reset
+q1440.ovl.closed_pipe.ReadFile.event_set	OK	0x00000000	-	0/109 bytes=0 Internal=103 High=mark event=reset | GetOverlappedResult STANDS STILL Internal=103 event=reset
+q1440.ovl.closed_pipe.WriteFile.no_event	OK	0x00000000	-	0/232 bytes=0 Internal=103 High=mark | GetOverlappedResult STANDS STILL Internal=103
+q1440.ovl.closed_pipe.WriteFile.event_reset	OK	0x00000000	-	0/232 bytes=0 Internal=103 High=mark event=reset | GetOverlappedResult STANDS STILL Internal=103 event=reset
+q1440.ovl.closed_pipe.WriteFile.event_set	OK	0x00000000	-	0/232 bytes=0 Internal=103 High=mark event=reset | GetOverlappedResult STANDS STILL Internal=103 event=reset
+q1440.ovl.end	INFO	-	-	starts=18

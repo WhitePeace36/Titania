@@ -1,0 +1,284 @@
+#oracle v2 suite=q1440sys ptr=4 groups=10
+q1440.sys_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.sys_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.sys_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.sys_env.end	INFO	-	-	starts=1
+q1440.dwburst.wave_1392.first_128.later_128.round0	OK	1	kept	added=1 of 60 requests=3 log=36/0:1r;0/0:0r;waits; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.wave_1392.first_128.later_128.round1	OK	1	kept	added=1 of 60 requests=3 log=36/0:1r;0/0:0r;waits; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.wave_1392.first_128.later_128.round2	OK	1	kept	added=1 of 60 requests=3 log=36/0:1r;0/0:0r;waits; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.wave_1392.first_4096.later_128.round0	OK	1	kept	added=1 of 60 requests=3 log=36/0:1r;0/0:0r;waits; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.wave_1392.first_4096.later_128.round1	OK	1	kept	added=1 of 60 requests=3 log=36/0:1r;0/0:0r;waits; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.wave_1392.first_4096.later_128.round2	OK	1	kept	added=1 of 60 requests=3 log=36/0:1r;0/0:0r;waits; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.first_4096.later_4096	OK	1	kept	added=60 of 60 requests=2 log=36/0:1r;2124/0:59r; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.first_128.later_4096	OK	1	kept	added=1 of 60 requests=3 log=36/0:1r;0/0:0r;waits; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.first_65536.later_128	OK	1	kept	added=1 of 60 requests=3 log=36/0:1r;0/0:0r;waits; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.wave_1392.first_128.later_128.wait_100ms	OK	1	kept	added=1 of 60 requests=3 log=36/0:1r;0/0:0r;waits; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.wave_1392.first_4096.later_128.wait_100ms	OK	1	kept	added=1 of 60 requests=3 log=36/0:1r;0/0:0r;waits; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.4_files.first_128.later_128	OK	1	kept	added=4 of 4 requests=2 log=36/0:1=item_000.txt,1r;108/0:1=item_001.txt,1=item_002.txt,1=item_003.txt,3r; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.5_files.first_128.later_128	OK	1	kept	added=1 of 5 requests=3 log=36/0:1=item_000.txt,1r;0/0:0r;waits; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.6_files.first_4096.later_128	OK	1	kept	added=1 of 6 requests=3 log=36/0:1=item_000.txt,1r;0/0:0r;waits; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.kept_180.second_16	OK	1	kept	added=1 of 6 requests=3 log=36/0:1=item_000.txt,1r;0/0:0r;waits; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.kept_180.second_36	OK	1	kept	added=1 of 6 requests=3 log=36/0:1=item_000.txt,1r;0/0:0r;waits; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.kept_180.second_64	OK	1	kept	added=1 of 6 requests=3 log=36/0:1=item_000.txt,1r;0/0:0r;waits; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.kept_180.second_176	OK	1	kept	added=1 of 6 requests=3 log=36/0:1=item_000.txt,1r;0/0:0r;waits; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.kept_180.second_180	OK	1	kept	added=6 of 6 requests=2 log=36/0:1=item_000.txt,1r;180/0:1=item_001.txt,1=item_002.txt,1=item_003.txt,1=item_004.txt,1=item_005.txt,5r; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.kept_180.second_4096	OK	1	kept	added=6 of 6 requests=2 log=36/0:1=item_000.txt,1r;180/0:1=item_001.txt,1=item_002.txt,1=item_003.txt,1=item_004.txt,1=item_005.txt,5r; then_4096_and_new_file:22/0:1r;
+q1440.dwburst.end	INFO	-	-	starts=1
+q1440.dwrename.first_request.rename.16	OK	1	kept	0/0:0r;waits;
+q1440.dwrename.first_request.rename.36	OK	1	kept	0/0:0r;waits;
+q1440.dwrename.first_request.rename.52	OK	1	kept	0/0:0r;waits;
+q1440.dwrename.first_request.rename.64	OK	1	kept	0/0:0r;waits;
+q1440.dwrename.first_request.rename.71	OK	1	kept	0/0:0r;waits;
+q1440.dwrename.first_request.rename.72	OK	1	kept	72/0:4=item_000.txt,5=item_001.txt,2r;waits;
+q1440.dwrename.first_request.rename.104	OK	1	kept	72/0:4=item_000.txt,5=item_001.txt,2r;waits;
+q1440.dwrename.first_request.rename.128	OK	1	kept	72/0:4=item_000.txt,5=item_001.txt,2r;waits;
+q1440.dwrename.first_request.rename.256	OK	1	kept	72/0:4=item_000.txt,5=item_001.txt,2r;waits;
+q1440.dwrename.first_request.rename.4096	OK	1	kept	72/0:4=item_000.txt,5=item_001.txt,2r;waits;
+q1440.dwrename.first_request.replace.16	OK	1	kept	0/0:0r;0/0:0r;waits;
+q1440.dwrename.first_request.replace.36	OK	1	kept	36/0:2=item_001.txt,1r;0/0:0r;waits;
+q1440.dwrename.first_request.replace.52	OK	1	kept	36/0:2=item_001.txt,1r;0/0:0r;waits;
+q1440.dwrename.first_request.replace.64	OK	1	kept	36/0:2=item_001.txt,1r;0/0:0r;waits;
+q1440.dwrename.first_request.replace.71	OK	1	kept	36/0:2=item_001.txt,1r;0/0:0r;waits;
+q1440.dwrename.first_request.replace.72	OK	1	kept	36/0:2=item_001.txt,1r;72/0:4=item_000.txt,5=item_001.txt,2r;waits;
+q1440.dwrename.first_request.replace.104	OK	1	kept	36/0:2=item_001.txt,1r;72/0:4=item_000.txt,5=item_001.txt,2r;waits;
+q1440.dwrename.first_request.replace.128	OK	1	kept	36/0:2=item_001.txt,1r;72/0:4=item_000.txt,5=item_001.txt,2r;waits;
+q1440.dwrename.first_request.replace.256	OK	1	kept	36/0:2=item_001.txt,1r;72/0:4=item_000.txt,5=item_001.txt,2r;waits;
+q1440.dwrename.first_request.replace.4096	OK	1	kept	36/0:2=item_001.txt,1r;72/0:4=item_000.txt,5=item_001.txt,2r;waits;
+q1440.dwrename.first_request.rename_20_characters.16	OK	1	kept	0/0:0r;waits;
+q1440.dwrename.first_request.rename_20_characters.36	OK	1	kept	0/0:0r;waits;
+q1440.dwrename.first_request.rename_20_characters.52	OK	1	kept	0/0:0r;waits;
+q1440.dwrename.first_request.rename_20_characters.64	OK	1	kept	0/0:0r;waits;
+q1440.dwrename.first_request.rename_20_characters.71	OK	1	kept	0/0:0r;waits;
+q1440.dwrename.first_request.rename_20_characters.72	OK	1	kept	0/0:0r;waits;
+q1440.dwrename.first_request.rename_20_characters.104	OK	1	kept	104/0:4=old_name_20_char.txt,5=new_name_20_char.txt,2r;waits;
+q1440.dwrename.first_request.rename_20_characters.128	OK	1	kept	104/0:4=old_name_20_char.txt,5=new_name_20_char.txt,2r;waits;
+q1440.dwrename.first_request.rename_20_characters.256	OK	1	kept	104/0:4=old_name_20_char.txt,5=new_name_20_char.txt,2r;waits;
+q1440.dwrename.first_request.rename_20_characters.4096	OK	1	kept	104/0:4=old_name_20_char.txt,5=new_name_20_char.txt,2r;waits;
+q1440.dwrename.first_request.to_other_folder.16	OK	1	kept	0/0:0r;waits;
+q1440.dwrename.first_request.to_other_folder.36	OK	1	kept	36/0:2=item_000.txt,1r;waits;
+q1440.dwrename.first_request.to_other_folder.52	OK	1	kept	36/0:2=item_000.txt,1r;waits;
+q1440.dwrename.first_request.to_other_folder.64	OK	1	kept	36/0:2=item_000.txt,1r;waits;
+q1440.dwrename.first_request.to_other_folder.71	OK	1	kept	36/0:2=item_000.txt,1r;waits;
+q1440.dwrename.first_request.to_other_folder.72	OK	1	kept	36/0:2=item_000.txt,1r;waits;
+q1440.dwrename.first_request.to_other_folder.104	OK	1	kept	36/0:2=item_000.txt,1r;waits;
+q1440.dwrename.first_request.to_other_folder.128	OK	1	kept	36/0:2=item_000.txt,1r;waits;
+q1440.dwrename.first_request.to_other_folder.256	OK	1	kept	36/0:2=item_000.txt,1r;waits;
+q1440.dwrename.first_request.to_other_folder.4096	OK	1	kept	36/0:2=item_000.txt,1r;waits;
+q1440.dwrename.first_request.delete_and_create.16	OK	1	kept	0/0:0r;0/0:0r;waits;
+q1440.dwrename.first_request.delete_and_create.36	OK	1	kept	36/0:2=item_000.txt,1r;36/0:1=item_001.txt,1r;waits;
+q1440.dwrename.first_request.delete_and_create.52	OK	1	kept	36/0:2=item_000.txt,1r;36/0:1=item_001.txt,1r;waits;
+q1440.dwrename.first_request.delete_and_create.64	OK	1	kept	36/0:2=item_000.txt,1r;36/0:1=item_001.txt,1r;waits;
+q1440.dwrename.first_request.delete_and_create.71	OK	1	kept	36/0:2=item_000.txt,1r;36/0:1=item_001.txt,1r;waits;
+q1440.dwrename.first_request.delete_and_create.72	OK	1	kept	36/0:2=item_000.txt,1r;36/0:1=item_001.txt,1r;waits;
+q1440.dwrename.first_request.delete_and_create.104	OK	1	kept	36/0:2=item_000.txt,1r;36/0:1=item_001.txt,1r;waits;
+q1440.dwrename.first_request.delete_and_create.128	OK	1	kept	36/0:2=item_000.txt,1r;36/0:1=item_001.txt,1r;waits;
+q1440.dwrename.first_request.delete_and_create.256	OK	1	kept	36/0:2=item_000.txt,1r;36/0:1=item_001.txt,1r;waits;
+q1440.dwrename.first_request.delete_and_create.4096	OK	1	kept	36/0:2=item_000.txt,1r;36/0:1=item_001.txt,1r;waits;
+q1440.dwrename.after_4096.rename.36	OK	1	kept	14/0:1=z,1r; | 0/0:0r;waits;
+q1440.dwrename.after_4096.rename.64	OK	1	kept	14/0:1=z,1r; | 0/0:0r;waits;
+q1440.dwrename.after_4096.rename.128	OK	1	kept	14/0:1=z,1r; | 72/0:4=item_000.txt,5=item_001.txt,2r;waits;
+q1440.dwrename.after_4096.replace.36	OK	1	kept	14/0:1=z,1r; | 36/0:2=item_001.txt,1r;0/0:0r;waits;
+q1440.dwrename.after_4096.replace.64	OK	1	kept	14/0:1=z,1r; | 36/0:2=item_001.txt,1r;0/0:0r;waits;
+q1440.dwrename.after_4096.replace.128	OK	1	kept	14/0:1=z,1r; | 36/0:2=item_001.txt,1r;72/0:4=item_000.txt,5=item_001.txt,2r;waits;
+q1440.dwrename.after_4096.rename_20_characters.36	OK	1	kept	14/0:1=z,1r; | 0/0:0r;waits;
+q1440.dwrename.after_4096.rename_20_characters.64	OK	1	kept	14/0:1=z,1r; | 0/0:0r;waits;
+q1440.dwrename.after_4096.rename_20_characters.128	OK	1	kept	14/0:1=z,1r; | 104/0:4=old_name_20_char.txt,5=new_name_20_char.txt,2r;waits;
+q1440.dwrename.after_4096.to_other_folder.36	OK	1	kept	14/0:1=z,1r; | 36/0:2=item_000.txt,1r;waits;
+q1440.dwrename.after_4096.to_other_folder.64	OK	1	kept	14/0:1=z,1r; | 36/0:2=item_000.txt,1r;waits;
+q1440.dwrename.after_4096.to_other_folder.128	OK	1	kept	14/0:1=z,1r; | 36/0:2=item_000.txt,1r;waits;
+q1440.dwrename.after_4096.delete_and_create.36	OK	1	kept	14/0:1=z,1r; | 36/0:2=item_000.txt,1r;36/0:1=item_001.txt,1r;waits;
+q1440.dwrename.after_4096.delete_and_create.64	OK	1	kept	14/0:1=z,1r; | 36/0:2=item_000.txt,1r;36/0:1=item_001.txt,1r;waits;
+q1440.dwrename.after_4096.delete_and_create.128	OK	1	kept	14/0:1=z,1r; | 36/0:2=item_000.txt,1r;36/0:1=item_001.txt,1r;waits;
+q1440.dwrename.end	INFO	-	-	starts=1
+q1440.envdup.inplace.query	OK	1	kept	before=TTA=1|TTD=4|TTD=5|TTF=6|+others after=TTA=1|TTD=4|TTD=5|TTF=6|+others then_TTD=1:4
+q1440.envdup.inplace.set	OK	1	kept	before=TTA=1|TTD=4|TTD=5|TTF=6|+others after=TTA=1|TTD=9|TTD=5|TTF=6|+others then_TTD=1:9
+q1440.envdup.inplace.set_longer	OK	1	kept	before=TTA=1|TTD=4|TTD=5|TTF=6|+others after=TTA=1|TTD=longer|TTD=5|TTF=6|+others then_TTD=6:longer
+q1440.envdup.inplace.delete	OK	1	kept	before=TTA=1|TTD=4|TTD=5|TTF=6|+others after=TTA=1|TTD=5|TTF=6|+others then_TTD=1:5
+q1440.envdup.inplace.delete_twice	OK	1	kept	before=TTA=1|TTD=4|TTD=5|TTF=6|+others after=TTA=1|TTF=6|+others then_TTD=0:
+q1440.envdup.inplace.delete_three_times	OK	1	kept	before=TTA=1|TTD=4|TTD=5|TTF=6|+others after=TTA=1|TTF=6|+others then_TTD=0:
+q1440.envdup.inplace.RtlSet_delete	OK	0	kept	before=TTA=1|TTD=4|TTD=5|TTF=6|+others after=TTA=1|TTD=5|TTF=6|+others then_TTD=1:5
+q1440.envdup.inplace.set_new	OK	1	kept	before=TTA=1|TTD=4|TTD=5|TTF=6|+others after=TTA=1|TTC=7|TTD=4|TTD=5|TTF=6|+others then_TTD=1:4
+q1440.envdup.own_heap.query	OK	1	kept	before=TTA=1|TTD=4|TTD=5|TTE=6| after=TTA=1|TTD=4|TTD=5|TTE=6| then_TTD=1:4
+q1440.envdup.own_heap.set	OK	1	kept	before=TTA=1|TTD=4|TTD=5|TTE=6| after=TTA=1|TTD=9|TTD=5|TTE=6| then_TTD=1:9
+q1440.envdup.own_heap.set_longer	OK	1	kept	before=TTA=1|TTD=4|TTD=5|TTE=6| after=TTA=1|TTD=longer|TTD=5|TTE=6| then_TTD=6:longer
+q1440.envdup.own_heap.delete	OK	1	kept	before=TTA=1|TTD=4|TTD=5|TTE=6| after=TTA=1|TTD=5|TTE=6| then_TTD=1:5
+q1440.envdup.own_heap.delete_twice	OK	1	kept	before=TTA=1|TTD=4|TTD=5|TTE=6| after=TTA=1|TTE=6| then_TTD=0:
+q1440.envdup.own_heap.delete_three_times	OK	1	kept	before=TTA=1|TTD=4|TTD=5|TTE=6| after=TTA=1|TTE=6| then_TTD=0:
+q1440.envdup.own_heap.RtlSet_delete	OK	0	kept	before=TTA=1|TTD=4|TTD=5|TTE=6| after=TTA=1|TTD=5|TTE=6| then_TTD=1:5
+q1440.envdup.own_heap.set_new	OK	1	kept	before=TTA=1|TTD=4|TTD=5|TTE=6| after=TTA=1|TTC=7|TTD=4|TTD=5|TTE=6| then_TTD=1:4
+q1440.envdup.own_heap_apart.query	OK	1	kept	before=TTA=1|TTD=4|TTB=2|TTE=6|+others after=TTA=1|TTD=4|TTB=2|TTE=6|+others then_TTD=1:4
+q1440.envdup.own_heap_apart.set	OK	1	kept	before=TTA=1|TTD=4|TTB=2|TTE=6|+others after=TTA=1|TTD=9|TTB=2|TTE=6|+others then_TTD=1:9
+q1440.envdup.own_heap_apart.set_longer	OK	1	kept	before=TTA=1|TTD=4|TTB=2|TTE=6|+others after=TTA=1|TTD=longer|TTB=2|TTE=6|+others then_TTD=6:longer
+q1440.envdup.own_heap_apart.delete	OK	1	kept	before=TTA=1|TTD=4|TTB=2|TTE=6|+others after=TTA=1|TTB=2|TTE=6|+others then_TTD=1:5
+q1440.envdup.own_heap_apart.delete_twice	OK	1	kept	before=TTA=1|TTD=4|TTB=2|TTE=6|+others after=TTA=1|TTB=2|TTE=6| then_TTD=0:
+q1440.envdup.own_heap_apart.delete_three_times	OK	1	kept	before=TTA=1|TTD=4|TTB=2|TTE=6|+others after=TTA=1|TTB=2|TTE=6| then_TTD=0:
+q1440.envdup.own_heap_apart.RtlSet_delete	OK	0	kept	before=TTA=1|TTD=4|TTB=2|TTE=6|+others after=TTA=1|TTB=2|TTE=6|+others then_TTD=1:5
+q1440.envdup.own_heap_apart.set_new	OK	1	kept	before=TTA=1|TTD=4|TTB=2|TTE=6|+others after=TTA=1|TTC=7|TTD=4|TTB=2|TTE=6|+others then_TTD=1:4
+q1440.envdup.end	INFO	-	-	starts=25
+q1440.envprot.readwrite.Set.same_length	OK	1	kept	value= block_moved=0 block=TTA=1|TTB=9|TTC=3| copy=-
+q1440.envprot.readwrite.Set.longer	CRASH:C0000374	-	-	-
+q1440.envprot.readwrite.Set.new	CRASH:C0000374	-	-	-
+q1440.envprot.readwrite.Set.delete	OK	1	kept	value= block_moved=0 block=TTA=1|TTC=3| copy=-
+q1440.envprot.readwrite.Set.delete_missing	OK	1	kept	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readwrite.RtlSetEnvironmentVariable.new	CRASH:C0000374	-	-	-
+q1440.envprot.readwrite.Get.existing	OK	1	kept	value=2 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readwrite.Get.missing	OK	0	203	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readwrite.GetEnvironmentStringsW	OK	1	kept	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=TTA=1|TTB=2|TTC=3|
+q1440.envprot.readwrite.RtlQueryEnvironmentVariable_U	OK	0x00000000	-	value=2 length=2 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readwrite.RtlQueryEnvironmentVariable_U.missing	OK	0xC0000100	-	value= length=0 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readwrite.RtlQueryEnvironmentVariable	OK	0x00000000	-	value=2 length=1 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readwrite.ExpandEnvironmentStringsW	OK	4	kept	value=<2> block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readwrite.CreateProcessW	OK	1	0	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readwrite.RtlQueryEnvironmentVariable_U.explicit_block	OK	0x00000000	-	value=2 length=2 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readwrite.RtlCreateEnvironment.clone	OK	0x00000000	-	value= length=0 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=TTA=1|TTB=2|TTC=3|
+q1440.envprot.readonly.Set.same_length	EXC:C0000005	-	-	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readonly.Set.longer	CRASH:C0000374	-	-	-
+q1440.envprot.readonly.Set.new	CRASH:C0000374	-	-	-
+q1440.envprot.readonly.Set.delete	EXC:C0000005	-	-	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readonly.Set.delete_missing	OK	1	kept	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readonly.RtlSetEnvironmentVariable.new	CRASH:C0000374	-	-	-
+q1440.envprot.readonly.Get.existing	OK	1	kept	value=2 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readonly.Get.missing	OK	0	203	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readonly.GetEnvironmentStringsW	OK	1	kept	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=TTA=1|TTB=2|TTC=3|
+q1440.envprot.readonly.RtlQueryEnvironmentVariable_U	OK	0x00000000	-	value=2 length=2 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readonly.RtlQueryEnvironmentVariable_U.missing	OK	0xC0000100	-	value= length=0 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readonly.RtlQueryEnvironmentVariable	OK	0x00000000	-	value=2 length=1 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readonly.ExpandEnvironmentStringsW	OK	4	kept	value=<2> block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readonly.CreateProcessW	OK	1	0	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readonly.RtlQueryEnvironmentVariable_U.explicit_block	OK	0x00000000	-	value=2 length=2 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.readonly.RtlCreateEnvironment.clone	OK	0x00000000	-	value= length=0 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=TTA=1|TTB=2|TTC=3|
+q1440.envprot.noaccess.Set.same_length	EXC:C0000005	-	-	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.noaccess.Set.longer	EXC:C0000005	-	-	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.noaccess.Set.new	EXC:C0000005	-	-	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.noaccess.Set.delete	EXC:C0000005	-	-	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.noaccess.Set.delete_missing	EXC:C0000005	-	-	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.noaccess.RtlSetEnvironmentVariable.new	EXC:C0000005	-	-	value= length=0 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.noaccess.Get.existing	OK	0	998	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.noaccess.Get.missing	OK	0	998	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.noaccess.GetEnvironmentStringsW	EXC:C0000005	-	-	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.noaccess.RtlQueryEnvironmentVariable_U	OK	0xC0000005	-	value= length=0 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.noaccess.RtlQueryEnvironmentVariable_U.missing	OK	0xC0000005	-	value= length=0 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.noaccess.RtlQueryEnvironmentVariable	OK	0xC0000005	-	value= length=0 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.noaccess.ExpandEnvironmentStringsW	OK	8	kept	value=<%TTB%> block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.noaccess.CreateProcessW	EXC:C0000005	-	-	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.noaccess.RtlQueryEnvironmentVariable_U.explicit_block	OK	0xC0000005	-	value= length=0 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.noaccess.RtlCreateEnvironment.clone	EXC:C0000005	-	-	value= length=0 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.freed.Set.same_length	EXC:C0000005	-	-	value= block_moved=0 block=<freed> copy=-
+q1440.envprot.freed.Set.longer	EXC:C0000005	-	-	value= block_moved=0 block=<freed> copy=-
+q1440.envprot.freed.Set.new	EXC:C0000005	-	-	value= block_moved=0 block=<freed> copy=-
+q1440.envprot.freed.Set.delete	EXC:C0000005	-	-	value= block_moved=0 block=<freed> copy=-
+q1440.envprot.freed.Set.delete_missing	EXC:C0000005	-	-	value= block_moved=0 block=<freed> copy=-
+q1440.envprot.freed.RtlSetEnvironmentVariable.new	EXC:C0000005	-	-	value= length=0 block_moved=0 block=<freed> copy=-
+q1440.envprot.freed.Get.existing	OK	0	998	value= block_moved=0 block=<freed> copy=-
+q1440.envprot.freed.Get.missing	OK	0	998	value= block_moved=0 block=<freed> copy=-
+q1440.envprot.freed.GetEnvironmentStringsW	EXC:C0000005	-	-	value= block_moved=0 block=<freed> copy=-
+q1440.envprot.freed.RtlQueryEnvironmentVariable_U	OK	0xC0000005	-	value= length=0 block_moved=0 block=<freed> copy=-
+q1440.envprot.freed.RtlQueryEnvironmentVariable_U.missing	OK	0xC0000005	-	value= length=0 block_moved=0 block=<freed> copy=-
+q1440.envprot.freed.RtlQueryEnvironmentVariable	OK	0xC0000005	-	value= length=0 block_moved=0 block=<freed> copy=-
+q1440.envprot.freed.ExpandEnvironmentStringsW	OK	8	kept	value=<%TTB%> block_moved=0 block=<freed> copy=-
+q1440.envprot.freed.CreateProcessW	EXC:C0000005	-	-	value= block_moved=0 block=<freed> copy=-
+q1440.envprot.freed.RtlQueryEnvironmentVariable_U.explicit_block	OK	0xC0000005	-	value= length=0 block_moved=0 block=<freed> copy=-
+q1440.envprot.freed.RtlCreateEnvironment.clone	EXC:C0000005	-	-	value= length=0 block_moved=0 block=<freed> copy=-
+q1440.envprot.second_page_noaccess.Set.same_length	EXC:C0000005	-	-	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.second_page_noaccess.Set.longer	EXC:C0000005	-	-	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.second_page_noaccess.Set.new	EXC:C0000005	-	-	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.second_page_noaccess.Set.delete	EXC:C0000005	-	-	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.second_page_noaccess.Set.delete_missing	EXC:C0000005	-	-	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.second_page_noaccess.RtlSetEnvironmentVariable.new	EXC:C0000005	-	-	value= length=0 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.second_page_noaccess.Get.existing	OK	1	kept	value=2 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.second_page_noaccess.Get.missing	OK	0	998	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.second_page_noaccess.GetEnvironmentStringsW	EXC:C0000005	-	-	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.second_page_noaccess.RtlQueryEnvironmentVariable_U	OK	0x00000000	-	value=2 length=2 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.second_page_noaccess.RtlQueryEnvironmentVariable_U.missing	OK	0xC0000005	-	value= length=0 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.second_page_noaccess.RtlQueryEnvironmentVariable	OK	0x00000000	-	value=2 length=1 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.second_page_noaccess.ExpandEnvironmentStringsW	OK	4	kept	value=<2> block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.second_page_noaccess.CreateProcessW	EXC:C0000005	-	-	value= block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.second_page_noaccess.RtlQueryEnvironmentVariable_U.explicit_block	OK	0x00000000	-	value=2 length=2 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.second_page_noaccess.RtlCreateEnvironment.clone	EXC:C0000005	-	-	value= length=0 block_moved=0 block=TTA=1|TTB=2|TTC=3| copy=-
+q1440.envprot.end	INFO	-	-	starts=81
+q1440.devfile.1429.DeleteFileW.folder_nul	OK	0	87	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1430.DeleteFileA.nul	OK	0	87	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1431.MoveFileW.nul_to_moved	OK	0	87	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1432.MoveFileExW.other_to_nul.replace	OK	0	183	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1433.MoveFileExW.nul_to_null	OK	0	87	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1434.CopyFileW.other_to_nul	OK	1	0	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1435.CreateDirectoryW.folder_nul	OK	1	kept	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1436.RemoveDirectoryW.folder_nul	OK	0	87	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1437.SetFileAttributesW.folder_nul.hidden	OK	0	1	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1438.GetFileAttributesW.folder_nul	OK	32	kept	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1441.GetFileAttributesExW.folder_nul	OK	0	87	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1443.FindFirstFileW.folder_nul	OK	1	kept	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1449.DeleteFileW.no_such_dir_nul	OK	0	3	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1456.DeleteFileW.con	OK	0	5	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1457._wremove.con	OK	-1	kept	errno=13 doserrno=5 files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1458._wunlink.folder_nul	OK	-1	kept	errno=22 doserrno=87 files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1459._wrename.nul_to_moved	OK	-1	kept	errno=22 doserrno=87 files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1460._wrename.other_to_nul	OK	-1	kept	errno=17 doserrno=183 files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1461._waccess.nul	OK	-1	kept	errno=22 doserrno=87 files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1462._wmkdir.folder_nul	OK	0	kept	errno=0 doserrno=0 files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.1463._wrmdir.nul	OK	-1	kept	errno=22 doserrno=87 files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.MoveFileExW.other_to_nul.no_flag	OK	0	183	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.MoveFileExW.other_to_con.replace	OK	0	183	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.MoveFileW.con_to_moved	OK	0	5	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.MoveFileW.empty_folder_to_nul	OK	0	183	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.DeleteFileW.folder_con	OK	1	kept	files_made=3 afterwards: nul=4 con=0 other=4 moved=0
+q1440.devfile._wunlink.con	OK	-1	kept	errno=13 doserrno=5 files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile._wrename.con_to_moved	OK	-1	kept	errno=13 doserrno=5 files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.RemoveDirectoryW.con	OK	0	5	files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile._wmkdir.con	OK	-1	kept	errno=22 doserrno=267 files_made=3 afterwards: nul=4 con=4 other=4 moved=0
+q1440.devfile.end	INFO	-	-	starts=1
+q1440.concount.setup	INFO	-	-	input=1 output=1; null and unreadable count pointers, one element
+q1440.concount.FillConsoleOutputCharacterW.null	EXC:C0000005	-	-	cell_after=0061 events_left=0
+q1440.concount.FillConsoleOutputCharacterW.noaccess	EXC:C0000005	-	-	cell_after=0061 events_left=0
+q1440.concount.FillConsoleOutputCharacterA.null	EXC:C0000005	-	-	cell_after=0061 events_left=0
+q1440.concount.FillConsoleOutputCharacterA.noaccess	EXC:C0000005	-	-	cell_after=0061 events_left=0
+q1440.concount.FillConsoleOutputAttribute.null	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.FillConsoleOutputAttribute.noaccess	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.WriteConsoleOutputCharacterW.null	EXC:C0000005	-	-	cell_after=0061 events_left=0
+q1440.concount.WriteConsoleOutputCharacterW.noaccess	EXC:C0000005	-	-	cell_after=0061 events_left=0
+q1440.concount.WriteConsoleOutputCharacterA.null	EXC:C0000005	-	-	cell_after=0061 events_left=0
+q1440.concount.WriteConsoleOutputCharacterA.noaccess	EXC:C0000005	-	-	cell_after=0061 events_left=0
+q1440.concount.WriteConsoleOutputAttribute.null	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.WriteConsoleOutputAttribute.noaccess	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.ReadConsoleOutputCharacterW.null	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.ReadConsoleOutputCharacterW.noaccess	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.ReadConsoleOutputCharacterA.null	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.ReadConsoleOutputCharacterA.noaccess	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.ReadConsoleOutputAttribute.null	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.ReadConsoleOutputAttribute.noaccess	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.WriteConsoleW.null	OK	1	kept	cell_after=0061 events_left=0
+q1440.concount.WriteConsoleW.noaccess	EXC:C0000005	-	-	cell_after=0061 events_left=0
+q1440.concount.WriteConsoleA.null	OK	1	kept	cell_after=0061 events_left=0
+q1440.concount.WriteConsoleA.noaccess	EXC:C0000005	-	-	cell_after=0061 events_left=0
+q1440.concount.WriteConsoleInputW.null	EXC:C0000005	-	-	cell_after=0020 events_left=1
+q1440.concount.WriteConsoleInputW.noaccess	EXC:C0000005	-	-	cell_after=0020 events_left=1
+q1440.concount.PeekConsoleInputW.null	EXC:C0000005	-	-	cell_after=0020 events_left=1
+q1440.concount.PeekConsoleInputW.noaccess	EXC:C0000005	-	-	cell_after=0020 events_left=1
+q1440.concount.ReadConsoleInputW.null	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.ReadConsoleInputW.noaccess	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.GetNumberOfConsoleInputEvents.null	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.GetNumberOfConsoleInputEvents.noaccess	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.GetNumberOfConsoleMouseButtons.null	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.GetNumberOfConsoleMouseButtons.noaccess	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.WriteFile.null	OK	1	kept	cell_after=0061 events_left=0
+q1440.concount.WriteFile.noaccess	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.GetConsoleMode.null	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.GetConsoleMode.noaccess	EXC:C0000005	-	-	cell_after=0020 events_left=0
+q1440.concount.end	INFO	-	-	starts=1
+q1440.times.start	INFO	-	-	times against GetSystemTimeAsFileTime read directly before the start and directly after the wait, in 100 ns
+q1440.times.numbers	INFO	-	-	thread: rounds=400 creation_before=0 (max 0) creation_after_the_end=369 (max 18888) exit_after_the_end=396 (max 19948) exit_before_the_start=0 exit_equals_creation=0
+q1440.times.thread	OK	1	kept	creation_ever_after_end=1 exit_ever_after_end=1 exit_ever_before_creation=0 times_change_later=0
+q1440.times.numbers	INFO	-	-	thread.precise_clock: rounds=400 creation_before=0 (max 0) creation_after_the_end=0 (max 0) exit_after_the_end=0 (max 0) exit_before_the_start=0 exit_equals_creation=0
+q1440.times.thread.precise_clock	OK	1	kept	creation_ever_after_end=0 exit_ever_after_end=0 exit_ever_before_creation=0 times_change_later=0
+q1440.times.numbers	INFO	-	-	process: rounds=10 creation_before=0 (max 0) creation_after_the_end=0 (max 0) exit_after_the_end=7 (max 14505) exit_before_the_start=0 exit_equals_creation=0
+q1440.times.process	OK	1	kept	creation_ever_after_end=0 exit_ever_after_end=1 exit_ever_before_creation=0 times_change_later=0
+q1440.times.end	INFO	-	-	starts=1
+q1440.apcarg.setup	INFO	-	-	x64 only
+q1440.apcarg.end	INFO	-	-	starts=1
+q1440.cid.process_id_upper_bits	SKIP:x64_only	-	-	-
+q1440.cid.own_thread_id_upper_bits	SKIP:x64_only	-	-	-
+q1440.cid.wrong_thread_id	OK	0xC000000B	-	handle=zero
+q1440.cid.good	OK	0x00000000	-	handle=set
+q1440.cid.NtOpenThread.thread_id_upper_bits	SKIP:x64_only	-	-	-
+q1440.cid.NtOpenThread.process_id_upper_bits	SKIP:x64_only	-	-	-
+q1440.cid.end	INFO	-	-	starts=1

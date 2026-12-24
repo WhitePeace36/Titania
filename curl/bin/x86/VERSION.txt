@@ -1,0 +1,125 @@
+curl curl-8_24_0 (e84766b621302deca6061aa5687a24e73bfaabbe), CMake Release, MSVC /MT, -A Win32, static libcurl, Schannel, SSPI, WinIDN, Unicode, ENABLE_DEBUG
+curl 8.24.0-DEV (Windows) libcurl/8.24.0-DEV Schannel WinIDN WinLDAP
+Release-Date: [unreleased]
+Protocols: dict file ftp ftps gopher gophers http https imap imaps ipfs ipns ldap ldaps mqtt mqtts pop3 pop3s rtsp smtp smtps telnet tftp ws wss
+Features: alt-svc AsynchDNS Debug HSTS HTTPS-proxy IDN IPv6 Kerberos Largefile SPNEGO SSL SSPI threadsafe Unicode UnixSockets
+
+=== curl.exe ===
+
+Dump of file out\curl\bin\x86\curl.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    WLDAP32.dll
+    Normaliz.dll
+    bcrypt.dll
+    CRYPT32.dll
+    Secur32.dll
+    WS2_32.dll
+    IPHLPAPI.DLL
+    KERNEL32.dll
+
+  Summary
+
+        5000 .data
+        1000 .fptable
+       85000 .rdata
+       11000 .reloc
+        1000 .rsrc
+       F9000 .text
+=== curlinfo.exe ===
+
+Dump of file out\curl\bin\x86\curlinfo.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+
+  Summary
+
+        1000 .data
+        1000 .fptable
+        7000 .rdata
+        1000 .reloc
+        1000 .rsrc
+        F000 .text
+=== units.exe ===
+
+Dump of file out\curl\bin\x86\units.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    WLDAP32.dll
+    Normaliz.dll
+    bcrypt.dll
+    CRYPT32.dll
+    Secur32.dll
+    WS2_32.dll
+    IPHLPAPI.DLL
+    KERNEL32.dll
+
+  Summary
+
+       13000 .data
+        1000 .fptable
+       47000 .rdata
+       11000 .reloc
+        1000 .rsrc
+       FC000 .text
+=== tunits.exe ===
+
+Dump of file out\curl\bin\x86\tunits.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    WLDAP32.dll
+    Normaliz.dll
+    bcrypt.dll
+    CRYPT32.dll
+    Secur32.dll
+    WS2_32.dll
+    IPHLPAPI.DLL
+    KERNEL32.dll
+
+  Summary
+
+        5000 .data
+        1000 .fptable
+       33000 .rdata
+        C000 .reloc
+        1000 .rsrc
+       C8000 .text
+=== libtests.exe ===
+
+Dump of file out\curl\bin\x86\libtests.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    WLDAP32.dll
+    Normaliz.dll
+    bcrypt.dll
+    CRYPT32.dll
+    Secur32.dll
+    WS2_32.dll
+    IPHLPAPI.DLL
+    KERNEL32.dll
+
+  Summary
+
+      83A000 .data
+        1000 .fptable
+       47000 .rdata
+       13000 .reloc
+        1000 .rsrc
+      13C000 .text
+

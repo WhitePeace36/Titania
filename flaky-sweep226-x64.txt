@@ -1,0 +1,3 @@
+q1440.ldap_c.notice.closes.then_bind
+q1440.ldap_c.notice.stays_open.then_compare
+q1440.ldap_c.notice.stays_open.then_StartTLS

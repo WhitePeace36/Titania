@@ -1,0 +1,4 @@
+sweep260_x86 rc=0 elapsed=24s
+sweep260_x86_run2 rc=0 elapsed=24s
+sweep260_x86_run3 rc=0 elapsed=24s
+sweep260_x86 flaky=16

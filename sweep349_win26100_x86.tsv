@@ -1,0 +1,592 @@
+#oracle v2 suite=q1440redir ptr=4 groups=2
+q1440.query.empty_folder.class_1	OK	0x00000000	-	 00000000(. ..) 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.empty_folder.class_12_one_at_a_time	OK	0x00000000	-	 00000000(.) 00000000(..) 80000006 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)
+q1440.query.empty_folder.class_12_with_a_mask	OK	0x00000000	-	 00000000(. ..) 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_removed_before_the_first_call.class_1	OK	0x00000000	-	removed=1: 00000000(. ..) 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_removed_before_the_first_call.class_12_one_at_a_time	OK	0x00000000	-	removed=1: 00000000(.) 00000000(..) 80000006 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)
+q1440.query.folder_removed_before_the_first_call.class_12_with_a_mask	OK	0x00000000	-	removed=1: 00000000(. ..) 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_removed_after_the_first_call.class_1	OK	0x00000000	-	 00000000(. ..) {removed=1} 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_removed_after_the_first_call.class_12_one_at_a_time	OK	0x00000000	-	 00000000(.) {removed=1} 00000000(..) 80000006 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)
+q1440.query.folder_removed_after_the_first_call.class_12_with_a_mask	OK	0x00000000	-	 00000000(. ..) {removed=1} 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_removed_after_the_last_name.class_1	OK	0x00000000	-	 00000000(. ..) 80000006 {removed=1} 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_removed_after_the_last_name.class_12_one_at_a_time	OK	0x00000000	-	 00000000(.) 00000000(..) 80000006 {removed=1} 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)
+q1440.query.folder_removed_after_the_last_name.class_12_with_a_mask	OK	0x00000000	-	 00000000(. ..) 80000006 {removed=1} 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_deleted_without_POSIX_semantics.class_1	OK	0x00000000	-	 00000000(. ..) {deleted=00000000} 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_deleted_without_POSIX_semantics.class_12_one_at_a_time	OK	0x00000000	-	 00000000(.) {deleted=00000000} 00000000(..) 80000006 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)
+q1440.query.folder_deleted_without_POSIX_semantics.class_12_with_a_mask	OK	0x00000000	-	 00000000(. ..) {deleted=00000000} 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_with_files.removed_after_the_first_name.class_1	OK	0x00000000	-	 00000000(. .. f1 f2) {removed=1} 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_with_files.removed_after_the_first_name.class_12_one_at_a_time	OK	0x00000000	-	 00000000(.) {removed=1} 00000000(..) 80000006 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)
+q1440.query.folder_with_files.removed_after_the_first_name.class_12_with_a_mask	OK	0x00000000	-	 00000000(. .. f1 f2) {removed=1} 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.folder_renamed_after_the_first_name.class_1	OK	0x00000000	-	 00000000(. .. f1 f2) {renamed=1} 80000006 80000006 80000006 80000006; restart: 00000000(. .. f1 f2) 80000006
+q1440.query.folder_renamed_after_the_first_name.class_12_one_at_a_time	OK	0x00000000	-	 00000000(.) {renamed=1} 00000000(..) 00000000(f1) 00000000(f2) 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)
+q1440.query.folder_renamed_after_the_first_name.class_12_with_a_mask	OK	0x00000000	-	 00000000(. .. f1 f2) {renamed=1} 80000006 80000006 80000006 80000006; restart: 00000000(. .. f1 f2) 80000006
+q1440.query.a_file.class_1	OK	0x00000000	-	 C000000D C000000D C000000D C000000D C000000D; restart: C000000D C000000D
+q1440.query.a_file.class_12_one_at_a_time	OK	0x00000000	-	 C000000D C000000D C000000D C000000D C000000D C000000D C000000D; restart: C000000D C000000D
+q1440.query.a_file.class_12_with_a_mask	OK	0x00000000	-	 C000000D C000000D C000000D C000000D C000000D; restart: C000000D C000000D
+q1440.query.link_to_a_file.opened_as_itself.class_1	OK	0x00000000	-	 C000000D C000000D C000000D C000000D C000000D; restart: C000000D C000000D
+q1440.query.link_to_a_file.opened_as_itself.class_12_one_at_a_time	OK	0x00000000	-	 C000000D C000000D C000000D C000000D C000000D C000000D C000000D; restart: C000000D C000000D
+q1440.query.link_to_a_file.opened_as_itself.class_12_with_a_mask	OK	0x00000000	-	 C000000D C000000D C000000D C000000D C000000D; restart: C000000D C000000D
+q1440.query.link_to_a_folder.opened_as_itself.class_1	OK	0x00000000	-	 00000000(. ..) 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.link_to_a_folder.opened_as_itself.class_12_one_at_a_time	OK	0x00000000	-	 00000000(.) 00000000(..) 80000006 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)
+q1440.query.link_to_a_folder.opened_as_itself.class_12_with_a_mask	OK	0x00000000	-	 00000000(. ..) 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.junction.opened_as_itself.class_1	OK	0x00000000	-	 00000000(. ..) 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.junction.opened_as_itself.class_12_one_at_a_time	OK	0x00000000	-	 00000000(.) 00000000(..) 80000006 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)
+q1440.query.junction.opened_as_itself.class_12_with_a_mask	OK	0x00000000	-	 00000000(. ..) 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006
+q1440.query.link_to_nothing.opened_as_itself.class_1	OK	0x00000000	-	 C000000D C000000D C000000D C000000D C000000D; restart: C000000D C000000D
+q1440.query.link_to_nothing.opened_as_itself.class_12_one_at_a_time	OK	0x00000000	-	 C000000D C000000D C000000D C000000D C000000D C000000D C000000D; restart: C000000D C000000D
+q1440.query.link_to_nothing.opened_as_itself.class_12_with_a_mask	OK	0x00000000	-	 C000000D C000000D C000000D C000000D C000000D; restart: C000000D C000000D
+q1440.query.folder_with_files.no_match.class_1	OK	0x00000000	-	 C000000F 80000006 80000006 80000006 80000006; restart: 80000006 80000006
+q1440.query.folder_with_files.no_match.class_12_one_at_a_time	OK	0x00000000	-	 C000000F 80000006 80000006 80000006 80000006 80000006 80000006; restart: 80000006 80000006
+q1440.query.folder_with_files.no_match.class_12_with_a_mask	OK	0x00000000	-	 C000000F 80000006 80000006 80000006 80000006; restart: 80000006 80000006
+q1440.query.folder_with_files.no_match_then_restart.class_1	OK	0x00000000	-	 C000000F 80000006 80000006 80000006 80000006; restart: 00000000(f1 f2) 80000006
+q1440.query.folder_with_files.no_match_then_restart.class_12_one_at_a_time	OK	0x00000000	-	 C000000F 80000006 80000006 80000006 80000006 80000006 80000006; restart: 00000000(f1) 00000000(f2)
+q1440.query.folder_with_files.no_match_then_restart.class_12_with_a_mask	OK	0x00000000	-	 C000000F 80000006 80000006 80000006 80000006; restart: 00000000(f1 f2) 80000006
+q1440.query.FindNextFile.folder_removed_after_the_first_name	OK	0x00000000	-	first=. removed=1 .. FALSE/18 FALSE/18 FALSE/18 FALSE/18
+q1440.query.FindNextFile.folder_removed_after_the_first_name.files_too	OK	0x00000000	-	first=. removed=1 .. FALSE/18 FALSE/18 FALSE/18 FALSE/18
+q1440.query.end	INFO	-	-	starts=1
+q1440.root.redirection_on.root_System32.root_itself	OK	0x00000000	-	 the root is:\Windows\SysWOW64
+q1440.root.redirection_on.root_System32.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_0_1.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_System32.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_0_2.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_System32.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_0_3.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_System32.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_0_4.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_System32.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_0_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_System32.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_0_6.dat System32=3 bytes SysWOW64=0 bytes
+q1440.root.redirection_on.root_System32.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_0_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_System32.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_0_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_System32.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_0_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_System32.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=3 bytes SysWOW64=-
+q1440.root.redirection_on.root_System32.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=C0000034 with only the one in SysWOW64=00000000 System32=- SysWOW64=3 bytes
+q1440.root.redirection_on.root_System32.NtQueryFullAttributesFile	OK	0x00000000	-	size=5 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_System32.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_0_13.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.root_System32.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r0_0_14.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.root_System32.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_0_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_System32.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_0_16.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_sysnative.root_itself	OK	0x00000000	-	 the root is:\Windows\System32
+q1440.root.redirection_on.root_sysnative.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_1_1.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_sysnative.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_1_2.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_sysnative.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_1_3.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_sysnative.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_1_4.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_sysnative.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_1_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_sysnative.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_1_6.dat System32=3 bytes SysWOW64=0 bytes
+q1440.root.redirection_on.root_sysnative.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_1_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_sysnative.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_1_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_sysnative.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_1_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_sysnative.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=3 bytes SysWOW64=-
+q1440.root.redirection_on.root_sysnative.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=C0000034 with only the one in SysWOW64=00000000 System32=- SysWOW64=3 bytes
+q1440.root.redirection_on.root_sysnative.NtQueryFullAttributesFile	OK	0x00000000	-	size=5 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_sysnative.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_1_13.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.root_sysnative.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r0_1_14.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.root_sysnative.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_1_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_sysnative.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_1_16.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_System32_opened_without_redirection.root_itself	OK	0x00000000	-	 the root is:\Windows\System32
+q1440.root.redirection_on.root_System32_opened_without_redirection.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_2_1.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_System32_opened_without_redirection.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_2_2.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_System32_opened_without_redirection.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_2_3.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_System32_opened_without_redirection.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_2_4.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_System32_opened_without_redirection.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_2_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_System32_opened_without_redirection.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_2_6.dat System32=3 bytes SysWOW64=0 bytes
+q1440.root.redirection_on.root_System32_opened_without_redirection.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_2_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_System32_opened_without_redirection.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_2_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_System32_opened_without_redirection.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_2_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_System32_opened_without_redirection.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=3 bytes SysWOW64=-
+q1440.root.redirection_on.root_System32_opened_without_redirection.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=C0000034 with only the one in SysWOW64=00000000 System32=- SysWOW64=3 bytes
+q1440.root.redirection_on.root_System32_opened_without_redirection.NtQueryFullAttributesFile	OK	0x00000000	-	size=5 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_System32_opened_without_redirection.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_2_13.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.root_System32_opened_without_redirection.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r0_2_14.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.root_System32_opened_without_redirection.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_2_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_System32_opened_without_redirection.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_2_16.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_DosDevices_System32.root_itself	OK	0x00000000	-	 the root is:\Windows\System32
+q1440.root.redirection_on.root_DosDevices_System32.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_3_1.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_DosDevices_System32.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_3_2.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_DosDevices_System32.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_3_3.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_DosDevices_System32.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_3_4.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_DosDevices_System32.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_3_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_DosDevices_System32.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_3_6.dat System32=3 bytes SysWOW64=0 bytes
+q1440.root.redirection_on.root_DosDevices_System32.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_3_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_DosDevices_System32.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_3_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_DosDevices_System32.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_3_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_DosDevices_System32.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=3 bytes SysWOW64=-
+q1440.root.redirection_on.root_DosDevices_System32.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=C0000034 with only the one in SysWOW64=00000000 System32=- SysWOW64=3 bytes
+q1440.root.redirection_on.root_DosDevices_System32.NtQueryFullAttributesFile	OK	0x00000000	-	size=5 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_DosDevices_System32.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_3_13.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.root_DosDevices_System32.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r0_3_14.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.root_DosDevices_System32.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_3_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_DosDevices_System32.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_3_16.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_SysWOW64.root_itself	OK	0x00000000	-	 the root is:\Windows\SysWOW64
+q1440.root.redirection_on.root_SysWOW64.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_4_1.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_SysWOW64.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_4_2.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_SysWOW64.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_4_3.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_SysWOW64.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_4_4.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_SysWOW64.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_4_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_SysWOW64.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_4_6.dat System32=3 bytes SysWOW64=0 bytes
+q1440.root.redirection_on.root_SysWOW64.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_4_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_SysWOW64.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_4_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_SysWOW64.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_4_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_SysWOW64.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=3 bytes SysWOW64=-
+q1440.root.redirection_on.root_SysWOW64.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=C0000034 with only the one in SysWOW64=00000000 System32=- SysWOW64=3 bytes
+q1440.root.redirection_on.root_SysWOW64.NtQueryFullAttributesFile	OK	0x00000000	-	size=5 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_SysWOW64.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_4_13.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.root_SysWOW64.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r0_4_14.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.root_SysWOW64.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_4_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_SysWOW64.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_4_16.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_C.Windows_System32_name.root_itself	OK	0x00000000	-	 the root is:\
+q1440.root.redirection_on.root_C.Windows_System32_name.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_5_1.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.root_C.Windows_System32_name.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_5_2.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.root_C.Windows_System32_name.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_5_3.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.root_C.Windows_System32_name.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_5_4.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.root_C.Windows_System32_name.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_5_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_C.Windows_System32_name.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_5_6.dat System32=0 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_C.Windows_System32_name.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_5_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_C.Windows_System32_name.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_5_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_C.Windows_System32_name.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_5_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_C.Windows_System32_name.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=- SysWOW64=5 bytes
+q1440.root.redirection_on.root_C.Windows_System32_name.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=00000000 with only the one in SysWOW64=C0000034 System32=- SysWOW64=3 bytes
+q1440.root.redirection_on.root_C.Windows_System32_name.NtQueryFullAttributesFile	OK	0x00000000	-	size=3 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_C.Windows_System32_name.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_5_13.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_on.root_C.Windows_System32_name.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r0_5_14.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_on.root_C.Windows_System32_name.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_5_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_C.Windows_System32_name.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_5_16.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.root_Windows.System32_name.root_itself	OK	0x00000000	-	 the root is:\Windows
+q1440.root.redirection_on.root_Windows.System32_name.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_6_1.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_Windows.System32_name.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_6_2.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_Windows.System32_name.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_6_3.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_Windows.System32_name.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_6_4.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_Windows.System32_name.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_6_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_Windows.System32_name.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_6_6.dat System32=3 bytes SysWOW64=0 bytes
+q1440.root.redirection_on.root_Windows.System32_name.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_6_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_Windows.System32_name.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_6_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_Windows.System32_name.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_6_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_Windows.System32_name.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=3 bytes SysWOW64=-
+q1440.root.redirection_on.root_Windows.System32_name.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=C0000034 with only the one in SysWOW64=00000000 System32=- SysWOW64=3 bytes
+q1440.root.redirection_on.root_Windows.System32_name.NtQueryFullAttributesFile	OK	0x00000000	-	size=5 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_Windows.System32_name.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_6_13.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.root_Windows.System32_name.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r0_6_14.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.root_Windows.System32_name.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_6_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_Windows.System32_name.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_6_16.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.root_Windows.sysnative_name.root_itself	OK	0x00000000	-	 the root is:\Windows
+q1440.root.redirection_on.root_Windows.sysnative_name.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_7_1.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.root_Windows.sysnative_name.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_7_2.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.root_Windows.sysnative_name.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_7_3.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.root_Windows.sysnative_name.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_7_4.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.root_Windows.sysnative_name.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_7_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_Windows.sysnative_name.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_7_6.dat System32=0 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_Windows.sysnative_name.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_7_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_Windows.sysnative_name.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_7_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_Windows.sysnative_name.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_7_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_Windows.sysnative_name.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=- SysWOW64=5 bytes
+q1440.root.redirection_on.root_Windows.sysnative_name.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=00000000 with only the one in SysWOW64=C0000034 System32=- SysWOW64=3 bytes
+q1440.root.redirection_on.root_Windows.sysnative_name.NtQueryFullAttributesFile	OK	0x00000000	-	size=3 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_Windows.sysnative_name.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_7_13.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_on.root_Windows.sysnative_name.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r0_7_14.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_on.root_Windows.sysnative_name.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_7_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.root_Windows.sysnative_name.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_7_16.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.full_name_System32.root_itself	OK	0x00000000	-	no root
+q1440.root.redirection_on.full_name_System32.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_8_1.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.full_name_System32.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_8_2.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.full_name_System32.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_8_3.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.full_name_System32.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_8_4.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.full_name_System32.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_8_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_System32.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_8_6.dat System32=3 bytes SysWOW64=0 bytes
+q1440.root.redirection_on.full_name_System32.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_8_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_System32.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_8_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_System32.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_8_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_System32.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=3 bytes SysWOW64=-
+q1440.root.redirection_on.full_name_System32.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=C0000034 with only the one in SysWOW64=00000000 System32=- SysWOW64=3 bytes
+q1440.root.redirection_on.full_name_System32.NtQueryFullAttributesFile	OK	0x00000000	-	size=5 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_System32.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_8_13.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.full_name_System32.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r0_8_14.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.full_name_System32.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_8_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_System32.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r0_8_16.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.full_name_DosDevices_System32.root_itself	OK	0x00000000	-	no root
+q1440.root.redirection_on.full_name_DosDevices_System32.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_9_1.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.full_name_DosDevices_System32.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_9_2.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.full_name_DosDevices_System32.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_9_3.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.full_name_DosDevices_System32.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_9_4.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.full_name_DosDevices_System32.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_9_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_DosDevices_System32.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_9_6.dat System32=0 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_DosDevices_System32.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_9_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_DosDevices_System32.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_9_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_DosDevices_System32.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_9_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_DosDevices_System32.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=- SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_DosDevices_System32.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=00000000 with only the one in SysWOW64=C0000034 System32=- SysWOW64=3 bytes
+q1440.root.redirection_on.full_name_DosDevices_System32.NtQueryFullAttributesFile	OK	0x00000000	-	size=3 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_DosDevices_System32.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_9_13.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_on.full_name_DosDevices_System32.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r0_9_14.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_on.full_name_DosDevices_System32.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_9_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_DosDevices_System32.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_9_16.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.full_name_sysnative.root_itself	OK	0x00000000	-	no root
+q1440.root.redirection_on.full_name_sysnative.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_10_1.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.full_name_sysnative.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_10_2.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.full_name_sysnative.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_10_3.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.full_name_sysnative.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_10_4.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.full_name_sysnative.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_10_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_sysnative.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_10_6.dat System32=0 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_sysnative.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_10_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_sysnative.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_10_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_sysnative.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_10_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_sysnative.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=- SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_sysnative.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=00000000 with only the one in SysWOW64=C0000034 System32=- SysWOW64=3 bytes
+q1440.root.redirection_on.full_name_sysnative.NtQueryFullAttributesFile	OK	0x00000000	-	size=3 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_sysnative.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_10_13.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_on.full_name_sysnative.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r0_10_14.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_on.full_name_sysnative.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_10_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.full_name_sysnative.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r0_10_16.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_on.deeper.root_System32.root_itself	OK	0x00000000	-	 the root is:\Windows\SysWOW64
+q1440.root.redirection_on.deeper.root_System32.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_11_1.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_System32.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_11_2.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_System32.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_11_3.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_System32.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_11_4.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_System32.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_11_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_System32.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_11_6.dat System32=3 bytes SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_System32.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_11_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_System32.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_11_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_System32.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_11_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_System32.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=3 bytes SysWOW64=-
+q1440.root.redirection_on.deeper.root_System32.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=C0000034 with only the one in SysWOW64=00000000 System32=- SysWOW64=3 bytes
+q1440.root.redirection_on.deeper.root_System32.NtQueryFullAttributesFile	OK	0x00000000	-	size=5 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_System32.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_11_13.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.deeper.root_System32.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r0_11_14.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.deeper.root_System32.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_11_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_System32.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_11_16.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_sysnative.root_itself	OK	0x00000000	-	 the root is:\Windows\System32
+q1440.root.redirection_on.deeper.root_sysnative.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_12_1.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_sysnative.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_12_2.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_sysnative.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_12_3.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_sysnative.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_12_4.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_sysnative.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_12_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_sysnative.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_12_6.dat System32=3 bytes SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_sysnative.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_12_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_sysnative.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_12_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_sysnative.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_12_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_sysnative.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=3 bytes SysWOW64=-
+q1440.root.redirection_on.deeper.root_sysnative.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=C0000034 with only the one in SysWOW64=00000000 System32=- SysWOW64=3 bytes
+q1440.root.redirection_on.deeper.root_sysnative.NtQueryFullAttributesFile	OK	0x00000000	-	size=5 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_sysnative.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_12_13.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.deeper.root_sysnative.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r0_12_14.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.deeper.root_sysnative.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_12_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_sysnative.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_12_16.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_System32_opened_without_redirection.root_itself	OK	0x00000000	-	 the root is:\Windows\System32
+q1440.root.redirection_on.deeper.root_System32_opened_without_redirection.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_13_1.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_System32_opened_without_redirection.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_13_2.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_System32_opened_without_redirection.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_13_3.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_System32_opened_without_redirection.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_13_4.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_System32_opened_without_redirection.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_13_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_System32_opened_without_redirection.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_13_6.dat System32=3 bytes SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_System32_opened_without_redirection.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_13_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_System32_opened_without_redirection.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_13_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_System32_opened_without_redirection.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_13_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_System32_opened_without_redirection.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=3 bytes SysWOW64=-
+q1440.root.redirection_on.deeper.root_System32_opened_without_redirection.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=C0000034 with only the one in SysWOW64=00000000 System32=- SysWOW64=3 bytes
+q1440.root.redirection_on.deeper.root_System32_opened_without_redirection.NtQueryFullAttributesFile	OK	0x00000000	-	size=5 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_System32_opened_without_redirection.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_13_13.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.deeper.root_System32_opened_without_redirection.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r0_13_14.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.deeper.root_System32_opened_without_redirection.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_13_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_System32_opened_without_redirection.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_13_16.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_System32.root_itself	OK	0x00000000	-	 the root is:\Windows\SysWOW64\q1440rd
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_System32.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_14_1.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_System32.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_14_2.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_System32.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_14_3.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_System32.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_14_4.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_System32.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_14_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_System32.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_14_6.dat System32=3 bytes SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_System32.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_14_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_System32.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_14_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_System32.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_14_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_System32.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=3 bytes SysWOW64=-
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_System32.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=C0000034 with only the one in SysWOW64=00000000 System32=- SysWOW64=3 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_System32.NtQueryFullAttributesFile	OK	0x00000000	-	size=5 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_System32.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_14_13.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_System32.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r0_14_14.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_System32.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_14_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_System32.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_14_16.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_sysnative.root_itself	OK	0x00000000	-	 the root is:\Windows\System32\q1440rd
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_sysnative.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_15_1.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_sysnative.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_15_2.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_sysnative.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_15_3.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_sysnative.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_15_4.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_sysnative.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_15_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_sysnative.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_15_6.dat System32=3 bytes SysWOW64=0 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_sysnative.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_15_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_sysnative.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_15_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_sysnative.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_15_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_sysnative.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=3 bytes SysWOW64=-
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_sysnative.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=C0000034 with only the one in SysWOW64=00000000 System32=- SysWOW64=3 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_sysnative.NtQueryFullAttributesFile	OK	0x00000000	-	size=5 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_sysnative.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_15_13.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_sysnative.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r0_15_14.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_sysnative.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_15_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_on.deeper.root_is_the_subfolder_of_sysnative.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r0_15_16.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.root_System32.root_itself	OK	0x00000000	-	 the root is:\Windows\SysWOW64
+q1440.root.redirection_disabled.root_System32.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_0_1.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.root_System32.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_0_2.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.root_System32.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_0_3.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.root_System32.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_0_4.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.root_System32.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_0_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_System32.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_0_6.dat System32=3 bytes SysWOW64=0 bytes
+q1440.root.redirection_disabled.root_System32.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_0_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_System32.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_0_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_System32.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_0_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_System32.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=3 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_System32.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=C0000034 with only the one in SysWOW64=00000000 System32=- SysWOW64=3 bytes
+q1440.root.redirection_disabled.root_System32.NtQueryFullAttributesFile	OK	0x00000000	-	size=5 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_System32.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_0_13.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_disabled.root_System32.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r1_0_14.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_disabled.root_System32.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_0_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_System32.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_0_16.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.root_sysnative.root_itself	OK	0x00000000	-	 the root is:\Windows\System32
+q1440.root.redirection_disabled.root_sysnative.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_1_1.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_sysnative.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_1_2.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_sysnative.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_1_3.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_sysnative.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_1_4.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_sysnative.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_1_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_sysnative.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_1_6.dat System32=0 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_sysnative.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_1_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_sysnative.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_1_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_sysnative.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_1_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_sysnative.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=- SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_sysnative.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=00000000 with only the one in SysWOW64=C0000034 System32=- SysWOW64=3 bytes
+q1440.root.redirection_disabled.root_sysnative.NtQueryFullAttributesFile	OK	0x00000000	-	size=3 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_sysnative.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_1_13.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_sysnative.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r1_1_14.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_sysnative.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_1_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_sysnative.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_1_16.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_System32_opened_without_redirection.root_itself	OK	0x00000000	-	 the root is:\Windows\System32
+q1440.root.redirection_disabled.root_System32_opened_without_redirection.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_2_1.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_System32_opened_without_redirection.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_2_2.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_System32_opened_without_redirection.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_2_3.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_System32_opened_without_redirection.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_2_4.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_System32_opened_without_redirection.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_2_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_System32_opened_without_redirection.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_2_6.dat System32=0 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_System32_opened_without_redirection.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_2_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_System32_opened_without_redirection.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_2_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_System32_opened_without_redirection.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_2_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_System32_opened_without_redirection.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=- SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_System32_opened_without_redirection.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=00000000 with only the one in SysWOW64=C0000034 System32=- SysWOW64=3 bytes
+q1440.root.redirection_disabled.root_System32_opened_without_redirection.NtQueryFullAttributesFile	OK	0x00000000	-	size=3 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_System32_opened_without_redirection.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_2_13.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_System32_opened_without_redirection.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r1_2_14.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_System32_opened_without_redirection.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_2_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_System32_opened_without_redirection.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_2_16.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_DosDevices_System32.root_itself	OK	0x00000000	-	 the root is:\Windows\System32
+q1440.root.redirection_disabled.root_DosDevices_System32.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_3_1.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_DosDevices_System32.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_3_2.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_DosDevices_System32.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_3_3.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_DosDevices_System32.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_3_4.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_DosDevices_System32.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_3_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_DosDevices_System32.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_3_6.dat System32=0 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_DosDevices_System32.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_3_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_DosDevices_System32.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_3_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_DosDevices_System32.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_3_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_DosDevices_System32.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=- SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_DosDevices_System32.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=00000000 with only the one in SysWOW64=C0000034 System32=- SysWOW64=3 bytes
+q1440.root.redirection_disabled.root_DosDevices_System32.NtQueryFullAttributesFile	OK	0x00000000	-	size=3 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_DosDevices_System32.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_3_13.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_DosDevices_System32.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r1_3_14.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_DosDevices_System32.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_3_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_DosDevices_System32.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_3_16.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_SysWOW64.root_itself	OK	0x00000000	-	 the root is:\Windows\SysWOW64
+q1440.root.redirection_disabled.root_SysWOW64.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_4_1.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.root_SysWOW64.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_4_2.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.root_SysWOW64.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_4_3.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.root_SysWOW64.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_4_4.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.root_SysWOW64.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_4_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_SysWOW64.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_4_6.dat System32=3 bytes SysWOW64=0 bytes
+q1440.root.redirection_disabled.root_SysWOW64.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_4_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_SysWOW64.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_4_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_SysWOW64.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_4_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_SysWOW64.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=3 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_SysWOW64.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=C0000034 with only the one in SysWOW64=00000000 System32=- SysWOW64=3 bytes
+q1440.root.redirection_disabled.root_SysWOW64.NtQueryFullAttributesFile	OK	0x00000000	-	size=5 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_SysWOW64.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_4_13.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_disabled.root_SysWOW64.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r1_4_14.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_disabled.root_SysWOW64.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_4_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_SysWOW64.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440r1_4_16.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.root_C.Windows_System32_name.root_itself	OK	0x00000000	-	 the root is:\
+q1440.root.redirection_disabled.root_C.Windows_System32_name.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_5_1.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_C.Windows_System32_name.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_5_2.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_C.Windows_System32_name.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_5_3.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_C.Windows_System32_name.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_5_4.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_C.Windows_System32_name.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_5_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_C.Windows_System32_name.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_5_6.dat System32=0 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_C.Windows_System32_name.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_5_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_C.Windows_System32_name.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_5_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_C.Windows_System32_name.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_5_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_C.Windows_System32_name.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=- SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_C.Windows_System32_name.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=00000000 with only the one in SysWOW64=C0000034 System32=- SysWOW64=3 bytes
+q1440.root.redirection_disabled.root_C.Windows_System32_name.NtQueryFullAttributesFile	OK	0x00000000	-	size=3 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_C.Windows_System32_name.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_5_13.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_C.Windows_System32_name.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r1_5_14.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_C.Windows_System32_name.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_5_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_C.Windows_System32_name.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_5_16.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_Windows.System32_name.root_itself	OK	0x00000000	-	 the root is:\Windows
+q1440.root.redirection_disabled.root_Windows.System32_name.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_6_1.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_Windows.System32_name.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_6_2.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_Windows.System32_name.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_6_3.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_Windows.System32_name.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_6_4.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_Windows.System32_name.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_6_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_Windows.System32_name.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_6_6.dat System32=0 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_Windows.System32_name.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_6_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_Windows.System32_name.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_6_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_Windows.System32_name.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_6_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_Windows.System32_name.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=- SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_Windows.System32_name.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=00000000 with only the one in SysWOW64=C0000034 System32=- SysWOW64=3 bytes
+q1440.root.redirection_disabled.root_Windows.System32_name.NtQueryFullAttributesFile	OK	0x00000000	-	size=3 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_Windows.System32_name.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_6_13.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_Windows.System32_name.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r1_6_14.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_Windows.System32_name.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_6_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_Windows.System32_name.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_6_16.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_Windows.sysnative_name.root_itself	OK	0x00000000	-	 the root is:\Windows
+q1440.root.redirection_disabled.root_Windows.sysnative_name.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_7_1.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_Windows.sysnative_name.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_7_2.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_Windows.sysnative_name.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_7_3.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_Windows.sysnative_name.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_7_4.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_Windows.sysnative_name.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_7_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_Windows.sysnative_name.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_7_6.dat System32=0 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_Windows.sysnative_name.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_7_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_Windows.sysnative_name.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_7_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_Windows.sysnative_name.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_7_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_Windows.sysnative_name.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=- SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_Windows.sysnative_name.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=00000000 with only the one in SysWOW64=C0000034 System32=- SysWOW64=3 bytes
+q1440.root.redirection_disabled.root_Windows.sysnative_name.NtQueryFullAttributesFile	OK	0x00000000	-	size=3 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_Windows.sysnative_name.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_7_13.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_Windows.sysnative_name.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r1_7_14.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.root_Windows.sysnative_name.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_7_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.root_Windows.sysnative_name.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_7_16.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_System32.root_itself	OK	0x00000000	-	no root
+q1440.root.redirection_disabled.full_name_System32.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_8_1.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_System32.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_8_2.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_System32.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_8_3.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_System32.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_8_4.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_System32.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_8_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_System32.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_8_6.dat System32=0 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_System32.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_8_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_System32.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_8_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_System32.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_8_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_System32.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=- SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_System32.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=00000000 with only the one in SysWOW64=C0000034 System32=- SysWOW64=3 bytes
+q1440.root.redirection_disabled.full_name_System32.NtQueryFullAttributesFile	OK	0x00000000	-	size=3 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_System32.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_8_13.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_System32.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r1_8_14.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_System32.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_8_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_System32.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_8_16.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_DosDevices_System32.root_itself	OK	0x00000000	-	no root
+q1440.root.redirection_disabled.full_name_DosDevices_System32.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_9_1.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_DosDevices_System32.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_9_2.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_DosDevices_System32.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_9_3.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_DosDevices_System32.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_9_4.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_DosDevices_System32.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_9_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_DosDevices_System32.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_9_6.dat System32=0 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_DosDevices_System32.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_9_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_DosDevices_System32.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_9_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_DosDevices_System32.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_9_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_DosDevices_System32.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=- SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_DosDevices_System32.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=00000000 with only the one in SysWOW64=C0000034 System32=- SysWOW64=3 bytes
+q1440.root.redirection_disabled.full_name_DosDevices_System32.NtQueryFullAttributesFile	OK	0x00000000	-	size=3 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_DosDevices_System32.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_9_13.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_DosDevices_System32.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r1_9_14.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_DosDevices_System32.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_9_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_DosDevices_System32.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_9_16.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_sysnative.root_itself	OK	0x00000000	-	no root
+q1440.root.redirection_disabled.full_name_sysnative.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_10_1.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_sysnative.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_10_2.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_sysnative.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_10_3.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_sysnative.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_10_4.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_sysnative.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_10_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_sysnative.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_10_6.dat System32=0 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_sysnative.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_10_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_sysnative.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_10_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_sysnative.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_10_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_sysnative.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=- SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_sysnative.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=00000000 with only the one in SysWOW64=C0000034 System32=- SysWOW64=3 bytes
+q1440.root.redirection_disabled.full_name_sysnative.NtQueryFullAttributesFile	OK	0x00000000	-	size=3 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_sysnative.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_10_13.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_sysnative.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r1_10_14.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.full_name_sysnative.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_10_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.full_name_sysnative.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440r1_10_16.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_System32.root_itself	OK	0x00000000	-	 the root is:\Windows\SysWOW64
+q1440.root.redirection_disabled.deeper.root_System32.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_11_1.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.deeper.root_System32.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_11_2.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.deeper.root_System32.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_11_3.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.deeper.root_System32.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_11_4.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.deeper.root_System32.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_11_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_System32.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_11_6.dat System32=3 bytes SysWOW64=0 bytes
+q1440.root.redirection_disabled.deeper.root_System32.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_11_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_System32.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_11_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_System32.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_11_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_System32.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=3 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_System32.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=C0000034 with only the one in SysWOW64=00000000 System32=- SysWOW64=3 bytes
+q1440.root.redirection_disabled.deeper.root_System32.NtQueryFullAttributesFile	OK	0x00000000	-	size=5 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_System32.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_11_13.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_disabled.deeper.root_System32.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r1_11_14.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_disabled.deeper.root_System32.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_11_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_System32.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_11_16.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.deeper.root_sysnative.root_itself	OK	0x00000000	-	 the root is:\Windows\System32
+q1440.root.redirection_disabled.deeper.root_sysnative.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_12_1.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_sysnative.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_12_2.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_sysnative.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_12_3.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_sysnative.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_12_4.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_sysnative.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_12_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_sysnative.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_12_6.dat System32=0 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_sysnative.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_12_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_sysnative.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_12_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_sysnative.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_12_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_sysnative.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=- SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_sysnative.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=00000000 with only the one in SysWOW64=C0000034 System32=- SysWOW64=3 bytes
+q1440.root.redirection_disabled.deeper.root_sysnative.NtQueryFullAttributesFile	OK	0x00000000	-	size=3 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_sysnative.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_12_13.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_sysnative.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r1_12_14.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_sysnative.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_12_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_sysnative.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_12_16.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_System32_opened_without_redirection.root_itself	OK	0x00000000	-	 the root is:\Windows\System32
+q1440.root.redirection_disabled.deeper.root_System32_opened_without_redirection.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_13_1.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_System32_opened_without_redirection.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_13_2.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_System32_opened_without_redirection.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_13_3.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_System32_opened_without_redirection.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_13_4.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_System32_opened_without_redirection.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_13_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_System32_opened_without_redirection.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_13_6.dat System32=0 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_System32_opened_without_redirection.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_13_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_System32_opened_without_redirection.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_13_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_System32_opened_without_redirection.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_13_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_System32_opened_without_redirection.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=- SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_System32_opened_without_redirection.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=00000000 with only the one in SysWOW64=C0000034 System32=- SysWOW64=3 bytes
+q1440.root.redirection_disabled.deeper.root_System32_opened_without_redirection.NtQueryFullAttributesFile	OK	0x00000000	-	size=3 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_System32_opened_without_redirection.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_13_13.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_System32_opened_without_redirection.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r1_13_14.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_System32_opened_without_redirection.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_13_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_System32_opened_without_redirection.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_13_16.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_System32.root_itself	OK	0x00000000	-	 the root is:\Windows\SysWOW64\q1440rd
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_System32.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_14_1.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_System32.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_14_2.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_System32.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_14_3.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_System32.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_14_4.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_System32.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_14_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_System32.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_14_6.dat System32=3 bytes SysWOW64=0 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_System32.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_14_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_System32.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_14_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_System32.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_14_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_System32.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=3 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_System32.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=C0000034 with only the one in SysWOW64=00000000 System32=- SysWOW64=3 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_System32.NtQueryFullAttributesFile	OK	0x00000000	-	size=5 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_System32.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_14_13.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_System32.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r1_14_14.dat System32=- SysWOW64=7 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_System32.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_14_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_System32.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\SysWOW64\q1440rd\q1440r1_14_16.dat System32=- SysWOW64=0 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.root_itself	OK	0x00000000	-	 the root is:\Windows\System32\q1440rd
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.FILE_CREATE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_15_1.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.FILE_OPEN_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_15_2.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.FILE_OVERWRITE_IF	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_15_3.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.FILE_SUPERSEDE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_15_4.dat System32=0 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.FILE_OPEN	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_15_5.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.FILE_OVERWRITE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_15_6.dat System32=0 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.NtOpenFile.read	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_15_7.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.NtOpenFile.write	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_15_8.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.NtOpenFile.DELETE	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_15_9.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.NtDeleteFile	OK	0x00000000	-	status=00000000 System32=- SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.NtQueryAttributesFile	OK	0x00000000	-	status=00000000 with only the one in System32=00000000 with only the one in SysWOW64=C0000034 System32=- SysWOW64=3 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.NtQueryFullAttributesFile	OK	0x00000000	-	size=3 status=00000000 System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.rename_target	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_15_13.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.link_target	OK	0x00000000	-	status=00000000 the file is:(temporary folder)\q1440r1_15_14.dat System32=7 bytes SysWOW64=-
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.FILE_OPEN_IF.both_there	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_15_15.dat System32=3 bytes SysWOW64=5 bytes
+q1440.root.redirection_disabled.deeper.root_is_the_subfolder_of_sysnative.FILE_CREATE.folder	OK	0x00000000	-	status=00000000 the file is:\Windows\System32\q1440rd\q1440r1_15_16.dat System32=0 bytes SysWOW64=-
+q1440.root.nothing_left	OK	0x00000000	-	System32 clean SysWOW64 clean
+q1440.root.end	INFO	-	-	starts=1

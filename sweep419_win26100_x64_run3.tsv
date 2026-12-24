@@ -1,0 +1,140 @@
+#oracle v2 suite=q1440prc27 ptr=8 groups=6
+q1440.detach.terminated_in_DLL_THREAD_DETACH.CreateThread	OK	0x00000000	-	 reached=0 before:loader_lock_of_that_thread,count=-2,recursion=1 TerminateThread=yes wait=0 after:loader_lock_of_that_thread,count=-2,recursion=1 CreateThread=yes its_routine=NOT_REACHED_IN_2_S it_does_not_end
+q1440.detach.terminated_in_DLL_THREAD_DETACH.LoadLibrary_of_an_old_thread	OK	0x00000000	-	 reached=0 before:loader_lock_of_that_thread,count=-2,recursion=1 TerminateThread=yes wait=0 after:loader_lock_of_that_thread,count=-2,recursion=1 DOES_NOT_COME_BACK_IN_2_S
+q1440.detach.terminated_in_DLL_THREAD_DETACH.GetModuleHandle_GetProcAddress	OK	0x00000000	-	 reached=0 before:loader_lock_of_that_thread,count=-2,recursion=1 TerminateThread=yes wait=0 after:loader_lock_of_that_thread,count=-2,recursion=1 comes_back
+q1440.detach.terminated_in_DLL_THREAD_DETACH.an_old_thread_ends	OK	0x00000000	-	 reached=0 before:loader_lock_of_that_thread,count=-2,recursion=1 TerminateThread=yes wait=0 after:loader_lock_of_that_thread,count=-2,recursion=1 DOES_NOT_COME_BACK_IN_2_S
+q1440.detach.terminated_in_DLL_THREAD_DETACH.ExitProcess	OK	0x00000000	-	 reached=0 before:loader_lock_of_that_thread,count=-2,recursion=1 TerminateThread=yes wait=0 after:loader_lock_of_that_thread,count=-2,recursion=1 ExitProcess: the row after this one says whether it ended
+q1440.detach.terminated_in_DLL_THREAD_ATTACH.CreateThread	OK	0x00000000	-	 reached=0 before:loader_lock_of_that_thread,count=-2,recursion=1 TerminateThread=yes wait=0 after:loader_lock_of_that_thread,count=-2,recursion=1 CreateThread=yes its_routine=NOT_REACHED_IN_2_S it_does_not_end
+q1440.detach.terminated_in_DLL_THREAD_ATTACH.LoadLibrary_of_an_old_thread	OK	0x00000000	-	 reached=0 before:loader_lock_of_that_thread,count=-2,recursion=1 TerminateThread=yes wait=0 after:loader_lock_of_that_thread,count=-2,recursion=1 DOES_NOT_COME_BACK_IN_2_S
+q1440.detach.terminated_in_DLL_THREAD_ATTACH.GetModuleHandle_GetProcAddress	OK	0x00000000	-	 reached=0 before:loader_lock_of_that_thread,count=-2,recursion=1 TerminateThread=yes wait=0 after:loader_lock_of_that_thread,count=-2,recursion=1 comes_back
+q1440.detach.terminated_in_DLL_THREAD_ATTACH.an_old_thread_ends	OK	0x00000000	-	 reached=0 before:loader_lock_of_that_thread,count=-2,recursion=1 TerminateThread=yes wait=0 after:loader_lock_of_that_thread,count=-2,recursion=1 DOES_NOT_COME_BACK_IN_2_S
+q1440.detach.terminated_in_DLL_THREAD_ATTACH.ExitProcess	OK	0x00000000	-	 reached=0 before:loader_lock_of_that_thread,count=-2,recursion=1 TerminateThread=yes wait=0 after:loader_lock_of_that_thread,count=-2,recursion=1 ExitProcess: the row after this one says whether it ended
+q1440.detach.stays_in_DLL_THREAD_DETACH.CreateThread	TIMEOUT	-	-	-
+q1440.detach.end	TIMEOUT	-	-	the group's time is over
+q1440.pipe.rounds.plain.0	OK	0x00000000	-	 120 rounds: every thread reached its routine
+q1440.pipe.rounds.with_a_DLL.0	OK	0x00000000	-	 NOT_REACHED in round 66 (6 us) then:loader_lock_of_another,count=-2,recursion=1
+q1440.pipe.rounds.plain.1	OK	0x00000000	-	 120 rounds: every thread reached its routine
+q1440.pipe.rounds.with_a_DLL.1	OK	0x00000000	-	 NOT_REACHED in round 0 (0 us) then:loader_lock_of_another,count=-2,recursion=1
+q1440.pipe.rounds.plain.2	OK	0x00000000	-	 120 rounds: every thread reached its routine
+q1440.pipe.rounds.with_a_DLL.2	OK	0x00000000	-	 NOT_REACHED in round 0 (0 us) then:loader_lock_of_another,count=-2,recursion=1
+q1440.pipe.end	INFO	-	-	starts=7
+q1440.busy.file_open_with.nobody	OK	0x00000000	-	 CreateProcessW=yes exit=6B LoadLibraryW=yes
+q1440.busy.file_open_with.GENERIC_WRITE.share_all	OK	0x00000000	-	 open=yes CreateProcessW=no/32 open=yes LoadLibraryW=no/32
+q1440.busy.file_open_with.GENERIC_READ_WRITE.share_all	OK	0x00000000	-	 open=yes CreateProcessW=no/32 open=yes LoadLibraryW=no/32
+q1440.busy.file_open_with.FILE_APPEND_DATA.share_all	OK	0x00000000	-	 open=yes CreateProcessW=no/32 open=yes LoadLibraryW=no/32
+q1440.busy.file_open_with.GENERIC_READ.share_all	OK	0x00000000	-	 open=yes CreateProcessW=yes exit=6B open=yes LoadLibraryW=yes
+q1440.busy.file_open_with.GENERIC_READ.share_read	OK	0x00000000	-	 open=yes CreateProcessW=yes exit=6B open=yes LoadLibraryW=yes
+q1440.busy.file_open_with.GENERIC_READ.share_nothing	OK	0x00000000	-	 open=yes CreateProcessW=no/32 open=yes LoadLibraryW=no/32
+q1440.busy.file_open_with.GENERIC_READ.share_write	OK	0x00000000	-	 open=yes CreateProcessW=no/32 open=yes LoadLibraryW=no/32
+q1440.busy.file_open_with.DELETE.share_all	OK	0x00000000	-	 open=yes CreateProcessW=yes exit=6B open=yes LoadLibraryW=yes
+q1440.busy.file_open_with.WRITE_ATTRIBUTES.share_nothing	OK	0x00000000	-	 open=yes CreateProcessW=yes exit=6B open=yes LoadLibraryW=yes
+q1440.busy.file_open_with.GENERIC_EXECUTE.share_read	OK	0x00000000	-	 open=yes CreateProcessW=yes exit=6B open=yes LoadLibraryW=yes
+q1440.busy.file_open_with.writable_view_without_the_file_handle	OK	0x00000000	-	 open=yes view=yes CreateProcessW=no/32 open=yes view=yes LoadLibraryW=no/32
+q1440.busy.file_open_with.DELETE_ON_CLOSE.share_all	OK	0x00000000	-	 open=yes CreateProcessW=yes exit=6B open=yes LoadLibraryW=yes
+q1440.busy.end	INFO	-	-	starts=1
+q1440.kinds.empty.exe	OK	0x00000000	-	 CreateProcessW=no/193 GetBinaryType=no/193
+q1440.kinds.empty.com	OK	0x00000000	-	 CreateProcessW=no/193
+q1440.kinds.empty.bin	OK	0x00000000	-	 CreateProcessW=no/193
+q1440.kinds.MZ_only.exe	OK	0x00000000	-	 CreateProcessW=no/216 GetBinaryType=1
+q1440.kinds.MZ_only.com	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.MZ_only.bin	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.MZ_64_bytes_e_lfanew_0.exe	OK	0x00000000	-	 CreateProcessW=no/216 GetBinaryType=1
+q1440.kinds.MZ_64_bytes_e_lfanew_0.com	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.MZ_64_bytes_e_lfanew_0.bin	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.MZ_e_lfanew_behind_the_end.exe	OK	0x00000000	-	 CreateProcessW=no/216 GetBinaryType=1
+q1440.kinds.MZ_e_lfanew_behind_the_end.com	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.MZ_e_lfanew_behind_the_end.bin	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.MZ_e_lfanew_to_text.exe	OK	0x00000000	-	 CreateProcessW=no/216 GetBinaryType=1
+q1440.kinds.MZ_e_lfanew_to_text.com	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.MZ_e_lfanew_to_text.bin	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.NE.exe	OK	0x00000000	-	 CreateProcessW=no/216 GetBinaryType=1
+q1440.kinds.NE.com	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.NE.bin	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.NE_for_Windows.exe	OK	0x00000000	-	 CreateProcessW=no/216 GetBinaryType=2
+q1440.kinds.NE_for_Windows.com	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.NE_for_Windows.bin	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.NE_for_OS2.exe	OK	0x00000000	-	 CreateProcessW=no/216 GetBinaryType=1
+q1440.kinds.NE_for_OS2.com	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.NE_for_OS2.bin	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.LE.exe	OK	0x00000000	-	 CreateProcessW=no/216 GetBinaryType=1
+q1440.kinds.LE.com	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.LE.bin	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.LX.exe	OK	0x00000000	-	 CreateProcessW=no/216 GetBinaryType=1
+q1440.kinds.LX.com	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.LX.bin	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.PE_signature_only.exe	OK	0x00000000	-	 CreateProcessW=no/216 GetBinaryType=1
+q1440.kinds.PE_signature_only.com	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.PE_signature_only.bin	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.PE_ARM64.exe	OK	0x00000000	-	 CreateProcessW=no/216 GetBinaryType=no/193
+q1440.kinds.PE_ARM64.com	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.PE_ARM64.bin	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.PE_ARM.exe	OK	0x00000000	-	 CreateProcessW=no/193 GetBinaryType=no/193
+q1440.kinds.PE_ARM.com	OK	0x00000000	-	 CreateProcessW=no/193
+q1440.kinds.PE_ARM.bin	OK	0x00000000	-	 CreateProcessW=no/193
+q1440.kinds.PE_IA64.exe	OK	0x00000000	-	 CreateProcessW=no/193 GetBinaryType=no/193
+q1440.kinds.PE_IA64.com	OK	0x00000000	-	 CreateProcessW=no/193
+q1440.kinds.PE_IA64.bin	OK	0x00000000	-	 CreateProcessW=no/193
+q1440.kinds.PE_i386_DLL_flag.exe	OK	0x00000000	-	 CreateProcessW=no/193 GetBinaryType=no/193
+q1440.kinds.PE_i386_DLL_flag.com	OK	0x00000000	-	 CreateProcessW=no/193
+q1440.kinds.PE_i386_DLL_flag.bin	OK	0x00000000	-	 CreateProcessW=no/193
+q1440.kinds.text.exe	OK	0x00000000	-	 CreateProcessW=no/216 GetBinaryType=1
+q1440.kinds.text.com	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.text.bin	OK	0x00000000	-	 CreateProcessW=no/193
+q1440.kinds.ZM.exe	OK	0x00000000	-	 CreateProcessW=no/216 GetBinaryType=1
+q1440.kinds.ZM.com	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.ZM.bin	OK	0x00000000	-	 CreateProcessW=no/193
+q1440.kinds.MZ_DOS_program.exe	OK	0x00000000	-	 CreateProcessW=no/216 GetBinaryType=1
+q1440.kinds.MZ_DOS_program.com	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.MZ_DOS_program.bin	OK	0x00000000	-	 CreateProcessW=no/216
+q1440.kinds.PE_subsystem_native.exe	OK	0x00000000	-	 CreateProcessW=no/129 GetBinaryType=6
+q1440.kinds.PE_subsystem_native.com	OK	0x00000000	-	 CreateProcessW=no/129
+q1440.kinds.PE_subsystem_native.bin	OK	0x00000000	-	 CreateProcessW=no/129
+q1440.kinds.PE_subsystem_0.exe	OK	0x00000000	-	 CreateProcessW=no/129 GetBinaryType=6
+q1440.kinds.PE_subsystem_0.com	OK	0x00000000	-	 CreateProcessW=no/129
+q1440.kinds.PE_subsystem_0.bin	OK	0x00000000	-	 CreateProcessW=no/129
+q1440.kinds.PE_not_executable_flag.exe	OK	0x00000000	-	 CreateProcessW=no/193 GetBinaryType=no/193
+q1440.kinds.PE_not_executable_flag.com	OK	0x00000000	-	 CreateProcessW=no/193
+q1440.kinds.PE_not_executable_flag.bin	OK	0x00000000	-	 CreateProcessW=no/193
+q1440.kinds.zeros.exe	OK	0x00000000	-	 CreateProcessW=no/1392 GetBinaryType=1
+q1440.kinds.zeros.com	OK	0x00000000	-	 CreateProcessW=no/1392
+q1440.kinds.zeros.bin	OK	0x00000000	-	 CreateProcessW=no/193
+q1440.kinds.end	INFO	-	-	starts=1
+q1440.ansi.CreateProcessA.command_line_only.32766_characters	OK	0x00000000	-	 yes exit=6B
+q1440.ansi.CreateProcessA.command_line_only.32767_characters	OK	0x00000000	-	 no/87
+q1440.ansi.CreateProcessA.command_line_only.40000_characters	OK	0x00000000	-	 no/87
+q1440.ansi.CreateProcessA.command_line_only.40001_characters	OK	0x00000000	-	 no/87
+q1440.ansi.CreateProcessA.command_line_only.50000_characters	OK	0x00000000	-	 no/87
+q1440.ansi.CreateProcessA.command_line_only.65532_characters	OK	0x00000000	-	 no/87
+q1440.ansi.CreateProcessA.command_line_only.65533_characters	OK	0x00000000	-	 no/87
+q1440.ansi.CreateProcessA.command_line_only.65534_characters	OK	0x00000000	-	 no/87
+q1440.ansi.CreateProcessA.command_line_only.65535_characters	OK	0x00000000	-	 no/206
+q1440.ansi.CreateProcessA.command_line_only.65536_characters	OK	0x00000000	-	 no/206
+q1440.ansi.CreateProcessA.command_line_only.70000_characters	OK	0x00000000	-	 no/206
+q1440.ansi.CreateProcessA.with_application_name.32766_characters	OK	0x00000000	-	 yes exit=6B
+q1440.ansi.CreateProcessA.with_application_name.32767_characters	OK	0x00000000	-	 no/87
+q1440.ansi.CreateProcessA.with_application_name.40000_characters	OK	0x00000000	-	 no/87
+q1440.ansi.CreateProcessA.with_application_name.40001_characters	OK	0x00000000	-	 no/87
+q1440.ansi.CreateProcessA.with_application_name.50000_characters	OK	0x00000000	-	 no/87
+q1440.ansi.CreateProcessA.with_application_name.65532_characters	OK	0x00000000	-	 no/87
+q1440.ansi.CreateProcessA.with_application_name.65533_characters	OK	0x00000000	-	 no/87
+q1440.ansi.CreateProcessA.with_application_name.65534_characters	OK	0x00000000	-	 no/87
+q1440.ansi.CreateProcessA.with_application_name.65535_characters	OK	0x00000000	-	 no/206
+q1440.ansi.CreateProcessA.with_application_name.65536_characters	OK	0x00000000	-	 no/206
+q1440.ansi.CreateProcessA.with_application_name.70000_characters	OK	0x00000000	-	 no/206
+q1440.ansi.end	INFO	-	-	starts=1
+q1440.nt.another_parent.INHERIT_HANDLES.only_in_the_caller	OK	0x00000000	-	 in_the_caller=1 in_the_parent=0 NtCreateUserProcess=C00000BB exit=0
+q1440.nt.another_parent.INHERIT_HANDLES.only_in_the_parent	OK	0x00000000	-	 in_the_caller=0 in_the_parent=1 NtCreateUserProcess=C00000BB exit=0
+q1440.nt.another_parent.INHERIT_HANDLES.in_both	OK	0x00000000	-	 in_the_caller=0 in_the_parent=0 NtCreateUserProcess=0 exit=DEAD
+q1440.nt.another_parent.INHERIT_HANDLES.in_none	OK	0x00000000	-	 in_the_caller=0 in_the_parent=0 NtCreateUserProcess=C00000BB exit=0
+q1440.nt.another_parent.INHERIT_HANDLES.in_the_parent_not_inheritable	OK	0x00000000	-	 in_the_caller=0 in_the_parent=1 NtCreateUserProcess=C00000BB exit=0
+q1440.nt.another_parent.INHERIT_HANDLES.no_list	OK	0x00000000	-	 NtCreateUserProcess=0 exit=DEAD
+q1440.nt.another_parent.flags_0.only_in_the_caller	OK	0x00000000	-	 in_the_caller=1 in_the_parent=0 NtCreateUserProcess=C00000BB exit=0
+q1440.nt.another_parent.flags_0.only_in_the_parent	OK	0x00000000	-	 in_the_caller=0 in_the_parent=1 NtCreateUserProcess=C00000BB exit=0
+q1440.nt.another_parent.flags_0.in_both	OK	0x00000000	-	 in_the_caller=0 in_the_parent=0 NtCreateUserProcess=0 exit=DEAD
+q1440.nt.another_parent.flags_0.in_none	OK	0x00000000	-	 in_the_caller=0 in_the_parent=0 NtCreateUserProcess=C00000BB exit=0
+q1440.nt.another_parent.flags_0.in_the_parent_not_inheritable	OK	0x00000000	-	 in_the_caller=0 in_the_parent=1 NtCreateUserProcess=C00000BB exit=0
+q1440.nt.another_parent.flags_0.no_list	OK	0x00000000	-	 NtCreateUserProcess=0 exit=DEAD
+q1440.nt.no_parent_named.INHERIT_HANDLES.only_in_the_caller	OK	0x00000000	-	 in_the_caller=1 in_the_parent=0 NtCreateUserProcess=C00000BB exit=0
+q1440.nt.no_parent_named.INHERIT_HANDLES.only_in_the_parent	OK	0x00000000	-	 in_the_caller=0 in_the_parent=1 NtCreateUserProcess=C00000BB exit=0
+q1440.nt.no_parent_named.INHERIT_HANDLES.in_both	TIMEOUT	-	-	-
+q1440.nt.end	TIMEOUT	-	-	the group's time is over

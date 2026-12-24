@@ -1,0 +1,114 @@
+#oracle v2 suite=q1440regtools ptr=4 groups=4
+q1440.copy.SHCopyKeyW.source_by_handle.into_a_new_child	OK	87	kept	afterwards 1016 keys, deepest 507: 0v{ P=1v{ a=1v{} d=0v{ a=1v{} d=0v{ a= d=}} z=1v{ c=1v{}}}}
+q1440.copy.SHCopyKeyW.source_by_handle.into_a_grandchild	OK	87	kept	afterwards 1014 keys, deepest 507: 0v{ P=1v{ a=1v{} z=1v{ c=1v{} d=0v{ a= z=}}}}
+q1440.copy.SHCopyKeyW.source_by_handle.into_the_source	OK	0	kept	afterwards 5 keys, deepest 3: 0v{ P=1v{ a=1v{} z=1v{ c=1v{}}}}
+q1440.copy.SHCopyKeyW.source_by_handle.beside_the_source	OK	0	kept	afterwards 9 keys, deepest 3: 0v{ D=1v{ a=1v{} z=1v{ c=1v{}}} P=1v{ a=1v{} z=1v{ c=1v{}}}}
+q1440.copy.SHCopyKeyW.source_by_name.into_a_new_child	OK	87	kept	afterwards 1016 keys, deepest 507: 0v{ P=1v{ a=1v{} d=0v{ a=1v{} d=0v{ a= d=}} z=1v{ c=1v{}}}}
+q1440.copy.SHCopyKeyW.source_by_name.into_a_grandchild	OK	87	kept	afterwards 1014 keys, deepest 507: 0v{ P=1v{ a=1v{} z=1v{ c=1v{} d=0v{ a= z=}}}}
+q1440.copy.SHCopyKeyW.source_by_name.into_the_source	OK	0	kept	afterwards 5 keys, deepest 3: 0v{ P=1v{ a=1v{} z=1v{ c=1v{}}}}
+q1440.copy.SHCopyKeyW.source_by_name.beside_the_source	OK	0	kept	afterwards 9 keys, deepest 3: 0v{ D=1v{ a=1v{} z=1v{ c=1v{}}} P=1v{ a=1v{} z=1v{ c=1v{}}}}
+q1440.copy.RegCopyTreeW.source_by_handle.into_a_new_child	OK	87	kept	afterwards 1016 keys, deepest 507: 0v{ P=1v{ a=1v{} d=1v{ a=1v{} d=1v{ a= d=}} z=1v{ c=1v{}}}}
+q1440.copy.RegCopyTreeW.source_by_handle.into_a_grandchild	OK	87	kept	afterwards 1014 keys, deepest 507: 0v{ P=1v{ a=1v{} z=1v{ c=1v{} d=1v{ a= z=}}}}
+q1440.copy.RegCopyTreeW.source_by_handle.into_the_source	OK	0	kept	afterwards 5 keys, deepest 3: 0v{ P=1v{ a=1v{} z=1v{ c=1v{}}}}
+q1440.copy.RegCopyTreeW.source_by_handle.beside_the_source	OK	0	kept	afterwards 9 keys, deepest 3: 0v{ D=1v{ a=1v{} z=1v{ c=1v{}}} P=1v{ a=1v{} z=1v{ c=1v{}}}}
+q1440.copy.RegCopyTreeW.source_by_name.into_a_new_child	OK	87	kept	afterwards 1016 keys, deepest 507: 0v{ P=1v{ a=1v{} d=1v{ a=1v{} d=1v{ a= d=}} z=1v{ c=1v{}}}}
+q1440.copy.RegCopyTreeW.source_by_name.into_a_grandchild	OK	87	kept	afterwards 1014 keys, deepest 507: 0v{ P=1v{ a=1v{} z=1v{ c=1v{} d=1v{ a= z=}}}}
+q1440.copy.RegCopyTreeW.source_by_name.into_the_source	OK	0	kept	afterwards 5 keys, deepest 3: 0v{ P=1v{ a=1v{} z=1v{ c=1v{}}}}
+q1440.copy.RegCopyTreeW.source_by_name.beside_the_source	OK	0	kept	afterwards 9 keys, deepest 3: 0v{ D=1v{ a=1v{} z=1v{ c=1v{}}} P=1v{ a=1v{} z=1v{ c=1v{}}}}
+q1440.copy.end	INFO	-	-	starts=1
+q1440.query.reg_query.f_apple.k	OK	0	0	(exit code) output=[|HKEY_CURRENT_USER\Software\q1440rt\P\Apple|HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb|End of search: 2 match(es) found.|]
+q1440.query.reg_query.k.f_apple	OK	0	0	(exit code) output=[|HKEY_CURRENT_USER\Software\q1440rt\P\Apple|HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb|End of search: 2 match(es) found.|]
+q1440.query.reg_query.s.f_apple.k	OK	0	0	(exit code) output=[|HKEY_CURRENT_USER\Software\q1440rt\P\Apple|HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb|HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb\apple2|End of search: 3 match(es) found.|]
+q1440.query.reg_query.s.f_apple.k.c	OK	0	0	(exit code) output=[|HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb\apple2|End of search: 1 match(es) found.|]
+q1440.query.reg_query.s.f_apple.k.e	OK	0	0	(exit code) output=[|HKEY_CURRENT_USER\Software\q1440rt\P\Apple|End of search: 1 match(es) found.|]
+q1440.query.reg_query.s.f_apple.k.c.e	OK	1	0	(exit code) output=[|End of search: 0 match(es) found.|]
+q1440.query.reg_query.s.f_star.k	OK	0	0	(exit code) output=[|HKEY_CURRENT_USER\Software\q1440rt\P\Apple|HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb|HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb\apple2|HKEY_CURRENT_USER\Software\q1440rt\P\z|End of search: 4 match(es) found.|]
+q1440.query.reg_query.s.f_a_star.k	OK	0	0	(exit code) output=[|HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb\apple2|End of search: 1 match(es) found.|]
+q1440.query.reg_query.f_none.k	OK	1	0	(exit code) output=[|End of search: 0 match(es) found.|]
+q1440.query.reg_query.s.f_none.k	OK	1	0	(exit code) output=[|End of search: 0 match(es) found.|]
+q1440.query.reg_query.s.f_P.k	OK	0	0	(exit code) output=[|HKEY_CURRENT_USER\Software\q1440rt\P\Apple|HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb|HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb\apple2|End of search: 3 match(es) found.|]
+q1440.query.reg_query.s.f_empty.k	OK	0	0	(exit code) output=[|HKEY_CURRENT_USER\Software\q1440rt\P\Apple|HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb|HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb\apple2|HKEY_CURRENT_USER\Software\q1440rt\P\z|End of search: 4 match(es) found.|]
+q1440.query.reg_query.k	OK	1	0	(exit code) output=[ERROR: Invalid syntax.|Type "REG QUERY /?" for usage.|]
+q1440.query.reg_query.s.k	OK	1	0	(exit code) output=[ERROR: Invalid syntax.|Type "REG QUERY /?" for usage.|]
+q1440.query.reg_query.k.k.f_apple	OK	1	0	(exit code) output=[ERROR: Invalid syntax.|Type "REG QUERY /?" for usage.|]
+q1440.query.reg_query.k.v_apple	OK	1	0	(exit code) output=[ERROR: Invalid syntax.|Type "REG QUERY /?" for usage.|]
+q1440.query.reg_query.k.f_apple.v	OK	0	0	(exit code) output=[|HKEY_CURRENT_USER\Software\q1440rt\P|    apple    REG_SZ    apple||HKEY_CURRENT_USER\Software\q1440rt\P\Apple|HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb|End of search: 3 match(es) found.|]
+q1440.query.reg_query.k.f_apple.v_apple	OK	1	0	(exit code) output=[|End of search: 0 match(es) found.|]
+q1440.query.reg_query.k.f_apple.ve	OK	1	0	(exit code) output=[|End of search: 0 match(es) found.|]
+q1440.query.reg_query.s.f_apple.k.d	OK	0	0	(exit code) output=[|HKEY_CURRENT_USER\Software\q1440rt\P|    apple    REG_SZ    apple||HKEY_CURRENT_USER\Software\q1440rt\P\Apple|    v    REG_SZ    apple||HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb||HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb\apple2||End of search: 5 match(es) found.|]
+q1440.query.reg_query.s.f_apple.k.t_REG_SZ	OK	0	0	(exit code) output=[|HKEY_CURRENT_USER\Software\q1440rt\P\Apple|    v    REG_SZ    apple||HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb\apple2|    v    REG_SZ    x||End of search: 2 match(es) found.|]
+q1440.query.reg_query.s.f_apple.k.z	OK	0	0	(exit code) output=[|HKEY_CURRENT_USER\Software\q1440rt\P\Apple|HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb|HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb\apple2|End of search: 3 match(es) found.|]
+q1440.query.reg_query.s.f_apple	OK	0	0	(exit code) output=[|HKEY_CURRENT_USER\Software\q1440rt\P|    apple    REG_SZ    apple||HKEY_CURRENT_USER\Software\q1440rt\P\Apple|    v    REG_SZ    apple||HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb||HKEY_CURRENT_USER\Software\q1440rt\P\bAPPLEb\apple2||HKEY_CURRENT_USER\Software\q1440rt\P\z|    apple    REG_SZ    x||End of search: 6 match(es) found.|]
+q1440.query.reg_query.s.f_apple.d	OK	0	0	(exit code) output=[|HKEY_CURRENT_USER\Software\q1440rt\P|    apple    REG_SZ    apple||HKEY_CURRENT_USER\Software\q1440rt\P\Apple|    v    REG_SZ    apple||End of search: 2 match(es) found.|]
+q1440.query.reg_query.s.v_apple	OK	0	0	(exit code) output=[|HKEY_CURRENT_USER\Software\q1440rt\P|    apple    REG_SZ    apple||HKEY_CURRENT_USER\Software\q1440rt\P\z|    apple    REG_SZ    x||End of search: 2 match(es) found.|]
+q1440.query.reg_query.s.v_none	OK	1	0	(exit code) output=[|End of search: 0 match(es) found.|]
+q1440.query.reg_query.f	OK	1	0	(exit code) output=[ERROR: Invalid syntax.|Type "REG QUERY /?" for usage.|]
+q1440.query.end	INFO	-	-	starts=1
+q1440.refused.reg_query_/s.nothing_special.stdout	OK	0	kept	(exit code) setup=0,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\n    v    REG_SZ    a\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n    v    REG_SZ    z\r\n\r\n]
+q1440.refused.reg_query_/s.nothing_special.stderr	OK	0	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_.nothing_special.stdout	OK	0	kept	(exit code) setup=0,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n]
+q1440.refused.reg_query_.nothing_special.stderr	OK	0	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_/s /f v.nothing_special.stdout	OK	0	kept	(exit code) setup=0,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\n    v    REG_SZ    a\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n    v    REG_SZ    z\r\n\r\nEnd of search: 3 match(es) found.\r\n]
+q1440.refused.reg_query_/s /f v.nothing_special.stderr	OK	0	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_/s.refused.stdout	OK	0	kept	(exit code) setup=0,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\n    v    REG_SZ    a\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n    v    REG_SZ    z\r\n\r\n]
+q1440.refused.reg_query_/s.refused.stderr	OK	0	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_.refused.stdout	OK	0	kept	(exit code) setup=0,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n]
+q1440.refused.reg_query_.refused.stderr	OK	0	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_/s /f v.refused.stdout	OK	0	kept	(exit code) setup=0,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\n    v    REG_SZ    a\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n    v    REG_SZ    z\r\n\r\nEnd of search: 3 match(es) found.\r\n]
+q1440.refused.reg_query_/s /f v.refused.stderr	OK	0	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_/s.refused_with_a_subkey.stdout	OK	0	kept	(exit code) setup=0,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\n    v    REG_SZ    a\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n    v    REG_SZ    z\r\n\r\n]
+q1440.refused.reg_query_/s.refused_with_a_subkey.stderr	OK	0	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_.refused_with_a_subkey.stdout	OK	0	kept	(exit code) setup=0,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n]
+q1440.refused.reg_query_.refused_with_a_subkey.stderr	OK	0	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_/s /f v.refused_with_a_subkey.stdout	OK	0	kept	(exit code) setup=0,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\n    v    REG_SZ    a\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n    v    REG_SZ    z\r\n\r\nEnd of search: 3 match(es) found.\r\n]
+q1440.refused.reg_query_/s /f v.refused_with_a_subkey.stderr	OK	0	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_/s.dangling_link.stdout	OK	0	kept	(exit code) setup=183,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\n    v    REG_SZ    a\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\n    v    REG_SZ    m\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\sub\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n    v    REG_SZ    z\r\n\r\n]
+q1440.refused.reg_query_/s.dangling_link.stderr	OK	0	kept	(exit code) setup=183,0 []
+q1440.refused.reg_query_.dangling_link.stdout	OK	0	kept	(exit code) setup=183,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n]
+q1440.refused.reg_query_.dangling_link.stderr	OK	0	kept	(exit code) setup=183,0 []
+q1440.refused.reg_query_/s /f v.dangling_link.stdout	OK	0	kept	(exit code) setup=183,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\n    v    REG_SZ    a\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\n    v    REG_SZ    m\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n    v    REG_SZ    z\r\n\r\nEnd of search: 4 match(es) found.\r\n]
+q1440.refused.reg_query_/s /f v.dangling_link.stderr	OK	0	kept	(exit code) setup=183,0 []
+q1440.refused.reg_query_/s.link_in_a_circle.stdout	OK	0	kept	(exit code) setup=183,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\n    v    REG_SZ    a\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\n    v    REG_SZ    m\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\sub\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n    v    REG_SZ    z\r\n\r\n]
+q1440.refused.reg_query_/s.link_in_a_circle.stderr	OK	0	kept	(exit code) setup=183,0 []
+q1440.refused.reg_query_.link_in_a_circle.stdout	OK	0	kept	(exit code) setup=183,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n]
+q1440.refused.reg_query_.link_in_a_circle.stderr	OK	0	kept	(exit code) setup=183,0 []
+q1440.refused.reg_query_/s /f v.link_in_a_circle.stdout	OK	0	kept	(exit code) setup=183,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\n    v    REG_SZ    a\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\n    v    REG_SZ    m\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n    v    REG_SZ    z\r\n\r\nEnd of search: 4 match(es) found.\r\n]
+q1440.refused.reg_query_/s /f v.link_in_a_circle.stderr	OK	0	kept	(exit code) setup=183,0 []
+q1440.refused.reg_query_/s.link_to_itself.stdout	OK	0	kept	(exit code) setup=183,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\n    v    REG_SZ    a\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\n    v    REG_SZ    m\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\sub\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n    v    REG_SZ    z\r\n\r\n]
+q1440.refused.reg_query_/s.link_to_itself.stderr	OK	0	kept	(exit code) setup=183,0 []
+q1440.refused.reg_query_.link_to_itself.stdout	OK	0	kept	(exit code) setup=183,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n]
+q1440.refused.reg_query_.link_to_itself.stderr	OK	0	kept	(exit code) setup=183,0 []
+q1440.refused.reg_query_/s /f v.link_to_itself.stdout	OK	0	kept	(exit code) setup=183,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\n    v    REG_SZ    a\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\n    v    REG_SZ    m\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n    v    REG_SZ    z\r\n\r\nEnd of search: 4 match(es) found.\r\n]
+q1440.refused.reg_query_/s /f v.link_to_itself.stderr	OK	0	kept	(exit code) setup=183,0 []
+q1440.refused.reg_query_/s.refused_is_the_last.stdout	OK	0	kept	(exit code) setup=0,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\n    v    REG_SZ    a\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n    v    REG_SZ    z\r\n\r\n]
+q1440.refused.reg_query_/s.refused_is_the_last.stderr	OK	0	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_.refused_is_the_last.stdout	OK	0	kept	(exit code) setup=0,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n]
+q1440.refused.reg_query_.refused_is_the_last.stderr	OK	0	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_/s /f v.refused_is_the_last.stdout	OK	0	kept	(exit code) setup=0,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\n    v    REG_SZ    a\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n    v    REG_SZ    z\r\n\r\nEnd of search: 3 match(es) found.\r\n]
+q1440.refused.reg_query_/s /f v.refused_is_the_last.stderr	OK	0	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_/s.refused_is_the_only_one.stdout	OK	0	kept	(exit code) setup=0,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n    v    REG_SZ    z\r\n\r\n]
+q1440.refused.reg_query_/s.refused_is_the_only_one.stderr	OK	0	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_.refused_is_the_only_one.stdout	OK	0	kept	(exit code) setup=0,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n]
+q1440.refused.reg_query_.refused_is_the_only_one.stderr	OK	0	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_/s /f v.refused_is_the_only_one.stdout	OK	0	kept	(exit code) setup=0,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n    v    REG_SZ    z\r\n\r\nEnd of search: 2 match(es) found.\r\n]
+q1440.refused.reg_query_/s /f v.refused_is_the_only_one.stderr	OK	0	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_/s.the_key_itself_refused.stdout	OK	1	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_/s.the_key_itself_refused.stderr	OK	1	kept	(exit code) setup=0,0 [ERROR: Access is denied.\r\r\n]
+q1440.refused.reg_query_.the_key_itself_refused.stdout	OK	1	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_.the_key_itself_refused.stderr	OK	1	kept	(exit code) setup=0,0 [ERROR: Access is denied.\r\r\n]
+q1440.refused.reg_query_/s /f v.the_key_itself_refused.stdout	OK	1	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_/s /f v.the_key_itself_refused.stderr	OK	1	kept	(exit code) setup=0,0 [ERROR: Access is denied.\r\r\n]
+q1440.refused.reg_query_/s.two_refused_beside_each_other.stdout	OK	0	kept	(exit code) setup=0,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\nHKEY_CURRENT_USER\Software\q1440rt\P\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n]
+q1440.refused.reg_query_/s.two_refused_beside_each_other.stderr	OK	0	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_.two_refused_beside_each_other.stdout	OK	0	kept	(exit code) setup=0,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\a\r\nHKEY_CURRENT_USER\Software\q1440rt\P\m\r\nHKEY_CURRENT_USER\Software\q1440rt\P\n\r\nHKEY_CURRENT_USER\Software\q1440rt\P\z\r\n]
+q1440.refused.reg_query_.two_refused_beside_each_other.stderr	OK	0	kept	(exit code) setup=0,0 []
+q1440.refused.reg_query_/s /f v.two_refused_beside_each_other.stdout	OK	0	kept	(exit code) setup=0,0 [\r\nHKEY_CURRENT_USER\Software\q1440rt\P\r\n    v    REG_SZ    p\r\n\r\nEnd of search: 1 match(es) found.\r\n]
+q1440.refused.reg_query_/s /f v.two_refused_beside_each_other.stderr	OK	0	kept	(exit code) setup=0,0 []
+q1440.refused.end	INFO	-	-	starts=1
+q1440.linkback.SHCopyKeyW.link_to_the_tree	OK	5	kept	setup=183 copy: 2 keys, deepest 1: 0v{ a=0v{}}
+q1440.linkback.SHCopyKeyW.dangling_link	OK	5	kept	setup=183 copy: 2 keys, deepest 1: 0v{ a=0v{}}
+q1440.linkback.SHCopyKeyW.link_beside	OK	5	kept	setup=183 copy: 2 keys, deepest 1: 0v{ a=0v{}}
+q1440.linkback.RegCopyTreeW.link_to_the_tree	OK	5	kept	setup=183 copy: 1 keys, deepest 0: 1v{}
+q1440.linkback.RegCopyTreeW.dangling_link	OK	5	kept	setup=183 copy: 1 keys, deepest 0: 1v{}
+q1440.linkback.RegCopyTreeW.link_beside	OK	5	kept	setup=183 copy: 1 keys, deepest 0: 1v{}
+q1440.linkback.end	INFO	-	-	starts=1

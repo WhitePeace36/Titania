@@ -1,0 +1,22 @@
+#oracle v2 suite=q1440engine ptr=8 groups=1
+q1440.busy.IMFMediaEngine.Shutdown.slow_callback_on_its_thread.STA	OK	0x00000000	-	callback=both event=1 waited=yes sent=1 com=1 posted=0 message=- during=0 after=0 let_go=1,1,1 the Release after Shutdown=0
+q1440.busy.IMFMediaEngine.Shutdown.slow_callback_on_its_thread.MTA	OK	0x00000000	-	callback=both event=1 waited=yes sent=0 com=0 posted=0 message=- during=0 after=0 let_go=1,1,1 the Release after Shutdown=0
+q1440.busy.IMFMediaEngine.last_Release.slow_callback_on_its_thread.STA	OK	0x0000000E	-	callback=both event=1 waited=no sent=0 com=0 posted=0 message=- during=0 after=1 let_go=0,0,0 the Release after Shutdown=0
+q1440.busy.IMFMediaEngine.last_Release.slow_callback_on_its_thread.MTA	OK	0x0000000E	-	callback=both event=1 waited=no sent=0 com=0 posted=0 message=- during=0 after=1 let_go=0,0,0 the Release after Shutdown=0
+q1440.busy.IMFMediaEngine.Shutdown.callback_on_its_thread_sends_a_message.STA	OK	0x00000000	-	callback=both event=1 waited=yes sent=1 com=1 posted=0 message=not_in_3_s during=0 after=0 let_go=1,1,1 the Release after Shutdown=0
+q1440.busy.IMFMediaEngine.Shutdown.callback_on_its_thread_sends_a_message.MTA	OK	0x00000000	-	callback=both event=1 waited=yes sent=0 com=0 posted=0 message=not_in_3_s during=0 after=0 let_go=1,1,1 the Release after Shutdown=0
+q1440.busy.IMFMediaEngine.last_Release.callback_on_its_thread_sends_a_message.STA	OK	0x0000000E	-	callback=both event=1 waited=no sent=0 com=0 posted=0 message=answered during=0 after=1 let_go=0,0,0 the Release after Shutdown=0
+q1440.busy.IMFMediaEngine.last_Release.callback_on_its_thread_sends_a_message.MTA	OK	0x0000000E	-	callback=both event=1 waited=no sent=0 com=0 posted=0 message=answered during=0 after=1 let_go=0,0,0 the Release after Shutdown=0
+q1440.busy.IMFMediaEngine.Shutdown.idle.STA	OK	0x00000000	-	callback=both event=0 waited=yes sent=0 com=0 posted=0 message=- during=0 after=0 let_go=1,1,1 the Release after Shutdown=0
+q1440.busy.IMFMediaEngine.Shutdown.idle.MTA	OK	0x00000000	-	callback=both event=0 waited=yes sent=0 com=0 posted=0 message=- during=0 after=0 let_go=1,1,1 the Release after Shutdown=0
+q1440.busy.IMFMediaEngine.last_Release.idle.STA	OK	0x00000010	-	callback=both event=0 waited=no sent=0 com=0 posted=0 message=- during=0 after=1 let_go=0,0,0 the Release after Shutdown=0
+q1440.busy.IMFMediaEngine.last_Release.idle.MTA	OK	0x00000010	-	callback=both event=0 waited=no sent=0 com=0 posted=0 message=- during=0 after=1 let_go=0,0,0 the Release after Shutdown=0
+q1440.busy.IMFMediaEngine.Shutdown.from_the_callback_on_its_thread.STA	OK	0x00000000	-	callback=both event=1 waited=no sent=0 com=0 posted=0 message=- during=0 after=0 let_go=1,1,1 the Release after Shutdown=2
+q1440.busy.IMFMediaEngine.Shutdown.from_the_callback_on_its_thread.MTA	OK	0x00000000	-	callback=both event=1 waited=no sent=0 com=0 posted=0 message=- during=0 after=0 let_go=1,1,1 the Release after Shutdown=2
+q1440.busy.IMFMediaEngine.last_Release.from_the_callback_on_its_thread.STA	OK	0x0000000E	-	callback=both event=1 waited=no sent=0 com=0 posted=0 message=- during=0 after=1 let_go=0,0,0 the Release after Shutdown=0
+q1440.busy.IMFMediaEngine.last_Release.from_the_callback_on_its_thread.MTA	OK	0x0000000E	-	callback=both event=1 waited=no sent=0 com=0 posted=0 message=- during=0 after=1 let_go=0,0,0 the Release after Shutdown=0
+q1440.busy.IMFMediaEngine.Shutdown.from_another_thread_during_a_slow_callback_on_its_thread.STA	OK	0x00000000	-	callback=both event=1 waited=yes sent=1 com=1 posted=1 message=- during=0 after=0 let_go=1,1,1 the Release after Shutdown=0
+q1440.busy.IMFMediaEngine.Shutdown.from_another_thread_during_a_slow_callback_on_its_thread.MTA	OK	0x00000000	-	callback=both event=1 waited=yes sent=1 com=0 posted=1 message=- during=0 after=0 let_go=1,1,1 the Release after Shutdown=0
+q1440.busy.IMFMediaEngine.last_Release.from_another_thread_during_a_slow_callback_on_its_thread.STA	OK	0x0000000E	-	callback=both event=1 waited=no sent=0 com=0 posted=0 message=- during=0 after=1 let_go=0,0,0 the Release after Shutdown=0
+q1440.busy.IMFMediaEngine.last_Release.from_another_thread_during_a_slow_callback_on_its_thread.MTA	OK	0x0000000E	-	callback=both event=1 waited=no sent=0 com=0 posted=0 message=- during=0 after=1 let_go=0,0,0 the Release after Shutdown=0
+q1440.busy.end	INFO	-	-	starts=21

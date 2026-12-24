@@ -1,0 +1,188 @@
+#oracle v2 suite=q1440files ptr=8 groups=7
+q1440.image.ptr_400.raw_200.vs_5000.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.ptr_400.raw_200.vs_5000.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=6000 200-400=file 200 400-1000=zeros 1000-1200=file 400 1200-6000=zeros protections: 0:1000/2 1000:1000/8 2000:4000/4
+q1440.image.ptr_400.raw_200.vs_5000.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-400=file 200 400-1000=zeros 1000-1200=file 400 1200-6000=zeros protections: 0:6000/2
+q1440.image.ptr_410.raw_200.vs_5000.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.ptr_410.raw_200.vs_5000.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=6000 200-400=file 200 400-1000=zeros 1000-1400=file 400 1400-6000=zeros protections: 0:1000/2 1000:1000/8 2000:4000/4
+q1440.image.ptr_410.raw_200.vs_5000.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-400=file 200 400-1000=zeros 1000-1400=file 400 1400-6000=zeros protections: 0:6000/2
+q1440.image.ptr_410.raw_200.vs_200.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.ptr_410.raw_200.vs_200.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=2000 200-400=file 200 400-1000=zeros 1000-1400=file 400 1400-2000=zeros protections: 0:1000/2 1000:1000/8
+q1440.image.ptr_410.raw_200.vs_200.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-400=file 200 400-1000=zeros 1000-1400=file 400 1400-2000=zeros protections: 0:2000/2
+q1440.image.ptr_410.raw_1F0.vs_5000.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.ptr_410.raw_1F0.vs_5000.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=6000 200-400=file 200 400-1000=zeros 1000-1200=file 400 1200-6000=zeros protections: 0:1000/2 1000:1000/8 2000:4000/4
+q1440.image.ptr_410.raw_1F0.vs_5000.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-400=file 200 400-1000=zeros 1000-1200=file 400 1200-6000=zeros protections: 0:6000/2
+q1440.image.ptr_410.raw_1000.vs_5000.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.ptr_410.raw_1000.vs_5000.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=6000 200-400=file 200 400-1000=zeros 1000-2000=file 400 2000-6000=zeros protections: 0:1000/2 1000:1000/8 2000:4000/4
+q1440.image.ptr_410.raw_1000.vs_5000.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-400=file 200 400-1000=zeros 1000-2000=file 400 2000-6000=zeros protections: 0:6000/2
+q1440.image.ptr_5F0.raw_200.vs_5000.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.ptr_5F0.raw_200.vs_5000.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=6000 200-400=file 200 400-1000=zeros 1000-1400=file 400 1400-6000=zeros protections: 0:1000/2 1000:1000/8 2000:4000/4
+q1440.image.ptr_5F0.raw_200.vs_5000.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-400=file 200 400-1000=zeros 1000-1400=file 400 1400-6000=zeros protections: 0:6000/2
+q1440.image.ptr_10.raw_200.vs_5000.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.ptr_10.raw_200.vs_5000.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=6000 200-400=file 200 400-1000=zeros 1000-1004=header 1004-103C=zeros 103C-1040=header 1040-1080=zeros 1080-1088=header 1088-1094=zeros 1094-109C=header 109C-10B0=zeros 10B0-10B4=header 10B4-10B8=zeros 10B8-10C4=header 10C4-10C8=zeros 10C8-10CC=header 10CC-10D0=zeros 10D0-10D8=header 10D8-10DC=zeros 10DC-10E4=header 10E4-1104=zeros 1104-1108=header 1108-1188=zeros 1188-118C=header 118C-1190=zeros 1190-11A0=header 11A0-11AC=zeros 11AC-11B0=header 11B0-1400=file 1B0 1400-6000=zeros protections: 0:1000/2 1000:1000/8 2000:4000/4
+q1440.image.ptr_10.raw_200.vs_5000.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-400=file 200 400-1000=zeros 1000-1004=header 1004-103C=zeros 103C-1040=header 1040-1080=zeros 1080-1088=header 1088-1094=zeros 1094-109C=header 109C-10B0=zeros 10B0-10B4=header 10B4-10B8=zeros 10B8-10C4=header 10C4-10C8=zeros 10C8-10CC=header 10CC-10D0=zeros 10D0-10D8=header 10D8-10DC=zeros 10DC-10E4=header 10E4-1104=zeros 1104-1108=header 1108-1188=zeros 1188-118C=header 118C-1190=zeros 1190-11A0=header 11A0-11AC=zeros 11AC-11B0=header 11B0-1400=file 1B0 1400-6000=zeros protections: 0:6000/2
+q1440.image.ptr_10.raw_1000.vs_1000.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.ptr_10.raw_1000.vs_1000.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=2000 200-400=file 200 400-1000=zeros 1000-1004=header 1004-103C=zeros 103C-1040=header 1040-1080=zeros 1080-1088=header 1088-1094=zeros 1094-109C=header 109C-10B0=zeros 10B0-10B4=header 10B4-10B8=zeros 10B8-10C4=header 10C4-10C8=zeros 10C8-10CC=header 10CC-10D0=zeros 10D0-10D8=header 10D8-10DC=zeros 10DC-10E4=header 10E4-1104=zeros 1104-1108=header 1108-1188=zeros 1188-118C=header 118C-1190=zeros 1190-11A0=header 11A0-11AC=zeros 11AC-11B0=header 11B0-2000=file 1B0 protections: 0:1000/2 1000:1000/8
+q1440.image.ptr_10.raw_1000.vs_1000.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-400=file 200 400-1000=zeros 1000-1004=header 1004-103C=zeros 103C-1040=header 1040-1080=zeros 1080-1088=header 1088-1094=zeros 1094-109C=header 109C-10B0=zeros 10B0-10B4=header 10B4-10B8=zeros 10B8-10C4=header 10C4-10C8=zeros 10C8-10CC=header 10CC-10D0=zeros 10D0-10D8=header 10D8-10DC=zeros 10DC-10E4=header 10E4-1104=zeros 1104-1108=header 1108-1188=zeros 1188-118C=header 118C-1190=zeros 1190-11A0=header 11A0-11AC=zeros 11AC-11B0=header 11B0-2000=file 1B0 protections: 0:2000/2
+q1440.image.ptr_400.raw_210.vs_5000.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.ptr_400.raw_210.vs_5000.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=6000 200-400=file 200 400-1000=zeros 1000-1400=file 400 1400-6000=zeros protections: 0:1000/2 1000:1000/8 2000:4000/4
+q1440.image.ptr_400.raw_210.vs_5000.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-400=file 200 400-1000=zeros 1000-1400=file 400 1400-6000=zeros protections: 0:6000/2
+q1440.image.ptr_400.raw_600.vs_100.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.ptr_400.raw_600.vs_100.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=2000 200-400=file 200 400-1000=zeros 1000-1600=file 400 1600-2000=zeros protections: 0:1000/2 1000:1000/8
+q1440.image.ptr_400.raw_600.vs_100.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-400=file 200 400-1000=zeros 1000-1600=file 400 1600-2000=zeros protections: 0:2000/2
+q1440.image.ptr_400.raw_2000.vs_100.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.ptr_400.raw_2000.vs_100.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=2000 200-400=file 200 400-1000=zeros 1000-2000=file 400 protections: 0:1000/2 1000:1000/8
+q1440.image.ptr_400.raw_2000.vs_100.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-400=file 200 400-1000=zeros 1000-2000=file 400 protections: 0:2000/2
+q1440.image.ptr_400.raw_600.vs_0.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.ptr_400.raw_600.vs_0.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=2000 200-400=file 200 400-1000=zeros 1000-1600=file 400 1600-2000=zeros protections: 0:1000/2 1000:1000/8
+q1440.image.ptr_400.raw_600.vs_0.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-400=file 200 400-1000=zeros 1000-1600=file 400 1600-2000=zeros protections: 0:2000/2
+q1440.image.ptr_0.raw_200.vs_1000.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.ptr_0.raw_200.vs_1000.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=2000 200-400=file 200 400-2000=zeros protections: 0:1000/2 1000:1000/4
+q1440.image.ptr_0.raw_200.vs_1000.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-400=file 200 400-2000=zeros protections: 0:2000/2
+q1440.image.ptr_0.raw_1000.vs_5000.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.ptr_0.raw_1000.vs_5000.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=6000 200-400=file 200 400-6000=zeros protections: 0:1000/2 1000:5000/4
+q1440.image.ptr_0.raw_1000.vs_5000.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-400=file 200 400-6000=zeros protections: 0:6000/2
+q1440.image.ptr_400.raw_0.vs_1000.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.ptr_400.raw_0.vs_1000.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=2000 200-400=file 200 400-2000=zeros protections: 0:1000/2 1000:1000/4
+q1440.image.ptr_400.raw_0.vs_1000.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-400=file 200 400-2000=zeros protections: 0:2000/2
+q1440.image.past_the_end.raw_1000_of_600.LoadLibrary	OK	0x00000000	-	NULL/193
+q1440.image.past_the_end.raw_1000_of_600.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=C000007B
+q1440.image.past_the_end.raw_1000_of_600.IMAGE_RESOURCE	OK	0x00000000	-	NULL/193
+q1440.image.past_the_end.by_less_than_a_sector.LoadLibrary	OK	0x00000000	-	NULL/193
+q1440.image.past_the_end.by_less_than_a_sector.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=C000007B
+q1440.image.past_the_end.by_less_than_a_sector.IMAGE_RESOURCE	OK	0x00000000	-	NULL/193
+q1440.image.past_the_end.starts_behind_the_end.LoadLibrary	OK	0x00000000	-	NULL/193
+q1440.image.past_the_end.starts_behind_the_end.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=C000007B
+q1440.image.past_the_end.starts_behind_the_end.IMAGE_RESOURCE	OK	0x00000000	-	NULL/193
+q1440.image.past_the_end.vs_smaller_than_the_file_has.LoadLibrary	OK	0x00000000	-	NULL/193
+q1440.image.past_the_end.vs_smaller_than_the_file_has.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=C000007B
+q1440.image.past_the_end.vs_smaller_than_the_file_has.IMAGE_RESOURCE	OK	0x00000000	-	NULL/193
+q1440.image.alignment_200.LoadLibrary	OK	0x00000000	-	loaded/0 200-1000=file 200 protections: 0:1000/80
+q1440.image.alignment_200.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=1000 200-1000=file 200 protections: 0:1000/80
+q1440.image.alignment_200.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-1000=file 200 protections: 0:1000/2
+q1440.image.alignment_200.gap_between.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.alignment_200.gap_between.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=2000 200-1200=file 200 1200-2000=zeros protections: 0:2000/80
+q1440.image.alignment_200.gap_between.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-1200=file 200 1200-2000=zeros protections: 0:2000/2
+q1440.image.alignment_200.ptr_is_not_va.LoadLibrary	OK	0x00000000	-	NULL/193
+q1440.image.alignment_200.ptr_is_not_va.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=C000007B
+q1440.image.alignment_200.ptr_is_not_va.IMAGE_RESOURCE	OK	0x00000000	-	NULL/193
+q1440.image.alignment_200.raw_less_than_vs.LoadLibrary	OK	0x00000000	-	NULL/193
+q1440.image.alignment_200.raw_less_than_vs.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=C000007B
+q1440.image.alignment_200.raw_less_than_vs.IMAGE_RESOURCE	OK	0x00000000	-	NULL/193
+q1440.image.alignment_20.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.alignment_20.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=1000 200-1000=file 200 protections: 0:1000/80
+q1440.image.alignment_20.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-1000=file 200 protections: 0:1000/2
+q1440.image.alignment_800.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.alignment_800.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=2000 200-1800=file 200 1800-2000=zeros protections: 0:2000/80
+q1440.image.alignment_800.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-1800=file 200 1800-2000=zeros protections: 0:2000/2
+q1440.image.alignment_1000.file_alignment_1000.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.alignment_1000.file_alignment_1000.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=6000 200-2000=file 200 2000-6000=zeros protections: 0:1000/2 1000:1000/8 2000:4000/4
+q1440.image.alignment_1000.file_alignment_1000.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-2000=file 200 2000-6000=zeros protections: 0:6000/2
+q1440.image.two_sections.ptr_410.LoadLibrary	OK	0x00000000	-	NULL/487
+q1440.image.two_sections.ptr_410.SEC_IMAGE	OK	0x00000000	-	NtCreateSection=00000000 map=40000003 size=5000 200-400=file 200 400-1000=zeros 1000-1400=file 400 1400-2000=zeros 2000-2600=file 600 2600-5000=zeros protections: 0:1000/2 1000:2000/8 3000:2000/4
+q1440.image.two_sections.ptr_410.IMAGE_RESOURCE	OK	0x00000000	-	loaded/0 200-400=file 200 400-1000=zeros 1000-1400=file 400 1400-2000=zeros 2000-2600=file 600 2600-5000=zeros protections: 0:5000/2
+q1440.image.end	INFO	-	-	starts=1
+q1440.gpu.D3D11CreateDevice.HARDWARE	OK	0x00000000	-	 result=0/0 device=1 level=B000 adapter=Microsoft Basic Render Driver 1414:8C
+q1440.gpu.D3D11CreateDevice.WARP	OK	0x00000000	-	 result=0/0 device=1 level=B000 adapter=Microsoft Basic Render Driver 1414:8C
+q1440.gpu.D3D11CreateDevice.REFERENCE	OK	0x00000000	-	 result=887A0004/126 device=0 level=0
+q1440.gpu.D3D11CreateDevice.NULL	OK	0x00000000	-	 result=0/0 device=1 level=B000 adapter= 0:0
+q1440.gpu.D3D11CreateDevice.SOFTWARE	OK	0x00000000	-	 result=80070057/2 device=0 level=0
+q1440.gpu.D3D11CreateDevice.UNKNOWN	OK	0x00000000	-	 result=80070057/0 device=0 level=0
+q1440.gpu.DXGI.adapters	OK	0x00000000	-	 CreateDXGIFactory1=0/0 [Microsoft Basic Render Driver vendor=1414 device=8C subsystem=0 revision=0 flags=0 dedicated=0MB system=0MB shared=some outputs=1] first output=\\.\DISPLAY1 [Microsoft Basic Render Driver vendor=1414 device=8C subsystem=0 revision=0 flags=2 dedicated=0MB system=0MB shared=some outputs=0] then 887A0002 EnumWarpAdapter=0
+q1440.gpu.D3D12CreateDevice	OK	0x00000000	-	 default 11_0=0/0 default 12_0=0/2 WARP adapter=0/0
+q1440.gpu.Direct3DCreate9	OK	0x00000000	-	an object adapters=1 identifier=0/0 [d3d10warp.dll; Microsoft Basic Render Driver; \\.\DISPLAY1; 1414:8C] mode=0 modes X8R8G8B8=13 HAL: caps=0 vs=FFFE0300 ps=FFFF0300 devcaps=1BAFF0 type=0 create software vp=0/0 create hardware vp=0/5 REF: caps=0 vs=FFFE0300 ps=FFFF0300 devcaps=1F18550 type=0 create software vp=0/5 create hardware vp=0/5 NULLREF: caps=0 vs=FFFE0300 ps=FFFF0300 devcaps=1F18550 type=8876086C create software vp=0/0 create hardware vp=0/0 SW: caps=8876086A vs=0 ps=0 devcaps=0 type=8876086A create software vp=8876086C create hardware vp=8876086C
+q1440.gpu.Direct3DCreate9Ex	OK	0x00000000	-	 result=0/0 object=1
+q1440.gpu.D3D10	OK	0x00000000	-	 HARDWARE=0/0 WARP=0/0 10.1 HARDWARE=0/0
+q1440.gpu.DirectDraw	OK	0x00000000	-	 DirectDrawCreateEx=0/0 GetCaps=0 caps=95D007C1/F4C08241 GetDeviceIdentifier=0 [d3d10warp.dll; Microsoft Hyper-V Video; 1414:8C]
+q1440.gpu.OpenGL	OK	0x00000000	-	format=3 count=36 flags=8465 context=1/0 [Microsoft Corporation] [GDI Generic] [1.1.0]
+q1440.gpu.end	INFO	-	-	starts=14
+q1440.delete.caller_elevated.folder_label_none.file_label_none	OK	0x00000000	-	open for DELETE=ok/0 rename=yes DeleteFile=yes
+q1440.delete.caller_elevated.folder_label_none.without_DELETE_CHILD.file_label_none	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_elevated.folder_label_none.file_label_LOW	OK	0x00000000	-	open for DELETE=ok/0 rename=yes DeleteFile=yes
+q1440.delete.caller_elevated.folder_label_none.without_DELETE_CHILD.file_label_LOW	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_elevated.folder_label_none.file_label_ME	OK	0x00000000	-	open for DELETE=ok/0 rename=yes DeleteFile=yes
+q1440.delete.caller_elevated.folder_label_none.without_DELETE_CHILD.file_label_ME	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_elevated.folder_label_none.file_label_HI	OK	0x00000000	-	open for DELETE=ok/0 rename=yes DeleteFile=yes
+q1440.delete.caller_elevated.folder_label_none.without_DELETE_CHILD.file_label_HI	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_elevated.folder_label_LOW.file_label_none	OK	0x00000000	-	open for DELETE=ok/0 rename=yes DeleteFile=yes
+q1440.delete.caller_elevated.folder_label_LOW.without_DELETE_CHILD.file_label_none	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_elevated.folder_label_LOW.file_label_LOW	OK	0x00000000	-	open for DELETE=ok/0 rename=yes DeleteFile=yes
+q1440.delete.caller_elevated.folder_label_LOW.without_DELETE_CHILD.file_label_LOW	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_elevated.folder_label_LOW.file_label_ME	OK	0x00000000	-	open for DELETE=ok/0 rename=yes DeleteFile=yes
+q1440.delete.caller_elevated.folder_label_LOW.without_DELETE_CHILD.file_label_ME	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_elevated.folder_label_LOW.file_label_HI	OK	0x00000000	-	open for DELETE=ok/0 rename=yes DeleteFile=yes
+q1440.delete.caller_elevated.folder_label_LOW.without_DELETE_CHILD.file_label_HI	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_low.folder_label_none.file_label_none	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_low.folder_label_none.without_DELETE_CHILD.file_label_none	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_low.folder_label_none.file_label_LOW	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_low.folder_label_none.without_DELETE_CHILD.file_label_LOW	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_low.folder_label_none.file_label_ME	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_low.folder_label_none.without_DELETE_CHILD.file_label_ME	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_low.folder_label_none.file_label_HI	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_low.folder_label_none.without_DELETE_CHILD.file_label_HI	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_low.folder_label_LOW.file_label_none	OK	0x00000000	-	open for DELETE=ok/0 rename=yes DeleteFile=yes
+q1440.delete.caller_low.folder_label_LOW.without_DELETE_CHILD.file_label_none	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_low.folder_label_LOW.file_label_LOW	OK	0x00000000	-	open for DELETE=ok/0 rename=yes DeleteFile=yes
+q1440.delete.caller_low.folder_label_LOW.without_DELETE_CHILD.file_label_LOW	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_low.folder_label_LOW.file_label_ME	OK	0x00000000	-	open for DELETE=ok/0 rename=yes DeleteFile=yes
+q1440.delete.caller_low.folder_label_LOW.without_DELETE_CHILD.file_label_ME	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.caller_low.folder_label_LOW.file_label_HI	OK	0x00000000	-	open for DELETE=ok/0 rename=yes DeleteFile=yes
+q1440.delete.caller_low.folder_label_LOW.without_DELETE_CHILD.file_label_HI	OK	0x00000000	-	open for DELETE=no/5 rename=no/5 DeleteFile=no/5
+q1440.delete.disposition.first_Ex3.second_FALSE_then_Ex3	OK	0x00000000	-	 first.Ex(3)=00000000 second.plain(0)=00000000 second.Ex(3)=00000000 before=no/5 first closed=no/2 both closed=no/2
+q1440.delete.disposition.first_Ex3.second_FALSE	OK	0x00000000	-	 first.Ex(3)=00000000 second.plain(0)=00000000 before=there/0 first closed=there/0 both closed=there/0
+q1440.delete.disposition.first_Ex3.second_Ex3	OK	0x00000000	-	 first.Ex(3)=00000000 second.Ex(3)=00000000 before=no/5 first closed=no/2 both closed=no/2
+q1440.delete.disposition.first_Ex3	OK	0x00000000	-	 first.Ex(3)=00000000 before=no/5 first closed=no/2 both closed=no/2
+q1440.delete.disposition.first_Ex3.second_TRUE	OK	0x00000000	-	 first.Ex(3)=00000000 second.plain(1)=00000000 before=no/5 first closed=no/2 both closed=no/2
+q1440.delete.disposition.first_Ex3.first_FALSE_then_TRUE	OK	0x00000000	-	 first.Ex(3)=00000000 first.plain(0)=00000000 first.plain(1)=00000000 before=no/5 first closed=no/5 both closed=no/2
+q1440.delete.disposition.first_Ex3.second_FALSE_then_TRUE	OK	0x00000000	-	 first.Ex(3)=00000000 second.plain(0)=00000000 second.plain(1)=00000000 before=no/5 first closed=no/2 both closed=no/2
+q1440.delete.disposition.first_Ex3.second_Ex0_then_Ex3	OK	0x00000000	-	 first.Ex(3)=00000000 second.Ex(0)=00000000 second.Ex(3)=00000000 before=no/5 first closed=no/2 both closed=no/2
+q1440.delete.disposition.first_Ex3.second_FALSE_then_first_closes_second_Ex3	OK	0x00000000	-	 first.Ex(3)=00000000 second.plain(0)=00000000 before=there/0 first closed=there/0 second.Ex(3)=00000000 then=no/5 both closed=no/2
+q1440.delete.disposition.first_TRUE.second_Ex3	OK	0x00000000	-	 first.plain(1)=00000000 second.Ex(3)=00000000 before=no/5 first closed=no/5 both closed=no/2
+q1440.delete.transacted.DELETE_ON_CLOSE.commit_then_close	OK	0x00000000	-	open=0 commit=yes ended=there/0 close=yes closed=there/0 at the end=there/0
+q1440.delete.transacted.DELETE_ON_CLOSE.close_then_commit	OK	0x00000000	-	open=0 closed=there/0 commit=yes ended=no/2 at the end=no/2
+q1440.delete.transacted.DELETE_ON_CLOSE.commit_then_close.moved	OK	0x00000000	-	open=0 move=yes commit=yes ended=no/2 close=yes closed=no/2 new name=there/0 at the end=no/2
+q1440.delete.transacted.DELETE_ON_CLOSE.rollback_then_close	OK	0x00000000	-	open=0 rollback=yes ended=there/0 close=yes closed=there/0 at the end=there/0
+q1440.delete.transacted.DELETE_ON_CLOSE.close_then_rollback	OK	0x00000000	-	open=0 closed=there/0 rollback=yes ended=there/0 at the end=there/0
+q1440.delete.root.subst_letter_root	OK	0x00000000	-	DELETE=ok/0 as a normal user=ok/0
+q1440.delete.root.the_same_folder_by_its_path	OK	0x00000000	-	DELETE=ok/0 as a normal user=ok/0
+q1440.delete.root.subst_letter_root.with_DELETE	OK	0x00000000	-	DELETE=ok/0 as a normal user=ok/0
+q1440.delete.root.C_root	OK	0x00000000	-	DELETE=no/32 as a normal user=no/5 D:AI(A;;0x1000a1;;;S-1-15-3-65536-1888954469-739942743-1668119174-2468466756-4239452838-1296943325-355587736-700089176)(A;;LC;;;AU)(A;OICIIO;SDGXGWGR;;;AU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)
+q1440.delete.root.D_root	OK	0x00000000	-	DELETE=ok/0 as a normal user=no/5 D:(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICIIO;GA;;;CO)(A;OICI;0x1200a9;;;BU)(A;CI;LC;;;BU)(A;CIIO;DC;;;BU)(A;;0x1200a9;;;WD)
+q1440.delete.root.subst_letter_root.device_path	OK	0x00000000	-	DELETE=ok/0 as a normal user=ok/0
+q1440.delete.end	INFO	-	-	starts=1
+q1440.shell.COPY.subfolder_not_listable	OK	0x00000000	-	78 aborted=0 target:; source: a.txt b.txt m m\in.txt y.txt z z\in.txt
+q1440.shell.COPY.subfolder_not_listable.source_with_star	OK	0x00000000	-	78 aborted=0 target:; source: a.txt b.txt m m\in.txt y.txt z z\in.txt
+q1440.shell.MOVE.subfolder_not_listable	OK	0x00000000	-	0 aborted=0 target: a.txt b.txt m m\in.txt y.txt z z\in.txt; source:
+q1440.shell.DELETE.subfolder_not_listable	OK	0x00000000	-	78 aborted=0 target:; source: a.txt b.txt m m\in.txt y.txt z z\in.txt
+q1440.shell.COPY.file_not_readable	OK	0x00000000	-	5 aborted=0 target: a.txt; source: a.txt b.txt m m\in.txt y.txt z z\in.txt
+q1440.shell.COPY.file_not_readable.source_with_star	OK	0x00000000	-	78 aborted=0 target: a.txt; source: a.txt b.txt m m\in.txt y.txt z z\in.txt
+q1440.shell.MOVE.file_not_readable	OK	0x00000000	-	0 aborted=0 target: a.txt b.txt m m\in.txt y.txt z z\in.txt; source:
+q1440.shell.DELETE.file_not_readable	OK	0x00000000	-	0 aborted=0 target:; source:
+q1440.shell.COPY.nothing_wrong	OK	0x00000000	-	0 aborted=0 target: a.txt b.txt m m\in.txt y.txt z z\in.txt; source: a.txt b.txt m m\in.txt y.txt z z\in.txt
+q1440.shell.COPY.nothing_wrong.source_with_star	OK	0x00000000	-	0 aborted=0 target: a.txt b.txt m m\in.txt y.txt z z\in.txt; source: a.txt b.txt m m\in.txt y.txt z z\in.txt
+q1440.shell.MOVE.nothing_wrong	OK	0x00000000	-	0 aborted=0 target: a.txt b.txt m m\in.txt y.txt z z\in.txt; source:
+q1440.shell.DELETE.nothing_wrong	OK	0x00000000	-	0 aborted=0 target:; source:
+q1440.shell.COPY.subfolder_no_access	OK	0x00000000	-	78 aborted=0 target:; source: a.txt b.txt m m\in.txt y.txt z z\in.txt
+q1440.shell.COPY.subfolder_no_access.source_with_star	OK	0x00000000	-	78 aborted=0 target:; source: a.txt b.txt m m\in.txt y.txt z z\in.txt
+q1440.shell.MOVE.subfolder_no_access	OK	0x00000000	-	0 aborted=0 target: a.txt b.txt m m\in.txt y.txt z z\in.txt; source:
+q1440.shell.DELETE.subfolder_no_access	OK	0x00000000	-	78 aborted=0 target:; source: a.txt b.txt m m\in.txt y.txt z z\in.txt
+q1440.shell.end	INFO	-	-	starts=1
+q1440.notify.NotifyAddrChange.thread_lives	OK	0x00000000	-	call=997 handle=1 event after 500 ms=102 Internal=103 GetOverlappedResult=no/996 CancelIPChangeNotify=yes event=0 Internal=C0000120 GetOverlappedResult=no/995 CancelIPChangeNotify again=no/0
+q1440.notify.NotifyAddrChange.thread_returns	OK	0x00000000	-	call=997 handle=1 event after 500 ms=0 Internal=C0000120 GetOverlappedResult=no/995 CancelIPChangeNotify=no/0 event=0 Internal=C0000120 GetOverlappedResult=no/995 CancelIPChangeNotify again=no/0
+q1440.notify.NotifyAddrChange.TerminateThread	OK	0x00000000	-	call=997 handle=1 event after 500 ms=0 Internal=C0000120 GetOverlappedResult=no/995 CancelIPChangeNotify=no/0 event=0 Internal=C0000120 GetOverlappedResult=no/995 CancelIPChangeNotify again=no/0
+q1440.notify.NotifyRouteChange.thread_lives	OK	0x00000000	-	call=997 handle=1 event after 500 ms=102 Internal=103 GetOverlappedResult=no/996 CancelIPChangeNotify=yes event=0 Internal=C0000120 GetOverlappedResult=no/995 CancelIPChangeNotify again=no/0
+q1440.notify.NotifyRouteChange.thread_returns	OK	0x00000000	-	call=997 handle=1 event after 500 ms=0 Internal=C0000120 GetOverlappedResult=no/995 CancelIPChangeNotify=no/0 event=0 Internal=C0000120 GetOverlappedResult=no/995 CancelIPChangeNotify again=no/0
+q1440.notify.NotifyRouteChange.TerminateThread	OK	0x00000000	-	call=997 handle=1 event after 500 ms=0 Internal=C0000120 GetOverlappedResult=no/995 CancelIPChangeNotify=no/0 event=0 Internal=C0000120 GetOverlappedResult=no/995 CancelIPChangeNotify again=no/0
+q1440.notify.end	INFO	-	-	starts=7
+q1440.dir.FILE_LIST_DIRECTORY	OK	0x00000000	-	open=0 class 1=00000000 class 3=00000000 class 12=00000000 class 37=00000000 GetFileInformationByHandleEx(IdBoth)=yes (FileFullDirectoryInfo)=yes ReadDirectoryChangesW=no/87
+q1440.dir.FILE_READ_ATTRIBUTES	OK	0x00000000	-	open=0 class 1=C0000022 class 3=C0000022 class 12=C0000022 class 37=C0000022 GetFileInformationByHandleEx(IdBoth)=no/5 (FileFullDirectoryInfo)=no/5 ReadDirectoryChangesW=no/87
+q1440.dir.FILE_TRAVERSE	OK	0x00000000	-	open=0 class 1=C0000022 class 3=C0000022 class 12=C0000022 class 37=C0000022 GetFileInformationByHandleEx(IdBoth)=no/5 (FileFullDirectoryInfo)=no/5 ReadDirectoryChangesW=no/87
+q1440.dir.SYNCHRONIZE_only	OK	0x00000000	-	open=0 class 1=C0000022 class 3=C0000022 class 12=C0000022 class 37=C0000022 GetFileInformationByHandleEx(IdBoth)=no/5 (FileFullDirectoryInfo)=no/5 ReadDirectoryChangesW=no/87
+q1440.dir.FILE_WRITE_DATA	OK	0x00000000	-	open=0 class 1=C0000022 class 3=C0000022 class 12=C0000022 class 37=C0000022 GetFileInformationByHandleEx(IdBoth)=no/5 (FileFullDirectoryInfo)=no/5 ReadDirectoryChangesW=no/87
+q1440.dir.FILE_READ_EA	OK	0x00000000	-	open=0 class 1=C0000022 class 3=C0000022 class 12=C0000022 class 37=C0000022 GetFileInformationByHandleEx(IdBoth)=no/5 (FileFullDirectoryInfo)=no/5 ReadDirectoryChangesW=no/87
+q1440.dir.a_file.GENERIC_READ	OK	0x00000000	-	open=0 class 1=C000000D class 3=C000000D class 12=C000000D class 37=C000000D GetFileInformationByHandleEx(IdBoth)=no/87 (FileFullDirectoryInfo)=no/87 ReadDirectoryChangesW=no/87
+q1440.dir.a_file.FILE_READ_ATTRIBUTES	OK	0x00000000	-	open=0 class 1=C0000022 class 3=C0000022 class 12=C0000022 class 37=C0000022 GetFileInformationByHandleEx(IdBoth)=no/5 (FileFullDirectoryInfo)=no/5 ReadDirectoryChangesW=no/87
+q1440.dir.end	INFO	-	-	starts=1
+q1440.share.the_share_stays	OK	0x00000000	-	NetShareAdd=0 files=all last error=18 next again=no/18 open afterwards=0
+q1440.share.the_share_goes_away	OK	0x00000000	-	NetShareAdd=0 NetShareDel=0 files=a part last error=67 (33) next again=no/67 open afterwards=67
+q1440.share.the_share_and_its_sessions_go_away	OK	0x00000000	-	NetShareAdd=0 NetShareDel=0 NetSessionDel=0 files=a part last error=67 (33) next again=no/67 open afterwards=67
+q1440.share.end	INFO	-	-	starts=1

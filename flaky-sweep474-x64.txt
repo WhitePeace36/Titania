@@ -1,0 +1,7 @@
+q1440.kinds_low_no_container.key.Everyone
+q1440.kinds_low_no_container.key.Everyone_and_ALL_PACKAGES
+q1440.kinds_low_no_container.key.Everyone_and_ALL_RESTRICTED_PACKAGES
+q1440.kinds_low_no_container.key.Everyone_and_another_package
+q1440.kinds_low_no_container.key.Everyone_and_capability
+q1440.kinds_low_no_container.key.Everyone_and_package
+q1440.kinds_low_no_container.key.package_only

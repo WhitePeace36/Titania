@@ -1,0 +1,17 @@
+q1440.calls.C0000001h.error_mode_0.1_parameter_that_is_NULL
+q1440.calls.C0000001h.error_mode_0.1_string_at_100h
+q1440.calls.C0000001h.error_mode_0.5_parameters_that_are_NULL
+q1440.calls.C0000001h.error_mode_0.nothing.option_0
+q1440.calls.C0000001h.error_mode_0.nothing.option_7
+q1440.calls.C0000001h.error_mode_0.option_9
+q1440.calls.C0000001h.error_mode_0.response_at_the_end_of_the_address_space
+q1440.calls.C0000001h.error_mode_0.response_NULL
+q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.1_parameter_that_is_NULL
+q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.1_string_at_100h
+q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.5_parameters_that_are_NULL
+q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.nothing.option_0
+q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.nothing.option_1
+q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.nothing.option_7
+q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.option_9
+q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.response_at_the_end_of_the_address_space
+q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.response_NULL

@@ -1,0 +1,100 @@
+#oracle v2 suite=q1440gone ptr=4 groups=2
+q1440.atl.setup	INFO	-	-	atl.dll=1
+q1440.atl.StringRegister.ForceRemove.name	OK	0x00000000	-	there: q1440x Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringUnregister.ForceRemove.name	OK	0x00000000	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringRegister.NoRemove.name	OK	0x00000000	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringUnregister.NoRemove.name	OK	0x00000000	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringRegister.Delete.name	OK	0x00000000	-	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer; CLSID as before
+q1440.atl.StringUnregister.Delete.name	OK	0x80020009	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringRegister.ForceRemove.name_backslash	OK	0x80020009	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringUnregister.ForceRemove.name_backslash	OK	0x80020009	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringRegister.ForceRemove.path	OK	0x80020009	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringUnregister.ForceRemove.path	OK	0x80020009	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringRegister.ForceRemove.Software	OK	0x00000000	-	there: q1440x q1440x\c; subkeys of the root: as before; CLSID as before
+q1440.atl.StringUnregister.ForceRemove.Software	OK	0x00000000	-	there: q1440x q1440x\c; subkeys of the root: fewer; CLSID as before
+q1440.atl.StringRegister.NoRemove.P_empty	OK	0x00000000	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringUnregister.NoRemove.P_empty	EXC:C00000FD	-	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringRegister.Delete.P_empty	CRASH:C0000005	-	-	-
+q1440.atl.StringUnregister.Delete.P_empty	EXC:C00000FD	-	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringRegister.ForceRemove.CLSID	OK	0x00000000	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringUnregister.ForceRemove.CLSID	OK	0x00000000	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringRegister.Delete.CLSID	OK	0x00000000	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringUnregister.Delete.CLSID	OK	0x80020009	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringRegister.ForceRemove.clsid_small	OK	0x00000000	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringUnregister.ForceRemove.clsid_small	OK	0x00000000	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringRegister.ForceRemove.CLSID_backslash	OK	0x80020009	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringUnregister.ForceRemove.CLSID_backslash	OK	0x80020009	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringRegister.ForceRemove.backslash	OK	0x80020009	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringUnregister.ForceRemove.backslash	OK	0x80020009	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringRegister.ForceRemove.P_empty	CRASH:C0000005	-	-	-
+q1440.atl.StringUnregister.ForceRemove.P_empty	EXC:C00000FD	-	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.StringRegister.ForceRemove.P_empty.no_braces	CRASH:C0000005	-	-	-
+q1440.atl.StringUnregister.ForceRemove.P_empty.no_braces	EXC:C00000FD	-	-	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before; CLSID as before
+q1440.atl.end	INFO	-	-	starts=4
+q1440.names.RegOpenKeyExW.Software--q1440x	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.Software--q1440x	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.Software--q1440x	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.Software--q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.Software--q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.Software--q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.Software-q1440x-	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.Software-q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.Software-q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.Software-q1440x-	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.Software-q1440x-	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.Software-q1440x-	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.Software-q1440x--	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.Software-q1440x--	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.Software-q1440x--	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.Software-q1440x--	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.Software-q1440x--	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.Software-q1440x--	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.-Software-q1440x	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.-Software-q1440x	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.-Software-q1440x	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.-Software-q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.-Software-q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.-Software-q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.--Software-q1440x	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.--Software-q1440x	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.--Software-q1440x	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.--Software-q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.--Software-q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.--Software-q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.q1440x-	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.q1440x-	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.RegDeleteTreeA.q1440x-	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.SHDeleteKeyW.q1440x-	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.RegOpenKeyExW.-q1440x	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.-q1440x	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.-q1440x	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.-q1440x	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.RegDeleteTreeA.-q1440x	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.SHDeleteKeyW.-q1440x	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.RegOpenKeyExW.--q1440x	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.--q1440x	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.--q1440x	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.--q1440x	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.RegDeleteTreeA.--q1440x	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.SHDeleteKeyW.--q1440x	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.RegOpenKeyExW.--	OK	0	kept	opened: the_root; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.--	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.--	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.--	OK	8	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.--	OK	8	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.--	TIMEOUT	-	-	-
+q1440.names.RegOpenKeyExW.-	OK	0	kept	opened: the_root; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.-	OK	8	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.-	OK	8	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.-	TIMEOUT	-	-	-
+q1440.names.RegOpenKeyExW.empty	OK	0	kept	opened: the_root_handle_itself the_root; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.empty	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.empty	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.empty	OK	8	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.empty	OK	8	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.empty	TIMEOUT	-	-	-
+q1440.names.end	TIMEOUT	-	-	the group's time is over

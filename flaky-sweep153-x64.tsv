@@ -1,0 +1,18 @@
+1	q1440.store.CERT_STORE_CTRL_RESYNC.a_property_changed	OK	1	2148081668	certificates: before=3 after=3; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=1
+2	q1440.store.CERT_STORE_CTRL_RESYNC.a_property_changed	OK	1	2148081668	certificates: before=3 after=3; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=1
+3	q1440.store.CERT_STORE_CTRL_RESYNC.a_property_changed	CRASH:C0000005	-	-	-
+1	q1440.store.CERT_STORE_CTRL_RESYNC.Certificates_denied	OK	0	5	certificates: before=3 after=3; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=0
+2	q1440.store.CERT_STORE_CTRL_RESYNC.Certificates_denied	OK	0	5	certificates: before=3 after=3; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=0
+3	q1440.store.CERT_STORE_CTRL_RESYNC.Certificates_denied	CRASH:C0000005	-	-	-
+1	q1440.store.CERT_STORE_CTRL_RESYNC.nothing_changed	OK	1	2148081668	certificates: before=3 after=3; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=0
+2	q1440.store.CERT_STORE_CTRL_RESYNC.nothing_changed	OK	1	2148081668	certificates: before=3 after=3; the_held_one: new_pointer; another_one: same_pointer; new_property_visible=0
+3	q1440.store.CERT_STORE_CTRL_RESYNC.nothing_changed	OK	1	2148081668	certificates: before=3 after=3; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=0
+1	q1440.store.CERT_STORE_CTRL_RESYNC.one_added	OK	1	2148081668	certificates: before=3 after=4; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=0
+2	q1440.store.CERT_STORE_CTRL_RESYNC.one_added	OK	1	2148081668	certificates: before=3 after=4; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=0
+3	q1440.store.CERT_STORE_CTRL_RESYNC.one_added	CRASH:C0000005	-	-	-
+1	q1440.store.CERT_STORE_CTRL_RESYNC.one_deleted	OK	1	2148081668	certificates: before=3 after=2; the_held_one: new_pointer; another_one: gone; new_property_visible=0
+2	q1440.store.CERT_STORE_CTRL_RESYNC.one_deleted	OK	1	2148081668	certificates: before=3 after=2; the_held_one: new_pointer; another_one: gone; new_property_visible=0
+3	q1440.store.CERT_STORE_CTRL_RESYNC.one_deleted	CRASH:C0000005	-	-	-
+1	q1440.store.CERT_STORE_CTRL_RESYNC.one_deleted_that_is_held	OK	1	2148081668	certificates: before=3 after=2; the_held_one: gone; another_one: new_pointer; new_property_visible=0
+2	q1440.store.CERT_STORE_CTRL_RESYNC.one_deleted_that_is_held	OK	1	2148081668	certificates: before=3 after=2; the_held_one: gone; another_one: new_pointer; new_property_visible=0
+3	q1440.store.CERT_STORE_CTRL_RESYNC.one_deleted_that_is_held	CRASH:C0000005	-	-	-

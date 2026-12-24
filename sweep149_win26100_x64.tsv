@@ -1,0 +1,200 @@
+#oracle v2 suite=q1440net2 ptr=8 groups=10
+q1440.net2_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.net2_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.net2_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.net2_env.end	INFO	-	-	starts=1
+q1440.expires.WinINet.00_[Fri, 01 Jan 2038 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.00_[Fri, 01 Jan 2038 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.01_["Fri, 01 Jan 2038 00:00:00 GMT"]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.01_["Fri, 01 Jan 2038 00:00:00 GMT"]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.02_[Fri,01Jan203800:00:00GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.02_[Fri,01Jan203800:00:00GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.03_[Fri, 01-Jan-2038 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.03_[Fri, 01-Jan-2038 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.04_[Friday, 01-Jan-38 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.04_[Friday, 01-Jan-38 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.05_[Fri, 01 Jan 38 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.05_[Fri, 01 Jan 38 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.06_[Fri Jan  1 00:00:00 2038]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.06_[Fri Jan  1 00:00:00 2038]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.07_[01 Jan 2038 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.07_[01 Jan 2038 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.08_[01 Jan 2038]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.08_[01 Jan 2038]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.09_[Fri, 01 Jan 2038 00:00:00]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.09_[Fri, 01 Jan 2038 00:00:00]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.10_[Fri, 01 Jan 2038 00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.10_[Fri, 01 Jan 2038 00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.11_[Fri, 1 Jan 2038 0:0:0 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.11_[Fri, 1 Jan 2038 0:0:0 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.12_[Mon, 01 Jan 2038 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.12_[Mon, 01 Jan 2038 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.13_[Fri, 01 Jan 2038 00:00:00 UTC]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.13_[Fri, 01 Jan 2038 00:00:00 UTC]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.14_[Fri, 01 Jan 2038 00:00:00 +0200]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.14_[Fri, 01 Jan 2038 00:00:00 +0200]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.15_[Fri, 01 January 2038 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.15_[Fri, 01 January 2038 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.16_[fri, 01 jan 2038 00:00:00 gmt]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.16_[fri, 01 jan 2038 00:00:00 gmt]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.17_[2038-01-01T00:00:00Z]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.17_[2038-01-01T00:00:00Z]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.18_[2038-01-01 00:00:00]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.18_[2038-01-01 00:00:00]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.19_[Fri, 32 Jan 2038 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.19_[Fri, 32 Jan 2038 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.20_[Fri, 01 Jan 2038 25:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.20_[Fri, 01 Jan 2038 25:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.21_[Fri, 01 Jan 2039 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.21_[Fri, 01 Jan 2039 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.22_[Fri, 01 Jan 2500 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.22_[Fri, 01 Jan 2500 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.23_[Fri, 01 Jan 9999 23:59:59 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.23_[Fri, 01 Jan 9999 23:59:59 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.24_[Sat, 01 Jan 1600 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.24_[Sat, 01 Jan 1600 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.25_[Mon, 01 Jan 1601 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.25_[Mon, 01 Jan 1601 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.26_[Sun, 01 Jan 1899 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.26_[Sun, 01 Jan 1899 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.27_[Thu, 01 Jan 1970 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.27_[Thu, 01 Jan 1970 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.28_[Fri, 01 Jan 99 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.28_[Fri, 01 Jan 99 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.29_[Fri, 01 Jan 69 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.29_[Fri, 01 Jan 69 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.30_[Fri, 01 Jan 70 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.30_[Fri, 01 Jan 70 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.31_[]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.31_[]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.32_[0]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.32_[0]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.33_[-1]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.33_[-1]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.34_[never]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.34_[never]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.35_[2145916800]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.35_[2145916800]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.36_[Fri, 01 Jan 2038 00:00:00 GMT; expires=Thu, 01 Jan 1998 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.36_[Fri, 01 Jan 2038 00:00:00 GMT; expires=Thu, 01 Jan 1998 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.37_[Thu, 01 Jan 1998 00:00:00 GMT; expires=Fri, 01 Jan 2038 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.37_[Thu, 01 Jan 1998 00:00:00 GMT; expires=Fri, 01 Jan 2038 00:00:00 GMT]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.38_[Thu, 01 Jan 1998 00:00:00 GMT; max-age=1000]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.38_[Thu, 01 Jan 1998 00:00:00 GMT; max-age=1000]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.39_[Fri, 01 Jan 2038 00:00:00 GMT; max-age=0]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.39_[Fri, 01 Jan 2038 00:00:00 GMT; max-age=0]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.WinINet.40_[ Fri, 01 Jan 2038 00:00:00 GMT ]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[old=2; new=1] stored=no 0000-00-00T00:00:00
+q1440.expires.WinHTTP.40_[ Fri, 01 Jan 2038 00:00:00 GMT ]	OK	0	0	(first request's error) sent_before=[old=1] sent_afterwards=[new=1; old=2] stored=not_asked 0000-00-00T00:00:00
+q1440.expires.end	INFO	-	-	starts=1
+q1440.domain.WinINet.own_label	OK	0	0	second_request=0 sent=[] sent_to_sub.=[]
+q1440.domain.WinHTTP.own_label	OK	0	0	second_request=0 sent=[d0=1] sent_to_sub.=[]
+q1440.domain.WinINet.own_label_with_dot	OK	0	0	second_request=0 sent=[] sent_to_sub.=[]
+q1440.domain.WinHTTP.own_label_with_dot	OK	0	0	second_request=0 sent=[d1=1] sent_to_sub.=[]
+q1440.domain.WinINet.own_label_other_case	OK	0	0	second_request=0 sent=[] sent_to_sub.=[]
+q1440.domain.WinHTTP.own_label_other_case	OK	0	0	second_request=0 sent=[d2=1] sent_to_sub.=[]
+q1440.domain.WinINet.own_label.no_domain	OK	0	0	second_request=0 sent=[d3=1] sent_to_sub.=[]
+q1440.domain.WinHTTP.own_label.no_domain	OK	0	0	second_request=0 sent=[d3=1] sent_to_sub.=[]
+q1440.domain.WinINet.own_two_labels	OK	0	0	second_request=0 sent=[d4=1] sent_to_sub.=[d4=1]
+q1440.domain.WinHTTP.own_two_labels	OK	0	0	second_request=0 sent=[d4=1] sent_to_sub.=[d4=1]
+q1440.domain.WinINet.last_label_of_two	OK	0	0	second_request=0 sent=[] sent_to_sub.=[]
+q1440.domain.WinHTTP.last_label_of_two	OK	0	0	second_request=0 sent=[] sent_to_sub.=[]
+q1440.domain.WinINet.localhost	OK	0	0	second_request=0 sent=[] sent_to_sub.=[]
+q1440.domain.WinHTTP.localhost	OK	0	0	second_request=0 sent=[d6=1] sent_to_sub.=[]
+q1440.domain.WinINet.localhost_with_dot	OK	0	0	second_request=0 sent=[] sent_to_sub.=[]
+q1440.domain.WinHTTP.localhost_with_dot	OK	0	0	second_request=0 sent=[d7=1] sent_to_sub.=[]
+q1440.domain.WinINet.localhost.no_domain	OK	0	0	second_request=0 sent=[d8=1] sent_to_sub.=[]
+q1440.domain.WinHTTP.localhost.no_domain	OK	0	0	second_request=0 sent=[d8=1] sent_to_sub.=[]
+q1440.domain.WinINet.address	OK	0	0	second_request=0 sent=[d9=1] sent_to_sub.=[]
+q1440.domain.WinHTTP.address	OK	0	0	second_request=0 sent=[d9=1] sent_to_sub.=[]
+q1440.domain.WinINet.address_with_dot	OK	0	0	second_request=0 sent=[d10=1] sent_to_sub.=[]
+q1440.domain.WinHTTP.address_with_dot	OK	0	0	second_request=0 sent=[d10=1] sent_to_sub.=[]
+q1440.domain.WinINet.end_of_the_address	OK	0	0	second_request=0 sent=[] sent_to_sub.=[]
+q1440.domain.WinHTTP.end_of_the_address	OK	0	0	second_request=0 sent=[] sent_to_sub.=[]
+q1440.domain.end	INFO	-	-	starts=25
+q1440.export.2030	OK	1	0	exported_minus_wanted_s=363543 days_from_now_to_the_wanted_time=1104 stored_minus_wanted_s=-1 line=x0.q1440export.test|TRUE|/|FALSE|1893819543|v|1
+q1440.export.2038	OK	1	0	exported_minus_wanted_s=363543 days_from_now_to_the_wanted_time=4026 stored_minus_wanted_s=-1 line=x1.q1440export.test|TRUE|/|FALSE|2146280343|v|1
+q1440.export.2100	OK	1	0	exported_minus_wanted_s=363543 days_from_now_to_the_wanted_time=26671 stored_minus_wanted_s=-1 line=x2.q1440export.test|TRUE|/|FALSE|4102808343|v|1
+q1440.export.in_100_days	OK	1	0	exported_minus_wanted_s=363543 days_from_now_to_the_wanted_time=100 stored_minus_wanted_s=-1 line=x3.q1440export.test|TRUE|/|FALSE|(time)|v|1
+q1440.export.in_300_days	OK	1	0	exported_minus_wanted_s=363543 days_from_now_to_the_wanted_time=300 stored_minus_wanted_s=-1 line=x4.q1440export.test|TRUE|/|FALSE|(time)|v|1
+q1440.export.in_500_days	OK	1	0	exported_minus_wanted_s=363543 days_from_now_to_the_wanted_time=500 stored_minus_wanted_s=-1 line=x5.q1440export.test|TRUE|/|FALSE|(time)|v|1
+q1440.export.in_1_hour	OK	1	0	exported_minus_wanted_s=363543 days_from_now_to_the_wanted_time=0 stored_minus_wanted_s=-1 line=x6.q1440export.test|TRUE|/|FALSE|(time)|v|1
+q1440.export.session	OK	1	0	exported_minus_wanted_s=-1 days_from_now_to_the_wanted_time=-20810 stored_minus_wanted_s=-1 line=-
+q1440.export.end	INFO	-	-	starts=1
+q1440.import.one_good	OK	1	0	cookies: i0.test=a=1(3)
+q1440.import.good_bad_good	OK	1	0	cookies: i1.test=a=1(3) j1.test=a=1(3)
+q1440.import.bad_good	OK	1	0	cookies: i2.test=a=1(3)
+q1440.import.good_bad	OK	1	0	cookies: i3.test=a=1(3)
+q1440.import.only_bad	OK	0	0	cookies:
+q1440.import.empty	OK	0	0	cookies:
+q1440.import.comment_good	OK	1	0	cookies: i4.test=a=1(3)
+q1440.import.six_columns_good	OK	1	0	cookies: i5.test=none/259 j5.test=a=1(3)
+q1440.import.public_suffix.co.uk	OK	1	0	cookies: x.co.uk=none/259 co.uk=a=1(3) j6.test=a=1(3)
+q1440.import.public_suffix.com	OK	1	87	cookies: y.com=none/259
+q1440.import.public_suffix_host_only	OK	0	0	cookies: x.co.uk=none/259 co.uk=a=1(3)
+q1440.import.single_label	OK	1	0	cookies: q1440im=a=1(3) a.q1440im=none/259
+q1440.import.expired_good	OK	1	0	cookies: i7.test=none/259 j7.test=a=1(3)
+q1440.import.time_zero	OK	1	0	cookies: i8.test=none/259
+q1440.import.time_not_a_number	OK	1	0	cookies: i9.test=none/259
+q1440.import.linefeed_only	OK	0	0	cookies: i10.test=none/259 j10.test=none/259
+q1440.import.no_newline_at_the_end	OK	1	0	cookies: i11.test=a=1(3)
+q1440.import.long_5117_good	OK	1	0	cookies: i12.test=none/259 j12.test=a=1(3)
+q1440.import.long_4096_good	OK	1	0	cookies: i15.test=a=vvvvvvvvvvvvvvvvvv(4097) j15.test=a=1(3)
+q1440.import.long_5000_good	OK	1	0	cookies: i16.test=a=vvvvvvvvvvvvvvvvvv(5001) j16.test=a=1(3)
+q1440.import.long_5095_good	OK	1	0	cookies: i17.test=none/259 j17.test=a=1(3)
+q1440.import.long_5116_good	OK	1	0	cookies: i18.test=none/259 j18.test=a=1(3)
+q1440.import.long_5118_good	OK	1	0	cookies: i13.test=none/259 j13.test=a=1(3)
+q1440.import.long_20000_good	OK	1	0	cookies: i14.test=none/259 j14.test=a=1(3)
+q1440.import.end	INFO	-	-	starts=1
+q1440.import_max.longest_value.name_of_1	OK	5056	kept	(longest value that is stored) host_of_13_letters: the whole line had 5097 characters
+q1440.import_max.longest_value.name_of_10	OK	5047	kept	(longest value that is stored) host_of_13_letters: the whole line had 5097 characters
+q1440.import_max.end	INFO	-	-	starts=1
+q1440.securelo.WinINet.localhost.Set-Cookie_over_http	OK	0	0	next_http_request=0 sent=[p=1] InternetGetCookieA: http=[p=1] https=[s=1; p=1]
+q1440.securelo.WinINet.localhost.InternetSetCookieA_http	OK	1	0	next_http_request=0 sent=[] InternetGetCookieA: http=[none/259] https=[s=1]
+q1440.securelo.WinINet.localhost.InternetSetCookieA_https	OK	1	0	next_http_request=0 sent=[] InternetGetCookieA: http=[none/259] https=[s=1]
+q1440.securelo.WinHTTP.localhost.Set-Cookie_over_http	OK	0	0	next_http_request=0 sent=[p=1] InternetGetCookieA: http=[] https=[]
+q1440.securelo.WinINet.a.localhost.Set-Cookie_over_http	OK	0	0	next_http_request=0 sent=[p=1] InternetGetCookieA: http=[p=1] https=[s=1; p=1]
+q1440.securelo.WinINet.a.localhost.InternetSetCookieA_http	OK	1	0	next_http_request=0 sent=[] InternetGetCookieA: http=[none/259] https=[s=1]
+q1440.securelo.WinINet.a.localhost.InternetSetCookieA_https	OK	1	0	next_http_request=0 sent=[] InternetGetCookieA: http=[none/259] https=[s=1]
+q1440.securelo.WinHTTP.a.localhost.Set-Cookie_over_http	OK	0	0	next_http_request=0 sent=[p=1] InternetGetCookieA: http=[] https=[]
+q1440.securelo.WinINet.127.0.0.1.Set-Cookie_over_http	OK	0	0	next_http_request=0 sent=[p=1] InternetGetCookieA: http=[p=1] https=[s=1; p=1]
+q1440.securelo.WinINet.127.0.0.1.InternetSetCookieA_http	OK	1	0	next_http_request=0 sent=[] InternetGetCookieA: http=[none/259] https=[s=1]
+q1440.securelo.WinINet.127.0.0.1.InternetSetCookieA_https	OK	1	0	next_http_request=0 sent=[] InternetGetCookieA: http=[none/259] https=[s=1]
+q1440.securelo.WinHTTP.127.0.0.1.Set-Cookie_over_http	OK	0	0	next_http_request=0 sent=[p=1] InternetGetCookieA: http=[] https=[]
+q1440.securelo.WinINet.other_host.Set-Cookie_over_http	OK	0	0	next_http_request=0 sent=[p=1] InternetGetCookieA: http=[p=1] https=[s=1; p=1]
+q1440.securelo.WinINet.other_host.InternetSetCookieA_http	OK	1	0	next_http_request=0 sent=[] InternetGetCookieA: http=[none/259] https=[s=1]
+q1440.securelo.WinINet.other_host.InternetSetCookieA_https	OK	1	0	next_http_request=0 sent=[] InternetGetCookieA: http=[none/259] https=[s=1]
+q1440.securelo.WinHTTP.other_host.Set-Cookie_over_http	OK	0	0	next_http_request=0 sent=[p=1] InternetGetCookieA: http=[] https=[]
+q1440.securelo.end	INFO	-	-	starts=17
+q1440.redirect.WinINet.same_host_other_path	OK	0	0	(error) requests=2 first: cookie=[jar=1] own_headers=[secretBasic cTpx] second: cookie=[jar=1] own_headers=[secret]
+q1440.redirect.WinHTTP.same_host_other_path	OK	0	0	(error) requests=2 first: cookie=[own=1; jar=1] own_headers=[secretBasic cTpx] second: cookie=[own=1; jar=1] own_headers=[secretBasic cTpx]
+q1440.redirect.WinINet.other_port	OK	0	0	(error) requests=2 first: cookie=[jar=1] own_headers=[secretBasic cTpx] second: cookie=[jar=1] own_headers=[secret]
+q1440.redirect.WinHTTP.other_port	OK	0	0	(error) requests=2 first: cookie=[own=1; jar=1] own_headers=[secretBasic cTpx] second: cookie=[own=1; jar=1] own_headers=[secretBasic cTpx]
+q1440.redirect.WinINet.other_host	OK	0	0	(error) requests=2 first: cookie=[jar=1] own_headers=[secretBasic cTpx] second: cookie=[] own_headers=[secret]
+q1440.redirect.WinHTTP.other_host	OK	0	0	(error) requests=2 first: cookie=[own=1; jar=1] own_headers=[secretBasic cTpx] second: cookie=[own=1] own_headers=[secretBasic cTpx]
+q1440.redirect.WinINet.subdomain	OK	0	0	(error) requests=2 first: cookie=[jar=1] own_headers=[secretBasic cTpx] second: cookie=[jar=1] own_headers=[secret]
+q1440.redirect.WinHTTP.subdomain	OK	0	0	(error) requests=2 first: cookie=[own=1; jar=1] own_headers=[secretBasic cTpx] second: cookie=[own=1; jar=1] own_headers=[secretBasic cTpx]
+q1440.redirect.end	INFO	-	-	starts=1
+q1440.drip.WinINet.receive_timeout_1000.body	OK	1	0	answer_after_about_000_ms body: bytes=40 error=0 after_about_3_s
+q1440.drip.WinINet.receive_timeout_1000.head	OK	1	0	answer_after_about_3000_ms body: bytes=40 error=0 after_about_0_s
+q1440.drip.WinINet.receive_timeout_1000.silent_after_the_first_piece	OK	1	0	answer_after_about_000_ms body: bytes=5 error=0 after_about_3_s
+q1440.drip.WinINet.receive_timeout_1000.15_s_silent_after_the_first_piece	OK	1	0	answer_after_about_000_ms body: bytes=0 error=12002 after_about_4_s
+q1440.drip.WinINet.receive_timeout_1000.15_s_without_an_answer	OK	0	12002	answer_after_about_4000_ms body: bytes=0 error=0 after_about_0_s
+q1440.drip.WinHTTP.receive_timeout_1000.body	OK	1	0	answer_after_about_000_ms body: bytes=40 error=0 after_about_3_s
+q1440.drip.WinHTTP.receive_timeout_1000.head	OK	1	0	answer_after_about_3000_ms body: bytes=40 error=0 after_about_0_s
+q1440.drip.WinHTTP.receive_timeout_1000.silent_after_the_first_piece	OK	1	0	answer_after_about_000_ms body: bytes=5 error=0 after_about_3_s
+q1440.drip.WinHTTP.receive_timeout_1000.15_s_silent_after_the_first_piece	OK	1	0	answer_after_about_000_ms body: bytes=5 error=12002 after_about_4_s
+q1440.drip.WinHTTP.receive_timeout_1000.15_s_without_an_answer	OK	0	12002	answer_after_about_4000_ms body: bytes=0 error=0 after_about_0_s
+q1440.drip.end	INFO	-	-	starts=11
+q1440.limit.WinHTTP.exact.3_cookies	OK	5120	kept	(longest Cookie line with every cookie) wanted_length->cookies/length: 5000->3/5000 6000->0/0 5500->0/0 5250->0/0 5125->0/0 5062->3/5062 5093->3/5093 5109->3/5109 5117->3/5117 5121->0/0 5119->3/5119 5120->3/5120
+q1440.limit.WinHTTP.exact.5_cookies	OK	5120	kept	(longest Cookie line with every cookie) wanted_length->cookies/length: 5000->5/5000 6000->0/0 5500->0/0 5250->0/0 5125->0/0 5062->5/5062 5093->5/5093 5109->5/5109 5117->5/5117 5121->0/0 5119->5/5119 5120->5/5120
+q1440.limit.WinHTTP.exact.20_cookies	OK	5120	kept	(longest Cookie line with every cookie) wanted_length->cookies/length: 5000->20/5000 6000->0/0 5500->0/0 5250->0/0 5125->0/0 5062->20/5062 5093->20/5093 5109->20/5109 5117->20/5117 5121->0/0 5119->20/5119 5120->20/5120
+q1440.limit.WinHTTP.exact.45_cookies	OK	5120	kept	(longest Cookie line with every cookie) wanted_length->cookies/length: 5000->45/5000 6000->0/0 5500->0/0 5250->0/0 5125->0/0 5062->45/5062 5093->45/5093 5109->45/5109 5117->45/5117 5121->0/0 5119->45/5119 5120->45/5120
+q1440.limit.WinHTTP.what_the_50_count_for.40_on_each_of_two_domains	OK	80	kept	first_place=40 second_place=40
+q1440.limit.WinHTTP.what_the_50_count_for.30_host_only_and_30_of_the_domain	OK	60	kept	first_place=60 second_place=0
+q1440.limit.WinHTTP.what_the_50_count_for.40_on_each_of_two_hosts_of_a_domain	OK	80	kept	first_place=40 second_place=40
+q1440.limit.WinHTTP.what_the_50_count_for.40_on_each_of_two_paths	OK	80	kept	first_place=40 second_place=40
+q1440.limit.WinINet.180_cookies_of_5000_bytes	OK	0	0	(error of the request) set=180 sent=180 length=900358 lines=1
+q1440.limit.WinINet.220_cookies_of_5000_bytes	OK	0	0	(error of the request) set=220 sent=180 length=900358 lines=1
+q1440.limit.WinINet.400_cookies_of_5000_bytes	OK	0	0	(error of the request) set=400 sent=180 length=900358 lines=1
+q1440.limit.WinINet.800_cookies_of_5000_bytes	OK	0	0	(error of the request) set=800 sent=180 length=900358 lines=1
+q1440.limit.end	INFO	-	-	starts=5

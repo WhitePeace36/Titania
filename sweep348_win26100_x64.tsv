@@ -1,0 +1,167 @@
+#oracle v2 suite=q1440core8 ptr=8 groups=6
+q1440.strict.NtClose.as_it_raised	OK	0x00000000	-	set=1 policy=3 result=C0000008
+q1440.strict.NtClose.without_the_event	OK	0x00000000	-	set=1 policy=3 result=C0000008
+q1440.strict.NtClose.without_GetProcessMitigationPolicy	OK	0x00000000	-	set=1 result=C0000008
+q1440.strict.NtClose.without_SetLastError	OK	0x00000000	-	set=1 policy=3 result=C0000008
+q1440.strict.NtClose.without_the_handler	OK	0x00000000	-	set=1 policy=3 result=C0000008 exception=0
+q1440.strict.NtClose.twice	OK	0x00000000	-	set=1 policy=3 result=C0000008 result=C0000008
+q1440.strict.NtClose.after_a_CloseHandle_of_it	OK	0x00000000	-	set=1 policy=3 CloseHandle=0 result=C0000008
+q1440.strict.NtClose.sign_extended	OK	0x00000000	-	set=1 policy=3 result=C0000008
+q1440.strict.NtClose.value_1	OK	0x00000000	-	set=1 policy=3 result=C0000008
+q1440.strict.NtClose.value_FFF0	OK	0x00000000	-	set=1 policy=3 result=C0000008
+q1440.strict.NtClose.value_7FFFFFFC	OK	0x00000000	-	set=1 policy=3 result=C0000008
+q1440.strict.NtClose.closed_before	OK	0x00000000	-	set=1 policy=3 result=C0000008
+q1440.strict.NtClose.handler_added_before_the_policy	OK	0x00000000	-	set=1 policy=3 result=C0000008
+q1440.strict.NtClose.a_file_open	OK	0x00000000	-	set=1 policy=3 result=C0000008
+q1440.strict.NtClose.50_events_open	OK	0x00000000	-	set=1 policy=3 result=C0000008
+q1440.strict.NtClose.after_Sleep_100	OK	0x00000000	-	set=1 policy=3 result=C0000008
+q1440.strict.NtClose.as_in_push_43	OK	0x00000000	-	set=1 result=C0000008
+q1440.strict.SetEvent.as_it_raised	OK	0x00000000	-	set=1 policy=3 {C0000008} result=0
+q1440.strict.SetEvent.without_the_event	OK	0x00000000	-	set=1 policy=3 {C0000008} result=0
+q1440.strict.SetEvent.without_GetProcessMitigationPolicy	OK	0x00000000	-	set=1 {C0000008} result=0
+q1440.strict.SetEvent.without_SetLastError	OK	0x00000000	-	set=1 policy=3 {C0000008} result=0
+q1440.strict.SetEvent.without_the_handler	OK	0x00000000	-	set=1 policy=3 result=0 exception=C0000008
+q1440.strict.SetEvent.twice	OK	0x00000000	-	set=1 policy=3 {C0000008} result=0 {C0000008} result=0
+q1440.strict.SetEvent.after_a_CloseHandle_of_it	OK	0x00000000	-	set=1 policy=3 CloseHandle=0 {C0000008} result=0
+q1440.strict.SetEvent.sign_extended	OK	0x00000000	-	set=1 policy=3 result=0
+q1440.strict.SetEvent.value_1	OK	0x00000000	-	set=1 policy=3 {C0000008} result=0
+q1440.strict.SetEvent.value_FFF0	OK	0x00000000	-	set=1 policy=3 {C0000008} result=0
+q1440.strict.SetEvent.value_7FFFFFFC	OK	0x00000000	-	set=1 policy=3 {C0000008} result=0
+q1440.strict.SetEvent.closed_before	OK	0x00000000	-	set=1 policy=3 {C0000008} result=0
+q1440.strict.SetEvent.handler_added_before_the_policy	OK	0x00000000	-	set=1 policy=3 {C0000008} result=0
+q1440.strict.SetEvent.a_file_open	OK	0x00000000	-	set=1 policy=3 {C0000008} result=0
+q1440.strict.SetEvent.50_events_open	OK	0x00000000	-	set=1 policy=3 {C0000008} result=0
+q1440.strict.SetEvent.after_Sleep_100	OK	0x00000000	-	set=1 policy=3 {C0000008} result=0
+q1440.strict.SetEvent.as_in_push_43	OK	0x00000000	-	set=1 {C0000008} result=0
+q1440.strict.WaitForSingleObject.as_it_raised	OK	0x00000000	-	set=1 policy=3 {C0000008} result=FFFFFFFF
+q1440.strict.WaitForSingleObject.without_the_event	OK	0x00000000	-	set=1 policy=3 {C0000008} result=FFFFFFFF
+q1440.strict.WaitForSingleObject.without_GetProcessMitigationPolicy	OK	0x00000000	-	set=1 {C0000008} result=FFFFFFFF
+q1440.strict.WaitForSingleObject.without_SetLastError	OK	0x00000000	-	set=1 policy=3 {C0000008} result=FFFFFFFF
+q1440.strict.WaitForSingleObject.without_the_handler	OK	0x00000000	-	set=1 policy=3 result=0 exception=C0000008
+q1440.strict.WaitForSingleObject.twice	OK	0x00000000	-	set=1 policy=3 {C0000008} result=FFFFFFFF {C0000008} result=FFFFFFFF
+q1440.strict.WaitForSingleObject.after_a_CloseHandle_of_it	OK	0x00000000	-	set=1 policy=3 CloseHandle=0 {C0000008} result=FFFFFFFF
+q1440.strict.WaitForSingleObject.sign_extended	OK	0x00000000	-	set=1 policy=3 result=FFFFFFFF
+q1440.strict.WaitForSingleObject.value_1	OK	0x00000000	-	set=1 policy=3 {C0000008} result=FFFFFFFF
+q1440.strict.WaitForSingleObject.value_FFF0	OK	0x00000000	-	set=1 policy=3 {C0000008} result=FFFFFFFF
+q1440.strict.WaitForSingleObject.value_7FFFFFFC	OK	0x00000000	-	set=1 policy=3 {C0000008} result=FFFFFFFF
+q1440.strict.WaitForSingleObject.closed_before	OK	0x00000000	-	set=1 policy=3 {C0000008} result=FFFFFFFF
+q1440.strict.WaitForSingleObject.handler_added_before_the_policy	OK	0x00000000	-	set=1 policy=3 {C0000008} result=FFFFFFFF
+q1440.strict.WaitForSingleObject.a_file_open	OK	0x00000000	-	set=1 policy=3 {C0000008} result=FFFFFFFF
+q1440.strict.WaitForSingleObject.50_events_open	OK	0x00000000	-	set=1 policy=3 {C0000008} result=FFFFFFFF
+q1440.strict.WaitForSingleObject.after_Sleep_100	OK	0x00000000	-	set=1 policy=3 {C0000008} result=FFFFFFFF
+q1440.strict.WaitForSingleObject.as_in_push_43	OK	0x00000000	-	set=1 {C0000008} result=FFFFFFFF
+q1440.strict.NtSetEvent.as_it_raised	OK	0x00000000	-	set=1 policy=3 {C0000008} result=C0000008
+q1440.strict.GetHandleInformation.as_it_raised	OK	0x00000000	-	set=1 policy=3 {C0000008} result=0
+q1440.strict.NtQueryObject.as_it_raised	OK	0x00000000	-	set=1 policy=3 {C0000008} result=C0000008
+q1440.strict.ResetEvent.as_it_raised	OK	0x00000000	-	set=1 policy=3 {C0000008} result=0
+q1440.strict.ReadFile.as_it_raised	OK	0x00000000	-	set=1 policy=3 {C0000008} result=0
+q1440.strict.end	INFO	-	-	starts=57
+q1440.keep.EnumDisplayMonitors.changed	OK	0x00000000	-	result=1 changed for the caller: none
+q1440.keep.FlsFree.changed	CRASH:C0000005	-	-	-
+q1440.keep.InitOnceExecuteOnce.changed	CRASH:C0000005	-	-	-
+q1440.keep.window_procedure.SendMessage.changed	OK	0x00000000	-	result=1 changed for the caller: xmm6 xmm7 xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14 xmm15
+q1440.keep.window_procedure.DispatchMessage.changed	OK	0x00000000	-	result=1 changed for the caller: xmm6 xmm7 xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14 xmm15
+q1440.keep.window_procedure.CallWindowProc.changed	OK	0x00000000	-	result=1 changed for the caller: xmm6 xmm7 xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14 xmm15
+q1440.keep.SetTimer.DispatchMessage.changed	OK	0x00000000	-	result=1 changed for the caller: xmm6 xmm7 xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14 xmm15
+q1440.keep.EnumThreadWindows.changed	OK	0x00000000	-	result=1 changed for the caller: xmm6 xmm7 xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14 xmm15
+q1440.keep.EnumWindows.changed	OK	0x00000000	-	result=1 changed for the caller: xmm6 xmm7 xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14 xmm15
+q1440.keep.EnumChildWindows.changed	OK	0x00000000	-	result=1 changed for the caller: xmm6 xmm7 xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14 xmm15
+q1440.keep.WH_GETMESSAGE.PeekMessage.changed	CRASH:C000041D	-	-	-
+q1440.keep.WH_CALLWNDPROC.SendMessage.changed	CRASH:C000041D	-	-	-
+q1440.keep.QueueUserAPC.SleepEx.changed	CRASH:C0000005	-	-	-
+q1440.keep.EnumSystemLocalesEx.changed	OK	0x00000000	-	result=1 changed for the caller: xmm6 xmm7 xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14 xmm15
+q1440.keep.EnumFontFamiliesEx.changed	CRASH:C0000005	-	-	-
+q1440.keep.EnumProps.changed	CRASH:C0000374	-	-	-
+q1440.keep.EnumResourceTypes.changed	OK	0x00000000	-	result=0 changed for the caller: xmm6 xmm7 xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14 xmm15
+q1440.keep.thread_function.changed	OK	0x00000000	-	result=0 changed for the caller: none exit code of the thread=1
+q1440.keep.threadpool.work.changed	CRASH:C0000005	-	-	-
+q1440.keep.end	INFO	-	-	starts=20
+q1440.vol.NtClose	OK	0x00000000	-	first bytes=4C8BD1B8; rax=C0000008 rcx=ntdll.dll rdx=0 r8=private memory r9=0 r10=0 r11=246 xmm0=0 xmm1=0 xmm2=0 xmm3=0 xmm4=0 xmm5=0
+q1440.vol.NtQuerySystemTime	OK	0x00000000	-	first bytes=E93BB9F8; rax=0 rcx=kept rdx=kept r8=kept r9=kept r10=kept r11=kept xmm0=kept xmm1=kept xmm2=kept xmm3=kept xmm4=kept xmm5=kept
+q1440.vol.NtYieldExecution	OK	0x00000000	-	first bytes=4C8BD1B8; rax=40000024 rcx=ntdll.dll rdx=0 r8=private memory r9=0 r10=0 r11=246 xmm0=0 xmm1=0 xmm2=0 xmm3=0 xmm4=0 xmm5=0
+q1440.vol.NtSetEvent	OK	0x00000000	-	first bytes=4C8BD1B8; rax=FFFFFFFFC0000005 rcx=ntdll.dll rdx=0 r8=private memory r9=0 r10=0 r11=246 xmm0=0 xmm1=0 xmm2=0 xmm3=0 xmm4=0 xmm5=0
+q1440.vol.NtFlushProcessWriteBuffers	OK	0x00000000	-	first bytes=4C8BD1B8; rcx=ntdll.dll rdx=0 r8=private memory r9=0 r10=0 r11=246 xmm0=0 xmm1=0 xmm2=0 xmm3=0 xmm4=0 xmm5=0
+q1440.vol.NtTestAlert	OK	0x00000000	-	first bytes=4C8BD1B8; rax=0 rcx=ntdll.dll rdx=0 r8=private memory r9=0 r10=0 r11=246 xmm0=0 xmm1=0 xmm2=0 xmm3=0 xmm4=0 xmm5=0
+q1440.vol.ZwClose	OK	0x00000000	-	first bytes=4C8BD1B8; rax=C0000008 rcx=ntdll.dll rdx=0 r8=private memory r9=0 r10=0 r11=246 xmm0=0 xmm1=0 xmm2=0 xmm3=0 xmm4=0 xmm5=0
+q1440.vol.end	INFO	-	-	starts=1
+q1440.apc.QueueUserAPC	OK	0x00000000	-	queued=1 SleepEx=C0 ran=1; the first words of the stack: [0]=the program's routine [1]=1440 [2]=0 [3]=ntdll.dll!#8 [4]=1 [5]=the program; RtlDispatchAPC=no export of that name ordinal 8=ntdll.dll!#8
+q1440.apc.QueueUserAPC.with_an_activation_context	OK	0x00000000	-	context=made queued=1 SleepEx=C0 ran=1; the first words of the stack: [0]=the program's routine [1]=1440 [2]=the activation context [3]=ntdll.dll!#8 [4]=1 [5]=the program; RtlDispatchAPC=no export of that name ordinal 8=ntdll.dll!#8
+q1440.apc.QueueUserAPC2	OK	0x00000000	-	queued=1 SleepEx=C0 ran=1; the first words of the stack: [0]=the program's routine [1]=1440 [2]=0 [3]=ntdll.dll!#8 [4]=1 [5]=the program; RtlDispatchAPC=no export of that name ordinal 8=ntdll.dll!#8
+q1440.apc.QueueUserAPC2.special	OK	0x00000000	-	queued=1 SleepEx=0 ran=1; the first words of the stack: [0]=the program's routine [1]=1440 [2]=0 [3]=ntdll.dll!#8 [4]=2 [5]=0; RtlDispatchAPC=no export of that name ordinal 8=ntdll.dll!#8
+q1440.apc.NtQueueApcThread	OK	0x00000000	-	queued=0 SleepEx=C0 ran=1; the first words of the stack: [0]=1440 [1]=1441 [2]=1442 [3]=the program's routine [4]=1 [5]=the program; RtlDispatchAPC=no export of that name ordinal 8=ntdll.dll!#8
+q1440.apc.NtQueueApcThreadEx	OK	0x00000000	-	queued=0 SleepEx=C0 ran=1; the first words of the stack: [0]=1440 [1]=1441 [2]=1442 [3]=the program's routine [4]=1 [5]=the program; RtlDispatchAPC=no export of that name ordinal 8=ntdll.dll!#8
+q1440.apc.WriteFileEx	OK	0x00000000	-	queued=1 SleepEx=C0 ran=1; the first words of the stack: [0]=the program's routine [1]=the program [2]=0 [3]=KERNELBASE.dll [4]=1 [5]=the program; RtlDispatchAPC=no export of that name ordinal 8=ntdll.dll!#8
+q1440.apc.SetWaitableTimer	OK	0x00000000	-	queued=1 SleepEx=C0 ran=1; the first words of the stack: [0]=1440 [1]=no memory [2]=no memory [3]=the program's routine [4]=1 [5]=the program; RtlDispatchAPC=no export of that name ordinal 8=ntdll.dll!#8
+q1440.apc.end	INFO	-	-	starts=9
+q1440.ods.OutputDebugStringA.1_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=2 zero at=1 last=61] exit code=4D
+q1440.ods.OutputDebugStringA.510_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=511 zero at=510 last=70] exit code=4D
+q1440.ods.OutputDebugStringA.511_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=512 zero at=511 last=71] exit code=4D
+q1440.ods.OutputDebugStringA.512_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=513 zero at=512 last=72] exit code=4D
+q1440.ods.OutputDebugStringA.600_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=601 zero at=600 last=62] exit code=4D
+q1440.ods.OutputDebugStringA.2000_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=2001 zero at=2000 last=78] exit code=4D
+q1440.ods.OutputDebugStringA.4096_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=4097 zero at=4096 last=6E] exit code=4D
+q1440.ods.OutputDebugStringA.8000_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=8001 zero at=8000 last=72] exit code=4D
+q1440.ods.OutputDebugStringA.1_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=2 zero at=1 last=61] [ANSI length=2 zero at=1 last=61] exit code=4D
+q1440.ods.OutputDebugStringA.510_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=511 zero at=510 last=70] [ANSI length=511 zero at=510 last=70] exit code=4D
+q1440.ods.OutputDebugStringA.511_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=512 zero at=511 last=71] [ANSI length=512 zero at=511 last=71] exit code=4D
+q1440.ods.OutputDebugStringA.512_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=513 zero at=512 last=72] [ANSI length=512 zero at=511 last=71] [ANSI length=2 zero at=1 last=72] exit code=4D
+q1440.ods.OutputDebugStringA.600_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=601 zero at=600 last=62] [ANSI length=512 zero at=511 last=71] [ANSI length=90 zero at=89 last=62] exit code=4D
+q1440.ods.OutputDebugStringA.2000_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=2001 zero at=2000 last=78] [ANSI length=512 zero at=511 last=71] [ANSI length=512 zero at=511 last=68] [ANSI length=512 zero at=511 last=79] [ANSI length=468 zero at=467 last=78] exit code=4D
+q1440.ods.OutputDebugStringA.4096_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=4097 zero at=4096 last=6E] [ANSI length=512 zero at=511 last=71] [ANSI length=512 zero at=511 last=68] [ANSI length=512 zero at=511 last=79] [ANSI length=512 zero at=511 last=70] [ANSI length=512 zero at=511 last=67] [ANSI length=512 zero at=511 last=78] [ANSI length=512 zero at=511 last=6F] [ANSI length=512 zero at=511 last=66] [ANSI length=9 zero at=8 last=6E] exit code=4D
+q1440.ods.OutputDebugStringA.8000_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=8001 zero at=8000 last=72] [ANSI length=512 zero at=511 last=71] [ANSI length=512 zero at=511 last=68] [ANSI length=512 zero at=511 last=79] [ANSI length=512 zero at=511 last=70] [ANSI length=512 zero at=511 last=67] [ANSI length=512 zero at=511 last=78] [ANSI length=512 zero at=511 last=6F] [ANSI length=512 zero at=511 last=66] [ANSI length=512 zero at=511 last=77] [ANSI length=512 zero at=511 last=6E] [ANSI length=512 zero at=511 last=65] [ANSI length=512 zero at=511 last=76] [ANSI length=512 zero at=511 last=6D] [ANSI length=512 zero at=511 last=64] [ANSI length=512 zero at=511 last=75] [ANSI length=336 zero at=335 last=72] exit code=4D
+q1440.ods.OutputDebugStringW.1_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=2 zero at=1 last=61] exit code=4D
+q1440.ods.OutputDebugStringW.510_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=511 zero at=510 last=70] exit code=4D
+q1440.ods.OutputDebugStringW.511_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=512 zero at=511 last=71] exit code=4D
+q1440.ods.OutputDebugStringW.512_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=513 zero at=512 last=72] exit code=4D
+q1440.ods.OutputDebugStringW.600_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=601 zero at=600 last=62] exit code=4D
+q1440.ods.OutputDebugStringW.2000_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=2001 zero at=2000 last=78] exit code=4D
+q1440.ods.OutputDebugStringW.4096_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=4097 zero at=4096 last=6E] exit code=4D
+q1440.ods.OutputDebugStringW.8000_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=8001 zero at=8000 last=72] exit code=4D
+q1440.ods.OutputDebugStringW.1_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=2 zero at=1 last=61] [ANSI length=2 zero at=1 last=61] [ANSI length=2 zero at=1 last=61] exit code=4D
+q1440.ods.OutputDebugStringW.510_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=511 zero at=510 last=70] [ANSI length=511 zero at=510 last=70] [ANSI length=511 zero at=510 last=70] exit code=4D
+q1440.ods.OutputDebugStringW.511_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=512 zero at=511 last=71] [ANSI length=512 zero at=511 last=71] [ANSI length=512 zero at=511 last=71] exit code=4D
+q1440.ods.OutputDebugStringW.512_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=513 zero at=512 last=72] [ANSI length=513 zero at=512 last=72] [ANSI length=512 zero at=511 last=71] [ANSI length=2 zero at=1 last=72] exit code=4D
+q1440.ods.OutputDebugStringW.600_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=601 zero at=600 last=62] [ANSI length=601 zero at=600 last=62] [ANSI length=512 zero at=511 last=71] [ANSI length=90 zero at=89 last=62] exit code=4D
+q1440.ods.OutputDebugStringW.2000_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=2001 zero at=2000 last=78] [ANSI length=2001 zero at=2000 last=78] [ANSI length=512 zero at=511 last=71] [ANSI length=512 zero at=511 last=68] [ANSI length=512 zero at=511 last=79] [ANSI length=468 zero at=467 last=78] exit code=4D
+q1440.ods.OutputDebugStringW.4096_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=4097 zero at=4096 last=6E] [ANSI length=4097 zero at=4096 last=6E] [ANSI length=512 zero at=511 last=71] [ANSI length=512 zero at=511 last=68] [ANSI length=512 zero at=511 last=79] [ANSI length=512 zero at=511 last=70] [ANSI length=512 zero at=511 last=67] [ANSI length=512 zero at=511 last=78] [ANSI length=512 zero at=511 last=6F] [ANSI length=512 zero at=511 last=66] [ANSI length=9 zero at=8 last=6E] exit code=4D
+q1440.ods.OutputDebugStringW.8000_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=8001 zero at=8000 last=72] [ANSI length=8001 zero at=8000 last=72] [ANSI length=512 zero at=511 last=71] [ANSI length=512 zero at=511 last=68] [ANSI length=512 zero at=511 last=79] [ANSI length=512 zero at=511 last=70] [ANSI length=512 zero at=511 last=67] [ANSI length=512 zero at=511 last=78] [ANSI length=512 zero at=511 last=6F] [ANSI length=512 zero at=511 last=66] [ANSI length=512 zero at=511 last=77] [ANSI length=512 zero at=511 last=6E] [ANSI length=512 zero at=511 last=65] [ANSI length=512 zero at=511 last=76] [ANSI length=512 zero at=511 last=6D] [ANSI length=512 zero at=511 last=64] [ANSI length=512 zero at=511 last=75] [ANSI length=336 zero at=335 last=72] exit code=4D
+q1440.ods.DbgPrint.1_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=2 zero at=1 last=61] exit code=4D
+q1440.ods.DbgPrint.510_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=511 zero at=510 last=70] exit code=4D
+q1440.ods.DbgPrint.511_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=512 zero at=511 last=71] exit code=4D
+q1440.ods.DbgPrint.512_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=512 zero at=511 last=0A] exit code=4D
+q1440.ods.DbgPrint.600_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=512 zero at=511 last=0A] exit code=4D
+q1440.ods.DbgPrint.2000_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=512 zero at=511 last=0A] exit code=4D
+q1440.ods.DbgPrint.4096_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=512 zero at=511 last=0A] exit code=4D
+q1440.ods.DbgPrint.8000_characters.the_debugger_continues	OK	0x00000000	-	 [ANSI length=512 zero at=511 last=0A] exit code=4D
+q1440.ods.DbgPrint.1_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=2 zero at=1 last=61] exit code=4D
+q1440.ods.DbgPrint.510_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=511 zero at=510 last=70] exit code=4D
+q1440.ods.DbgPrint.511_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=512 zero at=511 last=71] exit code=4D
+q1440.ods.DbgPrint.512_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=512 zero at=511 last=0A] exit code=4D
+q1440.ods.DbgPrint.600_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=512 zero at=511 last=0A] exit code=4D
+q1440.ods.DbgPrint.2000_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=512 zero at=511 last=0A] exit code=4D
+q1440.ods.DbgPrint.4096_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=512 zero at=511 last=0A] exit code=4D
+q1440.ods.DbgPrint.8000_characters.the_debugger_refuses	OK	0x00000000	-	 [ANSI length=512 zero at=511 last=0A] exit code=4D
+q1440.ods.end	INFO	-	-	starts=1
+q1440.susp.auto_event.alone.then_another_waits	OK	0x00000000	-	suspend=0 signal=1 suspended=waits other=0; resume=1 resumed=waits other=0; signal again=1 resumed=0 other=0
+q1440.susp.auto_event.first_of_two	OK	0x00000000	-	suspend=0 signal=1 suspended=waits other=0; resume=1 resumed=waits other=0; signal again=1 resumed=0 other=0
+q1440.susp.auto_event.alone.the_main_thread_polls	OK	0x00000000	-	suspend=0 signal=1 poll=0 suspended=waits; resume=1 resumed=waits; signal again=1 resumed=0
+q1440.susp.auto_event.first_of_two.WaitForMultipleObjects	OK	0x00000000	-	suspend=0 signal=1 suspended=waits other=0; resume=1 resumed=waits other=0; signal again=1 resumed=0 other=0
+q1440.susp.auto_event.first_of_two.PulseEvent	OK	0x00000000	-	suspend=0 signal=1 suspended=waits other=0; resume=1 resumed=waits other=0; signal again=1 resumed=0 other=0
+q1440.susp.semaphore.alone.then_another_waits	OK	0x00000000	-	suspend=0 signal=1 suspended=waits other=0; resume=1 resumed=waits other=0; signal again=1 resumed=0 other=0
+q1440.susp.semaphore.first_of_two	OK	0x00000000	-	suspend=0 signal=1 suspended=waits other=0; resume=1 resumed=waits other=0; signal again=1 resumed=0 other=0
+q1440.susp.semaphore.alone.the_main_thread_polls	OK	0x00000000	-	suspend=0 signal=1 poll=0 suspended=waits; resume=1 resumed=waits; signal again=1 resumed=0
+q1440.susp.semaphore.first_of_two.WaitForMultipleObjects	OK	0x00000000	-	suspend=0 signal=1 suspended=waits other=0; resume=1 resumed=waits other=0; signal again=1 resumed=0 other=0
+q1440.susp.synchronization_timer.alone.then_another_waits	OK	0x00000000	-	suspend=0 signal=1 suspended=waits other=0; resume=1 resumed=waits other=0; signal again=1 resumed=0 other=0
+q1440.susp.synchronization_timer.first_of_two	OK	0x00000000	-	suspend=0 signal=1 suspended=waits other=0; resume=1 resumed=waits other=0; signal again=1 resumed=0 other=0
+q1440.susp.synchronization_timer.alone.the_main_thread_polls	OK	0x00000000	-	suspend=0 signal=1 poll=0 suspended=waits; resume=1 resumed=waits; signal again=1 resumed=0
+q1440.susp.synchronization_timer.first_of_two.WaitForMultipleObjects	OK	0x00000000	-	suspend=0 signal=1 suspended=waits other=0; resume=1 resumed=waits other=0; signal again=1 resumed=0 other=0
+q1440.susp.mutex.alone.then_another_waits	OK	0x00000000	-	suspend=0 signal=1 suspended=waits other=0; resume=1 resumed=waits other=0
+q1440.susp.mutex.first_of_two	OK	0x00000000	-	suspend=0 signal=1 suspended=waits other=0; resume=1 resumed=waits other=0
+q1440.susp.mutex.alone.the_main_thread_polls	OK	0x00000000	-	suspend=0 signal=1 poll=0 suspended=waits; resume=1 resumed=waits
+q1440.susp.mutex.first_of_two.WaitForMultipleObjects	OK	0x00000000	-	suspend=0 signal=1 suspended=waits other=0; resume=1 resumed=waits other=0
+q1440.susp.manual_event.alone.then_another_waits	OK	0x00000000	-	suspend=0 signal=1 suspended=waits other=0; resume=1 resumed=0 other=0; signal again=1 resumed=0 other=0
+q1440.susp.manual_event.first_of_two	OK	0x00000000	-	suspend=0 signal=1 suspended=waits other=0; resume=1 resumed=0 other=0; signal again=1 resumed=0 other=0
+q1440.susp.manual_event.alone.the_main_thread_polls	OK	0x00000000	-	suspend=0 signal=1 poll=0 suspended=waits; resume=1 resumed=0; signal again=1 resumed=0
+q1440.susp.manual_event.first_of_two.WaitForMultipleObjects	OK	0x00000000	-	suspend=0 signal=1 suspended=waits other=0; resume=1 resumed=0 other=0; signal again=1 resumed=0 other=0
+q1440.susp.manual_event.first_of_two.PulseEvent	OK	0x00000000	-	suspend=0 signal=1 suspended=waits other=0; resume=1 resumed=waits other=0; signal again=1 resumed=0 other=0
+q1440.susp.end	INFO	-	-	starts=23

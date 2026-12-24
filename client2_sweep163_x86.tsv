@@ -1,0 +1,634 @@
+#oracle v2 suite=q1440date ptr=4 groups=4
+q1440.rostore.setup	INFO	-	-	certificates=2
+q1440.rostore.readonly_attribute.commit_enable_and_open_existing.open	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_open_existing.add	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_open_existing.add_then_COMMIT	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_open_existing.add_then_COMMIT_FORCE	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_open_existing.add_then_COMMIT_CLEAR	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_open_existing.add_then_close	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_open_existing.add_then_close_CHECK	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_open_existing.COMMIT_without_change	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_open_existing.COMMIT_FORCE_without_change	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable.open	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable.add	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable.add_then_COMMIT	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable.add_then_COMMIT_FORCE	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable.add_then_COMMIT_CLEAR	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable.add_then_close	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable.add_then_close_CHECK	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable.COMMIT_without_change	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable.COMMIT_FORCE_without_change	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_READONLY_FLAG.open	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_READONLY_FLAG.add	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_READONLY_FLAG.add_then_COMMIT	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_READONLY_FLAG.add_then_COMMIT_FORCE	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_READONLY_FLAG.add_then_COMMIT_CLEAR	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_READONLY_FLAG.add_then_close	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_READONLY_FLAG.add_then_close_CHECK	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_READONLY_FLAG.COMMIT_without_change	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_READONLY_FLAG.COMMIT_FORCE_without_change	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.open_existing.open	OK	1	0	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.open_existing.add	OK	1	0	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=1
+q1440.rostore.readonly_attribute.open_existing.add_then_COMMIT	OK	0	120	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=1
+q1440.rostore.readonly_attribute.open_existing.add_then_COMMIT_FORCE	OK	0	120	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=1
+q1440.rostore.readonly_attribute.open_existing.add_then_COMMIT_CLEAR	OK	0	120	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=1
+q1440.rostore.readonly_attribute.open_existing.add_then_close	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=1
+q1440.rostore.readonly_attribute.open_existing.add_then_close_CHECK	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=1
+q1440.rostore.readonly_attribute.open_existing.COMMIT_without_change	OK	0	120	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=1
+q1440.rostore.readonly_attribute.open_existing.COMMIT_FORCE_without_change	OK	0	120	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=1
+q1440.rostore.readonly_attribute.commit_enable_and_CREATE_NEW.open	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_CREATE_NEW.add	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_CREATE_NEW.add_then_COMMIT	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_CREATE_NEW.add_then_COMMIT_FORCE	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_CREATE_NEW.add_then_COMMIT_CLEAR	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_CREATE_NEW.add_then_close	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_CREATE_NEW.add_then_close_CHECK	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_CREATE_NEW.COMMIT_without_change	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.readonly_attribute.commit_enable_and_CREATE_NEW.COMMIT_FORCE_without_change	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_open_existing.open	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_open_existing.add	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_open_existing.add_then_COMMIT	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_open_existing.add_then_COMMIT_FORCE	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_open_existing.add_then_COMMIT_CLEAR	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_open_existing.add_then_close	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_open_existing.add_then_close_CHECK	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_open_existing.COMMIT_without_change	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_open_existing.COMMIT_FORCE_without_change	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable.open	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable.add	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable.add_then_COMMIT	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable.add_then_COMMIT_FORCE	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable.add_then_COMMIT_CLEAR	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable.add_then_close	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable.add_then_close_CHECK	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable.COMMIT_without_change	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable.COMMIT_FORCE_without_change	OK	0	5	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_READONLY_FLAG.open	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_READONLY_FLAG.add	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_READONLY_FLAG.add_then_COMMIT	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_READONLY_FLAG.add_then_COMMIT_FORCE	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_READONLY_FLAG.add_then_COMMIT_CLEAR	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_READONLY_FLAG.add_then_close	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_READONLY_FLAG.add_then_close_CHECK	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_READONLY_FLAG.COMMIT_without_change	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_READONLY_FLAG.COMMIT_FORCE_without_change	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.open_existing.open	OK	1	0	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.open_existing.add	OK	1	0	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.write_denied_by_the_DACL.open_existing.add_then_COMMIT	OK	0	120	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.write_denied_by_the_DACL.open_existing.add_then_COMMIT_FORCE	OK	0	120	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.write_denied_by_the_DACL.open_existing.add_then_COMMIT_CLEAR	OK	0	120	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.write_denied_by_the_DACL.open_existing.add_then_close	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.write_denied_by_the_DACL.open_existing.add_then_close_CHECK	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.write_denied_by_the_DACL.open_existing.COMMIT_without_change	OK	0	120	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.write_denied_by_the_DACL.open_existing.COMMIT_FORCE_without_change	OK	0	120	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_CREATE_NEW.open	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_CREATE_NEW.add	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_CREATE_NEW.add_then_COMMIT	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_CREATE_NEW.add_then_COMMIT_FORCE	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_CREATE_NEW.add_then_COMMIT_CLEAR	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_CREATE_NEW.add_then_close	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_CREATE_NEW.add_then_close_CHECK	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_CREATE_NEW.COMMIT_without_change	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.write_denied_by_the_DACL.commit_enable_and_CREATE_NEW.COMMIT_FORCE_without_change	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_open_existing.open	OK	0	32	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_open_existing.add	OK	0	32	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_open_existing.add_then_COMMIT	OK	0	32	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_open_existing.add_then_COMMIT_FORCE	OK	0	32	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_open_existing.add_then_COMMIT_CLEAR	OK	0	32	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_open_existing.add_then_close	OK	0	32	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_open_existing.add_then_close_CHECK	OK	0	32	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_open_existing.COMMIT_without_change	OK	0	32	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_open_existing.COMMIT_FORCE_without_change	OK	0	32	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable.open	OK	0	32	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable.add	OK	0	32	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable.add_then_COMMIT	OK	0	32	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable.add_then_COMMIT_FORCE	OK	0	32	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable.add_then_COMMIT_CLEAR	OK	0	32	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable.add_then_close	OK	0	32	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable.add_then_close_CHECK	OK	0	32	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable.COMMIT_without_change	OK	0	32	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable.COMMIT_FORCE_without_change	OK	0	32	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_READONLY_FLAG.open	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_READONLY_FLAG.add	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_READONLY_FLAG.add_then_COMMIT	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_READONLY_FLAG.add_then_COMMIT_FORCE	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_READONLY_FLAG.add_then_COMMIT_CLEAR	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_READONLY_FLAG.add_then_close	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_READONLY_FLAG.add_then_close_CHECK	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_READONLY_FLAG.COMMIT_without_change	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_READONLY_FLAG.COMMIT_FORCE_without_change	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.open_existing.open	OK	1	0	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.open_existing.add	OK	1	0	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.open_existing.add_then_COMMIT	OK	0	120	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.open_existing.add_then_COMMIT_FORCE	OK	0	120	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.open_existing.add_then_COMMIT_CLEAR	OK	0	120	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.open_existing.add_then_close	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.open_existing.add_then_close_CHECK	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.open_existing.COMMIT_without_change	OK	0	120	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.open_existing.COMMIT_FORCE_without_change	OK	0	120	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_CREATE_NEW.open	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_CREATE_NEW.add	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_CREATE_NEW.add_then_COMMIT	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_CREATE_NEW.add_then_COMMIT_FORCE	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_CREATE_NEW.add_then_COMMIT_CLEAR	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_CREATE_NEW.add_then_close	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_CREATE_NEW.add_then_close_CHECK	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_CREATE_NEW.COMMIT_without_change	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.held_by_a_handle_without_FILE_SHARE_WRITE.commit_enable_and_CREATE_NEW.COMMIT_FORCE_without_change	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable_and_open_existing.open	OK	1	0	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable_and_open_existing.add	OK	1	0	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=0
+q1440.rostore.writable.commit_enable_and_open_existing.add_then_COMMIT	OK	1	2148081668	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=0
+q1440.rostore.writable.commit_enable_and_open_existing.add_then_COMMIT_FORCE	OK	1	2148081668	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=0
+q1440.rostore.writable.commit_enable_and_open_existing.add_then_COMMIT_CLEAR	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.writable.commit_enable_and_open_existing.add_then_close	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=0
+q1440.rostore.writable.commit_enable_and_open_existing.add_then_close_CHECK	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=0
+q1440.rostore.writable.commit_enable_and_open_existing.COMMIT_without_change	OK	1	kept	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.writable.commit_enable_and_open_existing.COMMIT_FORCE_without_change	OK	1	2148081668	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.writable.commit_enable.open	OK	1	0	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable.add	OK	1	0	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=0
+q1440.rostore.writable.commit_enable.add_then_COMMIT	OK	1	2148081668	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=0
+q1440.rostore.writable.commit_enable.add_then_COMMIT_FORCE	OK	1	2148081668	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=0
+q1440.rostore.writable.commit_enable.add_then_COMMIT_CLEAR	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.writable.commit_enable.add_then_close	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=0
+q1440.rostore.writable.commit_enable.add_then_close_CHECK	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=0
+q1440.rostore.writable.commit_enable.COMMIT_without_change	OK	1	kept	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.writable.commit_enable.COMMIT_FORCE_without_change	OK	1	2148081668	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.writable.commit_enable_and_READONLY_FLAG.open	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable_and_READONLY_FLAG.add	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable_and_READONLY_FLAG.add_then_COMMIT	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable_and_READONLY_FLAG.add_then_COMMIT_FORCE	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable_and_READONLY_FLAG.add_then_COMMIT_CLEAR	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable_and_READONLY_FLAG.add_then_close	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable_and_READONLY_FLAG.add_then_close_CHECK	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable_and_READONLY_FLAG.COMMIT_without_change	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable_and_READONLY_FLAG.COMMIT_FORCE_without_change	OK	0	2147942487	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.open_existing.open	OK	1	0	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.open_existing.add	OK	1	0	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.writable.open_existing.add_then_COMMIT	OK	0	120	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.writable.open_existing.add_then_COMMIT_FORCE	OK	0	120	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.writable.open_existing.add_then_COMMIT_CLEAR	OK	0	120	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.writable.open_existing.add_then_close	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.writable.open_existing.add_then_close_CHECK	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.writable.open_existing.COMMIT_without_change	OK	0	120	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.writable.open_existing.COMMIT_FORCE_without_change	OK	0	120	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=0
+q1440.rostore.writable.commit_enable_and_CREATE_NEW.open	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable_and_CREATE_NEW.add	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable_and_CREATE_NEW.add_then_COMMIT	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable_and_CREATE_NEW.add_then_COMMIT_FORCE	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable_and_CREATE_NEW.add_then_COMMIT_CLEAR	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable_and_CREATE_NEW.add_then_close	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable_and_CREATE_NEW.add_then_close_CHECK	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable_and_CREATE_NEW.COMMIT_without_change	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.writable.commit_enable_and_CREATE_NEW.COMMIT_FORCE_without_change	OK	0	80	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.created_by_the_open_then_readonly.commit_enable.open	OK	1	0	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: -1, afterwards 0
+q1440.rostore.created_by_the_open_then_readonly.commit_enable.add	OK	1	0	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: -1, afterwards 1; attribute_readonly=1
+q1440.rostore.created_by_the_open_then_readonly.commit_enable.add_then_COMMIT	OK	1	2148081668	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: -1, afterwards 1; attribute_readonly=1
+q1440.rostore.created_by_the_open_then_readonly.commit_enable.add_then_COMMIT_FORCE	OK	1	2148081668	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: -1, afterwards 1; attribute_readonly=1
+q1440.rostore.created_by_the_open_then_readonly.commit_enable.add_then_COMMIT_CLEAR	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: -1, afterwards 0; attribute_readonly=1
+q1440.rostore.created_by_the_open_then_readonly.commit_enable.add_then_close	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: -1, afterwards 1; attribute_readonly=1
+q1440.rostore.created_by_the_open_then_readonly.commit_enable.add_then_close_CHECK	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: -1, afterwards 1; attribute_readonly=1
+q1440.rostore.created_by_the_open_then_readonly.commit_enable.COMMIT_without_change	OK	1	kept	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: -1, afterwards 0; attribute_readonly=1
+q1440.rostore.created_by_the_open_then_readonly.commit_enable.COMMIT_FORCE_without_change	OK	1	2148081668	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: -1, afterwards 0; attribute_readonly=1
+q1440.rostore.created_by_the_open_then_readonly.commit_enable_and_CREATE_NEW.open	OK	1	0	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: -1, afterwards 0
+q1440.rostore.created_by_the_open_then_readonly.commit_enable_and_CREATE_NEW.add	OK	1	0	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: -1, afterwards 1; attribute_readonly=1
+q1440.rostore.created_by_the_open_then_readonly.commit_enable_and_CREATE_NEW.add_then_COMMIT	OK	1	2148081668	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: -1, afterwards 1; attribute_readonly=1
+q1440.rostore.created_by_the_open_then_readonly.commit_enable_and_CREATE_NEW.add_then_COMMIT_FORCE	OK	1	2148081668	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: -1, afterwards 1; attribute_readonly=1
+q1440.rostore.created_by_the_open_then_readonly.commit_enable_and_CREATE_NEW.add_then_COMMIT_CLEAR	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: -1, afterwards 0; attribute_readonly=1
+q1440.rostore.created_by_the_open_then_readonly.commit_enable_and_CREATE_NEW.add_then_close	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: -1, afterwards 1; attribute_readonly=1
+q1440.rostore.created_by_the_open_then_readonly.commit_enable_and_CREATE_NEW.add_then_close_CHECK	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: -1, afterwards 1; attribute_readonly=1
+q1440.rostore.created_by_the_open_then_readonly.commit_enable_and_CREATE_NEW.COMMIT_without_change	OK	1	kept	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: -1, afterwards 0; attribute_readonly=1
+q1440.rostore.created_by_the_open_then_readonly.commit_enable_and_CREATE_NEW.COMMIT_FORCE_without_change	OK	1	2148081668	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: -1, afterwards 0; attribute_readonly=1
+q1440.rostore.existing_then_readonly_after_the_open.commit_enable_and_open_existing.open	OK	1	0	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.existing_then_readonly_after_the_open.commit_enable_and_open_existing.add	OK	1	0	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=1
+q1440.rostore.existing_then_readonly_after_the_open.commit_enable_and_open_existing.add_then_COMMIT	OK	1	2148081668	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=1
+q1440.rostore.existing_then_readonly_after_the_open.commit_enable_and_open_existing.add_then_COMMIT_FORCE	OK	1	2148081668	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=1
+q1440.rostore.existing_then_readonly_after_the_open.commit_enable_and_open_existing.add_then_COMMIT_CLEAR	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=1
+q1440.rostore.existing_then_readonly_after_the_open.commit_enable_and_open_existing.add_then_close	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=1
+q1440.rostore.existing_then_readonly_after_the_open.commit_enable_and_open_existing.add_then_close_CHECK	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=1
+q1440.rostore.existing_then_readonly_after_the_open.commit_enable_and_open_existing.COMMIT_without_change	OK	1	kept	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=1
+q1440.rostore.existing_then_readonly_after_the_open.commit_enable_and_open_existing.COMMIT_FORCE_without_change	OK	1	2148081668	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=1
+q1440.rostore.existing_then_readonly_after_the_open.commit_enable.open	OK	1	0	(CertOpenStore) file_exists_after_the_open=1 certificates in the file: 1, afterwards 1
+q1440.rostore.existing_then_readonly_after_the_open.commit_enable.add	OK	1	0	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=1
+q1440.rostore.existing_then_readonly_after_the_open.commit_enable.add_then_COMMIT	OK	1	2148081668	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=1
+q1440.rostore.existing_then_readonly_after_the_open.commit_enable.add_then_COMMIT_FORCE	OK	1	2148081668	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=1
+q1440.rostore.existing_then_readonly_after_the_open.commit_enable.add_then_COMMIT_CLEAR	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=1
+q1440.rostore.existing_then_readonly_after_the_open.commit_enable.add_then_close	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=1
+q1440.rostore.existing_then_readonly_after_the_open.commit_enable.add_then_close_CHECK	OK	1	kept	opened, file_exists_after_the_open=1; add=1/0 CertCloseStore_afterwards=-1/-1 certificates in the file: 1, afterwards 2; attribute_readonly=1
+q1440.rostore.existing_then_readonly_after_the_open.commit_enable.COMMIT_without_change	OK	1	kept	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=1
+q1440.rostore.existing_then_readonly_after_the_open.commit_enable.COMMIT_FORCE_without_change	OK	1	2148081668	opened, file_exists_after_the_open=1; add=-1/-1 CertCloseStore_afterwards=1/-1 certificates in the file: 1, afterwards 1; attribute_readonly=1
+q1440.rostore.end	INFO	-	-	starts=1
+q1440.delete.WinINet.old_is_a_session_cookie.[Thu, 01-Jan-1970 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_is_a_session_cookie.[Thu, 01 Jan 1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_is_a_session_cookie.[Thu, 01 Jan 1970 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_is_a_session_cookie.[Thu, 01-Jan-1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_is_a_session_cookie.[Thu, 01-Jan-70 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2070-01-05
+q1440.delete.WinINet.old_is_a_session_cookie.[Thu, 01-Jan-70 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2070-01-05
+q1440.delete.WinINet.old_is_a_session_cookie.[Fri, 01 Jan 70 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2070-01-05
+q1440.delete.WinINet.old_is_a_session_cookie.[Thu, 01 Jan 70 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2070-01-05
+q1440.delete.WinINet.old_is_a_session_cookie.[Thu, 01 Jan 1970 00:00:10 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_is_a_session_cookie.[Thursday, 01-Jan-70 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2070-01-05
+q1440.delete.WinINet.old_is_a_session_cookie.[Thu, 1 Jan 1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_is_a_session_cookie.[Fri, 02-Jan-1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_is_a_session_cookie.[Fri, 02 Jan 1970 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_is_a_session_cookie.[Sun, 01 Feb 1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_is_a_session_cookie.[Fri, 01-Jan-1971 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_is_a_session_cookie.[Fri, 31-Dec-1971 23:59:59 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_is_a_session_cookie.[Tue, 01 Jan 1980 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_is_a_session_cookie.[Mon, 01-Jan-1990 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_is_a_session_cookie.[Fri, 31-Dec-1999 23:59:59 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_is_a_session_cookie.[Sat, 01 Jan 2000 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_is_a_session_cookie.[Wed, 31-Dec-69 23:59:59 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2070-01-05
+q1440.delete.WinINet.old_is_a_session_cookie.[Wed, 31 Dec 1969 23:59:59 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_is_a_session_cookie.[Sat, 01-Jan-2000 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_is_a_session_cookie.[Fri, 01-Jan-2038 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2038-01-05
+q1440.delete.WinINet.old_has_a_date.[Thu, 01-Jan-1970 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_has_a_date.[Thu, 01 Jan 1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_has_a_date.[Thu, 01 Jan 1970 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_has_a_date.[Thu, 01-Jan-1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_has_a_date.[Thu, 01-Jan-70 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2070-01-05
+q1440.delete.WinINet.old_has_a_date.[Thu, 01-Jan-70 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2070-01-05
+q1440.delete.WinINet.old_has_a_date.[Fri, 01 Jan 70 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2070-01-05
+q1440.delete.WinINet.old_has_a_date.[Thu, 01 Jan 70 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2070-01-05
+q1440.delete.WinINet.old_has_a_date.[Thu, 01 Jan 1970 00:00:10 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_has_a_date.[Thursday, 01-Jan-70 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2070-01-05
+q1440.delete.WinINet.old_has_a_date.[Thu, 1 Jan 1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_has_a_date.[Fri, 02-Jan-1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_has_a_date.[Fri, 02 Jan 1970 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_has_a_date.[Sun, 01 Feb 1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_has_a_date.[Fri, 01-Jan-1971 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_has_a_date.[Fri, 31-Dec-1971 23:59:59 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_has_a_date.[Tue, 01 Jan 1980 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_has_a_date.[Mon, 01-Jan-1990 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_has_a_date.[Fri, 31-Dec-1999 23:59:59 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_has_a_date.[Sat, 01 Jan 2000 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_has_a_date.[Wed, 31-Dec-69 23:59:59 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2070-01-05
+q1440.delete.WinINet.old_has_a_date.[Wed, 31 Dec 1969 23:59:59 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_has_a_date.[Sat, 01-Jan-2000 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.delete.WinINet.old_has_a_date.[Fri, 01-Jan-2038 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2038-01-05
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Thu, 01-Jan-1970 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Thu, 01 Jan 1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Thu, 01 Jan 1970 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Thu, 01-Jan-1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Thu, 01-Jan-70 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Thu, 01-Jan-70 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Fri, 01 Jan 70 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Thu, 01 Jan 70 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Thu, 01 Jan 1970 00:00:10 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Thursday, 01-Jan-70 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Thu, 1 Jan 1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Fri, 02-Jan-1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Fri, 02 Jan 1970 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Sun, 01 Feb 1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Fri, 01-Jan-1971 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Fri, 31-Dec-1971 23:59:59 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Tue, 01 Jan 1980 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Mon, 01-Jan-1990 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Fri, 31-Dec-1999 23:59:59 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Sat, 01 Jan 2000 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Wed, 31-Dec-69 23:59:59 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Wed, 31 Dec 1969 23:59:59 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Sat, 01-Jan-2000 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_is_a_session_cookie.[Fri, 01-Jan-2038 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Thu, 01-Jan-1970 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Thu, 01 Jan 1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Thu, 01 Jan 1970 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Thu, 01-Jan-1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Thu, 01-Jan-70 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Thu, 01-Jan-70 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Fri, 01 Jan 70 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Thu, 01 Jan 70 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Thu, 01 Jan 1970 00:00:10 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Thursday, 01-Jan-70 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Thu, 1 Jan 1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Fri, 02-Jan-1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Fri, 02 Jan 1970 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Sun, 01 Feb 1970 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Fri, 01-Jan-1971 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Fri, 31-Dec-1971 23:59:59 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Tue, 01 Jan 1980 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Mon, 01-Jan-1990 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Fri, 31-Dec-1999 23:59:59 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Sat, 01 Jan 2000 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Wed, 31-Dec-69 23:59:59 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Wed, 31 Dec 1969 23:59:59 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Sat, 01-Jan-2000 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.delete.WinHTTP.old_has_a_date.[Fri, 01-Jan-2038 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.delete.InternetSetCookieA.[Thu, 01-Jan-1970 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.delete.InternetSetCookieA.[Thu, 01 Jan 1970 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.delete.InternetSetCookieA.[Thu, 01 Jan 1970 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.delete.InternetSetCookieA.[Thu, 01-Jan-1970 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.delete.InternetSetCookieA.[Thu, 01-Jan-70 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2070-01-05
+q1440.delete.InternetSetCookieA.[Thu, 01-Jan-70 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2070-01-05
+q1440.delete.InternetSetCookieA.[Fri, 01 Jan 70 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2070-01-05
+q1440.delete.InternetSetCookieA.[Thu, 01 Jan 70 00:00:01 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2070-01-05
+q1440.delete.InternetSetCookieA.[Thu, 01 Jan 1970 00:00:10 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.delete.InternetSetCookieA.[Thursday, 01-Jan-70 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2070-01-05
+q1440.delete.InternetSetCookieA.[Thu, 1 Jan 1970 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.delete.InternetSetCookieA.[Fri, 02-Jan-1970 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.delete.InternetSetCookieA.[Fri, 02 Jan 1970 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.delete.InternetSetCookieA.[Sun, 01 Feb 1970 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.delete.InternetSetCookieA.[Fri, 01-Jan-1971 00:00:01 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.delete.InternetSetCookieA.[Fri, 31-Dec-1971 23:59:59 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.delete.InternetSetCookieA.[Tue, 01 Jan 1980 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.delete.InternetSetCookieA.[Mon, 01-Jan-1990 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.delete.InternetSetCookieA.[Fri, 31-Dec-1999 23:59:59 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.delete.InternetSetCookieA.[Sat, 01 Jan 2000 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.delete.InternetSetCookieA.[Wed, 31-Dec-69 23:59:59 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2070-01-05
+q1440.delete.InternetSetCookieA.[Wed, 31 Dec 1969 23:59:59 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.delete.InternetSetCookieA.[Sat, 01-Jan-2000 00:00:00 GMT]	OK	1	0	cookie_afterwards=[(error 259)] date=-
+q1440.delete.InternetSetCookieA.[Fri, 01-Jan-2038 00:00:00 GMT]	OK	1	0	cookie_afterwards=[old=2] date=2038-01-05
+q1440.delete.end	INFO	-	-	starts=1
+q1440.years_blanks.WinINet.year_68_[Fri, 01 Jan 68 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2068-01-05
+q1440.years_blanks.WinINet.year_69_[Fri, 01 Jan 69 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2069-01-05
+q1440.years_blanks.WinINet.year_70_[Fri, 01 Jan 70 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2070-01-05
+q1440.years_blanks.WinINet.year_71_[Fri, 01 Jan 71 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2071-01-05
+q1440.years_blanks.WinINet.year_72_[Fri, 01 Jan 72 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2072-01-05
+q1440.years_blanks.WinINet.year_73_[Fri, 01 Jan 73 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2073-01-05
+q1440.years_blanks.WinINet.year_74_[Fri, 01 Jan 74 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2074-01-05
+q1440.years_blanks.WinINet.year_75_[Fri, 01 Jan 75 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2075-01-05
+q1440.years_blanks.WinINet.year_76_[Fri, 01 Jan 76 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2076-01-05
+q1440.years_blanks.WinINet.year_77_[Fri, 01 Jan 77 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2077-01-05
+q1440.years_blanks.WinINet.year_78_[Fri, 01 Jan 78 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2078-01-05
+q1440.years_blanks.WinINet.year_79_[Fri, 01 Jan 79 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2079-01-05
+q1440.years_blanks.WinINet.year_80_[Fri, 01 Jan 80 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_81_[Fri, 01 Jan 81 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_82_[Fri, 01 Jan 82 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_83_[Fri, 01 Jan 83 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_84_[Fri, 01 Jan 84 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_85_[Fri, 01 Jan 85 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_86_[Fri, 01 Jan 86 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_87_[Fri, 01 Jan 87 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_88_[Fri, 01 Jan 88 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_89_[Fri, 01 Jan 89 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_90_[Fri, 01 Jan 90 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_91_[Fri, 01 Jan 91 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_92_[Fri, 01 Jan 92 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_93_[Fri, 01 Jan 93 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_94_[Fri, 01 Jan 94 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_95_[Fri, 01 Jan 95 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_96_[Fri, 01 Jan 96 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_97_[Fri, 01 Jan 97 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_98_[Fri, 01 Jan 98 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_99_[Fri, 01 Jan 99 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_00_[Fri, 01 Jan 00 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_01_[Fri, 01 Jan 01 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_02_[Fri, 01 Jan 02 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_03_[Fri, 01 Jan 03 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_04_[Fri, 01 Jan 04 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_05_[Fri, 01 Jan 05 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_06_[Fri, 01 Jan 06 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_07_[Fri, 01 Jan 07 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_08_[Fri, 01 Jan 08 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_09_[Fri, 01 Jan 09 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_10_[Fri, 01 Jan 10 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_11_[Fri, 01 Jan 11 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_12_[Fri, 01 Jan 12 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_13_[Fri, 01 Jan 13 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_14_[Fri, 01 Jan 14 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_15_[Fri, 01 Jan 15 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_16_[Fri, 01 Jan 16 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_17_[Fri, 01 Jan 17 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_18_[Fri, 01 Jan 18 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_19_[Fri, 01 Jan 19 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_20_[Fri, 01 Jan 20 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_21_[Fri, 01 Jan 21 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_22_[Fri, 01 Jan 22 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_23_[Fri, 01 Jan 23 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_24_[Fri, 01 Jan 24 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_25_[Fri, 01 Jan 25 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_26_[Fri, 01 Jan 26 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_blanks.WinINet.year_27_[Fri, 01 Jan 27 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2027-01-05
+q1440.years_blanks.WinINet.year_28_[Fri, 01 Jan 28 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2028-01-05
+q1440.years_blanks.WinINet.year_29_[Fri, 01 Jan 29 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2029-01-05
+q1440.years_blanks.WinINet.year_30_[Fri, 01 Jan 30 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2030-01-05
+q1440.years_blanks.WinINet.year_31_[Fri, 01 Jan 31 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2031-01-05
+q1440.years_blanks.WinINet.year_32_[Fri, 01 Jan 32 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2032-01-05
+q1440.years_blanks.WinINet.year_33_[Fri, 01 Jan 33 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2033-01-05
+q1440.years_blanks.WinINet.year_34_[Fri, 01 Jan 34 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2034-01-05
+q1440.years_blanks.WinINet.year_35_[Fri, 01 Jan 35 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2035-01-05
+q1440.years_blanks.WinINet.year_36_[Fri, 01 Jan 36 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2036-01-05
+q1440.years_blanks.WinINet.year_37_[Fri, 01 Jan 37 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2037-01-05
+q1440.years_blanks.WinINet.year_38_[Fri, 01 Jan 38 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2038-01-05
+q1440.years_blanks.WinINet.year_39_[Fri, 01 Jan 39 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2039-01-05
+q1440.years_blanks.WinINet.year_40_[Fri, 01 Jan 40 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2040-01-05
+q1440.years_blanks.WinHTTP.year_68_[Fri, 01 Jan 68 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_69_[Fri, 01 Jan 69 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_70_[Fri, 01 Jan 70 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_71_[Fri, 01 Jan 71 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_72_[Fri, 01 Jan 72 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_73_[Fri, 01 Jan 73 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_74_[Fri, 01 Jan 74 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_75_[Fri, 01 Jan 75 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_76_[Fri, 01 Jan 76 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_77_[Fri, 01 Jan 77 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_78_[Fri, 01 Jan 78 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_79_[Fri, 01 Jan 79 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_80_[Fri, 01 Jan 80 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_81_[Fri, 01 Jan 81 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_82_[Fri, 01 Jan 82 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_83_[Fri, 01 Jan 83 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_84_[Fri, 01 Jan 84 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_85_[Fri, 01 Jan 85 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_86_[Fri, 01 Jan 86 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_87_[Fri, 01 Jan 87 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_88_[Fri, 01 Jan 88 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_89_[Fri, 01 Jan 89 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_90_[Fri, 01 Jan 90 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_91_[Fri, 01 Jan 91 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_92_[Fri, 01 Jan 92 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_93_[Fri, 01 Jan 93 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_94_[Fri, 01 Jan 94 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_95_[Fri, 01 Jan 95 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_96_[Fri, 01 Jan 96 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_97_[Fri, 01 Jan 97 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_98_[Fri, 01 Jan 98 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_99_[Fri, 01 Jan 99 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_00_[Fri, 01 Jan 00 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_01_[Fri, 01 Jan 01 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_02_[Fri, 01 Jan 02 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_03_[Fri, 01 Jan 03 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_04_[Fri, 01 Jan 04 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_05_[Fri, 01 Jan 05 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_06_[Fri, 01 Jan 06 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_07_[Fri, 01 Jan 07 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_08_[Fri, 01 Jan 08 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_09_[Fri, 01 Jan 09 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_10_[Fri, 01 Jan 10 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_11_[Fri, 01 Jan 11 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_12_[Fri, 01 Jan 12 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_13_[Fri, 01 Jan 13 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_14_[Fri, 01 Jan 14 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_15_[Fri, 01 Jan 15 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_16_[Fri, 01 Jan 16 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_17_[Fri, 01 Jan 17 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_18_[Fri, 01 Jan 18 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_19_[Fri, 01 Jan 19 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_20_[Fri, 01 Jan 20 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_21_[Fri, 01 Jan 21 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_22_[Fri, 01 Jan 22 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_23_[Fri, 01 Jan 23 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_24_[Fri, 01 Jan 24 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_25_[Fri, 01 Jan 25 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_26_[Fri, 01 Jan 26 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_blanks.WinHTTP.year_27_[Fri, 01 Jan 27 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_28_[Fri, 01 Jan 28 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_29_[Fri, 01 Jan 29 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_30_[Fri, 01 Jan 30 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_31_[Fri, 01 Jan 31 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_32_[Fri, 01 Jan 32 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_33_[Fri, 01 Jan 33 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_34_[Fri, 01 Jan 34 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_35_[Fri, 01 Jan 35 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_36_[Fri, 01 Jan 36 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_37_[Fri, 01 Jan 37 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_38_[Fri, 01 Jan 38 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_39_[Fri, 01 Jan 39 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.WinHTTP.year_40_[Fri, 01 Jan 40 00:00:00 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_blanks.end	INFO	-	-	starts=1
+q1440.years_hyphens.WinINet.year_68_[Thu, 01-Jan-68 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2068-01-05
+q1440.years_hyphens.WinINet.year_69_[Thu, 01-Jan-69 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2069-01-05
+q1440.years_hyphens.WinINet.year_70_[Thu, 01-Jan-70 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2070-01-05
+q1440.years_hyphens.WinINet.year_71_[Thu, 01-Jan-71 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2071-01-05
+q1440.years_hyphens.WinINet.year_72_[Thu, 01-Jan-72 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2072-01-05
+q1440.years_hyphens.WinINet.year_73_[Thu, 01-Jan-73 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2073-01-05
+q1440.years_hyphens.WinINet.year_74_[Thu, 01-Jan-74 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2074-01-05
+q1440.years_hyphens.WinINet.year_75_[Thu, 01-Jan-75 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2075-01-05
+q1440.years_hyphens.WinINet.year_76_[Thu, 01-Jan-76 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2076-01-05
+q1440.years_hyphens.WinINet.year_77_[Thu, 01-Jan-77 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2077-01-05
+q1440.years_hyphens.WinINet.year_78_[Thu, 01-Jan-78 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2078-01-05
+q1440.years_hyphens.WinINet.year_79_[Thu, 01-Jan-79 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2079-01-05
+q1440.years_hyphens.WinINet.year_80_[Thu, 01-Jan-80 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_81_[Thu, 01-Jan-81 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_82_[Thu, 01-Jan-82 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_83_[Thu, 01-Jan-83 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_84_[Thu, 01-Jan-84 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_85_[Thu, 01-Jan-85 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_86_[Thu, 01-Jan-86 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_87_[Thu, 01-Jan-87 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_88_[Thu, 01-Jan-88 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_89_[Thu, 01-Jan-89 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_90_[Thu, 01-Jan-90 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_91_[Thu, 01-Jan-91 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_92_[Thu, 01-Jan-92 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_93_[Thu, 01-Jan-93 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_94_[Thu, 01-Jan-94 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_95_[Thu, 01-Jan-95 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_96_[Thu, 01-Jan-96 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_97_[Thu, 01-Jan-97 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_98_[Thu, 01-Jan-98 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_99_[Thu, 01-Jan-99 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_00_[Thu, 01-Jan-00 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_01_[Thu, 01-Jan-01 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_02_[Thu, 01-Jan-02 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_03_[Thu, 01-Jan-03 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_04_[Thu, 01-Jan-04 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_05_[Thu, 01-Jan-05 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_06_[Thu, 01-Jan-06 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_07_[Thu, 01-Jan-07 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_08_[Thu, 01-Jan-08 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_09_[Thu, 01-Jan-09 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_10_[Thu, 01-Jan-10 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_11_[Thu, 01-Jan-11 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_12_[Thu, 01-Jan-12 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_13_[Thu, 01-Jan-13 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_14_[Thu, 01-Jan-14 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_15_[Thu, 01-Jan-15 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_16_[Thu, 01-Jan-16 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_17_[Thu, 01-Jan-17 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_18_[Thu, 01-Jan-18 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_19_[Thu, 01-Jan-19 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_20_[Thu, 01-Jan-20 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_21_[Thu, 01-Jan-21 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_22_[Thu, 01-Jan-22 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_23_[Thu, 01-Jan-23 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_24_[Thu, 01-Jan-24 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_25_[Thu, 01-Jan-25 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_26_[Thu, 01-Jan-26 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=-
+q1440.years_hyphens.WinINet.year_27_[Thu, 01-Jan-27 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2027-01-05
+q1440.years_hyphens.WinINet.year_28_[Thu, 01-Jan-28 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2028-01-05
+q1440.years_hyphens.WinINet.year_29_[Thu, 01-Jan-29 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2029-01-05
+q1440.years_hyphens.WinINet.year_30_[Thu, 01-Jan-30 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2030-01-05
+q1440.years_hyphens.WinINet.year_31_[Thu, 01-Jan-31 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2031-01-05
+q1440.years_hyphens.WinINet.year_32_[Thu, 01-Jan-32 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2032-01-05
+q1440.years_hyphens.WinINet.year_33_[Thu, 01-Jan-33 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2033-01-05
+q1440.years_hyphens.WinINet.year_34_[Thu, 01-Jan-34 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2034-01-05
+q1440.years_hyphens.WinINet.year_35_[Thu, 01-Jan-35 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2035-01-05
+q1440.years_hyphens.WinINet.year_36_[Thu, 01-Jan-36 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2036-01-05
+q1440.years_hyphens.WinINet.year_37_[Thu, 01-Jan-37 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2037-01-05
+q1440.years_hyphens.WinINet.year_38_[Thu, 01-Jan-38 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2038-01-05
+q1440.years_hyphens.WinINet.year_39_[Thu, 01-Jan-39 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2039-01-05
+q1440.years_hyphens.WinINet.year_40_[Thu, 01-Jan-40 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=2040-01-05
+q1440.years_hyphens.WinHTTP.year_68_[Thu, 01-Jan-68 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_69_[Thu, 01-Jan-69 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_70_[Thu, 01-Jan-70 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_71_[Thu, 01-Jan-71 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_72_[Thu, 01-Jan-72 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_73_[Thu, 01-Jan-73 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_74_[Thu, 01-Jan-74 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_75_[Thu, 01-Jan-75 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_76_[Thu, 01-Jan-76 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_77_[Thu, 01-Jan-77 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_78_[Thu, 01-Jan-78 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_79_[Thu, 01-Jan-79 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_80_[Thu, 01-Jan-80 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_81_[Thu, 01-Jan-81 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_82_[Thu, 01-Jan-82 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_83_[Thu, 01-Jan-83 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_84_[Thu, 01-Jan-84 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_85_[Thu, 01-Jan-85 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_86_[Thu, 01-Jan-86 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_87_[Thu, 01-Jan-87 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_88_[Thu, 01-Jan-88 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_89_[Thu, 01-Jan-89 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_90_[Thu, 01-Jan-90 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_91_[Thu, 01-Jan-91 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_92_[Thu, 01-Jan-92 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_93_[Thu, 01-Jan-93 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_94_[Thu, 01-Jan-94 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_95_[Thu, 01-Jan-95 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_96_[Thu, 01-Jan-96 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_97_[Thu, 01-Jan-97 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_98_[Thu, 01-Jan-98 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_99_[Thu, 01-Jan-99 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_00_[Thu, 01-Jan-00 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_01_[Thu, 01-Jan-01 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_02_[Thu, 01-Jan-02 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_03_[Thu, 01-Jan-03 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_04_[Thu, 01-Jan-04 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_05_[Thu, 01-Jan-05 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_06_[Thu, 01-Jan-06 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_07_[Thu, 01-Jan-07 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_08_[Thu, 01-Jan-08 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_09_[Thu, 01-Jan-09 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_10_[Thu, 01-Jan-10 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_11_[Thu, 01-Jan-11 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_12_[Thu, 01-Jan-12 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_13_[Thu, 01-Jan-13 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_14_[Thu, 01-Jan-14 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_15_[Thu, 01-Jan-15 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_16_[Thu, 01-Jan-16 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_17_[Thu, 01-Jan-17 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_18_[Thu, 01-Jan-18 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_19_[Thu, 01-Jan-19 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_20_[Thu, 01-Jan-20 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_21_[Thu, 01-Jan-21 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_22_[Thu, 01-Jan-22 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_23_[Thu, 01-Jan-23 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_24_[Thu, 01-Jan-24 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_25_[Thu, 01-Jan-25 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_26_[Thu, 01-Jan-26 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=DELETED new_cookie=gone date=not_readable
+q1440.years_hyphens.WinHTTP.year_27_[Thu, 01-Jan-27 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_28_[Thu, 01-Jan-28 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_29_[Thu, 01-Jan-29 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_30_[Thu, 01-Jan-30 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_31_[Thu, 01-Jan-31 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_32_[Thu, 01-Jan-32 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_33_[Thu, 01-Jan-33 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_34_[Thu, 01-Jan-34 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_35_[Thu, 01-Jan-35 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_36_[Thu, 01-Jan-36 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_37_[Thu, 01-Jan-37 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_38_[Thu, 01-Jan-38 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_39_[Thu, 01-Jan-39 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.WinHTTP.year_40_[Thu, 01-Jan-40 00:00:01 GMT]	OK	0	0	(first request's error) before=[old=1] old_cookie=replaced new_cookie=kept date=not_readable
+q1440.years_hyphens.end	INFO	-	-	starts=1

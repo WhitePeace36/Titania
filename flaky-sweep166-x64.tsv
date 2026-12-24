@@ -1,0 +1,6 @@
+1	q1440.inf.SetupFindNextLine.Section_3_Line_0	OK	0	3758096642	Section=0 Line=0 value=[?]
+2	q1440.inf.SetupFindNextLine.Section_3_Line_0	OK	1	0	Section=3 Line=1 value=[?]
+3	q1440.inf.SetupFindNextLine.Section_3_Line_0	OK	1	0	Section=3 Line=1 value=[?]
+1	q1440.inf.SetupFindNextLine.Section_64_Line_0	OK	0	3758096642	Section=0 Line=0 value=[?]
+2	q1440.inf.SetupFindNextLine.Section_64_Line_0	OK	1	0	Section=100 Line=1 value=[?]
+3	q1440.inf.SetupFindNextLine.Section_64_Line_0	OK	1	0	Section=100 Line=1 value=[?]

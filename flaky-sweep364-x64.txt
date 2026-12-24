@@ -1,0 +1,14 @@
+q1440.u.stack.guard.CreateTimerQueueTimer.stack
+q1440.u.stack.guard.QueueUserWorkItem.stack
+q1440.u.stack.reserve_2MB._beginthreadex.stack
+q1440.u.stack.reserve_2MB.CreateThread.stack
+q1440.u.stack.reserve_2MB.CreateThreadpool.stack
+q1440.u.stack.reserve_2MB.QueueUserWorkItem.stack
+q1440.u.stack.untouched._beginthreadex.stack
+q1440.u.stack.untouched.CreateRemoteThread.stack
+q1440.u.stack.untouched.CreateThread.stack
+q1440.u.stack.untouched.CreateThreadpool.stack
+q1440.u.stack.untouched.NtCreateThreadEx.stack
+q1440.u.stack.untouched.QueueUserWorkItem.stack
+q1440.u.stack.untouched.RtlCreateUserThread.stack
+q1440.u.stack.zeroed.QueueUserWorkItem.stack

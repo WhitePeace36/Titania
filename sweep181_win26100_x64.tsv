@@ -1,0 +1,501 @@
+#oracle v2 suite=q1440rest ptr=8 groups=6
+q1440.ws.start	OK	1	kept	min=204800 max=1413120 flags=A page=4096
+q1440.ws.own.0_0	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.own.0_1	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.own.1_1	OK	1	kept	before 204800/1413120; now min=81920 max=81920 flags=A (pages 20/20)
+q1440.ws.own.0_1000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.own.1000_1000	OK	1	kept	before 204800/1413120; now min=81920 max=81920 flags=A (pages 20/20)
+q1440.ws.own.13000_28000	OK	1	kept	before 204800/1413120; now min=81920 max=163840 flags=A (pages 20/40)
+q1440.ws.own.14000_28000	OK	1	kept	before 204800/1413120; now min=81920 max=163840 flags=A (pages 20/40)
+q1440.ws.own.0_14000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.own.0_28000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.own.0_29000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.own.0_3C000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.own.0_3D000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.own.0_3E000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.own.0_46000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.own.0_64000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.own.32000_32000	OK	1	kept	before 204800/1413120; now min=204800 max=204800 flags=A (pages 50/50)
+q1440.ws.own.32000_33000	OK	1	kept	before 204800/1413120; now min=204800 max=208896 flags=A (pages 50/51)
+q1440.ws.own.32000_39000	OK	1	kept	before 204800/1413120; now min=204800 max=233472 flags=A (pages 50/57)
+q1440.ws.own.32000_3A000	OK	1	kept	before 204800/1413120; now min=204800 max=237568 flags=A (pages 50/58)
+q1440.ws.own.32000_3B000	OK	1	kept	before 204800/1413120; now min=204800 max=241664 flags=A (pages 50/59)
+q1440.ws.own.32000_3C000	OK	1	kept	before 204800/1413120; now min=204800 max=245760 flags=A (pages 50/60)
+q1440.ws.own.32000_46000	OK	1	kept	before 204800/1413120; now min=204800 max=286720 flags=A (pages 50/70)
+q1440.ws.own.32001_C8001	OK	1	kept	before 204800/1413120; now min=204800 max=819200 flags=A (pages 50/200)
+q1440.ws.own.32FFF_C8FFF	OK	1	kept	before 204800/1413120; now min=204800 max=819200 flags=A (pages 50/200)
+q1440.ws.own.123456_345678	OK	1	kept	before 204800/1413120; now min=1191936 max=3428352 flags=A (pages 291/837)
+q1440.ws.own.C8000_64000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.own.FFFFFFFFFFFFFFFF_FFFFFFFFFFFFFFFF	OK	1	kept	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.own.FFFFFFFFFFFFFFFF_100000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.own.100000_FFFFFFFFFFFFFFFF	OK	1	kept	before 204800/1413120; now min=1048576 max=140737488289792 flags=A (pages 256/34359738352)
+q1440.ws.own.FFFFFFFFFFFFFFFE_FFFFFFFFFFFFFFFE	OK	0	1450	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.own.100000_FFFFFFFFFFFFFFFE	OK	1	kept	before 204800/1413120; now min=1048576 max=140737488289792 flags=A (pages 256/34359738352)
+q1440.ws.own.100000_FFFFFFFFFFFFF000	OK	1	kept	before 204800/1413120; now min=1048576 max=140737488289792 flags=A (pages 256/34359738352)
+q1440.ws.own.100000_FFFFFFFFFFFFEFFF	OK	1	kept	before 204800/1413120; now min=1048576 max=140737488289792 flags=A (pages 256/34359738352)
+q1440.ws.own.100000_7FFFF000	OK	1	kept	before 204800/1413120; now min=1048576 max=2147479552 flags=A (pages 256/524287)
+q1440.ws.own.7FFFF000_7FFFFFFF	OK	1	kept	before 204800/1413120; now min=2147479552 max=2147479552 flags=A (pages 524287/524287)
+q1440.ws.child.0_0	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.child.0_1	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.child.1_1	OK	1	kept	before 204800/1413120; now min=81920 max=81920 flags=A (pages 20/20)
+q1440.ws.child.0_1000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.child.1000_1000	OK	1	kept	before 204800/1413120; now min=81920 max=81920 flags=A (pages 20/20)
+q1440.ws.child.13000_28000	OK	1	kept	before 204800/1413120; now min=81920 max=163840 flags=A (pages 20/40)
+q1440.ws.child.14000_28000	OK	1	kept	before 204800/1413120; now min=81920 max=163840 flags=A (pages 20/40)
+q1440.ws.child.0_14000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.child.0_28000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.child.0_29000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.child.0_3C000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.child.0_3D000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.child.0_3E000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.child.0_46000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.child.0_64000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.child.32000_32000	OK	1	kept	before 204800/1413120; now min=204800 max=204800 flags=A (pages 50/50)
+q1440.ws.child.32000_33000	OK	1	kept	before 204800/1413120; now min=204800 max=208896 flags=A (pages 50/51)
+q1440.ws.child.32000_39000	OK	1	kept	before 204800/1413120; now min=204800 max=233472 flags=A (pages 50/57)
+q1440.ws.child.32000_3A000	OK	1	kept	before 204800/1413120; now min=204800 max=237568 flags=A (pages 50/58)
+q1440.ws.child.32000_3B000	OK	1	kept	before 204800/1413120; now min=204800 max=241664 flags=A (pages 50/59)
+q1440.ws.child.32000_3C000	OK	1	kept	before 204800/1413120; now min=204800 max=245760 flags=A (pages 50/60)
+q1440.ws.child.32000_46000	OK	1	kept	before 204800/1413120; now min=204800 max=286720 flags=A (pages 50/70)
+q1440.ws.child.32001_C8001	OK	1	kept	before 204800/1413120; now min=204800 max=819200 flags=A (pages 50/200)
+q1440.ws.child.32FFF_C8FFF	OK	1	kept	before 204800/1413120; now min=204800 max=819200 flags=A (pages 50/200)
+q1440.ws.child.123456_345678	OK	1	kept	before 204800/1413120; now min=1191936 max=3428352 flags=A (pages 291/837)
+q1440.ws.child.C8000_64000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.child.FFFFFFFFFFFFFFFF_FFFFFFFFFFFFFFFF	OK	1	kept	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.child.FFFFFFFFFFFFFFFF_100000	OK	0	87	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.child.100000_FFFFFFFFFFFFFFFF	OK	1	kept	before 204800/1413120; now min=1048576 max=140737488289792 flags=A (pages 256/34359738352)
+q1440.ws.child.FFFFFFFFFFFFFFFE_FFFFFFFFFFFFFFFE	OK	0	1450	before 204800/1413120; now min=204800 max=1413120 flags=A (pages 50/345)
+q1440.ws.child.100000_FFFFFFFFFFFFFFFE	OK	1	kept	before 204800/1413120; now min=1048576 max=140737488289792 flags=A (pages 256/34359738352)
+q1440.ws.child.100000_FFFFFFFFFFFFF000	OK	1	kept	before 204800/1413120; now min=1048576 max=140737488289792 flags=A (pages 256/34359738352)
+q1440.ws.child.100000_FFFFFFFFFFFFEFFF	OK	1	kept	before 204800/1413120; now min=1048576 max=140737488289792 flags=A (pages 256/34359738352)
+q1440.ws.child.100000_7FFFF000	OK	1	kept	before 204800/1413120; now min=1048576 max=2147479552 flags=A (pages 256/524287)
+q1440.ws.child.7FFFF000_7FFFFFFF	OK	1	kept	before 204800/1413120; now min=2147479552 max=2147479552 flags=A (pages 524287/524287)
+q1440.ws.flags.0	OK	1	kept	now min=1048576 max=2097152 flags=A
+q1440.ws.flags.1	OK	1	kept	now min=1048576 max=2097152 flags=9
+q1440.ws.flags.2	OK	1	kept	now min=1048576 max=2097152 flags=A
+q1440.ws.flags.4	OK	1	kept	now min=1048576 max=2097152 flags=6
+q1440.ws.flags.8	OK	1	kept	now min=1048576 max=2097152 flags=A
+q1440.ws.flags.3	OK	0	87	now min=204800 max=1413120 flags=A
+q1440.ws.flags.C	OK	0	87	now min=204800 max=1413120 flags=A
+q1440.ws.flags.9	OK	1	kept	now min=1048576 max=2097152 flags=9
+q1440.ws.flags.6	OK	1	kept	now min=1048576 max=2097152 flags=6
+q1440.ws.flags.5	OK	1	kept	now min=1048576 max=2097152 flags=5
+q1440.ws.flags.A	OK	1	kept	now min=1048576 max=2097152 flags=A
+q1440.ws.flags.10	OK	1	kept	now min=1048576 max=2097152 flags=A
+q1440.ws.flags.80000000	OK	0	87	now min=204800 max=1413120 flags=A
+q1440.ws.of_a_32-bit_process.100000_100000000	OK	1	kept	seen from outside: min=100000 max=100000000; by itself: -
+q1440.ws.of_a_32-bit_that_asks_itself_process.100000_100000000	OK	1	kept	seen from outside: min=100000 max=100000000; by itself: size 4 min 1048576 max -1
+q1440.ws.of_a_32-bit_process.100000_140000000	OK	1	kept	seen from outside: min=100000 max=140000000; by itself: -
+q1440.ws.of_a_32-bit_that_asks_itself_process.100000_140000000	OK	1	kept	seen from outside: min=100000 max=140000000; by itself: size 4 min 1048576 max -1
+q1440.ws.of_a_32-bit_process.100000_FFFFF000	OK	1	kept	seen from outside: min=100000 max=FFFFF000; by itself: -
+q1440.ws.of_a_32-bit_that_asks_itself_process.100000_FFFFF000	OK	1	kept	seen from outside: min=100000 max=FFFFF000; by itself: size 4 min 1048576 max -4096
+q1440.ws.of_a_32-bit_process.100000_FFFFFFFF	OK	1	kept	seen from outside: min=100000 max=FFFFF000; by itself: -
+q1440.ws.of_a_32-bit_process.100000_8000000000	OK	1	kept	seen from outside: min=100000 max=8000000000; by itself: -
+q1440.ws.of_a_32-bit_process.100000000_200000000	OK	1	kept	seen from outside: min=100000000 max=200000000; by itself: -
+q1440.ws.end	INFO	-	-	starts=1
+q1440.guard.own.104.ReadProcessMemory	OK	0	299	copied=0 protection now=104; a second read=0/299 copied=0 protection=104
+q1440.guard.own.104.ReadProcessMemory.from_the_page_before	OK	0	299	copied=0 protection now=104; a second read=0/299 copied=0 protection=104
+q1440.guard.own.104.WriteProcessMemory	OK	0	299	copied=0 protection now=4; a second read=1/0 copied=16 protection=4
+q1440.guard.own.104.WriteProcessMemory.from_the_page_before	OK	0	299	copied=8 protection now=4; a second read=1/0 copied=16 protection=4
+q1440.guard.own.104.Toolhelp32ReadProcessMemory	OK	0	87	copied=77 protection now=104; a second read=0/299 copied=0 protection=104
+q1440.guard.own.104.NtReadVirtualMemory	OK	2147483661	kept	copied=0 protection now=104; a second read=0/299 copied=0 protection=104
+q1440.guard.own.102.ReadProcessMemory	OK	0	299	copied=0 protection now=102; a second read=0/299 copied=0 protection=102
+q1440.guard.own.102.ReadProcessMemory.from_the_page_before	OK	0	299	copied=0 protection now=102; a second read=0/299 copied=0 protection=102
+q1440.guard.own.102.WriteProcessMemory	OK	0	998	copied=77 protection now=102; a second read=0/299 copied=0 protection=102
+q1440.guard.own.102.WriteProcessMemory.from_the_page_before	OK	0	299	copied=8 protection now=102; a second read=0/299 copied=0 protection=102
+q1440.guard.own.102.Toolhelp32ReadProcessMemory	OK	0	87	copied=77 protection now=102; a second read=0/299 copied=0 protection=102
+q1440.guard.own.102.NtReadVirtualMemory	OK	2147483661	kept	copied=0 protection now=102; a second read=0/299 copied=0 protection=102
+q1440.guard.own.1.ReadProcessMemory	OK	0	299	copied=0 protection now=1; a second read=0/299 copied=0 protection=1
+q1440.guard.own.1.ReadProcessMemory.from_the_page_before	OK	0	299	copied=0 protection now=1; a second read=0/299 copied=0 protection=1
+q1440.guard.own.1.WriteProcessMemory	OK	0	998	copied=77 protection now=1; a second read=0/299 copied=0 protection=1
+q1440.guard.own.1.WriteProcessMemory.from_the_page_before	OK	0	299	copied=8 protection now=1; a second read=0/299 copied=0 protection=1
+q1440.guard.own.1.Toolhelp32ReadProcessMemory	OK	0	87	copied=77 protection now=1; a second read=0/299 copied=0 protection=1
+q1440.guard.own.1.NtReadVirtualMemory	OK	2147483661	kept	copied=0 protection now=1; a second read=0/299 copied=0 protection=1
+q1440.guard.own.120.ReadProcessMemory	OK	0	299	copied=0 protection now=120; a second read=0/299 copied=0 protection=120
+q1440.guard.own.120.ReadProcessMemory.from_the_page_before	OK	0	299	copied=0 protection now=120; a second read=0/299 copied=0 protection=120
+q1440.guard.own.120.WriteProcessMemory	OK	1	kept	copied=0 protection now=120; a second read=0/299 copied=0 protection=120
+q1440.guard.own.120.WriteProcessMemory.from_the_page_before	OK	0	299	copied=8 protection now=120; a second read=0/299 copied=0 protection=120
+q1440.guard.own.120.Toolhelp32ReadProcessMemory	OK	0	87	copied=77 protection now=120; a second read=0/299 copied=0 protection=120
+q1440.guard.own.120.NtReadVirtualMemory	OK	2147483661	kept	copied=0 protection now=120; a second read=0/299 copied=0 protection=120
+q1440.guard.child.104.ReadProcessMemory	OK	0	299	copied=0 protection now=104; a second read=0/299 copied=0 protection=104
+q1440.guard.child.104.ReadProcessMemory.from_the_page_before	OK	0	299	copied=0 protection now=104; a second read=0/299 copied=0 protection=104
+q1440.guard.child.104.WriteProcessMemory	OK	0	299	copied=0 protection now=104; a second read=0/299 copied=0 protection=104
+q1440.guard.child.104.WriteProcessMemory.from_the_page_before	OK	0	299	copied=8 protection now=104; a second read=0/299 copied=0 protection=104
+q1440.guard.child.104.Toolhelp32ReadProcessMemory	OK	0	299	copied=0 protection now=104; a second read=0/299 copied=0 protection=104
+q1440.guard.child.104.NtReadVirtualMemory	OK	2147483661	kept	copied=0 protection now=104; a second read=0/299 copied=0 protection=104
+q1440.guard.child.102.ReadProcessMemory	OK	0	299	copied=0 protection now=102; a second read=0/299 copied=0 protection=102
+q1440.guard.child.102.ReadProcessMemory.from_the_page_before	OK	0	299	copied=0 protection now=102; a second read=0/299 copied=0 protection=102
+q1440.guard.child.102.WriteProcessMemory	OK	0	998	copied=77 protection now=102; a second read=0/299 copied=0 protection=102
+q1440.guard.child.102.WriteProcessMemory.from_the_page_before	OK	0	299	copied=8 protection now=102; a second read=0/299 copied=0 protection=102
+q1440.guard.child.102.Toolhelp32ReadProcessMemory	OK	0	299	copied=0 protection now=102; a second read=0/299 copied=0 protection=102
+q1440.guard.child.102.NtReadVirtualMemory	OK	2147483661	kept	copied=0 protection now=102; a second read=0/299 copied=0 protection=102
+q1440.guard.child.1.ReadProcessMemory	OK	0	299	copied=0 protection now=1; a second read=0/299 copied=0 protection=1
+q1440.guard.child.1.ReadProcessMemory.from_the_page_before	OK	0	299	copied=0 protection now=1; a second read=0/299 copied=0 protection=1
+q1440.guard.child.1.WriteProcessMemory	OK	0	998	copied=77 protection now=1; a second read=0/299 copied=0 protection=1
+q1440.guard.child.1.WriteProcessMemory.from_the_page_before	OK	0	299	copied=8 protection now=1; a second read=0/299 copied=0 protection=1
+q1440.guard.child.1.Toolhelp32ReadProcessMemory	OK	0	299	copied=0 protection now=1; a second read=0/299 copied=0 protection=1
+q1440.guard.child.1.NtReadVirtualMemory	OK	2147483661	kept	copied=0 protection now=1; a second read=0/299 copied=0 protection=1
+q1440.guard.child.120.ReadProcessMemory	OK	0	299	copied=0 protection now=120; a second read=0/299 copied=0 protection=120
+q1440.guard.child.120.ReadProcessMemory.from_the_page_before	OK	0	299	copied=0 protection now=120; a second read=0/299 copied=0 protection=120
+q1440.guard.child.120.WriteProcessMemory	OK	1	kept	copied=0 protection now=120; a second read=0/299 copied=0 protection=120
+q1440.guard.child.120.WriteProcessMemory.from_the_page_before	OK	0	299	copied=8 protection now=120; a second read=0/299 copied=0 protection=120
+q1440.guard.child.120.Toolhelp32ReadProcessMemory	OK	0	299	copied=0 protection now=120; a second read=0/299 copied=0 protection=120
+q1440.guard.child.120.NtReadVirtualMemory	OK	2147483661	kept	copied=0 protection now=120; a second read=0/299 copied=0 protection=120
+q1440.guard.end	INFO	-	-	starts=1
+q1440.base.own	OK	6	kept	status=00000000 listed=6
+q1440.base.at_creation.suspended.0	OK	6	kept	status=00000000 class=4000 thread priority=0; with limited rights 6/00000000; listed=6
+q1440.base.at_creation.suspended.40	OK	4	kept	status=00000000 class=40 thread priority=0; with limited rights 4/00000000; listed=4
+q1440.base.at_creation.suspended.4000	OK	6	kept	status=00000000 class=4000 thread priority=0; with limited rights 6/00000000; listed=6
+q1440.base.at_creation.suspended.20	OK	8	kept	status=00000000 class=20 thread priority=0; with limited rights 8/00000000; listed=8
+q1440.base.at_creation.suspended.8000	OK	10	kept	status=00000000 class=8000 thread priority=0; with limited rights 10/00000000; listed=10
+q1440.base.at_creation.suspended.80	OK	13	kept	status=00000000 class=80 thread priority=0; with limited rights 13/00000000; listed=13
+q1440.base.at_creation.suspended.100	OK	24	kept	status=00000000 class=100 thread priority=0; with limited rights 24/00000000; listed=24
+q1440.base.at_creation.running.0	OK	6	kept	status=00000000 class=4000 thread priority=0; with limited rights 6/00000000; listed=6
+q1440.base.at_creation.running.40	OK	4	kept	status=00000000 class=40 thread priority=0; with limited rights 4/00000000; listed=4
+q1440.base.at_creation.running.4000	OK	6	kept	status=00000000 class=4000 thread priority=0; with limited rights 6/00000000; listed=6
+q1440.base.at_creation.running.20	OK	8	kept	status=00000000 class=20 thread priority=0; with limited rights 8/00000000; listed=8
+q1440.base.at_creation.running.8000	OK	10	kept	status=00000000 class=8000 thread priority=0; with limited rights 10/00000000; listed=10
+q1440.base.at_creation.running.80	OK	13	kept	status=00000000 class=80 thread priority=0; with limited rights 13/00000000; listed=13
+q1440.base.at_creation.running.100	OK	24	kept	status=00000000 class=100 thread priority=0; with limited rights 24/00000000; listed=24
+q1440.base.changed_later.suspended.0	OK	6	kept	status=00000000 class=4000 thread priority=0; with limited rights 6/00000000; listed=6
+q1440.base.changed_later.suspended.40	OK	4	kept	status=00000000 class=40 thread priority=0; with limited rights 4/00000000; listed=4
+q1440.base.changed_later.suspended.4000	OK	6	kept	status=00000000 class=4000 thread priority=0; with limited rights 6/00000000; listed=6
+q1440.base.changed_later.suspended.20	OK	8	kept	status=00000000 class=20 thread priority=0; with limited rights 8/00000000; listed=8
+q1440.base.changed_later.suspended.8000	OK	10	kept	status=00000000 class=8000 thread priority=0; with limited rights 10/00000000; listed=10
+q1440.base.changed_later.suspended.80	OK	13	kept	status=00000000 class=80 thread priority=0; with limited rights 13/00000000; listed=13
+q1440.base.changed_later.suspended.100	OK	24	kept	status=00000000 class=100 thread priority=0; with limited rights 24/00000000; listed=24
+q1440.base.changed_later.running.0	OK	6	kept	status=00000000 class=4000 thread priority=0; with limited rights 6/00000000; listed=6
+q1440.base.changed_later.running.40	OK	4	kept	status=00000000 class=40 thread priority=0; with limited rights 4/00000000; listed=4
+q1440.base.changed_later.running.4000	OK	6	kept	status=00000000 class=4000 thread priority=0; with limited rights 6/00000000; listed=6
+q1440.base.changed_later.running.20	OK	8	kept	status=00000000 class=20 thread priority=0; with limited rights 8/00000000; listed=8
+q1440.base.changed_later.running.8000	OK	10	kept	status=00000000 class=8000 thread priority=0; with limited rights 10/00000000; listed=10
+q1440.base.changed_later.running.80	OK	13	kept	status=00000000 class=80 thread priority=0; with limited rights 13/00000000; listed=13
+q1440.base.changed_later.running.100	OK	24	kept	status=00000000 class=100 thread priority=0; with limited rights 24/00000000; listed=24
+q1440.base.class_of_the_parent.0	OK	6	kept	status=00000000 class=4000 thread priority=0; with limited rights 6/00000000; listed=6
+q1440.base.class_of_the_parent.40	OK	4	kept	status=00000000 class=40 thread priority=0; with limited rights 4/00000000; listed=4
+q1440.base.class_of_the_parent.4000	OK	6	kept	status=00000000 class=4000 thread priority=0; with limited rights 6/00000000; listed=6
+q1440.base.class_of_the_parent.20	OK	8	kept	status=00000000 class=20 thread priority=0; with limited rights 8/00000000; listed=8
+q1440.base.class_of_the_parent.8000	OK	8	kept	status=00000000 class=20 thread priority=0; with limited rights 8/00000000; listed=8
+q1440.base.class_of_the_parent.80	OK	8	kept	status=00000000 class=20 thread priority=0; with limited rights 8/00000000; listed=8
+q1440.base.end	INFO	-	-	starts=1
+q1440.hive.subkey.nothing	OK	0	kept	first load: open=0 value=0/42 descriptor=0 length=600 D:(A;CI;KA;;;WD)(A;CI;KA;;;AC)(A;CI;KA;;;RC); the file's descriptor is unchanged=1; second load 0: open=0 value=0/42 descriptor=0 length=600 D:(A;CI;KA;;;WD)(A;CI;KA;;;AC)(A;CI;KA;;;RC)
+q1440.hive.subkey.revision_2	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.subkey.not_self_relative	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.subkey.owner_offset_past_the_end	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.subkey.owner_offset_0	OK	0	kept	first load: open=0 value=0/42 descriptor=0 length=600 D:(A;CI;KA;;;WD)(A;CI;KA;;;AC)(A;CI;KA;;;RC); the file's descriptor is unchanged=1; second load 0: open=0 value=0/42 descriptor=0 length=600 D:(A;CI;KA;;;WD)(A;CI;KA;;;AC)(A;CI;KA;;;RC)
+q1440.hive.subkey.dacl_offset_past_the_end	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.subkey.dacl_offset_not_aligned	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.subkey.dacl_size_past_the_end	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.subkey.dacl_count_1000	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.subkey.dacl_revision_9	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.subkey.ace_size_0	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.subkey.owner_16_subauthorities	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.subkey.length_field_4	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.subkey.length_field_huge	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.subkey.all_zero	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.subkey.signature_xx	OK	0	kept	first load: open=0 value=0/42 descriptor=0 length=600 D:(A;CI;KA;;;WD)(A;CI;KA;;;AC)(A;CI;KA;;;RC); the file's descriptor is unchanged=1; second load 0: open=0 value=0/42 descriptor=0 length=600 D:(A;CI;KA;;;WD)(A;CI;KA;;;AC)(A;CI;KA;;;RC)
+q1440.hive.subkey.count_of_users_0	OK	0	kept	first load: open=0 value=0/42 descriptor=0 length=600 D:(A;CI;KA;;;WD)(A;CI;KA;;;AC)(A;CI;KA;;;RC); the file's descriptor is unchanged=0; second load 0: open=0 value=0/42 descriptor=0 length=600 D:(A;CI;KA;;;WD)(A;CI;KA;;;AC)(A;CI;KA;;;RC)
+q1440.hive.root.nothing	OK	0	kept	first load: open=0 value=0/42 descriptor=0 length=600 D:(A;CI;KA;;;WD)(A;CI;KA;;;AC)(A;CI;KA;;;RC); the file's descriptor is unchanged=1; second load 0: open=0 value=0/42 descriptor=0 length=600 D:(A;CI;KA;;;WD)(A;CI;KA;;;AC)(A;CI;KA;;;RC)
+q1440.hive.root.revision_2	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.root.not_self_relative	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.root.owner_offset_past_the_end	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.root.owner_offset_0	OK	0	kept	first load: open=0 value=0/42 descriptor=0 length=600 D:(A;CI;KA;;;WD)(A;CI;KA;;;AC)(A;CI;KA;;;RC); the file's descriptor is unchanged=1; second load 0: open=0 value=0/42 descriptor=0 length=600 D:(A;CI;KA;;;WD)(A;CI;KA;;;AC)(A;CI;KA;;;RC)
+q1440.hive.root.dacl_offset_past_the_end	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.root.dacl_offset_not_aligned	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.root.dacl_size_past_the_end	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.root.dacl_count_1000	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.root.dacl_revision_9	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.root.ace_size_0	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.root.owner_16_subauthorities	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.root.length_field_4	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.root.length_field_huge	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.root.all_zero	OK	1009	kept	first load: -; the file's descriptor is unchanged=1; second load 1009: -
+q1440.hive.root.signature_xx	OK	0	kept	first load: open=0 value=0/42 descriptor=0 length=600 D:(A;CI;KA;;;WD)(A;CI;KA;;;AC)(A;CI;KA;;;RC); the file's descriptor is unchanged=1; second load 0: open=0 value=0/42 descriptor=0 length=600 D:(A;CI;KA;;;WD)(A;CI;KA;;;AC)(A;CI;KA;;;RC)
+q1440.hive.root.count_of_users_0	OK	0	kept	first load: open=0 value=0/42 descriptor=0 length=600 D:(A;CI;KA;;;WD)(A;CI;KA;;;AC)(A;CI;KA;;;RC); the file's descriptor is unchanged=0; second load 0: open=0 value=0/42 descriptor=0 length=600 D:(A;CI;KA;;;WD)(A;CI;KA;;;AC)(A;CI;KA;;;RC)
+q1440.hive.end	INFO	-	-	starts=1
+q1440.task.folder	INFO	-	-	00000000
+q1440.task.InteractiveTokenOrPassword.NONE.no_user	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+q1440.task.InteractiveTokenOrPassword.NONE.the_user	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+q1440.task.InteractiveTokenOrPassword.PASSWORD.no_user	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+q1440.task.InteractiveTokenOrPassword.PASSWORD.the_user	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+q1440.task.InteractiveTokenOrPassword.PASSWORD.the_user_empty_password	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+q1440.task.InteractiveTokenOrPassword.INTERACTIVE_TOKEN.no_user	OK	0x00000000	-	stored LogonType=3 Run=00000000 session=the user's station=WinSta0
+q1440.task.InteractiveTokenOrPassword.INTERACTIVE_TOKEN.the_user	OK	0x00000000	-	stored LogonType=3 Run=00000000 session=the user's station=WinSta0
+q1440.task.InteractiveTokenOrPassword.INTERACTIVE_TOKEN_OR_PASSWORD.no_user	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+q1440.task.InteractiveTokenOrPassword.INTERACTIVE_TOKEN_OR_PASSWORD.the_user	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+q1440.task.InteractiveTokenOrPassword.INTERACTIVE_TOKEN_OR_PASSWORD.the_user_empty_password	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+q1440.task.InteractiveToken.NONE.no_user	OK	0x00000000	-	stored LogonType=3 Run=00000000 session=the user's station=WinSta0
+q1440.task.InteractiveToken.NONE.the_user	OK	0x00000000	-	stored LogonType=3 Run=00000000 session=the user's station=WinSta0
+q1440.task.InteractiveToken.PASSWORD.no_user	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+q1440.task.InteractiveToken.PASSWORD.the_user	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+q1440.task.InteractiveToken.INTERACTIVE_TOKEN.no_user	OK	0x00000000	-	stored LogonType=3 Run=00000000 session=the user's station=WinSta0
+q1440.task.InteractiveToken.INTERACTIVE_TOKEN.the_user	OK	0x00000000	-	stored LogonType=3 Run=00000000 session=the user's station=WinSta0
+q1440.task.InteractiveToken.INTERACTIVE_TOKEN_OR_PASSWORD.no_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+q1440.task.InteractiveToken.INTERACTIVE_TOKEN_OR_PASSWORD.the_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+q1440.task.Password.NONE.no_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+q1440.task.Password.NONE.the_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+q1440.task.Password.PASSWORD.no_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+q1440.task.Password.PASSWORD.the_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+q1440.task.Password.INTERACTIVE_TOKEN.no_user	OK	0x00000000	-	stored LogonType=3 Run=00000000 session=the user's station=WinSta0
+q1440.task.Password.INTERACTIVE_TOKEN.the_user	OK	0x00000000	-	stored LogonType=3 Run=00000000 session=the user's station=WinSta0
+q1440.task.Password.INTERACTIVE_TOKEN_OR_PASSWORD.no_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+q1440.task.Password.INTERACTIVE_TOKEN_OR_PASSWORD.the_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+q1440.task.no_LogonType.NONE.no_user	OK	0x00000000	-	stored LogonType=3 Run=00000000 session=the user's station=WinSta0
+q1440.task.no_LogonType.NONE.the_user	OK	0x00000000	-	stored LogonType=3 Run=00000000 session=the user's station=WinSta0
+q1440.task.no_LogonType.PASSWORD.no_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+q1440.task.no_LogonType.PASSWORD.the_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+q1440.task.no_LogonType.INTERACTIVE_TOKEN.no_user	OK	0x00000000	-	stored LogonType=3 Run=00000000 session=the user's station=WinSta0
+q1440.task.no_LogonType.INTERACTIVE_TOKEN.the_user	OK	0x00000000	-	stored LogonType=3 Run=00000000 session=the user's station=WinSta0
+q1440.task.no_LogonType.INTERACTIVE_TOKEN_OR_PASSWORD.no_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+q1440.task.no_LogonType.INTERACTIVE_TOKEN_OR_PASSWORD.the_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+q1440.task.end	INFO	-	-	starts=1
+q1440.deep.overflow_through_nested_callbacks.no_API	OK	0	kept	(wait) handler code=C00000FD went on=1 more than 10 deep=1
+q1440.deep.overflow_through_nested_callbacks.EnumDisplayMonitors	OK	0	kept	(wait) handler code=00000000 went on=1 more than 10 deep=1
+q1440.deep.overflow_through_nested_callbacks.EnumWindows	OK	0	kept	(wait) handler code=C00000FD went on=1 more than 10 deep=1
+q1440.deep.overflow_through_nested_callbacks.InitOnceExecuteOnce	OK	0	kept	(wait) handler code=C00000FD went on=1 more than 10 deep=1
+q1440.deep.overflow_through_nested_callbacks.SendMessageW_own_thread	OK	0	kept	(wait) handler code=C00000FD went on=1 more than 10 deep=1
+q1440.deep.overflow_through_nested_callbacks.EnumSystemLocalesW	OK	0	kept	(wait) handler code=C00000FD went on=1 more than 10 deep=1
+q1440.deep.overflow_through_nested_callbacks.qsort	OK	0	kept	(wait) handler code=C00000FD went on=1 more than 10 deep=1
+q1440.deep.no_API.access_violation.128_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.no_API.access_violation.64_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.no_API.access_violation.48_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.no_API.access_violation.40_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.no_API.access_violation.36_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.no_API.access_violation.32_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.no_API.access_violation.28_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.no_API.access_violation.24_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.no_API.access_violation.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.no_API.access_violation.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.no_API.access_violation.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.no_API.RaiseException.128_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.no_API.RaiseException.64_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.no_API.RaiseException.48_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.no_API.RaiseException.40_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.no_API.RaiseException.36_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.no_API.RaiseException.32_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.no_API.RaiseException.28_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.no_API.RaiseException.24_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.no_API.RaiseException.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.no_API.RaiseException.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.no_API.RaiseException.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.no_API.cxx_throw.msvcrt.128_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.no_API.cxx_throw.msvcrt.64_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.no_API.cxx_throw.msvcrt.48_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.no_API.cxx_throw.msvcrt.40_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.no_API.cxx_throw.msvcrt.36_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.no_API.cxx_throw.msvcrt.32_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.no_API.cxx_throw.msvcrt.28_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.no_API.cxx_throw.msvcrt.24_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.no_API.cxx_throw.msvcrt.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.no_API.cxx_throw.msvcrt.16_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.no_API.cxx_throw.msvcrt.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.no_API.cxx_throw.vcruntime140.128_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.no_API.cxx_throw.vcruntime140.64_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.no_API.cxx_throw.vcruntime140.48_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.no_API.cxx_throw.vcruntime140.40_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.no_API.cxx_throw.vcruntime140.36_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.no_API.cxx_throw.vcruntime140.32_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.no_API.cxx_throw.vcruntime140.28_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.no_API.cxx_throw.vcruntime140.24_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.no_API.cxx_throw.vcruntime140.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.no_API.cxx_throw.vcruntime140.16_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.no_API.cxx_throw.vcruntime140.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.EnumDisplayMonitors.access_violation.128_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.access_violation.64_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.access_violation.48_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.access_violation.40_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.access_violation.36_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.access_violation.32_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.access_violation.28_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.access_violation.24_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.access_violation.20_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.access_violation.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.EnumDisplayMonitors.access_violation.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.EnumDisplayMonitors.RaiseException.128_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.RaiseException.64_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.RaiseException.48_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.RaiseException.40_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.RaiseException.36_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.RaiseException.32_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.RaiseException.28_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.RaiseException.24_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.RaiseException.20_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.RaiseException.16_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.RaiseException.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.EnumDisplayMonitors.cxx_throw.msvcrt.128_KB_left	CRASH:C0000409	-	-	-
+q1440.deep.EnumDisplayMonitors.cxx_throw.msvcrt.64_KB_left	CRASH:C0000409	-	-	-
+q1440.deep.EnumDisplayMonitors.cxx_throw.msvcrt.48_KB_left	CRASH:C0000409	-	-	-
+q1440.deep.EnumDisplayMonitors.cxx_throw.msvcrt.40_KB_left	CRASH:C0000409	-	-	-
+q1440.deep.EnumDisplayMonitors.cxx_throw.msvcrt.36_KB_left	CRASH:C0000409	-	-	-
+q1440.deep.EnumDisplayMonitors.cxx_throw.msvcrt.32_KB_left	CRASH:C0000409	-	-	-
+q1440.deep.EnumDisplayMonitors.cxx_throw.msvcrt.28_KB_left	CRASH:C0000409	-	-	-
+q1440.deep.EnumDisplayMonitors.cxx_throw.msvcrt.24_KB_left	CRASH:C0000409	-	-	-
+q1440.deep.EnumDisplayMonitors.cxx_throw.msvcrt.20_KB_left	CRASH:C000041D	-	-	-
+q1440.deep.EnumDisplayMonitors.cxx_throw.msvcrt.16_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.EnumDisplayMonitors.cxx_throw.msvcrt.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.EnumWindows.access_violation.128_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.EnumWindows.access_violation.64_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.EnumWindows.access_violation.48_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.EnumWindows.access_violation.40_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.EnumWindows.access_violation.36_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.EnumWindows.access_violation.32_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.EnumWindows.access_violation.28_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.EnumWindows.access_violation.24_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.EnumWindows.access_violation.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.EnumWindows.access_violation.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.EnumWindows.access_violation.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.EnumWindows.RaiseException.128_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.EnumWindows.RaiseException.64_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.EnumWindows.RaiseException.48_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.EnumWindows.RaiseException.40_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.EnumWindows.RaiseException.36_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.EnumWindows.RaiseException.32_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.EnumWindows.RaiseException.28_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.EnumWindows.RaiseException.24_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.EnumWindows.RaiseException.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.EnumWindows.RaiseException.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.EnumWindows.RaiseException.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.EnumWindows.cxx_throw.msvcrt.128_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.EnumWindows.cxx_throw.msvcrt.64_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.EnumWindows.cxx_throw.msvcrt.48_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.EnumWindows.cxx_throw.msvcrt.40_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.EnumWindows.cxx_throw.msvcrt.36_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.EnumWindows.cxx_throw.msvcrt.32_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.EnumWindows.cxx_throw.msvcrt.28_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.EnumWindows.cxx_throw.msvcrt.24_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.EnumWindows.cxx_throw.msvcrt.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.EnumWindows.cxx_throw.msvcrt.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.EnumWindows.cxx_throw.msvcrt.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.InitOnceExecuteOnce.access_violation.128_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.InitOnceExecuteOnce.access_violation.64_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.InitOnceExecuteOnce.access_violation.48_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.InitOnceExecuteOnce.access_violation.40_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.InitOnceExecuteOnce.access_violation.36_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.InitOnceExecuteOnce.access_violation.32_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.InitOnceExecuteOnce.access_violation.28_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.InitOnceExecuteOnce.access_violation.24_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.InitOnceExecuteOnce.access_violation.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.InitOnceExecuteOnce.access_violation.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.InitOnceExecuteOnce.access_violation.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.InitOnceExecuteOnce.RaiseException.128_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.InitOnceExecuteOnce.RaiseException.64_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.InitOnceExecuteOnce.RaiseException.48_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.InitOnceExecuteOnce.RaiseException.40_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.InitOnceExecuteOnce.RaiseException.36_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.InitOnceExecuteOnce.RaiseException.32_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.InitOnceExecuteOnce.RaiseException.28_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.InitOnceExecuteOnce.RaiseException.24_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.InitOnceExecuteOnce.RaiseException.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.InitOnceExecuteOnce.RaiseException.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.InitOnceExecuteOnce.RaiseException.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.InitOnceExecuteOnce.cxx_throw.msvcrt.128_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.InitOnceExecuteOnce.cxx_throw.msvcrt.64_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.InitOnceExecuteOnce.cxx_throw.msvcrt.48_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.InitOnceExecuteOnce.cxx_throw.msvcrt.40_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.InitOnceExecuteOnce.cxx_throw.msvcrt.36_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.InitOnceExecuteOnce.cxx_throw.msvcrt.32_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.InitOnceExecuteOnce.cxx_throw.msvcrt.28_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.InitOnceExecuteOnce.cxx_throw.msvcrt.24_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.InitOnceExecuteOnce.cxx_throw.msvcrt.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.InitOnceExecuteOnce.cxx_throw.msvcrt.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.InitOnceExecuteOnce.cxx_throw.msvcrt.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.SendMessageW_own_thread.access_violation.128_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.SendMessageW_own_thread.access_violation.64_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.SendMessageW_own_thread.access_violation.48_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.SendMessageW_own_thread.access_violation.40_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.SendMessageW_own_thread.access_violation.36_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.SendMessageW_own_thread.access_violation.32_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.SendMessageW_own_thread.access_violation.28_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.SendMessageW_own_thread.access_violation.24_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.SendMessageW_own_thread.access_violation.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.SendMessageW_own_thread.access_violation.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.SendMessageW_own_thread.access_violation.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.SendMessageW_own_thread.RaiseException.128_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.SendMessageW_own_thread.RaiseException.64_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.SendMessageW_own_thread.RaiseException.48_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.SendMessageW_own_thread.RaiseException.40_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.SendMessageW_own_thread.RaiseException.36_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.SendMessageW_own_thread.RaiseException.32_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.SendMessageW_own_thread.RaiseException.28_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.SendMessageW_own_thread.RaiseException.24_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.SendMessageW_own_thread.RaiseException.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.SendMessageW_own_thread.RaiseException.16_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.SendMessageW_own_thread.RaiseException.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.SendMessageW_own_thread.cxx_throw.msvcrt.128_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.SendMessageW_own_thread.cxx_throw.msvcrt.64_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.SendMessageW_own_thread.cxx_throw.msvcrt.48_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.SendMessageW_own_thread.cxx_throw.msvcrt.40_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.SendMessageW_own_thread.cxx_throw.msvcrt.36_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.SendMessageW_own_thread.cxx_throw.msvcrt.32_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.SendMessageW_own_thread.cxx_throw.msvcrt.28_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.SendMessageW_own_thread.cxx_throw.msvcrt.24_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.SendMessageW_own_thread.cxx_throw.msvcrt.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.SendMessageW_own_thread.cxx_throw.msvcrt.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.SendMessageW_own_thread.cxx_throw.msvcrt.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.EnumSystemLocalesW.access_violation.128_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.EnumSystemLocalesW.access_violation.64_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.EnumSystemLocalesW.access_violation.48_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.EnumSystemLocalesW.access_violation.40_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.EnumSystemLocalesW.access_violation.36_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.EnumSystemLocalesW.access_violation.32_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.EnumSystemLocalesW.access_violation.28_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.EnumSystemLocalesW.access_violation.24_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.EnumSystemLocalesW.access_violation.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.EnumSystemLocalesW.access_violation.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.EnumSystemLocalesW.access_violation.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.EnumSystemLocalesW.RaiseException.128_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.EnumSystemLocalesW.RaiseException.64_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.EnumSystemLocalesW.RaiseException.48_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.EnumSystemLocalesW.RaiseException.40_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.EnumSystemLocalesW.RaiseException.36_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.EnumSystemLocalesW.RaiseException.32_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.EnumSystemLocalesW.RaiseException.28_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.EnumSystemLocalesW.RaiseException.24_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.EnumSystemLocalesW.RaiseException.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.EnumSystemLocalesW.RaiseException.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.EnumSystemLocalesW.RaiseException.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.EnumSystemLocalesW.cxx_throw.msvcrt.128_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.EnumSystemLocalesW.cxx_throw.msvcrt.64_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.EnumSystemLocalesW.cxx_throw.msvcrt.48_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.EnumSystemLocalesW.cxx_throw.msvcrt.40_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.EnumSystemLocalesW.cxx_throw.msvcrt.36_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.EnumSystemLocalesW.cxx_throw.msvcrt.32_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.EnumSystemLocalesW.cxx_throw.msvcrt.28_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.EnumSystemLocalesW.cxx_throw.msvcrt.24_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.EnumSystemLocalesW.cxx_throw.msvcrt.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.EnumSystemLocalesW.cxx_throw.msvcrt.16_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.EnumSystemLocalesW.cxx_throw.msvcrt.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.qsort.access_violation.128_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.qsort.access_violation.64_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.qsort.access_violation.48_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.qsort.access_violation.40_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.qsort.access_violation.36_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.qsort.access_violation.32_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.qsort.access_violation.28_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.qsort.access_violation.24_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+q1440.deep.qsort.access_violation.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.qsort.access_violation.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.qsort.access_violation.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.qsort.RaiseException.128_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.qsort.RaiseException.64_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.qsort.RaiseException.48_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.qsort.RaiseException.40_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.qsort.RaiseException.36_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.qsort.RaiseException.32_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.qsort.RaiseException.28_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.qsort.RaiseException.24_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+q1440.deep.qsort.RaiseException.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.qsort.RaiseException.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.qsort.RaiseException.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.qsort.cxx_throw.msvcrt.128_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.qsort.cxx_throw.msvcrt.64_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.qsort.cxx_throw.msvcrt.48_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.qsort.cxx_throw.msvcrt.40_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.qsort.cxx_throw.msvcrt.36_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.qsort.cxx_throw.msvcrt.32_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.qsort.cxx_throw.msvcrt.28_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.qsort.cxx_throw.msvcrt.24_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+q1440.deep.qsort.cxx_throw.msvcrt.20_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.qsort.cxx_throw.msvcrt.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+q1440.deep.qsort.cxx_throw.msvcrt.12_KB_left	CRASH:C00000FD	-	-	-
+q1440.deep.end	INFO	-	-	starts=63

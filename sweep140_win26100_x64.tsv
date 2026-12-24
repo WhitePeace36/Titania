@@ -1,0 +1,48 @@
+#oracle v2 suite=q1440end ptr=8 groups=7
+q1440.end_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.end_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.end_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.end_env.end	INFO	-	-	starts=1
+q1440.order.return_from_main	OK	25	0	{process,thread}: first=always_process, the other one right after it=mixed(not_yet,signalled); {thread,process}: first=always_process, the other=mixed(not_yet,signalled); exit codes 7/7 differ=no thread_code_259_then=no failed=0
+q1440.order.ExitProcess	OK	25	0	{process,thread}: first=always_process, the other one right after it=mixed(not_yet,signalled); {thread,process}: first=always_process, the other=mixed(not_yet,signalled); exit codes 7/7 differ=no thread_code_259_then=no failed=0
+q1440.order.ExitProcess_on_another_thread	OK	25	0	{process,thread}: first=always_thread, the other one right after it=always_not_yet; {thread,process}: first=always_thread, the other=always_not_yet; exit codes 7/7 differ=no thread_code_259_then=no failed=0
+q1440.order.crash	OK	25	0	{process,thread}: first=always_thread, the other one right after it=always_not_yet; {thread,process}: first=always_thread, the other=always_not_yet; exit codes C0000005/C0000005 differ=no thread_code_259_then=no failed=0
+q1440.order.ExitThread_of_the_last_thread	OK	25	0	{process,thread}: first=always_process, the other one right after it=mixed(not_yet,signalled); {thread,process}: first=always_process, the other=mixed(not_yet,signalled); exit codes 7/7 differ=no thread_code_259_then=no failed=0
+q1440.order.TerminateProcess_of_itself	OK	25	0	{process,thread}: first=mixed(process,thread), the other one right after it=mixed(not_yet,signalled); {thread,process}: first=mixed(process,thread), the other=mixed(not_yet,signalled); exit codes 7/7 differ=no thread_code_259_then=no failed=0
+q1440.order.TerminateProcess_from_outside	OK	25	0	{process,thread}: first=mixed(process,thread), the other one right after it=mixed(not_yet,signalled); {thread,process}: first=mixed(process,thread), the other=mixed(not_yet,signalled); exit codes 7/7 differ=no thread_code_259_then=no failed=0
+q1440.order.end	INFO	-	-	starts=1
+q1440.poll.return_from_main	OK	25	0	seen process signalled, thread not yet=yes (its code 259 then=yes); thread signalled, process not yet=never (its code 259 then=never); code readable before the signal: process=yes thread=never
+q1440.poll.ExitProcess	OK	25	0	seen process signalled, thread not yet=yes (its code 259 then=yes); thread signalled, process not yet=never (its code 259 then=never); code readable before the signal: process=yes thread=never
+q1440.poll.ExitProcess_on_another_thread	OK	25	0	seen process signalled, thread not yet=never (its code 259 then=never); thread signalled, process not yet=yes (its code 259 then=never); code readable before the signal: process=yes thread=never
+q1440.poll.crash	OK	25	0	seen process signalled, thread not yet=never (its code 259 then=never); thread signalled, process not yet=yes (its code 259 then=never); code readable before the signal: process=yes thread=never
+q1440.poll.ExitThread_of_the_last_thread	OK	25	0	seen process signalled, thread not yet=yes (its code 259 then=yes); thread signalled, process not yet=never (its code 259 then=never); code readable before the signal: process=yes thread=never
+q1440.poll.TerminateProcess_of_itself	OK	25	0	seen process signalled, thread not yet=never (its code 259 then=never); thread signalled, process not yet=yes (its code 259 then=never); code readable before the signal: process=yes thread=never
+q1440.poll.TerminateProcess_from_outside	OK	25	0	seen process signalled, thread not yet=yes (its code 259 then=yes); thread signalled, process not yet=yes (its code 259 then=never); code readable before the signal: process=yes thread=never
+q1440.poll.end	INFO	-	-	starts=1
+q1440.exiting.return_5.undisturbed	OK	1	kept	callback_entered=1 code_during=259 code_after=5 signalled=1
+q1440.exiting.return_5.TerminateThread_9_in_the_fls_callback	OK	1	kept	callback_entered=1 code_during=259 code_after=9 signalled=1
+q1440.exiting.ExitThread_5.undisturbed	OK	1	kept	callback_entered=1 code_during=259 code_after=5 signalled=1
+q1440.exiting.ExitThread_5.TerminateThread_9_in_the_fls_callback	OK	1	kept	callback_entered=1 code_during=259 code_after=9 signalled=1
+q1440.exiting.end	INFO	-	-	starts=1
+q1440.times.ExitProcess_on_another_thread.round_0	OK	1	kept	while alive: exit_time_zero; after: thread exit_time earlier than the process's, difference_below_20ms=1, creation later than the process's, user_plus_kernel_time_of_the_thread_above_zero, not_above_the_process=1
+q1440.times.ExitProcess_on_another_thread.round_1	OK	1	kept	while alive: exit_time_zero; after: thread exit_time earlier than the process's, difference_below_20ms=1, creation later than the process's, user_plus_kernel_time_of_the_thread_above_zero, not_above_the_process=1
+q1440.times.ExitProcess_on_another_thread.round_2	OK	1	kept	while alive: exit_time_zero; after: thread exit_time earlier than the process's, difference_below_20ms=1, creation later than the process's, user_plus_kernel_time_of_the_thread_above_zero, not_above_the_process=1
+q1440.times.TerminateProcess.round_0	OK	1	kept	while alive: exit_time_zero; after: thread exit_time equal than the process's, difference_below_20ms=1, creation later than the process's, user_plus_kernel_time_of_the_thread_above_zero, not_above_the_process=1
+q1440.times.TerminateProcess.round_1	OK	1	kept	while alive: exit_time_zero; after: thread exit_time equal than the process's, difference_below_20ms=1, creation later than the process's, user_plus_kernel_time_of_the_thread_zero, not_above_the_process=1
+q1440.times.TerminateProcess.round_2	OK	1	kept	while alive: exit_time_zero; after: thread exit_time equal than the process's, difference_below_20ms=1, creation later than the process's, user_plus_kernel_time_of_the_thread_above_zero, not_above_the_process=1
+q1440.times.end	INFO	-	-	starts=1
+q1440.terminate.2000_threads.never_ran	OK	2000	kept	ended=2000 stack_free_right_after=- address_space_lost_mib=below_32
+q1440.terminate.2000_threads.sleeping	OK	2000	kept	ended=2000 stack_free_right_after=always address_space_lost_mib=below_32
+q1440.terminate.2000_threads.in_a_wait_with_64_KiB_stack_reserve	OK	2000	kept	ended=2000 stack_free_right_after=always address_space_lost_mib=below_32
+q1440.terminate.2000_threads.ExitThread_for_comparison	OK	2000	kept	ended=2000 stack_free_right_after=- address_space_lost_mib=below_32
+q1440.terminate.end	INFO	-	-	starts=5
+q1440.shared.IStorage_over_ILockBytes.user_still_in_the_callback	OK	0xFFFFFFFF	-	before=00000000 first_user_was_in_the_callback=1; the next user on another thread=does_not_come_back_within_2.5_s
+q1440.shared.IStorage_over_ILockBytes.user_terminated_in_the_callback	OK	0xFFFFFFFF	-	before=00000000 first_user_was_in_the_callback=1; the next user on another thread=does_not_come_back_within_2.5_s
+q1440.shared.IDWriteTextLayout.inline_object.user_still_in_the_callback	OK	0x00000000	-	before=00000001 first_user_was_in_the_callback=1; the next user on another thread=returns
+q1440.shared.IDWriteTextLayout.inline_object.user_terminated_in_the_callback	OK	0x00000000	-	before=00000001 first_user_was_in_the_callback=1; the next user on another thread=returns
+q1440.shared.GDI+_Graphics.DrawImageAbort.user_still_in_the_callback	OK	0x00000004	-	before=00000000 first_user_was_in_the_callback=1; the next user on another thread=returns
+q1440.shared.GDI+_Graphics.DrawImageAbort.user_terminated_in_the_callback	OK	0x00000004	-	before=00000000 first_user_was_in_the_callback=1; the next user on another thread=returns
+q1440.shared.BCryptEncrypt.same_key.round_0	OK	1	kept	first_call_still_running=1 the_second_call_on_the_same_key=returns_at_once ended_within_100ms=1 buffer_changed_afterwards=0
+q1440.shared.BCryptEncrypt.same_key.round_1	OK	1	kept	first_call_still_running=1 the_second_call_on_the_same_key=returns_at_once ended_within_100ms=1 buffer_changed_afterwards=0
+q1440.shared.BCryptEncrypt.same_key.round_2	OK	1	kept	first_call_still_running=1 the_second_call_on_the_same_key=returns_at_once ended_within_100ms=1 buffer_changed_afterwards=0
+q1440.shared.end	INFO	-	-	starts=7

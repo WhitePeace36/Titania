@@ -1,0 +1,4 @@
+q1440.del.regedit.HKCU_link_to_a_loaded_hive
+q1440.del.regedit.HKCU_Software_Classes
+q1440.del.regedit.HKU_DEFAULT
+q1440.del.regedit.HKU_SID

@@ -1,0 +1,23 @@
+cmd.break.program.n.io.after_the_event	runs	TTL|^CTerminate batch job (Y/N)?|
+cmd.break.program.n.io.after_the_answer	3	TTL|^CTerminate batch job (Y/N)? n|[after] [-1073741510]||
+cmd.c.program_handles_it_ends_130.y.io.after_the_event	runs	ready|handled|Terminate batch job (Y/N)?|
+cmd.c.program_handles_it_ends_130.y.io.after_the_answer	FF	ready|handled|Terminate batch job (Y/N)? y||
+cmd.c.output_and_error_file.n.io.after_the_event	runs	|
+cmd.c.output_and_error_file.n.io.after_the_event.output	text	TTL~|^CTerminate batch job (Y/N)? 
+cmd.c.output_and_error_file.n.io.after_the_answer	3	n||
+cmd.c.output_and_error_file.n.io.after_the_answer.output	text	TTL~|^CTerminate batch job (Y/N)? [after] [-1073741510]~|
+cmd.c.output_and_error_file.y.io.after_the_event	runs	|
+cmd.c.output_and_error_file.y.io.after_the_event.output	text	TTL~|^CTerminate batch job (Y/N)? 
+cmd.c.output_and_error_file.y.io.after_the_answer	FF	y||
+cmd.c.output_and_error_file.y.io.after_the_answer.output	text	TTL~|^CTerminate batch job (Y/N)? 
+cmd.c.input_pipe_that_holds_n.io.after_the_event	3	TTL|^CTerminate batch job (Y/N)? n|[after] [-1073741510]||
+cmd.c.input_pipe_closed.io.after_the_event	3	TTL|^CTerminate batch job (Y/N)?|[after] [-1073741510]||
+cmd.break.pause.n.io.after_the_event	runs	Press any key to continue . . . ^C|Terminate batch job (Y/N)?|
+cmd.break.pause.n.io.after_the_answer	runs	Press any key to continue . . . ^C|Terminate batch job (Y/N)?|Terminate batch job (Y/N)?|
+cmd.break.pause.n.io.killed	runs	Press any key to continue . . . ^C|Terminate batch job (Y/N)?|Terminate batch job (Y/N)?|
+cmd.c.pause.output_file.io.after_the_event	runs	|
+cmd.c.pause.output_file.io.after_the_event.output	text	Press any key to continue . . . ^C~|Terminate batch job (Y/N)? 
+cmd.c.pause.output_file.io.after_the_answer	runs	||
+cmd.c.pause.output_file.io.after_the_answer.output	text	Press any key to continue . . . ^C~|Terminate batch job (Y/N)? Terminate batch job (Y/N)? 
+cmd.c.pause.output_file.io.killed	runs	||
+cmd.c.pause.output_file.io.killed.output	text	Press any key to continue . . . ^C~|Terminate batch job (Y/N)? Terminate batch job (Y/N)? 

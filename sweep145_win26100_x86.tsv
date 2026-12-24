@@ -1,0 +1,132 @@
+#oracle v2 suite=q1440krn2 ptr=4 groups=10
+q1440.krn2_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.krn2_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.krn2_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.krn2_env.end	INFO	-	-	starts=1
+q1440.unload.RtlGetUnloadEventTraceEx.after_4_unloads	OK	0	kept	size=92 (own 92) count=64 entries index:sequence:name [0]0:cabinet.dll [1]1:msimg32.dll [2]2:avifil32.dll [3]3:MSVFW32.dll [4]4:COMCTL32.dll [62]0:- [63]0:-
+q1440.unload.RtlGetUnloadEventTraceEx.after_70_unloads	OK	0	kept	size=92 (own 92) count=64 entries index:sequence:name [0]128:cabinet.dll [1]129:msimg32.dll [2]130:avifil32.dll [3]131:MSVFW32.dll [4]132:COMCTL32.dll [62]126:WINMM.dll [63]127:lz32.dll
+q1440.unload.end	INFO	-	-	starts=1
+q1440.waits.RegisterWaitForSingleObject.event_signalled	OK	1	kept	wait_handle=1 callback=1
+q1440.waits.SetThreadpoolWait.event_signalled	OK	1	kept	callback=1 result=0 taking_it_back_works
+q1440.waits.RegisterWaitForSingleObject.registry_key	EXC:C000070A	-	-	wait_handle=1 callback=0
+q1440.waits.SetThreadpoolWait.registry_key	EXC:C000070A	-	-	callback=0 result=77 taking_it_back_hangs
+q1440.waits.RegisterWaitForSingleObject.GetCurrentThread	OK	0	87	wait_handle=0 callback=0
+q1440.waits.SetThreadpoolWait.GetCurrentThread	OK	1	kept	callback=0 result=77 taking_it_back_works
+q1440.waits.RegisterWaitForSingleObject.GetCurrentProcess	OK	0	87	wait_handle=0 callback=0
+q1440.waits.SetThreadpoolWait.GetCurrentProcess	OK	1	kept	callback=0 result=77 taking_it_back_works
+q1440.waits.RegisterWaitForSingleObject.null	OK	0	87	wait_handle=0 callback=0
+q1440.waits.SetThreadpoolWait.null	OK	1	kept	callback=0 result=77 taking_it_back_works
+q1440.waits.RegisterWaitForSingleObject.closed_handle	EXC:C000070A	-	-	wait_handle=1 callback=0
+q1440.waits.SetThreadpoolWait.closed_handle	EXC:C000070A	-	-	callback=0 result=77 taking_it_back_hangs
+q1440.waits.RegisterWaitForSingleObject.file	OK	1	kept	wait_handle=1 callback=1
+q1440.waits.SetThreadpoolWait.file	OK	1	kept	callback=1 result=0 taking_it_back_works
+q1440.waits.RegisterWaitForSingleObject.event_without_SYNCHRONIZE	EXC:C000070A	-	-	wait_handle=1 callback=0
+q1440.waits.SetThreadpoolWait.event_without_SYNCHRONIZE	EXC:C000070A	-	-	callback=0 result=77 taking_it_back_hangs
+q1440.waits.RegisterWaitForSingleObject.INVALID_HANDLE_VALUE	OK	0	87	wait_handle=0 callback=0
+q1440.waits.SetThreadpoolWait.INVALID_HANDLE_VALUE	OK	1	kept	callback=0 result=77 taking_it_back_works
+q1440.waits.RegisterWaitForSingleObject.mutex	EXC:C000070A	-	-	wait_handle=1 callback=0
+q1440.waits.SetThreadpoolWait.mutex	EXC:C000070A	-	-	callback=0 result=77 taking_it_back_hangs
+q1440.waits.end	INFO	-	-	starts=21
+q1440.mode.FileModeInformation.file.plain	OK	0x00000000	-	mode=20
+q1440.mode.FileModeInformation.file.overlapped	OK	0x00000000	-	mode=0
+q1440.mode.FileModeInformation.file.write_through	OK	0x00000000	-	mode=22
+q1440.mode.FileModeInformation.file.no_buffering	OK	0x00000000	-	mode=28
+q1440.mode.FileModeInformation.file.sequential	OK	0x00000000	-	mode=24
+q1440.mode.FileModeInformation.file.random_access	OK	0x00000000	-	mode=20
+q1440.mode.FileModeInformation.file.delete_on_close	OK	0x00000000	-	mode=20
+q1440.mode.FileModeInformation.file.backup_semantics	OK	0x00000000	-	mode=20
+q1440.mode.FileModeInformation.file.no_access	OK	0x00000000	-	mode=20
+q1440.mode.FileModeInformation.directory.plain	OK	0x00000000	-	mode=20
+q1440.mode.FileModeInformation.directory.overlapped	OK	0x00000000	-	mode=0
+q1440.mode.FileModeInformation.directory.no_access	OK	0x00000000	-	mode=20
+q1440.mode.FileModeInformation.directory.delete_on_close	OK	0x00000000	-	mode=20
+q1440.mode.FileModeInformation.file_link.followed	OK	0x00000000	-	mode=20
+q1440.mode.FileModeInformation.file_link.itself	OK	0x00000000	-	mode=20
+q1440.mode.FileModeInformation.directory_link.itself	OK	0x00000000	-	mode=20
+q1440.mode.CreateFileW.trailing_backslash.file.open.flags_0	OK	0	267	missing_name_exists_now=0
+q1440.mode.CreateFileW.trailing_backslash.file.open.normal	OK	0	267	missing_name_exists_now=0
+q1440.mode.CreateFileW.trailing_backslash.file.open.backup_semantics	OK	0	267	missing_name_exists_now=0
+q1440.mode.CreateFileW.trailing_backslash.file.open_always.flags_0	OK	0	267	missing_name_exists_now=0
+q1440.mode.CreateFileW.trailing_backslash.missing.open.flags_0	OK	0	2	missing_name_exists_now=0
+q1440.mode.CreateFileW.trailing_backslash.missing.create_new.flags_0	OK	0	267	missing_name_exists_now=0
+q1440.mode.CreateFileW.trailing_backslash.missing.create_always.normal	OK	0	267	missing_name_exists_now=0
+q1440.mode.CreateFileW.trailing_backslash.missing.open_always.backup_semantics	OK	0	267	missing_name_exists_now=0
+q1440.mode.CreateFileW.trailing_backslash.directory.open.flags_0	OK	0	3	missing_name_exists_now=0
+q1440.mode.CreateFileW.trailing_backslash.directory.open.backup_semantics	OK	1	0	missing_name_exists_now=0
+q1440.mode.CreateFileW.trailing_backslash.missing_parent.open.flags_0	OK	0	3	missing_name_exists_now=0
+q1440.mode.end	INFO	-	-	starts=1
+q1440.krn2_timer.NtCancelTimer.not_due.auto_reset	OK	0x00000000	-	state_before=0 wait_before=99 CurrentState=0 WaitForSingleObject(0)=258 second_cancel_state=0
+q1440.krn2_timer.NtCancelTimer.not_due.manual_reset	OK	0x00000000	-	state_before=0 wait_before=99 CurrentState=0 WaitForSingleObject(0)=258 second_cancel_state=0
+q1440.krn2_timer.NtCancelTimer.due_and_not_waited_for.auto_reset	OK	0x00000000	-	state_before=1 wait_before=99 CurrentState=1 WaitForSingleObject(0)=0 second_cancel_state=0
+q1440.krn2_timer.NtCancelTimer.due_and_not_waited_for.manual_reset	OK	0x00000000	-	state_before=1 wait_before=99 CurrentState=1 WaitForSingleObject(0)=0 second_cancel_state=1
+q1440.krn2_timer.NtCancelTimer.due_and_waited_for.auto_reset	OK	0x00000000	-	state_before=0 wait_before=0 CurrentState=0 WaitForSingleObject(0)=258 second_cancel_state=0
+q1440.krn2_timer.NtCancelTimer.due_and_waited_for.manual_reset	OK	0x00000000	-	state_before=1 wait_before=0 CurrentState=1 WaitForSingleObject(0)=0 second_cancel_state=1
+q1440.krn2_timer.NtCancelTimer.due_by_a_wait_loop.auto_reset	OK	0x00000000	-	state_before=0 wait_before=0 CurrentState=0 WaitForSingleObject(0)=258 second_cancel_state=0
+q1440.krn2_timer.NtCancelTimer.due_by_a_wait_loop.manual_reset	OK	0x00000000	-	state_before=1 wait_before=0 CurrentState=1 WaitForSingleObject(0)=0 second_cancel_state=1
+q1440.krn2_timer.NtCancelTimer.set_again_while_signalled.auto_reset	OK	0x00000000	-	state_before=0 wait_before=99 CurrentState=0 WaitForSingleObject(0)=258 second_cancel_state=0
+q1440.krn2_timer.NtCancelTimer.set_again_while_signalled.manual_reset	OK	0x00000000	-	state_before=0 wait_before=99 CurrentState=0 WaitForSingleObject(0)=258 second_cancel_state=0
+q1440.krn2_timer.NtCancelTimer.due_in_the_past.auto_reset	OK	0x00000000	-	state_before=1 wait_before=99 CurrentState=1 WaitForSingleObject(0)=0 second_cancel_state=0
+q1440.krn2_timer.NtCancelTimer.due_in_the_past.manual_reset	OK	0x00000000	-	state_before=1 wait_before=99 CurrentState=1 WaitForSingleObject(0)=0 second_cancel_state=1
+q1440.krn2_timer.NtCancelTimer.race	OK	0x00000000	-	state 0 but the wait succeeds=never state 0 and no signal=seen state 1 and signal=seen state 1 but no signal=never
+q1440.krn2_timer.end	INFO	-	-	starts=1
+q1440.params.SetCurrentDirectoryW.parameters_normal	OK	1	kept	the_next_call_on_another_thread=works
+q1440.params.SetCurrentDirectoryW.parameters_readonly	EXC:C0000005	-	-	the_next_call_on_another_thread=hangs
+q1440.params.SetCurrentDirectoryW.parameters_noaccess	EXC:C0000005	-	-	the_next_call_on_another_thread=works
+q1440.params.SetCurrentDirectoryW.parameters_readonly.longer_path	EXC:C0000005	-	-	the_next_call_on_another_thread=hangs
+q1440.params.SetCurrentDirectoryW.parameters_readonly.missing_folder	OK	0	2	the_next_call_on_another_thread=works
+q1440.params.end	INFO	-	-	starts=6
+q1440.shared_icon.LoadIconW	OK	1	0	second_load_same_handle=1 GetIconInfoExW=1 module=moricons.dll resource=number; after FreeLibrary: module_gone=1 GetIconInfoExW=1 module=moricons.dll resource=number; loaded again: module_at_the_same_address=1 same_icon_handle=1
+q1440.shared_icon.LoadImageW_LR_SHARED	OK	1	0	second_load_same_handle=1 GetIconInfoExW=1 module=moricons.dll resource=number; after FreeLibrary: module_gone=1 GetIconInfoExW=1 module=moricons.dll resource=number; loaded again: module_at_the_same_address=1 same_icon_handle=1
+q1440.shared_icon.LoadIconW.datafile	OK	1	126	second_load_same_handle=1 GetIconInfoExW=1 module=0000000003260001 resource=number; after FreeLibrary: module_gone=1 GetIconInfoExW=1 module=0000000003260001 resource=number; loaded again: module_at_the_same_address=1 same_icon_handle=1
+q1440.shared_icon.LoadImageW_LR_SHARED.datafile	OK	1	126	second_load_same_handle=1 GetIconInfoExW=1 module=0000000002bb0001 resource=number; after FreeLibrary: module_gone=1 GetIconInfoExW=1 module=0000000002bb0001 resource=number; loaded again: module_at_the_same_address=1 same_icon_handle=1
+q1440.shared_icon.LoadImageW_not_shared	OK	1	0	second_load_same_handle=0 GetIconInfoExW=1 module=moricons.dll resource=number; after FreeLibrary: module_gone=1 GetIconInfoExW=1 module=moricons.dll resource=number; loaded again: module_at_the_same_address=1 same_icon_handle=0
+q1440.shared_icon.end	INFO	-	-	starts=6
+q1440.rtl.HitTestPoint.hebrew_crlf.far_left	OK	0x00000000	-	position=3 length=1 trailing=0 inside=0 bidi=1 is_text=1 box_width_zero=1
+q1440.rtl.HitTestPoint.hebrew_crlf.far_right	OK	0x00000000	-	position=0 length=1 trailing=0 inside=0 bidi=1 is_text=1 box_width_zero=0
+q1440.rtl.HitTestPoint.hebrew_crlf.just_left_of_the_text	OK	0x00000000	-	position=3 length=1 trailing=0 inside=0 bidi=1 is_text=1 box_width_zero=1
+q1440.rtl.HitTestPoint.hebrew_crlf.just_right_of_the_text	OK	0x00000000	-	position=0 length=1 trailing=0 inside=0 bidi=1 is_text=1 box_width_zero=0
+q1440.rtl.HitTestPoint.hebrew_only.far_left	OK	0x00000000	-	position=2 length=1 trailing=1 inside=0 bidi=1 is_text=1 box_width_zero=0
+q1440.rtl.HitTestPoint.hebrew_only.far_right	OK	0x00000000	-	position=0 length=1 trailing=0 inside=0 bidi=1 is_text=1 box_width_zero=0
+q1440.rtl.HitTestPoint.hebrew_only.just_left_of_the_text	OK	0x00000000	-	position=2 length=1 trailing=1 inside=0 bidi=1 is_text=1 box_width_zero=0
+q1440.rtl.HitTestPoint.hebrew_only.just_right_of_the_text	OK	0x00000000	-	position=0 length=1 trailing=0 inside=0 bidi=1 is_text=1 box_width_zero=0
+q1440.rtl.HitTestPoint.hebrew_crlf_ltr_paragraph.far_left	OK	0x00000000	-	position=2 length=1 trailing=1 inside=0 bidi=1 is_text=1 box_width_zero=0
+q1440.rtl.HitTestPoint.hebrew_crlf_ltr_paragraph.far_right	OK	0x00000000	-	position=3 length=1 trailing=0 inside=0 bidi=0 is_text=1 box_width_zero=1
+q1440.rtl.HitTestPoint.hebrew_crlf_ltr_paragraph.just_left_of_the_text	OK	0x00000000	-	position=2 length=1 trailing=1 inside=0 bidi=1 is_text=1 box_width_zero=0
+q1440.rtl.HitTestPoint.hebrew_crlf_ltr_paragraph.just_right_of_the_text	OK	0x00000000	-	position=3 length=1 trailing=0 inside=0 bidi=0 is_text=1 box_width_zero=1
+q1440.rtl.HitTestPoint.latin_crlf.far_left	OK	0x00000000	-	position=0 length=1 trailing=0 inside=0 bidi=0 is_text=1 box_width_zero=0
+q1440.rtl.HitTestPoint.latin_crlf.far_right	OK	0x00000000	-	position=3 length=1 trailing=0 inside=0 bidi=0 is_text=1 box_width_zero=1
+q1440.rtl.HitTestPoint.latin_crlf.just_left_of_the_text	OK	0x00000000	-	position=0 length=1 trailing=0 inside=0 bidi=0 is_text=1 box_width_zero=0
+q1440.rtl.HitTestPoint.latin_crlf.just_right_of_the_text	OK	0x00000000	-	position=3 length=1 trailing=0 inside=0 bidi=0 is_text=1 box_width_zero=1
+q1440.rtl.HitTestPoint.latin_crlf_rtl_paragraph.far_left	OK	0x00000000	-	position=3 length=1 trailing=0 inside=0 bidi=1 is_text=1 box_width_zero=1
+q1440.rtl.HitTestPoint.latin_crlf_rtl_paragraph.far_right	OK	0x00000000	-	position=2 length=1 trailing=1 inside=0 bidi=2 is_text=1 box_width_zero=0
+q1440.rtl.HitTestPoint.latin_crlf_rtl_paragraph.just_left_of_the_text	OK	0x00000000	-	position=3 length=1 trailing=0 inside=0 bidi=1 is_text=1 box_width_zero=1
+q1440.rtl.HitTestPoint.latin_crlf_rtl_paragraph.just_right_of_the_text	OK	0x00000000	-	position=2 length=1 trailing=1 inside=0 bidi=2 is_text=1 box_width_zero=0
+q1440.rtl.end	INFO	-	-	starts=1
+q1440.krn2_watch.mkdir_create_rename_at_once.names	OK	1	kept	records (1 added, 2 removed, 3 modified, 4 old name, 5 new name): 1:new 1:new\one.txt 4:new\one.txt 5:new\two.txt
+q1440.krn2_watch.mkdir_create_rename_at_once.all_filters	OK	1	kept	records (1 added, 2 removed, 3 modified, 4 old name, 5 new name): 1:new 1:new\one.txt 3:new 4:new\one.txt 5:new\two.txt 3:new
+q1440.krn2_watch.mkdir_then_move_a_full_folder_into_it.names	OK	1	kept	records (1 added, 2 removed, 3 modified, 4 old name, 5 new name): 1:new 1:new\moved
+q1440.krn2_watch.mkdir_then_move_a_full_folder_into_it.all_filters	OK	1	kept	records (1 added, 2 removed, 3 modified, 4 old name, 5 new name): 1:new 1:new\moved 3:new 3:new\moved
+q1440.krn2_watch.move_a_full_folder_into_the_watched_one.names	OK	1	kept	records (1 added, 2 removed, 3 modified, 4 old name, 5 new name): 1:new_moved
+q1440.krn2_watch.move_a_full_folder_into_the_watched_one.all_filters	OK	1	kept	records (1 added, 2 removed, 3 modified, 4 old name, 5 new name): 1:new_moved 3:new_moved
+q1440.krn2_watch.mkdir_pause_create_rename.names	OK	1	kept	records (1 added, 2 removed, 3 modified, 4 old name, 5 new name): 1:new 1:new\one.txt 4:new\one.txt 5:new\two.txt
+q1440.krn2_watch.mkdir_pause_create_rename.all_filters	OK	1	kept	records (1 added, 2 removed, 3 modified, 4 old name, 5 new name): 1:new 1:new\one.txt 3:new 4:new\one.txt 5:new\two.txt 3:new
+q1440.krn2_watch.end	INFO	-	-	starts=1
+q1440.lists.CreateToolhelp32Snapshot.SNAPMODULE.while_dlls_come_and_go	OK	1	kept	errors_seen=24,0,0 difference_between_shortest_and_longest_list=up_to_2 a_module_twice=never walk_error=never
+q1440.lists.GetExtendedUdpTable.storm	OK	1	kept	a_bound_socket_missing=never twice=never
+q1440.lists.registry_write_time_of_the_parent.create_subkey	OK	0	kept	moves
+q1440.lists.registry_write_time_of_the_parent.create_existing_subkey	OK	0	kept	stays
+q1440.lists.registry_write_time_of_the_parent.delete_subkey	OK	0	kept	moves
+q1440.lists.registry_write_time_of_the_parent.set_value	OK	0	kept	moves
+q1440.lists.registry_write_time_of_the_parent.set_same_value	OK	0	kept	stays
+q1440.lists.registry_write_time_of_the_parent.delete_value	OK	0	kept	moves
+q1440.lists.registry_write_time_of_the_parent.create_volatile_subkey	OK	0	kept	moves
+q1440.lists.registry_write_time_of_the_parent.set_value_in_the_subkey	OK	0	kept	stays
+q1440.lists.registry_write_time_of_the_parent.rename_subkey	OK	0	kept	moves
+q1440.lists.registry_write_time_of_the_parent.open_only	OK	0	kept	stays
+q1440.lists.registry_write_time_of_the_parent.set_security	OK	0	kept	moves
+q1440.lists.registry_write_time_of_the_parent.create_grandchild	OK	0	kept	stays
+q1440.lists.RegEnumKeyExW.a_lower_key_deleted_between_two_calls	OK	4	kept	seen: k0 k1 k3 k4 
+q1440.lists.MapUrlToZone.changed_by_another_process	OK	0	kept	before=3 at_once=3 after_1.2_s=3 with_a_new_manager=3 in_a_new_process=2
+q1440.lists.reg_export.over_a_key_that_nobody_may_read	OK	0	kept	(exit code) file=there k0=1 k0\in=1 k1=0 k1\in=0 k2=1
+q1440.lists.Win32_OperatingSystem.LastBootUpTime	OK	25	kept	fraction_is_zero=0 microseconds_equal_to_SystemTimeOfDayInformation=1 milliseconds_equal=1
+q1440.lists.end	INFO	-	-	starts=1

@@ -1,0 +1,15 @@
+1	q1440.ren40.exact_block	OK	21	kept	exact=21 longer=7 other=0 refused=12 errors:3*1 206*10 123*1  name_length_5_to_44=EEE+EEEEEEE+=====++E======+E===+==+===== name_8_became_10_characters:defghijk{DA00}{B6E1}
+2	q1440.ren40.exact_block	OK	23	kept	exact=23 longer=6 other=0 refused=11 errors:206*11  name_length_5_to_44=+EEEE+E=E=EE======+E==+===+E======E==+== name_5_became_18_characters:abcdeSS{C68C}{8462}{0C5F}{8000}EVEL=25
+3	q1440.ren40.exact_block	OK	26	kept	exact=26 longer=3 other=0 refused=11 errors:123*1 206*10  name_length_5_to_44=EEEE=E=E+=+E======EE======+E======E===== name_13_became_190_characters:ijklmnopqrstu{2873}{3878}{FA63}{CD23}{153A}{8000}{CCCC}{CCCC}{CCCC}{CCCC}{CCCC}{CCCC}{CCCC}{CCCC}{CCCC}
+1	q1440.ren40.exact_block.HEAP_ZERO_MEMORY	OK	35	kept	exact=35 longer=2 other=0 refused=3 errors:3*1 206*2  name_length_5_to_44===E=======E=======E=======+=======+===== name_31_became_134_characters:abcdefghijklmnopqrstuvwxyzab
+2	q1440.ren40.exact_block.HEAP_ZERO_MEMORY	OK	35	kept	exact=35 longer=1 other=0 refused=4 errors:206*4  name_length_5_to_44===E=======E=======E=======+=======E===== name_31_became_134_characters:abcdefghijklmnopqrstuvwxyzab
+3	q1440.ren40.exact_block.HEAP_ZERO_MEMORY	OK	36	kept	exact=36 longer=0 other=0 refused=4 errors:123*1 206*3  name_length_5_to_44===E=======E=======E===============E===== 
+1	q1440.ren40.exact_block.no_blocks_before	OK	7	kept	exact=7 longer=26 other=0 refused=7 errors:123*5 206*2  name_length_5_to_44=+++++=+++=+++=+++=+++=+++=+++=++EEEEEEE+ name_5_became_10_characters:abcdeyz{4A0E}{95F1}{F81D}
+2	q1440.ren40.exact_block.no_blocks_before	OK	7	kept	exact=7 longer=26 other=0 refused=7 errors:206*2 123*4 3*1  name_length_5_to_44=+++++=+++=+++=+++=+++=+++=+++=+++EEEEEEE name_5_became_10_characters:abcdeyz{611C}{95FB}{231A}
+3	q1440.ren40.exact_block.no_blocks_before	OK	7	kept	exact=7 longer=26 other=0 refused=7 errors:206*3 123*3 3*1  name_length_5_to_44=+++++=+++=+++=+++=+++=+++=+++=++EEE+EEEE name_5_became_10_characters:abcdeyz{667F}{933B}{6CAD}
+1	q1440.ren40.sizeof_plus_name	OK	4	kept	exact=4 longer=20 other=0 refused=16 errors:206*16  name_length_5_to_44=EEEEEEEEEE=++++++E=+++++EE=++++=+E+++E+E name_16_became_18_characters:lmnopqrstuvwxyza{CCCC}{CCCC}
+2	q1440.ren40.sizeof_plus_name	OK	8	kept	exact=8 longer=20 other=0 refused=12 errors:206*10 123*1 3*1  name_length_5_to_44=EEEEEEEEEE==+=+++E=++++=++=+=+++E=++++++ name_17_became_18_characters:mnopqrstuvwxyzabc{CCCC}
+3	q1440.ren40.sizeof_plus_name	OK	7	kept	exact=7 longer=19 other=0 refused=14 errors:123*2 206*12  name_length_5_to_44=EEEEEEEEEE=+=++++E=+++++EE===+++E=++++++ name_16_became_18_characters:lmnopqrstuvwxyza{CCCC}{CCCC}
+1	q1440.safearray.VARIANT_of_BSTR.GetElement_1_into_its_own_cell	OK	0x00000000	-	[one the_same_BSTR] [vt=0 value=2094257256] [third_text the_same_BSTR] 
+2	q1440.safearray.VARIANT_of_BSTR.GetElement_1_into_its_own_cell	OK	0x00000000	-	[one the_same_BSTR] [vt=0 value=369453256] [third_text the_same_BSTR] 
+3	q1440.safearray.VARIANT_of_BSTR.GetElement_1_into_its_own_cell	OK	0x00000000	-	[one the_same_BSTR] [vt=0 value=1995037176] [third_text the_same_BSTR] 

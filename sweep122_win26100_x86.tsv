@@ -1,0 +1,235 @@
+#oracle v2 suite=q1440media ptr=4 groups=30
+q1440.media_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.media_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.media_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.media_env.end	INFO	-	-	starts=1
+q1440.graph.setup	INFO	-	-	MFStartup=00000000
+q1440.graph.cueing.GetState.infinite	OK	0x00000000	-	run=00000001 runs_when_Run_returned=0 runs_from_worker=1 took=<90ms state=2 first_message=answered
+q1440.graph.cueing.GetState.2000	OK	0x00000000	-	run=00000001 runs_when_Run_returned=0 runs_from_worker=1 took=<90ms state=2 first_message=answered
+q1440.graph.cueing.GetState.100	OK	0x00000000	-	run=00000001 runs_when_Run_returned=0 runs_from_worker=1 took=<90ms state=2 first_message=answered
+q1440.graph.cueing.GetState.0	OK	0x00000000	-	run=00000001 runs_when_Run_returned=0 runs_from_worker=1 took=<90ms state=2 first_message=answered
+q1440.graph.cueing.Stop	OK	0x00000000	-	run=00000001 runs_when_Run_returned=0 runs_from_worker=1 took=<90ms state=-1 first_message=answered
+q1440.graph.cueing.Pause	OK	0x00000000	-	run=00000001 runs_when_Run_returned=0 runs_from_worker=1 took=<90ms state=-1 first_message=answered
+q1440.graph.cueing.StopWhenReady	OK	0x00000000	-	run=00000001 runs_when_Run_returned=0 runs_from_worker=1 took=<90ms state=-1 first_message=answered
+q1440.graph.cueing.Release	OK	0x00000000	-	run=00000001 runs_when_Run_returned=0 runs_from_worker=1 took=<90ms state=-1 first_message=answered
+q1440.graph.cueing.Sleep	OK	0x00000000	-	run=00000001 runs_when_Run_returned=0 runs_from_worker=1 took=90-700ms state=-1 first_message=not_answered_when_the_call_returned
+q1440.graph.cueing.message_loop	OK	0x00000000	-	run=00000001 runs_when_Run_returned=0 runs_from_worker=1 took=90-700ms state=-1 first_message=answered
+q1440.graph.not_cueing.Sleep	OK	0x00000000	-	run=00000000 runs_when_Run_returned=2 runs_from_worker=1 took=90-700ms state=-1 first_message=answered
+q1440.graph.end	INFO	-	-	starts=1
+q1440.filter.setup	INFO	-	-	MFStartup=00000000
+q1440.filter.L163.CHECK	OK	1	kept	CoCreateInstance: 0
+q1440.filter.L193.RAISES.IBaseFilter_FindPin(f, BAD(WCHAR), &pin)	EXC:C0000005	-	-	access=read
+q1440.filter.L194.THROUGH.find_nothing	OK	1	kept	came_back hr=80040216
+q1440.filter.L195.RAISES.IBaseFilter_QueryFilterInfo(f, BAD(FILTER_INFO))	EXC:C0000005	-	-	access=write
+q1440.filter.L196.THROUGH.get_state	OK	1	kept	came_back hr=00000000
+q1440.filter.L197.RAISES.IBaseFilter_JoinFilterGraph(f, NULL, BAD(WCHAR))	EXC:C0000005	-	-	access=read
+q1440.filter.L198.THROUGH.get_state	OK	1	kept	came_back hr=00000000
+q1440.filter.end	INFO	-	-	starts=1
+q1440.vmr_config.setup	INFO	-	-	MFStartup=00000000
+q1440.vmr_config.L163.CHECK	OK	1	kept	CoCreateInstance: 0
+q1440.vmr_config.L208.CHECK	OK	1	kept	windowless mode
+q1440.vmr_config.L210.CHECK	OK	1	kept	no IVMRWindowlessControl9
+q1440.vmr_config.L218.RAISES.IVMRFilterConfig9_GetNumberOfStreams(cfg, BAD(DWORD))	OK	0x80040296	-	-
+q1440.vmr_config.L219.THROUGH.vmr_streams	OK	1	kept	came_back hr=80040296
+q1440.vmr_config.L220.RAISES.IVMRFilterConfig9_GetRenderingPrefs(cfg, BAD(DWORD))	EXC:C0000005	-	-	access=write
+q1440.vmr_config.L221.THROUGH.vmr_streams	OK	0	kept	HANGS hr=80004005
+q1440.vmr_config.L222.RAISES.IVMRFilterConfig9_GetRenderingMode(cfg, BAD(DWORD))	EXC:C0000005	-	-	access=write
+q1440.vmr_config.L223.THROUGH.vmr_streams	OK	0	kept	HANGS hr=80004005
+q1440.vmr_config.end	INFO	-	-	starts=1
+q1440.vmr_size.setup	INFO	-	-	MFStartup=00000000
+q1440.vmr_size.L163.CHECK	OK	1	kept	CoCreateInstance: 0
+q1440.vmr_size.L208.CHECK	OK	1	kept	windowless mode
+q1440.vmr_size.L210.CHECK	OK	1	kept	no IVMRWindowlessControl9
+q1440.vmr_size.L235.RAISES.IVMRWindowlessControl9_GetNativeVideoSize(wl, &a, BAD(LONG), NULL, NULL)	EXC:C0000005	-	-	access=write
+q1440.vmr_size.L236.THROUGH.vmr_size	OK	0	kept	HANGS hr=80004005
+q1440.vmr_size.L237.RAISES.IVMRWindowlessControl9_GetMinIdealVideoSize(wl, BAD(LONG), &a)	EXC:C0000005	-	-	access=write
+q1440.vmr_size.L238.RAISES.IVMRWindowlessControl9_GetAspectRatioMode(wl, BAD(DWORD))	EXC:C0000005	-	-	access=write
+q1440.vmr_size.L239.RAISES.IVMRWindowlessControl9_GetVideoPosition(wl, &rc, BAD(RECT))	EXC:C0000005	-	-	access=write
+q1440.vmr_size.L240.THROUGH.vmr_size	OK	0	kept	HANGS hr=80004005
+q1440.vmr_size.end	INFO	-	-	starts=1
+q1440.vmr_position.setup	INFO	-	-	MFStartup=00000000
+q1440.vmr_position.L163.CHECK	OK	1	kept	CoCreateInstance: 0
+q1440.vmr_position.L208.CHECK	OK	1	kept	windowless mode
+q1440.vmr_position.L210.CHECK	OK	1	kept	no IVMRWindowlessControl9
+q1440.vmr_position.L251.CHECK	OK	0	kept	SetVideoPosition
+q1440.vmr_position.L252.RAISES.IVMRWindowlessControl9_SetVideoPosition(wl, &dst, BAD(RECT))	EXC:C0000005	-	-	access=read
+q1440.vmr_position.L253.THROUGH.vmr_size	OK	0	kept	HANGS hr=80004005
+q1440.vmr_position.L255.CHECK	OK	0	kept	a call that raised changed the position
+q1440.vmr_position.end	INFO	-	-	starts=1
+q1440.evr.setup	INFO	-	-	MFStartup=00000000
+q1440.evr.L163.CHECK	OK	1	kept	CoCreateInstance: 0
+q1440.evr.L271.CHECK	OK	1	kept	no IMFVideoDisplayControl
+q1440.evr.L273.RAISES.IMFVideoDisplayControl_GetNativeVideoSize(d, BAD(SIZE), NULL)	EXC:C0000005	-	-	access=write
+q1440.evr.L274.THROUGH.evr_size	OK	0	kept	HANGS hr=80004005
+q1440.evr.L275.RAISES.IMFVideoDisplayControl_GetVideoPosition(d, &n, BAD(RECT))	EXC:C0000005	-	-	access=write
+q1440.evr.L276.RAISES.IMFVideoDisplayControl_SetVideoPosition(d, NULL, BAD(RECT))	OK	0x80004003	-	-
+q1440.evr.L277.THROUGH.evr_size	OK	0	kept	HANGS hr=80004005
+q1440.evr.end	INFO	-	-	starts=1
+q1440.video_samples.setup	INFO	-	-	MFStartup=00000000
+q1440.video_samples.L163.CHECK	OK	1	kept	CoCreateInstance: 0
+q1440.video_samples.L298.CHECK	OK	1	kept	ReceiveConnection 0
+q1440.video_samples.L301.CHECK	OK	1	kept	interfaces
+q1440.video_samples.L302.RAISES.IBasicVideo_GetSourcePosition(bv, &a, &b, &c, BAD(LONG))	EXC:C0000005	-	-	access=write
+q1440.video_samples.L303.RAISES.IBasicVideo_GetDestinationPosition(bv, &a, &b, &c, BAD(LONG))	EXC:C0000005	-	-	access=write
+q1440.video_samples.L304.THROUGH.dest_pos	OK	0	kept	HANGS hr=80004005
+q1440.video_samples.L306.CHECK	OK	1	kept	Receive 0
+q1440.video_samples.L307.RAISES.IMemInputPin_Receive(mem, &bad.s)	OK	0x00000000	-	-
+q1440.video_samples.L308.THROUGH.video_size	OK	0	kept	HANGS hr=80004005
+q1440.video_samples.L309.THROUGH.dest_pos	OK	0	kept	HANGS hr=80004005
+q1440.video_samples.L310.CHECK	OK	1	kept	Receive after the bad sample 0
+q1440.video_samples.L311.THROUGH.stop_filter	OK	0	kept	HANGS hr=80004005
+q1440.video_samples.L313.CHECK	OK	1	kept	Receive after Stop 0
+q1440.video_samples.L315.CHECK	OK	0	kept	a bad pointer
+q1440.video_samples.L316.THROUGH.dest_pos	OK	0	kept	HANGS hr=80004005
+q1440.video_samples.L319.CHECK	OK	0	kept	GetCurrentImage 0x8000ffff: the picture differs
+q1440.video_samples.end	INFO	-	-	starts=1
+q1440.audio_samples.setup	INFO	-	-	MFStartup=00000000
+q1440.audio_samples.L163.CHECK	OK	0	kept	CoCreateInstance: 0x80040256
+q1440.audio_samples.L163.CHECK	CRASH:C0000005	-	-	-
+q1440.audio_samples.end	CRASH:C0000005	-	-	no case started
+q1440.grabber.setup	INFO	-	-	MFStartup=00000000
+q1440.grabber.L163.CHECK	OK	1	kept	CoCreateInstance: 0
+q1440.grabber.L369.CHECK	OK	1	kept	no ISampleGrabber
+q1440.grabber.L370.CHECK	CRASH:C0000005	-	-	-
+q1440.grabber.end	CRASH:C0000005	-	-	no case started
+q1440.async_reader.setup	INFO	-	-	MFStartup=00000000
+q1440.async_reader.L163.CHECK	OK	1	kept	CoCreateInstance: 0
+q1440.async_reader.L412.CHECK	OK	1	kept	Load 0
+q1440.async_reader.L415.CHECK	OK	1	kept	no IAsyncReader
+q1440.async_reader.L416.RAISES.IAsyncReader_Length(r, &len, BAD(LONGLONG))	EXC:C0000005	-	-	access=write
+q1440.async_reader.L417.THROUGH.reader_length	OK	1	kept	came_back hr=00000000
+q1440.async_reader.end	INFO	-	-	starts=1
+q1440.graph_names.setup	INFO	-	-	MFStartup=00000000
+q1440.graph_names.L163.CHECK	OK	1	kept	CoCreateInstance: 0
+q1440.graph_names.L431.CHECK	OK	1	kept	AddFilter
+q1440.graph_names.L432.RAISES.IGraphBuilder_FindFilterByName(g, BAD(WCHAR), &found)	EXC:C0000005	-	-	access=read
+q1440.graph_names.L433.THROUGH.graph_find	OK	0	kept	HANGS hr=80004005
+q1440.graph_names.end	INFO	-	-	starts=1
+q1440.run_stop.setup	INFO	-	-	MFStartup=00000000
+q1440.run_stop.L505.CHECK	OK	1	kept	AddFilter
+q1440.run_stop.L505.CHECK	OK	1	kept	AddFilter
+q1440.run_stop.L522.CHECK	OK	1	kept	Run while cueing: 0x1, 0 0 runs
+q1440.run_stop.L522.CHECK	OK	1	kept	the worker did not run the filters
+q1440.run_stop.L540.CHECK	OK	1	kept	Stop
+q1440.run_stop.L541.CHECK	OK	1	kept	Stop returned with filters in state 0 and 0
+q1440.run_stop.L529.CHECK	OK	1	kept	Stop during the start: the filters are in state 0 and 0, not 0
+q1440.run_stop.L543.CHECK	OK	1	kept	graph state 0
+q1440.run_stop.L522.CHECK	OK	1	kept	Run while cueing: 0x1, 0 0 runs
+q1440.run_stop.L522.CHECK	OK	1	kept	the second Run did not run the filters
+q1440.run_stop.L548.CHECK	OK	1	kept	graph state 2 after the second Run
+q1440.run_stop.L529.CHECK	OK	1	kept	the second Run: the filters are in state 2 and 2, not 2
+q1440.run_stop.L550.CHECK	OK	1	kept	the second Run: 1 and 1 runs
+q1440.run_stop.end	INFO	-	-	starts=1
+q1440.run_pause.setup	INFO	-	-	MFStartup=00000000
+q1440.run_pause.L505.CHECK	OK	1	kept	AddFilter
+q1440.run_pause.L505.CHECK	OK	1	kept	AddFilter
+q1440.run_pause.L522.CHECK	OK	1	kept	Run while cueing: 0x1, 0 0 runs
+q1440.run_pause.L522.CHECK	OK	1	kept	the worker did not run the filters
+q1440.run_pause.L559.CHECK	OK	1	kept	Pause
+q1440.run_pause.L529.CHECK	OK	1	kept	Pause during the start: the filters are in state 1 and 1, not 1
+q1440.run_pause.end	INFO	-	-	starts=1
+q1440.run_stop_inside.setup	INFO	-	-	MFStartup=00000000
+q1440.run_stop_inside.L505.CHECK	OK	1	kept	AddFilter
+q1440.run_stop_inside.L505.CHECK	OK	1	kept	AddFilter
+q1440.run_stop_inside.L522.CHECK	OK	1	kept	Run while cueing: 0x1, 0 0 runs
+q1440.run_stop_inside.L522.CHECK	OK	1	kept	the worker did not run the filters
+q1440.run_stop_inside.L529.CHECK	OK	0	kept	Stop from a filter's Run: the filters are in state 2 and 2, not 0
+q1440.run_stop_inside.L571.CHECK	OK	0	kept	filters started after the Stop: 1 and 1 runs
+q1440.run_stop_inside.L572.THROUGH.run_and_stop	OK	1	kept	came_back hr=00000000
+q1440.run_stop_inside.end	INFO	-	-	starts=1
+q1440.run_stop_window.setup	INFO	-	-	MFStartup=00000000
+q1440.run_stop_window.L587.CHECK	OK	1	kept	CreateWindow 6
+q1440.run_stop_window.L505.CHECK	OK	1	kept	AddFilter
+q1440.run_stop_window.L505.CHECK	OK	1	kept	AddFilter
+q1440.run_stop_window.L522.CHECK	OK	1	kept	Run while cueing: 0x1, 0 0 runs
+q1440.run_stop_window.L522.CHECK	OK	1	kept	the worker did not run the filters
+q1440.run_stop_window.L593.CHECK	OK	1	kept	Stop
+q1440.run_stop_window.L594.CHECK	OK	1	kept	Stop took 0 ms: the message was not answered
+q1440.run_stop_window.L529.CHECK	OK	1	kept	Stop on the window's thread: the filters are in state 0 and 0, not 0
+q1440.run_stop_window.L596.CHECK	OK	1	kept	the filter's SendMessage did not come back
+q1440.run_stop_window.end	INFO	-	-	starts=1
+q1440.queue_alloc.setup	INFO	-	-	MFStartup=00000000
+q1440.queue_alloc.L631.RAISES.MFAllocateWorkQueue(BAD(DWORD))	EXC:C0000005	-	-	access=write
+q1440.queue_alloc.L632.THROUGH.queue_ok	OK	0	kept	HANGS hr=80004005
+q1440.queue_alloc.end	INFO	-	-	starts=1
+q1440.queue_serial.setup	INFO	-	-	MFStartup=00000000
+q1440.queue_serial.L636.RAISES.MFAllocateSerialWorkQueue(MFASYNC_CALLBACK_QUEUE_STANDARD, BAD(DWORD))	EXC:C0000005	-	-	access=write
+q1440.queue_serial.L637.THROUGH.queue_ok	OK	0	kept	HANGS hr=80004005
+q1440.queue_serial.end	INFO	-	-	starts=1
+q1440.queue_shared.setup	INFO	-	-	MFStartup=00000000
+q1440.queue_shared.L642.RAISES.MFLockSharedWorkQueue(BAD(WCHAR), 0, &task, &q)	EXC:C0000005	-	-	access=read
+q1440.queue_shared.L643.THROUGH.queue_ok	OK	0	kept	HANGS hr=80004005
+q1440.queue_shared.L644.RAISES.MFLockSharedWorkQueue(L"Games", 0, BAD(DWORD), &q)	EXC:C0000005	-	-	access=read
+q1440.queue_shared.L645.RAISES.MFLockSharedWorkQueue(L"Games", 0, &task, BAD(DWORD))	EXC:C0000005	-	-	access=write
+q1440.queue_shared.L646.THROUGH.queue_ok	OK	0	kept	HANGS hr=80004005
+q1440.queue_shared.L648.CHECK	OK	1	kept	shared queue 50001 task 4
+q1440.queue_shared.L649.CHECK	OK	0	kept	the second lock: queue 60002 task 5
+q1440.queue_shared.end	INFO	-	-	starts=1
+q1440.queue_mmcss.setup	INFO	-	-	MFStartup=00000000
+q1440.queue_mmcss.L657.RAISES.MFGetWorkQueueMMCSSPriority(q, BAD(LONG))	EXC:C0000005	-	-	access=write
+q1440.queue_mmcss.L658.THROUGH.queue_ok	OK	0	kept	HANGS hr=80004005
+q1440.queue_mmcss.L659.RAISES.MFBeginRegisterWorkQueueWithMMCSS(q, BAD(WCHAR), 0, &g_cb.cb, NULL)	TIMEOUT	-	-	-
+q1440.queue_mmcss.end	TIMEOUT	-	-	the group's time is over
+q1440.queue_timer.setup	INFO	-	-	MFStartup=00000000
+q1440.queue_timer.L683.RAISES.MFScheduleWorkItemEx(r, -1, BAD(MFWORKITEM_KEY))	EXC:C0000005	-	-	access=write
+q1440.queue_timer.L684.THROUGH.timer_ok	OK	1	kept	came_back hr=00000000
+q1440.queue_timer.L685.RAISES.MFPutWaitingWorkItem(ev, 0, r, BAD(MFWORKITEM_KEY))	EXC:C0000005	-	-	access=write
+q1440.queue_timer.L686.THROUGH.timer_ok	OK	1	kept	came_back hr=00000000
+q1440.queue_timer.L688.CHECK	OK	1	kept	an item whose call raised was queued (0 calls)
+q1440.queue_timer.end	INFO	-	-	starts=1
+q1440.queue_periodic.setup	INFO	-	-	MFStartup=00000000
+q1440.queue_periodic.L697.RAISES.MFAddPeriodicCallback((MFPERIODICCALLBACK)(void *)periodic, NULL, BAD(DWORD))	EXC:C0000005	-	-	access=write
+q1440.queue_periodic.L698.THROUGH.timer_ok	OK	1	kept	came_back hr=00000000
+q1440.queue_periodic.L700.CHECK	OK	0	kept	a periodic callback whose call raised runs
+q1440.queue_periodic.end	INFO	-	-	starts=1
+q1440.stream_raises.setup	INFO	-	-	MFStartup=00000000
+q1440.stream_raises.L711.CHECK	OK	1	kept	MFCreateMFByteStreamOnStream 0
+q1440.stream_raises.L713.RAISES.bs_read(bs)	EXC:C0000005	-	-	access=write
+q1440.stream_raises.L715.CHECK	OK	0	kept	Read on another thread after an exception: 0x80004005
+q1440.stream_raises.L717.RAISES.bs_write(bs)	EXC:C0000005	-	-	access=write
+q1440.stream_raises.L719.CHECK	OK	0	kept	Write on another thread after an exception: 0x80004005
+q1440.stream_raises.end	INFO	-	-	starts=1
+q1440.file_stream.setup	INFO	-	-	MFStartup=00000000
+q1440.file_stream.L731.CHECK	OK	1	kept	MFCreateTempFile 0
+q1440.file_stream.L733.RAISES.IMFByteStream_Seek(bs, msoBegin, 5, 0, BAD(QWORD))	EXC:C0000005	-	-	access=write
+q1440.file_stream.L734.THROUGH.file_pos	OK	1	kept	came_back hr=00000000
+q1440.file_stream.L736.CHECK	OK	1	kept	Write
+q1440.file_stream.L737.CHECK	OK	1	kept	position 16
+q1440.file_stream.end	INFO	-	-	starts=1
+q1440.reader.setup	INFO	-	-	MFStartup=00000000
+q1440.reader.L771.CHECK	OK	1	kept	MFCreateSourceReaderFromByteStream 0
+q1440.reader.L773.CHECK	CRASH:C0000005	-	-	-
+q1440.reader.end	CRASH:C0000005	-	-	no case started
+q1440.source_raises.setup	INFO	-	-	MFStartup=00000000
+q1440.source_raises.L849.CHECK	OK	1	kept	MFCreateSourceReaderFromMediaSource 0
+q1440.source_raises.L851.CHECK	CRASH:C0000005	-	-	-
+q1440.source_raises.end	CRASH:C0000005	-	-	no case started
+q1440.grabber_sink_raises.setup	INFO	-	-	MFStartup=00000000
+q1440.grabber_sink_raises.L897.CHECK	OK	1	kept	ActivateObject 0
+q1440.grabber_sink_raises.L900.CHECK	OK	1	kept	stream sink, clock state sink
+q1440.grabber_sink_raises.L929.CHECK	OK	1	kept	OnClockStart
+q1440.grabber_sink_raises.L931.RAISES.IMFStreamSink_ProcessSample(ss, s)	EXC:C0000005	-	-	access=write
+q1440.grabber_sink_raises.L933.CHECK	OK	1	kept	ProcessSample after an exception: 0, 2 samples
+q1440.grabber_sink_raises.L934.CHECK	OK	0	kept	Shutdown after a raising callback: 0x80004005
+q1440.grabber_sink_raises.end	INFO	-	-	starts=1
+q1440.sink_events.setup	INFO	-	-	MFStartup=00000000
+q1440.sink_events.L897.CHECK	OK	1	kept	ActivateObject 0
+q1440.sink_events.L900.CHECK	OK	1	kept	stream sink, clock state sink
+q1440.sink_events.L948.CHECK	OK	1	kept	BeginGetEvent 0
+q1440.sink_events.L950.RAISES.place_marker(ss)	EXC:C0000005	-	-	access=write
+q1440.sink_events.L952.THROUGH.sink_count	OK	1	kept	came_back hr=00000000
+q1440.sink_events.end	INFO	-	-	starts=1
+q1440.sink_events_reenter.setup	INFO	-	-	MFStartup=00000000
+q1440.sink_events_reenter.L897.CHECK	OK	1	kept	ActivateObject 0
+q1440.sink_events_reenter.L900.CHECK	OK	1	kept	stream sink, clock state sink
+q1440.sink_events_reenter.L966.CHECK	OK	1	kept	BeginGetEvent 0
+q1440.sink_events_reenter.L967.CHECK	OK	1	kept	PlaceMarker with a callback that calls the sink: 0
+q1440.sink_events_reenter.L968.CHECK	OK	1	kept	the event did not come
+q1440.sink_events_reenter.end	INFO	-	-	starts=1
+q1440.file_sink_raises.setup	INFO	-	-	MFStartup=00000000
+q1440.file_sink_raises.L988.CHECK	OK	1	kept	MFCreateMP3MediaSink 0
+q1440.file_sink_raises.L1002.CHECK	OK	1	kept	SetCurrentMediaType 0
+q1440.file_sink_raises.L1003.CHECK	OK	1	kept	OnClockStart
+q1440.file_sink_raises.L1005.RAISES.IMFStreamSink_ProcessSample(ss, s)	OK	0x00000000	-	-
+q1440.file_sink_raises.L1007.CHECK	OK	1	kept	Shutdown after a raising byte stream: 0
+q1440.file_sink_raises.end	INFO	-	-	starts=1

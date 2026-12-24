@@ -1,0 +1,31 @@
+#oracle v2 suite=q1440alpc29 ptr=4 groups=2
+q1440.conn.status.class0	OK	0x00000000	-	 0:C0000004 4:C0000004 8:C0000004 12:C000000D 16:C000000D 20:C000000D 24:C000000D 32:C000000D
+q1440.conn.status.class1	OK	0x00000000	-	 0:C0000004 4:C0000004 8:C0000004 12:C0000004 16:C0000004 20:C0000004 24:C0000004 32:C0000004
+q1440.conn.status.class2	OK	0x00000000	-	 0:C0000004 4:C0000004 8:0 12:0 16:0 20:0 24:0 32:0
+q1440.conn.status.class3	OK	0x00000000	-	 0:C0000003 4:C0000003 8:C0000003 12:C0000003 16:C0000003 20:C0000003 24:C0000003 32:C0000003
+q1440.conn.status.class4	OK	0x00000000	-	 0:C0000003 4:C0000003 8:C0000003 12:C0000003 16:C0000003 20:C0000003 24:C0000003 32:C0000003
+q1440.conn.status.class5	OK	0x00000000	-	 0:C0000004 4:C0000004 8:0 12:0 16:0 20:0 24:0 32:0
+q1440.conn.status.class6	OK	0x00000000	-	 0:C000000D 4:C000000D 8:C000000D 12:C000000D 16:C000000D 20:C000000D 24:C000000D 32:C000000D
+q1440.conn.status.class7	OK	0x00000000	-	 0:0 4:C000000D 8:C000000D 12:C000000D 16:C000000D 20:C000000D 24:C000000D 32:C000000D
+q1440.conn.status.class8	OK	0x00000000	-	 0:C000000D 4:C000000D 8:C000000D 12:C000000D 16:C000000D 20:C000000D 24:C000000D 32:C000000D
+q1440.conn.status.class9	OK	0x00000000	-	 0:C0000003 4:C0000003 8:C0000003 12:C0000003 16:C0000003 20:C0000003 24:C0000003 32:C0000003
+q1440.conn.status.class10	OK	0x00000000	-	 0:C000000D 4:C000000D 8:C000000D 12:C000000D 16:C000000D 20:C000000D 24:C000000D 32:C000000D
+q1440.conn.status.class11	OK	0x00000000	-	 0:C0000003 4:C0000003 8:C0000003 12:C0000003 16:C0000003 20:C0000003 24:C0000003 32:C0000003
+q1440.conn.no_completion_port.class2	OK	0x00000000	-	 NULL=C000000D bad_handle=C0000008 an_event=C0000024
+q1440.conn.twice.class2	OK	0x00000000	-	 first=0 again=C0000048 another_port=C0000048
+q1440.conn.a_client_connects.class1	OK	0x00000000	-	 create=0 set=C0000004 no packet | receive=0 type=300A accept=0 client=0 no packet | the client sends: 0 no packet | receive=0 type=1003 | two more, nobody receives: no packet
+q1440.conn.a_client_connects.class2	OK	0x00000000	-	 create=0 set=0 [key=1440 count=0 overlapped=0] | receive=0 type=300A accept=0 client=0 no packet | the client sends: 0 [key=1440 count=0 overlapped=0] | receive=0 type=1003 | two more, nobody receives: [key=1440 count=0 overlapped=0] [key=1440 count=0 overlapped=0]
+q1440.conn.end	INFO	-	-	starts=3
+q1440.comm.client_side.class1.size8	OK	0x00000000	-	 client=0 set=C0000004 the other side sends=C0000707: no packet | receive on this port=102 type=0 | end
+q1440.comm.client_side.class1.size16	OK	0x00000000	-	 client=0 set=C0000004 the other side sends=C0000707: no packet | receive on this port=102 type=0 | end
+q1440.comm.client_side.class1.size24	OK	0x00000000	-	 client=0 set=C0000004 the other side sends=C0000707: no packet | receive on this port=102 type=0 | end
+q1440.comm.server_side.class1.size8	OK	0x00000000	-	 client=0 set=C0000004 the other side sends=0: no packet | receive on this port=102 type=0 | on the connection port=0 type=1003 | end
+q1440.comm.server_side.class1.size16	OK	0x00000000	-	 client=0 set=C0000004 the other side sends=0: no packet | receive on this port=102 type=0 | on the connection port=0 type=1003 | end
+q1440.comm.server_side.class1.size24	OK	0x00000000	-	 client=0 set=C0000004 the other side sends=0: no packet | receive on this port=102 type=0 | on the connection port=0 type=1003 | end
+q1440.comm.client_side.class2.size8	OK	0x00000000	-	 client=0 set=0 the other side sends=C0000707: no packet | receive on this port=C0000001 type=0 | end
+q1440.comm.client_side.class2.size16	OK	0x00000000	-	 client=0 set=0 the other side sends=C0000707: no packet | receive on this port=C0000001 type=0 | end
+q1440.comm.client_side.class2.size24	OK	0x00000000	-	 client=0 set=0 the other side sends=C0000707: no packet | receive on this port=C0000001 type=0 | end
+q1440.comm.server_side.class2.size8	OK	0x00000000	-	 client=0 set=0 the other side sends=0: no packet | receive on this port=C0000001 type=0 | on the connection port=0 type=1003 | end
+q1440.comm.server_side.class2.size16	OK	0x00000000	-	 client=0 set=0 the other side sends=0: no packet | receive on this port=C0000001 type=0 | on the connection port=0 type=1003 | end
+q1440.comm.server_side.class2.size24	OK	0x00000000	-	 client=0 set=0 the other side sends=0: no packet | receive on this port=C0000001 type=0 | on the connection port=0 type=1003 | end
+q1440.comm.end	INFO	-	-	starts=1

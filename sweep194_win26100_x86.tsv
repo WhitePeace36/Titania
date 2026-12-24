@@ -1,0 +1,410 @@
+#oracle v2 suite=q1440keys ptr=4 groups=7
+q1440.rename.NtSetInformationFile.FileRenameInformation.name_alone.as_long_as_the_text	OK	0x00000000	-	name by the handle: newname; in the directory: newname
+q1440.rename.NtSetInformationFile.FileRenameInformation.name_alone.NUL_in_the_middle	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformation.name_alone.NUL_first	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformation.name_alone.NUL_last	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformation.name_alone.length_shorter	OK	0x00000000	-	name by the handle: new; in the directory: new
+q1440.rename.NtSetInformationFile.FileRenameInformation.name_alone.length_longer.NUL_and_text_behind	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformation.name_alone.length_longer.no_NUL_behind	OK	0x00000000	-	name by the handle: newnameabcd; in the directory: newnameabcd
+q1440.rename.NtSetInformationFile.FileRenameInformation.name_alone.length_odd	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformation.name_alone.length_0	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformation.name_alone.length_0.no_text	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformation.name_alone.length_more_than_the_buffer	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformation.name_alone.length_FFFFFFFE	OK	0xC0000005	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformation.name_alone.length_in_characters	OK	0x00000000	-	name by the handle: new; in the directory: new
+q1440.rename.NtSetInformationFile.FileRenameInformation.name_alone.buffer_longer	OK	0x00000000	-	name by the handle: newname; in the directory: newname
+q1440.rename.NtSetInformationFile.FileRenameInformation.full_path.as_long_as_the_text	OK	0x00000000	-	name by the handle: newname; in the directory: newname
+q1440.rename.NtSetInformationFile.FileRenameInformation.full_path.NUL_in_the_middle	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformation.full_path.NUL_first	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformation.full_path.NUL_last	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformation.full_path.length_shorter	OK	0x00000000	-	name by the handle: new; in the directory: new
+q1440.rename.NtSetInformationFile.FileRenameInformation.full_path.length_longer.NUL_and_text_behind	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformation.full_path.length_longer.no_NUL_behind	OK	0x00000000	-	name by the handle: newnameabcd; in the directory: newnameabcd
+q1440.rename.NtSetInformationFile.FileRenameInformation.full_path.length_odd	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformation.full_path.length_0	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformation.full_path.length_0.no_text	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformation.full_path.length_more_than_the_buffer	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformation.full_path.length_FFFFFFFE	OK	0xC0000005	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformation.full_path.length_in_characters	OK	0x00000000	-	name by the handle: new; in the directory: new
+q1440.rename.NtSetInformationFile.FileRenameInformation.full_path.buffer_longer	OK	0x00000000	-	name by the handle: newname; in the directory: newname
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.name_alone.as_long_as_the_text	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.name_alone.NUL_in_the_middle	OK	0	17	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.name_alone.NUL_first	OK	0	123	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.name_alone.NUL_last	OK	0	17	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.name_alone.length_shorter	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.name_alone.length_longer.NUL_and_text_behind	OK	0	17	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.name_alone.length_longer.no_NUL_behind	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.name_alone.length_odd	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.name_alone.length_0	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.name_alone.length_0.no_text	OK	0	123	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.name_alone.length_more_than_the_buffer	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.name_alone.length_FFFFFFFE	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.name_alone.length_in_characters	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.name_alone.buffer_longer	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.full_path.as_long_as_the_text	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.full_path.NUL_in_the_middle	OK	1	kept	name by the handle: new; in the directory: new
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.full_path.NUL_first	OK	0	183	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.full_path.NUL_last	OK	1	kept	name by the handle: newname; in the directory: newname
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.full_path.length_shorter	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.full_path.length_longer.NUL_and_text_behind	OK	1	kept	name by the handle: new; in the directory: new
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.full_path.length_longer.no_NUL_behind	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.full_path.length_odd	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.full_path.length_0	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.full_path.length_0.no_text	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.full_path.length_more_than_the_buffer	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.full_path.length_FFFFFFFE	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.full_path.length_in_characters	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfo.full_path.buffer_longer	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.name_alone.as_long_as_the_text	OK	0x00000000	-	name by the handle: old; in the directory: newname old
+q1440.rename.NtSetInformationFile.FileLinkInformation.name_alone.NUL_in_the_middle	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.name_alone.NUL_first	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.name_alone.NUL_last	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.name_alone.length_shorter	OK	0x00000000	-	name by the handle: old; in the directory: new old
+q1440.rename.NtSetInformationFile.FileLinkInformation.name_alone.length_longer.NUL_and_text_behind	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.name_alone.length_longer.no_NUL_behind	OK	0x00000000	-	name by the handle: old; in the directory: newnameabcd old
+q1440.rename.NtSetInformationFile.FileLinkInformation.name_alone.length_odd	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.name_alone.length_0	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.name_alone.length_0.no_text	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.name_alone.length_more_than_the_buffer	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.name_alone.length_FFFFFFFE	OK	0xC0000005	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.name_alone.length_in_characters	OK	0x00000000	-	name by the handle: old; in the directory: new old
+q1440.rename.NtSetInformationFile.FileLinkInformation.name_alone.buffer_longer	OK	0x00000000	-	name by the handle: old; in the directory: newname old
+q1440.rename.NtSetInformationFile.FileLinkInformation.full_path.as_long_as_the_text	OK	0x00000000	-	name by the handle: old; in the directory: newname old
+q1440.rename.NtSetInformationFile.FileLinkInformation.full_path.NUL_in_the_middle	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.full_path.NUL_first	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.full_path.NUL_last	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.full_path.length_shorter	OK	0x00000000	-	name by the handle: old; in the directory: new old
+q1440.rename.NtSetInformationFile.FileLinkInformation.full_path.length_longer.NUL_and_text_behind	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.full_path.length_longer.no_NUL_behind	OK	0x00000000	-	name by the handle: old; in the directory: newnameabcd old
+q1440.rename.NtSetInformationFile.FileLinkInformation.full_path.length_odd	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.full_path.length_0	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.full_path.length_0.no_text	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.full_path.length_more_than_the_buffer	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.full_path.length_FFFFFFFE	OK	0xC0000005	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileLinkInformation.full_path.length_in_characters	OK	0x00000000	-	name by the handle: old; in the directory: new old
+q1440.rename.NtSetInformationFile.FileLinkInformation.full_path.buffer_longer	OK	0x00000000	-	name by the handle: old; in the directory: newname old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.name_alone.as_long_as_the_text	OK	0x00000000	-	name by the handle: newname; in the directory: newname
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.name_alone.NUL_in_the_middle	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.name_alone.NUL_first	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.name_alone.NUL_last	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.name_alone.length_shorter	OK	0x00000000	-	name by the handle: new; in the directory: new
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.name_alone.length_longer.NUL_and_text_behind	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.name_alone.length_longer.no_NUL_behind	OK	0x00000000	-	name by the handle: newnameabcd; in the directory: newnameabcd
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.name_alone.length_odd	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.name_alone.length_0	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.name_alone.length_0.no_text	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.name_alone.length_more_than_the_buffer	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.name_alone.length_FFFFFFFE	OK	0xC0000005	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.name_alone.length_in_characters	OK	0x00000000	-	name by the handle: new; in the directory: new
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.name_alone.buffer_longer	OK	0x00000000	-	name by the handle: newname; in the directory: newname
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.full_path.as_long_as_the_text	OK	0x00000000	-	name by the handle: newname; in the directory: newname
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.full_path.NUL_in_the_middle	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.full_path.NUL_first	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.full_path.NUL_last	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.full_path.length_shorter	OK	0x00000000	-	name by the handle: new; in the directory: new
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.full_path.length_longer.NUL_and_text_behind	OK	0xC0000033	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.full_path.length_longer.no_NUL_behind	OK	0x00000000	-	name by the handle: newnameabcd; in the directory: newnameabcd
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.full_path.length_odd	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.full_path.length_0	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.full_path.length_0.no_text	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.full_path.length_more_than_the_buffer	OK	0xC000000D	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.full_path.length_FFFFFFFE	OK	0xC0000005	-	name by the handle: old; in the directory: old
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.full_path.length_in_characters	OK	0x00000000	-	name by the handle: new; in the directory: new
+q1440.rename.NtSetInformationFile.FileRenameInformationEx.full_path.buffer_longer	OK	0x00000000	-	name by the handle: newname; in the directory: newname
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.name_alone.as_long_as_the_text	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.name_alone.NUL_in_the_middle	OK	0	17	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.name_alone.NUL_first	OK	0	123	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.name_alone.NUL_last	OK	0	17	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.name_alone.length_shorter	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.name_alone.length_longer.NUL_and_text_behind	OK	0	17	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.name_alone.length_longer.no_NUL_behind	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.name_alone.length_odd	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.name_alone.length_0	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.name_alone.length_0.no_text	OK	0	123	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.name_alone.length_more_than_the_buffer	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.name_alone.length_FFFFFFFE	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.name_alone.length_in_characters	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.name_alone.buffer_longer	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.full_path.as_long_as_the_text	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.full_path.NUL_in_the_middle	OK	1	kept	name by the handle: new; in the directory: new
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.full_path.NUL_first	OK	0	183	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.full_path.NUL_last	OK	1	kept	name by the handle: newname; in the directory: newname
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.full_path.length_shorter	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.full_path.length_longer.NUL_and_text_behind	OK	1	kept	name by the handle: new; in the directory: new
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.full_path.length_longer.no_NUL_behind	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.full_path.length_odd	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.full_path.length_0	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.full_path.length_0.no_text	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.full_path.length_more_than_the_buffer	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.full_path.length_FFFFFFFE	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.full_path.length_in_characters	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.SetFileInformationByHandle.FileRenameInfoEx.full_path.buffer_longer	OK	0	206	name by the handle: old; in the directory: old
+q1440.rename.end	INFO	-	-	starts=1
+q1440.win31.reg_import.REGEDIT.last_line_a_key.NUL	OK	0x00000000	-	output=The operation completed successfully.   ; q1440w1: there, value 0 "one"; q1440w2: there, value 0 ""; q1440w3: 2; 
+q1440.win31.reg_import.REGEDIT.last_line_a_key	OK	0x00000000	-	output=The operation completed successfully.   ; q1440w1: there, value 0 "one"; q1440w2: there, value 0 ""; q1440w3: 2; 
+q1440.win31.reg_import.REGEDIT.last_line_a_key.end_of_line	OK	0x00000000	-	output=The operation completed successfully.   ; q1440w1: there, value 0 "one"; q1440w2: there, value 0 ""; q1440w3: 2; 
+q1440.win31.reg_import.REGEDIT.last_line_a_key.space	OK	0x00000000	-	output=The operation completed successfully.   ; q1440w1: there, value 0 "one"; q1440w2: there, value 0 ""; q1440w3: 2; 
+q1440.win31.reg_import.REGEDIT.last_line_a_key.space_equals	OK	0x00000000	-	output=The operation completed successfully.   ; q1440w1: there, value 0 "one"; q1440w2: there, value 0 ""; q1440w3: 2; 
+q1440.win31.reg_import.REGEDIT.last_line_a_key.space_equals.NUL	OK	0x00000000	-	output=The operation completed successfully.   ; q1440w1: there, value 0 "one"; q1440w2: there, value 0 ""; q1440w3: 2; 
+q1440.win31.reg_import.REGEDIT.last_line_a_key.equals_text	OK	0x00000000	-	output=The operation completed successfully.   ; q1440w1: there, value 0 "one"; q1440w2: there, value 0 "two"; q1440w3: 2; 
+q1440.win31.reg_import.REGEDIT.last_line_a_key.NUL_and_more	OK	0x00000000	-	output=The operation completed successfully.   ; q1440w1: there, value 0 "one"; q1440w2: there, value 0 ""; q1440w3: there, value 0 "three"; 
+q1440.win31.reg_import.REGEDIT.last_line_the_root	OK	0x00000000	-	output=The operation completed successfully.   ; q1440w1: there, value 0 "one"; q1440w2: 2; q1440w3: 2; 
+q1440.win31.reg_import.REGEDIT.last_line_the_root.NUL	OK	0x00000000	-	output=The operation completed successfully.   ; q1440w1: there, value 0 "one"; q1440w2: 2; q1440w3: 2; 
+q1440.win31.reg_import.REGEDIT.last_line_root_and_backslash.NUL	OK	0x00000000	-	output=The operation completed successfully.   ; q1440w1: there, value 0 "one"; q1440w2: 2; q1440w3: 2; 
+q1440.win31.reg_import.REGEDIT4.last_line_a_key.NUL	OK	0x00000000	-	output=The operation completed successfully.   ; q1440w1: 2; q1440w2: 2; q1440w3: 2; 
+q1440.win31.reg_import.REGEDIT4.last_line_a_key	OK	0x00000000	-	output=The operation completed successfully.   ; q1440w1: 2; q1440w2: 2; q1440w3: 2; 
+q1440.win31.regedit_s.REGEDIT.last_line_a_key.NUL	OK	0x00000000	-	q1440w1: there, value 0 "one"; q1440w2: there, value 0 ""; q1440w3: 2; 
+q1440.win31.regedit_s.REGEDIT.last_line_a_key	OK	0x00000000	-	q1440w1: there, value 0 "one"; q1440w2: there, value 0 ""; q1440w3: 2; 
+q1440.win31.regedit_s.REGEDIT.last_line_a_key.end_of_line	OK	0x00000000	-	q1440w1: there, value 0 "one"; q1440w2: there, value 0 ""; q1440w3: 2; 
+q1440.win31.regedit_s.REGEDIT.last_line_a_key.space	OK	0x00000000	-	q1440w1: there, value 0 "one"; q1440w2: there, value 0 ""; q1440w3: 2; 
+q1440.win31.regedit_s.REGEDIT.last_line_a_key.space_equals	OK	0x00000000	-	q1440w1: there, value 0 "one"; q1440w2: there, value 0 ""; q1440w3: 2; 
+q1440.win31.regedit_s.REGEDIT.last_line_a_key.space_equals.NUL	OK	0x00000000	-	q1440w1: there, value 0 "one"; q1440w2: there, value 0 ""; q1440w3: 2; 
+q1440.win31.regedit_s.REGEDIT.last_line_a_key.equals_text	OK	0x00000000	-	q1440w1: there, value 0 "one"; q1440w2: there, value 0 "two"; q1440w3: 2; 
+q1440.win31.regedit_s.REGEDIT.last_line_a_key.NUL_and_more	OK	0x00000000	-	q1440w1: there, value 0 "one"; q1440w2: there, value 0 ""; q1440w3: there, value 0 "three"; 
+q1440.win31.regedit_s.REGEDIT.last_line_the_root	OK	0x00000000	-	q1440w1: there, value 0 "one"; q1440w2: 2; q1440w3: 2; 
+q1440.win31.regedit_s.REGEDIT.last_line_the_root.NUL	OK	0x00000000	-	q1440w1: there, value 0 "one"; q1440w2: 2; q1440w3: 2; 
+q1440.win31.regedit_s.REGEDIT.last_line_root_and_backslash.NUL	OK	0x00000000	-	q1440w1: there, value 0 "one"; q1440w2: 2; q1440w3: 2; 
+q1440.win31.regedit_s.REGEDIT4.last_line_a_key.NUL	OK	0x00000000	-	q1440w1: 2; q1440w2: 2; q1440w3: 2; 
+q1440.win31.regedit_s.REGEDIT4.last_line_a_key	OK	0x00000000	-	q1440w1: 2; q1440w2: 2; q1440w3: 2; 
+q1440.win31.end	INFO	-	-	starts=1
+q1440.names.RegOpenKeyExW.Software--q1440x	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.Software--q1440x	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.Software--q1440x	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.Software--q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.Software--q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.Software--q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.Software-q1440x-	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.Software-q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.Software-q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.Software-q1440x-	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.Software-q1440x-	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.Software-q1440x-	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.Software-q1440x--	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.Software-q1440x--	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.Software-q1440x--	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.Software-q1440x--	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.Software-q1440x--	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.Software-q1440x--	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.q1440x-	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.q1440x-	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.RegDeleteTreeA.q1440x-	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.SHDeleteKeyW.q1440x-	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names.RegOpenKeyExW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeA.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.SHDeleteKeyW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegOpenKeyExW.empty	OK	0	kept	opened: the_root; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.empty	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.empty	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.empty	OK	0	kept	there:; subkeys of the root: none
+q1440.names.RegDeleteTreeA.empty	OK	0	kept	there:; subkeys of the root: none
+q1440.names.SHDeleteKeyW.empty	OK	0	kept	there: q1440x(1018) q1440x\c(1018) Software(1018) Software\q1440x(1018) Software\q1440x\c(1018) Software\q1440y(1018); subkeys of the root: cannot be counted
+q1440.names.RegOpenKeyExW.NULL	OK	0	kept	opened: the_root; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyW.NULL	OK	87	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteKeyExW.NULL	OK	87	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names.RegDeleteTreeW.NULL	OK	0	kept	there:; subkeys of the root: none
+q1440.names.RegDeleteTreeA.NULL	OK	0	kept	there:; subkeys of the root: none
+q1440.names.SHDeleteKeyW.NULL	OK	0	kept	there:; subkeys of the root: none
+q1440.names.end	INFO	-	-	starts=1
+q1440.names_HKCU_redirected.RegOpenKeyExW.Software--q1440x	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyW.Software--q1440x	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyExW.Software--q1440x	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeW.Software--q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeA.Software--q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.SHDeleteKeyW.Software--q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegOpenKeyExW.Software-q1440x-	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyW.Software-q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyExW.Software-q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeW.Software-q1440x-	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeA.Software-q1440x-	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.SHDeleteKeyW.Software-q1440x-	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegOpenKeyExW.Software-q1440x--	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyW.Software-q1440x--	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyExW.Software-q1440x--	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeW.Software-q1440x--	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeA.Software-q1440x--	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.SHDeleteKeyW.Software-q1440x--	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegOpenKeyExW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyExW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeA.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.SHDeleteKeyW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegOpenKeyExW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyExW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeA.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.SHDeleteKeyW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegOpenKeyExW.q1440x-	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyW.q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyExW.q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeW.q1440x-	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names_HKCU_redirected.RegDeleteTreeA.q1440x-	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names_HKCU_redirected.SHDeleteKeyW.q1440x-	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names_HKCU_redirected.RegOpenKeyExW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyExW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeA.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.SHDeleteKeyW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegOpenKeyExW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyExW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeA.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.SHDeleteKeyW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegOpenKeyExW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyExW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeA.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.SHDeleteKeyW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegOpenKeyExW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyExW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeA.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.SHDeleteKeyW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegOpenKeyExW.empty	OK	0	kept	opened: the_root_handle_itself the_root; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyW.empty	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyExW.empty	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeW.empty	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeA.empty	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.SHDeleteKeyW.empty	OK	5	kept	there: q1440x(1018) q1440x\c(1018) Software(1018) Software\q1440x(1018) Software\q1440x\c(1018) Software\q1440y(1018); subkeys of the root: cannot be counted
+q1440.names_HKCU_redirected.RegOpenKeyExW.NULL	OK	0	kept	opened: the_root_handle_itself the_root; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyW.NULL	OK	87	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteKeyExW.NULL	OK	87	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeW.NULL	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.RegDeleteTreeA.NULL	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCU_redirected.SHDeleteKeyW.NULL	OK	0	kept	there: q1440x(1018) q1440x\c(1018) Software(1018) Software\q1440x(1018) Software\q1440x\c(1018) Software\q1440y(1018); subkeys of the root: cannot be counted
+q1440.names_HKCU_redirected.end	INFO	-	-	starts=1
+q1440.names_HKCR_redirected.RegOpenKeyExW.Software--q1440x	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyW.Software--q1440x	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyExW.Software--q1440x	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeW.Software--q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeA.Software--q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.SHDeleteKeyW.Software--q1440x	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegOpenKeyExW.Software-q1440x-	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyW.Software-q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyExW.Software-q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeW.Software-q1440x-	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeA.Software-q1440x-	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.SHDeleteKeyW.Software-q1440x-	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegOpenKeyExW.Software-q1440x--	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyW.Software-q1440x--	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyExW.Software-q1440x--	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeW.Software-q1440x--	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeA.Software-q1440x--	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.SHDeleteKeyW.Software-q1440x--	OK	0	kept	there: q1440x q1440x\c Software Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegOpenKeyExW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyExW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeA.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.SHDeleteKeyW.-Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegOpenKeyExW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyExW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeA.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.SHDeleteKeyW.--Software-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegOpenKeyExW.q1440x-	OK	0	kept	opened: a_key_with_c; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyW.q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyExW.q1440x-	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeW.q1440x-	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names_HKCR_redirected.RegDeleteTreeA.q1440x-	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names_HKCR_redirected.SHDeleteKeyW.q1440x-	OK	0	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names_HKCR_redirected.RegOpenKeyExW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyExW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeA.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.SHDeleteKeyW.-q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegOpenKeyExW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyExW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeA.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.SHDeleteKeyW.--q1440x	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegOpenKeyExW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyExW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeA.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.SHDeleteKeyW.--	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegOpenKeyExW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyExW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeA.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.SHDeleteKeyW.-	OK	161	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegOpenKeyExW.empty	OK	0	kept	opened: the_root_handle_itself the_root; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyW.empty	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyExW.empty	OK	5	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeW.empty	OK	5	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names_HKCR_redirected.RegDeleteTreeA.empty	OK	5	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names_HKCR_redirected.SHDeleteKeyW.empty	OK	5	kept	there:; subkeys of the root: none
+q1440.names_HKCR_redirected.RegOpenKeyExW.NULL	OK	0	kept	opened: the_root_handle_itself the_root; there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyW.NULL	OK	87	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteKeyExW.NULL	OK	87	kept	there: q1440x q1440x\c Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: as before
+q1440.names_HKCR_redirected.RegDeleteTreeW.NULL	OK	5	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names_HKCR_redirected.RegDeleteTreeA.NULL	OK	5	kept	there: Software Software\q1440x Software\q1440x\c Software\q1440y; subkeys of the root: fewer
+q1440.names_HKCR_redirected.SHDeleteKeyW.NULL	OK	0	kept	there:; subkeys of the root: none
+q1440.names_HKCR_redirected.end	INFO	-	-	starts=1
+q1440.task.setup	INFO	-	-	00000000
+q1440.task.272_no_trigger	OK	0x00041305	-	NextRunTime=00041305 0.0; count=0
+q1440.task.M29	OK	0x00000000	-	NextRunTime=00000000 a date; count=2 2028-02-29T08 2032-02-29T08
+q1440.task.M31	OK	0x00000000	-	NextRunTime=00000000 a date; count=3 2027-01-31T08 2027-03-31T08 2027-05-31T08
+q1440.task.MLast	OK	0x00000000	-	NextRunTime=00000000 a date; count=6 2027-01-31T08 2027-02-28T08 2027-03-31T08 2027-04-30T08 2027-05-31T08 2027-06-30T08
+q1440.task.M29.from_2096-03-01	OK	0x00000000	-	NextRunTime=00000000 a date; count=3 2098-02-01T08 2104-02-29T08 2108-02-29T08
+q1440.task.M29.from_2097-02-28	OK	0x00000000	-	NextRunTime=00000000 a date; count=3 2099-02-01T08 2104-02-29T08 2108-02-29T08
+q1440.task.M29.from_2025-02-28	OK	0x00000000	-	NextRunTime=00000000 a date; count=3 2027-02-01T08 2028-02-29T08 2032-02-29T08
+q1440.task.M30_of_February	OK	0x80041319	-	RegisterTask
+q1440.task.logon	OK	0x00041305	-	NextRunTime=00041305 0.0; count=0
+q1440.task.end	INFO	-	-	starts=1
+q1440.engine.flags_0.output_format.Release	OK	14	kept	Play=FFFFFFFF Shutdown=FFFFFFFF further events in 300 ms=no
+q1440.engine.flags_0.output_format.Play.Release	OK	15	kept	Play=00000000 Shutdown=FFFFFFFF further events in 300 ms=no
+q1440.engine.flags_0.output_format.Play.wait_300_ms.Release	OK	13	kept	Play=00000000 Shutdown=FFFFFFFF further events in 300 ms=no
+q1440.engine.flags_0.output_format.Shutdown.Release	OK	0	kept	Play=FFFFFFFF Shutdown=00000000 further events in 300 ms=no
+q1440.engine.flags_0.output_format.Play.Shutdown.Release	OK	3	kept	Play=00000000 Shutdown=00000000 further events in 300 ms=no
+q1440.engine.AUDIOONLY.Release	OK	14	kept	Play=FFFFFFFF Shutdown=FFFFFFFF further events in 300 ms=no
+q1440.engine.AUDIOONLY.Play.Release	OK	15	kept	Play=00000000 Shutdown=FFFFFFFF further events in 300 ms=no
+q1440.engine.AUDIOONLY.Play.wait_300_ms.Release	OK	13	kept	Play=00000000 Shutdown=FFFFFFFF further events in 300 ms=no
+q1440.engine.AUDIOONLY.Shutdown.Release	OK	2	kept	Play=FFFFFFFF Shutdown=00000000 further events in 300 ms=no
+q1440.engine.AUDIOONLY.Play.Shutdown.Release	OK	3	kept	Play=00000000 Shutdown=00000000 further events in 300 ms=no
+q1440.engine.end	INFO	-	-	starts=11

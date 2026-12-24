@@ -1,0 +1,2 @@
+sweep411 sweep413 sweep415_x64 BUILT_WITH_MINGW
+sweep411 sweep413 sweep415_x64 BUILD_FAILED

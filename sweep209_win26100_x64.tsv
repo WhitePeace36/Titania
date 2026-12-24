@@ -1,0 +1,487 @@
+#oracle v2 suite=q1440held3 ptr=8 groups=10
+q1440.held3_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.held3_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.held3_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.held3_env.end	INFO	-	-	starts=1
+q1440.ren40.exact_block	OK	21	kept	exact=21 longer=7 other=0 refused=12 errors:3*1 206*10 123*1  name_length_5_to_44=EEE+EEEEEEE+=====++E======+E===+==+===== name_8_became_10_characters:defghijk{DA00}{B6E1}
+q1440.ren40.exact_block.HEAP_ZERO_MEMORY	OK	35	kept	exact=35 longer=2 other=0 refused=3 errors:3*1 206*2  name_length_5_to_44===E=======E=======E=======+=======+===== name_31_became_134_characters:abcdefghijklmnopqrstuvwxyzab
+q1440.ren40.sizeof_plus_name	OK	4	kept	exact=4 longer=20 other=0 refused=16 errors:206*16  name_length_5_to_44=EEEEEEEEEE=++++++E=+++++EE=++++=+E+++E+E name_16_became_18_characters:lmnopqrstuvwxyza{CCCC}{CCCC}
+q1440.ren40.sizeof_plus_name.HEAP_ZERO_MEMORY	OK	40	kept	exact=40 longer=0 other=0 refused=0 errors: name_length_5_to_44========================================= 
+q1440.ren40.exact_block.no_blocks_before	OK	7	kept	exact=7 longer=26 other=0 refused=7 errors:123*5 206*2  name_length_5_to_44=+++++=+++=+++=+++=+++=+++=+++=++EEEEEEE+ name_5_became_10_characters:abcdeyz{4A0E}{95F1}{F81D}
+q1440.ren40.exact_block.with_a_NUL_behind	OK	40	kept	exact=40 longer=0 other=0 refused=0 errors: name_length_5_to_44========================================= 
+q1440.ren40.end	INFO	-	-	starts=7
+q1440.udplines.wave_879.line_175	OK	1	-	holds: c3 != INVALID_SOCKET
+q1440.udplines.wave_879.line_176	OK	1	-	holds: connect(c3, (struct sockaddr *)&sa, sizeof sa) == 0
+q1440.udplines.wave_879.line_180	OK	1	-	holds: connect(c3, (struct sockaddr *)&unspec, sizeof unspec) == 0
+q1440.udplines.wave_879.line_182	OK	1	-	holds: ioctlsocket(c3, FIONBIO, &nb) == 0
+q1440.udplines.wave_879.line_184	OK	1	-	holds: recvfrom(c3, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK
+q1440.udplines.wave_879.line_185	OK	1	-	holds: (nb = 0, ioctlsocket(c3, FIONBIO, &nb)) == 0
+q1440.udplines.wave_879.line_187	OK	1	-	holds: sendto(c3, "r1", 2, 0, (struct sockaddr *)&sa, sizeof sa) == 2
+q1440.udplines.wave_879.line_190	OK	1	-	holds: recvfrom(u, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen) == 2 && memcmp(buf, "r1", 2) == 0
+q1440.udplines.wave_879.line_191	OK	1	-	holds: sendto(u, "r2", 2, 0, (struct sockaddr *)&from, fromlen) == 2
+q1440.udplines.wave_879.line_194	OK	1	-	holds: recvfrom(c3, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen) == 2 && memcmp(buf, "r2", 2) == 0
+q1440.udplines.wave_879.line_199	OK	1	-	holds: c4 != INVALID_SOCKET
+q1440.udplines.wave_879.line_201	OK	1	-	holds: setsockopt(c4, SOL_SOCKET, SO_RCVTIMEO, (char *)&limit, sizeof limit) == 0
+q1440.udplines.wave_879.line_202	OK	1	-	holds: connect(c4, (struct sockaddr *)&sa, sizeof sa) == 0
+q1440.udplines.wave_879.line_203	OK	1	-	holds: connect(c4, (struct sockaddr *)&unspec, sizeof unspec) == 0
+q1440.udplines.wave_879.line_206	OK	0	-	WRONG: recvfrom(c4, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL
+q1440.udplines.wave_879.line_211	OK	0	-	WRONG: bind(c4, (struct sockaddr *)&sa4, sizeof sa4) == 0
+q1440.udplines.wave_879.line_213	OK	1	-	holds: getsockname(c4, (struct sockaddr *)&sa4, &slen4) == 0 && sa4.sin_port != 0
+q1440.udplines.wave_879.line_214	OK	0	-	WRONG: sendto(c, "b4", 2, 0, (struct sockaddr *)&sa4, sizeof sa4) == 2
+q1440.udplines.wave_879.line_217	OK	0	-	WRONG: recvfrom(c4, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen) == 2 && memcmp(buf, "b4", 2) == 0
+q1440.udplines.wave_879.line_222	OK	1	-	holds: u2 != INVALID_SOCKET
+q1440.udplines.wave_879.line_232	OK	1	-	holds: bound_explicit
+q1440.udplines.wave_879.line_233	OK	1	-	holds: connect(u2, (struct sockaddr *)&sa, sizeof sa) == 0
+q1440.udplines.wave_879.line_234	OK	1	-	holds: connect(u2, (struct sockaddr *)&unspec, sizeof unspec) == 0
+q1440.udplines.wave_879.line_235	OK	1	-	holds: sendto(c, "ok", 2, 0, (struct sockaddr *)&sa2, sizeof sa2) == 2
+q1440.udplines.wave_879.line_238	OK	1	-	holds: recvfrom(u2, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen) == 2 && memcmp(buf, "ok", 2) == 0
+q1440.udplines.wave_879	OK	4	kept	checks=25 wrong=4 206 211 214 217 
+q1440.udplines.end	INFO	-	-	starts=2
+q1440.udp.autobound_by_connect.AF_UNSPEC.recvfrom	OK	-1	10035	connect=0 name=127.0.0.1:a_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.AF_UNSPEC.bind_127.0.0.1:0	OK	-1	10022	connect=0 name=127.0.0.1:a_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.AF_UNSPEC.bind_the_own_name	OK	-1	10022	connect=0 name=127.0.0.1:a_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.AF_UNSPEC.sendto	OK	2	kept	connect=0 name=127.0.0.1:a_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.AF_UNSPEC.connect_again	OK	0	kept	connect=0 name=127.0.0.1:a_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.AF_UNSPEC_length_2.recvfrom	OK	-1	10035	connect=0 name=127.0.0.1:a_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.AF_UNSPEC_length_2.bind_127.0.0.1:0	OK	-1	10022	connect=0 name=127.0.0.1:a_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.AF_UNSPEC_length_2.bind_the_own_name	OK	-1	10022	connect=0 name=127.0.0.1:a_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.AF_UNSPEC_length_2.sendto	OK	2	kept	connect=0 name=127.0.0.1:a_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.AF_UNSPEC_length_2.connect_again	OK	0	kept	connect=0 name=127.0.0.1:a_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.NULL_length_0.recvfrom	OK	-1	10035	connect=0 name=127.0.0.1:a_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.NULL_length_0.bind_127.0.0.1:0	OK	-1	10022	connect=0 name=127.0.0.1:a_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.NULL_length_0.bind_the_own_name	OK	-1	10022	connect=0 name=127.0.0.1:a_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.NULL_length_0.sendto	OK	2	kept	connect=0 name=127.0.0.1:a_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.NULL_length_0.connect_again	OK	0	kept	connect=0 name=127.0.0.1:a_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.AF_INET_0.0.0.0:0.recvfrom	OK	-1	10035	connect=0 name=127.0.0.1:a_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.AF_INET_0.0.0.0:0.bind_127.0.0.1:0	OK	-1	10022	connect=0 name=127.0.0.1:a_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.AF_INET_0.0.0.0:0.bind_the_own_name	OK	-1	10022	connect=0 name=127.0.0.1:a_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.AF_INET_0.0.0.0:0.sendto	OK	2	kept	connect=0 name=127.0.0.1:a_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_connect.AF_INET_0.0.0.0:0.connect_again	OK	0	kept	connect=0 name=127.0.0.1:a_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.AF_UNSPEC.recvfrom	OK	-1	10035	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.AF_UNSPEC.bind_127.0.0.1:0	OK	-1	10022	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.AF_UNSPEC.bind_the_own_name	OK	-1	10022	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.AF_UNSPEC.sendto	OK	2	kept	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.AF_UNSPEC.connect_again	OK	0	kept	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.AF_UNSPEC_length_2.recvfrom	OK	-1	10035	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.AF_UNSPEC_length_2.bind_127.0.0.1:0	OK	-1	10022	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.AF_UNSPEC_length_2.bind_the_own_name	OK	-1	10022	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.AF_UNSPEC_length_2.sendto	OK	2	kept	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.AF_UNSPEC_length_2.connect_again	OK	0	kept	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.NULL_length_0.recvfrom	OK	-1	10035	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.NULL_length_0.bind_127.0.0.1:0	OK	-1	10022	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.NULL_length_0.bind_the_own_name	OK	-1	10022	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.NULL_length_0.sendto	OK	2	kept	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.NULL_length_0.connect_again	OK	0	kept	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.AF_INET_0.0.0.0:0.recvfrom	OK	-1	10035	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.AF_INET_0.0.0.0:0.bind_127.0.0.1:0	OK	-1	10022	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.AF_INET_0.0.0.0:0.bind_the_own_name	OK	-1	10022	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.AF_INET_0.0.0.0:0.sendto	OK	2	kept	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.autobound_by_sendto.AF_INET_0.0.0.0:0.connect_again	OK	0	kept	sendto=1 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.AF_UNSPEC.recvfrom	OK	-1	10035	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.AF_UNSPEC.bind_127.0.0.1:0	OK	-1	10022	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.AF_UNSPEC.bind_the_own_name	OK	-1	10022	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.AF_UNSPEC.sendto	OK	2	kept	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.AF_UNSPEC.connect_again	OK	0	kept	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.AF_UNSPEC_length_2.recvfrom	OK	-1	10035	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.AF_UNSPEC_length_2.bind_127.0.0.1:0	OK	-1	10022	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.AF_UNSPEC_length_2.bind_the_own_name	OK	-1	10022	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.AF_UNSPEC_length_2.sendto	OK	2	kept	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.AF_UNSPEC_length_2.connect_again	OK	0	kept	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.NULL_length_0.recvfrom	OK	-1	10035	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.NULL_length_0.bind_127.0.0.1:0	OK	-1	10022	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.NULL_length_0.bind_the_own_name	OK	-1	10022	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.NULL_length_0.sendto	OK	2	kept	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.NULL_length_0.connect_again	OK	0	kept	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.AF_INET_0.0.0.0:0.recvfrom	OK	-1	10035	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.AF_INET_0.0.0.0:0.bind_127.0.0.1:0	OK	-1	10022	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.AF_INET_0.0.0.0:0.bind_the_own_name	OK	-1	10022	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.AF_INET_0.0.0.0:0.sendto	OK	2	kept	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_127.0.0.1:0.AF_INET_0.0.0.0:0.connect_again	OK	0	kept	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.AF_UNSPEC.recvfrom	OK	-1	10035	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.AF_UNSPEC.bind_127.0.0.1:0	OK	-1	10022	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.AF_UNSPEC.bind_the_own_name	OK	-1	10022	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.AF_UNSPEC.sendto	OK	2	kept	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.AF_UNSPEC.connect_again	OK	0	kept	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.AF_UNSPEC_length_2.recvfrom	OK	-1	10035	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.AF_UNSPEC_length_2.bind_127.0.0.1:0	OK	-1	10022	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.AF_UNSPEC_length_2.bind_the_own_name	OK	-1	10022	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.AF_UNSPEC_length_2.sendto	OK	2	kept	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.AF_UNSPEC_length_2.connect_again	OK	0	kept	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.NULL_length_0.recvfrom	OK	-1	10035	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.NULL_length_0.bind_127.0.0.1:0	OK	-1	10022	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.NULL_length_0.bind_the_own_name	OK	-1	10022	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.NULL_length_0.sendto	OK	2	kept	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.NULL_length_0.connect_again	OK	0	kept	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.AF_INET_0.0.0.0:0.recvfrom	OK	-1	10035	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.AF_INET_0.0.0.0:0.bind_127.0.0.1:0	OK	-1	10022	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.AF_INET_0.0.0.0:0.bind_the_own_name	OK	-1	10022	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.AF_INET_0.0.0.0:0.sendto	OK	2	kept	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=0.0.0.0:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_0.0.0.0:0.AF_INET_0.0.0.0:0.connect_again	OK	0	kept	bind=0 name=0.0.0.0:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=0.0.0.0:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.AF_UNSPEC.recvfrom	OK	-1	10035	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.AF_UNSPEC.bind_127.0.0.1:0	OK	-1	10022	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.AF_UNSPEC.bind_the_own_name	OK	-1	10022	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.AF_UNSPEC.sendto	OK	2	kept	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.AF_UNSPEC.connect_again	OK	0	kept	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.AF_UNSPEC_length_2.recvfrom	OK	-1	10035	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.AF_UNSPEC_length_2.bind_127.0.0.1:0	OK	-1	10022	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.AF_UNSPEC_length_2.bind_the_own_name	OK	-1	10022	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.AF_UNSPEC_length_2.sendto	OK	2	kept	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.AF_UNSPEC_length_2.connect_again	OK	0	kept	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.NULL_length_0.recvfrom	OK	-1	10035	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.NULL_length_0.bind_127.0.0.1:0	OK	-1	10022	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.NULL_length_0.bind_the_own_name	OK	-1	10022	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.NULL_length_0.sendto	OK	2	kept	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.NULL_length_0.connect_again	OK	0	kept	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=-1(10014) name=127.0.0.1:the_same_port getpeername=0(0) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.AF_INET_0.0.0.0:0.recvfrom	OK	-1	10035	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.AF_INET_0.0.0.0:0.bind_127.0.0.1:0	OK	-1	10022	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.AF_INET_0.0.0.0:0.bind_the_own_name	OK	-1	10022	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.AF_INET_0.0.0.0:0.sendto	OK	2	kept	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.bound_to_a_port.AF_INET_0.0.0.0:0.connect_again	OK	0	kept	bind=0 name=127.0.0.1:a_port connect=0 name=127.0.0.1:the_same_port disconnect=0(0) name=127.0.0.1:the_same_port getpeername=-1(10057) then: name=127.0.0.1:the_same_port a_datagram_to_it=2(0)
+q1440.udp.end	INFO	-	-	starts=1
+q1440.load.inside.ddraw.plain_name	OK	1	kept	plain_name: GetModuleFileNameW=C:\Windows\SYSTEM32\ddraw.dll FullDllName=C:\Windows\SYSTEM32\ddraw.dll GetModuleFileNameExW=C:\Windows\SYSTEM32\ddraw.dll GetMappedFileNameW=...\Windows\System32\ddraw.dll GetModuleHandleW(plain_name)=the_module GetModuleHandleW(System32)=the_module GetModuleHandleW(SysWOW64)=NULL 
+q1440.load.inside.ddraw.System32	OK	1	kept	System32: GetModuleFileNameW=C:\Windows\System32\ddraw.dll FullDllName=C:\Windows\System32\ddraw.dll GetModuleFileNameExW=C:\Windows\System32\ddraw.dll GetMappedFileNameW=...\Windows\System32\ddraw.dll GetModuleHandleW(plain_name)=the_module GetModuleHandleW(System32)=the_module GetModuleHandleW(SysWOW64)=NULL 
+q1440.load.inside.ddraw.SysWOW64	OK	0	kept	SysWOW64=error_193 GetModuleHandleW(plain_name)=NULL GetModuleHandleW(System32)=NULL GetModuleHandleW(SysWOW64)=NULL 
+q1440.load.inside.ddraw.all_three_in_this_order	OK	1	kept	plain_name: GetModuleFileNameW=C:\Windows\SYSTEM32\ddraw.dll FullDllName=C:\Windows\SYSTEM32\ddraw.dll GetModuleFileNameExW=C:\Windows\SYSTEM32\ddraw.dll GetMappedFileNameW=...\Windows\System32\ddraw.dll System32=the_same_module SysWOW64=error_193 GetModuleHandleW(plain_name)=the_module GetModuleHandleW(System32)=the_module GetModuleHandleW(SysWOW64)=NULL 
+q1440.load.inside.ddraw.SysWOW64_first_then_the_others	OK	1	kept	SysWOW64=error_193 System32: GetModuleFileNameW=C:\Windows\System32\ddraw.dll FullDllName=C:\Windows\System32\ddraw.dll GetModuleFileNameExW=C:\Windows\System32\ddraw.dll GetMappedFileNameW=...\Windows\System32\ddraw.dll plain_name=the_same_module GetModuleHandleW(plain_name)=the_module GetModuleHandleW(System32)=the_module GetModuleHandleW(SysWOW64)=NULL 
+q1440.load.inside.wbemprox.plain_name	OK	1	kept	plain_name: GetModuleFileNameW=C:\Windows\System32\Wbem\wbemprox.dll FullDllName=C:\Windows\System32\Wbem\wbemprox.dll GetModuleFileNameExW=C:\Windows\System32\Wbem\wbemprox.dll GetMappedFileNameW=...\Windows\System32\wbem\wbemprox.dll GetModuleHandleW(plain_name)=the_module GetModuleHandleW(System32)=the_module GetModuleHandleW(SysWOW64)=NULL 
+q1440.load.inside.wbemprox.System32	OK	1	kept	System32: GetModuleFileNameW=C:\Windows\System32\wbem\wbemprox.dll FullDllName=C:\Windows\System32\wbem\wbemprox.dll GetModuleFileNameExW=C:\Windows\System32\wbem\wbemprox.dll GetMappedFileNameW=...\Windows\System32\wbem\wbemprox.dll GetModuleHandleW(plain_name)=the_module GetModuleHandleW(System32)=the_module GetModuleHandleW(SysWOW64)=NULL 
+q1440.load.inside.wbemprox.SysWOW64	OK	0	kept	SysWOW64=error_193 GetModuleHandleW(plain_name)=NULL GetModuleHandleW(System32)=NULL GetModuleHandleW(SysWOW64)=NULL 
+q1440.load.inside.wbemprox.all_three_in_this_order	OK	1	kept	plain_name: GetModuleFileNameW=C:\Windows\System32\Wbem\wbemprox.dll FullDllName=C:\Windows\System32\Wbem\wbemprox.dll GetModuleFileNameExW=C:\Windows\System32\Wbem\wbemprox.dll GetMappedFileNameW=...\Windows\System32\wbem\wbemprox.dll System32=the_same_module SysWOW64=error_193 GetModuleHandleW(plain_name)=the_module GetModuleHandleW(System32)=the_module GetModuleHandleW(SysWOW64)=NULL 
+q1440.load.inside.wbemprox.SysWOW64_first_then_the_others	OK	1	kept	SysWOW64=error_193 System32: GetModuleFileNameW=C:\Windows\System32\wbem\wbemprox.dll FullDllName=C:\Windows\System32\wbem\wbemprox.dll GetModuleFileNameExW=C:\Windows\System32\wbem\wbemprox.dll GetMappedFileNameW=...\Windows\System32\wbem\wbemprox.dll plain_name=the_same_module GetModuleHandleW(plain_name)=the_module GetModuleHandleW(System32)=the_module GetModuleHandleW(SysWOW64)=NULL 
+q1440.load.inside.user32.plain_name	OK	1	kept	plain_name: GetModuleFileNameW=C:\Windows\System32\USER32.dll FullDllName=C:\Windows\System32\USER32.dll GetModuleFileNameExW=C:\Windows\System32\USER32.dll GetMappedFileNameW=...\Windows\System32\user32.dll GetModuleHandleW(plain_name)=the_module GetModuleHandleW(System32)=the_module GetModuleHandleW(SysWOW64)=NULL 
+q1440.load.inside.user32.System32	OK	1	kept	System32: GetModuleFileNameW=C:\Windows\System32\USER32.dll FullDllName=C:\Windows\System32\USER32.dll GetModuleFileNameExW=C:\Windows\System32\USER32.dll GetMappedFileNameW=...\Windows\System32\user32.dll GetModuleHandleW(plain_name)=the_module GetModuleHandleW(System32)=the_module GetModuleHandleW(SysWOW64)=NULL 
+q1440.load.inside.user32.SysWOW64	OK	0	kept	SysWOW64=error_193 GetModuleHandleW(plain_name)=another GetModuleHandleW(System32)=another GetModuleHandleW(SysWOW64)=NULL 
+q1440.load.inside.user32.all_three_in_this_order	OK	1	kept	plain_name: GetModuleFileNameW=C:\Windows\System32\USER32.dll FullDllName=C:\Windows\System32\USER32.dll GetModuleFileNameExW=C:\Windows\System32\USER32.dll GetMappedFileNameW=...\Windows\System32\user32.dll System32=the_same_module SysWOW64=error_193 GetModuleHandleW(plain_name)=the_module GetModuleHandleW(System32)=the_module GetModuleHandleW(SysWOW64)=NULL 
+q1440.load.inside.user32.SysWOW64_first_then_the_others	OK	1	kept	SysWOW64=error_193 System32: GetModuleFileNameW=C:\Windows\System32\USER32.dll FullDllName=C:\Windows\System32\USER32.dll GetModuleFileNameExW=C:\Windows\System32\USER32.dll GetMappedFileNameW=...\Windows\System32\user32.dll plain_name=the_same_module GetModuleHandleW(plain_name)=the_module GetModuleHandleW(System32)=the_module GetModuleHandleW(SysWOW64)=NULL 
+q1440.load.outside.ddraw.plain_name	OK	1	kept	wait=0 loaded=1 already_there=0 GetModuleFileNameExW=C:\Windows\System32\ddraw.dll GetMappedFileNameW=...\Windows\SysWOW64\ddraw.dll 
+q1440.load.outside.ddraw.System32	OK	1	kept	wait=0 loaded=1 already_there=0 GetModuleFileNameExW=C:\Windows\System32\ddraw.dll GetMappedFileNameW=...\Windows\SysWOW64\ddraw.dll 
+q1440.load.outside.ddraw.SysWOW64	OK	1	kept	wait=0 loaded=1 already_there=0 GetModuleFileNameExW=C:\Windows\System32\ddraw.dll GetMappedFileNameW=...\Windows\SysWOW64\ddraw.dll 
+q1440.load.outside.wbemprox.plain_name	OK	1	kept	wait=0 loaded=1 already_there=0 GetModuleFileNameExW=C:\Windows\System32\Wbem\wbemprox.dll GetMappedFileNameW=...\Windows\SysWOW64\wbem\wbemprox.dll 
+q1440.load.outside.wbemprox.System32	OK	1	kept	wait=0 loaded=1 already_there=0 GetModuleFileNameExW=C:\Windows\System32\wbem\wbemprox.dll GetMappedFileNameW=...\Windows\SysWOW64\wbem\wbemprox.dll 
+q1440.load.outside.wbemprox.SysWOW64	OK	1	kept	wait=0 loaded=1 already_there=0 GetModuleFileNameExW=C:\Windows\System32\wbem\wbemprox.dll GetMappedFileNameW=...\Windows\SysWOW64\wbem\wbemprox.dll 
+q1440.load.outside.user32.plain_name	OK	1	kept	wait=0 loaded=1 already_there=0 GetModuleFileNameExW=C:\Windows\System32\user32.dll GetMappedFileNameW=...\Windows\SysWOW64\user32.dll 
+q1440.load.outside.user32.System32	OK	1	kept	wait=0 loaded=1 already_there=0 GetModuleFileNameExW=C:\Windows\System32\user32.dll GetMappedFileNameW=...\Windows\SysWOW64\user32.dll 
+q1440.load.outside.user32.SysWOW64	OK	1	kept	wait=0 loaded=1 already_there=0 GetModuleFileNameExW=C:\Windows\System32\user32.dll GetMappedFileNameW=...\Windows\SysWOW64\user32.dll 
+q1440.load.end	INFO	-	-	starts=25
+q1440.renlen.FileRenameInformation.Length_right.name_right	OK	0x00000000	-	Length=FileName+14 left=7_characters:new.txt
+q1440.renlen.FileRenameInformation.Length_right.name_1_beyond	OK	0xC000000D	-	Length=FileName+14 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.Length_right.name_2_beyond	OK	0xC000000D	-	Length=FileName+14 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.Length_right.name_4096_beyond	OK	0xC000000D	-	Length=FileName+14 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.Length_right.name_2_shorter	OK	0x00000000	-	Length=FileName+14 left=6_characters:new.tx
+q1440.renlen.FileRenameInformation.Length_right.name_1_shorter	OK	0xC000000D	-	Length=FileName+14 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.Length_right_plus_1.name_1_beyond	OK	0xC000000D	-	Length=FileName+15 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.Length_1_less.name_right	OK	0xC000000D	-	Length=FileName+13 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.Length_2_less.name_right	OK	0xC000000D	-	Length=FileName+12 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.Length_ends_at_FileName.name_right	OK	0xC0000004	-	Length=FileName+0 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.Length_ends_at_FileName.name_0	OK	0xC0000004	-	Length=FileName+0 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.Length_ends_at_FileName.name_2	OK	0xC0000004	-	Length=FileName+0 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.Length_1_less_than_FileName.name_right	OK	0xC0000004	-	Length=FileName-1 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.Length_1_less_than_FileName.name_2	OK	0xC0000004	-	Length=FileName-1 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.Length_1_less_than_FileName.name_0	OK	0xC0000004	-	Length=FileName-1 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.Length_8.name_right	OK	0xC0000004	-	Length=FileName-12 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.Length_0.name_right	OK	0xC0000004	-	Length=FileName-20 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.Length_of_the_structure.name_2	OK	0x00000000	-	Length=FileName+4 left=1_characters:n
+q1440.renlen.FileRenameInformation.Length_of_the_structure.name_4	OK	0x00000000	-	Length=FileName+4 left=2_characters:ne
+q1440.renlen.FileRenameInformation.Length_1_less_than_the_structure.name_2	OK	0xC0000004	-	Length=FileName+3 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.Length_1_less_than_the_structure.name_0	OK	0xC0000004	-	Length=FileName+3 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.Length_of_the_structure.name_0	OK	0xC000000D	-	Length=FileName+4 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.Length_right.name_0	OK	0xC000000D	-	Length=FileName+14 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.ac_nt_parity_526.name_FFFFFFF0	OK	0xC000000D	-	Length=FileName+132 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.ac_nt_parity_526.name_FFFFFFF4	OK	0xC000000D	-	Length=FileName+132 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.ac_nt_parity_526.name_FFFFFFF8	OK	0xC000000D	-	Length=FileName+132 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.ac_nt_parity_526.name_FFFFFFFC	OK	0xC000000D	-	Length=FileName+132 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.ac_nt_parity_526.name_FFFFFFFF	OK	0xC000000D	-	Length=FileName+132 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.ac_nt_parity_526.name_80000000	OK	0xC000000D	-	Length=FileName+132 left=7_characters:old.txt
+q1440.renlen.FileRenameInformation.ac_nt_parity_526.name_3	OK	0xC000000D	-	Length=FileName+132 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_right.name_right	OK	0x00000000	-	Length=FileName+14 left=7_characters:new.txt
+q1440.renlen.FileRenameInformationEx.Length_right.name_1_beyond	OK	0xC000000D	-	Length=FileName+14 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_right.name_2_beyond	OK	0xC000000D	-	Length=FileName+14 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_right.name_4096_beyond	OK	0xC000000D	-	Length=FileName+14 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_right.name_2_shorter	OK	0x00000000	-	Length=FileName+14 left=6_characters:new.tx
+q1440.renlen.FileRenameInformationEx.Length_right.name_1_shorter	OK	0xC000000D	-	Length=FileName+14 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_right_plus_1.name_1_beyond	OK	0xC000000D	-	Length=FileName+15 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_1_less.name_right	OK	0xC000000D	-	Length=FileName+13 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_2_less.name_right	OK	0xC000000D	-	Length=FileName+12 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_ends_at_FileName.name_right	OK	0xC0000004	-	Length=FileName+0 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_ends_at_FileName.name_0	OK	0xC0000004	-	Length=FileName+0 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_ends_at_FileName.name_2	OK	0xC0000004	-	Length=FileName+0 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_1_less_than_FileName.name_right	OK	0xC0000004	-	Length=FileName-1 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_1_less_than_FileName.name_2	OK	0xC0000004	-	Length=FileName-1 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_1_less_than_FileName.name_0	OK	0xC0000004	-	Length=FileName-1 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_8.name_right	OK	0xC0000004	-	Length=FileName-12 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_0.name_right	OK	0xC0000004	-	Length=FileName-20 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_of_the_structure.name_2	OK	0x00000000	-	Length=FileName+4 left=1_characters:n
+q1440.renlen.FileRenameInformationEx.Length_of_the_structure.name_4	OK	0x00000000	-	Length=FileName+4 left=2_characters:ne
+q1440.renlen.FileRenameInformationEx.Length_1_less_than_the_structure.name_2	OK	0xC0000004	-	Length=FileName+3 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_1_less_than_the_structure.name_0	OK	0xC0000004	-	Length=FileName+3 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_of_the_structure.name_0	OK	0xC000000D	-	Length=FileName+4 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.Length_right.name_0	OK	0xC000000D	-	Length=FileName+14 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.ac_nt_parity_526.name_FFFFFFF0	OK	0xC000000D	-	Length=FileName+132 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.ac_nt_parity_526.name_FFFFFFF4	OK	0xC000000D	-	Length=FileName+132 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.ac_nt_parity_526.name_FFFFFFF8	OK	0xC000000D	-	Length=FileName+132 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.ac_nt_parity_526.name_FFFFFFFC	OK	0xC000000D	-	Length=FileName+132 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.ac_nt_parity_526.name_FFFFFFFF	OK	0xC000000D	-	Length=FileName+132 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.ac_nt_parity_526.name_80000000	OK	0xC000000D	-	Length=FileName+132 left=7_characters:old.txt
+q1440.renlen.FileRenameInformationEx.ac_nt_parity_526.name_3	OK	0xC000000D	-	Length=FileName+132 left=7_characters:old.txt
+q1440.renlen.end	INFO	-	-	starts=1
+q1440.safearray.BSTR.CopyData_onto_itself	OK	0x00000000	-	[one the_same_BSTR] [second the_same_BSTR] [third_text the_same_BSTR] 
+q1440.safearray.BSTR.CopyData_between_two_descriptors_of_one_block	OK	0x00000000	-	[one the_same_BSTR] [second the_same_BSTR] [third_text the_same_BSTR] 
+q1440.safearray.BSTR.CopyData_between_two_arrays	OK	0x00000000	-	[one a_new_BSTR] [second a_new_BSTR] [third_text a_new_BSTR] source: [one the_same_BSTR] [second the_same_BSTR] [third_text the_same_BSTR] 
+q1440.safearray.BSTR.GetElement_1_into_its_own_cell	OK	0x00000000	-	[one the_same_BSTR] [second a_new_BSTR] [third_text the_same_BSTR] 
+q1440.safearray.BSTR.GetElement_1_into_cell_0	OK	0x00000000	-	[second a_new_BSTR] [second the_same_BSTR] [third_text the_same_BSTR] 
+q1440.safearray.BSTR.PutElement_1_from_its_own_cell	OK	0x00000000	-	[one the_same_BSTR] [second a_new_BSTR] [third_text the_same_BSTR] 
+q1440.safearray.BSTR.PutElement_1_from_cell_0	OK	0x00000000	-	[one the_same_BSTR] [one a_new_BSTR] [third_text the_same_BSTR] 
+q1440.safearray.VARIANT_of_BSTR.CopyData_onto_itself	OK	0x00000000	-	[one the_same_BSTR] [second the_same_BSTR] [third_text the_same_BSTR] 
+q1440.safearray.VARIANT_of_BSTR.CopyData_between_two_descriptors_of_one_block	OK	0x00000000	-	[one the_same_BSTR] [second the_same_BSTR] [third_text the_same_BSTR] 
+q1440.safearray.VARIANT_of_BSTR.CopyData_between_two_arrays	OK	0x00000000	-	[one a_new_BSTR] [second a_new_BSTR] [third_text a_new_BSTR] source: [one the_same_BSTR] [second the_same_BSTR] [third_text the_same_BSTR] 
+q1440.safearray.VARIANT_of_BSTR.GetElement_1_into_its_own_cell	OK	0x00000000	-	[one the_same_BSTR] [vt=0 value=2094257256] [third_text the_same_BSTR] 
+q1440.safearray.VARIANT_of_BSTR.GetElement_1_into_cell_0	OK	0x00000000	-	[second a_new_BSTR] [second the_same_BSTR] [third_text the_same_BSTR] 
+q1440.safearray.VARIANT_of_BSTR.PutElement_1_from_its_own_cell	OK	0x00000000	-	[one the_same_BSTR] [second the_same_BSTR] [third_text the_same_BSTR] 
+q1440.safearray.VARIANT_of_BSTR.PutElement_1_from_cell_0	OK	0x00000000	-	[one the_same_BSTR] [one the_same_BSTR] [third_text the_same_BSTR] 
+q1440.safearray.VARIANT_of_I4.CopyData_onto_itself	OK	0x00000000	-	[vt=3 value=100] [vt=3 value=101] [vt=3 value=102] 
+q1440.safearray.VARIANT_of_I4.CopyData_between_two_descriptors_of_one_block	OK	0x00000000	-	[vt=3 value=100] [vt=3 value=101] [vt=3 value=102] 
+q1440.safearray.VARIANT_of_I4.CopyData_between_two_arrays	OK	0x00000000	-	[vt=3 value=100] [vt=3 value=101] [vt=3 value=102] source: [vt=3 value=100] [vt=3 value=101] [vt=3 value=102] 
+q1440.safearray.VARIANT_of_I4.GetElement_1_into_its_own_cell	OK	0x00000000	-	[vt=3 value=100] [vt=0 value=101] [vt=3 value=102] 
+q1440.safearray.VARIANT_of_I4.GetElement_1_into_cell_0	OK	0x00000000	-	[vt=3 value=101] [vt=3 value=101] [vt=3 value=102] 
+q1440.safearray.VARIANT_of_I4.PutElement_1_from_its_own_cell	OK	0x00000000	-	[vt=3 value=100] [vt=3 value=101] [vt=3 value=102] 
+q1440.safearray.VARIANT_of_I4.PutElement_1_from_cell_0	OK	0x00000000	-	[vt=3 value=100] [vt=3 value=100] [vt=3 value=102] 
+q1440.safearray.end	INFO	-	-	starts=22
+q1440.jump.only_x86	INFO	-	-	-
+q1440.jump.end	INFO	-	-	starts=1
+q1440.classes.UnsecuredApartment.INPROC_SERVER.STA	OK	0x80040154	-	output=NULL
+q1440.classes.UnsecuredApartment.INPROC_HANDLER.STA	OK	0x80040154	-	output=NULL
+q1440.classes.UnsecuredApartment.LOCAL_SERVER.STA	OK	0x00000000	-	output=object
+q1440.classes.UnsecuredApartment.ALL.STA	OK	0x00000000	-	output=object
+q1440.classes.SpSharedRecognizer.INPROC_SERVER.STA	OK	0x00000000	-	output=object
+q1440.classes.SpSharedRecognizer.INPROC_HANDLER.STA	OK	0x80040154	-	output=NULL
+q1440.classes.SpSharedRecognizer.LOCAL_SERVER.STA	OK	0x80040154	-	output=NULL
+q1440.classes.SpSharedRecognizer.ALL.STA	OK	0x00000000	-	output=object
+q1440.classes.MsiServer.INPROC_SERVER.STA	OK	0x80040154	-	output=NULL
+q1440.classes.MsiServer.INPROC_HANDLER.STA	OK	0x80040154	-	output=NULL
+q1440.classes.MsiServer.LOCAL_SERVER.STA	OK	0x00000000	-	output=object
+q1440.classes.MsiServer.ALL.STA	OK	0x00000000	-	output=object
+q1440.classes.InternetExplorerManager.INPROC_SERVER.STA	OK	0x80040154	-	output=NULL
+q1440.classes.InternetExplorerManager.INPROC_HANDLER.STA	OK	0x80040154	-	output=NULL
+q1440.classes.InternetExplorerManager.LOCAL_SERVER.STA	OK	0x00000000	-	output=object
+q1440.classes.InternetExplorerManager.ALL.STA	OK	0x00000000	-	output=object
+q1440.classes.NetworkListManager.INPROC_SERVER.STA	OK	0x00000000	-	output=object
+q1440.classes.NetworkListManager.INPROC_HANDLER.STA	OK	0x80040154	-	output=NULL
+q1440.classes.NetworkListManager.LOCAL_SERVER.STA	OK	0x80040154	-	output=NULL
+q1440.classes.NetworkListManager.ALL.STA	OK	0x00000000	-	output=object
+q1440.classes.UnsecuredApartment.INPROC_SERVER.MTA	OK	0x80040154	-	output=NULL
+q1440.classes.UnsecuredApartment.INPROC_HANDLER.MTA	OK	0x80040154	-	output=NULL
+q1440.classes.UnsecuredApartment.LOCAL_SERVER.MTA	OK	0x00000000	-	output=object
+q1440.classes.UnsecuredApartment.ALL.MTA	OK	0x00000000	-	output=object
+q1440.classes.SpSharedRecognizer.INPROC_SERVER.MTA	OK	0x00000000	-	output=object
+q1440.classes.SpSharedRecognizer.INPROC_HANDLER.MTA	OK	0x80040154	-	output=NULL
+q1440.classes.SpSharedRecognizer.LOCAL_SERVER.MTA	OK	0x80040154	-	output=NULL
+q1440.classes.SpSharedRecognizer.ALL.MTA	OK	0x00000000	-	output=object
+q1440.classes.MsiServer.INPROC_SERVER.MTA	OK	0x80040154	-	output=NULL
+q1440.classes.MsiServer.INPROC_HANDLER.MTA	OK	0x80040154	-	output=NULL
+q1440.classes.MsiServer.LOCAL_SERVER.MTA	OK	0x00000000	-	output=object
+q1440.classes.MsiServer.ALL.MTA	OK	0x00000000	-	output=object
+q1440.classes.InternetExplorerManager.INPROC_SERVER.MTA	OK	0x80040154	-	output=NULL
+q1440.classes.InternetExplorerManager.INPROC_HANDLER.MTA	OK	0x80040154	-	output=NULL
+q1440.classes.InternetExplorerManager.LOCAL_SERVER.MTA	OK	0x00000000	-	output=object
+q1440.classes.InternetExplorerManager.ALL.MTA	OK	0x00000000	-	output=object
+q1440.classes.NetworkListManager.INPROC_SERVER.MTA	OK	0x00000000	-	output=object
+q1440.classes.NetworkListManager.INPROC_HANDLER.MTA	OK	0x80040154	-	output=NULL
+q1440.classes.NetworkListManager.LOCAL_SERVER.MTA	OK	0x80040154	-	output=NULL
+q1440.classes.NetworkListManager.ALL.MTA	OK	0x00000000	-	output=object
+q1440.classes.end	INFO	-	-	starts=41
+q1440.awvalue.SendMessageA.WM_GETTEXT.Unicode_window.size_minus_1.2_characters	OK	0	0	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageA.WM_GETTEXT.Unicode_window.size_minus_1.3000_characters	OK	0	0	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageA.WM_GETTEXT.Unicode_window.size_INT_MAX.2_characters	OK	0	kept	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageA.WM_GETTEXT.Unicode_window.size_INT_MAX.3000_characters	OK	0	kept	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageA.WM_GETTEXT.Unicode_window.size_40000000h.2_characters	OK	0	kept	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageA.WM_GETTEXT.Unicode_window.size_40000000h.3000_characters	OK	0	kept	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageA.WM_GETTEXT.Unicode_window.size_3FFFFFFFh.2_characters	OK	0	kept	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageA.WM_GETTEXT.Unicode_window.size_3FFFFFFFh.3000_characters	OK	0	kept	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageA.WM_GETTEXT.Unicode_window.size_1000000h.2_characters	OK	0	kept	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageA.WM_GETTEXT.Unicode_window.size_1000000h.3000_characters	OK	0	kept	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageA.WM_GETTEXT.Unicode_window.size_10000h.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=10000
+q1440.awvalue.SendMessageA.WM_GETTEXT.Unicode_window.size_10000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=10000
+q1440.awvalue.SendMessageA.WM_GETTEXT.Unicode_window.size_FFFFh.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=FFFF
+q1440.awvalue.SendMessageA.WM_GETTEXT.Unicode_window.size_FFFFh.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=FFFF
+q1440.awvalue.SendMessageA.WM_GETTEXT.Unicode_window.size_8000h.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=8000
+q1440.awvalue.SendMessageA.WM_GETTEXT.Unicode_window.size_8000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=8000
+q1440.awvalue.SendMessageA.WM_GETTEXT.Unicode_window.size_4000.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=FA0
+q1440.awvalue.SendMessageA.WM_GETTEXT.Unicode_window.size_4000.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=FA0
+q1440.awvalue.GetWindowTextA.Unicode_window.size_minus_1.2_characters	OK	0	0	text_length=0 bytes_written=1 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextA.Unicode_window.size_minus_1.3000_characters	OK	0	0	text_length=0 bytes_written=1 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextA.Unicode_window.size_INT_MAX.2_characters	OK	0	kept	text_length=0 bytes_written=1 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextA.Unicode_window.size_INT_MAX.3000_characters	OK	0	kept	text_length=0 bytes_written=1 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextA.Unicode_window.size_40000000h.2_characters	OK	0	kept	text_length=0 bytes_written=1 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextA.Unicode_window.size_40000000h.3000_characters	OK	0	kept	text_length=0 bytes_written=1 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextA.Unicode_window.size_3FFFFFFFh.2_characters	OK	0	kept	text_length=0 bytes_written=1 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextA.Unicode_window.size_3FFFFFFFh.3000_characters	OK	0	kept	text_length=0 bytes_written=1 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextA.Unicode_window.size_1000000h.2_characters	OK	0	kept	text_length=0 bytes_written=1 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextA.Unicode_window.size_1000000h.3000_characters	OK	0	kept	text_length=0 bytes_written=1 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextA.Unicode_window.size_10000h.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=10000
+q1440.awvalue.GetWindowTextA.Unicode_window.size_10000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=10000
+q1440.awvalue.GetWindowTextA.Unicode_window.size_FFFFh.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=FFFF
+q1440.awvalue.GetWindowTextA.Unicode_window.size_FFFFh.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=FFFF
+q1440.awvalue.GetWindowTextA.Unicode_window.size_8000h.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=8000
+q1440.awvalue.GetWindowTextA.Unicode_window.size_8000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=8000
+q1440.awvalue.GetWindowTextA.Unicode_window.size_4000.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=FA0
+q1440.awvalue.GetWindowTextA.Unicode_window.size_4000.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=FA0
+q1440.awvalue.SendMessageW.WM_GETTEXT.Unicode_window.size_minus_1.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=FFFFFFFFFFFFFFFF
+q1440.awvalue.SendMessageW.WM_GETTEXT.Unicode_window.size_minus_1.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=FFFFFFFFFFFFFFFF
+q1440.awvalue.SendMessageW.WM_GETTEXT.Unicode_window.size_INT_MAX.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=7FFFFFFF
+q1440.awvalue.SendMessageW.WM_GETTEXT.Unicode_window.size_INT_MAX.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=7FFFFFFF
+q1440.awvalue.SendMessageW.WM_GETTEXT.Unicode_window.size_40000000h.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=40000000
+q1440.awvalue.SendMessageW.WM_GETTEXT.Unicode_window.size_40000000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=40000000
+q1440.awvalue.SendMessageW.WM_GETTEXT.Unicode_window.size_3FFFFFFFh.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=3FFFFFFF
+q1440.awvalue.SendMessageW.WM_GETTEXT.Unicode_window.size_3FFFFFFFh.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=3FFFFFFF
+q1440.awvalue.SendMessageW.WM_GETTEXT.Unicode_window.size_1000000h.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=1000000
+q1440.awvalue.SendMessageW.WM_GETTEXT.Unicode_window.size_1000000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=1000000
+q1440.awvalue.SendMessageW.WM_GETTEXT.Unicode_window.size_10000h.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=10000
+q1440.awvalue.SendMessageW.WM_GETTEXT.Unicode_window.size_10000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=10000
+q1440.awvalue.SendMessageW.WM_GETTEXT.Unicode_window.size_FFFFh.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=FFFF
+q1440.awvalue.SendMessageW.WM_GETTEXT.Unicode_window.size_FFFFh.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=FFFF
+q1440.awvalue.SendMessageW.WM_GETTEXT.Unicode_window.size_8000h.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=8000
+q1440.awvalue.SendMessageW.WM_GETTEXT.Unicode_window.size_8000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=8000
+q1440.awvalue.SendMessageW.WM_GETTEXT.Unicode_window.size_4000.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=FA0
+q1440.awvalue.SendMessageW.WM_GETTEXT.Unicode_window.size_4000.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=FA0
+q1440.awvalue.GetWindowTextW.Unicode_window.size_minus_1.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=FFFFFFFFFFFFFFFF
+q1440.awvalue.GetWindowTextW.Unicode_window.size_minus_1.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=FFFFFFFFFFFFFFFF
+q1440.awvalue.GetWindowTextW.Unicode_window.size_INT_MAX.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=7FFFFFFF
+q1440.awvalue.GetWindowTextW.Unicode_window.size_INT_MAX.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=7FFFFFFF
+q1440.awvalue.GetWindowTextW.Unicode_window.size_40000000h.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=40000000
+q1440.awvalue.GetWindowTextW.Unicode_window.size_40000000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=40000000
+q1440.awvalue.GetWindowTextW.Unicode_window.size_3FFFFFFFh.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=3FFFFFFF
+q1440.awvalue.GetWindowTextW.Unicode_window.size_3FFFFFFFh.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=3FFFFFFF
+q1440.awvalue.GetWindowTextW.Unicode_window.size_1000000h.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=1000000
+q1440.awvalue.GetWindowTextW.Unicode_window.size_1000000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=1000000
+q1440.awvalue.GetWindowTextW.Unicode_window.size_10000h.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=10000
+q1440.awvalue.GetWindowTextW.Unicode_window.size_10000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=10000
+q1440.awvalue.GetWindowTextW.Unicode_window.size_FFFFh.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=FFFF
+q1440.awvalue.GetWindowTextW.Unicode_window.size_FFFFh.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=FFFF
+q1440.awvalue.GetWindowTextW.Unicode_window.size_8000h.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=8000
+q1440.awvalue.GetWindowTextW.Unicode_window.size_8000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=8000
+q1440.awvalue.GetWindowTextW.Unicode_window.size_4000.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=FA0
+q1440.awvalue.GetWindowTextW.Unicode_window.size_4000.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=FA0
+q1440.awvalue.SendMessageA.WM_GETTEXT.ANSI_window.size_minus_1.2_characters	OK	0	kept	text_length=0 bytes_written=1 starts= procedure_saw_wParam=FFFFFFFFFFFFFFFF
+q1440.awvalue.SendMessageA.WM_GETTEXT.ANSI_window.size_minus_1.3000_characters	OK	0	kept	text_length=0 bytes_written=1 starts= procedure_saw_wParam=FFFFFFFFFFFFFFFF
+q1440.awvalue.SendMessageA.WM_GETTEXT.ANSI_window.size_INT_MAX.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=7FFFFFFF
+q1440.awvalue.SendMessageA.WM_GETTEXT.ANSI_window.size_INT_MAX.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=7FFFFFFF
+q1440.awvalue.SendMessageA.WM_GETTEXT.ANSI_window.size_40000000h.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=40000000
+q1440.awvalue.SendMessageA.WM_GETTEXT.ANSI_window.size_40000000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=40000000
+q1440.awvalue.SendMessageA.WM_GETTEXT.ANSI_window.size_3FFFFFFFh.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=3FFFFFFF
+q1440.awvalue.SendMessageA.WM_GETTEXT.ANSI_window.size_3FFFFFFFh.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=3FFFFFFF
+q1440.awvalue.SendMessageA.WM_GETTEXT.ANSI_window.size_1000000h.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=1000000
+q1440.awvalue.SendMessageA.WM_GETTEXT.ANSI_window.size_1000000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=1000000
+q1440.awvalue.SendMessageA.WM_GETTEXT.ANSI_window.size_10000h.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=10000
+q1440.awvalue.SendMessageA.WM_GETTEXT.ANSI_window.size_10000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=10000
+q1440.awvalue.SendMessageA.WM_GETTEXT.ANSI_window.size_FFFFh.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=FFFF
+q1440.awvalue.SendMessageA.WM_GETTEXT.ANSI_window.size_FFFFh.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=FFFF
+q1440.awvalue.SendMessageA.WM_GETTEXT.ANSI_window.size_8000h.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=8000
+q1440.awvalue.SendMessageA.WM_GETTEXT.ANSI_window.size_8000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=8000
+q1440.awvalue.SendMessageA.WM_GETTEXT.ANSI_window.size_4000.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=FA0
+q1440.awvalue.SendMessageA.WM_GETTEXT.ANSI_window.size_4000.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=FA0
+q1440.awvalue.GetWindowTextA.ANSI_window.size_minus_1.2_characters	OK	0	kept	text_length=0 bytes_written=1 starts= procedure_saw_wParam=FFFFFFFFFFFFFFFF
+q1440.awvalue.GetWindowTextA.ANSI_window.size_minus_1.3000_characters	OK	0	kept	text_length=0 bytes_written=1 starts= procedure_saw_wParam=FFFFFFFFFFFFFFFF
+q1440.awvalue.GetWindowTextA.ANSI_window.size_INT_MAX.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=7FFFFFFF
+q1440.awvalue.GetWindowTextA.ANSI_window.size_INT_MAX.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=7FFFFFFF
+q1440.awvalue.GetWindowTextA.ANSI_window.size_40000000h.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=40000000
+q1440.awvalue.GetWindowTextA.ANSI_window.size_40000000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=40000000
+q1440.awvalue.GetWindowTextA.ANSI_window.size_3FFFFFFFh.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=3FFFFFFF
+q1440.awvalue.GetWindowTextA.ANSI_window.size_3FFFFFFFh.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=3FFFFFFF
+q1440.awvalue.GetWindowTextA.ANSI_window.size_1000000h.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=1000000
+q1440.awvalue.GetWindowTextA.ANSI_window.size_1000000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=1000000
+q1440.awvalue.GetWindowTextA.ANSI_window.size_10000h.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=10000
+q1440.awvalue.GetWindowTextA.ANSI_window.size_10000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=10000
+q1440.awvalue.GetWindowTextA.ANSI_window.size_FFFFh.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=FFFF
+q1440.awvalue.GetWindowTextA.ANSI_window.size_FFFFh.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=FFFF
+q1440.awvalue.GetWindowTextA.ANSI_window.size_8000h.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=8000
+q1440.awvalue.GetWindowTextA.ANSI_window.size_8000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=8000
+q1440.awvalue.GetWindowTextA.ANSI_window.size_4000.2_characters	OK	2	kept	text_length=2 bytes_written=3 starts=80 78  procedure_saw_wParam=FA0
+q1440.awvalue.GetWindowTextA.ANSI_window.size_4000.3000_characters	OK	3000	kept	text_length=3000 bytes_written=3001 starts=61 62 63 64 65 66 67 68  procedure_saw_wParam=FA0
+q1440.awvalue.SendMessageW.WM_GETTEXT.ANSI_window.size_minus_1.2_characters	OK	0	0	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageW.WM_GETTEXT.ANSI_window.size_minus_1.3000_characters	OK	0	0	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageW.WM_GETTEXT.ANSI_window.size_INT_MAX.2_characters	OK	0	0	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageW.WM_GETTEXT.ANSI_window.size_INT_MAX.3000_characters	OK	0	0	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageW.WM_GETTEXT.ANSI_window.size_40000000h.2_characters	OK	0	0	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageW.WM_GETTEXT.ANSI_window.size_40000000h.3000_characters	OK	0	0	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageW.WM_GETTEXT.ANSI_window.size_3FFFFFFFh.2_characters	OK	0	kept	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageW.WM_GETTEXT.ANSI_window.size_3FFFFFFFh.3000_characters	OK	0	kept	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageW.WM_GETTEXT.ANSI_window.size_1000000h.2_characters	OK	0	kept	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageW.WM_GETTEXT.ANSI_window.size_1000000h.3000_characters	OK	0	kept	text_length=-1 bytes_written=0 starts=- procedure_saw_wParam=1234
+q1440.awvalue.SendMessageW.WM_GETTEXT.ANSI_window.size_10000h.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=20000
+q1440.awvalue.SendMessageW.WM_GETTEXT.ANSI_window.size_10000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=20000
+q1440.awvalue.SendMessageW.WM_GETTEXT.ANSI_window.size_FFFFh.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=1FFFE
+q1440.awvalue.SendMessageW.WM_GETTEXT.ANSI_window.size_FFFFh.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=1FFFE
+q1440.awvalue.SendMessageW.WM_GETTEXT.ANSI_window.size_8000h.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=10000
+q1440.awvalue.SendMessageW.WM_GETTEXT.ANSI_window.size_8000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=10000
+q1440.awvalue.SendMessageW.WM_GETTEXT.ANSI_window.size_4000.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=1F40
+q1440.awvalue.SendMessageW.WM_GETTEXT.ANSI_window.size_4000.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=1F40
+q1440.awvalue.GetWindowTextW.ANSI_window.size_minus_1.2_characters	OK	0	0	text_length=0 bytes_written=2 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextW.ANSI_window.size_minus_1.3000_characters	OK	0	0	text_length=0 bytes_written=2 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextW.ANSI_window.size_INT_MAX.2_characters	OK	0	0	text_length=0 bytes_written=2 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextW.ANSI_window.size_INT_MAX.3000_characters	OK	0	0	text_length=0 bytes_written=2 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextW.ANSI_window.size_40000000h.2_characters	OK	0	0	text_length=0 bytes_written=2 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextW.ANSI_window.size_40000000h.3000_characters	OK	0	0	text_length=0 bytes_written=2 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextW.ANSI_window.size_3FFFFFFFh.2_characters	OK	0	kept	text_length=0 bytes_written=2 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextW.ANSI_window.size_3FFFFFFFh.3000_characters	OK	0	kept	text_length=0 bytes_written=2 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextW.ANSI_window.size_1000000h.2_characters	OK	0	kept	text_length=0 bytes_written=2 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextW.ANSI_window.size_1000000h.3000_characters	OK	0	kept	text_length=0 bytes_written=2 starts= procedure_saw_wParam=1234
+q1440.awvalue.GetWindowTextW.ANSI_window.size_10000h.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=20000
+q1440.awvalue.GetWindowTextW.ANSI_window.size_10000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=20000
+q1440.awvalue.GetWindowTextW.ANSI_window.size_FFFFh.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=1FFFE
+q1440.awvalue.GetWindowTextW.ANSI_window.size_FFFFh.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=1FFFE
+q1440.awvalue.GetWindowTextW.ANSI_window.size_8000h.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=10000
+q1440.awvalue.GetWindowTextW.ANSI_window.size_8000h.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=10000
+q1440.awvalue.GetWindowTextW.ANSI_window.size_4000.2_characters	OK	2	kept	text_length=2 bytes_written=6 starts=20AC 0078  procedure_saw_wParam=1F40
+q1440.awvalue.GetWindowTextW.ANSI_window.size_4000.3000_characters	OK	3000	kept	text_length=3000 bytes_written=6002 starts=0061 0062 0063 0064 0065 0066 0067 0068  procedure_saw_wParam=1F40
+q1440.awvalue.EM_GETLINE.Unicode_edit.SendMessageA.size_FFFF	OK	2	0	buffer=80 78 
+q1440.awvalue.EM_GETLINE.Unicode_edit.SendMessageA.size_8001	OK	2	0	buffer=80 78 
+q1440.awvalue.EM_GETLINE.Unicode_edit.SendMessageA.size_8000	OK	2	0	buffer=80 78 
+q1440.awvalue.EM_GETLINE.Unicode_edit.SendMessageA.size_7FFF	OK	2	0	buffer=80 78 
+q1440.awvalue.EM_GETLINE.Unicode_edit.SendMessageA.size_4001	OK	2	0	buffer=80 78 
+q1440.awvalue.EM_GETLINE.Unicode_edit.SendMessageA.size_4000	OK	2	0	buffer=80 78 
+q1440.awvalue.EM_GETLINE.Unicode_edit.SendMessageA.size_0040	OK	2	0	buffer=80 78 
+q1440.awvalue.EM_GETLINE.Unicode_edit.SendMessageA.size_0002	OK	2	0	buffer=80 78 
+q1440.awvalue.EM_GETLINE.Unicode_edit.SendMessageW.size_FFFF	OK	2	0	buffer=20AC 0078 
+q1440.awvalue.EM_GETLINE.Unicode_edit.SendMessageW.size_8001	OK	2	0	buffer=20AC 0078 
+q1440.awvalue.EM_GETLINE.Unicode_edit.SendMessageW.size_8000	OK	2	0	buffer=20AC 0078 
+q1440.awvalue.EM_GETLINE.Unicode_edit.SendMessageW.size_7FFF	OK	2	0	buffer=20AC 0078 
+q1440.awvalue.EM_GETLINE.Unicode_edit.SendMessageW.size_4001	OK	2	0	buffer=20AC 0078 
+q1440.awvalue.EM_GETLINE.Unicode_edit.SendMessageW.size_4000	OK	2	0	buffer=20AC 0078 
+q1440.awvalue.EM_GETLINE.Unicode_edit.SendMessageW.size_0040	OK	2	0	buffer=20AC 0078 
+q1440.awvalue.EM_GETLINE.Unicode_edit.SendMessageW.size_0002	OK	2	0	buffer=20AC 0078 
+q1440.awvalue.EM_GETLINE.ANSI_edit.SendMessageA.size_FFFF	OK	2	0	buffer=80 78 
+q1440.awvalue.EM_GETLINE.ANSI_edit.SendMessageA.size_8001	OK	2	0	buffer=80 78 
+q1440.awvalue.EM_GETLINE.ANSI_edit.SendMessageA.size_8000	OK	2	0	buffer=80 78 
+q1440.awvalue.EM_GETLINE.ANSI_edit.SendMessageA.size_7FFF	OK	2	0	buffer=80 78 
+q1440.awvalue.EM_GETLINE.ANSI_edit.SendMessageA.size_4001	OK	2	0	buffer=80 78 
+q1440.awvalue.EM_GETLINE.ANSI_edit.SendMessageA.size_4000	OK	2	0	buffer=80 78 
+q1440.awvalue.EM_GETLINE.ANSI_edit.SendMessageA.size_0040	OK	2	0	buffer=80 78 
+q1440.awvalue.EM_GETLINE.ANSI_edit.SendMessageA.size_0002	OK	2	0	buffer=80 78 
+q1440.awvalue.EM_GETLINE.ANSI_edit.SendMessageW.size_FFFF	OK	2	0	buffer=20AC 0078 
+q1440.awvalue.EM_GETLINE.ANSI_edit.SendMessageW.size_8001	OK	1	0	buffer=20AC 
+q1440.awvalue.EM_GETLINE.ANSI_edit.SendMessageW.size_8000	OK	0	kept	buffer=
+q1440.awvalue.EM_GETLINE.ANSI_edit.SendMessageW.size_7FFF	OK	2	0	buffer=20AC 0078 
+q1440.awvalue.EM_GETLINE.ANSI_edit.SendMessageW.size_4001	OK	2	0	buffer=20AC 0078 
+q1440.awvalue.EM_GETLINE.ANSI_edit.SendMessageW.size_4000	OK	2	0	buffer=20AC 0078 
+q1440.awvalue.EM_GETLINE.ANSI_edit.SendMessageW.size_0040	OK	2	0	buffer=20AC 0078 
+q1440.awvalue.EM_GETLINE.ANSI_edit.SendMessageW.size_0002	OK	2	0	buffer=20AC 0078 
+q1440.awvalue.DefWindowProcA_address.CallWindowProcA.WM_SETTEXT.window_of_that_kind	OK	1	kept	text=20AC 0078 
+q1440.awvalue.DefWindowProcA_address.CallWindowProcW.WM_SETTEXT.window_of_that_kind	OK	1	kept	text=00AC 0020 0078 
+q1440.awvalue.DefWindowProcW_address.CallWindowProcA.WM_SETTEXT.window_of_that_kind	OK	1	kept	text=003F 
+q1440.awvalue.DefWindowProcW_address.CallWindowProcW.WM_SETTEXT.window_of_that_kind	OK	1	kept	text=20AC 0078 
+q1440.awvalue.DefMDIChildProcA_address.CallWindowProcA.WM_SETTEXT.window_of_that_kind	OK	1	1445	text=20AC 0078 
+q1440.awvalue.DefMDIChildProcA_address.CallWindowProcW.WM_SETTEXT.window_of_that_kind	OK	1	1445	text=00AC 0020 0078 
+q1440.awvalue.DefMDIChildProcW_address.CallWindowProcA.WM_SETTEXT.window_of_that_kind	OK	1	1445	text=003F 
+q1440.awvalue.DefMDIChildProcW_address.CallWindowProcW.WM_SETTEXT.window_of_that_kind	OK	1	1445	text=20AC 0078 
+q1440.awvalue.WM_GETDLGCODE.a_WM_CHAR_from_SendMessageW_to_an_ANSI_procedure	OK	0	kept	the_procedure_saw_message=102 wParam=20AC afterwards=20AC
+q1440.awvalue.WM_GETDLGCODE.a_WM_CHAR_from_SendMessageA_to_an_ANSI_procedure	OK	0	kept	the_procedure_saw_message=102 wParam=80 afterwards=80
+q1440.awvalue.WM_GETDLGCODE.a_WM_CHAR_from_SendMessageW_without_a_subclass_to_an_ANSI_procedure	OK	256	kept	the_procedure_saw_message=0 wParam=0 afterwards=20AC
+q1440.awvalue.RegisterClassA.lpfnWndProc_is_a_procedure_handle	OK	1	kept	handle_kind=a_handle GetClassInfoA=the_W_procedure W=a_handle window: unicode=0 GetWindowLongPtrA=the_W_procedure W=a_handle GetClassLongPtrA=the_W_procedure W=a_handle SetWindowTextW: calls=1 procedure_got=7880 |
+q1440.awvalue.RegisterClassW.lpfnWndProc_is_a_procedure_handle	OK	1	kept	handle_kind=a_handle GetClassInfoA=a_handle W=the_A_procedure window: unicode=1 GetWindowLongPtrA=a_handle W=the_A_procedure GetClassLongPtrA=a_handle W=the_A_procedure SetWindowTextW: calls=1 procedure_got=|AC 20 78 
+q1440.awvalue.RegisterClassA.lpfnWndProc_is_FFFF0FFF	OK	1	kept	handle_kind=a_handle GetClassInfoA=a_handle W=a_handle 
+q1440.awvalue.RegisterClassW.lpfnWndProc_is_FFFF0FFF	OK	1	kept	handle_kind=a_handle GetClassInfoA=a_handle W=a_handle 
+q1440.awvalue.CreateWindowExA.RichEdit20W.riched20_not_loaded	OK	0	1407	riched20_loaded=0 unicode=-1
+q1440.awvalue.CreateWindowExW.RichEdit20W.riched20_not_loaded	OK	0	1407	riched20_loaded=0 unicode=-1
+q1440.awvalue.CreateWindowExA.RichEdit20A.riched20_not_loaded	OK	0	1407	riched20_loaded=0 unicode=-1
+q1440.awvalue.CreateWindowExW.RichEdit20A.riched20_not_loaded	OK	0	1407	riched20_loaded=0 unicode=-1
+q1440.awvalue.end	INFO	-	-	starts=5

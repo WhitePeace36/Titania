@@ -1,0 +1,73 @@
+#oracle v2 suite=q1440read2 ptr=4 groups=3
+q1440.lookup.WSALookupServiceNextW.a_name.result_PAGE_NOACCESS_length_enough	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=EXC:C0000005 length afterwards=kept(8192) | the next good call=-1/10110 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextW.a_name.result_PAGE_READONLY_length_enough	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=EXC:C0000005 length afterwards=kept(8192) | the next good call=-1/10110 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextW.a_name.result_1000h_length_enough	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=EXC:C0000005 length afterwards=kept(8192) | the next good call=-1/10110 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextW.a_name.one_byte_too_short	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10014 length afterwards=needed | the next good call=0/0 name=given addresses=1 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextW.a_name.length_0	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10014 length afterwards=needed | the next good call=0/0 name=given addresses=1 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextW.a_name.length_at_1000h	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=EXC:C0000005 length afterwards=- | the next good call=0/0 name=given addresses=1 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextW.a_name.read_only_length_that_is_too_short	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=EXC:C0000005 length afterwards=kept(8) | the next good call=0/0 name=given addresses=1 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextW.a_name.read_only_length_that_is_enough	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=EXC:C0000005 length afterwards=kept(8192) | the next good call=0/0 name=given addresses=1 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextW.a_name.length_at_1000h_closed_handle	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/6 length afterwards=-
+q1440.lookup.WSALookupServiceNextW.a_name.result_NULL_length_0	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10014 length afterwards=needed | the next good call=0/0 name=given addresses=1 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextW.a_name.result_NULL_length_enough	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10014 length afterwards=kept(8192) | the next good call=0/0 name=given addresses=1 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextW.a_name.only_the_last_page_of_the_result_is_bad	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=EXC:C0000005 length afterwards=kept(8192) | the next good call=-1/10110 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextW.a_name.handle_1440h	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10014 length afterwards=kept(8192) | the next good call=0/0 name=given addresses=1 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextW.an_address.result_PAGE_NOACCESS_length_enough	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=EXC:C0000005 length afterwards=kept(8192) | the next good call=-1/10110 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextW.an_address.one_byte_too_short	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10014 length afterwards=needed | the next good call=0/0 name=given addresses=1 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextW.an_address.length_at_1000h	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=EXC:C0000005 length afterwards=- | the next good call=0/0 name=given addresses=1 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextA.a_name.result_PAGE_NOACCESS_length_enough	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10022 length afterwards=kept(8192) | the next good call=-1/10110 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextA.a_name.result_PAGE_READONLY_length_enough	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10022 length afterwards=kept(8192) | the next good call=-1/10110 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextA.a_name.result_1000h_length_enough	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10022 length afterwards=kept(8192) | the next good call=-1/10110 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextA.a_name.one_byte_too_short	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=0/0 length afterwards=needed-1 | the next good call=-1/10110 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextA.a_name.length_0	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10014 length afterwards=needed | the next good call=0/0 name=given addresses=1 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextA.a_name.length_at_1000h	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10022 length afterwards=- | the next good call=0/0 name=given addresses=1 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextA.a_name.read_only_length_that_is_too_short	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10022 length afterwards=kept(8) | the next good call=0/0 name=given addresses=1 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextA.a_name.read_only_length_that_is_enough	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=0/0 length afterwards=kept(8192) | the next good call=-1/10110 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextA.a_name.length_at_1000h_closed_handle	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10022 length afterwards=-
+q1440.lookup.WSALookupServiceNextA.a_name.result_NULL_length_0	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10014 length afterwards=needed | the next good call=0/0 name=given addresses=1 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextA.a_name.result_NULL_length_enough	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10022 length afterwards=kept(8192) | the next good call=-1/10110 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextA.a_name.only_the_last_page_of_the_result_is_bad	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10022 length afterwards=kept(8192) | the next good call=-1/10110 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextA.a_name.handle_1440h	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10014 length afterwards=other | the next good call=0/0 name=given addresses=1 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextA.an_address.result_PAGE_NOACCESS_length_enough	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10022 length afterwards=kept(8192) | the next good call=-1/10110 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextA.an_address.one_byte_too_short	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=0/0 length afterwards=needed-1 | the next good call=-1/10110 the one after=-1/10110
+q1440.lookup.WSALookupServiceNextA.an_address.length_at_1000h	OK	0x00000000	-	length 0 in another query=-1/10014 needs=more_than_the_structure | the call=-1/10022 length afterwards=- | the next good call=0/0 name=given addresses=1 the one after=-1/10110
+q1440.lookup.end	INFO	-	-	starts=1
+q1440.rpc.RpcEpResolveBinding.ncalrpc.no_endpoint.interface_at_1000h	TIMEOUT	-	-	-
+q1440.rpc.RpcEpResolveBinding.ncalrpc.no_endpoint.interface_PAGE_NOACCESS	TIMEOUT	-	-	-
+q1440.rpc.end	TIMEOUT	-	-	the group's time is over
+q1440.others.SymFromAddr.displacement_1000h	OK	0x00000000	-	SymInitialize=1 a good one=1 displacement=0 name=NtClose | call=00000000/3221225477
+q1440.others.SymFromAddrW.displacement_1000h	OK	0x00000000	-	SymInitialize=1 a good one=1 displacement=0 name=NtClose | call=00000000/3221225477
+q1440.others.SymFromAddr.symbol_1000h	OK	0x00000000	-	SymInitialize=1 a good one=1 displacement=0 name=NtClose | call=EXC:C0000005
+q1440.others.SymFromAddrW.symbol_1000h	OK	0x00000000	-	SymInitialize=1 a good one=1 displacement=0 name=NtClose | call=EXC:C0000005
+q1440.others.SymFromIndex.symbol_1000h	OK	0x00000000	-	SymInitialize=1 a good one=1 displacement=0 name=NtClose | call=00000000/126
+q1440.others.SymFromIndexW.symbol_1000h	OK	0x00000000	-	SymInitialize=1 a good one=1 displacement=0 name=NtClose | call=00000000/126
+q1440.others.SymFromAddr.name_room_is_not_there	OK	0x00000000	-	SymInitialize=1 a good one=1 displacement=0 name=NtClose | call=00000001/0 NameLen=7
+q1440.others.SymFromAddrW.name_room_is_not_there	OK	0x00000000	-	SymInitialize=1 a good one=1 displacement=0 name=NtClose | call=EXC:C0000005 NameLen=7
+q1440.others.SymFromName.name_1000h	OK	0x00000000	-	SymInitialize=1 a good one=1 displacement=0 name=NtClose | call=EXC:C0000005
+q1440.others.SymFromAddr.good	OK	0x00000000	-	SymInitialize=1 a good one=1 displacement=0 name=NtClose | call=00000001/0 displacement=1
+q1440.others.EnableTrace.GUID_1000h	OK	0x00000000	-	StartTraceW=0 call=EXC:C0000005 a good one=00000000 stop=0
+q1440.others.EnableTraceEx2.GUID_1000h	OK	0x00000000	-	StartTraceW=0 call=EXC:C0000005 a good one=00000000 stop=0
+q1440.others.EnableTraceEx2.parameters_1000h	OK	0x00000000	-	StartTraceW=0 call=EXC:C0000005 a good one=00000000 stop=0
+q1440.others.EnableTrace.GUID_NULL	OK	0x00000000	-	StartTraceW=0 call=00000057/87 a good one=00000000 stop=0
+q1440.others.EnableTraceEx2.GUID_NULL	OK	0x00000000	-	StartTraceW=0 call=00000057/87 a good one=00000000 stop=0
+q1440.others.IShellLinkA.GetArguments.1000h	OK	0x00000000	-	create=00000000 SetArguments=00000000 call=EXC:C0000005 GetArguments afterwards=00000000 "/q1440 arguments"
+q1440.others.IShellLinkW.GetArguments.1000h	OK	0x00000000	-	create=00000000 SetArguments=00000000 call=EXC:C0000005 GetArguments afterwards=00000000 "/q1440 arguments"
+q1440.others.IPersistFile.Save.1000h	OK	0x00000000	-	create=00000000 SetArguments=00000000 call=EXC:C0000005 GetArguments afterwards=00000000 "/q1440 arguments"
+q1440.others.IPersistFile.Load.1000h	OK	0x00000000	-	create=00000000 SetArguments=00000000 call=EXC:C0000005 GetArguments afterwards=00000000 ""
+q1440.others.IShellLinkA.SetArguments.1000h	OK	0x00000000	-	create=00000000 SetArguments=00000000 call=EXC:C0000005 GetArguments afterwards=00000000 "/q1440 arguments"
+q1440.others.IShellLinkW.SetArguments.1000h	OK	0x00000000	-	create=00000000 SetArguments=00000000 call=EXC:C0000005 GetArguments afterwards=00000000 "/q1440 arguments"
+q1440.others.IShellLinkA.GetPath.1000h	OK	0x00000000	-	create=00000000 SetArguments=00000000 call=EXC:C0000005 GetArguments afterwards=00000000 "/q1440 arguments"
+q1440.others.IPersistFile.GetCurFile.1000h	OK	0x00000000	-	create=00000000 SetArguments=00000000 call=EXC:C0000005 GetArguments afterwards=00000000 "/q1440 arguments"
+q1440.others.IShellLinkA.GetArguments.two_bytes_before_a_bad_page	OK	0x00000000	-	create=00000000 SetArguments=00000000 call=EXC:C0000005 GetArguments afterwards=00000000 "/q1440 arguments"
+q1440.others.EnumPrinterDataExW.key_1000h	OK	0x00000000	-	printers=some SetPrinterDataExW=5 call=EXC:C0000005 a good one=00000002 values=0
+q1440.others.EnumPrinterDataExW.values_1000h	OK	0x00000000	-	printers=some SetPrinterDataExW=5 call=EXC:C0000005 a good one=00000002 values=0
+q1440.others.GetPrinterDataExW.value_name_1000h	OK	0x00000000	-	printers=some SetPrinterDataExW=5 call=EXC:C0000005 a good one=00000002 values=0
+q1440.others.EnumPrinterDataExW.needed_1000h	OK	0x00000000	-	printers=some SetPrinterDataExW=5 call=EXC:C0000005 a good one=00000002 values=0
+q1440.others.NdrDllGetClassObject.list_1000h	OK	0x00000000	-	 call=EXC:C0000005 object=NULL factory_table=0 a good one afterwards=00000000 object=the_factory
+q1440.others.NdrDllGetClassObject.second_entry_1000h	OK	0x00000000	-	 call=EXC:C0000005 object=NULL factory_table=0 a good one afterwards=00000000 object=the_factory
+q1440.others.NdrDllGetClassObject.list_of_stubs_1000h	OK	0x00000000	-	 call=EXC:C0000005 object=NULL factory_table=0 a good one afterwards=00000000 object=the_factory
+q1440.others.NdrDllGetClassObject.stub_1000h	OK	0x00000000	-	 call=EXC:C0000005 object=NULL factory_table=0 a good one afterwards=00000000 object=the_factory
+q1440.others.NdrDllGetClassObject.proxy_1000h	OK	0x00000000	-	 call=EXC:C0000005 object=NULL factory_table=0 a good one afterwards=00000000 object=the_factory
+q1440.others.NdrDllGetClassObject.good	OK	0x00000000	-	 call=00000000/5 object=the_factory factory_table=set a good one afterwards=00000000 object=the_factory
+q1440.others.NdrDllGetClassObject.result_1000h	OK	0x00000000	-	 call=EXC:C0000005 object=NULL factory_table=set a good one afterwards=00000000 object=the_factory
+q1440.others.end	INFO	-	-	starts=31

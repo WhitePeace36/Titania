@@ -1,0 +1,93 @@
+#oracle v2 suite=q1440exc2 ptr=8 groups=4
+q1440.unwind.P.body.jmp_C_behind_a_call	OK	0x00000000	-	Rip=word_7_of_the_stack Rsp=+8 words Rbx=word_6_of_the_stack Rsi=kept frame=+0
+q1440.unwind.C.jmp_P_behind_a_call	OK	0x00000000	-	Rip=word_7_of_the_stack Rsp=+8 words Rbx=word_6_of_the_stack Rsi=word_4_of_the_stack frame=+0
+q1440.unwind.P.after_the_epilogue.jmp_P	OK	0x00000000	-	Rip=word_7_of_the_stack Rsp=+8 words Rbx=kept Rsi=kept frame=+7
+q1440.unwind.P.after_the_epilogue.jmp_Q	OK	0x00000000	-	Rip=word_7_of_the_stack Rsp=+8 words Rbx=kept Rsi=kept frame=+7
+q1440.unwind.C.after_the_epilogue.jmp_P	OK	0x00000000	-	Rip=word_7_of_the_stack Rsp=+8 words Rbx=kept Rsi=kept frame=+7
+q1440.unwind.C.after_the_epilogue.jmp_Q	OK	0x00000000	-	Rip=word_7_of_the_stack Rsp=+8 words Rbx=kept Rsi=kept frame=+7
+q1440.unwind.P.body.jmp_inside_P	OK	0x00000000	-	Rip=word_7_of_the_stack Rsp=+8 words Rbx=word_6_of_the_stack Rsi=kept frame=+0
+q1440.unwind.P.epilogue.add_rsp.then_jmp_P	OK	0x00000000	-	Rip=word_7_of_the_stack Rsp=+8 words Rbx=word_6_of_the_stack Rsi=kept frame=+0
+q1440.unwind.P.epilogue.pop_rbx.then_jmp_P	OK	0x00000000	-	Rip=word_7_of_the_stack Rsp=+8 words Rbx=word_6_of_the_stack Rsi=kept frame=+6
+q1440.unwind.P.epilogue.add_rsp.then_jmp_Q	OK	0x00000000	-	Rip=word_7_of_the_stack Rsp=+8 words Rbx=word_6_of_the_stack Rsi=kept frame=+0
+q1440.unwind.P.epilogue.pop_rbx.then_jmp_Q	OK	0x00000000	-	Rip=word_7_of_the_stack Rsp=+8 words Rbx=word_6_of_the_stack Rsi=kept frame=+6
+q1440.unwind.P.epilogue.add_rsp.then_ret	OK	0x00000000	-	Rip=word_7_of_the_stack Rsp=+8 words Rbx=word_6_of_the_stack Rsi=kept frame=+0
+q1440.unwind.C.epilogue.add_rsp.then_jmp_P	OK	0x00000000	-	Rip=word_7_of_the_stack Rsp=+8 words Rbx=word_6_of_the_stack Rsi=kept frame=+0
+q1440.unwind.C.epilogue.pop_rbx.then_jmp_P	OK	0x00000000	-	Rip=word_7_of_the_stack Rsp=+8 words Rbx=word_6_of_the_stack Rsi=kept frame=+6
+q1440.unwind.C.first_byte	OK	0x00000000	-	Rip=word_7_of_the_stack Rsp=+8 words Rbx=word_6_of_the_stack Rsi=kept frame=+0
+q1440.unwind.P.first_byte	OK	0x00000000	-	Rip=word_7_of_the_stack Rsp=+8 words Rbx=kept Rsi=kept frame=+7
+q1440.unwind.P.behind_push_rbx	OK	0x00000000	-	Rip=word_7_of_the_stack Rsp=+8 words Rbx=word_6_of_the_stack Rsi=kept frame=+6
+q1440.unwind.raise.in_the_callee_of_P_before_jmp_C	OK	0x00000000	-	 [handler of H: code=E0001440 flags=80 hits=1]
+q1440.unwind.raise.in_the_callee_of_C_before_jmp_P	OK	0x00000000	-	 [handler of H: code=E0001440 flags=80 hits=1]
+q1440.unwind.raise.in_neither	OK	0x00000000	-	 returned handler called 0 times
+q1440.unwind.raise.in_a_function_called_by_H_itself	OK	0x00000000	-	 [handler of H: code=E0001440 flags=80 hits=1]
+q1440.unwind.end	INFO	-	-	starts=5
+q1440.walk.SymInitialize_without_modules.from_the_callee_of_P	OK	0x00000000	-	 SymFunctionTableAccess64(P)=NULL SymGetModuleBase64(P)=0; program elsewhere program elsewhere elsewhere end/487
+q1440.walk.SymInitialize_without_modules.from_the_callee_of_C	OK	0x00000000	-	 SymFunctionTableAccess64(P)=NULL SymGetModuleBase64(P)=0; program elsewhere program elsewhere elsewhere end/487
+q1440.walk.SymInitialize_with_modules.from_the_callee_of_P	OK	0x00000000	-	 SymFunctionTableAccess64(P)=NULL SymGetModuleBase64(P)=0; program P+17 elsewhere program kernel32 ntdll end/0
+q1440.walk.SymInitialize_with_modules.from_the_callee_of_C	OK	0x00000000	-	 SymFunctionTableAccess64(P)=NULL SymGetModuleBase64(P)=0; program C+17 elsewhere program kernel32 ntdll end/0
+q1440.walk.SymInitialize_without_modules.no_callbacks.from_the_callee_of_P	OK	0x00000000	-	 SymFunctionTableAccess64(P)=NULL SymGetModuleBase64(P)=0; program elsewhere program elsewhere elsewhere end/487
+q1440.walk.SymInitialize_without_modules.no_callbacks.from_the_callee_of_C	OK	0x00000000	-	 SymFunctionTableAccess64(P)=NULL SymGetModuleBase64(P)=0; program elsewhere program elsewhere elsewhere end/487
+q1440.walk.SymInitialize_with_modules.no_callbacks.from_the_callee_of_P	OK	0x00000000	-	 SymFunctionTableAccess64(P)=NULL SymGetModuleBase64(P)=0; program P+17 elsewhere program kernel32 ntdll end/0
+q1440.walk.SymInitialize_with_modules.no_callbacks.from_the_callee_of_C	OK	0x00000000	-	 SymFunctionTableAccess64(P)=NULL SymGetModuleBase64(P)=0; program C+17 elsewhere program kernel32 ntdll end/0
+q1440.walk.SymInitialize_without_modules.own_callbacks.from_the_callee_of_P	OK	0x00000000	-	 SymFunctionTableAccess64(P)=NULL SymGetModuleBase64(P)=0; program P+17 H+16 program kernel32 ntdll end/0
+q1440.walk.SymInitialize_without_modules.own_callbacks.from_the_callee_of_C	OK	0x00000000	-	 SymFunctionTableAccess64(P)=NULL SymGetModuleBase64(P)=0; program C+17 H+16 program kernel32 ntdll end/0
+q1440.walk.SymInitialize_with_modules.own_callbacks.from_the_callee_of_P	OK	0x00000000	-	 SymFunctionTableAccess64(P)=NULL SymGetModuleBase64(P)=0; program P+17 H+16 program kernel32 ntdll end/0
+q1440.walk.SymInitialize_with_modules.own_callbacks.from_the_callee_of_C	OK	0x00000000	-	 SymFunctionTableAccess64(P)=NULL SymGetModuleBase64(P)=0; program C+17 H+16 program kernel32 ntdll end/0
+q1440.walk.end	INFO	-	-	starts=13
+q1440.insn.processor	OK	0x00000000	-	AVX2=1 AVX512F=1 enabled features=8E7
+q1440.insn.denormal.mulss.all_unmasked	OK	0x00000000	-	(code at +32) code=C0000090 flags=0 parameters=2 0 2 address=+40 ip=+40 mxcsr=2
+q1440.insn.denormal.mulss.only_denormal_unmasked	OK	0x00000000	-	(code at +32) code=C0000090 flags=0 parameters=2 0 1E82 address=+40 ip=+40 mxcsr=1E82
+q1440.insn.denormal.mulsd.all_unmasked	OK	0x00000000	-	(code at +32) code=C0000090 flags=0 parameters=2 0 2 address=+40 ip=+40 mxcsr=2
+q1440.insn.denormal.fmul.all_unmasked	OK	0x00000000	-	(code at +32) code=C0000090 flags=0 parameters=1 0 address=+41 ip=+41 x87 status=B882 control=340
+q1440.insn.denormal.fmul.only_denormal_unmasked	OK	0x00000000	-	(code at +32) code=C0000090 flags=0 parameters=1 0 address=+41 ip=+41 x87 status=B882 control=37D
+q1440.insn.denormal.fld	OK	0x00000000	-	(code at +32) code=C0000090 flags=0 parameters=1 0 address=+38 ip=+38 x87 status=B882 control=340
+q1440.insn.zero_divide.divss	OK	0x00000000	-	(code at +32) code=C000008E flags=0 parameters=2 0 4 address=+43 ip=+43 mxcsr=4
+q1440.insn.zero_divide.fdiv_fwait	OK	0x00000000	-	(code at +32) code=C000008E flags=0 parameters=1 0 address=+41 ip=+41 x87 status=B884 control=340
+q1440.insn.zero_divide.fdiv_nop_nop_fwait	OK	0x00000000	-	(code at +32) code=C000008E flags=0 parameters=1 0 address=+43 ip=+43 x87 status=B884 control=340
+q1440.insn.zero_divide.fdiv_nop_fld1	OK	0x00000000	-	(code at +32) code=C000008E flags=0 parameters=1 0 address=+42 ip=+42 x87 status=B884 control=340
+q1440.insn.invalid.fldz_fdiv_fwait	OK	0x00000000	-	(code at +32) code=C0000090 flags=0 parameters=1 0 address=+40 ip=+40 x87 status=B881 control=340
+q1440.insn.lock_ud2	OK	0x00000000	-	(code at +32) code=C000001D flags=0 parameters=0 address=+32 ip=+32
+q1440.insn.lock_nop	OK	0x00000000	-	(code at +32) code=C000001D flags=0 parameters=0 address=+32 ip=+32
+q1440.insn.lock_mov_eax_eax	OK	0x00000000	-	(code at +32) code=C000001D flags=0 parameters=0 address=+32 ip=+32
+q1440.insn.lock_add_eax_eax	OK	0x00000000	-	(code at +32) code=C000001D flags=0 parameters=0 address=+32 ip=+32
+q1440.insn.lock_pause	OK	0x00000000	-	(code at +32) code=C000001D flags=0 parameters=0 address=+32 ip=+32
+q1440.insn.int_3_two_bytes	OK	0x00000000	-	(code at +32) code=80000003 flags=0 parameters=1 0 address=+33 ip=+33
+q1440.insn.int3_one_byte	OK	0x00000000	-	(code at +32) code=80000003 flags=0 parameters=1 0 address=+32 ip=+32
+q1440.insn.ud2	OK	0x00000000	-	(code at +32) code=C000001D flags=0 parameters=0 address=+32 ip=+32
+q1440.insn.rdpmc	OK	0x00000000	-	(code at +32) code=C0000096 flags=0 parameters=0 address=+34 ip=+34
+q1440.insn.xgetbv_5	OK	0x00000000	-	(code at +32) code=C0000005 flags=0 parameters=2 0 FFFFFFFFFFFFFFFF address=+37 ip=+37
+q1440.insn.xgetbv_1	OK	0x00000000	-	(code at +32) no exception
+q1440.insn.xsetbv_0	OK	0x00000000	-	(code at +32) code=C0000005 flags=0 parameters=2 0 FFFFFFFFFFFFFFFF address=+38 ip=+38
+q1440.insn.int_80h	OK	0x00000000	-	(code at +32) code=C0000005 flags=0 parameters=2 0 FFFFFFFFFFFFFFFF address=+32 ip=+32
+q1440.insn.int_21h	OK	0x00000000	-	(code at +32) code=C0000005 flags=0 parameters=2 0 FFFFFFFFFFFFFFFF address=+32 ip=+32
+q1440.insn.read_FFFFF78000001000	OK	0x00000000	-	(code at +32) code=C0000005 flags=0 parameters=2 0 FFFFF78000001000 address=+32 ip=+32
+q1440.insn.read_FFFFF78000000000	OK	0x00000000	-	(code at +32) code=C0000005 flags=0 parameters=2 0 FFFFF78000000000 address=+32 ip=+32
+q1440.insn.read_FFFF800000000000	OK	0x00000000	-	(code at +32) code=C0000005 flags=0 parameters=2 0 FFFF800000000000 address=+32 ip=+32
+q1440.insn.read_not_canonical	OK	0x00000000	-	(code at +32) code=C0000005 flags=0 parameters=2 0 FFFFFFFFFFFFFFFF address=+32 ip=+32
+q1440.insn.write_FFFFF78000001000	OK	0x00000000	-	(code at +32) code=C0000005 flags=0 parameters=2 1 FFFFF78000001000 address=+32 ip=+32
+q1440.insn.read_7FFE1000	SKIP:the other architecture	-	-	-
+q1440.insn.read_C0000000	SKIP:the other architecture	-	-	-
+q1440.insn.context.upper_halves_empty	OK	0x00000000	-	(code at +32) code=C000001D flags=0 parameters=0 address=+35 ip=+35 ContextFlags=10005F CONTEXT_EX all=-1232/3416 legacy=-1232/1232 xstate=240/1944 mask=0 compaction=80000000000000E4
+q1440.insn.context.ymm0	OK	0x00000000	-	(code at +32) code=C000001D flags=0 parameters=0 address=+36 ip=+36 ContextFlags=10005F CONTEXT_EX all=-1232/3432 legacy=-1232/1232 xstate=240/1960 mask=4 compaction=80000000000000E4 afterwards=FFFFFFFF
+q1440.insn.context.zmm3	OK	0x00000000	-	(code at +32) code=C000001D flags=0 parameters=0 address=+43 ip=+43 ContextFlags=10005F CONTEXT_EX all=-1232/3432 legacy=-1232/1232 xstate=240/1960 mask=44 compaction=80000000000000E4 afterwards=00001440
+q1440.insn.context.zmm16_and_k1	OK	0x00000000	-	(code at +32) code=C000001D flags=0 parameters=0 address=+47 ip=+47 ContextFlags=10005F CONTEXT_EX all=-1232/3432 legacy=-1232/1232 xstate=240/1960 mask=A0 compaction=80000000000000E4 afterwards=14401440
+q1440.insn.end	INFO	-	-	starts=35
+q1440.exit.RaiseFailFastException.NULL_NULL_0	OK	0x00000000	-	exit code=C0000602
+q1440.exit.RaiseFailFastException.record_E0001234	OK	0x00000000	-	exit code=E0001234
+q1440.exit.RaiseFailFastException.record_E0001234.flag_1	OK	0x00000000	-	exit code=E0001234
+q1440.exit.RaiseFailFastException.NULL_NULL_1	OK	0x00000000	-	exit code=C0000602
+q1440.exit.RaiseFailFastException.context_only	OK	0x00000000	-	exit code=C0000602
+q1440.exit.RaiseFailFastException.record_and_context	OK	0x00000000	-	exit code=E0001234
+q1440.exit.RaiseFailFastException.record_with_code_0	OK	0x00000000	-	exit code=00000000
+q1440.exit.RaiseFailFastException.record_C0000005_noncontinuable	OK	0x00000000	-	exit code=C0000005
+q1440.exit.vectored_handler_always_faults.access_violation	OK	0x00000000	-	exit code=C0000005
+q1440.exit.vectored_handler_always_faults.RaiseException	OK	0x00000000	-	exit code=C0000005
+q1440.exit.stack_pointer_0.ud2	OK	0x00000000	-	exit code=C000001D
+q1440.exit.stack_pointer_0.int3	OK	0x00000000	-	exit code=80000003
+q1440.exit.stack_pointer_0.push	OK	0x00000000	-	exit code=C0000005
+q1440.exit.stack_pointer_0.read_of_0	OK	0x00000000	-	exit code=C0000005
+q1440.exit.control.TerminateProcess_C0000602	OK	0x00000000	-	exit code=C0000602
+q1440.exit.control.access_violation	OK	0x00000000	-	exit code=C0000005
+q1440.exit.RaiseFailFastException.record_1234h_not_readable	OK	0x00000000	-	exit code=C0000005
+q1440.exit.RaiseFailFastException.record_C06D007F	OK	0x00000000	-	exit code=C06D007F
+q1440.exit.end	INFO	-	-	starts=1

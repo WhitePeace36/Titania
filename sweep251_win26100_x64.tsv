@@ -1,0 +1,170 @@
+#oracle v2 suite=q1440handles3 ptr=8 groups=4
+q1440.lengths.process_class_51.length_0	OK	0xC0000004	-	ReturnLength=16 of_all=known buffer_untouched
+q1440.lengths.process_class_51.length_4	OK	0xC0000004	-	ReturnLength=16 of_all=known buffer_untouched
+q1440.lengths.process_class_51.length_8	OK	0xC0000004	-	ReturnLength=16 of_all=known buffer_untouched
+q1440.lengths.process_class_51.length_15	OK	0xC0000004	-	ReturnLength=16 of_all=known buffer_untouched
+q1440.lengths.process_class_51.length_16	OK	0xC0000004	-	ReturnLength=the_length_of_all of_all=known buffer_untouched
+q1440.lengths.process_class_51.length_20	OK	0xC0000004	-	ReturnLength=the_length_of_all of_all=known buffer_untouched
+q1440.lengths.process_class_51.length_35	OK	0xC0000004	-	ReturnLength=the_length_of_all of_all=known buffer_untouched
+q1440.lengths.process_class_51.length_36	OK	0xC0000004	-	ReturnLength=the_length_of_all of_all=known buffer_untouched
+q1440.lengths.process_class_51.length_40	OK	0xC0000004	-	ReturnLength=the_length_of_all of_all=known buffer_untouched
+q1440.lengths.process_class_51.length_55	OK	0xC0000004	-	ReturnLength=the_length_of_all of_all=known buffer_untouched
+q1440.lengths.process_class_51.length_56	OK	0xC0000004	-	ReturnLength=the_length_of_all of_all=known buffer_written
+q1440.lengths.process_class_51.length_64	OK	0xC0000004	-	ReturnLength=the_length_of_all of_all=known buffer_written
+q1440.lengths.process_class_51.length_1000	OK	0xC0000004	-	ReturnLength=the_length_of_all of_all=known buffer_written
+q1440.lengths.process_class_58.length_0	OK	0xC0000004	-	ReturnLength=untouched of_all=known buffer_untouched
+q1440.lengths.process_class_58.length_4	OK	0x00000000	-	ReturnLength=4 of_all=known buffer_written
+q1440.lengths.process_class_58.length_8	OK	0x00000000	-	ReturnLength=8 of_all=known buffer_written
+q1440.lengths.process_class_58.length_15	OK	0x00000000	-	ReturnLength=12 of_all=known buffer_written
+q1440.lengths.process_class_58.length_16	OK	0x00000000	-	ReturnLength=16 of_all=known buffer_written
+q1440.lengths.process_class_58.length_20	OK	0x00000000	-	ReturnLength=20 of_all=known buffer_written
+q1440.lengths.process_class_58.length_35	OK	0x00000000	-	ReturnLength=32 of_all=known buffer_written
+q1440.lengths.process_class_58.length_36	OK	0x00000000	-	ReturnLength=36 of_all=known buffer_written
+q1440.lengths.process_class_58.length_40	OK	0x00000000	-	ReturnLength=40 of_all=known buffer_written
+q1440.lengths.process_class_58.length_55	OK	0x00000000	-	ReturnLength=52 of_all=known buffer_written
+q1440.lengths.process_class_58.length_56	OK	0x00000000	-	ReturnLength=56 of_all=known buffer_written
+q1440.lengths.process_class_58.length_64	OK	0x00000000	-	ReturnLength=64 of_all=known buffer_written
+q1440.lengths.process_class_58.length_1000	OK	0x00000000	-	ReturnLength=the_length_of_all of_all=known buffer_written
+q1440.lengths.system_class_16.itself.length_0	OK	0xC0000004	-	ReturnLength=32 buffer_untouched
+q1440.lengths.system_class_16.itself.length_4	OK	0xC0000004	-	ReturnLength=32 buffer_untouched
+q1440.lengths.system_class_16.itself.length_8	OK	0xC0000004	-	ReturnLength=32 buffer_untouched
+q1440.lengths.system_class_16.itself.length_16	OK	0xC0000004	-	ReturnLength=32 buffer_untouched
+q1440.lengths.system_class_16.itself.length_24	OK	0xC0000004	-	ReturnLength=32 buffer_untouched
+q1440.lengths.system_class_16.itself.length_32	OK	0xC0000004	-	ReturnLength=a_long_list buffer_written
+q1440.lengths.system_class_16.itself.length_35	OK	0xC0000004	-	ReturnLength=a_long_list buffer_written
+q1440.lengths.system_class_16.itself.length_36	OK	0xC0000004	-	ReturnLength=a_long_list buffer_written
+q1440.lengths.system_class_16.itself.length_37	OK	0xC0000004	-	ReturnLength=a_long_list buffer_written
+q1440.lengths.system_class_16.itself.length_38	OK	0xC0000004	-	ReturnLength=a_long_list buffer_written
+q1440.lengths.system_class_16.itself.length_39	OK	0xC0000004	-	ReturnLength=a_long_list buffer_written
+q1440.lengths.system_class_16.itself.length_40	OK	0xC0000004	-	ReturnLength=a_long_list buffer_written
+q1440.lengths.system_class_16.itself.length_47	OK	0xC0000004	-	ReturnLength=a_long_list buffer_written
+q1440.lengths.system_class_16.itself.length_48	OK	0xC0000004	-	ReturnLength=a_long_list buffer_written
+q1440.lengths.system_class_16.itself.length_56	OK	0xC0000004	-	ReturnLength=a_long_list buffer_written
+q1440.lengths.system_class_16.itself.length_64	OK	0xC0000004	-	ReturnLength=a_long_list buffer_written
+q1440.lengths.system_class_16.itself.length_1000	OK	0xC0000004	-	ReturnLength=a_long_list buffer_written
+q1440.lengths.system_class_64.itself.length_0	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.itself.length_4	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.itself.length_8	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.itself.length_16	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.itself.length_24	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.itself.length_32	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.itself.length_35	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.itself.length_36	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.itself.length_37	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.itself.length_38	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.itself.length_39	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.itself.length_40	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.itself.length_47	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.itself.length_48	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.itself.length_56	OK	0xC0000004	-	ReturnLength=a_long_list buffer_written
+q1440.lengths.system_class_64.itself.length_64	OK	0xC0000004	-	ReturnLength=a_long_list buffer_written
+q1440.lengths.system_class_64.itself.length_1000	OK	0xC0000004	-	ReturnLength=a_long_list buffer_written
+q1440.lengths.system_class_16.low_integrity.length_0	OK	0xC0000004	-	ReturnLength=32 buffer_untouched
+q1440.lengths.system_class_16.low_integrity.length_4	OK	0xC0000004	-	ReturnLength=32 buffer_untouched
+q1440.lengths.system_class_16.low_integrity.length_8	OK	0xC0000004	-	ReturnLength=32 buffer_untouched
+q1440.lengths.system_class_16.low_integrity.length_16	OK	0xC0000004	-	ReturnLength=32 buffer_untouched
+q1440.lengths.system_class_16.low_integrity.length_24	OK	0xC0000004	-	ReturnLength=32 buffer_untouched
+q1440.lengths.system_class_16.low_integrity.length_32	OK	0xC0000022	-	ReturnLength=a_long_list buffer_untouched
+q1440.lengths.system_class_16.low_integrity.length_35	OK	0xC0000022	-	ReturnLength=a_long_list buffer_untouched
+q1440.lengths.system_class_16.low_integrity.length_36	OK	0xC0000022	-	ReturnLength=a_long_list buffer_untouched
+q1440.lengths.system_class_16.low_integrity.length_37	OK	0xC0000022	-	ReturnLength=a_long_list buffer_untouched
+q1440.lengths.system_class_16.low_integrity.length_38	OK	0xC0000022	-	ReturnLength=a_long_list buffer_untouched
+q1440.lengths.system_class_16.low_integrity.length_39	OK	0xC0000022	-	ReturnLength=a_long_list buffer_untouched
+q1440.lengths.system_class_16.low_integrity.length_40	OK	0xC0000022	-	ReturnLength=a_long_list buffer_untouched
+q1440.lengths.system_class_16.low_integrity.length_47	OK	0xC0000022	-	ReturnLength=a_long_list buffer_untouched
+q1440.lengths.system_class_16.low_integrity.length_48	OK	0xC0000022	-	ReturnLength=a_long_list buffer_untouched
+q1440.lengths.system_class_16.low_integrity.length_56	OK	0xC0000022	-	ReturnLength=a_long_list buffer_untouched
+q1440.lengths.system_class_16.low_integrity.length_64	OK	0xC0000022	-	ReturnLength=a_long_list buffer_untouched
+q1440.lengths.system_class_16.low_integrity.length_1000	OK	0xC0000022	-	ReturnLength=a_long_list buffer_untouched
+q1440.lengths.system_class_64.low_integrity.length_0	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.low_integrity.length_4	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.low_integrity.length_8	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.low_integrity.length_16	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.low_integrity.length_24	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.low_integrity.length_32	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.low_integrity.length_35	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.low_integrity.length_36	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.low_integrity.length_37	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.low_integrity.length_38	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.low_integrity.length_39	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.low_integrity.length_40	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.low_integrity.length_47	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.low_integrity.length_48	OK	0xC0000004	-	ReturnLength=56 buffer_untouched
+q1440.lengths.system_class_64.low_integrity.length_56	OK	0xC0000022	-	ReturnLength=a_long_list buffer_untouched
+q1440.lengths.system_class_64.low_integrity.length_64	OK	0xC0000022	-	ReturnLength=a_long_list buffer_untouched
+q1440.lengths.system_class_64.low_integrity.length_1000	OK	0xC0000022	-	ReturnLength=a_long_list buffer_untouched
+q1440.lengths.end	INFO	-	-	starts=1
+q1440.full.class_148.own_process	OK	0x00000000	-	name:length=164,maximum=168,at=threads_end+400 next=threads_end+568 bytes: 0 0 0 0 0 0 0 0 0 0 C 0 0 170 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 * 0 2C 0 21B 0 501 * 15 * * * 1F4 0 * * * * * * * * * * * *
+q1440.full.class_148.sleeping_child	OK	0x00000000	-	name:length=164,maximum=168,at=threads_end+400 next=last_0 bytes: 0 0 0 0 0 0 0 0 0 0 A 0 0 170 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+q1440.full.class_148.pid_4	OK	0x00000000	-	name:length=12,maximum=16,at=threads_end+384 next=threads_end+400 bytes: 0 0 0 0 0 0 0 0 0 0 * 0 2 170 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 * 0 0 0 1 0 101 * 12 0 * * * 0
+q1440.full.class_148.smss.exe	SKIP:not_in_the_list	-	-	-
+q1440.full.class_57.own_process	OK	0x00000000	-	name:length=38,maximum=40,at=threads_end+368 next=threads_end+408 bytes: 0 0 0 0 0 0 0 0 0 0 14 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 * 0 2C 0 21B 0 * * * * * * * * * 65
+q1440.full.class_57.sleeping_child	OK	0x00000000	-	name:length=38,maximum=40,at=threads_end+368 next=last_0 bytes: 0 0 0 0 0 0 0 0 0 0 A 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+q1440.full.class_57.pid_4	OK	0x00000000	-	name:length=12,maximum=16,at=threads_end+368 next=threads_end+384 bytes: 0 0 0 0 0 0 0 0 0 0 * 0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 * 0 0 0 1 0 * * * 0
+q1440.full.class_57.smss.exe	OK	0x00000000	-	name:length=16,maximum=24,at=threads_end+368 next=threads_end+392 bytes: 0 0 0 0 0 0 0 0 0 0 4DF 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 * 0 0 0 4 0 * * * * 0 0
+q1440.full.end	INFO	-	-	starts=1
+q1440.filtered.class_148.as_it_is	OK	0x00000000	-	administrator=1 ReturnLength=set buffer_written
+q1440.filtered.class_57.as_it_is	OK	0x00000000	-	administrator=1 ReturnLength=set buffer_written
+q1440.filtered.class_5.as_it_is	OK	0x00000000	-	administrator=1 ReturnLength=set buffer_written
+q1440.filtered.class_16.as_it_is	OK	0x00000000	-	administrator=1 ReturnLength=set buffer_written
+q1440.filtered.class_64.as_it_is	OK	0x00000000	-	administrator=1 ReturnLength=set buffer_written
+q1440.filtered.class_11.as_it_is	OK	0x00000000	-	administrator=1 ReturnLength=set buffer_written
+q1440.filtered.class_77.as_it_is	OK	0x00000000	-	administrator=1 ReturnLength=set buffer_written
+q1440.filtered.class_148.LUA_TOKEN	OK	0xC0000022	-	administrator=0 ReturnLength=0 buffer_untouched
+q1440.filtered.class_57.LUA_TOKEN	OK	0x00000000	-	administrator=0 ReturnLength=set buffer_written
+q1440.filtered.class_5.LUA_TOKEN	OK	0x00000000	-	administrator=0 ReturnLength=set buffer_written
+q1440.filtered.class_16.LUA_TOKEN	OK	0x00000000	-	administrator=0 ReturnLength=set buffer_written
+q1440.filtered.class_64.LUA_TOKEN	OK	0x00000000	-	administrator=0 ReturnLength=set buffer_written
+q1440.filtered.class_11.LUA_TOKEN	OK	0x00000000	-	administrator=0 ReturnLength=set buffer_written
+q1440.filtered.class_77.LUA_TOKEN	OK	0x00000000	-	administrator=0 ReturnLength=set buffer_written
+q1440.filtered.class_148.LUA_TOKEN.medium_integrity	OK	0xC0000022	-	administrator=0 ReturnLength=0 buffer_untouched
+q1440.filtered.class_57.LUA_TOKEN.medium_integrity	OK	0x00000000	-	administrator=0 ReturnLength=set buffer_written
+q1440.filtered.class_5.LUA_TOKEN.medium_integrity	OK	0x00000000	-	administrator=0 ReturnLength=set buffer_written
+q1440.filtered.class_16.LUA_TOKEN.medium_integrity	OK	0x00000000	-	administrator=0 ReturnLength=set buffer_written
+q1440.filtered.class_64.LUA_TOKEN.medium_integrity	OK	0x00000000	-	administrator=0 ReturnLength=set buffer_written
+q1440.filtered.class_11.LUA_TOKEN.medium_integrity	OK	0x00000000	-	administrator=0 ReturnLength=set buffer_written
+q1440.filtered.class_77.LUA_TOKEN.medium_integrity	OK	0x00000000	-	administrator=0 ReturnLength=set buffer_written
+q1440.filtered.class_148.administrators_denied	OK	0xC0000022	-	administrator=0 ReturnLength=0 buffer_untouched
+q1440.filtered.class_57.administrators_denied	OK	0x00000000	-	administrator=0 ReturnLength=set buffer_written
+q1440.filtered.class_5.administrators_denied	OK	0x00000000	-	administrator=0 ReturnLength=set buffer_written
+q1440.filtered.class_16.administrators_denied	OK	0x00000000	-	administrator=0 ReturnLength=set buffer_written
+q1440.filtered.class_64.administrators_denied	OK	0x00000000	-	administrator=0 ReturnLength=set buffer_written
+q1440.filtered.class_11.administrators_denied	OK	0x00000000	-	administrator=0 ReturnLength=set buffer_written
+q1440.filtered.class_77.administrators_denied	OK	0x00000000	-	administrator=0 ReturnLength=set buffer_written
+q1440.filtered.class_148.medium_integrity	OK	0x00000000	-	administrator=1 ReturnLength=set buffer_written
+q1440.filtered.class_57.medium_integrity	OK	0x00000000	-	administrator=1 ReturnLength=set buffer_written
+q1440.filtered.class_5.medium_integrity	OK	0x00000000	-	administrator=1 ReturnLength=set buffer_written
+q1440.filtered.class_16.medium_integrity	OK	0x00000000	-	administrator=1 ReturnLength=set buffer_written
+q1440.filtered.class_64.medium_integrity	OK	0x00000000	-	administrator=1 ReturnLength=set buffer_written
+q1440.filtered.class_11.medium_integrity	OK	0x00000000	-	administrator=1 ReturnLength=set buffer_written
+q1440.filtered.class_77.medium_integrity	OK	0x00000000	-	administrator=1 ReturnLength=set buffer_written
+q1440.filtered.end	INFO	-	-	starts=1
+q1440.rights.class_51.QUERY_INFORMATION_and_DUP_HANDLE.no_debug_privilege	OK	0x00000000	-	ReturnLength=set
+q1440.rights.class_51.QUERY_INFORMATION_and_VM_READ.no_debug_privilege	OK	0x00000000	-	ReturnLength=set
+q1440.rights.class_51.QUERY_INFORMATION.no_debug_privilege	OK	0x00000000	-	ReturnLength=set
+q1440.rights.class_51.DUP_HANDLE_and_VM_READ.no_debug_privilege	OK	0xC0000022	-	ReturnLength=untouched
+q1440.rights.class_51.QUERY_LIMITED_and_VM_READ.no_debug_privilege	OK	0xC0000022	-	ReturnLength=untouched
+q1440.rights.class_51.ALL_ACCESS_without_DUP_HANDLE.no_debug_privilege	OK	0x00000000	-	ReturnLength=set
+q1440.rights.class_51.ALL_ACCESS_without_QUERY.no_debug_privilege	OK	0xC0000022	-	ReturnLength=untouched
+q1440.rights.class_58.QUERY_INFORMATION_and_DUP_HANDLE.no_debug_privilege	OK	0x00000000	-	ReturnLength=set
+q1440.rights.class_58.QUERY_INFORMATION_and_VM_READ.no_debug_privilege	OK	0xC0000022	-	ReturnLength=untouched
+q1440.rights.class_58.QUERY_INFORMATION.no_debug_privilege	OK	0xC0000022	-	ReturnLength=untouched
+q1440.rights.class_58.DUP_HANDLE_and_VM_READ.no_debug_privilege	OK	0xC0000022	-	ReturnLength=untouched
+q1440.rights.class_58.QUERY_LIMITED_and_VM_READ.no_debug_privilege	OK	0xC0000022	-	ReturnLength=untouched
+q1440.rights.class_58.ALL_ACCESS_without_DUP_HANDLE.no_debug_privilege	OK	0xC0000022	-	ReturnLength=untouched
+q1440.rights.class_58.ALL_ACCESS_without_QUERY.no_debug_privilege	OK	0xC0000022	-	ReturnLength=untouched
+q1440.rights.class_51.QUERY_INFORMATION_and_DUP_HANDLE.debug_privilege	OK	0x00000000	-	ReturnLength=set
+q1440.rights.class_51.QUERY_INFORMATION_and_VM_READ.debug_privilege	OK	0x00000000	-	ReturnLength=set
+q1440.rights.class_51.QUERY_INFORMATION.debug_privilege	OK	0x00000000	-	ReturnLength=set
+q1440.rights.class_51.DUP_HANDLE_and_VM_READ.debug_privilege	OK	0xC0000022	-	ReturnLength=untouched
+q1440.rights.class_51.QUERY_LIMITED_and_VM_READ.debug_privilege	OK	0xC0000022	-	ReturnLength=untouched
+q1440.rights.class_51.ALL_ACCESS_without_DUP_HANDLE.debug_privilege	OK	0x00000000	-	ReturnLength=set
+q1440.rights.class_51.ALL_ACCESS_without_QUERY.debug_privilege	OK	0xC0000022	-	ReturnLength=untouched
+q1440.rights.class_58.QUERY_INFORMATION_and_DUP_HANDLE.debug_privilege	OK	0x00000000	-	ReturnLength=set
+q1440.rights.class_58.QUERY_INFORMATION_and_VM_READ.debug_privilege	OK	0xC0000022	-	ReturnLength=untouched
+q1440.rights.class_58.QUERY_INFORMATION.debug_privilege	OK	0xC0000022	-	ReturnLength=untouched
+q1440.rights.class_58.DUP_HANDLE_and_VM_READ.debug_privilege	OK	0xC0000022	-	ReturnLength=untouched
+q1440.rights.class_58.QUERY_LIMITED_and_VM_READ.debug_privilege	OK	0xC0000022	-	ReturnLength=untouched
+q1440.rights.class_58.ALL_ACCESS_without_DUP_HANDLE.debug_privilege	OK	0xC0000022	-	ReturnLength=untouched
+q1440.rights.class_58.ALL_ACCESS_without_QUERY.debug_privilege	OK	0xC0000022	-	ReturnLength=untouched
+q1440.rights.end	INFO	-	-	starts=1

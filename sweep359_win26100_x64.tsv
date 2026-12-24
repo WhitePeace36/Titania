@@ -1,0 +1,283 @@
+#oracle v2 suite=q1440mem4 ptr=8 groups=9
+q1440.region.private.committed	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=4 flags=00000001 size=30000 commit=30000; class 3=00000000 returned=48 type=00020000 size=30000 commit=30000 node/partition=0
+q1440.region.private.reserved	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=4 flags=00000001 size=30000 commit=0; class 3=00000000 returned=48 type=00020000 size=30000 commit=0 node/partition=0
+q1440.region.private.partly_committed	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=4 flags=00000001 size=30000 commit=3000; class 3=00000000 returned=48 type=00020000 size=30000 commit=3000 node/partition=0
+q1440.region.private.asked_in_the_middle	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=4 flags=00000001 size=30000 commit=30000; class 3=00000000 returned=48 type=00020000 size=30000 commit=30000 node/partition=0
+q1440.region.private.committed.later_decommitted_page	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=4 flags=00000001 size=30000 commit=2F000; class 3=00000000 returned=48 type=00020000 size=30000 commit=2F000 node/partition=0
+q1440.region.file_view.READWRITE	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=4 flags=00000002 size=30000 commit=0; class 3=00000000 returned=48 type=00040000 size=30000 commit=0 node/partition=0
+q1440.region.file_view.offset_64K_length_8000	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=4 flags=00000002 size=8000 commit=0; class 3=00000000 returned=48 type=00040000 size=8000 commit=0 node/partition=0
+q1440.region.file_view.WRITECOPY_one_page_written	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=8 flags=00000002 size=30000 commit=30000; class 3=00000000 returned=48 type=00040000 size=30000 commit=30000 node/partition=0
+q1440.region.page_file_view.committed	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=4 flags=00000008 size=30000 commit=0; class 3=00000000 returned=48 type=08000000 size=30000 commit=0 node/partition=0
+q1440.region.page_file_view.SEC_RESERVE.nothing_committed	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=4 flags=00000008 size=30000 commit=0; class 3=00000000 returned=48 type=08000000 size=30000 commit=0 node/partition=0
+q1440.region.page_file_view.SEC_RESERVE.two_pages_committed	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=4 flags=00000008 size=30000 commit=0; class 3=00000000 returned=48 type=08000000 size=30000 commit=0 node/partition=0
+q1440.region.image.program	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=80 flags=00000004 size=SizeOfImage commit=less than the image; class 3=00000000 returned=48 type=01000000 node/partition=0
+q1440.region.image.SEC_IMAGE_NO_EXECUTE_view	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=2 flags=00000004 size=SizeOfImage commit=0; class 3=00000000 returned=48 type=01000000 node/partition=0
+q1440.region.placeholder	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=1 flags=00000101 size=30000 commit=0; class 3=00000000 returned=48 type=00020000 size=30000 commit=0 node/partition=0
+q1440.region.placeholder.replaced	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=4 flags=00000001 size=30000 commit=30000; class 3=00000000 returned=48 type=00020000 size=30000 commit=30000 node/partition=0
+q1440.region.free	OK	0x00000000	-	Win32=0/59 returned=77; class 3=C0000141 returned=77
+q1440.region.stack	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=4 flags=00000001 size=100000 commit=7000; class 3=00000000 returned=48 type=00020000 size=100000 commit=7000 node/partition=0
+q1440.region.write_watch	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=4 flags=00000401 size=30000 commit=30000; class 3=00000000 returned=48 type=00020000 size=30000 commit=30000 node/partition=0
+q1440.region.top_down	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=4 flags=00000001 size=30000 commit=30000; class 3=00000000 returned=48 type=00020000 size=30000 commit=30000 node/partition=0
+q1440.region.PAGE_NOACCESS	OK	0x00000000	-	Win32=1/0 returned=32 base=right protect=1 flags=00000001 size=30000 commit=30000; class 3=00000000 returned=48 type=00020000 size=30000 commit=30000 node/partition=0
+q1440.region.0	OK	0x00000000	-	Win32=0/59 returned=77; class 3=C0000141 returned=77
+q1440.region.kernel_address	OK	0x00000000	-	Win32=0/87 returned=77; class 3=C000000D returned=77
+q1440.region.call.size_one_too_small	OK	0x00000000	-	0/24 returned=77
+q1440.region.call.size_larger	OK	0x00000000	-	1/0 returned=48
+q1440.region.call.class_1	OK	0x00000000	-	0/87 returned=77
+q1440.region.call.no_place_for_the_length	OK	0x00000000	-	1/0 returned=77
+q1440.region.end	INFO	-	-	starts=1
+q1440.copy.child.read.target.second_page_PAGE_NOACCESS	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.child.read.target.second_page_PAGE_READONLY	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.child.read.target.second_page_PAGE_READWRITE|PAGE_GUARD	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.child.read.target.second_page_reserved	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.child.read.target.second_page_free	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.child.read.target.second_page_PAGE_READWRITE	OK	0x00000000	-	1/0 count=1000 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.child.read.target.second_page_PAGE_EXECUTE_READ	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.child.read.source.second_page_PAGE_NOACCESS	OK	0x00000000	-	0/299 count=0 first page: 0 bytes from +1000; Nt=8000000D count=0
+q1440.copy.child.read.source.second_page_PAGE_READONLY	OK	0x00000000	-	1/0 count=1000 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.child.read.source.second_page_PAGE_READWRITE|PAGE_GUARD	OK	0x00000000	-	0/299 count=0 first page: 0 bytes from +1000; Nt=8000000D count=0
+q1440.copy.child.read.source.second_page_reserved	OK	0x00000000	-	0/299 count=0 first page: 0 bytes from +1000; Nt=8000000D count=0
+q1440.copy.child.read.source.second_page_free	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.child.read.source.second_page_PAGE_READWRITE	OK	0x00000000	-	1/0 count=1000 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.child.read.source.second_page_PAGE_EXECUTE_READ	OK	0x00000000	-	1/0 count=1000 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.child.write.source.second_page_PAGE_NOACCESS	OK	0x00000000	-	0/299 count=0 first page: 0 bytes from +1000; Nt=8000000D count=0
+q1440.copy.child.write.source.second_page_PAGE_READONLY	OK	0x00000000	-	1/0 count=1000 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.child.write.source.second_page_PAGE_READWRITE|PAGE_GUARD	OK	0x00000000	-	0/299 count=0 first page: 0 bytes from +1000; Nt=8000000D count=0
+q1440.copy.child.write.source.second_page_reserved	OK	0x00000000	-	0/299 count=0 first page: 0 bytes from +1000; Nt=8000000D count=0
+q1440.copy.child.write.source.second_page_free	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.child.write.source.second_page_PAGE_READWRITE	OK	0x00000000	-	1/0 count=1000 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.child.write.source.second_page_PAGE_EXECUTE_READ	OK	0x00000000	-	1/0 count=1000 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.child.write.target.second_page_PAGE_NOACCESS	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.child.write.target.second_page_PAGE_READONLY	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.child.write.target.second_page_PAGE_READWRITE|PAGE_GUARD	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.child.write.target.second_page_reserved	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.child.write.target.second_page_free	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.child.write.target.second_page_PAGE_READWRITE	OK	0x00000000	-	1/0 count=1000 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.child.write.target.second_page_PAGE_EXECUTE_READ	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.own_process.read.target.second_page_PAGE_NOACCESS	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.own_process.read.target.second_page_PAGE_READONLY	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.own_process.read.target.second_page_PAGE_READWRITE|PAGE_GUARD	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.own_process.read.target.second_page_reserved	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.own_process.read.target.second_page_free	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.own_process.read.target.second_page_PAGE_READWRITE	OK	0x00000000	-	1/0 count=1000 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.own_process.read.target.second_page_PAGE_EXECUTE_READ	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.own_process.read.source.second_page_PAGE_NOACCESS	OK	0x00000000	-	0/299 count=0 first page: 0 bytes from +1000; Nt=8000000D count=0
+q1440.copy.own_process.read.source.second_page_PAGE_READONLY	OK	0x00000000	-	1/0 count=1000 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.own_process.read.source.second_page_PAGE_READWRITE|PAGE_GUARD	OK	0x00000000	-	0/299 count=0 first page: 0 bytes from +1000; Nt=8000000D count=0
+q1440.copy.own_process.read.source.second_page_reserved	OK	0x00000000	-	0/299 count=0 first page: 0 bytes from +1000; Nt=8000000D count=0
+q1440.copy.own_process.read.source.second_page_free	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.own_process.read.source.second_page_PAGE_READWRITE	OK	0x00000000	-	1/0 count=1000 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.own_process.read.source.second_page_PAGE_EXECUTE_READ	OK	0x00000000	-	1/0 count=1000 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.own_process.write.source.second_page_PAGE_NOACCESS	OK	0x00000000	-	0/299 count=0 first page: 0 bytes from +1000; Nt=8000000D count=0
+q1440.copy.own_process.write.source.second_page_PAGE_READONLY	OK	0x00000000	-	1/0 count=1000 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.own_process.write.source.second_page_PAGE_READWRITE|PAGE_GUARD	OK	0x00000000	-	0/299 count=0 first page: 0 bytes from +1000; Nt=8000000D count=0
+q1440.copy.own_process.write.source.second_page_reserved	OK	0x00000000	-	0/299 count=0 first page: 0 bytes from +1000; Nt=8000000D count=0
+q1440.copy.own_process.write.source.second_page_free	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.own_process.write.source.second_page_PAGE_READWRITE	OK	0x00000000	-	1/0 count=1000 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.own_process.write.source.second_page_PAGE_EXECUTE_READ	OK	0x00000000	-	1/0 count=1000 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.own_process.write.target.second_page_PAGE_NOACCESS	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.own_process.write.target.second_page_PAGE_READONLY	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.own_process.write.target.second_page_PAGE_READWRITE|PAGE_GUARD	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.own_process.write.target.second_page_reserved	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.own_process.write.target.second_page_free	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.own_process.write.target.second_page_PAGE_READWRITE	OK	0x00000000	-	1/0 count=1000 first page: 800 bytes from +800; Nt=00000000 count=1000
+q1440.copy.own_process.write.target.second_page_PAGE_EXECUTE_READ	OK	0x00000000	-	0/299 count=800 first page: 800 bytes from +800; Nt=8000000D count=800
+q1440.copy.end	INFO	-	-	starts=1
+q1440.undo.VirtualAlloc.after_MEM_RESET	OK	0x00000000	-	reset=yes same address/0 protect=4 data=5A 5A
+q1440.undo.VirtualAlloc.after_MEM_RESET_and_a_write	OK	0x00000000	-	reset=yes NULL/170 protect=4 data=5A 5A
+q1440.undo.VirtualAlloc.without_MEM_RESET	OK	0x00000000	-	NULL/170 protect=4 data=5A 5A
+q1440.undo.VirtualAlloc.reserved_page	OK	0x00000000	-	NULL/170 
+q1440.undo.VirtualAlloc.free_page	OK	0x00000000	-	NULL/487 
+q1440.undo.VirtualAlloc.twice	OK	0x00000000	-	reset=yes same address/0 NULL/170 protect=4 data=5A 5A
+q1440.undo.VirtualAlloc.half_reserved	OK	0x00000000	-	NULL/170 
+q1440.undo.VirtualAlloc.file_view	OK	0x00000000	-	NULL/170 protect=4 data=5A 5A
+q1440.undo.VirtualAlloc.address_NULL	OK	0x00000000	-	NULL/487 protect=4 data=5A 5A
+q1440.undo.VirtualAlloc.with_MEM_COMMIT	OK	0x00000000	-	reset=yes NULL/87 protect=4 data=5A 5A
+q1440.undo.VirtualAlloc.PAGE_NOACCESS_wanted	OK	0x00000000	-	reset=yes same address/0 protect=4 data=5A 5A
+q1440.undo.VirtualAlloc.after_MEM_RESET.two_of_four_pages	OK	0x00000000	-	reset=yes same address/0 protect=4 data=5A 5A
+q1440.undo.VirtualAlloc2.after_MEM_RESET	OK	0x00000000	-	reset=yes same address/0 protect=4 data=5A 5A
+q1440.undo.VirtualAlloc2.after_MEM_RESET_and_a_write	OK	0x00000000	-	reset=yes NULL/170 protect=4 data=5A 5A
+q1440.undo.VirtualAlloc2.without_MEM_RESET	OK	0x00000000	-	NULL/170 protect=4 data=5A 5A
+q1440.undo.VirtualAlloc2.reserved_page	OK	0x00000000	-	NULL/170 
+q1440.undo.VirtualAlloc2.free_page	OK	0x00000000	-	NULL/487 
+q1440.undo.VirtualAlloc2.twice	OK	0x00000000	-	reset=yes same address/0 NULL/170 protect=4 data=5A 5A
+q1440.undo.VirtualAlloc2.half_reserved	OK	0x00000000	-	NULL/170 
+q1440.undo.VirtualAlloc2.file_view	OK	0x00000000	-	NULL/170 protect=4 data=5A 5A
+q1440.undo.VirtualAlloc2.address_NULL	OK	0x00000000	-	NULL/487 protect=4 data=5A 5A
+q1440.undo.VirtualAlloc2.with_MEM_COMMIT	OK	0x00000000	-	reset=yes NULL/87 protect=4 data=5A 5A
+q1440.undo.VirtualAlloc2.PAGE_NOACCESS_wanted	OK	0x00000000	-	reset=yes same address/0 protect=4 data=5A 5A
+q1440.undo.VirtualAlloc2.after_MEM_RESET.two_of_four_pages	OK	0x00000000	-	reset=yes same address/0 protect=4 data=5A 5A
+q1440.undo.NtAllocateVirtualMemoryEx.after_MEM_RESET	OK	0x00000000	-	reset=yes 00000000 protect=4 data=5A 5A
+q1440.undo.NtAllocateVirtualMemoryEx.after_MEM_RESET_and_a_write	OK	0x00000000	-	reset=yes C0000434 protect=4 data=5A 5A
+q1440.undo.NtAllocateVirtualMemoryEx.without_MEM_RESET	OK	0x00000000	-	C0000434 protect=4 data=5A 5A
+q1440.undo.NtAllocateVirtualMemoryEx.reserved_page	OK	0x00000000	-	C0000434 
+q1440.undo.NtAllocateVirtualMemoryEx.free_page	OK	0x00000000	-	C0000018 
+q1440.undo.NtAllocateVirtualMemoryEx.twice	OK	0x00000000	-	reset=yes 00000000 C0000434 protect=4 data=5A 5A
+q1440.undo.NtAllocateVirtualMemoryEx.half_reserved	OK	0x00000000	-	C0000434 
+q1440.undo.NtAllocateVirtualMemoryEx.file_view	OK	0x00000000	-	C0000434 protect=4 data=5A 5A
+q1440.undo.NtAllocateVirtualMemoryEx.address_NULL	OK	0x00000000	-	C0000018 protect=4 data=5A 5A
+q1440.undo.NtAllocateVirtualMemoryEx.with_MEM_COMMIT	OK	0x00000000	-	reset=yes C000000D protect=4 data=5A 5A
+q1440.undo.NtAllocateVirtualMemoryEx.PAGE_NOACCESS_wanted	OK	0x00000000	-	reset=yes 00000000 protect=4 data=5A 5A
+q1440.undo.NtAllocateVirtualMemoryEx.after_MEM_RESET.two_of_four_pages	OK	0x00000000	-	reset=yes 00000000 protect=4 data=5A 5A
+q1440.undo.NtAllocateVirtualMemory.after_MEM_RESET	OK	0x00000000	-	reset=yes 00000000 protect=4 data=5A 5A
+q1440.undo.NtAllocateVirtualMemory.after_MEM_RESET_and_a_write	OK	0x00000000	-	reset=yes C0000434 protect=4 data=5A 5A
+q1440.undo.NtAllocateVirtualMemory.without_MEM_RESET	OK	0x00000000	-	C0000434 protect=4 data=5A 5A
+q1440.undo.NtAllocateVirtualMemory.reserved_page	OK	0x00000000	-	C0000434 
+q1440.undo.NtAllocateVirtualMemory.free_page	OK	0x00000000	-	C0000018 
+q1440.undo.NtAllocateVirtualMemory.twice	OK	0x00000000	-	reset=yes 00000000 C0000434 protect=4 data=5A 5A
+q1440.undo.NtAllocateVirtualMemory.half_reserved	OK	0x00000000	-	C0000434 
+q1440.undo.NtAllocateVirtualMemory.file_view	OK	0x00000000	-	C0000434 protect=4 data=5A 5A
+q1440.undo.NtAllocateVirtualMemory.address_NULL	OK	0x00000000	-	C0000018 protect=4 data=5A 5A
+q1440.undo.NtAllocateVirtualMemory.with_MEM_COMMIT	OK	0x00000000	-	reset=yes C000000D protect=4 data=5A 5A
+q1440.undo.NtAllocateVirtualMemory.PAGE_NOACCESS_wanted	OK	0x00000000	-	reset=yes 00000000 protect=4 data=5A 5A
+q1440.undo.NtAllocateVirtualMemory.after_MEM_RESET.two_of_four_pages	OK	0x00000000	-	reset=yes 00000000 protect=4 data=5A 5A
+q1440.undo.end	INFO	-	-	starts=1
+q1440.place.own_process	OK	0x00000000	-	reserve=1/0[0:2000/40000/20000] split=1/0[0:2000/10000/20000][10000:2000/30000/20000] replace_wrong_size=0/487 replace_by_memory=1/0[0:1000/10000/20000] replace_by_view=1/0[10000:1000/30000/40000] unmap_keep=1/0[10000:2000/30000/20000] free_keep=0/87[0:1000/10000/20000] coalesce=0/487[0:1000/10000/20000] free_all=1/0[0:10000/10000/0] Nt reserve=00000000 split=00000000 replace=00000000 coalesce_too_early=C0000018
+q1440.place.child	OK	0x00000000	-	reserve=1/0[0:2000/40000/20000] split=1/0[0:2000/10000/20000][10000:2000/30000/20000] replace_wrong_size=0/487 replace_by_memory=1/0[0:1000/10000/20000] replace_by_view=1/0[10000:1000/30000/40000] unmap_keep=1/0[10000:2000/30000/20000] free_keep=0/87[0:1000/10000/20000] coalesce=0/487[0:1000/10000/20000] free_all=1/0[0:10000/10000/0] Nt reserve=00000000 split=00000000 replace=00000000 coalesce_too_early=C0000018
+q1440.place.end	INFO	-	-	starts=1
+q1440.remote.RtlEncodeRemotePointer.own_process	OK	0x00000000	-	00000000 error=77 result=as with the local function
+q1440.remote.RtlEncodeRemotePointer.pointer_NULL	OK	0x00000000	-	00000000 error=77 result=as with the local function
+q1440.remote.RtlEncodeRemotePointer.process_NULL	OK	0x00000000	-	D0000008 error=77 result=untouched
+q1440.remote.RtlEncodeRemotePointer.result_NULL	OK	0x00000000	-	exception=C0000005
+q1440.remote.RtlEncodeRemotePointer.bad_handle	OK	0x00000000	-	D0000008 error=77 result=untouched
+q1440.remote.RtlEncodeRemotePointer.an_event	OK	0x00000000	-	D0000024 error=77 result=untouched
+q1440.remote.RtlEncodeRemotePointer.handle_without_rights	OK	0x00000000	-	D0000022 error=77 result=untouched
+q1440.remote.RtlEncodeRemotePointer.process_NULL_result_NULL	OK	0x00000000	-	D0000008 error=77 result=untouched
+q1440.remote.RtlDecodeRemotePointer.own_process	OK	0x00000000	-	00000000 error=77 result=as with the local function
+q1440.remote.RtlDecodeRemotePointer.pointer_NULL	OK	0x00000000	-	00000000 error=77 result=as with the local function
+q1440.remote.RtlDecodeRemotePointer.process_NULL	OK	0x00000000	-	D0000008 error=77 result=untouched
+q1440.remote.RtlDecodeRemotePointer.result_NULL	OK	0x00000000	-	exception=C0000005
+q1440.remote.RtlDecodeRemotePointer.bad_handle	OK	0x00000000	-	D0000008 error=77 result=untouched
+q1440.remote.RtlDecodeRemotePointer.an_event	OK	0x00000000	-	D0000024 error=77 result=untouched
+q1440.remote.RtlDecodeRemotePointer.handle_without_rights	OK	0x00000000	-	D0000022 error=77 result=untouched
+q1440.remote.RtlDecodeRemotePointer.process_NULL_result_NULL	OK	0x00000000	-	D0000008 error=77 result=untouched
+q1440.remote.EncodeRemotePointer.own_process	OK	0x00000000	-	00000000 error=77 result=as with the local function
+q1440.remote.EncodeRemotePointer.pointer_NULL	OK	0x00000000	-	00000000 error=77 result=as with the local function
+q1440.remote.EncodeRemotePointer.process_NULL	OK	0x00000000	-	D0000008 error=77 result=untouched
+q1440.remote.EncodeRemotePointer.result_NULL	OK	0x00000000	-	exception=C0000005
+q1440.remote.EncodeRemotePointer.bad_handle	OK	0x00000000	-	D0000008 error=77 result=untouched
+q1440.remote.EncodeRemotePointer.an_event	OK	0x00000000	-	D0000024 error=77 result=untouched
+q1440.remote.EncodeRemotePointer.handle_without_rights	OK	0x00000000	-	D0000022 error=77 result=untouched
+q1440.remote.EncodeRemotePointer.process_NULL_result_NULL	OK	0x00000000	-	D0000008 error=77 result=untouched
+q1440.remote.DecodeRemotePointer.own_process	OK	0x00000000	-	00000000 error=77 result=as with the local function
+q1440.remote.DecodeRemotePointer.pointer_NULL	OK	0x00000000	-	00000000 error=77 result=as with the local function
+q1440.remote.DecodeRemotePointer.process_NULL	OK	0x00000000	-	D0000008 error=77 result=untouched
+q1440.remote.DecodeRemotePointer.result_NULL	OK	0x00000000	-	exception=C0000005
+q1440.remote.DecodeRemotePointer.bad_handle	OK	0x00000000	-	D0000008 error=77 result=untouched
+q1440.remote.DecodeRemotePointer.an_event	OK	0x00000000	-	D0000024 error=77 result=untouched
+q1440.remote.DecodeRemotePointer.handle_without_rights	OK	0x00000000	-	D0000022 error=77 result=untouched
+q1440.remote.DecodeRemotePointer.process_NULL_result_NULL	OK	0x00000000	-	D0000008 error=77 result=untouched
+q1440.remote.end	INFO	-	-	starts=1
+q1440.clock.WaitForCompositorClock.0_handles	OK	0x00000000	-	00000000 error=77 after less than 150 ms
+q1440.clock.WaitForCompositorClock.0_handles.timeout_0	OK	0x00000000	-	00000102 error=77 after less than 150 ms
+q1440.clock.WaitForCompositorClock.set_event	OK	0x00000000	-	00000000 error=77 after less than 150 ms
+q1440.clock.WaitForCompositorClock.unset_event	OK	0x00000000	-	00000001 error=77 after less than 150 ms
+q1440.clock.WaitForCompositorClock.count_32	OK	0x00000000	-	00000020 error=77 after less than 150 ms
+q1440.clock.WaitForCompositorClock.count_33	OK	0x00000000	-	C000000D error=77 after less than 150 ms
+q1440.clock.WaitForCompositorClock.count_63	OK	0x00000000	-	C000000D error=77 after less than 150 ms
+q1440.clock.WaitForCompositorClock.count_64	OK	0x00000000	-	C000000D error=77 after less than 150 ms
+q1440.clock.WaitForCompositorClock.count_65	OK	0x00000000	-	C000000D error=77 after less than 150 ms
+q1440.clock.WaitForCompositorClock.bad_handle	OK	0x00000000	-	C0000008 error=77 after less than 150 ms
+q1440.clock.WaitForCompositorClock.count_1_NULL	OK	0x00000000	-	C000000D error=77 after less than 150 ms
+q1440.clock.WaitForCompositorClock.handle_NULL	OK	0x00000000	-	C0000008 error=77 after less than 150 ms
+q1440.clock.WaitForCompositorClock.count_2_same_handle	OK	0x00000000	-	00000000 error=77 after less than 150 ms
+q1440.clock.WaitForCompositorClock.mutex_owned_by_nobody	OK	0x00000000	-	00000000 error=77 after less than 150 ms
+q1440.clock.WaitForCompositorClock.INFINITE	OK	0x00000000	-	00000000 error=77 after less than 150 ms
+q1440.clock.GetFrameId.type_-1	OK	0x00000000	-	80070057 value=untouched
+q1440.clock.GetFrameId.type_0	OK	0x00000000	-	00000000 value=untouched
+q1440.clock.GetFrameId.type_1	OK	0x00000000	-	00000000 value=untouched
+q1440.clock.GetFrameId.type_2	OK	0x00000000	-	00000000 value=untouched
+q1440.clock.GetFrameId.type_3	OK	0x00000000	-	80070057 value=untouched
+q1440.clock.GetFrameId.type_4	OK	0x00000000	-	80070057 value=untouched
+q1440.clock.GetFrameId.NULL	OK	0x00000000	-	80070057
+q1440.clock.GetFrameId.order_of_the_types	OK	0x00000000	-	created - confirmed=0 completed - confirmed=-1
+q1440.clock.GetStatistics.newest	OK	0x00000000	-	00000000 targets=1 start=set target=set period=set first id=set
+q1440.clock.GetStatistics.frame_0	OK	0x00000000	-	D0000225 targets=77 start=untouched target=untouched period=untouched
+q1440.clock.GetStatistics.frame_1	OK	0x00000000	-	D0000225 targets=77 start=untouched target=untouched period=untouched
+q1440.clock.GetStatistics.future	OK	0x00000000	-	D0000225 targets=77 start=untouched target=untouched period=untouched
+q1440.clock.GetStatistics.one_after_the_newest	OK	0x00000000	-	00000000 targets=1 start=set target=set period=set
+q1440.clock.GetStatistics.100000_before	OK	0x00000000	-	D0000225 targets=77 start=untouched target=untouched period=untouched
+q1440.clock.GetStatistics.10_before	OK	0x00000000	-	00000000 targets=1 start=set target=set period=set
+q1440.clock.GetStatistics.all_ones	OK	0x00000000	-	D0000225 targets=77 start=untouched target=untouched period=untouched
+q1440.clock.GetStatistics.statistics_NULL	OK	0x00000000	-	80070057 targets=77
+q1440.clock.GetStatistics.count_4_targets_NULL	OK	0x00000000	-	80070057 targets=77 start=untouched target=untouched period=untouched
+q1440.clock.GetStatistics.count_0_targets_given	OK	0x00000000	-	00000000 targets=1 start=set target=set period=set first id=untouched
+q1440.clock.GetStatistics.number_of_targets_NULL	OK	0x00000000	-	00000000 targets=77 start=set target=set period=set first id=set
+q1440.clock.GetTargetStatistics.first_target	OK	0x00000000	-	targets=1 00000000 output=set
+q1440.clock.GetTargetStatistics.unknown_target	OK	0x00000000	-	targets=1 D0000225 output=untouched
+q1440.clock.GetTargetStatistics.frame_0	OK	0x00000000	-	targets=1 D0000225 output=untouched
+q1440.clock.GetTargetStatistics.future	OK	0x00000000	-	targets=1 D0000225 output=untouched
+q1440.clock.GetTargetStatistics.target_NULL	OK	0x00000000	-	targets=1 80070057 output=untouched
+q1440.clock.GetTargetStatistics.statistics_NULL	OK	0x00000000	-	targets=1 D0000005 output=untouched
+q1440.clock.GetTargetStatistics.100000_before	OK	0x00000000	-	targets=1 D0000225 output=untouched
+q1440.clock.BoostCompositorClock.0	OK	0x00000000	-	80004005 again 80004005
+q1440.clock.BoostCompositorClock.1	OK	0x00000000	-	00000000 again 00000000
+q1440.clock.BoostCompositorClock.2	OK	0x00000000	-	00000000 again 00000000
+q1440.clock.end	INFO	-	-	starts=1
+q1440.delay.all_there.no_hook	OK	0x00000000	-	 result=a function error=77 table entry=the result module=set; result=a function error=77 table entry=the result module=set;
+q1440.delay.all_there.hook_gives_NULL	OK	0x00000000	-	 result=a function error=77 table entry=the result module=set; result=a function error=77 table entry=the result module=set;
+q1440.delay.all_there.hook_gives_a_function	OK	0x00000000	-	 result=a function error=77 table entry=the result module=set; result=a function error=77 table entry=the result module=set;
+q1440.delay.all_there.system_hook_of_kernel32	OK	0x00000000	-	 result=a function error=77 table entry=the result module=set; result=a function error=77 table entry=the result module=set;
+q1440.delay.all_there.own_system_hook.gives_NULL	OK	0x00000000	-	 result=a function error=77 table entry=the result module=set; result=a function error=77 table entry=the result module=set;
+q1440.delay.all_there.own_system_hook.gives_a_function	OK	0x00000000	-	 result=a function error=77 table entry=the result module=set; result=a function error=77 table entry=the result module=set;
+q1440.delay.all_there.entry_points_outside_the_image	OK	0x00000000	-	 result=the old entry error=77 table entry=untouched module=NULL; result=the old entry error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing.no_hook	OK	0x00000000	-	 result=NULL error=77 table entry=untouched module=NULL; result=NULL error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing.hook_gives_NULL	OK	0x00000000	-	 {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=q1440missing.dll name=Foo base=NULL error=126(7E)} result=NULL error=77 table entry=untouched module=NULL; {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=q1440missing.dll name=Foo base=NULL error=126(7E)} result=NULL error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing.hook_gives_a_function	OK	0x00000000	-	 {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=q1440missing.dll name=Foo base=NULL error=126(7E)} result=the hook's function error=77 table entry=untouched module=NULL; {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=q1440missing.dll name=Foo base=NULL error=126(7E)} result=the hook's function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing.system_hook_of_kernel32	OK	0x00000000	-	 exception=00000505 parameters=2 table entry=untouched module=NULL; exception=00000505 parameters=2 table entry=untouched module=NULL;
+q1440.delay.dll_missing.own_system_hook.gives_NULL	OK	0x00000000	-	 {system hook dll=q1440missing.dll function=Foo} result=NULL error=77 table entry=untouched module=NULL; {system hook dll=q1440missing.dll function=Foo} result=NULL error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing.own_system_hook.gives_a_function	OK	0x00000000	-	 {system hook dll=q1440missing.dll function=Foo} result=the hook's function error=77 table entry=untouched module=NULL; {system hook dll=q1440missing.dll function=Foo} result=the hook's function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing.entry_points_outside_the_image	OK	0x00000000	-	 result=the old entry error=77 table entry=untouched module=NULL; result=the old entry error=77 table entry=untouched module=NULL;
+q1440.delay.function_missing.no_hook	OK	0x00000000	-	 result=NULL error=77 table entry=untouched module=set; result=NULL error=77 table entry=untouched module=set;
+q1440.delay.function_missing.hook_gives_NULL	OK	0x00000000	-	 {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=version.dll name=Q1440Foo base=set error=127(7F)} result=NULL error=77 table entry=untouched module=set; {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=version.dll name=Q1440Foo base=set error=127(7F)} result=NULL error=77 table entry=untouched module=set;
+q1440.delay.function_missing.hook_gives_a_function	OK	0x00000000	-	 {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=version.dll name=Q1440Foo base=set error=127(7F)} result=the hook's function error=77 table entry=untouched module=set; {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=version.dll name=Q1440Foo base=set error=127(7F)} result=the hook's function error=77 table entry=untouched module=set;
+q1440.delay.function_missing.system_hook_of_kernel32	OK	0x00000000	-	 exception=00000505 parameters=2 table entry=untouched module=set; exception=00000505 parameters=2 table entry=untouched module=set;
+q1440.delay.function_missing.own_system_hook.gives_NULL	OK	0x00000000	-	 {system hook dll=version.dll function=Q1440Foo} result=NULL error=77 table entry=untouched module=set; {system hook dll=version.dll function=Q1440Foo} result=NULL error=77 table entry=untouched module=set;
+q1440.delay.function_missing.own_system_hook.gives_a_function	OK	0x00000000	-	 {system hook dll=version.dll function=Q1440Foo} result=the hook's function error=77 table entry=untouched module=set; {system hook dll=version.dll function=Q1440Foo} result=the hook's function error=77 table entry=untouched module=set;
+q1440.delay.function_missing.entry_points_outside_the_image	OK	0x00000000	-	 result=the old entry error=77 table entry=untouched module=NULL; result=the old entry error=77 table entry=untouched module=NULL;
+q1440.delay.ordinal_missing.no_hook	OK	0x00000000	-	 result=NULL error=77 table entry=untouched module=set; result=NULL error=77 table entry=untouched module=set;
+q1440.delay.ordinal_missing.hook_gives_NULL	OK	0x00000000	-	 {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=version.dll ordinal=4999 base=set error=182(B6)} result=NULL error=77 table entry=untouched module=set; {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=version.dll ordinal=4999 base=set error=182(B6)} result=NULL error=77 table entry=untouched module=set;
+q1440.delay.ordinal_missing.hook_gives_a_function	OK	0x00000000	-	 {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=version.dll ordinal=4999 base=set error=182(B6)} result=the hook's function error=77 table entry=the result module=set; {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=version.dll ordinal=4999 base=set error=182(B6)} result=the hook's function error=77 table entry=the result module=set;
+q1440.delay.ordinal_missing.system_hook_of_kernel32	OK	0x00000000	-	 exception=00000505 parameters=2 table entry=untouched module=set; exception=00000505 parameters=2 table entry=untouched module=set;
+q1440.delay.ordinal_missing.own_system_hook.gives_NULL	OK	0x00000000	-	 {system hook dll=version.dll function=#4999} result=NULL error=77 table entry=untouched module=set; {system hook dll=version.dll function=#4999} result=NULL error=77 table entry=untouched module=set;
+q1440.delay.ordinal_missing.own_system_hook.gives_a_function	OK	0x00000000	-	 {system hook dll=version.dll function=#4999} result=the hook's function error=77 table entry=the result module=set; {system hook dll=version.dll function=#4999} result=the hook's function error=77 table entry=the result module=set;
+q1440.delay.ordinal_missing.entry_points_outside_the_image	OK	0x00000000	-	 result=the old entry error=77 table entry=untouched module=NULL; result=the old entry error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing_by_ordinal.no_hook	OK	0x00000000	-	 result=NULL error=77 table entry=untouched module=NULL; result=NULL error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing_by_ordinal.hook_gives_NULL	OK	0x00000000	-	 {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=q1440missing.dll ordinal=7 base=NULL error=126(7E)} result=NULL error=77 table entry=untouched module=NULL; {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=q1440missing.dll ordinal=7 base=NULL error=126(7E)} result=NULL error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing_by_ordinal.hook_gives_a_function	OK	0x00000000	-	 {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=q1440missing.dll ordinal=7 base=NULL error=126(7E)} result=the hook's function error=77 table entry=untouched module=NULL; {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=q1440missing.dll ordinal=7 base=NULL error=126(7E)} result=the hook's function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing_by_ordinal.system_hook_of_kernel32	OK	0x00000000	-	 exception=00000505 parameters=2 table entry=untouched module=NULL; exception=00000505 parameters=2 table entry=untouched module=NULL;
+q1440.delay.dll_missing_by_ordinal.own_system_hook.gives_NULL	OK	0x00000000	-	 {system hook dll=q1440missing.dll function=#7} result=NULL error=77 table entry=untouched module=NULL; {system hook dll=q1440missing.dll function=#7} result=NULL error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing_by_ordinal.own_system_hook.gives_a_function	OK	0x00000000	-	 {system hook dll=q1440missing.dll function=#7} result=the hook's function error=77 table entry=untouched module=NULL; {system hook dll=q1440missing.dll function=#7} result=the hook's function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_missing_by_ordinal.entry_points_outside_the_image	OK	0x00000000	-	 result=the old entry error=77 table entry=untouched module=NULL; result=the old entry error=77 table entry=untouched module=NULL;
+q1440.delay.dll_is_not_an_image.no_hook	OK	0x00000000	-	 result=NULL error=77 table entry=untouched module=NULL; result=NULL error=77 table entry=untouched module=NULL;
+q1440.delay.dll_is_not_an_image.hook_gives_NULL	OK	0x00000000	-	 {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=q1440bad.dll name=Foo base=NULL error=193(C1)} result=NULL error=77 table entry=untouched module=NULL; {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=q1440bad.dll name=Foo base=NULL error=193(C1)} result=NULL error=77 table entry=untouched module=NULL;
+q1440.delay.dll_is_not_an_image.hook_gives_a_function	OK	0x00000000	-	 {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=q1440bad.dll name=Foo base=NULL error=193(C1)} result=the hook's function error=77 table entry=untouched module=NULL; {hook reason=4 size=72(72 expected) descriptor=right thunk=right dll=q1440bad.dll name=Foo base=NULL error=193(C1)} result=the hook's function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_is_not_an_image.system_hook_of_kernel32	OK	0x00000000	-	 exception=00000505 parameters=2 table entry=untouched module=NULL; exception=00000505 parameters=2 table entry=untouched module=NULL;
+q1440.delay.dll_is_not_an_image.own_system_hook.gives_NULL	OK	0x00000000	-	 {system hook dll=q1440bad.dll function=Foo} result=NULL error=77 table entry=untouched module=NULL; {system hook dll=q1440bad.dll function=Foo} result=NULL error=77 table entry=untouched module=NULL;
+q1440.delay.dll_is_not_an_image.own_system_hook.gives_a_function	OK	0x00000000	-	 {system hook dll=q1440bad.dll function=Foo} result=the hook's function error=77 table entry=untouched module=NULL; {system hook dll=q1440bad.dll function=Foo} result=the hook's function error=77 table entry=untouched module=NULL;
+q1440.delay.dll_is_not_an_image.entry_points_outside_the_image	OK	0x00000000	-	 result=the old entry error=77 table entry=untouched module=NULL; result=the old entry error=77 table entry=untouched module=NULL;
+q1440.delay.end	INFO	-	-	starts=43
+q1440.timer.timeSetEvent.periodic.callback_page_PAGE_READONLY	OK	0x00000000	-	exception=C0000005 flags=0 parameters=2 8 ; exit code=C0000005
+q1440.timer.timeSetEvent.periodic.callback_page_PAGE_NOACCESS	OK	0x00000000	-	exception=C0000005 flags=0 parameters=2 8 ; exit code=C0000005
+q1440.timer.timeSetEvent.periodic.callback_page_freed	OK	0x00000000	-	exception=C0000005 flags=0 parameters=2 8 ; exit code=C0000005
+q1440.timer.timeSetEvent.periodic.callback_page_untouched	OK	0x00000000	-	the program goes on, timeKillEvent=0 ; exit code=5
+q1440.timer.timeSetEvent.one_shot.callback_page_PAGE_READONLY	OK	0x00000000	-	exception=C0000005 flags=0 parameters=2 8 ; exit code=C0000005
+q1440.timer.timeSetEvent.one_shot.callback_page_PAGE_NOACCESS	OK	0x00000000	-	exception=C0000005 flags=0 parameters=2 8 ; exit code=C0000005
+q1440.timer.timeSetEvent.one_shot.callback_page_freed	OK	0x00000000	-	exception=C0000005 flags=0 parameters=2 8 ; exit code=C0000005
+q1440.timer.timeSetEvent.one_shot.callback_page_untouched	OK	0x00000000	-	the program goes on, timeKillEvent=97 ; exit code=5
+q1440.timer.end	INFO	-	-	starts=1
+q1440.pending.asynchronous.WriteData_waits.WinHttpReceiveResponse	OK	0x00000000	-	send=1 {then: sent} write=1/0 {while it waits: written} call=1/0 {before the server reads:} {afterwards: headers} receive=1/0 {at the end: error(function 1, 12019)}
+q1440.pending.asynchronous.WriteData_waits.WinHttpSendRequest	OK	0x00000000	-	send=1 {then: sent} write=1/0 {while it waits: written} call=1/0 {before the server reads: error(function 5, 12019)} {afterwards:} receive=1/0 {at the end: error(function 1, 12019)}
+q1440.pending.asynchronous.WriteData_waits.WinHttpWriteData	OK	0x00000000	-	send=1 {then: sent} write=1/0 {while it waits: written} call=1/0 {before the server reads:} {afterwards: written} receive=1/0 {at the end: headers}
+q1440.pending.asynchronous.WriteData_waits.WinHttpQueryDataAvailable	OK	0x00000000	-	send=1 {then: sent} write=1/0 {while it waits: written} call=0/12019 {before the server reads:} {afterwards:} receive=1/0 {at the end: headers}
+q1440.pending.asynchronous.WriteData_waits.WinHttpReadData	OK	0x00000000	-	send=1 {then: sent} write=1/0 {while it waits: written} call=0/12019 {before the server reads:} {afterwards:} receive=1/0 {at the end: headers}
+q1440.pending.asynchronous.WriteData_waits.WinHttpCloseHandle	OK	0x00000000	-	send=1 {then: sent} write=1/0 {while it waits: written} call=1/0 {before the server reads:} {afterwards:}
+q1440.pending.asynchronous.WriteData_waits.nothing	OK	0x00000000	-	send=1 {then: sent} write=1/0 {while it waits: written} call=1/0 {before the server reads:} {afterwards:} receive=1/0 {at the end: headers}
+q1440.pending.asynchronous.chunked.WriteData_waits.WinHttpReceiveResponse	OK	0x00000000	-	send=1 {then: sent} write=1/0 {while it waits: written} call=1/0 {before the server reads:} {afterwards: headers} receive=1/0 {at the end: error(function 1, 12019)}
+q1440.pending.asynchronous.chunked.WriteData_waits.WinHttpSendRequest	OK	0x00000000	-	send=1 {then: sent} write=1/0 {while it waits: written} call=1/0 {before the server reads: error(function 5, 12019)} {afterwards:} receive=1/0 {at the end: error(function 1, 12019)}
+q1440.pending.asynchronous.chunked.WriteData_waits.WinHttpWriteData	OK	0x00000000	-	send=1 {then: sent} write=1/0 {while it waits: written} call=1/0 {before the server reads:} {afterwards: written} receive=1/0 {at the end: headers}
+q1440.pending.asynchronous.chunked.WriteData_waits.WinHttpQueryDataAvailable	OK	0x00000000	-	send=1 {then: sent} write=1/0 {while it waits: written} call=0/12019 {before the server reads:} {afterwards:} receive=1/0 {at the end: headers}
+q1440.pending.asynchronous.chunked.WriteData_waits.WinHttpReadData	OK	0x00000000	-	send=1 {then: sent} write=1/0 {while it waits: written} call=0/12019 {before the server reads:} {afterwards:} receive=1/0 {at the end: headers}
+q1440.pending.asynchronous.chunked.WriteData_waits.WinHttpCloseHandle	OK	0x00000000	-	send=1 {then: sent} write=1/0 {while it waits: written} call=1/0 {before the server reads:} {afterwards:}
+q1440.pending.asynchronous.chunked.WriteData_waits.nothing	OK	0x00000000	-	send=1 {then: sent} write=1/0 {while it waits: written} call=1/0 {before the server reads:} {afterwards:} receive=1/0 {at the end: headers}
+q1440.pending.end	INFO	-	-	starts=15

@@ -1,0 +1,9 @@
+1	q1440.susp.any.event_and_completion_port.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=0; event not signaled completion_port signaled again signaled
+2	q1440.susp.any.event_and_completion_port.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=1; event signaled completion_port signaled again signaled
+3	q1440.susp.any.event_and_completion_port.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=0; event not signaled completion_port signaled again signaled
+1	q1440.susp.any.event_and_manual_event.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=0; event not signaled manual_event signaled again signaled
+2	q1440.susp.any.event_and_manual_event.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=1; event signaled manual_event signaled again signaled
+3	q1440.susp.any.event_and_manual_event.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=0; event not signaled manual_event signaled again signaled
+1	q1440.susp.any.event_and_process.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=1; event signaled process signaled again signaled
+2	q1440.susp.any.event_and_process.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=0; event not signaled process signaled again signaled
+3	q1440.susp.any.event_and_process.1_while_stopped.0_after_the_resume	OK	0x00000000	-	index=0; event not signaled process signaled again signaled

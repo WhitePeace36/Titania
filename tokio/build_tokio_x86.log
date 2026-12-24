@@ -1,0 +1,120 @@
+       31000 .rdata
+        A000 .reloc
+       C6000 .text
+=== tokio_tcp_echo
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x86\tokio_tcp_echo.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    kernel32.dll
+    ntdll.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       2F000 .rdata
+        9000 .reloc
+       BB000 .text
+=== tokio_tcp_shutdown
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x86\tokio_tcp_shutdown.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    kernel32.dll
+    ntdll.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       30000 .rdata
+        A000 .reloc
+       C2000 .text
+=== tokio_tcp_split
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x86\tokio_tcp_split.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    kernel32.dll
+    ntdll.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       2D000 .rdata
+        9000 .reloc
+       B4000 .text
+=== tokio_tcp_stream
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x86\tokio_tcp_stream.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    kernel32.dll
+    ntdll.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       31000 .rdata
+        A000 .reloc
+       C1000 .text
+=== tokio_udp
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x86\tokio_udp.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    kernel32.dll
+    ntdll.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       36000 .rdata
+        B000 .reloc
+       E5000 .text
+
+bin/x86: 26.6 MB

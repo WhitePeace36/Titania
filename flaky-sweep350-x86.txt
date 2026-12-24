@@ -1,0 +1,7 @@
+q1440.bin.allowed_again
+q1440.bin.as_it_is
+q1440.bin.bin_of_the_drive_not_listable
+q1440.bin.own_bin_not_listable
+q1440.bin.with_one_file_in_it
+q1440.op.DELETE.nothing_denied
+q1440.op.end

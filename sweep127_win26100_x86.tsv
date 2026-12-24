@@ -1,0 +1,296 @@
+#oracle v2 suite=q1440tests1 ptr=4 groups=3
+q1440.tests_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.tests_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.tests_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.tests_env.end	INFO	-	-	starts=1
+q1440.run_alone.setup	INFO	-	-	programs=1
+q1440.run_alone.procscope_581.fail_01	OK	-	-	FAIL line 169: !len && !max && !name && !ct 
+q1440.run_alone.procscope_581.fail_02	OK	-	-	FAIL line 173: !tid 
+q1440.run_alone.procscope_581.fail_03	OK	-	-	FAIL line 173: !tid 
+q1440.run_alone.procscope_581.fail_04	OK	-	-	FAIL line 173: !tid 
+q1440.run_alone.procscope_581.fail_05	OK	-	-	FAIL line 173: !tid 
+q1440.run_alone.procscope_581.fail_06	OK	-	-	FAIL line 173: !tid 
+q1440.run_alone.procscope_581.fail_07	OK	-	-	FAIL line 173: !tid 
+q1440.run_alone.procscope_581.fail_08	OK	-	-	FAIL line 173: !tid 
+q1440.run_alone.procscope_581.fail_09	OK	-	-	FAIL line 173: !tid 
+q1440.run_alone.procscope_581.fail_10	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_11	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_12	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_13	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_14	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_15	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_16	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_17	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_18	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_19	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_20	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_21	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_22	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_23	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_24	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_25	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_26	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_27	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_28	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_29	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_30	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_31	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_32	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_33	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_34	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_35	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_36	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_37	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_38	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_39	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_40	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_41	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_42	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_43	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_44	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_45	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_46	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_47	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_48	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_49	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_50	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_51	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_52	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_53	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_54	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_55	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_56	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_57	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_58	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_59	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_60	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_61	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_62	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_63	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_64	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_65	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_66	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_67	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_68	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_69	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_70	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_71	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_72	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_73	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_74	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_75	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_76	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_77	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_78	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581.fail_79	OK	-	-	FAIL line 178: pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth 
+q1440.run_alone.procscope_581.fail_80	OK	-	-	FAIL line 176: !h && GetLastError() == ERROR_ACCESS_DENIED 
+q1440.run_alone.procscope_581	OK	0xC0000005	-	fails=80 last=FAIL line 140: nt_open_process(pid, &nh) =
+q1440.run_alone.kernelext	OK	0xC0000005	-	fails=0 last=
+q1440.run_alone.end	INFO	-	-	starts=1
+q1440.run.setup	INFO	-	-	programs=1
+q1440.run.export_parity	OK	0xC0000005	-	fails=0 last=
+q1440.run.stackalign.fail_01	OK	-	-	FAIL line 414 (mod 0): CALL(mod, p_gpa, P(nt), P("__wine_get_unix_env")) != 0 
+q1440.run.stackalign	OK	0xC0000029	-	fails=1 last=FAIL line 414 (mod 0): CALL(mod, p_gpa, P(nt), P("__wine_get_unix_env")) != 0 
+q1440.run.wave_957.fail_01	OK	-	-	FAIL [tests/wave_957.c:190]: NtContinueEx misaligned ka st=0xc000000d 
+q1440.run.wave_957.fail_02	OK	-	-	FAIL [tests/wave_957.c:225]: MapViewOfFile3 misaligned ep v=00000000 gle=87 
+q1440.run.wave_957.fail_03	OK	-	-	FAIL [tests/wave_957.c:232]: VirtualAlloc2 misaligned ep v=00000000 gle=87 
+q1440.run.wave_957.fail_04	OK	-	-	FAIL [tests/wave_957.c:279]: ucrtbase.dll _wstat64(C:\NUL) r=0 errno=0 mode=020000 dev=4294967295 
+q1440.run.wave_957.fail_05	OK	-	-	FAIL [tests/wave_957.c:260]: msvcrt.dll stat exports 
+q1440.run.wave_957.fail_06	OK	-	-	WAVE_957 FAILED (5) 
+q1440.run.wave_957	OK	0x00000001	-	fails=6 last=WAVE_957 FAILED (5) 
+q1440.run.wave_1307_ntdll_conformance.fail_01	OK	-	-	FAIL tests/wave_1307_ntdll_conformance.c:321: pRetPfn(&c, &w, &k) == 0 && c && w && k && (uintptr_t)w == (uintptr_t)c + 0xC0 NtUserPfn 
+q1440.run.wave_1307_ntdll_conformance.fail_02	OK	-	-	FAIL tests/wave_1307_ntdll_conformance.c:322: pResPfn() == 0 RtlResetNtUserPfn 
+q1440.run.wave_1307_ntdll_conformance.fail_03	OK	-	-	FAIL tests/wave_1307_ntdll_conformance.c:343: h != NULL RtlCreateHeap with CommitRoutine 
+q1440.run.wave_1307_ntdll_conformance.fail_04	OK	-	-	FAIL tests/wave_1307_ntdll_conformance.c:562: pQIP(GetCurrentProcess(), 0, &pbi, sizeof pbi, NULL) == 0 && pbi.BasePrio == 6 PBI base=0 
+q1440.run.wave_1307_ntdll_conformance.fail_05	OK	-	-	FAIL tests/wave_1307_ntdll_conformance.c:563: pQIT(GetCurrentThread(), 0, &tbi, sizeof tbi, NULL) == 0 && tbi.Priority == 4 TBI after SetPriorityClass=12 
+q1440.run.wave_1307_ntdll_conformance.fail_06	OK	-	-	FAIL tests/wave_1307_ntdll_conformance.c:566: pQIP(GetCurrentProcess(), 0, &pbi, sizeof pbi, NULL) == 0 && pbi.BasePrio == 5 PBI custom base=0 
+q1440.run.wave_1307_ntdll_conformance.fail_07	OK	-	-	FAIL tests/wave_1307_ntdll_conformance.c:567: pQIT(GetCurrentThread(), 0, &tbi, sizeof tbi, NULL) == 0 && tbi.Priority == 3 TBI custom base=4 
+q1440.run.wave_1307_ntdll_conformance.fail_08	OK	-	-	FAIL tests/wave_1307_ntdll_conformance.c:588: pSIP(GetCurrentProcess(), 9, &pat, sizeof pat) == (NTSTATUS)0xC000012Bu PAT already in use 
+q1440.run.wave_1307_ntdll_conformance.fail_09	OK	-	-	WAVE_1307_NTDLL_CONFORMANCE FAILED (8) 
+q1440.run.wave_1307_ntdll_conformance	OK	0x00000001	-	fails=9 last=WAVE_1307_NTDLL_CONFORMANCE FAILED (8) 
+q1440.run.wave_1170_core_vm_sync_loader_fixes	OK	0xC000000D	-	fails=0 last=
+q1440.run.siblings_545	OK	0xC0000005	-	fails=0 last=
+q1440.run.arc_ntremoveio_536.fail_01	OK	-	-	FAIL tests/arc_ntremoveio_536.c:134: pRm(selfp, NULL, &apc_slot, (IOSB_ *)(uintptr_t)0x9, NULL) == 0xc0000005, want 0xc0000024 
+q1440.run.arc_ntremoveio_536.fail_02	OK	-	-	FAIL tests/arc_ntremoveio_536.c:135: pRm(selft, NULL, &apc_slot, (IOSB_ *)(uintptr_t)0x9, NULL) == 0xc0000005, want 0xc0000024 
+q1440.run.arc_ntremoveio_536.fail_03	OK	-	-	FAIL tests/arc_ntremoveio_536.c:136: pRm(ev, NULL, &apc_slot, (IOSB_ *)(uintptr_t)0x9, NULL) == 0xc0000005, want 0xc0000024 
+q1440.run.arc_ntremoveio_536.fail_04	OK	-	-	FAIL tests/arc_ntremoveio_536.c:137: pRm(badh, NULL, &apc_slot, (IOSB_ *)(uintptr_t)0x9, bad_to) == 0xc0000005, want 0xc0000008 
+q1440.run.arc_ntremoveio_536.fail_05	OK	-	-	FAIL tests/arc_ntremoveio_536.c:150: pRawRm(selfp, NULL, &apc_slot, (IOSB_ *)(uintptr_t)0x9, NULL) == 0xc0000005, want 0xc0000024 
+q1440.run.arc_ntremoveio_536.fail_06	OK	-	-	FAIL tests/arc_ntremoveio_536.c:151: pRawRm(badh, NULL, &apc_slot, (IOSB_ *)(uintptr_t)0x9, NULL) == 0xc0000005, want 0xc0000008 
+q1440.run.arc_ntremoveio_536.fail_07	OK	-	-	FAIL tests/arc_ntremoveio_536.c:157: pRmEx(selfp, (FIOCI_ *)(uintptr_t)0x9, 1, NULL, bad_to, FALSE) == 0xc0000005, want 0xc0000024 
+q1440.run.arc_ntremoveio_536.fail_08	OK	-	-	FAIL tests/arc_ntremoveio_536.c:158: pRmEx(ev, NULL, 1, NULL, bad_to, FALSE) == 0xc000000d, want 0xc0000024 
+q1440.run.arc_ntremoveio_536.fail_09	OK	-	-	FAIL tests/arc_ntremoveio_536.c:159: pRmEx(badh, (FIOCI_ *)(uintptr_t)0x9, 1, NULL, bad_to, FALSE) == 0xc0000005, want 0xc0000008 
+q1440.run.arc_ntremoveio_536.fail_10	OK	-	-	FAIL tests/arc_ntremoveio_536.c:162: pQry(selfp, 0, (void *)(uintptr_t)0x9, 4, (ULONG *)(uintptr_t)0x9) == 0x80000002, want 0xc0000024 
+q1440.run.arc_ntremoveio_536.fail_11	OK	-	-	FAIL tests/arc_ntremoveio_536.c:163: pQry(ev, 0, NULL, 4, (ULONG *)(uintptr_t)0x100) == 0xc0000005, want 0xc0000024 
+q1440.run.arc_ntremoveio_536.fail_12	OK	-	-	FAIL tests/arc_ntremoveio_536.c:164: pQry(badh, 0, (void *)(uintptr_t)0x9, 4, (ULONG *)(uintptr_t)0x9) == 0x80000002, want 0xc0000008 
+q1440.run.arc_ntremoveio_536.fail_13	OK	-	-	FAIL tests/arc_ntremoveio_536.c:178: pRm(iocp, &key_slot, &apc_slot, (IOSB_ *)(uintptr_t)0x9, &zero) == 0xc0000005, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_14	OK	-	-	FAIL tests/arc_ntremoveio_536.c:179: pRm(iocp, (ULONG_PTR *)(uintptr_t)0x9, &apc_slot, &iosb, &zero) == 0xc0000005, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_15	OK	-	-	FAIL tests/arc_ntremoveio_536.c:180: pRm(iocp, &key_slot, (void **)(uintptr_t)0x9, &iosb, &zero) == 0xc0000005, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_16	OK	-	-	FAIL tests/arc_ntremoveio_536.c:181: pRm(iocp, &key_slot, &apc_slot, &iosb, (const LARGE_INTEGER *)(uintptr_t)0x9) == 0xc0000005, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_17	OK	-	-	FAIL tests/arc_ntremoveio_536.c:183: pRm(iocp, (ULONG_PTR *)(pg + off), &apc_slot, &iosb, &zero) == 0x00000000, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_18	OK	-	-	FAIL tests/arc_ntremoveio_536.c:184: pRm(iocp, &key_slot, (void **)(pg + off), &iosb, &zero) == 0x00000102, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_19	OK	-	-	FAIL tests/arc_ntremoveio_536.c:185: pRm(iocp, &key_slot, &apc_slot, (IOSB_ *)(pg + off), &zero) == 0x00000102, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_20	OK	-	-	FAIL tests/arc_ntremoveio_536.c:186: pRm(iocp, &key_slot, &apc_slot, &iosb, (const LARGE_INTEGER *)(pg + off)) == 0x00000102, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_21	OK	-	-	FAIL tests/arc_ntremoveio_536.c:183: pRm(iocp, (ULONG_PTR *)(pg + off), &apc_slot, &iosb, &zero) == 0x00000102, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_22	OK	-	-	FAIL tests/arc_ntremoveio_536.c:184: pRm(iocp, &key_slot, (void **)(pg + off), &iosb, &zero) == 0x00000102, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_23	OK	-	-	FAIL tests/arc_ntremoveio_536.c:185: pRm(iocp, &key_slot, &apc_slot, (IOSB_ *)(pg + off), &zero) == 0x00000102, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_24	OK	-	-	FAIL tests/arc_ntremoveio_536.c:186: pRm(iocp, &key_slot, &apc_slot, &iosb, (const LARGE_INTEGER *)(pg + off)) == 0x00000102, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_25	OK	-	-	FAIL tests/arc_ntremoveio_536.c:183: pRm(iocp, (ULONG_PTR *)(pg + off), &apc_slot, &iosb, &zero) == 0x00000102, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_26	OK	-	-	FAIL tests/arc_ntremoveio_536.c:184: pRm(iocp, &key_slot, (void **)(pg + off), &iosb, &zero) == 0x00000102, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_27	OK	-	-	FAIL tests/arc_ntremoveio_536.c:185: pRm(iocp, &key_slot, &apc_slot, (IOSB_ *)(pg + off), &zero) == 0x00000102, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_28	OK	-	-	FAIL tests/arc_ntremoveio_536.c:186: pRm(iocp, &key_slot, &apc_slot, &iosb, (const LARGE_INTEGER *)(pg + off)) == 0x00000102, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_29	OK	-	-	FAIL tests/arc_ntremoveio_536.c:198: pRm(iocp, &key_slot, &apc_slot, (IOSB_ *)(pg + 0x1001), &zero) == 0x80000001, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_30	OK	-	-	FAIL tests/arc_ntremoveio_536.c:199: pRm(iocp, &key_slot, &apc_slot, (IOSB_ *)(pg + 0x1000), &zero) == 0x00000102, want 0x80000001 
+q1440.run.arc_ntremoveio_536.fail_31	OK	-	-	FAIL tests/arc_ntremoveio_536.c:205: pRm(iocp, (ULONG_PTR *)(pg + 0x04), (void **)(pg + 0x24), (IOSB_ *)(pg + 0x44), to4) == 0x00000102, want 0x00000000 
+q1440.run.arc_ntremoveio_536.fail_32	OK	-	-	FAIL tests/arc_ntremoveio_536.c:210: got_key == 0x1234 && got_apc == (void *)(uintptr_t)0x5678 && got_io.Information == 0x42 â€” 4-byte-aligned NtRemoveIoCompletion data mismatch 
+q1440.run.arc_ntremoveio_536.fail_33	OK	-	-	FAIL tests/arc_ntremoveio_536.c:215: pRmEx(iocp, (FIOCI_ *)(uintptr_t)0x9, 1, &wr, &zero, FALSE) == 0xc0000005, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_34	OK	-	-	FAIL tests/arc_ntremoveio_536.c:216: pRmEx(iocp, (FIOCI_ *)(pg + 1), 1, &wr, &zero, FALSE) == 0x00000102, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_35	OK	-	-	FAIL tests/arc_ntremoveio_536.c:217: pRmEx(iocp, fi, 1, (ULONG *)(pg + 1), &zero, FALSE) == 0x00000102, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_36	OK	-	-	FAIL tests/arc_ntremoveio_536.c:218: pRmEx(iocp, fi, 1, &wr, (const LARGE_INTEGER *)(pg + 1), FALSE) == 0x00000102, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_37	OK	-	-	FAIL tests/arc_ntremoveio_536.c:219: pRmEx(iocp, NULL, 1, &wr, &zero, FALSE) == 0xc000000d, want 0xc0000005 
+q1440.run.arc_ntremoveio_536.fail_38	OK	-	-	FAIL tests/arc_ntremoveio_536.c:222: pRmEx(iocp, (FIOCI_ *)(pg + 0x1001), 1, &wr, &zero, FALSE) == 0x00000102, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_39	OK	-	-	FAIL tests/arc_ntremoveio_536.c:223: pRmEx(iocp, (FIOCI_ *)(pg + 0x1000), 1, &wr, &zero, FALSE) == 0x00000102, want 0x80000001 
+q1440.run.arc_ntremoveio_536.fail_40	OK	-	-	FAIL tests/arc_ntremoveio_536.c:227: pQry(iocp, 0, &depth, 4, (ULONG *)(pg + 1)) == 0x00000000, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_41	OK	-	-	FAIL tests/arc_ntremoveio_536.c:234: rlen == 4 â€” NtQueryIoCompletion size query rlen=0 
+q1440.run.arc_ntremoveio_536.fail_42	OK	-	-	FAIL tests/arc_ntremoveio_536.c:237: depth == 1 && rlen == 4 â€” NtQueryIoCompletion depth=0 rlen=4 
+q1440.run.arc_ntremoveio_536.fail_43	OK	-	-	FAIL tests/arc_ntremoveio_536.c:240: pRmEx(iocp, fi, 1, &wr, &zero, FALSE) == 0x00000102, want 0x00000000 
+q1440.run.arc_ntremoveio_536.fail_44	OK	-	-	FAIL tests/arc_ntremoveio_536.c:241: wr == 1 && fi[0].CompletionKey == 0x88 && fi[0].IoStatusBlock.Information == 0x77 â€” Ex dequeue mismatch 
+q1440.run.arc_ntremoveio_536.fail_45	OK	-	-	FAIL tests/arc_ntremoveio_536.c:333: pWFSO(ev, FALSE, mis_to) == 0xc0000005, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_46	OK	-	-	FAIL tests/arc_ntremoveio_536.c:334: pWFSO(ev, FALSE, (const LARGE_INTEGER *)(pg + 1)) == 0x00000000, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_47	OK	-	-	FAIL tests/arc_ntremoveio_536.c:335: pWFSO(ev, FALSE, (const LARGE_INTEGER *)(pg + 2)) == 0x00000000, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_48	OK	-	-	FAIL tests/arc_ntremoveio_536.c:336: pWFSO(ev, FALSE, (const LARGE_INTEGER *)(pg + 3)) == 0x00000000, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_49	OK	-	-	FAIL tests/arc_ntremoveio_536.c:343: pWFMO(1, &ev, 0, FALSE, mis_to) == 0xc0000005, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_50	OK	-	-	FAIL tests/arc_ntremoveio_536.c:344: pWFMO(1, &ev, 0, FALSE, (const LARGE_INTEGER *)(pg + 1)) == 0x00000000, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_51	OK	-	-	FAIL tests/arc_ntremoveio_536.c:352: pDelay(FALSE, to4) == 0x40000024, want 0x00000000 
+q1440.run.arc_ntremoveio_536.fail_52	OK	-	-	FAIL tests/arc_ntremoveio_536.c:354: pSetTmr((HANDLE)(uintptr_t)0xdead0, mis_to, NULL, NULL, FALSE, 0, NULL) == 0xc0000005, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_53	OK	-	-	FAIL tests/arc_ntremoveio_536.c:355: pSetTmr((HANDLE)(uintptr_t)0xdead0, (const LARGE_INTEGER *)(pg + 1), NULL, NULL, FALSE, 0, NULL) == 0xc0000008, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_54	OK	-	-	FAIL tests/arc_ntremoveio_536.c:358: pWKE((HANDLE)(INT_PTR)-1, NULL, FALSE, mis_to) == 0xc0000005, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_55	OK	-	-	FAIL tests/arc_ntremoveio_536.c:359: pWKE((HANDLE)(INT_PTR)-1, NULL, FALSE, (const LARGE_INTEGER *)(pg + 1)) == 0xc0000024, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_56	OK	-	-	FAIL tests/arc_ntremoveio_536.c:384: pQIF(fh, mis_io, fbuf, sizeof fbuf, 16 ) == 0xc0000005, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_57	OK	-	-	FAIL tests/arc_ntremoveio_536.c:385: pQIF(fh, mis_io1, fbuf, sizeof fbuf, 16) == 0x00000000, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_58	OK	-	-	FAIL tests/arc_ntremoveio_536.c:389: pSIF(fh, mis_io, fbuf, 8, 14 ) == 0xc0000005, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_59	OK	-	-	FAIL tests/arc_ntremoveio_536.c:390: pSIF(fh, mis_io1, fbuf, 8, 14) == 0x00000000, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_60	OK	-	-	FAIL tests/arc_ntremoveio_536.c:393: pQVIF(fh, mis_io, fbuf, 8, 4 ) == 0xc0000005, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_61	OK	-	-	FAIL tests/arc_ntremoveio_536.c:394: pQVIF(fh, mis_io1, fbuf, 8, 4) == 0x00000000, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_62	OK	-	-	FAIL tests/arc_ntremoveio_536.c:397: pFlush(fh, mis_io) == 0xc0000005, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_63	OK	-	-	FAIL tests/arc_ntremoveio_536.c:398: pFlush(fh, mis_io1) == 0x00000000, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_64	OK	-	-	FAIL tests/arc_ntremoveio_536.c:401: pLock(fh, NULL, NULL, NULL, mis_io, &off0, &len4, 0, TRUE, TRUE) == 0xc0000005, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_65	OK	-	-	FAIL tests/arc_ntremoveio_536.c:404: pLock(fh, NULL, NULL, NULL, io4, &off0, &len4, 0, TRUE, TRUE) == 0xc0000055, want 0x00000000 
+q1440.run.arc_ntremoveio_536.fail_66	OK	-	-	FAIL tests/arc_ntremoveio_536.c:406: pUnlock(fh, mis_io, &off0, &len4, 0) == 0xc0000005, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_67	OK	-	-	FAIL tests/arc_ntremoveio_536.c:408: pUnlock(fh, io4, &off0, &len4, 0) == 0xc000007e, want 0x00000000 
+q1440.run.arc_ntremoveio_536.fail_68	OK	-	-	FAIL tests/arc_ntremoveio_536.c:410: pIoctl(fh, NULL, NULL, NULL, mis_io, 0, NULL, 0, NULL, 0) == 0xc0000005, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_69	OK	-	-	FAIL tests/arc_ntremoveio_536.c:411: pIoctl(fh, NULL, NULL, NULL, mis_io1, 0, NULL, 0, NULL, 0) == 0xc000000d, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_70	OK	-	-	FAIL tests/arc_ntremoveio_536.c:415: pCrFile(&out_h, GENERIC_READ, NULL, mis_io, NULL, 0, FILE_SHARE_READ, 1, 0, NULL, 0) == 0xc000000d, want 0x80000002 
+q1440.run.arc_ntremoveio_536.fail_71	OK	-	-	ARC_NTREMOVEIO_536 FAIL (70 failures) 
+q1440.run.arc_ntremoveio_536	OK	0x00000001	-	fails=71 last=ARC_NTREMOVEIO_536 FAIL (70 failures) 
+q1440.run.realgame_arc_probe_496	TIMEOUT	-	-	-
+q1440.run.wave_1401_titania_h_tls.fail_01	OK	-	-	FAIL tests/wave_1401_titania_h_tls.c:139: IOCP status_to_error clobbered TEB.LastStatusValue: got 0xc000014b want 0xc00000bb 
+q1440.run.wave_1401_titania_h_tls.fail_02	OK	-	-	FAIL tests/wave_1401_titania_h_tls.c:180: TEB.LastStatusValue changed across SleepEx: 0xc000014b 
+q1440.run.wave_1401_titania_h_tls.fail_03	OK	-	-	FAIL tests/wave_1401_titania_h_tls.c:219: threadpool io_error clobbered worker TEB.LastStatusValue to STATUS_PIPE_BROKEN 
+q1440.run.wave_1401_titania_h_tls.fail_04	OK	-	-	FAIL tests/wave_1401_titania_h_tls.c:260: file EOF APC clobbered TEB.LastStatusValue: 0xc0000011 
+q1440.run.wave_1401_titania_h_tls.fail_05	OK	-	-	FAIL tests/wave_1401_titania_h_tls.c:288: ws2 ntstatus_to_wsa clobbered TEB.LastStatusValue: got 0x00000102 want 0xc00000bb 
+q1440.run.wave_1401_titania_h_tls.fail_06	OK	-	-	FAIL tests/wave_1401_titania_h_tls.c:472: CLSID_Colour ReceiveConnection 13x-7 hr=0x8000ffff 
+q1440.run.wave_1401_titania_h_tls.fail_07	OK	-	-	FAIL tests/wave_1401_titania_h_tls.c:565: mp3_pad1 Connect hr=0x80040207 
+q1440.run.wave_1401_titania_h_tls.fail_08	OK	-	-	FAIL tests/wave_1401_titania_h_tls.c:576: mp3_pad1 splitter created no output pin 
+q1440.run.wave_1401_titania_h_tls.fail_09	OK	-	-	FAIL tests/wave_1401_titania_h_tls.c:565: mp3_pad0 Connect hr=0x80040207 
+q1440.run.wave_1401_titania_h_tls.fail_10	OK	-	-	FAIL tests/wave_1401_titania_h_tls.c:576: mp3_pad0 splitter created no output pin 
+q1440.run.wave_1401_titania_h_tls.fail_11	OK	-	-	FAIL tests/wave_1401_titania_h_tls.c:565: mp2_l1_pad1 Connect hr=0x80040207 
+q1440.run.wave_1401_titania_h_tls.fail_12	OK	-	-	FAIL tests/wave_1401_titania_h_tls.c:576: mp2_l1_pad1 splitter created no output pin 
+q1440.run.wave_1401_titania_h_tls.fail_13	OK	-	-	WAVE_1401_TITANIA_H_TLS FAILED (94 pass, 12 fail) 
+q1440.run.wave_1401_titania_h_tls	OK	0x00000001	-	fails=13 last=WAVE_1401_TITANIA_H_TLS FAILED (94 pass, 12 fail) 
+q1440.run.wave_911.fail_01	OK	-	-	FAIL line 288: SetNamedPipeHandleState(pdir) gle=5 
+q1440.run.wave_911.fail_02	OK	-	-	FAIL line 295: GetFileInformationByHandle(pdir) gle=0 
+q1440.run.wave_911.fail_03	OK	-	-	FAIL line 424: FindFirstFileW after close fh2=FFFFFFFF gle=18 
+q1440.run.wave_911.fail_04	OK	-	-	FAIL line 475: 44B guard[0] call2 r2=0 px0=0 want=0x40102030 
+q1440.run.wave_911.fail_05	OK	-	-	FAIL line 475: 44B guard[1] call2 r2=0 px0=0 want=0x40102030 
+q1440.run.wave_911.fail_06	OK	-	-	FAIL line 517: custom RGBA out_px[0]=0x40102030 want=0x00302010 
+q1440.run.wave_911.fail_07	OK	-	-	FAIL line 518: custom masks mutated 
+q1440.run.wave_911.fail_08	OK	-	-	FAIL line 529: GetDIBits BI_ALPHABITFIELDS sz=0 px0=0 
+q1440.run.wave_911.fail_09	OK	-	-	FAIL line 534: SetDIBits BI_ALPHABITFIELDS 
+q1440.run.wave_911.fail_10	OK	-	-	FAIL line 536: SetDIBits BI_ALPHABITFIELDS round-trip px0=0 
+q1440.run.wave_911.fail_11	OK	-	-	WAVE_911 FAILED (10 failures) 
+q1440.run.wave_911	OK	0x00000001	-	fails=11 last=WAVE_911 FAILED (10 failures) 
+q1440.run.wave_1150_go_afunix_acceptex.fail_01	OK	-	-	FAIL tests/wave_1150_go_afunix_acceptex.c:192: AcceptEx GetOverlappedResult failed (122) 
+q1440.run.wave_1150_go_afunix_acceptex.fail_02	OK	-	-	FAIL tests/wave_1150_go_afunix_acceptex.c:197: GetAcceptExSockaddrs local la=00DFF216 ll=43692 fam=43690 
+q1440.run.wave_1150_go_afunix_acceptex.fail_03	OK	-	-	FAIL tests/wave_1150_go_afunix_acceptex.c:201: local sun_path='ªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªªª' want='<tmp>tt_w1150_2748\ax.sock' 
+q1440.run.wave_1150_go_afunix_acceptex.fail_04	OK	-	-	FAIL tests/wave_1150_go_afunix_acceptex.c:203: GetAcceptExSockaddrs remote ra=00DFF282 rl=43692 fam=43690 
+q1440.run.wave_1150_go_afunix_acceptex.fail_05	OK	-	-	FAIL tests/wave_1150_go_afunix_acceptex.c:207: unnamed remote sun_path not NUL-cleared: aa aa 
+q1440.run.wave_1150_go_afunix_acceptex.fail_06	OK	-	-	FAIL tests/wave_1150_go_afunix_acceptex.c:212: SO_UPDATE_ACCEPT_CONTEXT(AF_UNIX) failed (10057) 
+q1440.run.wave_1150_go_afunix_acceptex.fail_07	OK	-	-	FAIL tests/wave_1150_go_afunix_acceptex.c:220: recv got -1 '' 
+q1440.run.wave_1150_go_afunix_acceptex.fail_08	OK	-	-	FAIL tests/wave_1150_go_afunix_acceptex.c:228: 0-byte WSARecv after CloseWrite: r=-1 got=99 err=10057 
+q1440.run.wave_1150_go_afunix_acceptex.fail_09	OK	-	-	FAIL tests/wave_1150_go_afunix_acceptex.c:230: recv after CloseWrite got -1 (want 0 EOF) 
+q1440.run.wave_1150_go_afunix_acceptex	OK	0xC0000005	-	fails=9 last=FAIL tests/wave_1150_go_afunix_acceptex.c:230: recv after CloseWrite got -1 (want 0 EOF) 
+q1440.run.wave_851.fail_01	OK	-	-	FAIL line 359: GetFileAttributesW(pnt) != INVALID_FILE_ATTRIBUTES (err 123) 
+q1440.run.wave_851.fail_02	OK	-	-	FAIL line 360: GetFileAttributesW(pgr) != INVALID_FILE_ATTRIBUTES (err 123) 
+q1440.run.wave_851.fail_03	OK	-	-	FAIL line 362: hgr != INVALID_HANDLE_VALUE (err 123) 
+q1440.run.wave_851.fail_04	OK	-	-	WAVE_851 FAILED (3) 
+q1440.run.wave_851	OK	0x00000001	-	fails=4 last=WAVE_851 FAILED (3) 
+q1440.run.wave_956.fail_01	OK	-	-	FAIL [tests/wave_956.c:230]: create sam0 
+q1440.run.wave_956.fail_02	OK	-	-	FAIL [tests/wave_956.c:232]: phantom_sam0 must not exist 
+q1440.run.wave_956.fail_03	OK	-	-	FAIL [tests/wave_956.c:321]: pre-startup closesocket(INVALID) err=10093 
+q1440.run.wave_956.fail_04	OK	-	-	WAVE_956 FAILED (3 failures) 
+q1440.run.wave_956	OK	0x00000001	-	fails=4 last=WAVE_956 FAILED (3 failures) 
+q1440.run.ntdll_conf_583	OK	0xC0000005	-	fails=0 last=
+q1440.run.cxx_n-fh3\cxxeh64	OK	0xC0000139	-	fails=0 last=
+q1440.run.cxx_n-fh3\cxxeh64.noexcept	OK	0xC0000139	-	fails=0 last=
+q1440.run.cxx_n-fh3\cxxeh64.dtorthrow	OK	0xC0000139	-	fails=0 last=
+q1440.run.cxx_n-fh3\cxxeh64.sehdtorthrow	OK	0xC0000139	-	fails=0 last=
+q1440.run.cxx_n-fh3\cxxeh64.nesteddtorthrow	OK	0xC0000139	-	fails=0 last=
+q1440.run.cxx_b-fh3\cxxeh64	OK	0xC0000139	-	fails=0 last=
+q1440.run.cxx_b-fh3\cxxeh64.noexcept	OK	0xC0000139	-	fails=0 last=
+q1440.run.cxx_b-fh3\cxxeh64.dtorthrow	OK	0xC0000139	-	fails=0 last=
+q1440.run.cxx_b-fh3\cxxeh64.sehdtorthrow	OK	0xC0000139	-	fails=0 last=
+q1440.run.cxx_b-fh3\cxxeh64.nesteddtorthrow	OK	0xC0000139	-	fails=0 last=
+q1440.run.wave_1345_winstack_livegame_regressions.fail_01	OK	-	-	FAIL line 460: off-TEB UEF recursion depth=9 want 1..2 (must not recurse infinitely) 
+q1440.run.wave_1345_winstack_livegame_regressions.fail_02	OK	-	-	WAVE_1345_WINSTACK_LIVEGAME_REGRESSIONS FAIL (1) 
+q1440.run.wave_1345_winstack_livegame_regressions	OK	0x00000001	-	fails=2 last=WAVE_1345_WINSTACK_LIVEGAME_REGRESSIONS FAIL (1) 
+q1440.run.wave_1113_sweep90_gdi_job_fiber.fail_01	OK	-	-	FAIL line 139: GQCSEx(NULL): r=0 err=6 got=52685 
+q1440.run.wave_1113_sweep90_gdi_job_fiber.fail_02	OK	-	-	FAIL line 293: CreatePolygonRgn(mode=99) err=0 
+q1440.run.wave_1113_sweep90_gdi_job_fiber.fail_03	OK	-	-	FAIL line 332: trailing MoveToEx GetPath n=2 ty=6,3 
+q1440.run.wave_1113_sweep90_gdi_job_fiber	OK	0x00000001	-	fails=3 last=FAIL line 332: trailing MoveToEx GetPath n=2 ty=6,3 
+q1440.run.wave_1348_core_handles_iocp_siblings.fail_01	OK	-	-	FAIL line 199: obj_access(mx) == 0x000F001Fu -- section MAXIMUM_ALLOWED acc=0 
+q1440.run.wave_1348_core_handles_iocp_siblings.fail_02	OK	-	-	FAIL line 310: !DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &out, ACCESS_SYSTEM_SECURITY, FALSE, 0) && GetLastError() == ERROR_PRIVILEGE_NOT_HELD -- DuplicateHandle ACCESS_SYSTEM_SECURITY gle=0 
+q1440.run.wave_1348_core_handles_iocp_siblings.fail_03	OK	-	-	FAIL line 312: pNtDuplicateObject(GetCurrentProcess(), ev, GetCurrentProcess(), &out, ACCESS_SYSTEM_SECURITY, 0, 0) == (NTSTATUS_)0xC0000061 -- NtDuplicateObject ACCESS_SYSTEM_SECURITY 
+q1440.run.wave_1348_core_handles_iocp_siblings.fail_04	OK	-	-	FAIL line 332: st == 0 && part != NULL -- NtCreatePartition(0) st=0xc0000061 
+q1440.run.wave_1348_core_handles_iocp_siblings.fail_05	OK	-	-	FAIL line 334: obj_access(part) == 0 -- Partition(0) GrantedAccess=0xdeadbeef (must be 0, not 0x80000000) 
+q1440.run.wave_1348_core_handles_iocp_siblings	OK	0xC0000005	-	fails=5 last=FAIL line 334: obj_access(part) == 0 -- Partition(0) GrantedAccess=0xdeadbeef (must be 0, not 0x80000000) 
+q1440.run.ntdll_wave1_530	OK	0xC000001D	-	fails=0 last=
+q1440.run.wave_1043_wine_conf_k32	TIMEOUT	-	-	-
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_01	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:170: NtCreateEvent st=c000000d h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_02	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:173: NtOpenEvent st=c000000d h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_03	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:176: NtOpenMutant st=c000000d h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_04	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:179: NtCreateSemaphore st=c000000d h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_05	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:182: NtOpenSemaphore st=c000000d h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_06	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:185: NtCreateTimer st=c00000f2 h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_07	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:188: NtOpenTimer st=c000000d h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_08	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:191: NtOpenIoCompletion st=c000000d h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_09	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:194: NtOpenJobObject st=c000000d h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_10	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:200: NtCreateMutant bad path st=c000003a h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_11	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:209: NtCreateDirectoryObject bad path st=c000003a h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_12	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:214: NtCreateSymbolicLinkObject st=c000000d h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_13	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:218: NtCreateSection bad prot st=c0000045 h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_14	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:223: NtOpenFile missing st=c0000034 h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_15	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:230: NtCreateNamedPipeFile fail st=c000000d h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_16	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:235: NtOpenProcess invalid cid st=c000000b h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_17	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:238: NtOpenProcessToken bad h st=c0000008 h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_18	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:241: NtOpenThreadToken bad h st=c0000008 h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_19	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:244: NtDuplicateToken bad h st=c0000008 h=00000000 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_20	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:349: NtQueryDirectoryFile regular file iosb.Status=deadbeef 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_21	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:380: SCH_CRED_V3 outbound st=0 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_22	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:382: SCH_CRED_V3 inbound st=0 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_23	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:432: ApplyControlToken(&bogus, NULL) 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_24	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:440: CON WRITE TRUNCATE_EXISTING h=FFFFFFFF err=1 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_25	OK	-	-	FAIL tests/wave_1217_wineism_ntdll_sec_k32.c:465: GetConsoleFontSize(sb, 99) = {0,0} err=57 
+q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_26	OK	-	-	WAVE_1217 FAIL (25 failures) 
+q1440.run.wave_1217_wineism_ntdll_sec_k32	OK	0x00000001	-	fails=26 last=WAVE_1217 FAIL (25 failures) 
+q1440.run.win26100_errcodes_749.fail_01	OK	-	-	FAIL [test_group1_ntdll_kernelbase:349]: NtQueueApcThreadEx(special x86) got 0xc0000008 
+q1440.run.win26100_errcodes_749.fail_02	OK	-	-	FAIL [test_group1_ntdll_kernelbase:363]: ConvA2P(NULL) got 0x800703e6 
+q1440.run.win26100_errcodes_749.fail_03	OK	-	-	FAIL [test_group1_ntdll_kernelbase:365]: ConvP2A(NULL) got 0x800703e6 
+q1440.run.win26100_errcodes_749	OK	0xC0000005	-	fails=3 last=FAIL [test_group1_ntdll_kernelbase:365]: ConvP2A(NULL) got 0x800703e6 
+q1440.run.test_hunt5_vm_sync	OK	0xC0000005	-	fails=0 last=
+q1440.run.wave_1340_siblings_async_locks_xproc	OK	0xC0000005	-	fails=0 last=
+q1440.run.wave_1419_hunt5_sync.fail_01	OK	-	-	FAIL [tests/wave_1419_hunt5_sync.c:60]: TitaniaRegionTest unavailable (run with TITANIA_TEST_HOOKS=1) (err=127) 
+q1440.run.wave_1419_hunt5_sync.fail_02	OK	-	-	FAIL [tests/wave_1419_hunt5_sync.c:463]: CreateRandomAccessStreamOverStream failed hr=0x800401f0 (err=0) 
+q1440.run.wave_1419_hunt5_sync.fail_03	OK	-	-	FAIL [tests/wave_1419_hunt5_sync.c:680]: expected SERVICE_RUNNING cp=1419, got state=4 cp=0 (err=0) 
+q1440.run.wave_1419_hunt5_sync.fail_04	OK	-	-	WAVE_1419_HUNT5_SYNC FAIL (3) 
+q1440.run.wave_1419_hunt5_sync	OK	0x00000001	-	fails=4 last=WAVE_1419_HUNT5_SYNC FAIL (3) 
+q1440.run.end	INFO	-	-	starts=1

@@ -1,0 +1,1140 @@
+#oracle v2 suite=q1440devs2 ptr=4 groups=6
+q1440.devs2_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.devs2_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.devs2_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.devs2_env.end	INFO	-	-	starts=1
+q1440.crt.ucrtbase.remove.NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase.remove.nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase.remove.D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase.remove.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase.remove.nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase.remove.NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase.remove.con	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase.remove.conin	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase.remove.conout	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase.remove.com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase.remove.D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase.remove.dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._unlink.NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._unlink.nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._unlink.D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._unlink.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase._unlink.nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._unlink.NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._unlink.con	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase._unlink.conin	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase._unlink.conout	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase._unlink.com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._unlink.D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._unlink.dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._rmdir.NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._rmdir.nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._rmdir.D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._rmdir.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase._rmdir.nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._rmdir.NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._rmdir.con	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase._rmdir.conin	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase._rmdir.conout	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase._rmdir.com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._rmdir.D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._rmdir.dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._mkdir.NUL	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.ucrtbase._mkdir.nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.ucrtbase._mkdir.D-nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.ucrtbase._mkdir.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase._mkdir.nul.txt	OK	0	kept	errno=0 _doserrno=0 in_D: nul.txt=directory old=OLD there=THERE 
+q1440.crt.ucrtbase._mkdir.NUL-colon	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.ucrtbase._mkdir.con	OK	-1	kept	errno=22 _doserrno=267 in_D: nothing_changed
+q1440.crt.ucrtbase._mkdir.conin	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.ucrtbase._mkdir.conout	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.ucrtbase._mkdir.com7	OK	-1	kept	errno=22 _doserrno=267 in_D: nothing_changed
+q1440.crt.ucrtbase._mkdir.D-con	OK	0	kept	errno=0 _doserrno=0 in_D: con=directory old=OLD there=THERE 
+q1440.crt.ucrtbase._mkdir.dot-NUL	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.ucrtbase._access(0).NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(0).nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(0).D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(0).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase._access(0).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._access(0).NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(0).con	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(0).conin	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._access(0).conout	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._access(0).com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._access(0).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._access(0).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(2).NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(2).nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(2).D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(2).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase._access(2).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._access(2).NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(2).con	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(2).conin	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._access(2).conout	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._access(2).com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._access(2).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._access(2).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(4).NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(4).nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(4).D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(4).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase._access(4).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._access(4).NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(4).con	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(4).conin	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._access(4).conout	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._access(4).com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._access(4).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._access(4).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(6).NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(6).nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(6).D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(6).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase._access(6).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._access(6).NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(6).con	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._access(6).conin	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._access(6).conout	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._access(6).com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._access(6).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._access(6).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0400).NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0400).nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0400).D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0400).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0400).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0400).NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0400).con	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0400).conin	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0400).conout	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0400).com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0400).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0400).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0600).NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0600).nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0600).D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0600).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0600).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0600).NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0600).con	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0600).conin	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0600).conout	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0600).com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0600).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._chmod(0600).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wremove.NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wremove.nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wremove.D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wremove.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase._wremove.nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._wremove.NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wremove.con	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase._wremove.conin	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase._wremove.conout	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase._wremove.com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._wremove.D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._wremove.dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wunlink.NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wunlink.nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wunlink.D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wunlink.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase._wunlink.nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._wunlink.NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wunlink.con	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase._wunlink.conin	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase._wunlink.conout	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase._wunlink.com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._wunlink.D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._wunlink.dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wrmdir.NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wrmdir.nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wrmdir.D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wrmdir.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase._wrmdir.nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._wrmdir.NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wrmdir.con	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase._wrmdir.conin	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase._wrmdir.conout	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase._wrmdir.com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._wrmdir.D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._wrmdir.dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wmkdir.NUL	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.ucrtbase._wmkdir.nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.ucrtbase._wmkdir.D-nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.ucrtbase._wmkdir.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase._wmkdir.nul.txt	OK	0	kept	errno=0 _doserrno=0 in_D: nul.txt=directory old=OLD there=THERE 
+q1440.crt.ucrtbase._wmkdir.NUL-colon	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.ucrtbase._wmkdir.con	OK	-1	kept	errno=22 _doserrno=267 in_D: nothing_changed
+q1440.crt.ucrtbase._wmkdir.conin	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.ucrtbase._wmkdir.conout	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.ucrtbase._wmkdir.com7	OK	-1	kept	errno=22 _doserrno=267 in_D: nothing_changed
+q1440.crt.ucrtbase._wmkdir.D-con	OK	0	kept	errno=0 _doserrno=0 in_D: con=directory old=OLD there=THERE 
+q1440.crt.ucrtbase._wmkdir.dot-NUL	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(0).NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(0).nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(0).D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(0).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(0).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(0).NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(0).con	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(0).conin	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(0).conout	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(0).com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(0).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(0).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(2).NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(2).nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(2).D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(2).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(2).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(2).NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(2).con	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(2).conin	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(2).conout	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(2).com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(2).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(2).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(6).NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(6).nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(6).D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(6).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(6).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(6).NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(6).con	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(6).conin	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(6).conout	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(6).com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(6).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._waccess(6).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wchmod(0600).NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wchmod(0600).nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wchmod(0600).D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wchmod(0600).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase._wchmod(0600).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._wchmod(0600).NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wchmod(0600).con	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wchmod(0600).conin	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._wchmod(0600).conout	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.ucrtbase._wchmod(0600).com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._wchmod(0600).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._wchmod(0600).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.from.NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.from.nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.from.D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.from.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.from.nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.from.NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.from.con	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.from.conin	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.from.conout	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.from.com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.from.D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.from.dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.to.NUL	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.to.nul	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.to.D-nul	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.to.D-missing-nul	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.to.nul.txt	OK	0	kept	errno=0 _doserrno=0 in_D: nul.txt=THERE old=OLD 
+q1440.crt.ucrtbase.rename.to.NUL-colon	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.to.con	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.to.conin	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.to.conout	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.to.com7	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.ucrtbase.rename.to.D-con	OK	0	kept	errno=0 _doserrno=0 in_D: con=THERE old=OLD 
+q1440.crt.ucrtbase.rename.to.dot-NUL	OK	0	kept	errno=0 _doserrno=0 in_D: old=OLD 
+q1440.crt.ucrtbase._wrename.from.NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.from.nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.from.D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.from.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.from.nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.from.NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.from.con	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.from.conin	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.from.conout	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.from.com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.from.D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.from.dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.to.NUL	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.to.nul	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.to.D-nul	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.to.D-missing-nul	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.to.nul.txt	OK	0	kept	errno=0 _doserrno=0 in_D: nul.txt=THERE old=OLD 
+q1440.crt.ucrtbase._wrename.to.NUL-colon	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.to.con	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.to.conin	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.to.conout	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.to.com7	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.ucrtbase._wrename.to.D-con	OK	0	kept	errno=0 _doserrno=0 in_D: con=THERE old=OLD 
+q1440.crt.ucrtbase._wrename.to.dot-NUL	OK	0	kept	errno=0 _doserrno=0 in_D: old=OLD 
+q1440.crt.msvcrt.remove.NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt.remove.nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt.remove.D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt.remove.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt.remove.nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt.remove.NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt.remove.con	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt.remove.conin	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt.remove.conout	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt.remove.com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt.remove.D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt.remove.dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._unlink.NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._unlink.nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._unlink.D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._unlink.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt._unlink.nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._unlink.NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._unlink.con	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt._unlink.conin	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt._unlink.conout	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt._unlink.com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._unlink.D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._unlink.dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._rmdir.NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._rmdir.nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._rmdir.D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._rmdir.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt._rmdir.nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._rmdir.NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._rmdir.con	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt._rmdir.conin	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt._rmdir.conout	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt._rmdir.com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._rmdir.D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._rmdir.dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._mkdir.NUL	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._mkdir.nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._mkdir.D-nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._mkdir.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt._mkdir.nul.txt	OK	0	kept	errno=0 _doserrno=0 in_D: nul.txt=directory old=OLD there=THERE 
+q1440.crt.msvcrt._mkdir.NUL-colon	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._mkdir.con	OK	-1	kept	errno=22 _doserrno=267 in_D: nothing_changed
+q1440.crt.msvcrt._mkdir.conin	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._mkdir.conout	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._mkdir.com7	OK	-1	kept	errno=22 _doserrno=267 in_D: nothing_changed
+q1440.crt.msvcrt._mkdir.D-con	OK	0	kept	errno=0 _doserrno=0 in_D: con=directory old=OLD there=THERE 
+q1440.crt.msvcrt._mkdir.dot-NUL	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(0).NUL	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(0).nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(0).D-nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(0).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt._access(0).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._access(0).NUL-colon	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(0).con	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(0).conin	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(0).conout	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(0).com7	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(0).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._access(0).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._access(2).NUL	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(2).nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(2).D-nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(2).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt._access(2).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._access(2).NUL-colon	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(2).con	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(2).conin	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(2).conout	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(2).com7	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(2).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._access(2).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._access(4).NUL	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(4).nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(4).D-nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(4).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt._access(4).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._access(4).NUL-colon	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(4).con	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(4).conin	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(4).conout	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(4).com7	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(4).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._access(4).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._access(6).NUL	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(6).nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(6).D-nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(6).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt._access(6).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._access(6).NUL-colon	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(6).con	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(6).conin	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(6).conout	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(6).com7	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._access(6).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._access(6).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0400).NUL	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0400).nul	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0400).D-nul	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0400).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0400).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0400).NUL-colon	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0400).con	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0400).conin	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0400).conout	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0400).com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0400).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0400).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0600).NUL	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0600).nul	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0600).D-nul	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0600).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0600).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0600).NUL-colon	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0600).con	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0600).conin	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0600).conout	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0600).com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0600).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._chmod(0600).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wremove.NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wremove.nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wremove.D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wremove.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt._wremove.nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._wremove.NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wremove.con	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt._wremove.conin	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt._wremove.conout	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt._wremove.com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._wremove.D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._wremove.dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wunlink.NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wunlink.nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wunlink.D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wunlink.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt._wunlink.nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._wunlink.NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wunlink.con	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt._wunlink.conin	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt._wunlink.conout	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt._wunlink.com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._wunlink.D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._wunlink.dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wrmdir.NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wrmdir.nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wrmdir.D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wrmdir.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt._wrmdir.nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._wrmdir.NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wrmdir.con	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt._wrmdir.conin	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt._wrmdir.conout	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt._wrmdir.com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._wrmdir.D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._wrmdir.dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wmkdir.NUL	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._wmkdir.nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._wmkdir.D-nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._wmkdir.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt._wmkdir.nul.txt	OK	0	kept	errno=0 _doserrno=0 in_D: nul.txt=directory old=OLD there=THERE 
+q1440.crt.msvcrt._wmkdir.NUL-colon	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._wmkdir.con	OK	-1	kept	errno=22 _doserrno=267 in_D: nothing_changed
+q1440.crt.msvcrt._wmkdir.conin	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._wmkdir.conout	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._wmkdir.com7	OK	-1	kept	errno=22 _doserrno=267 in_D: nothing_changed
+q1440.crt.msvcrt._wmkdir.D-con	OK	0	kept	errno=0 _doserrno=0 in_D: con=directory old=OLD there=THERE 
+q1440.crt.msvcrt._wmkdir.dot-NUL	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(0).NUL	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(0).nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(0).D-nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(0).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(0).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(0).NUL-colon	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(0).con	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(0).conin	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(0).conout	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(0).com7	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(0).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(0).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(2).NUL	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(2).nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(2).D-nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(2).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(2).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(2).NUL-colon	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(2).con	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(2).conin	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(2).conout	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(2).com7	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(2).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(2).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(6).NUL	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(6).nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(6).D-nul	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(6).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(6).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(6).NUL-colon	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(6).con	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(6).conin	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(6).conout	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(6).com7	OK	0	kept	errno=0 _doserrno=0 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(6).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._waccess(6).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wchmod(0600).NUL	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.msvcrt._wchmod(0600).nul	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.msvcrt._wchmod(0600).D-nul	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.msvcrt._wchmod(0600).D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt._wchmod(0600).nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._wchmod(0600).NUL-colon	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.msvcrt._wchmod(0600).con	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wchmod(0600).conin	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.msvcrt._wchmod(0600).conout	OK	-1	kept	errno=22 _doserrno=1 in_D: nothing_changed
+q1440.crt.msvcrt._wchmod(0600).com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._wchmod(0600).D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._wchmod(0600).dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt.rename.from.NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt.rename.from.nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt.rename.from.D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt.rename.from.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt.rename.from.nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt.rename.from.NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt.rename.from.con	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt.rename.from.conin	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt.rename.from.conout	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt.rename.from.com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt.rename.from.D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt.rename.from.dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt.rename.to.NUL	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.msvcrt.rename.to.nul	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.msvcrt.rename.to.D-nul	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.msvcrt.rename.to.D-missing-nul	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.msvcrt.rename.to.nul.txt	OK	0	kept	errno=0 _doserrno=0 in_D: nul.txt=THERE old=OLD 
+q1440.crt.msvcrt.rename.to.NUL-colon	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.msvcrt.rename.to.con	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.msvcrt.rename.to.conin	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.msvcrt.rename.to.conout	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.msvcrt.rename.to.com7	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.msvcrt.rename.to.D-con	OK	0	kept	errno=0 _doserrno=0 in_D: con=THERE old=OLD 
+q1440.crt.msvcrt.rename.to.dot-NUL	OK	0	kept	errno=0 _doserrno=0 in_D: old=OLD 
+q1440.crt.msvcrt._wrename.from.NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.from.nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.from.D-nul	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.from.D-missing-nul	OK	-1	kept	errno=2 _doserrno=3 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.from.nul.txt	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.from.NUL-colon	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.from.con	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.from.conin	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.from.conout	OK	-1	kept	errno=13 _doserrno=5 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.from.com7	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.from.D-con	OK	-1	kept	errno=2 _doserrno=2 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.from.dot-NUL	OK	-1	kept	errno=22 _doserrno=87 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.to.NUL	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.to.nul	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.to.D-nul	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.to.D-missing-nul	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.to.nul.txt	OK	0	kept	errno=0 _doserrno=0 in_D: nul.txt=THERE old=OLD 
+q1440.crt.msvcrt._wrename.to.NUL-colon	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.to.con	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.to.conin	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.to.conout	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.to.com7	OK	-1	kept	errno=17 _doserrno=183 in_D: nothing_changed
+q1440.crt.msvcrt._wrename.to.D-con	OK	0	kept	errno=0 _doserrno=0 in_D: con=THERE old=OLD 
+q1440.crt.msvcrt._wrename.to.dot-NUL	OK	0	kept	errno=0 _doserrno=0 in_D: old=OLD 
+q1440.crt.end	INFO	-	-	starts=1
+q1440.win32.DeleteFileW.alone.CONIN$	OK	0	5	in_D: nothing_changed
+q1440.win32.DeleteFileW.alone.CONOUT$	OK	0	5	in_D: nothing_changed
+q1440.win32.DeleteFileW.alone.CON	OK	0	5	in_D: nothing_changed
+q1440.win32.DeleteFileW.alone.PRN	OK	0	2	in_D: nothing_changed
+q1440.win32.DeleteFileW.alone.AUX	OK	0	2	in_D: nothing_changed
+q1440.win32.DeleteFileW.alone.COM7	OK	0	2	in_D: nothing_changed
+q1440.win32.DeleteFileW.alone.LPT1	OK	0	2	in_D: nothing_changed
+q1440.win32.DeleteFileW.alone.NUL	OK	0	87	in_D: nothing_changed
+q1440.win32.DeleteFileW.alone.NUL-colon	OK	0	87	in_D: nothing_changed
+q1440.win32.DeleteFileW.alone.nul.txt	OK	0	2	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_folder.CONIN$	OK	0	2	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_folder.CONOUT$	OK	0	2	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_folder.CON	OK	0	2	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_folder.PRN	OK	0	2	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_folder.AUX	OK	0	2	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_folder.COM7	OK	0	2	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_folder.LPT1	OK	0	2	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_folder.NUL	OK	0	87	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_folder.NUL-colon	OK	0	87	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_folder.nul.txt	OK	0	2	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_missing_folder.CONIN$	OK	0	3	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_missing_folder.CONOUT$	OK	0	3	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_missing_folder.CON	OK	0	3	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_missing_folder.PRN	OK	0	3	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_missing_folder.AUX	OK	0	3	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_missing_folder.COM7	OK	0	3	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_missing_folder.LPT1	OK	0	3	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_missing_folder.NUL	OK	0	3	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_missing_folder.NUL-colon	OK	0	3	in_D: nothing_changed
+q1440.win32.DeleteFileW.in_a_missing_folder.nul.txt	OK	0	3	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.alone.CONIN$	OK	0	5	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.alone.CONOUT$	OK	0	5	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.alone.CON	OK	0	5	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.alone.PRN	OK	0	2	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.alone.AUX	OK	0	2	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.alone.COM7	OK	0	2	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.alone.LPT1	OK	0	2	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.alone.NUL	OK	0	87	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.alone.NUL-colon	OK	0	87	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.alone.nul.txt	OK	0	2	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_folder.CONIN$	OK	0	2	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_folder.CONOUT$	OK	0	2	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_folder.CON	OK	0	2	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_folder.PRN	OK	0	2	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_folder.AUX	OK	0	2	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_folder.COM7	OK	0	2	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_folder.LPT1	OK	0	2	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_folder.NUL	OK	0	87	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_folder.NUL-colon	OK	0	87	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_folder.nul.txt	OK	0	2	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_missing_folder.CONIN$	OK	0	3	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_missing_folder.CONOUT$	OK	0	3	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_missing_folder.CON	OK	0	3	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_missing_folder.PRN	OK	0	3	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_missing_folder.AUX	OK	0	3	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_missing_folder.COM7	OK	0	3	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_missing_folder.LPT1	OK	0	3	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_missing_folder.NUL	OK	0	3	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_missing_folder.NUL-colon	OK	0	3	in_D: nothing_changed
+q1440.win32.RemoveDirectoryW.in_a_missing_folder.nul.txt	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.alone.CONIN$	OK	0	5	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.alone.CONOUT$	OK	0	5	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.alone.CON	OK	0	5	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.alone.PRN	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.alone.AUX	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.alone.COM7	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.alone.LPT1	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.alone.NUL	OK	0	87	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.alone.NUL-colon	OK	0	87	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.alone.nul.txt	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_folder.CONIN$	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_folder.CONOUT$	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_folder.CON	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_folder.PRN	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_folder.AUX	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_folder.COM7	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_folder.LPT1	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_folder.NUL	OK	0	87	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_folder.NUL-colon	OK	0	87	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_folder.nul.txt	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_missing_folder.CONIN$	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_missing_folder.CONOUT$	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_missing_folder.CON	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_missing_folder.PRN	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_missing_folder.AUX	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_missing_folder.COM7	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_missing_folder.LPT1	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_missing_folder.NUL	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_missing_folder.NUL-colon	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.in_a_missing_folder.nul.txt	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.alone.CONIN$	OK	0	5	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.alone.CONOUT$	OK	0	5	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.alone.CON	OK	0	5	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.alone.PRN	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.alone.AUX	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.alone.COM7	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.alone.LPT1	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.alone.NUL	OK	0	87	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.alone.NUL-colon	OK	0	87	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.alone.nul.txt	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_folder.CONIN$	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_folder.CONOUT$	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_folder.CON	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_folder.PRN	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_folder.AUX	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_folder.COM7	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_folder.LPT1	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_folder.NUL	OK	0	87	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_folder.NUL-colon	OK	0	87	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_folder.nul.txt	OK	0	2	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_missing_folder.CONIN$	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_missing_folder.CONOUT$	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_missing_folder.CON	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_missing_folder.PRN	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_missing_folder.AUX	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_missing_folder.COM7	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_missing_folder.LPT1	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_missing_folder.NUL	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_missing_folder.NUL-colon	OK	0	3	in_D: nothing_changed
+q1440.win32.MoveFileExW.from.COPY_ALLOWED.in_a_missing_folder.nul.txt	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.alone.CONIN$	OK	0	1	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.alone.CONOUT$	OK	0	1	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.alone.CON	OK	0	87	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.alone.PRN	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.alone.AUX	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.alone.COM7	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.alone.LPT1	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.alone.NUL	OK	0	1	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.alone.NUL-colon	OK	0	1	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.alone.nul.txt	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_folder.CONIN$	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_folder.CONOUT$	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_folder.CON	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_folder.PRN	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_folder.AUX	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_folder.COM7	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_folder.LPT1	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_folder.NUL	OK	0	1	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_folder.NUL-colon	OK	0	1	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_folder.nul.txt	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_missing_folder.CONIN$	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_missing_folder.CONOUT$	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_missing_folder.CON	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_missing_folder.PRN	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_missing_folder.AUX	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_missing_folder.COM7	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_missing_folder.LPT1	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_missing_folder.NUL	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_missing_folder.NUL-colon	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.NORMAL.in_a_missing_folder.nul.txt	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.alone.CONIN$	OK	0	1	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.alone.CONOUT$	OK	0	1	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.alone.CON	OK	0	87	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.alone.PRN	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.alone.AUX	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.alone.COM7	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.alone.LPT1	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.alone.NUL	OK	0	1	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.alone.NUL-colon	OK	0	1	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.alone.nul.txt	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_folder.CONIN$	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_folder.CONOUT$	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_folder.CON	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_folder.PRN	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_folder.AUX	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_folder.COM7	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_folder.LPT1	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_folder.NUL	OK	0	1	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_folder.NUL-colon	OK	0	1	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_folder.nul.txt	OK	0	2	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_missing_folder.CONIN$	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_missing_folder.CONOUT$	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_missing_folder.CON	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_missing_folder.PRN	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_missing_folder.AUX	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_missing_folder.COM7	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_missing_folder.LPT1	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_missing_folder.NUL	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_missing_folder.NUL-colon	OK	0	3	in_D: nothing_changed
+q1440.win32.SetFileAttributesW.READONLY.in_a_missing_folder.nul.txt	OK	0	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.alone.CONIN$	OK	32	kept	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.alone.CONOUT$	OK	32	kept	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.alone.CON	OK	32	kept	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.alone.PRN	OK	32	kept	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.alone.AUX	OK	32	kept	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.alone.COM7	OK	32	kept	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.alone.LPT1	OK	32	kept	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.alone.NUL	OK	32	kept	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.alone.NUL-colon	OK	32	kept	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.alone.nul.txt	OK	-1	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_folder.CONIN$	OK	-1	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_folder.CONOUT$	OK	-1	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_folder.CON	OK	-1	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_folder.PRN	OK	-1	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_folder.AUX	OK	-1	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_folder.COM7	OK	-1	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_folder.LPT1	OK	-1	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_folder.NUL	OK	32	kept	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_folder.NUL-colon	OK	32	kept	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_folder.nul.txt	OK	-1	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_missing_folder.CONIN$	OK	-1	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_missing_folder.CONOUT$	OK	-1	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_missing_folder.CON	OK	-1	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_missing_folder.PRN	OK	-1	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_missing_folder.AUX	OK	-1	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_missing_folder.COM7	OK	-1	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_missing_folder.LPT1	OK	-1	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_missing_folder.NUL	OK	-1	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_missing_folder.NUL-colon	OK	-1	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesW.in_a_missing_folder.nul.txt	OK	-1	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.alone.CONIN$	OK	0	1	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.alone.CONOUT$	OK	0	1	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.alone.CON	OK	0	87	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.alone.PRN	OK	0	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.alone.AUX	OK	0	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.alone.COM7	OK	0	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.alone.LPT1	OK	0	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.alone.NUL	OK	0	87	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.alone.NUL-colon	OK	0	87	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.alone.nul.txt	OK	0	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_folder.CONIN$	OK	0	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_folder.CONOUT$	OK	0	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_folder.CON	OK	0	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_folder.PRN	OK	0	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_folder.AUX	OK	0	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_folder.COM7	OK	0	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_folder.LPT1	OK	0	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_folder.NUL	OK	0	87	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_folder.NUL-colon	OK	0	87	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_folder.nul.txt	OK	0	2	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_missing_folder.CONIN$	OK	0	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_missing_folder.CONOUT$	OK	0	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_missing_folder.CON	OK	0	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_missing_folder.PRN	OK	0	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_missing_folder.AUX	OK	0	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_missing_folder.COM7	OK	0	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_missing_folder.LPT1	OK	0	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_missing_folder.NUL	OK	0	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_missing_folder.NUL-colon	OK	0	3	in_D: nothing_changed
+q1440.win32.GetFileAttributesExW.in_a_missing_folder.nul.txt	OK	0	3	in_D: nothing_changed
+q1440.win32.FindFirstFileW.alone.CONIN$	OK	1	kept	name=CONIN$ attributes=20 in_D: nothing_changed
+q1440.win32.FindFirstFileW.alone.CONOUT$	OK	1	kept	name=CONOUT$ attributes=20 in_D: nothing_changed
+q1440.win32.FindFirstFileW.alone.CON	OK	1	kept	name=CON attributes=20 in_D: nothing_changed
+q1440.win32.FindFirstFileW.alone.PRN	OK	1	kept	name=PRN attributes=20 in_D: nothing_changed
+q1440.win32.FindFirstFileW.alone.AUX	OK	1	kept	name=AUX attributes=20 in_D: nothing_changed
+q1440.win32.FindFirstFileW.alone.COM7	OK	1	kept	name=COM7 attributes=20 in_D: nothing_changed
+q1440.win32.FindFirstFileW.alone.LPT1	OK	1	kept	name=LPT1 attributes=20 in_D: nothing_changed
+q1440.win32.FindFirstFileW.alone.NUL	OK	1	kept	name=NUL attributes=20 in_D: nothing_changed
+q1440.win32.FindFirstFileW.alone.NUL-colon	OK	1	kept	name=NUL attributes=20 in_D: nothing_changed
+q1440.win32.FindFirstFileW.alone.nul.txt	OK	0	2	in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_folder.CONIN$	OK	0	2	in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_folder.CONOUT$	OK	0	2	in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_folder.CON	OK	0	2	in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_folder.PRN	OK	0	2	in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_folder.AUX	OK	0	2	in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_folder.COM7	OK	0	2	in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_folder.LPT1	OK	0	2	in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_folder.NUL	OK	1	kept	name=NUL attributes=20 in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_folder.NUL-colon	OK	1	kept	name=NUL attributes=20 in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_folder.nul.txt	OK	0	2	in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_missing_folder.CONIN$	OK	0	3	in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_missing_folder.CONOUT$	OK	0	3	in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_missing_folder.CON	OK	0	3	in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_missing_folder.PRN	OK	0	3	in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_missing_folder.AUX	OK	0	3	in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_missing_folder.COM7	OK	0	3	in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_missing_folder.LPT1	OK	0	3	in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_missing_folder.NUL	OK	0	3	in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_missing_folder.NUL-colon	OK	0	3	in_D: nothing_changed
+q1440.win32.FindFirstFileW.in_a_missing_folder.nul.txt	OK	0	3	in_D: nothing_changed
+q1440.win32.GetFullPathNameW.alone.CONIN$	OK	1	kept	\\.\CONIN$ in_D: nothing_changed
+q1440.win32.GetFullPathNameW.alone.CONOUT$	OK	1	kept	\\.\CONOUT$ in_D: nothing_changed
+q1440.win32.GetFullPathNameW.alone.CON	OK	1	kept	\\.\CON in_D: nothing_changed
+q1440.win32.GetFullPathNameW.alone.PRN	OK	1	kept	\\.\PRN in_D: nothing_changed
+q1440.win32.GetFullPathNameW.alone.AUX	OK	1	kept	\\.\AUX in_D: nothing_changed
+q1440.win32.GetFullPathNameW.alone.COM7	OK	1	kept	\\.\COM7 in_D: nothing_changed
+q1440.win32.GetFullPathNameW.alone.LPT1	OK	1	kept	\\.\LPT1 in_D: nothing_changed
+q1440.win32.GetFullPathNameW.alone.NUL	OK	1	kept	\\.\NUL in_D: nothing_changed
+q1440.win32.GetFullPathNameW.alone.NUL-colon	OK	1	kept	\\.\NUL in_D: nothing_changed
+q1440.win32.GetFullPathNameW.alone.nul.txt	OK	1	kept	D\nul.txt in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_folder.CONIN$	OK	1	kept	D\CONIN$ in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_folder.CONOUT$	OK	1	kept	D\CONOUT$ in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_folder.CON	OK	1	kept	D\CON in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_folder.PRN	OK	1	kept	D\PRN in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_folder.AUX	OK	1	kept	D\AUX in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_folder.COM7	OK	1	kept	D\COM7 in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_folder.LPT1	OK	1	kept	D\LPT1 in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_folder.NUL	OK	1	kept	\\.\NUL in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_folder.NUL-colon	OK	1	kept	\\.\NUL in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_folder.nul.txt	OK	1	kept	D\nul.txt in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_missing_folder.CONIN$	OK	1	kept	D\missing\CONIN$ in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_missing_folder.CONOUT$	OK	1	kept	D\missing\CONOUT$ in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_missing_folder.CON	OK	1	kept	D\missing\CON in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_missing_folder.PRN	OK	1	kept	D\missing\PRN in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_missing_folder.AUX	OK	1	kept	D\missing\AUX in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_missing_folder.COM7	OK	1	kept	D\missing\COM7 in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_missing_folder.LPT1	OK	1	kept	D\missing\LPT1 in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_missing_folder.NUL	OK	1	kept	\\.\NUL in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_missing_folder.NUL-colon	OK	1	kept	\\.\NUL in_D: nothing_changed
+q1440.win32.GetFullPathNameW.in_a_missing_folder.nul.txt	OK	1	kept	D\missing\nul.txt in_D: nothing_changed
+q1440.win32.end	INFO	-	-	starts=1
+q1440.move.MoveFileExW.a_file.0.D-NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.0.NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.0.D-nul.txt	OK	1	kept	in_D: nul.txt=OLD there=THERE  delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.0.D-con	OK	1	kept	in_D: con=OLD there=THERE  delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.0.com7	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.0.NULL	OK	0	3	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.0.D-new	OK	1	kept	in_D: new=OLD there=THERE  delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.0.D-there	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.0.D-missing-new	OK	0	3	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.REPLACE.D-NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.REPLACE.NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.REPLACE.D-nul.txt	OK	1	kept	in_D: nul.txt=OLD there=THERE  delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.REPLACE.D-con	OK	1	kept	in_D: con=OLD there=THERE  delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.REPLACE.com7	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.REPLACE.NULL	OK	0	3	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.REPLACE.D-new	OK	1	kept	in_D: new=OLD there=THERE  delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.REPLACE.D-there	OK	1	kept	in_D: there=OLD  delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.REPLACE.D-missing-new	OK	0	3	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.COPY_ALLOWED.D-NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.COPY_ALLOWED.NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.COPY_ALLOWED.D-nul.txt	OK	1	kept	in_D: nul.txt=OLD there=THERE  delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.COPY_ALLOWED.D-con	OK	1	kept	in_D: con=OLD there=THERE  delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.COPY_ALLOWED.com7	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.COPY_ALLOWED.NULL	OK	0	3	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.COPY_ALLOWED.D-new	OK	1	kept	in_D: new=OLD there=THERE  delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.COPY_ALLOWED.D-there	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.COPY_ALLOWED.D-missing-new	OK	0	3	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.DELAY.D-NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.DELAY.NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.DELAY.D-nul.txt	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*1\??...old][*1\??...nul.txt]
+q1440.move.MoveFileExW.a_file.DELAY.D-con	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*1\??...old][*1\??...con]
+q1440.move.MoveFileExW.a_file.DELAY.com7	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.DELAY.NULL	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*1\??...old][...empty]
+q1440.move.MoveFileExW.a_file.DELAY.D-new	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*1\??...old][*1\??...new]
+q1440.move.MoveFileExW.a_file.DELAY.D-there	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*1\??...old][*1\??...there]
+q1440.move.MoveFileExW.a_file.DELAY.D-missing-new	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*1\??...old][*2\??...new]
+q1440.move.MoveFileExW.a_file.DELAY_REPLACE.D-NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.DELAY_REPLACE.NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.DELAY_REPLACE.D-nul.txt	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*1\??...old][*1!\?...nul.txt]
+q1440.move.MoveFileExW.a_file.DELAY_REPLACE.D-con	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*1\??...old][*1!\?...con]
+q1440.move.MoveFileExW.a_file.DELAY_REPLACE.com7	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.DELAY_REPLACE.NULL	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*1\??...old][...empty]
+q1440.move.MoveFileExW.a_file.DELAY_REPLACE.D-new	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*1\??...old][*1!\?...new]
+q1440.move.MoveFileExW.a_file.DELAY_REPLACE.D-there	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*1\??...old][*1!\?...there]
+q1440.move.MoveFileExW.a_file.DELAY_REPLACE.D-missing-new	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*1\??...old][*2!\?...new]
+q1440.move.MoveFileExW.a_file.WRITE_THROUGH.D-NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.WRITE_THROUGH.NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.WRITE_THROUGH.D-nul.txt	OK	1	kept	in_D: nul.txt=OLD there=THERE  delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.WRITE_THROUGH.D-con	OK	1	kept	in_D: con=OLD there=THERE  delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.WRITE_THROUGH.com7	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.WRITE_THROUGH.NULL	OK	0	3	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.WRITE_THROUGH.D-new	OK	1	kept	in_D: new=OLD there=THERE  delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.WRITE_THROUGH.D-there	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.WRITE_THROUGH.D-missing-new	OK	0	3	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.REPLACE_COPY_WRITE_THROUGH.D-NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.REPLACE_COPY_WRITE_THROUGH.NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.REPLACE_COPY_WRITE_THROUGH.D-nul.txt	OK	1	kept	in_D: nul.txt=OLD there=THERE  delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.REPLACE_COPY_WRITE_THROUGH.D-con	OK	1	kept	in_D: con=OLD there=THERE  delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.REPLACE_COPY_WRITE_THROUGH.com7	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.REPLACE_COPY_WRITE_THROUGH.NULL	OK	0	3	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.REPLACE_COPY_WRITE_THROUGH.D-new	OK	1	kept	in_D: new=OLD there=THERE  delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.REPLACE_COPY_WRITE_THROUGH.D-there	OK	1	kept	in_D: there=OLD  delayed_strings_added=0 
+q1440.move.MoveFileExW.a_file.REPLACE_COPY_WRITE_THROUGH.D-missing-new	OK	0	3	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_a_missing_file.0.NULL	OK	0	2	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_a_missing_file.REPLACE.NULL	OK	0	2	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_a_missing_file.COPY_ALLOWED.NULL	OK	0	2	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_a_missing_file.DELAY.D-NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_a_missing_file.DELAY.NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_a_missing_file.DELAY.D-nul.txt	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*2\??...gone][*1\??...nul.txt]
+q1440.move.MoveFileExW.from_a_missing_file.DELAY.D-con	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*2\??...gone][*1\??...con]
+q1440.move.MoveFileExW.from_a_missing_file.DELAY.com7	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_a_missing_file.DELAY.NULL	OK	1	kept	in_D: nothing_changed delayed_strings_added=2 [*2\??...gone][...empty]
+q1440.move.MoveFileExW.from_a_missing_file.DELAY.D-new	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*2\??...gone][*1\??...new]
+q1440.move.MoveFileExW.from_a_missing_file.DELAY.D-there	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*2\??...gone][*1\??...there]
+q1440.move.MoveFileExW.from_a_missing_file.DELAY.D-missing-new	OK	1	kept	in_D: nothing_changed delayed_strings_added=2 [*2\??...gone][*2\??...new]
+q1440.move.MoveFileExW.from_a_missing_file.DELAY_REPLACE.D-NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_a_missing_file.DELAY_REPLACE.NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_a_missing_file.DELAY_REPLACE.D-nul.txt	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*2\??...gone][*1!\?...nul.txt]
+q1440.move.MoveFileExW.from_a_missing_file.DELAY_REPLACE.D-con	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*2\??...gone][*1!\?...con]
+q1440.move.MoveFileExW.from_a_missing_file.DELAY_REPLACE.com7	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_a_missing_file.DELAY_REPLACE.NULL	OK	1	kept	in_D: nothing_changed delayed_strings_added=2 [*2\??...gone][...empty]
+q1440.move.MoveFileExW.from_a_missing_file.DELAY_REPLACE.D-new	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*2\??...gone][*1!\?...new]
+q1440.move.MoveFileExW.from_a_missing_file.DELAY_REPLACE.D-there	OK	1	0	in_D: nothing_changed delayed_strings_added=2 [*2\??...gone][*1!\?...there]
+q1440.move.MoveFileExW.from_a_missing_file.DELAY_REPLACE.D-missing-new	OK	1	kept	in_D: nothing_changed delayed_strings_added=2 [*2\??...gone][*2!\?...new]
+q1440.move.MoveFileExW.from_a_missing_file.WRITE_THROUGH.NULL	OK	0	2	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_a_missing_file.REPLACE_COPY_WRITE_THROUGH.NULL	OK	0	2	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.0.NULL	OK	0	87	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.REPLACE.NULL	OK	0	87	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.COPY_ALLOWED.NULL	OK	0	87	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.DELAY.D-NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.DELAY.NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.DELAY.D-nul.txt	OK	0	87	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.DELAY.D-con	OK	0	87	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.DELAY.com7	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.DELAY.NULL	OK	0	87	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.DELAY.D-new	OK	0	87	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.DELAY.D-there	OK	0	87	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.DELAY.D-missing-new	OK	0	87	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.DELAY_REPLACE.D-NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.DELAY_REPLACE.NUL	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.DELAY_REPLACE.D-nul.txt	OK	0	87	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.DELAY_REPLACE.D-con	OK	0	87	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.DELAY_REPLACE.com7	OK	0	183	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.DELAY_REPLACE.NULL	OK	0	87	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.DELAY_REPLACE.D-new	OK	0	87	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.DELAY_REPLACE.D-there	OK	0	87	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.DELAY_REPLACE.D-missing-new	OK	0	87	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.WRITE_THROUGH.NULL	OK	0	87	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.MoveFileExW.from_D-NUL.REPLACE_COPY_WRITE_THROUGH.NULL	OK	0	87	in_D: nothing_changed delayed_strings_added=0 
+q1440.move.end	INFO	-	-	starts=1
+q1440.backup.ReplaceFileW.backup_is_the_replacement.the_same_name.flags_0	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replacement.the_same_name.flags_2	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replacement.UPPER_CASE.flags_0	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replacement.UPPER_CASE.flags_2	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replacement.dot_name.flags_0	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replacement.dot_name.flags_2	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replacement.name-DATA.flags_0	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replacement.name-DATA.flags_2	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replacement.through_a_junction.flags_0	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replacement.through_a_junction.flags_2	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replacement.through_a_directory_link.flags_0	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replacement.through_a_directory_link.flags_2	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replacement.long_path_prefix.flags_0	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replacement.long_path_prefix.flags_2	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replacement.hard_link.flags_0	OK	1	203	in_D: other=THERE there=OLD  before: old=OLD other=OLD there=THERE 
+q1440.backup.ReplaceFileW.backup_is_the_replacement.hard_link.flags_2	OK	1	203	in_D: other=THERE there=OLD  before: old=OLD other=OLD there=THERE 
+q1440.backup.ReplaceFileW.backup_is_the_replacement.file_link.flags_0	OK	1	203	in_D: other=THERE there=OLD  before: old=OLD other=link(empty) there=THERE 
+q1440.backup.ReplaceFileW.backup_is_the_replacement.file_link.flags_2	OK	1	203	in_D: other=THERE there=OLD  before: old=OLD other=link(empty) there=THERE 
+q1440.backup.ReplaceFileW.backup_is_the_replacement.name_with_a_blank_behind.flags_0	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replacement.name_with_a_blank_behind.flags_2	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replacement.name-x.flags_0	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replacement.name-x.flags_2	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.the_same_name.flags_0	OK	0	1176	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.the_same_name.flags_2	OK	0	1176	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.UPPER_CASE.flags_0	OK	0	1176	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.UPPER_CASE.flags_2	OK	0	1176	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.dot_name.flags_0	OK	0	1176	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.dot_name.flags_2	OK	0	1176	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.name-DATA.flags_0	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.name-DATA.flags_2	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.through_a_junction.flags_0	OK	0	1176	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.through_a_junction.flags_2	OK	0	1176	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.through_a_directory_link.flags_0	OK	0	1176	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.through_a_directory_link.flags_2	OK	0	1176	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.long_path_prefix.flags_0	OK	0	1176	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.long_path_prefix.flags_2	OK	0	1176	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.hard_link.flags_0	OK	1	203	in_D: other=THERE there=OLD  before: old=OLD other=THERE there=THERE 
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.hard_link.flags_2	OK	1	203	in_D: other=THERE there=OLD  before: old=OLD other=THERE there=THERE 
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.file_link.flags_0	OK	1	203	in_D: other=THERE there=OLD  before: old=OLD other=link(empty) there=THERE 
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.file_link.flags_2	OK	1	203	in_D: other=THERE there=OLD  before: old=OLD other=link(empty) there=THERE 
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.name_with_a_blank_behind.flags_0	OK	0	1176	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.name_with_a_blank_behind.flags_2	OK	0	1176	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.name-x.flags_0	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.backup_is_the_replaced_file.name-x.flags_2	OK	0	1175	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.the_same_name.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.the_same_name.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.UPPER_CASE.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.UPPER_CASE.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.dot_name.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.dot_name.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.name-DATA.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.name-DATA.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.through_a_junction.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.through_a_junction.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.through_a_directory_link.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.through_a_directory_link.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.long_path_prefix.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.long_path_prefix.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.hard_link.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.hard_link.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.file_link.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.file_link.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.name_with_a_blank_behind.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.name_with_a_blank_behind.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.name-x.flags_0	OK	0	2	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.name-x.flags_2	OK	0	2	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.the_same_name.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.the_same_name.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.UPPER_CASE.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.UPPER_CASE.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.dot_name.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.dot_name.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.name-DATA.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.name-DATA.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.through_a_junction.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.through_a_junction.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.through_a_directory_link.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.through_a_directory_link.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.long_path_prefix.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.long_path_prefix.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.hard_link.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.hard_link.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.file_link.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.file_link.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.name_with_a_blank_behind.flags_0	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.name_with_a_blank_behind.flags_2	OK	0	32	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.name-x.flags_0	OK	0	2	in_D: nothing_changed
+q1440.backup.ReplaceFileW.replacement_is_the_replaced_file.with_backup.name-x.flags_2	OK	0	2	in_D: nothing_changed
+q1440.backup.end	INFO	-	-	starts=1
+q1440.lzopenw.LZOpenFileW.only_the_packed_name.OF_READ	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.only_the_packed_name.OF_WRITE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.only_the_packed_name.OF_READWRITE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.only_the_packed_name.OF_CREATE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: x.txt=(empty) x.tx_=PACKED 
+q1440.lzopenw.LZOpenFileW.only_the_packed_name.OF_DELETE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.tx_ in_D: 
+q1440.lzopenw.LZOpenFileW.only_the_packed_name.OF_EXIST	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.only_the_packed_name.OF_PARSE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.x.txt_held_without_sharing.OF_READ	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.x.txt_held_without_sharing.OF_WRITE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.x.txt_held_without_sharing.OF_READWRITE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.x.txt_held_without_sharing.OF_CREATE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.x.txt_held_without_sharing.OF_DELETE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.x.txt_held_without_sharing.OF_EXIST	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.x.txt_held_without_sharing.OF_PARSE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.both.x.txt_held_without_sharing.OF_READ	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.both.x.txt_held_without_sharing.OF_WRITE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.both.x.txt_held_without_sharing.OF_READWRITE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.both.x.txt_held_without_sharing.OF_CREATE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.both.x.txt_held_without_sharing.OF_DELETE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.both.x.txt_held_without_sharing.OF_EXIST	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.both.x.txt_held_without_sharing.OF_PARSE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.both.OF_READ	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.both.OF_WRITE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.both.OF_READWRITE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.both.OF_CREATE	OK	0	183	cBytes=136 nErrCode=183 szPathName=x.txt in_D: x.txt=(empty) x.tx_=PACKED 
+q1440.lzopenw.LZOpenFileW.both.OF_DELETE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: x.tx_=PACKED 
+q1440.lzopenw.LZOpenFileW.both.OF_EXIST	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.both.OF_PARSE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.none.OF_READ	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.none.OF_WRITE	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.none.OF_READWRITE	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.none.OF_CREATE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: x.txt=(empty) 
+q1440.lzopenw.LZOpenFileW.none.OF_DELETE	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.none.OF_EXIST	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopenw.LZOpenFileW.none.OF_PARSE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.only_the_packed_name.OF_READ	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.only_the_packed_name.OF_WRITE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.only_the_packed_name.OF_READWRITE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.only_the_packed_name.OF_CREATE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: x.txt=(empty) x.tx_=PACKED 
+q1440.lzopenw.LZOpenFileA.only_the_packed_name.OF_DELETE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.tx_ in_D: 
+q1440.lzopenw.LZOpenFileA.only_the_packed_name.OF_EXIST	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.only_the_packed_name.OF_PARSE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.x.txt_held_without_sharing.OF_READ	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.x.txt_held_without_sharing.OF_WRITE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.x.txt_held_without_sharing.OF_READWRITE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.x.txt_held_without_sharing.OF_CREATE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.x.txt_held_without_sharing.OF_DELETE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.x.txt_held_without_sharing.OF_EXIST	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.x.txt_held_without_sharing.OF_PARSE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.both.x.txt_held_without_sharing.OF_READ	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.both.x.txt_held_without_sharing.OF_WRITE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.both.x.txt_held_without_sharing.OF_READWRITE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.both.x.txt_held_without_sharing.OF_CREATE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.both.x.txt_held_without_sharing.OF_DELETE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.both.x.txt_held_without_sharing.OF_EXIST	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.both.x.txt_held_without_sharing.OF_PARSE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.both.OF_READ	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.both.OF_WRITE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.both.OF_READWRITE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.both.OF_CREATE	OK	0	183	cBytes=136 nErrCode=183 szPathName=x.txt in_D: x.txt=(empty) x.tx_=PACKED 
+q1440.lzopenw.LZOpenFileA.both.OF_DELETE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: x.tx_=PACKED 
+q1440.lzopenw.LZOpenFileA.both.OF_EXIST	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.both.OF_PARSE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.none.OF_READ	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.none.OF_WRITE	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.none.OF_READWRITE	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.none.OF_CREATE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: x.txt=(empty) 
+q1440.lzopenw.LZOpenFileA.none.OF_DELETE	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.none.OF_EXIST	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopenw.LZOpenFileA.none.OF_PARSE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.only_the_packed_name.OF_READ	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.only_the_packed_name.OF_WRITE	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.only_the_packed_name.OF_READWRITE	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.only_the_packed_name.OF_CREATE	OK	1	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: x.txt=(empty) x.tx_=PACKED 
+q1440.lzopenw.OpenFile.only_the_packed_name.OF_DELETE	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.only_the_packed_name.OF_EXIST	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.only_the_packed_name.OF_PARSE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.x.txt_held_without_sharing.OF_READ	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.x.txt_held_without_sharing.OF_WRITE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.x.txt_held_without_sharing.OF_READWRITE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.x.txt_held_without_sharing.OF_CREATE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.x.txt_held_without_sharing.OF_DELETE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.x.txt_held_without_sharing.OF_EXIST	OK	1	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.x.txt_held_without_sharing.OF_PARSE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.both.x.txt_held_without_sharing.OF_READ	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.both.x.txt_held_without_sharing.OF_WRITE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.both.x.txt_held_without_sharing.OF_READWRITE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.both.x.txt_held_without_sharing.OF_CREATE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.both.x.txt_held_without_sharing.OF_DELETE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.both.x.txt_held_without_sharing.OF_EXIST	OK	1	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.both.x.txt_held_without_sharing.OF_PARSE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.both.OF_READ	OK	1	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.both.OF_WRITE	OK	1	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.both.OF_READWRITE	OK	1	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.both.OF_CREATE	OK	1	183	cBytes=136 nErrCode=183 szPathName=x.txt in_D: x.txt=(empty) x.tx_=PACKED 
+q1440.lzopenw.OpenFile.both.OF_DELETE	OK	1	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: x.tx_=PACKED 
+q1440.lzopenw.OpenFile.both.OF_EXIST	OK	1	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.both.OF_PARSE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.none.OF_READ	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.none.OF_WRITE	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.none.OF_READWRITE	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.none.OF_CREATE	OK	1	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: x.txt=(empty) 
+q1440.lzopenw.OpenFile.none.OF_DELETE	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.none.OF_EXIST	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.OpenFile.none.OF_PARSE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopenw.end	INFO	-	-	starts=1

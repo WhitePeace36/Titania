@@ -1,0 +1,114 @@
+1	q1440.p2.CreateFile(accent)	OK	0x00000000	-	A 0/2 | W 0/2
+2	q1440.p2.CreateFile(accent)	OK	0x00000000	-	A 1/0 | W 1/0
+3	q1440.p2.CreateFile(accent)	OK	0x00000000	-	A 1/0 | W 1/0
+1	q1440.p2.CreateFile(bad81)	OK	0x00000000	-	A 0/2 | W 0/2
+2	q1440.p2.CreateFile(bad81)	OK	0x00000000	-	A 1/0 | W 1/0
+3	q1440.p2.CreateFile(bad81)	OK	0x00000000	-	A 1/0 | W 1/0
+1	q1440.p2.CreateFile(nodir\x)	OK	0x00000000	-	A 0/3 | W 0/3
+2	q1440.p2.CreateFile(nodir\x)	OK	0x00000000	-	A 0/3 | W 0/3
+3	q1440.p2.CreateFile(nodir\x)	OK	0x00000000	-	A 0/2 | W 0/2
+1	q1440.p2.CreateFile(nono\)	OK	0x00000000	-	A 0/2 | W 0/2
+2	q1440.p2.CreateFile(nono\)	OK	0x00000000	-	A 0/2 | W 0/2
+3	q1440.p2.CreateFile(nono\)	OK	0x00000000	-	A 0/3 | W 0/3
+1	q1440.p2.CreateFileDir(accent)	OK	0x00000000	-	A 0/2 | W 0/2
+2	q1440.p2.CreateFileDir(accent)	OK	0x00000000	-	A 1/0 | W 1/0
+3	q1440.p2.CreateFileDir(accent)	OK	0x00000000	-	A 1/0 | W 1/0
+1	q1440.p2.CreateFileDir(bad81)	OK	0x00000000	-	A 0/2 | W 0/2
+2	q1440.p2.CreateFileDir(bad81)	OK	0x00000000	-	A 1/0 | W 1/0
+3	q1440.p2.CreateFileDir(bad81)	OK	0x00000000	-	A 1/0 | W 1/0
+1	q1440.p2.CreateFileDir(nodir\x)	OK	0x00000000	-	A 0/3 | W 0/3
+2	q1440.p2.CreateFileDir(nodir\x)	OK	0x00000000	-	A 0/3 | W 0/3
+3	q1440.p2.CreateFileDir(nodir\x)	OK	0x00000000	-	A 0/2 | W 0/2
+1	q1440.p2.CreateFileDir(nono\)	OK	0x00000000	-	A 0/2 | W 0/2
+2	q1440.p2.CreateFileDir(nono\)	OK	0x00000000	-	A 0/2 | W 0/2
+3	q1440.p2.CreateFileDir(nono\)	OK	0x00000000	-	A 1/0 | W 1/0
+1	q1440.p2.DeleteFile(accent)	OK	0x00000000	-	A 0/2 | W 0/2
+2	q1440.p2.DeleteFile(accent)	OK	0x00000000	-	A 1/-1 | W 0/2
+3	q1440.p2.DeleteFile(accent)	OK	0x00000000	-	A 1/-1 | W 0/2
+1	q1440.p2.DeleteFile(bad81)	OK	0x00000000	-	A 0/2 | W 0/2
+2	q1440.p2.DeleteFile(bad81)	OK	0x00000000	-	A 1/-1 | W 0/2
+3	q1440.p2.DeleteFile(bad81)	OK	0x00000000	-	A 1/-1 | W 0/2
+1	q1440.p2.DeleteFile(nodir\x)	OK	0x00000000	-	A 0/3 | W 0/3
+2	q1440.p2.DeleteFile(nodir\x)	OK	0x00000000	-	A 0/3 | W 0/3
+3	q1440.p2.DeleteFile(nodir\x)	OK	0x00000000	-	A 0/2 | W 0/2
+1	q1440.p2.DeleteFile(nono\)	OK	0x00000000	-	A 0/2 | W 0/2
+2	q1440.p2.DeleteFile(nono\)	OK	0x00000000	-	A 0/2 | W 0/2
+3	q1440.p2.DeleteFile(nono\)	OK	0x00000000	-	A 0/5 | W 0/5
+1	q1440.p2.GetFileAttributes(accent)	OK	0x00000000	-	A 4294967295/2 | W 4294967295/2
+2	q1440.p2.GetFileAttributes(accent)	OK	0x00000000	-	A 17440/-1 | W 17440/-1
+3	q1440.p2.GetFileAttributes(accent)	OK	0x00000000	-	A 17440/-1 | W 17440/-1
+1	q1440.p2.GetFileAttributes(bad81)	OK	0x00000000	-	A 4294967295/2 | W 4294967295/2
+2	q1440.p2.GetFileAttributes(bad81)	OK	0x00000000	-	A 17440/-1 | W 17440/-1
+3	q1440.p2.GetFileAttributes(bad81)	OK	0x00000000	-	A 17440/-1 | W 17440/-1
+1	q1440.p2.GetFileAttributes(nodir\x)	OK	0x00000000	-	A 4294967295/3 | W 4294967295/3
+2	q1440.p2.GetFileAttributes(nodir\x)	OK	0x00000000	-	A 4294967295/3 | W 4294967295/3
+3	q1440.p2.GetFileAttributes(nodir\x)	OK	0x00000000	-	A 4294967295/2 | W 4294967295/2
+1	q1440.p2.GetFileAttributes(nono\)	OK	0x00000000	-	A 4294967295/2 | W 4294967295/2
+2	q1440.p2.GetFileAttributes(nono\)	OK	0x00000000	-	A 4294967295/2 | W 4294967295/2
+3	q1440.p2.GetFileAttributes(nono\)	OK	0x00000000	-	A 17/-1 | W 17/-1
+1	q1440.p2.GetFileAttributesEx(accent)	OK	0x00000000	-	A 0/2 | W 0/2
+2	q1440.p2.GetFileAttributesEx(accent)	OK	0x00000000	-	A 1/-1 | W 1/-1
+3	q1440.p2.GetFileAttributesEx(accent)	OK	0x00000000	-	A 1/-1 | W 1/-1
+1	q1440.p2.GetFileAttributesEx(bad81)	OK	0x00000000	-	A 0/2 | W 0/2
+2	q1440.p2.GetFileAttributesEx(bad81)	OK	0x00000000	-	A 1/-1 | W 1/-1
+3	q1440.p2.GetFileAttributesEx(bad81)	OK	0x00000000	-	A 1/-1 | W 1/-1
+1	q1440.p2.GetFileAttributesEx(nodir\x)	OK	0x00000000	-	A 0/3 | W 0/3
+2	q1440.p2.GetFileAttributesEx(nodir\x)	OK	0x00000000	-	A 0/3 | W 0/3
+3	q1440.p2.GetFileAttributesEx(nodir\x)	OK	0x00000000	-	A 0/2 | W 0/2
+1	q1440.p2.GetFileAttributesEx(nono\)	OK	0x00000000	-	A 0/2 | W 0/2
+2	q1440.p2.GetFileAttributesEx(nono\)	OK	0x00000000	-	A 0/2 | W 0/2
+3	q1440.p2.GetFileAttributesEx(nono\)	OK	0x00000000	-	A 1/-1 | W 1/-1
+1	q1440.p2.RegConnect(caf)	OK	0x0000DEAD	-	STANDS STILL
+2	q1440.p2.RegConnect(caf)	OK	0x00000000	-	A 53/53 | W 53/53
+3	q1440.p2.RegConnect(caf)	OK	0x0000DEAD	-	STANDS STILL
+1	q1440.p2.RegConnect(Global\)	OK	0x0000DEAD	-	STANDS STILL
+2	q1440.p2.RegConnect(Global\)	OK	0x00000000	-	A 53/53 | W 53/53
+3	q1440.p2.RegConnect(Global\)	OK	0x0000DEAD	-	STANDS STILL
+1	q1440.p2.RegConnect(Local\zz)	OK	0x0000DEAD	-	STANDS STILL
+2	q1440.p2.RegConnect(Local\zz)	OK	0x00000000	-	A 53/53 | W 53/53
+3	q1440.p2.RegConnect(Local\zz)	OK	0x0000DEAD	-	STANDS STILL
+1	q1440.p2.RemoveDirectory(nodir\x)	OK	0x00000000	-	A 0/3 | W 0/3
+2	q1440.p2.RemoveDirectory(nodir\x)	OK	0x00000000	-	A 0/3 | W 0/3
+3	q1440.p2.RemoveDirectory(nodir\x)	OK	0x00000000	-	A 0/2 | W 0/2
+1	q1440.p2.RemoveDirectory(nono\)	OK	0x00000000	-	A 0/2 | W 0/2
+2	q1440.p2.RemoveDirectory(nono\)	OK	0x00000000	-	A 0/2 | W 0/2
+3	q1440.p2.RemoveDirectory(nono\)	OK	0x00000000	-	A 1/-1 | W 0/2
+1	q1440.p2.SetFileAttributes(accent)	OK	0x00000000	-	A 0/2 | W 0/2
+2	q1440.p2.SetFileAttributes(accent)	OK	0x00000000	-	A 1/-1 | W 1/-1
+3	q1440.p2.SetFileAttributes(accent)	OK	0x00000000	-	A 1/-1 | W 1/-1
+1	q1440.p2.SetFileAttributes(bad81)	OK	0x00000000	-	A 0/2 | W 0/2
+2	q1440.p2.SetFileAttributes(bad81)	OK	0x00000000	-	A 1/-1 | W 1/-1
+3	q1440.p2.SetFileAttributes(bad81)	OK	0x00000000	-	A 1/-1 | W 1/-1
+1	q1440.p2.SetFileAttributes(nodir\x)	OK	0x00000000	-	A 0/3 | W 0/3
+2	q1440.p2.SetFileAttributes(nodir\x)	OK	0x00000000	-	A 0/3 | W 0/3
+3	q1440.p2.SetFileAttributes(nodir\x)	OK	0x00000000	-	A 0/2 | W 0/2
+1	q1440.p2.SetFileAttributes(nono\)	OK	0x00000000	-	A 0/2 | W 0/2
+2	q1440.p2.SetFileAttributes(nono\)	OK	0x00000000	-	A 0/2 | W 0/2
+3	q1440.p2.SetFileAttributes(nono\)	OK	0x00000000	-	A 1/-1 | W 1/-1
+1	q1440.p2.starts	OK	0x00000000	-	9
+2	q1440.p2.starts	OK	0x00000000	-	6
+3	q1440.p2.starts	OK	0x00000000	-	9
+1	q1440.p4.status CopyFileA("C:\\nono","C:\\y",0)	OK	0x00000000	-	err=2 st=c0000034->2
+2	q1440.p4.status CopyFileA("C:\\nono","C:\\y",0)	OK	0x00000000	-	err=5 st=c00000ba->5
+3	q1440.p4.status CopyFileA("C:\\nono","C:\\y",0)	OK	0x00000000	-	err=5 st=c00000ba->5
+1	q1440.p4.status CreateFileA("C:\\nono",GENERIC_READ,0,0,3,0,0)	OK	0x00000000	-	err=2 st=c0000034->2
+2	q1440.p4.status CreateFileA("C:\\nono",GENERIC_READ,0,0,3,0,0)	OK	0x00000000	-	err=5 st=c00000ba->5
+3	q1440.p4.status CreateFileA("C:\\nono",GENERIC_READ,0,0,3,0,0)	OK	0x00000000	-	err=5 st=c00000ba->5
+1	q1440.p4.status CreateFileA("C:\\nono\\x",GENERIC_READ,0,0,3,0,0)	OK	0x00000000	-	err=3 st=c000003a->3
+2	q1440.p4.status CreateFileA("C:\\nono\\x",GENERIC_READ,0,0,3,0,0)	OK	0x00000000	-	err=2 st=c0000034->2
+3	q1440.p4.status CreateFileA("C:\\nono\\x",GENERIC_READ,0,0,3,0,0)	OK	0x00000000	-	err=2 st=c0000034->2
+1	q1440.p4.status DeleteFileA("C:\\nono")	OK	0x00000000	-	err=2 st=c0000034->2
+2	q1440.p4.status DeleteFileA("C:\\nono")	OK	0x00000000	-	err=5 st=c00000ba->5
+3	q1440.p4.status DeleteFileA("C:\\nono")	OK	0x00000000	-	err=5 st=c00000ba->5
+1	q1440.p4.status FindFirstFileA("C:\\nono*",(WIN32_FIND_DATAA*)bf)	OK	0x00000000	-	err=2 st=c000000f->2
+2	q1440.p4.status FindFirstFileA("C:\\nono*",(WIN32_FIND_DATAA*)bf)	OK	0x00000000	-	err=0 st=c0000089->1812 DIFFERENT
+3	q1440.p4.status FindFirstFileA("C:\\nono*",(WIN32_FIND_DATAA*)bf)	OK	0x00000000	-	err=0 st=c0000089->1812 DIFFERENT
+1	q1440.p4.status GetFileAttributesA("C:\\nono")	OK	0x00000000	-	err=2 st=c0000034->2
+2	q1440.p4.status GetFileAttributesA("C:\\nono")	OK	0x00000000	-	err=0 st=c00000ba->5 DIFFERENT
+3	q1440.p4.status GetFileAttributesA("C:\\nono")	OK	0x00000000	-	err=0 st=c00000ba->5 DIFFERENT
+1	q1440.p4.status MoveFileA("C:\\nono","C:\\y")	OK	0x00000000	-	err=2 st=c0000034->2
+2	q1440.p4.status MoveFileA("C:\\nono","C:\\y")	OK	0x00000000	-	err=0 st=c00000ba->5 DIFFERENT
+3	q1440.p4.status MoveFileA("C:\\nono","C:\\y")	OK	0x00000000	-	err=183 st=c0000035->183
+1	q1440.p4.status SetFileAttributesA("C:\\nono",1)	OK	0x00000000	-	err=2 st=c0000034->2
+2	q1440.p4.status SetFileAttributesA("C:\\nono",1)	OK	0x00000000	-	err=2 st=c0000034->2
+3	q1440.p4.status SetFileAttributesA("C:\\nono",1)	OK	0x00000000	-	err=0 st=c000003a->3 DIFFERENT

@@ -1,0 +1,455 @@
+#oracle v2 suite=q1440oforms ptr=8 groups=3
+q1440.set.the_two_errnos	OK	0x00000000	-	_o__errno gives another address than _errno; plain written 77, then _o_ 88: plain reads 77, _o_ reads 88; same function: _errno no
+q1440.set.get.nothing_set	OK	0x00000000	-	_get=NULL _o__get=another _get_thread_local=NULL _o__get_thread_local=NULL _set(NULL) gave NULL; _o__set(NULL) gave another;
+q1440.set.get.plain_set	OK	0x00000000	-	_get=h_plain _o__get=another _get_thread_local=NULL _o__get_thread_local=NULL _set(NULL) gave the plain one's; _o__set(NULL) gave another;
+q1440.set.get.o_set	OK	0x00000000	-	_get=NULL _o__get=h_o _get_thread_local=NULL _o__get_thread_local=NULL _set(NULL) gave NULL; _o__set(NULL) gave the _o_ one's;
+q1440.set.get.plain_then_o_set	OK	0x00000000	-	_get=h_plain _o__get=h_o _get_thread_local=NULL _o__get_thread_local=NULL _set(NULL) gave the plain one's; _o__set(NULL) gave the _o_ one's;
+q1440.set.get.o_then_plain_set	OK	0x00000000	-	_get=h_plain _o__get=h_o _get_thread_local=NULL _o__get_thread_local=NULL _set(NULL) gave the plain one's; _o__set(NULL) gave the _o_ one's;
+q1440.set.get.plain_set_to_NULL	OK	0x00000000	-	_get=NULL _o__get=another _get_thread_local=NULL _o__get_thread_local=NULL _set(NULL) gave NULL; _o__set(NULL) gave another;
+q1440.set.get.o_set_to_NULL	OK	0x00000000	-	_get=NULL _o__get=NULL _get_thread_local=NULL _o__get_thread_local=NULL _set(NULL) gave NULL; _o__set(NULL) gave NULL;
+q1440.set.get.plain_thread_local_set	OK	0x00000000	-	_get=NULL _o__get=another _get_thread_local=h_thread _o__get_thread_local=NULL _set(NULL) gave NULL; _o__set(NULL) gave another;
+q1440.set.get.o_thread_local_set	OK	0x00000000	-	_get=NULL _o__get=another _get_thread_local=NULL _o__get_thread_local=h_thread _set(NULL) gave NULL; _o__set(NULL) gave another;
+q1440.set.get.both_set_to_NULL	OK	0x00000000	-	_get=NULL _o__get=NULL _get_thread_local=NULL _o__get_thread_local=NULL _set(NULL) gave NULL; _o__set(NULL) gave NULL;
+q1440.set.raise.nothing_set._invalid_parameter_noinfo	CRASH:C0000409	-	-	-
+q1440.set.raise.nothing_set._o__invalid_parameter_noinfo	OK	0x00000000	-	there, came back; calls: plain=0 o=0 thread=0
+q1440.set.raise.nothing_set._invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.nothing_set._o__invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.plain_set._invalid_parameter_noinfo	OK	0x00000000	-	there, came back; calls: plain=1 o=0 thread=0
+q1440.set.raise.plain_set._o__invalid_parameter_noinfo	OK	0x00000000	-	there, came back; calls: plain=0 o=0 thread=0
+q1440.set.raise.plain_set._invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.plain_set._o__invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.o_set._invalid_parameter_noinfo	CRASH:C0000409	-	-	-
+q1440.set.raise.o_set._o__invalid_parameter_noinfo	OK	0x00000000	-	there, came back; calls: plain=0 o=1 thread=0
+q1440.set.raise.o_set._invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.o_set._o__invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.plain_then_o_set._invalid_parameter_noinfo	OK	0x00000000	-	there, came back; calls: plain=1 o=0 thread=0
+q1440.set.raise.plain_then_o_set._o__invalid_parameter_noinfo	OK	0x00000000	-	there, came back; calls: plain=0 o=1 thread=0
+q1440.set.raise.plain_then_o_set._invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.plain_then_o_set._o__invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.o_then_plain_set._invalid_parameter_noinfo	OK	0x00000000	-	there, came back; calls: plain=1 o=0 thread=0
+q1440.set.raise.o_then_plain_set._o__invalid_parameter_noinfo	OK	0x00000000	-	there, came back; calls: plain=0 o=1 thread=0
+q1440.set.raise.o_then_plain_set._invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.o_then_plain_set._o__invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.plain_set_to_NULL._invalid_parameter_noinfo	CRASH:C0000409	-	-	-
+q1440.set.raise.plain_set_to_NULL._o__invalid_parameter_noinfo	OK	0x00000000	-	there, came back; calls: plain=0 o=0 thread=0
+q1440.set.raise.plain_set_to_NULL._invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.plain_set_to_NULL._o__invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.o_set_to_NULL._invalid_parameter_noinfo	CRASH:C0000409	-	-	-
+q1440.set.raise.o_set_to_NULL._o__invalid_parameter_noinfo	CRASH:C0000409	-	-	-
+q1440.set.raise.o_set_to_NULL._invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.o_set_to_NULL._o__invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.plain_thread_local_set._invalid_parameter_noinfo	OK	0x00000000	-	there, came back; calls: plain=0 o=0 thread=1
+q1440.set.raise.plain_thread_local_set._o__invalid_parameter_noinfo	OK	0x00000000	-	there, came back; calls: plain=0 o=0 thread=0
+q1440.set.raise.plain_thread_local_set._invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.plain_thread_local_set._o__invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.o_thread_local_set._invalid_parameter_noinfo	CRASH:C0000409	-	-	-
+q1440.set.raise.o_thread_local_set._o__invalid_parameter_noinfo	OK	0x00000000	-	there, came back; calls: plain=0 o=0 thread=1
+q1440.set.raise.o_thread_local_set._invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.o_thread_local_set._o__invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.both_set_to_NULL._invalid_parameter_noinfo	CRASH:C0000409	-	-	-
+q1440.set.raise.both_set_to_NULL._o__invalid_parameter_noinfo	CRASH:C0000409	-	-	-
+q1440.set.raise.both_set_to_NULL._invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.raise.both_set_to_NULL._o__invalid_parameter_noinfo_noreturn	CRASH:C0000409	-	-	-
+q1440.set.end	INFO	-	-	starts=51
+q1440.calls.nothing_set.strcat_s(NULL,10,a)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o_strcat_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.nothing_set._stat64(x,NULL)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o__stat64(x,NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.nothing_set.qsort(p,3,0,compare)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o_qsort(p,3,0,compare)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.nothing_set.asctime(NULL)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o_asctime(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.nothing_set.wcscpy_s(NULL,10,a)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o_wcscpy_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.nothing_set._close(-1)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o__close(-1)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=9
+q1440.calls.nothing_set.fclose(NULL)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o_fclose(NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.nothing_set._itoa_s(1,NULL,10,10)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o__itoa_s(1,NULL,10,10)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.nothing_set.strtol(1,NULL,99)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o_strtol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.nothing_set._access(NULL,0)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o__access(NULL,0)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.nothing_set.fopen(NULL,r)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o_fopen(NULL,r)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.nothing_set._localtime64(NULL)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o__localtime64(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.nothing_set.setlocale(99,C)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o_setlocale(99,C)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.nothing_set.getenv(NULL)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o_getenv(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.nothing_set._chsize_s(-1,0)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o__chsize_s(-1,0)	OK	0x00000000	-	returns 9; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=9
+q1440.calls.nothing_set.wcstol(1,NULL,99)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o_wcstol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.nothing_set._putenv_s(NULL,a)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o__putenv_s(NULL,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.nothing_set.ungetc(a,NULL)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o_ungetc(a,NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.nothing_set._get_errno(NULL)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o__get_errno(NULL)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=88
+q1440.calls.nothing_set.mbstowcs_s(NULL,NULL,5,a,1)	CRASH:C0000409	-	-	-
+q1440.calls.nothing_set._o_mbstowcs_s(NULL,NULL,5,a,1)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_set.strcat_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_set._o_strcat_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_set._stat64(x,NULL)	OK	0x00000000	-	returns -1; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_set._o__stat64(x,NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_set.qsort(p,3,0,compare)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_set._o_qsort(p,3,0,compare)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_set.asctime(NULL)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_set._o_asctime(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_set.wcscpy_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_set._o_wcscpy_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_set._close(-1)	OK	0x00000000	-	returns -1; calls: plain=1 o=0 thread=0; errno_plain=9 errno_o=88
+q1440.calls.plain_set._o__close(-1)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=9
+q1440.calls.plain_set.fclose(NULL)	OK	0x00000000	-	returns -1; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_set._o_fclose(NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_set._itoa_s(1,NULL,10,10)	OK	0x00000000	-	returns 22; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_set._o__itoa_s(1,NULL,10,10)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_set.strtol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_set._o_strtol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_set._access(NULL,0)	OK	0x00000000	-	returns -1; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_set._o__access(NULL,0)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_set.fopen(NULL,r)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_set._o_fopen(NULL,r)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_set._localtime64(NULL)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_set._o__localtime64(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_set.setlocale(99,C)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_set._o_setlocale(99,C)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_set.getenv(NULL)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_set._o_getenv(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_set._chsize_s(-1,0)	OK	0x00000000	-	returns 9; calls: plain=1 o=0 thread=0; errno_plain=9 errno_o=88
+q1440.calls.plain_set._o__chsize_s(-1,0)	OK	0x00000000	-	returns 9; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=9
+q1440.calls.plain_set.wcstol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_set._o_wcstol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_set._putenv_s(NULL,a)	OK	0x00000000	-	returns 22; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_set._o__putenv_s(NULL,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_set.ungetc(a,NULL)	OK	0x00000000	-	returns -1; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_set._o_ungetc(a,NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_set._get_errno(NULL)	OK	0x00000000	-	returns 22; calls: plain=1 o=0 thread=0; errno_plain=77 errno_o=88
+q1440.calls.plain_set._o__get_errno(NULL)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=88
+q1440.calls.plain_set.mbstowcs_s(NULL,NULL,5,a,1)	OK	0x00000000	-	returns 22; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_set._o_mbstowcs_s(NULL,NULL,5,a,1)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_set.strcat_s(NULL,10,a)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o_strcat_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_set._stat64(x,NULL)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o__stat64(x,NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_set.qsort(p,3,0,compare)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o_qsort(p,3,0,compare)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_set.asctime(NULL)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o_asctime(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_set.wcscpy_s(NULL,10,a)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o_wcscpy_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_set._close(-1)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o__close(-1)	OK	0x00000000	-	returns -1; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=9
+q1440.calls.o_set.fclose(NULL)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o_fclose(NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_set._itoa_s(1,NULL,10,10)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o__itoa_s(1,NULL,10,10)	OK	0x00000000	-	returns 22; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_set.strtol(1,NULL,99)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o_strtol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_set._access(NULL,0)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o__access(NULL,0)	OK	0x00000000	-	returns -1; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_set.fopen(NULL,r)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o_fopen(NULL,r)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_set._localtime64(NULL)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o__localtime64(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_set.setlocale(99,C)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o_setlocale(99,C)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_set.getenv(NULL)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o_getenv(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_set._chsize_s(-1,0)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o__chsize_s(-1,0)	OK	0x00000000	-	returns 9; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=9
+q1440.calls.o_set.wcstol(1,NULL,99)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o_wcstol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_set._putenv_s(NULL,a)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o__putenv_s(NULL,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_set.ungetc(a,NULL)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o_ungetc(a,NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_set._get_errno(NULL)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o__get_errno(NULL)	OK	0x00000000	-	returns 22; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=88
+q1440.calls.o_set.mbstowcs_s(NULL,NULL,5,a,1)	CRASH:C0000409	-	-	-
+q1440.calls.o_set._o_mbstowcs_s(NULL,NULL,5,a,1)	OK	0x00000000	-	returns 22; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_then_o_set.strcat_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_then_o_set._o_strcat_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_then_o_set._stat64(x,NULL)	OK	0x00000000	-	returns -1; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_then_o_set._o__stat64(x,NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_then_o_set.qsort(p,3,0,compare)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_then_o_set._o_qsort(p,3,0,compare)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_then_o_set.asctime(NULL)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_then_o_set._o_asctime(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_then_o_set.wcscpy_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_then_o_set._o_wcscpy_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_then_o_set._close(-1)	OK	0x00000000	-	returns -1; calls: plain=1 o=0 thread=0; errno_plain=9 errno_o=88
+q1440.calls.plain_then_o_set._o__close(-1)	OK	0x00000000	-	returns -1; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=9
+q1440.calls.plain_then_o_set.fclose(NULL)	OK	0x00000000	-	returns -1; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_then_o_set._o_fclose(NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_then_o_set._itoa_s(1,NULL,10,10)	OK	0x00000000	-	returns 22; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_then_o_set._o__itoa_s(1,NULL,10,10)	OK	0x00000000	-	returns 22; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_then_o_set.strtol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_then_o_set._o_strtol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_then_o_set._access(NULL,0)	OK	0x00000000	-	returns -1; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_then_o_set._o__access(NULL,0)	OK	0x00000000	-	returns -1; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_then_o_set.fopen(NULL,r)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_then_o_set._o_fopen(NULL,r)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_then_o_set._localtime64(NULL)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_then_o_set._o__localtime64(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_then_o_set.setlocale(99,C)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_then_o_set._o_setlocale(99,C)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_then_o_set.getenv(NULL)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_then_o_set._o_getenv(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_then_o_set._chsize_s(-1,0)	OK	0x00000000	-	returns 9; calls: plain=1 o=0 thread=0; errno_plain=9 errno_o=88
+q1440.calls.plain_then_o_set._o__chsize_s(-1,0)	OK	0x00000000	-	returns 9; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=9
+q1440.calls.plain_then_o_set.wcstol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_then_o_set._o_wcstol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_then_o_set._putenv_s(NULL,a)	OK	0x00000000	-	returns 22; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_then_o_set._o__putenv_s(NULL,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_then_o_set.ungetc(a,NULL)	OK	0x00000000	-	returns -1; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_then_o_set._o_ungetc(a,NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.plain_then_o_set._get_errno(NULL)	OK	0x00000000	-	returns 22; calls: plain=1 o=0 thread=0; errno_plain=77 errno_o=88
+q1440.calls.plain_then_o_set._o__get_errno(NULL)	OK	0x00000000	-	returns 22; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=88
+q1440.calls.plain_then_o_set.mbstowcs_s(NULL,NULL,5,a,1)	OK	0x00000000	-	returns 22; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.plain_then_o_set._o_mbstowcs_s(NULL,NULL,5,a,1)	OK	0x00000000	-	returns 22; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_then_plain_set.strcat_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.o_then_plain_set._o_strcat_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_then_plain_set._stat64(x,NULL)	OK	0x00000000	-	returns -1; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.o_then_plain_set._o__stat64(x,NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_then_plain_set.qsort(p,3,0,compare)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.o_then_plain_set._o_qsort(p,3,0,compare)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_then_plain_set.asctime(NULL)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.o_then_plain_set._o_asctime(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_then_plain_set.wcscpy_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.o_then_plain_set._o_wcscpy_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_then_plain_set._close(-1)	OK	0x00000000	-	returns -1; calls: plain=1 o=0 thread=0; errno_plain=9 errno_o=88
+q1440.calls.o_then_plain_set._o__close(-1)	OK	0x00000000	-	returns -1; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=9
+q1440.calls.o_then_plain_set.fclose(NULL)	OK	0x00000000	-	returns -1; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.o_then_plain_set._o_fclose(NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_then_plain_set._itoa_s(1,NULL,10,10)	OK	0x00000000	-	returns 22; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.o_then_plain_set._o__itoa_s(1,NULL,10,10)	OK	0x00000000	-	returns 22; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_then_plain_set.strtol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.o_then_plain_set._o_strtol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_then_plain_set._access(NULL,0)	OK	0x00000000	-	returns -1; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.o_then_plain_set._o__access(NULL,0)	OK	0x00000000	-	returns -1; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_then_plain_set.fopen(NULL,r)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.o_then_plain_set._o_fopen(NULL,r)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_then_plain_set._localtime64(NULL)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.o_then_plain_set._o__localtime64(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_then_plain_set.setlocale(99,C)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.o_then_plain_set._o_setlocale(99,C)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_then_plain_set.getenv(NULL)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.o_then_plain_set._o_getenv(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_then_plain_set._chsize_s(-1,0)	OK	0x00000000	-	returns 9; calls: plain=1 o=0 thread=0; errno_plain=9 errno_o=88
+q1440.calls.o_then_plain_set._o__chsize_s(-1,0)	OK	0x00000000	-	returns 9; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=9
+q1440.calls.o_then_plain_set.wcstol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.o_then_plain_set._o_wcstol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_then_plain_set._putenv_s(NULL,a)	OK	0x00000000	-	returns 22; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.o_then_plain_set._o__putenv_s(NULL,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_then_plain_set.ungetc(a,NULL)	OK	0x00000000	-	returns -1; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.o_then_plain_set._o_ungetc(a,NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.o_then_plain_set._get_errno(NULL)	OK	0x00000000	-	returns 22; calls: plain=1 o=0 thread=0; errno_plain=77 errno_o=88
+q1440.calls.o_then_plain_set._o__get_errno(NULL)	OK	0x00000000	-	returns 22; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=88
+q1440.calls.o_then_plain_set.mbstowcs_s(NULL,NULL,5,a,1)	OK	0x00000000	-	returns 22; calls: plain=1 o=0 thread=0; errno_plain=22 errno_o=88
+q1440.calls.o_then_plain_set._o_mbstowcs_s(NULL,NULL,5,a,1)	OK	0x00000000	-	returns 22; calls: plain=0 o=1 thread=0; errno_plain=77 errno_o=22
+q1440.calls.end	INFO	-	-	starts=201
+q1440.calls2.plain_set_to_NULL.strcat_s(NULL,10,a)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o_strcat_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_set_to_NULL._stat64(x,NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o__stat64(x,NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_set_to_NULL.qsort(p,3,0,compare)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o_qsort(p,3,0,compare)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_set_to_NULL.asctime(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o_asctime(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_set_to_NULL.wcscpy_s(NULL,10,a)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o_wcscpy_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_set_to_NULL._close(-1)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o__close(-1)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=9
+q1440.calls2.plain_set_to_NULL.fclose(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o_fclose(NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_set_to_NULL._itoa_s(1,NULL,10,10)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o__itoa_s(1,NULL,10,10)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_set_to_NULL.strtol(1,NULL,99)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o_strtol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_set_to_NULL._access(NULL,0)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o__access(NULL,0)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_set_to_NULL.fopen(NULL,r)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o_fopen(NULL,r)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_set_to_NULL._localtime64(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o__localtime64(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_set_to_NULL.setlocale(99,C)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o_setlocale(99,C)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_set_to_NULL.getenv(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o_getenv(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_set_to_NULL._chsize_s(-1,0)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o__chsize_s(-1,0)	OK	0x00000000	-	returns 9; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=9
+q1440.calls2.plain_set_to_NULL.wcstol(1,NULL,99)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o_wcstol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_set_to_NULL._putenv_s(NULL,a)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o__putenv_s(NULL,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_set_to_NULL.ungetc(a,NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o_ungetc(a,NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_set_to_NULL._get_errno(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o__get_errno(NULL)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=88
+q1440.calls2.plain_set_to_NULL.mbstowcs_s(NULL,NULL,5,a,1)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_set_to_NULL._o_mbstowcs_s(NULL,NULL,5,a,1)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.o_set_to_NULL.strcat_s(NULL,10,a)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o_strcat_s(NULL,10,a)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._stat64(x,NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o__stat64(x,NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL.qsort(p,3,0,compare)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o_qsort(p,3,0,compare)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL.asctime(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o_asctime(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL.wcscpy_s(NULL,10,a)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o_wcscpy_s(NULL,10,a)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._close(-1)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o__close(-1)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL.fclose(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o_fclose(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._itoa_s(1,NULL,10,10)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o__itoa_s(1,NULL,10,10)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL.strtol(1,NULL,99)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o_strtol(1,NULL,99)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._access(NULL,0)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o__access(NULL,0)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL.fopen(NULL,r)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o_fopen(NULL,r)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._localtime64(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o__localtime64(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL.setlocale(99,C)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o_setlocale(99,C)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL.getenv(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o_getenv(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._chsize_s(-1,0)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o__chsize_s(-1,0)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL.wcstol(1,NULL,99)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o_wcstol(1,NULL,99)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._putenv_s(NULL,a)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o__putenv_s(NULL,a)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL.ungetc(a,NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o_ungetc(a,NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._get_errno(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o__get_errno(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL.mbstowcs_s(NULL,NULL,5,a,1)	CRASH:C0000409	-	-	-
+q1440.calls2.o_set_to_NULL._o_mbstowcs_s(NULL,NULL,5,a,1)	CRASH:C0000409	-	-	-
+q1440.calls2.plain_thread_local_set.strcat_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=1; errno_plain=22 errno_o=88
+q1440.calls2.plain_thread_local_set._o_strcat_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_thread_local_set._stat64(x,NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=1; errno_plain=22 errno_o=88
+q1440.calls2.plain_thread_local_set._o__stat64(x,NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_thread_local_set.qsort(p,3,0,compare)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=1; errno_plain=22 errno_o=88
+q1440.calls2.plain_thread_local_set._o_qsort(p,3,0,compare)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_thread_local_set.asctime(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=1; errno_plain=22 errno_o=88
+q1440.calls2.plain_thread_local_set._o_asctime(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_thread_local_set.wcscpy_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=1; errno_plain=22 errno_o=88
+q1440.calls2.plain_thread_local_set._o_wcscpy_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_thread_local_set._close(-1)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=1; errno_plain=9 errno_o=88
+q1440.calls2.plain_thread_local_set._o__close(-1)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=9
+q1440.calls2.plain_thread_local_set.fclose(NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=1; errno_plain=22 errno_o=88
+q1440.calls2.plain_thread_local_set._o_fclose(NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_thread_local_set._itoa_s(1,NULL,10,10)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=1; errno_plain=22 errno_o=88
+q1440.calls2.plain_thread_local_set._o__itoa_s(1,NULL,10,10)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_thread_local_set.strtol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=1; errno_plain=22 errno_o=88
+q1440.calls2.plain_thread_local_set._o_strtol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_thread_local_set._access(NULL,0)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=1; errno_plain=22 errno_o=88
+q1440.calls2.plain_thread_local_set._o__access(NULL,0)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_thread_local_set.fopen(NULL,r)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=1; errno_plain=22 errno_o=88
+q1440.calls2.plain_thread_local_set._o_fopen(NULL,r)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_thread_local_set._localtime64(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=1; errno_plain=22 errno_o=88
+q1440.calls2.plain_thread_local_set._o__localtime64(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_thread_local_set.setlocale(99,C)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=1; errno_plain=22 errno_o=88
+q1440.calls2.plain_thread_local_set._o_setlocale(99,C)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_thread_local_set.getenv(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=1; errno_plain=22 errno_o=88
+q1440.calls2.plain_thread_local_set._o_getenv(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_thread_local_set._chsize_s(-1,0)	OK	0x00000000	-	returns 9; calls: plain=0 o=0 thread=1; errno_plain=9 errno_o=88
+q1440.calls2.plain_thread_local_set._o__chsize_s(-1,0)	OK	0x00000000	-	returns 9; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=9
+q1440.calls2.plain_thread_local_set.wcstol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=1; errno_plain=22 errno_o=88
+q1440.calls2.plain_thread_local_set._o_wcstol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_thread_local_set._putenv_s(NULL,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=1; errno_plain=22 errno_o=88
+q1440.calls2.plain_thread_local_set._o__putenv_s(NULL,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_thread_local_set.ungetc(a,NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=1; errno_plain=22 errno_o=88
+q1440.calls2.plain_thread_local_set._o_ungetc(a,NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.plain_thread_local_set._get_errno(NULL)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=88
+q1440.calls2.plain_thread_local_set._o__get_errno(NULL)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=88
+q1440.calls2.plain_thread_local_set.mbstowcs_s(NULL,NULL,5,a,1)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=1; errno_plain=22 errno_o=88
+q1440.calls2.plain_thread_local_set._o_mbstowcs_s(NULL,NULL,5,a,1)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=0; errno_plain=77 errno_o=22
+q1440.calls2.o_thread_local_set.strcat_s(NULL,10,a)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o_strcat_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=22
+q1440.calls2.o_thread_local_set._stat64(x,NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o__stat64(x,NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=22
+q1440.calls2.o_thread_local_set.qsort(p,3,0,compare)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o_qsort(p,3,0,compare)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=22
+q1440.calls2.o_thread_local_set.asctime(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o_asctime(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=22
+q1440.calls2.o_thread_local_set.wcscpy_s(NULL,10,a)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o_wcscpy_s(NULL,10,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=22
+q1440.calls2.o_thread_local_set._close(-1)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o__close(-1)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=9
+q1440.calls2.o_thread_local_set.fclose(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o_fclose(NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=22
+q1440.calls2.o_thread_local_set._itoa_s(1,NULL,10,10)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o__itoa_s(1,NULL,10,10)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=22
+q1440.calls2.o_thread_local_set.strtol(1,NULL,99)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o_strtol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=22
+q1440.calls2.o_thread_local_set._access(NULL,0)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o__access(NULL,0)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=22
+q1440.calls2.o_thread_local_set.fopen(NULL,r)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o_fopen(NULL,r)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=22
+q1440.calls2.o_thread_local_set._localtime64(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o__localtime64(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=22
+q1440.calls2.o_thread_local_set.setlocale(99,C)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o_setlocale(99,C)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=22
+q1440.calls2.o_thread_local_set.getenv(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o_getenv(NULL)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=22
+q1440.calls2.o_thread_local_set._chsize_s(-1,0)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o__chsize_s(-1,0)	OK	0x00000000	-	returns 9; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=9
+q1440.calls2.o_thread_local_set.wcstol(1,NULL,99)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o_wcstol(1,NULL,99)	OK	0x00000000	-	returns 0; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=22
+q1440.calls2.o_thread_local_set._putenv_s(NULL,a)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o__putenv_s(NULL,a)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=22
+q1440.calls2.o_thread_local_set.ungetc(a,NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o_ungetc(a,NULL)	OK	0x00000000	-	returns -1; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=22
+q1440.calls2.o_thread_local_set._get_errno(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o__get_errno(NULL)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=88
+q1440.calls2.o_thread_local_set.mbstowcs_s(NULL,NULL,5,a,1)	CRASH:C0000409	-	-	-
+q1440.calls2.o_thread_local_set._o_mbstowcs_s(NULL,NULL,5,a,1)	OK	0x00000000	-	returns 22; calls: plain=0 o=0 thread=1; errno_plain=77 errno_o=22
+q1440.calls2.both_set_to_NULL.strcat_s(NULL,10,a)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o_strcat_s(NULL,10,a)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._stat64(x,NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o__stat64(x,NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL.qsort(p,3,0,compare)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o_qsort(p,3,0,compare)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL.asctime(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o_asctime(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL.wcscpy_s(NULL,10,a)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o_wcscpy_s(NULL,10,a)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._close(-1)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o__close(-1)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL.fclose(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o_fclose(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._itoa_s(1,NULL,10,10)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o__itoa_s(1,NULL,10,10)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL.strtol(1,NULL,99)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o_strtol(1,NULL,99)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._access(NULL,0)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o__access(NULL,0)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL.fopen(NULL,r)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o_fopen(NULL,r)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._localtime64(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o__localtime64(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL.setlocale(99,C)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o_setlocale(99,C)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL.getenv(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o_getenv(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._chsize_s(-1,0)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o__chsize_s(-1,0)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL.wcstol(1,NULL,99)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o_wcstol(1,NULL,99)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._putenv_s(NULL,a)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o__putenv_s(NULL,a)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL.ungetc(a,NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o_ungetc(a,NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._get_errno(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o__get_errno(NULL)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL.mbstowcs_s(NULL,NULL,5,a,1)	CRASH:C0000409	-	-	-
+q1440.calls2.both_set_to_NULL._o_mbstowcs_s(NULL,NULL,5,a,1)	CRASH:C0000409	-	-	-
+q1440.calls2.end	INFO	-	-	starts=201

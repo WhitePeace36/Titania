@@ -1,0 +1,27 @@
+1	q1440.pulse.end	TIMEOUT	-	-	the group's time is over
+2	q1440.pulse.end	TIMEOUT	-	-	the group's time is over
+3	q1440.pulse.end	INFO	-	-	starts=1
+1	
+2	
+3	q1440.pulse.inherited.auto_reset.NtPulseEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	status=00000000 previous=0; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+1	
+2	
+3	q1440.pulse.inherited.auto_reset.NtPulseEvent.3_waiters.WaitForSingleObject	OK	0x00000000	-	status=00000000 previous=0; 150 ms later 1 of 3 back, state now=not signaled; at the end 1 released, results 1x released(0) 2x 102h
+1	q1440.pulse.inherited.auto_reset.PulseEvent.1_waiter.WaitForSingleObject	TIMEOUT	-	-	-
+2	q1440.pulse.inherited.auto_reset.PulseEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+3	q1440.pulse.inherited.auto_reset.PulseEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+1	
+2	q1440.pulse.inherited.auto_reset.PulseEvent.3_waiters.WaitForSingleObject	TIMEOUT	-	-	-
+3	q1440.pulse.inherited.auto_reset.PulseEvent.3_waiters.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 3 back, state now=not signaled; at the end 1 released, results 1x released(0) 2x 102h
+1	
+2	
+3	q1440.pulse.inherited.manual.NtPulseEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	status=00000000 previous=0; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+1	
+2	
+3	q1440.pulse.inherited.manual.NtPulseEvent.3_waiters.WaitForSingleObject	OK	0x00000000	-	status=00000000 previous=0; 150 ms later 3 of 3 back, state now=not signaled; at the end 3 released, results 3x released(0)
+1	
+2	
+3	q1440.pulse.inherited.manual.PulseEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+1	
+2	
+3	q1440.pulse.inherited.manual.PulseEvent.3_waiters.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 3 of 3 back, state now=not signaled; at the end 3 released, results 3x released(0)

@@ -1,0 +1,312 @@
+#oracle v2 suite=q1440names2 ptr=8 groups=3
+q1440.from.old_to_missing_there-x.alone_in_D.MoveFileExW.0	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there.alone_in_D.MoveFileExW.0	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there-x.alone_in_D.MoveFileExW.REPLACE	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there.alone_in_D.MoveFileExW.REPLACE	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there-x.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there-x.alone_in_D.MoveFileExW.REPLACE_COPY_ALLOWED	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there.alone_in_D.MoveFileExW.REPLACE_COPY_ALLOWED	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there-x.alone_in_D.CreateHardLinkW	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there.alone_in_D.CreateHardLinkW	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there-x.alone_in_D.ReplaceFileW	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there.alone_in_D.ReplaceFileW	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there-x.full_paths.MoveFileExW.0	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there.full_paths.MoveFileExW.0	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there-x.full_paths.MoveFileExW.REPLACE	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there.full_paths.MoveFileExW.REPLACE	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there-x.full_paths.MoveFileExW.COPY_ALLOWED	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there.full_paths.MoveFileExW.COPY_ALLOWED	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there-x.full_paths.MoveFileExW.REPLACE_COPY_ALLOWED	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there.full_paths.MoveFileExW.REPLACE_COPY_ALLOWED	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there-x.full_paths.CreateHardLinkW	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there.full_paths.CreateHardLinkW	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there-x.full_paths.ReplaceFileW	OK	0	3	nothing_changed
+q1440.from.old_to_missing_there.full_paths.ReplaceFileW	OK	0	3	nothing_changed
+q1440.from.old-s_to_new.alone_in_D.MoveFileExW.0	OK	0	87	nothing_changed
+q1440.from.old-s_to_old-t.alone_in_D.MoveFileExW.0	OK	0	87	nothing_changed
+q1440.from.old-s_to_-t.alone_in_D.MoveFileExW.0	OK	0	87	nothing_changed
+q1440.from.old-s_to_there.alone_in_D.MoveFileExW.0	OK	0	87	nothing_changed
+q1440.from.old-s_to_there-t.alone_in_D.MoveFileExW.0	OK	0	87	nothing_changed
+q1440.from.old-s_to_missing_there-x.alone_in_D.MoveFileExW.0	OK	0	3	nothing_changed
+q1440.from.old-s_to_missing_there.alone_in_D.MoveFileExW.0	OK	0	3	nothing_changed
+q1440.from.old-s_to_new.alone_in_D.MoveFileExW.REPLACE	OK	0	87	nothing_changed
+q1440.from.old-s_to_old-t.alone_in_D.MoveFileExW.REPLACE	OK	0	87	nothing_changed
+q1440.from.old-s_to_-t.alone_in_D.MoveFileExW.REPLACE	OK	0	87	nothing_changed
+q1440.from.old-s_to_there.alone_in_D.MoveFileExW.REPLACE	OK	0	87	nothing_changed
+q1440.from.old-s_to_there-t.alone_in_D.MoveFileExW.REPLACE	OK	0	87	nothing_changed
+q1440.from.old-s_to_missing_there-x.alone_in_D.MoveFileExW.REPLACE	OK	0	3	nothing_changed
+q1440.from.old-s_to_missing_there.alone_in_D.MoveFileExW.REPLACE	OK	0	3	nothing_changed
+q1440.from.old-s_to_new.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_old-t.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_-t.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_there.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_there-t.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_missing_there-x.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	3	nothing_changed
+q1440.from.old-s_to_missing_there.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	3	nothing_changed
+q1440.from.old-s_to_new.alone_in_D.MoveFileExW.REPLACE_COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_old-t.alone_in_D.MoveFileExW.REPLACE_COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_-t.alone_in_D.MoveFileExW.REPLACE_COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_there.alone_in_D.MoveFileExW.REPLACE_COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_there-t.alone_in_D.MoveFileExW.REPLACE_COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_missing_there-x.alone_in_D.MoveFileExW.REPLACE_COPY_ALLOWED	OK	0	3	nothing_changed
+q1440.from.old-s_to_missing_there.alone_in_D.MoveFileExW.REPLACE_COPY_ALLOWED	OK	0	3	nothing_changed
+q1440.from.old-s_to_new.alone_in_D.CreateHardLinkW	OK	0	87	nothing_changed
+q1440.from.old-s_to_old-t.alone_in_D.CreateHardLinkW	OK	0	87	nothing_changed
+q1440.from.old-s_to_-t.alone_in_D.CreateHardLinkW	OK	0	87	nothing_changed
+q1440.from.old-s_to_there.alone_in_D.CreateHardLinkW	OK	0	87	nothing_changed
+q1440.from.old-s_to_there-t.alone_in_D.CreateHardLinkW	OK	0	87	nothing_changed
+q1440.from.old-s_to_missing_there-x.alone_in_D.CreateHardLinkW	OK	0	3	nothing_changed
+q1440.from.old-s_to_missing_there.alone_in_D.CreateHardLinkW	OK	0	3	nothing_changed
+q1440.from.old-s_to_new.alone_in_D.ReplaceFileW	OK	0	2	nothing_changed
+q1440.from.old-s_to_old-t.alone_in_D.ReplaceFileW	OK	0	2	nothing_changed
+q1440.from.old-s_to_-t.alone_in_D.ReplaceFileW	OK	0	123	nothing_changed
+q1440.from.old-s_to_there.alone_in_D.ReplaceFileW	OK	0	1176	nothing_changed
+q1440.from.old-s_to_there-t.alone_in_D.ReplaceFileW	OK	0	2	nothing_changed
+q1440.from.old-s_to_missing_there-x.alone_in_D.ReplaceFileW	OK	0	3	nothing_changed
+q1440.from.old-s_to_missing_there.alone_in_D.ReplaceFileW	OK	0	3	nothing_changed
+q1440.from.old-s_to_new.full_paths.MoveFileExW.0	OK	0	87	nothing_changed
+q1440.from.old-s_to_old-t.full_paths.MoveFileExW.0	OK	0	87	nothing_changed
+q1440.from.old-s_to_-t.full_paths.MoveFileExW.0	OK	0	87	nothing_changed
+q1440.from.old-s_to_there.full_paths.MoveFileExW.0	OK	0	87	nothing_changed
+q1440.from.old-s_to_there-t.full_paths.MoveFileExW.0	OK	0	87	nothing_changed
+q1440.from.old-s_to_missing_there-x.full_paths.MoveFileExW.0	OK	0	3	nothing_changed
+q1440.from.old-s_to_missing_there.full_paths.MoveFileExW.0	OK	0	3	nothing_changed
+q1440.from.old-s_to_new.full_paths.MoveFileExW.REPLACE	OK	0	87	nothing_changed
+q1440.from.old-s_to_old-t.full_paths.MoveFileExW.REPLACE	OK	0	87	nothing_changed
+q1440.from.old-s_to_-t.full_paths.MoveFileExW.REPLACE	OK	0	87	nothing_changed
+q1440.from.old-s_to_there.full_paths.MoveFileExW.REPLACE	OK	0	87	nothing_changed
+q1440.from.old-s_to_there-t.full_paths.MoveFileExW.REPLACE	OK	0	87	nothing_changed
+q1440.from.old-s_to_missing_there-x.full_paths.MoveFileExW.REPLACE	OK	0	3	nothing_changed
+q1440.from.old-s_to_missing_there.full_paths.MoveFileExW.REPLACE	OK	0	3	nothing_changed
+q1440.from.old-s_to_new.full_paths.MoveFileExW.COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_old-t.full_paths.MoveFileExW.COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_-t.full_paths.MoveFileExW.COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_there.full_paths.MoveFileExW.COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_there-t.full_paths.MoveFileExW.COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_missing_there-x.full_paths.MoveFileExW.COPY_ALLOWED	OK	0	3	nothing_changed
+q1440.from.old-s_to_missing_there.full_paths.MoveFileExW.COPY_ALLOWED	OK	0	3	nothing_changed
+q1440.from.old-s_to_new.full_paths.MoveFileExW.REPLACE_COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_old-t.full_paths.MoveFileExW.REPLACE_COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_-t.full_paths.MoveFileExW.REPLACE_COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_there.full_paths.MoveFileExW.REPLACE_COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_there-t.full_paths.MoveFileExW.REPLACE_COPY_ALLOWED	OK	0	87	nothing_changed
+q1440.from.old-s_to_missing_there-x.full_paths.MoveFileExW.REPLACE_COPY_ALLOWED	OK	0	3	nothing_changed
+q1440.from.old-s_to_missing_there.full_paths.MoveFileExW.REPLACE_COPY_ALLOWED	OK	0	3	nothing_changed
+q1440.from.old-s_to_new.full_paths.CreateHardLinkW	OK	0	87	nothing_changed
+q1440.from.old-s_to_old-t.full_paths.CreateHardLinkW	OK	0	87	nothing_changed
+q1440.from.old-s_to_-t.full_paths.CreateHardLinkW	OK	0	87	nothing_changed
+q1440.from.old-s_to_there.full_paths.CreateHardLinkW	OK	0	87	nothing_changed
+q1440.from.old-s_to_there-t.full_paths.CreateHardLinkW	OK	0	87	nothing_changed
+q1440.from.old-s_to_missing_there-x.full_paths.CreateHardLinkW	OK	0	3	nothing_changed
+q1440.from.old-s_to_missing_there.full_paths.CreateHardLinkW	OK	0	3	nothing_changed
+q1440.from.old-s_to_new.full_paths.ReplaceFileW	OK	0	2	nothing_changed
+q1440.from.old-s_to_old-t.full_paths.ReplaceFileW	OK	0	2	nothing_changed
+q1440.from.old-s_to_-t.full_paths.ReplaceFileW	OK	0	123	nothing_changed
+q1440.from.old-s_to_there.full_paths.ReplaceFileW	OK	0	1176	nothing_changed
+q1440.from.old-s_to_there-t.full_paths.ReplaceFileW	OK	0	2	nothing_changed
+q1440.from.old-s_to_missing_there-x.full_paths.ReplaceFileW	OK	0	3	nothing_changed
+q1440.from.old-s_to_missing_there.full_paths.ReplaceFileW	OK	0	3	nothing_changed
+q1440.from.end	INFO	-	-	starts=1
+q1440.colon.from_old.no_old-x.FileRenameInfo	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.colon.from_old.no_old-x.FileRenameInfo.REPLACE	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.colon.from_old.no_old-x.FileRenameInfoEx.0	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.colon.from_old.no_old-x.FileRenameInfoEx.REPLACE	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.colon.from_old.no_old-x.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.colon.from_old.no_old-x.Nt10	OK	0x00000000	-	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.colon.from_old.no_old-x.Nt10.REPLACE	OK	0x00000000	-	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.colon.from_old.no_old-x.Nt65.0	OK	0x00000000	-	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.colon.from_old.no_old-x.Nt65.REPLACE	OK	0x00000000	-	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.colon.from_old.no_old-x.Nt65.REPLACE_POSIX	OK	0x00000000	-	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.colon.from_old.old-x_empty.FileRenameInfo	OK	0	183	nothing_changed
+q1440.colon.from_old.old-x_empty.FileRenameInfo.REPLACE	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.colon.from_old.old-x_empty.FileRenameInfoEx.0	OK	0	183	nothing_changed
+q1440.colon.from_old.old-x_empty.FileRenameInfoEx.REPLACE	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.colon.from_old.old-x_empty.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.colon.from_old.old-x_empty.Nt10	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old.old-x_empty.Nt10.REPLACE	OK	0x00000000	-	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.colon.from_old.old-x_empty.Nt65.0	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old.old-x_empty.Nt65.REPLACE	OK	0x00000000	-	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.colon.from_old.old-x_empty.Nt65.REPLACE_POSIX	OK	0x00000000	-	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.colon.from_old.old-x_empty.held_open_sharing_all.FileRenameInfo	OK	0	183	nothing_changed
+q1440.colon.from_old.old-x_empty.held_open_sharing_all.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.colon.from_old.old-x_empty.held_open_sharing_all.FileRenameInfoEx.0	OK	0	183	nothing_changed
+q1440.colon.from_old.old-x_empty.held_open_sharing_all.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.colon.from_old.old-x_empty.held_open_sharing_all.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.colon.from_old.old-x_empty.held_open_sharing_all.Nt10	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old.old-x_empty.held_open_sharing_all.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old.old-x_empty.held_open_sharing_all.Nt65.0	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old.old-x_empty.held_open_sharing_all.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old.old-x_empty.held_open_sharing_all.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old.old-x_empty.held_open_without_delete_sharing.FileRenameInfo	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_empty.held_open_without_delete_sharing.FileRenameInfo.REPLACE	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_empty.held_open_without_delete_sharing.FileRenameInfoEx.0	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_empty.held_open_without_delete_sharing.FileRenameInfoEx.REPLACE	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_empty.held_open_without_delete_sharing.FileRenameInfoEx.REPLACE_POSIX	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_empty.held_open_without_delete_sharing.Nt10	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_empty.held_open_without_delete_sharing.Nt10.REPLACE	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_empty.held_open_without_delete_sharing.Nt65.0	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_empty.held_open_without_delete_sharing.Nt65.REPLACE	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_empty.held_open_without_delete_sharing.Nt65.REPLACE_POSIX	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_2_bytes.FileRenameInfo	OK	0	183	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.FileRenameInfoEx.0	OK	0	183	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.Nt10	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.Nt65.0	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.held_open_sharing_all.FileRenameInfo	OK	0	183	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.held_open_sharing_all.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.held_open_sharing_all.FileRenameInfoEx.0	OK	0	183	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.held_open_sharing_all.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.held_open_sharing_all.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.held_open_sharing_all.Nt10	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.held_open_sharing_all.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.held_open_sharing_all.Nt65.0	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.held_open_sharing_all.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.held_open_sharing_all.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old.old-x_2_bytes.held_open_without_delete_sharing.FileRenameInfo	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_2_bytes.held_open_without_delete_sharing.FileRenameInfo.REPLACE	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_2_bytes.held_open_without_delete_sharing.FileRenameInfoEx.0	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_2_bytes.held_open_without_delete_sharing.FileRenameInfoEx.REPLACE	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_2_bytes.held_open_without_delete_sharing.FileRenameInfoEx.REPLACE_POSIX	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_2_bytes.held_open_without_delete_sharing.Nt10	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_2_bytes.held_open_without_delete_sharing.Nt10.REPLACE	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_2_bytes.held_open_without_delete_sharing.Nt65.0	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_2_bytes.held_open_without_delete_sharing.Nt65.REPLACE	SKIP:no_handle	-	-	-
+q1440.colon.from_old.old-x_2_bytes.held_open_without_delete_sharing.Nt65.REPLACE_POSIX	SKIP:no_handle	-	-	-
+q1440.colon.from_old-s.no_old-x.FileRenameInfo	OK	1	kept	old=OLD[:x:$DATA=SS] there=THERE 
+q1440.colon.from_old-s.no_old-x.FileRenameInfo.REPLACE	OK	1	kept	old=OLD[:x:$DATA=SS] there=THERE 
+q1440.colon.from_old-s.no_old-x.FileRenameInfoEx.0	OK	1	kept	old=OLD[:x:$DATA=SS] there=THERE 
+q1440.colon.from_old-s.no_old-x.FileRenameInfoEx.REPLACE	OK	1	kept	old=OLD[:x:$DATA=SS] there=THERE 
+q1440.colon.from_old-s.no_old-x.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	old=OLD[:x:$DATA=SS] there=THERE 
+q1440.colon.from_old-s.no_old-x.Nt10	OK	0x00000000	-	old=OLD[:x:$DATA=SS] there=THERE 
+q1440.colon.from_old-s.no_old-x.Nt10.REPLACE	OK	0x00000000	-	old=OLD[:x:$DATA=SS] there=THERE 
+q1440.colon.from_old-s.no_old-x.Nt65.0	OK	0x00000000	-	old=OLD[:x:$DATA=SS] there=THERE 
+q1440.colon.from_old-s.no_old-x.Nt65.REPLACE	OK	0x00000000	-	old=OLD[:x:$DATA=SS] there=THERE 
+q1440.colon.from_old-s.no_old-x.Nt65.REPLACE_POSIX	OK	0x00000000	-	old=OLD[:x:$DATA=SS] there=THERE 
+q1440.colon.from_old-s.old-x_empty.FileRenameInfo	OK	0	183	nothing_changed
+q1440.colon.from_old-s.old-x_empty.FileRenameInfo.REPLACE	OK	1	kept	old=OLD[:x:$DATA=SS] there=THERE 
+q1440.colon.from_old-s.old-x_empty.FileRenameInfoEx.0	OK	0	183	nothing_changed
+q1440.colon.from_old-s.old-x_empty.FileRenameInfoEx.REPLACE	OK	1	kept	old=OLD[:x:$DATA=SS] there=THERE 
+q1440.colon.from_old-s.old-x_empty.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	old=OLD[:x:$DATA=SS] there=THERE 
+q1440.colon.from_old-s.old-x_empty.Nt10	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old-s.old-x_empty.Nt10.REPLACE	OK	0x00000000	-	old=OLD[:x:$DATA=SS] there=THERE 
+q1440.colon.from_old-s.old-x_empty.Nt65.0	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old-s.old-x_empty.Nt65.REPLACE	OK	0x00000000	-	old=OLD[:x:$DATA=SS] there=THERE 
+q1440.colon.from_old-s.old-x_empty.Nt65.REPLACE_POSIX	OK	0x00000000	-	old=OLD[:x:$DATA=SS] there=THERE 
+q1440.colon.from_old-s.old-x_empty.held_open_sharing_all.FileRenameInfo	OK	0	183	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_sharing_all.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_sharing_all.FileRenameInfoEx.0	OK	0	183	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_sharing_all.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_sharing_all.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_sharing_all.Nt10	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_sharing_all.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_sharing_all.Nt65.0	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_sharing_all.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_sharing_all.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_without_delete_sharing.FileRenameInfo	OK	0	183	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_without_delete_sharing.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_without_delete_sharing.FileRenameInfoEx.0	OK	0	183	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_without_delete_sharing.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_without_delete_sharing.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_without_delete_sharing.Nt10	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_without_delete_sharing.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_without_delete_sharing.Nt65.0	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_without_delete_sharing.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old-s.old-x_empty.held_open_without_delete_sharing.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.FileRenameInfo	OK	0	183	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.FileRenameInfoEx.0	OK	0	183	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.Nt10	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.Nt65.0	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_sharing_all.FileRenameInfo	OK	0	183	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_sharing_all.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_sharing_all.FileRenameInfoEx.0	OK	0	183	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_sharing_all.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_sharing_all.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_sharing_all.Nt10	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_sharing_all.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_sharing_all.Nt65.0	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_sharing_all.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_sharing_all.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_without_delete_sharing.FileRenameInfo	OK	0	183	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_without_delete_sharing.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_without_delete_sharing.FileRenameInfoEx.0	OK	0	183	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_without_delete_sharing.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_without_delete_sharing.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_without_delete_sharing.Nt10	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_without_delete_sharing.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_without_delete_sharing.Nt65.0	OK	0xC0000035	-	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_without_delete_sharing.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.colon.from_old-s.old-x_2_bytes.held_open_without_delete_sharing.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.colon.end	INFO	-	-	starts=1
+q1440.after.old_to_-x.FileRenameInfo	OK	1	kept	name_before=old name_after=old:x final_path=old:x id_of_the_handle=the_same id_of_old=the_same the_handle_reads=OLD; old=(empty)[:s:$DATA=SS][:x:$DATA=OLD] there=THERE 
+q1440.after.old_to_-x.FileRenameInfo.REPLACE	OK	1	kept	name_before=old name_after=old:x final_path=old:x id_of_the_handle=the_same id_of_old=the_same the_handle_reads=OLD; old=(empty)[:s:$DATA=SS][:x:$DATA=OLD] there=THERE 
+q1440.after.old_to_-x.FileRenameInfoEx.0	OK	1	kept	name_before=old name_after=old:x final_path=old:x id_of_the_handle=the_same id_of_old=the_same the_handle_reads=OLD; old=(empty)[:s:$DATA=SS][:x:$DATA=OLD] there=THERE 
+q1440.after.old_to_-x.FileRenameInfoEx.REPLACE	OK	1	kept	name_before=old name_after=old:x final_path=old:x id_of_the_handle=the_same id_of_old=the_same the_handle_reads=OLD; old=(empty)[:s:$DATA=SS][:x:$DATA=OLD] there=THERE 
+q1440.after.old_to_-x.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	name_before=old name_after=old:x final_path=old:x id_of_the_handle=the_same id_of_old=the_same the_handle_reads=OLD; old=(empty)[:s:$DATA=SS][:x:$DATA=OLD] there=THERE 
+q1440.after.old_to_-x.Nt10	OK	0x00000000	-	name_before=old name_after=old:x final_path=old:x id_of_the_handle=the_same id_of_old=the_same the_handle_reads=OLD; old=(empty)[:s:$DATA=SS][:x:$DATA=OLD] there=THERE 
+q1440.after.old_to_-x.Nt10.REPLACE	OK	0x00000000	-	name_before=old name_after=old:x final_path=old:x id_of_the_handle=the_same id_of_old=the_same the_handle_reads=OLD; old=(empty)[:s:$DATA=SS][:x:$DATA=OLD] there=THERE 
+q1440.after.old_to_-x.Nt65.0	OK	0x00000000	-	name_before=old name_after=old:x final_path=old:x id_of_the_handle=the_same id_of_old=the_same the_handle_reads=OLD; old=(empty)[:s:$DATA=SS][:x:$DATA=OLD] there=THERE 
+q1440.after.old_to_-x.Nt65.REPLACE	OK	0x00000000	-	name_before=old name_after=old:x final_path=old:x id_of_the_handle=the_same id_of_old=the_same the_handle_reads=OLD; old=(empty)[:s:$DATA=SS][:x:$DATA=OLD] there=THERE 
+q1440.after.old_to_-x.Nt65.REPLACE_POSIX	OK	0x00000000	-	name_before=old name_after=old:x final_path=old:x id_of_the_handle=the_same id_of_old=the_same the_handle_reads=OLD; old=(empty)[:s:$DATA=SS][:x:$DATA=OLD] there=THERE 
+q1440.after.old-s_to_-t.FileRenameInfo	OK	1	kept	name_before=old:s name_after=old:t final_path=old:t id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:t:$DATA=SS] there=THERE 
+q1440.after.old-s_to_-t.FileRenameInfo.REPLACE	OK	1	kept	name_before=old:s name_after=old:t final_path=old:t id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:t:$DATA=SS] there=THERE 
+q1440.after.old-s_to_-t.FileRenameInfoEx.0	OK	1	kept	name_before=old:s name_after=old:t final_path=old:t id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:t:$DATA=SS] there=THERE 
+q1440.after.old-s_to_-t.FileRenameInfoEx.REPLACE	OK	1	kept	name_before=old:s name_after=old:t final_path=old:t id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:t:$DATA=SS] there=THERE 
+q1440.after.old-s_to_-t.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	name_before=old:s name_after=old:t final_path=old:t id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:t:$DATA=SS] there=THERE 
+q1440.after.old-s_to_-t.Nt10	OK	0x00000000	-	name_before=old:s name_after=old:t final_path=old:t id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:t:$DATA=SS] there=THERE 
+q1440.after.old-s_to_-t.Nt10.REPLACE	OK	0x00000000	-	name_before=old:s name_after=old:t final_path=old:t id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:t:$DATA=SS] there=THERE 
+q1440.after.old-s_to_-t.Nt65.0	OK	0x00000000	-	name_before=old:s name_after=old:t final_path=old:t id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:t:$DATA=SS] there=THERE 
+q1440.after.old-s_to_-t.Nt65.REPLACE	OK	0x00000000	-	name_before=old:s name_after=old:t final_path=old:t id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:t:$DATA=SS] there=THERE 
+q1440.after.old-s_to_-t.Nt65.REPLACE_POSIX	OK	0x00000000	-	name_before=old:s name_after=old:t final_path=old:t id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:t:$DATA=SS] there=THERE 
+q1440.after.old-s_to_--DATA.FileRenameInfo	OK	0	183	name_before=old:s name_after=old:s final_path=old:s id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old-s_to_--DATA.FileRenameInfo.REPLACE	OK	0	87	name_before=old:s name_after=old:s final_path=old:s id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old-s_to_--DATA.FileRenameInfoEx.0	OK	0	183	name_before=old:s name_after=old:s final_path=old:s id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old-s_to_--DATA.FileRenameInfoEx.REPLACE	OK	0	87	name_before=old:s name_after=old:s final_path=old:s id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old-s_to_--DATA.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	name_before=old:s name_after=old:s final_path=old:s id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old-s_to_--DATA.Nt10	OK	0xC0000035	-	name_before=old:s name_after=old:s final_path=old:s id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old-s_to_--DATA.Nt10.REPLACE	OK	0xC000000D	-	name_before=old:s name_after=old:s final_path=old:s id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old-s_to_--DATA.Nt65.0	OK	0xC0000035	-	name_before=old:s name_after=old:s final_path=old:s id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old-s_to_--DATA.Nt65.REPLACE	OK	0xC000000D	-	name_before=old:s name_after=old:s final_path=old:s id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old-s_to_--DATA.Nt65.REPLACE_POSIX	OK	0xC000000D	-	name_before=old:s name_after=old:s final_path=old:s id_of_the_handle=the_same id_of_old=the_same the_handle_reads=SS; old=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old_to_new.FileRenameInfo	OK	1	kept	name_before=old name_after=new final_path=new id_of_the_handle=the_same id_of_old=no_file the_handle_reads=OLD; new=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old_to_new.FileRenameInfo.REPLACE	OK	1	kept	name_before=old name_after=new final_path=new id_of_the_handle=the_same id_of_old=no_file the_handle_reads=OLD; new=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old_to_new.FileRenameInfoEx.0	OK	1	kept	name_before=old name_after=new final_path=new id_of_the_handle=the_same id_of_old=no_file the_handle_reads=OLD; new=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old_to_new.FileRenameInfoEx.REPLACE	OK	1	kept	name_before=old name_after=new final_path=new id_of_the_handle=the_same id_of_old=no_file the_handle_reads=OLD; new=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old_to_new.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	name_before=old name_after=new final_path=new id_of_the_handle=the_same id_of_old=no_file the_handle_reads=OLD; new=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old_to_new.Nt10	OK	0x00000000	-	name_before=old name_after=new final_path=new id_of_the_handle=the_same id_of_old=no_file the_handle_reads=OLD; new=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old_to_new.Nt10.REPLACE	OK	0x00000000	-	name_before=old name_after=new final_path=new id_of_the_handle=the_same id_of_old=no_file the_handle_reads=OLD; new=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old_to_new.Nt65.0	OK	0x00000000	-	name_before=old name_after=new final_path=new id_of_the_handle=the_same id_of_old=no_file the_handle_reads=OLD; new=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old_to_new.Nt65.REPLACE	OK	0x00000000	-	name_before=old name_after=new final_path=new id_of_the_handle=the_same id_of_old=no_file the_handle_reads=OLD; new=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.old_to_new.Nt65.REPLACE_POSIX	OK	0x00000000	-	name_before=old name_after=new final_path=new id_of_the_handle=the_same id_of_old=no_file the_handle_reads=OLD; new=OLD[:s:$DATA=SS] there=THERE 
+q1440.after.directory_to_-x.FileRenameInfo	OK	0	87	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_--INDEX.FileRenameInfo	OK	0	87	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_-x.FileRenameInfo.REPLACE	OK	0	87	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_--INDEX.FileRenameInfo.REPLACE	OK	0	87	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_-x.FileRenameInfoEx.0	OK	0	87	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_--INDEX.FileRenameInfoEx.0	OK	0	87	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_-x.FileRenameInfoEx.REPLACE	OK	0	87	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_--INDEX.FileRenameInfoEx.REPLACE	OK	0	87	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_-x.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_--INDEX.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_-x.Nt10	OK	0xC000000D	-	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_--INDEX.Nt10	OK	0xC000000D	-	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_-x.Nt10.REPLACE	OK	0xC000000D	-	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_--INDEX.Nt10.REPLACE	OK	0xC000000D	-	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_-x.Nt65.0	OK	0xC000000D	-	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_--INDEX.Nt65.0	OK	0xC000000D	-	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_-x.Nt65.REPLACE	OK	0xC000000D	-	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_--INDEX.Nt65.REPLACE	OK	0xC000000D	-	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_-x.Nt65.REPLACE_POSIX	OK	0xC000000D	-	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.directory_to_--INDEX.Nt65.REPLACE_POSIX	OK	0xC000000D	-	name_after=sub; old=OLD sub=directory there=THERE sub-x=error_2
+q1440.after.end	INFO	-	-	starts=1

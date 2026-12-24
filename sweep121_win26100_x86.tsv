@@ -1,0 +1,355 @@
+#oracle v2 suite=q1440gui2 ptr=4 groups=7
+q1440.gui_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.gui_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.gui_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.gui_env.end	INFO	-	-	starts=1
+q1440.manifest.write	OK	1	kept	complete=1
+q1440.manifest.end	INFO	-	-	starts=1
+q1440.top.setup	INFO	-	-	DwmFlush=1 screen=1024x768
+q1440.top.plain	OK	1	kept	shown: screen=back,back print0=1,black print2=1,black dc=back ex=0; painted: screen=first,first print0=1,first print2=1,first dc=first ex=0; 
+q1440.top.created_with_style	OK	1	kept	shown: screen=back,back print0=1,black print2=1,black dc=white ex=200000; painted: screen=back,back print0=1,black print2=1,black dc=white ex=200000; 
+q1440.top.style_set_later	OK	1	kept	painted: screen=first,first print0=1,first print2=1,first dc=first ex=0; [SetWindowLongPtr old=0 error=87] changed: screen=first,first print0=1,first print2=1,first dc=first ex=0; painted: screen=second,second print0=1,second print2=1,second dc=second ex=0; frame_changed: screen=second,second print0=1,second print2=1,second dc=second ex=0; resized_painted: screen=third,third print0=1,third print2=1,third dc=third ex=0; hidden_shown_painted: screen=first,first print0=1,first print2=1,first dc=first ex=0; 
+q1440.top.style_cleared_later	OK	1	kept	painted: screen=back,back print0=1,black print2=1,black dc=white ex=200000; [SetWindowLongPtr old=0 error=87] changed: screen=back,back print0=1,black print2=1,black dc=white ex=200000; painted: screen=back,back print0=1,black print2=1,black dc=white ex=200000; frame_changed: screen=back,back print0=1,black print2=1,black dc=white ex=200000; resized_painted: screen=back,back print0=1,black print2=1,black dc=white ex=200000; hidden_shown_painted: screen=back,back print0=1,black print2=1,black dc=white ex=200000; 
+q1440.top.style_set_while_hidden	OK	1	kept	[SetWindowLongPtr old=0 error=87] shown_painted: screen=first,first print0=1,first print2=1,first dc=first ex=0; 
+q1440.top.style_cleared_while_hidden	OK	1	kept	[SetWindowLongPtr old=0 error=87] shown_painted: screen=back,back print0=1,black print2=1,black dc=white ex=200000; 
+q1440.top.layered.no_attributes	OK	1	kept	shown: screen=back,back print0=1,black print2=1,black dc=white ex=80000; painted: screen=back,back print0=1,black print2=1,black dc=white ex=80000; [SetLayeredWindowAttributes=1/-1] attributes: screen=back,back print0=1,black print2=1,black dc=back ex=80000; painted: screen=second,second print0=1,second print2=1,second dc=second ex=80000; 
+q1440.top.layered.style_set_later	OK	1	kept	painted: screen=first,first print0=1,first print2=1,first dc=first ex=0; [SetWindowLongPtr old=0 error=-1] set: screen=first,first print0=1,first print2=1,first dc=first ex=80000; painted: screen=second,second print0=1,second print2=1,second dc=second ex=80000; [SetLayeredWindowAttributes=1/-1] attributes: screen=second,second print0=1,second print2=1,second dc=second ex=80000; [SetWindowLongPtr old=80000 error=-1] cleared: screen=second,second print0=1,second print2=1,second dc=second ex=0; 
+q1440.top.layered.attributes_then_noredirection	OK	1	kept	[SetLayeredWindowAttributes=1/-1] painted: screen=first,first print0=1,first print2=1,first dc=first ex=80000; [SetWindowLongPtr old=0 error=87] set: screen=first,first print0=1,first print2=1,first dc=first ex=80000; painted: screen=second,second print0=1,second print2=1,second dc=second ex=80000; 
+q1440.top.layered_and_style.attributes	OK	1	kept	[SetLayeredWindowAttributes=1/-1] painted: screen=back,back print0=1,black print2=1,black dc=white ex=280000; 
+q1440.top.layered_and_style.UpdateLayeredWindow	OK	1	kept	[UpdateLayeredWindow=1/-1] updated: screen=first,first print0=1,black print2=1,first dc=white ex=280000; 
+q1440.top.UpdateLayeredWindow.full	OK	1	kept	[UpdateLayeredWindow=1/-1] updated: screen=first,first print0=1,black print2=1,first dc=white ex=80000; painted: screen=first,first print0=1,black print2=1,first dc=white ex=80000; 
+q1440.top.UpdateLayeredWindow.first_partial_dirty	OK	1	kept	[UpdateLayeredWindow=1/-1] dirty_0_0_40_40: screen=first,back print0=1,black print2=1,black dc=white ex=80000; 
+q1440.top.UpdateLayeredWindow.second_partial_dirty	OK	1	kept	[UpdateLayeredWindow=1/-1] [UpdateLayeredWindow=1/-1] dirty_0_0_40_40: screen=second,first print0=1,black print2=1,first dc=white ex=80000; 
+q1440.top.UpdateLayeredWindow.first_smaller_size	OK	1	kept	[UpdateLayeredWindow=1/-1] size=40x40 updated: screen=first,back print0=1,030201 print2=1,030201 dc=white ex=80000; 
+q1440.top.UpdateLayeredWindow.first_no_size	OK	1	kept	[UpdateLayeredWindow=1/-1] updated: screen=back,back print0=1,black print2=1,black dc=white ex=80000; 
+q1440.top.UpdateLayeredWindow.then_attributes	OK	1	kept	[UpdateLayeredWindow=1/-1] [SetLayeredWindowAttributes=1/-1] attributes: screen=first,first print0=1,black print2=1,first dc=first ex=80000; painted: screen=second,second print0=1,second print2=1,second dc=second ex=80000; 
+q1440.top.attributes.then_UpdateLayeredWindow	OK	1	kept	[SetLayeredWindowAttributes=1/-1] painted: screen=first,first print0=1,first print2=1,first dc=first ex=80000; [UpdateLayeredWindow=0/87] updated: screen=first,first print0=1,first print2=1,first dc=first ex=80000; 
+q1440.top.end	INFO	-	-	starts=1
+q1440.meta.text.memory_dc.FillRect.normal	OK	1	kept	rect=10,20,60,50 records=played=-1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.memory_dc.FillRect.y_up	OK	1	kept	rect=10,50,60,20 records=played=-1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.memory_dc.FillRect.right_to_left	OK	1	kept	rect=60,20,10,50 records=played=-1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.memory_dc.FillRect.both	OK	1	kept	rect=60,50,10,20 records=played=-1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.memory_dc.FillRect.empty	OK	1	kept	rect=10,20,10,50 records=played=-1 nothing_drawn
+q1440.meta.text.memory_dc.FrameRect.normal	OK	1	kept	rect=10,20,60,50 records=played=-1 drawn=10,20-59,49 pixels=156
+q1440.meta.text.memory_dc.FrameRect.y_up	OK	0	kept	rect=10,50,60,20 records=played=-1 nothing_drawn
+q1440.meta.text.memory_dc.FrameRect.right_to_left	OK	0	kept	rect=60,20,10,50 records=played=-1 nothing_drawn
+q1440.meta.text.memory_dc.FrameRect.both	OK	0	kept	rect=60,50,10,20 records=played=-1 nothing_drawn
+q1440.meta.text.memory_dc.FrameRect.empty	OK	1	kept	rect=10,20,10,50 records=played=-1 drawn=9,21-10,48 pixels=56
+q1440.meta.text.memory_dc.InvertRect.normal	OK	1	kept	rect=10,20,60,50 records=played=-1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.memory_dc.InvertRect.y_up	OK	1	kept	rect=10,50,60,20 records=played=-1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.memory_dc.InvertRect.right_to_left	OK	1	kept	rect=60,20,10,50 records=played=-1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.memory_dc.InvertRect.both	OK	1	kept	rect=60,50,10,20 records=played=-1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.memory_dc.InvertRect.empty	OK	1	kept	rect=10,20,10,50 records=played=-1 nothing_drawn
+q1440.meta.text.memory_dc.Rectangle.normal	OK	1	kept	rect=10,20,60,50 records=played=-1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.memory_dc.Rectangle.y_up	OK	1	kept	rect=10,50,60,20 records=played=-1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.memory_dc.Rectangle.right_to_left	OK	1	kept	rect=60,20,10,50 records=played=-1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.memory_dc.Rectangle.both	OK	1	kept	rect=60,50,10,20 records=played=-1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.memory_dc.Rectangle.empty	OK	1	kept	rect=10,20,10,50 records=played=-1 nothing_drawn
+q1440.meta.text.memory_dc.PatBlt.normal	OK	1	kept	rect=10,20,60,50 records=played=-1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.memory_dc.PatBlt.y_up	OK	1	kept	rect=10,50,60,20 records=played=-1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.memory_dc.PatBlt.right_to_left	OK	1	kept	rect=60,20,10,50 records=played=-1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.memory_dc.PatBlt.both	OK	1	kept	rect=60,50,10,20 records=played=-1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.memory_dc.PatBlt.empty	OK	1	kept	rect=10,20,10,50 records=played=-1 nothing_drawn
+q1440.meta.text.metafile.FillRect.normal	OK	1	kept	rect=10,20,60,50 records=061D(33,240,30,50,20,10) played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.metafile.FillRect.y_up	OK	1	kept	rect=10,50,60,20 records=061D(33,240,-30,50,50,10) played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.metafile.FillRect.right_to_left	OK	1	kept	rect=60,20,10,50 records=061D(33,240,30,-50,20,60) played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.metafile.FillRect.both	OK	1	kept	rect=60,50,10,20 records=061D(33,240,-30,-50,50,60) played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.metafile.FillRect.empty	OK	1	kept	rect=10,20,10,50 records=061D(33,240,30,0,20,10) played=1 nothing_drawn
+q1440.meta.text.metafile.FrameRect.normal	OK	0	kept	rect=10,20,60,50 records=played=1 nothing_drawn
+q1440.meta.text.metafile.FrameRect.y_up	OK	0	kept	rect=10,50,60,20 records=played=1 nothing_drawn
+q1440.meta.text.metafile.FrameRect.right_to_left	OK	0	kept	rect=60,20,10,50 records=played=1 nothing_drawn
+q1440.meta.text.metafile.FrameRect.both	OK	0	kept	rect=60,50,10,20 records=played=1 nothing_drawn
+q1440.meta.text.metafile.FrameRect.empty	OK	0	kept	rect=10,20,10,50 records=played=1 nothing_drawn
+q1440.meta.text.metafile.InvertRect.normal	OK	1	kept	rect=10,20,60,50 records=061D(9,85,30,50,20,10) played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.metafile.InvertRect.y_up	OK	1	kept	rect=10,50,60,20 records=061D(9,85,-30,50,50,10) played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.metafile.InvertRect.right_to_left	OK	1	kept	rect=60,20,10,50 records=061D(9,85,30,-50,20,60) played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.metafile.InvertRect.both	OK	1	kept	rect=60,50,10,20 records=061D(9,85,-30,-50,50,60) played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.metafile.InvertRect.empty	OK	1	kept	rect=10,20,10,50 records=061D(9,85,30,0,20,10) played=1 nothing_drawn
+q1440.meta.text.metafile.Rectangle.normal	OK	1	kept	rect=10,20,60,50 records=041B(50,60,20,10) played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.metafile.Rectangle.y_up	OK	1	kept	rect=10,50,60,20 records=041B(20,60,50,10) played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.metafile.Rectangle.right_to_left	OK	1	kept	rect=60,20,10,50 records=041B(50,10,20,60) played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.metafile.Rectangle.both	OK	1	kept	rect=60,50,10,20 records=041B(20,10,50,60) played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.metafile.Rectangle.empty	OK	1	kept	rect=10,20,10,50 records=041B(50,10,20,10) played=1 nothing_drawn
+q1440.meta.text.metafile.PatBlt.normal	OK	1	kept	rect=10,20,60,50 records=061D(33,240,30,50,20,10) played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.metafile.PatBlt.y_up	OK	1	kept	rect=10,50,60,20 records=061D(33,240,-30,50,50,10) played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.metafile.PatBlt.right_to_left	OK	1	kept	rect=60,20,10,50 records=061D(33,240,30,-50,20,60) played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.metafile.PatBlt.both	OK	1	kept	rect=60,50,10,20 records=061D(33,240,-30,-50,50,60) played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.metafile.PatBlt.empty	OK	1	kept	rect=10,20,10,50 records=061D(33,240,30,0,20,10) played=1 nothing_drawn
+q1440.meta.text.enhanced_metafile.FillRect.normal	OK	1	kept	rect=10,20,60,50 records=bounds=10,20,59,49 39 37 37 BITBLT(at=10,20 size=50,30 rop=00F00021) 37 37 played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.enhanced_metafile.FillRect.y_up	OK	1	kept	rect=10,50,60,20 records=bounds=10,20,59,49 39 37 37 BITBLT(at=10,50 size=50,-30 rop=00F00021) 37 37 played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.enhanced_metafile.FillRect.right_to_left	OK	1	kept	rect=60,20,10,50 records=bounds=10,20,59,49 39 37 37 BITBLT(at=60,20 size=-50,30 rop=00F00021) 37 37 played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.enhanced_metafile.FillRect.both	OK	1	kept	rect=60,50,10,20 records=bounds=10,20,59,49 39 37 37 BITBLT(at=60,50 size=-50,-30 rop=00F00021) 37 37 played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.enhanced_metafile.FillRect.empty	OK	1	kept	rect=10,20,10,50 records=bounds=0,0,-1,-1 39 37 37 BITBLT(at=10,20 size=0,30 rop=00F00021) 37 37 played=1 nothing_drawn
+q1440.meta.text.enhanced_metafile.FrameRect.normal	OK	1	kept	rect=10,20,60,50 records=bounds=10,20,59,49 39 37 37 BITBLT(at=10,20 size=50,1 rop=00F00021) 37 BITBLT(at=10,49 size=50,1 rop=00F00021) 37 BITBLT(at=10,21 size=1,28 rop=00F00021) 37 BITBLT(at=59,21 size=1,28 rop=00F00021) 37 37 played=1 drawn=10,20-59,49 pixels=156
+q1440.meta.text.enhanced_metafile.FrameRect.y_up	OK	0	kept	rect=10,50,60,20 records=bounds=0,0,-1,-1 39 37 37 played=1 nothing_drawn
+q1440.meta.text.enhanced_metafile.FrameRect.right_to_left	OK	0	kept	rect=60,20,10,50 records=bounds=0,0,-1,-1 39 37 37 played=1 nothing_drawn
+q1440.meta.text.enhanced_metafile.FrameRect.both	OK	0	kept	rect=60,50,10,20 records=bounds=0,0,-1,-1 39 37 37 played=1 nothing_drawn
+q1440.meta.text.enhanced_metafile.FrameRect.empty	OK	1	kept	rect=10,20,10,50 records=bounds=9,21,10,48 39 37 37 BITBLT(at=10,20 size=0,1 rop=00F00021) 37 BITBLT(at=10,49 size=0,1 rop=00F00021) 37 BITBLT(at=10,21 size=1,28 rop=00F00021) 37 BITBLT(at=9,21 size=1,28 rop=00F00021) 37 37 played=1 drawn=9,21-10,48 pixels=56
+q1440.meta.text.enhanced_metafile.InvertRect.normal	OK	1	kept	rect=10,20,60,50 records=bounds=10,20,59,49 39 37 BITBLT(at=10,20 size=50,30 rop=00550009) 37 played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.enhanced_metafile.InvertRect.y_up	OK	1	kept	rect=10,50,60,20 records=bounds=10,20,59,49 39 37 BITBLT(at=10,50 size=50,-30 rop=00550009) 37 played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.enhanced_metafile.InvertRect.right_to_left	OK	1	kept	rect=60,20,10,50 records=bounds=10,20,59,49 39 37 BITBLT(at=60,20 size=-50,30 rop=00550009) 37 played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.enhanced_metafile.InvertRect.both	OK	1	kept	rect=60,50,10,20 records=bounds=10,20,59,49 39 37 BITBLT(at=60,50 size=-50,-30 rop=00550009) 37 played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.enhanced_metafile.InvertRect.empty	OK	1	kept	rect=10,20,10,50 records=bounds=0,0,-1,-1 39 37 BITBLT(at=10,20 size=0,30 rop=00550009) 37 played=1 nothing_drawn
+q1440.meta.text.enhanced_metafile.Rectangle.normal	OK	1	kept	rect=10,20,60,50 records=bounds=10,20,59,49 39 37 RECTANGLE(10,20,59,49) 37 played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.enhanced_metafile.Rectangle.y_up	OK	1	kept	rect=10,50,60,20 records=bounds=10,20,59,49 39 37 RECTANGLE(10,20,59,49) 37 played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.enhanced_metafile.Rectangle.right_to_left	OK	1	kept	rect=60,20,10,50 records=bounds=10,20,59,49 39 37 RECTANGLE(10,20,59,49) 37 played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.enhanced_metafile.Rectangle.both	OK	1	kept	rect=60,50,10,20 records=bounds=10,20,59,49 39 37 RECTANGLE(10,20,59,49) 37 played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.enhanced_metafile.Rectangle.empty	OK	1	kept	rect=10,20,10,50 records=bounds=0,0,-1,-1 39 37 37 played=1 nothing_drawn
+q1440.meta.text.enhanced_metafile.PatBlt.normal	OK	1	kept	rect=10,20,60,50 records=bounds=10,20,59,49 39 37 BITBLT(at=10,20 size=50,30 rop=00F00021) 37 played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.enhanced_metafile.PatBlt.y_up	OK	1	kept	rect=10,50,60,20 records=bounds=10,20,59,49 39 37 BITBLT(at=10,50 size=50,-30 rop=00F00021) 37 played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.enhanced_metafile.PatBlt.right_to_left	OK	1	kept	rect=60,20,10,50 records=bounds=10,20,59,49 39 37 BITBLT(at=60,20 size=-50,30 rop=00F00021) 37 played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.enhanced_metafile.PatBlt.both	OK	1	kept	rect=60,50,10,20 records=bounds=10,20,59,49 39 37 BITBLT(at=60,50 size=-50,-30 rop=00F00021) 37 played=1 drawn=10,20-59,49 pixels=1500
+q1440.meta.text.enhanced_metafile.PatBlt.empty	OK	1	kept	rect=10,20,10,50 records=bounds=0,0,-1,-1 39 37 BITBLT(at=10,20 size=0,30 rop=00F00021) 37 played=1 nothing_drawn
+q1440.meta.lometric.memory_dc.FillRect.normal	OK	1	kept	rect=50,-100,300,-250 records=played=-1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.memory_dc.FillRect.y_up	OK	1	kept	rect=50,-250,300,-100 records=played=-1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.memory_dc.FillRect.right_to_left	OK	1	kept	rect=300,-100,50,-250 records=played=-1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.memory_dc.FillRect.both	OK	1	kept	rect=300,-250,50,-100 records=played=-1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.memory_dc.FillRect.empty	OK	1	kept	rect=50,-100,50,-250 records=played=-1 nothing_drawn
+q1440.meta.lometric.memory_dc.FrameRect.normal	OK	0	kept	rect=50,-100,300,-250 records=played=-1 nothing_drawn
+q1440.meta.lometric.memory_dc.FrameRect.y_up	OK	0	kept	rect=50,-250,300,-100 records=played=-1 nothing_drawn
+q1440.meta.lometric.memory_dc.FrameRect.right_to_left	OK	0	kept	rect=300,-100,50,-250 records=played=-1 nothing_drawn
+q1440.meta.lometric.memory_dc.FrameRect.both	OK	0	kept	rect=300,-250,50,-100 records=played=-1 nothing_drawn
+q1440.meta.lometric.memory_dc.FrameRect.empty	OK	0	kept	rect=50,-100,50,-250 records=played=-1 nothing_drawn
+q1440.meta.lometric.memory_dc.InvertRect.normal	OK	1	kept	rect=50,-100,300,-250 records=played=-1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.memory_dc.InvertRect.y_up	OK	1	kept	rect=50,-250,300,-100 records=played=-1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.memory_dc.InvertRect.right_to_left	OK	1	kept	rect=300,-100,50,-250 records=played=-1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.memory_dc.InvertRect.both	OK	1	kept	rect=300,-250,50,-100 records=played=-1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.memory_dc.InvertRect.empty	OK	1	kept	rect=50,-100,50,-250 records=played=-1 nothing_drawn
+q1440.meta.lometric.memory_dc.Rectangle.normal	OK	1	kept	rect=50,-100,300,-250 records=played=-1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.memory_dc.Rectangle.y_up	OK	1	kept	rect=50,-250,300,-100 records=played=-1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.memory_dc.Rectangle.right_to_left	OK	1	kept	rect=300,-100,50,-250 records=played=-1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.memory_dc.Rectangle.both	OK	1	kept	rect=300,-250,50,-100 records=played=-1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.memory_dc.Rectangle.empty	OK	1	kept	rect=50,-100,50,-250 records=played=-1 nothing_drawn
+q1440.meta.lometric.memory_dc.PatBlt.normal	OK	1	kept	rect=50,-100,300,-250 records=played=-1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.memory_dc.PatBlt.y_up	OK	1	kept	rect=50,-250,300,-100 records=played=-1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.memory_dc.PatBlt.right_to_left	OK	1	kept	rect=300,-100,50,-250 records=played=-1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.memory_dc.PatBlt.both	OK	1	kept	rect=300,-250,50,-100 records=played=-1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.memory_dc.PatBlt.empty	OK	1	kept	rect=50,-100,50,-250 records=played=-1 nothing_drawn
+q1440.meta.lometric.metafile.FillRect.normal	OK	1	kept	rect=50,-100,300,-250 records=0103(2) 061D(33,240,-150,250,-100,50) played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.metafile.FillRect.y_up	OK	1	kept	rect=50,-250,300,-100 records=0103(2) 061D(33,240,150,250,-250,50) played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.metafile.FillRect.right_to_left	OK	1	kept	rect=300,-100,50,-250 records=0103(2) 061D(33,240,-150,-250,-100,300) played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.metafile.FillRect.both	OK	1	kept	rect=300,-250,50,-100 records=0103(2) 061D(33,240,150,-250,-250,300) played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.metafile.FillRect.empty	OK	1	kept	rect=50,-100,50,-250 records=0103(2) 061D(33,240,-150,0,-100,50) played=1 nothing_drawn
+q1440.meta.lometric.metafile.FrameRect.normal	OK	0	kept	rect=50,-100,300,-250 records=0103(2) played=1 nothing_drawn
+q1440.meta.lometric.metafile.FrameRect.y_up	OK	0	kept	rect=50,-250,300,-100 records=0103(2) played=1 nothing_drawn
+q1440.meta.lometric.metafile.FrameRect.right_to_left	OK	0	kept	rect=300,-100,50,-250 records=0103(2) played=1 nothing_drawn
+q1440.meta.lometric.metafile.FrameRect.both	OK	0	kept	rect=300,-250,50,-100 records=0103(2) played=1 nothing_drawn
+q1440.meta.lometric.metafile.FrameRect.empty	OK	0	kept	rect=50,-100,50,-250 records=0103(2) played=1 nothing_drawn
+q1440.meta.lometric.metafile.InvertRect.normal	OK	1	kept	rect=50,-100,300,-250 records=0103(2) 061D(9,85,-150,250,-100,50) played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.metafile.InvertRect.y_up	OK	1	kept	rect=50,-250,300,-100 records=0103(2) 061D(9,85,150,250,-250,50) played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.metafile.InvertRect.right_to_left	OK	1	kept	rect=300,-100,50,-250 records=0103(2) 061D(9,85,-150,-250,-100,300) played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.metafile.InvertRect.both	OK	1	kept	rect=300,-250,50,-100 records=0103(2) 061D(9,85,150,-250,-250,300) played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.metafile.InvertRect.empty	OK	1	kept	rect=50,-100,50,-250 records=0103(2) 061D(9,85,-150,0,-100,50) played=1 nothing_drawn
+q1440.meta.lometric.metafile.Rectangle.normal	OK	1	kept	rect=50,-100,300,-250 records=0103(2) 041B(-250,300,-100,50) played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.metafile.Rectangle.y_up	OK	1	kept	rect=50,-250,300,-100 records=0103(2) 041B(-100,300,-250,50) played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.metafile.Rectangle.right_to_left	OK	1	kept	rect=300,-100,50,-250 records=0103(2) 041B(-250,50,-100,300) played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.metafile.Rectangle.both	OK	1	kept	rect=300,-250,50,-100 records=0103(2) 041B(-100,50,-250,300) played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.metafile.Rectangle.empty	OK	1	kept	rect=50,-100,50,-250 records=0103(2) 041B(-250,50,-100,50) played=1 nothing_drawn
+q1440.meta.lometric.metafile.PatBlt.normal	OK	1	kept	rect=50,-100,300,-250 records=0103(2) 061D(33,240,-150,250,-100,50) played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.metafile.PatBlt.y_up	OK	1	kept	rect=50,-250,300,-100 records=0103(2) 061D(33,240,150,250,-250,50) played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.metafile.PatBlt.right_to_left	OK	1	kept	rect=300,-100,50,-250 records=0103(2) 061D(33,240,-150,-250,-100,300) played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.metafile.PatBlt.both	OK	1	kept	rect=300,-250,50,-100 records=0103(2) 061D(33,240,150,-250,-250,300) played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.metafile.PatBlt.empty	OK	1	kept	rect=50,-100,50,-250 records=0103(2) 061D(33,240,-150,0,-100,50) played=1 nothing_drawn
+q1440.meta.lometric.enhanced_metafile.FillRect.normal	OK	1	kept	rect=50,-100,300,-250 records=bounds=19,38,112,94 17 39 37 37 BITBLT(at=50,-100 size=250,-150 rop=00F00021) 37 37 played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.enhanced_metafile.FillRect.y_up	OK	1	kept	rect=50,-250,300,-100 records=bounds=19,38,112,94 17 39 37 37 BITBLT(at=50,-250 size=250,150 rop=00F00021) 37 37 played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.enhanced_metafile.FillRect.right_to_left	OK	1	kept	rect=300,-100,50,-250 records=bounds=19,38,112,94 17 39 37 37 BITBLT(at=300,-100 size=-250,-150 rop=00F00021) 37 37 played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.enhanced_metafile.FillRect.both	OK	1	kept	rect=300,-250,50,-100 records=bounds=19,38,112,94 17 39 37 37 BITBLT(at=300,-250 size=-250,150 rop=00F00021) 37 37 played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.enhanced_metafile.FillRect.empty	OK	1	kept	rect=50,-100,50,-250 records=bounds=0,0,-1,-1 17 39 37 37 BITBLT(at=50,-100 size=0,-150 rop=00F00021) 37 37 played=1 nothing_drawn
+q1440.meta.lometric.enhanced_metafile.FrameRect.normal	OK	0	kept	rect=50,-100,300,-250 records=bounds=0,0,-1,-1 17 39 37 37 played=1 nothing_drawn
+q1440.meta.lometric.enhanced_metafile.FrameRect.y_up	OK	0	kept	rect=50,-250,300,-100 records=bounds=0,0,-1,-1 17 39 37 37 played=1 nothing_drawn
+q1440.meta.lometric.enhanced_metafile.FrameRect.right_to_left	OK	0	kept	rect=300,-100,50,-250 records=bounds=0,0,-1,-1 17 39 37 37 played=1 nothing_drawn
+q1440.meta.lometric.enhanced_metafile.FrameRect.both	OK	0	kept	rect=300,-250,50,-100 records=bounds=0,0,-1,-1 17 39 37 37 played=1 nothing_drawn
+q1440.meta.lometric.enhanced_metafile.FrameRect.empty	OK	0	kept	rect=50,-100,50,-250 records=bounds=0,0,-1,-1 17 39 37 37 played=1 nothing_drawn
+q1440.meta.lometric.enhanced_metafile.InvertRect.normal	OK	1	kept	rect=50,-100,300,-250 records=bounds=19,38,112,94 17 39 37 BITBLT(at=50,-100 size=250,-150 rop=00550009) 37 played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.enhanced_metafile.InvertRect.y_up	OK	1	kept	rect=50,-250,300,-100 records=bounds=19,38,112,94 17 39 37 BITBLT(at=50,-250 size=250,150 rop=00550009) 37 played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.enhanced_metafile.InvertRect.right_to_left	OK	1	kept	rect=300,-100,50,-250 records=bounds=19,38,112,94 17 39 37 BITBLT(at=300,-100 size=-250,-150 rop=00550009) 37 played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.enhanced_metafile.InvertRect.both	OK	1	kept	rect=300,-250,50,-100 records=bounds=19,38,112,94 17 39 37 BITBLT(at=300,-250 size=-250,150 rop=00550009) 37 played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.enhanced_metafile.InvertRect.empty	OK	1	kept	rect=50,-100,50,-250 records=bounds=0,0,-1,-1 17 39 37 BITBLT(at=50,-100 size=0,-150 rop=00550009) 37 played=1 nothing_drawn
+q1440.meta.lometric.enhanced_metafile.Rectangle.normal	OK	1	kept	rect=50,-100,300,-250 records=bounds=19,38,112,94 17 39 37 57 RECTANGLE(50,-100,297,-247) 37 played=1 drawn=19,38-113,94 pixels=5415
+q1440.meta.lometric.enhanced_metafile.Rectangle.y_up	OK	1	kept	rect=50,-250,300,-100 records=bounds=19,38,112,94 17 39 37 57 RECTANGLE(50,-100,297,-247) 37 played=1 drawn=19,38-113,94 pixels=5415
+q1440.meta.lometric.enhanced_metafile.Rectangle.right_to_left	OK	1	kept	rect=300,-100,50,-250 records=bounds=19,38,112,94 17 39 37 57 RECTANGLE(50,-100,297,-247) 37 played=1 drawn=19,38-113,94 pixels=5415
+q1440.meta.lometric.enhanced_metafile.Rectangle.both	OK	1	kept	rect=300,-250,50,-100 records=bounds=19,38,112,94 17 39 37 57 RECTANGLE(50,-100,297,-247) 37 played=1 drawn=19,38-113,94 pixels=5415
+q1440.meta.lometric.enhanced_metafile.Rectangle.empty	OK	1	kept	rect=50,-100,50,-250 records=bounds=0,0,-1,-1 17 39 37 57 37 played=1 nothing_drawn
+q1440.meta.lometric.enhanced_metafile.PatBlt.normal	OK	1	kept	rect=50,-100,300,-250 records=bounds=19,38,112,94 17 39 37 BITBLT(at=50,-100 size=250,-150 rop=00F00021) 37 played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.enhanced_metafile.PatBlt.y_up	OK	1	kept	rect=50,-250,300,-100 records=bounds=19,38,112,94 17 39 37 BITBLT(at=50,-250 size=250,150 rop=00F00021) 37 played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.enhanced_metafile.PatBlt.right_to_left	OK	1	kept	rect=300,-100,50,-250 records=bounds=19,38,112,94 17 39 37 BITBLT(at=300,-100 size=-250,-150 rop=00F00021) 37 played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.enhanced_metafile.PatBlt.both	OK	1	kept	rect=300,-250,50,-100 records=bounds=19,38,112,94 17 39 37 BITBLT(at=300,-250 size=-250,150 rop=00F00021) 37 played=1 drawn=19,38-112,94 pixels=5358
+q1440.meta.lometric.enhanced_metafile.PatBlt.empty	OK	1	kept	rect=50,-100,50,-250 records=bounds=0,0,-1,-1 17 39 37 BITBLT(at=50,-100 size=0,-150 rop=00F00021) 37 played=1 nothing_drawn
+q1440.meta.end	INFO	-	-	starts=1
+q1440.audio.start	INFO	-	-	wave_out=0 wave_in=0 midi_out=1 midi_in=0 mixer=0
+q1440.audio.waveOutOpen.mapper	OK	2	kept	handle=0
+q1440.audio.waveOutOpen.device_0	OK	2	kept	handle=0
+q1440.audio.waveOutOpen.mapper.query	OK	2	kept	handle=0
+q1440.audio.waveOutOpen.mapper.null_format	OK	11	kept	handle=0
+q1440.audio.waveOutOpen.mapper.noaccess_format	EXC:C0000005	-	-	handle=0
+q1440.audio.waveOutOpen.mapper.null_handle	OK	11	kept	handle=0
+q1440.audio.waveOutOpen.mapper.noaccess_handle	EXC:C0000005	-	-	handle=0
+q1440.audio.waveInOpen.mapper	OK	2	kept	handle=0
+q1440.audio.midiOutOpen.mapper	OK	1	126	handle=0
+q1440.audio.midiOutOpen.device_0	OK	1	126	handle=0
+q1440.audio.midiOutOpen.mapper.noaccess_handle	EXC:C0000005	-	-	handle=0
+q1440.audio.midiStreamOpen.device_0	OK	1	126	handle=0
+q1440.audio.midiStreamOpen.mapper	OK	1	126	handle=0
+q1440.audio.midiInOpen.device_0	OK	2	kept	handle=0
+q1440.audio.waveOutGetDevCaps.mapper	OK	2	0	handle=0
+q1440.audio.waveOutGetDevCaps.mapper.noaccess	OK	2	0	handle=0
+q1440.audio.midiOutGetDevCaps.device_0	OK	0	kept	handle=0
+q1440.audio.waveOutGetErrorText.noaccess	EXC:C0000005	-	-	handle=0
+q1440.audio.waveOutPrepareHeader.null_handle	OK	5	kept	handle=0
+q1440.audio.waveOutPrepareHeader.null_handle.noaccess_header	EXC:C0000005	-	-	handle=0
+q1440.audio.waveOutWrite.null_handle	OK	34	kept	handle=0
+q1440.audio.waveOutReset.null_handle	OK	5	kept	handle=0
+q1440.audio.PlaySound.file	OK	0	0	handle=0
+q1440.audio.mixerOpen.0	OK	2	kept	handle=0
+q1440.audio.MCI_OPEN.waveaudio.good	OK	326	0	alias_status=263: open_again=326
+q1440.audio.MCI_OPEN.waveaudio.null	OK	297	126	alias_status=263: open_again=326
+q1440.audio.MCI_OPEN.waveaudio.noaccess	EXC:C0000005	-	-	alias_status=263: open_again=326
+q1440.audio.MCI_OPEN.waveaudio.readonly	EXC:C0000005	-	-	alias_status=0:0 open_again=289
+q1440.audio.MCI_OPEN.waveaudio.noaccess_type	EXC:C0000005	-	-	alias_status=263: open_again=326
+q1440.audio.MCI_OPEN.waveaudio.noaccess_element	EXC:C0000005	-	-	alias_status=274: open_again=289
+q1440.audio.MCI_OPEN.waveaudio.noaccess_alias	EXC:C0000005	-	-	alias_status=263: open_again=326
+q1440.audio.MCI_OPEN.sequencer.good	OK	0	126	alias_status=0:stopped open_again=289
+q1440.audio.MCI_OPEN.sequencer.null	OK	297	126	alias_status=263: open_again=0
+q1440.audio.MCI_OPEN.sequencer.noaccess	EXC:C0000005	-	-	alias_status=263: open_again=0
+q1440.audio.MCI_OPEN.sequencer.readonly	EXC:C0000005	-	-	alias_status=0:0 open_again=289
+q1440.audio.MCI_OPEN.sequencer.noaccess_type	EXC:C0000005	-	-	alias_status=263: open_again=0
+q1440.audio.MCI_OPEN.sequencer.noaccess_element	EXC:C0000005	-	-	alias_status=274: open_again=289
+q1440.audio.MCI_OPEN.sequencer.noaccess_alias	EXC:C0000005	-	-	alias_status=263: open_again=0
+q1440.audio.MCI_OPEN.cdaudio.good	OK	266	126	alias_status=263: open_again=266
+q1440.audio.MCI_OPEN.cdaudio.null	OK	297	126	alias_status=263: open_again=266
+q1440.audio.MCI_OPEN.cdaudio.noaccess	EXC:C0000005	-	-	alias_status=263: open_again=266
+q1440.audio.MCI_OPEN.cdaudio.readonly	EXC:C0000005	-	-	alias_status=263: open_again=266
+q1440.audio.MCI_OPEN.cdaudio.noaccess_type	EXC:C0000005	-	-	alias_status=263: open_again=266
+q1440.audio.MCI_OPEN.cdaudio.noaccess_element	OK	266	126	alias_status=263: open_again=266
+q1440.audio.MCI_OPEN.cdaudio.noaccess_alias	EXC:C0000005	-	-	alias_status=263: open_again=266
+q1440.audio.MCI_OPEN.avivideo.good	OK	0	126	alias_status=0:stopped open_again=289
+q1440.audio.MCI_OPEN.avivideo.null	OK	297	126	alias_status=263: open_again=0
+q1440.audio.MCI_OPEN.avivideo.noaccess	EXC:C0000005	-	-	alias_status=263: open_again=0
+q1440.audio.MCI_OPEN.avivideo.readonly	EXC:C0000005	-	-	alias_status=0:0 open_again=289
+q1440.audio.MCI_OPEN.avivideo.noaccess_type	EXC:C0000005	-	-	alias_status=263: open_again=0
+q1440.audio.MCI_OPEN.avivideo.noaccess_element	EXC:C0000005	-	-	alias_status=274: open_again=289
+q1440.audio.MCI_OPEN.avivideo.noaccess_alias	EXC:C0000005	-	-	alias_status=263: open_again=0
+q1440.audio.MCI_OPEN.mpegvideo.good	OK	277	0	alias_status=263: open_again=277
+q1440.audio.MCI_OPEN.mpegvideo.null	OK	297	126	alias_status=263: open_again=277
+q1440.audio.MCI_OPEN.mpegvideo.noaccess	EXC:C0000005	-	-	alias_status=263: open_again=277
+q1440.audio.MCI_OPEN.mpegvideo.readonly	EXC:C0000005	-	-	alias_status=0:0 open_again=289
+q1440.audio.MCI_OPEN.mpegvideo.noaccess_type	EXC:C0000005	-	-	alias_status=263: open_again=277
+q1440.audio.MCI_OPEN.mpegvideo.noaccess_element	EXC:C0000005	-	-	alias_status=274: open_again=289
+q1440.audio.MCI_OPEN.mpegvideo.noaccess_alias	EXC:C0000005	-	-	alias_status=263: open_again=277
+q1440.audio.MCI_STATUS.length.good	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_STATUS.length.null	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_STATUS.length.noaccess	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_STATUS.length.readonly	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_GETDEVCAPS.type.good	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_GETDEVCAPS.type.null	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_GETDEVCAPS.type.noaccess	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_GETDEVCAPS.type.readonly	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_INFO.product.good	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_INFO.product.null	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_INFO.product.noaccess	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_INFO.product.readonly	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_SEEK.to.good	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_SEEK.to.null	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_SEEK.to.noaccess	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_SEEK.to.readonly	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_SET.time_format.good	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_SET.time_format.null	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_SET.time_format.noaccess	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_SET.time_format.readonly	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_PLAY.from.good	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_PLAY.from.null	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_PLAY.from.noaccess	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.MCI_PLAY.from.readonly	OK	257	kept	opened=326 status_afterwards=263:
+q1440.audio.mciSendString.null_command	EXC:C0000005	-	-	-
+q1440.audio.mciSendString.noaccess_command	EXC:C0000005	-	-	-
+q1440.audio.mciSendString.noaccess_return	EXC:C0000005	-	-	-
+q1440.audio.mciSendString.readonly_return	EXC:C0000005	-	-	-
+q1440.audio.mciGetErrorString.noaccess	EXC:C0000005	-	-	-
+q1440.audio.mciGetErrorString.null	OK	0	kept	-
+q1440.audio.mciGetDeviceID.null	OK	0	87	-
+q1440.audio.mciGetDeviceID.noaccess	EXC:C0000005	-	-	-
+q1440.audio.AvSetMmThreadCharacteristics.good.index_0	OK	1	kept	index_written first=0 revert=1 set_again=1
+q1440.audio.AvSetMmThreadCharacteristics.index.null	EXC:C0000005	-	-	index_unchanged first=0 revert=2 set_again=1
+q1440.audio.AvSetMmThreadCharacteristics.index.noaccess	EXC:C0000005	-	-	index_unchanged first=0 revert=2 set_again=1
+q1440.audio.AvSetMmThreadCharacteristics.index.readonly	EXC:C0000005	-	-	index_unchanged first=0 revert=2 set_again=0
+q1440.audio.AvSetMmThreadCharacteristics.index.12345	OK	0	1551	index_unchanged first=0 revert=2 set_again=0
+q1440.audio.AvSetMmThreadCharacteristics.task.null	EXC:C0000005	-	-	index_unchanged first=0 revert=2 set_again=0
+q1440.audio.AvSetMmThreadCharacteristics.task.noaccess	EXC:C0000005	-	-	index_unchanged first=0 revert=2 set_again=0
+q1440.audio.AvSetMmThreadCharacteristics.task.empty	OK	0	1550	index_unchanged first=0 revert=2 set_again=0
+q1440.audio.AvSetMmThreadCharacteristics.task.unknown	OK	0	1550	index_unchanged first=0 revert=2 set_again=0
+q1440.audio.AvSetMmThreadCharacteristics.max.good	OK	0	1552	index_unchanged first=0 revert=2 set_again=0
+q1440.audio.AvSetMmThreadCharacteristics.max.index.null	EXC:C0000005	-	-	index_unchanged first=0 revert=2 set_again=0
+q1440.audio.AvSetMmThreadCharacteristics.max.index.noaccess	EXC:C0000005	-	-	index_unchanged first=0 revert=2 set_again=0
+q1440.audio.AvSetMmThreadCharacteristics.max.second_null	OK	0	1552	index_unchanged first=0 revert=2 set_again=0
+q1440.audio.AvSetMmThreadCharacteristics.good.index_from_first_call	OK	0	1552	index_unchanged first=0 revert=2 set_again=0
+q1440.audio.AvSetMmThreadCharacteristics.revert.null	OK	0	6	index_unchanged first=0 revert=2 set_again=0
+q1440.audio.IMMDeviceEnumerator.default_render	OK	0x80070490	-	create=00000000 device=0
+q1440.audio.end	INFO	-	-	starts=60
+q1440.child.aware.setup	INFO	-	-	GetVersionEx=10.0 (10.0: this program has a manifest for Windows 10)
+q1440.child.aware.same_process.parent_plain.plain	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=0; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=0; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.aware.same_process.parent_plain.style	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=200000; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=200000; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.aware.same_process.parent_plain.style_set_after_creation	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=0; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=0; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.aware.same_process.parent_plain.style_cleared_after_creation	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=200000; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=200000; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.aware.same_process.parent_plain.layered.attributes	OK	1	kept	[layer call=1/-1] child: screen=first,first print0=1,first print2=1,first dc=first ex=80000; painted_again: screen=second,second print0=1,second print2=1,second dc=second ex=80000; parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.aware.same_process.parent_plain.layered_and_style.attributes	OK	1	kept	[layer call=1/-1] child: screen=parent,parent print0=1,black print2=1,black dc=white ex=280000; painted_again: screen=parent,parent print0=1,black print2=1,black dc=white ex=280000; parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.aware.same_process.parent_plain.layered.UpdateLayeredWindow	OK	1	kept	[layer call=1/-1] child: screen=first,first print0=1,black print2=1,first dc=white ex=80000; [UpdateLayeredWindow=1/-1] updated_again: screen=second,second print0=1,black print2=1,second dc=white ex=80000; parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.aware.same_process.parent_plain.layered_and_style.UpdateLayeredWindow	OK	1	kept	[layer call=1/-1] child: screen=first,first print0=1,black print2=1,first dc=white ex=280000; [UpdateLayeredWindow=1/-1] updated_again: screen=second,second print0=1,black print2=1,second dc=white ex=280000; parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.aware.same_process.parent_plain.layered.no_attributes	OK	1	kept	child: screen=parent,parent print0=1,black print2=1,black dc=white ex=80000; painted_again: screen=parent,parent print0=1,black print2=1,black dc=white ex=80000; parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.aware.same_process.parent_style.plain	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=0; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=0; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.aware.same_process.parent_style.style	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=200000; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=200000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.aware.same_process.parent_style.style_set_after_creation	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=0; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=0; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.aware.same_process.parent_style.style_cleared_after_creation	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=200000; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=200000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.aware.same_process.parent_style.layered.attributes	OK	1	kept	[layer call=1/-1] child: screen=first,first print0=1,first print2=1,first dc=first ex=80000; painted_again: screen=second,second print0=1,second print2=1,second dc=second ex=80000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.aware.same_process.parent_style.layered_and_style.attributes	OK	1	kept	[layer call=1/-1] child: screen=back,back print0=1,black print2=1,black dc=white ex=280000; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=280000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.aware.same_process.parent_style.layered.UpdateLayeredWindow	OK	1	kept	[layer call=1/-1] child: screen=back,back print0=1,black print2=1,first dc=white ex=80000; [UpdateLayeredWindow=1/-1] updated_again: screen=back,back print0=1,black print2=1,second dc=white ex=80000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.aware.same_process.parent_style.layered_and_style.UpdateLayeredWindow	OK	1	kept	[layer call=1/-1] child: screen=first,first print0=1,black print2=1,first dc=white ex=280000; [UpdateLayeredWindow=1/-1] updated_again: screen=second,second print0=1,black print2=1,second dc=white ex=280000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.aware.same_process.parent_style.layered.no_attributes	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=80000; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=80000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.aware.other_process.parent_plain.plain	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=0; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=0; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.aware.other_process.parent_plain.style	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=200000; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=200000; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.aware.other_process.parent_plain.style_set_after_creation	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=0; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=0; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.aware.other_process.parent_plain.style_cleared_after_creation	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=200000; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=200000; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.aware.other_process.parent_plain.layered.attributes	OK	1	kept	[layer call=1/-1] child: screen=first,first print0=1,first print2=1,first dc=first ex=80000; painted_again: screen=second,second print0=1,second print2=1,second dc=second ex=80000; parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.aware.other_process.parent_plain.layered_and_style.attributes	OK	1	kept	[layer call=1/-1] child: screen=parent,parent print0=1,black print2=1,black dc=white ex=280000; painted_again: screen=parent,parent print0=1,black print2=1,black dc=white ex=280000; parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.aware.other_process.parent_plain.layered.UpdateLayeredWindow	OK	1	kept	[layer call=1/-1] child: screen=first,first print0=1,black print2=1,first dc=white ex=80000; parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.aware.other_process.parent_plain.layered_and_style.UpdateLayeredWindow	OK	1	kept	[layer call=1/-1] child: screen=first,first print0=1,black print2=1,first dc=white ex=280000; parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.aware.other_process.parent_plain.layered.no_attributes	OK	1	kept	child: screen=parent,parent print0=1,black print2=1,black dc=white ex=80000; painted_again: screen=parent,parent print0=1,black print2=1,black dc=white ex=80000; parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.aware.other_process.parent_style.plain	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=0; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=0; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.aware.other_process.parent_style.style	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=200000; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=200000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.aware.other_process.parent_style.style_set_after_creation	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=0; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=0; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.aware.other_process.parent_style.style_cleared_after_creation	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=200000; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=200000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.aware.other_process.parent_style.layered.attributes	OK	1	kept	[layer call=1/-1] child: screen=first,first print0=1,first print2=1,first dc=first ex=80000; painted_again: screen=second,second print0=1,second print2=1,second dc=second ex=80000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.aware.other_process.parent_style.layered_and_style.attributes	OK	1	kept	[layer call=1/-1] child: screen=back,back print0=1,black print2=1,black dc=white ex=280000; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=280000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.aware.other_process.parent_style.layered.UpdateLayeredWindow	OK	1	kept	[layer call=1/-1] child: screen=back,back print0=1,black print2=1,first dc=white ex=80000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.aware.other_process.parent_style.layered_and_style.UpdateLayeredWindow	OK	1	kept	[layer call=1/-1] child: screen=first,first print0=1,black print2=1,first dc=white ex=280000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.aware.other_process.parent_style.layered.no_attributes	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=80000; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=80000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.aware.end	INFO	-	-	starts=1
+q1440.child.unaware.setup	INFO	-	-	GetVersionEx=6.2 (10.0: this program has a manifest for Windows 10)
+q1440.child.unaware.same_process.parent_plain.plain	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=0; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=0; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.unaware.same_process.parent_plain.style	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=200000; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=200000; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.unaware.same_process.parent_plain.style_set_after_creation	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=0; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=0; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.unaware.same_process.parent_plain.style_cleared_after_creation	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=200000; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=200000; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.unaware.same_process.parent_plain.layered.attributes	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.same_process.parent_plain.layered_and_style.attributes	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.same_process.parent_plain.layered.UpdateLayeredWindow	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.same_process.parent_plain.layered_and_style.UpdateLayeredWindow	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.same_process.parent_plain.layered.no_attributes	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.same_process.parent_style.plain	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=0; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=0; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.same_process.parent_style.style	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=200000; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=200000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.same_process.parent_style.style_set_after_creation	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=0; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=0; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.same_process.parent_style.style_cleared_after_creation	OK	1	kept	child: screen=back,back print0=1,black print2=1,black dc=white ex=200000; painted_again: screen=back,back print0=1,black print2=1,black dc=white ex=200000; parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.same_process.parent_style.layered.attributes	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.same_process.parent_style.layered_and_style.attributes	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.same_process.parent_style.layered.UpdateLayeredWindow	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.same_process.parent_style.layered_and_style.UpdateLayeredWindow	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.same_process.parent_style.layered.no_attributes	OK	0	kept	[CreateWindowEx error=-1] parent_on_screen=back childs_place_in_parent_dc=white
+q1440.child.unaware.other_process.parent_plain.plain	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=0; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=0; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.unaware.other_process.parent_plain.style	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=200000; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=200000; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.unaware.other_process.parent_plain.style_set_after_creation	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=0; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=0; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.unaware.other_process.parent_plain.style_cleared_after_creation	OK	1	kept	child: screen=first,first print0=1,black print2=1,first dc=first ex=200000; painted_again: screen=second,second print0=1,black print2=1,second dc=second ex=200000; parent_on_screen=parent childs_place_in_parent_dc=second
+q1440.child.unaware.other_process.parent_plain.layered.attributes	OK	0	kept	parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.other_process.parent_plain.layered_and_style.attributes	OK	0	kept	parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.other_process.parent_plain.layered.UpdateLayeredWindow	OK	0	kept	parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.other_process.parent_plain.layered_and_style.UpdateLayeredWindow	OK	0	kept	parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.other_process.parent_plain.layered.no_attributes	OK	0	kept	parent_on_screen=parent childs_place_in_parent_dc=parent
+q1440.child.unaware.other_process.parent_style.plain	TIMEOUT	-	-	-
+q1440.child.unaware.end	TIMEOUT	-	-	the group's time is over

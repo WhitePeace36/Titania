@@ -1,0 +1,300 @@
+#oracle v2 suite=q1440core6 ptr=8 groups=3
+q1440.out2.NtCreateEvent.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtCreateEvent.name_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=kept
+q1440.out2.NtCreateEvent.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateEvent.UNICODE_STRING_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateEvent.odd_Length	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtCreateEvent.OBJECT_ATTRIBUTES_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateEvent.OBJECT_ATTRIBUTES_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=kept
+q1440.out2.NtCreateEvent.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=kept
+q1440.out2.NtCreateEvent.RootDirectory_is_an_event	OK	0xC0000024	-	status=C0000024 handle=kept
+q1440.out2.NtCreateEvent.security_descriptor_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateEvent.security_descriptor_of_zeros	OK	0xC0000058	-	status=C0000058 handle=kept
+q1440.out2.NtCreateEvent.Length_greater_than_MaximumLength	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out2.NtCreateMutant.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtCreateMutant.name_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=kept
+q1440.out2.NtCreateMutant.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateMutant.UNICODE_STRING_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateMutant.odd_Length	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtCreateMutant.OBJECT_ATTRIBUTES_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateMutant.OBJECT_ATTRIBUTES_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=kept
+q1440.out2.NtCreateMutant.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=kept
+q1440.out2.NtCreateMutant.RootDirectory_is_an_event	OK	0xC0000024	-	status=C0000024 handle=kept
+q1440.out2.NtCreateMutant.security_descriptor_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateMutant.security_descriptor_of_zeros	OK	0xC0000058	-	status=C0000058 handle=kept
+q1440.out2.NtCreateMutant.Length_greater_than_MaximumLength	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out2.NtCreateSemaphore.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtCreateSemaphore.name_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=kept
+q1440.out2.NtCreateSemaphore.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateSemaphore.UNICODE_STRING_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateSemaphore.odd_Length	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtCreateSemaphore.OBJECT_ATTRIBUTES_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateSemaphore.OBJECT_ATTRIBUTES_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=kept
+q1440.out2.NtCreateSemaphore.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=kept
+q1440.out2.NtCreateSemaphore.RootDirectory_is_an_event	OK	0xC0000024	-	status=C0000024 handle=kept
+q1440.out2.NtCreateSemaphore.security_descriptor_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateSemaphore.security_descriptor_of_zeros	OK	0xC0000058	-	status=C0000058 handle=kept
+q1440.out2.NtCreateSemaphore.Length_greater_than_MaximumLength	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out2.NtCreateTimer.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtCreateTimer.name_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=kept
+q1440.out2.NtCreateTimer.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateTimer.UNICODE_STRING_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateTimer.odd_Length	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtCreateTimer.OBJECT_ATTRIBUTES_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateTimer.OBJECT_ATTRIBUTES_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=kept
+q1440.out2.NtCreateTimer.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=kept
+q1440.out2.NtCreateTimer.RootDirectory_is_an_event	OK	0xC0000024	-	status=C0000024 handle=kept
+q1440.out2.NtCreateTimer.security_descriptor_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateTimer.security_descriptor_of_zeros	OK	0xC0000058	-	status=C0000058 handle=kept
+q1440.out2.NtCreateTimer.Length_greater_than_MaximumLength	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out2.NtCreateDirectoryObject.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=zero
+q1440.out2.NtCreateDirectoryObject.name_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=kept
+q1440.out2.NtCreateDirectoryObject.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateDirectoryObject.UNICODE_STRING_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateDirectoryObject.odd_Length	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtCreateDirectoryObject.OBJECT_ATTRIBUTES_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateDirectoryObject.OBJECT_ATTRIBUTES_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=kept
+q1440.out2.NtCreateDirectoryObject.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=zero
+q1440.out2.NtCreateDirectoryObject.RootDirectory_is_an_event	OK	0xC0000024	-	status=C0000024 handle=zero
+q1440.out2.NtCreateDirectoryObject.security_descriptor_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateDirectoryObject.security_descriptor_of_zeros	OK	0xC0000058	-	status=C0000058 handle=kept
+q1440.out2.NtCreateDirectoryObject.Length_greater_than_MaximumLength	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out2.NtCreateSymbolicLinkObject.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtCreateSymbolicLinkObject.name_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=kept
+q1440.out2.NtCreateSymbolicLinkObject.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateSymbolicLinkObject.UNICODE_STRING_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateSymbolicLinkObject.odd_Length	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtCreateSymbolicLinkObject.OBJECT_ATTRIBUTES_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateSymbolicLinkObject.OBJECT_ATTRIBUTES_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=kept
+q1440.out2.NtCreateSymbolicLinkObject.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=kept
+q1440.out2.NtCreateSymbolicLinkObject.RootDirectory_is_an_event	OK	0xC0000024	-	status=C0000024 handle=kept
+q1440.out2.NtCreateSymbolicLinkObject.security_descriptor_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateSymbolicLinkObject.security_descriptor_of_zeros	OK	0xC0000058	-	status=C0000058 handle=kept
+q1440.out2.NtCreateSymbolicLinkObject.Length_greater_than_MaximumLength	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out2.NtCreateSection.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtCreateSection.name_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=kept
+q1440.out2.NtCreateSection.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateSection.UNICODE_STRING_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateSection.odd_Length	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtCreateSection.OBJECT_ATTRIBUTES_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateSection.OBJECT_ATTRIBUTES_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=kept
+q1440.out2.NtCreateSection.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=kept
+q1440.out2.NtCreateSection.RootDirectory_is_an_event	OK	0xC0000024	-	status=C0000024 handle=kept
+q1440.out2.NtCreateSection.security_descriptor_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateSection.security_descriptor_of_zeros	OK	0xC0000058	-	status=C0000058 handle=kept
+q1440.out2.NtCreateSection.Length_greater_than_MaximumLength	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out2.NtCreateKeyedEvent.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=zero
+q1440.out2.NtCreateKeyedEvent.name_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=zero
+q1440.out2.NtCreateKeyedEvent.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=zero
+q1440.out2.NtCreateKeyedEvent.UNICODE_STRING_at_1000h	OK	0xC0000005	-	status=C0000005 handle=zero
+q1440.out2.NtCreateKeyedEvent.odd_Length	OK	0xC0000033	-	status=C0000033 handle=zero
+q1440.out2.NtCreateKeyedEvent.OBJECT_ATTRIBUTES_at_1000h	OK	0xC0000005	-	status=C0000005 handle=zero
+q1440.out2.NtCreateKeyedEvent.OBJECT_ATTRIBUTES_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=zero
+q1440.out2.NtCreateKeyedEvent.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=zero
+q1440.out2.NtCreateKeyedEvent.RootDirectory_is_an_event	OK	0xC0000024	-	status=C0000024 handle=zero
+q1440.out2.NtCreateKeyedEvent.security_descriptor_at_1000h	OK	0xC0000005	-	status=C0000005 handle=zero
+q1440.out2.NtCreateKeyedEvent.security_descriptor_of_zeros	OK	0xC0000058	-	status=C0000058 handle=zero
+q1440.out2.NtCreateKeyedEvent.Length_greater_than_MaximumLength	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out2.NtCreateIoCompletion.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtCreateIoCompletion.name_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=kept
+q1440.out2.NtCreateIoCompletion.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateIoCompletion.UNICODE_STRING_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateIoCompletion.odd_Length	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtCreateIoCompletion.OBJECT_ATTRIBUTES_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateIoCompletion.OBJECT_ATTRIBUTES_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=kept
+q1440.out2.NtCreateIoCompletion.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=kept
+q1440.out2.NtCreateIoCompletion.RootDirectory_is_an_event	OK	0xC0000024	-	status=C0000024 handle=kept
+q1440.out2.NtCreateIoCompletion.security_descriptor_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateIoCompletion.security_descriptor_of_zeros	OK	0xC0000058	-	status=C0000058 handle=kept
+q1440.out2.NtCreateIoCompletion.Length_greater_than_MaximumLength	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out2.NtCreateJobObject.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=zero
+q1440.out2.NtCreateJobObject.name_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=zero
+q1440.out2.NtCreateJobObject.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=zero
+q1440.out2.NtCreateJobObject.UNICODE_STRING_at_1000h	OK	0xC0000005	-	status=C0000005 handle=zero
+q1440.out2.NtCreateJobObject.odd_Length	OK	0xC0000033	-	status=C0000033 handle=zero
+q1440.out2.NtCreateJobObject.OBJECT_ATTRIBUTES_at_1000h	OK	0xC0000005	-	status=C0000005 handle=zero
+q1440.out2.NtCreateJobObject.OBJECT_ATTRIBUTES_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=zero
+q1440.out2.NtCreateJobObject.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=zero
+q1440.out2.NtCreateJobObject.RootDirectory_is_an_event	OK	0xC0000024	-	status=C0000024 handle=zero
+q1440.out2.NtCreateJobObject.security_descriptor_at_1000h	OK	0xC0000005	-	status=C0000005 handle=zero
+q1440.out2.NtCreateJobObject.security_descriptor_of_zeros	OK	0xC0000058	-	status=C0000058 handle=zero
+q1440.out2.NtCreateJobObject.Length_greater_than_MaximumLength	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out2.NtCreateDebugObject.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=zero
+q1440.out2.NtCreateDebugObject.name_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=zero
+q1440.out2.NtCreateDebugObject.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=zero
+q1440.out2.NtCreateDebugObject.UNICODE_STRING_at_1000h	OK	0xC0000005	-	status=C0000005 handle=zero
+q1440.out2.NtCreateDebugObject.odd_Length	OK	0xC0000033	-	status=C0000033 handle=zero
+q1440.out2.NtCreateDebugObject.OBJECT_ATTRIBUTES_at_1000h	OK	0xC0000005	-	status=C0000005 handle=zero
+q1440.out2.NtCreateDebugObject.OBJECT_ATTRIBUTES_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=zero
+q1440.out2.NtCreateDebugObject.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=zero
+q1440.out2.NtCreateDebugObject.RootDirectory_is_an_event	OK	0xC0000024	-	status=C0000024 handle=zero
+q1440.out2.NtCreateDebugObject.security_descriptor_at_1000h	OK	0xC0000005	-	status=C0000005 handle=zero
+q1440.out2.NtCreateDebugObject.security_descriptor_of_zeros	OK	0xC0000058	-	status=C0000058 handle=zero
+q1440.out2.NtCreateDebugObject.Length_greater_than_MaximumLength	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out2.NtCreateWaitCompletionPacket.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtCreateWaitCompletionPacket.name_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=kept
+q1440.out2.NtCreateWaitCompletionPacket.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateWaitCompletionPacket.UNICODE_STRING_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateWaitCompletionPacket.odd_Length	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtCreateWaitCompletionPacket.OBJECT_ATTRIBUTES_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateWaitCompletionPacket.OBJECT_ATTRIBUTES_at_an_odd_address	OK	0x80000002	-	status=80000002 handle=kept
+q1440.out2.NtCreateWaitCompletionPacket.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=kept
+q1440.out2.NtCreateWaitCompletionPacket.RootDirectory_is_an_event	OK	0xC0000024	-	status=C0000024 handle=kept
+q1440.out2.NtCreateWaitCompletionPacket.security_descriptor_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateWaitCompletionPacket.security_descriptor_of_zeros	OK	0xC0000058	-	status=C0000058 handle=kept
+q1440.out2.NtCreateWaitCompletionPacket.Length_greater_than_MaximumLength	OK	0x00000000	-	status=00000000 handle=a_handle
+q1440.out2.NtCreateSection.MaximumSize_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtCreateSection.no_MaximumSize_and_no_file	OK	0xC00000F2	-	status=C00000F2 handle=kept
+q1440.out2.NtCreateSection.protection_1440h	OK	0xC0000045	-	status=C0000045 handle=kept
+q1440.out2.NtCreateSection.attributes_1440h	OK	0xC00000F4	-	status=C00000F4 handle=kept
+q1440.out2.NtCreateSection.file_handle_1440h	OK	0xC0000008	-	status=C0000008 handle=kept
+q1440.out2.NtCreateSection.MaximumSize_0	OK	0xC00000F2	-	status=C00000F2 handle=kept
+q1440.out2.NtCreateEvent.type_7	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out2.NtCreateSemaphore.initial_5_maximum_1	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out2.NtCreateTimer.type_1440h	OK	0xC00000F2	-	status=C00000F2 handle=kept
+q1440.out2.NtCreateKeyedEvent.flags_1440h	OK	0xC00000F2	-	status=C00000F2 handle=zero
+q1440.out2.NtCreateDebugObject.flags_1440h	OK	0xC000000D	-	status=C000000D handle=zero
+q1440.out2.NtOpenEvent.name_not_there	OK	0xC0000034	-	status=C0000034 handle=kept
+q1440.out2.NtOpenEvent.directory_not_there	OK	0xC000003A	-	status=C000003A handle=kept
+q1440.out2.NtOpenEvent.name_of_another_type	OK	0xC0000024	-	the_object=00000000 status=C0000024 handle=kept
+q1440.out2.NtOpenEvent.denied	OK	0xC0000022	-	the_object=00000000 status=C0000022 handle=kept
+q1440.out2.NtOpenEvent.empty_name	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out2.NtOpenEvent.no_name	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out2.NtOpenEvent.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtOpenEvent.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtOpenEvent.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=kept
+q1440.out2.NtOpenEvent.Length_0	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out2.NtOpenMutant.name_not_there	OK	0xC0000034	-	status=C0000034 handle=kept
+q1440.out2.NtOpenMutant.directory_not_there	OK	0xC000003A	-	status=C000003A handle=kept
+q1440.out2.NtOpenMutant.name_of_another_type	OK	0xC0000024	-	the_object=00000000 status=C0000024 handle=kept
+q1440.out2.NtOpenMutant.denied	OK	0xC0000022	-	the_object=00000000 status=C0000022 handle=kept
+q1440.out2.NtOpenMutant.empty_name	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out2.NtOpenMutant.no_name	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out2.NtOpenMutant.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtOpenMutant.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtOpenMutant.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=kept
+q1440.out2.NtOpenMutant.Length_0	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out2.NtOpenSemaphore.name_not_there	OK	0xC0000034	-	status=C0000034 handle=kept
+q1440.out2.NtOpenSemaphore.directory_not_there	OK	0xC000003A	-	status=C000003A handle=kept
+q1440.out2.NtOpenSemaphore.name_of_another_type	OK	0xC0000024	-	the_object=00000000 status=C0000024 handle=kept
+q1440.out2.NtOpenSemaphore.denied	OK	0xC0000022	-	the_object=00000000 status=C0000022 handle=kept
+q1440.out2.NtOpenSemaphore.empty_name	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out2.NtOpenSemaphore.no_name	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out2.NtOpenSemaphore.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtOpenSemaphore.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtOpenSemaphore.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=kept
+q1440.out2.NtOpenSemaphore.Length_0	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out2.NtOpenTimer.name_not_there	OK	0xC0000034	-	status=C0000034 handle=kept
+q1440.out2.NtOpenTimer.directory_not_there	OK	0xC000003A	-	status=C000003A handle=kept
+q1440.out2.NtOpenTimer.name_of_another_type	OK	0xC0000024	-	the_object=00000000 status=C0000024 handle=kept
+q1440.out2.NtOpenTimer.denied	OK	0xC0000022	-	the_object=00000000 status=C0000022 handle=kept
+q1440.out2.NtOpenTimer.empty_name	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out2.NtOpenTimer.no_name	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out2.NtOpenTimer.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtOpenTimer.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtOpenTimer.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=kept
+q1440.out2.NtOpenTimer.Length_0	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out2.NtOpenDirectoryObject.name_not_there	OK	0xC0000034	-	status=C0000034 handle=zero
+q1440.out2.NtOpenDirectoryObject.directory_not_there	OK	0xC000003A	-	status=C000003A handle=zero
+q1440.out2.NtOpenDirectoryObject.name_of_another_type	OK	0xC0000024	-	the_object=00000000 status=C0000024 handle=zero
+q1440.out2.NtOpenDirectoryObject.denied	OK	0xC0000022	-	the_object=00000000 status=C0000022 handle=zero
+q1440.out2.NtOpenDirectoryObject.empty_name	OK	0xC000003B	-	status=C000003B handle=zero
+q1440.out2.NtOpenDirectoryObject.no_name	OK	0xC000003B	-	status=C000003B handle=zero
+q1440.out2.NtOpenDirectoryObject.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=zero
+q1440.out2.NtOpenDirectoryObject.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=zero
+q1440.out2.NtOpenDirectoryObject.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=zero
+q1440.out2.NtOpenDirectoryObject.Length_0	OK	0xC000000D	-	status=C000000D handle=zero
+q1440.out2.NtOpenSymbolicLinkObject.name_not_there	OK	0xC0000034	-	status=C0000034 handle=zero
+q1440.out2.NtOpenSymbolicLinkObject.directory_not_there	OK	0xC000003A	-	status=C000003A handle=zero
+q1440.out2.NtOpenSymbolicLinkObject.name_of_another_type	OK	0xC0000024	-	the_object=00000000 status=C0000024 handle=zero
+q1440.out2.NtOpenSymbolicLinkObject.denied	OK	0xC0000022	-	the_object=00000000 status=C0000022 handle=zero
+q1440.out2.NtOpenSymbolicLinkObject.empty_name	OK	0xC000003B	-	status=C000003B handle=zero
+q1440.out2.NtOpenSymbolicLinkObject.no_name	OK	0xC000003B	-	status=C000003B handle=zero
+q1440.out2.NtOpenSymbolicLinkObject.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=zero
+q1440.out2.NtOpenSymbolicLinkObject.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=zero
+q1440.out2.NtOpenSymbolicLinkObject.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=zero
+q1440.out2.NtOpenSymbolicLinkObject.Length_0	OK	0xC000000D	-	status=C000000D handle=zero
+q1440.out2.NtOpenSection.name_not_there	OK	0xC0000034	-	status=C0000034 handle=zero
+q1440.out2.NtOpenSection.directory_not_there	OK	0xC000003A	-	status=C000003A handle=zero
+q1440.out2.NtOpenSection.name_of_another_type	OK	0xC0000024	-	the_object=00000000 status=C0000024 handle=zero
+q1440.out2.NtOpenSection.denied	OK	0xC0000022	-	the_object=00000000 status=C0000022 handle=zero
+q1440.out2.NtOpenSection.empty_name	OK	0xC000003B	-	status=C000003B handle=zero
+q1440.out2.NtOpenSection.no_name	OK	0xC000003B	-	status=C000003B handle=zero
+q1440.out2.NtOpenSection.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=zero
+q1440.out2.NtOpenSection.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=zero
+q1440.out2.NtOpenSection.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=zero
+q1440.out2.NtOpenSection.Length_0	OK	0xC000000D	-	status=C000000D handle=zero
+q1440.out2.NtOpenKeyedEvent.name_not_there	OK	0xC0000034	-	status=C0000034 handle=zero
+q1440.out2.NtOpenKeyedEvent.directory_not_there	OK	0xC000003A	-	status=C000003A handle=zero
+q1440.out2.NtOpenKeyedEvent.name_of_another_type	OK	0xC0000024	-	the_object=00000000 status=C0000024 handle=zero
+q1440.out2.NtOpenKeyedEvent.denied	OK	0xC0000022	-	the_object=00000000 status=C0000022 handle=zero
+q1440.out2.NtOpenKeyedEvent.empty_name	OK	0xC000003B	-	status=C000003B handle=zero
+q1440.out2.NtOpenKeyedEvent.no_name	OK	0xC000003B	-	status=C000003B handle=zero
+q1440.out2.NtOpenKeyedEvent.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=zero
+q1440.out2.NtOpenKeyedEvent.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=zero
+q1440.out2.NtOpenKeyedEvent.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=zero
+q1440.out2.NtOpenKeyedEvent.Length_0	OK	0xC000000D	-	status=C000000D handle=zero
+q1440.out2.NtOpenIoCompletion.name_not_there	OK	0xC0000034	-	status=C0000034 handle=kept
+q1440.out2.NtOpenIoCompletion.directory_not_there	OK	0xC000003A	-	status=C000003A handle=kept
+q1440.out2.NtOpenIoCompletion.name_of_another_type	OK	0xC0000024	-	the_object=00000000 status=C0000024 handle=kept
+q1440.out2.NtOpenIoCompletion.denied	OK	0xC0000022	-	the_object=00000000 status=C0000022 handle=kept
+q1440.out2.NtOpenIoCompletion.empty_name	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out2.NtOpenIoCompletion.no_name	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out2.NtOpenIoCompletion.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtOpenIoCompletion.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtOpenIoCompletion.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=kept
+q1440.out2.NtOpenIoCompletion.Length_0	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out2.NtOpenJobObject.name_not_there	OK	0xC0000034	-	status=C0000034 handle=kept
+q1440.out2.NtOpenJobObject.directory_not_there	OK	0xC000003A	-	status=C000003A handle=kept
+q1440.out2.NtOpenJobObject.name_of_another_type	OK	0xC0000024	-	the_object=00000000 status=C0000024 handle=kept
+q1440.out2.NtOpenJobObject.denied	OK	0xC0000022	-	the_object=00000000 status=C0000022 handle=kept
+q1440.out2.NtOpenJobObject.empty_name	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out2.NtOpenJobObject.no_name	OK	0xC000003B	-	status=C000003B handle=kept
+q1440.out2.NtOpenJobObject.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=kept
+q1440.out2.NtOpenJobObject.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=kept
+q1440.out2.NtOpenJobObject.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=kept
+q1440.out2.NtOpenJobObject.Length_0	OK	0xC000000D	-	status=C000000D handle=kept
+q1440.out2.NtOpenKey.name_not_there	OK	0xC0000034	-	status=C0000034 handle=zero
+q1440.out2.NtOpenKey.directory_not_there	OK	0xC0000034	-	status=C0000034 handle=zero
+q1440.out2.NtOpenKey.name_of_another_type	SKIP:no_such_key	-	-	-
+q1440.out2.NtOpenKey.denied	SKIP:no_such_key	-	-	-
+q1440.out2.NtOpenKey.empty_name	OK	0xC000003B	-	status=C000003B handle=zero
+q1440.out2.NtOpenKey.no_name	OK	0xC0000005	-	status=C0000005 handle=zero
+q1440.out2.NtOpenKey.two_backslashes_in_front	OK	0xC0000033	-	status=C0000033 handle=zero
+q1440.out2.NtOpenKey.name_at_1000h	OK	0xC0000005	-	status=C0000005 handle=zero
+q1440.out2.NtOpenKey.RootDirectory_1440h	OK	0xC0000008	-	status=C0000008 handle=zero
+q1440.out2.NtOpenKey.Length_0	OK	0xC000000D	-	status=C000000D handle=zero
+q1440.out2.end	INFO	-	-	starts=1
+q1440.raise.NtRaiseException.flags_as_captured	OK	0x00000000	-	captured_flags=10000F flags_given=10000F | went_on_where_the_context_says handler_calls=1 ContextFlags_in_the_handler=10005F(40h_set) the_handler_got_the_same_CONTEXT=0
+q1440.raise.NtRaiseException.with_40h.CC_behind_the_CONTEXT	OK	0x00000000	-	captured_flags=10000F flags_given=10004F | the_call_came_back_with=C000000D handler_calls=0 ContextFlags_in_the_handler=0 the_handler_got_the_same_CONTEXT=0
+q1440.raise.NtRaiseException.with_40h.zeros_behind_the_CONTEXT	OK	0x00000000	-	captured_flags=10000F flags_given=10004F | the_call_came_back_with=C000000D handler_calls=0 ContextFlags_in_the_handler=0 the_handler_got_the_same_CONTEXT=0
+q1440.raise.NtRaiseException.with_40h.made_by_InitializeContext	OK	0x00000000	-	InitializeContext=1 captured_flags=10000F flags_given=10004F | went_on_where_the_context_says handler_calls=1 ContextFlags_in_the_handler=10005F(40h_set) the_handler_got_the_same_CONTEXT=0
+q1440.raise.RaiseException	OK	0x00000000	-	the_call_came_back handler_calls=1 ContextFlags_in_the_handler=10004F(40h_set) the_handler_got_the_same_CONTEXT=0
+q1440.raise.access_violation	OK	0x00000000	-	 handler_calls=1 ContextFlags_in_the_handler=10005F(40h_set) the_handler_got_the_same_CONTEXT=0
+q1440.raise.end	INFO	-	-	starts=7
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.client_by_connect.other_side_open	OK	1	kept	waits; the other side receives 0/0; after its shutdown(SD_SEND): returned 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.client_by_connect.other_side_sent_its_end	OK	1	kept	returned at once: 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.client_by_connect.other_side_closed	OK	1	kept	returned at once: 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.client_by_connect.other_side_open_with_unread_data	OK	1	kept	waits; the other side receives 10/0,0/0; after its shutdown(SD_SEND): returned 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.client_by_connect.this_side_has_unread_data	OK	1	kept	waits; the other side receives 0/0; after its shutdown(SD_SEND): returned 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.client_by_ConnectEx.other_side_open	OK	1	kept	update_context=0 waits; the other side receives 0/0; after its shutdown(SD_SEND): returned 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.client_by_ConnectEx.other_side_sent_its_end	OK	1	kept	update_context=0 returned at once: 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.client_by_ConnectEx.other_side_closed	OK	1	kept	update_context=0 returned at once: 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.client_by_ConnectEx.other_side_open_with_unread_data	OK	1	kept	update_context=0 waits; the other side receives 10/0,0/0; after its shutdown(SD_SEND): returned 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.client_by_ConnectEx.this_side_has_unread_data	OK	1	kept	update_context=0 waits; the other side receives 0/0; after its shutdown(SD_SEND): returned 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.accepted.other_side_open	OK	1	kept	waits; the other side receives 0/0; after its shutdown(SD_SEND): returned 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.accepted.other_side_sent_its_end	OK	1	kept	returned at once: 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.accepted.other_side_closed	OK	1	kept	returned at once: 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.accepted.other_side_open_with_unread_data	OK	1	kept	waits; the other side receives 10/0,0/0; after its shutdown(SD_SEND): returned 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.accepted.this_side_has_unread_data	OK	1	kept	waits; the other side receives 0/0; after its shutdown(SD_SEND): returned 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.client_of_AF_INET6.other_side_open	OK	1	kept	waits; the other side receives 0/0; after its shutdown(SD_SEND): returned 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.client_of_AF_INET6.other_side_sent_its_end	OK	1	kept	returned at once: 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.client_of_AF_INET6.other_side_closed	OK	1	kept	returned at once: 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.client_of_AF_INET6.other_side_open_with_unread_data	OK	1	kept	waits; the other side receives 10/0,0/0; after its shutdown(SD_SEND): returned 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.TF_REUSE_SOCKET.client_of_AF_INET6.this_side_has_unread_data	OK	1	kept	waits; the other side receives 0/0; after its shutdown(SD_SEND): returned 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.flags_0.client_by_connect.other_side_open	OK	1	kept	returned at once: 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.flags_0.client_by_connect.other_side_sent_its_end	OK	1	kept	returned at once: 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.flags_0.client_by_connect.other_side_closed	OK	1	kept	returned at once: 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.flags_0.client_by_connect.other_side_open_with_unread_data	OK	1	kept	returned at once: 1/0
+q1440.disc.DisconnectEx.no_OVERLAPPED.flags_0.client_by_connect.this_side_has_unread_data	OK	1	kept	returned at once: 1/0
+q1440.disc.end	INFO	-	-	starts=26

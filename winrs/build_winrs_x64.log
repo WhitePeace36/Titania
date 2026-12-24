@@ -1,0 +1,120 @@
+        2000 .reloc
+       8F000 .text
+=== winrt_object
+
+            8664 machine (x64)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x64\winrt_object.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    oleaut32.dll
+    kernel32.dll
+    ntdll.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        7000 .pdata
+       31000 .rdata
+        2000 .reloc
+       8E000 .text
+=== winrt_send_sync
+
+            8664 machine (x64)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x64\winrt_send_sync.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    combase.dll
+    oleaut32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        7000 .pdata
+       36000 .rdata
+        2000 .reloc
+       97000 .text
+=== winrt_uri
+
+            8664 machine (x64)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x64\winrt_uri.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    oleaut32.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        7000 .pdata
+       31000 .rdata
+        2000 .reloc
+       8F000 .text
+=== winrt_xml
+
+            8664 machine (x64)
+
+
+Dump of file D:\a\Titania\Titania\out\winrs\bin\x64\winrt_xml.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    oleaut32.dll
+    api-ms-win-core-winrt-l1-1-0.dll
+    combase.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        7000 .pdata
+       31000 .rdata
+        2000 .reloc
+       8E000 .text
+
+bin/x64: 45.0 MB

@@ -1,0 +1,69 @@
+1	q1440.ds.mov_0.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=0 ended=1 END
+2	q1440.ds.mov_0.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+3	q1440.ds.mov_0.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+1	q1440.ds.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0 after:sel=2b END
+2	q1440.ds.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0 after:sel=2b END
+3	q1440.ds.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0 after:sel=0 END
+1	q1440.ds.mov_53.spin40ms	OK	0x00000000	-	w=ok at_once:sel=53 after:sel=2b END
+2	q1440.ds.mov_53.spin40ms	OK	0x00000000	-	w=ok at_once:sel=53 after:sel=2b END
+3	q1440.ds.mov_53.spin40ms	OK	0x00000000	-	w=ok at_once:sel=53 after:sel=53 END
+1	q1440.es.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0 after:sel=2b END
+2	q1440.es.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0 after:sel=0 END
+3	q1440.es.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0 after:sel=0 END
+1	q1440.es.mov_53.spin40ms	OK	0x00000000	-	w=ok at_once:sel=53 after:sel=2b END
+2	q1440.es.mov_53.spin40ms	OK	0x00000000	-	w=ok at_once:sel=53 after:sel=53 END
+3	q1440.es.mov_53.spin40ms	OK	0x00000000	-	w=ok at_once:sel=53 after:sel=53 END
+1	q1440.fs.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0,base=0 after:sel=53,base=0 END
+2	q1440.fs.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0,base=0 after:sel=0,base=0 END
+3	q1440.fs.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0,base=0 after:sel=53,base=0 END
+1	q1440.fs.mov_23.spin40ms	OK	0x00000000	-	w=ok at_once:sel=23,base=0 after:sel=23,base=0 END
+2	q1440.fs.mov_23.spin40ms	OK	0x00000000	-	w=ok at_once:sel=23,base=0 after:sel=53,base=0 END
+3	q1440.fs.mov_23.spin40ms	OK	0x00000000	-	w=ok at_once:sel=23,base=0 after:sel=23,base=0 END
+1	q1440.fs.mov_2b.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=0 END
+2	q1440.fs.mov_2b.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=53,base=0 END
+3	q1440.fs.mov_2b.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=0 END
+1	q1440.fs.mov_3.spin40ms	OK	0x00000000	-	w=ok at_once:sel=3,base=0 after:sel=53,base=0 END
+2	q1440.fs.mov_3.spin40ms	OK	0x00000000	-	w=ok at_once:sel=3,base=0 after:sel=0,base=0 END
+3	q1440.fs.mov_3.spin40ms	OK	0x00000000	-	w=ok at_once:sel=3,base=0 after:sel=53,base=0 END
+1	q1440.fs.mov_33.spin40ms	OK	0x00000000	-	w=ok at_once:sel=33,base=0 after:sel=33,base=0 END
+2	q1440.fs.mov_33.spin40ms	OK	0x00000000	-	w=ok at_once:sel=33,base=0 after:sel=33,base=0 END
+3	q1440.fs.mov_33.spin40ms	OK	0x00000000	-	w=ok at_once:sel=33,base=0 after:sel=53,base=0 END
+1	q1440.fs.wrbase_own.spin40ms	OK	0x00000000	-	w=ok at_once:sel=53,base=own after:sel=53,base=own END
+2	q1440.fs.wrbase_own.spin40ms	OK	0x00000000	-	w=ok at_once:sel=53,base=own after:sel=53,base=own END
+3	q1440.fs.wrbase_own.spin40ms	OK	0x00000000	-	w=ok at_once:sel=53,base=own after:sel=53,base=0 END
+1	q1440.gs.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0,base=0 after:sel=0,base=0 END
+2	q1440.gs.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0,base=0 after:sel=0,base=0 END
+3	q1440.gs.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0,base=0 after:sel=2b,base=teb END
+1	q1440.gs.mov_23.spin40ms	OK	0x00000000	-	w=ok at_once:sel=23,base=0 after:sel=23,base=0 END
+2	q1440.gs.mov_23.spin40ms	OK	0x00000000	-	w=ok at_once:sel=23,base=0 after:sel=2b,base=teb END
+3	q1440.gs.mov_23.spin40ms	OK	0x00000000	-	w=ok at_once:sel=23,base=0 after:sel=2b,base=teb END
+1	q1440.gs.mov_2b.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=teb END
+2	q1440.gs.mov_2b.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=0 END
+3	q1440.gs.mov_2b.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=teb END
+1	q1440.gs.mov_3.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=3,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+2	q1440.gs.mov_3.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=3,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+8000 ended=1 END
+3	q1440.gs.mov_3.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=3,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+1	q1440.gs.mov_3.spin40ms	OK	0x00000000	-	w=ok at_once:sel=3,base=0 after:sel=0,base=0 END
+2	q1440.gs.mov_3.spin40ms	OK	0x00000000	-	w=ok at_once:sel=3,base=0 after:sel=2b,base=teb END
+3	q1440.gs.mov_3.spin40ms	OK	0x00000000	-	w=ok at_once:sel=3,base=0 after:sel=0,base=0 END
+1	q1440.gs.push_pop.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=0 END
+2	q1440.gs.push_pop.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=0 END
+3	q1440.gs.push_pop.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=teb END
+1	q1440.gs.wrbase_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=teb END
+2	q1440.gs.wrbase_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=teb END
+3	q1440.gs.wrbase_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=0 END
+1	q1440.gs.wrbase_own.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=2b,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+2	q1440.gs.wrbase_own.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=2b,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+3	q1440.gs.wrbase_own.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=2b,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=other ended=1 END
+1	q1440.gs.wrbase_own.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=own after:sel=2b,base=teb END
+2	q1440.gs.wrbase_own.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=own after:sel=2b,base=teb END
+3	q1440.gs.wrbase_own.spin40ms	OK	0xC0000005	-	w=ok at_once:sel=2b,base=own after:sel=2b,base=own END
+1	q1440.handles.class64.debug_privilege.numbers	INFO	-	-	handles=50386 processes=142 of 145, own=80, System=2791
+2	q1440.handles.class64.debug_privilege.numbers	INFO	-	-	handles=50315 processes=143 of 146, own=80, System=2734
+3	q1440.handles.class64.debug_privilege.numbers	INFO	-	-	handles=49556 processes=141 of 144, own=80, System=2707
+1	q1440.handles.class64.no_debug_privilege.numbers	INFO	-	-	handles=50386 processes=142 of 145, own=80, System=2791
+2	q1440.handles.class64.no_debug_privilege.numbers	INFO	-	-	handles=50315 processes=143 of 146, own=80, System=2734
+3	q1440.handles.class64.no_debug_privilege.numbers	INFO	-	-	handles=49556 processes=141 of 144, own=80, System=2707
+1	q1440.handles.class64.restricted_token.numbers	INFO	-	-	handles=50389 processes=142 of 145, own=83, System=2791
+2	q1440.handles.class64.restricted_token.numbers	INFO	-	-	handles=50318 processes=143 of 146, own=83, System=2734
+3	q1440.handles.class64.restricted_token.numbers	INFO	-	-	handles=49559 processes=141 of 144, own=83, System=2707

@@ -1,0 +1,3 @@
+q1440.del.regedit.HKLM_HARDWARE
+q1440.del.regedit.HKLM_SOFTWARE
+q1440.del.regedit.HKLM_SOFTWARE_Classes

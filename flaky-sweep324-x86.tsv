@@ -1,0 +1,21 @@
+1	q1440.bare.msvcrt.strtol base1	OK	0x00000000	-	0 e22 h0 "" 2:<d8>2<f9>$
+2	q1440.bare.msvcrt.strtol base1	OK	0x00000000	-	0 e22 h0 "" 2:<d8>2>$
+3	q1440.bare.msvcrt.strtol base1	OK	0x00000000	-	0 e22 h0 "" 2:<d8>2<1><1>
+1	q1440.bare.msvcrt.wcstol base1	OK	0x00000000	-	0 e22 h0 "" 2:<32de><f9>
+2	q1440.bare.msvcrt.wcstol base1	OK	0x00000000	-	0 e22 h0 "" 2:<32de>>
+3	q1440.bare.msvcrt.wcstol base1	OK	0x00000000	-	0 e22 h0 "" 2:<32de><101>
+1	q1440.p3._mktemp_s ok	OK	0x00000000	-	m 0 e-1 h0 "aa07600$" | u 0 e-1 h0 "aa07600$"
+2	q1440.p3._mktemp_s ok	OK	0x00000000	-	m 0 e-1 h0 "aa05812$" | u 0 e-1 h0 "aa05812$"
+3	q1440.p3._mktemp_s ok	OK	0x00000000	-	m 0 e-1 h0 "aa01000$" | u 0 e-1 h0 "aa01000$"
+1	q1440.p3.strtok_s ok	OK	0x00000000	-	m 0 e-1 h0 "a$b$" 2:b<f2><b3>$ | u 0 e-1 h0 "a$b$" 2:b<f3><b3>$
+2	q1440.p3.strtok_s ok	OK	0x00000000	-	m 0 e-1 h0 "a$b$" 2:b<f2><9b>$ | u 0 e-1 h0 "a$b$" 2:b<f3><9b>$
+3	q1440.p3.strtok_s ok	OK	0x00000000	-	m 0 e-1 h0 "a$b$" 2:b<f2>Y$ | u 0 e-1 h0 "a$b$" 2:b<f3>Y$
+1	q1440.p3.strtol base1	OK	0x00000000	-	m 0 e22 h0 "" 2:<d8>2<b3>$ | u 0 e22 h1 "" 2:<d8>2<b3>$
+2	q1440.p3.strtol base1	OK	0x00000000	-	m 0 e22 h0 "" 2:<d8>2<9b>$ | u 0 e22 h1 "" 2:<d8>2<9b>$
+3	q1440.p3.strtol base1	OK	0x00000000	-	m 0 e22 h0 "" 2:<d8>2Y$ | u 0 e22 h1 "" 2:<d8>2Y$
+1	q1440.p3.wcstok_s ok	OK	0x00000000	-	m 0 e-1 h0 "a$b$" 2:<f264><b3> | u 0 e-1 h0 "a$b$" 2:<f364><b3>
+2	q1440.p3.wcstok_s ok	OK	0x00000000	-	m 0 e-1 h0 "a$b$" 2:<f264><9b> | u 0 e-1 h0 "a$b$" 2:<f364><9b>
+3	q1440.p3.wcstok_s ok	OK	0x00000000	-	m 0 e-1 h0 "a$b$" 2:<f264>Y | u 0 e-1 h0 "a$b$" 2:<f364>Y
+1	q1440.p3.wcstol base1	OK	0x00000000	-	m 0 e22 h0 "" 2:<32de><b3> | u 0 e22 h1 "" 2:<32de><b3>
+2	q1440.p3.wcstol base1	OK	0x00000000	-	m 0 e22 h0 "" 2:<32de><9b> | u 0 e22 h1 "" 2:<32de><9b>
+3	q1440.p3.wcstol base1	OK	0x00000000	-	m 0 e22 h0 "" 2:<32de>Y | u 0 e22 h1 "" 2:<32de>Y

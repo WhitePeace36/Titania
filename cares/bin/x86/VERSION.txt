@@ -1,0 +1,22 @@
+c-ares v1.34.9 (bc91829cce983a35ec01f5dbc05465858a3df469) + GoogleTest v1.15.2 (b514bdc898e2951020cbdca1304b75f5950d1f59), CMake Release, MSVC /MT, -A Win32, static c-ares (threads on), static gtest/gmock
+
+Dump of file out\cares\bin\x86\arestest.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    WS2_32.dll
+    ADVAPI32.dll
+    IPHLPAPI.DLL
+    KERNEL32.dll
+
+  Summary
+
+       27000 .data
+        1000 .fptable
+       73000 .rdata
+       2B000 .reloc
+        1000 .rsrc
+      2BF000 .text
+

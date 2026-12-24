@@ -1,0 +1,122 @@
+#oracle v2 suite=q1440queue ptr=8 groups=6
+q1440.wheel.120	OK	0	kept	focused=1 020A(780000,00000000) 0113(1,00000000)
+q1440.wheel.120,120	OK	0	kept	focused=1 020A(F00000,00000000) 0113(1,00000000)
+q1440.wheel.120_five_times	OK	0	kept	focused=1 020A(2580000,00000000) 0113(1,00000000)
+q1440.wheel.120,-120	OK	0	kept	focused=1 020A(0,00000000) 0113(1,00000000)
+q1440.wheel.120,-120,120	OK	0	kept	focused=1 020A(780000,00000000) 0113(1,00000000)
+q1440.wheel.40,40,40	OK	0	kept	focused=1 020A(780000,00000000) 0113(1,00000000)
+q1440.wheel.120,move,120	OK	0	kept	focused=1 020A(F00000,00000000) 0200(0,00000000) 0113(1,00000000)
+q1440.wheel.120,move,-120	OK	0	kept	focused=1 020A(0,00000000) 0200(0,00000000) 0113(1,00000000)
+q1440.wheel.120,button,120	OK	0	kept	focused=1 020A(780000,00000000) 0201(1,00000000) 0202(0,00000000) 020A(780000,00000000) 0113(1,00000000)
+q1440.wheel.120,posted_message,120	OK	0	kept	focused=1 8000(7,00000007) 020A(F00000,00000000) 0113(1,00000000)
+q1440.wheel.120,horizontal,120	OK	0	kept	focused=1 020A(780000,00000000) 020E(780000,00000000) 020A(780000,00000000) 0113(1,00000000)
+q1440.wheel.horizontal,horizontal	OK	0	kept	focused=1 020E(F00000,00000000)
+q1440.wheel.120,30_ms,120	OK	0	kept	focused=1 020A(F00000,00000000) 0113(1,00000000)
+q1440.wheel.move,120,move,120,move	OK	0	kept	focused=1 020A(F00000,00000000) 0200(0,00000000) 0113(1,00000000)
+q1440.wheel.120_400_times	OK	0	kept	focused=1 020A(BB800000,00000000) 0113(1,00000000)
+q1440.wheel.end	INFO	-	-	starts=16
+q1440.repeat.5_downs	OK	0	kept	focused=1 0100(41,00000005) 0102(61,00000005) 0060(80000006,00000000) 0113(1,00000000)
+q1440.repeat.5_downs.one_call	OK	0	kept	focused=1 0100(41,00000005) 0102(61,00000005) 0060(80000006,00000000) 0113(1,00000000)
+q1440.repeat.5_downs.30_ms_between	OK	0	kept	focused=1 0100(41,00000005) 0102(61,00000005) 0060(80000006,00000000) 0113(1,00000000)
+q1440.repeat.5_downs_and_an_up	OK	0	kept	focused=1 0100(41,00000005) 0102(61,00000005) 0101(41,C0000001)
+q1440.repeat.2_downs.another_key.3_downs	OK	0	kept	focused=1 0100(41,00000002) 0102(61,00000002) 0100(42,00000001) 0102(62,00000001) 0101(42,C0000001) 0100(41,40000003) 0102(61,40000003) 0060(80000006,00000000) 0113(1,00000000)
+q1440.repeat.2_downs.mouse_button.3_downs	OK	0	kept	focused=1 0100(41,00000002) 0102(61,00000002) 0201(1,00000000) 0202(0,00000000) 0100(41,40000003) 0102(61,40000003) 0060(80000006,00000000) 0113(1,00000000)
+q1440.repeat.2_downs.mouse_move.3_downs	OK	0	kept	focused=1 0100(41,00000005) 0102(61,00000005) 0200(0,00000000) 0060(80000006,00000000) 0113(1,00000000)
+q1440.repeat.2_downs.posted_message.3_downs	OK	0	kept	focused=1 8000(7,00000007) 0100(41,00000005) 0102(61,00000005) 0060(80000006,00000000) 0113(1,00000000)
+q1440.repeat.2_downs.posted_WM_KEYDOWN.3_downs	OK	0	kept	focused=1 0100(41,001E0001) 0102(61,001E0001) 0100(41,00000005) 0102(61,00000005) 0060(80000006,00000000) 0113(1,00000000)
+q1440.repeat.5_downs.WM_INPUT_asked_for	OK	0	kept	focused=1 RegisterRawInputDevices(keyboard)=1 WM_INPUT 0100(41,00000001) 0102(61,00000001) WM_INPUT 0100(41,40000001) 0102(61,40000001) WM_INPUT 0100(41,40000001) 0102(61,40000001) WM_INPUT 0100(41,40000001) 0102(61,40000001) WM_INPUT 0100(41,40000001) 0102(61,40000001) 0060(80000006,00000000) 0113(1,00000000)
+q1440.repeat.3_downs_with_ups	OK	0	kept	focused=1 0100(41,00000001) 0102(61,00000001) 0101(41,C0000001) 0100(41,00000001) 0102(61,00000001) 0101(41,C0000001) 0100(41,00000001) 0102(61,00000001) 0101(41,C0000001) 0060(80000006,00000000) 0113(1,00000000)
+q1440.repeat.2_downs.read.3_downs	OK	0	kept	focused=1 0100(41,00000002) 0102(61,00000002) 0060(80000006,00000000) 0113(1,00000000) | 0060(80000001,00000000) 0100(41,40000003) 0102(61,40000003)
+q1440.repeat.5_downs.scan_code_set	OK	0	kept	focused=1 0100(41,001E0005) 0102(61,001E0005)
+q1440.repeat.5_downs_of_an_extended_key	OK	0	kept	focused=1 0100(27,014D0005)
+q1440.repeat.5_downs_with_ALT	OK	0	kept	focused=1 0104(12,20000001) 0104(41,201E0005) 0105(41,E0000001) 0101(12,C0000001) 0060(80000006,00000000) 0113(1,00000000)
+q1440.repeat.3_downs.PM_NOREMOVE.2_downs	OK	0	kept	focused=1 0100(41,00000005) 0102(61,00000005) 0060(80000006,00000000) 0113(1,00000000)
+q1440.repeat.end	INFO	-	-	starts=17
+q1440.raw.100_moves_of_1.a_call_for_each	OK	0	kept	focused=1 RegisterRawInputDevices(mouse)=1 sent=100 WM_INPUT=100 without_data=0 sum_of_lLastX=100 first=1 last=1 largest=1 not_1=0 WM_MOUSEMOVE=1
+q1440.raw.9000_moves_of_1.a_call_for_each	OK	0	kept	focused=1 RegisterRawInputDevices(mouse)=1 sent=9000 WM_INPUT=9000 without_data=0 sum_of_lLastX=9000 first=1 last=1 largest=1 not_1=0 WM_MOUSEMOVE=0
+q1440.raw.10000_moves_of_1.a_call_for_each	OK	0	kept	focused=1 RegisterRawInputDevices(mouse)=1 sent=10000 WM_INPUT=9987 without_data=0 sum_of_lLastX=9987 first=1 last=1 largest=1 not_1=0 WM_MOUSEMOVE=0
+q1440.raw.10001_moves_of_1.a_call_for_each	OK	0	kept	focused=1 RegisterRawInputDevices(mouse)=1 sent=10001 WM_INPUT=9987 without_data=0 sum_of_lLastX=9987 first=1 last=1 largest=1 not_1=0 WM_MOUSEMOVE=0
+q1440.raw.12000_moves_of_1.a_call_for_each	OK	0	kept	focused=1 RegisterRawInputDevices(mouse)=1 sent=12000 WM_INPUT=9988 without_data=0 sum_of_lLastX=9988 first=1 last=1 largest=1 not_1=0 WM_MOUSEMOVE=0
+q1440.raw.25000_moves_of_1.a_call_for_each	OK	0	kept	focused=1 RegisterRawInputDevices(mouse)=1 sent=25000 WM_INPUT=9987 without_data=0 sum_of_lLastX=9987 first=1 last=1 largest=1 not_1=0 WM_MOUSEMOVE=0
+q1440.raw.100_moves_of_1.one_call	OK	0	kept	focused=1 RegisterRawInputDevices(mouse)=1 sent=100 WM_INPUT=100 without_data=0 sum_of_lLastX=100 first=1 last=1 largest=1 not_1=0 WM_MOUSEMOVE=1
+q1440.raw.9000_moves_of_1.one_call	OK	0	kept	focused=1 RegisterRawInputDevices(mouse)=1 sent=9000 WM_INPUT=9000 without_data=0 sum_of_lLastX=9000 first=1 last=1 largest=1 not_1=0 WM_MOUSEMOVE=0
+q1440.raw.10000_moves_of_1.one_call	OK	0	kept	focused=1 RegisterRawInputDevices(mouse)=1 sent=10000 WM_INPUT=9987 without_data=0 sum_of_lLastX=9987 first=1 last=1 largest=1 not_1=0 WM_MOUSEMOVE=0
+q1440.raw.10001_moves_of_1.one_call	OK	0	kept	focused=1 RegisterRawInputDevices(mouse)=1 sent=10001 WM_INPUT=9987 without_data=0 sum_of_lLastX=9987 first=1 last=1 largest=1 not_1=0 WM_MOUSEMOVE=0
+q1440.raw.12000_moves_of_1.one_call	OK	0	kept	focused=1 RegisterRawInputDevices(mouse)=1 sent=12000 WM_INPUT=9987 without_data=0 sum_of_lLastX=9987 first=1 last=1 largest=1 not_1=0 WM_MOUSEMOVE=0
+q1440.raw.25000_moves_of_1.one_call	OK	0	kept	focused=1 RegisterRawInputDevices(mouse)=1 sent=25000 WM_INPUT=9987 without_data=0 sum_of_lLastX=9987 first=1 last=1 largest=1 not_1=0 WM_MOUSEMOVE=0
+q1440.raw.end	INFO	-	-	starts=13
+q1440.lost.a_move_then_10000_key_events	OK	0	kept	focused=1 sent=10000 GetAsyncKeyState(B)=0000 moves=1 downs=5000 ups=4999 others=2 first=0200(0) last=0113(1)
+q1440.lost.a_move_then_9998_key_events	OK	0	kept	focused=1 sent=9998 GetAsyncKeyState(B)=0000 moves=1 downs=4999 ups=4999 others=2 first=0200(0) last=0113(1)
+q1440.lost.a_move_then_12000_key_events	OK	0	kept	focused=1 sent=12000 GetAsyncKeyState(B)=0000 moves=1 downs=5000 ups=4999 others=2 first=0200(0) last=0113(1)
+q1440.lost.a_button_then_12000_key_events	OK	0	kept	focused=1 sent=12000 GetAsyncKeyState(B)=0000 moves=0 downs=4999 ups=4999 others=4 first=0201(1) last=0113(1)
+q1440.lost.B_held_while_A_goes_down_and_up_12000_times	OK	0	kept	focused=1 sent=24000 GetAsyncKeyState(B)=0000 GetKeyState(B)_before_reading=0000 B_down=1 B_up=0 A=9999 others=2 GetKeyState(B)=FF81 GetKeyState(A)=FF80
+q1440.lost.B_held_while_A_goes_down_and_up_4000_times	OK	0	kept	focused=1 sent=8000 GetAsyncKeyState(B)=0000 GetKeyState(B)_before_reading=0000 B_down=1 B_up=1 A=8000 others=2 GetKeyState(B)=0001 GetKeyState(A)=0000
+q1440.lost.12000_events_of_A_then_Z	OK	0	kept	focused=1 sent=12000 GetAsyncKeyState(B)=0000 moves=0 downs=5000 ups=5000 others=0 first=0100(41) last=0101(41)
+q1440.lost.end	INFO	-	-	starts=8
+q1440.high.SendMessageCallbackW.1FFFF	OK	1	kept	came_back=1 callback=1 arrived: procedure:0001FFFF(1440,99)
+q1440.high.SendMessageCallbackW.20000	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.SendMessageCallbackW.80000400	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.SendMessageCallbackA.1FFFF	OK	1	kept	came_back=1 callback=1 arrived: procedure:0001FFFF(1440,99)
+q1440.high.SendMessageCallbackA.20000	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.SendMessageCallbackA.80000400	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.SendMessageTimeoutW.1FFFF	OK	1	kept	came_back=1 callback=0 result=77 arrived: procedure:0001FFFF(1440,99)
+q1440.high.SendMessageTimeoutW.20000	OK	0	kept	came_back=1 callback=0 arrived: nothing
+q1440.high.SendMessageTimeoutW.80000400	OK	0	kept	came_back=1 callback=0 arrived: nothing
+q1440.high.SendMessageTimeoutA.1FFFF	OK	1	kept	came_back=1 callback=0 result=77 arrived: procedure:0001FFFF(1440,99)
+q1440.high.SendMessageTimeoutA.20000	OK	0	kept	came_back=1 callback=0 arrived: nothing
+q1440.high.SendMessageTimeoutA.80000400	OK	0	kept	came_back=1 callback=0 arrived: nothing
+q1440.high.SendNotifyMessageA.1FFFF	OK	1	kept	came_back=1 callback=0 arrived: procedure:0001FFFF(1440,99)
+q1440.high.SendNotifyMessageA.20000	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.SendNotifyMessageA.80000400	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.BroadcastSystemMessageW.POSTMESSAGE.1FFFF	OK	1	5	came_back=1 callback=0 arrived: queue:0001FFFF procedure:0001FFFF(1440,99) queue:0001FFFF
+q1440.high.BroadcastSystemMessageW.POSTMESSAGE.20000	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.BroadcastSystemMessageW.POSTMESSAGE.80000400	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.BroadcastSystemMessageA.POSTMESSAGE.1FFFF	OK	1	5	came_back=1 callback=0 arrived: queue:0001FFFF procedure:0001FFFF(1440,99) queue:0001FFFF
+q1440.high.BroadcastSystemMessageA.POSTMESSAGE.20000	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.BroadcastSystemMessageA.POSTMESSAGE.80000400	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.BroadcastSystemMessageW.sent.1FFFF	OK	32	5	came_back=1 callback=0 arrived: procedure:0001FFFF(1440,99)
+q1440.high.BroadcastSystemMessageW.sent.20000	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.BroadcastSystemMessageW.sent.80000400	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.PostMessageW.1FFFF	OK	1	kept	came_back=1 callback=0 arrived: queue:0001FFFF procedure:0001FFFF(1440,99)
+q1440.high.PostMessageW.20000	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.PostMessageW.80000400	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.SendMessageW.1FFFF	OK	119	kept	came_back=1 callback=0 arrived: procedure:0001FFFF(1440,99)
+q1440.high.SendMessageW.20000	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.SendMessageW.80000400	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.SendMessageCallbackW.HWND_BROADCAST.1FFFF	OK	1	5	came_back=1 callback=90 arrived: procedure:0001FFFF(1440,99)
+q1440.high.SendMessageCallbackW.HWND_BROADCAST.20000	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.SendMessageCallbackA.HWND_BROADCAST.1FFFF	OK	1	5	came_back=1 callback=90 arrived: procedure:0001FFFF(1440,99)
+q1440.high.SendMessageCallbackA.HWND_BROADCAST.20000	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.SendMessageTimeoutW.HWND_BROADCAST.1FFFF	OK	1	5	came_back=1 callback=0 result=0 arrived: procedure:0001FFFF(1440,99)
+q1440.high.SendMessageTimeoutW.HWND_BROADCAST.20000	OK	0	kept	came_back=1 callback=0 arrived: nothing
+q1440.high.SendMessageTimeoutA.HWND_BROADCAST.1FFFF	OK	1	5	came_back=1 callback=0 result=0 arrived: procedure:0001FFFF(1440,99)
+q1440.high.SendMessageTimeoutA.HWND_BROADCAST.20000	OK	0	kept	came_back=1 callback=0 arrived: nothing
+q1440.high.SendNotifyMessageA.HWND_BROADCAST.1FFFF	OK	1	5	came_back=1 callback=0 arrived: procedure:0001FFFF(1440,99)
+q1440.high.SendNotifyMessageA.HWND_BROADCAST.20000	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.BroadcastSystemMessageW.POSTMESSAGE.HWND_BROADCAST.1FFFF	SKIP:has_no_window	-	-	-
+q1440.high.BroadcastSystemMessageW.POSTMESSAGE.HWND_BROADCAST.20000	SKIP:has_no_window	-	-	-
+q1440.high.BroadcastSystemMessageA.POSTMESSAGE.HWND_BROADCAST.1FFFF	SKIP:has_no_window	-	-	-
+q1440.high.BroadcastSystemMessageA.POSTMESSAGE.HWND_BROADCAST.20000	SKIP:has_no_window	-	-	-
+q1440.high.BroadcastSystemMessageW.sent.HWND_BROADCAST.1FFFF	SKIP:has_no_window	-	-	-
+q1440.high.BroadcastSystemMessageW.sent.HWND_BROADCAST.20000	SKIP:has_no_window	-	-	-
+q1440.high.PostMessageW.HWND_BROADCAST.1FFFF	OK	1	5	came_back=1 callback=0 arrived: queue:0001FFFF procedure:0001FFFF(1440,99)
+q1440.high.PostMessageW.HWND_BROADCAST.20000	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.SendMessageW.HWND_BROADCAST.1FFFF	OK	1	5	came_back=1 callback=0 arrived: procedure:0001FFFF(1440,99)
+q1440.high.SendMessageW.HWND_BROADCAST.20000	OK	0	87	came_back=1 callback=0 arrived: nothing
+q1440.high.DispatchMessageA.1FFFF	OK	119	kept	arrived: procedure:0001FFFF(1440,99)
+q1440.high.DispatchMessageW.1FFFF	OK	119	kept	arrived: procedure:0001FFFF(1440,99)
+q1440.high.PostThreadMessageA.1FFFF	OK	1	kept	arrived: queue:0001FFFF
+q1440.high.DispatchMessageA.20000	OK	0	87	arrived: nothing
+q1440.high.DispatchMessageW.20000	OK	0	87	arrived: nothing
+q1440.high.PostThreadMessageA.20000	OK	0	87	arrived: nothing
+q1440.high.DispatchMessageA.80000400	OK	0	87	arrived: nothing
+q1440.high.DispatchMessageW.80000400	OK	0	87	arrived: nothing
+q1440.high.PostThreadMessageA.80000400	OK	0	87	arrived: nothing
+q1440.high.end	INFO	-	-	starts=1
+q1440.filter.timer_due.nothing_waits	OK	0	kept	focused=1 asking GetMessage=1 message=0113 id=1 came_back order:
+q1440.filter.timer_due.100_posted	OK	0	kept	focused=1 posts_taken=100 asking GetMessage=1 message=0113 id=7 came_back order: 8000*100
+q1440.filter.timer_due.10000_posted	OK	0	kept	focused=1 posts_taken=10000 asking DID_NOT_COME_BACK_in_2.5_s
+q1440.filter.timer_not_due_yet.10000_posted	OK	0	kept	focused=1 posts_taken=10000 asking DID_NOT_COME_BACK_in_2.5_s
+q1440.filter.paint.10000_posted	OK	0	kept	focused=1 posts_taken=10000 GetMessage=1 message=000F came_back order: 8000*10000 0113*1
+q1440.filter.timer_due.10000_posted.and_one_more_try	OK	0	kept	focused=1 posts_taken=10000 post_10001=0/1816 asking DID_NOT_COME_BACK_in_2.5_s
+q1440.filter.end	INFO	-	-	starts=7

@@ -1,0 +1,103 @@
+#oracle v2 suite=q1440cert ptr=8 groups=5
+q1440.cert_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.cert_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.cert_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.cert_env.end	INFO	-	-	starts=1
+q1440.chain.certificate_not_distrusted.normal.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=0; first_chain=not_asked; CertOpenStore(Disallowed)=opened,it_is_missing; chain=TRUE status=00000020 policy=800B0109
+q1440.chain.certificate_not_distrusted.normal.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=0; first_chain=TRUE status=00000020 policy=800B0109; CertOpenStore(Disallowed)=opened,it_is_missing; chain=TRUE status=00000020 policy=800B0109
+q1440.chain.certificate_not_distrusted.Disallowed_denied.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=not_asked; CertOpenStore(Disallowed)=NULL/00000005; chain=FALSE/00000002
+q1440.chain.certificate_not_distrusted.Disallowed_denied.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=TRUE status=00000020 policy=800B0109; CertOpenStore(Disallowed)=NULL/00000005; chain=TRUE status=00000020 policy=800B0109
+q1440.chain.certificate_not_distrusted.Disallowed_Certificates_denied.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=not_asked; CertOpenStore(Disallowed)=NULL/00000005; chain=FALSE/00000002
+q1440.chain.certificate_not_distrusted.Disallowed_Certificates_denied.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=TRUE status=00000020 policy=800B0109; CertOpenStore(Disallowed)=NULL/00000005; chain=TRUE status=00000020 policy=800B0109
+q1440.chain.certificate_not_distrusted.the_one_certificate_denied.first_chain	OK	1	kept	(impersonation) deny=2 key_reads=2; first_chain=not_asked; CertOpenStore(Disallowed)=opened,it_is_missing; chain=TRUE status=00000020 policy=800B0109
+q1440.chain.certificate_not_distrusted.the_one_certificate_denied.second_chain_in_the_process	OK	1	kept	(impersonation) deny=2 key_reads=2; first_chain=TRUE status=00000020 policy=800B0109; CertOpenStore(Disallowed)=opened,it_is_missing; chain=TRUE status=00000020 policy=800B0109
+q1440.chain.certificate_not_distrusted.SystemCertificates_denied.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=not_asked; CertOpenStore(Disallowed)=opened,it_is_missing; chain=TRUE status=00000020 policy=800B0109
+q1440.chain.certificate_not_distrusted.SystemCertificates_denied.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=TRUE status=00000020 policy=800B0109; CertOpenStore(Disallowed)=opened,it_is_missing; chain=TRUE status=00000020 policy=800B0109
+q1440.chain.certificate_not_distrusted.identification_level.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=0; first_chain=not_asked; CertOpenStore(Disallowed)=NULL/00000005; chain=FALSE/00000005
+q1440.chain.certificate_not_distrusted.identification_level.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=0; first_chain=TRUE status=00000020 policy=800B0109; CertOpenStore(Disallowed)=NULL/00000005; chain=FALSE/00000005
+q1440.chain.certificate_not_distrusted.anonymous.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=0; first_chain=not_asked; CertOpenStore(Disallowed)=NULL/00000005; chain=FALSE/00000005
+q1440.chain.certificate_not_distrusted.anonymous.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=0; first_chain=TRUE status=00000020 policy=800B0109; CertOpenStore(Disallowed)=NULL/00000005; chain=FALSE/00000005
+q1440.chain.certificate_not_distrusted.as_SYSTEM.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=0; first_chain=not_asked; CertOpenStore(Disallowed)=opened,it_is_missing; chain=TRUE status=00000020 policy=800B0109
+q1440.chain.certificate_not_distrusted.as_SYSTEM.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=0; first_chain=TRUE status=00000020 policy=800B0109; CertOpenStore(Disallowed)=opened,it_is_missing; chain=TRUE status=00000020 policy=800B0109
+q1440.chain.certificate_not_distrusted.Root_denied.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=not_asked; CertOpenStore(Disallowed)=opened,it_is_missing; chain=FALSE/00000002
+q1440.chain.certificate_not_distrusted.Root_denied.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=TRUE status=00000020 policy=800B0109; CertOpenStore(Disallowed)=opened,it_is_missing; chain=TRUE status=00000020 policy=800B0109
+q1440.chain.certificate_in_CurrentUser_Disallowed.normal.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=0; first_chain=not_asked; CertOpenStore(Disallowed)=opened,it_is_there; chain=TRUE status=04000024 policy=80092010
+q1440.chain.certificate_in_CurrentUser_Disallowed.normal.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=0; first_chain=TRUE status=04000024 policy=80092010; CertOpenStore(Disallowed)=opened,it_is_there; chain=TRUE status=04000024 policy=80092010
+q1440.chain.certificate_in_CurrentUser_Disallowed.Disallowed_denied.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=not_asked; CertOpenStore(Disallowed)=NULL/00000005; chain=FALSE/00000002
+q1440.chain.certificate_in_CurrentUser_Disallowed.Disallowed_denied.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=TRUE status=04000024 policy=80092010; CertOpenStore(Disallowed)=NULL/00000005; chain=TRUE status=04000024 policy=80092010
+q1440.chain.certificate_in_CurrentUser_Disallowed.Disallowed_Certificates_denied.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=not_asked; CertOpenStore(Disallowed)=NULL/00000005; chain=FALSE/00000002
+q1440.chain.certificate_in_CurrentUser_Disallowed.Disallowed_Certificates_denied.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=TRUE status=04000024 policy=80092010; CertOpenStore(Disallowed)=NULL/00000005; chain=TRUE status=04000024 policy=80092010
+q1440.chain.certificate_in_CurrentUser_Disallowed.the_one_certificate_denied.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=not_asked; CertOpenStore(Disallowed)=opened,it_is_missing; chain=TRUE status=00000020 policy=800B0109
+q1440.chain.certificate_in_CurrentUser_Disallowed.the_one_certificate_denied.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=TRUE status=04000024 policy=80092010; CertOpenStore(Disallowed)=opened,it_is_missing; chain=TRUE status=04000024 policy=80092010
+q1440.chain.certificate_in_CurrentUser_Disallowed.SystemCertificates_denied.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=not_asked; CertOpenStore(Disallowed)=opened,it_is_there; chain=TRUE status=04000024 policy=80092010
+q1440.chain.certificate_in_CurrentUser_Disallowed.SystemCertificates_denied.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=TRUE status=04000024 policy=80092010; CertOpenStore(Disallowed)=opened,it_is_there; chain=TRUE status=04000024 policy=80092010
+q1440.chain.certificate_in_CurrentUser_Disallowed.identification_level.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=0; first_chain=not_asked; CertOpenStore(Disallowed)=NULL/00000005; chain=FALSE/00000005
+q1440.chain.certificate_in_CurrentUser_Disallowed.identification_level.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=0; first_chain=TRUE status=04000024 policy=80092010; CertOpenStore(Disallowed)=NULL/00000005; chain=FALSE/00000005
+q1440.chain.certificate_in_CurrentUser_Disallowed.anonymous.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=0; first_chain=not_asked; CertOpenStore(Disallowed)=NULL/00000005; chain=FALSE/00000005
+q1440.chain.certificate_in_CurrentUser_Disallowed.anonymous.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=0; first_chain=TRUE status=04000024 policy=80092010; CertOpenStore(Disallowed)=NULL/00000005; chain=FALSE/00000005
+q1440.chain.certificate_in_CurrentUser_Disallowed.as_SYSTEM.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=0; first_chain=not_asked; CertOpenStore(Disallowed)=opened,it_is_missing; chain=TRUE status=00000020 policy=800B0109
+q1440.chain.certificate_in_CurrentUser_Disallowed.as_SYSTEM.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=0; first_chain=TRUE status=04000024 policy=80092010; CertOpenStore(Disallowed)=opened,it_is_missing; chain=TRUE status=00000020 policy=800B0109
+q1440.chain.certificate_in_CurrentUser_Disallowed.Root_denied.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=not_asked; CertOpenStore(Disallowed)=opened,it_is_there; chain=FALSE/00000002
+q1440.chain.certificate_in_CurrentUser_Disallowed.Root_denied.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=TRUE status=04000024 policy=80092010; CertOpenStore(Disallowed)=opened,it_is_there; chain=TRUE status=04000024 policy=80092010
+q1440.chain.end	INFO	-	-	starts=37
+q1440.store.CertOpenStore.key_denied.no_flag	OK	0	5	certificates=-1 of 3
+q1440.store.CertOpenStore.key_denied.READONLY	OK	0	5	certificates=-1 of 3
+q1440.store.CertOpenStore.key_denied.OPEN_EXISTING	OK	0	5	certificates=-1 of 3
+q1440.store.CertOpenStore.Certificates_denied.no_flag	OK	0	5	certificates=-1 of 3
+q1440.store.CertOpenStore.Certificates_denied.READONLY	OK	0	5	certificates=-1 of 3
+q1440.store.CertOpenStore.Certificates_denied.OPEN_EXISTING	OK	0	5	certificates=-1 of 3
+q1440.store.CertOpenStore.one_certificate_denied.no_flag	OK	1	2	certificates=2 of 3
+q1440.store.CertOpenStore.one_certificate_denied.READONLY	OK	1	2	certificates=2 of 3
+q1440.store.CertOpenStore.one_certificate_denied.OPEN_EXISTING	OK	1	2	certificates=2 of 3
+q1440.store.CertOpenStore.identification_level.no_flag	OK	0	5	certificates=-1 of 3
+q1440.store.CertOpenStore.identification_level.READONLY	OK	0	5	certificates=-1 of 3
+q1440.store.CertOpenStore.identification_level.OPEN_EXISTING	OK	0	5	certificates=-1 of 3
+q1440.store.CertOpenStore.key_missing.no_flag	OK	1	2	certificates=0 of 3
+q1440.store.CertOpenStore.key_missing.READONLY	OK	1	2	certificates=0 of 3
+q1440.store.CertOpenStore.key_missing.OPEN_EXISTING	OK	0	2	certificates=-1 of 3
+q1440.store.CertOpenStore.one_blob_is_rubbish.no_flag	OK	1	2	certificates=2 of 3
+q1440.store.CertOpenStore.one_blob_is_rubbish.READONLY	OK	1	2	certificates=2 of 3
+q1440.store.CertOpenStore.one_blob_is_rubbish.OPEN_EXISTING	OK	1	2	certificates=2 of 3
+q1440.store.CertOpenStore.one_blob_value_missing.no_flag	OK	1	2	certificates=2 of 3
+q1440.store.CertOpenStore.one_blob_value_missing.READONLY	OK	1	2	certificates=2 of 3
+q1440.store.CertOpenStore.one_blob_value_missing.OPEN_EXISTING	OK	1	2	certificates=2 of 3
+q1440.store.CertOpenStore.key_read_only.no_flag	OK	0	5	certificates=-1 of 3
+q1440.store.CertOpenStore.key_read_only.READONLY	OK	1	2	certificates=3 of 3
+q1440.store.CertOpenStore.key_read_only.OPEN_EXISTING	OK	1	2	certificates=3 of 3
+q1440.store.CERT_STORE_CTRL_RESYNC.nothing_changed	OK	1	2148081668	certificates: before=3 after=3; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=0
+q1440.store.CERT_STORE_CTRL_RESYNC.one_added	OK	1	2148081668	certificates: before=3 after=4; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=0
+q1440.store.CERT_STORE_CTRL_RESYNC.one_deleted	OK	1	2148081668	certificates: before=3 after=2; the_held_one: new_pointer; another_one: gone; new_property_visible=0
+q1440.store.CERT_STORE_CTRL_RESYNC.one_deleted_that_is_held	OK	1	2148081668	certificates: before=3 after=2; the_held_one: gone; another_one: new_pointer; new_property_visible=0
+q1440.store.CERT_STORE_CTRL_RESYNC.a_property_changed	OK	1	2148081668	certificates: before=3 after=3; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=1
+q1440.store.CERT_STORE_CTRL_RESYNC.key_denied	OK	1	2148081668	certificates: before=3 after=3; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=0
+q1440.store.CERT_STORE_CTRL_RESYNC.Certificates_denied	OK	0	5	certificates: before=3 after=3; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=0
+q1440.store.CERT_STORE_CTRL_RESYNC.one_certificate_denied	OK	1	2148081668	certificates: before=3 after=2; the_held_one: gone; another_one: new_pointer; new_property_visible=0
+q1440.store.CERT_STORE_CTRL_RESYNC.key_deleted	OK	1	2148081668	certificates: before=3 after=0; the_held_one: gone; another_one: gone; new_property_visible=0
+q1440.store.CERT_STORE_CTRL_RESYNC.identification_level	OK	0	5	certificates: before=3 after=3; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=0
+q1440.store.open_store.add.key_deleted	OK	0	1018	in_the_open_store=3 key_afterwards=2 in_a_new_store=0
+q1440.store.open_store.add.Certificates_denied	OK	0	5	in_the_open_store=3 key_afterwards=0 in_a_new_store=3
+q1440.store.open_store.add.key_read_only	OK	0	5	in_the_open_store=3 key_afterwards=0 in_a_new_store=3
+q1440.store.open_store.delete.key_deleted	OK	0	1018	in_the_open_store=3 key_afterwards=2 in_a_new_store=0
+q1440.store.open_store.delete.key_denied	OK	1	kept	in_the_open_store=2 key_afterwards=0 in_a_new_store=2
+q1440.store.open_store.set_property.key_deleted	OK	0	1018	in_the_open_store=3 key_afterwards=2 in_a_new_store=0
+q1440.store.open_store.CertCloseStore.key_deleted	OK	1	kept	in_the_open_store=-1 key_afterwards=2 in_a_new_store=0
+q1440.store.end	INFO	-	-	starts=11
+q1440.commit.FILE.GENERIC_WRITE_only.open	OK	0	5	commit=-1/0 CertCloseStore=-1/0 file_grew=0
+q1440.commit.FILE.GENERIC_READ_only.commit	OK	0	5	commit=-1/0 CertCloseStore=-1/0 file_grew=0
+q1440.commit.FILE.read_write.commit	OK	1	0	commit=1/80092004 CertCloseStore=1/DEADBEEF file_grew=1
+q1440.commit.collection.one_member_cannot_be_written	OK	1	kept	commit=1/80092004 CertCloseStore=1/DEADBEEF the_member_that_can_be_written_grew=1
+q1440.commit.collection.the_first_member_cannot_be_written	OK	1	kept	commit=1/DEADBEEF CertCloseStore=1/DEADBEEF file_grew=0
+q1440.commit.FILENAME.read_only_file.commit	OK	1	0	commit=1/80092004 CertCloseStore=1/DEADBEEF file_grew=1
+q1440.commit.FILENAME.held_share_0.commit	OK	1	0	commit=1/80092004 CertCloseStore=1/DEADBEEF file_grew=1
+q1440.commit.FILENAME.held_share_read.commit	OK	1	0	commit=1/80092004 CertCloseStore=1/DEADBEEF file_grew=1
+q1440.commit.FILE.GENERIC_WRITE_only.open_with_CREATE_NEW	OK	0	5	commit=-1/0 CertCloseStore=-1/0 file_grew=0
+q1440.commit.end	INFO	-	-	starts=1
+q1440.msg.encode.first_piece.callback_returns_TRUE	OK	1	kept	raised=00000000 thread_exit=0 calls=2; the_rest_of_the_message=1/0 calls=4 bytes=4149 final=1; CryptMsgClose=1/0
+q1440.msg.encode.first_piece.callback_raises	OK	0	3758101044	raised=00000000 thread_exit=0 calls=1; the_rest_of_the_message=1/0 calls=4 bytes=2200 final=1; CryptMsgClose=1/0
+q1440.msg.encode.first_piece.callback_calls_ExitThread	OK	-1	0	raised=00000000 thread_exit=5 calls=1; the_rest_of_the_message=does_not_come_back calls=1 bytes=51 final=0; CryptMsgClose=-
+q1440.msg.encode.first_piece.callback_returns_FALSE	OK	0	4321	raised=00000000 thread_exit=0 calls=1; the_rest_of_the_message=1/0 calls=4 bytes=2200 final=1; CryptMsgClose=1/0
+q1440.msg.decode.first_piece.callback_returns_TRUE	OK	1	0	raised=00000000 thread_exit=0 calls=1; the_rest_of_the_message=1/0 calls=3 bytes=4096 final=1; CryptMsgClose=1/0
+q1440.msg.decode.first_piece.callback_raises	OK	0	3758101044	raised=00000000 thread_exit=0 calls=1; the_rest_of_the_message=1/0 calls=3 bytes=4096 final=1; CryptMsgClose=1/0
+q1440.msg.decode.first_piece.callback_calls_ExitThread	OK	-1	0	raised=00000000 thread_exit=5 calls=1; the_rest_of_the_message=does_not_come_back calls=1 bytes=1949 final=0; CryptMsgClose=-
+q1440.msg.decode.first_piece.callback_returns_FALSE	OK	0	4321	raised=00000000 thread_exit=0 calls=1; the_rest_of_the_message=1/0 calls=3 bytes=4096 final=1; CryptMsgClose=1/0
+q1440.msg.end	INFO	-	-	starts=9

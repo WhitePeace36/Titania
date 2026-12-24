@@ -1,0 +1,6 @@
+1	q1440.threads.capture.B_attached_to_A	OK	0x00000000	-	A: move(51,51) down(51,51) move(71,71) up(71,71) move(71,71) move(71,71) | B: capturechanged(0,0)
+2	q1440.threads.capture.B_attached_to_A	OK	0x00000000	-	A: move(51,51) down(51,51) move(70,70) move(71,71) up(71,71) move(71,71) | B: capturechanged(0,0)
+3	q1440.threads.capture.B_attached_to_A	OK	0x00000000	-	A: move(51,51) down(51,51) move(71,71) up(71,71) move(71,71) move(71,71) | B: capturechanged(0,0)
+1	q1440.threads.capture.two_threads	OK	0x00000000	-	A: move(51,51) down(51,51) move(71,71) up(71,71) move(71,71) move(71,71) | B: capturechanged(0,0)
+2	q1440.threads.capture.two_threads	OK	0x00000000	-	A: move(51,51) down(51,51) move(71,71) up(71,71) move(71,71) move(71,71) | B: capturechanged(0,0)
+3	q1440.threads.capture.two_threads	OK	0x00000000	-	A: move(51,51) down(51,51) move(71,71) up(71,71) move(71,71) | B: capturechanged(0,0)

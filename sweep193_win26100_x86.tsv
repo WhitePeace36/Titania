@@ -1,0 +1,487 @@
+#oracle v2 suite=q1440mutex ptr=4 groups=4
+q1440.tpwait.SetThreadpoolWait.mutex_free	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.mutex_free	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.mutex_free	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.mutex_free	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.mutex_free	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.mutex_owned_by_the_caller	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.mutex_owned_by_the_caller	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.mutex_owned_by_the_caller	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.mutex_owned_by_the_caller	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.mutex_owned_by_the_caller	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.mutex_owned_by_another_thread	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.mutex_owned_by_another_thread	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.mutex_owned_by_another_thread	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.mutex_owned_by_another_thread	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.mutex_owned_by_another_thread	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.mutex_abandoned	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.mutex_abandoned	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.mutex_abandoned	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.mutex_abandoned	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.mutex_abandoned	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.mutex_named_free	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.mutex_named_free	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.mutex_named_free	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.mutex_named_free	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.mutex_named_free	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.mutex_named_owned_by_the_caller	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.mutex_named_owned_by_the_caller	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.mutex_named_owned_by_the_caller	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.mutex_named_owned_by_the_caller	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.mutex_named_owned_by_the_caller	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.mutex_opened_free	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.mutex_opened_free	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.mutex_opened_free	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.mutex_opened_free	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.mutex_opened_free	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.mutex_opened_owned_by_another_process	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.mutex_opened_owned_by_another_process	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.mutex_opened_owned_by_another_process	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.mutex_opened_owned_by_another_process	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.mutex_opened_owned_by_another_process	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.mutex_handle_SYNCHRONIZE_only	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.mutex_handle_SYNCHRONIZE_only	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.mutex_handle_SYNCHRONIZE_only	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.mutex_handle_SYNCHRONIZE_only	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.mutex_handle_SYNCHRONIZE_only	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.mutex_handle_without_SYNCHRONIZE	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.mutex_handle_without_SYNCHRONIZE	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.mutex_handle_without_SYNCHRONIZE	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.mutex_handle_without_SYNCHRONIZE	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.mutex_handle_without_SYNCHRONIZE	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.own_thread	OK	1	kept	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.own_thread	OK	0	kept	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.own_thread	OK	0	87	output handle=NULL callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.own_thread	OK	0	87	output handle=NULL callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.own_thread	OK	0xC000000D	-	output handle=untouched callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.own_process	OK	1	kept	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.own_process	OK	0	kept	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.own_process	OK	0	87	output handle=NULL callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.own_process	OK	0	87	output handle=NULL callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.own_process	OK	0xC000000D	-	output handle=untouched callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.NULL	OK	1	kept	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.NULL	OK	0	kept	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.NULL	OK	0	87	output handle=NULL callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.NULL	OK	0	87	output handle=NULL callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.NULL	OK	0xC000000D	-	output handle=untouched callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.-1	OK	1	kept	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.-1	OK	0	kept	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.-1	OK	0	87	output handle=NULL callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.-1	OK	0	87	output handle=NULL callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.-1	OK	0xC000000D	-	output handle=untouched callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.0x7770	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.0x7770	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.0x7770	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.0x7770	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.0x7770	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.closed_handle	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.closed_handle	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.closed_handle	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.closed_handle	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.closed_handle	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.registry_key	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.registry_key	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.registry_key	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.registry_key	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.registry_key	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.event_without_SYNCHRONIZE	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.event_without_SYNCHRONIZE	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.event_without_SYNCHRONIZE	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.event_without_SYNCHRONIZE	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.event_without_SYNCHRONIZE	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.section	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWaitEx.section	EXC:C000070A	-	-	callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.section	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RegisterWaitForSingleObject.once.section	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.RtlRegisterWait.section	EXC:C000070A	-	-	output handle=written callbacks_in_120_ms=0 result=-1
+q1440.tpwait.SetThreadpoolWait.file	OK	1	kept	callbacks_in_120_ms=1 result=0
+q1440.tpwait.SetThreadpoolWaitEx.file	OK	0	kept	callbacks_in_120_ms=1 result=0
+q1440.tpwait.RegisterWaitForSingleObject.file	OK	1	kept	output handle=written callbacks_in_120_ms=more result=0
+q1440.tpwait.RegisterWaitForSingleObject.once.file	OK	1	kept	output handle=written callbacks_in_120_ms=1 result=0
+q1440.tpwait.RtlRegisterWait.file	OK	0x00000000	-	output handle=written callbacks_in_120_ms=more result=0
+q1440.tpwait.SetThreadpoolWait.semaphore_1	OK	1	kept	callbacks_in_120_ms=1 result=0
+q1440.tpwait.SetThreadpoolWaitEx.semaphore_1	OK	0	kept	callbacks_in_120_ms=1 result=0
+q1440.tpwait.RegisterWaitForSingleObject.semaphore_1	OK	1	kept	output handle=written callbacks_in_120_ms=1 result=0
+q1440.tpwait.RegisterWaitForSingleObject.once.semaphore_1	OK	1	kept	output handle=written callbacks_in_120_ms=1 result=0
+q1440.tpwait.RtlRegisterWait.semaphore_1	OK	0x00000000	-	output handle=written callbacks_in_120_ms=1 result=0
+q1440.tpwait.SetThreadpoolWait.event_set	OK	1	kept	callbacks_in_120_ms=1 result=0
+q1440.tpwait.SetThreadpoolWaitEx.event_set	OK	0	kept	callbacks_in_120_ms=1 result=0
+q1440.tpwait.RegisterWaitForSingleObject.event_set	OK	1	kept	output handle=written callbacks_in_120_ms=more result=0
+q1440.tpwait.RegisterWaitForSingleObject.once.event_set	OK	1	kept	output handle=written callbacks_in_120_ms=1 result=0
+q1440.tpwait.RtlRegisterWait.event_set	OK	0x00000000	-	output handle=written callbacks_in_120_ms=more result=0
+q1440.tpwait.end	INFO	-	-	starts=111
+q1440.link.made	INFO	-	-	111111110
+q1440.link.file_link_to_itself.options_200020.OPEN	OK	0x00000000	-	Information=1 attributes=420 tag=A000000C
+q1440.link.file_link_to_itself.options_200020.OPEN_IF	OK	0x00000000	-	Information=1 attributes=420 tag=A000000C
+q1440.link.file_link_to_itself.options_200020.CREATE	OK	0xC0000035	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.options_200020.SUPERSEDE	SKIP:replaces_the_link	-	-	-
+q1440.link.file_link_to_itself.options_200020.NtOpenFile	OK	0x00000000	-	Information=1 attributes=420 tag=A000000C
+q1440.link.file_link_to_itself.options_20.OPEN	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.options_20.OPEN_IF	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.options_20.CREATE	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.options_20.SUPERSEDE	SKIP:replaces_the_link	-	-	-
+q1440.link.file_link_to_itself.options_20.NtOpenFile	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.options_200021.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.options_21.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.options_200060.OPEN	OK	0x00000000	-	Information=1 attributes=420 tag=A000000C
+q1440.link.file_link_to_itself.options_60.OPEN	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.backslash.options_200020.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.backslash.options_200020.OPEN_IF	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.backslash.options_200020.CREATE	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.backslash.options_200020.SUPERSEDE	SKIP:replaces_the_link	-	-	-
+q1440.link.file_link_to_itself.backslash.options_200020.NtOpenFile	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.backslash.options_20.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.backslash.options_20.OPEN_IF	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.backslash.options_20.CREATE	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.backslash.options_20.SUPERSEDE	SKIP:replaces_the_link	-	-	-
+q1440.link.file_link_to_itself.backslash.options_20.NtOpenFile	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.backslash.options_200021.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.backslash.options_21.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.backslash.options_200060.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link_to_itself.backslash.options_60.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.directory_link_to_itself.options_200020.OPEN	OK	0x00000000	-	Information=1 attributes=410 tag=A000000C
+q1440.link.directory_link_to_itself.options_200020.OPEN_IF	OK	0x00000000	-	Information=1 attributes=410 tag=A000000C
+q1440.link.directory_link_to_itself.options_200020.CREATE	OK	0xC0000035	-	Information=untouched handle=NULL
+q1440.link.directory_link_to_itself.options_200020.SUPERSEDE	SKIP:replaces_the_link	-	-	-
+q1440.link.directory_link_to_itself.options_200020.NtOpenFile	OK	0x00000000	-	Information=1 attributes=410 tag=A000000C
+q1440.link.directory_link_to_itself.options_20.OPEN	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.directory_link_to_itself.options_20.OPEN_IF	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.directory_link_to_itself.options_20.CREATE	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.directory_link_to_itself.options_20.SUPERSEDE	SKIP:replaces_the_link	-	-	-
+q1440.link.directory_link_to_itself.options_20.NtOpenFile	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.directory_link_to_itself.options_200021.OPEN	OK	0x00000000	-	Information=1 attributes=410 tag=A000000C
+q1440.link.directory_link_to_itself.options_21.OPEN	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.directory_link_to_itself.options_200060.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.directory_link_to_itself.options_60.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.directory_link_to_itself.backslash.options_200020.OPEN	OK	0x00000000	-	Information=1 attributes=410 tag=A000000C
+q1440.link.directory_link_to_itself.backslash.options_200020.OPEN_IF	OK	0x00000000	-	Information=1 attributes=410 tag=A000000C
+q1440.link.directory_link_to_itself.backslash.options_200020.CREATE	OK	0xC0000035	-	Information=untouched handle=NULL
+q1440.link.directory_link_to_itself.backslash.options_200020.SUPERSEDE	SKIP:replaces_the_link	-	-	-
+q1440.link.directory_link_to_itself.backslash.options_200020.NtOpenFile	OK	0x00000000	-	Information=1 attributes=410 tag=A000000C
+q1440.link.directory_link_to_itself.backslash.options_20.OPEN	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.directory_link_to_itself.backslash.options_20.OPEN_IF	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.directory_link_to_itself.backslash.options_20.CREATE	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.directory_link_to_itself.backslash.options_20.SUPERSEDE	SKIP:replaces_the_link	-	-	-
+q1440.link.directory_link_to_itself.backslash.options_20.NtOpenFile	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.directory_link_to_itself.backslash.options_200021.OPEN	OK	0x00000000	-	Information=1 attributes=410 tag=A000000C
+q1440.link.directory_link_to_itself.backslash.options_21.OPEN	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.directory_link_to_itself.backslash.options_200060.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.directory_link_to_itself.backslash.options_60.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.junction_to_itself.options_200020.OPEN	OK	0x00000000	-	Information=1 attributes=410 tag=A0000003
+q1440.link.junction_to_itself.options_200020.OPEN_IF	OK	0x00000000	-	Information=1 attributes=410 tag=A0000003
+q1440.link.junction_to_itself.options_200020.CREATE	OK	0xC0000035	-	Information=untouched handle=NULL
+q1440.link.junction_to_itself.options_200020.SUPERSEDE	SKIP:replaces_the_link	-	-	-
+q1440.link.junction_to_itself.options_200020.NtOpenFile	OK	0x00000000	-	Information=1 attributes=410 tag=A0000003
+q1440.link.junction_to_itself.options_20.OPEN	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.junction_to_itself.options_20.OPEN_IF	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.junction_to_itself.options_20.CREATE	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.junction_to_itself.options_20.SUPERSEDE	SKIP:replaces_the_link	-	-	-
+q1440.link.junction_to_itself.options_20.NtOpenFile	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.junction_to_itself.options_200021.OPEN	OK	0x00000000	-	Information=1 attributes=410 tag=A0000003
+q1440.link.junction_to_itself.options_21.OPEN	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.junction_to_itself.options_200060.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.junction_to_itself.options_60.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.junction_to_itself.backslash.options_200020.OPEN	OK	0x00000000	-	Information=1 attributes=410 tag=A0000003
+q1440.link.junction_to_itself.backslash.options_200020.OPEN_IF	OK	0x00000000	-	Information=1 attributes=410 tag=A0000003
+q1440.link.junction_to_itself.backslash.options_200020.CREATE	OK	0xC0000035	-	Information=untouched handle=NULL
+q1440.link.junction_to_itself.backslash.options_200020.SUPERSEDE	SKIP:replaces_the_link	-	-	-
+q1440.link.junction_to_itself.backslash.options_200020.NtOpenFile	OK	0x00000000	-	Information=1 attributes=410 tag=A0000003
+q1440.link.junction_to_itself.backslash.options_20.OPEN	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.junction_to_itself.backslash.options_20.OPEN_IF	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.junction_to_itself.backslash.options_20.CREATE	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.junction_to_itself.backslash.options_20.SUPERSEDE	SKIP:replaces_the_link	-	-	-
+q1440.link.junction_to_itself.backslash.options_20.NtOpenFile	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.junction_to_itself.backslash.options_200021.OPEN	OK	0x00000000	-	Information=1 attributes=410 tag=A0000003
+q1440.link.junction_to_itself.backslash.options_21.OPEN	OK	0xC0000280	-	Information=untouched handle=NULL
+q1440.link.junction_to_itself.backslash.options_200060.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.junction_to_itself.backslash.options_60.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.file_link.options_200020.OPEN	OK	0x00000000	-	Information=1 attributes=420 tag=A000000C
+q1440.link.file_link.options_20.OPEN	OK	0x00000000	-	Information=1 attributes=20 tag=0
+q1440.link.file_link.options_200021.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link.options_21.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link.options_200060.OPEN	OK	0x00000000	-	Information=1 attributes=420 tag=A000000C
+q1440.link.file_link.options_60.OPEN	OK	0x00000000	-	Information=1 attributes=20 tag=0
+q1440.link.file_link.backslash.options_200020.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link.backslash.options_20.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link.backslash.options_200021.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link.backslash.options_21.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link.backslash.options_200060.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file_link.backslash.options_60.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.directory_link.options_200020.OPEN	OK	0x00000000	-	Information=1 attributes=410 tag=A000000C
+q1440.link.directory_link.options_20.OPEN	OK	0x00000000	-	Information=1 attributes=10 tag=0
+q1440.link.directory_link.options_200021.OPEN	OK	0x00000000	-	Information=1 attributes=410 tag=A000000C
+q1440.link.directory_link.options_21.OPEN	OK	0x00000000	-	Information=1 attributes=10 tag=0
+q1440.link.directory_link.options_200060.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.directory_link.options_60.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.directory_link.backslash.options_200020.OPEN	OK	0x00000000	-	Information=1 attributes=410 tag=A000000C
+q1440.link.directory_link.backslash.options_20.OPEN	OK	0x00000000	-	Information=1 attributes=10 tag=0
+q1440.link.directory_link.backslash.options_200021.OPEN	OK	0x00000000	-	Information=1 attributes=410 tag=A000000C
+q1440.link.directory_link.backslash.options_21.OPEN	OK	0x00000000	-	Information=1 attributes=10 tag=0
+q1440.link.directory_link.backslash.options_200060.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.directory_link.backslash.options_60.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.junction.options_200020.OPEN	OK	0x00000000	-	Information=1 attributes=410 tag=A0000003
+q1440.link.junction.options_20.OPEN	OK	0x00000000	-	Information=1 attributes=10 tag=0
+q1440.link.junction.options_200021.OPEN	OK	0x00000000	-	Information=1 attributes=410 tag=A0000003
+q1440.link.junction.options_21.OPEN	OK	0x00000000	-	Information=1 attributes=10 tag=0
+q1440.link.junction.options_200060.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.junction.options_60.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.junction.backslash.options_200020.OPEN	OK	0x00000000	-	Information=1 attributes=410 tag=A0000003
+q1440.link.junction.backslash.options_20.OPEN	OK	0x00000000	-	Information=1 attributes=10 tag=0
+q1440.link.junction.backslash.options_200021.OPEN	OK	0x00000000	-	Information=1 attributes=410 tag=A0000003
+q1440.link.junction.backslash.options_21.OPEN	OK	0x00000000	-	Information=1 attributes=10 tag=0
+q1440.link.junction.backslash.options_200060.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.junction.backslash.options_60.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.file.options_200020.OPEN	OK	0x00000000	-	Information=1 attributes=20 tag=0
+q1440.link.file.options_20.OPEN	OK	0x00000000	-	Information=1 attributes=20 tag=0
+q1440.link.file.options_200021.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file.options_21.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file.options_200060.OPEN	OK	0x00000000	-	Information=1 attributes=20 tag=0
+q1440.link.file.options_60.OPEN	OK	0x00000000	-	Information=1 attributes=20 tag=0
+q1440.link.file.backslash.options_200020.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file.backslash.options_20.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file.backslash.options_200021.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file.backslash.options_21.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file.backslash.options_200060.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.file.backslash.options_60.OPEN	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.directory.options_200020.OPEN	OK	0x00000000	-	Information=1 attributes=10 tag=0
+q1440.link.directory.options_20.OPEN	OK	0x00000000	-	Information=1 attributes=10 tag=0
+q1440.link.directory.options_200021.OPEN	OK	0x00000000	-	Information=1 attributes=10 tag=0
+q1440.link.directory.options_21.OPEN	OK	0x00000000	-	Information=1 attributes=10 tag=0
+q1440.link.directory.options_200060.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.directory.options_60.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.directory.backslash.options_200020.OPEN	OK	0x00000000	-	Information=1 attributes=10 tag=0
+q1440.link.directory.backslash.options_20.OPEN	OK	0x00000000	-	Information=1 attributes=10 tag=0
+q1440.link.directory.backslash.options_200021.OPEN	OK	0x00000000	-	Information=1 attributes=10 tag=0
+q1440.link.directory.backslash.options_21.OPEN	OK	0x00000000	-	Information=1 attributes=10 tag=0
+q1440.link.directory.backslash.options_200060.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.directory.backslash.options_60.OPEN	OK	0xC00000BA	-	Information=untouched handle=NULL
+q1440.link.missing.options_200020.OPEN	OK	0xC0000034	-	Information=untouched handle=NULL
+q1440.link.missing.options_200020.OPEN_IF	OK	0x00000000	-	Information=2 attributes=20 tag=0
+q1440.link.missing.options_200020.NtOpenFile	OK	0xC0000034	-	Information=untouched handle=NULL
+q1440.link.missing.options_20.OPEN	OK	0xC0000034	-	Information=untouched handle=NULL
+q1440.link.missing.options_20.OPEN_IF	OK	0x00000000	-	Information=2 attributes=20 tag=0
+q1440.link.missing.options_20.NtOpenFile	OK	0xC0000034	-	Information=untouched handle=NULL
+q1440.link.missing.options_200021.OPEN	OK	0xC0000034	-	Information=untouched handle=NULL
+q1440.link.missing.options_21.OPEN	OK	0xC0000034	-	Information=untouched handle=NULL
+q1440.link.missing.options_200060.OPEN	OK	0xC0000034	-	Information=untouched handle=NULL
+q1440.link.missing.options_60.OPEN	OK	0xC0000034	-	Information=untouched handle=NULL
+q1440.link.missing.backslash.options_200020.OPEN	OK	0xC0000034	-	Information=untouched handle=NULL
+q1440.link.missing.backslash.options_200020.OPEN_IF	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.missing.backslash.options_200020.NtOpenFile	OK	0xC0000034	-	Information=untouched handle=NULL
+q1440.link.missing.backslash.options_20.OPEN	OK	0xC0000034	-	Information=untouched handle=NULL
+q1440.link.missing.backslash.options_20.OPEN_IF	OK	0xC0000103	-	Information=untouched handle=NULL
+q1440.link.missing.backslash.options_20.NtOpenFile	OK	0xC0000034	-	Information=untouched handle=NULL
+q1440.link.missing.backslash.options_200021.OPEN	OK	0xC0000034	-	Information=untouched handle=NULL
+q1440.link.missing.backslash.options_21.OPEN	OK	0xC0000034	-	Information=untouched handle=NULL
+q1440.link.missing.backslash.options_200060.OPEN	OK	0xC0000034	-	Information=untouched handle=NULL
+q1440.link.missing.backslash.options_60.OPEN	OK	0xC0000034	-	Information=untouched handle=NULL
+q1440.link.end	INFO	-	-	starts=1
+q1440.slash.CreateFileW.missing_dir_x_.CREATE_NEW	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x_.CREATE_NEW.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x_.CREATE_ALWAYS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x_.CREATE_ALWAYS.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x_.OPEN_EXISTING	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x_.OPEN_EXISTING.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x_.OPEN_ALWAYS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x_.OPEN_ALWAYS.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x_.TRUNCATE_EXISTING	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x_.TRUNCATE_EXISTING.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x.CREATE_NEW	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x.CREATE_NEW.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x.CREATE_ALWAYS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x.CREATE_ALWAYS.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x.OPEN_EXISTING	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x.OPEN_EXISTING.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x.OPEN_ALWAYS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x.OPEN_ALWAYS.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x.TRUNCATE_EXISTING	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_dir_x.TRUNCATE_EXISTING.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.missing_.CREATE_NEW	OK	0	267	there afterwards=0
+q1440.slash.CreateFileW.missing_.CREATE_NEW.BACKUP_SEMANTICS	OK	0	267	there afterwards=0
+q1440.slash.CreateFileW.missing_.CREATE_ALWAYS	OK	0	267	there afterwards=0
+q1440.slash.CreateFileW.missing_.CREATE_ALWAYS.BACKUP_SEMANTICS	OK	0	267	there afterwards=0
+q1440.slash.CreateFileW.missing_.OPEN_EXISTING	OK	0	2	there afterwards=0
+q1440.slash.CreateFileW.missing_.OPEN_EXISTING.BACKUP_SEMANTICS	OK	0	2	there afterwards=0
+q1440.slash.CreateFileW.missing_.OPEN_ALWAYS	OK	0	267	there afterwards=0
+q1440.slash.CreateFileW.missing_.OPEN_ALWAYS.BACKUP_SEMANTICS	OK	0	267	there afterwards=0
+q1440.slash.CreateFileW.missing_.TRUNCATE_EXISTING	OK	0	2	there afterwards=0
+q1440.slash.CreateFileW.missing_.TRUNCATE_EXISTING.BACKUP_SEMANTICS	OK	0	2	there afterwards=0
+q1440.slash.CreateFileW.file_x_.CREATE_NEW	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x_.CREATE_NEW.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x_.CREATE_ALWAYS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x_.CREATE_ALWAYS.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x_.OPEN_EXISTING	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x_.OPEN_EXISTING.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x_.OPEN_ALWAYS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x_.OPEN_ALWAYS.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x_.TRUNCATE_EXISTING	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x_.TRUNCATE_EXISTING.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x.CREATE_NEW	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x.CREATE_NEW.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x.CREATE_ALWAYS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x.CREATE_ALWAYS.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x.OPEN_EXISTING	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x.OPEN_EXISTING.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x.OPEN_ALWAYS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x.OPEN_ALWAYS.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x.TRUNCATE_EXISTING	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x.TRUNCATE_EXISTING.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_.CREATE_NEW	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.file_.CREATE_NEW.BACKUP_SEMANTICS	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.file_.CREATE_ALWAYS	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.file_.CREATE_ALWAYS.BACKUP_SEMANTICS	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.file_.OPEN_EXISTING	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.file_.OPEN_EXISTING.BACKUP_SEMANTICS	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.file_.OPEN_ALWAYS	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.file_.OPEN_ALWAYS.BACKUP_SEMANTICS	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.file_.TRUNCATE_EXISTING	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.file_.TRUNCATE_EXISTING.BACKUP_SEMANTICS	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.dir_x_.CREATE_NEW	OK	0	267	there afterwards=0
+q1440.slash.CreateFileW.dir_x_.CREATE_NEW.BACKUP_SEMANTICS	OK	0	267	there afterwards=0
+q1440.slash.CreateFileW.dir_x_.CREATE_ALWAYS	OK	0	267	there afterwards=0
+q1440.slash.CreateFileW.dir_x_.CREATE_ALWAYS.BACKUP_SEMANTICS	OK	0	267	there afterwards=0
+q1440.slash.CreateFileW.dir_x_.OPEN_EXISTING	OK	0	2	there afterwards=0
+q1440.slash.CreateFileW.dir_x_.OPEN_EXISTING.BACKUP_SEMANTICS	OK	0	2	there afterwards=0
+q1440.slash.CreateFileW.dir_x_.OPEN_ALWAYS	OK	0	267	there afterwards=0
+q1440.slash.CreateFileW.dir_x_.OPEN_ALWAYS.BACKUP_SEMANTICS	OK	0	267	there afterwards=0
+q1440.slash.CreateFileW.dir_x_.TRUNCATE_EXISTING	OK	0	2	there afterwards=0
+q1440.slash.CreateFileW.dir_x_.TRUNCATE_EXISTING.BACKUP_SEMANTICS	OK	0	2	there afterwards=0
+q1440.slash.CreateFileW.dir_.CREATE_NEW	OK	0	3	there afterwards=1
+q1440.slash.CreateFileW.dir_.CREATE_NEW.BACKUP_SEMANTICS	OK	0	80	there afterwards=1
+q1440.slash.CreateFileW.dir_.CREATE_ALWAYS	OK	0	3	there afterwards=1
+q1440.slash.CreateFileW.dir_.CREATE_ALWAYS.BACKUP_SEMANTICS	OK	0	80	there afterwards=1
+q1440.slash.CreateFileW.dir_.OPEN_EXISTING	OK	0	3	there afterwards=1
+q1440.slash.CreateFileW.dir_.OPEN_EXISTING.BACKUP_SEMANTICS	OK	1	0	there afterwards=1
+q1440.slash.CreateFileW.dir_.OPEN_ALWAYS	OK	0	3	there afterwards=1
+q1440.slash.CreateFileW.dir_.OPEN_ALWAYS.BACKUP_SEMANTICS	OK	1	183	there afterwards=1
+q1440.slash.CreateFileW.dir_.TRUNCATE_EXISTING	OK	0	3	there afterwards=1
+q1440.slash.CreateFileW.dir_.TRUNCATE_EXISTING.BACKUP_SEMANTICS	OK	0	87	there afterwards=1
+q1440.slash.CreateFileW.dir_file_.CREATE_NEW	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.dir_file_.CREATE_NEW.BACKUP_SEMANTICS	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.dir_file_.CREATE_ALWAYS	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.dir_file_.CREATE_ALWAYS.BACKUP_SEMANTICS	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.dir_file_.OPEN_EXISTING	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.dir_file_.OPEN_EXISTING.BACKUP_SEMANTICS	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.dir_file_.OPEN_ALWAYS	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.dir_file_.OPEN_ALWAYS.BACKUP_SEMANTICS	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.dir_file_.TRUNCATE_EXISTING	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.dir_file_.TRUNCATE_EXISTING.BACKUP_SEMANTICS	OK	0	267	there afterwards=1
+q1440.slash.CreateFileW.dir_sub_.CREATE_NEW	OK	0	3	there afterwards=1
+q1440.slash.CreateFileW.dir_sub_.CREATE_NEW.BACKUP_SEMANTICS	OK	0	80	there afterwards=1
+q1440.slash.CreateFileW.dir_sub_.CREATE_ALWAYS	OK	0	3	there afterwards=1
+q1440.slash.CreateFileW.dir_sub_.CREATE_ALWAYS.BACKUP_SEMANTICS	OK	0	80	there afterwards=1
+q1440.slash.CreateFileW.dir_sub_.OPEN_EXISTING	OK	0	3	there afterwards=1
+q1440.slash.CreateFileW.dir_sub_.OPEN_EXISTING.BACKUP_SEMANTICS	OK	1	0	there afterwards=1
+q1440.slash.CreateFileW.dir_sub_.OPEN_ALWAYS	OK	0	3	there afterwards=1
+q1440.slash.CreateFileW.dir_sub_.OPEN_ALWAYS.BACKUP_SEMANTICS	OK	1	183	there afterwards=1
+q1440.slash.CreateFileW.dir_sub_.TRUNCATE_EXISTING	OK	0	3	there afterwards=1
+q1440.slash.CreateFileW.dir_sub_.TRUNCATE_EXISTING.BACKUP_SEMANTICS	OK	0	87	there afterwards=1
+q1440.slash.CreateFileW.file_x_y_.CREATE_NEW	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x_y_.CREATE_NEW.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x_y_.CREATE_ALWAYS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x_y_.CREATE_ALWAYS.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x_y_.OPEN_EXISTING	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x_y_.OPEN_EXISTING.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x_y_.OPEN_ALWAYS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x_y_.OPEN_ALWAYS.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x_y_.TRUNCATE_EXISTING	OK	0	3	there afterwards=0
+q1440.slash.CreateFileW.file_x_y_.TRUNCATE_EXISTING.BACKUP_SEMANTICS	OK	0	3	there afterwards=0
+q1440.slash.end	INFO	-	-	starts=1
+q1440.ktm.exports	INFO	-	-	1111111 file system=NTFS
+q1440.ktm.MoveFileTransacted.other_nothing.commit	OK	1	kept	move=1 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.other_nothing.rollback	OK	1	kept	move=1 before: target=missing(2) source="new2" RollbackTransaction=1 after: target=missing(2) source="new2" [then: GetTransactionInformation=1 outcome=3] RollbackTransaction=1 CommitTransaction=0 error=6704 [at last: GetTransactionInformation=1 outcome=3] at last: target=missing(2) source="new2"
+q1440.ktm.MoveFileTransacted.other_nothing.commit.other_after_it	OK	1	kept	move=1 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.other_nothing.close_only	OK	1	kept	move=1 before: target=missing(2) source="new2" CloseHandle=1 after: target=missing(2) source="new2"
+q1440.ktm.MoveFileTransacted.other_creates_the_target.commit	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.other_creates_the_target.rollback	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" RollbackTransaction=1 after: target=missing(2) source="new2" [then: GetTransactionInformation=1 outcome=3] RollbackTransaction=1 CommitTransaction=0 error=6704 [at last: GetTransactionInformation=1 outcome=3] at last: target=missing(2) source="new2"
+q1440.ktm.MoveFileTransacted.other_creates_the_target.commit.other_after_it	OK	1	kept	move=1 before: target=missing(2) source="new2" CommitTransaction=1 the other process=80 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.other_creates_the_target.close_only	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" CloseHandle=1 after: target=missing(2) source="new2"
+q1440.ktm.MoveFileTransacted.other_CREATE_ALWAYS_of_the_target.commit	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.other_makes_a_directory.commit	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.other_moves_a_file_there.commit	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.other_moves_a_file_there.rollback	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" RollbackTransaction=1 after: target=missing(2) source="new2" [then: GetTransactionInformation=1 outcome=3] RollbackTransaction=1 CommitTransaction=0 error=6704 [at last: GetTransactionInformation=1 outcome=3] at last: target=missing(2) source="new2"
+q1440.ktm.MoveFileTransacted.other_moves_a_file_there.replace.commit	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.other_deletes_the_source.commit	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.other_writes_to_the_source.commit	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.other_asks_for_the_target.commit	OK	1	kept	move=1 the other process=2 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.other_creates_it_before_the_move.commit	OK	1	kept	the other process=0 move=0 error=183 before: target="other" source="new2" CommitTransaction=1 after: target="other" source="new2" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="other" source="new2"
+q1440.ktm.MoveFileTransacted.REPLACE_EXISTING.other_nothing.commit	OK	1	kept	move=1 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.REPLACE_EXISTING.other_nothing.rollback	OK	1	kept	move=1 before: target=missing(2) source="new2" RollbackTransaction=1 after: target=missing(2) source="new2" [then: GetTransactionInformation=1 outcome=3] RollbackTransaction=1 CommitTransaction=0 error=6704 [at last: GetTransactionInformation=1 outcome=3] at last: target=missing(2) source="new2"
+q1440.ktm.MoveFileTransacted.REPLACE_EXISTING.other_nothing.commit.other_after_it	OK	1	kept	move=1 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.REPLACE_EXISTING.other_nothing.close_only	OK	1	kept	move=1 before: target=missing(2) source="new2" CloseHandle=1 after: target=missing(2) source="new2"
+q1440.ktm.MoveFileTransacted.REPLACE_EXISTING.other_creates_the_target.commit	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.REPLACE_EXISTING.other_creates_the_target.rollback	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" RollbackTransaction=1 after: target=missing(2) source="new2" [then: GetTransactionInformation=1 outcome=3] RollbackTransaction=1 CommitTransaction=0 error=6704 [at last: GetTransactionInformation=1 outcome=3] at last: target=missing(2) source="new2"
+q1440.ktm.MoveFileTransacted.REPLACE_EXISTING.other_creates_the_target.commit.other_after_it	OK	1	kept	move=1 before: target=missing(2) source="new2" CommitTransaction=1 the other process=80 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.REPLACE_EXISTING.other_creates_the_target.close_only	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" CloseHandle=1 after: target=missing(2) source="new2"
+q1440.ktm.MoveFileTransacted.REPLACE_EXISTING.other_CREATE_ALWAYS_of_the_target.commit	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.REPLACE_EXISTING.other_makes_a_directory.commit	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.REPLACE_EXISTING.other_moves_a_file_there.commit	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.REPLACE_EXISTING.other_moves_a_file_there.rollback	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" RollbackTransaction=1 after: target=missing(2) source="new2" [then: GetTransactionInformation=1 outcome=3] RollbackTransaction=1 CommitTransaction=0 error=6704 [at last: GetTransactionInformation=1 outcome=3] at last: target=missing(2) source="new2"
+q1440.ktm.MoveFileTransacted.REPLACE_EXISTING.other_moves_a_file_there.replace.commit	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.REPLACE_EXISTING.other_deletes_the_source.commit	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.REPLACE_EXISTING.other_writes_to_the_source.commit	OK	1	kept	move=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.REPLACE_EXISTING.other_asks_for_the_target.commit	OK	1	kept	move=1 the other process=2 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.MoveFileTransacted.REPLACE_EXISTING.other_creates_it_before_the_move.commit	OK	1	kept	the other process=0 move=1 before: target="other" source="new2" CommitTransaction=1 after: target="new2" source=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.CreateFileTransacted_CREATE_NEW.other_nothing.commit	OK	1	kept	create=1 before: target=missing(2) CommitTransaction=1 after: target="new" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.other_nothing.rollback	OK	1	kept	create=1 before: target=missing(2) RollbackTransaction=1 after: target=missing(2) [then: GetTransactionInformation=1 outcome=3] RollbackTransaction=1 CommitTransaction=0 error=6704 [at last: GetTransactionInformation=1 outcome=3] at last: target=missing(2)
+q1440.ktm.CreateFileTransacted_CREATE_NEW.other_nothing.commit.other_after_it	OK	1	kept	create=1 before: target=missing(2) CommitTransaction=1 after: target="new" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.other_nothing.close_only	OK	1	kept	create=1 before: target=missing(2) CloseHandle=1 after: target=missing(2)
+q1440.ktm.CreateFileTransacted_CREATE_NEW.other_creates_the_target.commit	OK	1	kept	create=1 the other process=6800 before: target=missing(2) CommitTransaction=1 after: target="new" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.other_creates_the_target.rollback	OK	1	kept	create=1 the other process=6800 before: target=missing(2) RollbackTransaction=1 after: target=missing(2) [then: GetTransactionInformation=1 outcome=3] RollbackTransaction=1 CommitTransaction=0 error=6704 [at last: GetTransactionInformation=1 outcome=3] at last: target=missing(2)
+q1440.ktm.CreateFileTransacted_CREATE_NEW.other_creates_the_target.commit.other_after_it	OK	1	kept	create=1 before: target=missing(2) CommitTransaction=1 the other process=80 after: target="new" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.other_creates_the_target.close_only	OK	1	kept	create=1 the other process=6800 before: target=missing(2) CloseHandle=1 after: target=missing(2)
+q1440.ktm.CreateFileTransacted_CREATE_NEW.other_CREATE_ALWAYS_of_the_target.commit	OK	1	kept	create=1 the other process=6800 before: target=missing(2) CommitTransaction=1 after: target="new" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.other_makes_a_directory.commit	OK	1	kept	create=1 the other process=6800 before: target=missing(2) CommitTransaction=1 after: target="new" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.other_moves_a_file_there.commit	OK	1	kept	create=1 the other process=6800 before: target=missing(2) CommitTransaction=1 after: target="new" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.other_moves_a_file_there.rollback	OK	1	kept	create=1 the other process=6800 before: target=missing(2) RollbackTransaction=1 after: target=missing(2) [then: GetTransactionInformation=1 outcome=3] RollbackTransaction=1 CommitTransaction=0 error=6704 [at last: GetTransactionInformation=1 outcome=3] at last: target=missing(2)
+q1440.ktm.CreateFileTransacted_CREATE_NEW.other_moves_a_file_there.replace.commit	OK	1	kept	create=1 the other process=6800 before: target=missing(2) CommitTransaction=1 after: target="new" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.other_asks_for_the_target.commit	OK	1	kept	create=1 the other process=2 before: target=missing(2) CommitTransaction=1 after: target="new" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.other_creates_it_before_the_move.commit	OK	1	kept	the other process=0 create=0 error=80 before: target="other" CommitTransaction=1 after: target="other" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="other"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.still_open.other_nothing.commit	OK	1	kept	create=1 before: target=missing(2) CommitTransaction=1 after: target="new" closed: target="new" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.still_open.other_nothing.rollback	OK	1	kept	create=1 before: target=missing(2) RollbackTransaction=1 after: target=missing(2) closed: target=missing(2) [then: GetTransactionInformation=1 outcome=3] RollbackTransaction=1 CommitTransaction=0 error=6704 [at last: GetTransactionInformation=1 outcome=3] at last: target=missing(2)
+q1440.ktm.CreateFileTransacted_CREATE_NEW.still_open.other_nothing.commit.other_after_it	OK	1	kept	create=1 before: target=missing(2) CommitTransaction=1 after: target="new" closed: target="new" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.still_open.other_nothing.close_only	OK	1	kept	create=1 before: target=missing(2) CloseHandle=1 after: target=missing(2) closed: target=missing(2)
+q1440.ktm.CreateFileTransacted_CREATE_NEW.still_open.other_creates_the_target.commit	OK	1	kept	create=1 the other process=6800 before: target=missing(2) CommitTransaction=1 after: target="new" closed: target="new" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.still_open.other_creates_the_target.rollback	OK	1	kept	create=1 the other process=6800 before: target=missing(2) RollbackTransaction=1 after: target=missing(2) closed: target=missing(2) [then: GetTransactionInformation=1 outcome=3] RollbackTransaction=1 CommitTransaction=0 error=6704 [at last: GetTransactionInformation=1 outcome=3] at last: target=missing(2)
+q1440.ktm.CreateFileTransacted_CREATE_NEW.still_open.other_creates_the_target.commit.other_after_it	OK	1	kept	create=1 before: target=missing(2) CommitTransaction=1 the other process=80 after: target="new" closed: target="new" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.still_open.other_creates_the_target.close_only	OK	1	kept	create=1 the other process=6800 before: target=missing(2) CloseHandle=1 after: target=missing(2) closed: target=missing(2)
+q1440.ktm.CreateFileTransacted_CREATE_NEW.still_open.other_CREATE_ALWAYS_of_the_target.commit	OK	1	kept	create=1 the other process=6800 before: target=missing(2) CommitTransaction=1 after: target="new" closed: target="new" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.still_open.other_makes_a_directory.commit	OK	1	kept	create=1 the other process=6800 before: target=missing(2) CommitTransaction=1 after: target="new" closed: target="new" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.still_open.other_moves_a_file_there.commit	OK	1	kept	create=1 the other process=6800 before: target=missing(2) CommitTransaction=1 after: target="new" closed: target="new" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.still_open.other_moves_a_file_there.rollback	OK	1	kept	create=1 the other process=6800 before: target=missing(2) RollbackTransaction=1 after: target=missing(2) closed: target=missing(2) [then: GetTransactionInformation=1 outcome=3] RollbackTransaction=1 CommitTransaction=0 error=6704 [at last: GetTransactionInformation=1 outcome=3] at last: target=missing(2)
+q1440.ktm.CreateFileTransacted_CREATE_NEW.still_open.other_moves_a_file_there.replace.commit	OK	1	kept	create=1 the other process=6800 before: target=missing(2) CommitTransaction=1 after: target="new" closed: target="new" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.still_open.other_asks_for_the_target.commit	OK	1	kept	create=1 the other process=2 before: target=missing(2) CommitTransaction=1 after: target="new" closed: target="new" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new"
+q1440.ktm.CreateFileTransacted_CREATE_NEW.still_open.other_creates_it_before_the_move.commit	OK	1	kept	the other process=0 create=0 error=80 before: target="other" CommitTransaction=1 after: target="other" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="other"
+q1440.ktm.three_moves.other_nothing.commit	OK	1	kept	move0=1 move1=1 move2=1 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) kd0="new0" ks0=missing(2) kd1="new1" ks1=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.three_moves.other_nothing.rollback	OK	1	kept	move0=1 move1=1 move2=1 before: target=missing(2) source="new2" RollbackTransaction=1 after: target=missing(2) source="new2" kd0=missing(2) ks0="new0" kd1=missing(2) ks1="new1" [then: GetTransactionInformation=1 outcome=3] RollbackTransaction=1 CommitTransaction=0 error=6704 [at last: GetTransactionInformation=1 outcome=3] at last: target=missing(2) source="new2"
+q1440.ktm.three_moves.other_nothing.commit.other_after_it	OK	1	kept	move0=1 move1=1 move2=1 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) kd0="new0" ks0=missing(2) kd1="new1" ks1=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.three_moves.other_nothing.close_only	OK	1	kept	move0=1 move1=1 move2=1 before: target=missing(2) source="new2" CloseHandle=1 after: target=missing(2) source="new2" kd0=missing(2) ks0="new0" kd1=missing(2) ks1="new1"
+q1440.ktm.three_moves.other_creates_the_target.commit	OK	1	kept	move0=1 move1=1 move2=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) kd0="new0" ks0=missing(2) kd1="new1" ks1=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.three_moves.other_creates_the_target.rollback	OK	1	kept	move0=1 move1=1 move2=1 the other process=6800 before: target=missing(2) source="new2" RollbackTransaction=1 after: target=missing(2) source="new2" kd0=missing(2) ks0="new0" kd1=missing(2) ks1="new1" [then: GetTransactionInformation=1 outcome=3] RollbackTransaction=1 CommitTransaction=0 error=6704 [at last: GetTransactionInformation=1 outcome=3] at last: target=missing(2) source="new2"
+q1440.ktm.three_moves.other_creates_the_target.commit.other_after_it	OK	1	kept	move0=1 move1=1 move2=1 before: target=missing(2) source="new2" CommitTransaction=1 the other process=80 after: target="new2" source=missing(2) kd0="new0" ks0=missing(2) kd1="new1" ks1=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.three_moves.other_creates_the_target.close_only	OK	1	kept	move0=1 move1=1 move2=1 the other process=6800 before: target=missing(2) source="new2" CloseHandle=1 after: target=missing(2) source="new2" kd0=missing(2) ks0="new0" kd1=missing(2) ks1="new1"
+q1440.ktm.three_moves.other_CREATE_ALWAYS_of_the_target.commit	OK	1	kept	move0=1 move1=1 move2=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) kd0="new0" ks0=missing(2) kd1="new1" ks1=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.three_moves.other_makes_a_directory.commit	OK	1	kept	move0=1 move1=1 move2=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) kd0="new0" ks0=missing(2) kd1="new1" ks1=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.three_moves.other_moves_a_file_there.commit	OK	1	kept	move0=1 move1=1 move2=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) kd0="new0" ks0=missing(2) kd1="new1" ks1=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.three_moves.other_moves_a_file_there.rollback	OK	1	kept	move0=1 move1=1 move2=1 the other process=6800 before: target=missing(2) source="new2" RollbackTransaction=1 after: target=missing(2) source="new2" kd0=missing(2) ks0="new0" kd1=missing(2) ks1="new1" [then: GetTransactionInformation=1 outcome=3] RollbackTransaction=1 CommitTransaction=0 error=6704 [at last: GetTransactionInformation=1 outcome=3] at last: target=missing(2) source="new2"
+q1440.ktm.three_moves.other_moves_a_file_there.replace.commit	OK	1	kept	move0=1 move1=1 move2=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) kd0="new0" ks0=missing(2) kd1="new1" ks1=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.three_moves.other_deletes_the_source.commit	OK	1	kept	move0=1 move1=1 move2=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) kd0="new0" ks0=missing(2) kd1="new1" ks1=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.three_moves.other_writes_to_the_source.commit	OK	1	kept	move0=1 move1=1 move2=1 the other process=6800 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) kd0="new0" ks0=missing(2) kd1="new1" ks1=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.three_moves.other_asks_for_the_target.commit	OK	1	kept	move0=1 move1=1 move2=1 the other process=2 before: target=missing(2) source="new2" CommitTransaction=1 after: target="new2" source=missing(2) kd0="new0" ks0=missing(2) kd1="new1" ks1=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="new2" source=missing(2)
+q1440.ktm.three_moves.other_creates_it_before_the_move.commit	OK	1	kept	the other process=0 move0=1 move1=1 move2=0 error=183 before: target="other" source="new2" CommitTransaction=1 after: target="other" source="new2" kd0="new0" ks0=missing(2) kd1="new1" ks1=missing(2) [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="other" source="new2"
+q1440.ktm.CreateDirectoryTransacted.other_nothing.commit	OK	1	kept	create=1 before: target=missing(2) CommitTransaction=1 after: target=directory [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target=directory
+q1440.ktm.CreateDirectoryTransacted.other_nothing.rollback	OK	1	kept	create=1 before: target=missing(2) RollbackTransaction=1 after: target=missing(2) [then: GetTransactionInformation=1 outcome=3] RollbackTransaction=1 CommitTransaction=0 error=6704 [at last: GetTransactionInformation=1 outcome=3] at last: target=missing(2)
+q1440.ktm.CreateDirectoryTransacted.other_nothing.commit.other_after_it	OK	1	kept	create=1 before: target=missing(2) CommitTransaction=1 after: target=directory [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target=directory
+q1440.ktm.CreateDirectoryTransacted.other_nothing.close_only	OK	1	kept	create=1 before: target=missing(2) CloseHandle=1 after: target=missing(2)
+q1440.ktm.CreateDirectoryTransacted.other_creates_the_target.commit	OK	1	kept	create=1 the other process=6800 before: target=missing(2) CommitTransaction=1 after: target=directory [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target=directory
+q1440.ktm.CreateDirectoryTransacted.other_creates_the_target.rollback	OK	1	kept	create=1 the other process=6800 before: target=missing(2) RollbackTransaction=1 after: target=missing(2) [then: GetTransactionInformation=1 outcome=3] RollbackTransaction=1 CommitTransaction=0 error=6704 [at last: GetTransactionInformation=1 outcome=3] at last: target=missing(2)
+q1440.ktm.CreateDirectoryTransacted.other_creates_the_target.commit.other_after_it	OK	1	kept	create=1 before: target=missing(2) CommitTransaction=1 the other process=5 after: target=directory [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target=directory
+q1440.ktm.CreateDirectoryTransacted.other_creates_the_target.close_only	OK	1	kept	create=1 the other process=6800 before: target=missing(2) CloseHandle=1 after: target=missing(2)
+q1440.ktm.CreateDirectoryTransacted.other_CREATE_ALWAYS_of_the_target.commit	OK	1	kept	create=1 the other process=6800 before: target=missing(2) CommitTransaction=1 after: target=directory [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target=directory
+q1440.ktm.CreateDirectoryTransacted.other_makes_a_directory.commit	OK	1	kept	create=1 the other process=6800 before: target=missing(2) CommitTransaction=1 after: target=directory [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target=directory
+q1440.ktm.CreateDirectoryTransacted.other_moves_a_file_there.commit	OK	1	kept	create=1 the other process=6800 before: target=missing(2) CommitTransaction=1 after: target=directory [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target=directory
+q1440.ktm.CreateDirectoryTransacted.other_moves_a_file_there.rollback	OK	1	kept	create=1 the other process=6800 before: target=missing(2) RollbackTransaction=1 after: target=missing(2) [then: GetTransactionInformation=1 outcome=3] RollbackTransaction=1 CommitTransaction=0 error=6704 [at last: GetTransactionInformation=1 outcome=3] at last: target=missing(2)
+q1440.ktm.CreateDirectoryTransacted.other_moves_a_file_there.replace.commit	OK	1	kept	create=1 the other process=6800 before: target=missing(2) CommitTransaction=1 after: target=directory [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target=directory
+q1440.ktm.CreateDirectoryTransacted.other_asks_for_the_target.commit	OK	1	kept	create=1 the other process=2 before: target=missing(2) CommitTransaction=1 after: target=directory [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target=directory
+q1440.ktm.CreateDirectoryTransacted.other_creates_it_before_the_move.commit	OK	1	kept	the other process=0 create=0 error=183 before: target="other" CommitTransaction=1 after: target="other" [then: GetTransactionInformation=1 outcome=2] RollbackTransaction=0 error=6705 CommitTransaction=0 error=6705 [at last: GetTransactionInformation=1 outcome=2] at last: target="other"
+q1440.ktm.end	INFO	-	-	starts=1

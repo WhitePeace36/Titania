@@ -1,0 +1,773 @@
+#oracle v2 suite=q1440held2 ptr=8 groups=8
+q1440.held2_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.held2_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.held2_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.held2_env.end	INFO	-	-	starts=1
+q1440.eos.event.video.peer_without_IMediaSeeking.no_SupportSeeking.no_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 CreateSample=00000000 GetEndOfStreamEventHandle=00000000 RUN=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=00040003 event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,QueryInterface,],QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.video.peer_without_IMediaSeeking.no_SupportSeeking.after_a_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 CreateSample=00000000 GetEndOfStreamEventHandle=00000000 RUN=00000000 Update_async=00040001 Receive=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=00040003 event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,QueryInterface,],QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.video.peer_without_IMediaSeeking.SupportSeeking_TRUE.no_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 CreateSample=00000000 SupportSeeking=80004002 GetEndOfStreamEventHandle=00000000 RUN=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=00040003 event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,QueryInterface,],IMediaSeeking,QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.video.peer_without_IMediaSeeking.SupportSeeking_TRUE.after_a_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 CreateSample=00000000 SupportSeeking=80004002 GetEndOfStreamEventHandle=00000000 RUN=00000000 Update_async=00040001 Receive=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=00040003 event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,QueryInterface,],IMediaSeeking,QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.video.peer_without_IMediaSeeking.SupportSeeking_FALSE.no_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 CreateSample=00000000 SupportSeeking=80004002 GetEndOfStreamEventHandle=00000000 RUN=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=00040003 event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,QueryInterface,],IMediaSeeking,QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.video.peer_without_IMediaSeeking.SupportSeeking_FALSE.after_a_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 CreateSample=00000000 SupportSeeking=80004002 GetEndOfStreamEventHandle=00000000 RUN=00000000 Update_async=00040001 Receive=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=00040003 event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,QueryInterface,],IMediaSeeking,QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.video.peer_whose_IMediaSeeking_supports_nothing.no_SupportSeeking.no_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 CreateSample=00000000 GetEndOfStreamEventHandle=00000000 RUN=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=00040003 event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,QueryInterface,],QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.video.peer_whose_IMediaSeeking_supports_nothing.no_SupportSeeking.after_a_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 CreateSample=00000000 GetEndOfStreamEventHandle=00000000 RUN=00000000 Update_async=00040001 Receive=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=00040003 event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,QueryInterface,],QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.video.peer_whose_IMediaSeeking_supports_nothing.SupportSeeking_TRUE.no_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 CreateSample=00000000 SupportSeeking=80004002 GetEndOfStreamEventHandle=00000000 RUN=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=00040003 event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,QueryInterface,],IMediaSeeking,QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.video.peer_whose_IMediaSeeking_supports_nothing.SupportSeeking_TRUE.after_a_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 CreateSample=00000000 SupportSeeking=80004002 GetEndOfStreamEventHandle=00000000 RUN=00000000 Update_async=00040001 Receive=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=00040003 event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,QueryInterface,],IMediaSeeking,QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.video.peer_whose_IMediaSeeking_supports_nothing.SupportSeeking_FALSE.no_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 CreateSample=00000000 SupportSeeking=80004002 GetEndOfStreamEventHandle=00000000 RUN=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=00040003 event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,QueryInterface,],IMediaSeeking,QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.video.peer_whose_IMediaSeeking_supports_nothing.SupportSeeking_FALSE.after_a_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 CreateSample=00000000 SupportSeeking=80004002 GetEndOfStreamEventHandle=00000000 RUN=00000000 Update_async=00040001 Receive=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=00040003 event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,QueryInterface,],IMediaSeeking,QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.video.peer_with_IMediaSeeking.no_SupportSeeking.no_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 CreateSample=00000000 GetEndOfStreamEventHandle=00000000 RUN=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=00040003 event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,QueryInterface,],QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.video.peer_with_IMediaSeeking.no_SupportSeeking.after_a_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 CreateSample=00000000 GetEndOfStreamEventHandle=00000000 RUN=00000000 Update_async=00040001 Receive=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=00040003 event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,QueryInterface,],QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.video.peer_with_IMediaSeeking.SupportSeeking_TRUE.no_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 CreateSample=00000000 SupportSeeking=00000000 GetEndOfStreamEventHandle=00000000 RUN=00000000 event_before=not_set EndOfStream=00000000 event_after=SET Update_async=00040003 event_after_Update=SET STOP=00000000 event_stopped=SET RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=SET STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,QueryInterface,],IMediaSeeking,QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,IMediaSeeking,filter.QueryInterface,IMediaSeeking
+q1440.eos.event.video.peer_with_IMediaSeeking.SupportSeeking_TRUE.after_a_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 CreateSample=00000000 SupportSeeking=00000000 GetEndOfStreamEventHandle=00000000 RUN=00000000 Update_async=00040001 Receive=00000000 event_before=not_set EndOfStream=00000000 event_after=SET Update_async=00040003 event_after_Update=SET STOP=00000000 event_stopped=SET RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=SET STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,QueryInterface,],IMediaSeeking,QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,IMediaSeeking,filter.QueryInterface,IMediaSeeking
+q1440.eos.event.video.peer_with_IMediaSeeking.SupportSeeking_FALSE.no_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 CreateSample=00000000 SupportSeeking=00000000 GetEndOfStreamEventHandle=00000000 RUN=00000000 event_before=not_set EndOfStream=00000000 event_after=SET Update_async=00040003 event_after_Update=SET STOP=00000000 event_stopped=SET RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=SET STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,QueryInterface,],IMediaSeeking,QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,IMediaSeeking,filter.QueryInterface,IMediaSeeking
+q1440.eos.event.video.peer_with_IMediaSeeking.SupportSeeking_FALSE.after_a_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 CreateSample=00000000 SupportSeeking=00000000 GetEndOfStreamEventHandle=00000000 RUN=00000000 Update_async=00040001 Receive=00000000 event_before=not_set EndOfStream=00000000 event_after=SET Update_async=00040003 event_after_Update=SET STOP=00000000 event_stopped=SET RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=SET STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,QueryInterface,],IMediaSeeking,QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,IMediaSeeking,filter.QueryInterface,IMediaSeeking
+q1440.eos.event.audio.peer_without_IMediaSeeking.no_SupportSeeking.no_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 GetEndOfStreamEventHandle=00000000 RUN=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,],QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.audio.peer_without_IMediaSeeking.SupportSeeking_TRUE.no_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 SupportSeeking=80004002 GetEndOfStreamEventHandle=00000000 RUN=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,],IMediaSeeking,QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.audio.peer_without_IMediaSeeking.SupportSeeking_FALSE.no_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 SupportSeeking=80004002 GetEndOfStreamEventHandle=00000000 RUN=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,],IMediaSeeking,QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.audio.peer_whose_IMediaSeeking_supports_nothing.no_SupportSeeking.no_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 GetEndOfStreamEventHandle=00000000 RUN=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,],QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.audio.peer_whose_IMediaSeeking_supports_nothing.SupportSeeking_TRUE.no_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 SupportSeeking=80004002 GetEndOfStreamEventHandle=00000000 RUN=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,],IMediaSeeking,QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.audio.peer_whose_IMediaSeeking_supports_nothing.SupportSeeking_FALSE.no_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 SupportSeeking=80004002 GetEndOfStreamEventHandle=00000000 RUN=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,],IMediaSeeking,QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.audio.peer_with_IMediaSeeking.no_SupportSeeking.no_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 GetEndOfStreamEventHandle=00000000 RUN=00000000 event_before=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 event_stopped=not_set RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=not_set STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,],QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,filter.QueryFilterInfo
+q1440.eos.event.audio.peer_with_IMediaSeeking.SupportSeeking_TRUE.no_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 SupportSeeking=00000000 GetEndOfStreamEventHandle=00000000 RUN=00000000 event_before=not_set EndOfStream=00000000 event_after=SET STOP=00000000 event_stopped=SET RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=SET STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,],IMediaSeeking,QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,IMediaSeeking,filter.QueryInterface,IMediaSeeking,filter.QueryFilterInfo
+q1440.eos.event.audio.peer_with_IMediaSeeking.SupportSeeking_FALSE.no_frame	OK	0x00000000	-	AddFilter=00000000 ConnectDirect=00000000 SupportSeeking=00000000 GetEndOfStreamEventHandle=00000000 RUN=00000000 event_before=not_set EndOfStream=00000000 event_after=SET STOP=00000000 event_stopped=SET RUN=00000000 event_in_the_second_run=not_set EndOfStream=00000000 event_after=SET STOP=00000000 first_exception=none asked=filter.QueryInterface,filter.QueryInterface,QueryPinInfo,filter.QueryFilterInfo,Connect,[ReceiveConnection,QueryPinInfo,],IMediaSeeking,QueryDirection,ConnectedTo,QueryPinInfo,QueryDirection,filter.QueryInterface,IMediaSeeking,filter.QueryInterface,IMediaSeeking,filter.QueryFilterInfo
+q1440.eos.event.video_without_a_graph.peer_without_IMediaSeeking.no_SupportSeeking.no_frame	OK	0x00000000	-	ReceiveConnection=00000000 CreateSample=00000000 GetEndOfStreamEventHandle=00000000 RUN=8004025F event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=8004040A event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=8004025F event_in_the_second_run=not_set EndOfStream=80004005 event_after=not_set STOP=00000000 first_exception=none asked=[ReceiveConnection,QueryPinInfo,QueryInterface,],QueryPinInfo,filter.QueryInterface,QueryPinInfo,filter.QueryInterface
+q1440.eos.event.video_without_a_graph.peer_without_IMediaSeeking.SupportSeeking_TRUE.no_frame	OK	0x00000000	-	ReceiveConnection=00000000 CreateSample=00000000 SupportSeeking=80004002 GetEndOfStreamEventHandle=00000000 RUN=8004025F event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=8004040A event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=8004025F event_in_the_second_run=not_set EndOfStream=80004005 event_after=not_set STOP=00000000 first_exception=none asked=[ReceiveConnection,QueryPinInfo,QueryInterface,],IMediaSeeking,QueryPinInfo,filter.QueryInterface,QueryPinInfo,filter.QueryInterface
+q1440.eos.event.video_without_a_graph.peer_whose_IMediaSeeking_supports_nothing.no_SupportSeeking.no_frame	OK	0x00000000	-	ReceiveConnection=00000000 CreateSample=00000000 GetEndOfStreamEventHandle=00000000 RUN=8004025F event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=8004040A event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=8004025F event_in_the_second_run=not_set EndOfStream=80004005 event_after=not_set STOP=00000000 first_exception=none asked=[ReceiveConnection,QueryPinInfo,QueryInterface,],QueryPinInfo,filter.QueryInterface,QueryPinInfo,filter.QueryInterface
+q1440.eos.event.video_without_a_graph.peer_whose_IMediaSeeking_supports_nothing.SupportSeeking_TRUE.no_frame	OK	0x00000000	-	ReceiveConnection=00000000 CreateSample=00000000 SupportSeeking=80004002 GetEndOfStreamEventHandle=00000000 RUN=8004025F event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=8004040A event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=8004025F event_in_the_second_run=not_set EndOfStream=80004005 event_after=not_set STOP=00000000 first_exception=none asked=[ReceiveConnection,QueryPinInfo,QueryInterface,],IMediaSeeking,QueryPinInfo,filter.QueryInterface,QueryPinInfo,filter.QueryInterface
+q1440.eos.event.video_without_a_graph.peer_with_IMediaSeeking.no_SupportSeeking.no_frame	OK	0x00000000	-	ReceiveConnection=00000000 CreateSample=00000000 GetEndOfStreamEventHandle=00000000 RUN=8004025F event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=8004040A event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=8004025F event_in_the_second_run=not_set EndOfStream=80004005 event_after=not_set STOP=00000000 first_exception=none asked=[ReceiveConnection,QueryPinInfo,QueryInterface,],QueryPinInfo,filter.QueryInterface,QueryPinInfo,filter.QueryInterface
+q1440.eos.event.video_without_a_graph.peer_with_IMediaSeeking.SupportSeeking_TRUE.no_frame	OK	0x00000000	-	ReceiveConnection=00000000 CreateSample=00000000 SupportSeeking=00000000 GetEndOfStreamEventHandle=00000000 RUN=8004025F event_before=not_set EndOfStream=00000000 event_after=not_set Update_async=8004040A event_after_Update=not_set STOP=00000000 event_stopped=not_set RUN=8004025F event_in_the_second_run=not_set EndOfStream=80004005 event_after=not_set STOP=00000000 first_exception=none asked=[ReceiveConnection,QueryPinInfo,QueryInterface,],IMediaSeeking,QueryPinInfo,filter.QueryInterface,QueryPinInfo,filter.QueryInterface
+q1440.eos.test_async.old_lines.line_416	OK	0x00000000	-	holds: IAMMultiMediaStream_AddMediaStream(mm, NULL, &MSPID_PrimaryVideo, 0, &ms) == S_OK
+q1440.eos.test_async.old_lines.line_418	OK	0x00000000	-	holds: IMediaStream_QueryInterface(ms, &IID_IDirectDrawMediaStream, (void **)&dds) == S_OK
+q1440.eos.test_async.old_lines.line_419	OK	0x00000000	-	holds: IMediaStream_QueryInterface(ms, &IID_IPin, (void **)&pin) == S_OK
+q1440.eos.test_async.old_lines.line_420	OK	0x00000000	-	holds: IMediaStream_QueryInterface(ms, &IID_IMemInputPin, (void **)&mem) == S_OK
+q1440.eos.test_async.old_lines.line_436	OK	0x00000000	-	holds: IPin_ReceiveConnection(pin, &fake_pin, &mt) == S_OK
+q1440.eos.test_async.old_lines.line_437	OK	0x00000000	-	holds: IDirectDrawMediaStream_CreateSample(dds, NULL, NULL, 0, &sample) == S_OK
+q1440.eos.test_async.old_lines.line_438	OK	0x00000000	-	holds: CoCreateInstance(&CLSID_MemoryAllocator, NULL, CLSCTX_INPROC_SERVER, &IID_IMemAllocator, (void **)&alloc) == S_OK
+q1440.eos.test_async.old_lines.line_440	OK	0x00000000	-	holds: IMemAllocator_SetProperties(alloc, &req, &got) == S_OK
+q1440.eos.test_async.old_lines.line_441	OK	0x00000000	-	holds: IMemAllocator_Commit(alloc) == S_OK
+q1440.eos.test_async.old_lines.line_442	OK	0x00000000	-	holds: IMemAllocator_GetBuffer(alloc, &media, NULL, NULL, 0) == S_OK
+q1440.eos.test_async.old_lines.line_444	OK	0x00000000	-	holds: IMediaSample_SetActualDataLength(media, req.cbBuffer) == S_OK
+q1440.eos.test_async.old_lines.line_447	OK	0x00000000	-	WRONG: IMemInputPin_Receive(mem, media) == VFW_E_WRONG_STATE
+q1440.eos.test_async.old_lines.line_448	OK	0x8004025F	-	WRONG: IAMMultiMediaStream_SetState(mm, STREAMSTATE_RUN) == S_OK
+q1440.eos.test_async.old_lines.line_451	OK	0x8004040A	-	WRONG: IDirectDrawStreamSample_Update(sample, 0, ev, NULL, 0) == MS_S_PENDING
+q1440.eos.test_async.old_lines.line_452	OK	0x8004040A	-	WRONG: IDirectDrawStreamSample_Update(sample, SSUPDATE_ASYNC, NULL, NULL, 0) == MS_E_BUSY
+q1440.eos.test_async.old_lines.line_453	OK	0x8004040A	-	WRONG: IDirectDrawStreamSample_Update(sample, 0, NULL, NULL, 0) == MS_E_BUSY
+q1440.eos.test_async.old_lines.line_454	OK	0x00000000	-	WRONG: IDirectDrawStreamSample_CompletionStatus(sample, COMPSTAT_WAIT, 0) == MS_S_PENDING
+q1440.eos.test_async.old_lines.line_455	OK	1	-	holds: WaitForSingleObject(ev, 0) == WAIT_TIMEOUT
+q1440.eos.test_async.old_lines.line_456	OK	0x00000000	-	holds: IMemInputPin_Receive(mem, media) == S_OK
+q1440.eos.test_async.old_lines.line_457	OK	0	-	WRONG: WaitForSingleObject(ev, 0) == WAIT_OBJECT_0
+q1440.eos.test_async.old_lines.line_458	OK	0x00000000	-	holds: IDirectDrawStreamSample_CompletionStatus(sample, 0, 0) == S_OK
+q1440.eos.test_async.old_lines.line_461	OK	0x8004040A	-	WRONG: IDirectDrawStreamSample_Update(sample, SSUPDATE_ASYNC, NULL, NULL, 0) == MS_S_PENDING
+q1440.eos.test_async.old_lines.line_462	OK	0x00000000	-	WRONG: IDirectDrawStreamSample_CompletionStatus(sample, COMPSTAT_ABORT, 0) == MS_S_NOUPDATE
+q1440.eos.test_async.old_lines.line_463	OK	0x00000000	-	WRONG: IDirectDrawStreamSample_CompletionStatus(sample, 0, 0) == MS_S_NOUPDATE
+q1440.eos.test_async.old_lines.line_466	OK	0x8004040A	-	WRONG: IDirectDrawStreamSample_Update(sample, SSUPDATE_ASYNC | SSUPDATE_CONTINUOUS, ev, NULL, 0) == MS_S_PENDING
+q1440.eos.test_async.old_lines.line_469	OK	0	-	WRONG: hr == MS_S_PENDING
+q1440.eos.test_async.old_lines	OK	12	kept	checks=26 wrong=12 447 448 451 452 453 454 457 461 462 463 466 469 first_exception=none asked=[ReceiveConnection,QueryPinInfo,QueryInterface,],QueryPinInfo,filter.QueryInterface
+q1440.eos.test_async.new_lines.line_457	OK	0x00000000	-	holds: IAMMultiMediaStream_AddMediaStream(mm, NULL, &MSPID_PrimaryVideo, 0, &ms) == S_OK
+q1440.eos.test_async.new_lines.line_459	OK	0x00000000	-	holds: IMediaStream_QueryInterface(ms, &IID_IDirectDrawMediaStream, (void **)&dds) == S_OK
+q1440.eos.test_async.new_lines.line_460	OK	0x00000000	-	holds: IMediaStream_QueryInterface(ms, &IID_IPin, (void **)&pin) == S_OK
+q1440.eos.test_async.new_lines.line_461	OK	0x00000000	-	holds: IMediaStream_QueryInterface(ms, &IID_IMemInputPin, (void **)&mem) == S_OK
+q1440.eos.test_async.new_lines.line_477	OK	0x00000000	-	holds: IPin_ReceiveConnection(pin, &fake_pin, &mt) == S_OK
+q1440.eos.test_async.new_lines.line_478	OK	0x00000000	-	holds: IDirectDrawMediaStream_CreateSample(dds, NULL, NULL, 0, &sample) == S_OK
+q1440.eos.test_async.new_lines.line_479	OK	0x00000000	-	holds: CoCreateInstance(&CLSID_MemoryAllocator, NULL, CLSCTX_INPROC_SERVER, &IID_IMemAllocator, (void **)&alloc) == S_OK
+q1440.eos.test_async.new_lines.line_481	OK	0x00000000	-	holds: IMemAllocator_SetProperties(alloc, &req, &got) == S_OK
+q1440.eos.test_async.new_lines.line_482	OK	0x00000000	-	holds: IMemAllocator_Commit(alloc) == S_OK
+q1440.eos.test_async.new_lines.line_483	OK	0x00000000	-	holds: IMemAllocator_GetBuffer(alloc, &media, NULL, NULL, 0) == S_OK
+q1440.eos.test_async.new_lines.line_485	OK	0x00000000	-	holds: IMediaSample_SetActualDataLength(media, req.cbBuffer) == S_OK
+q1440.eos.test_async.new_lines.line_488	OK	0x00000000	-	holds: IMemInputPin_Receive(mem, media) == S_OK
+q1440.eos.test_async.new_lines.line_489	OK	0x00000000	-	holds: IDirectDrawStreamSample_CompletionStatus(sample, 0, 0) == S_OK
+q1440.eos.test_async.new_lines.line_490	OK	0x8004025F	-	WRONG: IAMMultiMediaStream_SetState(mm, STREAMSTATE_RUN) == S_OK
+q1440.eos.test_async.new_lines.line_493	OK	0x8004040A	-	WRONG: IDirectDrawStreamSample_Update(sample, 0, ev, NULL, 0) == MS_S_PENDING
+q1440.eos.test_async.new_lines.line_494	OK	0x8004040A	-	WRONG: IDirectDrawStreamSample_Update(sample, SSUPDATE_ASYNC, NULL, NULL, 0) == MS_E_BUSY
+q1440.eos.test_async.new_lines.line_495	OK	0x8004040A	-	WRONG: IDirectDrawStreamSample_Update(sample, 0, NULL, NULL, 0) == MS_E_BUSY
+q1440.eos.test_async.new_lines.line_496	OK	0x00000000	-	WRONG: IDirectDrawStreamSample_CompletionStatus(sample, COMPSTAT_WAIT, 0) == MS_S_PENDING
+q1440.eos.test_async.new_lines.line_497	OK	1	-	holds: WaitForSingleObject(ev, 0) == WAIT_TIMEOUT
+q1440.eos.test_async.new_lines.line_498	OK	0x00000000	-	holds: IMemInputPin_Receive(mem, media) == S_OK
+q1440.eos.test_async.new_lines.line_499	OK	0	-	WRONG: WaitForSingleObject(ev, 0) == WAIT_OBJECT_0
+q1440.eos.test_async.new_lines.line_500	OK	0x00000000	-	holds: IDirectDrawStreamSample_CompletionStatus(sample, 0, 0) == S_OK
+q1440.eos.test_async.new_lines.line_503	OK	0x8004040A	-	WRONG: IDirectDrawStreamSample_Update(sample, SSUPDATE_ASYNC, NULL, NULL, 0) == MS_S_PENDING
+q1440.eos.test_async.new_lines.line_504	OK	0x00000000	-	WRONG: IDirectDrawStreamSample_CompletionStatus(sample, COMPSTAT_ABORT, 0) == MS_S_NOUPDATE
+q1440.eos.test_async.new_lines.line_505	OK	0x00000000	-	WRONG: IDirectDrawStreamSample_CompletionStatus(sample, 0, 0) == MS_S_NOUPDATE
+q1440.eos.test_async.new_lines.line_508	OK	0x8004040A	-	WRONG: IDirectDrawStreamSample_Update(sample, SSUPDATE_ASYNC | SSUPDATE_CONTINUOUS, ev, NULL, 0) == MS_S_PENDING
+q1440.eos.test_async.new_lines.line_511	OK	0	-	WRONG: hr == MS_S_PENDING
+q1440.eos.test_async.new_lines	OK	11	kept	checks=27 wrong=11 490 493 494 495 496 499 503 504 505 508 511 first_exception=none asked=[ReceiveConnection,QueryPinInfo,QueryInterface,],QueryPinInfo,filter.QueryInterface
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_416	OK	0x00000000	-	holds: IAMMultiMediaStream_AddMediaStream(mm, NULL, &MSPID_PrimaryVideo, 0, &ms) == S_OK
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_418	OK	0x00000000	-	holds: IMediaStream_QueryInterface(ms, &IID_IDirectDrawMediaStream, (void **)&dds) == S_OK
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_419	OK	0x00000000	-	holds: IMediaStream_QueryInterface(ms, &IID_IPin, (void **)&pin) == S_OK
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_420	OK	0x00000000	-	holds: IMediaStream_QueryInterface(ms, &IID_IMemInputPin, (void **)&mem) == S_OK
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_436	OK	0x00000000	-	holds: IPin_ReceiveConnection(pin, &fake_pin, &mt) == S_OK
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_437	OK	0x00000000	-	holds: IDirectDrawMediaStream_CreateSample(dds, NULL, NULL, 0, &sample) == S_OK
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_438	OK	0x00000000	-	holds: CoCreateInstance(&CLSID_MemoryAllocator, NULL, CLSCTX_INPROC_SERVER, &IID_IMemAllocator, (void **)&alloc) == S_OK
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_440	OK	0x00000000	-	holds: IMemAllocator_SetProperties(alloc, &req, &got) == S_OK
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_441	OK	0x00000000	-	holds: IMemAllocator_Commit(alloc) == S_OK
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_442	OK	0x00000000	-	holds: IMemAllocator_GetBuffer(alloc, &media, NULL, NULL, 0) == S_OK
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_444	OK	0x00000000	-	holds: IMediaSample_SetActualDataLength(media, req.cbBuffer) == S_OK
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_447	OK	0x00000000	-	WRONG: IMemInputPin_Receive(mem, media) == VFW_E_WRONG_STATE
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_448	OK	0x8004025F	-	WRONG: IAMMultiMediaStream_SetState(mm, STREAMSTATE_RUN) == S_OK
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_451	OK	0x8004040A	-	WRONG: IDirectDrawStreamSample_Update(sample, 0, ev, NULL, 0) == MS_S_PENDING
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_452	OK	0x8004040A	-	WRONG: IDirectDrawStreamSample_Update(sample, SSUPDATE_ASYNC, NULL, NULL, 0) == MS_E_BUSY
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_453	OK	0x8004040A	-	WRONG: IDirectDrawStreamSample_Update(sample, 0, NULL, NULL, 0) == MS_E_BUSY
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_454	OK	0x00000000	-	WRONG: IDirectDrawStreamSample_CompletionStatus(sample, COMPSTAT_WAIT, 0) == MS_S_PENDING
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_455	OK	1	-	holds: WaitForSingleObject(ev, 0) == WAIT_TIMEOUT
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_456	OK	0x00000000	-	holds: IMemInputPin_Receive(mem, media) == S_OK
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_457	OK	0	-	WRONG: WaitForSingleObject(ev, 0) == WAIT_OBJECT_0
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_458	OK	0x00000000	-	holds: IDirectDrawStreamSample_CompletionStatus(sample, 0, 0) == S_OK
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_461	OK	0x8004040A	-	WRONG: IDirectDrawStreamSample_Update(sample, SSUPDATE_ASYNC, NULL, NULL, 0) == MS_S_PENDING
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_462	OK	0x00000000	-	WRONG: IDirectDrawStreamSample_CompletionStatus(sample, COMPSTAT_ABORT, 0) == MS_S_NOUPDATE
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_463	OK	0x00000000	-	WRONG: IDirectDrawStreamSample_CompletionStatus(sample, 0, 0) == MS_S_NOUPDATE
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_466	OK	0x8004040A	-	WRONG: IDirectDrawStreamSample_Update(sample, SSUPDATE_ASYNC | SSUPDATE_CONTINUOUS, ev, NULL, 0) == MS_S_PENDING
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking.line_469	OK	0	-	WRONG: hr == MS_S_PENDING
+q1440.eos.test_async.old_lines_peer_with_IMediaSeeking	OK	12	kept	checks=26 wrong=12 447 448 451 452 453 454 457 461 462 463 466 469 first_exception=none asked=[ReceiveConnection,QueryPinInfo,QueryInterface,],QueryPinInfo,filter.QueryInterface
+q1440.eos.end	INFO	-	-	starts=37
+q1440.msclose.Close_after_the_end	OK	0x00000000	-	TopologySet=1 Start=00000000 Started=1 Ended=1 OnShutdown_calls: before=0 after_Close(00000000,Closed=1)=0 200_ms_later=0 ActivateObject_again=00000000 the_sink's_GetCharacteristics=00000000 after_the_session's_Shutdown(00000000)=1 after_ShutdownObject(00000000)=1 after_all_Releases=1
+q1440.msclose.Close_after_the_end.ignore_clock	OK	0x00000000	-	TopologySet=1 Start=00000000 Started=1 Ended=1 OnShutdown_calls: before=0 after_Close(00000000,Closed=1)=0 200_ms_later=0 ActivateObject_again=00000000 the_sink's_GetCharacteristics=00000000 after_the_session's_Shutdown(00000000)=1 after_ShutdownObject(00000000)=1 after_all_Releases=1
+q1440.msclose.Close_while_running	OK	0x00000000	-	TopologySet=1 Start=00000000 Started=1 OnShutdown_calls: before=0 after_Close(00000000,Closed=1)=0 200_ms_later=0 ActivateObject_again=00000000 the_sink's_GetCharacteristics=00000000 after_the_session's_Shutdown(00000000)=1 after_ShutdownObject(00000000)=1 after_all_Releases=1
+q1440.msclose.Close_after_Stop	OK	0x00000000	-	TopologySet=1 Start=00000000 Started=1 Stopped=1 OnShutdown_calls: before=0 after_Close(00000000,Closed=1)=0 200_ms_later=0 ActivateObject_again=00000000 the_sink's_GetCharacteristics=00000000 after_the_session's_Shutdown(00000000)=1 after_ShutdownObject(00000000)=1 after_all_Releases=1
+q1440.msclose.Close_without_Start	OK	0x00000000	-	TopologySet=1 OnShutdown_calls: before=0 after_Close(00000000,Closed=1)=0 200_ms_later=0 ActivateObject_again=00000000 the_sink's_GetCharacteristics=00000000 after_the_session's_Shutdown(00000000)=1 after_ShutdownObject(00000000)=1 after_all_Releases=1
+q1440.msclose.Close_without_Start.the_sink_activated_by_the_program	OK	0x00000000	-	ActivateObject=00000000 TopologySet=1 OnShutdown_calls: before=0 after_Close(00000000,Closed=1)=0 200_ms_later=0 the_sink's_GetCharacteristics=00000000 after_the_session's_Shutdown(00000000)=1 after_ShutdownObject(00000000)=1 after_all_Releases=1
+q1440.msclose.Shutdown_without_Close	OK	0x00000000	-	TopologySet=1 Start=00000000 Started=1 OnShutdown_calls: before=0 after_the_session's_Shutdown(00000000)=1 after_ShutdownObject(00000000)=1 after_all_Releases=1
+q1440.msclose.end	INFO	-	-	starts=8
+q1440.procs.STATIC.made_A	OK	0	kept	GetClassInfoEx A=ntdll/b W=ntdll/a GetWindowLongPtr A=ntdll/b W=ntdll/a GetClassLongPtr A=ntdll/b W=ntdll/a
+q1440.procs.STATIC.made_W	OK	1	kept	GetClassInfoEx A=ntdll/b W=ntdll/a GetWindowLongPtr A=ntdll/b W=ntdll/a GetClassLongPtr A=ntdll/b W=ntdll/a
+q1440.procs.BUTTON.made_A	OK	0	kept	GetClassInfoEx A=ntdll/b W=ntdll/a GetWindowLongPtr A=ntdll/b W=ntdll/a GetClassLongPtr A=ntdll/b W=ntdll/a
+q1440.procs.BUTTON.made_W	OK	1	kept	GetClassInfoEx A=ntdll/b W=ntdll/a GetWindowLongPtr A=ntdll/b W=ntdll/a GetClassLongPtr A=ntdll/b W=ntdll/a
+q1440.procs.EDIT.made_A	OK	0	kept	GetClassInfoEx A=ntdll/b W=ntdll/a GetWindowLongPtr A=ntdll/b W=HANDLE/c GetClassLongPtr A=ntdll/b W=ntdll/a
+q1440.procs.EDIT.made_W	OK	1	kept	GetClassInfoEx A=ntdll/b W=ntdll/a GetWindowLongPtr A=HANDLE/c W=ntdll/a GetClassLongPtr A=ntdll/b W=ntdll/a
+q1440.procs.LISTBOX.made_A	OK	0	kept	GetClassInfoEx A=ntdll/b W=ntdll/a GetWindowLongPtr A=ntdll/b W=ntdll/a GetClassLongPtr A=ntdll/b W=ntdll/a
+q1440.procs.LISTBOX.made_W	OK	1	kept	GetClassInfoEx A=ntdll/b W=ntdll/a GetWindowLongPtr A=ntdll/b W=ntdll/a GetClassLongPtr A=ntdll/b W=ntdll/a
+q1440.procs.COMBOBOX.made_A	OK	0	kept	GetClassInfoEx A=ntdll/b W=ntdll/a GetWindowLongPtr A=ntdll/b W=ntdll/a GetClassLongPtr A=ntdll/b W=ntdll/a
+q1440.procs.COMBOBOX.made_W	OK	1	kept	GetClassInfoEx A=ntdll/b W=ntdll/a GetWindowLongPtr A=ntdll/b W=ntdll/a GetClassLongPtr A=ntdll/b W=ntdll/a
+q1440.procs.SCROLLBAR.made_A	OK	1	kept	GetClassInfoEx A=ntdll/b W=ntdll/a GetWindowLongPtr A=HANDLE/c W=ntdll/a GetClassLongPtr A=ntdll/b W=ntdll/a
+q1440.procs.SCROLLBAR.made_W	OK	1	kept	GetClassInfoEx A=ntdll/b W=ntdll/a GetWindowLongPtr A=ntdll/b W=ntdll/a GetClassLongPtr A=ntdll/b W=ntdll/a
+q1440.procs.ComboLBox.made_A	OK	0	kept	GetClassInfoEx A=ntdll/b W=ntdll/a GetWindowLongPtr A=ntdll/b W=ntdll/a GetClassLongPtr A=ntdll/b W=ntdll/a
+q1440.procs.ComboLBox.made_W	OK	1	kept	GetClassInfoEx A=ntdll/b W=ntdll/a GetWindowLongPtr A=ntdll/b W=ntdll/a GetClassLongPtr A=ntdll/b W=ntdll/a
+q1440.procs.MDICLIENT.made_A	OK	0	kept	GetClassInfoEx A=ntdll/b W=ntdll/a GetWindowLongPtr A=ntdll/b W=ntdll/a GetClassLongPtr A=ntdll/b W=ntdll/a
+q1440.procs.MDICLIENT.made_W	OK	1	kept	GetClassInfoEx A=ntdll/b W=ntdll/a GetWindowLongPtr A=ntdll/b W=ntdll/a GetClassLongPtr A=ntdll/b W=ntdll/a
+q1440.procs.SysListView32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.SysListView32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.SysHeader32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.SysHeader32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.SysTreeView32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.SysTreeView32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.msctls_progress32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.msctls_progress32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.msctls_statusbar32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.msctls_statusbar32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.msctls_trackbar32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.msctls_trackbar32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.msctls_updown32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.msctls_updown32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.msctls_hotkey32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.msctls_hotkey32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.tooltips_class32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.tooltips_class32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.ToolbarWindow32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.ToolbarWindow32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.SysTabControl32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.SysTabControl32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.SysLink.made_A	OK	-1	kept	GetClassInfoEx A=none W=none
+q1440.procs.SysLink.made_W	OK	-1	kept	GetClassInfoEx A=none W=none
+q1440.procs.ReBarWindow32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.ReBarWindow32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs.RichEdit20W.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=riched20/a GetWindowLongPtr A=HANDLE/c W=riched20/a GetClassLongPtr A=HANDLE/d W=riched20/a
+q1440.procs.RichEdit20W.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=riched20/a GetWindowLongPtr A=HANDLE/c W=riched20/a GetClassLongPtr A=HANDLE/d W=riched20/a
+q1440.procs.RichEdit20A.made_A	OK	0	kept	GetClassInfoEx A=riched20/b W=HANDLE/a GetWindowLongPtr A=riched20/b W=HANDLE/c GetClassLongPtr A=riched20/b W=HANDLE/d
+q1440.procs.RichEdit20A.made_W	OK	0	kept	GetClassInfoEx A=riched20/b W=HANDLE/a GetWindowLongPtr A=riched20/b W=HANDLE/c GetClassLongPtr A=riched20/b W=HANDLE/d
+q1440.procs.RICHEDIT50W.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=msftedit/a GetWindowLongPtr A=HANDLE/c W=msftedit/a GetClassLongPtr A=HANDLE/d W=msftedit/a
+q1440.procs.RICHEDIT50W.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=msftedit/a GetWindowLongPtr A=HANDLE/c W=msftedit/a GetClassLongPtr A=HANDLE/d W=msftedit/a
+q1440.procs.RichEdit.made_A	OK	0	kept	GetClassInfoEx A=riched20/b W=HANDLE/a GetWindowLongPtr A=riched20/b W=HANDLE/c GetClassLongPtr A=riched20/b W=HANDLE/d
+q1440.procs.RichEdit.made_W	OK	0	kept	GetClassInfoEx A=riched20/b W=HANDLE/a GetWindowLongPtr A=riched20/b W=HANDLE/c GetClassLongPtr A=riched20/b W=HANDLE/d
+q1440.procs.end	INFO	-	-	starts=51
+q1440.procs_v6.STATIC.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.STATIC.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.BUTTON.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.BUTTON.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.EDIT.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.EDIT.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.LISTBOX.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.LISTBOX.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.COMBOBOX.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.COMBOBOX.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.SCROLLBAR.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.SCROLLBAR.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.ComboLBox.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.ComboLBox.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.MDICLIENT.made_A	OK	0	kept	GetClassInfoEx A=ntdll/b W=ntdll/a GetWindowLongPtr A=ntdll/b W=ntdll/a GetClassLongPtr A=ntdll/b W=ntdll/a
+q1440.procs_v6.MDICLIENT.made_W	OK	1	kept	GetClassInfoEx A=ntdll/b W=ntdll/a GetWindowLongPtr A=ntdll/b W=ntdll/a GetClassLongPtr A=ntdll/b W=ntdll/a
+q1440.procs_v6.SysListView32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/d GetClassLongPtr A=HANDLE/e W=comctl32/a
+q1440.procs_v6.SysListView32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/d GetClassLongPtr A=HANDLE/e W=comctl32/a
+q1440.procs_v6.SysHeader32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.SysHeader32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.SysTreeView32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.SysTreeView32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.msctls_progress32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.msctls_progress32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.msctls_statusbar32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.msctls_statusbar32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.msctls_trackbar32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.msctls_trackbar32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.msctls_updown32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.msctls_updown32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.msctls_hotkey32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.msctls_hotkey32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.tooltips_class32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.tooltips_class32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.ToolbarWindow32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.ToolbarWindow32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.SysTabControl32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.SysTabControl32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.SysLink.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.SysLink.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.ReBarWindow32.made_A	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.ReBarWindow32.made_W	OK	1	kept	GetClassInfoEx A=HANDLE/b W=comctl32/a GetWindowLongPtr A=HANDLE/c W=comctl32/a GetClassLongPtr A=HANDLE/d W=comctl32/a
+q1440.procs_v6.end	INFO	-	-	starts=43
+q1440.text.EDIT.made_A.WM_GETTEXT.procedure_from_the_A_getter.CallWindowProcA	OK	4	-	6472656900CCCCCCCCCCCCCC
+q1440.text.EDIT.made_A.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_A_getter.CallWindowProcA	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.EDIT.made_A.WM_GETTEXT.procedure_from_the_A_getter.CallWindowProcW	OK	4	-	6472656900CCCCCCCCCCCCCC
+q1440.text.EDIT.made_A.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_A_getter.CallWindowProcW	OK	1	-	GetWindowTextW=0076 
+q1440.text.EDIT.made_A.WM_GETTEXT.procedure_from_the_W_getter.CallWindowProcA	OK	4	-	6472656900CCCCCCCCCCCCCC
+q1440.text.EDIT.made_A.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_W_getter.CallWindowProcA	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.EDIT.made_A.WM_GETTEXT.procedure_from_the_W_getter.CallWindowProcW	OK	4	-	64007200650069000000CCCC
+q1440.text.EDIT.made_A.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_W_getter.CallWindowProcW	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.EDIT.made_A	OK	1	kept	the rows above have their own keys
+q1440.text.EDIT.made_W.WM_GETTEXT.procedure_from_the_A_getter.CallWindowProcA	OK	4	-	6472656900CCCCCCCCCCCCCC
+q1440.text.EDIT.made_W.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_A_getter.CallWindowProcA	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.EDIT.made_W.WM_GETTEXT.procedure_from_the_A_getter.CallWindowProcW	OK	4	-	64007200650069000000CCCC
+q1440.text.EDIT.made_W.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_A_getter.CallWindowProcW	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.EDIT.made_W.WM_GETTEXT.procedure_from_the_W_getter.CallWindowProcA	OK	4	-	64007200650069000000CCCC
+q1440.text.EDIT.made_W.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_W_getter.CallWindowProcA	OK	1	-	GetWindowTextW=6976 7265 0021 
+q1440.text.EDIT.made_W.WM_GETTEXT.procedure_from_the_W_getter.CallWindowProcW	OK	4	-	64007200650069000000CCCC
+q1440.text.EDIT.made_W.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_W_getter.CallWindowProcW	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.EDIT.made_W	OK	1	kept	the rows above have their own keys
+q1440.text.STATIC.made_A.WM_GETTEXT.procedure_from_the_A_getter.CallWindowProcA	OK	4	-	6472656900CCCCCCCCCCCCCC
+q1440.text.STATIC.made_A.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_A_getter.CallWindowProcA	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.STATIC.made_A.WM_GETTEXT.procedure_from_the_A_getter.CallWindowProcW	OK	4	-	6472656900CCCCCCCCCCCCCC
+q1440.text.STATIC.made_A.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_A_getter.CallWindowProcW	OK	1	-	GetWindowTextW=0076 
+q1440.text.STATIC.made_A.WM_GETTEXT.procedure_from_the_W_getter.CallWindowProcA	OK	4	-	64007200650069000000CCCC
+q1440.text.STATIC.made_A.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_W_getter.CallWindowProcA	OK	1	-	GetWindowTextW=003F 003F 0021 
+q1440.text.STATIC.made_A.WM_GETTEXT.procedure_from_the_W_getter.CallWindowProcW	OK	4	-	64007200650069000000CCCC
+q1440.text.STATIC.made_A.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_W_getter.CallWindowProcW	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.STATIC.made_A	OK	1	kept	the rows above have their own keys
+q1440.text.STATIC.made_W.WM_GETTEXT.procedure_from_the_A_getter.CallWindowProcA	OK	4	-	6472656900CCCCCCCCCCCCCC
+q1440.text.STATIC.made_W.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_A_getter.CallWindowProcA	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.STATIC.made_W.WM_GETTEXT.procedure_from_the_A_getter.CallWindowProcW	OK	4	-	6472656900CCCCCCCCCCCCCC
+q1440.text.STATIC.made_W.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_A_getter.CallWindowProcW	OK	1	-	GetWindowTextW=0076 
+q1440.text.STATIC.made_W.WM_GETTEXT.procedure_from_the_W_getter.CallWindowProcA	OK	4	-	64007200650069000000CCCC
+q1440.text.STATIC.made_W.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_W_getter.CallWindowProcA	OK	1	-	GetWindowTextW=6976 7265 0021 
+q1440.text.STATIC.made_W.WM_GETTEXT.procedure_from_the_W_getter.CallWindowProcW	OK	4	-	64007200650069000000CCCC
+q1440.text.STATIC.made_W.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_W_getter.CallWindowProcW	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.STATIC.made_W	OK	1	kept	the rows above have their own keys
+q1440.text.BUTTON.made_A.WM_GETTEXT.procedure_from_the_A_getter.CallWindowProcA	OK	4	-	6472656900CCCCCCCCCCCCCC
+q1440.text.BUTTON.made_A.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_A_getter.CallWindowProcA	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.BUTTON.made_A.WM_GETTEXT.procedure_from_the_A_getter.CallWindowProcW	OK	4	-	6472656900CCCCCCCCCCCCCC
+q1440.text.BUTTON.made_A.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_A_getter.CallWindowProcW	OK	1	-	GetWindowTextW=0076 
+q1440.text.BUTTON.made_A.WM_GETTEXT.procedure_from_the_W_getter.CallWindowProcA	OK	4	-	64007200650069000000CCCC
+q1440.text.BUTTON.made_A.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_W_getter.CallWindowProcA	OK	1	-	GetWindowTextW=003F 003F 0021 
+q1440.text.BUTTON.made_A.WM_GETTEXT.procedure_from_the_W_getter.CallWindowProcW	OK	4	-	64007200650069000000CCCC
+q1440.text.BUTTON.made_A.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_W_getter.CallWindowProcW	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.BUTTON.made_A	OK	1	kept	the rows above have their own keys
+q1440.text.BUTTON.made_W.WM_GETTEXT.procedure_from_the_A_getter.CallWindowProcA	OK	4	-	6472656900CCCCCCCCCCCCCC
+q1440.text.BUTTON.made_W.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_A_getter.CallWindowProcA	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.BUTTON.made_W.WM_GETTEXT.procedure_from_the_A_getter.CallWindowProcW	OK	4	-	6472656900CCCCCCCCCCCCCC
+q1440.text.BUTTON.made_W.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_A_getter.CallWindowProcW	OK	1	-	GetWindowTextW=0076 
+q1440.text.BUTTON.made_W.WM_GETTEXT.procedure_from_the_W_getter.CallWindowProcA	OK	4	-	64007200650069000000CCCC
+q1440.text.BUTTON.made_W.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_W_getter.CallWindowProcA	OK	1	-	GetWindowTextW=6976 7265 0021 
+q1440.text.BUTTON.made_W.WM_GETTEXT.procedure_from_the_W_getter.CallWindowProcW	OK	4	-	64007200650069000000CCCC
+q1440.text.BUTTON.made_W.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_W_getter.CallWindowProcW	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.BUTTON.made_W	OK	1	kept	the rows above have their own keys
+q1440.text.RichEdit20W.made_A.WM_GETTEXT.procedure_from_the_A_getter.CallWindowProcA	OK	4	-	6472656900CCCCCCCCCCCCCC
+q1440.text.RichEdit20W.made_A.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_A_getter.CallWindowProcA	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.RichEdit20W.made_A.WM_GETTEXT.procedure_from_the_A_getter.CallWindowProcW	OK	4	-	64007200650069000000CCCC
+q1440.text.RichEdit20W.made_A.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_A_getter.CallWindowProcW	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.RichEdit20W.made_A.WM_GETTEXT.procedure_from_the_W_getter.CallWindowProcA	OK	4	-	64007200650069000000CCCC
+q1440.text.RichEdit20W.made_A.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_W_getter.CallWindowProcA	OK	1	-	GetWindowTextW=6976 7265 0021 
+q1440.text.RichEdit20W.made_A.WM_GETTEXT.procedure_from_the_W_getter.CallWindowProcW	OK	4	-	64007200650069000000CCCC
+q1440.text.RichEdit20W.made_A.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_W_getter.CallWindowProcW	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.RichEdit20W.made_A	OK	1	kept	the rows above have their own keys
+q1440.text.RichEdit20W.made_W.WM_GETTEXT.procedure_from_the_A_getter.CallWindowProcA	OK	4	-	6472656900CCCCCCCCCCCCCC
+q1440.text.RichEdit20W.made_W.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_A_getter.CallWindowProcA	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.RichEdit20W.made_W.WM_GETTEXT.procedure_from_the_A_getter.CallWindowProcW	OK	4	-	64007200650069000000CCCC
+q1440.text.RichEdit20W.made_W.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_A_getter.CallWindowProcW	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.RichEdit20W.made_W.WM_GETTEXT.procedure_from_the_W_getter.CallWindowProcA	OK	4	-	64007200650069000000CCCC
+q1440.text.RichEdit20W.made_W.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_W_getter.CallWindowProcA	OK	1	-	GetWindowTextW=6976 7265 0021 
+q1440.text.RichEdit20W.made_W.WM_GETTEXT.procedure_from_the_W_getter.CallWindowProcW	OK	4	-	64007200650069000000CCCC
+q1440.text.RichEdit20W.made_W.WM_SETTEXT_of_the_caller's_kind.procedure_from_the_W_getter.CallWindowProcW	OK	1	-	GetWindowTextW=0076 0069 0065 0072 0021 
+q1440.text.RichEdit20W.made_W	OK	1	kept	the rows above have their own keys
+q1440.text.end	INFO	-	-	starts=9
+q1440.line575.test_class.STATIC.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.STATIC.made_A.line_70	OK	0	-	WRONG: GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod)
+q1440.line575.test_class.STATIC.made_A.line_80	OK	0	-	WRONG: in_image((const void *)own, mod)
+q1440.line575.test_class.STATIC.made_A.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.STATIC.made_A.line_81	OK	0	-	WRONG: in_image((const void *)cpw, mod)
+q1440.line575.test_class.STATIC.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.STATIC.made_A.line_107	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.STATIC.made_A.line_110	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.STATIC.made_A.line_127	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.STATIC.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.STATIC.made_A.line_110.2	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.STATIC.made_A.line_137.2	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.STATIC.made_A.line_146	OK	0	-	WRONG: CallWindowProcW(pa, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && !wide_made ? !strcmp((char *)w, "drei") : !lstrcmpW(w, L"drei"))
+q1440.line575.test_class.STATIC.made_A.line_147	OK	0	-	WRONG: CallWindowProcA(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && wide_made ? !lstrcmpW(w, L"drei") : !strcmp((char *)w, "drei"))
+q1440.line575.test_class.STATIC.made_A.line_149	OK	0	-	WRONG: CallWindowProcA(pa, h, WM_GETTEXT, 32, (LPARAM)a) == 5 && !strcmp(a, "vier!")
+q1440.line575.test_class.STATIC.made_A.line_150	OK	0	-	WRONG: CallWindowProcW(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 5 && !lstrcmpW(w, L"vier!")
+q1440.line575.test_class.STATIC.made_A.line_151	OK	0	-	WRONG: GetWindowTextA(h, a, 32) == 5 && !strcmp(a, "vier!")
+q1440.line575.test_class.STATIC.made_A	OK	17	kept	checks=56 wrong=17 69 70 80 80 81 81 107 110 127 107 110 137 146 147 149 150 151 
+q1440.line575.test_class.STATIC.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.STATIC.made_W.line_70	OK	0	-	WRONG: GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod)
+q1440.line575.test_class.STATIC.made_W.line_80	OK	0	-	WRONG: in_image((const void *)own, mod)
+q1440.line575.test_class.STATIC.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.STATIC.made_W.line_81	OK	0	-	WRONG: in_image((const void *)cpw, mod)
+q1440.line575.test_class.STATIC.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.STATIC.made_W.line_107	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.STATIC.made_W.line_110	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.STATIC.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.STATIC.made_W.line_110.2	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.STATIC.made_W.line_127.2	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.STATIC.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.STATIC.made_W.line_146	OK	0	-	WRONG: CallWindowProcW(pa, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && !wide_made ? !strcmp((char *)w, "drei") : !lstrcmpW(w, L"drei"))
+q1440.line575.test_class.STATIC.made_W.line_147	OK	0	-	WRONG: CallWindowProcA(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && wide_made ? !lstrcmpW(w, L"drei") : !strcmp((char *)w, "drei"))
+q1440.line575.test_class.STATIC.made_W.line_149	OK	0	-	WRONG: CallWindowProcA(pa, h, WM_GETTEXT, 32, (LPARAM)a) == 5 && !strcmp(a, "vier!")
+q1440.line575.test_class.STATIC.made_W.line_150	OK	0	-	WRONG: CallWindowProcW(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 5 && !lstrcmpW(w, L"vier!")
+q1440.line575.test_class.STATIC.made_W.line_151	OK	0	-	WRONG: GetWindowTextA(h, a, 32) == 5 && !strcmp(a, "vier!")
+q1440.line575.test_class.STATIC.made_W	OK	17	kept	checks=56 wrong=17 69 70 80 80 81 81 107 110 107 110 127 137 146 147 149 150 151 
+q1440.line575.test_class.BUTTON.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.BUTTON.made_A.line_70	OK	0	-	WRONG: GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod)
+q1440.line575.test_class.BUTTON.made_A.line_80	OK	0	-	WRONG: in_image((const void *)own, mod)
+q1440.line575.test_class.BUTTON.made_A.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.BUTTON.made_A.line_81	OK	0	-	WRONG: in_image((const void *)cpw, mod)
+q1440.line575.test_class.BUTTON.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.BUTTON.made_A.line_107	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.BUTTON.made_A.line_110	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.BUTTON.made_A.line_127	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.BUTTON.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.BUTTON.made_A.line_110.2	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.BUTTON.made_A.line_137.2	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.BUTTON.made_A.line_146	OK	0	-	WRONG: CallWindowProcW(pa, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && !wide_made ? !strcmp((char *)w, "drei") : !lstrcmpW(w, L"drei"))
+q1440.line575.test_class.BUTTON.made_A.line_147	OK	0	-	WRONG: CallWindowProcA(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && wide_made ? !lstrcmpW(w, L"drei") : !strcmp((char *)w, "drei"))
+q1440.line575.test_class.BUTTON.made_A.line_149	OK	0	-	WRONG: CallWindowProcA(pa, h, WM_GETTEXT, 32, (LPARAM)a) == 5 && !strcmp(a, "vier!")
+q1440.line575.test_class.BUTTON.made_A.line_150	OK	0	-	WRONG: CallWindowProcW(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 5 && !lstrcmpW(w, L"vier!")
+q1440.line575.test_class.BUTTON.made_A.line_151	OK	0	-	WRONG: GetWindowTextA(h, a, 32) == 5 && !strcmp(a, "vier!")
+q1440.line575.test_class.BUTTON.made_A	OK	17	kept	checks=56 wrong=17 69 70 80 80 81 81 107 110 127 107 110 137 146 147 149 150 151 
+q1440.line575.test_class.BUTTON.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.BUTTON.made_W.line_70	OK	0	-	WRONG: GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod)
+q1440.line575.test_class.BUTTON.made_W.line_80	OK	0	-	WRONG: in_image((const void *)own, mod)
+q1440.line575.test_class.BUTTON.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.BUTTON.made_W.line_81	OK	0	-	WRONG: in_image((const void *)cpw, mod)
+q1440.line575.test_class.BUTTON.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.BUTTON.made_W.line_107	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.BUTTON.made_W.line_110	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.BUTTON.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.BUTTON.made_W.line_110.2	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.BUTTON.made_W.line_127.2	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.BUTTON.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.BUTTON.made_W.line_146	OK	0	-	WRONG: CallWindowProcW(pa, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && !wide_made ? !strcmp((char *)w, "drei") : !lstrcmpW(w, L"drei"))
+q1440.line575.test_class.BUTTON.made_W.line_147	OK	0	-	WRONG: CallWindowProcA(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && wide_made ? !lstrcmpW(w, L"drei") : !strcmp((char *)w, "drei"))
+q1440.line575.test_class.BUTTON.made_W.line_149	OK	0	-	WRONG: CallWindowProcA(pa, h, WM_GETTEXT, 32, (LPARAM)a) == 5 && !strcmp(a, "vier!")
+q1440.line575.test_class.BUTTON.made_W.line_150	OK	0	-	WRONG: CallWindowProcW(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 5 && !lstrcmpW(w, L"vier!")
+q1440.line575.test_class.BUTTON.made_W.line_151	OK	0	-	WRONG: GetWindowTextA(h, a, 32) == 5 && !strcmp(a, "vier!")
+q1440.line575.test_class.BUTTON.made_W	OK	17	kept	checks=56 wrong=17 69 70 80 80 81 81 107 110 107 110 127 137 146 147 149 150 151 
+q1440.line575.test_class.EDIT.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.EDIT.made_A.line_70	OK	0	-	WRONG: GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod)
+q1440.line575.test_class.EDIT.made_A.line_80	OK	0	-	WRONG: in_image((const void *)own, mod)
+q1440.line575.test_class.EDIT.made_A.line_81	OK	0	-	WRONG: in_image((const void *)cpw, mod)
+q1440.line575.test_class.EDIT.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.EDIT.made_A.line_110	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.EDIT.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.EDIT.made_A.line_110.2	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.EDIT.made_A.line_137.2	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.EDIT.made_A.line_138.2	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.EDIT.made_A.line_149	OK	0	-	WRONG: CallWindowProcA(pa, h, WM_GETTEXT, 32, (LPARAM)a) == 5 && !strcmp(a, "vier!")
+q1440.line575.test_class.EDIT.made_A.line_150	OK	0	-	WRONG: CallWindowProcW(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 5 && !lstrcmpW(w, L"vier!")
+q1440.line575.test_class.EDIT.made_A.line_151	OK	0	-	WRONG: GetWindowTextA(h, a, 32) == 5 && !strcmp(a, "vier!")
+q1440.line575.test_class.EDIT.made_A	OK	13	kept	checks=61 wrong=13 69 70 80 81 81 110 107 110 137 138 149 150 151 
+q1440.line575.test_class.EDIT.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.EDIT.made_W.line_70	OK	0	-	WRONG: GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod)
+q1440.line575.test_class.EDIT.made_W.line_80	OK	0	-	WRONG: in_image((const void *)own, mod)
+q1440.line575.test_class.EDIT.made_W.line_81	OK	0	-	WRONG: in_image((const void *)cpw, mod)
+q1440.line575.test_class.EDIT.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.EDIT.made_W.line_107	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.EDIT.made_W.line_110	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.EDIT.made_W.line_110.2	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.EDIT.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.EDIT.made_W.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.EDIT.made_W.line_146	OK	0	-	WRONG: CallWindowProcW(pa, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && !wide_made ? !strcmp((char *)w, "drei") : !lstrcmpW(w, L"drei"))
+q1440.line575.test_class.EDIT.made_W.line_147	OK	0	-	WRONG: CallWindowProcA(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && wide_made ? !lstrcmpW(w, L"drei") : !strcmp((char *)w, "drei"))
+q1440.line575.test_class.EDIT.made_W	OK	12	kept	checks=61 wrong=12 69 70 80 81 81 107 110 110 137 138 146 147 
+q1440.line575.test_class.LISTBOX.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.LISTBOX.made_A.line_70	OK	0	-	WRONG: GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod)
+q1440.line575.test_class.LISTBOX.made_A.line_80	OK	0	-	WRONG: in_image((const void *)own, mod)
+q1440.line575.test_class.LISTBOX.made_A.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.LISTBOX.made_A.line_81	OK	0	-	WRONG: in_image((const void *)cpw, mod)
+q1440.line575.test_class.LISTBOX.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.LISTBOX.made_A.line_107	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.LISTBOX.made_A.line_110	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.LISTBOX.made_A.line_127	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.LISTBOX.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.LISTBOX.made_A.line_110.2	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.LISTBOX.made_A.line_137.2	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.LISTBOX.made_A	OK	12	kept	checks=33 wrong=12 69 70 80 80 81 81 107 110 127 107 110 137 
+q1440.line575.test_class.LISTBOX.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.LISTBOX.made_W.line_70	OK	0	-	WRONG: GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod)
+q1440.line575.test_class.LISTBOX.made_W.line_80	OK	0	-	WRONG: in_image((const void *)own, mod)
+q1440.line575.test_class.LISTBOX.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.LISTBOX.made_W.line_81	OK	0	-	WRONG: in_image((const void *)cpw, mod)
+q1440.line575.test_class.LISTBOX.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.LISTBOX.made_W.line_107	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.LISTBOX.made_W.line_110	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.LISTBOX.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.LISTBOX.made_W.line_110.2	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.LISTBOX.made_W.line_127.2	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.LISTBOX.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.LISTBOX.made_W	OK	12	kept	checks=33 wrong=12 69 70 80 80 81 81 107 110 107 110 127 137 
+q1440.line575.test_class.COMBOBOX.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.COMBOBOX.made_A.line_70	OK	0	-	WRONG: GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod)
+q1440.line575.test_class.COMBOBOX.made_A.line_80	OK	0	-	WRONG: in_image((const void *)own, mod)
+q1440.line575.test_class.COMBOBOX.made_A.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.COMBOBOX.made_A.line_81	OK	0	-	WRONG: in_image((const void *)cpw, mod)
+q1440.line575.test_class.COMBOBOX.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.COMBOBOX.made_A.line_107	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.COMBOBOX.made_A.line_110	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.COMBOBOX.made_A.line_127	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.COMBOBOX.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.COMBOBOX.made_A.line_110.2	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.COMBOBOX.made_A.line_137.2	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.COMBOBOX.made_A	OK	12	kept	checks=33 wrong=12 69 70 80 80 81 81 107 110 127 107 110 137 
+q1440.line575.test_class.COMBOBOX.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.COMBOBOX.made_W.line_70	OK	0	-	WRONG: GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod)
+q1440.line575.test_class.COMBOBOX.made_W.line_80	OK	0	-	WRONG: in_image((const void *)own, mod)
+q1440.line575.test_class.COMBOBOX.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.COMBOBOX.made_W.line_81	OK	0	-	WRONG: in_image((const void *)cpw, mod)
+q1440.line575.test_class.COMBOBOX.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.COMBOBOX.made_W.line_107	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.COMBOBOX.made_W.line_110	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.COMBOBOX.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.COMBOBOX.made_W.line_110.2	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.COMBOBOX.made_W.line_127.2	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.COMBOBOX.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.COMBOBOX.made_W	OK	12	kept	checks=33 wrong=12 69 70 80 80 81 81 107 110 107 110 127 137 
+q1440.line575.test_class.SCROLLBAR.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.SCROLLBAR.made_A.line_70	OK	0	-	WRONG: GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod)
+q1440.line575.test_class.SCROLLBAR.made_A.line_80	OK	0	-	WRONG: in_image((const void *)own, mod)
+q1440.line575.test_class.SCROLLBAR.made_A.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.SCROLLBAR.made_A.line_81	OK	0	-	WRONG: in_image((const void *)cpw, mod)
+q1440.line575.test_class.SCROLLBAR.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.SCROLLBAR.made_A.line_84	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.SCROLLBAR.made_A.line_107	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.SCROLLBAR.made_A.line_110	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.SCROLLBAR.made_A.line_123	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.SCROLLBAR.made_A.line_127	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.SCROLLBAR.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.SCROLLBAR.made_A.line_108.2	OK	0	-	WRONG: old_proc == (wide ? pw : pa)
+q1440.line575.test_class.SCROLLBAR.made_A.line_110.2	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.SCROLLBAR.made_A.line_123.2	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.SCROLLBAR.made_A.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.SCROLLBAR.made_A.line_137.2	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.SCROLLBAR.made_A.line_138.2	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.SCROLLBAR.made_A	OK	18	kept	checks=33 wrong=18 69 70 80 80 81 81 84 107 110 123 127 107 108 110 123 138 137 138 
+q1440.line575.test_class.SCROLLBAR.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.SCROLLBAR.made_W.line_70	OK	0	-	WRONG: GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod)
+q1440.line575.test_class.SCROLLBAR.made_W.line_80	OK	0	-	WRONG: in_image((const void *)own, mod)
+q1440.line575.test_class.SCROLLBAR.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.SCROLLBAR.made_W.line_81	OK	0	-	WRONG: in_image((const void *)cpw, mod)
+q1440.line575.test_class.SCROLLBAR.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.SCROLLBAR.made_W.line_107	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.SCROLLBAR.made_W.line_110	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.SCROLLBAR.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.SCROLLBAR.made_W.line_110.2	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.SCROLLBAR.made_W.line_127.2	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.SCROLLBAR.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.SCROLLBAR.made_W	OK	12	kept	checks=33 wrong=12 69 70 80 80 81 81 107 110 107 110 127 137 
+q1440.line575.test_class.ComboLBox.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.ComboLBox.made_A.line_70	OK	0	-	WRONG: GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod)
+q1440.line575.test_class.ComboLBox.made_A.line_80	OK	0	-	WRONG: in_image((const void *)own, mod)
+q1440.line575.test_class.ComboLBox.made_A.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.ComboLBox.made_A.line_81	OK	0	-	WRONG: in_image((const void *)cpw, mod)
+q1440.line575.test_class.ComboLBox.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.ComboLBox.made_A.line_107	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.ComboLBox.made_A.line_110	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.ComboLBox.made_A.line_127	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.ComboLBox.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.ComboLBox.made_A.line_110.2	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.ComboLBox.made_A.line_137.2	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.ComboLBox.made_A	OK	12	kept	checks=33 wrong=12 69 70 80 80 81 81 107 110 127 107 110 137 
+q1440.line575.test_class.ComboLBox.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.ComboLBox.made_W.line_70	OK	0	-	WRONG: GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod)
+q1440.line575.test_class.ComboLBox.made_W.line_80	OK	0	-	WRONG: in_image((const void *)own, mod)
+q1440.line575.test_class.ComboLBox.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.ComboLBox.made_W.line_81	OK	0	-	WRONG: in_image((const void *)cpw, mod)
+q1440.line575.test_class.ComboLBox.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.ComboLBox.made_W.line_107	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.ComboLBox.made_W.line_110	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.ComboLBox.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.ComboLBox.made_W.line_110.2	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.ComboLBox.made_W.line_127.2	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.ComboLBox.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.ComboLBox.made_W	OK	12	kept	checks=33 wrong=12 69 70 80 80 81 81 107 110 107 110 127 137 
+q1440.line575.test_class.SysListView32.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.SysListView32.made_A.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.SysListView32.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.SysListView32.made_A.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.SysListView32.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.SysListView32.made_A.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.SysListView32.made_A.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.SysListView32.made_A	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.SysListView32.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.SysListView32.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.SysListView32.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.SysListView32.made_W.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.SysListView32.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.SysListView32.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.SysListView32.made_W.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.SysListView32.made_W	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.SysHeader32.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.SysHeader32.made_A.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.SysHeader32.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.SysHeader32.made_A.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.SysHeader32.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.SysHeader32.made_A.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.SysHeader32.made_A.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.SysHeader32.made_A	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.SysHeader32.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.SysHeader32.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.SysHeader32.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.SysHeader32.made_W.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.SysHeader32.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.SysHeader32.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.SysHeader32.made_W.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.SysHeader32.made_W	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.SysTreeView32.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.SysTreeView32.made_A.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.SysTreeView32.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.SysTreeView32.made_A.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.SysTreeView32.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.SysTreeView32.made_A.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.SysTreeView32.made_A.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.SysTreeView32.made_A	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.SysTreeView32.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.SysTreeView32.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.SysTreeView32.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.SysTreeView32.made_W.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.SysTreeView32.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.SysTreeView32.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.SysTreeView32.made_W.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.SysTreeView32.made_W	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.msctls_progress32.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.msctls_progress32.made_A.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.msctls_progress32.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.msctls_progress32.made_A.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.msctls_progress32.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.msctls_progress32.made_A.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.msctls_progress32.made_A.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.msctls_progress32.made_A	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.msctls_progress32.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.msctls_progress32.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.msctls_progress32.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.msctls_progress32.made_W.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.msctls_progress32.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.msctls_progress32.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.msctls_progress32.made_W.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.msctls_progress32.made_W	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.msctls_statusbar32.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.msctls_statusbar32.made_A.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.msctls_statusbar32.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.msctls_statusbar32.made_A.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.msctls_statusbar32.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.msctls_statusbar32.made_A.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.msctls_statusbar32.made_A.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.msctls_statusbar32.made_A	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.msctls_statusbar32.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.msctls_statusbar32.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.msctls_statusbar32.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.msctls_statusbar32.made_W.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.msctls_statusbar32.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.msctls_statusbar32.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.msctls_statusbar32.made_W.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.msctls_statusbar32.made_W	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.msctls_trackbar32.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.msctls_trackbar32.made_A.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.msctls_trackbar32.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.msctls_trackbar32.made_A.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.msctls_trackbar32.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.msctls_trackbar32.made_A.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.msctls_trackbar32.made_A.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.msctls_trackbar32.made_A	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.msctls_trackbar32.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.msctls_trackbar32.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.msctls_trackbar32.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.msctls_trackbar32.made_W.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.msctls_trackbar32.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.msctls_trackbar32.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.msctls_trackbar32.made_W.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.msctls_trackbar32.made_W	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.msctls_updown32.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.msctls_updown32.made_A.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.msctls_updown32.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.msctls_updown32.made_A.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.msctls_updown32.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.msctls_updown32.made_A.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.msctls_updown32.made_A.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.msctls_updown32.made_A	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.msctls_updown32.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.msctls_updown32.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.msctls_updown32.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.msctls_updown32.made_W.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.msctls_updown32.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.msctls_updown32.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.msctls_updown32.made_W.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.msctls_updown32.made_W	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.msctls_hotkey32.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.msctls_hotkey32.made_A.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.msctls_hotkey32.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.msctls_hotkey32.made_A.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.msctls_hotkey32.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.msctls_hotkey32.made_A.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.msctls_hotkey32.made_A.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.msctls_hotkey32.made_A	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.msctls_hotkey32.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.msctls_hotkey32.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.msctls_hotkey32.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.msctls_hotkey32.made_W.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.msctls_hotkey32.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.msctls_hotkey32.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.msctls_hotkey32.made_W.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.msctls_hotkey32.made_W	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.tooltips_class32.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.tooltips_class32.made_A.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.tooltips_class32.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.tooltips_class32.made_A.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.tooltips_class32.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.tooltips_class32.made_A.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.tooltips_class32.made_A.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.tooltips_class32.made_A	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.tooltips_class32.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.tooltips_class32.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.tooltips_class32.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.tooltips_class32.made_W.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.tooltips_class32.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.tooltips_class32.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.tooltips_class32.made_W.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.tooltips_class32.made_W	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.ToolbarWindow32.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.ToolbarWindow32.made_A.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.ToolbarWindow32.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.ToolbarWindow32.made_A.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.ToolbarWindow32.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.ToolbarWindow32.made_A.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.ToolbarWindow32.made_A.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.ToolbarWindow32.made_A	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.ToolbarWindow32.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.ToolbarWindow32.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.ToolbarWindow32.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.ToolbarWindow32.made_W.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.ToolbarWindow32.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.ToolbarWindow32.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.ToolbarWindow32.made_W.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.ToolbarWindow32.made_W	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.SysTabControl32.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.SysTabControl32.made_A.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.SysTabControl32.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.SysTabControl32.made_A.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.SysTabControl32.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.SysTabControl32.made_A.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.SysTabControl32.made_A.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.SysTabControl32.made_A	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.SysTabControl32.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.SysTabControl32.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.SysTabControl32.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.SysTabControl32.made_W.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.SysTabControl32.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.SysTabControl32.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.SysTabControl32.made_W.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.SysTabControl32.made_W	OK	7	kept	checks=33 wrong=7 69 80 81 82 107 137 138 
+q1440.line575.test_class.SysLink.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.SysLink.made_A.line_70	OK	0	-	WRONG: GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod)
+q1440.line575.test_class.SysLink.made_A.line_74	OK	0	-	WRONG: parent && h
+q1440.line575.test_class.SysLink.made_A	OK	3	kept	checks=3 wrong=3 69 70 74 
+q1440.line575.test_class.SysLink.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.SysLink.made_W.line_70	OK	0	-	WRONG: GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod)
+q1440.line575.test_class.SysLink.made_W.line_74	OK	0	-	WRONG: parent && h
+q1440.line575.test_class.SysLink.made_W	OK	3	kept	checks=3 wrong=3 69 70 74 
+q1440.line575.test_class.RichEdit20W.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.RichEdit20W.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.RichEdit20W.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.RichEdit20W.made_W.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.RichEdit20W.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.RichEdit20W.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.RichEdit20W.made_W.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.RichEdit20W.made_W.line_146	OK	0	-	WRONG: CallWindowProcW(pa, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && !wide_made ? !strcmp((char *)w, "drei") : !lstrcmpW(w, L"drei"))
+q1440.line575.test_class.RichEdit20W.made_W.line_147	OK	0	-	WRONG: CallWindowProcA(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && wide_made ? !lstrcmpW(w, L"drei") : !strcmp((char *)w, "drei"))
+q1440.line575.test_class.RichEdit20W.made_W	OK	9	kept	checks=56 wrong=9 69 80 81 82 107 137 138 146 147 
+q1440.line575.test_class.RichEdit20A.made_A.line_70	OK	0	-	WRONG: GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod)
+q1440.line575.test_class.RichEdit20A.made_A.line_80	OK	0	-	WRONG: in_image((const void *)own, mod)
+q1440.line575.test_class.RichEdit20A.made_A.line_81	OK	0	-	WRONG: in_image((const void *)cpw, mod)
+q1440.line575.test_class.RichEdit20A.made_A.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.RichEdit20A.made_A.line_87	EXC:C0000005	-	-	WRONG: own(h, WM_GETTEXTLENGTH, 0, 0) == 3
+q1440.line575.test_class.RichEdit20A.made_A.line_99	OK	0	-	WRONG: hk && hook_seen == 1 && !hook_bad
+q1440.line575.test_class.RichEdit20A.made_A.line_107	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.RichEdit20A.made_A.line_110	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.RichEdit20A.made_A.line_110.2	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.RichEdit20A.made_A.line_137.2	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.RichEdit20A.made_A.line_138.2	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.RichEdit20A.made_A.line_146	OK	0	-	WRONG: CallWindowProcW(pa, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && !wide_made ? !strcmp((char *)w, "drei") : !lstrcmpW(w, L"drei"))
+q1440.line575.test_class.RichEdit20A.made_A.line_149	OK	0	-	WRONG: CallWindowProcA(pa, h, WM_GETTEXT, 32, (LPARAM)a) == 5 && !strcmp(a, "vier!")
+q1440.line575.test_class.RichEdit20A.made_A.line_150	OK	0	-	WRONG: CallWindowProcW(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 5 && !lstrcmpW(w, L"vier!")
+q1440.line575.test_class.RichEdit20A.made_A.line_151	OK	0	-	WRONG: GetWindowTextA(h, a, 32) == 5 && !strcmp(a, "vier!")
+q1440.line575.test_class.RichEdit20A.made_A	OK	15	kept	checks=56 wrong=15 70 80 81 82 87(C0000005) 99 107 110 110 137 138 146 149 150 151 
+q1440.line575.test_class.RICHEDIT50W.made_W.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.RICHEDIT50W.made_W.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.RICHEDIT50W.made_W.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.RICHEDIT50W.made_W.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.RICHEDIT50W.made_W.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.RICHEDIT50W.made_W.line_137	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.RICHEDIT50W.made_W.line_138	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.RICHEDIT50W.made_W.line_146	OK	0	-	WRONG: CallWindowProcW(pa, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && !wide_made ? !strcmp((char *)w, "drei") : !lstrcmpW(w, L"drei"))
+q1440.line575.test_class.RICHEDIT50W.made_W.line_147	OK	0	-	WRONG: CallWindowProcA(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && wide_made ? !lstrcmpW(w, L"drei") : !strcmp((char *)w, "drei"))
+q1440.line575.test_class.RICHEDIT50W.made_W	OK	9	kept	checks=56 wrong=9 69 80 81 82 107 137 138 146 147 
+q1440.line575.test_class.RichEdit.made_A.line_69	OK	0	-	WRONG: GetClassInfoExA(NULL, cls, &ca) && in_image((const void *)ca.lpfnWndProc, mod)
+q1440.line575.test_class.RichEdit.made_A.line_70	OK	0	-	WRONG: GetClassInfoExW(NULL, wcls, &cw) && in_image((const void *)cw.lpfnWndProc, mod)
+q1440.line575.test_class.RichEdit.made_A.line_80	OK	0	-	WRONG: in_image((const void *)own, mod)
+q1440.line575.test_class.RichEdit.made_A.line_80.2	OK	0	-	WRONG: edit ? IS_HANDLE(other) : in_image((const void *)other, mod)
+q1440.line575.test_class.RichEdit.made_A.line_81	OK	0	-	WRONG: in_image((const void *)cpw, mod)
+q1440.line575.test_class.RichEdit.made_A.line_81.2	OK	0	-	WRONG: in_image((const void *)cpa, mod)
+q1440.line575.test_class.RichEdit.made_A.line_82	OK	0	-	WRONG: cpw == cw.lpfnWndProc && cpa == ca.lpfnWndProc
+q1440.line575.test_class.RichEdit.made_A.line_87	EXC:C0000005	-	-	WRONG: own(h, WM_GETTEXTLENGTH, 0, 0) == 3
+q1440.line575.test_class.RichEdit.made_A.line_99	OK	0	-	WRONG: hk && hook_seen == 1 && !hook_bad
+q1440.line575.test_class.RichEdit.made_A.line_107	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.RichEdit.made_A.line_110	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.RichEdit.made_A.line_107.2	OK	0	-	WRONG: edit && old_proc == other ? IS_HANDLE(old_proc) : in_image((const void *)old_proc, mod)
+q1440.line575.test_class.RichEdit.made_A.line_110.2	OK	0	-	WRONG: in_image((const void *)GetClassLongPtrW(h, GCLP_WNDPROC), mod)
+q1440.line575.test_class.RichEdit.made_A.line_137.2	OK	0	-	WRONG: IsWindowUnicode(h) == unicode
+q1440.line575.test_class.RichEdit.made_A.line_138.2	OK	0	-	WRONG: (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa
+q1440.line575.test_class.RichEdit.made_A.line_146	OK	0	-	WRONG: CallWindowProcW(pa, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && !wide_made ? !strcmp((char *)w, "drei") : !lstrcmpW(w, L"drei"))
+q1440.line575.test_class.RichEdit.made_A.line_149	OK	0	-	WRONG: CallWindowProcA(pa, h, WM_GETTEXT, 32, (LPARAM)a) == 5 && !strcmp(a, "vier!")
+q1440.line575.test_class.RichEdit.made_A.line_150	OK	0	-	WRONG: CallWindowProcW(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 5 && !lstrcmpW(w, L"vier!")
+q1440.line575.test_class.RichEdit.made_A.line_151	OK	0	-	WRONG: GetWindowTextA(h, a, 32) == 5 && !strcmp(a, "vier!")
+q1440.line575.test_class.RichEdit.made_A	OK	19	kept	checks=56 wrong=19 69 70 80 80 81 81 82 87(C0000005) 99 107 110 107 110 137 138 146 149 150 151 
+q1440.line575.end	INFO	-	-	starts=43
+q1440.awmsg.test_awmsg.1252_20AC.line_1095	OK	0	-	WRONG: SendMessageA(hw, WM_GETTEXT, (WPARAM)-1, (LPARAM)a) == nb + 1 && !lstrcmpA(a, ta)
+q1440.awmsg.test_awmsg.1252_20AC.line_1096	OK	0	-	WRONG: GetWindowTextA(hw, a, INT_MAX) == nb + 1 && !lstrcmpA(a, ta)
+q1440.awmsg.test_awmsg.1252_20AC.line_1097	OK	0	-	WRONG: SendMessageW(ha, WM_GETTEXT, (WPARAM)-1, (LPARAM)w) == 2 && !lstrcmpW(w, tw)
+q1440.awmsg.test_awmsg.1252_20AC.line_1098	OK	0	-	WRONG: GetWindowTextW(ha, w, INT_MAX) == 2 && !lstrcmpW(w, tw)
+q1440.awmsg.test_awmsg.1252_20AC.line_1104	OK	0	-	WRONG: GetWindowTextA(hw, aw_big, INT_MAX) == 3000 && aw_big[2999] == 'a' + 2999 % 26 && !aw_big[3000]
+q1440.awmsg.test_awmsg.1252_20AC.line_1105	OK	0	-	WRONG: SendMessageA(hw, WM_GETTEXT, (WPARAM)-1, (LPARAM)aw_big) == 3000 && !aw_big[3000]
+q1440.awmsg.test_awmsg.1252_20AC.line_1107	OK	0	-	WRONG: SendMessageW(ha, WM_GETTEXT, (WPARAM)-1, (LPARAM)aw_bigw) == 3000 && aw_bigw[2999] == 'a' + 2999 % 26 && !aw_bigw[3000]
+q1440.awmsg.test_awmsg.1252_20AC.line_1108	OK	0	-	WRONG: GetWindowTextW(ha, aw_bigw, INT_MAX) == 3000
+q1440.awmsg.test_awmsg.1252_20AC.line_1176	EXC:C0000005	-	-	WRONG: CallWindowProcA((WNDPROC)(ULONG_PTR)0xFFFF0FFF, hw, WM_USER, 0, 0) == 0
+q1440.awmsg.test_awmsg.1252_20AC.line_1231	OK	0	-	WRONG: SendMessageW(eda, EM_GETLINE, 0, (LPARAM)aw_bigw) == 2 && aw_bigw[0] == ch && aw_bigw[1] == 'x'
+q1440.awmsg.test_awmsg.1252_20AC.line_1274	OK	0	-	WRONG: CallWindowProcW(uDefA, hw, WM_SETTEXT, 0, (LPARAM)tw) && GetWindowTextW(hw, w, 64) == 2 && !lstrcmpW(w, tw)
+q1440.awmsg.test_awmsg.1252_20AC.line_1275	OK	0	-	WRONG: CallWindowProcA(uDefW, ha, WM_SETTEXT, 0, (LPARAM)ta) && GetWindowTextW(ha, w, 64) == 2 && !lstrcmpW(w, tw)
+q1440.awmsg.test_awmsg.1252_20AC.line_1276	OK	0	-	WRONG: CallWindowProcW(uMdiA, hw, WM_SETTEXT, 0, (LPARAM)tw) && GetWindowTextW(hw, w, 64) == 2 && !lstrcmpW(w, tw)
+q1440.awmsg.test_awmsg.1252_20AC.line_1277	OK	0	-	WRONG: CallWindowProcA(uMdiW, ha, WM_SETTEXT, 0, (LPARAM)ta) && GetWindowTextW(ha, w, 64) == 2 && !lstrcmpW(w, tw)
+q1440.awmsg.test_awmsg.1252_20AC.line_1320	OK	0	-	WRONG: aw_dlgcode_msg == WM_CHAR && (aw_dlgcode_wp & 0xFF) == b[0] && cm.wParam == ch
+q1440.awmsg.test_awmsg.1252_20AC.line_1339	OK	0	-	WRONG: hx && IsWindowUnicode(hx) && (WNDPROC)GetWindowLongPtrW(hx, GWLP_WNDPROC) == aw_procw
+q1440.awmsg.test_awmsg.1252_20AC.line_1341	OK	0	-	WRONG: SendMessageA(hx, WM_SETTEXT, 0, (LPARAM)ta) && aw_n == 1 && !lstrcmpW(aw_log[0].text, tw)
+q1440.awmsg.test_awmsg.1252_20AC.line_1342	OK	0	-	WRONG: (WNDPROC)GetClassLongPtrW(hx, GCLP_WNDPROC) == aw_procw && (WNDPROC)GetClassLongPtrA(hx, GCLP_WNDPROC) != aw_procw
+q1440.awmsg.test_awmsg.1252_20AC.line_1345	OK	0	-	WRONG: (WNDPROC)GetClassLongPtrA(hx, GCLP_WNDPROC) == aw_proca
+q1440.awmsg.test_awmsg.1252_20AC.line_1347	OK	0	-	WRONG: hy && !IsWindowUnicode(hy)
+q1440.awmsg.test_awmsg.1252_20AC.line_1349	OK	0	-	WRONG: SendMessageW(hy, WM_SETTEXT, 0, (LPARAM)tw) && aw_n == 1 && !lstrcmpA(aw_log[0].texta, ta)
+q1440.awmsg.test_awmsg.1252_20AC.line_1351	OK	0	-	WRONG: GetClassInfoA(inst, "aw_h", &got) && got.lpfnWndProc == aw_proca
+q1440.awmsg.test_awmsg.1252_20AC.line_1358	OK	0	-	WRONG: !RegisterClassA(&bc) && GetLastError() == ERROR_INVALID_PARAMETER
+q1440.awmsg.test_awmsg.1252_20AC.line_1365	OK	0	-	WRONG: r1 && IsWindowUnicode(r1) && r2 && !IsWindowUnicode(r2)
+q1440.awmsg.test_awmsg.1252_20AC.line_1367	OK	0	-	WRONG: GetWindowTextW(r1, w, 64) == 2 && !lstrcmpW(w, tw)
+q1440.awmsg.test_awmsg.1252_20AC	OK	25	kept	checks=138 wrong=25 1095 1096 1097 1098 1104 1105 1107 1108 1176(C0000005) 1231 1274 1275 1276 1277 1320 1339 1341 1342 1345 1347 1349 1351 1358 1365 1367 GetACP=1252 euro_is_80=1 layout=04090409
+q1440.awmsg.end	INFO	-	-	starts=2
