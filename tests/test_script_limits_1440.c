@@ -5,7 +5,7 @@
  *   test_script_limits_1440 levels SHAPE N     (one of the shapes, N levels; the measurement for the table in levels)
  *   test_script_limits_1440 cost put|get N     (for tests/count_instructions.py)
  * and calls and arguments (RSLM-10 to RSLM-14, SCRO-1):
- *   test_script_limits_1440 names | lists */
+ *   test_script_limits_1440 names | variable | lists */
 #define COBJMACROS
 #include <windows.h>
 #include <ole2.h>
@@ -419,6 +419,36 @@ static void memory(void)   /* RSLM-3: no room for a text is error 7. The runner 
     stop();
 }
 
+/* RSLM-12: a variable that is there and has no room for its copy is error 7, not an undefined name. As in memory(), under a limit */
+static void variable(void)
+{
+    static void *held[1 << 16];
+    for (int vbs = 0; vbs < 2; vbs++) {
+        size_t n = 0;
+        start(vbs);
+        if (vbs) IS("Dim r, s, t\ns = String(16777216, \"x\")\nFunction whole\n whole = s\nEnd Function\nr = Len(s)", "r", "16777216");
+        else IS("var r, t, s = 'x', o; while (s.length < 16777216) s += s; o = { s: s }; function local(k) { var v = k; return typeof v; } r = s.length;", "r", "16777216");
+        void *room = VirtualAlloc(NULL, 8 << 20, MEM_RESERVE, PAGE_NOACCESS);   /* for the script itself, not for a copy of 32 MB */
+        for (size_t mb = 40; mb; mb /= 2)
+            while (n < sizeof held / sizeof *held && (held[n] = VirtualAlloc(NULL, mb << 20, MEM_RESERVE, PAGE_NOACCESS))) n++;
+        CHECK(n > 3 && n < sizeof held / sizeof *held, "%u pieces of memory", (unsigned)n);
+        CHECK(room && VirtualFree(room, 0, MEM_RELEASE), "room: %lu", GetLastError());
+        if (vbs) {
+            IS("On Error Resume Next\nt = s\nr = Err.Number\nErr.Clear\nt = whole\nr = r & \" \" & Err.Number\nErr.Clear\nt = missing\nr = r & \" \" & Err.Number\nOn Error GoTo 0", "r", "7 7 0");
+        } else {
+            IS(JS_ERROR("t = s;"), "r", "7");
+            IS(JS_ERROR("t = o.s;"), "r", "7");
+            IS(JS_ERROR("(function () { t = s; })();"), "r", "7");
+            IS(JS_ERROR("with (o) { t = s; }"), "r", "7");
+            IS(JS_ERROR("t = missing;"), "r", "5009");
+            IS("t = typeof o.missing;", "t", "undefined");
+        }
+        while (n) VirtualFree(held[--n], 0, MEM_RELEASE);
+        IS(vbs ? "t = s\nr = Len(t) & Len(whole)" : "t = s; r = '' + t.length + o.s.length;", "r", "1677721616777216");
+        stop();
+    }
+}
+
 /* SCRO-1 and its siblings: a property without arguments that gives a list, called with an index, asks the list */
 static void lists(void)
 {
@@ -497,6 +527,7 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "recursion")) recursion();
     else if (!strcmp(mode, "memory")) memory();
     else if (!strcmp(mode, "names")) names();
+    else if (!strcmp(mode, "variable")) variable();
     else if (!strcmp(mode, "lists")) lists();
     else if (!strcmp(mode, "timeout") && argc > 2) timeout(argv[2]);
     else if (!strcmp(mode, "levels")) {
@@ -505,7 +536,7 @@ int main(int argc, char **argv)
         WaitForSingleObject(t, INFINITE); CloseHandle(t);
     }
     else if (!strcmp(mode, "cost") && argc > 3) cost(argv[2], atoi(argv[3]));
-    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | recursion | timeout js|vbs | names | lists | cost put|get N");
+    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | recursion | timeout js|vbs | names | variable | lists | cost put|get N");
     CoUninitialize();
     if (!fails) printf("SCRIPT LIMITS %s OK\n", mode);
     return fails != 0;

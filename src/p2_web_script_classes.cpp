@@ -9477,12 +9477,16 @@ public:
         }
         return {};
     }
-    bool get_member(const std::u16string &nm, VARIANT *out, bool ci_override = false)
+    /* *hr, untouched otherwise: error 7 for a value that is there without memory for the copy; without hr that is the same as no member */
+    bool get_member(const std::u16string &nm, VARIANT *out, bool ci_override = false, HRESULT *hr = nullptr)
     {
         VarBox vb = find_value(nm, ci_override);
         if (!vb) return false;
         tt_VariantInit(out);
-        return tt_VariantCopy(out, &vb->v) >= 0;
+        const HRESULT copied = tt_VariantCopy(out, &vb->v);
+        if (copied != E_OUTOFMEMORY || !hr) return copied >= 0;
+        *hr = script_out_of_memory(state_);
+        return true;
     }
     /* The array in variable nm, for reading without a copy of it: put_element and grow_array leave it alone while someone has the box. */
     VarBox array_box(const std::u16string &nm)
@@ -9862,7 +9866,7 @@ public:
                     if (flow.kind == ScriptFlow::RETURN) {
                         if (is_vbs() && !is_sub && !pname.empty() && pvarRes) {
                             tt_VariantClear(pvarRes);
-                            frame->get_member(pname, pvarRes);
+                            frame->get_member(pname, pvarRes, false, &hr);
                         } else if (pvarRes) {
                             tt_VariantClear(pvarRes); tt_VariantCopy(pvarRes, &flow.val);
                         }
@@ -9888,7 +9892,7 @@ public:
                         }
                     } else if (is_vbs() && !is_sub && !pname.empty() && pvarRes) {
                         tt_VariantClear(pvarRes);
-                        frame->get_member(pname, pvarRes);
+                        frame->get_member(pname, pvarRes, false, &hr);
                     } else if (!is_expr && pvarRes) {
                         tt_VariantClear(pvarRes);
                     }
@@ -17722,9 +17726,10 @@ static HRESULT script_get_prop_val(const VARIANT &base, const std::u16string &pr
             void *raw_sd = nullptr;
             if ((raw_sd = try_acquire_script_dispatch(base.pdispVal)) != nullptr) {
                 auto *sd = static_cast<ScriptDispatchObj *>(raw_sd);
-                (void)sd->get_member(prop, out);
+                HRESULT copied = S_OK;
+                (void)sd->get_member(prop, out, false, &copied);
                 sd->Release();
-                return S_OK;
+                return copied;
             }
         }
         IDispatchEx_ *dex = nullptr;
@@ -18003,9 +18008,9 @@ struct ScriptMe {
 
 /* VBScript: *v is what nm stands for in owner. The name of a Function, Sub or Property Get alone is a call of it; a variable with a
  * reference to one (GetRef) is a value. */
-static HRESULT vbs_call_name(ScriptDispatchObj *owner, const std::u16string &nm, VARIANT *v)
+static HRESULT vbs_call_name(ScriptDispatchObj *owner, const std::u16string &nm, VARIANT *v, HRESULT copied)
 {
-    if (v->vt != VT_DISPATCH || !v->pdispVal) return S_OK;
+    if (v->vt != VT_DISPATCH || !v->pdispVal) return copied;
     ScriptMe me(owner, nm, false);
     if (!(me.val ? me.obj->ptr : owner)->has_func_member(nm)) return S_OK;
     auto *fn = static_cast<ScriptDispatchObj *>(try_acquire_script_dispatch(v->pdispVal));
@@ -20557,9 +20562,10 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 void *raw_w = nullptr;
                 if ((raw_w = try_acquire_script_dispatch(wd)) != nullptr) {
                     auto *wsd = static_cast<ScriptDispatchObj *>(raw_w);
-                    bool got_w = wsd->get_member(id_t, out);
+                    HRESULT whr = S_OK;
+                    bool got_w = wsd->get_member(id_t, out, false, &whr);
                     wsd->Release();
-                    if (got_w) return S_OK;
+                    if (got_w) return whr;
                 } else {
                     IDispatchEx_ *wdex = nullptr;
                     if (SUCCEEDED(wd->QueryInterface(IID_IDispatchEx_, (void **)&wdex)) && wdex && probe_com_vtable(wdex, 9)) {
@@ -20586,7 +20592,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 }
             }
         }
-        if (scope->get_member(id_t, out)) return vbs ? vbs_call_name(scope, id_t, out) : S_OK;
+        HRESULT copied = S_OK;
+        if (scope->get_member(id_t, out, false, &copied)) return vbs ? vbs_call_name(scope, id_t, out, copied) : copied;
         if (st) {
             ComBox<ScriptDispatchObj> gs;
             pthread_mutex_lock(&st->mu);
@@ -20635,7 +20642,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             }
             std::u16string ctx_item = scope ? scope->context_item() : std::u16string();
             if (!ctx_item.empty() && script_get_host_ident(st, id_t, out, ctx_item, false)) return S_OK;
-            if (gs && gs->ptr != scope && gs->ptr->get_member(id_t, out)) return vbs ? vbs_call_name(gs->ptr, id_t, out) : S_OK;
+            if (gs && gs->ptr != scope && gs->ptr->get_member(id_t, out, false, &copied)) return vbs ? vbs_call_name(gs->ptr, id_t, out, copied) : copied;
             /* Explicit SCRIPTITEM_ISVISIBLE named item (e.g. Trim) wins over VBScript builtins */
             if (vbs) {
                 std::u16string vis_nm;
