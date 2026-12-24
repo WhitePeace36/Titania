@@ -1783,7 +1783,7 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         if (HRESULT hr = load(&t)) return hr;
         node_unref(t);
         if (HRESULT hr = may_change(path())) return hr;
-        { StateLock lk; TaskState s = load_state(path()); s.sd = sd; if (!save_state(path(), s)) return TS_HR_WIN32(5); }
+        { StateLock lk; if (lk.fd < 0) return TS_HR_WIN32(5); TaskState s = load_state(path()); s.sd = sd; if (!save_state(path(), s)) return TS_HR_WIN32(5); }
         return S_OK;
     }
     HRESULT WINAPI Stop(LONG flags) override
@@ -2272,12 +2272,16 @@ HRESULT ts::register_task(const std::string &base, const std::string &name, Node
     if (!save_task(h, task)) { walk.rollback(); return TS_HR_WIN32(5); }
     {
         StateLock lk;
-        TaskState cur = load_state(tp), st = exists ? cur : TaskState{};
-        st.hash = cur.hash; st.hash_prev.clear();   /* (save_task recorded it; a new task's state starts afresh here) */
-        if (!sd.empty()) st.sd = sd;
-        st.elevated = rights == 2;   /* H2: only a task an administrator registered may run elevated */
-        st.registered = time(nullptr);
-        if (!save_state(tp, st)) {
+        bool saved = false;
+        if (lk.fd >= 0) {
+            TaskState cur = load_state(tp), st = exists ? cur : TaskState{};
+            st.hash = cur.hash; st.hash_prev.clear();   /* (save_task recorded it; a new task's state starts afresh here) */
+            if (!sd.empty()) st.sd = sd;
+            st.elevated = rights == 2;   /* H2: only a task an administrator registered may run elevated */
+            st.registered = time(nullptr);
+            saved = save_state(tp, st);
+        }
+        if (!saved) {
             if (!exists) { unlinkat(walk.leaf_fd, p.back().c_str(), 0); drop_state(tp); }
             walk.rollback();
             return TS_HR_WIN32(5);

@@ -173,7 +173,7 @@ struct LogFile {
             err = ERROR_ACCESS_DENIED;
             return false;
         }
-        if (tt_flock_lock_ns(fd, LOCK_SH) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
+        if (tt_flock_lock_ns_for(fd, LOCK_SH, 1000) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
         locked = true;
         if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30) ||
             st.st_size < (off_t)(sizeof(ELFHDR) + sizeof(ELFEOF)) ||
@@ -195,7 +195,7 @@ struct LogFile {
                 if (fd >= 0) {
                     struct stat st, ps;
                     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30)) { close(); err = ERROR_ACCESS_DENIED; return false; }
-                    if (tt_flock_lock_ns(fd, LOCK_SH) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
+                    if (tt_flock_lock_ns_for(fd, LOCK_SH, 1000) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
                     locked = true;
                     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30) ||
                         stat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }
@@ -213,7 +213,7 @@ struct LogFile {
             if (fd < 0) { err = ERROR_ACCESS_DENIED; return false; }
             struct stat st, ps;
             if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30)) { close(); err = ERROR_ACCESS_DENIED; return false; }
-            if (tt_flock_lock_ns(fd, LOCK_EX) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
+            if (tt_flock_lock_ns_for(fd, LOCK_EX, 1000) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
             locked = true;
             if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30) ||
                 stat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }   /* put aside meanwhile: the new one */
@@ -249,7 +249,8 @@ struct LogFile {
             if (!exclusive) {
                 /* downgraded once the header is known to be there. That is not atomic: a writer may have
                  * appended, cleared or put the file aside meanwhile, so the header is read again */
-                if (tt_flock_eintr_blocked(fd, LOCK_SH) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
+                if (tt_flock_lock_ns_for(fd, LOCK_SH, 1000) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
+                tt_nosuspend_leave();
                 if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30) ||
                     stat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }
                 if (!pread_all(fd, &h, sizeof h, 0) || !header_ok(h, (uint64_t)st.st_size)) { close(); err = ERROR_EVENTLOG_FILE_CORRUPT_; return false; }

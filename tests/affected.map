@@ -11974,3 +11974,15 @@ tests/test_sec_acls_shell_1440.c   ^test_sec_acls_shell_1440\b
 src/qmgr.cpp                    ^test_bits_webservices_1440\b
 src/webservices_channel.cpp     ^test_bits_webservices_1440\b
 tests/test_bits_webservices_1440.c ^test_bits_webservices_1440\b
+src/credman.cpp                    ^test_heap_locks_unify_1440 ws17\b
+src/eventlog.cpp                   ^test_heap_locks_unify_1440 ws17\b
+src/taskschd_model.cpp             ^test_heap_locks_unify_1440 ws17\b
+src/taskschd.cpp                   ^test_heap_locks_unify_1440 ws17\b
+src/taskschd_engine.cpp            ^test_heap_locks_unify_1440 ws17\b
+src/webauthn.cpp                   ^test_heap_locks_unify_1440 ws17\b
+src/rasapi32_pbk.cpp               ^test_heap_locks_unify_1440 ws17\b
+src/marshal.cpp                    ^test_heap_locks_unify_1440 lpf9\b
+src/kernel32_heap.cpp              ^test_heap_locks_unify_1440 lpf9\b
+src/util/http_url.h                ^(WinHTTP|WinINet)\b
+src/util/winrt_storage.h           ^(test_p2_winrt_uwp_edge_1440|winrt_classes_closure_488|winrt_uia_616)\b
+tests/test_heap_locks_unify_1440.c ^test_heap_locks_unify_1440\b

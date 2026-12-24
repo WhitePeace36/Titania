@@ -530,7 +530,7 @@ struct vault_lock {
     explicit vault_lock(const std::string &path)
     {
         fd = open((path + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (fd >= 0 && tt_flock_lock_ns(fd, LOCK_EX) == 0) locked = true;
+        if (fd >= 0 && tt_flock_lock_ns_for(fd, LOCK_EX, 1000) == 0) locked = true;
     }
     ~vault_lock()
     {

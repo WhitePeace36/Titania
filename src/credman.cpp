@@ -301,7 +301,7 @@ struct file_lock {
     {
         fd = open((path + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd < 0) { err = errno; return; }
-        if (tt_flock_lock_ns(fd, LOCK_EX) == 0) locked = true;
+        if (tt_flock_lock_ns_for(fd, LOCK_EX, 1000) == 0) locked = true;
         else err = errno;
     }
     ~file_lock() { if (fd >= 0) { if (locked) tt_flock_close_ns(fd); else close(fd); } }
@@ -377,7 +377,8 @@ void session_alive_init_locked()
     bool spawned_child = (tt_spawn_info != nullptr) || (getenv("TITANIA_SPAWN_FD") != nullptr);
     int r = -1;
     if (spawned_child) {
-        if (tt_flock_eintr_blocked(fd, LOCK_SH) != 0) { close(fd); return; }
+        if (tt_flock_lock_ns_for(fd, LOCK_SH, 1000) != 0) { close(fd); return; }
+        tt_nosuspend_leave();
     } else {
         do { r = flock(fd, LOCK_EX | LOCK_NB); } while (r < 0 && errno == EINTR);
         if (r == 0) {
@@ -393,10 +394,11 @@ void session_alive_init_locked()
                 }
                 closedir(d);
             }
-            do { r = flock(fd, LOCK_SH); } while (r < 0 && errno == EINTR);
-            if (r != 0) { close(fd); return; }
+            if (tt_flock_lock_ns_for(fd, LOCK_SH, 1000) != 0) { close(fd); return; }
+            tt_nosuspend_leave();
         } else if (errno == EWOULDBLOCK) {
-            if (tt_flock_eintr_blocked(fd, LOCK_SH) != 0) { close(fd); return; }
+            if (tt_flock_lock_ns_for(fd, LOCK_SH, 1000) != 0) { close(fd); return; }
+            tt_nosuspend_leave();
         } else {
             close(fd);
             return;
@@ -541,10 +543,10 @@ bool store_list(const std::string *key, std::vector<cred_rec> *out, DWORD *err)
     std::vector<cred_rec> s;
     session_alive_init_locked();
     std::string sf = session_file();
-    { file_lock fl(sf); file_load(sf, &s); }
+    { file_lock fl(sf); if (!fl.locked && fl.err == EWOULDBLOCK) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; } if (fl.locked) file_load(sf, &s); }
     std::string pf = persistent_file();
     std::vector<cred_rec> p;
-    { file_lock fl(pf); file_load(pf, &p); }   /* also read with the Secret Service: credentials saved before it was available */
+    { file_lock fl(pf); if (!fl.locked && fl.err == EWOULDBLOCK) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; } if (fl.locked) file_load(pf, &p); }   /* also read with the Secret Service: credentials saved before it was available */
     if (b == BK_SECRET) {
         std::vector<cred_rec> q;
         if (!ss_list(key, &q)) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }

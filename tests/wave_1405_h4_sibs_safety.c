@@ -1203,8 +1203,10 @@ static DWORD WINAPI cm_worker(LPVOID p)
 static void test_coremessaging(void *ro)
 {
     HMODULE cm = LoadLibraryA("coremessaging.dll");
+    CHECK(cm != NULL, "LoadLibraryA(coremessaging.dll) failed");
     if (!cm) return;
     pCreateDQC_t pCreate = (pCreateDQC_t)GetProcAddress(cm, "CreateDispatcherQueueController");
+    CHECK(pCreate != NULL, "CreateDispatcherQueueController export missing");
     if (!pCreate) return;
 
     DQ_OPTS_ opts = { sizeof(opts), 2 /* DQTYPE_THREAD_CURRENT */, 0 /* DQTAT_COM_NONE */ };

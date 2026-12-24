@@ -1236,6 +1236,7 @@ static void test_item17_gmh_peb(void)
 static void test_item18_cmapi_access(void)
 {
     fn_NtCreateFile pCreateFile = (fn_NtCreateFile)GetProcAddress(g_ntdll, "NtCreateFile");
+    CHECK(pCreateFile != NULL, "NtCreateFile export missing");
     if (!pCreateFile) return;
     USTR us; init_ustr(&us, L"\\Device\\DeviceApi\\CMApi");
     OA oa; init_oa(&oa, &us, OBJ_CASE_INSENSITIVE_, NULL, NULL);

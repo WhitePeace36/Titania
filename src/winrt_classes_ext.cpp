@@ -18,6 +18,7 @@
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/file_url.h"
+#include "util/winrt_storage.h"
 #include "util/bluez_dbus.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -10603,24 +10604,7 @@ public:
     }
     HRESULT WINAPI GetMany(uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
     {
-        if (!tt_probe_write_obj(actual)) return E_POINTER;
-        *actual = 0;
-        if (!cap) return S_OK;
-        size_t bytes = 0;
-        if (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(out, bytes)) return E_POINTER;
-        size_t start = 0, take = 0;
-        {
-            tt::ScopedLock l(mu_);
-            start = idx_;
-            take = std::min((size_t)cap, items_.size() - start);
-            idx_ = start + take;
-        }
-        for (size_t k = 0; k < take; ++k) {
-            if (items_[start + k]) { tt::AppCall app; items_[start + k]->AddRef(); }
-            out[k] = items_[start + k];
-        }
-        *actual = (uint32_t)take;
-        return S_OK;
+        return tt_winrt_iter_get_many(mu_, idx_, items_, cap, out, actual);
     }
 };
 
@@ -10689,18 +10673,7 @@ public:
     }
     HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
     {
-        if (!tt_probe_write_obj(actual)) return E_POINTER;
-        *actual = 0;
-        if (!cap || start >= items_.size()) return S_OK;
-        size_t bytes = 0;
-        if (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(out, bytes)) return E_POINTER;
-        uint32_t n = 0;
-        for (size_t i = start; i < items_.size() && n < cap; ++i, ++n) {
-            if (items_[i]) { tt::AppCall app; items_[i]->AddRef(); }
-            out[n] = items_[i];
-        }
-        *actual = n;
-        return S_OK;
+        return tt_winrt_vec_get_many(items_, start, cap, out, actual, false);
     }
 };
 
@@ -10789,23 +10762,7 @@ static HRESULT pm_basic_props_async(const std::u16string &path, tt::IInspectable
 
 class StorageStreamTransactionImpl final : public IStorageStreamTransaction_pm_ {
     LONG refs_ = 1;
-    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    tt::IInspectable *stream_ = nullptr;
-    tt::IInspectable *retired_stream_ = nullptr;
-    uint32_t borrows_ = 0;
-    bool closed_ = false;
-    static void close_and_release(tt::IInspectable *s)
-    {
-        if (!s) return;
-        IClosable_ *cl = nullptr;
-        HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = s->QueryInterface(IID_IClosable_, (void **)&cl); }
-        if (hr >= 0 && cl) {
-            if (tt_probe_com_iface(cl, 7, true)) { tt::AppCall app; cl->Close(); }
-            if (tt_probe_com_iface(cl, 3, true)) { tt::AppCall app; cl->Release(); }
-        }
-        { tt::AppCall app; s->Release(); }
-    }
+    tt::WinRtTxStream tx_;
     struct ClosableTearOff final : IClosable_ {
         StorageStreamTransactionImpl *outer = nullptr;
         HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
@@ -10814,54 +10771,11 @@ class StorageStreamTransactionImpl final : public IStorageStreamTransaction_pm_ 
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
-        HRESULT WINAPI Close() override
-        {
-            tt::IInspectable *to_close = nullptr;
-            {
-                tt::ScopedLock l(outer->mu_);
-                outer->closed_ = true;
-                if (outer->stream_) {
-                    if (outer->borrows_ == 0) to_close = outer->stream_;
-                    else outer->retired_stream_ = outer->stream_;
-                    outer->stream_ = nullptr;
-                }
-            }
-            close_and_release(to_close);
-            return S_OK;
-        }
+        HRESULT WINAPI Close() override { outer->tx_.close(); return S_OK; }
     } closable_;
-    tt::IInspectable *borrow_stream()
-    {
-        tt::IInspectable *s = nullptr;
-        {
-            tt::ScopedLock l(mu_);
-            if (!closed_ && stream_) { s = stream_; ++borrows_; }
-        }
-        if (!s) return nullptr;
-        { tt::AppCall app; s->AddRef(); }
-        tt::IInspectable *to_close = nullptr;
-        {
-            tt::ScopedLock l(mu_);
-            if (--borrows_ == 0 && retired_stream_) {
-                to_close = retired_stream_;
-                retired_stream_ = nullptr;
-            }
-        }
-        close_and_release(to_close);
-        return s;
-    }
-    ~StorageStreamTransactionImpl()
-    {
-        if (stream_) { tt::AppCall app; stream_->Release(); }
-        close_and_release(retired_stream_);
-        pthread_mutex_destroy(&mu_);
-    }
+    ~StorageStreamTransactionImpl() = default;
 public:
-    explicit StorageStreamTransactionImpl(tt::IInspectable *s) : stream_(s)
-    {
-        closable_.outer = this;
-        if (stream_) { tt::AppCall app; stream_->AddRef(); }
-    }
+    explicit StorageStreamTransactionImpl(tt::IInspectable *s) : tx_(s) { closable_.outer = this; }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -10880,7 +10794,7 @@ public:
     HRESULT WINAPI get_Stream(tt::IInspectable **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        tt::IInspectable *s = borrow_stream();
+        tt::IInspectable *s = tx_.borrow();
         if (!s) return RO_E_CLOSED_;
         *v = s;
         return S_OK;
@@ -10888,18 +10802,7 @@ public:
     HRESULT WINAPI CommitAsync(tt::IInspectable **op) override
     {
         if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
-        tt::IInspectable *s = borrow_stream();
-        if (!s) return RO_E_CLOSED_;
-        IOutputStream_wr_ *os = nullptr;
-        HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = s->QueryInterface(IID_IOutputStream_wr_, (void **)&os); }
-        if (hr >= 0 && os) {
-            tt::IInspectable *flush_op = nullptr;
-            if (tt_probe_com_iface(os, 8, true)) { tt::AppCall app; os->FlushAsync(&flush_op); }
-            if (flush_op && tt_probe_com_iface(flush_op, 3, true)) { tt::AppCall app; flush_op->Release(); }
-            if (tt_probe_com_iface(os, 3, true)) { tt::AppCall app; os->Release(); }
-        }
-        { tt::AppCall app; s->Release(); }
+        if (!tx_.flush_committed()) return RO_E_CLOSED_;
         *op = new (std::nothrow) CompletedAsyncAction(S_OK);
         return *op ? S_OK : E_OUTOFMEMORY;
     }

@@ -483,6 +483,7 @@ static int first_above(const float *buf, UINT32 ch, UINT32 target_ch, UINT32 fra
 static void test_reverb_params_effect(HMODULE xa9)
 {
     xa2_fx_t rev_fn = (xa2_fx_t)GetProcAddress(xa9, "CreateAudioReverb");
+    CHECK(rev_fn != NULL, "CreateAudioReverb export missing");
     if (!rev_fn) return;
 
     const UINT32 F = 14400; /* 300 ms at 48 kHz */

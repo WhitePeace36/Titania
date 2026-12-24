@@ -584,6 +584,7 @@ template <class T> void list_del(std::vector<T *> &v, T *e, size_t T::*at)
 
 pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t table_cv = PTHREAD_COND_INITIALIZER;
+uint32_t table_cv_waiters = 0;
 /* the stubs that are not disconnected */
 std::unordered_map<uint64_t, StubMgr *> stubs_by_oid;
 std::unordered_map<tt::IUnknown *, StubMgr *> stubs_by_id;
@@ -784,10 +785,16 @@ static bool stub_has_other_pinner_locked(StubMgr *sm)
     for (pid_t t : sm->pinners.tids) if (t != self) return true;
     return false;
 }
+static void table_cv_wait_locked()
+{
+    table_cv_waiters++;
+    tt_cond_wait_look(&table_cv, &table_lock);
+    table_cv_waiters--;
+}
 static void stub_unpin_locked(StubMgr *sm)
 {
     sm->pinners.leave(tt_current()->tid);
-    pthread_cond_broadcast(&table_cv);
+    if (table_cv_waiters > 0) pthread_cond_broadcast(&table_cv);
 }
 
 static void stub_release_strong(StubMgr *sm, bool last_release_closes, bool async_teardown = false)
@@ -810,7 +817,7 @@ static void stub_release_strong(StubMgr *sm, bool last_release_closes, bool asyn
                                (sm->weak_refs == 0 || (last_release_closes && !sm->has_ec));
                 if (!destroy) break;
                 if (stub_has_other_pinner_locked(sm)) {
-                    tt_cond_wait_look(&table_cv, &table_lock);
+                    table_cv_wait_locked();
                     continue;
                 }
                 td = stub_detach_locked(sm);
@@ -835,7 +842,7 @@ static void stub_release_weak(StubMgr *sm)
             for (;;) {
                 if (sm->disconnected || sm->ext_strong_refs != 0 || sm->weak_refs != 0) break;
                 if (stub_has_other_pinner_locked(sm)) {
-                    tt_cond_wait_look(&table_cv, &table_lock);
+                    table_cv_wait_locked();
                     continue;
                 }
                 td = stub_detach_locked(sm);
@@ -2033,7 +2040,7 @@ void disconnect(tt::IUnknown *identity)
             /* (the made-up apartment stands for one that is not known, the caller's own perhaps: a registered class object) */
             if (!sm || (sm->apt != apt && sm->apt != kSyntheticHostStaApt)) break;
             if (stub_has_other_pinner_locked(sm)) {
-                tt_cond_wait_look(&table_cv, &table_lock);
+                table_cv_wait_locked();
                 continue;
             }
             uint64_t oid = sm->oid;
@@ -2092,7 +2099,7 @@ void tt_marshal_revoke_apartment(long apt)
                 if (stub_has_other_pinner_locked(target)) {
                     target->addref_cpp();
                     waited_refs.push_back(target);
-                    tt_cond_wait_look(&table_cv, &table_lock);
+                    table_cv_wait_locked();
                     break;   /* the lock was free: the other targets may be gone */
                 }
                 int rem = target->ext_strong_refs;

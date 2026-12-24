@@ -16,6 +16,7 @@
 #include "util/com_box.h"
 #include "util/win_dir_rm.h"
 #include "util/win_path.h"
+#include "util/winrt_storage.h"
 #include "com.h"
 #include "winrt.h"
 #include "shlwapi_int.h"
@@ -1518,18 +1519,6 @@ static bool ws_extract_storage_item_path(tt::IInspectable *obj, std::u16string &
 }
 
 struct StorageStreamTransactionWsObj final : IStorageStreamTransaction_ws {
-    static void close_and_release_stream(IRandomAccessStream_ *s)
-    {
-        if (!s) return;
-        IClosable_ *cl = nullptr;
-        HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = s->QueryInterface(IID_IClosable, (void **)&cl); }
-        if (SUCCEEDED(hr) && cl) {
-            if (tt_probe_com_iface(cl, 7, true)) { tt::AppCall app; cl->Close(); }
-            if (tt_probe_com_iface(cl, 3, true)) { tt::AppCall app; cl->Release(); }
-        }
-        { tt::AppCall app; s->Release(); }
-    }
     struct ClosableTearOff final : IClosable_ {
         StorageStreamTransactionWsObj *p;
         explicit ClosableTearOff(StorageStreamTransactionWsObj *o) : p(o) {}
@@ -1539,60 +1528,13 @@ struct StorageStreamTransactionWsObj final : IStorageStreamTransaction_ws {
         HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
-        HRESULT WINAPI Close() override
-        {
-            IRandomAccessStream_ *to_close = nullptr;
-            {
-                tt::ScopedLock lk(p->mu);
-                p->closed = true;
-                if (p->stream) {
-                    if (p->borrows == 0) to_close = p->stream;
-                    else p->retired_stream = p->stream;
-                    p->stream = nullptr;
-                }
-            }
-            close_and_release_stream(to_close);
-            return S_OK;
-        }
+        HRESULT WINAPI Close() override { p->tx.close(); return S_OK; }
     };
     std::atomic<ULONG> ref{1};
-    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    IRandomAccessStream_ *stream = nullptr;
-    IRandomAccessStream_ *retired_stream = nullptr;
-    uint32_t borrows = 0;
-    bool closed = false;
+    tt::WinRtTxStream tx;
     ClosableTearOff close_iface{this};
 
-    explicit StorageStreamTransactionWsObj(IRandomAccessStream_ *s) : stream(s)
-    {
-        if (stream) { tt::AppCall app; stream->AddRef(); }
-    }
-    ~StorageStreamTransactionWsObj()
-    {
-        if (stream) { tt::AppCall app; stream->Release(); }
-        if (retired_stream) close_and_release_stream(retired_stream);
-        pthread_mutex_destroy(&mu);
-    }
-    IRandomAccessStream_ *borrow_stream()
-    {
-        IRandomAccessStream_ *s = nullptr;
-        {
-            tt::ScopedLock lk(mu);
-            if (!closed && stream) { s = stream; ++borrows; }
-        }
-        if (!s) return nullptr;
-        { tt::AppCall app; s->AddRef(); }
-        IRandomAccessStream_ *to_close = nullptr;
-        {
-            tt::ScopedLock lk(mu);
-            if (--borrows == 0 && retired_stream) {
-                to_close = retired_stream;
-                retired_stream = nullptr;
-            }
-        }
-        close_and_release_stream(to_close);
-        return s;
-    }
+    explicit StorageStreamTransactionWsObj(IRandomAccessStream_ *s) : tx(s) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -1617,30 +1559,16 @@ struct StorageStreamTransactionWsObj final : IStorageStreamTransaction_ws {
     {
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
         *value = nullptr;
-        IRandomAccessStream_ *s = borrow_stream();
+        tt::IInspectable *s = tx.borrow();
         if (!s) return (HRESULT)0x80000013u /* RO_E_CLOSED */;
-        *value = s;
+        *value = static_cast<IRandomAccessStream_ *>(s);
         return S_OK;
     }
     HRESULT WINAPI CommitAsync(tt::IInspectable **op) override
     {
         if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
         *op = nullptr;
-        IRandomAccessStream_ *s = borrow_stream();
-        if (!s) return (HRESULT)0x80000013u /* RO_E_CLOSED */;
-        IOutputStream_ *os = nullptr;
-        HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = s->QueryInterface(IID_IOutputStream, (void **)&os); }
-        if (SUCCEEDED(hr) && os) {
-            tt::IInspectable *flush_op = nullptr;
-            if (tt_probe_com_iface(os, 8, true)) {
-                tt::AppCall app;
-                os->FlushAsync(&flush_op);
-            }
-            if (flush_op && tt_probe_com_iface(flush_op, 3, true)) { tt::AppCall app; flush_op->Release(); }
-            if (tt_probe_com_iface(os, 3, true)) { tt::AppCall app; os->Release(); }
-        }
-        { tt::AppCall app; s->Release(); }
+        if (!tx.flush_committed()) return (HRESULT)0x80000013u /* RO_E_CLOSED */;
         *op = new (std::nothrow) CompletedWsAsyncAction(S_OK);
         return *op ? S_OK : E_OUTOFMEMORY;
     }
@@ -1706,25 +1634,7 @@ struct WsInspectableIterObj final : IIterator_Inspectable_ws {
     }
     HRESULT WINAPI GetMany(uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
     {
-        if (!actual || !tt_mem_writable(actual, sizeof(*actual))) return E_POINTER;
-        *actual = 0;
-        if (!cap) return S_OK;
-        size_t bytes = 0;
-        if (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(out, bytes))
-            return E_POINTER;
-        size_t start = 0, take = 0;
-        {
-            tt::ScopedLock lk(mu);
-            start = idx;
-            take = std::min((size_t)cap, items.size() - start);
-            idx = start + take;
-        }
-        for (size_t k = 0; k < take; ++k) {
-            if (items[start + k]) { tt::AppCall app; items[start + k]->AddRef(); }
-            out[k] = items[start + k];
-        }
-        *actual = (uint32_t)take;
-        return S_OK;
+        return tt_winrt_iter_get_many(mu, idx, items, cap, out, actual);
     }
 };
 
@@ -1800,23 +1710,7 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
     }
     HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
     {
-        if (!actual || !tt_mem_writable(actual, sizeof(*actual))) return E_POINTER;
-        *actual = 0;
-        if (cap) {
-            size_t bytes = 0;
-            if (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(out, bytes))
-                return E_POINTER;
-            memset(out, 0, bytes);
-        }
-        if (start > items.size()) return (HRESULT)0x8000000Bu /* E_BOUNDS */;
-        if (!cap || start == items.size()) return S_OK;
-        uint32_t n = 0;
-        for (size_t i = start; i < items.size() && n < cap; ++i, ++n) {
-            if (items[i]) { tt::AppCall app; items[i]->AddRef(); }
-            out[n] = items[i];
-        }
-        *actual = n;
-        return S_OK;
+        return tt_winrt_vec_get_many(items, start, cap, out, actual, true);
     }
 };
 
