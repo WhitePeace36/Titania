@@ -350,6 +350,58 @@ static void files(void)
         ReleaseActCtx(h);
     }
 }
+/* the active context names q_imported_by_dll.dll, which does not lie beside its manifest; not recorded, as before: a DLL that imports it gets the
+ * loaded one (with a manifest 2 of its own too); one that was loaded from just there is found after its file was renamed */
+static void missing_file(void)
+{
+    static const char q[] = "q_imported_by_dll.dll", was[] = "test_loader_2_dep.dll";
+    static char image[1 << 20];
+    char from[MAX_PATH + 30];
+    ULONG_PTR ck = 0;
+    DWORD n = 0, w = 0, hits = 0;
+    snprintf(from, sizeof from, "%.*stest_loader_2_dll.dll", (int)(strrchr(g_me, '\\') + 1 - g_me), g_me);
+    HANDLE f = CreateFileA(from, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE && ReadFile(f, image, sizeof image, &n, NULL) && n < sizeof image, "read %s: %lu", from, GetLastError());
+    CloseHandle(f);
+    for (DWORD i = 0; i + sizeof was <= n; i++) if (!memcmp(image + i, was, sizeof was)) memcpy(image + i, q, sizeof q), hits++;
+    CHECK(sizeof q == sizeof was && hits, "%lu imports", hits);
+    static const char *const dirs[] = { "g", "g\\else", "g\\there" };
+    for (int i = 0; i < 3; i++) CreateDirectoryA(in_dir(dirs[i]), NULL);
+    for (int i = 0; i < 2; i++) {
+        const char *leaf = i ? "g\\with.dll" : "g\\without.dll";
+        f = CreateFileA(in_dir(leaf), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        CHECK(WriteFile(f, image, n, &w, NULL) && w == n, "write: %lu", GetLastError());
+        CloseHandle(f);
+        if (!i) continue;
+        HANDLE u = BeginUpdateResourceA(in_dir(leaf), FALSE);
+        CHECK(u && UpdateResourceA(u, (char *)24, (char *)2, 0x409, (void *)(TOP("With") END), sizeof(TOP("With") END) - 1) && EndUpdateResourceA(u, FALSE), "resource: %lu", GetLastError());
+    }
+    dll_to("g\\else\\q_imported_by_dll.dll");
+    file(in_dir("g\\there\\q.manifest"), TOP("Q1440.R") "<file name=\"q_imported_by_dll.dll\"/>" END);
+    HANDLE h = context(in_dir("g\\there\\q.manifest"));
+    HMODULE m = LoadLibraryA(in_dir("g\\else\\q_imported_by_dll.dll"));
+    CHECK(m && h != INVALID_HANDLE_VALUE && ActivateActCtx(h, &ck), "context: %lu", GetLastError());
+    for (int i = 0; i < 2; i++) {
+        HMODULE d = LoadLibraryA(in_dir(i ? "g\\with.dll" : "g\\without.dll"));
+        CHECK(d, "a DLL that imports it, %s: %lu", i ? "with a manifest" : "without", GetLastError());
+        if (d) FreeLibrary(d);
+    }
+    DeactivateActCtx(0, ck);
+    FreeLibrary(m);
+    ReleaseActCtx(h);
+    dll_to("g\\there\\q_renamed.dll");
+    file(in_dir("g\\there\\r.manifest"), TOP("Q1440.R") "<file name=\"q_renamed.dll\"/>" END);
+    h = context(in_dir("g\\there\\r.manifest"));
+    m = LoadLibraryA(in_dir("g\\there\\q_renamed.dll"));
+    CHECK(m && MoveFileA(in_dir("g\\there\\q_renamed.dll"), in_dir("g\\there\\q_old.dll")), "rename: %lu", GetLastError());
+    CHECK(h != INVALID_HANDLE_VALUE && ActivateActCtx(h, &ck), "context: %lu", GetLastError());
+    HMODULE got = GetModuleHandleA("q_renamed.dll"), again = LoadLibraryA("q_renamed.dll");
+    CHECK(got == m && again == m, "renamed: GetModuleHandle %p, LoadLibrary %p, as before %p", (void *)got, (void *)again, (void *)m);
+    if (again) FreeLibrary(again);
+    DeactivateActCtx(0, ck);
+    FreeLibrary(m);
+    ReleaseActCtx(h);
+}
 /* a <file> of a manifest inside a DLL (raw rows of sweep442, `res`): the one beside the DLL, whatever is loaded already */
 static void files_of_a_resource(void)
 {
@@ -913,7 +965,7 @@ int main(int argc, char **argv)
     else if (!strcmp(part, "start0")) start_by_name(), start_rows(0);
     else if (!strcmp(part, "start1")) start_rows(1);
     else if (!strcmp(part, "nested")) { nested(); nested_beside(); }
-    else if (!strcmp(part, "files")) { files(); files_of_a_resource(); }
+    else if (!strcmp(part, "files")) { files(); files_of_a_resource(); missing_file(); }
     else if (!strcmp(part, "order")) order();
     else if (!strcmp(part, "over")) over();
     else if (!strcmp(part, "inside")) inside();

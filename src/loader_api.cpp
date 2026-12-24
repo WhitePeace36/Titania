@@ -1055,9 +1055,10 @@ static __attribute__((noinline, cold)) void *sxs_module_base(const char *name)
     free(p);
     return b;
 }
-/* the file the context names is not there (sweep442 res): NULL, but one of the system or beside the program is found as before (not recorded) */
-static __attribute__((noinline, cold)) void *sxs_gone_base(const char *name, const char *lname)
+/* the file the context names is not at `path` (sweep442 res): NULL, but one loaded from there before, one of the system or beside the program is found as before (not recorded) */
+static __attribute__((noinline, cold)) void *sxs_gone_base(const char *name, const char *lname, const char *path)
 {
+    if (tt_module *m = module_of_gone_file(path)) return m->base;
     bool redirected = false;
     if (void *b = module_base_by_name(lname, &redirected, true)) return b;
     const std::string at = in_program_dir(name);
@@ -1112,7 +1113,7 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
         /* (no buffer of a path's size: this runs on the program's stack, of which Windows commits 12 KB at the start) */
         bool missing = false;
         if (char *sxs_p = tt_sxs_dll_path(nullptr, name, &missing)) {
-            h = (HMODULE)(missing ? sxs_gone_base(name, lname) : module_base_by_path(sxs_p));
+            h = (HMODULE)(missing ? sxs_gone_base(name, lname, sxs_p) : module_base_by_path(sxs_p));
             free(sxs_p);
             if (!h && !(missing && is_builtin_only(lname))) {   /* (a built-in one is there all the same, as for LoadLibrary) */
                 tt_set_last_error(ERROR_MOD_NOT_FOUND);

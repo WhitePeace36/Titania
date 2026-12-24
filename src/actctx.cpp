@@ -2188,7 +2188,7 @@ extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name, bool *mi
                 if (c) {
                     const sxs_set &set = ctx_sxs_rd(c);
                     set_dirs(set, lname, dirs);
-                    if (missing && !set.own_dir.empty() && std::find(set.own_files.begin(), set.own_files.end(), lname) != set.own_files.end()) gone = set.own_dir + "/" + lname;
+                    if (missing && !set.own_dir.empty() && std::find(set.own_files.begin(), set.own_files.end(), lname) != set.own_files.end()) gone = set.own_dir;
                 }
                 if (tt_main_module) set_dirs(process_sxs_rd(), lname, dirs);
                 break;
@@ -2200,7 +2200,12 @@ extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name, bool *mi
     }
     const bool found = find_in_dirs(dirs, lname, &path);
     if (found) TT_TRACE("sxs: %s -> %s\n", name, path.c_str());
-    else if (!gone.empty()) { *missing = true; path = gone; }
+    else if (!gone.empty()) {
+        char *real = realpath(gone.c_str(), nullptr);   /* (as tt_module.unix_path) */
+        path = std::string(real ? real : gone.c_str()) + "/" + lname;
+        free(real);
+        *missing = true;
+    }
     return found || !gone.empty() ? strdup(path.c_str()) : NULL;
 }
 extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out, size_t outsz, bool *missing)

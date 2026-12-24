@@ -734,6 +734,12 @@ tt_module *tt_loader::module_by_file(const char *real)
     TT_FOR_EACH_MODULE(m) if (!m->builtin && !module_dying(m) && m->unix_path && !strcmp(m->unix_path, real)) return m;
     return NULL;
 }
+tt_module *tt_loader::module_of_gone_file(const char *path)
+{
+    tt::ModListRead rd;
+    TT_FOR_EACH_MODULE(m) if (!m->builtin && !module_dying(m) && m->unix_path && !strcasecmp(m->unix_path, path)) return m;
+    return NULL;
+}
 static tt_module *builtin_by_lname_locked(const char *lname)
 {
     if (!strcmp(lname, "comctl32")) return __atomic_load_n(&comctl32_v5_mod, __ATOMIC_ACQUIRE);
@@ -6346,7 +6352,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
      * environment, which would be scanned on every LoadLibrary */
     char sxs_path[4096] = "";
     bool sxs_missing = false;
-    bool sxs_found = !by_path && !from_apiset && !(builtin_only_dll && known) && tt_sxs_find_dll(sxs_importer, name, sxs_path, sizeof sxs_path, &sxs_missing);
+    bool sxs_found = !by_path && !from_apiset && !(builtin_only_dll && known) && tt_sxs_find_dll(sxs_importer, name, sxs_path, sizeof sxs_path, sxs_importer ? nullptr : &sxs_missing);   /* (an import takes the loaded one: not recorded, as before) */
     const bool by_name = !by_path && !sxs_found && strcmp(lname, "comctl32");
     tt_module *m = NULL;
     if (by_name) {   /* loaded and initialised: no wait for another thread's load */
@@ -6400,7 +6406,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     bool ags = !strcmp(lname, TT_64 ? "amd_ags_x64" : "amd_ags_x86");
     if ((ovr == OVR_BUILTIN_ONLY || ovr == OVR_BUILTIN_NATIVE) && builtin_group(lname) && !ags) only_builtin = true;
 
-    const bool sxs_gone = sxs_missing && !only_builtin;   /* only the search decides, not a module of that name that came from elsewhere */
+    const bool sxs_gone = sxs_missing && !only_builtin;   /* the module loaded from there, else only the search decides, not one of that name from elsewhere */
     bool sxs_redirect = sxs_found && !sxs_missing && !only_builtin;
     bool comctl32_v6 = !strcmp(lname, "comctl32") &&
                        ((!by_path && comctl32_v6_active()) || (by_path && strcasestr(name, "winsxs") != nullptr));
@@ -6408,7 +6414,9 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         m = __atomic_load_n(&comctl32_v6_mod, __ATOMIC_ACQUIRE);
     } else if (sxs_redirect) {
         if (char *rp = realpath(sxs_path, NULL)) { m = module_by_file(rp); free(rp); }
-    } else if (!by_path && !by_name && !sxs_gone) {
+    } else if (sxs_gone) {
+        m = module_of_gone_file(sxs_path);
+    } else if (!by_path && !by_name) {
         m = find_live_module_by_name_locked(name, from_apiset);
     }
     if (m && !module_dying(m)) return take(m);
