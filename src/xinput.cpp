@@ -32,6 +32,7 @@
 #include "joystick.h"
 #include "hid.h"
 #include "util/stdcall_takes.h"
+#include "util/fd_io.h"
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
 #include <linux/input.h>
@@ -104,8 +105,8 @@ struct Pad {
     uint16_t vendor = 0, product = 0, version = 0;
     struct { int min = 0, max = 0; bool present = false; } abs[ABS_CNT];
     std::bitset<KEY_CNT> keys;
-    bool ff = false, spec_layout = false, analog_lt = false, analog_rt = false;
-    bool right_z = false, gas_brake = false;     /* find_axes */
+    bool ff = false, spec_layout = false, seq_buttons = false, analog_lt = false, analog_rt = false;
+    bool right_z = false, gas_brake = false, trig_rx_ry = false;   /* find_axes */
     int ff_id = -1;
     int ff_pins = 0;                 /* tt_joy_ff_* calls using fd outside xi.lock; closed: freed by the last one */
     bool closed = false, ff_gain_low = false;   /* ff_gain_low: FF_GAIN set below 0xFFFF */
@@ -117,7 +118,7 @@ struct Pad {
     UINT64 ff_sent_at = 0;
     bool ff_pend = false, ff_busy = false; /* ff_ps/ff_pw wait for the input thread (RUMBLE_MIN_MS or in-flight ioctl) */
     WORD ff_ps = 0, ff_pw = 0;
-    int slot = -1;
+    int slot = -1, last_slot = -1;
     int slot_prio = 0;               /* 2: Steam Virtual Gamepad, 1: BTN_GAMEPAD pad, 0: stick, wheel or pedals, never a slot */
     /* staged by events, published at SYN_REPORT */
     XINPUT_GAMEPAD pend = {};
@@ -127,7 +128,9 @@ struct Pad {
     /* published */
     XINPUT_GAMEPAD cur = {};
     bool guide = false;
-    WORD ks_down = 0;                /* XInputGetKeystroke: buttons reported down (bits 10/11: LT/RT past the threshold) */
+    uint32_t ks_down = 0;            /* XInputGetKeystroke: bits 0..15 buttons/triggers, 16..23 L-stick, 24..31 R-stick */
+    int8_t ks_rep_bit = -1;          /* most recently pressed key bit for XINPUT_KEYSTROKE_REPEAT, -1 if none */
+    UINT64 ks_rep_at = 0;            /* CLOCK_MONOTONIC ms when next repeat fires */
     DWORD packet = 0;
     uint16_t bus = BUS_VIRTUAL;      /* EVIOCGID's bus type (synthetic devices: "bus N", else virtual) */
     /* XInputGetBatteryInformation: the power supply is found by the input thread (bat_resolve_at: when
@@ -148,8 +151,9 @@ struct {
     pthread_cond_t bat_cond = PTHREAD_COND_INITIALIZER;
     pthread_once_t once = PTHREAD_ONCE_INIT;
     std::string dir;
-    int ino = -1;
-    int wake = -1;                   /* eventfd: a coalesced rumble value waits (the input thread's poll) */
+    int ino = -1, dir_wd = -1;
+    int wake = -1;                   /* eventfd: a coalesced rumble value or filter watch update waits (input thread's poll) */
+    std::string filter_watch_file;   /* SteamVirtualGamepadInfo file path last signalled to input_thread */
     std::vector<Pad *> pads;
     Pad *slot[4] = {};
     bool enabled = true;
@@ -168,7 +172,9 @@ struct {
 struct alignas(64) Snap { uint32_t seq; bool connected, guide; DWORD packet; XINPUT_GAMEPAD pad; };
 static_assert(alignof(Snap) == 64 && sizeof(Snap) == 64, "Snap cache-line padded");
 Snap snap[4];
-uint8_t xi_slot_mask, xi_keyq_mask;   /* bit s: slot connected / has queued keystroke (published under xi.lock) */
+uint8_t xi_slot_mask, xi_keyq_mask;   /* bit s: slot connected / has queued keystroke or held repeat (published under xi.lock) */
+void *xi_filter_env, *xi_filter_ver;  /* published under xi.lock: fast-path check for PEB env changes */
+uint8_t xi_filter_active;
 void publish_key_masks()   /* xi.lock held */
 {
     uint8_t sm = 0, km = 0;
@@ -176,7 +182,7 @@ void publish_key_masks()   /* xi.lock held */
         for (int s = 0; s < 4; s++) {
             if (!xi.slot[s]) continue;
             sm |= (uint8_t)(1u << s);
-            if (xi.enabled && !xi.keyq[s].empty()) km |= (uint8_t)(1u << s);
+            if (xi.enabled && (!xi.keyq[s].empty() || xi.slot[s]->ks_rep_bit >= 0)) km |= (uint8_t)(1u << s);
         }
     }
     __atomic_store_n(&xi_slot_mask, sm, __ATOMIC_RELEASE);
@@ -224,6 +230,31 @@ BYTE trigger(const Pad &p, int code, int v)
 
 WORD key_bit(const Pad &p, int code)
 {
+    if (p.seq_buttons) {
+        /* generic HID pads with contiguous buttons (no BTN_THUMBR, with BTN_C and BTN_Z):
+         * 1..4 face, 5..6 shoulders, 7..8 L2/R2 (or Back/Start if <10 buttons), 9..10 Back/Start, 11..13 L3/R3/Guide */
+        bool has_trig_btns = p.keys.test(BTN_TL2) && p.keys.test(BTN_TR2);
+        switch (code) {
+        case BTN_SOUTH: return BTN_A_;
+        case BTN_EAST: return BTN_B_;
+        case BTN_C: return BTN_X_;
+        case BTN_NORTH: return BTN_Y_;
+        case BTN_WEST: return LEFT_SHOULDER;
+        case BTN_Z: return RIGHT_SHOULDER;
+        case BTN_TL: return has_trig_btns ? 0 : BACK;
+        case BTN_TR: return has_trig_btns ? 0 : START;
+        case BTN_TL2: return BACK;
+        case BTN_TR2: return START;
+        case BTN_SELECT: return LEFT_THUMB;
+        case BTN_START: return RIGHT_THUMB;
+        case BTN_MODE: return GUIDE;
+        case BTN_DPAD_UP: return DPAD_UP;
+        case BTN_DPAD_DOWN: return DPAD_DOWN;
+        case BTN_DPAD_LEFT: return DPAD_LEFT;
+        case BTN_DPAD_RIGHT: return DPAD_RIGHT;
+        }
+        return 0;
+    }
     switch (code) {
     case BTN_SOUTH: return BTN_A_;
     case BTN_EAST: return BTN_B_;
@@ -244,17 +275,110 @@ WORD key_bit(const Pad &p, int code)
     return 0;
 }
 
+/* DS4 / DualSense generic HID report descriptors declare Generic Desktop Z/Rz (right stick) before Rx/Ry (triggers). */
+bool hid_desc_z_rz_before_rx_ry(const uint8_t *d, size_t n)
+{
+    uint32_t page = 0, rcount = 0;
+    struct { uint32_t page, rcount; } stk[8] = {};
+    int sp = 0, ord = 0;
+    int pos_z = -1, pos_rx = -1, pos_ry = -1, pos_rz = -1;
+    std::vector<uint32_t> usages;
+    uint32_t umin = 0, umax = 0;
+    bool has_min = false, has_max = false;
+    auto record = [&](uint32_t full) {
+        if ((full >> 16) == 0x01) {
+            uint32_t u = full & 0xFFFF;
+            if (u == 0x32 && pos_z < 0) pos_z = ord;
+            else if (u == 0x33 && pos_rx < 0) pos_rx = ord;
+            else if (u == 0x34 && pos_ry < 0) pos_ry = ord;
+            else if (u == 0x35 && pos_rz < 0) pos_rz = ord;
+        }
+        ord++;
+    };
+    for (size_t i = 0; i < n;) {
+        uint8_t b = d[i++];
+        if (b == 0xFE) {
+            if (i >= n) break;
+            size_t len = d[i];
+            if (i + 2 + len > n) break;
+            i += 2 + len;
+            continue;
+        }
+        unsigned sz = b & 3;
+        if (sz == 3) sz = 4;
+        if (i + sz > n) break;
+        uint32_t val = 0;
+        for (unsigned k = 0; k < sz; k++) val |= (uint32_t)d[i + k] << (8 * k);
+        i += sz;
+        unsigned type = (b >> 2) & 3, tag = (b >> 4) & 15;
+        if (type == 1) {
+            if (tag == 0) page = val;
+            else if (tag == 9) rcount = val;
+            else if (tag == 10) { if (sp < 8) stk[sp++] = { page, rcount }; }
+            else if (tag == 11) { if (sp > 0) { --sp; page = stk[sp].page; rcount = stk[sp].rcount; } }
+        } else if (type == 2) {
+            uint32_t full = sz == 4 ? val : ((page << 16) | (val & 0xFFFF));
+            if (tag == 0) { if (usages.size() < 256) usages.push_back(full); }
+            else if (tag == 1) { umin = full; has_min = true; }
+            else if (tag == 2) { umax = full; has_max = true; }
+        } else if (type == 0) {
+            if (tag == 8 && (val & 2) && !(val & 1)) {   /* Input (Data, Variable) */
+                uint32_t cnt = std::min<uint32_t>(rcount, 256);
+                if (has_min && has_max && umax >= umin) {
+                    for (uint32_t k = 0; k < cnt; k++) record(k <= umax - umin ? umin + k : umax);
+                } else if (!usages.empty()) {
+                    for (uint32_t k = 0; k < cnt; k++) record(k < usages.size() ? usages[k] : usages.back());
+                }
+            }
+            usages.clear(); has_min = has_max = false;
+        }
+    }
+    return pos_z >= 0 && pos_rz >= 0 && pos_rx >= 0 && pos_ry >= 0 &&
+           pos_z < pos_rx && pos_z < pos_ry && pos_rz < pos_rx && pos_rz < pos_ry;
+}
+
+bool hid_generic_ds_axes(const Pad &p)
+{
+    if (p.syspath.empty()) return false;
+    std::string dir = p.syspath;
+    int fd = open((dir + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        char real[PATH_MAX];
+        if (!realpath((p.syspath + "/device").c_str(), real)) return false;
+        dir = real;
+        fd = open((dir + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+    }
+    char drv[PATH_MAX];
+    ssize_t dl = readlink((dir + "/driver").c_str(), drv, sizeof drv - 1);
+    if (dl > 0) {
+        drv[dl] = 0;
+        const char *base = strrchr(drv, '/');
+        if (strcmp(base ? base + 1 : drv, "hid-generic")) { close(fd); return false; }
+    }
+    uint8_t buf[4096];
+    size_t n = 0;
+    bool ok = tt_read_all_fd(fd, buf, sizeof buf, &n);
+    close(fd);
+    return ok && hid_desc_z_rz_before_rx_ry(buf, n);
+}
+
 /* Which axes are the right stick and the triggers. The kernel's gamepad specification has the stick on RX/RY and the
  * triggers on HAT2 (most drivers: Z/RZ). A HID pad without a driver of its own has the stick on Z/RZ and its triggers are
- * accelerator and brake (Android's layout, most Bluetooth pads) or only buttons (bug: both triggers were half pressed at
- * rest). Without a Y axis it is no pad with sticks: a wheel's Z/RZ and GAS/BRAKE are pedals. */
+ * accelerator and brake (Android's layout, most Bluetooth pads), Rx/Ry (DS4/DualSense on hid-generic), or only buttons.
+ * Without a Y axis it is no pad with sticks: a wheel's Z/RZ and GAS/BRAKE are pedals. */
 void find_axes(Pad &p)
 {
+    p.seq_buttons = p.keys.test(BTN_C) && p.keys.test(BTN_Z) && !p.keys.test(BTN_THUMBR);
     auto both = [&](int a, int b) { return p.abs[a].present && p.abs[b].present; };
     bool y = p.abs[ABS_Y].present, pedals = y && both(ABS_GAS, ABS_BRAKE);
-    p.right_z = y && both(ABS_Z, ABS_RZ) && !both(ABS_RX, ABS_RY) && (pedals || (p.keys.test(BTN_TL2) && p.keys.test(BTN_TR2)));
-    p.analog_lt = (p.abs[ABS_Z].present && !p.right_z) || p.abs[ABS_HAT2Y].present;
-    p.analog_rt = (p.abs[ABS_RZ].present && !p.right_z) || p.abs[ABS_HAT2X].present;
+    bool all6 = y && both(ABS_Z, ABS_RZ) && both(ABS_RX, ABS_RY);
+    p.trig_rx_ry = all6 && hid_generic_ds_axes(p);
+    p.right_z = p.trig_rx_ry ||
+                (y && both(ABS_Z, ABS_RZ) && !both(ABS_RX, ABS_RY) &&
+                 (pedals || p.seq_buttons || (p.keys.test(BTN_TL2) && p.keys.test(BTN_TR2))));
+    p.analog_lt = p.trig_rx_ry || (p.abs[ABS_Z].present && !p.right_z) || p.abs[ABS_HAT2Y].present;
+    p.analog_rt = p.trig_rx_ry || (p.abs[ABS_RZ].present && !p.right_z) || p.abs[ABS_HAT2X].present;
     p.gas_brake = pedals && !p.analog_lt && !p.analog_rt;
     if (p.gas_brake) p.analog_lt = p.analog_rt = true;
 }
@@ -264,10 +388,17 @@ void apply(Pad &p, int type, int code, int v)
     if (type == EV_KEY && code >= 0 && code < KEY_CNT) p.down.set((size_t)code, v != 0);
     else if (type == EV_ABS && code >= 0 && code < ABS_CNT) p.absval[code] = v;
     else return;
-    if (p.id) notify(p, type, code, v);
+    if (p.id && !p.hidden) notify(p, type, code, v);
     if (type == EV_KEY) {
-        if (code == BTN_TL2 && !p.analog_lt) { p.pend.bLeftTrigger = v ? 255 : 0; return; }
-        if (code == BTN_TR2 && !p.analog_rt) { p.pend.bRightTrigger = v ? 255 : 0; return; }
+        if (p.seq_buttons) {
+            if (p.keys.test(BTN_TL2) && p.keys.test(BTN_TR2)) {
+                if (code == BTN_TL) { if (!p.analog_lt) p.pend.bLeftTrigger = v ? 255 : 0; return; }
+                if (code == BTN_TR) { if (!p.analog_rt) p.pend.bRightTrigger = v ? 255 : 0; return; }
+            }
+        } else {
+            if (code == BTN_TL2 && !p.analog_lt) { p.pend.bLeftTrigger = v ? 255 : 0; return; }
+            if (code == BTN_TR2 && !p.analog_rt) { p.pend.bRightTrigger = v ? 255 : 0; return; }
+        }
         WORD b = key_bit(p, code);
         if (b == GUIDE) p.guide_pend = v;
         else if (b) p.pend_btn = v ? (p.pend_btn | b) : (p.pend_btn & ~b);
@@ -275,12 +406,18 @@ void apply(Pad &p, int type, int code, int v)
         switch (code) {
         case ABS_X: p.pend.sThumbLX = stick(p, code, v, false); break;
         case ABS_Y: p.pend.sThumbLY = stick(p, code, v, true); break;
-        case ABS_RX: p.pend.sThumbRX = stick(p, code, v, false); break;
-        case ABS_RY: p.pend.sThumbRY = stick(p, code, v, true); break;
+        case ABS_RX:
+            if (p.trig_rx_ry) p.pend.bLeftTrigger = trigger(p, code, v);
+            else p.pend.sThumbRX = stick(p, code, v, false);
+            break;
+        case ABS_RY:
+            if (p.trig_rx_ry) p.pend.bRightTrigger = trigger(p, code, v);
+            else p.pend.sThumbRY = stick(p, code, v, true);
+            break;
         case ABS_Z: if (p.right_z) { p.pend.sThumbRX = stick(p, code, v, false); break; } [[fallthrough]];
-        case ABS_HAT2Y: if (p.analog_lt) p.pend.bLeftTrigger = trigger(p, code, v); break;
+        case ABS_HAT2Y: if (p.analog_lt && !p.trig_rx_ry) p.pend.bLeftTrigger = trigger(p, code, v); break;
         case ABS_RZ: if (p.right_z) { p.pend.sThumbRY = stick(p, code, v, true); break; } [[fallthrough]];
-        case ABS_HAT2X: if (p.analog_rt) p.pend.bRightTrigger = trigger(p, code, v); break;
+        case ABS_HAT2X: if (p.analog_rt && !p.trig_rx_ry) p.pend.bRightTrigger = trigger(p, code, v); break;
         case ABS_BRAKE: if (p.gas_brake) p.pend.bLeftTrigger = trigger(p, code, v); break;
         case ABS_GAS: if (p.gas_brake) p.pend.bRightTrigger = trigger(p, code, v); break;
         case ABS_HAT0X: p.hat_x = v < 0 ? -1 : v > 0; break;
@@ -289,8 +426,37 @@ void apply(Pad &p, int type, int code, int v)
     }
 }
 
-const WORD vk_for_bit[16] = { 0x5810, 0x5811, 0x5812, 0x5813, 0x5814, 0x5815, 0x5816, 0x5817,
-                              0x5805, 0x5804, 0x5806, 0x5807, 0x5800, 0x5801, 0x5802, 0x5803 };
+constexpr int THUMB_KS_THRESHOLD = 20000;
+constexpr UINT64 KS_REPEAT_DELAY_MS = 400;
+constexpr UINT64 KS_REPEAT_PERIOD_MS = 100;
+const WORD vk_for_bit[32] = {
+    0x5810, 0x5811, 0x5812, 0x5813, 0x5814, 0x5815, 0x5816, 0x5817,
+    0x5805, 0x5804, 0x5806, 0x5807, 0x5800, 0x5801, 0x5802, 0x5803,
+    0x5820, 0x5821, 0x5822, 0x5823, 0x5824, 0x5825, 0x5826, 0x5827,
+    0x5830, 0x5831, 0x5832, 0x5833, 0x5834, 0x5835, 0x5836, 0x5837,
+};
+
+uint32_t thumb_dir_bit(SHORT x, SHORT y, int shift)
+{
+    int dx = (x > THUMB_KS_THRESHOLD) - (x < -THUMB_KS_THRESHOLD);
+    int dy = (y > THUMB_KS_THRESHOLD) - (y < -THUMB_KS_THRESHOLD);
+    if (!dx && !dy) return 0;
+    int d;
+    if (!dx) d = dy > 0 ? 0 : 1;
+    else if (!dy) d = dx > 0 ? 2 : 3;
+    else if (dy > 0) d = dx < 0 ? 4 : 5;
+    else d = dx > 0 ? 6 : 7;
+    return 1u << (shift + d);
+}
+uint32_t pad_ks_bits(const XINPUT_GAMEPAD &g)
+{
+    uint32_t b = (uint32_t)(g.wButtons & ~0x0C00);
+    if (g.bLeftTrigger > TRIGGER_THRESHOLD) b |= 0x0400u;
+    if (g.bRightTrigger > TRIGGER_THRESHOLD) b |= 0x0800u;
+    b |= thumb_dir_bit(g.sThumbLX, g.sThumbLY, 16);
+    b |= thumb_dir_bit(g.sThumbRX, g.sThumbRY, 24);
+    return b;
+}
 
 void push_key(int slot, WORD vk, bool down)
 {
@@ -308,13 +474,37 @@ void commit(Pad &p, bool syn = true)
     if (p.hat_y < 0) n.wButtons |= DPAD_UP;
     if (p.hat_y > 0) n.wButtons |= DPAD_DOWN;
     if (memcmp(&n, &p.cur, sizeof n) || p.guide != p.guide_pend) {
-        if (p.slot >= 0) {   /* XInputGetKeystroke events; Steam overlay: presses go to it, releases of reported presses still come */
-            bool overlay = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & 1;
-            WORD now = (WORD)((n.wButtons & ~0x0C00) | (n.bLeftTrigger > TRIGGER_THRESHOLD ? 0x0400 : 0) | (n.bRightTrigger > TRIGGER_THRESHOLD ? 0x0800 : 0));
-            WORD diff = now ^ p.ks_down;
-            if (overlay) diff &= p.ks_down;
-            for (int b = 0; b < 16; b++)
-                if (diff & (1 << b)) { push_key(p.slot, vk_for_bit[b], now & (1 << b)); p.ks_down ^= (WORD)(1 << b); }
+        if (p.slot >= 0) {   /* XInputGetKeystroke events; disabled: do not queue; Steam overlay: releases only */
+            uint32_t now = pad_ks_bits(n);
+            if (!xi.enabled) {
+                p.ks_down = now;
+                p.ks_rep_bit = -1;
+            } else {
+                bool overlay = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & 1;
+                uint32_t diff = now ^ p.ks_down;
+                if (overlay) diff &= p.ks_down;
+                if (diff) {
+                    UINT64 t = 0;
+                    for (int b = 0; b < 32; b++) {
+                        uint32_t m = 1u << b;
+                        if ((diff & m) && !(now & m)) {
+                            push_key(p.slot, vk_for_bit[b], false);
+                            p.ks_down &= ~m;
+                            if (p.ks_rep_bit == b) p.ks_rep_bit = -1;
+                        }
+                    }
+                    for (int b = 0; b < 32; b++) {
+                        uint32_t m = 1u << b;
+                        if ((diff & m) && (now & m)) {
+                            push_key(p.slot, vk_for_bit[b], true);
+                            p.ks_down |= m;
+                            if (!t) t = now_ms();
+                            p.ks_rep_bit = (int8_t)b;
+                            p.ks_rep_at = t + KS_REPEAT_DELAY_MS;
+                        }
+                    }
+                }
+            }
         }
         p.cur = n;
         p.guide = p.guide_pend;
@@ -323,7 +513,7 @@ void commit(Pad &p, bool syn = true)
     }
     /* Notify listeners of SYN_REPORT even when XINPUT_GAMEPAD did not change, so non-XInput axes/buttons
      * on wheels and flight sticks are not starved. */
-    if (p.id && syn) notify(p, EV_SYN, SYN_REPORT, 0);
+    if (p.id && syn && !p.hidden) notify(p, EV_SYN, SYN_REPORT, 0);
 }
 
 /* ------------------------------------------------------------------ rumble */
@@ -494,7 +684,9 @@ bool probe_evdev(Pad &p)
     uint8_t keyb[KEY_CNT / 8 + 1] = {}, absb[ABS_CNT / 8 + 1] = {}, ffb[FF_CNT / 8 + 1] = {};
     if (evdev_ioctl(p.fd, EVIOCGBIT(EV_KEY, sizeof keyb), keyb) < 0) return false;
     evdev_ioctl(p.fd, EVIOCGBIT(EV_ABS, sizeof absb), absb);
-    if (!(TEST_BIT(keyb, BTN_SOUTH) || TEST_BIT(keyb, BTN_JOYSTICK)) || !TEST_BIT(absb, ABS_X)) return false;
+    bool south = TEST_BIT(keyb, BTN_SOUTH);
+    bool has_ctrl = TEST_BIT(absb, ABS_X) || (south && (TEST_BIT(absb, ABS_RX) || TEST_BIT(absb, ABS_HAT0X) || TEST_BIT(keyb, BTN_DPAD_UP)));
+    if (!(south || TEST_BIT(keyb, BTN_JOYSTICK)) || !has_ctrl) return false;
     for (int k = 0; k < KEY_CNT; k++) if (TEST_BIT(keyb, k)) p.keys.set(k);
     for (int a = 0; a < ABS_CNT; a++) {
         struct input_absinfo ai;
@@ -581,19 +773,153 @@ bool probe_synthetic(Pad &p)
 }
 
 std::string sysfs(const std::string &p);
-/* a capability bit (key, abs) of an input device as sysfs lists it: hexadecimal words of this process' long, the highest first;
- * true if there is nothing to read */
-bool may_have(const std::string &dev, const char *what, unsigned bit, unsigned or_bit)
+/* capability bits (key, abs) of an input device as sysfs lists them: hexadecimal words of this process' long, highest first */
+bool read_caps(const std::string &dev, const char *what, unsigned long *w, unsigned maxw, unsigned *n)
 {
+    *n = 0;
     FILE *f = fopen(sysfs("/sys/" + dev + "/device/capabilities/" + what).c_str(), "re");
-    if (!f) return true;
-    unsigned long w[KEY_CNT / LONG_BIT] = {};
-    unsigned n = 0;
-    while (n < KEY_CNT / LONG_BIT && fscanf(f, "%lx", &w[n]) == 1) n++;
+    if (!f) return false;
+    while (*n < maxw && fscanf(f, "%lx", &w[*n]) == 1) (*n)++;
     fclose(f);
-    auto has = [&](unsigned b) { return b / LONG_BIT < n && (w[n - 1 - b / LONG_BIT] >> (b % LONG_BIT) & 1); };
-    return !n || has(bit) || has(or_bit);
+    return *n > 0;
 }
+bool cap_bit(const unsigned long *w, unsigned n, unsigned b)
+{
+    return b / LONG_BIT < n && ((w[n - 1 - b / LONG_BIT] >> (b % LONG_BIT)) & 1);
+}
+bool may_be_controller(const std::string &dev)
+{
+    unsigned long kw[KEY_CNT / LONG_BIT] = {}, aw[ABS_CNT / LONG_BIT + 1] = {};
+    unsigned kn = 0, an = 0;
+    bool has_k = read_caps(dev, "key", kw, KEY_CNT / LONG_BIT, &kn);
+    bool south = !has_k || cap_bit(kw, kn, BTN_SOUTH);
+    bool joy = !has_k || cap_bit(kw, kn, BTN_JOYSTICK);
+    if (!south && !joy) return false;
+    bool has_a = read_caps(dev, "abs", aw, ABS_CNT / LONG_BIT + 1, &an);
+    if (!has_a || cap_bit(aw, an, ABS_X)) return true;
+    return south && (cap_bit(aw, an, ABS_RX) || cap_bit(aw, an, ABS_HAT0X) || !has_k || cap_bit(kw, kn, BTN_DPAD_UP));
+}
+
+int pad_prio(const Pad &p, const tt_si_policy &pol)
+{
+    return tt_si_is_steam_virtual_gamepad(p.vendor, p.product, p.name.c_str(), &pol.steam_vg_virt) ? 2
+         : p.keys.test(BTN_GAMEPAD) ? 1 : 0;
+}
+void stop_pad_rumble_locked(Pad &p, RumbleJobs &rjobs)   /* xi.lock held */
+{
+    if (p.vib.wLeftMotorSpeed || p.vib.wRightMotorSpeed) {
+        p.vib = {};
+        rumble_locked(p, rjobs);
+    }
+}
+void assign_slot_locked(Pad *p, RumbleJobs &rjobs)   /* xi.lock held */
+{
+    if (p->slot >= 0 || !p->slot_prio || p->hidden) return;
+    if (xi.slot[0] && p->slot_prio > xi.slot[0]->slot_prio) {
+        /* Steam's virtual gamepad is user 0 */
+        int free_s = -1;
+        for (int i = 1; i < 4; i++) if (!xi.slot[i]) { free_s = i; break; }
+        Pad *prev = xi.slot[0];
+        stop_pad_rumble_locked(*prev, rjobs);   /* PADS-2: XInputSetState(0) goes to the new pad */
+        prev->ks_rep_bit = -1;
+        if (free_s >= 0) {
+            xi.slot[free_s] = prev;
+            prev->slot = prev->last_slot = free_s;
+            xi.keyq[free_s].clear();
+            publish(free_s);
+        } else {
+            prev->slot = -1;
+        }
+        xi.slot[0] = p;
+        p->slot = p->last_slot = 0;
+        xi.keyq[0].clear();
+        p->ks_rep_bit = -1;
+    } else if (p->last_slot >= 0 && p->last_slot < 4 && !xi.slot[p->last_slot]) {
+        int s = p->last_slot;
+        xi.slot[s] = p; p->slot = s; xi.keyq[s].clear(); p->ks_rep_bit = -1;
+    } else {
+        for (int i = 0; i < 4; i++)
+            if (!xi.slot[i]) { xi.slot[i] = p; p->slot = p->last_slot = i; xi.keyq[i].clear(); p->ks_rep_bit = -1; break; }
+    }
+}
+void publish_filter_meta_locked()   /* xi.lock held */
+{
+    void *env = xi.filter ? xi.filter->env : nullptr;
+    void *ver = xi.filter ? xi.filter->version : nullptr;
+    __atomic_store_n(&xi_filter_env, env, __ATOMIC_RELEASE);
+    __atomic_store_n(&xi_filter_ver, ver, __ATOMIC_RELEASE);
+    __atomic_store_n(&xi_filter_active, (env && !xi.pads.empty()) ? 1 : 0, __ATOMIC_RELEASE);
+    std::string f = xi.filter ? xi.filter->file : std::string();
+    if (f != xi.filter_watch_file) {
+        xi.filter_watch_file = std::move(f);
+        if (xi.wake >= 0) { uint64_t one = 1; (void)!write(xi.wake, &one, 8); }
+    }
+}
+void apply_filter_locked(const tt_si_policy &pol, std::shared_ptr<const tt_si_source> src, RumbleJobs &rjobs)   /* xi.lock held */
+{
+    for (Pad *p : xi.pads) {
+        p->slot_prio = pad_prio(*p, pol);
+        bool hide = tt_si_device_hidden(pol, TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true);
+        if (hide && !p->hidden) {
+            p->hidden = true;
+            if (p->slot >= 0) {
+                stop_pad_rumble_locked(*p, rjobs);
+                int s = p->slot;
+                xi.slot[s] = nullptr;
+                p->slot = -1;
+                p->ks_rep_bit = -1;
+                xi.keyq[s].clear();
+                publish(s);
+            }
+            notify(*p, -1, 0, 0);
+        }
+    }
+    for (Pad *p : xi.pads) {
+        bool hide = tt_si_device_hidden(pol, TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true);
+        if (!hide && p->hidden) {
+            p->hidden = false;
+            p->ks_down = pad_ks_bits(p->cur);
+            p->ks_rep_bit = -1;
+            assign_slot_locked(p, rjobs);
+            if (p->slot >= 0) publish(p->slot);
+            notify(*p, TT_JOY_ADDED, p->keys.test(BTN_GAMEPAD) ? 1 : 0, 0);
+        }
+    }
+    for (int s = 0; s < 4; s++) {
+        if (xi.slot[s]) continue;
+        Pad *best = nullptr;
+        for (Pad *q : xi.pads)
+            if (!q->hidden && q->slot < 0 && q->slot_prio > (best ? best->slot_prio : 0)) best = q;
+        if (best) {
+            xi.slot[s] = best;
+            best->slot = best->last_slot = s;
+            best->ks_down = 0;
+            best->ks_rep_bit = -1;
+            xi.keyq[s].clear();
+            publish(s);
+        }
+    }
+    xi.filter = std::move(src);
+    publish_filter_meta_locked();
+}
+void refresh_filter(bool force = false)   /* no lock held */
+{
+    pthread_mutex_lock(&xi.lock);
+    bool empty = xi.pads.empty();
+    std::shared_ptr<const tt_si_source> src = xi.filter;
+    pthread_mutex_unlock(&xi.lock);
+    if (empty) return;
+    if (!force && src && src->same()) return;
+    src = std::make_shared<const tt_si_source>(tt_si_source::now());
+    tt_si_policy pol;
+    tt_si_load_policy(pol);
+    RumbleJobs rjobs;
+    pthread_mutex_lock(&xi.lock);
+    apply_filter_locked(pol, std::move(src), rjobs);
+    pthread_mutex_unlock(&xi.lock);
+    if (!rjobs.empty()) { if (!hand_to_motors(rjobs)) run_rumble_jobs(rjobs); }
+}
+
 void open_device(const std::string &path)
 {
     for (Pad *q : xi.pads) if (q->path == path) return;
@@ -609,7 +935,7 @@ void open_device(const std::string &path)
         /* by device number: a link or a container may give the node the name of another device */
         std::string dev = p->synthetic ? "class/input/" + path.substr(path.rfind('/') + 1)
                         : "dev/char/" + std::to_string(major(st.st_rdev)) + ":" + std::to_string(minor(st.st_rdev));
-        if (access(path.c_str(), R_OK) || !may_have(dev, "key", BTN_SOUTH, BTN_JOYSTICK) || !may_have(dev, "abs", ABS_X, ABS_X)) { delete p; return; }
+        if (access(path.c_str(), R_OK) || !may_be_controller(dev)) { delete p; return; }
     }
     if (S_ISSOCK(st.st_mode)) {   /* a socket: like the FIFO, but every process that connects gets the device */
         p->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -626,50 +952,30 @@ void open_device(const std::string &path)
         delete p;
         return;
     }
+    std::shared_ptr<const tt_si_source> src = std::make_shared<const tt_si_source>(tt_si_source::now());
     tt_si_policy pol;
     tt_si_load_policy(pol);
-    if (tt_si_device_hidden(pol, TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true)) {
-        TT_TRACE("xinput: hidden by Steam Input filter: %s \"%s\" (%04x:%04x)\n", path.c_str(), p->name.c_str(), p->vendor, p->product);
-        if (p->fflog) fclose(p->fflog);
-        close(p->fd);
-        delete p;
-        return;
-    }
-    p->slot_prio = tt_si_is_steam_virtual_gamepad(p->vendor, p->product, p->name.c_str(), &pol.steam_vg_virt) ? 2
-                 : p->keys.test(BTN_GAMEPAD) ? 1 : 0;
+    p->hidden = tt_si_device_hidden(pol, TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true);
+    p->slot_prio = pad_prio(*p, pol);
     /* Sony and Nintendo drivers follow the kernel gamepad spec (0x133 = top button) */
     p->spec_layout = p->vendor == 0x054C || p->vendor == 0x057E;
     find_axes(*p);
     if (!p->synthetic) sync_evdev(*p);
     if (!p->synthetic || getenv("TITANIA_SYSFS")) p->bat_resolve_at = 1;   /* the input thread looks for its battery */
+    RumbleJobs rjobs;
     pthread_mutex_lock(&xi.lock);
-    if (xi.slot[0] && p->slot_prio > xi.slot[0]->slot_prio) {
-        /* Steam's virtual gamepad is user 0 */
-        int free_s = -1;
-        for (int i = 1; i < 4; i++) if (!xi.slot[i]) { free_s = i; break; }
-        Pad *prev = xi.slot[0];
-        if (free_s >= 0) {
-            xi.slot[free_s] = prev;
-            prev->slot = free_s;
-            xi.keyq[free_s].clear();
-            publish(free_s);
-        } else {
-            prev->slot = -1;
-        }
-        xi.slot[0] = p;
-        p->slot = 0;
-        xi.keyq[0].clear();
-    } else if (p->slot_prio) {   /* XInput does not know DirectInput devices (Microsoft: "XInput and DirectInput Side by Side") */
-        for (int i = 0; i < 4; i++) if (!xi.slot[i]) { xi.slot[i] = p; p->slot = i; xi.keyq[i].clear(); break; }
-    }
+    apply_filter_locked(pol, std::move(src), rjobs);
+    if (!p->hidden) assign_slot_locked(p, rjobs);
     p->id = ++xi.next_id;
     commit(*p, false);
-    publish(p->slot);   /* commit publishes only a change */
+    if (p->slot >= 0) publish(p->slot);   /* commit publishes only a change */
     xi.pads.push_back(p);
-    xi.filter.reset();
-    notify(*p, TT_JOY_ADDED, p->keys.test(BTN_GAMEPAD) ? 1 : 0, 0);   /* code: a gamepad (raw input usage 5) */
+    publish_filter_meta_locked();
+    if (!p->hidden) notify(*p, TT_JOY_ADDED, p->keys.test(BTN_GAMEPAD) ? 1 : 0, 0);   /* code: a gamepad (raw input usage 5) */
     pthread_mutex_unlock(&xi.lock);
-    TT_TRACE("xinput: %s \"%s\" (%04x:%04x%s) -> user %d\n", path.c_str(), p->name.c_str(), p->vendor, p->product, p->ff ? ", rumble" : "", p->slot);
+    if (!rjobs.empty()) { if (!hand_to_motors(rjobs)) run_rumble_jobs(rjobs); }
+    TT_TRACE("xinput: %s \"%s\" (%04x:%04x%s%s) -> user %d\n", path.c_str(), p->name.c_str(), p->vendor, p->product,
+             p->ff ? ", rumble" : "", p->hidden ? ", hidden" : "", p->slot);
 }
 
 int ff_write(int fd, int code, int value)
@@ -692,15 +998,18 @@ void free_pad(Pad *p)
 Pad *close_device(Pad *p)   /* xi.lock held */
 {
     TT_TRACE("xinput: user %d disconnected (%s)\n", p->slot, p->path.c_str());
-    notify(*p, -1, 0, 0);
+    if (!p->hidden) notify(*p, -1, 0, 0);
     if (p->slot >= 0) {
         xi.slot[p->slot] = nullptr;
         xi.keyq[p->slot].clear();
+        Pad *best = nullptr;
         for (Pad *q : xi.pads)
-            if (q->slot < 0 && q->slot_prio) { xi.slot[p->slot] = q; q->slot = p->slot; q->ks_down = 0; break; }   /* it came when all four were taken */
+            if (q != p && !q->hidden && q->slot < 0 && q->slot_prio > (best ? best->slot_prio : 0)) best = q;
+        if (best) { xi.slot[p->slot] = best; best->slot = best->last_slot = p->slot; best->ks_down = 0; best->ks_rep_bit = -1; }   /* it came when all four were taken */
         publish(p->slot);
     }
     for (size_t i = 0; i < xi.pads.size(); i++) if (xi.pads[i] == p) { xi.pads.erase(xi.pads.begin() + (long)i); break; }
+    if (xi.pads.empty()) __atomic_store_n(&xi_filter_active, 0, __ATOMIC_RELEASE);
     p->closed = true;
     pthread_cond_broadcast(&xi.bat_cond);
     return !p->ff_pins ? p : nullptr;   /* else the last force feedback call in flight frees it */
@@ -745,11 +1054,14 @@ void *input_thread(void *)
     std::vector<pollfd> pf;
     std::vector<Pad *> who;
     std::vector<std::pair<uint32_t, std::string>> resolve;
+    int filter_wd = -1;
+    std::string filter_dir, filter_base;
     for (;;) {
         pf.clear(); who.clear(); resolve.clear();
         if (xi.ino >= 0) { pf.push_back({ xi.ino, POLLIN, 0 }); who.push_back(nullptr); }
         pthread_mutex_lock(&xi.lock);
         for (Pad *p : xi.pads) { pf.push_back({ p->fd, POLLIN, 0 }); who.push_back(p); }
+        std::string cur_filter_file = xi.filter ? xi.filter->file : std::string();
         /* keep vibration going: effects are uploaded with a 65 s duration; send the coalesced rumble values due */
         UINT64 now = now_ms();
         int wait_ms = xi.pads.empty() || xi.wake >= 0 ? -1 : 250;   /* only pads have anything due; a new one comes through inotify */
@@ -778,6 +1090,24 @@ void *input_thread(void *)
             if (p->vib.wLeftMotorSpeed || p->vib.wRightMotorSpeed) { xi.overlay_unwatched = false; due(now + 250); }
         }
         pthread_mutex_unlock(&xi.lock);
+        if (xi.ino >= 0) {   /* watch SteamVirtualGamepadInfo's directory so runtime VDF edits unhide/hide pads without polling */
+            std::string want_dir, want_base;
+            size_t sl = cur_filter_file.rfind('/');
+            if (sl != std::string::npos) { want_dir = sl ? cur_filter_file.substr(0, sl) : "/"; want_base = cur_filter_file.substr(sl + 1); }
+            bool armed = want_dir != filter_dir || want_base != filter_base;
+            if (want_dir != filter_dir) {
+                if (filter_wd >= 0 && filter_wd != xi.dir_wd) inotify_rm_watch(xi.ino, filter_wd);
+                filter_wd = -1;
+                filter_dir.clear();
+                if (!want_dir.empty()) {
+                    uint32_t m = IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_CREATE | IN_DELETE | IN_MASK_ADD;
+                    filter_wd = inotify_add_watch(xi.ino, want_dir.c_str(), m);
+                }
+                if (filter_wd >= 0) filter_dir = want_dir;
+            }
+            filter_base = want_base;
+            if (armed && filter_wd >= 0) { refresh_filter(true); wait_ms = 0; }
+        }
         if (!rjobs.empty()) { if (!hand_to_motors(rjobs)) run_rumble_jobs(rjobs); wait_ms = 0; }   /* what is due next has changed */
         if (!resolve.empty()) { resolve_batteries(resolve); wait_ms = 0; }
 
@@ -786,12 +1116,14 @@ void *input_thread(void *)
         for (size_t i = 0; i < pf.size(); i++) {
             if (!pf[i].revents) continue;
             if (pf[i].fd == xi.wake) { uint64_t v; (void)!read(xi.wake, &v, 8); continue; }
-            if (!who[i]) {   /* inotify: new or changed nodes; removal shows up as ENODEV/EOF on read */
-                char buf[4096];
-                ssize_t n = read(xi.ino, buf, sizeof buf);
+            if (!who[i]) {   /* inotify: new or changed nodes, or SteamVirtualGamepadInfo file changed */
+                alignas(struct inotify_event) char buf[4096];
+                ssize_t n = tt_read_some_fd(xi.ino, buf, sizeof buf);
+                bool filter_changed = false;
                 for (ssize_t off = 0; off < n;) {
                     auto *ev = (struct inotify_event *)(buf + off);
-                    if (ev->len && !strncmp(ev->name, "event", 5) && !strchr(ev->name, '.') && (ev->mask & (IN_CREATE | IN_ATTRIB | IN_MOVED_TO))) {
+                    if (ev->mask & IN_Q_OVERFLOW) filter_changed = true;
+                    if (ev->wd == xi.dir_wd && ev->len && !strncmp(ev->name, "event", 5) && !strchr(ev->name, '.') && (ev->mask & (IN_CREATE | IN_ATTRIB | IN_MOVED_TO))) {
                         std::string path = xi.dir + "/" + ev->name;
                         /* the pad that had this node goes first (bug: its end was not read yet, so the pad that took its name,
                          * or came back, was never opened) */
@@ -807,8 +1139,11 @@ void *input_thread(void *)
                         }
                         open_device(path);
                     }
+                    if (filter_wd >= 0 && ev->wd == filter_wd && ev->len && !filter_base.empty() && !strcmp(ev->name, filter_base.c_str()))
+                        filter_changed = true;
                     off += (ssize_t)sizeof *ev + ev->len;
                 }
+                if (filter_changed) refresh_filter(true);
                 continue;
             }
             Pad *p = who[i];
@@ -818,7 +1153,13 @@ void *input_thread(void *)
             bool alive = false;
             for (Pad *q : xi.pads) alive = alive || q == p;
             if (!alive) { pthread_mutex_unlock(&xi.lock); continue; }
-            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) { Pad *dead = close_device(p); pthread_mutex_unlock(&xi.lock); if (dead) free_pad(dead); continue; }
+            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {
+                Pad *dead = close_device(p);
+                pthread_mutex_unlock(&xi.lock);
+                if (dead) free_pad(dead);
+                refresh_filter(false);
+                continue;
+            }
             for (ssize_t k = 0; k < r / (ssize_t)sizeof *evs; k++) {
                 const input_event &e = evs[k];
                 if (e.type == EV_SYN && e.code == SYN_REPORT) commit(*p);
@@ -846,7 +1187,7 @@ void start()
     if (joy && !strcmp(joy, "0")) return;
     xi.dir = tt_joy_dev_dir();
     xi.ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (xi.ino >= 0 && inotify_add_watch(xi.ino, xi.dir.c_str(), IN_CREATE | IN_ATTRIB | IN_MOVED_TO) < 0) {
+    if (xi.ino >= 0 && (xi.dir_wd = inotify_add_watch(xi.ino, xi.dir.c_str(), IN_CREATE | IN_ATTRIB | IN_MOVED_TO)) < 0) {
         TT_TRACE("xinput: cannot watch %s (%s); hotplug disabled\n", xi.dir.c_str(), strerror(errno));
         close(xi.ino); xi.ino = -1;
     }
@@ -857,9 +1198,22 @@ void start()
     else pthread_detach(th);
 }
 
+inline __attribute__((always_inline)) bool filter_env_stale()
+{
+    if (!__atomic_load_n(&xi_filter_active, __ATOMIC_ACQUIRE)) return false;
+    void *pp, *e, *v;
+    if (!tt_peb || !tt_peek_ptr(tt_peb + PEB_ProcessParameters, &pp) || !pp) return false;
+    if (!tt_peek_ptr(&((RTL_USER_PROCESS_PARAMETERS *)pp)->Environment, &e) ||
+        !tt_peek_ptr(&((RTL_USER_PROCESS_PARAMETERS *)pp)->EnvironmentVersion, &v)) return false;
+    return e != __atomic_load_n(&xi_filter_env, __ATOMIC_ACQUIRE) ||
+           v != __atomic_load_n(&xi_filter_ver, __ATOMIC_ACQUIRE);
+}
+WINAPI __attribute__((noinline, cold)) void refresh_filter_slow() { refresh_filter(false); }
+
 Pad *pad_locked(DWORD i)
 {
     pthread_once(&xi.once, start);
+    if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
     pthread_mutex_lock(&xi.lock);
     return i < 4 && !xi.xinput_off ? xi.slot[i] : nullptr;
 }
@@ -927,6 +1281,7 @@ inline __attribute__((always_inline)) DWORD get_state(DWORD i, XINPUT_STATE *s, 
 {
     if (i >= 4 || !s) return ERROR_BAD_ARGUMENTS;
     if (__builtin_expect(!__atomic_load_n(&xi_started, __ATOMIC_ACQUIRE), 0)) start_slow();
+    if (__builtin_expect(filter_env_stale(), 0)) refresh_filter_slow();
     const Snap &sn = snap[i];
     Snap c;
     for (int spin = 0;; spin++) {
@@ -983,6 +1338,7 @@ static WINAPI __attribute__((no_stack_protector)) DWORD tt_XInputSetState(DWORD 
     if (__builtin_expect(i >= 4 || !v, 0)) return ERROR_BAD_ARGUMENTS;
     XINPUT_VIBRATION vib = *v;
     if (__builtin_expect(!__atomic_load_n(&xi_started, __ATOMIC_ACQUIRE), 0)) start_slow();
+    if (__builtin_expect(filter_env_stale(), 0)) refresh_filter_slow();
     if (__builtin_expect(!(__atomic_load_n(&xi_slot_mask, __ATOMIC_ACQUIRE) & (1u << i)), 0))
         return ERROR_DEVICE_NOT_CONNECTED;
     return set_state_slow(i, vib);
@@ -1245,10 +1601,12 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_keystroke_slow(DWORD i, 
     for (bool pop = false;; pop = true) {
         pad_locked(0);
         r = (i == 0xFF) ? ERROR_EMPTY : ERROR_DEVICE_NOT_CONNECTED;
+        bool overlay = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & 1;
         for (DWORD s = (i == 0xFF ? 0 : i); s < (i == 0xFF ? 4 : i + 1); s++) {
             if (xi.xinput_off || !xi.slot[s]) continue;   /* TITANIA_XINPUT=0: no pad here, as for XInputGetState */
             if (r == ERROR_DEVICE_NOT_CONNECTED) r = ERROR_EMPTY;
-            if (xi.enabled && !xi.keyq[s].empty()) {
+            if (!xi.enabled) continue;
+            if (!xi.keyq[s].empty()) {
                 ks = xi.keyq[s].front();
                 if (pop) {
                     xi.keyq[s].pop_front();
@@ -1256,6 +1614,16 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_keystroke_slow(DWORD i, 
                 }
                 r = 0;
                 break;
+            }
+            Pad *p = xi.slot[s];
+            if (!overlay && p->ks_rep_bit >= 0) {
+                UINT64 now = now_ms();
+                if (now >= p->ks_rep_at) {
+                    ks = { vk_for_bit[p->ks_rep_bit], 0, 5 /* KEYDOWN | REPEAT */, (BYTE)s, 0 };
+                    if (pop) p->ks_rep_at = now + KS_REPEAT_PERIOD_MS;
+                    r = 0;
+                    break;
+                }
             }
         }
         pthread_mutex_unlock(&xi.lock);
@@ -1273,6 +1641,7 @@ static WINAPI __attribute__((no_stack_protector)) DWORD tt_XInputGetKeystroke(DW
     (void)reserved;
     if (__builtin_expect(!k || (i >= 4 && i != 0xFF), 0)) return ERROR_BAD_ARGUMENTS;
     if (__builtin_expect(!__atomic_load_n(&xi_started, __ATOMIC_ACQUIRE), 0)) start_slow();
+    if (__builtin_expect(filter_env_stale(), 0)) refresh_filter_slow();
     uint8_t km = __atomic_load_n(&xi_keyq_mask, __ATOMIC_ACQUIRE);
     if (i == 0xFF) {
         if (__builtin_expect(km == 0, 1)) return ERROR_EMPTY;
@@ -1288,7 +1657,22 @@ static WINAPI void tt_XInputEnable(BOOL e)
 {
     RumbleJobs rjobs;
     pad_locked(0);
-    xi.enabled = e;
+    bool prev = xi.enabled;
+    xi.enabled = e != 0;
+    if (!xi.enabled) {
+        for (int i = 0; i < 4; i++) {
+            xi.keyq[i].clear();
+            if (xi.slot[i]) xi.slot[i]->ks_rep_bit = -1;
+        }
+    } else if (!prev) {
+        for (int i = 0; i < 4; i++) {
+            xi.keyq[i].clear();
+            if (xi.slot[i]) {
+                xi.slot[i]->ks_down = pad_ks_bits(xi.slot[i]->cur);
+                xi.slot[i]->ks_rep_bit = -1;
+            }
+        }
+    }
     for (int i = 0; i < 4; i++) publish(i);
     for (Pad *p : xi.pads) rumble_locked(*p, rjobs);   /* disabling stops motors; enabling restores the last vibration */
     pthread_mutex_unlock(&xi.lock);
@@ -1347,10 +1731,12 @@ static void lock_filtered()
         src = std::make_shared<const tt_si_source>(tt_si_source::now());
         tt_si_policy pol;
         tt_si_load_policy(pol);
+        RumbleJobs rjobs;
         pthread_mutex_lock(&xi.lock);
-        for (Pad *p : xi.pads) p->hidden = tt_si_device_hidden(pol, TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true);
-        xi.filter = std::move(src);
-        return;
+        apply_filter_locked(pol, std::move(src), rjobs);
+        if (rjobs.empty()) return;
+        pthread_mutex_unlock(&xi.lock);
+        if (!hand_to_motors(rjobs)) run_rumble_jobs(rjobs);
     }
 }
 const char *tt_joy_dev_dir(void) { const char *d = getenv("TITANIA_INPUT_DIR"); return d && *d ? d : "/dev/input"; }
@@ -1466,7 +1852,10 @@ int tt_joy_ff_set(uint32_t id, int code, int value)
 
 bool tt_joy_is_gamepad(const tt_joy_info *j)
 {
-    return tt_joy_bit(j->keys, BTN_SOUTH) && j->abs[ABS_X].present && j->abs[ABS_Y].present;
+    return tt_joy_bit(j->keys, BTN_SOUTH) &&
+           ((j->abs[ABS_X].present && j->abs[ABS_Y].present) ||
+            (j->abs[ABS_RX].present && j->abs[ABS_RY].present) ||
+            j->abs[ABS_HAT0X].present || tt_joy_bit(j->keys, BTN_DPAD_UP));
 }
 bool tt_joy_gamepad(uint32_t id, tt_joy_pad *out)
 {

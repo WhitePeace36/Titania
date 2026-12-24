@@ -114,7 +114,7 @@ def step8():
     pad, keyboard = link("event10", False, True), link("event11", True, False)
     capabilities("event6", [1, 2, 0x1c, 0x110, 0x2ff], [])                        # a keyboard
     capabilities("event7", [A - WORD, A + WORD, 0x110], [X, Y])                      # a touchpad: no button of a controller
-    capabilities("event8", ALL, [Y, Z, RX, HAT0X])                                  # no X axis
+    capabilities("event8", ALL, [Y, Z])                                             # no stick/d-pad axis (PADR-5 accepts RX/HAT0X)
     capabilities("event9", XBOX, [a for a in (X, Y, RX, RY, Z, RZ)])                # a pad
     for n in (6, 7, 8):   # opened, each would be a pad
         plug(f"event{n}", "Not a controller", 0x1209, 0x0020 + n, XBOX, [(X, 0, 255), (Y, 0, 255)], must_open=False)
