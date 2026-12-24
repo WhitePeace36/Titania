@@ -3,6 +3,7 @@
 #include <string.h>
 #include <wchar.h>
 #include <windows.h>
+#include "own_exit.h"
 #include <intrin.h>
 #include <errno.h>
 #include <io.h>
@@ -4323,10 +4324,18 @@ static void test_raise_and_debug_syscalls(void)
     CHECK(pNtCreateDebugObject(&dbg, 0x1F000F, &bad_oa, 0) == ST_BAD_PARAM);
 
     OA inh_oa = { sizeof inh_oa, NULL, NULL, 2 /* OBJ_INHERIT */ };
-    unsigned char ubuf[64] = {0};
+    _Alignas(16) unsigned char ubuf[64] = {0};
     memcpy(ubuf + 1, &inh_oa, sizeof inh_oa);
-    CHECK(pNtCreateDebugObject((HANDLE *)(ubuf + 49), 0x1F000F, (OA *)(ubuf + 1), 1 /* DEBUG_KILL_ON_CLOSE */) == 0);
+    NTSTATUS odd = pNtCreateDebugObject((HANDLE *)(ubuf + 49), 0x1F000F, (OA *)(ubuf + 1), 1 /* DEBUG_KILL_ON_CLOSE */);
     memcpy(&dbg, ubuf + 49, sizeof dbg);
+    /* OBJECT_ATTRIBUTES at an odd address: 80000002 on x64, taken on x86 (Windows 11 26100: sweep272
+     * NtCreateDebugObject.OBJECT_ATTRIBUTES_at_an_odd_address; own-tests run5 x64, this line). The handle's address may be odd */
+    CHECK(odd == (sizeof(void *) == 8 ? (NTSTATUS)0x80000002 : 0));
+    if (sizeof(void *) == 8) {
+        CHECK(dbg == NULL);
+        CHECK(pNtCreateDebugObject((HANDLE *)(ubuf + 49), 0x1F000F, &inh_oa, 1 /* DEBUG_KILL_ON_CLOSE */) == 0);
+        memcpy(&dbg, ubuf + 49, sizeof dbg);
+    }
     CHECK(dbg != NULL);
     DWORD hflags = 0;
     CHECK(GetHandleInformation(dbg, &hflags) && (hflags & HANDLE_FLAG_INHERIT));
@@ -5969,19 +5978,15 @@ static void test_topic357_parity(void)
             CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 4) == ST_LEN);
             CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 0xFFFFFFFF) == ST_LEN);
         } else {
-            /* WoW64: any length from 4 on, the first DWORD is the callback (Windows 11 26100 x86: q1440.cb40.*, cb32.*).
-             * None: STATUS_SUCCESS; one: Windows calls it, Titania cannot yet: STATUS_NOT_SUPPORTED */
-            BYTE non_null_cb[12];
-            memset(non_null_cb, 0, sizeof non_null_cb);
-            *(void **)(non_null_cb + 0) = (void *)(uintptr_t)0x12345678u;
-            *(void **)(non_null_cb + 8) = (void *)(uintptr_t)0x12345678u;
+            /* WoW64: any length from 4 on, the first DWORD is the callback (Windows 11 26100 x86: q1440.cb40.*, cb32.*),
+             * 0: none. One that is no code ends the process: callback_child, a process of its own */
             CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 8) == 0);
             CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 16) == 0);
             CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 2) == ST_LEN);
             CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 4) == 0);
             CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 12) == 0);
-            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, non_null_cb, 4) == ST_NOT_SUPP);
-            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, non_null_cb, 12) == ST_NOT_SUPP);
+            CHECK(own_exit("callback4") == 0xC0000005);   /* cb32.callback.instrcb_1290.pointer.length_4: taken and called; own-tests test_p2_com run5, run6 x86 */
+            CHECK(own_exit("callback12") == 0);           /* the check of length 12 is in the child */
         }
 
         ULONG resp = 0xDEADBEEFu;
@@ -6679,9 +6684,22 @@ static void test_veh_longjmp_nested(void)
     CHECK(RemoveVectoredExceptionHandler(fb) == 1);
 }
 
+/* ntdll.exe callback4, callback12: the callback 12345678h of a 32-bit process, in a process of its own */
+static int callback_child(ULONG len)
+{
+    LONG (WINAPI *pNtSetInformationProcess)(HANDLE, ULONG, void *, ULONG) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetInformationProcess");
+    BYTE non_null_cb[12];
+    memset(non_null_cb, 0, sizeof non_null_cb);
+    *(void **)(non_null_cb + 0) = (void *)(uintptr_t)0x12345678u;
+    if (sizeof(void *) == 4) *(void **)(non_null_cb + 8) = (void *)(uintptr_t)0x12345678u;
+    if (len == 4) return pNtSetInformationProcess(GetCurrentProcess(), 40, non_null_cb, 4) ? 1 : 2;
+    CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, non_null_cb, 12) == (NTSTATUS)0xC00000BB);   /* not recorded: main's answer */
+    return fails;
+}
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
+    if (argc > 1 && !strncmp(argv[1], "callback", 8)) return callback_child(strtoul(argv[1] + 8, NULL, 10));
 #define LOAD(n) n = (n##_t)GetProcAddress(nt, #n); if (!n) { printf("missing %s\n", #n); fails++; }
     LOAD(NtCreateFile) LOAD(NtWriteFile) LOAD(NtQueryInformationFile) LOAD(NtSetInformationFile) LOAD(NtQueryVolumeInformationFile)
     LOAD(NtQueryDirectoryFile) LOAD(NtClose) LOAD(NtQuerySystemInformation) LOAD(NtQueryInformationProcess) LOAD(NtQueryInformationThread)

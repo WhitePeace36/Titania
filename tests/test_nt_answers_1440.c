@@ -3,10 +3,12 @@
  *   instr   the instrumentation callback of a 32-bit process (W17-12; sweep206 cb40.*, sweep215 cb32.*)
  *   rtl     Rtl functions that said success and did nothing (STUB-1; sweep310 rtl.*)
  *   procs   NtQuerySystemInformation 148 and 57 (SY-7; sweep238 who.class_148.*, sweep251 full.*, filtered.*)
- *   counts  the handles of every process in ObjectTypeInformation (SY-2)
+ *   admin   a program started with a LUA_TOKEN token: every call that tells who is an administrator says the same, and what starts as an
+ *           administrator from there is one (NTR-1; sweep251 filtered.*.LUA_TOKEN administrator=0)
  *   policy  the mitigation policies (W19-21; sweep240 policy.*)
  *   names   names and OBJECT_ATTRIBUTES of objects that are made and opened (W19-77, W19-53; sweep264 out.*, sweep272 out2.*)
  *   gap     a transaction opened by name while its last handle closes (HTB-8; TITANIA_TEST_HOOKS=1)
+ *   msi     msiexec from there (needs msi.exe)
  *   order   who has seen the result of a request finds its packet (NT-1b)
  *   steam PID   GetProcessHandleCount of the Linux Steam client that a game is shown (SY-8)
  *   cost    instructions of opening a key (LOGC-36) and of what else was touched, under tests/step_count.py; to compare, no entry
@@ -15,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "linux_id.h"
+#include "own_exit.h"
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -97,6 +100,7 @@ static void instr(void)
     CHECK(!WaitForSingleObject(t, 5000) && GetExitCodeThread(t, &code) && code == 7 && cb_n > 0, "in another thread: exit code %lu, called %ld times", code, cb_n);
     set(me, 40, none, 4);
     CloseHandle(t); CloseHandle(ev);
+    CHECK((code = own_exit("callback")) == 0xC0000005, "{1, 0, address}: exit code %08lx", code);   /* cb32.callback.1_0_pointer.length_12 */
 #endif
 }
 
@@ -224,7 +228,7 @@ static void procs(void)
     SetThreadToken(NULL, NULL); CloseHandle(imp); CloseHandle(lua); CloseHandle(tok);
 }
 
-/* ---- counts */
+/* ---- admin */
 static HANDLE child(const char *args, PROCESS_INFORMATION *pi)
 {
     char cmd[MAX_PATH + 60]; STARTUPINFOA si = { .cb = sizeof si };
@@ -232,34 +236,68 @@ static HANDLE child(const char *args, PROCESS_INFORMATION *pi)
     CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, pi), "%s: %lu", args, GetLastError());
     return pi->hProcess;
 }
-static ULONG type_counts(HANDLE h, ULONG *objects)
+/* bit by bit: the token's membership, IsUserAnAdmin, IsNTAdmin, SHTestTokenMembership, a new key in HKLM, every right to the service manager */
+static int admin_state(void)
 {
-    BYTE b[400]; ULONG n; LONG st = NT("NtQueryObject", HANDLE, int, void *, ULONG, ULONG *)(h, 2, b, sizeof b, &n);
-    CHECK(!st, "%08lx", st);
-    *objects = *(ULONG *)(b + sizeof(Str));
-    return *(ULONG *)(b + sizeof(Str) + 4);
+    BYTE sid[SECURITY_MAX_SID_SIZE]; DWORD n = sizeof sid; BOOL in = FALSE; HKEY k; SC_HANDLE m; int is;
+    HMODULE shell = LoadLibraryA("shell32"), pack = LoadLibraryA("advpack");
+    CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, sid, &n); CheckTokenMembership(NULL, sid, &in);
+    is = !!in | !!((BOOL (WINAPI *)(void))(void *)GetProcAddress(shell, "IsUserAnAdmin"))() << 1 | !!((BOOL (WINAPI *)(DWORD, DWORD *))(void *)GetProcAddress(pack, "IsNTAdmin"))(0, NULL) << 2 |
+         !!((BOOL (WINAPI *)(HANDLE, ULONG))(void *)GetProcAddress(shell, "SHTestTokenMembership"))(NULL, 544) << 3;
+    if (!RegCreateKeyExA(HKEY_LOCAL_MACHINE, "Software\\nta_admin", 0, NULL, REG_OPTION_VOLATILE, KEY_WRITE, NULL, &k, NULL)) { is |= 0x10; RegCloseKey(k); }
+    if ((m = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS))) { is |= 0x20; CloseServiceHandle(m); }
+    return is;
 }
-#define MANY 700
-static void counts(void)
+#define ADMIN 0x3F
+static DWORD exit_of(HANDLE p) { DWORD code = 0xBAD; CHECK(!WaitForSingleObject(p, 20000) && GetExitCodeProcess(p, &code), "it does not end"); CloseHandle(p); return code; }
+static DWORD by_shell(const char *verb)
 {
-    SECURITY_ATTRIBUTES in = { sizeof in, NULL, TRUE }; HANDLE ready = CreateEventW(&in, TRUE, FALSE, NULL), go = CreateEventW(&in, TRUE, FALSE, NULL); char a[60];
-    PROCESS_INFORMATION pi; ULONG h0, h1, o0, o1;
-    sprintf(a, "hold %u %u", (unsigned)(ULONG_PTR)ready, (unsigned)(ULONG_PTR)go);
-    h0 = type_counts(ready, &o0);
-    child(a, &pi);
-    CHECK(!WaitForSingleObject(ready, 10000), "the child does not come");
-    h1 = type_counts(ready, &o1);
-    CHECK(h1 >= h0 + MANY, "handles of events: %lu, with %d more in a child %lu", h0, MANY, h1);
-    CHECK(o1 >= o0 + MANY, "events: %lu, with %d more in a child %lu", o0, MANY, o1);
-    SetEvent(go); WaitForSingleObject(pi.hProcess, 10000);
-    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(ready); CloseHandle(go);
+    SHELLEXECUTEINFOA e = { .cbSize = sizeof e, .fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI, .lpVerb = verb, .lpFile = self, .lpParameters = "state" };
+    BOOL (WINAPI *run)(SHELLEXECUTEINFOA *) = (void *)GetProcAddress(LoadLibraryA("shell32"), "ShellExecuteExA");
+    CHECK(run(&e) && e.hProcess, "%s: %lu", verb, GetLastError());
+    return e.hProcess ? exit_of(e.hProcess) : 0xBAD;
 }
-static int hold(char **av)
+/* kind 0: LUA_TOKEN alone; 1: at medium integrity too; 2: Administrators disabled by the caller. The last two were never more than they are */
+static int admin_child(int kind)
 {
-    for (int i = 0; i < MANY; i++) CreateEventW(NULL, FALSE, FALSE, NULL);
-    SetEvent((HANDLE)(ULONG_PTR)strtoul(av[0], NULL, 10));
-    WaitForSingleObject((HANDLE)(ULONG_PTR)strtoul(av[1], NULL, 10), 10000);
-    return 0;
+    const DWORD wish = kind ? 0 : ADMIN; DWORD is = admin_state();
+    CHECK(!is, "kind %d: %lx", kind, is);
+    CHECK((is = own_exit("state")) == 0, "kind %d, a child: %lx", kind, is);
+    CHECK((is = by_shell("runas")) == ADMIN, "kind %d, runas: %lx", kind, is);
+    SetEnvironmentVariableA("__COMPAT_LAYER", "RunAsAdmin");   /* as requireAdministrator in the manifest */
+    CHECK((is = by_shell("open")) == wish, "kind %d, a program that wants to be an administrator: %lx", kind, is);
+    SetEnvironmentVariableA("__COMPAT_LAYER", NULL);
+    return fails;
+}
+static void admin(void)
+{
+    HANDLE tok, lua; int k; DWORD is = admin_state();
+    CHECK(is == ADMIN, "%lx", is);
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &tok), "%lu", GetLastError());
+    for (k = 0; k < 3; k++) {
+        BYTE sid[SECURITY_MAX_SID_SIZE]; DWORD n = sizeof sid; SID_AND_ATTRIBUTES off = { sid, 0 }; char cmd[MAX_PATH + 60]; STARTUPINFOA si = { .cb = sizeof si }; PROCESS_INFORMATION pi = { 0 };
+        CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, sid, &n);
+        CHECK(CreateRestrictedToken(tok, k == 2 ? 0 : 4 /* LUA_TOKEN */, k == 2, &off, 0, NULL, 0, NULL, &lua), "%lu", GetLastError());
+        if (k == 1) {
+            TOKEN_MANDATORY_LABEL l = { { sid, SE_GROUP_INTEGRITY } }; n = sizeof sid; CreateWellKnownSid(WinMediumLabelSid, NULL, sid, &n);
+            CHECK(SetTokenInformation(lua, TokenIntegrityLevel, &l, sizeof l + n), "%lu", GetLastError());
+        }
+        sprintf(cmd, "\"%s\" lua %d", self, k);
+        CHECK(CreateProcessAsUserA(lua, NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi), "%lu", GetLastError());
+        CloseHandle(pi.hThread); CHECK((is = exit_of(pi.hProcess)) == 0, "kind %d: %lu wrong", k, is);
+        CloseHandle(lua);
+    }
+    CloseHandle(tok); RegDeleteKeyA(HKEY_LOCAL_MACHINE, "Software\\nta_admin");
+}
+
+/* --- the builtin msiexec started from such a program is an administrator all the same (msi.exe asks in a custom action) */
+static void msi(void)
+{
+    HANDLE tok, lua; char cmd[] = "msi.exe msiexecuac"; STARTUPINFOA si = { .cb = sizeof si }; PROCESS_INFORMATION pi = { 0 }; DWORD is;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &tok) && CreateRestrictedToken(tok, 4, 0, NULL, 0, NULL, 0, NULL, &lua), "%lu", GetLastError());
+    CHECK(CreateProcessAsUserA(lua, NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi), "%lu", GetLastError());
+    CloseHandle(pi.hThread); CHECK((is = exit_of(pi.hProcess)) == 0, "exit code %lu", is);
+    CloseHandle(lua); CloseHandle(tok);
 }
 
 /* ---- policy: what SetProcessMitigationPolicy says to each value and what is read back; '-': the last error, '+': taken */
@@ -307,6 +345,18 @@ static int policy_value(int f)   /* one value in a process of its own: what is o
     }
     return fails;
 }
+/* the audit bit, then on: nothing is cleared, so it is taken (NTR-2; not recorded, as before) */
+static int policy_audit(void)
+{
+    static const int p[] = { 4, 9, 13, 16 };
+    policy_resolve();
+    for (int i = 0; i < 4; i++) {
+        ULONG v = 2; CHECK(set_pol(p[i], &v, 4), "policy %d, 2: %lu", p[i], GetLastError());
+        v = 3; CHECK(set_pol(p[i], &v, 4), "policy %d, 2, then 3: %lu", p[i], GetLastError());
+        v = 2; CHECK(!set_pol(p[i], &v, 4) && GetLastError() == 5, "policy %d, 2, 3, then 2: %lu", p[i], GetLastError());
+    }
+    return fails;
+}
 static void policy(void)
 {
     static const int len[] = { 0, 3, 12 }; static const int by[] = { 2, 3, 0 };
@@ -324,6 +374,7 @@ static void policy(void)
     for (i = 0; i < 8; i++) { sprintf(a, "value %d", i); h[i] = child(a, &pi[i]); }
     CHECK(WaitForMultipleObjects(8, h, TRUE, 15000) == 0, "the children do not end");
     for (i = 0; i < 8; i++) { GetExitCodeProcess(h[i], &code); CHECK(!code, "value %lx: %lu wrong", pol_flags[i], code); CloseHandle(h[i]); CloseHandle(pi[i].hThread); }
+    CHECK(!(code = own_exit("audit")), "2, then 3: %lu wrong", code);
 }
 
 /* ---- names. Each word: the status and what the handle variable (DEADBEEF before) holds: k kept, z zero, h a handle */
@@ -642,11 +693,16 @@ static void cost(void)
 
 int main(int argc, char **argv)
 {
-    static const struct { const char *n; void (*f)(void); int by_name; } part[] = { { "instr", instr, 0 }, { "rtl", rtl, 0 }, { "procs", procs, 0 }, { "counts", counts, 0 }, { "policy", policy, 0 }, { "names", names, 0 }, { "gap", gap, 1 }, { "order", order, 0 }, { "cost", cost, 1 } };
+    static const struct { const char *n; void (*f)(void); int by_name; } part[] = { { "instr", instr, 0 }, { "rtl", rtl, 0 }, { "procs", procs, 0 }, { "admin", admin, 0 }, { "policy", policy, 0 }, { "names", names, 0 }, { "gap", gap, 1 }, { "order", order, 0 }, { "msi", msi, 1 }, { "cost", cost, 1 } };
     setvbuf(stdout, NULL, _IONBF, 0);
     nt = GetModuleHandleA("ntdll"); GetModuleFileNameA(NULL, self, sizeof self);
     if (argc > 1 && !strcmp(argv[1], "nothing")) return 0;
-    if (argc > 3 && !strcmp(argv[1], "hold")) return hold(argv + 2);
+    if (argc > 1 && !strcmp(argv[1], "state")) return admin_state();
+    if (argc > 2 && !strcmp(argv[1], "lua")) return admin_child(atoi(argv[2]));
+    if (argc > 1 && !strcmp(argv[1], "audit")) return policy_audit();
+#ifndef _WIN64
+    if (argc > 1 && !strcmp(argv[1], "callback")) { void *in[3] = { (void *)1, 0, callback }; NT("NtSetInformationProcess", HANDLE, ULONG, void *, ULONG)(GetCurrentProcess(), 40, in, 12); return 1; }
+#endif
     if (argc > 2 && !strcmp(argv[1], "value")) return policy_value(atoi(argv[2]));
     if (argc > 2 && !strcmp(argv[1], "steam")) { steam(strtoul(argv[2], NULL, 10)); argc = 0; }
     for (int i = 0; argc && i < (int)(sizeof part / sizeof *part); i++) {

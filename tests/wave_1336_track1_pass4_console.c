@@ -408,7 +408,8 @@ static void test_console_win11(void)
 
 static void test_strict_handle_policy(void)
 {
-    /* P4-AC3: ProcessStrictHandleCheckPolicy (3) raises STATUS_INVALID_HANDLE & STATUS_HANDLE_NOT_CLOSABLE */
+    /* P4-AC3: ProcessStrictHandleCheckPolicy (3) with one of its two bits is refused, and CloseHandle raises nothing
+     * (Windows 11 26100: own-tests of this program, run3 and run5; sweep341 strict.flags_1.*, flags_2.*) */
     typedef BOOL (WINAPI *spmp_t)(int, PVOID, SIZE_T);
     spmp_t pSetPol = (spmp_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetProcessMitigationPolicy");
     CHECK(pSetPol != NULL, "SetProcessMitigationPolicy missing");
@@ -416,22 +417,28 @@ static void test_strict_handle_policy(void)
     PVOID veh = AddVectoredExceptionHandler(1, strict_handle_veh);
     CHECK(veh != NULL, "AddVectoredExceptionHandler failed");
     DWORD pol = 1; /* RaiseExceptionOnInvalidHandleReference */
-    CHECK(pSetPol(3 /* ProcessStrictHandleCheckPolicy */, &pol, sizeof(pol)),
-          "SetProcessMitigationPolicy(3) failed: %lu", GetLastError());
+    typedef BOOL (WINAPI *gpmp_t)(HANDLE, int, PVOID, SIZE_T);
+    gpmp_t pGetPol = (gpmp_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetProcessMitigationPolicy");
+    SetLastError(0);
+    CHECK(!pSetPol(3 /* ProcessStrictHandleCheckPolicy */, &pol, sizeof(pol)) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "SetProcessMitigationPolicy(3, 1): %lu", GetLastError());
+    pol = 2; SetLastError(0);
+    CHECK(!pSetPol(3, &pol, sizeof(pol)) && GetLastError() == ERROR_INVALID_PARAMETER, "SetProcessMitigationPolicy(3, 2): %lu", GetLastError());
+    CHECK(pGetPol && pGetPol(GetCurrentProcess(), 3, &pol, sizeof(pol)) && pol == 0, "GetProcessMitigationPolicy(3): %lx", pol);
 
-    g_last_exc = 0;
+    g_last_exc = 0; SetLastError(0);
     BOOL ok = CloseHandle((HANDLE)(uintptr_t)0xdeadbeef);
-    CHECK(!ok && g_last_exc == (DWORD)0xC0000008u,
-          "CloseHandle(bad) with strict policy: ok=%d exc=%#lx", ok, (unsigned long)g_last_exc);
+    CHECK(!ok && GetLastError() == ERROR_INVALID_HANDLE && g_last_exc == 0,
+          "CloseHandle(bad) with a refused policy: ok=%d err=%lu exc=%#lx", ok, GetLastError(), (unsigned long)g_last_exc);
 
     HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
     CHECK(ev != NULL, "CreateEventA failed");
     if (ev) {
         SetHandleInformation(ev, HANDLE_FLAG_PROTECT_FROM_CLOSE, HANDLE_FLAG_PROTECT_FROM_CLOSE);
-        g_last_exc = 0;
+        g_last_exc = 0; SetLastError(0);
         ok = CloseHandle(ev);
-        CHECK(!ok && g_last_exc == (DWORD)0xC0000235u,
-              "CloseHandle(protected) with strict policy: ok=%d exc=%#lx", ok, (unsigned long)g_last_exc);
+        CHECK(!ok && GetLastError() == ERROR_INVALID_HANDLE && g_last_exc == 0,
+              "CloseHandle(protected) with a refused policy: ok=%d err=%lu exc=%#lx", ok, GetLastError(), (unsigned long)g_last_exc);
         SetHandleInformation(ev, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0);
         CloseHandle(ev);
     }

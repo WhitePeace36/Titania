@@ -39,6 +39,7 @@
 #include <dshow.h>
 #include <stdio.h>
 #include <stdint.h>
+#include "own_exit.h"
 #include <string.h>
 
 static int g_pass = 0, g_fail = 0;
@@ -185,6 +186,19 @@ static int run_debuggee_check(void)
 #endif
 }
 
+#ifndef _WIN64
+static int callback_child(int len)
+{
+    LONG (WINAPI *pSIP)(HANDLE, int, void *, ULONG) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetInformationProcess");
+    BYTE nbuf[12];
+    memset(nbuf, 0, sizeof(nbuf));
+    *(void **)(nbuf + 0) = (void *)(uintptr_t)0x12345678u;   /* the callback (WoW64 reads the first DWORD, whatever the length) */
+    *(void **)(nbuf + 8) = (void *)(uintptr_t)0x12345678u;
+    if (len == 4) return pSIP(GetCurrentProcess(), 40, nbuf, 4) ? 1 : 2;
+    CHECK(pSIP(GetCurrentProcess(), 40, nbuf, 12) == (LONG)0xC00000BB, "i386 cls=40 len=12 non-NULL");   /* not recorded: main's answer */
+    return g_fail;
+}
+#endif
 static void test_part1_debug_peb64_and_instrcb(void)
 {
     /* 1a: PEB64.NtGlobalFlag under DEBUG_PROCESS */
@@ -239,10 +253,6 @@ static void test_part1_debug_peb64_and_instrcb(void)
         CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 16) == 0, "x64 cls=40 len=16");
         CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 24) == (LONG)0xC0000004, "x64 cls=40 len=24");
 #else
-        BYTE nbuf[12];
-        memset(nbuf, 0, sizeof(nbuf));
-        *(void **)(nbuf + 0) = (void *)(uintptr_t)0x12345678u;   /* the callback (WoW64 reads the first DWORD, whatever the length) */
-        *(void **)(nbuf + 8) = (void *)(uintptr_t)0x12345678u;
         CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 2) == (LONG)0xC0000004, "i386 cls=40 len=2");
         CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 8) == 0, "i386 cls=40 len=8");
         CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 11) == 0, "i386 cls=40 len=11");
@@ -251,8 +261,10 @@ static void test_part1_debug_peb64_and_instrcb(void)
         CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 24) == 0, "i386 cls=40 len=24");
         CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 4) == 0, "i386 cls=40 len=4 NULL");
         CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 12) == 0, "i386 cls=40 len=12 NULL");
-        CHECK(pSIP(GetCurrentProcess(), 40, nbuf, 4) == (LONG)0xC00000BB, "i386 cls=40 len=4 non-NULL");
-        CHECK(pSIP(GetCurrentProcess(), 40, nbuf, 12) == (LONG)0xC00000BB, "i386 cls=40 len=12 non-NULL");
+        /* an address that is no code is taken and called: the process ends (Windows 11 26100: own-tests of this program, run5 and
+         * run6 x86; sweep215 cb32.callback.instrcb_1290.pointer.length_4). A process of its own, callback_child */
+        CHECK(own_exit("--callback4") == 0xC0000005, "i386 cls=40 len=4 non-NULL");
+        CHECK(own_exit("--callback12") == 0, "i386 cls=40 len=12 non-NULL (the check is in the child)");
 #endif
     }
 }
@@ -1069,6 +1081,9 @@ int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--debuggee") == 0)
         return run_debuggee_check();
+#ifndef _WIN64
+    if (argc >= 2 && strncmp(argv[1], "--callback", 10) == 0) return callback_child(atoi(argv[1] + 10));
+#endif
 
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     test_part1_debug_peb64_and_instrcb();
