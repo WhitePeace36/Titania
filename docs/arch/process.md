@@ -329,6 +329,12 @@ process and its children always see each other.
   overwrites them silently (`fs:[8]` when it becomes 0 and `fs:[10h]` are put back by the next signal); AVX stores, `xadd`, `cmpxchg`,
   `bts`, `stmxcsr` and shifts at `fs:[0]` are only repaired; after `add`, `inc`, `or` ... the flags are those of the operation, after a
   4-byte `xchg` the upper half of the register is 0.
+- **The way of an int3** (x64, `SIGTRAP`; some programs raise tens of thousands a second): its handler blocks no signal and ends with a jump
+  to `KiUserExceptionDispatcher` that loads the registers and the XSAVE image from the signal frame (`tt_trap_go`), instead of
+  `rt_sigreturn`: each change of the signal mask takes a lock of the whole process in the kernel. `tt_trap_entry` notes its frame in
+  `tt_sig_top::trap`; a signal that comes in between, at any instruction, is queued again by `tt_sig_wait` with everything blocked, and the
+  handler then ends with `rt_sigreturn` as the others do (`uc_link` says so). So no handler ever sees a thread half way. The rare ends (the
+  watchpoint at `fs:[0]`, a host library's handler, steps in the runtime's code, RF or another SS) go that way too (`trap_block`).
 
 ## Direct system calls (`src/syscall.cpp`)
 

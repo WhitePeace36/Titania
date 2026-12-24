@@ -29,6 +29,7 @@ struct alignas(16) tt_sig_top {
     int again;         /* ... unless there was a reason for it in the meantime */
     int site[3];       /* x64: the breakpoints at the known stores, descriptor + 1; -1: other code is there now */
     int guessed;       /* x64: the watchpoint was open for a store at address 0 that did not go through FS */
+    uintptr_t trap;    /* x64: the ucontext of the SIGTRAP whose handler is at work, with no signal blocked: tt_sig_wait */
 };
 static constexpr uint64_t TT_SIG_TOP_MARK = 0x6B63615453676953ull;
 static constexpr size_t TT_SIG_STACK_SIZE = 0x10000 - sizeof(tt_sig_top);
@@ -136,9 +137,18 @@ static inline void tt_sig_teb(const void *ucv)
     if (tt_sig_top *top = tt_sig_top_of(ucv)) if (tt_fs_resume(top, (uintptr_t)g[REG_RIP])) g[REG_EFL] &= ~(greg_t)0x10000;
 }
 #endif
-template <void (*Handler)(int, siginfo_t *, void *)>
+#ifdef __x86_64__
+/* SIGTRAP's handler blocks no signal: each change of the mask takes a lock of the whole process in the kernel, for every int3 of a program
+ * (AI1-1). One that comes into it waits all the same: true, it is queued again and blocked until the handler is through. (seh.cpp) */
+bool tt_sig_wait(int sig, siginfo_t *si, void *ucv);
+#endif
+/* Ends: a watchdog that ends the process and never returns. It must not wait: the handler it would wait for may be what hangs (IWR-2) */
+template <void (*Handler)(int, siginfo_t *, void *), bool Ends = false>
 [[gnu::no_stack_protector]] void tt_sig_entry(int sig, siginfo_t *si, void *ucv)
 {
+#ifdef __x86_64__
+    if (!Ends && tt_sig_wait(sig, si, ucv)) return;
+#endif
     tt_sig_segments(ucv);
 #ifdef __i386__
     /* the TEB again, for the program too: a thread switch does that on Windows (recorded: q1440.fs.mov_0.GetThreadContext.running, x86) */

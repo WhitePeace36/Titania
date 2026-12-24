@@ -401,6 +401,11 @@ static long fault_marked(void)
 static volatile int timer_seen;
 static void timer_handler(int sig, siginfo_t *si, void *uc) { (void)sig; (void)uc; if (si->si_code == SI_TIMER) timer_seen++; }
 #endif
+#ifdef __x86_64__
+static pid_t int3_tid;
+static volatile int shots;
+static void one_shot(int sig) { (void)sig; shots++; }
+#endif
 static NTSTATUS sig_call(void *args)
 {
     struct sig_params *p = args;
@@ -464,6 +469,22 @@ static NTSTATUS sig_call(void *args)
             timer_delete(t);
         }
         p->ok = timer_seen == 1 && !sigaction(SIGRTMIN + 6, &old, &q) && q.sa_sigaction == timer_handler;
+        return 0;
+    }
+    if (m == 13) { int3_tid = (pid_t)syscall(SYS_gettid); p->ok = 1; return 0; }
+    if (m == 12) {   /* one-shot handlers on a thread that raises int3 all the time (bug IWR-3: the signal came into the runtime's handler of the
+                      * int3, which has it delivered twice; the kernel had made the action the default by then: the end of the process) */
+        int done = 0;
+        for (; done < 400; done++) {
+            sa.sa_handler = one_shot; sa.sa_flags = SA_RESETHAND;
+            shots = 0;
+            if (sigaction(SIGUSR2, &sa, done ? NULL : &old) || syscall(SYS_tgkill, getpid(), int3_tid, SIGUSR2)) break;
+            for (int i = 0; i < 40000 && !shots; i++) usleep(50);
+            if (shots != 1 || sigaction(SIGUSR2, NULL, &q) || q.sa_handler != SIG_DFL || !(q.sa_flags & SA_RESETHAND)) break;
+        }
+        sigaction(SIGUSR2, &old, NULL);
+        p->ok = done == 400;
+        if (!p->ok) printf("one-shot handler %d ran %d times\n", done, shots);
         return 0;
     }
     if (m == 7) {
