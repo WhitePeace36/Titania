@@ -15,9 +15,10 @@
  *     byte 8     held by a process that runs the file as an image (its EXE, a DLL it loaded): no open
  *                may write it (ERROR_SHARING_VIOLATION), it cannot be deleted (ERROR_ACCESS_DENIED,
  *                STATUS_CANNOT_DELETE) or replaced, but it can be renamed, as with Windows' image sections
- *     (in this order an open that reads locks one run of bytes, whatever it shares)
+ *     (in this order an open that reads locks one run of bytes, or two when it shares delete and not the rest)
  *   gone-<device>-<inode>   there while the file is delete-pending (FileDispositionInformation, a closed
- *                        DELETE_ON_CLOSE handle)
+ *                        DELETE_ON_CLOSE handle); executable: with POSIX semantics. The deletion is the file's, not the
+ *                        handle's: any handle takes it back (sweep309 q1440.undo.*)
  *   .hint                how many files are delete-pending: with none nobody has to look for a "gone" file
  * OFD locks belong to the lock file's open file description and vanish with a crashed process, so
  * stale state never blocks anyone; a delete-pending mark nobody holds byte 4 for is stale and
@@ -287,18 +288,30 @@ bool pending(entry *e)
     lock_name p;
     return any_pending() && !access(mark_path(p, e->dev, e->ino), F_OK);
 }
-void set_pending(entry *e, bool on)   /* guard held */
+/* the name goes when a handle that asked for POSIX semantics closes, unless a handle took that back */
+bool pending_posix(entry *e)
+{
+    lock_name p;
+    struct stat st;
+    return any_pending() && !stat(mark_path(p, e->dev, e->ino), &st) && (st.st_mode & S_IXUSR);
+}
+bool set_pending(entry *e, bool on, bool posix = false)   /* guard held; false: the mark cannot be made */
 {
     lock_name p;
     share_hint *h = get_hint();
+    bool ok = !on;
     mark_path(p, e->dev, e->ino);
     if (on) {
         /* counted before it is there: a count of 0 says that there is no mark */
         if (h) __atomic_add_fetch(&h->del_pending, 1u, __ATOMIC_SEQ_CST);
-        if (!mknod(p, S_IFREG | 0600, 0)) return;   /* (needs no descriptor: works with none left) */
-    } else if (!any_pending() || unlink(p)) return;
+        const bool made = !mknod(p, S_IFREG | 0600, 0);   /* (needs no descriptor: works with none left) */
+        ok = made || errno == EEXIST;
+        if (ok && posix) (void)chmod(p, 0700);
+        if (made) return true;
+    } else if (!any_pending() || unlink(p)) return true;
     uint32_t cur = h ? __atomic_load_n(&h->del_pending, __ATOMIC_RELAXED) : 0;
     while (cur > 0 && !__atomic_compare_exchange_n(&h->del_pending, &cur, cur - 1u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    return ok;
 }
 
 entry *lookup_entry(dev_t dev, ino_t ino)
@@ -568,7 +581,7 @@ void tt_share_close(tt_object *o)
         }
         guard(e);
         std::string name;
-        const bool gone = o->u.file.posix_delete, here = e->cnt[B_OPEN] > 1;
+        const bool gone = o->u.file.posix_delete && pending_posix(e), here = e->cnt[B_OPEN] > 1;
         const bool goes = !gone && (o->u.file.delete_on_close || pending(e)), last = goes && !here && !others(e, bit(B_OPEN));
         if (gone || last) {
             if (tt_fd_path(fd, &name)) remove_name(name.c_str(), e->dev, e->ino);   /* a non-empty directory stays */
@@ -594,7 +607,7 @@ void tt_share_close(tt_object *o)
     }
 }
 /* FileStandardInformation.DeletePending; nlink: the caller's stat of the handle (st_nlink 0: POSIX-deleted, the
- * name is gone). Reads the flag without the guard: one byte, and a query races with a setter anyway. */
+ * name is gone). Looks for the mark without the guard: a query races with a setter anyway. */
 bool tt_share_delete_pending(tt_object *o, nlink_t nlink)
 {
     if (o->u.file.link) return o->u.file.delete_on_close;   /* the link's delete, this handle's alone */
@@ -603,13 +616,13 @@ bool tt_share_delete_pending(tt_object *o, nlink_t nlink)
     if (!s) return false;
     entry *e = (entry *)s;
     entry_lock(e);
-    bool r = o->u.file.posix_delete || pending(e);
+    bool r = pending(e);
     entry_unlock(e);
     return r;
 }
 
 /* a file by its identity, without an open of it (NtQueryAttributesFile: STATUS_DELETE_PENDING): its delete-pending flag,
- * valid while some open of it is left in any process. Makes no lock file. */
+ * valid while some open of it is left in any process. Looks at no file while nothing is delete-pending. */
 bool tt_share_path_delete_pending(dev_t dev, ino_t ino)
 {
     share_hint *h = get_hint();
@@ -689,13 +702,20 @@ NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags)
         entry_unlock(e);
         return ST_CANNOT_DELETE;
     }
+    NTSTATUS st_mark = 0;
     if (flags & 1) {
-        if (flags & 2) o->u.file.posix_delete = true;   /* the name goes when this handle closes */
-        set_pending(e, true);
+        if (!set_pending(e, true, flags & 2)) st_mark = (NTSTATUS)0xC000007F;   /* DISK_FULL: the runtime directory is */
+        else if (flags & 2) o->u.file.posix_delete = true;   /* the name goes when this handle closes */
     } else { o->u.file.posix_delete = false; set_pending(e, false); }
     unguard(e);
     entry_unlock(e);
-    return 0;
+    return st_mark;
+}
+/* the file stays: a transaction puts it in its place, what its handles asked for ended with that */
+void tt_share_keep(dev_t dev, ino_t ino)
+{
+    if (!any_pending()) return;
+    if (entry *e = attach(dev, ino)) { set_pending(e, false); release(e); }
 }
 
 /* DeleteFile / RemoveDirectory (dir): what Windows does with an open for DELETE (sharing everything)

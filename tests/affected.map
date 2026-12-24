@@ -10420,6 +10420,10 @@ src/spawn.cpp                  ^test_file_sharing_1440\b
 src/util/share_hold.h          ^test_file_sharing_1440 inherit\b
 tests/file_calls.c             ^test_file_sharing_1440\b
 tests/test_file_sharing_1440.c ^test_file_sharing_1440\b
+src/file.cpp                   ^test_file_sharing_1440 (undo|stage)\b
+src/kernel32_p3_ext.cpp        ^test_file_sharing_1440 stage\b
+src/ntdll_ktm_syscalls.cpp     ^test_file_sharing_1440 stage\b
+src/ktm_internal.h             ^test_file_sharing_1440 stage\b
 src/ntdll.cpp                  ^test_nt_files_1440\b
 src/sync.cpp                   ^test_nt_files_1440 rights\b
 src/util/handle_rights.h       ^test_nt_files_1440 rights\b
