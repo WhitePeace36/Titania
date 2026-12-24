@@ -1,6 +1,6 @@
 /*
  * The environment of the C runtimes, ucrtbase.dll and msvcrt.dll, as recorded on Windows 11 26100 (win-26100-q1440, run 24, sweep380
- * env.*, x64 and x86; what no row says is marked):
+ * env.*, and run 25, sweep384 spawn.*; x64 and x86; what no row says is marked):
  *   tables  W19-181, CRTR-8: _environ and _wenviron belong to the program: getenv reads the table they name, also an emptied one or
  *           none; bad memory in it is the program's own access violation (it ended the process under the runtime's lock)
  *   spawn   W19-182: the child of _spawnve and _execve gets its list and SystemRoot, errno stays; a block for CreateProcess arrives as
@@ -208,7 +208,7 @@ static const char *created(const WCHAR *mode, const void *block)
 static void test_spawn(void)
 {
     const char *h;
-    for (int d = 0; d < 2; d++) {   /* (x86: only msvcrt.dll is recorded; ucrtbase.dll has the same source there as on x64) */
+    for (int d = 0; d < 2; d++) {   /* (both DLLs on x64 and x86 the same: run 25, sweep384 spawn.*) */
         const char *const dn = dll_name[d];
         int *e = ((int *(__cdecl *)(void))SYM(d, "_errno"))();
         intptr_t r;
@@ -219,6 +219,8 @@ static void test_spawn(void)
             CHECK(r == 44 && err == 77 && !strcmp(h, "A=1 SystemRoot "), "%s %d: _spawnve: %d, errno %d, the child has=[%s]", dn, w, (int)r, err, h);
             listen_(); *e = 77; r = spawnve(_P_WAIT, str(w, g_me), av, ev2); err = *e; h = heard();
             CHECK(r == 44 && err == 77 && !strcmp(h, "systemroot B=2 "), "%s %d: _spawnve with a SystemRoot: %d, errno %d, the child has=[%s]", dn, w, (int)r, err, h);
+            listen_(); *e = 77; r = spawnve(_P_WAIT, str(w, g_me), av, ev + 1); err = *e; h = heard();
+            CHECK(r == 44 && err == 77 && !strcmp(h, "SystemRoot "), "%s %d: _spawnve with an empty list: %d, errno %d, the child has=[%s]", dn, w, (int)r, err, h);
             av[3] = str(w, "count");
             listen_(); *e = 77; r = spawnve(_P_WAIT, str(w, g_me), av, NULL); err = *e; h = heard();
             CHECK(r == 44 && err == 77 && !strcmp(h, "full"), "%s %d: _spawnve without a list: %d, errno %d, the child's environment is %s", dn, w, (int)r, err, h);
