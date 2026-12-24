@@ -19,6 +19,7 @@
  */
 #include "titania.h"
 #include "console_session.h"
+#include "file_internal.h"
 #include "nt_io.h"
 #include "nt_due.h"
 extern void tt_ov_wake_if_needed(void *ovp);
@@ -28,6 +29,7 @@ extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w
 #include "util/ascii.h"
 #include "util/exit_code.h"
 #include "util/completing.h"
+#include "util/dos_attrib.h"
 #include "util/guest_probe.h"
 #include "util/host_move.h"
 #include "util/sd_tail.h"
@@ -254,8 +256,11 @@ static bool tx_copy_file_unix(const char *src, const char *dst, int *err_out = n
     int in_fd = open(src, O_RDONLY | O_CLOEXEC);
     if (in_fd < 0) { if (err_out) *err_out = errno; return false; }
     struct stat st{};
-    mode_t mode = (fstat(in_fd, &st) == 0) ? (st.st_mode & 0777u) : 0600u;
-    int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode ? mode : 0600u);
+    tt_btime birth{};
+    if (tt_stat_birth(in_fd, "", AT_EMPTY_PATH, &st, &birth)) { if (err_out) *err_out = errno; close(in_fd); return false; }
+    const mode_t mode = st.st_mode & 0777u ? st.st_mode & 0777u : 0600u;
+    /* writable until the end: a read-only file takes no attribute (bug: a transaction with one failed with ERROR_ACCESS_DENIED) */
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode | 0200u);
     if (out_fd < 0) {
         int e = errno;
         close(in_fd);
@@ -263,11 +268,15 @@ static bool tx_copy_file_unix(const char *src, const char *dst, int *err_out = n
         return false;
     }
     char buf[16384];
-    /* what the commit puts in the file's place is protected as it was (bug: it had lost its descriptor and attributes) */
+    /* what the commit puts in the file's place is protected as it was (bug: it had lost its descriptor, attributes and times) */
     int copy_err = tt_sd_file_copy(in_fd, out_fd);
     bool ok = !copy_err;
-    ssize_t xl = ok ? fgetxattr(in_fd, "user.DOSATTRIB", buf, 32) : -1;
-    if (xl > 0) fsetxattr(out_fd, "user.DOSATTRIB", buf, (size_t)xl, 0);
+    tt_dos_attrib d{ 0x20 /* FILE_ATTRIBUTE_ARCHIVE */ };
+    const char *leaf = strrchr(src, '/');
+    if (ok && (tt_dos_attrib_get(in_fd, &d) || (leaf && leaf[1] != '.') /* hidden by its name */)) {
+        if (!d.created) d.created = (uint64_t)tt_unix_ft64(&birth);
+        tt_dos_attrib_set(out_fd, d);
+    }
     if (ok && tt_has_streams(src)) tt_mark_streams(dst);   /* they stay under the name: DeleteFile looks for them */
     while (ok && data) {
         ssize_t nr;
@@ -284,6 +293,9 @@ static bool tx_copy_file_unix(const char *src, const char *dst, int *err_out = n
         if (!ok) break;
     }
     close(in_fd);
+    const tt_ftime times[2] = { tt_atime(st, birth), tt_mtime(st, birth) };
+    if (ok && data) tt_set_ftimes(out_fd, nullptr, times);
+    if (ok && fchmod(out_fd, mode)) { copy_err = errno; ok = false; }
     if (close(out_fd) != 0) { if (!copy_err) copy_err = errno; ok = false; }
     if (!ok) {
         (void)unlink(dst);
@@ -767,6 +779,7 @@ DWORD tt_vol_mount_find_take(HANDLE h, DWORD (*accept)(const std::string &item, 
     return err;
 }
 
+bool tt_volume_root(LPCWSTR r, int *drive);   /* file_path.cpp */
 namespace {
 
 static BOOL set_volume_label_impl(const std::u16string *rp_w, const std::u16string *lbl_w)
@@ -775,11 +788,14 @@ static BOOL set_volume_label_impl(const std::u16string *rp_w, const std::u16stri
     if (root.empty()) { tt_set_last_error(ERROR_INVALID_NAME); return FALSE; }
     if (root.size() == 2 && root[1] == u':') root += u'\\';
     std::u16string lbl = lbl_w ? *lbl_w : std::u16string();
-bool tt_volume_root(LPCWSTR r, int *drive);   /* file_path.cpp */
     if (lbl.size() > 32) {
         tt_set_last_error(ERROR_LABEL_TOO_LONG);
         return FALSE;
     }
+    /* as GetVolumeInformation (bug: TRUE for any text, which was then kept for ever) */
+    int drive;
+    if (!tt_volume_root((const WCHAR *)root.c_str(), &drive)) return FALSE;
+    const std::string key = { (char)('a' + drive), ':', '\\' };
     tt::ScopedLock lk(g_dosdev_lock);
     g_vol_labels[key] = std::move(lbl);
     return TRUE;
@@ -792,10 +808,6 @@ static WINAPI BOOL tt_SetVolumeLabelW(const WCHAR *root_path, const WCHAR *volum
     if (volume_name && !tt_probe_copy_wstr(volume_name, lbl, 64)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return set_volume_label_impl(root_path ? &rp_w : nullptr, volume_name ? &lbl : nullptr);
 }
-    /* as GetVolumeInformation (bug: TRUE for any text, which was then kept for ever) */
-    int drive;
-    if (!tt_volume_root((const WCHAR *)root.c_str(), &drive)) return FALSE;
-    const std::string key = { (char)('a' + drive), ':', '\\' };
 
 static WINAPI BOOL tt_SetVolumeLabelA(const char *root_path, const char *volume_name)
 {
