@@ -3,7 +3,8 @@
  *          quit.* recorded on Windows 11 26100, sweep287)
  *   own    the loops of Titania's own that ask with a window or a range leave the program its WM_QUIT (CM-3, CM-4), and a timer or a
  *          paint nobody takes does not keep them running; a message box inside such a wait sees the WM_QUIT, too (MSG14-6); the same
- *          timer and paint beside a program's PeekMessage of keys and WaitMessage (MSG14-5)
+ *          timer and paint beside a program's PeekMessage of keys and WaitMessage (MSG14-5), which leaves it new for GetQueueStatus and
+ *          MsgWaitForMultipleObjects (MSGR2-1); two fibers inside such loops that end in crossed order (MSGR2-3)
  *   timers GetMessage with a window waits for the soonest of its timers, however many others there are (MSGQ-3)
  *   inside a window procedure that runs inside MsgWaitForMultipleObjects and looks at the queue: the wait still ends (CM-12)
  *   hook   SendInput answers messages at once while a low-level hook runs, and stops waiting at the time limit (SM-1) */
@@ -230,6 +231,88 @@ static DWORD WINAPI end_drag(void *h)
     SendInput(1, &in, sizeof in);
     return 0;
 }
+static HANDLE drag_ended;
+static LONG released;   /* the button came up before DragDetect returned */
+static DWORD WINAPI end_drag_late(void *h)   /* no time to measure: a loaded PC only makes DragDetect return later than the WM_QUIT, not after the release */
+{
+    INPUT in = { 0 };
+    (void)h;
+    released = WaitForSingleObject(drag_ended, 2000) == WAIT_TIMEOUT;
+    in.type = INPUT_MOUSE; in.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    SendInput(1, &in, sizeof in);
+    return 0;
+}
+static BOOL drag_until_quit(HWND h, POINT at)   /* FALSE: DragDetect went on until the button came up */
+{
+    HANDLE t = CreateThread(NULL, 0, end_drag_late, NULL, 0, NULL);
+    BOOL drag = DragDetect(h, at);
+    SetEvent(drag_ended);
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+    return !drag && !released;
+}
+/* two fibers of one thread, each inside a DragDetect: a sent message's procedure in the first one's switches to the second, in the
+ * second one's back; so the first one's PeekMessage ends before the second one's, which began later */
+static void *fiber_main, *fiber[2];
+static int fiber_sent, fiber_done;
+static HWND fiber_wnd;
+static LRESULT CALLBACK fiber_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    BYTE keys[256] = { 0 };
+    if (m != WM_APP + 1) return DefWindowProcW(h, m, w, l);
+    if (fiber_sent++) SetKeyboardState(keys);   /* the button is up: both DragDetects end */
+    SwitchToFiber(fiber[fiber_sent & 1]);
+    return 0;
+}
+static void CALLBACK fiber_drag(void *p)
+{
+    POINT at = { 5, 5 };
+    (void)p;
+    DragDetect(fiber_wnd, at);
+    fiber_done++;
+    SwitchToFiber(fiber_main);
+}
+static DWORD WINAPI fiber_sender(void *p) { (void)p; SendNotifyMessageW(fiber_wnd, WM_APP + 1, 0, 0); SendNotifyMessageW(fiber_wnd, WM_APP + 1, 0, 0); return 0; }
+static void test_fibers(void)
+{
+    BYTE keys[256] = { 0 };
+    HANDLE t;
+    LONG r;
+    fiber_wnd = window(fiber_proc, WS_OVERLAPPEDWINDOW | WS_VISIBLE, NULL);
+    drain();
+    keys[VK_LBUTTON] = 0x80;
+    SetKeyboardState(keys);
+    t = CreateThread(NULL, 0, fiber_sender, NULL, 0, NULL);
+    while (MsgWaitForMultipleObjects(1, &t, FALSE, INFINITE, 0) != WAIT_OBJECT_0) {}   /* (runs no sent message) */
+    CloseHandle(t);
+    PostQuitMessage(41);
+    fiber_main = ConvertThreadToFiber(NULL);
+    for (int i = 0; i < 2; i++) fiber[i] = CreateFiber(0, fiber_drag, NULL);
+    SwitchToFiber(fiber[0]);
+    CHECK(fiber_sent == 2 && fiber_done == 1, "fibers: %d messages, %d done", fiber_sent, fiber_done);
+    SwitchToFiber(fiber[1]);
+    CHECK(fiber_done == 2, "fibers: %d done", fiber_done);
+    for (int i = 0; i < 2; i++) DeleteFiber(fiber[i]);
+    ConvertFiberToThread();
+    r = quit_code();
+    CHECK(r == 41, "two fibers in loops of Titania's own: WM_QUIT is lost (%ld)", r);
+    drain();
+    DestroyWindow(fiber_wnd);
+    drain();
+}
+/* what WaitMessage returned for is still new for the next look (not recorded: as before MSG14-5) */
+static void new_after_wait(UINT qs, const char *what)
+{
+    DWORD s;
+    WaitMessage();
+    s = MsgWaitForMultipleObjects(0, NULL, FALSE, 0, qs);
+    CHECK(s == WAIT_OBJECT_0, "MsgWaitForMultipleObjects after a WaitMessage that %s ended: %lu", what, s);
+    if (s == WAIT_OBJECT_0) WaitMessage();   /* returns at once (else it would wait for ever) */
+    s = GetQueueStatus(qs);
+    CHECK(LOWORD(s) == qs && HIWORD(s) == qs, "GetQueueStatus after a WaitMessage that %s ended: %08lx", what, s);
+    s = GetQueueStatus(qs);
+    CHECK(LOWORD(s) == 0 && HIWORD(s) == qs, "the second GetQueueStatus (%s): %08lx", what, s);
+}
 static DWORD WINAPI post_end(void *h) { Sleep(200); PostMessageW((HWND)h, WM_APP, 0, 0); return 0; }
 static int wait_turns(HWND h)   /* PeekMessage of the keys and WaitMessage, until a message comes 200 ms later */
 {
@@ -256,6 +339,7 @@ static void test_own(void)
     HANDLE never = CreateEventW(NULL, TRUE, FALSE, NULL);
     ULONGLONG c0, t0;
     INPUT in = { 0 };
+    MSG m;
     drain();
     /* CM-4: a synchronous transaction */
     CHECK(DdeInitializeW(&inst, dde_cb, APPCMD_CLIENTONLY, 0) == DMLERR_NO_ERROR, "DdeInitialize");
@@ -327,13 +411,20 @@ static void test_own(void)
     r = (DWORD)quit_code();
     CHECK(r == 11, "DragDetect: WM_QUIT is lost (%ld)", (LONG)r);
     drain();   /* (the mouse move of the released capture) */
-    CloseHandle(CreateThread(NULL, 0, end_drag, NULL, 0, NULL));
+    drag_ended = CreateEventW(NULL, FALSE, FALSE, NULL);
     PostThreadMessageW(GetCurrentThreadId(), WM_QUIT, 12, 0);
-    t0 = GetTickCount64();
-    CHECK(!DragDetect(top, at) && GetTickCount64() - t0 < 150, "DragDetect with a posted WM_QUIT: %llu ms", GetTickCount64() - t0);
-    Sleep(250);   /* (the button's release) */
+    CHECK(drag_until_quit(top, at), "DragDetect with a posted WM_QUIT ended with the button's release");
     r = (DWORD)quit_code();
     CHECK(r == 12, "DragDetect: the posted WM_QUIT is lost (%ld)", (LONG)r);
+    drain();
+    /* the WM_QUIT of PostQuitMessage, which PeekMessage does not give while another posted message waits */
+    SetKeyboardState(keys);
+    PostMessageW(top, WM_APP, 0, 0);
+    PostQuitMessage(13);
+    CHECK(drag_until_quit(top, at), "DragDetect with a WM_QUIT behind a posted message ended with the button's release");
+    CHECK(PeekMessageW(&m, top, WM_APP, WM_APP, PM_REMOVE) && m.message == WM_APP, "DragDetect: the posted message is lost");
+    r = (DWORD)quit_code();
+    CHECK(r == 13, "DragDetect: the WM_QUIT behind a posted message is lost (%ld)", (LONG)r);
     drain();
     SetKeyboardState(keys);
     ClientToScreen(top, &at);
@@ -353,9 +444,15 @@ static void test_own(void)
 
     /* a program's loop: the timer that is due, then the paint */
     ValidateRect(top, NULL);
+    drain();
+    Sleep(20);
+    new_after_wait(QS_TIMER, "a timer");
     r = (DWORD)wait_turns(srv);
     CHECK(r < 50, "WaitMessage beside a timer that is due: %lu turns", r);
     KillTimer(srv, 1);
+    drain();
+    InvalidateRect(top, NULL, TRUE);
+    new_after_wait(QS_PAINT, "a paint");
     InvalidateRect(top, NULL, TRUE);
     r = (DWORD)wait_turns(srv);
     CHECK(r < 50, "WaitMessage beside a paint: %lu turns", r);
@@ -522,7 +619,7 @@ int main(int argc, char **argv)
     const char *what = argc > 1 ? argv[1] : "";
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!strcmp(what, "quit")) test_quit();
-    else if (!strcmp(what, "own")) test_own();
+    else if (!strcmp(what, "own")) { test_own(); test_fibers(); }
     else if (!strcmp(what, "timers")) test_timers();
     else if (!strcmp(what, "inside")) test_inside();
     else if (!strcmp(what, "hook")) test_hook();

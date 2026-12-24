@@ -50,7 +50,7 @@ static WINAPI BOOL tt_DragDetect(HWND h, POINT pt)
                 if (p.x <= pt.x - dx || p.x >= pt.x + dx || p.y <= pt.y - dy || p.y >= pt.y + dy) { result = TRUE; done = true; break; }
             }
         }
-        if (done || get_capture() != h || !lbutton_down() || peek(&m, nullptr, 0x0012, 0x0012 /* WM_QUIT */, 0 /* PM_NOREMOVE */))
+        if (done || get_capture() != h || !lbutton_down() || tt_user_quit_pending() || peek(&m, nullptr, 0x0012, 0x0012 /* WM_QUIT */, 0 /* PM_NOREMOVE */))
             break;
         u32<BOOL (WINAPI *)(void)>("WaitMessage")();
     }

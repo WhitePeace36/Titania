@@ -4,3 +4,4 @@
 #include "titania.h"
 
 bool tt_user_take_msg(void *msg, HWND h, UINT first, UINT last);   /* user32_msg.cpp */
+bool tt_user_quit_pending(void);   /* PostQuitMessage was called; also while a posted message keeps its WM_QUIT back */
