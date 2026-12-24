@@ -11957,3 +11957,6 @@ src/ntdll_sysadmin_syscalls.cpp    ^test_sec_acls_shell_1440 main\b
 src/advapi32_lsa_efs_safer.cpp     ^test_sec_acls_shell_1440 ansi1_2\b
 src/samlib.cpp                     ^test_sec_acls_shell_1440 ansi1_2\b
 tests/test_sec_acls_shell_1440.c   ^test_sec_acls_shell_1440\b
+src/qmgr.cpp                    ^test_bits_webservices_1440\b
+src/webservices_channel.cpp     ^test_bits_webservices_1440\b
+tests/test_bits_webservices_1440.c ^test_bits_webservices_1440\b

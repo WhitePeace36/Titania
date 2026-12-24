@@ -10,11 +10,15 @@
 #include "http.h"
 #include "orpc.h"
 #include "util/ascii.h"
+#include "util/boot_id.h"
 #include "util/close_error.h"
 #include "util/com_alloc.h"
+#include "util/crc32.h"
+#include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/file_url.h"
 #include "util/filetime.h"
+#include "util/flock_ns.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/io_threads.h"
@@ -25,6 +29,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
@@ -51,6 +56,7 @@ static constexpr HRESULT BG_S_PARTIAL_COMPLETE_               = 0x00200017;
 static constexpr HRESULT BG_E_PROXY_LIST_TOO_LARGE_           = (HRESULT)0x80200018;
 static constexpr HRESULT BG_E_PROXY_BYPASS_LIST_TOO_LARGE_    = (HRESULT)0x80200019;
 static constexpr HRESULT BG_E_INVALID_SERVER_RESPONSE_        = (HRESULT)0x8020001B;
+static constexpr HRESULT BG_E_TOO_LARGE_                      = (HRESULT)0x80200020;
 static constexpr HRESULT BG_E_STRING_TOO_LONG_                = (HRESULT)0x80200021;
 static constexpr HRESULT BG_E_USERNAME_TOO_LARGE_             = (HRESULT)0x80200025;
 static constexpr HRESULT BG_E_PASSWORD_TOO_LARGE_             = (HRESULT)0x80200026;
@@ -317,27 +323,43 @@ static std::string bits_store_dir()
     return dir;
 }
 
-static void bits_persist_job(const GUID &id, DWORD type, const std::u16string &name)
+struct JobData;
+static void bits_persist_job_data(JobData &job, bool claim_owner = false);
+
+static bool bits_lock_store(const std::string &dir, tt::ScopedFlockFd &fl)
 {
-    std::string dir = bits_store_dir();
-    if (dir.empty()) return;
-    static uint64_t tmp_seq = 0;
-    uint64_t seq = __atomic_fetch_add(&tmp_seq, 1, __ATOMIC_RELAXED);
-    std::string final_p = dir + "/" + tt_guid_format_a(id, false, false) + ".job";
-    std::string tmp_p = final_p + ".tmp." + std::to_string((long)getpid()) + "." + std::to_string(seq);
-    std::string u8 = tt_u16_to_utf8(name);
-    std::string payload = std::to_string(type) + "\n" + u8;
-    int fd = open(tmp_p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return;
-    bool ok = tt_write_all_fd(fd, payload.data(), payload.size());
+    std::string lp = dir + "/.lock";
+    int fd = open(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    fl.reset(fd);
+    return fl.lock_for(LOCK_EX, 5000) == 0;
+}
+
+static bool bits_pid_alive(uint32_t opid)
+{
+    if (opid == 0 || opid > 0x7FFFFFFFu) return false;
+    if (opid == (uint32_t)getpid()) return true;
+    if (kill((pid_t)opid, 0) != 0 && errno != EPERM) return false;
+    char path[64], buf[512];
+    snprintf(path, sizeof(path), "/proc/%u/stat", opid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return errno == EACCES || errno == EPERM;
+    ssize_t n;
+    do n = read(fd, buf, sizeof(buf) - 1); while (n < 0 && errno == EINTR);
     close(fd);
-    if (!ok || rename(tmp_p.c_str(), final_p.c_str()) != 0) unlink(tmp_p.c_str());
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    const char *rp = strrchr(buf, ')');
+    if (!rp || rp[1] != ' ' || !rp[2]) return false;
+    return rp[2] != 'Z' && rp[2] != 'X';
 }
 
 static void bits_unpersist_job(const GUID &id)
 {
     std::string dir = bits_store_dir();
     if (dir.empty()) return;
+    tt::ScopedFlockFd fl;
+    bits_lock_store(dir, fl);
     std::string final_p = dir + "/" + tt_guid_format_a(id, false, false) + ".job";
     unlink(final_p.c_str());
 }
@@ -368,6 +390,7 @@ struct FileData {
     std::vector<BG_FILE_RANGE_> ranges;   /* AddFileWithRanges, in the program's order; empty: the whole file */
     std::u16string tmp;                   /* what arrived so far, next to local_name until Complete; "": nothing */
     std::u16string etag, date;            /* the server's version of what is in tmp */
+    std::u16string upload_session_id;     /* BITS_POST session id for upload jobs */
 };
 
 struct TransferError {
@@ -411,6 +434,12 @@ struct JobData {
     std::u16string notify_prog;
     std::u16string notify_params;
     std::u16string reply_file;
+    std::u16string reply_tmp;
+    uint64_t reply_bytes_total = 0;
+    uint64_t reply_bytes_transferred = 0;
+    bool reply_ready = false;
+    bool reply_auto = false;
+    uint32_t owner_pid = (uint32_t)getpid();
     BG_JOB_TIMES_ times = {};
     std::vector<std::shared_ptr<FileData>> files;
     std::vector<std::shared_ptr<const Credentials>> credentials;
@@ -436,6 +465,263 @@ struct JobData {
 
 static pthread_mutex_t g_jobs_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::shared_ptr<JobData>> g_jobs;
+
+static void bits_append_u32(std::vector<uint8_t> &b, uint32_t v)
+{
+    uint8_t t[4]; tt_wr32_le(t, v); b.insert(b.end(), t, t + 4);
+}
+static void bits_append_u64(std::vector<uint8_t> &b, uint64_t v)
+{
+    uint8_t t[8]; tt_wr64_le(t, v); b.insert(b.end(), t, t + 8);
+}
+static void bits_append_u16s(std::vector<uint8_t> &b, const std::u16string &s)
+{
+    std::string u8 = tt_u16_to_utf8(s);
+    bits_append_u32(b, (uint32_t)u8.size());
+    b.insert(b.end(), (const uint8_t *)u8.data(), (const uint8_t *)u8.data() + u8.size());
+}
+static bool bits_take_u32(const uint8_t *&p, const uint8_t *end, uint32_t *out)
+{
+    if ((size_t)(end - p) < 4) return false;
+    *out = tt_rd32_le(p); p += 4; return true;
+}
+static bool bits_take_u64(const uint8_t *&p, const uint8_t *end, uint64_t *out)
+{
+    if ((size_t)(end - p) < 8) return false;
+    *out = tt_rd64_le(p); p += 8; return true;
+}
+static bool bits_take_u16s(const uint8_t *&p, const uint8_t *end, std::u16string *out)
+{
+    uint32_t len = 0;
+    if (!bits_take_u32(p, end, &len) || len > 1024u * 1024u || (size_t)(end - p) < len) return false;
+    *out = tt_utf8_to_u16((const char *)p, len);
+    p += len;
+    return true;
+}
+static const std::string &bits_boot_id()
+{
+    static const std::string id = [] {
+        char buf[37] = {};
+        return tt_boot_id(buf) ? std::string(buf, 36) : std::string();
+    }();
+    return id;
+}
+
+static void bits_serialize_job_locked(const JobData &job, std::vector<uint8_t> &buf)
+{
+    buf.clear();
+    buf.reserve(512);
+    buf.insert(buf.end(), { 'T', 'T', 'B', 'J' });
+    bits_append_u32(buf, 2u); /* version */
+    bits_append_u32(buf, 0u); /* crc32 placeholder at offset 8 */
+    bits_append_u32(buf, job.owner_pid);
+    const std::string &bid = bits_boot_id();
+    bits_append_u32(buf, (uint32_t)bid.size());
+    buf.insert(buf.end(), (const uint8_t *)bid.data(), (const uint8_t *)bid.data() + bid.size());
+    bits_append_u32(buf, job.type);
+    bits_append_u32(buf, job.state);
+    bits_append_u32(buf, job.priority);
+    bits_append_u32(buf, job.notify_flags);
+    bits_append_u32(buf, job.min_retry_delay);
+    bits_append_u32(buf, job.no_progress_timeout);
+    bits_append_u32(buf, job.proxy_usage);
+    bits_append_u32(buf, job.acl_flags);
+    bits_append_u32(buf, job.peer_caching_flags);
+    bits_append_u32(buf, job.max_download_time);
+    bits_append_u32(buf, job.cost_flags);
+    buf.insert(buf.end(), (const uint8_t *)&job.notification_clsid, (const uint8_t *)&job.notification_clsid + sizeof(GUID));
+    bits_append_u32(buf, (uint32_t)job.dynamic_content);
+    bits_append_u32(buf, (uint32_t)job.high_performance);
+    bits_append_u64(buf, job.max_download_size);
+    bits_append_u32(buf, job.use_stored_credentials);
+    bits_append_u32(buf, job.min_notification_interval_ms);
+    bits_append_u32(buf, (uint32_t)job.on_demand_mode);
+    bits_append_u32(buf, job.times.CreationTime.dwLowDateTime);
+    bits_append_u32(buf, job.times.CreationTime.dwHighDateTime);
+    bits_append_u32(buf, job.times.ModificationTime.dwLowDateTime);
+    bits_append_u32(buf, job.times.ModificationTime.dwHighDateTime);
+    bits_append_u32(buf, job.times.TransferCompletionTime.dwLowDateTime);
+    bits_append_u32(buf, job.times.TransferCompletionTime.dwHighDateTime);
+    bits_append_u32(buf, (uint32_t)job.error.code);
+    bits_append_u32(buf, job.error.context);
+    bits_append_u32(buf, job.error.transient ? 1u : 0u);
+    bits_append_u32(buf, job.error_count);
+    uint32_t err_idx = 0xFFFFFFFFu;
+    for (size_t i = 0; i < job.files.size(); i++)
+        if (job.files[i] == job.error_file) { err_idx = (uint32_t)i; break; }
+    bits_append_u32(buf, err_idx);
+    bits_append_u64(buf, job.reply_bytes_total);
+    bits_append_u64(buf, job.reply_bytes_transferred);
+    bits_append_u32(buf, (job.reply_ready ? 1u : 0u) | (job.reply_auto ? 2u : 0u));
+    bits_append_u16s(buf, job.display_name);
+    bits_append_u16s(buf, job.description);
+    bits_append_u16s(buf, job.proxy_list);
+    bits_append_u16s(buf, job.proxy_bypass);
+    bits_append_u16s(buf, job.notify_prog);
+    bits_append_u16s(buf, job.notify_params);
+    bits_append_u16s(buf, job.reply_file);
+    bits_append_u16s(buf, job.reply_tmp);
+    bits_append_u32(buf, (uint32_t)job.files.size());
+    for (const auto &f : job.files) {
+        bits_append_u16s(buf, f->remote_url);
+        bits_append_u16s(buf, f->local_name);
+        bits_append_u16s(buf, f->tmp);
+        bits_append_u16s(buf, f->etag);
+        bits_append_u16s(buf, f->date);
+        bits_append_u16s(buf, f->upload_session_id);
+        bits_append_u64(buf, f->bytes_total);
+        bits_append_u64(buf, f->bytes_transferred);
+        bits_append_u32(buf, f->completed ? 1u : 0u);
+        bits_append_u32(buf, (uint32_t)f->ranges.size());
+        for (const auto &r : f->ranges) {
+            bits_append_u64(buf, r.InitialOffset);
+            bits_append_u64(buf, r.Length);
+        }
+    }
+    uint32_t crc = tt_crc32(buf.data() + 12, buf.size() - 12);
+    tt_wr32_le(buf.data() + 8, crc);
+}
+
+static void bits_write_job_file_locked(const std::string &dir, const GUID &id, const std::vector<uint8_t> &buf)
+{
+    static uint64_t tmp_seq = 0;
+    uint64_t seq = __atomic_fetch_add(&tmp_seq, 1, __ATOMIC_RELAXED);
+    std::string final_p = dir + "/" + tt_guid_format_a(id, false, false) + ".job";
+    std::string tmp_p = final_p + ".tmp." + std::to_string((long)getpid()) + "." + std::to_string(seq);
+    int fd = open(tmp_p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    bool ok = tt_write_all_fd(fd, buf.data(), buf.size());
+    close(fd);
+    if (!ok || rename(tmp_p.c_str(), final_p.c_str()) != 0) unlink(tmp_p.c_str());
+}
+
+static void bits_persist_job_data(JobData &job, bool claim_owner)
+{
+    std::string dir = bits_store_dir();
+    if (dir.empty()) return;
+    tt::ScopedFlockFd fl;
+    bits_lock_store(dir, fl);
+    GUID id{};
+    std::vector<uint8_t> buf;
+    bool terminal = false;
+    {
+        tt::ScopedLock l(job.mu);
+        id = job.id;
+        if (is_terminal(job.state)) {
+            terminal = true;
+        } else {
+            const uint32_t my_pid = (uint32_t)getpid();
+            if (claim_owner) {
+                job.owner_pid = my_pid;
+            } else if (job.owner_pid != my_pid) {
+                if (bits_pid_alive(job.owner_pid)) return; /* do not clobber live foreign owner */
+                job.owner_pid = my_pid;
+            }
+            bits_serialize_job_locked(job, buf);
+        }
+    }
+    if (terminal) {
+        std::string final_p = dir + "/" + tt_guid_format_a(id, false, false) + ".job";
+        unlink(final_p.c_str());
+        return;
+    }
+    bits_write_job_file_locked(dir, id, buf);
+}
+
+static bool bits_read_job_file(const std::string &full, const GUID &id, JobData &out, bool *owner_dead)
+{
+    *owner_dead = false;
+    std::vector<uint8_t> content;
+    if (!tt_read_regular_file(full.c_str(), content, 4u * 1024u * 1024u) || content.empty()) return false;
+    if (content.size() >= 12 && memcmp(content.data(), "TTBJ", 4) == 0) {
+        const uint8_t *p = (const uint8_t *)content.data() + 4;
+        const uint8_t *end = (const uint8_t *)content.data() + content.size();
+        uint32_t ver = 0, crc = 0;
+        if (!bits_take_u32(p, end, &ver) || ver != 2u || !bits_take_u32(p, end, &crc)) return false;
+        if (tt_crc32(p, (size_t)(end - p)) != crc) return false;
+        uint32_t opid = 0, bid_len = 0;
+        if (!bits_take_u32(p, end, &opid) || !bits_take_u32(p, end, &bid_len) || bid_len > 64 || (size_t)(end - p) < bid_len)
+            return false;
+        std::string bid((const char *)p, bid_len);
+        p += bid_len;
+        const std::string &cur_bid = bits_boot_id();
+        bool alive = (bid == cur_bid) && bits_pid_alive(opid);
+        *owner_dead = !alive;
+        out.id = id;
+        out.owner_pid = opid;
+        uint32_t u = 0, err_idx = 0xFFFFFFFFu, rflags = 0, nf = 0;
+        if (!bits_take_u32(p, end, &out.type) || out.type > 2u) return false;
+        if (!bits_take_u32(p, end, &out.state) || out.state > BG_JOB_STATE_CANCELLED_) return false;
+        if (!bits_take_u32(p, end, &out.priority) || out.priority > 3u || !bits_take_u32(p, end, &out.notify_flags) ||
+            !bits_take_u32(p, end, &out.min_retry_delay) || !bits_take_u32(p, end, &out.no_progress_timeout) ||
+            !bits_take_u32(p, end, &out.proxy_usage) || out.proxy_usage > 3u || !bits_take_u32(p, end, &out.acl_flags) ||
+            !bits_take_u32(p, end, &out.peer_caching_flags) || !bits_take_u32(p, end, &out.max_download_time) ||
+            !bits_take_u32(p, end, &out.cost_flags)) return false;
+        if ((size_t)(end - p) < sizeof(GUID)) return false;
+        memcpy(&out.notification_clsid, p, sizeof(GUID)); p += sizeof(GUID);
+        if (!bits_take_u32(p, end, &u)) return false; out.dynamic_content = u ? TRUE : FALSE;
+        if (!bits_take_u32(p, end, &u)) return false; out.high_performance = u ? TRUE : FALSE;
+        if (!bits_take_u64(p, end, &out.max_download_size) || !bits_take_u32(p, end, &out.use_stored_credentials) ||
+            !bits_take_u32(p, end, &out.min_notification_interval_ms)) return false;
+        if (!bits_take_u32(p, end, &u)) return false; out.on_demand_mode = u ? TRUE : FALSE;
+        if (!bits_take_u32(p, end, &out.times.CreationTime.dwLowDateTime) ||
+            !bits_take_u32(p, end, &out.times.CreationTime.dwHighDateTime) ||
+            !bits_take_u32(p, end, &out.times.ModificationTime.dwLowDateTime) ||
+            !bits_take_u32(p, end, &out.times.ModificationTime.dwHighDateTime) ||
+            !bits_take_u32(p, end, &out.times.TransferCompletionTime.dwLowDateTime) ||
+            !bits_take_u32(p, end, &out.times.TransferCompletionTime.dwHighDateTime)) return false;
+        if (!bits_take_u32(p, end, &u)) return false; out.error.code = (HRESULT)u;
+        if (!bits_take_u32(p, end, &out.error.context)) return false;
+        if (!bits_take_u32(p, end, &u)) return false; out.error.transient = u != 0;
+        if (!bits_take_u32(p, end, &out.error_count) || !bits_take_u32(p, end, &err_idx) ||
+            !bits_take_u64(p, end, &out.reply_bytes_total) || !bits_take_u64(p, end, &out.reply_bytes_transferred) ||
+            !bits_take_u32(p, end, &rflags)) return false;
+        out.reply_ready = (rflags & 1u) != 0;
+        out.reply_auto = (rflags & 2u) != 0;
+        if (!bits_take_u16s(p, end, &out.display_name) || !bits_take_u16s(p, end, &out.description) ||
+            !bits_take_u16s(p, end, &out.proxy_list) || !bits_take_u16s(p, end, &out.proxy_bypass) ||
+            !bits_take_u16s(p, end, &out.notify_prog) || !bits_take_u16s(p, end, &out.notify_params) ||
+            !bits_take_u16s(p, end, &out.reply_file) || !bits_take_u16s(p, end, &out.reply_tmp)) return false;
+        if (!bits_take_u32(p, end, &nf) || nf > 4096) return false;
+        out.files.clear();
+        out.files.reserve(nf);
+        for (uint32_t i = 0; i < nf; i++) {
+            auto f = std::make_shared<FileData>();
+            uint32_t comp = 0, nr = 0;
+            if (!bits_take_u16s(p, end, &f->remote_url) || !bits_take_u16s(p, end, &f->local_name) ||
+                !bits_take_u16s(p, end, &f->tmp) || !bits_take_u16s(p, end, &f->etag) ||
+                !bits_take_u16s(p, end, &f->date) || !bits_take_u16s(p, end, &f->upload_session_id) ||
+                !bits_take_u64(p, end, &f->bytes_total) || !bits_take_u64(p, end, &f->bytes_transferred) ||
+                !bits_take_u32(p, end, &comp) || !bits_take_u32(p, end, &nr) || nr > 500) return false;
+            f->completed = comp ? TRUE : FALSE;
+            f->ranges.resize(nr);
+            for (uint32_t r = 0; r < nr; r++)
+                if (!bits_take_u64(p, end, &f->ranges[r].InitialOffset) || !bits_take_u64(p, end, &f->ranges[r].Length)) return false;
+            out.files.push_back(std::move(f));
+        }
+        out.error_file = err_idx < out.files.size() ? out.files[err_idx] : nullptr;
+        return p == end;
+    }
+    /* Legacy v1 fallback: "<type>\n<display_name>" */
+    std::string legacy((const char *)content.data(), content.size());
+    size_t nl = legacy.find('\n');
+    DWORD ty = 0;
+    std::string nm;
+    if (nl != std::string::npos) {
+        std::string ty_s = legacy.substr(0, nl);
+        char *ep = nullptr;
+        unsigned long v = strtoul(ty_s.c_str(), &ep, 10);
+        if (ty_s.empty() || !ep || *ep != '\0' || v > 2ul) return false;
+        ty = (DWORD)v;
+        nm = legacy.substr(nl + 1);
+    } else {
+        nm = legacy;
+    }
+    out.id = id;
+    out.type = ty;
+    out.display_name = tt_utf8_to_u16(nm);
+    return true;
+}
 
 static void remove_job_from_manager(const GUID &id)
 {
@@ -692,14 +978,17 @@ public:
                 return E_INVALIDARG;
             entries.emplace_back(std::move(r), std::move(loc));
         }
-        tt::ScopedLock l(data_->mu);
-        if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
-        for (auto &e : entries) {
-            auto f = std::make_shared<FileData>();
-            f->remote_url = std::move(e.first);
-            f->local_name = std::move(e.second);
-            data_->files.push_back(std::move(f));
+        {
+            tt::ScopedLock l(data_->mu);
+            if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
+            for (auto &e : entries) {
+                auto f = std::make_shared<FileData>();
+                f->remote_url = std::move(e.first);
+                f->local_name = std::move(e.second);
+                data_->files.push_back(std::move(f));
+            }
         }
+        bits_persist_job_data(*data_);
         return S_OK;
     }
     HRESULT WINAPI AddFile(LPCWSTR RemoteUrl, LPCWSTR LocalName) override { return add_file(RemoteUrl, LocalName, {}); }
@@ -709,13 +998,16 @@ public:
         if (!probe_u16(RemoteUrl, r) || r.empty() || !probe_u16(LocalName, loc) || !full_path(loc))
             return E_INVALIDARG;
         if (!ranges.empty() && !is_http(r)) return E_INVALIDARG;   /* since BITS 3.0 only the web servers' protocols have ranges */
-        tt::ScopedLock l(data_->mu);
-        if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
-        auto f = std::make_shared<FileData>();
-        f->ranges = std::move(ranges);
-        f->remote_url = std::move(r);
-        f->local_name = std::move(loc);
-        data_->files.push_back(std::move(f));
+        {
+            tt::ScopedLock l(data_->mu);
+            if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
+            auto f = std::make_shared<FileData>();
+            f->ranges = std::move(ranges);
+            f->remote_url = std::move(r);
+            f->local_name = std::move(loc);
+            data_->files.push_back(std::move(f));
+        }
+        bits_persist_job_data(*data_);
         return S_OK;
     }
     HRESULT WINAPI EnumFiles(IEnumBackgroundCopyFiles_ **pEnum) override
@@ -741,6 +1033,7 @@ public:
             request = stop_transfer(*data_);
         }
         transfer_stopped(*data_, request);
+        bits_persist_job_data(*data_);
         return S_OK;
     }
     HRESULT WINAPI Resume() override { return start_job(data_); }
@@ -751,15 +1044,22 @@ public:
         GUID id{};
         std::shared_ptr<NotifyRef> old_notify;
         std::vector<std::shared_ptr<FileData>> files;
+        std::u16string reply_tmp, reply_file;
+        bool reply_ready = false, reply_auto = false;
         void *request;
-        DWORD before;
+        DWORD before, type;
         {
             tt::ScopedLock l(data_->mu);
             if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
             before = data_->state;
+            type = data_->type;
             data_->state = state;
             id = data_->id;
             files = data_->files;
+            reply_tmp = data_->reply_tmp;
+            reply_file = data_->reply_file;
+            reply_ready = data_->reply_ready;
+            reply_auto = data_->reply_auto;
             request = stop_transfer(*data_);
         }
         transfer_stopped(*data_, request);
@@ -784,8 +1084,30 @@ public:
             }
             f->tmp.clear();
         }
+        if (type == 2 /* BG_JOB_TYPE_UPLOAD_REPLY */) {
+            if (state == BG_JOB_STATE_ACKNOWLEDGED_ && reply_ready) {
+                if (!reply_tmp.empty()) {
+                    api<BOOL (WINAPI *)(LPCWSTR, DWORD)>("kernel32", "SetFileAttributesW")((LPCWSTR)reply_tmp.c_str(), 0x80);
+                    if (!reply_file.empty() && reply_tmp != reply_file) {
+                        if (!api<BOOL (WINAPI *)(LPCWSTR, LPCWSTR, DWORD)>("kernel32", "MoveFileExW")(
+                                (LPCWSTR)reply_tmp.c_str(), (LPCWSTR)reply_file.c_str(), 1 | 2 /* MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED */)) {
+                            failed = last_error_hr();
+                        } else {
+                            reply_tmp.clear();
+                        }
+                    } else {
+                        reply_tmp.clear();
+                    }
+                }
+            } else {
+                delete_file(reply_tmp);
+                if (reply_auto && reply_file != reply_tmp) delete_file(reply_file);
+                reply_tmp.clear();
+            }
+        }
         {
             tt::ScopedLock l(data_->mu);
+            data_->reply_tmp = std::move(reply_tmp);
             if (failed != S_OK) {   /* the program may repair the cause and call Complete again */
                 data_->state = before == BG_JOB_STATE_TRANSFERRED_ || before == BG_JOB_STATE_ERROR_ ? before : (DWORD)BG_JOB_STATE_SUSPENDED_;
                 return failed;
@@ -870,21 +1192,12 @@ public:
     {
         std::u16string s;
         if (!probe_u16(Val, s)) return E_INVALIDARG;
-        GUID id{};
-        DWORD ty = 0;
         {
             tt::ScopedLock l(data_->mu);
             if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
-            data_->display_name = s;
-            id = data_->id; ty = data_->type;
+            data_->display_name = std::move(s);
         }
-        bits_persist_job(id, ty, s);
-        bool term = false;
-        {
-            tt::ScopedLock l(data_->mu);
-            term = is_terminal(data_->state);
-        }
-        if (term) bits_unpersist_job(id);
+        bits_persist_job_data(*data_);
         return S_OK;
     }
     HRESULT WINAPI GetDisplayName(LPWSTR *pVal) override
@@ -899,9 +1212,12 @@ public:
     {
         std::u16string s;
         if (!probe_u16(Val, s)) return E_INVALIDARG;
-        tt::ScopedLock l(data_->mu);
-        if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
-        data_->description = std::move(s);
+        {
+            tt::ScopedLock l(data_->mu);
+            if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
+            data_->description = std::move(s);
+        }
+        bits_persist_job_data(*data_);
         return S_OK;
     }
     HRESULT WINAPI GetDescription(LPWSTR *pVal) override
@@ -915,9 +1231,12 @@ public:
     HRESULT WINAPI SetPriority(DWORD Val) override
     {
         if (Val > 3u) return E_INVALIDARG;
-        tt::ScopedLock l(data_->mu);
-        if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
-        data_->priority = Val;
+        {
+            tt::ScopedLock l(data_->mu);
+            if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
+            data_->priority = Val;
+        }
+        bits_persist_job_data(*data_);
         return S_OK;
     }
     HRESULT WINAPI GetPriority(DWORD *pVal) override
@@ -1031,11 +1350,14 @@ public:
         if (ProxyUsage == 2 /* BG_JOB_PROXY_USAGE_OVERRIDE */ ? !ProxyList : ProxyList || ProxyBypassList) return E_INVALIDARG;
         if (pl.size() > 4000) return BG_E_PROXY_LIST_TOO_LARGE_;
         if (pb.size() > 4000) return BG_E_PROXY_BYPASS_LIST_TOO_LARGE_;
-        tt::ScopedLock l(data_->mu);
-        if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
-        data_->proxy_usage = ProxyUsage;
-        data_->proxy_list = std::move(pl);
-        data_->proxy_bypass = std::move(pb);
+        {
+            tt::ScopedLock l(data_->mu);
+            if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
+            data_->proxy_usage = ProxyUsage;
+            data_->proxy_list = std::move(pl);
+            data_->proxy_bypass = std::move(pb);
+        }
+        bits_persist_job_data(*data_);
         return S_OK;
     }
     HRESULT WINAPI GetProxySettings(DWORD *pProxyUsage, LPWSTR *pProxyList, LPWSTR *pProxyBypassList) override
@@ -1079,21 +1401,90 @@ public:
     HRESULT WINAPI GetReplyProgress(BG_JOB_REPLY_PROGRESS_ *progress) override
     {
         if (!progress || !tt_mem_writable(progress, sizeof(*progress))) return E_POINTER;
-        progress->BytesTotal = 0; progress->BytesTransferred = 0;
+        BG_JOB_REPLY_PROGRESS_ pr = {};
+        {
+            tt::ScopedLock l(data_->mu);
+            pr.BytesTotal = data_->reply_bytes_total;
+            pr.BytesTransferred = data_->reply_bytes_transferred;
+        }
+        *progress = pr;
         return S_OK;
     }
     HRESULT WINAPI GetReplyData(BYTE **pBuffer, uint64_t *pLength) override
     {
         if (!pBuffer || !pLength || !tt_mem_writable(pBuffer, sizeof(*pBuffer)) || !tt_mem_writable(pLength, sizeof(*pLength))) return E_POINTER;
         *pBuffer = nullptr; *pLength = 0;
-        return BG_E_INVALID_STATE_;
+        std::u16string path;
+        uint64_t rlen = 0;
+        {
+            tt::ScopedLock l(data_->mu);
+            if (data_->type != 2 /* BG_JOB_TYPE_UPLOAD_REPLY */) return E_NOTIMPL;
+            if (!data_->reply_ready && data_->state != BG_JOB_STATE_TRANSFERRED_ && data_->state != BG_JOB_STATE_ACKNOWLEDGED_)
+                return BG_E_INVALID_STATE_;
+            path = !data_->reply_tmp.empty() ? data_->reply_tmp : data_->reply_file;
+            rlen = data_->reply_bytes_transferred;
+        }
+        if (rlen == 0 || path.empty()) return S_OK;
+        if (rlen > 1024u * 1024u) return BG_E_TOO_LARGE_;
+        HANDLE h = api<HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW")(
+            (LPCWSTR)path.c_str(), 0x80000000u /* GENERIC_READ */, 3 /* FILE_SHARE_READ | WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return last_error_hr();
+        LONGLONG sz = 0;
+        if (!api<BOOL (WINAPI *)(HANDLE, LONGLONG *)>("kernel32", "GetFileSizeEx")(h, &sz) || sz < 0) {
+            HRESULT hr = last_error_hr();
+            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+            return hr;
+        }
+        if ((uint64_t)sz > 1024u * 1024u) {
+            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+            return BG_E_TOO_LARGE_;
+        }
+        if (sz == 0) {
+            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+            return S_OK;
+        }
+        BYTE *buf = (BYTE *)tt_CoTaskMemAlloc((size_t)sz);
+        if (!buf) {
+            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+            return E_OUTOFMEMORY;
+        }
+        auto rd = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
+        uint64_t got_tot = 0;
+        while (got_tot < (uint64_t)sz) {
+            DWORD chunk = 0;
+            if (!rd(h, buf + got_tot, (DWORD)((uint64_t)sz - got_tot), &chunk, nullptr)) {
+                HRESULT hr = last_error_hr();
+                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+                tt_CoTaskMemFree(buf);
+                return hr;
+            }
+            if (!chunk) {
+                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+                tt_CoTaskMemFree(buf);
+                return (HRESULT)0x80070026u; /* HRESULT_FROM_WIN32(ERROR_HANDLE_EOF) */
+            }
+            got_tot += chunk;
+        }
+        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+        *pBuffer = buf;
+        *pLength = got_tot;
+        return S_OK;
     }
     HRESULT WINAPI SetReplyFileName(LPCWSTR filename) override
     {
         std::u16string f;
-        if (filename && !probe_u16(filename, f)) return E_INVALIDARG;
-        tt::ScopedLock l(data_->mu);
-        data_->reply_file = std::move(f);
+        if (filename) {
+            if (!probe_u16(filename, f)) return E_INVALIDARG;
+            if (!f.empty() && !full_path(f)) return E_INVALIDARG;
+        }
+        {
+            tt::ScopedLock l(data_->mu);
+            if (data_->type != 2 /* BG_JOB_TYPE_UPLOAD_REPLY */) return E_NOTIMPL;
+            if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
+            data_->reply_file = std::move(f);
+            data_->reply_auto = false;
+        }
+        bits_persist_job_data(*data_);
         return S_OK;
     }
     HRESULT WINAPI GetReplyFileName(LPWSTR *pFilename) override
@@ -1140,12 +1531,15 @@ public:
     {
         std::u16string o, n;
         if (!probe_u16(OldPrefix, o) || !probe_u16(NewPrefix, n)) return E_INVALIDARG;
-        tt::ScopedLock l(data_->mu);
-        if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
-        for (auto &f : data_->files) {
-            if (f->remote_url.size() >= o.size() && f->remote_url.compare(0, o.size(), o) == 0)
-                f->remote_url = n + f->remote_url.substr(o.size());
+        {
+            tt::ScopedLock l(data_->mu);
+            if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
+            for (auto &f : data_->files) {
+                if (f->remote_url.size() >= o.size() && f->remote_url.compare(0, o.size(), o) == 0)
+                    f->remote_url = n + f->remote_url.substr(o.size());
+            }
         }
+        bits_persist_job_data(*data_);
         return S_OK;
     }
     HRESULT WINAPI AddFileWithRanges(LPCWSTR RemoteUrl, LPCWSTR LocalName, DWORD RangeCount, BG_FILE_RANGE_ *Ranges) override
@@ -1343,6 +1737,13 @@ static std::u16string http_header(void *request, DWORD query)
     DWORD n = sizeof buf;
     return winhttp().QueryHeaders(request, query, nullptr, buf, &n, nullptr) ? std::u16string((const char16_t *)buf, n / sizeof(WCHAR)) : std::u16string();
 }
+static std::u16string http_custom_header(void *request, const char16_t *name)
+{
+    WCHAR buf[512];
+    DWORD n = sizeof buf;
+    return winhttp().QueryHeaders(request, 65535u /* WINHTTP_QUERY_CUSTOM */, (LPCWSTR)name, buf, &n, nullptr)
+               ? std::u16string((const char16_t *)buf, n / sizeof(WCHAR)) : std::u16string();
+}
 static bool take_number(std::u16string_view &s, uint64_t *out)
 {
     size_t n = 0;
@@ -1404,8 +1805,9 @@ static bool answer_challenge(JobData &job, void *request, const std::u16string &
     return false;
 }
 
-/* sends a GET with the headers in extra and waits for the answer's */
-static TransferError http_get(Transfer &t, const std::u16string &url, const std::u16string &extra, Request &r, DWORD *status)
+/* sends an HTTP request with optional body and extra headers, waits for response headers */
+static TransferError http_request(Transfer &t, const char16_t *verb, const std::u16string &url, const std::u16string &extra,
+                                  const void *body, DWORD body_len, Request &r, DWORD *status)
 {
     const WinHttp &w = winhttp();
     tt_url_components<WCHAR> u;
@@ -1416,7 +1818,7 @@ static TransferError http_get(Transfer &t, const std::u16string &url, const std:
     path = path.substr(0, path.find(u'#'));
     if (t.connection) w.CloseHandle(t.connection);
     t.connection = w.Connect(t.session, (LPCWSTR)host.c_str(), u.nPort, 0);
-    void *h = t.connection ? w.OpenRequest(t.connection, (LPCWSTR)u"GET", (LPCWSTR)path.c_str(), nullptr, nullptr, nullptr,
+    void *h = t.connection ? w.OpenRequest(t.connection, (LPCWSTR)verb, (LPCWSTR)path.c_str(), nullptr, nullptr, nullptr,
                                            u.nScheme == 2 /* https */ ? 0x00800000u /* WINHTTP_FLAG_SECURE */ : 0) : nullptr;
     if (!h) return http_error(t);
     {
@@ -1429,35 +1831,59 @@ static TransferError http_get(Transfer &t, const std::u16string &url, const std:
     DWORD answered = 0;
     do {
         DWORD n = sizeof *status;
-        if (!w.SendRequest(h, (LPCWSTR)headers.c_str(), (DWORD)headers.size(), nullptr, 0, 0, 0) || !w.ReceiveResponse(h, nullptr) ||
+        if (!w.SendRequest(h, (LPCWSTR)headers.c_str(), (DWORD)headers.size(), (void *)body, body_len, body_len, 0) || !w.ReceiveResponse(h, nullptr) ||
             !w.QueryHeaders(h, 19u | 0x20000000u /* WINHTTP_QUERY_STATUS_CODE, FLAG_NUMBER */, nullptr, status, &n, nullptr)) return http_error(t);
     } while ((*status == 401 || *status == 407) && answer_challenge(t.job, h, origin, &answered));
     return {};
 }
+static TransferError http_get(Transfer &t, const std::u16string &url, const std::u16string &extra, Request &r, DWORD *status)
+{
+    return http_request(t, u"GET", url, extra, nullptr, 0, r, status);
+}
 
-/* the temporary file, next to where Complete will put it: the one there is when resume, else a new one */
-static HANDLE open_temp(JobData &job, FileData &f, const std::u16string &local, bool *resume)
+static HANDLE create_hidden_temp_beside(const std::u16string &target, std::u16string *out_path)
 {
     auto create = api<HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-    if (*resume) {
-        HANDLE h = create((LPCWSTR)f.tmp.c_str(), 0x40000000u /* GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
-        if (h != INVALID_HANDLE_VALUE) return h;
-        *resume = false;
-    }
-    delete_file(f.tmp);
+    size_t slash = target.find_last_of(u"\\/");
+    std::u16string dir = slash == std::u16string::npos ? std::u16string() : target.substr(0, slash + 1);
     for (int i = 0;; i++) {
         uint16_t rnd = 0;
         tt_getrandom_full(&rnd, sizeof rnd, 0);
         char name[16];
         snprintf(name, sizeof name, "BIT%04X.tmp", rnd);
-        std::u16string tmp = local.substr(0, local.find_last_of(u"\\/") + 1) + tt_utf8_to_u16(name);
-        HANDLE h = create((LPCWSTR)tmp.c_str(), 0x40000000u, 1, nullptr, 1 /* CREATE_NEW */, 2 /* FILE_ATTRIBUTE_HIDDEN */, nullptr);
+        std::u16string tmp = dir + tt_utf8_to_u16(name);
+        HANDLE h = create((LPCWSTR)tmp.c_str(), 0x40000000u /* GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, nullptr,
+                          1 /* CREATE_NEW */, 2 /* FILE_ATTRIBUTE_HIDDEN */, nullptr);
         bool taken = h == INVALID_HANDLE_VALUE && tt_get_last_error() == 80 /* ERROR_FILE_EXISTS */;
         if (taken && i < 1000) continue;
-        tt::ScopedLock l(job.mu);
-        f.tmp = h == INVALID_HANDLE_VALUE ? std::u16string() : tmp;
+        *out_path = h == INVALID_HANDLE_VALUE ? std::u16string() : std::move(tmp);
         return h;
     }
+}
+
+/* the temporary file, next to where Complete will put it: the one there is when resume, else a new one */
+static HANDLE open_temp(JobData &job, FileData &f, const std::u16string &local, bool *resume, uint64_t expected)
+{
+    auto create = api<HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+    if (*resume) {
+        HANDLE h = create((LPCWSTR)f.tmp.c_str(), 0x40000000u /* GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            LONGLONG sz = 0;
+            if (api<BOOL (WINAPI *)(HANDLE, LONGLONG *)>("kernel32", "GetFileSizeEx")(h, &sz) && sz >= 0 && (uint64_t)sz >= expected)
+                return h;
+            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+        }
+        *resume = false;
+    }
+    delete_file(f.tmp);
+    std::u16string tmp;
+    HANDLE h = create_hidden_temp_beside(local, &tmp);
+    {
+        tt::ScopedLock l(job.mu);
+        f.tmp = tmp;
+    }
+    if (h != INVALID_HANDLE_VALUE) bits_persist_job_data(job);
+    return h;
 }
 
 static TransferError copy_body(Transfer &t, FileData &f, HANDLE file, void *request, uint64_t length, uint64_t *done)
@@ -1490,7 +1916,7 @@ static TransferError transfer_http(Transfer &t, FileData &f, const std::u16strin
     const bool strong = !f.etag.empty() && f.etag[0] == u'"';
     uint64_t done = f.bytes_transferred;
     bool resume = !ranged && !f.tmp.empty() && done && done < f.bytes_total && (strong || !f.date.empty());
-    HANDLE file = open_temp(t.job, f, local, &resume);
+    HANDLE file = open_temp(t.job, f, local, &resume, done);
     if (file == INVALID_HANDLE_VALUE) return local_error();
     struct Closer { HANDLE h; ~Closer() { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h); } } closer{ file };
     auto set_done = [&](uint64_t n) {
@@ -1560,12 +1986,260 @@ static TransferError transfer_http(Transfer &t, FileData &f, const std::u16strin
                 f.bytes_total = sum;
             }
         }
+        bits_persist_job_data(t.job);
         e = copy_body(t, f, file, r.h, length, &done);
         if (e.code != S_OK) return e;
         i++;
     }
     if (!api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEndOfFile")(file)) return local_error();   /* (a longer part of an older version) */
     if (DWORD e = tt_handle_close_error(file)) { tt_set_last_error(e); return local_error(); }
+    return {};
+}
+
+static TransferError bits_upload_error(void *req, DWORD status)
+{
+    std::u16string ec = http_custom_header(req, u"BITS-Error-Code");
+    if (!ec.empty()) {
+        std::string u8 = tt_u16_to_utf8(ec);
+        char *ep = nullptr;
+        unsigned long v = strtoul(u8.c_str(), &ep, 16);
+        if (ep && ep != u8.c_str()) return remote_error((HRESULT)v, status >= 500);
+    }
+    if (status == 405 || status == 501) return remote_error(BG_E_INSUFFICIENT_HTTP_SUPPORT_);
+    return remote_error(BG_E_HTTP_ERROR_0_ + (HRESULT)(status & 0xFFFFu), status >= 500 || status == 408);
+}
+
+static std::u16string resolve_reply_url(const std::u16string &base, const std::u16string &rel)
+{
+    if (is_http(rel)) return rel;
+    tt_url_components<WCHAR> u;
+    if (!crack_url((LPCWSTR)base.c_str(), &u)) return rel;
+    std::u16string out = u.nScheme == 2 ? u"https://" : u"http://";
+    out.append((const char16_t *)u.lpszHostName, u.dwHostNameLength);
+    if ((u.nScheme == 1 && u.nPort != 80) || (u.nScheme == 2 && u.nPort != 443))
+        out += u":" + tt_utf8_to_u16(std::to_string(u.nPort));
+    if (!rel.empty() && rel[0] == u'/') {
+        out += rel;
+    } else {
+        std::u16string p((const char16_t *)u.lpszUrlPath, u.dwUrlPathLength);
+        size_t sl = p.find_last_of(u'/');
+        out += (sl == std::u16string::npos ? u"/" : p.substr(0, sl + 1)) + rel;
+    }
+    return out;
+}
+
+static TransferError receive_upload_reply(Transfer &t, const std::u16string &base_url, const std::u16string &local, void *close_req)
+{
+    std::u16string reply_url = http_custom_header(close_req, u"BITS-Reply-URL");
+    std::u16string target_dir;
+    {
+        tt::ScopedLock l(t.job.mu);
+        target_dir = !t.job.reply_file.empty() ? t.job.reply_file : local;
+    }
+    std::u16string reply_tmp;
+    HANDLE rf = create_hidden_temp_beside(target_dir, &reply_tmp);
+    if (rf == INVALID_HANDLE_VALUE) return local_error();
+    struct Closer {
+        HANDLE h;
+        void close_now() {
+            if (h != INVALID_HANDLE_VALUE) {
+                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+                h = INVALID_HANDLE_VALUE;
+            }
+        }
+        ~Closer() { close_now(); }
+    } closer{ rf };
+    auto write = api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
+
+    auto copy_reply_from = [&](void *req, uint64_t expected) -> TransferError {
+        {
+            tt::ScopedLock l(t.job.mu);
+            t.job.reply_bytes_total = expected;
+            t.job.reply_bytes_transferred = 0;
+        }
+        std::vector<BYTE> buf(65536);
+        uint64_t got_tot = 0;
+        while (expected == BG_SIZE_UNKNOWN_ || got_tot < expected) {
+            DWORD want = expected == BG_SIZE_UNKNOWN_ ? (DWORD)buf.size() : (DWORD)std::min<uint64_t>(expected - got_tot, buf.size());
+            DWORD n = 0, put = 0;
+            if (!winhttp().ReadData(req, buf.data(), want, &n)) return http_error(t);
+            if (!n) {
+                if (expected != BG_SIZE_UNKNOWN_)
+                    return remote_error((HRESULT)0x80072EFE, true);
+                break;
+            }
+            if (!write(rf, buf.data(), n, &put, nullptr)) return local_error();
+            if (put != n) return { (HRESULT)0x80070070, BG_ERROR_CONTEXT_LOCAL_FILE_, false };
+            got_tot += n;
+            tt::ScopedLock l(t.job.mu);
+            t.job.reply_bytes_transferred = got_tot;
+            t.job.stuck_since = 0;
+            if (t.job.run != t.run) return { S_FALSE };
+        }
+        return {};
+    };
+
+    TransferError e;
+    if (!reply_url.empty()) {
+        Request rr(t.job);
+        DWORD st = 0;
+        e = http_get(t, resolve_reply_url(base_url, reply_url), {}, rr, &st);
+        if (e.code == S_OK && st != 200) e = remote_error(BG_E_HTTP_ERROR_0_ + (HRESULT)(st & 0xFFFFu), st >= 500);
+        if (e.code == S_OK) {
+            uint64_t cl = BG_SIZE_UNKNOWN_;
+            std::u16string cl_s = http_header(rr.h, 5 /* WINHTTP_QUERY_CONTENT_LENGTH */);
+            std::u16string_view sv = cl_s;
+            if (!take_number(sv, &cl) || !sv.empty()) cl = BG_SIZE_UNKNOWN_;
+            e = copy_reply_from(rr.h, cl);
+        }
+    } else {
+        uint64_t cl = 0;
+        std::u16string cl_s = http_header(close_req, 5 /* WINHTTP_QUERY_CONTENT_LENGTH */);
+        std::u16string_view sv = cl_s;
+        if (!cl_s.empty() && take_number(sv, &cl) && sv.empty() && cl > 0)
+            e = copy_reply_from(close_req, cl);
+        else if (cl_s.empty())
+            e = copy_reply_from(close_req, BG_SIZE_UNKNOWN_);
+    }
+    if (e.code != S_OK) { closer.close_now(); delete_file(reply_tmp); return e; }
+    if (DWORD ce = tt_handle_close_error(rf)) { closer.close_now(); delete_file(reply_tmp); tt_set_last_error(ce); return local_error(); }
+    closer.close_now();
+    std::u16string old_reply_tmp;
+    {
+        tt::ScopedLock l(t.job.mu);
+        if (!t.job.reply_tmp.empty() && t.job.reply_tmp != reply_tmp) old_reply_tmp = std::move(t.job.reply_tmp);
+        t.job.reply_tmp = reply_tmp;
+        if (t.job.reply_file.empty()) {
+            t.job.reply_file = reply_tmp;
+            t.job.reply_auto = true;
+        }
+        t.job.reply_bytes_total = t.job.reply_bytes_transferred;
+        t.job.reply_ready = true;
+    }
+    if (!old_reply_tmp.empty()) delete_file(old_reply_tmp);
+    return {};
+}
+
+static bool bits_sid_valid(const std::u16string &s)
+{
+    if (s.empty() || s.size() > 1024) return false;
+    for (char16_t c : s)
+        if (c < 0x20 || c == 0x7F) return false;
+    return true;
+}
+
+static TransferError transfer_upload(Transfer &t, FileData &f, const std::u16string &url, const std::u16string &local)
+{
+    auto create = api<HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+    auto seek = api<BOOL (WINAPI *)(HANDLE, LONGLONG, LONGLONG *, DWORD)>("kernel32", "SetFilePointerEx");
+    auto rd = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
+    HANDLE src = create((LPCWSTR)local.c_str(), 0x80000000u /* GENERIC_READ */, 5 /* FILE_SHARE_READ | DELETE */,
+                        nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+    if (src == INVALID_HANDLE_VALUE) return local_error();
+    struct Closer { HANDLE h; ~Closer() { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h); } } closer{ src };
+    LONGLONG fsz = 0;
+    if (!api<BOOL (WINAPI *)(HANDLE, LONGLONG *)>("kernel32", "GetFileSizeEx")(src, &fsz) || fsz < 0) return local_error();
+    const uint64_t total = (uint64_t)fsz;
+
+    std::u16string sid;
+    uint64_t sent = 0;
+    {
+        tt::ScopedLock l(t.job.mu);
+        f.bytes_total = total;
+        sid = bits_sid_valid(f.upload_session_id) ? f.upload_session_id : std::u16string();
+        sent = sid.empty() ? 0 : std::min(f.bytes_transferred, total);
+    }
+
+    /* Step 1: Create-Session */
+    if (sid.empty()) {
+        Request r(t.job);
+        DWORD st = 0;
+        std::u16string hdrs = u"BITS-Packet-Type: Create-Session\r\n"
+                              u"BITS-Supported-Protocols: {7df0354d-249b-430f-820d-3d2a9bef4931}\r\n";
+        TransferError e = http_request(t, u"BITS_POST", url, hdrs, nullptr, 0, r, &st);
+        if (e.code != S_OK) return e;
+        if (st != 200 && st != 201) return bits_upload_error(r.h, st);
+        std::u16string ptype = http_custom_header(r.h, u"BITS-Packet-Type");
+        sid = http_custom_header(r.h, u"BITS-Session-Id");
+        if (!tt_u16_ascii_ieq(ptype, "Ack") || sid.empty())
+            return remote_error(BG_E_INSUFFICIENT_HTTP_SUPPORT_);
+        if (!bits_sid_valid(sid))
+            return remote_error(BG_E_INVALID_SERVER_RESPONSE_);
+        {
+            tt::ScopedLock l(t.job.mu);
+            if (t.job.run != t.run) return { S_FALSE };
+            t.job.state = BG_JOB_STATE_TRANSFERRING_;
+            f.upload_session_id = sid;
+            f.bytes_transferred = 0;
+        }
+        bits_persist_job_data(t.job);
+    }
+
+    /* Step 2: Fragment loop */
+    std::vector<BYTE> buf(65536);
+    int stalled = 0;
+    while (sent < total) {
+        if (!seek(src, (LONGLONG)sent, nullptr, 0 /* FILE_BEGIN */)) return local_error();
+        DWORD want = (DWORD)std::min<uint64_t>(total - sent, buf.size());
+        DWORD got = 0;
+        if (!rd(src, buf.data(), want, &got, nullptr) || !got) return local_error();
+        std::u16string hdrs = u"BITS-Packet-Type: Fragment\r\n"
+                              u"BITS-Session-Id: " + sid + u"\r\n"
+                              u"Content-Range: bytes " + tt_utf8_to_u16(std::to_string(sent)) + u"-" +
+                              tt_utf8_to_u16(std::to_string(sent + got - 1)) + u"/" +
+                              tt_utf8_to_u16(std::to_string(total)) + u"\r\n";
+        Request r(t.job);
+        DWORD st = 0;
+        TransferError e = http_request(t, u"BITS_POST", url, hdrs, buf.data(), got, r, &st);
+        if (e.code != S_OK) return e;
+        if (st != 200 && st != 201) return bits_upload_error(r.h, st);
+        std::u16string ptype = http_custom_header(r.h, u"BITS-Packet-Type");
+        if (!tt_u16_ascii_ieq(ptype, "Ack")) return remote_error(BG_E_INVALID_SERVER_RESPONSE_);
+        uint64_t next_off = sent + got;
+        std::u16string rcr = http_custom_header(r.h, u"BITS-Received-Content-Range");
+        if (!rcr.empty()) {
+            std::u16string_view sv = rcr;
+            uint64_t parsed = 0;
+            if (take_number(sv, &parsed) && sv.empty() && parsed <= total) next_off = parsed;
+        }
+        if (next_off <= sent) {
+            if (++stalled >= 3) return remote_error(BG_E_INVALID_SERVER_RESPONSE_);
+        } else {
+            stalled = 0;
+        }
+        sent = next_off;
+        {
+            tt::ScopedLock l(t.job.mu);
+            t.job.state = BG_JOB_STATE_TRANSFERRING_;
+            f.bytes_transferred = sent;
+            t.job.stuck_since = 0;
+            if (t.job.run != t.run) return { S_FALSE };
+            if (t.end && tt_monotonic_100ns() >= t.end) return remote_error(BG_E_MAXDOWNLOAD_TIMEOUT_);
+        }
+    }
+
+    /* Step 3: Close-Session */
+    {
+        Request r(t.job);
+        DWORD st = 0;
+        std::u16string hdrs = u"BITS-Packet-Type: Close-Session\r\nBITS-Session-Id: " + sid + u"\r\n";
+        TransferError e = http_request(t, u"BITS_POST", url, hdrs, nullptr, 0, r, &st);
+        if (e.code != S_OK) return e;
+        if (st != 200 && st != 201) return bits_upload_error(r.h, st);
+        std::u16string ptype = http_custom_header(r.h, u"BITS-Packet-Type");
+        if (!tt_u16_ascii_ieq(ptype, "Ack")) return remote_error(BG_E_INVALID_SERVER_RESPONSE_);
+        if (t.job.type == 2 /* BG_JOB_TYPE_UPLOAD_REPLY */) {
+            e = receive_upload_reply(t, url, local, r.h);
+            if (e.code != S_OK) return e;
+        }
+    }
+    {
+        tt::ScopedLock l(t.job.mu);
+        f.upload_session_id.clear();
+        f.bytes_total = total;
+        f.bytes_transferred = total;
+        f.completed = TRUE;
+    }
     return {};
 }
 
@@ -1584,8 +2258,6 @@ static TransferError transfer_file(Transfer &t, FileData &f)
         proxy = t.job.proxy_list;
         bypass = t.job.proxy_bypass;
     }
-    /* shortcut: no uploads; a program that sends files with BITS is told so */
-    if (t.job.type != 0 /* BG_JOB_TYPE_DOWNLOAD */) return remote_error(BG_E_INSUFFICIENT_HTTP_SUPPORT_);
     uint64_t size = 0;
     if (is_http(url)) {
         if (!t.session) {
@@ -1597,6 +2269,8 @@ static TransferError transfer_file(Transfer &t, FileData &f)
         const uint64_t now = tt_monotonic_100ns();
         limit_ms = (int)std::min<uint64_t>((uint64_t)limit_ms, now < t.end ? (t.end - now) / 10000 + 1 : 1);
         winhttp().SetTimeouts(t.session, limit_ms, std::min(limit_ms, 60000), limit_ms, limit_ms);
+        if (t.job.type != 0 /* BG_JOB_TYPE_DOWNLOAD */)
+            return transfer_upload(t, f, url, local);
         TransferError e = transfer_http(t, f, url, local, dynamic);
         if (e.code != S_OK) return e;
         tt::ScopedLock l(t.job.mu);
@@ -1604,10 +2278,11 @@ static TransferError transfer_file(Transfer &t, FileData &f)
         f.completed = TRUE;
         return {};
     }
+    if (t.job.type != 0 /* BG_JOB_TYPE_DOWNLOAD */) return remote_error(BG_E_PROTOCOL_NOT_AVAILABLE_);
     std::u16string src;
     if (!tt_file_url_to_win_path(url, &src) || src.empty()) return remote_error(BG_E_PROTOCOL_NOT_AVAILABLE_);
     bool resume = false;
-    HANDLE file = open_temp(t.job, f, local, &resume);
+    HANDLE file = open_temp(t.job, f, local, &resume, 0);
     if (file == INVALID_HANDLE_VALUE) return local_error();
     api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(file);
     if (!tt_copy_file_over((LPCWSTR)src.c_str(), (LPCWSTR)f.tmp.c_str(), FALSE))
@@ -1747,6 +2422,7 @@ static void run_job(const std::shared_ptr<JobData> &job)
                     job->error_file = f;
                     break;
                 }
+                bits_persist_job_data(*job);
             }
         }
         {
@@ -1768,6 +2444,7 @@ static void run_job(const std::shared_ptr<JobData> &job)
             }
             if (!e.transient) job->worker = false;   /* before the callback, which may end this thread */
         }
+        bits_persist_job_data(*job);
         if (!e.transient) { notify_end(job, run); return; }
         api<BOOL (WINAPI *)(volatile void *, void *, SIZE_T, DWORD)>("kernel32", "WaitOnAddress")(&job->run, &run, sizeof run, (DWORD)wait_ms);
         tt::ScopedLock l(job->mu);
@@ -1801,6 +2478,7 @@ static HRESULT start_job(const std::shared_ptr<JobData> &job)
         fresh = !std::exchange(job->worker, true);
     }
     transfer_stopped(*job, request);
+    bits_persist_job_data(*job, true);
     if (!fresh) return S_OK;   /* the job's thread goes on with it */
     if (now) { run_job(job); return S_OK; }
     auto *arg = new (std::nothrow) std::shared_ptr<JobData>(job);
@@ -1894,15 +2572,54 @@ public:
     }
 };
 
+static void bits_copy_loaded_locked(JobData &dst, JobData &src)
+{
+    dst.owner_pid = src.owner_pid;
+    dst.type = src.type;
+    dst.state = src.state;
+    dst.priority = src.priority;
+    dst.notify_flags = src.notify_flags;
+    dst.min_retry_delay = src.min_retry_delay;
+    dst.no_progress_timeout = src.no_progress_timeout;
+    dst.proxy_usage = src.proxy_usage;
+    dst.acl_flags = src.acl_flags;
+    dst.peer_caching_flags = src.peer_caching_flags;
+    dst.max_download_time = src.max_download_time;
+    dst.cost_flags = src.cost_flags;
+    dst.notification_clsid = src.notification_clsid;
+    dst.dynamic_content = src.dynamic_content;
+    dst.high_performance = src.high_performance;
+    dst.max_download_size = src.max_download_size;
+    dst.use_stored_credentials = src.use_stored_credentials;
+    dst.min_notification_interval_ms = src.min_notification_interval_ms;
+    dst.on_demand_mode = src.on_demand_mode;
+    dst.display_name = std::move(src.display_name);
+    dst.description = std::move(src.description);
+    dst.proxy_list = std::move(src.proxy_list);
+    dst.proxy_bypass = std::move(src.proxy_bypass);
+    dst.notify_prog = std::move(src.notify_prog);
+    dst.notify_params = std::move(src.notify_params);
+    dst.reply_file = std::move(src.reply_file);
+    dst.reply_tmp = std::move(src.reply_tmp);
+    dst.reply_bytes_total = src.reply_bytes_total;
+    dst.reply_bytes_transferred = src.reply_bytes_transferred;
+    dst.reply_ready = src.reply_ready;
+    dst.reply_auto = src.reply_auto;
+    dst.times = src.times;
+    dst.files = std::move(src.files);
+    dst.error = src.error;
+    dst.error_file = std::move(src.error_file);
+    dst.error_count = src.error_count;
+}
+
 static std::vector<std::shared_ptr<JobData>> snapshot_all_jobs()
 {
     std::vector<std::shared_ptr<JobData>> snap;
-    {
-        tt::ScopedLock l(g_jobs_lock);
-        snap = g_jobs;
-    }
-    /* Include jobs created in other processes within the same prefix (qmgr:test_globalness). */
+    std::vector<std::pair<GUID, std::shared_ptr<JobData>>> adopt_candidates;
+    const uint32_t my_pid = (uint32_t)getpid();
+    /* Include jobs created in other processes within the same prefix (qmgr:test_globalness, BITS-1). */
     std::string dir = bits_store_dir();
+    std::vector<GUID> disk_ids;
     if (!dir.empty()) {
         DIR *d = opendir(dir.c_str());
         if (d) {
@@ -1911,44 +2628,94 @@ static std::vector<std::shared_ptr<JobData>> snapshot_all_jobs()
                 if (fn.size() != 40 || fn.compare(36, 4, ".job") != 0) continue;
                 GUID id{};
                 if (!tt_guid_parse_a(fn.c_str(), 36, &id, TT_GUID_BARE_ONLY)) continue;
-                bool known = false;
-                for (const auto &j : snap) if (j->id == id) { known = true; break; }
-                if (known) continue;
-                std::string full = dir + "/" + fn;
-                int fd = open(full.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-                if (fd < 0) continue;
-                struct stat st{};
-                if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-                    close(fd);
+                disk_ids.push_back(id);
+                std::shared_ptr<JobData> existing;
+                {
+                    tt::ScopedLock l(g_jobs_lock);
+                    for (const auto &j : g_jobs) if (j->id == id) { existing = j; break; }
+                }
+                if (existing) {
+                    bool foreign = false;
+                    {
+                        tt::ScopedLock l(existing->mu);
+                        foreign = !existing->worker && existing->owner_pid != my_pid;
+                    }
+                    if (!foreign) continue;
+                    JobData loaded;
+                    bool owner_dead = false;
+                    if (!bits_read_job_file(dir + "/" + fn, id, loaded, &owner_dead)) continue;
+                    bool want_adopt = false;
+                    {
+                        tt::ScopedLock l(existing->mu);
+                        if (!existing->worker && existing->owner_pid != my_pid && !is_terminal(existing->state)) {
+                            bits_copy_loaded_locked(*existing, loaded);
+                            if (owner_dead && (existing->state <= BG_JOB_STATE_TRANSFERRING_ || existing->state == BG_JOB_STATE_TRANSIENT_ERROR_))
+                                want_adopt = true;
+                        }
+                    }
+                    if (want_adopt) adopt_candidates.push_back({ id, existing });
                     continue;
                 }
-                char buf[4096];
-                ssize_t nr = tt_read_some_fd(fd, buf, sizeof(buf) - 1);
-                close(fd);
-                if (nr <= 0) continue;
-                buf[nr] = 0;
-                std::string content(buf, (size_t)nr);
-                size_t nl = content.find('\n');
-                DWORD ty = 0;
-                std::string nm;
-                if (nl != std::string::npos) {
-                    std::string ty_s = content.substr(0, nl);
-                    char *ep = nullptr;
-                    unsigned long v = strtoul(ty_s.c_str(), &ep, 10);
-                    if (ty_s.empty() || !ep || *ep != '\0' || v > 2ul) continue;
-                    ty = (DWORD)v;
-                    nm = content.substr(nl + 1);
-                } else {
-                    nm = content;
-                }
                 auto jd = std::make_shared<JobData>();
-                jd->id = id;
-                jd->type = ty;
-                jd->display_name = tt_utf8_to_u16(nm);
-                snap.push_back(std::move(jd));
+                bool owner_dead = false;
+                if (!bits_read_job_file(dir + "/" + fn, id, *jd, &owner_dead)) continue;
+                bool want_adopt = owner_dead && (jd->state <= BG_JOB_STATE_TRANSFERRING_ || jd->state == BG_JOB_STATE_TRANSIENT_ERROR_);
+                std::shared_ptr<JobData> target = jd;
+                {
+                    tt::ScopedLock l(g_jobs_lock);
+                    bool dup = false;
+                    for (const auto &j : g_jobs) if (j->id == id) { target = j; dup = true; break; }
+                    if (!dup) g_jobs.push_back(jd);
+                }
+                if (want_adopt) adopt_candidates.push_back({ id, target });
             }
             closedir(d);
         }
+    }
+    /* Cross-process serialized adoption: claim owner_pid on disk under flock before starting worker */
+    for (const auto &cand : adopt_candidates) {
+        const GUID &id = cand.first;
+        const std::shared_ptr<JobData> &jd = cand.second;
+        std::string full = dir + "/" + tt_guid_format_a(id, false, false) + ".job";
+        bool adopted = false;
+        {
+            tt::ScopedFlockFd fl;
+            if (!bits_lock_store(dir, fl)) continue;
+            JobData fresh;
+            bool owner_dead = false;
+            if (!bits_read_job_file(full, id, fresh, &owner_dead)) continue;
+            if (!owner_dead || !(fresh.state <= BG_JOB_STATE_TRANSFERRING_ || fresh.state == BG_JOB_STATE_TRANSIENT_ERROR_)) {
+                tt::ScopedLock l(jd->mu);
+                if (!jd->worker && jd->owner_pid != my_pid && !is_terminal(jd->state))
+                    bits_copy_loaded_locked(*jd, fresh);
+                continue;
+            }
+            fresh.owner_pid = my_pid;
+            fresh.state = BG_JOB_STATE_QUEUED_;
+            std::vector<uint8_t> buf;
+            bits_serialize_job_locked(fresh, buf);
+            bits_write_job_file_locked(dir, id, buf);
+            tt::ScopedLock l(jd->mu);
+            if (!jd->worker && !is_terminal(jd->state)) {
+                bits_copy_loaded_locked(*jd, fresh);
+                jd->state = BG_JOB_STATE_SUSPENDED_;
+                adopted = true;
+            }
+        }
+        if (adopted) start_job(jd);
+    }
+    {
+        tt::ScopedLock l(g_jobs_lock);
+        /* Drop foreign cached jobs whose .job file was removed by another process */
+        if (!dir.empty()) {
+            std::erase_if(g_jobs, [&](const std::shared_ptr<JobData> &j) {
+                tt::ScopedLock jl(j->mu);
+                if (j->worker || j->owner_pid == my_pid) return false;
+                for (const auto &did : disk_ids) if (did == j->id) return false;
+                return true;
+            });
+        }
+        snap = g_jobs;
     }
     return snap;
 }
@@ -1991,7 +2758,7 @@ public:
             tt::ScopedLock l(g_jobs_lock);
             g_jobs.push_back(jd);
         }
-        bits_persist_job(jd->id, Type, name);
+        bits_persist_job_data(*jd, true);
         *pJobId = jd->id;
         *ppJob = job;
         return S_OK;
@@ -2095,6 +2862,7 @@ static WINAPI void tt_qmgr_ServiceMain(DWORD argc, LPWSTR *argv)
     }
     __atomic_store_n(&tt_qmgr::g_stop_event, ev, __ATOMIC_RELEASE);
     tt_qmgr::report_status(4 /* SERVICE_RUNNING */, 0, 0);
+    (void)tt_qmgr::snapshot_all_jobs();
 
     if (wait_one) wait_one(ev, 0xFFFFFFFFu /* INFINITE */);
 
