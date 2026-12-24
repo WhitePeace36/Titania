@@ -743,6 +743,10 @@ static void test_errors(void)
     HANDLE f = CreateFileA("Z:\\proc\\self\\mem", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
     LARGE_INTEGER at, now, none = { { 0 } };
     DWORD n = 77;
+    /* a gap of its own: the one there used to be lay behind ICU's data, which a start does not open any more (R2) */
+    BYTE *own = VirtualAlloc(NULL, 0x30000, MEM_RESERVE, PAGE_NOACCESS);
+    VirtualFree(own, 0, MEM_RELEASE);
+    CHECK(own && VirtualAlloc(own, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == own, "memory before a gap");
     at.QuadPart = (LONGLONG)last_page_before_a_gap();
     CHECK(f != INVALID_HANDLE_VALUE && SetFilePointerEx(f, at, NULL, FILE_BEGIN), "/proc/self/mem");
     CHECK(ReadFile(f, buf, 4096, &n, NULL) && n == 4096, "the part that is there: %lu bytes", n);
@@ -761,6 +765,7 @@ static void test_errors(void)
     SetLastError(0);
     CHECK(!GetOverlappedResult(f, &ov, &n, FALSE) && GetLastError() == ERROR_IO_DEVICE, "its result: Internal %lx", (DWORD)status_of(&ov));
     CloseHandle(f);
+    VirtualFree(own, 0, MEM_RELEASE);
 }
 static void test_half(const char *dir)
 {
