@@ -8096,6 +8096,8 @@ public:
         snap = buf_;
         pthread_mutex_unlock(&mu_);
 
+        if (options == 2)
+            return tt_save_file(reinterpret_cast<const WCHAR *>(path.c_str()), snap.data(), snap.size(), 0) ? AD_ERR_WRITEFILE_ : S_OK;
         typedef HANDLE (WINAPI *fn_create)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
         typedef BOOL (WINAPI *fn_write)(HANDLE, const void *, DWORD, DWORD *, void *);
         typedef BOOL (WINAPI *fn_close)(HANDLE);
@@ -8103,9 +8105,8 @@ public:
         auto write_f = lookup_fn<fn_write>("kernel32", "WriteFile");
         auto close_f = lookup_fn<fn_close>("kernel32", "CloseHandle");
         if (!create_f || !write_f || !close_f) return AD_ERR_WRITEFILE_;
-        DWORD disp = (options == 2) ? 2u /* CREATE_ALWAYS */ : 1u /* CREATE_NEW */;
         HANDLE h = create_f(reinterpret_cast<const WCHAR *>(path.c_str()), 0x40000000u /* GENERIC_WRITE */,
-                            0, nullptr, disp, 0x80u, nullptr);
+                            0, nullptr, 1u /* CREATE_NEW */, 0x80u, nullptr);
         if (h == (HANDLE)(intptr_t)-1) return AD_ERR_WRITEFILE_;
         size_t off = 0;
         BOOL ok = TRUE;

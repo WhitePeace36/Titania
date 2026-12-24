@@ -21,6 +21,7 @@
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
+#include "util/file_save.h"
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -338,25 +339,7 @@ static bool read_win_file(LPCWSTR path, std::string &out, size_t max_bytes)
 
 static bool write_win_file(LPCWSTR path, const void *data, size_t len)
 {
-    static void *cf_s, *wf_s, *ch_s;
-    auto cf = shdoc_fn<createfilew_fn>(&cf_s, "kernel32", "CreateFileW");
-    auto wf = shdoc_fn<writefile_fn>(&wf_s, "kernel32", "WriteFile");
-    auto ch = shdoc_fn<closehandle_fn>(&ch_s, "kernel32", "CloseHandle");
-    if (!cf || !wf || !ch) return false;
-    HANDLE h = cf(path, 0x40000000u /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
-    if (!h || h == INVALID_HANDLE_VALUE) return false;
-    bool ok = true;
-    const BYTE *p = (const BYTE *)data;
-    size_t rem = len;
-    while (rem > 0) {
-        DWORD chunk = rem > 65536 ? 65536 : (DWORD)rem;
-        DWORD wrote = 0;
-        if (!wf(h, p, chunk, &wrote, nullptr) || wrote == 0) { ok = false; break; }
-        p += wrote;
-        rem -= wrote;
-    }
-    ch(h);
-    return ok;
+    return !tt_save_file(path, data, len, 0);
 }
 
 static std::string to_lower_ascii(const std::string &s) { return tt_ascii_lower_str(s); }

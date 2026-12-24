@@ -21,6 +21,7 @@
 #include "com_server.h"
 #include "util/com_alloc.h"
 #include "util/file_url.h"
+#include "util/file_save.h"
 #include <openssl/evp.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -124,25 +125,7 @@ static bool read_file_bytes_w(const WCHAR *path, std::vector<uint8_t> &out)
 
 static bool write_file_bytes_w(const WCHAR *path, const uint8_t *data, size_t len)
 {
-    using cf_t = HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    using wf_t = BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *);
-    using ch_t = BOOL (WINAPI *)(HANDLE);
-    auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    auto wf = (wf_t)tt_builtin_lookup("kernel32", "WriteFile");
-    auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    if (!cf || !wf || !ch) return false;
-    HANDLE h = cf(path, 0x40000000u /* GENERIC_WRITE */, 0, nullptr,
-                  2u /* CREATE_ALWAYS */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
-    if (h == (HANDLE)(intptr_t)-1 || !h) return false;
-    size_t off = 0;
-    while (off < len) {
-        DWORD chunk = (DWORD)std::min<size_t>(len - off, 1u << 20);
-        DWORD put = 0;
-        if (!wf(h, data + off, chunk, &put, nullptr) || put == 0) { ch(h); return false; }
-        off += put;
-    }
-    ch(h);
-    return true;
+    return !tt_save_file(path, data, len, 0);
 }
 
 static bool read_file_bytes_a(const char *path, std::vector<uint8_t> &out)

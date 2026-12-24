@@ -30,6 +30,7 @@
 #include "com_server.h"
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
+#include "util/file_save.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -19696,32 +19697,8 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             std::u16string xml;
             { tt::ScopedLock l(g_xml_dom_mu); if (outer->root_) xml = outer->root_->serialize_xml_locked(); }
             std::string utf8 = tt_u16_to_utf8(xml);
-            auto cf = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-            auto wf = lookup_api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
-            auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-            HRESULT res_hr = E_FAIL;
-            if (cf && wf && ch) {
-                HANDLE h = cf((const WCHAR *)path.c_str(), 0x40000000u /* GENERIC_WRITE */, 1u, nullptr, 2u /* CREATE_ALWAYS */, 0x80u, nullptr);
-                if (h && h != (HANDLE)(intptr_t)-1) {
-                    BOOL ok = TRUE;
-                    size_t off = 0;
-                    while (off < utf8.size()) {
-                        DWORD chunk = (DWORD)std::min<size_t>(utf8.size() - off, 0x40000000u);
-                        DWORD written = 0;
-                        if (!wf(h, utf8.data() + off, chunk, &written, nullptr) || written == 0) {
-                            ok = FALSE;
-                            break;
-                        }
-                        off += written;
-                    }
-                    DWORD err = ok ? 0 : tt_get_last_error();
-                    ch(h);
-                    res_hr = ok ? S_OK : pm_hr_from_win32(err ? err : 5);
-                } else {
-                    DWORD err = tt_get_last_error();
-                    res_hr = pm_hr_from_win32(err ? err : 5);
-                }
-            }
+            const DWORD err = tt_save_file((const WCHAR *)path.c_str(), utf8.data(), utf8.size(), 1 /* FILE_SHARE_READ */);
+            const HRESULT res_hr = err ? pm_hr_from_win32(err) : S_OK;
             *o = new (std::nothrow) CompletedAsyncAction(res_hr);
             return *o ? S_OK : E_OUTOFMEMORY;
         }

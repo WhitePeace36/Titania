@@ -14,6 +14,7 @@
 #include "com_server.h"
 #include "com_moniker.h"
 #include "util/sized_read.h"
+#include "util/file_save.h"
 #include <cstring>
 #include <memory>
 #include <new>
@@ -2580,27 +2581,10 @@ static WINAPI HRESULT tt_HlinkCreateShortcutFromString(DWORD grfHLSHORTCUTF, con
                         w_ieq_hl(full[full.size() - 1], 'l'));
     if (!has_url_ext && (grfHLSHORTCUTF & 0x2u /* HLSHORTCUTF_USEFILENAMEFROMFRIENDLYNAME */)) full += u".url";
 
-    auto create_file = api_hl<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-    auto write_file = api_hl<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
-    auto close_handle = api_hl<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-    if (!create_file || !write_file || !close_handle) return E_FAIL_;
-
-    HANDLE hf = create_file((const WCHAR *)full.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr,
-                            2 /* CREATE_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
-    if (!hf || hf == (HANDLE)(LONG_PTR)-1) {
-        DWORD e = tt_get_last_error();
-        return (HRESULT)(0x80070000u | (e ? e : 5u));
-    }
-
     std::u16string url = target;
     if (!loc.empty()) { url.push_back('#'); url += loc; }
     std::string content = "[InternetShortcut]\r\nURL=" + u16_to_utf8_hl(url) + "\r\n";
-    DWORD written = 0;
-    BOOL ok = write_file(hf, content.data(), (DWORD)content.size(), &written, nullptr);
-    DWORD err = ok ? 0 : tt_get_last_error();
-    close_handle(hf);
-    if (!ok || written != (DWORD)content.size())
-        return (HRESULT)(0x80070000u | (err ? err : 29u));
+    if (DWORD err = tt_save_file((const WCHAR *)full.c_str(), content.data(), content.size(), 0)) return (HRESULT)(0x80070000u | err);
 
     *ppwzShortcutFile = co_dup_u16(full);
     return *ppwzShortcutFile ? S_OK : E_OUTOFMEMORY_;

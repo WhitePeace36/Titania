@@ -12,6 +12,7 @@
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/win_path.h"
+#include "util/file_save.h"
 
 #include <atomic>
 #include <ctype.h>
@@ -4585,14 +4586,6 @@ static bool progman_has_exe_ext(const std::string &s)
 
 static bool progman_write_lnk(const std::string &lnk_path, const std::string &target, const std::string &args)
 {
-    typedef HANDLE (WINAPI *cf_t)(const char *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
-    typedef BOOL (WINAPI *ch_t)(HANDLE);
-    auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileA");
-    auto wf = (wf_t)tt_builtin_lookup("kernel32", "WriteFile");
-    auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    if (!cf || !wf || !ch) return false;
-
     std::vector<uint8_t> buf(76, 0);
     uint32_t hdr_sz = 0x4Cu;
     memcpy(buf.data(), &hdr_sz, 4);
@@ -4614,13 +4607,8 @@ static bool progman_write_lnk(const std::string &lnk_path, const std::string &ta
     append_str(target);
     if (!args.empty()) append_str(args);
 
-    HANDLE hf = cf(lnk_path.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr,
-                   2 /* CREATE_ALWAYS */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
-    if (hf == (HANDLE)(intptr_t)-1) return false;
-    DWORD written = 0;
-    BOOL ok = wf(hf, buf.data(), (DWORD)buf.size(), &written, nullptr);
-    ch(hf);
-    return ok && written == buf.size();
+    tt::AU path(lnk_path.c_str(), tt_file_cp());   /* as CreateFileA reads it */
+    return !tt_save_file(path, buf.data(), buf.size());
 }
 
 static bool progman_exec_one(const std::string &name, bool has_parens, const std::vector<std::string> &args)
