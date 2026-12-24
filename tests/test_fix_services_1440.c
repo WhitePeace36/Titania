@@ -1394,17 +1394,20 @@ static void expands(const WCHAR *name, const WCHAR *exe, DWORD want)
 }
 static void part_expand(void)
 {
-    HKEY k; WCHAR v[] = L"%ProgramData%\\Tfs";
+    HKEY k; WCHAR v[] = L"%ProgramData%\\Tfs", root[] = L"C:\\ProgramData", bin[] = L"%TfsRoot%\\Tfs";
     limit(20000);
     CreateDirectoryW(L"C:\\windows\\temp", NULL);
     CHECK(CreateDirectoryW(L"C:\\Program Files\\Tfs Exp", NULL) && CreateDirectoryW(L"C:\\ProgramData\\Tfs", NULL), "directories");
     CHECK(CopyFileW(self, L"C:\\windows\\temp\\tfsexp.exe", FALSE) && CopyFileW(self, L"C:\\Program Files\\Tfs Exp\\tfsexp.exe", FALSE) &&
           CopyFileW(self, L"C:\\ProgramData\\Tfs\\tfsexp.exe", FALSE), "copies");
     CHECK(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", 0, KEY_SET_VALUE, &k) &&
-          !RegSetValueExW(k, L"TfsDir", 0, REG_EXPAND_SZ, (BYTE *)v, sizeof v), "a variable of the system");
+          !RegSetValueExW(k, L"TfsDir", 0, REG_EXPAND_SZ, (BYTE *)v, sizeof v) && !RegSetValueExW(k, L"TfsRaw", 0, REG_SZ, (BYTE *)v, sizeof v) &&
+          !RegSetValueExW(k, L"TfsBin", 0, REG_EXPAND_SZ, (BYTE *)bin, sizeof bin) && !RegSetValueExW(k, L"TfsRoot", 0, REG_SZ, (BYTE *)root, sizeof root), "variables of the system");
     expands(L"TfsExp1", L"%SystemRoot%\\temp\\tfsexp.exe", 0);
     expands(L"TfsExp2", L"\"%ProgramFiles%\\Tfs Exp\\tfsexp.exe\"", 0);   /* (of a 32-bit caller too) */
     expands(L"TfsExp3", L"%tfsdir%\\tfsexp.exe", 0);
+    expands(L"TfsExp6", L"%TfsBin%\\tfsexp.exe", 0);   /* a value that names a plain one of the same key */
+    expands(L"TfsExp7", L"%TfsRaw%\\tfsexp.exe", ERROR_FILE_NOT_FOUND);   /* REG_SZ: the value is the text as it is */
     /* the caller's environment does not choose the program */
     SetEnvironmentVariableW(L"SystemRoot", L"C:\\nowhere"); SetEnvironmentVariableW(L"TfsMine", L"C:\\windows\\temp");
     expands(L"TfsExp4", L"%systemroot%\\temp\\tfsexp.exe", 0);
@@ -1517,6 +1520,34 @@ static void part_deleted(BOOL second)
     CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING) && DeleteService(h) && CloseServiceHandle(h), "TfsDelRun");
     CHECK(DeleteService(make(L"TfsDelLeft", L"run")), "TfsDelLeft");
 }
+/* the script takes the database's lock (scm.lock) at "<name>-hold", replaces the service's file once this program waits for it
+ * ("<name>-go") and lets go: what was read before the wait does not count any more */
+static void held(const WCHAR *name)
+{
+    WCHAR l[64];
+    swprintf(l, 64, L"%ls-hold", name); log_line(l, "");
+    swprintf(l, 64, L"%ls-held", name); CHECK(starts(l, 1), "the lock is held");
+    swprintf(l, 64, L"%ls-go", name); log_line(l, "");
+}
+static void part_deleted_again(void)
+{
+    WCHAR txt[MAX_PATH * 3];
+    limit(20000);
+    /* another program finishes the deletion and creates the service again while CloseServiceHandle waits */
+    SC_HANDLE h = make(L"TfsAgain", L"run");
+    CHECK(DeleteService(h), "delete");
+    held(L"TfsAgain");
+    CHECK(CloseServiceHandle(h), "close");
+    h = OpenServiceW(scm, L"TfsAgain", SERVICE_ALL_ACCESS);
+    CHECK(h, "the new service was deleted with the old one's mark");
+    CHECK(reg_text(L"TfsAgain", L"ImagePath", txt, sizeof txt), "its key");
+    if (h) { CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start"); stop(h); }
+    /* another program changes its command line ("run" to "paused") while StartService waits */
+    h = make(L"TfsChanged", L"run");
+    held(L"TfsChanged");
+    CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_PAUSED), "the old command line runs: state %lu", query(h).dwCurrentState);
+    stop(h);
+}
 
 int main(void)
 {
@@ -1589,6 +1620,7 @@ int main(void)
     else if (!wcscmp(argv[1], L"linger")) part_linger();
     else if (!wcscmp(argv[1], L"pending")) part_pending();
     else if (!wcscmp(argv[1], L"deleted") || !wcscmp(argv[1], L"deleted2")) part_deleted(argv[1][7] != 0);
+    else if (!wcscmp(argv[1], L"deleted-again")) part_deleted_again();
     else if (!wcscmp(argv[1], L"deleted-hold")) { limit(20000); CHECK(OpenServiceW(scm, L"TfsDelHeld", SERVICE_QUERY_STATUS), "hold"); log_line(L"held", "here"); Sleep(INFINITE); }
     else if (!wcsncmp(argv[1], L"undo", 4)) part_undo(argv[1][4] - L'0');
     else if (!wcsncmp(argv[1], L"held-", 5)) part_held(argv[1] + 5);

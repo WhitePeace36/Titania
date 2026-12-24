@@ -883,7 +883,8 @@ void registry_delete(const std::string &name)
 }
 /* %NAME% in a stored command line, as services.exe expands it: with the system's environment, never the caller's (who may start
  * a service would choose its program, review 162 M4), and of a 64-bit program for a 32-bit caller too. What is not here is one of
- * HKLM's variables, whose value can name others; an unknown name stays as it is written */
+ * HKLM's variables; the value of a REG_EXPAND_SZ one is expanded with the REG_SZ ones of its key first, as a process does at its
+ * start (process.cpp tt_registry_environment). An unknown name stays as it is written */
 std::string system_expand(const std::string &in, bool nested = false)
 {
     static const struct { const char *name, *value; } fixed[] = {   /* (process_env.cpp gives programs the same) */
@@ -900,17 +901,18 @@ std::string system_expand(const std::string &in, bool nested = false)
         const std::string n = in.substr(i + 1, e - i - 1);
         const char *known = nullptr;
         for (auto &f : fixed) if (!strcasecmp(f.name, n.c_str())) known = f.value;
-        if (known) out += known;
-        else {
+        std::vector<WCHAR> v;
+        DWORD type = 0;
+        if (nested || !known) {
             tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
-            std::vector<WCHAR> v(32768);   /* (the longest there is) */
+            v.resize(32768);   /* (the longest there is) */
             DWORD cb = (DWORD)(v.size() * sizeof(WCHAR));
             auto get = adv<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("RegGetValueW");
-            if (!nested && get && !get(HKLM, (const WCHAR *)u"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", tt::U16(n.c_str()).c_str(),
-                                       0x10000006 /* RRF_NOEXPAND, REG_SZ or REG_EXPAND_SZ */, nullptr, v.data(), &cb))
-                out += system_expand(w8(v.data()), true);
-            else out += in.substr(i, e - i + 1);
+            if (!get || get(HKLM, (const WCHAR *)u"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", tt::U16(n.c_str()).c_str(),
+                            nested ? 0x10000002 : 0x10000006 /* RRF_NOEXPAND, REG_SZ, REG_EXPAND_SZ */, &type, v.data(), &cb)) type = 0;
         }
+        if (type) out += type == 2 /* REG_EXPAND_SZ */ ? system_expand(w8(v.data()), true) : w8(v.data());
+        else out += known ? known : in.substr(i, e - i + 1);
         i = e + 1;
     }
     return out;
@@ -985,7 +987,8 @@ bool finish_marked(const std::string &name)
     config c;
     if (!load_config(name, c) || !c.deleted) return false;
     db_lock lk;
-    return lk.ok && load_config(name, c) && c.deleted && finish_delete(c);
+    config now;   /* (not c: its mark can be that of a service that somebody else has removed and created again meanwhile) */
+    return lk.ok && load_config(name, now) && now.deleted && finish_delete(now);
 }
 void destroy_svc(void *p)
 {
@@ -2219,6 +2222,7 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
         tt::ScopedLock lk(g_started_lock);
         for (const status &c : g_started) {
             if (std::any_of(live.begin(), live.end(), [&](const target &t) { return t.pid == c.pid; })) continue;
+            if (tt_procinfo pi; tt_procinfo_of(c.pid, pi) && pi.session) continue;   /* (one that is not listed any more, but still there, is ended) */
             int pfd = pidfd_of(c);
             if (pfd >= 0) live.push_back({ "a stopped service or a failure command", c.pid, c.start, 0, pfd });
         }
@@ -2620,6 +2624,7 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
         config c;
         if (!load_config(v.name, c) || c.deleted) { tt_set_last_error(ERROR_SERVICE_MARKED_FOR_DELETE); return FALSE; }
         if (read_status(v.name).state != SVC_STOPPED) { tt_set_last_error(ERROR_SERVICE_ALREADY_RUNNING); return FALSE; }
+        v.binary = c.binary; st.type = c.type;   /* (changed while this waited for the lock or for what it depends on) */
         remove_socket(v.name, raw_status(v.name));   /* a crashed instance's */
         std::string a;
         for (const std::string &x : args) a += escape(x) + '\n';
@@ -2745,7 +2750,6 @@ static BOOL control(HANDLE h, DWORD code, DWORD *out, bool *filled = nullptr, bo
                    (code == 6 && (v.st.controls & 8 /* ACCEPT_PARAMCHANGE */)) || (code >= 7 && code <= 10 && (v.st.controls & 0x10 /* ACCEPT_NETBINDCHANGE */)) ||
                    (code >= 128 && code <= 255);
     if (!ok_code) { emit(v.st); tt_set_last_error(ERROR_INVALID_SERVICE_CONTROL); return FALSE; }
-    if (v.st.state == SVC_START_PENDING || v.st.state == SVC_STOP_PENDING) emit(v.st);
     char tag[8];
     std::string r;
     DWORD reply = ctl_request(v.name, v.st.pid, v.st.start, test_env("TITANIA_TEST_SCM_TAG", tag) ? tag : CTL_TAG, code, answer_ms(), &r);
