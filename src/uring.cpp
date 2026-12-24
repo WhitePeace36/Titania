@@ -844,7 +844,8 @@ bool tt_uring_cancel_busy(tt_object *o, void *ov, tt_thread *only, bool files)
             return true;
     return false;
 }
-/* CancelIo/CancelIoEx: true if a pending request of the object matched (only: issued by that thread) */
+/* CancelIo/CancelIoEx: true if a pending request of the object matched (only: issued by that thread). ST_PIPE_BROKEN: not the writes
+ * (iocp.cpp's cancel_matching) */
 bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD status)
 {
     (void)h;
@@ -854,7 +855,8 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD st
     {
         tt::ScopedLock l(pending_lock);
         any_pending_locked(o, [&](op *x) {
-            if ((!o || x->o == o) && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) {
+            if ((!o || x->o == o) && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE) &&
+                !(status == ST_PIPE_BROKEN && x->events == POLLOUT)) {
                 __atomic_store_n(&x->cancel_status, status, __ATOMIC_RELAXED);   /* published by the release below */
                 __atomic_store_n(&x->cancelled, true, __ATOMIC_RELEASE);   /* a second CancelIoEx of it finds nothing (ERROR_NOT_FOUND), as on Windows */
                 ids.push_back({ x->r, x->id, x->ahead != nullptr });

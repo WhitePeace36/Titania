@@ -11503,3 +11503,9 @@ src/debugapi.cpp               ^test_debug_slow_1440\b
 src/spawn.cpp                  ^test_debug_slow_1440\b
 src/remote_thread.h            ^test_debug_slow_1440\b
 tests/test_debug_slow_1440.c   ^test_debug_slow_1440\b
+
+# test_pipe_data_1440: data on its way in a pipe between two processes
+src/pipe.cpp                  ^test_pipe_data_1440\b
+src/iocp.cpp                  ^test_pipe_data_1440\b
+src/uring.cpp                 ^test_pipe_data_1440\b
+tests/test_pipe_data_1440.c   ^test_pipe_data_1440\b
