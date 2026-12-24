@@ -4,8 +4,6 @@
  *
  *  full     PBS-1: no descriptor is free (prlimit --nofile) while a write above the quota waits beside the socket: it stays for the next
  *           read (bug: thrown away, and the writer was told that it had been read). A long write to a byte pipe: the same.
- *  bytes    PIB-3: a byte pipe between processes: a long write is in one piece also beside a second writer; one that is cancelled or whose
- *           process is killed leaves nothing, also after a part was read (Windows 11 26100: run 25 HO 4). Both ends in one process, too.
  *  given    what a process has not read of a long write is read by the next one that has the end: a child with the handle, or with the end
  *           as its standard input. A long write with PIPE_NOWAIT: whole or nothing.
  *  two      PIB-2: two processes read the same end of a message pipe at the same moment: no message loses its end.
@@ -85,120 +83,7 @@ static void test_beside(void)
     tell("read"); ended(p, "beside"); CloseHandle(w); CloseHandle(s); CloseHandle(b);
 }
 
-/* ---- bytes */
 static DWORD unread(HANDLE h) { DWORD n = 0xBAD; return PeekNamedPipe(h, NULL, 0, NULL, &n, NULL) ? n : 0xBAD; }
-static int child_bytes(void)
-{
-    /* two writers: another process with the end of its own cannot be, so another thread and an overlapped handle's twin */
-    HANDLE h = client("bytes", 0, FALSE, TRUE); call a, b[4]; DWORD n;
-    memset(big, 'A', LONG_MSG);
-    start(&a, h, WRITE, big, LONG_MSG);
-    CHECK(!over(&a, 0), "1 MB that nobody reads is written: %d, %lu", a.ok, a.n);
-    for (int i = 0; i < 4; i++) start(&b[i], h, WRITE, "bbbbb", 5);
-    HANDLE p = run("child_bytes_2", h); await("tried");
-    tell("written");
-    CHECK(over(&a, 5000) && a.ok && a.n == LONG_MSG, "the long one: %d, %lu, %lu bytes", a.ok, a.err, a.n);
-    for (int i = 0; i < 4; i++) CHECK(over(&b[i], SOON) && b[i].ok && b[i].n == 5, "short one %d: %d, %lu", i, b[i].ok, b[i].err);
-    ended(p, "the second writer"); await("counted");
-    /* cancelled, when 0, 100 and 4096 bytes were read */
-    for (int i = 0; i < 3; i++) {
-        start(&a, h, WRITE, big, LONG_MSG);
-        tell("waits"); await("part");
-        CHECK(!over(&a, 0) && CancelSynchronousIo(a.thread), "CancelSynchronousIo: %lu", GetLastError());
-        CHECK(over(&a, SOON) && !a.ok && a.err == ERROR_OPERATION_ABORTED && !a.n, "the cancelled write: %d, %lu, %lu bytes", a.ok, a.err, a.n);
-        start(&a, h, FLUSH, NULL, 0);
-        CHECK(over(&a, SOON) && a.ok, "nothing is unread: FlushFileBuffers: %d, %lu", a.ok, a.err);
-        tell("cancelled"); await("looked");
-        CHECK(WriteFile(h, "hello", 5, &n, NULL) && n == 5, "after it: %lu", GetLastError());
-        await("next");
-    }
-    start(&a, h, WRITE, big, LONG_MSG); TerminateThread(a.thread, 0); over(&a, SOON);
-    CHECK(WriteFile(h, "ccc", 3, &n, NULL) && n == 3, "after the end of the thread: %lu", GetLastError());
-    tell("ended");
-    await("next");
-    /* the bytes of long writes and short ones in a row, and a flush that waits for the last */
-    pattern(LONG_MSG);
-    CHECK(WriteFile(h, big, 1000, &n, NULL), "%lu", GetLastError());
-    start(&a, h, WRITE, big + 1000, 500000); tell("row");
-    CHECK(over(&a, 5000) && a.ok && a.n == 500000, "%lu", a.err);
-    CHECK(WriteFile(h, big + 501000, LONG_MSG - 501000, &n, NULL) && n == LONG_MSG - 501000, "%lu", GetLastError());
-    CHECK(FlushFileBuffers(h), "FlushFileBuffers: %lu", GetLastError());
-    tell("flushed"); await("read");
-    return fails;
-}
-static int child_bytes_2(void)
-{
-    HANDLE h = GetStdHandle(STD_INPUT_HANDLE); call b[4];
-    for (int i = 0; i < 4; i++) start(&b[i], h, WRITE, "bbbbb", 5);
-    tell("tried");
-    for (int i = 0; i < 4; i++) CHECK(over(&b[i], 5000) && b[i].ok, "%lu", b[i].err);
-    return fails;
-}
-static int child_bytes_killed(void)
-{
-    call a; HANDLE h = client("bytes", 0, FALSE, FALSE);
-    start(&a, h, WRITE, big, LONG_MSG);
-    CHECK(!over(&a, 0), "it waits");
-    tell("waits"); Sleep(20000);
-    return 1;
-}
-static void test_bytes(void)
-{
-    HANDLE s = server("bytes", 0, FALSE, 4096, FALSE), p = run("child_bytes", NULL); DWORD n, got = 0, longs = 0, runs = 0; BYTE was = 0;
-    connected(s); await("written");
-    while (got < LONG_MSG + 40) {
-        if (!ReadFile(s, in, 777, &n, NULL)) break;
-        for (DWORD i = 0; i < n; i++) { longs += in[i] == 'A'; runs += in[i] == 'A' && was != 'A'; was = in[i]; }
-        got += n;
-    }
-    CHECK(got == LONG_MSG + 40 && longs == LONG_MSG && runs == 1, "two writers: %lu bytes, %lu of the long write, in %lu pieces", got, longs, runs);
-    tell("counted");
-    static const DWORD part[] = { 0, 100, 4096 };
-    for (int i = 0; i < 3; i++) {
-        await("waits");
-        CHECK(unread(s) == LONG_MSG, "the waiting write is there: %lu", unread(s));
-        if (part[i]) CHECK(ReadFile(s, in, part[i], &n, NULL) && n == part[i], "a part: %lu, %lu bytes", GetLastError(), n);
-        tell("part"); await("cancelled");
-        CHECK(!unread(s), "%lu read, cancelled: %lu bytes stay", part[i], unread(s));
-        tell("looked"); n = 0;
-        CHECK(ReadFile(s, in, 50, &n, NULL) && n == 5 && !memcmp(in, "hello", 5), "%lu read, cancelled, the next write: %lu, %lu bytes, %02x", part[i], GetLastError(), n, in[0]);
-        tell("next");
-    }
-    await("ended");
-    CHECK(ReadFile(s, in, 50, &n, NULL) && n == 3 && !memcmp(in, "ccc", 3), "after TerminateThread: %lu, %lu bytes, %02x", GetLastError(), n, in[0]);
-    tell("next"); await("row");
-    n = 0;
-    CHECK(PeekNamedPipe(s, in, 3000, &n, NULL, NULL) && n == 3000 && in[999] == at(999) && in[1000] == at(1000) && in[2999] == at(2999), "PeekNamedPipe over the edge: %lu, %lu bytes", GetLastError(), n);
-    CHECK(ReadFile(s, in, 3000, &n, NULL) && n == 3000 && in[999] == at(999) && in[1000] == at(1000) && in[2999] == at(2999), "ReadFile over the edge: %lu, %lu bytes", GetLastError(), n);
-    more_of(s, "in a row", 3000, LONG_MSG - 1, 60000);
-    HANDLE f = event("flushed");
-    CHECK(WaitForSingleObject(f, 20) == WAIT_TIMEOUT, "FlushFileBuffers with one byte unread");
-    more_of(s, "the last one", LONG_MSG - 1, LONG_MSG, 10);
-    CHECK(!WaitForSingleObject(f, SOON), "FlushFileBuffers after the last byte");
-    tell("read"); ended(p, "bytes");
-    for (int i = 0; i < 2; i++) {
-        DisconnectNamedPipe(s); p = run("child_bytes_killed", NULL); connected(s); await("waits");
-        if (i) CHECK(ReadFile(s, in, 100, &n, NULL) && n == 100, "a part: %lu", GetLastError());
-        TerminateProcess(p, 0); WaitForSingleObject(p, 10000); CloseHandle(p);
-        n = 99; SetLastError(0);
-        CHECK(!ReadFile(s, in, 50, &n, NULL) && GetLastError() == ERROR_BROKEN_PIPE && !n, "the writer was killed (%d read): %lu, %lu bytes", 100 * i, GetLastError(), n);
-    }
-    CloseHandle(s);
-    /* both ends here */
-    s = server("bytes_here", 0, FALSE, 4096, FALSE); HANDLE h = client("bytes_here", 0, FALSE, FALSE); call a;
-    connected(s);
-    for (int i = 0; i < 3; i++) {
-        start(&a, h, WRITE, big, LONG_MSG);
-        if (part[i]) CHECK(ReadFile(s, in, part[i], &n, NULL) && n == part[i], "one process, a part: %lu, %lu bytes", GetLastError(), n);
-        CHECK(!over(&a, 0) && CancelSynchronousIo(a.thread) && over(&a, SOON) && !a.ok && a.err == ERROR_OPERATION_ABORTED && !a.n, "one process, cancelled: %d, %lu, %lu bytes", a.ok, a.err, a.n);
-        CHECK(!unread(s), "one process, %lu read, cancelled: %lu bytes stay", part[i], unread(s));
-        CHECK(WriteFile(h, "hello", 5, &n, NULL) && ReadFile(s, in, 50, &n, NULL) && n == 5 && !memcmp(in, "hello", 5), "one process, %lu read, the next write: %lu bytes", part[i], n);
-    }
-    pattern(LONG_MSG);
-    start(&a, h, WRITE, big, LONG_MSG); more_of(s, "one process", 0, LONG_MSG, 60000);
-    CHECK(over(&a, SOON) && a.ok && a.n == LONG_MSG, "one process: %d, %lu", a.ok, a.err);
-    CloseHandle(h); CloseHandle(s);
-}
 
 /* ---- given */
 static int child_part(const char *how, HANDLE h)
@@ -462,16 +347,12 @@ int main(int argc, char **argv)
     CreateThread(NULL, 0, too_long, NULL, 0, NULL);
     DWORD t0 = GetTickCount();
     if (!strcmp(what, "full")) test_beside();
-    else if (!strcmp(what, "bytes")) test_bytes();
     else if (!strcmp(what, "given")) test_part();
     else if (!strcmp(what, "two")) test_two();
     else if (!strcmp(what, "keys")) { test_keys(); test_typed(); }
     else if (!strcmp(what, "counts")) test_counts();
     else if (!strcmp(what, "state")) test_state();
     else if (!strcmp(what, "child_beside")) child_beside();
-    else if (!strcmp(what, "child_bytes")) child_bytes();
-    else if (!strcmp(what, "child_bytes_2")) child_bytes_2();
-    else if (!strcmp(what, "child_bytes_killed")) child_bytes_killed();
     else if (!strcmp(what, "child_writes")) child_writes();
     else if (!strcmp(what, "child_part")) child_part(atoll(argv[2]) ? "the handle" : "standard input", (HANDLE)(ULONG_PTR)_strtoui64(argv[2], NULL, 10));
     else if (!strcmp(what, "child_takes")) TerminateProcess(GetCurrentProcess(), (UINT)child_takes());
