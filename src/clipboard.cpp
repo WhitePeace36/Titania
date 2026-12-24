@@ -156,7 +156,7 @@ struct SharedBytes {
     static SharedBytes alloc(size_t n) {
         SharedBytes b;
         size_t tot = 0;
-        if (__builtin_add_overflow(sizeof(Rep), n + 1, &tot)) return b;
+        if (__builtin_add_overflow(n, sizeof(Rep) + 1, &tot)) return b;
         Rep *p = (Rep *)malloc(tot);
         if (!p) return b;
         p->refs = 1; p->size = n; p->data[n] = 0;
@@ -1899,14 +1899,18 @@ SharedBytes text_out_try(UINT fmt, const char *raw, size_t n)
 SharedBytes convert_out_try(const export_item &x)
 {
     if (is_text_mime(x.mime)) return text_out_try(x.fmt, x.raw.data(), x.raw.size());
-    std::string raw_str(x.raw.data(), x.raw.size());
-    if (x.mime == "image/bmp") { std::string r = bmp_from_dib(raw_str); return SharedBytes::copy_of(r.data(), r.size()); }
-    if (x.mime == "image/png") { std::string r = png_from_dib(raw_str); return SharedBytes::copy_of(r.data(), r.size()); }
-    if (x.mime == "text/uri-list") { std::string r = urilist_from_hdrop(raw_str); return SharedBytes::copy_of(r.data(), r.size()); }
-    if (x.mime == MIME_GNOME_FILES) { std::string r = gnome_files(raw_str, pde_cut(x.pde)); return SharedBytes::copy_of(r.data(), r.size()); }
-    if (x.mime == MIME_KDE_CUT) { const char *r = pde_cut(raw_str) ? "1" : "0"; return SharedBytes::copy_of(r, 1); }
-    if (is_html_mime(x.mime)) { std::string r = html_export(raw_str); return SharedBytes::copy_of(r.data(), r.size()); }
     if (is_rtf_mime(x.mime)) { const char *nul = (const char *)memchr(x.raw.data(), 0, x.raw.size()); size_t n = nul ? (size_t)(nul - x.raw.data()) : x.raw.size(); return SharedBytes::copy_of(x.raw.data(), n); }
+    if (x.mime == "image/bmp" || x.mime == "image/png" || x.mime == "text/uri-list" ||
+        x.mime == MIME_GNOME_FILES || x.mime == MIME_KDE_CUT || is_html_mime(x.mime)) {
+        std::string raw_str(x.raw.data(), x.raw.size());
+        if (x.mime == "image/bmp") { std::string r = bmp_from_dib(raw_str); return SharedBytes::copy_of(r.data(), r.size()); }
+        if (x.mime == "image/png") { std::string r = png_from_dib(raw_str); return SharedBytes::copy_of(r.data(), r.size()); }
+        if (x.mime == "text/uri-list") { std::string r = urilist_from_hdrop(raw_str); return SharedBytes::copy_of(r.data(), r.size()); }
+        if (x.mime == MIME_GNOME_FILES) { std::string r = gnome_files(raw_str, pde_cut(x.pde)); return SharedBytes::copy_of(r.data(), r.size()); }
+        if (x.mime == MIME_KDE_CUT) { const char *r = pde_cut(raw_str) ? "1" : "0"; return SharedBytes::copy_of(r, 1); }
+        std::string r = html_export(raw_str);
+        return SharedBytes::copy_of(r.data(), r.size());
+    }
     return x.raw;
 }
 std::string convert_out(const export_item &x)

@@ -581,6 +581,20 @@ static LRESULT CALLBACK sc_ui_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     return DefWindowProcW(h, m, wp, lp);
 }
 
+typedef struct {
+    WgcClosable *cl;
+    HANDLE go_ev;
+    HRESULT hr;
+} ConcCloseArg;
+
+static DWORD WINAPI conc_close_thread(void *arg)
+{
+    ConcCloseArg *a = (ConcCloseArg *)arg;
+    WaitForSingleObject(a->go_ev, 2000);
+    a->hr = a->cl->v->Close(a->cl);
+    return 0;
+}
+
 static void test_screencast_wait2(const char *mode)
 {
     HMODULE hcb = LoadLibraryA("combase.dll");
@@ -701,6 +715,32 @@ static void test_screencast_wait2(const char *mode)
             DWORD tr = GetTickCount() - tr0;
             CHECK(rem == 0, "sess2 final release rem=%lu", (unsigned long)rem);
             CHECK(tr < 1000, "WAIT-2 final Release() wakes hanging Start dt=%lu ms", (unsigned long)tr);
+        }
+        /* 2c. Concurrent Close() from two threads on hanging StartCapture: both wait for teardown and return S_OK */
+        WgcSess *sess3 = NULL;
+        CHECK(pool->v->CreateCaptureSession(pool, item, &sess3) == S_OK && sess3, "create sess3");
+        if (sess3) {
+            CHECK(sess3->v->StartCapture(sess3) == S_OK, "sess3 StartCapture");
+            Sleep(80);
+            WgcClosable *cl1 = NULL, *cl2 = NULL;
+            CHECK(sess3->v->QI(sess3, &MY_IID_IClosable, (void **)&cl1) == S_OK && cl1, "sess3 QI1");
+            CHECK(sess3->v->QI(sess3, &MY_IID_IClosable, (void **)&cl2) == S_OK && cl2, "sess3 QI2");
+            if (cl1 && cl2) {
+                HANDLE go = CreateEventA(NULL, TRUE, FALSE, NULL);
+                ConcCloseArg ca = { cl2, go, E_FAIL };
+                HANDLE th = CreateThread(NULL, 0, conc_close_thread, &ca, 0, NULL);
+                SetEvent(go);
+                DWORD tc0 = GetTickCount();
+                HRESULT hr1 = cl1->v->Close(cl1);
+                if (th) { WaitForSingleObject(th, 2000); CloseHandle(th); }
+                DWORD tc = GetTickCount() - tc0;
+                CloseHandle(go);
+                CHECK(hr1 == S_OK && ca.hr == S_OK, "WAIT-2 concurrent Close hr1=0x%lx hr2=0x%lx", (unsigned long)hr1, (unsigned long)ca.hr);
+                CHECK(tc < 1000, "WAIT-2 concurrent Close dt=%lu ms", (unsigned long)tc);
+            }
+            if (cl2) cl2->v->Release(cl2);
+            if (cl1) cl1->v->Release(cl1);
+            sess3->v->Release(sess3);
         }
     } else if (!strcmp(mode, "crash")) {
         /* 3. Portal crashes while ScreenCast.Start is open -> worker exits cleanly on NameOwnerChanged */

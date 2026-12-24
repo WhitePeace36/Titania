@@ -9323,12 +9323,14 @@ class Direct3D11CaptureFramePoolImpl;
 class GraphicsCaptureSessionImpl final : public IGraphicsCaptureSession_ {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t close_cv_ = PTHREAD_COND_INITIALIZER;
     Direct3D11CaptureFramePoolImpl *pool_ = nullptr;
     IGraphicsCaptureItem_ *item_ = nullptr;
     bool cursor_enabled_ = true;
     bool border_required_ = true;
     bool started_ = false;
     bool closed_ = false;
+    bool closing_ = false;
     std::string portal_session_;
     tt_screencast::PwStream pw_;
     int portal_cancel_fd_ = -1;
@@ -9755,6 +9757,7 @@ GraphicsCaptureSessionImpl::~GraphicsCaptureSessionImpl()
     close_session();
     if (pool_) pool_->Release();
     if (item_) { tt::AppCall app; item_->Release(); }
+    pthread_cond_destroy(&close_cv_);
     pthread_mutex_destroy(&mu_);
 }
 
@@ -9764,9 +9767,17 @@ HRESULT GraphicsCaptureSessionImpl::close_session()
     pthread_t pth{};
     {
         tt::ScopedLock l(mu_);
+        while (closing_) {
+            tt_nosuspend_enter();
+            tt_ns_blocked++;
+            pthread_cond_wait(&close_cv_, &mu_);
+            tt_ns_blocked--;
+            tt_nosuspend_leave();
+        }
         if (closed_ && !portal_thread_active_) return S_OK;
         closed_ = true;
         started_ = false;
+        closing_ = true;
         if (portal_cancel_fd_ >= 0) {
             uint64_t one = 1;
             while (write(portal_cancel_fd_, &one, sizeof one) < 0 && errno == EINTR) {}
@@ -9789,6 +9800,11 @@ HRESULT GraphicsCaptureSessionImpl::close_session()
     if (cfd >= 0) close(cfd);
     pw_.stop();
     if (!sp.empty()) tt_portal_screencast_close(sp);
+    {
+        tt::ScopedLock l(mu_);
+        closing_ = false;
+        pthread_cond_broadcast(&close_cv_);
+    }
     return S_OK;
 }
 
@@ -9901,7 +9917,7 @@ HRESULT WINAPI GraphicsCaptureSessionImpl::StartCapture()
             } else {
                 start_sz_ = sz;
                 portal_cancel_fd_ = cfd;
-                if (pthread_create(&portal_thread_, nullptr, portal_worker, this) == 0) {
+                if (cfd >= 0 && pthread_create(&portal_thread_, nullptr, portal_worker, this) == 0) {
                     portal_thread_active_ = true;
                     cfd = -1;
                 } else {

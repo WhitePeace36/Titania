@@ -478,6 +478,7 @@ void gs_close_session(DBusConnection *c, std::string &session_path)
 {
     if (session_path.empty()) return;
     if (DBusMessage *m = dbus.new_method_call("org.freedesktop.portal.Desktop", session_path.c_str(), "org.freedesktop.portal.Session", "Close")) {
+        dbus.set_auto_start(m, 0);
         dbus.send(c, m, nullptr);
         dbus.message_unref(m);
         dbus.flush(c);
