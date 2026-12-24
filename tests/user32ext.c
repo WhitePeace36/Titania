@@ -467,7 +467,8 @@ static void test_gui_resources(void)
     CHECK(WaitForInputIdle((HANDLE)(ULONG_PTR)0xdead0, INFINITE) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0);
     CHECK(WaitForInputIdle(ev, 0) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);   /* not a process */
-    CHECK(WaitForInputIdle(GetCurrentProcess(), 0) == 0);
+    SetLastError(0);
+    CHECK(WaitForInputIdle(GetCurrentProcess(), 0) == WAIT_FAILED && GetLastError() == ERROR_NOT_GUI_PROCESS);
 
     HANDLE me = GetCurrentProcess();
     DWORD g0 = GetGuiResources(me, GR_GDIOBJECTS), u0 = GetGuiResources(me, GR_USEROBJECTS);

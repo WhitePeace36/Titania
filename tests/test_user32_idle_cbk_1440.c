@@ -434,6 +434,16 @@ static void test_idle(void)
         CHECK(spawn_exe(gui_exe, args, &pi), "spawn GUI child E (termthr)");
         if (pi.hProcess) {
             CHECK(WaitForInputIdle(pi.hProcess, 1500) == 0, "termthr worker idle in GetMessage");
+            /* WFII-SUBSYS-1: swapping live GUI child's .exe on disk with a CUI .exe must NOT flip it to ERROR_NOT_GUI_PROCESS */
+            WCHAR gui_run[MAX_PATH];
+            _snwprintf(gui_run, MAX_PATH, L"%ls\\tt_idle_gui_%lu.run.exe", tmpdir, GetCurrentProcessId());
+            BOOL sw = MoveFileExW(gui_exe, gui_run, MOVEFILE_REPLACE_EXISTING) && CopyFileW(self, gui_exe, FALSE);
+            CHECK(sw, "swap GUI child exe on disk with CUI exe err=%lu", GetLastError());
+            if (sw) {
+                SetLastError(0);
+                DWORD rsw = WaitForInputIdle(pi.hProcess, 0);
+                CHECK(rsw == 0, "GUI child after on-disk CUI swap: r=0x%lx err=%lu", rsw, GetLastError());
+            }
             SetEvent(ev_kill);
             CHECK(WaitForSingleObject(ev_killed, 3000) == WAIT_OBJECT_0, "termthr worker killed");
             CHECK(WaitForInputIdle(pi.hProcess, 80) == WAIT_TIMEOUT, "after TerminateThread child must NOT stay idle");
@@ -441,6 +451,7 @@ static void test_idle(void)
             WaitForSingleObject(pi.hProcess, 2000);
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
+            DeleteFileW(gui_run);
         }
         CloseHandle(ev_kill); CloseHandle(ev_killed); CloseHandle(ev_done);
     }

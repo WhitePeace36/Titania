@@ -22,6 +22,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <new>
 #include <unordered_map>
@@ -1205,9 +1206,44 @@ static bool image_is_console_pe(const char *win_path)
     close(fd);
     return is_cui;
 }
-static bool proc_is_console_image(tt_object *o)
+static bool read_remote_u32(pid_t pid, uint64_t addr, uint32_t *out)
+{
+#if !TT_64
+    if (addr > 0xFFFFFFFFull - sizeof(*out)) {
+        char path[32];
+        snprintf(path, sizeof path, "/proc/%d/mem", (int)pid);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        ssize_t r;
+        do { r = pread64(fd, out, sizeof *out, (off64_t)addr); } while (r < 0 && errno == EINTR);
+        close(fd);
+        return r == (ssize_t)sizeof *out;
+    }
+#endif
+    struct iovec lv = { out, sizeof *out };
+    struct iovec rv = { (void *)(uintptr_t)addr, sizeof *out };
+    return process_vm_readv(pid, &lv, 1, &rv, 1, 0) == (ssize_t)sizeof *out;
+}
+static bool proc_is_console_image(HANDLE p, tt_object *o)
 {
     if (!o) return false;
+    /* Read the target's creation-time PEB.ImageSubsystem (written by tt_load_exe before publishing PEB)
+     * so swapping/truncating/deleting the .exe on disk after launch cannot flip CUI <-> GUI. */
+    if (!o->u.process.host && o->u.process.pid > 0) {
+        extern uint64_t tt_spawn_peb(HANDLE h, DWORD pid);
+        extern uint64_t tt_process_peb(DWORD pid);
+        extern int tt_process_is_32bit(HANDLE h);
+        extern bool tt_spawn_ended(HANDLE h);
+        DWORD pid = (DWORD)o->u.process.pid;
+        uint64_t peb = tt_proc_stopped(o->u.process.pid) ? 0 : tt_spawn_peb(p, pid);
+        if (!peb && !tt_spawn_ended(p)) peb = tt_process_peb(pid);
+        int is32 = peb ? tt_process_is_32bit(p) : -1;
+        uint32_t subsys = 0;
+        if (peb && is32 >= 0 && !tt_spawn_ended(p) &&
+            read_remote_u32(o->u.process.pid, peb + (is32 > 0 ? 0x0B4ull : 0x128ull), &subsys) &&
+            !tt_spawn_ended(p) && subsys != 0)
+            return subsys == 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */;
+    }
     if (o->u.process.image && o->u.process.image[0]) return image_is_console_pe(o->u.process.image);
     for (const auto &pi : tt_proclist())
         if (pi.pid == (DWORD)o->u.process.pid && !pi.image.empty()) return image_is_console_pe(pi.image.c_str());
@@ -1386,13 +1422,17 @@ static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     }
-    if (o->u.process.pid == (pid_t)tt_self_pid() || proc_is_console_image(o.get())) {
+    if (o->u.process.pid == (pid_t)tt_self_pid()) {
         tt_set_last_error(1471 /* ERROR_NOT_GUI_PROCESS */);
         return WAIT_FAILED;
     }
     extern bool tt_spawn_ended(HANDLE h);
     if (tt_spawn_ended(p)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
+        return WAIT_FAILED;
+    }
+    if (proc_is_console_image(p, o.get())) {
+        tt_set_last_error(1471 /* ERROR_NOT_GUI_PROCESS */);
         return WAIT_FAILED;
     }
     pid_t pid = o->u.process.pid;
