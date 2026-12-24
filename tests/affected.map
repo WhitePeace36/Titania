@@ -10676,7 +10676,7 @@ src/seh.cpp                    ^test_split_unwind_1440\b
 tests/test_split_unwind_1440.cpp ^test_split_unwind_1440\b
 src/seh32.cpp                  ^test_split_unwind_1440 denormal\b
 src/profile.cpp                ^test_ini_long_1440\b
-src/share.cpp                  ^test_ini_long_1440 readers\b
+src/share.cpp                  ^test_ini_long_1440 (readers|arrives)\b
 src/registry.cpp               ^test_ini_long_1440 mapping\b
 src/propsys.cpp                ^test_ini_long_1440 others\b
 src/resutils.cpp               ^test_ini_long_1440 others\b

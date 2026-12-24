@@ -489,6 +489,7 @@ bool tt_handle_name(tt_object *o, std::string *out)
     return true;
 }
 /* o->u.file.share stores entry* directly; acc/deny live in o->u.file.share_bits (0 heap allocs per open/close). */
+extern bool tt_test_hooks;   /* loader_builtin.cpp: TITANIA_TEST_HOOKS=1 */
 DWORD tt_share_access_bits(DWORD access) { return acc_bits(access); }
 
 /* a new open of o->u.file.fd with these FILE_* rights and FILE_SHARE_* mode: 0, or the error
@@ -524,6 +525,13 @@ DWORD tt_share_open(tt_object *o, DWORD access, DWORD share, bool delete_on_clos
 {
     return tt_share_open_st(o, access, share, delete_on_close, nullptr);
 }
+/* test hook: waits (at most 2 s) until a handle of the file is in this process and in no other one */
+[[gnu::noinline, gnu::cold]] static void test_look(dev_t dev, ino_t ino, int fd)
+{
+    static const bool on = getenv("TITANIA_TEST_SHARE_LOOK") != nullptr;
+    for (int i = 0; on && i < 2000; i++, usleep(1000))
+        if (entry *e = lookup_entry(dev, ino)) { entry_unref(e); if (!others_range(fd, lock_place(ino) + B_OPEN, 1)) return; }
+}
 /* would an open of the file (dev/ino) with these rights and share mode succeed now? 0 or the error
  * tt_share_open would give, without opening anything: for readers that would open and close at once
  * (GetPrivateProfileString). A file no Titania process has open: one question, and no entry that others would wait for. */
@@ -532,7 +540,16 @@ DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share)
     uint8_t acc = acc_bits(access), deny = acc ? (uint8_t)(~share & 7) : 0;
     entry *e = lookup_entry(dev, ino);
     if (e) entry_unref(e);
-    else if (const int fd = lock_file(dev, ino); fd < 0 || !others_range(fd, lock_place(ino) + B_OPEN, 1)) return 0;
+    else {
+        const int fd = lock_file(dev, ino);
+        if (fd < 0) return 0;
+        if (__builtin_expect(tt_test_hooks, 0)) test_look(dev, ino, fd);
+        if (!others_range(fd, lock_place(ino) + B_OPEN, 1)) {   /* a handle may have come from there to here meanwhile: look here again */
+            e = lookup_entry(dev, ino);
+            if (!e) return 0;
+            entry_unref(e);
+        }
+    }
     e = enter(dev, ino);
     if (!e) return 0;
     DWORD err = !e->cnt[B_OPEN] && !others(e, bit(B_OPEN)) ? 0

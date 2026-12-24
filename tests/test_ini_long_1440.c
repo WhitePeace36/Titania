@@ -4,11 +4,14 @@
  *       others    the same for values of the registry, property values, messages and lengths (resutils, propsys, ntdll, snmpapi, rpcrt4)
  *       utf8      GetPrivateProfileStringA cuts a character (TITANIA_ACP=utf8)
  *       mapping   an IniFileMapping key that comes, goes or changes is seen by the next read, also one of another process
+ *       names     what is kept of 40 file names of a million characters
+ *       arrives   (TITANIA_TEST_SHARE_LOOK=1) a handle without sharing comes from another process and is closed there while a read asks
  *       cost      (under tests/step_count.py) a read does not open the registry
  *       readers   eight threads that read one file do not wait for each other
- *       child ... the other process of mapping */
+ *       child ... the other process of mapping and arrives */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
+#include <psapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -264,9 +267,73 @@ static void test_mapping(void)
     reads(L"file", "HKEY_LOCAL_MACHINE is a key without a mapping");
     CHECK(!RegOverridePredefKey(HKEY_LOCAL_MACHINE, NULL), "RegOverridePredefKey back");
     reads(L"registry", "HKEY_LOCAL_MACHINE is itself again");
+    /* a long value goes there and comes back whole */
+    enum { N = 9000000 };
+    char *s = text(N);
+    WCHAR *w = wide(s, N), *back = calloc(N + 8, 2);
+    CHECK(WritePrivateProfileStringW(L"s", L"long", w, g_ini), "a mapped value of %d characters", N);
+    const DWORD n = GetPrivateProfileStringW(L"s", L"long", L"default", back, N + 8, g_ini);
+    CHECK(n == N && !wcscmp(back, w), "a mapped value of %d characters: %lu read back", N, n);
+    free(s); free(w); free(back);
     CHECK(!map_off() && !RegOpenKeyExW(HKEY_LOCAL_MACHINE, MAPS, 0, KEY_READ | KEY_WOW64_64KEY, &h), "the mappings");
     RegCloseKey(h); RegCloseKey(t);
     RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\q1440m");
+}
+
+static SIZE_T private_bytes(void)
+{
+    PROCESS_MEMORY_COUNTERS_EX m = { sizeof m };
+    CHECK(GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&m, sizeof m), "GetProcessMemoryInfo");
+    return m.PrivateUsage;
+}
+static void test_names(void)
+{
+    char *s = text(1000000);
+    WCHAR *w = wide(s, 1000000), b[16];
+    SIZE_T first = 0;
+    for (int i = 0; i < 40; i++) {
+        w[0] = (WCHAR)(L'A' + i); w[1] = L'x';
+        GetPrivateProfileStringW(L"s", L"k", L"none", b, 16, w);
+        CHECK(!wcscmp(b, L"none"), "name %d: %ls", i, b);
+        if (i == 3) first = private_bytes();
+    }
+    const SIZE_T last = private_bytes();
+    CHECK(last < first + (20 << 20), "36 more names of a million characters: %lu KB more", (unsigned long)((last - first) >> 10));
+    free(s); free(w);
+}
+
+/* the other process: has the file open without sharing, gives the handle to its parent when told to and closes its own */
+static int give(const char *pid, const char *go, const char *path)
+{
+    HANDLE h = CreateFileA(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL), e = (HANDLE)(ULONG_PTR)strtoul(go, NULL, 10), there = NULL;
+    HANDLE p = OpenProcess(PROCESS_DUP_HANDLE, FALSE, strtoul(pid, NULL, 10));
+    SetEvent(e);   /* open: the parent starts its read */
+    Sleep(200);
+    const BOOL ok = h != INVALID_HANDLE_VALUE && DuplicateHandle(GetCurrentProcess(), h, p, &there, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+    Sleep(3000);   /* (ended by the parent) */
+    return ok ? 0 : 1;
+}
+static DWORD WINAPI look(void *b) { GetPrivateProfileStringW(L"s", L"k", L"none", b, 16, g_ini); return 0; }
+static void test_arrives(void)
+{
+    char self[MAX_PATH], c[3 * MAX_PATH];
+    WCHAR b[16];
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE e = CreateEventW(&sa, FALSE, FALSE, NULL);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    put("[s]\r\nk=file\r\n", 13);
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    sprintf(c, "\"%s\" child give %lu %lu \"%s\"", self, GetCurrentProcessId(), (unsigned long)(ULONG_PTR)e, g_ini_a);
+    CHECK(CreateProcessA(NULL, c, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi), "%s", c);
+    CHECK(WaitForSingleObject(e, 5000) == WAIT_OBJECT_0, "the other process has the file open");
+    HANDLE t = CreateThread(NULL, 0, look, b, 0, NULL);
+    CHECK(WaitForSingleObject(t, 1500) == WAIT_OBJECT_0, "the handle did not arrive");   /* (the hook gives up after 2 s) */
+    WaitForSingleObject(t, INFINITE);
+    CHECK(!wcscmp(b, L"none"), "a file held without sharing all the time was read: %ls", b);
+    TerminateProcess(pi.hProcess, 0); WaitForSingleObject(pi.hProcess, INFINITE);
+    look(b);
+    CHECK(!wcscmp(b, L"none"), "the handle that came still counts: %ls", b);
+    CloseHandle(t); CloseHandle(e); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
 
 static void read_one(void)
@@ -336,8 +403,10 @@ static void test_readers(void)
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*fn)(void); } part[] = {
-        { "long", test_long }, { "others", test_others }, { "utf8", test_utf8 }, { "mapping", test_mapping }, { "cost", test_cost }, { "readers", test_readers } };
+        { "long", test_long }, { "others", test_others }, { "utf8", test_utf8 }, { "mapping", test_mapping }, { "names", test_names }, { "arrives", test_arrives },
+        { "cost", test_cost }, { "readers", test_readers } };
     WCHAR t[MAX_PATH];
+    if (argc > 5 && !strcmp(argv[1], "child")) return give(argv[3], argv[4], argv[5]);
     if (argc > 2 && !strcmp(argv[1], "child")) return !strcmp(argv[2], "on") ? map_on(HKEY_LOCAL_MACHINE, MAP) : map_off();
     GetTempPathW(MAX_PATH, t);
     swprintf(g_dir, MAX_PATH, L"%lsil1440.%lu", t, (unsigned long)GetCurrentProcessId());

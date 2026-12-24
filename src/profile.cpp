@@ -665,7 +665,7 @@ bool reg_get_sz(HKEY k, const ws *name, ws &val)
     if (!fn) return false;
     DWORD type = 0, cb = 0;
     LPCWSTR wn = name ? (LPCWSTR)name->c_str() : nullptr;
-    if (fn(k, wn, nullptr, &type, nullptr, &cb) != 0 || type != REG_SZ_ || cb > (16u << 20)) return false;
+    if (fn(k, wn, nullptr, &type, nullptr, &cb) != 0 || type != REG_SZ_ || cb > INI_TEXT_MAX * 2) return false;
     std::vector<WCHAR> buf(cb / 2 + 2, 0);
     DWORD cb2 = (DWORD)(buf.size() * 2);
     if (fn(k, wn, nullptr, &type, (BYTE *)buf.data(), &cb2) != 0 || type != REG_SZ_) return false;
@@ -744,7 +744,8 @@ bool open_ini_map(const ws &file, RegKey &out)
     }
     ws path = u"Software\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\" + base;
     LONG e = reg_open(HKLM_, path, K_READ | K_WOW64_64, out);
-    if (e == ERROR_FILE_NOT_FOUND && tt_reg_zone_page()) {   /* (without the shared page changes of other processes do not move gen) */
+    /* (a key has no longer name; without the shared page changes of other processes do not move gen) */
+    if (e == ERROR_FILE_NOT_FOUND && base.size() <= 256 && tt_reg_zone_page()) {
         tt::ScopedWrLock wr(ini_rwlock);
         if (ini_unmapped_gen != gen || ini_unmapped.size() >= INI_CACHE_MAX) ini_unmapped.clear();
         ini_unmapped_gen = gen;
