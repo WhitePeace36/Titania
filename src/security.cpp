@@ -940,7 +940,7 @@ extern "C++" uint64_t tt_sec_effective_token_serial(void)
 }
 extern "C++" void *tt_sec_capture_pipe_token(int level, bool effective_only)
 {
-    token *src = thread_token(tt_current());
+    token *src = tt_thread_has_teb() ? thread_token(tt_current()) : nullptr;
     bool from_thread = src != nullptr;
     if (!src) src = process_token();
     token *t = token_copy(src, imp_kind(level) | (src->kind & IMP_ANONYMOUS));

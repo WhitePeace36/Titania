@@ -90,15 +90,16 @@ namespace {
 constexpr int NSLOTS = 256;
 enum { S_FREE, S_LISTENING, S_CONNECTED, S_DISCONNECTED };
 struct stream_void { uint64_t from, to; };
+constexpr uint32_t STREAM_VOIDS_MAX = 16;
 struct dir_stream {
     uint32_t wr_lock;     /* 0 = free, else owner Linux tid (bit 31 = contended) */
-    uint32_t wr_pid;      /* owner Linux pid while blocking byte-pipe write is waiting, else 0 */
+    uint32_t wr_pid;      /* owner Linux pid while blocking byte-pipe write is waiting (bit 31 = claiming), else 0 */
     uint64_t wr_base;     /* monotonic socket stream offset where active blocking write began */
     uint64_t wr_sent;     /* monotonic socket stream offset up to which active blocking write sent */
     uint64_t wr_total;    /* total bytes of active blocking write (for PeekNamedPipe) */
     uint32_t void_n;      /* active void ranges in voids[0..void_n-1] (sorted, disjoint) */
-    uint32_t void_lock;   /* spin/futex lock protecting voids[] & void_n */
-    stream_void voids[8];
+    uint32_t void_lock;   /* spin/futex lock (owner Linux tid) protecting voids[] & void_n */
+    stream_void voids[STREAM_VOIDS_MAX];
 };
 struct ns_slot { uint32_t state, server_pid, client_pid, open_mode; uint64_t gen, disc_gen; uint32_t out_size, in_size, sock_id, accepting /* atomic: the server's overlapped ConnectNamedPipe operations not completed yet */; uint64_t s_wr, c_rd, c_wr, s_rd;
                  uint32_t c_sqos /* the client's SECURITY_QUALITY_OF_SERVICE: level | SQOS_STATIC | SQOS_EFFECTIVE_ONLY */,
@@ -107,11 +108,11 @@ struct ns_slot { uint32_t state, server_pid, client_pid, open_mode; uint64_t gen
                  uint32_t s_rd_pend, c_rd_pend /* atomic SEQ_CST: pending readers per end for xpw Dekker guard */;
                  dir_stream ds[2]; /* 0 = server->client, 1 = client->server (PIB-3 in-socket serialization & void ranges) */ };
 struct ns_page { uint32_t magic, seq, max_inst, pipe_mode, timeout, nslots /* slots ever used */; uint64_t next_gen; char name[256]; ns_slot slots[NSLOTS]; };
-static_assert(sizeof(dir_stream) == 168 && sizeof(ns_slot) == 448 && offsetof(ns_slot, gen) == 16 && offsetof(ns_slot, out_size) == 32 &&
+static_assert(sizeof(dir_stream) == 296 && sizeof(ns_slot) == 704 && offsetof(ns_slot, gen) == 16 && offsetof(ns_slot, out_size) == 32 &&
               offsetof(ns_slot, s_wr) == 48 && offsetof(ns_slot, ds) == 112 &&
               offsetof(ns_page, next_gen) == 24 && offsetof(ns_page, name) == 32 &&
-              offsetof(ns_page, slots) == 288 && sizeof(ns_page) == 288 + NSLOTS * 448, "one layout for 32- and 64-bit processes");
-constexpr uint32_t NS_MAGIC = 0x54504E38;   /* "TPN8" */
+              offsetof(ns_page, slots) == 288 && sizeof(ns_page) == 288 + NSLOTS * 704, "one layout for 32- and 64-bit processes");
+constexpr uint32_t NS_MAGIC = 0x54504E39;   /* "TPN9" */
 constexpr uint32_t SQOS_STATIC = 0x100;   /* c_sqos: static context tracking, captured at open */
 constexpr uint32_t SQOS_EFFECTIVE_ONLY = 0x200;   /* c_sqos: strip disabled privileges */
 /* c_sqos: two bits each, the server's end and (<< 1) the client's (end_bit). A new client clears all but SHARED_END of the server */
@@ -418,21 +419,17 @@ static std::string tok_sidecar_path(const ns *n, int slot, uint64_t gen)
 static void write_tok_sidecar(const ns *n, int slot, uint64_t gen, void *tok)
 {
     std::vector<uint8_t> blob = tt_sec_pipe_token_blob(tok);
-    if (blob.empty()) return;
-    std::string dst = tok_sidecar_path(n, slot, gen);
-    std::string tmp = dst + ".tmp." + std::to_string((long)syscall(SYS_gettid));
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) return;
-    bool ok = tt_write_all_fd(fd, blob.data(), blob.size());
-    close(fd);
-    if (ok) { if (rename(tmp.c_str(), dst.c_str()) != 0) unlink(tmp.c_str()); }
-    else unlink(tmp.c_str());
+    if (!blob.empty())
+        tt_write_file_atomic(tok_sidecar_path(n, slot, gen).c_str(), blob.data(), blob.size(), 0600, false);
 }
 static void publish_client_token(ns *n, int slot, uint64_t gen, uint32_t sqos, bool cross_proc,
                                  uint64_t *cached_serial = nullptr, uint64_t *cached_gen = nullptr, bool guard_held = false)
 {
+    bool shared_any = (sqos & (3u * SHARED_END)) != 0;
     uint64_t ser = cached_serial ? tt_sec_effective_token_serial() : 0;
-    if (cached_serial && cached_gen && *cached_gen == gen && *cached_serial == ser) return;
+    if (!shared_any && cached_serial && cached_gen &&
+        __atomic_load_n(cached_gen, __ATOMIC_ACQUIRE) == gen &&
+        __atomic_load_n(cached_serial, __ATOMIC_ACQUIRE) == ser) return;
     void *tok = tt_sec_capture_pipe_token((int)(sqos & 3u), (sqos & SQOS_EFFECTIVE_ONLY) != 0);
     if (cross_proc) write_tok_sidecar(n, slot, gen, tok);
     void *old_tok = nullptr;
@@ -447,7 +444,10 @@ static void publish_client_token(ns *n, int slot, uint64_t gen, uint32_t sqos, b
         ent = { gen, tok };
     }
     tt_sec_release_pipe_token(old_tok);
-    if (cached_serial && cached_gen) { *cached_serial = ser; *cached_gen = gen; }
+    if (cached_serial && cached_gen) {
+        __atomic_store_n(cached_serial, ser, __ATOMIC_RELEASE);
+        __atomic_store_n(cached_gen, gen, __ATOMIC_RELEASE);
+    }
 }
 pthread_rwlock_t ns_lock = PTHREAD_RWLOCK_INITIALIZER;   /* protects nss list and n->refs only */
 std::vector<ns *> nss;
@@ -911,14 +911,36 @@ static inline uint32_t pipe_self_tid(void)
     }
     return (uint32_t)syscall(SYS_gettid);
 }
+static bool tid_is_dead(pid_t tid)
+{
+    if (tid <= 0) return true;
+    if (kill(tid, 0) < 0 && errno == ESRCH) return true;
+    char path[48], buf[256];
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)tid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT || errno == ESRCH;
+    ssize_t n;
+    do n = read(fd, buf, sizeof buf - 1); while (n < 0 && errno == EINTR);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    const char *rp = strrchr(buf, ')');
+    return rp && rp[1] == ' ' && (rp[2] == 'Z' || rp[2] == 'X');
+}
 static inline void ds_vlock(dir_stream *ds)
 {
     tt_nosuspend_enter();
+    const uint32_t my_tid = pipe_self_tid();
     for (int i = 0; ; i++) {
         uint32_t z = 0;
-        if (__atomic_compare_exchange_n(&ds->void_lock, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-        if (i < 64) __builtin_ia32_pause();
-        else { struct timespec ts = { 0, 100000L }; syscall(SYS_futex, &ds->void_lock, FUTEX_WAIT, 1u, &ts, nullptr, 0); }
+        if (__atomic_compare_exchange_n(&ds->void_lock, &z, my_tid, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        if (i < 64) { __builtin_ia32_pause(); continue; }
+        if (z != 0 && tid_is_dead((pid_t)z)) {
+            if (__atomic_compare_exchange_n(&ds->void_lock, &z, my_tid, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            continue;
+        }
+        struct timespec ts = { 0, 100000L };
+        syscall(SYS_futex, &ds->void_lock, FUTEX_WAIT, z, &ts, nullptr, 0);
     }
 }
 static inline void ds_vunlock(dir_stream *ds)
@@ -937,30 +959,54 @@ static inline void ds_wr_unlock(dir_stream *ds)
     if (__builtin_expect(__atomic_exchange_n(&ds->wr_lock, 0u, __ATOMIC_RELEASE) & WR_LOCK_CONT, 0))
         syscall(SYS_futex, &ds->wr_lock, FUTEX_WAKE, INT32_MAX, nullptr, nullptr, 0);
 }
-/* Record cancelled/dead stream range [from, to) in monotonic socket coordinates and expand SO_SNDBUF so subsequent writes never block behind void bytes. */
+/* Record cancelled/dead stream range [from, to) in monotonic socket coordinates (strictly sorted, merging only
+ * overlapping/adjacent intervals; never overwrites valid data) and expand SO_SNDBUF headroom. */
 static void ds_add_void(tt_pipe *p, ns_slot *sl, int dir, int fd, uint64_t from, uint64_t to)
 {
     if (!sl || to <= from) return;
     dir_stream *ds = &sl->ds[dir];
     const bool from_server = (dir == 0);
-    uint64_t rd = __atomic_load_n(from_server ? &sl->c_rd : &sl->s_rd, __ATOMIC_SEQ_CST);
-    if (to <= rd) return;
-    if (from < rd) from = rd;
-    ds_vlock(ds);
-    uint32_t dst = 0;
-    uint32_t n = ds->void_n <= 8 ? ds->void_n : 8u;
-    for (uint32_t i = 0; i < n; i++)
-        if (ds->voids[i].to > rd) ds->voids[dst++] = ds->voids[i];
-    if (dst > 0 && ds->voids[dst - 1].to >= from) {
-        if (to > ds->voids[dst - 1].to) ds->voids[dst - 1].to = to;
-    } else if (dst < 8) {
-        ds->voids[dst++] = { from, to };
-    } else {
-        ds->voids[7].to = std::max(ds->voids[7].to, to);
+    for (int wait_round = 0; ; wait_round++) {
+        uint64_t rd = __atomic_load_n(from_server ? &sl->c_rd : &sl->s_rd, __ATOMIC_SEQ_CST);
+        if (to <= rd) return;
+        if (from < rd) from = rd;
+        ds_vlock(ds);
+        uint32_t dst = 0;
+        uint32_t n = ds->void_n <= STREAM_VOIDS_MAX ? ds->void_n : STREAM_VOIDS_MAX;
+        for (uint32_t i = 0; i < n; i++)
+            if (ds->voids[i].to > rd) ds->voids[dst++] = ds->voids[i];
+        uint32_t ins = 0;
+        while (ins < dst && ds->voids[ins].to < from) ins++;
+        uint32_t end = ins;
+        uint64_t mf = from, mt = to;
+        while (end < dst && ds->voids[end].from <= mt) {
+            if (ds->voids[end].from < mf) mf = ds->voids[end].from;
+            if (ds->voids[end].to > mt) mt = ds->voids[end].to;
+            end++;
+        }
+        if (end > ins) {
+            ds->voids[ins] = { mf, mt };
+            uint32_t shift = end - ins - 1;
+            if (shift) {
+                for (uint32_t i = end; i < dst; i++) ds->voids[i - shift] = ds->voids[i];
+                dst -= shift;
+            }
+        } else if (dst < STREAM_VOIDS_MAX) {
+            for (uint32_t i = dst; i > ins; i--) ds->voids[i] = ds->voids[i - 1];
+            ds->voids[ins] = { mf, mt };
+            dst++;
+        } else {
+            ds->void_n = dst;
+            ds_vunlock(ds);
+            if ((fd >= 0 && p && other_closed(p, fd)) || wait_round >= 2000) return;
+            usleep(500);
+            continue;
+        }
+        ds->void_n = dst;
+        __atomic_or_fetch(&sl->c_sqos, end_bit(STREAM_VOID, from_server), __ATOMIC_SEQ_CST);
+        ds_vunlock(ds);
+        break;
     }
-    ds->void_n = dst;
-    __atomic_or_fetch(&sl->c_sqos, end_bit(STREAM_VOID, from_server), __ATOMIC_SEQ_CST);
-    ds_vunlock(ds);
     if (fd >= 0) {
         const int most = 32 << 20;
         __atomic_or_fetch(&sl->c_sqos, end_bit(MANY, from_server), __ATOMIC_SEQ_CST);
@@ -979,7 +1025,7 @@ static uint64_t ds_void_after(ns_slot *sl, int dir, uint64_t rd)
     dir_stream *ds = &sl->ds[dir];
     ds_vlock(ds);
     uint64_t sum = 0;
-    uint32_t n = ds->void_n <= 8 ? ds->void_n : 8u;
+    uint32_t n = ds->void_n <= STREAM_VOIDS_MAX ? ds->void_n : STREAM_VOIDS_MAX;
     for (uint32_t i = 0; i < n; i++) {
         if (ds->voids[i].to > rd) {
             uint64_t f = ds->voids[i].from > rd ? ds->voids[i].from : rd;
@@ -997,11 +1043,11 @@ static uint64_t ds_active_pending(ns_slot *sl, int dir)
         return 0;
     dir_stream *ds = &sl->ds[dir];
     uint32_t wpid = __atomic_load_n(&ds->wr_pid, __ATOMIC_ACQUIRE);
-    if (!wpid) return 0;
+    if (!wpid || (wpid & WR_LOCK_CONT)) return 0;
     uint64_t base = __atomic_load_n(&ds->wr_base, __ATOMIC_ACQUIRE);
     uint64_t sent = __atomic_load_n(&ds->wr_sent, __ATOMIC_ACQUIRE);
     uint64_t tot = __atomic_load_n(&ds->wr_total, __ATOMIC_ACQUIRE);
-    if (!__atomic_load_n(&ds->wr_pid, __ATOMIC_ACQUIRE)) return 0;
+    if (__atomic_load_n(&ds->wr_pid, __ATOMIC_ACQUIRE) != wpid) return 0;
     return base + tot > sent ? (base + tot - sent) : 0;
 }
 /* Reader side (p->rl held): detect dead blocking writer and drain any void bytes at current read position;
@@ -1017,12 +1063,13 @@ static void stream_drain_voids_locked(tt_pipe *p, int fd, ns_slot *sl, DWORD *ca
     dir_stream *ds = &sl->ds[dir];
     if (sq & end_bit(STREAM_ACTIVE, from_server)) {
         uint32_t wpid = __atomic_load_n(&ds->wr_pid, __ATOMIC_ACQUIRE);
-        if (wpid && (other_closed(p, fd) || (kill((pid_t)wpid, 0) < 0 && errno == ESRCH))) {
-            uint64_t base = __atomic_load_n(&ds->wr_base, __ATOMIC_ACQUIRE);
-            uint64_t sent = __atomic_load_n(&ds->wr_sent, __ATOMIC_ACQUIRE);
-            if (__atomic_compare_exchange_n(&ds->wr_pid, &wpid, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                __atomic_and_fetch(&sl->c_sqos, ~end_bit(STREAM_ACTIVE, from_server), __ATOMIC_SEQ_CST);
+        if (wpid && !(wpid & WR_LOCK_CONT) && (other_closed(p, fd) || tid_is_dead((pid_t)wpid))) {
+            if (__atomic_compare_exchange_n(&ds->wr_pid, &wpid, wpid | WR_LOCK_CONT, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                uint64_t base = __atomic_load_n(&ds->wr_base, __ATOMIC_ACQUIRE);
+                uint64_t sent = __atomic_load_n(&ds->wr_sent, __ATOMIC_ACQUIRE);
                 if (sent > base) ds_add_void(p, sl, dir, -1, base, sent);
+                __atomic_and_fetch(&sl->c_sqos, ~end_bit(STREAM_ACTIVE, from_server), __ATOMIC_SEQ_CST);
+                __atomic_store_n(&ds->wr_pid, 0u, __ATOMIC_RELEASE);
             }
             sq = __atomic_load_n(&sl->c_sqos, __ATOMIC_SEQ_CST);
         }
@@ -1033,7 +1080,7 @@ static void stream_drain_voids_locked(tt_pipe *p, int fd, ns_slot *sl, DWORD *ca
         uint64_t rd = __atomic_load_n(p->server ? &sl->s_rd : &sl->c_rd, __ATOMIC_SEQ_CST);
         uint64_t skip = 0, until = UINT64_MAX;
         ds_vlock(ds);
-        uint32_t dst = 0, n = ds->void_n <= 8 ? ds->void_n : 8u;
+        uint32_t dst = 0, n = ds->void_n <= STREAM_VOIDS_MAX ? ds->void_n : STREAM_VOIDS_MAX;
         for (uint32_t i = 0; i < n; i++)
             if (ds->voids[i].to > rd) ds->voids[dst++] = ds->voids[i];
         ds->void_n = dst;
@@ -1060,7 +1107,7 @@ static void stream_drain_voids_locked(tt_pipe *p, int fd, ns_slot *sl, DWORD *ca
         return;   /* EOF or EAGAIN */
     }
 }
-/* n more bytes fit in the buffer the pipe was made with (a quota of 0: never, the socket's own limit counts) */
+/* n more bytes fit in the buffer the pipe was made with (a quota of 0: never, unless unread void bytes occupy the socket) */
 bool quota_fits(tt_pipe *p, size_t n)
 {
     ns_slot *sl = slot_of(p);
@@ -1068,7 +1115,8 @@ bool quota_fits(tt_pipe *p, size_t n)
     const uint64_t wr = __atomic_load_n(p->server ? &sl->s_wr : &sl->c_wr, __ATOMIC_ACQUIRE), rd = __atomic_load_n(p->server ? &sl->c_rd : &sl->s_rd, __ATOMIC_ACQUIRE);
     const uint64_t vd = p->message ? 0 : ds_void_after(sl, p->server ? 0 : 1, rd);
     const uint64_t used = wr > rd + vd ? wr - rd - vd : 0;
-    const uint32_t q = p->server ? sl->out_size : sl->in_size;
+    uint32_t q = p->server ? sl->out_size : sl->in_size;
+    if (!q && vd) q = 65536u;
     return q && used + n <= q;
 }
 /* `put` sends n bytes and does not wait. Linux charges 768 bytes and more for the smallest piece, Windows counts what is in it (26100, run 25
@@ -1841,7 +1889,7 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
             if (__atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == p->gen) {
                 uint32_t q = __atomic_load_n(&sl->c_sqos, __ATOMIC_ACQUIRE);
                 if (!(q & SQOS_STATIC)) {
-                    bool xproc = __atomic_load_n(&sl->server_pid, __ATOMIC_ACQUIRE) != (uint32_t)tt_self_pid() || (q & SHARED_END) != 0;
+                    bool xproc = __atomic_load_n(&sl->server_pid, __ATOMIC_ACQUIRE) != (uint32_t)tt_self_pid() || (q & (3u * SHARED_END)) != 0;
                     publish_client_token(p->n, p->slot, p->gen, q, xproc, &p->cap_tok_serial, &p->cap_tok_gen);
                 }
             }
@@ -1855,20 +1903,30 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
     long_msg own, &m = drain_msg ? *drain_msg : own;
     ns_slot *ds_sl = nullptr;
     int ds_dir = p->server ? 0 : 1;
-    bool ds_locked = false, ds_active = false;
+    bool ds_locked = false, ds_active = false, ds_completed = false, ds_ns_held = false;
     uint64_t ds_base = 0;
     auto ds_abort = [&]() {
-        if (!ds_locked) return;
-        dir_stream *ds = &ds_sl->ds[ds_dir];
-        if (ds_active) {
-            uint64_t sent_to = ds_base + *done;
-            __atomic_store_n(&ds->wr_pid, 0u, __ATOMIC_RELEASE);
-            __atomic_and_fetch(&ds_sl->c_sqos, ~end_bit(STREAM_ACTIVE, p->server), __ATOMIC_SEQ_CST);
-            if (*done) { ds_add_void(p, ds_sl, ds_dir, fd, ds_base, sent_to); *done = 0; }
-            ds_active = false;
+        if (ds_locked) {
+            dir_stream *ds = &ds_sl->ds[ds_dir];
+            if (ds_active || (block && !ds_completed && *done > 0)) {
+                uint64_t sent_to = ds_base + *done;
+                if (block && !ds_completed && *done > 0) {
+                    ds_add_void(p, ds_sl, ds_dir, fd, ds_base, sent_to);
+                    *done = 0;
+                }
+                if (ds_active) {
+                    __atomic_and_fetch(&ds_sl->c_sqos, ~end_bit(STREAM_ACTIVE, p->server), __ATOMIC_SEQ_CST);
+                    __atomic_store_n(&ds->wr_pid, 0u, __ATOMIC_RELEASE);
+                    ds_active = false;
+                }
+            }
+            ds_locked = false;
+            ds_wr_unlock(ds);
         }
-        ds_locked = false;
-        ds_wr_unlock(ds);
+        if (ds_ns_held) {
+            ds_ns_held = false;
+            tt_nosuspend_leave();
+        }
     };
     struct DsGuard {
         decltype(ds_abort) &abort_fn;
@@ -1932,12 +1990,14 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
         return 0;
     }
     /* Byte pipe: hold per-direction shared wr_lock so blocking writes never interleave with other writers,
-     * and record active/void ranges only if the write actually blocks (zero overhead on fast socket writes). */
+     * keeping nosuspend across uncontended non-blocking sends until PipeHold is armed on EAGAIN. */
     if (ns_slot *sl = slot_of(p); sl && (p->server || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == p->gen)) {
         ds_sl = sl;
         dir_stream *ds = &sl->ds[ds_dir];
         const uint32_t my_tid = pipe_self_tid();
+        if (!hold) { tt_nosuspend_enter(); ds_ns_held = true; }
         if (__builtin_expect(!ds_wr_try_lock(ds, my_tid), 0)) {
+            if (ds_ns_held) { ds_ns_held = false; tt_nosuspend_leave(); }
             if (!block) return (p->nowait && *done) ? 0 : (p->nowait ? 0 : ST_PENDING);
             hold_on();
             for (;;) {
@@ -1946,16 +2006,33 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
                 if (sio_on && sio.begin() && sio.cancelled()) return ST_CANCELLED;
                 if (other_closed(p, fd)) return gone();
                 uint32_t cur = __atomic_load_n(&ds->wr_lock, __ATOMIC_ACQUIRE);
-                if (cur == 0) { if (ds_wr_try_lock(ds, my_tid)) break; continue; }
+                if (cur == 0) {
+                    tt_nosuspend_enter();
+                    bool got = ds_wr_try_lock(ds, my_tid);
+                    if (got) ds_locked = true;
+                    tt_nosuspend_leave();
+                    if (got) break;
+                    continue;
+                }
                 pid_t otid = (pid_t)(cur & ~WR_LOCK_CONT);
-                if (otid > 0 && kill(otid, 0) < 0 && errno == ESRCH) {
-                    if (__atomic_compare_exchange_n(&ds->wr_lock, &cur, my_tid | (cur & WR_LOCK_CONT), false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                        uint32_t wpid = __atomic_exchange_n(&ds->wr_pid, 0u, __ATOMIC_ACQ_REL);
-                        if (wpid) {
-                            __atomic_and_fetch(&sl->c_sqos, ~end_bit(STREAM_ACTIVE, p->server), __ATOMIC_SEQ_CST);
-                            uint64_t b0 = __atomic_load_n(&ds->wr_base, __ATOMIC_ACQUIRE);
-                            uint64_t s0 = __atomic_load_n(&ds->wr_sent, __ATOMIC_ACQUIRE);
-                            if (s0 > b0) ds_add_void(p, sl, ds_dir, fd, b0, s0);
+                if (otid > 0 && tid_is_dead(otid)) {
+                    tt_nosuspend_enter();
+                    bool stole = __atomic_compare_exchange_n(&ds->wr_lock, &cur, my_tid | (cur & WR_LOCK_CONT), false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+                    if (stole) ds_locked = true;
+                    tt_nosuspend_leave();
+                    if (stole) {
+                        for (int tries = 0; tries < 2000; tries++) {
+                            uint32_t wpid = __atomic_load_n(&ds->wr_pid, __ATOMIC_ACQUIRE);
+                            if (!wpid) break;
+                            if (wpid & WR_LOCK_CONT) { usleep(100); continue; }
+                            if (__atomic_compare_exchange_n(&ds->wr_pid, &wpid, wpid | WR_LOCK_CONT, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                                uint64_t b0 = __atomic_load_n(&ds->wr_base, __ATOMIC_ACQUIRE);
+                                uint64_t s0 = __atomic_load_n(&ds->wr_sent, __ATOMIC_ACQUIRE);
+                                if (s0 > b0) ds_add_void(p, sl, ds_dir, fd, b0, s0);
+                                __atomic_and_fetch(&sl->c_sqos, ~end_bit(STREAM_ACTIVE, p->server), __ATOMIC_SEQ_CST);
+                                __atomic_store_n(&ds->wr_pid, 0u, __ATOMIC_RELEASE);
+                                break;
+                            }
                         }
                         break;
                     }
@@ -1969,25 +2046,29 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
                 waited = true;
                 syscall(SYS_futex, &ds->wr_lock, FUTEX_WAIT, cur, &ts, nullptr, 0);
             }
+        } else {
+            ds_locked = true;
         }
-        ds_locked = true;
         ds_base = __atomic_load_n(p->server ? &sl->s_wr : &sl->c_wr, __ATOMIC_ACQUIRE);
     }
+    auto ds_mark_active = [&]() {
+        if (!ds_locked || ds_active) return;
+        dir_stream *ds = &ds_sl->ds[ds_dir];
+        __atomic_store_n(&ds->wr_base, ds_base, __ATOMIC_RELAXED);
+        __atomic_store_n(&ds->wr_sent, ds_base + *done, __ATOMIC_RELAXED);
+        __atomic_store_n(&ds->wr_total, (uint64_t)n, __ATOMIC_RELAXED);
+        __atomic_store_n(&ds->wr_pid, (uint32_t)getpid(), __ATOMIC_RELEASE);
+        __atomic_or_fetch(&ds_sl->c_sqos, end_bit(STREAM_ACTIVE, p->server), __ATOMIC_SEQ_CST);
+        ds_active = true;
+    };
     for (;;) {
         if (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd) return ST_PIPE_DISCONNECTED;
         ssize_t r = quota_send(p, fd, n - *done, [&] { return send(fd, b + *done, n - *done, MSG_NOSIGNAL | MSG_DONTWAIT); });
         if (r < 0 && errno == EAGAIN && block) {
-            if (ds_locked && !ds_active) {
-                dir_stream *ds = &ds_sl->ds[ds_dir];
-                __atomic_store_n(&ds->wr_base, ds_base, __ATOMIC_RELAXED);
-                __atomic_store_n(&ds->wr_sent, ds_base + *done, __ATOMIC_RELAXED);
-                __atomic_store_n(&ds->wr_total, (uint64_t)n, __ATOMIC_RELAXED);
-                __atomic_store_n(&ds->wr_pid, (uint32_t)getpid(), __ATOMIC_RELEASE);
-                __atomic_or_fetch(&ds_sl->c_sqos, end_bit(STREAM_ACTIVE, p->server), __ATOMIC_SEQ_CST);
-                ds_active = true;
-            }
+            ds_mark_active();
             struct pollfd pf = { fd, POLLOUT, 0 };
             hold_on();
+            if (ds_ns_held) { ds_ns_held = false; tt_nosuspend_leave(); }
             if (pipe_sio_poll(sio, sio_on && p->alertable, &pf, -1) < 0) { if (errno == ECANCELED) return ST_CANCELLED; if (errno != EINTR) return ST_IO_DEVICE_ERROR; }
             if ((pf.revents & POLLNVAL) || (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd)) return ST_PIPE_DISCONNECTED;
             waited = true;
@@ -2000,14 +2081,18 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
         }
         *done += (DWORD)r;
         count_sent(p, (uint64_t)r);
-        if (ds_active) __atomic_store_n(&ds_sl->ds[ds_dir].wr_sent, ds_base + *done, __ATOMIC_RELEASE);
         if (*done >= n || (!block && p->nowait)) {
+            ds_completed = true;
             if (ds_active) {
-                __atomic_store_n(&ds_sl->ds[ds_dir].wr_pid, 0u, __ATOMIC_RELEASE);
                 __atomic_and_fetch(&ds_sl->c_sqos, ~end_bit(STREAM_ACTIVE, p->server), __ATOMIC_SEQ_CST);
+                __atomic_store_n(&ds_sl->ds[ds_dir].wr_pid, 0u, __ATOMIC_RELEASE);
                 ds_active = false;
             }
             return 0;
+        }
+        if (block) {
+            if (!ds_active) ds_mark_active();
+            else __atomic_store_n(&ds_sl->ds[ds_dir].wr_sent, ds_base + *done, __ATOMIC_RELEASE);
         }
     }
 }
@@ -3480,7 +3565,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
         if (!p->server && sl && __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == p->gen) {
             uint32_t q = __atomic_load_n(&sl->c_sqos, __ATOMIC_ACQUIRE);
             if (!(q & SQOS_STATIC)) {
-                bool xproc = __atomic_load_n(&sl->server_pid, __ATOMIC_ACQUIRE) != (uint32_t)tt_self_pid() || (q & SHARED_END) != 0;
+                bool xproc = __atomic_load_n(&sl->server_pid, __ATOMIC_ACQUIRE) != (uint32_t)tt_self_pid() || (q & (3u * SHARED_END)) != 0;
                 publish_client_token(p->n, p->slot, p->gen, q, xproc, &p->cap_tok_serial, &p->cap_tok_gen);
             }
         }
@@ -5884,7 +5969,14 @@ int tt_pipe_client_imp_level(tt_object *o, void **tok_out)
     if (!(q & SQOS_STATIC) && __atomic_load_n(&p->read_gen, __ATOMIC_ACQUIRE) != g &&
         __atomic_load_n(&sl->s_rd, __ATOMIC_ACQUIRE) == 0) return -1;
     if (tok_out && p->n && p->slot >= 0) {
-        {
+        bool prefer_sidecar = (q & (3u * SHARED_END)) != 0 ||
+            __atomic_load_n(&sl->client_pid, __ATOMIC_ACQUIRE) != (uint32_t)tt_self_pid();
+        if (prefer_sidecar) {
+            std::vector<uint8_t> blob;
+            if (tt_read_regular_file(tok_sidecar_path(p->n, p->slot, g).c_str(), blob, 1u << 20))
+                *tok_out = tt_sec_pipe_token_from_blob(blob.data(), blob.size(), (int)(q & 3u));
+        }
+        if (!*tok_out) {
             tt::ScopedLock l(p->n->lock);
             auto it = p->n->client_toks.find(p->slot);
             if (it != p->n->client_toks.end() && it->second.first == g && it->second.second) {
@@ -5892,7 +5984,7 @@ int tt_pipe_client_imp_level(tt_object *o, void **tok_out)
                 *tok_out = it->second.second;
             }
         }
-        if (!*tok_out) {
+        if (!*tok_out && !prefer_sidecar) {
             std::vector<uint8_t> blob;
             if (tt_read_regular_file(tok_sidecar_path(p->n, p->slot, g).c_str(), blob, 1u << 20))
                 *tok_out = tt_sec_pipe_token_from_blob(blob.data(), blob.size(), (int)(q & 3u));

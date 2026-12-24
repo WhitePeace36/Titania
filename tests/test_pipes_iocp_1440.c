@@ -31,6 +31,7 @@ struct s5_ctx {
     HANDLE port;
     HANDLE go_ev;
     HANDLE block_ev;
+    HANDLE exit_ev;
     HANDLE other_port;
     HANDLE got_ev;
     CRITICAL_SECTION *cs;
@@ -38,7 +39,7 @@ struct s5_ctx {
     volatile LONG max_active;
     volatile LONG done;
     volatile LONG saw77;
-    volatile LONG mode;   /* 0=compute 25ms, 1=block_ev, 2=sleep, 3=cs, 4=other_port, 5=wait_go */
+    volatile LONG mode;   /* 0=compute 25ms, 1=block_ev, 2=sleep, 3=cs, 4=other_port, 5=wait_go, 6=self_poll0, 7=block_then_sleep */
     DWORD hold_ms;
     ULONGLONG t_got;
 };
@@ -102,6 +103,26 @@ static DWORD WINAPI s5_worker(void *arg)
                 while (WaitForSingleObject(c->block_ev, 0) != WAIT_OBJECT_0 && GetTickCount64() < lim)
                     spin_ms(2);
             }
+        } else if (mode == 6) {
+            if (key == 1) {
+                SetEvent(c->got_ev);
+                DWORD n2 = 0; ULONG_PTR k2 = 0; OVERLAPPED *o2 = NULL;
+                GetQueuedCompletionStatus(c->port, &n2, &k2, &o2, 0);
+                spin_ms(60);
+            } else {
+                spin_ms(20);
+            }
+        } else if (mode == 7) {
+            if (key == 1) {
+                SetEvent(c->got_ev);
+                ULONGLONG lim = GetTickCount64() + 1500;
+                while (WaitForSingleObject(c->block_ev, 0) != WAIT_OBJECT_0 && GetTickCount64() < lim)
+                    spin_ms(2);
+                WaitForSingleObject(c->exit_ev, 5000);
+            } else if (key == 88) {
+                InterlockedExchange(&c->saw77, 1);
+                SetEvent(c->go_ev);
+            }
         }
         InterlockedDecrement(&c->active);
         InterlockedIncrement(&c->done);
@@ -129,6 +150,30 @@ static DWORD WINAPI sus_waiter(void *arg)
     InterlockedExchange(&c->done, 1);
     return 0;
 }
+
+static DWORD WINAPI s5_timeout_looker(void *arg)
+{
+    HANDLE *p = (HANDLE *)arg;
+    SetEvent(p[1]);
+    DWORD n = 0; ULONG_PTR k = 0; OVERLAPPED *ov = NULL;
+    GetQueuedCompletionStatus(p[0], &n, &k, &ov, 35);
+    SetEvent(p[2]);
+    WaitForSingleObject(p[3], 5000);
+    return 0;
+}
+
+static int s5_shared_child(const char *hstr)
+{
+    HANDLE port = (HANDLE)(ULONG_PTR)_strtoui64(hstr, NULL, 16);
+    Sleep(30);
+    PostQueuedCompletionStatus(port, 0, 10, NULL);
+    PostQueuedCompletionStatus(port, 0, 20, NULL);
+    return 0;
+}
+
+typedef struct { USHORT Length, MaximumLength; PWSTR Buffer; } USTR_;
+typedef struct { ULONG Length; HANDLE RootDirectory; USTR_ *ObjectName; ULONG Attributes; PVOID SecurityDescriptor; PVOID SecurityQualityOfService; } OA_;
+typedef LONG (WINAPI *pNtCreateIoCompletion)(HANDLE *, ACCESS_MASK, OA_ *, ULONG);
 
 static void test_scale5(void)
 {
@@ -284,6 +329,124 @@ static void test_scale5(void)
         CloseHandle(port);
     }
 
+    /* Review #5: named NtCreateIoCompletion(threads=1) enforces concurrency limit */
+    {
+        pNtCreateIoCompletion pCreate = (pNtCreateIoCompletion)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateIoCompletion");
+        if (pCreate) {
+            WCHAR nb[96];
+            swprintf(nb, 96, L"\\BaseNamedObjects\\s5_named_%lu", GetCurrentProcessId());
+            USTR_ us = { (USHORT)(wcslen(nb) * sizeof(WCHAR)), (USHORT)((wcslen(nb) + 1) * sizeof(WCHAR)), nb };
+            OA_ oa = { sizeof oa, NULL, &us, 0x40, NULL, NULL };
+            struct s5_ctx c = { 0 };
+            LONG st = pCreate(&c.port, 0x1F0003, &oa, 1);
+            CHECK(st == 0 && c.port != NULL, "named NtCreateIoCompletion st=%#lx", (unsigned long)st);
+            if (st == 0 && c.port) {
+                c.mode = 0; c.hold_ms = 25;
+                HANDLE th[4];
+                for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, s5_worker, &c, 0, NULL);
+                Sleep(20);
+                for (int i = 0; i < 6; i++) PostQueuedCompletionStatus(c.port, 0, (ULONG_PTR)(i + 1), NULL);
+                ULONGLONG lim = GetTickCount64() + 3000;
+                while (c.done < 6 && GetTickCount64() < lim) Sleep(5);
+                CHECK(c.done == 6 && c.max_active == 1, "named limit=1 done=%ld max_active=%ld (want 1)", c.done, c.max_active);
+                for (int i = 0; i < 4; i++) PostQueuedCompletionStatus(c.port, 0, 0xDEAD, NULL);
+                WaitForMultipleObjects(4, th, TRUE, 5000);
+                for (int i = 0; i < 4; i++) CloseHandle(th[i]);
+                CloseHandle(c.port);
+            }
+        }
+    }
+
+    /* Review #6: running member doing 0ms poll on same port stays running (limit=1) */
+    {
+        struct s5_ctx c = { 0 };
+        c.port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+        c.got_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        c.mode = 6;
+        HANDLE th[2];
+        for (int i = 0; i < 2; i++) th[i] = CreateThread(NULL, 0, s5_worker, &c, 0, NULL);
+        Sleep(15);
+        PostQueuedCompletionStatus(c.port, 0, 1, NULL);
+        CHECK(WaitForSingleObject(c.got_ev, 2000) == WAIT_OBJECT_0, "poll0 worker1 start");
+        Sleep(15);
+        PostQueuedCompletionStatus(c.port, 0, 2, NULL);
+        ULONGLONG lim = GetTickCount64() + 3000;
+        while (c.done < 2 && GetTickCount64() < lim) Sleep(5);
+        CHECK(c.done == 2 && c.max_active == 1, "poll0 same-port max_active=%ld (want 1)", c.max_active);
+        for (int i = 0; i < 2; i++) PostQueuedCompletionStatus(c.port, 0, 0xDEAD, NULL);
+        WaitForMultipleObjects(2, th, TRUE, 5000);
+        for (int i = 0; i < 2; i++) CloseHandle(th[i]);
+        CloseHandle(c.port); CloseHandle(c.got_ev);
+    }
+
+    /* Review #2: sole looking waiter timing out hands looking role to idle waiter */
+    {
+        struct s5_ctx c = { 0 };
+        c.port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+        c.got_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        c.block_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        c.exit_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        c.go_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        c.mode = 7;
+        HANDLE t1 = CreateThread(NULL, 0, s5_worker, &c, 0, NULL);
+        Sleep(15);
+        PostQueuedCompletionStatus(c.port, 0, 1, NULL);
+        CHECK(WaitForSingleObject(c.got_ev, 2000) == WAIT_OBJECT_0, "handoff worker1 start");
+        HANDLE t2 = CreateThread(NULL, 0, s5_worker, &c, 0, NULL);
+        Sleep(20);
+        HANDLE lready = CreateEventW(NULL, TRUE, FALSE, NULL);
+        HANDLE ldone = CreateEventW(NULL, TRUE, FALSE, NULL);
+        HANDLE largs[4] = { c.port, lready, ldone, c.exit_ev };
+        HANDLE tlook = CreateThread(NULL, 0, s5_timeout_looker, largs, 0, NULL);
+        WaitForSingleObject(lready, 2000);
+        Sleep(10);
+        /* tlook is LIFO head; posting 88 makes tlook the sole looking waiter while t2 stays idle */
+        PostQueuedCompletionStatus(c.port, 0, 88, NULL);
+        WaitForSingleObject(ldone, 1000);
+        /* tlook timed out (still alive, waiting on exit_ev -> no lim_thread_exit); now t1 blocks on exit_ev */
+        SetEvent(c.block_ev);
+        CHECK(WaitForSingleObject(c.go_ev, 600) == WAIT_OBJECT_0 && c.saw77 == 1,
+              "sole-looker timeout handoff: t2 failed to wake for packet 88");
+        SetEvent(c.exit_ev);
+        for (int i = 0; i < 2; i++) PostQueuedCompletionStatus(c.port, 0, 0xDEAD, NULL);
+        WaitForSingleObject(tlook, 5000);
+        WaitForSingleObject(t1, 5000); WaitForSingleObject(t2, 5000);
+        CloseHandle(tlook); CloseHandle(lready); CloseHandle(ldone);
+        CloseHandle(t1); CloseHandle(t2);
+        CloseHandle(c.port); CloseHandle(c.got_ev); CloseHandle(c.block_ev); CloseHandle(c.exit_ev); CloseHandle(c.go_ev);
+    }
+
+    /* Review #1: shared port with suspended waiter preserves FIFO order and wakes on resume */
+    {
+        SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+        HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+        HANDLE inh = NULL;
+        CHECK(DuplicateHandle(GetCurrentProcess(), port, GetCurrentProcess(), &inh, 0, TRUE, DUPLICATE_SAME_ACCESS), "dup port");
+        struct sus_ctx w1 = { port, CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL), 0, 0 };
+        HANDLE t1 = CreateThread(NULL, 0, sus_waiter, &w1, 0, NULL);
+        WaitForSingleObject(w1.ready, 2000); Sleep(15);
+        CHECK(SuspendThread(t1) != (DWORD)-1, "SuspendThread shared w1");
+        Sleep(10);
+        char self[MAX_PATH], cmd[MAX_PATH + 64];
+        GetModuleFileNameA(NULL, self, sizeof self);
+        sprintf(cmd, "\"%s\" s5_shared_child %llx", self, (unsigned long long)(ULONG_PTR)inh);
+        STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi), "spawn s5_shared_child");
+        CloseHandle(pi.hThread);
+        WaitForSingleObject(pi.hProcess, 5000); CloseHandle(pi.hProcess);
+        CloseHandle(inh);
+        Sleep(30);
+        DWORD n = 0; ULONG_PTR k = 0; OVERLAPPED *ov = NULL;
+        CHECK(GetQueuedCompletionStatus(port, &n, &k, &ov, 500) && k == 10,
+              "SUSW-2 shared port FIFO poll got k=%lu (want 10)", (unsigned long)k);
+        CHECK(ResumeThread(t1) != (DWORD)-1, "ResumeThread shared w1");
+        CHECK(WaitForSingleObject(w1.got_ev, 1000) == WAIT_OBJECT_0 && w1.got_key == 20,
+              "SUSW-2 shared port resumed waiter got=%ld (want 20)", w1.got_key);
+        WaitForSingleObject(t1, 5000); CloseHandle(t1);
+        CloseHandle(w1.ready); CloseHandle(w1.got_ev);
+        CloseHandle(port);
+    }
+
     if (!fails) printf("TEST_PIPES_IOCP_1440 SCALE5 OK\n");
 }
 
@@ -402,6 +565,15 @@ static HANDLE spawn_pcp6(HANDLE tok, const char *mode, const WCHAR *pname, const
     if (!ok) return NULL;
     CloseHandle(pi.hThread);
     return pi.hProcess;
+}
+
+static int pcp6_shared_child(void)
+{
+    HANDLE p = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD n = 0; char ack = 0;
+    WriteFile(p, "S", 1, &n, NULL);
+    ReadFile(p, &ack, 1, &n, NULL);
+    return 0;
 }
 
 static void test_pcp6(void)
@@ -544,6 +716,41 @@ static void test_pcp6(void)
         WaitForSingleObject(ch, 5000); CloseHandle(ch); CloseHandle(srv); CloseHandle(ev);
     }
 
+    /* Subtest F (Review #11): in-process opened client handle inherited into low-IL child updates impersonation token */
+    {
+        WCHAR pname[128], self[MAX_PATH], cmd[MAX_PATH + 64];
+        swprintf(pname, 128, L"\\\\.\\pipe\\pcp6_f_%lu", GetCurrentProcessId());
+        HANDLE srv = CreateNamedPipeW(pname, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, &sa);
+        SECURITY_ATTRIBUTES sa_inh = { sizeof sa_inh, NULL, TRUE };
+        HANDLE cli = CreateFileW(pname, GENERIC_READ | GENERIC_WRITE, 0, &sa_inh, OPEN_EXISTING, 0, NULL);
+        CHECK(srv != INVALID_HANDLE_VALUE && cli != INVALID_HANDLE_VALUE, "pcp6 F open: %lu", GetLastError());
+        GetModuleFileNameW(NULL, self, MAX_PATH);
+        swprintf(cmd, MAX_PATH + 64, L"\"%ls\" pcp6_shared_child", self);
+        STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = cli;
+        si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+        BOOL ok = CreateProcessAsUserW(ltok, NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+        CHECK(ok, "spawn pcp6_shared_child: %lu", GetLastError());
+        if (ok) {
+            CloseHandle(pi.hThread);
+            char b = 0; DWORD n = 0;
+            CHECK(ReadFile(srv, &b, 1, &n, NULL) && b == 'S', "read F: %lu", GetLastError());
+            CHECK(ImpersonateNamedPipeClient(srv), "Impersonate F: %lu", GetLastError());
+            HANDLE tt = NULL;
+            if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tt)) {
+                CHECK(tok_il_rid(tt) == 0x1000 && tok_priv_count(tt) <= 1,
+                      "PCP-6 F shared-client il=%#lx privs=%lu (want 0x1000 / <=1)", tok_il_rid(tt), tok_priv_count(tt));
+                CloseHandle(tt);
+            } else CHECK(0, "OpenThreadToken F: %lu", GetLastError());
+            RevertToSelf();
+            WriteFile(srv, "k", 1, &n, NULL);
+            WaitForSingleObject(pi.hProcess, 5000); CloseHandle(pi.hProcess);
+        }
+        CloseHandle(cli); CloseHandle(srv);
+    }
+
     if (rtok) CloseHandle(rtok);
     if (ltok) CloseHandle(ltok);
     if (sd) LocalFree(sd);
@@ -557,10 +764,10 @@ static char g_big[LONG_BYTES];
 static char g_in[65536];
 static DWORD g_pid;
 
-static struct { const char *tag; HANDLE h; } g_evs[16];
+static struct { const char *tag; HANDLE h; } g_evs[32];
 static HANDLE named_ev(const char *tag)
 {
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 32; i++) {
         if (g_evs[i].tag && !strcmp(g_evs[i].tag, tag)) return g_evs[i].h;
         if (!g_evs[i].tag) {
             char nm[96];
@@ -657,6 +864,30 @@ static int pib3_child_main(void)
         await("next");
     }
 
+    /* Subtest E (Review #8): 10 alternating valid 2B writes + cancelled 1MB writes on 64KB pipe */
+    {
+        char pne[96]; sprintf(pne, "\\\\.\\pipe\\pib3_mv_%lu", g_pid);
+        await("mv_ready");
+        HANDLE he = CreateFileA(pne, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(he != INVALID_HANDLE_VALUE, "mv client open: %lu", GetLastError());
+        char pref[4096];
+        memset(pref, 'P', sizeof pref);
+        DWORD wn = 0;
+        /* Write 11 separate 4KB prefix chunks (44KB << 128KB quota) so server frees 4KB/round (> skb overhead) without reaching voids[0] */
+        for (int i = 0; i < 11; i++) CHECK(WriteFile(he, pref, sizeof pref, &wn, NULL) && wn == sizeof pref, "mv pref %d", i);
+        for (int i = 0; i < 10; i++) {
+            if (i > 0) { tell("mv_free1"); await("mv_freed"); }
+            char tag[2] = { 'v', (char)('0' + i) };
+            CHECK(WriteFile(he, tag, 2, &wn, NULL) && wn == 2, "many_voids valid %d: %lu", i, GetLastError());
+            start_wr(&a, he, g_big, LONG_BYTES);
+            Sleep(15);
+            CHECK(!wait_wr(&a, 0) && CancelSynchronousIo(a.th), "many_voids cancel %d: %lu", i, GetLastError());
+            CHECK(wait_wr(&a, 2000) && !a.ok && a.err == ERROR_OPERATION_ABORTED, "many_voids wait %d", i);
+        }
+        tell("many_voids_done"); await("many_voids_checked");
+        CloseHandle(he);
+    }
+
     /* Subtest C: TerminateThread during blocking 1MB write */
     start_wr(&a, h, g_big, LONG_BYTES);
     Sleep(30);
@@ -690,6 +921,24 @@ static int pib3_child_kill(void)
     tell("kill_ready");
     Sleep(15000);
     return 1;
+}
+
+static int pib3_child_zero(void)
+{
+    char pn[96]; sprintf(pn, "\\\\.\\pipe\\pib3_z_%lu", g_pid);
+    HANDLE h = CreateFileA(pn, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE, "zero open: %lu", GetLastError());
+    memset(g_big, 'Z', LONG_BYTES);
+    struct wr_call a;
+    start_wr(&a, h, g_big, LONG_BYTES);
+    Sleep(25);
+    CHECK(!wait_wr(&a, 0) && CancelSynchronousIo(a.th), "zero cancel: %lu", GetLastError());
+    CHECK(wait_wr(&a, 2000) && !a.ok && a.err == ERROR_OPERATION_ABORTED, "zero wait");
+    DWORD n = 0;
+    CHECK(WriteFile(h, "hello", 5, &n, NULL) && n == 5, "zero write hello: %lu", GetLastError());
+    tell("z_done"); await("z_read");
+    CloseHandle(h);
+    return fails;
 }
 
 static void test_pib3(void)
@@ -734,6 +983,46 @@ static void test_pib3(void)
         tell("next");
     }
 
+    /* Subtest E (Review #8): 10 alternating valid 2B writes + cancelled 1MB writes on 64KB pipe */
+    {
+        char pne[96]; sprintf(pne, "\\\\.\\pipe\\pib3_mv_%lu", g_pid);
+        HANDLE se = CreateNamedPipeA(pne, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 131072, 131072, 0, NULL);
+        CHECK(se != INVALID_HANDLE_VALUE, "mv server pipe: %lu", GetLastError());
+        tell("mv_ready");
+        CHECK(ConnectNamedPipe(se, NULL) || GetLastError() == ERROR_PIPE_CONNECTED, "mv connect");
+        for (int i = 1; i < 10; i++) {
+            await("mv_free1");
+            DWORD gotp = 0;
+            while (gotp < 4096) {
+                n = 0;
+                if (!ReadFile(se, g_in, 4096 - gotp, &n, NULL) || !n) break;
+                gotp += n;
+            }
+            CHECK(gotp == 4096, "mv free pref %d got=%lu", i, gotp);
+            tell("mv_freed");
+        }
+        await("many_voids_done");
+        /* Drain remaining 2 * 4096 = 8192 bytes of 'P' prefix */
+        DWORD remp = 8192;
+        while (remp > 0) {
+            n = 0;
+            if (!ReadFile(se, g_in, remp, &n, NULL) || !n) break;
+            remp -= n;
+        }
+        CHECK(remp == 0, "mv rem pref=%lu", remp);
+        char got20[21] = { 0 };
+        DWORD rtot = 0;
+        while (rtot < 20) {
+            n = 0;
+            if (!ReadFile(se, got20 + rtot, 20 - rtot, &n, NULL) || !n) break;
+            rtot += n;
+        }
+        CHECK(rtot == 20 && !memcmp(got20, "v0v1v2v3v4v5v6v7v8v9", 20),
+              "PIB-3 >8 voids: rtot=%lu got='%.20s'", rtot, got20);
+        tell("many_voids_checked");
+        CloseHandle(se);
+    }
+
     /* Subtest C */
     await("term_done");
     n = 0;
@@ -761,6 +1050,22 @@ static void test_pib3(void)
         CHECK(!ok && err == ERROR_BROKEN_PIPE && n == 0,
               "PIB-3 killed %d: ok=%d err=%lu n=%lu (want 0/109/0)", i, ok, err, n);
         CloseHandle(sk);
+    }
+
+    /* Subtest F (Review #10b): quota==0 byte pipe cancel + immediate 5B write */
+    {
+        sprintf(pn, "\\\\.\\pipe\\pib3_z_%lu", g_pid);
+        HANDLE sz = CreateNamedPipeA(pn, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 0, 0, 0, NULL);
+        HANDLE cz = spawn_pib3("pib3_zero", NULL);
+        CHECK(ConnectNamedPipe(sz, NULL) || GetLastError() == ERROR_PIPE_CONNECTED, "connect zero");
+        await("z_done");
+        n = 0;
+        CHECK(ReadFile(sz, g_in, 50, &n, NULL) && n == 5 && !memcmp(g_in, "hello", 5),
+              "PIB-3 quota=0 next read n=%lu err=%lu", n, GetLastError());
+        tell("z_read");
+        WaitForSingleObject(cz, 3000);
+        DWORD zec = 0; GetExitCodeProcess(cz, &zec); CHECK(zec == 0, "pib3_zero exit=%lu", zec);
+        CloseHandle(cz); CloseHandle(sz);
     }
 
     if (!fails) printf("TEST_PIPES_IOCP_1440 PIB3 OK\n");
@@ -850,21 +1155,7 @@ static void test_pip2(void)
 
 static void test_urr5(void)
 {
-    /* FIFO ordering of multiple pending overlapped reads on a pipe (run with TITANIA_IO_URING=0) */
-    for (int msg = 0; msg < 2; msg++) {
-        char pn[96]; sprintf(pn, "\\\\.\\pipe\\urr5_%lu_%d", GetCurrentProcessId(), msg);
-        HANDLE s = CreateNamedPipeA(pn, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-                                    (msg ? PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE : PIPE_TYPE_BYTE) | PIPE_WAIT,
-                                    1, 4096, 4096, 0, NULL);
-        HANDLE c = CreateFileA(pn, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
-        CHECK(s != INVALID_HANDLE_VALUE && c != INVALID_HANDLE_VALUE, "urr5 open msg=%d", msg);
-        /* Use a dup in a helper? No: cross-process or socket path; wait: in-process pipes use pipe_conn,
-         * while anonymous pipes / sockets / cross-process pipes go through tt_async_io -> worker()!
-         * CreatePipe overlapped-like? No, use a socketpair or cross-process pipe! Let's test anonymous pipe via
-         * CreateNamedPipe with FILE_FLAG_OVERLAPPED + child writer (cross-process -> AF_UNIX -> worker())! */
-        CloseHandle(c); CloseHandle(s);
-    }
-    /* Anonymous-style cross-process overlapped pipe -> guarantees AF_UNIX + worker() path! */
+    /* FIFO ordering of multiple pending overlapped reads on a cross-process pipe (AF_UNIX + worker()) */
     for (int msg = 0; msg < 2; msg++) {
         char pn[96], self[MAX_PATH], cmd[MAX_PATH + 96];
         sprintf(pn, "\\\\.\\pipe\\urr5x_%lu_%d", GetCurrentProcessId(), msg);
@@ -1029,12 +1320,15 @@ int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
     if (!strcmp(what, "scale5")) test_scale5();
+    else if (!strcmp(what, "s5_shared_child") && argc >= 3) return s5_shared_child(argv[2]);
     else if (!strcmp(what, "pcp6")) test_pcp6();
     else if (!strcmp(what, "pcp6_child") && argc >= 5) return pcp6_child(argv[2], argv[3], argv[4]);
+    else if (!strcmp(what, "pcp6_shared_child")) return pcp6_shared_child();
     else if (!strcmp(what, "pib3")) test_pib3();
     else if (!strcmp(what, "pib3_child") && argc >= 3) { g_pid = (DWORD)strtoul(argv[2], NULL, 10); return pib3_child_main(); }
     else if (!strcmp(what, "pib3_child2") && argc >= 3) { g_pid = (DWORD)strtoul(argv[2], NULL, 10); return pib3_child2(); }
     else if (!strcmp(what, "pib3_kill") && argc >= 3) { g_pid = (DWORD)strtoul(argv[2], NULL, 10); return pib3_child_kill(); }
+    else if (!strcmp(what, "pib3_zero") && argc >= 3) { g_pid = (DWORD)strtoul(argv[2], NULL, 10); return pib3_child_zero(); }
     else if (!strcmp(what, "misc")) test_misc();
     else if (!strcmp(what, "urr5_child") && argc >= 3) return urr5_child(argv[2]);
     else if (!strcmp(what, "bench")) run_bench();
