@@ -1836,6 +1836,17 @@ wayland_tests() {  # compositor-label
             sh -c "cat '$sd/out'; is() { python3 ../../gen/png_colors.py '$sd'/\$1.d/*.png \$2:100000 || { echo \"\$1 is not \$2\"; bad=1; }; }; bad=; is before 4080c8; is first e02090; is second 10f050; is after 4080c8; grep -q 'GAMMA OK' '$sd/out' && [ -z \"\$bad\" ] && echo ok"
         rm -rf "$sd"
     fi
+    if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "test_gamma_1440 gl on screen (SetDeviceGammaRamp: OpenGL no ramp, a ramp, another one, the identity)"; then
+        sd=$(mktemp -d)
+        (cd $T && exec ../titania test_gamma_1440.exe gl "Z:$sd" >"$sd/out" 2>&1) & gp=$!
+        for n in before first second after; do
+            shown "MARK $n"; mkdir "$sd/$n.d"; (cd "$sd/$n.d" && weston-screenshooter >/dev/null 2>&1); : >"$sd/$n"
+        done
+        wait $gp || cannot_run "test_gamma_1440 gl on screen (SetDeviceGammaRamp: OpenGL no ramp, a ramp, another one, the identity)" "its program ended with exit code $?"
+        run "test_gamma_1440 gl on screen (SetDeviceGammaRamp: OpenGL no ramp, a ramp, another one, the identity)" "^ok" \
+            sh -c "cat '$sd/out'; is() { python3 ../../gen/png_colors.py '$sd'/\$1.d/*.png \$2:100000 || { echo \"\$1 is not \$2\"; bad=1; }; }; bad=; is before 4080c8; is first e02090; is second 10f050; is after 4080c8; grep -q 'GAMMA OK' '$sd/out' && [ -z \"\$bad\" ] && echo ok"
+        rm -rf "$sd"
+    fi
     # Chromium's GPU process presents into the browser's window: swapchains on another process's HWND (64-bit)
     [ "$B" = build ] && remote_tests
     if have_dll d3d11.dll && have_dll dxgi.dll; then

@@ -13,6 +13,7 @@
 #include "test_hooks.h"
 #include <d3d9.h>
 #include <ddraw.h>
+#include <GL/gl.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -460,6 +461,38 @@ static int test_d3d9(void)
     marks();
     return 1;
 }
+static HDC gl_dc;
+static void draw_gl(void)
+{
+    glClear(GL_COLOR_BUFFER_BIT);
+    SwapBuffers(gl_dc);
+}
+static int test_gl(void)
+{
+    HWND w = window(0, 400, 300);
+    gl_dc = GetDC(w);
+    PIXELFORMATDESCRIPTOR pfd = { sizeof pfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32, .cDepthBits = 24 };
+    int fmt = ChoosePixelFormat(gl_dc, &pfd);
+    if (!fmt || !SetPixelFormat(gl_dc, fmt, &pfd)) return 0;
+    HGLRC rc = wglCreateContext(gl_dc);
+    if (!rc || !wglMakeCurrent(gl_dc, rc)) return 0;
+    /* set guest GL state and verify the gamma pass leaves it untouched */
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 400, 300);
+    glEnable(GL_BLEND);
+    glClearColor((SHOWN >> 16) / 255.0f, (SHOWN >> 8 & 255) / 255.0f, (SHOWN & 255) / 255.0f, 1.0f);
+    draw = draw_gl;
+    marks();
+    CHECK(wglGetCurrentContext() == rc && wglGetCurrentDC() == gl_dc);
+    CHECK(glIsEnabled(GL_SCISSOR_TEST) && glIsEnabled(GL_BLEND) && glGetError() == GL_NO_ERROR);
+    GLint sc[4] = {}; glGetIntegerv(GL_SCISSOR_BOX, sc);
+    CHECK(sc[0] == 0 && sc[1] == 0 && sc[2] == 400 && sc[3] == 300);
+    wglMakeCurrent(NULL, NULL);
+    wglDeleteContext(rc);
+    ReleaseDC(w, gl_dc);
+    DestroyWindow(w);
+    return 1;
+}
 
 int main(int argc, char **argv)
 {
@@ -472,6 +505,7 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "vk")) ran = test_vk(!strcmp(dir, "still"));
     else if (!strcmp(mode, "gdi")) test_gdi();
     else if (!strcmp(mode, "d3d9")) ran = test_d3d9();
+    else if (!strcmp(mode, "gl")) ran = test_gl();
     else ran = 0, fails++;
     if (!ran && !fails) { printf("GAMMA SKIP\n"); return 0; }
     printf(fails ? "GAMMA FAILED: %d\n" : "GAMMA OK\n", fails);

@@ -10106,6 +10106,8 @@ src/gdi_misc.cpp               ^test_gamma_1440\b
 src/gdi_region.cpp             ^test_gamma_1440\b
 src/vulkan.cpp                 ^test_gamma_1440\b
 src/wayland_surface.cpp        ^test_gamma_1440\b
+src/gl_gamma.cpp               ^test_gamma_1440\b
+src/opengl.cpp                 ^test_gamma_1440\b
 tests/test_gamma_1440.c        ^test_gamma_1440\b
 tests/vk_watch.c               ^test_gamma_1440\b
 src/vulkan.cpp            ^test_rswap_ended_1440\b
