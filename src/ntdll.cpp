@@ -42,6 +42,7 @@
 #include "util/sa_copy.h"
 #include "util/handle_rights.h"
 #include "util/iosb_store.h"
+#include "util/readdir.h"
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
 #include "display.h"
@@ -2604,20 +2605,30 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                 cp->names.push_back(lit);
             } else {
                 DIR *d = opendir(dirp);
-                if (!d && errno == ENOTDIR) { res_st = ST_INVALID_PARAMETER; return; }   /* Win11 26100 (ntdll:directory:867): updates IOSB */
-                if (!d) { res_st = errno == ENOENT ? ST_NOT_A_DIRECTORY : win32_to_status(tt_errno_to_win(errno)); cp->started = false; return; }   /* the next call tries again */
-                extern bool tt_dir_hides(const char *dir, const struct dirent *e);   /* file_path.cpp: streams, windows/syswow64 */
-                for (struct dirent *e; (e = (errno = 0, readdir(d)));) {
-                    if (strchr(e->d_name, '\\') || tt_dir_hides(dirp, e)) continue;
-                    bool matched = wild_match(cp->mask, e->d_name);
-                    if (!matched && !cp->mask.empty()) {
-                        std::string sn = make_short_name(e->d_name);
-                        if (!sn.empty()) matched = wild_match(cp->mask, sn);
+                const int no = d ? 0 : errno;
+                struct stat hs;
+                if (no == ENOENT && !fstat(o->u.file.fd, &hs) && !hs.st_nlink) {
+                    /* removed while this handle is open: an empty folder (Win11 26100: q1440.query.folder_removed_*) */
+                    for (const char *n : { ".", ".." }) if (wild_match(cp->mask, n)) cp->names.push_back(n);
+                } else if (!d) {
+                    if (no == ENOTDIR) res_st = ST_INVALID_PARAMETER;   /* Win11 26100 (ntdll:directory:867): updates IOSB */
+                    else if (no == ENOENT) res_st = ST_NOT_A_DIRECTORY;   /* renamed */
+                    else { res_st = win32_to_status(tt_errno_to_win(no)); cp->started = false; }   /* the next call tries again */
+                    return;
+                } else {
+                    extern bool tt_dir_hides(const char *dir, const struct dirent *e);   /* file_path.cpp: streams, windows/syswow64 */
+                    while (struct dirent *e = tt_readdir(d)) {
+                        if (strchr(e->d_name, '\\') || tt_dir_hides(dirp, e)) continue;
+                        bool matched = wild_match(cp->mask, e->d_name);
+                        if (!matched && !cp->mask.empty()) {
+                            std::string sn = make_short_name(e->d_name);
+                            if (!sn.empty()) matched = wild_match(cp->mask, sn);
+                        }
+                        if (matched) cp->names.push_back(e->d_name);
                     }
-                    if (matched) cp->names.push_back(e->d_name);
+                    cp->err = win32_to_status(tt_errno_to_win(errno));
+                    closedir(d);
                 }
-                cp->err = win32_to_status(tt_errno_to_win(errno));
-                closedir(d);
             }
             if (!is_pipe_dir) tt_dir_sort(cp->names);
         }
@@ -2643,7 +2654,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                 }
                 std::string full = std::string(dirp.get()) + "/" + name;
                 struct stat st; struct timespec birth;
-                if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, &st, &birth)) { memset(&st, 0, sizeof st); birth = st.st_ctim; }
+                if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, &st, &birth)) { memset(&st, 0, sizeof st); birth = st.st_ctim; if (name == "." || name == "..") st.st_mode = S_IFDIR; }
                 ULONG rp = 0, tag = 0;   /* a directory, dangling or Windows-made symlink: REPARSE_POINT, its tag in EaSize; other links: their target (file_path.cpp) */
                 extern bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out);
                 if (S_ISLNK(st.st_mode)) { struct stat ls = st; struct timespec lbirth = birth; rp = tt_link_reparse(full.c_str(), &ls, tt_link_kind(full.c_str(), &st, &birth), &st, &tag); if (rp) birth = lbirth; }
