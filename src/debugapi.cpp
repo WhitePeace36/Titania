@@ -1534,6 +1534,16 @@ void convert_win(target *t, const dbg_msg &m, DEBUG_EVENT_ *ev, bool ex, int img
     ev->dwDebugEventCode = m.code; ev->dwProcessId = t->pid; ev->dwThreadId = m.tid;
     switch (m.code) {
     case 1: {
+        /* with any number of parameters, 0 for a missing one (recorded, sweep335 ods.*; NtWaitForDebugEvent reports an exception: convert_nt) */
+        if (m.exc_code == DBG_RIPEXCEPTION_) {
+            ev->dwDebugEventCode = 9;
+            ev->u.RipInfo.dwError = (DWORD)m.exc_info[0]; ev->u.RipInfo.dwType = (DWORD)m.exc_info[1];
+            break;
+        }
+        if ((m.flags & 1) && (m.exc_code == DBG_PRINTEXCEPTION_C_ || m.exc_code == DBG_PRINTEXCEPTION_WIDE_C_)) {   /* with too few for a string (tt_dbg_exception) */
+            ev->dwDebugEventCode = 8;
+            break;
+        }
         EXCEPTION_RECORD &r = ev->u.Exception.ExceptionRecord;
         r.ExceptionCode = m.exc_code; r.ExceptionFlags = m.exc_flags; r.ExceptionRecord = (EXCEPTION_RECORD *)P(m.exc_rec);
         /* at most EXCEPTION_MAXIMUM_PARAMETERS, as Windows guarantees (bug: what a debuggee sent, review 157 L1) */
