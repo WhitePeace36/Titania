@@ -1670,6 +1670,7 @@ static bool term_take(tt_thread *t, void *ucv, const pe_walk *pw)
     uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x500;   /* clear DF and TF for SysV ABI entry */
     return true;
 }
+uint32_t tt_stopped_threads;   /* the threads that stand still in suspend_handler, also those that ended there (sync.cpp srw_waiter_stopped) */
 static void suspend_handler(int sig, siginfo_t *si, void *ucv)
 {
 #if !TT_64
@@ -1736,6 +1737,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         count_lock_out() : l(tt_nosuspend == 1 && tt_ns_blocked ? tt_count_lock_wait : NULL) { if (l) __atomic_sub_fetch(l, 2u, __ATOMIC_SEQ_CST); }
         ~count_lock_out() { if (l && tt_nosuspend == 1) __atomic_add_fetch(l, 2u, __ATOMIC_SEQ_CST); }   /* (0: it ends, term_deferred) */
     } count_out;
+    struct stopped { stopped() { __atomic_add_fetch(&tt_stopped_threads, 1u, __ATOMIC_SEQ_CST); } ~stopped() { __atomic_sub_fetch(&tt_stopped_threads, 1u, __ATOMIC_SEQ_CST); } } stopped_here;
     pe_walk pw;
     bool pe = pe_find(t, ucv, &pw);
     susp_ctx_lock(t);

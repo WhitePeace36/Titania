@@ -5479,7 +5479,7 @@ static WINAPI NTSTATUS tt_RtlpUnWaitCriticalSection(CRITICAL_SECTION *cs)
  *
  * Writer fairness & selective wake:
  *  - Shared acquirers (including TryAcquireSRWLockShared) yield whenever SRW_WWAIT != 0,
- *    preventing continuous readers from starving a queued writer.
+ *    preventing continuous readers from starving a queued writer (but see srw_waiter_stopped).
  *  - Reader fairness: an exclusive release with both readers sleeping and writers waiting gives the readers a
  *    turn (SRW_RTURN, readers woken, no writer): readers that have slept enter despite SRW_WWAIT, writers stay
  *    out until the last of them leaves (it clears SRW_RTURN and wakes a writer). So writer after writer cannot
@@ -5579,6 +5579,13 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_excl_slow(uintptr_t lp, uintptr_
         TT_COLD_CALL(cold_srw_wait_excl, s, v);
     }
 }
+/* The lock is free, but a writer has asked for it and readers let it go first. It may be a suspended or ended one, which does not
+ * come: with a stopped thread in the process they go on (q1440.suspended.SRW.*; bug: they waited until ResumeThread). */
+extern uint32_t tt_stopped_threads;   /* process_suspend.cpp */
+static TT_AI bool srw_waiter_stopped(uint32_t v)
+{
+    return !(v & (SRW_EXCL | SRW_SHARED_MASK)) && __atomic_load_n(&tt_stopped_threads, __ATOMIC_ACQUIRE) != 0;
+}
 TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_shared_slow(uintptr_t lp, uintptr_t)
 {
     uint32_t *s = (uint32_t *)lp;
@@ -5594,6 +5601,10 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_shared_slow(uintptr_t lp, uintpt
             continue;
         }
         if (spin < 400) { __builtin_ia32_pause(); continue; }
+        if (srw_waiter_stopped(v)) {
+            if (__atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+            continue;
+        }
         if (!(v & SRW_SWAIT)) {
             if (!__atomic_compare_exchange_n(s, &v, v | SRW_SWAIT, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
             v |= SRW_SWAIT;
@@ -5666,7 +5677,7 @@ static WINAPI BOOLEAN tt_TryAcquireSRWLockShared(SRWLOCK *l)
     TT_LEAF();
     uint32_t *s = (uint32_t *)l, v = __atomic_load_n(s, __ATOMIC_RELAXED);
     bool win_shared = (v & SRW_EXCL) && (v & SRW_SHARED_MASK) && !(v & (SRW_SWAIT | SRW_WBARRIER | SRW_WWAIT_MASK));
-    return (!(v & (SRW_EXCL | SRW_WBARRIER | SRW_WWAIT_MASK)) || win_shared) && (v & SRW_SHARED_MASK) != SRW_SHARED_MASK &&
+    return (!(v & (SRW_EXCL | SRW_WBARRIER | SRW_WWAIT_MASK)) || win_shared || (!(v & SRW_SWAIT) && srw_waiter_stopped(v))) && (v & SRW_SHARED_MASK) != SRW_SHARED_MASK &&
            __atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
 void tt_srw_convert_excl_to_shared(void *lp)

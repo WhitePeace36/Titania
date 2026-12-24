@@ -247,6 +247,20 @@ static void test_suspended(BOOL mutex)
         }
 }
 
+/* a writer that is ended while it waits (YZ-1). Bug: no reader got in any more, for good */
+static void test_ended(void)
+{
+    AcquireSRWLockShared(&srw);
+    HANDLE t = start_waiting(EXCL), other;
+    CHECK(TerminateThread(t, 7) && WaitForSingleObject(t, LONG_MS) == WAIT_OBJECT_0, "error %lu", GetLastError());
+    ReleaseSRWLockShared(&srw);
+    got = 0;
+    other = start(taker, SHARED | GET_SHARED << 4);
+    if (WaitForSingleObject(other, 2000) != WAIT_OBJECT_0) { printf("FAIL: a reader waits for a writer that has ended\n"); exit(1); }
+    CHECK(TryAcquireSRWLockShared(&srw), "a reader is refused for a writer that has ended");
+    CloseHandle(t); CloseHandle(other);
+}
+
 /* ---- resumed ---- */
 static DWORD WINAPI mutex_waiter(void *arg)
 {
@@ -361,6 +375,7 @@ int main(int argc, char **argv)
     PART("order", test_order());
     PART("turns", test_turns());
     PART("locks", test_suspended(FALSE));
+    PART("locks", test_ended());
     PART("mutex", test_suspended(TRUE));
     PART("resumed", test_resumed());
     if (!fails) printf("TEST_WAKE_ORDER_1440 OK\n");
