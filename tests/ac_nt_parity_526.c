@@ -489,14 +489,18 @@ static void test_non_waitable_objects(void)
         CloseHandle(sec);
     }
 
-    /* 6b. Registry key: without SYNCHRONIZE -> ACCESS_DENIED; with SYNCHRONIZE -> OBJECT_TYPE_MISMATCH */
+    /* 6b. Registry key: without SYNCHRONIZE -> ACCESS_DENIED; made with SYNCHRONIZE -> signaled (Windows 11 26100, q1440.nowait.RegCreateKeyExW.with_SYNCHRONIZE) */
     RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaTest526");
     HKEY k1 = NULL, k2 = NULL;
     CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaTest526", 0, NULL, 0, KEY_ALL_ACCESS | SYNCHRONIZE, NULL, &k2, NULL) == ERROR_SUCCESS, "create key with SYNC");
     if (k2) {
-        CHECK(pNtWaitForSingleObject(k2, FALSE, &z) == ST_OBJECT_TYPE_MISMATCH, "wait key with SYNC");
+        CHECK(pNtWaitForSingleObject(k2, FALSE, &z) == ST_SUCCESS, "wait key with SYNC");
+        CHECK(WaitForSingleObject(k2, 0) == WAIT_OBJECT_0, "WaitForSingleObject key with SYNC");
         HANDLE hs[2] = { ev, k2 };
-        CHECK(pNtWaitForMultipleObjects(2, hs, 1, FALSE, &z) == ST_OBJECT_TYPE_MISMATCH, "wait multi key with SYNC");
+        ResetEvent(ev);
+        CHECK(pNtWaitForMultipleObjects(2, hs, 1, FALSE, &z) == 1, "wait multi key with SYNC");
+        CHECK(WaitForMultipleObjects(2, hs, FALSE, 0) == WAIT_OBJECT_0 + 1, "WaitForMultipleObjects key with SYNC");
+        SetEvent(ev);
         CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaTest526", 0, KEY_READ, &k1) == ERROR_SUCCESS, "open key1");
         if (k1) {
             CHECK(pNtWaitForSingleObject(k1, FALSE, &z) == ST_ACCESS_DENIED, "wait key without SYNC");
@@ -520,24 +524,26 @@ static void test_non_waitable_objects(void)
     /* no handle at all for a wait (Windows 10.0.26100: this test's old line 480, x64; Wine kernel32 sync.c:1423, both) */
     CHECK(pNtWaitForSingleObject((HANDLE)(LONG_PTR)-4, FALSE, &z) == ST_INVALID_HANDLE, "wait pseudo token");
 
-    /* 6d. Directory & SymbolicLink objects */
+    /* 6d. Directory & SymbolicLink objects: no SYNCHRONIZE right to give (q1440.nowait.directory_object, .symbolic_link_object) */
     if (pNtCreateDirectoryObject && pNtCreateSymbolicLinkObject) {
         OA_ oa = { sizeof oa, NULL, NULL, 0, NULL, NULL };
         HANDLE dir_h = NULL, sym_h = NULL;
         CHECK(pNtCreateDirectoryObject(&dir_h, 1 /* DIRECTORY_QUERY */ | SYNCHRONIZE, &oa) == ST_SUCCESS && dir_h, "create dir obj");
         if (dir_h) {
-            CHECK(pNtWaitForSingleObject(dir_h, FALSE, &z) == ST_OBJECT_TYPE_MISMATCH, "wait dir obj");
+            CHECK(pNtWaitForSingleObject(dir_h, FALSE, &z) == ST_ACCESS_DENIED, "wait dir obj");
+            CHECK(WaitForSingleObject(dir_h, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED, "WaitForSingleObject dir obj: %lu", GetLastError());
             CloseHandle(dir_h);
         }
         USTR_ tgt; init_us(&tgt, L"\\BaseNamedObjects");
         CHECK(pNtCreateSymbolicLinkObject(&sym_h, 1 /* SYMBOLIC_LINK_QUERY */ | SYNCHRONIZE, &oa, &tgt) == ST_SUCCESS && sym_h, "create sym obj");
         if (sym_h) {
-            CHECK(pNtWaitForSingleObject(sym_h, FALSE, &z) == ST_OBJECT_TYPE_MISMATCH, "wait sym obj");
+            CHECK(pNtWaitForSingleObject(sym_h, FALSE, &z) == ST_ACCESS_DENIED, "wait sym obj");
+            CHECK(WaitForSingleObject(sym_h, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED, "WaitForSingleObject sym obj: %lu", GetLastError());
             CloseHandle(sym_h);
         }
     }
 
-    /* 6e. WaitCompletionPacket */
+    /* 6e. WaitCompletionPacket: made with 1 | SYNCHRONIZE it is signaled (q1440.nowait.wait_completion_packet) */
     if (pNtCreateWaitCompletionPacket) {
         HANDLE wcp = NULL;
         if (pNtCreateWaitCompletionPacket(&wcp, MAXIMUM_ALLOWED | SYNCHRONIZE, NULL) == ST_SUCCESS && wcp) {
@@ -545,6 +551,10 @@ static void test_non_waitable_objects(void)
             CHECK(st == ST_OBJECT_TYPE_MISMATCH || st == ST_ACCESS_DENIED, "wait WCP got %#lx", (unsigned long)st);
             CloseHandle(wcp);
         }
+        wcp = NULL;
+        CHECK(pNtCreateWaitCompletionPacket(&wcp, 1 | SYNCHRONIZE, NULL) == ST_SUCCESS && wcp, "create WCP with 1 | SYNCHRONIZE");
+        CHECK(pNtWaitForSingleObject(wcp, FALSE, &z) == ST_SUCCESS && WaitForSingleObject(wcp, 0) == WAIT_OBJECT_0, "wait WCP made with 1 | SYNCHRONIZE");
+        CloseHandle(wcp);
     }
 
     /* 6f. FindFirstFile handle -> STATUS_INVALID_HANDLE / ERROR_INVALID_HANDLE */

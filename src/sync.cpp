@@ -2735,14 +2735,15 @@ static TT_AI bool handle_has_right(HANDLE h, DWORD right)
 }
 /* Waitable NT object types: dispatcher objects (Event, Mutant, Semaphore, Timer, Thread, Process,
  * File/Socket, IoCompletion), sections (always signaled, as KeyedEvent: ObpDefaultObject) plus waitable
- * custom objects (Job, DebugObject, KeyedEvent, console screen buffer, mailslot, HTTP request queue).
- * Non-waitable types (Key, Find, Token, Directory, SymbolicLink, WaitCompletionPacket, etc.) fail
- * with STATUS_OBJECT_TYPE_MISMATCH / STATUS_INVALID_HANDLE instead of returning signaled. */
+ * custom objects (Job, DebugObject, KeyedEvent, console screen buffer, mailslot, HTTP request queue), and always signaled
+ * registry keys and wait completion packets (q1440.nowait.RegCreateKeyExW.with_SYNCHRONIZE, .wait_completion_packet).
+ * The others (Find, Token, Directory, SymbolicLink, etc.) fail (wait_refused) instead of returning signaled. */
 static TT_AI bool obj_waitable(const tt_object *o)
 {
     constexpr uint32_t mask = (1u << TT_OBJ_FILE) | (1u << TT_OBJ_EVENT) | (1u << TT_OBJ_MUTEX) |
                               (1u << TT_OBJ_SEMAPHORE) | (1u << TT_OBJ_THREAD) | (1u << TT_OBJ_PROCESS) |
-                              (1u << TT_OBJ_TIMER) | (1u << TT_OBJ_IOCP) | (1u << TT_OBJ_SOCKET) | (1u << TT_OBJ_MAPPING);
+                              (1u << TT_OBJ_TIMER) | (1u << TT_OBJ_IOCP) | (1u << TT_OBJ_SOCKET) | (1u << TT_OBJ_MAPPING) |
+                              (1u << TT_OBJ_KEY);
     unsigned t = (unsigned)o->type;
     if (__builtin_expect(t < 32 && ((mask >> t) & 1u), 1)) return true;
     if (t == TT_OBJ_CUSTOM) {
@@ -2758,12 +2759,20 @@ static TT_AI bool obj_waitable(const tt_object *o)
         case 0x4D534C54:    /* KIND_MAILSLOT (Mailslot) */
         case 0x48545450:    /* TT_HTTP_QUEUE_KIND (HTTP request queue) */
         case 0x4C504357:    /* KIND_PORT_WAITABLE (Waitable LPC port) */
+        case TT_WCP_KIND:   /* WaitCompletionPacket */
             return true;
         default:
             return false;
         }
     }
     return false;
+}
+/* !obj_waitable(o). A directory and a symbolic link object have no SYNCHRONIZE right to give, whatever their handle was opened
+ * with (q1440.nowait.directory_object, .symbolic_link_object). Inline and marked unlikely: else the waits that succeed take one more instruction */
+static TT_AI NTSTATUS wait_refused(const tt_object *o)
+{
+    if (__builtin_expect(o->type == TT_OBJ_CUSTOM && (o->u.custom.kind == 0x4E544449 /* DIR_KIND */ || o->u.custom.kind == 0x4E54534C /* SYMLINK_KIND */), 0)) return (NTSTATUS)0xC0000022;
+    return o->type == TT_OBJ_FIND ? (NTSTATUS)0xC0000008 : (NTSTATUS)0xC0000024;
 }
 static TT_AI bool wait_access_ok(HANDLE h) { return handle_has_right(h, 0x100000u /* SYNCHRONIZE */); }
 /* handles -> referenced objects. single: WaitForSingleObject rules (pseudo handles allowed).
@@ -2846,7 +2855,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, co
         if (!objs[i]) { drop_all(objs, i); return ms_wait_fail_nt((NTSTATUS)0xC0000008); }
         if (!wait_access_ok(h)) { drop_all(objs, i + 1); return ms_wait_fail_nt((NTSTATUS)0xC0000022); }
         if (__builtin_expect(!obj_waitable(objs[i]), 0)) {
-            NTSTATUS st = objs[i]->type == TT_OBJ_FIND ? (NTSTATUS)0xC0000008 : (NTSTATUS)0xC0000024;
+            NTSTATUS st = wait_refused(objs[i]);
             drop_all(objs, i + 1);
             return ms_wait_fail_nt(st);
         }
@@ -2892,7 +2901,7 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
     }
     if (!wait_access_ok(h)) { oref_drop(o); return ms_wait_fail_nt((NTSTATUS)0xC0000022); }
     if (__builtin_expect(!obj_waitable(o), 0)) {
-        NTSTATUS st = o->type == TT_OBJ_FIND ? (NTSTATUS)0xC0000008 : (NTSTATUS)0xC0000024;
+        NTSTATUS st = wait_refused(o);
         oref_drop(o);
         return ms_wait_fail_nt(st);
     }
@@ -2949,7 +2958,7 @@ WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLO
     if (!o && hv != -1) return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE */
     if (o && !wait_access_ok(h)) { oref_drop(o); return (NTSTATUS)0xC0000022; }   /* STATUS_ACCESS_DENIED */
     if (__builtin_expect(o && !obj_waitable(o), 0)) {
-        NTSTATUS st = o->type == TT_OBJ_FIND ? (NTSTATUS)0xC0000008 : (NTSTATUS)0xC0000024;
+        NTSTATUS st = wait_refused(o);
         oref_drop(o);
         return st;
     }
@@ -3011,7 +3020,7 @@ WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all
         if (!objs[i]) { drop_all(objs, i); return (NTSTATUS)0xC0000008; }
         if (!wait_access_ok(h)) { drop_all(objs, i + 1); return (NTSTATUS)0xC0000022; }
         if (__builtin_expect(!obj_waitable(objs[i]), 0)) {
-            NTSTATUS st = objs[i]->type == TT_OBJ_FIND ? (NTSTATUS)0xC0000008 : (NTSTATUS)0xC0000024;
+            NTSTATUS st = wait_refused(objs[i]);
             drop_all(objs, i + 1);
             return st;
         }
@@ -4985,7 +4994,9 @@ static void wcp_destroy(void *p)
 
 DWORD tt_wcp_rights(DWORD access)
 {
-    return map_sync_access(access, 0x00020001u, 0x00020001u, 0x00020000u, 0x000F0001u);
+    /* SYNCHRONIZE can be had by asking for it (q1440.nowait.wait_completion_packet: 1 | SYNCHRONIZE); together with MAXIMUM_ALLOWED: not recorded */
+    DWORD sync = access & 0x02000000u ? 0 : access & 0x00100000u;
+    return map_sync_access(access, 0x00020001u, 0x00020001u, 0x00020000u, 0x000F0001u) | sync;
 }
 tt_object *tt_wcp_object_new(void)
 {
