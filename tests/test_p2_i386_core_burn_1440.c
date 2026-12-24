@@ -105,16 +105,15 @@ static void test_exception_i386(void)
     CONTEXT ctx;
     memset(&ctx, 0xCC, sizeof(ctx));
     ctx.ContextFlags = CONTEXT_FULL | CONTEXT_EXCEPTION_REQUEST;
-    WORD fs_now = 0, gs_now = 0;
     DWORD saved_ebx = 0, saved_esi = 0, saved_edi = 0;
-    __asm__ __volatile__("movw %%fs, %0; movw %%gs, %1" : "=r"(fs_now), "=r"(gs_now));
     NTSTATUS st = pNtGetContextThread(GetCurrentThread(), &ctx);
     CHECK(st == 0, "self NtGetContextThread st=%#lx", (unsigned long)st);
     CHECK((ctx.ContextFlags & (CONTEXT_EXCEPTION_REPORTING | CONTEXT_SERVICE_ACTIVE | CONTEXT_EXCEPTION_ACTIVE)) ==
           (CONTEXT_EXCEPTION_REPORTING | CONTEXT_SERVICE_ACTIVE),
           "self exc flags=%#lx", (unsigned long)ctx.ContextFlags);
-    CHECK(ctx.SegFs == fs_now && (ctx.SegFs >> 16) == 0, "self SegFs=%#lx expected %#x", (unsigned long)ctx.SegFs, fs_now);
-    CHECK(ctx.SegGs == gs_now && (ctx.SegGs >> 16) == 0, "self SegGs=%#lx expected %#x", (unsigned long)ctx.SegGs, gs_now);
+    /* 53h and 2Bh, in the registers too (Windows 11 26100, run16 p10_sweep183 x86, q1440.segments.waiting.none_0); Linux has other selectors in them */
+    CHECK(ctx.SegFs == 0x53, "self SegFs=%#lx expected 0x53", (unsigned long)ctx.SegFs);
+    CHECK(ctx.SegGs == 0x2b, "self SegGs=%#lx expected 0x2b", (unsigned long)ctx.SegGs);
     CHECK((uintptr_t)ctx.Eip >= (uintptr_t)pNtGetContextThread - 0x40000u &&
           (uintptr_t)ctx.Eip <= (uintptr_t)pNtGetContextThread + 0x40000u,
           "self Eip=%#lx near %p", (unsigned long)ctx.Eip, (void *)pNtGetContextThread);
