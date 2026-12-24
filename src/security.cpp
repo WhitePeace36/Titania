@@ -471,7 +471,7 @@ DWORD token_access(DWORD a)
 }
 DWORD token_open_check(DWORD access)
 {
-    if (access & 0x0CE00000u) return ERROR_ACCESS_DENIED;   /* before the privilege (sweep192 OpenProcessToken.own_process.impossible_access) */
+    if (access & 0x0CF00000u) return ERROR_ACCESS_DENIED;   /* before the privilege (sweep192 OpenProcessToken.own_process.impossible_access; SYNCHRONIZE: q1440.nowait.OpenProcessToken.*) */
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
         return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
     if ((access & 0x001FFFFFu) & ~0x001F01FFu) return ERROR_ACCESS_DENIED;

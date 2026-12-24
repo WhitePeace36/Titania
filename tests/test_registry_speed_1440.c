@@ -118,7 +118,6 @@ static void roots(const char *file)
         HKEY k = create_k(CU, DEL);
         CHECK(!RegSaveKeyExA(k, src, 0, REG_LATEST_FORMAT), "save"); RegCloseKey(k); RegDeleteTreeA(CU, DEL);
         for (int p = 0; p < 3; p++) for (int h = 0; h < N; h++) {
-            if (h == REG && at[p].root != LM) continue;   /* (another process does not see a hive below HKEY_USERS) */
             CHECK(CopyFileA(src, file, FALSE), "copy");
             LONG l = RegLoadKeyA(at[p].root, at[p].name, file); DWORD r = 99;
             CHECK(!l, "load %ld", l);
@@ -126,7 +125,10 @@ static void roots(const char *file)
             if (h == NT || h == TREE_HANDLE) {
                 RegOpenKeyExA(at[p].root, at[p].name, 0, KEY_ALL_ACCESS, &k);
                 r = (DWORD)(h == NT ? nt_delete(k) : RegDeleteTreeW(k, 0)); RegCloseKey(k);
-            } else if (h == REG) r = run("reg.exe delete HKLM\\TTRoot /f", out, sizeof out, 10000);
+            } else if (h == REG) {
+                char cmd[100]; snprintf(cmd, sizeof cmd, "reg.exe delete %s\\%s /f", at[p].root == LM ? "HKLM" : "HKU", at[p].name);
+                r = run(cmd, out, sizeof out, 10000);
+            }
             else r = (DWORD)(h == KEY_ ? RegDeleteKeyA(at[p].root, at[p].name) : h == TREE ? RegDeleteTreeA(at[p].root, at[p].name) : sh_delete(at[p].root, at[p].name));
             snprintf(want, sizeof want, h == NT || h == KEY_ ? "%s" : h == TREE_HANDLE ? "keys=0 values=0" : "keys=0 values=1", was);
             counts(at[p].root, at[p].name, is);

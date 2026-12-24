@@ -5163,6 +5163,7 @@ run "test_loader_search_1440 fresh (R1: a DLL that this or another process has j
 run "test_loader_search_1440 cost (LDRSP-11: LoadLibrary of a loaded DLL of the program, instructions counted)" "LOADER SEARCH cost OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 python3 -I ../../tests/step_count.py ../titania test_loader_search_1440.exe cost
 run "test_loader_search_1440 subsystem (DH-3: Subsystem in the headers of the system DLLs, as recorded)" "LOADER SEARCH subsystem OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_search_1440.exe subsystem
 run "test_loader_search_1440 start (R1, R2, BRK-7: a start reads no folder of DLLs twice, looks for the Proton and the graphics card once and reads one processor of /proc/cpuinfo)" "LOADER SEARCH start COUNTED" skip="^SKIP: " env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/loader_search.sh ../titania
+run "test_registry_users_1440 (Wave 1440: HKEY_USERS\\.DEFAULT, the service accounts and hives loaded below HKEY_USERS are the same for every process and stay; files in use; SYNCHRONIZE; new parents' descriptor; names no file can have; a value without room)" "REGISTRY USERS AGAIN OK" sh -c "../titania test_registry_users_1440.exe && ../titania test_registry_users_1440.exe again"
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -170,7 +170,7 @@ static void small_check(int saved)
     check_base(k);
 }
 static BOOL count_value(HKEY k, DWORD *n) { return !RegQueryInfoKeyA(k, 0, 0, 0, 0, 0, 0, n, 0, 0, 0, 0); }
-/* below HKEY_USERS: the process that loaded it is the only one that has it */
+/* below HKEY_USERS */
 static void mount_full_users(const char *dir)
 {
     char f[MAX_PATH]; LONG r; DWORD n = 0, m = 0;
