@@ -11947,3 +11947,12 @@ src/user32_misc.cpp                  ^test_window_perf_clip_1440\b
 src/user32_xproc.cpp                 ^test_window_perf_clip_1440\b
 src/user32_internal.h                ^test_window_perf_clip_1440\b
 tests/test_window_perf_clip_1440.c   ^test_window_perf_clip_1440\b
+
+# test_media_dlls_wmv_1440: MV-2, DOCR-1, SDR-1, SNU-7, H7S-10
+src/loader_builtin.cpp               ^test_media_dlls_wmv_1440\b
+src/media_mv2_dlls.cpp               ^test_media_dlls_wmv_1440\b
+src/wmvcore.cpp                      ^test_media_dlls_wmv_1440\b
+src/winmm_mci.cpp                    ^test_media_dlls_wmv_1440\b
+src/dmusic.cpp                       ^test_media_dlls_wmv_1440\b
+src/mfsource.cpp                     ^test_media_dlls_wmv_1440\b
+tests/test_media_dlls_wmv_1440.c     ^test_media_dlls_wmv_1440\b

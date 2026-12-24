@@ -284,6 +284,11 @@ static constexpr struct { const char *name; const char *group; } builtins[] = {
     /* Wave 1433: comcat, mlang, opcservices, windows.gaming.ui.gamebar */
     { "comcat", "comcat" }, { "mlang", "mlang" }, { "opcservices", "opcservices" },
     { "windows.gaming.ui.gamebar", "windows.gaming.ui.gamebar" },
+    /* MV-2: media/codec/gamemode/MDM/drvstore builtins (src/media_mv2_dlls.cpp) */
+    { "gamemode", "gamemode" }, { "mdmregistration", "mdmregistration" }, { "drvstore", "drvstore" },
+    { "mfperfhelper", "mfperfhelper" }, { "msmpeg2adec", "msmpeg2adec" }, { "msmpeg2enc", "msmpeg2enc" },
+    { "mfaacenc", "mfaacenc" }, { "wmvdecod", "wmvdecod" }, { "colorcnv", "colorcnv" },
+    { "resampledmo", "resampledmo" }, { "mfsvr", "mfsvr" },
 };
 
 /* where a name stands in builtins[] (its first place), -1: nowhere. A table by hash (place + 1), made by the compiler: every

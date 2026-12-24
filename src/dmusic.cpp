@@ -36,6 +36,8 @@
 #include "istream.h"
 #include "midi_synth.h"
 
+extern bool tt_process_in_exit_process(void);
+
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -4314,6 +4316,7 @@ class DirectMusicAudioPathObj final : public DMComBase<DirectMusicAudioPathObj, 
     ComRef<IDirectMusicGraph_> graph_;
     ComRef<IDirectMusicPort_> port_;
     ComRef<DMUnknown> ds_buffer_;
+    static inline void *own_vtbl_ = nullptr;
     DWORD pchannel_count_ = 16;
     LONG volume_ = 0;
     bool active_ = false;
@@ -4325,6 +4328,7 @@ public:
           graph_(ComRef<IDirectMusicGraph_>::adopt(new (std::nothrow) DirectMusicGraphObj())),
           pchannel_count_(pchannels ? pchannels : 16), active_(act), is_config_(perf == nullptr)
     {
+        __atomic_store_n(&own_vtbl_, *(void **)static_cast<IDirectMusicAudioPath_ *>(this), __ATOMIC_RELEASE);
     }
     ~DirectMusicAudioPathObj() { pthread_mutex_destroy(&mtx_); }
 
@@ -4400,6 +4404,22 @@ public:
         return S_OK;
     }
 
+    LONG get_volume()
+    {
+        tt::ScopedLock l(mtx_);
+        return volume_;
+    }
+
+    static LONG safe_volume_of(IDirectMusicAudioPath_ *ap)
+    {
+        if (!ap) return 0;
+        void *v = __atomic_load_n(&own_vtbl_, __ATOMIC_ACQUIRE);
+        if (!v || !tt_mem_readable(ap, sizeof(void *))) return 0;
+        void *av = nullptr;
+        memcpy(&av, ap, sizeof(void *));
+        return (av == v) ? static_cast<DirectMusicAudioPathObj *>(ap)->get_volume() : 0;
+    }
+
     HRESULT WINAPI ConvertPChannel(DWORD dwPChannelIn, DWORD *pdwPChannelOut) override
     {
         if (!pdwPChannelOut || !tt_mem_writable(pdwPChannelOut, sizeof(DWORD))) return E_POINTER;
@@ -4417,6 +4437,7 @@ class DirectMusicSegmentStateObj final : public DMComBase<DirectMusicSegmentStat
     MUSIC_TIME_ start_time_ = 0;
     MUSIC_TIME_ seek_ = 0;
     MUSIC_TIME_ start_point_ = 0;
+    bool finished_ = false;
 public:
     explicit DirectMusicSegmentStateObj(IDirectMusicSegment8_ *seg = nullptr, MUSIC_TIME_ start_time = 0, IDirectMusicAudioPath_ *ap = nullptr)
         : segment_(ComRef<IDirectMusicSegment8_>::retain(seg)),
@@ -4426,11 +4447,16 @@ public:
         if (segment_) {
             (void)segment_.get()->GetRepeats(&repeats_);
             (void)segment_.get()->GetStartPoint(&start_point_);
+            seek_ = start_point_;
         }
     }
     ~DirectMusicSegmentStateObj() { pthread_mutex_destroy(&mtx_); }
 
     IDirectMusicSegment8_ *raw_segment() const { return segment_.get(); }
+    IDirectMusicAudioPath_ *raw_audiopath() const { return audiopath_.get(); }
+    void set_seek(MUSIC_TIME_ s) { tt::ScopedLock l(mtx_); seek_ = s; }
+    void mark_finished() { tt::ScopedLock l(mtx_); finished_ = true; }
+    bool is_finished() { tt::ScopedLock l(mtx_); return finished_; }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {
@@ -5132,6 +5158,32 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
     struct PChannelMap { ComRef<IDirectMusicPort_> port; DWORD group; DWORD mchan; };
     std::map<DWORD, PChannelMap> pchannels_;
     std::vector<ComRef<DirectMusicSegmentStateObj>> playing_;
+    struct TimedMidi {
+        MUSIC_TIME_ mt = 0;
+        uint32_t msg = 0;
+        uint8_t kind = 0; /* 0=other, 1=note_on, 2=note_off */
+        uint16_t note_key = 0;
+    };
+    struct ActivePlay {
+        ComRef<DirectMusicSegmentStateObj> state;
+        ComRef<IDirectMusicAudioPath_> ap;
+        std::vector<TimedMidi> events;
+        MUSIC_TIME_ length = 1;
+        MUSIC_TIME_ loop_start = 0;
+        MUSIC_TIME_ loop_end = 0;
+        DWORD repeats_left = 0;
+        double cur_mt = 0.0;
+        size_t next_ev = 0;
+        uint64_t last_ns = 0;
+        bool finite_auto_end = false;
+        std::vector<uint16_t> sounding;
+    };
+    std::vector<ActivePlay> active_plays_;
+    std::vector<uint32_t> pending_msgs_;
+    pthread_cond_t player_cv_{};
+    HANDLE player_thr_ = nullptr;
+    bool player_spawning_ = false;
+    bool player_stop_ = false;
     DWORD prepare_ms_ = 1000;
     DWORD bumper_ms_ = 50;
     float master_tempo_ = 1.0f;
@@ -5159,8 +5211,291 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
         tt_heap_free(pPMSG);
     }
 
+    static uint64_t mono_ns()
+    {
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    }
+
+    static DWORD WINAPI player_thread_entry(void *arg)
+    {
+        static_cast<DirectMusicPerformanceObj *>(arg)->player_loop();
+        return 0;
+    }
+
+    void player_loop()
+    {
+        using OpenFn = UINT (WINAPI *)(HANDLE *, UINT, DWORD_PTR, DWORD_PTR, DWORD);
+        using ShortFn = UINT (WINAPI *)(HANDLE, DWORD);
+        using VolFn = UINT (WINAPI *)(HANDLE, DWORD);
+        using CloseFn = UINT (WINAPI *)(HANDLE);
+        auto mopen  = (OpenFn)tt_builtin_lookup("winmm", "midiOutOpen");
+        auto mshort = (ShortFn)tt_builtin_lookup("winmm", "midiOutShortMsg");
+        auto mvol   = (VolFn)tt_builtin_lookup("winmm", "midiOutSetVolume");
+        auto mreset = (CloseFn)tt_builtin_lookup("winmm", "midiOutReset");
+        auto mclose = (CloseFn)tt_builtin_lookup("winmm", "midiOutClose");
+        HANDLE hmo = nullptr;
+        DWORD applied_vol = 0xFFFFFFFFu;
+        bool vol_set = false;
+
+        std::vector<uint32_t> batch;
+        std::vector<ComRef<DirectMusicSegmentStateObj>> finished_refs;
+
+        for (;;) {
+            batch.clear();
+            finished_refs.clear();
+            bool want_open = false;
+            DWORD want_vol = 0xFFFFu | (0xFFFFu << 16);
+            uint64_t sleep_ns = 0;
+
+            {
+                tt::ScopedLock l(mtx_);
+                while (!player_stop_ && active_plays_.empty() && pending_msgs_.empty()) {
+                    pthread_cond_wait(&player_cv_, &mtx_);
+                }
+                if (player_stop_) break;
+
+                if (!pending_msgs_.empty()) {
+                    batch.insert(batch.end(), pending_msgs_.begin(), pending_msgs_.end());
+                    pending_msgs_.clear();
+                }
+
+                uint64_t now = mono_ns();
+                double tempo = (master_tempo_ >= 0.01f && master_tempo_ <= 100.0f) ? (double)master_tempo_ : 1.0;
+                double ticks_per_ns = (1536.0 * tempo) / 1e9; /* 120 BPM * 768 PPQ = 1536 ticks/s */
+
+                LONG ap_vol = 0;
+                if (!active_plays_.empty()) {
+                    want_open = true;
+                    if (active_plays_.back().ap) {
+                        ap_vol = DirectMusicAudioPathObj::safe_volume_of(active_plays_.back().ap.get());
+                    } else if (default_ap_) {
+                        ap_vol = DirectMusicAudioPathObj::safe_volume_of(default_ap_.get());
+                    }
+                }
+                LONG total_db100 = std::clamp<LONG>(master_volume_ + ap_vol, -9600, 0);
+                double gain = total_db100 <= -9600 ? 0.0 : std::pow(10.0, (double)total_db100 / 2000.0);
+                DWORD v16 = (DWORD)std::clamp<long>((long)(gain * 65535.0 + 0.5), 0L, 65535L);
+                want_vol = v16 | (v16 << 16);
+
+                uint64_t min_wait_ns = 12000000ull; /* 12 ms ceiling */
+                for (auto it = active_plays_.begin(); it != active_plays_.end(); ) {
+                    ActivePlay &p = *it;
+                    uint64_t dt = now > p.last_ns ? (now - p.last_ns) : 0;
+                    p.last_ns = now;
+                    p.cur_mt += (double)dt * ticks_per_ns;
+
+                    bool done_seg = false;
+                    for (int guard = 0; guard < 16 && !done_seg; guard++) {
+                        MUSIC_TIME_ pass_end = (p.repeats_left > 0 && p.loop_end > p.loop_start) ? p.loop_end : p.length;
+                        if (pass_end <= 0) pass_end = 1;
+                        double limit = std::min<double>(p.cur_mt, (double)pass_end);
+                        while (p.next_ev < p.events.size() && (double)p.events[p.next_ev].mt <= limit) {
+                            const TimedMidi &ev = p.events[p.next_ev++];
+                            batch.push_back(ev.msg);
+                            if (ev.kind == 1) {
+                                p.sounding.push_back(ev.note_key);
+                            } else if (ev.kind == 2) {
+                                auto nit = std::find(p.sounding.begin(), p.sounding.end(), ev.note_key);
+                                if (nit != p.sounding.end()) p.sounding.erase(nit);
+                            }
+                        }
+                        if (p.cur_mt >= (double)pass_end) {
+                            if (p.repeats_left > 0) {
+                                if (p.repeats_left != 0xFFFFFFFFu) p.repeats_left--;
+                                for (uint16_t nk : p.sounding)
+                                    batch.push_back(0x80u | ((nk >> 8) & 0x0Fu) | ((uint32_t)(nk & 0x7Fu) << 8));
+                                p.sounding.clear();
+                                double over = p.cur_mt - (double)pass_end;
+                                p.cur_mt = (double)p.loop_start + over;
+                                p.next_ev = 0;
+                                while (p.next_ev < p.events.size() && p.events[p.next_ev].mt < p.loop_start)
+                                    p.next_ev++;
+                            } else if (p.finite_auto_end) {
+                                for (uint16_t nk : p.sounding)
+                                    batch.push_back(0x80u | ((nk >> 8) & 0x0Fu) | ((uint32_t)(nk & 0x7Fu) << 8));
+                                p.sounding.clear();
+                                p.state.get()->set_seek(p.length);
+                                p.state.get()->mark_finished();
+                                done_seg = true;
+                            } else {
+                                p.cur_mt = (double)p.length;
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+
+                    if (done_seg) {
+                        DirectMusicSegmentStateObj *raw = p.state.get();
+                        for (auto pit = playing_.begin(); pit != playing_.end(); ++pit) {
+                            if (pit->get() == raw) { playing_.erase(pit); break; }
+                        }
+                        finished_refs.push_back(std::move(p.state));
+                        it = active_plays_.erase(it);
+                    } else {
+                        p.state.get()->set_seek((MUSIC_TIME_)p.cur_mt);
+                        MUSIC_TIME_ pass_end = (p.repeats_left > 0 && p.loop_end > p.loop_start) ? p.loop_end : p.length;
+                        double next_mt = (double)pass_end;
+                        if (p.next_ev < p.events.size() && (double)p.events[p.next_ev].mt < next_mt)
+                            next_mt = (double)p.events[p.next_ev].mt;
+                        double rem = next_mt - p.cur_mt;
+                        if (rem > 0.0 && ticks_per_ns > 0.0) {
+                            uint64_t rem_ns = (uint64_t)(rem / ticks_per_ns);
+                            if (rem_ns < min_wait_ns) min_wait_ns = rem_ns;
+                        }
+                        ++it;
+                    }
+                }
+                sleep_ns = active_plays_.empty() ? 0 : std::max<uint64_t>(min_wait_ns, 2000000ull);
+            }
+
+            if (want_open && !hmo && mopen) {
+                (void)mopen(&hmo, 0xFFFFFFFFu, 0, 0, 0);
+            }
+            if (hmo) {
+                if ((!vol_set || want_vol != applied_vol) && mvol) {
+                    (void)mvol(hmo, want_vol);
+                    applied_vol = want_vol;
+                    vol_set = true;
+                }
+                if (mshort) {
+                    for (uint32_t msg : batch) (void)mshort(hmo, msg);
+                }
+            }
+            finished_refs.clear();
+
+            if (sleep_ns > 0) {
+                struct timespec ts{};
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                uint64_t nsec = (uint64_t)ts.tv_nsec + sleep_ns;
+                ts.tv_sec += (time_t)(nsec / 1000000000ull);
+                ts.tv_nsec = (long)(nsec % 1000000000ull);
+                tt::ScopedLock l(mtx_);
+                if (!player_stop_ && !active_plays_.empty() && pending_msgs_.empty())
+                    pthread_cond_clockwait(&player_cv_, &mtx_, CLOCK_MONOTONIC, &ts);
+            }
+        }
+
+        if (hmo) {
+            if (mreset) (void)mreset(hmo);
+            if (mclose) (void)mclose(hmo);
+        }
+    }
+
+    void enqueue_segment_playback(IDirectMusicSegment8_ *seg, DirectMusicSegmentStateObj *st, IDirectMusicAudioPath_ *ap)
+    {
+        if (!seg || !st) return;
+        MUSIC_TIME_ len = 1, sp = 0, ls = 0, le = 0;
+        DWORD reps = 0;
+        (void)seg->GetLength(&len);
+        (void)seg->GetStartPoint(&sp);
+        (void)seg->GetLoopPoints(&ls, &le);
+        (void)seg->GetRepeats(&reps);
+        if (len <= 0) len = 1;
+        if (sp < 0 || sp >= len) sp = 0;
+        if (ls < 0 || ls >= len) ls = 0;
+        if (le <= ls || le > len) le = len;
+
+        std::vector<MidiSegEvent> raw_evs = DirectMusicSegmentObj::copy_midi_events(seg, nullptr);
+        ActivePlay play;
+        play.state = ComRef<DirectMusicSegmentStateObj>::retain(st);
+        play.ap = ComRef<IDirectMusicAudioPath_>::retain(ap);
+        play.length = len;
+        play.loop_start = ls;
+        play.loop_end = le;
+        play.repeats_left = reps;
+        play.cur_mt = (double)sp;
+        play.last_ns = mono_ns();
+        play.finite_auto_end = (len > 1) || !raw_evs.empty();
+
+        for (const auto &ev : raw_evs) {
+            uint8_t ch = (uint8_t)(ev.pchannel & 0x0Fu);
+            if (ev.kind == MidiSegEvent::Patch) {
+                play.events.push_back({ ev.mt, (uint32_t)(0xB0u | ch | ((uint32_t)ev.msb << 16)), 0, 0 });
+                play.events.push_back({ ev.mt, (uint32_t)(0xB0u | ch | (32u << 8) | ((uint32_t)ev.lsb << 16)), 0, 0 });
+                play.events.push_back({ ev.mt, (uint32_t)(0xC0u | ch | ((uint32_t)(ev.b1 & 0x7Fu) << 8)), 0, 0 });
+            } else if (ev.kind == MidiSegEvent::Note) {
+                uint8_t key = ev.b1 & 0x7Fu;
+                uint8_t vel = ev.b2 & 0x7Fu;
+                uint16_t nk = (uint16_t)(((uint16_t)ch << 8) | key);
+                play.events.push_back({ ev.mt, (uint32_t)(0x90u | ch | ((uint32_t)key << 8) | ((uint32_t)vel << 16)), 1, nk });
+                MUSIC_TIME_ off_mt = ev.mt + (ev.dur > 0 ? ev.dur : 1);
+                play.events.push_back({ off_mt, (uint32_t)(0x80u | ch | ((uint32_t)key << 8)), 2, nk });
+            } else if (ev.status >= 0x80u && ev.status < 0xF0u) {
+                uint32_t m = (uint32_t)((ev.status & 0xF0u) | ch) | ((uint32_t)(ev.b1 & 0x7Fu) << 8) | ((uint32_t)(ev.b2 & 0x7Fu) << 16);
+                play.events.push_back({ ev.mt, m, 0, 0 });
+            }
+        }
+        std::stable_sort(play.events.begin(), play.events.end(),
+            [](const TimedMidi &a, const TimedMidi &b) { return a.mt < b.mt; });
+        while (play.next_ev < play.events.size() && play.events[play.next_ev].mt < sp)
+            play.next_ev++;
+        st->set_seek(sp);
+
+        bool need_spawn = false;
+        {
+            tt::ScopedLock l(mtx_);
+            if (!inited_) return;
+            active_plays_.push_back(std::move(play));
+            if (!player_thr_ && !player_spawning_ && !player_stop_) {
+                player_spawning_ = true;
+                need_spawn = true;
+            }
+            pthread_cond_signal(&player_cv_);
+        }
+        if (need_spawn) {
+            using CreateThrFn = HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+            auto ct = (CreateThrFn)tt_builtin_lookup("kernel32", "CreateThread");
+            HANDLE h = ct ? ct(nullptr, 0, player_thread_entry, this, 0, nullptr) : nullptr;
+            bool stop_now = false;
+            {
+                tt::ScopedLock l(mtx_);
+                player_spawning_ = false;
+                if (h) {
+                    if (!player_stop_) player_thr_ = h;
+                    else stop_now = true;
+                }
+                pthread_cond_broadcast(&player_cv_);
+            }
+            if (stop_now && h) {
+                if (!tt_process_in_exit_process()) {
+                    using WaitFn = DWORD (WINAPI *)(HANDLE, DWORD);
+                    if (auto wf = (WaitFn)tt_builtin_lookup("kernel32", "WaitForSingleObject")) wf(h, 5000);
+                }
+                using CloseFn = BOOL (WINAPI *)(HANDLE);
+                if (auto ch = (CloseFn)tt_builtin_lookup("kernel32", "CloseHandle")) ch(h);
+            }
+        }
+    }
+
+    void stop_player_thread()
+    {
+        HANDLE thr = nullptr;
+        {
+            tt::ScopedLock l(mtx_);
+            player_stop_ = true;
+            pthread_cond_broadcast(&player_cv_);
+            while (player_spawning_) pthread_cond_wait(&player_cv_, &mtx_);
+            thr = player_thr_;
+            player_thr_ = nullptr;
+        }
+        if (thr) {
+            if (!tt_process_in_exit_process()) {
+                using WaitFn = DWORD (WINAPI *)(HANDLE, DWORD);
+                if (auto wf = (WaitFn)tt_builtin_lookup("kernel32", "WaitForSingleObject"))
+                    wf(thr, 5000);
+            }
+            using CloseFn = BOOL (WINAPI *)(HANDLE);
+            if (auto ch = (CloseFn)tt_builtin_lookup("kernel32", "CloseHandle")) ch(thr);
+        }
+    }
+
     void release_all_resources(bool free_guest_pmsgs)
     {
+        stop_player_thread();
         ComRef<IDirectMusic8_> dm;
         ComRef<DMUnknown> ds;
         ComRef<IDirectMusicAudioPath_> ap;
@@ -5168,6 +5503,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
         ComRef<DMReferenceClock> clk;
         std::vector<ComRef<IDirectMusicPort_>> ps;
         std::vector<ComRef<DirectMusicSegmentStateObj>> pl;
+        std::vector<ActivePlay> aplays;
         std::map<DWORD, PChannelMap> pcs;
         std::deque<DMUS_NOTIFICATION_PMSG_ *> nq;
         std::map<void *, PMsgSlot> pmsgs;
@@ -5175,6 +5511,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
             tt::ScopedLock l(mtx_);
             inited_ = false;
             audiopaths_in_use_ = false;
+            player_stop_ = false;
             dm = std::move(dmusic_);
             ds = std::move(dsound_);
             ap = std::move(default_ap_);
@@ -5182,6 +5519,8 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
             clk = std::move(clock_);
             ps.swap(ports_);
             pl.swap(playing_);
+            aplays.swap(active_plays_);
+            pending_msgs_.clear();
             pcs.swap(pchannels_);
             notif_types_.clear();
             nq.swap(notif_queue_);
@@ -5194,8 +5533,20 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
     }
 
 public:
-    DirectMusicPerformanceObj() : graph_tearoff_(this), output_tool_(this) {}
-    ~DirectMusicPerformanceObj() { release_all_resources(true); pthread_mutex_destroy(&mtx_); }
+    DirectMusicPerformanceObj() : graph_tearoff_(this), output_tool_(this)
+    {
+        pthread_condattr_t a;
+        pthread_condattr_init(&a);
+        pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+        pthread_cond_init(&player_cv_, &a);
+        pthread_condattr_destroy(&a);
+    }
+    ~DirectMusicPerformanceObj()
+    {
+        release_all_resources(true);
+        pthread_cond_destroy(&player_cv_);
+        pthread_mutex_destroy(&mtx_);
+    }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {
@@ -5648,6 +5999,7 @@ public:
             tt::ScopedLock l(mtx_);
             playing_.push_back(ref);
         }
+        enqueue_segment_playback(pSegment, st, ap.get());
         dispatch_segment_events(pSegment, (MUSIC_TIME_)i64StartTime, st);
         if (ppSegmentState) {
             st->AddRef();
@@ -5690,6 +6042,7 @@ public:
             tt::ScopedLock l(mtx_);
             playing_.push_back(ref);
         }
+        enqueue_segment_playback(seg.get(), st, ap.get());
         dispatch_segment_events(seg.get(), (MUSIC_TIME_)i64StartTime, st);
         if (ppSegmentState) {
             st->AddRef();
@@ -5701,15 +6054,31 @@ public:
     HRESULT WINAPI Stop(IDirectMusicSegment8_ *pSegment, IDirectMusicSegmentState8_ *pSegmentState, MUSIC_TIME_, DWORD) override
     {
         std::vector<ComRef<DirectMusicSegmentStateObj>> to_rel;
+        std::vector<ActivePlay> stopped_plays;
         {
             tt::ScopedLock l(mtx_);
             for (auto it = playing_.begin(); it != playing_.end(); ) {
                 bool match = (!pSegment && !pSegmentState) ||
                              (pSegmentState && static_cast<IDirectMusicSegmentState8_ *>(it->get()) == pSegmentState) ||
                              (pSegment && it->get()->raw_segment() == pSegment);
-                if (match) { to_rel.push_back(std::move(*it)); it = playing_.erase(it); }
-                else ++it;
+                if (match) {
+                    it->get()->mark_finished();
+                    to_rel.push_back(std::move(*it));
+                    it = playing_.erase(it);
+                } else ++it;
             }
+            for (auto it = active_plays_.begin(); it != active_plays_.end(); ) {
+                bool match = (!pSegment && !pSegmentState) ||
+                             (pSegmentState && static_cast<IDirectMusicSegmentState8_ *>(it->state.get()) == pSegmentState) ||
+                             (pSegment && it->state.get()->raw_segment() == pSegment);
+                if (match) {
+                    for (uint16_t nk : it->sounding)
+                        pending_msgs_.push_back(0x80u | ((nk >> 8) & 0x0Fu) | ((uint32_t)(nk & 0x7Fu) << 8));
+                    stopped_plays.push_back(std::move(*it));
+                    it = active_plays_.erase(it);
+                } else ++it;
+            }
+            if (!stopped_plays.empty()) pthread_cond_signal(&player_cv_);
         }
         if (!to_rel.empty() && graph_has_tool()) {
             REFERENCE_TIME now_rt = 0;
@@ -5874,6 +6243,7 @@ public:
     {
         tt::ScopedLock l(mtx_);
         for (const auto &st : playing_) {
+            if (st.get()->is_finished()) continue;
             if ((!pSegment && !pSegState) ||
                 (pSegState && static_cast<IDirectMusicSegmentState8_ *>(st.get()) == pSegState) ||
                 (pSegment && st.get()->raw_segment() == pSegment))
@@ -6194,11 +6564,13 @@ public:
             float t = 1.0f; if (!tt_peek_copy(&t, pParam, sizeof(float))) return E_POINTER;
             if (t < 0.01f || t > 100.0f) return E_INVALIDARG;
             master_tempo_ = t;
+            pthread_cond_signal(&player_cv_);
             return S_OK;
         }
         if (tt_guid_eq(g, GUID_PerfMasterVolume_)) {
             if (dwSize < sizeof(LONG)) return E_INVALIDARG;
             if (!tt_poke_copy(&master_volume_, pParam, sizeof(LONG))) return E_POINTER;
+            pthread_cond_signal(&player_cv_);
             return S_OK;
         }
         if (tt_guid_eq(g, GUID_PerfMasterGrooveLevel_)) {
