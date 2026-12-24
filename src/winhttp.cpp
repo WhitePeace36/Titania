@@ -558,31 +558,6 @@ bool safe_wstr_u8(const WCHAR *w, std::string &out, size_t max_chars = 4096)
     return true;
 }
 
-bool host_matches_bypass(const std::string &host, const std::string &bypass_list)
-{
-    if (bypass_list.empty() || host.empty()) return false;
-    auto lower = [](std::string s) { for (char &c : s) if (c >= 'A' && c <= 'Z') c += 32; return s; };
-    std::string lh = lower(host);
-    size_t a = 0;
-    while (a <= bypass_list.size()) {
-        size_t e = bypass_list.find_first_of(";,", a);
-        if (e == std::string::npos) e = bypass_list.size();
-        std::string tok = bypass_list.substr(a, e - a);
-        while (!tok.empty() && tok.front() == ' ') tok.erase(tok.begin());
-        while (!tok.empty() && tok.back() == ' ') tok.pop_back();
-        tok = lower(tok);
-        if (tok == "<local>" && lh.find('.') == std::string::npos) return true;
-        if (tok == "*" || tok == lh) return true;
-        if (!tok.empty() && tok[0] == '*' && lh.size() >= tok.size() - 1 &&
-            lh.compare(lh.size() - (tok.size() - 1), tok.size() - 1, tok.c_str() + 1) == 0) return true;
-        if (!tok.empty() && tok[0] == '.' && lh.size() >= tok.size() &&
-            lh.compare(lh.size() - tok.size(), tok.size(), tok) == 0) return true;
-        if (e == bypass_list.size()) break;
-        a = e + 1;
-    }
-    return false;
-}
-
 bool parse_proxy_spec(const std::string &list, bool secure, std::string &out_host, WORD &out_port, int &out_scheme)
 {
     std::string pick = tt_proxy_pick(list, secure);
@@ -648,10 +623,10 @@ std::vector<resolved_proxy_entry> resolve_entries_for_url(whandle *resolver, con
     }
     std::vector<resolved_proxy_entry> out;
     std::string ph; WORD pp = 80; int ps = 1;
-    if (!plist.empty() && !host_matches_bypass(target_host, bypass) && parse_proxy_spec(plist, secure, ph, pp, ps)) {
+    if (!plist.empty() && !tt_proxy_bypassed(target_host, bypass) && parse_proxy_spec(plist, secure, ph, pp, ps)) {
         out.push_back({ true, false, ps, ph, pp });
     } else {
-        out.push_back({ false, host_matches_bypass(target_host, bypass), 0, "", 0 });
+        out.push_back({ false, tt_proxy_bypassed(target_host, bypass), 0, "", 0 });
     }
     return out;
 }

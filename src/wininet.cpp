@@ -286,7 +286,8 @@ struct inet {
     long connect_ms = 60000, recv_ms = 0, send_ms = 0, data_send_ms = 0, data_recv_ms = 0;   /* INTERNET_OPTION_*_TIMEOUT */
     std::atomic<DWORD> sec_flags{0};
     DWORD error_mask = 0; bool decoding = false;
-    std::string agent, proxy, bypass; DWORD access = 0;            /* session */
+    std::string agent, proxy, bypass; DWORD access = 0;            /* session; the proxy may be changed later (mu) */
+    std::string open_proxy, open_bypass; DWORD open_access = 0;    /* session: as InternetOpen got them */
     DWORD per_conn_flags = 1 /* PROXY_TYPE_DIRECT */;
     DWORD autodiscovery_flags = 0, autoconfig_reload_mins = 0;
     std::string autoconfig_url, autoconfig_secondary_url, autoconfig_last_detect_url;
@@ -552,24 +553,46 @@ struct GlobalPerConn_ : PerConn_ {
     std::map<std::string, PerConn_> *named = nullptr;   /* those of a dial-up or VPN connection, by its name: only given back */
 };
 static GlobalPerConn_ g_per_conn;
+constexpr DWORD ACCESS_AS_OPENED = ~0u;   /* inet::access: what InternetOpen got */
 
+/* localhost, 127.*, ::1 */
+bool this_computer(const std::string &host)
+{
+    in_addr a4; in6_addr a6;
+    return !strcasecmp(host.c_str(), "localhost") || (inet_pton(AF_INET, host.c_str(), &a4) == 1 && ntohl(a4.s_addr) >> 24 == 127) ||
+           (inet_pton(AF_INET6, host.c_str(), &a6) == 1 && IN6_IS_ADDR_LOOPBACK(&a6));
+}
 /* the proxy of a session for a transfer: r->proxy "": the host's settings, "-": none
  * shortcut: the script of PROXY_TYPE_AUTO_PROXY_URL is only given back (WNET-1), such a session stays as it was opened */
 void pick_proxy(inet *s, tt_http_req *r, bool secure)
 {
+    std::string list, bypass;
     pthread_mutex_lock(&s->mu);
     DWORD acc = s->access;
-    if (acc == 3 /* PROXY */) { r->proxy = s->proxy; r->noproxy = s->bypass; }
+    if (acc == 3 /* PROXY */) { list = s->proxy; bypass = s->bypass; }
     pthread_mutex_unlock(&s->mu);
+    if (acc == 3 && tt_proxy_pick(list, secure).empty()) acc = ACCESS_AS_OPENED;   /* nothing for this scheme */
+    if (acc == ACCESS_AS_OPENED) { acc = s->open_access; list = s->open_proxy; bypass = s->open_bypass; }
     if (acc != 1 && acc != 3 && __atomic_load_n(&g_per_conn.set, __ATOMIC_ACQUIRE)) {   /* PRECONFIG */
         tt::ScopedLock l(g_per_conn.mu);
-        if ((g_per_conn.flags & 2 /* PROXY_TYPE_PROXY */) && !g_per_conn.proxy.empty()) { acc = 3; r->proxy = g_per_conn.proxy; r->noproxy = g_per_conn.bypass; }
+        if ((g_per_conn.flags & 2 /* PROXY_TYPE_PROXY */) && !tt_proxy_pick(g_per_conn.proxy, secure).empty()) { acc = 3; list = g_per_conn.proxy; bypass = g_per_conn.bypass; }
         else if (g_per_conn.flags == 1 /* PROXY_TYPE_DIRECT */) acc = 1;
     }
-    if (acc != 3 || r->proxy.empty()) { r->proxy = acc == 1 /* DIRECT */ ? "-" : ""; r->noproxy.clear(); return; }
-    r->proxy = tt_proxy_pick(r->proxy, secure);
-    if (r->proxy.empty()) r->proxy = "-";   /* a list without this scheme */
-    for (char &c : r->noproxy) if (c == ';' || c == ' ') c = ',';
+    r->noproxy.clear();
+    if (acc != 3) { r->proxy = acc == 1 /* DIRECT */ ? "-" : ""; return; }
+    r->proxy = tt_proxy_pick(list, secure);
+    if (r->proxy.empty()) r->proxy = list;   /* only another scheme: fails in libcurl. Going out directly would pass the proxy by */
+    /* libcurl knows neither <local> nor "*" inside a name: this host is decided here. It asks the list again for a redirect */
+    for (char &c : bypass) if (c == ';' || c == ' ') c = ',';
+    bool loopback = !strcasestr(bypass.c_str(), "<-loopback>");
+    size_t a = r->url.find("://"), e;
+    a = a == std::string::npos ? 0 : a + 3;
+    if (a < r->url.size() && r->url[a] == '[') e = r->url.find(']', ++a);
+    else e = r->url.find_first_of(":/?#", a);
+    std::string host = r->url.substr(a, e == std::string::npos ? e : e - a);
+    r->noproxy = bypass;
+    if (loopback) r->noproxy += ",localhost,127.0.0.1,::1";
+    if ((loopback && this_computer(host)) || tt_proxy_bypassed(host, bypass, true)) r->noproxy += "," + host;
 }
 /* name and password for server and proxy: the request's own, else the connection's */
 void pick_credentials(inet *h, tt_http_req *r)
@@ -1244,6 +1267,7 @@ static void *open_session(const std::string &agent, DWORD access, const std::str
     }
     href h = create(K_SESSION, nullptr, 0);
     h->agent = agent; h->access = access; h->proxy = proxy; h->bypass = bypass; h->flags = flags;
+    h->open_access = access; h->open_proxy = proxy; h->open_bypass = bypass;
     h->per_conn_flags = (access == 3 /* INTERNET_OPEN_TYPE_PROXY */ && !proxy.empty()) ? 2u /* PROXY_TYPE_PROXY */ : 1u /* PROXY_TYPE_DIRECT */;
     h->async = flags & 0x10000000;   /* INTERNET_FLAG_ASYNC */
     for (char &c : h->bypass) if (c == ';' || c == ' ') c = ',';
@@ -2355,7 +2379,7 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
         }
     }
     if (s && (s->per_conn_flags & 2u) && !s->proxy.empty()) s->access = 3 /* PROXY */;
-    else if (has_flags && s->per_conn_flags == 1u) s->access = 1 /* DIRECT */;
+    else if (has_flags) s->access = s->per_conn_flags == 1u ? 1 /* DIRECT */ : ACCESS_AS_OPENED;
     pthread_mutex_unlock(mu);
     list.dwOptionError = 0;
     memcpy(buf, &list, sizeof list);
