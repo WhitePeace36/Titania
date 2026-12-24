@@ -4620,6 +4620,7 @@ run "test_loader_speed_1440 log (a DLL that needs a missing one, five times: fiv
 run "test_many_handles_1440 (H-1: a quarter of a million events; the handles at the edges of the table's blocks, closing and opening again, a child that inherits, lists and duplicates them, WSACleanup)" "MANY HANDLES many OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_many_handles_1440.exe
 run "test_many_handles_1440 threads (H-1: eight threads open and close at the edge of the first 65536 handles, a ninth looks at all of them meanwhile)" "MANY HANDLES threads OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_many_handles_1440.exe threads
 run "test_many_handles_1440 full (H-1: the end of a table of two blocks, what is closed can be had again)" "MANY HANDLES full OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_HOOKS=1 TT_TEST_HANDLE_BLOCKS=2 TITANIA_STRICT=1 ../titania test_many_handles_1440.exe full 131072
+run "test_many_handles_1440 inherit (4300 inheritable handles reach a child, also one of PROC_THREAD_ATTRIBUTE_PARENT_PROCESS)" "MANY HANDLES inherit OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_many_handles_1440.exe inherit
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

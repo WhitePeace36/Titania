@@ -2037,6 +2037,15 @@ bool tt_spawn_console_info(uint32_t *flags_out, int *pcon_w, int *pcon_h)
     return true;
 }
 
+/* all of them (bug: the first 4096, the others were missing in the child) */
+static std::vector<HANDLE> inheritable_handles(void)
+{
+    std::vector<HANDLE> v(4096);
+    int n;
+    while ((n = tt_handle_enum(v.data(), (int)v.size(), true)) == (int)v.size()) v.resize(v.size() * 2);
+    v.resize((size_t)n);
+    return v;
+}
 static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *proc_out = nullptr, tt::Ref *thr_out = nullptr)
 {
     if (opt.has_handle_list) {   /* a handle twice in PROC_THREAD_ATTRIBUTE_HANDLE_LIST: ERROR_INVALID_PARAMETER (Win11 26100) */
@@ -2137,7 +2146,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
             extern DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uint32_t *out);
             extern tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *access, DWORD *err, uint8_t *hflags);
             uint32_t cursor = 0;
-            for (uint32_t iter = 0; iter < 4096; iter++) {
+            for (;;) {   /* (hv grows each time) */
                 uint32_t hv = 0;
                 if (tt_hbroker_job((pid_t)opt.attr_ppid, cursor, 0, 0x80000001u /* JOB_SERVE_ENUM_INH */, &hv) || hv <= cursor) break;
                 cursor = hv;
@@ -2165,7 +2174,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
             if (opt.has_handle_list) {
                 hs = opt.handle_list;
             } else {
-                HANDLE buf[4096]; int n = tt_handle_enum(buf, 4096, true); hs.assign(buf, buf + n);
+                hs = inheritable_handles();
             }
             for (HANDLE h : hs) {
                 tt_inherit_entry e; int fd; std::string path;
@@ -5144,11 +5153,9 @@ DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint3
 {
     *out = JOB_OUT;
     if (flags == 0x80000001u /* JOB_SERVE_ENUM_INH */) {
-        HANDLE buf[4096];
-        int n = tt_handle_enum(buf, 4096, true);
         uint32_t next = 0;
-        for (int i = 0; i < n; i++) {
-            uint32_t v = (uint32_t)(uintptr_t)buf[i];
+        for (HANDLE h : inheritable_handles()) {
+            uint32_t v = (uint32_t)(uintptr_t)h;
             if (v > id && (!next || v < next)) next = v;
         }
         *out = next;
