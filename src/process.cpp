@@ -2111,11 +2111,13 @@ static void win_stack_free(tt_thread *t)
     }
 }
 /* A stack for the program (tt_vm_stack_alloc), with room below it for the host's code: as much as the main thread of a Linux
- * program has. With 32-bit addresses the threads share that room with the program's memory: with their stack 2 MB. */
+ * program has. Below 4 GiB (i386, and x64 without the large-address-aware flag) the threads share that room with the program's
+ * memory: with their stack 2 MB. */
+uintptr_t tt_vm_place_top(void);   /* kernel32_vm.cpp */
 static NTSTATUS win_stack_alloc(void **base, SIZE_T rsv, SIZE_T com, ULONG_PTR zero_bits, bool initial = false)
 {
     SIZE_T room = 8u << 20;
-    if (!initial && tt_max_app_address() <= 0xFFFFFFFFu) room = rsv < (2u << 20) - TT_STACK_ROOM_LEAST ? (2u << 20) - rsv : TT_STACK_ROOM_LEAST;
+    if (!initial && tt_vm_place_top() <= 0xFFFFFFFFu) room = rsv < (2u << 20) - TT_STACK_ROOM_LEAST ? (2u << 20) - rsv : TT_STACK_ROOM_LEAST;
     NTSTATUS st = tt_vm_stack_alloc(base, rsv, com, zero_bits, room);
     return st && room > TT_STACK_ROOM_LEAST ? tt_vm_stack_alloc(base, rsv, com, zero_bits, TT_STACK_ROOM_LEAST) : st;
 }

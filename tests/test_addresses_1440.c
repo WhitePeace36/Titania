@@ -146,6 +146,8 @@ static void group_full(void)
 #endif
     make_dll(64 * MB);
     HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 16 * MB, NULL);
+    HANDLE t[100];   /* (W11-3e; bug: each took 10 MB on x64, 48 pieces were left) */
+    for (int i = 0; i < 100; i++) CHECK((t[i] = CreateThread(NULL, 0, worker, NULL, CREATE_SUSPENDED, NULL)) != NULL);
 
     while (n < ARRAYSIZE(piece) && (piece[n] = VirtualAlloc(NULL, 16 * MB, MEM_RESERVE, PAGE_NOACCESS))) { LOW("a piece", piece[n]); n++; }
     CHECK(GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
@@ -162,6 +164,7 @@ static void group_full(void)
     void *v = MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, 0);
     LOW("a view in the room of a freed piece", v);
     while (n) VirtualFree(piece[--n], 0, MEM_RELEASE);
+    for (int i = 0; i < 100; i++) { ResumeThread(t[i]); CHECK(WaitForSingleObject(t[i], 10000) == 0); CloseHandle(t[i]); }
     DeleteFileW(copy);
 }
 
