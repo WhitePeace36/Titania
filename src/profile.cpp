@@ -1213,7 +1213,12 @@ static DWORD put_a(const ws &out, DWORD wret, char *buf, DWORD size, bool list, 
     if (write_len && !tt_mem_writable(buf, write_len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (update_err && !list) tt_set_last_error(size <= s.size() ? 234 /* ERROR_MORE_DATA */ : 0);
     if (s.size() <= size) { if (write_len) memcpy(buf, s.data(), write_len); }
-    else { memcpy(buf, s.data(), size); buf[size - 1] = 0; if (list && size >= 2) buf[size - 2] = 0; return list ? (size >= 2 ? size - 2 : 0) : size - 1; }
+    else {
+        memcpy(buf, s.data(), size); buf[size - 1] = 0; if (list && size >= 2) buf[size - 2] = 0;
+        /* the bytes of a UTF-8 character that does not fit whole are FF (win26100 sweep148 q1440.acp.utf8.GetPrivateProfileStringA) */
+        if (!list && tt_acp == 65001) for (DWORD i = size - 1; i && (s[i] & 0xC0) == 0x80; ) buf[--i] = '\xFF';
+        return list ? (size >= 2 ? size - 2 : 0) : size - 1;
+    }
     size_t n = s.size();
     while (n && s[n - 1] == 0) n--;   /* chars before the terminator(s) */
     if (list) {
