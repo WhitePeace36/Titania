@@ -1732,6 +1732,8 @@ HRESULT open_docfile(const WCHAR *name, DWORD mode, SNB exclude, IStorage **out)
 
 struct STGOPTIONS_ { USHORT usVersion, reserved; ULONG ulSectorSize; const WCHAR *pwcsTemplateFile; };
 enum { STGFMT_STORAGE = 0, STGFMT_NATIVE = 1, STGFMT_FILE = 3, STGFMT_ANY = 4, STGFMT_DOCFILE = 5 };
+/* FILE_FLAG_NO_BUFFERING, for a docfile (documented). (0x04000000 was let through in its place; what Windows says to it is not recorded) */
+bool attrs_ok(DWORD attrs, DWORD fmt) { return !(attrs & ~(0x04000000u | (fmt == STGFMT_DOCFILE ? 0x20000000u : 0u))); }
 
 /* the requested interface from a new root (StgCreateStorageEx / StgOpenStorageEx) */
 HRESULT root_as(IStorage *s, HRESULT ok, const GUID *iid, void **out)
@@ -1780,7 +1782,7 @@ static WINAPI HRESULT tt_StgCreateStorageEx(const WCHAR *name, DWORD mode, DWORD
         if (opt->usVersion == 2 && !tt_mem_readable(opt, sizeof(*opt))) return cfb::STG_E_INVALIDPOINTER;
     }
     if (sd) return cfb::STG_E_INVALIDPARAMETER;
-    if (attrs & ~0x04000000u /* FILE_FLAG_NO_BUFFERING */) return cfb::STG_E_INVALIDPARAMETER;
+    if (!attrs_ok(attrs, fmt)) return cfb::STG_E_INVALIDPARAMETER;
     if (fmt != STGFMT_STORAGE && fmt != STGFMT_DOCFILE && fmt != STGFMT_ANY) return fmt == STGFMT_FILE ? cfb::STG_E_INVALIDPARAMETER : cfb::STG_E_INVALIDPARAMETER;
     int version = 3;
     if (opt) {
@@ -1806,7 +1808,7 @@ static WINAPI HRESULT tt_StgOpenStorageEx(const WCHAR *name, DWORD mode, DWORD f
         if (opt->usVersion == 2 && !tt_mem_readable(opt, sizeof(*opt))) return cfb::STG_E_INVALIDPOINTER;
     }
     if (sd) return cfb::STG_E_INVALIDPARAMETER;
-    if (attrs & ~0x04000000u) return cfb::STG_E_INVALIDPARAMETER;
+    if (!attrs_ok(attrs, fmt)) return cfb::STG_E_INVALIDPARAMETER;
     if (fmt != STGFMT_STORAGE && fmt != STGFMT_DOCFILE && fmt != STGFMT_ANY) return cfb::STG_E_INVALIDPARAMETER;
     if (opt && (opt->usVersion < 1 || opt->usVersion > 2 || opt->reserved)) return cfb::STG_E_INVALIDPARAMETER;
     if (*iid != IID_IStorage && *iid != IID_IPropertySetStorage && *iid != IID_IUnknown) return E_NOINTERFACE;
