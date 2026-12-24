@@ -1325,14 +1325,22 @@ void tt_ws2::retire_fd_locked(tt_sock *s, int fd)
     __atomic_store_n(&s->nretired, (int)s->retired.size(), __ATOMIC_SEQ_CST);
     if (!__atomic_load_n(&s->inflight, __ATOMIC_SEQ_CST)) close_retired_locked(s);   /* the last sref dropped meanwhile */
 }
-/* a new TCP socket's connect gives up closer to Windows (~21 s) than Linux's default 6 SYN retries: 4 retries
- * (the wall time also depends on the host's tcp_syn_linear_timeouts), so a game notices a dead server instead
- * of hanging on its loading screen. No default TCP_USER_TIMEOUT: on Linux it also aborts a live peer's zero
+/* a connect gives up after a time (syn_limit_locked), not after a count of SYN retries, of which the host's
+ * tcp_syn_linear_timeouts makes another time (bug: 35 s, and TCP_MAXRT could not make it longer). No default TCP_USER_TIMEOUT: on Linux it also aborts a live peer's zero
  * window and overrides the keepalive probe count, where Windows keeps such connections. */
 void tt_ws2::tcp_defaults(int fd)
 {
-    int syn = 4;
+    int syn = 20;
     setsockopt(fd, IPPROTO_TCP, TCP_SYNCNT, &syn, sizeof syn);
+}
+/* a TCP connect under way ends after 21 s, or TCP_MAXRT when the program set it (run 24 q1440.dead.connect); connected: no limit */
+void tt_ws2::syn_limit_locked(tt_sock *s, bool on)
+{
+    static const int limit = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *t = getenv("TITANIA_TEST_CONNECT_LIMIT"); return h && *h == '1' && t ? atoi(t) : 21000; }();
+    int v = 0; socklen_t n = sizeof v; const int fd = s->o->u.file.fd;
+    if (on && (s->type != SOCK_STREAM || s->family == AF_UNIX || s->syn_limit || getsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &v, &n) || v)) return;
+    v = on ? limit : 0;
+    if (!setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &v, sizeof v)) s->syn_limit = on;
 }
 /* Windows: a ConnectEx socket reused by TF_REUSE_SOCKET stays bound, ConnectEx works on it again (an accepted one
  * stays unbound for AcceptEx). The old fd still holds the port, so both take SO_REUSEADDR for the bind; the new fd
@@ -3458,6 +3466,7 @@ void tt_ws2::set_state(tt_sock *s, int state)
     pthread_mutex_lock(&s->m);
     if (state != ST_FRESH) notify_leave_fresh_locked(s);
     if (state == ST_CONNECTED) mark_connected_at(s);
+    else if (state == ST_CONNECTING) syn_limit_locked(s, true);
     else if (state == ST_FRESH) { clear_connected_at(s); s->peer_len = 0; }   /* (a connect() given up or disconnected: no target for getpeername) */
     __atomic_store_n(&s->state, state, __ATOMIC_RELEASE);
     s->afd_mute = 0;

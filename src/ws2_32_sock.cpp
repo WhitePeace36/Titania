@@ -1927,6 +1927,8 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
     case 5: case 14: {   /* TCP_MAXRT (s) / TCP_MAXRTMS (ms); -1 (and 0xFFFF for MAXRTMS): never time out */
         uint64_t ms = v == -1 || (opt == 14 && v == 0xFFFF) ? 0 : (uint64_t)(DWORD)v * (opt == 5 ? 1000 : 1);
         int hms = ms > INT_MAX ? INT_MAX : (int)ms;
+        tt::ScopedLock l(r.s->m);
+        r.s->syn_limit = false;
         return sso(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &hms, sizeof hms);
     }
     }
@@ -2163,7 +2165,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     }
     if (level == IPPROTO_TCP) switch (opt) {
     case 3: case 17: if (host_int(IPPROTO_TCP, ho, &v)) return SOCKET_ERROR; return put_val(v);
-    case 5: case 14: if (host_int(IPPROTO_TCP, TCP_USER_TIMEOUT, &v)) return SOCKET_ERROR; return put_val(opt == 5 ? (v ? (v / 1000) : -1) : (v ? v : 0xFFFF));
+    case 5: case 14: { tt::ScopedLock l(r.s->m); if (r.s->syn_limit) v = 0; else if (host_int(IPPROTO_TCP, TCP_USER_TIMEOUT, &v)) return SOCKET_ERROR; } return put_val(opt == 5 ? (v ? (v / 1000) : -1) : (v ? v : 0xFFFF));
     case 8: { int m = 0; if (ioctl(s, SIOCATMARK, &m)) return fail(); return put_val(m ? 1 : 0); }
     case 19: return in_len < 4 ? kfail(WSAEFAULT) : kfail(WSAEINVAL);   /* TCP_ICMP_ERROR_INFO: no ICMP error */
     }

@@ -223,6 +223,7 @@ struct alignas(64) tt_sock {
     std::deque<sock_op *> rq, wq;
     std::vector<sock_op *> accepted_ops;       /* AcceptEx ops moved to as->rq: kept cancellable via CancelIo/closesocket(ls) */
     std::deque<sock_op *> notes; bool note_armed = false;   /* SIO_ADDRESS_LIST_CHANGE waiting for IP Helper's next address change */
+    bool syn_limit = false;                    /* the host's TCP_USER_TIMEOUT is ours, for a connect under way (m; syn_limit_locked) */
     uint64_t connected_at_ms = 0;              /* atomic: 0 = not connected, else mono_ms() + 1 */
     struct tt_ws2::sock_notify *notify = nullptr;   /* ProcessSocketNotifications registration (m; holds a reference to o) */
     struct tt_ws2::afd_ent *afd_polls = nullptr; struct tt_ws2::afd_poll *afd_main = nullptr;   /* IOCTL_AFD_POLL requests watching it (ws2_32_afd.cpp, afd_lock) */
@@ -349,8 +350,10 @@ int host_rflags(int f);
 bool is_udp(const tt_sock *s);
 uint64_t mono_ms();
 int64_t mono_ns();
+void syn_limit_locked(tt_sock *s, bool on);
 inline void mark_connected_at(tt_sock *s)
 {
+    if (__builtin_expect(s->syn_limit, 0)) syn_limit_locked(s, false);
     __atomic_store_n(&s->connected_at_ms, mono_ms() + 1u, __ATOMIC_RELEASE);
 }
 inline void clear_connected_at(tt_sock *s)
