@@ -3,10 +3,12 @@
  *              the case of a disk error or a lost network drive on Windows): STATUS_IN_PAGE_ERROR with three values, read, write and
  *              inside an API; the program goes on. What is an access violation stays one (F-T6)
  *   lock FILE  the same inside a GDI call that holds the runtime's lock: no end of the process, and the lock is free afterwards (L6)
+ *   com FILE   the same in the last Release of a program's object, which COM makes: swallowed like an access violation there (FLR-2)
  *   held       a fault under two locks of which only one is given back by an unwind stays the end of the process (hook)
  *   stack      a C++ throw takes at most 16 KB of the program's stack, and with 60 to 24 KB left it reaches its catch: that is recorded,
  *              q1440.deep.no_API.cxx_throw.* (SE-4) */
 #include <windows.h>
+#include <objbase.h>
 #include <malloc.h>
 #include <csetjmp>
 #include <cstdio>
@@ -18,7 +20,7 @@ static int failures;
 
 static jmp_buf jb;
 static EXCEPTION_RECORD seen;
-static int watching, repair;   /* repair: the handler makes the file long again and goes on */
+static int watching, repair;   /* watching 2: only look; repair: the handler makes the file long again and goes on */
 static HANDLE file;
 static char cut_name[MAX_PATH], map_name[MAX_PATH];
 enum { LEN = 0x40000, KEPT = 0x1000 };
@@ -27,6 +29,7 @@ static LONG CALLBACK handler(EXCEPTION_POINTERS *ep)
 {
     if (!watching) return EXCEPTION_CONTINUE_SEARCH;
     seen = *ep->ExceptionRecord;
+    if (watching == 2) return EXCEPTION_CONTINUE_SEARCH;
     if (repair) {
         repair = 0;
         SetFilePointer(file, LEN, nullptr, FILE_BEGIN);
@@ -46,11 +49,14 @@ template <class F> static DWORD code_of(F fn)
 }
 static bool in_page(const volatile void *at, ULONG_PTR how)
 {
-    /* the third value: an NTSTATUS says the documentation of EXCEPTION_RECORD; which one is not recorded */
+    /* the third value, recorded for a read and a write alike: C000007F on a full volume (q1440.volume.full.sparse.view.*), C000026E on one that
+     * is gone (q1440.volume.gone.*). Linux does not tell them apart, and a full disk shows at a write only. A file made shorter: not recorded */
     return seen.ExceptionCode == 0xC0000006 && seen.NumberParameters == 3 && seen.ExceptionInformation[0] == how && seen.ExceptionInformation[1] == (ULONG_PTR)at &&
-           (DWORD)seen.ExceptionInformation[2] == 0xC0000185;
+           (DWORD)seen.ExceptionInformation[2] == (how ? 0xC000007F : 0xC000026E);
 }
-#define SHOW "code %lx, %lu values %Ix %Ix %Ix", seen.ExceptionCode, seen.NumberParameters, seen.ExceptionInformation[0], seen.ExceptionInformation[1], seen.ExceptionInformation[2]
+#define SHOW_FMT "code %lx, %lu values %Ix %Ix %Ix"
+#define SHOW_ARGS seen.ExceptionCode, seen.NumberParameters, seen.ExceptionInformation[0], seen.ExceptionInformation[1], seen.ExceptionInformation[2]
+#define SHOW SHOW_FMT, SHOW_ARGS
 
 static void open_file(const char *name)
 {
@@ -145,17 +151,62 @@ static void test_lock(const char *name)
         [] { GetPixel(dc, 5, 100); }, [] { SetPixel(dc, 5, 100, 0); }, [] { Ellipse(dc, 5, 100, 50, 150); }, [] { MoveToEx(dc, 5, 100, nullptr); LineTo(dc, 50, 150); },
         [] { TextOutA(dc, 5, 100, "text", 4); }, [] { PatBlt(dc, 0, 100, 64, 100, WHITENESS); }, [] { PatBlt(dc, 5, 100, 50, 50, DSTINVERT); },
         [] { BitBlt(to, 0, 0, 64, 64, dc, 0, 100, SRCCOPY); }, [] { GetDIBits(dc, (HBITMAP)GetCurrentObject(dc, OBJ_BITMAP), 0, 256, out, &bi32, DIB_RGB_COLORS); } };
+    int faulted = 0;
     for (unsigned i = 0; i < sizeof draw / sizeof *draw; i++) {
         const DWORD code = code_of(draw[i]);
         printf("drawing call %u: %lx\n", i, code); fflush(stdout);
         CHECK(!code || code == 0xC0000006, "drawing call: " SHOW);
+        faulted += code == 0xC0000006;
     }
+    CHECK(faulted, "no drawing call faulted: nothing was tested");
     HANDLE t = CreateThread(nullptr, 0, draw_too, nullptr, 0, nullptr);
     DWORD ok = 0;
     CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &ok) && ok == 1, "another thread draws: %lu", ok);
     CHECK(PatBlt(dc, 0, 0, 64, 1, BLACKNESS) && GetPixel(dc, 1, 0) == 0, "this one draws");
     if (auto region = (LONGLONG (WINAPI *)(int, DWORD))(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest"))
         CHECK(region(0, 0) == 0, "a no-suspend region is left");
+}
+
+/* COM has the last reference; the destructor reads the page */
+static volatile char *gone;
+struct Object : IClassFactory {
+    LONG refs = 1;
+    STDMETHODIMP QueryInterface(REFIID iid, void **out) override
+    {
+        *out = nullptr;
+        if (iid != IID_IUnknown && iid != IID_IClassFactory) return E_NOINTERFACE;
+        *out = this; AddRef();
+        return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&refs); }
+    STDMETHODIMP_(ULONG) Release() override { LONG n = InterlockedDecrement(&refs); if (!n) (void)gone[0x5010]; return n; }
+    STDMETHODIMP CreateInstance(IUnknown *, REFIID, void **) override { return E_NOTIMPL; }
+    STDMETHODIMP LockServer(BOOL) override { return S_OK; }
+};
+static void test_com(const char *name, int only)
+{
+    open_file(name);
+    gone = (volatile char *)MapViewOfFile(CreateFileMappingA(file, nullptr, PAGE_READWRITE, 0, 0, nullptr), FILE_MAP_READ, 0, 0, 0);
+    CHECK(gone && CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED) == S_OK, "start: %lu", GetLastError());
+    if (!gone || !cut()) return;
+    static const GUID clsid = { 0x1440fa01, 0x1440, 0x1440, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+    for (int i = 1; i <= 3; i++) {
+        if (only && i != only) continue;
+        static Object objects[4];
+        Object *o = &objects[i];
+        DWORD cookie = 0;
+        IStream *st = nullptr;
+        HRESULT hr = i == 1 ? CoRegisterClassObject(clsid, o, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &cookie) : CreateStreamOnHGlobal(nullptr, TRUE, &st);
+        if (hr == S_OK && i > 1) hr = CoMarshalInterface(st, IID_IUnknown, o, i == 2 ? MSHCTX_INPROC : MSHCTX_LOCAL, nullptr, MSHLFLAGS_NORMAL);
+        CHECK(hr == S_OK && o->refs > 1, "object %d: %lx, %ld references", i, hr, o->refs);
+        o->Release();
+        memset(&seen, 0, sizeof seen);
+        printf("object %d goes\n", i); fflush(stdout);
+        watching = 2;
+        if (i == 3) CoUninitialize(); else hr = i == 1 ? CoRevokeClassObject(cookie) : CoDisconnectObject(o, 0);   /* (3: for another process, held until the apartment ends) */
+        watching = 0;
+        CHECK(hr == S_OK && !o->refs && in_page(gone + 0x5010, 0), "object %d: %lx, %ld references, " SHOW_FMT, i, hr, o->refs, SHOW_ARGS);
+    }
 }
 
 static void WINAPI copy_bad(void *bad)
@@ -230,9 +281,10 @@ int main(int argc, char **argv)
     AddVectoredExceptionHandler(1, handler);
     if (!strcmp(group, "view") && argc > 2) test_view(argv[2]);
     else if (!strcmp(group, "lock") && argc > 2) test_lock(argv[2]);
+    else if (!strcmp(group, "com") && argc > 2) test_com(argv[2], argc > 3 ? atoi(argv[3]) : 0);
     else if (!strcmp(group, "held")) { EnumFontFamiliesA(CreateCompatibleDC(nullptr), nullptr, font, 0); return 3; }
     else if (!strcmp(group, "stack")) test_stack();
-    else { printf("view FILE, lock FILE, held or stack\n"); return 2; }
+    else { printf("view FILE, lock FILE, com FILE, held or stack\n"); return 2; }
     printf(failures ? "FAULTS 1440 %s: %d failures\n" : "FAULTS 1440 %s OK\n", group, failures);
     return failures != 0;
 }

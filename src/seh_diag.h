@@ -709,10 +709,14 @@ static inline bool tt_program_fault(int sig, const siginfo_t *si)
     return sig == SIGSEGV || sig == SIGBUS || (sig == SIGFPE && si->si_code >= FPE_FLTDIV && si->si_code <= FPE_FLTINV);
 }
 /* A page of a file view that the host cannot read or write (a disk error, a full disk, a file that became shorter): STATUS_IN_PAGE_ERROR, with
- * a third value, "the NTSTATUS of the failed I/O" (Microsoft on EXCEPTION_RECORD). The kernel does not say which: always STATUS_IO_DEVICE_ERROR.
+ * a third value, tt_in_page_status.
  * What the program has not committed there, or this thread's own lock of the memory table held: an access violation, as before */
 extern "C" int tt_vm_program_prot(const void *addr);   /* kernel32_vm.cpp */
 static inline bool tt_in_page_error(const siginfo_t *si) { return si->si_code == BUS_ADRERR && tt_vm_program_prot(si->si_addr) > 1 /* PAGE_NOACCESS */; }
+/* Why, how: the record's first value. Recorded for reads and writes alike: C000007F (disk full) for a hole of a sparse file on a full volume, C000026E
+ * (volume dismounted) for a volume that is gone. shortcut: the kernel does not say which; a full disk shows at a write only, so a write to a lost
+ * disk says "full" too. Upgrade if a program is seen that needs the difference */
+static inline ULONG_PTR tt_in_page_status(ULONG_PTR how) { return how == 1 ? 0xC000007Fu : 0xC000026Eu; }
 /* How many of the no-suspend regions held at a fault an unwind of the runtime's call gives back: those with an entry of tt_unwind_locks in
  * that call's frames, which lie from sp up to slot (where the program called it; NULL: not found, none). An entry further out belongs to a
  * call around the program's code. A lock that is not known here counts as one that stays held. Async-signal-safe. */
@@ -725,7 +729,8 @@ static inline int tt_regions_undone(uintptr_t sp, uintptr_t slot)
         const tt_unwind_lock &l = tt_unwind_locks.e[i];
         const uintptr_t frame = l.frame & ~(uintptr_t)3;
         if (frame < sp || frame >= slot) break;
-        if (l.drop == (void (*)(void *))tt::unlock_held) n += l.obj && tt_mutex_is_region((pthread_mutex_t *)l.obj);
+        if (l.drop == (void (*)(void *))tt::unlock_held)   /* (not a lock its call has let go for a moment: DirectDraw's waits) */
+            n += l.obj && tt_mutex_is_region((pthread_mutex_t *)l.obj) && ((pthread_mutex_t *)l.obj)->__data.__owner == gettid();
         else if (l.drop == gdi_unlock_unwind) gdi++;
     }
     const int depth = tt_gdi_lock_depth();   /* (one region, however deep) */

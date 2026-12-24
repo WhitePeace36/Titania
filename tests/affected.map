@@ -11495,9 +11495,13 @@ src/sync.cpp                  ^test_stack_room_1440 (fiber|apc)\b
 tests/test_stack_room_1440.c  ^test_stack_room_1440\b
 src/seh.cpp                   ^test_faults_1440\b
 src/seh32.cpp                 ^test_faults_1440\b
-src/seh_diag.h                ^test_faults_1440 (view|lock|held)\b
+src/seh_diag.h                ^test_faults_1440 (view|lock|com|held)\b
 src/gdi.h                     ^test_faults_1440 (lock|held)\b
 src/gdi.cpp                   ^test_faults_1440 (lock|held)\b
 src/cxx_eh64.cpp              ^test_faults_1440 stack\b
 tests/test_faults_1440.cpp    ^test_faults_1440\b
-tests/faults_1440.sh          ^test_faults_1440 (view|lock|held)\b
+tests/faults_1440.sh          ^test_faults_1440 (view|lock|com|held)\b
+src/util/memory_fault.h       ^test_faults_1440 com\b
+src/com_runtime.cpp           ^test_faults_1440 com\b
+src/marshal.cpp               ^test_faults_1440 com\b
+src/orpc.cpp                  ^test_faults_1440 com\b

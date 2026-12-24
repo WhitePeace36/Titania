@@ -1,6 +1,6 @@
 #!/bin/sh
-# faults_1440.sh TITANIA GROUP
-#   view, lock  test_faults_1440.exe with a file that the host cuts to one page as soon as the program has mapped it
+# faults_1440.sh TITANIA GROUP [ARGUMENT]
+#   view, lock, com  test_faults_1440.exe with a file that the host cuts to one page as soon as the program has mapped it
 #   held        the program ends at the fault under a lock that nobody gives back, and the log says why
 d=$(mktemp -d) || exit 1
 if [ "$2" = held ]; then
@@ -10,7 +10,7 @@ if [ "$2" = held ]; then
     rm -rf "$d"; exit
 fi
 ( n=0; until [ -e "$d/f.mapped" ] || [ $n = 400 ]; do sleep 0.01; n=$((n+1)); done; truncate -s 4096 "$d/f" && : > "$d/f.cut" ) &
-"$1" test_faults_1440.exe "$2" "Z:$d/f"; rc=$?
+"$1" test_faults_1440.exe "$2" "Z:$d/f" $3; rc=$?
 wait
 rm -rf "$d"
 exit $rc

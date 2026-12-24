@@ -1963,7 +1963,8 @@ static void log_host_fault32(int sig, const siginfo_t *si, uintptr_t pc, const c
         p = crash32_hex(buf, sizeof buf, p, *(DWORD *)(tt_teb() + 0x24));   /* TEB.ClientId.UniqueThread */
         p = crash32_str(buf, sizeof buf, p, " addr=0x");
         p = crash32_hex(buf, sizeof buf, p, (uint32_t)(uintptr_t)si->si_addr);
-        p = crash32_str(buf, sizeof buf, p, fatal ? ": fatal, " : sig == SIGFPE ? ": dispatched to the program as its floating-point exception" : ": dispatched to the program as its access violation");
+        p = crash32_str(buf, sizeof buf, p, fatal ? ": fatal, " : sig == SIGFPE ? ": dispatched to the program as its floating-point exception" :
+                                     sig == SIGBUS && tt_in_page_error(si) ? ": dispatched to the program as its in-page error" : ": dispatched to the program as its access violation");
         if (fatal) p = crash32_str(buf, sizeof buf, p, fatal);
     }
     p = crash32_str(buf, sizeof buf, p, "\n");
@@ -2373,7 +2374,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         } else if (sig == SIGBUS && tt_in_page_error(si)) {
             rec->ExceptionCode = 0xC0000006u;
             rec->NumberParameters = 3;
-            rec->ExceptionInformation[2] = 0xC0000185u;
+            rec->ExceptionInformation[2] = tt_in_page_status(rec->ExceptionInformation[0]);
         }
         break;
     case SIGILL: rec->ExceptionCode = 0xC000001Du; break;

@@ -28,6 +28,7 @@
 #include "com_server.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/memory_fault.h"
 #include <pthread.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -106,7 +107,6 @@ void classes_erase_locked(std::unordered_map<DWORD, reg_class>::iterator it)
     __atomic_store_n(&classes_live_count, (int)classes.size(), __ATOMIC_RELEASE);
 }
 
-static bool com_av_filter(const EXCEPTION_RECORD *rec, void *) { return rec && rec->ExceptionCode == 0xC0000005u; }
 static void com_release_thunk(void *arg)
 {
     if (!tt_mem_readable(arg, sizeof(void *))) return;
@@ -139,19 +139,19 @@ extern "C" void tt_com_safe_release(void *unk)
 {
     if (!unk) return;
     DWORD code = 0;
-    tt_seh_guard(com_release_thunk, unk, com_av_filter, nullptr, &code);
+    tt_seh_guard(com_release_thunk, unk, tt::memory_fault, nullptr, &code);
 }
 extern "C" void tt_com_safe_disconnect(void *stub)
 {
     if (!stub) return;
     DWORD code = 0;
-    tt_seh_guard(com_stub_disconnect_thunk, stub, com_av_filter, nullptr, &code);
+    tt_seh_guard(com_stub_disconnect_thunk, stub, tt::memory_fault, nullptr, &code);
 }
 extern "C" void tt_com_safe_disconnect_object(void *unk)
 {
     if (!unk) return;
     DWORD code = 0;
-    tt_seh_guard(com_disconnect_obj_thunk, unk, com_av_filter, nullptr, &code);
+    tt_seh_guard(com_disconnect_obj_thunk, unk, tt::memory_fault, nullptr, &code);
 }
 namespace {
 void disconnect_and_release(tt::IUnknown *o)

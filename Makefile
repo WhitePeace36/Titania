@@ -1604,7 +1604,7 @@ $(BUILD)/tests/test_present_unseen_1440.exe: tests/test_present_unseen_1440.cpp 
 $(BUILD)/tests/cxx.exe $(BUILD)/tests/test_split_unwind_1440.exe: $(BUILD)/tests/%.exe: tests/%.cpp | $(BUILD)/tests
 	$(MINGWXX) -O2 -static -o $@ $<
 $(BUILD)/tests/test_faults_1440.exe: tests/test_faults_1440.cpp | $(BUILD)/tests
-	$(MINGWXX) -O2 -static -o $@ $< -lgdi32
+	$(MINGWXX) -O2 -static -o $@ $< -lgdi32 -lole32 -luuid
 # 32-bit SEH: fs:[0] frames and hardware faults (i386 only)
 $(BUILD)/tests/seh32.exe: tests/seh32.c tests/test_hooks.h | $(BUILD)/tests
 	$(MINGW) -O1 -static -o $@ $<
