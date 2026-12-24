@@ -141,8 +141,10 @@ static void update_monitor_geom(wl_monitor *m)
         m->scale = (double)m->native_w / (double)m->logical_w;
         /* snap to exact 120ths when close (e.g. 125% = 150/120, 150% = 180/120, 175% = 210/120) */
         uint32_t s120 = (uint32_t)lround(m->scale * 120.0);
-        if (s120 >= 120 && fabs(m->scale - (double)s120 / 120.0) < 0.005) m->scale120 = s120;
-        else m->scale120 = 0;
+        if (s120 >= 120 && fabs(m->scale - (double)s120 / 120.0) < 0.005) {
+            m->scale120 = s120;
+            m->scale = (double)s120 / 120.0;
+        } else m->scale120 = 0;
     }
 }
 static void out_geometry(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sub, const char *make, const char *model, int32_t tr)

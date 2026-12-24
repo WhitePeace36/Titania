@@ -1936,9 +1936,12 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     if (!compositor_sized && !ww->cfg_fullscreen && has_pending_size) {
         /* compositor suggested a size for a floating window (e.g. interactive resize); xdg-shell 0 means keep own axis */
         if (ww->resizable && !deco_size) {
-            report_w = ww->pending_w > 0 ? (s > 1.0 ? std::max(1, (int)lround(pw * s)) : pw) : ww->app_w;
-            report_h = ww->pending_h > 0 ? (s > 1.0 ? std::max(1, (int)lround(ph * s)) : ph) : ww->app_h;
-            sized = true;
+            /* Keep app_w/app_h per axis when the compositor echoes our own rounded logical size (WND-3). */
+            bool w_chg = ww->pending_w > 0 && ww->pending_w != app_surf_w;
+            bool h_chg = ww->pending_h > 0 && ww->pending_h != app_surf_h;
+            report_w = w_chg ? (s > 1.0 ? std::max(1, (int)lround(pw * s)) : pw) : ww->app_w;
+            report_h = h_chg ? (s > 1.0 ? std::max(1, (int)lround(ph * s)) : ph) : ww->app_h;
+            sized = w_chg || h_chg;
         } else { ww->surf_w = app_surf_w; ww->surf_h = app_surf_h; }
     }
     ww->app_w = report_w; ww->app_h = report_h;
