@@ -57,6 +57,7 @@ static void race(void)
         { "comes_create_new",    CREATE_NEW,    80,  FALSE, FALSE, "other" },
         { "goes_open_always",    OPEN_ALWAYS,   0,   TRUE,  TRUE,  "" },
         { "goes_create_always",  CREATE_ALWAYS, 0,   TRUE,  TRUE,  "" },
+        { "goes_create_new",     CREATE_NEW,    80,  FALSE },   /* it was there when CreateFile looked, and nothing is opened: it goes with the next open */
     };
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, FALSE };
     CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorA("D:P(A;;FA;;;WD)", 1, &sa.lpSecurityDescriptor, NULL), "%lu", GLE);
@@ -68,6 +69,7 @@ static void race(void)
         DWORD e = GetLastError();
         CHECK((f != INVALID_HANDLE_VALUE) == t[i].opened && e == t[i].error, "%s: %p, error %lu", t[i].name, f, (unsigned long)e);
         if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        if (!t[i].text) continue;
         CHECK(!strcmp(text(p), t[i].text), "%s has \"%s\"", t[i].name, text(p));
         CHECK(!!(GetFileAttributesA(p) & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED) == t[i].made, "%s: %lx", t[i].name, (unsigned long)GetFileAttributesA(p));
         CHECK(is_protected(p) == t[i].made, "%s: whose descriptor?", t[i].name);
