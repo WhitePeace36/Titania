@@ -457,6 +457,354 @@ void dxbc_checksum(unsigned char *d, size_t n)
     m.block(b);
     for (int i = 0; i < 4; i++) wr32(d + 4 + 4 * i, m.s[i]);
 }
+/* vkd3d-shader 2.1 lowers HLSL `float - uint` (and `float - int`) as `float + (-uint)` before
+ * promoting the integer operand to float, emitting `ineg rD, src; utof/itof dst, rD` which wraps
+ * unsigned values through 2^32 (and INT_MIN to INT_MIN) instead of negating after conversion.
+ * Rewrite those SM4/SM5 bytecode pairs so conversion happens on the un-negated source followed by
+ * IEEE float negation (`mov dst, -dst` / `-rD`). */
+static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
+{
+    if (!blob_p || !*blob_p) return;
+    ID3DBlob_ *blob = *blob_p;
+    const unsigned char *d = (const unsigned char *)blob->GetBufferPointer();
+    size_t n = blob->GetBufferSize();
+    std::vector<tt_d3dc::dxbc_chunk> chunks;
+    if (!tt_d3dc::parse_dxbc(d, n, chunks)) return;
+    int sh_idx = -1;
+    for (size_t i = 0; i < chunks.size(); i++)
+        if (chunks[i].tag == 0x52444853u /* SHDR */ || chunks[i].tag == 0x58454853u /* SHEX */) { sh_idx = (int)i; break; }
+    if (sh_idx < 0 || chunks[sh_idx].size < 8 || (chunks[sh_idx].size & 3u)) return;
+    const unsigned char *shdr = chunks[sh_idx].data;
+    uint32_t nwords = chunks[sh_idx].size / 4;
+    uint32_t prog_words = rd32(shdr + 4);
+    if (prog_words < 2 || prog_words > nwords) return;
+    auto rd_w = [&](uint32_t idx) -> uint32_t { return rd32(shdr + 4 * idx); };
+
+    struct OpSpan {
+        uint32_t off = 0, len = 0, tok = 0;
+        uint32_t type = 0, dim = 0, reg = 0, sel_mode = 0, num_comp = 0;
+        uint8_t mask = 0;
+        bool direct = true, ext = false;
+    };
+    struct Inst {
+        uint32_t pos = 0, len = 0, opc = 0, tok = 0;
+        uint32_t n_dst = 0, n_ops = 0;
+        OpSpan ops[8];
+        bool non_exec = false, barrier = false;
+    };
+    auto parse_op = [&](uint32_t &cur, uint32_t end, OpSpan &op) -> bool {
+        if (cur >= end) return false;
+        op.off = cur;
+        uint32_t tok = rd_w(cur++);
+        op.tok = tok;
+        op.num_comp = tok & 3u;
+        op.sel_mode = (tok >> 2) & 3u;
+        op.type = (tok >> 12) & 0xffu;
+        op.dim = (tok >> 20) & 3u;
+        op.ext = (tok >> 31) != 0;
+        uint32_t ext = tok >> 31;
+        while (ext && cur < end) ext = rd_w(cur++) >> 31;
+        if (op.type == 4 /* IMM32 */) {
+            uint32_t cnt = (op.num_comp == 1) ? 1u : (op.num_comp == 2 ? 4u : 0u);
+            if (cur + cnt > end) return false;
+            cur += cnt;
+            op.len = cur - op.off;
+            return true;
+        }
+        if (op.type == 5 /* IMM64 */) {
+            uint32_t cnt = (op.num_comp == 1) ? 2u : (op.num_comp == 2 ? 4u : 0u);
+            if (cur + cnt > end) return false;
+            cur += cnt;
+            op.len = cur - op.off;
+            return true;
+        }
+        if (op.num_comp == 1) op.mask = 0x1;
+        else if (op.num_comp == 2) {
+            if (op.sel_mode == 0) op.mask = (uint8_t)((tok >> 4) & 0xfu);
+            else if (op.sel_mode == 1) op.mask = 0xf;
+            else if (op.sel_mode == 2) op.mask = (uint8_t)(1u << ((tok >> 4) & 3u));
+        }
+        for (uint32_t k = 0; k < op.dim; k++) {
+            uint32_t rep = (tok >> (22 + 3 * k)) & 7u;
+            if (rep == 0 /* IMM32 */) {
+                if (cur >= end) return false;
+                op.reg = rd_w(cur++);
+            } else if (rep == 1 /* IMM64 */) {
+                if (cur + 2 > end) return false;
+                cur += 2;
+                op.direct = false;
+            } else {
+                op.direct = false;
+                return false;
+            }
+        }
+        op.len = cur - op.off;
+        return true;
+    };
+
+    bool has_ineg = false;
+    std::vector<Inst> insts;
+    for (uint32_t pos = 2; pos < prog_words;) {
+        uint32_t tok = rd_w(pos);
+        uint32_t opc = tok & 0x7ffu;
+        Inst in;
+        in.pos = pos; in.opc = opc; in.tok = tok;
+        if (opc == 53 /* CUSTOMDATA */) {
+            if (pos + 1 >= prog_words) return;
+            uint32_t clen = rd_w(pos + 1);
+            if (clen < 2 || clen > prog_words - pos) return;
+            in.len = clen; in.non_exec = true;
+            insts.push_back(in);
+            pos += clen;
+            continue;
+        }
+        uint32_t ilen = (tok >> 24) & 0x7fu;
+        if (ilen == 0 || ilen > prog_words - pos) return;
+        in.len = ilen;
+        if (opc == 0x28 /* INEG */) has_ineg = true;
+        if (tt_d3dc::is_sm4_non_exec_opcode(opc)) {
+            in.non_exec = true;
+        } else {
+            in.barrier = (opc == 0x02 || opc == 0x03 || opc == 0x04 || opc == 0x05 || opc == 0x06 ||
+                          opc == 0x07 || opc == 0x08 || opc == 0x0b || opc == 0x12 || opc == 0x15 ||
+                          opc == 0x16 || opc == 0x17 || opc == 0x1f || opc == 0x2c || opc == 0x30 ||
+                          opc == 0x3e || opc == 0x3f || opc == 0x4c || opc == 0x70 || opc == 0x71);
+            bool no_dst = (opc == 0x03 || opc == 0x04 || opc == 0x05 || opc == 0x08 || opc == 0x09 ||
+                           opc == 0x0d || opc == 0x13 || opc == 0x14 || opc == 0x1f || opc == 0x3e ||
+                           opc == 0x3f || opc == 0x4c || opc == 0x75 || opc == 0x76 || opc == 0x77);
+            in.n_dst = no_dst ? 0u : ((opc == 0x26 || opc == 0x4d || opc == 0x4e || opc == 0x51 ||
+                                       opc == 0x71 || opc == 0x82 || opc == 0x83) ? 2u : 1u);
+            uint32_t cur = pos + 1, end = pos + ilen;
+            uint32_t ext = tok >> 31;
+            while (ext && cur < end) ext = rd_w(cur++) >> 31;
+            while (cur < end) {
+                if (in.n_ops >= 8) return;
+                if (!parse_op(cur, end, in.ops[in.n_ops++])) return;
+            }
+        }
+        insts.push_back(in);
+        pos += ilen;
+    }
+    if (!has_ineg) return;
+
+    auto lane_of = [](const OpSpan &op, int lane) -> int {
+        if (op.num_comp == 1) return 0;
+        if (op.sel_mode == 1) return (int)((op.tok >> (4 + 2 * lane)) & 3u);
+        if (op.sel_mode == 2) return (int)((op.tok >> 4) & 3u);
+        return lane;
+    };
+    auto src_read_mask = [&](const Inst &in, uint32_t oi) -> uint8_t {
+        const OpSpan &op = in.ops[oi];
+        if (op.num_comp == 1) return 0x1;
+        if (op.sel_mode == 2) return (uint8_t)(1u << ((op.tok >> 4) & 3u));
+        if (op.sel_mode != 1) return op.mask;
+        uint8_t dmask = 0;
+        for (uint32_t k = 0; k < in.n_dst && k < in.n_ops; k++)
+            if (in.ops[k].type != 13 /* NULL */) dmask |= in.ops[k].mask;
+        bool tex_all = (in.opc >= 0x45 && in.opc <= 0x4a) || in.opc == 0x2d || in.opc == 0x2e ||
+                       in.opc == 0x6c || in.opc == 0x6d || (in.opc >= 0x7e && in.opc <= 0x80);
+        uint8_t lanes = tex_all ? 0xf : (in.opc == 0x0f ? 0x3 : in.opc == 0x10 ? 0x7 : in.opc == 0x11 ? 0xf : (dmask ? dmask : 0xf));
+        uint8_t rm = 0;
+        for (int c = 0; c < 4; c++) if (lanes & (1u << c)) rm |= (uint8_t)(1u << ((op.tok >> (4 + 2 * c)) & 3u));
+        return rm;
+    };
+    auto inst_reads_temp = [&](const Inst &in, uint32_t reg, uint8_t mask) -> bool {
+        if (in.non_exec) return false;
+        for (uint32_t oi = in.n_dst; oi < in.n_ops; oi++) {
+            const OpSpan &op = in.ops[oi];
+            if (op.type == 0 /* TEMP */ && (!op.direct || (op.reg == reg && (src_read_mask(in, oi) & mask)))) return true;
+        }
+        return false;
+    };
+    auto inst_writes_temp_mask = [&](const Inst &in, uint32_t reg) -> uint8_t {
+        if (in.non_exec) return 0;
+        uint8_t wm = 0;
+        for (uint32_t oi = 0; oi < in.n_dst && oi < in.n_ops; oi++) {
+            const OpSpan &op = in.ops[oi];
+            if (op.type == 0 /* TEMP */ && op.direct && op.reg == reg) wm |= op.mask;
+        }
+        return wm;
+    };
+    auto make_self_neg_mov = [&](const OpSpan &dst, std::vector<uint32_t> &out) {
+        int first = 0;
+        for (int c = 0; c < 4; c++) if (dst.mask & (1u << c)) { first = c; break; }
+        uint32_t swiz = 0;
+        for (int c = 0; c < 4; c++) swiz |= (uint32_t)((dst.mask & (1u << c)) ? c : first) << (2 * c);
+        uint32_t stok = (2u /* 4-comp */) | (1u << 2 /* SWIZZLE */) | (swiz << 4) | (1u << 20 /* 1D */);
+        out.push_back((6u << 24) | 0x36u /* MOV */);
+        out.push_back(dst.tok);
+        out.push_back(dst.reg);
+        out.push_back(stok | 0x80000000u);
+        out.push_back(0x00000041u /* EXT_OPERAND_MODIFIER | NEG */);
+        out.push_back(dst.reg);
+    };
+
+    struct NegDef {
+        int ni = -1;
+        uint8_t n_mask = 0;
+        int src_temp = -1;
+        uint8_t src_rmask = 0;
+        bool other_use = false, src_clobbered = false;
+    };
+    NegDef defs[64][4];
+    std::vector<std::vector<uint32_t>> repl(insts.size());
+    std::vector<bool> replaced(insts.size(), false);
+    bool changed = false;
+
+    for (size_t ii = 0; ii < insts.size(); ii++) {
+        const Inst &in = insts[ii];
+        if (in.non_exec) continue;
+        if (in.barrier) {
+            for (int r = 0; r < 64; r++) for (int c = 0; c < 4; c++) defs[r][c] = NegDef();
+            continue;
+        }
+        bool matched_tof = false;
+        if ((in.opc == 0x56 /* UTOF */ || in.opc == 0x2b /* ITOF */) && !(in.tok >> 31) && in.n_ops == 2) {
+            const OpSpan &dst = in.ops[0], &src = in.ops[1];
+            if (dst.direct && dst.num_comp == 2 && dst.sel_mode == 0 && dst.mask && !dst.ext &&
+                src.type == 0 /* TEMP */ && src.direct && src.reg < 64 && !src.ext && src.num_comp == 2) {
+                int ni = -1;
+                bool ok = true;
+                for (int c = 0; c < 4; c++) {
+                    if (!(dst.mask & (1u << c))) continue;
+                    int k = lane_of(src, c);
+                    if (defs[src.reg][k].ni < 0) { ok = false; break; }
+                    if (ni < 0) ni = defs[src.reg][k].ni;
+                    else if (defs[src.reg][k].ni != ni) { ok = false; break; }
+                }
+                if (ok && ni >= 0 && !replaced[(size_t)ni]) {
+                    const Inst &nin = insts[(size_t)ni];
+                    const OpSpan &ndst = nin.ops[0], &nsrc = nin.ops[1];
+                    uint8_t nmask = ndst.mask;
+                    bool used_before = false, clobbered = false;
+                    for (int c = 0; c < 4; c++) if (nmask & (1u << c)) {
+                        used_before |= defs[src.reg][c].other_use;
+                        clobbered |= defs[src.reg][c].src_clobbered;
+                    }
+                    /* Check whether any lane of rD.nmask is read after ii before overwrite/ret */
+                    bool used_after = false;
+                    uint8_t live = nmask;
+                    if (dst.type == 0 && dst.reg == src.reg) live &= (uint8_t)~dst.mask;
+                    for (size_t jj = ii + 1; live && jj < insts.size(); jj++) {
+                        if (insts[jj].non_exec) continue;
+                        if (inst_reads_temp(insts[jj], src.reg, live)) { used_after = true; break; }
+                        if (insts[jj].opc == 0x3e /* RET */) break;
+                        if (insts[jj].barrier) { used_after = true; break; }
+                        live &= (uint8_t)~inst_writes_temp_mask(insts[jj], src.reg);
+                    }
+                    if (!used_before && !used_after) {
+                        /* Case A: turn `ineg rD, src` -> `utof/itof rD, src`, and `utof/itof dst, rD` -> `mov dst, -rD` */
+                        std::vector<uint32_t> nwords_new;
+                        nwords_new.reserve(nin.len);
+                        nwords_new.push_back((nin.tok & ~0x7ffu) | in.opc);
+                        for (uint32_t w = 1; w < nin.len; w++) nwords_new.push_back(rd_w(nin.pos + w));
+                        repl[(size_t)ni] = std::move(nwords_new);
+                        replaced[(size_t)ni] = true;
+
+                        std::vector<uint32_t> iwords_new;
+                        iwords_new.push_back(((in.len + 1u) << 24) | 0x36u /* MOV */);
+                        for (uint32_t w = 0; w < dst.len; w++) iwords_new.push_back(rd_w(dst.off + w));
+                        iwords_new.push_back(src.tok | 0x80000000u);
+                        iwords_new.push_back(0x00000041u /* EXT_OPERAND_MODIFIER | NEG */);
+                        for (uint32_t w = 1; w < src.len; w++) iwords_new.push_back(rd_w(src.off + w));
+                        repl[ii] = std::move(iwords_new);
+                        replaced[ii] = true;
+                        changed = true;
+                        matched_tof = true;
+                    } else if (!clobbered && dst.type == 0 /* TEMP */ && dst.reg < 64 && !nsrc.ext &&
+                               (nsrc.num_comp == 2 || nsrc.num_comp == 1) && nsrc.type != 4 && nsrc.type != 5) {
+                        /* Case B: keep `ineg` intact for other readers (e.g. iadd), rewrite `utof/itof` to
+                         * `utof/itof dst, <composed nsrc>` + `mov dst, -dst` */
+                        uint32_t new_stok = nsrc.tok;
+                        if (nsrc.num_comp == 2) {
+                            int first_m = 0; bool have_first = false;
+                            int mapped[4] = {};
+                            for (int c = 0; c < 4; c++) {
+                                if (!(dst.mask & (1u << c))) continue;
+                                int k = lane_of(src, c);
+                                int m = lane_of(nsrc, k);
+                                mapped[c] = m;
+                                if (!have_first) { first_m = m; have_first = true; }
+                            }
+                            uint32_t swiz = 0;
+                            for (int c = 0; c < 4; c++) swiz |= (uint32_t)((dst.mask & (1u << c)) ? mapped[c] : first_m) << (2 * c);
+                            new_stok = (nsrc.tok & ~0xffcu) | (1u << 2 /* SWIZZLE */) | (swiz << 4);
+                        }
+                        uint32_t ulen = 1u + dst.len + nsrc.len;
+                        std::vector<uint32_t> iwords_new;
+                        iwords_new.push_back((ulen << 24) | in.opc);
+                        for (uint32_t w = 0; w < dst.len; w++) iwords_new.push_back(rd_w(dst.off + w));
+                        iwords_new.push_back(new_stok);
+                        for (uint32_t w = 1; w < nsrc.len; w++) iwords_new.push_back(rd_w(nsrc.off + w));
+                        make_self_neg_mov(dst, iwords_new);
+                        repl[ii] = std::move(iwords_new);
+                        replaced[ii] = true;
+                        changed = true;
+                        matched_tof = true;
+                    }
+                }
+            }
+        }
+        /* Mark non-matched reads on tracked `ineg` destinations */
+        if (!matched_tof) {
+            for (uint32_t oi = in.n_dst; oi < in.n_ops; oi++) {
+                const OpSpan &op = in.ops[oi];
+                if (op.type != 0 /* TEMP */) continue;
+                if (!op.direct) {
+                    for (int r = 0; r < 64; r++) for (int c = 0; c < 4; c++) if (defs[r][c].ni >= 0) defs[r][c].other_use = true;
+                } else if (op.reg < 64) {
+                    uint8_t rm = src_read_mask(in, oi);
+                    for (int c = 0; c < 4; c++) if ((rm & (1u << c)) && defs[op.reg][c].ni >= 0) defs[op.reg][c].other_use = true;
+                }
+            }
+        }
+        /* Invalidate definitions overwritten by this instruction's dsts and mark clobbered sources */
+        for (uint32_t oi = 0; oi < in.n_dst && oi < in.n_ops; oi++) {
+            const OpSpan &op = in.ops[oi];
+            if (op.type != 0 /* TEMP */) continue;
+            if (!op.direct) {
+                for (int r = 0; r < 64; r++) for (int c = 0; c < 4; c++) defs[r][c] = NegDef();
+            } else if (op.reg < 64) {
+                for (int c = 0; c < 4; c++) if (op.mask & (1u << c)) defs[op.reg][c] = NegDef();
+                for (int r = 0; r < 64; r++) for (int c = 0; c < 4; c++)
+                    if (defs[r][c].ni >= 0 && defs[r][c].src_temp == (int)op.reg && (defs[r][c].src_rmask & op.mask))
+                        defs[r][c].src_clobbered = true;
+            }
+        }
+        /* Record new `ineg rD, src` definitions */
+        if (in.opc == 0x28 /* INEG */ && !(in.tok >> 31) && in.n_ops == 2) {
+            const OpSpan &dst = in.ops[0], &src = in.ops[1];
+            if (dst.type == 0 /* TEMP */ && dst.direct && dst.reg < 64 && dst.num_comp == 2 && dst.sel_mode == 0 && dst.mask && !dst.ext && !src.ext) {
+                int st = (src.type == 0 && src.direct && src.reg < 64) ? (int)src.reg : -1;
+                uint8_t srm = st >= 0 ? src_read_mask(in, 1) : 0;
+                bool self_clob = (st == (int)dst.reg && (srm & dst.mask) != 0) || (src.type == 0 && !src.direct);
+                for (int c = 0; c < 4; c++) {
+                    if (!(dst.mask & (1u << c))) continue;
+                    defs[dst.reg][c] = { (int)ii, dst.mask, st, srm, false, self_clob };
+                }
+            }
+        }
+    }
+    if (!changed) return;
+
+    std::vector<uint32_t> out_words;
+    out_words.reserve(prog_words + 32);
+    out_words.push_back(rd_w(0));
+    out_words.push_back(0); /* updated below */
+    for (size_t ii = 0; ii < insts.size(); ii++) {
+        if (replaced[ii]) out_words.insert(out_words.end(), repl[ii].begin(), repl[ii].end());
+        else for (uint32_t w = 0; w < insts[ii].len; w++) out_words.push_back(rd_w(insts[ii].pos + w));
+    }
+    out_words[1] = (uint32_t)out_words.size();
+    chunks[sh_idx].data = (const unsigned char *)out_words.data();
+    chunks[sh_idx].size = (uint32_t)(out_words.size() * 4u);
+    ID3DBlob_ *rebuilt = nullptr;
+    if (tt_d3dc::build_dxbc(chunks, &rebuilt) == S_OK && rebuilt) {
+        blob->Release();
+        *blob_p = rebuilt;
+    }
+}
+
 /* vkd3d-shader emits declared Mask into ISGN/OSGN ReadWriteMask instead of per-component usage;
  * compute exact SM4/5 input read masks and output unwritten masks from SHDR/SHEX bytecode. */
 static void fix_dxbc_sig_masks(ID3DBlob_ *blob)
@@ -694,7 +1042,7 @@ template <unsigned V> HRESULT compile2_impl(const void *data, SIZE_T size, const
     HRESULT hr = vk.compile2(data, size, file, defs, inc, entry, target, flags, eff, sflags, sdata, ssize, out_shader, errors, V);
     if (discard) discard->Release();
     if (hr == E_NOTIMPL) hr = D3DERR_INVALIDCALL_;
-    if (hr >= 0 && shader && *shader) fix_dxbc_sig_masks(*shader);
+    if (hr >= 0 && shader && *shader) { fix_dxbc_uint_neg(shader); fix_dxbc_sig_masks(*shader); }
     return hr;
 }
 template <unsigned V> HRESULT compile2(const void *data, SIZE_T size, const char *file, const SHADER_MACRO *defs, ID3DInclude_ *inc,
