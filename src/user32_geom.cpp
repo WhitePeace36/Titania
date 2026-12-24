@@ -1830,25 +1830,13 @@ static inline bool fg_owned_by_me(HWND cur_act)
 }
 static WINAPI HWND tt_SetActiveWindow(HWND h)
 {
+    /* without a window nothing happens: the active window, the focus and the capture stay (Win11 26100: user32:msg 16913, own
+     * tests wave_1364:373 to 388, wave_1352:891, test_wave_an_u32_win_msg_1439:502) */
+    if (!h) return NULL;
     HWND o = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
     bool owns_fg = fg_owned_by_me(o);
     bool fg_mine = owns_fg && fg_allowed();
     HWND prev = tt_GetActiveWindow();
-    if (!h) {
-        if (!prev) return NULL;
-        if (fg_mine && o) {
-            activate_change(nullptr);
-        } else {
-            struct tt_msgq *q = my_queue();
-            if (q) __atomic_store_n(&q->active_hwnd, (HWND)NULL, __ATOMIC_RELEASE);
-            if (tt_window *pw = tt_window_get(prev); pw && !pw->destroyed) {
-                send_notify(prev, WM_NCACTIVATE, FALSE, 0);
-                if (tt_window *pw2 = tt_window_get(prev); pw2 && !pw2->destroyed)
-                    send_notify(prev, WM_ACTIVATE, pw2->minimized ? 0x10000 : 0, 0);
-            }
-        }
-        return prev;
-    }
     if (h == tt_GetDesktopWindow()) return NULL;
     tt_window *w = tt_window_get(h);
     if (!w) { if (!tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }

@@ -881,14 +881,14 @@ static void test_ui_part_b(void)
     CloseHandle(wt.ready);
     CloseHandle(wt.done);
 
-    /* Review #6 & #8: SetActiveWindow(NULL) deactivates active window; ShowWindow(SW_RESTORE) on still-active minimized window restores focus */
+    /* Review #6 & #8: SetActiveWindow(NULL) returns NULL and changes nothing (Win11 26100); ShowWindow(SW_RESTORE) on still-active minimized window restores focus */
     SetActiveWindow(w1);
     SetFocus(w1);
     ShowWindow(w1, SW_SHOWMINIMIZED);
     ShowWindow(w1, SW_RESTORE);
     CHECK(GetActiveWindow() == w1 && GetFocus() == w1, "Review #8: SW_RESTORE on active minimized window must restore focus");
     HWND deactivated = SetActiveWindow(NULL);
-    CHECK(deactivated == w1 && GetActiveWindow() == NULL, "Review #6: SetActiveWindow(NULL) failed (prev=%p act=%p)", deactivated, GetActiveWindow());
+    CHECK(deactivated == NULL && GetActiveWindow() == w1 && GetFocus() == w1, "Review #6: SetActiveWindow(NULL) changed something (prev=%p act=%p)", deactivated, GetActiveWindow());
     SetActiveWindow(w1);
 
     /* SIB5A-12 + Review #1: Thread exit cleans user32_ui_ext maps even when another thread owns BlockInput */
