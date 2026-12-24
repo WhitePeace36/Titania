@@ -1250,7 +1250,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
      * filter: the process ends with the code of the exception, the processor's int3 as 4000001F (recorded: q1440.chain.*, .chain2.*; bug:
      * address 0 was called, C0000005 whatever had been raised). The same for a later record whose handler is no code of an image or
      * not in its image's table, once the ones before it have been called (q1440bks27 chain.*.second_record, q1440.table.of_the_image_not_in_the_table.*).
-     * Without DEP, or in an image with NO_SEH, the later one is not recorded: the filter is asked */
+     * In an image with NO_SEH it is the same with and without DEP (sweep477 q1440.noseh.*). Without DEP any other later one is not recorded: the filter is asked */
     for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {   /* (a NULL link: frame_ok fails it, EXCEPTION_STACK_INVALID) */
         void *next_raw = nullptr, *handler_raw = nullptr;
         const tt_undo_list::entry *u = __builtin_expect(tt_undos.top != tt_undos.e, 0) ? undo_entry(f, live) : nullptr;
@@ -1262,7 +1262,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
             !safeseh_valid(handler_raw, &listed, &in_image, &no_seh) || (!in_image && tt_program_nx && tt_vm_program_no_image(handler_raw))) {
             rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
             /* (on the stack and readable: it is misaligned, or its handler is not in the table or in memory of the program: heap, stack, VirtualAlloc, a view) */
-            if (((tt_program_nx && !no_seh) || f == chain_head()) && frame_ok((EXCEPTION_REGISTRATION_RECORD *)((uintptr_t)f & ~(uintptr_t)3)) && tt_peek_ptr(&f->Handler, &handler_raw)) unhandled(rec, ctx, region.count, region.blocked, &orig_fp, int3 ? 0x4000001Fu : 0, TopFilter::Skip);
+            if ((tt_program_nx || no_seh || f == chain_head()) && frame_ok((EXCEPTION_REGISTRATION_RECORD *)((uintptr_t)f & ~(uintptr_t)3)) && tt_peek_ptr(&f->Handler, &handler_raw)) unhandled(rec, ctx, region.count, region.blocked, &orig_fp, int3 ? 0x4000001Fu : 0, TopFilter::Skip);
             break;
         }
         /* Match Win11 RtlDispatchException & tt_rtl_unwind_impl32: invoke valid frame f first;

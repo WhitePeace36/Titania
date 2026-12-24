@@ -384,8 +384,8 @@ static void test_chain(const char *me)
         CHECK(got == FILTER_CALLED && WaitForSingleObject(good_called, 0) == WAIT_OBJECT_0, "view of an image, record %d: %lx", second + 1, got);
     }
     copy_changed(me, other, NO_SEH);
-    got = run_chain(me, IMAGE_NO_SEH, 0, 1, 0, 0);   /* not recorded (GPR-8): the filter is asked */
-    CHECK(got == FILTER_CALLED && WaitForSingleObject(good_called, 0) == WAIT_OBJECT_0, "image with NO_SEH, record 2: %lx", got);
+    got = run_chain(me, IMAGE_NO_SEH, 0, 1, 0, 0);   /* q1440.noseh.program_with_NXCOMPAT.RaiseException.second_record.NO_SEH: exit=E0001440; good(E0001440,0), no filter */
+    CHECK(got == 0xE0001440 && WaitForSingleObject(good_called, 0) == WAIT_OBJECT_0, "image with NO_SEH, record 2: %lx", got);
     DeleteFileA(other);
     copy_changed(me, other, WITH_TABLE);
     CHECK(seh_table[0] < seh_table[1], "the table is not in order");
