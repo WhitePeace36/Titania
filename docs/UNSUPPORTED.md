@@ -1,6 +1,6 @@
 # Not Supported: NEVER Implement
 
-Everything here is a decision of the project owner and permanent. **NEVER implement, prototype, stub with a fake success, or propose any of it, also not "later" or as an option.** Everything that is not on this list is meant to work exactly as on Windows 11 (`10.0.26100`).
+Everything here is a decision of the project owner and permanent. **NEVER implement, prototype, stub with a fake success, or propose any of it, also not "later" or as an option.** Everything that is not on this list (or in [DECISIONS.md](DECISIONS.md)) is meant to work as on Windows 11 (`10.0.26100`) — EXCEPT NEVER copying Windows bugs, security holes, or plain-wrong behaviors.
 
 - What a program gets instead is in the right column. Never promise protection or a feature that is not there.
 - A bug report, scan or failing conformance test that comes down to one of these points is closed with a link to this file.
