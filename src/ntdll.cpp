@@ -7024,15 +7024,16 @@ static inline __attribute__((always_inline)) NTSTATUS_ nt_protect_virtual_memory
     if (NTSTATUS_ st = vm_target(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) return st;
     extern uintptr_t tt_max_app_address(void);
     uintptr_t max = tt_max_app_address();
-    if (!req_size || (uintptr_t)req_base > max || req_size > max - (uintptr_t)req_base + 1 ||
-        (uintptr_t)req_base + req_size < (uintptr_t)req_base ||
-        (uintptr_t)req_base + req_size > ~(uintptr_t)0 - 0xFFFul)
+    const bool past = (uintptr_t)req_base > max || req_size > max - (uintptr_t)req_base + 1;   /* (32-bit: VirtualProtect's own answers) */
+    if (!req_size || (past && (TT_64 || pid))) {
+        if (!TT_64 && !req_size && !pid) memset(old, 0, sizeof *old);   /* (WoW64: sweep111 q1440.vm.*.NtProtectVirtualMemory.*.0) */
         return ST_INVALID_PARAMETER;
+    }
     extern bool tt_valid_protect_prot(DWORD p);   /* kernel32_vm.cpp */
     if (!tt_valid_protect_prot(prot) || ((prot & 0x100) && (prot & 0xFF) == 0x01))
         return (NTSTATUS_)0xC0000045;   /* STATUS_INVALID_PAGE_PROTECTION, any process */
     uintptr_t aligned_base = (uintptr_t)req_base & ~0xFFFul;
-    SIZE_T aligned_size = (((uintptr_t)req_base + req_size + 0xFFFul) & ~0xFFFul) - aligned_base;
+    SIZE_T aligned_size = past ? req_size : (((uintptr_t)req_base + req_size + 0xFFFul) & ~0xFFFul) - aligned_base;
     ULONG out_old = 0;
     auto refused_old = [old] { ULONG noacc = 1 /* PAGE_NOACCESS */; memcpy(old, &noacc, sizeof noacc); };
     if (pid) {
@@ -7471,7 +7472,7 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
     switch (cls) {
     case 0: case 8: {   /* MemoryBasicInformation / MemoryPrivilegedBasicInformation */
         extern uintptr_t tt_max_app_address(void);
-        if ((uintptr_t)base > tt_max_app_address()) return ST_INVALID_PARAMETER;
+        if ((uintptr_t)base > tt_max_app_address() && (TT_64 || cls)) return ST_INVALID_PARAMETER;   /* (32-bit: VirtualQuery knows what lies there) */
         MBI_ m;
         SIZE_T n = vq(base, &m);
         if (!n) return ST_INVALID_PARAMETER;

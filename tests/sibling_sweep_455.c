@@ -320,7 +320,9 @@ static void test_vm_parity(const char *exe)
     void *hi = (void *)(uintptr_t)0x80000000u;
     SIZE_T hisz = 0x1000;
     ULONG oldp = 0;
-    CHECK_EQ(pNpvm(GetCurrentProcess(), &hi, &hisz, PAGE_READWRITE, &oldp), ST_INVALID_PARAMETER);
+    /* Win11 26100, sweep111_win26100_x86.tsv: q1440.vm.nolaa.NtProtectVirtualMemory.80000000.1000 OK 0xC0000045 old=1 */
+    CHECK_EQ(pNpvm(GetCurrentProcess(), &hi, &hisz, PAGE_READWRITE, &oldp), ST_INVALID_PAGE_PROT);
+    CHECK_EQ(oldp, 1u);
 #endif
 
     /* H4/H5: VirtualQuery walk must never return two consecutive MEM_FREE regions */

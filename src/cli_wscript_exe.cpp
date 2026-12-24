@@ -379,6 +379,7 @@ struct WshHostObj : IDispatch {
             return S_OK;
         case 6: /* Arguments */
             if (!arguments) return E_OUTOFMEMORY;
+            if (argc) return arguments->Invoke(0 /* DISPID_VALUE */, GUID{}, 0, flags, dp, res, nullptr, nullptr);   /* Arguments(i) */
             if (res) { res->vt = VT_DISPATCH; res->pdispVal = arguments; arguments->AddRef(); }
             return S_OK;
         case 7: set_bstr(script_full); return S_OK;

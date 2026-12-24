@@ -2857,8 +2857,17 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
     crte_t const crte = (crte_t)tt_cached_builtin(&crte_slot_, "kernel32", "CreateRemoteThreadEx");
     return crte((HANDLE)(LONG_PTR)-1, sa, stack, (void *)start, arg, flags, NULL, tid);
 }
-/* a thread of the program started by a thread without a TEB (the error in *err) */
-HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err) { return tt_thread_create_internal(0, (DWORD (WINAPI *)(void *))start, arg, 0, NULL, err); }
+/* a debugger's break-in thread, started by a thread without a TEB (the error in *err). No DLL hears of it, so it needs no loader lock
+ * (recorded: RUN27 IZ 8, RUN28 JW 2) */
+HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err)
+{
+    DWORD tid = 0, was;
+    HANDLE h = tt_thread_create_internal(0, (DWORD (WINAPI *)(void *))start, arg, 4 /* CREATE_SUSPENDED */, &tid, err);
+    if (!h) return NULL;
+    if (tt::Ref r = tt::handle(h, TT_OBJ_THREAD)) __atomic_fetch_or((uint16_t *)(r->u.thread.t->teb + TEB_SameTebFlags), TEB_STF_SKIP_THREAD_ATTACH, __ATOMIC_RELEASE);
+    tt_thread_op_by_id(tid, TT_MT_RESUME, 0, NULL, &was, NULL);
+    return h;
+}
 
 /* ------------------------------------------------------------------ entry point */
 

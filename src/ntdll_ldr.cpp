@@ -1623,7 +1623,7 @@ static WINAPI NTSTATUS tt_RtlComputePrivatizedDllName_U(const UNICODE_STRING *dl
     return ST_SUCCESS;
 }
 
-extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out, size_t outsz);
+extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out, size_t outsz, bool *missing);
 
 static WINAPI NTSTATUS tt_RtlDosApplyFileIsolationRedirection_Ustr(
     ULONG flags, const UNICODE_STRING *original_name, const UNICODE_STRING *extension,
@@ -1704,7 +1704,7 @@ static WINAPI NTSTATUS tt_RtlDosApplyFileIsolationRedirection_Ustr(
         {
             char *q8 = tt_w2u((const WCHAR *)query.c_str(), -1);
             char unix_out[4096];
-            if (q8 && tt_sxs_find_dll(nullptr, q8, unix_out, sizeof unix_out)) {
+            if (q8 && tt_sxs_find_dll(nullptr, q8, unix_out, sizeof unix_out, nullptr)) {
                 if (char *wp = tt_unix_to_win(unix_out)) {
                     if (WCHAR *ww = tt_u2w(wp, -1)) {
                         redirected.assign((const char16_t *)ww);

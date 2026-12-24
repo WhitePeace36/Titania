@@ -44,7 +44,12 @@ typedef NTSTATUS_ (WINAPI *pNtOpenSection_t)(HANDLE *, DWORD, OA_ *);
 typedef NTSTATUS_ (WINAPI *pNtCreatePrivateNamespace_t)(HANDLE *, DWORD, OA_ *, void *);
 typedef NTSTATUS_ (WINAPI *pNtOpenPrivateNamespace_t)(HANDLE *, DWORD, OA_ *, void *);
 typedef NTSTATUS_ (WINAPI *pNtDeletePrivateNamespace_t)(HANDLE);
-typedef NTSTATUS_ (WINAPI *pNtCreatePartition_t)(HANDLE, HANDLE *, DWORD, OA_ *, ULONG);
+#ifdef _WIN64
+#define PART_NODE(...) , __VA_ARGS__
+#else   /* x86 has four arguments (tests/conformance/windows-26100-i386-pops.tsv) */
+#define PART_NODE(...)
+#endif
+typedef NTSTATUS_ (WINAPI *pNtCreatePartition_t)(HANDLE, HANDLE *, DWORD, OA_ * PART_NODE(ULONG));
 typedef NTSTATUS_ (WINAPI *pNtCreateTransaction_t)(HANDLE *, DWORD, OA_ *, GUID *, HANDLE, ULONG, ULONG, ULONG, LARGE_INTEGER *, US_ *);
 typedef NTSTATUS_ (WINAPI *pNtCreateProcessStateChange_t)(HANDLE *, DWORD, OA_ *, HANDLE, ULONG);
 typedef NTSTATUS_ (WINAPI *pNtCreateIoCompletion_t)(HANDLE *, DWORD, OA_ *, ULONG);
@@ -328,7 +333,7 @@ static void test_group1_access_and_open(void)
     /* 1f. KTM, sysadmin, and Memory Partition dup_access / map_part_access */
     if (pNtCreatePartition) {
         HANDLE part = NULL;
-        NTSTATUS_ st = pNtCreatePartition(NULL, &part, 0, NULL, 0);
+        NTSTATUS_ st = pNtCreatePartition(NULL, &part, 0, NULL PART_NODE(0));
         CHECK(st == 0 && part != NULL, "NtCreatePartition(0) st=%#lx", (unsigned long)st);
         if (part) {
             CHECK(obj_access(part) == 0, "Partition(0) GrantedAccess=%#lx (must be 0, not 0x80000000)", obj_access(part));
@@ -1023,10 +1028,10 @@ static void test_group4_ddraw_win32u_imm(void)
     if (w32u) {
         typedef BOOL (WINAPI *pSetJobUI_t)(HANDLE, DWORD);
         pSetJobUI_t pSetUI = (pSetJobUI_t)(void *)GetProcAddress(w32u, "NtUserSetJobUILimits");
-        pSetJobUI_t pGrantUI = (pSetJobUI_t)(void *)GetProcAddress(w32u, "NtUserGrantJobUIRestrictionException");
+        BOOL (WINAPI *pGrantUI)(HANDLE, DWORD, DWORD) = (void *)GetProcAddress(w32u, "NtUserGrantJobUIRestrictionException");
         HANDLE j = CreateJobObjectW(NULL, NULL);
         if (j && pSetUI && pGrantUI) {
-            CHECK(pSetUI(j, 1) && pGrantUI(j, 2), "win32u job UI limits set");
+            CHECK(pSetUI(j, 1) && pGrantUI(j, 2, 0), "win32u job UI limits set");
             CloseHandle(j);
         }
     }

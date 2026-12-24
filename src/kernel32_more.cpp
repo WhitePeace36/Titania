@@ -16,6 +16,7 @@
 #include "util/host_move.h"
 #include "util/wow64_mirror.h"
 #include "util/sig_entry.h"
+#include "util/str_conv.h"
 #include "util/win_id.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
@@ -258,10 +259,11 @@ static WINAPI DWORD tt_QueryDosDeviceW(const WCHAR *name, WCHAR *out, DWORD n)
         }
     }
     list.push_back(0);
-    if (!out || n < list.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
-    if (!tt_mem_writable(out, list.size() * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
-    for (size_t i = 0; i < list.size(); i++) out[i] = (WCHAR)(unsigned char)list[i];
-    return (DWORD)list.size();
+    const std::u16string w = tt_utf8_to_u16(list);   /* (bug: each byte of a letter outside ASCII was a character) */
+    if (!out || n < w.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
+    if (!tt_mem_writable(out, w.size() * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
+    memcpy(out, w.data(), w.size() * sizeof(WCHAR));
+    return (DWORD)w.size();
 }
 static WINAPI DWORD tt_QueryDosDeviceA(const char *name, char *out, DWORD n)
 {
@@ -274,9 +276,11 @@ static WINAPI DWORD tt_QueryDosDeviceA(const char *name, char *out, DWORD n)
     std::vector<WCHAR> buf(cap);
     DWORD r = tt_QueryDosDeviceW(name ? w.c_str() : nullptr, cap ? buf.data() : nullptr, cap);
     if (!r) return 0;
-    if (!tt_mem_writable(out, r)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
-    for (DWORD i = 0; i < r; i++) out[i] = (char)buf[i];
-    return r;
+    const std::string a = tt_u16_to_acp(buf.data(), r);
+    if (a.size() > n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
+    if (!tt_mem_writable(out, a.size())) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
+    memcpy(out, a.data(), a.size());
+    return (DWORD)a.size();
 }
 
 /* ------------------------------------------------------------------ 16-bit-era file calls */

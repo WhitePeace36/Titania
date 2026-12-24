@@ -711,7 +711,7 @@ static void api(void)
         WCHAR m[4] = { (WCHAR)('A' + missing), ':', '\\', 0 };
         SetLastError(0xdead); CHECK(!GetVolumeInformationW(m, NULL, 0, &s2, NULL, NULL, NULL, 0) && GetLastError() == ERROR_PATH_NOT_FOUND);
     }
-    SetLastError(0xdead); CHECK(!GetVolumeInformationW(L"nonsense\\", NULL, 0, &s2, NULL, NULL, NULL, 0) && GetLastError() == ERROR_PATH_NOT_FOUND);
+    SetLastError(0xdead); CHECK(!GetVolumeInformationW(L"nonsense\\", NULL, 0, &s2, NULL, NULL, NULL, 0) && GetLastError() == ERROR_FILE_NOT_FOUND);   /* a relative folder that is not there: run21 sweep333 q1440.p2.GetVolumeInformation(Global\) A 0/2 | W 0/2 */
     /* GetVolumeInformationA */
     s2 = 0; char fsa[16];
     CHECK(GetVolumeInformationA("C:\\", NULL, 0, &s2, NULL, NULL, fsa, sizeof fsa) && s2 == s && !strcmp(fsa, "NTFS"));

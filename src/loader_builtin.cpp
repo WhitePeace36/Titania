@@ -617,7 +617,10 @@ void tt_apiset_map_init(void)
     }
 
     const size_t aligned_sz = (size_t)((total_sz + 0xFFFu) & ~0xFFFu);
-    uint8_t *base = (uint8_t *)tt_vm_map(NULL, aligned_sz, PROT_READ | PROT_WRITE, TT_VM_TOP_DOWN);
+    /* 64-bit: the last 128 KiB of user space are free on Windows, programs ask for them by address (sweep111 q1440.vm.*.lim-20000.*) */
+    extern uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down), tt_vm_place_top(void);
+    const uintptr_t at = TT_64 ? tt_vm_find(aligned_sz, 0, tt_vm_place_top() - 0x20000, 0x10000, true) : 0;
+    uint8_t *base = (uint8_t *)tt_vm_map(at == (uintptr_t)-1 ? NULL : (void *)at, aligned_sz, PROT_READ | PROT_WRITE, TT_VM_TOP_DOWN);
     if (!base) return;
     memset(base, 0, aligned_sz);
 

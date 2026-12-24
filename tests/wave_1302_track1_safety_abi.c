@@ -36,7 +36,7 @@ typedef USHORT * (WINAPI *pLdrProcessRelocationBlock_t)(PVOID, UINT, USHORT *, I
 typedef NTSTATUS (WINAPI *pNtCreateProcessStateChange_t)(HANDLE *, ACCESS_MASK, PVOID, HANDLE, ULONG);
 typedef NTSTATUS (WINAPI *pNtChangeProcessState_t)(HANDLE, HANDLE, ULONG, PVOID, SIZE_T, ULONG);
 typedef NTSTATUS (WINAPI *pNtChangeThreadState_t)(HANDLE, HANDLE, ULONG, PVOID, SIZE_T, ULONG);
-typedef NTSTATUS (WINAPI *pNtCreateCpuPartition_t)(HANDLE *, ACCESS_MASK, PVOID, ULONG);
+typedef NTSTATUS (WINAPI *pNtCreateCpuPartition_t)(HANDLE *, ACCESS_MASK, PVOID, ULONG, ULONG);
 typedef NTSTATUS (WINAPI *pNtQueryInformationCpuPartition_t)(HANDLE, ULONG, PVOID, ULONG, PULONG);
 typedef NTSTATUS (WINAPI *pNtSetInformationCpuPartition_t)(HANDLE, ULONG, PVOID, ULONG, PVOID, ULONG, ULONG);
 typedef NTSTATUS (WINAPI *pNtCreateIoRing_t)(HANDLE *, ULONG, const void *, ULONG, PVOID);
@@ -212,14 +212,14 @@ static void test_syscalls_and_access(HMODULE ntdll)
 
     /* CPU Partition & ProcessStateChange GENERIC_ALL mapping + access enforcement */
     HANDLE hcp = NULL;
-    CHECK(pCcp(&hcp, 0x0001u /* query only */, NULL, 0) == 0 && hcp != NULL);
+    CHECK(pCcp(&hcp, 0x0001u /* query only */, NULL, 0, 0) == 0 && hcp != NULL);
     if (hcp) {
         CHECK(pQcp(hcp, 0, &aff, sizeof(aff), &rlen) == 0);
         CHECK(pScp(hcp, 0, &aff, sizeof(aff), NULL, 0, 0) == (NTSTATUS)0xC0000022u /* STATUS_ACCESS_DENIED */);
         CloseHandle(hcp);
     }
     hcp = NULL;
-    CHECK(pCcp(&hcp, GENERIC_ALL, NULL, 0) == 0 && hcp != NULL);
+    CHECK(pCcp(&hcp, GENERIC_ALL, NULL, 0, 0) == 0 && hcp != NULL);
     if (hcp) {
         CHECK(pQcp(hcp, 0, &aff, sizeof(aff), &rlen) == 0);
         CHECK(pScp(hcp, 0, &aff, sizeof(aff), NULL, 0, 0) == 0);

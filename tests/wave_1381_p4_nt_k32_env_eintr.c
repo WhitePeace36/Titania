@@ -94,7 +94,7 @@ typedef NTSTATUS (WINAPI *fn_NtCreateDirectoryObject)(PHANDLE, ACCESS_MASK, OA *
 typedef NTSTATUS (WINAPI *fn_NtCreateSymbolicLinkObject)(PHANDLE, ACCESS_MASK, OA *, USTR *);
 typedef NTSTATUS (WINAPI *fn_NtCreateKeyedEvent)(PHANDLE, ACCESS_MASK, OA *, ULONG);
 typedef NTSTATUS (WINAPI *fn_NtCreateTimer2)(PHANDLE, PVOID, OA *, ULONG, ACCESS_MASK);
-typedef NTSTATUS (WINAPI *fn_NtCreateCpuPartition)(PHANDLE, ACCESS_MASK, OA *, ULONG);
+typedef NTSTATUS (WINAPI *fn_NtCreateCpuPartition)(PHANDLE, ACCESS_MASK, OA *, ULONG, ULONG);
 typedef NTSTATUS (WINAPI *fn_NtOpenCpuPartition)(PHANDLE, ACCESS_MASK, OA *);
 typedef NTSTATUS (WINAPI *fn_NtOpenSection)(PHANDLE, ACCESS_MASK, OA *);
 typedef NTSTATUS (WINAPI *fn_NtCreateLowBoxToken)(PHANDLE, HANDLE, ACCESS_MASK, OA *, PSID, ULONG, PVOID, ULONG, PHANDLE);
@@ -777,7 +777,7 @@ static void test_item10_sacl_and_timer2(void)
             CloseHandle(ht1);
         }
     }
-    if (pCpuC) CHECK(pCpuC(&h, ACCESS_SYSTEM_SECURITY | 1, &oa, 0) == ST_PRIVILEGE_NOT_HELD && !h, "NtCreateCpuPartition ungated");
+    if (pCpuC) CHECK(pCpuC(&h, ACCESS_SYSTEM_SECURITY | 1, &oa, 0, 0) == ST_PRIVILEGE_NOT_HELD && !h, "NtCreateCpuPartition ungated");
 
     /* DuplicateTokenEx ungated ACCESS_SYSTEM_SECURITY */
     HANDLE ptok = NULL;
@@ -831,7 +831,7 @@ static void test_item10_sacl_and_timer2(void)
             USTR uscp; init_ustr(&uscp, cpn);
             OA oacp; init_oa(&oacp, &uscp, 0, NULL, NULL);
             HANDLE hc1 = NULL, hc2 = NULL;
-            NTSTATUS st = pCpuC(&hc1, ACCESS_SYSTEM_SECURITY | 1, &oacp, 0);
+            NTSTATUS st = pCpuC(&hc1, ACCESS_SYSTEM_SECURITY | 1, &oacp, 0, 0);
             CHECK(st == ST_OK && hc1 != NULL && (get_granted_access(hc1) & ACCESS_SYSTEM_SECURITY) != 0,
                   "NtCreateCpuPartition with priv st=%#lx ga=%#lx", (unsigned long)st, hc1 ? (unsigned long)get_granted_access(hc1) : 0ul);
             if (hc1) {

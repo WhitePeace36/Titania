@@ -21,6 +21,7 @@
 #include "util/dos_attrib.h"
 #include "util/win_id.h"
 #include "util/unwind_lock.h"
+#include "util/keep_errno.h"
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
@@ -118,7 +119,7 @@ K32(SetFileTime, BOOL, (HANDLE, const uint64_t *, const uint64_t *, const uint64
 K32(PeekNamedPipe, BOOL, (HANDLE, void *, DWORD, DWORD *, DWORD *, DWORD *))
 K32(Sleep, void, (DWORD))
 #undef K32
-struct KeepErrno { int e = errno; ~KeepErrno() { errno = e; } };
+using tt::KeepErrno;
 #define KCALL(name, ...) ([&]() { KeepErrno k_; return name##_p()(__VA_ARGS__); }())
 HANDLE cur_process() { return (HANDLE)(intptr_t)-1; }
 

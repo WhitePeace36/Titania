@@ -164,6 +164,7 @@ again:
         if (m->refcount > 0) tt_free_library((HMODULE)m->base);
         else unload_freed_in_load();   /* (it had freed itself) */
         pthread_mutex_unlock(&tt_loader_lock);
+        refs_left_check();
         load_init_status = 0xC0000142 /* STATUS_DLL_INIT_FAILED */;
         tt_diag_note_fail("dll", name, 0xC0000142u, caller ? caller : __builtin_return_address(0));
         tt_set_last_nt_error((NTSTATUS)0xC0000142);
@@ -172,6 +173,7 @@ again:
     HMODULE h = (HMODULE)m->base;
     if (__builtin_expect(freed_in_load, 0)) unload_freed_in_load();   /* (one that freed itself: its handle all the same, as recorded in run 24) */
     pthread_mutex_unlock(&tt_loader_lock);
+    refs_left_check();
     return h;
 }
 static WINAPI HMODULE tt_LoadLibraryW(LPCWSTR name) { char *s = tt_w2u(name, -1); HMODULE h = u8_LoadLibrary(s, nullptr, 0, __builtin_return_address(0)); free(s); return h; }
@@ -658,6 +660,7 @@ void tt_loader::module_free(tt_module *m)
 /* after the detach: the module leaves the lists, gives back its TLS slot and is unmapped, then releases what it held
  * outside its unit (the members are going too, possibly freed already) */
 extern "C" void tt_sxs_module_unloaded(const void *base);
+void tt_actctx_release(void *h);   /* src/actctx.cpp */
 static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
 {
     notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
@@ -696,7 +699,10 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
     tt_sxs_module_unloaded(c.base);
     tt_alt_res_unload((HMODULE)c.base);
     tt_unmap_view_local(c.base, true);
-    if (c.ldr) ddag_unlink_and_free(c.ldr->DdagNode);
+    if (c.ldr) {
+        tt_actctx_release(c.ldr->EntryPointActivationContext);   /* (NULL: it has none) */
+        ddag_unlink_and_free(c.ldr->DdagNode);
+    }
     tt_heap_free(c.ldr);
     free(c.unix_path);
     tt_heap_free(c.win_path);
@@ -727,9 +733,10 @@ static bool collectable(const tt_module *m)   /* not while a load still initiali
 {
     return !m->builtin && !m->pinned && m != tt_main_module && !module_dying(m) && !m->attaching;
 }
-static void collect_cycle(tt_module *m)
+static bool collecting;   /* collect_cycle decides which DLLs go: no reference is added meanwhile (tt_module_hold) */
+static bool collect_cycle(tt_module *m)   /* -> something was unloaded */
 {
-    if (!collectable(m)) return;
+    if (!collectable(m)) return false;
     std::vector<tt_module *> set{ m };
     std::vector<std::vector<int>> edges;   /* edges[i]: indexes in set of the references set[i] holds */
     std::vector<int> inner{ 0 };           /* references each member gets from inside the set */
@@ -745,10 +752,12 @@ static void collect_cycle(tt_module *m)
             edges[i].push_back((int)j);
         }
     }
-    if (!inner[0]) return;   /* nothing m reaches holds m: no cycle through it */
-    if (m->refcount != inner[0]) return;   /* held from outside as well */
+    if (!inner[0]) return false;   /* nothing m reaches holds m: no cycle through it */
+    if (m->refcount != inner[0]) return false;   /* held from outside as well */
     /* a DLL the cycle alone holds goes with it, and that one's count can change without the lock: not from here on */
     __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    tt_nosuspend_enter();   /* tt_module_hold waits for the end of it */
+    __atomic_store_n(&collecting, true, __ATOMIC_SEQ_CST);
     modlist_synchronize();
     std::vector<char> live(set.size(), 0);
     std::vector<int> work;
@@ -759,13 +768,19 @@ static void collect_cycle(tt_module *m)
         work.pop_back();
         for (int j : edges[i]) if (!live[j]) { live[j] = 1; work.push_back(j); }
     }
-    if (!live[0]) {
-        std::vector<tt_module *> unit;
-        for (size_t i = 0; i < set.size(); i++) if (!live[i]) unit.push_back(set[i]);
+    std::vector<tt_module *> unit;
+    if (!live[0]) for (size_t i = 0; i < set.size(); i++) if (!live[i]) {
+        unit.push_back(set[i]);
+        __atomic_store_n(&set[i]->unloading, true, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&collecting, false, __ATOMIC_RELEASE);
+    tt_nosuspend_leave();
+    if (!unit.empty()) {
         TT_TRACE("%s: %zu modules hold only each other, unloading them\n", m->name, unit.size());
         unload_unit(unit);
     }
     __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    return !unit.empty();
 }
 /* a reference given back by FreeLibrary, an unload or a snapshot: the module goes at 0, or with the cycle that alone still holds it */
 void tt_loader::release_and_collect(tt_module *m)
@@ -884,9 +899,11 @@ static bool handle_ref_unlocked(HMODULE h, int d)
     return true;
 }
 /* The thread pool's references (threadpool.cpp): one more (1) or less (-1) on the DLL h. Never waits for the loader lock: a DllMain that
- * holds it may wait for the pool. 1: done; 0: h is not loaded, or goes; -1: not done, for -1 it may be the last one (FreeLibrary then):
- * with an import cycle, also when all others are references of modules, which may be the ones m itself keeps loaded. -2: not done, another
- * thread has the loader lock.
+ * holds it may wait for the pool. 1: done; 0: h is not loaded, or goes; -1: not done, h stays mapped, or for -1 it may be the last one
+ * (FreeLibrary then): with an import cycle, also when all others are references of modules, which may be the ones m itself keeps loaded.
+ * -2: not done, another thread has the loader lock (-1 with an import cycle only).
+ * Also for a DLL still in its DllMain(ATTACH), or whose DllMain returned FALSE (NCH-1): the load gives back a reference of its own, and a
+ * count above 0 is all it takes here.
  * A snapshot under way (refs_unsettled) does not matter: it gives its own reference back later, and that one can be the last. */
 int tt_module_hold(HMODULE h, int d)
 {
@@ -894,18 +911,19 @@ int tt_module_hold(HMODULE h, int d)
         tt_module *m = tt::find_module_by_addr_locked(h);
         return m && m->base == (uint8_t *)h && !module_dying(m) ? m : nullptr;
     };
-    {
+    for (;; sched_yield()) {
         tt::ModListRead rd;
         tt_module *m = find();
         if (!m) return 0;
-        if (m->builtin || m->pinned || m == tt_main_module) return -1;   /* (stays mapped) */
-        if (count_unlocked(m, d)) return 1;
+        if (m->builtin || m->pinned || m == tt_main_module) return -1;
+        const bool cycles = __atomic_load_n(&import_cycles, __ATOMIC_SEQ_CST);
+        if ((d > 0 ? !__atomic_load_n(&collecting, __ATOMIC_SEQ_CST) : !cycles) && module_ref_above_0(m, d)) { ldr_sync_refs(m); return 1; }
+        if (d < 0) { if (cycles) break; return -1; }
     }
-    if (d < 0 && !__atomic_load_n(&import_cycles, __ATOMIC_SEQ_CST)) return -1;
     if (pthread_mutex_trylock(&tt_loader_lock)) return -2;
     tt_module *m = find();
     int r = m != nullptr;
-    if (m && d < 0) {
+    if (m) {
         std::vector<tt_module *> refs;
         TT_FOR_EACH_MODULE(x) module_refs(x, refs);
         if (__atomic_load_n(&m->refcount, __ATOMIC_ACQUIRE) - 1 <= std::count(refs.begin(), refs.end(), m)) r = -1;
@@ -913,6 +931,43 @@ int tt_module_hold(HMODULE h, int d)
     if (r > 0) { __atomic_fetch_add(&m->refcount, d, __ATOMIC_SEQ_CST); ldr_sync_refs(m); }
     pthread_mutex_unlock(&tt_loader_lock);
     return r;
+}
+/* The other half of tt_module_hold(h, -1) when that could not do it, with the waiters of the callback woken. While others hold the DLL, or its
+ * own load that another thread is in, it does not wait for the loader lock: the DllMain that has it may wait for the next callback of this
+ * thread (PCV-1). What has to go goes here when the lock is free, else with the one who has it (refs_left_check). The last reference on a
+ * DLL that is loaded is FreeLibrary's, lock and all: DETACH comes in this thread, as recorded (sweep393). */
+void tt_module_free(HMODULE h)
+{
+    bool look = false;
+    {
+        tt::ModListRead rd;
+        tt_module *m = tt::find_module_by_addr_locked(h);
+        if (m && m->base == (uint8_t *)h && !m->builtin && !m->pinned && m != tt_main_module && !module_dying(m)) {
+            look = module_ref_above_0(m, -1);
+            /* the program has freed the DLL inside its load: it goes with that, as in tt_free_library */
+            int one = 1;
+            if (!look && !__atomic_load_n(&m->initialized, __ATOMIC_ACQUIRE) && !m->init_failed)
+                look = __atomic_compare_exchange_n(&m->refcount, &one, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE);
+            if (look) ldr_sync_refs(m);
+        }
+    }
+    if (!look) { tt_free_library(h); return; }
+    __atomic_store_n(&refs_left, true, __ATOMIC_SEQ_CST);
+    refs_left_go();
+}
+bool tt_loader::refs_left;
+void tt_loader::refs_left_go(void)
+{
+    while (__atomic_load_n(&refs_left, __ATOMIC_SEQ_CST) && !pthread_mutex_trylock(&tt_loader_lock)) {
+        const bool inside = tt_loader_lock.__data.__count > 1;   /* (a DllMain that loads or frees: after the outermost one) */
+        if (!inside) {
+            __atomic_store_n(&refs_left, false, __ATOMIC_SEQ_CST);
+            unload_freed_in_load();
+            for (tt_module *x = tt_modules; x; ) x = collect_cycle(x) ? tt_modules : x->next;
+        }
+        pthread_mutex_unlock(&tt_loader_lock);
+        if (inside) return;
+    }
 }
 /* FreeLibrary / LdrUnloadDll: false for a handle that is no loaded module */
 BOOL tt_free_library(HMODULE h)
@@ -935,6 +990,7 @@ BOOL tt_free_library(HMODULE h)
     }
     release_and_collect(m);
     pthread_mutex_unlock(&tt_loader_lock);
+    refs_left_check();
     return TRUE;
 }
 static WINAPI NTSTATUS tt_LdrUnloadDll(HMODULE h)
@@ -1046,15 +1102,24 @@ static void *module_base_by_path(const char *name, bool current_only = false)
     if (!b && !current_only && !in_program_dir(name).empty()) return module_base_by_path(name, true);   /* (what ALTERED loaded from the current folder) */
     return b;
 }
-extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name);   /* src/actctx.cpp */
+extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name, bool *missing);   /* src/actctx.cpp */
 /* a DLL an activation context redirected is found by its bare name only while that context (or the program's) is
  * active, as LoadLibrary finds it (tt_load_library): the module mapped from the file the context names */
 static __attribute__((noinline, cold)) void *sxs_module_base(const char *name)
 {
-    char *p = tt_sxs_dll_path(nullptr, name);
+    char *p = tt_sxs_dll_path(nullptr, name, nullptr);
     void *b = p ? module_base_by_path(p) : NULL;
     free(p);
     return b;
+}
+/* the file the context names is not at `path` (sweep442 res): NULL, but one loaded from there before, one of the system or beside the program is found as before (not recorded) */
+static __attribute__((noinline, cold)) void *sxs_gone_base(const char *name, const char *lname, const char *path)
+{
+    if (tt_module *m = module_of_gone_file(path)) return m->base;
+    bool redirected = false;
+    if (void *b = module_base_by_name(lname, &redirected, true)) return b;
+    const std::string at = in_program_dir(name);
+    return at.empty() ? NULL : module_base_by_path(at.c_str());
 }
 static WINAPI __attribute__((noinline, cold)) void trace_gmh(const char *api, const char *name, HMODULE h, const void *ra)
 {
@@ -1103,10 +1168,11 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
     HMODULE h = NULL;
     if (!by_path && !from_apiset) {
         /* (no buffer of a path's size: this runs on the program's stack, of which Windows commits 12 KB at the start) */
-        if (char *sxs_p = tt_sxs_dll_path(nullptr, name)) {
-            h = (HMODULE)module_base_by_path(sxs_p);
+        bool missing = false;
+        if (char *sxs_p = tt_sxs_dll_path(nullptr, name, &missing)) {
+            h = (HMODULE)(missing ? sxs_gone_base(name, lname, sxs_p) : module_base_by_path(sxs_p));
             free(sxs_p);
-            if (!h) {
+            if (!h && !(missing && is_builtin_only(lname))) {   /* (a built-in one is there all the same, as for LoadLibrary) */
                 tt_set_last_error(ERROR_MOD_NOT_FOUND);
                 return NULL;
             }

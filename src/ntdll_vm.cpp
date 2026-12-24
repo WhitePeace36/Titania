@@ -70,6 +70,9 @@ bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64
 HANDLE tt_section_from_pe_fd(int fd, DWORD access, bool inherit);   /* file_map.cpp */
 bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out);   /* loader.cpp */
 uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
+uintptr_t tt_vm_place_top(void);
+/* [a, a + n) reaches beyond the user space of a 64-bit process: STATUS_INVALID_PARAMETER before anything else is looked at. WoW64 has no such check */
+static bool past_user64(uintptr_t a, size_t n) { return TT_64 && (a > tt_max_app_address() || n > tt_max_app_address() - a + 1); }
 DWORD tt_file_section_size_error(uint64_t size);   /* file_map.cpp */
 void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align);
 bool tt_valid_alloc_prot(DWORD p);   /* kernel32_vm.cpp */
@@ -468,7 +471,7 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
      * except MEM_REPLACE_PLACEHOLDER which replaces a 4 KiB-aligned split placeholder) */
     uintptr_t want = (uintptr_t)*base, start = want & ~(uintptr_t)(((type & MEM_RESERVE_) && !(type & 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) ? 0xFFFF : 0xFFF);
     /* beyond user space: Win11 x64 returns STATUS_INVALID_PARAMETER; Win11 WoW64 returns STATUS_CONFLICTING_ADDRESSES */
-    if (want > tt_max_app_address()) return TT_64 ? ST_INVALID_PARAMETER : ST_CONFLICTING_ADDRESSES;
+    if (want > tt_max_app_address()) return TT_64 || !*size ? ST_INVALID_PARAMETER : ST_CONFLICTING_ADDRESSES;
     /* the first 64 KiB are never user memory: always taken, as Win11 26100 reports it (VirtualAlloc checks first: 87).
      * Bug: start rounded to 0 there and was placed anywhere. */
     if (want && want < 0x10000) return ST_CONFLICTING_ADDRESSES;
@@ -476,7 +479,7 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
     if (want + *size < want) return ST_INVALID_PARAMETER;
     SIZE_T n = page_up(want - start + *size);
     if (!*size || !n) return ST_INVALID_PARAMETER;
-    if (!want && n == tt_max_app_address() + 1) return ST_CONFLICTING_ADDRESSES;   /* (tt_virtual_alloc) */
+    if (!want && n == tt_max_app_address() + 1) return tt_vm_place_top() < tt_max_app_address() ? ST_INVALID_PARAMETER : ST_CONFLICTING_ADDRESSES;   /* (tt_virtual_alloc) */
     if (type == 0x80000 /* MEM_RESET: only the whole pages inside the range (Windows rounds it inward) */) {
         start = (want + 0xFFF) & ~(uintptr_t)0xFFF;
         uintptr_t end = (want + *size) & ~(uintptr_t)0xFFF;
@@ -516,10 +519,10 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
     /* a given address that cannot be had: taken (also when only its 64 KiB unit is), or not reserved for a commit.
      * Bug: every failure at an address read as that conflict, a commit the system has no memory for too. */
     if (!r) {
-        if (va_err == ERROR_INVALID_ADDRESS) return want ? ST_CONFLICTING_ADDRESSES : ST_NO_MEMORY;
+        if (va_err == ERROR_INVALID_ADDRESS) return want || n == tt_vm_place_top() + 1 ? ST_CONFLICTING_ADDRESSES : ST_NO_MEMORY;
         if (va_err == 50 /* ERROR_NOT_SUPPORTED */) return ST_NOT_SUPPORTED;
         if (va_err == ERROR_ACCESS_DENIED) return ST_ACCESS_DENIED;
-        if (va_err == ERROR_INVALID_PARAMETER) return ST_INVALID_PARAMETER;
+        if (va_err == ERROR_INVALID_PARAMETER) return type == MEM_COMMIT_ && start == 0x7FFE0000u && n == 0x1000 ? ST_INVALID_PAGE_PROTECTION : ST_INVALID_PARAMETER;   /* (KUSER_SHARED_DATA) */
         if (va_err == 1314 /* ERROR_PRIVILEGE_NOT_HELD: MEM_LARGE_PAGES */) return (NTSTATUS)0xC0000061;   /* (bug: STATUS_NO_MEMORY) */
         if (va_err == 170 /* ERROR_BUSY: MEM_RESET_UNDO lost data */) return (NTSTATUS)0x80000011;   /* STATUS_DEVICE_BUSY */
         return ST_NO_MEMORY;
@@ -679,6 +682,7 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     pid_t pid = 0;
     if (NTSTATUS st = alloc_target(process, &pid)) return st;
     if (*base && hi_limit && (uintptr_t)*base > hi_limit) return ST_INVALID_PARAMETER;
+    if (past_user64((uintptr_t)*base, *size)) return ST_INVALID_PARAMETER;
     /* Windows x64/WoW64 rejects AT_ROUND_TO_PAGE (MEM_DOS_LIM) before alignment; accepts SEC_NO_CHANGE,
      * MEM_DIFFERENT_IMAGE_BASE_OK, SEC_LARGE_PAGES, and low 6-bit NUMA preferred node. */
     if (alloc_type & ~(0x3Fu | 0x2000u /* MEM_RESERVE */ | 0x100000u /* MEM_TOP_DOWN */ | SEC_NO_CHANGE | MEM_DIFF_BASE_OK |
@@ -721,6 +725,9 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     if (*size > SIZE_MAX - 0xFFF) return ST_NO_MEMORY;
     SIZE_T n = *size ? *size : (SIZE_T)(total - offset);
     if ((uintptr_t)*base > tt_max_app_address()) return ST_INVALID_PARAMETER;   /* beyond user space */
+    /* a 64-bit program that is not large-address-aware gets no data view above its limit, though VirtualAlloc gives memory there (sweep111
+     * q1440.vm.nolaa.NtMapViewOfSection.*). caller: NtMapViewOfSection, the Ex function was not recorded */
+    if (TT_64 && caller && !pid && (uintptr_t)*base > tt_vm_place_top() && !(o->u.mapping.prot & SEC_IMAGE)) return ST_INVALID_PARAMETER;
     if (*base && n > tt_max_app_address() - (uintptr_t)*base + 1)
         return TT_64 && *size ? ST_INVALID_PARAMETER : ST_CONFLICTING_ADDRESSES;   /* (tt_map_view_raw_from) */
     if (pid) {
@@ -1565,9 +1572,9 @@ static NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, SIZE_T 
     void *b; SIZE_T sz;
     memcpy(&b, base, sizeof b); memcpy(&sz, size, sizeof sz);
     uintptr_t b0 = (uintptr_t)b, a = b0 & ~(uintptr_t)0xFFF;
-    if (!sz || b0 + sz < b0) return ST_INVALID_PARAMETER;
+    if (!sz || past_user64(b0, sz)) return ST_INVALID_PARAMETER;
     uintptr_t e = page_up((uint64_t)b0 + sz);
-    if (e <= a) return ST_INVALID_PARAMETER;   /* 32-bit wraparound */
+    if (b0 + sz < b0 || e <= a) return ST_ACCESS_VIOLATION;   /* 32-bit wraparound (sweep111 q1440.vm.*.VirtualLock.*) */
     for (uintptr_t p = a; p < e;) {   /* every page committed and accessible */
         MBI m;
         if (!query((void *)p, &m) || !m.RegionSize || m.State != MEM_COMMIT_ || (m.Protect & 0x1 /* PAGE_NOACCESS */)) return ST_ACCESS_VIOLATION;
@@ -1614,9 +1621,9 @@ static NTSTATUS nt_unlock_virtual_memory_impl(HANDLE process, void **base, SIZE_
     void *b; SIZE_T sz;
     memcpy(&b, base, sizeof b); memcpy(&sz, size, sizeof sz);
     uintptr_t b0 = (uintptr_t)b, a = b0 & ~(uintptr_t)0xFFF;
-    if (!sz || b0 + sz < b0) return ST_INVALID_PARAMETER;
+    if (!sz || past_user64(b0, sz)) return ST_INVALID_PARAMETER;
     uintptr_t e = page_up((uint64_t)b0 + sz);
-    if (e <= a) return ST_INVALID_PARAMETER;   /* 32-bit wraparound */
+    if (b0 + sz < b0 || e <= a) return ST_NOT_LOCKED;   /* 32-bit wraparound (sweep111 q1440.vm.*.VirtualUnlock.*) */
     /* Only locked pages unlock, the first one decides. The kernel is asked, so memory that was freed and mapped again does not
      * count as locked: msync refuses a locked page with EBUSY, and with MS_ASYNC does nothing to another one. */
     if (!msync((void *)a, 4096, MS_ASYNC | MS_INVALIDATE) || errno != EBUSY) return ST_NOT_LOCKED;
@@ -2564,9 +2571,16 @@ void tt_awe_on_virtual_free(void *base, size_t size, uint64_t gen)
     }
 }
 
+/* x86 has four arguments (its stub: ret 16). Which one x64 has besides is not proven: the last one is left out */
 static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle, DWORD desired_access,
+#if TT_64
                                             const OA *oa, ULONG preferred_node)
 {
+#else
+                                            const OA *oa)
+{
+    ULONG preferred_node = 0;
+#endif
     NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(out_handle, sizeof(HANDLE), &pst)) return pst;
     probed_oa poa;

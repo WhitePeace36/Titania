@@ -31,6 +31,7 @@
 #include "titania.h"
 #include "joystick.h"
 #include "hid.h"
+#include "util/stdcall_takes.h"
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
 #include <linux/input.h>
@@ -1545,7 +1546,7 @@ TT_EXPORTS("xinput1_4", xinput1_4,
     { "#100", (void *)tt_XInputGetStateEx }, { "#101", (void *)tt_XInputWaitForGuideButton },
     { "#102", (void *)tt_XInputCancelGuideButtonWait }, { "#103", (void *)tt_XInputPowerOffController },
     { "#104", (void *)tt_XInputGetBaseBusInformation }, { "#108", (void *)tt_XInputGetCapabilitiesEx },
-    { "#109", (void *)tt_xinput14_ord109_stub })
+    { "#109", (void *)TT_TAKES(tt_xinput14_ord109_stub, 2) })
 
 TT_EXPORTS("xinputuap", xinputuap,
     TT_X(XInputGetState), TT_X(XInputSetState), TT_X(XInputGetCapabilities), TT_X(XInputEnable),

@@ -728,7 +728,12 @@ static void test_heap_destroy_tag_purge(void)
 }
 
 /* ---- 11. NtCreatePartition immediate cleanup on NtClose ---- */
-typedef NTSTATUS (WINAPI *NtCreatePartition_t)(HANDLE, PHANDLE, ACCESS_MASK, OBJECT_ATTRIBUTES_T *, ULONG);
+#ifdef _WIN64
+#define PART_NODE(...) , __VA_ARGS__
+#else   /* x86 has four arguments (tests/conformance/windows-26100-i386-pops.tsv) */
+#define PART_NODE(...)
+#endif
+typedef NTSTATUS (WINAPI *NtCreatePartition_t)(HANDLE, PHANDLE, ACCESS_MASK, OBJECT_ATTRIBUTES_T * PART_NODE(ULONG));
 typedef NTSTATUS (WINAPI *NtOpenPartition_t)(PHANDLE, ACCESS_MASK, OBJECT_ATTRIBUTES_T *);
 typedef NTSTATUS (WINAPI *NtClose_t)(HANDLE);
 
@@ -747,7 +752,7 @@ static void test_named_partition_immediate_close(void)
     OBJECT_ATTRIBUTES_T oa = { sizeof(oa), NULL, &us, 0x40 /* OBJ_CASE_INSENSITIVE */, NULL, NULL };
 
     HANDLE h1 = NULL, h2 = NULL;
-    NTSTATUS st = pCreate(NULL, &h1, 0x000F0003u, &oa, 0);
+    NTSTATUS st = pCreate(NULL, &h1, 0x000F0003u, &oa PART_NODE(0));
     CHECK(st == 0 && h1 != NULL, "NtCreatePartition failed st=%#lx", (unsigned long)st);
     if (st != 0 || !h1) return;
 
@@ -765,7 +770,7 @@ static void test_named_partition_immediate_close(void)
 
     /* Re-creating without OBJ_OPENIF must succeed cleanly */
     HANDLE h4 = NULL;
-    st = pCreate(NULL, &h4, 0x000F0003u, &oa, 0);
+    st = pCreate(NULL, &h4, 0x000F0003u, &oa PART_NODE(0));
     CHECK(st == 0 && h4 != NULL, "NtCreatePartition re-create failed st=%#lx", (unsigned long)st);
     if (h4) pClose(h4);
 }

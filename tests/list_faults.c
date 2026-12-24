@@ -99,6 +99,14 @@ ssize_t listxattr(const char *path, char *l, size_t n) { NEXT(listxattr); return
 ssize_t llistxattr(const char *path, char *l, size_t n) { NEXT(llistxattr); return grown(path, n) ? -1 : next(path, l, n); }
 ssize_t flistxattr(int fd, char *l, size_t n) { NEXT(flistxattr); char p[4096]; return grown(path_of(fd, p, sizeof p), n) ? -1 : next(fd, l, n); }
 
+/* a FAT drive whose files are root's: nobody changes the mode of a file in a folder "tt_nochmod" */
+int fchmod(int fd, mode_t mode)
+{
+    NEXT(fchmod); char p[4096];
+    if (!strstr(path_of(fd, p, sizeof p), "tt_nochmod")) return next(fd, mode);
+    errno = EPERM;
+    return -1;
+}
 /* the second mark of a link in a folder "tt_first" finds no room */
 int setxattr(const char *path, const char *name, const void *v, size_t n, int flags)
 {

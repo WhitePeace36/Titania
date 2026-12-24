@@ -8905,6 +8905,9 @@ tests/test_ports_1440.c        ^test_ports_1440
 src/iocp.cpp                   ^test_port_end_1440
 src/sync.cpp                   ^test_port_end_1440_(wait|raw|packet)
 src/process_suspend.cpp        ^test_port_end_1440_(wait|raw)\b
+src/process_suspend.cpp        ^test_suspend_2_1440
+src/syscall.cpp                ^test_(suspend_2_1440|port_end_1440_raw)
+tests/test_suspend_2_1440.c    ^test_suspend_2_1440
 src/ntdll_alpc_ext.cpp         ^test_port_end_1440_alpc\b
 src/ntdll_syscalls_ext.cpp     ^test_port_end_1440_alpc\b
 src/ntdll_alpc_internal.h      ^test_port_end_1440_alpc\b
@@ -10437,7 +10440,7 @@ src/p2_web_script_classes.cpp                ^test_script_speed_1440\b
 src/p2_web_script_classes.cpp                ^test_script_limits_1440\b
 src/util/stack_room.h                        ^test_script_limits_1440 (json|expr)\b
 tests/test_script_limits_1440.c              ^test_script_limits_1440\b
-src/cli_wscript_exe.cpp                      ^test_script_limits_1440 timeout\b
+src/cli_wscript_exe.cpp                      ^test_script_limits_1440 (timeout|lists)\b
 src/util/lru_map.h                           ^test_script_speed_1440 text\b
 tests/count_instructions.py                  ^test_script_speed_1440 speed\b
 tests/test_script_speed_1440.c               ^test_script_speed_1440\b
@@ -10949,6 +10952,14 @@ src/rtl_path.cpp               ^test_curdir_1440 race
 src/msvcrt_file.cpp            ^test_curdir_1440 race
 tests/test_curdir_1440.c       ^test_curdir_1440\b
 tests/cwd_race.c               ^test_curdir_1440 race
+# test_links_1440: symbolic links to servers and missing volumes, volume labels, DOS devices, rights of a process handle, SetDllDirectory
+src/kernel32_ext.cpp           ^test_links_1440\b
+src/kernel32_more.cpp          ^test_links_1440 files
+src/kernel32_p3_ext.cpp        ^test_links_1440 files
+src/file_path.cpp              ^test_links_1440 files
+src/shobj.cpp                  ^test_links_1440 files
+src/loader.cpp                 ^test_links_1440 process
+tests/test_links_1440.c        ^test_links_1440\b
 # test_exit_twice_1440: a process that ends on two threads at once (NCD-1)
 src/process_thread.cpp         ^test_exit_twice_1440\b
 src/process_suspend.cpp        ^test_exit_twice_1440\b
@@ -11077,6 +11088,13 @@ src/seh.cpp                   ^test_crt_o_1440\b
 src/seh32.cpp                 ^test_crt_o_1440\b
 src/eat_shared_names.inc      ^test_crt_o_1440\b
 tests/test_crt_o_1440.c       ^test_crt_o_1440\b
+src/kernel32_vm.cpp           ^test_crt_o_1440\b
+src/util/keep_errno.h         ^test_crt_o_1440\b
+src/msvcrt.cpp                ^test_crt_recorded_1440\b
+src/msvcrt_file.cpp           ^test_crt_recorded_1440\b
+src/crt_c99.cpp               ^test_crt_recorded_1440\b
+src/process_thread.cpp        ^test_crt_recorded_1440\b
+tests/test_crt_recorded_1440.c ^test_crt_recorded_1440\b
 src/crt_o.cpp                 ^test_crt_unasked_1440\b
 src/crt_o.cpp                 ^test_crt_refused_1440\b
 src/crt_o.cpp                 ^test_crt_forbidden_1440\b
@@ -11163,8 +11181,10 @@ src/threadpool.cpp             ^test_pool_dll_1440\b
 src/actctx.cpp                 ^test_pool_dll_1440 context\b
 src/loader_api.cpp             ^test_pool_dll_1440 (library|detach)\b
 src/process_suspend.cpp        ^test_pool_dll_1440 ends\b
+src/ntdll_thread.cpp           ^test_pool_dll_1440 ends\b
 tests/test_pool_dll_1440.c     ^test_pool_dll_1440\b
 src/threadpool.cpp             ^test_pool_timers_1440\b
+src/actctx.cpp                 ^test_pool_timers_1440 (contexts|left)\b
 src/kuser.cpp                  ^test_pool_timers_1440 (work|wait|next)\b
 tests/test_pool_timers_1440.c  ^test_pool_timers_1440\b
 src/loader*.cpp                ^test_loader_lock_1440\b
@@ -11195,6 +11215,9 @@ src/actctx.cpp                 ^test_actctx_1440\b
 src/util/guid_hash.h           ^test_actctx_1440\b
 tests/test_actctx_1440.c       ^test_actctx_1440\b
 tests/slow_open.c              ^test_actctx_1440\b
+tests/test_actctx_own_dll.c    ^test_actctx_1440\b
+src/loader.cpp                 ^test_actctx_1440 (inside|ends|files)\b
+src/loader_api.cpp             ^test_actctx_1440 (inside|ends|files)\b
 src/spawn.cpp                  ^test_actctx_1440 start
 src/user32.cpp                 ^test_once_locks_1440 class\b
 src/user32_xlate.cpp           ^test_once_locks_1440 class\b
@@ -11329,3 +11352,50 @@ src/ntdll.cpp                  ^test_view_cut_1440\b
 src/spawn.cpp                  ^test_view_cut_1440 during\b
 tests/test_view_cut_1440.c     ^test_view_cut_1440\b
 tests/view_cut_hooks.c         ^test_view_cut_1440 (during|between)\b
+
+# test_vk_submit_1440: keyed mutex releases, device groups
+src/vulkan.cpp                ^test_vk_submit_1440\b
+src/d3dkmt.cpp                ^test_vk_submit_1440\b
+tests/test_vk_submit_1440.c   ^test_vk_submit_1440\b
+tests/env_gpu_icd.c           ^test_vk_submit_1440\b
+src/kernel32_vm.cpp             ^test_vm_edges_1440 (kuser|open|valid|codes)\b
+src/kernel32_ext.cpp            ^test_vm_edges_1440 (valid|codes)\b
+src/ntdll.cpp                   ^test_vm_edges_1440 (kuser|codes)\b
+src/ntdll_vm.cpp                ^test_vm_edges_1440 codes\b
+src/file_map.cpp                ^test_vm_edges_1440 codes\b
+src/loader_builtin.cpp          ^test_vm_edges_1440 codes\b
+tests/test_vm_edges_1440.c      ^test_vm_edges_1440 (kuser|open|valid|codes)\b
+tests/vm_edges_1440.inc         ^test_vm_edges_1440 codes\b
+src/hbroker.cpp            ^test_remote_wait_1440\b
+src/debugapi.cpp           ^test_remote_wait_1440\b
+src/process.cpp            ^test_remote_wait_1440\b
+src/process_thread.cpp     ^test_remote_wait_1440\b
+src/proclist.cpp           ^test_remote_wait_1440\b
+src/spawn.cpp              ^test_remote_wait_1440\b
+src/sync.cpp               ^test_remote_wait_1440\b
+src/loader_api.cpp         ^test_remote_wait_1440\b
+src/loader.cpp             ^test_remote_wait_1440\b
+src/util/exit_code.h       ^test_remote_wait_1440\b
+tests/no_thread_pidfd.py   ^test_remote_wait_1440\b
+tests/test_remote_wait_1440.c ^test_remote_wait_1440\b
+
+# how many bytes the x86 exports take off the stack (SBY-1..3)
+src/util/stdcall_takes.h        ^test_stack_bytes_1440\b
+src/win32u_table.inc            ^test_stack_bytes_1440\b
+src/win32u_ext.cpp              ^test_stack_bytes_1440\b
+src/syscall_table.inc           ^test_stack_bytes_1440\b
+src/ordinals_win26100.cpp       ^test_stack_bytes_1440\b
+src/shcore_ext.cpp              ^test_stack_bytes_1440\b
+src/shlwapi_misc.cpp            ^test_stack_bytes_1440\b
+src/dwmapi_ext.cpp              ^test_stack_bytes_1440\b
+src/uxtheme_ext.cpp             ^test_stack_bytes_1440\b
+src/mmdevapi.cpp                ^test_stack_bytes_1440\b
+src/kernel32_p3_ext.cpp         ^test_stack_bytes_1440\b
+src/wininet.cpp                 ^test_stack_bytes_1440\b
+src/comdlg_extra.cpp            ^test_stack_bytes_1440\b
+src/comctl32.cpp                ^test_stack_bytes_1440\b
+src/xinput.cpp                  ^test_stack_bytes_1440\b
+tests/test_stack_bytes_1440.c   ^test_stack_bytes_1440\b
+tests/stack_bytes_table.h       ^test_stack_bytes_1440\b
+tests/conformance/windows-26100-i386-pops.tsv ^test_stack_bytes_1440\b
+gen/gen_stack_bytes.py          ^test_stack_bytes_1440\b

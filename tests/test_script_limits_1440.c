@@ -3,9 +3,13 @@
  * and what the review of that found (RSLM-1 to RSLM-5):
  *   test_script_limits_1440 levels | memory | recursion | timeout js|vbs
  *   test_script_limits_1440 levels SHAPE N     (one of the shapes, N levels; the measurement for the table in levels)
- *   test_script_limits_1440 cost put|get N     (for tests/count_instructions.py) */
+ *   test_script_limits_1440 cost put|get N     (for tests/count_instructions.py)
+ * and calls and arguments (RSLM-10 to RSLM-14, SCRO-1), objects in cycles (LEAK-1):
+ *   test_script_limits_1440 names | variable | depth | lists | cycles
+ *   test_script_limits_1440 cost calls N */
 #define COBJMACROS
 #include <windows.h>
+#include <psapi.h>
 #include <ole2.h>
 #include <oleauto.h>
 #include <activscp.h>
@@ -334,6 +338,40 @@ static DWORD WINAPI levels(void *unused)
     CoUninitialize(); return 0;
 }
 
+static void names(void)   /* RSLM-10, RSLM-11, RSLM-13: VBScript calls a Function whose name stands alone, in a class with its object */
+{
+    start(TRUE);
+    IS("Dim r, i, k, g, o, v\nFunction nm\n nm = \"N\"\nEnd Function\nFunction two\n two = 2\nEnd Function\nFunction add(a, b)\n add = a + b\nEnd Function\nFunction cnt\n k = k + 1\n cnt = k\nEnd Function\n"
+       "Function lst\n lst = Array(4, 5)\nEnd Function\nFunction dic\n Set dic = CreateObject(\"Scripting.Dictionary\")\n dic.Add \"a\", 5\nEnd Function\nSub show(x)\n r = r & x\nEnd Sub\nSub chg(ByRef x)\n x = 9\nEnd Sub\n"
+       "r = \"a\" & nm", "r", "aN");
+    IS("r = (two + two * two) & Len(nm) & LCase(nm) & (nm) & Array(nm)(0) & TypeName(nm) & IsObject(nm) & -two", "r", "61nNNStringFalse-2");
+    IS("r = cnt & cnt & k", "r", "122");   /* (once each) */
+    IS("r = \"\"\nshow nm\nshow two + 1\nCall show(nm)\nshow cnt\nchg two\nr = r & two", "r", "N3N32");
+    IS("r = \"\"\nIf nm = \"N\" And two > 1 Then r = \"if\"\nSelect Case two\n Case 2 r = r & \"case\"\nEnd Select\nFor i = 1 To two\n r = r & i\nNext\nFor Each i In lst\n r = r & i\nNext\nWith dic\n r = r & .Count\nEnd With", "r", "ifcase12451");
+    IS("Set o = dic\nv = lst\nr = o.Count & dic.Item(\"a\") & v(1) & UBound(lst) & lst()(0)\nReDim v(3)\nv(two) = nm\nr = r & v(two)", "r", "15514N");
+    /* from a procedure; with arguments; local names come first */
+    IS("Function out3\n out3 = \"<\" & nm & add(add(1, two), 3) & \">\"\nEnd Function\nFunction local(two)\n Dim nm\n nm = 3\n local = nm & two\nEnd Function\nr = out3 & local(7) & add(two, two)", "r", "<N6>374");
+    IS("Function deep(n)\n Execute \"Function made\" & vbLf & \" made = two\" & vbLf & \"End Function\"\n deep = made & Eval(\"nm & two\") & n\nEnd Function\nr = deep(two) & Eval(\"nm\")", "r", "2N22N");
+    /* a reference is a value, also as an argument */
+    IS("Sub apply(f)\n r = r & f()\nEnd Sub\nr = \"\"\nSet g = GetRef(\"nm\")\napply g\napply GetRef(\"two\")\nr = r & IsObject(g) & g()", "r", "N2TrueN");
+    IS("On Error Resume Next\nr = \"-\"\nr = \"a\" & add\nr = r & Err.Number\nOn Error GoTo 0", "r", "-450");
+    IS("Dim [a-b]\n[a-b] = Array(6, 7)\nFunction fact(n)\n If n < 2 Then fact = 1 Else fact = n * [fact](n - 1)\nEnd Function\nr = [nm] & [add](1, 2) & [a-b](1) & [fact](4) & add([two], 1)", "r", "N37243");
+    /* SCY-1: the name in parentheses with arguments behind it is the Function itself (lang.vbs) */
+    IS("r = (add)(1, 2)", "r", "3");
+    IS("r = \"\"\ncall (show) (\"z\")", "r", "z");
+    IS("Function seta0(a)\n a(0) = 2\n seta0 = 4\nEnd Function\nDim x(3)\nx(0) = 1\ncall (((seta0))) (x)\nr = x(0)", "r", "2");
+    IS("x(0) = 1\nk = (seta0)(x)\nr = k & x(0)", "r", "42");
+    /* in a class: Function, Property Get and Sub with its object */
+    IS("Class Cl\n Private n\n Public Function Inc\n  n = n + 1\n  Inc = n\n End Function\n Public Property Get Size\n  Size = n * 10\n End Property\n Private Sub Five\n  n = n + 5\n End Sub\n Public Function Own(x)\n  Own = \"o\" & x\n End Function\n"
+       " Public Function Both\n  Both = \"<\" & Inc & Size & nm & Own(Inc) & Own(Size) & \">\"\n End Function\n Public Function Subs\n  Call Five\n  Five\n  Call Five()\n  Subs = n\n End Function\n Public Function Brk(k)\n  If k > 0 Then Brk = [Brk](k - 1) + 1 Else Brk = [Inc]\n End Function\nEnd Class\n"
+       "Set o = New Cl\nr = o.Both & o.Subs & o.Size & o.Brk(2)", "r", "<110No2o20>1717020");
+    IS("Class Tree\n Public v\n Public Function Kid\n  Set Kid = New Tree\n  Kid.v = v + 1\n End Function\n Public Function Down\n  Dim t\n  Set t = Kid\n  Down = t.v & Kid.v & Kid.Kid.v\n End Function\nEnd Class\nSet o = New Tree\no.v = 1\nr = o.Down", "r", "223");
+    stop();
+    start(FALSE);   /* JScript: the function itself */
+    IS("function f() { return 1; } function g(h) { return typeof h + h(); } var r = typeof f + g(f) + (f == f) + ('' + f).substr(0, 10);", "r", "functionfunction1truefunction f");
+    stop();
+}
+
 static void recursion(void)   /* RSLM-4: in a Function its name with parentheses is a call, alone the variable for the result */
 {
     start(TRUE);
@@ -386,6 +424,171 @@ static void memory(void)   /* RSLM-3: no room for a text is error 7. The runner 
     while (n > 3) VirtualFree(held[--n], 0, MEM_RELEASE);
     IS("r = (s + s).length + a.join('').length;", "r", "100663296");
     stop();
+}
+
+/* RSLM-12: a variable that is there and has no room for its copy is error 7, not an undefined name. As in memory(), under a limit */
+static void variable(void)
+{
+    static void *held[1 << 16];
+    for (int vbs = 0; vbs < 2; vbs++) {
+        size_t n = 0;
+        start(vbs);
+        if (vbs) IS("Dim r, s, t\ns = String(16777216, \"x\")\nFunction whole\n whole = s\nEnd Function\nr = Len(s)", "r", "16777216");
+        else IS("var r, t, s = 'x', o; while (s.length < 16777216) s += s; o = { s: s }; function local(k) { var v = k; return typeof v; } r = s.length;", "r", "16777216");
+        void *room = VirtualAlloc(NULL, 8 << 20, MEM_RESERVE, PAGE_NOACCESS);   /* for the script itself, not for a copy of 32 MB */
+        for (size_t mb = 40; mb; mb /= 2)
+            while (n < sizeof held / sizeof *held && (held[n] = VirtualAlloc(NULL, mb << 20, MEM_RESERVE, PAGE_NOACCESS))) n++;
+        CHECK(n > 3 && n < sizeof held / sizeof *held, "%u pieces of memory", (unsigned)n);
+        CHECK(room && VirtualFree(room, 0, MEM_RELEASE), "room: %lu", GetLastError());
+        if (vbs) {
+            IS("On Error Resume Next\nt = s\nr = Err.Number\nErr.Clear\nt = whole\nr = r & \" \" & Err.Number\nErr.Clear\nt = missing\nr = r & \" \" & Err.Number\nOn Error GoTo 0", "r", "7 7 0");
+        } else {
+            IS(JS_ERROR("t = s;"), "r", "7");
+            IS(JS_ERROR("t = o.s;"), "r", "7");
+            IS(JS_ERROR("(function () { t = s; })();"), "r", "7");
+            IS(JS_ERROR("with (o) { t = s; }"), "r", "7");
+            IS(JS_ERROR("t = missing;"), "r", "5009");
+            IS("t = typeof o.missing;", "t", "undefined");
+        }
+        while (n) VirtualFree(held[--n], 0, MEM_RELEASE);
+        IS(vbs ? "t = s\nr = Len(t) & Len(whole)" : "t = s; r = '' + t.length + o.s.length;", "r", "1677721616777216");
+        stop();
+    }
+}
+
+static DWORD WINAPI depth(void *unused)   /* RSLM-14: the stack is the limit, not 256 calls and blocks */
+{
+    static const struct { const char *name; int n; } t[] = { { "cond", 600 }, { "block", 300 }, { "method", 600 }, { "try", 200 }, { "sub", 600 }, { "function", 300 } };
+    (void)unused; CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+        char code[512], want[16];
+        size_t k = 0; while (strcmp(shape[k].name, t[i].name)) k++;
+        start(shape[k].vbs);
+        IS(shape[k].vbs ? "Dim r" : "var r;", "0", "0");
+        IS(shape[k].code, "0", "0");
+        snprintf(code, sizeof code, shape[k].run, t[i].n); snprintf(want, sizeof want, "%d", t[i].n);
+        IS(code, "r", want);
+        stop();
+    }
+    CoUninitialize(); return 0;
+}
+
+/* SCRO-1 and its siblings: a property without arguments that gives a list, called with an index, asks the list */
+static void lists(void)
+{
+    static const struct { const char *file, *code, *out; } t[] = {
+        { "l1.vbs", "Dim f, d, s, i\nSet f = CreateObject(\"Scripting.FileSystemObject\")\nf.CreateFolder \"dir\"\nf.CreateFolder \"dir\\sub\"\nf.CreateTextFile(\"dir\\x.txt\").Close\nSet d = f.GetFolder(\"dir\")\nSet s = CreateObject(\"WScript.Shell\")\n"
+          "WScript.Echo WScript.Arguments(0) & \",\" & WScript.Arguments(1) & \",\" & WScript.Arguments.Item(1) & \",\" & WScript.Arguments.Count & \",\" & TypeName(WScript.Arguments(0))\n"
+          "WScript.Echo f.Drives(\"C:\").DriveLetter & d.Files(\"x.txt\").Name & d.SubFolders(\"sub\").Name & d.Files.Count & (s.SpecialFolders(\"Desktop\") = s.SpecialFolders.Item(\"Desktop\")) & TypeName(s.SpecialFolders(\"Desktop\"))\n"
+          "On Error Resume Next\ni = WScript.Arguments(2)\nWScript.Echo \"\" & (Err.Number <> 0)\nErr.Clear\nSet i = d.Files(\"none\")\nWScript.Echo Err.Number\n", "one,two 2,two 2,2,String\r\nCx.txtsub1TrueString\r\nTrue\r\n53\r\n" },
+        { "l2.js", "var f = new ActiveXObject('Scripting.FileSystemObject'), d = f.GetFolder('dir'), s = new ActiveXObject('WScript.Shell'), e;\n"
+          "WScript.Echo([WScript.Arguments(0), WScript.Arguments(1), WScript.Arguments.length, typeof WScript.Arguments].join());\n"
+          "WScript.Echo(f.Drives('C:').DriveLetter + d.Files('x.txt').Name + d.SubFolders('sub').Name + (s.SpecialFolders('Desktop') == s.SpecialFolders.Item('Desktop')) + typeof s.SpecialFolders('Desktop'));\n"
+          "try { WScript.Arguments(2); e = 'none'; } catch (x) { e = 'error'; } WScript.Echo(e);\n", "one,two 2,2,object\r\nCx.txtsubtruestring\r\nerror\r\n" } };
+    char dir[MAX_PATH], cmd[2 * MAX_PATH], out[1024];
+    GetTempPathA(sizeof dir, dir); SetCurrentDirectoryA(dir);
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+        FILE *f = fopen(t[i].file, "wb"); fputs(t[i].code, f); fclose(f);
+        snprintf(cmd, sizeof cmd, "cscript.exe //nologo %s one \"two 2\" 2>&1", t[i].file);
+        f = _popen(cmd, "rb"); CHECK(f != NULL, "%s does not start", cmd); if (!f) return;
+        size_t n = fread(out, 1, sizeof out - 1, f); out[n] = 0; int rc = _pclose(f);
+        CHECK(rc == 0 && !strcmp(out, t[i].out), "%s: exit code %d, \"%s\", not \"%s\"", t[i].file, rc, out, t[i].out);
+    }
+}
+
+/* LEAK-1: what only has itself is freed while the engine is open, what the program or the script has stays */
+static LONG probe_refs; static IDispatch *again; static int again_n;
+static ULONG WINAPI p_add(IDispatch *d) { (void)d; return ++probe_refs; }
+static ULONG WINAPI p_rel(IDispatch *d) { (void)d; return --probe_refs; }
+static HRESULT WINAPI p_qi(IDispatch *d, REFIID iid, void **out) { if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IDispatch)) { probe_refs++; *out = d; return S_OK; } *out = NULL; return E_NOINTERFACE; }
+static HRESULT call(IDispatch *fn, VARIANT *res)
+{
+    DISPPARAMS none = { 0 };
+    return IDispatch_Invoke(fn, DISPID_VALUE, &IID_NULL, 0, DISPATCH_METHOD, &none, res, NULL, NULL);
+}
+static HRESULT WINAPI p_names(IDispatch *d, REFIID iid, LPOLESTR *w, UINT n, LCID l, DISPID *id) { (void)d; (void)iid; (void)w; (void)n; (void)l; *id = DISPID_UNKNOWN; return DISP_E_UNKNOWNNAME; }
+static HRESULT WINAPI p_invoke(IDispatch *d, DISPID id, REFIID iid, LCID l, WORD fl, DISPPARAMS *p, VARIANT *r, EXCEPINFO *x, UINT *a)   /* the program calls the script from within a script */
+{
+    (void)d; (void)id; (void)iid; (void)l; (void)fl; (void)p; (void)x; (void)a;
+    for (int i = 0; again && i < again_n; i++) call(again, NULL);
+    if (r) { V_VT(r) = VT_I4; V_I4(r) = 1; } return S_OK;
+}
+static IDispatchVtbl probe_vtbl = { p_qi, p_add, p_rel, h_count, h_info, p_names, p_invoke };
+static IDispatch probe = { &probe_vtbl };
+static IDispatch *function(const WCHAR *name)
+{
+    IDispatch *all = NULL; VARIANT v; DISPPARAMS none = { 0 }; DISPID id; LPOLESTR w = (LPOLESTR)name; VariantInit(&v);
+    HRESULT hr = IActiveScript_GetScriptDispatch(engine, NULL, &all);
+    if (hr == S_OK) hr = IDispatch_GetIDsOfNames(all, &IID_NULL, &w, 1, 0, &id);
+    if (hr == S_OK) hr = IDispatch_Invoke(all, id, &IID_NULL, 0, DISPATCH_PROPERTYGET, &none, &v, NULL, NULL);
+    if (hr != S_OK || V_VT(&v) != VT_DISPATCH) { printf("FAIL %ls is no function: %08lx\n", name, (unsigned long)hr); exit(1); }
+    IDispatch_Release(all); return V_DISPATCH(&v);
+}
+static size_t memory_used(void) { PROCESS_MEMORY_COUNTERS_EX m = { sizeof m }; GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&m, sizeof m); return m.PrivateUsage; }
+#define LOOP "function work() { var all = arguments, o = { a: 1 }, p = { o: o }; o.p = p; return (function () { return o.a + 1; })(); }"
+static void cycles(void)
+{
+    VARIANT v, res; IDispatch *fn, *held; HRESULT hr; size_t was;
+    start(FALSE);
+    IS(LOOP " var kept = { n: 7 }; kept.self = kept; kept.get = function () { return this.self.n; };"
+       "function counter() { var n = 0, o = {}; o.o = o; return function () { o.o.o.n = ++n; return o.n; }; } var c2 = counter(); c2(); var none = 0;", "none", "0");
+    again = function(L"work");
+    /* the program's own references: a function with its variables, an object of the script in the program's hands only */
+    fn = function(L"counter"); hr = call(fn, &res); CHECK(hr == S_OK && V_VT(&res) == VT_DISPATCH, "counter: %08lx", (unsigned long)hr);
+    IDispatch_Release(fn); held = V_DISPATCH(&res); hr = call(held, &res); CHECK(hr == S_OK && V_I4(&res) == 1, "%08lx, %ld", (unsigned long)hr, V_I4(&res));
+    /* what two objects of a cycle have in common, a prototype */
+    IDispatch *proto = NULL;
+    IS("function family() { function F() {} F.prototype.p = 5; var a = new F(), b = new F(); a.s = b; b.s = a; return F.prototype; } none = 0;", "none", "0");
+    fn = function(L"family"); hr = call(fn, &res); CHECK(hr == S_OK && V_VT(&res) == VT_DISPATCH, "family: %08lx", (unsigned long)hr);
+    IDispatch_Release(fn); proto = V_DISPATCH(&res);
+    /* an object of the program in a cycle */
+    IS("function take(p) { var o = { p: p }; o.o = o; } none = 1;", "none", "1");
+    fn = function(L"take"); V_VT(&v) = VT_DISPATCH; V_DISPATCH(&v) = &probe;
+    DISPPARAMS one = { &v, NULL, 1, 0 };
+    hr = IDispatch_Invoke(fn, DISPID_VALUE, &IID_NULL, 0, DISPATCH_METHOD, &one, NULL, NULL, NULL);
+    CHECK(hr == S_OK && probe_refs == 1, "take: %08lx, %ld references", (unsigned long)hr, probe_refs);
+    for (int i = 0; i < 1000; i++) if ((hr = call(again, &res)) != S_OK || V_VT(&res) != VT_I4 || V_I4(&res) != 2) { CHECK(0, "call %d: %08lx, %ld", i, (unsigned long)hr, V_I4(&res)); break; }
+    was = memory_used();
+    for (int i = 0; i < 6000; i++) if ((hr = call(again, &res)) != S_OK || V_VT(&res) != VT_I4 || V_I4(&res) != 2) { CHECK(0, "call %d: %08lx, %ld", i, (unsigned long)hr, V_I4(&res)); break; }
+    was = memory_used() - was;
+    CHECK((SSIZE_T)was < 5 << 20, "6000 calls keep %ld KB", (long)((SSIZE_T)was / 1024));   /* (without a collection 36 MB, on i386 24 MB) */
+    CHECK(!probe_refs, "an object of the program in a cycle has %ld references", probe_refs);
+    V_VT(&v) = VT_DISPATCH; V_DISPATCH(&v) = proto;
+    IS("function p_of(o) { none = o.p; } none = 0;", "none", "0");
+    IDispatch *p_of = function(L"p_of"); hr = IDispatch_Invoke(p_of, DISPID_VALUE, &IID_NULL, 0, DISPATCH_METHOD, &one, NULL, NULL, NULL);
+    IS("none += 0;", "none", "5"); IDispatch_Release(p_of); IDispatch_Release(proto); V_DISPATCH(&v) = &probe;
+    hr = call(held, &res); CHECK(hr == S_OK && V_VT(&res) == VT_I4 && V_I4(&res) == 2, "the held function: %08lx, %ld", (unsigned long)hr, V_I4(&res));
+    IS("none = kept.get() + ' ' + kept.self.self.n + ' ' + c2() + ' ' + work();", "none", "7 7 2 2");
+    /* calls of the program within an evaluation: what stands on the script's side of it stays */
+    again_n = 1500;
+    hr = IDispatch_Invoke(fn, DISPID_VALUE, &IID_NULL, 0, DISPATCH_METHOD, &one, NULL, NULL, NULL);
+    IS("function within(p) { var a = [1, { b: 2 }]; a.push(a); return [{ c: 3 }, p(), a, (function () { var q = { q: 4 }; q.me = q; p(); return q; })()]; } none = 2;", "none", "2");
+    IDispatch *in = function(L"within");
+    hr = IDispatch_Invoke(in, DISPID_VALUE, &IID_NULL, 0, DISPATCH_METHOD, &one, &res, NULL, NULL);
+    CHECK(hr == S_OK && V_VT(&res) == VT_DISPATCH, "within: %08lx", (unsigned long)hr);
+    for (int i = 0; i < 1500; i++) call(again, NULL);
+    IS("function look(r) { none = r[0].c + r[2][1].b + r[2][2][2].length + r[3].me.me.q; }", "none", "2");
+    IDispatch *look = function(L"look"); one.rgvarg = &res;
+    hr = IDispatch_Invoke(look, DISPID_VALUE, &IID_NULL, 0, DISPATCH_METHOD, &one, NULL, NULL, NULL);
+    IS("none += 0;", "none", "12");
+    CHECK(hr == S_OK, "look: %08lx", (unsigned long)hr);
+    VariantClear(&res); IDispatch_Release(look); IDispatch_Release(in); IDispatch_Release(fn); IDispatch_Release(again); again = NULL;
+    stop();
+    CHECK(!probe_refs, "after the engine's end %ld references", probe_refs);
+    hr = call(held, &res); CHECK(FAILED(hr), "a function of a closed engine: %08lx", (unsigned long)hr);
+    IDispatch_Release(held);
+}
+static void cost_calls(int n)   /* the program calls a function that makes one, n times */
+{
+    VARIANT res; int sum = 0;
+    start(FALSE);
+    CHECK(run(LOOP) == S_OK, "the function"); again = function(L"work");
+    LARGE_INTEGER t0, t1, f; size_t was = memory_used(); QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < n; i++) if (call(again, &res) == S_OK) sum += V_I4(&res);
+    QueryPerformanceCounter(&t1); was = memory_used() - was;
+    CHECK(sum == 2 * n, "%d calls give %d", n, sum);
+    printf("%d calls: %ld ms, %ld KB more\n", n, (long)((t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart), (long)((SSIZE_T)was / 1024));
+    IDispatch_Release(again); again = NULL; stop();
 }
 
 /* RSLM-5: cscript //T:n and WScript.Timeout end a script that runs longer */
@@ -442,14 +645,23 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "place")) place();
     else if (!strcmp(mode, "recursion")) recursion();
     else if (!strcmp(mode, "memory")) memory();
+    else if (!strcmp(mode, "names")) names();
+    else if (!strcmp(mode, "cycles")) cycles();
+    else if (!strcmp(mode, "variable")) variable();
+    else if (!strcmp(mode, "lists")) lists();
+    else if (!strcmp(mode, "depth")) {
+        HANDLE t = CreateThread(NULL, 16 << 20, depth, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    }
     else if (!strcmp(mode, "timeout") && argc > 2) timeout(argv[2]);
     else if (!strcmp(mode, "levels")) {
         if (argc > 3) { only = argv[2]; only_n = atoi(argv[3]); }
         HANDLE t = CreateThread(NULL, 1 << 20, levels, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         WaitForSingleObject(t, INFINITE); CloseHandle(t);
     }
+    else if (!strcmp(mode, "cost") && argc > 3 && !strcmp(argv[2], "calls")) cost_calls(atoi(argv[3]));
     else if (!strcmp(mode, "cost") && argc > 3) cost(argv[2], atoi(argv[3]));
-    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | recursion | timeout js|vbs | cost put|get N");
+    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | recursion | timeout js|vbs | names | variable | depth | lists | cycles | cost put|get|calls N");
     CoUninitialize();
     if (!fails) printf("SCRIPT LIMITS %s OK\n", mode);
     return fails != 0;

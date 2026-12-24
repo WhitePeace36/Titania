@@ -19,12 +19,17 @@ NT(NTSTATUS, NtAlpcCreatePort, (HANDLE *, OBJECT_ATTRIBUTES *, void *));
 NT(NTSTATUS, NtAlpcConnectPort, (HANDLE *, UNICODE_STRING *, OBJECT_ATTRIBUTES *, void *, ULONG, PSID, void *, SIZE_T *, void *, void *, LARGE_INTEGER *));
 NT(NTSTATUS, NtCreateTransaction, (HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, GUID *, HANDLE, ULONG, ULONG, ULONG, LARGE_INTEGER *, UNICODE_STRING *));
 NT(NTSTATUS, NtOpenTransaction, (HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, GUID *, HANDLE));
-NT(NTSTATUS, NtCreatePartition, (HANDLE, HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, ULONG));
+#ifdef _WIN64
+#define PART_NODE(...) , __VA_ARGS__
+#else   /* x86 has four arguments (tests/conformance/windows-26100-i386-pops.tsv) */
+#define PART_NODE(...)
+#endif
+NT(NTSTATUS, NtCreatePartition, (HANDLE, HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES * PART_NODE(ULONG)));
 NT(NTSTATUS, NtOpenPartition, (HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *));
 NT(NTSTATUS, NtCreateWorkerFactory, (HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, HANDLE, HANDLE, void *, void *, ULONG, SIZE_T, SIZE_T));
 NT(NTSTATUS, NtCreateProcessStateChange, (HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, HANDLE, ULONG));
 NT(NTSTATUS, NtCreateThreadStateChange, (HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, HANDLE, ULONG));
-NT(NTSTATUS, NtCreateCpuPartition, (HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, ULONG));
+NT(NTSTATUS, NtCreateCpuPartition, (HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, ULONG, ULONG));
 NT(NTSTATUS, NtOpenCpuPartition, (HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *));
 NT(HANDLE, CreateTransaction, (SECURITY_ATTRIBUTES *, GUID *, DWORD, DWORD, DWORD, DWORD, WCHAR *));
 NT(HANDLE, OpenTransaction, (DWORD, GUID *));
@@ -225,7 +230,7 @@ static void others(void)
 {
     const WCHAR *n = L"\\BaseNamedObjects\\sdports-partition";
     HANDLE p = NULL, h = NULL;
-    NTSTATUS st = pNtCreatePartition(NULL, &p, 0x1F0003, oa(n, with(1 /* MEMORY_PARTITION_QUERY_ACCESS */)), 0);
+    NTSTATUS st = pNtCreatePartition(NULL, &p, 0x1F0003, oa(n, with(1 /* MEMORY_PARTITION_QUERY_ACCESS */)) PART_NODE(0));
     CHECK(!st && entries(p) == 4, "NtCreatePartition: %08lx, %d entries", (unsigned long)st, entries(p));
     st = pNtOpenPartition(&h, 2 /* MEMORY_PARTITION_MODIFY_ACCESS */, oa(n, NULL));
     CHECK(st == DENIED, "NtOpenPartition to change it: %08lx", (unsigned long)st);
@@ -234,7 +239,7 @@ static void others(void)
     CloseHandle(h); CloseHandle(p);
 
     n = L"\\BaseNamedObjects\\sdports-cpu-partition";
-    st = pNtCreateCpuPartition(&p, 0x1F0003, oa(n, with(1)), 0);
+    st = pNtCreateCpuPartition(&p, 0x1F0003, oa(n, with(1)), 0, 0);
     CHECK(!st && entries(p) == 4, "NtCreateCpuPartition: %08lx, %d entries", (unsigned long)st, entries(p));
     st = pNtOpenCpuPartition(&h, 2, oa(n, NULL));
     CHECK(st == DENIED, "NtOpenCpuPartition to change it: %08lx", (unsigned long)st);

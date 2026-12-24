@@ -112,7 +112,7 @@ typedef NTSTATUS (NTAPI *fn_NtOpenThread)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUT
 typedef NTSTATUS (NTAPI *fn_NtCreateWorkerFactory)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES_ *, HANDLE, HANDLE,
     void *, void *, ULONG, SIZE_T, SIZE_T);
 typedef NTSTATUS (NTAPI *fn_NtQueryInformationWorkerFactory)(HANDLE, ULONG, void *, ULONG, ULONG *);
-typedef NTSTATUS (NTAPI *fn_NtCreateCpuPartition)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES_ *, ULONG);
+typedef NTSTATUS (NTAPI *fn_NtCreateCpuPartition)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES_ *, ULONG, ULONG);
 typedef NTSTATUS (NTAPI *fn_NtOpenCpuPartition)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES_ *);
 typedef NTSTATUS (NTAPI *fn_NtQueryInformationCpuPartition)(HANDLE, ULONG, void *, ULONG, ULONG *);
 typedef NTSTATUS (NTAPI *fn_NtCreateTimer2)(HANDLE *, void *, OBJECT_ATTRIBUTES_ *, ULONG, ACCESS_MASK);
@@ -892,7 +892,7 @@ static void test_nt_access_siblings(void)
         init_us(&us, name);
         init_oa(&oa, &us, OBJ_CASE_INSENSITIVE_, NULL, NULL);
         HANDLE hcp = NULL, hopen = NULL;
-        NTSTATUS st = pNtCreateCpuPartition(&hcp, 0, &oa, 0);
+        NTSTATUS st = pNtCreateCpuPartition(&hcp, 0, &oa, 0, 0);
         CHECK(st == STATUS_SUCCESS && hcp != NULL, "NtCreateCpuPartition(0) st=0x%08lx", (unsigned long)st);
         if (hcp) {
             ULONG64 aff = 0;

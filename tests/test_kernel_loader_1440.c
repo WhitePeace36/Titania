@@ -190,11 +190,13 @@ static __attribute__((noinline)) void test_module_lists(void)
 
 /* ---- waitable timers' completion routines (sweep114) ---- */
 static volatile LONG g_calls, g_args;
-static LONGLONG g_when[4];
+static LONGLONG g_when[8];
+static DWORD g_stays;   /* the first routine takes so long, ms */
 static VOID CALLBACK timer_apc(void *arg, DWORD lo, DWORD hi)
 {
     LONG n = g_calls++;
-    if (n < 4) g_when[n] = ((LONGLONG)hi << 32) | lo;
+    if (n < 8) g_when[n] = ((LONGLONG)hi << 32) | lo;
+    if (!n && g_stays) Sleep(g_stays);
     g_args = g_args * 10 + (LONG)(LONG_PTR)arg;
 }
 static LONGLONG now_ft(void) { FILETIME f; GetSystemTimePreciseAsFileTime(&f); return ((LONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime; }
@@ -203,14 +205,14 @@ static __attribute__((noinline)) void test_timers(void)
     NT(NTSTATUS, NtSetTimer, (HANDLE, LARGE_INTEGER *, void *, void *, BOOLEAN, LONG, BOOLEAN *));
     NT(NTSTATUS, NtCancelTimer, (HANDLE, BOOLEAN *));
     NT(NTSTATUS, NtQueryTimer, (HANDLE, int, void *, ULONG, ULONG *));
-    static const char *const cn[] = { "periodic", "due", "cancel", "set again, other argument", "set again, no routine", "close", "cancel, not due", "manual reset", "set again, far", "periodic, cancel", "two timers" };
-    for (int nt = 0; nt < 2; nt++) for (int c = 0; c < 11; c++) {
+    static const char *const cn[] = { "periodic", "due", "cancel", "set again, other argument", "set again, no routine", "close", "cancel, not due", "manual reset", "set again, far", "periodic, cancel", "two timers", "periodic, a slow routine" };
+    for (int nt = 0; nt < 2; nt++) for (int c = 0; c < 12; c++) {
         LARGE_INTEGER due = { .QuadPart = c == 6 ? -36000000000ll : -50000 }, far_ = { .QuadPart = -36000000000ll };
-        LONG period = c == 0 || c == 9 ? 5 : 0;
+        LONG period = c == 0 || c == 9 || c == 11 ? 5 : 0;
         BOOLEAN prev = 0x55, state = 0x55;
         HANDLE t = CreateWaitableTimerW(NULL, c == 7, NULL), t2 = NULL;
         LONGLONG first_seen = 0;
-        g_calls = 0; g_args = 0;
+        g_calls = 0; g_args = 0; g_stays = c == 11 ? 40 : 0;
 #define SET(h, d, fn, a, p) (nt ? !NtSetTimer(h, d, (void *)(fn), (void *)(a), FALSE, p, &prev) : SetWaitableTimer(h, d, p, fn, (void *)(a), FALSE))
 #define DUE(h) do { struct { LARGE_INTEGER left; BOOLEAN on; } q = { 0 }; while (!q.on) { Sleep(5); NtQueryTimer(h, 0, &q, sizeof q, NULL); } } while (0)
         CHECK(SET(t, &due, timer_apc, 1, period) && (!nt || prev == 0), "%s: %d", cn[c], prev);
@@ -222,13 +224,20 @@ static __attribute__((noinline)) void test_timers(void)
         if (c == 4) CHECK(SET(t, &far_, (PTIMERAPCROUTINE)NULL, 0, 0) && (!nt || prev == 1), "%s: %d", cn[c], prev);
         if (c == 8) CHECK(SET(t, &far_, timer_apc, 8, 0) && (!nt || prev == 1), "%s: %d", cn[c], prev);
         if (c == 5) { CHECK(CloseHandle(t), "%s", cn[c]); t = NULL; }
-        int want = c == 10 ? 2 : c == 0 || c == 1 || c == 5 || c == 7;
-        if (c != 3) {   /* (3 can be due again by now) */
+        int want = c == 10 ? 2 : c == 1 || c == 5 || c == 7;
+        if (c == 0 || c == 11) {   /* one routine for all expiries so far. An expiry while it runs is delivered by the same SleepEx (POOL-4) */
+            FILETIME s; GetSystemTimeAsFileTime(&s);
+            const LONGLONG before = ((LONGLONG)s.dwHighDateTime << 32) | s.dwLowDateTime;
+            const DWORD w = SleepEx(0, TRUE);
+            const LONG n = g_calls;
+            CHECK(n >= 1 && w == WAIT_IO_COMPLETION, "%d %s: %ld calls, %lx", nt, cn[c], n, w);
+            for (LONG i = 1; i < n && i < 8; i++) CHECK(g_when[i] >= before && g_when[i] > g_when[i - 1], "%d %s: call %ld of %ld is for an expiry before the wait", nt, cn[c], i, n);
+            CHECK(g_when[0] <= first_seen, "%d %s: the time of the first expiry", nt, cn[c]);
+            CHECK(SleepEx(INFINITE, TRUE) == WAIT_IO_COMPLETION && g_calls > n && (n > 7 || g_when[n] > g_when[n - 1]), "%d %s: the next one, %ld after %ld", nt, cn[c], g_calls, n);
+        } else if (c != 3) {   /* (3 can be due again by now) */
             DWORD w = SleepEx(0, TRUE);
             CHECK(g_calls == want && w == (want ? WAIT_IO_COMPLETION : 0), "%d %s: %ld calls, %lx", nt, cn[c], g_calls, w);
         }
-        if (c == 0) CHECK(g_when[0] <= first_seen, "%d periodic: the time of the first expiry", nt);
-        if (c == 0) CHECK(SleepEx(INFINITE, TRUE) == WAIT_IO_COMPLETION && g_calls == 2 && g_when[1] > g_when[0], "%d periodic: the next one, %ld", nt, g_calls);
         if (c == 3) CHECK(SleepEx(INFINITE, TRUE) == WAIT_IO_COMPLETION && g_calls == 1 && g_args == 7, "%d %s: %ld calls, argument %ld", nt, cn[c], g_calls, g_args);
         if (t) { CancelWaitableTimer(t); CloseHandle(t); }
         if (t2) CloseHandle(t2);

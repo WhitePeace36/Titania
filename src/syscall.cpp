@@ -349,7 +349,7 @@ static int w32_index(const char *name)
 }
 /* win32u's export of a call without a builtin: on x86-64 GetProcAddress/imports/directory give its stub when
  * stubs are on, these only when stubs are off; on i386 stdcall thunks indexed by known arity (0..17) pop 4*n bytes
- * (unknown arity -1 pops 0), returning 0 or STATUS_NOT_IMPLEMENTED according to family (review 271 H1, M1). */
+ * (arity -1, a call that Windows 11 does not have, pops 0), returning 0 or STATUS_NOT_IMPLEMENTED according to family (review 271 H1, M1). */
 #ifdef __x86_64__
 static WINAPI ULONG_PTR tt_w32_unimpl_zero(void) { return 0; }
 static WINAPI ULONG_PTR tt_w32_unimpl_ntstatus(void) { return (ULONG)ST_NOT_IMPLEMENTED; }
@@ -764,7 +764,7 @@ __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_top __attr
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_scratch __attribute__((tls_model("local-exec")));
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_cur __attribute__((tls_model("local-exec")));
 static __thread int tt_sys_fiber_parked;
-extern char tt_sud_nt_entry[], tt_sud_nt_entry_end[], tt_sud_host_entry[], tt_sud_host_entry_end[], tt_sud_host_syscall[], tt_sud_host_block[],
+extern char tt_sud_nt_entry[], tt_sud_nt_leave[], tt_sud_nt_entry_end[], tt_sud_host_entry[], tt_sud_host_entry_end[], tt_sud_host_syscall[], tt_sud_host_block[],
     tt_sud_host_popped[], tt_sud_host_entry32[], tt_sud_host_entry32_end[], tt_sud_host_int80[], tt_sud_host_block32[],
     tt_sud_step_jmp1[], tt_sud_step_jmp2[];
 }
@@ -938,6 +938,7 @@ __asm__(".pushsection .text\n"
         "    movaps -0x58(%rbp), %xmm5\n"
         "    movq -0x40(%rbp), %rdx\n"           /* pre-syscall tt_instr_callback */
         "    movq 24(%rbp), %r11\n"              /* guest RFLAGS */
+        "tt_sud_nt_leave:\n"                     /* (from here on no thread is stopped: tt_sud_leaving) */
         "    movq %rbp, %rsp\n"
         "    popq %rbp\n"
         "    .cfi_def_cfa %rsp, 16\n"
@@ -1015,7 +1016,7 @@ __asm__(".pushsection .text\n"
         "tt_sud_step_jmp2:\n"
         "    jmp *%rcx\n"
         "    .cfi_endproc\n"
-        ".globl tt_sud_nt_entry_end\n.hidden tt_sud_nt_entry_end\n"
+        ".globl tt_sud_nt_entry_end\n.hidden tt_sud_nt_entry_end\n.globl tt_sud_nt_leave\n.hidden tt_sud_nt_leave\n"
         "tt_sud_nt_entry_end:\n"
         ".size tt_sud_nt_entry, .-tt_sud_nt_entry\n"
         /* host code's own system call, again, with the selector at ALLOW from tt_sud_host_syscall up to
@@ -1486,6 +1487,9 @@ __attribute__((visibility("default"), noinline, noclone)) sighandler_t sigset(in
 /* For SuspendThread's stop (process.cpp pc_no_stop) on the calling thread: 0 not in the host entries; 1 on their
  * system call (about to make it, put back on it to restart it, or just returned from it), *caller the host code
  * that made it; 2 anywhere else in them (a few instructions: ask again). */
+/* the last instructions of tt_sud_nt_entry: they may have read the address the program goes on at (SuspendThread's stop would put
+ * tt_pe_ret_tramp in its place in vain) */
+bool tt_sud_leaving(uintptr_t pc) { return in_span(pc, tt_sud_nt_leave, tt_sud_nt_entry_end); }
 int tt_syscall_host_entry_pc(uintptr_t pc, uintptr_t *caller)
 {
     if (in_span(pc, tt_sud_host_entry, tt_sud_host_entry_end)) {
