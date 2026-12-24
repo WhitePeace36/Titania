@@ -2565,6 +2565,7 @@ struct find_meta {
     std::string full_path;
     tt_btime birth{};
     ULONG tag = 0;
+    DWORD err = 0;   /* nothing found: why, 0 at the end of the list */
     bool is_pipe = false;
 };
 struct find_pipe_item { std::string name; uint32_t cur_inst; };
@@ -2636,18 +2637,20 @@ struct find_list {
     DIR *dir = nullptr;                /* not read yet: "." and ".." come first and may be all the program wants */
     std::vector<std::string> names;
     size_t pos = 0;
+    DWORD err = 0;                     /* the error that broke off the reading: told behind the names (bug: told as the end) */
     ~find_list() { if (dir) closedir(dir); }
 };
 static void find_read(const tt_object *o, find_list &l)
 {
     const char *path = o->u.find.dirpath, *mask = o->u.find.pattern, *tail = mask + strlen(mask);
     while (tail > mask && !strchr("*?<>\"", tail[-1])) tail--;
-    while (struct dirent *e = readdir(l.dir)) {
+    while (struct dirent *e = (errno = 0, readdir(l.dir))) {
         const char *n = e->d_name;
         if (n[0] == '.' && (!n[1] || (n[1] == '.' && !n[2]))) continue;
         if (other_name(mask, tail, n) || !find_match_dos(path, mask, n) || tt_dir_hides(path, e)) continue;
         if (!strchr(n, '\\')) l.names.push_back(n);   /* no Windows path names it: "..\\.." would lead a program's delete elsewhere */
     }
+    l.err = tt_errno_to_win(errno);
     closedir(l.dir);
     l.dir = nullptr;
     tt_dir_sort(l.names);
@@ -2696,7 +2699,7 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st, find_
         {
             tt::ScopedLock lk(l->lock);
             if (l->pos == l->names.size() && l->dir) { l->names.clear(); l->pos = 0; find_read(o, *l); }
-            if (l->pos == l->names.size()) return false;
+            if (l->pos == l->names.size()) { m.err = l->err; return false; }
             next = std::move(l->names[l->pos++]);
         }
         if (find_entry(o, next, name, n, st, m)) return true;
@@ -2930,7 +2933,7 @@ static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
             if (__atomic_fetch_add(&fff_e, 1, __ATOMIC_RELAXED) < 2000)
                 tt_log("FindFirstFileA(%s) no match (dir=%s pat=%s)\n", (const char *)u8pat, o->u.find.dirpath ? o->u.find.dirpath : "(null)", o->u.find.pattern ? o->u.find.pattern : "(null)");
         }
-        tt_set_last_error(find_none_error(o.get()));
+        tt_set_last_error(fm.err ? fm.err : find_none_error(o.get()));
         return INVALID_HANDLE_VALUE;
     }
     fill_find_a(fd, name, &st, fm);
@@ -2976,7 +2979,7 @@ static HANDLE find_first_file_w(LPCWSTR pat, WIN32_FIND_DATAW *fd, const void *c
         return INVALID_HANDLE_VALUE;
     }
     if (!find_next(o.get(), name, sizeof name, &st, fm)) {
-        DWORD err = find_none_error(o.get());
+        DWORD err = fm.err ? fm.err : find_none_error(o.get());
         if (__builtin_expect(tt_syscall_record, 0)) {
             extern WINAPI void tt_diag_note_activity(const char *kind, const char *path, DWORD access, DWORD disp, uint32_t status);
             if (tt_debug >= 1) tt_diag_note_activity("find-err", u8pat.c_str(), 0, 0, (uint32_t)err);
@@ -3023,7 +3026,7 @@ static WINAPI BOOL tt_FindNextFileA(HANDLE h, WIN32_FIND_DATAA *fd)
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     char name[NAME_MAX + 1]; struct stat st; find_meta fm;
     bool ok = find_next(o.get(), name, sizeof name, &st, fm);
-    if (!ok) { tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
+    if (!ok) { tt_set_last_error(fm.err ? fm.err : ERROR_NO_MORE_FILES); return FALSE; }
     fill_find_a(fd, name, &st, fm);
     return TRUE;
 }
@@ -3034,7 +3037,7 @@ static WINAPI BOOL tt_FindNextFileW(HANDLE h, WIN32_FIND_DATAW *fd)
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     char name[NAME_MAX + 1]; struct stat st; find_meta fm;
     bool ok = find_next(o.get(), name, sizeof name, &st, fm);
-    if (!ok) { tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
+    if (!ok) { tt_set_last_error(fm.err ? fm.err : ERROR_NO_MORE_FILES); return FALSE; }
     fill_find_w(fd, name, &st, fm);
     return TRUE;
 }

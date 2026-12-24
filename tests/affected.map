@@ -10580,3 +10580,7 @@ src/process_suspend.cpp        ^test_wake_order_1440\b
 tests/test_wake_order_1440.c   ^test_wake_order_1440\b
 src/kernel32_vm.cpp            ^test_conf_b_1440 stack\b
 tests/test_conf_b_1440.c       ^test_conf_b_1440\b
+src/file_path.cpp              ^test_lists_1440\b
+tests/test_lists_1440.c        ^test_lists_1440\b
+tests/lists.sh                 ^test_lists_1440\b
+tests/list_faults.c            ^test_lists_1440\b
