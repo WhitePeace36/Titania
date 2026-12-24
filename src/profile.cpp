@@ -24,6 +24,7 @@
 #include "file_internal.h"
 #include "nls.h"
 #include "codepage.h"
+#include "timezones.h"
 #include "util/file_save.h"
 #include "util/rwlock.h"
 #include "util/str_conv.h"
@@ -36,6 +37,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+uint64_t tt_reg_generation(void);   /* src/registry.cpp: moves with every write to the registry */
 
 typedef std::u16string ws;
 
@@ -727,12 +730,27 @@ ws ini_basename(const ws &file)
     size_t p = file.find_last_of(u"\\/");
     return p == ws::npos ? file : file.substr(p + 1);
 }
+/* the names without a mapping while the registry was at this change (below ini_rwlock): it is not opened for every read of a file */
+std::unordered_set<ws> ini_unmapped;
+uint64_t ini_unmapped_gen = 0;
 bool open_ini_map(const ws &file, RegKey &out)
 {
     ws base = ini_basename(file);
     if (base.empty()) return false;
+    const uint64_t gen = tt_reg_generation();   /* before the look */
+    {
+        tt::ScopedRdLock rd(ini_rwlock);
+        if (ini_unmapped_gen == gen && ini_unmapped.count(base)) return false;
+    }
     ws path = u"Software\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\" + base;
-    return reg_open(HKLM_, path, K_READ | K_WOW64_64, out) == 0;
+    LONG e = reg_open(HKLM_, path, K_READ | K_WOW64_64, out);
+    if (e == ERROR_FILE_NOT_FOUND && tt_reg_zone_page()) {   /* (without the shared page changes of other processes do not move gen) */
+        tt::ScopedWrLock wr(ini_rwlock);
+        if (ini_unmapped_gen != gen || ini_unmapped.size() >= INI_CACHE_MAX) ini_unmapped.clear();
+        ini_unmapped_gen = gen;
+        ini_unmapped.insert(std::move(base));
+    }
+    return e == 0;
 }
 /* Resolve mapping for (file, sec, key). Returns true if mapped to registry. */
 bool resolve_map(HKEY mk, const ws &sec, const ws *key, IniMapTarget &out, bool *is_subkey_sec = nullptr)
