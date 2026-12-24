@@ -37,6 +37,7 @@ static volatile LONG fails;
 static int (WINAPI *queued)(HANDLE);   /* TITANIA_TEST_HOOKS: wait-list entries of a thread */
 static LONGLONG (WINAPI *hook)(int, DWORD);
 static HANDLE obj, never;
+static HANDLE named(const char *what, BOOL manual);
 static NTSTATUS (WINAPI *query_system)(ULONG, void *, ULONG, ULONG *), (WINAPI *query_thread)(HANDLE, ULONG, void *, ULONG, ULONG *);
 
 static HANDLE start(LPTHREAD_START_ROUTINE f, void *arg)
@@ -117,8 +118,79 @@ static void taken_out(void)
     spins_end = 1;
     CHECK(ended_with(t) == 0x78, "it ends");
 }
+/* Suspended in its sleep, the sleep has ended meanwhile: it is in the stop handler and has to answer whoever stops it once more
+ * (SDR2-1: nobody woke it for that). Each in a process of its own, which hangs or not */
+enum { AGAIN, TERMINATED, PROCESS_ENDS, OTHER_ONE_SHOWN, PROCESS_SUSPENDED, DEBUGGER, STOPS };
+static const char *const stop_name[] = { "a second SuspendThread", "TerminateThread", "ExitProcess", "GetThreadContext of another one, then a second SuspendThread",
+    "NtSuspendProcess", "a debugger's freeze" };
+static DWORD WINAPI limited_150(void *p) { return WaitForSingleObject((HANDLE)p, 150); }
+static int stopped_child(int how)
+{
+    static __attribute__((aligned(16))) CONTEXT c;
+    HANDLE a = start(limited_150, never), b = NULL;
+    CHECK(asleep(a, NULL) && SuspendThread(a) == 0, "suspend");
+    if (how == OTHER_ONE_SHOWN) {
+        obj = CreateEventA(NULL, TRUE, FALSE, NULL);
+        b = start(parked, obj);
+        CHECK(asleep(b, NULL) && SuspendThread(b) == 0, "suspend");
+        c.ContextFlags = CONTEXT_CONTROL;
+        CHECK(GetThreadContext(a, &c), "error %lu", GetLastError());
+    }
+    Sleep(200);
+    switch (how) {
+    case AGAIN: CHECK(SuspendThread(a) == 1 && ResumeThread(a) == 2, "the counts"); break;
+    case TERMINATED: CHECK(TerminateThread(a, 0x55) && ended_with(a) == 0x55, "TerminateThread"); return fails != 0;
+    case PROCESS_ENDS: ExitProcess(fails != 0);
+    case OTHER_ONE_SHOWN:
+        CHECK(SuspendThread(b) == 1 && ResumeThread(b) == 2 && ResumeThread(b) == 1 && SetEvent(obj) && ended_with(b) == WAIT_OBJECT_0, "the other thread");
+        break;
+    case PROCESS_SUSPENDED: SetEvent(named("s-ready", FALSE)); CHECK(WaitForSingleObject(named("s-go", FALSE), LONG_MS) == WAIT_OBJECT_0, "go"); break;
+    default: OutputDebugStringA("stopped"); break;
+    }
+    CHECK(ResumeThread(a) == 1 && ended_with(a) == WAIT_TIMEOUT, "it goes on");
+    return fails != 0;
+}
+static DWORD WINAPI suspends_process(void *process)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    NTSTATUS (WINAPI *stop_it)(HANDLE) = (void *)GetProcAddress(nt, "NtSuspendProcess"), (WINAPI *go_on)(HANDLE) = (void *)GetProcAddress(nt, "NtResumeProcess");
+    CHECK(!stop_it(process) && !go_on(process), "NtSuspendProcess, NtResumeProcess");
+    SetEvent(named("s-go", FALSE));
+    return 0;
+}
+static void stopped_again(void)
+{
+    enum { LIMIT = 4000 };   /* (they take 0.4 s; the watchdog of a process that cannot end: 5 s) */
+    HANDLE ready = named("s-ready", FALSE), go = named("s-go", FALSE);
+    for (int how = 0; how < STOPS; how++) {
+        char cmd[MAX_PATH + 32];
+        STARTUPINFOA si = { .cb = sizeof si };
+        PROCESS_INFORMATION pi;
+        DEBUG_EVENT ev;
+        DWORD code = 99, t0 = GetTickCount(), past;
+        HANDLE s = NULL;
+        snprintf(cmd, sizeof cmd, "\"%s\" stopped-child %d", _pgmptr, how);
+        if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, how == DEBUGGER ? DEBUG_ONLY_THIS_PROCESS : 0, NULL, NULL, &si, &pi)) { CHECK(0, "CreateProcess: error %lu", GetLastError()); return; }
+        if (how == PROCESS_SUSPENDED && WaitForSingleObject(ready, LIMIT) == WAIT_OBJECT_0) s = start(suspends_process, pi.hProcess);
+        for (BOOL over = how != DEBUGGER; !over && GetTickCount() - t0 < LIMIT; ) {
+            if (!WaitForDebugEvent(&ev, 50)) continue;
+            over = ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT;
+            if (ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT) CloseHandle(ev.u.CreateProcessInfo.hFile);
+            if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT) CloseHandle(ev.u.LoadDll.hFile);
+            ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
+        }
+        past = GetTickCount() - t0;
+        CHECK(WaitForSingleObject(pi.hProcess, past < LIMIT ? LIMIT - past : 0) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && !code,
+              "%s of a thread whose wait ended while it was suspended: %s", stop_name[how], code == 99 ? "hangs" : "wrong");
+        if (code) TerminateProcess(pi.hProcess, 1);
+        if (s) { WaitForSingleObject(s, LONG_MS); CloseHandle(s); }
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    CloseHandle(ready); CloseHandle(go);
+}
 static void group_asleep(void)
 {
+    stopped_again();
     static HANDLE th[PARKED];
     static unsigned long before[PARKED], after[PARKED];
     HANDLE go = CreateEventA(NULL, TRUE, FALSE, NULL);
@@ -334,6 +406,7 @@ static void group_pulse(void)
 
 /* ---------------------------------------------------------------- pulses: q1440.pulse.{named,inherited}.*.3_waiters, x64 = x86 */
 static const char *const pulse_way[] = { "PulseEvent", "NtPulseEvent", "PulseEvent twice" };
+enum { BOTH = 10 };
 static DWORD WINAPI pulsed(void *e) { return WaitForSingleObject((HANDLE)e, INFINITE); }
 /* three threads of this process wait, the other one pulses: a manual event releases all, an automatic one a thread for each pulse */
 static int pulses_child(HANDLE inh_manual, HANDLE inh_auto)
@@ -355,10 +428,28 @@ static int pulses_child(HANDLE inh_manual, HANDLE inh_auto)
         for (int i = 0; i < 3; i++) { while (WaitForSingleObject(t[i], 5) == WAIT_TIMEOUT) SetEvent(e); CloseHandle(t[i]); }
         ResetEvent(e);
     }
+    /* SDR2-2: this process pulses right after the other one, before it has looked at that pulse: two pulses, two threads */
+    volatile LONG *turn = MapViewOfFile(CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, "titania-pulses-turn-1440"), FILE_MAP_WRITE, 0, 0, 0);
+    for (int n = 1; n <= BOTH; n++) {
+        HANDLE t[3];
+        int back = 0;
+        for (int i = 0; i < 3; i++) { t[i] = start(pulsed, ev[1]); if (!asleep(t[i], NULL)) { printf("FAIL: a waiter does not sleep\n"); return 1; } }
+        SetEvent(ready);
+        for (DWORD t0 = GetTickCount(); *turn != n; ) { YieldProcessor(); if (GetTickCount() - t0 > LONG_MS) { printf("FAIL: no pulse\n"); return 1; } }
+        PulseEvent(ev[1]);
+        for (DWORD t0 = GetTickCount(); back < 2 && GetTickCount() - t0 < 300; Sleep(1))
+            for (int i = back = 0; i < 3; i++) back += WaitForSingleObject(t[i], 0) == WAIT_OBJECT_0;
+        Sleep(10);
+        for (int i = back = 0; i < 3; i++) back += WaitForSingleObject(t[i], 0) == WAIT_OBJECT_0;
+        CHECK(back == 2, "two processes pulse an automatic event: %d of 3 released", back);
+        for (int i = 0; i < 3; i++) { while (WaitForSingleObject(t[i], 5) == WAIT_TIMEOUT) SetEvent(ev[1]); CloseHandle(t[i]); }
+        ResetEvent(ev[1]);
+    }
     return fails != 0;
 }
 static void group_pulses(void)
 {
+    volatile LONG *turn = MapViewOfFile(CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, "titania-pulses-turn-1440"), FILE_MAP_WRITE, 0, 0, 0);
     SECURITY_ATTRIBUTES inherit = { sizeof inherit, NULL, TRUE };
     char cmd[MAX_PATH + 64];
     STARTUPINFOA si = { .cb = sizeof si };
@@ -378,6 +469,7 @@ static void group_pulses(void)
         else for (int i = 0; i <= c % 3 / 2; i++) CHECK(PulseEvent(ev[c / 3]), "PulseEvent: error %lu", GetLastError());
         SetEvent(done);
     }
+    for (int n = 1; n <= BOTH && !WaitForMultipleObjects(2, w, FALSE, LONG_MS); n++) { PulseEvent(ev[1]); *turn = n; }
     CHECK(WaitForSingleObject(pi.hProcess, LONG_MS) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && !code, "the other process: %lu", code);
     if (fails) TerminateProcess(pi.hProcess, 1);
 }
@@ -521,6 +613,7 @@ int main(int argc, char **argv)
     query_thread = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
     never = CreateEventA(NULL, TRUE, FALSE, NULL);
     if (!queued || !hook) { printf("FAIL: no test hooks\n"); return 1; }
+    if (!strcmp(g, "stopped-child") && argc > 2) return stopped_child(atoi(argv[2]));
     if (!strcmp(g, "pulse-child")) return pulse_child();
     if (!strcmp(g, "pulses-child") && argc > 3) return pulses_child((HANDLE)(ULONG_PTR)strtoull(argv[2], NULL, 10), (HANDLE)(ULONG_PTR)strtoull(argv[3], NULL, 10));
     if (!strcmp(g, "asleep")) group_asleep();

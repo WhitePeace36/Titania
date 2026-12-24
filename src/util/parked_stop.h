@@ -4,7 +4,7 @@
  * the other: it had the word back before the suspender's compare-and-swap (then it is stopped by a signal as any running
  * thread), or it finds TT_SLEEP_STOPPED, whatever woke it, and stops itself before anything of the program runs.
  * (A new context can take it out of the sleep as well: the stop handler clears the word then.)
- * Only a wait that keeps to this may sleep with TT_SLEEP_STOPPABLE; the others use TT_SLEEP. Wakers only ask for "not 0". */
+ * Only a wait that keeps to this may sleep with TT_SLEEP_STOPPABLE; the others, and one inside a no-suspend region, use TT_SLEEP. Wakers only ask for "not 0". */
 #pragma once
 #include <stdint.h>
 

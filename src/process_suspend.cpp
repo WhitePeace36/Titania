@@ -2120,6 +2120,7 @@ bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen)
         if (!a) return false;
         asleep_drop(a);   /* stopped in its sleep: whoever stops it once more may want it in the handler (TerminateThread, ExitProcess) */
         *gen = __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
+        futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);   /* in the handler already, as its sleep has ended or another one's registers were asked for: it acks again (SDR2-1: it hung) */
         return true;
     }
 #if !TT_64

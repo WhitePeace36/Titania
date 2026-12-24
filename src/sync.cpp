@@ -2394,6 +2394,7 @@ WINAPI TT_NOSP tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out
 static WINAPI __attribute__((noinline)) bool event_op_shared_locked(tt_object *o, int op)
 {
     ms_page_lock(o);
+    if (op == 2 && o->wait_head) pulses_look(o);   /* another process' pulse first, which the relay thread has not looked at yet (SDR2-2) */
     bool prev = tt_evs(o)->signaled;
     __atomic_store_n(&tt_evs(o)->signaled, op != 1, __ATOMIC_RELAXED);
     if (op != 1 && o->wait_head) wake_locked(o);
@@ -3001,11 +3002,12 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                     slice = true;
                 }
             }
-            __atomic_exchange_n(&me->wake_sleeping, (uint32_t)TT_SLEEP_STOPPABLE, __ATOMIC_SEQ_CST);
+            const uint32_t sleep = __builtin_expect(tt_nosuspend != 0, 0) ? TT_SLEEP : TT_SLEEP_STOPPABLE;   /* (in a region it has a lock to give back first) */
+            __atomic_exchange_n(&me->wake_sleeping, sleep, __ATOMIC_SEQ_CST);
             int r = 0;
             if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING && __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
                 r = pabs ? ms_futex_wait_abs(&me->wake_seq, seq, pabs) : ms_futex_wait(&me->wake_seq, seq, NULL);
-            if (uint32_t was = __atomic_exchange_n(&me->wake_sleeping, 0, __ATOMIC_SEQ_CST); __builtin_expect(was != TT_SLEEP_STOPPABLE, 0)) sleep_stopped(was);
+            if (uint32_t was = __atomic_exchange_n(&me->wake_sleeping, 0, __ATOMIC_SEQ_CST); __builtin_expect(was != sleep, 0)) sleep_stopped(was);
             if (has_timeout && !slice && r != 0 && ms_errno() == ETIMEDOUT && wait_deadline_expired(&dl, true)) timed_out = true;
             if (slice && (poll & POLL_TIMER)) {
                 timer_due = timers_look(objs, count, stops);   /* (hands a due one to its waiters, this wait too) */
