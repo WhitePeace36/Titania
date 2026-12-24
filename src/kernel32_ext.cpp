@@ -3098,7 +3098,7 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
     if (done && !tt_mem_writable(done, sizeof(*done))) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     if (done) *done = 0;   /* also when the handle or its rights fail (NtReadVirtualMemory, Win11) */
     pid_t pid = 0; int pidfd = -1;
-    NTSTATUS st = tt_vm_target_nt(p, 0x10 /* PROCESS_VM_READ */, &pid);
+    NTSTATUS st = p == (HANDLE)(LONG_PTR)-1 ? 0 : tt_vm_target_nt(p, 0x10 /* PROCESS_VM_READ */, &pid);
     if (st == (NTSTATUS)0xC000010Au /* STATUS_PROCESS_IS_TERMINATING */) {
         if (done) *done = 0;
         if (!n) return TRUE;
@@ -3124,10 +3124,17 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
         if (tt_ReadProcessMemory(p, addr, buf, 0x7FFE1000u - (uintptr_t)addr, done)) tt_set_last_nt_error((NTSTATUS)0x8000000D);
         return FALSE;
     }
-    if (n > ~(uintptr_t)0 - (uintptr_t)addr || n > ~(uintptr_t)0 - (uintptr_t)buf) {
+    if (n > ~(uintptr_t)0 - (uintptr_t)addr) {
         if (done) *done = 0;
         tt_set_last_nt_error((NTSTATUS)0x8000000D);
         return FALSE;
+    }
+    if (!TT_64 && __builtin_expect(past(buf), 0)) {   /* above a 32-bit program's limit lies the runtime's own memory, its stack too: as if nothing were there */
+        if ((uintptr_t)buf > max) buf = nullptr;
+        else {
+            if (tt_ReadProcessMemory(p, addr, buf, max - (uintptr_t)buf + 1, done)) tt_set_last_nt_error((NTSTATUS)0x8000000D);
+            return FALSE;
+        }
     }
     /* KUSER_SHARED_DATA is one page for all processes on Windows. Here it is ours that is read: a service host's has no
      * running clock (kuser.cpp tt_kuser_stop) */
@@ -3360,7 +3367,7 @@ static size_t short_count(const void *buf, size_t w, size_t n)
 static DWORD vm_write(void *addr, const void *buf, SIZE_T n, SIZE_T *done)
 {
     struct iovec l = { (void *)buf, n }, r = { addr, n };
-    ssize_t w = n ? process_vm_writev(getpid(), &l, 1, &r, 1, 0) : 0;
+    ssize_t w = n ? process_vm_writev((pid_t)tt_self_pid(), &l, 1, &r, 1, 0) : 0;
     if (w < 0) w = 0;
     if ((size_t)w < n) {
         if (!buf_readable(buf, (size_t)w, n)) {
@@ -3526,7 +3533,7 @@ static DWORD remote_write(tt_wpm_cache *c, pid_t pid, int pidfd, uintptr_t a, co
 static DWORD tt_vm_write_impl(HANDLE p, void *addr, const void *buf, SIZE_T n, SIZE_T *done, bool unprotect, NTSTATUS *nt_out)
 {
     pid_t pid = 0; int pidfd = -1;
-    NTSTATUS st = tt_vm_target_nt(p, unprotect ? (0x20 | 0x8) /* PROCESS_VM_WRITE | PROCESS_VM_OPERATION */ : 0x20, &pid);
+    NTSTATUS st = p == (HANDLE)(LONG_PTR)-1 ? 0 : tt_vm_target_nt(p, unprotect ? (0x20 | 0x8) /* PROCESS_VM_WRITE | PROCESS_VM_OPERATION */ : 0x20, &pid);
     if (st) {
         /* Recorded on Windows 11 26100 (sweep427, q1440.write): kernelbase asks for the page first. Without a right to query it is
          * ERROR_ACCESS_DENIED. With one, but no VM right, a page that would not be written with all rights either is ERROR_NOACCESS,
@@ -3561,6 +3568,17 @@ static DWORD tt_vm_write_impl(HANDLE p, void *addr, const void *buf, SIZE_T n, S
         tt_wpm_cache *c = o ? wpm_cache(o.get()) : NULL;
         if (!c) return ERROR_NOT_ENOUGH_MEMORY;
         return remote_write(c, pid, pidfd, a, buf, n, done, unprotect);
+    }
+    if (!TT_64 && n) {   /* above a 32-bit program's limit lies the runtime's own memory, its stack too (sweep111, q1440.vm.*.WriteProcessMemory.*) */
+        extern uintptr_t tt_max_app_address(void);
+        const uintptr_t max = tt_max_app_address();
+        if (__builtin_expect((uintptr_t)buf + n - 1 > max, 0)) buf = nullptr;   /* (as if nothing were there) */
+        if (__builtin_expect(a + n - 1 > max, 0)) {
+            if (a <= max) { DWORD e = tt_vm_write_impl(p, addr, buf, max - a + 1, done, unprotect, nt_out); return e ? e : ERROR_PARTIAL_COPY; }
+            vm_region g;
+            if (!unprotect) { if (done) *done = 0; return ERROR_PARTIAL_COPY; }
+            return query_region(0, a, g) ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
+        }
     }
     if (!unprotect && n >= 512 && (a >> 12) != ((a + n - 1) >> 12)) {
         /* Windows MiDoMappedCopy (>= POOL_COPY_BYTES=512): probes target pages before writing so a later
