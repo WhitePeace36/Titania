@@ -5225,6 +5225,8 @@ run "test_jobs_1440 creating (IOJ-1: a job ends, by TerminateJobObject, CloseHan
 run "test_jobs_1440 creating-other (... the member is one of the other architecture)" "JOBS creating-other OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_JOB_JOIN_DELAY=250 ../titania test_jobs_1440.exe creating-other
 run "test_jobs_1440 joining (... the job ends right before the new program is put into it)" "JOBS joining OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_JOB_JOIN_DELAY=250 TITANIA_TEST_JOB_END_DELAY=300 ../titania test_jobs_1440.exe joining
 run "test_jobs_1440 finished (... and nobody else: the programs of a creator that ended right after CreateProcess, one that broke away)" "JOBS finished OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_jobs_1440.exe finished
+run "test_jobs_1440 member (IOJ-5: QueryInformationJobObject(NULL) is the job of the caller, as recorded: its limits, processes and counts)" "JOBS member OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_jobs_1440.exe member
+run "test_jobs_1440 used (IOJ-6: what the members of a job used, while they run and after their end: times, page faults, bytes read, memory)" "JOBS used OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_jobs_1440.exe used
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
