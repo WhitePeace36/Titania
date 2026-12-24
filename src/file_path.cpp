@@ -6,6 +6,7 @@
 #include "util/ctime_proof.h"
 #include "util/dir_sort.h"
 #include "util/dos_wild.h"
+#include "util/close_error.h"
 #include "util/fd_sync.h"
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
@@ -1289,6 +1290,7 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
         }
     }
     free(buf);
+    if (int e = err ? 0 : tt_fd_close_error(out)) err = tt_errno_to_win(e);   /* (bug, DATA LOSS: a cut copy was a success) */
     bool keep = !err || (err & COPY_KEEP);
     err &= ~COPY_KEEP;
     if (keep) {   /* the source's last-write time and attributes */

@@ -7,9 +7,12 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -22,6 +25,33 @@ static const char *path_of(int fd, char *b, size_t n)
     b[r > 0 ? r : 0] = 0;
     return b;
 }
+/* a server that takes the last data at the close and has no room for it: closing a descriptor that wrote a file with "tt_quota" (or $TT_QUOTA_IN) in its path says
+ * EDQUOT (test_file_close_1440, and the same row of test_bits_1440 and test_wininet_1440) */
+int close(int fd)
+{
+    char p[4096]; const int e = errno, mode = fcntl(fd, F_GETFL);
+    const char *in = getenv("TT_QUOTA_IN");
+    const int full = mode >= 0 && (mode & O_ACCMODE) != O_RDONLY && strstr(path_of(fd, p, sizeof p), in ? in : "tt_quota");
+    errno = e;
+    const int r = (int)syscall(SYS_close, fd);
+    if (r || !full) return r;
+    errno = EDQUOT;
+    return -1;
+}
+/* FUSE with direct_io: a file with "tt_direct" in its path has no shared pages */
+void *mmap64(void *at, size_t n, int prot, int flags, int fd, off64_t off)
+{
+    char p[4096]; const int e = errno;
+    if (fd >= 0 && (flags & MAP_TYPE) == MAP_SHARED && strstr(path_of(fd, p, sizeof p), "tt_direct")) { errno = ENODEV; return MAP_FAILED; }
+    errno = e;
+#ifdef SYS_mmap2
+    return (void *)syscall(SYS_mmap2, at, n, prot, flags, fd, (long)(off >> 12));
+#else
+    return (void *)syscall(SYS_mmap, at, n, prot, flags, fd, off);
+#endif
+}
+void *mmap(void *at, size_t n, int prot, int flags, int fd, off_t off) { return mmap64(at, n, prot, flags, fd, off); }
+
 DIR *opendir(const char *path)
 {
     NEXT(opendir);

@@ -10745,3 +10745,21 @@ src/iocp.cpp                   ^test_thread_end_1440 attach\b
 src/ntdll.cpp                  ^test_thread_end_1440 notify\b
 src/misc.cpp                   ^unixcall\b
 tests/test_thread_end_1440.c   ^test_thread_end_1440\b
+# a file whose last data is refused at its close, moves that are to be on the disk, files without shared pages (batch FILE-CLOSE)
+src/util/close_error.h                ^test_file_close_1440\b
+src/util/fd_sync.h                    ^test_file_close_1440\b
+src/util/file_save.h                  ^test_file_close_1440\b
+src/file_path.cpp                     ^test_file_close_1440\b
+src/profile.cpp                       ^test_file_close_1440\b
+src/cabinet.cpp                       ^test_file_close_1440\b
+src/setupapi_inf.cpp                  ^test_file_close_1440\b
+src/lzexpand.cpp                      ^test_file_close_1440\b
+src/urlmon.cpp                        ^test_file_close_1440\b
+src/file_map.cpp                      ^test_file_close_1440\b
+src/process_env.cpp                   ^test_file_close_1440\b
+tests/list_faults.c                   ^test_file_close_1440\b
+tests/folder_during.c                 ^test_file_close_1440\b
+tests/list_faults.c                   ^test_bits_1440 full at the close
+tests/list_faults.c                   ^test_wininet_1440 refused
+src/util/close_error.h                ^test_bits_1440 full at the close
+src/util/close_error.h                ^test_wininet_1440 refused
