@@ -864,8 +864,26 @@ static WINAPI BOOL tt_FreeLibrary(HMODULE h)
 
 /* GetModuleHandle of a full path: the module mapped from that file; a system-directory path without a real file
  * there names what Titania has in its place (DXVK's d3d9, else the builtin), as LoadLibrary of it loads */
+static bool same_win_path(const char *name, const WCHAR *path)   /* letters beyond ASCII: not compared, false */
+{
+    for (;; name++, path++) {
+        const unsigned char c = (unsigned char)*name;
+        if (c >= 0x80 || tt_ascii_tolower(c == '/' ? '\\' : c) != tt_ascii_tolower(*path)) return false;
+        if (!c) return true;
+    }
+}
 static void *module_base_by_path(const char *name)
 {
+    if (name[0] && name[1] == ':') {   /* as Windows: the full names of the loaded modules; the files only when none is it */
+        tt::ModListRead rd;
+        void *b = NULL;
+        TT_FOR_EACH_MODULE(m) {
+            if (!m->win_path || module_dying(m) || !same_win_path(name, m->win_path)) continue;
+            if (!m->builtin) return m->base;
+            if (!b && !(tt_module_ldr_flags(m) & LDRP_REDIRECTED) && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) > 0) b = m->base;
+        }
+        if (b) return b;
+    }
     char *up = dll_unix_path(name);
     if (!up) return NULL;
     bool sys = in_system_dir(up);
