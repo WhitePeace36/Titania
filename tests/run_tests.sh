@@ -4886,6 +4886,7 @@ run "test_messages_1440 own (CM-3, CM-4: DdeClientTransaction, also left by long
 run "test_messages_1440 timers (MSGQ-3: GetMessage with a window among 3000 timers of another one; which timers are new for MsgWaitForMultipleObjects)" "TEST_MESSAGES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_messages_1440.exe timers
 run "test_messages_1440 inside (CM-12: a window procedure that looks at the queue inside MsgWaitForMultipleObjects does not make it sleep on)" "TEST_MESSAGES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_messages_1440.exe inside
 run "test_messages_1440 hook (SM-1: SendInput answers messages at once while a low-level hook runs, and gives a hung hook 300 ms)" "TEST_MESSAGES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_messages_1440.exe hook
+run "test_crt_files_1440 (the file functions of both C runtimes as recorded on Windows 11: a file that grows, text written in one piece, reading from a stream for writing, fscanf in two threads, a _fmode each, _O_OBTAIN_DIR, setvbuf)" "TEST_CRT_FILES_1440 OK" env TITANIA_STRICT=1 ../titania test_crt_files_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

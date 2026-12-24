@@ -10629,3 +10629,6 @@ src/misc.cpp                   ^test_messages_1440\b
 src/util/take_msg.h            ^test_messages_1440\b
 src/util/futex_two.h           ^test_messages_1440\b
 tests/test_messages_1440.c     ^test_messages_1440\b
+src/msvcrt_io.cpp              ^test_crt_files_1440\b
+src/msvcrt_scanf.cpp           ^test_crt_files_1440\b
+tests/test_crt_files_1440.c    ^test_crt_files_1440\b
