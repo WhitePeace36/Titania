@@ -57,6 +57,7 @@
 #include "titania.h"
 #include "amd_gpu.h"
 #include "util/flock_ns.h"
+#include <algorithm>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -362,7 +363,7 @@ static bool in_list(const char *l, const char *const *names) { for (int i = 0; n
 /* ---- reflink/copy staging into drive_c/ with manifest & upgrade hygiene ---- */
 struct StageRec {
     std::string name, src;
-    uint64_t src_size = 0, dst_size = 0, dst_ino = 0;
+    uint64_t src_size = 0, dst_size = 0, dst_ino = 0;   /* dst_ino: only for older runtimes, which compare it */
     int64_t src_sec = 0, src_nsec = 0, dst_sec = 0, dst_nsec = 0;
 };
 struct StageLock {
@@ -383,14 +384,14 @@ struct StageLock {
 };
 pthread_mutex_t StageLock::mu = PTHREAD_MUTEX_INITIALIZER;
 
-static bool stage_copy_at(int dirfd, const char *name, const char *src, struct stat *src_st_out, struct stat *dst_st_out)
+/* src copied into dirfd under a temporary name, tmp */
+static bool stage_copy_at(int dirfd, const char *src, char (&tmp)[128], struct stat *src_st_out, struct stat *dst_st_out)
 {
     int sfd = open(src, O_RDONLY | O_CLOEXEC);
     if (sfd < 0) return false;
     struct stat sst;
     if (fstat(sfd, &sst) || !S_ISREG(sst.st_mode)) { close(sfd); return false; }
     static uint64_t seq;
-    char tmp[128];
     snprintf(tmp, sizeof tmp, ".titania-stage.%d-%llu.tmp", (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
     unlinkat(dirfd, tmp, 0);
     int dfd = openat(dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
@@ -417,7 +418,7 @@ static bool stage_copy_at(int dirfd, const char *name, const char *src, struct s
     if (ok && fstat(dfd, &dst_st)) ok = false;
     if (close(dfd)) ok = false;
     close(sfd);
-    if (!ok || renameat(dirfd, tmp, dirfd, name)) { unlinkat(dirfd, tmp, 0); return false; }
+    if (!ok) { unlinkat(dirfd, tmp, 0); return false; }
     if (src_st_out) *src_st_out = sst;
     if (dst_st_out) *dst_st_out = dst_st;
     return true;
@@ -457,17 +458,17 @@ static std::vector<StageRec> read_manifest(const std::string &path)
     return out;
 }
 
-static void write_manifest(const std::string &path, const std::vector<StageRec> &recs)
+static bool write_manifest(const std::string &path, const std::vector<StageRec> &recs)
 {
-    if (recs.empty()) { unlink(path.c_str()); return; }
+    if (recs.empty()) return !unlink(path.c_str()) || errno == ENOENT;
     static uint64_t seq;
     char tmp[4200];
     snprintf(tmp, sizeof tmp, "%s.%d-%llu.tmp", path.c_str(), (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
     unlink(tmp);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (fd < 0) return;
+    if (fd < 0) return false;
     FILE *f = fdopen(fd, "w");
-    if (!f) { close(fd); unlink(tmp); return; }
+    if (!f) { close(fd); unlink(tmp); return false; }
     bool ok = true;
     for (const StageRec &r : recs) {
         if (r.name.find_first_of("\t\n\r") != std::string::npos || r.src.find_first_of("\t\n\r") != std::string::npos) continue;
@@ -476,13 +477,15 @@ static void write_manifest(const std::string &path, const std::vector<StageRec> 
                     (long long)r.src_sec, (long long)r.src_nsec, (unsigned long long)r.dst_size,
                     (long long)r.dst_sec, (long long)r.dst_nsec, (unsigned long long)r.dst_ino) < 0) { ok = false; break; }
     }
-    if (fclose(f) || !ok || rename(tmp, path.c_str())) unlink(tmp);
+    if (fclose(f) || !ok || rename(tmp, path.c_str())) { unlink(tmp); return false; }
+    return true;
 }
-
+/* the file we wrote, by what a copy of the prefix keeps: size and time, whole seconds in some archives. Not the inode (bug: in a
+ * copied, moved or restored prefix all staged DLLs counted as the user's and stayed at their version for ever) */
 static bool rec_matches_dst(const StageRec &r, const struct stat &st)
 {
     return S_ISREG(st.st_mode) && (uint64_t)st.st_size == r.dst_size &&
-           st.st_mtim.tv_sec == r.dst_sec && st.st_mtim.tv_nsec == r.dst_nsec && (uint64_t)st.st_ino == r.dst_ino;
+           st.st_mtim.tv_sec == r.dst_sec && (st.st_mtim.tv_nsec == r.dst_nsec || !st.st_mtim.tv_nsec);
 }
 static bool rec_matches_src(const StageRec &r, const char *src, const struct stat &st)
 {
@@ -504,10 +507,10 @@ static std::string find_entry_ci(int dirfd, const char *name)
     return hit;
 }
 
-/* Reconcile one staged file inside dirfd.
+/* Reconcile one staged file inside dirfd; recs: the list in the file mp.
  * Returns true if the file is staged and owned by Titania (actual_out gets filename in dirfd).
  * Never clobbers user-owned files or foreign symlinks. */
-static bool stage_reconcile_one(int dirfd, const char *dir_path, std::vector<StageRec> &recs, bool &dirty,
+static bool stage_reconcile_one(int dirfd, const char *dir_path, const std::string &mp, std::vector<StageRec> &recs, bool &dirty,
                                 const char *name, const char *src, bool replace_builtin_stub,
                                 bool (*is_legacy_link)(const char *tgt, int dirfd, const char *ename, void *ctx), void *ctx,
                                 std::string *actual_out, bool *user_owned)
@@ -519,11 +522,16 @@ static bool stage_reconcile_one(int dirfd, const char *dir_path, std::vector<Sta
     std::string actual = find_entry_ci(dirfd, it != recs.end() ? it->name.c_str() : name);
     struct stat dst_st;
     bool exists = !fstatat(dirfd, actual.c_str(), &dst_st, AT_SYMLINK_NOFOLLOW);
+    auto named = [&](const StageRec &r) { return !strcasecmp(r.name.c_str(), name); };
+    if (exists) {   /* a start killed between listing the new file and renaming it leaves two lines: the one of the file that is there */
+        auto i = std::find_if(recs.begin(), recs.end(), [&](const StageRec &r) { return named(r) && rec_matches_dst(r, dst_st); });
+        if (i != recs.end()) it = i;
+    }
 
     if (!src || !*src) {
         if (it != recs.end()) {
             if (exists && rec_matches_dst(*it, dst_st)) unlinkat(dirfd, actual.c_str(), 0);
-            recs.erase(it);
+            std::erase_if(recs, named);
             dirty = true;
         } else if (exists && S_ISLNK(dst_st.st_mode) && is_legacy_link) {
             char cur[4096];
@@ -559,22 +567,30 @@ static bool stage_reconcile_one(int dirfd, const char *dir_path, std::vector<Sta
         }
     }
     if (!can_write) {
-        if (it != recs.end()) { recs.erase(it); dirty = true; }
+        if (it != recs.end()) { std::erase_if(recs, named); dirty = true; }
         if (user_owned) *user_owned = true;
         if (actual_out) *actual_out = actual;
         return false;
     }
 
     struct stat new_src = {}, new_dst = {};
-    if (!stage_copy_at(dirfd, actual.c_str(), canon_src, &new_src, &new_dst)) return false;
+    char tmp[128];
+    if (!stage_copy_at(dirfd, canon_src, tmp, &new_src, &new_dst)) return false;
     StageRec nr;
     nr.name = actual; nr.src = canon_src;
     nr.src_size = (uint64_t)new_src.st_size; nr.src_sec = new_src.st_mtim.tv_sec; nr.src_nsec = new_src.st_mtim.tv_nsec;
     nr.dst_size = (uint64_t)new_dst.st_size; nr.dst_sec = new_dst.st_mtim.tv_sec; nr.dst_nsec = new_dst.st_mtim.tv_nsec;
     nr.dst_ino = (uint64_t)new_dst.st_ino;
-    if (it != recs.end()) *it = std::move(nr);
-    else recs.push_back(std::move(nr));
+    /* listed before it gets its name, beside what was listed: whenever this start is killed, the file there is known as ours */
+    recs.push_back(nr);
     dirty = true;
+    if (!write_manifest(mp, recs) || renameat(dirfd, tmp, dirfd, actual.c_str())) {
+        unlinkat(dirfd, tmp, 0);
+        recs.pop_back();
+        return false;
+    }
+    std::erase_if(recs, named);
+    recs.push_back(std::move(nr));
     if (actual_out) *actual_out = actual;
     return true;
 }
@@ -588,7 +604,7 @@ bool tt_stage_file_at(int dirfd, const char *dst_name, const char *src, const ch
     std::string mp = std::string(tt_prefix) + "/" + manifest_rel;
     std::vector<StageRec> recs = read_manifest(mp);
     bool dirty = false;
-    bool ok = stage_reconcile_one(dirfd, NULL, recs, dirty, dst_name, src, false, is_legacy_link, NULL, NULL, NULL);
+    bool ok = stage_reconcile_one(dirfd, NULL, mp, recs, dirty, dst_name, src, false, is_legacy_link, NULL, NULL, NULL);
     if (dirty) write_manifest(mp, recs);
     return ok;
 }
@@ -701,9 +717,9 @@ static bool proton_stage_one(const char *fname, const char *src, char *out, size
     std::vector<StageRec> recs = read_manifest(mp);
     bool dirty = false;
     std::string actual;
-    bool ok = stage_reconcile_one(dirfd, sys.c_str(), recs, dirty, fname, src, src != NULL, NULL, NULL, &actual, user_owned);
-    close(dirfd);
+    bool ok = stage_reconcile_one(dirfd, sys.c_str(), mp, recs, dirty, fname, src, src != NULL, NULL, NULL, &actual, user_owned);
     if (dirty) write_manifest(mp, recs);
+    close(dirfd);
     if (out && n && (ok || (user_owned && *user_owned)))
         snprintf(out, n, "%s/%s", sys.c_str(), actual.c_str());
     return ok;
@@ -751,7 +767,7 @@ static void proton_stage_sync(void)
     for (int i = 0; list[i]; i++) {
         std::string src;
         int r = proton_resolve_source(list[i], src, /*allow_vk_probe=*/false, /*log_lsteam_skip=*/false);
-        stage_reconcile_one(dirfd, sys.c_str(), recs, dirty, list[i], r == 1 ? src.c_str() : NULL, r == 1, NULL, NULL, NULL, NULL);
+        stage_reconcile_one(dirfd, sys.c_str(), mp, recs, dirty, list[i], r == 1 ? src.c_str() : NULL, r == 1, NULL, NULL, NULL, NULL);
     }
 
     std::vector<std::string> extra;
@@ -760,16 +776,16 @@ static void proton_stage_sync(void)
     for (const std::string &nm : extra) {
         if (!strcasecmp(nm.c_str(), "ddraw.dll")) {
             if (!TT_64 && ddraw_probed)
-                stage_reconcile_one(dirfd, sys.c_str(), recs, dirty, nm.c_str(), ddraw_ok ? ddraw_src.c_str() : NULL, ddraw_ok, NULL, NULL, NULL, NULL);
+                stage_reconcile_one(dirfd, sys.c_str(), mp, recs, dirty, nm.c_str(), ddraw_ok ? ddraw_src.c_str() : NULL, ddraw_ok, NULL, NULL, NULL, NULL);
             continue;
         }
         std::string src;
         int r = proton_resolve_source(nm.c_str(), src, /*allow_vk_probe=*/false, /*log_lsteam_skip=*/false);
-        stage_reconcile_one(dirfd, sys.c_str(), recs, dirty, nm.c_str(), r == 1 ? src.c_str() : NULL, r == 1, NULL, NULL, NULL, NULL);
+        stage_reconcile_one(dirfd, sys.c_str(), mp, recs, dirty, nm.c_str(), r == 1 ? src.c_str() : NULL, r == 1, NULL, NULL, NULL, NULL);
     }
 
-    close(dirfd);
     if (dirty) write_manifest(mp, recs);
+    close(dirfd);
 }
 
 /* loader.cpp: a system DLL from Titania's own DXVK/VKD3D-Proton/lsteamclient, else from Proton's components,
@@ -894,11 +910,11 @@ static void nvngx_stage(const std::string &sys, const std::string &drv)
         std::string want;
         struct stat st;
         if (!drv.empty() && !stat((drv + "/" + name).c_str(), &st) && S_ISREG(st.st_mode)) want = drv + "/" + name;
-        stage_reconcile_one(dirfd, sys.c_str(), recs, dirty, name, want.empty() ? NULL : want.c_str(),
+        stage_reconcile_one(dirfd, sys.c_str(), mp, recs, dirty, name, want.empty() ? NULL : want.c_str(),
                             false, is_nvngx_legacy_link, &had, NULL, NULL);
     }
-    close(dirfd);
     if (dirty) write_manifest(mp, recs);
+    close(dirfd);
     if (!had.empty()) unlink(legacy_rec.c_str());
 }
 static void nvngx_init(void)

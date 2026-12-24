@@ -10407,3 +10407,15 @@ src/crt_locale.cpp             ^test_crt_answers_1440\b
 src/crt_x87.h                  ^test_crt_answers_1440\b
 src/util/decimal_digits.h      ^test_crt_answers_1440\b
 tests/test_crt_answers_1440.c  ^test_crt_answers_1440\b
+src/proton.cpp                 ^test_env_start_1440 (staged|killed)\b
+src/process.cpp                ^test_env_start_1440 (signals|noprefix|home)\b
+src/process_env.cpp            ^test_env_start_1440 (home|noprefix|names|leftovers)\b
+src/builtin_programs.cpp       ^test_env_start_1440 leftovers\b
+src/skeleton.cpp               ^test_env_start_1440 leftovers\b
+src/redist.cpp                 ^test_env_start_1440 home\b
+src/prefix_tools.cpp           ^test_env_start_1440 (home|staged)\b
+src/shortcuts.cpp              ^test_env_start_1440 home\b
+src/uri_handler.cpp            ^test_env_start_1440 home\b
+tests/env_start_1440.sh        ^test_env_start_1440\b
+tests/env_start_faults.c       ^test_env_start_1440\b
+tests/test_env_start_1440.c    ^test_env_start_1440\b
