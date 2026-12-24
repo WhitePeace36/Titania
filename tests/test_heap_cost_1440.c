@@ -1,9 +1,12 @@
 /*
  * What the most frequent calls of the heap cost, counted by tests/step_count.py, so no result depends on the load of the PC.
- *   steps   DEAR-1: what a thread that used a few sizes does when it gives its cache
+ *   steps   SPD-1: HeapAlloc and HeapFree of a small block, and the kinds beside it (golden 16963085d: 200 instructions for a pair on
+ *           x64, 209 on i386, with the export's thunk); DEAR-1: what a thread that used a few sizes does when it gives its cache
  *           back, as at its end (golden 11217 and 13732: it went through all 64 classes of the cache in full, twice). Beside it what
  *           the short way must still find: a double free, pointers that are no block, blocks with a forged word in front, zeros,
  *           sizes, the calls while a thread has the heap by HeapLock
+ *   room    HEAP3-11 (i386): the address space is full and a private heap has only freed small blocks: they are merged and given back
+ *           before HeapAlloc or VirtualAlloc fails; not while a thread has that heap by HeapLock
  */
 #include <windows.h>
 #include <stdio.h>
@@ -11,7 +14,8 @@
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); } } while (0)
-enum { X64 = sizeof(void *) == 8, CACHE_GOES_MAX = 8000 };
+enum { X64 = sizeof(void *) == 8, CACHE_GOES_MAX = 8000,
+    GROWS_48 = X64 ? 151 : 174, GROWS_2000 = X64 ? 263 : 305, MALLOC_100 = X64 ? 146 : 189, FREE_NULL = X64 ? 36 : 61 };
 
 static __attribute__((noinline)) void step(void) { __asm__ volatile("int3; jmp 1f; .ascii \"STEP\"; 1:" ::: "memory"); }
 static __attribute__((noinline)) int done(void)
@@ -19,6 +23,54 @@ static __attribute__((noinline)) int done(void)
     int n, locked;
     __asm__ volatile("int3; jmp 1f; .ascii \"DONE\"; 1:" : "=a"(n), "=d"(locked) :: "memory");
     return n;
+}
+
+/* instructions for a pair, after some rounds */
+static int pair(HANDLE h, DWORD flags, SIZE_T n)
+{
+    for (int i = 0; i < 100; i++) HeapFree(h, 0, HeapAlloc(h, flags, n));
+    step();
+    for (int i = 0; i < 8; i++) HeapFree(h, 0, HeapAlloc(h, flags, n));
+    return done() / 8;
+}
+/* HeapAlloc alone, in a heap that only grows: the thread's magazine is always empty */
+static int grows(void *(__cdecl *crt_malloc)(size_t), SIZE_T n)
+{
+    static void *b[1000];
+    HANDLE h = GetProcessHeap();
+    for (int i = 0; i < 950; i++) b[i] = crt_malloc ? crt_malloc(n) : HeapAlloc(h, 0, n);
+    step();
+    if (crt_malloc) for (int i = 950; i < 1000; i++) b[i] = crt_malloc(n);
+    else for (int i = 950; i < 1000; i++) b[i] = HeapAlloc(h, 0, n);
+    int cost = done() / 50;
+    for (int i = 0; i < 1000; i++) CHECK(b[i] && HeapFree(h, 0, b[i]), "block %d of %d bytes", i, (int)n);
+    return cost;
+}
+static void test_rare(void)
+{
+    void (__cdecl *crt_free)(void *) = (void (__cdecl *)(void *))GetProcAddress(LoadLibraryA("ucrtbase"), "free");
+    void *(__cdecl *crt_malloc)(size_t) = (void *(__cdecl *)(size_t))GetProcAddress(GetModuleHandleA("ucrtbase"), "malloc");
+    int g48 = grows(NULL, 48), g2000 = grows(NULL, 2000), m100 = grows(crt_malloc, 100);
+    for (int i = 0; i < 8; i++) crt_free(NULL);
+    step();
+    for (int i = 0; i < 8; i++) crt_free(NULL);
+    int none = done() / 8;
+    printf("a heap that grows: 48 bytes %d, 2000 bytes %d, malloc of 100 bytes %d; free(NULL) %d\n", g48, g2000, m100, none);
+    CHECK(g48 <= GROWS_48, "%d", g48);
+    CHECK(g2000 <= GROWS_2000, "%d", g2000);
+    CHECK(m100 <= MALLOC_100, "%d", m100);
+    CHECK(none <= FREE_NULL, "%d", none);
+}
+static void test_pairs(void)
+{
+    HANDLE h = GetProcessHeap(), p = HeapCreate(0, 0, 0);
+    int n64 = pair(h, 0, 64), n1024 = pair(h, 0, 1024), zero = pair(h, HEAP_ZERO_MEMORY, 64), priv = pair(p, 0, 64);
+    printf("HeapAlloc and HeapFree: %d instructions, 1024 bytes %d, with zeros %d, a private heap %d\n", n64, n1024, zero, priv);
+    CHECK(n64 <= 170, "%d", n64);
+    CHECK(n1024 <= 180, "%d", n1024);
+    CHECK(zero <= 230, "%d", zero);
+    CHECK(priv <= (X64 ? 250 : 268), "%d", priv);
+    HeapDestroy(p);
 }
 
 /* A thread gives a cache back as it does when it ends, but where it can be counted (the end of a thread reads the clock, which does
@@ -134,19 +186,83 @@ static void test_locked(void)
     CloseHandle(w); CloseHandle(t); CloseHandle(g_locked); CloseHandle(g_go); CloseHandle(g_ready); CloseHandle(g_free);
 }
 
+/* ---- room */
+enum { BLOCKS = 9000, WANT = 1 << 20 };
+static void *g_block[BLOCKS], *g_hold[16384];
+static int g_nhold;
+static void fill_space(void)
+{
+    for (SIZE_T size = 512 << 20; size >= 65536; size /= 2)
+        while (g_nhold < 16384 && (g_hold[g_nhold] = VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_NOACCESS))) g_nhold++;
+}
+static void test_room(int by_heap)
+{
+    /* blocks of changing sizes: no slabs, the heap keeps what is freed in lists of each size, up to 4 MB */
+    HANDLE h = HeapCreate(0, 0, 0);
+    for (int i = 0; i < BLOCKS; i++) { g_block[i] = HeapAlloc(h, 0, 300 + i % 23 * 8); if (g_block[i]) memset(g_block[i], i, 300); }
+    if (!X64) fill_space();   /* (a 64-bit program cannot) */
+    CHECK(X64 || !VirtualAlloc(NULL, WANT, MEM_RESERVE, PAGE_NOACCESS), "the address space is not full");
+    for (int i = 0; i < BLOCKS; i++) if (i != 100) CHECK(HeapFree(h, 0, g_block[i]), "block %d", i);
+    void *p;
+    if (!by_heap) {
+        HeapLock(h);   /* somebody may be walking it */
+        p = VirtualAlloc(NULL, WANT, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(X64 || !p, "the heap was merged under a HeapLock");
+        if (p) VirtualFree(p, 0, MEM_RELEASE);
+        HeapUnlock(h);
+        p = VirtualAlloc(NULL, WANT, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(p != NULL, "VirtualAlloc of 1 MB with 3 MB of freed blocks in a heap: error %lu", GetLastError());
+        if (p) VirtualFree(p, 0, MEM_RELEASE);
+    } else {
+        p = HeapAlloc(h, 0, WANT);
+        CHECK(p != NULL, "HeapAlloc of 1 MB with 3 MB of freed blocks in the same heap: error %lu", GetLastError());
+        if (p) CHECK(HeapFree(h, 0, p), "%lu", GetLastError());
+    }
+    while (g_nhold) VirtualFree(g_hold[--g_nhold], 0, MEM_RELEASE);
+    CHECK(((BYTE *)g_block[100])[0] == 100 && ((BYTE *)g_block[100])[299] == 100, "the block that is left");
+    CHECK(HeapValidate(h, 0, NULL) && HeapFree(h, 0, g_block[100]) && HeapDestroy(h), "%lu", GetLastError());
+}
+
+/* An address that is in use: merging the private heaps cannot help, and a program that looks for a free one asks often */
+static int refused_at(void *at)
+{
+    CHECK(!VirtualAlloc(at, 65536, MEM_RESERVE, PAGE_NOACCESS) && GetLastError() == ERROR_INVALID_ADDRESS, "%lu", GetLastError());
+    step();
+    VirtualAlloc(at, 65536, MEM_RESERVE, PAGE_NOACCESS);
+    return done();
+}
+static void test_taken(void)
+{
+    HANDLE h[63];
+    void *at = VirtualAlloc(NULL, 65536, MEM_RESERVE, PAGE_NOACCESS);
+    int one = refused_at(at);
+    for (int i = 0; i < 63; i++) { h[i] = HeapCreate(0, 0, 0); HeapFree(h[i], 0, HeapAlloc(h[i], 0, 300)); }
+    int many = refused_at(at);
+    printf("VirtualAlloc at an address in use: %d instructions, with 63 heaps more %d\n", one, many);
+    CHECK(many <= one + 200, "%d, %d", one, many);
+    for (int i = 0; i < 63; i++) HeapDestroy(h[i]);
+    VirtualFree(at, 0, MEM_RELEASE);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *part = argc > 1 ? argv[1] : "";
     if (!strcmp(part, "steps")) {
         HANDLE p = HeapCreate(0, 0, 0);
+        test_pairs();
+        test_rare();
         test_cache_goes();
         test_answers(GetProcessHeap());
         for (int i = 0; i < 40; i++) HeapFree(p, 0, HeapAlloc(p, 0, 48));   /* (it has slabs from now on) */
         test_answers(p);
         HeapDestroy(p);
+        test_taken();
         test_locked();
-    } else { printf("steps\n"); return 2; }
+    } else if (!strcmp(part, "room")) {
+        test_room(0);
+        test_room(1);
+    } else { printf("steps or room\n"); return 2; }
     printf(fails ? "TEST_HEAP_COST_1440 %s: %d FAILED\n" : "TEST_HEAP_COST_1440 %s OK\n", part, fails);
     return fails != 0;
 }

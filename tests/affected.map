@@ -10326,6 +10326,8 @@ src/kernel32_heap.cpp          ^test_heap_answers_1440\b
 tests/test_heap_answers_1440.c ^test_heap_answers_1440\b
 tests/step_count.py            ^test_heap_answers_1440\b
 src/kernel32_heap.cpp          ^test_heap_cost_1440\b
+src/kernel32_vm.cpp            ^test_heap_cost_1440\b
+src/util/far_call.h            ^test_heap_cost_1440\b
 tests/test_heap_cost_1440.c    ^test_heap_cost_1440\b
 tests/step_count.py            ^test_heap_cost_1440 steps\b
 src/winmm_wave.cpp             ^test_sound_callbacks_1440\b
