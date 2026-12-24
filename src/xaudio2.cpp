@@ -868,9 +868,7 @@ static void clamp_to_master(float *master_out, UINT32 master_frames, UINT32 in_c
     size_t total = (size_t)master_frames * in_ch;
     if (m_och == in_ch && total <= buf.size()) {
         const float *src = buf.data();
-        size_t i = 0;
-        for (; i + 4 <= total; i += 4) _mm_storeu_ps(master_out + i, _mm_min_ps(_mm_set1_ps(1.0f), _mm_max_ps(_mm_set1_ps(-1.0f), _mm_loadu_ps(src + i))));
-        for (; i < total; i++) {
+        for (size_t i = 0; i < total; i++) {
             float s = src[i];
             master_out[i] = s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s;
         }

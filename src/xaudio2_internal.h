@@ -362,7 +362,7 @@ struct Settings {
     bool started = false;
     int tails = 0;   /* stopped with XAUDIO2_PLAY_TAILS: passes that the effects still run when nothing is heard */
 };
-constexpr int TAIL_PASSES = 1000;   /* shortcut: 10 s; an effect with a longer pause in its tail would need it to be longer */
+constexpr int TAIL_PASSES = 250;   /* shortcut: 2.5 s, FXEcho pauses for 2; an effect of a program with a longer pause would need more */
 struct Voice : Settings {
     /* TO_COME: the pass that runs has not come to this voice yet. HELD: it goes by `was` (Engine::hold) */
     enum : uint8_t { TO_COME = 1, HELD = 2 };
@@ -690,7 +690,7 @@ public:
             if (p.dropped || p.op == OP_FX_PARAMS) continue;
             if (!first) first = p.v;
             several |= p.v != first;
-            late |= !(p.v->walk & Voice::TO_COME);
+            late |= p.v->walk != Voice::TO_COME;   /* (one that waits already makes the others wait) */
         }
         if (several && late) for (Pending &p : due) if (!p.dropped && p.op != OP_FX_PARAMS) hold(p.v);
     }

@@ -259,6 +259,15 @@ static void stop_b(void)   /* the call after CommitChanges counts, and what is f
     commit();
     CHECK(!IXAudio2SourceVoice_Stop(g_v[B], 0, 0) && !IXAudio2SourceVoice_FlushSourceBuffers(g_v[B]), "Stop, Flush");
 }
+static float g_loud[2 * PASS];         /* 0.9 */
+static BOOL g_stop;                    /* a call of its own stops B, else the set */
+static void refill_b(void)             /* the voice is stopped: it does not play what comes after the flush */
+{
+    commit();
+    if (g_stop) CHECK(!IXAudio2SourceVoice_Stop(g_v[B], 0, 0), "Stop");
+    CHECK(!IXAudio2SourceVoice_FlushSourceBuffers(g_v[B]), "Flush"); submit(g_v[B], g_loud, sizeof g_loud);
+}
+static void commit_both(void) { commit(); CHECK(!IXAudio2_CommitChanges(g_xa, 8), "CommitChanges"); }
 static void in_set_parameters(void) { g_set = NULL; step(1); }
 static void t_sets(void)
 {
@@ -282,6 +291,20 @@ static void t_sets(void)
     operation(START, A, 7); operation(START, B, 7); g_xcb.pass = stop_b;
     step(1); CHECK(peak(1) == 0, "Stop and Flush after CommitChanges: the voice plays");
     step(2); CHECK(peak(1) == 0 && peak(0) > 0 && !played(g_v[B]), "Stop and Flush after CommitChanges: %u samples", (unsigned)played(g_v[B]));
+    voices_end();
+    for (g_stop = 0; g_stop < 2; g_stop++) {
+        voices(STOP, FALSE); step(2);
+        operation(g_stop ? VOLUME : STOP, A, 7); operation(g_stop ? VOLUME : STOP, B, 7); g_xcb.pass = refill_b;
+        UINT64 before = played(g_v[B]);
+        for (int i = 0; i < 2; i++) { step(1); CHECK(peak(1) == 0 && played(g_v[B]) == before, "stopped by %s, flushed and filled again: pass %d plays %u samples, %f", g_stop ? "Stop" : "the set", i, (unsigned)(played(g_v[B]) - before), peak(1)); }
+        voices_end();
+    }
+    /* two sets with a voice in common: B waits because of A, so C, which changes with B, waits too */
+    voices(VOLUME, FALSE); step(1);
+    operation(VOLUME, A, 7); operation(CHANNELS, B, 7);
+    CHECK(!IXAudio2SourceVoice_SetVolume(g_v[B], 0.25f, 8) && !IXAudio2SourceVoice_SetVolume(g_v[C], 0.125f, 8), "SetVolume"); g_xcb.pass = commit_both;
+    step(1); CHECK(differs(0, 1) < 0 && differs(1, 2) < 0, "two sets with a voice in common take effect in two passes");
+    step(1); CHECK(differs(1, 2) < 0 && peak(0) > 2 * peak(1), "two sets with a voice in common: %f, %f, %f", peak(0), peak(1), peak(2));
     voices_end();
     /* SetParameters of an effect runs without the engine's lock: a pass goes by between two operations of the set */
     voices(START, TRUE); step(1);
@@ -366,10 +389,11 @@ static void t_tails(void)
         for (int i = 2; i < 4; i++) { step(1); CHECK(g_rec[0][0] == g_ramp[i * PASS] && g_rec[PASS - 1][0] == g_ramp[i * PASS + PASS - 1], "Stop(PLAY_TAILS): pass %d of the tail starts with %f, not %f", i - 2, g_rec[0][0], g_ramp[i * PASS]); }
         step(2); CHECK(peak(0) == 0, "after the tail: %f", peak(0));
         CHECK(played(v) == 4 * PASS, "the stopped voice played on: %u samples", (unsigned)played(v));
-        /* the effect runs until it says silence; one that never says it until nothing was heard for 10 s */
+        /* the effect runs until it says silence; one that never says it until nothing was heard for 2.5 s
+         * (250 passes, 7 of them are over; the longest pause of a built-in effect is the 2 s of FXEcho) */
         LONG calls = fx.calls;
         step(5); CHECK(mute ? fx.calls == calls : fx.calls == calls + 5, "an effect that %s ran %ld times", mute ? "said silence" : "may have something left", fx.calls - calls);
-        if (!mute && !set) { step(1000); calls = fx.calls; step(3); CHECK(fx.calls == calls, "the effect of a stopped voice runs for ever"); }
+        if (!mute && !set) { calls = fx.calls; step(200); CHECK(fx.calls == calls + 200, "the effect ran %ld times in the first 2 s of silence", fx.calls - calls); step(43); calls = fx.calls; step(3); CHECK(fx.calls == calls, "the effect of a stopped voice runs for ever"); }
         /* the sound goes on where it stopped */
         IXAudio2SourceVoice_Start(v, 0, 0); step(3);
         CHECK(g_rec[0][0] == g_ramp[4 * PASS] && played(v) == 7 * PASS, "started again: %f, %u samples", g_rec[0][0], (unsigned)played(v));
@@ -419,6 +443,17 @@ static void t_filter(void)
     IXAudio2SourceVoice_SetFilterParameters(v, &shut, 0); step(1);
     CHECK(fabsf(g_rec[0][0] - 0.5f) < 0.001f && fabsf(g_rec[PASS - 1][0] - 0.5f) < 0.001f, "a constant sound of 0.5 jumps to %f when the filter closes", g_rec[0][0]);
     IXAudio2SourceVoice_DestroyVoice(v);
+    /* what the filter kept of a sound goes with its buffers */
+    for (int i = 0; i < PASS; i++) d[i] = 0;
+    for (int send = 0; send < 2; send++) {
+        v = voice(0, &mono, XAUDIO2_VOICE_USEFILTER, NULL, NULL, 0);
+        submit(v, g_loud, sizeof g_loud); IXAudio2SourceVoice_Start(v, 0, 0); step(1);
+        IXAudio2SourceVoice_Stop(v, 0, 0); IXAudio2SourceVoice_FlushSourceBuffers(v);
+        if (send) IXAudio2SourceVoice_SetOutputFilterParameters(v, NULL, &shut, 0); else IXAudio2SourceVoice_SetFilterParameters(v, &shut, 0);
+        submit(v, d, PASS * sizeof *d); IXAudio2SourceVoice_Start(v, 0, 0); step(1);
+        CHECK(peak(0) == 0, "flushed, then silence through the closed filter of the %s: %f", send ? "send" : "voice", peak(0));
+        IXAudio2SourceVoice_DestroyVoice(v);
+    }
     /* the filter of a send that nobody has set lets everything through */
     XAUDIO2_SEND_DESCRIPTOR sd = { XAUDIO2_SEND_USEFILTER, (IXAudio2Voice *)g_master }; XAUDIO2_VOICE_SENDS sends = { 1, &sd };
     for (int late = 0; late < 2; late++) {
@@ -439,6 +474,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 2) g_row = atoi(argv[2]);
     for (int i = 0; i < N(g_ramp); i++) g_ramp[i] = (float)(i % 4001 + 1) / 8192;
+    for (int i = 0; i < N(g_loud); i++) g_loud[i] = 0.9f;
     for (int i = 0; i < N(parts); i++) if (argc > 1 ? !strcmp(argv[1], parts[i].name) : i > 0) {
         ULONGLONG t = GetTickCount64();
         parts[i].f();

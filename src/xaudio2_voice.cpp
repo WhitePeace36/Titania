@@ -563,7 +563,13 @@ public:
         size_t old = v_->flushed.size();   /* entries already reported (a flush from OnBufferEnd) keep their place */
         while (v_->q.size() > keep) { void *ctx = v_->q.back().b.pContext; v_->flushed.push_back(ctx); v_->q.pop_back(); }
         std::reverse(v_->flushed.begin() + (ptrdiff_t)old, v_->flushed.end());   /* in queue order */
-        if (!keep) { v_->rs.reset(v_->in_ch); v_->cdata = v_->cached_data = nullptr; }
+        if (!v_->started) { v_->was.started = false; v_->was.tails = v_->tails; }   /* HELD: what comes now is not for the pass that runs */
+        if (!keep) {
+            v_->rs.reset(v_->in_ch);
+            v_->cdata = v_->cached_data = nullptr;
+            v_->fstate.clear();
+            for (Send &s : v_->sends) s.fstate.clear();
+        }
         return S_OK;
     }
     HRESULT WINAPI Discontinuity() override
