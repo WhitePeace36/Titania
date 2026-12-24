@@ -1326,6 +1326,7 @@ static __attribute__((noinline)) WINAPI HANDLE create_file_via_nt(void *fn, cons
 static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc, bool nofollow, const struct stat *made)
 {
     int refused = 0;
+    const int err = errno;   /* the program's too: an open that succeeds leaves it (bug: ENODATA of the attributes a file does not have) */
     if (sa && *(void *const *)((const BYTE *)sa + sizeof(void *))) {
         if (DWORD e = tt_sa_check(sa)) {
             if (e != 1314 /* ERROR_PRIVILEGE_NOT_HELD */) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
@@ -1337,6 +1338,7 @@ static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DW
     if (__builtin_expect(tt_frame_trace, 0)) tt_frame_count(h == INVALID_HANDLE_VALUE ? TT_CALL_OPEN_FAILED : TT_CALL_OPEN);
     if (h != INVALID_HANDLE_VALUE && (f & 0xA8000000u))   /* every kind of open (bug: regular files only) */
         if (tt::Ref o = tt::handle(h, TT_OBJ_FILE)) tt_file_note_open_flags(o.get(), f);
+    if (h != INVALID_HANDLE_VALUE) errno = err;
     if (h == INVALID_HANDLE_VALUE || !sa) return h;
     DWORD e = tt_get_last_error();
     if (tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
@@ -1346,6 +1348,7 @@ static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DW
             set_file_win_err(se);
             return INVALID_HANDLE_VALUE;
         }
+    errno = err;
     tt_set_last_error(e);
     return h;
 }
