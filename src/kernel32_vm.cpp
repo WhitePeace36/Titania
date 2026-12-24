@@ -3198,7 +3198,7 @@ struct vm_free_node {
 };
 static vm_free_node *vm_free_root;
 static vm_free_node *vm_free_slab_head;
-static uintptr_t vm_start = 0x10000;                       /* where bottom-up placement begins */
+static uintptr_t vm_start = 0x100000;                      /* where bottom-up placement begins */
 /* The highest address for what is placed without one (tt_vm_place_top): 0x7FFEFFFF in a program that is not large-address-aware,
  * which keeps pointers in 32 bits. What it asks for by address may lie above 4 GiB, as on Windows. */
 #ifdef __x86_64__
@@ -3594,7 +3594,8 @@ static uintptr_t vm_low_place(size_t span, bool look, vm_free_node **n)
 {
     const uintptr_t top = vm_low_top();
     for (int budget = 4096; budget > 0; budget--) {
-        const uintptr_t a = vm_place_lo(vm_free_root, span, 0x10000, top - 1, 0x10000, n);
+        uintptr_t a = vm_place_lo(vm_free_root, span, vm_start, top - 1, 0x10000, n);
+        if (!a) a = vm_place_lo(vm_free_root, span, 0x10000, top - 1, 0x10000, n);
         if (!a) {
             if (vm_low_skip) { vm_low_skip--; return 0; }
             vm_low_skip = 64;

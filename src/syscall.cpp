@@ -512,6 +512,36 @@ int tt_syscall_stub_index(int set, const char *name)
     return set == TT_STUBS_WIN32U ? w32_index(name) : nt_index(name);   /* win32u has no Zw names */
 }
 
+/* Linux 5.11+: probe with ON then OFF (ALLOW: no SIGSYS). For an EOS game on a thread of its own, not on the
+ * original thread: the EOS bootstrapper's module traces that one and counts its prctl calls (anticheat.cpp
+ * tt_anticheat_name_prepare); a probe there made it set up before the image was mapped. Returns 0 or errno. */
+static int sud_probe_prctl(uintptr_t lo, size_t len)
+{
+    struct arg_t { uintptr_t lo; size_t len; } arg = { lo, len };
+    auto probe = [](void *p) -> void * {
+        const arg_t *a = (const arg_t *)p;
+        uint8_t sel = 0;   /* ALLOW */
+        if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, a->lo, a->len, &sel))
+            return (void *)(intptr_t)errno;
+        prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+        return NULL;
+    };
+    extern bool tt_anticheat_eos_game(void);
+    void *perr = NULL;
+    pthread_t pt;
+    pthread_attr_t a;
+    bool threaded = false;
+    if (tt_anticheat_eos_game() && !pthread_attr_init(&a)) {
+        pthread_attr_setstacksize(&a, 64 * 1024);   /* not the default 8 MB, which glibc would keep cached */
+        threaded = !pthread_create(&pt, &a, probe, &arg);
+        pthread_attr_destroy(&a);
+        if (!threaded) TT_TRACE("syscall: the probe thread could not start: probing on the original thread\n");
+    }
+    if (threaded) pthread_join(pt, &perr);
+    else perr = probe(&arg);
+    return (int)(intptr_t)perr;
+}
+
 #ifdef __x86_64__
 /* ---- the stubs (x86-64) ---- */
 static const uintptr_t TABLE_PAGE = 0x7FFE1000;
@@ -1842,30 +1872,8 @@ static void sud_init(const char *exe)
     }
     sud_lo = f.lo; sud_len = f.hi - f.lo; sud_restorer = f.addr;
     vdso_range();
-    /* Linux 5.11+: probe with ON then OFF (ALLOW: no SIGSYS). For an EOS game on a thread of its own, not on the
-     * original thread: the EOS bootstrapper's module traces that one and counts its prctl calls (anticheat.cpp
-     * tt_anticheat_name_prepare); a probe there made it set up before the image was mapped. */
-    extern bool tt_anticheat_eos_game(void);
-    void *(*probe)(void *) = [](void *) -> void * {
-        static uint8_t sel = 0;   /* ALLOW */
-        if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, sud_lo, sud_len, &sel)) return (void *)(intptr_t)errno;
-        prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
-        return NULL;
-    };
-    void *perr;
-    pthread_t pt;
-    pthread_attr_t a;
-    bool threaded = false;
-    if (tt_anticheat_eos_game() && !pthread_attr_init(&a)) {
-        pthread_attr_setstacksize(&a, 64 * 1024);   /* not the default 8 MB, which glibc would keep cached */
-        threaded = !pthread_create(&pt, &a, probe, NULL);
-        pthread_attr_destroy(&a);
-        if (!threaded) TT_TRACE("syscall: the probe thread could not start: probing on the original thread\n");
-    }
-    if (threaded) pthread_join(pt, &perr);
-    else perr = probe(NULL);
-    if (perr) {
-        TT_TRACE("syscall: no Syscall User Dispatch (Linux 5.11+: %s): system calls the program makes itself run as Linux system calls\n", strerror((int)(intptr_t)perr));
+    if (int perr = sud_probe_prctl(sud_lo, sud_len)) {
+        TT_TRACE("syscall: no Syscall User Dispatch (Linux 5.11+: %s): system calls the program makes itself run as Linux system calls\n", strerror(perr));
         real_sigaction(SIGSYS, &prev_sigsys, NULL);
         return;
     }
@@ -2169,6 +2177,8 @@ static void sud32_init(const char *exe)
     sud32_inited = true;
     if (!exe) return;
     if (const char *env = getenv("TITANIA_SYSCALL_DISPATCH"); env && !strcmp(env, "0")) return;
+    extern int tt_anticheat_main_launcher(void);   /* anticheat.cpp: process.cpp named the program's kind already */
+    if (tt_anticheat_main_launcher() == 2) { TT_TRACE("syscall: the EOS bootstrapper makes Linux system calls: no Syscall User Dispatch\n"); return; }
     const uint8_t *b = (const uint8_t *)getauxval(AT_SYSINFO_EHDR);
     if (!b) return;
     const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)b;
@@ -2186,10 +2196,8 @@ static void sud32_init(const char *exe)
     vdso32_lo = lo;
     vdso32_len = hi - lo;
     vdso32_vsyscall = (uintptr_t)getauxval(AT_SYSINFO);
-    uint8_t probe_sel = 0;
-    if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, vdso32_lo, vdso32_len, &probe_sel) != 0)
+    if (sud_probe_prctl(vdso32_lo, vdso32_len) != 0)
         return;
-    prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
     struct sigaction sa = {};
     sa.sa_sigaction = sigsys_entry32;
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
