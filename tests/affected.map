@@ -11498,5 +11498,6 @@ src/seh32.cpp                 ^test_faults_1440\b
 src/seh_diag.h                ^test_faults_1440 (view|lock|held)\b
 src/gdi.h                     ^test_faults_1440 (lock|held)\b
 src/gdi.cpp                   ^test_faults_1440 (lock|held)\b
+src/cxx_eh64.cpp              ^test_faults_1440 stack\b
 tests/test_faults_1440.cpp    ^test_faults_1440\b
 tests/faults_1440.sh          ^test_faults_1440 (view|lock|held)\b

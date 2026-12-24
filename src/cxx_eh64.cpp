@@ -518,9 +518,8 @@ void find_catch3(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
             cr.ExceptionInformation[7] = (ULONG_PTR)ctx;
             cr.ExceptionInformation[9] = frame;
             cr.ExceptionInformation[10] = CB_FH3;
-            CONTEXT scratch;
             *tt_eh_low() = 1;   /* no more calls into the program from here */
-            unwind_ex()((void *)frame, (void *)dc->ControlPc, &cr, nullptr, &scratch, nullptr);
+            unwind_ex()((void *)frame, (void *)dc->ControlPc, &cr, nullptr, nullptr /* our own RtlUnwindEx: 1.2 KB of stack less */, nullptr);
         }
     }
     eh_tls.processing_throw--;
@@ -806,9 +805,8 @@ void find_catch4(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
             cr.ExceptionInformation[8] = c.ret_addr[0] ? (ULONG_PTR)rva<void>(base, c.ret_addr[0]) : 0;
             cr.ExceptionInformation[9] = frame;
             cr.ExceptionInformation[10] = CB_FH4;
-            CONTEXT scratch;
             *tt_eh_low() = 1;   /* no more calls into the program from here */
-            unwind_ex()((void *)frame, (void *)dc->ControlPc, &cr, nullptr, &scratch, nullptr);
+            unwind_ex()((void *)frame, (void *)dc->ControlPc, &cr, nullptr, nullptr /* our own RtlUnwindEx: 1.2 KB of stack less */, nullptr);
         }
     }
     eh_tls.processing_throw--;
