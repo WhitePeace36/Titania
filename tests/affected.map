@@ -10584,3 +10584,12 @@ src/file_path.cpp              ^test_lists_1440\b
 tests/test_lists_1440.c        ^test_lists_1440\b
 tests/lists.sh                 ^test_lists_1440\b
 tests/list_faults.c            ^test_lists_1440\b
+# test_affinity_1440: processor masks and Titania's own threads, new programs, waits
+src/process.cpp                ^test_affinity_1440\b
+src/process_thread.cpp         ^test_affinity_1440\b
+src/spawn.cpp                  ^test_affinity_1440 programs\b
+src/sync.cpp                   ^test_affinity_1440 spin\b
+src/iocp.cpp                   ^test_affinity_1440 spin\b
+src/kernel32_sysinfo.cpp       ^test_affinity_1440\b
+tests/test_affinity_1440.c     ^test_affinity_1440\b
+tests/affinity_faults.c        ^test_affinity_1440 refused\b

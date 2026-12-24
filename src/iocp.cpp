@@ -194,6 +194,7 @@ static inline bool fd_is_socket(tt_object *o, int fd)
     return k == FD_KIND_SOCK;
 }
 
+extern int wait_spin;   /* sync.cpp */
 namespace {
 struct packet { ULONG_PTR key; void *ov; DWORD status; ULONG_PTR bytes; uint64_t wcp_tag; void *deferred_iosb; };
 /* A thread blocked on a port: an entry on the port's waiter stack (on its own stack). A post hands
@@ -329,7 +330,6 @@ TT_AI bool unlink_waiter(port *p, waiter *w)
 /* Spinning before sleeping, as wait_core does for kernel objects (sync.cpp): a packet that comes
  * within a few microseconds (ping-pong between threads, a busy server) costs no context switch.
  * Adaptive per thread, so idle IOCP workers do not burn CPU. */
-int spin_iters = -1;
 __thread unsigned spin_misses, spin_skips;
 
 enum { PR_OK, PR_TIMEOUT, PR_ABANDONED, PR_ALERTED };
@@ -367,8 +367,8 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
         bool alerted = !cancelled && alertable && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE);
         if (!cancelled && !alerted && !spun) {
             spun = true;
-            int n = __atomic_load_n(&spin_iters, __ATOMIC_RELAXED);
-            if (__builtin_expect(n < 0, 0)) { n = ms_wait_spin_budget(); __atomic_store_n(&spin_iters, n, __ATOMIC_RELAXED); }
+            int n = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
+            if (__builtin_expect(n < 0, 0)) n = ms_wait_spin_budget();
             if (spin_misses >= 4 && ++spin_skips < 16) n = 0;
             if (n) {
                 spin_skips = 0;

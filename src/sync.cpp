@@ -2417,10 +2417,10 @@ static WINAPI __attribute__((noinline, cold)) bool ms_call_extra(bool (*f)(void)
  * wake (the waiter is not marked sleeping). Windows does not do this. The waiter is queued while
  * it spins, so the semantics are unchanged. Adaptive per thread: after 2 spins in a row that
  * came to nothing (long waits: idle workers, UI threads), it only probes every 32nd wait, so a
- * thread whose waits are long pays negligible spin overhead. 4 us is enough for two-thread
+ * thread whose waits are long pays negligible spin overhead. 20 us is enough for two-thread
  * ping-pong and LIFO spinning-waiter handoff without double-spinning on top of app spin loops.
  * TITANIA_WAIT_SPIN_US sets the budget (0 turns it off). */
-static int wait_spin = -1;   /* pause iterations */
+int wait_spin = -1;   /* pause iterations (iocp.cpp reads it, too) */
 /* Separate per-thread adaptive spin trackers for kernel-object waits (WaitForSingleObject/Multi)
  * vs user-mode WaitOnAddress/CONDITION_VARIABLE so long frame/network/audio waits never disable
  * spinning on short job-queue handoffs. */
@@ -2430,7 +2430,9 @@ static WINAPI __attribute__((noinline, cold)) int ms_wait_spin_init(void)
 {
     const char *e = getenv("TITANIA_WAIT_SPIN_US");
     int us = e ? atoi(e) : 20, v = 0;
-    if (us > 0 && tt_ncpus() > 1) {
+    extern bool tt_process_one_cpu(void);
+    const bool one = tt_process_one_cpu();   /* who it would wait for cannot run meanwhile */
+    if (us > 0 && !one) {
         /* Take the minimum of 5 un-preempted samples so startup scheduling jitter cannot
          * collapse wait_spin to 1 for the entire process lifetime. */
         int64_t best_ns = INT64_MAX;
@@ -2446,9 +2448,11 @@ static WINAPI __attribute__((noinline, cold)) int ms_wait_spin_init(void)
         int64_t it = (int64_t)us * 500000LL / best_ns;
         v = it < 1 ? 1 : it > 1000000 ? 1000000 : (int)it;
     }
-    __atomic_store_n(&wait_spin, v, __ATOMIC_RELAXED);
+    __atomic_store_n(&wait_spin, v, __ATOMIC_SEQ_CST);
+    if (tt_process_one_cpu() != one) __atomic_store_n(&wait_spin, -1, __ATOMIC_RELAXED);   /* (changed meanwhile: again) */
     return v;
 }
+void tt_wait_spin_reset(void) { __atomic_store_n(&wait_spin, -1, __ATOMIC_RELAXED); }   /* the process mask has one processor now, or more again */
 
 /* the spin budget in pause iterations (iocp.cpp spins the same way before a port wait sleeps) */
 int tt_wait_spin_budget(void)
@@ -5317,7 +5321,7 @@ TT_COLD_FN static TT_NOSP uintptr_t cs_enter_slow(uintptr_t csp, uintptr_t)
         ms_cs_shutdown_orphaned(cs))
         return 0;
     /* Bounded time-calibrated spin before sleeping: respect SpinCount == 0 (zero spins),
-     * and cap non-zero SpinCount (e.g. Win10 default 4000) to the calibrated wait_spin budget (~4 us)
+     * and cap non-zero SpinCount (e.g. Win10 default 4000) to the calibrated wait_spin budget (~20 us)
      * instead of burning 60-160 us in raw uncalibrated pause loops on modern Skylake+/Zen4+ cores. */
     ULONG_PTR spin = cs->SpinCount & 0xFFFFFF;
     if (spin > 0) {

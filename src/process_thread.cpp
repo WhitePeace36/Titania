@@ -66,7 +66,14 @@ static DWORD_PTR system_mask(void)
     }
     return m;
 }
-static DWORD_PTR process_mask(void) { return proc_affinity ? proc_affinity : system_mask(); }
+static DWORD_PTR process_mask(void) { DWORD_PTR m = __atomic_load_n(&proc_affinity, __ATOMIC_RELAXED); return m ? m : system_mask(); }
+bool tt_process_one_cpu(void) { const DWORD_PTR m = process_mask(); return !(m & (m - 1)); }
+static void set_process_mask(DWORD_PTR m)
+{
+    const bool one = tt_process_one_cpu();
+    __atomic_store_n(&proc_affinity, m, __ATOMIC_SEQ_CST);
+    if (tt_process_one_cpu() != one) { extern void tt_wait_spin_reset(void); tt_wait_spin_reset(); }
+}
 __attribute__((constructor)) static void process_thread_startup_init(void)
 {
     /* 1 us timer slack inherited across clone()/pthread_create() by every Win32 and helper thread. In a game an EOS
@@ -242,7 +249,7 @@ static void set_affinity(DWORD_PTR m)
     pthread_mutex_lock(&host_affinity_lock);
     {
         tt::ScopedWrLock wlk(tt_threads_lock);
-        proc_affinity = m;
+        set_process_mask(m);
         for (tt_thread *t = tt_threads; t; t = t->next) {
             t->affinity = m;
             apply_thread(t);   /* Windows: every thread gets the mask */
@@ -493,7 +500,7 @@ static WINAPI BOOL tt_SetThreadGroupAffinity(HANDLE h, const GROUP_AFFINITY_ *ga
     if (prev) { memset(prev, 0, sizeof *prev); prev->Mask = tt_thread_get_affinity(t); }
     {
         tt::ScopedWrLock wlk(tt_threads_lock);
-        if (mask & ~process_mask()) proc_affinity = 0;   /* every CPU of the group */
+        if (mask & ~process_mask()) set_process_mask(0);   /* every CPU of the group */
         t->affinity = mask ? mask : process_mask();
         apply_thread(t);
     }
