@@ -3782,10 +3782,11 @@ int main(int argc, char **argv)
     {
         char pbuf[PATH_MAX];
         const char *p = prefix_path(pbuf, sizeof pbuf);
-        mkdirs(p);
+        const int err = mkdirs(p) ? 0 : errno;
         char *old = tt_prefix;
         char *rp = realpath(p, NULL);
-        tt_prefix = rp ? rp : strdup(p);
+        if (!rp) { fprintf(stderr, "titania: cannot make the prefix %s: %s\n", p, strerror(err ? err : errno)); return 2; }
+        tt_prefix = rp;
         free(old);
         tt_no_z_register_exe_dir(exe_path);
         tt_no_z_ensure_safe_cwd();

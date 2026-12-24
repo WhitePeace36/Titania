@@ -1347,12 +1347,17 @@ char *tt_unix_to_win(const char *up)
     return strdup(out.c_str());
 }
 
-void tt_process::mkdirs(const char *path)
+/* false: not there and cannot be made, errno says why (of the first folder on the way that could not) */
+bool tt_process::mkdirs(const char *path)
 {
     char tmp[PATH_MAX]; snprintf(tmp, sizeof tmp, "%s", path);
-    if (!mkdir(tmp, 0755) || errno != ENOENT) return;   /* (each start asks for a dozen that are there) */
-    for (char *p = tmp + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
-    mkdir(tmp, 0755);
+    if (!mkdir(tmp, 0755) || errno == EEXIST) return true;   /* (each start asks for a dozen that are there) */
+    if (errno != ENOENT) return false;
+    int first = 0;
+    for (char *p = tmp + 1; *p; p++) if (*p == '/') { *p = 0; if (mkdir(tmp, 0755) && errno != EEXIST && !first) first = errno; *p = '/'; }
+    if (!mkdir(tmp, 0755) || errno == EEXIST) return true;
+    if (first) errno = first;
+    return false;
 }
 
 /* TITANIA_USERNAME: the Steam tool sets it to steamuser, the name Proton prefixes have and Steam
@@ -1909,7 +1914,14 @@ static void prefix_init(void)
      * twin (audit 6.6) */
     const char *dirs[] = { "drive_c/windows/system32", "drive_c/windows/SysWOW64", "drive_c/windows/temp", "drive_c/ProgramData",
                            "drive_c/Program Files", "drive_c/Program Files (x86)", "dosdevices", NULL };
-    for (int i = 0; dirs[i]; i++) if (*tt_prefix_path(buf, sizeof buf, tt_prefix, dirs[i])) mkdirs(buf);
+    for (int i = 0; dirs[i]; i++) {
+        if (!*tt_prefix_path(buf, sizeof buf, tt_prefix, dirs[i]) || mkdirs(buf) || i) continue;
+        const int err = errno;
+        snprintf(buf, sizeof buf, "%s/drive_c", tt_prefix);
+        if (!access(buf, F_OK)) continue;
+        fprintf(stderr, "titania: cannot make the prefix %s: %s\n", tt_prefix, strerror(err));
+        _exit(2);   /* no drive C: */
+    }
     /* windows/syswow64 -> SysWOW64: Wine's name, by which winetricks tells a 64-bit prefix (and copies 32-bit DLLs
      * there); hidden from directory listings (tt_dir_case_alias). Only beside Titania's own SysWOW64. */
     tt_prefix_path(buf, sizeof buf, tt_prefix, "drive_c/windows/SysWOW64");
