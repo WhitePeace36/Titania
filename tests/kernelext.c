@@ -802,9 +802,10 @@ static void test_binary_type(void)
     write_file("gbt_empty.exe", "", 0);
     t = 99; CHECK(GetBinaryTypeW(L"gbt_x64.exe", &t) && t == SCS_64BIT_BINARY);
     t = 99; CHECK(GetBinaryTypeA("gbt_x86.exe", &t) && t == SCS_32BIT_BINARY);
-    t = 99; CHECK(GetBinaryTypeW(L"gbt_arm64.exe", &t) && t == SCS_64BIT_BINARY);
+    t = 99; SetLastError(0xdeadbeef);   /* (q1440.kinds.PE_ARM64.exe) */
+    CHECK(!GetBinaryTypeW(L"gbt_arm64.exe", &t) && GetLastError() == ERROR_BAD_EXE_FORMAT && t == 99);
     t = 99; CHECK(GetBinaryTypeW(L"gbt_win16.exe", &t) && t == SCS_WOW_BINARY);
-    t = 99; CHECK(GetBinaryTypeW(L"gbt_os2.exe", &t) && t == SCS_OS216_BINARY);
+    t = 99; CHECK(GetBinaryTypeW(L"gbt_os2.exe", &t) && t == SCS_DOS_BINARY);   /* (q1440.kinds.NE_for_OS2.exe) */
     t = 99; CHECK(GetBinaryTypeW(L"gbt_dos.exe", &t) && t == SCS_DOS_BINARY);
     t = 99; CHECK(GetBinaryTypeW(L"gbt_text.com", &t) && t == SCS_DOS_BINARY);   /* not MZ: by extension */
     t = 99; CHECK(GetBinaryTypeA("GBT_TEXT.PIF", &t) && t == SCS_PIF_BINARY);
@@ -814,7 +815,7 @@ static void test_binary_type(void)
     SetLastError(0xdeadbeef);
     CHECK(!GetBinaryTypeW(L"gbt_text.bat", &t) && GetLastError() == ERROR_BAD_EXE_FORMAT);
     SetLastError(0xdeadbeef);
-    CHECK(!GetBinaryTypeA("gbt_empty.exe", &t) && GetLastError() == ERROR_FILE_INVALID);
+    CHECK(!GetBinaryTypeA("gbt_empty.exe", &t) && GetLastError() == ERROR_BAD_EXE_FORMAT);   /* (q1440.kinds.empty.exe) */
     SetLastError(0xdeadbeef);
     CHECK(!GetBinaryTypeW(L"gbt_no_such_file.exe", &t) && GetLastError() == ERROR_FILE_NOT_FOUND);
     SetLastError(0xdeadbeef);

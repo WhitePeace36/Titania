@@ -156,14 +156,14 @@ static void image(const char *other)
     memcpy(&pe, f + 0x3C, 4);
 
     put(in_dir(L"whole.exe"), f, size, NULL); STARTS(in_dir(L"whole.exe"), 0);
-    static const DWORD cut[] = { 0x20, 0x90, 0x400 };
-    for (int i = 0; i < 3; i++) { put(in_dir(L"cut.exe"), f, cut[i], NULL); STARTS(in_dir(L"cut.exe"), ERROR_BAD_EXE_FORMAT); }
+    static const DWORD cut[] = { 0x20, 0x90, 0x400 };   /* (without its whole DOS header: q1440.dos.32_bytes.exe) */
+    for (int i = 0; i < 3; i++) { put(in_dir(L"cut.exe"), f, cut[i], NULL); STARTS(in_dir(L"cut.exe"), i ? ERROR_BAD_EXE_FORMAT : ERROR_EXE_MACHINE_TYPE_MISMATCH); }
     put(in_dir(L"cut.exe"), f, size / 2, NULL); STARTS(in_dir(L"cut.exe"), ERROR_BAD_EXE_FORMAT);
     static const WORD machine[] = { IMAGE_FILE_MACHINE_ARMNT, IMAGE_FILE_MACHINE_ARM64 };
     const WORD own = *(WORD *)(f + pe + 4);
     for (int i = 0; i < 2; i++) {
         memcpy(f + pe + 4, &machine[i], 2);
-        put(in_dir(L"machine.exe"), f, size, NULL); STARTS(in_dir(L"machine.exe"), sizeof(void *) == 8 ? ERROR_BAD_EXE_FORMAT : ERROR_EXE_MACHINE_TYPE_MISMATCH);
+        put(in_dir(L"machine.exe"), f, size, NULL); STARTS(in_dir(L"machine.exe"), (sizeof(void *) == 8) == !i ? ERROR_BAD_EXE_FORMAT : ERROR_EXE_MACHINE_TYPE_MISMATCH);   /* (q1440.kinds.PE_ARM, PE_ARM64) */
     }
     memcpy(f + pe + 4, &own, 2);
     h = CreateFileW(in_dir(L"whole.exe"), GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
@@ -177,19 +177,19 @@ static void image(const char *other)
     InitializeSecurityDescriptor(&sd, 1); InitializeAcl(&acl, sizeof acl, ACL_REVISION); SetSecurityDescriptorDacl(&sd, TRUE, &acl, FALSE);
     put(in_dir(L"unreadable.dll"), "MZ", 2, &nobody); STARTS(in_dir(L"unreadable.dll"), ERROR_ACCESS_DENIED);
     put(in_dir(L"unreadable.exe"), f, size, &nobody); STARTS(in_dir(L"unreadable.exe"), ERROR_ACCESS_DENIED);
-    /* one of the two rights is enough: only a file without both is recorded as refused */
+    /* FILE_EXECUTE is needed, FILE_READ_DATA is not (q1440.rights.read, q1440.rights.execute) */
     SID everyone = { SID_REVISION, 1, SECURITY_WORLD_SID_AUTHORITY, { SECURITY_WORLD_RID } }; BYTE aces[128];
     static const DWORD right[] = { FILE_READ_DATA, FILE_EXECUTE };
     for (int i = 0; i < 2; i++) {
         CHECK(InitializeAcl((ACL *)aces, sizeof aces, ACL_REVISION) && AddAccessAllowedAce((ACL *)aces, ACL_REVISION, right[i] | READ_CONTROL | SYNCHRONIZE | FILE_READ_ATTRIBUTES | DELETE, &everyone), "ACL");
         SetSecurityDescriptorDacl(&sd, TRUE, (ACL *)aces, FALSE);
-        put(in_dir(i ? L"execute.exe" : L"read.exe"), f, size, &nobody); STARTS(in_dir(i ? L"execute.exe" : L"read.exe"), 0);
+        put(in_dir(i ? L"execute.exe" : L"read.exe"), f, size, &nobody); STARTS(in_dir(i ? L"execute.exe" : L"read.exe"), i ? 0 : ERROR_ACCESS_DENIED);
     }
     CHECK(CreateDirectoryW(in_dir(L"folder"), NULL), "folder"); STARTS(in_dir(L"folder"), ERROR_ACCESS_DENIED);
 
-    /* what was right before (a program for DOS: the bytes at 0x3C are its own, not recorded) */
+    /* a program for DOS: the bytes at 0x3C are its own (q1440.dos, q1440.kinds.MZ_e_lfanew_behind_the_end); what was right before */
     BYTE dos[0x60] = "MZ"; memset(dos + 0x3C, 0x7F, 4);
-    put(in_dir(L"dos.exe"), dos, sizeof dos, NULL); STARTS(in_dir(L"dos.exe"), 0);
+    put(in_dir(L"dos.exe"), dos, sizeof dos, NULL); STARTS(in_dir(L"dos.exe"), ERROR_EXE_MACHINE_TYPE_MISMATCH);
     put(in_dir(L"text.dll"), text, 80, NULL); STARTS(in_dir(L"text.dll"), ERROR_BAD_EXE_FORMAT);
     put(in_dir(L"empty.dll"), text, 0, NULL); STARTS(in_dir(L"empty.dll"), ERROR_BAD_EXE_FORMAT);
     STARTS(in_dir(L"missing.exe"), ERROR_FILE_NOT_FOUND);

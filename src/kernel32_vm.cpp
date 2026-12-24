@@ -7063,7 +7063,7 @@ void tt_address_space_init(const char *exe, char **argv)
         if (lo >= (uintptr_t)0x800000000000ull) break;   /* [vsyscall] */
         if (lo < VM_CORE_TOP + VM_HEADROOM && hi > VM_CORE_TOP - VM_CORE_SPAN && starts < 3) {   /* the system DLLs' place: draw again */
             char n[2] = { (char)('1' + starts), 0 };
-            tt_log("vm: %lx-%lx lies where the system DLLs belong, starting again (%s)\n", (unsigned long)lo, (unsigned long)hi, n);
+            if (__builtin_expect(tt_debug, 0)) tt_log("vm: %lx-%lx lies where the system DLLs belong, starting again (%s)\n", (unsigned long)lo, (unsigned long)hi, n);
             setenv("TITANIA_VA_LAYOUT", n, 1);
             start_again(argv);
             unsetenv("TITANIA_VA_LAYOUT");

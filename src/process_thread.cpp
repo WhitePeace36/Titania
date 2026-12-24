@@ -14,6 +14,7 @@
 #include <sys/resource.h>
 #include "remote_thread.h"
 #include "util/guest_probe.h"
+#include "util/handle_rights.h"
 #include "proc_page.h"
 #include <unordered_map>
 extern void tt_dr_show_ran(const tt_thread *t, CONTEXT *c);   /* debugapi.cpp */
@@ -985,6 +986,7 @@ static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w)
     if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) return is_wow64_proc_via_nt(fn, h, w);
     int r = tt_process_is_32bit(h);
     if (r < 0) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
+    if (!tt_rights_any(tt_handle_access(h), 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
     if (!w) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
     *w = r;
     return TRUE;

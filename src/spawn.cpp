@@ -1756,6 +1756,7 @@ static DWORD main_tid_wait(tt_object *p)
 
 namespace tt_loader { bool pe_image_ok(const uint8_t *file, size_t fsize); }   /* loader_image.cpp */
 extern DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, DWORD *granted_out);   /* security_objects.cpp */
+extern DWORD tt_file_own_dacl_denies(const char *upath, DWORD desired);
 extern DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share);   /* share.cpp */
 namespace {
 struct STARTUPINFOW_ { DWORD cb; WCHAR *lpReserved, *lpDesktop, *lpTitle; DWORD dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
@@ -1771,9 +1772,9 @@ bool is_pe(const std::string &unix_path)
     close(fd);
     return ok;
 }
-/* 0, or why the program file cannot start, as recorded on Windows 11 26100 (sweep113, q1440.load.CreateProcess): nobody may
- * read it, it is open without sharing, cut off, for another machine. subsys: the optional header's Subsystem (2 GUI, 3 console;
- * 0: a program for DOS, about which the new process says so) */
+/* 0, or why the program file cannot start, as recorded on Windows 11 26100 (sweep113 q1440.load.CreateProcess; run 27: q1440.rights,
+ * q1440.busy, q1440.kinds, q1440.dos): it may not be executed, somebody has it open for writing or without sharing, it is cut off,
+ * for another machine or no program for Windows. subsys: the optional header's Subsystem (2 GUI, 3 console) */
 DWORD program_error(const std::string &unix_path, int *subsys)
 {
     *subsys = 0;
@@ -1781,10 +1782,11 @@ DWORD program_error(const std::string &unix_path, int *subsys)
     struct stat st;
     if (fd < 0 || fstat(fd, &st)) { const DWORD e = tt_errno_to_win(errno); if (fd >= 0) close(fd); return e; }
     struct closer { int fd; uint8_t *more; ~closer() { close(fd); free(more); } } c{ fd, nullptr };
-    /* one of the two rights is enough: only a file without both is recorded (5) */
+    /* an access list on the file itself decides (recorded); by an inherited one it starts with one of the two rights */
+    if (DWORD e = tt_file_own_dacl_denies(unix_path.c_str(), 0x100020 /* FILE_EXECUTE | SYNCHRONIZE */)) return e;
     if (tt_file_xattr_access_check(unix_path.c_str(), false, 0x20 /* FILE_EXECUTE */, nullptr))
         if (DWORD e = tt_file_xattr_access_check(unix_path.c_str(), false, 1 /* FILE_READ_DATA */, nullptr)) return e;
-    if (tt_share_check(st.st_dev, st.st_ino, 0x20 /* FILE_EXECUTE */, 7) == 32) return 32 /* ERROR_SHARING_VIOLATION */;
+    if (tt_share_check(st.st_dev, st.st_ino, 0x20 /* FILE_EXECUTE */, 5 /* no writer */) == 32) return 32 /* ERROR_SHARING_VIOLATION */;
     uint8_t head[4096];
     const uint8_t *f = head;
     const uint64_t size = (uint64_t)st.st_size;
@@ -1792,7 +1794,8 @@ DWORD program_error(const std::string &unix_path, int *subsys)
     if (got < 0) return tt_errno_to_win(errno);
     if (got < 2 || head[0] != 'M' || head[1] != 'Z') {
         const char *ext = unix_path.size() > 4 ? unix_path.c_str() + unix_path.size() - 4 : "";
-        return size && (!strcasecmp(ext, ".exe") || !strcasecmp(ext, ".com") || !strcasecmp(ext, ".pif")) ? 216 /* ERROR_EXE_MACHINE_TYPE_MISMATCH */ : 193 /* ERROR_BAD_EXE_FORMAT */;
+        if (!size || (strcasecmp(ext, ".exe") && strcasecmp(ext, ".com") && strcasecmp(ext, ".pif"))) return 193 /* ERROR_BAD_EXE_FORMAT */;
+        return std::all_of(head, head + got, [](uint8_t b) { return !b; }) ? 1392 /* ERROR_FILE_CORRUPT */ : 216 /* ERROR_EXE_MACHINE_TYPE_MISMATCH */;
     }
     auto have = [&](uint64_t n) -> DWORD {   /* f: the first n bytes */
         if (n > size || n > 0x10000000u) return 193;
@@ -1802,17 +1805,22 @@ DWORD program_error(const std::string &unix_path, int *subsys)
         f = c.more = m;
         return tt_pread_all(fd, m, (size_t)n, 0) ? 0 : 193;
     };
+    if (size < 0x40) return 216;
     if (DWORD e = have(0x40)) return e;
-    uint32_t pe; uint16_t machine, sections, opt_size, ss;
+    uint32_t pe; uint16_t machine, sections, opt_size, flags, magic, ss;
     memcpy(&pe, f + 0x3C, 4);
-    if ((uint64_t)pe + 4 > size) return 0;   /* a program for DOS has bytes of its own there */
+    if ((uint64_t)pe + 4 > size) return 216;   /* a program for DOS has bytes of its own there */
+    if (DWORD e = have((uint64_t)pe + 4)) return e;
+    if (memcmp(f + pe, "PE\0\0", 4)) return 216;   /* DOS, NE, LE, LX */
     if (DWORD e = have((uint64_t)pe + 24 + 72)) return e;
-    if (memcmp(f + pe, "PE\0\0", 4)) return 0;
-    memcpy(&machine, f + pe + 4, 2); memcpy(&sections, f + pe + 6, 2); memcpy(&opt_size, f + pe + 20, 2); memcpy(&ss, f + pe + 24 + 68, 2);
-    if (machine != 0x8664 && machine != 0x14C) return TT_64 ? 193 : 216;
+    memcpy(&machine, f + pe + 4, 2); memcpy(&sections, f + pe + 6, 2); memcpy(&opt_size, f + pe + 20, 2); memcpy(&flags, f + pe + 22, 2);
+    memcpy(&magic, f + pe + 24, 2); memcpy(&ss, f + pe + 24 + 68, 2);
+    if (machine != 0x8664 && machine != 0x14C)   /* ARM64 with a 64-bit header and ARM with a 32-bit one are other machines, the rest is no program */
+        return !machine || machine == (magic == 0x20B ? 0xAA64 : 0x1C4) ? 216 : 193;
+    if ((flags & 0x2002) != 2) return 193;   /* a DLL, or not IMAGE_FILE_EXECUTABLE_IMAGE */
     if (DWORD e = have((uint64_t)pe + 24 + std::max<uint32_t>(opt_size, 72) + 40u * sections)) return e;
     *subsys = ss;
-    return tt_loader::pe_image_ok(f, (size_t)size) ? 0 : 193;
+    return !tt_loader::pe_image_ok(f, (size_t)size) ? 193 : ss < 2 ? 129 /* ERROR_CHILD_NOT_COMPLETE: not for Win32 */ : 0;
 }
 bool exists_file(const ws &win, std::string &unix_out, bool *path_missing = nullptr, bool *is_dir = nullptr)
 {
@@ -1876,7 +1884,8 @@ bool program_from_cmdline(const ws &cmd, std::string &unix_out, bool *is_dir)
         size_t e = cmd.find(u'"', i + 1);
         ws tok = cmd.substr(i + 1, e == ws::npos ? ws::npos : e - i - 1);
         while (!tok.empty() && tok.back() == u' ') tok.pop_back();
-        return find_exe(tok, unix_out) || find_exe(tok, unix_out, nullptr, is_dir);   /* (first past a folder of that name: its .exe) */
+        /* (first past a folder of that name: its .exe; a name without a folder is not looked for twice, PCR-5) */
+        return find_exe(tok, unix_out) || (tok.find_first_of(u"\\/:") != ws::npos && find_exe(tok, unix_out, nullptr, is_dir));
     }
     for (size_t e = i; ; ) {
         e = cmd.find_first_of(u" \t", e);
@@ -3024,15 +3033,19 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     tt_set_last_error(0);
     return TRUE;
 }
+/* The limit of the A functions, c: the command line converted; true: refused. Recorded (sweep419 q1440.ansi, sweep427 q1440.user):
+ * 87 from 32767 characters, 206 from 65535 (more than an ANSI_STRING holds) */
+bool tt_ansi_cmdline_refused(const char *cmdline, const WCHAR *c)
+{
+    if (!c || tt_wcslen(c) <= 32766) return false;
+    tt_set_last_error(tt_safe_cstrnlen(cmdline, 0xFFFF, NULL) ? ERROR_INVALID_PARAMETER : 206 /* ERROR_FILENAME_EXCED_RANGE */);
+    return true;
+}
 static WINAPI BOOL tt_CreateProcessA(const char *app, char *cmdline, void *pattr, void *tattr, BOOL inherit, DWORD flags,
                                      void *env, const char *dir, STARTUPINFOW_ *si, PROCESS_INFORMATION_ *pi)
 {
     WCHAR *c = cmdline ? tt_acp2w(cmdline, -1) : NULL;
-    if (c && tt_wcslen(c) > 32766) {   /* recorded: 87 up to 40000 characters, 206 from 65535 (more than an ANSI_STRING holds) */
-        free(c);
-        tt_set_last_error(tt_safe_cstrnlen(cmdline, 0xFFFF, NULL) ? ERROR_INVALID_PARAMETER : 206 /* ERROR_FILENAME_EXCED_RANGE */);
-        return FALSE;
-    }
+    if (tt_ansi_cmdline_refused(cmdline, c)) { free(c); return FALSE; }
     WCHAR *a = app ? tt_acp2w(app, -1) : NULL, *d = dir ? tt_acp2w(dir, -1) : NULL;
     struct STARTUPINFOEXW_local { STARTUPINFOW_ si; void *attr_list; };
     static_assert(offsetof(STARTUPINFOEXW_local, attr_list) == sizeof(STARTUPINFOW_), "STARTUPINFOEX layout");
@@ -6274,12 +6287,9 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
             if (a.Size > 65536 || a.Size % sizeof(HANDLE) != 0) return UP_INFO_LENGTH_MISMATCH;
             if (a.Size > 0 && !tt_probe_read_range(a.ValuePtr, a.Size, &pst)) return pst;
             has_handle_list_attr = true;
-            if (ProcessFlags & UP_PROC_INHERIT_HANDLES) {
-                has_handle_list = true;
-                size_t cnt = a.Size / sizeof(HANDLE);
-                handle_list.resize(cnt);
-                if (cnt) memcpy(handle_list.data(), a.ValuePtr, a.Size);
-            }
+            has_handle_list = (ProcessFlags & UP_PROC_INHERIT_HANDLES) != 0;
+            handle_list.resize(a.Size / sizeof(HANDLE));
+            if (a.Size) memcpy(handle_list.data(), a.ValuePtr, a.Size);
             break;
         }
         case UP_ATTR_JOB_LIST: {
@@ -6324,12 +6334,13 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         if (NTSTATUS st = tt_dbg_validate_port(debug_handle)) return st;
     }
     if (has_token && !token_handle) return UP_INVALID_HANDLE;
+    if (!has_handle_list && !handle_list.empty()) return UP_INVALID_PARAMETER;   /* (recorded, sweep424 q1440.nt.another_parent.flags_0) */
     if (has_handle_list) {
         for (HANDLE lh : handle_list) {
             HANDLE uh = tt_handle_untag(lh);
             if (!uh || (intptr_t)uh < 0) return UP_INVALID_HANDLE;
             if (parent_pid && parent_pid != (DWORD)getpid()) continue;   /* (spawn_child) */
-            if (DWORD e = listed_handle_error(uh)) return e == ERROR_INVALID_HANDLE ? UP_INVALID_HANDLE : UP_INVALID_PARAMETER;
+            if (listed_handle_error(uh)) return UP_INVALID_PARAMETER;   /* (recorded, sweep424: not there or not inheritable) */
         }
     }
     for (HANDLE jh : job_list) {

@@ -388,6 +388,7 @@ namespace {
 typedef std::shared_ptr<tt_proc_page> page_ref;   /* mapped */
 struct member { uint64_t start; tt_procinfo info; page_ref page; };
 std::unordered_map<DWORD, member> members;   /* members_lock */
+std::unordered_map<DWORD, uint64_t> waited;   /* members_lock; id -> create_time: once for a handle table that did not come */
 pthread_mutex_t members_lock = PTHREAD_MUTEX_INITIALIZER;
 
 page_ref map_page(DWORD pid, uint64_t start)
@@ -717,7 +718,7 @@ std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles, uint
     };
     if (p.pid == (DWORD)getpid()) { take(__atomic_load_n(&own_page, __ATOMIC_ACQUIRE)); *handles = (DWORD)tt_handle_enum(NULL, 0, false); }
     else if (!p.host) with_page(p.pid, take);
-    if (uint64_t start; !ready && until) tt_process_handle_table(p.pid, &start, nullptr, handles, until);
+    if (uint64_t start; !ready && until) tt_listed_handle_table(p, &start, nullptr, handles, until);
     if (r.empty()) r.push_back(p.main_tid ? p.main_tid : p.pid);
     return r;
 }
@@ -731,6 +732,23 @@ bool tt_process_handle_table(DWORD pid, uint64_t *start, tt_handle_table *t, DWO
         usleep(1000);
     }
     return true;
+}
+bool tt_listed_handle_table(const tt_procinfo &p, uint64_t *start, tt_handle_table *t, DWORD *open, uint64_t until)
+{
+    /* one that has none after 10 s, or after a wait of ours, gets none (PCR-8: a list each second took 2 s) */
+    if (tt_process_handle_table(p.pid, start, t, open)) return true;
+    if (tt_monotonic_100ns() >= until || (p.create_time && (int64_t)(tt_now_ft100() - p.create_time) > 100000000)) return false;
+    {
+        tt::ScopedLock l(members_lock);
+        if (auto w = waited.find(p.pid); w != waited.end() && w->second == p.create_time) return false;
+    }
+    if (tt_process_handle_table(p.pid, start, t, open, until)) return true;
+    if (tt_monotonic_100ns() >= until) {
+        tt::ScopedLock l(members_lock);
+        if (waited.size() >= 64) waited.clear();
+        waited[p.pid] = p.create_time;
+    }
+    return false;
 }
 void tt_visible_totals(DWORD *processes, DWORD *threads, DWORD *handles)
 {
