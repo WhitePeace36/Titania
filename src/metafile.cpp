@@ -1355,7 +1355,7 @@ HGDIOBJ close_recording(HDC h, bool emf)
         auto ch = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
         if (m->fh != (HANDLE)(intptr_t)-1 && m->fh != nullptr) {
             DWORD written = 0;
-            ok = wf(m->fh, d.data(), (DWORD)d.size(), &written, nullptr) && written == d.size();
+            ok = wf(m->fh, d.data(), (DWORD)d.size(), &written, nullptr) && written == d.size() && !tt_handle_close_error(m->fh);
             ch(m->fh);
             m->fh = (HANDLE)(intptr_t)-1;
         } else {

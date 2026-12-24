@@ -22,6 +22,7 @@
 #include "ms_roots.h"
 #include "util/as_process.h"
 #include "util/ascii.h"
+#include "util/close_error.h"
 #include "util/reg_list.h"
 #include "util/rwlock.h"
 #include <openssl/pem.h>
@@ -1337,7 +1338,7 @@ typedef BOOL (WINAPI *handle_t)(HANDLE);
         if (!api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile")(h, b.data(), (DWORD)b.size(), &done, nullptr)) return tt_get_last_error();
         return done == b.size() ? 0 : 112 /* ERROR_DISK_FULL */;
     };
-    if (!rewrite) return put(d);
+    if (!rewrite) { const DWORD e = put(d); return e ? e : tt_handle_close_error(h); }
     auto start = [h] { api<seek_t>("kernel32", "SetFilePointer")(h, 0, nullptr, 0); };
     auto cut = [h]() -> DWORD { return api<handle_t>("kernel32", "SetEndOfFile")(h) ? 0 : tt_get_last_error(); };
     std::vector<BYTE> old;
@@ -1346,6 +1347,7 @@ typedef BOOL (WINAPI *handle_t)(HANDLE);
     if (err) return err;
     start();
     err = put(d);
+    if (!err) err = tt_handle_close_error(h);
     if (!err) err = cut();
     if (err) { start(); if (!put(old)) (void)cut(); }
     return err;

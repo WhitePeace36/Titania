@@ -3205,6 +3205,18 @@ static WINAPI void tt_GetStartupInfoW(STARTUPINFOA *si) { fill_startup_info(si, 
 
 extern bool tt_drive_root_path(const char *u);
 
+/* the names in the folder of path are on the disk (SNR-5) */
+int tt_sync_folder(const char *path)   /* 0 or errno */
+{
+    const char *sl = strrchr(path, '/');
+    const int fd = (int)TEMP_FAILURE_RETRY(open(sl ? std::string(path, (size_t)(sl - path) + 1).c_str() : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (fd < 0) return 0;   /* (a folder that may not be read) */
+    const int e = tt_fd_sync(fd, false);
+    if (e) tt_log("rename: %s is not on the disk (%s)\n", path, strerror(e));
+    close(fd);
+    return e;
+}
+
 namespace {
 
 static pthread_mutex_t pfr_reg_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -3266,17 +3278,6 @@ static char *pfr_nt_path_to_unix(const std::u16string &s_in, std::string *new_na
     return u;
 }
 
-/* the names in the folder of path are on the disk (SNR-5) */
-static int pfr_sync_folder(const char *path)   /* 0 or errno */
-{
-    const char *sl = strrchr(path, '/');
-    const int fd = sl ? (int)TEMP_FAILURE_RETRY(open(std::string(path, (size_t)(sl - path) + 1).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)) : -1;
-    if (fd < 0) return 0;   /* (a folder that may not be read) */
-    const int e = tt_fd_sync(fd, false);
-    if (e) tt_log("rename at the start: %s is not on the disk (%s)\n", path, strerror(e));
-    close(fd);
-    return e;
-}
 /* usrc to another file system, on the disk with all it has but its streams. usrc stays. False: errno */
 static bool pfr_copy_replace(const char *usrc, const char *udst, bool replace)
 {
@@ -3325,7 +3326,7 @@ static bool pfr_copy_replace(const char *usrc, const char *udst, bool replace)
     if (close(dfd) && !err) err = errno;
     if (!err && (replace ? rename(tmp.c_str(), udst) : tt_move_noreplace(AT_FDCWD, tmp.c_str(), AT_FDCWD, udst))) err = errno;
     if (err) unlink(tmp.c_str());
-    else err = pfr_sync_folder(udst);
+    else err = tt_sync_folder(udst);
     errno = err;
     return !err;
 }
@@ -3378,7 +3379,7 @@ static bool pfr_execute(const std::pair<std::u16string, std::u16string> &pr, std
             }
         } else {
             if (S_ISREG(ss.st_mode)) tt_streams_move(usrc, name.c_str(), true);
-            pfr_sync_folder(udst);
+            tt_sync_folder(udst);
         }
         tt_ci_cache_invalidate_dir(usrc);
         tt_ci_cache_invalidate_dir(udst);
@@ -3461,7 +3462,7 @@ static void pfr_execute_all_locked(void)
                 /* a run of deletions can be done twice: counted once, at its end */
                 if (now.n < pairs.size() && pairs[now.n].second.empty() && pairs[now.n - 1].second.empty()) continue;
                 const bool flush = changed || !unsynced.empty();
-                for (const std::string &f : unsynced) pfr_sync_folder(f.c_str());
+                for (const std::string &f : unsynced) tt_sync_folder(f.c_str());
                 unsynced.clear();
                 reg_setv(hk, (const WCHAR *)done_name, 0, 3 /* REG_BINARY */, (const BYTE *)&now, sizeof now);
                 if (flush) reg_flush(hk);   /* a power loss: what is counted is done, and only the last one can be done twice (SNR-5) */

@@ -7054,6 +7054,7 @@ WINAPI LONG tt_DriverStoreFindDriverPackageA(const char *inf_path, void *unk1, v
                     }
                     return true;
                 }, want);
+                if (got) err = tt_handle_close_error(hf);
                 k32<ch_t>("CloseHandle")(hf);
                 if (!got || err) guarded_delete(dst_file);
             }

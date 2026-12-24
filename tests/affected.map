@@ -10692,6 +10692,34 @@ src/util/readdir.h                    ^test_lists_1440\b
 src/seh.cpp                    ^test_split_unwind_1440\b
 tests/test_split_unwind_1440.cpp ^test_split_unwind_1440\b
 src/seh32.cpp                  ^test_split_unwind_1440 denormal\b
+# a file whose last data is refused at its close, moves that are to be on the disk, files without shared pages (batch FILE-CLOSE)
+src/util/close_error.h                ^test_file_close_1440\b
+src/util/fd_sync.h                    ^test_file_close_1440\b
+src/util/file_save.h                  ^test_file_close_1440\b
+src/file_path.cpp                     ^test_file_close_1440\b
+src/profile.cpp                       ^test_file_close_1440\b
+src/cabinet.cpp                       ^test_file_close_1440\b
+src/setupapi_inf.cpp                  ^test_file_close_1440\b
+src/lzexpand.cpp                      ^test_file_close_1440\b
+src/urlmon.cpp                        ^test_file_close_1440\b
+src/file_map.cpp                      ^test_file_close_1440\b
+src/process_env.cpp                   ^test_file_close_1440\b
+src/msi_rollback.cpp                  ^test_file_close_1440 (rollback|backup)\b
+src/cmd_exe.cpp                       ^test_file_close_1440 cmd\b
+src/richedit.cpp                      ^test_file_close_1440 writers\b
+src/wmvcore.cpp                       ^test_file_close_1440 writers\b
+src/crypt32.cpp                       ^test_file_close_1440 writers\b
+src/regedit.cpp                       ^test_file_close_1440 writers\b
+src/d3dcompiler.cpp                   ^test_file_close_1440 writers\b
+src/metafile.cpp                      ^test_file_close_1440 writers\b
+src/gdi_ext.cpp                       ^test_file_close_1440 writers\b
+src/winrt_classes_ext.cpp             ^test_file_close_1440 writers\b
+tests/list_faults.c                   ^test_file_close_1440\b
+tests/folder_during.c                 ^test_file_close_1440\b
+tests/list_faults.c                   ^test_bits_1440 full at the close
+tests/list_faults.c                   ^test_wininet_1440 refused
+src/util/close_error.h                ^test_bits_1440 full at the close
+src/util/close_error.h                ^test_wininet_1440 refused
 # test_win_ids_1440: Windows' ids of processes and threads at every border
 src/util/win_id.h              ^test_win_ids_1440\b
 src/proclist.cpp               ^test_win_ids_1440 list\b
@@ -10760,24 +10788,6 @@ src/iocp.cpp                   ^test_thread_end_1440 attach\b
 src/ntdll.cpp                  ^test_thread_end_1440 notify\b
 src/misc.cpp                   ^unixcall\b
 tests/test_thread_end_1440.c   ^test_thread_end_1440\b
-# a file whose last data is refused at its close, moves that are to be on the disk, files without shared pages (batch FILE-CLOSE)
-src/util/close_error.h                ^test_file_close_1440\b
-src/util/fd_sync.h                    ^test_file_close_1440\b
-src/util/file_save.h                  ^test_file_close_1440\b
-src/file_path.cpp                     ^test_file_close_1440\b
-src/profile.cpp                       ^test_file_close_1440\b
-src/cabinet.cpp                       ^test_file_close_1440\b
-src/setupapi_inf.cpp                  ^test_file_close_1440\b
-src/lzexpand.cpp                      ^test_file_close_1440\b
-src/urlmon.cpp                        ^test_file_close_1440\b
-src/file_map.cpp                      ^test_file_close_1440\b
-src/process_env.cpp                   ^test_file_close_1440\b
-tests/list_faults.c                   ^test_file_close_1440\b
-tests/folder_during.c                 ^test_file_close_1440\b
-tests/list_faults.c                   ^test_bits_1440 full at the close
-tests/list_faults.c                   ^test_wininet_1440 refused
-src/util/close_error.h                ^test_bits_1440 full at the close
-src/util/close_error.h                ^test_wininet_1440 refused
 # test_uring_1440: pending pipe reads shared by a thread that ends, order of pending reads, rights and errors of file reads, wake-ups of folder watches
 src/uring.cpp                  ^test_uring_1440\b
 src/iocp.cpp                   ^test_uring_1440\b
