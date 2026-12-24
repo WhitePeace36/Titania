@@ -6241,7 +6241,7 @@ static bool remote_handles(DWORD pid, uint64_t start, const tt_handle_table &t, 
     if (!rd(t.stripes, stripes, sizeof stripes)) return false;
     uint32_t n = 0;
     for (uint32_t s = 0; s < TT_HANDLE_STRIPES; s++) n = std::max(n, tt_rd32_le(stripes + s * 64 + t.high_water));
-    n = std::min(n, TT_MAX_HANDLES);
+    n = std::min(n, t.blocks ? TT_MAX_HANDLES : TT_HANDLE_BLOCK);
     auto ptr = [wide](const uint8_t *p) -> uint64_t { return wide ? tt_rd64_le(p) : tt_rd32_le(p); };
     /* a part of the table at a time: the shorter it takes, the less has changed */
     enum : uint32_t { PART = 1024 };
@@ -6249,8 +6249,10 @@ static bool remote_handles(DWORD pid, uint64_t start, const tt_handle_table &t, 
     std::vector<slots> two(2);
     slots *was = &two[0], *now = &two[1];
     uint32_t base = 0, m = 0;
+    uint64_t tab = t.handles, flags = t.flags, access = t.access;   /* of the block that base is in */
     auto read_slots = [&](slots *s) {   /* (a slot's flags and access are written before its object) */
-        return rd(t.handles + (uint64_t)base * t.ptr, s->tab, (size_t)m * t.ptr) && rd(t.flags + base, s->flags, m) && rd(t.access + (uint64_t)base * 4, s->access, (size_t)m * 4);
+        const uint64_t i = base % TT_HANDLE_BLOCK;
+        return rd(tab + i * t.ptr, s->tab, (size_t)m * t.ptr) && rd(flags + i, s->flags, m) && rd(access + i * 4, s->access, (size_t)m * 4);
     };
     /* objects made one after the other lie side by side, but in slots 64 apart (sync.cpp's stripes): in the order of their
      * addresses one read brings many of them */
@@ -6269,6 +6271,12 @@ static bool remote_handles(DWORD pid, uint64_t start, const tt_handle_table &t, 
     const size_t first = out.size();
     bool ok = true;
     for (; ok && base < n; base += PART) {
+        if (base && base % TT_HANDLE_BLOCK == 0) {
+            uint8_t v[8] = {};
+            if (!(ok = rd(t.blocks + (uint64_t)(base / TT_HANDLE_BLOCK) * t.ptr, v, t.ptr))) break;
+            if (!(tab = ptr(v))) { base += TT_HANDLE_BLOCK - PART; continue; }
+            flags = tab + t.block_flags; access = tab + t.block_access;
+        }
         m = std::min<uint32_t>(n - base, PART);
         const size_t part = out.size();
         bool settled[PART] = {}, again = true;

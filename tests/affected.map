@@ -10342,3 +10342,10 @@ src/loader_api.cpp               ^test_loader_speed_1440\b
 src/loader_internal.h            ^test_loader_speed_1440\b
 src/ntdll_ldr.cpp                ^test_loader_speed_1440 last\b
 tests/test_loader_speed_1440.c   ^test_loader_speed_1440\b
+src/handle_table.h             ^test_many_handles_1440\b
+src/sync.cpp                   ^test_many_handles_1440\b
+src/ntdll.cpp                  ^test_many_handles_1440\b
+src/spawn.cpp                  ^test_many_handles_1440\b
+src/ws2_32.cpp                 ^test_many_handles_1440\b
+tests/test_many_handles_1440.c ^test_many_handles_1440\b
+src/handle_table.h             ^(wave_882|wave_965|wave_1062_handle_table_full_siblings)\b

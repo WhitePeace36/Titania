@@ -3111,10 +3111,8 @@ SOCKET tt_ws2::sock_publish(tt_object *o, bool inherit, tt::Ref *keep)
  * test_WithWSAStartup: afterwards their calls fail with WSAENOTSOCK) */
 static void close_all_sockets()
 {
-    enum { MAXH = 65536 };
-    HANDLE *hs = (HANDLE *)malloc(MAXH * sizeof(HANDLE));
-    if (!hs) return;
-    int n = tt_handle_enum(hs, MAXH, false);
+    std::vector<HANDLE> hs((size_t)tt_handle_enum(NULL, 0, false) + 64);
+    int n = tt_handle_enum(hs.data(), (int)hs.size(), false);
     for (int i = 0; i < n; i++) {
         tt_object *o = tt_handle_get(hs[i], TT_OBJ_FILE);
         if (!o) continue;
@@ -3127,7 +3125,6 @@ static void close_all_sockets()
         }
         tt_object_release(o);
     }
-    free(hs);
 }
 /* Leaf lock mapping a WSAEventSelect event object -> bound tt_sock* list so waits/queries on the
  * event can flush deferred FD_READ/FD_OOB re-arms synchronously without per-packet epoll_ctl(MOD).
