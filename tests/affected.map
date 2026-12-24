@@ -11107,6 +11107,7 @@ src/msvcrt_str.cpp            ^test_crt_unasked_1440\b
 src/msvcrt_extra.cpp          ^test_crt_unasked_1440\b
 src/msvcrt_mbcs.cpp           ^test_crt_unasked_1440\b
 src/msvcrt_time.cpp           ^test_crt_unasked_1440\b
+src/pipe.cpp                   ^test_crt_unasked_1440 ucrtbase\b
 src/msvcrt_ext.cpp            ^test_crt_unasked_1440\b
 src/crt_locale.cpp            ^test_crt_unasked_1440\b
 src/crt_c99.cpp               ^test_crt_unasked_1440\b

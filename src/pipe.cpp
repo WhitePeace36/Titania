@@ -27,6 +27,7 @@
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/fd_pass.h"
+#include "util/keep_errno.h"
 #include "util/sd_tail.h"
 #include "util/poll_eintr.h"
 #include "util/run_dir.h"
@@ -3753,7 +3754,8 @@ ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest)
 {
     int type = 0; socklen_t len = sizeof type;
     if (rest) *rest = false;
-    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_SEQPACKET) {
+    { tt::KeepErrno keep; if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len)) type = 0; }   /* (bug: an input that is no socket left its error in the program's errno) */
+    if (type != SOCK_SEQPACKET) {
         ssize_t r;
         do r = read(fd, buf, n); while (r < 0 && errno == EINTR);
         return r;
