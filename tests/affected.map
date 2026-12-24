@@ -10719,3 +10719,9 @@ src/seh32.cpp                  ^test_page_race_1440\b
 tests/test_page_race_1440.c    ^test_page_race_1440\b
 src/kernel32_ext.cpp           ^test_page_race_1440 calls\b
 src/ws2_32.cpp                 ^test_page_race_1440 calls\b
+src/kernel32_vm.cpp            ^test_view_others_1440 walk\b
+src/ntdll.cpp                  ^test_view_others_1440 walk\b
+src/hbroker.cpp                ^test_view_others_1440 walk\b
+src/kernel32_ext.cpp           ^test_view_others_1440\b
+src/ntdll_sysinfo.cpp          ^test_view_others_1440 memory\b
+tests/test_view_others_1440.c  ^test_view_others_1440\b
