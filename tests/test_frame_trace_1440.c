@@ -30,6 +30,7 @@
  *   own       own_wait.so (LD_PRELOAD; TITANIA_FRAME_TEST=own calls it in each present) waits for 100 ms in a system call of its own
  *   shown     vkWaitForPresentKHR for a frame that is never presented, 100 ms
  *   two       as log, with two swapchains in one vkQueuePresentKHR
+ *   later     17 frames of 4 ms, then thirteen hitches: 160 ms, nine of 40 ms (that is ten), 110, 40, 110 ms: only the 40 ms one has no line
  *   gl        Sleep(100) between two SwapBuffers
  *   glwait    a SwapBuffers that waits for eight frames of the compositor
  *   d3dbusy, d3dsleep, d3dfaults   Direct3D 11 (DXVK presents on a thread of its own): this thread computes for 150 ms,
@@ -85,6 +86,19 @@ static int hitches(bool possible)
         memcpy(s, possible ? least : most, (size_t)i * sizeof *s);
         qsort(s, (size_t)i, sizeof *s, cmp);
         n += len >= 10 && len > 2.5 * s[i / 2];
+    }
+    return n;
+}
+/* of those the ones with a line: ten, and behind them all of 100 ms or more */
+static int hitch_lines(bool possible)
+{
+    int n = 0;
+    for (int i = 16, all = frames, before = 0; i < all; i++) {
+        frames = i + 1;
+        const int now = hitches(possible);
+        n += now > before && (n < 10 || (possible ? most[i] : least[i]) >= 100);
+        before = now;
+        frames = all;
     }
     return n;
 }
@@ -577,6 +591,7 @@ static int frames_on_a_device(const char *mode, bool other)
             VkResult r = vkWaitForPresentKHR(dev, target[0].sc, 1000, 100000000);
             if (r != VK_TIMEOUT) DIE("vkWaitForPresentKHR -> %d", (int)r);
         }
+        else if (!strcmp(mode, "later")) Sleep(f < 17 ? 4 : f == 17 ? 160 : f == 27 || f == 29 ? 110 : 40);
         else if (f == WARM && !waits_in_present && !where && strcmp(mode, "own") && !touch && !many) long_frame(mode, dev);
         else Sleep(12);
         uint32_t index[2];
@@ -718,6 +733,7 @@ int main(int argc, char **argv)
     if (!(d3d11 ? d3d(mode) : !strncmp(mode, "gl", 2) ? gl(!strcmp(mode, "glwait")) : vulkan(mode))) return 0;
     /* the frame after the long one ends for this clock when its lines are written, and Direct3D presents on another thread */
     if (d3d11 || !strcmp(mode, "log") || !strcmp(mode, "two")) { printf("FRAME_TRACE OK hitches=%d-%d changes=0-%d\n", d3d11 ? 1 : 2, FRAMES, FRAMES); return 0; }
+    if (!strcmp(mode, "later")) { printf("FRAME_TRACE OK hitches=%d-%d changes=0-%d\n", hitch_lines(false), hitch_lines(true), FRAMES); return 0; }
     printf("FRAME_TRACE OK hitches=%d-%d changes=%d-%d\n", hitches(false), hitches(true), changes(false), changes(true));
     return 0;
 }
