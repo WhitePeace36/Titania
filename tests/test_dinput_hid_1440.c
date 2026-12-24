@@ -540,6 +540,21 @@ static void test_dva1(void)
     CloseHandle(ov.hEvent);
     CloseHandle(h);
     wait_devs(0x045e, 0x028e, 0, NULL);
+
+    /* Review #189.2: replug evdev-only pad on same port and reopen saved HID path without a new SetupDi scan */
+    cmd("plug event1 xbox");
+    CHECK(wait_devs(0x045e, 0x028e, 1, NULL) == 1, "replugged xbox not seen");
+    HANDLE hr2 = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(hr2 != INVALID_HANDLE_VALUE, "reopen after replug without SetupDi failed on %s", path);
+    if (hr2 != INVALID_HANDLE_VALUE) {
+        cmd("event event1 1 304 1");   /* BTN_SOUTH */
+        BYTE r2[128] = { 0 };
+        DWORD n2 = 0;
+        CHECK(ReadFile(hr2, r2, caps.InputReportByteLength, &n2, NULL) && n2 == caps.InputReportByteLength, "replugged ReadFile");
+        CloseHandle(hr2);
+    }
+    cmd("unplug event1");
+    wait_devs(0x045e, 0x028e, 0, NULL);
 }
 
 int main(int argc, char **argv)

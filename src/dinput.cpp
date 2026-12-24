@@ -663,6 +663,7 @@ void Device::build_objects()
             }
         }
         for (int h = 0; h < 4; h++) {
+            if (play.xbox && h == 2 && play.lt_code == ABS_HAT2Y) continue;
             if (!j.abs[ABS_HAT0X + 2 * h].present && !j.abs[ABS_HAT0Y + 2 * h].present) continue;
             add(GUID_POV, DIDFT_POV | (n_povs << 8), 0, 1, 0x39, "Hat Switch", h, 32 + 4 * n_povs);
             n_povs++;
@@ -902,24 +903,33 @@ ff_stops Device::unacquire_locked()
 void update_raw_input_for(dev_kind kind, bool allow_create)
 {
     if (kind != KBD && kind != MOUSE) return;
-    bool any = false, excl_fg = false;
-    pthread_mutex_lock(&di_lock);
-    for (Device *d : acquired) {
-        if (d->d.kind != kind || d->version < 0x800) continue;
-        any = true;
-        if ((__atomic_load_n(&d->coop, __ATOMIC_ACQUIRE) & (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) == (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) excl_fg = true;
+    HWND checked = nullptr;
+    for (;;) {
+        pthread_mutex_lock(&di_lock);
+        bool any = false, excl_fg = false;
+        for (Device *d : acquired) {
+            if (d->d.kind != kind || d->version < 0x800) continue;
+            any = true;
+            if ((__atomic_load_n(&d->coop, __ATOMIC_ACQUIRE) & (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) == (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) excl_fg = true;
+        }
+        HWND tgt = nullptr;
+        DWORD flags = RIDEV_REMOVE;
+        if (any) {
+            tgt = __atomic_load_n(&g_di_emwin, __ATOMIC_ACQUIRE);
+            if (allow_create && (!tgt || tgt != checked)) {
+                pthread_mutex_unlock(&di_lock);
+                checked = ensure_di_emwin();
+                if (!checked) return;
+                continue;
+            }
+            if (!tgt) { pthread_mutex_unlock(&di_lock); return; }
+            if (excl_fg) flags = kind == MOUSE ? (RIDEV_CAPTUREMOUSE | RIDEV_NOLEGACY) : (RIDEV_NOHOTKEYS | RIDEV_NOLEGACY);
+            else flags = RIDEV_INPUTSINK;
+        }
+        tt_user_dinput_raw_input((USHORT)(kind == MOUSE ? 2 : 6), flags, tgt);
+        pthread_mutex_unlock(&di_lock);
+        return;
     }
-    pthread_mutex_unlock(&di_lock);
-    USHORT usage = (USHORT)(kind == MOUSE ? 2 : 6);
-    DWORD flags = RIDEV_REMOVE;
-    HWND tgt = nullptr;
-    if (any) {
-        tgt = allow_create ? ensure_di_emwin() : __atomic_load_n(&g_di_emwin, __ATOMIC_ACQUIRE);
-        if (!tgt) return;
-        if (excl_fg) flags = kind == MOUSE ? (RIDEV_CAPTUREMOUSE | RIDEV_NOLEGACY) : (RIDEV_NOHOTKEYS | RIDEV_NOLEGACY);
-        else flags = RIDEV_INPUTSINK;
-    }
-    tt_user_dinput_raw_input(usage, flags, tgt);
 }
 HRESULT Device::handle_input_lost()
 {

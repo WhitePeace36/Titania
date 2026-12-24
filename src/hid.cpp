@@ -1897,6 +1897,24 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
             if (it != evdev_joy_ids.end()) ev_joy_id = it->second;
         }
         if (!ev_joy_id || !tt_joy_info_of(ev_joy_id, &ev_ji)) {
+            /* Replug on the same port without a new SetupDi scan leaves evdev_joy_ids[di] stale:
+             * rescan live joysticks off-lock and match by HID path (ignoring \\?\ vs \\.\ prefix). */
+            ev_joy_id = 0;
+            tt_joy_info js[16];
+            int nj = std::min(tt_joy_list(js, 16), 16);
+            for (int i = 0; i < nj; i++) {
+                char jp[512];
+                tt_joy_hid_path(&js[i], jp, sizeof jp);
+                if (strlen(jp) > 4 && !strcasecmp(jp + 4, path + 4)) {
+                    ev_ji = js[i];
+                    ev_joy_id = js[i].id;
+                    tt::ScopedLock l(devs_lock);
+                    evdev_joy_ids[di] = ev_joy_id;
+                    break;
+                }
+            }
+        }
+        if (!ev_joy_id) {
             tt_set_last_error(ERROR_FILE_NOT_FOUND);
             return INVALID_HANDLE_VALUE;
         }

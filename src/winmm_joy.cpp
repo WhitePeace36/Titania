@@ -70,8 +70,13 @@ void refresh()
 }
 
 /* the evdev codes behind X Y Z R U V (-1: absent) */
-void axis_codes(const tt_joy_info &j, int *ax)
+void axis_codes(const tt_joy_info &j, const tt_pad_layout &play, int *ax)
 {
+    if (play.xbox) {
+        ax[0] = play.ax[0]; ax[1] = play.ax[1]; ax[2] = play.ax[2];
+        ax[3] = play.ax[5]; ax[4] = play.ax[3]; ax[5] = play.ax[4];
+        return;
+    }
     auto pick = [&](std::initializer_list<int> c) { for (int k : c) if (j.abs[k].present) return k; return -1; };
     ax[0] = pick({ ABS_X }); ax[1] = pick({ ABS_Y }); ax[2] = pick({ ABS_Z, ABS_THROTTLE, ABS_GAS });
     ax[3] = pick({ ABS_RZ, ABS_RUDDER, ABS_BRAKE }); ax[4] = pick({ ABS_RX }); ax[5] = pick({ ABS_RY });
@@ -98,10 +103,7 @@ UINT caps_w(UINT_PTR id, JOYCAPSW *c, UINT size)
     tt_pad_layout play;
     tt_pad_layout_of(&j, &play);
     int ax[6];
-    if (play.xbox) {
-        ax[0] = play.ax[0]; ax[1] = play.ax[1]; ax[2] = play.ax[2];
-        ax[3] = play.ax[5]; ax[4] = play.ax[3]; ax[5] = play.ax[4];
-    } else axis_codes(j, ax);
+    axis_codes(j, play, ax);
     c->wMid = j.vendor; c->wPid = j.product;
     WCHAR *w = tt_u2w(j.name, -1);
     for (int i = 0; i < 31 && w[i]; i++) c->szPname[i] = w[i];
@@ -143,10 +145,7 @@ UINT pos_ex(UINT id, JOYINFOEX *info)
     tt_pad_layout play;
     tt_pad_layout_of(&j, &play);
     int ax[6];
-    if (play.xbox) {
-        ax[0] = play.ax[0]; ax[1] = play.ax[1]; ax[2] = play.ax[2];
-        ax[3] = play.ax[5]; ax[4] = play.ax[3]; ax[5] = play.ax[4];
-    } else axis_codes(j, ax);
+    axis_codes(j, play, ax);
     DWORD fl = info->dwFlags, *out[6] = { &info->dwXpos, &info->dwYpos, &info->dwZpos, &info->dwRpos, &info->dwUpos, &info->dwVpos };
     for (int a = 0; a < 6; a++) {
         if (!(fl & (JOY_RETURNX << a))) continue;
