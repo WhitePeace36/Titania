@@ -36,6 +36,7 @@ full) huge 8m "$RT" $X full "Z:$D/run" ;;
 own) "$RT" $X own ;;
 watch)
     command -v strace >/dev/null && strace -qq -o /dev/null true 2>/dev/null || { echo "SKIP: no strace"; exit 0; }
+    "$RT" hello.exe >/dev/null   # makes the prefix: under strace that takes 4 s
     strace -f -qq -o "$D/log" -e signal=none -P anon_inode:inotify -e trace=close -e inject=close:delay_enter=600000 "$RT" $X watch "Z:$D/tree" 600 ;;
 *) echo "FAIL: no part $PART"; exit 1 ;;
 esac
