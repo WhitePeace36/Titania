@@ -5827,6 +5827,8 @@ run "test_net_sockets_1440 send (NETST-17, NETST-14: blocking 4 MB send/WSASend 
 run "test_net_sockets_1440 w11 (W11-10, NETST-11: UDP 0.0.0.0/127.255.255.255, multicast bind/membership, AF_UNIX bind/connect/ConnectEx codes)" "TEST_NET_SOCKETS_1440 w11 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_net_sockets_1440.exe w11
 run "test_net_sockets_1440 http (NAMESRV-1, SNU-16: WinHTTP send timeout, WinINet send/data-send/data-recv timeouts and MAX_CONNS_PER_SERVER)" "TEST_NET_SOCKETS_1440 http OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_net_sockets_1440.exe http
 run "test_net_sockets_1440 resolve (NAMESRV-1: WinHttpSetTimeouts resolve_ms with long or infinite connect_ms)" "TEST_NET_SOCKETS_1440 resolve OK" skip="NAME SERVER SKIP" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/name_server.sh ../titania test_net_sockets_1440.exe resolve
+run "test_crt_dbghelp_1440 walk (EXC2-7: remote StackWalk64 and SymFunctionTableAccess64 on suspended thread of another process)" "TEST_CRT_DBGHELP_1440 walk OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_crt_dbghelp_1440.exe walk
+run "test_crt_dbghelp_1440 ansi (DUP-3, ANSI3-8: CP_ACP accented paths in dbghelp, imagehlp, and cabinet)" "TEST_CRT_DBGHELP_1440 ansi OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_crt_dbghelp_1440.exe ansi
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

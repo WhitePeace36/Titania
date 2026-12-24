@@ -2475,7 +2475,9 @@ static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, cha
     for (const auto &d : dbg_dirs) append_raw(&d, sizeof d);
     for (const auto &pl : dbg_payloads) if (!pl.empty()) append_raw(pl.data(), pl.size());
 
-    if (DWORD e = tt_save_file(out_win.c_str(), dbg_blob.data(), dbg_blob.size()))
+    tt::A16 out_w(out_win.c_str(), -1, tt_file_cp());
+    if (!out_w.c_str()) return abort_unmod(ERROR_NOT_ENOUGH_MEMORY);
+    if (DWORD e = tt_save_file(out_w.c_str(), dbg_blob.data(), dbg_blob.size()))
         return abort_unmod(e == ERROR_FILE_NOT_FOUND ? ERROR_PATH_NOT_FOUND : e);   /* (inferred) */
 
     if (!(Flags & SPLITSYM_SYMBOLPATH_IS_SRC_)) {
@@ -2530,7 +2532,8 @@ static BOOL update_debug_info_file_impl(const char *ImageFileName, const char *S
 
     std::string found_win, found_unix;
     for (const auto &c : candidates) {
-        char *u = tt_win_to_unix(c.c_str());
+        tt::AU cu(c.c_str(), tt_file_cp());
+        char *u = cu.c_str() ? tt_win_to_unix(cu.c_str()) : nullptr;
         if (!u) continue;
         struct stat st;
         if (stat(u, &st) == 0 && S_ISREG(st.st_mode)) {

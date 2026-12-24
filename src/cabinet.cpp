@@ -1140,7 +1140,8 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
         return (LONG)0x80070003; /* HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) */
     }
     std::string cab_win(szCabName, cab_len);
-    char *cab_unix = tt_win_to_unix(cab_win.c_str());
+    tt::AU cab_u8(cab_win.c_str(), tt_file_cp());
+    char *cab_unix = cab_u8.c_str() ? tt_win_to_unix(cab_u8.c_str()) : nullptr;
     if (!cab_unix) return (LONG)0x80004005; /* E_FAIL */
     int cfd;
     do {
@@ -1186,7 +1187,8 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
 
     std::string dst_win(dest->Destination, strnlen(dest->Destination, sizeof(dest->Destination)));
     int dst_dir_fd = -1;
-    if (char *du = tt_win_to_unix(dst_win.empty() ? "." : dst_win.c_str())) {
+    tt::AU dst_u8(dst_win.empty() ? "." : dst_win.c_str(), tt_file_cp());
+    if (char *du = dst_u8.c_str() ? tt_win_to_unix(dst_u8.c_str()) : nullptr) {
         do {
             dst_dir_fd = open(du, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         } while (dst_dir_fd < 0 && errno == EINTR);
@@ -1338,7 +1340,8 @@ static WINAPI void tt_DeleteExtractedFiles(SESSION_ *ps)
                         if (!full_win.empty() && full_win.back() != '\\' && full_win.back() != '/')
                             full_win.push_back('\\');
                         full_win += rel;
-                        char *up = tt_win_to_unix(full_win.c_str());
+                        tt::AU full_u8(full_win.c_str(), tt_file_cp());
+                        char *up = full_u8.c_str() ? tt_win_to_unix(full_u8.c_str()) : nullptr;
                         if (up) {
                             unlink(up);
                             free(up);
