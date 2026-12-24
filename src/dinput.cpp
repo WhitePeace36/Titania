@@ -2077,8 +2077,12 @@ void Device::release()
     was = is_acquired;
     excl_mouse = was && d.kind == MOUSE && (coop & DISCL_EXCLUSIVE);
     (void)unacquire_locked();                 /* (each effect holds a reference: there are none) */
+    /* the controller keeps its gain: full again for the next program, unless another device object works with it */
+    bool full_gain = d.kind == JOY && d.ff && (ff_gain != 10000 || paused || !actuators);
+    for (Device *o : acquired) if (o->d.kind == JOY && o->d.joy_id == d.joy_id) full_gain = false;
     pthread_mutex_unlock(&lock);
     pthread_mutex_unlock(&di_lock);
+    if (full_gain) tt_joy_ff_set(d.joy_id, FF_GAIN, 0xFFFF);
     if (excl_mouse) tt_user_dinput_exclusive_mouse(false);
     if (was && version >= 0x800) update_raw_input_for(d.kind);
     if (notify) tt_object_release(notify);

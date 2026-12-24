@@ -106,6 +106,7 @@ struct Pad {
     int ff_id = -1;
     int ff_pins = 0;                 /* tt_joy_ff_* calls using fd outside xi.lock; closed: freed by the last one */
     bool closed = false, ff_gain_low = false;   /* ff_gain_low: FF_GAIN set below 0xFFFF */
+    bool ff_gain_known = false;      /* this process has written FF_GAIN (take_full_gain) */
     XINPUT_VIBRATION vib = {};
     UINT64 ff_armed_at = 0;
     bool ff_sent = false;            /* the motors have ff_s/ff_w, written at ff_sent_at */
@@ -331,6 +332,7 @@ struct RumbleJob {
     int fd;
     int ff_id;
     WORD strong, weak;
+    bool full_gain;
 };
 struct RumbleJobs {
     RumbleJob sbuf[2];
@@ -344,6 +346,15 @@ struct RumbleJobs {
     bool empty() const { return scount == 0; }
 };
 void free_pad(Pad *p);
+int ff_write(int fd, int code, int value);
+
+/* The kernel keeps a device's FF_GAIN when a program ends, also one that crashed with a low one: before its first effect a
+ * process that has not chosen a gain itself sets it to full. true: the caller does that now (xi.lock held) */
+bool take_full_gain(Pad &p)
+{
+    if (p.ff_gain_known || !(p.ffbits[FF_GAIN / 8] & (1 << (FF_GAIN % 8)))) return false;
+    return p.ff_gain_known = true;
+}
 
 /* stage a motor write (xi.lock held); real evdev ioctl/write runs unlocked in run_rumble_jobs() */
 void send_rumble_locked(Pad &p, WORD strong, WORD weak, RumbleJobs &jobs)
@@ -354,14 +365,14 @@ void send_rumble_locked(Pad &p, WORD strong, WORD weak, RumbleJobs &jobs)
     }
     p.ff_sent = true; p.ff_s = strong; p.ff_w = weak; p.ff_sent_at = now_ms(); p.ff_pend = false;
     if (p.synthetic) {
-        if (p.fflog) { fprintf(p.fflog, "rumble %u %u\n", strong, weak); fflush(p.fflog); }
+        if (p.fflog) { fprintf(p.fflog, "%srumble %u %u\n", (strong || weak) && take_full_gain(p) ? "gain 65535\n" : "", strong, weak); fflush(p.fflog); }
         return;
     }
     if (!p.ff) return;
     if (!strong && !weak && p.ff_id < 0) { p.ff_armed_at = 0; return; }
     p.ff_busy = true;
     p.ff_pins++;
-    jobs.push_back({ &p, p.fd, p.ff_id, strong, weak });
+    jobs.push_back({ &p, p.fd, p.ff_id, strong, weak, (strong || weak) && take_full_gain(p) });
 }
 /* execute staged rumble ioctl/write outside xi.lock so slow Bluetooth/HID drivers never stall input */
 void run_one_rumble_job(const RumbleJob &j)
@@ -376,6 +387,7 @@ void run_one_rumble_job(const RumbleJob &j)
             do { w = write(j.fd, &e, sizeof e); } while (w < 0 && errno == EINTR);
         }
     } else {
+        if (j.full_gain) ff_write(j.fd, FF_GAIN, 0xFFFF);
         struct ff_effect fe = {};
         fe.type = FF_RUMBLE;
         fe.id = (int16_t)j.ff_id;
@@ -1386,8 +1398,11 @@ template <class L, class IO> int ff_call(uint32_t id, L locked, IO io)
 }
 int tt_joy_ff_upload(uint32_t id, struct ff_effect *e)
 {
+    bool full_gain = false;
     return ff_call(id, [&](Pad &p) {
+        full_gain = take_full_gain(p);
         if (!p.synthetic) return FF_OUTSIDE;
+        if (full_gain) synth_log(p, "gain 65535\n");
         if (e->id < 0) e->id = (int16_t)p.synth_ff_next++;
         synth_log(p, "upload %d type %d dir %u len %u delay %u", e->id, e->type, e->direction, e->replay.length, e->replay.delay);
         if (e->type == FF_CONSTANT) synth_log(p, " level %d", e->u.constant.level);
@@ -1397,6 +1412,7 @@ int tt_joy_ff_upload(uint32_t id, struct ff_effect *e)
         synth_log(p, "\n");
         return (int)e->id;
     }, [&](int fd) {
+        if (full_gain) ff_write(fd, FF_GAIN, 0xFFFF);
         int rc = evdev_ioctl(fd, EVIOCSFF, e);
         return rc < 0 ? -errno : (int)e->id;
     });
@@ -1423,7 +1439,7 @@ int tt_joy_ff_erase(uint32_t id, int effect)
 int tt_joy_ff_set(uint32_t id, int code, int value)
 {
     return ff_call(id, [&](Pad &p) {
-        if (code == FF_GAIN) p.ff_gain_low = value != 0xFFFF;   /* restored when the pad closes */
+        if (code == FF_GAIN) { p.ff_gain_low = value != 0xFFFF; p.ff_gain_known = true; }   /* low: restored when the pad closes */
         if (!p.synthetic) return FF_OUTSIDE;
         synth_log(p, "%s %d\n", code == FF_GAIN ? "gain" : "autocenter", value);
         return 0;
