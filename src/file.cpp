@@ -576,11 +576,26 @@ static NTSTATUS win32_to_file_ntstatus(DWORD err)
 }
 static inline void set_file_win_err(DWORD err) { set_file_err(err, win32_to_file_ntstatus(err)); }
 
+/* The attributes to store for a file that CREATE_ALWAYS or TRUNCATE_EXISTING empties, 0: they stay. As recorded (sweep208
+ * attr.CreateFileW.*): HIDDEN and SYSTEM of the file have to be named by CREATE_ALWAYS (bug: hidden settings were overwritten),
+ * which then sets the ones it names; ARCHIVE is set by both */
+static constexpr DWORD NEW_CONTENTS_REFUSED = ~0u;
+static bool parse_dosattrib_val(const char *v, ssize_t n, DWORD *out);
+static DWORD attrs_of_new_contents(int fd, bool create, DWORD flags)
+{
+    char v[32];
+    DWORD old = FILE_ATTRIBUTE_ARCHIVE;
+    parse_dosattrib_val(v, fgetxattr(fd, "user.DOSATTRIB", v, sizeof v - 1), &old);
+    if (create && (old & 6 /* HIDDEN | SYSTEM */ & ~flags)) return NEW_CONTENTS_REFUSED;
+    const DWORD now = old | FILE_ATTRIBUTE_ARCHIVE | (create ? flags & 0x106 /* HIDDEN | SYSTEM | TEMPORARY */ : 0);
+    return now != old ? now : 0;
+}
 /* refused (ERROR_PRIVILEGE_NOT_HELD for the creator's SACL): 1: a file that exists is opened, none is made; 2: that is
  * refused too, after the errors of its name (sweep190, q1440.exists.CreateFileW.*)
  * made: a directory this call has just made (NtCreateFile): its descriptor is not asked, a creator gets the access it wants
+ * attrs: CreateFile itself, whose attributes count for a file that is there too (attrs_of_new_contents)
  * again: how often this call has already seen the name come or go between its look and the open */
-static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow = false, int refused = 0, const struct stat *made = nullptr, int again = 0);
+static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow = false, int refused = 0, const struct stat *made = nullptr, bool attrs = false, int again = 0);
 HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags)
 {
     return create_file_impl(wpath, acc, share, disp, flags, true);
@@ -596,7 +611,7 @@ static bool local_name_is_file(const char *dn)
 }
 /* nofollow (OBJ_DONT_REPARSE): the last component is opened with O_NOFOLLOW, so a link swapped in after NtCreateFile's
  * check fails the open (STATUS_REPARSE_POINT_ENCOUNTERED) instead of being followed; Titania's own aliases still open */
-static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow, int refused, const struct stat *made, int again)
+static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow, int refused, const struct stat *made, bool attrs, int again)
 {
     const bool no_new = refused && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING;
     auto not_made = [&](const char *path) {
@@ -1103,7 +1118,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         extern void tt_ci_cache_invalidate_dir(const char *unix_path);
         tt_ci_cache_invalidate_dir(up);
         free(up);
-        return create_file_impl(wpath, acc, share, disp, flags, strict_trunc, nofollow, refused, made, again + 1);
+        return create_file_impl(wpath, acc, share, disp, flags, strict_trunc, nofollow, refused, made, attrs, again + 1);
     }
     if (fd < 0 && (errno == EACCES || errno == EROFS || errno == ETXTBSY) && max_allow && !wr && !truncate && (!(of & O_CREAT) || existed) && !fifo_meta) {
         /* MAXIMUM_ALLOWED on a read-only file or ROFS: fall back from O_RDWR to O_RDONLY and drop write rights */
@@ -1175,6 +1190,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         TT_TRACE("CreateFile(%s): share conflict %u\n", wpath, e);
         tt_object_release(o); set_file_win_err(e); return INVALID_HANDLE_VALUE;
     }
+    const DWORD dos = attrs && existed && truncate && !is_ads && have_fst && S_ISREG(fst.st_mode) ? attrs_of_new_contents(fd, disp == CREATE_ALWAYS, flags) : 0;
+    if (dos == NEW_CONTENTS_REFUSED) { tt_object_release(o); set_file_win_err(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
     /* a file this call created is empty already: no change event for it */
     truncate = truncate && have_fst && fst.st_size;
     if (truncate) {
@@ -1198,6 +1215,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         DWORD e = tt_errno_to_win(errno);
         o->u.file.delete_on_close = false;
         tt_handle_close_if(h, o); set_file_win_err(e); return INVALID_HANDLE_VALUE;
+    }
+    if (dos) {   /* (before the mode: user.* attributes need write permission) */
+        char v[20];
+        fsetxattr(fd, "user.DOSATTRIB", v, (size_t)snprintf(v, sizeof v, "0x%x", (unsigned)dos), 0);
     }
     if (existed && disp == CREATE_ALWAYS && (flags & FILE_ATTRIBUTE_READONLY)) fchmod(fd, 0444);
     tt_set_last_error(existed && (disp == CREATE_ALWAYS || disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
@@ -1301,7 +1322,8 @@ static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DW
             refused = tt_sa_refuses_new(e, sa) ? 1 : 2;
         }
     }
-    HANDLE h = create_file_impl(n, a, s, d, f, strict_trunc, nofollow, refused, made);
+    /* (NtCreateFile comes with strict_trunc false: nothing of it is recorded) */
+    HANDLE h = create_file_impl(n, a, s, d, f, strict_trunc, nofollow, refused, made, strict_trunc);
     if (__builtin_expect(tt_frame_trace, 0)) tt_frame_count(h == INVALID_HANDLE_VALUE ? TT_CALL_OPEN_FAILED : TT_CALL_OPEN);
     if (h != INVALID_HANDLE_VALUE && (f & 0xA8000000u))   /* every kind of open (bug: regular files only) */
         if (tt::Ref o = tt::handle(h, TT_OBJ_FILE)) tt_file_note_open_flags(o.get(), f);

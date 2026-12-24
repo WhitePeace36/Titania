@@ -1,5 +1,5 @@
 #!/bin/sh
-# file_dates.sh FOLDER_OF_THE_TESTS PART...: test_file_dates_1440.exe in an empty folder: race (a name comes or goes while it is opened).
+# file_dates.sh FOLDER_OF_THE_TESTS PART...: test_file_dates_1440.exe in an empty folder: race (a name comes or goes while it is opened), attrs.
 . "$(dirname "$0")/in_sandbox.sh"
 B=$1; shift
 T=$B/../titania X=$B/test_file_dates_1440.exe

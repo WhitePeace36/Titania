@@ -1,11 +1,12 @@
 /*
- * CreateFile on a name that another program makes or deletes at that moment
+ * CreateFile on a name that another program makes or deletes at that moment and on files with attributes
  * (batch FILE-DATES). Started by file_dates.sh: PART FOLDER.
  */
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <sddl.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -70,9 +71,54 @@ static void race(void)
     LocalFree(sa.lpSecurityDescriptor);
 }
 
+/* ---- DUP-8, DL-8: win26100 run17 p16_sweep208 q1440.attr.CreateFileW.*, x64 and x86 alike; 0: refused with 5, nothing changed */
+static void attrs(void)
+{
+    static const WORD given[8] = { 0x80, 2, 4, 6, 1, 0x20, 0x100, 0x2000 };
+    static const struct { DWORD how, error; WORD old, after[8]; } t[] = {
+        { CREATE_ALWAYS, 183, 0x80, { 0x20, 0x22, 0x24, 0x26, 0x21, 0x20, 0x120, 0x20 } },
+        { CREATE_ALWAYS, 183, 2,    { 0, 0x22, 0, 0x26, 0, 0, 0, 0 } },
+        { CREATE_ALWAYS, 183, 4,    { 0, 0, 0x24, 0x26, 0, 0, 0, 0 } },
+        { CREATE_ALWAYS, 183, 6,    { 0, 0, 0, 0x26, 0, 0, 0, 0 } },
+        { CREATE_ALWAYS, 183, 1,    { 0 } },
+        { TRUNCATE_EXISTING, 0, 0x80, { 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20 } },
+        { TRUNCATE_EXISTING, 0, 2,    { 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22 } },
+        { TRUNCATE_EXISTING, 0, 4,    { 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24 } },
+        { TRUNCATE_EXISTING, 0, 6,    { 0x26, 0x26, 0x26, 0x26, 0x26, 0x26, 0x26, 0x26 } },
+        { TRUNCATE_EXISTING, 0, 1,    { 0 } },
+        { OPEN_ALWAYS, 183, 0x80, { 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80 } },
+        { OPEN_ALWAYS, 183, 2,    { 2, 2, 2, 2, 2, 2, 2, 2 } },
+        { OPEN_ALWAYS, 183, 4,    { 4, 4, 4, 4, 4, 4, 4, 4 } },
+        { OPEN_ALWAYS, 183, 6,    { 6, 6, 6, 6, 6, 6, 6, 6 } },
+        { OPEN_ALWAYS, 183, 1,    { 0 } },
+    };
+    const char *p = at("file");
+    for (size_t i = 0; i < ARRAYSIZE(t); i++) for (int g = 0; g < 8; g++) {
+        put(p, "12345");
+        CHECK(SetFileAttributesA(p, t[i].old), "%lu", GLE);
+        SetLastError(0xdead);
+        HANDLE f = CreateFileA(p, GENERIC_WRITE, 7, NULL, t[i].how, given[g], NULL);
+        DWORD e = GetLastError(), after = t[i].after[g];
+        CHECK((f != INVALID_HANDLE_VALUE) == (after != 0) && e == (after ? t[i].error : 5), "how %lu old %x given %x: %p, error %lu", (unsigned long)t[i].how, t[i].old, given[g], f, (unsigned long)e);
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        e = GetFileAttributesA(p);
+        CHECK(e == (after ? after : t[i].old), "how %lu old %x given %x: %lx afterwards", (unsigned long)t[i].how, t[i].old, given[g], (unsigned long)e);
+        CHECK(!strcmp(text(p), after && t[i].how != OPEN_ALWAYS ? "" : "12345"), "how %lu old %x given %x: \"%s\"", (unsigned long)t[i].how, t[i].old, given[g], text(p));
+        SetFileAttributesA(p, FILE_ATTRIBUTE_NORMAL);
+        CHECK(DeleteFileA(p), "%lu", GLE);
+    }
+    /* fopen is that CreateFile */
+    put(p, "12345"); SetFileAttributesA(p, FILE_ATTRIBUTE_HIDDEN);
+    errno = 0;
+    FILE *c = fopen(p, "w");
+    CHECK(!c && errno == EACCES, "%p, errno %d", (void *)c, errno);
+    if (c) fclose(c);
+    CHECK(!strcmp(text(p), "12345"), "\"%s\"", text(p));
+}
+
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*f)(void); } parts[] = { { "race", race } };
+    static const struct { const char *name; void (*f)(void); } parts[] = { { "race", race }, { "attrs", attrs } };
     if (argc != 3) return 2;
     D = argv[2];
     for (size_t i = 0; i < ARRAYSIZE(parts); i++) if (!strcmp(argv[1], parts[i].name)) { parts[i].f(); return g_fail != 0; }
