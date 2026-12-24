@@ -8905,6 +8905,9 @@ tests/test_ports_1440.c        ^test_ports_1440
 src/iocp.cpp                   ^test_port_end_1440
 src/sync.cpp                   ^test_port_end_1440_(wait|raw|packet)
 src/process_suspend.cpp        ^test_port_end_1440_(wait|raw)\b
+src/process_suspend.cpp        ^test_suspend_2_1440
+src/syscall.cpp                ^test_(suspend_2_1440|port_end_1440_raw)
+tests/test_suspend_2_1440.c    ^test_suspend_2_1440
 src/ntdll_alpc_ext.cpp         ^test_port_end_1440_alpc\b
 src/ntdll_syscalls_ext.cpp     ^test_port_end_1440_alpc\b
 src/ntdll_alpc_internal.h      ^test_port_end_1440_alpc\b

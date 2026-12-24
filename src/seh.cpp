@@ -4832,6 +4832,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     /* a system call made with the trap flag set has returned (syscall.cpp put the flag back on its way out): the
      * step is the program's, at the address the call returns to, as Windows reports it after "syscall" */
     if (single_step && pe_thread && tt_syscall_step_exit(ucv)) pc = (DWORD64)uc->uc_mcontext.gregs[REG_RIP];
+    if (single_step && pc == (DWORD64)(uintptr_t)tt_pe_ret_tramp && tt_pe_ret_apply(ucv)) return;   /* (a SetThreadContext pending there: its flags say whether to step) */
     bool known = chkstk_fault, host_fault = false;
     if (pe_thread && !known && !walking) known = is_known_code_signal(pc, tt_in_fault_handler == 1);
     /* No module or function table: the program's when it runs in memory the program allocated (a JIT without

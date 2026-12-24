@@ -401,6 +401,7 @@ static bool at_syscall(void *uc, uintptr_t *caller)
 }
 #ifdef __x86_64__
 extern "C" bool tt_seh_leaving(uintptr_t pc);   /* seh.cpp */
+extern bool tt_sud_leaving(uintptr_t pc);   /* syscall.cpp */
 #endif
 /* true: do not stop here, the suspender asks again */
 static int guard_fault_test, guard_faults __attribute__((unused));   /* test hook op 45 (x86-64) */
@@ -410,7 +411,7 @@ static bool pc_no_stop(void *uc)
     const nostop_tab *ns = nostop_snapshot();
     uintptr_t pc = UC_PC(uc), caller;
 #ifdef __x86_64__
-    if (tt_seh_leaving(pc)) return true;   /* a few instructions: a context set there would come too late (tt_pe_new) */
+    if (tt_seh_leaving(pc) || tt_sud_leaving(pc)) return true;   /* a few instructions: a context set there would come too late (tt_pe_new) */
 #endif
     /* busy: the calls malloc makes under its arena lock, and every call of the dynamic linker (it reads and maps
      * files under its load lock when a host library calls dlopen: the Vulkan loader's ICDs, NSS and gconv
@@ -780,8 +781,10 @@ static void context_merge(CONTEXT *now, const CONTEXT *set, const CONTEXT *shown
  * A SetThreadContext that changes it takes effect when the call returns to the program: its return address is
  * replaced by tt_pe_ret_tramp, whose ud2 the fault handlers give to tt_pe_ret_apply. Through the signal frame every
  * register and the trap flag are applied at once, so a single step traps after the first instruction of the
- * program's. Not found (no unwind table on the way, a signal frame in between: a fault's dispatch, an emulated
- * system call): the host context, as before.
+ * program's. The program's own system call (x64: tt_sud_nt_entry, whose frame holds the address and the stack pointer it goes on
+ * with) and on i386 the call of ntdll's stub return to the program the same way: a thread that waits there goes on waiting and
+ * takes the new context when the wait is over (recorded on Win11 26100, run29 sweep460 q1440.context.*).
+ * Not found (no unwind table on the way, a signal frame in between: a fault's dispatch): the host context, as before.
  * Bug: the context of a thread stopped in host code was Titania's: stack walks met host frames, a SetThreadContext
  * that moved the stack pointer left it in a dead part of the host stack, and the trap flag trapped in host code
  * ("fatal signal 5"). */
@@ -962,7 +965,7 @@ static int cfi_enc_size(uint8_t enc)
 #endif
 struct pe_walk {
     uintptr_t pc, ra, *slot, host_ip, host_fn, called, gr[16];   /* the start of the function of host_ip (1: stopped in the program's code), and of the one it called */
-    bool started, pend;
+    bool started, pend, sys;   /* sys: the program's frame is a system call's (own instruction; i386: ntdll's stub) */
     int frames, rec;
 #ifdef __x86_64__
     uintptr_t sp0;      /* the stack pointer where the thread stopped */
@@ -1032,10 +1035,11 @@ static void pe_xmm_frame(pe_walk *w, struct _Unwind_Context *uc, uintptr_t ip, b
 #endif
 /* SetThreadContexts pending on a return to the program, keyed by the slot of that return address (on the stack of
  * the thread or fiber that runs it): a nested one (a Set while the thread is in a callback inside the call) keeps the
- * outer one, as on Windows, and a fiber that goes on on another thread finds its own. state: generation << 2 | 0 free,
+ * outer one, as on Windows, and a fiber that goes on on another thread finds its own. at: the word below the program's stack
+ * pointer after the return (the slot; for a system call of its own the slot lies on the system call stack). state: generation << 2 | 0 free,
  * 1 being written or applied, 2 pending. Only the thread that runs the stack arms, shows and applies a record. */
 struct alignas(16) pe_ctx16 { CONTEXT c; };
-struct pe_rec { pe_ctx16 set, shown; uintptr_t *slot, ra, orig_slot; uint32_t state; uint8_t ymm; alignas(16) uint8_t ymmh[256]; };   /* ymm: the Set's YMM upper halves (ymmh) load too */
+struct pe_rec { pe_ctx16 set, shown; uintptr_t *slot, ra, orig_slot, at; uint32_t state; uint8_t ymm; alignas(16) uint8_t ymmh[256]; };   /* ymm: the Set's YMM upper halves (ymmh) load too */
 enum { PE_RECS = 16 };
 static pe_rec *pe_recs;   /* allocated with the first suspension (suspend_begin) */
 /* The thread armed a record since it last looked. A raise, an unwind and a longjmp leave the call without a return to its slot:
@@ -1053,6 +1057,11 @@ static int pe_rec_at(const uintptr_t *slot)
         if ((__atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE) & 3) == 2 && tab[i].slot == slot) return i;
     return -1;
 }
+/* pe_rec.at of the frame shown (pe_show) with this slot */
+static uintptr_t pe_at(const uintptr_t *slot, const CONTEXT *shown)
+{
+    return TT_64 && CTX_SP(shown) != (uintptr_t)slot ? CTX_SP(shown) - sizeof(void *) : (uintptr_t)slot;   /* (equal: its own suspension's leaf frame) */
+}
 /* a record for a new Set pending at slot, taken (state 1; *gen: its state). Records of returns that cannot come any
  * more are freed first: the same slot (its call was left another way), slots of this stack below where it stopped
  * (sp); when none is free, slots that no longer hold tt_pe_ret_tramp or are gone (read under the guard). */
@@ -1065,7 +1074,7 @@ static pe_rec *pe_rec_claim(tt_thread *t, uintptr_t *slot, uintptr_t sp, uint32_
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < PE_RECS; i++) {
             uint32_t v = __atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE);
-            uintptr_t s = (uintptr_t)tab[i].slot;
+            uintptr_t s = tab[i].at;
             if ((v & 3) == 2 && (tab[i].slot == slot || (own && s >= lo && s < sp))) pe_rec_take(&tab[i], v, 0);
         }
         for (int i = 0; i < PE_RECS; i++) {
@@ -1094,7 +1103,7 @@ static pe_rec *pe_rec_claim(tt_thread *t, uintptr_t *slot, uintptr_t sp, uint32_
 static bool pe_reserve(tt_thread *t)
 {
     uint32_t gen;
-    pe_rec *r = pe_rec_claim(t, t->susp_pe_slot, (uintptr_t)t->susp_pe_slot, &gen);   /* (below the slot: dead, the walk met no trampoline there) */
+    pe_rec *r = pe_rec_claim(t, t->susp_pe_slot, pe_at(t->susp_pe_slot, t->susp_shown), &gen);   /* (below the slot: dead, the walk met no trampoline there) */
     if (!r) return false;
     t->susp_pe_resv = (int)(r - pe_recs) + 1;
     return true;
@@ -1113,7 +1122,7 @@ extern "C" void tt_pe_stack_gone(const void *lo, const void *hi)
     pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
     for (int i = 0; tab && lo && i < PE_RECS; i++) {
         uint32_t v = __atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE);
-        if ((v & 3) == 2 && (const void *)tab[i].slot >= lo && (const void *)tab[i].slot < hi) pe_rec_take(&tab[i], v, 0);
+        if ((v & 3) == 2 && (const void *)tab[i].at >= lo && (const void *)tab[i].at < hi) pe_rec_take(&tab[i], v, 0);
     }
 }
 void tt_process::pe_thread_gone(tt_thread *t)
@@ -1121,6 +1130,14 @@ void tt_process::pe_thread_gone(tt_thread *t)
     pe_unreserve(t);
     tt_pe_stack_gone(t->stack_limit, t->stack_base);
 }
+/* the program's own way into a system call: the function whose return goes to the program, whatever memory that lies in */
+#ifdef __x86_64__
+extern "C" char tt_sud_nt_entry[];   /* syscall.cpp: its header (guest_rsp, resume_rip = the slot, guest_rflags, ..) */
+#define PE_SYS_ENTRY tt_sud_nt_entry
+#else
+extern "C" char tt_wow64_transition[];
+#define PE_SYS_ENTRY tt_wow64_transition
+#endif
 static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
 {
     pe_walk *w = (pe_walk *)arg;
@@ -1144,8 +1161,9 @@ static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
     if (before) return _URC_END_OF_STACK;   /* a signal handler's code: not a call that returns to the program */
     uintptr_t *slot = (uintptr_t *)_Unwind_GetCFA(uc) - 1;   /* the callee's CFA: right above this return address */
     ip = tt_real_return(ip, (uintptr_t)slot);   /* (bug: with an overflow pending there the program's frame was not found) */
+    w->sys = w->host_fn == (uintptr_t)PE_SYS_ENTRY;
     if (ip == (uintptr_t)tt_pe_ret_tramp) { w->slot = slot; w->pend = true; return _URC_END_OF_STACK; }
-    if (!tt_pe_code_addr(ip)) {
+    if (!w->sys && !tt_pe_code_addr(ip)) {
         if (tt_fiber_switch_fn((uintptr_t)_Unwind_GetRegionStart(uc))) return _URC_END_OF_STACK;
         w->host_ip = ip - 1; w->called = w->host_fn; w->host_fn = (uintptr_t)_Unwind_GetRegionStart(uc);
 #ifdef __x86_64__
@@ -1155,7 +1173,7 @@ static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
     }
     w->ra = ip; w->slot = slot;
     for (int r : pe_gr) w->gr[r] = (uintptr_t)_Unwind_GetGR(uc, r);
-    w->gr[PE_GR_SP] = (uintptr_t)(slot + 1);   /* (the stack pointer is the CFA: libgcc's GetGR of it faults here) */
+    w->gr[PE_GR_SP] = TT_64 && w->sys ? slot[-1] : (uintptr_t)(slot + 1);   /* (the stack pointer is the CFA: libgcc's GetGR of it faults here) */
     return _URC_END_OF_STACK;
 }
 /* the walk from the stop handler (uc: where it stopped); false: stopped in the program's code, or no frame found */
@@ -1184,9 +1202,9 @@ static bool pe_find(tt_thread *t, void *uc, pe_walk *w)
         if (s && s >= sp && s - sp <= (64u << 20) && !(s & (sizeof(void *) - 1))) {
             const uintptr_t held = tt_real_return(*w->slot, s);
             if (w->pend) ok = held == (uintptr_t)tt_pe_ret_tramp && (w->rec = pe_rec_at(w->slot)) >= 0;
-            else ok = held == w->ra && w->ra > 16 && tt::call_before((const uint8_t *)w->ra);
+            else ok = held == w->ra && w->ra > 16 && (w->sys || tt::call_before((const uint8_t *)w->ra));
 #ifndef __x86_64__
-            if (ok && !w->pend) w->gr[4] += ret_pop(w->host_ip);
+            if (ok && !w->pend && !w->sys) w->gr[4] += ret_pop(w->host_ip);
 #endif
         }
     }
@@ -1196,9 +1214,6 @@ static bool pe_find(tt_thread *t, void *uc, pe_walk *w)
 }
 extern void *tt_ntdll_svc_thread_start(void);   /* loader.cpp */
 extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp */
-#ifdef __x86_64__
-extern char tt_sud_nt_entry[], tt_sud_step_jmp1[];   /* syscall.cpp */
-#endif
 /* true: pc is inside a host ELF object (Titania, libc, host libraries) or the Linux vDSO —
  * never a PE module, builtin image (ntdll), or VirtualAlloc JIT buffer (async-signal-safe). */
 static bool is_host_elf_pc(uintptr_t pc)
@@ -1225,22 +1240,6 @@ static _Unwind_Reason_Code host_unwrap_frame(struct _Unwind_Context *uc, void *a
         if (ip != w->pc) return _URC_NO_REASON;
         w->started = true;
     }
-#ifdef __x86_64__
-    /* Raw Windows syscall via SUD (tt_sud_nt_entry on tt_sys_stack): every instruction before
-     * tt_sud_step_jmp1 has CFA = frame+16 (frame[0] = guest_rsp, frame[1] = guest resume RIP);
-     * at/after tt_sud_step_jmp1 (including int 0x2e iretq exit) CFA no longer points to frame+16. */
-    if (ip >= (uintptr_t)tt_sud_nt_entry && ip < (uintptr_t)tt_sud_step_jmp1) {
-        uintptr_t cfa = (uintptr_t)_Unwind_GetCFA(uc);
-        if (cfa >= 16 && !(cfa & 7)) {
-            uintptr_t gsp = ((const uintptr_t *)cfa)[-2];
-            uintptr_t gpc = ((const uintptr_t *)cfa)[-1];
-            if (gpc && !is_host_elf_pc(gpc)) {
-                w->guest_pc = gpc; w->guest_sp = gsp; w->found = true;
-                return _URC_END_OF_STACK;
-            }
-        }
-    }
-#endif
     if (first) return _URC_NO_REASON;
     /* Interrupted on the signal altstack (e.g. SUD SIGSYS / SEH signal handler):
      * the first outer signal frame (before != 0) carries the interrupted guest PC and SP. */
@@ -1253,7 +1252,7 @@ static _Unwind_Reason_Code host_unwrap_frame(struct _Unwind_Context *uc, void *a
     return _URC_NO_REASON;
 }
 /* When pe_find found no returnable PE frame and the thread stopped in raw Linux host-ELF code
- * (internal host-ELF service/threadpool thread, raw SUD syscall, or SUD signal altstack), hide the
+ * (internal host-ELF service/threadpool thread, or SUD signal altstack), hide the
  * host-ELF PC and host stack pointer from GetThreadContext without arming pe_arm. Returns true
  * when c was masked (caller keeps susp_shown + susp_rgn so SetThreadContext round-trips merge
  * cleanly and never overwrite the live host ucontext with the masked RIP/RSP). */
@@ -1303,7 +1302,7 @@ static void pe_show(tt_thread *t, const pe_walk *w, CONTEXT *c, bool self_susp =
         if (r->ymm) { memcpy(t->susp_ymmh, r->ymmh, 256); t->susp_ymm = 1; }
         t->susp_pe_slot = w->slot; t->susp_pe_ra = r->ra; t->susp_pe_rec = w->rec;
     } else {
-        uintptr_t svc = self_susp ? (uintptr_t)tt_ntdll_svc_thread_start() : 0;
+        uintptr_t svc = self_susp && !w->sys ? (uintptr_t)tt_ntdll_svc_thread_start() : 0;
 #ifdef __x86_64__
         c->Rip = svc ? svc : w->ra; c->Rsp = svc ? (uintptr_t)w->slot : w->gr[7];
         c->Rbx = w->gr[3]; c->Rsi = w->gr[4]; c->Rdi = w->gr[5]; c->Rbp = w->gr[6];
@@ -1311,6 +1310,11 @@ static void pe_show(tt_thread *t, const pe_walk *w, CONTEXT *c, bool self_susp =
         c->EFlags &= ~0x100u;
         c->Rcx = c->Rip; c->R11 = c->EFlags; c->Rdx = c->R8 = c->R9 = c->R10 = 0;
         for (unsigned i = 0; i < 10; i++) if (w->xmm_set >> i & 1) c->FltSave.XmmRegisters[6 + i] = w->xmm[i];
+        if (w->sys) {   /* the flags survive a system call; int 0x2e leaves rcx and r11 too */
+            const uintptr_t *f = w->slot - 1;
+            c->R11 = c->EFlags = (DWORD)f[2];
+            if (f[6]) { c->Rcx = f[4]; c->R11 = f[5]; }
+        }
 #else
         c->Eip = svc ? svc : w->ra; c->Esp = svc ? (uintptr_t)w->slot : w->gr[4];
         c->Ebx = w->gr[3]; c->Ebp = w->gr[5]; c->Esi = w->gr[6]; c->Edi = w->gr[7];
@@ -1393,7 +1397,7 @@ static void pe_arm(tt_thread *t, void *uc)
         susp_fatal_log(msg, sizeof msg - 1);
         return;
     }
-    r->slot = slot; r->ra = t->susp_pe_ra; r->orig_slot = tt_real_return(*slot, (uintptr_t)slot);
+    r->slot = slot; r->at = pe_at(slot, sshown); r->ra = t->susp_pe_ra; r->orig_slot = tt_real_return(*slot, (uintptr_t)slot);
     memcpy(&r->shown.c, sshown, sizeof r->shown.c);
     memcpy(&r->set.c, sctx, sizeof r->set.c);
     r->ymm = t->susp_ymm & 2 ? 1 : 0;
@@ -1431,8 +1435,9 @@ extern "C" uintptr_t tt_pe_take(CONTEXT *c, uint8_t *ymmh, bool *ymm)
     memcpy(c, &r->set.c, sizeof *c);
     if ((*ymm = r->ymm)) memcpy(ymmh, r->ymmh, 256);
     *w.slot = r->orig_slot;   /* (the program may go on below it) */
+    const uintptr_t at = r->at;
     __atomic_store_n(&r->state, v & ~3u, __ATOMIC_RELEASE);
-    return (uintptr_t)w.slot;
+    return at;
 }
 #endif
 /* From the fault handlers (seh.cpp, seh32.cpp): the ud2 of tt_pe_ret_tramp, reached by the return to the program.
@@ -1451,7 +1456,7 @@ extern "C" bool tt_pe_ret_apply(void *uc)
         uintptr_t s = (uintptr_t)tab[i].slot;
         if ((v & 3) != 2) continue;
 #ifdef __x86_64__
-        if (s + 8 != sp) continue;
+        if (tab[i].at + 8 != sp) continue;
 #else
         /* after a "ret N": the nearest below sp on this stack that still holds the trampoline */
         if (s < lo || s + 4 > sp || sp - (s + 4) > 0xFFFF || (best >= 0 && s < (uintptr_t)tab[best].slot)) continue;
