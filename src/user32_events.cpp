@@ -2078,6 +2078,13 @@ void tt_user32::post_mouse(tt_window *w, UINT msg, WPARAM extra)
         w = topmost_child(NULL, [&](tt_window *c) {
             return c->visible && !c->minimized && !tt_window_is_click_through(c) && on_window(c, p);
         });
+    } else if (!t && w && (w->exstyle & 0x20 /* WS_EX_TRANSPARENT */) && w->thread) {
+        /* Win11 26100 (sweep147 hit/hit2): WS_EX_TRANSPARENT without WS_EX_LAYERED passes through only to same-thread windows */
+        tt_window *under = topmost_child(NULL, [&](tt_window *c) {
+            return c != w && c->visible && !c->minimized && !tt_window_is_click_through(c) &&
+                   !(c->exstyle & 0x20) && c->thread == w->thread && z_above(w, c) && on_window(c, p);
+        });
+        if (under) w = under;
     }
     if (w && tt_xembed_route_mouse(w->hwnd, p, msg, mouse_keys() | extra, t != NULL)) return;   /* over a child of another process */
     if (!t) t = w ? deepest_child(w, p) : NULL;

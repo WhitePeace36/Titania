@@ -15,6 +15,7 @@
 #include "com.h"
 #include "nls.h"
 #include "controls_ref.h"
+#include "util/acp_cut.h"
 #include "util/stdcall_takes.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
@@ -2032,12 +2033,8 @@ static void comboex_send_endedit(comboex_state *s, int sel, int why)
         NMCBEENDEDITA_ nm = {};
         nm.hdr = { s->hwnd, id, (UINT)-805 /* CBEN_ENDEDITA */ };
         nm.fChanged = TRUE; nm.iNewSelection = sel; nm.iWhy = why;
-        if (!txt.empty()) {
-            tt::A8 a((const WCHAR *)txt.c_str());
-            size_t n = std::min<size_t>(strlen(a.c_str()), 259);
-            memcpy(nm.szText, a.c_str(), n);
-            nm.szText[n] = 0;
-        }
+        if (!txt.empty())
+            tt_utf16_to_acp_cut((const WCHAR *)txt.data(), txt.size(), nm.szText, sizeof nm.szText);
         pSm(par, 0x004E /* WM_NOTIFY */, id, (LPARAM)&nm);
     }
 }
@@ -2066,11 +2063,12 @@ static void cbe_text_out(const std::u16string &s, void *buf, int cap, bool ansi)
         if (n) memcpy(buf, s.data(), n * sizeof(WCHAR));
         ((WCHAR *)buf)[n] = 0;
     } else {
-        tt::A8 a((const WCHAR *)s.c_str());
-        size_t n = std::min<size_t>(strlen(a.c_str()), (size_t)(cap - 1));
+        size_t lim = std::min<size_t>((size_t)cap, s.size() * 4 + 1);
+        std::string tmp(lim, '\0');
+        tt_utf16_to_acp_cut((const WCHAR *)s.data(), s.size(), tmp.data(), lim);
+        size_t n = strlen(tmp.c_str());
         if (!tt_mem_writable(buf, n + 1)) return;
-        if (n) memcpy(buf, a.c_str(), n);
-        ((char *)buf)[n] = 0;
+        memcpy(buf, tmp.c_str(), n + 1);
     }
 }
 static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -6703,13 +6701,16 @@ int mru_enum_impl(HANDLE hMRU, int nItem, void *lpData, UINT uLen, bool unicode)
         }
         return (int)full_len;
     } else {
-        tt::A8 sa(sw);
-        size_t full_len = strlen(sa.c_str());
+        size_t wlen = tt_wcslen(sw);
+        int full_i = tt_utf16_to_acp(sw, (int)wlen, nullptr, 0);
+        size_t full_len = full_i > 0 ? (size_t)full_i : 0;
         if (uLen > 0) {
-            size_t copy = std::min(full_len, (size_t)(uLen - 1));
+            size_t cap = std::min<size_t>((size_t)uLen, full_len + 1);
+            std::string tmp(cap, '\0');
+            tt_utf16_to_acp_cut(sw, wlen, tmp.data(), cap);
+            size_t copy = strlen(tmp.c_str());
             if (!tt_mem_writable(lpData, copy + 1)) return -1;
-            if (copy) memcpy(lpData, sa.c_str(), copy);
-            ((char *)lpData)[copy] = 0;
+            memcpy(lpData, tmp.c_str(), copy + 1);
         }
         return (int)full_len;
     }

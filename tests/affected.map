@@ -10703,6 +10703,7 @@ src/util/told_version.h           ^test_told_version_1440\b
 src/version.cpp                   ^(test_told_version_1440|user32 resources|presentation leak|redist dotnet48 (programs|missing))\b
 tests/test_told_version_1440.c    ^test_told_version_1440\b
 tests/windows10_manifest.rc       ^(test_told_version_1440|kernelext|wave_906)\b
+tests/windows10_manifest.rc       ^(test_ww_layered_noredir_1440|test_arc_ulw_paint_1440|test_dwm_glass_1440|realgame_run15_507)\b
 src/debugapi.cpp               ^test_debug_answers_1440\b
 src/hbroker.cpp                ^test_debug_answers_1440\b
 src/instrcb.cpp                ^test_debug_answers_1440\b
@@ -11947,3 +11948,16 @@ src/user32_misc.cpp                  ^test_window_perf_clip_1440\b
 src/user32_xproc.cpp                 ^test_window_perf_clip_1440\b
 src/user32_internal.h                ^test_window_perf_clip_1440\b
 tests/test_window_perf_clip_1440.c   ^test_window_perf_clip_1440\b
+
+# test_user32_idle_cbk_1440: ENG-1, WI-1, CBK-1, AN-1
+src/user32_window.cpp                ^test_user32_idle_cbk_1440\b
+src/user32_msg.cpp                   ^test_user32_idle_cbk_1440\b
+src/user32_geom.cpp                  ^test_user32_idle_cbk_1440\b
+src/user32_misc.cpp                  ^test_user32_idle_cbk_1440\b
+src/user32_events.cpp                ^test_user32_idle_cbk_1440\b
+src/user32_xproc.cpp                 ^test_user32_idle_cbk_1440\b
+src/user32_internal.h                ^test_user32_idle_cbk_1440\b
+src/winspool.cpp                     ^test_user32_idle_cbk_1440\b
+src/menu.cpp                         ^test_user32_idle_cbk_1440\b
+src/comctl32.cpp                     ^test_user32_idle_cbk_1440\b
+tests/test_user32_idle_cbk_1440.c    ^test_user32_idle_cbk_1440\b

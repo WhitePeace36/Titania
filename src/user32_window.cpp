@@ -536,6 +536,50 @@ static void win_actctx_release(int idx)
     }
 }
 
+/* Win8+ compatibility manifest check (WI-1, Win11 26100 sweep147/235): WS_CHILD | WS_EX_LAYERED requires a
+ * supportedOS GUID for Windows 8, 8.1, or 10/11 in the process's activation context manifest. */
+bool tt_user32::allows_layered_child(void)
+{
+    static int cached = 0;   /* 0: unknown, 1: no, 2: yes */
+    int c = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(c != 0, 1)) return c == 2;
+    typedef BOOL (WINAPI *qac_t)(DWORD, HANDLE, void *, ULONG, void *, SIZE_T, SIZE_T *);
+    auto qac = (qac_t)tt_builtin_lookup("kernel32", "QueryActCtxW");
+    bool ok = false;
+    if (qac) {
+        DWORD saved_err = tt_get_last_error();
+        struct guid16 { uint32_t d1; uint16_t d2, d3; uint8_t d4[8]; };
+        struct compat_elem { guid16 Id; DWORD Type; DWORD pad; alignas(8) uint64_t MaxVersionTested; };
+        struct compat_hdr { DWORD ElementCount; DWORD pad; };
+        static_assert(sizeof(guid16) == 16 && sizeof(compat_elem) == 32 && sizeof(compat_hdr) == 8);
+        alignas(8) uint8_t buf[8 + 32 * 16];
+        SIZE_T written = 0;
+        if (qac(0, nullptr, nullptr, 6 /* CompatibilityInformationInActivationContext */, buf, sizeof buf, &written) &&
+            written >= sizeof(compat_hdr)) {
+            static const guid16 g_win8  = { 0x4a2f28e3u, 0x53b9, 0x4441, { 0xba, 0x9c, 0xd6, 0x9d, 0x4a, 0x4a, 0x6e, 0x38 } };
+            static const guid16 g_win81 = { 0x1f676c76u, 0x80e1, 0x4239, { 0x95, 0xbb, 0x83, 0xd0, 0xf6, 0xd0, 0xda, 0x78 } };
+            static const guid16 g_win10 = { 0x8e0f7a12u, 0xbfb3, 0x4fe8, { 0xb9, 0xa5, 0x48, 0xfd, 0x50, 0xa1, 0x5a, 0x9a } };
+            compat_hdr hdr = {};
+            memcpy(&hdr, buf, sizeof hdr);
+            size_t max_el = (written - sizeof(compat_hdr)) / sizeof(compat_elem);
+            size_t cnt = hdr.ElementCount < max_el ? (size_t)hdr.ElementCount : max_el;
+            for (size_t i = 0; i < cnt; i++) {
+                compat_elem el = {};
+                memcpy(&el, buf + sizeof(compat_hdr) + i * sizeof(compat_elem), sizeof el);
+                if (el.Type == 1 && (!memcmp(&el.Id, &g_win8, sizeof(guid16)) ||
+                                     !memcmp(&el.Id, &g_win81, sizeof(guid16)) ||
+                                     !memcmp(&el.Id, &g_win10, sizeof(guid16)))) {
+                    ok = true;
+                    break;
+                }
+            }
+        }
+        tt_set_last_error(saved_err);
+    }
+    __atomic_store_n(&cached, ok ? 2 : 1, __ATOMIC_RELEASE);
+    return ok;
+}
+
 static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWORD style, int x, int y, int cx, int cy,
                           HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode, bool kind)
 {
@@ -543,6 +587,8 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     if (queue_of(me) == &dead_queue) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     const int x0 = x, y0 = y, cx0 = cx, cy0 = cy;   /* with CW_USEDEFAULT */
     const DWORD style0 = style;
+    if (tt_is_child_style(style) && (ex & 0x80000u /* WS_EX_LAYERED */) && !allows_layered_child())
+        return NULL;   /* Win11 26100 (sweep147/235): NULL, last error untouched */
     if (ex & 0x40 /* WS_EX_MDICHILD */) {   /* a child; a framed one unless the client has MDIS_ALLCHILDSTYLES */
         tt_window *client = tt_window_get(parent);
         if (!client && parent != tt_GetDesktopWindow()) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
@@ -948,6 +994,17 @@ void tt_user_bind_popup_parent(HWND h, HWND tool_hwnd)
 }
 
 /* on screen: the window and every ancestor it is a child of are visible (IsWindowVisible) */
+bool tt_user32::paintable_on_screen(const tt_window *w)
+{
+    for (int d = 0; w && d < 64; d++) {
+        if (!w->visible || !(w->style & WS_VISIBLE) || w->minimized || w->no_redraw || w->message_only) return false;
+        if (!w->parent) return true;
+        const tt_window *p = tt_window_get(w->parent);
+        if (!p) return tt_xembed_parent_shown(w->hwnd) != 0;
+        w = p;
+    }
+    return w == nullptr || (w->visible && !w->minimized);
+}
 bool tt_user32::shown_on_screen(const tt_window *w)
 {
     for (int d = 0; w && d < 64; d++) {
@@ -1175,6 +1232,10 @@ std::vector<tt_window *> tt_user32::visible_children(tt_window *w)
 static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int depth = 0)
 {
     if (!w || w->destroying || w->destroyed || depth > 64) return;
+    /* Win11 26100 (sweep147 paint): hidden windows and descendants of hidden/minimized parents get no update region
+     * (preserve explicit dirty rects on hidden unredirected ULW windows per test_arc_ulw_paint_1440). */
+    if ((f & RDW_INVALIDATE_) && !(f & RDW_INTERNALPAINT_) && !paintable_on_screen(w) &&
+        !tt_window_is_unredirected_layered(w)) return;
     RECT wr = tt_rect_load(&w->rect), wc = tt_rect_load(&w->client);
     int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
     /* the window rectangle in client coordinates: does rgn touch the frame? */
@@ -2069,7 +2130,11 @@ static void apply_create_minmax(tt_window *w, int cmd)
     w->minimized = to_min;
     tt_vk_window_minimized();
     w->maximized = !to_min;
-    if (to_min) { w->style = (w->style | WS_MINIMIZE) & ~WS_MAXIMIZE; tt_wl_set_minimized(w->wl); }
+    if (to_min) {
+        w->style = (w->style | WS_MINIMIZE) & ~WS_MAXIMIZE;
+        tt_wl_set_minimized(w->wl);
+        redraw_locked(w, nullptr, RDW_VALIDATE_ | RDW_NOFRAME_ | RDW_NOERASE_ | RDW_ALLCHILDREN_);
+    }
     else { w->style = (w->style | WS_MAXIMIZE) & ~WS_MINIMIZE; tt_wl_set_maximized(w->wl, true); }
     placement_on_show(w, false, false, cmd);
     UINT sf = 0x8000u /* SWP_STATECHANGED */ | SWP_FRAMECHANGED | SWP_NOACTIVATE | (to_min ? 0x0100u /* SWP_NOCOPYBITS */ : 0u);
@@ -2186,7 +2251,10 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
                 }
             }
         }
-        if (!show && was && tt_is_child(w)) redraw_parent_area(w, tt_rect_load(&w->rect));
+        if (!show && was) {
+            redraw_locked(w, nullptr, RDW_VALIDATE_ | RDW_NOFRAME_ | RDW_NOERASE_ | RDW_ALLCHILDREN_);
+            if (tt_is_child(w)) redraw_parent_area(w, tt_rect_load(&w->rect));
+        }
         if (show != was) {
             if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);
             embed_sync(w); tt_xembed_relayout();
@@ -2312,6 +2380,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (new_min) {
         w->style = (w->style | WS_MINIMIZE) & ~WS_MAXIMIZE;
         tt_wl_set_minimized(w->wl);
+        if (!was_min) redraw_locked(w, nullptr, RDW_VALIDATE_ | RDW_NOFRAME_ | RDW_NOERASE_ | RDW_ALLCHILDREN_);
     } else if (new_max) {
         w->style = (w->style | WS_MAXIMIZE) & ~WS_MINIMIZE;
         tt_wl_set_maximized(w->wl, true);
