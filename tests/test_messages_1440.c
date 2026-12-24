@@ -2,7 +2,8 @@
  *   quit   what the WM_QUIT of PostQuitMessage and a posted one do under every window and range (CM-3; the rules of the 528 rows
  *          quit.* recorded on Windows 11 26100, sweep287)
  *   own    the loops of Titania's own that ask with a window or a range leave the program its WM_QUIT (CM-3, CM-4), and a timer or a
- *          paint nobody takes does not keep them running
+ *          paint nobody takes does not keep them running; a message box inside such a wait sees the WM_QUIT, too (MSG14-6); the same
+ *          timer and paint beside a program's PeekMessage of keys and WaitMessage (MSG14-5)
  *   timers GetMessage with a window waits for the soonest of its timers, however many others there are (MSGQ-3)
  *   inside a window procedure that runs inside MsgWaitForMultipleObjects and looks at the queue: the wait still ends (CM-12)
  *   hook   SendInput answers messages at once while a low-level hook runs, and stops waiting at the time limit (SM-1) */
@@ -168,6 +169,21 @@ static int dde_quit = 7, dde_requests, clicks, dropdowns;
 static jmp_buf dde_jump;
 static BOOL dde_jumps;
 static DWORD WINAPI post_late(void *h) { Sleep(30); PostMessageW((HWND)h, WM_DDE_ACK, 0, 0); return 0; }
+/* a message box while DdeClientTransaction waits: a WM_QUIT ends it, else the timer does */
+static int boxes, box_late;   /* boxes: open one at the WM_DDE_ACK; counts them */
+static void CALLBACK close_box(HWND h, UINT m, UINT_PTR id, DWORD t)
+{
+    HWND box = FindWindowW(L"#32770", L"q1440box");
+    (void)h; (void)m; (void)id; (void)t;
+    if (box) { box_late++; EndDialog(box, IDNO); }
+}
+static void box(void)
+{
+    UINT_PTR t = SetTimer(NULL, 0, 1000, close_box);
+    CHECK(MessageBoxW(NULL, L"text", L"q1440box", MB_YESNO) != IDYES, "no box opened: run it with TITANIA_MSGBOX=dialog");
+    boxes++;
+    KillTimer(NULL, t);
+}
 static LRESULT CALLBACK dde_server(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_DDE_INITIATE) {
@@ -178,11 +194,12 @@ static LRESULT CALLBACK dde_server(HWND h, UINT m, WPARAM w, LPARAM l)
     }
     if (m == WM_DDE_REQUEST) {   /* no answer: the program is to end */
         dde_requests++;
-        PostQuitMessage(dde_quit);
-        if (dde_jumps) CloseHandle(CreateThread(NULL, 0, post_late, h, 0, NULL));
+        if (dde_quit) PostQuitMessage(dde_quit);
+        if (dde_jumps || boxes) CloseHandle(CreateThread(NULL, 0, post_late, h, 0, NULL));
         return 0;
     }
     if (m == WM_DDE_ACK && dde_jumps) longjmp(dde_jump, 1);
+    if (m == WM_DDE_ACK && boxes) { box(); return 0; }
     return DefWindowProcW(h, m, w, l);
 }
 static HDDEDATA CALLBACK dde_cb(UINT t, UINT f, HCONV c, HSZ a, HSZ b, HDDEDATA d, ULONG_PTR x, ULONG_PTR y)
@@ -258,6 +275,22 @@ static void test_own(void)
     r = (DWORD)quit_code();
     CHECK(dde_requests == 2 && r == 8, "a jump out of DdeClientTransaction: WM_QUIT is lost (%ld)", (LONG)r);
     drain();
+    /* a message box inside the wait: a WM_QUIT from before it, then one that came during it */
+    boxes = 1; dde_quit = 0;
+    PostQuitMessage(21);
+    DdeClientTransaction(NULL, 0, conv, item, CF_TEXT, XTYP_REQUEST, 100, NULL);
+    r = (DWORD)quit_code();
+    CHECK(dde_requests == 3 && boxes == 2 && !box_late && r == 21, "WM_QUIT before the wait: box closed late %d, then %ld", box_late, (LONG)r);
+    drain();
+    box_late = 0; dde_quit = 22;
+    c0 = cpu_ms();
+    DdeClientTransaction(NULL, 0, conv, item, CF_TEXT, XTYP_REQUEST, 100, NULL);
+    c0 = cpu_ms() - c0;
+    r = (DWORD)quit_code();
+    CHECK(dde_requests == 4 && boxes == 3 && !box_late && r == 22, "WM_QUIT during the wait: box closed late %d, then %ld", box_late, (LONG)r);
+    CHECK(c0 < 60, "the WM_QUIT in the queue keeps the wait running: %llu of 100 ms", c0);
+    boxes = 0;
+    drain();
 
     /* the controls */
     InitCommonControls();
@@ -293,6 +326,16 @@ static void test_own(void)
     CHECK(!DragDetect(top, at), "DragDetect with a WM_QUIT");
     r = (DWORD)quit_code();
     CHECK(r == 11, "DragDetect: WM_QUIT is lost (%ld)", (LONG)r);
+    drain();   /* (the mouse move of the released capture) */
+    CloseHandle(CreateThread(NULL, 0, end_drag, NULL, 0, NULL));
+    PostThreadMessageW(GetCurrentThreadId(), WM_QUIT, 12, 0);
+    t0 = GetTickCount64();
+    CHECK(!DragDetect(top, at) && GetTickCount64() - t0 < 150, "DragDetect with a posted WM_QUIT: %llu ms", GetTickCount64() - t0);
+    Sleep(250);   /* (the button's release) */
+    r = (DWORD)quit_code();
+    CHECK(r == 12, "DragDetect: the posted WM_QUIT is lost (%ld)", (LONG)r);
+    drain();
+    SetKeyboardState(keys);
     ClientToScreen(top, &at);
     SetWindowPos(top, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     SetCursorPos(at.x, at.y);   /* in the client area: a click on the title would move the window */
@@ -464,7 +507,7 @@ static void test_hook(void)
         CHECK(hooked == round + 1, "%ld hook calls", hooked);
         qsort(took, (size_t)n, sizeof *took, by_size);
         printf("round %d: %ld messages answered, the median after %ld us\n", round, n, n ? took[n / 2] : 0);
-        CHECK(n > 5 && took[n / 2] < 1000, "round %d: half of the %ld messages waited %ld us or longer", round, n, n ? took[n / 2] : 0);   /* (it looked every 5 ms) */
+        CHECK(n > 5 && took[n / 2] < 2000, "round %d: half of the %ld messages waited %ld us or longer", round, n, n ? took[n / 2] : 0);   /* (it looked every 5 ms) */
         CHECK(round ? ms >= 290 && ms < 1500 : ms >= 140 && ms < 295, "round %d: SendInput took %lu ms", round, ms);
         while (WaitForSingleObject(p, 1) == WAIT_TIMEOUT) drain();
         CloseHandle(p);

@@ -4,7 +4,7 @@
  * shutdown block reasons. They are built on the exported user32 calls.
  */
 #include "user.h"
-#include "util/keep_quit.h"
+#include "util/take_msg.h"
 #include <map>
 #include <strings.h>
 #include <string>
@@ -33,6 +33,7 @@ static WINAPI BOOL tt_DragDetect(HWND h, POINT pt)
     if (!tt_window_get(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
     auto metric = u32<int (WINAPI *)(int)>("GetSystemMetrics");
     int dx = metric(68 /* SM_CXDRAG */), dy = metric(69 /* SM_CYDRAG */);
+    auto peek = u32<BOOL (WINAPI *)(MSG *, HWND, UINT, UINT, UINT)>("PeekMessageW");
     auto get_capture = u32<HWND (WINAPI *)(void)>("GetCapture");
     auto get_ks = u32<SHORT (WINAPI *)(int)>("GetKeyState");
     auto get_aks = u32<SHORT (WINAPI *)(int)>("GetAsyncKeyState");
@@ -40,19 +41,18 @@ static WINAPI BOOL tt_DragDetect(HWND h, POINT pt)
     if (!lbutton_down()) return FALSE;   /* Win11: DragDetect returns FALSE immediately if VK_LBUTTON is not down (win.c:13687) */
     u32<HWND (WINAPI *)(HWND)>("SetCapture")(h);
     BOOL result = FALSE;
-    tt::KeepQuit quit;
     for (bool done = false; !done; ) {
         MSG m;
-        while (quit.peek(&m, nullptr, 0x0200, 0x020E /* WM_MOUSEFIRST..WM_MOUSELAST */)) {
+        while (tt_user_take_msg(&m, nullptr, 0x0200, 0x020E /* WM_MOUSEFIRST..WM_MOUSELAST */)) {
             if (m.message == 0x0202 /* WM_LBUTTONUP */ || m.message == 0x0205 /* WM_RBUTTONUP */) { done = true; break; }
             if (m.message == 0x0200 /* WM_MOUSEMOVE */) {
                 POINT p = { (short)(m.lParam & 0xFFFF), (short)((m.lParam >> 16) & 0xFFFF) };
                 if (p.x <= pt.x - dx || p.x >= pt.x + dx || p.y <= pt.y - dy || p.y >= pt.y + dy) { result = TRUE; done = true; break; }
             }
         }
-        if (done || get_capture() != h || !lbutton_down() || quit.held()) break;
-        /* (not for a timer or a paint: the peek above leaves them new, the wait would return at once for ever) */
-        u32<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD, DWORD)>("MsgWaitForMultipleObjects")(0, nullptr, FALSE, INFINITE, 0x1CCF /* QS_ALLINPUT without QS_TIMER, QS_PAINT */);
+        if (done || get_capture() != h || !lbutton_down() || peek(&m, nullptr, 0x0012, 0x0012 /* WM_QUIT */, 0 /* PM_NOREMOVE */))
+            break;
+        u32<BOOL (WINAPI *)(void)>("WaitMessage")();
     }
     if (get_capture() == h) u32<BOOL (WINAPI *)(void)>("ReleaseCapture")();
     return result;

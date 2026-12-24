@@ -2,6 +2,7 @@
 #include "user32_internal.h"
 #include "util/rwlock.h"
 #include "util/k32_alloc.h"
+#include "util/take_msg.h"
 #include <list>
 #include <new>
 #include <unordered_map>
@@ -756,7 +757,8 @@ static __attribute__((noinline)) uint32_t narrowed_masks(uint32_t qsmask, UINT f
     return 0xFFFF | clear << 16;
 }
 enum : uint16_t { SRC_INTERNAL = 0xFFFF };   /* peek's in_src for Titania's own messages (no device and origin) */
-static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask, LPARAM *extra, uint16_t *in_src, bool *queued)
+static __thread void *quit_stays_for;   /* the MSG of a tt_user_take_msg that runs: it does not get the WM_QUIT of PostQuitMessage */
+static bool peek_queue(const MSG *dst, MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask, LPARAM *extra, uint16_t *in_src, bool *queued)
 {
     if (hw) *hw = false;
     if (extra) *extra = 0;
@@ -830,7 +832,7 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
             return true;
         }
         /* PostQuitMessage's: whatever the window and the range are, but not while a posted message waits, matched or not (recorded, sweep287 quit.*) */
-        if (pass == 0 && q->quit && (mask & QS_POSTMESSAGE_) && !msgq_n(q, QS_POSTMESSAGE_)) {
+        if (pass == 0 && q->quit && (mask & QS_POSTMESSAGE_) && !msgq_n(q, QS_POSTMESSAGE_) && (!dst || quit_stays_for != dst)) {
             *out = (MSG){ NULL, WM_QUIT, (WPARAM)q->quit_code, 0, msg_time(), cursor_pos_get() };
             *queued = false;
             if (remove) {
@@ -972,10 +974,10 @@ void tt_user_painted(void)
 {
     if (paint_batch && !paint_pending(my_queue())) { paint_batch = false; tt_gdi_defer(false); }
 }
-static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask, LPARAM *extra, uint16_t *in_src, bool *queued)
+static bool peek(const MSG *dst, MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask, LPARAM *extra, uint16_t *in_src, bool *queued)
 {
     bool hwl = false;
-    bool r = peek_queue(out, filter, fmin, fmax, remove, &hwl, qsmask, extra, in_src, queued);
+    bool r = peek_queue(dst, out, filter, fmin, fmax, remove, &hwl, qsmask, extra, in_src, queued);
     if (hw) *hw = hwl;
     if (r && out->message == WM_PAINT) {
         if (remove && !paint_batch) { paint_batch = true; tt_gdi_defer(true); }
@@ -1385,7 +1387,7 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
         LPARAM extra = 0;
         uint16_t src = 0;
         uint32_t qs = flags >> 16;   /* PM_QS_*: which classes */
-        if (!peek(m, h, a, b, flags & PM_REMOVE, &hw, qs, &extra, &src, &queued)) return FALSE;
+        if (!peek(dst, m, h, a, b, flags & PM_REMOVE, &hw, qs, &extra, &src, &queued)) return FALSE;
         if (src == SRC_INTERNAL) { run_internal(m); continue; }
         MSG seen = *m;
         if (hw && !hit_test_input(m, flags & PM_REMOVE, src, extra, &seen, &queued)) {   /* nowhere to go, or a WH_MOUSE hook: dropped */
@@ -1420,6 +1422,15 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
         *dst = msg;
         return TRUE;
     }
+}
+bool tt_user_take_msg(void *m, HWND h, UINT first, UINT last)
+{
+    void *outer;   /* (a window procedure called in here can take messages this way, too) */
+    tt::UnwindUndo on_unwind([&outer] { return outer = quit_stays_for; }, [](void *o) { quit_stays_for = o; });
+    quit_stays_for = m;
+    bool r = peek_message_w_slow((MSG *)m, h, first, last, PM_REMOVE);
+    quit_stays_for = outer;
+    return r;
 }
 WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, UINT flags)
 {

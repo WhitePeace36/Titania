@@ -10273,6 +10273,6 @@ src/msxml_http.cpp             ^test_messages_1440\b
 src/toolbar.cpp                ^test_messages_1440\b
 src/treeview.cpp               ^test_messages_1440\b
 src/misc.cpp                   ^test_messages_1440\b
-src/util/keep_quit.h           ^test_messages_1440\b
+src/util/take_msg.h            ^test_messages_1440\b
 src/util/futex_two.h           ^test_messages_1440\b
 tests/test_messages_1440.c     ^test_messages_1440\b

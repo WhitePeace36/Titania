@@ -13,7 +13,7 @@
 #include "oleauto.h"
 #include "http.h"
 #include "util/guest_probe.h"
-#include "util/keep_quit.h"
+#include "util/take_msg.h"
 #include <string>
 #include <vector>
 #include <deque>
@@ -1250,7 +1250,7 @@ LRESULT WINAPI xhr_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         struct MSG_ { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; LONG pt_x, pt_y; };
         static_assert(sizeof(MSG_) == (TT_64 ? 48 : 28), "MSG ABI");
         MSG_ m{};
-        for (tt::KeepQuit quit; quit.peek(&m, h, WM_XHR_STATE, WM_XHR_STATE); ) {
+        while (tt_user_take_msg(&m, h, WM_XHR_STATE, WM_XHR_STATE)) {
             HttpRequest *x = (HttpRequest *)m.lParam;
             if (x) x->Release();
         }

@@ -13,8 +13,7 @@
  */
 #include "titania.h"
 #include "util/k32_alloc.h"
-#include "util/keep_quit.h"
-#include "util/unwind_undo.h"
+#include "util/take_msg.h"
 #include "nls.h"
 #include "user.h"
 #include "xwindow.h"
@@ -1448,12 +1447,10 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
 
     uint64_t t0 = tt_monotonic_100ns() / 10000;
     uint64_t limit = (dwTimeout == 0xFFFFFFFFu) ? 5000 : dwTimeout;
-    tt::KeepQuit quit;   /* (bug: a WM_QUIT was dispatched into nothing, the program did not end) */
-    tt::UnwindUndo on_unwind(&quit, [](void *q) { ((tt::KeepQuit *)q)->give_back(); });
     while (!st.got_reply) {
         MSG msg;
-        while (quit.peek(&msg, nullptr, 0x03E0 /* WM_DDE_FIRST */, 0x03E8 /* WM_DDE_LAST */) ||
-               quit.peek(&msg, cli_hwnd, 0, 0)) {
+        while (tt_user_take_msg(&msg, nullptr, 0x03E0 /* WM_DDE_FIRST */, 0x03E8 /* WM_DDE_LAST */) ||
+               tt_user_take_msg(&msg, cli_hwnd, 0, 0)) {
             disp(&msg);
             if (st.got_reply) break;
         }

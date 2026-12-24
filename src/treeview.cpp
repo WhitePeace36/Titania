@@ -25,7 +25,7 @@
 #include "ui.h"
 #include "controls_ref.h"
 #include "merge_sort.h"
-#include "util/keep_quit.h"
+#include "util/take_msg.h"
 #include <algorithm>
 #include <mutex>
 #include <new>
@@ -1406,7 +1406,7 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         struct MSG_ { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; POINT pt; };
         UINT up_msg = m == 0x0201 ? 0x0202u : 0x0205u;
         MSG_ qmsg = {};
-        if (tt::KeepQuit().peek(&qmsg, h, up_msg, up_msg)) {
+        if (tt_user_take_msg(&qmsg, h, up_msg, up_msg)) {
             if (get_capture() == h) release_capture();
             if (t->dead) return 0;
             NMHDR_ nm = {};

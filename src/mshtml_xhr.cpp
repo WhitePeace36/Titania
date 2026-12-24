@@ -5,7 +5,7 @@
  */
 #include "mshtml_internal.h"
 #include "util/com_box.h"
-#include "util/keep_quit.h"
+#include "util/take_msg.h"
 #include "http.h"
 #include "util/ascii.h"
 #include "util/str_conv.h"
@@ -326,7 +326,7 @@ static LRESULT WINAPI mshtml_msg_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == 0x0002u /* WM_DESTROY */) {
         if (get_thread_mshtml_wnd() == h) set_thread_mshtml_wnd(nullptr);
         MSG_x m{};
-        for (tt::KeepQuit quit; quit.peek(&m, h, WM_MSHTML_DOC_READY, WM_MSHTML_TASK); ) {
+        while (tt_user_take_msg(&m, h, WM_MSHTML_DOC_READY, WM_MSHTML_TASK)) {
             if (!m.lParam) continue;
             if (m.message == WM_MSHTML_DOC_READY || m.message == WM_MSHTML_UPDATE_UI)
                 continue; /* weak token, no COM ref held */
