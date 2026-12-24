@@ -10,6 +10,8 @@
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
 #include "util/host_move.h"
+#include "util/fd_sync.h"
+#include "util/xattr_copy.h"
 #include <list>
 #include <memory>
 #include <string_view>
@@ -3251,11 +3253,23 @@ static char *pfr_nt_path_to_unix(const std::u16string &s_in, std::string *new_na
     return u;
 }
 
-static bool pfr_copy_replace(const char *usrc, const char *udst, mode_t mode, bool replace)
+/* the names in the folder of path are on the disk (SNR-5) */
+static void pfr_sync_folder(const char *path)
+{
+    const char *sl = strrchr(path, '/');
+    const int fd = sl ? (int)TEMP_FAILURE_RETRY(open(std::string(path, (size_t)(sl - path) + 1).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)) : -1;
+    if (fd < 0) return;
+    if (const int e = tt_fd_sync(fd, false)) tt_log("rename at the start: %s is not on the disk (%s)\n", path, strerror(e));
+    close(fd);
+}
+/* usrc to another file system, on the disk with all it has but its streams. usrc stays */
+static bool pfr_copy_replace(const char *usrc, const char *udst, bool replace)
 {
     int sfd;
     do sfd = open(usrc, O_RDONLY | O_CLOEXEC | O_NOFOLLOW); while (sfd < 0 && errno == EINTR);
     if (sfd < 0) return false;
+    struct stat st;
+    if (fstat(sfd, &st)) { close(sfd); return false; }
     const char *sl = strrchr(udst, '/');
     std::string tmp(udst, sl ? (size_t)(sl - udst) + 1 : 0);
     static unsigned pfr_seq;
@@ -3264,7 +3278,7 @@ static bool pfr_copy_replace(const char *usrc, const char *udst, mode_t mode, bo
              __atomic_fetch_add(&pfr_seq, 1, __ATOMIC_RELAXED));
     tmp += leaf;
     int dfd;
-    do dfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode & 0777);
+    do dfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     while (dfd < 0 && errno == EINTR);
     if (dfd < 0) { close(sfd); return false; }
     char buf[65536];
@@ -3283,44 +3297,65 @@ static bool pfr_copy_replace(const char *usrc, const char *udst, mode_t mode, bo
         }
         if (!ok) break;
     }
+    if (ok) {   /* (what the other file system does not know, FAT, stays behind) */
+        const struct timespec times[2] = { st.st_atim, st.st_mtim };
+        (void)tt_copy_xattrs(sfd, dfd);
+        (void)fchmod(dfd, st.st_mode & 0777);
+        (void)futimens(dfd, times);
+        ok = !tt_fd_sync(dfd, false);
+    }
     close(sfd);
     if (close(dfd) != 0) ok = false;
     if (!ok) { unlink(tmp.c_str()); return false; }
     int rr = replace ? rename(tmp.c_str(), udst) : tt_move_noreplace(AT_FDCWD, tmp.c_str(), AT_FDCWD, udst);
     if (rr != 0) { unlink(tmp.c_str()); return false; }
-    unlink(usrc);
+    pfr_sync_folder(udst);
     return true;
 }
 
-static void pfr_execute(const std::pair<std::u16string, std::u16string> &pr)
+/* true: it changed something, which is on the disk */
+static bool pfr_execute(const std::pair<std::u16string, std::u16string> &pr)
 {
     char *usrc = pfr_nt_path_to_unix(pr.first);
-    if (!usrc) return;
+    if (!usrc) return false;
     struct stat ss, ds;
-    if (lstat(usrc, &ss) != 0) { free(usrc); return; }
+    if (lstat(usrc, &ss) != 0) { free(usrc); return false; }
     if (pr.second.empty()) {
         int r = S_ISDIR(ss.st_mode) ? rmdir(usrc) : unlink(usrc);
         if (r == 0) {
             tt_ci_cache_invalidate_dir(usrc);
             tt_shortcuts_changed_unix(usrc);
+            pfr_sync_folder(usrc);
         }
         free(usrc);
-        return;
+        return r == 0;
     }
     std::u16string dst_str = pr.second;
     bool replace = (!dst_str.empty() && dst_str[0] == u'!');
     if (replace) dst_str.erase(0, 1);
     std::string name;
     char *udst = pfr_nt_path_to_unix(dst_str, &name, usrc);
-    if (!udst) { free(usrc); return; }
+    if (!udst) { free(usrc); return false; }
     /* (as tt_share_rename) */
     const bool old_streams = replace && !lstat(udst, &ds) && S_ISREG(ds.st_mode) && ds.st_nlink == 1 &&
                              !(ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino) && tt_has_streams(udst);
     /* (no share checks: at a restart nobody has the files open) */
-    bool moved = !tt_host_move(usrc, udst, replace, &name) || (errno == EXDEV && S_ISREG(ss.st_mode) && pfr_copy_replace(usrc, udst, ss.st_mode, replace));
+    bool copied = false;
+    const bool moved = !tt_host_move(usrc, udst, replace, &name) || (errno == EXDEV && S_ISREG(ss.st_mode) && (copied = pfr_copy_replace(usrc, udst, replace)));
     if (moved) {
         if (old_streams) tt_streams_unlink(udst);   /* (bug: the new file had them) */
-        if (S_ISREG(ss.st_mode)) tt_streams_move(usrc, name.c_str(), true);
+        if (copied) {   /* the source goes when everything is there: a start that is killed before that does it again */
+            static std::vector<std::string> streams;   /* (pfr_reg_mu is held) */
+            streams.clear();
+            tt_any_stream(usrc, [](const char *path) { streams.push_back(path); return false; });
+            for (std::string &s : streams)
+                if (!pfr_copy_replace(s.c_str(), (udst + s.substr(strlen(usrc))).c_str(), true)) { tt_log("rename at the start: %s left (%s)\n", s.c_str(), strerror(errno)); s.clear(); }
+            unlink(usrc);
+            for (const std::string &s : streams) if (!s.empty()) unlink(s.c_str());
+        } else {
+            if (S_ISREG(ss.st_mode)) tt_streams_move(usrc, name.c_str(), true);
+            pfr_sync_folder(udst);
+        }
         tt_ci_cache_invalidate_dir(usrc);
         tt_ci_cache_invalidate_dir(udst);
         tt_shortcuts_changed_unix(usrc);
@@ -3328,6 +3363,7 @@ static void pfr_execute(const std::pair<std::u16string, std::u16string> &pr)
     }
     free(udst);
     free(usrc);
+    return moved;
 }
 
 static void pfr_execute_all_locked(void)
@@ -3343,7 +3379,8 @@ static void pfr_execute_all_locked(void)
     auto reg_setv = (setv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
     auto reg_delv = (delv_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
     auto reg_close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    if (!reg_open || !reg_query || !reg_setv || !reg_delv || !reg_close) return;
+    auto reg_flush = (close_t)tt_builtin_lookup("advapi32", "RegFlushKey");
+    if (!reg_open || !reg_query || !reg_setv || !reg_delv || !reg_close || !reg_flush) return;
 
     DWORD saved_gle = tt_get_last_error();
     static const char16_t sm_key[] = u"SYSTEM\\CurrentControlSet\\Control\\Session Manager";
@@ -3393,10 +3430,11 @@ static void pfr_execute_all_locked(void)
             while (now.n < done.n && now.n < pairs.size()) count(pairs[now.n]);
             if (now.n != done.n || now.crc != done.crc) now = {};
             while (now.n < pairs.size()) {
-                pfr_execute(pairs[now.n]);
+                const bool changed = pfr_execute(pairs[now.n]);
                 if (now.n == 1 && (rename_faults() & RF_PFRKILL)) kill(getpid(), SIGKILL);
                 count(pairs[now.n]);
                 reg_setv(hk, (const WCHAR *)done_name, 0, 3 /* REG_BINARY */, (const BYTE *)&now, sizeof now);
+                if (changed) reg_flush(hk);   /* a power loss: what is counted is done, and only the last one can be done twice (SNR-5) */
             }
             reg_delv(hk, (const WCHAR *)val_names[vi]);
             if (rename_faults() & RF_PFRKILL) kill(getpid(), SIGKILL);
