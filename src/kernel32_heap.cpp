@@ -2061,8 +2061,9 @@ static __attribute__((noinline, cold)) bool xh_merge_all(void)
     xh_free_dead(out);
     return out != NULL;
 }
-/* the program's own allocation finds no room (tt_vm_away_wait): whether something of the heaps went back to the system */
-bool tt_heap_give_room(void) { return xh_kept_drop(0) | xh_merge_all(); }
+/* the program's own allocation finds no room (tt_vm_away_wait): whether something of the heaps went back to the system.
+ * taken: the address it wants is in use; blocks of private heaps are not merged for that */
+bool tt_heap_give_room(bool taken) { return xh_kept_drop(0) | (!taken && xh_merge_all()); }
 /* memory for a heap; when there is no room the reserve goes first */
 static void *xh_map(size_t size, DWORD type, DWORD prot)
 {

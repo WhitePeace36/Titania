@@ -3213,11 +3213,11 @@ static void vm_away_sleep(int ms) { timespec ts = { 0, ms * 1000000 }; nanosleep
 /* How many moves were begun (mem_lock) and how many are finished. i386: the pages take address space twice for a while */
 static uint32_t vm_away_begun, vm_away_done;
 uint32_t tt_vm_away_seen(void) { return sizeof(void *) == 8 ? 0 : __atomic_load_n(&vm_away_done, __ATOMIC_ACQUIRE); }
-bool tt_heap_give_room(void);   /* kernel32_heap.cpp */
+bool tt_heap_give_room(bool taken);   /* kernel32_heap.cpp */
 /* An allocation found no room, and tt_vm_away_seen was called before it looked: true when a move ended since then (those that are
  * running are waited for), or the heaps gave back what they had kept, and it may try again. Other pages may have been moved meanwhile: the callers go on until this is false,
  * 8 times at most. Not with mem_lock, or any other lock that a free takes after it. */
-bool tt_vm_away_wait(uint32_t seen)
+static bool vm_away_wait(uint32_t seen, bool taken)   /* taken: the address the program asked for is in use */
 {
     if (sizeof(void *) == 8) return false;
     const int e = errno;
@@ -3228,10 +3228,11 @@ bool tt_vm_away_wait(uint32_t seen)
     mem_lock_leave();
     uint32_t done;
     while ((int32_t)(begun - (done = now(&vm_away_done))) > 0) syscall(SYS_futex, &vm_away_done, FUTEX_WAIT_PRIVATE, done, NULL, NULL, 0);
-    const bool room = done != seen || tt_heap_give_room();
+    const bool room = done != seen || tt_heap_give_room(taken);
     errno = e;
     return room;
 }
+bool tt_vm_away_wait(uint32_t seen) { return vm_away_wait(seen, false); }
 /* are 256 MB free beside [lo, hi)? (false, too, when the kernel cannot tell: before Linux 6.11) */
 static bool vm_room_beside(uintptr_t lo, uintptr_t hi)
 {
@@ -4157,7 +4158,7 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
             if (sizeof(void *) == 8 || res || round == 8) break;
             const int e = errno;
             mem_lock_leave();
-            const bool again = tt_vm_away_wait(seen);
+            const bool again = vm_away_wait(seen, base && e == EEXIST);
             mem_lock_enter();
             errno = e;
             if (!again) break;

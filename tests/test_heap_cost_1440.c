@@ -223,6 +223,27 @@ static void test_room(int by_heap)
     CHECK(HeapValidate(h, 0, NULL) && HeapFree(h, 0, g_block[100]) && HeapDestroy(h), "%lu", GetLastError());
 }
 
+/* An address that is in use: merging the private heaps cannot help, and a program that looks for a free one asks often */
+static int refused_at(void *at)
+{
+    CHECK(!VirtualAlloc(at, 65536, MEM_RESERVE, PAGE_NOACCESS) && GetLastError() == ERROR_INVALID_ADDRESS, "%lu", GetLastError());
+    step();
+    VirtualAlloc(at, 65536, MEM_RESERVE, PAGE_NOACCESS);
+    return done();
+}
+static void test_taken(void)
+{
+    HANDLE h[63];
+    void *at = VirtualAlloc(NULL, 65536, MEM_RESERVE, PAGE_NOACCESS);
+    int one = refused_at(at);
+    for (int i = 0; i < 63; i++) { h[i] = HeapCreate(0, 0, 0); HeapFree(h[i], 0, HeapAlloc(h[i], 0, 300)); }
+    int many = refused_at(at);
+    printf("VirtualAlloc at an address in use: %d instructions, with 63 heaps more %d\n", one, many);
+    CHECK(many <= one + 200, "%d, %d", one, many);
+    for (int i = 0; i < 63; i++) HeapDestroy(h[i]);
+    VirtualFree(at, 0, MEM_RELEASE);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -236,6 +257,7 @@ int main(int argc, char **argv)
         for (int i = 0; i < 40; i++) HeapFree(p, 0, HeapAlloc(p, 0, 48));   /* (it has slabs from now on) */
         test_answers(p);
         HeapDestroy(p);
+        test_taken();
         test_locked();
     } else if (!strcmp(part, "room")) {
         test_room(0);
